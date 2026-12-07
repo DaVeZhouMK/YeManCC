@@ -10,10 +10,11 @@ import {Worker,isMainThread,parentPort,workerData} from 'node:worker_threads';
 import {managedCompileContract,TERMINAL_SHARED_INPUT_POWER_MANAGED_CONTRACT} from './ymcc_sim/global/controller-coordinator-pipe/r3-managed-input-contract.mjs';
 import {guardCurrentSteam as guardCurrentSteam,observeCurrent105Fixture,repairCurrent105LifecycleFixtureInputs,currentCompileSourceDataProfile,currentFixtureSourceOverride} from './input_coordinator_current105_source_adapters.mjs';
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import{spawnSync}from'node:child_process';import{fileURLToPath}from'node:url';import{extract}from'./fixtures/legion_motion_consumer/extract_main.mjs';import{calibrationToolchainPreamble}from'./fixtures/hc_reviewed_calibration/toolchain.mjs';import{nativeCompilerInputClosure}from'./fixtures/input_coordinator_lifecycle/compiler_inputs.mjs';
+import {offlineNativeCompilerPreamble} from './fixtures/input_coordinator_lifecycle/compiler_inputs.mjs';
 import {readVirtualControllerSource,replaceUniqueSourceText} from './virtual_controller_runtime_source.mjs';
 import {terminal26RuntimeLayout} from './ymcc_sim/global/controller-coordinator-pipe/r3-terminal26-runtime-layout.mjs';
 import {terminal26NativeSourceProfileFiles,reviewedTerminal26ProductSourceSuccessor,reviewedTerminal26MsiCleanupHeader,pairTerminal26MsiPolicyProducts,admitTerminal26MsiPolicyTopology,pairTerminal26MsiPolicyFixture,pairTerminal26MsiPolicyIo} from './input_coordinator_terminal26_source_profile.mjs';
-import {terminal29ExternalPriorityTopology} from './input_coordinator_terminal29_source_profile.mjs';
+import {terminal29ExternalPriorityTopology,terminal29ExternalPriorityTopologyVariants} from './input_coordinator_terminal29_source_profile.mjs';
 import {pairMsiJointPsWake} from './fixtures/input_coordinator_lifecycle/msi_joint_source.mjs';
 import {bindDeniedTouchpadInput} from './fixtures/input_coordinator_lifecycle/denied_touchpad_input.mjs';
 import {bindLifecycleBusDiscovery} from './fixtures/input_coordinator_lifecycle/compiler_inputs.mjs';
@@ -128,7 +129,7 @@ export function bindCurrentOrdinarySwitchTopology(source,header,{managedInputCon
  let symbol='externalPriorityUsbPortKind';
  let port='\n if(fixtureOrdinarySwitchCliScope)return fixtureRogDeferredUsbPortKind(root);\n';
  if(managedInputContract==='current105-terminal29-shared-input-power-v1'){
-  const updated=headerSha===terminal29ExternalPriorityTopology.sha256;
+  const updated=terminal29ExternalPriorityTopologyVariants.some(row=>row.sha256===headerSha);
   if(productPolicySuccessor!==undefined||(!updated&&headerSha!=='36c79886fec9c48f1aa98faa3af01c6c5b9085d0517d1224bcc384f867e05655'))throw Error('CURRENT_SWITCH_TERMINAL29_TOPOLOGY_PIN_CHANGED');
   if(updated){
    // Both the compatibility wrapper and the new read-only path reach this leaf.
@@ -156,8 +157,8 @@ export const currentPsReturnDevicePorts=Object.freeze({SetupDiGetClassDevsW:'fix
 export function currentCompilePrivateEnvironment(output,inherited=process.env){
  if(typeof output!=='string'||!path.isAbsolute(output))throw Error('ABSOLUTE_PRIVATE_COMPILER_OUTPUT_REQUIRED');
  const temporary=path.join(path.resolve(output),'tmp'),environment={};
- for(const [key,value]of Object.entries(inherited))if(!['TEMP','TMP'].includes(key.toUpperCase()))environment[key]=value;
- return {temporary,environment:{...environment,TEMP:temporary,TMP:temporary}};
+ for(const [key,value]of Object.entries(inherited))if(!['TEMP','TMP','VSCMD_DISABLE_VCTIP','VSCMD_SKIP_SENDTELEMETRY'].includes(key.toUpperCase()))environment[key]=value;
+ return {temporary,environment:{...environment,TEMP:temporary,TMP:temporary,VSCMD_DISABLE_VCTIP:'1',VSCMD_SKIP_SENDTELEMETRY:'1'}};
 }
 
 const NATIVE_COMPILER_WORKER='ymcc-terminal29-native-compile-v1';
@@ -167,11 +168,32 @@ function compilerFailure(error){
  return {status:null,signal:null,stdout:'',stderr:'',error:{message:String(error?.message??error),code:error?.code??null}};
 }
 
-function runPreparedCompiler({cwd,env,timeout,maxBuffer}){
+function runPreparedCompiler({cwd,env,timeout,maxBuffer,shellPin}){
  if(!path.isAbsolute(cwd)||!env||env.TEMP!==path.join(cwd,'tmp')||env.TMP!==env.TEMP||
   !Number.isSafeInteger(timeout)||timeout<1||timeout>NATIVE_COMPILER_TIMEOUT_MS||
   !Number.isSafeInteger(maxBuffer)||maxBuffer<1||maxBuffer>NATIVE_COMPILER_MAX_BUFFER)throw Error('BOUND_PRIVATE_NATIVE_COMPILER_JOB_REQUIRED');
- return spawnSync('cmd.exe',['/d','/c',path.join(cwd,'build.cmd')],{cwd,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer});
+ return spawnSync(verifiedNativeCompilerShell(shellPin),['/d','/c',path.join(cwd,'build.cmd')],{cwd,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer});
+}
+
+export function verifiedNativeCompilerShell(pin){
+ if(pin===undefined)return 'cmd.exe';
+ if(typeof pin?.path!=='string'||!path.isAbsolute(pin.path)||path.basename(pin.path).toLowerCase()!=='cmd.exe'||!/^[a-f0-9]{64}$/.test(pin.sha256??''))throw Error('NATIVE_COMPILER_SHELL_PIN_INVALID');
+ const stat=fs.lstatSync(pin.path);
+ if(!stat.isFile()||stat.isSymbolicLink()||crypto.createHash('sha256').update(fs.readFileSync(pin.path)).digest('hex')!==pin.sha256)throw Error('NATIVE_COMPILER_SHELL_PIN_CHANGED');
+ return pin.path;
+}
+
+export function nativeCompilerResolutionGuard(shellPin,toolPins){
+ if(!toolPins)return '';
+ const quote=file=>{
+  if(typeof file!=='string'||!path.isAbsolute(file)||/["%!?\r\n]/.test(file))throw Error('NATIVE_COMPILER_TOOL_PATH_INVALID');
+  return '"'+file+'"';
+ };
+ const where=quote(path.join(path.dirname(shellPin.path),'where.exe'));
+ return ['setlocal DisableDelayedExpansion',...['cl.exe','link.exe'].flatMap(name=>{
+  const expected=quote(toolPins[name]?.path),capture='"tool-resolution-'+name+'.txt"';
+  return [`${where} ${name} >${capture}`,`if errorlevel 1 (echo NATIVE_COMPILER_RESOLUTION_MISSING ${name} & exit /b 92)`,'set "YMCC_RESOLVED_TOOL="',`set /p "YMCC_RESOLVED_TOOL=" <${capture}`,`if /i not "%YMCC_RESOLVED_TOOL%"==${expected} (echo NATIVE_COMPILER_RESOLUTION_MISMATCH ${name} & exit /b 92)`];
+ }), 'endlocal'].join('\r\n')+'\r\n';
 }
 
 // Join the compiler worker before admitting its captures to the native ledger.
@@ -380,7 +402,7 @@ export async function buildCurrentCompileOnlyInWorker(options){
  return stages.next(await runCurrentNativeCompilerWorker(command)).value;
 }
 
-function* stageCurrentNativeCompile({argv=[],batchAuthority,runtimeRoot,checkProgress=false,finalStages=false,nativeOptimization='O2',productSourceSuccessor,productHeaderSuccessor,productPolicySuccessor,fixtureInputSuccessor,runtimeParameterLayout,runtimeReusePolicy,nativeSourceProfile}={},inWorker=false){
+function* stageCurrentNativeCompile({argv=[],batchAuthority,runtimeRoot,checkProgress=false,finalStages=false,nativeOptimization='O2',productSourceSuccessor,productHeaderSuccessor,productPolicySuccessor,fixtureInputSuccessor,runtimeParameterLayout,runtimeReusePolicy,nativeSourceProfile,shellPin,compilerToolPins,offlineToolchain}={},inWorker=false){
  if(typeof checkProgress!=='boolean')throw Error('BOOLEAN_CHECK_PROGRESS_REQUIRED');
  if(typeof finalStages!=='boolean')throw Error('BOOLEAN_FINAL_STAGES_REQUIRED');
  if(!['O2','Od'].includes(nativeOptimization))throw Error('CURRENT_NATIVE_OPTIMIZATION_REQUIRED');
@@ -568,13 +590,17 @@ for(const [symbol,leaves]of [
 }
 if(mutation==='rollback-cancellation-guards'){
  const removeRange=(symbol,from,to)=>{const original=extract(inert,symbol).code;const a=original.indexOf(from),b=original.indexOf(to,a);if(a<0||b<=a)throw Error('Cancellation negative anchor drift:'+symbol);const altered=original.slice(0,a)+original.slice(b);if(inert.split(original).length!==2)throw Error('Cancellation symbol not unique');inert=inert.replace(original,altered);};
- // Terminal29 split the original probe-return check into owner and pause checks.
- // Keep their helpers for the independent lock and final-write checks below.
- removeRange('inputHostPerformPsWakeRearm',managedContract.sharedInputPower?'    if (!probeOwnerCurrent()) {':'    // A complete read is still only an observation.','    const bool rebuiltAlready =');
- const original=extract(inert,'inputHostRecreatePreparedTarget').code,a=original.indexOf('        // The intent/power/exit may change'),b=original.indexOf('            earlyOut = true;',a);if(a<0||b<=a)throw Error('Cancellation recreate anchor');const altered=original.slice(0,a)+'        if (!g_inputHostProcess || !g_inputHostHello || g_inputHostTransportFault) {'+(original.includes('\r\n')?'\r\n':'\n')+original.slice(b);inert=inert.replace(original,altered);
+ if(managedContract.sharedInputPower){
+  // Preserve the pause and binding checks so the control cannot retire a target during a public pause.
+  removeRange('inputHostPerformPsWakeRearm','    if (!probeOwnerCurrent()) {','    if (probeAdmissionPaused()) {');
+  removeRange('inputHostRecreatePreparedTarget','        else if (!g_realStickTest.enabled || !g_realStickTest.virtualTargetEnabled)','        else if (g_externalPriorityVirtualSuspended.load(std::memory_order_acquire))');
+ }else{
+  removeRange('inputHostPerformPsWakeRearm','    // A complete read is still only an observation.','    const bool rebuiltAlready =');
+  const original=extract(inert,'inputHostRecreatePreparedTarget').code,a=original.indexOf('        // The intent/power/exit may change'),b=original.indexOf('            earlyOut = true;',a);if(a<0||b<=a)throw Error('Cancellation recreate anchor');const altered=original.slice(0,a)+'        if (!g_inputHostProcess || !g_inputHostHello || g_inputHostTransportFault) {'+(original.includes('\r\n')?'\r\n':'\n')+original.slice(b);inert=inert.replace(original,altered);
+ }
  removeRange('inputHostSubmitPad','    // OFF revokes normal BUS publication immediately,','    const bool powerAdmitted =');
  const actual=extract(inert,'inputHostFrameSubmissionCurrent').code;const newline=actual.includes('\r\n')?'\r\n':'\n';const old='    const bool ready=g_realStickTest.enabled && g_realStickTest.virtualTargetEnabled &&'+newline+'        g_inputHostRequestedPersonaMatchesBound.load(std::memory_order_acquire) &&'+newline+'        g_inputReady.load';if(actual.split(old).length!==2)throw Error('Cancellation frame-ready anchor');inert=inert.replace(actual,actual.replace(old,'    const bool ready=g_inputReady.load'));
- substitutions.push({symbol:'inputHostPerformPsWakeRearm/inputHostRecreatePreparedTarget/inputHostSubmitPad/inputHostFrameSubmissionCurrent',negativeControl:true,scope:'Only revert the four new cancellation admission guards; actual full native worker/transport and managed session remain executed. No device or normal Main.'});
+ substitutions.push({symbol:'inputHostPerformPsWakeRearm/inputHostRecreatePreparedTarget/inputHostSubmitPad/inputHostFrameSubmissionCurrent',negativeControl:true,scope:managedContract.sharedInputPower?'Revert early owner and OFF/persona admission; preserve public pause, binding, exit and final-write checks.':'Only revert the four new cancellation admission guards; actual full native worker/transport and managed session remain executed. No device or normal Main.'});
 }
 if(mutation==='rollback-request-ownership'){
  const newline='\n';
@@ -592,7 +618,16 @@ if(mutation==='rollback-ps-endpoint-ownership'){
  inert=inert.replace(original,original.slice(0,a)+legacy+original.slice(b));substitutions.push({symbol:'psWakeProbeOwnEndpoint',negativeControl:true,scope:'Only replace SDK-root CM ancestry verdict with original profile-marker matching; completeness, session, request, target generation and managed pipe remain unchanged.'});
 }
 if(mutation==='rollback-ps-binding-revision'){
- const original=extract(inert,'inputHostPerformPsWakeRearm').code,a=original.indexOf('    // A replacement of the same intended target'),b=original.indexOf('    const bool rebuiltAlready =',a);if(a<0||b<=a)throw Error('PS target revision rollback anchor');inert=inert.replace(original,original.slice(0,a)+original.slice(b));substitutions.push({symbol:'inputHostPerformPsWakeRearm',negativeControl:true,scope:'Only bypass per-target binding revision and same-intent bounded fresh-read after slow query; request/Host/power checks and exact endpoint ownership remain.'});
+ const original=extract(inert,'inputHostPerformPsWakeRearm').code,a=original.indexOf('    // A replacement of the same intended target'),b=original.indexOf('    const bool rebuiltAlready =',a);
+ if(a<0||b<=a)throw Error('PS target revision rollback anchor');
+ const reuseGuard='if (g_psEndpointOwnership.revision() != ownership.revision) {';
+ const reuse=original.indexOf('if (std::strcmp(decision.action, "reuse") == 0)',b);
+ const rebuild=original.indexOf('if (std::strcmp(decision.action, "rebuild") == 0)',reuse);
+ if(reuse<b||rebuild<=reuse)throw Error('PS target revision rollback reuse branch');
+ const reuseCode=original.slice(reuse,rebuild);
+ if(reuseCode.split(reuseGuard).length!==2)throw Error('PS target revision rollback locked reuse anchor');
+ inert=inert.replace(original,()=>original.slice(0,a)+original.slice(b,reuse)+reuseCode.replace(reuseGuard,'if (false) {')+original.slice(rebuild));
+ substitutions.push({symbol:'inputHostPerformPsWakeRearm',negativeControl:true,scope:'Bypass the early binding revision check and the locked reuse revision check. Keep the rebuild checks and all request, Host, power and endpoint ownership checks.'});
 }
 if(mutation==='rollback-pipe-stage-budget'){
  const original=extract(inert,'inputHostRequestPreparedLocked').code;
@@ -805,11 +840,19 @@ for(const relative of fixtureGeneratedInputs){const original=fs.readFileSync(pat
   }
  fs.writeFileSync(path.join(out,path.basename(relative)),bytes);}
 const compiledGenerated=[...new Set([...fixtureToolHeaders.map(relative=>path.basename(relative)),'fixture.cpp','cold_archive_cases.inc','target_return_cases.inc','persona_lifecycle_cases.inc','pipe_cases.inc','off_lifecycle_cases.inc','prepare_ack_cases.inc','ps_return_cases.inc','tuple_recovery_cases.inc','ps_wake_cases.inc','xinput_discovery.inc','source/native/main.inert.cpp',...(publicPowerOwnerObservation?.generatedFiles??[]).map(file=>path.relative(out,file)),...mutatedHeaderFiles,...policyGeneratedFiles])].map(rel=>{const p=path.join(out,rel);return{path:p,sha256:sha(fs.readFileSync(p))};});
-const vc='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';const native=path.join(snapshot,'native'),json=path.join(snapshot,'deps/json'),webview=path.join(snapshot,'deps/webview2/build/native/include');
-const build=calibrationToolchainPreamble(vc)+'chcp 65001 >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(out,'fixture.cpp')+'" /I"'+native+'" /I"'+json+'" /I"'+webview+'" /Fo"'+path.join(out,'fixture.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'dsu_server.cpp')+'" /Fo"'+path.join(out,'dsu.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'steam_original_recovery_engine.cpp')+'" /I"'+json+'" /Fo"'+path.join(out,'steam-original-recovery.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo "'+path.join(out,'fixture.obj')+'" "'+path.join(out,'dsu.obj')+'" "'+path.join(out,'steam-original-recovery.obj')+'" /Fe"'+path.join(out,'CoordinatorFixture.exe')+'" /link /SUBSYSTEM:CONSOLE /MACHINE:x64 "'+path.join(repo,'deps/webview2/build/native/x64/WebView2LoaderStatic.lib')+'" "%WindowsSdkDir%Lib\\%WindowsSDKVersion%um\\x64\\WindowsApp.lib" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib\r\nexit /b %errorlevel%\r\n';fs.writeFileSync(path.join(out,'build.cmd'),build);const compilerEnvironment=currentCompilePrivateEnvironment(out);fs.mkdirSync(compilerEnvironment.temporary,{recursive:true});const compilerStartedAtUtc=new Date().toISOString(),compilerStarted=performance.now();
-const p=yield {cwd:out,env:compilerEnvironment.environment,timeout:NATIVE_COMPILER_TIMEOUT_MS,maxBuffer:NATIVE_COMPILER_MAX_BUFFER};
-fs.writeFileSync(path.join(out,'build.log'),(p.stdout??'')+(p.stderr??''));fs.writeFileSync(path.join(out,'build-process.json'),JSON.stringify({executable:'cmd.exe',args:['/d','/c',path.join(out,'build.cmd')],cwd:out,nativeOptimization,compilerTemporaryDirectory:compilerEnvironment.temporary,timeoutMs:300000,startedAtUtc:compilerStartedAtUtc,finishedAtUtc:new Date().toISOString(),elapsedMs:performance.now()-compilerStarted,exitCode:p.status,signal:p.signal??null,error:p.error?.message??null,errorCode:p.error?.code??null,timedOut:p.error?.code==='ETIMEDOUT'},null,2)+'\n',{flag:'wx'});if(p.error||p.status!==0)throw Error('full native fixture compile failed '+p.status+' '+path.join(out,'build.log'));
-const closure=nativeCompilerInputClosure({records,buildLog:(p.stdout??'')+(p.stderr??''),snapshotRoot:snapshot,generatedFiles:compiledGenerated.map(r=>r.path),requiredSources:[...expansionInputs,...mutatedHeaderInputs,...(publicPowerOwnerObservation?.receipt.bindings??[]).map(row=>row.source),...(productPolicySuccessor===undefined?[]:['native/virtual_start_protection.h']),'native/dsu_server.cpp','native/steam_original_recovery_engine.cpp',...records.filter(r=>r.path.startsWith('tools/')).map(r=>r.path)]});
+const compilerPreamble=offlineToolchain
+ ? offlineNativeCompilerPreamble({...offlineToolchain,shellPin,toolPins:compilerToolPins})
+ : calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
+const native=path.join(snapshot,'native'),json=path.join(snapshot,'deps/json'),webview=path.join(snapshot,'deps/webview2/build/native/include');
+const build=compilerPreamble+'chcp 65001 >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(out,'fixture.cpp')+'" /I"'+native+'" /I"'+json+'" /I"'+webview+'" /Fo"'+path.join(out,'fixture.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'dsu_server.cpp')+'" /Fo"'+path.join(out,'dsu.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'steam_original_recovery_engine.cpp')+'" /I"'+json+'" /Fo"'+path.join(out,'steam-original-recovery.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo "'+path.join(out,'fixture.obj')+'" "'+path.join(out,'dsu.obj')+'" "'+path.join(out,'steam-original-recovery.obj')+'" /Fe"'+path.join(out,'CoordinatorFixture.exe')+'" /link /SUBSYSTEM:CONSOLE /MACHINE:x64 "'+path.join(repo,'deps/webview2/build/native/x64/WebView2LoaderStatic.lib')+'" "%WindowsSdkDir%Lib\\%WindowsSDKVersion%um\\x64\\WindowsApp.lib" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib\r\nexit /b %errorlevel%\r\n';fs.writeFileSync(path.join(out,'build.cmd'),build);const compilerEnvironment=currentCompilePrivateEnvironment(out);fs.mkdirSync(compilerEnvironment.temporary,{recursive:true});const compilerStartedAtUtc=new Date().toISOString(),compilerStarted=performance.now();
+if(compilerToolPins){
+ const guarded=build.replace('chcp 65001 >nul\r\n','chcp 65001 >nul\r\n'+nativeCompilerResolutionGuard(shellPin,compilerToolPins));
+ if(guarded===build)throw Error('NATIVE_COMPILER_RESOLUTION_GUARD_NOT_INSERTED');
+ fs.writeFileSync(path.join(out,'build.cmd'),guarded);
+}
+const p=yield {cwd:out,env:compilerEnvironment.environment,timeout:NATIVE_COMPILER_TIMEOUT_MS,maxBuffer:NATIVE_COMPILER_MAX_BUFFER,shellPin};
+fs.writeFileSync(path.join(out,'build.log'),(p.stdout??'')+(p.stderr??''));fs.writeFileSync(path.join(out,'build-process.json'),JSON.stringify({executable:shellPin?.path??'cmd.exe',...(shellPin?{shellPin}:{}),args:['/d','/c',path.join(out,'build.cmd')],cwd:out,nativeOptimization,compilerTemporaryDirectory:compilerEnvironment.temporary,timeoutMs:300000,startedAtUtc:compilerStartedAtUtc,finishedAtUtc:new Date().toISOString(),elapsedMs:performance.now()-compilerStarted,exitCode:p.status,signal:p.signal??null,error:p.error?.message??null,errorCode:p.error?.code??null,timedOut:p.error?.code==='ETIMEDOUT'},null,2)+'\n',{flag:'wx'});if(p.error||p.status!==0)throw Error('full native fixture compile failed '+p.status+' '+path.join(out,'build.log'));
+const closure=nativeCompilerInputClosure({records,externalToolFiles:offlineToolchain?.toolFiles,buildLog:(p.stdout??'')+(p.stderr??''),snapshotRoot:snapshot,generatedFiles:compiledGenerated.map(r=>r.path),requiredSources:[...expansionInputs,...mutatedHeaderInputs,...(publicPowerOwnerObservation?.receipt.bindings??[]).map(row=>row.source),...(productPolicySuccessor===undefined?[]:['native/virtual_start_protection.h']),'native/dsu_server.cpp','native/steam_original_recovery_engine.cpp',...records.filter(r=>r.path.startsWith('tools/')).map(r=>r.path)]});
 for(const r of compiledGenerated)if(sha(fs.readFileSync(r.path))!==r.sha256)throw Error('GENERATED_INPUT_CHANGED_DURING_COMPILE:'+r.path);
 
 for(const binding of policyGeneratedBindings){if(!closure.observedIncludePaths.includes(path.resolve(binding.path).toLowerCase()))throw Error('MSI_POLICY_GENERATED_HEADER_NOT_OBSERVED:'+binding.path);if(sha(fs.readFileSync(binding.path))!==binding.sha256)throw Error('MSI_POLICY_GENERATED_HEADER_CHANGED');}

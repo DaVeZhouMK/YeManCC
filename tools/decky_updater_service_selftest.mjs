@@ -1,16 +1,19 @@
 import vm from 'node:vm';import crypto from 'node:crypto';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 async function runUpdaterHostPowerCases({root,out,selection='all'}){
- const installCases=['read-sequence','native-sequence','handoff-sequence','denied-return','generation-change','metadata-only','healthy','legacy','stop','read-suspend-serial','native-suspend-serial','handoff-suspend-serial','held-game-read','held-power-read','held-power-read-readmission','submitted-install','native-readback-first','native-denial-first'];
- const observeCases=['observe-while-suspended','observe-merged-ready','observe-unsubscribed','observe-replaced','observe-readmission','observe-wake-read-failed','observe-wake-read-failed-unsubscribed','observe-wake-read-failed-resuspended'];
+ const installCases=['read-sequence','native-sequence','handoff-sequence','denied-return','generation-change','metadata-only','healthy','legacy','stop','read-suspend-serial','native-suspend-serial','handoff-suspend-serial','held-game-read','held-power-read','held-power-read-readmission','submitted-install','native-readback-first','native-denial-first','incomplete-ready'];
+ const observeCases=['observe-while-suspended','observe-merged-ready','observe-unsubscribed','observe-replaced','observe-readmission','observe-wake-read-failed','observe-wake-read-failed-unsubscribed','observe-wake-read-failed-resuspended','observe-wake-read-failed-twice','observe-wake-read-failed-in-flight','observe-wake-read-failed-first-in-flight'];
  const observing=selection==='observe'||observeCases.includes(selection),names=observing?observeCases:installCases;
  assert(selection==='all'||selection==='observe'||names.includes(selection),'Unknown updater host power case');
  fs.mkdirSync(out,{recursive:true});assert(!fs.existsSync(path.join(out,'HOST-POWER-RESULT.json')),'Raw result already exists');
+ const hostVersion=/export const APP_VERSION = "(\d+)\.\d+\.\d+"/.exec(fs.readFileSync(path.join(root,'src/version.ts'),'utf8'));
+ assert(hostVersion,'Fixture requires the current generated app version');
+ const installVersion=`${Number(hostVersion[1])+1}.0.0`;
  const req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),ports={
   'src/bridge/ipc.ts':"export const invoke=(...args)=>globalThis.__updaterHostPower.invoke(...args);export const on=(name,fn)=>globalThis.__updaterHostPower.on(name,fn);export class IpcRemoteError extends Error {}",
   'src/bridge/gamedetect.ts':"export const refreshGameStatusStrict=()=>globalThis.__updaterHostPower.readGame();",
   'src/bridge/gamePolicyTarget.ts':"export const isPolicyGameInitialized=()=>true;export const getPolicyGame=()=>globalThis.__updaterHostPower.game;export const subscribePolicyGameStatus=fn=>{globalThis.__updaterHostPower.gameListeners.add(fn);return()=>globalThis.__updaterHostPower.gameListeners.delete(fn)};",
-  'src/bridge/updateManager.ts':"export const updateSnapshot={phase:'downloaded',version:'0.0.40',sha256:'a'.repeat(64)};export const updateInfo={value:{version:'0.0.40',sha256:'a'.repeat(64)}};export const ensureUpdateManager=()=>Promise.resolve();export const checkForUpdate=()=>{throw Error('No updater check expected')};export const prepareUpdate=()=>{throw Error('No updater download expected')};export const downloadAndInstall=()=>globalThis.__updaterHostPower.install();",
+  'src/bridge/updateManager.ts':`const version=${JSON.stringify(installVersion)};export const updateSnapshot={phase:'downloaded',version,sha256:'a'.repeat(64)};export const updateInfo={value:{version,sha256:'a'.repeat(64)}};export const ensureUpdateManager=()=>Promise.resolve();export const checkForUpdate=()=>{throw Error('No updater check expected')};export const prepareUpdate=()=>{throw Error('No updater download expected')};export const downloadAndInstall=()=>globalThis.__updaterHostPower.install();`,
   'src/bridge/deckyMirrorExtensions.ts':"export const registerDeckyMirrorExtension=value=>{const h=globalThis.__updaterHostPower;assertUnique(h);h.extension=value;return()=>{if(h.extension===value)h.extension=null}};function assertUnique(h){if(h.extension)throw Error('Duplicate fixture extension')}",
  };
  if(observing){
@@ -27,11 +30,13 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
  const results=[];
  for(const name of names.filter(n=>selection==='all'||selection==='observe'||n===selection)){
   const events=new Map(),timers=new Map(),gameListeners=new Set(),gameGate=defer(),nativeGate=defer(),installGate=defer(),messages=[],observations=[];let serial=0,powerReads=0,installPowerReads=0,gameReads=0,installs=0,nativeSettled=false,host=null,release=null,m=null,error=null,oldPowerSignal;
-  const readbackFirst=name==='native-readback-first'||name==='native-denial-first';
+  const readbackFirst=name==='native-readback-first'||name==='native-denial-first'||name==='incomplete-ready';
   const reentrant=name.endsWith('-readmission');
   const heldRead=name==='held-game-read'||name==='held-power-read'||name==='held-power-read-readmission', splitPower=heldRead||name==='submitted-install'||readbackFirst;
   let current=fact();if(name==='legacy'){delete current.observedNotificationSequence;delete current.suspendSerial;}
-  const failedWakeRead=name.startsWith('observe-wake-read-failed'),cancelWakeRetry=failedWakeRead&&name!=='observe-wake-read-failed';
+  const failedWakeRead=name.startsWith('observe-wake-read-failed'),confirmedInFlight=name==='observe-wake-read-failed-in-flight',failedTwice=name.endsWith('-twice')||confirmedInFlight;
+  const confirmedDuringFirst=name==='observe-wake-read-failed-first-in-flight';
+  const cancelWakeRetry=failedWakeRead&&(name.endsWith('-unsubscribed')||name.endsWith('-resuspended'));
   const startsSuspended=name==='observe-while-suspended'||name==='observe-unsubscribed'||failedWakeRead;
   if(startsSuspended)current=fact(10,1,{phase:'suspended',inputReady:false,hardwareWritesAllowed:false,suspendSerial:1});
   const stateReads=[],unexpected=[],preflightSignals=new Set();let heldConfirmation;
@@ -60,7 +65,7 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
   }
   const baseline=m.getSharedPowerLifecycleDiagnostics(),baselineEvents=[...events.values()].reduce((n,s)=>n+s.size,0);
   const emit=value=>{current={...value};h.emit('power.lifecycleChanged',current)};
-  const peer={connection:'1',runId:'b'.repeat(32)},clientId='aabbccdd-1122-3344-5566-778899aabbcc',send=id=>h.extension.request({...peer,request:{command:'updater.request',runId:peer.runId,clientId,id,action:'install',version:'0.0.40',sha256:'a'.repeat(64)}});
+  const peer={connection:'1',runId:'b'.repeat(32)},clientId='aabbccdd-1122-3344-5566-778899aabbcc',send=id=>h.extension.request({...peer,request:{command:'updater.request',runId:peer.runId,clientId,id,action:'install',version:installVersion,sha256:'a'.repeat(64)}});
   try{
    release=m.onSharedPowerLifecycle(state=>{if(reentrant&&state.notificationPending)emit(fact(10,3));});await flush();assert.equal(m.getSharedPowerLifecycle().phase,startsSuspended?'suspended':'ready');
    host=m.startDeckyUpdaterHost(()=>true);h.extension.connected(peer);h.extension.request({...peer,request:{command:'updater.status',runId:peer.runId}});await flush();
@@ -79,6 +84,13 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
     observations.push({stage:'after-ready',stateReads:stateReads.length,source:m.getSharedPowerLifecycleDiagnostics()});
     assert.equal(stateReads.length,first+Number(!retired),'The admitted observer must read exactly once for its current scope');
     if(failedWakeRead){
+     if(confirmedDuringFirst){
+      const reads=powerReads;
+      h.emit('window.shown',{});await flush();
+      assert(powerReads>reads,'Same-scope Ready must be confirmed while the first status read is held');
+      assert.equal(stateReads.length,1,'Confirmation must not duplicate the first status read');
+      heldConfirmation=defer();
+     }
      if(cancelWakeRetry)heldConfirmation=defer();
      stateReads[0].reject(Error('first post-wake Native update-state read failed'));await flush();
      if(cancelWakeRetry){
@@ -93,6 +105,19 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
        assert.equal(stateReads.length,1,'A later Ready cannot revive the unsubscribed observer');
       }
      }else assert.equal(stateReads.length,2,'The same confirmed Ready must recover the failed read without a second broadcast');
+     if(confirmedDuringFirst){heldConfirmation.resolve(next);heldConfirmation=undefined;await flush();}
+     if(failedTwice){
+      if(confirmedInFlight){
+       for(let i=0;i<2;i++){h.emit('window.shown',{});await flush();}
+       assert.equal(stateReads.length,2,'A shared confirmation must not duplicate the in-flight status read');
+      }
+      stateReads[1].reject(Error('confirmed update-state read failed'));await flush();
+      if(!confirmedInFlight){
+       assert.equal(stateReads.length,2,'The observer must not start its own loop');
+       h.emit('window.shown',{});await flush();
+      }
+      assert.equal(stateReads.length,3,'A later shared Ready recheck must resume the failed status read');
+     }
     }
     if(cancelWakeRetry){
      assert(!messages.some(x=>x.view?.targetVersion==='99.0.0'));
@@ -110,7 +135,8 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
      if(!startsSuspended)stateReads[0].resolve(saved('100.0.0','obsolete-installer'));
      const duplicate={...next,publicationRevision:reentrant?4:3,notificationPending:false};
      emit(duplicate);emit(duplicate);h.emit('power.lifecycleChanged',fact());await flush();
-     assert.equal(stateReads.length,first+1+Number(failedWakeRead),'Metadata, duplicate Ready and stale Ready cannot issue a new read');
+     if(failedTwice){h.emit('window.shown',{});await flush();}
+     assert.equal(stateReads.length,first+1+Number(failedWakeRead)+Number(failedTwice),'Metadata, duplicate Ready and stale Ready cannot issue a new read');
      assert.equal(messages.length,sent,'Metadata and obsolete reply must not publish');
      assert(!messages.some(x=>x.view?.targetVersion==='100.0.0'),'Old installer state must never be shown');
     }
@@ -120,8 +146,8 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
     if(readbackFirst){
      const prior={...current},denied=name==='native-denial-first';
      gameGate.resolve(null);await flush();assert.equal(installPowerReads,1,'The original install must reach its Native read');
-     current=fact(11,2,{suspendSerial:1,...(denied?{phase:'suspending',inputReady:false,hardwareWritesAllowed:false}: {})});
-     nativeSettled=true;nativeGate.resolve({...current});await flush();
+     if(name!=='incomplete-ready')current=fact(11,2,{suspendSerial:1,...(denied?{phase:'suspending',inputReady:false,hardwareWritesAllowed:false}: {})});
+     nativeSettled=true;nativeGate.resolve(name==='incomplete-ready'?{...current,publicationRevision:undefined}:{...current});await flush();
      assert.equal(installs,0,'A newer Native fact cannot authorize the old explicit request');
      observations.push({stage:'native-readback-without-broadcast',source:m.getSharedPowerLifecycleDiagnostics(),installs});
      if(denied){
@@ -131,7 +157,7 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
      }
      send(3);await flush();
      assert.equal(installs,1,'A fresh confirmation must use the current Native scope');
-     assert.equal(gameReads,2);assert.equal(m.getSharedPowerLifecycle().suspendSerial,1);
+     assert.equal(gameReads,2);assert.equal(m.getSharedPowerLifecycle().suspendSerial,name==='incomplete-ready'?0:1);
      h.emit('power.lifecycleChanged',prior);send(1);await flush();
      assert.equal(installs,1,'A stale event and retransmitted request must not reinstall');
     }else if(splitPower){

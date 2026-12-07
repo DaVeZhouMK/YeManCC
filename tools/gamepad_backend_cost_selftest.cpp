@@ -295,15 +295,16 @@ static void testJson() {
     counters.msiGetDeviceState.record(17, kHresultFail, false);
     counters.msiGetDeviceState.record(18, 0, true);
     const auto window = json::parse(cost::windowJson<json>(counters).dump());
-    require(window.size() == 11 && window.at("schema") == "ymcc-gamepad-backend-cost-v2", "window schema");
-    require(window.at("resultCodeCapacityPerRoute") == 8, "window capacity");
-    require(window.at("measurement") == "steady_clock elapsed around calls; not thread CPU or pure hardware I/O", "measurement scope");
-    require(window.at("windowSemantics").get<std::string>().find("independent atomic counters may straddle emissions") != std::string::npos,
+    require(window.size() == 5 && window.at("schema") == "ymcc-gamepad-backend-cost-v3", "window schema");
+    const auto description = cost::windowDescriptionV3<json>();
+    require(description.at("resultCodeCapacityPerRoute") == 8, "window capacity");
+    require(description.at("measurement") == "steady_clock elapsed around calls; not thread CPU or pure hardware I/O", "measurement scope");
+    require(description.at("windowSemantics").get<std::string>().find("independent atomic counters may straddle emissions") != std::string::npos,
             "window semantics documentation");
-    require(window.at("resultCodeAssignment").get<std::string>().find("assignments retained across drains") != std::string::npos,
+    require(description.at("resultCodeAssignment").get<std::string>().find("assignments retained across drains") != std::string::npos,
             "lifetime assignment documentation");
-    require(window.at("coverage").get<std::string>().find("lifecycle target probes excluded") != std::string::npos &&
-            window.at("msiCanonicalSnapshot").get<std::string>().find("no new device call") != std::string::npos, "coverage fields");
+    require(description.at("coverage").get<std::string>().find("lifecycle target probes excluded") != std::string::npos &&
+            description.at("msiCanonicalSnapshot").get<std::string>().find("no new device call") != std::string::npos, "coverage fields");
     require(window.at("xinputWrappers").size() == 4, "JSON source count");
     for (std::size_t source = 0; source < 4; ++source) {
         const auto& byPurpose = window.at("xinputWrappers").at(sources[source]);
@@ -332,17 +333,27 @@ static void testJson() {
     const auto checkEmptyToken = [](const json& value) {
         require(value.is_number_unsigned() && value == 0 && value.dump() == "0", "explicit empty route token");
     };
-    for (const auto* source : sources)
-        for (const auto* purpose : purposes)
-            for (const auto* api : {"canonical", "ordinal100"}) checkEmptyToken(next.at("xinputWrappers").at(source).at(purpose).at(api));
+    require(next.at("xinputWrappers").is_object() && next.at("xinputWrappers").empty(), "explicit empty wrapper matrix");
     for (const auto* field : {"system32Diagnostic", "msiPoll", "msiGetDeviceState"}) checkEmptyToken(next.at(field));
     cost::Snapshot stale{};
     stale.lastOtherCode = kU32Max;
     stale.resultCodes.front().code = kHresultFail;
     emptyJson(cost::snapshotJson<json>(stale));
     checkEmptyToken(cost::compactSnapshotJson<json>(stale));
+    auto& skew = counters.xinput[cost::Counters::route(2, 1, true)];
+    skew.record(17, kHresultFail, false);
+    counters.xinput[cost::Counters::route(0, 0, false)].record(23, 0, true);
+    const auto sparse = cost::windowJson<json>(counters);
+    require(sparse.at("xinputWrappers").size() == 2 &&
+            sparse.at("xinputWrappers").at("ui-timer").at("discovery").size() == 1 &&
+            sparse.at("xinputWrappers").at("ui-timer").at("discovery").at("ordinal100").at("nonSuccess") == 1 &&
+            sparse.at("xinputWrappers").at("bus").at("realtime").at("canonical").at("success") == 1, "sparse mixed routes");
+    cost::Snapshot independentlyDrained{};
+    independentlyDrained.nonSuccess = 1;
+    require(cost::compactSnapshotJson<json>(independentlyDrained).at("nonSuccess") == 1, "zero n is not empty");
     suite("actual vendored-JSON adapter, unsigned HRESULTs, all route/system/MSI fields", before,
-          {{"histogramSample", row}, {"windowSample", window}, {"emptyWindowSample", next}});
+          {{"histogramSample", row}, {"windowDescriptionV3", description}, {"windowSample", window},
+           {"emptyWindowSample", next}, {"sparseWindowSample", sparse}});
 }
 
 struct Collected {
@@ -619,7 +630,7 @@ static json jsonBenchmark(unsigned iterations, unsigned trials) {
                         {"outputBytesPerEmission", sortedBytes[sortedBytes.size() / 2]}, {"outputByteSamples", bytes},
                         {"emissionsPerSecondForContext", 1}, {"sample", sample}};
     }
-    report["scope"] = "Bounded actual windowJson<json> construction/drain and separate compact dump wall elapsed; all 24 routes emitted, including zero routes, plus system32/MSI; no logging, disk, product, device I/O or whole-process CPU measurement.";
+    report["scope"] = "Bounded actual windowJson<json> construction/drain and separate compact dump wall elapsed; all 24 routes drained, empty wrapper routes omitted; no logging, disk, product, device I/O or whole-process CPU measurement.";
     report["method"] = "8 warmup matrices; per-construction clock brackets exclude counter initialization/seeding, equality check and destruction; dump batches reuse a representative immutable JSON value and include string allocation/destruction; output bytes are compact UTF-8 JSON without newline.";
     return report;
 }

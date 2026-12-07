@@ -449,6 +449,10 @@ static std::mutex g_gameValvePublishMx;
 static json nativeGameTargetJson(const NativeGameValveSnapshot& target);
 static unsigned long long g_gameValveSettledGeneration=0;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>>g_gameValveObservation;
+static std::atomic<bool> g_desktopMouseFeeding{false};
+static void desktopMouseBoundary() {}
+static void mousePolicyWakeConfirmedGame() { ports::step(); }
+static void nativeValveStoreObservation(const NativeGameValveSnapshot&,const NativeGameValveSnapshot*);
 @@CURRENT_PUBLISHER@@
 @@CURRENT_FUNCTIONS@@
 }

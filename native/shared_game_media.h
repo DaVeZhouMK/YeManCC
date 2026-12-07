@@ -27,6 +27,7 @@
 #include "shared_game_media_scan_projection.h"
 #include "shared_game_media_power.h"
 #include "custom-steam-library/custom_steam_library_identity_cache.h"
+#include "custom-steam-library/custom_steam_library_console_video.h"
 #pragma comment(lib, "bcrypt.lib")
 namespace ymcc::media {
 using Json = nlohmann::json;
@@ -122,8 +123,10 @@ inline std::string normalized(const std::string& v) { auto p=wide(v);std::replac
 inline std::string digestKey(const std::string& s) { uint64_t n=1469598103934665603ull;for(unsigned char c:s){n^=c;n*=1099511628211ull;}std::ostringstream o;o<<std::hex<<n;return o.str(); }
 inline bool safeKey(const std::string& s) { return !s.empty()&&s.size()<=100&&std::all_of(s.begin(),s.end(),[](unsigned char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-';}); }
 inline Json cadenceRecord(frameProbe::Cadence cadence) {
-    return {{"schema",frameProbe::cadenceSchema},{"samples",cadence.samples},{"timescale",cadence.timescale},
+    Json value={{"schema",frameProbe::cadenceSchema},{"samples",cadence.samples},{"timescale",cadence.timescale},
         {"ticks",cadence.ticks},{"exceeds30",cadence.exceeds30()}};
+    if(cadence.width&&cadence.height){value["width"]=cadence.width;value["height"]=cadence.height;}
+    return value;
 }
 inline Json parseMediaBytes(const std::string& bytes){
     auto document=Json::parse(bytes.begin(),bytes.end());
@@ -132,10 +135,14 @@ inline Json parseMediaBytes(const std::string& bytes){
 }
 template<class Parsed,class Bytes>
 inline auto readMediaObserved(const fs::path& p,Parsed&& parsed,Bytes&& fromBytes) {
-    const auto disk=custom_steam_library::ioPath(p);std::error_code ec;const bool exists=fs::exists(disk,ec);
-    if(ec)throw std::runtime_error("media-index-unreadable");if(!exists)return parsed(Json::object());
+    const auto disk=custom_steam_library::ioPath(p);std::error_code ec;
     const auto size=fs::file_size(disk,ec);
-    if(ec||size>16*1024*1024)throw std::runtime_error("media-index-unreadable");
+    if(ec){
+        const bool exists=fs::exists(disk,ec);
+        if(!ec&&!exists)return parsed(Json::object());
+        throw std::runtime_error("media-index-unreadable");
+    }
+    if(size>16*1024*1024)throw std::runtime_error("media-index-unreadable");
     // Keep this buffer alive until the stream closes, including the fallback.
     std::unique_ptr<char[]> ioBuffer;
     std::ifstream in(disk,std::ios::binary);if(!in)throw std::runtime_error("media-index-unreadable");
@@ -179,18 +186,69 @@ inline void bindMediaPowerPreference(const fs::path& root){
     if(bound.contains(key))return;refreshMediaPowerPreference(root);bound.insert(key);
 }
 struct Lock { HANDLE value=nullptr;explicit Lock(const fs::path& root,DWORD timeout=10000){auto name=L"Local\\YMCC-SharedMedia-"+wide(digestKey(normalized(utf8(fs::absolute(root).wstring()))));value=CreateMutexW(nullptr,FALSE,name.c_str());if(!value)throw std::runtime_error("media-lock-unavailable");auto result=WaitForSingleObject(value,timeout);if(result!=WAIT_OBJECT_0&&result!=WAIT_ABANDONED){CloseHandle(value);value=nullptr;throw std::runtime_error("media-owner-busy");}}~Lock(){if(value){ReleaseMutex(value);CloseHandle(value);}}Lock(const Lock&)=delete; };
-inline void atomicWrite(const fs::path& p,const Json& j) { fs::create_directories(custom_steam_library::ioPath(p.parent_path()));auto tmp=p;tmp+=L".tmp."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetTickCount64());const auto temporary=custom_steam_library::ioPath(tmp),disk=custom_steam_library::ioPath(p);{std::ofstream o(temporary,std::ios::binary|std::ios::trunc);o<<j.dump(2);o.flush();if(!o)throw std::runtime_error("media-write-failed");}if(!MoveFileExW(temporary.c_str(),disk.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){std::error_code e;fs::remove(temporary,e);throw std::runtime_error("media-publish-failed");} }
+inline void requireCommitCurrent(const std::function<bool()>& current) {if(current&&!current())throw std::runtime_error("media-power-superseded");}
+inline void atomicWrite(const fs::path& p,const Json& j,const std::function<bool()>& current={}) {
+    requireCommitCurrent(current);
+    fs::create_directories(custom_steam_library::ioPath(p.parent_path()));auto tmp=p;tmp+=L".tmp."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetTickCount64());const auto temporary=custom_steam_library::ioPath(tmp),disk=custom_steam_library::ioPath(p);
+    try {
+        {std::ofstream o(temporary,std::ios::binary|std::ios::trunc);o<<j.dump(2);o.flush();if(!o)throw std::runtime_error("media-write-failed");}
+        requireCommitCurrent(current);
+        if(!MoveFileExW(temporary.c_str(),disk.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("media-publish-failed");
+    } catch(...) {std::error_code e;fs::remove(temporary,e);throw;}
+}
 inline std::string randomId() { unsigned char b[16];if(BCryptGenRandom(nullptr,b,sizeof b,BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)throw std::runtime_error("media-entropy-unavailable");std::string r;for(auto c:b){r+="0123456789abcdef"[c>>4];r+="0123456789abcdef"[c&15];}return r; }
 inline std::string mediaKind(const fs::path& p) { std::ifstream in(custom_steam_library::ioPath(p),std::ios::binary);if(!in)throw std::runtime_error("media-storage-unavailable");unsigned char b[16]{};in.read(reinterpret_cast<char*>(b),sizeof b);if(in.bad())throw std::runtime_error("media-storage-unavailable");auto n=in.gcount();if(n>=8&&b[4]=='f'&&b[5]=='t'&&b[6]=='y'&&b[7]=='p')return "mp4";if(n>=4&&b[0]==0x1a&&b[1]==0x45&&b[2]==0xdf&&b[3]==0xa3)return "webm";if(n>=8&&b[0]==0x89&&b[1]=='P'&&b[2]=='N'&&b[3]=='G')return "png";if(n>=3&&b[0]==0xff&&b[1]==0xd8&&b[2]==0xff)return "jpg";if(n>=12&&b[0]=='R'&&b[1]=='I'&&b[2]=='F'&&b[3]=='F'&&b[8]=='W'&&b[9]=='E'&&b[10]=='B'&&b[11]=='P')return "webp";if(n>=2&&b[0]=='B'&&b[1]=='M')return "bmp";if(n>=4&&b[0]==0&&b[1]==0&&b[2]==1&&b[3]==0)return "ico";throw std::runtime_error("media-unsupported-container"); }
 inline std::string processBirthToken(DWORD pid){HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!process)return {};FILETIME created{},exit{},kernel{},user{};const bool ok=GetProcessTimes(process,&created,&exit,&kernel,&user)!=FALSE;CloseHandle(process);if(!ok)return {};ULARGE_INTEGER value{};value.LowPart=created.dwLowDateTime;value.HighPart=created.dwHighDateTime;return std::to_string(value.QuadPart);}
-inline bool leaseOwnerGone(const Json& entry){const auto pid=entry.value("leasePid",DWORD{0});if(!pid)return false;HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);if(!process)return GetLastError()==ERROR_INVALID_PARAMETER;const bool exited=WaitForSingleObject(process,0)==WAIT_OBJECT_0;CloseHandle(process);if(exited)return true;const auto birth=processBirthToken(pid);return !birth.empty()&&!entry.value("leaseBirth",std::string{}).empty()&&birth!=entry.value("leaseBirth",std::string{});}
+inline bool leaseOwnerGone(const Json& entry){
+    const auto pid=entry.value("leasePid",DWORD{0});if(!pid)return false;
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+    if(!process)return GetLastError()==ERROR_INVALID_PARAMETER;
+    if(WaitForSingleObject(process,0)==WAIT_OBJECT_0){CloseHandle(process);return true;}
+    FILETIME created{},exit{},kernel{},user{};
+    const bool ok=GetProcessTimes(process,&created,&exit,&kernel,&user)!=FALSE;
+    CloseHandle(process);
+    if(!ok)return false;
+    const auto expected=entry.value("leaseBirth",std::string{});
+    if(expected.empty())return false;
+    ULARGE_INTEGER value{};value.LowPart=created.dwLowDateTime;value.HighPart=created.dwHighDateTime;
+    return std::to_string(value.QuadPart)!=expected;
+}
+inline const custom_steam_library::console_video::Offer* localConsoleOffer(const Json& target) {
+    namespace console=custom_steam_library::console_video;
+    const fs::path executable(wide(stringField(target,"executable"))),directory(wide(stringField(target,"gameDirectory")));
+    if(!executable.is_absolute()||!directory.is_absolute()||normalized(utf8(executable.extension().wstring()))!=".exe")return nullptr;
+    for(const auto& path:{executable,directory})for(const auto& part:path)if(part==L".."||part==L".")return nullptr;
+    const auto base=normalized(utf8(directory.wstring()));
+    if(!normalized(utf8(executable.wstring())).starts_with(base+"\\"))return nullptr;
+    const auto* game=console::matchLocalGame(utf8(directory.filename().wstring()),utf8(executable.stem().wstring()));
+    if(game)for(const auto& offer:console::offers)if(&offer.game==game&&offer.provider!="motionbgs")return &offer;
+    return nullptr;
+}
 inline Json identityWorkerArguments(const std::string& executable,const fs::path& output){
     if(executable.empty()||!output.is_absolute())throw std::runtime_error("media-identity-arguments-invalid");
     return Json::array({executable,"--steam-identity-only",utf8(output.wstring())});
 }
+inline constexpr int64_t rendererOfferMs=12000;
+
 class Store {
     friend class downloads::Queue;
     fs::path root_;
+    // Serialized with begin/claim/cancel by the existing root lock. IPC uses one Store per process.
+    std::map<std::pair<std::string,std::string>,ULONGLONG> rendererCancellations_;
+    ULONGLONG rendererCancellationOverflowUntil_=0;
+    void pruneRendererCancellations(ULONGLONG tick){
+        std::erase_if(rendererCancellations_,[tick](const auto& item){return item.second<=tick;});
+    }
+    void rememberRendererCancellation(const std::string& key,const std::string& id){
+        constexpr size_t limit=512;
+        const auto tick=GetTickCount64(),until=tick+rendererOfferMs;
+        pruneRendererCancellations(tick);
+        const auto identity=std::pair{key,id};
+        if(auto found=rendererCancellations_.find(identity);found!=rendererCancellations_.end())found->second=until;
+        else if(rendererCancellations_.size()<limit)rendererCancellations_.emplace(identity,until);
+        // Do not forget a still-live cancel under overload. Cleanup remains available.
+        else rendererCancellationOverflowUntil_=until;
+    }
     fs::path index()const{return root_/L"config"/L"game-media.json";}
     std::shared_ptr<const Json> readInventoryState()const{
         const auto build=[](Json document){return std::make_shared<const Json>(std::move(document));};
@@ -233,6 +291,10 @@ class Store {
         }
         if(!e.contains("manualSlots"))e["manualSlots"]=Json::object();
         if(!e.contains("deletedSlots"))e["deletedSlots"]=Json::object();
+        // Older automatic console downloads stored provenance only on the entry.
+        if(stringField(e,"source")=="console"&&!e["manualSlots"].value("dynamic",false)&&
+           !e["deletedSlots"].value("dynamic",false)&&e["assets"].contains("dynamic")&&e["assets"]["dynamic"].is_object())
+            e["assets"]["dynamic"]["consoleAutomatic"]=true;
         if(!e.value("refreshRequested",false)&&pendingMediaRefresh(e,"dynamic")){e["refreshRequested"]=true;e["refreshSlot"]="dynamic";}
         static const Json defaultPlayback={{"start",8},{"end",38},{"fit","cover"}};
         if(!e.contains("playback"))e["playback"]=defaultPlayback;
@@ -253,7 +315,7 @@ class Store {
         e["manual"]=e["manualSlots"].value(chosen,false);
     }
     static Json normalizeEntry(Json e){normalizeEntryInPlace(e);return e;}
-    static void releasePreparation(Json& e){e["taskId"]="";e["leaseUntil"]=0;e["taskSlots"]=Json::array();}
+    static void releasePreparation(Json& e){e["taskId"]="";e["leaseUntil"]=0;e["taskSlots"]=Json::array();e.erase("rendererLeaseId");e.erase("rendererLeaseScope");e.erase("rendererLeaseClaimed");}
     static std::string canonicalKey(const Json& j,const Json& args){auto key=keyFor(args);for(int n=0;n<4;n++){if(!j.contains("aliases")||!j["aliases"].contains(key))return key;const auto next=j["aliases"][key].get<std::string>();if(!safeKey(next)||next==key)throw std::runtime_error("media-alias-invalid");key=next;}throw std::runtime_error("media-alias-cycle");}
     static Json normalizeDocument(Json j,Json* original=nullptr){
         if(!j.contains("entries"))j["entries"]=Json::object();
@@ -288,10 +350,13 @@ class Store {
         const auto* entries=&document->at("entries");
         return {std::move(document),entries};
     }
-    void save(Json& j){
-        j.erase("_mediaChanged");j["schemaVersion"]=1;j["revision"]=j.value("revision",uint64_t{0})+1;j["updatedAt"]=now();atomicWrite(index(),j);
-        for(const auto* role:{L"main",L"library"}){
-            const auto name=L"Local\\YMCC-MediaChanged-"+wide(digestKey(normalized(utf8(fs::absolute(root_).wstring()))))+L"-"+role;
+    void save(Json& j,const std::function<bool()>& current={}){
+        j.erase("_mediaChanged");j["schemaVersion"]=1;j["revision"]=j.value("revision",uint64_t{0})+1;j["updatedAt"]=now();
+        // After the durable replacement only best-effort Win32 notifications remain.
+        const auto prefix=L"Local\\YMCC-MediaChanged-"+wide(digestKey(normalized(utf8(fs::absolute(root_).wstring()))))+L"-";
+        const std::array<std::wstring,2> events{prefix+L"main",prefix+L"library"};
+        atomicWrite(index(),j,current);
+        for(const auto& name:events){
             HANDLE event=OpenEventW(EVENT_MODIFY_STATE,FALSE,name.c_str());if(event){SetEvent(event);CloseHandle(event);}
         }
     }
@@ -617,16 +682,24 @@ private:
         }catch(...){return Json::object();}
     }
 public:
-    Json registerEntry(const Json& a){
+    Json registerEntry(const Json& a,const std::function<bool()>& current={}){
         if(!workDemand::allowed(a))return steamDemand::inactive();
-        Lock lock(root_);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto key=canonicalKey(j,a);const bool exists=j["entries"].contains(key);auto e=seed(j,a);
+        requireCommitCurrent(current);
+        Lock lock(root_);requireCommitCurrent(current);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto key=canonicalKey(j,a);const bool exists=j["entries"].contains(key);auto e=seed(j,a);
         const bool changed=adoptStatic(e);if(changed){e["bindingRevision"]=e.value("bindingRevision",uint64_t{0})+1;releasePreparation(e);}
-        e=normalizeEntry(e);if(!exists||changed||j.value("_mediaChanged",false)){j["entries"][key]=e;workDemand::require(a);save(j);}return e;
+        e=normalizeEntry(e);if(!exists||changed||j.value("_mediaChanged",false)){j["entries"][key]=e;workDemand::require(a);save(j,current);}return e;
     }
-    Json begin(const Json& a,const std::string& manualRequest={}){
+    Json begin(const Json& a,const std::string& manualRequest={},const std::function<bool()>& current={},const std::string& rendererId={},int64_t rendererDeadline=0){
         if(!workDemand::allowed(a))return steamDemand::inactive();
-        Lock lock(root_);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto originalKey=keyFor(a);const bool existed=j["entries"].contains(canonicalKey(j,a));auto e=seed(j,a);const bool adopted=adoptStatic(e);if(adopted){e["bindingRevision"]=e.value("bindingRevision",uint64_t{0})+1;releasePreparation(e);}e=normalizeEntry(e);
-        const bool revoked=(!powerPolicy::allowed(e)||steamDemand::steam(e)&&e.value("leaseUntil",int64_t{0})>0&&!e.value("taskId",std::string{}).empty()&&e.value("leasePid",DWORD{0})==GetCurrentProcessId()&&!workDemand::allowed(e));
+        Lock lock(root_);requireCommitCurrent(current);if(!workDemand::allowed(a))return steamDemand::inactive();const auto originalKey=keyFor(a);
+        if(!rendererId.empty()){
+            const auto tick=GetTickCount64();pruneRendererCancellations(tick);
+            if(rendererCancellations_.contains({originalKey,rendererId}))throw std::runtime_error("media-lease-request-cancelled");
+            if(rendererCancellationOverflowUntil_>tick)throw std::runtime_error("media-lease-cancellation-busy");
+        }
+        auto j=document();const bool existed=j["entries"].contains(canonicalKey(j,a));auto e=seed(j,a);const bool adopted=adoptStatic(e);if(adopted){e["bindingRevision"]=e.value("bindingRevision",uint64_t{0})+1;releasePreparation(e);}e=normalizeEntry(e);
+        const bool retiredRenderer=!rendererId.empty()&&e.contains("rendererLeaseScope")&&e.value("leasePid",DWORD{0})==GetCurrentProcessId()&&e["rendererLeaseScope"]!=a.at("powerScope");
+        const bool revoked=(retiredRenderer||!powerPolicy::allowed(e)||steamDemand::steam(e)&&e.value("leaseUntil",int64_t{0})>0&&!e.value("taskId",std::string{}).empty()&&e.value("leasePid",DWORD{0})==GetCurrentProcessId()&&!workDemand::allowed(e));
         if(revoked){releasePreparation(e);e["status"]=e.value("ready",false)?"ready":"missing";}
         const bool retryOnce=safeKey(manualRequest)&&e.value("lastManualRetry",std::string{})!=manualRequest;
         Json slots=Json::array();for(const auto* slot:{"dynamic","static"}){
@@ -634,7 +707,7 @@ public:
             const bool refresh=pendingMediaRefresh(e,slot)||(std::string(slot)=="dynamic"&&a.value("videoQualityPolicy",0)>=videoQualityPolicy&&needsVideoQualityUpgrade(e,now()));
             if((!exists||refresh)&&!e["deletedSlots"].value(slot,false)&&(!e["manualSlots"].value(slot,false)||refresh)&&!(e.value(std::string(slot)=="dynamic"?"videoUnavailableUntil":"staticUnavailableUntil",int64_t{0})>now()&&!refresh&&!retryOnce))slots.push_back(slot);
         }
-        const auto returnExisting=[&](){if(!existed||adopted||revoked||j.value("_mediaChanged",false)){j["entries"][e["key"].get<std::string>()]=e;workDemand::require(a);save(j);}e["acquired"]=false;return e;};
+        const auto returnExisting=[&](){if(!existed||adopted||revoked||j.value("_mediaChanged",false)){j["entries"][e["key"].get<std::string>()]=e;workDemand::require(a);save(j,current);}e["acquired"]=false;return e;};
         if(e.value("deleted",false)||slots.empty())return returnExisting();
         if((e.value("leaseUntil",int64_t{0})>now()&&!leaseOwnerGone(e))||(e.value("retryAt",int64_t{0})>now()&&!retryOnce))return returnExisting();
         if(retryOnce){e["lastManualRetry"]=manualRequest;e["retryAt"]=0;e["attempts"]=0;e["error"]="";}
@@ -642,9 +715,11 @@ public:
         if(steamDemand::steam(a)){e["demandEpoch"]=a["demandEpoch"];e["demandRevision"]=a["demandRevision"];}else{e.erase("demandEpoch");e.erase("demandRevision");}
         if(!e.value("refreshRequested",false)&&pendingMediaRefresh(e,"dynamic")){e["refreshRequested"]=true;e["refreshSlot"]="dynamic";}
         powerPolicy::stamp(e);e["demandConsumer"]=a.value("demandConsumer",std::string{"library"});e["taskId"]=randomId();e["taskSlots"]=slots;e["leasePid"]=GetCurrentProcessId();e["leaseBirth"]=processBirthToken(GetCurrentProcessId());e["leaseUntil"]=now()+600000;e["status"]="pending";e["updatedAt"]=now();
+        e.erase("rendererLeaseId");e.erase("rendererLeaseScope");e.erase("rendererLeaseClaimed");
+        if(!rendererId.empty()){e["rendererLeaseId"]=rendererId;e["rendererLeaseScope"]=a.at("powerScope");e["rendererLeaseClaimed"]=false;e["leaseUntil"]=rendererDeadline;}
         if(e.value("name",std::string{}).empty())e["name"]=a.value("name",std::string{});
         if(e.value("executable",std::string{}).empty())e["executable"]=a.value("executable",std::string{});
-        j["entries"][e["key"].get<std::string>()]=e;workDemand::require(a);workDemand::require(e);save(j);e["acquired"]=true;return e;
+        j["entries"][e["key"].get<std::string>()]=e;workDemand::require(a);workDemand::require(e);save(j,current);e["acquired"]=true;return e;
     }
 private:
     static fs::path canonicalAssetPath(const fs::path& input){
@@ -687,12 +762,20 @@ public:
         const auto selected=entry.find("asset");if(selected==entry.end()||!selected->is_object())return Json::object();
         return readyPlayback30(*selected);
     }
+    static bool consolePlaybackNeeds720(const Json& asset) {
+        if(!asset.value("consoleAutomatic",false)||stringField(asset,"extension")!="mp4")return false;
+        const auto cadence=asset.find("cadence");
+        if(cadence!=asset.end()&&cadence->is_object()&&steamDemand::integer(*cadence,"width",65535,true)&&
+            steamDemand::integer(*cadence,"height",65535,true))return (*cadence)["width"]>1280||(*cadence)["height"]>720;
+        return !asset.value("consoleDimensionsChecked",false);
+    }
     // This only decides whether to look for an optional optimization.
     static bool originalWallpaperNeedsPlayback30(const Json& entry) {
         const auto selected=entry.find("asset");
         if(selected==entry.end()||stringField(*selected,"kind")!="video"||preferredVideoHeight(entry)==1080)return false;
         const auto ext=stringField(*selected,"extension");
         if(ext!="mp4"&&ext!="webm")return false;
+        if(consolePlaybackNeeds720(*selected))return true;
         const auto cadence=selected->find("cadence");
         return cadence==selected->end()||!cadence->is_object()||
                !cadence->contains("schema")||(*cadence)["schema"]!=frameProbe::cadenceSchema||
@@ -743,7 +826,9 @@ public:
         if(!current)return false;
         auto row=*current;auto& original=row["assets"]["dynamic"];
         const auto value=cadenceRecord(cadence);
-        if(original.value("cadence",Json::object())==value)return true;
+        const bool recordDimensions=original.value("consoleAutomatic",false)&&!original.value("consoleDimensionsChecked",false);
+        if(!recordDimensions&&original.value("cadence",Json::object())==value)return true;
+        if(recordDimensions)original["consoleDimensionsChecked"]=true;
         original["cadence"]=value;raw["entries"][claim["key"].get<std::string>()]=normalizeEntry(std::move(row));
         check();save(raw);return true;
     }
@@ -753,7 +838,7 @@ public:
         std::error_code ec;
         if(!fs::is_regular_file(fs::symlink_status(disk,ec))||ec)throw std::runtime_error("media-playback30-file-invalid");
         const auto cadence=frameProbe::inspectMp4(disk);
-        if(!sourceCadence.exceeds30()||!cadence||cadence.exceeds30()||cadence.averageFps()<29.99||cadence.samples!=encodedFrames||
+        if(!sourceCadence||!cadence||cadence.exceeds30()||cadence.averageFps()<29.99||cadence.samples!=encodedFrames||
            std::abs(double(sourceCadence.ticks)/sourceCadence.timescale-double(cadence.ticks)/cadence.timescale)>0.035)
             throw std::runtime_error("media-playback30-cadence-invalid");
         const auto bytes=fs::file_size(disk,ec);
@@ -762,6 +847,9 @@ public:
         if(!current||!playback30Selection(*current).empty())return false;
         capacity::require(root_,bytes,true);
         auto row=*current;auto& original=row["assets"]["dynamic"];
+        const bool resize=consolePlaybackNeeds720(original)&&sourceCadence.exceeds720();
+        if((!sourceCadence.exceeds30()&&!resize)||(resize&&(!cadence.width||!cadence.height||cadence.exceeds720())))
+            throw std::runtime_error("media-playback30-format-invalid");
         const auto id=randomId();const Json newAsset={{"id",id},{"revision",id},{"extension","mp4"},
             {"kind","video"},{"mime","video/mp4"},{"bytes",bytes},{"cadence",cadenceRecord(cadence)}};
         const auto destination=custom_steam_library::ioPath(assetPath(newAsset));
@@ -788,69 +876,107 @@ private:
             id==claim.value("id",std::string{})&&revision==claim.value("revision",std::string{})?&*row:nullptr;
     }
 public:
-    Json publish(const Json& a,const fs::path& source,bool manual){
+    Json publish(const Json& a,const fs::path& source,bool manual,const std::function<bool()>& current={}){
+        requireCommitCurrent(current);
         if(manual)steamDemand::require(a);else workDemand::require(a);
         const auto ext=mediaKind(source);std::error_code ec;const auto bytes=fs::file_size(custom_steam_library::ioPath(source),ec);if(ec||bytes==0||bytes>capacity::maxAssetBytes)throw std::runtime_error("media-size-invalid");
         const auto slot=ext=="mp4"||ext=="webm"?"dynamic":"static";
         if(a.contains("slot")&&a.value("slot",std::string{})!=slot)throw std::runtime_error("media-slot-container-mismatch");
         const auto cadence=ext=="mp4"?frameProbe::inspectMp4(custom_steam_library::ioPath(source)):frameProbe::Cadence{};
-        Lock lock(root_);if(manual)steamDemand::require(a);else workDemand::require(a);auto j=document();auto e=seed(j,a);if(!manual)workDemand::require(e);const auto expected=a.value("bindingRevision",uint64_t{0});
+        Lock lock(root_);requireCommitCurrent(current);if(manual)steamDemand::require(a);else workDemand::require(a);auto j=document();auto e=seed(j,a);if(!manual)workDemand::require(e);const auto expected=a.value("bindingRevision",uint64_t{0});
         if(expected!=e.value("bindingRevision",uint64_t{0})||(!manual&&(e["manualSlots"].value(slot,false)||e["deletedSlots"].value(slot,false)||e.value("taskId",std::string{})!=a.value("taskId",std::string{}))))throw std::runtime_error("media-stale-publication");
         if(manual&&std::string(slot)=="static")e["libraryStaticSource"]=localStatic(e.value("executable",std::string{}),e.value("gameDirectory",std::string{}));
         const auto id=randomId();Json asset={{"id",id},{"revision",id},{"extension",ext},{"kind",std::string(slot)=="dynamic"?"video":"image"},{"mime",ext=="mp4"?"video/mp4":ext=="webm"?"video/webm":ext=="jpg"?"image/jpeg":"image/"+ext},{"bytes",bytes}};
         if(cadence)asset["cadence"]=cadenceRecord(cadence);
+        if(!manual&&std::string_view(slot)=="dynamic"&&a.value("consoleAutomatic",false)){
+            asset["consoleAutomatic"]=true;
+            if(cadence)asset["consoleDimensionsChecked"]=true;
+        }
         if(!manual&&std::string(slot)=="dynamic"&&a.value("videoQualityPolicy",0)>=videoQualityPolicy){asset["qualityPolicy"]=videoQualityPolicy;asset["targetHeight"]=preferredVideoHeight(e);if(a.value("selectedHeight",0)>0)asset["selectedHeight"]=a["selectedHeight"];}
         capacity::require(root_,bytes,!manual);
-        const auto path=assetPath(asset);fs::create_directories(custom_steam_library::ioPath(path.parent_path()));fs::copy_file(custom_steam_library::ioPath(source),custom_steam_library::ioPath(path),fs::copy_options::none);
-        try{if(manual)steamDemand::require(a);else{workDemand::require(a);workDemand::require(e);}}catch(...){fs::remove(custom_steam_library::ioPath(path),ec);throw;}
-        e["assets"][slot]=asset;e["invalidSlots"].erase(slot);e["manualSlots"][slot]=manual;e["deletedSlots"][slot]=false;e["bindingRevision"]=expected+1;e["manual"]=e["manualSlots"].value(e["wallpaperMode"].get<std::string>(),false);e["deleted"]=false;
-        if(e.contains("taskSlots")){Json remaining=Json::array();for(const auto& value:e["taskSlots"])if(value!=slot)remaining.push_back(value);e["taskSlots"]=remaining;}
-        if(pendingMediaRefresh(e,slot))setMediaRefresh(e,slot,false);
-        if(manual){releasePreparation(e);if(std::string(slot)=="dynamic")e.erase("selectedVideo");}
-        e["status"]="ready";e["retryAt"]=0;e["error"]="";e["updatedAt"]=now();e["source"]=manual?"manual":"steam";if(!manual&&a.value("verified",false))e["identityVerified"]=true;
-        if(!manual&&!a.value("name",std::string{}).empty())e["name"]=a.value("name",std::string{});
-        if(!manual&&a.contains("legacySourceFingerprint"))e["legacySourceFingerprint"]=a["legacySourceFingerprint"];
-        e=normalizeEntry(e);j["entries"][e["key"].get<std::string>()]=e;
-        try{save(j);}catch(...){fs::remove(custom_steam_library::ioPath(path),ec);throw;}return e;
+        requireCommitCurrent(current);
+        const auto path=assetPath(asset),destination=custom_steam_library::ioPath(path);fs::create_directories(custom_steam_library::ioPath(path.parent_path()));fs::copy_file(custom_steam_library::ioPath(source),destination,fs::copy_options::none);
+        try{
+            if(manual)steamDemand::require(a);else{workDemand::require(a);workDemand::require(e);}
+            e["assets"][slot]=asset;e["invalidSlots"].erase(slot);e["manualSlots"][slot]=manual;e["deletedSlots"][slot]=false;e["bindingRevision"]=expected+1;e["manual"]=e["manualSlots"].value(e["wallpaperMode"].get<std::string>(),false);e["deleted"]=false;
+            if(e.contains("taskSlots")){Json remaining=Json::array();for(const auto& value:e["taskSlots"])if(value!=slot)remaining.push_back(value);e["taskSlots"]=remaining;}
+            if(pendingMediaRefresh(e,slot))setMediaRefresh(e,slot,false);
+            if(manual){releasePreparation(e);if(std::string(slot)=="dynamic")e.erase("selectedVideo");}
+            e["status"]="ready";e["retryAt"]=0;e["error"]="";e["updatedAt"]=now();e["source"]=manual?"manual":a.value("consoleAutomatic",false)?"console":"steam";if(!manual&&a.value("verified",false))e["identityVerified"]=true;
+            if(!manual&&!a.value("name",std::string{}).empty())e["name"]=a.value("name",std::string{});
+            if(!manual&&a.contains("legacySourceFingerprint"))e["legacySourceFingerprint"]=a["legacySourceFingerprint"];
+            e=normalizeEntry(e);j["entries"][e["key"].get<std::string>()]=e;
+            save(j,current);
+        }catch(...){fs::remove(destination,ec);throw;}
+        return e;
     }
-    Json importLegacy(const Json& a,const fs::path& source,const std::function<bool()>& admitted){
+    Json importLegacy(const Json& a,const fs::path& source,const std::function<bool()>& admitted,const std::function<bool()>& currentPower={}){
+        requireCommitCurrent(currentPower);
         if(!workDemand::allowed(a))return steamDemand::inactive();
         auto current=resolve(a);if(current.value("dynamicReady",false)||current.value("deleted",false)||current.value("manualSlots",Json::object()).value("dynamic",false)||current.value("deletedSlots",Json::object()).value("dynamic",false))return current;
         const auto fingerprint=digestKey(normalized(utf8(fs::absolute(source).wstring()))+":"+std::to_string(fs::file_size(custom_steam_library::ioPath(source)))+":"+std::to_string(fs::last_write_time(custom_steam_library::ioPath(source)).time_since_epoch().count()));
         if(current.value("legacySourceFingerprint",std::string{})==fingerprint)return current;
         const bool explicitLease=!a.value("taskId",std::string{}).empty();
         const bool ownLease=current.value("leasePid",DWORD{0})==GetCurrentProcessId()&&!leaseOwnerGone(current)&&current.value("leaseUntil",int64_t{0})>now()&&!current.value("taskId",std::string{}).empty();
-        const bool borrowed=explicitLease||ownLease;auto lease=borrowed?current:begin(a);
+        const bool borrowed=explicitLease||ownLease;auto lease=borrowed?current:begin(a,{},currentPower);
         if(borrowed&&(lease.value("leasePid",DWORD{0})!=GetCurrentProcessId()||leaseOwnerGone(lease)||explicitLease&&(lease.value("taskId",std::string{})!=a.value("taskId",std::string{})||lease.value("bindingRevision",uint64_t{0})!=a.value("bindingRevision",uint64_t{0}))))throw std::runtime_error("media-stale-legacy-lease");
         if(!borrowed&&!lease.value("acquired",false))return current;
-        try{if(!admitted()){if(!borrowed)finish(lease);return resolve(a);}auto publication=lease;publication["verified"]=a.value("verified",false);publication["legacySourceFingerprint"]=fingerprint;auto entry=publish(publication,source,false);if(!explicitLease)finish(entry);return entry;}
-        catch(...){if(!borrowed)fail(lease);throw;}
+        try{if(!admitted()){if(!borrowed)cancel(lease);return resolve(a);}auto publication=lease;publication["verified"]=a.value("verified",false);publication["legacySourceFingerprint"]=fingerprint;auto entry=publish(publication,source,false,currentPower);if(!explicitLease){if(currentPower&&!currentPower())cancel(entry);else {auto settlement=entry;if(a.contains("powerScope"))settlement["powerScope"]=a["powerScope"];try{finish(settlement,currentPower);}catch(...){cancel(entry);throw;}}}return entry;}
+        catch(...){if(!borrowed){if((currentPower&&!currentPower())||!workDemand::allowed(lease))cancel(lease);else {try{fail(lease,currentPower);}catch(...){cancel(lease);throw;}}}throw;}
     }
-    Json finish(const Json& a){
+    // A newer Ready stamp cannot settle an older renderer lease.
+    static void requireRendererSettlement(const Json& a,const Json& e){
+        if(!e.contains("rendererLeaseId"))return;
+        if(!a.contains("powerScope")||!e.contains("rendererLeaseScope")||a["powerScope"]!=e["rendererLeaseScope"])
+            throw std::runtime_error("media-power-superseded");
+        if(!e.value("rendererLeaseClaimed",false)||e.value("leasePid",DWORD{0})!=GetCurrentProcessId()||
+           leaseOwnerGone(e)||e.value("leaseUntil",int64_t{0})<=now())throw std::runtime_error("media-stale-settlement");
+    }
+    Json finish(const Json& a,const std::function<bool()>& current={}){
+        requireCommitCurrent(current);
         if(!workDemand::allowed(a))return steamDemand::inactive();
-        Lock lock(root_);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto key=canonicalKey(j,a);if(!j["entries"].contains(key))return Json::object();auto e=seed(j,a);if(!workDemand::allowed(e))return steamDemand::inactive();
+        Lock lock(root_);requireCommitCurrent(current);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto key=canonicalKey(j,a);if(!j["entries"].contains(key))return Json::object();auto e=seed(j,a);if(!workDemand::allowed(e))return steamDemand::inactive();
         if(e.value("taskId",std::string{})!=a.value("taskId",std::string{})||e.value("bindingRevision",uint64_t{0})!=a.value("bindingRevision",uint64_t{0}))return e;
+        requireRendererSettlement(a,e);
         if(a.value("videoUnavailable",false))e["videoUnavailableUntil"]=now()+24ll*60*60*1000;
         if(a.value("staticUnavailable",false))e["staticUnavailableUntil"]=now()+24ll*60*60*1000;
         if(a.value("videoUnavailable",false)&&e.value("selectedVideo",Json::object()).empty()&&pendingMediaRefresh(e,"dynamic"))setMediaRefresh(e,"dynamic",false);
         if(a.value("staticUnavailable",false)&&pendingMediaRefresh(e,"static"))setMediaRefresh(e,"static",false);
-        e["leaseUntil"]=0;e["taskSlots"]=Json::array();e["retryAt"]=0;e["error"]="";e["attempts"]=0;e["status"]=e.contains("asset")?"ready":"missing";j["entries"][key]=e;workDemand::require(a);workDemand::require(e);save(j);return e;
+        e["leaseUntil"]=0;e["taskSlots"]=Json::array();e["retryAt"]=0;e["error"]="";e["attempts"]=0;e["status"]=e.contains("asset")?"ready":"missing";j["entries"][key]=e;workDemand::require(a);workDemand::require(e);save(j,current);return e;
     }
     // Cancellation releases only the exact owned lease. It is cleanup, so a
     // revoked power/foreground ticket cannot prevent it; budgets stay intact.
-    Json cancel(const Json& a){
-        Lock lock(root_);auto j=document();const auto key=canonicalKey(j,a);
+    bool claimRendererLease(const Json& a,const std::function<bool()>& current){
+        Lock lock(root_);requireCommitCurrent(current);auto j=document();const auto key=canonicalKey(j,a);
+        if(!j["entries"].contains(key))return false;auto& e=j["entries"][key];
+        const auto id=a.value("rendererLeaseId",std::string{});
+        if(id.empty()||e.value("rendererLeaseId",std::string{})!=id||e.value("taskId",std::string{}).empty()||
+           e["taskId"]!=a.value("taskId",std::string{})||e.value("bindingRevision",uint64_t{0})!=a.value("bindingRevision",uint64_t{0})||
+           e.value("rendererLeaseClaimed",false)||e.value("leasePid",DWORD{0})!=GetCurrentProcessId()||leaseOwnerGone(e)||
+           e.value("leaseUntil",int64_t{0})<=now()||e["rendererLeaseScope"]!=a.at("powerScope")||!workDemand::allowed(e))return false;
+        const auto deadline=e["leaseUntil"].get<int64_t>();
+        e["rendererLeaseClaimed"]=true;e["leaseUntil"]=now()+600000;
+        save(j,[&]{return now()<deadline&&current()&&workDemand::allowed(e);});return true;
+    }
+    Json cancel(const Json& a,bool rememberRendererRequest=false){
+        Lock lock(root_);
+        const auto blind=a.value("rendererLeaseId",std::string{}),task=a.value("taskId",std::string{});
+        if(rememberRendererRequest&&!blind.empty())rememberRendererCancellation(keyFor(a),blind);
+        auto j=document();const auto key=canonicalKey(j,a);
         if(!j["entries"].contains(key))return Json::object();auto e=j["entries"][key];
-        if(a.value("taskId",std::string{}).empty()||e.value("taskId",std::string{})!=a.value("taskId",std::string{})||
-           e.value("bindingRevision",uint64_t{0})!=a.value("bindingRevision",uint64_t{0})||
-           e.value("leasePid",DWORD{0})!=GetCurrentProcessId()||leaseOwnerGone(e))return e;
-        e["taskId"]="";e["leaseUntil"]=0;e["status"]=e.value("ready",false)?"ready":"missing";
+        const bool matches=blind.empty()?(!task.empty()&&e.value("taskId",std::string{})==task&&e.value("bindingRevision",uint64_t{0})==a.value("bindingRevision",uint64_t{0})):
+            (e.value("rendererLeaseId",std::string{})==blind&&e.value("leaseUntil",int64_t{0})>0);
+        if(!matches||e.value("leasePid",DWORD{0})!=GetCurrentProcessId()||leaseOwnerGone(e)||
+           (e.contains("rendererLeaseId")&&e.value("leaseUntil",int64_t{0})==0))return e;
+        releasePreparation(e);e["status"]=e.value("ready",false)?"ready":"missing";
         j["entries"][key]=e;save(j);return e;
     }
-    Json fail(const Json& a){
+    Json fail(const Json& a,const std::function<bool()>& current={}){
+        requireCommitCurrent(current);
         if(!workDemand::allowed(a))return steamDemand::inactive();
-        Lock lock(root_);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto key=canonicalKey(j,a);if(!j["entries"].contains(key))return Json::object();auto e=seed(j,a);if(!workDemand::allowed(e))return steamDemand::inactive();
+        Lock lock(root_);requireCommitCurrent(current);if(!workDemand::allowed(a))return steamDemand::inactive();auto j=document();const auto key=canonicalKey(j,a);if(!j["entries"].contains(key))return Json::object();auto e=seed(j,a);if(!workDemand::allowed(e))return steamDemand::inactive();
         if(e.value("taskId",std::string{})!=a.value("taskId",std::string{})||e.value("bindingRevision",uint64_t{0})!=a.value("bindingRevision",uint64_t{0}))return e;
+        requireRendererSettlement(a,e);
         // Preserve conclusive slot absence alongside a different slot's error.
         // Only the exact current lease's requested slots may acquire a deadline.
         if(a.value("videoUnavailable",false)||a.value("staticUnavailable",false)){
@@ -863,11 +989,14 @@ public:
             absent("dynamic","videoUnavailable","videoUnavailableUntil");
             absent("static","staticUnavailable","staticUnavailableUntil");
         }
-        const auto attempts=std::min(8,e.value("attempts",0)+1);e["status"]="error";e["attempts"]=attempts;e["leaseUntil"]=0;e["retryAt"]=now()+(e.value("demandConsumer",std::string{})=="background"?20000ll:std::min<int64_t>(3600000,30000ll*(1ll<<attempts)));e["error"]=a.value("reason",std::string{"prepare-failed"}).substr(0,160);j["entries"][key]=e;workDemand::require(a);workDemand::require(e);save(j);return e;
+        const auto attempts=std::min(8,e.value("attempts",0)+1);e["status"]="error";e["attempts"]=attempts;e["leaseUntil"]=0;e["retryAt"]=now()+(e.value("demandConsumer",std::string{})=="background"?20000ll:std::min<int64_t>(3600000,30000ll*(1ll<<attempts)));e["error"]=a.value("reason",std::string{"prepare-failed"}).substr(0,160);j["entries"][key]=e;workDemand::require(a);workDemand::require(e);save(j,current);return e;
     }
-    Json edit(const Json& a){
+    Json edit(const Json& a,const std::function<bool()>& current={}){
         if(!steamDemand::allowed(a))return steamDemand::inactive();
-        Lock lock(root_);if(!steamDemand::allowed(a))return steamDemand::inactive();const bool recovering=a.value("action",std::string{})=="playback-recovered";
+        requireCommitCurrent(current);
+        Lock lock(root_);if(!steamDemand::allowed(a))return steamDemand::inactive();
+        requireCommitCurrent(current);
+        const bool recovering=a.value("action",std::string{})=="playback-recovered";
         Json original;auto j=document(recovering?&original:nullptr);
         if(recovering){
             // Maintenance follows an explicit successful decode of these exact
@@ -890,7 +1019,7 @@ public:
             if(e.value("error",std::string{})=="playback-failed"&&e["invalidSlots"].empty()){e["error"]="";e["retryAt"]=0;e["attempts"]=0;}
             e["bindingRevision"]=revision+1;e["updatedAt"]=now();normalizeEntryInPlace(e);
             if(e.value("error",std::string{}).empty())e["status"]=e.value("ready",false)?"ready":"missing";
-            original["entries"][key]=e;save(original);return e;
+            original["entries"][key]=e;save(original,current);return e;
         }
         auto e=seed(j,a);if(a.value("bindingRevision",uint64_t{0})!=e.value("bindingRevision",uint64_t{0}))throw std::runtime_error("media-edit-conflict");
         const auto action=a.value("action",std::string{});const auto slot=a.value("slot",e.value("wallpaperMode",std::string{"dynamic"}));if(slot!="static"&&slot!="dynamic")throw std::runtime_error("media-slot-invalid");
@@ -929,11 +1058,12 @@ public:
             e["playbackExplicit"]=true;
         }
         else throw std::runtime_error("media-edit-action-invalid");
-        e["bindingRevision"]=e.value("bindingRevision",uint64_t{0})+1;releasePreparation(e);e["updatedAt"]=now();e=normalizeEntry(e);j["entries"][e["key"].get<std::string>()]=e;steamDemand::require(a);save(j);return e;
+        e["bindingRevision"]=e.value("bindingRevision",uint64_t{0})+1;releasePreparation(e);e["updatedAt"]=now();e=normalizeEntry(e);j["entries"][e["key"].get<std::string>()]=e;steamDemand::require(a);save(j,current);return e;
     }
-    Json rememberIdentity(const std::string& executable,const fs::path& manifestPath,int64_t startedAt){
+    Json rememberIdentity(const std::string& executable,const fs::path& manifestPath,int64_t startedAt,const std::function<bool()>& current={}){
         namespace cache=custom_steam_library::identity_cache;
         try {
+            requireCommitCurrent(current);
             const auto target=cache::executableKey(executable);
             const auto manifest=cache::readSnapshot(manifestPath);
             // Worker manifests use schema 2; the durable identity cache is
@@ -955,6 +1085,7 @@ public:
             if(!owner.mutex)throw std::runtime_error("identity-lock-failed");
             const auto waited=WaitForSingleObject(owner.mutex,10000);owner.acquired=waited==WAIT_OBJECT_0||waited==WAIT_ABANDONED;
             if(!owner.acquired)throw std::runtime_error("identity-owner-busy");
+            requireCommitCurrent(current);
             const auto path=cache::cachePath(root_,executable);const auto previous=cache::readSnapshot(path);
             if(previous.parsed&&cache::futureSchema(previous.value))throw std::runtime_error("identity-future-cache-preserved");
             if(previous.parsed&&previous.value.contains("executable")&&previous.value["executable"].is_string()){
@@ -971,7 +1102,7 @@ public:
             if(!cache::sameSnapshot(manifest,cache::readSnapshot(manifestPath)))throw std::runtime_error("identity-observation-changed");
             cache::commit(path,previous,value,previous.exists&&!valid,[&]{
                 if(!cache::sameSnapshot(manifest,cache::readSnapshot(manifestPath)))throw std::runtime_error("identity-observation-changed");
-            });
+            },[&]{requireCommitCurrent(current);});
             auto result=identity(executable);
             if(!result.value("verified",false)||result.value("appId",int64_t{0})!=cache::integer(match,"appId"))throw std::runtime_error("identity-final-consumer-readback-failed");
             result["cachePersisted"]=true;return result;
@@ -1092,6 +1223,35 @@ public:
             if(fs::remove(it->path(),ec))++removed;ec.clear();
         }return {{"examined",examined},{"removed",removed},{"temporaryRemoved",capacity::collectTemporary(root_)}};
     }
+    bool consoleOwnerCurrent(const Json& target)const{
+        if(!localConsoleOffer(target))return false;
+        const auto projection=readInventoryState();const auto games=projection->find("games");
+        if(games==projection->end()||!games->is_array())return false;
+        const auto exe=stringField(target,"executable"),wanted=normalized(exe),base=normalized(stringField(target,"gameDirectory"));
+        unsigned matches=0;
+        for(const auto& row:*games){
+            const auto rowExe=normalized(stringField(row,"primaryExecutable"));
+            const auto rowDir=normalized(stringField(row,"gameDirectory"));
+            if(rowExe!=wanted&&(rowDir!=base||rowExe.empty()))continue;
+            // A different saved primary in the same directory is also an ownership conflict.
+            if(rowExe!=wanted||rowDir!=base||++matches!=1||!consoleOwnerRow(row))return false;
+        }
+        if(matches!=1||!fs::is_regular_file(custom_steam_library::ioPath(fs::path(wide(exe)))))return false;
+        const auto config=read(root_/L"config"/L"library-config.json");
+        if(const auto buckets=config.find("manualBuckets");buckets!=config.end()&&buckets->is_object()){
+            for(auto it=buckets->begin();it!=buckets->end();++it){
+                if(stringField(*it,"bucket")!="non-game")continue;
+                const auto key=normalized(it.key());if(key==wanted||key==base)return false;
+            }
+        }
+        return true;
+    }
+    static bool consoleOwnerRow(const Json& row){
+        return !row.value("steamNative",false)&&!row.contains("nativeSteam")&&!row.contains("steamNativeRecord")&&
+            !custom_steam_library::builtinExcludedSteamTool(row)&&stringField(row,"status")!="unrecognized-tool"&&
+            stringField(row,"contentType")=="game"&&stringField(row,"primaryRole")=="main-game"&&
+            row.value("scanComplete",false)&&row.value("uniquePrimaryInvariant",false);
+    }
     Json inventory(const Json& shortcuts=Json::array())const{
         const auto scan=readInventoryState();const auto& state=*scan;
         const auto config=read(root_/L"config"/L"library-config.json");Json result=Json::array();
@@ -1124,6 +1284,7 @@ public:
             auto id=found!=added.end()?shortcutWallpaperIdentity(exe,&state,&config):identity(exe);if(!id.value("verified",false))id={{"appId",0},{"name",stringField(game,"primaryProductName",stringField(game,"directoryName"))},{"verified",false}};
             id["executable"]=exe;id["gameDirectory"]=directory;id["sourceTier"]=2;id["catalogSource"]="ymcc-confirmed";
             if(found!=added.end()){id["catalogSource"]="steam-shortcut";for(const auto* field:{"shortcutAppId","steamAccount","lastPlayed"})if(found->second->contains(field))id[field]=(*found->second)[field];}
+            else if(!id.value("verified",false)&&consoleOwnerRow(game)&&localConsoleOffer(id))id["catalogSource"]="local-console";
             result.push_back(std::move(id));
         };
         // Keep confirmed rows first without copying the library scan tree.

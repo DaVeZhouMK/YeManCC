@@ -12,7 +12,13 @@ export async function calibrationFeedbackCommand(f: any, cmd: string, args: any,
  f.calls.push({cmd, args:structuredClone(args)});
  switch(cmd) {
   case 'controller.axisCalibration.observe':
-   f.watchId = args.active ? args.watchId : null;
+   if (args.active) {
+    f.watchId = args.watchId;
+    if (f.failNextObserve) {
+     f.failNextObserve = false;
+     return {watchId:''};
+    }
+   } else if (f.watchId === args.watchId) f.watchId = null;
    return {ok:true,watchId:args.watchId};
   case 'controller.axisCalibration.get': return structuredClone(f.snapshot);
   case 'controller.axisCalibration.apply': {

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const root=path.resolve('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC');
 const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -17,16 +17,17 @@ const selected=process.argv.includes('--auto-hide-relative-only'),steamAllOnly=p
 const choicesOnly=process.argv.includes('--choice-feedback-only');
 const slidersOnly=process.argv.includes('--slider-feedback-only');
 const masterOnly=process.argv.includes('--master-feedback-only');
+const wakeOnly=process.argv.includes('--wake-readback-only');
 const feedbackOnly=choicesOnly||slidersOnly||masterOnly;
-if([selected,steamAllOnly,presetOnly,choicesOnly,slidersOnly,masterOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
-if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only','--slider-feedback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
+if([selected,steamAllOnly,presetOnly,choicesOnly,slidersOnly,masterOnly,wakeOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
+if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only','--slider-feedback-only','--wake-readback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
 const css=[fs.readFileSync(path.join(root,'src/styles/tokens.css'),'utf8')],cases=[],errors=[];
 const mocks={
  'feedback-power':`export const getSharedPowerLifecycle=()=>window.__fixture.padPower;
  export const isUiPowerReady=state=>state?.phase==='ready';
  export const sharedPowerWriteScope=state=>isUiPowerReady(state)?[state.generation,state.suspendSerial,state.observedNotificationSequence]:null;
  export const sharedPowerOperationKey=state=>sharedPowerWriteScope(state)?.join(':');
- export function onSharedPowerLifecycle(fn){const listener=()=>fn(getSharedPowerLifecycle());window.addEventListener('fixture:pad-power',listener);listener();return()=>window.removeEventListener('fixture:pad-power',listener);}`,
+ export function onSharedPowerLifecycle(fn,options){const listener=()=>fn(getSharedPowerLifecycle());const recheck=()=>options?.onReadyRecheck?.(getSharedPowerLifecycle());window.addEventListener('fixture:pad-power',listener);window.addEventListener('fixture:pad-recheck',recheck);listener();return()=>{window.removeEventListener('fixture:pad-power',listener);window.removeEventListener('fixture:pad-recheck',recheck);};}`,
  '@/router':`export const ROUTES=[];`,
  '@/bridge/uiSettings':`export function getUiSetting(key){return key==='windowPlacement'?(window.__windowPlacement||'right'):undefined} export async function loadUiSettings(){}` ,
  '@/bridge/performanceSchedule':`export async function loadPerformanceSchedule(){return {enabled:false}}`,
@@ -39,10 +40,15 @@ const mocks={
  steamDeckAvailable:persona==='steamdeck'&&f.currentPersona==='steamdeck'&&f.targetEnabled,
  ps5Available:persona==='dualsense-edge'&&['dualsense-edge','dualsense'].includes(f.currentPersona)&&f.targetEnabled,
  ps4Available:persona==='dualsense-edge'&&f.currentPersona==='dualshock4'&&f.targetEnabled};}
- export async function invoke(type,args){const f=window.__fixture;
+ export async function invoke(type,args,options){const f=window.__fixture;
  if(type==='steam.settings.get'&&args.scope==='mouse')return structuredClone(f.steam);
  if(type==='steam.settings.set'&&Number.isInteger(args.mousePercent)){f.savedSteam.push(args.mousePercent);f.steam={...f.steam,percent:args.mousePercent,appliedLive:true};return structuredClone(f.steam)}
- if(type==='screenTouchpads.get'){f.padReads=(f.padReads||0)+1;if(f.padReadUnavailable)throw Error('fixture read unavailable');return padState(args.persona);}
+ if(type==='screenTouchpads.get'){
+  f.padReads=(f.padReads||0)+1;if(f.padReadUnavailable)throw Error('fixture read unavailable');
+  const state=padState(args.persona);
+  if(f.holdPadRead){f.holdPadRead=false;f.heldPadReadSignal=options?.signal;if(await new Promise(resolve=>f.finishPadRead=resolve)==='fail')throw Error('held status read failed');}
+  return state;
+ }
  if(type==='screenTouchpads.set'){
   f.savedPads.push(structuredClone(args));
   const outcome=f.holdMaster ? await new Promise(resolve=>f.finishMaster=resolve) : 'ok';
@@ -78,7 +84,7 @@ const f=window.__fixture;f.sounds=[];f.holdMaster=true;
 f.pressMaster=element=>withKeyFeedbackInputPower([7,2,11],undefined,()=>withGamepadActivation(element,()=>element.click()));
 window.addEventListener('native:keyFeedback.sound',event=>f.sounds.push(event.detail));
 bindKeyFeedbackDocument('pad-master',readKeyFeedback(undefined));` : ''}
-createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if((args.path==='@/bridge/powerLifecycleState'&&args.importer.endsWith('ScreenTouchpadsSettings.vue'))||(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts')))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
+createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if((args.path==='@/bridge/powerLifecycleState'&&/[/\\](ScreenTouchpadsSettings|SteamDeckMouseSensitivity)\.vue$/.test(args.importer))||(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts')))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>${css.join('\n')}body{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}section{max-width:520px}button.focused,input.focused{outline:2px solid var(--accent)}</style><div id="app"></div><script src="/fixture.js"></script></html>`;
 const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(r.url==='/fixture.js'?bundle.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
 let browser;
@@ -117,7 +123,117 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
   cases.push({name:'auto-hide-'+seconds+'-seconds-persists-across-persona-switch',ok:true});
  }
  }
- if(slidersOnly){
+ if(wakeOnly){
+  await page.evaluate(()=>{window.__fixture.padReadUnavailable=true;window.__setPersona('elite',true);});
+  const master=page.getByRole('switch',{name:'触控板总开关'});
+  await page.getByText('fixture read unavailable',{exact:true}).waitFor();
+  assert.equal(await master.isDisabled(),true);
+  const before=await page.evaluate(()=>{
+   const f=window.__fixture;
+   f.padPower={phase:'suspending',generation:8,suspendSerial:3,observedNotificationSequence:12};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+   return f.padReads;
+  });
+  await page.evaluate(()=>{
+   const f=window.__fixture;f.padReadUnavailable=false;f.padPower={...f.padPower,phase:'ready'};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  await page.waitForFunction(()=>!document.querySelector('[aria-label="触控板总开关"]').disabled,undefined,{timeout:1500});
+  await page.evaluate(()=>window.dispatchEvent(new Event('fixture:pad-power')));
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[before+1,0]);
+  await page.evaluate(()=>{
+   const f=window.__fixture;f.holdPadRead=true;
+   f.padPower={phase:'ready',generation:9,suspendSerial:4,observedNotificationSequence:13};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  await page.waitForFunction(()=>typeof window.__fixture.finishPadRead==='function');
+  await page.evaluate(()=>{
+   const f=window.__fixture;f.padProfiles.elite.masterEnabled=false;
+   f.padPower={phase:'ready',generation:10,suspendSerial:5,observedNotificationSequence:14};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  await page.waitForFunction(()=>document.querySelector('[aria-label="触控板总开关"]').getAttribute('aria-checked')==='false');
+  assert.equal(await page.evaluate(()=>window.__fixture.heldPadReadSignal?.aborted),true);
+  await page.evaluate(async()=>{window.__fixture.finishPadRead();await new Promise(requestAnimationFrame);});
+  assert.equal(await master.getAttribute('aria-checked'),'false');
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[before+3,0]);
+  const heldReads=await page.evaluate(()=>{
+   const f=window.__fixture;f.holdPadRead=true;delete f.finishPadRead;window.__setPersona('disabled',true);return f.padReads;
+  });
+  await page.waitForFunction(()=>typeof window.__fixture.finishPadRead==='function');
+  await page.evaluate(()=>{
+   window.dispatchEvent(new Event('fixture:pad-recheck'));
+   window.__fixture.finishPadRead('fail');
+  });
+  await page.waitForFunction(()=>!document.querySelector('[aria-label="触控板总开关"]').disabled,undefined,{timeout:1500});
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[heldReads+2,0]);
+  const saveReads=await page.evaluate(()=>{
+   const f=window.__fixture;f.holdMaster=true;return f.padReads;
+  });
+  await master.click();
+  await page.waitForFunction(()=>typeof window.__fixture.finishMaster==='function');
+  await page.evaluate(()=>{
+   const f=window.__fixture;
+   f.padPower={phase:'suspending',generation:11,suspendSerial:6,observedNotificationSequence:15};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+   f.padPower={...f.padPower,phase:'ready'};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[saveReads,1]);
+  const beforeOldSaveReply=await master.getAttribute('aria-checked');
+  await page.evaluate(()=>{
+   const f=window.__fixture;delete f.finishPadRead;f.holdPadRead=true;f.finishMaster('ok');
+  });
+  await page.waitForFunction(()=>typeof window.__fixture.finishPadRead==='function');
+  assert.equal(await master.getAttribute('aria-checked'),beforeOldSaveReply,'an old save receipt cannot update controls before the new Ready read');
+  await page.evaluate(()=>window.__fixture.finishPadRead());
+  await page.waitForFunction(()=>!document.querySelector('[aria-label="触控板总开关"]').disabled);
+  assert.notEqual(await master.getAttribute('aria-checked'),beforeOldSaveReply,'the current read shows the persisted setting');
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[saveReads+1,1]);
+  await page.evaluate(()=>{delete window.__fixture.finishMaster;delete window.__fixture.finishPadRead;});
+  await master.click();
+  await page.waitForFunction(()=>typeof window.__fixture.finishMaster==='function');
+  await page.evaluate(()=>{
+   const f=window.__fixture;f.holdPadRead=true;f.finishMaster('failed');
+  });
+  await page.waitForFunction(()=>typeof window.__fixture.finishPadRead==='function');
+  await page.evaluate(()=>{
+   const f=window.__fixture;
+   f.padPower={phase:'suspending',generation:12,suspendSerial:7,observedNotificationSequence:16};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  assert.equal(await page.evaluate(()=>window.__fixture.heldPadReadSignal?.aborted),true,'new suspend cancels failed-save readback');
+  await page.evaluate(()=>{
+   const f=window.__fixture;f.padProfiles.disabled.masterEnabled=false;
+   f.padPower={...f.padPower,phase:'ready'};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  await page.waitForFunction(()=>{
+   const el=document.querySelector('[aria-label="触控板总开关"]');return !el.disabled&&el.getAttribute('aria-checked')==='false';
+  },undefined,{timeout:1500});
+  await page.evaluate(async()=>{window.__fixture.finishPadRead();await new Promise(requestAnimationFrame);});
+  assert.equal(await master.getAttribute('aria-checked'),'false');
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[saveReads+3,2]);
+  await page.evaluate(()=>delete window.__fixture.finishMaster);
+  await master.click();
+  await page.waitForFunction(()=>typeof window.__fixture.finishMaster==='function');
+  await page.evaluate(async()=>{
+   const f=window.__fixture;
+   f.padPower={phase:'suspending',generation:13,suspendSerial:8,observedNotificationSequence:17};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+   f.finishMaster('failed');
+   await new Promise(requestAnimationFrame);
+  });
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[saveReads+3,3]);
+  await page.evaluate(()=>{
+   const f=window.__fixture;f.padPower={...f.padPower,phase:'ready'};
+   window.dispatchEvent(new Event('fixture:pad-power'));
+  });
+  await page.waitForFunction(()=>!document.querySelector('[aria-label="触控板总开关"]').disabled);
+  assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[saveReads+4,3]);
+  assert.deepEqual(errors,[]);
+  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,cases:['public Ready repairs a failed live read once with zero writes','a newer Ready cancels a held old read and rejects its stale reply','same-scope Ready recheck survives an in-flight read failure','Ready during a submitted save queues one read after settlement','new suspend cancels failed-save readback and the next Ready recovers without replaying the save','save failure delivered during suspend waits for Ready before readback'],errors}));
+ }else if(slidersOnly){
   page.setDefaultTimeout(6000);
   const writes=()=>page.evaluate(()=>structuredClone(window.__fixture.savedPads));
   const sounds=()=>page.evaluate(()=>window.__fixture.sounds);

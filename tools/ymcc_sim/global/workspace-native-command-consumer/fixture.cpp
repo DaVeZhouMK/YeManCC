@@ -3,7 +3,7 @@
 #include "source/tools/custom_steam_library_host_artwork_selftest.cpp"
 #undef wmain
 static json commandReceipts=json::array();
-static json command(const std::string& name,const json& args){try{auto response=executeWorkspaceCommand(name,args);commandReceipts.push_back({{"command",name},{"arguments",args},{"ok",true},{"result",response}});return response;}catch(const std::exception& e){commandReceipts.push_back({{"command",name},{"arguments",args},{"ok",false},{"error",e.what()}});throw;}}
+static json command(const std::string& name,const json& args){try{auto response=executeWorkspaceCommand(name,args,nullptr,nullptr,{},[]{return true;},"fixture-owner-publication");commandReceipts.push_back({{"command",name},{"arguments",args},{"ok",true},{"result",response}});return response;}catch(const std::exception& e){commandReceipts.push_back({{"command",name},{"arguments",args},{"ok",false},{"error",e.what()}});throw;}}
 static std::string bytes(const fs::path& p){std::ifstream in(p,std::ios::binary);return {std::istreambuf_iterator<char>(in),{}};}
 static json received(uint64_t id){std::lock_guard<std::mutex> l(wsfixture::mutex);for(const auto& e:wsfixture::events)if(e.is_object()&&e.value("kind",std::string{})=="response"&&e.value("id",uint64_t{0})==id)return e;throw std::runtime_error("missing-owned-response");}
 static void waitEntered(int value){std::unique_lock<std::mutex> l(wsfixture::mutex);require(wsfixture::changed.wait_for(l,std::chrono::seconds(5),[&]{return wsfixture::searchEntered.load()>=value;}),"owned worker port did not enter");}

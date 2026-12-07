@@ -7,7 +7,7 @@ import {compileSettingsConsumer,createSettingsFixture} from '../fixtures/setting
 
 /** Run the existing complete performance owner against the real repository.
  * Hardware/power/game owners remain the original fixture's inert ports. */
-export async function runPerformancePreferenceOwners({out,schedule,models,frameModel,repository,evaluate,configure,currentSettings,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,frameService}){
+export async function runPerformancePreferenceOwners({out,schedule,models,frameModel,repository,evaluate,configure,currentSettings,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,frameService,wakePower}){
  fs.mkdirSync(out,{recursive:true});
  const code=await compileSettingsConsumer(process.cwd(),process.argv.includes('--boot-performance-resident-only')?{onCompiled:compiled=>{fs.writeFileSync(path.join(out,'repository.metafile.json'),JSON.stringify(compiled.metafile,null,2),{flag:'wx'});fs.writeFileSync(path.join(out,'repository.cjs'),compiled.outputFiles[0].text,{flag:'wx'});}}:{}),rows=[];
  const controls=structuredClone(models.normalizeContinuousControls(undefined));for(const side of ['ac','dc']){controls[side].tdp=15;controls[side].tdpCeiling=30;}
@@ -230,6 +230,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  assert(typeof bootSourceFile==='string'&&path.isAbsolute(bootSourceFile),'Explicit absolute boot performance source');
  const bootSource=fs.readFileSync(bootSourceFile,'utf8'),tree=ts.createSourceFile('bootModes.ts',bootSource,ts.ScriptTarget.Latest,true);
  const functionNames=['requireBootActionOwner','ownedBootAction','bootPreferenceWrite','recordModule','applyRuntimeModule','observeBootModeRuntimeReceipts','readOnce','optional','syncStartupReceipt','rememberStartupResult','publishReceipt','inputModuleConfirmed','bootPerformanceIntent','bootPerformanceIntentMatches'];
+ if(bootSource.includes('function startupMarkers('))functionNames.push('startupMarkers');
  const variableNames=['LABELS','MODULE_KEY','PERSONAS','READ_TIMEOUT_MS','pendingReads','readGeneration','queue','serialized','startupOwners','startupReceipt','inputModules','object','same','text','INPUT_PROOF_WAITING','GYRO_PROOF_WAITING','inputProofPending','inputProofLabel'];
  const declarations=tree.statements.filter(node=>ts.isFunctionDeclaration(node)&&functionNames.includes(node.name?.text)||ts.isVariableStatement(node)&&node.declarationList.declarations.some(declaration=>variableNames.includes(declaration.name.getText(tree))));
  assert.equal(declarations.filter(ts.isFunctionDeclaration).length,functionNames.length);
@@ -240,8 +241,10 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  globalThis.bindBoot=(receipt,owner)=>{startupOwners.set(receipt,owner);startupReceipt=receipt;};
  globalThis.publishBoot=(receipt,owner)=>{startupOwners.set(receipt,owner);startupReceipt=receipt;return publishReceipt(receipt);};`, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
  const {runtimeBundle}=await import('./harness.mjs');const modelOut=path.join(out,'boot-model');fs.mkdirSync(modelOut);const bootRuntime=await runtimeBundle(modelOut),bootModel=bootRuntime.model;
- if(residentOnly){const {runPerformanceResidentOwners}=await import('./performanceResident.mjs');return await runPerformanceResidentOwners({out,buildFixture,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,evaluate,frameService,bootCode,bootRuntime,bootModel,models,frameModel,configureFloat});}
- if(eventsOnly){const {runPerformanceEventOwners}=await import('./performanceEvents.mjs');return await runPerformanceEventOwners({out,buildFixture,base,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,bootCode,bootRuntime,bootModel,models,frameModel});}
+ const startupMarkerKeys=['bootModesDeferredBoot','bootModesGlobalClaimBoot','bootModesIdentityMigration'];
+ const markers=f=>startupMarkerKeys.map(key=>f.document().extensions[key]);
+ if(residentOnly){const {runPerformanceResidentOwners}=await import('./performanceResident.mjs');return await runPerformanceResidentOwners({out,buildFixture,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,evaluate,frameService,bootCode,bootRuntime,bootModel,models,frameModel,configureFloat,startupMarkerKeys});}
+ if(eventsOnly){const {runPerformanceEventOwners}=await import('./performanceEvents.mjs');return await runPerformanceEventOwners({out,buildFixture,base,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,bootCode,bootRuntime,bootModel,models,frameModel,wakePower,startupMarkerKeys});}
  const applicationObservations=path.join(out,'application-observations.jsonl');fs.closeSync(fs.openSync(applicationObservations,'wx'));
  if(!lifecycleOnly&&!partialOnly){
  for(const mode of ['global','xbox','steam','xbox-steam'])for(const kind of controlsOnly?(controlsCase?[controlsCase.split('/')[1]]:controlKinds):['saved-unapplied','global-auto','global-manual','dedicated']){
@@ -324,7 +327,9 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
    await f.repo.updateSettings(settings=>{settings.input.startupObservedBoot=boot;settings.extensions.bootModesAppliedBoot=boot;settings.extensions.bootModesActiveBoot=boot;},{origin:'boot-mode'});
    configureTdp(kind==='dedicated-tdp-none'?'none':kind.startsWith('tdp-')&&kind!=='tdp-clamped'?kind.slice(4):'ack',kind==='tdp-clamped'?20:150);
    let observed,bootCalls=0;const events=[],stopProbe=service.onContinuousPerformanceApplied((signature,proof)=>events.push({signature,proof}));
-   const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,...bootRuntime.inputReceipts,
+   const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,...bootRuntime.inputReceipts,...wakePower,
+    equalSettingsDocuments:f.baseline.equalSettingsDocuments,startupMarkerKeys,
+    onInputShortcutRuntime:listener=>bootRuntime.ports.on('input.shortcutRuntime.changed',listener),
     normalizeBootStartupResult:bootModel.normalizeBootStartupResult,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,
     normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,performanceConsumptionSignature:models.performanceConsumptionSignature,frameRatePair:frameModel.frameRatePair,
     snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
@@ -346,7 +351,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     assert.equal(cpuWrites,kind==='cpu-invalid'||kind==='windows-managed'?0:1,'optional TDP failure must not suppress valid CPU application');
     assert.equal(events.length,complete?1:0,'partial application emitted an all-bank completion');
     if(kind==='tdp-clamped'){assert.equal(observed.application.tdp.accepted,20);assert.equal(f.document().performanceSchedule.controls.ac.tdp,24);}
-    await context.publishBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true});stop=context.startBootObserver();
+    await context.publishBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:markers(f)});stop=context.startBootObserver();
     if(!complete){
      assert.equal(await service.restorePerformanceScheduleIfConfigured(),'auto','legacy caller ownership string changed');await context.drainBootQueue();
      assert.equal(f.document().extensions.bootModesStartupResult.modules.performance.state,dedicated?'saved':'waiting','late partial service completion promoted the boot receipt');
@@ -384,7 +389,9 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
    await f.repo.updateSettings(settings=>{settings.input.startupObservedBoot=boot;settings.extensions.bootModesAppliedBoot=boot;settings.extensions.bootModesActiveBoot=boot;if(writeId)settings.extensions.bootModesClaimWriteId=writeId;},{origin:'boot-mode'});
    let holdRead=false,readEntered,releaseRead;const entered=new Promise(resolve=>{readEntered=resolve;}),held=new Promise(resolve=>{releaseRead=resolve;});
    let applyCalls=0,subscriptions=0,replacementWritesBefore;
-   const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,
+   const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,...wakePower,
+    equalSettingsDocuments:f.baseline.equalSettingsDocuments,startupMarkerKeys,
+    onInputShortcutRuntime:listener=>bootRuntime.ports.on('input.shortcutRuntime.changed',listener),
     ...bootRuntime.inputReceipts,normalizeBootStartupResult:bootModel.normalizeBootStartupResult,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,
     normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,performanceConsumptionSignature:models.performanceConsumptionSignature,frameRatePair:frameModel.frameRatePair,snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
     getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,
@@ -402,9 +409,10 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     onContinuousPerformanceApplied:(listener,invalidated)=>{subscriptions++;const stop=service.onContinuousPerformanceApplied(listener,invalidated);let ended=false;return()=>{if(!ended){ended=true;subscriptions--;}stop();};},
    };
    vm.runInNewContext(bootCode,context);
+   const claimedMarkers=markers(f);
    if(publicationKinds.includes(kind)){
     context.window=new EventTarget();context.CustomEvent=CustomEvent;const events=[];context.window.addEventListener('boot-mode:changed',event=>events.push(structuredClone(event.detail)));
-    const owner={boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true};
+    const owner={boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:claimedMarkers};
     const initial={mode,applied:[],skipped:[],pending:[],modules:{performance:{state:'unchanged'},softwareLaunch:{state:'disabled'}}};
     await context.publishBoot(initial,owner);assert(owner.savedResult);assert.equal(events.length,1);events.length=0;
     await f.repo.updateSettings(settings=>{
@@ -439,9 +447,9 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     rows.push({mode,lifecycleKind:kind,actualOriginalPublisher:true,realSettingsRepository:true,completionEvents:events.length,durableWrites:f.state.writes.length-writes,hardwareApplications:0});continue;
    }
    const receipt={mode,applied:[],skipped:[],pending:[],modules:{}};
-   if(kind==='future-receipt-service'||kind==='claim-current')context.bindBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,writeId});
+   if(kind==='future-receipt-service'||kind==='claim-current')context.bindBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:claimedMarkers,writeId});
    await context.bootPerformance('performance',requested,savedPerformance,receipt);assert.equal(receipt.modules.performance.state,'saved');
-   await context.publishBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,writeId});
+   await context.publishBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:claimedMarkers,writeId});
    const startupBefore=f.document(),stalePublication=structuredClone(receipt);
    const stop=context.startBootObserver();let completedEvent;const stopProbe=service.onContinuousPerformanceApplied((signature,proof)=>{completedEvent={signature,proof};});
    const oldScheme=yeman.getActiveScheme,oldSwitch=yeman.switchScheme,oldBalanced=yeman.PW.WIN_BAL;
@@ -449,7 +457,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     if(kind==='future-schema-publication'||kind==='future-receipt-publication'){
      await f.repo.updateSettings(settings=>{if(kind==='future-schema-publication')settings.extensions.bootModes.schema=99;else settings.extensions.bootModesStartupResult.schema=99;settings.extensions.bootModesStartupResult.futureReceipt={keep:true};},{origin:'boot-mode'});
      const before=f.document();stalePublication.pending.push('性能调度：旧发布仍未完成');
-     await context.publishBoot(stalePublication,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true});await context.drainBootQueue();
+     await context.publishBoot(stalePublication,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:claimedMarkers});await context.drainBootQueue();
      const after=f.document();fs.appendFileSync(lifecycleObservations,JSON.stringify({mode,kind,before,after,applyCalls})+'\n');
      assert.deepEqual(after,before,'old startup publication must not rewrite a future mode/receipt schema');
      rows.push({mode,lifecycleKind:kind,futureDocumentPreserved:true,bootApplications:applyCalls});continue;
@@ -501,7 +509,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     if(expected==='active'){
      const count=f.state.writes.length;await service.restorePerformanceScheduleIfConfigured();await context.drainBootQueue();assert.equal(f.state.writes.length,count,'duplicate completion rewrote the startup receipt');
      assert(actual.applied.includes('性能调度'));
-     await context.publishBoot(stalePublication,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,writeId});
+     await context.publishBoot(stalePublication,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:claimedMarkers,writeId});
      assert.equal(f.document().extensions.bootModesStartupResult.modules.performance.state,'active','a stale renderer publication erased the real completion');
     }
     rows.push({mode,lifecycleKind:kind,actualServiceCompletion:true,expectedState:expected,bootApplications:applyCalls,duplicateWrites:0});

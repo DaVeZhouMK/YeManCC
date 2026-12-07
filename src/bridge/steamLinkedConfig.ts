@@ -49,9 +49,12 @@ function customRow(value: unknown): SteamLinkedCustomRow | undefined {
   }
 }
 
-export async function readSteamLinkedConfig(signal: AbortSignal): Promise<SteamLinkedConfig | null> {
-  const reply = object(await invoke('steam.links.config.get', {}, { signal, timeoutMs: readTimeoutMs }));
-  if (reply?.ok !== true || !Array.isArray(reply.custom)) return null;
+export async function readSteamLinkedConfig(signal: AbortSignal, afterPowerScope?: SharedPowerWriteScope, afterRequestId?: string): Promise<SteamLinkedConfig | 'pending' | null> {
+  const args = afterPowerScope ? { afterPowerScope } : afterRequestId ? { afterRequestId } : {};
+  const reply = object(await invoke('steam.links.config.get', args, { signal, timeoutMs: readTimeoutMs }));
+  if (!afterPowerScope && afterRequestId && reply?.ok === false && reply.editRequestPending === afterRequestId) return 'pending';
+  if (reply?.ok !== true || (afterPowerScope ? reply.editScopeRetired !== true :
+    afterRequestId !== undefined && reply.editRequestSettled !== afterRequestId) || !Array.isArray(reply.custom)) return null;
   const fixed = object(reply.fixed);
   const steamscale = fixedRow(fixed?.steamscale), steamcheat = fixedRow(fixed?.steamcheat);
   if (!steamscale || !steamcheat) return null;
@@ -67,10 +70,10 @@ export async function readSteamLinkedConfig(signal: AbortSignal): Promise<SteamL
 }
 
 export async function editSteamLinkedConfig(
-  config: SteamLinkedConfig, edit: SteamLinkedEdit, powerScope: SharedPowerWriteScope,
+  config: SteamLinkedConfig, edit: SteamLinkedEdit, powerScope: SharedPowerWriteScope, signal: AbortSignal, requestId: string,
 ): Promise<SteamLinkedEditResult> {
   // A renderer timeout would not cancel an edit still queued in Native.
-  const reply = object(await invoke('steam.links.config.edit', { ...edit, powerScope }));
+  const reply = object(await invoke('steam.links.config.edit', { ...edit, powerScope, requestId }, { signal, timeoutMs: readTimeoutMs }));
   const status = reply?.status;
   if (status === 'conflict' || status === 'unavailable' || status === 'unconfirmed') return { status };
   const unconfirmed = { status: 'unconfirmed' } as const;

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {
   createCapturedSourceSnapshot,
@@ -28,6 +29,21 @@ const filenameKey = file => {
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
 };
 const hasCode = (...codes) => error => codes.includes(error.code);
+
+test('capture CLI keeps phase diagnostics separate from the final JSON', t => {
+  const {repo, out} = fixture(t);
+  const entry = fileURLToPath(new URL('./capture-source-version.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, [entry, '--repo', repo, '--out', out], {encoding:'utf8', timeout:10000, windowsHide:true});
+  assert.equal(run.status, 0, run.stderr || run.error?.message);
+  assert.equal(JSON.parse(run.stdout).status, 'PASS');
+  const prefix = 'YMCC_CAPTURE_PROGRESS ';
+  const rows = run.stderr.trim().split(/\r?\n/).map(line => {
+    assert.ok(line.startsWith(prefix), line);
+    return JSON.parse(line.slice(prefix.length));
+  });
+  assert.deepEqual(rows.map(row => row.phase), ['source-before','copy-complete','before-source-after']);
+  assert.ok(rows.every((row,i) => Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= (rows[i-1]?.elapsedMs ?? 0)));
+});
 
 function fixture(t) {
   const temporaryRoot = fs.realpathSync(os.tmpdir());

@@ -83,6 +83,22 @@ const requestedCases=new Set();for(let i=2;i<process.argv.length;i+=2){const nam
 const flush=async()=>{for(let i=0;i<200;i++)await Promise.resolve();};const stripLegacyProfile=(value)=>{const copy=JSON.parse(JSON.stringify(value));for(const key of ['acMode','dcMode','corePolicyEnabled','corePolicyMode','hyperThreadPolicyEnabled','hyperThreadPolicy','tdpMax','cpuPreset','coreMode','fpsTarget','cpuTarget','tdpStrategy'])delete copy[key];return copy;};
 async function fixture(initial,options={}){const f=await createMirrorHostFixture({initial,...options});f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(command,field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,clientId:'newcontrols',id:'newcontrols:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:command==='frame.setField'?s.game?.identity??'':undefined,args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='newcontrols:'+n)?.message;};return f;}
 async function check(name,fn){if(requestedCases.size&&!requestedCases.has(name)){notRun.push(name);return;}await fn();cases.push(name);}
+await check('ordered mirror mutation refuses incomplete Ready and accepts a fresh action',async()=>{
+ let direct;
+ const f=await fixture(undefined,{readHooks:{power:()=>direct}});
+ try{
+  f.state.power={...f.state.power,known:true,suspendSerial:2,observedNotificationSequence:3,publicationRevision:4};
+  f.powerChanged();await flush();
+  const before=await f.read();assert.equal(f.getSharedPower()?.publicationRevision,4);assert(before.actions.frames);
+  direct={...f.state.power,publicationRevision:undefined};
+  const refused=await f.edit('frame.setField','acFps','90',before);
+  assert.equal(refused?.ok,false,'cached Ready cannot validate an incomplete mutation receipt');
+  assert.equal(f.counts.globalFrameSaves,0);assert.equal(f.counts.frameApplies,0);
+  direct=undefined;
+  assert.equal((await f.edit('frame.setField','acFps','90'))?.result?.applied,true);
+  assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.counts.frameApplies,1);
+ }finally{f.stop();}
+});
 await check('FPS snapshot reads independent pair rather than performance-combination legacy 60/30',async()=>{const f=await fixture(),s=await f.read();assert.equal(s.frames.pair.ac.fps,120);assert.equal(s.frames.pair.dc.fps,60);assert.equal(s.frames.dedicated,false);assert.equal(s.actions.frames,true);assert.equal(f.counts.frameApplies,0);assert.equal(f.counts.saves,0);assert.ok(!JSON.stringify(s).includes('controlAdmission'));f.stop();});
 await check('first FPS edit in global scope saves original global rates without creating an EXE profile',async()=>{const f=await fixture(),before=structuredClone(f.state.schedule);const r=await f.edit('frame.setField','acFps','90');assert.equal(r.ok,true);assert.equal(r.result.saved,true);assert.equal(r.result.applied,true);assert.equal(f.counts.frameApplies,1);assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.memory.raw().entries['game.exe'],undefined);assert.equal(f.memory.raw().rtss['game.exe'],undefined);assert.equal(f.state.globalFrames.ac.fps,90);assert.equal(f.state.globalFrames.dc.fps,60);assert.deepEqual(f.state.schedule,before);assert.equal((await f.read()).frames.dedicated,false);assert.equal(f.counts.touchpadSaves,0);f.stop();});
 for(const scope of ['global','dedicated'])for(const side of ['ac','dc'])await check(scope+' '+side+' slider minimum15 FPS reaches the original owner and confirmed mirror',async()=>{
@@ -158,7 +174,9 @@ await check('touchpad original owner failed save is not reported applied and doe
 await check('global touchpads remain editable under dedicated-input and original quick-action locks without writing the EXE profile',async()=>{
   for(const withGame of [true,false]){
     const data=seed();data.entries['game.exe']={...profile(),padPersona:'elite',gyroOverride:'racing',gyroPreset:'racing'};
-    const f=await fixture(data);f.state.inputOverrideLocked=true;if(!withGame){f.state.game=null;f.gameChanged();}
+    const f=await fixture(data);
+    f.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{locked:true,requestId:81,phase:'pending',persona:'elite',remainingMs:30000,elapsedMs:0,maxMs:30000,settleMs:10000}}};
+    if(!withGame){f.state.game=null;f.gameChanged();}
     const before=structuredClone(f.memory.raw()),input=structuredClone(f.state.input),release=f.memory.lock.tryAcquireQuickAction('original-dedicated-profile');
     try{
       assert.equal(typeof release,'function');const s=await f.read();assert.equal(s.actions.global,false);assert.equal(s.actions.touchpads,true);
@@ -176,7 +194,10 @@ await check('pending power still protects global touchpad saves without adding t
   assert.equal((await f.edit('touchpad.setField','summonPosition','same',s)).ok,false);assert.equal(f.counts.touchpadSaves,0);
   assert.equal(f.memory.lock.isQuickActionBusy(),false);f.stop();
 });
-let screenOriginalModule;const screenOriginal=()=>screenOriginalModule??=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpads.ts'),'utf8'),{'./ipc':{isNativeRuntime:false}});
+let screenOriginalModule;const screenOriginal=()=>screenOriginalModule??=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpads.ts'),'utf8'),{
+  './ipc':{isNativeRuntime:false},
+  './bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('Unexpected boot preference write');}},
+});
 await check('an in-flight touchpad save never takes or releases the YMCC cross-view quick-action lock',async()=>{
   const adapter=load(fs.readFileSync(path.join(root,'src/bridge/deckyTouchpadActions.ts'),'utf8'),{'./screenTouchpads':screenOriginal()});
   const lock=load(fs.readFileSync(path.join(root,'src/bridge/quickActionLock.ts'),'utf8'));
@@ -192,9 +213,9 @@ await check('an in-flight touchpad save never takes or releases the YMCC cross-v
   try{finishSave();assert.equal((await saving).saved,true);assert.equal(lock.isQuickActionBusy(),true);}finally{release();}
   assert.equal(lock.isQuickActionBusy(),false);
 });
-async function standaloneFixture(){const f=await fixture();f.state.input.outputTarget={persona:'disabled',buttonMappingEnabled:false};f.state.touchpads={...screenOriginal().screenTouchpadDefaults('disabled'),ok:true,available:true,visible:false,persona:'disabled',steamDeckAvailable:false,ps5Available:false};return f;}
+async function standaloneFixture(initialMode=screenOriginal().screenTouchpadDefaults('disabled').standaloneSpecialMode){const f=await fixture();f.state.input.outputTarget={persona:'disabled',buttonMappingEnabled:false};f.state.touchpads={...screenOriginal().screenTouchpadDefaults('disabled'),standaloneSpecialMode:initialMode,ok:true,available:true,visible:false,persona:'disabled',steamDeckAvailable:false,ps5Available:false};return f;}
 await check('disabled global persona exposes original independent-key modes without enabling virtual touch mapping',async()=>{const f=await standaloneFixture(),s=await f.read();assert.equal(s.touchpads.fields.standaloneSpecialMode.supported,true);assert.deepEqual(s.touchpads.fields.standaloneSpecialMode.choices.map(o=>o.data),['off','steamdeck','ps5']);assert.equal(s.touchpads.fields.specialMask.supported,false);assert.equal(s.touchpads.fields.rearMask.supported,false);for(const key of ['leftMode','rightMode','singleMode'])assert.ok(!s.touchpads.fields[key].choices.some(o=>o.data==='steamdeck'||o.data==='dualsense'));assert.equal(f.counts.touchpadSaves,0);f.stop();});
-await check('independent Steam/PS pairs save only standaloneSpecialMode through original global owner',async()=>{const f=await standaloneFixture();Object.assign(f.state.touchpads,{enabled:true,layout:'dual',leftMode:'wasd',rightMode:'mouse',singleMode:'arrows'});const original=structuredClone(f.state.touchpads),input=structuredClone(f.state.input);for(const value of ['steamdeck','ps5','off']){assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode',value)).ok,true);assert.deepEqual({...f.state.touchpads,standaloneSpecialMode:original.standaloneSpecialMode},original);}assert.equal(f.counts.touchpadSaves,3);assert.deepEqual(f.state.input,input);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.saves,0);assert.equal(f.counts.frameApplies,0);f.stop();});
+await check('independent Steam/PS pairs save only standaloneSpecialMode through original global owner',async()=>{const f=await standaloneFixture('off');Object.assign(f.state.touchpads,{enabled:true,layout:'dual',leftMode:'wasd',rightMode:'mouse',singleMode:'arrows'});const original=structuredClone(f.state.touchpads),input=structuredClone(f.state.input);for(const value of ['steamdeck','ps5','off']){assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode',value)).ok,true);assert.deepEqual({...f.state.touchpads,standaloneSpecialMode:original.standaloneSpecialMode},original);}assert.equal(f.counts.touchpadSaves,3);assert.deepEqual(f.state.input,input);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.saves,0);assert.equal(f.counts.frameApplies,0);f.stop();});
 await check('independent functional keys remain global with no confirmed game',async()=>{const f=await standaloneFixture();f.state.game=null;f.gameChanged();assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode','steamdeck')).ok,true);assert.equal(f.counts.saves,0);assert.deepEqual(f.memory.raw().entries,{});f.stop();});
 await check('virtual persona retains original special masks and rejects standalone writes',async()=>{const f=await fixture(),s=await f.read();assert.equal(s.touchpads.fields.standaloneSpecialMode,undefined);assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode','steamdeck')).ok,false);assert.equal(f.counts.touchpadSaves,0);assert.equal((await f.edit('touchpad.setField','specialMask','1')).ok,true);f.stop();});
 await check('independent mode config races invalidate old source but runtime status counters do not',async()=>{const f=await standaloneFixture(),s=await f.read();f.state.touchpads.standaloneSpecialMode='ps5';assert.equal((await f.edit('touchpad.setField','summonPosition','same',s)).ok,false);assert.equal(f.counts.touchpadSaves,0);const fresh=await f.read();Object.assign(f.state.touchpads,{standaloneSpecialStatus:'idle',standaloneSpecialRequests:12,standaloneSpecialCompleted:11});assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode','steamdeck',fresh)).ok,true);f.stop();});
@@ -202,7 +223,11 @@ await check('invalid or absent backend independent-key mode never creates a virt
 
 await check('exact production client accepts all eight touchpad fields and relays independent save to the original host',async()=>{
   const steamContext=load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'));
-  const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':steamContext});
+  const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{
+    './steamRunningContext':steamContext,
+    './performanceModel':load(fs.readFileSync(path.join(root,'decky-plugin/src/performanceModel.ts'),'utf8')),
+    '../../src/bridge/gameSteamContextModel':load(fs.readFileSync(path.join(root,'src/bridge/gameSteamContextModel.ts'),'utf8')),
+  });
   const f=await standaloneFixture(),snapshot=await f.read(),timers=new Map(),listeners=new Map();let id=0;
   const socket={sent:[],addEventListener:(event,callback)=>listeners.set(event,callback),send:body=>socket.sent.push(JSON.parse(body)),close:()=>listeners.get('close')?.()};
   const client=new MirrorClient({bootstrap:()=>({runId,endpoint:'ws://127.0.0.1:12345/mirror',token:'INERT-TEST-ONLY'}),socket:()=>socket,

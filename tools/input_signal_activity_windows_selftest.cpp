@@ -12,6 +12,7 @@
 #include <vector>
 #include "input_signal_activity_windows.h"
 #include "keyboard_modifier_event_evidence.h"
+#include "input_idle_windows_json.h"
 #include "json.hpp"
 using json=nlohmann::json;
 namespace ia=ymcc::inputActivity;namespace ke=ymcc::keyboardEvents;
@@ -28,6 +29,7 @@ static std::atomic<bool> g_inputEdgeKeyboardInstalled{false},g_inputEdgeMouseIns
 static void steamControllerCursorMouseHook(WPARAM,const POINT&) noexcept {}
 static void ayaOemKeyboardSourceObserve(DWORD,bool,bool,bool) noexcept {}
 static void inputEdgeObserveSelf(ke::SourceId,const INPUT*,UINT,UINT) noexcept {}
+static void oemShortcutTraceRaw(const RAWKEYBOARD&) noexcept {} // Separate OEM trace is outside this fixture.
 static bool nativeDesktopMouseEvent(const MSLLHOOKSTRUCT&,WPARAM,ULONGLONG,bool&) {return false;}
 static struct {
     std::size_t size() const {return 0;}
@@ -49,7 +51,8 @@ static BOOL keyboardState(BYTE* keys){++queueReads;error=7013;std::copy(queueKey
 
 }
 static std::uint64_t currentPowerGeneration(){fake::error=7004;return 8;}
-static void appendDomainLog(const char* domain,const char* name,const json& value){if(std::string(name)!="input-signal-activity")throw std::runtime_error("unexpected log target");if(fake::throwLog)throw std::runtime_error("synthetic sink failure");fake::domains.emplace_back(domain);fake::rows.push_back(value);}
+static json periodicIdleRow;
+static void appendDomainLog(const char* domain,const char* name,const json& value){if(std::string(name)=="input-idle-window"&&std::string(domain)=="virtual"){periodicIdleRow=value;return;}if(std::string(name)!="input-signal-activity")throw std::runtime_error("unexpected log target");if(fake::throwLog)throw std::runtime_error("synthetic sink failure");fake::domains.emplace_back(domain);fake::rows.push_back(value);}
 static bool g_oemMouseLeft=false,g_oemMouseX2=false;
 static std::atomic<bool>g_oemKeyHooksActive{false};static std::atomic<uint32_t>g_oemShortcutEdgeEpoch{1},g_gpdBackIfaceGen{2};static std::atomic<uint64_t>g_oemKeyMask{0};
 static struct {unsigned replayCount=0;}g_oemMouseConsume;
@@ -70,6 +73,11 @@ static void oemMouseConsumeReplay(ULONGLONG){++fake::replays;fake::error=8003;}
 #include "input_signal_key_state_evidence.h"
 #include "keyboard_modifier_snapshot.h"
 #include "actual_activity.inc"
+static void keyboardModifierFlushEvidence(const json&,ULONGLONG) noexcept {}
+static void inputEdgeFlushEvidence(const json&,ULONGLONG) noexcept {}
+static void fixtureIdleDelivery(json& row,ULONGLONG now,bool modifierEnabled) {
+#include "actual_idle_delivery.inc"
+}
 #include "before_mouse_hook.inc"
 #undef GetLastError
 #undef SetLastError
@@ -152,14 +160,23 @@ static void mouseCases(){
 }
 static void serializationCases(){
  reset();ymcc::keyboardEvidence::Snapshot snapshot;snapshot.asyncDownMask=17;snapshot.queueError=5;
- json idle={{"msiRearWindow",{{"pressEdgesM1M2",{0,1}},{"releaseEdgesM1M2",{0,0}},{"sourceGenerationFirst",5}}},{"windowStartTick",99000},{"windowEndTick",100000},{"windowMs",1000},{"keyboardModifiers",ymcc::keyboardEvidence::toPeriodicJson(snapshot)},{"hostSnapshotKnown",true},{"hostProcessPresent",false},{"physicalBeforePublication",{{"samples",100}}},{"actualSubmitAttempts",{{"samples",0}}},{"hostAcceptedContent",{{"samples",0}}}};
+ ymcc::idle::Channel active;
+ for (unsigned i=0;i<100;++i) active.observe({},99001+i);
+ const auto empty=ymcc::idle::channelJson({},100000);
+ json idle={{"msiRearWindow",{{"pressEdgesM1M2",{0,1}},{"releaseEdgesM1M2",{0,0}},{"sourceGenerationFirst",5}}},{"windowStartTick",99000},{"windowEndTick",100000},{"windowMs",1000},{"scopeSchema",1},{"keyboardModifiers",ymcc::keyboardEvidence::toPeriodicJson(snapshot)},{"hostSnapshotKnown",true},{"hostProcessPresent",false},{"physicalBeforePublication",ymcc::idle::channelJson(active,100000)},{"actualSubmitAttempts",empty},{"hostAcceptedContent",empty}};
+ const auto originalIdle=idle;
  fake::asyncValues['W']=static_cast<SHORT>(0x8001u);fake::queueKeys['W']=0x80;
  INPUT a=key('W');inputSignalObserveScreenTouchpad(&a,1,1,0,false);
  const auto asyncBefore=fake::asyncReads,queueBefore=fake::queueReads,foregroundBefore=fake::foregroundReads;
  const auto firstDrainReads=[&]{return fake::asyncReads==asyncBefore+1&&fake::queueReads==queueBefore+1&&fake::foregroundReads==foregroundBefore+2;};
- inputSignalFlushEvidence(idle,100000);
- check(fake::rows.size()==2&&fake::rows[0]==fake::rows[1]&&fake::domains==std::vector<std::string>{"virtual","focus"},"activity mirror mismatch");auto row=fake::rows.back();check(row.at("completeInputCoverage")==false&&row.at("osHeldStateProven")==false&&row.at("keyboardModifiers").at("asyncDownMask")==17&&row.at("physicalBeforePublication").at("samples")==100,"correlation/scope missing");
+ fixtureIdleDelivery(idle,100000,true);
+ check(periodicIdleRow.at("emptyChannelMaskV1")==6&&periodicIdleRow.at("actualSubmitAttempts")==json{{"samples",0}}&&
+     periodicIdleRow.at("physicalBeforePublication")==originalIdle.at("physicalBeforePublication"),"periodic append did not isolate the exact empty channels");
+ check(idle==originalIdle,"idle delivery did not restore channel objects");
+ check(fake::rows.size()==1&&fake::domains==std::vector<std::string>{"focus"},"activity must be written only to the focus log");auto row=fake::rows.back();check(row.at("completeInputCoverage")==false&&row.at("osHeldStateProven")==false&&row.at("keyboardModifiers").at("asyncDownMask")==17&&row.at("physicalBeforePublication").at("samples")==100,"correlation/scope missing");
+ check(periodicIdleRow.at("keyboardModifiers")==originalIdle.at("keyboardModifiers"),"queue failure was compacted");
  check(row.at("keyboardModifiers")==ymcc::keyboardEvidence::toJson(snapshot)&&idle.at("keyboardModifiers").at("schemaVersion")==2,"signal receipt is standalone without changing periodic context");
+ check(row.at("actualSubmitAttempts")==empty&&row.at("hostAcceptedContent")==empty&&!row.contains("emptyChannelMaskV1"),"activity receipt inherited the periodic representation");
  check(row.at("mouseHookInstalledCached")==false,"mouse coverage incorrectly inferred from other channel");
  const auto keyState=row.at("keyStateEvidence");
  check(row.at("schemaVersion")==1&&row.at("activityScopeSchema")==1&&!row.contains("scope")&&!row.contains("contextScope")&&!row.contains("hookDecisionRouteEncoding"),"activity scope must be guide-bound without changing the row schema");
@@ -170,8 +187,8 @@ static void serializationCases(){
 
  check(row.at("msiRearWindow").at("pressEdgesM1M2")==json::array({0,1})&&row.at("windowStartTick")==99000&&row.at("windowMs")==1000,"rear-window correlation or latest-one-second boundary lost");
  check(row.at("eventRows").at(0).at("observedHeld").is_null()&&row.at("selfSendBatches").at(0).at("source")=="screen-touchpad-output","self activity mislabeled OS state/source");
- inputSignalFlushEvidence(idle,101000);check(fake::rows.size()==2,"activity flush bypassed five-second gate");check(firstDrainReads(),"five-second gate permitted additional key-state sampling");inputSignalFlushEvidence(idle,105000);check(fake::rows.size()==4,"held carry not retained");
- a.ki.dwFlags=KEYEVENTF_KEYUP;inputSignalObserveScreenTouchpad(&a,1,1,0,false);inputSignalFlushEvidence(idle,110000);check(fake::rows.size()==6,"release aggregate lost");inputSignalFlushEvidence(idle,115000);check(fake::rows.size()==6,"quiet/no-held emitted repeated rows");
+ inputSignalFlushEvidence(idle,101000);check(fake::rows.size()==1,"activity flush bypassed five-second gate");check(firstDrainReads(),"five-second gate permitted additional key-state sampling");inputSignalFlushEvidence(idle,105000);check(fake::rows.size()==2,"held carry not retained");
+ a.ki.dwFlags=KEYEVENTF_KEYUP;inputSignalObserveScreenTouchpad(&a,1,1,0,false);inputSignalFlushEvidence(idle,110000);check(fake::rows.size()==3,"release aggregate lost");inputSignalFlushEvidence(idle,115000);check(fake::rows.size()==3&&fake::domains==std::vector<std::string>{"focus","focus","focus"},"quiet window emitted a row or activity used the wrong log");
  reset();for(WORD vk=0;vk<100;++vk){KBDLLHOOKSTRUCT kb{};kb.vkCode=vk;ke::HookObservation obs{};obs.decision=ke::HookDecision::PassToNextHook;keyboardModifierObserveLowLevel(kb,WM_KEYDOWN,obs);}inputSignalFlushEvidence(idle,120000);row=fake::rows.back();check(row.at("totalRows")==100&&row.at("omittedRows")==36&&row.at("eventRows").size()==64,"truncation not explicit");
  reset(false);inputSignalFlushEvidence(idle,130000);check(fake::rows.empty(),"disabled signal flush emitted");check(fake::asyncReads==0&&fake::queueReads==0&&fake::foregroundReads==0,"disabled signal flush sampled key state");
  reset();fake::throwLog=true;inputSignalFlushEvidence(idle,140000);check(g_inputSignalLogFailures==1,"signal sink exception escaped");
@@ -184,6 +201,21 @@ static void serializationCases(){
  check(row.at("keyStateEvidence").at("keys").at(0).at("asyncDownBit")==false&&row.at("keyStateEvidence").at("keys").at(0).at("callingThreadQueueDown")==false,"low bit or callback held was relabelled async down");
  bool retainedCallbackHeld=false;for(const auto& event:row.at("eventRows"))if(event.at("channel")=="existing-low-level-keyboard"&&event.at("code")==VK_RETURN)retainedCallbackHeld=event.at("observedHeld").get<bool>();
  check(retainedCallbackHeld&&row.at("osHeldStateProven")==false,"callback/async mismatch was silently repaired or overclaimed");
- cases.push_back({{"case","actual-serializer-correlation-bounded-mirror-gates-errors"},{"pass",true}});
+ reset();snapshot.beginTick=snapshot.endTick=160000;snapshot.threadId=77;snapshot.foregroundPidBefore=snapshot.foregroundPidAfter=444;
+ snapshot.queueReadOk=true;snapshot.callingThreadQueueDownMask=9;
+ idle["keyboardModifiers"]=ymcc::keyboardEvidence::toPeriodicJson(snapshot);
+ fixtureIdleDelivery(idle,160000,true);
+ const auto& shortMods=periodicIdleRow.at("keyboardModifiers");
+ check(shortMods.size()==6&&shortMods.at("schemaVersion")==3&&shortMods.at("asyncDownMask")==17&&shortMods.at("callingThreadQueueDownMask")==9&&
+    shortMods.at("captureBeginTick")==160000&&shortMods.at("foregroundPidBefore")==444,"stable periodic modifier evidence was not compacted");
+ check(idle.at("keyboardModifiers")==ymcc::keyboardEvidence::toPeriodicJson(snapshot)&&fake::rows.size()==1&&
+    fake::domains==std::vector<std::string>{"focus"}&&fake::rows[0].at("keyboardModifiers")==ymcc::keyboardEvidence::toJson(snapshot),"compact modifier shape leaked into a receipt or wrong log");
+ snapshot.foregroundAfter=reinterpret_cast<HWND>(std::uintptr_t(42));
+ idle["keyboardModifiers"]=ymcc::keyboardEvidence::toPeriodicJson(snapshot);fixtureIdleDelivery(idle,161000,true);
+ check(periodicIdleRow.at("keyboardModifiers")==idle.at("keyboardModifiers"),"same PID masked a foreground handle change");
+ snapshot.foregroundBefore=snapshot.foregroundAfter;++snapshot.endTick;
+ idle["keyboardModifiers"]=ymcc::keyboardEvidence::toPeriodicJson(snapshot);fixtureIdleDelivery(idle,162000,true);
+ check(periodicIdleRow.at("keyboardModifiers")==idle.at("keyboardModifiers"),"nonzero capture interval compacted");
+ cases.push_back({{"case","actual-serializer-correlation-single-focus-sink-gates-errors"},{"pass",true}});
 }
 int main(){try{controlCases();keyboardCases();selfCases();mouseCases();serializationCases();std::cout<<json({{"pass",true},{"checks",checks},{"cases",cases},{"realInputUsed",false},{"productionFunctionsExtracted",true},{"sourceAttributionProven",false}}).dump(2)<<'\n';return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -143,6 +143,7 @@ namespace ymcc::steaminfo {std::shared_ptr<SourceLeaseV2> fixtureAcquireSourceV2
 #include <iostream>
 using namespace ymcc::media;
 using namespace ymcc::media::downloads;
+static Json selectedForFixture(const fs::path& root,const Json& request){return selectVideoForDownload(root,request,{},[]{return true;},"fixture-ready");}
 static int checks=0;
 static void check(bool value,const char* label){++checks;if(!value)throw std::runtime_error(label);}
 static Json verified(int id){return {{"appId",id},{"primaryProvider","steam"},{"identityStatus","verified"},{"steamVerificationStatus","steam-verified"},{"resolverVersion","steam-official-fuzzy-global-v4"}};}
@@ -723,9 +724,9 @@ static int bindingRepairProbe(const fs::path& base){
    q.configure(true,"");q.enqueue(Json::array({target}));auto entry=store.registerEntry(target);
    const std::string key="steam-106",url="https://video.steamstatic.com/store_trailers/106/chosen/master.m3u8";
    const auto catalog=q.root()/L"cache"/L"jobs"/L"media-video-search"/L"steam-106.json";
-   atomicWrite(catalog,{{"entryKey",key},{"appId",106},{"bindingRevision",entry["bindingRevision"]},{"searchToken","owned-catalog"},{"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url",url},{"title","owned official choice"}}})}});
+   atomicWrite(catalog,{{"entryKey",key},{"appId",106},{"bindingRevision",entry["bindingRevision"]},{"searchToken","owned-catalog"},{"nativePowerPublication","fixture-ready"},{"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url",url},{"title","owned official choice"}}})}});
    Json request={{"key",key},{"appId",106},{"executable",file},{"bindingRevision",entry["bindingRevision"]},{"searchToken","owned-catalog"},{"candidateId","0"}};
-   entry=selectVideoForDownload(q.root(),request);const auto retained=q.document()["jobs"][key]["localShortcut"];
+   entry=selectedForFixture(q.root(),request);const auto retained=q.document()["jobs"][key]["localShortcut"];
    check(stringField(q.document()["jobs"][key],"catalogSource")=="steam-shortcut","Fixture did not retain pre-existing shortcut provenance");
    const std::string variant=mode;
    if(variant=="automatic")q.cancelManual();
@@ -755,12 +756,12 @@ static int bindingRepairProbe(const fs::path& base){
  });
  run("selected-video-retry-keeps-original-budget",[&](const fs::path& base){
   const std::string key="steam-106";
-  const auto setup=[&](const fs::path& root){fs::create_directories(root);const auto exe=root/L"game.exe";std::ofstream(exe)<<"owned inert game";const auto file=utf8(exe.wstring());Queue q(root/L"data");Store store(q.root());cache(store,file,106);auto target=row(exe,6);target["appId"]=106;target["verified"]=true;q.configure(false,"");q.enqueue(Json::array({target}));auto e=store.registerEntry(target);atomicWrite(q.root()/L"cache"/L"jobs"/L"media-video-search"/L"steam-106.json",{{"entryKey",key},{"appId",106},{"bindingRevision",e["bindingRevision"]},{"searchToken","retry-catalog"},{"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url","https://video.steamstatic.com/store_trailers/106/chosen/master.m3u8"}}})}});Json request={{"key",key},{"appId",106},{"executable",file},{"bindingRevision",e["bindingRevision"]},{"searchToken","retry-catalog"},{"candidateId","0"}};selectVideoForDownload(q.root(),request);return request;};
+  const auto setup=[&](const fs::path& root){fs::create_directories(root);const auto exe=root/L"game.exe";std::ofstream(exe)<<"owned inert game";const auto file=utf8(exe.wstring());Queue q(root/L"data");Store store(q.root());cache(store,file,106);auto target=row(exe,6);target["appId"]=106;target["verified"]=true;q.configure(false,"");q.enqueue(Json::array({target}));auto e=store.registerEntry(target);atomicWrite(q.root()/L"cache"/L"jobs"/L"media-video-search"/L"steam-106.json",{{"entryKey",key},{"appId",106},{"bindingRevision",e["bindingRevision"]},{"searchToken","retry-catalog"},{"nativePowerPublication","fixture-ready"},{"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url","https://video.steamstatic.com/store_trailers/106/chosen/master.m3u8"}}})}});Json request={{"key",key},{"appId",106},{"executable",file},{"bindingRevision",e["bindingRevision"]},{"searchToken","retry-catalog"},{"candidateId","0"}};selectedForFixture(q.root(),request);return request;};
   const auto root=base/L"retry";const auto request=setup(root);Queue q(root/L"data");Store store(q.root());const auto original=q.document();const auto deadline=original["manualUntil"],requestId=original["manualRequestId"];int64_t previousSpent=0;
   selectedVideoNetworkAttempts=0;selectedVideoNoNetwork=true;struct Reset{~Reset(){selectedVideoNoNetwork=false;}} reset;
   for(int n=1;n<=3;++n){const auto token=q.start();check(!token.empty(),"Original selected-video retry did not start");IdentityPorts ports;ports.current=[](const Json&){return false;};check(Worker(q.root(),token,GetCurrentProcess(),{},ports).run()==0,"Controlled selected-video Worker did not settle");const auto state=q.document();const auto& job=state["jobs"][key];
    check(job.value("attempts",0)==n&&job.value("lastError",std::string{})=="media-network-open-failed","Retry lost original attempts or returned to shortcut account gate");const auto spent=job.value("automaticElapsedMs",int64_t{0});check(spent>previousSpent&&spent<=automaticGameMs,"Retry refunded or expanded original cumulative time");previousSpent=spent;
-   if(n<3){check(manualRun(state)&&state["manualUntil"]==deadline&&state["manualRequestId"]==requestId,"Retryable selected video lost its original manual window");check(q.delay()>0&&q.start().empty(),"Selected-video retry skipped original backoff");const auto stable=q.document();selectVideoForDownload(q.root(),request);check(q.document()==stable,"Lost response retry refunded attempts or extended deadline");auto media=read(q.root()/L"config"/L"game-media.json");media["entries"][key]["retryAt"]=0;atomicWrite(q.root()/L"config"/L"game-media.json",media);q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});}
+   if(n<3){check(manualRun(state)&&state["manualUntil"]==deadline&&state["manualRequestId"]==requestId,"Retryable selected video lost its original manual window");check(q.delay()>0&&q.start().empty(),"Selected-video retry skipped original backoff");const auto stable=q.document();selectedForFixture(q.root(),request);check(q.document()==stable,"Lost response retry refunded attempts or extended deadline");auto media=read(q.root()/L"config"/L"game-media.json");media["entries"][key]["retryAt"]=0;atomicWrite(q.root()/L"config"/L"game-media.json",media);q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});}
    else check(itemStopped(job)&&!manualRun(state)&&q.start().empty(),"Three original attempts did not stop the manual request");
   }
   check(selectedVideoNetworkAttempts.load()==3*custom_steam_library::network_policy::maxAttempts,"Manual retries did not reuse original four-attempt weak-network policy");atomicWrite(base/L"retry-final.json",q.document());
@@ -773,11 +774,11 @@ static int bindingRepairProbe(const fs::path& base){
   }
   const auto pp=base/L"partial";const auto partialRequest=setup(pp);Queue partial(pp/L"data");Store media(partial.root());const auto initial=partial.document();const auto token=partial.start();partial.update(token,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());});const auto claim=partial.claim(token);auto lease=media.begin(claim,partial.document().value("manualRequestId",std::string{}));check(lease.value("acquired",false),"Partial publication fixture did not own a real Store lease");const auto poster=pp/L"poster.jpg";{std::ofstream out(poster,std::ios::binary);out.write("\xff\xd8\xff\xe0",4);}const auto published=media.publish(lease,poster,false);check(partial.advancePublishedBinding(token,key,lease,published),"Original partial Store/Queue publication was not accepted");const auto after=partial.document();
   check(after["manualTargetRevisions"][key]==published["bindingRevision"],"Partial publication lost accepted manual selection revision");check(after["manualUntil"]==initial["manualUntil"]&&after["manualRequestId"]==initial["manualRequestId"]&&after["jobs"][key]["attempts"]==initial["jobs"][key]["attempts"],"Partial publication extended deadline, changed request owner or refunded attempts");
-  check(partial.currentManualVideoSelection(token,after["active"][key]),"Owned static completion revoked pending selected video");bool acknowledged=false;Json ack;try{ack=selectVideoForDownload(partial.root(),partialRequest);acknowledged=true;}catch(...){}
+  check(partial.currentManualVideoSelection(token,after["active"][key]),"Owned static completion revoked pending selected video");bool acknowledged=false;Json ack;try{ack=selectedForFixture(partial.root(),partialRequest);acknowledged=true;}catch(...){}
   check(acknowledged,"Owned partial publication made exact selection retry look stale");check(ack["bindingRevision"]==published["bindingRevision"]&&partial.document()==after,"Partial acknowledgement changed current binding, deadline or retry debt");
-  auto missing=after;missing["manualTargetRevisions"].erase(key);atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",missing);bool denied=false;try{selectVideoForDownload(partial.root(),partialRequest);}catch(...){denied=true;}check(denied&&partial.document()==missing,"Missing accepted partial receipt authorized an old candidate");atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",after);
-  auto foreign=partialRequest;foreign["candidateId"]="other";denied=false;try{selectVideoForDownload(partial.root(),foreign);}catch(...){denied=true;}check(denied&&partial.document()==after,"Accepted partial receipt authorized a different candidate");
-  auto cancelled=after;cancelled["manualUntil"]=0;cancelled["manualState"]="cancelled";atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",cancelled);denied=false;try{selectVideoForDownload(partial.root(),partialRequest);}catch(...){denied=true;}check(denied&&partial.document()==cancelled,"Partial acknowledgement restarted a cancelled selection");atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",after);
+  auto missing=after;missing["manualTargetRevisions"].erase(key);atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",missing);bool denied=false;try{selectedForFixture(partial.root(),partialRequest);}catch(...){denied=true;}check(denied&&partial.document()==missing,"Missing accepted partial receipt authorized an old candidate");atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",after);
+  auto foreign=partialRequest;foreign["candidateId"]="other";denied=false;try{selectedForFixture(partial.root(),foreign);}catch(...){denied=true;}check(denied&&partial.document()==after,"Accepted partial receipt authorized a different candidate");
+  auto cancelled=after;cancelled["manualUntil"]=0;cancelled["manualState"]="cancelled";atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",cancelled);denied=false;try{selectedForFixture(partial.root(),partialRequest);}catch(...){denied=true;}check(denied&&partial.document()==cancelled,"Partial acknowledgement restarted a cancelled selection");atomicWrite(partial.root()/L"config"/L"game-media-downloads.json",after);
   auto failed=published;failed["reason"]="media-network-read-failed";media.fail(failed);partial.result(token,key,false,"media-network-read-failed");partial.end(token,"deferred");check(manualRun(partial.document()),"Static success followed by video network failure ended the original bounded selection");atomicWrite(base/L"partial-final.json",partial.document());
   const auto cp=base/L"completed";const auto completedRequest=setup(cp);Queue completed(cp/L"data");Store finishedMedia(completed.root());const auto accepted=completed.document();const auto ct=completed.start();completed.update(ct,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());});const auto cc=completed.claim(ct);auto cl=finishedMedia.begin(cc,completed.document().value("manualRequestId",std::string{}));check(cl.value("acquired",false),"Final acknowledgement fixture did not own a Store lease");
   const auto movie=cp/L"selected.mp4";{std::ofstream out(movie,std::ios::binary);out.write("\0\0\0\x18" "ftypisom",12);}auto publication=finishedMedia.publish(cl,movie,false);
@@ -788,9 +789,9 @@ static int bindingRepairProbe(const fs::path& base){
   finishedMedia.finish(publication);completed.result(ct,key,true);completed.end(ct,"completed");const auto terminal=completed.document();const auto currentEntry=finishedMedia.resolve({{"key",key}});
   check(terminal["manualTargetRevisions"][key]==publication["bindingRevision"]&&terminal["jobs"][key]["requestBindingRevision"]==publication["bindingRevision"],"Final publication lost its current accepted binding");
   check(terminal["jobs"][key]["state"]=="done"&&!manualRun(terminal)&&terminal["manualRequestId"]==accepted["manualRequestId"],"Final publication did not preserve natural completion and original request owner");
-  bool completionAck=false;Json completedReply;try{completedReply=selectVideoForDownload(completed.root(),completedRequest);completionAck=true;}catch(...){}
+  bool completionAck=false;Json completedReply;try{completedReply=selectedForFixture(completed.root(),completedRequest);completionAck=true;}catch(...){}
   check(completionAck&&completedReply["bindingRevision"]==publication["bindingRevision"],"Completed selected video rejected its exact lost-response acknowledgement");check(completed.document()==terminal&&finishedMedia.resolve({{"key",key}})==currentEntry,"Completed acknowledgement restarted work or changed retained media");
-  auto changed=currentEntry;changed["action"]="mode";changed["mode"]="static";finishedMedia.edit(changed);const auto edited=finishedMedia.resolve({{"key",key}});denied=false;try{selectVideoForDownload(completed.root(),completedRequest);}catch(...){denied=true;}check(denied&&completed.document()==terminal&&finishedMedia.resolve({{"key",key}})==edited,"Later user edit borrowed a completed selection receipt");
+  auto changed=currentEntry;changed["action"]="mode";changed["mode"]="static";finishedMedia.edit(changed);const auto edited=finishedMedia.resolve({{"key",key}});denied=false;try{selectedForFixture(completed.root(),completedRequest);}catch(...){denied=true;}check(denied&&completed.document()==terminal&&finishedMedia.resolve({{"key",key}})==edited,"Later user edit borrowed a completed selection receipt");
  });
  bool ok=!rows.empty();for(const auto& row:rows)ok=ok&&row.value("ok",false);const Json report={{"ok",ok},{"checks",checks},{"cases",rows},{"scope","production Store/Queue/Worker; isolated metadata, synthetic exact-file cache and explicit AC port; no external HTTP, Steam or user data"}};atomicWrite(base/L"result.json",report);std::cout<<report.dump()<<std::endl;return ok?0:2;
 }
@@ -1088,6 +1089,143 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
  const auto bin=root/L"bin";fs::create_directories(bin);fs::copy_file(self,bin/L"SteamArtworkLab.exe");
  IdentityPorts ports;ports.appRoot=bin;ports.current=[](const Json&){return true;};ports.timeoutMs=3000;
  Json rows=Json::array();const auto run=[&](const char* name,auto body){if(!selectedCase.empty()&&selectedCase!=name)return;const auto start=checks;try{body();rows.push_back({{"name",name},{"ok",true},{"checks",checks-start}});}catch(const std::exception& e){rows.push_back({{"name",name},{"ok",false},{"error",e.what()},{"checks",checks-start}});}};
+ run("console-fallback",[&]{
+  mediaSleepFixture::bind();
+  for(const std::string mode:{"fresh","legacy","cache","duplicate","changed","ready","local-fresh","local-cache","local-changed","local-duplicate","local-native","local-shortcut","local-manual","local-ready","local-generic","local-recovered","local-directory-conflict","shortcut-directory-conflict","local-busy","local-download-exit","local-download-missing","local-download-short","shortcut-download-exit"}){
+   const bool local=mode.starts_with("local-");
+   const bool transferFailure=mode.starts_with("local-download-")||mode=="shortcut-download-exit";
+   const auto folder=root/wide(mode),game=folder/L"Unicorn Overlord PC",exe=game/(mode=="local-generic"?L"emulator.exe":L"Unicorn Overlord.exe");
+   fs::create_directories(game);std::ofstream(exe)<<"owned inert target";std::ofstream(game/L"console-fixture")<<mode;
+   Queue q(folder/L"data");Store store(q.root());auto target=row(exe,1);target["gameDirectory"]=utf8(game.wstring());
+   const Json saved={{"gameDirectory",target["gameDirectory"]},{"primaryExecutable",target["executable"]},{"contentType","game"},{"primaryRole","main-game"},{"scanComplete",true},{"uniquePrimaryInvariant",true},{"steamNative",mode=="local-native"}};
+   auto savedGames=mode.ends_with("duplicate")?Json::array({saved,saved}):Json::array({saved});
+   if(mode.ends_with("directory-conflict")){
+    auto conflicting=saved;const auto other=game/L"other-game.exe";std::ofstream(other)<<"inert second target";
+    conflicting["primaryExecutable"]=utf8(other.wstring());savedGames.push_back(std::move(conflicting));
+   }
+   atomicWrite(q.root()/L"state"/L"library-scan.json",{{"games",savedGames}});
+   if(mode.ends_with("ready")||mode=="local-manual"){
+    const auto sample=game/L"existing.mp4";std::ofstream(sample,std::ios::binary).write("\0\0\0\x18" "ftypisom",12);
+    const Json request={{"executable",target["executable"]}};
+    auto entry=mode=="local-ready"?store.begin(request):store.registerEntry(request);entry["slot"]="dynamic";
+    if(mode=="local-ready")entry["consoleAutomatic"]=true;
+    const auto published=store.publish(entry,sample,mode!="local-ready");if(mode=="local-ready")store.finish(published);
+   }
+   auto before=store.resolve({{"executable",target["executable"]}});q.enqueue(local?store.inventory():Json::array({target}));
+   if(mode=="local-native"||mode=="local-duplicate"||mode=="local-generic"||mode=="local-directory-conflict"){
+    check(q.document()["jobs"].empty(),"only a non-native unique game can start a local job");continue;
+   }
+   if(mode=="local-manual"||mode=="local-ready"){
+    check(before.value("dynamicReady",false)&&q.document()["jobs"].empty(),"manual or already installed video does not launch a local job");continue;
+   }
+   auto modePorts=ports;
+   if(local){
+    const auto jobs=q.document()["jobs"];check(jobs.size()==1&&pendingLocalConsole(jobs.begin().value()),"actual inventory admits one local job without Steam provenance");
+    modePorts.current=shortcutCurrent; // No public Steam source is available.
+   }
+   if(mode=="local-shortcut"){
+    q.enqueue(Json::array({target}));q.enqueue(store.inventory());
+    const auto jobs=q.document()["jobs"];check(jobs.size()==1&&pendingShortcut(jobs.begin().value()),"Steam admission replaces local provenance without a duplicate; partial inventory cannot downgrade it");
+    modePorts=ports;
+   }
+   if(mode=="local-recovered"){
+    auto missing=modePorts;missing.appRoot=folder/L"not-installed";
+    const auto stopped=q.start();check(!stopped.empty()&&Worker(q.root(),stopped,GetCurrentProcess(),{},missing,{},mediaSleepFixture::permit()).run()==0,"old installation settles a missing helper");
+    check(itemStopped(q.document()["jobs"].begin().value()),"missing helper stops the local job");
+    check(q.recoverIdentityPrerequisites(missing.appRoot/L"SteamArtworkLab.exe")==0,"still missing is not a repair");
+    atomicWrite(q.root()/L"state"/L"library-scan.json",{{"games",Json::array()}});
+    check(q.recoverIdentityPrerequisites(bin/L"SteamArtworkLab.exe")==0,"restored helper cannot revive a removed game");
+    atomicWrite(q.root()/L"state"/L"library-scan.json",{{"games",Json::array({saved})}});
+    check(q.recoverIdentityPrerequisites(bin/L"SteamArtworkLab.exe")==1,"restored helper and local owner revive the job without Steam");
+    check(q.recoverIdentityPrerequisites(bin/L"SteamArtworkLab.exe")==0,"unchanged prerequisites do not reset the budget repeatedly");
+   }
+   if(mode=="legacy"){
+    auto doc=q.document();auto& job=doc["jobs"].begin().value();
+    job["attempts"]=3;job["state"]="unavailable";job["autoStopped"]=true;job["lastError"]="media-identity-unconfirmed";job["identityPrerequisiteStamp"]="old-installed-helper";
+    job.erase("gameDirectory");const auto revision=job.value("provenanceRevision",uint64_t{0});
+    atomicWrite(q.root()/L"config"/L"game-media-downloads.json",doc);
+    q.enqueue(Json::array({target}));
+    const auto updated=q.document()["jobs"].begin().value();
+    check(updated["gameDirectory"]==target["gameDirectory"]&&updated.value("provenanceRevision",uint64_t{0})==revision+1,"inventory repairs a shortcut-only legacy claim");
+    check(updated.value("attempts",0)==3&&itemStopped(updated),"directory repair alone does not forgive exhausted debt");
+    check(q.recoverIdentityPrerequisites(bin/L"SteamArtworkLab.exe",ports.current)==1,"upgrade revives exhausted shortcut once");
+    check(q.recoverIdentityPrerequisites(bin/L"SteamArtworkLab.exe",ports.current)==0,"same helper cannot repeatedly revive old shortcut");
+   }
+   Json busyLease;
+   if(mode=="local-busy"){
+    busyLease=store.begin({{"executable",target["executable"]}});
+    check(busyLease.value("acquired",false),"foreground owns the same media slot");
+    auto doc=q.document();auto& job=doc["jobs"].begin().value();job["attempts"]=2;job["automaticElapsedMs"]=1200;
+    atomicWrite(q.root()/L"config"/L"game-media-downloads.json",doc);
+   }
+   const auto token=q.start();check(!token.empty()&&Worker(q.root(),token,GetCurrentProcess(),{},modePorts,{},mediaSleepFixture::permit()).run()==0,"run console fallback in original lane");
+   auto result=store.resolve({{"executable",target["executable"]}});const auto key=targetKey(Json{{"catalogSource","steam-shortcut"},{"identityPending",true},{"executable",target["executable"]},{"steamAccount","17"},{"shortcutAppId",target["shortcutAppId"]}});
+   const auto queueResult=q.document();const auto jobResult=queueResult["jobs"][key];
+   const auto diagnostic=jobResult.value("lastIdentityObservation",Json::object());
+   const auto expectedStage=mode.ends_with("download-exit")?"transfer-helper-failed":mode=="local-download-missing"?"transfer-output-unavailable":
+       mode=="local-download-short"?"transfer-size-mismatch":mode=="local-busy"?"slot-not-acquired":mode.ends_with("cache")||mode=="ready"?"steam-search-not-conclusive":
+       mode.ends_with("changed")||mode=="duplicate"||mode=="shortcut-directory-conflict"?"owner-not-current":"installed";
+   check(stringField(diagnostic,"consoleOfferId")=="unicorn-overlord-playstation-preview"&&
+         stringField(diagnostic,"consoleFallbackStage")==expectedStage,"queue stores the known offer and actual fallback outcome");
+   if(mode=="local-busy"){
+    const auto job=q.document()["jobs"][key];
+    check(stringField(job,"lastError")=="cache-owned-or-deferred"&&job.value("retryAt",int64_t{0})>=busyLease.value("leaseUntil",int64_t{0}),"busy foreground lease defers background until its deadline");
+    check(job.value("attempts",0)==2&&job.value("automaticElapsedMs",0)==1200&&!itemStopped(job),"contention does not spend the last retry or charge task time");
+    store.cancel(busyLease);
+   }
+   if(mode=="fresh"||mode=="legacy"||mode=="local-fresh"||mode=="local-shortcut"||mode=="local-recovered"){
+    check(result.value("dynamicReady",false)&&result.value("appId",-1)==0&&stringField(result,"source")=="console"&&!result.value("identityVerified",false),"publish local fallback, not Steam identity");
+    q.enqueue(mode=="local-fresh"||mode=="local-recovered"?store.inventory():Json::array({target}));check(stringField(q.document()["jobs"][key],"state")=="done","inventory must not repeat installed fallback");
+    if(mode=="fresh"){
+     const auto asset=result["assets"]["dynamic"];check(fs::remove(store.assetPath(asset)),"remove only the installed fixture asset");
+     check(!store.resolve({{"executable",target["executable"]}}).value("dynamicReady",false),"missing asset is no longer playable");
+     q.enqueue(Json::array({target}));check(stringField(q.document()["jobs"][key],"state")=="pending","inventory requeues a missing automatic console asset");
+     const auto repair=q.start();check(!repair.empty()&&Worker(q.root(),repair,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"repair runs in original lane");
+     result=store.resolve({{"executable",target["executable"]}});
+     check(result.value("dynamicReady",false)&&result["assets"]["dynamic"]["id"]!=asset["id"],"repair publishes a new local asset");
+     store.edit({{"key",result["key"]},{"bindingRevision",result["bindingRevision"]},{"slot","dynamic"},{"action","delete"}});
+     q.enqueue(Json::array({target}));check(stringField(q.document()["jobs"][key],"state")=="done","an explicit deletion does not schedule repair");
+    }
+   }else check(result.value("dynamicReady",false)==(mode=="ready")&&result.value("assets",Json::object())==before.value("assets",Json::object()),"no overwrite or foreign publication");
+   const auto downloaded=fs::exists(bin/L"console-download-witness");check(downloaded==(mode=="fresh"||mode=="legacy"||mode=="changed"||mode=="local-fresh"||mode=="local-changed"||mode=="local-shortcut"||mode=="local-recovered"||transferFailure),"only current fresh unique owner starts download");
+   if(transferFailure){
+    check(stringField(jobResult,"lastError")=="media-console-download-failed"&&jobResult.value("attempts",0)==1,"transfer diagnostic keeps the existing failed-attempt policy");
+    check(queueResult["active"].empty()&&fs::is_empty(q.root()/L"cache/jobs/game-media"),"failed download leaves no active claim or staging file");
+    auto stopped=queueResult;auto& failed=stopped["jobs"][key];
+    failed["state"]="unavailable";failed["autoStopped"]=true;failed["attempts"]=3;
+    const auto checkpoint=q.root()/L"config/game-media-downloads.json";
+    const auto oldHelper=bin/L"SteamArtworkLab.exe", repaired=bin/L"SteamArtworkLab-upgraded.exe";
+    if(!fs::exists(repaired))fs::copy_file(oldHelper,repaired);
+    atomicWrite(checkpoint,stopped);
+    check(q.recoverIdentityPrerequisites(oldHelper,modePorts.current)==0,"same helper cannot reset transfer debt");
+    auto unrelated=stopped;
+    unrelated["jobs"][key]["lastIdentityObservation"]["consoleOfferId"]="zelda-totk-nintendo-trailer-3";
+    atomicWrite(checkpoint,unrelated);
+    check(q.recoverIdentityPrerequisites(repaired,modePorts.current)==0,"foreign offer cannot authorize transfer recovery");
+    atomicWrite(checkpoint,stopped);
+    if(!local){
+     check(q.recoverIdentityPrerequisites(repaired)==0,"no Steam membership proof cannot revive a shortcut");
+     const auto beforeRefusal=q.document()["jobs"][key];
+     unsigned observed=0;
+     const auto resumed=q.recoverIdentityPrerequisites(repaired,[&](const Json& current){
+      check(stringField(current,"steamAccount")=="17"&&stringField(current,"shortcutAppId")==stringField(target,"shortcutAppId"),"recovery checks original account and card");
+      return ++observed==1;
+     });
+     check(observed==2,"shortcut membership is checked again at commit");
+     check(resumed==0&&q.document()["jobs"][key]==beforeRefusal,"membership lost before commit must preserve stopped job");
+    }
+    if(mode=="local-download-missing"){
+     auto e=store.registerEntry({{"executable",target["executable"]}});
+     store.edit({{"key",e["key"]},{"bindingRevision",e["bindingRevision"]},{"slot","dynamic"},{"action","delete"}});
+     check(q.recoverIdentityPrerequisites(repaired)==0,"upgraded helper does not revive a deleted dynamic slot");
+    }else{
+     check(q.recoverIdentityPrerequisites(repaired,modePorts.current)==1,"upgraded helper revives the exact failed console transfer");
+     check(q.recoverIdentityPrerequisites(repaired,modePorts.current)==0&&q.document()["jobs"][key].value("attempts",-1)==0,"transfer receives only one recovery for the upgraded helper");
+    }
+   }
+   if(downloaded)fs::remove(bin/L"console-download-witness");
+  }
+ });
  run("network-defers-without-spending-final-attempt-and-recovers",[&]{
   identityOutputDirectoryIo(root/L"output-directory-io",bin);
   identityLongOutputRead(root/L"long-output-read",bin);
@@ -1246,16 +1384,38 @@ static int identityNetworkOwnerProbe(const fs::path& root,const fs::path& self){
  Json result={{"ok",true},{"checks",checks},{"selection","identity-network-owner"},{"recoveryElapsedMs",recoveredAt-deferredAt},{"scope","original Supervisor20s timer, headless entry, Worker and real helper; owned registry/VDF and AC/foreground ports, no live applications"}};atomicWrite(root/L"result.json",result);std::cout<<result.dump()<<std::endl;return 0;
 }
 int wmain(int argc,wchar_t** argv){try{
+ if(argc==4&&std::wstring_view(argv[1])==L"--download-console-wallpaper"){
+  const auto bin=fs::absolute(argv[0]).parent_path(),root=bin.parent_path(),output=fs::path(argv[3]);
+  const auto* offer=custom_steam_library::console_video::byId(utf8(argv[2]));
+  if(!offer||offer->id!="unicorn-overlord-playstation-preview"||!output.lexically_normal().wstring().starts_with(root.wstring()+L"\\"))return 12;
+  std::ofstream(bin/L"console-download-witness")<<"owned child";
+  const auto scenario=output.parent_path().parent_path().parent_path().parent_path().parent_path().filename();
+  if(scenario==L"local-download-exit"||scenario==L"shortcut-download-exit")return 13;
+  if(scenario==L"local-download-missing")return 0;
+  if(scenario==L"local-download-short"){
+   std::ofstream(output,std::ios::binary).put('\0');return 0;
+  }
+  if(output.wstring().find(L"\\changed\\")!=std::wstring::npos||output.wstring().find(L"\\local-changed\\")!=std::wstring::npos)
+   atomicWrite(output.parent_path().parent_path().parent_path().parent_path()/L"state"/L"library-scan.json",{{"games",Json::array()}});
+  std::ofstream stream(output,std::ios::binary);stream.write("\0\0\0\x08" "ftyp" "\0\0\0\x08" "moov" "\0\0\0\0" "mdat",24);
+  stream.seekp(offer->bytes-1);stream.put('\0');stream.close();return stream.good()?0:13;
+ }
  if((argc==5||argc==11)&&std::wstring_view(argv[1])==L"--media-background"){
   const auto data=custom_steam_library::configuredDataRoot();if(data.empty()||!fs::is_regular_file(data/L"fixture-network-owner"))return 10;
   shortcutRegistryFixture.store(true);shortcutFixtureSteamRoot=(data.parent_path()/L"steam").wstring();shortcutFixtureAccount=17;
   const auto result=backgroundEntrypoint(fs::absolute(argv[0]).parent_path());return result.value_or(10);
  }
- if(argc==4&&std::wstring_view(argv[2])==L"--steam-comprehensive-identity-only"){
+ if((argc==4||argc==5)&&std::wstring_view(argv[2])==L"--steam-comprehensive-identity-only"){
   const auto exe=fs::path(argv[1]),output=fs::path(argv[3]);const auto stem=utf8(exe.stem().wstring());
   wchar_t retryOwner[64]{};GetEnvironmentVariableW(L"YEMAN_MEDIA_IDENTITY_RETRY_OWNER",retryOwner,64);
   fs::create_directories(output);std::ofstream(output.parent_path()/L"helpers.jsonl",std::ios::app)<<Json({{"pid",GetCurrentProcessId()},{"mode",utf8(argv[2])},{"exe",utf8(exe.wstring())},{"retryOwner",utf8(retryOwner)},{"configuredRoot",utf8(custom_steam_library::configuredDataRoot().wstring())}}).dump()<<"\n";
   if(stem=="hang")Sleep(30000);
+  if(stem=="Unicorn Overlord"&&fs::exists(exe.parent_path()/L"console-fixture")){
+   std::ifstream config(exe.parent_path()/L"console-fixture");std::string mode;config>>mode;
+   const bool refresh=argc==5&&std::wstring_view(argv[4])==L"--refresh-steam-search-inventory";
+   if(refresh!=(mode!="ready"))return 12;
+   atomicWrite(output/L"rounds-failed.json",{{"executable",utf8(exe.wstring())},{"failure",{{"kind","unrecognized"},{"steamLookupStage","no-verification-candidate"},{"steamFreshSearchNoVerificationCandidates",refresh&&!mode.ends_with("cache")}}}});return 1;
+  }
   if(stem.starts_with("zero-exit-")){
    if(stem=="zero-exit-empty")return 0;
    if(stem=="zero-exit-malformed")std::ofstream(output/L"manifest.json")<<"{fixture-secret-malformed";
@@ -1289,6 +1449,7 @@ int wmain(int argc,wchar_t** argv){try{
  if(argc==5&&std::wstring_view(argv[2])==L"--identity-network"&&std::wstring_view(argv[3])==L"network-no-receipt"&&std::wstring_view(argv[4])==L"--zero-exit")return identityNetworkProbe(fs::absolute(argv[1]),fs::absolute(argv[0]),utf8(argv[3]),true);
  if(argc==4&&std::wstring_view(argv[2])==L"--identity-network"){
   const std::wstring_view selected=argv[3];
+  if(selected==L"console-fallback")return identityNetworkProbe(fs::absolute(argv[1]),fs::absolute(argv[0]),"console-fallback");
   for(const auto* name:{L"network-string-count",L"network-defers-without-spending-final-attempt-and-recovers",L"legacy-unconfirmed-policy-recovery-is-once-only",L"network-foreign",L"network-malformed",L"network-no-evidence",L"network-unrecognized",L"network-unrecognized-legacy",L"network-unrecognized-unknown-stage",L"network-unrecognized-invalid-stage"})
    if(selected==name)return identityNetworkProbe(fs::absolute(argv[1]),fs::absolute(argv[0]),utf8(argv[3]));
   throw std::runtime_error("invalid identity network case selector");

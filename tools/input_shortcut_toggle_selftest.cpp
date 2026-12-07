@@ -306,6 +306,7 @@ static void nativeOemKeyboardWorkerCases(int selection) {
     const auto prepare=[&](bool mixed,const std::string& persona,bool physicalControl=false){
         nativeKeyboardSequenceStop();
         g_nativeKeyboardSequenceOwner.~NativeKeyboardSequenceOwner();new (&g_nativeKeyboardSequenceOwner) NativeKeyboardSequenceOwner;
+        {std::lock_guard lock(fixtureShortcutNoticeMx);fixtureShortcutNotices.clear();}
         cleanFlags();resetRoute(json::array(),baseInput(false,persona));
         GamepadSerialEvent::RulesApplied.store(GamepadSerialEvent::RulesRequired.load());
         fixtureExternalForeground=reinterpret_cast<HWND>(42);fixtureWindowForeground=false;
@@ -371,12 +372,39 @@ static void nativeOemKeyboardWorkerCases(int selection) {
     }
     if(selection!=1)cancellation("rules-published",false,"disabled");
     if(selection==0){
+        const auto notices=[] {
+            std::lock_guard lock(fixtureShortcutNoticeMx);
+            return fixtureShortcutNotices;
+        };
+        const auto waitNotices=[&](size_t expected) {
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            while(notices().size()<expected&&std::chrono::steady_clock::now()<until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return notices();
+        };
+        auto single=prepare(false,"disabled");single.keyboardPlan.toggle=false;single.keyboardPlan.steps.front().duration=80;
+        start(single,"single-result");check(notices().empty(),"queue admission is not a keyboard output notice");
+        resume();auto observed=waitNotices(1);
+        check(observed.size()==1&&observed[0].value("state","")=="applied"&&count(true)==2,"single keyboard result follows successful release");
+        auto loop=prepare(false,"disabled");loop.keyboardPlan.steps.front().duration=40;loop.keyboardPlan.gap=100;
+        start(loop,"loop-result");resume();observed=waitNotices(1);
+        check(observed.size()==1&&observed[0].value("message","")=="键盘循环已开始发送。","loop emits one start after key-down");
+        check(waitCount(true,4,1000)&&notices().size()==1,"subsequent keyboard cycles do not repeat the start notice");
+        check(nativeKeyboardSequenceDispatch(loop,g_oemShortcutEdgeEpoch.load(),0,0,false,oemProducerTokensFor(loop.requiredMask)),"next press submits a loop stop");
+        flushJobs();observed=waitNotices(2);
+        check(observed.size()==2&&observed[1].value("message","")=="已停止键盘循环。"&&count(false)==count(true),"loop stop emits once after owned keys are released");
+        auto failure=prepare(false,"disabled");failure.keyboardPlan.toggle=false;failure.keyboardPlan.steps.front().duration=40;
+        start(failure,"active-release-failure");fixtureKeyboardRejectUps=true;resume();observed=waitNotices(1);
+        check(observed.size()==1&&observed[0].value("state","")=="failed"&&count(true,false)>0,"failed key release reports failure instead of completion");
+        fixtureKeyboardRejectUps=false;
+        check(waitCount(true,2,1000),"failed notification retains release debt");nativeKeyboardSequenceStop();
+        check(notices().size()==1,"key-up retry cannot report a misleading success");
         for(const std::string boundary:{"recording","exit","input-ready","power","producer","source-epoch","foreground","radial","wmi","fallback-authority"})cancellation(boundary,false,"disabled");
         auto rule=prepare(true,"disabled");start(rule,"release-debt");fixtureKeyboardRejectUps=true;g_inputReleaseRequired=true;resume();
         {std::unique_lock<std::mutex> lock(fixtureKeyboardMx);check(fixtureKeyboardCv.wait_for(lock,std::chrono::seconds(2),[]{return std::any_of(fixtureKeyboardTrace.begin(),fixtureKeyboardTrace.end(),[](const auto& e){return e.up&&!e.accepted;});}),
             "actual revoked worker retains a rejected key-up debt");}
         ymcc::keyboardSequence::Plan later;later.steps.push_back({{{'8',false}},40});
-        check(!g_nativeKeyboardSequenceOwner.submit("must-not-run-under-debt",later,[]{return true;}),"existing release debt blocks a new output slot");
+        check(!g_nativeKeyboardSequenceOwner.submit("must-not-run-under-debt",later,[]{return true;},currentPowerGeneration(),GamepadSerialEvent::captureRevision()),"existing release debt blocks a new output slot");
         g_inputReleaseRequired=false;fixtureKeyboardRejectUps=false;
         check(waitCount(true,2,1000),"original release-only retry returns held keys after sender recovers");
         check(count(false)==2,"restored guard and repaired key-up do not replay cancelled input");
@@ -902,44 +930,104 @@ const json r12Defaults = json::parse(R"DEFAULTS([{"actionId":"window.summon","de
 static void startF7RetirementCases() {
     // Keep the historical enabled row to exercise the real consumer's retirement,
     // independently of frontend migration or the compatibility boolean.
-    const auto replayDoubleStart = [] {
+    enum class ExpectedKeys { None, F7Pair };
+    const auto replayDoubleStart = [](ExpectedKeys expected) {
+#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+        nativeKeyboardSequenceStop();
+        g_nativeKeyboardSequenceOwner.~NativeKeyboardSequenceOwner();
+        new (&g_nativeKeyboardSequenceOwner) NativeKeyboardSequenceOwner;
+        { std::lock_guard lock(fixtureKeyboardMx); fixtureKeyboardTrace.clear(); }
+        GamepadSerialEvent::RulesApplied.store(GamepadSerialEvent::RulesRequired.load());
+#else
+        (void)expected;
+#endif
         tick(0,10000); tick(XINPUT_GAMEPAD_START,10100); tick(0,10140);
         tick(XINPUT_GAMEPAD_START,10200); tick(XINPUT_GAMEPAD_START,10220);
-        tick(0,10240); tick(0,11000); flushJobs();
+        tick(0,10240); tick(0,11000);
+#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+        const bool expectsF7 = expected == ExpectedKeys::F7Pair;
+        if (fixtureJobs.size() != (expectsF7 ? 1u : 0u))
+            throw std::runtime_error("Unexpected retirement replay serial job count: " + std::to_string(fixtureJobs.size()));
+#endif
+        flushJobs();
+#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+        bool released = !expectsF7;
+        if (expectsF7) {
+            std::unique_lock lock(fixtureKeyboardMx);
+            released = fixtureKeyboardCv.wait_for(lock, std::chrono::seconds(2), [] {
+                return std::any_of(fixtureKeyboardTrace.begin(),fixtureKeyboardTrace.end(),
+                    [](const auto& event){return event.vk==VK_F7 && event.up && event.accepted;});
+            });
+        }
+        nativeKeyboardSequenceStop();
+        std::lock_guard lock(fixtureKeyboardMx);
+        const auto& trace = fixtureKeyboardTrace;
+        const bool exactPair = trace.size()==2 && trace[0].vk==VK_F7 && trace[1].vk==VK_F7 &&
+            !trace[0].up && trace[1].up && trace[0].accepted && trace[1].accepted &&
+            trace[0].thread==trace[1].thread && trace[0].thread!=std::this_thread::get_id();
+        if (!released || (expectsF7 ? !exactPair : !trace.empty()) || !fixtureInjections.empty())
+            throw std::runtime_error("Unexpected retirement replay memory trace: " + std::to_string(trace.size()));
+        std::cout << "retirement worker trace: " << (expectsF7 ? "F7 down=1 up=1" : "empty") << '\n';
+        return exactPair;
+#else
+        return fixtureInjections.size()==1 && fixtureInjections[0].first==VK_F7;
+#endif
+    };
+    const auto unshiftedF7 = [](bool sentF7) {
+#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+        // The exact trace already excludes any separate Shift event.
+        return sentF7;
+#else
+        return sentF7 && !fixtureInjections[0].second;
+#endif
     };
     const auto retiredStartF7 = r12Defaults[2];
-    resetRoute(json::array({retiredStartF7})); replayDoubleStart();
+    resetRoute(json::array());
+    fixtureInput["buttonMapping"]["rules"].erase("shortcutRules");
+    replayDoubleStart(ExpectedKeys::None);
+    check(g_nativeKeyboardShortcuts.empty() && g_nativeShortcutLegacyOverrideMask==0 && fixtureInjections.empty(),
+        "absent shortcut list retains legacy defaults without restoring retired F7");
+    resetRoute(json::array({retiredStartF7})); replayDoubleStart(ExpectedKeys::None);
     std::cout << "retired Start F7 replay: F7=" << std::count_if(fixtureInjections.begin(),fixtureInjections.end(),
         [](const auto& sent){return sent.first==VK_F7;}) << " total=" << fixtureInjections.size() << "\n";
     check(fixtureInjections.empty() && fixtureJobs.empty() && fixtureOwnActions.empty(),
         "retired enabled native-default double Start never sends F7");
-    check(g_nativeKeyboardShortcuts.empty() && g_nativeShortcutLegacyOverrideMask==0,
-        "retired Start F7 adds no rule owner or other default override");
+    std::cout << "retired-only owners=" << g_nativeKeyboardShortcuts.size()
+              << " legacy override mask=" << g_nativeShortcutLegacyOverrideMask << '\n';
+    check(g_nativeKeyboardShortcuts.empty(), "retired Start F7 adds no rule owner");
+    check(g_nativeShortcutLegacyOverrideMask==0xffu,
+        "explicit retired-only list suppresses all eight unsaved defaults");
+    resetRoute(json::array({retiredStartF7,r12Defaults[0]})); replayDoubleStart(ExpectedKeys::None);
+    check(g_nativeKeyboardShortcuts.empty() && fixtureInjections.empty() &&
+          g_nativeShortcutLegacyOverrideMask==0xfeu && nativeShortcutLegacyDefaultAllowed("enabled"),
+        "retired F7 does not suppress a separately saved pristine summon default");
     auto customStartF7 = retiredStartF7;
     customStartF7["id"]="custom-double-start-f7"; customStartF7["origin"]="custom";
-    resetRoute(json::array({customStartF7})); replayDoubleStart();
-    check(g_nativeKeyboardShortcuts.size()==1 && fixtureInjections.size()==1 &&
-          fixtureInjections[0].first==VK_F7 && !fixtureInjections[0].second && fixtureRefreshes==0,
+    resetRoute(json::array({customStartF7}));
+    const bool customSentF7 = replayDoubleStart(ExpectedKeys::F7Pair);
+    check(g_nativeKeyboardShortcuts.size()==1 && unshiftedF7(customSentF7) && fixtureRefreshes==0,
         "custom identical double Start F7 executes exactly once even with historical defaultKey");
     customStartF7.erase("defaultKey");
-    resetRoute(json::array({retiredStartF7,customStartF7})); replayDoubleStart();
-    check(g_nativeKeyboardShortcuts.size()==1 && fixtureInjections.size()==1 &&
-          fixtureInjections[0].first==VK_F7 && !fixtureInjections[0].second && fixtureRefreshes==0,
+    resetRoute(json::array({retiredStartF7,customStartF7}));
+    const bool mixedSentF7 = replayDoubleStart(ExpectedKeys::F7Pair);
+    check(g_nativeKeyboardShortcuts.size()==1 && unshiftedF7(mixedSentF7) && fixtureRefreshes==0,
         "saved retired default beside custom double Start sends only the custom F7 once");
     auto untaggedStartF7=customStartF7; untaggedStartF7.erase("origin");
-    resetRoute(json::array({untaggedStartF7})); replayDoubleStart();
-    check(g_nativeKeyboardShortcuts.size()==1 && fixtureInjections.size()==1 && fixtureInjections[0].first==VK_F7,
+    resetRoute(json::array({untaggedStartF7}));
+    const bool untaggedSentF7 = replayDoubleStart(ExpectedKeys::F7Pair);
+    check(g_nativeKeyboardShortcuts.size()==1 && untaggedSentF7,
         "untagged user double Start F7 remains executable");
     auto otherDefaultF7=retiredStartF7; otherDefaultF7["defaultKey"]="enabled";
-    resetRoute(json::array({otherDefaultF7})); replayDoubleStart();
-    check(g_nativeKeyboardShortcuts.size()==1 && fixtureInjections.size()==1 && fixtureInjections[0].first==VK_F7 &&
+    resetRoute(json::array({otherDefaultF7}));
+    const bool otherDefaultSentF7 = replayDoubleStart(ExpectedKeys::F7Pair);
+    check(g_nativeKeyboardShortcuts.size()==1 && otherDefaultSentF7 &&
           !nativeShortcutLegacyDefaultAllowed("enabled"),
         "another native default edited to identical double Start F7 retains its rule owner");
     auto editedRetiredF7=retiredStartF7; editedRetiredF7["params"]["key"]="F8";
-    resetRoute(json::array({editedRetiredF7})); replayDoubleStart();
-    check(g_nativeKeyboardShortcuts.empty() && fixtureInjections.empty() && g_nativeShortcutLegacyOverrideMask==0,
+    resetRoute(json::array({editedRetiredF7})); replayDoubleStart(ExpectedKeys::None);
+    check(g_nativeKeyboardShortcuts.empty() && fixtureInjections.empty() && g_nativeShortcutLegacyOverrideMask==0xffu,
         "retirement follows exact default tags even when the historical key is edited");
-    resetRoute(r12Defaults); replayDoubleStart();
+    resetRoute(r12Defaults); replayDoubleStart(ExpectedKeys::None);
     check(g_nativeKeyboardShortcuts.empty() && fixtureInjections.empty() && g_nativeShortcutLegacyOverrideMask==0,
         "R12 historical defaults retain eight legacy owners without retired Start F7");
 }
@@ -3494,6 +3582,11 @@ static void nativeOemVirtualRearConsumptionCases() {
 
 int main() {
     try {
+#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+        ::startF7RetirementCases();
+        std::cout << "retired Start F7 real consumer: " << passed << " cases passed\n";
+        return 0;
+#else
 #if defined(YMCC_SHORTCUT_FRONTEND_CASE_MODE)
         shortcutSummonFrontendCases();
         std::cout << "frontend buttons: " << passed << " cases passed\n";
@@ -5182,6 +5275,7 @@ int main() {
         shortcutSummonFrontendCases();
         shortcutSummonActionShieldCases();
         std::cout << "input shortcut native model/real route: " << passed << " cases passed\n";
+#endif
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
     return 0;
 }

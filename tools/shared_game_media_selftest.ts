@@ -3,6 +3,8 @@ import {readFileSync} from 'node:fs';
 import {resolve as resolveSourcePath} from 'node:path';
 import {startSteamWallpaperHost} from '../src/bridge/steamWallpaperHost';
 import {strict as assert} from 'node:assert';
+import {IpcRemoteError} from '../src/bridge/ipc';
+import {beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerWriteScope} from '../src/bridge/powerLifecycleState';
 
 import {SharedGameMedia as ProductionSharedGameMedia,wallpaperTargetKey,gameMediaPairComplete,MediaInventoryScan,reconcileMediaAliases,type GameMediaEntry} from '../src/bridge/sharedGameMedia';
 
@@ -46,7 +48,7 @@ async function foregroundDemandCases(){
 }
 function fixture(options:{enabled?:boolean;candidateFailure?:boolean;crossLease?:boolean;pair?:boolean;legacy?:boolean;install?:(args:any)=>Promise<void>}={}){
 
- const entries=new Map<number,GameMediaEntry>();const counts={resolve:0,begin:0,metadata:0,install:0,fail:0,legacy:0};const order:number[]=[];const timers:Array<()=>void>=[];let enabled=options.enabled??true;
+ const entries=new Map<number,GameMediaEntry>(),offers=new Map<number,string>();const counts={resolve:0,begin:0,metadata:0,install:0,fail:0,legacy:0};const order:number[]=[];const timers:Array<()=>void>=[];let enabled=options.enabled??true;
 
  const owner=new SharedGameMedia({nativeBackground:false,enabled:()=>enabled,now:()=>100000,candidates:async target=>{counts.metadata++;if(options.candidateFailure)throw Error('offline');return {name:target.name,urls:['https://video.steamstatic.com/'+target.appId+'.mp4'],poster:options.pair?'https://shared.steamstatic.com/'+target.appId+'.jpg':undefined};},installed:async()=>[],schedule:((fn:()=>void)=>{timers.push(fn);return timers.length;}) as any,cancel:(()=>{}) as any,invoke:(async(command:string,args:any={})=>{
 
@@ -54,11 +56,15 @@ function fixture(options:{enabled?:boolean;candidateFailure?:boolean;crossLease?
 
   if(command==='gameMedia.resolve'){counts.resolve++;return entry?{...entry}:{key:'steam-'+id,status:'missing',bindingRevision:0,ready:false};}
 
-  if(command==='gameMedia.begin'){counts.begin++;if(options.crossLease)return {key:'steam-'+id,status:'pending',bindingRevision:1,taskId:'other-process',acquired:false,leaseUntil:200000};entry={...(entry||{key:'steam-'+id,appId:id,bindingRevision:1,status:'missing'}),taskId:'job-'+id,taskSlots:options.pair?['static','dynamic']:['dynamic'],acquired:true,status:'pending'};entries.set(id,entry);return {...entry};}
+  if(command==='gameMedia.begin'){counts.begin++;if(options.crossLease)return {key:'steam-'+id,status:'pending',bindingRevision:1,taskId:'other-process',acquired:false,leaseUntil:200000};entry={...(entry||{key:'steam-'+id,appId:id,bindingRevision:1,status:'missing'}),taskId:'job-'+id,taskSlots:options.pair?['static','dynamic']:['dynamic'],acquired:true,status:'pending'};entries.set(id,entry);offers.set(id,args.rendererLeaseId);return {...entry};}
 
-  if(command==='gameMedia.legacy'){counts.legacy++;if(!options.legacy)return {};const current=entries.get(id)!;entry={...current,ready:true,status:'ready',bindingRevision:current.bindingRevision+1,dynamicReady:true,url:'http://fixture/legacy-'+id,taskSlots:(current.taskSlots||[]).filter(slot=>slot!=='dynamic')};entries.set(id,entry);return {...entry};}
+  if(command==='gameMedia.claim'){if(!offers.has(id)||!args.rendererLeaseId||offers.get(id)!==args.rendererLeaseId||entry?.taskId!==args.taskId||entry?.bindingRevision!==args.bindingRevision)return false;offers.delete(id);return true;}
 
-  if(command==='gameMedia.install'){counts.install++;order.push(id);await options.install?.(args);const current=entries.get(id)!;if(current.bindingRevision!==args.bindingRevision)throw Error('media-stale-publication');const kind=/\.jpg$/.test(args.source)?'image':'video';const slot=kind==='image'?'static':'dynamic';const asset={id:'asset-'+id+'-'+slot,revision:'1',kind,extension:kind==='image'?'jpg':'mp4',mime:kind==='image'?'image/jpeg':'video/mp4',bytes:100} as const;entry={...current,ready:true,status:'ready',bindingRevision:current.bindingRevision+1,url:'http://fixture/'+id,asset,assets:{...current.assets,[slot]:asset},[slot+'Ready']:true};entries.set(id,entry);return {...entry};}
+  if(command==='gameMedia.cancel'){if(args.rendererLeaseId&&offers.get(id)===args.rendererLeaseId)offers.delete(id);return {};}
+
+  if(command==='gameMedia.legacy'){counts.legacy++;if(!options.legacy)return {};assert.deepEqual(args.powerScope,legacyReadyScope);const current=entries.get(id)!;entry={...current,ready:true,status:'ready',bindingRevision:current.bindingRevision+1,dynamicReady:true,url:'http://fixture/legacy-'+id,taskSlots:(current.taskSlots||[]).filter(slot=>slot!=='dynamic')};entries.set(id,entry);return {...entry};}
+
+  if(command==='gameMedia.install'){counts.install++;order.push(id);try{await options.install?.(args);}catch(error){throw new IpcRemoteError(error instanceof Error?error.message:String(error));}const current=entries.get(id)!;if(current.bindingRevision!==args.bindingRevision)throw new IpcRemoteError('media-stale-publication');const kind=/\.jpg$/.test(args.source)?'image':'video';const slot=kind==='image'?'static':'dynamic';const asset={id:'asset-'+id+'-'+slot,revision:'1',kind,extension:kind==='image'?'jpg':'mp4',mime:kind==='image'?'image/jpeg':'video/mp4',bytes:100} as const;entry={...current,ready:true,status:'ready',bindingRevision:current.bindingRevision+1,url:'http://fixture/'+id,asset,assets:{...current.assets,[slot]:asset},[slot+'Ready']:true};entries.set(id,entry);return {...entry};}
 
   if(command==='gameMedia.finish'){entry={...entries.get(id)!,videoUnavailableUntil:args.videoUnavailable?999999999:0,staticUnavailableUntil:args.staticUnavailable?999999999:0};entries.set(id,entry);return {...entry};}
 
@@ -98,6 +104,23 @@ async function lookupCoalescingCases(){
   const tasks=Array.from({length:200},()=>one(f));release(f);const entries=await Promise.all(tasks);equal(entries.length,200,'all consumers receive their own response');equal(f.calls.length,1,'one native resolve for two hundred overlapping readers');equal(f.calls[0].command,'gameMedia.resolve','the original RPC is used');equal((f.owner as any).lookupFlights?.size,0,'settled flight is not retained');
  });
  await scenario('lookup: settled result is never a response cache',async f=>{const first=one(f);release(f,1);equal((await first).bindingRevision,1,'first observation');const second=one(f);release(f,2);equal((await second).bindingRevision,2,'later lookup gets a new observation');equal(f.calls.length,2,'settled reads always dispatch again');});
+ await scenario('lookup: a new public notification retires only the old read scope',async f=>{
+  const old=one(f),sharedOld=one(f);equal(f.calls.length,1,'old scope coalesces');
+  const retired=f.pending.shift();
+  try{
+   const preparation=(f.owner as any).powerWork.signal;
+   f.owner.retirePowerLookups?.();
+   const next=one(f),sharedNext=one(f);
+   equal(f.calls.length,2,'new scope must not join an unsettled old read');
+   await assert.rejects(old,/media-lookup-power-revoked/);
+   await assert.rejects(sharedOld,/media-lookup-power-revoked/);
+   equal(preparation.aborted,false,'read retirement must leave preparation ownership intact');
+   retired.resolve(value(1));await flush();
+   const afterLate=one(f);equal(f.calls.length,2,'late completion cannot remove the new flight');
+   release(f,2);
+   equal((await Promise.all([next,sharedNext,afterLate])).map(e=>e.bindingRevision),[2,2,2],'new scope receives only new data');
+  }finally{retired.resolve(value(1));}
+ });
  await scenario('lookup: each consumer owns nested response values',async f=>{const a=one(f),b=one(f);release(f);const [x,y]=await Promise.all([a,b]);x.asset!.id='changed';x.assets!.static!.id='changed-nested';x.playback!.start=99;equal(y.asset!.id,'asset-1','top asset isolated');equal(y.assets!.static!.id,'asset-1','nested asset isolated');equal(y.playback!.start,8,'nested playback isolated');equal(f.calls.length,1,'isolation does not require duplicate native work');});
  await scenario('lookup: top-level request key order does not duplicate work',async f=>{const a=one(f,{appId:570,name:'A'}),b=one(f,{name:'A',appId:570});release(f);await Promise.all([a,b]);equal(f.calls.length,1,'same serialized argument values share one request');});
  await scenario('lookup: different target and binding metadata remain separate',async f=>{const tasks=[one(f,{appId:570,key:'steam-570',bindingRevision:1}),one(f,{appId:570,key:'steam-570',bindingRevision:2}),one(f,{appId:730,key:'steam-730',bindingRevision:1})];release(f);await Promise.all(tasks);equal(f.calls.length,3,'identity and caller metadata do not merge');});
@@ -202,7 +225,7 @@ await run('different unresolved EXEs never collapse onto AppID zero',()=>{const 
 
 await run('unresolved and unverified numeric hints use file identity before paired preparation',async()=>{for(const hint of [0,999]){
 
- const records=new Map<string,GameMediaEntry>(),aliases=new Map<string,string>();let metadata=0,identified=0,downloaded=0;
+ const records=new Map<string,GameMediaEntry>(),aliases=new Map<string,string>();let metadata=0,identified=0,downloaded=0,offerId='';
 
  const resolveKey=(args:any)=>{const key=args.key||wallpaperTargetKey(args);return aliases.get(key)||key;};
 
@@ -212,7 +235,9 @@ await run('unresolved and unverified numeric hints use file identity before pair
 
   if(command==='gameMedia.resolve')return {...entry};
 
-  if(command==='gameMedia.begin'){const next={...entry,key,executable:args.executable,appId:args.appId,taskId:'file-job',taskSlots:['static','dynamic'],acquired:true};records.set(key,next);return {...next};}
+  if(command==='gameMedia.begin'){const next={...entry,key,executable:args.executable,appId:args.appId,taskId:'file-job',taskSlots:['static','dynamic'],acquired:true};records.set(key,next);offerId=args.rendererLeaseId;return {...next};}
+
+  if(command==='gameMedia.claim'){if(!offerId||offerId!==args.rendererLeaseId||entry.taskId!==args.taskId||entry.bindingRevision!==args.bindingRevision)return false;offerId='';return true;}
 
   if(command==='gameMedia.identify'){identified++;return {appId:570,name:'Dota 2',verified:true};}
 
@@ -238,9 +263,41 @@ await run('manual edit interrupting preparation schedules one shared reconciliat
 
 await run('pair completeness honors unavailable TTL and independent protected slots',()=>{equal(gameMediaPairComplete({...cached(1),staticReady:true,videoUnavailableUntil:200000},100000),true,'bounded unavailable marker avoids repeated queries');equal(gameMediaPairComplete({...cached(1),staticReady:true,videoUnavailableUntil:90000},100000),false,'expired marker permits requested refresh');equal(gameMediaPairComplete({...cached(1),manualSlots:{static:true},deletedSlots:{dynamic:true}},100000),true,'independent protection avoids automatic resurrection');});
 
-await run('verified legacy bytes reuse shared queue without metadata or download',async()=>{const f=fixture({legacy:true});const result=await f.owner.ensure({...target(1),legacyTarget:{pid:123,processCreated:'original'}},'ymcc',true,true);equal(result.url,'http://fixture/legacy-1','legacy source installed');equal(f.counts.legacy,1,'single shared migration');equal(f.counts.metadata,0,'no metadata for completed cached variant');equal(f.counts.install,0,'no download for known local bytes');f.owner.stop();});
+const legacyReadyScope=[91,4,7];
+async function withLegacyReady(run:()=>Promise<void>){
+ const release=onSharedPowerLifecycle(()=>{});
+ try{
+  beginSharedPowerLifecycleReadback()({phase:'ready',generation:91,suspendSerial:4,observedNotificationSequence:7,
+   publicationRevision:1,known:true,notificationPending:false,hardwareWritesAllowed:true});
+  equal(sharedPowerWriteScope(getSharedPowerLifecycle()),legacyReadyScope,'fixture grants the exact Ready write scope');
+  await run();
+ }finally{release();equal(sharedPowerWriteScope(getSharedPowerLifecycle()),null,'fixture releases its shared power lifetime');}
+}
+const legacyTarget={...target(1),legacyTarget:{pid:123,processCreated:'original'}};
+await run('verified legacy bytes reuse shared queue without metadata or download',()=>withLegacyReady(async()=>{
+ const f=fixture({legacy:true});try{
+  const result=await f.owner.ensure(legacyTarget,'ymcc',true,true);
+  equal(result.url,'http://fixture/legacy-1','legacy source installed');equal(f.counts.legacy,1,'single shared migration');
+  equal(f.counts.metadata,0,'no metadata for completed cached variant');equal(f.counts.install,0,'no download for known local bytes');
+ }finally{f.owner.stop();}
+}));
 
-await run('legacy video only collects missing static counterpart',async()=>{const f=fixture({legacy:true,pair:true});const result=await f.owner.ensure({...target(1),legacyTarget:{pid:123,processCreated:'original'}},'ymcc',true,true);equal(f.counts.legacy,1,'one video migration');equal(f.counts.install,1,'only static download');equal(result.staticReady&&result.dynamicReady,true,'both variants usable');f.owner.stop();});
+await run('legacy video only collects missing static counterpart',()=>withLegacyReady(async()=>{
+ const f=fixture({legacy:true,pair:true});try{
+  const result=await f.owner.ensure(legacyTarget,'ymcc',true,true);
+  equal(f.counts.legacy,1,'one video migration');equal(f.counts.install,1,'only static download');
+  equal(result.staticReady&&result.dynamicReady,true,'both variants usable');
+ }finally{f.owner.stop();}
+}));
+
+await run('without a Ready write scope preparation cannot import legacy bytes',async()=>{
+ const f=fixture({legacy:true});try{
+  equal(sharedPowerWriteScope(getSharedPowerLifecycle()),null,'headless fixture has no grant');
+  const result=await f.owner.ensure(legacyTarget,'ymcc',true,true);
+  equal(f.counts.legacy,0,'no legacy write submitted without admission');
+  equal(result.url,'http://fixture/1','existing compatibility fallback remains available');
+ }finally{f.owner.stop();}
+});
 
 await run('automatic current-game demand delegates to native worker rather than bypassing resource gates',async()=>{const submitted:any[]=[];const owner=new SharedGameMedia({backgroundEnabled:()=>true,invoke:(async(command:string,args:any={})=>{if(command==='gameMedia.resolve')return {key:'steam-570',bindingRevision:0,status:'missing'};if(command==='gameMedia.background'){submitted.push(args);return {};}throw Error('automatic request leaked into foreground '+command);}) as any,candidates:async()=>{throw Error('renderer must not access network');}});const result=await owner.ensure({appId:570,name:'Fixture',verified:true},'steam',true,true);equal(result.status,'missing','missing cache returns immediately for event-driven publication');equal(submitted.length,1,'single native queue submission');equal(submitted[0].targets[0].appId,570,'original verified target retained');equal(owner.inspect().tasks,0,'renderer has no duplicate automatic queue');owner.stop();});
 
@@ -428,7 +485,7 @@ await run('playback failure has a finite native deadline and propagates unknown 
  const calls:any[]=[],timers:any[]=[];let failed=true,notifications=0;
  const owner=new SharedGameMedia({schedule:((fn:any,ms:number)=>{timers.push({fn,ms});return timers.length;}) as any,cancel:(()=>{}) as any,invoke:(async(command:string,args:any,options:any)=>{calls.push({command,args,options});if(failed)throw Error('inert media IPC timeout');return{key:'steam-570',bindingRevision:2,status:'error',ready:false,retryAt:100010};}) as any,now:()=>100000});const off=owner.subscribe(()=>notifications++);
  try{const report={key:'steam-570',assetId:'old-asset',bindingRevision:1,kind:'video'};await assert.rejects(owner.playbackFailed(report),/inert media IPC timeout/);
-  equal(calls[0].options?.timeoutMs,5000,'native failure report cannot remain pending forever');equal(calls[0].args,{key:'steam-570',assetId:'old-asset',bindingRevision:1,slot:'dynamic',action:'playback-failed'},'deadline retains exact asset revision and native CAS action');equal(notifications,0,'unknown result is not announced as a committed edit');equal(timers.length,0,'media wrapper never blindly retries unknown write');
+  equal(calls[0].options?.timeoutMs,5000,'native failure report cannot remain pending forever');equal(calls[0].args,{key:'steam-570',assetId:'old-asset',bindingRevision:1,slot:'dynamic',action:'playback-failed',powerScope:null},'deadline retains exact asset revision, native CAS action and absent power scope');equal(notifications,0,'unknown result is not announced as a committed edit');equal(timers.length,0,'media wrapper never blindly retries unknown write');
   failed=false;const result=await owner.playbackFailed(report);equal(result.bindingRevision,2,'actual receipt supplies the committed revision');equal(notifications,1,'confirmed edit notifies consumers once');equal(timers.length,1,'confirmed native retryAt retains existing preparation path');
  }finally{off();owner.stop();}
 });
@@ -470,14 +527,14 @@ await run('independent consumers never join a revocable Steam admission',async()
 if(!stabilityRecoveryOnly&&!dcPowerOnly)await foregroundDemandCases();
 if(!dcPowerOnly)await stabilityRecoveryCases();
 if(!stabilityRecoveryOnly)await dcPowerCases();
-// Reuse the shipping refresh body and its retry subscription. Remove only its
+// Reuse the shipping refresh and repair functions and retry subscription.
 // Erase only the TypeScript annotations; do not model the dispatch algorithm.
 async function stabilityRecoveryCases(){
  const sourcePath=process.env.YMCC_SHARED_RETRY_SOURCE||resolveSourcePath('src/bridge/sharedGameMedia.ts');
- const source=readFileSync(sourcePath,'utf8'),begin=source.indexOf('  async function refresh(){'),end=source.indexOf("  const off=on('gameMedia.changed'",begin);
+ const source=readFileSync(sourcePath,'utf8'),begin=source.indexOf('  function repairRefresh(){'),end=source.indexOf("  const off=on('gameMedia.changed'",begin);
  assert.ok(begin>=0&&end>begin,'exact production refresh function boundaries');
  let body=source.slice(begin,end);
- for(const [annotation,js] of [['invoke<{entries:Record<string,GameMediaEntry>;aliases?:Record<string,string>}>','invoke'],['const recovery:SnapshotRecovery[]','const recovery']]){
+ for(const [annotation,js] of [['let state:{entries:Record<string,MediaRefreshEntry>;aliases?:Record<string,string>}','let state'],['invoke<typeof state>','invoke'],['const recovery:SnapshotRecovery[]','const recovery']]){
   assert.equal(body.split(annotation).length,2,'one '+annotation+' annotation in actual refresh');body=body.replace(annotation,js);
  }
  const retryAt=source.indexOf("  const retry=sharedGameMedia.subscribe(reason=>",end),retryEnd=source.indexOf('\n',retryAt);assert.ok(retryAt>=end&&retryEnd>retryAt,'actual retry subscription boundary');
@@ -489,8 +546,9 @@ async function stabilityRecoveryCases(){
   const schedule=((fn:()=>void,ms:number)=>{timers.set(++id,{fn,ms});return id;}) as any,cancel=((timer:number)=>timers.delete(timer)) as any;
   const owner=new ProductionSharedGameMedia({enabled:()=>settings.steam,backgroundEnabled:()=>settings.background,nativeBackground:true,now:()=>clock,schedule,cancel,invoke:(async(command:string,args:any)=>{calls.push({command,args});if(command==='gameMedia.resolve')return {...record};if(command==='gameMedia.background')return {};throw Error('unexpected owner command '+command);}) as any});
   const actualEnsure=owner.ensure.bind(owner);owner.ensure=((...args:any[])=>{ensures.push(args);return (actualEnsure as any)(...args);}) as any;
-  const env:any={wallpaperPowerBlocked,captureWallpaperPower,wallpaperPowerCurrent,disposed:false,refreshing:false,refreshAgain:false,revisions:new Map([['steam-570',4]]),aliases:new Map(),reconcileMediaAliases,sharedGameMedia:owner,steamWallpaperEnabled:()=>settings.steam,backgroundDownloadEnabled:()=>settings.background,manualAllowed:()=>false,getUiSetting:()=>settings.ymcc,gameMediaPairComplete,window:{dispatchEvent(){}},CustomEvent:globalThis.CustomEvent,Date:{now:()=>clock},scan(){},invoke:async(command:string)=>{calls.push({command});if(command!=='gameMedia.snapshot')throw Error(command);return {entries:{'steam-570':{...record}},aliases:{}};}};
+  const env:any={wallpaperPowerBlocked,captureWallpaperPower,wallpaperPowerCurrent,disposed:false,refreshing:false,refreshAgain:false,revisions:new Map([['steam-570',{binding:4}]]),aliases:new Map(),reconcileMediaAliases,sharedGameMedia:owner,steamWallpaperEnabled:()=>settings.steam,backgroundDownloadEnabled:()=>settings.background,manualAllowed:()=>false,getUiSetting:()=>settings.ymcc,gameMediaPairComplete,window:{dispatchEvent(){}},CustomEvent:globalThis.CustomEvent,Date:{now:()=>clock},scan(){},invoke:async(command:string)=>{calls.push({command});if(command!=='gameMedia.snapshot')throw Error(command);return {entries:{'steam-570':{...record}},aliases:{}};}};
   env.admissionSuspended=false;env.refreshWork=null;env.recoveryWork=null;
+  env.refreshReadFailed=false;env.refreshReadConfirmed=false;env.refreshRepairActive=false;
   env.retireRecovery=()=>{const work=env.recoveryWork;env.recoveryWork=null;work?.abort();};
   const reader=makeRefresh(env);let host:ReturnType<typeof startSteamWallpaperHost>|null=null,extension:any,foreground:(value:any)=>void=()=>{};
   if(options.attachHost){host=startSteamWallpaperHost({enabled:()=>settings.steam,readForeground:async()=>({source:'native-steam-bigpicture-foreground',known:true,foreground:true,current:true,mode:'bigpicture',pid:77,birth:'12345',window:'789',ownerEpoch:'live-retry',revision:1}),onForeground:handler=>{foreground=handler;return()=>{};},onResume:()=>()=>{},inventory:()=>{},appearance:()=>({opacity:.64,blur:0}),media:owner,now:()=>clock,schedule,cancel,register:value=>{extension=value;return()=>{};},invoke:(async(command:string,args:any)=>{if(command==='gameMedia.shortcut'&&options.shortcut)return {executable:'G:/fixture/game.exe',verified:false};if(command==='deckySidebar.mirrorReply'){if(args.message.type==='wallpaper')frames.push(args.message);return true;}throw Error(command);}) as any});host.ready();extension.connected({connection:'1',runId:'a'.repeat(32)});extension.request({connection:'1',runId:'a'.repeat(32),request:{command:'wallpaper.context',contextSeq:1,appId:options.shortcut?'4294967296':'570',visible:true}});}
@@ -549,8 +607,33 @@ async function dcPowerCases(){
   try{const work=owner.supplement();allowed=false;owner.reconcilePreparation();allowed=true;owner.reconcilePreparation();release([target(570)]);await work;equal(calls,['gameMedia.inventory'],'stale inventory has no native enqueue');}finally{owner.stop();}
  });
  await run('DC power: retired preparation cannot erase a fresh same-game job',async()=>{
-  let allowed=true,release!:(v:any)=>void,reads=0,plans=0;const calls:string[]=[];const owner=new ProductionSharedGameMedia({workAllowed:()=>allowed,nativeBackground:false,enabled:()=>true,backgroundEnabled:()=>true,candidates:async()=>{if(++plans===1)return new Promise(r=>release=r);return {name:'fixture',urls:['https://video.steamstatic.com/movie/fresh.mp4']};},invoke:(async command=>{calls.push(command);if(command==='gameMedia.resolve')return ++reads>2?cached(570):{key:'steam-570',bindingRevision:1,status:'missing'};if(command==='gameMedia.begin')return {key:'steam-570',bindingRevision:1,status:'pending',acquired:true,taskSlots:['dynamic'],taskId:'fixture'};if(command==='gameMedia.install')return cached(570);if(command==='gameMedia.finish')return {};throw Error(command);}) as any});
-  try{const old=owner.ensure(target(570),'ymcc',true,true);const retired=Promise.allSettled([old]);for(let n=0;n<8&&!release;n++)await Promise.resolve();equal(typeof release,'function','old preparation is running');allowed=false;owner.reconcilePreparation();allowed=true;owner.reconcilePreparation();let fresh:GameMediaEntry|undefined;const work=Promise.allSettled([owner.ensure(target(570),'ymcc',true,true).then(v=>fresh=v)]);await new Promise<void>(r=>setImmediate(r));equal(fresh?.ready,true,'fresh same-key job completes while the retired callback is still held');release({name:'old',urls:[]});await retired;await work;equal(plans,2,'both owners reached their own candidates');equal(owner.inspect().tasks,0,'all tasks released');}finally{owner.stop();release?.({name:'old',urls:[]});}
+  let allowed=true,release!:(v:any)=>void,reads=0,plans=0;
+  const calls:Array<{command:string;args:any}>=[],offers=new Map<string,string>();
+  const owner=new ProductionSharedGameMedia({workAllowed:()=>allowed,nativeBackground:false,enabled:()=>true,backgroundEnabled:()=>true,
+   candidates:async()=>{if(++plans===1)return new Promise(r=>release=r);return {name:'fixture',urls:['https://video.steamstatic.com/movie/fresh.mp4']};},
+   invoke:(async(command,args)=>{
+    calls.push({command,args});
+    if(command==='gameMedia.resolve')return ++reads>2?cached(570):{key:'steam-570',bindingRevision:1,status:'missing'};
+    if(command==='gameMedia.begin'){
+     const taskId='fixture-'+(offers.size+1);offers.set(taskId,args.rendererLeaseId);
+     return {key:'steam-570',bindingRevision:1,status:'pending',acquired:true,taskSlots:['dynamic'],taskId};
+    }
+    if(command==='gameMedia.claim')return !!args.rendererLeaseId&&offers.get(args.taskId)===args.rendererLeaseId&&args.bindingRevision===1;
+    if(command==='gameMedia.install')return {...cached(570),taskId:args.taskId};
+    if(command==='gameMedia.finish'||command==='gameMedia.cancel')return {};
+    throw Error(command);
+   }) as any});
+  try{
+   const retired=Promise.allSettled([owner.ensure(target(570),'ymcc',true,true)]);
+   await new Promise<void>(r=>setImmediate(r));equal(typeof release,'function','old preparation is running');
+   allowed=false;owner.reconcilePreparation();allowed=true;owner.reconcilePreparation();
+   let fresh:GameMediaEntry|undefined;const work=Promise.allSettled([owner.ensure(target(570),'ymcc',true,true).then(v=>fresh=v)]);
+   await new Promise<void>(r=>setImmediate(r));equal(fresh?.ready,true,'fresh same-key job completes while the retired callback is still held');
+   release({name:'old',urls:[]});await retired;await work;await new Promise<void>(r=>setImmediate(r));
+   equal(plans,2,'both owners reached their own candidates');equal(owner.inspect().tasks,0,'all tasks released');
+   equal(calls.filter(c=>c.command==='gameMedia.cancel').map(c=>c.args),[{key:'steam-570',taskId:'fixture-1',bindingRevision:1}],'retired owner cancels only its original lease');
+   equal(calls.filter(c=>c.command==='gameMedia.install'||c.command==='gameMedia.finish').map(c=>c.args.taskId),['fixture-2','fixture-2'],'only the successor writes and settles');
+  }finally{owner.stop();release?.({name:'old',urls:[]});}
  });
  await run('DC power: merged Shared Ready releases native media IPC waits without replay',async()=>{
   for(const stage of ['gameMedia.resolve','gameMedia.background','gameMedia.edit']){
@@ -601,9 +684,64 @@ async function dcPowerCases(){
    }finally{f.policy.stop();}
   }
  });
+ await run('DC power: a late foreground identity receipt cannot bind the original lease',()=>withLegacyReady(async()=>{
+  let release!:(value:unknown)=>void,arrived!:()=>void,offer='';
+  const identified=new Promise<void>(resolve=>arrived=resolve);
+  const calls:Array<{command:string;args:any;signal?:AbortSignal}>=[];
+  const file={appId:0,executable:'G:/Games/Fixture.exe'};
+  const key=wallpaperTargetKey(file);
+  const owner=new ProductionSharedGameMedia({nativeBackground:false,enabled:()=>true,
+   candidates:async()=>{throw Error('retired identity reached metadata');},
+   invoke:(async(command,args,options)=>{
+    calls.push({command,args,signal:options?.signal});
+    if(command==='gameMedia.resolve')return {key,bindingRevision:1,status:'missing'};
+    if(command==='gameMedia.begin'){offer=args.rendererLeaseId;return {key,bindingRevision:1,acquired:true,taskId:'file-lease',taskSlots:['dynamic']};}
+    if(command==='gameMedia.claim')return !!offer&&args.rendererLeaseId===offer;
+    if(command==='gameMedia.identify')return new Promise(resolve=>{release=resolve;arrived();});
+    if(command==='gameMedia.cancel')return {};
+    throw Error('late identity reached '+command);
+   }) as any});
+  try{
+   const outcome=assert.rejects(owner.ensure(file,'steam',true,true,steamTicket()),/wallpaper-power-paused/);
+   await Promise.race([identified,outcome.then(()=>{throw Error('job retired before identify');})]);
+   const call=calls.at(-1)!;
+   equal(call.command,'gameMedia.identify','actual foreground identify IPC');
+   equal([call.args.powerScope,call.args.powerPublicationRevision],[legacyReadyScope,1],'captures the original Ready scope and publication revision');
+   equal(call.signal?.aborted,false,'original identify waiter is live');
+   owner.sharedPowerChanged(false,true);
+   await outcome;checks++;
+   equal(call.signal?.aborted,true,'retirement aborts the original identify waiter');
+   owner.sharedPowerChanged(true,false);
+   release({verified:true,appId:621,name:'retired'});
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   equal(calls.map(call=>call.command),['gameMedia.resolve','gameMedia.begin','gameMedia.claim','gameMedia.identify','gameMedia.cancel'],'late receipt cannot bind, publish, retry or reread');
+   equal(calls.at(-1)?.args,{key,taskId:'file-lease',bindingRevision:1},'only the original lease is cancelled');
+   equal(owner.inspect().tasks,0,'no remaining work');
+  }finally{owner.stop();release?.({verified:false});}
+ }));
  await run('DC power: compatibility preparation cancels before playlist and install',async()=>{
-  let allowed=true,release!:(v:any)=>void;const calls:string[]=[],network:string[]=[];const owner=new ProductionSharedGameMedia({workAllowed:()=>allowed,nativeBackground:false,enabled:()=>true,backgroundEnabled:()=>true,candidates:()=>new Promise(r=>release=r),request:(async url=>{network.push(String(url));return {body:''};}) as any,invoke:(async command=>{calls.push(command);if(command==='gameMedia.resolve')return {key:'steam-570',bindingRevision:1,status:'missing'};if(command==='gameMedia.begin')return {key:'steam-570',bindingRevision:1,status:'pending',acquired:true,taskSlots:['dynamic'],taskId:'fixture'};throw Error(command);}) as any});
-  try{const work=owner.ensure(target(570),'ymcc',true,true);const outcome=Promise.allSettled([work]);for(let n=0;n<8&&!release;n++)await Promise.resolve();equal(typeof release,'function','actual candidate preparation reached');allowed=false;owner.reconcilePreparation();release({name:'fixture',urls:['https://video.steamstatic.com/movie/master.m3u8']});await outcome;for(let n=0;n<8;n++)await Promise.resolve();equal(network,[],'no playlist network after DC');equal(calls,['gameMedia.resolve','gameMedia.begin'],'no install, fail, finish or cache reload');equal(owner.inspect().tasks,0,'no queued callback owns work');}finally{owner.stop();}
+  let allowed=true,release!:(v:any)=>void,offered='';
+  const calls:Array<{command:string;args:any}>=[],network:string[]=[];
+  const owner=new ProductionSharedGameMedia({workAllowed:()=>allowed,nativeBackground:false,enabled:()=>true,backgroundEnabled:()=>true,
+   candidates:()=>new Promise(r=>release=r),request:(async url=>{network.push(String(url));return {body:''};}) as any,
+   invoke:(async(command,args)=>{
+    calls.push({command,args});
+    if(command==='gameMedia.resolve')return {key:'steam-570',bindingRevision:1,status:'missing'};
+    if(command==='gameMedia.begin'){offered=args.rendererLeaseId;return {key:'steam-570',bindingRevision:1,status:'pending',acquired:true,taskSlots:['dynamic'],taskId:'fixture'};}
+    if(command==='gameMedia.claim')return !!offered&&offered===args.rendererLeaseId&&args.taskId==='fixture'&&args.bindingRevision===1;
+    if(command==='gameMedia.cancel')return {};
+    throw Error(command);
+   }) as any});
+  try{
+   const outcome=Promise.allSettled([owner.ensure(target(570),'ymcc',true,true)]);
+   await new Promise<void>(r=>setImmediate(r));equal(typeof release,'function','actual candidate preparation reached');
+   allowed=false;owner.reconcilePreparation();release({name:'fixture',urls:['https://video.steamstatic.com/movie/master.m3u8']});
+   await outcome;await new Promise<void>(r=>setImmediate(r));
+   equal(network,[],'no playlist network after DC');
+   equal(calls.map(c=>c.command),['gameMedia.resolve','gameMedia.begin','gameMedia.claim','gameMedia.cancel'],'no install, fail, finish or cache reload');
+   equal(calls.at(-1)?.args,{key:'steam-570',taskId:'fixture',bindingRevision:1},'only the admitted lease is cancelled');
+   equal(owner.inspect().tasks,0,'no queued callback owns work');
+  }finally{owner.stop();release?.({name:'old',urls:[]});}
  });
 }
 

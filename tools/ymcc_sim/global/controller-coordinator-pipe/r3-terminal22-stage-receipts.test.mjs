@@ -52,7 +52,27 @@ import ledgerFs from 'node:fs';
 import ledgerPath from 'node:path';
 import {createHash as ledgerCreateHash} from 'node:crypto';
 import {simulationCorePath as ledgerSimulationCorePath} from '../release-host-environment.mjs';
-import {collectObservedCompilerLedger} from './r3-terminal22-native-prepare.mjs';
+import {collectObservedCompilerLedger,verifyNativeNodeIdentity} from './r3-terminal22-native-prepare.mjs';
+import {createHash as nodeIdentityHash} from 'node:crypto';
+import {verifiedNativeCompilerShell} from '../../../input_coordinator_current_compile_only.mjs';
+
+test('terminal22 compiler resolves the exact shell pin or rejects before spawning',()=>{
+ const shell=ledgerPath.join(process.env.SystemRoot,'System32','cmd.exe');
+ const sha256=nodeIdentityHash('sha256').update(ledgerFs.readFileSync(shell)).digest('hex');
+ assert.equal(verifiedNativeCompilerShell({path:shell,sha256}),shell);
+ assert.throws(()=>verifiedNativeCompilerShell({path:'cmd.exe',sha256}),/SHELL_PIN_INVALID/);
+ assert.throws(()=>verifiedNativeCompilerShell({path:shell,sha256:'0'.repeat(64)}),/SHELL_PIN_CHANGED/);
+});
+
+test('terminal22 Native binds the running Node to the exact Managed executable pin',()=>{
+ const bytes=ledgerFs.readFileSync(process.execPath);
+ const row={path:process.execPath,bytes:bytes.length,sha256:nodeIdentityHash('sha256').update(bytes).digest('hex')};
+ assert.equal(verifyNativeNodeIdentity([row]).sha256,row.sha256);
+ assert.throws(()=>verifyNativeNodeIdentity([{...row,path:row.path+'.other'}]),/exact Managed Node executable pin required/);
+ assert.throws(()=>verifyNativeNodeIdentity([row,row]),/exact Managed Node executable pin required/);
+ assert.throws(()=>verifyNativeNodeIdentity([{...row,sha256:'0'.repeat(64)}]),/executable hash changed/);
+ assert.throws(()=>verifyNativeNodeIdentity([{...row,bytes:row.bytes+1}]),/executable size changed/);
+});
 const ledgerSha=bytes=>ledgerCreateHash('sha256').update(bytes).digest('hex');
 function ledgerFixture(t){
  const requested=process.env.YMCC_TERMINAL22_LEDGER_TEST_TEMP;

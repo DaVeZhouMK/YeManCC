@@ -31,6 +31,36 @@ const inactive = value => {
   assert.equal(value.tdp.autoApply.wake, false);
 };
 const old = () => ({ schemaVersion: 1, ui: { theme: 'user-theme', custom: { keep: true } }, input: { revision: 17 }, extensions: { manualModule: { version: 'user' } }, future: { keep: true } });
+await check('global mouse defaults to automatic YMCC while retaining saved choices', async () => {
+  const mouse = ({gamepad: {mouseMode, mouseBackend}}) => ({mouseMode, mouseBackend});
+  const automatic = {mouseMode: 'auto', mouseBackend: 'ymcc'};
+  assert.deepEqual(mouse(defaults), automatic);
+  assert.deepEqual(mouse(await createFixture(code, null).repo.loadSettings()), automatic);
+  for (const [saved, expected] of [
+    [{}, automatic],
+    [{mouseMode: 'off', mouseBackend: 'joyxoff'}, {mouseMode: 'off', mouseBackend: 'joyxoff'}],
+    [{mouseMode: 'on'}, {mouseMode: 'on', mouseBackend: 'ymcc'}],
+    [{mouseBackend: 'joyxoff'}, {mouseMode: 'auto', mouseBackend: 'joyxoff'}],
+    [{mouseMode: null}, {mouseMode: 'off', mouseBackend: 'ymcc'}],
+    [{mouseBackend: null}, {mouseMode: 'auto', mouseBackend: 'joyxoff'}],
+    [{mouseMode: 'off', mouseBackend: false}, {mouseMode: 'off', mouseBackend: 'joyxoff'}],
+  ]) {
+    const initial = detached(defaults);
+    delete initial.gamepad.mouseMode;
+    delete initial.gamepad.mouseBackend;
+    Object.assign(initial.gamepad, saved);
+    const fixture = createFixture(code, initial);
+    assert.deepEqual(mouse(await fixture.repo.loadSettings()), expected);
+    assert.deepEqual(mouse(fixture.document()), expected);
+    await fixture.repo.saveSettingsSection('gamepad', {fpsShortcut: false});
+    assert.deepEqual(mouse(fixture.document()), expected);
+    const savedBytes = fixture.text(), writes = fixture.state.writes.length;
+    fixture.repo.clearSettingsCache();
+    assert.deepEqual(mouse(await fixture.repo.loadSettings()), expected);
+    assert.equal(fixture.state.writes.length, writes);
+    assert.equal(fixture.text(), savedBytes);
+  }
+});
 await check('common Steam overlay startup preserves missing ON and explicit OFF through legacy and current four-mode storage', async () => {
   const rows = [];
   assert.equal(defaults.startupDesired.steamOverlayOnBoot, true);
@@ -53,6 +83,46 @@ await check('common Steam overlay startup preserves missing ON and explicit OFF 
     rows.push({ mode, completed, preference, missingOrSavedValue: expected, savedOffSurvivesRestart: true, modeBankUnchanged: true, unrelatedValuePreserved: true });
   }
   if (process.env.YMCC_BASELINE_OVERLAY_ROWS) fs.writeFileSync(process.env.YMCC_BASELINE_OVERLAY_ROWS, JSON.stringify(rows, null, 2), { flag: 'wx' });
+});
+await check('an existing boot template cannot overwrite a concurrent ordinary mouse preference', async () => {
+  // The memory terminal does not implement the native three-way delta.
+  for (const competing of ['mouseMode', 'mouseBackend', ...(nativeScope ? ['unrelated'] : [])]) {
+    const initial = detached(defaults);
+    Object.assign(initial.gamepad, { mouseMode: 'off', mouseBackend: 'joyxoff' });
+    initial.extensions.bootModes = { schema: 1, revision: 9, current: 'xbox', boot: 'xbox', bootEnabled: true,
+      global: { input: { mouse: 'off', mousePolicy: 'off', mouseBackend: 'joyxoff' } }, scenes: {} };
+    const f = createFixture(code, initial);
+    await f.repo.loadSettings();
+    const writes = f.state.writes.length;
+    let peerText, peerBackup;
+    f.state.beforeWrite = () => {
+      f.state.beforeWrite = null;
+      const peer = f.document();
+      if (competing === 'mouseMode') peer.gamepad.mouseMode = 'auto';
+      else if (competing === 'mouseBackend') peer.gamepad.mouseBackend = 'ymcc';
+      else peer.music.volume = 0.83;
+      f.seed(f.state.file, peer);
+      peerText = f.text(); peerBackup = f.text(f.state.file + '.bak');
+    };
+    const save = f.repo.updateSettings(settings => {
+      Object.assign(settings.gamepad, { mouseMode: 'on', mouseBackend: 'ymcc' });
+      settings.extensions.bootModes.revision++;
+      settings.extensions.bootModes.global.input = { mouse: 'ymcc', mousePolicy: 'on', mouseBackend: 'ymcc' };
+    });
+    if (competing === 'unrelated') {
+      await save;
+      assert.equal(f.state.writes.length, writes + 1);
+      assert.equal(f.document().music.volume, 0.83);
+      assert.equal(f.document().gamepad.mouseMode, 'on');
+      assert.equal(f.document().extensions.bootModes.revision, 10);
+    } else {
+      await assert.rejects(save, /配置/);
+      assert.equal(f.state.writes.length, writes);
+      assert.equal(f.text(), peerText);
+      assert.equal(f.text(f.state.file + '.bak'), peerBackup);
+      assert.equal((await f.repo.loadSettings({ requireReady: true })).gamepad[competing], competing === 'mouseMode' ? 'auto' : 'ymcc');
+    }
+  }
 });
 await check('frozen v1 defaults match the actual normalizer and all catalogued sections', () => {
   const f = createFixture(code);
@@ -214,6 +284,28 @@ await check('failed first migration preserves originals and retries without a fa
   f.state.writeFailure = false; const loaded = await f.repo.loadSettings();
   assert.equal(loaded.configurationBaseline.legacyImported, true); assert.equal(f.state.writes.length, 1);
   assert.equal(f.repo.getSettingsRecoveryState().status, 'ready');
+});
+await check('automatic migration and recovery reject a replaced file preimage', async () => {
+  const ready = detached(defaults); ready.music = { ...ready.music, volume: 0.83 };
+  for (const kind of ['legacy-main', 'repaired-main', 'updated-backup', 'created-main']) {
+    const backup = ['repaired-main','updated-backup'].includes(kind) ? old() : undefined;
+    const initial = kind === 'legacy-main' ? old() : backup ? '{broken-main' : undefined;
+    const f = createFixture(code, initial, backup);
+    let newer;
+    f.state.beforeWrite = () => {
+      f.state.beforeWrite = null;
+      f.seed(kind === 'updated-backup' ? f.state.file + '.bak' : f.state.file, ready);
+      newer = [...f.state.files];
+    };
+    await f.repo.loadSettings();
+    assert(newer, kind + ': migration did not reach final writer');
+    assert.deepEqual([...f.state.files], newer, kind + ': stale migration modified or rotated the newer files');
+    assert.equal(f.state.writes.length, 0, kind + ': stale migration reported a commit');
+    assert.equal(f.repo.getSettingsRecoveryState().status, 'runtime-fallback');
+    assert.equal(f.repo.getSettingsRecoveryState().persisted, false);
+    assert.equal((await f.repo.loadSettings({ requireReady: true })).music.volume, ready.music.volume);
+    assert.equal(f.document().music.volume, ready.music.volume);
+  }
 });
 await check('transient read failure has no defaults overwrite and can self-recover on the next explicit read', async () => {
   const f = createFixture(code, defaults), before = f.text(); f.state.readFailure = true;

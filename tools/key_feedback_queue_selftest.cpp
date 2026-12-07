@@ -544,6 +544,19 @@ int wmain(int argc, wchar_t** argv) {
         if (f.busy()) f.drain();
         return f.played({10, 21}) && f.misses.empty();
     });
+    test("exit retires an active stream and rejects late cues", [](auto& f) {
+        f.enableRender();
+        f.onSubmit=[](QueueFixture& g){
+            g.cue(L"SliderUp");
+            g.owner.cancel(true);
+            g.owner.configure(true, 50);
+            g.cue(L"DefaultOk");
+            g.present(false, g.power);
+        };
+        f.cue(L"BasicNav"); f.drain();
+        f.advance(2s); f.cue(L"DefaultOk");
+        return f.played({10}) && f.output.stopped==1 && !f.output.active && f.output.services==0;
+    });
     test("a current window edge does not bypass audio device backoff", [](auto& f) {
         f.seedDeviceBackoff();
         f.present(false, f.power);

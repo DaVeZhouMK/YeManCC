@@ -28,7 +28,7 @@ def bind_shared_publication(c, p, f):
     revocation = source[start:c['braced'](masked.index('{', start), masked)]
     assert 'g_recoveryPowerBoundary.revoke();' in revocation and 'g_sharedPowerRevocations.revoke();' in revocation
     assert 'void sleepPowerArmRedelivery(HWND)' in p, 'original redelivery endpoint missing'
-    assert 'g_sharedPowerPublicationRevision.fetch_add(1,std::memory_order_acq_rel)' in actual
+    assert 'g_recoveryPowerBoundary.advancePublication(g_sharedPowerPublicationRevision)' in actual
     assert 'g_sharedPowerProjectionPending.' in (queue or actual) and 'PostMessageW(' in (queue or actual)
     assert 'g_sharedPowerPublicationRevision' not in p
     tagged = 'kSharedPowerProjectionPostReceipt' in (queue or actual)
@@ -47,6 +47,7 @@ static std::atomic<bool> g_sharedPowerProjectionPending{false};
 static std::atomic<bool> g_sleepPowerRedeliveryArmed{false};
 static std::atomic<unsigned> classificationPublicationPosts{0},classificationBatteryNotices{0},classificationTimerAttempts{0};
 static bool classificationPostSucceeds=true,classificationTimerSucceeds=true;
+static bool classificationRefuseNextPost=false;
 static WPARAM classificationPostReceipt=0;
 struct ClassificationPublicationInterleave {
  std::atomic<bool> first{true};
@@ -69,7 +70,7 @@ static BOOL classificationPublicationPostMessage(HWND window,UINT message,WPARAM
  if(interleave&&interleave->first.exchange(false)){
   interleave->postEntered.count_down();interleave->releasePost.wait();return FALSE;
  }
- if(!classificationPostSucceeds)return FALSE;
+ if(std::exchange(classificationRefuseNextPost,false)||!classificationPostSucceeds)return FALSE;
  classificationPostReceipt=receipt;return TRUE;
 }
 static UINT_PTR classificationPublicationSetTimer(HWND window,UINT_PTR id,UINT interval,TIMERPROC callback){
@@ -223,6 +224,7 @@ static void sgSleepTimeoutArm(int,ULONGLONG);
 static bool sgSleepTimeoutDispatchPermitted();
 static void sgSleepTimeoutTick();
 static ULONGLONG sgSleepTimeoutOriginalIntent();
+static ULONGLONG sgSleepTimeoutOwnedOriginalIntent();
 static void sgSleepTimeoutPowerBroadcast(ULONG);
 static void sgSleepTimeoutObserveSuspend();
 static bool sgSleepTimeoutDeferClassification();
@@ -345,7 +347,12 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
         p+='\nstatic const auto powerConsumer=[](const char*,const auto& action){action();};\n'
     for name,code in [('resumeAutomatic','PBT_APMRESUMEAUTOMATIC'),('resumeInteractive','PBT_APMRESUMESUSPEND'),('resumeCritical','PBT_APMRESUMECRITICAL')]:
         before=body(h,name);o=before.index('{')
-        admission=('if(sgIgnorePowerReturnBeforeCurrentIntent(powerReceipt))return TRUE;\nconst bool resumeClassificationHeld=sgDeferModernResume(w,powerReceipt.tick);' if new else 'const bool resumeClassificationHeld=false;')
+        if new:
+            admission_start=pm.index('if(sgIgnorePowerReturnBeforeCurrentIntent(powerReceipt))')
+            admission_end=pm.index('sgSleepTimeoutPowerBroadcast(',admission_start)
+            admission='const auto type=static_cast<ULONG>(w);\n'+prefix[admission_start:admission_end]
+        else:
+            admission='const bool resumeClassificationHeld=false;'
         prelude='''const ULONG w='''+code+''';
 const auto powerReceipt='''+('g_sleepPowerDispatch.window(w,nowTick,nowFile)' if new else 'g_sleepPowerDispatch.window(w,nowTick)')+''';
 struct Done {ymcc::sleeppower::Dispatch::Receipt r;~Done(){g_sleepPowerDispatch.complete(r,nowTick);}} done{powerReceipt};

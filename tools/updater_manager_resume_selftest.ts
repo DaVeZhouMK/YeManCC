@@ -12,9 +12,15 @@ let listener: (event: {data: any}) => void = () => {};
 const calls: {id:number;cmd:string;args:any}[] = [];
 const sha = 'A'.repeat(64);
 let injectedDownloadFailure = false;
+let injectedInstallFailure = '';
 let seenResumeBytes = 0;
-const settingsCase = process.argv.includes('--settings-wake');
+const cachedReadyCase = process.argv.includes('--settings-cached-ready');
+const earlyConfirmation = process.argv.includes('--early-confirmation');
+const initialConfirmation = process.argv.includes('--initial-confirmation');
+const accelWakeCase = process.argv.includes('--settings-accel-wake');
+const settingsCase = cachedReadyCase || accelWakeCase || process.argv.includes('--settings-wake');
 const heldReads: number[] = [];
+const accelReads: number[] = [];
 const fact = (phase: string, generation: number, sequence: number) => ({
   known:true,phase,generation,suspendSerial:generation-1,observedNotificationSequence:sequence,
   publicationRevision:sequence,hardwareWritesAllowed:phase==='ready',notificationPending:false,
@@ -34,6 +40,7 @@ win.chrome = {webview:{
     calls.push(request);
     queueMicrotask(() => {
       if(request.cmd === 'power.lifecycle') listener({data:{id:request.id,result:powerFact}});
+      else if(accelWakeCase && request.cmd === 'updateAccel.get') accelReads.push(request.id);
       else if(settingsCase && request.cmd === 'app.updateState') heldReads.push(request.id);
       else if(request.cmd === 'app.updateState') listener({data:{id:request.id,result:{
         phase:'downloading',stage:'download',operationId:'old-operation',version:fixtureUpdateVersion,sha256:sha,
@@ -46,7 +53,9 @@ win.chrome = {webview:{
         seenResumeBytes = (win.manager?.updateSnapshot.resumedBytes || 0);
         if(injectedDownloadFailure) listener({data:{id:request.id,error:'fixture download failure'}});
         else listener({data:{id:request.id,result:'INERT VERIFIED ZIP PATH'}});
-      } else if(request.cmd === 'app.installUpdate') listener({data:{id:request.id,result:true}});
+      } else if(request.cmd === 'app.installUpdate') {
+        listener({data:injectedInstallFailure ? {id:request.id,error:injectedInstallFailure} : {id:request.id,result:true}});
+      }
       else throw new Error(`FIXTURE_FORBIDS_NATIVE_COMMAND ${request.cmd}`);
     });
   },
@@ -68,15 +77,95 @@ if (settingsCase) {
     await flush();
   };
   const setup = readFileSync('src/views/SettingsView.vue','utf8')
-    .match(/^watch\(settingsActive, \(active, _, onCleanup\) => \{[\s\S]*?^\}\);/m)?.[0];
+    .match(/^watch\(settingsActive, \(active, _, onCleanup\) => \{\r?\n  if \(!active\) return;\r?\n  let observing = true;[\s\S]*?^\}\);/m)?.[0];
   const stop = power.onSharedPowerLifecycle(() => {});
   await flush();
   assert.equal(power.getSharedPowerLifecycle()?.phase,'ready');
+  if (accelWakeCase) {
+    const { updateAccelGet } = await import('../src/bridge/yeman');
+    const settingsSection = ref('updates'), uaBusy = ref(false), uaReading = ref(false);
+    const updateAccel = ref({exists:false,running:false,known:false});
+    const panel = readFileSync('src/views/SettingsView.vue','utf8')
+      .match(/\/\/ This native status read walks the process inventory\.[^\n]*\n([\s\S]*?)\nconst fanDiagnosticLoggingEnabled/)?.[1];
+    assert(panel,'production accelerator observation is required');
+    new Function('watch','settingsActive','settingsSection','uaBusy','uaReading','updateAccel','updateAccelGet',
+      'getSharedPowerLifecycle','onSharedPowerLifecycle','sharedPowerOperationKey',transformSync(panel,{loader:'ts'}).code)(
+      watch,settingsActive,settingsSection,uaBusy,uaReading,updateAccel,updateAccelGet,
+      power.getSharedPowerLifecycle,power.onSharedPowerLifecycle,power.sharedPowerOperationKey);
+    settingsActive.value = true;
+    await flush();
+    assert.equal(accelReads.length,1);
+    await publish(fact('suspended',2,2));
+    check('suspend retires the accelerator read',()=>assert.equal(uaReading.value,false));
+    listener({data:{id:accelReads[0],result:{exists:true,running:true,known:true}}});
+    await flush();
+    assert.equal(updateAccel.value.known,false,'old status must not publish');
+    await publish(fact('ready',2,3));
+    await publish(powerFact);
+    check('current Ready starts one fresh read',()=>assert.equal(accelReads.length,2));
+    if (earlyConfirmation) {
+      power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+      await flush();
+      assert.equal(accelReads.length,2,'confirmation must not overlap an accelerator read');
+    }
+    listener({data:{id:accelReads[1],error:'fixture accelerator read lost'}});
+    await flush();
+    await publish(powerFact);
+    if (!earlyConfirmation) {
+      assert.equal(accelReads.length,2,'duplicate Ready is not a confirmation');
+      power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+      await flush();
+    }
+    check('same-scope confirmation recovers a failed accelerator read',()=>assert.equal(accelReads.length,3));
+    listener({data:{id:accelReads[2],result:{exists:true,running:false,known:true}}});
+    await flush();
+    assert.deepEqual(updateAccel.value,{exists:true,running:false,known:true});
+    power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+    await flush();
+    assert.equal(accelReads.length,3,'successful recovery does not read again');
+    await publish(fact('ready',3,4));
+    assert.equal(accelReads.length,4);
+    settingsSection.value = 'general';
+    await flush();
+    await publish(fact('ready',4,5));
+    check('closed panel stays quiet and recovery is read-only',()=>{
+      assert.equal(accelReads.length,4);
+      assert(calls.every(call=>['updateAccel.get','power.lifecycle'].includes(call.cmd)));
+    });
+    stop();
+    console.log(`UPDATE_ACCEL_SETTINGS_WAKE_SELFTEST_OK checks=${checks}`);
+    process.exit(0);
+  }
   assert(setup,'production Settings wake subscription is required');
   new Function('watch','settingsActive','ensureUpdateManager','getSharedPowerLifecycle',
-    'onSharedPowerLifecycle','requestSharedPowerLifecycleReadyConfirmation','sharedPowerOperationKey',transformSync(setup,{loader:'ts'}).code)(watch,settingsActive,manager.ensureUpdateManager,
-      power.getSharedPowerLifecycle,power.onSharedPowerLifecycle,power.requestSharedPowerLifecycleReadyConfirmation,power.sharedPowerOperationKey);
+    'onSharedPowerLifecycle','requestSharedPowerLifecycleReadyConfirmation','sharedPowerOperationKey','cancelBackgroundTuning',transformSync(setup,{loader:'ts'}).code)(watch,settingsActive,manager.ensureUpdateManager,
+      power.getSharedPowerLifecycle,power.onSharedPowerLifecycle,power.requestSharedPowerLifecycleReadyConfirmation,power.sharedPowerOperationKey,()=>{});
   settingsActive.value = true;
+  if (cachedReadyCase) {
+    const first = manager.ensureUpdateManager();
+    await flush();
+    assert.equal(heldReads.length,1);
+    const confirmations = calls.filter(call => call.cmd === 'power.lifecycle').length;
+    listener({data:{id:heldReads[0],error:'fixture cached Ready state read lost'}});
+    assert.equal(await first,false);
+    await flush();
+    check('Settings activated after Ready retries one lost state read through current confirmation',()=>{
+      assert.equal(heldReads.length,2);
+      assert.equal(calls.filter(call => call.cmd === 'power.lifecycle').length,confirmations+1);
+    });
+    listener({data:{id:heldReads[1],error:'fixture replacement read lost'}});
+    await flush();
+    await publish(powerFact);
+    check('same Ready does not keep retrying or issue a mutating command',()=>{
+      assert.equal(heldReads.length,2);
+      assert(calls.every(call=>['app.updateState','power.lifecycle'].includes(call.cmd)));
+    });
+    settingsActive.value = false;
+    await flush();
+    stop();
+    console.log(`UPDATER_SETTINGS_CACHED_READY_SELFTEST_OK checks=${checks}`);
+    process.exit(0);
+  }
   const initial = manager.ensureUpdateManager();
   await flush();
   assert.equal(heldReads.length,1);
@@ -107,16 +196,37 @@ if (settingsCase) {
   await publish(fact('ready',4,6));
   await reactivated;
   check('new Ready without separate Suspend replaces the stale read',()=>assert.equal(heldReads.length,4));
+  if (initialConfirmation) {
+    power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+    await flush();
+    assert.equal(heldReads.length,4,'confirmation must not overlap the first held status read');
+  }
   const readyReadsBeforeFailure=calls.filter(call=>call.cmd==='power.lifecycle').length;
   listener({data:{id:heldReads[3],error:'fixture first Ready state read lost'}});
   await flush();
   check('a failed Ready state read gets one replacement through fresh shared confirmation',()=>{
-    assert.equal(calls.filter(call=>call.cmd==='power.lifecycle').length,readyReadsBeforeFailure+1);
+    assert.equal(calls.filter(call=>call.cmd==='power.lifecycle').length,readyReadsBeforeFailure+(initialConfirmation?0:1),
+      'a confirmation already received during the initial read must not require a second power read');
     assert.equal(heldReads.length,5);
   });
-  listener({data:{id:heldReads[4],result:{phase:'downloaded',stage:'install',operationId:'current',
+  await publish(powerFact);
+  assert.equal(heldReads.length,5,'duplicate Ready is not a readback');
+  if (earlyConfirmation) {
+    power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+    await flush();
+    assert.equal(heldReads.length,5,'confirmation must not overlap a held status read');
+  }
+  listener({data:{id:heldReads[4],error:'fixture confirmation state read lost'}});
+  await flush();
+  if (!earlyConfirmation) power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+  await flush();
+  check(`${earlyConfirmation ? 'In-flight' : 'Later'} same-scope confirmation recovers the exhausted Settings read`,()=>assert.equal(heldReads.length,6));
+  listener({data:{id:heldReads[5],result:{phase:'downloaded',stage:'install',operationId:'current',
     version:fixtureUpdateVersion,sha256:sha,downloadActive:false}}});
   await flush();
+  power.requestSharedPowerLifecycleReadyConfirmation(() => {});
+  await flush();
+  assert.equal(heldReads.length,6,'successful recovery must not repeat the state read');
   check('current state is adopted while Settings stays active',()=>{
     assert.equal(manager.updateSnapshot.phase,'downloaded');assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
     assert(calls.every(call=>['app.updateState','power.lifecycle'].includes(call.cmd)));
@@ -163,5 +273,23 @@ check('failed download cannot launch install and leaves a retryable failure',()=
   assert.equal(manager.updateSnapshot.phase,'failed');assert.equal(manager.updateSnapshot.stage,'download');
   assert.match(manager.updateSnapshot.error,/fixture download failure/);
   assert.equal(calls.filter(x=>x.cmd==='app.installUpdate').length,installCount);
+});
+manager.updateSnapshot.phase='downloaded';manager.updateSnapshot.stage='install';
+injectedInstallFailure='UPDATE_STAGING_DISK_FULL: required=512 available=64';
+const beforeSpaceFailure = calls.length;
+await manager.downloadAndInstall();
+check('staging disk full keeps the verified package selected without network retry',()=>{
+  assert.equal(manager.updateSnapshot.phase,'failed');assert.equal(manager.updateSnapshot.stage,'install');
+  assert.match(manager.updateSnapshot.error,/UPDATE_STAGING_DISK_FULL/);
+  assert.deepEqual(calls.slice(beforeSpaceFailure).map(x=>x.cmd),['app.installUpdate']);
+});
+injectedInstallFailure='';
+await manager.downloadAndInstall();
+check('retry after staging disk full submits the same version and hash with a fresh operation',()=>{
+  const [failed,retry] = calls.slice(beforeSpaceFailure);
+  assert.deepEqual(calls.slice(beforeSpaceFailure).map(x=>x.cmd),['app.installUpdate','app.installUpdate']);
+  assert.equal(retry.args.version,failed.args.version);assert.equal(retry.args.sha256,failed.args.sha256);
+  assert.notEqual(retry.args.operationId,failed.args.operationId);
+  assert.equal(manager.updateSnapshot.phase,'installing');
 });
 console.log(`UPDATER_MANAGER_RESUME_SELFTEST_OK checks=${checks} (mock IPC only; no native/network/install)`);

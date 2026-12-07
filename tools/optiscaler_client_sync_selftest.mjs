@@ -9,34 +9,56 @@ import crypto from 'node:crypto';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild');
+const ts = require('typescript');
+const yeman = ts.createSourceFile('yeman.ts',fs.readFileSync(path.join(root,'src/bridge/yeman.ts'),'utf8'),ts.ScriptTarget.Latest,true);
+const launchSource = ['captureTaskBatchPower','executePowerScoped'].map(name=>{
+ const declaration=yeman.statements.find(statement=>ts.isFunctionDeclaration(statement)&&statement.name?.text===name);
+ assert.ok(declaration,name);return declaration.getText(yeman);
+}).join('\n');
+const mockYeman = `
+ import {isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
+ const f=()=>globalThis.__optiFixture;
+ const getSharedPowerLifecycle=()=>f().power;
+ const beginSharedPowerLifecycleReadback=()=>()=>{};
+ const invoke=async(cmd,payload)=>{
+   if(cmd==='power.lifecycle')return f().power;
+   if(cmd!=='shell.executeScoped')throw Error('unexpected launch IPC: '+cmd);
+   f().executions.push({path:payload.program,args:payload.args,scope:payload.powerScope,revision:payload.powerPublicationRevision});
+   await f().dispatchHook?.();return f().dispatchResult??true;
+ };
+ ${launchSource}
+`;
 const configStorm=process.argv.includes('--config-storm');
 const evidence=process.env.YMCC_OPTI_CONFIG_OUT?path.resolve(process.env.YMCC_OPTI_CONFIG_OUT):null;
 assert.ok(!configStorm||evidence,'--config-storm needs an owned evidence directory');
 assert.ok(configStorm||!process.env.YMCC_OPTI_CONFIG_SOURCE,'private source requires --config-storm');
 const sourcePath=path.resolve(process.env.YMCC_OPTI_CONFIG_SOURCE||path.join(root,'src/bridge/optiscalerClientSync.ts'));
 const pin=p=>{const b=fs.readFileSync(p);return {path:path.resolve(p),bytes:b.length,sha256:crypto.createHash('sha256').update(b).digest('hex')}};
-const inputs=evidence?[sourcePath,path.join(root,'tools/optiscaler_client_sync_selftest.mjs'),path.join(root,'src/bridge/api.ts'),require.resolve('esbuild'),require.resolve('@esbuild/win32-x64/esbuild.exe'),process.execPath].map(pin):[];
+const esbuildEntry=require.resolve('esbuild');
+const inputs=evidence?[sourcePath,path.join(root,'tools/optiscaler_client_sync_selftest.mjs'),path.join(root,'src/bridge/api.ts'),path.join(root,'src/bridge/yeman.ts'),esbuildEntry,createRequire(esbuildEntry).resolve('@esbuild/win32-x64/esbuild.exe'),process.execPath].map(pin):[];
 let stormRunning=false;const receipts=[],originalNames=[],compiledInputs=[];
 
 const mockApi = `
-import {fs as actualFs} from 'fixture-real-api';
+import {fs as actualFs,optiClient} from 'fixture-real-api';
+export {optiClient};
 const f=()=>globalThis.__optiFixture;
 export const fs={
  exists:async p=>{f().io.push({api:'exists',path:p});if(p===f().existsDenied)throw Error('ACCESS_DENIED');return Object.hasOwn(f().files,p)},
  readTextFile:async(p,maxBytes,options)=>{f().io.push({api:'read',path:p,maxBytes,bounded:options?.bounded===true});if(f().onRead)f().onRead(p);return actualFs.readTextFile(p,maxBytes,options)},
- mkdir:async p=>{f().directories.push(p);if(p===f().mkdirDenied)return false;return true},
- writeTextFileAtomic:async(p,s)=>{f().writes.push(p);if(p===f().failWrite)throw Error('denied write');return actualFs.writeTextFileAtomic(p,s)}
+ mkdir:actualFs.mkdir,
+ writeTextFileAtomic:async(p,s,t,options)=>{f().writes.push(p);if(p===f().failWrite)throw Error('denied write');return actualFs.writeTextFileAtomic(p,s,t,options)}
 };
 export const losslessRuntime=new Proxy(Object.create(null),{get(){throw Error('Lossless control is outside this opti-client fixture')}});
+export const paths=new Proxy(Object.create(null),{get(){throw Error('Path operations are outside this opti-client fixture')}});
 export const steamInformation={installationRoots:async()=>{throw Error('Steam discovery is outside this opti-client fixture')}};
-export const optiClient={prepareCatalog:async(p)=>{f().preparations=(f().preparations||0)+1;if(f().prepareHook)await f().prepareHook(p);return f().prepareResult||{status:'prepared'};}};
+
 export const proc={running:async names=>{f().processNames.push(names);if(f().runningHook)await f().runningHook();const r=f().runningChecks?.length?f().runningChecks.shift():f().running;return {OptiscalerClient:r}}};
 export const registry={read:async()=>f().appData};
 export const app={powerControlDir:async()=> 'C:\\\\Fixture\\\\PowerControl',exeDir:async()=> 'C:\\\\Fixture\\\\YMCC'};
-export const shell={run:async(exe,args)=>{f().runs.push({exe,args});return {exitCode:f().exitCode??0,stdout:JSON.stringify(f().result),stderr:''}},execute:async(p,args)=>{f().executions.push({path:p,args});return true}};
+export const shell={run:async()=>{throw Error('unscoped Shell run')},execute:async()=>{throw Error('unscoped Shell launch')}};
 `;
 const output = await build({
- stdin:{contents:configStorm?`export * from ${JSON.stringify(sourcePath)};`:`export * from './src/bridge/optiscalerClientSync';export * from './src/bridge/quickapp';export * from './src/bridge/optiImportPolicy';`,resolveDir:root,sourcefile:'opti-selftest.ts'},
+ stdin:{contents:configStorm?`export * from ${JSON.stringify(sourcePath)};`:`export * from './src/bridge/optiscalerClientSync';export * from './src/bridge/quickapp';export * from './src/bridge/optiImportPolicy';export {captureTaskBatchPower} from './yeman';`,resolveDir:root,sourcefile:'opti-selftest.ts'},
  bundle:true,platform:'node',format:'esm',write:false,metafile:true,
  plugins:[{name:'mock-all-native',setup(b){
   b.onLoad({filter:/\.[cm]?[jt]sx?$/,namespace:'file'},args=>{
@@ -45,20 +67,45 @@ const output = await build({
   });
   b.onResolve({filter:/^fixture-real-api$/},()=>({path:path.join(root,'src/bridge/api.ts')}));
   b.onResolve({filter:/^\.\/ipc$/},args=>args.importer===path.join(root,'src/bridge/api.ts')?({path:'fake-config-ipc',namespace:'config-ipc'}):undefined);
-  b.onLoad({filter:/.*/,namespace:'config-ipc'},()=>({contents:'export const invoke=(cmd,args)=>globalThis.__optiFixture.invoke(cmd,args);',loader:'js'}));
+  b.onLoad({filter:/.*/,namespace:'config-ipc'},()=>({contents:'export const invoke=(cmd,args)=>globalThis.__optiFixture.invoke(cmd,args); export const on=()=>()=>{};',loader:'js'}));
   b.onResolve({filter:/^\.\/api$/},()=>({path:'mock-api',namespace:'fixture'}));
   b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:mockApi,loader:'js'}));
+  b.onResolve({filter:/^\.\/yeman$/},()=>({path:'opti-launch-yeman',namespace:'opti-launch'}));
+  b.onLoad({filter:/.*/,namespace:'opti-launch'},()=>({contents:mockYeman,loader:'ts',resolveDir:path.join(root,'src/bridge')}));
  }}]
 });
 const m = await import(`data:text/javascript;base64,${Buffer.from(output.outputFiles[0].text).toString('base64')}`);
 const appData='C:\\Fixture\\Roaming';
 const paths=m.optiClientPaths(appData);
 const game='D:\\Games\\Example\\Game.exe';
+const ready={phase:'ready',known:true,hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8,admissionRevision:1};
 let passed=0;const fixtureInstances=[];
 function fixture(extra={}){
- globalThis.__optiFixture={files:{},directories:[],writes:[],processNames:[],runs:[],executions:[],io:[],running:false,appData,result:{ok:true,version:'0.9.5-pre4/FSR_4.1.1b',backend:'fsr',analysis:{anti_cheat:false}},...extra};
+ globalThis.__optiFixture={files:{},directories:[],writes:[],processNames:[],runs:[],executions:[],io:[],running:false,appData,power:ready,result:{ok:true,version:'0.9.5-pre4/FSR_4.1.1b',backend:'fsr',analysis:{anti_cheat:false}},...extra};
  const current=globalThis.__optiFixture;
  current.invoke=async(cmd,args)=>{
+  if(cmd==='optiClient.mutate'){
+   assert.deepEqual([args.expectedPowerGeneration,args.expectedPowerSuspendSerial,args.expectedPowerNotificationSequence,args.expectedPowerPublicationRevision],[4,7,11,8]);
+   assert.equal(args.timeoutMs,60000);
+   current.runs.push({exe:args.program,args:args.args});
+   await current.mutateHook?.();
+   return {exitCode:current.exitCode??0,stdout:current.stdout??JSON.stringify(current.result),stderr:current.stderr??''};
+  }
+  if(cmd==='optiClient.prepareCatalog'){
+   assert.deepEqual(args.powerScope,[4,7,11]);assert.equal(args.powerPublicationRevision,8);
+   current.preparations=(current.preparations||0)+1;
+   if(current.prepareHook)await current.prepareHook(args.executablePath);
+   return current.prepareResult||{status:'prepared'};
+  }
+  if(cmd==='fs.mkdir'||cmd==='fs.writeTextFileAtomic'){
+   assert.deepEqual(args.powerScope,[4,7,11]);assert.equal(args.powerPublicationRevision,8);
+   current.beforeCommit?.(cmd,args.path);
+   if(current.power.publicationRevision!==args.powerPublicationRevision)throw Error('power policy write scope expired');
+  }
+  if(cmd==='fs.mkdir'){
+   assert.ok([paths.queueDirectory,paths.clientDirectory].includes(args.path));
+   current.directories.push(args.path);return args.path!==current.mkdirDenied;
+  }
   const p=args.path;assert.ok([paths.games,paths.pending,paths.games+'.ymcc.bak'].includes(p),'Unowned config path '+p);
   const e={api:cmd,path:p};current.io.push(e);
   try{
@@ -229,6 +276,58 @@ await test('failed install never marks a card installed; state sync errors prese
  let f=fixture({exitCode:7,result:{ok:false,msgs:['blocked']}});assert.equal((await m.oneClickOptiScaler(game,false,'fsr')).ok,false);assert.equal(f.writes.length,0);
  f=fixture({files:{[paths.games]:'broken'}});const result=await m.oneClickOptiScaler(game,false,'fsr');assert.equal(result.ok,true);assert.equal(result.clientSyncStatus,'error');
 });
+await test('selected-game prepare cannot dispatch install after same-scope readmission',async()=>{
+ const f=fixture({prepareHook:async p=>{assert.equal(p,game);f.power={...ready,publicationRevision:9,admissionRevision:2};}});
+ const result=await m.oneClickOptiScaler(game,false);
+ assert.equal(result.ok,false);assert.equal(f.preparations,1);assert.equal(f.runs.length,0);assert.equal(f.writes.length,0);
+});
+await test('late install receipt from the dedicated native route cannot publish registration',async()=>{
+ const f=fixture({mutateHook:()=>{f.power={...ready,publicationRevision:9,admissionRevision:2};}});
+ const result=await m.oneClickOptiScaler(game,false);
+ assert.equal(result.ok,false);assert.equal(f.runs.length,1);assert.equal(f.writes.length,0);
+});
+await test('a retired caller permit cannot reacquire after the UI wait',async()=>{
+ for(const [uninstall,acknowledgeAntiCheatRisk] of [[true,false],[false,true],[false,false]]){
+  const f=fixture();
+  const power=m.captureTaskBatchPower();
+  f.power={...ready,publicationRevision:9,admissionRevision:2};
+  assert.equal((await m.oneClickOptiScaler(game,uninstall,'fsr',{acknowledgeAntiCheatRisk,power})).ok,false);
+  assert.equal(f.preparations,undefined);assert.equal(f.runs.length,0);assert.equal(f.writes.length,0);
+ }
+});
+await test('unknown Native mutation command does not fall back to ordinary shell writes',async()=>{
+ const f=fixture({mutateHook:()=>{throw Error('unknown command: optiClient.mutate');}});
+ const result=await m.oneClickOptiScaler(game,true);
+ assert.equal(result.ok,false);assert.match(result.msgs[0],/unknown command: optiClient.mutate/);
+ assert.equal(f.runs.length,1);assert.equal(f.writes.length,0);assert.equal(f.executions.length,0);
+});
+await test('a refused helper keeps its diagnostic and never publishes a successful receipt',async()=>{
+ for(const uninstall of [false,true])for(const stdout of ['{"ok":false,"msgs":[]}', '{"ok":true,"msgs":[]}', 'legacy helper banner']){
+  const card=JSON.stringify([{ExecutablePath:game,InstallPath:'D:\Games',IsOptiscalerInstalled:uninstall}]);
+  const stderr='Unsupported argument: --ymcc-power-event';
+  const f=fixture({exitCode:7,stdout,stderr,files:{[paths.games]:card}});
+  const result=await m.oneClickOptiScaler(game,uninstall);
+  assert.equal(result.ok,false);
+  assert.deepEqual(result.msgs,[stderr]);
+  assert.equal(f.files[paths.games],card);
+  assert.equal(f.runs.length,1);assert.deepEqual(f.writes,[]);assert.deepEqual(f.executions,[]);
+ }
+});
+await test('late uninstall success from the dedicated route cannot change an existing registration',async()=>{
+ const card=JSON.stringify([{ExecutablePath:game,InstallPath:'D:\Games',IsOptiscalerInstalled:true}]);
+ const f=fixture({files:{[paths.games]:card},mutateHook:()=>{f.power={...ready,publicationRevision:9,admissionRevision:2};}});
+ assert.equal((await m.oneClickOptiScaler(game,true)).ok,false);
+ assert.equal(f.files[paths.games],card);
+ assert.equal(f.runs.length,1);assert.deepEqual(f.writes,[]);assert.deepEqual(f.executions,[]);
+});
+await test('retirement during committed registration suppresses success without reverting the catalog',async()=>{
+ const card={ExecutablePath:game,InstallPath:'D:\\Games',AppId:'keep-id',IsOptiscalerInstalled:false};
+ const f=fixture({files:{[paths.games]:JSON.stringify([card])},afterWrite:p=>{if(p===paths.games)f.power={...ready,publicationRevision:9,admissionRevision:2};}});
+ assert.equal((await m.oneClickOptiScaler(game,false,'fsr')).ok,false);
+ assert.equal(catalog()[0].IsOptiscalerInstalled,true);
+ assert.equal(JSON.parse(f.files[paths.pending]).length,1);
+ assert.equal(f.executions.length,0);
+});
 await test('busy, running, and ambiguous OPT preparation neither launch the client nor mutate game files',async()=>{
  for(const status of ['busy','running','error','cancelled']){
   const f=fixture({prepareResult:{status}});assert.equal((await m.oneClickOptiScaler(game,false,'fsr')).ok,false);assert.equal(f.runs.length,0);assert.equal(f.writes.length,0);assert.equal(f.executions.length,0);
@@ -250,6 +349,27 @@ await test('cancelled, busy or unavailable native preparation never opens anothe
  for(const status of ['busy','cancelled','unavailable']){
   const f=fixture({prepareResult:{status}});await assert.rejects(m.openOptiConsole());assert.equal(f.executions.length,0);assert.equal(f.writes.length,0);
  }
+});
+await test('opening cannot use an unknown or unpublished power permit',async()=>{
+ for (const power of [{...ready,known:false},{...ready,publicationRevision:undefined}]) {
+  const f=fixture({power});await assert.rejects(m.openOptiConsole(),/电源状态/);
+  assert.equal(f.preparations??0,0);assert.deepEqual(f.executions,[]);
+ }
+});
+await test('late catalog preparation cannot continue under same-scope readmission',async()=>{
+ let release;const hold=new Promise(resolve=>{release=resolve});
+ const f=fixture({prepareHook:()=>hold});
+ const opening=m.openOptiConsole();assert.equal(f.preparations,1);
+ f.power={...ready,admissionRevision:2};release();
+ await assert.rejects(opening,/未确认打开 OPT/);
+ assert.deepEqual(f.processNames,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.executions,[]);
+});
+await test('OPT launch sends the original permit, rejects a late receipt and does not replay',async()=>{
+ const f=fixture({dispatchHook:()=>{f.power={...ready,admissionRevision:2};}});
+ await assert.rejects(m.openOptiConsole(),/未确认打开 OPT/);
+ assert.deepEqual(f.executions,[{path:m.OPTISCALER_CLIENT_EXE,args:[],scope:[4,7,11],revision:8}]);
+ f.dispatchHook=undefined;
+ await m.openOptiConsole();assert.equal(f.executions.length,2,'only a new user action can start a new request');
 });
 await test('catalog preparation failure remains visible and does not prevent opening the client',async()=>{
  for(const extra of [{prepareResult:{status:'error'}},{prepareHook:()=>{throw Error('old native IPC')}}]){
@@ -294,6 +414,36 @@ await test('client appearing after pending flush prevents a second launch',async
  f.afterWrite=(p,text)=>{if(p===paths.pending&&text.trim()==='[]')f.running=true;};
  assert.match(await m.openOptiConsole(),/正在运行/);assert.equal(catalog().length,1);
  assert.equal(f.executions.length,0);assert.equal(f.files[paths.pending].trim(),'[]');
+});
+await test('expired native publication cannot commit OPT directory or pending file',async()=>{
+ for (const blocked of ['fs.mkdir','fs.writeTextFileAtomic']) {
+  const f=fixture();
+  f.beforeCommit=cmd=>{if(cmd===blocked)f.power={...ready,publicationRevision:9};};
+  const result=await m.syncOptiClientGame(game,true);
+  assert.equal(result.status,'error');assert.match(result.message,/power policy write scope expired/);
+  assert.deepEqual(f.files,{});
+ }
+});
+await test('revocation after catalog commit preserves the catalog and leaves pending debt',async()=>{
+ const f=fixture({running:true});await m.syncOptiClientGame(game,true);f.running=false;
+ const originalDebt=f.files[paths.pending];
+ f.afterWrite=p=>{if(p===paths.games)f.power={...ready,admissionRevision:2};};
+ assert.equal((await m.flushOptiClientGames()).status,'error');
+ assert.equal(catalog().length,1);assert.equal(f.files[paths.pending],originalDebt);
+ assert.equal(f.writes.filter(p=>p===paths.games).length,1);
+ f.afterWrite=undefined;
+ assert.equal((await m.flushOptiClientGames()).status,'synced');assert.equal(f.files[paths.pending].trim(),'[]');
+});
+await test('queued OPT requests cannot borrow a same-scope readmission',async()=>{
+ let enter,release;
+ const entered=new Promise(resolve=>{enter=resolve}),hold=new Promise(resolve=>{release=resolve});
+ const f=fixture({runningHook:()=>{enter();return hold;}});
+ const first=m.syncOptiClientGame(game,true);await entered;
+ const oldDebt=f.files[paths.pending];
+ const second=m.syncOptiClientGame('D:\\Other.exe',true);
+ f.power={...ready,admissionRevision:2};release();
+ assert.equal((await first).status,'error');assert.equal((await second).status,'error');
+ assert.deepEqual(f.writes,[paths.pending]);assert.equal(f.files[paths.pending],oldDebt);
 });
 await test('anti-cheat imports never offer launch; normal imports still can',()=>{
  assert.equal(m.optiMayOfferLaunch(true,false),false);assert.equal(m.optiMayOfferLaunch(false,true),false);assert.equal(m.optiMayOfferLaunch(false,false),true);

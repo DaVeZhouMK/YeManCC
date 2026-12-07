@@ -564,8 +564,8 @@
     "expectedOtherManagedPassed": 81,
     "expectedTsError": "Error: Fan Host 当前不可控制: suspended",
     "preExecutionPrediction": "D:\\Codex\\2026-10-19\\wo-z\\work\\explicit-off-host-chain-b0-20261019\\fault-prerun-prediction.json",
-    "originalSourceSha256": "fbb7cb095f8992ba2434866df951300290c734cffd50579be24b08993081ff44",
-    "privateFaultSha256": "8a1e55a6f7798106d265d96ff9cccf479a06acb17164fca846fcffc02568b25b"
+    "originalSourceSha256": "2c248c8433c75708231e7c53383f6f62a370909b78ba9425707d00671cb09d90",
+    "privateFaultSha256": "f269b2ef74888e63b6dc3281e86471df9f275cc6ca8e6fef899831d8ea7cb7f1"
   },
   "sources": [
     "src/bug-report/availability.ts",
@@ -643,6 +643,7 @@
     "src/bridge/controllerShortcutRules.ts",
     "src/bridge/cpuProfiles.ts",
     "src/bridge/fanApi.ts",
+    "src/bridge/fanPresetDefaults.ts",
     "src/bridge/fanCurve.ts",
     "src/bridge/fanDiagnostics.ts",
     "src/bridge/fanFeature.ts",
@@ -725,17 +726,50 @@
     "tsconfig.node.json"
   ],
   "reviewedSourceHashes": [
-    {"path": "src/bug-report/availability.ts", "sha256": "d28150b6bf84500f67dfbf6e8b0d06fd38706c2384ea56de4eaae8103691e014"},
-    {"path": "src/bug-report/client.ts", "sha256": "bc4052f5a05960cbe4cec28b9c3c84336987b311cda14f7b44ac3fd95d45263f"},
-    {"path": "src/version.ts", "sha256": "a4894f41e06c37f9f1564dcdb4c18c103e8c621399cf5b1b1a636e47ef1c28fa"},
-    {"path": "src/bug-report/queue.ts", "sha256": "20e7f280dc86af1989a6be78414d86c0c2773926267b966655c8cbd897715d79"},
-    {"path": "src/bug-report/classify.ts", "sha256": "cd2c669450617f93fc367647d9f8d9286eaa9d6a81248e8a3a9947d496d2d167"},
-    {"path": "src/bug-report/endpoint.mjs", "sha256": "e45be00c02d5336a8c749865e058e217373a18e2dd0bd15d50a0e2e8aebd6570"},
-    {"path": "src/bug-report/wire-values.json", "sha256": "546b5ac13979e83eda63735ac80ebe848f91fa53aea02a7566f0e7a3b051db36"},
-    {"path": "src/bridge/virtualOutputStatus.ts", "sha256": "5a9cc689e7ee4d5877deee8e370d9e92238259ec4bb56ec2cee6aacc6100e677"},
-    {"path": "src/bug-report/rules.json", "sha256": "2c9b72dd4fedbdd5e8a43a24b1c8a62ca6906c095cb4db8a8afaf685f0b6c36e"},
-    {"path": "src/bridge/virtualTargetPolicy.ts", "sha256": "17c4541fbdc5bf9383a5f8504c430356925c86beeb42ff5ca1a0611a05b31841"},
-    {"path": "src/bridge/monitorControlFeed.ts", "sha256": "1880b376ea507b2ef9db9849ac89ff5e361e4b2bf193ea7c82fc86956ddf4b9d"},
+    {
+      "path": "src/bug-report/availability.ts",
+      "sha256": "d28150b6bf84500f67dfbf6e8b0d06fd38706c2384ea56de4eaae8103691e014"
+    },
+    {
+      "path": "src/bug-report/client.ts",
+      "sha256": "ecc5af5c1d909ab40d979f36222f9e8eea26ff435ab3a7ec62e8e40b166e0241"
+    },
+    {
+      "path": "src/version.ts",
+      "sha256": "20ef90fb4b5c87ba13ef5113f7268767452aa4cd90c4d4e5ed4fa1bf0649f53d"
+    },
+    {
+      "path": "src/bug-report/queue.ts",
+      "sha256": "20e7f280dc86af1989a6be78414d86c0c2773926267b966655c8cbd897715d79"
+    },
+    {
+      "path": "src/bug-report/classify.ts",
+      "sha256": "cd2c669450617f93fc367647d9f8d9286eaa9d6a81248e8a3a9947d496d2d167"
+    },
+    {
+      "path": "src/bug-report/endpoint.mjs",
+      "sha256": "e45be00c02d5336a8c749865e058e217373a18e2dd0bd15d50a0e2e8aebd6570"
+    },
+    {
+      "path": "src/bug-report/wire-values.json",
+      "sha256": "546b5ac13979e83eda63735ac80ebe848f91fa53aea02a7566f0e7a3b051db36"
+    },
+    {
+      "path": "src/bridge/virtualOutputStatus.ts",
+      "sha256": "5a9cc689e7ee4d5877deee8e370d9e92238259ec4bb56ec2cee6aacc6100e677"
+    },
+    {
+      "path": "src/bug-report/rules.json",
+      "sha256": "2c9b72dd4fedbdd5e8a43a24b1c8a62ca6906c095cb4db8a8afaf685f0b6c36e"
+    },
+    {
+      "path": "src/bridge/virtualTargetPolicy.ts",
+      "sha256": "17c4541fbdc5bf9383a5f8504c430356925c86beeb42ff5ca1a0611a05b31841"
+    },
+    {
+      "path": "src/bridge/monitorControlFeed.ts",
+      "sha256": "1880b376ea507b2ef9db9849ac89ff5e361e4b2bf193ea7c82fc86956ddf4b9d"
+    },
     {
       "path": "capabilities/AsusFanCapabilitySession.cs",
       "sha256": "305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549"
@@ -830,7 +864,7 @@
     },
     {
       "path": "FanLab/real-host/Program.cs",
-      "sha256": "32ea389608a0ced467ec3ae4bdff6cf77950f8a2f8ad81502794a0a00657be9f"
+      "sha256": "5b304fb2cdf9f48ab096f998d29a65a1b4a4654e31c71bfb0ae134d317f9b91f"
     },
     {
       "path": "FanLab/real-host/Section18CandidateFakes.cs",
@@ -878,7 +912,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "4300606ec691ef3b2f7320d1194f4d95ca6c95d246d3c30bcb2bd701cdf466fe"
+      "sha256": "6d14b62b07cf29acd7e6ec38c5fc4c781bf4db2400388bc62044c6c24ade482d"
     },
     {
       "path": "PowerControl/GameTitlePolicy.json",
@@ -890,7 +924,7 @@
     },
     {
       "path": "src/bridge/api.ts",
-      "sha256": "d8208de0177ad087d9c4f0386425a37bfee405c9aadd9437f46a40fc0aa9de2d"
+      "sha256": "9209749c8d126fc9d73ab913f862302d382083d5af1c03278f3433d8647f327d"
     },
     {
       "path": "src/bridge/autofloat.ts",
@@ -902,7 +936,7 @@
     },
     {
       "path": "src/bridge/controllerShortcutRules.ts",
-      "sha256": "09b92f5ca675c56219396733da789ff0d90c02731e7193ee82c77b56ca1265e0"
+      "sha256": "fdbd22b769af47a2c9bb350c52f14971fdbcb0dca0148e433b35f66478f703de"
     },
     {
       "path": "src/bridge/cpuProfiles.ts",
@@ -910,7 +944,7 @@
     },
     {
       "path": "src/bridge/fanApi.ts",
-      "sha256": "cf1c388497cbb843a60b2ce858daea38a9275d5e3b1267eb401b7f85815b3798"
+      "sha256": "75bc8399ec8308f4fed82cf096b7fb7afb206002c90728d89811f44d5d89a235"
     },
     {
       "path": "src/bridge/fanCurve.ts",
@@ -922,11 +956,11 @@
     },
     {
       "path": "src/bridge/fanFeature.ts",
-      "sha256": "01b93e3ec887a40f724d7a339ca7f3e97abcbf0d9efa6cb30f28495c54a8123c"
+      "sha256": "37d4bd4bd6edc9e8956890ee235b8b662d785867c542e8a2d366ec2ba63eb525"
     },
     {
       "path": "src/bridge/fanHost.ts",
-      "sha256": "fbb7cb095f8992ba2434866df951300290c734cffd50579be24b08993081ff44"
+      "sha256": "2c248c8433c75708231e7c53383f6f62a370909b78ba9425707d00671cb09d90"
     },
     {
       "path": "src/bridge/fanHostInstallerAsset.json",
@@ -942,7 +976,7 @@
     },
     {
       "path": "src/bridge/frameRateLimits.ts",
-      "sha256": "9475662db54db219a7083966e68c32bcabc07c4e0f4c6adbd74a6a7f81975d05"
+      "sha256": "55eeaa333e55e9e399480bf968dab274407184dce0d4a35274953d4dbeb092bf"
     },
     {
       "path": "src/bridge/frameRateModel.ts",
@@ -954,7 +988,7 @@
     },
     {
       "path": "src/bridge/gamedetect.ts",
-      "sha256": "24b60a357a01bc34303c7257dc1d903ec3e49f9d81cd67545a076f2bbc349445"
+      "sha256": "9a62a08a7f24d38b46cf8bfb145e0aac9227fb17676974d8e5c392222f52bd97"
     },
     {
       "path": "src/bridge/gamePolicyHysteresis.ts",
@@ -1042,11 +1076,11 @@
     },
     {
       "path": "src/bridge/performanceSchedule.ts",
-      "sha256": "a37a53a158f290058f19c0bc054ef7dd806e1f77d01eeb0794c92569d4d16597"
+      "sha256": "63a71df2833175368c68151237028aa7c5f2ac1f219054933dc4de670f121daa"
     },
     {
       "path": "src/bridge/powerSource.ts",
-      "sha256": "036507e07587c189baa02439380e4902f630d28feabc643b75459d37f219cc52"
+      "sha256": "b0cf15353329b54e6b3878d9679a96b8b83523845fe6408e27bdcdcc09bf5efa"
     },
     {
       "path": "src/bridge/quickAppDefaults.ts",
@@ -1058,11 +1092,11 @@
     },
     {
       "path": "src/bridge/settingsRepository.ts",
-      "sha256": "a6e594566871dee7bf247f72dda0be3fc039a453931d0e4b0885af95a758e575"
+      "sha256": "d944d0caf4cc361e9f56a7be67895e39c2b2e3117189889a0fb1550016bcd5c8"
     },
     {
       "path": "src/bridge/settingsSnapshot.ts",
-      "sha256": "a12b387d0bd2067759be829512a3abbe4284e0c2ebcf14981f7332b1d8894f25"
+      "sha256": "f5efea815e328b982441f2183af429bfb57784627a42daff7289ea5bb8f84aeb"
     },
     {
       "path": "src/bridge/tdpCircuitBreaker.ts",
@@ -1082,11 +1116,11 @@
     },
     {
       "path": "src/bridge/uiLifecycle.ts",
-      "sha256": "a4e2fba38759f32743ae495a758cd364b3f2a3ced3b222d4161e342e2147ceca"
+      "sha256": "1e82834ec1474cf817772aaf395db03c62fe0dbc13cd8b72af2448bf12244285"
     },
     {
       "path": "src/bridge/yeman.ts",
-      "sha256": "45e6fc04190b9205734b845c25f1c5adace88352fac4d2bb5e5f58ea99926039"
+      "sha256": "ecd54fe03e10706d95c45a2e112323655565beb001426bf7ac74914817e0937e"
     },
     {
       "path": "src/radial/availability.ts",
@@ -1186,11 +1220,11 @@
     },
     {
       "path": "FanLab/real-host/FanRemotePowerIntake.cs",
-      "sha256": "4bcdbdf7733f240a812b488beabbe35199e1015984c555d578b3fe83f09bf10e"
+      "sha256": "0853494df2d581903aa38c3f91ccd4efcae02544b05b1c90f9c77ec588f75ac6"
     },
     {
       "path": "FanLab/real-host/FanRemotePowerScope.cs",
-      "sha256": "bbfee67bcc884e3ee93434fba9b4d9dbca53b3f3f8dcf05decfc9dced0876286"
+      "sha256": "90b74b96c5d37a633f37a70e0bf346bb0e98ad3c4a6ab77a6a24b38065c21a9f"
     },
     {
       "path": "FanLab/real-host/FanRemotePowerSettlement.cs",
@@ -1230,7 +1264,7 @@
     },
     {
       "path": "native/SharedSleepPower/RemoteNativePowerClient.cs",
-      "sha256": "ac38b92351519583c0446baf606e3e3db4b50d63d78e8a3ee0873ce2dfbb5d64"
+      "sha256": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39"
     },
     {
       "path": "native/SharedSleepPower/RemotePowerContracts.cs",
@@ -1238,11 +1272,11 @@
     },
     {
       "path": "src/bridge/bootModeGlobalPreferences.ts",
-      "sha256": "16618e6c306865891288b8f7e599481d5f929a5684855e0d6e470a6e4093799b"
+      "sha256": "d7f33145c72658096df164a88e2b4151beff35585c3695cc6f93dfdf6ce7574c"
     },
     {
       "path": "src/bridge/bootModeSharedShortcuts.ts",
-      "sha256": "d50f117cc7cc0c4d999dd26d8982740cfe1c42cb5e54df64822738e1b8bc1145"
+      "sha256": "3701dcd2869195475240cc04602b121c577f07caa8e17ae609755a420c0a5328"
     },
     {
       "path": "src/bridge/monitorControlFramerate.ts",
@@ -1250,7 +1284,7 @@
     },
     {
       "path": "src/bridge/powerLifecycleState.ts",
-      "sha256": "12120f6d77cae19be9d7762d6ea28883f93f0039b838bcbf8b92ac0678a9a1e4"
+      "sha256": "417afbf643b0643e5048d9df0e9958946e27a10747fee6a4073c7b2cb58e76d1"
     },
     {
       "path": "src/bridge/settingsBaseline.ts",
@@ -1269,7 +1303,7 @@
       "sha256": "440cb241da5c923f4b4cb0aa833fba51950e2489fff4b8924dffac7c9b294a2f"
     }
   ],
-  "actualOriginalTsCompilerInputs": 98,
+  "actualOriginalTsCompilerInputs": 99,
   "publicBusinessNeverRun": false,
   "physicalAcceptance": false,
   "fullGoalComplete": false,

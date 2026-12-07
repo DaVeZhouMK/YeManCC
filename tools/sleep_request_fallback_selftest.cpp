@@ -18,6 +18,9 @@ using Mode=ymcc::sleeprequest::Mode;
 static unsigned checks=0,scenarios=0,totalSuspendCalls=0,totalMonitorCalls=0,totalWindowQueries=0;
 static void check(bool ok,const char* label){++checks;if(!ok)throw std::runtime_error(label);}
 enum class SgRetryKind {None,EntryFailure,UnexpectedWake,SleepTimeout};
+enum class SgSleepMode { Unknown, S3, S4 };
+static SgSleepMode fixtureButtonMode=SgSleepMode::S3,fixtureButtonModeAfterModern=SgSleepMode::S3;
+static SgSleepMode sgPowerButtonSleepMode(){return fixtureButtonMode;}
 struct {SgRetryKind retryKind=SgRetryKind::EntryFailure;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;} g_sgTask;
 enum class SgSuspendAdmissionKind { Retry };
 struct {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0;} g_sgInternalSleepRequest;
@@ -36,12 +39,20 @@ static void sgArmNonUserWakeGuard(const char*){++guardArms;}
 [[maybe_unused]] static void sgClearInternalSleepRequest(const char*){g_sgInternalSleepRequest={};}
 static bool g_guardEnabled=true,g_sgRetryInProgress=true,g_sgRetryEntryFailure=true,g_sgResleepEnabled=true;
 static bool g_sgRetrySleepTimeout=false,timeoutDispatchPermitted=true;
+static std::uint64_t testNotificationSequence=0;
+static bool notifyDuringFinalTimeoutPermission=false;
 static unsigned timeoutPermissionQueries=0;
 static ULONGLONG timeoutOriginalIntent=980000;
 static ULONGLONG sgSleepTimeoutOriginalIntent(){return timeoutOriginalIntent;}
 // Mock only the timeout policy boundary. The production timeout-policy fixture
 // owns its 240-second observation and shared-budget implementation.
-static bool sgSleepTimeoutDispatchPermitted(){++timeoutPermissionQueries;return g_sgRetrySleepTimeout && timeoutDispatchPermitted;}
+static bool sgSleepTimeoutDispatchPermitted(){
+    if(++timeoutPermissionQueries==3 && notifyDuringFinalTimeoutPermission)++testNotificationSequence;
+    return g_sgRetrySleepTimeout && timeoutDispatchPermitted;
+}
+// Route cases admit the wake age at this boundary. The joined sender
+// fixture runs the production age calculation and its final veto.
+static bool sgExternalDeviceWakeIntentAge(ULONGLONG& age){age=120000;return true;}
 static std::atomic<ULONGLONG> g_sgLastPowerButtonWakeEventFileTime{0},g_sgLastPowerButtonSleepIntentFileTime{0};
 static std::atomic<ULONGLONG> g_sgLatestUserSleepEntryFileTime{0},g_sgClosedSleepIntentFileTime{0};
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0},g_sgLastKernel506EventFileTime{0};
@@ -57,6 +68,7 @@ static ULONGLONG currentPowerGeneration(){return testGeneration;}
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes){
     if(!out || bytes!=sizeof(*out))return 0;
     *out={};out->generation=testGeneration;out->phase=static_cast<std::uint32_t>(g_powerLifecycle.load());
+    out->observedNotificationSequence=testNotificationSequence;
     out->flags=ymcc::sleeppower::kKnown;return 1;
 }
 static void revokeSharedPowerMirrors(){}
@@ -128,6 +140,7 @@ static BOOLEAN fakeSetSuspendState(BOOLEAN hibernate,BOOLEAN critical,BOOLEAN di
     if(dispatchMode==Mode::ModernStandby){
         if(wakeAfterModern)g_sgLastPowerButtonWakeEventFileTime=sgNowFileTime()+1;
         if(generationAfterModern)++testGeneration;
+        fixtureButtonMode=fixtureButtonModeAfterModern;
     }
     return reply.accepted;
 }
@@ -166,16 +179,18 @@ static void reset(bool ms=true,bool ordinary=true,bool hibernate=true){
     g_sgLatestUserSleepEntryFileTime=0;g_sgClosedSleepIntentFileTime=0;g_sgOriginalPowerButtonWakeFileTime=0;
     modern=sleepReply={};calls.clear();suspendArguments=json::array();facts.clear();injectWakeAt.clear();injectedWakeTime=stagedOrigin=0;testClock=1000000;dispatchMode=Mode::None;
     g_sgTask.retryEntryFileTime=testClock;
+    fixtureButtonMode=fixtureButtonModeAfterModern=SgSleepMode::S3;
 }
 static void selectRetryKind(SgRetryKind kind){g_sgTask.retryKind=kind;g_sgRetrySleepTimeout=kind==SgRetryKind::SleepTimeout;}
 static void setRetryIntent(ULONGLONG intent){g_sgLastPowerButtonSleepIntentFileTime=intent;timeoutOriginalIntent=intent;}
 static json outcomes=json::array(),selectedCases=json::array();
 static void run(const std::string& label,const std::vector<Mode>& expected,bool accepted,Mode target,DWORD error=0,
-    Mode first=Mode::ModernStandby,Mode last=Mode::Sleep,bool staged=false){
+    Mode first=Mode::ModernStandby,Mode last=Mode::Sleep,bool staged=false,
+    const ymcc::sleeppower::SharedPowerV1* preparation=nullptr,std::uint64_t retryGeneration=0,std::uint64_t retryNotification=0){
     ++scenarios;selectedCases.push_back(label);
     // Exercise the production default arguments for the ordinary entry point.
-    const auto result=first==Mode::ModernStandby && last==Mode::Sleep && !staged
-        ? sgRequestSystemSleep() : sgRequestSystemSleep(first,last,staged);
+    const auto result=first==Mode::ModernStandby && last==Mode::Sleep && !staged && !preparation
+        ? sgRequestSystemSleep() : sgRequestSystemSleep(first,last,staged,preparation,retryGeneration,retryNotification);
     check(calls==expected,label.c_str());check(result.accepted==accepted,label.c_str());check(result.target==target,label.c_str());
     check(result.requestError==error,label.c_str());
     check(!facts.empty() && facts.back().first=="sleep-request-route-result","route result always recorded");
@@ -207,7 +222,8 @@ static void run(const std::string& label,const std::vector<Mode>& expected,bool 
         if(key=="sleep-request-route" || key=="sleep-request-dispatch"){
             check(value.at("api")=="SetSuspendState" && value.at("arguments")==json::array({false,false,false}),"request facts preserve the actual three FALSE arguments");
         }
-        if(key=="sleep-request-dispatch")check(value.at("hibernate")==false && value.at("shutdownPrivilegeRequired")==true,"dispatch records direct sleep with privilege for both modes");
+        if(key=="sleep-request-dispatch")check(value.at("hibernate")==false && value.at("shutdownPrivilegeRequired")==true &&
+            value.at("apiCalled")==false && value.at("phase")=="before-final-veto","dispatch log is preflight only, not a Windows call receipt");
     }
     if(result.accepted)check(facts.back().second.at("outcome")=="accepted-pending-confirmation","API acceptance is pending physical sleep confirmation");
     json modes=json::array();for(auto mode:calls)modes.push_back(ymcc::sleeprequest::name(mode));
@@ -310,7 +326,9 @@ int main(int argc,char**argv){try{
     runTimeoutIntentCases();runLate506Cases();
     check(std::string(ymcc::sleeprequest::api(Mode::ModernStandby))=="SetSuspendState","generic modern API is direct suspend");
     {unsigned invoked=0;const auto result=ymcc::sleeprequest::request(ymcc::sleeprequest::Capabilities{true,false,false,true,0},[&](Mode){++invoked;return ymcc::sleeprequest::Reply{ymcc::sleeprequest::Outcome::Accepted,0};});
-     ++scenarios;selectedCases.push_back("generic default excludes Hibernate");check(invoked==0 && result.target==Mode::None,"generic default excludes Hibernate even when hardware supports it");}
+     const char* name="generic default excludes Hibernate";
+     ++scenarios;selectedCases.push_back(name);check(invoked==0 && result.target==Mode::None,"generic default excludes Hibernate even when hardware supports it");
+     outcomes.push_back({{"name",name},{"calls",json::array()},{"target",ymcc::sleeprequest::name(result.target)}});}
     for(unsigned mask=0;mask<16;++mask){
         const bool ms=(mask&1)!=0,ordinary=(mask&2)!=0,hib=(mask&4)!=0,isKnown=(mask&8)!=0;
         reset(ms,ordinary,hib);testCapsKnown=isKnown;
@@ -347,7 +365,29 @@ int main(int argc,char**argv){try{
     }
     reset();g_sgLastPowerButtonWakeEventFileTime=sgNowFileTime();run("confirmed wake cancels before first call",{},false,Mode::ModernStandby,ERROR_CANCELLED);
     reset();modern={false,ERROR_NOT_SUPPORTED};wakeAfterModern=true;run("confirmed wake cancels between modes",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED);
+    reset();selectRetryKind(SgRetryKind::UnexpectedWake);fixtureButtonMode=SgSleepMode::S4;
+    run("unexpected wake with hibernate button action vetoes",{},false,Mode::ModernStandby,ERROR_CANCELLED);
+    reset();selectRetryKind(SgRetryKind::UnexpectedWake);modern={false,ERROR_NOT_SUPPORTED};fixtureButtonModeAfterModern=SgSleepMode::Unknown;
+    run("unexpected wake rechecks unknown button action between routes",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED);
     reset();modern={false,ERROR_NOT_SUPPORTED};generationAfterModern=true;run("new power generation cancels between modes",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED);
+    for(const auto boundary:{0,1,2,3,4}){
+        reset();
+        testNotificationSequence=12;
+        ymcc::sleeppower::SharedPowerV1 preparation;
+        check(ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,preparation),"preparation read is coherent and known");
+        const bool same=boundary==0;
+        const auto originalGeneration=testGeneration-(boundary==1);
+        const auto originalNotification=testNotificationSequence-(boundary==2);
+        if(boundary==3)++testGeneration;
+        if(boundary==4)++testNotificationSequence;
+        run(same ? "original retry scope sends" : boundary==1 ? "new generation during retry preparation vetoes" :
+            boundary==2 ? "new notification during retry preparation vetoes" : boundary==3 ? "generation changed after matching retry preparation" :
+            "notification changed after matching retry preparation",same ? std::vector<Mode>{Mode::ModernStandby}:std::vector<Mode>{},
+            same,Mode::ModernStandby,same ? ERROR_SUCCESS:ERROR_CANCELLED,Mode::ModernStandby,Mode::Sleep,false,
+            &preparation,originalGeneration,originalNotification);
+        if(!same)check(privilegeCalls==0,"superseded retry is rejected before acquiring privilege");
+    }
+    testNotificationSequence=0;
     reset(false,false,true);capability.HiberFilePresent=FALSE;run("missing hiberfile never enables it",{},false,Mode::None,ERROR_NOT_SUPPORTED);
     reset();modern=sleepReply={false,ERROR_NOT_SUPPORTED};run("all permitted calls explicitly unsupported",{Mode::ModernStandby,Mode::Sleep},false,Mode::None,ERROR_NOT_SUPPORTED);
     reset();modern=sleepReply={false,ERROR_NOT_SUPPORTED};run("staged unsupported cannot fall through to S4",{Mode::ModernStandby,Mode::Sleep},false,Mode::None,ERROR_NOT_SUPPORTED,Mode::ModernStandby,Mode::Sleep,true);
@@ -380,6 +420,10 @@ int main(int argc,char**argv){try{
         run("timeout option off during privilege cancels / "+std::string(ymcc::sleeprequest::name(mode)),{},false,mode,ERROR_CANCELLED);
         reset(mode==Mode::ModernStandby);selectRetryKind(SgRetryKind::SleepTimeout);loseTimeoutPermissionDuringPrivilege=true;
         run("timeout policy withdrawal during privilege cancels / "+std::string(ymcc::sleeprequest::name(mode)),{},false,mode,ERROR_CANCELLED);
+        reset(mode==Mode::ModernStandby);selectRetryKind(SgRetryKind::SleepTimeout);notifyDuringFinalTimeoutPermission=true;
+        run("notification during final timeout policy read cancels / "+std::string(ymcc::sleeprequest::name(mode)),{},false,mode,ERROR_CANCELLED);
+        check(timeoutPermissionQueries==3,"selected final timeout policy read executed");
+        notifyDuringFinalTimeoutPermission=false;testNotificationSequence=0;
         reset(mode==Mode::ModernStandby);disableTimeoutDuringPrivilege=true;
         run("timeout option off preserves entry repair / "+std::string(ymcc::sleeprequest::name(mode)),{mode},true,mode);
         reset(mode==Mode::ModernStandby);selectRetryKind(SgRetryKind::UnexpectedWake);disableUnexpectedDuringPrivilege=true;

@@ -83,6 +83,28 @@ static void testUnsignedLimits(){
  require(json::parse(row.dump()).at("privateCommitBytes").get<std::uint64_t>()==c.privateCommitBytes,"wide memory field changed");
  w.reset();absentRate(ymcc::nativeCost::toJson(w.observe(c)));
 }
+static json testIdleCounterMetadata(){
+ ymcc::nativeCost::Observation o; o.current.processId=42; o.current.creation100ns=19; o.current.cpuKnown=o.current.memoryKnown=true;
+ o.current.tick=2000;o.beginTick=1000;o.intervalMs=1000;o.rateKnown=true;o.status="observed";
+ const auto original=ymcc::nativeCost::toJson(o,false);
+ auto decky=original;decky.erase("memorySource");decky.erase("memoryAvailable");decky["identityVerified"]=true;
+ auto failure=decky;failure["cpuRateAvailable"]=false;failure["cpuStatus"]="counter-regressed";
+ auto otherSource=decky;otherSource["cpuCounterSource"]="future";
+ auto unverified=decky;unverified["identityVerified"]=false;
+ auto row=json{{"event","input-idle-window"},{"scopeSchema",1},{"processCostScopeSchema",1},
+    {"nativeProcessCost",original},{"steamDeckyProcessCost",{{"schemaVersion",1},{"processes",json::array({decky,failure,otherSource,unverified})}}}};
+ const auto before=row;
+ ymcc::nativeCost::compactIdleWindowCounterMetadata(row);
+ const auto compact=row;
+ for(auto* value:{&row.at("nativeProcessCost"),&row.at("steamDeckyProcessCost").at("processes").at(0)}){
+  require(value->erase("counterMetadataV1")==1&&!value->contains("cpuCounterSource")&&!value->contains("cpuCounterUnit"),"observed metadata token");
+  (*value)["cpuCounterSource"]="GetProcessTimes";(*value)["cpuCounterUnit"]="100ns";
+ }
+ require(!row.at("nativeProcessCost").contains("memorySource"),"native memory metadata retained");
+ row["nativeProcessCost"]["memorySource"]="GetProcessMemoryInfo";
+ require(row==before,"idle metadata transform changed evidence");
+ return compact;
+}
 static json testOwnProcessRead(){
  ::SetLastError(4321);require(real::inputNativeProcessCostSnapshot(false).is_null(),"real closed gate");
  auto before=real::inputNativeProcessCostSnapshot(true);require(::GetLastError()==4321,"real read last error");
@@ -106,4 +128,4 @@ if(std::string(argv[1])=="--decky-sampler-target-identity")return deckyCostTarge
 if(std::string(argv[1])=="--decky-sampler-target-alias")return deckyCostTargetOrderCases(false,true);
 return deckyCostOwnSessionCases();
 #endif
-try{testAdapter();testUnsignedLimits();auto real=testOwnProcessRead();std::cout<<json{{"pass",true},{"checks",checks},{"realOwnProcessRead",real},{"inputHostNativeMainOrHardwareExecuted",false}}.dump();return 0;}catch(const std::exception& e){std::cerr<<e.what();return 1;}}
+try{testAdapter();testUnsignedLimits();auto compact=testIdleCounterMetadata();auto real=testOwnProcessRead();std::cout<<json{{"pass",true},{"checks",checks},{"realOwnProcessRead",real},{"compactIdleCounterMetadata",compact},{"inputHostNativeMainOrHardwareExecuted",false}}.dump();return 0;}catch(const std::exception& e){std::cerr<<e.what();return 1;}}

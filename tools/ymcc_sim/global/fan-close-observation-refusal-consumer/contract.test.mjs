@@ -62,4 +62,5 @@ test('source review authorizes only exact and complete frozen inputs',async()=>{
  for(const changed of [[pins[0]], [pins[0],pins[0]], [pins[0],{...pins[1],path:'other.mjs'}]])
   assert.throws(()=>verifyReviewedSnapshot(changed,paths,pins),/FAN_CLOSE_REVIEWED_SOURCE_MEMBERSHIP/);
  assert.throws(()=>verifyReviewedSnapshot(pins,paths,[pins[0],{...pins[1],sha256:'a'.repeat(64)}]),/FAN_CLOSE_REVIEWED_SOURCE_CHANGED:guard.mjs/);
+ assert.throws(()=>verifyReviewedSnapshot(pins,paths,[]),error=>error.message==='FAN_CLOSE_REVIEWED_SOURCE_CHANGED:'+paths.join(','));
 });

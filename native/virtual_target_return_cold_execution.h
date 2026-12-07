@@ -67,9 +67,25 @@ inline bool selectedWin5PsPhysicalReturn(std::string_view persona,bool exactWin5
 }
 // The request selects what follows cold return. The old, independently
 // validated PS obligation selects the reclaimer; never use the new persona for that.
-inline bool win5PsTargetReclaimRequest(std::string_view persona,bool exactWin5) noexcept {
-    return exactWin5 && (persona=="disabled" || persona=="dualsense-edge" ||
-        persona=="steamdeck" || persona=="elite");
+inline bool psColdTargetReclaimRequest(std::string_view persona,bool supportedModel,bool exactWin5) noexcept {
+    return supportedModel && (persona=="disabled" || persona=="dualsense-edge" ||
+        (exactWin5 && (persona=="steamdeck" || persona=="elite")));
+}
+// Only the target is settled by the Elite uninstall worker. Physical-only
+// duties from the same run remain for the existing return path.
+inline bool eliteReclaimGroups(const std::vector<Obligation>& groups,const Obligation& target){
+    if(!eliteWitness::targetGroup(target))return false;
+    const auto& a=target.origin;
+    unsigned matches=0;
+    for(const auto& group:groups){
+        const auto& b=group.origin;
+        if(detail::sameOrigin(a,b)){++matches;continue;}
+        if(group.targetMayExist||group.acceptedPsPin||group.paths.empty()||b.physicalRoot.empty()||
+           b.persona!=a.persona||b.cliWriterProtocol!=1||b.transactionId==a.transactionId||
+           !detail::sameProcess(a.parent,b.parent)||!detail::sameProcess(a.host,b.host)||
+           a.hostInstanceId!=b.hostInstanceId||a.runId!=b.runId||a.targetId!=b.targetId||a.epoch!=b.epoch)return false;
+    }
+    return matches==1;
 }
 inline bool rootReturnRecorded(const Obligation& physical){
     const auto root=detail::fold(physical.origin.physicalRoot);
@@ -108,7 +124,7 @@ template<class Environment> inline Result run(Environment& env) noexcept {
         const auto machine=record->machineBinding;
         const auto maySettleTarget=[&](const Obligation& group){
             if constexpr(requires{env.targetOriginMaySettle(group);})
-                return !group.acceptedPsPin || env.targetOriginMaySettle(group);
+                return (!group.acceptedPsPin&&!eliteWitness::targetGroup(group)) || env.targetOriginMaySettle(group);
             else return true;
         };
         const auto guard=[&](const Origin& origin){
@@ -124,17 +140,41 @@ template<class Environment> inline Result run(Environment& env) noexcept {
             return Reason::Complete;
         };
         std::vector<std::string> knownIds;
+        eliteWitness::ReturnCheck elite;
+        const Obligation* eliteTarget=nullptr;
         for(const auto& group:obligations){
             const auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+            const auto add=[&](const std::string& id){if(!containsPath(knownIds,id))knownIds.push_back(id);};
             if(group.acceptedPsPin){
-                const auto add=[&](const std::string& id){if(!containsPath(knownIds,id))knownIds.push_back(id);};
                 add(group.acceptedPsPin->sdkRootInstanceId);
                 for(const auto& id:group.acceptedPsPin->hidInstanceIds)add(id);
+            }
+            if constexpr(requires{env.eliteReturnInfo(group);})if(eliteWitness::targetGroup(group)){
+                auto info=env.eliteReturnInfo(group);
+                if(!env.current())return defer(Reason::ContextRetired);
+                using Route=eliteWitness::ReturnRoute;
+                if(info.route==Route::Blocked||(info.route==Route::VerifyAccepted&&!eliteReclaimGroups(obligations,group)))
+                    return defer(Reason::TargetReclaimBootPending);
+                for(const auto& id:info.ids)add(id);
+                if(eliteReclaimGroups(obligations,group)){elite=std::move(info);eliteTarget=&group;}
             }
         }
         // A historical pin is only a negative witness. The census also checks
         // every supported virtual family even if this list is empty.
         const bool initiallyAbsent=env.targetAbsent(knownIds);
+        if constexpr(requires(const Obligation& group){env.dispatchWin5EliteReclaim(group,elite,initiallyAbsent);}){
+            using Route=eliteWitness::ReturnRoute;
+            const bool verify=elite.route==Route::VerifyAccepted;
+            if(eliteTarget&&(verify||(elite.route==Route::MayRemove&&!initiallyAbsent))){
+                const auto& group=*eliteTarget;
+                const auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                switch(env.dispatchWin5EliteReclaim(group,elite,initiallyAbsent)){
+                case ReclaimDispatch::Pending:return defer(Reason::ContextRetired);
+                case ReclaimDispatch::Unconfirmed:return defer(Reason::TargetReclaimUnconfirmed);
+                default:return defer(verify?Reason::TargetReclaimBootPending:Reason::TargetAbsenceUnproven);
+                }
+            }
+        }
         const auto returnPairedPhysical=[&]() -> std::optional<Result> {
             if constexpr(requires(const Origin& o,const std::string& id){
                 env.selectedWin5PsReturn();env.blockedPsPhysicalReturnAllowed(id,knownIds,true);

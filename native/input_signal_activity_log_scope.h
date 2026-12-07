@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <new>
 #include "json.hpp"
 
 namespace ymcc::inputKeyStateEvidence {
@@ -15,6 +16,68 @@ inline constexpr char SchemaField[] = "activityScopeSchema";
 inline constexpr unsigned Schema = 1;
 inline constexpr unsigned ActivityRowSchema = 1;
 inline constexpr unsigned KeyStateSchema = 1;
+inline constexpr char KeyStateLedgerMarker[] = "upstreamLedgerCopiesV1";
+inline constexpr char ActivityProofMarker[] = "activityProofLimitsV1";
+struct ProofFlag {const char* field; bool value;};
+inline constexpr ProofFlag activityProofFlags[] = {
+    {"completeInputCoverage",false}, {"emptyIsAbsenceProof",false}, {"osHeldStateProven",false},
+    {"downstreamDeliveryProven",false}, {"keySequenceOrTextRetained",false}, {"mouseCoordinatesRetained",false},
+    {"batchCountersAtomicWithLedger",false}, {"batchCounterWindowMaySpanConfigChange",true},
+    {"batchCountersModulo64Bit",true}, {"batchCountersIndividuallyDrained",true}, {"batchFieldsMayStraddleWindows",true}
+};
+struct LedgerCopy {const char* nested; const char* outer; bool flag=false; bool total=false;};
+inline constexpr LedgerCopy keyStateLedgerCopies[] = {
+    {"upstreamTotalRows","totalRows",false,true}, {"upstreamOmittedRows","omittedRows"},
+    {"upstreamOmittedActiveRows","omittedActiveRows"}, {"upstreamOmittedHeldRows","omittedHeldRows"},
+    {"upstreamHeldStateMayHaveGaps","heldStateMayHaveGaps",true}, {"upstreamCountersSaturated","countersSaturated",true},
+    {"upstreamContentionCounterWrapped","contentionCounterWrapped",true}, {"upstreamDroppedContention","droppedContention"},
+    {"upstreamDroppedOverflow","droppedOverflow"}, {"upstreamRejectedInvalid","rejectedInvalid"},
+    {"upstreamDiscardedOnReset","discardedOnReset"}, {"upstreamDiscardedHeldOnReset","discardedHeldOnReset"},
+    {"upstreamDiscardedStaleEpoch","discardedStaleEpoch"}
+};
+
+inline nlohmann::json keyStateLedgerCopyMap() {
+    auto out=nlohmann::json::object();
+    for(const auto& copy:keyStateLedgerCopies)out[copy.nested]=copy.outer;
+    return out;
+}
+
+inline nlohmann::json activityProofDefaults() {
+    auto out=nlohmann::json::object();
+    for(const auto& flag:activityProofFlags)out[flag.field]=flag.value;
+    return out;
+}
+
+inline void compactSteadyKeyStateLedger(nlohmann::json& row) {
+    const auto changed=row.find("configChanged");
+    const auto nested=row.find("keyStateEvidence");
+    if(changed==row.end()||*changed!=false||nested==row.end()||!nested->is_object())return;
+    auto& keyState=*nested;
+    const auto selection=keyState.find("selectionPerformed"), queue=keyState.find("callingThreadQueueReadOk");
+    if(selection==keyState.end()||*selection!=true||queue==keyState.end()||(*queue!=true&&!queue->is_null()))return;
+    for(const auto& copy:keyStateLedgerCopies){
+        const auto outer=row.find(copy.outer), inner=keyState.find(copy.nested);
+        if(outer==row.end()||inner==keyState.end()||*outer!=*inner)return;
+        if(copy.flag?(!outer->is_boolean()||!inner->is_boolean()||*outer!=false):
+            (!outer->is_number_unsigned()||!inner->is_number_unsigned()||(!copy.total&&*outer!=0)))return;
+    }
+    keyState[KeyStateLedgerMarker]=1;
+    for(const auto& copy:keyStateLedgerCopies)keyState.erase(copy.nested);
+
+    if(row.contains(ActivityProofMarker))return;
+    const auto versionOne=[](const nlohmann::json& object,const char* field) {
+        const auto it=object.find(field);
+        return it!=object.end()&&it->is_number_integer()&&*it==1;
+    };
+    if(!versionOne(row,"schemaVersion")||!versionOne(row,SchemaField)||!versionOne(keyState,"schemaVersion"))return;
+    for(const auto& flag:activityProofFlags){
+        const auto it=row.find(flag.field);
+        if(it==row.end()||!it->is_boolean()||*it!=flag.value)return;
+    }
+    try {row.emplace(ActivityProofMarker,1);}
+    catch(const std::bad_alloc&){return;}
+    for(const auto& flag:activityProofFlags)row.erase(flag.field);
+}
 
 inline nlohmann::json activityFields() {
     return {

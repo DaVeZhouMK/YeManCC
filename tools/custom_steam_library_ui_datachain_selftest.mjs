@@ -418,21 +418,47 @@ for(const completed of [false,true]){
 for(const command of ['commit','deleteFromSteam','refreshSteamArtwork']){
   const name=`steam-write-error-refreshes-durable-state-${command}`;
   try{
-    const calls=[],writes=[],errors=[],fixture=vm.createContext({
+    const calls=[],writes=[],errors=[],timers=[],replies=[];
+    let focused=false;
+    const fixture=vm.createContext({
       snapshot:{dataRoot:'D:/Fixture'},busyOwner:null,silentRefreshEpoch:0,silentRefreshClosed:false,
+      silentSteamReconcileRevision:0,silentRenderPending:false,silentRefreshDeferredRender:false,
+      silentRefreshAdvisory:false,silentRefreshPreserveWaiting:false,silentRefreshSteamPlan:false,
+      silentRefreshPending:false,refreshAfterScrapeTimer:0,silentRefreshInFlight:null,silentRefreshRetryAt:0,
+      performance:{now:()=>0},window:{setTimeout(fn){timers.push(fn);return 1;}},
       cancelInFlight:false,libraryNotice:{},notice:{},
       clearNotice(){},setBusy(visible,title,detail,owner){fixture.busyOwner=visible?owner:null;},
-      async invoke(request){calls.push(request);if(request===command)throw Error('fixture write failure');return {dataRoot:'D:/Fixture',committedAccounts:1};},
-      libraryRenderAllowed(){return false;},applyLibrarySnapshot(state,options){writes.push([state.committedAccounts,options.deferRender]);},
+      async invoke(request){calls.push(request);if(request===command)throw Error('fixture write failure');if(request==='plan')return new Promise(resolve=>replies.push(resolve));return {dataRoot:'D:/Fixture',committedAccounts:1};},
+      libraryRenderAllowed(){return focused;},applyLibrarySnapshot(state,options){writes.push([state.committedAccounts,options.deferRender]);fixture.snapshot=state;},
+      syncOpenEditorMedia(){},renderSilentSnapshot(){},
       $(id){assert.equal(id,'#library-view');return {classList:{contains(){return false;}}};},
-      showSteamAddNotice(text,isError){errors.push([text,isError]);},showError(error){errors.push([error.message,true]);}
+      showSteamAddNotice(text,isError){errors.push([text,isError]);},showError(error){errors.push([error.message,true]);},
+      showSteamArtworkNotice(text,isError){errors.push([text,isError]);},showSteamRemovalNotice(text,isError){errors.push([text,isError]);},
+      reportUiError(kind,error){assert.fail(kind+': '+error.message);}
     });
     vm.runInContext(normalizedPathSource,fixture);
-    for(const [start,end] of [['async function runBusy(', '\nasync function startNonBlockingRefresh('],['function captureSteamActionContext(', '\nfunction admitWorkspaceActionReply(']]){
+    for(const [start,end] of [['async function runBusy(', '\nasync function startNonBlockingRefresh('],['function captureSteamActionContext(', '\nfunction admitWorkspaceActionReply('],['function scheduleSilentRefresh(', '\nfunction resumeSilentRefresh(']]){
       const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert(a>=0&&b>a);vm.runInContext(source.slice(a,b),fixture);
     }
     assert.equal(await fixture.runBusy(command,'Fixture',''),false);
-    assert.deepEqual(calls,[command,'state']);assert.deepEqual(writes,[[1,true]]);
+    if(command==='commit'){
+      assert.deepEqual(calls,[command,'state']);assert.deepEqual(writes,[[1,true]]);assert.equal(timers.length,0);
+    }else{
+      assert.deepEqual(calls,[command]);assert.equal(fixture.snapshot.steamPlanReadPending,true);
+      assert.equal(fixture.silentRefreshSteamPlan,true);assert.equal(timers.length,0);
+      focused=true;fixture.scheduleSilentRefresh();assert.equal(timers.length,1);
+      timers.shift()();assert.deepEqual(calls,[command,'plan']);assert.equal(replies.length,1);
+      const stale=fixture.silentRefreshInFlight;
+      fixture.silentSteamReconcileRevision++;
+      fixture.scheduleSilentRefresh({advisory:true,steamPlan:true});
+      replies.shift()({dataRoot:'D:/Fixture',committedAccounts:99});await stale;
+      assert.deepEqual(writes,[[undefined,true]]);assert.equal(timers.length,1);
+      timers.shift()();assert.equal(replies.length,1);
+      const fresh=fixture.silentRefreshInFlight;
+      replies.shift()({dataRoot:'D:/Fixture',committedAccounts:1});await fresh;
+      assert.deepEqual(calls,[command,'plan','plan']);assert.deepEqual(writes,[[undefined,true],[1,true]]);
+      assert.equal(fixture.silentRefreshInFlight,null);assert.equal(timers.length,0);
+    }
     assert.deepEqual(errors,[['fixture write failure',true]]);assert.equal(fixture.busyOwner,null);
     reports.push({name,passed:true});
   }catch(error){reports.push({name,passed:false,error:error.message});}

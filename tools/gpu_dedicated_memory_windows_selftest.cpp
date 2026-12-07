@@ -598,6 +598,29 @@ int main(int argc,char** argv){try{
     constexpr auto rogDeviceClass="HandheldCompanion.Devices.ROGAllyX";
     const auto readRogNow=[&](){auto j=runtimeRead(root.wstring(),rogDeviceClass);balanced();return j;};
     const auto applyRogNow=[&](const Json& snap){auto j=runtimeApply(root.wstring(),rogDeviceClass,Json{{"fence",snap.at("fence")},{"option","mib:4096"},{"confirmed",true}});balanced();return j;};
+    const auto powerApply=[&](const Json& snap,const std::function<bool()>& current){
+        auto j=runtimeApply(root.wstring(),rogDeviceClass,Json{{"fence",snap.at("fence")},{"option","mib:4096"},{"confirmed",true}},current);balanced();return j;
+    };
+    for(const auto phase:{"expired-at-intake","expired-at-journal-publish","expired-at-firmware-submit","expired-after-submit"}) {
+        prepareRog();const auto snap=readRogNow();const auto opens=state.asusOpens;
+        const std::string stage(phase);
+        const auto result=powerApply(snap,[&]{
+            if(stage=="expired-at-intake")return false;
+            if(stage=="expired-at-journal-publish")return state.tempFileOpens==0;
+            if(stage=="expired-at-firmware-submit")return state.asusOpens<opens+3;
+            return state.asusWrites==0;
+        });
+        const bool submitted=stage=="expired-after-submit";
+        check(result.at("ok")==false&&result.at("available")==false&&result.at("writeDiagnostics").at("valueWriteAttempted")==submitted&&state.asusWrites==(submitted?1u:0u),phase);
+        const bool prepared=stage=="expired-at-firmware-submit";
+        const auto journalPath=root/L"gpu-dedicated-memory.json";
+        check(std::filesystem::exists(journalPath)==(prepared||submitted),"power retirement journal boundary");
+        if(prepared||submitted) {
+            std::ifstream saved(journalPath);Json j;saved>>j;
+            check(j.at("stage")== (submitted?"saved":"prepared"),"submitted firmware result must settle without replay");
+        }
+        responses[std::string("power-")+phase]=result;
+    }
     for(const auto* model:{"HandheldCompanion.Devices.ROGAlly","HandheldCompanion.Devices.ROGAllyX","HandheldCompanion.Devices.XboxROGAlly","HandheldCompanion.Devices.XboxROGAllyX"}) {
         prepareRog();const auto supported=runtimeRead(root.wstring(),model);balanced();
         check(supported.at("available")&&supported.at("settingRoute")=="known-model"&&supported.at("dedicatedBytes")==2048*mib&&supported["readDiagnostics"]["settingRoute"]["allowed"]==true,"each known ROG model needs complete firmware and capacity reads before opening the UI");responses[std::string("known-model-")+model]=supported;

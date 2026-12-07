@@ -62,7 +62,9 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         g_msiNativeForegroundRetry={};retryTick=1000;
         g_msiNativeForegroundVirtualYieldPending=false;
         g_msiNativeForegroundSourceRetryNeeded=false;g_msiNativeForegroundSourceRetryGeneration=0;
-        g_msiNativeForegroundWatchGameSources=false;
+        g_msiNativeForegroundSourceSettleDue=0;
+        g_nativeForegroundReturnRetryDue=0;
+        msiNativeForegroundSetGameSourceWatchLocked(0);
         thirdGamePresent=currentInventoryComplete=true;thirdGameUsage=5;gameRefreshResult=0;gameRefreshes.clear();
         gameRefreshTerminalDiagnostic=nullptr;gameRefreshTerminalDiagnosticWrites=0;
         g_msiNativeForegroundTestIo.arrivalSource={};
@@ -1277,6 +1279,99 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             g_machineIdentity.deviceClass=originalDeviceClass;
         }
         for(bool rog:{false,true}){
+            for(const std::string scenario:{"settles","still-missing","ambiguous","focus-lost","suspend-serial","suspend-after-queue","expired-after-queue","virtual-priority"}){
+                configureFamily(rog);
+                sourceCount=scenario=="ambiguous"?2:0;
+                hidden={L"HID\\FOREIGN-NATIVE-OFF"};
+                const auto inherited=hidden;
+                enter();
+                const auto queuedAtEntry=jobs.size();
+                retryTick+=100;
+                msiNativeForegroundMaintenance();
+                msiNativeForegroundHandleWork();
+                const auto label=std::string(rog?"ROG":"GPD")+" ordinary isolation source settling: "+scenario;
+                check((label+" waits without changing visibility").c_str(),
+                    discoveries==1 && jobs.size()==queuedAtEntry && writes.empty() && hidden==inherited && cycles.empty());
+                if(scenario!="still-missing" && scenario!="ambiguous")sourceCount=1;
+                if(scenario=="focus-lost")ui=false;
+                if(scenario=="suspend-serial")++g_sharedPowerSuspendSerial;
+                if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+                for(unsigned pass=0;pass<3;++pass){
+                    retryTick+=500;
+                    msiNativeForegroundMaintenance();
+                    if(pass==0 && scenario=="suspend-after-queue"){
+                        check((label+" queued before power changed").c_str(),jobs.size()==queuedAtEntry+1);
+                        ++g_sharedPowerSuspendSerial;
+                    }
+                    if(pass==0 && scenario=="expired-after-queue"){
+                        check((label+" queued before expiration").c_str(),jobs.size()==queuedAtEntry+1);
+                        retryTick+=1500;
+                    }
+                    msiNativeForegroundHandleWork();
+                }
+                const bool settled=scenario=="settles";
+                check((label+" uses at most one current retry").c_str(),
+                    discoveries==((settled || scenario=="still-missing")?2:1) &&
+                    g_msiNativeForegroundLease.active==settled &&
+                    (settled?hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb):
+                        writes.empty() && hidden==inherited && cycles.empty()));
+                if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+                if(settled){
+                    leave();
+                    check((label+" returns only owned paths").c_str(),!g_msiNativeForegroundLease.active && hidden==inherited);
+                }
+            }
+        }
+        for(const bool rog:{false,true}){
+            for(const std::string scenario:{"empty","incomplete","still-incomplete","invalid-proof","other-root","location-lost",
+                    "hid-incomplete","ui-closed","isolation-off","suspend","virtual-priority","expired"}){
+                const auto label=std::string(rog?"ROG":"GPD")+" ordinary XUSB proof settling: "+scenario;
+                const auto record=[&](const char* name,bool ok){check((label+" "+name).c_str(),ok);};
+                configureFamily(rog);
+                const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+                hidden=inherited;
+                const auto initialXusb=xusbInventory;
+                if(scenario=="empty")xusbInventory.interfaces.clear();
+                else {
+                    xusbInventory.complete=false;
+                    xusbInventory.reason=scenario=="invalid-proof"?"xusb-same-root-instance-not-admitted":"xusb-parent-chain-unverified";
+                }
+                enter();
+                const auto edge=g_msiNativeForegroundEdge.load();
+                record("never writes before complete same-root proof",xusbInventories==1 && reads==0 && writes.empty() && cycles.empty());
+                retryTick+=100;
+                msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                record("does not scan immediately",discoveries==1 && xusbInventories==1 && hidden==inherited);
+                if(scenario!="still-incomplete")xusbInventory=initialXusb;
+                if(scenario=="other-root")familyRoot+="-REPLACEMENT";
+                if(scenario=="location-lost")rootPresent=false;
+                if(scenario=="hid-incomplete")currentInventoryComplete=false;
+                if(scenario=="ui-closed")ui=false;
+                if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=false;
+                if(scenario=="suspend")++g_sharedPowerSuspendSerial;
+                if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+                retryTick+=500;
+                msiNativeForegroundMaintenance();
+                if(scenario=="expired")retryTick+=1500;
+                msiNativeForegroundHandleWork();
+                for(unsigned pass=0;pass<3;++pass){retryTick+=500;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();}
+                const bool settled=scenario=="empty" || scenario=="incomplete";
+                const bool probe=settled || scenario=="still-incomplete" || scenario=="other-root" ||
+                    scenario=="location-lost" || scenario=="hid-incomplete";
+                record("uses at most one recheck without changing foreground ownership",discoveries==(probe?2:1) &&
+                    g_msiNativeForegroundLease.active==settled && g_msiNativeForegroundEdge==edge);
+                record("writes only for the current proven original device",settled?
+                    hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb):
+                    hidden==inherited && writes.empty() && cycles.empty() && xusbRefreshes.empty() && gameRefreshes.empty());
+                if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+                if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=true;
+                if(settled){
+                    leave();
+                    record("returns only owned paths",!g_msiNativeForegroundLease.active && hidden==inherited);
+                }
+            }
+        }
+        for(bool rog:{false,true}){
             configureFamily(rog);
             const auto originalDeviceClass=g_machineIdentity.deviceClass;
             const auto previousMask=g_externalPrioritySourceMask.exchange(2);
@@ -1575,6 +1670,841 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             afterPowerRequest.accepted && !msiNativeForegroundGpdVirtualIntentCurrentLocked() &&
             msiNativeForegroundBeforeVirtualWork("persona-transition") && !g_msiNativeForegroundLease.active && hidden.empty() &&
             !g_controllerIsolationHidPermit.load() && gameRefreshes.size()==beforePowerGameRefreshes && xusbRefreshes.size()==beforePowerXusbRefreshes);
+        for(const bool rog:{true,false})for(unsigned returnScene=0;returnScene<4;++returnScene){
+            configureFamily(rog);
+            const std::wstring foreignReturnPath=L"HID\\FOREIGN-RETURN-RETRY";
+            hidden={foreignReturnPath};enter();
+            const auto paths=g_msiNativeForegroundLease.owned;
+            readOk=false;leave();
+            const auto failedReads=reads;
+            const auto failedWrites=writes.size();
+            const auto beforeReturnCycles=cycles;
+            check("native OFF return query failure preserves exactly the original lease without unhide",
+                !paths.empty() && hidden.size()==paths.size()+1 && failedWrites==paths.size() &&
+                g_msiNativeForegroundLease.active && g_msiNativeForegroundLease.restorePending &&
+                !g_msiNativeForegroundLease.configurationReturned);
+            if(returnScene==1){
+                for(const ULONGLONG tick:{2000ULL,4000ULL,8000ULL,16000ULL,17000ULL,29000ULL}){
+                    retryTick=tick;msiNativeForegroundMaintenance();
+                }
+                check("native OFF persistent return read failure attempts at most four retries without writes or cycles",
+                    reads==failedReads+4 && writes.size()==failedWrites && cycles==beforeReturnCycles &&
+                    g_msiNativeForegroundLease.active && !g_msiNativeForegroundLease.configurationReturned);
+                readOk=true;msiNativeForegroundHandleWork();
+            }else if(returnScene==3){
+                g_inputReady=false;g_powerLifecycle=PowerLifecycle::Suspending;++g_sharedPowerSuspendSerial;
+                retryTick=31001;msiNativeForegroundMaintenance();
+                check("native OFF retry performs no reads or writes during an admitted long suspend",
+                    reads==failedReads && writes.size()==failedWrites && cycles==beforeReturnCycles);
+                g_powerLifecycle=PowerLifecycle::Ready;g_inputReady=true;
+                msiNativeForegroundMaintenance();
+                check("native OFF old-period retry does not consume the new Ready period",
+                    reads==failedReads && writes.size()==failedWrites && cycles==beforeReturnCycles);
+                ymcc::sleeppower::SharedPowerV1 ready;
+                const bool readyKnown=captureSharedPowerLifecycle(ready);
+                const bool readyAccepted=readyKnown && msiNativeForegroundSharedPowerReady(ready);
+                const MsiNativeForegroundReadyWork work{ready,g_msiNativeForegroundEdge.load()};
+                if(readyAccepted)msiNativeForegroundHandleWork(&work);
+                check("native OFF matching Ready attempts exact configuration return when first wake read still fails",
+                    readyAccepted && reads==failedReads+1 && writes.size()==failedWrites && g_msiNativeForegroundLease.active);
+                readOk=true;retryTick=32001;msiNativeForegroundMaintenance();
+                check("native OFF transient return failure after Ready clears ownership without replaying a pre-sleep device refresh",
+                    hidden==std::vector<std::wstring>{foreignReturnPath} && !g_msiNativeForegroundLease.active &&
+                    writes.size()==failedWrites+paths.size() && cycles==beforeReturnCycles);
+            }else{
+                readOk=true;
+                retryTick=1999;msiNativeForegroundMaintenance();
+                check("native OFF return retry is not dispatched before its due tick",reads==failedReads && writes.size()==failedWrites);
+                if(returnScene==2){
+                    const auto waiting=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,retryTick);
+                    retryTick=2000;msiNativeForegroundMaintenance();
+                    check("native OFF return retry yields to pending suspend without touching the driver",
+                        waiting && reads==failedReads && writes.size()==failedWrites && cycles==beforeReturnCycles);
+                    g_sleepPowerDispatch.complete(waiting);
+                    const auto cancelled=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,retryTick+1);
+                    g_sleepPowerDispatch.complete(cancelled);
+                }
+                retryTick=2000;msiNativeForegroundMaintenance();
+                check("native OFF transient return read failure clears the original lease without another input or focus event",
+                    hidden==std::vector<std::wstring>{foreignReturnPath} && !g_msiNativeForegroundLease.active &&
+                    writes.size()==failedWrites+paths.size() &&
+                    std::all_of(writes.begin()+failedWrites,writes.end(),[&](const auto& write){
+                        return !write.second && hidHideContainsPath(paths,W2U(write.first));}));
+                const auto recoveredReads=reads;
+                retryTick=30000;msiNativeForegroundMaintenance();
+                check("native OFF successful return leaves no autonomous readback or refresh",reads==recoveredReads);
+            }
+        }
+        for(const bool rog:{true,false})for(const bool retireBeforeRecovery:{false,true}){
+            configureFamily(rog);enter();familyLatePresent=true;
+            if(rog){familySameRootSources=true;sourceCount=2;}
+            auto late=familySource();late.deviceInstanceId=familyLateHid;
+            bool reserveAllowed=false;
+            unsigned reservations=0;
+            g_msiNativeForegroundTestIo.durableHide=[&](const auto&,const auto&,const auto&){++reservations;return reserveAllowed;};
+            const auto originalWrites=writes.size(),originalRefreshes=cycles.size()+gameRefreshes.size()+xusbRefreshes.size();
+            msiNativeForegroundObserveSource(late,801);msiNativeForegroundHandleWork();
+            check("native OFF rejected late reservation does not claim or cover that interface",
+                reservations==1 && g_msiNativeForegroundLease.active && writes.size()==originalWrites &&
+                !hidHideContainsPath(hidden,familyLateHid) &&
+                !hidHideContainsPath(g_msiNativeForegroundLease.diagnosticSelectedPaths,familyLateHid));
+            reserveAllowed=true;
+            msiNativeForegroundObserveSource(late,801);msiNativeForegroundHandleWork();
+            check("native OFF a failed late reservation cannot repeat on the same source generation",
+                reservations==1 && writes.size()==originalWrites);
+            msiNativeForegroundObserveSource(late,802);
+            if(retireBeforeRecovery){
+                leave();
+                check("native OFF retired late reservation never hides or refreshes the candidate on return",
+                    reservations==1 && hidden.empty() && !g_msiNativeForegroundLease.active &&
+                    std::none_of(writes.begin(),writes.end(),[&](const auto& write){return write.first==U2W(familyLateHid);}));
+            }else{
+                msiNativeForegroundHandleWork();
+                check("native OFF new topology retries the failed reservation and admits the exact late interface once",
+                    reservations==2 && hidHideContainsPath(hidden,familyLateHid) && writes.size()==originalWrites+1 &&
+                    hidHideContainsPath(g_msiNativeForegroundLease.diagnosticSelectedPaths,familyLateHid) &&
+                    cycles.size()+gameRefreshes.size()+xusbRefreshes.size()==originalRefreshes+1);
+                msiNativeForegroundObserveSource(late,803);msiNativeForegroundHandleWork();
+                check("native OFF verified late reservation does not repeat writes or refresh on another notification",
+                    reservations==2 && writes.size()==originalWrites+1 &&
+                    cycles.size()+gameRefreshes.size()+xusbRefreshes.size()==originalRefreshes+1);
+                leave();
+            }
+            g_msiNativeForegroundTestIo.durableHide={};
+        }
+        for(const bool rog:{true,false})for(const bool rawObservation:{false,true})for(unsigned arrivalScene=0;arrivalScene<3;++arrivalScene){
+            configureFamily(rog);
+            unsigned arrivals=0;
+            bool initialReservation=true;
+            g_msiNativeForegroundTestIo.arrivalSource=[&](HANDLE,HidHidePhysicalIdentity& value,uint64_t& generation){
+                ++arrivals;value=familySource();value.deviceInstanceId=familyLateHid;generation=811;return true;
+            };
+            g_msiNativeForegroundTestIo.durableHide=[&](const auto&,const auto&,const auto&){
+                if(!std::exchange(initialReservation,false))return true;
+                familyLatePresent=true;
+                if(rog){familySameRootSources=true;sourceCount=2;}
+                std::thread reader([&](){
+                    if(rawObservation){
+                        ++arrivals;
+                        auto value=familySource();value.deviceInstanceId=familyLateHid;
+                        msiNativeForegroundObserveSource(value,811,true);
+                        msiNativeForegroundObserveSource(value,811,true);
+                    }else msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(14)));
+                });
+                reader.join();
+                if(arrivalScene==2){ui=false;msiNativeForegroundUiEvent();}
+                return arrivalScene!=1;
+            };
+            enter();
+            check(rawObservation?"native OFF observes a same-root packet during reservation without hiding it inline":
+                "native OFF resolves a same-root arrival during the initial reservation without hiding it inline",
+                arrivals==1 && !hidHideContainsPath(hidden,familyLateHid));
+            msiNativeForegroundHandleWork();
+            if(arrivalScene==0){
+                check(rawObservation?"native OFF admits a contended packet with no device notification or later input":
+                    "native OFF admits a pre-activation arrival without a second notification or packet",
+                    g_msiNativeForegroundLease.active && hidHideContainsPath(hidden,familyLateHid) &&
+                    std::count(writes.begin(),writes.end(),std::pair{U2W(familyLateHid),true})==1);
+                leave();
+                check(rawObservation?"native OFF returns the packet-discovered interface with the rest of the lease":
+                    "native OFF restores the pre-activation arrival with the rest of the lease",
+                    hidden.empty() && !g_msiNativeForegroundLease.active && !g_msiNativeForegroundWatchGameSources &&
+                    std::count(writes.begin(),writes.end(),std::pair{U2W(familyLateHid),false})==1);
+            }else{
+                check(rawObservation?"native OFF discards the contended packet after reservation rejection or focus loss":
+                    "native OFF never consumes a pre-activation arrival after rejection or focus loss",
+                    hidden.empty() && writes.empty() && !g_msiNativeForegroundLease.active &&
+                    !g_msiNativeForegroundWatchGameSources && g_msiNativeForegroundGameArrivals.empty());
+            }
+            g_msiNativeForegroundTestIo.durableHide={};
+        }
+        for(const unsigned product:{0x1abeU,0x1b4cU,0x028eU})for(const std::string scenario:{"replacement","replacement-notice","foreign-notice","retired","ambiguous","other-root","other-root-notice","still-stale","expired","expired-notice","virtual-priority"}){
+            const bool rogXbox=product==0x1b4c;
+            configureFamily(product!=0x028e);
+            if(rogXbox){
+                g_machineIdentity.product="RC73XA";familyProduct=product;
+                familyRoot="USB\\VID_0B05&PID_1B4C\\6&A61A827&0&4";
+                familyHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\8&2BE06C40&0&0000";
+                familyLateHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_03\\RETURNED";
+                familyXusb=familyHid;
+                xusbInventory.interfaces.front().instanceId=familyXusb;
+                xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+            }
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;
+            const bool notifyAgain=scenario.ends_with("-notice") && scenario!="foreign-notice";
+            const bool otherRoot=scenario=="other-root" || scenario=="other-root-notice";
+            const bool expired=scenario=="expired" || scenario=="expired-notice";
+            const auto oldHid=familyHid;
+            const auto oldCandidates=g_msiNativeForegroundTestIo.candidates;
+            const auto oldInventory=g_msiNativeForegroundTestIo.inventory;
+            unsigned arrivals=0;
+            g_msiNativeForegroundTestIo.arrivalSource=[&](HANDLE,HidHidePhysicalIdentity& value,uint64_t& generation){
+                value=familySource();value.deviceInstanceId=familyLateHid;generation=830+(++arrivals);
+                if(scenario=="foreign-notice" || (otherRoot && arrivals>1))value.baseContainerDeviceInstanceId+="-OTHER";
+                return true;
+            };
+            g_msiNativeForegroundTestIo.candidates=[&](){
+                auto current=oldCandidates();
+                if(arrivals && scenario!="still-stale"){
+                    current.front().deviceInstanceId=familyLateHid;
+                    if(rogXbox){
+                        familyXusb=familyLateHid;
+                        xusbInventory.interfaces.front().instanceId=familyXusb;
+                    }
+                }
+                if(arrivals && otherRoot)current.front().baseContainerDeviceInstanceId+="-OTHER";
+                return current;
+            };
+            g_msiNativeForegroundTestIo.inventory=[&](const HidHidePhysicalIdentity& candidate){
+                if(!arrivals || scenario=="still-stale"){
+                    mainPresent=false;familyLatePresent=scenario!="foreign-notice";
+                    std::thread reader([&](){msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(15)));});
+                    reader.join();
+                }
+                return oldInventory(candidate);
+            };
+            enter();
+            check("native OFF source replaced during admission cannot hide the stale interface inline",
+                arrivals==1 && discoveries==1 && writes.empty() && hidden==inherited);
+            if(scenario=="ambiguous")sourceCount=2;
+            if(scenario=="retired"){ui=false;msiNativeForegroundUiEvent();}
+            if(expired)retryTick+=2000;
+            if(notifyAgain){
+                const auto admissionEdge=g_msiNativeForegroundEdge.load();
+                msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(15)));
+                check("native OFF later notice cannot reopen a bound replacement admission",
+                    arrivals==2 && g_msiNativeForegroundEdge.load()==admissionEdge);
+            }
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            for(unsigned pass=0;pass<3;++pass)msiNativeForegroundHandleWork();
+            if(scenario=="replacement" || scenario=="replacement-notice"){
+                const std::size_t ownedCount=rogXbox?1:2;
+                check("native OFF same-root replacement rechecks once and hides only current interfaces",
+                    discoveries==2 && g_msiNativeForegroundLease.active && !hidHideContainsPath(hidden,oldHid) &&
+                    hidHideContainsPath(hidden,familyLateHid) && hidHideContainsPath(hidden,familyXusb) && writes.size()==ownedCount);
+                leave();
+                check("native OFF replacement returns only its own current interfaces on dismiss",
+                    hidden==inherited && !g_msiNativeForegroundLease.active && writes.size()==2*ownedCount);
+                if(rogXbox)check("native OFF ROG Xbox shared HID/XUSB replacement uses only the root helper",
+                    cycles==std::vector<bool>({false,true}) && gameRefreshes.empty() && xusbRefreshes.empty());
+            }else{
+                if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+                const bool boundedRescan=scenario=="ambiguous" || otherRoot || scenario=="still-stale";
+                check("native OFF replacement recheck never hides an ambiguous stale retired or unrelated interface",
+                    discoveries==(boundedRescan?2U:1U) && !g_msiNativeForegroundLease.active && writes.empty() &&
+                    hidden==inherited && cycles.empty() && gameRefreshes.empty() && xusbRefreshes.empty() &&
+                    (!otherRoot || inventories==1));
+            }
+        }
+        for(const bool rogXbox:{false,true})for(const bool xusbSettling:{false,true})
+        for(const std::string scenario:{"settled","incomplete","dismissed","virtual-priority","moved","other-root","ambiguous","expired","old-power","unverified"}){
+            if(!xusbSettling && scenario=="unverified")continue;
+            configureFamily(true);
+            if(rogXbox){
+                g_machineIdentity.product="RC73XA";familyProduct=0x1b4c;
+                familyRoot="USB\\VID_0B05&PID_1B4C\\8&PHYSICAL&0&4";
+                familyHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\PHYSICAL";
+                familyXusb=familyHid;
+                xusbInventory.interfaces.front().instanceId=familyXusb;
+                xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+            }
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;
+            const auto currentXusb=xusbInventory;
+            if(xusbSettling){
+                xusbInventory.interfaces.clear();
+                if(scenario=="unverified"){
+                    xusbInventory.complete=false;
+                    xusbInventory.reason="xusb-same-root-instance-not-admitted";
+                }
+            }else currentInventoryComplete=false;
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            check(xusbSettling?"native OFF missing or unverified ROG XUSB never changes visibility or launches a helper":
+                    "native OFF incomplete ROG HID inventory never changes visibility or launches a helper",
+                discoveries==1 && inventories==1 && xusbInventories==(xusbSettling?1U:0U) &&
+                reads==0 && writes.empty() && cycles.empty());
+            if(xusbSettling){if(scenario!="incomplete")xusbInventory=currentXusb;}
+            else currentInventoryComplete=scenario!="incomplete";
+            retryTick=1449;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check("native OFF ROG inventory retries do not enumerate again before the settle delay",discoveries==1 && writes.empty());
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            if(scenario=="moved")g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                return candidate==familyRoot?std::vector<std::wstring>{location+L"#USB(9)"}:std::vector<std::wstring>{};};
+            if(scenario=="other-root")familyRoot+="-OTHER";
+            if(scenario=="ambiguous")sourceCount=2;
+            if(scenario=="old-power")++g_sharedPowerSuspendSerial;
+            retryTick=scenario=="expired"?2950:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            if(scenario=="settled"){
+                const std::size_t ownedCount=rogXbox?1:2;
+                check(xusbSettling?"native OFF ROG late XUSB retry isolates the exact original root once without a new focus or source event":
+                        "native OFF ROG complete retry isolates the exact original root once without a new focus or source event",
+                    discoveries==2 && inventories==2 && g_msiNativeForegroundEdge==edge && g_msiNativeForegroundLease.active &&
+                    hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb) && writes.size()==ownedCount &&
+                    cycles==std::vector<bool>{false} && gameRefreshes.empty() && xusbRefreshes.empty());
+                leave();
+                check("native OFF ROG settled retry returns only its own interfaces on dismiss",
+                    hidden==inherited && !g_msiNativeForegroundLease.active && writes.size()==2*ownedCount &&
+                    cycles==std::vector<bool>({false,true}));
+            }else{
+                const bool expectedRescan=scenario=="incomplete" || scenario=="moved" || scenario=="other-root" || scenario=="ambiguous";
+                retryTick=4000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check(xusbSettling?"native OFF ROG XUSB retry is bounded and never hides a missing unverified retired moved or ambiguous source":
+                        "native OFF ROG retry is bounded and never hides an incomplete retired moved or ambiguous source",
+                    discoveries==(expectedRescan?2U:1U) && inventories==(scenario=="incomplete"?2U:1U) &&
+                    !g_msiNativeForegroundLease.active && hidden==inherited && writes.empty() && cycles.empty());
+            }
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+        }
+        for(const bool xusbSettling:{false,true})for(const std::string scenario:{"same-root","foreign-root","after-expiry","after-empty-recheck"}){
+            configureFamily(true);
+            const auto initialRoot=familyRoot;
+            const auto initialXusb=xusbInventory;
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;
+            if(xusbSettling)xusbInventory.interfaces.clear();
+            else currentInventoryComplete=false;
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto label=std::string("native OFF ROG ")+(xusbSettling?"XUSB":"HID")+" arrival during exact recheck: "+scenario;
+            auto arrive=[&]{
+                g_msiNativeForegroundTestIo.arrivalSource=[&](HANDLE,HidHidePhysicalIdentity& result,std::uint64_t& generation){
+                    result=familySource();generation=19;return true;
+                };
+                msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(15)));
+                msiNativeForegroundHandleWork();
+            };
+            if(scenario=="after-expiry"){
+                retryTick=4000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            }
+            if(scenario=="after-empty-recheck"){
+                sourceCount=0;retryTick=1450;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();sourceCount=1;
+            }
+            currentInventoryComplete=true;
+            xusbInventory=initialXusb;
+            if(scenario!="same-root"){
+                familyRoot+="-OTHER";familyHid+="-OTHER";familyXusb+="-OTHER";
+                xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+                xusbInventory.interfaces.front().instanceId=familyXusb;
+            }
+            arrive();
+            const unsigned priorDiscoveries=scenario=="after-empty-recheck"?2U:1U;
+            check((label+" cannot rotate the summon edge or issue early writes").c_str(),
+                g_msiNativeForegroundEdge==edge && discoveries==priorDiscoveries && hidden==inherited && writes.empty() && cycles.empty());
+            if(scenario=="same-root" || scenario=="foreign-root"){
+                retryTick=1450;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            }
+            if(scenario=="same-root"){
+                check((label+" the original root still settles through the timed path").c_str(),
+                    g_msiNativeForegroundLease.active && discoveries==2 && g_msiNativeForegroundEdge==edge &&
+                    g_msiNativeForegroundLease.root==initialRoot && cycles==std::vector<bool>{false});
+                leave();
+                check((label+" hide returns only owned entries").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active);
+            }else{
+                check((label+" cannot hide a different physical root").c_str(),
+                    !g_msiNativeForegroundLease.active && hidden==inherited && writes.empty() && cycles.empty());
+            }
+        }
+        for(const std::string scenario:{"settled","still-unavailable","dismissed","isolation-off","virtual-priority","moved","expired"}){
+            configureFamily(true);
+            g_machineIdentity.product="RC73XA";familyProduct=0x1b4c;
+            familyRoot="USB\\VID_0B05&PID_1B4C\\8&PHYSICAL&0&4";
+            familyHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\PHYSICAL";
+            familyXusb=familyHid;
+            xusbInventory.interfaces.front().instanceId=familyXusb;
+            xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;
+            readOk=false;
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto label="native OFF ROG visibility snapshot recovery: "+scenario;
+            check((label+" initial failure neither writes nor cycles").c_str(),reads==1 && discoveries==1 &&
+                !g_msiNativeForegroundLease.active && hidden==inherited && writes.empty() && cycles.empty());
+            readOk=scenario!="still-unavailable";
+            retryTick=1449;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check((label+" cannot retry early").c_str(),reads==1 && discoveries==1 && writes.empty());
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=false;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            if(scenario=="moved")g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                return candidate==familyRoot?std::vector<std::wstring>{location+L"#OTHER-PORT"}:std::vector<std::wstring>{};
+            };
+            retryTick=scenario=="expired"?4000:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            if(scenario=="settled"){
+                check((label+" unchanged current interface isolates after one read retry").c_str(),
+                    discoveries==2 && g_msiNativeForegroundEdge==edge && g_msiNativeForegroundLease.active &&
+                    hidHideContainsPath(hidden,familyHid) && writes.size()==1 && cycles==std::vector<bool>{false});
+                leave();
+                check((label+" closes with only the owned entry returned").c_str(),
+                    hidden==inherited && !g_msiNativeForegroundLease.active && writes.size()==2 && cycles==std::vector<bool>({false,true}));
+            }else{
+                readOk=true;
+                retryTick=5000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                const auto expectedDiscoveries=scenario=="still-unavailable" || scenario=="moved"?2U:1U;
+                check((label+" remains bounded and leaves the normal controller untouched").c_str(),
+                    discoveries==expectedDiscoveries && hidden==inherited && writes.empty() && cycles.empty() && !g_msiNativeForegroundLease.active);
+            }
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=true;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+        }
+        for(const std::string scenario:{"rog-late-hid-readback","rog-late-xusb-readback","rog-late-visibility-readback",
+            "rog-location-changed-during-readback","win5-repaired-in-time","win5-inverse-read-expired","win5-repair-readback-expired"}){
+            const bool rog=scenario.starts_with("rog-");
+            configureFamily(rog);
+            const auto deviceClass=g_machineIdentity.deviceClass;
+            if(!rog)g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;cloak=false;exempt=rog;
+            const auto readyXusb=xusbInventory;
+            if(scenario=="rog-late-xusb-readback")xusbInventory.interfaces.clear();
+            else if(scenario=="rog-late-visibility-readback")readOk=false;
+            else currentInventoryComplete=false;
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto untouched=[&]{return hidden==inherited && writes.empty() && !cloakWrites && cycles.empty() &&
+                gameRefreshes.empty() && xusbRefreshes.empty() && !g_msiNativeForegroundLease.active;};
+            check((scenario+": first incomplete proof does not touch the controller").c_str(),discoveries==1 && untouched());
+            currentInventoryComplete=true;readOk=true;xusbInventory=readyXusb;
+            const auto snapshot=g_msiNativeForegroundTestIo.snapshot;
+            const auto inverse=g_msiNativeForegroundTestIo.readerInverseOff;
+            const auto reader=g_msiNativeForegroundTestIo.readerExemption;
+            unsigned registrations=0,reservations=0;
+            g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& result){
+                const bool read=snapshot(result);
+                if(rog && scenario!="rog-location-changed-during-readback")retryTick=2950;
+                if(scenario=="rog-location-changed-during-readback")rootPresent=false;
+                if(scenario=="win5-repair-readback-expired" && registrations)retryTick=2950;
+                return read;
+            };
+            g_msiNativeForegroundTestIo.readerInverseOff=[&](){
+                if(scenario=="win5-inverse-read-expired")retryTick=2950;
+                return inverse();
+            };
+            g_msiNativeForegroundTestIo.readerExemption=[&](){++registrations;return reader();};
+            g_msiNativeForegroundTestIo.durableHide=[&](const auto&,const auto&,const auto&){++reservations;return true;};
+            retryTick=1450;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            if(scenario=="win5-repaired-in-time"){
+                check((scenario+": completes isolation on the original edge").c_str(),discoveries==2 && registrations==1 &&
+                    reservations==1 && g_msiNativeForegroundLease.active && g_msiNativeForegroundEdge==edge &&
+                    hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb));
+                leave();
+                check((scenario+": returns only isolation-owned paths").c_str(),hidden==inherited && !cloak && !g_msiNativeForegroundLease.active);
+            }else{
+                check((scenario+": outdated proof cannot reserve or hide the controller").c_str(),discoveries==2 &&
+                    registrations==(scenario=="win5-repair-readback-expired"?1U:0U) && reservations==0 && untouched());
+            }
+            g_msiNativeForegroundTestIo.snapshot=snapshot;
+            g_msiNativeForegroundTestIo.readerInverseOff=inverse;
+            g_msiNativeForegroundTestIo.readerExemption=reader;
+            g_msiNativeForegroundTestIo.durableHide={};
+            g_machineIdentity.deviceClass=deviceClass;
+        }
+        for(const std::string family:{"ROG","ROG-Xbox","GPD"})
+        for(const std::string scenario:{"settled","incomplete-xusb","unverified","missing","dismissed","isolation-off","moved",
+            "virtual-priority","new-power","too-late-to-schedule","expired","late-readback"}){
+            const bool rog=family!="GPD";
+            configureFamily(rog);
+            if(family=="ROG-Xbox"){
+                g_machineIdentity.product="RC73XA";familyProduct=0x1b4c;
+                familyRoot="USB\\VID_0B05&PID_1B4C\\8&PHYSICAL&0&4";
+                familyHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\PHYSICAL";
+                familyXusb=familyHid;
+                xusbInventory.interfaces.front().instanceId=familyXusb;
+                xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+            }
+            const auto label=family+" HID then XUSB settling: "+scenario+": ";
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            const auto readyXusb=xusbInventory;
+            hidden=inherited;currentInventoryComplete=false;enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto untouched=[&]{return hidden==inherited && writes.empty() && cycles.empty() && gameRefreshes.empty() &&
+                xusbRefreshes.empty() && !g_msiNativeForegroundLease.active;};
+            check((label+"waits for complete HID before looking at XUSB").c_str(),discoveries==1 && xusbInventories==0 && untouched());
+            currentInventoryComplete=true;
+            xusbInventory.interfaces.clear();
+            if(scenario=="incomplete-xusb" || scenario=="unverified"){
+                xusbInventory.complete=false;
+                xusbInventory.reason=scenario=="incomplete-xusb"?"xusb-detail-unverified":"xusb-same-root-instance-not-admitted";
+            }
+            retryTick=scenario=="too-late-to-schedule"?2700:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check((label+"does not hide after only the HID proof advances").c_str(),discoveries==2 && xusbInventories==1 && reads==0 && untouched());
+            if(scenario!="missing")xusbInventory=readyXusb;
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=false;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            if(scenario=="new-power")++g_sharedPowerSuspendSerial;
+            if(scenario=="moved")g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                return candidate==familyRoot?std::vector<std::wstring>{location+L"#OTHER-PORT"}:std::vector<std::wstring>{};};
+            const auto snapshot=g_msiNativeForegroundTestIo.snapshot;
+            if(scenario=="late-readback")g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& result){
+                retryTick=2950;return snapshot(result);};
+            if(scenario!="too-late-to-schedule"){
+                retryTick=1899;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check((label+"does not re-enumerate before the second settle tick").c_str(),discoveries==2 && untouched());
+            }
+            retryTick=scenario=="too-late-to-schedule"?2800:scenario=="expired"?2950:1900;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            if(scenario=="settled" || scenario=="incomplete-xusb"){
+                check((label+"isolates after proof of the original HID and XUSB on the same edge").c_str(),discoveries==3 &&
+                    xusbInventories>=2 && g_msiNativeForegroundEdge==edge && g_msiNativeForegroundLease.active &&
+                    hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb) &&
+                    (rog?cycles==std::vector<bool>{false}:gameRefreshes==std::vector<std::string>{familyHid} &&
+                        xusbRefreshes==std::vector<std::string>{familyXusb}));
+                leave();
+                check((label+"returns only owned entries").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active);
+            }else{
+                const auto expectedDiscoveries=scenario=="missing" || scenario=="moved" || scenario=="late-readback"?3U:2U;
+                xusbInventory=readyXusb;retryTick=4000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check((label+"stops without hiding on rejection or expiry").c_str(),discoveries==expectedDiscoveries && untouched());
+            }
+            g_msiNativeForegroundTestIo.snapshot=snapshot;
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=true;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+        }
+        for(const std::string scenario:{"settled","still-incomplete","dismissed","isolation-off","moved","virtual-priority","expired","new-power"}){
+            configureFamily(false);
+            const auto label="GPD ordinary HID inventory settling: "+scenario+": ";
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;currentInventoryComplete=false;enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto untouched=[&]{return hidden==inherited && writes.empty() && cycles.empty() &&
+                gameRefreshes.empty() && xusbRefreshes.empty() && !g_msiNativeForegroundLease.active;};
+            check((label+"partial inventory leaves visibility and refreshing untouched").c_str(),
+                inventories==1 && xusbInventories==0 && reads==0 && untouched());
+            currentInventoryComplete=scenario!="still-incomplete";
+            retryTick=1449;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check((label+"does not retry before the settle tick").c_str(),discoveries==1 && untouched());
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=false;
+            if(scenario=="moved")g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                return candidate==familyRoot?std::vector<std::wstring>{location+L"#OTHER-PORT"}:std::vector<std::wstring>{};};
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            if(scenario=="new-power")++g_sharedPowerSuspendSerial;
+            retryTick=scenario=="expired"?2950:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            if(scenario=="settled"){
+                check((label+"isolates once on the same edge after complete proof").c_str(),discoveries==2 &&
+                    g_msiNativeForegroundEdge==edge && g_msiNativeForegroundLease.active && writes.size()==2 &&
+                    hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb) &&
+                    gameRefreshes==std::vector<std::string>{familyHid} && xusbRefreshes==std::vector<std::string>{familyXusb});
+                leave();
+                check((label+"dismiss leaves only inherited visibility").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active);
+            }else{
+                currentInventoryComplete=true;
+                retryTick=4000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check((label+"cannot hide after rejection or retirement").c_str(),
+                    discoveries==((scenario=="still-incomplete" || scenario=="moved")?2U:1U) && untouched());
+            }
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=true;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+        }
+        for(const bool win5:{false,true})for(const std::string scenario:{"settled","still-unavailable","permanent","incomplete","dismissed",
+            "isolation-off","virtual-priority","moved","other-root","late-readback","expired","new-power"}){
+            configureFamily(false);
+            const auto previousDeviceClass=g_machineIdentity.deviceClass;
+            g_machineIdentity.deviceClass=win5?"HandheldCompanion.Devices.GPDWin5":"HandheldCompanion.Devices.GPDWin4";
+            g_machineIdentity.product=win5?"G1618-05":"G1618-04";
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            const std::vector<std::string> leaf{familyHid}, endpoint{familyXusb};
+            hidden=inherited;readOk=false;
+            g_msiNativeForegroundTestIo.snapshotTimesOut=scenario!="permanent";
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto label=std::string("native OFF ")+(win5?"Win5":"Win4")+" visibility timeout: "+scenario;
+            const auto untouched=[&](){return hidden==inherited && writes.empty() && cycles.empty() && gameRefreshes.empty() && xusbRefreshes.empty() &&
+                !g_msiNativeForegroundLease.active;};
+            check((label+" initial failure leaves physical input alone").c_str(),reads==1 && discoveries==1 && untouched());
+            retryTick=1449;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check((label+" cannot retry early").c_str(),reads==1 && discoveries==1 && untouched());
+            readOk=scenario!="still-unavailable";
+            if(scenario=="incomplete")currentInventoryComplete=false;
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=false;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            if(scenario=="new-power")g_powerGeneration.fetch_add(1);
+            if(scenario=="moved")g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                return candidate==familyRoot?std::vector<std::wstring>{location+L"#OTHER-PORT"}:std::vector<std::wstring>{};
+            };
+            if(scenario=="other-root")g_msiNativeForegroundTestIo.candidates=[&](){++discoveries;
+                auto candidate=familySource();candidate.baseContainerDeviceInstanceId+="-OTHER";
+                return std::vector<HidHidePhysicalIdentity>{candidate};};
+            const auto beforeSnapshot=g_msiNativeForegroundTestIo.snapshot;
+            if(scenario=="late-readback")g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& result){
+                retryTick=4000;return beforeSnapshot(result);};
+            retryTick=scenario=="expired"?4000:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            g_msiNativeForegroundTestIo.snapshot=beforeSnapshot;
+            if(scenario=="settled"){
+                check((label+" isolates after one read retry through existing HID and XUSB refreshes").c_str(),
+                    discoveries==2 && g_msiNativeForegroundEdge==edge && g_msiNativeForegroundLease.active &&
+                    hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb) && writes.size()==2 &&
+                    gameRefreshes==leaf && xusbRefreshes==endpoint && cycles.empty());
+                leave();
+                check((label+" closes by returning only the owned entries").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active &&
+                    writes.size()==4 && gameRefreshes==std::vector<std::string>({familyHid,familyHid}) &&
+                    xusbRefreshes==std::vector<std::string>({familyXusb,familyXusb}) && cycles.empty());
+            }else{
+                readOk=true;
+                retryTick=5000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                const bool rescanned=scenario=="still-unavailable" || scenario=="incomplete" || scenario=="moved" ||
+                    scenario=="other-root" || scenario=="late-readback";
+                const bool reread=scenario=="still-unavailable" || scenario=="late-readback";
+                check((label+" stays bounded and never hides the controller").c_str(),discoveries==(rescanned?2U:1U) &&
+                    reads==(reread?2U:1U) && untouched());
+            }
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=true;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+            g_msiNativeForegroundTestIo.snapshotTimesOut=false;
+            g_machineIdentity.deviceClass=previousDeviceClass;
+        }
+        for(const bool rog:{true,false})for(const std::string scenario:{"settled","still-incomplete","absent","dismissed","virtual-priority","expired","late-port-proof","late-reservation"}){
+            configureFamily(rog);
+            const auto label=std::string(rog?"ROG":"GPD")+" active late interface inventory "+scenario+": ";
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;enter();
+            const auto initialHidden=hidden;
+            const auto initialWrites=writes.size();
+            const auto initialInventories=inventories;
+            const auto initialDiscoveries=discoveries;
+            auto late=familySource();late.deviceInstanceId=familyLateHid;
+            familyLatePresent=true;currentInventoryComplete=false;
+            msiNativeForegroundObserveSource(late,876);msiNativeForegroundHandleWork();
+            check((label+"initial incomplete inventory keeps current visibility intact").c_str(),
+                g_msiNativeForegroundLease.active && inventories==initialInventories+1 && hidden==initialHidden && writes.size()==initialWrites);
+            currentInventoryComplete=scenario!="still-incomplete";
+            familyLatePresent=scenario!="absent";
+            retryTick=1449;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check((label+"does not enumerate or write before settle delay").c_str(),
+                inventories==initialInventories+1 && writes.size()==initialWrites);
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            const auto originalCycles=cycles.size();
+            const auto originalGameRefreshes=gameRefreshes.size();
+            const auto originalXusbRefreshes=xusbRefreshes.size();
+            const auto snapshot=g_msiNativeForegroundTestIo.snapshot;
+            const auto locations=g_msiForegroundTestIo.locations;
+            bool visibilityRead=false;
+            unsigned reservations=0;
+            if(scenario=="late-port-proof"){
+                g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& result){
+                    const bool read=snapshot(result);visibilityRead=read;return read;
+                };
+                g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                    if(visibilityRead)retryTick=2950;
+                    return locations(candidate);
+                };
+            }
+            if(scenario=="late-port-proof" || scenario=="late-reservation")
+                g_msiNativeForegroundTestIo.durableHide=[&](const auto&,const auto&,const auto&){
+                    ++reservations;
+                    if(scenario=="late-reservation")retryTick=2950;
+                    return true;
+                };
+            retryTick=scenario=="expired"?2950:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            g_msiNativeForegroundTestIo.snapshot=snapshot;
+            g_msiForegroundTestIo.locations=locations;
+            g_msiNativeForegroundTestIo.durableHide={};
+            if(scenario=="settled"){
+                check((label+"protects the original late interface after one inventory recheck").c_str(),
+                    inventories==initialInventories+2 && hidHideContainsPath(hidden,familyLateHid) && writes.size()==initialWrites+1);
+                leave();
+                check((label+"dismiss returns only entries owned by this lease").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active);
+            }else if(scenario=="late-port-proof" || scenario=="late-reservation"){
+                check((label+"expired proof preserves the old lease without hiding or refreshing").c_str(),
+                    retryTick==2950 && reservations==(scenario=="late-reservation"?1U:0U) &&
+                    inventories==initialInventories+2 && g_msiNativeForegroundLease.active &&
+                    hidden==initialHidden && writes.size()==initialWrites && cycles.size()==originalCycles &&
+                    gameRefreshes.size()==originalGameRefreshes && xusbRefreshes.size()==originalXusbRefreshes);
+                leave();
+                check((label+"dismiss still restores existing owned visibility").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active);
+            }else{
+                currentInventoryComplete=true;
+                retryTick=4000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check((label+"never adds a hide after rejection or retirement").c_str(),
+                    discoveries==initialDiscoveries+((scenario=="absent" || scenario=="still-incomplete")?2:1) &&
+                    std::none_of(writes.begin()+initialWrites,writes.end(),[](const auto& write){return write.second;}) &&
+                    !hidHideContainsPath(hidden,familyLateHid));
+                if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+            }
+        }
+        for(const unsigned product:{0x1abeU,0x1b4cU})for(const std::string scenario:{"settled","incomplete-enumeration","stays-missing",
+            "unverified","dismissed","isolation-off","virtual-priority","new-power","moved","expired","late-readback"}){
+            configureFamily(true);
+            const std::string pid=product==0x1abe?"1ABE":"1B4C";
+            const auto label="active ROG XUSB settlement "+pid+" "+scenario+": ";
+            familyProduct=product;g_machineIdentity.product=product==0x1abe?"RC72LA":"RC73XA";
+            familyRoot="USB\\VID_0B05&PID_"+pid+"\\6&A61A827&0&4";
+            familyHid="HID\\VID_0B05&PID_"+pid+"&MI_05&IG_00\\OLD";
+            familyLateHid="HID\\VID_0B05&PID_"+pid+"&MI_05&IG_01\\LATE";
+            familyXusb=familyHid;
+            xusbInventory.interfaces.front().instanceId=familyXusb;
+            xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            const auto originalHidden=hidden;
+            const auto originalWrites=writes.size();
+            const auto originalDiscoveries=discoveries;
+            const auto originalReads=reads;
+            familyLatePresent=true;
+            auto late=familySource();late.deviceInstanceId=familyLateHid;
+            auto currentXusb=xusbInventory;
+            currentXusb.interfaces.front().instanceId=familyLateHid;
+            xusbInventory.interfaces.clear();
+            if(scenario=="incomplete-enumeration" || scenario=="unverified"){
+                xusbInventory.complete=false;
+                xusbInventory.reason=scenario=="unverified"?"xusb-same-root-instance-not-admitted":"xusb-detail-unverified";
+            }
+            msiNativeForegroundObserveSource(late,911);msiNativeForegroundHandleWork();
+            const auto pending=[&]{return g_msiNativeForegroundLease.active && hidden==originalHidden &&
+                writes.size()==originalWrites && cycles==std::vector<bool>{false};};
+            check((label+"original lease stays intact while XUSB proof is missing").c_str(),
+                discoveries==originalDiscoveries+1 && reads==originalReads && pending());
+            if(scenario!="stays-missing")xusbInventory=currentXusb;
+            retryTick=1449;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            check((label+"does not do work before the settle tick").c_str(),discoveries==originalDiscoveries+1 && pending());
+            if(scenario=="dismissed"){ui=false;msiNativeForegroundUiEvent();}
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=false;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_add(1);
+            if(scenario=="new-power")++g_sharedPowerSuspendSerial;
+            if(scenario=="moved")g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                return candidate==familyRoot?std::vector<std::wstring>{location+L"#OTHER-PORT"}:std::vector<std::wstring>{};};
+            const auto initialSnapshot=g_msiNativeForegroundTestIo.snapshot;
+            if(scenario=="late-readback")g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& result){
+                retryTick=2950;return initialSnapshot(result);};
+            retryTick=scenario=="expired"?2950:1450;
+            msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            if(scenario=="settled" || scenario=="incomplete-enumeration"){
+                check((label+"isolates the late interface on the same edge once XUSB is proven").c_str(),
+                    g_msiNativeForegroundLease.active && g_msiNativeForegroundEdge==edge && discoveries==originalDiscoveries+2 &&
+                    hidHideContainsPath(hidden,familyLateHid) && writes.size()==originalWrites+1 && cycles==std::vector<bool>({false,false}));
+                leave();
+                check((label+"returns both owned entries but keeps inherited configuration").c_str(),
+                    hidden==inherited && !g_msiNativeForegroundLease.active && cycles==std::vector<bool>({false,false,true}));
+            }else{
+                const bool shouldRecheck=scenario=="stays-missing" || scenario=="moved" || scenario=="late-readback";
+                retryTick=4000;xusbInventory=currentXusb;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check((label+"no late hide after rejection and no repeated rescan").c_str(),
+                    discoveries==originalDiscoveries+(shouldRecheck?2U:1U) && !hidHideContainsPath(hidden,familyLateHid) &&
+                    std::none_of(writes.begin()+originalWrites,writes.end(),[](const auto& write){return write.second;}));
+            }
+            g_msiNativeForegroundTestIo.snapshot=initialSnapshot;
+            if(scenario=="isolation-off")g_controllerFrontendIsolationEnabled=true;
+            if(scenario=="virtual-priority")g_inputHostVirtualIntentWriters.fetch_sub(1);
+        }
+        for(const unsigned product:{0x1abeU,0x1b4cU})for(const std::string scenario:{"replacement","separate-xusb","inherited","incomplete","missing","foreign","return-only"}){
+            configureFamily(true);
+            const std::string pid=product==0x1abe?"1ABE":"1B4C";
+            const auto label="native OFF ROG XUSB rollover "+pid+" "+scenario+": ";
+            familyProduct=product;g_machineIdentity.product=product==0x1abe?"RC72LA":"RC73XA";
+            familyRoot="USB\\VID_0B05&PID_"+pid+"\\6&A61A827&0&4";
+            familyHid="HID\\VID_0B05&PID_"+pid+"&MI_05&IG_00\\OLD";
+            familyLateHid="HID\\VID_0B05&PID_"+pid+"&MI_05&IG_03\\CURRENT";
+            familyXusb=familyHid;
+            const auto nextXusb=scenario=="separate-xusb"?"USB\\VID_0B05&PID_"+pid+"&MI_05\\CURRENT":familyLateHid;
+            MsiNativeForegroundXusbInventory initial=xusbInventory;
+            initial.interfaces.front().instanceId=familyXusb;initial.interfaces.front().ancestorRoot=familyRoot;
+            xusbInventory=initial;
+            const std::wstring foreign=L"HID\\FOREIGN-NATIVE-OFF";
+            hidden={foreign};
+            if(scenario=="inherited")hidden.push_back(U2W(nextXusb));
+            const auto inherited=hidden;
+            auto record=[&](const char* name,bool outcome){check((label+name).c_str(),outcome);};
+            std::vector<std::string> refreshAnchors;
+            bool newTopology=false;
+            g_msiNativeForegroundTestIo.cycle=[&](const std::string& candidate,const std::wstring& position,bool restoring){
+                cycles.push_back(restoring);
+                const auto& paths=g_msiNativeForegroundLease.xusbTargets;
+                refreshAnchors.push_back(paths.empty()?std::string{}:paths.front());
+                return candidate==familyRoot && position==location && refreshAnchors.back()==(newTopology?nextXusb:familyXusb)?0:2;
+            };
+            enter();
+            record("initial root cycle accepts the original endpoint",g_msiNativeForegroundLease.active && refreshAnchors==std::vector<std::string>{familyXusb});
+            newTopology=true;
+            familySameRootSources=familyLatePresent=true;sourceCount=2;mainPresent=false;
+            xusbInventory.interfaces.front().instanceId=nextXusb;
+            if(scenario=="incomplete")xusbInventory.complete=false;
+            if(scenario=="missing")xusbInventory.interfaces.clear();
+            if(scenario=="foreign")xusbInventory.interfaces.front().ancestorRoot+="-OTHER";
+            const bool uncertain=scenario=="incomplete" || scenario=="missing" || scenario=="foreign";
+            if(scenario!="return-only"){
+                auto replacement=familySource();replacement.deviceInstanceId=familyLateHid;
+                msiNativeForegroundObserveSource(replacement,901);
+                msiNativeForegroundHandleWork();
+                if(uncertain){
+                    record("does not hide a new interface or dispatch on missing topology proof",g_msiNativeForegroundLease.active &&
+                        writes==std::vector<std::pair<std::wstring,bool>>{{U2W(familyHid),true}} && cycles==std::vector<bool>{false});
+                }else{
+                    record("hides both current routes and refreshes only the bound root with the new anchor",g_msiNativeForegroundLease.active &&
+                        hidHideContainsPath(hidden,familyLateHid) && hidHideContainsPath(hidden,nextXusb) &&
+                        refreshAnchors==std::vector<std::string>{familyXusb,nextXusb} && cycles==std::vector<bool>({false,false}));
+                }
+            }
+            leave();
+            record("returns only owned paths before deciding whether current root refresh is safe",hidden==inherited &&
+                (uncertain?(g_msiNativeForegroundLease.configurationReturned && cycles==std::vector<bool>{false}):
+                    (!g_msiNativeForegroundLease.active && !cycles.empty() && cycles.back() && refreshAnchors.back()==nextXusb)));
+        }
+        {
+            const auto savedDetail=g_domainLogEnabled[1].load();
+            const auto savedAuditEdge=g_msiNativeOffFilterAuditEdge;
+            const auto savedAuditReads=g_msiNativeOffFilterAuditReads;
+            std::array<unsigned,2> quietReads{};
+            std::vector<json> audits;
+            for(const bool detail:{false,true}){
+                configureFamily(true);
+                const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+                hidden=inherited;
+                g_domainLogEnabled[1]=detail;
+                g_msiNativeOffFilterAuditEdge=0;g_msiNativeOffFilterAuditReads=0;audits.clear();
+                g_msiNativeForegroundTestIo.readOnlyAuditLog=[&](const json& evidence){audits.push_back(evidence);};
+                enter();
+                const auto enteredReads=reads;
+                check("native OFF audit comparison reaches active hide and exact root refresh",
+                    g_msiNativeForegroundLease.active && hidHideContainsPath(hidden,familyHid) && cycles==std::vector<bool>{false});
+                leave();
+                check("native OFF audit comparison returns owned paths and refreshes only the same root",
+                    !g_msiNativeForegroundLease.active && hidden==inherited && cycles==std::vector<bool>({false,true}));
+                if(!detail){
+                    quietReads={enteredReads,reads-enteredReads};
+                    check("native OFF detail disabled emits no audit",audits.empty());
+                }else{
+                    check("native OFF detail adds no query before either visibility transition",
+                        enteredReads==quietReads[0] && reads-enteredReads==quietReads[1]);
+                    check("native OFF audit reports the operation's actual pre-hide and pre-return reads",
+                        audits.size()==2 && audits[0]["phase"]=="before-hide" && audits[0]["snapshotRead"]==true &&
+                        audits[0]["uiOwned"]==true && audits[0]["hiddenPaths"]==json::array({W2U(inherited.front())}) &&
+                        audits[1]["phase"]=="before-return" && audits[1]["snapshotRead"]==true &&
+                        audits[1]["uiOwned"]==false && audits[1]["nativeLeaseActive"]==true &&
+                        audits[1]["hiddenPaths"].size()>inherited.size());
+                }
+            }
+            configureFamily(true);g_msiNativeOffFilterAuditEdge=0;g_msiNativeOffFilterAuditReads=0;audits.clear();
+            sourceCount=0;enter();leave();
+            check("native OFF audit alone never queries on a missing-source or idle edge",
+                reads==0 && audits.empty() && writes.empty() && cycles.empty());
+            configureFamily(true);g_msiNativeOffFilterAuditEdge=0;g_msiNativeOffFilterAuditReads=0;audits.clear();
+            readOk=false;enter();
+            check("native OFF detail reports a failed required read once without proceeding",
+                reads==1 && audits.size()==1 && audits[0]["phase"]=="before-hide" &&
+                audits[0]["snapshotRead"]==false && audits[0]["cloakOn"].is_null() && writes.empty() && cycles.empty());
+            configureFamily(true);g_msiNativeOffFilterAuditEdge=0;g_msiNativeOffFilterAuditReads=0;
+            g_msiNativeForegroundTestIo.readOnlyAuditLog=[](const json&){throw 1;};
+            enter();leave();
+            check("native OFF audit sink failure still isolates and returns without extra reads",
+                reads==quietReads[0]+quietReads[1] && !g_msiNativeForegroundLease.active && hidden.empty() &&
+                cycles==std::vector<bool>({false,true}));
+            g_msiNativeForegroundTestIo.readOnlyAuditLog={};g_domainLogEnabled[1]=savedDetail;
+            g_msiNativeOffFilterAuditEdge=savedAuditEdge;g_msiNativeOffFilterAuditReads=savedAuditReads;
+        }
         g_focusIsolationGameOpen=previousGameOpen;g_focusIsolationPrepared=previousPrepared;
         if(nativeOffProbesOnly){
             reset();g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
@@ -1585,7 +2515,7 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
     if(!mutationProbesOnly){
         configureFamily(true);sourceCount=0;readOk=false;enter();
         retryTick=30000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
-        check("paused ROG adaptation receives no new retry repair or refresh",g_msiNativeForegroundRetry.attempts==0 && !g_msiNativeForegroundRetry.due && discoveries==1 && writes.empty() && cycles.empty());
+        check("expired ROG source retry does not discover, repair, or refresh",g_msiNativeForegroundRetry.attempts==0 && !g_msiNativeForegroundRetry.due && discoveries==1 && writes.empty() && cycles.empty());
     }
     // Keep the existing shared-devnode regression on the legacy GPD node
     // route. ROG now owns one root refresh, so its successful root path must
@@ -2487,14 +3417,20 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
     check("GPD repeated same-root collections retain the original unique-source rejection",
         discoveries==1 && inventories==0 && reads==0 && writes.empty() && !g_msiNativeForegroundLease.active &&
         gameRefreshes.empty() && xusbRefreshes.empty() && cycles.empty());
-    configureFamily(false);currentInventoryComplete=false;enter();
-    check("GPD partial inventory retains original hide then refresh-failure return semantics",
+    configureFamily(false);
+    const auto normalGpdInventory=g_msiNativeForegroundTestIo.inventory;
+    g_msiNativeForegroundTestIo.inventory=[&](const HidHidePhysicalIdentity& source){
+        auto current=normalGpdInventory(source);
+        currentInventoryComplete=inventories==1;return current;
+    };
+    enter();
+    check("GPD inventory lost after verified hide retains refresh-failure return semantics",
         !g_msiNativeForegroundLease.nativeRootPortCycle && g_msiNativeForegroundLease.active &&
         g_msiNativeForegroundLease.configurationReturned && g_msiNativeForegroundLease.refreshFailed &&
         hidden.empty() && writes.size()==4 && inventories>=3 &&
         std::count_if(writes.begin(),writes.end(),[](const auto& write){return write.second;})==2 &&
         gameRefreshes.empty() && xusbRefreshes.empty() && cycles.empty());
-    currentInventoryComplete=true;leave();
+    g_msiNativeForegroundTestIo.inventory=normalGpdInventory;currentInventoryComplete=true;leave();
     check("GPD original game-node return can settle on a fresh edge",
         !g_msiNativeForegroundLease.active && hidden.empty() && gameRefreshes.size()==1 && xusbRefreshes.size()==1 && cycles.empty());
     // Extend this existing runtime consumer at its I/O seams. These snapshots
@@ -2619,6 +3555,75 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             hidden.empty() && !g_msiNativeForegroundLease.active && cycles==std::vector<bool>({false,false,true}) &&
             fieldCycleRoots==std::vector<std::string>({familyRoot,familyRoot,familyRoot}) &&
             fieldCycleVerified==std::vector<bool>({true,true,true}) && gameRefreshes.empty() && xusbRefreshes.empty());
+
+        for(const bool retireBeforeNext:{false,true}){
+            configureFieldRog();enter();familyLatePresent=familySameRootSources=true;sourceCount=2;
+            fieldReturned=familySource();fieldReturned.deviceInstanceId=familyLateHid;
+            auto vanished=fieldReturned;vanished.deviceInstanceId+="-VANISHED";
+            msiNativeForegroundObserveSource(vanished,703);
+            msiNativeForegroundObserveSource(fieldReturned,703);
+            fieldCheck("field ROG coalesced game source work contains both observations",
+                g_msiNativeForegroundLease.pendingGameSources.size()==2);
+            jobs.clear();
+            msiNativeForegroundHandleWork();
+            const bool continued=jobs==std::vector<std::string>{"msi-native-foreground"};
+            fieldCheck("field ROG rejected first observation schedules the next queued interface",
+                continued && g_msiNativeForegroundLease.pendingGameSources.size()==1 &&
+                hidden==std::vector<std::wstring>{U2W(familyHid)} && cycles==std::vector<bool>{false});
+            if(retireBeforeNext){
+                leave();
+                fieldCheck("field ROG focus loss retires queued interface without hiding it",
+                    hidden.empty() && !g_msiNativeForegroundLease.active &&
+                    g_msiNativeForegroundLease.pendingGameSources.empty() && cycles==std::vector<bool>({false,true}));
+            }else{
+                if(continued)msiNativeForegroundHandleWork();
+                fieldCheck("field ROG current same-root interface is covered without another input event",
+                    hidHideContainsPath(hidden,familyLateHid) && !hidHideContainsPath(hidden,vanished.deviceInstanceId) &&
+                    g_msiNativeForegroundLease.pendingGameSources.empty() && cycles==std::vector<bool>({false,false}));
+                leave();
+            }
+        }
+
+        for(unsigned arrivalScene=0;arrivalScene<5;++arrivalScene){
+            configureFieldRog();
+            const bool initialRefresh=arrivalScene==0,retired=arrivalScene==2,virtualYield=arrivalScene==3,otherRoot=arrivalScene==4;
+            unsigned arrivalReads=0;
+            g_msiNativeForegroundTestIo.arrivalSource=[&](HANDLE,HidHidePhysicalIdentity& value,uint64_t& generation){
+                ++arrivalReads;value=familySource();value.deviceInstanceId=familyLateHid;
+                if(otherRoot)value.baseContainerDeviceInstanceId+="-OTHER";
+                generation=705;return true;
+            };
+            auto arriveWhileLocked=[&](){
+                familyLatePresent=familySameRootSources=true;sourceCount=2;
+                std::thread reader([&](){msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(13)));});
+                reader.join();
+            };
+            if(initialRefresh){
+                const auto cycle=g_msiNativeForegroundTestIo.cycle;
+                g_msiNativeForegroundTestIo.cycle=[&](const auto& candidate,const auto& position,bool restoring){
+                    const int result=cycle(candidate,position,restoring);
+                    if(!restoring && cycles.size()==1)arriveWhileLocked();
+                    return result;
+                };
+                enter();g_msiNativeForegroundTestIo.cycle=cycle;
+            }else{
+                enter();std::lock_guard lock(g_msiNativeForegroundMx);arriveWhileLocked();
+            }
+            fieldCheck("field ROG locked arrival is resolved without writing during the first refresh or holder",
+                arrivalReads==1 && writes.size()==1 && cycles.size()==1);
+            if(virtualYield){g_realStickTest.virtualTargetEnabled=true;g_realStickTest.virtualTargetPersona="steamdeck";}
+            if(retired)leave();else msiNativeForegroundHandleWork();
+            if(!retired && !virtualYield && !otherRoot){
+                fieldCheck("field ROG locked topology arrival is reconciled without a RawInput packet",
+                    hidden.size()==2 && hidHideContainsPath(hidden,familyLateHid) && cycles==std::vector<bool>({false,false}));
+                leave();
+            }else{
+                fieldCheck("field ROG locked arrival respects retirement, virtual yield and the original USB root",
+                    !hidHideContainsPath(hidden,familyLateHid) && std::none_of(writes.begin(),writes.end(),[&](const auto& write){return write.first==U2W(familyLateHid);}) &&
+                    (otherRoot?(hidden.size()==1 && cycles==std::vector<bool>{false}):hidden.empty()));
+                if(otherRoot)leave();
+            }
+        }
 
         configureFieldRog();enter();familyLatePresent=true;sourceCount=2;
         fieldReturned=familySource();fieldReturned.deviceInstanceId=familyLateHid;

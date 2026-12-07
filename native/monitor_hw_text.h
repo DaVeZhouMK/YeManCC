@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <string_view>
+#include "monitor_text_fold.h"
 
 namespace ymcc::monitorhwtext {
 // Keep SM2 identity bytes unchanged. Decode only at the presentation edge.
@@ -26,6 +27,7 @@ inline std::string_view display(std::string_view raw,char (&utf8)[512],UINT ansi
 }
 
 inline std::string_view temperatureLabel(std::string_view raw,UINT ansiPage=CP_ACP) {
+    raw=monitorTrimUnit(raw);
     bool nonAscii=false;
     for(unsigned char c:raw)if(c>=128){nonAscii=true;break;}
     if(!nonAscii)return raw;
@@ -39,6 +41,8 @@ inline std::string_view temperatureLabel(std::string_view raw,UINT ansiPage=CP_A
         return "CPU Package";
     if(raw=="GPU \xb7\xc5\xab\xd7"sv||raw=="GPU \xce\xc2\xb6\xc8"sv||raw=="GPU \x9c\xd8\xb6\xc8"sv)
         return "GPU Temperature";
+    if(raw=="GPU \xae\xd6\xa4\xdf\xb7\xc5\xab\xd7"sv||raw=="GPU \xba\xcb\xd0\xc4\xce\xc2\xb6\xc8"sv||
+       raw=="GPU \xba\xcb\xd0\xc4\x9c\xd8\xb6\xc8"sv)return "GPU Core Temperature";
     char utf8[512];
     const auto label=display(raw,utf8,ansiPage);
     // Exact original labels only; never reinterpret hotspot, core, or VRAM
@@ -47,6 +51,8 @@ inline std::string_view temperatureLabel(std::string_view raw,UINT ansiPage=CP_A
        label=="CPU \xe5\xb0\x81\xe8\xa3\x9d\xe6\xba\xab\xe5\xba\xa6"sv||label=="CPU \xe5\xb0\x81\xe8\xa3\x85\xe6\xb8\xa9\xe5\xba\xa6"sv)
         return "CPU Package";
     if(label=="GPU \xe6\xba\xab\xe5\xba\xa6"sv||label=="GPU \xe6\xb8\xa9\xe5\xba\xa6"sv)return "GPU Temperature";
+    if(label=="GPU \xe6\xa0\xb8\xe5\xbf\x83\xe6\xba\xab\xe5\xba\xa6"sv||
+       label=="GPU \xe6\xa0\xb8\xe5\xbf\x83\xe6\xb8\xa9\xe5\xba\xa6"sv)return "GPU Core Temperature";
     return raw;
 }
 }

@@ -884,6 +884,7 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
             'static int domainLogStreamIndex(', 'static bool domainLogExportSourceBoundary(')),1)
         for path, field, token in (
             ('virtualGamepadLogPath', 'virtualGamepadWriterBoundary', 'VIRTUAL_GAMEPAD'),
+            ('virtualGamepadSamplePath', 'virtualGamepadSamplesWriterBoundary', 'VIRTUAL_GAMEPAD_SAMPLES'),
             ('focusTraceLogPath', 'focusTraceWriterBoundary', 'FOCUS_TRACE'),
         ):
             begin=text.index('[](const auto& capture){',text.index('{'+path+', '))
@@ -892,6 +893,12 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
         capture_boundary='\n'.join(extract(text,signature) for signature in (
             'static bool inputCaptureFlushLockedForExport(', 'static bool inputCaptureExportSourceBoundary('))
         tests=tests.replace('/* ACTUAL_INPUT_CAPTURE_SOURCE_BOUNDARY */',capture_boundary,1)
+        resident_boundary=extract(text, 'static bool nativeLifecycleExportSourceBoundary(')
+        tests=tests.replace('/* ACTUAL_NATIVE_LIFECYCLE_SOURCE_BOUNDARY */',resident_boundary,1)
+        resident_source='{nativeLifecycleLogPath, nativeLifecycleExportSourceBoundary, "nativeLifecycleWriterBoundary"}'
+        if text.count(resident_source)!=1:
+            raise ValueError('actual resident writer source missing or ambiguous')
+        tests=tests.replace('/* ACTUAL_NATIVE_LIFECYCLE_WRITER_SOURCE */',resident_source,1)
         tests=tests.replace('/* ACTUAL_TDP_SOURCE_BOUNDARY */',extract(text,
             'static bool tdpObservationExportSourceBoundary('),1)
     if archive_phase is not None:
@@ -930,7 +937,8 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
     vcvars=pathlib.Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')
     env_script='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
     env_run=subprocess.run([str(ROOT.parents[2]/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'),'--input-type=module','-e',env_script,str(vcvars)],cwd=ROOT,capture_output=True,text=True,encoding='utf-8',check=True)
-    command=f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "{cpp}" /I"{ROOT / "deps/json"}" /I"{ROOT / "native"}" /I"{ROOT / "tools/fixtures"}" /Fo"{run / "harness.obj"}" /Fe"{exe}" /link advapi32.lib user32.lib bcrypt.lib'
+    object_format = ' /bigobj' if selection == 'rotation' else ''
+    command=f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2{object_format} "{cpp}" /I"{ROOT / "deps/json"}" /I"{ROOT / "native"}" /I"{ROOT / "tools/fixtures"}" /Fo"{run / "harness.obj"}" /Fe"{exe}" /link advapi32.lib user32.lib bcrypt.lib'
     save('build.cmd',env_run.stdout+command+'\r\nexit /b %errorlevel%\r\n')
     compiled=subprocess.run(['cmd.exe','/d','/c',str(run/'build.cmd')],cwd=run,capture_output=True,text=True,errors='replace',timeout=180)
     save('compile.log',compiled.stdout+compiled.stderr)
@@ -941,6 +949,88 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
         from log_lane_audit import audit_zip, prior_snapshot_copy_failure_record
 
         result = json.loads(tested.stdout)
+        resident_checks = []
+        for key, expected in (('residentArchive', 'captured-under-writer-lock'),
+                              ('residentFlushFailureArchive', 'flush-failed')):
+            path = pathlib.Path(result[key])
+            expected_files = {'native-lifecycle.log': path.parent / 'expected-resident.log'}
+            if key == 'residentArchive':
+                expected_files['native-lifecycle.log.1'] = path.parent / 'native-lifecycle.log.1'
+            audit = audit_zip(path, {'baseEvents': []})
+            view = audit['commonEvidence']['copyObservationEvidence']
+            field = 'nativeLifecycleWriterBoundary'
+            with zipfile.ZipFile(path) as z:
+                receipt = json.loads(z.read('log-export-snapshot.json'))
+                snapshot = receipt['files']
+                flush_count = int(expected == 'flush-failed')
+                resident_checks.append(dict(archive=key, writerFlushFailures=flush_count,
+                    passed=(receipt.get('snapshotWriterFlushFailures') == flush_count ==
+                            audit['snapshotReceipt'].get('snapshotWriterFlushFailures'))))
+                for name, expected_file in expected_files.items():
+                    retained = z.read(name)
+                    row, = (r for r in snapshot if r['entry'] == name)
+                    projected, = (r for r in view['rows'] if r['entry'] == name)
+                    copy = row['copyObservation']
+                    boundary_ok = (copy.get(field) == expected and projected[field]['state'] == expected
+                                   if name == 'native-lifecycle.log' else field not in copy and field not in projected)
+                    resident_checks.append(dict(archive=key, member=name, bytes=len(retained),
+                        sha256=hashlib.sha256(retained).hexdigest(),
+                        passed=(z.namelist().count(name) == 1 and retained == expected_file.read_bytes() and
+                                row['bytes'] == copy['sourceBytesAtOpen'] == copy['successfulWriteBytes'] == len(retained)
+                                and projected['state'] == 'reported-complete' and boundary_ok)))
+        save('resident-boundary-checks.json', json.dumps(resident_checks, indent=2))
+        if not all(row['passed'] for row in resident_checks):
+            print(json.dumps(resident_checks, indent=2))
+            return 2
+        fan_path = pathlib.Path(result['fanWakeArchive'])
+        fan_view = audit_zip(fan_path, {'baseEvents': []})
+        fan_checks = []
+        with zipfile.ZipFile(fan_path) as z:
+            files = json.loads(z.read('log-export-snapshot.json'))['files']
+            for generation, suffix, detail in (
+                (4, '', 'compat-route-callback-returned-no-scope'), (3, '.1', 'transported'),
+                (2, '.prev', 'not-observed'), (1, '.previous', 'not-observed'),
+            ):
+                name = 'fan-lifecycle.log' + suffix
+                retained = z.read(name)
+                declaration, = (row for row in files if row['entry'] == name)
+                receipt = json.loads(retained)
+                fan_entry, = (entry for entry in fan_view['files'] if entry['file'] == name)
+                projected, = fan_entry['fanWakeCurveReceiptEvidence']['examples']
+                fan_checks.append(dict(member=name, bytes=len(retained), sha256=hashlib.sha256(retained).hexdigest(),
+                    passed=(z.namelist().count(name) == 1 and retained == (fan_path.parent / name).read_bytes() and
+                            declaration['format'] == 'json-lines' and declaration['validJsonRows'] == 1 and
+                            declaration['invalidJsonRows'] == 0 and declaration['bytes'] == len(retained) and
+                            receipt['event'] == 'lifecycle.resume-curve-restored' and receipt['detail'] == detail and
+                            receipt['generation'] == generation and receipt['intentRevision'] == 4 and
+                            projected == dict(line=1, evidence=detail, generation=generation, intentRevision=4,
+                                              writerPid=12200, writerProcessCreation100ns='134409612382511832'))))
+        save('fan-wake-archive-checks.json', json.dumps(fan_checks, indent=2))
+        if not all(row['passed'] for row in fan_checks):
+            print(json.dumps(fan_checks, indent=2))
+            return 2
+        path = pathlib.Path(result['writerBoundaryArchive'])
+        virtual_checks = []
+        lanes = {'virtual-gamepad.log': ('expected-virtual.log', 'virtualGamepadWriterBoundary'),
+                 'virtual-gamepad-samples.log': ('expected-virtual-samples.log', 'virtualGamepadSamplesWriterBoundary'),
+                 'virtual-gamepad-samples.log.1': ('expected-virtual-samples.log.1', None)}
+        fields = {field for _, field in lanes.values() if field}
+        view = audit_zip(path, {'baseEvents': []})['commonEvidence']['copyObservationEvidence']
+        with zipfile.ZipFile(path) as z:
+            snapshot = json.loads(z.read('log-export-snapshot.json'))['files']
+            for name, (expected_file, field) in lanes.items():
+                retained = z.read(name)
+                declaration, = (row for row in snapshot if row['entry'] == name)
+                projected, = (row for row in view['rows'] if row['entry'] == name)
+                reported = {k: v for k, v in declaration['copyObservation'].items() if k in fields}
+                expected = {field: 'captured-under-writer-lock'} if field else {}
+                virtual_checks.append(dict(member=name, bytes=len(retained), sha256=hashlib.sha256(retained).hexdigest(),
+                    passed=(retained == (path.parent / expected_file).read_bytes() and reported == expected and
+                            (field is None or projected[field]['state'] == expected[field]))))
+        save('virtual-sampling-boundary-checks.json', json.dumps(virtual_checks, indent=2))
+        if not all(row['passed'] for row in virtual_checks):
+            print(json.dumps(virtual_checks, indent=2))
+            return 2
         checks = []
         for key, expected_boundary in (('writerBoundaryArchive', 'captured-under-writer-lock'),
                                        ('tdpFlushFailureArchive', 'flush-failed')):

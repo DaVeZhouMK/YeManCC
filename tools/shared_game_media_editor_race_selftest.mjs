@@ -394,6 +394,78 @@ async function run(name,fn){if(selectedCasePattern&&!selectedCasePattern.test(na
 
 try{
 
+ await run('short default wallpaper preview keeps the full clip without rewriting playback settings',async()=>{
+  const ranges=await page.evaluate(()=>{
+   const range=(duration,settings)=>wallpaperEffectiveRange({duration},settings);
+   return [range(10.6,WALLPAPER_DEFAULT_PLAYBACK),range(16,WALLPAPER_DEFAULT_PLAYBACK),range(16.01,WALLPAPER_DEFAULT_PLAYBACK),range(45,WALLPAPER_DEFAULT_PLAYBACK),range(10.6,{start:8,end:0}),range(10.6,{start:3,end:38}),range(45,{...WALLPAPER_DEFAULT_PLAYBACK,startMode:'from-start'}),range(NaN,WALLPAPER_DEFAULT_PLAYBACK)];
+  });
+  check(JSON.stringify(ranges.map(({start,end})=>[start,end]))===JSON.stringify([[0,10.6],[0,16],[8,16.01],[8,38],[8,10.6],[3,10.6],[0,30],[0,0]]),'short clip fallback changed custom trim, from-start, or the normal default');
+ });
+
+ await run('console video initial and retry can use the saved local title but typed query stays exact',async()=>{
+  const calls=await page.evaluate(async()=>{
+   const game=selectedActionGame,entry={key:'exe-console-title',appId:0,executable:game.primaryExecutable,bindingRevision:7,assets:{}};
+   game.gameMedia=entry;snapshot.gameMedia.entries[entry.key]=entry;
+   $('#identity-steam-id').value='';$('#identity-name').value='Wrong scraped title';
+   const actual=invoke,calls=[];
+   invoke=async(command,args,timeout)=>{
+    if(command!=='mediaSearchConsoleVideos')return actual(command,args,timeout);
+    calls.push(args);
+    if(calls.length===1)throw Error('temporary fixture error');
+    return {appId:0,entry,entryKey:entry.key,bindingRevision:7,searchToken:'local-title-search',candidates:[]};
+   };
+   await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+   document.querySelector('[data-video-search-retry]').click();
+   for(let i=0;artworkTaskInFlight&&i<50;i++)await new Promise(resolve=>setTimeout(resolve,10));
+   $('#artwork-video-title-query').value='Exact typed title';
+   $('#artwork-video-title-form').dispatchEvent(new Event('submit',{cancelable:true}));
+   return calls.map(({query,useLocalTitleFallback})=>[query,useLocalTitleFallback]);
+  });
+  check(JSON.stringify(calls)===JSON.stringify([['Wrong scraped title',true],['Wrong scraped title',true],['Exact typed title',false]]),'initial or explicit title fallback ownership changed');
+ });
+
+ for(const outcome of ['valid','incomplete','removed','gallery-back','gallery-back-error'])await run('console video download receipt '+outcome,async()=>{
+  const result=await page.evaluate(async outcome=>{
+   const game=selectedActionGame,executable=game.primaryExecutable,key='exe-owned-console';
+   const entry={key,appId:0,executable,bindingRevision:7,wallpaperMode:'dynamic',assets:{},manualSlots:{},deletedSlots:{}};
+   game.gameMedia=entry;
+   snapshot.gameMedia.entries[key]=entry;
+   document.getElementById('identity-steam-id').value='';
+   const actual=invoke;
+   let downloads=0,searches=0,finish,feedback,backHeld;
+   invoke=async(command,args,timeout)=>{
+    if(command==='mediaSearchConsoleVideos'){searches++;return {appId:0,entry,entryKey:key,bindingRevision:7,searchToken:'owned-search',candidates:[{id:'owned-console-video',title:'Owned video',quality:'720p MP4'}]};}
+    if(command==='mediaDownloadConsoleVideo'){
+     downloads++;
+     if(outcome.startsWith('gallery-back'))await new Promise((resolve,reject)=>{finish=()=>outcome.endsWith('error')?reject(Error('fixture transfer failed')):resolve();});
+     if(outcome==='removed')snapshot.gameMedia.entries[key]={...entry,deleted:true,bindingRevision:9};
+     return {...entry,bindingRevision:8,dynamicReady:outcome!=='incomplete',assets:outcome==='incomplete'?{}:{dynamic:{kind:'video',id:'owned-video'}}};
+    }
+    return actual(command,args,timeout);
+   };
+   await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+   const candidate=document.querySelector('[data-video-candidate]');
+   if(!candidate)throw Error('console candidate not visible');
+   candidate.click();
+   if(finish){
+    document.getElementById('artwork-search-cancel').click();
+    backHeld=sharedWallpaperBusy&&document.getElementById('artwork-search-modal').classList.contains('hidden');
+    await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+    feedback=sharedWallpaperDownloadFeedback(entry,{},sharedWallpaperDownloadRequests.get(keyFor(game)));
+    finish();
+   }
+   for(let i=0;sharedWallpaperBusy&&i<50;i++)await new Promise(resolve=>setTimeout(resolve,10));
+   return {downloads,searches,backHeld,feedback,terminal:sharedWallpaperDownloadRequests.get(keyFor(game)),hidden:document.getElementById('artwork-search-modal').classList.contains('hidden'),summary:document.getElementById('artwork-search-summary').textContent,entry:snapshot.gameMedia.entries[key]};
+  },outcome);
+  check(result.downloads===1,'console candidate must dispatch one download');
+  if(outcome==='valid')check(result.hidden&&result.entry.assets.dynamic.id==='owned-video','valid console receipt did not settle and close');
+  if(outcome==='incomplete')check(!result.hidden&&result.entry.bindingRevision===7&&result.summary.includes('下载未返回'),'incomplete console receipt reported success');
+  if(outcome==='removed')check(!result.hidden&&result.entry.deleted&&result.summary.includes('请重新搜索'),'console receipt revived a removed record or reported success');
+  if(outcome.startsWith('gallery-back'))check(result.backHeld&&result.hidden&&result.searches===1&&result.feedback?.text==='正在下载动态壁纸…','return did not retain transfer progress or allowed search to supersede it');
+  if(outcome==='gallery-back')check(result.entry.assets.dynamic?.id==='owned-video'&&!result.terminal,'background console receipt did not settle');
+  if(outcome==='gallery-back-error')check(!result.entry.assets.dynamic&&result.terminal?.error==='fixture transfer failed','background failure did not stay with the original card');
+ });
+
  async function beginDraftVideoProbe(id='620'){
   await page.evaluate(id=>{
    const actual=invoke,state=__LIBRARY_H5_FIXTURE__.snapshot;

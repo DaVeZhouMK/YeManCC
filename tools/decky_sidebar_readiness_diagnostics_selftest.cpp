@@ -424,6 +424,50 @@ static void modeBusyDiagnosticCases(){
 
 static void cssReadyScopeDiagnosticCases(){
  using Json=deckydiag::Json;
+ const Json handoff={{"path","changed-notice"},{"generation",2u},{"suspendSerial",1u},
+  {"notificationSequence",3u},{"readerReturnedTick",10u},{"publishedTick",11u},{"enqueuedTick",12u},{"acceptedTick",13u}};
+ for(const auto* reason:{"bigpicture-entered","bigpicture-document-replaced"}){
+  const auto row=deckydiag::record("steam-css-guard",{{"reason",reason},{"modeHandoff",handoff}});
+  check(row.value("reason",std::string{})==reason&&row.value("modeHandoff",Json{})==handoff,
+        "Both CSS reapply triggers retain their exact label and shared Ready timing");
+ }
+ check(!deckydiag::record("steam-css-guard",{{"reason","appearance-applied-resident"},{"modeHandoff",handoff}}).contains("modeHandoff"),
+       "Ordinary Ready state does not claim a new shared mode handoff");
+ const Json exit={{"pid",14544u},{"birth","134404353469937706"},{"codeKnown",true},{"code",UINT32_MAX}};
+ Json crash={{"reason","loader-crash-delayed-recovery"},{"automaticRecoveries",1u},{"backendExit",exit}};
+ crash["backendExit"]["path"]="PRIVATE";
+ const auto project=[](const Json& detail){return deckydiag::record("steam-css-guard",detail);};
+ const auto logged=project(crash);
+ check(logged.value("backendExit",Json{})==exit&&logged.value("automaticRecoveries",0u)==1u,
+       "CSS crash retains only fixed exit facts and the recovery count");
+ auto unknown=crash;unknown["backendExit"]["codeKnown"]=false;
+ auto expected=exit;expected["codeKnown"]=false;expected.erase("code");
+ check(project(unknown).value("backendExit",Json{})==expected,"Unknown exit code is omitted even if supplied");
+ auto unbound=crash;unbound["backendExit"]={{"pid",0u},{"birth","0"},{"codeKnown",true},{"code",0u}};
+ check(project(unbound).value("backendExit",Json{})==unbound["backendExit"],"Unavailable identity keeps the zero sentinel and known clean exit");
+ for(const char* key:{"pid","birth","codeKnown","code"}){
+  auto malformed=crash;malformed["backendExit"].erase(key);
+  check(!project(malformed).contains("backendExit"),"Incomplete exit is omitted as a unit");
+  for(const auto& bad:std::vector<Json>{-1,4294967296ull,1.0,Json(),"PRIVATE",Json::object()}){
+   malformed["backendExit"][key]=bad;
+   check(!project(malformed).contains("backendExit"),"Malformed exit field is rejected");
+  }
+ }
+ for(const char* birth:{"","123456789012345678901","18446744073709551616","123x"}){
+  auto malformed=crash;malformed["backendExit"]["birth"]=birth;
+  check(!project(malformed).contains("backendExit"),"Invalid birth is rejected");
+ }
+ for(const auto& count:std::vector<Json>{-1,4294967296ull,1.0,"1",true}){
+  auto malformed=crash;malformed["automaticRecoveries"]=count;
+  check(!project(malformed).contains("automaticRecoveries"),"Invalid recovery count is rejected");
+ }
+ const auto ordinary=project({{"reason","appearance-applied-resident"},{"automaticRecoveries",0u}});
+ check(!ordinary.contains("backendExit")&&ordinary.contains("automaticRecoveries")&&ordinary["automaticRecoveries"]==0u,
+       "Ordinary guard state keeps its zero count without exit evidence");
+ for(const char* event:{"runtime","steam-css-use","steam-css-resume","steam-mode-signal"}){
+  const auto unrelated=deckydiag::record(event,crash);
+  check(!unrelated.contains("backendExit")&&!unrelated.contains("automaticRecoveries"),"Exit telemetry stays scoped to the guard");
+ }
  const Json input={{"reason","public-ready-scope"},{"generation",12055675u},{"suspendSerial",3u},{"notificationSequence",12u},{"steamPid",42u},{"steamBirth","100"},{"token","PRIVATE"}};
  const auto kept=deckydiag::record("steam-css-resume",input);
  check(kept.contains("suspendSerial")&&kept["suspendSerial"]==3u&&kept.contains("notificationSequence")&&kept["notificationSequence"]==12u,
@@ -493,6 +537,29 @@ static void modeCancelDiagnosticCases(){
 #endif
 }
 
+static void modeTimeoutStageCases(){
+ using Json=deckydiag::Json;
+ const char* field="modeTransportTimeoutStage";
+ Json detail={{"reason","live-ui-read-timeout"},{"modeReadPath","live-path"}};
+ check(!deckydiag::record("steam-mode-read",detail).contains(field),"A timeout alone cannot infer its dispatch phase");
+ for(const char* stage:{"before-dispatch","after-dispatch"}){
+  detail[field]=stage;
+  check(deckydiag::record("steam-mode-read",detail).value(field,Json{})==stage,"Exact native timeout phase survives the log boundary");
+ }
+ for(const Json& malformed:std::vector<Json>{"private/path",true,1,Json::object(),Json()}){
+  detail[field]=malformed;
+  check(!deckydiag::record("steam-mode-read",detail).contains(field),"Invalid phase does not enter the log");
+ }
+ detail[field]="after-dispatch";
+ check(!deckydiag::record("steam-css-guard",detail).contains(field),"Timeout phase stays in shared-mode diagnostics");
+ auto other=detail;other["reason"]="shared-mode-read-cancelled";
+ check(!deckydiag::record("steam-mode-read",other).contains(field),"Cancelled scope does not report timeout phase");
+ for(const char* path:{"budget-cache","budget-paused","pre-live"}){
+  other=detail;other["modeReadPath"]=path;
+  check(!deckydiag::record("steam-mode-read",other).contains(field),"Only a fresh live read can report timeout phase");
+ }
+}
+
 int main(int argc,char** argv){try{
  if(argc==2&&std::string(argv[1])=="--wallpaper-hint-queue-only"){wallpaperHintQueueCases();std::cout<<"WALLPAPER_HINT_QUEUE_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--snapshot-ingress-failure-only"){snapshotIngressFailureCases();std::cout<<"SNAPSHOT_INGRESS_FAILURE_OK passed="<<passed<<" realSteam=0\n";return 0;}
@@ -554,6 +621,7 @@ int main(int argc,char** argv){try{
  if(argc!=1)throw std::runtime_error("Unknown readiness diagnostic selection");
  wallpaperHintQueueCases();
  snapshotIngressFailureCases();
+ modeTimeoutStageCases();
 
  const steamsession::Session session{L"X:\\NeverRealSteam",123,0,100};
  steamui::ModeObserver observer;deckysidebar::Runtime decky;

@@ -5,6 +5,7 @@
 #include "custom_touch_glyphs.generated.h"
 #include "custom_touch_stick_artwork.h"
 #include <memory>
+#include <functional>
 #include <string_view>
 namespace ymcc::customtouch {
 inline constexpr UINT kEditorMessage=WM_APP+194;
@@ -35,15 +36,16 @@ inline void setEditorTheme(const std::string& theme){
 inline std::atomic<HWND> editorWindow{nullptr};
 inline UINT_PTR editorTicket=0;inline bool editorArming=true;inline WORD editorPrevious=0;inline int editorDirection=0;inline ULONGLONG editorRepeatAt=0;
 inline sleeppower::SharedPowerV1 editorPower;
+inline std::function<bool()> editorAdmission;
 inline void (*editorFeedback)(std::wstring_view,const sleeppower::SharedPowerV1&)=nullptr;
-inline bool editorPowerCurrent(){return powerCurrent&&powerCurrent(editorPower);}
+inline bool editorPowerCurrent(){return powerCurrent&&powerCurrent(editorPower)&&(!editorAdmission||editorAdmission());}
 inline void emitEditorFeedback(std::wstring_view cue,const sleeppower::SharedPowerV1& power){
     if(editorFeedback&&powerCurrent&&powerCurrent(power))editorFeedback(cue,power);
 }
 inline Json originalPositions;
 inline RECT monitor{};inline unsigned long long refreshEpoch=0;
 inline DWORD error=0;inline std::string selected,dragId;inline UINT32 dragContact=0;inline POINT dragOffset{};inline bool dragChanged=false;
-inline bool (*save)(const Json&,const Json&)=nullptr;
+inline bool (*save)(const Json&,const Json&,const std::function<bool()>&)=nullptr;
 inline void (*changed)()=nullptr;inline void (*showOwner)(bool)=nullptr;
 inline bool (*resumeDisplayAfterEditing)()=nullptr;
 inline bool dryRun=false;
@@ -400,15 +402,16 @@ inline void retireEditorToolbar(){
 inline void refreshAfterEditing(){if(!resumeDisplayAfterEditing||!resumeDisplayAfterEditing())ymcc::screenpads::refresh();}
 inline bool finish(bool commit,bool restoreOwner=true){
     if(!editing.load())return false;
+    const auto power=editorPower;
+    if(commit&&!editorPowerCurrent())return false;
     if(commit&&config["positions"]!=originalPositions){
-        if(!editorPowerCurrent())return false;
         Json expected=config;expected["positions"]=originalPositions;
-        if(!save||!save(config,expected)){if(editorLabel)SetWindowTextW(editorLabel,L"保存失败，请重试或取消");return false;}
+        if(!save||!save(config,expected,editorPowerCurrent)){if(editorLabel&&editorPowerCurrent())SetWindowTextW(editorLabel,L"保存失败，请重试或取消");return false;}
     }
     if(!commit)config["positions"]=originalPositions;
-    editing.store(false);editorWindow.store(nullptr);++editorTicket;dragContact=0;dragId.clear();dragChanged=false;release();
+    editing.store(false);editorAdmission={};editorWindow.store(nullptr);++editorTicket;dragContact=0;dragId.clear();dragChanged=false;release();
     retireEditorToolbar();editorLabel=nullptr;
-    refreshAfterEditing();if(restoreOwner&&showOwner)showOwner(true);if(changed)changed();return true;
+    refreshAfterEditing();if(restoreOwner&&powerCurrent&&powerCurrent(power)&&showOwner)showOwner(true);if(changed)changed();return true;
 }
 inline void editorButtons(WORD buttons,short x,short y,ULONGLONG now){
     const HWND h=editorWindow.load();if(!editing.load()||!h)return;
@@ -421,12 +424,14 @@ inline void editorButtons(WORD buttons,short x,short y,ULONGLONG now){
     if(direction&&(direction!=editorDirection||now>=editorRepeatAt)){PostMessageW(h,kEditorMessage,direction,(LPARAM)editorTicket);editorRepeatAt=now+(direction!=editorDirection?300:90);}editorDirection=direction;
 }
 inline void editorCommand(unsigned command){
-    if(!editing.load()||!editorWindow.load()||!editorPowerCurrent()||command<1||command>9)return;
+    if(!editing.load()||!editorWindow.load()||command<1||command>9)return;
+    if(command!=2&&!editorPowerCurrent())return;
     if(dragContact&&command!=2)return;
     const auto power=editorPower;
     if(command<=2){
         const bool changed=command==1&&config["positions"]!=originalPositions;
-        if(finish(command==1))emitEditorFeedback(changed?L"DefaultOk":L"HideModal",power);
+        const auto admission=editorAdmission;
+        if(finish(command==1)&&(!admission||admission()))emitEditorFeedback(changed?L"DefaultOk":L"HideModal",power);
         return;
     }
     if(command==3){
@@ -511,14 +516,15 @@ inline LRESULT CALLBACK editorProc(HWND h,UINT message,WPARAM w,LPARAM l){
     if(message==WM_KEYDOWN){const unsigned action=w==VK_RETURN?1:w==VK_ESCAPE?2:w=='R'?3:w==VK_PRIOR?4:w==VK_NEXT?5:w==VK_LEFT?6:w==VK_RIGHT?7:w==VK_UP?8:w==VK_DOWN?9:0;if(action){if(h==editorWindow.load())editorCommand(action);return 0;}}
     return DefWindowProcW(h,message,w,l);
 }
-inline bool begin(const sleeppower::SharedPowerV1* activation=nullptr){
+inline bool begin(const sleeppower::SharedPowerV1* activation=nullptr,std::function<bool()> admission={}){
     if(!live.load()||editing.load()||ymcc::screenpads::inputTeardown||!ymcc::screenpads::sharedInputAllowed())return false;
-    if(!capturePower||!powerCurrent||!capturePower(editorPower))return false;
+    if(!capturePower||!powerCurrent||!capturePower(editorPower)||(admission&&!admission()))return false;
+    editorAdmission=std::move(admission);
     originalPositions=config["positions"];ymcc::screenpads::release();editing.store(true);ymcc::screenpads::autoHideSync();ymcc::screenpads::refresh();++editorTicket;editorArming=true;editorPrevious=0;editorDirection=0;selected=config["keys"].empty()?"summon-y":config["keys"][0]["id"].get<std::string>();
     WNDCLASSW wc{};wc.lpfnWndProc=editorProc;wc.hInstance=ymcc::screenpads::instance;wc.lpszClassName=L"YeManCustomTouchEditor";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){const auto failure=GetLastError();finish(false,false);error=failure;return false;}
     toolbar=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,wc.lpszClassName,L"调整触控位置",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
-    if(!toolbar){const DWORD failure=GetLastError();editing.store(false);refreshAfterEditing();error=failure;return false;}
+    if(!toolbar){const DWORD failure=GetLastError();editing.store(false);editorAdmission={};refreshAfterEditing();error=failure;return false;}
     editorLabel=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,toolbar,(HMENU)(INT_PTR)100,wc.hInstance,nullptr);
     const wchar_t* labels[]={L"A 保存",L"B 取消",L"X 重置默认位置"};bool controlsReady=editorLabel!=nullptr;
     for(int i=0;i<3;++i)controlsReady=CreateWindowW(L"BUTTON",labels[i],WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,1,1,toolbar,(HMENU)(INT_PTR)(i+1),wc.hInstance,nullptr)!=nullptr&&controlsReady;
@@ -532,7 +538,7 @@ inline bool begin(const sleeppower::SharedPowerV1* activation=nullptr){
     if(activation&&sleeppower::samePowerRevocation(*activation,editorPower))emitEditorFeedback(L"ShowModal",editorPower);
     if(changed)changed();return true;
 }
-inline Json state(){const bool target=targetAllowed();bool ready=false;{std::lock_guard<std::mutex> lock(padMutex);ready=transportReady;}return {{"ok",error==0&&live.load()},{"scope","global"},{"config",config},{"editing",editing.load()},
+inline Json state(){const bool target=targetAllowed();bool ready=false;{std::lock_guard<std::mutex> lock(padMutex);ready=transportReady;}return {{"ok",error==0&&live.load()},{"scope","global"},{"config",config},{"editing",editing.load()},{"editorTicket",editing.load()?editorTicket:0},
     {"outputReady",target&&ready},{"settingsSaved",false},{"error",error},{"reason",error?"native-custom-touch-failed":""}};}
 inline bool configure(const Json& value){
     if(!live.load()||ymcc::screenpads::inputTeardown||editing.load())return false;Json next;if(!parse(value,defaults(),next))return false;

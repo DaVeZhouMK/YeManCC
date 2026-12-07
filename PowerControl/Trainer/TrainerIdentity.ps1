@@ -28,8 +28,9 @@ function Resolve-TrainerIdentity([string]$GameName,[string]$ExecutablePath,[stri
     $steam=Get-TrainerSteamIdentity $ExecutablePath
     if($steam){
         if($steam.appId -in @('228980','223850','993090')){throw '该 Steam 条目是工具程序，未自动准备修改器'}
-        $result.aliases=@(Get-TrainerAppIdAliases $steam.appId $steam.name $DatabasePath)
-        $result.method=if(@(Get-GcmCatalogRows $DatabasePath 'translations.json'|Where-Object{[string](Get-TrainerProperty $_ 'steam_id' '') -eq $steam.appId}).Count){'steam-appid'}else{'steam-manifest'}
+        $catalogMatch=$false
+        $result.aliases=@(Get-TrainerAppIdAliases $steam.appId $steam.name $DatabasePath ([ref]$catalogMatch))
+        $result.method=if($catalogMatch){'steam-appid'}else{'steam-manifest'}
         $result.steamAppId=$steam.appId;$result.manifestPath=$steam.manifestPath
         if($result.method -ne 'exact-title'){return $result}
     }

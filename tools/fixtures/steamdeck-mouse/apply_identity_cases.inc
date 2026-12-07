@@ -5,6 +5,7 @@ const auto beginApply=[&](int presence=1){
  published=std::make_shared<ymcc::steamsession::IdentitySnapshot>();published->registryRoot=mockRoot;published->rootReadError=published->accountReadError=published->registeredPidReadError=ERROR_SUCCESS;published->presence=presence;published->session={mockRoot,presence==1?1234u:0u,42,presence==1?100ull:0ull};published->registeredPid=1234;published->processEpoch=published->accountEpoch=1;
  fixtureIdentityRead=[&]()->std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>{reconcilePostGetCheckpoint();applyPostSetCheckpoint();return published;};
  receipts={{"account",42u},{"path",W2U(path)},{"group","77"},{"baseline",145},{"desired",160},{"phase","queued"},{"pending",true},{"error",""}};
+ g_sdmPowerCurrent=sdmCaptureRequestPower(json::object());g_sdmPowerDocument=receipts;
 };
 const auto change=[&](const std::string& field){published=std::make_shared<ymcc::steamsession::IdentitySnapshot>(*published);if(field=="pid"){published->session.pid=published->registeredPid=reconcileRegistryPid=9876;published->session.created=101;++published->processEpoch;}else if(field=="birth"){++published->session.created;++published->processEpoch;}else if(field=="account"){++published->session.account;++published->accountEpoch;}else{published->registryRoot=published->session.root=L"T:\\Steam";++published->processEpoch;}};
 std::vector<std::string> names;

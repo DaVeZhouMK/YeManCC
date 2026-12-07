@@ -42,6 +42,7 @@ if($Publish){
   $packageRoot=Join-Path $projectRoot 'CustomSteamLibrary'
   $manifestPath=Join-Path $packageRoot 'package-manifest.json'
   $manifest=Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-CslShortcutLauncherBuild -ProjectRoot $projectRoot -PackageRoot $packageRoot -Manifest $manifest
   # Fresh child builds must inherit the active mainline release, not a stale source manifest.
   $releaseVersion = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if ([string]$releaseVersion.version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Invalid mainline version for child package' }
@@ -52,6 +53,7 @@ if($Publish){
   $hash=(Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash.ToLowerInvariant()
   Copy-Item -LiteralPath $built -Destination (Join-Path $packageRoot 'CustomSteamLibrary.exe') -Force
   foreach($file in @($manifest.fileIndex)){
+    if ($file.path -ceq $manifest.shortcutLifetimeLauncher) { continue }
     $path=[IO.Path]::GetFullPath((Join-Path $packageRoot ([string]$file.path)))
     if(-not $path.StartsWith($packageRoot+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Host manifest path escaped child package'}
     if(-not (Test-Path -LiteralPath $path -PathType Leaf)){throw "Missing managed child file: $path"}

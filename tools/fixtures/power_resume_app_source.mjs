@@ -16,7 +16,7 @@ export function appPowerResumeSource(app, sleepPlans = null) {
  const until=callbackStart+closing.index+closing[0].length;
  const body=app.slice(callbackStart,callbackStart+closing.index);
  const followupBegin=app.indexOf("// This consumer retains only the exact stages"),followupEnd=app.indexOf("let resumeLifecycleActive",followupBegin);assert(followupBegin>=0&&followupEnd>followupBegin,"APP_RESUME_FOLLOWUP_DECLARATION_UNIQUE");const followupDeclaration=app.slice(followupBegin,followupEnd);
- const observationDeclaration=app.match(/^  let sharedPowerKey = [^\r\n]+;/m)?.[0];assert(observationDeclaration&&app.split(observationDeclaration).length===2,'APP_RESUME_OBSERVATION_DECLARATION_UNIQUE');
+ const observationDeclaration=app.match(/^  let sharedPowerKey = [^\r\n]+;\r?\n  let networkWakeAdmissionRevision = 0;/m)?.[0];assert(observationDeclaration&&app.split(observationDeclaration).length===2,'APP_RESUME_OBSERVATION_DECLARATION_UNIQUE');
  const scopeDeclaration=app.match(/^  let sharedSuspendScope: [^\r\n]+;/m)?.[0];assert(scopeDeclaration&&app.split(scopeDeclaration).length===2,'APP_RESUME_SUSPEND_SCOPE_DECLARATION_UNIQUE');
  const backgroundDeclaration=app.match(/^  let backgroundRefreshOnReady = [^\r\n]+;/m)?.[0];assert(backgroundDeclaration&&app.split(backgroundDeclaration).length===2,'APP_RESUME_BACKGROUND_DECLARATION_UNIQUE');
  const backgroundStart=app.indexOf('let sharedMediaDirty=');
@@ -53,6 +53,7 @@ const subscribeGameTargetReadiness=(callback:any)=>ports.subscribeGameReadiness?
 const fanWakeRequests=new Map();
 const rememberFanWakeRequest=(generation:number)=>{if(!fanWakeRequests.has(generation))fanWakeRequests.set(generation,{generation,cancellationRevision:0});return fanWakeRequests.get(generation);};
 const requestSharedPowerLifecycleReadyConfirmation=(listener:any)=>ports.confirmReady?.(listener)??(()=>{});
+const requestSharedPowerLifecycleReconcile=(reason:string)=>ports.reconcile?.(reason);
 let latestResumeGeneration=0,committedResumeGeneration=0,resumeLifecycleActive=true,resumeWorkAllowed=false;
 ${followupDeclaration}
 let resumeRetryTimer:any=null,resumeVideoTimer:any=null;
@@ -67,6 +68,8 @@ const timers=new Map<number,any>();let nextTimer=0;
 const window={setTimeout(fn:any,_ms:any){const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout(id:any){timers.delete(id);}};
 const clearTimeout=(id:any)=>window.clearTimeout(id);
 const networkAccelerationWake={schedule(g:any){calls.push(['network',g]);},observe(){},cancel(){}};
+// PCIe startup has a separate fixture; keep it inert in the resume scheduler.
+const ensureStartupPcie=(_state:any)=>{};
 // The independent AC/DC performance task uses its own directed fixture.
 const observePowerChangePerformanceRestore=(_state:any)=>{};
 const continueGamepadTdp=(_state:any)=>{};
@@ -101,7 +104,9 @@ const requestFanCommittedResume=(_g:any)=>{ports.fanCommitted?.(_g);};
 const detectPowerModeStable=()=>ports.mode?.()??Promise.resolve('ac');
 const getFloatInfo=()=>({enabled:false});
 const getPerformanceScheduleOwnership=(signal?:AbortSignal)=>ports.ownership?.(signal)??Promise.resolve('none');
-const powerLifecycle={get(){return Promise.resolve(getSharedPowerLifecycle());},completeResume(g:any,_meta:any){calls.push(['commit',g]);return ports.commit?.(g)??Promise.resolve({ok:true});}};
+const powerLifecycle={get(){return Promise.resolve(getSharedPowerLifecycle());},async completeResume(g:any,_meta:any,suspendSerial:any){
+  calls.push(['commit',g]);return {generation:g,suspendSerial,...(await (ports.commit?.(g,suspendSerial)??{ok:true}))};
+}};
 const uiPowerReconciliation={reconcile(){}};
 const resumeTdpDaemonAfterWake=async(required:any)=>{calls.push(['daemon',latestResumeGeneration]);return await (ports.daemon?.(required)??true);};
 const requestGamePolicyTdpReconciliation=(g:any)=>{calls.push(['policy',g]);};

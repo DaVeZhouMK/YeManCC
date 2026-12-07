@@ -14,6 +14,7 @@ import { startTopMonitor, stopTopMonitor, readTopMonitor, setTopMonitorData, top
 import { monitorCpuTemperature } from '@/bridge/monitorSnapshotSignals';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { chooseFolder, currentName, hasFolder, initMusic, playing, togglePlay } from '@/bridge/music';
+import { getSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
@@ -162,10 +163,12 @@ async function onDiscPointer(event: PointerEvent): Promise<void> {
   if (event.pointerType !== 'mouse' && event.pointerType !== 'touch') return;
   if (!mounted || topGamepadModal(document) || openGamepadDropdown(null)) return;
   const power = captureKeyFeedbackActivationPower(event);
+  const musicScope = sharedPowerOperationKey(getSharedPowerLifecycle());
   (event.currentTarget as HTMLElement | null)?.blur();
 
   // 等待 native 完成默认 QQ/网易云目录探测，避免程序刚启动时误弹提示。
   await initMusic();
+  if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== musicScope) return;
   if (!mounted || folderNoticeOpen.value || topGamepadModal(document) || openGamepadDropdown(null)) return;
   if (!hasFolder.value) {
     await openFolderNotice(power);

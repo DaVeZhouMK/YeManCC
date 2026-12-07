@@ -1,6 +1,7 @@
 import { invoke } from './ipc';
 import { normalizeBackgroundPosition, type BackgroundPosition } from './backgroundPosition';
-import { getUiSetting, setUiSettings, setUiWallpaperPosition } from './uiSettings';
+import { getUiSetting, setUiWallpaperPosition, setUiWallpaperTuning, refreshUiWallpaperTuning } from './uiSettings';
+import type { SharedPowerWriteScope } from './powerLifecycleState';
 
 export const DEFAULT_BACKGROUND_VIDEO_PATH = 'C:\\SOFT\\YeMan\\Demo\\MP4\\SteamDeck.mp4';
 
@@ -69,10 +70,12 @@ function normalizeBackgroundBlur(value: number): number {
 export const backgroundGet = () => invoke<BackgroundState>('background.get');
 export const backgroundReadSelection = () => invoke<BackgroundState>('background.get', { withSelector: true });
 
-export const backgroundInstall = (source: string, expectedSelector: string) =>
-  invoke<BackgroundState>('background.install', { source, expectedSelector }, { timeoutMs: 30000 });
+export type BackgroundSelectionPower = { powerScope: SharedPowerWriteScope; powerPublicationRevision: number };
+export const backgroundInstall = (source: string, expectedSelector: string, power: BackgroundSelectionPower) =>
+  invoke<BackgroundState>('background.install', { source, expectedSelector, ...power }, { timeoutMs: 30000 });
 
-export const backgroundClear = (expectedSelector: string) => invoke<BackgroundState>('background.clear', { expectedSelector });
+export const backgroundClear = (expectedSelector: string, power: BackgroundSelectionPower) =>
+  invoke<BackgroundState>('background.clear', { expectedSelector, ...power });
 
 export const dynamicBackgroundGet = () => invoke<DynamicBackgroundState>('dynamicBackground.get');
 
@@ -82,8 +85,10 @@ export const dynamicBackgroundInstallUrl = (
   appId: number,
   gameName: string,
   sourceType: string,
+  power: BackgroundSelectionPower,
   target?: DynamicBackgroundTarget,
 ) => invoke<DynamicBackgroundState>('dynamicBackground.installUrl', {
+  ...power,
   source,
   kind,
   appId,
@@ -99,9 +104,11 @@ export const dynamicBackgroundInstallOnline = (
   appId: number,
   gameName: string,
   sourceType: string,
+  power: BackgroundSelectionPower,
   kind: BackgroundKind = 'video',
   target?: DynamicBackgroundTarget,
 ) => invoke<DynamicBackgroundState>('dynamicBackground.installOnline', {
+  ...power,
   source,
   fallbackUrls,
   appId,
@@ -112,7 +119,7 @@ export const dynamicBackgroundInstallOnline = (
   processCreated: target?.processCreated || '',
 });
 
-export const dynamicBackgroundClear = () => invoke<DynamicBackgroundState>('dynamicBackground.clear');
+export const dynamicBackgroundClear = (power: BackgroundSelectionPower) => invoke<DynamicBackgroundState>('dynamicBackground.clear', power);
 
 export function getBackgroundOpacity(): number {
   return normalizeBackgroundOpacity(Number(getUiSetting('backgroundOpacity')));
@@ -122,12 +129,6 @@ export function previewBackgroundOpacity(value: number): number {
   const opacity = normalizeBackgroundOpacity(value);
   window.dispatchEvent(new CustomEvent('background:opacity-changed', { detail: { opacity } }));
   return opacity;
-}
-
-export async function setBackgroundOpacity(value: number): Promise<number> {
-  const opacity = normalizeBackgroundOpacity(value);
-  await setUiSettings({ backgroundOpacity: opacity });
-  return getBackgroundOpacity();
 }
 
 export function getBackgroundBlur(): number {
@@ -140,11 +141,8 @@ export function previewBackgroundBlur(value: number): number {
   return blur;
 }
 
-export async function setBackgroundBlur(value: number): Promise<number> {
-  const blur = normalizeBackgroundBlur(value);
-  await setUiSettings({ backgroundBlur: blur });
-  return getBackgroundBlur();
-}
+export const saveBackgroundTuning = setUiWallpaperTuning;
+export const refreshBackgroundTuning = refreshUiWallpaperTuning;
 
 export function getBackgroundPosition(): BackgroundPosition {
   return normalizeBackgroundPosition({ x: getUiSetting('backgroundPositionX'), y: getUiSetting('backgroundPositionY') });

@@ -73,8 +73,14 @@ export function optimizeManagedReceipt(source){
  const before='await JsonSerializer.SerializeAsync(stream, receipt, new JsonSerializerOptions { WriteIndented = true }).ConfigureAwait(false);';
  const after='if (Environment.GetEnvironmentVariable("YMCC_FIXTURE_RECEIPT_PARITY") == "1") ManagedFixtureReceiptJson.WriteAndCompare(stream, receipt); else ManagedFixtureReceiptJson.Write(stream, receipt);';
  assert.equal(source.split(before).length,2,'Exactly one original fixture receipt writer');
- assert(source.includes('new FileStream(options.Receipt, FileMode.CreateNew, FileAccess.Write, FileShare.None)'),'Owned exclusive fresh receipt stream required');
- assert(source.includes('await stream.FlushAsync().ConfigureAwait(false);'),'Original final receipt flush required');
+ const open='using var stream = new FileStream(options.Receipt, FileMode.CreateNew, FileAccess.Write, FileShare.None);';
+ const flush='await stream.FlushAsync().ConfigureAwait(false);';
+ assert.equal(source.split(open).length,2,'Exactly one owned exclusive fresh receipt stream required');
+ assert.equal(source.split(flush).length,2,'Exactly one original receipt flush required');
+ const openEnd=source.indexOf(open)+open.length, writeStart=source.indexOf(before), flushStart=source.indexOf(flush);
+ assert(writeStart>=openEnd && flushStart>=writeStart+before.length &&
+   !source.slice(openEnd,writeStart).trim() && !source.slice(writeStart+before.length,flushStart).trim(),
+   'Original receipt open, write and flush must remain adjacent and ordered');
  assert(!source.includes('class ManagedFixtureReceiptJson'),'Fixture receipt writer already present');
  const text=source.replace(before,after)+receiptWriter;
  const restore=value=>{assert.equal(value.split(after).length,2);assert(value.endsWith(receiptWriter),'Exact appended receipt writer required');const restored=value.slice(0,-receiptWriter.length).replace(after,before);assert.equal(hash(restored),hash(source));return restored;};

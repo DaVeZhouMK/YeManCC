@@ -20,6 +20,7 @@ export const typedIds = Object.freeze({
  descendants: 'native.typed-stalled-binding-descendants-stop-before-release',
  ready: 'native.typed-ready-rebind-keeps-original-owned-loader',
  retained: 'native.typed-retained-ready-rebind-never-starts-loader',
+ initialModePrewarm: 'native.typed-initial-mode-prewarm',
  preparation: 'native.typed-preparation-rechecks-admission-before-binding',
  s0Owned: 'native.typed-s0-intent-ready-owned',
  s0Retained: 'native.typed-s0-intent-ready-retained',

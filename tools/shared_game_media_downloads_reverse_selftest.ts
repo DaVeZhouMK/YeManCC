@@ -1,11 +1,12 @@
 import {strict as assert} from 'node:assert';
 import {downloadDescription,MediaDownloads} from '../src/bridge/gameMediaDownloads';
 import {SharedGameMedia} from '../src/bridge/sharedGameMedia';
+import {createSharedPowerLifecycleSource} from '../src/bridge/powerLifecycleState';
 const powerPublications=new WeakMap<EventTarget,number>();
 function nativePower(bus:EventTarget,phase:'ready'|'suspending',generation:number,flags:Record<string,unknown>={}){const revision=(powerPublications.get(bus)||0)+1;powerPublications.set(bus,revision);bus.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{phase,generation,known:true,hardwareWritesAllowed:phase==='ready',notificationPending:false,publicationRevision:revision,observedNotificationSequence:revision,...flags}}));}
 async function admitFixture(f:ReturnType<typeof fixture>,generation=1){const calls=f.calls.length;nativePower(f.bus,'ready',generation);assert.equal(f.calls.length,calls+1,'current Native Ready needs one fresh download status read');assert.equal(f.calls.at(-1).command,'gameMedia.downloads');f.pending.shift()!.resolve(f.service.state);await tick();}
 const reports:any[]=[];let checks=0;const check=(x:unknown,why:string)=>{checks++;assert.ok(x,why);};const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function fixture(){const bus=new EventTarget();Object.assign(globalThis,{window:bus});let enabled=true;const calls:any[]=[],pending:Array<{resolve:(x:any)=>void;reject:(x:any)=>void}>=[],timers=new Map<number,()=>void>();let timerId=0,listener:((state:any)=>void)|null=null;const service=new MediaDownloads({ready:()=>true,enabled:()=>enabled,threshold:()=>15,listen:callback=>{listener=callback;return()=>{listener=null;};},invoke:((command:string,args:any,options?:{signal?:AbortSignal})=>{calls.push({command,args,signal:options?.signal});return new Promise((resolve,reject)=>pending.push({resolve,reject}));}) as any,schedule:((fn:()=>void)=>{timers.set(++timerId,fn);return timerId;}) as any,cancel:((id:number)=>timers.delete(id)) as any} as any);return{service,bus,calls,pending,timers,setEnabled:(x:boolean)=>enabled=x,emit:(s:any)=>listener?.(s)};}
+function fixture(power?:ReturnType<typeof createSharedPowerLifecycleSource>){const bus=new EventTarget();Object.assign(globalThis,{window:bus});let enabled=true;const calls:any[]=[],pending:Array<{resolve:(x:any)=>void;reject:(x:any)=>void}>=[],timers=new Map<number,()=>void>();let timerId=0,listener:((state:any)=>void)|null=null;const service=new MediaDownloads({ready:()=>true,enabled:()=>enabled,threshold:()=>15,...(power?{subscribePower:power.onSharedPowerLifecycle}:{}),listen:callback=>{listener=callback;return()=>{listener=null;};},invoke:((command:string,args:any,options?:{signal?:AbortSignal})=>{calls.push({command,args,signal:options?.signal});return new Promise((resolve,reject)=>pending.push({resolve,reject}));}) as any,schedule:((fn:()=>void)=>{timers.set(++timerId,fn);return timerId;}) as any,cancel:((id:number)=>timers.delete(id)) as any} as any);return{service,bus,calls,pending,timers,setEnabled:(x:boolean)=>enabled=x,emit:(s:any)=>listener?.(s)};}
 const scenarios:Array<{name:string;fn:()=>Promise<void>}>=[];async function run(name:string,fn:()=>Promise<void>){scenarios.push({name,fn});}
 await run('unchanged-settings-do-not-resubmit',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();for(let i=0;i<100;i++)f.bus.dispatchEvent(new Event('ui-settings:changed'));await tick();check(f.calls.length===1,'unrelated appearance settings trigger redundant native writes/wakes');stop();});
 await run('duplicate-progress-revision-does-not-render',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();let updates=0;const off=f.service.subscribe(()=>updates++);const value={statusRevision:2,enabled:true,phase:'downloading',bytes:50,totalBytes:100};f.emit(value);for(let i=0;i<100;i++)f.emit({...value});check(updates===1,'same authoritative progress revision repeatedly updates the UI');off();stop();});
@@ -255,6 +256,48 @@ await run('interrupted-configuration-waits-for-current-status-and-recovers-after
    check(f.service.state.enabled===false&&f.timers.size===0,'reconciled policy did not settle');
   }finally{stop();for(const p of f.pending)p.resolve({});}
  }
+});
+
+await run('later-same-scope-confirmation-repairs-lost-download-status',async()=>{
+ const listeners=new Map<string,(value:unknown)=>void>();
+ let snapshot={phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
+ const power=createSharedPowerLifecycleSource({read:async()=>({...snapshot}),listen:(name,listener)=>{listeners.set(name,listener);return()=>{listeners.delete(name);};}});
+ const f=fixture(power),stop=f.service.start();
+ const publish=(phase:string,generation:number,sequence:number)=>{
+  snapshot={...snapshot,phase,generation,suspendSerial:generation,observedNotificationSequence:sequence,publicationRevision:sequence,hardwareWritesAllowed:phase==='ready'};
+  listeners.get('power.lifecycleChanged')!(snapshot);
+ };
+ const confirm=async()=>{power.requestSharedPowerLifecycleReconcile('test-native-confirmation');await tick();};
+ const fail=async()=>{f.pending.shift()!.reject(Error('lost status IPC'));await tick();};
+ try{
+  f.pending.shift()!.resolve(readableProgress());await tick();
+  if(f.pending.length){f.pending.shift()!.resolve(readableProgress());await tick();}
+  publish('suspending',2,2);publish('ready',2,3);
+  const before=f.calls.length;
+  await fail();await fail();
+  check(f.calls.length===before+1&&f.timers.size===0,'initial wake read exceeded its original retry or started polling');
+  await confirm();check(f.calls.length===before+2,'first shared confirmation did not start a read');
+  await fail();
+  await confirm();check(f.calls.length===before+2&&f.timers.size===0,'unchanged Ready repeatedly replenished the same recovery attempt');
+  publish('ready',2,4);
+  check(f.calls.length===before+3,'a newer notification did not recover the pending status');
+  publish('ready',2,5);publish('ready',2,6);
+  check(f.pending.length===1&&f.calls.length===before+3,'newer notifications during a read started parallel reads');
+  await fail();check(f.calls.length===before+4,'in-flight notifications did not coalesce to one followup');
+  f.pending.shift()!.resolve(readableProgress(21));await tick();await confirm();
+  check(f.service.state.statusRevision===21&&f.calls.length===before+4&&f.timers.size===0,'successful recovery did not settle the read without polling');
+  publish('suspending',3,7);publish('ready',3,8);
+  const retired=f.pending.shift()!,signal=f.calls.at(-1).signal;
+  await confirm();publish('suspending',4,9);
+  const stopped=f.calls.length;
+  retired.resolve(readableProgress(99));await tick();await confirm();
+  check(signal.aborted&&f.calls.length===stopped&&f.service.state.statusRevision===21,'new suspend let an old status or queued confirmation survive');
+  publish('ready',4,10);
+  const disposed=f.pending.shift()!,disposedSignal=f.calls.at(-1).signal;
+  await confirm();stop();disposed.resolve(readableProgress(100));await tick();await confirm();
+  check(disposedSignal.aborted&&f.calls.length===stopped+1&&f.service.state.statusRevision===21,'disposing let an old status or confirmation survive');
+  check(f.calls.slice(before-1).every(call=>call.command==='gameMedia.downloads'),'status repair replayed a download command');
+ }finally{stop();for(const p of f.pending)p.resolve({});}
 });
 
 const selected:string[]=[];for(let i=2;i<process.argv.length;i++){assert.equal(process.argv[i],'--case','unknown media-recovery option');const name=process.argv[++i];assert.ok(name&&name.trim(),'empty media-recovery selection');assert.ok(!selected.includes(name),'duplicate media-recovery selection');selected.push(name);}

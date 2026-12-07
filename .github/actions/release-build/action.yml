@@ -182,12 +182,6 @@ runs:
       pnpm install --frozen-lockfile
       if ($LASTEXITCODE -ne 0) { throw 'Locked dependency restore failed.' }
     shell: pwsh
-  - name: Generate version sources before bundling release checks
-    if: ${{ inputs.check-only != 'true' }}
-    shell: pwsh
-    run: |
-      node scripts/write-version.mjs
-      if ($LASTEXITCODE -ne 0) { throw 'Version source generation failed.' }
   - name: Verify that the Fan wake and first-click fixes carried forward
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh
@@ -282,10 +276,12 @@ runs:
       if (@($requiredColdStartup | Where-Object { $backgroundPassedNames -cnotcontains $_ }).Count -ne 0) {
         throw 'Fan release check did not cover startup without a Host and cancellation after the claim.'
       }
-  - name: Type check release sources
+  - name: Generate version sources and type check
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh
     run: |
+      node scripts/write-version.mjs
+      if ($LASTEXITCODE -ne 0) { throw 'Version source generation failed.' }
       pnpm run type-check
       if ($LASTEXITCODE -ne 0) { throw 'Release type check failed.' }
   - name: Build and assemble Release

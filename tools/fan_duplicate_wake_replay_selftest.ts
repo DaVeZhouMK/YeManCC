@@ -50,13 +50,51 @@ class ReceiptHost extends NoIoHost{
 }
 async function setup(family='ROGAlly'){
  const h=new ReceiptHost();h.factoryType='HandheldCompanion.Devices.'+family;h.completeResume=true;let generation=1,starts=0,stops=0;
- const l=new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs:0,resumeWaitDeadlineMs:500,readNativeActivity:async()=>null,readNativePowerState:async()=>({generation,phase:'ready',resumeReady:true,inputReady:true,hardwareWritesAllowed:true,hibernateAvailable:true}),launcher:{start:async()=>{starts++;return{pid:1064,executable:'inert.exe'};},stop:async()=>{stops++;}}});
+ let observeState: ((state: string) => void) | undefined;
+ const l=new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs:0,resumeWaitDeadlineMs:500,readNativeActivity:async()=>null,readNativePowerState:async()=>({generation,phase:'ready',resumeReady:true,inputReady:true,hardwareWritesAllowed:true,hibernateAvailable:true}),onState:state=>observeState?.(state),launcher:{start:async()=>{starts++;return{pid:1064,executable:'inert.exe'};},stop:async()=>{stops++;}}});
  l.setPowerGeneration(1);l.observePowerBoundary('resume-ready',1);await l.start();await l.apply(curve);
  const publishReady=async(g:number)=>{generation=g;l.setPowerGeneration(g);l.observePowerBoundary('suspending',g);await h.suspend();await h.resume({generation:g});l.observePowerBoundary('resuming',g);l.observePowerBoundary('resume-ready',g);};
  const wake=async(g:number,entry:'resume'|'committed'='resume')=>{generation=g;l.setPowerGeneration(g);l.observePowerBoundary('suspending',g);await h.suspend();await l.suspend();await h.resume({generation:g});l.observePowerBoundary('resuming',g);l.observePowerBoundary('resume-ready',g);if(entry==='committed')await l.resumeAfterCommittedPowerWake(g);else await l.resume();};
- await wake(2);return{h,l,wake,publishReady,count:()=>h.calls.filter(c=>c==='enable').length,counts:()=>({starts,stops})};
+ await wake(2);return{h,l,wake,publishReady,observeState:(fn?: (state: string) => void)=>{observeState=fn;},count:()=>h.calls.filter(c=>c==='enable').length,counts:()=>({starts,stops})};
 }
 const cases:{name:string,ok:boolean,error?:string,evidence?:unknown}[]=[];async function check(name:string,run:()=>Promise<unknown>){try{const evidence=await run();cases.push({name,ok:true,evidence});}catch(e){cases.push({name,ok:false,error:String(e)});}}
+await check('Native Ready returns false after the replay state observer advances power', async()=>{
+ const f=await setup();
+ await f.publishReady(3);
+ const before=f.count();
+ let advanced=false;
+ f.observeState(state=>{
+  if(state==='awaiting-control'&&!advanced){advanced=true;f.l.setPowerGeneration(4);}
+ });
+ try {
+  const result=await f.l.resumeAfterNativeReady(3);
+  assert(advanced,'the old replay must reach the state observer');
+  assert.equal(result,false,'old Native Ready returned a successful completion');
+  assert.equal(f.count(),before,'stale replay must not write');
+  await f.wake(4);
+  assert.equal(f.count(),before+1);
+  assert.equal(f.h.writtenGenerations.at(-1),4);
+ } finally { f.observeState(); await f.l.close(); }
+});
+await check('wake state publication cannot borrow a newly staged curve', async()=>{
+ const f=await setup();
+ try {
+  await f.publishReady(3);
+  const before=f.count();
+  let staged=false;
+  f.observeState(state=>{
+   if(state==='awaiting-control'&&!staged){staged=true;f.l.stagePendingControlCurve(newer);}
+  });
+  const outcome=await f.l.resume().then(()=>null,error=>String(error));
+  assert(staged,'state subscriber must stage an intent during the old resume');
+  assert.equal(f.count(),before,'retired resume sent a write using the successor curve');
+  assert(outcome===null||/FAN_CONTROL_INTENT_SUPERSEDED/.test(outcome),String(outcome));
+  f.observeState();
+  await f.l.apply(newer);
+  assert.equal(f.count(),before+1);
+  assert.deepEqual(f.h.written.at(-1),newer);
+ } finally { f.observeState(); await f.l.close(); }
+});
 for(const family of ['ROGAlly','ClawCG3EM','GPDWin5','OneXPlayerX1Mini'])await check(family+': F5, committed wake and late Ready replay exactly once',async()=>{const f=await setup(family);try{assert.equal(f.count(),2,'one initial enable and one actual wake replay');const reads=f.h.calls.filter(c=>c==='state').length;f.l.observePowerBoundary('resumed',2);await f.l.resumeAfterCommittedPowerWake(2);assert.equal(f.count(),2,'committed fallback rewrote an already proven current curve');f.l.observePowerBoundary('resume-ready',2);await f.l.resume();assert.equal(f.count(),2,'late Ready rewrote the same current curve');assert.equal(f.l.state,'ready');assert.equal(f.l.coordinatorSnapshot.phase,'ready');assert.equal(f.h.writes,true);assert.equal(f.counts().starts,1);return{enables:f.count(),additionalStateReads:f.h.calls.filter(c=>c==='state').length-reads,counts:f.counts()};}finally{await f.l.close();}});
 for(const action of ['apply','preset'])await check('same-curve manual '+action+' still reaches a real write after duplicate wakes',async()=>{const f=await setup();try{f.l.observePowerBoundary('resume-ready',2);await f.l.resume();const before=f.count();if(action==='apply')await f.l.apply(curve);else await f.l.applyPreset('aggressive',curve);assert.equal(f.count(),before+1,'manual operation was incorrectly deduplicated');assert.deepEqual(f.h.written.at(-1),curve);}finally{await f.l.close();}});
 await check('new real sleep needs a new replay even with the identical curve',async()=>{const f=await setup();try{const before=f.count();await f.wake(3);assert.equal(f.count(),before+1,'earlier successful generation blocked the next real recovery');assert.equal(f.l.coordinatorSnapshot.powerGeneration,3);}finally{await f.l.close();}});

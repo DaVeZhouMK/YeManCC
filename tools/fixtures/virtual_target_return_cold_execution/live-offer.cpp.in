@@ -1,0 +1,124 @@
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+
+static std::uint64_t power = 7;
+static struct Intent {
+    std::uint64_t value = 9;
+    std::uint64_t revision() const { return value; }
+} g_inputHostRecoveryIntent;
+static std::atomic<bool> g_inputHostVirtualIntentWriters{false}, g_exitRequested{false},
+    g_inputCaptureStop{false}, g_inputHostPowerAdmissionRevoked{false}, g_inputReady{true};
+static bool exitFence = false, writesAllowed = true, virtualAllowed = true;
+static std::uint64_t currentPowerGeneration() { return power; }
+static bool inputHostExitFenceRaised() { return exitFence; }
+static bool hardwareWriteAllowed() { return writesAllowed; }
+static bool sgVirtualWriterAllowedNow() { return virtualAllowed; }
+
+#include "production.inc"
+
+static int runAdmissionChecks() {
+    int failed = 0, checks = 0;
+    auto check = [&](const char* name, bool expected, bool got) {
+        ++checks;
+        if (expected != got) { ++failed; std::fprintf(stderr, "FAIL %s\n", name); }
+    };
+    auto allowed = [] { return win5PsLiveReclaimAllowed(7, 9); };
+    check("current and ready", true, allowed());
+    check("zero generation", false, win5PsLiveReclaimAllowed(0, 9));
+    check("zero intent", false, win5PsLiveReclaimAllowed(7, 0));
+    power = 8; check("retired generation", false, allowed()); power = 7;
+    g_inputHostRecoveryIntent.value = 10; check("retired intent", false, allowed()); g_inputHostRecoveryIntent.value = 9;
+    g_inputHostVirtualIntentWriters = true; check("intent writer", false, allowed()); g_inputHostVirtualIntentWriters = false;
+    g_exitRequested = true; check("exit requested", false, allowed()); g_exitRequested = false;
+    g_inputCaptureStop = true; check("capture stopping", false, allowed()); g_inputCaptureStop = false;
+    g_inputHostPowerAdmissionRevoked = true; check("power revoked", false, allowed()); g_inputHostPowerAdmissionRevoked = false;
+    g_inputReady = false; check("input not ready", false, allowed()); g_inputReady = true;
+    exitFence = true; check("exit fence", false, allowed()); exitFence = false;
+    writesAllowed = false; check("hardware write denied", false, allowed()); writesAllowed = true;
+    virtualAllowed = false; check("virtual write denied", false, allowed()); virtualAllowed = true;
+    check("current after controls", true, allowed());
+    std::printf("checks=%d failures=%d\n", checks, failed);
+    return failed || checks != 14;
+}
+namespace fspath=std::filesystem;
+namespace duty {
+struct Pin { std::vector<std::string> hidInstanceIds; std::string sdkRootInstanceId; };
+struct Obligation { int origin; std::optional<Pin> acceptedPsPin; };
+struct Record { std::string machineBinding; std::vector<Obligation> obligations; };
+enum class RecordRole { PsWitness, PsLegacyFence };
+static bool revokeOnRead=false;
+static std::vector<RecordRole> reads;
+static RecordRole load(const std::wstring&,const std::string&,RecordRole role) {
+    reads.push_back(role);
+    if(revokeOnRead) g_inputHostPowerAdmissionRevoked=true;
+    return role;
+}
+static bool sameOrigin(int a,int b){return a==b;}
+namespace psReclaimClaim { static bool named=true; static bool names(const Obligation&){return named;} }
+namespace psReclaimPnp {
+enum class Route { None, Legacy, Witness };
+static Route selected=Route::Witness;
+static Route selectRoute(const Record&,const Obligation&,RecordRole,RecordRole,int){return selected;}
+}
+}
+using Route=duty::psReclaimPnp::Route;
+struct Win5PsReclaimWork {
+    std::uint64_t ticket,power,intent,deadline;
+    std::string persona;
+    int boot;
+    std::wstring witness,fence;
+    duty::Record ledger;
+    std::vector<std::string> ids;
+    Route route;
+    bool liveQuarantine;
+    std::size_t groupIndex;
+    std::atomic<bool> pnpMayHaveIssued{false};
+};
+struct Session {
+    duty::Record ledger{"windows-machine-guid:fixture",{{1,duty::Pin{{"hid-a","hid-b"},"root"}}}};
+    bool ready() const {return true;}
+    const duty::Record* record() const {return &ledger;}
+} session;
+static struct {Session* session; std::wstring path;} state{&session,L"private/record.json"};
+static bool psRunning=false,eliteRunning=false,exact=true,quiet=true;
+static bool win5PsReclaimRunningLocked(){return psRunning;}
+static bool win5EliteReclaimRunningLocked(){return eliteRunning;}
+static bool physicalWritersQuiescent(){return quiet;}
+static const duty::Obligation* win5PsCurrentQuarantineGroup(const duty::Record& r){return exact?&r.obligations.front():nullptr;}
+static int bootModeStartupIdentity(){return 42;}
+static std::uint64_t inputHostStartProtectionNow(){return 100;}
+static std::shared_ptr<Win5PsReclaimWork> win5PsReclaimWork;
+static unsigned submitted=0;
+static bool submitWin5PsReclaim(std::shared_ptr<Win5PsReclaimWork> w){++submitted;win5PsReclaimWork=std::move(w);return true;}
+#include "offer.inc"
+
+int main(){
+    const int admission = runAdmissionChecks();
+    int checks=0, failures=0;
+    auto check=[&](const char* name,bool ok){++checks;if(!ok){++failures;std::fprintf(stderr,"FAIL %s\n",name);}};
+    auto offer=[](){duty::reads.clear();offerWin5PsLiveQuarantineReclaim();};
+    psRunning=true;offer();check("PS worker active",submitted==0&&duty::reads.empty());psRunning=false;
+    eliteRunning=true;offer();check("Elite worker active",submitted==0&&duty::reads.empty());eliteRunning=false;
+    exact=false;offer();check("no exact group",submitted==0&&duty::reads.empty());exact=true;
+    quiet=false;offer();check("physical writer open",submitted==0&&duty::reads.empty());quiet=true;
+    duty::psReclaimPnp::selected=Route::Legacy;offer();check("legacy not offered live",submitted==0);duty::psReclaimPnp::selected=Route::Witness;
+    duty::revokeOnRead=true;offer();check("revocation during route read",submitted==0);duty::revokeOnRead=false;g_inputHostPowerAdmissionRevoked=false;
+    offer();check("witness submits once",submitted==1&&win5PsReclaimWork!=nullptr);
+    check("both sidecar roles read",duty::reads==std::vector<duty::RecordRole>{duty::RecordRole::PsWitness,duty::RecordRole::PsLegacyFence});
+    if(auto w=win5PsReclaimWork){
+        check("exact work fields",w->ticket==0&&w->power==7&&w->intent==9&&w->deadline==5100&&w->persona=="dualsense-edge"&&w->boot==42&&w->route==Route::Witness&&w->liveQuarantine&&w->groupIndex==0&&w->ledger.obligations.at(0).origin==1&&w->ids==std::vector<std::string>{"hid-a","hid-b","root"});
+        offer();check("same generation duplicate",submitted==1&&duty::reads.empty());
+        w->pnpMayHaveIssued=true;++power;++g_inputHostRecoveryIntent.value;
+        offer();check("possible issuance survives generation change",submitted==1&&duty::reads.empty());
+        w->pnpMayHaveIssued=false;
+        offer();check("no issuance permits new generation",submitted==2&&win5PsReclaimWork->power==8&&win5PsReclaimWork->intent==10);
+    }
+    std::printf("checks=%d failures=%d\n",checks,failures);
+    return failures || checks != 12 || admission;
+}

@@ -5,7 +5,7 @@ $OutputRoot=[IO.Path]::GetFullPath($OutputRoot);New-Item -ItemType Directory -Pa
 $vc='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 $lines=& $env:ComSpec /d /s /c "`"$vc`" >nul && set";if($LASTEXITCODE -ne 0){throw 'vcvars failed'}
 foreach($line in $lines){if($line -match '^([^=]+)=(.*)$'){[Environment]::SetEnvironmentVariable($matches[1],$matches[2],'Process')}}
-$files=@('native\input_idle_diagnostics.h','native\input_idle_windows.h','native\input_idle_windows_json.h','tools\controller_idle_core_selftest.cpp','tools\controller_idle_probe.cpp')
+$files=@('native\input_idle_diagnostics.h','native\input_idle_scope.h','native\input_idle_windows.h','native\input_idle_windows_json.h','tools\controller_idle_core_selftest.cpp','tools\controller_idle_probe.cpp')
 $before=@($files|ForEach-Object{Get-FileHash -LiteralPath (Join-Path $root $_) -Algorithm SHA256|Select-Object Path,Hash})
 $common=@('/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/DNDEBUG',"/I$root\deps\json")
 & cl.exe @common "$root\tools\controller_idle_core_selftest.cpp" ("/Fo$OutputRoot\core.obj") ("/Fe$OutputRoot\controller-idle-core.exe") /link /SUBSYSTEM:CONSOLE user32.lib PowrProf.lib

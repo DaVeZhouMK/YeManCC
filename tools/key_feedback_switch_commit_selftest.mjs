@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { preparePerformanceEvidence } from './fixtures/performance_entry_evidence.mjs';
 
 const root = process.cwd();
 const require = createRequire(path.join(root, 'package.json'));
@@ -13,9 +14,17 @@ const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
 const ts = require('typescript');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const { chromium } = createRequire(path.join(runtime, '_feedback-switch.cjs'))('playwright');
-assert(process.argv[2], 'Supply a fresh evidence path');
+const destination = process.argv[2];
+assert(destination && (destination === '--stdout-only' || !destination.startsWith('--')), 'Supply a fresh evidence path or --stdout-only');
+const writeEvidence = preparePerformanceEvidence(destination === '--stdout-only' ? undefined : destination, 'results.json');
 const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
 const sleepProtectionOnly = process.argv.includes('--sleep-protection-only');
+const sleepButtonS4Only = process.argv.includes('--sleep-button-s4-only');
+const sleepCapabilitiesOnly = process.argv.includes('--sleep-capabilities-only');
+const sleepPlanChoicesOnly = process.argv.includes('--sleep-plan-choices-only');
+const sleepTimeoutReconcileOnly = process.argv.includes('--sleep-timeout-reconcile-only');
+const sleepButtonReconcileOnly = process.argv.includes('--sleep-button-reconcile-only');
+const hibernateReconcileOnly = process.argv.includes('--hibernate-reconcile-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const startupToolsOnly = process.argv.includes('--startup-tools-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
@@ -25,11 +34,17 @@ const rtssFeedbackOnly = process.argv.includes('--rtss-feedback-only');
 const wallpaperPositionOnly = process.argv.includes('--wallpaper-position-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
 const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-boundary='))?.slice('--hibernate-boundary='.length);
-if (hibernateBoundary !== undefined) assert(['synthetic','covered','late'].includes(hibernateBoundary));
+const hibernateBoundaryModes = ['synthetic','covered','late','scope-changed'];
+if (hibernateBoundary !== undefined) assert(hibernateBoundary === 'all' || hibernateBoundaryModes.includes(hibernateBoundary));
 const hibernateSizeCase = process.argv.find(arg => arg.startsWith('--hibernate-size='))?.slice('--hibernate-size='.length);
-if (hibernateSizeCase !== undefined) assert(['cancel','unchanged','save','failed','touch','stale','refresh'].includes(hibernateSizeCase));
-const out = path.resolve(process.argv[2]);
-fs.mkdirSync(out);
+const hibernateSizeModes = ['cancel','unchanged','save','failed','touch','stale','refresh','reduced','read-retired','write-retired'];
+if (hibernateSizeCase !== undefined) assert(hibernateSizeCase === 'all' || hibernateSizeModes.includes(hibernateSizeCase));
+function verifyHibernateSizeCases(selection, cases) {
+  if (selection === undefined) return;
+  const modes = selection === 'all' ? hibernateSizeModes : [selection];
+  const expected = [720,800].flatMap(height => modes.map(mode => `Hibernate size ${mode} at 1280x${height}`));
+  assert.deepEqual(cases, expected, 'Hibernate size fixture must complete every selected case in order');
+}
 
 const settingsSource = parse(fs.readFileSync(path.join(root, 'src/views/SettingsView.vue'), 'utf8')).descriptor;
 const settingsScript = ts.createSourceFile('settings.ts', settingsSource.scriptSetup.content, ts.ScriptTarget.Latest, true);
@@ -139,12 +154,18 @@ const mocks = {
     export const FAN_FORCE_PREVIEW=new URLSearchParams(location.search).has('fanReset'),getFanPresetCurve=()=>structuredClone(curve),getFanFeatureSettings=()=>({configured:true,preset:'balanced',nodes:getFanPresetCurve(),presetCurves:{balanced:getFanPresetCurve()},motionEnabled:false});
     export const recordFanHandshake=async()=>{},saveFanCurve=async()=>window.fixture.effect('curve'),saveFanPresetSelection=async()=>{await window.fixture.effect('preset');return curve.map(n=>({...n,dutyPercent:Math.max(15,n.dutyPercent)}));},setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
   '@/bridge/powerLifecycleState': `export function onSharedPowerLifecycle(callback,options){
+      if(['wallpaper','rtss','sleep-guard'].includes(new URLSearchParams(location.search).get('page'))){
+        const listener=()=>callback(getSharedPowerLifecycle());
+        window.addEventListener('fixture:power',listener);
+        return ()=>window.removeEventListener('fixture:power',listener);
+      }
       if(!options?.onFanSuspending)return ()=>{};
       window.fixture.publishFanPower=callback;return ()=>{delete window.fixture.publishFanPower;};
     }
     export const isSharedFanSuspendSuperseded=()=>false,isUiPowerReady=p=>p?.ready===true,
+    sharedPowerWriteScope=p=>p?.ready?[p.gen,p.serial,p.sequence]:null,
     sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined,
-    getSharedPowerLifecycle=()=>window.fixture.power,isSharedPowerLifecycleAdmitted=p=>p?.ready===true,requestSharedPowerLifecycleReconcile=()=>{};`,
+    getSharedPowerLifecycle=()=>{const p=window.fixture.power;return {...p,generation:p.gen,suspendSerial:p.serial,observedNotificationSequence:p.sequence};},isSharedPowerLifecycleAdmitted=p=>p?.ready===true,requestSharedPowerLifecycleReconcile=()=>{};`,
   'sleep-power': `export const getSharedPowerLifecycle=()=>window.fixture.power;
     export const sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined;
     export function onSharedPowerLifecycle(fn){fn(getSharedPowerLifecycle());return window.fixture.listen('fixture:power',()=>fn(getSharedPowerLifecycle()));}
@@ -157,11 +178,29 @@ const mocks = {
     ${staticWakeBridge}
     export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({powerAdmission:captureStaticWakeAdmission()});
     ${sleepGuardBridge}
-    export const getPowerBtnIdx=async ac=>{const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
-    export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)return {saved:false};f().sleepButtons[ac?'ac':'dc']=value;return {saved:true,applied:false};}
-    export const getActiveScheme=async()=>PW.YEMAN,reactivateCurrentScheme=async()=>{};
-    export const readHibernateState=async()=>({enabledKnown:true,enabled:f().hibernateEnabled,supportedKnown:true,supported:true});
-    export async function setHibernate(on){await f().effect('hibernate');f().hibernateEnabled=on;return {exitCode:0};}
+    export const getPowerBtnIdx=async ac=>{f().buttonReads.push([ac,f().power.sequence]);const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
+    export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)return {saved:false};f().sleepButtons[ac?'ac':'dc']=value;if(f().lostButtonAck)throw Error('fixture timeout after commit');return {saved:true,applied:false};}
+    export const getActiveScheme=async()=>PW.YEMAN,reactivateCurrentScheme=async()=>{
+      const fail=f().failActivation;
+      f().schemeActivations++;
+      if(f().holdActivation)await new Promise(resolve=>f().releaseActivation=resolve);
+      if(fail)throw Error('fixture activation failed');
+    };
+    export const readHibernateState=async()=>{
+      f().hibernateReads.push(f().power.sequence);
+      const state={enabledKnown:!f().hibernateUnknown,enabled:f().hibernateEnabled,supportedKnown:!f().hibernateCapabilityUnknown,supported:!f().hibernateUnsupported,fullS4Available:f().hibernateFileUnknown?null:f().hibernateEnabled&&!f().hibernateReduced};
+      const caps=new URLSearchParams(location.search).get('sleepCapabilities');
+      if(caps&&caps!=='legacy')Object.assign(state,{
+        modernStandbySupported:caps==='unknown'?null:caps==='s0'||caps==='both',
+        traditionalS3Supported:caps==='unknown'?null:caps==='s3'||caps==='both',
+      });
+      if(f().holdNextHibernateRead){
+        f().holdNextHibernateRead=false;
+        await new Promise(resolve=>f().releaseHibernateRead=resolve);
+      }
+      return state;
+    };
+    export async function setHibernate(on){await f().effect('hibernate');if(!f().hibernateNoEffect)f().hibernateEnabled=on;if(f().lostHibernateAck)throw Error('fixture timeout after commit');return {exitCode:0};}
     export const readHibernateSize=async()=>{
       const value=f().hibernateSize;
       f().hibernateSizeReads++;
@@ -182,15 +221,15 @@ const mocks = {
       return {saved:true,applied:true};
     }
     export const readTotalMemoryGB=async()=>16;
-    export const readSleepTimeouts=async()=>({...f().sleepTimeouts});
-    export async function setSleepTimeout(field,ac,value){await f().effect('sleep-timeout');if(f().mismatch)return {saved:false};const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);f().sleepTimeouts[key]=value;return {saved:true,applied:!f().inactiveSave};}
+    export const readSleepTimeouts=async()=>{f().sleepTimeoutReads.push(f().power.sequence);const values={...f().sleepTimeouts};if(f().holdNextTimeoutRead){f().holdNextTimeoutRead=false;await new Promise(resolve=>f().releaseTimeoutRead=resolve);}return values;};
+    export async function setSleepTimeout(field,ac,value){await f().effect('sleep-timeout');if(f().mismatch)return {saved:false};const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);f().sleepTimeouts[key]=value;if(f().lostTimeoutAck)throw Error('fixture timeout after commit');return {saved:true,applied:!f().inactiveSave};}
     const readPreference=key=>{const fixture=f();fixture.preferenceReads.push(key);if(fixture.unreadablePreferences)throw Error('fixture unknown preference');return fixture[key];};
     const savePreference=async(port,key,value)=>{const fixture=f();await fixture.effect(port);fixture[key]=value;if(fixture.lostPreferenceAck===port)throw Error('fixture timeout after commit');};
     export const getSleepPowerPlanOptimizationEnabled=async()=>readPreference('sleepPlan');
     export const setSleepPowerPlanOptimizationEnabled=enabled=>savePreference('sleep-plan','sleepPlan',enabled);
     export const getStaticWakeAutoScanEnabled=async()=>readPreference('staticWakeAutoScan');
     export const setStaticWakeAutoScanEnabled=enabled=>savePreference('scan-preference','staticWakeAutoScan',enabled);`,
-  'sleep-api': `export const wakePassword={async set(enabled){await window.fixture.effect('wake-password');return {ok:true,known:true,enabled,ac:Number(enabled),dc:Number(enabled)};}};`,
+  'sleep-api': `export const wakePassword={async set(enabled,options){window.fixture.wakePasswordWrites.push({enabled,...options?.powerAdmission});await window.fixture.effect('wake-password');return {ok:true,known:true,enabled,ac:Number(enabled),dc:Number(enabled)};}};`,
   'sleep-ipc': `export const isNativeRuntime=true;
     export const on=(event,fn)=>window.fixture.listen('ipc:'+event,e=>fn(e.detail));
     export async function invoke(cmd,args){const f=window.fixture;
@@ -206,6 +245,7 @@ const mocks = {
         if(f.guardReply==='denied')return false;
         if(f.guardReply==='malformed')return {ok:false};
         Object.assign(f.guardState,args);
+        if(f.guardReply==='superseded-ack') f.guardState.retryOnNonUserWake=false;
         if(f.guardReply==='committed-timeout')throw Error('fixture timeout after commit');
         return true;
       }
@@ -275,23 +315,29 @@ const mocks = {
       f.settings.fanControl=enabled;
       return {changed:true,enabled};
     }`,
-  '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')},async execute(program,args){const f=window.fixture;f.startupLaunch={program,args};await f.effect('open-startup-tool');return f.toolAccepted!==false;}};`,
+  '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')}};`,
   '@/bridge/desktopModeStartup': `export const DESKTOP_MODE_BOOT_TASK='desktop',DESKTOP_MODE_BOOT_CHANGED_EVENT='fixture:desktop';export const setDesktopModeStartup=async()=>{};`,
   '@/bridge/networkAccelerationStartup': `export const NETWORK_ACCELERATION_BOOT_CHANGED_EVENT='fixture:network';export const readNetworkAccelerationStartup=async()=>false;export const setNetworkAccelerationStartup=async()=>{};`,
   '@/bridge/gameBarControllerStartup': `export const GAME_BAR_CONTROLLER_CHANGED_EVENT='fixture:gamebar';export const readGameBarControllerEnabled=async()=>false;export const setGameBarControllerEnabled=async()=>{};`,
   '@/bridge/yeman': `const f=()=>window.fixture;
     export const summonGet=async()=>({});
+    export function captureRtssOverlayPower(signal){
+      const {ready,gen,serial,sequence}=f().power, epoch=f().rtssPowerEpoch??0;
+      const check=()=>{const now=f().power;if(signal?.aborted||!ready||!now.ready||now.gen!==gen||now.serial!==serial||now.sequence!==sequence||(f().rtssPowerEpoch??0)!==epoch)throw Error('RTSS_OVERLAY_POWER_EXPIRED');};
+      check();return {powerScope:[gen,serial,sequence],publicationRevision:epoch+1,check,async confirm(){check();}};
+    }
     export const BOOT_RTSS_TASK='rtss',BOOT_MIRROR_CHANGED_EVENT='fixture:boot',RTSS_ZOOM_MIN=1,RTSS_ZOOM_MAX=12;
     export async function taskExists(name){if(name==='节能-能源之星'){++f().taskReads;if(f().taskReadFail)throw Error('fixture task read failed');return f().task}return false;}
     export async function toggleTask(name,on){await f().effect('task');if(!f().mismatch)f().task=on;return on;}
-    export const searchState=async()=>'full',readBootMirrorState=async()=>false,toggleBootMirror=async v=>v;
+    export const searchState=async()=>'full',readBootMirrorState=async()=>false,setBootMirrorPreference=async v=>v;
     export async function openSearchFolder(){await f().effect('open-search-folder');return f().toolAccepted!==false;}
+    export async function openStartupTaskTool(){f().startupLaunch={program:'C:\\\\SOFT\\\\开机启动-计划任务.exe',args:[]};await f().effect('open-startup-tool');return f().toolAccepted!==false;}
     export const readHardwareGpuSchedule=async()=>false,writeHardwareGpuSchedule=async()=>{},readBootRtssState=async()=>false;
     export async function toggleBootRtss(v){if(f().rtssResetFixture)await f().effect('rtss-boot');return f().bootMismatch?!v:v;}
     export async function deleteAllYemanTasks(){await f().effect('delete-startup-tasks');return f().deletedTasks??2;}
     export async function restoreAllYemanTasks(){await f().effect('restore-startup-tasks');return f().restoredTasks??{imported:2,failed:[]};}
     export const rtssRunning=async()=>f().rtss,monitorOn=async()=>f().monitor,readOverlayLayout=async()=>'YeManOBS-W-1.ovl';
-    export async function toggleRtss(on,current){if(current&&!await current())throw Error('stale fixture RTSS request');await f().effect('rtss');f().rtss=on;}
+    export async function toggleRtss(on,current){if(current&&!await current())throw Error('stale fixture RTSS request');await f().effect('rtss');if(!on&&f().rtssPartialStop)throw Error('已停止 1，待确认 1');f().rtss=on;}
     export async function setOverlayLayout(v,zoom,current){if(current&&!await current())throw Error('stale fixture monitor request');await f().effect('monitor');f().monitor=v!=='off';return {mode:'live'};}
     export async function setRtssLimit(){await f().effect('rtss-limit');return !f().limitMismatch;}
     export async function saveFps(side){await f().effect('rtss-'+side);}
@@ -323,7 +369,7 @@ import {startGamepad} from '@/gamepad/engine';
 import {enqueueGamepadTaskDetached,gamepadSerialPending} from '@/gamepad/serial';
 import {registerUpdatePredownloadProvider,setUpdatePredownloadEnabled} from '@/bridge/updatePredownload';
 const query=new URLSearchParams(location.search);
-const f=window.fixture={sounds:[],policies:[],calls:[],settings:{},task:false,taskReads:0,rtss:true,monitor:true,floating:false,visible:true,game:null,power:{ready:true,gen:7,serial:2,sequence:10}};
+const f=window.fixture={sounds:[],policies:[],calls:[],settings:{},task:false,taskReads:0,rtss:true,monitor:true,floating:false,visible:true,game:null,power:{ready:true,gen:7,serial:2,sequence:10,publicationRevision:11},wakePasswordWrites:[]};
 f.sleepAuto=false; f.sleepWrites=[];
 const staticWakeSeed=query.get('staticWake');
 const staticWakeIdle={enabled:false,phase:'idle',lastScanEpoch:0,devices:0,software:0,timers:0,protectedDevices:0,failed:0,restorePending:0,diagnosticSourceReady:true,lastError:''};
@@ -331,6 +377,7 @@ f.staticWakeAutoScan=staticWakeSeed!=='off';
 f.sleepPlan=true; f.preferenceReads=[];
 f.invalidGuardRead=f.unreadablePreferences=query.has('unknownProtection');
 f.staticWakeStatus=staticWakeSeed==='off'?{...staticWakeIdle,phase:'restore-pending',lastScanEpoch:1,devices:1,restorePending:1}:
+  staticWakeSeed==='on-pending'?{...staticWakeIdle,phase:'restore-pending',lastScanEpoch:1,devices:1,software:1581,timers:2,failed:2,restorePending:1585,lastError:'restore-pending: retry OFF before new scan'}:
   staticWakeSeed==='on'?{...staticWakeIdle,enabled:true,phase:'applied',lastScanEpoch:1,devices:1}:staticWakeIdle;
 f.staticWakeWrites=[];
 f.staticWakeRestored={...staticWakeIdle,lastScanEpoch:1};
@@ -341,14 +388,21 @@ f.completeStaticWake=(outcome='accepted')=>{
   f.staticWakeOperation={...f.staticWakeOperation,state:'completed',ok};
   return {ok,status:{...f.staticWakeStatus,operation:f.staticWakeOperation}};
 };
-f.hibernateEnabled=true; f.sleepChanges=[];
+f.hibernateEnabled=!query.has('hibernateInitiallyOff');f.hibernateReads=[]; f.sleepChanges=[];
 f.guardReads=0;f.guardState={enabled:true,mode:'custom',pauseGameOnSleep:true,retryOnEntryFailure:true,
   retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:false};
 f.hibernateSize=50;f.hibernateSizeReads=0;f.hibernateSizeWrites=[];
-f.sleepButtons={ac:2,dc:2};f.buttonReadReady=[];
+f.sleepButtons={ac:2,dc:2};f.buttonReadReady=[];f.buttonReads=[];f.schemeActivations=0;
 f.sleepTimeouts={acScreen:0,dcScreen:0,acSleep:0,dcSleep:0,acHibernate:0,dcHibernate:0};
+if(query.has('clearUnavailableS4')){
+  Object.assign(f.sleepTimeouts,{acHibernate:5,dcHibernate:10});
+  f.hibernateReduced=query.get('clearUnavailableS4')==='ac';
+  f.hibernateFileUnknown=query.get('clearUnavailableS4')==='dc';
+}
+f.sleepTimeoutReads=[];
 f.listen=(event,fn)=>{window.addEventListener(event,fn);return()=>window.removeEventListener(event,fn);};
-f.sleepPower=(ready,gen,sequence)=>{f.power={ready,gen,serial:2,sequence};window.dispatchEvent(new Event('fixture:power'));};
+f.sleepPower=(ready,gen,sequence)=>{f.power={ready,gen,serial:2,sequence,publicationRevision:(f.power.publicationRevision??0)+1};window.dispatchEvent(new Event('fixture:power'));};
+f.rtssPower=ready=>{if(f.power.ready&&!ready)f.rtssPowerEpoch=(f.rtssPowerEpoch??0)+1;f.power={...f.power,ready};window.dispatchEvent(new Event('fixture:power'));};
 f.monitorSaved=normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A'});
 if(query.has('base')) f.settings.keyFeedback={sound:true,volume:Number(query.get('base')),vibration:query.has('both'),intensity:1,futureField:{keep:42}};
 f.effect=async port=>{f.calls.push(port);if(f.hold===port)await new Promise(resolve=>f.release=resolve);if(f.fail===port)throw Error('fixture rejected '+port);};
@@ -442,7 +496,7 @@ const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fa
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
-f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuardPage?'/sleep':Page===Power?'/power':Page===Rtss?'/rtss':'/fan'}}}});
+f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuardPage?'/sleep':Page===Power?'/power':Page===Rtss?'/rtss':'/fan'}},push:f.routePush}});
 f.nativeAction=async(action,overlay,power=[f.power.gen,f.power.serial,f.power.sequence])=>{
   window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++uiSeq,repeat:false,
     provenance:{session:'fan-engine-fixture',keyFeedbackPower:power,...(overlay?{overlaySession:overlay}:{})}}}));
@@ -495,6 +549,7 @@ const server = createServer((request, response) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const cases = [], errors = [];
+let activeCase = null, failure = null;
 let browser;
 try {
   browser = await chromium.launch({ headless:true, executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
@@ -506,6 +561,12 @@ try {
   async function check(name, pageName, run) {
     if (startupToolsOnly && !name.startsWith('Startup tools direction and receipt feedback')) return;
     if (sleepProtectionOnly && !pageName.startsWith('sleep-guard&protectionFeedback=1')) return;
+    if (sleepButtonS4Only && !pageName.startsWith('sleep-guard&s4Button=')) return;
+    if (sleepCapabilitiesOnly && !pageName.startsWith('sleep-guard&sleepCapabilities=')) return;
+    if (sleepPlanChoicesOnly && !name.startsWith('Eight sleep plan choices ')) return;
+    if (sleepTimeoutReconcileOnly && !pageName.startsWith('sleep-guard&timeoutReconcile=')) return;
+    if (sleepButtonReconcileOnly && !pageName.startsWith('sleep-guard&buttonReconcile=')) return;
+    if (hibernateReconcileOnly && !pageName.startsWith('sleep-guard&hibernateReconcile=')) return;
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
@@ -514,15 +575,29 @@ try {
     if (rtssFeedbackOnly && pageName !== 'rtss') return;
     if (wallpaperPositionOnly && pageName !== 'wallpaper') return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
-    if (hibernateBoundary && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
-    if (hibernateSizeCase && pageName !== 'sleep-guard&hibernateSize='+hibernateSizeCase) return;
+    if (hibernateBoundary === 'all' && !pageName.startsWith('sleep-guard&hibernateBoundary=')) return;
+    if (hibernateBoundary && hibernateBoundary !== 'all' && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
+    if (hibernateSizeCase === 'all' && !pageName.startsWith('sleep-guard&hibernateSize=')) return;
+    if (hibernateSizeCase && hibernateSizeCase !== 'all' && pageName !== 'sleep-guard&hibernateSize='+hibernateSizeCase) return;
+    activeCase = name;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
     cases.push(name);
+    activeCase = null;
     console.log('PASS ' + name);
   }
   async function set(fields) { await page.evaluate(v => Object.assign(window.fixture, v), fields); }
+  for (const [mode,label] of [['s0','S0 现代待机'],['s3','S3 传统睡眠'],['both','S0 现代待机、S3 传统睡眠'],
+    ['none','未报告支持 S0 或 S3'],['unknown','未知'],['legacy','未知']]) {
+    await check('Sleep capability display: '+mode,'sleep-guard&sleepCapabilities='+mode,async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const status=page.getByRole('status',{name:'系统报告的睡眠能力'});
+      await status.filter({hasText:'系统报告的睡眠能力：'+label}).waitFor();
+      assert.equal(await status.textContent(),'系统报告的睡眠能力：'+label);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
+  }
   async function waitHeld() { await page.waitForFunction(() => typeof window.fixture.release === 'function'); }
   async function release() { await page.evaluate(() => window.fixture.release()); }
   async function enabled(control) { await page.waitForFunction(name => [...document.querySelectorAll('[role=switch]')].some(e => e.getAttribute('aria-label') === name && !e.disabled), await control.getAttribute('aria-label')); }
@@ -847,7 +922,72 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['hibernate']);
     });
   }
-  for (const height of [720,800]) for (const kind of ['synthetic','covered','late']) {
+  for (const mode of ['not-ready', 'scope-pending']) {
+    await check('Hibernate enable requires current power scope: '+mode,'sleep-guard&hibernateReconcile='+mode+'&hibernateInitiallyOff=1',async()=>{
+      await page.locator('[data-settings-section="power"]').tap();
+      const toggle=button('系统休眠开关');await enabled(toggle);
+      await page.evaluate(mode=>{
+        const f=window.fixture;
+        if(mode==='not-ready') f.sleepPower(false,8,11);
+        else {
+          f.power={...f.power,scopeReadbackPending:true};
+          window.dispatchEvent(new Event('fixture:power'));
+        }
+      },mode);
+      await clearCues();
+      await toggle.tap();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10]);
+      assert.equal(await toggle.getAttribute('aria-checked'),'false');
+      assert.deepEqual(await sounds(),[]);
+      await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+      await enabled(toggle);
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.equal(await toggle.getAttribute('aria-checked'),'false');
+      assert.deepEqual(await sounds(),[]);
+      await toggle.tap();
+      await page.waitForFunction(()=>document.querySelector('[aria-label="系统休眠开关"]')?.getAttribute('aria-checked')==='true');
+      assert.equal((await page.evaluate(()=>window.fixture.calls)).filter(call=>call==='hibernate').length,1);
+    });
+  }
+  for(const mode of ['enable-lost','disable-late','disable-no-effect']) {
+    const enabling=mode==='enable-lost';
+    await check('Retired hibernate receipt: '+mode,'sleep-guard&hibernateReconcile='+mode+(enabling?'&hibernateInitiallyOff=1':''),async()=>{
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await page.locator('[data-settings-section="power"]').tap();
+      await expected('InnerTabs');
+      await clearCues();
+      const toggle=button('系统休眠开关');await enabled(toggle);
+      const power=(ready,seq)=>page.evaluate(args=>window.fixture.sleepPower(...args),[ready,8,seq]);
+      await set({hold:'hibernate',lostHibernateAck:enabling,hibernateNoEffect:mode==='disable-no-effect'});
+      if(enabling) {await clearCues();await toggle.tap();}
+      else {
+        await toggle.tap();await expected('ShowModal');await clearCues();
+        await page.getByRole('button',{name:'确认关闭',exact:true}).tap();
+      }
+      await waitHeld();await power(false,11);
+      if(mode==='disable-late')await power(true,12);
+      await release();
+      if(mode!=='disable-late'){
+        await page.evaluate(()=>new Promise(requestAnimationFrame));
+        assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10]);
+        assert.equal(await toggle.isDisabled(),true);
+        await page.evaluate(()=>{window.fixture.power={...window.fixture.power,ready:true,sequence:12,scopeReadbackPending:true};window.dispatchEvent(new Event('fixture:power'));});
+        assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10]);
+        await power(true,12);
+      }
+      await page.waitForFunction(()=>window.fixture.hibernateReads.length===2);
+      await enabled(toggle);
+      assert.equal(await toggle.getAttribute('aria-checked'),String(mode!=='disable-late'));
+      await power(true,12);
+      const actual=await page.evaluate(()=>({calls:window.fixture.calls,reads:window.fixture.hibernateReads}));
+      assert.deepEqual(actual,{calls:['hibernate'],reads:[10,12]});
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
+  for (const height of [720,800]) for (const kind of hibernateBoundaryModes) {
     await check(`Hibernate confirmation rejects ${kind} feedback at 1280x${height}`, 'sleep-guard&hibernateBoundary='+kind, async () => {
       await page.setViewportSize({width:1280,height});
       await page.evaluate(()=>window.fixture.startGamepad());
@@ -862,7 +1002,23 @@ try {
         const action=document.createElement('button');action.textContent='Cover owner';el.append(action);action.focus();
       });
       const removeCover=()=>page.locator('#hibernate-test-cover').evaluate(el=>el.remove());
-      if(kind==='synthetic'){
+      await clearCues();
+      if(kind==='scope-changed'){
+        await toggle.tap();await expected('ShowModal');
+        await page.evaluate(()=>{
+          const f=window.fixture;
+          f.sleepPower(false,8,11);
+          f.sleepPower(true,8,12);
+        });
+        await clearCues();await confirm.tap();await dialog.waitFor({state:'detached'});
+        assert.deepEqual(await calls(),[],'An old confirmation must not borrow the new power scope');
+        assert.equal(await toggle.getAttribute('aria-checked'),'true');
+        assert.deepEqual(await sounds(),[]);
+        await toggle.tap();await dialog.waitFor();
+        await confirm.tap();await dialog.waitFor({state:'detached'});
+        assert.deepEqual(await calls(),['hibernate']);
+        assert.equal(await toggle.getAttribute('aria-checked'),'false');
+      }else if(kind==='synthetic'){
         await clearCues();await toggle.evaluate(el=>el.click());await dialog.waitFor();
         assert.deepEqual(await sounds(),[],'A programmatic opener cannot present a cue');
         await pad('back');await dialog.waitFor({state:'detached'});assert.deepEqual(await sounds(),[]);
@@ -894,7 +1050,7 @@ try {
       }
     });
   }
-  for (const height of [720,800]) for (const kind of ['cancel','unchanged','save','failed','touch','stale','refresh']) {
+  for (const height of [720,800]) for (const kind of hibernateSizeModes) {
     await check(`Hibernate size ${kind} at 1280x${height}`, 'sleep-guard&hibernateSize='+kind, async () => {
       await page.setViewportSize({width:1280,height});
       await page.evaluate(()=>window.fixture.startGamepad());
@@ -939,21 +1095,45 @@ try {
         assert.equal(await range.inputValue(),'50');
         const current=await state();assert.equal(current.value,50);assert.deepEqual(current.writes,[]);
         assert.deepEqual(await sounds(),[{cue:'DefaultOk',document:'switch-commit-fixture',power:[8,2,11]}]);
+      }else if(kind==='reduced'||kind==='read-retired'){
+        await set({hibernateReduced:kind==='reduced',holdNextHibernateRead:kind==='read-retired'});
+        await pad('confirm');
+        if(kind==='read-retired'){
+          await page.waitForFunction(()=>typeof window.fixture.releaseHibernateRead==='function');
+          await page.evaluate(()=>{
+            const f=window.fixture;
+            f.sleepPower(false,8,11);
+            f.sleepPower(true,8,12);
+            f.releaseHibernateRead();
+          });
+          await page.waitForFunction(()=>!document.querySelector('.sleep-hibernate-size input').disabled);
+        }else{
+          await page.getByText('完整 S4 休眠未确认，未修改休眠文件大小。',{exact:true}).waitFor();
+          assert.equal(await range.isDisabled(),true);
+        }
+        assert.equal(await range.inputValue(),'50');
+        assert.deepEqual(await state(),initial);
+        assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10,10]);
       }else{
         await set({hold:'hibernate-size',...(kind==='failed'?{fail:'hibernate-size'}:{})});
         await pad('confirm');await waitHeld();await expected('DefaultOk');
         assert.deepEqual(await state(),{...initial,writes:[55]});
         assert.equal(await range.inputValue(),'55','Keep the submitted value visible until its receipt');
+        if(kind==='write-retired')await page.evaluate(()=>window.fixture.sleepPower(false,8,11));
         if(kind==='refresh'){
           await page.evaluate(()=>{window.fixture.holdNextHibernateSizeRead=true;window.fixture.refreshPage();});
           await page.waitForFunction(()=>typeof window.fixture.releaseHibernateSizeRead==='function');
         }
         await clearCues();await release();
+        if(kind==='write-retired'){
+          await page.waitForFunction(()=>window.fixture.hibernateSizeReads===2 && document.querySelector('.sleep-hibernate-size input').value==='50');
+          await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+        }
         await page.waitForFunction(()=>!document.querySelector('.sleep-hibernate-size input').disabled);
         if(kind==='refresh')await page.evaluate(async()=>{window.fixture.releaseHibernateSizeRead();await new Promise(requestAnimationFrame);});
         const value=kind==='failed'?50:55;
         assert.equal(await range.inputValue(),String(value));
-        assert.deepEqual(await state(),{value,reads:kind==='refresh'?3:2,writes:[55]});
+        assert.deepEqual(await state(),{value,reads:['refresh','write-retired'].includes(kind)?3:2,writes:[55]});
         assert.deepEqual(await sounds(),[],'A receipt does not repeat the slider edit cue');
       }
     });
@@ -972,6 +1152,9 @@ try {
       from=control;
     }
     assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-guard','wake-password','sleep-plan','scan-preference','scan-restore','sleep-guard','sleep-guard','sleep-guard']);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.wakePasswordWrites),[
+      {enabled:true,expectedPowerGeneration:7,expectedPowerSuspendSerial:2,expectedPowerNotificationSequence:10,powerPublicationRevision:11},
+    ]);
     assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[
       {mode:'custom',pauseGameOnSleep:false},{mode:'custom',retryOnEntryFailure:false},
       {mode:'custom',retryOnSleepTimeout:false},{mode:'custom',retryOnNonUserWake:true},
@@ -1066,6 +1249,24 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-guard','sleep-plan','sleep-guard']);
     });
   }
+  await check('Late automatic re-sleep setting acknowledgement only reads the new power scope', 'sleep-guard&protectionFeedback=1', async () => {
+    const toggle=button('供电变动唤醒重睡');await enabled(toggle);
+    assert.equal(await toggle.getAttribute('aria-checked'),'false');
+    const before=await page.evaluate(()=>window.fixture.guardReads);
+    await set({guardReply:'superseded-ack',hold:'sleep-guard',release:null});
+    await clearCues();await toggle.tap();await waitHeld();
+    await page.evaluate(()=>window.fixture.sleepPower(false,8,11));
+    await release();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await toggle.isDisabled(),true);
+    assert.equal(await page.evaluate(()=>window.fixture.guardReads),before);
+    await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+    await enabled(toggle);
+    assert.equal(await toggle.getAttribute('aria-checked'),'false');
+    assert.equal(await page.evaluate(()=>window.fixture.guardReads),before+1);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[{mode:'custom',retryOnNonUserWake:true}]);
+    assert.deepEqual(await sounds(),[]);
+  });
   await check('A malformed recovery snapshot does not enable guard toggles with guessed defaults', 'sleep-guard&protectionFeedback=1', async () => {
     const control=button('睡眠暂停游戏');await enabled(control);
     await set({guardReply:'committed-timeout',invalidGuardRead:true});
@@ -1135,6 +1336,300 @@ try {
       assert.equal(await page.evaluate(()=>window.fixture.calls.length),count);
     });
   }
+  for(const mode of ['lost-ack','ready-first','not-saved','read-overtaken']) {
+    await check('Retired power button receipt: '+mode,'sleep-guard&buttonReconcile='+mode,async()=>{
+      const tab=page.locator('[data-settings-section="power"]');
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await tab.focus();await pad('confirm');await expected('InnerTabs');
+      const ac=mode!=='ready-first';
+      const opener=page.getByRole('button',{name:ac?'插电时电源按钮操作':'电池时电源按钮操作',exact:true});
+      const reads=()=>page.evaluate(()=>window.fixture.buttonReads);
+      const power=(ready,gen,seq)=>page.evaluate(args=>window.fixture.sleepPower(...args),[ready,gen,seq]);
+      const pair=seq=>[[true,seq],[false,seq]];
+      await page.waitForFunction(()=>window.fixture.buttonReads.length===2);
+      await opener.focus();await pad('confirm');await expected('DefaultOk');await clearCues();
+      await set({hold:'power-button',lostButtonAck:mode==='lost-ack',mismatch:mode==='not-saved',buttonReadHold:mode==='read-overtaken'});
+      await page.getByRole('option',{name:'关闭屏幕',exact:true}).tap();await waitHeld();
+      await power(false,8,11);
+      if(mode==='ready-first')await power(true,8,12);
+      await release();
+      if(mode!=='ready-first'){
+        await page.evaluate(()=>new Promise(requestAnimationFrame));
+        assert.deepEqual(await reads(),pair(10));
+        await page.evaluate(()=>{window.fixture.power={...window.fixture.power,ready:true,sequence:12,scopeReadbackPending:true};window.dispatchEvent(new Event('fixture:power'));});
+        assert.deepEqual(await reads(),pair(10));
+        await power(true,8,12);
+      }
+      if(mode==='read-overtaken'){
+        await page.waitForFunction(()=>window.fixture.buttonReadReady.length===2);
+        await power(false,9,13);
+        await page.evaluate(()=>{window.fixture.sleepButtons.ac=0;});
+        await power(true,9,14);
+        await page.evaluate(()=>{const f=window.fixture;f.buttonReadHold=false;f.buttonReadReady.splice(0).forEach(release=>release());});
+      }
+      const seq=mode==='read-overtaken'?14:12;
+      const expectedReads=[...pair(10),...pair(12),...(seq===14?pair(14):[])];
+      await page.waitForFunction(count=>window.fixture.buttonReads.length===count,expectedReads.length);
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.match(await opener.textContent(),mode==='not-saved'?/不操作/:seq===14?/睡眠/:/关闭屏幕/);
+      await power(true,seq===14?9:8,seq);
+      if(mode==='ready-first') await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,2100)));
+      assert.deepEqual(await reads(),expectedReads);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+      assert.deepEqual(await sounds(),[]);
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+    });
+  }
+  for (const [ac, label, expectedIndex] of [[true, '睡眠', 0], [false, '关闭屏幕', 3]]) {
+    await check('Power button selection while power scope is pending: '+label,'sleep-guard&buttonReconcile=scope-pending',async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const opener=page.getByRole('button',{name:ac?'插电时电源按钮操作':'电池时电源按钮操作',exact:true});
+      await page.waitForFunction(()=>window.fixture.buttonReads.length===2);
+      const original=await page.evaluate(()=>window.fixture.sleepButtons);
+      await opener.click();
+      await page.evaluate(()=>{
+        const f=window.fixture;
+        f.power={...f.power,scopeReadbackPending:true};
+        window.dispatchEvent(new Event('fixture:power'));
+      });
+      await clearCues();
+      await page.getByRole('option',{name:label,exact:true}).click();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),original);
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+      assert.deepEqual(await sounds(),[]);
+      await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+      await opener.click();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+      await page.getByRole('option',{name:label,exact:true}).click();
+      await opener.getByText(label,{exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),{...original,[ac?'ac':'dc']:expectedIndex});
+    });
+  }
+  for(const mode of ['success','failure','scope-before-dispatch','scope-before-receipt']) {
+    await check('Power button scheme activation: '+mode,'sleep-guard&buttonReconcile=activation-'+mode,async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const opener=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      const warning=page.getByText('电源按钮设置已保存，但未确认当前方案已应用。',{exact:true});
+      const power=(ready,seq)=>page.evaluate(args=>window.fixture.sleepPower(...args),[ready,8,seq]);
+      await set({failActivation:mode!=='success',holdActivation:mode==='scope-before-receipt'});
+      await opener.click();
+      await page.getByRole('option',{name:'关闭屏幕',exact:true}).click();
+      await opener.getByText('关闭屏幕',{exact:true}).waitFor();
+      if(mode==='scope-before-dispatch'){await power(false,11);await power(true,12);}
+      if(mode==='scope-before-receipt'){
+        await page.waitForFunction(()=>typeof window.fixture.releaseActivation==='function');
+        await power(false,11);await power(true,12);
+        await page.evaluate(()=>window.fixture.releaseActivation());
+      }
+      if(mode==='failure')await warning.waitFor();
+      else if(mode==='success')await page.waitForFunction(()=>window.fixture.schemeActivations===1);
+      else if(mode==='scope-before-dispatch')await page.waitForTimeout(2100);
+      await page.evaluate(()=>new Promise(requestAnimationFrame));
+      assert.equal(await warning.count(),mode==='failure'?1:0);
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),mode==='scope-before-dispatch'?0:1);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+      assert.equal(await page.evaluate(()=>window.fixture.sleepButtons.ac),3);
+    });
+  }
+  for (const oldInFlight of [false,true]) {
+    const mode=oldInFlight?'superseded-in-flight':'superseded-before-dispatch';
+    await check('Power button scheme activation: '+mode,'sleep-guard&buttonReconcile=activation-'+mode,async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      const dc=page.getByRole('button',{name:'电池时电源按钮操作',exact:true});
+      const warning=page.getByText('电源按钮设置已保存，但未确认当前方案已应用。',{exact:true});
+      const save=async(opener,label)=>{
+        await opener.click();
+        const menu=await opener.getAttribute('aria-controls');
+        assert(menu,'Opened power button dropdown must identify its menu');
+        await page.locator(`[id="${menu}"]`).getByRole('option',{name:label,exact:true}).click();
+        await opener.getByText(label,{exact:true}).waitFor();
+      };
+      await set({failActivation:true,holdActivation:oldInFlight});
+      await save(ac,'关闭屏幕');
+      if(oldInFlight) await page.waitForFunction(()=>typeof window.fixture.releaseActivation==='function');
+      await save(dc,'睡眠');
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),oldInFlight?1:0);
+      await set({failActivation:false,holdActivation:false});
+      if(oldInFlight) await page.evaluate(()=>window.fixture.releaseActivation());
+      await page.waitForFunction(count=>window.fixture.schemeActivations===count,oldInFlight?2:1);
+      await page.evaluate(()=>new Promise(requestAnimationFrame));
+      assert.equal(await warning.count(),0);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button','power-button']);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),{ac:3,dc:0});
+    });
+  }
+  for(const mode of ['ready-after','ready-before','not-saved','read-overtaken']) {
+    await check('Retired sleep timeout receipt: '+mode,'sleep-guard&timeoutReconcile='+mode,async()=>{
+      const tab=page.locator('[data-settings-section="timeouts"]');
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await tab.focus();await pad('confirm');await expected('InnerTabs');
+      const opener=page.getByRole('button',{name:'已接通电源：进入睡眠超时',exact:true});
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      await opener.focus();await pad('confirm');await expected('DefaultOk');await clearCues();
+      await set({hold:'sleep-timeout',lostTimeoutAck:mode==='ready-after',mismatch:mode==='not-saved',holdNextTimeoutRead:mode==='read-overtaken'});
+      await page.getByRole('option',{name:'1 分钟',exact:true}).tap();await waitHeld();
+      const power=(ready,gen,seq)=>page.evaluate(args=>window.fixture.sleepPower(...args),[ready,gen,seq]);
+      await power(false,8,11);
+      if(mode==='ready-before')await power(true,8,12);
+      await release();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      if(mode!=='ready-before'){
+        assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10]);
+        await page.evaluate(()=>{window.fixture.power={...window.fixture.power,ready:true,sequence:12,scopeReadbackPending:true};window.dispatchEvent(new Event('fixture:power'));});
+        assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10]);
+        await power(true,8,12);
+      }
+      if(mode==='read-overtaken'){
+        await page.waitForFunction(()=>typeof window.fixture.releaseTimeoutRead==='function');
+        await power(false,9,13);
+        await page.evaluate(()=>{window.fixture.sleepTimeouts.acSleep=2;});
+        await power(true,9,14);
+        await page.evaluate(()=>window.fixture.releaseTimeoutRead());
+      }
+      const expectedReads=mode==='read-overtaken'?[10,12,14]:[10,12];
+      await page.waitForFunction(count=>window.fixture.sleepTimeoutReads.length===count,expectedReads.length);
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.match(await opener.textContent(),mode==='not-saved'?/从不/:mode==='read-overtaken'?/2 分钟/:/1 分钟/);
+      await power(true,mode==='read-overtaken'?9:8,expectedReads.at(-1));
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),expectedReads);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-timeout']);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
+  const timeoutFields = [['关闭屏幕','Screen'], ['进入睡眠','Sleep'], ['进入休眠','Hibernate']];
+  for (const [supply,prefix] of [['已接通电源','ac'], ['使用电池','dc']]) for (const [label,field] of timeoutFields) {
+    const caseLabel = prefix === 'ac' ? label : supply+'：'+label;
+    await check('Timeout selection while power scope is pending: '+caseLabel,'sleep-guard&timeoutReconcile=scope-pending',async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      const opener=page.getByRole('button',{name:supply+'：'+label+'超时',exact:true});
+      const original=await page.evaluate(()=>window.fixture.sleepTimeouts);
+      await opener.and(page.locator('.dd-trigger:enabled')).click();
+      await page.evaluate(()=>{
+        const f=window.fixture;
+        f.power={...f.power,scopeReadbackPending:true};
+        window.dispatchEvent(new Event('fixture:power'));
+      });
+      await clearCues();
+      await page.getByRole('option',{name:'1 分钟',exact:true}).click();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeouts),original);
+      assert.deepEqual(await sounds(),[]);
+      await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+      await opener.and(page.locator('.dd-trigger:enabled')).click();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      await page.getByRole('option',{name:'1 分钟',exact:true}).click();
+      await opener.getByText('1 分钟',{exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-timeout']);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeouts),{...original,[prefix+field]:1});
+    });
+  }
+  for (const [side,label] of [['ac','已接通电源'],['dc','使用电池']]) {
+    await check('Clear unavailable S4 timeout: '+side,'sleep-guard&timeoutReconcile=clear-s4&clearUnavailableS4='+side,async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      const opener=page.getByRole('button',{name:label+'：进入休眠超时',exact:true});
+      await opener.and(page.locator('.dd-trigger:enabled')).click();
+      assert.equal(await page.getByRole('option',{name:'1 分钟',exact:true}).isDisabled(),true);
+      await page.getByRole('option',{name:'从不',exact:true}).click();
+      await opener.getByText('从不',{exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-timeout']);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10]);
+      assert.deepEqual(await page.evaluate(()=>[window.fixture.sleepTimeouts.acHibernate,window.fixture.sleepTimeouts.dcHibernate]),side==='ac'?[0,10]:[5,0]);
+      assert.equal(await opener.isDisabled(),true);
+    });
+  }
+  for(const mode of ['full','reduced','unknown','scope-retired']) {
+    await check('Fresh S4 timeout admission: '+mode,'sleep-guard&timeoutReconcile=s4-'+mode,async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      const opener=page.getByRole('button',{name:'已接通电源：进入休眠超时',exact:true});
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      await set({hibernateReduced:mode==='reduced',hibernateFileUnknown:mode==='unknown',holdNextHibernateRead:mode==='scope-retired'});
+      await opener.click();
+      await page.getByRole('option',{name:'1 分钟',exact:true}).click();
+      if(mode==='scope-retired'){
+        await page.waitForFunction(()=>typeof window.fixture.releaseHibernateRead==='function');
+        await page.evaluate(()=>{
+          const f=window.fixture;
+          f.sleepPower(false,8,11);
+          f.sleepPower(true,8,12);
+          f.releaseHibernateRead();
+        });
+      }
+      if(mode==='full')await opener.getByText('1 分钟',{exact:true}).waitFor();
+      else if(mode!=='scope-retired')await page.getByText('完整 S4 休眠未确认，未修改休眠超时。',{exact:true}).waitFor();
+      else await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10,10]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),mode==='full'?['sleep-timeout']:[]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10]);
+      assert.equal(await page.evaluate(()=>window.fixture.sleepTimeouts.acHibernate),mode==='full'?1:0);
+    });
+  }
+  for(const mode of ['reduced','file-unknown','enable-fails','readback-off','unknown','capability-unknown','unsupported','retired','enabled','enable-first','reduced-during-resize','scope-retired-during-resize','unknown-during-resize']) {
+    await check('S4 power button: '+mode,'sleep-guard&s4Button='+mode,async()=>{
+      const tab=page.locator('[data-settings-section="power"]');
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await tab.focus();await pad('confirm');await expected('InnerTabs');
+      const opener=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      const ready=()=>opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      await ready();
+      const resizeHeld=mode.endsWith('-during-resize');
+      await set({hibernateEnabled:['enabled','capability-unknown','reduced','file-unknown'].includes(mode),hibernateUnknown:mode==='unknown',
+        hibernateReduced:mode==='reduced',hibernateFileUnknown:mode==='file-unknown',
+        hibernateCapabilityUnknown:mode==='capability-unknown',hibernateUnsupported:mode==='unsupported',
+        hibernateNoEffect:mode==='readback-off',fail:mode==='enable-fails'?'hibernate':null,hold:mode==='retired'?'hibernate':resizeHeld?'hibernate-size':null});
+      await opener.focus();await pad('confirm');await expected('DefaultOk');
+      await clearCues();
+      await page.getByRole('option',{name:'休眠',exact:true}).tap();
+      if(mode==='retired'){
+        await waitHeld();
+        await page.evaluate(()=>window.fixture.sleepPower(false,8,11));
+        await release();
+      }
+      if(resizeHeld){
+        await waitHeld();
+        if(mode==='reduced-during-resize')await set({hibernateReduced:true});
+        else if(mode==='unknown-during-resize')await set({hibernateFileUnknown:true});
+        else await page.evaluate(()=>window.fixture.sleepPower(false,8,11));
+        await release();
+      }
+      await page.getByRole('listbox').waitFor({state:'detached'});
+      await ready();
+      const {calls,ac,dc}=await page.evaluate(()=>({calls:window.fixture.calls,...window.fixture.sleepButtons}));
+      const good=mode==='enabled'||mode==='enable-first';
+      assert.deepEqual([ac,dc],[good?1:2,2],'Do not save an unavailable S4 action');
+      assert.deepEqual(calls,mode==='enabled'?['power-button']:mode==='enable-first'?['hibernate','hibernate-size','power-button']:
+        resizeHeld?['hibernate','hibernate-size']:['unknown','capability-unknown','unsupported','reduced','file-unknown'].includes(mode)?[]:['hibernate']);
+      if(good)await expected('DefaultOk');
+      else assert.deepEqual(await sounds(),[]);
+      if(resizeHeld){
+        const warning=page.getByText(/完整 S4 休眠文件未确认，未修改电源按钮/);
+        const stillCurrent=mode!=='scope-retired-during-resize';
+        if(stillCurrent)await warning.waitFor();
+        await page.waitForTimeout(2100);
+        assert.equal(await warning.count(),stillCurrent?1:0);
+        assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['hibernate','hibernate-size']);
+        assert.deepEqual(await sounds(),[]);
+      }
+      if(mode==='reduced'||mode==='file-unknown'){
+        const toggle=button('系统休眠开关');
+        assert.equal(await toggle.getAttribute('aria-checked'),'true');
+        assert.equal(await toggle.isEnabled(),true);
+        const size=page.getByRole('slider',{name:'休眠文件大小',exact:true});
+        assert.equal(await size.isDisabled(),true);
+        await page.locator('[data-settings-section="timeouts"]').tap();
+        for(const supply of ['已接通电源','使用电池']){
+          assert.equal(await page.getByRole('button',{name:supply+'：进入休眠超时',exact:true}).isDisabled(),true);
+          assert.equal(await page.getByRole('button',{name:supply+'：进入睡眠超时',exact:true}).isEnabled(),true);
+        }
+      }
+    });
+  }
   const autoScan=()=>button('自动扫描并屏蔽');
   const retryRestore=()=>page.getByRole('button',{name:'重试恢复',exact:true});
   const staticWakeSummary=()=>page.getByRole('status',{name:'静态唤醒屏蔽状态'});
@@ -1148,10 +1643,10 @@ try {
     assert.deepEqual(writes[0],{requestId,expectedPowerGeneration:7,expectedPowerNotificationSequence:10});
     return requestId;
   }
-  async function beginManualRestore(input='gamepad', outcome='accepted') {
+  async function beginManualRestore(input='gamepad', outcome='accepted', autoEnabled=false) {
     const auto=autoScan(), retry=retryRestore();
     await enabled(auto); await retry.waitFor();
-    assert.equal(await auto.getAttribute('aria-checked'),'false');
+    assert.equal(await auto.getAttribute('aria-checked'),String(autoEnabled));
     assert.equal(await retry.isEnabled(),true);
     assert.ok(await retry.getAttribute('data-key-feedback-own-cue')!==null);
     await page.evaluate(()=>window.fixture.startGamepad());
@@ -1181,6 +1676,17 @@ try {
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     return sounds();
   }
+  await check('Restore pending while autoscan is ON without changing preference or replaying a scan','sleep-guard&staticWake=on-pending',async()=>{
+    await staticWakeSummary().filter({hasText:'恢复待完成'}).waitFor();
+    await beginManualRestore('gamepad','accepted',true);
+    await release(); await enabled(autoScan());
+    await retryRestore().waitFor({state:'detached'});
+    await staticWakeSummary().filter({hasText:'本功能修改项已恢复'}).waitFor();
+    assert.equal(await autoScan().getAttribute('aria-checked'),'true');
+    assert.equal(await page.evaluate(()=>window.fixture.staticWakeAutoScan),true);
+    await expected('DefaultOk');
+    await assertOneStaticRestore();
+  });
   for (const input of ['gamepad','touch']) {
     await check('Manual static-wake '+input+' confirms only after the exact direct restore reply','sleep-guard&staticWake=off',async()=>{
       await beginManualRestore(input);
@@ -1558,6 +2064,35 @@ try {
     assert.deepEqual(await sounds(),[]);assert.deepEqual(await rtssCalls(),[]);
     await set({game:null});await expected('DefaultOk');
     assert.deepEqual(await rtssCalls(),resetPorts);assert.equal(await rtssLayer().count(),0);
+  });
+  await check('RTSS power revocation retires a close waiting for game exit','rtss',async()=>{
+    await set({game:{name:'Fixture game',pid:77}});
+    await button('RTSS').click();
+    await page.getByText('Fixture game',{exact:true}).waitFor();
+    await page.evaluate(()=>{const f=window.fixture;f.rtssPower(false);f.rtssPower(true);f.game=null;});
+    await page.getByText(/已取消等待中的 RTSS 操作/).waitFor();
+    await page.getByText('Fixture game',{exact:true}).waitFor({state:'detached'});
+    await page.waitForTimeout(2200); // Cross the actual game-watch cadence.
+    assert.deepEqual(await rtssCalls(),[]);assert.deepEqual(await sounds(),[]);
+  });
+  await check('RTSS same-scope Ready cannot revive the old reset confirmation','rtss',async()=>{
+    await set({rtssResetFixture:true});await rtssReset().tap();await expected('ShowModal');await clearCues();
+    await page.evaluate(()=>{
+      const f=window.fixture;
+      const old=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='确认复位');
+      if(!old)throw Error('missing confirmation button');
+      f.rtssPower(false);f.rtssPower(true);old.click();
+    });
+    await rtssLayer().waitFor({state:'detached'});
+    assert.deepEqual(await rtssCalls(),[]);assert.deepEqual(await sounds(),[]);
+    await rtssReset().tap();await rtssLayer().waitFor();await rtssConfirm().tap();
+    await rtssLayer().waitFor({state:'detached'});assert.deepEqual(await rtssCalls(),resetPorts);
+  });
+  await check('RTSS reset stops after a partial close receipt','rtss',async()=>{
+    await set({rtssResetFixture:true,rtssPartialStop:true});await rtssReset().tap();await expected('ShowModal');await clearCues();
+    await rtssConfirm().tap();await page.getByText(/已停止 1，待确认 1/).waitFor();
+    await rtssLayer().waitFor({state:'detached'});
+    assert.deepEqual(await rtssCalls(),['rtss']);assert.deepEqual(await sounds(),[]);
   });
   for(const [mode,settings,count] of [['limit-refused',{limitMismatch:true},2],['boot-mismatch',{bootMismatch:true},5],['layout-failed',{fail:'monitor'},6]]){
     await check('RTSS reset remains silent when '+mode,'rtss',async()=>{
@@ -2043,6 +2578,91 @@ try {
     await action('confirm'); await expected('DefaultOk');
     assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[{x:96,y:50}]);
   });
+  for (const explicitSuspend of [true, false]) {
+    await check('Wallpaper retires an old draft on '+(explicitSuspend?'Suspend then Ready':'merged Ready'), 'wallpaper', async () => {
+      const preview=page.getByRole('button',{name:/动态预览/});
+      const position=page.locator('.wallpaper-preview-position');
+      const action=(name,power)=>page.evaluate(([name,power])=>window.fixture.nativeAction(name,undefined,power),[name,power]);
+      const publish=ready=>page.evaluate(ready=>{
+        window.fixture.power={ready,gen:8,serial:3,sequence:15};
+        window.dispatchEvent(new Event('fixture:power'));
+      },ready);
+      await page.locator('.wallpaper-preview-frame.is-running').waitFor();
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await preview.focus();
+      await action('confirm');
+      await action('nav-left');
+      assert.match(await position.innerText(),/96%/);
+      await page.evaluate(async () => {
+        const fixture=window.fixture;
+        await fixture.holdGamepad();
+        fixture.queuedWallpaperConfirm=fixture.nativeAction('confirm');
+      });
+      await publish(!explicitSuspend);
+      assert.equal(await preview.getAttribute('aria-pressed'),'false');
+      assert.match(await position.innerText(),/98%/);
+      if(explicitSuspend) await publish(true);
+      await page.evaluate(async () => {
+        window.fixture.releaseGamepad();
+        await window.fixture.queuedWallpaperConfirm;
+      });
+      assert.equal(await preview.getAttribute('aria-pressed'),'false');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[]);
+      await preview.focus();
+      await action('confirm');
+      await action('nav-left');
+      await action('confirm');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[{x:96,y:50}]);
+    });
+  }
+  await check('Queued wallpaper page switch cannot cross merged Ready', 'wallpaper', async () => {
+    const result=await page.evaluate(async () => {
+      const f=window.fixture;
+      const pushes=[];
+      f.routePush=async target=>{pushes.push(target);};
+      f.startGamepad();
+      let held;
+      window.addEventListener('gp:page-command',()=>{held=f.holdGamepad();},{once:true});
+      const old=f.nativeAction('page-next');
+      while(!held) await new Promise(requestAnimationFrame);
+      await held;
+      f.power={ready:true,gen:8,serial:3,sequence:15};
+      window.dispatchEvent(new Event('fixture:power'));
+      f.releaseGamepad();
+      await old;
+      const obsolete=pushes.length;
+      await f.nativeAction('page-next');
+      return {obsolete,current:pushes.length-obsolete};
+    });
+    assert.deepEqual(result,{obsolete:0,current:1});
+  });
+  await check('Old wallpaper route reply cannot move focus after merged Ready', 'wallpaper', async () => {
+    await page.locator('.wallpaper-preview-frame.is-running').waitFor();
+    const result=await page.evaluate(async () => {
+      const f=window.fixture;
+      let arrived,reply;
+      const held=new Promise(resolve=>{arrived=resolve;});
+      let pushes=0;
+      f.routePush=async()=>{
+        if(++pushes===1) await new Promise(resolve=>{reply=resolve;arrived();});
+      };
+      f.startGamepad();
+      const old=f.nativeAction('page-next');
+      await Promise.race([held,old.then(()=>{throw new Error('Old route did not reach router.push');})]);
+      f.power={ready:true,gen:8,serial:3,sequence:15};
+      window.dispatchEvent(new Event('fixture:power'));
+      const sentinel=document.createElement('button');
+      sentinel.tabIndex=-1;
+      document.body.append(sentinel);
+      sentinel.focus();
+      reply();
+      await old;
+      const oldPreservedFocus=document.activeElement===sentinel;
+      await f.nativeAction('page-next');
+      return {oldPreservedFocus,currentMovedFocus:document.activeElement!==sentinel && document.activeElement?.tagName==='BUTTON',pushes};
+    });
+    assert.deepEqual(result,{oldPreservedFocus:true,currentMovedFocus:true,pushes:2});
+  });
   await check('Overflow scroll sounds only for a real change and cannot also play navigation', 'name', async () => {
     const name=page.getByRole('region');
     await page.evaluate(()=>window.fixture.startGamepad());
@@ -2251,8 +2871,18 @@ try {
     await set({hold:null}); await control.click();
     await expected('ToggleOff');
   });
+  assert(cases.length > 0, 'No browser fixture cases matched the selection');
+  verifyHibernateSizeCases(hibernateSizeCase, cases);
+} catch (error) {
+  failure = { case:activeCase, message:String(error.stack ?? error) };
+  process.exitCode = 1;
 } finally {
-  fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ cases, errors, scope:'Real Vue controls, memory-only service ports, distinct simulated presentation/power epochs; no audio output or hardware writes.' }, null, 2));
-  if (browser) await browser.close();
-  await new Promise(resolve => server.close(resolve));
+  try {
+    if (browser) await browser.close();
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+  const report = { cases, errors, failure, scope:'Real Vue controls, memory-only service ports, distinct simulated presentation/power epochs; no audio output or hardware writes.' };
+  writeEvidence?.(report);
+  if (!writeEvidence || failure) console.log(JSON.stringify(report));
 }

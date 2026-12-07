@@ -7,7 +7,7 @@ import {CASE_ID,FIXTURE,MOTOR_FIXTURE,MANAGED_SOURCES,REPO,WORKSPACE,TOOL_LIMIT,
 import {generateCombined} from './run-combined-pipe.mjs';
 import {SOURCE_FAULTS} from './faults.mjs';
 import {STEAM_MANAGED_FAULTS} from './steam-faults.mjs';
-import {XBOX_MANAGED_FAULTS,XBOX_NATIVE_FAULTS,steamNativeFaultsForCurrent,inspectXboxIntegration} from './xbox-faults.mjs';
+import {XBOX_MANAGED_FAULTS,xboxNativeFaultsForCurrent,steamNativeFaultsForCurrent,inspectXboxIntegration} from './xbox-faults.mjs';
 const CASES=['xinput-dom','xinput-fast','MSI-fast','zero-after-nonzero','quiesce-after-nonzero','source-replaced-before-worker','manual-then-current-resume','zero-during-manual','stale-host-tuple-stops-game','MSI-failed-zero-retry','unsupported-profile','revoke-during-MSI-open','source-read-expiry'];
 const STEAM_CASES=CASES.filter(id=>id!=='unsupported-profile');
 const XBOX_CASES=[...STEAM_CASES,'elite-raw4-XInput','elite-raw4-MSI','elite-combined-LED-and-vibration','elite-led-only-preserves-game'];
@@ -65,7 +65,7 @@ export async function execute(root,{mode='run',prototypeManifest=null,compileCon
   }
   set=captureSources(root,prototypeManifest);verifyExtraNativeTools();tools=artifactFiles().map(row);need(tools.length<=TOOL_LIMIT,'WRITER_TOOL_BOUND_EXCEEDED');
   write(path.join(root,'inputs-before.json'),{sources:set.sources,repoBaselines:set.repoBaselines,tools,mode:set.mode,sourceCount:set.sources.length,toolLimit:TOOL_LIMIT});
-  const sourceSetFile=path.join(root,'source-set.json');const frozenInputs=loadSourceSet(sourceSetFile,root),steamNativeFaults=steamNativeFaultsForCurrent(fs.readFileSync(frozenInputs.resolve('native/main.cpp'),'utf8'),fs.readFileSync(frozenInputs.resolve('native/game_feedback_receipt.h'),'utf8'));const capabilityScope=verifyCapabilityScope(loadSourceSet(sourceSetFile,root));write(path.join(root,'capability-scope.json'),capabilityScope);
+  const sourceSetFile=path.join(root,'source-set.json');const frozenInputs=loadSourceSet(sourceSetFile,root),receiptSource=fs.readFileSync(frozenInputs.resolve('native/game_feedback_receipt.h'),'utf8'),steamNativeFaults=steamNativeFaultsForCurrent(fs.readFileSync(frozenInputs.resolve('native/main.cpp'),'utf8'),receiptSource),xboxNativeFaults=xboxNativeFaultsForCurrent(receiptSource);const capabilityScope=verifyCapabilityScope(frozenInputs);write(path.join(root,'capability-scope.json'),capabilityScope);
   if(mode==='contract'){
    const first=generateCombined({caseRoot:root,out:path.join(root,'contract-a'),sourceSetFile});
    const second=generateCombined({caseRoot:root,out:path.join(root,'contract-b'),sourceSetFile});
@@ -76,7 +76,7 @@ export async function execute(root,{mode='run',prototypeManifest=null,compileCon
    for(const fault of SOURCE_FAULTS){const text=fault.kind==='source'?main:fs.readFileSync(loadSourceSet(sourceSetFile,root).resolve('native/game_feedback_dispatch.h'),'utf8');need(text.split(fault.before).length===2,'ORIGINAL_SOURCE_FAULT_ANCHOR_DRIFT:'+fault.id);if(fault.kind==='source')need(physical.split(fault.before).length===2,'PHYSICAL_FUNCTION_NOT_SAME_SOURCE_FOR_FAULT:'+fault.id);}
    for(const fault of steamNativeFaults){const relative=fault.kind==='source'?'native/main.cpp':'native/game_feedback_receipt.h',text=fs.readFileSync(loadSourceSet(sourceSetFile,root).resolve(relative),'utf8');need(text.split(fault.before).length===2,'STEAM_NATIVE_SOURCE_FAULT_ANCHOR_DRIFT:'+fault.id);if(fault.kind==='source')need(fs.readFileSync(first.fixture,'utf8').split(fault.before).length===2,'STEAM_NATIVE_BINDING_NOT_ACTUAL_SOURCE:'+fault.id);}
     const helper=fs.readFileSync(loadSourceSet(sourceSetFile,root).resolve('InputHost/HostGameOutputObservation.cs'),'utf8');for(const fault of [...STEAM_MANAGED_FAULTS,...XBOX_MANAGED_FAULTS])need(helper.split(fault.before).length===2,'STEAM_MANAGED_SOURCE_FAULT_ANCHOR_DRIFT:'+fault.id);
-    for(const fault of XBOX_NATIVE_FAULTS){const relative=fault.kind==='source'?'native/main.cpp':'native/game_feedback_receipt.h',text=fs.readFileSync(frozenInputs.resolve(relative),'utf8');need(text.split(fault.before).length===2,'XBOX_NATIVE_SOURCE_FAULT_ANCHOR_DRIFT:'+fault.id);if(fault.kind==='source')need(fs.readFileSync(first.fixture,'utf8').split(fault.before).length===2,'XBOX_BINDING_NOT_ACTUAL_CURRENT_SOURCE:'+fault.id);}
+    for(const fault of xboxNativeFaults){const relative=fault.kind==='source'?'native/main.cpp':'native/game_feedback_receipt.h',text=fs.readFileSync(frozenInputs.resolve(relative),'utf8');need(text.split(fault.before).length===2,'XBOX_NATIVE_SOURCE_FAULT_ANCHOR_DRIFT:'+fault.id);if(fault.kind==='source')need(fs.readFileSync(first.fixture,'utf8').split(fault.before).length===2,'XBOX_BINDING_NOT_ACTUAL_CURRENT_SOURCE:'+fault.id);}
     const entry=fs.readFileSync(loadSourceSet(sourceSetFile,root).resolve(FIXTURE+'/SteamCombinedEntry.cpp'),'utf8');need(entry.includes('#include "CombinedMotorTests.cpp"')&&entry.includes('root/"steam"'),'ORIGINAL_SONY_COMBINED_DEFINITIONS_AND_SEPARATE_STEAM_CASE_ROOT_REQUIRED');
     const template=fs.readFileSync(first.generated.template,'utf8');
    need(template.includes('using PhysicalMemory::InputFrameSubmission;')&&template.includes('using PhysicalMemory::t_inputFrameSubmission;')&&template.includes('using PhysicalMemory::g_inputHostGameMotorInbox;'),'COMBINED_DOES_NOT_SHARE_FRAME_OR_INBOX');
@@ -134,7 +134,7 @@ export async function execute(root,{mode='run',prototypeManifest=null,compileCon
   const xboxControls=read(path.join(xboxControlsRoot,'result.json'));need(xboxControls.status==='PASS'&&xboxControls.configurations.length===2,'XBOX_PROTOCOL_CONTROL_RECEIPT_MISSING');compilerClosure(xboxControls,root,tools);
   for(const c of xboxControls.configurations)need(c.exit===0&&c.result.cases.length===4&&c.result.additionalXboxProtocolControlsOnly===true&&c.result.managedHostStarts===0,'XBOX_PROTOCOL_CONTROL_CONTRACT_FAILED');
   const xboxNativeNegative=[];
-  for(const fault of XBOX_NATIVE_FAULTS){
+  for(const fault of xboxNativeFaults){
    const dir=path.join(root,'xbox-native-faults',fault.id),prepared=faultOverrides(set,dir,fault),evidence=path.join(dir,'evidence');
    await step('xbox-native-negative-'+fault.id,process.execPath,[path.join(REPO,FIXTURE,'run-combined-pipe.mjs'),'--case-root',root,'--source-set',sourceSetFile,'--out',evidence,'--modes','Release','--xbox-protocol-controls','true','--overrides',prepared.overrideFile,'--expect-rejection',fault.expected],180000);
    const value=read(path.join(evidence,'result.json'));need(value.status==='PASS'&&value.expectedSemanticRejection===fault.expected&&value.configurations.length===1,'XBOX_NATIVE_SOURCE_FAULT_CONTRACT_CHANGED');compilerClosure(value,root,tools);

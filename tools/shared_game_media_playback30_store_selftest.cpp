@@ -23,6 +23,75 @@ std::string status(const std::string& url) {
 }
 
 int wmain(int argc,wchar_t** argv) {
+    if(argc==5&&(std::wstring_view(argv[4])==L"--console-resize"||std::wstring_view(argv[4])==L"--console-resize-hardware"||std::wstring_view(argv[4])==L"--console-resize-legacy"))try {
+        const auto root=fs::absolute(argv[1]);
+        expect(!fs::exists(root),"fresh private test root required");
+        Store store(root);
+        const auto source=frameProbe::inspectMp4(argv[2]),output=frameProbe::inspectMp4(argv[3]);
+        expect(source&&!source.exceeds30()&&source.exceeds720(),"real source is large and already 30 FPS");
+        expect(output&&!output.exceeds30()&&output.width==1280&&output.height==720,"real output meets the 720p cap");
+        Json request={{"executable",utf8((root/L"unicorn.exe").wstring())}};
+        auto lease=store.begin(request);lease["slot"]="dynamic";lease["consoleAutomatic"]=true;
+        auto original=store.publish(lease,argv[2],false);store.finish(original);
+        if(std::wstring_view(argv[4])==L"--console-resize-legacy"){
+            const Json smallRequest={{"executable",utf8((root/L"small.exe").wstring())}};
+            auto smallLease=store.begin(smallRequest);smallLease["slot"]="dynamic";smallLease["consoleAutomatic"]=true;
+            const auto smallEntry=store.publish(smallLease,argv[3],false);store.finish(smallEntry);
+            const auto index=root/L"config"/L"game-media.json";
+            auto old=read(index);
+            for(auto& row:old["entries"]){
+                auto& asset=row["assets"]["dynamic"];
+                asset.erase("consoleAutomatic");asset.erase("consoleDimensionsChecked");
+                asset["cadence"].erase("width");asset["cadence"].erase("height");row["asset"]=asset;
+            }
+            atomicWrite(index,old);
+            const auto bigClaim=Store::playback30Claim(store.resolve(request));
+            const auto smallClaim=Store::playback30Claim(store.resolve(smallRequest));
+            expect(!bigClaim.empty()&&!smallClaim.empty(),"legacy automatic entries request an idle dimension check");
+            const auto start=GetTickCount64();const auto check=[&]{if(GetTickCount64()-start>=180000)throw std::runtime_error("fixture deadline");};
+            expect(playback30::prepare(store,smallClaim,randomId(),check)==playback30::Outcome::original,"legacy 720p source needs no encode");
+            const auto smallAfter=store.resolve(smallRequest);
+            expect(smallAfter["asset"]["id"]==smallEntry["asset"]["id"]&&Store::playback30Claim(smallAfter).empty(),"size probe is recorded and not repeated");
+            expect(playback30::prepare(store,bigClaim,randomId(),check)==playback30::Outcome::ready,"legacy 1080p source is converted from retained bytes");
+            const auto bigAfter=store.resolve(request);
+            expect(bigAfter["asset"]["id"]==original["asset"]["id"]&&store.playback30Selection(bigAfter)["cadence"]["height"]==720,"legacy asset is kept when a 720p derivative is published");
+            std::cout<<"legacy console resize: 5 checks passed (real MP4 probe, hardware encode and readback)\n";
+            return 0;
+        }
+        const auto claim=Store::playback30Claim(original);
+        expect(!claim.empty()&&store.playback30Selection(original).empty(),"automatic 1080p source stays playable while waiting");
+        if(std::wstring_view(argv[4])==L"--console-resize-hardware"){
+            const auto started=GetTickCount64();
+            const auto check=[&]{if(GetTickCount64()-started>=180000)throw std::runtime_error("fixture deadline");};
+            const auto outcome=playback30::prepare(store,claim,randomId(),check);
+            std::cout<<"hardware resize outcome="<<static_cast<int>(outcome)<<" elapsedMs="<<GetTickCount64()-started<<"\n";
+            const auto current=store.resolve(request);
+            const auto variant=store.playback30Selection(current);
+            expect(outcome==playback30::Outcome::ready&&!variant.empty()&&variant["cadence"]["height"]==720,"hardware produced and published a 720p derivative");
+            Server server;fs::path streamed;
+            const auto derivativeUrl=server.expose(store,current,&variant,&streamed);
+            const auto originalUrl=server.expose(store,current);
+            expect(streamed==store.assetPath(variant)&&derivativeUrl!=originalUrl,"HTTP delivery selects the exact derivative and retains the original route");
+            expect(status(derivativeUrl).starts_with("HTTP/1.1 200")&&status(originalUrl).starts_with("HTTP/1.1 200"),"both playback routes answer on the real service");
+            std::cout<<"720p derivative and original HTTP routes verified\n";
+            return 0;
+        }
+        const auto token=randomId();const auto staged=store.playback30Staging(token);fs::create_directories(staged.parent_path());
+        fs::copy_file(argv[2],staged);
+        bool oversizedRejected=false;
+        try{store.publishPlayback30(claim,token,source.samples,source,[]{});}
+        catch(const std::runtime_error& error){oversizedRejected=std::string_view(error.what())=="media-playback30-format-invalid";}
+        expect(oversizedRejected,"oversized derivative cannot be published");
+        fs::copy_file(argv[3],staged,fs::copy_options::overwrite_existing);
+        expect(store.publishPlayback30(claim,token,output.samples,source,[]{}),"allow verified resize without cadence reduction");
+        const auto current=store.resolve(request);const auto variant=store.playback30Selection(current);
+        expect(!variant.empty()&&variant["cadence"]["height"]==720&&current["bindingRevision"]==original["bindingRevision"],"select verified output without changing game binding");
+        auto manual=request;manual["executable"]=utf8((root/L"manual.exe").wstring());
+        manual["bindingRevision"]=store.registerEntry(manual)["bindingRevision"];manual["slot"]="dynamic";
+        expect(Store::playback30Claim(store.publish(manual,argv[2],true)).empty(),"manual 1080p 30 FPS remains untouched");
+        std::cout<<"console-resize: 7 checks passed (real MP4 inputs; no hardware encode)\n";
+        return 0;
+    }catch(const std::exception& error){std::cerr<<error.what()<<"\n";return 1;}
     if(argc!=4&&argc!=7)return 2;
     try {
         const fs::path root=fs::absolute(argv[1]),high=argv[2],low=argv[3];

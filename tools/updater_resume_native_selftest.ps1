@@ -21,6 +21,7 @@ while($probe -and $probe.Length -gt 3){if(Test-Path -LiteralPath $probe){if((Get
 New-Item -ItemType Directory -Path $run -Force|Out-Null
 $identityNames=@('native/main.cpp','native/update_config_state.h','native/update_download_resume.h','native/update_download_routes.h','native/update_download_control.h','native/update_cache_maintenance.h','native/update_install_recovery.h','native/version.h','native/shared_game_media_capacity.h','native/sleep_power_state.h','native/sleep_power_revocation.h','native/http_request_deadline.h','deps/json/json.hpp')
 $sourceBefore=[ordered]@{}
+$identityNames+=@('native/update_helper_startup.h')
 foreach($name in $identityNames){$candidate=Join-Path $project $name;if(Test-Path -LiteralPath $candidate -PathType Leaf){$sourceBefore[$name]=(Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash}}
 $sourceBefore['harness']=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
 $sourceBefore['template']=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'updater_resume_native_fixture.cpp') -Algorithm SHA256).Hash
@@ -28,6 +29,7 @@ $main=[IO.File]::ReadAllText((Join-Path $project 'native\main.cpp'))
 $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'updater_resume_native_fixture.cpp'))
 function Slice([string]$Start,[string]$End){$a=$main.IndexOf($Start);$b=$main.IndexOf($End,$a+1);if($a -lt 0 -or $b -le $a){throw ('PRODUCTION_BOUNDARY_MISSING '+$Start)};return $main.Substring($a,$b-$a)}
 $fixture=$fixture.Replace('//__PRODUCTION_ACTIVITY_ADMISSION__',(Slice 'static std::mutex g_updateBackgroundActivityMutex;' 'static std::mutex                        g_updateOperationMtx;'))
+$fixture=$fixture.Replace('//__PRODUCTION_POLICY_PERMIT__',((Slice 'struct PowerWriteAdmissionRejected : std::runtime_error {' 'struct HardwareWriteLease')+(Slice 'class PowerPolicyWriteScope {' 'static bool isPowerRegistryPath(')))
 $declaration=Slice 'struct DownloadAttemptResult {' 'static bool downloadFile('
 $fixture=$fixture.Replace('//__PRODUCTION_RESULT_DECLARATION__',$declaration)
 $transport=Slice 'static std::string queryWinHttpHeader(' 'static bool downloadFile('
@@ -52,12 +54,18 @@ $handler=[regex]::Replace($handler,'\s*\}\);\s*$','')
 $fixture=$fixture.Replace('//__PRODUCTION_UPDATE_HANDLER__',$handler)
 $installAdmission=Slice '    ipc_on("app.installUpdate", [](const json& a) -> json {' '        wchar_t recoveryExe[32768]'
 $fixture=$fixture.Replace('//__PRODUCTION_INSTALL_ADMISSION__',($installAdmission.Replace('    ipc_on("app.installUpdate", [](const json& a) -> json {','')))
+$installLaunchGate=[regex]::Match($main,'(?m)^        PROCESS_INFORMATION process\{\};\r?\n        if \(!power\.publicationCurrent\(\)\) failPreparedInstall\(powerExpired, powerInterrupted\);(?=\r?\n        if \(!ymcc::processEfficiency::createProcess\(powershell\.c_str\(\), psCommand\.data\(\))')
+if(!$installLaunchGate.Success){throw 'PRODUCTION_INSTALL_LAUNCH_GATE_MISSING'}
+$fixture=$fixture.Replace('//__PRODUCTION_INSTALL_LAUNCH_GATE__',$installLaunchGate.Value)
 $fixture=$fixture.Replace('//__PRODUCTION_PREDOWNLOAD_POLICY__',(Slice '// Dedicated updater policy;' 'static void reg_updater()'))
 # Same production file readers and state projection, independent of the normal
 # downloader's in-memory progress port. Only protected-journal IO is inert.
-$stateFunctions=Slice 'static json updateProgressRead() {' 'static void ipc_dispatch('
+$stateFunctions=Slice 'static json updateProgressRead() {' 'static bool queueFileDialogRequest('
 $stateFunctions=$stateFunctions.Replace('updateProgressRead','fixtureActualProgressRead').Replace('updateTransactionStateRead','fixtureActualTransactionRead').Replace('updateStateReadWithTransaction','fixtureActualStateRead')
-$stateFunctions=$stateFunctions.Replace('ymcc::updaterecovery::read(','fixtureRecoveryRead(')
+$boundJournalCall='ymcc::updaterecovery::readBoundJournal('
+if(([regex]::Matches($stateFunctions,[regex]::Escape($boundJournalCall))).Count -ne 1 -or
+    $stateFunctions.Contains('ymcc::updaterecovery::read(')){throw 'STATE_PROJECTION_JOURNAL_BOUNDARY_CHANGED'}
+$stateFunctions=$stateFunctions.Replace($boundJournalCall,'fixtureRecoveryRead(')
 $fixture=$fixture.Replace('//__PRODUCTION_CONFIG_READERS__',$stateFunctions)
 $snapshotWriter=Slice 'static void updateProgressPost(const json& data) {' 'static json updateProgressRead() {'
 $fixture=$fixture.Replace('//__PRODUCTION_CONFIG_WRITER__',$snapshotWriter.Replace('updateProgressPost','fixtureActualProgressPost'))

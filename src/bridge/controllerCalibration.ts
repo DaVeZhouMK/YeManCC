@@ -2,6 +2,8 @@ import { reportFrontendTrace } from '@/robust/frontendDiagnostics';
 import { invoke, on } from './ipc';
 import { acceptNativeInputSettingsCommit } from './settingsRepository';
 import { canonicalizeInputConfiguration } from './inputConfigHash';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted,
+  sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import {
   AXIS_CALIBRATION_PROTOCOL, defaultAxisCalibration, sameSource, validNativeCounter, validSource,
   validateAxisCalibration, type AxisCalibrationConfig, type AxisCalibrationPort, type ApplyReceipt,
@@ -14,9 +16,11 @@ export interface CalibrationAxes {
   local: NormalizedAxes | null;
 }
 export interface ControllerCalibrationSnapshot extends CalibrationSnapshot { axes?: CalibrationAxes; inputDocument?: Record<string, unknown>; observerId?: string; centerSession?: { sessionId: string; active: boolean }; }
+type CalibrationObservation = ControllerCalibrationSnapshot | CenterReceipt | { observationUnavailable: true };
+
 export interface ControllerCalibrationPort extends Omit<AxisCalibrationPort, 'read' | 'subscribe'> {
   read(): Promise<ControllerCalibrationSnapshot>;
-  subscribe(listener: (event: ControllerCalibrationSnapshot | CenterReceipt) => void): () => void;
+  subscribe(listener: (event: CalibrationObservation) => void): () => void;
 }
 export interface CalibrationEditorState {
   snapshot: ControllerCalibrationSnapshot | null;
@@ -237,6 +241,7 @@ export class CalibrationEditor {
   private observed = 0;
   private observationVisible = true;
   private observationLife = 0;
+  private observationRecheck: (() => boolean) | null = null;
   private draftVersion = 0;
   private baseRevision = 0;
   private baseline = defaultAxisCalibration();
@@ -273,9 +278,18 @@ export class CalibrationEditor {
     if (!this.mounted) return;
     if (visible) { void this.startObservation(); return; }
     ++this.observationLife;
+    this.observationRecheck = null;
     this.unsubscribe?.(); this.unsubscribe = null;
     this.cancelCenter();
     this.state.loading = false; this.state.available = false; this.publish();
+  }
+  recheckObservation(stillReady?: () => boolean): void {
+    if (!this.mounted || !this.observationVisible || (stillReady && !stillReady())) return;
+    if (this.unsubscribe) {
+      if (stillReady) this.observationRecheck = stillReady;
+      return;
+    }
+    void this.startObservation();
   }
   private async startObservation(): Promise<void> {
     if (!this.mounted || !this.observationVisible || this.unsubscribe) return;
@@ -283,13 +297,25 @@ export class CalibrationEditor {
     const current = () => this.mounted && this.observationVisible && life === this.life && observationLife === this.observationLife;
     this.state.loading = true; this.state.available = false; this.publish();
     try {
-      this.unsubscribe = this.port.subscribe(event => {
+      const release = this.port.subscribe(event => {
         if (!current()) return;
+        if ('observationUnavailable' in event) {
+          ++this.observationLife;
+          const recheck = this.observationRecheck; this.observationRecheck = null;
+          const stop = this.unsubscribe; this.unsubscribe = null; stop?.();
+          this.state.loading = false; this.state.available = false;
+          this.cancelCenter();
+          this.feedback('校对状态暂不可用，未更改已保存参数');
+          if (recheck) this.recheckObservation(recheck);
+          return;
+        }
         try {
           if ('sessionId' in event) this.receiveCenter(event);
           else { ++this.observed; this.receiveSnapshot(parseCalibrationSnapshot(event)); }
         } catch (error) { this.evidence.emit('snapshot', 'event-invalid', () => ({ error: traceError(error), editorLife: life })); this.state.available = false; this.cancelCenter(); this.feedback('校对状态暂不可用，未更改已保存参数'); }
       });
+      if (!current()) { release(); return; }
+      this.unsubscribe = release;
       const snapshot = parseCalibrationSnapshot(await this.port.read());
       if (current() && observed === this.observed) this.receiveSnapshot(snapshot);
     } catch (e) { if (current() && observed === this.observed) { this.state.available = false; this.feedback(e instanceof Error ? e.message : '无法读取校对状态'); } }
@@ -356,6 +382,7 @@ export class CalibrationEditor {
       if (!this.mounted || life !== this.life || version !== this.draftVersion || !sameNullableSource(binding, this.state.snapshot?.source || null)) { this.evidence.emit('apply', 'retired-reply', () => ({ requestId, editorLife: life, source: traceSource(binding) })); return false; }
       if (result.requestId !== requestId) throw new Error('应用回执不属于本次操作');
       if (!result.ok || !result.saved) {
+        if (result.saved) { this.feedback('参数已保存，但电源状态已变化；请重新进入核对'); return false; }
         let sourceChanged = false;
         if (result.snapshot) {
           const rejectedSnapshot = parseCalibrationSnapshot(result.snapshot);
@@ -447,6 +474,7 @@ export class CalibrationEditor {
     if (!this.mounted) return;
     this.tracePage(reason);
     this.cancelCenter(); this.mounted = false; ++this.life;
+    this.observationRecheck = null;
     this.unsubscribe?.(); this.unsubscribe = null;
     this.state = { snapshot: null, draft: defaultAxisCalibration(), dirty: false, loading: false, available: false, applying: false, sampling: false, centerSide: null, centerReceipt: null, feedback: '正在读取校对状态' };
     this.baseline = defaultAxisCalibration(); ++this.draftVersion;
@@ -462,6 +490,33 @@ export const CONTROLLER_CALIBRATION_COMMANDS = {
 } as const;
 export function createControllerCalibrationPort(): ControllerCalibrationPort {
   const evidence = new CalibrationTrace();
+  const expired = () => new Error('电源状态已变化，旧校对操作未确认');
+  function capturePower() {
+    const power = getSharedPowerLifecycle();
+    const scope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+    const publication = power?.publicationRevision;
+    if (!scope || !key || power?.known !== true || power.scopeReadbackPending ||
+        publication === undefined || !Number.isSafeInteger(publication) || publication < 0) throw expired();
+    return { scope, key, publication };
+  }
+  type Power = ReturnType<typeof capturePower>;
+  const powerCurrent = (power: Power, exactPublication = false) => {
+    const shared = getSharedPowerLifecycle();
+    return shared?.known === true && !shared.scopeReadbackPending && sharedPowerOperationKey(shared) === power.key &&
+      (!exactPublication || shared.publicationRevision === power.publication);
+  };
+  async function confirmPower(power: Power, exactPublication = false) {
+    if (!powerCurrent(power, exactPublication)) throw expired();
+    const accept = beginSharedPowerLifecycleReadback({ confirmReady: true });
+    const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000 });
+    accept(fact);
+    const shared = getSharedPowerLifecycle();
+    if (!powerCurrent(power, exactPublication) || fact?.known !== true || !isSharedPowerLifecycleAdmitted(fact) ||
+        fact.generation !== power.scope[0] || fact.suspendSerial !== power.scope[1] ||
+        fact.observedNotificationSequence !== power.scope[2] || fact.publicationRevision === undefined ||
+        fact.publicationRevision !== shared?.publicationRevision) throw expired();
+  }
+  let center: { sessionId: string; power: Power } | undefined;
   const port: ControllerCalibrationPort = {
     read: async () => {
       evidence.emit('read', 'requested');
@@ -475,8 +530,16 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
       evidence.emit('apply', 'requested', () => ({ requestId: traceText(request.requestId, 256), source: traceSource(request.source),
         expectedInputRevision: request.expectedInputRevision, config: traceConfig(request.config) }));
       try {
-        const receipt = await invoke<ApplyReceipt>(CONTROLLER_CALIBRATION_COMMANDS.apply, request, { timeoutMs: 10000 });
+        const power = capturePower();
+        const receipt = await invoke<ApplyReceipt>(CONTROLLER_CALIBRATION_COMMANDS.apply,
+          { ...request, powerScope: power.scope, powerPublicationRevision: power.publication }, { timeoutMs: 10000 });
         if (!object(receipt) || typeof receipt.ok !== 'boolean' || typeof receipt.saved !== 'boolean' || typeof receipt.requestId !== 'string') throw new Error('应用回执无效');
+        if (receipt.requestId !== request.requestId) throw new Error('应用回执不属于本次操作');
+        if (receipt.ok) {
+          if (!receipt.saved) throw new Error('应用回执无效');
+          try { await confirmPower(power, true); }
+          catch { return { ok: false, saved: true, requestId: request.requestId, reason: 'calibration-power-expired', snapshot: null }; }
+        } else if (!powerCurrent(power, true) && !receipt.saved) throw expired();
         evidence.emit('apply', 'transport-settled', () => ({ requestId: traceText(request.requestId, 256),
           returnedRequestId: traceText(receipt.requestId, 256), ok: receipt.ok, saved: receipt.saved,
           reason: !receipt.ok ? traceText('reason' in receipt ? receipt.reason : undefined) : undefined, source: traceSource(request.source),
@@ -485,17 +548,23 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
       } catch (error) { evidence.emit('apply', 'transport-or-shape-failed', () => ({ requestId: traceText(request.requestId, 256), error: traceError(error) })); throw error; }
     },
     startCenter: async request => {
-      const sessionId = traceText((request as typeof request & { sessionId?: string }).sessionId, 256);
+      const sessionId = (request as typeof request & { sessionId?: string }).sessionId ?? `axis-center-client:${crypto.randomUUID()}`;
       evidence.emit('center', 'start-requested', () => ({ sessionId, source: traceSource(request.source),
         expectedInputRevision: request.expectedInputRevision, side: request.side }));
+      const operation = { sessionId, power: capturePower() };
+      center = operation;
       try {
-        const ack = await invoke<{ sessionId: string }>(CONTROLLER_CALIBRATION_COMMANDS.startCenter, request, { timeoutMs: 3000 });
+        const ack = await invoke<{ sessionId: string }>(CONTROLLER_CALIBRATION_COMMANDS.startCenter,
+          { ...request, sessionId, powerScope: operation.power.scope,
+            powerPublicationRevision: operation.power.publication }, { timeoutMs: 3000 });
+        if (ack?.sessionId !== sessionId || !powerCurrent(operation.power)) throw expired();
         evidence.emit('center', 'start-transport-settled', () => ({ requestedSessionId: sessionId,
           sessionId: traceText(ack?.sessionId, 256), measurementAvailable: false }));
         return ack;
-      } catch (error) { evidence.emit('center', 'start-transport-failed', () => ({ sessionId, error: traceError(error) })); throw error; }
+      } catch (error) { if (center === operation) center = undefined; evidence.emit('center', 'start-transport-failed', () => ({ sessionId, error: traceError(error) })); throw error; }
     },
     cancelCenter: async sessionId => {
+      if (center?.sessionId === sessionId) center = undefined;
       evidence.emit('center', 'cancel-transport-requested', () => ({ sessionId: traceText(sessionId, 256), nativeTerminalVerified: false }));
       try {
         const result = await invoke<unknown>(CONTROLLER_CALIBRATION_COMMANDS.cancelCenter, { sessionId }, { timeoutMs: 3000 });
@@ -521,7 +590,18 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
       };
       const unsubscribe = on<ControllerCalibrationSnapshot | CenterReceipt>(CONTROLLER_CALIBRATION_COMMANDS.event, event => {
         if (disposed || failed || !object(event)) return;
-        if ('sessionId' in event) { listener(event); return; }
+        if ('sessionId' in event) {
+          const operation = center;
+          if (!operation || operation.sessionId !== event.sessionId) return;
+          if (!event.ok) { center = undefined; listener(event); return; }
+          const finish = (confirmed: boolean) => {
+            if (disposed || failed || center !== operation) return;
+            center = undefined;
+            listener(confirmed && powerCurrent(operation.power) ? event : { ok: false, sessionId: operation.sessionId, reason: 'center-power-expired' });
+          };
+          void confirmPower(operation.power).then(() => finish(true), () => finish(false));
+          return;
+        }
         // Watched snapshots belong to this exact page token; a slot/source match is insufficient.
         if (typeof event.observerId !== 'string') return;
         if (!watchId) { earlySnapshot = event; return; }
@@ -540,7 +620,7 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
       }).catch(error => {
         evidence.emit('observe', 'start-failed', () => ({ requestedWatchId, error: traceError(error), retired: disposed }));
         failed = true; earlySnapshot = null; unsubscribe(); stopWatch(watchId || requestedWatchId);
-        if (!disposed) listener({ observationUnavailable: true } as unknown as ControllerCalibrationSnapshot);
+        if (!disposed) listener({ observationUnavailable: true });
       });
       return () => { if (disposed) return; disposed = true; earlySnapshot = null; unsubscribe(); stopWatch(watchId || requestedWatchId); };
     },

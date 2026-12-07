@@ -16,7 +16,7 @@ static Json cases=Json::array(), durable;
 static std::vector<std::wstring> cues;
 static std::vector<bool> ownerShows;
 static int writes=0;
-static bool passed=true, conflict=false;
+static bool passed=true, conflict=false, retireBeforeCommit=false, retireAfterCommit=false;
 
 static void check(const char* name,bool ok){cases.push_back({{"name",name},{"ok",ok}});passed&=ok;}
 static bool heard(std::initializer_list<std::wstring> expected){
@@ -46,8 +46,12 @@ static void run(HDESK desktop){
         if(ymcc::sleeppower::samePowerRevocation(value,power))cues.emplace_back(cue);
     };
     ct::showOwner=[](bool show){ownerShows.push_back(show);};
-    ct::save=[](const Json& requested,const Json& expected){
-        ++writes;if(conflict||expected!=durable)return false;durable=requested;return true;
+    ct::save=[](const Json& requested,const Json& expected,const std::function<bool()>& current){
+        if(retireBeforeCommit)++power.publicationRevision;
+        if(!current())return false;
+        ++writes;if(conflict||expected!=durable)return false;durable=requested;
+        if(retireAfterCommit)++power.publicationRevision;
+        return true;
     };
     Power stale=power;--stale.observedNotificationSequence;
     check("stale-open-admits-business-without-sound",ct::begin(&stale)&&heard({}));
@@ -113,6 +117,31 @@ static void run(HDESK desktop){
     check("fresh-scope-can-begin-and-close",ct::begin(&power)&&heard({L"ShowModal"}));
     SendMessageW(ct::toolbar,WM_CLOSE,0,0);
     check("explicit-native-close-only-dismisses",!ct::editing.load()&&heard({L"HideModal"})&&writes==2);
+    const auto permit=[] {
+        const auto revision=power.publicationRevision;
+        return [revision]{return power.publicationRevision==revision;};
+    };
+    const auto stalePermit=permit();++power.publicationRevision;
+    check("stale-business-admission-does-not-open",!ct::begin(&power,stalePermit)&&heard({})&&!ct::toolbar);
+    check("begin-with-current-publication",ct::begin(&power,permit())&&heard({L"ShowModal"}));
+    key('R');check("publication-test-changes-draft",heard({L"DefaultOk"})&&ct::config!=durable);
+    ++power.publicationRevision;key(VK_RETURN);
+    check("new-ready-publication-does-not-authorize-old-save",ct::editing.load()&&heard({})&&writes==2);
+    key(VK_ESCAPE);
+    check("superseded-editor-cancels-and-returns-owner-silently",!ct::editing.load()&&!ct::toolbar&&ct::config==durable&&heard({})&&ownerShows.back());
+    check("begin-for-commit-boundary",ct::begin(&power,permit())&&heard({L"ShowModal"}));
+    key('R');check("commit-boundary-draft",heard({L"DefaultOk"}));
+    retireBeforeCommit=true;key(VK_RETURN);retireBeforeCommit=false;
+    check("superseded-at-replace-does-not-write",ct::editing.load()&&heard({})&&writes==2&&ct::config!=durable);
+    key(VK_ESCAPE);
+    check("cancels-after-denied-commit",!ct::editing.load()&&ct::config==durable&&heard({}));
+    check("begin-for-late-revocation",ct::begin(&power,permit())&&heard({L"ShowModal"}));
+    key('R');check("late-revocation-draft",heard({L"DefaultOk"}));
+    retireAfterCommit=true;key(VK_RETURN);retireAfterCommit=false;
+    check("committed-once-without-late-success-cue",!ct::editing.load()&&!ct::toolbar&&ct::config==durable&&heard({})&&writes==3);
+    check("new-publication-does-not-replay-committed-save",ct::begin(&power,permit())&&heard({L"ShowModal"}));
+    key(VK_RETURN);
+    check("unchanged-saved-draft-remains-durable",!ct::editing.load()&&ct::config==durable&&heard({L"HideModal"})&&writes==3);
     ct::finish(false,false);ct::live=false;
     pads::owner=nullptr;pads::buttonWindows[0]=pads::buttonWindows[3]=nullptr;
     DestroyWindow(rear);DestroyWindow(summon);DestroyWindow(owner);

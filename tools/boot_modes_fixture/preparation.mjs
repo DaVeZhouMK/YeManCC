@@ -127,6 +127,10 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    r=>r.steps.steam.observed.file.canonical=false,r=>r.steps.steam.observed.file.bytes=-1,r=>delete r.steps.steam.observed.file];
   for(const mutate of mutations){const broken=structuredClone(selected.preparation);mutate(broken);assert.equal(a.model.normalizeBootPreparation(broken,selected.revision),undefined);}
   const wrong=structuredClone(selected);wrong.preparation.mode='xbox';assert.throws(()=>a.model.normalizeBootModeDocument(wrong,selected.global),/准备回执无效/);
+  const legacy=structuredClone(selected);delete legacy.revision;
+  assert.throws(()=>a.model.normalizeBootModeDocument(legacy,selected.global),/准备回执无效/);
+  legacy.preparation.revision=0;
+  assert.equal(a.model.normalizeBootModeDocument(legacy,selected.global).preparation.revision,0);
   return {malformedReceipts:mutations.length,unknownBootPreserved:true,notStartupConsumptionProof:true};
  });
  await test('platform preparation actual native reader and strict audio startup reader reject unknown observation',async()=>{

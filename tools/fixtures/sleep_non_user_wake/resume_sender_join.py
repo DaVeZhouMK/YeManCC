@@ -8,13 +8,33 @@ import subprocess
 import sys
 import time
 
+def verify_behavior_completion(text, choices, selected):
+    output = text.splitlines()
+    prefix = 'RESUME_SENDER_JOIN '
+    terminals = [line for line in output if line.startswith(prefix)]
+    if len(terminals) != 1 or output[-1] != terminals[0]:
+        raise RuntimeError('missing, duplicate or misplaced joined behavior terminal')
+    summary = json.loads(terminals[0][len(prefix):])
+    expected = choices
+    if selected:
+        exact = selected.removeprefix('from:')
+        expected = choices[choices.index(exact):] if selected.startswith('from:') else [exact]
+    cases = summary.get('cases')
+    if (summary.get('selectors') != expected or not isinstance(cases,list) or
+        len(cases) != len(expected) or summary.get('count') != len(cases) or
+        cases != [line[5:] for line in output if line.startswith('PASS ')] or
+        summary.get('caseBindings') != [{'selector':selector,'case':case} for selector,case in zip(expected,cases)] or
+        summary.get('realSystemSleep') is not False):
+        raise RuntimeError('joined behavior completion receipt does not match the requested selection')
+    return summary
+
 def run(c, prepared):
     started = time.perf_counter()
     p, f, h, checks, binding = prepared
     args, source, function = c['args'], c['source'], c['function']
     selected = args.resume_sender_case
     choices = re.findall(r'^\s*run\("([a-z0-9-]+)",', Path(__file__).with_suffix('.inc').read_text(encoding='utf-8'), re.M)
-    if len(choices)!=133 or len(set(choices))!=133:raise RuntimeError('joined case catalog changed')
+    if len(choices)!=148 or len(set(choices))!=148:raise RuntimeError('joined case catalog changed')
     exact = selected[5:] if selected and selected.startswith('from:') else selected
     if selected is not None and (not exact or exact not in choices):raise RuntimeError('unknown or empty joined selector')
     out = args.output.resolve()
@@ -26,6 +46,11 @@ def run(c, prepared):
         if text.count(before) != 1:
             raise RuntimeError('joined fixture anchor not unique: '+before[:100])
         return text.replace(before, after)
+    if 'g_sleepPowerRedeliveryArmed' in f:
+        declaration = re.findall(r'^static std::atomic<bool> g_sleepPowerRedeliveryArmed\{false\};', source, re.M)
+        if len(declaration) != 1:
+            raise RuntimeError('joined redelivery timer state declaration not unique')
+        p += '\n' + declaration[0] + '\n'
     p = replace_once(p, '#include "sleep_request_fallback.h"', '#include "sleep_request_fallback.h"\n#include <powrprof.h>\n#include "sleep_power_observation.h"\n#include "input_host_shared_power.h"')
     a = p.index('struct SgSystemSleepRequestResult {')
     end = p.index('\n};', a)+3
@@ -81,6 +106,9 @@ void sgRecordFact(const char* e,const json& d=json::object()){
  }
 }
 ''')
+    p = replace_once(p,'SgSleepMode sgPowerButtonSleepMode(){++suspendLeafCalls;return suspendConfiguredMode;}',
+        'static void(*joinButtonModeReadHook)()=nullptr;\n'
+        'SgSleepMode sgPowerButtonSleepMode(){++suspendLeafCalls;const auto hook=joinButtonModeReadHook;joinButtonModeReadHook=nullptr;if(hook)hook();return suspendConfiguredMode;}')
     p = replace_once(p,'void ipc_emit(const char*,const json&){++suspendLeafCalls;}',
         'void ipc_emit(const char* event,const json&){++suspendLeafCalls;if(std::string_view(event)=="power.resuming")joinRunHook(joinResumeIpcHook);}')
     p = replace_once(p,
@@ -88,6 +116,8 @@ void sgRecordFact(const char* e,const json& d=json::object()){
         'bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);joinRunHook(joinRecoveryHook);return true;}')
     p = replace_once(p, 'void stopPowerResumeWatchdog(){++suspendLeafCalls;}', 'void stopPowerResumeWatchdog(){++suspendLeafCalls;joinRunHook(joinStartPublishedHook);}')
     sender = function('sgRequestSystemSleep')
+    wake_age = re.findall(r'^static bool sgExternalDeviceWakeIntentAge\([^;{}]*\);$', source, re.M)
+    assert len(wake_age)==1, 'actual wake intent age declaration not unique'
     at = source.index('static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,uint32_t bytes) noexcept {')
     reader = source[at:c['braced'](c['masked'].index('{', at))]
     # Actual input phases/capture/current are retained. This integration owns
@@ -105,13 +135,14 @@ static BOOLEAN WINAPI joinSuspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disabl
  if(hibernate||force||disableWake)throw std::runtime_error("original suspend args changed");
  ++requestCount;joinRunHook(joinAfterCallHook);if(requestAccepted){timerDue=0;return TRUE;}SetLastError(ERROR_ACCESS_DENIED);return FALSE;
 }
-void revokeSharedPowerMirrors(){} // registry effects are covered by their original real event cases
+static JoinEndpointHook joinRetryBeforePreparationHook=nullptr;
+void revokeSharedPowerMirrors(){joinRunHook(joinRetryBeforePreparationHook);} // Registry effects are covered elsewhere.
 void publishSharedPowerLifecycle(const char*){++softwareReadyNotices;}
 '''
     # softwareReadyNotices is already defined at the end of the original
     # classification preamble. Move only that declaration before these ports.
     p = replace_once(p, 'unsigned softwareReadyNotices=0;', '')
-    ports = 'unsigned softwareReadyNotices=0;\n'+ports+'\n#pragma push_macro("hardwareWriteAllowed")\n#define hardwareWriteAllowed joinPowerReadEndpoint\n'+reader+'\n#pragma pop_macro("hardwareWriteAllowed")\n#pragma push_macro("GetPwrCapabilities")\n#pragma push_macro("SetSuspendState")\n#undef GetPwrCapabilities\n#undef SetSuspendState\n#define GetPwrCapabilities joinCapabilities\n#define SetSuspendState joinSuspend\n'+sender+'\n#pragma pop_macro("SetSuspendState")\n#pragma pop_macro("GetPwrCapabilities")\n'
+    ports = 'unsigned softwareReadyNotices=0;\n'+ports+'\n#pragma push_macro("hardwareWriteAllowed")\n#define hardwareWriteAllowed joinPowerReadEndpoint\n'+reader+'\n#pragma pop_macro("hardwareWriteAllowed")\n#pragma push_macro("GetPwrCapabilities")\n#pragma push_macro("SetSuspendState")\n#undef GetPwrCapabilities\n#undef SetSuspendState\n#define GetPwrCapabilities joinCapabilities\n#define SetSuspendState joinSuspend\n'+wake_age[0]+'\n'+sender+'\n#pragma pop_macro("SetSuspendState")\n#pragma pop_macro("GetPwrCapabilities")\n'
     fake_start = p.index('SgSystemSleepRequestResult sgRequestSystemSleep(')
     fake_end = p.index('} // mockSleepSenderEnd', fake_start)+len('} // mockSleepSenderEnd')
     fake = p[fake_start:fake_end]
@@ -195,6 +226,12 @@ void publishSharedPowerLifecycle(const char*){++softwareReadyNotices;}
     # Execute the complete original WinEvt callback, with only rendering,
     # journal transport, posts and unrelated consumer leaves controlled.
     kernel_callback = function('sgKernelPowerEventCallback')
+    if 'g_powerResumeReadyMx' in kernel_callback and 'std::mutex g_powerResumeReadyMx;' not in p:
+        declaration = 'static std::mutex g_powerResumeReadyMx;'
+        assert source.count(declaration) == 1
+        p += '\n' + declaration + '\n'
+    if 'g_sharedPowerRevocations.revoke()' in kernel_callback:
+        p += '\nstatic ClassificationMirrorPort g_sharedPowerRevocations;\n'
     post_name='sgPostKernelWake' if 'sgPostKernelWake(' in kernel_callback else 'sgPostS4Wake'
     s4_post = function(post_name) if f'{post_name}(' in kernel_callback else ''
     kernel_constants = []
@@ -231,18 +268,23 @@ static void joinKernelPublishConfirmedWake(std::atomic<ULONGLONG>& marker,ULONGL
 static std::atomic<int> g_sgLastKernel507Reason{-1};
 static unsigned joinKernelEvidenceBuilds=0;
 static bool joinKernelEvidenceThrows=false;
+static std::function<void()> joinKernelDuringEvidence;
 namespace ymcc::sleep_residency {
 static json joinKernelMakeEvidence(const std::string& xml){
  ++joinKernelEvidenceBuilds;if(joinKernelEvidenceThrows){joinKernelEvidenceThrows=false;throw std::runtime_error("controlled evidence construction fault");}
+ auto hook=std::exchange(joinKernelDuringEvidence,{});if(hook)hook();
  return makeEvidence(xml);
 }
 }
 static std::string joinKernelXml;
 static std::function<void()> joinKernelBeforeJournal;
 static unsigned joinKernelJournalPoints=0,joinKernelPosts=0,joinKernelOtherConsumers=0;
+static unsigned joinKernelSteamNotifications=0;
 static unsigned joinKernelFanPosts=0;
 static ULONGLONG joinLastFanFact=0;
 static unsigned joinKernelS0Posts=0;
+static unsigned joinKernelOwnerLookups=0;
+static DWORD WINAPI joinKernelOwnerLookup(HWND,LPDWORD){++joinKernelOwnerLookups;return 0;}
 static ULONGLONG joinLastS0At=0;
 static bool sgRenderKernelPowerEvent(EVT_HANDLE event,std::string& xml){
  if(event!=reinterpret_cast<EVT_HANDLE>(0xb01))throw std::runtime_error("unadmitted kernel event handle");
@@ -251,7 +293,7 @@ static bool sgRenderKernelPowerEvent(EVT_HANDLE event,std::string& xml){
 static unsigned joinKernelStaticScanCancellations=0;
 static void sgStaticScanCancel(const char*){++joinKernelOtherConsumers;++joinKernelStaticScanCancellations;}
 static void sgAbnormalPostCompleted(const std::string&,ULONGLONG){++joinKernelOtherConsumers;}
-static void sleepRecoveryAutoRecordKernelWake(ULONGLONG,int,int,int,ULONGLONG){++joinKernelOtherConsumers;}
+static void sleepRecoveryAutoRecordKernelWake(ULONGLONG,int,int,int,ULONGLONG){++joinKernelOtherConsumers;++joinKernelSteamNotifications;}
 static void joinKernelRecordFact(const char* event,const json& details){
  if(std::string(event)=="kernel-power"){
   ++joinKernelJournalPoints;auto hook=std::move(joinKernelBeforeJournal);joinKernelBeforeJournal=nullptr;if(hook)hook();
@@ -292,7 +334,9 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
 #define makeEvidence joinKernelMakeEvidence
 #define sgRecordFact joinKernelRecordFact
 #define PostMessageW joinKernelPost
+#define GetWindowThreadProcessId joinKernelOwnerLookup
 '''+s4_post+'\n'+kernel_callback+'''
+#undef GetWindowThreadProcessId
 #pragma pop_macro("PostMessageW")
 #pragma pop_macro("sgRecordFact")
 #pragma pop_macro("makeEvidence")
@@ -385,8 +429,10 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
         native=execute('behavior',[str(out/'joined.exe')]+([selected] if selected else []),5)
         result['nativeExitCode']=native.returncode
         text=native.stdout.decode('utf-8');lines=[line[len('RESUME_SENDER_JOIN '):] for line in text.splitlines() if line.startswith('RESUME_SENDER_JOIN ')]
-        if lines:result['native']=json.loads(lines[-1])
-        result['pass']=native.returncode==0
+        if len(lines)==1:result['native']=json.loads(lines[0])
+        if native.returncode==0:
+            result['native']=verify_behavior_completion(text, choices, selected)
+            result['pass']=True
     except Exception as error:result['error']=str(error)
     result['elapsedMs']=(time.perf_counter()-started)*1000
     write_owned('JOIN-RESULT.json',(json.dumps(result,indent=2)+'\n').encode('utf-8'))

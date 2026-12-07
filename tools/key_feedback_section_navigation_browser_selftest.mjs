@@ -233,7 +233,7 @@ async function manualVibrationFeedback(page,input,expected){
   assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args]},'An old accepted reply cannot dispatch another pulse after wake');
 }
 async function calibrationFeedback(page,input,expected){
-  await page.evaluate(()=>{window.__fixture.calibrationFeedback={calls:[]};});
+  await page.evaluate(()=>{window.__fixture.calibrationFeedback={calls:[],failNextObserve:true};});
   const tab=page.locator('[data-controller-section="calibration"]');
   const panel=page.locator('.calibration-panel');
   const master=panel.getByRole('switch',{name:'开启修正',exact:true});
@@ -273,7 +273,15 @@ async function calibrationFeedback(page,input,expected){
   await tab.focus();
   assert.deepEqual(await input('confirm'),expected('InnerTabs'));
   const ready=()=>page.waitForFunction(()=>document.querySelector('.calibration-master button:enabled'));
+  await status.filter({hasText:'校对状态暂不可用'}).waitFor();
+  const failed=(await calls('observe'))[0].args.watchId;
+  assert.deepEqual((await calls('observe')).map(c=>c.args),[{active:true,watchId:failed},{active:false,watchId:failed}]);
+  await page.evaluate(()=>window.__emitNativeEvent('window.focus',{}));
   await ready();
+  const registrations=(await calls('observe')).filter(c=>c.args.active);
+  assert.equal(registrations.length,2);
+  assert.notEqual(registrations[1].args.watchId,failed);
+  assert.equal((await calls()).length,0,'Ready only restores observation, it does not apply settings');
   await master.focus();
   assert.deepEqual(await input('nav-down'),expected('BasicNav'));
   assert.equal(await active(stickMenu),true);

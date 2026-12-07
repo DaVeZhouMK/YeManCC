@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 #include "process_efficiency.h"
+#include "sleep_power_revocation.h"
 
 // One automatic attempt per YMCC process. An explicit client open may request
 // one fresh pass through the same bounded owner; no resident retry or polling.
@@ -106,20 +107,36 @@ class Owner {
     }
 public:
     ~Owner(){stop();}
-    bool start(const fs::path& executable,ULONGLONG started,Limits limits={}) noexcept {
+    bool start(const fs::path& executable,ULONGLONG started,Limits limits={},
+        std::optional<sleeppower::RevocationMirrors::Registration> power=std::nullopt) noexcept {
         std::lock_guard lock(gate_);if(attempted_)return false;attempted_=true;
-        try{state_=std::make_shared<State>();if(!state_->stop.value||!state_->done.value)return false;
-            thread_=std::thread([state=state_,executable,started,limits]{run(state,executable,started,limits);});return true;
+        try {
+            state_=std::make_shared<State>();
+            if(!state_->stop.value||!state_->done.value)return false;
+            std::shared_ptr<sleeppower::RevocationMirrors::CancellationLink> powerLink;
+            if(power){
+                powerLink=power->linkEvent(state_->stop.value);
+                if(!powerLink||power->cancelled())return false;
+            }
+            thread_=std::thread([state=state_,executable,started,limits,power=std::move(power),powerLink=std::move(powerLink)]{
+                // Retain both owners through the child's final commit and exit.
+                if(power&&(!powerLink||power->cancelled()))SetEvent(state->stop.value);
+                run(state,executable,started,limits);
+            });
+            return true;
         }catch(...){if(state_)state_->finished.store(true);return false;}
     }
     // Called on the IPC worker only. Duplicate explicit requests do not queue
     // more passes. An outstanding automatic pass is cancelled and joined first.
-    DWORD prepareForOpen(const fs::path& executable,Limits limits={0,workerBudgetMs},const fs::path& selected={}) noexcept {
+    DWORD prepareForOpen(const fs::path& executable,Limits limits={0,workerBudgetMs},const fs::path& selected={},
+        const sleeppower::RevocationMirrors::Registration* power=nullptr) noexcept {
         std::unique_lock request(requestGate_,std::try_to_lock);
         if(!request.owns_lock())return ERROR_BUSY;
         std::shared_ptr<State> state;
         std::thread previous;
+        std::shared_ptr<sleeppower::RevocationMirrors::CancellationLink> powerLink;
         try {
+            if(power&&power->cancelled())return ERROR_CANCELLED;
             {
                 std::lock_guard lock(gate_);if(stopped_)return ERROR_CANCELLED;
                 if(state_&&state_->stop.value)SetEvent(state_->stop.value);
@@ -130,12 +147,16 @@ public:
                 std::lock_guard lock(gate_);if(stopped_)return ERROR_CANCELLED;
                 state=std::make_shared<State>();
                 if(!state->stop.value||!state->done.value)return 15;
+                if(power){
+                    powerLink=power->linkEvent(state->stop.value);
+                    if(!powerLink||power->cancelled())return ERROR_CANCELLED;
+                }
                 state_=state;limits.delay=0;
                 thread_=std::thread([state,executable,limits,selected]{run(state,executable,GetTickCount64(),limits,true,selected);});
             }
             if(WaitForSingleObject(state->done.value,INFINITE)!=WAIT_OBJECT_0)return 15;
             std::lock_guard lock(gate_);
-            return stopped_?ERROR_CANCELLED:state->exitCode.load();
+            return stopped_||(power&&power->cancelled())?ERROR_CANCELLED:state->exitCode.load();
         }catch(...){return 15;}
     }
     void cancel() noexcept {std::lock_guard lock(gate_);stopped_=attempted_=true;if(state_&&state_->stop.value)SetEvent(state_->stop.value);}

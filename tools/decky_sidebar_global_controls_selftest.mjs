@@ -14,6 +14,18 @@ await check('native persona stops mapping and gyro through original coupled sett
 await check('global on transition respects the original opt-out gyro link',async()=>{const f=await fixture();f.state.input.outputTarget={persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false};f.state.input.gyroMotion={enabled:false,virtualPadLink:false};assert.equal((await f.edit('padPersona','elite')).ok,true);assert.equal(f.state.input.gyroMotion.enabled,false);assert.equal(f.state.input.outputTarget.gyroEnabled,false);f.stop();});
 await check('foreign input edit after snapshot is rejected at private source validation',async()=>{const f=await fixture(),s=await f.read();f.state.input.revision++;assert.equal((await f.edit('padPersona','elite',s)).ok,false);assert.equal(f.counts.inputSaves,0);f.stop();});
 await check('global packet cannot be used with a current confirmed game',async()=>{const f=await fixture(),s=await f.read();f.state.game={name:'Other',path:'C:/Other.exe',pid:123,processCreated:'other'};f.gameChanged();assert.equal((await f.edit('padPersona','elite',s)).ok,false);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.saves,0);f.stop();});
+await check('unknown game context cannot authorize a fresh global persona write',async()=>{
+ const f=await fixture();
+ try{
+  f.state.gameCurrent=false;
+  f.gameChanged();
+  const s=await f.read();
+  assert.equal(s.actions.global,false);
+  assert.equal((await f.edit('padPersona','elite',s)).ok,false);
+  assert.equal(f.counts.inputSaves,0);
+  assert.equal(f.counts.saves,0);
+ }finally{f.stop();}
+});
 await check('power transition refuses all global input entry points',async()=>{for(const [field,value] of [['padPersona','elite'],['gyroEnabled','on'],['gyroPreset','racing']]){const f=await fixture();f.state.power.phase='pending';f.state.power.hardwareWritesAllowed=false;assert.equal((await f.edit(field,value)).ok,false);assert.equal(f.counts.inputSaves,0);f.stop();}});
 await check('malformed and legacy values never reach original owners',async()=>{for(const [field,value] of [['padPersona','follow'],['tdpHack','999'],['acMode','follow'],['gyroPreset','invented']]){const f=await fixture();assert.equal((await f.edit(field,value)).ok,false);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.globalPowerApplies,0);f.stop();}});
 

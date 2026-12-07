@@ -12,10 +12,13 @@ const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compile
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const {chromium}=createRequire(path.join(runtime,'_controller-display-test.cjs'))('playwright');
 const channelPowerOnly=process.argv.includes('--channel-power-only');
-const outputArgs=process.argv.slice(2).filter(arg=>arg!=='--channel-power-only');let positionalOut,explicitOut;
+const outputArgs=process.argv.slice(2).filter(arg=>arg!=='--channel-power-only'&&arg!=='--gyro-wake-only');let positionalOut,explicitOut;
 let powerPreviewOnly=false,gyroStatusOnly=false;
+const gyroWakeOnly=process.argv.includes('--gyro-wake-only');
 for(let i=0;i<outputArgs.length;i++){const arg=outputArgs[i];if(arg==='--out'||arg==='--output'){assert(outputArgs[i+1],'output directory is required');explicitOut=outputArgs[++i]}else if(arg==='--power-preview-only'){assert(!powerPreviewOnly,'duplicate preview selection');powerPreviewOnly=true}else if(arg==='--gyro-status-only'){assert(!gyroStatusOnly,'duplicate gyro status selection');gyroStatusOnly=true}else{assert(!arg.startsWith('--'),'unknown option: '+arg);assert(!positionalOut,'only one positional output directory is accepted');positionalOut=arg}}
 assert([powerPreviewOnly,gyroStatusOnly,channelPowerOnly].filter(Boolean).length<=1,'select only one isolated scenario');
+assert(!gyroWakeOnly||!(powerPreviewOnly||gyroStatusOnly||channelPowerOnly),'gyro wake is a separate scenario');
+gyroStatusOnly ||= gyroWakeOnly;
 const out=path.resolve(explicitOut||positionalOut||process.env.YMCC_UI_BROWSER_OUT||path.resolve(root,'../../../Build/Validation/VirtualInput-CapabilityClosure-20261018/Browser','controller-display-'+new Date().toISOString().replace(/[:.]/g,'-')));
 assert(!fs.existsSync(path.join(out,'results.json'))&&!fs.existsSync(path.join(out,'source-bindings.json')),'choose a fresh output directory; prior run evidence is retained');
 fs.mkdirSync(out,{recursive:true});
@@ -51,6 +54,11 @@ const mocks={
   '@/views/ControllerShortcutEditorView.vue':`export default {render(){return null}}`,
 };
 mocks['@/bridge/ipc']+='\nexport class IpcTimeoutError extends Error {}';
+mocks['@/bridge/ipc'] += `
+export function emitNativeEvent(name) {
+  window.__fixture.apiCalls.push('event:' + name);
+  throw new Error('Unexpected native event in controller display fixture: ' + name);
+}`;
 mocks['@/bridge/ipc']=mocks['@/bridge/ipc'].replace("if(method==='gyro.windowsSensors.get')", "if(method==='power.lifecycle')return structuredClone(f.power);"+(channelPowerOnly?'':"if(method==='oem.keys.status')return {schemaVersion:1,deviceClass:'handheld',familyId:'msi-claw',supported:true,keys:[{keyId:'m1',label:'M1',backIndex:1,captureImplemented:true},{keyId:'m2',label:'M2',backIndex:2,captureImplemented:true}],runtime:{keyboardActive:true}};")+"if(method==='gyro.windowsSensors.get')");
 if(channelPowerOnly)mocks['@/bridge/ipc']=mocks['@/bridge/ipc'].replace('invoke(method,args)', 'invoke(method,args,options)').replace("if(method==='oem.keys.get')", "if(method==='oem.keys.status')return new Promise((resolve,reject)=>f.channelReads.push({resolve,reject,signal:options?.signal}));if(method==='input.shortcutRuntime.get')return new Promise((resolve,reject)=>f.shortcutReads.push({resolve,reject,signal:options?.signal}));if(method==='oem.keys.get')");
 const result=await build({metafile:true,loader:{'.png':'dataurl','.svg':'dataurl'},stdin:{resolveDir:root,loader:'ts',contents:`
@@ -63,6 +71,7 @@ window.__uiVisibility=getUiVisibilityState;
 import {onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile} from './src/bridge/powerLifecycleState.ts';
 ${channelPowerOnly?`import {useInputShortcutRuntime} from './src/bridge/inputShortcutRuntimeState.ts';
 window.__confirmRuntimePower=()=>new Promise(resolve=>{const off=onSharedPowerLifecycle(()=>{},{onReadyRecheck:()=>{off();resolve()}});requestSharedPowerLifecycleReconcile('fixture-runtime-recheck')});
+window.__retainRuntimePower=()=>onSharedPowerLifecycle(()=>{});
 window.__startRuntimeProbe=()=>{const f=window.__fixture;const node=document.createElement('div');const app=createApp({setup(){const state=useInputShortcutRuntime();f.runtimeValue=()=>state.value;return ()=>null}});app.mount(node);f.stopRuntimeProbe=()=>app.unmount()};`:''}
 import {spatialNavigationTarget} from './src/gamepad/spatial.ts';
 window.__statusDirection=(base,dx,dy)=>{const current=document.querySelector(base);const controls=[...document.querySelectorAll('.gyro-integrated-page [data-gp-row]')].filter(n=>!n.disabled&&n.getClientRects().length);return spatialNavigationTarget(controls,current,{dx,dy})};
@@ -130,7 +139,15 @@ httpPort=server.address().port;
         keys:[{keyId:'m1',label:'M1',backIndex:1,captureImplemented:implemented}],runtime:{keyboardActive:true}});
       await window.__tick();
     },{index,deviceClass,implemented});
-    const press=()=>page.evaluate(async()=>{window.__emit('gamepad.state',{oemPressedKeys:['m1']});await window.__tick()});
+    const initialScope=await page.evaluate(()=>{
+      const p=window.__fixture.power;
+      return [p.generation,p.suspendSerial,p.observedNotificationSequence];
+    });
+    const press=(scope)=>page.evaluate(async scope=>{
+      const p=window.__fixture.power;
+      window.__emit('gamepad.state',{oemPressedKeys:['m1'],inputReceiptPowerScope:scope??[p.generation,p.suspendSerial,p.observedNotificationSequence]});
+      await window.__tick();
+    },scope);
     await waitRead(1);await answer(0,'old');await press();
     const shortcutCount=()=>page.evaluate(()=>window.__fixture.shortcutReads.length);
     await page.waitForFunction(()=>window.__fixture.shortcutReads.length>0);
@@ -147,34 +164,36 @@ httpPort=server.address().port;
     assert.equal(await shortcutCount(),oldShortcutCount+2,'coalesced Ready replaces the preceding shortcut observation');
     await page.evaluate(async()=>{
       const reads=window.__fixture.shortcutReads;
-      reads.at(-1).resolve({active:true,persona:'disabled',virtualEnabled:false});
+      reads.at(-1).resolve({active:true,persona:'disabled',virtualEnabled:false,gyroEnabled:false});
       await window.__tick();
-      for(const read of reads.slice(0,-1))read.resolve({active:true,persona:'elite',virtualEnabled:true});
+      for(const read of reads.slice(0,-1))read.resolve({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false});
       await window.__tick();
     });
-    assert.match(await page.locator('.controller-page-title').textContent(),/本机控制器/,'old status cannot roll back the displayed current mode');
+    assert.match(await page.locator('.controller-page-title').textContent(),/手柄控制/,'old status cannot roll back the displayed current mode');
     assert(await page.evaluate(()=>window.__fixture.channelReads[2].signal?.aborted),'coalesced Ready must retire the preceding read');
     await answer(3,'current');await answer(1,'old',false);await answer(2,'prior-wake',false);
     await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='待按键确认');
+    await press(initialScope);
+    assert.equal(await back.locator('strong').textContent(),'待按键确认','old OEM input scope cannot confirm the current button');
     await press();await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='已收到 1/1');
     cases.push('Visible OEM state retires held reads and observations on suspend and coalesced Ready, then accepts the current sample');
     await page.evaluate(async()=>{const f=window.__fixture;window.__emit('power.lifecycleChanged',f.power);await window.__tick()});
     assert.equal(await readCount(),4,'duplicate Ready grants no further refresh');
     assert.equal(await shortcutCount(),oldShortcutCount+2,'duplicate Ready grants no shortcut refresh');
-    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb()});await waitRead(5);
+    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb();window.__emit('input.shortcutRuntime',{});});await waitRead(5);
     await page.waitForFunction(n=>window.__fixture.shortcutReads.length===n,oldShortcutCount+3);
     await page.evaluate(async()=>{
       const read=window.__fixture.shortcutReads.at(-1);
       window.__emit('input.shortcutRuntime',{active:true,persona:'elite',virtualEnabled:true});
-      read.resolve({active:true,persona:'elite',virtualEnabled:true});
+      read.resolve({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false});
       await window.__tick();
     });
-    assert.match(await page.locator('.controller-page-title').textContent(),/本机控制器/,'unstamped runtime event cannot overwrite current mode');
+    assert.match(await page.locator('.controller-page-title').textContent(),/SteamDeck/,'unstamped runtime event cannot publish the rejected Xbox mode');
     assert.equal(await shortcutCount(),oldShortcutCount+4,'runtime hint starts one fresh read');
     assert(await page.evaluate(()=>window.__fixture.shortcutReads.at(-2).signal?.aborted),'runtime hint retires the pending read');
-    await page.evaluate(async()=>{window.__fixture.shortcutReads.at(-1).resolve({active:false});await window.__tick()});
+    await page.evaluate(async()=>{window.__fixture.shortcutReads.at(-1).resolve({active:false,persona:'disabled',virtualEnabled:false,gyroEnabled:false});await window.__tick()});
     assert.match(await page.locator('.controller-page-title').textContent(),/SteamDeck/,'only the fresh read can publish the new mode');
-    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb()});await waitRead(6);
+    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb();window.__emit('input.shortcutRuntime',{});});await waitRead(6);
     const beforeReentry=await shortcutCount();
     const retired=await page.evaluate(()=>{
       const f=window.__fixture,oem=f.channelReads.at(-1),shortcut=f.shortcutReads.at(-1);
@@ -190,22 +209,25 @@ httpPort=server.address().port;
     await answer(6,'reentered');await answer(5,'retired',false);
     await page.evaluate(async()=>{
       const reads=window.__fixture.shortcutReads;
-      reads.at(-1).resolve({active:true,persona:'disabled',virtualEnabled:false});
-      reads.at(-2).resolve({active:true,persona:'elite',virtualEnabled:true});await window.__tick();
+      reads.at(-1).resolve({active:true,persona:'disabled',virtualEnabled:false,gyroEnabled:false});
+      reads.at(-2).resolve({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false});await window.__tick();
     });
-    assert.match(await page.locator('.controller-page-title').textContent(),/本机控制器/);
+    assert.match(await page.locator('.controller-page-title').textContent(),/手柄控制/);
     await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='待按键确认');
     cases.push('Same-scope reentrant Ready replaces OEM and shortcut reads and ignores late replies');
-    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb()});await waitRead(8);
+    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb();window.__emit('input.shortcutRuntime',{});});await waitRead(8);
     await page.evaluate(async()=>{
       const f=window.__fixture;
       f.channelReads.at(-1).reject(Error('inert OEM reply lost'));
       f.shortcutReads.at(-1).reject(Error('inert shortcut reply lost'));
       await window.__tick();
     });
+    await waitRead(9);
     const beforeRepair=await shortcutCount();
     await publish('ready',9);
-    assert.equal(await readCount(),9,'new Ready observation repairs a failed OEM read');
+    assert.equal(await readCount(),10,'new notification replaces the already pending OEM repair once');
+    assert(await page.evaluate(()=>window.__fixture.channelReads[8].signal?.aborted),
+      'the repair from the preceding notification must be retired');
     assert.equal(await shortcutCount(),beforeRepair+1,'new Ready observation repairs a failed shortcut read');
     await page.evaluate(async()=>{
       const f=window.__fixture;
@@ -213,14 +235,21 @@ httpPort=server.address().port;
       f.shortcutReads.at(-1).reject(Error('inert shortcut retry lost'));
       await window.__tick();
     });
+    const shortcutBeforeNextScope=await shortcutCount();
     await publish('ready',9);
-    assert.equal(await readCount(),9,'further observations do not repeat the failed repair');
-    assert.equal(await shortcutCount(),beforeRepair+1,'shortcut repair is also bounded');
+    assert.equal(await readCount(),10,'further observations do not repeat the failed OEM repair');
+    assert.equal(await shortcutCount(),shortcutBeforeNextScope+1,'new notification scope starts one shortcut read');
+    await page.evaluate(async()=>{
+      const f=window.__fixture;
+      window.__emit('power.lifecycleChanged',f.power);
+      await window.__tick();
+    });
+    assert.equal(await shortcutCount(),shortcutBeforeNextScope+1,'duplicate Ready cannot restart the current shortcut read');
     cases.push('New Ready observation repairs each failed status read once within the same suspend period');
-    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb()});await waitRead(10);
+    await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb()});await waitRead(11);
     await page.evaluate(()=>window.__stopPreview());
     assert(await page.evaluate(()=>window.__fixture.channelReads.at(-1).signal?.aborted),'unmount must release current IPC wait');
-    await answer(9,'after-unmount');assert.equal(await readCount(),10);
+    await answer(10,'after-unmount');assert.equal(await readCount(),11);
     assert.equal(await page.evaluate(()=>window.__fixture.events['power.lifecycleChanged']?.size??0),0);
     assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
     cases.push('Duplicate Ready and late unmount reply produce no restart, retained subscription, or settings write');
@@ -254,6 +283,22 @@ httpPort=server.address().port;
     await page.evaluate(()=>window.__fixture.stopRuntimeProbe());
     assert(await page.evaluate(()=>window.__fixture.shortcutReads.at(-1).signal?.aborted),'last subscriber releases the pending read');
     cases.push('Sidebar runtime retires old reads and treats an unstamped event as a readback hint');
+    await page.evaluate(()=>{window.__fixture.stopRuntimePower=window.__retainRuntimePower();});
+    await publish('ready',10);
+    const beforeReplacement=await shortcutCount();
+    await page.evaluate(async()=>{
+      const f=window.__fixture;
+      window.__startRuntimeProbe();await window.__tick();
+      f.shortcutReads.at(-1).signal.addEventListener('abort',()=>window.__startRuntimeProbe(),{once:true});
+      f.stopRuntimeProbe();await window.__tick();
+    });
+    assert.equal(await shortcutCount(),beforeReplacement+2,'old and replacement shortcut owners each start their own read');
+    assert(await page.evaluate(()=>!window.__fixture.shortcutReads.at(-1).signal.aborted),'replacement owner can read while old owner is released');
+    await page.evaluate(()=>window.__fixture.stopRuntimeProbe());
+    assert(await page.evaluate(()=>window.__fixture.shortcutReads.at(-1).signal.aborted),'replacement owner retains its own teardown during reentrant retirement');
+    assert.equal(await page.evaluate(()=>window.__fixture.events['input.shortcutRuntime']?.size??0),0);
+    await page.evaluate(()=>window.__fixture.stopRuntimePower());
+    cases.push('Reentrant shortcut owner replaces and releases its own read and subscription');
   }else if(gyroStatusOnly){
     const status=page.locator('.gyro-virtual-status').nth(1);
     const signal=page.locator('.gyro-virtual-status').first();
@@ -269,9 +314,14 @@ httpPort=server.address().port;
       },{persona,enabled,link,gyro});
       await page.waitForFunction(()=>document.querySelectorAll('.gyro-virtual-status').length===2);
     };
-    const report=async(persona='steamdeck',overrides={})=>{
+    const report=async(persona='steamdeck',overrides={},scope)=>{
       const output={state:'active',reason:'current-session-frame-accepted',requestedPersona:persona,boundPersona:persona,hostEpoch:2,hostAlive:true,prepared:true,neutralized:true,frameAccepted:true,sourceLive:true,sourceCurrent:true,steamRunning:true,suppressionState:'verified',startProtection:{requestId:++requestId,persona,locked:false,phase:'success'},...overrides};
-      await page.evaluate(async output=>{window.__emit('gamepad.state',{connected:output.sourceLive,virtualOutput:output});await window.__tick()},output);
+      await page.evaluate(async ({output,scope})=>{
+        const p=window.__fixture.power;
+        window.__emit('gamepad.state',{connected:output.sourceLive,virtualOutput:output,
+          inputReceiptPowerScope:scope??[p.generation,p.suspendSerial,p.observedNotificationSequence]});
+        await window.__tick();
+      },{output,scope});
       return output;
     };
     const text=async(expected,tone)=>{
@@ -283,6 +333,29 @@ httpPort=server.address().port;
       window.__fixture.shortcut=current;
       window.__emit('input.shortcutRuntime',current);await window.__tick();
     },state);
+    if(gyroWakeOnly){
+      await mount('steamdeck',true,false);
+      const publish=patch=>page.evaluate(async patch=>{
+        const f=window.__fixture;f.power={...f.power,...patch};window.__emit('power.lifecycleChanged',f.power);await window.__tick();
+      },patch);
+      const deliver=()=>page.evaluate(async requestId=>{
+        const p=window.__fixture.power;
+        window.__emit('gamepad.state',{inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],virtualOutput:{state:'active',requestedPersona:'steamdeck',boundPersona:'steamdeck',hostEpoch:2,hostAlive:true,prepared:true,neutralized:true,frameAccepted:true,sourceLive:true,sourceCurrent:true,steamRunning:true,suppressionState:'verified',startProtection:{requestId,persona:'steamdeck',locked:false,phase:'success'}}});await window.__tick();
+      },++requestId);
+      const pending=async()=>assert((await status.getAttribute('class')).split(/\s+/).includes('pending'));
+      await publish({phase:'ready',notificationPending:true,hardwareWritesAllowed:false,suspendSerial:8,observedNotificationSequence:2,publicationRevision:2});
+      await deliver();await pending();
+      await publish({notificationPending:false,hardwareWritesAllowed:true,publicationRevision:3});
+      await text('虚拟手柄正常启用','on');
+      cases.push('Gyro retains an early exact-scope receipt until pending Ready is confirmed');
+      await publish({notificationPending:true,hardwareWritesAllowed:false,suspendSerial:9,observedNotificationSequence:3,publicationRevision:4});
+      await deliver();await pending();
+      await publish({phase:'suspended',notificationPending:false,suspendSerial:10,observedNotificationSequence:4,publicationRevision:5});
+      await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:6});await pending();
+      await deliver();await text('虚拟手柄正常启用','on');
+      cases.push('New suspend retires the stored Gyro receipt and current evidence still works');
+      assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
+    }else{
     await mount('disabled',false,true,false);
     assert.equal(await signal.innerText(),'陀螺仪信号无');
     assert.equal(await gyroButton.locator('small').innerText(),'信号无');
@@ -296,33 +369,33 @@ httpPort=server.address().port;
     assert.equal(await gyroButton.locator('small').innerText(),'信号无');
     cases.push('Gyro signal follows sensor evidence and expires independently of physical and virtual controller state');
     await mount('disabled',false,true);
-    await text('虚拟手柄未启用','off');
+    await text('虚拟手柄-未开启','off');
     assert.match(await page.locator('.gyro-power-btn.link').innerText(),/已开启/);
-    assert.match(await gyroButton.innerText(),/虚拟手柄未成功开启/);
+    assert.match(await gyroButton.innerText(),/虚拟手柄不可用/);
     assert.match(await gyroButton.getAttribute('class'),/\bwarning\b/);
     assert.equal(await simulation.innerText(),'未启用虚拟手柄');
     assert(await simulation.isDisabled());
     cases.push('unrequested virtual controller shows no signal, yellow gyro warning and a disabled simulation even with linkage enabled');
     await mount('steamdeck',false);
     await report();
-    await text('虚拟手柄未启用','off');
+    await text('虚拟手柄-未开启','off');
     assert(await simulation.isDisabled());
     cases.push('a saved persona or leftover native receipt cannot turn an unrequested output into enabled');
     for(const persona of ['steamdeck','dualsense-edge','elite']){
       await mount(persona,true,false);
-      await text('虚拟手柄未启用','pending');
+      await text('虚拟手柄-状态待确认','pending');
       await report(persona);
       await text('虚拟手柄正常启用','on');
       assert.equal(await simulation.innerText(),'模拟陀螺仪');
       assert(await simulation.isEnabled());
       assert.match(await gyroButton.innerText(),/已开启/);
       await report(persona,{state:'suspected-failed',reason:'transport-fault'});
-      await text('虚拟手柄异常启用','warning');
+      await text('虚拟手柄-失败','warning');
       assert(await simulation.isDisabled());
-      assert.match(await gyroButton.innerText(),/虚拟手柄未成功开启/);
+      assert.match(await gyroButton.innerText(),/虚拟手柄不可用/);
       assert.match(await status.getAttribute('title'),/通信异常/);
       await report(persona,{state:'recovering'});
-      await text('虚拟手柄未启用','pending');
+      await text('虚拟手柄-正在恢复','pending');
       const ready=await report(persona);
       await text('虚拟手柄正常启用','on');
       await report(persona,{state:'suspected-failed',reason:'transport-fault',startProtection:{...ready.startProtection,requestId:1}});
@@ -331,23 +404,24 @@ httpPort=server.address().port;
     }
     await mount();
     await report('steamdeck',{steamRunning:false});
-    await text('虚拟手柄异常启用','warning');
+    await text('虚拟手柄-Steam未开启实际无效','warning');
     assert.match(await status.getAttribute('title'),/Steam/);
     await report('steamdeck',{sourceCurrent:false});
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-等待输入','pending');
     await report('steamdeck',{switchPending:true});
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-检查中','pending');
     await report('elite');
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-正在切换','pending');
     cases.push('Steam absent, missing current input, unfinished switch and mismatched persona cannot falsely display enabled');
     await publishRuntime({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:true});
-    await text('虚拟手柄未启用','pending');
+    // The earlier current-power Elite receipt becomes applicable when Elite is selected.
+    await text('虚拟手柄正常启用','on');
     await report('elite');
     await text('虚拟手柄正常启用','on');
     await publishRuntime({active:true,persona:'elite',virtualEnabled:false,gyroEnabled:false});
-    await text('虚拟手柄未启用','off');
+    await text('虚拟手柄-未开启','off');
     await publishRuntime({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:true});
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-状态待确认','pending');
     await report('elite');
     await text('虚拟手柄正常启用','on');
     await publishRuntime({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false});
@@ -362,6 +436,10 @@ httpPort=server.address().port;
     assert.equal(await page.evaluate(()=>window.__fixture.settings.input.outputTarget.persona),'steamdeck');
     cases.push('temporary controller enable/disable/persona state is read-only and clears back to configured selection');
     const temporaryState={active:true,persona:'elite',virtualEnabled:true,gyroEnabled:true};
+    const priorScope=await page.evaluate(()=>{
+      const p=window.__fixture.power;
+      return [p.generation,p.suspendSerial,p.observedNotificationSequence];
+    });
     const power=async(phase,advance=false)=>page.evaluate(async({phase,advance})=>{
       const f=window.__fixture;
       f.power={...f.power,phase,notificationPending:phase!=='ready',hardwareWritesAllowed:phase==='ready',
@@ -370,21 +448,32 @@ httpPort=server.address().port;
       window.__emit('power.lifecycleChanged',f.power);await window.__tick();
     },{phase,advance});
     await publishRuntime(temporaryState);
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-状态待确认','pending');
     await power('suspended',true);
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄状态待确认','pending');
     await page.evaluate(()=>{window.__fixture.shortcut={active:false,persona:'steamdeck',virtualEnabled:true,gyroEnabled:true}});
     await power('ready');
     await page.evaluate(async state=>{window.__emit('input.shortcutRuntime',state);await window.__tick()},temporaryState);
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-状态待确认','pending');
     await power('ready',true);
     await publishRuntime(temporaryState);
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-状态待确认','pending');
     await publishRuntime(null);
-    await text('虚拟手柄未启用','pending');
+    await text('虚拟手柄-状态待确认','pending');
     cases.push('Gyro clears temporary feedback at sleep and ignores old runtime hints after Ready');
-    await page.evaluate(async()=>{window.__emit('gamepad.state',{});await window.__tick()});
-    await text('虚拟手柄未启用','pending');
+    await report('steamdeck',{},priorScope);
+    await text('虚拟手柄-状态待确认','pending');
+    assert(await simulation.isDisabled());
+    await report();
+    await text('虚拟手柄正常启用','on');
+    assert(await simulation.isEnabled());
+    cases.push('Gyro rejects stale output after wake and re-enables simulation on a current-scope receipt');
+    await page.evaluate(async()=>{
+      const p=window.__fixture.power;
+      window.__emit('gamepad.state',{inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence]});
+      await window.__tick();
+    });
+    await text('虚拟手柄-状态待确认','pending');
     cases.push('missing current backend evidence clears a previous success');
     for(const height of [720,800])for(const width of [800,540]){
       await page.setViewportSize({width:1280,height});
@@ -430,13 +519,14 @@ httpPort=server.address().port;
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('input:motion-telemetry',{detail:{gyro:{x:2,y:0,z:0},sensorPresent:true,sequence:1}})));
     await page.waitForFunction(()=>document.querySelector('.gyro-power-btn:not(.link)')?.classList.contains('off'));
     await gyroButton.click();
-    assert.match(await gyroButton.innerText(),/虚拟手柄未成功开启/);
+    assert.match(await gyroButton.innerText(),/虚拟手柄不可用/);
     assert.match(await gyroButton.getAttribute('class'),/\bwarning\b/);
     assert(await simulation.isDisabled());
     await gyroButton.click();
     assert.match(await gyroButton.innerText(),/已关闭/);
     assert.equal(await gyroButton.getAttribute('aria-pressed'),'false');
     cases.push('actual clicks without a virtual controller go from closed to yellow warning and back to closed');
+    }
   }else if(powerPreviewOnly){
     const artwork=page.locator('.device-vector');
     await artwork.waitFor();
@@ -467,7 +557,10 @@ httpPort=server.address().port;
     await page.evaluate(async()=>{const f=window.__fixture;window.__emit('power.lifecycleChanged',{...f.power,publicationRevision:6,inputReady:false});window.__emit('power.lifecycleChanged',{...f.power,publicationRevision:7,suspendSerial:7});await window.__tick()});
     assert.equal(await unchanged(),true,'duplicate and delayed pre-suspend Ready must not reload the artwork');
     await page.clock.install();
-    const holdB=()=>page.evaluate(()=>window.__emit('gamepad.state',{connected:true,buttons:[false,true],axes:[]}));
+    const holdB=(x=0)=>page.evaluate(x=>{
+      const p=window.__fixture.power;
+      window.__emit('gamepad.state',{connected:true,buttons:[false,true],axes:[x,0,0,0],inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence]});
+    },x);
     const startTest=()=>page.evaluate(()=>{
       window.__testExits=0;
       window.__testExitListener??=(e=>{if(e.detail===false)window.__testExits++});
@@ -546,6 +639,26 @@ httpPort=server.address().port;
     await page.clock.runFor(300);
     assert.equal(await unchanged(),false,'the new Ready keeps its own bounded artwork retry');
     cases.push('Scoped readback retires old artwork retry and the confirmed wake owns the new redraw');
+    const stickX=()=>page.locator('.device-vector [data-stick="0"]').evaluate(n=>n.transform.baseVal.consolidate()?.matrix.e??0);
+    const pendingReady=()=>page.evaluate(()=>{
+      const f=window.__fixture;
+      f.power={...f.power,phase:'ready',notificationPending:true,suspendSerial:f.power.suspendSerial+1,
+        observedNotificationSequence:f.power.observedNotificationSequence+1,publicationRevision:f.power.publicationRevision+1};
+      window.__emit('power.lifecycleChanged',f.power);
+    });
+    const confirmPending=()=>page.evaluate(()=>{
+      const f=window.__fixture;
+      f.power={...f.power,notificationPending:false,publicationRevision:f.power.publicationRevision+1};
+      window.__emit('power.lifecycleChanged',f.power);
+    });
+    await pendingReady();await startTest();await holdB(1);await page.clock.runFor(50);
+    assert.equal(await stickX(),0,'pending Ready cannot present the early frame');
+    await confirmPending();await page.clock.runFor(3100);
+    assert(await stickX()>0,'confirmed Ready presents the retained current frame');
+    assert.equal(await exits(),0,'the retained visual frame does not start a held action');
+    await pendingReady();await holdB(1);await power('suspended',15);await power('ready',15);await page.clock.runFor(50);
+    assert.equal(await stickX(),0,'a newer suspend retires the retained frame');
+    cases.push('Preview draws a retained early current frame only after Ready, without replaying held input');
     await page.evaluate(()=>window.__stopPreview());
     assert.deepEqual(await page.evaluate(()=>['power.lifecycleChanged','power.resumed','power.resume-ready','gamepad.state'].map(name=>(window.__fixture.events[name]?.size??0))),[0,0,0,0]);
     cases.push('Coalesced same-generation Ready also rebuilds the hidden preview without duplicate recovery');
@@ -591,7 +704,7 @@ httpPort=server.address().port;
     assert(after.filter(n=>!n.active).every(n=>n.color!==after.find(n=>n.active).color),'settled paint must distinguish selected persona');
   };
   const snapshot=async(persona,steamRunning,state='active')=>{
-    await page.evaluate(async({persona,steamRunning,state})=>{const f=window.__fixture;if(f.nativePersona!==persona){f.nativePersona=persona;f.nativeRequestId=(f.nativeRequestId||0)+1;}window.__emit('gamepad.state',{virtualOutput:{startProtection:{requestId:f.nativeRequestId,persona,locked:false,phase:state==='suspected-failed'?'failure':'success',elapsedMs:0,remainingMs:0,maxMs:30000,settleMs:10000,verificationPending:false},hostEpoch:2,sourceCurrent:true,state,reason:state==='suspected-failed'?'transport-fault':'current-session-frame-accepted',requestedPersona:persona,boundPersona:persona,hostAlive:true,prepared:true,neutralized:true,frameAccepted:true,sourceLive:true,suppressionState:'verified',steamRunning}});await window.__tick()},{persona,steamRunning,state});await assertSelected(persona);
+    await page.evaluate(async({persona,steamRunning,state})=>{const f=window.__fixture;if(f.nativePersona!==persona){f.nativePersona=persona;f.nativeRequestId=(f.nativeRequestId||0)+1;}window.__emit('gamepad.state',{inputReceiptPowerScope:[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence],virtualOutput:{startProtection:{requestId:f.nativeRequestId,persona,locked:false,phase:state==='suspected-failed'?'failure':'success',elapsedMs:0,remainingMs:0,maxMs:30000,settleMs:10000,verificationPending:false},hostEpoch:2,sourceCurrent:true,state,reason:state==='suspected-failed'?'transport-fault':'current-session-frame-accepted',requestedPersona:persona,boundPersona:persona,hostAlive:true,prepared:true,neutralized:true,frameAccepted:true,sourceLive:true,suppressionState:'verified',steamRunning}});await window.__tick()},{persona,steamRunning,state});await assertSelected(persona);
   };
   const temporary=async(persona,enabled=true)=>{await page.evaluate(async({persona,enabled})=>{const state={active:true,persona,virtualEnabled:enabled,gyroEnabled:enabled};window.__fixture.shortcut=state;window.__emit('input.shortcutRuntime',state);await window.__tick()}, {persona,enabled});await assertSelected(persona)};
   // Exercise the actual Vue consumer with read-only gamepad.state snapshots.
@@ -623,7 +736,7 @@ httpPort=server.address().port;
     {name:'reboot is preserved without an installer diagnosis',setup:{driverSetup:4,hidHideSetupNotice:8},title:'手柄驱动安装后需要重启',pattern:/重启 Windows/},
   );
   const emitEnvironment=async(setup,extra={})=>{
-    await page.evaluate(async({setup,extra})=>{window.__emit('gamepad.state',{virtualOutput:window.__fixture.lastGamepadState?.virtualOutput,...setup,...extra});await window.__tick()},{setup,extra});
+    await page.evaluate(async({setup,extra})=>{window.__emit('gamepad.state',{inputReceiptPowerScope:window.__fixture.lastGamepadState?.inputReceiptPowerScope,virtualOutput:window.__fixture.lastGamepadState?.virtualOutput,...setup,...extra});await window.__tick()},{setup,extra});
   };
   const writesBeforeEnvironment=await page.evaluate(()=>window.__fixture.writes.length);
   for(const height of [720,800]){
@@ -721,7 +834,7 @@ httpPort=server.address().port;
   const models=JSON.parse(source(path.join(root,'src/bridge/controllerDiagramData.json')));
   const nodes=model=>model.nodes.flatMap(function walk(n){return [n,...(n.children||[]).flatMap(walk)]});
   const coords=()=>page.locator('.device-vector [data-stick]').evaluateAll(nodes=>nodes.map(n=>{const m=n.transform.baseVal.consolidate()?.matrix;return {stick:+n.dataset.stick,x:m?.e??0,y:m?.f??0}}).sort((a,b)=>a.stick-b.stick));
-  const sendAxes=async axes=>page.evaluate(async axes=>{window.__emit('gamepad.state',{connected:true,name:'Validation Controller',buttons:[],axes});await window.__tick()},axes);
+  const sendAxes=async axes=>page.evaluate(async axes=>{const p=window.__fixture.power;window.__emit('gamepad.state',{inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],connected:true,name:'Validation Controller',buttons:[],axes});await window.__tick()},axes);
   const close=(actual,expected)=>assert(Math.abs(actual-expected)<1e-5,'SVG translation '+actual+' != '+expected);
   for(const [persona,{diagram,travel}] of Object.entries(geometry)){
     const stickNodes=nodes(models[diagram]).filter(n=>n.stick!=null);assert.equal(stickNodes.length,2);for(const n of stickNodes)assert.deepEqual(n.travel,travel,'source-backed preview travel changed');

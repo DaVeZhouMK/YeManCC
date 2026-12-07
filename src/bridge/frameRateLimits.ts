@@ -1,5 +1,5 @@
 import { powerLifecycle } from './api';
-import { beginSharedPowerLifecycleReadback, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { isGameStatusCurrent, isCurrentGameTarget, type DetectedGame } from './gamedetect';
 import { powerSourceMode } from './powerSource';
 import { readSettingsSection,saveSettingsSection,updateSettings,rememberOrdinaryPerformancePreferences,getSettingsGeneration,assertSettingsGeneration, type UnifiedSettings } from './settingsRepository';
@@ -51,13 +51,16 @@ export async function ensureGlobalFrameRates(restore?: FrameRateRestoreScope):Pr
     const current=await read(()=>readSettingsSection<any>('rtss'));
     const pair=await read(()=>loadGlobalFrameRates(undefined,restore && (()=>restore.admitted())));
     restore?.check();
-    if((!current.frameRates?.ac || !current.frameRates?.dc) && frameTargetCurrent(target))await saveSettingsSection('rtss',{frameRates:pair,templateDefaults:false},generation,{origin:'runtime'});
+    if((!current.frameRates?.ac || !current.frameRates?.dc) && frameTargetCurrent(target))await saveSettingsSection('rtss',{frameRates:pair,templateDefaults:false},generation,{origin:'runtime'},restore && (()=>{
+      restore.check();
+      if(!frameTargetCurrent(target))throw new Error('outdated');
+    }));
     return pair;
   });writeQueue=run.then(()=>{},()=>{});return run;
 }
-export async function saveGlobalFrameRate(side:FrameRateSide,value:unknown):Promise<FrameRatePair> {
+export async function saveGlobalFrameRate(side:FrameRateSide,value:unknown,power?:Parameters<typeof updateSettings>[2]):Promise<FrameRatePair> {
   const generation=getSettingsGeneration(), target=getPolicyGame();
-  const verify=()=>{assertSettingsGeneration(generation);if(!frameTargetCurrent(target))throw new Error("当前游戏状态未确认，请重新调整");};
+  const verify=()=>{power?.check();assertSettingsGeneration(generation);if(!frameTargetCurrent(target))throw new Error("当前游戏状态未确认，请重新调整");};
   verify();
   // Capture submitted fields before waiting for other AC/DC writes.
   const requested=value && typeof value==='object'?{...value}:value;
@@ -72,7 +75,7 @@ export async function saveGlobalFrameRate(side:FrameRateSide,value:unknown):Prom
       pair=frameRatePair(before);pair[side]=frameRateSetting(requested,before[side]);
       settings.rtss={...settings.rtss,frameRates:pair as any,templateDefaults:false};
       if(settings.extensions?.bootModes!==undefined)rememberOrdinaryPerformancePreferences(settings,{frames:before},{frames:pair});
-    });fallbackCache=frameRatePair(pair);
+    },{},power);fallbackCache=frameRatePair(pair);
     for(const listener of [...listeners]){try{listener(frameRatePair(pair));}catch{/* observer failure cannot turn durable save into failure */}}return pair;
   });writeQueue=run.then(()=>{},()=>{});return run;
 }
@@ -91,7 +94,7 @@ let applyQueue:Promise<void>=Promise.resolve();
 // Disk Limit may already match after a failed live reload. Retain a retry so
 // an equal disk read cannot acknowledge a limit that RTSS never received.
 let rtssReloadPending=false;
-export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true):Promise<boolean> {
+export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true, reloadAfterWake=false):Promise<boolean> {
   const targetAtStart=getPolicyGame();
   let powerAtStart:SharedPowerLifecycleSnapshot|null=null, revoked=false;
   const lifecycleRead=new AbortController();
@@ -112,15 +115,18 @@ export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true):Promi
   const admitted=()=>!revoked && isCurrent() && frameTargetCurrent(targetAtStart);
   const run=applyQueue.then(async()=>{
     if(!isPolicyGameInitialized() || !admitted())return false;
-    const acceptReadback=beginSharedPowerLifecycleReadback();
+    const acceptReadback=beginSharedPowerLifecycleReadback({confirmReady:true});
     const lifecycle=await readCurrent(powerLifecycle.get(undefined,lifecycleRead.signal).catch(()=>null));
     if(!lifecycle || revoked)return false;
     // Native may observe the next scope before its notification reaches the UI.
     acceptReadback(lifecycle);
-    if(!isSharedPowerLifecycleAdmitted(lifecycle) || !admitted() || powerAtStart && !sameNativeScope(powerAtStart,lifecycle))return false;
-    const powerScope=sharedPowerWriteScope(lifecycle);
+    if(lifecycle.known!==true || !isSharedPowerLifecycleAdmitted(lifecycle) || !admitted() || powerAtStart && !sameNativeScope(powerAtStart,lifecycle))return false;
+    const confirmed=getSharedPowerLifecycle();
+    if(!confirmed || confirmed.known!==true || !sameNativeScope(confirmed,lifecycle) ||
+      lifecycle.publicationRevision===undefined || lifecycle.publicationRevision!==confirmed.publicationRevision)return false;
+    const powerScope=sharedPowerWriteScope(confirmed);
     if(!powerScope)return false;
-    powerAtStart??=lifecycle;
+    powerAtStart??=confirmed;
     const side=await readCurrent(detectPowerModeReliable());
     if(!side || !admitted())return false;
     // A revocable runtime observation can use legacy settings, but cannot migrate them.
@@ -136,8 +142,9 @@ export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true):Promi
     // owner; writes below still settle in the original serial queue.
     const actual=await readCurrent(readRtssLimit(current));
     if(actual===undefined || !current())return false;
-    if(actual!==value.fps || rtssReloadPending){
-      const retryReload=rtssReloadPending;
+    if(actual!==value.fps || rtssReloadPending || reloadAfterWake){
+      // The profile can survive a sleep that reset RTSS's live settings.
+      const retryReload=rtssReloadPending||reloadAfterWake;
       rtssReloadPending=true;
       const reloaded=await setRtssLimit(value.fps,current,retiredRead,powerScope,retryReload);
       // A completed reload clears the debt even if the old caller was retired.

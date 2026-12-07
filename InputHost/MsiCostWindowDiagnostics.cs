@@ -548,7 +548,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             signalLogWriter = SnapshotSignalLogCounters(includeScope: false),
             msiCostWindowDeferred = new
             {
-                version = 3, logBudgetPolicy = LogBudgetPolicy, recordMaxBytes = DiagnosticRecordMaxBytes,
+                version = 4, logBudgetPolicy = LogBudgetPolicy, recordMaxBytes = DiagnosticRecordMaxBytes,
                 // The row root already contains the other three values from this captured window.
                 runId = window.RunId,
                 requestedSequence = window.Sequence, controllerGeneration = window.ControllerGeneration,
@@ -571,8 +571,8 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
                 runtimeControllerGenerationCurrent,
                 runtimeObserverNativeThreadId = runtime.ObserverNativeThreadId == 0
                     ? (uint?)null : runtime.ObserverNativeThreadId,
-                queue = _dispatcher.SnapshotCounters(), queueSnapshotAtomic = false,
-                controllerWrites = false, pipeWrites = false
+                // Version 4 encodes the three fixed false observation boundaries in the schema.
+                queue = _dispatcher.SnapshotCounters()
             }
         });
         stage = "record-budget";

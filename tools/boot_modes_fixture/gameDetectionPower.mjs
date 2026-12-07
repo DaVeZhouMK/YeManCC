@@ -12,10 +12,8 @@ export function gameDetectionPowerSource(root,publicCode){
  ports=ports.slice(0,overlayPorts)+ports.slice(overlayIf); // Use the real public power functions above.
  ports=ports.replace('Point{None,Rules,FirstIdentity,FinalIdentity,','Point{None,Rules,FirstIdentity,FinalIdentity,Scan,').replace('*path=ports::s.process.path;*born=ports::s.process.processCreated;','if(path)*path=ports::s.process.path;if(born)*born=ports::s.process.processCreated;');
  ports=ports.replace('++ports::s.scans;if(topologyChanged)','++ports::s.scans;ports::hit(ports::Point::Scan);if(topologyChanged)').replace('++ports::s.scans;if(discoveryState)','++ports::s.scans;ports::hit(ports::Point::Scan);if(discoveryState)');
- const scanTail='ULONGLONG*qualificationObservedAt=nullptr){ports::step();';
+ const scanTail='ULONGLONG*qualificationObservedAt=nullptr,ULONGLONG*topologyDue=nullptr){ports::step();';
  assert(ports.includes(scanTail),'Current game discovery fixture must expose the topology deadline port');
- ports=ports.replace(scanTail,'ULONGLONG*qualificationObservedAt=nullptr,ULONGLONG* = nullptr){ports::step();');
- ports+='\nstatic void nativeReconcileGameRulesLocked(bool) { nativeRefreshGameRulesEpochFromDiskLocked(); }\n';
  for(const pattern of [/static unsigned long long fixturePower=7;\r?\n/,/static unsigned long long currentPowerGeneration\(\).*?\r?\n/,/enum class PowerLifecycle .*?\r?\n/,/static std::atomic<PowerLifecycle>g_powerLifecycle.*?\r?\n/,/static std::atomic<bool>g_exitRequested.*?\r?\n/])ports=ports.replace(pattern,'');
  ports=ports.replace('namespace ymcc::gameInventory {static std::atomic<unsigned long long>invalidation{9};}','namespace ymcc::gameInventory {static std::atomic<unsigned long long>invalidation{9};struct ManualScope{explicit ManualScope(bool){}};static void invalidate(){invalidation.fetch_add(1);}}');
  prefix+='\n#define GetCurrentProcessId fixtureGetCurrentProcessId\n#define ProcessIdToSessionId fixtureProcessIdToSessionId\n#define OpenProcess fixtureOpenProcess\n#define CloseHandle fixtureCloseHandle\n#define GetTickCount64 fixtureGetTickCount64\n#define PostMessageW fixturePostMessageW\n';

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Offline actual-source mapper and diagnostic adapter replay. Never runs YMCC/Host."""
 from pathlib import Path
-import argparse, datetime, hashlib, json, re, subprocess, sys
+import argparse, datetime, hashlib, json, os, re, stat, subprocess, sys, tempfile
 sys.dont_write_bytecode = True
 from virtual_sample_tree_perf_selftest import match_brace
 REPO = Path(__file__).resolve().parents[1]
-OUT = REPO.parents[2] / "Build/Validation/VC-SIGNAL-EVIDENCE-20261022/source"
+WORKSPACE = REPO.parents[2]
 FIXTURES = REPO / "tools/fixtures/msi_signal_sustained_20261022"
 VC = Path("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat")
 def function(text, name):
@@ -13,16 +13,51 @@ def function(text, name):
     opening = text.index("{", text.index(name, at))
     return text[at:match_brace(text, opening)+1]
 def sha(b): return hashlib.sha256(b).hexdigest()
+def workspace_path(value):
+    path = Path(os.path.abspath(value))
+    relative = path.relative_to(WORKSPACE)
+    for part in [WORKSPACE, *(WORKSPACE.joinpath(*relative.parts[:i]) for i in range(1, len(relative.parts)+1))]:
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Redirected fixture path: {part}")
+    return path
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--out", type=Path, help="Keep artifacts in this workspace directory; default: clean up and emit JSON only")
     parser.add_argument("--negative-control-dir", type=Path,
                         help="Saved original observer, serializer and actual.inc; require the real post-cap replay to fail")
     args = parser.parse_args()
-    out = args.out.resolve()
+    try:
+        if args.negative_control_dir:
+            args.negative_control_dir = workspace_path(args.negative_control_dir)
+            for name in ("msi_dinput_trigger_evidence.h", "msi_dinput_signal_evidence_json.h", "actual.inc"):
+                workspace_path(args.negative_control_dir/name)
+        out = workspace_path(args.out) if args.out is not None else None
+        if out == WORKSPACE:
+            raise ValueError("--out must be a subdirectory, not the workspace root")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if out is None:
+        with tempfile.TemporaryDirectory(prefix="msi-signal-", dir=workspace_path(WORKSPACE)) as owned:
+            result = run_fixture(Path(owned), args.negative_control_dir, retain=False)
+        result["scratchCleaned"] = not Path(owned).exists()
+        result["pass"] = result["pass"] and result["scratchCleaned"]
+    else:
+        result = run_fixture(out, args.negative_control_dir, retain=True)
+    print(json.dumps(result, separators=(",", ":")))
+    return 0 if result["pass"] else 1
+
+def run_fixture(out, negative_control_dir, retain):
     run = out / ("run-"+datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     run.mkdir(parents=True)
-    result = {"pass": False, "run": str(run), "actualInput": False, "profiles": [], "negativeControls": [], "mainWiringApplied": False, "mainEditedByThisTask": False,
+    temp = run/"tmp"
+    temp.mkdir()
+    child_env = {**os.environ, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temp))}
+    result = {"pass": False, "run": str(run) if retain else None, "artifactsRetained": retain, "actualInput": False, "profiles": [], "negativeControls": [], "mainWiringApplied": False, "mainEditedByThisTask": False,
               "lifecycleScope": "Persistent pump-owned value observer; owns no thread, device, timer, callback or heap resource"}
     try:
         source = (REPO/"native/main.cpp").read_text(encoding="utf-8-sig")
@@ -34,7 +69,17 @@ def main():
         assert "msiDinputTriggerEvidenceFile=" in source
         guardStart=source.index("    // New binding/power generation: release-before-admission, MSI only.")
         guardEnd=source.index("    if(g_msiDinput.inputLostRecovery.active){",guardStart)
-        guard=source[guardStart:guardEnd]
+        guardSource=source[guardStart:guardEnd]
+        repairMarker="        // Never reinterpret midpoint triggers as released."
+        guard=guardSource
+        if repairMarker in guardSource:
+            pendingPrefix, repair = guardSource.split(repairMarker, 1)
+            assert pendingPrefix.endswith('        msiDinputClearOwnedState("startup-neutral-pending", false);\n')
+            assert repair.endswith("        return;\n    }\n")
+            # This replay owns no route, process, or device to reopen. Keep the
+            # observed admission/clear prefix and the original pending return.
+            guard=pendingPrefix+"        return;\n    }\n"
+        result["admissionScope"]="neutral admission and pending clear; startup rebind not exercised"
         pumpStart=source.rfind("static void msiDinputPump",0,guardStart)
         assert pumpStart>=0 and guardEnd<source.index("    msiDinputPublishCanonicalFrame(canonical",guardEnd)
         (run/"actual-admission.inc").write_text(guard,encoding="utf-8")
@@ -299,6 +344,7 @@ int main(){try{
         fixture = fixture.replace("// SUSTAINED_CASES_CALL", "sustainedCases();")
         result["sourceHashes"] = {"observer":sha(header), "serializer":sha(serializer),
             "admissionHeader":sha(admissionHeader), "actualAdmissionBlock":sha(guard.encode()),
+            "admissionSourceBlock":sha(guardSource.encode()),
             "actualDisabledPumpGuard":sha(disabledGuard.encode()), "sustainedCases":sha(caseBytes),
             "legacyFailureCase":sha(legacyBytes), "selftest":sha(Path(__file__).read_bytes()),
             "actualBlocks":{k:sha(v.encode()) for k,v in blocks.items()}}
@@ -316,12 +362,12 @@ int main(){try{
             cmd.write_text('@echo off\nset VSLANG=1033\ncall "'+str(VC)+'" >nul\nif errorlevel 1 exit /b %errorlevel%\n'+
                 subprocess.list2cmdline(compiler)+'\nif errorlevel 1 exit /b %errorlevel%\ndumpbin /imports "'+str(exe)+
                 '" > "'+str(directory/(profile+"-imports.txt"))+'"\nexit /b %errorlevel%\n',encoding="utf-8")
-            built=subprocess.run(["cmd.exe","/d","/c",str(cmd)],capture_output=True,encoding="utf-8",errors="replace",timeout=60,cwd=directory)
+            built=subprocess.run(["cmd.exe","/d","/c",str(cmd)],capture_output=True,encoding="utf-8",errors="replace",timeout=60,cwd=directory,env=child_env)
             (directory/(profile+"-compile.log")).write_text(built.stdout+built.stderr,encoding="utf-8")
             if built.returncode: raise RuntimeError(profile+" compile failed: "+built.stdout+built.stderr)
             imports=(directory/(profile+"-imports.txt")).read_text(encoding="utf-8",errors="replace").lower()
             assert not any(x in imports for x in ["user32.dll","dinput8.dll","xinput","setupapi.dll","sendinput","hid.dll","advapi32.dll"])
-            executed=subprocess.run([str(exe)],capture_output=True,encoding="utf-8",errors="replace",timeout=60,cwd=directory)
+            executed=subprocess.run([str(exe)],capture_output=True,encoding="utf-8",errors="replace",timeout=60,cwd=directory,env=child_env)
             (directory/(profile+"-stdout.log")).write_text(executed.stdout,encoding="utf-8")
             (directory/(profile+"-stderr.log")).write_text(executed.stderr,encoding="utf-8")
             try:
@@ -341,14 +387,14 @@ int main(){try{
             if receipt["returnCode"] or not receipt["pass"]:failures.append(profile+": "+receipt.get("error","execution failed"))
             evidence=run/"sustained-evidence.json"
             if evidence.exists(): evidence.replace(run/(profile+"-sustained-evidence.json"))
-        if args.negative_control_dir:
+        if negative_control_dir:
             negative=run/"legacy-negative-control"
             negative.mkdir()
-            oldHeader=(args.negative_control_dir/"msi_dinput_trigger_evidence.h").read_bytes()
-            oldSerializer=(args.negative_control_dir/"msi_dinput_signal_evidence_json.h").read_bytes()
+            oldHeader=(negative_control_dir/"msi_dinput_trigger_evidence.h").read_bytes()
+            oldSerializer=(negative_control_dir/"msi_dinput_signal_evidence_json.h").read_bytes()
             (negative/"msi_dinput_trigger_evidence.h").write_bytes(oldHeader)
             (negative/"msi_dinput_signal_evidence_json.h").write_bytes(oldSerializer)
-            oldAdapter=(args.negative_control_dir/"actual.inc").read_bytes()
+            oldAdapter=(negative_control_dir/"actual.inc").read_bytes()
             (negative/"actual.inc").write_bytes(oldAdapter)
             code=baseFixture.replace("// SUSTAINED_CASES_CALL",legacyBytes.decode("utf-8"))
             result["negativeControlSourceHashes"]={"observer":sha(oldHeader),"serializer":sha(oldSerializer),"actualAdapterBundle":sha(oldAdapter)}
@@ -362,15 +408,19 @@ int main(){try{
         assert header==(REPO/"native/msi_dinput_trigger_evidence.h").read_bytes()
         assert admissionHeader==(REPO/"native/msi_dinput_input_admission.h").read_bytes()
         assert serializer==(REPO/"native/msi_dinput_signal_evidence_json.h").read_bytes()
-        assert guard in current,"actual admission block changed during validation"
+        assert guardSource in current,"actual admission block changed during validation"
         assert disabledGuard in function(current,"msiDinputPump()"),"default pump guard changed during validation"
         assert caseBytes==(FIXTURES/"sustained_cases.inc").read_bytes(),"sustained fixture changed during validation"
         assert legacyBytes==(FIXTURES/"legacy_failure.inc").read_bytes(),"negative fixture changed during validation"
         result["sourceHashes"]["native/main.cpp"]=sha((REPO/"native/main.cpp").read_bytes())
         result["pass"]=True
     except Exception as error:
-        result["error"]=str(error);print(str(error),file=sys.stderr)
-    (run/"result.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")
-    (out/"latest.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")
-    print(json.dumps(result));return 0 if result["pass"] else 1
+        message = str(error)
+        result["error"] = message if retain or len(message) <= 4000 else message[:4000]+" [truncated]"
+        if retain:
+            print(message, file=sys.stderr)
+    if retain:
+        (run/"result.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")
+        workspace_path(out/"latest.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")
+    return result
 if __name__=="__main__":sys.exit(main())

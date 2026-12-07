@@ -12,6 +12,7 @@ import {focusGamepadElement} from '@/gamepad/focus';
 import {isControlAvailable,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
 import {captureKeyFeedbackAction,captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 const props=defineProps<{steamDeckActive?:boolean;disabled?:boolean;persona?:string}>();
+const emit=defineEmits<{backendRead:[backend:'ymcc'|'joyxoff',scope:string]}>();
 const modes=[{value:'off',label:'关闭'},{value:'auto',label:'自动'},{value:'on',label:'开启'}] as const;
 const lists=[{kind:'blacklist',label:'鼠标黑名单',hint:'对焦这些程序时关闭鼠标'},{kind:'whitelist',label:'鼠标白名单',hint:'对焦这些程序时开启鼠标'}] as const;
 const rules=ref<MouseAutoRules>({blacklist:[],whitelist:[]});
@@ -26,6 +27,7 @@ const scope=ref<string>();
 const modeLoaded=ref(false);
 let savedMode:MouseModeState['savedMode'];
 let scopeAbort:AbortController|undefined,stopPower:(()=>void)|undefined;
+let activeRead:{owner:AbortController|undefined;revision:number;confirmed:boolean;canRetry:boolean}|undefined;
 const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle())=>
   isNativeRuntime===true?(state?.scopeReadbackPending?undefined:sharedPowerOperationKey(state)):'browser';
 const ownsPower=(owner:AbortController|undefined)=>alive&&owner!==undefined&&scopeAbort===owner&&scope.value===powerKey();
@@ -41,12 +43,13 @@ function acceptSavedMode(state:MouseModeState|null){
 }
 const desktopReady=computed(()=>!props.steamDeckActive&&visibleMode.value?.provider==='ymcc'&&hasMouseModeReadback(visibleMode.value));
 const blocked=computed(()=>!desktopReady.value||props.disabled||visibleMode.value?.controlAllowed!==true||busy.value);
-async function refresh(){
+async function refresh(canRetry=true){
   const owner=scopeAbort;
   const revision=readRevision;
   if(!refreshQueued||!current(owner,revision)||busy.value)return;
   refreshQueued=false;
   busy.value=true;
+  const read=activeRead={owner,revision,confirmed:false,canRetry};
   let stateError='';
   try{
     const before=mouseModeState.value;
@@ -63,6 +66,8 @@ async function refresh(){
         modeLoaded.value=hasMouseModeReadback(latest)&&(admitted||!!latest&&latest!==before&&latest.provider===state.provider&&latest.sequence>(state.sequence??0));
       }finally{admittingRead=false;}
     }
+    const backend=mouseModeState.value?.backend;
+    if(modeLoaded.value&&scope.value&&(backend==='ymcc'||backend==='joyxoff'))emit('backendRead',backend,scope.value);
     if(!modeLoaded.value&&!props.steamDeckActive)stateError=stateError||state?.error||'鼠标挡位读取失败';
     const value=await getMouseAutoRules(owner?.signal);
     if(!current(owner,revision))return;
@@ -70,7 +75,12 @@ async function refresh(){
     error.value=stateError;
   }
   catch(e){if(current(owner,revision)){loaded.value=false;error.value=stateError||(e as Error).message;}}
-  finally{finish(owner);}
+  finally{
+    if(activeRead===read)activeRead=undefined;
+    const retry=read.confirmed&&current(owner,revision)&&!refreshQueued&&(!loaded.value||!modeLoaded.value);
+    if(retry)refreshQueued=true;
+    finish(owner,!retry);
+  }
 }
 function invalidate(){
   savedMode=undefined;
@@ -85,10 +95,10 @@ function refreshForPage(){
   refreshQueued=true;
   void nextTick(refresh);
 }
-function finish(owner:AbortController|undefined){
+function finish(owner:AbortController|undefined,canRetry=true){
   if(!ownsPower(owner))return;
   busy.value=false;
-  if(refreshQueued)void nextTick(refresh);
+  if(refreshQueued)void nextTick(()=>refresh(canRetry));
 }
 watch([()=>props.persona,()=>props.steamDeckActive],refreshForPage,{flush:'sync'});
 watch(()=>mouseModeState.value?.provider==='steam',()=>{if(!admittingRead)refreshForPage();},{flush:'sync'});
@@ -209,7 +219,7 @@ async function choose(event:MouseEvent){
   const owner=scopeAbort,revision=readRevision;
   if(blocked.value||!editor.value||!current(owner,revision))return;
   const origin=captureKeyFeedbackPopupActivation(event),session=editorSession;
-  try{const path=await dialog.openFile([{name:'可执行程序',extensions:['exe']}]);if(path&&current(owner,revision)&&session===editorSession)await add(path,origin);}
+  try{const path=await dialog.openFile([{name:'可执行程序',extensions:['exe']}],owner?.signal);if(path&&current(owner,revision)&&session===editorSession)await add(path,origin);}
   catch(e){if(current(owner,revision)&&session===editorSession)error.value=(e as Error).message;}
 }
 function pageCommand(event:Event){if((event as CustomEvent<{action:string}>).detail?.action==='back')back(event);}
@@ -226,7 +236,12 @@ function activate(){if(!active){active=true;refreshForPage();}}
 onMounted(()=>{
   if(isNativeRuntime===true)stopPower=onSharedPowerLifecycle(updatePower,{
     observeNotificationSequence:true,observeSuspendSerial:true,
-    onReadyRecheck:state=>{if(active&&!busy.value&&(!loaded.value||!modeLoaded.value)&&powerKey(state)===scope.value){refreshQueued=true;void nextTick(refresh);}},
+    onReadyRecheck:state=>{
+      const owner=scopeAbort;
+      if(!current(owner,readRevision)||(loaded.value&&modeLoaded.value)||powerKey(state)!==scope.value)return;
+      if(!busy.value){refreshQueued=true;void nextTick(refresh);}
+      else if(activeRead?.owner===owner&&activeRead?.revision===readRevision&&activeRead.canRetry)activeRead.confirmed=true;
+    },
   });
   updatePower(getSharedPowerLifecycle());
   activate();
@@ -256,7 +271,7 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
       </form>
     </section>
     </template>
-    <p v-if="error" role="status" class="mouse-settings-error">{{error}}</p>
+    <p v-if="error" role="alert" class="mouse-settings-error">{{error}}</p>
   </div>
 </template>
 <style scoped>

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$EvidenceRoot,[Parameter(Mandatory=$true)][string]$HostAssembly,[switch]$SchedulerPressure,[switch]$ExecutingTimeout,[switch]$ExecutingTimeoutOnly,[switch]$PublicPowerOnly,[ValidateSet('','queued-revocation','inflight-revocation','actual-timeout-borrow','same-sta-and-fresh-request')][string]$PublicPowerScenario='')
+param([Parameter(Mandatory=$true)][string]$EvidenceRoot,[Parameter(Mandatory=$true)][string]$HostAssembly,[switch]$SchedulerPressure,[switch]$ExecutingTimeout,[switch]$ExecutingTimeoutOnly,[switch]$PublicPowerOnly,[ValidateSet('','queued-revocation','inflight-revocation','actual-timeout-borrow','same-sta-and-fresh-request','control-sealed-lease-intake','control-queued-request-revocation')][string]$PublicPowerScenario='')
 $ErrorActionPreference='Stop'
 if($PublicPowerOnly -and ($SchedulerPressure -or $ExecutingTimeout -or $ExecutingTimeoutOnly)){throw 'Public power mode is exclusive'}
 if($PublicPowerScenario -and -not $PublicPowerOnly){throw 'PublicPowerScenario requires PublicPowerOnly'}
@@ -40,6 +40,25 @@ $publicNames=[ordered]@{
 $publicCommon=@('missing current scope never falls back after activation','resource return path remains callable after cancellation','new legitimate request reaches original STA','no cancellation or disposal synthesizes ACK','owned actual STA returns')
 $publicScenarios=if($PublicPowerScenario){@($PublicPowerScenario)}else{@($publicNames.Keys)}
 $publicChecks=@();foreach($kind in $publicScenarios){foreach($item in @($publicNames[$kind])+$publicCommon){$publicChecks+=($kind+': '+$item)}}
+$sealedLeaseIntake=$PublicPowerScenario -ceq 'control-sealed-lease-intake'
+$queuedRevocation=$PublicPowerScenario -ceq 'control-queued-request-revocation'
+if($queuedRevocation){
+ $publicScenarios=@('control-queued-acquire','control-queued-enable')
+ $publicChecks=@(foreach($kind in $publicScenarios){
+  foreach($item in @('imported original request is waiting inside engine call','rejects retired request at commit boundary','old request leaves lease and curve state unchanged','new request with its own current grant succeeds','old request returns only its own import')){
+   $kind+': '+$item
+  }
+ })
+}
+if($sealedLeaseIntake){
+ $publicChecks=@(
+  'sealed lease: live exact offer enters without preparing a return'
+  'sealed lease: ordinary revoked offer has no finalization marker'
+  'sealed lease: exact offer is marked before the return exchange completes'
+  'sealed lease: mismatched offer is never marked'
+  'sealed lease: unknown delivery remains terminal with no repeated settlement'
+ )
+}
 if($ExecutingTimeoutOnly){$expectedPressureChecks=@('scheduler pressure loads no real hardware assembly');$expectedPressureScenarios=@()}
 if($ExecutingTimeout -or $ExecutingTimeoutOnly){
  $expectedPressureChecks+=@('real timeout fixture entered','genuine15s call still classified timeout','pending timed-out call cannot overlap cleanup','actual return clears exact pending ownership','next operation only after actual owner return')
@@ -82,7 +101,13 @@ if($PublicPowerOnly){
 if($result.hostAssemblySha256 -cne $hostSha -or $result.fixtureSourceSha256 -cne $fixtureSha -or $result.identityUnchanged -ne $true){throw 'Fan STA gate targets changed Host or fixture source'}
 if((Get-FileHash -LiteralPath $hostPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hostSha){throw 'Host changed during STA gate'}
 if((Get-FileHash -LiteralPath $fixtureSource -Algorithm SHA256).Hash.ToLowerInvariant() -ne $fixtureSha -or (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $wrapperSha){throw 'STA fixture or wrapper changed during gate'}
-if($runExit -ne 0 -or $result.ok -ne $true -or @($result.results | Where-Object {$_.ok -ne $true}).Count -ne 0 -or @($result.scenarios | Where-Object {$_.ok -ne $true}).Count -ne 0){throw "Fan STA admission regression failed (selection=$selection exit=$runExit); original FAIL retained: $resultPath"}
+$scenariosOk=if($sealedLeaseIntake){
+ $row=$result.scenarios[0]
+ $row.actualHostIntake -eq $true -and $row.sends -eq 1 -and $null -ne $row.hardwareCalls -and $row.hardwareCalls -eq 0 -and $row.delivery -ceq 'Unknown'
+}elseif($queuedRevocation){
+ @($result.scenarios | Where-Object {$_.ok -ne $true -or $_.actualEngine -ne $true -or $null -eq $_.physicalWrites -or $_.physicalWrites -ne 0}).Count -eq 0
+}else{@($result.scenarios | Where-Object {$_.ok -ne $true}).Count -eq 0}
+if($runExit -ne 0 -or $result.ok -ne $true -or @($result.results | Where-Object {$_.ok -ne $true}).Count -ne 0 -or -not $scenariosOk){throw "Fan STA admission regression failed (selection=$selection exit=$runExit); original FAIL retained: $resultPath"}
 if($PublicPowerOnly){Write-Output "fan STA public power: PASS ($($publicScenarios.Count) exact scenarios, $($publicChecks.Count) checks; default51 and pressure NOT_RUN; remote provider/physical OPEN)"}
 elseif($SchedulerPressure){Write-Output "fan STA admission: PASS ($selection; $($expectedPressureScenarios.Count) exact scenarios, $($expectedPressureChecks.Count) checks; default51 NOT_RUN; no physical proof)"}
 else{Write-Output 'fan STA admission: PASS (51 checks; real engine and STA, fixture session/owner actions, no physical proof)'}

@@ -10,6 +10,12 @@ import assert from 'node:assert/strict';
 import {originalCommittedReadyConsumer} from './owned-run.mjs';
 import {extractDeckyReady} from '../decky-update-recovery/native-source-admission.mjs';
 
+export function cancellationDeadline(started, inherited) {
+  const parsed = inherited === undefined ? Infinity : Number(inherited);
+  assert(inherited === undefined || (/^[0-9]+$/.test(inherited) && Number.isSafeInteger(parsed)), 'INVALID_CANCELLATION_DEADLINE');
+  return Math.min(started + 135000, parsed);
+}
+
 // Preserve the exact shared prefix in both current and historical fixtures.
 // A missing or ambiguous entry is a source-admission error, not a test result.
 export function localPeerMainBoundary(source) {

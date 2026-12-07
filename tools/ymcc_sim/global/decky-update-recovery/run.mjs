@@ -1,5 +1,7 @@
 import {getBaselineSourceFiles} from './baseline-source-inputs.mjs';
-import {prepareNativeSource,uniqueAnchor,cppBlock} from './native-source-admission.mjs';
+import {assertWorkspaceOutput} from './committed-delivery.mjs';
+import {explicitOfficialLoaderData} from './official-loader-data.mjs';
+import {assertNativeModeCoverage,prepareNativeSource,uniqueAnchor,cppBlock} from './native-source-admission.mjs';
 import {executeBaselineResources} from './resource-execution.mjs';
 import {observeOnlyHarness,validateObserveOnlyFailure} from './observe-only-negative.mjs';
 import {packageMaintenanceEnvironment,resourceFixtureEnvironment} from '../decky-persistent-lifecycle/baseline-environment.mjs';
@@ -21,12 +23,22 @@ import {startCssAppearanceWorker,CSS_APPEARANCE_WORKER_SOURCE_INPUTS} from './cs
 import {getCssAppearanceInputs} from './css-appearance-sequence.mjs';
 import {forwardCssRequiredReceipts} from './css-required-forwarding.mjs';
 const baselineStartedAt=Date.now();
+const baselineDeadline=baselineStartedAt+240000;
+function baselineStageTimeout(limit){
+ const remaining=baselineDeadline-Date.now();
+ if(remaining<=0)throw Error('DECKY_BASELINE_DEADLINE_EXHAUSTED');
+ return Math.min(limit,remaining);
+}
 import {verifyPackageFixtureTools,PACKAGE_BASELINE_BUDGET,packageBaselineBudgetArgs} from './package-fixture-tools.mjs';import path from 'node:path';import crypto from 'node:crypto';import {execFileSync,spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';import {readTests} from './read-selftest.mjs';import {clientTests} from './client-selftest.mjs';import {noRepeatContextTests} from '../../../decky_no_repeat_context_selftest.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url)),root=path.resolve(here,'../../../..'),args=process.argv.slice(2);
 const continuationModes=new Set(['--committed-delivery-only','--shared-power-revocation-only','--shared-power-projection-only','--recovery-shared-power-only']);
-let mode=null,evidenceDir=null,selectedCase=null;
+let mode=null,evidenceDir=null,selectedCase=null,workerParallelCompile=false;
 for(let i=0;i<args.length;i++){
  const arg=args[i];
+ if(arg==='--worker-parallel-compile'){
+  if(workerParallelCompile)throw Error('DUPLICATE_WORKER_PARALLEL_COMPILE');
+  workerParallelCompile=true;continue;
+ }
  if(continuationModes.has(arg)){
   if(mode!==null)throw Error('INVALID_COMMITTED_SELECTION_SHAPE');
   mode=arg;continue;
@@ -38,9 +50,19 @@ for(let i=0;i<args.length;i++){
  if(arg==='--evidence-dir')evidenceDir=value;else selectedCase=value;
 }
 if(selectedCase!==null&&mode===null)throw Error('COMMITTED_SELECTION_MODE_REQUIRED');
+if(workerParallelCompile&&mode!==null)throw Error('WORKER_PARALLEL_COMPILE_REQUIRES_BASELINE');
 if(mode!==null&&evidenceDir===null)throw Error('INVALID_COMMITTED_SELECTION_SHAPE');
 const out=path.resolve(evidenceDir??(process.env.YMCC_DECKY_ARTIFACT_ROOT||'work/decky-update-recovery'));
-fs.mkdirSync(out,{recursive:true});
+assertWorkspaceOutput(out);
+const baselineResultPath=path.join(out,'result.json');
+if(mode===null&&fs.existsSync(baselineResultPath))throw Error('DECKY_BASELINE_FRESH_RESULT_REQUIRED');
+if(mode===null){
+ fs.mkdirSync(out,{recursive:true});
+ assertWorkspaceOutput(out);
+ // This CLI owns the baseline worker tree; nested fixtures also inherit these paths.
+ for(const key of Object.keys(process.env))if(['TEMP','TMP','TMPDIR'].includes(key.toUpperCase()))delete process.env[key];
+ Object.assign(process.env,{TEMP:out,TMP:out,TMPDIR:out});
+}
 const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 if(mode!==null){
@@ -54,8 +76,23 @@ if(mode!==null){
  }
  process.exit(process.exitCode??0);
 }
-const files=getBaselineSourceFiles(root);
+const loaderData=explicitOfficialLoaderData(root);
+const files=getBaselineSourceFiles(root,{externalLoader:loaderData!==null});
 const inputs=files.map(file=>({path:path.relative(root,file).replaceAll('\\','/'),sha256:hash(file)}));const report={passed:false,fieldRegression:'decky-update-disconnect-20261020',additionalFieldRegressions:['decky-native-prewarm-startup-orders-20261022','decky-null-window-20261021','decky-tdp-qam-reentry-20261021','decky-multi-qam-visibility-20261021','decky-reentrant-transport-fence-20261021'],realSteamActions:0,userSettingsWrites:0,hardwareWrites:0,sourceInputs:inputs,sourceHashes:inputs};
+function verifyBaselineInputs(phase){
+ if(loaderData){
+  try{const actual=explicitOfficialLoaderData(root);if(actual?.path!==loaderData.path||actual.sha256!==loaderData.sha256)throw Error('Loader data identity changed');}
+  catch(error){report.inputsUnchanged=false;report.sourceIdentityFailure={phase,path:loaderData.path,expectedSha256:loaderData.sha256,readError:error.code??error.message};throw error;}
+ }
+ for(const {path:relative,sha256:expected} of inputs){
+  let actual=null,readError=null;
+  try{actual=hash(path.join(root,relative));}catch(error){readError=error.code??error.name;}
+  if(actual===expected&&readError===null)continue;
+  report.inputsUnchanged=false;
+  report.sourceIdentityFailure={phase,path:relative,expectedSha256:expected,actualSha256:actual,readError};
+  throw Error('Sources changed while running fixture: '+phase+': '+relative);
+ }
+}
 let nativeLaunchWorker=null,cssAppearanceWorker=null;
 let retainedWorker=null,trainerWorker=null,startRelated=null;
 try{
@@ -76,10 +113,13 @@ try{
  const packageSourceBefore={path:packageFile,sha256:hash(packageFile)},packageToolBefore={path:packageShell,sha256:hash(packageShell)};
  const packageStartedAt=new Date().toISOString(),packageStart=performance.now();
  const packageRun=spawnSync(packageShell,packageArgs,{windowsHide:true,timeout:totalMs,maxBuffer:16*1024*1024});
+ const packageTiming=report.packageMaintenanceTiming={spawnReturnedMs:performance.now()-packageStart};
  const packageHashAfter=file=>{try{return{sha256:hash(file),error:null};}catch(error){return{sha256:null,error:{name:error.name,code:error.code,message:error.message}};}};
  const sourceAfter=packageHashAfter(packageFile),toolAfter=packageHashAfter(packageShell);
  verifyPackageFixtureTools();
+ packageTiming.identityVerifiedMs=performance.now()-packageStart;
  const packageResult={startedAt:packageStartedAt,finishedAt:new Date().toISOString(),elapsedMs:performance.now()-packageStart,cwd:process.cwd(),environment:packageMaintenanceEnvironment(),
+   timing:{...packageTiming},
    executable:packageToolBefore,source:packageSourceBefore,sourceSha256After:sourceAfter.sha256,toolSha256After:toolAfter.sha256,sourceReadErrorAfter:sourceAfter.error,toolReadErrorAfter:toolAfter.error,args:packageArgs,
    pid:packageRun.pid??null,status:packageRun.status,signal:packageRun.signal,
    error:packageRun.error?{name:packageRun.error.name,code:packageRun.error.code,errno:packageRun.error.errno,message:packageRun.error.message,stack:packageRun.error.stack}:null,
@@ -91,6 +131,7 @@ try{
  fs.writeFileSync(path.join(out,'package-maintenance.stdout.raw'),packageRun.stdout||Buffer.alloc(0));
  fs.writeFileSync(path.join(out,'package-maintenance.stderr.raw'),packageRun.stderr||Buffer.alloc(0));
  fs.writeFileSync(path.join(out,'package-maintenance.log'),Buffer.concat([packageRun.stdout||Buffer.alloc(0),packageRun.stderr||Buffer.alloc(0)]));
+ packageTiming.rawWrittenMs=performance.now()-packageStart;
  if(packageResult.timedOut||packageResult.elapsedMs>totalMs)throw Error('Decky package-maintenance TIMEOUT at '+totalMs+'ms; INCOMPLETE');
  if(packageRun.error)throw Error('Decky package-maintenance process error: '+packageRun.error.code);
  if(packageRun.signal)throw Error('Decky package-maintenance process terminated: '+packageRun.signal);
@@ -101,16 +142,18 @@ try{
  const packagePin=file=>({path:path.resolve(file),sha256:hash(file),bytes:fs.statSync(file).size});
  report.packageMaintenanceExecution={schemaVersion:1,process:packagePin(path.join(out,'package-maintenance-process.json')),result:packagePin(path.join(packageOut,'result.json')),stdout:packagePin(path.join(out,'package-maintenance.stdout.raw')),stderr:packagePin(path.join(out,'package-maintenance.stderr.raw')),negativeResults:report.packageMaintenance.mutationRetirement.map(row=>({name:row.name,result:packagePin(path.join(row.independentRoot,'evidence/result.json'))}))};
  report.additionalFieldRegressions.push('decky-automatic-managed-package-20261023');
+ packageTiming.receiptsBoundMs=performance.now()-packageStart;
  // Keep the timing-sensitive resource pair clear of the background suites.
- Object.assign(report,await executeBaselineResources({repo:root,out,sourceInputs:inputs,deadlineEpochMs:baselineStartedAt+240000,onRelatedLaunchers:start=>{startRelated=start;}}));
- cssAppearanceWorker=startCssAppearanceWorker({repo:root,callerEvidence:out,deadlineMs:baselineStartedAt+240000});
- nativeLaunchWorker=startNativeLaunchWorker({repo:root,callerEvidence:out,deadlineMs:baselineStartedAt+240000});
+ Object.assign(report,await executeBaselineResources({repo:root,out,sourceInputs:inputs,deadlineEpochMs:baselineDeadline,workerParallelCompile,onRelatedLaunchers:start=>{startRelated=start;}}));
+ cssAppearanceWorker=startCssAppearanceWorker({repo:root,callerEvidence:out,deadlineMs:baselineDeadline});
+ nativeLaunchWorker=startNativeLaunchWorker({repo:root,callerEvidence:out,deadlineMs:baselineDeadline});
  report.additionalFieldRegressions.push('decky-local-resource-repair-and-owned-worker-20261023');
- async function runOriginalNativeVariants(){
+ async function runOriginalNativeVariants(beforeExecution){
  for(const [name,text] of nativeSource.outputs)fs.writeFileSync(path.join(out,name),text);
  const vc=process.env.VCToolsInstallDir||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\',sdk=process.env.WindowsSdkDir||'C:\\Program Files (x86)\\Windows Kits\\10\\',version=process.env.WindowsSDKVersion||'10.0.26100.0\\';
  const environment=['@echo off','set "SystemRoot=C:\\Windows"','set "WINDIR=C:\\Windows"',`set "PATH=${path.join(vc,'bin/Hostx64/x64')};C:\\Windows\\System32;C:\\Windows"`,`set "INCLUDE=${path.join(vc,'include')};${['ucrt','shared','um','winrt','cppwinrt'].map(n=>path.join(sdk,'Include',version,n)).join(';')}"`,`set "LIB=${path.join(vc,'lib/x64')};${path.join(sdk,'Lib',version,'ucrt/x64')};${path.join(sdk,'Lib',version,'um/x64')}"`];
  const modes=['fixed','prewarm-negative','wake-preparation-negative','legacy','retained-negative','repair-uncertain-negative','repair-retained-negative','repair-auto-repeat-negative','repair-auto-ui-negative','repair-stale-mode-negative','wake-power-guard-negative','wake-binding-negative','wake-ready-event-negative'];
+ assertNativeModeCoverage(nativeSource.outputs,modes);
  // Preserve every original variant and mutation; precompile only their exact
  // whole-line common preamble, including the original observation macro order.
  const originals=modes.map(mode=>({mode,file:path.join(out,mode+'.cpp'),text:fs.readFileSync(path.join(out,mode+'.cpp'),'utf8')}));
@@ -175,20 +218,24 @@ try{
  const cmd=[...environment,'echo YMCC_NATIVE_COMPILE_STAGE pch %time%',commonFlags+' /Yc"native-pch.h" /Fp"'+pchImage+'" /Fo"'+path.join(out,'native-pch.obj')+'" /c "'+pchSource+'"','if errorlevel 1 exit /b 1','echo YMCC_NATIVE_COMPILE_STAGE variants %time%',commonFlags+' /MP'+compileWorkers+' /Yu"native-pch.h" /FI"native-pch.h" /Fp"'+pchImage+'" /Fo"'+objectRoot+'" /c '+derivedSources.map(row=>'"'+row.derived.path+'"').join(' '),'if errorlevel 1 exit /b 1','echo YMCC_NATIVE_COMPILE_STAGE link %time%'];
  for(const mode of modes)cmd.push(`link /nologo /OUT:"${path.join(out,mode+'.exe')}" "${path.join(out,mode+'.pch.obj')}" "${path.join(out,'native-pch.obj')}" advapi32.lib user32.lib userenv.lib winhttp.lib ws2_32.lib bcrypt.lib`,'if errorlevel 1 exit /b 1');
  cmd.push('echo YMCC_NATIVE_COMPILE_STAGE done %time%');
- fs.writeFileSync(path.join(out,'build.cmd'),cmd.join('\r\n')+'\r\n');const nativeBuildStarted=performance.now();const build=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',path.join(out,'build.cmd')],{encoding:'utf8',windowsHide:true,timeout:90000,cwd:out});const buildText=(build.stdout||'')+(build.stderr||'');fs.writeFileSync(path.join(out,'build.log'),buildText);
+ fs.writeFileSync(path.join(out,'build.cmd'),cmd.join('\r\n')+'\r\n');const nativeBuildStarted=performance.now();const build=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',path.join(out,'build.cmd')],{encoding:'utf8',windowsHide:true,timeout:baselineStageTimeout(90000),cwd:out});const buildText=(build.stdout||'')+(build.stderr||'');fs.writeFileSync(path.join(out,'build.log'),buildText);
  const stageMarkers=[...buildText.matchAll(/YMCC_NATIVE_COMPILE_STAGE (pch|variants|link|done)\s+(\d{1,2}):(\d{2}):(\d{2})[.,](\d{2})/g)].map(([,stage,h,m,s,cs])=>({stage,timeMs:Number(h)*3600000+Number(m)*60000+Number(s)*1000+Number(cs)*10}));
  const stageDurations=stageMarkers.slice(1).map((row,index)=>({stage:stageMarkers[index].stage,elapsedMs:(row.timeMs-stageMarkers[index].timeMs+86400000)%86400000}));
  report.nativeCompilation={status:build.status,error:build.error?.message??null,signal:build.signal,durationMs:performance.now()-nativeBuildStarted,originalBudgetMs:90000,commonHeader:{path:pchHeader,sha256:hash(pchHeader)},commonPrefix:{path:prefixFile,sha256:hash(prefixFile),bytes:Buffer.byteLength(commonPrefix)},derivedSources:{path:transformFile,sha256:hash(transformFile)},capacity:{...capacity,compileWorkers},stageMarkers,stageDurations,compilerRecipe:{path:path.join(out,'build.cmd'),sha256:hash(path.join(out,'build.cmd'))},modes:modes.length,precompiledHeaderOnly:false,sharedPreamblePrecompiled:true,fixtureDriverOptimization:"disabled for generated wmain only",independentVariantObjects:true};fs.writeFileSync(path.join(out,'native-compile-process.json'),JSON.stringify(report.nativeCompilation,null,2)+'\n');if(build.status!==0)throw Error('Native test compile failed: '+(build.error?.message??'')+' '+buildText.slice(-1800));
+ // Overlap compilation, not the retained session's 15-second native window.
+ if(beforeExecution)await beforeExecution();
+ baselineStageTimeout(20000);
  // Actual Win32 LoaderTemporaryRun paths require a short owned home. Keep
  // each exact compiled image and all caller evidence, execute its byte-identical
  // copy in a separate task-owned directory, and retain the original20s budget.
  const nativeWorkParent=path.resolve(root,'../../../Testing/YMCC/Workspace/Dn');
+ assertWorkspaceOutput(nativeWorkParent);
  fs.mkdirSync(nativeWorkParent,{recursive:true});
  if(fs.lstatSync(nativeWorkParent).isSymbolicLink()||path.resolve(fs.realpathSync(nativeWorkParent)).toLowerCase()!==nativeWorkParent.toLowerCase())throw Error('Native core workspace ancestry changed');
  const nativeWork=fs.mkdtempSync(path.join(nativeWorkParent,'r'));
  report.nativeExecutionPaths={schemaVersion:1,work:nativeWork,callerEvidence:out,exactCompiledImages:[],originalNativeBudgetMs:20000};
  fs.writeFileSync(path.join(nativeWork,'OWNER.json'),JSON.stringify({kind:'decky-update-recovery-owned-native-fixtures',callerEvidence:out,work:nativeWork,parentPid:process.pid},null,2)+'\n');
- for(const mode of ['fixed','prewarm-negative','wake-preparation-negative','legacy','retained-negative','repair-uncertain-negative','repair-retained-negative','repair-auto-repeat-negative','repair-auto-ui-negative','repair-stale-mode-negative','wake-power-guard-negative','wake-binding-negative','wake-ready-event-negative']){if(retainedWorker){await waitForIo();retainedWorker.assertNoTerminalFailure();trainerWorker?.assertNoTerminalFailure();}const modeWork=path.join(nativeWork,String(report.nativeExecutionPaths.exactCompiledImages.length));fs.mkdirSync(modeWork);const compiled=path.join(out,mode+'.exe'),executable=path.join(modeWork,'fixture.exe');fs.copyFileSync(compiled,executable,fs.constants.COPYFILE_EXCL);const compiledSha256=hash(compiled);if(hash(executable)!==compiledSha256)throw Error('Native compiled image copy identity changed');report.nativeExecutionPaths.exactCompiledImages.push({mode,compiled,executable,sha256:compiledSha256,fixture:path.join(modeWork,'recovery-fixture')});fs.writeFileSync(path.join(out,'native-execution-paths.json'),JSON.stringify(report.nativeExecutionPaths,null,2)+'\n');const nativeRunStarted=performance.now();const run=spawnSync(executable,[path.join(modeWork,'recovery-fixture'),path.join(here,'field-record.json')],{encoding:'utf8',windowsHide:true,timeout:20000,cwd:modeWork});if(hash(compiled)!==compiledSha256||hash(executable)!==compiledSha256)throw Error('Native compiled image changed during execution');
+ for(const mode of modes){if(retainedWorker){await waitForIo();retainedWorker.assertNoTerminalFailure();trainerWorker?.assertNoTerminalFailure();}const modeWork=path.join(nativeWork,String(report.nativeExecutionPaths.exactCompiledImages.length));fs.mkdirSync(modeWork);const compiled=path.join(out,mode+'.exe'),executable=path.join(modeWork,'fixture.exe');fs.copyFileSync(compiled,executable,fs.constants.COPYFILE_EXCL);const compiledSha256=hash(compiled);if(hash(executable)!==compiledSha256)throw Error('Native compiled image copy identity changed');report.nativeExecutionPaths.exactCompiledImages.push({mode,compiled,executable,sha256:compiledSha256,fixture:path.join(modeWork,'recovery-fixture')});fs.writeFileSync(path.join(out,'native-execution-paths.json'),JSON.stringify(report.nativeExecutionPaths,null,2)+'\n');const nativeRunStarted=performance.now();const run=spawnSync(executable,[path.join(modeWork,'recovery-fixture'),path.join(here,'field-record.json')],{encoding:'utf8',windowsHide:true,timeout:baselineStageTimeout(20000),cwd:modeWork});if(hash(compiled)!==compiledSha256||hash(executable)!==compiledSha256)throw Error('Native compiled image changed during execution');
  const text=(run.stdout||'')+(run.stderr||'');
  fs.writeFileSync(path.join(out,mode+'.log'),text);
  const offLines=[...(run.stderr||'').matchAll(/^DECKY_XBOX_OFF_WAIT ([^\r\n]*)/gm)];
@@ -234,9 +281,11 @@ try{
  if(startRelated){
   retainedWorker=startRelated.retained();
   trainerWorker=startRelated.trainer();
-  await runOriginalNativeVariants();
-  const completed=await retainedWorker.finish();
-  report.retainedSessionRepair=completed.value;report.retainedSessionExecution=completed.execution;
+  await runOriginalNativeVariants(async()=>{
+   const completed=await retainedWorker.finish();
+   report.retainedSessionRepair=completed.value;
+   report.retainedSessionExecution={...completed.execution,parallelWithOriginalNative:false,mayOverlapOriginalNativeCompilation:true};
+  });
  }else{
  report.retainedSessionRepair=await retainedSessionRepairTests(root,path.join(out,'retained-session-repair'));
  }
@@ -246,20 +295,38 @@ try{
   report.trainerForeground=completed.value;report.trainerForegroundExecution=completed.execution;
  }else report.trainerForeground=await trainerForegroundTests(path.join(out,'trainer-foreground'));
  report.trainerRecovery=await trainerRecoveryTests(path.join(out,'trainer-recovery'));
- report.manualRepairCases=await manualRepairTests(root,out,{upgradeActionsFile:path.join(out,'retained-session-repair/native.json')});const boot=await frontendBootTests(root,out);report.frontendBootCases=boot.cases;report.frontendBootNegativeDetected=boot.negativeDetected;
+ try{
+  report.manualRepairCases=await manualRepairTests(root,out,{upgradeActionsFile:path.join(out,'retained-session-repair/native.json')});
+ }catch(error){
+  const diagnostic=path.join(out,'manual-repair-vm-syntax-error.json');
+  if(error?.name==='SyntaxError'&&fs.existsSync(diagnostic)){
+   try{report.manualRepairVmSyntaxError=packagePin(diagnostic);}
+   catch(pinError){report.manualRepairVmDiagnosticPinError=String(pinError.message??pinError);}
+  }
+  throw error;
+ }
+ const boot=await frontendBootTests(root,out);report.frontendBootCases=boot.cases;report.frontendBootNegativeDetected=boot.negativeDetected;
  if(!retainedWorker)await runOriginalNativeVariants();
  report.modeReadCases=await readTests(root,out);report.clientCases=await clientTests(root,out);report.sliderStability=sliderStabilityTests(root,path.join(out,'slider-stability'));
  // Exercise the exact generated updater launch expression in PowerShell with Start-Process inert.
  const line=main.split('\n').find(l=>l.includes('$newProcess = Start-Process')&&l.includes('$deckyResumeArgs')),argLine=main.split('\n').find(l=>l.includes('$deckyResumeArgs = @();'));if(!line||!argLine)throw Error('Updater must forward scoped Decky handoff');
  const decode=line=>JSON.parse(line.slice(line.indexOf('"'),line.lastIndexOf('"')+1));
  const ps=`$ErrorActionPreference='Stop'\nfunction Start-Process {param($FilePath,$WorkingDirectory,$ArgumentList,[switch]$PassThru) $script:seen=@($ArgumentList);return @{Id=42}}\n$exePath='fixture.exe';$exeDir='fixture';$handshakePath='C:\\fixture only\\handshake.json';$handshakeToken='test-only'\nforeach($ticket in @('45640:134368675855384222','')){\n$deckyResumeTicket=$ticket\n${decode(argLine)}${decode(line)}if($ticket -and ($seen[-2] -ne '--decky-update-resume' -or $seen[-1] -ne $ticket)){throw 'handoff lost'}\nif(!$ticket -and $seen -contains '--decky-update-resume'){throw 'unconnected updater manufactured handoff'}\n}\nWrite-Output 'UPDATE_HANDOFF_ARGUMENTS_OK cases=2'\n`;
- fs.writeFileSync(path.join(out,'updater-args.ps1'),ps);const powershell=process.env.YMCC_SIM_POWERSHELL||'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';const psResult=execFileSync(powershell,['-NoProfile','-NonInteractive','-Command',ps],{encoding:'utf8',windowsHide:true,timeout:15000});fs.writeFileSync(path.join(out,'updater-args.log'),psResult);if(!psResult.includes('UPDATE_HANDOFF_ARGUMENTS_OK'))throw Error('Updater handoff fixture failed');report.updaterArgumentCases=2;
+ fs.writeFileSync(path.join(out,'updater-args.ps1'),ps);const powershell=process.env.YMCC_SIM_POWERSHELL||'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';const psResult=execFileSync(powershell,['-NoProfile','-NonInteractive','-Command',ps],{encoding:'utf8',windowsHide:true,timeout:baselineStageTimeout(15000)});fs.writeFileSync(path.join(out,'updater-args.log'),psResult);if(!psResult.includes('UPDATE_HANDOFF_ARGUMENTS_OK'))throw Error('Updater handoff fixture failed');report.updaterArgumentCases=2;
  const wake=await wakeChainTests(root,out);report.wakeChainChecks=wake.checks;report.wakeHostEventNegativeDetected=wake.committedEventNegativeDetected;
  report.noRepeatContextCases=noRepeatContextTests(root,out);
  const cssReceipt=await cssAppearanceWorker.finish();
  const cssReceiptFile=path.join(cssAppearanceWorker.evidence,'result.json');
  report.cssParallelExecution={parallel:true,status:cssReceipt.status,resourcesDestroyed:cssReceipt.resourcesDestroyed,cssSuiteExecuted:cssReceipt.cssSuiteExecuted,deadlineMs:cssReceipt.deadlineMs,workerReceipt:{path:cssReceiptFile,sha256:hash(cssReceiptFile)},work:cssReceipt.work,raw:cssReceipt.raw?.originalRaw??null,originalPublicBudgetMs:240000};
- if(cssReceipt.ok!==true||cssReceipt.status!=='PASS'||cssReceipt.cssSuiteExecuted!==true||cssReceipt.resourcesDestroyed!==true||!cssReceipt.originalReport||Date.now()>baselineStartedAt+240000)throw Error('Parallel original CSS chain failed or retirement not proven: '+cssReceipt.status);
+ if(cssReceipt.ok!==true||cssReceipt.status!=='PASS'||cssReceipt.cssSuiteExecuted!==true||cssReceipt.resourcesDestroyed!==true||!cssReceipt.originalReport||Date.now()>baselineDeadline){
+  const stageFailure=cssReceipt.bootstrap?.error;
+  if(typeof stageFailure==='string')report.cssParallelExecution.stageFailure=stageFailure.split(/\r?\n/,1)[0].slice(0,512);
+  const stageReceiptCandidate=cssReceipt.bootstrap?.failureEvidence?.stageReceiptCandidate;
+  if(cssReceipt.resourcesDestroyed===true&&stageReceiptCandidate===path.join(cssReceipt.work,'css','STAGES.json')){
+   report.cssParallelExecution.stageReceiptCandidate=stageReceiptCandidate;
+  }
+  throw Error('Parallel original CSS chain failed or retirement not proven: '+cssReceipt.status+(report.cssParallelExecution.stageFailure?' | '+report.cssParallelExecution.stageFailure:''));
+ }
  for(const reserved of ['passed','sourceInputs','sourceHashes','fieldRegression','nativeChecks','nativeExecutionPaths'])if(Object.hasOwn(cssReceipt.originalReport,reserved))throw Error('CSS report attempted to replace main verdict/source fields');
  Object.assign(report,cssReceipt.originalReport);
  const cssRaw=cssReceipt.raw?.originalRaw;
@@ -279,7 +346,7 @@ try{
  if(hash(nativeLaunchCopy)!==nativeLaunchRaw.sha256)throw Error('Parallel native launch result copy changed');
  report.nativeManualLaunchExecution.originalRaw=nativeLaunchRaw;report.nativeManualLaunchExecution.callerRaw={path:nativeLaunchCopy,sha256:hash(nativeLaunchCopy)};
  fs.writeFileSync(path.join(out,'native-manual-launch/ORIGINAL-RUN.json'),JSON.stringify(report.nativeManualLaunchExecution,null,2)+'\n');
- const unchanged=inputs.every(i=>hash(path.join(root,i.path))===i.sha256);if(!unchanged)throw Error('Sources changed while running fixture');report.inputsUnchanged=true;report.passed=true;
+ verifyBaselineInputs('before-cleanup');report.inputsUnchanged=true;report.passed=true;
  }catch(e){report.error=e.stack;process.exitCode=1;}
 finally{
  const trainerRetirement=trainerWorker?trainerWorker.stop().then(receipt=>({ok:true,receipt}),error=>({ok:false,error})):null;
@@ -300,6 +367,7 @@ finally{
   if(stopped.ok)report.trainerForegroundCleanup=stopped.receipt;
   else{report.passed=false;report.error=(report.error||'')+'\nOwned trainer foreground cleanup: '+stopped.error.stack;process.exitCode=1;}
  }
- if(report.passed&&!inputs.every(row=>hash(path.join(root,row.path))===row.sha256)){report.passed=false;report.error='Sources changed during final owned-worker cleanup';process.exitCode=1;}
+ if(report.passed){try{verifyBaselineInputs('after-cleanup');}catch(error){report.passed=false;report.inputsUnchanged=false;report.error=error.message;process.exitCode=1;}}
+ if(report.passed&&Date.now()>=baselineDeadline){report.passed=false;report.error='DECKY_BASELINE_DEADLINE_EXHAUSTED:final-receipt';process.exitCode=1;}
 }
-fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({passed:report.passed,nativeChecks:report.nativeChecks,modeReadCases:report.modeReadCases,automaticAppearanceCases:report.automaticAppearanceCases,nativeAppearanceCases:report.nativeAppearanceCases,noRepeatContextCases:report.noRepeatContextCases,retiredLinkCases:report.retiredLinkCases,retiredAddonCases:report.retiredAddonCases,legacyRegressionDetected:report.legacyRegressionDetected,error:report.error}));
+fs.writeFileSync(baselineResultPath,JSON.stringify(report,null,2),{flag:'wx'});console.log(JSON.stringify({passed:report.passed,nativeChecks:report.nativeChecks,modeReadCases:report.modeReadCases,automaticAppearanceCases:report.automaticAppearanceCases,nativeAppearanceCases:report.nativeAppearanceCases,noRepeatContextCases:report.noRepeatContextCases,retiredLinkCases:report.retiredLinkCases,retiredAddonCases:report.retiredAddonCases,legacyRegressionDetected:report.legacyRegressionDetected,error:report.error}));

@@ -761,8 +761,14 @@ inline unsigned tests() {
             !evidence["softwareSnapshot"].contains("firstFailure")&&machineWait==5000&&priorReceipt==applied["operationEvidence"],
             "exact native restore resets per-operation load evidence and cannot leak previous operation error");
         expect(m.writes==priorWrites+1&&m.current[software["key"]].empty()&&m.current[second["key"]]==Json::array({"SYSTEM"})&&
-            m.disk["enabled"]==false&&restored["status"]["restorePending"]==0&&restored["status"]["externalChanges"].size()==1,
+            m.disk["enabled"]==false&&restored["status"]["restorePending"]==0,
             "native restore evidence preserves baseline recovery and independent external-edit rule");
+        // Native run returns summary status; detailed ownership lives in the journal.
+        const auto& entries=m.disk.at("entries");
+        const auto external=std::find_if(entries.begin(),entries.end(),[&](const auto& record){return record.at("key")==second.at("key");});
+        expect(restored["status"].at("externalChanges")==Json::array()&&external!=entries.end()&&
+            external->at("stage")=="external-change"&&external->at("owned")==false,
+            "restore summary omits details while the journal retires the externally edited item without ownership");
     }
     operationMemory=nullptr;allowMachine=true;return checks;
 }

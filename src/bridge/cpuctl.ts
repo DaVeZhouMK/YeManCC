@@ -554,7 +554,7 @@ function logUvResult(requestId: string, requested: number, result: UvSetResult,
 }
 
 export async function setUndervolt(v: number,
-    expected?: Pick<UvProbe, 'vendor' | 'unit' | 'scope'>, powerScope?: SharedPowerWriteScope): Promise<UvSetResult> {
+    expected: Pick<UvProbe, 'vendor' | 'unit' | 'scope'> | undefined, powerScope: SharedPowerWriteScope): Promise<UvSetResult> {
   const rejected = (msg: string): UvSetResult => ({
     ok: false, accepted: false, applicationState: 'failed', applied: null, msg,
   });
@@ -563,7 +563,7 @@ export async function setUndervolt(v: number,
   if (v > 0) return rejected('仅允许降压（负偏移）或以 0 恢复默认');
   const requestId = `cpu-uv:${Date.now()}:${++uvRequestSequence}`;
   try {
-    const admission = powerScope && { expectedPowerGeneration: powerScope[0], expectedPowerSuspendSerial: powerScope[1],
+    const admission = { expectedPowerGeneration: powerScope[0], expectedPowerSuspendSerial: powerScope[1],
       expectedPowerNotificationSequence: powerScope[2] };
     const r = await shell.run(await tdpCtlExe(), ['uv', 'set', String(v), '--receipt'], 20000, undefined, admission);
     const j = lastJsonLine(r.stdout || '');

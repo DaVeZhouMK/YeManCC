@@ -1,7 +1,7 @@
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import assert from 'node:assert/strict';
 /** Explicit bounded selection under the original boot runtime identity. Shares
  * the actual existing float fixture and its memory hardware ports. */
-export async function runPerformanceEventOwners({out,buildFixture,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,bootCode,bootRuntime,bootModel,models,frameModel}){
+export async function runPerformanceEventOwners({out,buildFixture,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,bootCode,bootRuntime,bootModel,models,frameModel,wakePower,startupMarkerKeys}){
  const {floatFixture}=await import('../continuous_float_runtime_selftest.mjs');
  const kinds=['late-float','early-valid','early-republish','early-newer','stop-late','game-change'];
  const argument=process.argv.find(value=>value.startsWith('--boot-performance-event-case=')),selected=argument?.split('=')[1];assert(!argument||kinds.includes(selected),'Unknown original performance event case');
@@ -14,7 +14,9 @@ export async function runPerformanceEventOwners({out,buildFixture,savedPerforman
   let scheme='test-yeman';yeman.PW.WIN_BAL='test-bal';yeman.getActiveScheme=async()=>scheme;yeman.switchScheme=async value=>{assert.equal(value,'bal');scheme='test-bal';};
   floatFixture.bind({yeman,repository:{getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,readSettingsSection:repository.readSettingsSection,saveSettingsSection:repository.saveSettingsSection},game:target.getPolicyGame});
   const events=[],stopProbe=service.onContinuousPerformanceApplied((signature,context)=>events.push({signature,context}));let observed,bootCalls=0,stop,pending;
-  const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,window:new EventTarget(),CustomEvent,...bootRuntime.inputReceipts,
+  const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,window:new EventTarget(),CustomEvent,...bootRuntime.inputReceipts,...wakePower,
+   onInputShortcutRuntime:listener=>bootRuntime.ports.on('input.shortcutRuntime.changed',listener),
+   equalSettingsDocuments:f.baseline.equalSettingsDocuments,startupMarkerKeys,
    normalizeBootStartupResult:bootModel.normalizeBootStartupResult,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,
    normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,performanceConsumptionSignature:models.performanceConsumptionSignature,frameRatePair:frameModel.frameRatePair,
    snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
@@ -22,7 +24,7 @@ export async function runPerformanceEventOwners({out,buildFixture,savedPerforman
    on:bootRuntime.ports.on,invoke:bootRuntime.ports.invoke,onMonitorOutputApplied:bootRuntime.ports.onMonitorOutputApplied,getPolicyGame:target.getPolicyGame,isGameStatusCurrent:()=>true,onContinuousPerformanceApplied:service.onContinuousPerformanceApplied,
    applyPerformanceConfiguration:async(...args)=>{bootCalls++;observed=await service.applyPerformanceConfiguration(...args);return observed;},
   };vm.runInNewContext(bootCode,context);
-  const owner={boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true},receipt={mode,applied:[],skipped:[],pending:[],modules:{}};context.bindBoot(receipt,owner);
+  const owner={boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:startupMarkerKeys.map(key=>f.document().extensions[key])},receipt={mode,applied:[],skipped:[],pending:[],modules:{}};context.bindBoot(receipt,owner);
   const requested=structuredClone(savedPerformance);requested.controls.ac.tdp=24;requested.controls.ac.tdpCeiling=30;
   try{
    await f.repo.updateSettings(settings=>{settings.input.startupObservedBoot=boot;settings.extensions.bootModesAppliedBoot=boot;delete settings.extensions.bootModesActiveBoot;delete settings.extensions.bootModesStartupResult;},{origin:'boot-mode'});

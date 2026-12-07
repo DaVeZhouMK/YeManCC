@@ -184,7 +184,7 @@ function ensurePower(): void {
     if (delivery !== powerDelivery) return;
     if (admitted) {
       if (recoveryCompleted && hasBackgroundDemand() && !isGameStatusCurrent()) {
-        const pending = selectionRead?.promise ?? normalRead?.promise;
+        const pending = selectionRead?.promise ?? (normalRead?.epoch === selectionEpoch ? normalRead.promise : null);
         if (pending) {
           // Joining a read started before the terminal result must not eat the hint.
           const recheck = () => {
@@ -285,16 +285,18 @@ export function getCurrentGame(): DetectedGame | null {
   return currentGame ? { ...currentGame } : null;
 }
 export function isGameStatusInitialized(): boolean { return initialized; }
-// Policy status fanout preserves its order during a same-power selection;
-// the public power scope alone can revoke an already committed notification.
-export function isGameStatusPowerCurrent(): boolean { return !committedPowerRevoked && powerMatches(committedPower); }
-export function isGameStatusCurrent(): boolean {
+// Preserve fanout order during a same-power selection. A terminal wake fact
+// can still invalidate a provisional discovery without changing power scope.
+export function isGameStatusPowerCurrent(): boolean {
   const power = getSharedPowerLifecycle();
+  return !committedPowerRevoked && powerMatches(committedPower, power) &&
+    (provisionalDiscoveryWakeRevision === null || (power?.gameWakeRecoveryRevision ?? 0) <= provisionalDiscoveryWakeRevision);
+}
+export function isGameStatusCurrent(): boolean {
   // A terminal wake fact can arrive after a discovery changed the selection,
   // without advancing the public power scope. Keep the display until reread.
-  return !committedPowerRevoked && powerMatches(committedPower, power) && initialized && committedSelectionEpoch === selectionEpoch &&
-    !cacheDirty && currentGeneration >= notifiedGeneration &&
-    (provisionalDiscoveryWakeRevision === null || (power?.gameWakeRecoveryRevision ?? 0) <= provisionalDiscoveryWakeRevision);
+  return isGameStatusPowerCurrent() && initialized && committedSelectionEpoch === selectionEpoch &&
+    !cacheDirty && currentGeneration >= notifiedGeneration;
 }
 
 function notifyReadiness(): void {
@@ -369,7 +371,7 @@ function publish(observation: Observation, owner: ReadOwner, discoveryWakeRevisi
   // A readiness or status observer can revoke this scope synchronously.
   // The next confirmed read can finish delivery even if the game did not change.
   for (const cb of pendingStatus) {
-    if (!readCurrent(owner)) break;
+    if (!readCurrent(owner) || !isGameStatusPowerCurrent()) break;
     pendingStatus.delete(cb);
     try { cb(getCurrentGame()); } catch { /* A consumer cannot prevent another consumer receiving a committed target. */ }
   }
@@ -634,5 +636,9 @@ if (typeof window !== 'undefined') {
     recoveryNotBefore = Math.max(recoveryNotBefore, performance.now() + RECOVERY_DELAYS_MS[0]);
     queueBackgroundRead(recoveryNotBefore);
   });
-  window.addEventListener('ipc:game.rules.changed', () => { clearGameCache(); reconcile(); });
+  window.addEventListener('ipc:game.rules.changed', () => {
+    clearGameCache();
+    // Readiness-only consumers also need a fresh target, without starting a poll.
+    void refreshBackground('event');
+  });
 }

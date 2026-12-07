@@ -245,6 +245,7 @@ function Assert-CustomSteamLibraryPackage([string]$Source) {
   }
   $manifestText = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
   $manifest = $manifestText.TrimStart([char]0xFEFF) | ConvertFrom-Json
+  $null = Get-CslShortcutLauncherFromManifest $manifest
   if ([string]$manifest.packageId -ne 'custom-steam-library') { throw 'Custom Steam Library packageId is invalid' }
   if ([string]$manifest.packageType -ne 'green-child') { throw 'Custom Steam Library packageType is invalid' }
   if ([string]$manifest.entryPoint -ne 'CustomSteamLibrary.exe') { throw 'Custom Steam Library entryPoint is invalid' }

@@ -59,4 +59,65 @@ inline nlohmann::json channelJson(const Channel& c,uint64_t now) {
     result.emplace("lastContent",c.haveLast?padJson(c.last):nlohmann::json(nullptr));
     return result;
 }
+
+inline bool isEmptyIdleChannel(const nlohmann::json& value) {
+    if (!value.is_object() || value.size() != 8) return false;
+    for (const char* k : {"samples", "contentChanges", "rawActiveFrames", "meaningfulFrames", "smallAnalogOnlyFrames"}) {
+        const auto it = value.find(k);
+        if (it == value.end() || !it->is_number_integer() || *it != 0) return false;
+    }
+    const auto last = value.find("haveLast");
+    const auto content = value.find("lastContent");
+    const auto age = value.find("lastMeaningfulAgeMs");
+    return last != value.end() && last->is_boolean() && !last->get<bool>() &&
+           content != value.end() && content->is_null() && age != value.end() && age->is_null();
+}
+
+inline bool idleChannelShape(const nlohmann::json& value) {
+    if (!value.is_object()) return false;
+    for (const char* k : {"samples", "contentChanges", "rawActiveFrames", "meaningfulFrames",
+                         "smallAnalogOnlyFrames", "haveLast", "lastContent", "lastMeaningfulAgeMs"})
+        if (!value.contains(k)) return false;
+    return true;
+}
+
+// Only the periodic append sees the compact form. Correlation/transition consumers
+// reuse the same full objects, in the original order, without copying the window.
+template<class Emit> void emitCompactIdleChannels(nlohmann::json& row, Emit&& emit) {
+    using Json = nlohmann::json;
+    struct Restore {
+        Json& row;
+        Json::iterator marker;
+        std::array<Json*, 3> channels{};
+        std::array<Json, 3> originals{};
+        bool active = false;
+        ~Restore() {
+            if (!active) return;
+            for (unsigned i = 0; i < channels.size(); ++i)
+                if (channels[i]) channels[i]->swap(originals[i]);
+            row.erase(marker);
+        }
+    } restore{row, row.end()};
+
+    unsigned mask = 0;
+    try {
+        if (!row.contains(EmptyChannelMaskField)) {
+            for (unsigned i = 0; i < restore.channels.size(); ++i) {
+                const auto it = row.find(IdleChannelFields[i]);
+                if (it == row.end() || !idleChannelShape(*it)) { mask = 0; break; }
+                if (!isEmptyIdleChannel(*it)) continue;
+                restore.originals[i] = {{"samples", 0}};
+                restore.channels[i] = &*it;
+                mask |= 1u << i;
+            }
+            if (mask) {
+                restore.marker = row.emplace(EmptyChannelMaskField, mask).first;
+                for (unsigned i = 0; i < restore.channels.size(); ++i)
+                    if (restore.channels[i]) restore.channels[i]->swap(restore.originals[i]);
+                restore.active = true;
+            }
+        }
+    } catch (...) {} // Preparation failure emits the original row.
+    emit();
+}
 } // namespace ymcc::idle

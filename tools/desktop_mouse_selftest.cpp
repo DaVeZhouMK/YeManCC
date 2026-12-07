@@ -49,7 +49,7 @@ int main(int argc,char** argv){
     const auto readMotion=[&]{++motionReads;return input.tick*1000;};
     const auto sticks=stickInterest(joy);
     auto accept=[&](std::uint64_t session,RepeatInterest repeats={}){const auto a=cadence.inspect(input,session,sticks,readMotion,repeats);
-        if(a.queue)cadence.accepted(input,session,sticks);
+        if(a.queue)cadence.accepted(input,session,a);
         return a;
     };
     verify(accept(1).edge&&motionReads==1,"first neutral sampled and timestamped for arm");
@@ -70,10 +70,12 @@ int main(int argc,char** argv){
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue&&!a.edge)++moves;}
     verify(moves==62&&motionReads==129,"steady analog still reads the clock and is paced to 16 ms per sample");
     SampleCadence precise;
-    auto sameTick=input;sameTick.motionUs=300000;
-    precise.accepted(sameTick,1,sticks);
-    std::uint64_t preciseTime=308000;
+    auto sameTick=input;
+    std::uint64_t preciseTime=300000;
     const auto readPrecise=[&]{return preciseTime;};
+    const auto firstPrecise=precise.inspect(sameTick,1,sticks,readPrecise);
+    precise.accepted(sameTick,1,firstPrecise);
+    preciseTime+=8000;
     verify(!precise.inspect(sameTick,1,sticks,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
     preciseTime+=8000;
     verify(precise.inspect(sameTick,1,sticks,readPrecise).queue&&sameTick.motionUs==preciseTime,
@@ -211,6 +213,40 @@ int main(int argc,char** argv){
     verify(startMenuPointerSurface(windowsStart,true)&&!startMenuPointerSurface(windowsStart,false),"Windows Start requires verified shell identity");
     verify(!startMenuPointerSurface(L"c:\\games\\stardock\\start11\\start11_64.exe",false,L"c:\\program files",L"c:\\program files (x86)"),"an arbitrary tree with the same suffix is not Start11");
 
+    const std::vector<std::wstring> suffixes={L"\\explorer.exe",
+        L"\\systemapps\\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\\startmenuexperiencehost.exe",
+        L"\\systemapps\\microsoftwindows.client.cbs_cw5n1h2txyewy\\searchhost.exe",
+        L"\\systemapps\\microsoft.windows.shellexperiencehost_cw5n1h2txyewy\\shellexperiencehost.exe"};
+    const std::vector<std::wstring> roots={L"",L"c:\\windows",L"c:\\windows\\",L"d:\\nondefault-\u6d4b\u8bd5",L"C:\\WINDOWS"};
+    std::vector<std::wstring> paths={L"",L"c:\\games\\explorer.exe",L"explorer.exe",L"c:\\windows\\EXPLORER.EXE",
+        L"c:\\windows.old\\explorer.exe",L"c:/windows/explorer.exe",L"c:\\windows\\explorer.exe ",start11,windowsStart};
+    for(const auto& root:roots)for(const auto& suffix:suffixes){
+        paths.push_back(root+suffix);
+        paths.push_back(root+suffix+L".bak");
+        paths.push_back(root+suffix+std::wstring(1,L'\0'));
+    }
+    for(const auto& root:roots)for(const auto* suffix:{L"\\stardock\\start11\\start11_64.exe",L"\\stardock\\start11\\start11.exe"}){
+        paths.push_back(root+suffix);
+        paths.push_back(root+suffix+L".bak");
+        paths.push_back(root+suffix+std::wstring(1,L'\0'));
+    }
+    for(const auto& root:roots)for(const auto& path:paths){
+        const bool legacyDesktop=!root.empty()&&!path.empty()&&std::any_of(suffixes.begin(),suffixes.end(),
+            [&](const auto& suffix){return path==root+suffix;});
+        verify(ymcc::mousePolicy::desktopSurface(path,root,L"UnusedClass")==legacyDesktop,"desktop path comparison matches original");
+        const auto surface=ymcc::mousePolicy::classifyDesktopSurface(path,root);
+        verify((surface==ymcc::mousePolicy::DesktopSurface::Explorer)==(legacyDesktop&&path==root+suffixes.front()),
+            "desktop and Explorer share one classification without changing Explorer admission");
+        for(const auto& suffix:suffixes)
+            verify(ymcc::mousePolicy::exactForegroundPath(path,root,suffix)==(path==root+suffix),"exact joined path equality");
+        for(const auto& x86:roots)for(const bool shell:{false,true}){
+            const auto oldStart11=[&](const std::wstring& r){return !r.empty()&&
+                (path==r+L"\\stardock\\start11\\start11_64.exe"||path==r+L"\\stardock\\start11\\start11.exe");};
+            const bool old=(shell&&path.ends_with(L"\\startmenuexperiencehost.exe"))||oldStart11(root)||oldStart11(x86);
+            verify(startMenuPointerSurface(path,shell,root,x86)==old,"Start menu path comparison matches original");
+        }
+    }
+
     Mapper mapper;std::vector<Event> events;Frame frame{{},{12,1,1},100,1,true};
     auto sample=[&](WORD buttons=0,SHORT x=0,int triggers=0,bool start=false,int pulseCount=2,bool accept=true){
         frame.pad={};frame.pad.wButtons=buttons;frame.pad.sThumbLX=x;
@@ -284,7 +320,15 @@ int main(int argc,char** argv){
         "rules, power and inventory independently revoke game absence");
     const std::wstring title=L"c:\\games\\title.exe";
     GameContextRules target;
-    target.targetPid=40;target.targetCreated=500;target.targetPath=title;target.observation="selected";
+    target.targetPid=40;target.targetCreated=500;target.targetPath=L"C:\\GAMES\\Title.EXE";target.observation="selected";
+    {
+        Context known;known.identityKnown=true;
+        GameContextRules patterns;patterns.configured={L"custom-*"};
+        const auto longPath=L"c:\\"+std::wstring(320,L'x')+L"/CUSTOM-tool.ExE";
+        verify(classifyApplications(known,longPath,patterns).game,"rules match a mixed-case executable name after a long mixed-separator path");
+        verify(classifyApplications(known,L"CUSTOM-tool.EXE",patterns).game,"rules match the same filename without a directory");
+        verify(!classifyApplications(known,L"c:/custom-tool.exe/",patterns).game,"trailing path separator leaves an empty filename");
+    }
     Context c;c.desktopOnly=true;c.window=10;c.pid=40;c.created=500;
     c.identityKnown=c.desktop=c.explorer=true;c.foregroundImage="c:\\windows\\explorer.exe";
     for(bool builtin:{false,true}){
@@ -305,6 +349,12 @@ int main(int argc,char** argv){
         verify(!notGame.game&&decide(Mode::Auto,notGame).on,"same PID and path with a different birth do not yield");
         notGame=classifyApplications(foreground,L"d:\\games\\title.exe",target);
         verify(!notGame.game&&decide(Mode::Auto,notGame).on,"same PID and birth with a different full path do not yield");
+        const auto observed=classifyApplications(foreground,title,target);
+        verify(observed.game&&!decide(Mode::Auto,observed).on,"matching PID, birth and CRT-folded target path yield without a whitelist");
+        verify(!matchesGameTarget(foreground,L"c:/games/title.exe",target),"target comparison does not normalize separators");
+        auto noBirth=foreground;noBirth.created=0;
+        auto noBirthTarget=target;noBirthTarget.targetCreated=0;
+        verify(!classifyApplications(noBirth,title,noBirthTarget).game,"matching zero births do not qualify as a game");
         AutoOverrides mouseRules;mouseRules.whitelist={title};
         const auto game=classifyApplications(applyAutoOverrides(foreground,title,mouseRules),title,target);
         verify(game.game&&game.customRule==1&&!decide(Mode::Auto,game).on&&decide(Mode::On,game).on,

@@ -34,11 +34,11 @@ interface WallpaperHostPorts {
   inventory:()=>void;
   now:()=>number;
   deliveryNow:()=>number;
-  readForeground:()=>Promise<unknown>;
+  readForeground:(signal:AbortSignal)=>Promise<unknown>;
   onForeground:(handler:(value:unknown)=>void)=>()=>void;
   schedule:typeof setTimeout;cancel:typeof clearTimeout;
   onResume:(handler:(event:{generation?:number})=>void)=>()=>void;
-  onPower:(handler:(state:SharedPowerLifecycleSnapshot)=>void)=>()=>void;
+  onPower:(handler:(state:SharedPowerLifecycleSnapshot)=>void,onReadyRecheck?:(state:SharedPowerLifecycleSnapshot)=>void)=>()=>void;
 }
 function selectedWallpaperRead(target:WallpaperTarget){
   if(target.catalogSource!=='steam-shortcut'||target.appId!==0||!target.executable)return target;
@@ -47,7 +47,7 @@ function selectedWallpaperRead(target:WallpaperTarget){
   return {...local,currentGameWallpaper:true as const};
 }
 export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}){
-  const port:WallpaperHostPorts={now:Date.now,deliveryNow:()=>globalThis.performance.now(),schedule:(...args)=>globalThis.setTimeout(...args),cancel:timer=>globalThis.clearTimeout(timer),invoke,media:sharedGameMedia,enabled:()=>steamWallpaperEnabled()&&!wallpaperPowerBlocked(),register:registerDeckyMirrorExtension,appearance:()=>({opacity:getBackgroundOpacity(),blur:getBackgroundBlur()}),inventory:()=>sharedGameMedia.changed('inventory'),readForeground:()=>invoke('gameMedia.steamForeground',{}, {timeoutMs:5000}),onForeground:handler=>typeof window==='undefined'?()=>{}:on('gameMedia.steamForegroundChanged',handler),onResume:handler=>typeof window==='undefined'?()=>{}:subscribeGameMediaResume(handler,on),onPower:handler=>onSharedPowerLifecycle(handler,{observeSuspendSerial:true,observeNotificationSequence:true}),...overrides};
+  const port:WallpaperHostPorts={now:Date.now,deliveryNow:()=>globalThis.performance.now(),schedule:(...args)=>globalThis.setTimeout(...args),cancel:timer=>globalThis.clearTimeout(timer),invoke,media:sharedGameMedia,enabled:()=>steamWallpaperEnabled()&&!wallpaperPowerBlocked(),register:registerDeckyMirrorExtension,appearance:()=>({opacity:getBackgroundOpacity(),blur:getBackgroundBlur()}),inventory:()=>sharedGameMedia.changed('inventory'),readForeground:signal=>invoke('gameMedia.steamForeground',{}, {timeoutMs:5000,signal}),onForeground:handler=>typeof window==='undefined'?()=>{}:on('gameMedia.steamForegroundChanged',handler),onResume:handler=>typeof window==='undefined'?()=>{}:subscribeGameMediaResume(handler,on),onPower:(handler,onReadyRecheck)=>onSharedPowerLifecycle(handler,{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck}),...overrides};
   // Existing Ready-only integrations retain their callback. Production
   // consumes the public current facts, including same-generation revocation.
   const legacyResume=!!overrides.onResume&&!overrides.onPower;
@@ -106,8 +106,9 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   let deferredForegroundHint:SteamWallpaperForegroundProof|null=null;
   let foregroundPromptUnanswered=false;
   let hiddenReadyRecheck:'initial'|{generation:number;suspendSerial:number;admissionRevision?:number}|null=null,foregroundRecheckPeer:MirrorPeer|null=null;
-  let pendingHiddenRead:{eligible:()=>boolean;recovery:boolean}|null=null;
-  let exhaustedHiddenRead:(()=>boolean)|null=null;
+  let pendingHiddenRead:{eligible:()=>boolean;recovery:boolean;readyConfirmed:boolean;controller:AbortController}|null=null;
+  const cancelHiddenRead=()=>{const retired=pendingHiddenRead;pendingHiddenRead=null;retired?.controller.abort();};
+  let exhaustedHiddenRead:{eligible:()=>boolean;recovery:boolean}|null=null;
   type ForegroundHintWork={timer:ReturnType<typeof setTimeout>|null;originalReplyPending?:()=>boolean};
   let pendingForegroundHint:ForegroundHintWork|null=null;
   const cancelForegroundHint=()=>{
@@ -116,12 +117,12 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   };
   let refusedRevision=-1,refusalRecheckUsed=false;
   const retiredNativeEpochs=new Set<string>();
-  let foregroundRead:{version:number;peer:MirrorPeer}|null=null;
+  let foregroundRead:{version:number;peer:MirrorPeer;controller:AbortController}|null=null;
   let foregroundRetryTimer:ReturnType<typeof setTimeout>|null=null,foregroundRetries=0,foregroundRetryExhausted=false;
   const transportUnavailable='foreground-transport-unavailable',changedDuringRead='foreground-changed-during-read';
   let foregroundRetryStatus:typeof transportUnavailable|typeof changedDuringRead|null=null;
   const cancelForegroundRetry=()=>{if(foregroundRetryTimer!==null)port.cancel(foregroundRetryTimer);foregroundRetryTimer=null;foregroundRetries=0;foregroundRetryExhausted=false;foregroundRetryStatus=null;};
-  const clearForeground=()=>{cancelForegroundRetry();const hadTicket=foregroundTicket!==null;++foregroundVersion;foregroundRead=null;foregroundKnown=false;foregroundTicket=null;recentFallback=null;cancelFailureHandoff();cancelSelectionRetry();cancelPublication();delivered=null;inventoryVisible=false;if(hadTicket)port.media.selectSteamTarget?.(null);if(context){
+  const clearForeground=()=>{cancelForegroundRetry();const hadTicket=foregroundTicket!==null;++foregroundVersion;const retired=foregroundRead;foregroundRead=null;retired?.controller.abort();foregroundKnown=false;foregroundTicket=null;recentFallback=null;cancelFailureHandoff();cancelSelectionRetry();cancelPublication();delivered=null;inventoryVisible=false;if(hadTicket)port.media.selectSteamTarget?.(null);if(context){
     // The next foreground ticket can resolve this shortcut to a different canonical media key.
     context.target=undefined;context.key=undefined;context.retryPreparation=false;context.revisitFallback=undefined;
   }};
@@ -148,7 +149,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     if(foregroundRead||foregroundRetryTimer!==null||foregroundRetryExhausted||ended||!ready||!peer||!playbackEnabled()||!context?.visible)return;
     // The proof and its retry budget belong to this visible Steam window,
     // not an AppID. Card changes only replace the eventual media selection.
-    const work={version:foregroundVersion,peer};foregroundRead=work;
+    const work={version:foregroundVersion,peer,controller:new AbortController()};foregroundRead=work;
     const currentSelection=()=>!ended&&ready&&foregroundVersion===work.version&&peer===work.peer&&context?.visible&&playbackEnabled()?context:null;
     const unavailable=(status:typeof foregroundRetryStatus)=>{
       const selection=currentSelection();if(foregroundRead!==work||!selection)return;foregroundRead=null;
@@ -161,7 +162,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
       if(delay===undefined){foregroundRetryExhausted=true;return;}
       const timer=port.schedule(()=>{if(foregroundRetryTimer!==timer||!currentSelection())return;foregroundRetryTimer=null;requestForeground();},delay);foregroundRetryTimer=timer;
     };
-    void port.readForeground().then(value=>{
+    void port.readForeground(work.controller.signal).then(value=>{
       if(foregroundRead!==work||!currentSelection())return;
       const proof=steamWallpaperForegroundProof(value);
       if(foregroundReadRaced(proof)||!acceptForeground(proof)){unavailable(changedDuringRead);return;}
@@ -203,11 +204,13 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   const recheckForegroundAfterRebind=(target:MirrorPeer,recovery=false)=>{
     const revision=stateRevision;
     const sequence=powerNotificationSequence;
-    const eligible=()=>!ended&&ready&&peer===target&&stateRevision===revision&&
-      !context?.visible&&playbackEnabled()&&nativeRevision<0&&(!recovery||sequence===powerNotificationSequence);
+    const stillWanted=()=>!ended&&ready&&peer===target&&stateRevision===revision&&
+      !context?.visible&&playbackEnabled()&&nativeRevision<0;
+    const eligible=()=>stillWanted()&&(!recovery||sequence===powerNotificationSequence);
     if(!eligible()||!recovery&&foregroundRecheckPeer===target)return;
     foregroundRecheckPeer=target;
-    const work={eligible,recovery};pendingHiddenRead=work;
+    cancelHiddenRead();
+    const work={eligible,recovery,readyConfirmed:false,controller:new AbortController()};pendingHiddenRead=work;
     const current=()=>pendingHiddenRead===work&&eligible();
     // A recreated host or peer may have missed the only foreground edge.
     // Retry a transport loss or revision race once, never a native veto.
@@ -215,14 +218,19 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
       let transportFailures=0;
       for(let attempt=0;attempt<(recovery?1:2)&&current();++attempt){
         let raw:unknown;
-        try{raw=await port.readForeground();}
+        try{raw=await port.readForeground(work.controller.signal);}
         catch(error){if(error instanceof IpcPostError||error instanceof IpcTimeoutError){++transportFailures;continue;}return;}
         const proof=steamWallpaperForegroundProof(raw);
         if(foregroundReadRaced(proof))continue;
         if(current()&&proof&&steamWallpaperForegroundAllowed(proof)&&rememberForegroundRevision(proof))hintForeground(proof,true);
         return;
       }
-      if(!recovery&&transportFailures===2&&current())exhaustedHiddenRead=eligible;
+      if(transportFailures===(recovery?1:2)&&current()){
+        if(work.readyConfirmed){
+          pendingHiddenRead=null;
+          recheckForegroundAfterRebind(target,true);
+        }else exhaustedHiddenRead={eligible:stillWanted,recovery};
+      }
     })().finally(()=>{if(pendingHiddenRead===work)pendingHiddenRead=null;});
   };
   const flushHiddenReadyRecheck=()=>{
@@ -399,7 +407,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     // A notice received without a peer can prompt the next initial attach;
     // never carry a queued hint from an attached peer into its replacement.
     const initialHint=!peer&&value.connected!==false?deferredForegroundHint:null;
-    hiddenReadyRecheck=null;foregroundRecheckPeer=null;pendingHiddenRead=null;exhaustedHiddenRead=null;
+    hiddenReadyRecheck=null;foregroundRecheckPeer=null;cancelHiddenRead();exhaustedHiddenRead=null;
     clearForeground();nativeEpoch='';nativeRevision=-1;foregroundHintRevision=-1;deferredForegroundHint=initialHint;refusedRevision=-1;refusalRecheckUsed=false;retiredNativeEpochs.clear();cancelFailureHandoff();port.media.selectSteamTarget?.(null);peer=value.connected===false?null:value;delivery.reset(peer);cancelSelectionRetry();inventoryVisible=false;context=null;delivered=null;announced=undefined;lastFrame=null;cancelPublication();
     if(peer){
       const interrupted=foregroundPromptUnanswered;foregroundPromptUnanswered=false;
@@ -453,7 +461,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     }
     context={seq,appId:id,name:typeof request.name==='string'?request.name.slice(0,512):'',visible:request.visible===true&&powerAdmitted,revisitFallback};
     if(request.visible===true)hiddenReadyRecheck=null;
-    if(context.visible){pendingHiddenRead=null;exhaustedHiddenRead=null;foregroundPromptUnanswered=false;deferredForegroundHint=null;cancelForegroundHint();}
+    if(context.visible){cancelHiddenRead();exhaustedHiddenRead=null;foregroundPromptUnanswered=false;deferredForegroundHint=null;cancelForegroundHint();}
     // Settings startup, foreground proof and media reads may all outlive the
     // transport check. This receipt never admits playback or a media read.
     if(request.requestReady!==true&&request.visible===true&&
@@ -474,7 +482,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     }
     if(reason==='settings'){
       const appearance=port.appearance(),enabled=playbackEnabled(),previous=settingsView;
-      if(!port.enabled()){pendingHiddenRead=null;exhaustedHiddenRead=null;foregroundPromptUnanswered=false;deferredForegroundHint=null;hiddenReadyRecheck=null;}
+      if(!port.enabled()){cancelHiddenRead();exhaustedHiddenRead=null;foregroundPromptUnanswered=false;deferredForegroundHint=null;hiddenReadyRecheck=null;}
       settingsView={ready,enabled,...appearance};
       if(previous?.ready===ready&&previous.enabled===enabled){
         if(previous.opacity===appearance.opacity&&previous.blur===appearance.blur)return;
@@ -491,7 +499,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   // Use the committed native wake edge, not a timer or sidebar snapshot health.
   // Announce a decoder reset, but wait for a fresh frontend visibility proof.
   const retirePower=()=>{
-    hiddenReadyRecheck=null;pendingHiddenRead=null;exhaustedHiddenRead=null;
+    hiddenReadyRecheck=null;cancelHiddenRead();exhaustedHiddenRead=null;
     foregroundPromptUnanswered=false;cancelForegroundHint();refusalRecheckUsed=false;foregroundHintRevision=-1;deferredForegroundHint=null;clearForeground();delivery.reset(peer);++stateRevision;lastFrame=null;
     if(context){context.target=undefined;context.visible=false;}
   };
@@ -517,9 +525,10 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
       pendingHiddenRead?.recovery===true&&pendingHiddenRead.eligible())||
       // Carry the exhausted observation across a real boundary before retiring
       // the old scope. A hint alone still cannot run a foreground read.
-      ((newSleepScope||confirmedRevocation)&&exhaustedHiddenRead?.()===true);
+      ((newSleepScope||confirmedRevocation)&&exhaustedHiddenRead?.eligible()===true);
     const recheckExhausted=sequence>powerNotificationSequence&&powerSeen&&powerAdmitted&&admitted&&
-      powerGeneration===generation&&powerSuspendSerial===suspendSerial&&!admissionRevoked&&exhaustedHiddenRead?.()===true;
+      powerGeneration===generation&&powerSuspendSerial===suspendSerial&&!admissionRevoked&&
+      exhaustedHiddenRead?.recovery===false&&exhaustedHiddenRead.eligible();
     const previousAdmissionRevision=powerAdmissionRevision;
     if(admissionRevoked)powerAdmissionRevision=admissionRevision;
     powerNotificationSequence=sequence;
@@ -545,6 +554,19 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     announce(true,context?.seq,admitted);void publish();
     flushDeferredForegroundHint();
     flushHiddenReadyRecheck();
+  },state=>{
+    if(!powerAdmitted||!isSharedPowerLifecycleAdmitted(state)||state.generation!==powerGeneration||
+      (state.suspendSerial??powerSuspendSerial)!==powerSuspendSerial||
+      (state.observedNotificationSequence??powerNotificationSequence)!==powerNotificationSequence||
+      (state.admissionRevision??powerAdmissionRevision)!==powerAdmissionRevision||
+      !peer)return;
+    if(pendingHiddenRead){
+      if(pendingHiddenRead.eligible())pendingHiddenRead.readyConfirmed=true;
+      return;
+    }
+    if(!exhaustedHiddenRead?.eligible())return;
+    exhaustedHiddenRead=null;
+    recheckForegroundAfterRebind(peer,true);
   });
   const offResume=!legacyResume?()=>{}:port.onResume(event=>{
     const generation=Number(event?.generation);
@@ -556,5 +578,5 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   });
   const offForeground=port.onForeground(onForegroundNotice);
   const unsubscribe=port.media.subscribe(changed);
-  return {ready(){ready=true;changed('settings');flushDeferredForegroundHint();flushHiddenReadyRecheck();},stop(){ended=true;deferredForegroundHint=null;cancelForegroundHint();clearForeground();offForeground();cancelFailureHandoff();cancelSelectionRetry();delivery.stop();cancelPublication();offPower();offResume();unsubscribe();off();peer=null;context=null;delivered=null;}};
+  return {ready(){ready=true;changed('settings');flushDeferredForegroundHint();flushHiddenReadyRecheck();},stop(){ended=true;cancelHiddenRead();deferredForegroundHint=null;cancelForegroundHint();clearForeground();offForeground();cancelFailureHandoff();cancelSelectionRetry();delivery.stop();cancelPublication();offPower();offResume();unsubscribe();off();peer=null;context=null;delivered=null;}};
 }

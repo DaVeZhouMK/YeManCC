@@ -8,6 +8,20 @@ namespace ymcc::monitortemperature {
 constexpr std::uint32_t untyped = 0, temperature = 1;
 enum class Unit { Unknown, Celsius, Fahrenheit };
 
+enum class CpuReading { None, Excluded, DieAverage, Package, Control };
+
+template<class Text>
+inline CpuReading cpuReading(const Text& label) {
+    if(label=="cpu package")return CpuReading::Package;
+    if(label=="cpu die (average)")return CpuReading::DieAverage;
+    constexpr auto missing=std::string_view::npos;
+    if(label.find("cpu")==missing||(label.find("tctl")==missing&&label.find("tdie")==missing))return CpuReading::None;
+    if(label.find("power")!=missing||label.find("voltage")!=missing||label.find("rpm")!=missing||
+       label.find("current")!=missing||label.find("ccd")!=missing||label.find("core")!=missing)
+        return CpuReading::Excluded;
+    return CpuReading::Control;
+}
+
 inline Unit explicitUnit(std::string_view unit) {
     // Compare multibyte symbols before checking ASCII suffixes: Big5 trail
     // bytes may look like ASCII letters, but must not be case-folded.

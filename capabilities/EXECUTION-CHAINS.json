@@ -700,7 +700,7 @@
         },
         {
           "file": "src/components/ControllerFeedbackCapabilitiesCard.vue",
-          "anchor": "async function applyLed(): Promise<void> {"
+          "anchor": "async function applyLed(permit: LightingPermit): Promise<void> {"
         }
       ],
       "necessaryBoundaries": [

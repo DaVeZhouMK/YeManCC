@@ -11,7 +11,7 @@ import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ disabled?: boolean }>();
 const state = shallowRef<DesktopMouseProfileState>();
@@ -34,7 +34,6 @@ type SliderField = 'speed'|'deadzone';
 type SliderDraft = {field:SliderField; input:HTMLInputElement; panel:HTMLElement; profile:DesktopMouseProfile; power:string; value:number};
 const sliderDraft = shallowRef<SliderDraft>();
 const ranges = [{field:'speed',label:'指针速度',min:25,max:250},{field:'deadzone',label:'摇杆死区',min:12,max:45}] as const;
-let stopSliderPower: (() => void) | undefined;
 let stopSliderVisibility: (() => void) | undefined;
 const clone = (p:DesktopMouseProfile) => ({...p,buttons:[...p.buttons],alternate:[...p.alternate]});
 function sameProfile(expected:DesktopMouseProfile,actual:DesktopMouseProfile|undefined){
@@ -58,7 +57,9 @@ const groups = [{name:'左摇杆',stick:'left',glyph:'shared_lstick',buttons:[10
 let alive=true;
 let active=false;
 let scope:string|undefined;
+const powerReadRequest=ref(0);
 let operation:AbortController|undefined;
+let profileRead:{confirmed:boolean;canRetry:boolean}|undefined;
 let stopPower:(()=>void)|undefined;
 const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle())=>
   !isNativeRuntime?'browser':state?.scopeReadbackPending?undefined:sharedPowerOperationKey(state);
@@ -72,23 +73,26 @@ let widthRequests: Promise<void> = Promise.resolve();
 let widthSession = false;
 function reconcileWidth() {
   if (!ownsMainWindow) return;
+  const opened = alive ? draft.value : undefined;
   widthRequests = widthRequests.then(async () => {
-    const wanted = alive && !!draft.value;
-    if (wanted === widthSession) return;
-    if (!wanted) {
+    if (!opened) {
+      if (!widthSession) return;
       widthSession = false;
       await windowApi.controllerEditorWidth(widthOwner, false);
       return;
     }
+    if (!alive || draft.value !== opened || widthSession) return;
     // Retire even a timed-out request: the original message may already have reached Native.
     widthSession = true;
     const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2);
     widthSession = receipt.ok;
   }).catch(() => undefined);
 }
-async function refresh(){
+async function refresh(canRetry=true){
   if(!scopeCurrent()||operation)return;
   const task=operation=new AbortController();
+  const read=profileRead={confirmed:false,canRetry};
+  let retry=false;
   busy.value=true;
   try {
     const reply=await desktopMouseProfile(task.signal);
@@ -96,8 +100,22 @@ async function refresh(){
     state.value=reply;
     error.value='';
   }
-  catch(e){if(operationCurrent(task))error.value=(e as Error).message;}
-  finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
+  catch(e){
+    if(operationCurrent(task)){
+      retry=read.confirmed;
+      if(!retry)error.value=(e as Error).message;
+    }
+  }
+  finally{
+    if(profileRead===read)profileRead=undefined;
+    if(operation===task){
+      operation=undefined;
+      if(scopeCurrent()){
+        if(retry)void refresh(false);
+        else busy.value=false;
+      }
+    }
+  }
 }
 async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfileState){
   if(props.disabled||busy.value||!scopeCurrent())return false;
@@ -121,8 +139,9 @@ async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfileStat
   finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
 }
 async function preset(value:string|number,accepted:()=>void){
+  const key=scope;
   const expected=state.value,p=profileAt(expected,Number(value));
-  if(!p||!expected||sameProfile(p,expected.profile)||!await save(clone(p),expected)||props.disabled||!scopeCurrent())return;
+  if(!p||!expected||sameProfile(p,expected.profile)||!await save(clone(p),expected)||props.disabled||key!==scope||!scopeCurrent())return;
   const root=profileRoot.value;
   if(!root?.isConnected)return;
   const modal=topGamepadModal(document);
@@ -148,7 +167,7 @@ function selectTemplate(value:string|number){
   const p=profileAt(draftBase,Number(value));
   if(!draft.value||!p||props.disabled||busy.value||!scopeCurrent())return;
   retireSlider();
-  layer.value=0;error.value='';destination.value=p.preset;draft.value=clone(p);
+  layer.value=0;error.value='';destination.value=p.preset;Object.assign(draft.value,clone(p));
 }
 function close(origin:KeyFeedbackScope|null=null){
   feedback.close(origin!==null,origin);
@@ -185,15 +204,11 @@ async function applyDraft(event:MouseEvent){
   if(sameProfile(profile,expected.profile)&&
      (profile.preset<2||sameProfile(profile,profileAt(expected,profile.preset)))){close();return;}
   const origin=captureKeyFeedbackPopupActivation(event);
-  if(!await save(profile,expected)||draft.value!==opened)return;
+  if(!await save(profile,expected)||draft.value!==opened||!scopeCurrent())return;
   const panel=dialog.value;
   if(origin&&!props.disabled&&panel?.contains(target)&&ownsAction(target))
     sendKeyFeedback('DefaultOk',panel,origin);
   close();
-}
-function sliderPower(state=getSharedPowerLifecycle()){
-  if(!isNativeRuntime)return 'browser';
-  return isUiPowerReady(state)?sharedPowerOperationKey(state):undefined;
 }
 function ownsSlider(input:HTMLInputElement){
   return !props.disabled&&!busy.value&&isUiVisible()&&input.isConnected&&isControlAvailable(input)&&
@@ -202,7 +217,6 @@ function ownsSlider(input:HTMLInputElement){
 function cancelSlider(){
   sliderDraft.value=undefined;
   stopSliderVisibility?.();stopSliderVisibility=undefined;
-  stopSliderPower?.();stopSliderPower=undefined;
 }
 function invalidateSlider(panel:HTMLElement,input:HTMLInputElement){
   window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated',{detail:{panel,input}}));
@@ -218,19 +232,13 @@ function beginSlider(field:SliderField,event:Event){
   if(!(input instanceof HTMLInputElement)||!(panel instanceof HTMLElement))return;
   if(sliderDraft.value?.input===input)return;
   retireSlider();
-  const power=sliderPower(),profile=draft.value;
+  const power=powerKey(),profile=draft.value;
   if(!power||!profile||!ownsSlider(input)){invalidateSlider(panel,input);return;}
   const edit={field,input,panel,profile,power,value:profile[field]};
   sliderDraft.value=edit;
   const stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible)retireSlider();});
   if(sliderDraft.value!==edit){stopVisibility();return;}
   stopSliderVisibility=stopVisibility;
-  if(!isNativeRuntime)return;
-  const stopPower=onSharedPowerLifecycle(state=>{
-    if(sliderDraft.value&&sliderDraft.value.power!==sliderPower(state))retireSlider();
-  },{observeNotificationSequence:true,observeSuspendSerial:true});
-  if(sliderDraft.value===edit)stopSliderPower=stopPower;
-  else stopPower();
 }
 function sliderValue(field:SliderField){
   const edit=sliderDraft.value;
@@ -254,7 +262,7 @@ function commitSlider(field:SliderField,value:number){
   const edit=sliderDraft.value;
   if(edit?.field!==field)return;
   cancelSlider();
-  if(value===edit.value&&edit.profile===draft.value&&edit.power===sliderPower()&&ownsSlider(edit.input))edit.profile[field]=value;
+  if(value===edit.value&&edit.profile===draft.value&&edit.power===powerKey()&&ownsSlider(edit.input))edit.profile[field]=value;
 }
 watch(()=>props.disabled,value=>{if(value&&draft.value)close();});
 watch(()=>!!draft.value,open=>{
@@ -263,7 +271,7 @@ watch(()=>!!draft.value,open=>{
   reconcileWidth();
 },{flush:'sync'});
 function retireScope(){
-  operation?.abort();operation=undefined;
+  operation?.abort();operation=undefined;profileRead=undefined;
   state.value=undefined;busy.value=false;error.value='';
   retireSlider();
   if(draft.value){feedback.close(false);draft.value=undefined;draftBase=undefined;}
@@ -273,13 +281,19 @@ function updatePower(state:SharedPowerLifecycleSnapshot|null){
   if(next===scope)return;
   scope=next;
   retireScope();
-  if(active&&scope)void refresh();
+  if(active&&scope)++powerReadRequest.value;
 }
+// The parent may unmount this editor on the same power publication.
+watch(powerReadRequest,()=>void refresh(),{flush:'post'});
 function activate(){if(!active){active=true;scope=powerKey();void refresh();}}
 onMounted(()=>{
   if(isNativeRuntime)stopPower=onSharedPowerLifecycle(updatePower,{
     observeNotificationSequence:true,observeSuspendSerial:true,
-    onReadyRecheck:state=>{if(active&&!current.value&&powerKey(state)===scope)void refresh();},
+    onReadyRecheck:state=>{
+      if(!scopeCurrent()||current.value||powerKey(state)!==scope)return;
+      if(!profileRead)++powerReadRequest.value;
+      else if(profileRead.canRetry)profileRead.confirmed=true;
+    },
   });
   activate();
   window.addEventListener('ipc:gamepad-back',back);

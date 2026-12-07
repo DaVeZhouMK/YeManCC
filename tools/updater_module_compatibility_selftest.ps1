@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$EvidenceDir,[Parameter(Mandatory=$true)][string]$ProcessFixture,[int]$Cycles=12,[string]$ModuleConsumer="",[string]$SetupExecutable="")
+param([Parameter(Mandatory=$true)][string]$EvidenceDir,[Parameter(Mandatory=$true)][string]$ProcessFixture,[int]$Cycles=12,[string]$ModuleConsumer="",[string]$SetupExecutable="",[switch]$SkipSetupProbe)
 $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $evidence=[IO.Path]::GetFullPath($EvidenceDir)
@@ -102,16 +102,18 @@ Case 'cross-process C# module owner blocks PowerShell install and recovers after
     $refused=$false;$timer.Restart()
     try { $unexpected=Enter-YmccModuleMaintenance;Exit-YmccModuleMaintenance $unexpected } catch { $refused=$true }
     Need $refused 'PowerShell crossed the C# mutation lease';Need ($timer.ElapsedMilliseconds -lt 1000) 'busy gate blocked instead of deferring'
-    # The real prepare executable must exit BEFORE inventories/SDK constructors
-    # when another chain owns modules. All output paths point into this fixture.
-    $setup=if($SetupExecutable){$SetupExecutable}else{Join-Path $evidence '..\Build\GamepadPrerequisites\HIDMaestroSetup.exe'}
-    $root=Join-Path $evidence 'busy-install';[IO.Directory]::CreateDirectory($root)|Out-Null
-    $report=Join-Path $root 'report.json'
-    & $setup --prepare --install-root $root --report $report | Out-Null
-    Need ($LASTEXITCODE -eq 19) 'actual setup did not return maintenance-deferred'
-    $record=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    Need ($record.status -eq 'DRIVER_MAINTENANCE_DEFERRED') 'setup deferred status missing'
-    Need ($null -eq $record.usbipUpgrade) 'setup entered device inventory while another owner was active'
+    if (!$SkipSetupProbe) {
+      # The real prepare executable must exit BEFORE inventories/SDK constructors
+      # when another chain owns modules. All output paths point into this fixture.
+      $setup=if($SetupExecutable){$SetupExecutable}else{Join-Path $evidence '..\Build\GamepadPrerequisites\HIDMaestroSetup.exe'}
+      $root=Join-Path $evidence 'busy-install';[IO.Directory]::CreateDirectory($root)|Out-Null
+      $report=Join-Path $root 'report.json'
+      & $setup --prepare --install-root $root --report $report | Out-Null
+      Need ($LASTEXITCODE -eq 19) 'actual setup did not return maintenance-deferred'
+      $record=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+      Need ($record.status -eq 'DRIVER_MAINTENANCE_DEFERRED') 'setup deferred status missing'
+      Need ($null -eq $record.usbipUpgrade) 'setup entered device inventory while another owner was active'
+    }
   } finally {
     [IO.File]::WriteAllText($release,'release')
     if(!$holder.WaitForExit(3000)){if(!$holder.HasExited){$holder.Kill()};throw 'LEASE_HOLDER_DID_NOT_EXIT'}
@@ -120,6 +122,6 @@ Case 'cross-process C# module owner blocks PowerShell install and recovers after
   $after=Enter-YmccModuleMaintenance;Exit-YmccModuleMaintenance $after
 }
 $failures=@($results | Where-Object status -eq FAIL)
-[pscustomobject]@{status=$(if($failures.Count){'FAIL'}else{'PASS'});cycles=$Cycles;cases=$results;hardwareIo=$false;realInstalledYMCCStarted=$false;processConsumer='production Stop-YmccUpdaterParent with inert Win32 message-loop/hung processes'} | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $evidence 'result.json') -Encoding UTF8
+[pscustomobject]@{status=$(if($failures.Count){'FAIL'}else{'PASS'});cycles=$Cycles;cases=$results;setupProbe=$(if($SkipSetupProbe){'NOT_RUN'}else{'BUSY_BOUNDARY_EXECUTED'});hardwareIo=$false;realInstalledYMCCStarted=$false;processConsumer='production Stop-YmccUpdaterParent with inert Win32 message-loop/hung processes'} | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $evidence 'result.json') -Encoding UTF8
 $results | Format-Table -AutoSize
 if ($failures.Count) { throw ('MODULE_COMPATIBILITY_FAILED '+$failures.Count) }

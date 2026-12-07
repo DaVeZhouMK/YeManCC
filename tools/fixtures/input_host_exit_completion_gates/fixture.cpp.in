@@ -36,11 +36,11 @@ static MemoryRuntime* existingProcessRuntime(){return runtimeExists?&memoryRunti
 @HOST_PREDICATE@
 @CAPTURE_PREDICATE@
 
-// Deliberately NOT the production serial getter or a serial std::thread. The
-// UI consumer must require this independent memory fact. Real serial wait/join
-// and returned-worker proof belong exclusively to the separate full-TU test.
+// The historical and existing directed suites use an independent memory fact.
 static bool memorySerialOwnershipReleased=true;
+#if !defined(YMCC_FIXTURE_REAL_SERIAL)
 static bool gamepadSerialExitOwnershipReleased() noexcept{return memorySerialOwnershipReleased;}
+#endif
 
 static unsigned checks=0,failures=0;
 static unsigned readyCaseInvocations=0,messageLoopInvocations=0;
@@ -80,6 +80,8 @@ static LRESULT executeReadyCase(HWND,UINT,WPARAM,LPARAM);
 static HANDLE token(std::uintptr_t value){return reinterpret_cast<HANDLE>(value);}
 static bool steamOriginalRecoveryStopped(){return recoveryStopped;}
 static void appendNativeLifecycleLog(const char* event,json value){value["event"]=event;memoryLog.push_back(std::move(value));}
+// Insert the real implementation before the UI-only Windows API remaps.
+@SERIAL_WORKER@
 static void touch(const char* name){
  if(teardownCalls==0)firstTeardownObservation={{"completed",g_exitCleanupCompleted},{"cleanupOwnerNull",g_exitCleanupThread==nullptr},{"actualCleanupCloseSuccesses",cleanupCloseSuccesses}};
  ++teardownCalls;trace.push_back(name);
@@ -163,6 +165,10 @@ static BOOL portClose(HANDLE h){
   {"hostLocalOwnersReturned",inputHostExitLocalOwnershipReleased()},{"recoveryStopped",recoveryStopped},
   {"serialOwnershipMemoryFact",memorySerialOwnershipReleased},
   {"actualKernelWaitBeforeClose",::WaitForSingleObject(h,0)}});
+#if defined(YMCC_FIXTURE_REAL_SERIAL)
+ closeObservations.back().erase("serialOwnershipMemoryFact");
+ closeObservations.back()["actualSerialOwnershipReleased"]=gamepadSerialExitOwnershipReleased();
+#endif
  if(closeFailRemaining){--closeFailRemaining;lastMemoryError=ERROR_ACCESS_DENIED;trace.push_back("injected-cleanup-close-failed");return FALSE;}
  const BOOL closed=::CloseHandle(h);
  if(closed){privateHandles.erase(h);++cleanupCloseSuccesses;trace.push_back("actual-cleanup-handle-closed");}
@@ -216,7 +222,9 @@ static void sgStopKernelPowerSubscription(){touch("memory-stop-kernel-power-subs
 static void focusLosslessReturnCancel(){touch("memory-focus-return-cancel");}
 static void cancelTaskbarLayoutRecheck(){touch("memory-taskbar-layout-cancel");}
 static void stopPowerResumeWatchdog(){touch("memory-stop-resume-watchdog");}
+#if !defined(YMCC_FIXTURE_REAL_SERIAL)
 static void gamepadSerialStop(DWORD){touch("memory-gamepad-serial-stop");}
+#endif
 static void closeWebViewsForExit(){touch("memory-close-webviews");}
 static void stopRecoveryService(){touch("memory-stop-recovery-service");}
 static bool tryStartExitCleanupWorker(HWND){trace.push_back("memory-reuse-existing-cleanup-owner");return g_exitCleanupThread!=nullptr;}
@@ -448,6 +456,139 @@ static json fastCompletedTopCase(const std::string& fault){
   {"afterExplicitFactsAndActualConsumerRetry",final},{"processExitUsedAsCleanup",false},
   {"realPrivateResourcesZeroBeforeReturn",privateHandles.empty()&&privateThreadsRunning.load()==0}};
 }
+#if defined(YMCC_FIXTURE_REAL_SERIAL)
+static bool serialWorkerClaimed=false,serialWaitAndJoinProven=false;
+static constexpr auto serialFixtureReleaseLimit=std::chrono::seconds(15);
+static json realSerialReadyCase(){
+ fresh();
+ const auto before=failures;
+ const std::string name="ready:real-serial-join",prefix=name+":";
+ preparePrivateThread(true);
+ auto entered=std::make_shared<std::promise<void>>();
+ auto claimed=entered->get_future();
+ std::promise<void> release;
+ const auto gate=release.get_future().share();
+ g_exitRequested=false;
+ auto expired=std::make_shared<std::atomic<bool>>(false);
+ if(!gamepadSerialSubmit([entered,gate,expired]{entered->set_value();
+    *expired=gate.wait_for(serialFixtureReleaseLimit)!=std::future_status::ready;})||
+    claimed.wait_for(std::chrono::seconds(5))!=std::future_status::ready)
+  throw std::runtime_error("serial worker did not claim the fixture job");
+ serialWorkerClaimed=true;
+ g_exitRequested=true;
+ const auto worker=reinterpret_cast<HANDLE>(g_gamepadSerialThread.native_handle());
+ const bool retainedOnTimeout=!gamepadSerialStop(0)&&g_gamepadSerialThread.joinable()&&
+   ::WaitForSingleObject(worker,0)==WAIT_TIMEOUT&&!gamepadSerialExitOwnershipReleased();
+ check(retainedOnTimeout,prefix+"zero-budget-stop-retains-live-worker");
+ const auto stillPending=[&]{
+  DWORD flags=0;
+  return g_exitCleanupThread==cleanupIdentity&&privateHandles.count(cleanupIdentity)&&
+    ::GetHandleInformation(cleanupIdentity,&flags)&&!g_exitCleanupCompleted&&!g_exitReadyPosted&&
+    cleanupCloseAttempts==0&&teardownCalls==0&&windowDestroyed==0&&memoryWindowExists;
+ };
+ invoke("ready");
+ const bool readyBlockedWhileLive=stillPending();
+ check(readyBlockedWhileLive,prefix+"ready-retains-cleanup-owner-while-worker-live");
+ check(memoryLog.size()==1&&memoryLog[0]["event"]=="exit-cleanup-waiting"&&
+       memoryLog[0]["serialWorkerReturned"]==false,prefix+"waiting-log-reports-retained-serial-owner");
+ release.set_value();
+ const bool signalled=::WaitForSingleObject(worker,5000)==WAIT_OBJECT_0;
+ const bool retainedBeforeJoin=signalled&&g_gamepadSerialThread.joinable()&&!gamepadSerialExitOwnershipReleased();
+ check(retainedBeforeJoin&&!expired->load(),prefix+"signal-alone-does-not-release-serial-ownership");
+ invoke("ready");
+ const bool readyBlockedBeforeJoin=stillPending();
+ check(readyBlockedBeforeJoin,prefix+"ready-still-blocked-after-signal-before-join");
+ const bool joined=gamepadSerialStop(5000)&&!g_gamepadSerialThread.joinable()&&gamepadSerialExitOwnershipReleased();
+ check(joined,prefix+"actual-stop-joins-and-releases-serial-ownership");
+ invoke("ready");
+ const bool readyCompletedAfterJoin=g_exitCleanupThread==nullptr&&g_exitCleanupCompleted&&
+   cleanupCloseAttempts==1&&cleanupCloseSuccesses==1&&closeObservations.size()==1&&
+   closeObservations[0]["actualSerialOwnershipReleased"]==true&&
+   closeObservations[0]["actualKernelWaitBeforeClose"]==WAIT_OBJECT_0&&
+   closeObservations[0]["completedBeforeAttempt"]==false&&windowDestroyed==1&&
+   firstTeardownObservation["completed"]==true&&firstTeardownObservation["cleanupOwnerNull"]==true&&
+   firstTeardownObservation["actualCleanupCloseSuccesses"]==1;
+ check(readyCompletedAfterJoin,prefix+"checked-close-before-completion-and-teardown-after-join");
+ check(portErrors==0&&privateHandles.empty()&&privateThreadsRunning.load()==0,prefix+"private-cleanup-returned");
+ serialWaitAndJoinProven=failures==before;
+ return {{"name",name},{"pass",serialWaitAndJoinProven},{"retainedOnTimeout",retainedOnTimeout},
+  {"readyBlockedWhileLive",readyBlockedWhileLive},{"workerSignalledBeforeJoin",signalled},
+  {"retainedBeforeJoin",retainedBeforeJoin},{"readyBlockedBeforeJoin",readyBlockedBeforeJoin},
+  {"joinedAndOwnershipReleased",joined},{"readyCompletedAfterJoin",readyCompletedAfterJoin},
+  {"closeObservations",closeObservations},{"firstTeardownObservation",firstTeardownObservation}};
+}
+static json realSerialLoopCase(const std::string& route){
+ fresh();
+ const auto before=failures;
+ const bool top=route=="fast-completed-top",afterWait=route=="fast-completed-after-wait";
+ const std::string name=route+":real-serial-join",prefix=name+":";
+ if(g_gamepadSerialThread.joinable()||g_gamepadSerialStarted||!g_gamepadSerialQ.empty())
+  throw std::runtime_error("previous serial owner was not retired");
+ g_gamepadSerialStopping=false;
+ if(!top)preparePrivateThread(true);
+ auto entered=std::make_shared<std::promise<void>>();
+ auto claimed=entered->get_future();
+ std::promise<void> release;
+ const auto gate=release.get_future().share();
+ g_exitRequested=false;
+ auto expired=std::make_shared<std::atomic<bool>>(false);
+ if(!gamepadSerialSubmit([entered,gate,expired]{entered->set_value();
+    *expired=gate.wait_for(serialFixtureReleaseLimit)!=std::future_status::ready;})||
+    claimed.wait_for(std::chrono::seconds(5))!=std::future_status::ready)
+  throw std::runtime_error("serial worker did not claim the fixture job");
+ serialWorkerClaimed=true;
+ g_exitRequested=true;
+ const auto worker=reinterpret_cast<HANDLE>(g_gamepadSerialThread.native_handle());
+ const bool retainedOnTimeout=!gamepadSerialStop(0)&&g_gamepadSerialThread.joinable()&&
+  ::WaitForSingleObject(worker,0)==WAIT_TIMEOUT&&!gamepadSerialExitOwnershipReleased();
+ check(retainedOnTimeout,prefix+"zero-budget-stop-retains-live-worker");
+ const auto observe=[&](bool joined){
+  // Force after-wait to start below the top fast break on every invocation.
+  g_exitCleanupCompleted=top;
+  completedOnNextKernelWait=afterWait;
+  outerWaits=messageOnlyWaits=loopPortCalls=0;
+  lastObservedWait=WAIT_FAILED;
+  const bool returned=invoke(route);
+  const bool waitedOnCleanup=outerWaits==1&&lastObservedWait==WAIT_OBJECT_0;
+  const bool injectedCompletion=afterWait&&!completedOnNextKernelWait;
+  const bool pathObserved=(top ? outerWaits==0 : waitedOnCleanup)&&
+   messageOnlyWaits==(joined?0u:1u)&&injectedCompletion==afterWait;
+  DWORD flags=0;
+  const bool ownerCorrect=joined||top ? g_exitCleanupThread==nullptr&&privateHandles.empty() :
+   g_exitCleanupThread==cleanupIdentity&&privateHandles.count(cleanupIdentity)&&
+   ::GetHandleInformation(cleanupIdentity,&flags);
+  const unsigned expectedCloses=joined&&!top?1u:0u;
+  const bool closeCorrect=cleanupCloseAttempts==expectedCloses&&cleanupCloseSuccesses==expectedCloses&&
+   closeObservations.size()==expectedCloses&&(!expectedCloses||
+    (closeObservations[0]["actualSerialOwnershipReleased"]==true&&
+     closeObservations[0]["actualKernelWaitBeforeClose"]==WAIT_OBJECT_0&&
+     closeObservations[0]["completedBeforeAttempt"]==afterWait));
+  const bool pass=returned==joined&&pathObserved&&ownerCorrect&&closeCorrect&&
+   g_exitCleanupCompleted==(joined||top||afterWait)&&teardownCalls==0&&windowDestroyed==0&&memoryWindowExists;
+  return json{{"pass",pass},{"loopReturned",returned},{"cleanupWaitObserved",waitedOnCleanup},
+   {"completionInjectedDuringWait",injectedCompletion},{"messageOnlyWaits",messageOnlyWaits},
+   {"cleanupCloseAttempts",cleanupCloseAttempts},{"cleanupCloseSuccesses",cleanupCloseSuccesses},
+   {"cleanupOwnerCorrect",ownerCorrect},{"completed",g_exitCleanupCompleted}};
+ };
+ const auto live=observe(false);
+ check(live["pass"]==true,prefix+"loop-retains-ownership-while-worker-live");
+ release.set_value();
+ const bool signalled=::WaitForSingleObject(worker,5000)==WAIT_OBJECT_0;
+ const bool retainedBeforeJoin=signalled&&g_gamepadSerialThread.joinable()&&!gamepadSerialExitOwnershipReleased();
+ check(retainedBeforeJoin&&!expired->load(),prefix+"signal-alone-does-not-release-serial-ownership");
+ const auto preJoin=observe(false);
+ check(preJoin["pass"]==true,prefix+"loop-still-blocked-after-signal-before-join");
+ const bool joined=gamepadSerialStop(5000)&&!g_gamepadSerialThread.joinable()&&gamepadSerialExitOwnershipReleased();
+ check(joined,prefix+"actual-stop-joins-and-releases-serial-ownership");
+ const auto postJoin=observe(true);
+ check(postJoin["pass"]==true,prefix+"loop-returns-only-after-join");
+ check(portErrors==0&&privateHandles.empty()&&privateThreadsRunning.load()==0,prefix+"private-cleanup-returned");
+ return {{"name",name},{"pass",failures==before},{"retainedOnTimeout",retainedOnTimeout},
+  {"workerSignalledBeforeJoin",signalled},{"retainedBeforeJoin",retainedBeforeJoin},
+  {"joinedAndOwnershipReleased",joined},{"whileWorkerLive",live},{"afterSignalBeforeJoin",preJoin},
+  {"afterJoin",postJoin},{"closeObservations",closeObservations}};
+}
+#endif
 static void emergencyFixtureRelease(){
  if(privateHandles.empty())return;
  ++fixtureForcedRealCleanupCount;
@@ -465,6 +606,14 @@ int main(int argc,char** argv){
  try{
   const std::string selection=argc==2?argv[1]:"all";
   if(argc>2)throw std::runtime_error("unexpected completion-gates arguments");
+#if defined(YMCC_FIXTURE_REAL_SERIAL)
+  if(selection=="ready:real-serial-join")cases.push_back(realSerialReadyCase());
+  else if(selection=="real-serial-loop"){
+   for(const char* route:{"no-window-loop","fast-completed-top","fast-completed-after-wait"})
+    cases.push_back(realSerialLoopCase(route));
+   serialWaitAndJoinProven=failures==0;
+  }else throw std::runtime_error("real serial build requires a directed selection");
+#endif
   if(selection=="all"||selection=="legacy"||selection=="serial"){
    for(const char* route:{"ready","no-window-loop"})
     for(const char* fault:{"host-local-not-returned","capture-not-returned","recovery-not-returned","wait-failed",
@@ -484,7 +633,14 @@ int main(int argc,char** argv){
    }
   if(cases.empty())throw std::runtime_error("unknown or empty exact completion-gates selection");
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';check(false,"fixture-exception");emergencyFixtureRelease();}
- const bool zero=privateHandles.empty()&&privateThreadsRunning.load()==0&&privateThreadsStarted==privateThreadsObserved;
+ bool zero=privateHandles.empty()&&privateThreadsRunning.load()==0&&privateThreadsStarted==privateThreadsObserved;
+#if defined(YMCC_FIXTURE_REAL_SERIAL)
+ if(g_gamepadSerialThread.joinable()){
+  ++fixtureForcedRealCleanupCount;
+  (void)gamepadSerialStop(5000); // A thrown case destroys the release promise before this fallback.
+ }
+ zero=zero&&!g_gamepadSerialThread.joinable();
+#endif
  check(zero,"all-private-kernel-resources-returned-before-output");
  check(fixtureForcedRealCleanupCount==0,"private-cleanup-return-witness-precedes-any-emergency-fixture-teardown");
  std::cout<<json({{"pass",failures==0},{"checks",checks},{"failures",failures},{"failedChecks",failedChecks},{"cases",cases},
@@ -494,7 +650,11 @@ int main(int argc,char** argv){
   {"completeReadyCaseExecuted",readyCaseInvocations>0},{"completeWWinMainMessageLoopExecuted",messageLoopInvocations>0},
   {"readyCaseInvocations",readyCaseInvocations},{"messageLoopInvocations",messageLoopInvocations},{"actualHostLocalPredicateExecuted",true},
   {"processExitUsedAsCleanup",false},{"realProductHostOrCaptureExecuted",false},{"realWindowsOrModuleCleanupExecuted",false},
+#if defined(YMCC_FIXTURE_REAL_SERIAL)
+  {"serialOwnershipIsExplicitMemoryPort",false},{"realSerialWorkerExecuted",serialWorkerClaimed},{"realSerialWaitOrJoinProven",serialWaitAndJoinProven},
+#else
   {"serialOwnershipIsExplicitMemoryPort",true},{"realSerialWorkerExecuted",false},{"realSerialWaitOrJoinProven",false},
+#endif
   {"wholeMainAcceptance",false},{"wholeLifecycleAcceptance",false}}).dump()<<'\n';
  return failures?1:0;
 }

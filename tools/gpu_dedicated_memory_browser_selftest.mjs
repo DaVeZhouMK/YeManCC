@@ -47,15 +47,19 @@ import {createApp,h,ref,KeepAlive} from 'vue';
 import Component from './src/components/GpuDedicatedMemorySettings.vue';
 import SettingsParent from 'gpu-settings-parent';
 import * as model from './src/bridge/gpuDedicatedMemory';
+import {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';
 window.__model=model;
 window.__fixture={calls:[],state:null,offset:0,defer:false,fail:false,pending:[],pendingSaves:[],timers:new Map()};
+onSharedPowerLifecycle(()=>{});
 const time=Date.now.bind(Date);Date.now=()=>time()+window.__fixture.offset;
 let timerId=0;window.setInterval=(fn)=>{const id=++timerId;window.__fixture.timers.set(id,fn);return id};
 window.clearInterval=id=>window.__fixture.timers.delete(id);
 window.__tick=()=>{for(const fn of [...window.__fixture.timers.values()])fn()};
 const app=createApp({setup(){const shown=ref(true),settings=ref(false),settingsGeneration=ref(0);window.__show=v=>shown.value=v;window.__settings=()=>{settings.value=true;++settingsGeneration.value};return()=>settings.value?h(SettingsParent,{key:settingsGeneration.value}):h(KeepAlive,null,{default:()=>shown.value?h(Component):null})}});app.mount('#app');window.__unmount=()=>app.unmount();
 `;
-const ipcMock = `export async function invoke(cmd,args){const f=window.__fixture;f.calls.push({cmd,args});
+const ipcMock = `export const on=()=>()=>{};export const emitNativeEvent=(cmd,args)=>{window.__fixture.feedback??=[];window.__fixture.feedback.push({cmd,args});};export async function invoke(cmd,args){const f=window.__fixture;
+if(cmd==='power.lifecycle')return {known:true,phase:'ready',generation:3,suspendSerial:1,observedNotificationSequence:5,publicationRevision:7,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};
+f.calls.push({cmd,args});
 if(cmd==='gpu.dedicatedMemory.get'){if(f.fail)throw Error('fixture read failure');if(f.defer)return new Promise(resolve=>f.pending.push(resolve));return structuredClone(f.state)}
 if(cmd==='gpu.dedicatedMemory.set'){if(f.failSave)throw Error('fixture write failure');if(f.deferSave)return new Promise(resolve=>f.pendingSaves.push(resolve));const reply=f.nativeSave?structuredClone(f.nativeSave):{...f.state,selected:args.option,fence:f.state.fence+'-saved',verification:'pending_restart',pendingOption:args.option};f.state=f.nativeReadAfterSave?structuredClone(f.nativeReadAfterSave):reply;return structuredClone(reply)}
 throw Error('unexpected command '+cmd)}`;
@@ -104,7 +108,7 @@ try{
  await select('2 GiB');assert.equal(await page.getByRole('button',{name:'保存',exact:true}).isEnabled(),false);cases.push('returning to current configuration needs no write');
  await select('8 GiB');await save();await page.getByRole('status').filter({hasText:'请重启'}).waitFor();
  assert.equal(await page.getByTestId('dedicated-current').textContent(),'2 GiB');
- assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd.endsWith('.set')).map(c=>c.args)),[{fence:'fixture-fence',option:'mib:8192',confirmed:true}]);
+ assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd.endsWith('.set')).map(c=>c.args)),[{fence:'fixture-fence',option:'mib:8192',confirmed:true,powerScope:[3,1,5],powerPublicationRevision:7}]);
  assert.equal(await page.getByRole('button',{name:'保存',exact:true}).isEnabled(),false);cases.push('one explicit save uses the live fence and prompts restart while preserving actual capacity');
  await panel.screenshot({path:path.join(out,'known-model-pending.png')});
  await refresh({...state,selected:'mib:8192',dedicatedBytes:8192*1048576,verification:'verified',pendingOption:'mib:8192'});
@@ -161,7 +165,7 @@ try{
   await refresh(windowsResult.responses['rog-initial']);await resetCalls();
   await page.evaluate(v=>window.__fixture.nativeSave=v,windowsResult.responses['rog-pending']);await select('4 GiB');await save();
   await page.getByRole('status').filter({hasText:'请重启'}).waitFor();assert.equal(await page.getByTestId('dedicated-current').textContent(),'2 GiB');
-  assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.find(c=>c.cmd.endsWith('.set')).args),{fence:windowsResult.responses['rog-initial'].fence,option:'mib:4096',confirmed:true});
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.find(c=>c.cmd.endsWith('.set')).args),{fence:windowsResult.responses['rog-initial'].fence,option:'mib:4096',confirmed:true,powerScope:[3,1,5],powerPublicationRevision:7});
   cases.push('production ROG read fence and saved configuration drive the single-button save UI');
   await page.evaluate(()=>delete window.__fixture.nativeSave);
   await refresh(windowsResult.responses['rog-not-effective']);assert.equal(await page.getByRole('status').textContent(),'未生效');assert.equal(await page.getByTestId('dedicated-current').textContent(),'2 GiB');

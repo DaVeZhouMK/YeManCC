@@ -9,6 +9,7 @@ $relativeInputs=@(
     'tools/controller_visibility_probe.cpp',
     'native/controller_device_stack_evidence.h',
     'native/process_efficiency.h',
+    'native/process_handle_inheritance.h',
     'native/msi_controller_visibility_diagnostics.h',
     'native/msi_external_raw_receipts.h',
     'native/msi_external_raw_receipts_windows.h',

@@ -47,8 +47,8 @@ const wakeStart = appSource.indexOf('function onFanResumeReady(');
 const wakeEnd = appSource.indexOf('\nfunction onPowerResumed(', wakeStart);
 assert(wakeStart >= 0 && wakeEnd > wakeStart, 'APP_FAN_WAKE_ENTRY_UNIQUE');
 const wakeLines = appSource.slice(wakeStart, wakeEnd).trimEnd().split('\n');
-wakeLines[0] = 'function onFanResumeReady(resumeGeneration, fromPublicReady = false) {';
-const wakeSource = wakeLines.join('\n').replace(/false as const/g, 'false');
+wakeLines[0] = 'function onFanResumeReady(resumeGeneration, fromPublicReady = false, receipt) {';
+const wakeSource = wakeLines.join('\n').replace(/false as const/g, 'false').replace('(error: unknown) =>', '(error) =>');
 const fanPublicDelivery = appSource.match(/^    if \(admitted\).*\.retryAfterPublicReady\?\.\(state\);$/m)?.[0];
 assert(fanPublicDelivery, 'actual public Ready retry delivery missing');
 const requestTrackingSource = appSource.match(/^const fanWakeRequests = .*;\r?\n\s*function rememberFanWakeRequest\([^\n]*\n[\s\S]*?^\}/m)?.[0];
@@ -292,6 +292,7 @@ function buildOrchestrator(lifecycle: FanHostLifecycle, logs: string[]) {
     '  get controlCancellationRevision() { return env.lifecycle.controlCancellationRevision; },',
     '  get coordinatorSnapshot() { return env.lifecycle.coordinatorSnapshot; },',
     '  resumeAfterNativeReady: (g, committed) => env.lifecycle.resumeAfterNativeReady(g, committed),',
+    '  retryCrashRecoveryAfterPublicWake: (g) => env.lifecycle.retryCrashRecoveryAfterPublicWake(g),',
     '  publishedStartupWakeAdmission: (g, current, preferenceStillOn) => env.lifecycle.publishedStartupWakeAdmission(g, current, preferenceStillOn),',
     '  observePowerBoundary: (event, g) => env.lifecycle.observePowerBoundary(event, g),',
     '  start: (options) => { env.autoStartInputs.push(options ? {...options} : undefined); return env.lifecycle.start(options); },',
@@ -884,8 +885,59 @@ async function main(): Promise<void> {
       } finally { await lifecycle.close(); }
     }
   });
+  if (process.env.YMCC_FAN_AUTO_CASE === 'FAN-PUBLIC-ERROR') await test('FAN-PUBLIC-ERROR a pre-admission exception retains only current bounded handoffs', async () => {
+    for (const variant of ['scoped-commit', 'public-ready', 'off', 'next-wake', 'already-admitted'] as const) {
+      const adapter = new AutoOwnerHost();
+      const pending = { phase: 'suspended', generation: 2, hardwareWritesAllowed: false,
+        notificationPending: false, observedNotificationSequence: 9, publicationRevision: 19, suspendSerial: 5 } as const;
+      let reads = 0;
+      const errors: string[] = [];
+      const lifecycle = newLifecycle(adapter, new SimLauncher(), 250, 1, () => {
+        ++reads;
+        return Promise.resolve({ phase: 'ready', generation: lifecycle.coordinatorSnapshot.powerGeneration,
+          hardwareWritesAllowed: true, resumeReady: true, inputReady: true, hibernateAvailable: false });
+      });
+      const { api } = buildOrchestrator(lifecycle, errors);
+      const flush = async () => { for (let i = 0; i < 1000; ++i) await Promise.resolve(); await api.autoStartSettled(); };
+      lifecycle.setPowerGeneration(1); lifecycle.observePowerBoundary('resume-ready', 1);
+      await lifecycle.start(); await lifecycle.apply(SAVED_CURVE);
+      lifecycle.setPowerGeneration(3); lifecycle.observePowerBoundary('suspending', 3);
+      await adapter.suspend(); await lifecycle.suspend(); await adapter.resume({ generation: 3 });
+      api.observePublicReady(pending);
+      const before = reads, writes = adapter.enables;
+      if (variant === 'already-admitted') {
+        lifecycle.resume = async () => { throw new Error('fixture post-admission wake exception'); };
+      } else {
+        // Underlying IPC failures are already normalized to null. Inject the
+        // exceptional rejection at the admission boundary of the real lifecycle.
+        const readKey = 'readPowerSnapshotForSynchronization';
+        const originalRead = Reflect.get(lifecycle, readKey);
+        assert.equal(typeof originalRead, 'function');
+        Reflect.set(lifecycle, readKey, () => {
+          Reflect.set(lifecycle, readKey, originalRead);
+          ++reads;
+          return Promise.reject(new Error('fixture pre-admission wake exception'));
+        });
+      }
+      api.onFanResumeReady(3);
+      assert.equal(reads, before + 1, 'first read must fail inside the real lifecycle before delivery');
+      if (variant !== 'public-ready') api.requestFanCommittedResume(3);
+      let retiredReads = reads;
+      if (variant === 'public-ready') api.observePublicReady({ ...pending, phase: 'ready', hardwareWritesAllowed: true, publicationRevision: 20 });
+      if (variant === 'off') { const off = lifecycle.disable(); retiredReads = reads; await off; }
+      if (variant === 'next-wake') { lifecycle.setPowerGeneration(4); lifecycle.observePowerBoundary('suspending', 4); }
+      await flush();
+      const current = variant === 'scoped-commit' || variant === 'public-ready';
+      assert.equal(adapter.enables, writes + Number(current), `${variant}: exceptional wake must neither lose a current receipt nor replay a retired intent; ${JSON.stringify({ reads, before, errors, scope: lifecycle.coordinatorSnapshot })}`);
+      if (!current) assert.equal(reads, retiredReads, `${variant}: retired request must not read again`);
+      const failure = variant === 'already-admitted' ? 'post-admission' : 'pre-admission';
+      assert.equal(errors.filter(message => message.includes(`fixture ${failure} wake exception`)).length, 1);
+      if (variant === 'already-admitted') assert.equal(lifecycle.coordinatorSnapshot.wakeReadyGeneration, 3);
+      await lifecycle.close();
+    }
+  });
   if (process.env.YMCC_FAN_AUTO_CASE === 'FAN-PUBLIC-RETRY') await test('FAN-PUBLIC-RETRY one newer public admission continues the refused physical wake', async () => {
-    for (const variant of ['public-before-denial', 'redelivery-before-denial', 'public-after-denial', 'off-before-public', 'new-fan-sleep', 'new-public-sleep', 'second-denial', 'unconfirmed-newer-hint', 'coalesced-suspend-serial'] as const) {
+    for (const variant of ['public-before-denial', 'redelivery-before-denial', 'public-after-denial', 'off-before-public', 'new-fan-sleep', 'new-public-sleep', 'second-denial', 'serial-redelivery-commit', 'serial-redelivery-public-ready', 'serial-redelivery-off', 'unconfirmed-newer-hint', 'coalesced-suspend-serial'] as const) {
       const adapter = new AutoOwnerHost(), launcher = new SimLauncher();
       const pending = { phase: 'ready', generation: 2, hardwareWritesAllowed: false,
         notificationPending: true, observedNotificationSequence: 9, publicationRevision: 19, suspendSerial: 5 } as const;
@@ -922,6 +974,23 @@ async function main(): Promise<void> {
         assert.equal(reads, before + 1, 'duplicate private wake opened parallel Native reads');
       }
       assert.equal(adapter.enables, initialWrites, 'pending public context must not replay the curve');
+      if (variant === 'serial-redelivery-commit' || variant === 'serial-redelivery-public-ready' || variant === 'serial-redelivery-off') {
+        for (let duplicate = 0; duplicate < 8; ++duplicate) { api.onFanResumeReady(3); await flush(); }
+        assert.equal(reads, before + 2, 'settled raw redeliveries share one additional Fan read');
+        assert.equal(adapter.enables, initialWrites, 'denied raw redeliveries cannot replay the curve');
+        const cancelled = variant === 'serial-redelivery-off';
+        if (cancelled) await lifecycle.disable();
+        const beforePublic = reads;
+        native = { ...native, phase: 'ready', hardwareWritesAllowed: true, notificationPending: false, resumeReady: true };
+        if (variant !== 'serial-redelivery-commit') api.observePublicReady(ready);
+        if (variant !== 'serial-redelivery-public-ready') api.requestFanCommittedResume(3);
+        await flush();
+        assert.equal(adapter.enables, initialWrites + Number(!cancelled), `${variant}: public continuation respects the original control intent`);
+        if (cancelled) assert.equal(reads, beforePublic, 'OFF retires both forms of public handoff');
+        await lifecycle.close();
+        observations.push({ reason: 'fan-public-ready-continuation', variant, cancelled, continued: !cancelled });
+        continue;
+      }
       if (variant === 'unconfirmed-newer-hint') {
         api.onFanResumeReady(4); await flush();
         assert.equal(lifecycle.coordinatorSnapshot.powerGeneration, 3, 'unconfirmed hint must not move the Fan generation');
@@ -941,11 +1010,31 @@ async function main(): Promise<void> {
       const settledReads = reads;
       const published = variant === 'new-public-sleep' ? { ...newReady, generation: 4 } : newReady;
       api.observePublicReady(published); api.observePublicReady({ ...published, publicationRevision: 21 }); await flush();
-      if (shouldContinue) {
+      if (shouldContinue || variant === 'second-denial') {
         for (let duplicate = 0; duplicate < 8; ++duplicate) api.onFanResumeReady(3);
         await flush();
+        if (variant === 'second-denial') {
+          api.onFanResumeReady(3);
+          await flush();
+          assert.equal(adapter.enables, initialWrites, 'denied duplicate must not replay the curve');
+        }
       }
       assert.equal(reads, settledReads, 'duplicate or later Ready must not allocate a second continuation');
+      if (variant === 'second-denial') {
+        native = { ...native, phase: 'ready', hardwareWritesAllowed: true, notificationPending: false, resumeReady: true };
+        api.requestFanCommittedResume(3); await flush();
+        assert(reads > settledReads, 'first scoped public commit must still read the Native fact');
+        assert.equal(adapter.enables, initialWrites + 1, 'first scoped public commit can recover the denied hint');
+        const committedReads = reads;
+        api.requestFanCommittedResume(3); api.onFanResumeReady(3); await flush();
+        assert.equal(reads, committedReads, 'confirmed same-wake delivery must not reopen admission');
+        assert.equal(adapter.enables, initialWrites + 1, 'confirmed same-wake delivery must not replay again');
+        lifecycle.setPowerGeneration(4); lifecycle.observePowerBoundary('suspending', 4);
+        await adapter.suspend(); await lifecycle.suspend(); await adapter.resume({ generation: 4 });
+        native = { ...native, generation: 4 };
+        api.onFanResumeReady(4); await flush();
+        assert.equal(adapter.enables, initialWrites + 2, 'next wake must not inherit the denied generation budget');
+      }
       await lifecycle.close();
       observations.push({ reason: 'fan-public-ready-continuation', variant, cancelled, continued: adapter.enables > initialWrites });
     }

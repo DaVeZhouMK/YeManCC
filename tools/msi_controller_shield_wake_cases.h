@@ -5,7 +5,7 @@
      tasks[L"MSI_Center_M_Server"] = {}; tasks[L"MSI_Center_M_Updater"] = {};
      services[L"MSI Foundation Service"] = {};
      oemVendorStackShieldRequest(true); drain();
-     g_powerLifecycle = PowerLifecycle::Resuming;
+     g_powerLifecycle = PowerLifecycle::Ready;
  };
  auto active = [] { return oemVendorStackShieldRuntimeSnapshot()["wakeGuardActive"].get<bool>(); };
  auto countState = [](const char* name) {
@@ -167,6 +167,9 @@
  check(processCalls == suspendCalls && jobs.empty(), "queued wake pass cannot run during a new suspend");
  ++g_powerGeneration; g_powerLifecycle = PowerLifecycle::Resuming;
  sgHandheldResumeInputOnWake("fixture-next-wake");
+ check(active() && jobs.empty(), "wake window can start during resume but application waits for shared Ready");
+ g_powerLifecycle = PowerLifecycle::Ready;
+ oemVendorStackSchedule();
  check(active() && jobs.size() == 1 && g_oemVendorShieldWake.generation == currentPowerGeneration(),
        "next power generation starts a fresh twenty-second guard");
  drain();

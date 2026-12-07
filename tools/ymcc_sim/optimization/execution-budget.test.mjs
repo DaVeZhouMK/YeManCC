@@ -2,6 +2,7 @@ import nodeTest,{after} from 'node:test';
 import crypto from 'node:crypto';
 import {createRequire,syncBuiltinESMExports} from 'node:module';
 import childProcess from 'node:child_process';
+import {PassThrough,Readable} from 'node:stream';
 import {fileURLToPath} from 'node:url';
 const filterSpecified=process.env.YMCC_BUDGET_CASE_FILTER!==undefined;
 const CaseFilter=filterSpecified?JSON.parse(process.env.YMCC_BUDGET_CASE_FILTER):null,availableCases=new Set(),selectedCases=[];
@@ -14,7 +15,7 @@ const test=(name,fn,directedOnly=false)=>{
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {runWithWallBudget,validateWallBudget,readBudgetWorker,validateLegacyRequest} from './execution-budget.mjs';
+import {runWithWallBudget,validateWallBudget,readBudgetWorker,validateLegacyRequest,readLegacyRequest} from './execution-budget.mjs';
 import {runProcess} from '../global/runner.mjs';
 const repo=path.resolve(import.meta.dirname,'../../..'),core=path.resolve(process.env.YMCC_SIM_CORE_ROOT??'G:/YeManCC-Work/Testing/YMCC');
 const root=path.resolve(process.env.YMCC_BUDGET_TEST_ROOT??path.join(core,'Evidence/Build/execution-budget-tests'));
@@ -61,6 +62,25 @@ else{
  own=owned;worker=entry;
 }
 const run=(mode,budgetMs=10000)=>runWithWallBudget([mode,...(mode==='modeless-run-plan'?['--mode','run']:[])],{repoRoot:repo,coreRoot:core,workerEntry:worker,budgetMs,outDir:own});
+test('invalid owned command creates no run directory',async()=>{
+ const outDir=path.join(own,'invalid-owned-command');
+ for(const command of [null,{executable:42,args:[],sourceInputs:[worker]},
+  {executable:process.execPath,args:['bad\0argument'],sourceInputs:[worker]}]){
+  await assert.rejects(runWithWallBudget([],{repoRoot:repo,coreRoot:core,outDir,command}),/OWNED_COMMAND_INVALID/);
+  assert.equal(fs.existsSync(outDir),false);
+ }
+});
+test('legacy request input limits bytes and rejects a stalled writer',async()=>{
+ const payload=Buffer.from('\uFEFF{"label":"\u4e2d"}');
+ const split=payload.length-3;
+ assert.deepEqual(await readLegacyRequest(Readable.from([payload.subarray(0,split),payload.subarray(split)])),{label:'\u4e2d'});
+ const oversized=new PassThrough();oversized.write(Buffer.alloc(256*1024+1));
+ await assert.rejects(readLegacyRequest(oversized),/LEGACY_BUDGET_REQUEST_TOO_LARGE/);
+ assert.equal(oversized.destroyed,true);
+ const stalled=new PassThrough();stalled.write('{');
+ await assert.rejects(readLegacyRequest(stalled,{timeoutMs:25}),/LEGACY_BUDGET_REQUEST_TIMEOUT/);
+ assert.equal(stalled.destroyed,true);
+});
 test('normal owned work produces current result, one guard and a finite shared budget',async()=>{
  const {exitCode,result}=await run('normal');assert.equal(exitCode,0);assert.equal(result.status,'PASS_SELECTED_SCOPE');assert.equal(result.ownedJob.jobDisposed,true);assert.equal(result.actualPassedThisRun,1);
  assert.equal(result.resourceZeroVerified,true);assert.equal(result.ownedJob.activeProcessesFinal,0);assert.equal(result.ownedJob.zeroObservedBeforeDispose,true);assert.equal(result.ownedJob.cleanupError,null);assert.equal(result.ownedJob.rootExitCode,0);
@@ -122,10 +142,64 @@ test('the original PowerShell script guard remains usable without opting into a 
  assert.equal(result.exitCode,0);assert.match(result.stdout,/LEGACY_OWNED_GUARD_OK:中文-🎮/);assert.equal(result.timedOut,false);
 });
 
+test('explicit case deadline forwarding clamps without changing the parent environment',async()=>{
+ const name='YMCC_SIM_CASE_DEADLINE_EPOCH_MS', previous=process.env[name];
+ const entry=path.join(own,'case-deadline.mjs');
+ fs.writeFileSync(entry,`console.log(process.env.${name}??'absent');`,{flag:'wx'});
+ try{
+  for(const [forward,inherited] of [[false,undefined],[true,undefined],[true,String(Date.now()+60000)],[true,'1'],[true,'invalid']]){
+   if(inherited===undefined)delete process.env[name];else process.env[name]=inherited;
+   const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,command:{executable:process.execPath,args:[entry],sourceInputs:[entry],forwardCaseDeadline:forward}});
+   assert.equal(exitCode,0);
+   const context=JSON.parse(fs.readFileSync(path.join(result.runDir,'budget-context.json'),'utf8'));
+   const bound=context.deadlineEpochMs-context.cleanupReserveMs-Math.min(1000,context.cleanupReserveMs);
+   const stdout=fs.readFileSync(path.join(result.runDir,'budget.stdout.log'),'utf8');
+   const value=stdout.trim().split(/\r?\n/).at(-1);
+   assert.equal(value,forward?(inherited==='1'||inherited==='invalid'?inherited:String(bound)):'absent');
+   if(!forward)assert.equal(context.caseDeadlineForwarding,undefined);
+   else assert.deepEqual(context.caseDeadlineForwarding,{
+    status:inherited===undefined?'derived':inherited==='invalid'?'invalid-inherited':'clamped',guardBoundEpochMs:bound,
+    requestedEpochMs:inherited===undefined||inherited==='invalid'?null:Number(inherited),
+    effectiveEpochMs:inherited==='invalid'?null:Number(value)
+   });
+   assert.equal(process.env[name],inherited);
+  }
+ }finally{if(previous===undefined)delete process.env[name];else process.env[name]=previous;}
+});
+
 test('original domain command preserves its plan exit without inventing an actual PASS',async()=>{
  const entry=path.join(own,'original-plan.mjs');fs.writeFileSync(entry,"console.log('ORIGINAL_DOMAIN_PLAN_ONLY:原始计划：中文-🎮');process.exitCode=12;");
  const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,command:{executable:process.execPath,args:[entry],sourceInputs:[entry]}});
  assert.equal(exitCode,12);assert.equal(result.status,'ORIGINAL_DOMAIN_PLANNED');assert.equal(result.actualPassedThisRun,null);assert.equal(result.scope,'original-domain');assert.equal(result.ownedJob.jobDisposed,true);assert.match(fs.readFileSync(path.join(result.runDir,'budget.stdout.log'),'utf8'),/原始计划：中文-🎮/);
+});
+test('original domain admits matching expected inputs without granting acceptance',async()=>{
+ const entry=path.join(own,'original-matching-pin.mjs');
+ const bytes='process.exitCode=12;';fs.writeFileSync(entry,bytes);
+ const expected={path:entry,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};
+ const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,
+  command:{executable:process.execPath,args:[entry],sourceInputs:[entry],expectedSourcePins:[expected]}});
+ assert.equal(exitCode,12);assert.equal(result.status,'ORIGINAL_DOMAIN_PLANNED');
+ assert.equal(result.processStarted,true);assert.equal(result.actualPassedThisRun,null);
+ assert.equal(result.sourceIdentity.status,'MATCH');assert.deepEqual(result.sourceDrift,[]);
+ assert.deepEqual(result.sourcePins.find(row=>row.path===entry),expected);
+});
+test('original domain rejects a stale expected input before process launch',async()=>{
+ const entry=path.join(own,'original-stale-pin.mjs');fs.writeFileSync(entry,'throw Error("must not launch");');
+ const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,
+  command:{executable:process.execPath,args:[entry],sourceInputs:[entry],expectedSourcePins:[{path:entry,sha256:'0'.repeat(64)}]}});
+ assert.equal(exitCode,10);assert.equal(result.status,'INCOMPLETE_IDENTITY_DRIFT');
+ assert.equal(result.processStarted,false);assert.equal(result.actualPassedThisRun,null);
+ assert.equal(result.sourceDrift.length,1);assert.equal(result.sourceDrift[0].path,entry);
+});
+test('original domain refuses to launch when the scan omits a required pin',async()=>{
+ const entry=path.join(own,'original-missing-pin.mjs');fs.writeFileSync(entry,'throw Error("must not launch");');
+ const omitted=path.join(own,'omitted-binding.json');fs.writeFileSync(omitted,'{}');
+ const expected={path:omitted,sha256:'44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a'};
+ const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,
+  command:{executable:process.execPath,args:[entry],sourceInputs:[entry],expectedSourcePins:[expected]}});
+ assert.equal(exitCode,10);assert.equal(result.status,'INCOMPLETE_IDENTITY_DRIFT');
+ assert.equal(result.processStarted,false);assert.equal(result.actualPassedThisRun,null);
+ assert.deepEqual(result.sourceDrift,[{...expected,actual:null}]);
 });
 test('legacy requests cannot replace the original front door, forge a domain, or widen the budget',()=>{
  const request={schemaVersion:1,kind:'ymcc-legacy-domain-budget',domain:'sleep',arguments:['-Domain','sleep','-Mode','sleeptypes'],budgetMs:10000,executable:'C:/synthetic/pwsh.exe'};

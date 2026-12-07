@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <mutex>
+#include <string>
 namespace ymcc::fan_wake {
 // Fan-only physical cycles. Shared policy/generation is never written here.
 // One serialized Close owner retains the newest sleep while an older Close runs.
@@ -15,6 +16,7 @@ private:
     std::uint64_t sleep_=0, wake_=0, lastFact_=0, cutoff_=0, published_=0, unpairedWake_=0, finalWakeAt_=0, confirmedAt_=0;
     SharedWake finalWake_=SharedWake::None;
     std::uint64_t closeOwner_=0, closePending_=0, closed_=0, closeUnstarted_=0;
+    std::string closePendingReason_;
     std::uint64_t startupWake_=0, startupUntil_=0, unpairedStartupUntil_=0, startupSuspend_=0, startupIntent_=0;
     std::uint64_t startupBoundaryAt_=0, startupOffAt_=0;
     std::uint64_t startupSerial_=0, startupPbt_=0, unpairedStartupSerial_=0, unpairedStartupPbt_=0;
@@ -60,6 +62,10 @@ private:
 public:
     enum class CloseAdmission { Ignored, Queued, StartWorker };
     std::uint64_t generation(std::uint64_t shared) {std::lock_guard<std::mutex> l(mutex_);syncLocked(shared);return generation_;}
+    std::uint64_t diagnosticGeneration(std::uint64_t shared) const {
+        std::lock_guard<std::mutex> l(mutex_);
+        return shared == shared_ ? generation_ : 0;
+    }
     std::uint64_t confirmedSuspend(std::uint64_t shared,std::uint64_t at=0) {
         std::lock_guard<std::mutex> l(mutex_);
         if(!shared || shared<shared_)return 0;
@@ -147,30 +153,44 @@ public:
         if(at>cutoff_)cutoff_=at;wake_=published_=finalWakeAt_=0;finalWake_=SharedWake::None;sharedAwake_=false;
         clearStartupLocked();unpairedStartupUntil_=0;
     }
-    CloseAdmission admitClose(std::uint64_t g, bool resumeUnstarted=false) {
+    CloseAdmission admitClose(std::uint64_t g, bool resumeUnstarted=false, const char* reason=nullptr,
+                             std::uint64_t latestEntry=0) {
         std::lock_guard<std::mutex> l(mutex_);
         if(!g || g!=generation_ || closed_==g)return CloseAdmission::Ignored;
-        if(resumeUnstarted && (closeUnstarted_!=g || (!sharedAwake_ && !physicalLocked())))
+        if(resumeUnstarted && (closeUnstarted_!=g || supersededWakeLocked(latestEntry) ||
+                               (!sharedAwake_ && !physicalLocked())))
             return CloseAdmission::Ignored;
         if(closeOwner_){
-            if(g>closeOwner_ && g>closePending_){closePending_=g;return CloseAdmission::Queued;}
+            if(g>closeOwner_ && g>closePending_){
+                closePendingReason_=reason?reason:"";
+                closePending_=g;return CloseAdmission::Queued;
+            }
             return CloseAdmission::Ignored;
         }
         closeUnstarted_=0;closeOwner_=g;return CloseAdmission::StartWorker;
     }
     bool beginClose(std::uint64_t g) {return admitClose(g)==CloseAdmission::StartWorker;}
-    std::uint64_t completeClose(std::uint64_t g) {
+    std::uint64_t completeClose(std::uint64_t g, std::string* nextReason=nullptr, bool dispatched=true) {
         std::lock_guard<std::mutex> l(mutex_);if(!g || closeOwner_!=g)return 0;
-        if(g>closed_)closed_=g;
+        if(dispatched && g>closed_)closed_=g;
+        if(!dispatched && g==generation_)closeUnstarted_=g;
+        // A shared generation can advance without queuing a replacement Close.
+        // The old worker may settle, but an undispatched stale request cannot inherit it.
+        if(closePending_!=generation_)closePending_=0;
+        if(closePending_ && nextReason)nextReason->swap(closePendingReason_);
+        closePendingReason_.clear();
         closeOwner_=closePending_;closePending_=0;return closeOwner_;
     }
-    void abandonClose(std::uint64_t g) {
+    std::uint64_t abandonClose(std::uint64_t g, std::uint64_t latestEntry=0) {
         std::lock_guard<std::mutex> l(mutex_);
-        if(!g || closeOwner_!=g)return;
+        if(!g || closeOwner_!=g)return 0;
         // No worker was installed. If a newer Close queued behind this owner,
         // it also never reached the Host; retain only the current generation.
         if(generation_==g || generation_==closePending_)closeUnstarted_=generation_;
         closeOwner_=closePending_=0;
+        closePendingReason_.clear();
+        return closeUnstarted_==generation_ && boundary_ && !supersededWakeLocked(latestEntry) &&
+            (sharedAwake_ || (physicalLocked() && latestEntry<=wake_)) ? generation_ : 0;
     }
     bool needsClose(std::uint64_t g) const {std::lock_guard<std::mutex> l(mutex_);return g==generation_ && boundary_ && closed_!=g;}
     bool explicitResume(std::uint64_t g) {

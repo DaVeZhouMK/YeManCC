@@ -1,11 +1,34 @@
 import {selectedNativeTools,selectedOwnedTools,simulationCorePath,HOST_ENVIRONMENT_SOURCE_INPUTS} from './ymcc_sim/global/release-host-environment.mjs';
 import {resourceFixtureEnvironment} from './ymcc_sim/global/decky-persistent-lifecycle/baseline-environment.mjs';
 import {verifyResourceFixtureTools} from './ymcc_sim/global/decky-update-recovery/resource-fixture-tools.mjs';
+import {explicitOfficialLoaderData,officialLoaderRelativePath} from './ymcc_sim/global/decky-update-recovery/official-loader-data.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {Worker,isMainThread,parentPort,workerData} from 'node:worker_threads';
+
+const COMPILE_TASK='decky-resource-worker-compile';
+if(!isMainThread&&workerData?.kind===COMPILE_TASK){
+  const {program,args,dir,environment}=workerData;
+  const startedAt=new Date().toISOString(),started=performance.now();
+  const result=spawnSync(program,args,{cwd:dir,env:environment,windowsHide:true,timeout:60000,maxBuffer:4000000});
+  parentPort.postMessage({startedAt,elapsedMs:performance.now()-started,result:{...result,error:result.error?{message:result.error.message}:null}});
+  parentPort.close();
+}
+function compileInWorker(program,{args,dir,environment}){
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL(import.meta.url),{execArgv:[],workerData:{kind:COMPILE_TASK,program,args,dir,environment}});
+    let proof,failure;
+    worker.once('message',value=>{proof=value;});
+    worker.once('error',error=>{failure=error;});
+    worker.once('exit',code=>{
+      if(failure||code!==0||!proof)reject(failure??new Error('Resource compiler worker produced no result: '+code));
+      else resolve({...proof,result:{...proof.result,stdout:Buffer.from(proof.result.stdout??[]),stderr:Buffer.from(proof.result.stderr??[])}});
+    });
+  });
+}
 
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const key = file => path.resolve(file).replace(/^\\\\\?\\/, '').toLowerCase();
@@ -78,7 +101,7 @@ function resourceSession(root, out, config) {
     'tools/ymcc_sim/global/decky-update-recovery/resource-fixture-tools.json','tools/ymcc_sim/global/decky-update-recovery/resource-fixture-tools.mjs']) freeze(path.join(root,relative));
   save(path.join(out,'SOURCE-FREEZE.json'),{schemaVersion:1,root,frozen,files:pins});
   const lock=JSON.parse(fs.readFileSync(path.join(frozen,'decky-plugin/vendor/decky-loader.lock.json'),'utf8'));
-  const loader=path.join(root,'PowerControl/decky/PluginLoader_noconsole.exe'); canonical(loader);
+  const loader=explicitOfficialLoaderData(root)?.path??path.join(root,officialLoaderRelativePath); canonical(loader);
   assert.equal(hash(fs.readFileSync(loader)),lock.asset.sha256,'Official data file changed');
   const manifest=selectedNativeTools();
   const tools=manifest.native, declared=new Map(),reviewed=new Map();
@@ -100,13 +123,14 @@ function resourceSession(root, out, config) {
     const old=observedTools.get(key(file)); if(old)assert.equal(row.sha256,old.sha256,'Observed tool input changed: '+file);
     observedTools.set(key(file),row); return row;
   }
-  function command(kind,program,args,dir,evidenceDir,environment,budget){
-    const startedAt=new Date().toISOString(),started=performance.now();
-    const result=spawnSync(program,args,{cwd:dir,env:environment,windowsHide:true,timeout:budget,maxBuffer:kind==='build'?4000000:6000000});
+  function command(kind,program,args,dir,evidenceDir,environment,budget,proof){
+    const startedAt=proof?.startedAt??new Date().toISOString(),started=performance.now();
+    const result=proof?.result??spawnSync(program,args,{cwd:dir,env:environment,windowsHide:true,timeout:budget,maxBuffer:kind==='build'?4000000:6000000});
     const stdout=path.join(evidenceDir,kind+'.stdout.log'),stderr=path.join(evidenceDir,kind+'.stderr.log');
     fs.writeFileSync(stdout,result.stdout||'');fs.writeFileSync(stderr,result.stderr||'');
     fs.writeFileSync(path.join(evidenceDir,kind==='build'?'build.log':'run.log'),Buffer.concat([result.stdout||Buffer.alloc(0),result.stderr||Buffer.alloc(0)]));
     const receipt={kind,program:pin(program),args,cwd:dir,pid:result.pid,startedAt,elapsedMs:performance.now()-started,budgetMs:budget,status:result.status,signal:result.signal,error:result.error?.message??null,natural:!result.error&&!result.signal&&Number.isInteger(result.status),environment:resourceFixtureEnvironment(environment),stdout:pin(stdout),stderr:pin(stderr)};
+    if(proof)receipt.elapsedMs=proof.elapsedMs;
     save(path.join(evidenceDir,kind+'.PROCESS.json'),receipt);return {result,receipt};
   }
   function variant(index,mutation){
@@ -118,7 +142,7 @@ function resourceSession(root, out, config) {
     save(path.join(out,'mutation-'+mutation[0]+'.json'),{name:mutation[0],sourceRoot:target,path:mutation[1],from:mutation[2],to:mutation[3],expectedFailure:mutation[4],beforeSha256:hash(Buffer.from(original)),after:pin(file),sources:sourceRows(target)});
     return target;
   }
-  function execute(name,sourceRoot,index,selectedCase){
+  function prepare(name,sourceRoot,index,selectedCase){
     assert(/^[a-z0-9-]+$/.test(name));
     const dir=directory(index===null?'p':'n'+index),evidenceDir=path.join(out,name);mkdirPlain(evidenceDir);
     const temp=owned(path.join(dir,'t'));mkdirPlain(temp);
@@ -126,7 +150,13 @@ function resourceSession(root, out, config) {
     const capturedSources=sourceRows(sourceRoot),sourceMap=new Map(capturedSources.map(row=>[key(row.path),row]));
     const args=['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/DNOMINMAX','/DUNICODE','/D_UNICODE','/I'+path.join(sourceRoot,'native'),'/I'+path.join(sourceRoot,'deps/json'),path.join(sourceRoot,'tools',config.cpp),'/Fo'+path.join(dir,'resource-cache.obj'),'/Fe'+exe,'/sourceDependencies',dependencies,'/link','/verbose:lib','advapi32.lib','user32.lib','ws2_32.lib','bcrypt.lib'];
     save(path.join(evidenceDir,'PATHS.json'),{schemaVersion:1,name,callerEvidenceDir:out,work,sourceRoot,compileDir:dir,temp,executable:exe,nativeResult:path.join(dir,'native.json'),fixture:path.join(dir,config.fixture),sources:capturedSources});
-    const build=command('build',tools.compiler,args,dir,evidenceDir,environment,60000);
+    return {name,sourceRoot,selectedCase,dir,evidenceDir,temp,environment,exe,dependencies,capturedSources,sourceMap,args};
+  }
+  function recordBuild({args,dir,evidenceDir,environment},proof){
+    return command('build',tools.compiler,args,dir,evidenceDir,environment,60000,proof);
+  }
+  function finishExecution(job,build){
+    const {name,sourceRoot,selectedCase,dir,evidenceDir,temp,environment,exe,dependencies,capturedSources,sourceMap}=job;
     assert.equal(build.result.status,0,config.title+' fixture compile failed '+(build.result.stdout||'')+(build.result.stderr||''));
     const data=JSON.parse(fs.readFileSync(dependencies,'utf8')).Data;
     const actualInputs=[data.Source,...data.Includes].map(file=>{const source=sourceMap.get(key(file));if(source){assert.equal(hash(fs.readFileSync(file)),source.sha256);return {...source,role:'captured-source'};}return observeTool(file,'actual-compiler-input');});
@@ -149,6 +179,25 @@ function resourceSession(root, out, config) {
     const result={name,status:run.result.status,error:run.result.error?.message,signal:run.result.signal,native,exeSha256:hash(fs.readFileSync(exe)),executable:pin(exe),actualPaths:{work,sourceRoot,dir,temp,fixture,nativeResult:nativeFile,callerEvidenceDir:out},build:build.receipt,run:run.receipt,sourceInputs:capturedSources,actualCompilerInputs:actualInputs,actualLinkLibraries:libraries,junction,originalCompileBudgetMs:60000,originalNativeBudgetMs:30000,originalStopDeadlineMs:3200};
     save(path.join(evidenceDir,'EXECUTION.json'),result);runs.push(result);return result;
   }
+  function execute(...args){
+    const job=prepare(...args);
+    return finishExecution(job,recordBuild(job));
+  }
+  async function compilePair(jobs){
+    assert.equal(jobs.length,2,'Expected one positive and one negative compiler job');
+    const started=performance.now();
+    const builds=await Promise.allSettled(jobs.map(async job=>recordBuild(job,await compileInWorker(tools.compiler,job))));
+    const elapsedMs=performance.now()-started;
+    const receipts=builds.map((build,index)=>({name:jobs[index].name,...(build.status==='fulfilled'
+      ?{status:build.value.receipt.status,elapsedMs:build.value.receipt.elapsedMs}
+      :{error:String(build.reason)})}));
+    save(path.join(out,'COMPILE-SCHEDULING.json'),{compileWidth:2,elapsedMs,jobs:receipts});
+    return index=>{
+      const build=builds[index];
+      if(build.status==='rejected')throw build.reason;
+      return finishExecution(jobs[index],build.value);
+    };
+  }
   function audit(){
     const sourceAfter=pins.map(row=>{const current=pin(path.join(root,row.path));return {path:row.path,beforeSha256:row.sha256,afterSha256:current.sha256,captured:pin(row.captured),unchanged:row.sha256===current.sha256};});
     const toolsAfter=manifest.files.map(row=>({path:row.path,expectedSha256:row.sha256,actualSha256:hash(fs.readFileSync(row.path))}));
@@ -160,7 +209,7 @@ function resourceSession(root, out, config) {
     assert.equal(hash(fs.readFileSync(loader)),lock.asset.sha256,'Official data file changed');
     return sourceAfter;
   }
-  return {root,out,work,pins,frozen,lock,runs,variant,execute,audit};
+  return {root,out,work,pins,frozen,lock,runs,variant,execute,prepare,compilePair,audit};
 }
 
 const CONFIG = {
@@ -186,18 +235,26 @@ const CONFIG = {
 
 export function resourceWorkerReferenceContract(){return {family:'worker',step:'decky-owned-resource-worker',module:'tools/'+CONFIG.module,exportName:CONFIG.exportName,short:CONFIG.short,fixture:CONFIG.fixture,cpp:CONFIG.cpp,positiveCaseCount:15,mutants:CONFIG.mutants.map(([name,path,from,to,failure])=>({name,path,from,to,failure,nativeCaseCount:14,selectedCase:null}))};}
 
-export async function resourceWorkerTests(root,out,{mutations=true}={}) {
+export async function resourceWorkerTests(root,out,{mutations=true,parallelCompile=false}={}) {
   const session=resourceSession(root,out,CONFIG),{frozen}=session;
   let positive=null,executionError=null;
   const negatives=[],checks=[];
   try {
-    positive=session.execute('positive',frozen,null);
+    let executeCompiled;
+    if(parallelCompile&&mutations){
+      assert.equal(CONFIG.mutants.length,1,'Parallel worker compilation requires exactly one semantic negative');
+      const mutation=CONFIG.mutants[0];
+      executeCompiled=await session.compilePair([
+        session.prepare('positive',frozen,null),
+        session.prepare('negative-'+mutation[0],session.variant(0,mutation),0),
+      ]);
+    }
+    positive=executeCompiled?executeCompiled(0):session.execute('positive',frozen,null);
     save(path.join(session.out,'positive.json'),positive);
     checks.push(()=>assert.equal(positive.status,0,'Native resource worker regression failed '+JSON.stringify(positive.native?.cases.filter(c=>!c.pass))+' '+positive.error));
     if(mutations)for(const [index,mutation] of CONFIG.mutants.entries()){
       const [name,relative,from,to,failure]=mutation;
-      const target=session.variant(index,mutation);
-      const run=session.execute('negative-'+name,target,index,undefined);
+      const run=executeCompiled?executeCompiled(index+1):session.execute('negative-'+name,session.variant(index,mutation),index,undefined);
       save(path.join(session.out,'negative-'+name+'.json'),run);
       const detected=run.status===2&&!!run.native?.cases.some(c=>c.name===failure&&!c.pass);
       negatives.push({name,detected,failure,execution:path.join(session.out,'negative-'+name,'EXECUTION.json')});
@@ -215,4 +272,4 @@ export async function resourceWorkerTests(root,out,{mutations=true}={}) {
   const result={pass:true,nativeCases:positive.native.count,negativeMutations:negatives,sourceHashes:session.pins,officialDataSha256:session.lock.asset.sha256,officialLoaderExecuted:false,realSteamActions:0,installedWrites:0,physicalSleep:false,scope:CONFIG.scope,workRoot:session.work,callerEvidenceDir:session.out,sourceChanged:false,originalCompileBudgetMs:60000,originalNativeBudgetMs:30000,originalStopDeadlineMs:3200};
   save(path.join(session.out,'result.json'),result);return result;
 }
-if(process.argv[1]&&path.resolve(process.argv[1])===import.meta.filename){const result=await resourceWorkerTests(path.resolve(import.meta.dirname,'..'),process.argv[2],{mutations:!process.argv.includes('--positive-only')});console.log('NATIVE_RESOURCE_WORKER_PASS cases='+result.nativeCases+' mutations='+result.negativeMutations.length);}
+if(isMainThread&&process.argv[1]&&path.resolve(process.argv[1])===import.meta.filename){const result=await resourceWorkerTests(path.resolve(import.meta.dirname,'..'),process.argv[2],{mutations:!process.argv.includes('--positive-only'),parallelCompile:process.argv.includes('--parallel-compile')});console.log('NATIVE_RESOURCE_WORKER_PASS cases='+result.nativeCases+' mutations='+result.negativeMutations.length);}

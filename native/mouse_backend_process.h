@@ -46,7 +46,8 @@ struct Snapshot {
     std::vector<Handle> processes;
 };
 inline bool samePath(HANDLE process, const std::wstring& executable) {
-    wchar_t path[32768]{};
+    // Only compare the characters written by a successful query.
+    wchar_t path[32768];
     DWORD length = static_cast<DWORD>(std::size(path));
     return QueryFullProcessImageNameW(process, 0, path, &length) &&
         CompareStringOrdinal(path, static_cast<int>(length), executable.c_str(),

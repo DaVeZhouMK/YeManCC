@@ -32,7 +32,12 @@ export function lifecycleCompletionRunSelection(options={}){
  need(Array.isArray(configs)&&configs.length>0&&configs.every(c=>['Release','Checked'].includes(c))&&new Set(configs).size===configs.length,'INVALID_CONFIGURATION_SELECTION');
  const phases=options.phase===undefined?['positive',...LIFECYCLE_FAULTS.map(f=>f.id)]:[options.phase];
  need(phases.every(p=>p==='positive'||LIFECYCLE_FAULTS.some(f=>f.id===p)),'UNKNOWN_LIFECYCLE_PHASE');
- return {configurations:[...configs],phases,directed:options.phase!==undefined||options.configurations!==undefined};
+ const cases=options.caseNames;
+ if(cases!==undefined){
+  need(options.phase==='positive','CASE_SELECTION_REQUIRES_POSITIVE_PHASE');
+  need(Array.isArray(cases)&&cases.length>0&&Array.from(cases).every(n=>ORIGINAL_LIFECYCLE_CASE_NAMES.includes(n))&&new Set(cases).size===cases.length,'INVALID_LIFECYCLE_CASE_SELECTION');
+ }
+ return {configurations:[...configs],phases,directed:options.phase!==undefined||options.configurations!==undefined,...(cases===undefined?{}:{caseNames:[...cases]})};
 }
 export function validateLifecycleConfiguration(c,{fault,name='receipt',caseNames=ORIGINAL_LIFECYCLE_CASE_NAMES}={}){
  need(Array.isArray(caseNames)&&caseNames.length>0&&caseNames.every(n=>ORIGINAL_LIFECYCLE_CASE_NAMES.includes(n))&&new Set(caseNames).size===caseNames.length,'UNREVIEWED_SELECTED_CASES:'+name);
@@ -99,7 +104,7 @@ export async function execute(root,options={}){
  try{
   write(path.join(root,'inputs-before.json'),{sources,tools});
   const main=fs.readFileSync(sourcePath(REPO,'native/main.cpp'),'utf8');
-  const positive=selection.phases.includes('positive')?await suite('positive',sourcePath(REPO,'native/main.cpp')):null;
+  const positive=selection.phases.includes('positive')?await suite('positive',sourcePath(REPO,'native/main.cpp'),{caseNames:selection.caseNames}):null;
 
   const negatives=[];
   for(const fault of LIFECYCLE_FAULTS.filter(f=>selection.phases.includes(f.id))){

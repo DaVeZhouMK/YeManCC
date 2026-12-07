@@ -49,7 +49,7 @@ function privateOutput(value) {
   if (path.basename(root) === 'o' && path.basename(caseRoot) === 'startup-return' &&
       path.basename(path.dirname(caseRoot)) === 'controller.startup-return' &&
       path.basename(path.dirname(path.dirname(caseRoot))) === 'cases' &&
-      inside(path.join(workspace, 'Build'), root) && fs.existsSync(marker)) {
+      ['Build','Testing/YMCC/Evidence'].some(relative => inside(path.join(workspace,relative),root)) && fs.existsSync(marker)) {
     const captured = read(marker);
     publicCase = captured.schemaVersion === 1 && Array.isArray(captured.sources) &&
       captured.sources.some(r => r.path === 'tools/msi_crash_owner_liveness_selftest.mjs') &&
@@ -154,16 +154,23 @@ export function runOwnerLiveness({out, repo = DEFAULT_REPO, toolchainFile = path
     const preamble = startupToolchainPreamble(toolchain);
     const profiles = {}, dependencyFiles = [], compilerRows = [];
     const artifacts = new Map(toolchain.files.map(row => [path.resolve(row.path).toLowerCase(), row.sha256]));
-    function bindCompilerInput(file, kind) {
-      const resolved = path.resolve(file), sha256 = hash(resolved);
-      need(inside(root, resolved) || artifacts.get(resolved.toLowerCase()) === sha256, 'UNPINNED_COMPILER_INPUT:' + resolved);
+    function bindCompilerInput(file, kind, buildHashes) {
+      const resolved = path.resolve(file);
+      let sha256 = buildHashes.get(resolved);
+      if (sha256 === undefined) {
+        sha256 = hash(resolved);
+        need(inside(root, resolved) || artifacts.get(resolved.toLowerCase()) === sha256, 'UNPINNED_COMPILER_INPUT:' + resolved);
+        buildHashes.set(resolved, sha256);
+      }
       compilerRows.push({path: resolved, sha256, kind});
     }
     function execute(label, executable, args, cwd, timeout) {
+      const started = performance.now();
       const p = spawnSync(executable, args, {cwd, env, windowsHide: true, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024});
+      const durationMs = performance.now() - started;
       const stdout = path.join(cwd, label + '.stdout.log'), stderr = path.join(cwd, label + '.stderr.log');
       fs.writeFileSync(stdout, p.stdout ?? ''); fs.writeFileSync(stderr, p.stderr ?? '');
-      const command = {executable, args, cwd, exitCode: p.status, signal: p.signal, error: p.error?.message ?? null, stdout, stderr};
+      const command = {executable, args, cwd, durationMs, exitCode: p.status, signal: p.signal, error: p.error?.message ?? null, stdout, stderr};
       write(path.join(cwd, label + '.command.json'), command); steps.push(command);
       need(!p.error && !p.signal && Number.isInteger(p.status), 'PROCESS_INCOMPLETE:' + label);
       return p;
@@ -185,11 +192,12 @@ export function runOwnerLiveness({out, repo = DEFAULT_REPO, toolchainFile = path
         const build = execute('build', path.join(process.env.SystemRoot || 'C:/Windows', 'System32/cmd.exe'), ['/d', '/c', batch], dir, 60000);
         need(build.status === 0, 'BUILD_FAILED:' + profile + '/' + variant);
         const dep = read(dependencies); need(Array.isArray(dep.Data?.Includes), 'SOURCE_DEPENDENCIES_MISSING');
-        dependencyFiles.push(dependencies); bindCompilerInput(dep.Data.Source, 'Compile');
-        for (const file of dep.Data.Includes) bindCompilerInput(file, 'Include');
+        const buildHashes = new Map();
+        dependencyFiles.push(dependencies); bindCompilerInput(dep.Data.Source, 'Compile', buildHashes);
+        for (const file of dep.Data.Includes) bindCompilerInput(file, 'Include', buildHashes);
         need(dep.Data.Includes.some(p => path.resolve(p).toLowerCase() === path.resolve(generated[variant].path).toLowerCase()), 'EXTRACTED_INCLUDE_NOT_COMPILED');
         for (const match of build.stdout.matchAll(/([A-Za-z]:\\[^\r\n]*?\.lib)/g)) {
-          if (fs.existsSync(match[1])) { bindCompilerInput(match[1], 'Library'); ++libraries; }
+          if (fs.existsSync(match[1])) { bindCompilerInput(match[1], 'Library', buildHashes); ++libraries; }
         }
         const executed = execute('execute', executable, [], dir, 40000);
         let raw; try { raw = JSON.parse(executed.stdout); } catch { throw Error('MSI_OWNER_EXECUTION_REPORT_MISSING:' + profile + '/' + variant); }

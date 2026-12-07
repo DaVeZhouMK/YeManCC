@@ -15,7 +15,11 @@ const { transformSync } = require('esbuild');
 const bridgeSource = fs.readFileSync(path.join(root, 'src/bridge/yeman.ts'), 'utf8');
 const settingsSource = fs.readFileSync(path.join(root, 'src/views/SettingsView.vue'), 'utf8');
 const cases = [];
-async function check(name, run) { await run(); cases.push(name); }
+const powerOnly = process.argv.includes('--power-only');
+async function check(name, run) {
+  if (powerOnly && !/coherent snapshot|power scopes|retired admission|Native notification/.test(name)) return;
+  await run(); cases.push(name);
+}
 const plain = value => JSON.parse(JSON.stringify(value));
 function slice(source, start, end) {
   const from = source.indexOf(start);
@@ -36,7 +40,8 @@ function evaluate(source, imports = {}, globals = {}) {
   }, { timeout: 1000 });
   return module.exports;
 }
-const bridgeSlice = slice(bridgeSource, 'export interface MsiControllerShieldState', '// ── 更新加速器');
+const bridgeSlice = slice(bridgeSource, 'export function captureTaskBatchPower(', 'export type TaskPower') +
+  slice(bridgeSource, 'export interface MsiControllerShieldState', '// ── 更新加速器');
 const stateSlice = slice(settingsSource, '// ── 微星可选前端屏蔽', '// ── 更新加速器');
 const toggleSlice = slice(settingsSource, 'async function onMsiControllerShieldToggle(', 'async function onUpdateAccelToggle(');
 const settingsParsed = parse(settingsSource, { filename: 'SettingsView.vue' });
@@ -77,8 +82,16 @@ const pending = (patch = {}) => snapshot({ enabled: true, effective: true, appli
   requestedEpoch: 11, completedEpoch: 10, ...patch });
 function port() {
   const calls = [], gets = [], sets = [];
+  const fact = { known: true, generation: 4, suspendSerial: 7, observedNotificationSequence: 11, publicationRevision: 2, admissionRevision: 1 };
+  let power = fact, readback = () => power;
   const bridge = evaluate(bridgeSlice, {}, {
+    getSharedPowerLifecycle: () => power,
+    sharedPowerWriteScope: p => p?.known ? [p.generation,p.suspendSerial,p.observedNotificationSequence] : null,
+    sharedPowerOperationKey: p => p?.known ? [p.generation,p.suspendSerial,p.observedNotificationSequence,p.admissionRevision].join(':') : undefined,
+    isSharedPowerLifecycleAdmitted: p => p?.known === true,
+    beginSharedPowerLifecycleReadback: () => () => {},
     async invoke(command, args, options) {
+      if (command === 'power.lifecycle') return readback();
       calls.push({ command, args: plain(args), options: options && plain(options) });
       assert.ok(command === 'msiControllerShield.get' || command === 'msiControllerShield.set');
       const queue = command.endsWith('.get') ? gets : sets;
@@ -88,7 +101,7 @@ function port() {
       return typeof response === 'function' ? await response() : structuredClone(response);
     },
   });
-  return { bridge, calls, gets, sets };
+  return { bridge, calls, gets, sets, fact, set power(value) { power = value; }, set readback(value) { readback = value; } };
 }
 function element(type, text = '') {
   return { type, text, props: {}, parent: null, children: [],
@@ -163,8 +176,29 @@ await check('get/set preserve identical coherent snapshot and all safety evidenc
   assert.deepEqual(plain(set), raw);
   assert.deepEqual(p.calls, [
     { command: 'msiControllerShield.get', args: {}, options: undefined },
-    { command: 'msiControllerShield.set', args: { enabled: true }, options: { timeoutMs: 5000 } },
+    { command: 'msiControllerShield.set', args: { enabled: true, powerScope: [4,7,11] }, options: { timeoutMs: 5000 } },
   ]);
+});
+await check('unknown and unconfirmed power scopes never send an MSI write', async () => {
+  const p = port();
+  for (const power of [null, { ...p.fact, scopeReadbackPending: true }]) {
+    p.power = power;
+    await assert.rejects(p.bridge.msiControllerShieldSet(true), /电源状态已变化/);
+  }
+  assert.deepEqual(p.calls, []);
+});
+await check('success from a retired admission is not confirmed or replayed', async () => {
+  const p = port();
+  p.sets.push(() => { p.power = { ...p.fact, admissionRevision: 2 }; return pending(); });
+  await assert.rejects(p.bridge.msiControllerShieldSet(true), /电源状态已变化/);
+  assert.equal(p.calls.length, 1);
+});
+await check('a newer Native notification rejects delayed success before frontend notification arrives', async () => {
+  const p = port();
+  p.sets.push(pending());
+  p.readback = () => ({ ...p.fact, observedNotificationSequence: 12, publicationRevision: 3 });
+  await assert.rejects(p.bridge.msiControllerShieldSet(true), /电源状态已变化/);
+  assert.equal(p.calls.length, 1);
 });
 await check('normalization requires explicit ok and does not invent dependency or owner evidence', async () => {
   const p = port();
@@ -428,4 +462,5 @@ await check('source integration uses manual getter with no polling or unrelated 
   assert.equal(parsed.errors.length, 0);
   compileScript(parsed.descriptor, { id: 'settings-full-syntax-check', inlineTemplate: true });
 });
+if (powerOnly) assert.equal(cases.length, 4);
 console.log('PASS msi_controller_shield_ui_selftest: ' + cases.length + ' cases (mock IPC/Vue only)');

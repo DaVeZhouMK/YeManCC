@@ -10,8 +10,11 @@ export function projectFirstOnRadialInput({fixture,radial,replace,sha}){
     if(reversed!==source)throw Error('GPD_SETTLED_FIXTURE_PROJECTION_NOT_REVERSIBLE');
     return result;
   };
+  const current='CachedRadialOwnerScope(){ymcc::sleeppower::SharedPowerV1 power;if(captureSharedPowerLifecycle(power))radialInputIsolationOwnership(true,power);}';
+  const legacy='CachedRadialOwnerScope(){radialInputIsolationOwnership(true);}';
+  if(fixture.includes(current)&&fixture.includes(legacy))throw Error('GPD_SETTLED_AMBIGUOUS_RADIAL_SCOPE');
   const projectedFixture=project(fixture,[[
-    'CachedRadialOwnerScope(){radialInputIsolationOwnership(true);}',
+    fixture.includes(current)?current:legacy,
     'CachedRadialOwnerScope(){ymcc::sleeppower::SharedPowerV1 power; if(!captureSharedPowerLifecycle(power))throw std::logic_error("foreground-neutral-public-power-capture-failed"); radialInputIsolationOwnership(true,power);}'
   ]]);
   return {fixture:projectedFixture,receipt:{symbol:'expired-first-on/fixture-radial-input',

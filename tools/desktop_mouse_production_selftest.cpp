@@ -3,6 +3,8 @@
 #include "../native/game_rule_literal.h"
 #include "../native/monitor_identity.h"
 #include "../native/sleep_power_state.h"
+#include "../native/sleep_power_revocation.h"
+#include "../native/recovery_power_boundary.h"
 #include "../native/ymcc_desktop_mouse.h"
 #include "../native/xinput_identity_refresh_policy.h"
 #include "../native/controller_persona.h"
@@ -110,14 +112,28 @@ static std::uintptr_t observedWindow=10;
 static DWORD observedPid=20;
 static unsigned offers=0,scans=0;
 static std::function<void()> queued;
+static ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
+static ymcc::sleeppower::RecoveryBoundaryMirror g_recoveryPowerBoundary;
+static bool useNativePower=false;
+static SharedPowerV1 publishedPower;
+static int __cdecl readFixturePower(SharedPowerV1* value,std::uint32_t bytes){
+    if(!value||bytes!=sizeof(*value))return 0;
+    *value=publishedPower;return 1;
+}
 struct Cancellation {
-    explicit operator bool()const{return sleepCurrent;}
-    bool cancelled()const{return !sleepCurrent;}
-    void reset(){}
+    ymcc::sleeppower::RevocationMirrors::Registration real;
+    explicit operator bool()const{return useNativePower?static_cast<bool>(real):sleepCurrent;}
+    bool cancelled()const{return useNativePower?real.cancelled():!sleepCurrent;}
+    void reset(){real.reset();}
 };
 static Cancellation g_desktopMousePowerCancellation;
-static Cancellation observeSharedPowerRevocation(const SharedPowerV1&){return {};}
-static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return sleepCurrent&&value.generation==21;}
+static Cancellation observeSharedPowerRevocation(const SharedPowerV1& value){
+    if(useNativePower)return {g_sharedPowerRevocations.observe(readFixturePower,value)};
+    return {};
+}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){
+    return useNativePower?ymcc::sleeppower::powerCurrent(readFixturePower,value):sleepCurrent&&value.generation==21;
+}
 static bool mouseModeSteamDeckBlocked(){return steam;}
 static std::string mouseModeSelectedBackend(){return backend;}
 static ULONGLONG modelTick(){return modeledTick;}
@@ -194,7 +210,110 @@ static Detection& nativeAutomaticGameDetection(){return detection;}
 #define SendInput modelWake
 #include "desktop_mouse_production.inc"
 
+static int sampleCost(){
+    constexpr unsigned samples=1000000,rounds=9;
+    constexpr const char* groups[]{"disabled","enabled_no_source","enabled_neutral_xbox"};
+    const std::string xinput="xinput";
+    auto& slot=g_xinputFeedbackIdentity[1];
+    (void)slot.observe({true,true,false,false,L"fixture-xbox",ymcc::input::identityRefresh::Kind::Physical,81,81,21,21});
+    g_xinputSlotIdentityResolvedEpoch[1]=81;
+    if(!slot.capture(81,21).valid)return 1;
+    ULONGLONG tick=100;
+    LARGE_INTEGER frequency{};
+    if(!QueryPerformanceFrequency(&frequency)||frequency.QuadPart<=0)return 1;
+    const HANDLE thread=GetCurrentThread();
+    for(unsigned round=0;round<rounds;++round){
+        for(unsigned n=0;n<3;++n){
+            const unsigned group=(round+n)%3;
+            const DWORD mask=group==2?2u:0u;
+            ++g_desktopMouseFeedSession;
+            g_desktopMouseFeeding=group!=0;
+            const auto sample=[&]{desktopMouseSampleCostBoundary(mask,group==2,xinput,{}, {},tick++,true,21,71,81);};
+            sample();
+            const auto warm=g_desktopMouseInbox.take();
+            if(warm.size!=(group?1u:0u)||warm.interrupted||(group&&warm.frames[0].live!=(group==2)))return 1;
+            for(unsigned i=0;i<512;++i)sample();
+            const auto beforeWakes=g_mousePolicy.samples;
+            LARGE_INTEGER begin{},end{};ULONG64 cyclesBefore=0,cyclesAfter=0;
+            if(!QueryPerformanceCounter(&begin)||!QueryThreadCycleTime(thread,&cyclesBefore))return 1;
+            for(unsigned i=0;i<samples;++i)sample();
+            if(!QueryThreadCycleTime(thread,&cyclesAfter)||!QueryPerformanceCounter(&end)||
+               cyclesAfter<cyclesBefore||end.QuadPart<=begin.QuadPart)return 1;
+            if(g_mousePolicy.samples!=beforeWakes||g_desktopMouseInbox.take().size||!injected.empty())return 1;
+            const auto elapsed=static_cast<double>(end.QuadPart-begin.QuadPart)*1e9/static_cast<double>(frequency.QuadPart);
+            std::cout<<"{\"group\":\""<<groups[group]<<"\",\"round\":"<<round<<",\"samples\":"<<samples
+                <<",\"threadCycles\":"<<cyclesAfter-cyclesBefore<<",\"wallNs\":"<<elapsed<<",\"extraWakes\":0}\n";
+        }
+    }
+    return 0;
+}
+
+static int sharedPowerBoundaryTest(){
+    using namespace ymcc::desktopMouse;
+    using namespace ymcc::sleeppower;
+    unsigned checks=0;
+    const auto verify=[&](bool ok,const char* message){++checks;if(!ok){std::cerr<<message<<'\n';std::exit(1);}};
+    useNativePower=true;
+    publishedPower.generation=21;publishedPower.publicationRevision=1;publishedPower.flags=kKnown|kHardwareAllowed;
+    const auto oldPower=publishedPower;
+    auto witness=g_sharedPowerRevocations.observe(readFixturePower,oldPower);
+    verify(witness&&WaitForSingleObject(witness.event(),0)==WAIT_TIMEOUT,"old mirror has a real unsignalled event");
+    const auto arm=[] {
+        NativeGameValveSnapshot noGame;
+        noGame.qualificationObservedAt=modeledTick;noGame.qualificationPower=publishedPower.generation;
+        g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(noGame));
+        g_desktopMouseContext={};g_desktopMouseContext.desktop=true;g_desktopMouseContext.pointerOnly=true;
+        g_desktopMouseContext.identityKnown=true;g_desktopMouseContext.classificationKnown=true;
+        g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
+        g_desktopMouseContext.desktopInventory=31;g_desktopMouseContext.rulesEpoch=11;
+        g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+        g_desktopMousePower=publishedPower;
+        g_desktopMousePowerCancellation=observeSharedPowerRevocation(publishedPower);
+        g_desktopMouseArmedAt=modeledTick;
+        ++g_desktopMouseFeedSession;g_desktopMouseFeeding=true;
+    };
+    const auto sample=[](std::uint64_t session,DWORD buttons) {
+        XINPUT_GAMEPAD pad{};pad.wButtons=static_cast<WORD>(buttons);
+        desktopMousePhysicalFrame(pad,{71,1,Xbox,81,modeledPower,1},true,modeledTick,session);
+        desktopMousePump();
+    };
+    arm();
+    const auto oldSession=g_desktopMouseFeedSession.load();
+    verify(g_desktopMousePowerCancellation&&desktopMouseCurrent(),"old real mirror admits output");
+    sample(oldSession,0);sample(oldSession,XINPUT_GAMEPAD_A);
+    verify(injected.size()==1&&injected.back().kind==Event::Down,"old session owns a held button");
+    const auto previousBoundary=g_desktopMouseBoundary.load();
+    const auto beforeWake=g_mousePolicy.samples;
+    revokeSharedPowerMirrors();
+    verify(WaitForSingleObject(witness.event(),0)==WAIT_OBJECT_0&&g_desktopMousePowerCancellation.cancelled(),
+        "production revocation hook signals both real registrations before new power publication");
+    verify(g_mousePolicy.samples==beforeWake+1&&g_desktopMouseBoundary==previousBoundary+1&&!desktopMouseCurrent(),
+        "same hook retires the desktop session before delayed power publication");
+    desktopMousePump();
+    verify(!g_desktopMouseFeeding&&injected.size()==2&&injected.back().kind==Event::Up,
+        "cancelled session releases the button on the next worker pump");
+    publishedPower.phase=3;publishedPower.flags=kKnown;++publishedPower.generation;
+    ++publishedPower.publicationRevision;++publishedPower.suspendSerial;++publishedPower.observedNotificationSequence;
+    verify(!g_sharedPowerRevocations.observe(readFixturePower,publishedPower),"resuming is not Ready");
+    publishedPower.phase=0;publishedPower.flags=kKnown|kHardwareAllowed;++publishedPower.publicationRevision;
+    modeledPower=publishedPower.generation;++modeledTick;
+    verify(!g_sharedPowerRevocations.observe(readFixturePower,oldPower)&&witness.cancelled(),"Ready cannot resurrect the previous generation");
+    arm();
+    const auto session=g_desktopMouseFeedSession.load();
+    verify(session!=oldSession&&g_desktopMousePowerCancellation&&!g_desktopMousePowerCancellation.cancelled(),"Ready supplies a new registration and feed");
+    sample(oldSession,0);sample(session,XINPUT_GAMEPAD_A);
+    verify(injected.size()==2,"retired neutral and newly held input cannot re-arm the mapper");
+    sample(session,0);sample(session,XINPUT_GAMEPAD_A);
+    verify(injected.size()==3&&injected.back().kind==Event::Down,"fresh neutral arms the fresh press");
+    verify(desktopMouseDisarm()&&injected.size()==4&&injected.back().kind==Event::Up,"fixture ends with every held button released");
+    std::cout<<"{\"status\":\"PASS\",\"checks\":"<<checks<<",\"realWin32Events\":true,\"simulatedPowerPublication\":true,\"realInputInjected\":false}\n";
+    return 0;
+}
+
 int main(int argc,char** argv){
+    if(argc==2&&std::string_view(argv[1])=="--sample-cost")return sampleCost();
+    if(argc==2&&std::string_view(argv[1])=="--shared-power-boundary")return sharedPowerBoundaryTest();
+    if(argc!=1&&(argc!=2||std::string_view(argv[1])!="--virtual-handoff"))return 2;
     unsigned checks=0;
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
     auto deliver=[] {auto work=std::exchange(queued,{});if(work)work();};

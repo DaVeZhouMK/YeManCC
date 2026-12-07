@@ -16,12 +16,12 @@ function Get-GcmCatalogRows([string]$DatabasePath, [string]$Name) {
         Assert-TrainerNotReparse $DatabasePath
         $sourceBytes=Get-TrainerJsonBytes $path
         if(-not $sourceBytes.exists){throw 'GCM 数据文件不可用'}
-        $raw=(New-Object Text.UTF8Encoding($false,$true)).GetString($sourceBytes.bytes).TrimStart([char]0xFEFF)
-        if(-not $raw.TrimStart().StartsWith('[')){throw 'GCM 数据根格式发生变化'}
         # Parsing, cache identity and snapshot provenance use the same bounded bytes.
         $contentHash=$sourceBytes.hash
         $cacheKey = [IO.Path]::GetFullPath($path).ToLowerInvariant()
         if ($script:TrainerCatalogMemory.ContainsKey($cacheKey) -and $script:TrainerCatalogMemory[$cacheKey].hash -eq $contentHash) { return $script:TrainerCatalogMemory[$cacheKey].rows }
+        $raw=(New-Object Text.UTF8Encoding($false,$true)).GetString($sourceBytes.bytes).TrimStart([char]0xFEFF)
+        if(-not $raw.TrimStart().StartsWith('[')){throw 'GCM 数据根格式发生变化'}
         # Enumerate once to remove PS 5.1's decorated JSON-array wrapper before snapshotting.
         $rows = @(ConvertFrom-TrainerJsonBytes $sourceBytes $path | ForEach-Object { $_ })
         if (-not (Test-GcmCatalogRows $rows $Name)) { throw 'GCM 数据格式发生变化或数据不完整' }
@@ -50,22 +50,32 @@ function Get-FlingCatalogRows([string]$DatabasePath, [string]$LibraryRoot) {
     $rows = @(Get-TrainerProperty $public 'rows' @())
     if ((Get-TrainerProperty $public 'schema' 0) -ne 1 -or -not (Test-GcmCatalogRows $rows 'fling_main.json')) { return $gcm }
     $gcmByKey = @{}
-    foreach ($item in $gcm) { $key = Get-TrainerNameKey $item.game_name; if (-not $gcmByKey.ContainsKey($key)) { $gcmByKey[$key] = @() }; $gcmByKey[$key] += $item }
+    $gcmKeys = [string[]]::new($gcm.Count)
+    for ($i=0; $i -lt $gcm.Count; $i++) {
+        $item = $gcm[$i]
+        $key = Get-TrainerNameKey $item.game_name
+        $gcmKeys[$i] = $key
+        # Only a unique normalized name can supply legacy metadata.
+        if ($gcmByKey.ContainsKey($key)) { $gcmByKey[$key] = $null }
+        else { $gcmByKey[$key] = $item }
+    }
     $publicKeys = @{}
-    $result = @()
+    $result = [Collections.Generic.List[object]]::new()
     foreach ($row in $rows) {
         try { Assert-TrainerUri ([string](Get-TrainerProperty $row 'official_url' '')) | Out-Null } catch { continue }
         $key = Get-TrainerNameKey $row.game_name
         $publicKeys[$key] = $true
-        $legacy = @(if ($gcmByKey.ContainsKey($key)) { $gcmByKey[$key] })
+        $legacy = $gcmByKey[$key]
         $item = @{game_name=$row.game_name;origin='fling_main';official_url=$row.official_url;catalog_source='fling-public'}
-        if ($legacy.Count -eq 1) {
-            $item.gcm_url = [string](Get-TrainerProperty $legacy[0] 'gcm_url' '')
-            $item.version = [string](Get-TrainerProperty $legacy[0] 'version' '')
+        if ($null -ne $legacy) {
+            $item.gcm_url = [string](Get-TrainerProperty $legacy 'gcm_url' '')
+            $item.version = [string](Get-TrainerProperty $legacy 'version' '')
         }
-        $result += [pscustomobject]$item
+        $result.Add([pscustomobject]$item)
     }
-    foreach ($row in $gcm) { if (-not $publicKeys.ContainsKey((Get-TrainerNameKey $row.game_name))) { $result += $row } }
+    for ($i=0; $i -lt $gcm.Count; $i++) {
+        if (-not $publicKeys.ContainsKey($gcmKeys[$i])) { $result.Add($gcm[$i]) }
+    }
     return $result
 }
 function Update-TrainerPublicCatalog($Context, [string]$LibraryRoot, [string]$DatabasePath) {

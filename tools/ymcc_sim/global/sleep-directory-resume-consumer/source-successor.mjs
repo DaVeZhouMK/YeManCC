@@ -24,8 +24,36 @@ export function readDirectorySourceManifest(bytes){
 export const CURRENT_DIRECTORY_CONTINUATION='tools/ymcc_sim/global/sleep-directory-resume-consumer/current-continuation.json';
 function directoryExecutionInputs(captured){
  const bytes=captured.get(CURRENT_DIRECTORY_CONTINUATION);
- requireIdentity(Buffer.isBuffer(bytes)&&digest(bytes)==='82e20086e9aed4a55a488ed5ce8e5e690e5dcc289c5109b53a9f6bbcaa175e5e','active continuation manifest changed');
- const {currentSourceSuccessor,...executionBook}=JSON.parse(bytes);
+ requireIdentity(Buffer.isBuffer(bytes)&&digest(bytes)==='0009a99d275739ff0da0895847348b59714814ad4cde5451f9343e41d3d1781a','active continuation manifest changed');
+ const {receiptReadSuccessor,...receiptPredecessor}=JSON.parse(bytes);
+ requireIdentity(receiptReadSuccessor?.schemaVersion===1&&receiptReadSuccessor.sourceApproval===false&&
+  receiptReadSuccessor.previousManifestSha256==='7db2231f5f44d0a3f1f9a6c14733489f0fc29e4523451e1b00c319ecb13b9b42'&&
+  digest(JSON.stringify(receiptPredecessor,null,2)+'\n')===receiptReadSuccessor.previousManifestSha256,'execution predecessor changed');
+ captured=new Map(captured);
+ const receiptRestored=new Set();
+ for(const row of receiptReadSuccessor.deltas){
+  const input=captured.get(row.path);
+  requireIdentity(Buffer.isBuffer(input)&&!receiptRestored.has(row.path),row.path+':not captured or duplicate successor');
+  receiptRestored.add(row.path);
+  captured.set(row.path,reverseReviewedDelta(input,row));
+ }
+ const {reviewedSuccessor,...latestBook}=receiptPredecessor;
+ requireIdentity(reviewedSuccessor?.schemaVersion===1&&reviewedSuccessor.sourceApproval===false&&
+  reviewedSuccessor.previousManifestSha256==='70b433c1b4bc97afef3aa947c8d945728f30298ee154fc5e01faa009caf0c012'&&
+  digest(JSON.stringify(latestBook,null,2)+'\n')===reviewedSuccessor.previousManifestSha256,'execution predecessor changed');
+ captured=new Map(captured);
+ const reviewedRestored=new Set();
+ for(const row of reviewedSuccessor.deltas){
+  const input=captured.get(row.path);
+  requireIdentity(Buffer.isBuffer(input)&&!reviewedRestored.has(row.path),row.path+':not captured or duplicate successor');
+  reviewedRestored.add(row.path);
+  captured.set(row.path,reverseReviewedDelta(input,row));
+ }
+ const {latestSourceSuccessor,...priorSourceBook}=latestBook;
+ requireIdentity(latestSourceSuccessor?.schemaVersion===1&&latestSourceSuccessor.sourceApproval===false&&
+  latestSourceSuccessor.previousManifestSha256==='82e20086e9aed4a55a488ed5ce8e5e690e5dcc289c5109b53a9f6bbcaa175e5e'&&
+  digest(JSON.stringify(priorSourceBook,null,2)+'\n')===latestSourceSuccessor.previousManifestSha256,'latest source predecessor changed');
+ const {currentSourceSuccessor,...executionBook}=priorSourceBook;
  requireIdentity(currentSourceSuccessor?.schemaVersion===1&&currentSourceSuccessor.sourceApproval===false&&
   currentSourceSuccessor.previousManifestSha256==='80f0d2a8ca8e14f023872d600f345fd492ea322e5d70dc7cb1bc40135c63836d'&&
   digest(JSON.stringify(executionBook,null,2)+'\n')===currentSourceSuccessor.previousManifestSha256,'current source predecessor changed');
@@ -34,6 +62,13 @@ function directoryExecutionInputs(captured){
   executionSuccessor.previousManifestSha256==='e5df65bda5df1ea053f9f07129edb0d2496d4b262ff3c128241de45794fa3570'&&
   digest(JSON.stringify(current,null,2)+'\n')===executionSuccessor.previousManifestSha256,'execution predecessor changed');
  captured=new Map(captured);
+ const latestRestored=new Set();
+ for(const row of latestSourceSuccessor.deltas){
+  const input=captured.get(row.path);
+  requireIdentity(Buffer.isBuffer(input)&&!latestRestored.has(row.path),row.path+':not captured or duplicate latest source');
+  latestRestored.add(row.path);
+  captured.set(row.path,reverseReviewedDelta(input,row));
+ }
  const currentRestored=new Set();
  for(const row of currentSourceSuccessor.deltas){
   const input=captured.get(row.path);
@@ -65,7 +100,7 @@ function directoryExecutionInputs(captured){
   const input=originals.get(name);
   requireIdentity(Buffer.isBuffer(input)&&digest(input)===sha,name+':active input changed');
  }
- return {current:{...prior,...activeExecution.profile,...executionSuccessor.profile,...currentSourceSuccessor.profile},prior,originals};
+ return {current:{...prior,...activeExecution.profile,...executionSuccessor.profile,...currentSourceSuccessor.profile,...latestSourceSuccessor.profile,...reviewedSuccessor.profile,...receiptReadSuccessor.profile},prior,originals};
 }
 
 export function verifyCurrentDirectoryInputs(captured){

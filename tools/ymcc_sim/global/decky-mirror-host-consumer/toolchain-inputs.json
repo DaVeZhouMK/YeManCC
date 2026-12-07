@@ -27,11 +27,78 @@
       "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\typescript",
       "version": "5.9.3",
       "fileCount": 132
+    },
+    {
+      "name": "vue",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\vue@3.5.41_typescript@5.9.3\\node_modules\\vue",
+      "version": "3.5.41",
+      "fileCount": 2
+    },
+    {
+      "name": "@vue/compiler-dom",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+compiler-dom@3.5.41\\node_modules\\@vue\\compiler-dom",
+      "version": "3.5.41",
+      "fileCount": 2
+    },
+    {
+      "name": "@vue/compiler-core",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+compiler-core@3.5.41\\node_modules\\@vue\\compiler-core",
+      "version": "3.5.41",
+      "fileCount": 2
+    },
+    {
+      "name": "@vue/shared",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+shared@3.5.41\\node_modules\\@vue\\shared",
+      "version": "3.5.41",
+      "fileCount": 2
+    },
+    {
+      "name": "entities",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities",
+      "version": "7.0.1",
+      "fileCount": 6
+    },
+    {
+      "name": "@babel/parser",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@babel+parser@7.29.8\\node_modules\\@babel\\parser",
+      "version": "7.29.8",
+      "fileCount": 1
+    },
+    {
+      "name": "estree-walker",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\estree-walker@2.0.2\\node_modules\\estree-walker",
+      "version": "2.0.2",
+      "fileCount": 1
+    },
+    {
+      "name": "source-map-js",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js",
+      "version": "1.2.1",
+      "fileCount": 11
+    },
+    {
+      "name": "@vue/runtime-dom",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+runtime-dom@3.5.41\\node_modules\\@vue\\runtime-dom",
+      "version": "3.5.41",
+      "fileCount": 2
+    },
+    {
+      "name": "@vue/runtime-core",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+runtime-core@3.5.41\\node_modules\\@vue\\runtime-core",
+      "version": "3.5.41",
+      "fileCount": 2
+    },
+    {
+      "name": "@vue/reactivity",
+      "root": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+reactivity@3.5.41\\node_modules\\@vue\\reactivity",
+      "version": "3.5.41",
+      "fileCount": 2
     }
   ],
   "resolutions": {
     "esbuild": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\esbuild\\lib\\main.js",
-    "typescript": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\typescript\\lib\\typescript.js"
+    "typescript": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\typescript\\lib\\typescript.js",
+    "vue": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\vue@3.5.41_typescript@5.9.3\\node_modules\\vue\\index.js"
   },
   "esbuildBinary": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\@esbuild\\win32-x64\\esbuild.exe",
   "esbuildServiceArg": "--service=0.21.5",
@@ -751,6 +818,171 @@
       "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\typescript\\ThirdPartyNoticeText.txt",
       "sha256": "1af3c68039c57e539422da82a4faada506ce6d0ea6f90e0b699d02dbcdb7a90c",
       "package": "typescript"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\vue@3.5.41_typescript@5.9.3\\node_modules\\vue\\index.js",
+      "sha256": "a5287f6056bc5c2c569d318063ee043f55a0d323fa7262f64456d58fd574f928",
+      "package": "vue"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\vue@3.5.41_typescript@5.9.3\\node_modules\\vue\\dist\\vue.cjs.js",
+      "sha256": "033c70f903ab358d3e1a2b0474c21a63960e341266d84931d34420b43fb17846",
+      "package": "vue"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+compiler-dom@3.5.41\\node_modules\\@vue\\compiler-dom\\index.js",
+      "sha256": "21407fc5cebe255208627dd039f2284156be88abbd9123281a79581d349b48c1",
+      "package": "@vue/compiler-dom"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+compiler-dom@3.5.41\\node_modules\\@vue\\compiler-dom\\dist\\compiler-dom.cjs.js",
+      "sha256": "982dcfb9dd576ca1d72a36b7e6c9850da761c857efa334653954c85e6653867a",
+      "package": "@vue/compiler-dom"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+compiler-core@3.5.41\\node_modules\\@vue\\compiler-core\\index.js",
+      "sha256": "ccc969ede88026f2168f8a6ca482913664ac12b2e0cfe1e34cd211767e521a60",
+      "package": "@vue/compiler-core"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+compiler-core@3.5.41\\node_modules\\@vue\\compiler-core\\dist\\compiler-core.cjs.js",
+      "sha256": "8f566fcdf8be11f6070e895f87d29767d626c7cb7a814c9c0e0fc965977d0187",
+      "package": "@vue/compiler-core"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+shared@3.5.41\\node_modules\\@vue\\shared\\index.js",
+      "sha256": "22aeabedc1f2782f67b05c54df4382d4e52a0e0c384ff02349372e2acd9974ed",
+      "package": "@vue/shared"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+shared@3.5.41\\node_modules\\@vue\\shared\\dist\\shared.cjs.js",
+      "sha256": "cb8b5c2d5930cb40d6a3b028266cf8bbf0dd99cced447acb55416ffdbd8e2774",
+      "package": "@vue/shared"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities\\dist\\commonjs\\decode.js",
+      "sha256": "e318cd751279428b7d7e6e9e4c0dc7cc8a4c78e8c2bd00d42da9f8e7b3ef5c07",
+      "package": "entities"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities\\dist\\commonjs\\decode-codepoint.js",
+      "sha256": "98d97fd43e4db015e5afa7c69b1055cd1ade8114530ea01734add86184125271",
+      "package": "entities"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities\\dist\\commonjs\\generated\\decode-data-html.js",
+      "sha256": "80b85ad02696af10d597c1353db7eb01fbbe4db5b922ac8693c29cbe18d53ac4",
+      "package": "entities"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities\\dist\\commonjs\\internal\\decode-shared.js",
+      "sha256": "e68061084a578fa4f95bd96407f2a4e272bb38615ae1b1076d1181981ce95549",
+      "package": "entities"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities\\dist\\commonjs\\generated\\decode-data-xml.js",
+      "sha256": "07e89fa83ca837b188e4cc52a8d6d2b6983fc5a63b15abad789da9be2ea777b6",
+      "package": "entities"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\entities@7.0.1\\node_modules\\entities\\dist\\commonjs\\internal\\bin-trie-flags.js",
+      "sha256": "ddb6a8fcaab3a1fb6d60c576bf10302a554d71869b6466a14fc11a800264559a",
+      "package": "entities"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@babel+parser@7.29.8\\node_modules\\@babel\\parser\\lib\\index.js",
+      "sha256": "6969920ae0610df927b6b3e675d1309372c268e36d391652af8e3e0183cbe8f8",
+      "package": "@babel/parser"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\estree-walker@2.0.2\\node_modules\\estree-walker\\dist\\umd\\estree-walker.js",
+      "sha256": "183597c40a43d2a2ebda3dc85ae2dd70e107b3e5cec305b02a5bffa54e0f4b9b",
+      "package": "estree-walker"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\source-map.js",
+      "sha256": "dc098456c2d9ab90a4c0a17cca9be16665b9813df20906553a98b0088a157be7",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\source-map-generator.js",
+      "sha256": "645482e8d23fd49cd025a0ad07c2e2beb173995138370d6a73e596e18e889bd8",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\base64-vlq.js",
+      "sha256": "f3407e528f54ec0787bd0a71eeac0c99fffd98445916fcbe116dc69ca3be928b",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\base64.js",
+      "sha256": "651bf433cf05e9ec8cee0b94639483236a605d48279e83d3d5c5de81c21d6599",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\util.js",
+      "sha256": "0629f3ae2f3049cda3a2e87ea651dcf0cc71108f4681795ab989a8ac1573fc03",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\array-set.js",
+      "sha256": "163bb3055aaea7140167740036a83161fd912c344b14f992754b80f21477d754",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\mapping-list.js",
+      "sha256": "35ddb82861f11a70ab84cb47d620fcb28d7f884bb444644e06bde815b836ef9e",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\source-map-consumer.js",
+      "sha256": "78f7a8f6d20f51a99a9cbd8d552321b1a72de9b9fb9c39dbeb27dc84eb2eade5",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\binary-search.js",
+      "sha256": "c7f4a47a125af0bd860443dfd71d2f412d1a97dcb53ab7038189d63b91dc32bd",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\quick-sort.js",
+      "sha256": "72ed4911cdc72232cac53cac995e28e865cd4302186173bba74ff6436c089915",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\source-map-js@1.2.1\\node_modules\\source-map-js\\lib\\source-node.js",
+      "sha256": "b45db8183550ca1e6259976f6ceee89f6764360c56cf206701bd2f7471144e31",
+      "package": "source-map-js"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+runtime-dom@3.5.41\\node_modules\\@vue\\runtime-dom\\index.js",
+      "sha256": "32a727cae7f8ef6ff93696552dd16b5fd355207439f74421dd9f19d7193f866f",
+      "package": "@vue/runtime-dom"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+runtime-dom@3.5.41\\node_modules\\@vue\\runtime-dom\\dist\\runtime-dom.cjs.js",
+      "sha256": "5f155f9d1a4e5eabb3b2227b8f289da53c0671917e12d6fa9013f80c8b763dbd",
+      "package": "@vue/runtime-dom"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+runtime-core@3.5.41\\node_modules\\@vue\\runtime-core\\index.js",
+      "sha256": "62c7b9f4f1090dd5217eccacffb381d56a5d27f60c0256e7f04915a77489ef82",
+      "package": "@vue/runtime-core"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+runtime-core@3.5.41\\node_modules\\@vue\\runtime-core\\dist\\runtime-core.cjs.js",
+      "sha256": "01863738f63ce23838d1251b0f0c5f59568e503741b73e6aac039f08a9b64a45",
+      "package": "@vue/runtime-core"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+reactivity@3.5.41\\node_modules\\@vue\\reactivity\\index.js",
+      "sha256": "ea58baa61892122ece77249d50c4b4bcdda46dd5233d6908d86d6bb4f874a109",
+      "package": "@vue/reactivity"
+    },
+    {
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\NodeTools\\node_modules\\.pnpm\\@vue+reactivity@3.5.41\\node_modules\\@vue\\reactivity\\dist\\reactivity.cjs.js",
+      "sha256": "ced4b68a84b160893c7cd9951a4ea11cc093b122dfead31139b6f4e89ba2f64a",
+      "package": "@vue/reactivity"
     }
   ],
   "currentResolutionRebind": {
@@ -783,5 +1015,10 @@
       }
     ],
     "historicalBindingMetadataPreserved": true
+  },
+  "currentVueRuntime": {
+    "reference": "tools/ymcc_sim/global/ui-navigation/toolchain-inputs.json",
+    "referenceSha256": "a42740bed8ed931102856eae025acdaa0b46feea9a12e756f35427457d2b5e30",
+    "observedFiles": 33
   }
 }

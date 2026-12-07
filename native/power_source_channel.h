@@ -142,8 +142,7 @@ class Publisher {
             reinterpret_cast<const unsigned char*>(&wire_) + sizeof(LONG), sizeof(wire_) - sizeof(LONG));
         InterlockedIncrement(&view_->sequence);
     }
-    bool create(DWORD kind, const detail::Identity& upstream) noexcept {
-        std::lock_guard lock(mutex_);
+    bool createLocked(DWORD kind, const detail::Identity& upstream) noexcept {
         if (view_) return wire_.kind == kind && wire_.upstreamPid == upstream.pid && wire_.upstreamBirth == upstream.birth;
         detail::Identity self;
         if (!detail::identity(GetCurrentProcess(), self) ||
@@ -163,10 +162,23 @@ public:
     Publisher() = default;
     Publisher(const Publisher&) = delete;
     ~Publisher() { if (view_) UnmapViewOfFile(view_); if (mapping_) CloseHandle(mapping_); }
-    bool start() noexcept { return create(detail::rootKind, {}); }
-    bool redirect(const detail::Identity& upstream) noexcept { return create(detail::redirectKind, upstream); }
-    bool publish(const Snapshot& sample) noexcept {
+    bool start() noexcept {
         std::lock_guard lock(mutex_);
+        return createLocked(detail::rootKind, {});
+    }
+    bool hasPublishedRoot() noexcept {
+        std::lock_guard lock(mutex_);
+        return view_ && wire_.kind == detail::rootKind && published_;
+    }
+    bool redirect(const detail::Identity& upstream) noexcept {
+        std::lock_guard lock(mutex_);
+        return createLocked(detail::redirectKind, upstream);
+    }
+    bool publish(const Snapshot& sample, bool retryRootStart = false) noexcept {
+        std::lock_guard lock(mutex_);
+        // The existing publisher can recover from a transient startup failure
+        // on its next real sample, without opening an additional sampling path.
+        if (!view_ && retryRootStart && !createLocked(detail::rootKind, {})) return false;
         if (!view_ || wire_.kind != detail::rootKind ||
             (published_ && sample.sampleSequence <= wire_.sampleSequence)) return false;
         wire_.sampleSequence = sample.sampleSequence; wire_.revision = sample.revision;
@@ -180,24 +192,24 @@ public:
 };
 inline Publisher& publisher() { static Publisher instance; return instance; }
 inline bool startPublisher() noexcept { return publisher().start(); }
-inline bool publish(const Snapshot& sample) noexcept { return publisher().publish(sample); }
+inline bool publish(const Snapshot& sample) noexcept { return publisher().publish(sample, true); }
 
 class Consumer {
     mutable std::mutex mutex_;
     detail::Peer parent_, upstream_;
     detail::Identity root_;
     bool attached_ = false, redirected_ = false;
-public:
-    Consumer() = default;
-    Consumer(const Consumer&) = delete;
-    // source is the existing, validated lifetime handle. We retain our own
-    // QUERY|SYNC duplicate and verify birth/session against that same handle.
-    bool attach(HANDLE source, std::uint64_t expectedBirth = 0) noexcept {
-        std::lock_guard lock(mutex_);
+    HANDLE hostParent_ = nullptr;
+    std::uint64_t hostParentBirth_ = 0, hostRetryAt_ = 0;
+    void clearHostParent() noexcept {
+        if (hostParent_) CloseHandle(hostParent_);
+        hostParent_ = nullptr;
+    }
+    bool attachLocked(HANDLE source, std::uint64_t expectedBirth, bool directParentVerified) noexcept {
         attached_ = redirected_ = false; root_ = {}; upstream_.reset(); parent_.reset();
         detail::Identity self;
         if (!detail::identity(GetCurrentProcess(), self) || !parent_.open(source, expectedBirth, self.session) ||
-            parent_.id.birth > self.birth || !detail::directParent(parent_.id.pid)) return false;
+            parent_.id.birth > self.birth || (!directParentVerified && !detail::directParent(parent_.id.pid))) return false;
         detail::Wire wire;
         if (!detail::coherent(parent_.view, wire) || !detail::valid(wire, parent_.id)) return false;
         if (wire.kind == detail::rootKind) {
@@ -216,18 +228,54 @@ public:
         attached_ = parent_.alive() && (!redirected_ || upstream_.alive());
         return attached_;
     }
-    bool attach(DWORD parentPid) noexcept {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parentPid);
-        const bool result = attach(process); // A failed open also invalidates the old source.
-        if (process) CloseHandle(process);
-        return result;
+    bool retryHostLocked() noexcept {
+        if (!hostParent_) return false;
+        if (WaitForSingleObject(hostParent_, 0) != WAIT_TIMEOUT) {
+            clearHostParent();
+            return false;
+        }
+        const auto now = GetTickCount64();
+        if (now < hostRetryAt_) return false;
+        hostRetryAt_ = now + 1000;
+        if ((!attached_ && !attachLocked(hostParent_, hostParentBirth_, true)) ||
+            !parent_.alive() || (redirected_ && !upstream_.alive()) || !publisher().redirect(root_)) return false;
+        clearHostParent();
+        return true;
+    }
+public:
+    Consumer() = default;
+    Consumer(const Consumer&) = delete;
+    ~Consumer() { clearHostParent(); }
+    // A worker's admission still requires the mapping on the first attempt.
+    bool attach(HANDLE source, std::uint64_t expectedBirth = 0) noexcept {
+        std::lock_guard lock(mutex_);
+        clearHostParent();
+        return attachLocked(source, expectedBirth, false);
+    }
+    // A long-lived host may retry via existing reads, bound to the original
+    // direct parent handle even when its map was unavailable at startup.
+    bool attachHost(DWORD parentPid) noexcept {
+        std::lock_guard lock(mutex_);
+        clearHostParent();
+        attached_ = redirected_ = false; root_ = {}; upstream_.reset(); parent_.reset();
+        hostParent_ = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parentPid);
+        detail::Identity self, parent;
+        if (!hostParent_ || !detail::identity(GetCurrentProcess(), self) || !detail::identity(hostParent_, parent) ||
+            parent.pid != parentPid || parent.session != self.session || parent.birth > self.birth || !detail::directParent(parentPid)) {
+            clearHostParent();
+            return false;
+        }
+        hostParentBirth_ = parent.birth;
+        hostRetryAt_ = 0;
+        return retryHostLocked();
     }
     detail::Identity rootIdentity() const noexcept {
         std::lock_guard lock(mutex_);
         return attached_ ? root_ : detail::Identity{};
     }
-    Snapshot snapshot() const noexcept {
+    Snapshot snapshot() noexcept {
         std::lock_guard lock(mutex_);
+        if (hostParent_) (void)retryHostLocked();
         if (!attached_ || !parent_.alive() || (redirected_ && !upstream_.alive())) return {};
         const auto& peer = redirected_ ? upstream_ : parent_;
         detail::Wire wire;
@@ -349,9 +397,9 @@ public:
             binding_.bind(parent_); // Unavailable publisher/notifications: UNKNOWN.
             return false;
         }
-        const bool attached = parent_.attach(parentPid);
+        const bool attached = parent_.attachHost(parentPid);
         binding_.bind(parent_); // Bind even on failure: never fall back to OS.
-        return attached && publisher().redirect(parent_.rootIdentity());
+        return attached;
     }
 };
 } // namespace ymcc::powerSource::channel

@@ -3,7 +3,7 @@ import { globalShortcutContainer, prepareGlobalShortcutEdit } from '../../src/br
 import { normalizeScreenTouchpadSummon, screenTouchpadDefaults } from '../../src/bridge/screenTouchpadDefaults';
 import { computeInputConfigHash } from '../../src/bridge/inputConfigHash';
 import { equalSettingsDocuments } from '../../src/bridge/settingsBaseline';
-import { captureBootPreferenceWrite, type BootPreferenceWrite } from '../../src/bridge/bootModeGlobalPreferences';
+import { captureBootPreferenceWrite, projectBootPreferenceExtensions, type BootPreferenceWrite } from '../../src/bridge/bootModeGlobalPreferences';
 /** In-memory native owners. Never imports production IO or writes user settings. */
 export const copy = <T>(value: T): T => structuredClone(value);
 export const calls: Array<{op:string;value?:any;origin?:string;scopedAppearanceRead?:boolean}> = [];
@@ -49,7 +49,7 @@ export async function saveQuickAppList(expected:any,apps:any[],isCurrent?:()=>bo
  settings.quickApps.apps=copy(apps);return true;
 }
 export async function saveSettingsSection(section:string,value:any){return updateSettings(draft=>{draft[section]={...draft[section],...copy(value)};});}
-export async function updateSettings(update:any){record('settings.update');const draft=copy(settings);await update(draft);await hooks.settingsWrite?.(copy(draft));if(draft.extensions?.bootModesStartupResult&&faults['startup.result.write']){faults['startup.result.write']--;throw Error('injected:startup.result.write');}settings=JSON.parse(JSON.stringify(draft));return copy(settings);}
+export async function updateSettings(update:any,_options?:unknown,scope?:{check():void;confirm():Promise<void>}){record('settings.update');scope?.check();const draft=copy(settings);await update(draft);await scope?.confirm();await hooks.settingsWrite?.(copy(draft));if(draft.extensions?.bootModesStartupResult&&faults['startup.result.write']){faults['startup.result.write']--;throw Error('injected:startup.result.write');}settings=JSON.parse(JSON.stringify(draft));await hooks.settingsAfterCommit?.();return copy(settings);}
 export async function updateSettingsForInputReceipt(identity:{revision:number;hash:string},update:any,isCurrent:(settings?:any)=>boolean=()=>true,_options:{origin?:string}={}){
  const {revision,hash}=identity,epoch=generation;
  const matches=()=>settings.input.revision===revision&&computeInputConfigHash(settings.input)===hash;
@@ -79,8 +79,7 @@ function nativeSteamMouseState(operation:boolean){return {ok:!operation,backend:
 export async function getMouseModeState(){state.mouseReads++;await hooks.mouseRead?.();return nativeMouseSteamBlocked()?{...nativeSteamMouseState(false),mode:state.mouse.mode}:copy(state.mouse);}
 function bootMouseExpired(context?:any,current=settings){
  if(!context)return null;
- const modeKeys=['bootModes','bootModesAppliedBoot','bootModesActiveBoot','bootModesStartupResult','bootModesClaimWriteId'];
- const project=(extensions:any)=>Object.fromEntries(modeKeys.filter(key=>extensions?.[key]!==undefined).map(key=>[key,extensions[key]]));
+ const project=projectBootPreferenceExtensions;
  if(context.input.revision===current.input.revision&&computeInputConfigHash(context.input)===computeInputConfigHash(current.input)&&equalSettingsDocuments(project(context.extensions),project(current.extensions)))return null;
  return {ok:false,on:false,stateKnown:false,controlAllowed:true,reason:'boot_request_expired',superseded:true};
 }
@@ -103,12 +102,12 @@ function bootSteamStartupExpired(context:any,enabled:boolean){
  const projected=copy(settings);projected.extensions.bootModes=copy(wanted);return bootMouseExpired(context,projected);
 }
 
-export async function setMouseModeEnabled(on:boolean,bootContext?:any){record('mouse.enable',on);await hooks.mouseWrite?.(copy(bootContext),on);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.on=on;state.mouse.mode=on?'on':'off';state.mouse.provider='ymcc';settings.gamepad.mouseMode=state.mouse.mode;if(on&&faults['mouse.start.partial']){faults['mouse.start.partial']--;throw new Error('injected:mouse.start.partial');}return copy(state.mouse);}
-export async function setMouseModePolicy(mode:'on'|'off'|'auto',bootContext?:any){record('mouse.policy',mode);await hooks.mouseWrite?.(copy(bootContext),mode);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.mode=mode;state.mouse.on=mode==='auto'?state.mouseAutoOn:mode==='on';state.mouse.provider='ymcc';settings.gamepad.mouseMode=mode;return copy(state.mouse);}
-export async function setMouseBackend(backend:string,bootContext?:any){record('mouse.backend',backend);await hooks.mouseBackend?.(copy(bootContext),backend);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);if(!['joyxoff','ymcc'].includes(backend))return {ok:false,backend:state.mouse.backend,reason:'invalid_backend'};state.mouse.backend=backend;state.nativeGamepadFlags.mouseBackend=backend;settings.gamepad.mouseBackend=backend;return copy(state.mouse);}
+export async function setMouseModeEnabled(on:boolean,bootContext?:any){record('mouse.enable',on);await hooks.mouseWrite?.(copy(bootContext),on);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.on=on;state.mouse.mode=on?'on':'off';state.mouse.provider='ymcc';if(!bootContext)settings.gamepad.mouseMode=state.mouse.mode;else delete state.mouse.desktopMousePreset;if(on&&faults['mouse.start.partial']){faults['mouse.start.partial']--;throw new Error('injected:mouse.start.partial');}return copy(state.mouse);}
+export async function setMouseModePolicy(mode:'on'|'off'|'auto',bootContext?:any,_signal?:AbortSignal,_expected?:unknown,preset?:number){record('mouse.policy',mode);await hooks.mouseWrite?.(copy(bootContext),mode);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.mode=mode;state.mouse.on=mode==='auto'?state.mouseAutoOn:mode==='on';state.mouse.provider='ymcc';if(!bootContext)settings.gamepad.mouseMode=mode;else if(preset===undefined)delete state.mouse.desktopMousePreset;else state.mouse.desktopMousePreset=preset;return copy(state.mouse);}
+export async function setMouseBackend(backend:string,bootContext?:any){record('mouse.backend',backend);await hooks.mouseBackend?.(copy(bootContext),backend);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);if(!['joyxoff','ymcc'].includes(backend))return {ok:false,backend:state.mouse.backend,reason:'invalid_backend'};state.mouse.backend=backend;state.nativeGamepadFlags.mouseBackend=backend;if(!bootContext)settings.gamepad.mouseBackend=backend;return copy(state.mouse);}
 // Native summon.set updates the live g_summon shortcut cache as well as the saved gamepad section.
 export async function summonGet(){return copy(state.nativeGamepadFlags);}
-export async function summonSet(flags:any){record('summon.set',flags);await hooks.summonSet?.();for(const [key,value]of Object.entries(flags)){if(key in state.nativeGamepadFlags&&key!=='mouseBackend')state.nativeGamepadFlags[key]=value===true;if(key==='mouseBackend'&&['joyxoff','ymcc'].includes(String(value))){state.nativeGamepadFlags.mouseBackend=value;state.mouse.backend=value;}}settings.gamepad={...settings.gamepad,...copy(state.nativeGamepadFlags)};const result=copy(state.nativeGamepadFlags);if(faults['summon.ack-mismatch']){faults['summon.ack-mismatch']--;const key=Object.keys(flags).find(k=>typeof flags[k]==='boolean');if(key)result[key]=!flags[key];}return result;}
+export async function summonSet(flags:any){record('summon.set',flags);await hooks.summonSet?.();for(const [key,value]of Object.entries(flags)){if(key in state.nativeGamepadFlags&&key!=='mouseBackend')state.nativeGamepadFlags[key]=value===true;if(key==='mouseBackend'&&['joyxoff','gamebar'].includes(String(value))){state.nativeGamepadFlags.mouseBackend=value;state.mouse.backend=value;}}settings.gamepad={...settings.gamepad,...copy(state.nativeGamepadFlags)};const result=copy(state.nativeGamepadFlags);if(faults['summon.ack-mismatch']){faults['summon.ack-mismatch']--;const key=Object.keys(flags).find(k=>typeof flags[k]==='boolean');if(key)result[key]=!flags[key];}return result;}
 export const getFanFeatureSettings=()=>copy(settings.fan);
 export const DEFAULT_FAN_PRESET_CURVES={soft:[{tempC:0,dutyPercent:0},{tempC:100,dutyPercent:70}],balanced:[{tempC:0,dutyPercent:0},{tempC:100,dutyPercent:90}],aggressive:[{tempC:0,dutyPercent:0},{tempC:100,dutyPercent:100}]};
 export const fanHostLifecycle={get hasControlIntent(){return state.fanIntent;},get controlReady(){return state.fanReady;},get controlCancellationRevision(){return state.fanCancellationRevision??0;},get controlIntentRevision(){return state.fanIntentRevision??0;},async start(){record('fan.start');await hooks.fanStart?.();state.fanReady=true;return {allowed:true,writeReady:true};},async disable(){record('fan.disable');state.fanCancellationRevision=(state.fanCancellationRevision??0)+1;state.fanIntentRevision=(state.fanIntentRevision??0)+1;state.fanIntent=false;state.fanReady=false;},async close(){record('fan.close');state.fanCancellationRevision=(state.fanCancellationRevision??0)+1;state.fanIntentRevision=(state.fanIntentRevision??0)+1;state.fanIntent=false;state.fanReady=false;},async applyPreset(preset:any,nodes:any){record('fan.preset',{preset,nodes});state.fanIntentRevision=(state.fanIntentRevision??0)+1;state.fanIntent=true;}};
@@ -124,6 +123,7 @@ function monitorReceiptOwner(value:any){return {boot:value.input.startupObserved
 export async function emitMonitorOutputApplied(preferences:any,result:any,intent:any={startupReceiptOwner:monitorReceiptOwner(settings)}){await emitMemoryIpc('fixture.monitor-applied',{preferences,result,intent});}
 export const monitorOutputCoordinator={async apply(value:any,options:any={}){record('monitor.apply',value);state.monitorApplyOptions=copy(options);const result=faults['monitor.pending']?(faults['monitor.pending']--,{ok:false,applied:'unknown',reason:'fixture monitor not confirmed'}):{ok:true,applied:value.enabled?value.output:'off',reason:'fixture owner confirmed'};void emitMonitorOutputApplied(value,result,{startupReceiptOwner:monitorReceiptOwner(options.bootContext??settings)});return result;}};
 export async function screenTouchpadsGet(persona:string){return copy(state.touch[persona]??{persona,layout:'off',enabled:false,ok:true,available:true});}
+export const screenTouchpadWriteKey=()=>'browser';
 export async function screenTouchpadsSet(patch:any,persona:string){record('touch.set',{patch,persona});state.touch[persona]={...state.touch[persona],...copy(patch)};return {ok:true,settingsSaved:true};}
 export async function screenTouchpadsSaveProfiles(profiles:any,expectedProfiles:any,bootContext?:any){
  record('touch.saveProfiles',{profiles,expectedProfiles,bootContext});
@@ -144,6 +144,7 @@ export const shell={async execute(path:string,args:any,bootContext?:any){record(
 export const display={async getModes(){await hooks.displayRead?.();return copy(state.displayModes??{current:'',modes:[]});},async setMode(mode:any,options:{origin?:string}={}){record('display.set',mode);(state.preferenceOrigins??=[]).push({part:'display',origin:options.origin});if(state.displayModes)state.displayModes.current=mode.id;return hooks.displayResult?hooks.displayResult():{...copy(mode),ok:true};}};
 export const gamepadFeedback={}; export const wakePassword={async set(enabled:boolean,options:{origin?:string}={}){record('wakePassword.set',enabled);(state.preferenceOrigins??=[]).push({part:'wake-password',origin:options.origin});const preferenceSaved=!faults['wakePassword.save'];if(!preferenceSaved)faults['wakePassword.save']--;return {ok:true,known:true,enabled,preferenceSaved};}};
 export const getPolicyGame=()=>null;
+export { performanceConsumptionSignature } from '../../src/bridge/performanceControls';
 export const isGameStatusCurrent=()=>true;
 export function onContinuousPerformanceApplied(listener:any,onInvalidated?:()=>void){
  const stop=on('performance.applied',raw=>listener(raw.signature,raw.context));
@@ -225,6 +226,11 @@ async function retireLegacyStartup(args:any){
  throw Error('INVALID_BOOT_LEGACY_STARTUP_TARGET');
 }
 export const defaultReceiptPower={known:true,phase:'ready',generation:2,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,hardwareWritesAllowed:true,notificationPending:false};
+export const getSharedPowerLifecycle=()=>state.powerLifecycle??defaultReceiptPower;
+export const isSharedPowerLifecycleAdmitted=(power:any)=>power?.known===true&&power.hardwareWritesAllowed===true&&!power.notificationPending;
+export const sharedPowerWriteScope=(power:any)=>isSharedPowerLifecycleAdmitted(power)?[power.generation,power.suspendSerial,power.observedNotificationSequence]:null;
+export const sharedPowerOperationKey=(power:any)=>sharedPowerWriteScope(power)?.concat(power.admissionRevision??0).join(':');
+export const beginSharedPowerLifecycleReadback=()=>()=>{};
 function readFrameSlot(){
  const power=state.powerLifecycle??defaultReceiptPower;
  return {ok:true,row:{enabled:state.addon,token:state.addon?(state.linkedToken??'fixture-active'):'steamscale:absent'},
@@ -233,6 +239,7 @@ function readFrameSlot(){
 export async function invoke(op:string,args:any){record('ipc.'+op,args);if(op==='power.lifecycle')return copy(state.powerLifecycle??defaultReceiptPower);
  if(op==='steam.links.config.get'&&args?.key==='steamscale'){
   if(state.linkedVerifyPending){state.linkedVerifyPending=false;await hooks.frameStartupRead?.();}
+  else await hooks.frameStartupBaselineRead?.();
   return readFrameSlot();
  }
  if(op==='bootMode.legacyStartup.retire')return retireLegacyStartup(args);if(op==='steam.startup.get')return 'nativeStartupReply' in state?copy(state.nativeStartupReply):readBootSteamStartup();if(op==='input.shortcutRuntime.get'){const target=settings.input.outputTarget,motion=settings.input.gyroMotion;const reply=copy(state.shortcutRuntime??{active:false,persona:target.persona,virtualEnabled:target.persona!=='disabled'&&(target.buttonMappingEnabled===true||target.gyroEnabled===true),gyroEnabled:target.gyroEnabled===true&&motion.enabled===true});await hooks.shortcutRead?.();return reply;}if(op==='display.setMode')return {...copy(args),ok:true};if(op==='display.getModes')return copy(state.displayModes??{current:'',modes:[]});if(op==='fxsound.setEnabled'){if(args?.enabled!==true)throw Error('boot must only request FxSound ON');await hooks.fxSet?.(copy(args.bootContext));if(bootMouseExpired(args.bootContext))return {ok:false,reason:'boot_request_expired',state:{known:false}};(state.softwareEffects??=[]).push({op:'fx'});await hooks.fxCompleted?.();return {ok:true,copied:false,reused:true,repaired:false,reason:'静默启动',state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'移动端通用音频优化',output:'fixture FxSound',reason:''}};}if(op==='input.gameOverride.session')return hooks.nativeSession?.() ?? 'fixture-native-session-1';if(op==='bootMode.startup.identity')return hooks.bootIdentity ? hooks.bootIdentity() : 'fixture-windows-boot-1';throw new Error('Unexpected native operation: '+op);}
@@ -272,7 +279,8 @@ export const deckySidebar={async get(){return await hooks.deckyGet?.()??{enabled
 // Retired startup entries are configuration only; removing them never stops a current mouse owner.
 export const registry={
  async read(hive:string,key:string,name:string){record('registry.read',{hive,key,name});if(hive==='HKCU'&&key==='Software\\Microsoft\\GameBar'&&name==='UseNexusForGameBarEnabled'){await hooks.gameBarRead?.();return 'gameBarControllerWindows' in state?state.gameBarControllerWindows:null;}return name==='Joyxoff'?state.joyStartup:name==='ACSettingIndex'||name==='DCSettingIndex'?state.brightnessRaw??null:null;},
- async write(hive:string,key:string,name:string,value:number){record('registry.write',{hive,key,name,value});if(hive!=='HKCU'||key!=='Software\\Microsoft\\GameBar'||name!=='UseNexusForGameBarEnabled'||![0,1].includes(value))throw Error('Unexpected memory registry write');await hooks.gameBarWrite?.();if(state.gameBarWriteRejected)return false;if(!state.gameBarNoReadback)state.gameBarControllerWindows=value;return true;}
+ async write(hive:string,key:string,name:string,value:number){record('registry.write',{hive,key,name,value});if(hive!=='HKCU'||key!=='Software\\Microsoft\\GameBar'||name!=='UseNexusForGameBarEnabled'||![0,1].includes(value))throw Error('Unexpected memory registry write');await hooks.gameBarWrite?.();if(state.gameBarWriteRejected)return false;if(!state.gameBarNoReadback)state.gameBarControllerWindows=value;return true;},
+ async writeGameBarController(enabled:boolean,scope:readonly number[],revision:number){await hooks.gameBarWire?.(scope,revision);return registry.write('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled',Number(enabled));}
 };
 export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
 export async function detectPowerModeReliable(){return 'powerMode' in state?state.powerMode:'ac';}
@@ -283,5 +291,8 @@ export async function joySet(enabled:boolean){record('joy.startup',enabled);if(!
 export async function deleteTask(name:string){record('legacy.desktop.remove',name);state.legacyDesktop=false;return true;}
 
 // Actual desktop startup preference code owns task intent; only the OS edge is memory.
-export async function taskExists(name:string){record('desktop.task.read',name);return name==='桌面模式-开机设置为桌面模式'&&state.legacyDesktop===true;}
-export async function toggleTask(name:string,enabled:boolean){record('desktop.task.set',{name,enabled});if(name!=='桌面模式-开机设置为桌面模式')throw Error('Unexpected desktop task');state.legacyDesktop=enabled;return enabled;}
+export const DESKTOP_MODE_BOOT_TASK='桌面模式-开机设置为桌面模式';
+export async function taskExists(name:string){record('desktop.task.read',name);return name===DESKTOP_MODE_BOOT_TASK&&state.legacyDesktop===true;}
+export function captureTaskBatchPower(signal?:AbortSignal){const revision=hooks.taskAdmissionRevision?.();const check=()=>{if(signal?.aborted||hooks.taskAdmissionRevision?.()!==revision||hooks.taskPowerReady?.()===false)throw Error('injected:task power retired');};check();return {powerScope:[1,0,0] as const,publicationRevision:revision??1,check,async confirm(){check();}};}
+export async function withFirstTaskPower(signal:AbortSignal|undefined,run:(power:ReturnType<typeof captureTaskBatchPower>)=>Promise<void>){await hooks.waitFirstTaskPower?.(signal);if(!signal?.aborted)await run(captureTaskBatchPower(signal));}
+export async function toggleTask(name:string,enabled:boolean){record('desktop.task.set',{name,enabled});if(name!=='桌面模式-开机设置为桌面模式')throw Error('Unexpected desktop task');state.legacyDesktop=enabled;hooks.desktopTaskAfterCommit?.();return enabled;}

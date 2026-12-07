@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { installUpdaterFixtureEnvironment } from './lib/updater_fixture_environment';
 import { APP_VERSION } from '../src/version';
 const p=APP_VERSION.split('.').map(Number),version=p[0]+'.'+p[1]+'.'+(p[2]+1),sha='C'.repeat(64);
 let receive:(event:{data:any})=>void=()=>{};
@@ -14,7 +15,8 @@ const win=new EventTarget() as any;win.chrome={webview:{addEventListener(_name:s
   else if(req.cmd==='app.downloadUpdate'){if(!lostReply)throw Error('competing download forbidden');native={...native,operationId:req.args.operationId,activeDownloadOperation:'',downloadActive:false,phase:'downloaded',stage:'install'};}
   else throw Error('FORBIDDEN '+req.cmd);
  });
-}}};(globalThis as any).window=win;
+}}};installUpdaterFixtureEnvironment(win, event => receive(event));
+(globalThis as any).window=win;
 const m=await import('../src/bridge/updateManager');let checks=0;
 function check(label:string,fn:()=>void){fn();checks++;console.log('PASS '+label);}
 await m.ensureUpdateManager();

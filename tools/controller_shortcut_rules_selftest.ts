@@ -25,6 +25,16 @@ const keyboardContract = assertKeyboardActionContract();
 console.log('keyboard identity contract:', keyboardContract.validMappings, 'mappings PASS');
 
 const baseline = newControllerShortcutRule('baseline');
+const defaultMouseSwitch = nativeDefaultRule('mouseToggle');
+if (defaultMouseSwitch.actionId !== 'mouse.toggle' || defaultMouseSwitch.trigger !== 'hold' ||
+    defaultMouseSwitch.inputs.map(input => input.code).sort().join('+') !== 'back+y') throw new Error('legacy mouse switch binding changed');
+const customMouseCycle = { ...baseline, id: 'custom-mouse-cycle', actionId: 'mouse.cycle', params: {} };
+const mouseRules = [defaultMouseSwitch, customMouseCycle];
+if (validateControllerShortcutRules(mouseRules).length !== 0 ||
+    readControllerShortcutRules({ shortcutRules: mouseRules }).map(rule => rule.actionId).join(',') !== 'mouse.toggle,mouse.cycle' ||
+    actionById('mouse.toggle')?.label !== '模拟鼠标开关' || actionById('mouse.cycle')?.label !== '模拟鼠标模式切换') {
+  throw new Error('mouse switch and cycle must remain separate and survive settings readback');
+}
 if (validateControllerShortcutRules([baseline]).length !== 0) throw new Error('baseline rule rejected');
 const oneButton = { ...baseline, id: 'one-button', inputs: [baseline.inputs[0]] };
 // 单手柄键的长按、按下、松开和双击均由正式规则与原生消费者支持。
@@ -168,8 +178,18 @@ for (const saved of [[], [legacyF7], [legacyF7, customF7]]) {
 if (validateControllerShortcutRules([customF7]).length !== 0) throw new Error('user-created Start/F7 was rejected');
 console.log('Start/F7 default retirement: empty config, legacy true, persisted default, custom preservation and reload PASS');
 // New switches store only a rule parameter, never global/game/startup intent.
+{
+  const id = 'input.gyroPower';
+  const action = actionById(id);
+  const rule = { ...newControllerShortcutRule('gyro-power', id), inputs: [{ source: 'controller' as const, code: 'X' }] };
+  if (!action?.available || action.label !== '陀螺仪开关' || action.scope !== 'native-global' || action.parameters?.length) throw new Error('current gyro power action missing or requires parameters');
+  if (validateControllerShortcutRules([rule]).length || Object.keys(rule.params).length) throw new Error('parameterless gyro power did not validate');
+  const read = readControllerShortcutRules({ shortcutRules: [rule] });
+  if (reconcileControllerShortcutRules(read, { enabled: false }).rules.at(-1)?.actionId !== id) throw new Error('gyro power lost on reload');
+  if (!validateControllerShortcutRules([{ ...rule, trigger: 'repeat' }]).length) throw new Error('gyro power accepted repeat');
+}
 for (const [id, label, presets] of [
-  ['input.gyroToggle', '陀螺仪开关', ['fps', 'racing', 'custom', 'steam']],
+  ['input.gyroToggle', '陀螺仪预设切换', ['fps', 'racing', 'custom', 'steam']],
   ['input.virtualGamepadToggle', '虚拟手柄开关', ['steamdeck', 'dualsense-edge', 'elite']],
 ] as const) {
   const action = actionById(id);

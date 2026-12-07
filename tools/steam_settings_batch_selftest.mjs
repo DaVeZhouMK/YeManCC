@@ -132,6 +132,17 @@ export async function prepareSteamMonitorLiveRead({repoRoot, outputDir, ownedApp
     'tools/fixtures/steam_settings_module_profile_preparation/before-queue.source.json'])freeze(relative);
   if(ownedApply)freeze('tools/fixtures/steam_monitor_owned_apply_cases.inc');
   if(ordinaryWrite)for(const relative of ['tools/fixtures/steam_monitor_write_shared_cases.inc','native/steam_overlay_startup.h','native/sleep_steam_preferences.h','native/main.cpp'])freeze(relative);
+  const selected=new Set(sources.map(item=>item.relative));
+  for(const item of sources){
+    if(!item.relative.startsWith('native/')||!item.relative.endsWith('.h'))continue;
+    const text=fs.readFileSync(item.frozen.file,'utf8');
+    for(const match of text.matchAll(/^\s*#\s*include\s*"([^"\r\n]+)"/gm)){
+      const choices=[path.posix.join(path.posix.dirname(item.relative),match[1]),path.posix.join('deps/json',match[1])];
+      const next=choices.find(file=>!file.startsWith('../')&&fs.existsSync(path.join(repo,file)));
+      assert(next,'Missing monitor fixture include: '+item.relative+' -> '+match[1]);
+      if(!selected.has(next)){selected.add(next);freeze(next);}
+    }
+  }
   const {extract}=await import(pathToFileURL(path.join(out,'tools/fixtures/legion_motion_consumer/extract_main.mjs')));
   const {steamSessionObserverPublication}=await import(pathToFileURL(path.join(out,'tools/fixtures/steam_session_observer_publication.mjs')));
   const observer=steamSessionObserverPublication(fs.readFileSync(path.join(out,'native/steam_session_observer.h')));

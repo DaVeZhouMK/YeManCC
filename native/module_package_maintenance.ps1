@@ -12,6 +12,12 @@ using System.Runtime.InteropServices;
 namespace Ymcc {
  public sealed class UpdaterIdentity { public string Image; public string Creation; }
  public static class UpdaterProcessIdentity {
+  delegate bool EnumWindow(IntPtr window,IntPtr value);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback,IntPtr value);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,StringBuilder name,int count);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr window,uint message,IntPtr w,IntPtr l);
   [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
   [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h,uint timeout);
@@ -27,6 +33,21 @@ namespace Ymcc {
    IntPtr handle=OpenProcess(0x1000u|0x100000u,false,pid);
    if(handle==IntPtr.Zero){int error=Marshal.GetLastWin32Error();if(error==87)return null;throw new Win32Exception(error);}
    try{return ReadHandle(handle);}finally{CloseHandle(handle);}
+  }
+  public static bool RequestMaintenanceExit(IntPtr handle,uint pid) {
+   uint message=RegisterWindowMessage("YeManCC.Maintenance.RequestExit.v1");
+   if(message==0)return false;
+   bool sent=false;
+   EnumWindows(delegate(IntPtr window,IntPtr value) {
+    uint owner;
+    if(GetWindowThreadProcessId(window,out owner)==0||owner!=pid)return true;
+    var name=new StringBuilder(32);
+    if(GetClassName(window,name,name.Capacity)==0||name.ToString()!="QQ")return true;
+    if(WaitForSingleObject(handle,0)!=258)return false;
+    sent=PostMessage(window,message,IntPtr.Zero,IntPtr.Zero);
+    return !sent;
+   },IntPtr.Zero);
+   return sent;
   }
  }
 }
@@ -53,14 +74,39 @@ function Stop-YmccUpdaterParent([int]$ProcessId, [string]$ExpectedPath, [string]
         $identity.Creation -cne $CreationFileTime) {
       throw 'UPDATE_PARENT_IDENTITY_CHANGED'
     }
+    $grace=[Diagnostics.Stopwatch]::StartNew()
+    if ($GraceMilliseconds -gt 0 -and [IO.Path]::GetFileName($identity.Image) -ieq 'YeManCC.exe') {
+      try {
+        if ([Ymcc.UpdaterProcessIdentity]::RequestMaintenanceExit($process.Handle,[uint32]$ProcessId) -and
+            $process.WaitForExit([int][Math]::Max(0,[Math]::Min(750,$GraceMilliseconds-$grace.ElapsedMilliseconds)))) {
+          return 'graceful'
+        }
+      } catch { }
+    }
     try { $null=$process.CloseMainWindow() } catch { }
-    if ($process.WaitForExit($GraceMilliseconds)) { return 'graceful' }
+    if ($process.WaitForExit([int][Math]::Max(0,$GraceMilliseconds-$grace.ElapsedMilliseconds))) { return 'graceful' }
     # Only the authenticated outgoing YMCC process is force-stopped, under the
     # module maintenance lease. Driver installers and foreign processes are excluded.
     if (!$process.HasExited) { $process.Kill() }
     if (!$process.WaitForExit($ForceMilliseconds)) { throw 'UPDATE_PARENT_EXIT_TIMEOUT' }
     return 'forced-owned-parent'
   } finally { if ($process) { $process.Dispose() } }
+}
+function Confirm-YmccRollbackChildExit($Process,[string]$ExpectedPath,[ValidateRange(1,60000)][int]$ForceMilliseconds=30000) {
+  # Keep using the launched process handle as the exit authority. A missing
+  # identity, or the PID lookup returning "already exited", is not that proof.
+  if ($Process.WaitForExit(0)) { return }
+  try {
+    $identity=Get-YmccUpdaterProcessIdentity -Process $Process
+    if (!$identity) { throw 'UPDATE_ROLLBACK_CHILD_IDENTITY_MISSING' }
+    $null=Stop-YmccUpdaterParent $Process.Id $ExpectedPath $identity.Creation 0 $ForceMilliseconds
+  } catch {
+    # Identity lookup can race with a natural exit. Only accept that race
+    # if the original handle is now signalled, not if the PID disappeared.
+    if ($Process.WaitForExit(0)) { return }
+    throw
+  }
+  if (!$Process.WaitForExit(0)) { throw 'UPDATE_ROLLBACK_CHILD_STILL_RUNNING' }
 }
 function Test-YmccModuleFile([string]$Relative) {
   return $Relative -cmatch '^feature-assets/(virtual-gamepad|gyro-motion)/[A-Za-z0-9_-][A-Za-z0-9_./-]*$' -and

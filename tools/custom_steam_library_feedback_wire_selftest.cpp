@@ -82,7 +82,7 @@ void checkEditorWrites(const fs::path& root) {
         {"arguments",{{"executable",exe},{"editorExpectedName",baseline},{"name",next}}}};};
     const auto launch=[&](const json& baseline){return json{{"command","saveLaunchConfiguration"},
         {"arguments",{{"gameDirectory",directory},{"executable",exe},{"editorExpectedLaunch",baseline},{"configuration",nextLaunch}}}};};
-    const auto save=[](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}});};
+    const auto save=[](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}},nullptr,nullptr,{},[]{return true;});};
     const auto committed=save(json::array({title("Original","Updated"),launch(currentLaunch)}));
     check(committed.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}},"actual name/launch save did not report both writes");
     check(committed.at("launchConfigurations").at(exe)==nextLaunch,"launch projection did not match saved selection");
@@ -210,7 +210,7 @@ void checkArtworkWrites(const fs::path& root) {
         a["editorExpectedArtwork"]=editorArtworkBaseline(source,game,"",slots);
         return json{{"command","saveArtworkOverride"},{"arguments",a}};
     };
-    const auto save=[](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}});};
+    const auto save=[](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}},nullptr,nullptr,{},[]{return true;});};
     const auto reject=[&](const json& op){
         const auto before=readText(path,1u<<20,true);bool rejected=false;
         try{(void)save(json::array({op}));}catch(const std::runtime_error&){rejected=true;}
@@ -244,6 +244,38 @@ void checkArtworkWrites(const fs::path& root) {
 void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     g_labRoot=root;g_worker=worker;g_dataRoot=root/L"data";
     check(fs::is_regular_file(g_worker)&&fs::create_directories(g_dataRoot),"Primary fixture requires a worker and fresh root");
+    namespace power=custom_steam_library::workspacePower;
+    const auto pid=GetCurrentProcessId();
+    const auto mappingName=L"Local\\YeManCC.RecoveryState."+std::to_wstring(pid);
+    struct Publisher {
+        std::atomic<uint64_t> revision{1};
+        power::RecoveryBoundaryMirror owner;
+        HANDLE mapping=nullptr;
+        power::Snapshot* view=nullptr;
+        ~Publisher(){if(view){owner.detach(&view->boundary);UnmapViewOfFile(view);}if(mapping)CloseHandle(mapping);}
+    } publisher;
+    publisher.mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(power::Snapshot),mappingName.c_str());
+    check(publisher.mapping&&GetLastError()!=ERROR_ALREADY_EXISTS,"Owned primary publisher unavailable");
+    publisher.view=static_cast<power::Snapshot*>(MapViewOfFile(publisher.mapping,FILE_MAP_WRITE,0,0,sizeof(power::Snapshot)));
+    auto* view=publisher.view;
+    FILETIME birth{},exit{},kernel{},user{};
+    check(view&&GetProcessTimes(GetCurrentProcess(),&birth,&exit,&kernel,&user),"Cannot bind primary fixture process");
+    view->magic=power::snapshotMagic;view->version=1;view->pid=pid;
+    view->birth=(uint64_t{birth.dwHighDateTime}<<32)|birth.dwLowDateTime;
+    check(publisher.owner.attach(&view->boundary,&view->publication,&publisher.revision),"Cannot attach primary fixture publication");
+    const auto workerRoot=custom_steam_library::applicationRootFromExecutable(worker);
+    const auto saveWithPower=[&](const json& operations){
+        auto* sequence=reinterpret_cast<volatile LONG*>(&view->sequence);
+        InterlockedIncrement(sequence);
+        view->heartbeat=GetTickCount64();view->projection={};view->projection.power.generation=1;
+        view->projection.power.flags=power::kKnown|power::kHardwareAllowed;
+        view->projection.power.publicationRevision=publisher.revision.load();view->boundary.publicationStamp=publisher.owner.sample();
+        InterlockedIncrement(sequence);
+        const auto permit=power::capture(pid,workerRoot);
+        check(permit&&permit->current(),"Run the primary fixture as YeManCC.exe with the Worker in the same private package");
+        return executeWorkspaceCommand("saveEditor",{{"operations",operations}},nullptr,nullptr,{},
+            [permit]{return permit->current();},permit->publicationKey(),[permit]{return permit->workerCurrent();});
+    };
     check(SetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",g_dataRoot.c_str())!=FALSE,"Cannot isolate primary worker data");
     std::ofstream(g_dataRoot/L"data-root.json")<<json{{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())}}.dump();
     const auto directory=root/L"Game",old=directory/L"Game.exe",next=directory/L"Alternate.exe";
@@ -257,7 +289,7 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     const auto save=[&](const std::string& previous,const std::string& executable,const json& name=json(nullptr)){
         auto operations=json::array({{{"command","setPrimary"},{"arguments",{{"gameDirectory",dir},{"executable",executable},{"previousExecutable",previous}}}}});
         if(name.is_object())operations.push_back({{"command","saveManualName"},{"arguments",name}});
-        return executeWorkspaceCommand("saveEditor",{{"operations",operations}});
+        return saveWithPower(operations);
     };
     const auto saved=save(oldExe,newExe);
     check(saved.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}},"Real Worker change was not accepted by Host");
@@ -290,7 +322,7 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
         readJson(inventory,json::object()).at("games").at(0).at("primaryExecutable")==oldExe,"Name conflict lost the concurrent alias or hid a partial commit");
     // A reopened editor sees the current primary and the external name.
     name["editorExpectedName"]="External edit";
-    const auto retry=executeWorkspaceCommand("saveEditor",{{"operations",json::array({{{"command","saveManualName"},{"arguments",name}}})}});
+    const auto retry=executeWorkspaceCommand("saveEditor",{{"operations",json::array({{{"command","saveManualName"},{"arguments",name}}})}},nullptr,nullptr,{},[]{return true;});
     check(retry.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}}&&
         readJson(overridesPath,json::object()).at("items").at(toUtf8(normalizedPathKey(old)))==json{
             {"name","Explicit change"},{"steamId",620},{"unknown","preserve"},{"source","manual"},
@@ -300,7 +332,7 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     check(mixed.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}}&&
         mixed.at("manualOverrides").at("items").at(toUtf8(normalizedPathKey(next))).at("name")=="Explicit change","Mixed primary and name save did not produce a complete readback");
 
-    const auto commit=[&](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}});};
+    const auto commit=[&](const json& operations){return saveWithPower(operations);};
     const auto primary=[&](const std::string& previous,const std::string& executable){return json{{"command","setPrimary"},
         {"arguments",{{"gameDirectory",dir},{"executable",executable},{"previousExecutable",previous}}}};};
     const auto emptyIdentity=editorManualIdentityState(json::object());
@@ -771,7 +803,7 @@ int child(const fs::path& root,DWORD parent) {
     confirmLaunch(97,pickedPath);
     pickerBegin(98,dialog);check(pickerReturn(98)=="98","Expected eligible reply before suspend");confirmLaunch(98,pickedPath);
     DestroyWindow(dialog);
-    check(!hostDataRootReadiness().ready&&!startLibraryPipeline(true),"unready root started manual scan");
+    check(!hostDataRootReadiness().ready&&!startLibraryPipeline(true,{[]{return true;},[]{return true;},"fixture-scan"}),"unready root started manual scan");
     checkEditorWrites(root);
     check(hostDataRootReadiness().ready,"expected isolated root to be ready");
     {

@@ -154,14 +154,14 @@ for(const reentrant of [false,true])await run(reentrant?'same-scope-readmission-
 },false,reentrant?{beforeHost:(state,publish)=>{
  if(state.publicationRevision===5&&state.hardwareWritesAllowed===false)publish({...state,publicationRevision:6,hardwareWritesAllowed:true});
 }}:{});
-await run('notification-sequence-retires-a-reservation-before-it-can-create',async e=>{
+for(const sameScope of [false,true])await run(sameScope?'publication-revision-retires-a-reservation-before-it-can-create':'notification-sequence-retires-a-reservation-before-it-can-create',async e=>{
  const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};
  e.publishPowerSnapshot(ready);
  e.policy.decide=r=>r.cmd==='monitorNotice.reserve'?'hold':'success';
  await e.ready();
  const original=e.trace.find(t=>t.type==='native.request'&&t.cmd==='monitorNotice.reserve');
  assert(original);assert.equal(e.count('monitorNotice.create'),0);
- const current={...ready,publicationRevision:3,observedNotificationSequence:2};
+ const current={...ready,publicationRevision:3,observedNotificationSequence:sameScope?1:2};
  e.publishPowerSnapshot(current);await e.clock.flush();
  assert.equal(e.count('monitorNotice.reserve'),1,'a pending reservation owns its result until it settles');
  e.policy.decide=undefined;await e.lateReplies();
@@ -172,6 +172,13 @@ await run('notification-sequence-retires-a-reservation-before-it-can-create',asy
  assert.equal(retire?.args.nonce,original.args.nonce);
  await e.clock.advance(250);
  assert.equal(e.count('monitorNotice.reserve'),2);assert.equal(e.count('monitorNotice.create'),1);
+ if(sameScope){
+  assert.deepEqual(original.args.powerScope,[1,1,1]);assert.equal(original.args.powerPublicationRevision,2);
+  const create=e.trace.find(t=>t.type==='native.request'&&t.cmd==='monitorNotice.create');
+  assert.deepEqual(create.args.powerScope,[1,1,1]);assert.equal(create.args.powerPublicationRevision,3);
+  e.feedback();await e.clock.flush();
+  assert.equal(frames(e).at(-1)?.args.powerPublicationRevision,3);
+ }
  assert(e.health('fresh-owner-after-exact-reservation-retirement').recovered);
  assert.notEqual(e.host.inspect().owner.nonce,original.args.nonce);
  e.publishPowerSnapshot({...current,publicationRevision:4});await e.clock.advance(30000);
@@ -259,7 +266,23 @@ await run('coalesced-same-generation-ready-retires-old-status-and-probes-once',a
  assert(e.health('after-coalesced-current-probe').recovered);
  await e.clock.advance(30000);assert.equal(e.count('monitorNotice.status'),4);assert.equal(e.count('monitorNotice.create'),1);
 });
-for(const mode of ['success','failed','off'])await run('confirmed-ready-rechecks-exhausted-read-only-status-'+mode,async e=>{
+for(const mode of ['success','failed'])await run('wake-exhausted-status-requests-shared-confirmation-'+mode,async e=>{
+ const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};
+ e.publishPowerSnapshot(ready);await e.ready();await e.clock.flush();
+ assert(e.health('before-wake').recovered);
+ const initialStatus=e.count('monitorNotice.status'),initialCreate=e.count('monitorNotice.create');
+ e.publishPowerSnapshot({...ready,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:3,observedNotificationSequence:2});
+ let statuses=0;
+ e.policy.decide=r=>r.cmd==='monitorNotice.status'&&(++statuses<=3||mode==='failed')?'error':'success';
+ e.publishPowerSnapshot({...ready,suspendSerial:2,publicationRevision:4,observedNotificationSequence:3});
+ await e.clock.flush();await e.clock.advance(250);await e.clock.advance(1000);await e.clock.flush();
+ assert.equal(e.count('monitorNotice.status'),initialStatus+4,'wake must request one shared confirmation without a foreground hint');
+ assert.equal(e.count('monitorNotice.create'),initialCreate+Number(mode==='success'));
+ if(mode==='success')assert(e.health('recovered-in-background').recovered);
+ await e.clock.advance(30000);
+ assert.equal(e.count('monitorNotice.status'),initialStatus+4,'exhausted renewal must not poll');
+});
+for(const mode of ['success','failed','off','later'])await run('confirmed-ready-rechecks-exhausted-read-only-status-'+mode,async e=>{
  const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};
  e.publishPowerSnapshot(ready);
  e.policy.decide=r=>r.cmd==='monitorNotice.status'?'error':'success';
@@ -267,12 +290,81 @@ for(const mode of ['success','failed','off'])await run('confirmed-ready-rechecks
  assert.equal(e.count('monitorNotice.status'),3);assert.equal(e.count('monitorNotice.reserve'),0);
  if(mode==='success')e.policy.decide=undefined;
  if(mode==='off')e.host.update({...e.preferences,popupEnabled:false});
- e.emit('power.resumed',{generation:1});await e.clock.flush();
+ const readsBeforeHint=e.count('power.lifecycle');
+ const traceBeforeHint=e.trace.length;
+ e.emitRaw('power.resumed',{generation:1});await e.clock.flush();
+ assert.equal(e.count('power.lifecycle'),readsBeforeHint+1);
+ assert.deepEqual(e.trace.slice(traceBeforeHint).filter(row=>row.type==='native.power.read').map(row=>row.snapshot),[ready]);
  assert.equal(e.count('monitorNotice.status'),mode==='off'?3:4,'a confirmed current Ready can recheck only the exhausted read');
  assert.equal(e.count('monitorNotice.create'),mode==='success'?1:0);
- e.emit('power.resuming',{generation:1});await e.clock.advance(30000);
- assert.equal(e.count('monitorNotice.status'),mode==='off'?3:4,'a second confirmation cannot renew the attempt');
- if(mode==='success')assert(e.health('after-confirmed-status').recovered);
+ if(mode==='later'){
+  await e.clock.advance(30000);
+  assert.equal(e.count('monitorNotice.status'),4,'no new confirmation means no additional attempt');
+  const reads=e.count('power.lifecycle');
+  e.policy.decide=undefined;
+  e.emit('window.shown');await e.clock.flush();
+  assert.equal(e.count('power.lifecycle'),reads+1,'a new shared read must confirm the same scope');
+  assert.equal(e.count('monitorNotice.status'),5,'a later confirmed Ready must repair another lost read');
+  assert(e.health('after-later-confirmation').recovered);
+  e.emit('window.shown');await e.clock.advance(30000);
+  assert.equal(e.count('monitorNotice.status'),5);
+  assert.equal(e.count('monitorNotice.reserve'),1);assert.equal(e.count('monitorNotice.create'),1);
+ }else{
+  const priorDecision=e.policy.decide;
+  e.policy.decide=r=>r.cmd==='power.lifecycle'?'hold-power-read':priorDecision?.(r);
+  const readsBeforePendingHint=e.count('power.lifecycle');
+  const traceBeforePendingHint=e.trace.length;
+  e.emitRaw('power.resuming',{generation:1});await e.clock.flush();
+  assert.equal(e.count('power.lifecycle'),readsBeforePendingHint+1,'the legacy hint may request a current read');
+  await e.clock.advance(30000);
+  assert.equal(e.trace.slice(traceBeforePendingHint).filter(row=>row.type==='native.power.read').length,0,'held public reads cannot confirm Ready');
+  assert.equal(e.count('monitorNotice.status'),mode==='off'?3:4,'a legacy Resuming hint without a confirmed read cannot renew the attempt');
+  if(mode==='success')assert(e.health('after-confirmed-status').recovered);
+ }
+});
+for(const mode of ['timeout','off','new-hold','success'])await run('confirmed-ready-during-final-status-'+mode,async e=>{
+ const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};
+ e.publishPowerSnapshot(ready);
+ let statuses=0;
+ e.policy.decide=r=>r.cmd!=='monitorNotice.status'?'success':++statuses<3?'error':statuses===3?'hold':'success';
+ await e.ready();await e.clock.advance(250);await e.clock.advance(1000);
+ assert.equal(statuses,3);assert.equal(e.count('monitorNotice.reserve'),0);
+ const reads=e.count('power.lifecycle');
+ e.emit('window.shown');await e.clock.flush();
+ assert.equal(e.count('power.lifecycle'),reads+1,'the shared source must confirm the same scope');
+ assert.equal(statuses,3,'confirmation cannot overlap the current status read');
+ if(mode==='off')e.host.update({...e.preferences,popupEnabled:false});
+ if(mode==='new-hold')e.publishPowerSnapshot({...ready,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:3,observedNotificationSequence:2});
+ if(mode==='success')await e.lateReplies();
+ await e.clock.advance(3001);
+ const recovered=mode==='timeout'||mode==='success';
+ assert.equal(statuses,mode==='timeout'?4:3,'only a current final timeout can use the retained confirmation');
+ if(recovered)assert(e.health('after-retained-ready').recovered);
+ await e.lateReplies();e.emit('window.shown');await e.clock.advance(30000);
+ assert.equal(statuses,mode==='timeout'?4:3);assert.equal(e.count('monitorNotice.reserve'),recovered?1:0);assert.equal(e.count('monitorNotice.create'),recovered?1:0);
+});
+for(const mode of ['timeout','off','new-hold','new-notice','success'])await run('confirmed-ready-before-final-status-'+mode,async e=>{
+ const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};
+ e.publishPowerSnapshot(ready);
+ let statuses=0;
+ e.policy.decide=r=>r.cmd!=='monitorNotice.status'?'success':++statuses<3?'error':statuses===3&&mode!=='success'?'hold':'success';
+ await e.ready();await e.clock.advance(250);
+ assert.equal(statuses,2);assert(e.host.inspect().recovery.scheduled);
+ const reads=e.count('power.lifecycle');
+ e.emit('window.shown');await e.clock.flush();
+ assert.equal(e.count('power.lifecycle'),reads+1);
+ assert.equal(statuses,2,'confirmation cannot skip the last scheduled read');
+ if(mode==='off')e.host.update({...e.preferences,popupEnabled:false});
+ if(mode==='new-hold')e.publishPowerSnapshot({...ready,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:3,observedNotificationSequence:2});
+ if(mode==='new-notice')e.publishPowerSnapshot({...ready,publicationRevision:3,observedNotificationSequence:2});
+ await e.clock.advance(4001);
+ const recovered=mode==='timeout'||mode==='success';
+ const expected=mode==='timeout'?4:mode==='success'||mode==='new-notice'?3:2;
+ assert.equal(statuses,expected,'only a current final timeout can consume the queued confirmation');
+ if(recovered)assert(e.health('after-queued-confirmation').recovered);
+ await e.lateReplies();await e.clock.advance(30000);
+ assert.equal(statuses,expected);assert.equal(e.count('monitorNotice.reserve'),Number(recovered));
+ assert.equal(e.count('monitorNotice.create'),Number(recovered));
 });
 await run('exhausted-notice-restarts-on-a-new-committed-suspend-scope',async e=>{
  const original={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};

@@ -263,6 +263,7 @@ static void cpuUvTrialStop(const char*){leaf("CPU-UV-memory");}
 static void focusClearSession(){leaf("focus-session-memory");}
 static void physicalReleaseWindowCancelBorrow(const char*){leaf("no-physical-borrow-armed");}
 static void closeScreenTouchpadsForExit(const char*){leaf("screen-pads-memory");}
+static void nativeDesktopMouseReleaseForExit(){leaf("desktop-mouse-release-memory");}
 static void rogEnsureXboxFaceEnabled(const char*){leaf("ROG-face-memory");}
 namespace ymcc::screenpads {static void quiesceForOwner(){leaf("screen-pads-quiesce-memory");}}
 namespace ymcc::batterycharge {static void seal(){leaf("battery-seal-memory");}}
@@ -322,6 +323,9 @@ namespace ymcc::inputHost::targetReturnRuntime {
 // is created; physical history recovery is not this local-process consumer.
 struct FixtureCurrentProofPort {std::vector<ymcc::targetReturn::Origin> proven;};
 static FixtureCurrentProofPort state;
+static void offerWin5PsLiveQuarantineReclaim() {
+    throw std::runtime_error("PS live quarantine reclaim entered outside the local-retirement fixture boundary");
+}
 }
 static bool inputHostTargetReturnAfterRuntimeQuarantineLocked(const std::string&,std::uint64_t,const InputHostRuntimeReturnPower&){
     throw std::runtime_error("runtime target-return history recovery entered outside the local-retirement fixture boundary");
@@ -369,10 +373,13 @@ static DWORD observePrivateChildJobZero(HANDLE job){
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION account{};
     const auto began=::GetTickCount64();
     do{
-        need(QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&account,sizeof(account),nullptr)!=FALSE,"private subtree accounting");
-        if(account.ActiveProcesses==0)return 0;
+        if(!QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&account,sizeof(account),nullptr)){
+            need(false,"private subtree accounting");
+        }
+        if(account.ActiveProcesses==0)break;
         ::Sleep(10);
     }while(::GetTickCount64()-began<1000);
+    need(true,"private subtree accounting");
     return account.ActiveProcesses;
 }
 static void configureManagedChild(std::wstring& application,std::wstring& command){
@@ -434,6 +441,8 @@ static std::vector<HANDLE> fullPipeChildObservers;
 static std::vector<std::wstring> fullPipeReceipts;
 static std::vector<std::pair<bool,std::string>> checks;
 static void check(bool good,const char* message){checks.emplace_back(good,message);}
+// This consumer observes a bootstrap child, outside the coordinator case list.
+static const json cases=json::array();
 @@COORDINATOR_OBSERVER_CONSUMER@@
 }
 struct ScopedObserverOracle {
@@ -453,11 +462,14 @@ static json coordinatorObserverCloseCase(){
     wchar_t directory[32768]{};const DWORD length=GetCurrentDirectoryW(32768,directory);
     need(length>0&&length<32768,"observer test cwd is original private profile directory");
     const std::wstring receipt=std::wstring(directory)+L"\\coordinator-observer-receipt.json";
-    const char body[]="{\"status\":\"OBSERVED\",\"failure\":null,\"scope\":\"fixture-observer-only-no-managed-behavior\"}";
+    const DWORD observedPid=GetProcessId(child.process);
+    need(observedPid!=0,"observer private child process identity");
+    const std::string body=json{{"status","OBSERVED"},{"failure",nullptr},{"processId",observedPid},
+      {"scope","fixture-observer-only-no-managed-behavior"}}.dump();
     HANDLE file=CreateFileW(receipt.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     need(file!=INVALID_HANDLE_VALUE,"observer private receipt CreateNew");DWORD written=0;
-    const BOOL wrote=WriteFile(file,body,static_cast<DWORD>(sizeof(body)-1),&written,nullptr);const BOOL flushed=FlushFileBuffers(file);const BOOL fileClosed=::CloseHandle(file);
-    need(wrote&&written==sizeof(body)-1&&flushed&&fileClosed,"observer private receipt durable write and checked close");
+    const BOOL wrote=WriteFile(file,body.data(),static_cast<DWORD>(body.size()),&written,nullptr);const BOOL flushed=FlushFileBuffers(file);const BOOL fileClosed=::CloseHandle(file);
+    need(wrote&&written==body.size()&&flushed&&fileClosed,"observer private receipt durable write and checked close");
     observer::fullPipeReceipts.push_back(receipt);
     ScopedObserverOracle normal;
     need(DuplicateHandle(GetCurrentProcess(),child.process,GetCurrentProcess(),&normal.value,0,FALSE,DUPLICATE_SAME_ACCESS)!=FALSE,"normal observation duplicate");

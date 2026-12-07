@@ -151,7 +151,7 @@ export async function runFrozenJointAdapters(selected, options, joint, evidence,
   return selected.map(row=>byId.get(row.id));
 }
 const tableCell = text => String(text ?? '').replaceAll('|', '\\|').replace(/[\r\n]/g, ' ');
-const notRun = row => row.status === 'NOT_RUN' || row.status === 'NOT_RUN_BUDGET';
+const notRun = row => ['NOT_RUN','NOT_RUN_BUDGET','NOT_RUN_PARENT'].includes(row.status);
 const actualPass = row => row.status === 'PASS' && row.executedThisRun !== false && row.actualPassedThisRun !== false;
 export function applyJointTriageVerdict(verdict, jointTriage) {
   return jointTriage && verdict.exitCode === 0 ? {status:'JOINT_TRIAGE_ONLY_NOT_ACCEPTANCE',exitCode:10} : verdict;
@@ -199,7 +199,8 @@ export function writeReport(run, outDir) {
   fs.writeFileSync(path.join(outDir, 'report.md'), lines.join('\n'));
 }
 
-export async function main(args = process.argv.slice(2), { repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..') } = {}) {
+export async function main(args = process.argv.slice(2), { repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'), dispatchDeadlineEpochMs } = {}) {
+  const entryStarted = performance.now();
   const options = parseArgs(args);
   if (options.help) {
     console.log('Scoped regression: --mode run --test ID --single-case runs one desktop test without global inventory. Incompatible with full acceptance.');
@@ -371,6 +372,7 @@ export async function main(args = process.argv.slice(2), { repoRoot = path.resol
     catalog={...sourceCatalog,ownershipCatalog};
     fs.writeFileSync(path.join(runDir,'catalog.json'),JSON.stringify(catalog,null,2));
   }
+  const planStarted = performance.now();
   const plan = selected.map(item => planAdapter(item, options, repoRoot));
   const frozenControllerJoint=joint?{candidateRoot:repoRoot,controllerFixtureRoot:trustedCliRoot,controllerDeclaration:joint.registration.input,sourceBefore:joint.sourceBefore,evidence:jointEvidence,
     ...(options.jointTriage?{triage:true,deckyPolicy:'NOT_RUN_AFTER_PRIOR_FAIL_OR_TIMEOUT'}:{})}:undefined;
@@ -386,17 +388,21 @@ export async function main(args = process.argv.slice(2), { repoRoot = path.resol
     coverageMeaning: options.singleCase ? 'selected-test-only-global-coverage-not-inventoried' : 'source-entry-association-only-not-complete-behavioral-validation',
     fullProductAcceptance: false,
   };
+  const planReady = performance.now();
+  let adapterExecutionMs = null;
   if (options.mode === 'run' || options.mode === 'log-check') {
     const rawDeadline=process.env.YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS;
-    const deadline=rawDeadline===undefined?null:/^[1-9]\d*$/.test(rawDeadline)?Number(rawDeadline):NaN;
-    if(deadline!==null&&!Number.isSafeInteger(deadline))throw Error('GLOBAL_DISPATCH_DEADLINE_INVALID');
+    const deadline=dispatchDeadlineEpochMs??(rawDeadline===undefined?null:/^[1-9]\d*$/.test(rawDeadline)?Number(rawDeadline):NaN);
+    if(deadline!==null&&(!Number.isSafeInteger(deadline)||deadline<=0))throw Error('GLOBAL_DISPATCH_DEADLINE_INVALID');
     const remainingMs=deadline===null?undefined:()=>deadline-Date.now();
     if(deadline!==null)run.dispatchDeadlineEpochMs=deadline;
     const executionOptions={repoRoot, runDir, powershell: options.powershell ?? 'pwsh.exe', payloadRoot: options.payloadRoot, jointTriage:options.jointTriage===true,
       remainingMs,
       onProgress: item => console.log(item.phase === 'start' ? `RUN ${item.id}` : `${item.status} ${item.id} (${item.durationMs} ms)`),
     };
+    const executionStarted = performance.now();
     run.results=await (joint?runFrozenJointAdapters(selected,executionOptions,joint,jointEvidence):runAdapters(selected,executionOptions));
+    adapterExecutionMs = performance.now() - executionStarted;
     if(joint){
       try{if(remainingMs&&remainingMs()<=0)throw Error('NOT_RUN_BUDGET');frozenControllerJoint.sourceAfter=await joint.verify();}
       catch(error){frozenControllerJoint.sourceAfterError=error.message;}
@@ -422,6 +428,9 @@ export async function main(args = process.argv.slice(2), { repoRoot = path.resol
   } else run.verdict = { status: options.mode === 'plan' ? 'PLAN_ONLY_NOT_EXECUTED' : 'INVENTORY_ONLY_NOT_EXECUTED', exitCode: options.mode === 'plan' ? 12 : 0 };
   if(catalog)fs.writeFileSync(path.join(runDir, 'coverage-work-items.json'), JSON.stringify(makeCoverageWorkItems(catalog, run.results), null, 2));
   run.finishedAt = new Date().toISOString();
+  const beforeResultWriteMs = performance.now() - entryStarted;
+  run.phaseTiming = {prePlanMs:planStarted-entryStarted, planMs:planReady-planStarted, adapterExecutionMs,
+    postPlanNonExecutionMs:Math.max(0,beforeResultWriteMs-(planReady-entryStarted)-(adapterExecutionMs??0)), beforeResultWriteMs};
   fs.writeFileSync(path.join(runDir, 'result.json'), JSON.stringify(run, null, 2));
   writeReport(run, runDir);
   console.log(`VERDICT ${run.verdict.status}\nRESULT ${path.join(runDir, 'result.json')}`);

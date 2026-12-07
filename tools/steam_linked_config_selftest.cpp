@@ -99,7 +99,17 @@ int wmain(int argc, wchar_t** argv) try {
     fs::remove(alias);
     held = store.lock();
     require(held && store.edit(remove(id, current), ready)["status"] == "unavailable" && fs::exists(active), "competing writer is refused without waiting");
+    const std::array<std::uint64_t, 3> liveScope{3, 3, 4};
+    const auto previousScope = Json::array({2, 2, 3});
+    require(store.get()["ok"] == true && store.getAfterEditScope(previousScope, liveScope, ready)["reason"] == "edit-in-flight",
+        "only settlement read refuses to attest while the writer owns the lock");
     held.reset();
+    require(store.getAfterEditScope(Json::array({3, 3, 4}), liveScope, ready)["ok"] == false &&
+        store.getAfterEditScope(Json::array({2, 2, 5}), liveScope, ready)["ok"] == false &&
+        store.getAfterEditScope(Json::array({2, -1, 3}), liveScope, ready)["ok"] == false,
+        "same, future and malformed edit scopes do not yield retirement proof");
+    require(store.getAfterEditScope(previousScope, liveScope, [] { return false; })["ok"] == false,
+        "scope lost during settlement read discards the entire reply");
 
     checkpoints = 0;
     const auto retireBeforeRename = store.edit(toggle(id, current, false), [&] { return ++checkpoints < 4; });
@@ -107,6 +117,9 @@ int wmain(int argc, wchar_t** argv) try {
     checkpoints = 0;
     const auto retireAfterRename = store.edit(toggle(id, current, false), [&] { return ++checkpoints < 5; });
     require(retireAfterRename["status"] == "unconfirmed" && !fs::exists(active) && fs::exists(inactive), "retired power after rename does not confirm or roll back");
+    const auto settled = store.getAfterEditScope(previousScope, liveScope, ready);
+    require(settled["ok"] == true && settled["editScopeRetired"] == true && settled["custom"].at(0)["id"] == id &&
+        settled["custom"].at(0)["enabled"] == false, "settlement read includes the committed edit after lock release");
 
     const auto unicodePath = store.path("utf16", true);
     const std::wstring wide = LR"(C:\fixture\wide.exe)" L"\r\n";

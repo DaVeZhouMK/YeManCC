@@ -10,7 +10,7 @@ import { monitorProofFresh } from './monitorSnapshotSignals';
 import { subscribePolicyGameStatus, getPolicyGame, gamePolicyKey, isPolicyGameInitialized } from './gamePolicyTarget';
 import { loadGameCustomConfig, loadPerformanceSchedule, restorePerformanceScheduleIfConfigured,
   onGameCustomConfigChanged, onPerformanceScheduleChanged, onContinuousPerformanceApplied, isPerformanceScheduleBusy, reconcilePerformanceScheduleTdp, getInvalidPerformanceTdpTarget, reconcileInvalidPerformanceTdp, continuousControlsFromSchedule, continuousControlsForEntry } from './performanceSchedule';
-import { applyGameCorePolicy, clearGameCorePolicy, detectGameCorePolicy } from './gameCorePolicy';
+import { applyGameCorePolicy, clearGameCorePolicy, detectGameCorePolicy, onForegroundSmtApplied } from './gameCorePolicy';
 import { registerScheduledTask } from '@/scheduler';
 import { powerLifecycle } from './api';
 import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerWriteScope } from './powerLifecycleState';
@@ -58,6 +58,7 @@ let appliedCore = '';
 let coreWritePending = false;
 let uncertainCore = '';
 let appliedFrames = '';
+let frameWakeReloadPending = false;
 let observedSchedule = '';
 let followsTemplateDefaults: boolean | null = null;
 let invalidTdpRecovery: InvalidTdpRecovery | null = null;
@@ -87,7 +88,7 @@ export function requestGamePolicyTdpReconciliation(generation: number): boolean 
   }
   lastWakeGeneration = generation; lastWakeSuspendSerial = serial;
   // The saved preference is unchanged, but RTSS may have lost it while asleep.
-  appliedFrames = ''; dirty = true;
+  appliedFrames = ''; frameWakeReloadPending = true; dirty = true;
   epoch += 1; retireWork(); resetTdpChecks(); ensureRetry(); void reconcile();
   return true;
 }
@@ -115,7 +116,11 @@ function ensureRetry(): void {
     'game-policy-runtime-retry', 2000, reconcile, { pauseWhenHidden: false });
 }
 function scheduleSignature(config: Awaited<ReturnType<typeof loadPerformanceSchedule>>): string {
-  return JSON.stringify([config.configured, config.enabled, config.suspended, config.active, config.profiles, config.controls, normalizeControlPowerSchemes(config.powerSchemes), normalizeHyperThreadMode(config.hyperThreadPolicy)],(key,value)=>key==='fpsTarget'?undefined:value);
+  const side = powerSourceMode.value;
+  const schemes = normalizeControlPowerSchemes(config.powerSchemes);
+  // The power-source watcher consumes the remembered choice when that side becomes current.
+  const scheme = side ? schemes[side] : schemes;
+  return JSON.stringify([config.configured, config.enabled, config.suspended, config.active, config.profiles, config.controls, scheme, normalizeHyperThreadMode(config.hyperThreadPolicy)],(key,value)=>key==='fpsTarget'?undefined:value);
 }
 async function reconcile(): Promise<void> {
   if (running && runningCurrent?.() === false) retireWork();
@@ -124,11 +129,13 @@ async function reconcile(): Promise<void> {
   return resumeQueue.run(powerGeneration, async ownerCurrent => {
   const generation = epoch;
   const admittedPower = getSharedPowerLifecycle();
+  const admittedScope = sharedPowerWriteScope(admittedPower);
+  if (!admittedScope || admittedPower?.known !== true) return;
   const game = getPolicyGame();
   const admittedGeneration = powerGeneration;
   const current = () => {
     const power = getSharedPowerLifecycle();
-    return ownerCurrent() && active && !powerHeld && generation === epoch && isSharedPowerLifecycleAdmitted(power) &&
+    return ownerCurrent() && active && !powerHeld && generation === epoch && power?.known === true && isSharedPowerLifecycleAdmitted(power) &&
       power?.generation === admittedGeneration && power.observedNotificationSequence === admittedPower?.observedNotificationSequence &&
       power.suspendSerial === admittedPower?.suspendSerial && power.admissionRevision === admittedPower?.admissionRevision;
   };
@@ -164,10 +171,10 @@ async function reconcile(): Promise<void> {
     // Native ingress can advance before the public notification arrives.
     // Let the shared source retire this scope and start the current owner.
     acceptReadback(lifecycle);
-    if (!current() || !isSharedPowerLifecycleAdmitted(lifecycle) || lifecycle.generation !== admittedGeneration ||
-        (lifecycle.suspendSerial !== undefined && lifecycle.suspendSerial !== admittedPower?.suspendSerial) ||
-        (lifecycle.observedNotificationSequence !== undefined &&
-          lifecycle.observedNotificationSequence !== admittedPower?.observedNotificationSequence)) return;
+    if (!current() || lifecycle.known !== true || !isSharedPowerLifecycleAdmitted(lifecycle) ||
+        lifecycle.generation !== admittedScope[0] || lifecycle.suspendSerial !== admittedScope[1] ||
+        lifecycle.observedNotificationSequence !== admittedScope[2] || lifecycle.publicationRevision === undefined ||
+        lifecycle.publicationRevision !== getSharedPowerLifecycle()?.publicationRevision) return;
     const config = await loadGameCustomConfig('ensure', { requireReady: true });
     if (!current()) return;
     const schedule = await loadPerformanceSchedule();
@@ -254,8 +261,9 @@ async function reconcile(): Promise<void> {
     if (!gameCurrent()) return;
     const frameSignature=JSON.stringify([identity,side,!!enabledEntry,frameOwner?.enabled,frames[side].fps,frames[side].lastFps]);
     if(frameSignature!==appliedFrames){
-      if(!await applyIndependentFrameRates(gameCurrent))return;
+      if(!await applyIndependentFrameRates(gameCurrent,frameWakeReloadPending))return;
       if(!gameCurrent())return;
+      frameWakeReloadPending=false;
       appliedFrames=frameSignature;
     }
     if (coreSignature !== appliedCore) {
@@ -264,6 +272,7 @@ async function reconcile(): Promise<void> {
       if (uncertainCore === coreSignature) { dirty = performancePending; return; }
       const capabilities = await withPolicyReadSignal(detectGameCorePolicy);
       if (!capabilities) return; // failed probe is not permission to drop a lease.
+      if (coreSignature === appliedCore && gameCurrent()) { dirty = performancePending; return; }
       const mode = 'default';
       const hyper = capabilities.smtAvailable ? hyperIntent : 'default';
       const powerScope = sharedPowerWriteScope(admittedPower);
@@ -310,8 +319,19 @@ export function startGamePolicyRuntime(): void {
   resetTdpChecks();
   ensureRetry();
   appliedFrames = ''; // A stopped owner cannot acknowledge a later RTSS session.
+  frameWakeReloadPending=false;
   setFloatRtssLinked(false);
   stops = [
+    onForegroundSmtApplied((target, scope) => {
+      const power = sharedPowerWriteScope(getSharedPowerLifecycle()), game = getPolicyGame();
+      if (!active || powerHeld || !power || !scope.every((value, index) => value === power[index]) ||
+          !game || !isCurrentGameTarget(game) || game.pid !== target.pid || game.processCreated !== target.processCreated ||
+          game.path.toLowerCase() !== target.path?.toLowerCase() ||
+          (game.identityGeneration ?? 0) !== (target.identityGeneration ?? 0)) return;
+      const identity = JSON.stringify([game.pid, game.processCreated, game.path.toLowerCase(), game.identityGeneration ?? 0]);
+      appliedCore = JSON.stringify([identity, 'off']);
+      uncertainCore = '';
+    }),
     onContinuousPerformanceApplied(signature => { if (active) { appliedPerformance = signature; tdpAppliedIntent = signature; } },
       () => { if (active) { appliedPerformance = ''; tdpAppliedIntent = ''; appliedCpuIntent = ''; dirty = true; ensureRetry(); } }),
     onSharedPowerLifecycle(power => {

@@ -209,6 +209,7 @@ static int read(ymcc::sleeppower::SharedPowerV1* output,std::uint32_t bytes) noe
  std::lock_guard<std::mutex> lock(gate);if(!known||!output||bytes!=sizeof(value))return 0;*output=value;return 1;
 }
 static void ready(){std::lock_guard<std::mutex> lock(gate);value={};value.generation=7;value.publicationRevision=11;value.observedNotificationSequence=19;value.suspendSerial=3;value.flags=3;known=true;}
+static void nextPublication(){std::lock_guard<std::mutex> lock(gate);++value.publicationRevision;}
 static void revoke(bool aba=false){mirrors.revoke();std::lock_guard<std::mutex> lock(gate);if(!aba){value.flags=1;value.phase=1;++value.observedNotificationSequence;++value.publicationRevision;}}
 }
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,std::uint32_t bytes) noexcept {return inputRuntimePowerFixture::read(value,bytes);}
@@ -289,9 +290,19 @@ static int runUiPreferenceCas(int argc,char** argv,bool keyFeedback) {
   YM_SETTINGS_FILE=(owned/(keyFeedback?L"key-feedback-test.json":L"wallpaper-position-test.json")).wstring();
   YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
   const auto request=json::parse(argv[5]);
+  if(!keyFeedback){
+   inputRuntimePowerFixture::ready();
+   const auto retireOnFlush=request.value("fixtureRetireOnFlush",0);
+   if(retireOnFlush>0)inputFlush=[remaining=retireOnFlush](HANDLE) mutable {
+    if(--remaining==0)inputRuntimePowerFixture::nextPublication();
+   };
+  }
+  auto wire=request;
+  if(!keyFeedback)wire.erase("fixtureRetireOnFlush");
   const auto receipt=request.is_object()&&request.value("legacy",false)
     ? json{{"status",ymSettingsWriteDocument(request.at("next").dump(),nullptr,&request.at("before"))?"changed":"write-failed"}}
-    : keyFeedback?ymSettingsWriteKeyFeedbackLevel(request):ymSettingsWriteWallpaperPosition(request);
+    : keyFeedback?ymSettingsWriteKeyFeedbackLevel(request)
+    : wire.contains("channel")?ymSettingsWriteWallpaperTuning(wire):ymSettingsWriteWallpaperPosition(wire);
   std::cout<<json{{"pid",GetCurrentProcessId()},{"receipt",receipt}}.dump()<<'\n';return 0;
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
@@ -322,9 +333,13 @@ static BOOL fixtureEnumDisplaySettingsExW(LPCWSTR device,DWORD mode,DEVMODEW* va
 }
 // SETTINGS_BASELINE_DISPLAY_REMEMBER
 #define ChangeDisplaySettingsExW fixtureChangeDisplaySettingsExW
+static LONG fixtureSetDisplayConfig(UINT32, DISPLAYCONFIG_PATH_INFO*, UINT32, DISPLAYCONFIG_MODE_INFO*, UINT32){throw std::runtime_error("Unexpected topology write");}
+#define SetDisplayConfig fixtureSetDisplayConfig
 #define EnumDisplaySettingsExW fixtureEnumDisplaySettingsExW
+static void appendNativeLifecycleLog(const char*,const json&){}
 // SETTINGS_BASELINE_DISPLAY_REGISTRATION
 #undef EnumDisplaySettingsExW
+#undef SetDisplayConfig
 #undef ChangeDisplaySettingsExW
 // SETTINGS_BASELINE_BRIGHTNESS_GUIDS
 static HWND g_hwnd=reinterpret_cast<HWND>(1);
@@ -966,7 +981,7 @@ static int runUpgradeBoundaries(int argc,char** argv){
  try{
   need(argc==4||argc==5,"upgrade-boundaries requires defaults, exact scope, fresh root and optional case");
   const std::string selected=argc==5?argv[4]:"";
-  const std::vector<std::string> names={"deep-extension","limit-extension","legacy-schema-key","near-size-limit","over-depth","defaults-invalid","archive-failure","busy-release","updater-state-guard"};
+  const std::vector<std::string> names={"deep-extension","limit-extension","legacy-schema-key","near-size-limit","over-depth","defaults-invalid","fresh-defaults-required","archive-failure","busy-release","updater-state-guard","legacy-migration-busy","legacy-backup-busy","legacy-stage-failure","legacy-publish-busy","legacy-canonical-backup-wins","legacy-canonical-main-wins","legacy-backup-only"};
   need(selected.empty()||std::find(names.begin(),names.end(),selected)!=names.end(),"unknown upgrade-boundaries exact case");
   std::ifstream input(argv[1]);json defaults;input>>defaults;need(!input.fail(),"defaults fixture input");
   owned=std::filesystem::path(argv[3]);need(owned.is_absolute()&&!std::filesystem::exists(owned),"owned root must be fresh");
@@ -987,7 +1002,90 @@ static int runUpgradeBoundaries(int argc,char** argv){
     need(saved.dump().size()==ymcc::settingsUpgrade::kMaximum,"exact settings size boundary");
    }
    put(primary,saved.dump());put(backup,"{bad-backup");
-   if(name=="updater-state-guard"){
+   if(name=="legacy-canonical-backup-wins"||name=="legacy-canonical-main-wins"||name=="legacy-backup-only"){
+    const auto legacy=owned/L"legacy",canonical=owned/L"canonical";
+    need(std::filesystem::create_directory(legacy)&&std::filesystem::create_directory(canonical),"pair directories");
+    for(const auto* leaf:{L"yeman-settings.json",L"game-custom.json"}){
+     const auto old=(legacy/leaf).wstring(),current=(canonical/leaf).wstring();
+     if(name!="legacy-backup-only")put(old,"legacy primary");
+     put(old+L".bak","legacy backup");
+     if(name=="legacy-canonical-backup-wins")put(current+L".bak","canonical backup");
+     if(name=="legacy-canonical-main-wins")put(current,"canonical primary");
+    }
+    migrate_legacy_power_control_dir(canonical,legacy);
+    for(const auto* leaf:{L"yeman-settings.json",L"game-custom.json"}){
+     const auto current=(canonical/leaf).wstring();
+     if(name=="legacy-canonical-main-wins"){
+      need(raw(current)=="canonical primary"&&!std::filesystem::exists(current+L".bak"),"unrelated backup admitted beside canonical primary");
+     }else{
+      need(!std::filesystem::exists(current)&&raw(current+L".bak")==
+        (name=="legacy-backup-only"?"legacy backup":"canonical backup"),"legacy primary shadowed the canonical backup or backup-only source was lost");
+     }
+    }
+    need(!std::filesystem::exists(legacy),"legacy directory not retired");
+    for(const auto& file:std::filesystem::directory_iterator(canonical))need(std::filesystem::remove(file.path()),"canonical file cleanup");
+    need(std::filesystem::remove(canonical),"canonical directory cleanup");
+    for(const auto& entry:std::filesystem::directory_iterator(owned))if(entry.path().filename().wstring().starts_with(L"legacy.ymcc-retired-")){
+     for(const auto& file:std::filesystem::directory_iterator(entry.path()))need(std::filesystem::remove(file.path()),"legacy file cleanup");
+     need(std::filesystem::remove(entry.path()),"legacy directory cleanup");
+    }
+   }else if(name=="legacy-migration-busy"||name=="legacy-backup-busy"){
+    const bool lockBackup=name=="legacy-backup-busy";
+    const auto legacy=owned/L"legacy",canonical=owned/L"canonical";
+    need(std::filesystem::create_directory(legacy)&&std::filesystem::create_directory(canonical),"migration directory setup");
+    const auto old=(legacy/L"yeman-settings.json").wstring(),current=(canonical/L"yeman-settings.json").wstring();
+    put(old,saved.dump());put((legacy/L"removed-runtime.dll").wstring(),"do not import");
+    const auto locked=lockBackup?old+L".bak":old;
+    const auto lockedBytes=lockBackup?defaults.dump():saved.dump();
+    if(lockBackup)put(locked,lockedBytes);
+    HANDLE h=CreateFileW(locked.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);need(h!=INVALID_HANDLE_VALUE,"legacy lock setup");
+    bool continued=false;try{
+     migrate_legacy_power_control_dir(canonical,legacy);
+     continued=ymcc::settingsUpgrade::prepare(true,current,shipped,sgWriteFileAtomic)["status"]==(lockBackup?"compatible":"fresh");
+    }catch(...){}CloseHandle(h);
+    need(continued&&raw(locked)==lockedBytes,"locked legacy configuration blocked startup or changed original bytes");
+    if(lockBackup){
+     need(raw(current)==saved.dump()&&!std::filesystem::exists(current+L".bak"),"locked backup hid usable legacy primary");
+    }else need(!std::filesystem::exists(current),"locked legacy primary was imported");
+    migrate_legacy_power_control_dir(canonical,legacy);
+    need(raw(current)==saved.dump()&&!std::filesystem::exists(legacy),"unlocked legacy configuration did not migrate or overwrote canonical data");
+    if(lockBackup)need(raw(current+L".bak")==lockedBytes&&std::filesystem::remove(current+L".bak"),"unlocked backup was not imported");
+    need(!std::filesystem::exists(canonical/L"removed-runtime.dll"),"legacy runtime resurrected");
+    need(std::filesystem::remove(current)&&std::filesystem::remove(canonical),"canonical fixture cleanup");
+    for(const auto& entry:std::filesystem::directory_iterator(owned))if(entry.path().filename().wstring().starts_with(L"legacy.ymcc-retired-")){
+     if(lockBackup)need(std::filesystem::remove(entry.path()/L"yeman-settings.json.bak"),"retired backup fixture cleanup");
+     need(std::filesystem::remove(entry.path()/L"yeman-settings.json")&&std::filesystem::remove(entry.path()/L"removed-runtime.dll")&&std::filesystem::remove(entry.path()),"retired fixture cleanup");
+    }
+   }else if(name=="legacy-stage-failure"||name=="legacy-publish-busy"){
+    const bool lockStaging=name=="legacy-publish-busy";
+    const auto legacy=owned/L"legacy",canonical=owned/L"canonical";
+    need(std::filesystem::create_directory(legacy)&&std::filesystem::create_directory(canonical),"legacy import fixture directories");
+    const auto old=(legacy/L"yeman-settings.json").wstring(),current=(canonical/L"yeman-settings.json").wstring();
+    put(old,saved.dump());put((legacy/L"ui-settings.json").wstring(),"{}");
+    legacyImportFaultMode=lockStaging?2:1;
+    std::string migrationError;
+    try{migrate_legacy_power_control_dir(canonical,legacy);}catch(const std::exception& error){migrationError=error.what();}
+    legacyImportFaultMode=0;
+    std::unique_ptr<void,decltype(&CloseHandle)> held(legacyImportHeld==INVALID_HANDLE_VALUE?nullptr:legacyImportHeld,CloseHandle);
+    legacyImportHeld=INVALID_HANDLE_VALUE;
+    need(!lockStaging||bool(held),"real staging handle was not acquired");
+    if(!migrationError.empty())throw std::runtime_error(migrationError);
+    need(!std::filesystem::exists(current)&&raw(old)==saved.dump(),"failed publication changed canonical or legacy bytes");
+    need(ymcc::settingsUpgrade::prepare(true,current,shipped,sgWriteFileAtomic)["status"]=="fresh","optional import failure blocked canonical startup");
+    need(raw((canonical/L"ui-settings.json").wstring())=="{}","one failed import hid an independent sidecar");
+    held.reset();
+    migrate_legacy_power_control_dir(canonical,legacy);
+    need(raw(current)==saved.dump()&&!std::filesystem::exists(legacy),"later startup did not import the intact source");
+    need(ymcc::settingsUpgrade::prepare(true,current,shipped,sgWriteFileAtomic)["status"]=="compatible","retried import not usable");
+    for(const auto& entry:std::filesystem::directory_iterator(canonical)){
+     need(entry.is_regular_file()&&!entry.is_symlink(),"unexpected canonical import fixture child");
+     need(std::filesystem::remove(entry.path()),"canonical import fixture cleanup");
+    }
+    need(std::filesystem::remove(canonical),"canonical import fixture directory cleanup");
+    for(const auto& entry:std::filesystem::directory_iterator(owned))if(entry.path().filename().wstring().starts_with(L"legacy.ymcc-retired-")){
+     need(std::filesystem::remove(entry.path()/L"yeman-settings.json")&&std::filesystem::remove(entry.path()/L"ui-settings.json")&&std::filesystem::remove(entry.path()),"retired import fixture cleanup");
+    }
+   }else if(name=="updater-state-guard"){
     put(primary,R"({"schemaVersion":99})");need(ymcc::updateconfig::read(primary,65536).kind==ymcc::updateconfig::Kind::unsupported,"generic updater schema protection relaxed");
     put(primary,std::string("{\"future\":")+std::string(40,'[')+"0"+std::string(40,']')+"}");
     need(ymcc::updateconfig::read(primary,65536).kind==ymcc::updateconfig::Kind::damaged,"generic updater depth limit relaxed");
@@ -998,6 +1096,29 @@ static int runUpgradeBoundaries(int argc,char** argv){
    }else if(name=="defaults-invalid"){
     put(shipped,"{}");bool refused=false;try{go();}catch(...){refused=true;}
     need(refused&&raw(primary)==saved.dump()&&raw(backup)=="{bad-backup","bad shipped defaults bypassed");
+   }else if(name=="fresh-defaults-required"){
+    const auto absent=(owned/L"fresh-settings.json").wstring();
+    unsigned writes=0;
+    const auto writer=[&](const std::wstring&,const std::string&){++writes;return false;};
+    const auto fresh=[&](bool active=true){return ymcc::settingsUpgrade::prepare(active,absent,shipped,writer);};
+    const auto invalid=[&]{
+     try{(void)fresh();}catch(const std::runtime_error& error){return std::string_view(error.what())=="UPDATE_SETTINGS_DEFAULTS_INVALID";}
+     return false;
+    };
+    need(std::filesystem::remove(shipped),"remove shipped defaults for negative control");
+    need(fresh(false)["status"]=="not-installing","predownload requires shipped defaults");
+    need(invalid(),"fresh startup accepted missing shipped defaults");
+    put(shipped,"{broken");need(invalid(),"fresh startup accepted damaged shipped defaults");
+    put(shipped,"{}");need(invalid(),"fresh startup accepted incomplete shipped defaults");
+    put(shipped,defaults.dump());
+    {
+     const auto file=CreateFileW(shipped.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+     need(file!=INVALID_HANDLE_VALUE,"shipped defaults lock setup");
+     const std::unique_ptr<void,decltype(&CloseHandle)> held(file,CloseHandle);
+     need(invalid(),"fresh startup accepted unreadable shipped defaults");
+    }
+    need(fresh()["status"]=="fresh","fresh startup did not recover with valid unlocked defaults");
+    need(writes==0&&!std::filesystem::exists(absent)&&!std::filesystem::exists(absent+L".bak"),"fresh startup wrote a user configuration");
    }else if(name=="busy-release"){
     HANDLE h=CreateFileW(primary.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);need(h!=INVALID_HANDLE_VALUE,"busy setup");
     bool refused=false;const auto start=GetTickCount64();try{go();}catch(...){refused=true;}CloseHandle(h);
@@ -1156,7 +1277,9 @@ static int run(const json& defaults){
   fixtureDisplayTestCode=fixtureDisplayApplyCode=DISP_CHANGE_SUCCESSFUL;fixtureDisplayTests=fixtureDisplayApplies=0;
   fixtureDisplayReadback=true;fixtureDisplayMismatch=false;fixtureDisplayBeforeReturn=nullptr;
  };
- const json displayArgs={{"id",displayModeId(1280,720,60,0)},{"width",1280},{"height",720},{"refresh",60},{"orientation",0}};
+ inputRuntimePowerFixture::ready();
+ const json displayArgs={{"id",displayModeId(1280,720,60,0)},{"width",1280},{"height",720},{"refresh",60},{"orientation",0},
+  {"powerScope",json::array({7,3,19})}};
  for(const char* mode:{"global","xbox","steam","xbox-steam"}){
   auto saved=defaults;auto& boot=saved["extensions"]["bootModes"];
   boot={{"schema",1},{"revision",3},{"current",mode},{"global",{{"display",{{"brightness",72},{"resolution","2560x1600"},{"hz","144"}}}}},
@@ -1369,10 +1492,16 @@ static int run(const json& defaults){
  need(ymSettingsWriteDocument(defaults.dump(),nullptr,&emptyBaseline,&recovered,true),"oversized recovery does not heal after sharing fault removed");
  // Recovery must retain native receipts and input revision protection too.
  auto trustedBackup=defaults;trustedBackup["input"]["revision"]=17;trustedBackup["domainLogs"]={{"virtual",false}};trustedBackup["steamDeckMouse"]={{"pending",true},{"receipt","native-backup"}};trustedBackup["deckyContextCleanup"]={{"schemaVersion",1},{"steamSession","41:123456"}};
- write(oversized);backupWrite(trustedBackup.dump());auto stale=trustedBackup;stale["input"]["revision"]=0;stale.erase("domainLogs");stale.erase("steamDeckMouse");stale.erase("deckyContextCleanup");stale["music"]["volume"]=0.4;
- need(ymSettingsWriteDocument(stale.dump(),nullptr,&trustedBackup,&recovered),"bounded recovery rejects a valid unrelated edit");
- need(recovered["input"]["revision"]==17&&recovered["domainLogs"]==trustedBackup["domainLogs"]&&recovered["steamDeckMouse"]==trustedBackup["steamDeckMouse"],"bounded recovery drops native receipts or regresses input revision");
- need(recovered["deckyContextCleanup"]==trustedBackup["deckyContextCleanup"],"bounded backup recovery erased Decky final cleanup fuse");
+ auto stale=trustedBackup;stale["input"]["revision"]=0;stale.erase("domainLogs");stale.erase("steamDeckMouse");stale.erase("deckyContextCleanup");stale["music"]["volume"]=0.4;
+ for(const auto& damaged:{oversized,std::string("{broken-receipt-parity")}){
+  write(damaged);const auto backupBytes=trustedBackup.dump();backupWrite(backupBytes);
+  need(ymSettingsWriteDocument(stale.dump(),nullptr,&trustedBackup,&recovered),"backup recovery rejects a valid unrelated edit");
+  need(recovered["input"]["revision"]==17&&recovered["domainLogs"]==trustedBackup["domainLogs"]&&recovered["steamDeckMouse"]==trustedBackup["steamDeckMouse"],
+       damaged==oversized?"bounded recovery drops native receipts or regresses input revision":"ordinary recovery drops native receipts or regresses input revision");
+  need(recovered["deckyContextCleanup"]==trustedBackup["deckyContextCleanup"],"backup recovery erased Decky final cleanup fuse");
+  need(recovered["music"]["volume"]==0.4&&json::parse(rawFile(YM_SETTINGS_FILE))==recovered&&rawFile(YM_SETTINGS_BACKUP_FILE)==backupBytes,
+       "backup recovery must commit the ordinary delta and retain exact backup bytes");
+ }
  checks += runCleanupHistory(defaults,root).at("assertions").get<int>();
  auto futureOriginal=defaults;futureOriginal["schemaVersion"]=99;write(oversized);backupWrite(futureOriginal.dump());bool futureReplaced=false;try{futureReplaced=ymSettingsWriteDocument(defaults.dump(),nullptr,&emptyBaseline,&recovered,true);}catch(...){}
  need(!futureReplaced&&rawFile(YM_SETTINGS_FILE)==oversized&&rawFile(YM_SETTINGS_BACKUP_FILE)==futureOriginal.dump(),"oversized recovery consumes a future backup as defaults");
@@ -1484,6 +1613,32 @@ static int run(const json& defaults){
   putRaw(legacy/name,"obsolete-old-bytes");putRaw(canonical/name,"new-canonical-bytes");
  }
  putRaw(legacy/L"ui-settings.json","missing-user-preference");
+ const std::string legacyMain=R"({"schemaVersion":1,"gamepad":{"mouseMode":"auto","mouseBackend":"ymcc"}})";
+ const std::string legacyBackup=R"({"schemaVersion":1,"gamepad":{"mouseMode":"off"}})";
+ const auto primary=legacy/L"yeman-settings.json";
+ const auto canonicalPrimary=canonical/L"yeman-settings.json";
+ const auto canonicalBackup=canonical/L"yeman-settings.json.bak";
+ std::filesystem::remove(canonicalPrimary);
+ putRaw(primary,legacyMain);putRaw(legacy/L"yeman-settings.json.bak",legacyBackup);
+ HANDLE legacyHold=CreateFileW(primary.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+ need(legacyHold!=INVALID_HANDLE_VALUE,"legacy main lock setup failed");
+ bool migrationReturned=false;
+ try{migrate_legacy_power_control_dir(canonical,legacy);migrationReturned=true;}catch(const std::runtime_error&){}
+ CloseHandle(legacyHold);
+ need(migrationReturned&&!std::filesystem::exists(canonicalPrimary)&&rawFile(primary.wstring())==legacyMain,
+      "busy legacy main blocked startup or was lost during migration");
+ need(!std::filesystem::exists(canonicalBackup),"busy legacy main left an incomplete pair before retry");
+ migrate_legacy_power_control_dir(canonical,legacy);
+ need(rawFile(canonicalPrimary.wstring())==legacyMain&&rawFile(canonicalBackup.wstring())==legacyBackup,
+      "unlocked legacy pair was not copied exactly");
+ need(!std::filesystem::exists(legacy),"successful retry did not retire the legacy directory");
+ for(const auto& entry:std::filesystem::directory_iterator(root))if(entry.path().filename().wstring().starts_with(L"legacy-migration.ymcc-retired-")){
+  for(const auto& file:std::filesystem::directory_iterator(entry.path())){need(file.is_regular_file(),"unexpected migrated fixture child");std::filesystem::remove(file.path());}
+  std::filesystem::remove(entry.path());
+ }
+ std::filesystem::create_directory(legacy);
+ putRaw(primary,"obsolete-old-bytes");putRaw(canonicalPrimary,"new-canonical-bytes");
+ putRaw(legacy/L"ui-settings.json","missing-user-preference");std::filesystem::remove(canonical/L"ui-settings.json");
  putRaw(legacy/L"removed-runtime.dll","obsolete-removed-runtime");putRaw(legacy/L"old-install.ps1","obsolete-installer");
  putRaw(legacy/L"unmanaged-manifest.json","obsolete-manifest");
  migrate_legacy_power_control_dir(canonical,legacy);
@@ -1536,9 +1691,10 @@ static bool sgWriteFileAtomic(const std::wstring& file,const std::string& value)
  serialConfigFixture::observeAtomicWrite(file,value);
 #endif
 ++writeAttempts;if(failWriteOrdinal&&writeAttempts==failWriteOrdinal)return false;if(corruptWriteOrdinal&&writeAttempts==corruptWriteOrdinal){files[file]="{partial-write";++writes;return true;}if(failMainWrite&&file==YM_SETTINGS_FILE)return false;if((file.find(L".before-auto-recovery-")!=std::wstring::npos||file.find(L".before-backup-replacement-")!=std::wstring::npos)&&++archiveAttempts==failArchiveAt)return false;files[file]=value;++writes;return true;}
+static std::function<void()> beforeAtomicCommit;
 static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& value,bool durable,const std::function<void()>& prepare=nullptr,const std::function<bool()>& current={},BY_HANDLE_FILE_INFORMATION* installed=nullptr){
  if(installed)*installed={};
- if(!durable)throw std::runtime_error("runtime input settings lost durable write");if(current&&!current())return false;if(prepare)prepare();if(current&&!current())return false;return sgWriteFileAtomic(file,value);
+ if(!durable)throw std::runtime_error("runtime input settings lost durable write");if(current&&!current())return false;if(prepare)prepare();if(beforeAtomicCommit)beforeAtomicCommit();if(current&&!current())return false;return sgWriteFileAtomic(file,value);
 }
 static unsigned long long GetTickCount64(){
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
@@ -1566,12 +1722,27 @@ struct InputHostTargetWriteGuard{bool admit(const json&,const json&,bool=false){
 #endif
 static bool boundedMonitorLarge=false,boundedMonitorArchive=false;
 static bool ymSettingsFileExceedsLimit(const std::wstring& p){return boundedMonitorLarge&&p==YM_SETTINGS_FILE;}
-static bool ymSettingsArchiveFile(const std::wstring& a,const std::wstring& b){if(!boundedMonitorArchive)return false;files[b]=files[a];return true;}
+static bool ymSettingsArchiveFile(const std::wstring& a,const std::wstring& b,const std::function<bool()>& current={}){if(!boundedMonitorArchive||(current&&!current()))return false;files[b]=files[a];return true;}
 #ifdef YMCC_SETTINGS_MONITOR_ROOT_WRITE_SCOPE
 static bool ymSettingsWriteBoundedRecovery(json,const json*,json*,bool,long long,bool*,bool*);
 #else
 static bool ymSettingsWriteBoundedRecovery(json,const json*,json*,bool,long long,bool* handled,bool*){*handled=false;return false;}
 #endif
+static unsigned resetPowerChecks = 0, revokeResetPowerOnCheck = 0;
+static bool usePublicationFixture = false;
+static bool captureResetFixturePower(ymcc::sleeppower::SharedPowerV1& power) {
+ if(usePublicationFixture)return ::captureSharedPowerLifecycle(power);
+ power.generation=1;power.suspendSerial=2;power.observedNotificationSequence=3;return true;
+}
+static bool resetFixturePowerCurrent(const ymcc::sleeppower::SharedPowerV1& power) {
+ if(usePublicationFixture)return ::sharedPowerLifecycleCurrent(power);
+ return ++resetPowerChecks != revokeResetPowerOnCheck;
+}
+#define captureSharedPowerLifecycle captureResetFixturePower
+#define sharedPowerLifecycleCurrent resetFixturePowerCurrent
+// SETTINGS_BASELINE_PRODUCTION_POLICY_SCOPE
+#undef sharedPowerLifecycleCurrent
+#undef captureSharedPowerLifecycle
 // SETTINGS_BASELINE_PRODUCTION_BODIES
 // SETTINGS_BASELINE_MONITOR_BOUNDED_CONSUMER
 // The original cases retain their two-argument port. The production reserve
@@ -1704,6 +1875,26 @@ static int runControllerLightingScope(int argc,char** argv) {
    need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,"lighting must commit only its field to the current document");
    ++cases;
   }
+  usePublicationFixture=true;
+  inputRuntimePowerFixture::ready();
+  auto request=args("brightness");request["powerScope"]=json::array({7,3,19});
+  seed(before);effectCalls.clear();
+  need(lightingWriteHandler(request).value("reason","")=="invalid-settings-power-scope"&&disk()==before&&writes==0,"partial scope admitted");
+  ++cases;
+  request["powerPublicationRevision"]=10ULL;
+  need(lightingWriteHandler(request).value("reason","")=="settings-power-superseded"&&disk()==before&&writes==0,"old lighting publication admitted");
+  ++cases;
+  request["powerPublicationRevision"]=11ULL;
+  beforeAtomicCommit=inputRuntimePowerFixture::nextPublication;
+  const auto expired=lightingWriteHandler(request);beforeAtomicCommit={};
+  need(expired.value("reason","")=="settings-power-superseded"&&disk()==before&&effectCalls.empty(),"retired publication committed main document or refreshed settings");
+  ++cases;
+  auto peer=before;lighting(peer)["speed"]=61;lighting(peer)["color"]="#222222";
+  seed(peer);request["powerPublicationRevision"]=12ULL;
+  const auto fresh=lightingWriteHandler(request);lighting(peer)["brightness"]=76;
+  need(fresh.value("ok",false)&&disk()==peer,"fresh lighting publication lost CAS field scope");
+  ++cases;
+  usePublicationFixture=false;
   settingsIoFixture::lightingConcurrentWriters(before,std::filesystem::absolute(argv[3]));
   std::cout<<json{{"status","PASS"},{"scope","controller-lighting"},{"handlerCases",cases},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
   return 0;
@@ -2057,6 +2248,21 @@ int run(int argc,char** argv){try{
  auto baseline=defaults;auto concurrentlyChanged=defaults;concurrentlyChanged["ui"]["theme"]="concurrent-user";concurrentlyChanged["input"]["revision"]=22;concurrentlyChanged["domainLogs"]={{"virtual",true}};
  seed(concurrentlyChanged);next=baseline;next["music"]["volume"]=0.41;
  need(ymSettingsWriteDocumentUnlocked(next.dump(),nullptr,&baseline),"concurrent delta failed");need(disk()["ui"]["theme"]=="concurrent-user","overwrote sibling");need(disk()["input"]["revision"]==22,"rolled back input");need(disk()["domainLogs"]["virtual"]==true,"lost native receipt");pass("migration delta preserves concurrent user/module and native-owned changes");
+ for(const auto* key:{"bootModesDeferredBoot","bootModesGlobalClaimBoot","bootModesIdentityMigration"}){
+  auto before=defaults;
+  before["extensions"]["bootModes"]={{"schema",1},{"boot","global"},{"revision",4}};
+  before["extensions"]["bootModesAppliedBoot"]="fixture-boot";
+  auto peer=before;
+  peer["extensions"][key]=std::string(key)=="bootModesIdentityMigration"?json{{"to","fixture-boot"}}:json("fixture-boot");
+  seed(before);need(ymSettingsWriteDocumentUnlocked(peer.dump(),nullptr,&before),"peer boot marker write refused");
+  const auto preserved=files;const auto count=writes;
+  auto stale=before;stale["extensions"]["bootModes"]["revision"]=5;
+  need(!ymSettingsWriteDocumentUnlocked(stale.dump(),nullptr,&before),"stale mode write accepted after boot marker changed");
+  need(files==preserved&&writes==count,"rejected stale mode write touched primary or backup");
+  auto ordinary=before;ordinary["music"]["volume"]=0.38;
+  need(ymSettingsWriteDocumentUnlocked(ordinary.dump(),nullptr,&before),"unrelated delta refused after boot marker changed");
+  need(disk()["extensions"][key]==peer["extensions"][key]&&disk()["music"]["volume"]==0.38,"unrelated delta lost latest boot marker");
+ }pass("native boot delta checks deferred global-claim and identity-migration markers");
  for(int kind=0;kind<3;++kind){
   auto nativeState=defaults;const json fuse={{"schemaVersion",1},{"steamSession","41:123456"}};nativeState["deckyContextCleanup"]=fuse;seed(nativeState);
   next=defaults;next["music"]["volume"]=0.37;
@@ -2184,10 +2390,19 @@ int run(int argc,char** argv){try{
  need(!refused.value("ok",true)&&effectCalls.empty(),"failed disk commit runs runtime consumers or reports success");pass("failed transaction emits neither successful receipt nor runtime refresh");
  for(const auto* failed:{"fxsound","gesture"}){
   seed(defaults);effectCalls.clear();failingEffect=failed;
-  const auto response=resetHandler({{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults}});failingEffect.clear();
+  const auto response=resetHandler({{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults},{"powerScope",{1,2,3}}});failingEffect.clear();
   need(response.value("ok",false)&&response.contains("refreshWarnings")&&response["backups"].size()==1,"explicit reset loses successful commit receipt on refresh exception");
   need(effectCalls.contains("fxsound")&&effectCalls.contains("gesture")&&disk()["tdp"]["autoApply"]["boot"]==false,"explicit reset refresh failures block another consumer or activate hardware");
  }pass("actual settings.reset preserves successful durable receipt across runtime refresh failures");
+ seed(defaults);const auto original=files.at(YM_SETTINGS_FILE);
+ for(const auto& scope:{json(),json::array({1,2,2}),json::array({1,2,3})}){
+  auto request=json{{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults}};
+  if(!scope.is_null())request["powerScope"]=scope;
+  resetPowerChecks=0;revokeResetPowerOnCheck=3;effectCalls.clear();bool refused=false;
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  need(refused&&files.at(YM_SETTINGS_FILE)==original&&effectCalls.empty(),"stale reset replaced original bytes or ran refresh consumers");
+  need(resetPowerChecks==(scope==json::array({1,2,3})?3u:0u),"reset did not check the expected commit boundary");
+ }revokeResetPowerOnCheck=0;pass("actual settings.reset rejects missing, stale and precommit-revoked power scope");
  const auto ioChecks=settingsIoFixture::run(defaults);pass("actual Win32 settings IO encoding/size/sharing and timed-lock recovery");
  std::cout<<"{\"status\":\"PASS\",\"cases\":"<<passed<<",\"ioChecks\":"<<ioChecks<<",\"negativeWrites\":"<<negatives+12<<",\"storage\":\"memory-and-isolated-win32-io\",\"installedSettingsWritten\":false,\"hardwareValidated\":false}\n";return 0;
  }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
@@ -2429,8 +2644,9 @@ static int runInputRuntimePowerScope(int argc,char** argv){
     settingsIoFixture::YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();settingsIoFixture::YM_SETTINGS_BACKUP_FILE=settingsIoFixture::YM_SETTINGS_FILE+L".bak";
     const auto put=[&](const std::wstring& file,const std::string& raw){std::ofstream out(file,std::ios::binary|std::ios::trunc);out<<raw;out.close();check(!out.fail(),"owned settings seed failed");};put(settingsIoFixture::YM_SETTINGS_FILE,before.dump());put(settingsIoFixture::YM_SETTINGS_BACKUP_FILE,before.dump());
     const auto get=[&]{std::ifstream input(settingsIoFixture::YM_SETTINGS_FILE,std::ios::binary);return std::string(std::istreambuf_iterator<char>(input),{});};
-    ymcc::sleeppower::SharedPowerV1 captured;check(captureSharedPowerLifecycle(captured),"actual public power capture failed");auto cancellation=observeSharedPowerRevocation(captured);check(static_cast<bool>(cancellation),"actual revocation registration failed");
-    const auto current=[&]{return !cancellation.cancelled()&&sharedPowerLifecycleCurrent(captured);};unsigned mainMoves=0,replaces=0,mainFlushes=0;
+    // The local reset-handler stub does not read the revocation mirror's source.
+    ymcc::sleeppower::SharedPowerV1 captured;check(::captureSharedPowerLifecycle(captured),"actual public power capture failed");auto cancellation=::observeSharedPowerRevocation(captured);check(static_cast<bool>(cancellation),"actual revocation registration failed");
+    const auto current=[&]{return !cancellation.cancelled()&&::sharedPowerLifecycleCurrent(captured);};unsigned mainMoves=0,replaces=0,mainFlushes=0;
     settingsIoFixture::inputFlush=[&](HANDLE h){wchar_t buffer[32768];const auto got=GetFinalPathNameByHandleW(h,buffer,32768,FILE_NAME_NORMALIZED);if(got&&got<32768&&std::wstring(buffer,got).find(L"yeman-settings.json.ymcc.")!=std::wstring::npos){++mainFlushes;if(name=="win32-flush-revoked")inputRuntimePowerFixture::revoke(true);}};
     settingsIoFixture::inputMove=[&](const wchar_t* to){if(std::wstring(to)!=settingsIoFixture::YM_SETTINGS_FILE)return false;++mainMoves;if(name=="win32-retry-revoked"){inputRuntimePowerFixture::revoke(true);return true;}if(name=="win32-fallback-revoked"){if(mainMoves==6)inputRuntimePowerFixture::revoke(true);return true;}return false;};
     settingsIoFixture::inputReplace=[&](const wchar_t* to){if(std::wstring(to)==settingsIoFixture::YM_SETTINGS_FILE)++replaces;};

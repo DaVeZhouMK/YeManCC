@@ -81,6 +81,28 @@ public:
         } catch (...) { return {}; }
     }
 
+    // Source retention only. Never supplies a live launcher or game lease.
+    std::shared_ptr<const ProcessObjectEvidence> captureExitedSteamChild(HANDLE borrowed,DWORD steamPid,
+        std::uint64_t steamBirth,DWORD session) const noexcept {
+        try {
+            if(!borrowed||!steamPid||!steamBirth)return {};
+            detail::Handle held;
+            if(!DuplicateHandle(GetCurrentProcess(),borrowed,GetCurrentProcess(),
+                &held.value,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0)||
+                WaitForSingleObject(held.value,0)!=WAIT_OBJECT_0)return {};
+            // The historical join also uses the native image spelling; DOS
+            // path translation is not required on the terminated object.
+            std::wstring nativeImage(32768,L'\0');DWORD length=static_cast<DWORD>(nativeImage.size());
+            if(!QueryFullProcessImageNameW(held.value,PROCESS_NAME_NATIVE,nativeImage.data(),&length)||!length||length>=nativeImage.size())return {};
+            nativeImage.resize(length);
+            const ProcessWitness witness{GetProcessId(held.value),detail::birth(held.value),std::move(nativeImage)};
+            DWORD windowsSession=0;
+            if(!detail::complete(witness)||witness.created<=steamBirth||witness.pid==steamPid||
+                detail::parent(held.value)!=steamPid||!ProcessIdToSessionId(witness.pid,&windowsSession)||windowsSession!=session)return {};
+            return std::shared_ptr<const ProcessObjectEvidence>(new ProcessObjectEvidence(std::move(held),witness,session,GetCurrentProcessId()));
+        }catch(...){return {};}
+    }
+
     std::shared_ptr<const HistoricalExitedParentEvidence> captureHistoricalWindowParent(
         ymcc::steamsession::WindowProcessCache& cache,DWORD pid,DWORD event) const noexcept;
 
@@ -92,6 +114,8 @@ public:
     // Independent historical fact; original live capture stays unchanged.
     std::shared_ptr<const HistoricalExitedParentEvidence> captureHistoricalParent(
         std::shared_ptr<const ProcessObjectEvidence> child) const noexcept;
+    std::shared_ptr<const HistoricalExitedParentEvidence> captureHistoricalAncestor(
+        std::shared_ptr<const ProcessObjectEvidence> child,unsigned depth) const noexcept;
 
     std::shared_ptr<const ProcessObjectEvidence> captureGame(const std::shared_ptr<ProcessLease>& selected) const noexcept {
         try {

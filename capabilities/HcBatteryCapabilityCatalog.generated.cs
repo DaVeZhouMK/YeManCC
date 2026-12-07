@@ -2,8 +2,8 @@
 namespace YeManFanBackend.Capabilities;
 public static partial class HcBatteryCapabilityCatalog
 {
-    public const string RuleDocumentSha256 = "11c0709b6b5c5100fc2b3e9430f8bfaf9867d64919ae691567775e6de291994e";
-    public const string CatalogSha256 = "4a6bc0c3f52702a5cdd92f96f7f7301caae0d6609e52b7bc15dada447c73f18a";
+    public const string RuleDocumentSha256 = "a94b922143e00db1a9ec598a54e8b4d4bd2d0e62342a5d4b7b85474716df7219";
+    public const string CatalogSha256 = "ef7ab6fde1442ff8c316200242e9ce29a534bb59809f7b822b9b8c81e141318e";
     internal static readonly BatteryCapabilityDescriptor[] GeneratedRules = {
         new("battery.rule.asus-ally-acpi.ROGAlly", "hc.device.ROGAlly", "ROGAlly", "frozen-HC-identity", "asus-ally-acpi", "boardProduct", new[] { "ASUSTEK COMPUTER INC." }, new[] { "RC71L" }, null, true),
         new("battery.rule.asus-ally-acpi.ROGAllyX", "hc.device.ROGAllyX", "ROGAllyX", "frozen-HC-identity", "asus-ally-acpi", "boardProduct", new[] { "ASUSTEK COMPUTER INC." }, new[] { "RC72LA" }, null, true),
@@ -48,5 +48,11 @@ public static partial class HcBatteryCapabilityCatalog
         new("battery.rule.oxp-x2-mini-pro-direct-ec.OneXPlayerX2MiniPro", "ymcc.device.OneXPlayerX2MiniPro", "OneXPlayerX2MiniPro", "reviewed-native-extension", "oxp-x2-mini-pro-direct-ec", "boardProduct", new[] { "ONE-NETBOOK", "ONE-NETBOOK TECHNOLOGY CO., LTD." }, new[] { "ONEXPLAYER X2Mini PRO" }, null, false),
         new("battery.rule.oxp3-wmi-ec.OneXPlayer3", "ymcc.device.OneXPlayer3", "OneXPlayer3", "reviewed-native-extension", "oxp3-wmi-ec", "systemProduct", new[] { "ONE-NETBOOK", "ONE-NETBOOK TECHNOLOGY CO., LTD." }, new[] { "ONEXPLAYER 3", "ONEXPLAYER-3" }, null, false),
         new("battery.rule.oxp-superx-dual-ec.OneXPlayerSuperX", "ymcc.device.OneXPlayerSuperX", "OneXPlayerSuperX", "reviewed-native-extension", "oxp-superx-dual-ec", "boardProduct", new[] { "ONE-NETBOOK" }, new[] { "ONEXPLAYER SUPER X" }, null, false, "ordinal-contains", "ordinal-exact"),
+        new("battery.rule.gpd-tool-charge-ec.GPDWin5", "hc.device.GPDWin5", "GPDWin5", "frozen-HC-identity", "gpd-tool-charge-ec", "boardProduct", new[] { "GPD" }, new[] { "G1618-05" }, null, false),
+        new("battery.rule.gpd-tool-charge-ec.GPDWinMax3", "ymcc.device.GPDWinMax3", "GPDWinMax3", "reviewed-native-extension", "gpd-tool-charge-ec", "boardProduct", new[] { "GPD" }, new[] { "G1638-01" }, null, false),
+        new("battery.rule.gpd-tool-charge-ec.GPDWinMiniUltra", "ymcc.device.GPDWinMiniUltra", "GPDWinMiniUltra", "reviewed-native-extension", "gpd-tool-charge-ec", "boardProduct", new[] { "GPD" }, new[] { "G1688-09" }, null, false),
+        new("battery.rule.gpd-tool-charge-ec.GPDPocket4", "ymcc.device.GPDPocket4", "GPDPocket4", "reviewed-native-extension", "gpd-tool-charge-ec", "boardProduct", new[] { "GPD" }, new[] { "G1628-04", "G1628-04-L" }, null, false),
+        new("battery.rule.gpd-tool-charge-ec.GPDWinMini_HX370", "hc.device.GPDWinMini_HX370", "GPDWinMini_HX370", "frozen-HC-identity", "gpd-tool-charge-ec", "boardProduct", new[] { "GPD" }, new[] { "G1617-02-L" }, null, false),
+        new("battery.rule.gpd-tool-charge-ec.GPDDuo", "ymcc.device.GPDDuo", "GPDDuo", "reviewed-native-extension", "gpd-tool-charge-ec", "boardProduct", new[] { "GPD" }, new[] { "G1622-01", "G1622-01-L" }, null, false),
     };
 }

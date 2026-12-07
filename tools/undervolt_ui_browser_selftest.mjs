@@ -14,18 +14,22 @@ fs.writeFileSync(out+'/build-browser.mjs',source,{flag:'wx'});const {createPerfo
 try{
  browser=await chromium.launch({channel:'msedge',headless:true});
  {
-  const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?holdFirstProbe=1');
+  for(const mode of ['normal','failFirstWakeProbe','failEveryWakeProbe']){
+  const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?holdFirstProbe=1&'+mode+'=1');
+  const completedProbes=mode==='normal'?2:3;
+  const afterWake=[true,mode==='failEveryWakeProbe'?null:true,completedProbes,[]];
   await page.waitForFunction(()=>window.__uvPorts.stats.probe===1);
   const inspect=()=>page.evaluate(()=>[window.__uvState.ready,window.__uvState.capability?.available??null,window.__uvPorts.stats.probe,window.__uvPorts.stats.hardware]);
   await page.evaluate(async()=>{window.__uvPorts.settleSleepWithoutTrialNotice(true);await window.__settle();});
   assert.deepEqual(await inspect(),[false,null,1,[]],'new probe must wait for public Ready');
   await page.evaluate(async()=>{window.__uvPorts.publishReady();await window.__settle();});
-  assert.deepEqual(await inspect(),[true,true,2,[]],'a visible page must resume its probe without waiting for the retired reply');
+  assert.deepEqual(await inspect(),afterWake,'a visible page must resume its probe without waiting for the retired reply');
   await page.evaluate(async()=>{window.__uvPorts.releaseFirstProbe();await window.__settle();});
-  assert.deepEqual(await inspect(),[true,true,2,[]],'the retired probe cannot overwrite current capability');
+  assert.deepEqual(await inspect(),afterWake,'the retired probe cannot overwrite current capability');
   await page.evaluate(async()=>{window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();});
-  assert.deepEqual(await inspect(),[true,true,2,[]],'completed probes do not repeat on future wakes');
-  cases.push({visibleCapabilityReadRecoversOnReady:true,staleCapabilityRejected:true,noVoltageWrite:true});await page.close();
+  assert.deepEqual(await inspect(),afterWake,'the interrupted probe gets at most one retry');
+  cases.push({visibleCapabilityReadRecoversOnReady:mode!=='failEveryWakeProbe',mode,staleCapabilityRejected:true,noVoltageWrite:true});await page.close();
+  }
  }
  {
   const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&saved=on&holdFirstProbe=1');
@@ -70,12 +74,12 @@ try{
   await page.waitForFunction(()=>window.__uvPorts.beginHeld());
   await page.evaluate(async()=>{
    window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();
-   window.__uvPorts.releaseFirstBegin();await window.__settle();
   });
-  await page.waitForFunction(()=>!window.__uvState.busy);
-  assert.deepEqual(await page.evaluate(()=>window.__uvPorts.stats.hardware),[],'a pre-sleep begin reply must not write in the next Ready scope');
+  assert.equal(await page.evaluate(()=>window.__uvState.busy),false,'the old begin reply must not hold the current Ready controls');
+  assert.deepEqual(await page.evaluate(()=>window.__uvPorts.stats.hardware),[],'wake alone must not write voltage');
   await page.locator('.uv-setting-toggle').click();
   await page.waitForFunction(()=>window.__uvState.pending);
+  await page.evaluate(async()=>{window.__uvPorts.releaseFirstBegin();await window.__settle();});
   assert.equal(await page.evaluate(()=>window.__uvPorts.stats.hardware.length),1,'a fresh click can start one trial');
   cases.push({oldBeginReplyRetired:true,freshClickStartsOneTrial:true});await page.close();
  }
@@ -107,25 +111,79 @@ try{
  }
  {
   const page=await browser.newPage();
-  await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&failStartupTrialRead=1');
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&failStartupTrialRead=1&holdInitialPowerRead=1');
   const inspect=()=>page.evaluate(()=>[window.__uvState.stage,window.__uvPorts.stats.reads,window.__uvPorts.stats.probe,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]);
   await page.evaluate(async()=>{await window.__uvStartup;await window.__settle();});
   assert.deepEqual(await inspect(),['idle',1,0,[],0]);
   await page.evaluate(async()=>{window.__uvPorts.settleSleepWithoutTrialNotice(true);await window.__settle();});
   assert.deepEqual(await inspect(),['idle',1,0,[],0],'suspend must preserve the unresolved read without starting it');
-  await page.evaluate(async()=>{window.__uvPorts.publishReady();await window.__settle();});
+  await page.evaluate(async()=>{window.__uvPorts.publishReady();window.__uvPorts.releaseInitialPowerRead();await window.__settle();});
   assert.deepEqual(await inspect(),['suspended',2,0,[],0],'current Ready must reconcile a failed startup trial read in the background');
   await page.evaluate(async()=>{window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();});
   assert.deepEqual(await inspect(),['suspended',2,0,[],0],'settled startup observation must not leave a recurring read');
   cases.push({failedStartupTrialReadRecoversOnPublicReady:true,noVoltageWriteOrSave:true});await page.close();
  }
- for(const failFirstRead of [false,true]){
-  const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1');
+ {
+  const page=await browser.newPage();
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&failStartupTrialRead=1&holdInitialPowerRead=1');
+  const inspect=()=>page.evaluate(()=>[window.__uvState.pending,window.__uvPorts.stats.reads,window.__uvPorts.stats.probe,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]);
+  await page.evaluate(async()=>{await window.__uvStartup;await window.__settle();});
+  assert.deepEqual(await inspect(),[false,1,0,[],0]);
+  await page.evaluate(async()=>{window.__uvPorts.releaseInitialPowerRead();await window.__settle();});
+  assert.deepEqual(await inspect(),[true,2,0,[],0],'the first public Ready must reconcile a failed startup read without a new sleep');
+  await page.evaluate(async()=>{window.__uvPorts.publishReady();await window.__settle();});
+  assert.deepEqual(await inspect(),[true,2,0,[],0],'duplicate Ready must not replay startup work');
+  cases.push({failedStartupTrialReadRecoversOnFirstReady:true,noVoltageWriteOrSave:true});await page.close();
+ }
+ {
+  const page=await browser.newPage();
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&failStartupTrialRead=1&holdFirstTrialRead=1&holdInitialPowerRead=1');
+  const inspect=()=>page.evaluate(()=>[window.__uvState.pending,window.__uvPorts.stats.reads,window.__uvPorts.stats.probe,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]);
+  await page.evaluate(async()=>{window.__uvPorts.releaseInitialPowerRead();await window.__settle();});
+  assert.deepEqual(await inspect(),[false,1,0,[],0],'Ready must not start a concurrent startup read');
+  await page.evaluate(async()=>{window.__uvPorts.releaseFirstTrialRead();await window.__uvStartup;await window.__settle();});
+  assert.deepEqual(await inspect(),[true,2,0,[],0],'a startup failure after Ready must reconcile without another notification');
+  cases.push({firstReadyBeforeStartupReadFailureReconciles:true,noVoltageWriteOrSave:true});await page.close();
+ }
+ for(const failure of ['none','transport','invalid-receipt']){
+  const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1'+(failure==='invalid-receipt'?'&invalidRecoveryTrialRead=1':''));
   await page.evaluate(async()=>{await window.__uvStartup;await window.__settle();});
   assert.equal(await page.evaluate(()=>window.__uvState.pending),true);
-  await page.evaluate(async fail=>{window.__uvPorts.stats.failTrialRead=fail;window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();},failFirstRead);
-  assert.deepEqual(await page.evaluate(()=>[window.__uvState.pending,window.__uvState.stage,window.__uvPorts.stats.reads,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]),[false,'suspended',failFirstRead?3:2,[],0]);
-  cases.push({hiddenPendingTrialReconcilesFromMergedReady:true,failFirstRead,noVoltageWriteOrSave:true});await page.close();
+  await page.evaluate(async fail=>{window.__uvPorts.stats.failTrialRead=fail;window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();},failure==='transport');
+  assert.deepEqual(await page.evaluate(()=>[window.__uvState.pending,window.__uvState.stage,window.__uvPorts.stats.reads,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]),[false,'suspended',failure==='none'?2:3,[],0],failure);
+  cases.push({hiddenPendingTrialReconcilesFromMergedReady:true,failure,noVoltageWriteOrSave:true});await page.close();
+ }
+ for(const failures of [2,3]){
+  const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&failRecoveryTrialReads='+failures);
+  await page.evaluate(async()=>{await window.__uvStartup;await window.__settle();window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();});
+  const inspect=()=>page.evaluate(()=>[window.__uvState.stage,window.__uvState.pending,window.__uvPorts.stats.reads,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]);
+  assert.deepEqual(await inspect(),['pending',true,3,[],0]);
+  await page.evaluate(async()=>{window.__uvPorts.reconcilePower();await window.__settle();});
+  if(failures===3){
+   assert.deepEqual(await inspect(),['pending',true,4,[],0],'a failed follow-up must stop until another shared read');
+   await page.evaluate(async()=>{await window.__settle();});
+   assert.deepEqual(await inspect(),['pending',true,4,[],0]);
+   await page.evaluate(async()=>{window.__uvPorts.reconcilePower();await window.__settle();});
+  }
+  assert.deepEqual(await inspect(),['suspended',false,failures+2,[],0],'a later shared Ready read must recover the stranded trial');
+  await page.evaluate(async()=>{window.__uvPorts.reconcilePower();await window.__settle();});
+  assert.deepEqual(await inspect(),['suspended',false,failures+2,[],0]);
+  cases.push({strandedTrialRecoversOnLaterSharedRead:true,failures,noVoltageWriteOrSave:true});await page.close();
+ }
+ for(const revoked of [false,true]){
+  const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&failRecoveryTrialReads=1&holdFailedTrialRetry=1');
+  const inspect=()=>page.evaluate(()=>[window.__uvState.stage,window.__uvState.pending,window.__uvPorts.stats.reads,window.__uvPorts.stats.hardware,window.__uvPorts.stats.saves]);
+  await page.evaluate(async()=>{
+   await window.__uvStartup;await window.__settle();window.__uvPorts.settleSleepWithoutTrialNotice();await window.__settle();
+   for(let i=0;i<2;i++){window.__uvPorts.reconcilePower();await window.__settle();}
+  });
+  assert.deepEqual(await inspect(),['pending',true,3,[],0],'confirmations must not duplicate the held retry');
+  await page.evaluate(async revoke=>{
+   if(revoke)window.__uvPorts.settleSleepWithoutTrialNotice(true);
+   window.__uvPorts.releaseRecoveryTrialRead();await window.__settle();
+  },revoked);
+  assert.deepEqual(await inspect(),revoked?['pending',true,3,[],0]:['suspended',false,4,[],0],'only a current held read can consume the retained confirmation');
+  cases.push({heldTrialRetryUsesOneConfirmation:true,revoked,noVoltageWriteOrSave:true});await page.close();
  }
  {
   const page=await browser.newPage();await page.goto('http://127.0.0.1:'+server.address().port+'/?hidden=1&pending=1&reenterRecoveryTrialRead=1');

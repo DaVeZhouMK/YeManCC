@@ -36,7 +36,7 @@ const sha=b=>createHash('sha256').update(b).digest('hex');
 const files=[...new Set(['tools/input_host_lifecycle_completion_selftest.mjs','tools/fixtures/input_host_lifecycle_completion/fixture.cpp','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_controller_motion_fixture.mjs','tools/fixtures/hc_remaining_model_capabilities/expectations.mjs','tools/lib/hc_motion_matrix_guard.mjs','native/input_host_lifecycle_claim.h','deps/json/json.hpp',...INFRASTRUCTURE,'native/virtual_controller_ui_output_runtime.h'])];
 const portReferenceNames=['native/virtual_controller_queued_start_runtime.h','native/msi_power_rearm_work_runtime.h','native/virtual_controller_start_runtime.h'];
 for(const name of portReferenceNames)files.push(name);
-files.push('native/sleep_power_state.h');
+files.push('native/sleep_power_state.h','native/mouse_mode_policy.h');
 const playerReference=fs.readFileSync(path.join(repo,portReferenceNames[0]),'utf8');
 const powerReference=fs.readFileSync(path.join(repo,portReferenceNames[1]),'utf8');
 const startupReference=fs.readFileSync(path.join(repo,portReferenceNames[2]),'utf8');
@@ -60,6 +60,7 @@ const headerPath=path.join(repo,'native/input_host_lifecycle_claim.h');
 const hasHeader=worker.code.includes('LifecycleClaimGuard');
 if(hasHeader)fs.copyFileSync(headerPath,path.join(out,'input_host_lifecycle_claim.h'),fs.constants.COPYFILE_EXCL);
 fs.copyFileSync(path.join(repo,'native/sleep_power_state.h'),path.join(out,'sleep_power_state.h'),fs.constants.COPYFILE_EXCL);
+fs.copyFileSync(path.join(repo,'native/mouse_mode_policy.h'),path.join(out,'mouse_mode_policy.h'),fs.constants.COPYFILE_EXCL);
 let cpp=fs.readFileSync(path.join(repo,files[1]),'utf8');
 for(const[k,v]of Object.entries({HEADER:hasHeader?'#include "input_host_lifecycle_claim.h"':'',QUEUE_WORK:foregroundReady.code+'\n'+queueWork.code,RECOVERY_GUARD:guard.code,READ_HOST:host.code,WORKER:sliced})){
   assert.equal(cpp.split('@@'+k+'@@').length,2);cpp=cpp.replace('@@'+k+'@@',()=>v);

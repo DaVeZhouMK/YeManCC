@@ -91,6 +91,11 @@ const frameEvent = options.compactFrameReplyCost ? '' : 'Fixture.Events.Add("fra
 if (options.compactFrameReplyCost) compactSubstitutions.push('Explicit cost-only SDK terminal: identical no-allocation counter/reference/elapsed assignment for both full and compact; no Events or FrameControllers append. Real SDK workers, device IO, encoder and motor callbacks are NOT_RUN.');
 if (options.compactFrameReply) compactSubstitutions.push('TrySubmitFrame is the existing inert SDK terminal, instrumented with call count, controller reference and deterministic per-call elapsed us; actual SDK/frame encoder is not executed.');
 const session = ['HostSession',...(mandatoryPower?['BindPowerParent','NeedsCommandPower','NeedsCommandHardware','BeginCommandPower','ReapCommandPower','HandleWithCommandPower','RequireFramePowerBeforeEffect']:[]), 'Handle', ...(text.includes('public string HandleUtf8(') ? ['HandleUtf8'] : []), 'HandleLocked', 'ReleaseLocal', 'ReleaseLocalLocked', 'TryStopSteamDeckIdleForRelease', 'TryStopControllerOutputForRelease', 'TryCompleteIdleCtsRelease', 'RetainSdkDisposeFailure', 'RememberIdempotent', 'TryPrepare', 'SerializeResponse', 'Ack'].map(n => clock(extract(n)));
+const orderedPsReleaseField = text.match(/^        private [^\r\n]+ _orderedPsRelease;$/m);
+if (orderedPsReleaseField) {
+  session.push(orderedPsReleaseField[0]);
+  receipt.push({name:'_orderedPsRelease',file:source,sha256:sha(orderedPsReleaseField[0])});
+}
 if(mandatoryPower){session.push(extract('CommandPowerCurrent',source,'field'));session.push(extract('CommandHardwareCurrent',source,'field'));}
 const closeFields=[...text.matchAll(/^        private (?:readonly )?[^\n]*\b_closeRefresh\w*[^\n]*;/gm)].map(m=>{receipt.push({name:'CloseRefresh field',file:source,sha256:sha(m[0])});return m[0];}).join('\n');
 const closeSupport=text.includes('private bool HasCloseRefreshPending(')?['HasCloseRefreshPending','TryCancelCloseRefresh'].map(n=>extract(n)).join('\n'):'private bool HasCloseRefreshPending()=>false;';

@@ -484,7 +484,7 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   const values: HudData['values'] = {};
   const top = snapshot?.top, fps = snapshot?.fps;
   const topFresh = monitorHardwareFresh(top, now, snapshot?.hwDown);
-  const fpsFresh = fpsDisplayFresh(fps, now, snapshot?.hwDown === true);
+  const fpsFresh = fps?.fpsSource !== 'rtss' && fpsDisplayFresh(fps, now, snapshot?.hwDown === true);
   // Windows-backed per-processor data may remain fresh while HWiNFO is down.
   // Only the sole publisher can provide this timestamp; never stamp missing data now.
   const coreFresh = monitorCoreFresh(top, now, topFresh);
@@ -519,7 +519,7 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
     // compatibility path; selected hardware data never needs this lookup.
     if (!selectedGpu) values.gpuUsage = hasExplicitFpsMetadata(fps) ? null : validNumber(fps!.gpu);
   }
-  const frame = gameFpsFresh ? presentedFrameTime(fps) : null;
+  const frame = gameFpsFresh && fps?.frameTimeSource !== 'rtss-current-frame' ? presentedFrameTime(fps) : null;
   const frameFresh = !!frame && now >= frame.frameTimeTs && now < (frame.frameTimeValidUntil ?? frame.frameTimeTs + MONITOR_MISSING_GRACE_MS) &&
     frame.frameTimeTs <= (frame.frameTimeSource === 'rtss-current-frame' ? snapshot!.collectedAt : fps!.ts);
   values.frametime = frameFresh ? frame!.frametime : null;

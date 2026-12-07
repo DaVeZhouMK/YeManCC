@@ -16,9 +16,9 @@ function encodedCommand(script: string): string {
 
 // Native A has no browser user activation. Reuse the existing Windows picker
 // and shell reader; encode the selected path as data rather than PowerShell code.
-export async function pickNativeHudUnderlayFile(): Promise<File | null> {
-  const picked = await dialog.openFile([{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]);
-  if (!picked) return null;
+export async function pickNativeHudUnderlayFile(current: () => boolean, signal: AbortSignal): Promise<File | null> {
+  const picked = await dialog.openFile([{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }], signal);
+  if (!picked || !current()) return null;
   const pathData = base64(new TextEncoder().encode(picked));
   let size = 0, stamp = '', bytes = new Uint8Array(0), offset = 0;
   do {
@@ -49,6 +49,7 @@ try {
   exit 1
 }`;
     const result = await shell.run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(script)], 15000);
+    if (!current()) return null;
     if (result.exitCode !== 0) throw Error(result.stderr.includes('image-too-large') ? '请选择小于 12 MB 的图片' : result.stderr.includes('image-changed') ? '图片读取时发生变化，请重新选择' : '无法读取这张图片，请重新选择');
     const parts = result.stdout.trim().split('|');
     if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) throw Error('图片读取结果异常，请重新选择');

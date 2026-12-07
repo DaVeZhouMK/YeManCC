@@ -274,9 +274,16 @@ public sealed class RemoteNativePowerScope : IRemoteNativePowerScope
         lock(gate)
         {
             if(!LocalCurrent())return false;
-            if(Exchange(offer,providerExited,RemoteWireCommand.Current,default,out var response,out _)&&response.Accepted==1&&
+            bool received=Exchange(offer,providerExited,RemoteWireCommand.Current,default,out var response,out var failure);
+            if(received&&response.Accepted==1&&
                SameDescriptor(offer.Binding,response.Binding)&&SamePower(offer.Binding.Captured,response.Current)&&
                (response.Current.Flags&4)==0&&LocalCurrent())return true;
+            // For the resident FanWrite scope a missing transport reply is
+            // not revocation. Reject this action; the next must still prove
+            // Current with this same provider and binding. Explicit denial,
+            // invalid replies and the kernel revocation signal stay sticky.
+            if(!received&&requiredPurpose==RemotePowerPurpose.FanWrite&&
+               failure is ("connect" or "write" or "read" or "response-ack")&&LocalCurrent())return false;
             Withdraw();return false;
         }
     }

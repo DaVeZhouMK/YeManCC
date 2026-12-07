@@ -242,6 +242,20 @@ for (const mode of ['async', 'sync']) await test(`${mode}: schema, handle owners
   assert.equal(f.clock.now, mode === 'sync' ? 0 : 25);
   assert(!f.window.__ymccNativeFocusReadQuarantine); assert.equal(JSON.stringify(req), before); f.safe();
 });
+await test('same AppID does not merge launcher focus and configured EXE candidacy', async () => {
+  const launcher = tuple(123, { strExeName: 'launcher.exe' });
+  const target = tuple(123, { pid: 7321, windowid: 18, strExeName: 'configured-target.exe' });
+  const f = fixture({ payload: { focusedApp: launcher, rgFocusable: [target, launcher] } });
+  const before = feedback(await f.call(request()), { available: true, callbackReceived: true });
+  assert.deepEqual(plain(before.focused), normalize(launcher));
+  assert.deepEqual(plain(before.focusable[0]), normalize(target));
+  f.state.snapshot = { focusedApp: target, rgFocusable: [target, launcher] };
+  const after = feedback(await f.call(request()), { available: true, callbackReceived: true });
+  assert.deepEqual(plain(after.focused), normalize(target));
+  assert.deepEqual(plain(before.focused), normalize(launcher));
+  assert.equal(f.stats.unregisterCalls, 2);
+  f.safe();
+});
 await test('first callback wins; duplicates and late callbacks cannot rewrite evidence', async () => {
   let f;
   f = fixture({ afterCallback() { f.state.callback({ focusedApp: tuple(456), rgFocusable: [] }); } });

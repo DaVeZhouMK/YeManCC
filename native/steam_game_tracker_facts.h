@@ -161,9 +161,9 @@ struct FreshStartupProjection {
     std::vector<std::string_view> lines;
     TrackerSourceInventories inventories;
 };
-template <typename Line>
+template <typename Lines>
 inline std::shared_ptr<const TrackerParsedSource> projectSourceImpl(std::uint64_t revision,
-    const std::vector<Line>& lines,std::uint32_t pid,const std::string& path,
+    const Lines& lines,std::uint32_t pid,const std::string& path,
     const std::string& earliest,const std::string& latest,
     const ymcc::sleepsteam::TrackedProcessInventory* lifetime=nullptr,
     const ymcc::sleepsteam::TrackedProcessInventory* running=nullptr,
@@ -173,14 +173,14 @@ inline std::shared_ptr<const TrackerParsedSource> projectSourceImpl(std::uint64_
     std::optional<ymcc::sleepsteam::TrackedSourceScopes> scanned;
     std::array<ymcc::sleepsteam::Binding,2> bindings;
     if(!lifetime&&!running)scanned.emplace(ymcc::sleepsteam::trackedSourceScopesImpl(lines,pid,path,earliest,latest));
-    else if constexpr(std::is_same_v<Line,std::string>)bindings=ymcc::sleepsteam::trackScopes(lines,pid,path,earliest,latest);
+    else if constexpr(std::is_same_v<Lines,std::vector<std::string>>)bindings=ymcc::sleepsteam::trackScopes(lines,pid,path,earliest,latest);
     else return {};
     const auto project=[&](ymcc::sleepsteam::TrackingScope scope,TrackerLogScope declared){
         TrackerScopeProjection out;out.inventory.sourceRevision=out.binding.sourceRevision=revision;
         out.inventory.scope=out.binding.scope=declared;
         const auto* supplied=scope==ymcc::sleepsteam::TrackingScope::ProcessLifetime?lifetime:running;
         ymcc::sleepsteam::TrackedProcessInventory generated;
-        if constexpr(std::is_same_v<Line,std::string>)
+        if constexpr(std::is_same_v<Lines,std::vector<std::string>>)
             if(!supplied&&!scanned)generated=ymcc::sleepsteam::trackedProcessInventory(lines,scope);
         const auto& inventory=supplied?*supplied:scanned?
             scanned->inventories[scope==ymcc::sleepsteam::TrackingScope::ProcessLifetime?1:0]:generated;
@@ -198,7 +198,15 @@ inline std::shared_ptr<const TrackerParsedSource> projectSourceImpl(std::uint64_
             bindings[scope==ymcc::sleepsteam::TrackingScope::ProcessLifetime?1:0];
         out.binding.status=binding.status;out.binding.at=binding.at;out.binding.appid=binding.appid;
         out.binding.sourceLine=binding.line;out.binding.exactPath=binding.exactPath;
-        if(binding.status=="tracked"&&binding.exactPath&&binding.line&&binding.line<=lines.size()){
+        if constexpr(std::is_same_v<Lines,ymcc::sleepsteam::TrackerTextLines>){
+            const auto& raw=scanned->rawIds[scope==ymcc::sleepsteam::TrackingScope::ProcessLifetime?1:0];
+            if(binding.status=="tracked"&&binding.exactPath&&binding.line&&raw.length){
+                out.binding.gameIdRaw=lines.slice(raw.offset,raw.length);
+                if(exactGameId(binding.appid,raw.decimal)){
+                    out.binding.fullGameId=raw.decimal;out.binding.fullGameIdKnown=true;
+                }
+            }
+        }else if(binding.status=="tracked"&&binding.exactPath&&binding.line&&binding.line<=lines.size()){
             const auto& row=lines[binding.line-1];const auto begin=row.find("AppID ");
             const auto end=begin==std::string::npos?std::string::npos:row.find(' ',begin+6);
             if(end!=std::string::npos){
@@ -559,11 +567,12 @@ class TrackerOwner final {
         }
         return std::make_shared<const ProcessGroupCapture>(std::move(captured));
     }
-public:
+private:
     // One Steam source observation. No game selection, Ready-only game scope,
     // cache, retry or new worker belongs here. Existing game leases are reused.
-    std::shared_ptr<const SteamLogSourceView> readLogSource(const SteamLogSourceIdentity& key,SteamLogKind kind,
-        SteamLogReadPolicy policy,const SteamLogReadAdmission& admit,const std::shared_ptr<ProcessLease>& reuse={}){
+    std::shared_ptr<const SteamLogSourceView> readLogSourceImpl(const SteamLogSourceIdentity& key,SteamLogKind kind,
+        SteamLogReadPolicy policy,const SteamLogReadAdmission& admit,const std::shared_ptr<ProcessLease>& reuse,
+        SteamProcessGroupObservation* original=nullptr){
         auto view=std::make_shared<SteamLogSourceView>();view->kind=kind;view->policy=policy;
         auto& observation=view->observation;observation.availableKnown=true;observation.limitBytesKnown=true;observation.limitBytes=steamLogMaximumBytes(kind);
         using Reason=TrackerSourceObservation::ReadReason;
@@ -606,11 +615,26 @@ public:
                 bytes.remove_prefix(end==std::string_view::npos?bytes.size():end+1);
             }
             view->lines=tracker_detail::sourceLines<std::string>(bytes);
-            auto inventories=ymcc::sleepsteam::trackedProcessInventories(view->lines);
+            tracker_detail::TrackerSourceInventories inventories;
+            if(original&&reuse&&view->complete&&!view->diagnosticOnly){
+                // The held original target uses the same scan as both source inventories.
+                const auto& game=reuse->selectedGameWitness();
+                const auto earliest=mainReadTailPort().localSecond(game.created>20000000ULL?game.created-20000000ULL:0);
+                const auto latest=mainReadTailPort().localSecond(game.created<=(std::numeric_limits<std::uint64_t>::max)()-30000000ULL?game.created+30000000ULL:game.created);
+                original->parsed_=tracker_detail::projectSourceImpl(observation.sourceRevision,view->lines,game.pid,
+                    mainReadTailPort().selectedPathUtf8(game.image),earliest,latest,nullptr,nullptr,&inventories);
+            }else{
+                inventories=ymcc::sleepsteam::trackedProcessInventories(view->lines);
+            }
             view->runningInventory=std::move(inventories[0]);
             view->lifetimeInventory=std::move(inventories[1]);
         }
         return std::shared_ptr<const SteamLogSourceView>(view);
+    }
+public:
+    std::shared_ptr<const SteamLogSourceView> readLogSource(const SteamLogSourceIdentity& key,SteamLogKind kind,
+        SteamLogReadPolicy policy,const SteamLogReadAdmission& admit,const std::shared_ptr<ProcessLease>& reuse={}){
+        return readLogSourceImpl(key,kind,policy,admit,reuse);
     }
     TrackerOwner(const TrackerOwner&) = delete;
     TrackerOwner& operator=(const TrackerOwner&) = delete;
@@ -627,14 +651,8 @@ public:
         const auto& receipt=key->facts();
         if(selected->steamWitness().pid!=receipt.pid||selected->steamWitness().created!=receipt.birth||
             !samePath(selected->steamRoot(),receipt.root)||selected->windowsSession()!=receipt.windowsSession)return out;
-        out.gameSource_=readLogSource(key,SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly,current,selected);
-        if(!current()||!out.gameSource_||!out.gameSource_->complete||out.gameSource_->diagnosticOnly)return out;
-        const auto& game=selected->selectedGameWitness();
-        const auto earliest=mainReadTailPort().localSecond(game.created>20000000ULL?game.created-20000000ULL:0);
-        const auto latest=mainReadTailPort().localSecond(game.created<=(std::numeric_limits<std::uint64_t>::max)()-30000000ULL?game.created+30000000ULL:game.created);
-        out.parsed_=tracker_detail::projectSource(out.gameSource_->observation.sourceRevision,
-            out.gameSource_->lines,game.pid,mainReadTailPort().selectedPathUtf8(game.image),earliest,latest,
-            &out.gameSource_->lifetimeInventory,&out.gameSource_->runningInventory);
+        out.gameSource_=readLogSourceImpl(key,SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly,current,selected,&out);
+        if(!current()||!out.gameSource_||!out.gameSource_->complete||out.gameSource_->diagnosticOnly){out.parsed_.reset();return out;}
         if(!current()||!out.parsed_)return out;
         out.consoleSource_=readLogSource(key,SteamLogKind::Console,SteamLogReadPolicy::Raw,current,selected);
         if(!current()||!out.consoleSource_||!out.consoleSource_->complete||!out.consoleSource_->observation.bytes)return out;
@@ -917,7 +935,7 @@ private:
             const auto& game = key.observation.selectedGame;
             earliest = mainReadTailPort().localSecond(game.birth > 20000000ULL ? game.birth - 20000000ULL : 0);
             latest = mainReadTailPort().localSecond(game.birth <= (std::numeric_limits<std::uint64_t>::max)() - 30000000ULL ? game.birth + 30000000ULL : game.birth);
-            auto lines=tracker_detail::sourceLines(*observation.bytes);
+            const ymcc::sleepsteam::TrackerTextLines lines(*observation.bytes);
             tracker_detail::TrackerSourceInventories inventories;
             parsedSource=tracker_detail::projectSourceImpl(observation.sourceRevision,lines,game.pid,
                 mainReadTailPort().selectedPathUtf8(game.exactPath),earliest,latest,nullptr,nullptr,startup?&inventories:nullptr);
@@ -925,9 +943,9 @@ private:
             groupObservation=std::make_shared<const TrackerGroupObservation>(parsedSource->processLifetime.group);
             const auto& projected=parsedSource->processLifetime.binding;
             const auto binding=ymcc::sleepsteam::Binding{projected.status,projected.at,projected.appid,projected.sourceLine,projected.exactPath};
-            if (binding.status != "tracked" || !binding.exactPath || !binding.line || binding.line > lines.size()) {
+            if (binding.status != "tracked" || !binding.exactPath || !binding.line) {
                 const auto status=tracker_detail::parserStatus(binding.status);
-                if(startup&&status==TrackerStatus::ParserUnknown)*startup={std::move(lines),std::move(inventories)};
+                if(startup&&status==TrackerStatus::ParserUnknown)*startup={tracker_detail::sourceLines(*observation.bytes),std::move(inventories)};
                 return refuse(status,true);
             }
             if (!projected.fullGameIdKnown) return refuse(TrackerStatus::FullGameIdUnknown,true);
@@ -973,7 +991,7 @@ public:
             const auto current=[&]{return contextCurrent(lease,flight->key)&&tracker_detail::ownerCurrent(pureOwnerCurrent);};
             (void)captureStartupFromSource(key,current,source,startupGeneration);
             result.startupHandoff=startupHandoffFromSource(key,lease,current,source,startupGeneration);
-            result.historicalStartupHandoff=historicalStartupHandoffFromSource(key,lease,current,source,startupGeneration);
+            result.historicalStartupHandoff=historicalStartupHandoffFromSource(key,lease,current,source,startupGeneration,&result.startupRemovalWatch);
             if(result.startupHandoff) {
                 const auto& original=*result.tracker;
                 result.tracker=std::make_shared<const TrackerSnapshot>(original.status,original.key,original.observation,original.provenance,

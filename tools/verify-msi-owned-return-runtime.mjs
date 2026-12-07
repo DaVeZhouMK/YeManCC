@@ -74,6 +74,8 @@ for (const profile of selectedProfiles) {
     'runtime-handoff/reject-cross-suspend-pair-and-cached-proof',
     'runtime-handoff/exhausted-window-reopens-only-on-admitted-suspend',
     'runtime-handoff/power-retired-stop-retains-exact-return-only',
+    'runtime-handoff/late-physical-source-reopens-one-read-window',
+    'runtime-handoff/repeated-source-edges-do-not-renew-late-window',
     'runtime-handoff/retirement-during-query-and-real-record-shape',
   ])) throw new Error('RUNTIME_HANDOFF_SELECTION_MISMATCH');
   save(profile + '-results.json', report);

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "sleep_power_observation.h"
 
 namespace ymcc::msi::forceGamepad {
 class ShoulderEdge {
@@ -14,6 +15,16 @@ public:
     }
 };
 enum class Trigger { Startup, WindowOpen, Shoulders, BeforeVirtual, Wake };
+inline bool canWaitForPower(Trigger trigger, const sleeppower::SharedPowerV1& origin) {
+    return sleeppower::powerObservationKnown(origin) &&
+        ((trigger == Trigger::Startup && origin.phase == 0) || (trigger == Trigger::Wake && origin.phase == 3));
+}
+inline bool samePowerCohort(const sleeppower::SharedPowerV1& origin, const sleeppower::SharedPowerV1& next) {
+    return sleeppower::powerObservationKnown(origin) && sleeppower::powerObservationKnown(next) &&
+        origin.generation == next.generation && origin.suspendSerial == next.suspendSerial &&
+        next.observedNotificationSequence >= origin.observedNotificationSequence &&
+        next.publicationRevision >= origin.publicationRevision;
+}
 struct Request {
     uint64_t revision=0, sequence=0, power=0, due=0, deadline=0;
     Trigger trigger=Trigger::Startup;
@@ -28,6 +39,7 @@ public:
     bool pending() const {return pending_;}
     uint64_t revision() const {return revision_;}
     uint64_t sequence() const {return sequence_;}
+    void discardPending() {pending_=false;}
     bool setEnabled(bool value) {
         if(enabled_==value)return false;
         enabled_=value;++revision_;pending_=false;return true;

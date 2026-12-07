@@ -1,6 +1,6 @@
 import {wallpaperPowerBlocked,wallpaperPowerReason,subscribeWallpaperPowerChanged} from './wallpaperPowerPolicy';
 import {invoke,on} from './ipc';
-import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted} from './powerLifecycleState';
+import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
 import {getUiSetting,setUiSettings,uiSettingsLoaded} from './uiSettings';
 export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;manualRequestId?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
 function downloadReadUnavailable(state:MediaDownloadState){return state.checkpointReadable===false||state.phase==='deferred'&&['queue-unreadable','media-download-checkpoint-upgrade-required','host-unavailable'].includes(state.reason||'');}
@@ -61,6 +61,7 @@ export function downloadInterruptionReason(reason:string){
 }
 interface DownloadPorts {
   workAllowed:()=>boolean;invoke:typeof invoke;enabled:()=>boolean;ready:()=>boolean;threshold:()=>number;
+  subscribePower:typeof onSharedPowerLifecycle;
   listen:(listener:(state:MediaDownloadState)=>void)=>()=>void;
   schedule:typeof setTimeout;cancel:typeof clearTimeout;
 }
@@ -68,6 +69,9 @@ export class MediaDownloads {
   state:MediaDownloadState={};
   private listeners=new Set<()=>void>();private pause='capacity-unavailable';private playback30Idle=false;private submittedPlayback30Idle=false;
   private configurationInterrupted=false;private configurationDeferredByPower=false;
+  // null means no deferred read; a boolean carries its remaining retry.
+  private wakeReadDeferred:boolean|null=null;
+  private wakeReadCanRetry=false;
   private wakeStatusPending=false;
   private wakeStatusFollowup=false;
   private active=false;private suspended=false;private syncing=false;private again=false;private epoch=0;
@@ -78,7 +82,7 @@ export class MediaDownloads {
   private startupTimer:ReturnType<typeof setTimeout>|null=null;private startupChecked=false;private startupDeadline=0;
   private retry:ReturnType<typeof setTimeout>|null=null;private port:DownloadPorts;
   constructor(port:Partial<DownloadPorts>={}){
-    this.port={workAllowed:()=>!wallpaperPowerBlocked(),invoke,enabled:()=>getUiSetting('steamWallpaperBackgroundDownload'),ready:uiSettingsLoaded,threshold:()=>getUiSetting('steamWallpaperDownloadCpuThreshold'),listen:listener=>on<MediaDownloadState>('gameMedia.downloadsChanged',listener),schedule:(...args)=>globalThis.setTimeout(...args),cancel:timer=>globalThis.clearTimeout(timer),...port};
+    this.port={workAllowed:()=>!wallpaperPowerBlocked(),invoke,enabled:()=>getUiSetting('steamWallpaperBackgroundDownload'),ready:uiSettingsLoaded,threshold:()=>getUiSetting('steamWallpaperDownloadCpuThreshold'),subscribePower:onSharedPowerLifecycle,listen:listener=>on<MediaDownloadState>('gameMedia.downloadsChanged',listener),schedule:(...args)=>globalThis.setTimeout(...args),cancel:timer=>globalThis.clearTimeout(timer),...port};
   }
   private display(state:MediaDownloadState){
     this.state=state;this.armStartupCheck();
@@ -111,6 +115,8 @@ export class MediaDownloads {
     const old=this.readAbort;
     this.readAbort=null;
     this.reading=null;
+    this.wakeReadDeferred=null;
+    this.wakeReadCanRetry=false;
     this.wakeStatusPending=false;
     this.wakeStatusFollowup=false;
     this.cancelStartupCheck();
@@ -130,13 +136,21 @@ export class MediaDownloads {
     this.configurationInterrupted=false;this.cancelRetry();this.applied='';this.sync();
   }
   refresh(retryWakeRead=false):Promise<void>{
-    if(!this.active||this.suspended||!this.port.ready()||!this.port.workAllowed())return Promise.resolve();
+    if(!this.active||this.suspended)return Promise.resolve();
+    if(!this.port.ready()||!this.port.workAllowed()){
+      if(retryWakeRead)this.wakeReadDeferred=true;
+      return Promise.resolve();
+    }
     if(this.reading)return this.reading;
-    if(retryWakeRead)this.wakeStatusPending=true;
+    const deferred=this.wakeReadDeferred;
+    this.wakeReadDeferred=null;
+    if(retryWakeRead||deferred!==null)this.wakeStatusPending=true;
+    retryWakeRead ||= deferred===true;
     const read=this.readAbort=new AbortController();
     const readStatus=async(retry:boolean):Promise<void>=>{
-      // An attempt started after the notice already services it, including the original retry.
-      this.wakeStatusFollowup=false;
+      this.wakeReadCanRetry=retry;
+      // An original retry started here also services a queued notice.
+      const retryStatus=()=>{this.wakeStatusFollowup=false;return readStatus(false);};
       const observation=this.acceptedNativeStates;
       const mayRetry=()=>retry&&this.readAbort===read&&this.active&&!this.suspended&&
         this.port.ready()&&this.port.workAllowed()&&observation===this.acceptedNativeStates;
@@ -145,7 +159,7 @@ export class MediaDownloads {
       catch{
         // The admitted boundary can replace one lost status read, using the
         // same cancellation scope. Never replay a queued download command.
-        if(mayRetry())await readStatus(false);
+        if(mayRetry())await retryStatus();
         return;
       }
       if(this.readAbort!==read)return;
@@ -155,7 +169,7 @@ export class MediaDownloads {
       this.accept(state,observation,true);
       // Native can report a transient checkpoint failure in a successful IPC response.
       if(state.phase==='deferred'&&state.reason==='queue-unreadable'&&mayRetry()){
-        await readStatus(false);
+        await retryStatus();
         return;
       }
       // A sequence-only notice invalidates command replies, but this read
@@ -266,8 +280,20 @@ export class MediaDownloads {
   }
   private async manualCommand(args:{manual?:boolean;cancelManual?:boolean;expectedManualRequestId?:string}){
     if(!this.port.workAllowed()&&!args.cancelManual)throw Error(wallpaperPowerReason()||'wallpaper-power-paused');
+    // The public cache can revoke admission before this owner's callback runs.
+    const power=args.manual?getSharedPowerLifecycle():null;
+    const powerScope=sharedPowerWriteScope(power),powerKey=sharedPowerOperationKey(power),revision=power?.publicationRevision;
+    if(args.manual&&(!this.active||this.suspended||!powerScope||!powerKey||power?.scopeReadbackPending||
+        typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<0))
+      throw Error('media-power-transition');
     const epoch=this.epoch,generation=this.commandGeneration,observation=this.acceptedNativeStates;
-    const value=await this.port.invoke<ManualDownloadReply>('gameMedia.background',args,{timeoutMs:8000});
+    const value=await this.port.invoke<ManualDownloadReply>('gameMedia.background',args.manual?
+      {...args,powerScope,powerPublicationRevision:revision}:args,{timeoutMs:8000});
+    if(args.manual){
+      const live=getSharedPowerLifecycle();
+      if(!this.active||this.suspended||epoch!==this.epoch||generation!==this.commandGeneration||live?.scopeReadbackPending||
+          sharedPowerOperationKey(live)!==powerKey||live?.publicationRevision!==revision)return value;
+    }
     if(this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration){
       if(value?.manualReceipt!==undefined){
         const {manualReceipt:_,...status}=value;
@@ -283,22 +309,30 @@ export class MediaDownloads {
     this.active=true;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
     const off=this.port.listen(state=>{if(this.active&&epoch===this.epoch)this.accept(state);});
     const power=subscribeWallpaperPowerChanged(blocked=>{
+      const deferredWakeRead=this.wakeReadDeferred??(this.wakeStatusPending?this.readAbort!==null&&this.wakeReadCanRetry:null);
+      const wakeStatusFollowup=this.wakeStatusFollowup;
       const old=this.detachReadScope();
+      // Power source can interrupt a wake read without changing the sleep scope.
+      this.wakeReadDeferred=deferredWakeRead;
+      if(deferredWakeRead!==null){
+        this.wakeStatusFollowup=wakeStatusFollowup;
+      }
       try{
         this.retireCommandScope();
         if(blocked){this.cancelRetry();this.policy(wallpaperPowerReason());}
         else {this.policy('capacity-unavailable');void this.refresh();}
       }finally{old?.abort();}
     });
-    const settings=()=>{this.sync();this.armStartupCheck();};
+    const settings=()=>{this.sync();if(this.wakeReadDeferred!==null)void this.refresh();this.armStartupCheck();};
     const visible=()=>{if(typeof document==='undefined'||document.visibilityState!=='hidden')void this.refresh();};
     let powerPhase='',powerGeneration=0,powerKnown:boolean|undefined,powerAdmitted:boolean|undefined,powerNotificationSequence:number|undefined,powerSuspendSerial:number|undefined;
-    let powerAdmissionRevision=0;
-    const lifecycle=onSharedPowerLifecycle(state=>{
+    let powerAdmissionRevision=0, wakeReadyRecheckUsed=false;
+    const lifecycle=this.port.subscribePower(state=>{
       const admitted=isSharedPowerLifecycleAdmitted(state);
       const admissionRevision=state.admissionRevision??0,admissionChanged=admissionRevision!==powerAdmissionRevision;
       if(!this.active||epoch!==this.epoch||!admissionChanged&&powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&powerNotificationSequence===state.observedNotificationSequence&&powerSuspendSerial===state.suspendSerial)return;
       const readScopeChanged=admissionChanged||powerGeneration!==state.generation||powerAdmitted!==admitted||powerSuspendSerial!==state.suspendSerial;
+      if(readScopeChanged)wakeReadyRecheckUsed=false;
       const notificationAdvanced=powerNotificationSequence!==undefined&&state.observedNotificationSequence!==undefined&&state.observedNotificationSequence>powerNotificationSequence;
       powerAdmissionRevision=admissionRevision;
       powerPhase=state.phase;powerGeneration=state.generation;powerKnown=state.known;powerAdmitted=admitted;powerNotificationSequence=state.observedNotificationSequence;powerSuspendSerial=state.suspendSerial;
@@ -317,7 +351,16 @@ export class MediaDownloads {
         // Abort listeners can synchronously deliver newer power facts.
         old?.abort();
       }
-    },{observeNotificationSequence:true,observeSuspendSerial:true});
+    },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:state=>{
+      if(!this.active||epoch!==this.epoch||this.suspended||!this.wakeStatusPending||wakeReadyRecheckUsed||
+        !this.port.ready()||!this.port.workAllowed()||!isSharedPowerLifecycleAdmitted(state)||
+        state.generation!==powerGeneration||state.suspendSerial!==powerSuspendSerial||
+        state.observedNotificationSequence!==powerNotificationSequence||(state.admissionRevision??0)!==powerAdmissionRevision)return;
+      // Repeated confirmations of the same scope do not replenish this attempt.
+      wakeReadyRecheckUsed=true;
+      if(this.reading)this.wakeStatusFollowup=true;
+      else void this.refresh();
+    }});
     window.addEventListener('pageshow',visible);window.addEventListener('focus',visible);
     if(typeof document!=='undefined')document.addEventListener('visibilitychange',visible);
     window.addEventListener('ui-settings:changed',settings);window.addEventListener('ui-settings:loaded',settings);settings();

@@ -19,6 +19,13 @@ const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).d
 const pin = file => ({ path: file, sha256: hash(file) });
 const codes = value => value.reasons.map(reason => reason.code);
 
+test('explicit cache opt-out overrides a complete source and tool closure', () => {
+  const f = fixture();
+  const identity = f.fingerprint({adapter: {...f.adapter, cacheAcceptance: false}});
+  assert.equal(identity.cacheable, false);
+  assert.deepEqual(codes(identity), ['CACHE_ACCEPTANCE_DISABLED']);
+});
+
 function fixture({ noCandidates = false } = {}) {
   const root = fs.mkdtempSync(path.join(EVIDENCE, 'synthetic-'));
   const repoRoot = path.join(root, 'repo');
@@ -383,7 +390,9 @@ test('fingerprint rechecks metadata before sharing a repeated role read', t => {
   });
   const value = f.fingerprint();
   assert(changed);
-  assert.equal(value.cacheable, true);
+  assert.equal(value.cacheable, false);
+  assert.equal(value.identity, null);
+  assert(codes(value).includes('INPUT_CHANGED_BETWEEN_ROLES'));
   assert.equal(value.manifest.inputs.find(row => row.role === 'dependency-input').sha256, originalHash);
   assert.equal(value.manifest.inputs.find(row => row.role === 'resolved-input').sha256, hash(file));
   assert.notEqual(value.manifest.inputs.find(row => row.role === 'resolved-input').sha256, originalHash);
@@ -692,4 +701,47 @@ test('wire fixed cache nested original output pins cannot be omitted changed or 
  fs.writeFileSync(f.details,JSON.stringify({sourceHashes:[{path:path.join(f.external,'unreviewed.json'),sha256:'a'.repeat(64)}]}));
  f.raw.structuredEvidence=[{...pin(f.details),failed:false}];f.save();
  assert.equal(inspectCachedResult({identity,cacheEntry:f.entry}).reusable,false,'external graph input must be declared');
+});
+
+test('cache rejects valid output graph bytes changed between pinning and parsing', t => {
+ const f=fixture();
+ const graph={sourceHashes:[{path:'source.ts',sha256:hash(path.join(f.repoRoot,'source.ts'))}]};
+ fs.writeFileSync(f.details,JSON.stringify(graph));
+ f.raw.structuredEvidence=[{...pin(f.details),failed:false}];f.save();
+ const identity=f.fingerprint({adapter:{...f.adapter,cacheOutputManifest:'details.json'}});
+ f.entry.identity=identity.identity;
+ assert.equal(inspectCachedResult({identity,cacheEntry:f.entry}).status,'CACHED_REFERENCE');
+ const read=fs.readFileSync,graphPath=fs.realpathSync(f.details);
+ let intercepted=0;
+ t.mock.method(fs,'readFileSync',(file,...args)=>{
+  if(file!==graphPath)return read(file,...args);
+  intercepted++;
+  const changed=JSON.stringify({...graph,changedAfterPin:true});
+  return args[0]==='utf8'?changed:Buffer.from(changed);
+ });
+ const outcome=inspectCachedResult({identity,cacheEntry:f.entry});
+ assert.equal(intercepted,1);
+ assert.equal(outcome.reusable,false);
+ assert.match(JSON.stringify(outcome.reasons),/CACHE_OUTPUT_GRAPH_CHANGED_DURING_READ/);
+});
+
+test('an input changed during its first byte read cannot mint a reusable fingerprint', t => {
+ const f=fixture(), file=path.join(f.repoRoot,'source.ts');
+ const open=fs.openSync,read=fs.readSync,close=fs.closeSync;
+ let activeFd,mutated=false;
+ t.mock.method(fs,'openSync',(name,...rest)=>{
+   const fd=open(name,...rest);
+   if(typeof name==='string'&&path.resolve(name)===file&&rest[0]==='r')activeFd=fd;
+   return fd;
+ });
+ t.mock.method(fs,'closeSync',fd=>{if(fd===activeFd)activeFd=undefined;return close(fd);});
+ t.mock.method(fs,'readSync',(fd,...rest)=>{
+   const n=read(fd,...rest);
+   if(fd===activeFd&&n>0&&!mutated){mutated=true;fs.appendFileSync(file,'\n// concurrent source write');}
+   return n;
+ });
+ const observed=f.fingerprint();
+ assert.equal(mutated,true);
+ assert.equal(observed.cacheable,false);
+ assert.match(JSON.stringify(observed.reasons),/INPUT_CHANGED_DURING_HASH/);
 });

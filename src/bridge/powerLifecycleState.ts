@@ -88,11 +88,13 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   const suspendListeners=new Set<Listener>();
   const readyRecheckListeners=new Map<Listener,Listener>();
   const lastPublicationDelivery=new WeakMap<Listener,number>();
+  let fanRepublishDispatch=0;
+  let fanRepublishInFlight:{value:SharedPowerLifecycleSnapshot;owner:number;delivery:number;evidence:number}|null=null;
   const confirmations=new Map<Listener,number>();
   const retryDelays=[1000,2000,5000,15000,30000];
   const hints=new Set<string>();
   let snapshot:SharedPowerLifecycleSnapshot|null=null;
-  let readbackFloor:{generation:number;suspendSerial:number;notificationSequence:number}|null=null;
+  let readbackFloor:{generation:number;suspendSerial:number;notificationSequence:number;fencedReady:boolean;legacyReady?:true;legacyPending?:true}|null=null;
   let directDenial:DirectDenial|null=null;
   let stops:Array<()=>void>=[],epoch=0,observation=0,committedGeneration=0;
   let readyObservation=0;
@@ -101,16 +103,20 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     if(!fanOnly)++readyObservation;
   }
   let webViewRecoveryGeneration=0;
-  let publicationRevision=-1,authoritySeen=false,requestVersion=0;
+  let publicationRevision=-1,authoritySeen=false,orderedAuthoritySeen=false,requestVersion=0;
   let notificationSequence=-1,deliverySerial=0,publicationDispatch=0,fanEvidenceSerial=0;
   let latestFanOnlyWake:FanOnlyWakeScope|null=null,dispatchingFanOnlyWake:FanOnlyWakeScope|null=null;
   let fanSuspendProof:{wake:FanOnlyWakeScope;delivery:number;evidence:number}|null=null;
   let fanCloseGeneration=0,fanCloseKinds=0;
   let inFlight:AbortController|null=null;
+  let settledRead:AbortController|null=null;
   let started=false,queued=false,followup=false,reconcileDemand=false,reconcileVersion=0;
+  let revisionRetry:{scope:SharedPowerWriteScope;revision:number;version:number}|null=null;
   let renewalReadVersion=0;
+  let expeditedRenewal:DirectDenial|null=null;
   const needsRead=()=>reconcileDemand||renewalReadVersion!==0||confirmations.size>0;
   let retryTimer:unknown=null,retryStep=0,retrySerial=0;
+  let retryReadScope:SharedPowerWriteScope|null=null;
   const counters={readStarted:0,readKnown:0,readUnknown:0,readStale:0,readFailed:0,authorityEvents:0,published:0,confirmationDelivered:0};
   const count=(key:keyof typeof counters)=>{counters[key]=Math.min(1000000000,counters[key]+1);};
   const metric=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:null;
@@ -123,16 +129,27 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   }
   const active=()=>started&&listeners.size>0;
   const copy=()=>snapshot?{...scopedPowerView(snapshot)}:null;
-  function scopedFanProofMatches(state:SharedPowerLifecycleSnapshot|null):boolean {
+  function scopedFanProofMatches(state:SharedPowerLifecycleSnapshot|null,revisionOrder:'same'|'same-or-newer'|'same-or-older'='same'):boolean {
     const proof=fanSuspendProof;
     return !!state&&!!proof&&proof.delivery===deliverySerial&&proof.evidence===fanEvidenceSerial&&
       proof.wake.generation===state.generation&&proof.wake.suspendSerial===state.suspendSerial&&
-      proof.wake.sequence===state.observedNotificationSequence&&proof.wake.revision===state.publicationRevision;
+      proof.wake.sequence===state.observedNotificationSequence&&
+      (proof.wake.revision===state.publicationRevision||
+        (state.publicationRevision!==undefined&&(
+          revisionOrder==='same-or-newer'&&proof.wake.revision<state.publicationRevision||
+          revisionOrder==='same-or-older'&&proof.wake.revision>state.publicationRevision)));
   }
   function revokeScopedFanProof() {
     if(!fanSuspendProof)return;
     fanSuspendProof=null;
     ++fanEvidenceSerial;
+  }
+  function forgetOlderFanEvidence(state:SharedPowerLifecycleSnapshot,generation:number):boolean {
+    const oldWake=state.fanWakeGeneration!==undefined&&state.fanWakeGeneration<generation;
+    const oldOffer=state.fanStartupWakeGeneration!==undefined&&state.fanStartupWakeGeneration<generation;
+    if(oldWake)delete state.fanWakeGeneration;
+    if(oldOffer){delete state.fanStartupWakeGeneration;delete state.fanStartupWakeBoundary;}
+    return oldWake||oldOffer;
   }
   function isSharedFanSuspendSuperseded(generation:number):boolean {
     const current=snapshot&&scopedPowerView(snapshot);
@@ -207,7 +224,15 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const fanWakeChanged=!sameFanEvidence(previous,value);
     if(fanWakeChanged)++fanEvidenceSerial;
     const suspendChanged=snapshot?.suspendSerial!==value.suspendSerial;
-    const fanWakeRepublished=fanWakeRepublishListeners.size>0&&!changed&&!scopeChanged&&!fanWakeChanged&&!suspendChanged&&!gameWakeChanged&&
+    const priorRepublish=fanRepublishInFlight;
+    const sameRepublishScope=(a:SharedPowerLifecycleSnapshot,b:SharedPowerLifecycleSnapshot)=>
+      a.generation===b.generation&&a.suspendSerial===b.suspendSerial&&
+      a.observedNotificationSequence===b.observedNotificationSequence&&a.fanWakeGeneration===b.fanWakeGeneration;
+    // Reentrant game progress can update the snapshot without duplicating an
+    // active Fan delivery. A standalone coalesced publication owes both notices.
+    const coveredByFanDelivery=gameWakeChanged&&priorRepublish?.owner===epoch&&
+      priorRepublish.delivery===deliverySerial&&priorRepublish.evidence===fanEvidenceSerial&&sameRepublishScope(priorRepublish.value,value);
+    const fanWakeRepublished=fanWakeRepublishListeners.size>0&&!changed&&!scopeChanged&&!fanWakeChanged&&!suspendChanged&&!coveredByFanDelivery&&
       value.known===true&&value.notificationPending===false&&value.fanWakeGeneration!==undefined&&
       ordinal(value.publicationRevision)&&value.publicationRevision>(snapshot?.publicationRevision??-1);
     // Always retain ordering metadata for the getter/replay, without turning
@@ -223,30 +248,36 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     // subscription lifetime. Never finish an older Ready fanout afterward.
     // Metadata-only observations do not retire delivery to the other clients.
     const delivery=changed?++deliverySerial:deliverySerial,owner=epoch,dispatch=++publicationDispatch;
-    for(const listener of [...listeners]){
-      if(owner!==epoch||delivery!==deliverySerial||!active())break;
-      const scopeListener=notificationListeners.has(listener),fanWakeListener=fanWakeListeners.has(listener);
-      const suspendListener=suspendListeners.has(listener);
-      if(!listeners.has(listener))continue;
-      if(fanWakeRepublished){
-        // Ingress and merged suspend can advance without a new publication revision.
+    const republish=fanWakeRepublished?++fanRepublishDispatch:0,fanEvidence=fanEvidenceSerial;
+    const recipients=[...listeners];
+    if(fanWakeRepublished)fanRepublishInFlight={value,owner,delivery,evidence:fanEvidence};
+    try{
+      if(changed||scopeChanged||fanWakeChanged||suspendChanged||gameWakeChanged){
+        for(const listener of recipients){
+          if(owner!==epoch||delivery!==deliverySerial||!active())break;
+          const scopeListener=notificationListeners.has(listener),fanWakeListener=fanWakeListeners.has(listener);
+          const suspendListener=suspendListeners.has(listener);
+          if(!listeners.has(listener))continue;
+          if(!changed&&!(scopeChanged&&scopeListener)&&!(fanWakeChanged&&fanWakeListener)&&!(suspendChanged&&suspendListener)&&
+            !(gameWakeChanged&&gameWakeRecoveryListeners.has(listener)))continue;
+          // Reentrant delivery may already have notified this observer.
+          if(suspendListener&&value.suspendSerial!==snapshot?.suspendSerial)continue;
+          if((lastPublicationDelivery.get(listener)??0)>dispatch)continue;
+          lastPublicationDelivery.set(listener,dispatch);
+          // Options determine which changes trigger delivery, not which snapshot a listener receives.
+          notify(listener,snapshot!);
+        }
+      }
+      if(fanWakeRepublished)for(const listener of recipients){
+        // A newer scope or replacement Fan delivery can arrive from either callback.
         const current=snapshot;
-        if(!current||!coversReadbackFloor(current)||current.publicationRevision!==value.publicationRevision||
-          current.fanWakeGeneration!==value.fanWakeGeneration||
-          current.observedNotificationSequence!==value.observedNotificationSequence||current.suspendSerial!==value.suspendSerial)break;
+        if(owner!==epoch||delivery!==deliverySerial||!active()||!current||republish!==fanRepublishDispatch||
+           fanEvidence!==fanEvidenceSerial||!coversReadbackFloor(current)||!sameRepublishScope(current,value))break;
         const recheck=fanWakeRepublishListeners.get(listener);
         if(recheck)notify(recheck,current);
-        continue;
       }
-      if(!changed&&!(scopeChanged&&scopeListener)&&!(fanWakeChanged&&fanWakeListener)&&!(suspendChanged&&suspendListener)&&
-        !(gameWakeChanged&&gameWakeRecoveryListeners.has(listener)))continue;
-      // Reentrant delivery already notified these observers of the newer suspend scope.
-      if(suspendListener&&value.suspendSerial!==snapshot?.suspendSerial)continue;
-      // A nested metadata publication may have reached only some of this fanout.
-      if((lastPublicationDelivery.get(listener)??0)>dispatch)continue;
-      lastPublicationDelivery.set(listener,dispatch);
-      // Options determine which changes trigger delivery, not which snapshot a listener receives.
-      notify(listener,snapshot!);
+    }finally{
+      if(fanWakeRepublished)fanRepublishInFlight=priorRepublish;
     }
   }
   function validAuthorityFields(state:Partial<SharedPowerLifecycleSnapshot>):boolean {
@@ -286,7 +317,9 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   // corrections. Terminal-generation protection applies only to legacy hints.
   function acceptAuthority(value:unknown,origin:'event'|'shared-read'|'direct-readback',readVersion=requestVersion):'known'|'unknown'|'stale' {
     const event=origin==='event',directRead=origin==='direct-readback';
-    const raw=value&&typeof value==='object'?value as Partial<SharedPowerLifecycleSnapshot>:null;
+    // An absent reply is a transport failure, not an explicit Native denial.
+    if(!value||typeof value!=='object'||Array.isArray(value))return 'stale';
+    const raw=value as Partial<SharedPowerLifecycleSnapshot>;
     const revision=ordinal(raw?.publicationRevision)?raw.publicationRevision:-1;
     const sequence=ordinal(raw?.observedNotificationSequence)?raw.observedNotificationSequence:-1;
     if(revision>=0&&revision<publicationRevision)return 'stale';
@@ -295,10 +328,20 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     // confirm recovery. Reject before changing either ordering watermark.
     if(sequence>=0&&sequence<notificationSequence)return 'stale';
     const decoded=decode(value);
+    const serial=raw?.suspendSerial;
+    const completeStamp=revision>=0&&sequence>=0&&ordinal(serial);
+    const requiresStamp=orderedAuthoritySeen||readbackFloor!==null;
+    // The pending scope already denies recovery. A partial phase receipt
+    // cannot advance ordering while we wait for its complete Native receipt.
+    if(readbackFloor&&decoded?.known!==false&&decoded&&!completeStamp)return 'stale';
+    // An ordered Ready must prove its own scope rather than inherit it from cache.
+    if(requiresStamp&&isSharedPowerLifecycleAdmitted(decoded)&&!completeStamp)return 'stale';
     // Once native ingress ordering is established, a delayed legacy envelope
     // cannot remove its fence. Invalid envelopes cannot advance either watermark.
     const ordered=notificationSequence<0||sequence>=0;
     let current=ordered?decoded:null;
+    // A partial envelope may still close admission, but cannot grant scoped recovery.
+    if(current&&requiresStamp&&!completeStamp)clearRecoveryAdmission(current);
     // Native may explicitly deny with metadata alone. This valid UNKNOWN still
     // fences older receipts, without granting or inventing a phase/generation.
     const metadataUnknown=ordered&&raw?.known===false&&!('generation' in raw)&&!('phase' in raw)&&validAuthorityFields(raw);
@@ -317,18 +360,30 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const suspendChanged=!!current&&snapshot?.suspendSerial!==current.suspendSerial;
     const sequenceChanged=envelopeAccepted&&sequence>=0&&sequence!==notificationSequence;
     const unknown=!current||current.known===false||((event||authoritySeen||revision>=0)&&current.known!==true);
-    const serial=raw?.suspendSerial;
-    const stamped=!!current&&revision>=0&&sequence>=0&&ordinal(serial);
+    const stamped=!!current&&completeStamp;
+    // Keep the public fact, but not Fan evidence superseded by a same-scope hint.
+    const scopedWake=fanSuspendProof?.wake.fanGeneration??0;
+    if(stamped&&!unknown&&current&&scopedFanProofMatches(current,'same-or-older'))forgetOlderFanEvidence(current,scopedWake);
+    if(current)forgetOlderFanEvidence(current,fanCloseGeneration);
     const previous=snapshot&&scopedPowerView(snapshot);
     const sameAuthorityStamp=origin!=='direct-readback'&&stamped&&!unknown&&(!readbackFloor||coversReadback)&&
       current!.generation===previous?.generation&&serial===previous?.suspendSerial&&
       sequence===notificationSequence&&revision===publicationRevision;
-    const withdrawsWrites=sameAuthorityStamp&&isSharedPowerLifecycleAdmitted(previous)&&
-      (current!.hardwareWritesAllowed===false||current!.notificationPending===true);
-    const withdrawsF5=sameAuthorityStamp&&current!.resumeReady===false&&hasF5(previous);
-    const withdrawsFanWake=origin!=='direct-readback'&&stamped&&!unknown&&raw?.fanWakeGeneration===0&&
-      (sameAuthorityStamp&&previous?.fanWakeGeneration!==undefined||scopedFanProofMatches(current));
-    const withdrawsFanStartup=sameAuthorityStamp&&raw?.fanStartupWakeGeneration===0&&previous?.fanStartupWakeGeneration!==undefined;
+    // A partial denial can retire the cached grant, but cannot establish a scope.
+    const matchesCachedDenial=origin!=='direct-readback'&&!stamped&&!unknown&&!readbackFloor&&
+      serial===undefined&&ordinal(previous?.suspendSerial)&&revision>=0&&sequence>=0&&
+      current!.generation===previous?.generation&&sequence===notificationSequence&&revision===publicationRevision;
+    const canWithdrawCachedGrant=sameAuthorityStamp||matchesCachedDenial;
+    const withdrawsWrites=canWithdrawCachedGrant&&isSharedPowerLifecycleAdmitted(previous)&&
+      !isSharedPowerLifecycleAdmitted(current);
+    const withdrawsF5=canWithdrawCachedGrant&&raw.resumeReady===false&&hasF5(previous);
+    // Native's explicit zero can withdraw an uncached Fan-only fact in a newer
+    // publication of the same scope. A metadata update alone cannot do so.
+    const withdrawsFanWake=origin!=='direct-readback'&&(stamped||matchesCachedDenial)&&!unknown&&raw.fanWakeGeneration===0&&
+      (canWithdrawCachedGrant&&previous?.fanWakeGeneration!==undefined||
+        scopedFanProofMatches(current,event?'same-or-newer':'same'));
+    const withdrawsFanStartup=canWithdrawCachedGrant&&raw.fanStartupWakeGeneration===0&&
+      previous?.fanStartupWakeGeneration!==undefined;
     const withdrawsEvidence=withdrawsWrites||withdrawsF5||withdrawsFanWake||withdrawsFanStartup;
     const withdrawsPublishedEvidence=event&&withdrawsEvidence;
     if(withdrawsPublishedEvidence){
@@ -340,9 +395,9 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       if(directDenial?.fanStartup){delete current!.fanStartupWakeGeneration;delete current!.fanStartupWakeBoundary;}
     }
     const admitted=!unknown&&isSharedPowerLifecycleAdmitted(current);
-    // A compatibility snapshot can retain the visible serial, but its recovery
-    // marker must carry its own scope, including any outstanding readback floor.
-    if(current&&(!stamped||(readbackFloor&&!coversReadback)))delete current.gameWakeRecoveryRevision;
+    // A denial may carry Native's current counter but must not consume the
+    // completion edge before consumers are allowed to resume in this scope.
+    if(current&&(!admitted||!stamped||(readbackFloor&&!coversReadback)))delete current.gameWakeRecoveryRevision;
     const advancesDenial=!!directDenial&&stamped&&(revision>directDenial.revision||sequence>directDenial.sequence||
       current!.generation>directDenial.generation||(serial??-1)>directDenial.suspendSerial);
     const restoresWrites=!!directDenial?.writes&&admitted;
@@ -375,7 +430,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     if(withdrawsEvidence){
       // Two projections can share a stamp across a withdrawal. A queued
       // copy of the old grant cannot distinguish itself from a renewed grant.
-      directDenial={generation:current!.generation,suspendSerial:serial!,sequence,revision,
+      directDenial={generation:current!.generation,suspendSerial:serial??previous!.suspendSerial!,sequence,revision,
         writes:withdrawsWrites||directDenial?.writes===true,
         f5:withdrawsF5||directDenial?.f5===true,fanWake:withdrawsFanWake||directDenial?.fanWake===true,
         fanStartup:withdrawsFanStartup||directDenial?.fanStartup===true};
@@ -384,9 +439,11 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const settlesScopedRead=admitted&&coversReadback;
     if(settlesScopedRead)readbackFloor=null;
     authoritySeen ||= event||raw?.known!==undefined||revision>=0;
+    orderedAuthoritySeen ||= stamped&&current?.known===true;
     if(envelopeAccepted&&revision>=0)publicationRevision=revision;
     if(envelopeAccepted&&sequence>=0)notificationSequence=sequence;
     if(unknown){
+      revisionRetry=null;
       const pendingScope=readbackFloor??previous;
       const advancesUnknownScope=stamped&&pendingScope&&(!readbackFloor||coversReadback)&&
         (current!.generation>pendingScope.generation||serial!>(pendingScope.suspendSerial??-1));
@@ -442,22 +499,33 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const affectsReadyObservation=changed||suspendChanged||sequenceChanged;
     const affectsObservation=affectsReadyObservation||withdrawsFanWake||!sameFanEvidence(snapshot,current!);
     const metadataOnlyDirectReady=directRead&&stamped&&admitted&&!affectsObservation&&!settlesScopedRead&&!advancesDenial;
-    if((event&&affectsObservation)||(directRead&&!metadataOnlyDirectReady))
+    // Preserve denial details, but a stamped denial below the active floor
+    // cannot invalidate a read that covers that floor.
+    const fencedOldDenial=stamped&&readbackFloor!==null&&!coversReadback&&!admitted;
+    if((event&&affectsObservation&&!fencedOldDenial)||(directRead&&!metadataOnlyDirectReady))
       advanceObservation(event&&!affectsReadyObservation);
     // A same-scope metadata update cannot refund a failed-read backoff or
     // settle the shared confirmation. Keep the ordering metadata itself.
     if(admitted&&!metadataOnlyDirectReady&&(!event||freshFact||settlesScopedRead)){
       // A later one-shot confirmation does not move the ordinary read boundary.
-      if(event||readVersion>=reconcileVersion)reconcileDemand=false;
+      if(event||readVersion>=reconcileVersion){
+        const retry=revisionRetry;
+        revisionRetry=null;
+        // An accepted older reply may race the publication. Retain one
+        // read through the ordinary retry clock without fencing this Ready.
+        reconcileDemand=origin==='shared-read'&&retry!==null&&readVersion>=retry.version&&
+          completeStamp&&current!.generation===retry.scope[0]&&serial===retry.scope[1]&&
+          sequence===retry.scope[2]&&revision<retry.revision;
+      }
       if(event)followup=false;
       retryStep=0;cancelRetry();
-    }else if(!admitted)reconcileDemand=true;
+    }else if(!admitted){revisionRetry=null;reconcileDemand=true;}
     if(withdrawsPublishedEvidence)reconcileDemand=true;
     let retired:AbortController|null=null;
     if(replacesPendingSuspend||replacesPendingIngress||replacesPendingReady||replacesRevokedReadyRead||withdrawsPublishedEvidence){
       // A new external boundary retires the old IPC wait before fanout. Ready
       // confirmations still need a shared read started for the current scope.
-      retired=inFlight;inFlight=null;followup=false;
+      retired=detachRead();
       retryStep=0;cancelRetry();
       queueRead(); // The microtask reads the latest scope after synchronous fanout.
     }
@@ -474,26 +542,35 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     ++retrySerial;
     if(retryTimer!==null)clock.clearTimeout(retryTimer);
     retryTimer=null;
+    retryReadScope=null;
   }
-  function armRetry() {
-    if(!active()||!needsRead()||retryTimer!==null)return;
+  function armRetry(readScope:SharedPowerWriteScope|null=null) {
+    if(!active()||!needsRead()||inFlight!==null||retryTimer!==null)return;
     const owner=epoch,serial=++retrySerial,delay=retryDelays[Math.min(retryStep++,retryDelays.length-1)];
+    retryReadScope=readScope;
     retryTimer=clock.setTimeout(()=>{
       if(owner!==epoch||serial!==retrySerial||!active())return;
-      retryTimer=null;queueRead();
+      retryTimer=null;retryReadScope=null;queueRead();
     },delay);
   }
   function detachRead() {
     const old=inFlight;
-    inFlight=null;followup=false;
+    inFlight=settledRead=null;followup=false;
     return old;
   }
   function retireRead() {
     detachRead()?.abort();
   }
   function requestRenewalRead() {
-    if(renewalReadVersion)return;
-    renewalReadVersion=++requestVersion;
+    // A transport failure retains renewal demand, but must not consume the
+    // one expedited read allowed for this denial.
+    const expedite=directDenial&&directDenial!==expeditedRenewal&&retryTimer!==null&&retryStep>=retryDelays.length;
+    if(renewalReadVersion&&!expedite)return;
+    if(!renewalReadVersion)renewalReadVersion=++requestVersion;
+    if(expedite){
+      expeditedRenewal=directDenial;
+      retryStep=0;cancelRetry();
+    }
     // A read started before this hint cannot confirm the renewal.
     const retired=detachRead();
     queueRead();
@@ -507,6 +584,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       if(owner!==epoch||!active())return;
       queued=false;if(!needsRead())return;
       const attempt=new AbortController(),version=observation,readyVersion=readyObservation,requested=requestVersion;
+      const readScope=sharedPowerWriteScope(snapshot&&scopedPowerView(snapshot));
       inFlight=attempt;
       const ownsRead=()=>owner===epoch&&active()&&inFlight===attempt;
       count('readStarted');record('read','started',snapshot,requested);
@@ -516,6 +594,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       try{read=Promise.resolve(deps.read(attempt.signal));}catch(error){read=Promise.reject(error);}
       void read.then(value=>{
         if(!ownsRead())return;
+        settledRead=attempt;
         if(version!==observation){record('read','superseded',value,requested);if(needsRead())followup=true;return;}
         const prior=snapshot;
         const outcome=acceptAuthority(value,'shared-read',requested);
@@ -523,9 +602,10 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         count(outcome==='known'?'readKnown':outcome==='unknown'?'readUnknown':'readStale');record('read',outcome,value,requested);
         readAccepted=outcome==='known';
         if(readAccepted&&(!directDenial||requested>=renewalReadVersion))renewalReadVersion=0;
-        if(readAccepted&&version===observation&&isSharedPowerLifecycleAdmitted(snapshot)){
+        // Fan-only updates do not invalidate a read's public Ready authority.
+        if(readAccepted&&readyVersion===readyObservation&&isSharedPowerLifecycleAdmitted(snapshot)){
           for(const [listener,minimum] of [...confirmations]){
-            if(!ownsRead()||version!==observation)break;
+            if(!ownsRead()||readyVersion!==readyObservation||!isSharedPowerLifecycleAdmitted(snapshot))break;
             if(minimum>requested||!confirmations.delete(listener))continue;
             count('confirmationDelivered');record('confirmation','confirmed',snapshot,requested);
             notify(listener,snapshot!);
@@ -548,11 +628,11 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       }).catch(()=>{if(ownsRead()){count('readFailed');record('read','failed',snapshot,requested);}
         /* Retain known facts; retry only this outstanding read demand. */}).finally(()=>{
         if(!ownsRead())return;
-        inFlight=null;
+        inFlight=settledRead=null;
         const again=followup;followup=false;
         if(!needsRead())return;
         if(again&&readAccepted&&isSharedPowerLifecycleAdmitted(snapshot))queueRead();
-        else armRetry();
+        else armRetry(readScope);
       });
     });
   }
@@ -604,8 +684,24 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         const fence=advanceReadbackFloor(current.generation,current.suspendSerial,current.observedNotificationSequence);
         if(fence){
           try{
-            if(publishScopedFence(fence.before))hintOnce('direct-ready:scope:'+current.generation+':'+current.suspendSerial+':'+current.observedNotificationSequence);
+            if(publishScopedFence(fence.before)){
+              const blockedRecovery=fence.before&&!isSharedPowerLifecycleAdmitted(fence.before);
+              hintOnce(`direct-ready:scope:${current.generation}:${current.suspendSerial}:${current.observedNotificationSequence}`,
+                blockedRecovery?'replace-saturated':'observe');
+            }
           }finally{fence.retired?.abort();}
+        }else if(current.generation===snapshot.generation&&current.suspendSerial===snapshot.suspendSerial&&
+          current.observedNotificationSequence===notificationSequence&&current.publicationRevision>publicationRevision){
+          // Recover a missed publication without retiring a read of this scope.
+          const key=`direct-ready:revision:${current.generation}:${current.suspendSerial}:${notificationSequence}:${current.publicationRevision}`;
+          // A completed read may still have returned the older revision.
+          if(!reconcileDemand)hints.delete(key);
+          if(!hints.has(key)){
+            if(!revisionRetry||current.publicationRevision>=revisionRetry.revision)
+              revisionRetry={scope:[current.generation,current.suspendSerial,notificationSequence],
+                revision:current.publicationRevision,version:requestVersion+1};
+            hintOnce(key,'passive');
+          }
         }
         return;
       }
@@ -634,7 +730,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
           ...(newDenial.fanWake?{fanWakeGeneration:0}:{}),
           ...(newDenial.fanStartup?{fanStartupWakeGeneration:0,fanStartupWakeBoundary:''}:{})};
         if(closesFanWake)revokeScopedFanProof();
-        retired=inFlight;inFlight=null;followup=false;
+        retired=detachRead();
         retryStep=0;cancelRetry();
       }
       const outcome=acceptAuthority(receipt,'direct-readback',requested);
@@ -651,27 +747,44 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     if(!active())return()=>{};
     const subscription:Listener=state=>listener(state);
     confirmations.set(subscription,++requestVersion);
+    const current=retryReadScope&&sharedPowerWriteScope(snapshot&&scopedPowerView(snapshot));
+    // A new demand can leave an older Ready receipt's backoff once. Events
+    // alone and confirmations for the same receipt retain the shared delay.
+    if(current&&retryReadScope&&current[0]===retryReadScope[0]&&current[1]===retryReadScope[1]&&current[2]>retryReadScope[2]){
+      retryStep=0;cancelRetry();
+    }
     if(retryTimer===null)queueRead();
     return()=>{
       if(!confirmations.delete(subscription)||needsRead())return;
-      retryStep=0;cancelRetry();retireRead();
+      retryStep=0;cancelRetry();
+      // No pending demand owns the transport, but its returned fact may
+      // still be reaching other subscribers through synchronous fanout.
+      if(!settledRead||inFlight!==settledRead)retireRead();
     };
   }
-  function hintOnce(key:string,mode:'observe'|'replace'|'passive'='observe') {
+  function hintOnce(key:string,mode:'observe'|'replace'|'passive'|'replace-saturated'='observe') {
     if(hints.has(key))return;
     if(hints.size>=32)hints.delete(hints.values().next().value!);
     hints.add(key);
     if(mode!=='passive')advanceObservation();
-    const retired=mode==='replace'?detachRead():null;
+    const retired=mode==='replace'||mode==='replace-saturated'?detachRead():null;
+    if(mode==='replace-saturated'&&retryTimer!==null&&retryStep>=retryDelays.length){
+      retryStep=0;cancelRetry();
+    }
     requestSharedPowerLifecycleReconcile(key);
     retired?.abort();
   }
+  const scopedF5HintKey=(generation:number,suspendSerial:number,sequence:number)=>
+    `power.resume-ready:scope:${generation}:${suspendSerial}:${sequence}`;
+  const matchesScopedF5Denial=(generation:number,suspendSerial:number,sequence:number)=>
+    directDenial?.f5===true&&generation===directDenial.generation&&
+    suspendSerial===directDenial.suspendSerial&&sequence===directDenial.sequence;
   function readbackScopeCurrent(generation:number,suspendSerial:number,sequence:number):boolean {
     return generation>=Math.max(snapshot?.generation??0,readbackFloor?.generation??0)&&
       suspendSerial>=Math.max(snapshot?.suspendSerial??0,readbackFloor?.suspendSerial??0)&&
       sequence>=Math.max(notificationSequence,readbackFloor?.notificationSequence??-1);
   }
-  function advanceReadbackFloor(generation:number,suspendSerial:number,sequence:number) {
+  function advanceReadbackFloor(generation:number,suspendSerial:number,sequence:number,legacyReady?:true) {
     const advancesFloor=!readbackFloor||generation>readbackFloor.generation||
       suspendSerial>readbackFloor.suspendSerial||sequence>readbackFloor.notificationSequence;
     if(!advancesFloor||snapshot&&generation<=snapshot.generation&&
@@ -679,9 +792,15 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const beforeFence=snapshot&&scopedPowerView(snapshot);
     const previousScope=readbackFloor??snapshot;
     const replacesSuspend=previousScope!==null&&(generation>previousScope.generation||suspendSerial>(previousScope.suspendSerial??0));
-    readbackFloor={generation,suspendSerial,notificationSequence:sequence};
-    // A new suspend does not inherit a pending scope's retry delay.
-    if(replacesSuspend){retryStep=0;cancelRetry();}
+    const continuesFencedReady=readbackFloor?.fencedReady===true&&snapshot?.known===true&&
+      snapshot.phase==='ready'&&snapshot.scopeReadbackPending===true;
+    const replacesReadyRead=readbackFloor!==null&&continuesFencedReady&&
+      retryTimer!==null&&retryStep>=retryDelays.length&&sequence>readbackFloor.notificationSequence;
+    readbackFloor={generation,suspendSerial,notificationSequence:sequence,legacyReady,
+      fencedReady:isSharedPowerLifecycleAdmitted(beforeFence)||(continuesFencedReady&&!replacesSuspend)};
+    // Preserve short coalescing delays. A newer receipt need not wait out a
+    // saturated backoff from the preceding fenced Ready scope.
+    if(replacesSuspend||replacesReadyRead){retryStep=0;cancelRetry();}
     // Publish the fence and register read demand before abort listeners can reenter.
     return {before:beforeFence,retired:detachRead()};
   }
@@ -692,29 +811,77 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     publish(fenced,beforeFence);
     return active()&&owner===epoch&&floor===readbackFloor;
   }
+  function advanceLegacyReadyGeneration(generation:number):boolean {
+    if(readbackFloor?.legacyReady&&generation===readbackFloor.generation)return true;
+    const currentGeneration=Math.max(snapshot?.generation??0,readbackFloor?.generation??0);
+    if(!authoritySeen||currentGeneration===0||generation<=currentGeneration)return false;
+    // The hint advances only the generation bound; retain the last known
+    // lower bounds for the missing suspend and notification fields.
+    const fence=advanceReadbackFloor(generation,
+      Math.max(snapshot?.suspendSerial??0,readbackFloor?.suspendSerial??0),
+      Math.max(notificationSequence,readbackFloor?.notificationSequence??-1),true);
+    if(!fence)return false;
+    try{
+      if(publishScopedFence(fence.before))requestSharedPowerLifecycleReconcile('ready-generation');
+    }finally{fence.retired?.abort();}
+    return true;
+  }
   function observe(name:string,phase:SharedPowerLifecycleSnapshot['phase'],value:unknown,readbackOnly=false) {
     if(!active())return;
     record('compatibility-event','hint',value);
     const raw=value&&typeof value==='object'?value as {readbackScope?:{suspendSerial?:unknown;notificationSequence?:unknown}}:null;
     const state=decode(raw?{...raw,phase}:null);
-    if(!state){if(!readbackOnly)hintOnce(name+':untagged');return;}
+    // An unscoped Ready cannot replace the read that may confirm the current scope.
+    const coveringLegacyReady=()=>name==='power.resumed'&&inFlight!==null&&authoritySeen&&
+      (!state||state.generation===(readbackFloor??snapshot)?.generation);
+    if(!state){if(!readbackOnly)hintOnce(name+':untagged',coveringLegacyReady()?'passive':'observe');return;}
     const scope=raw?.readbackScope;
+    if(phase==='ready'&&(!ordinal(scope?.suspendSerial)||!ordinal(scope?.notificationSequence))&&
+      advanceLegacyReadyGeneration(state.generation))return;
     let retired:AbortController|null=null;
     try{
       if(ordinal(scope?.suspendSerial)&&ordinal(scope?.notificationSequence)){
         if(!readbackScopeCurrent(state.generation,scope.suspendSerial,scope.notificationSequence))return;
-        const kind=phase==='ready'?'power.resumed':'power.pending';
+        const kind=name==='consumer-scope'?name:phase==='ready'?'power.resumed':'power.pending';
+        const readyAlias=name==='power.ready'||name==='power.resumed';
         const key=`${kind}:scope:${state.generation}:${scope.suspendSerial}:${scope.notificationSequence}`;
         const fence=advanceReadbackFloor(state.generation,scope.suspendSerial,scope.notificationSequence);
         retired=fence?.retired??null;
+        const coversPendingFloor=readbackFloor?.generation===state.generation&&
+          readbackFloor.suspendSerial===scope.suspendSerial&&readbackFloor.notificationSequence===scope.notificationSequence;
+        const matchesBlockedSnapshot=snapshot?.generation===state.generation&&
+          snapshot.suspendSerial===scope.suspendSerial&&scope.notificationSequence===notificationSequence&&
+          !isSharedPowerLifecycleAdmitted(scopedPowerView(snapshot));
+        if(!fence&&readyAlias&&(hints.has(scopedF5HintKey(state.generation,scope.suspendSerial,scope.notificationSequence))||
+          (renewalReadVersion!==0&&matchesScopedF5Denial(state.generation,scope.suspendSerial,scope.notificationSequence))))return;
+        if(!fence&&readyAlias&&(coversPendingFloor||matchesBlockedSnapshot)){
+          // Either alias can be the sole Ready hint after a pre-wake read stalled.
+          hintOnce(key,'replace-saturated');return;
+        }
         // Scope identifies read demand only. Keep the existing immediate denial
         // for a new non-Ready phase, and never publish a stamped Ready hint.
         if(!fence&&(readbackOnly||hints.has(key)))return;
+        // A delayed compatibility alias adds no evidence to a read of the admitted scope.
+        if(!fence&&inFlight&&snapshot&&isSharedPowerLifecycleAdmitted(scopedPowerView(snapshot))&&
+          state.generation===snapshot.generation&&scope.suspendSerial===snapshot.suspendSerial&&scope.notificationSequence===notificationSequence)return;
         if(readbackOnly||phase==='ready'||state.generation<=committedGeneration||
           (snapshot?.generation===state.generation&&snapshot.phase===phase)){
           if(!publishScopedFence(fence?.before??null))return;
-          hintOnce(key);return;
+          // Expedite a blocked recovery, without refunding an admitted scope's retry.
+          const blockedRecovery=fence!==null&&!isSharedPowerLifecycleAdmitted(fence.before);
+          hintOnce(key,(readyAlias||readbackOnly)&&blockedRecovery?'replace-saturated':'observe');return;
         }
+      }
+      if(phase!=='ready'&&(!ordinal(scope?.suspendSerial)||!ordinal(scope?.notificationSequence))&&
+        readbackFloor?.legacyReady&&state.generation===readbackFloor.generation){
+        if(state.publicationRevision!==undefined&&state.publicationRevision<publicationRevision)return;
+        // The gate is already closed. Restart a pre-hint read once without
+        // publishing an unscoped phase or letting the compatibility twins restart it again.
+        if(!readbackFloor.legacyPending){
+          readbackFloor.legacyPending=true;
+          hintOnce(`power.pending:generation:${state.generation}`,'replace-saturated');
+        }
+        return;
       }
       if(readbackOnly)return;
       delete state.fanWakeGeneration;
@@ -736,7 +903,9 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       }
       // Once the current-fact protocol is seen, an old Ready notification cannot
       // grant permission over an unknown or newer native observation.
-      if(authoritySeen&&phase==='ready'){hintOnce(name+':compat:'+state.generation);return;}
+      if(authoritySeen&&phase==='ready'){
+        hintOnce(name+':compat:'+state.generation,coveringLegacyReady()?'passive':'observe');return;
+      }
       if(snapshot&&state.generation===snapshot.generation&&state.phase===snapshot.phase)return;
       // A covering Ready can arrive synchronously during fanout and settle this demand.
       advanceObservation();requestSharedPowerLifecycleReconcile(name);
@@ -750,10 +919,13 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       if((value as {fanWakeOnly?:boolean}|null)?.fanWakeOnly===true){
         const fan=decode(value);
         if(fan?.known!==true||!fan.fanWakeGeneration||fan.fanWakeGeneration<fanCloseGeneration||fan.notificationPending!==false||
+          !ordinal(fan.suspendSerial)||
           !ordinal(fan.publicationRevision)||fan.publicationRevision<publicationRevision||
           !ordinal(fan.observedNotificationSequence)||fan.observedNotificationSequence<notificationSequence||
           (snapshot&&fan.generation<snapshot.generation))return;
-        if(!coversReadbackFloor(fan)||(fan.suspendSerial??-1)<(snapshot?.suspendSerial??-1))return;
+        if(!coversReadbackFloor(fan)||fan.suspendSerial<(snapshot?.suspendSerial??-1))return;
+        const publishedWake=snapshot?.fanWakeGeneration??0;
+        if(fan.fanWakeGeneration<publishedWake&&isSharedFanSuspendSuperseded(publishedWake))return;
         if(directDenial?.fanWake&&fan.generation===directDenial.generation&&fan.suspendSerial===directDenial.suspendSerial&&
            fan.observedNotificationSequence===directDenial.sequence&&fan.publicationRevision===directDenial.revision){
           requestRenewalRead();return;
@@ -762,9 +934,13 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         if(snapshot&&(snapshot.known===false||snapshot.notificationPending===true)&&
           fan.generation===snapshot.generation&&fan.suspendSerial===snapshot.suspendSerial&&
           fan.observedNotificationSequence===notificationSequence&&fan.publicationRevision===publicationRevision)return;
-        // Fan rechecks its own gate. Do not advance public authority or replay its consumers.
+        // Fan rechecks its own gate. Do not hand this retry out as a public grant.
+        fan.hardwareWritesAllowed=false;
+        fan.inputReady=false;
+        fan.resumeReady=false;
+        fan.gamepadUiRestart=false;
         delete fan.gameWakeRecoveryRevision;
-        const scope={generation:fan.generation,suspendSerial:fan.suspendSerial??-1,sequence:fan.observedNotificationSequence,
+        const scope={generation:fan.generation,suspendSerial:fan.suspendSerial,sequence:fan.observedNotificationSequence,
           revision:fan.publicationRevision,fanGeneration:fan.fanWakeGeneration};
         const previous=latestFanOnlyWake;
         if(previous&&(scope.generation<previous.generation||scope.suspendSerial<previous.suspendSerial||scope.sequence<previous.sequence||
@@ -773,7 +949,32 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
           scope.sequence===previous.sequence&&scope.revision===previous.revision&&scope.fanGeneration===previous.fanGeneration;
         // Keep asynchronous retries of the same fact; coalesce only nested duplicates.
         if(sameWake&&dispatchingFanOnlyWake===previous)return;
+        const fence=advanceReadbackFloor(scope.generation,scope.suspendSerial,scope.sequence);
+        if(fence){
+          try{
+            if(!publishScopedFence(fence.before))return;
+            if(!isSharedPowerLifecycleAdmitted(fence.before)&&
+              retryTimer!==null&&retryStep>=retryDelays.length){
+              retryStep=0;cancelRetry();
+            }
+            requestSharedPowerLifecycleReconcile('fan-wake-scope');
+          }finally{fence.retired?.abort();}
+        }else if(!sameWake&&snapshot&&!isSharedPowerLifecycleAdmitted(scopedPowerView(snapshot))&&
+          !inFlight&&retryTimer!==null&&retryStep>=retryDelays.length){
+          // A scoped Fan retry may be the only wake hint after the boundary was recorded.
+          hintOnce(`fan-wake-scope:${scope.generation}:${scope.suspendSerial}:${scope.sequence}`,'replace-saturated');
+        }
+        // Scope publication can synchronously deliver a newer Fan Close.
+        if(owner!==epoch||!active()||latestFanOnlyWake!==previous||scope.fanGeneration<fanCloseGeneration||
+          !readbackScopeCurrent(scope.generation,scope.suspendSerial,scope.sequence)||scope.revision<publicationRevision)return;
+        forgetOlderFanEvidence(fan,fanCloseGeneration);
         const wake=latestFanOnlyWake=sameWake?previous:scope;
+        // A scoped hint can retire older Fan evidence without becoming cached authority.
+        if(snapshot?.generation===wake.generation&&snapshot.suspendSerial===wake.suspendSerial&&
+          snapshot.observedNotificationSequence===wake.sequence&&ordinal(snapshot.publicationRevision)&&snapshot.publicationRevision<=wake.revision){
+          const current={...snapshot};
+          if(forgetOlderFanEvidence(current,wake.fanGeneration)){snapshot=current;++fanEvidenceSerial;}
+        }
         const delivery=deliverySerial,fanEvidence=fanEvidenceSerial;
         fanSuspendProof={wake,delivery,evidence:fanEvidence};
         const dispatching=dispatchingFanOnlyWake;
@@ -811,16 +1012,23 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
           (snapshot.phase==='ready'||snapshot.phase==='resuming')&&hasF5(scopedPowerView(snapshot));
         if(ordinal(scope?.suspendSerial)&&ordinal(scope?.notificationSequence)){
           if(!readbackScopeCurrent(generation,scope.suspendSerial,scope.notificationSequence))return;
+          if(matchesScopedF5Denial(generation,scope.suspendSerial,scope.notificationSequence)){
+            requestRenewalRead();return;
+          }
           const fence=advanceReadbackFloor(generation,scope.suspendSerial,scope.notificationSequence);
           try{
             if(fence&&!publishScopedFence(fence.before))return;
-            if(!alreadyReady())hintOnce(`power.resume-ready:scope:${generation}:${scope.suspendSerial}:${scope.notificationSequence}`);
+            if(!alreadyReady())hintOnce(scopedF5HintKey(generation,scope.suspendSerial,scope.notificationSequence),'replace-saturated');
           }finally{fence?.retired?.abort();}
           return;
         }
         if(generation<Math.max(snapshot?.generation??0,readbackFloor?.generation??0)||alreadyReady())return;
-        hintOnce('power.resume-ready:'+generation);
-      }else hintOnce('power.resume-ready:untagged');
+        // The existing scoped demand already covers an unscoped duplicate.
+        if(readbackFloor?.generation===generation&&needsRead())return;
+        // Unscoped F5 may be delayed or future-tagged. It can request a read,
+        // but cannot fence current Native authority or retire a covering read.
+        hintOnce('power.resume-ready:'+generation,'passive');
+      }else hintOnce('power.resume-ready:untagged','passive');
     }));
     stops.push(deps.listen('fan.resume-ready',value=>{
       if(owner!==epoch||!active()||!fanWakeListeners.size)return;
@@ -834,23 +1042,34 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         fan.suspendSerial>=Math.max(snapshot?.suspendSerial??-1,readbackFloor?.suspendSerial??-1)&&
         fan.sequence>=(readbackFloor?.notificationSequence??-1)&&fanSuspendProof?.evidence===fanEvidenceSerial&&
         fanSuspendProof.delivery===deliverySerial)return;
-      // Compatibility carries no public scope or permission. Only the current read can forward Fan facts.
-      hintOnce(`fan.resume-ready:${generation}:${snapshot?.suspendSerial}:${notificationSequence}`);
+      // A Fan-only hint can request a follow-up without invalidating a public Ready read.
+      hintOnce(`fan.resume-ready:${generation}:${snapshot?.suspendSerial}:${notificationSequence}`,'passive');
     }));
     stops.push(deps.listen('fan.suspending',value=>{
-      if(owner!==epoch||!active()||!fanSuspendListeners.size)return;
+      if(owner!==epoch||!active())return;
       const raw=value as Partial<FanSuspendNotice>|null;
       const generation=raw?.generation;
       if(raw?.scope!=='fan-only'||!ordinal(generation)||generation===0||
         ('resumeCatchup' in raw&&typeof raw.resumeCatchup!=='boolean'))return;
       const current=()=>{
         const scopedWake=fanSuspendProof?.wake.fanGeneration??0;
+        const publishedWake=snapshot?.fanWakeGeneration??0;
         return generation>=Math.max(fanCloseGeneration,snapshot?.generation??0,readbackFloor?.generation??0)&&
           !isSharedFanSuspendSuperseded(generation)&&
+          !(publishedWake>generation&&isSharedFanSuspendSuperseded(publishedWake))&&
           !(scopedWake>generation&&isSharedFanSuspendSuperseded(scopedWake));
       };
       if(!current())return;
-      if(generation>fanCloseGeneration){fanCloseGeneration=generation;fanCloseKinds=0;}
+      if(generation>fanCloseGeneration){
+        fanCloseGeneration=generation;fanCloseKinds=0;
+        // A retired Fan hint must not order retries for a newer Fan cycle.
+        if(latestFanOnlyWake&&latestFanOnlyWake.fanGeneration<generation)latestFanOnlyWake=null;
+        if((fanSuspendProof?.wake.fanGeneration??generation)<generation)revokeScopedFanProof();
+        if(snapshot){
+          const current={...snapshot};
+          if(forgetOlderFanEvidence(current,generation)){snapshot=current;++fanEvidenceSerial;}
+        }
+      }
       const resumeCatchup=raw.resumeCatchup===true,kind=resumeCatchup?2:1;
       if(fanCloseKinds&kind)return;
       fanCloseKinds|=kind;
@@ -892,7 +1111,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
           const key=`${name}:scope:${generation}:${scope.suspendSerial}:${scope.notificationSequence}`;
           const fence=advanceReadbackFloor(generation,scope.suspendSerial,scope.notificationSequence);
           try{
-            if(publishScopedFence(fence?.before??null))hintOnce(key,'replace');
+            if(publishScopedFence(fence?.before??null))hintOnce(key,'replace-saturated');
           }finally{fence?.retired?.abort();}
           return;
         }
@@ -903,13 +1122,15 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   }
   function stop() {
     started=false;++epoch;advanceObservation();cancelRetry();
+    // Equal Native Ready receipts cannot renew operations from a retired renderer lifetime.
+    ++admissionRevision;
     const retired=detachRead(),releases=stops.splice(0);
     webViewRecoveryGeneration=0;
-    snapshot=null;readbackFloor=directDenial=null;committedGeneration=0;publicationRevision=-1;notificationSequence=-1;authoritySeen=false;requestVersion=reconcileVersion=0;hints.clear();retryStep=0;
+    snapshot=null;readbackFloor=directDenial=null;committedGeneration=0;publicationRevision=-1;notificationSequence=-1;authoritySeen=orderedAuthoritySeen=false;requestVersion=reconcileVersion=0;hints.clear();retryStep=0;
     latestFanOnlyWake=dispatchingFanOnlyWake=null;
     fanSuspendProof=null;
     fanCloseGeneration=fanCloseKinds=0;
-    confirmations.clear();queued=reconcileDemand=false;renewalReadVersion=0;
+    confirmations.clear();queued=reconcileDemand=false;renewalReadVersion=0;revisionRetry=null;expeditedRenewal=null;
     record('lifetime','stopped');
     // Cleanup can synchronously start a new lifetime. Only retire the captured resources.
     for(const release of releases){try{release();}catch{/* Release every listener. */}}

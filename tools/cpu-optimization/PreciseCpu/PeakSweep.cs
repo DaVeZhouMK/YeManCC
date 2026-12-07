@@ -8,8 +8,11 @@ using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
 static class PeakSweep
 {
     const long Ms = TimeSpan.TicksPerMillisecond;
+    static readonly int[] WindowWidthsMs = [10, 25, 100, 250];
     sealed record Slot(long A, long B, TraceProcess Process, int Tid, string ThreadInstance);
+    sealed record Unbound(Run Run, string Reason);
     sealed record Peak(long A, long B, long Ticks);
+    static readonly Integral NoExclusions = new(Array.Empty<(long, long)>());
     sealed class Integral
     {
         public readonly long[] Points;
@@ -39,6 +42,10 @@ static class PeakSweep
     }
 
     static long Overlap(long a, long b, long lo, long hi) => Math.Max(0, Math.Min(b, hi) - Math.Max(a, lo));
+    static bool MatchesFinalSwitchOut(Run run, long indexedStart, long indexedStop) =>
+        run.OwnerStopAtSwitchOut == indexedStop && indexedStart <= run.RawA &&
+        run.RawA < indexedStop && indexedStop < run.RawB &&
+        (run.Thread.Owner?.Start is not long observedStart || observedStart == indexedStart);
     static Peak[] Pick(Integral signal, Integral problem, long begin, long end, long width, int limit = 3)
     {
         // On each interval between these breakpoints, the sliding integral is linear.
@@ -63,6 +70,12 @@ static class PeakSweep
         return result.ToArray();
     }
 
+    static IEnumerable<(int Width, Peak Peak)> PickWidths(Integral signal, Integral problem, long lo, long hi) =>
+        WindowWidthsMs.SelectMany(width => Pick(signal, problem, lo, hi, width * Ms).Select(peak => (width, peak)));
+
+    static long Maximum(Integral signal, long lo, long hi, long width) =>
+        Pick(signal, NoExclusions, lo, hi, width, limit: 1).FirstOrDefault()?.Ticks ?? 0;
+
     public static int Run(string[] args)
     {
         string? output = null;
@@ -70,8 +83,11 @@ static class PeakSweep
         try
         {
             bool fullFocusStacks = args.Length == 5 && args[4] == "--focus-all-stacks";
-            if (args.Length != 2 && !((args.Length == 4 || fullFocusStacks) && args[2] == "--focus"))
-                throw new ArgumentException("--peak-sweep <captureRoot> <freshOutputRoot> [--focus <verified-process-receipt.json> [--focus-all-stacks]]");
+            bool fileIoWithHostStacks = args.Length == 4 && args[2] == "--file-io" && args[3] == "--host-all-stacks";
+            bool fullHostStacks = (args.Length == 3 && args[2] == "--host-all-stacks") || fileIoWithHostStacks;
+            bool fileIo = (args.Length == 3 && args[2] == "--file-io") || fileIoWithHostStacks;
+            if (args.Length != 2 && !fullHostStacks && !fileIo && !((args.Length == 4 || fullFocusStacks) && args[2] == "--focus"))
+                throw new ArgumentException("--peak-sweep <captureRoot> <freshOutputRoot> [--file-io [--host-all-stacks] | --host-all-stacks | --focus <verified-process-receipt.json> [--focus-all-stacks]]");
             string root = Path.GetFullPath(args[0]); output = Path.GetFullPath(args[1]);
             if (File.Exists(output) || Directory.Exists(output)) throw new InvalidDataException("Output must be fresh.");
             Directory.CreateDirectory(output); created = true;
@@ -82,7 +98,8 @@ static class PeakSweep
             var sha = Program.Hash(etl);
             if (!stop.GetProperty("traceSaved").GetBoolean() || Program.I(stop, "exitCode") != 0 ||
                 Program.S(stop, "sha256") != sha || Program.S(stop, "onlyOwnInstanceStopped") != Program.S(identity, "instanceName") ||
-                !identity.GetProperty("peakSweep").GetBoolean() || Program.S(identity, "profile") != "YmccCpuScheduling.Verbose.File" ||
+                !identity.GetProperty("peakSweep").GetBoolean() || Program.S(identity, "profile") != (fileIo ? "YmccCpuFileIo.Verbose.File" : "YmccCpuScheduling.Verbose.File") ||
+                (fileIo && Program.S(window, "profileMode") != "FileIO") ||
                 Program.I(window, "formatVersion") != 1 || !window.GetProperty("heldAlive").GetBoolean() ||
                 Program.I(window, "pid") != Program.I(identity, "pid") || Program.I(window, "birthFileTime") != Program.I(identity, "birthFileTime") ||
                 Program.S(window, "diskImageSha256") != Program.S(identity, "diskImageSha256")) throw new InvalidDataException("Capture identity or saved ETL verification failed.");
@@ -117,10 +134,15 @@ static class PeakSweep
                 using var log = new TraceLog(index);
                 if (log.EventsLost != 0 || log.Truncated) throw new InvalidDataException("Incomplete stack index.");
                 var (report, focusStacks) = Analyze(log, model, lo, hi, birth, pid, source.NumberOfProcessors, Program.S(identity, "imagePath"),
-                    args.Length >= 4 ? Program.Read(args[3]) : null, fullFocusStacks);
+                    args.Length >= 4 && !fileIoWithHostStacks ? Program.Read(args[3]) : null, fullFocusStacks, fullHostStacks, fileIo);
                 Program.Save(Path.Combine(output, "PEAKS.json"), new { etl, sha256 = sha, eventsLost = source.EventsLost, report });
                 if (focusStacks != null)
-                    Program.Save(Path.Combine(output, "FOCUS-STACKS.json"), new { etl, sha256 = sha, focusStacks });
+                {
+                    if (fullHostStacks)
+                        Program.Save(Path.Combine(output, "HOST-STACKS.json"), new { etl, sha256 = sha, hostStacks = focusStacks });
+                    else
+                        Program.Save(Path.Combine(output, "FOCUS-STACKS.json"), new { etl, sha256 = sha, focusStacks });
+                }
             }
             finally { File.Delete(index); }
             Console.WriteLine(Path.Combine(output, "PEAKS.json"));
@@ -151,7 +173,7 @@ static class PeakSweep
         return result.ToArray();
     }
 
-    static (object Report, object? FocusStacks) Analyze(TraceLog log, Model model, long lo, long hi, long birth, int pid, int cpus, string image, JsonElement? focusReceipt, bool fullFocusStacks)
+    static (object Report, object? FullStacks) Analyze(TraceLog log, Model model, long lo, long hi, long birth, int pid, int cpus, string image, JsonElement? focusReceipt, bool fullFocusStacks, bool fullHostStacks, bool fileIo = false)
     {
         long Start(TraceProcess p) => p.StartTime.ToUniversalTime().Ticks;
         long End(TraceProcess p) => p.EndTime.ToUniversalTime().Ticks;
@@ -202,29 +224,55 @@ static class PeakSweep
             ?? (string.IsNullOrWhiteSpace(p.CommandLine) ? "webview-role-unknown" : "webview-browser");
         var roles = family.ToDictionary(p => p, Role);
         if (focus != null) roles.TryAdd(focus, Role(focus));
-        var slots = new List<Slot>(); var unknown = new List<(long A, long B)>();
+        var slots = new List<Slot>(); var unknown = new List<Unbound>();
+        int boundFinalSwitchOutRuns = 0;
+        long boundFinalSwitchOutTicks = 0;
         foreach (var r in model.Runs)
         {
             int owner = r.Thread.Owner?.Pid ?? -1;
             if (owner == 0) continue;
             var matches = byPid[owner].Where(p => Start(p) <= r.A && End(p) >= r.B).Take(2).ToArray();
-            if (matches.Length != 1) { unknown.Add((r.A, r.B)); continue; }
+            if (matches.Length == 0 && r.OwnerStopAtSwitchOut.HasValue)
+            {
+                // A real switch-out can close a run after the process stop event.
+                // Do not extend the indexed life or accept an overlapping generation.
+                var intersecting = byPid[owner].Where(p => Start(p) < r.RawB && End(p) > r.RawA).Take(2).ToArray();
+                if (intersecting.Length == 1 && MatchesFinalSwitchOut(r, Start(intersecting[0]), End(intersecting[0])))
+                {
+                    matches = intersecting;
+                    ++boundFinalSwitchOutRuns;
+                    boundFinalSwitchOutTicks += r.B-r.A;
+                }
+            }
+            if (matches.Length != 1)
+            {
+                unknown.Add(new(r, owner < 0 ? "thread-owner-unknown" : matches.Length > 1 ? "overlapping-process-instances" :
+                    byPid.Contains(owner) ? "outside-process-lifetime" : "process-instance-missing"));
+                continue;
+            }
             if (roles.ContainsKey(matches[0])) slots.Add(new(r.A, r.B, matches[0], r.Thread.Tid, r.Thread.Key));
         }
         var gaps = new List<(long A, long B)>();
         var byCpu = model.Runs.ToLookup(r => r.Cpu);
+        bool overlappingRuns = false;
         for (int cpu = 0; cpu < cpus; cpu++)
         {
             long cursor = lo;
-            foreach (var r in byCpu[cpu]) { if (r.A > cursor) gaps.Add((cursor, r.A)); cursor = Math.Max(cursor, r.B); }
+            foreach (var r in byCpu[cpu])
+            {
+                if (r.A < cursor) overlappingRuns = true;
+                if (r.A > cursor) gaps.Add((cursor, r.A));
+                cursor = Math.Max(cursor, r.B);
+            }
             if (cursor < hi) gaps.Add((cursor, hi));
         }
-        var problem = new Integral(gaps.Concat(unknown));
+        var unresolved = gaps.Concat(unknown.Select(u => (u.Run.A, u.Run.B))).ToArray();
+        var problem = new Integral(unresolved);
         var groups = new[] { (Name: "tree", Slots: slots.Where(s => family.Contains(s.Process)).ToList()), (Name: "host", Slots: slots.Where(s => s.Process == target).ToList()),
             (Name: "webview", Slots: slots.Where(s => family.Contains(s.Process) && s.Process.Name.Equals("msedgewebview2", StringComparison.OrdinalIgnoreCase)).ToList()) };
-        var selected = groups.SelectMany(g => new[] { 25, 100, 250 }.SelectMany(width =>
-            Pick(new Integral(g.Slots.Select(s => (s.A, s.B))), problem, lo, hi, width * Ms)
-                .Select(p => (g.Name, Width: width, Peak: p, g.Slots)))).ToArray();
+        var selected = groups.SelectMany(g =>
+            PickWidths(new Integral(g.Slots.Select(s => (s.A, s.B))), problem, lo, hi)
+                .Select(p => (g.Name, p.Width, p.Peak, g.Slots))).ToArray();
         var focusSlots = focus == null ? new List<Slot>() : slots.Where(s => s.Process == focus).ToList();
         var focusSignal = new Integral(focusSlots.Select(s => (s.A, s.B)));
         var focusBursts = focus == null ? Array.Empty<Peak>() : Bursts(focusSignal, problem, lo, hi);
@@ -232,16 +280,18 @@ static class PeakSweep
         foreach (var s in selected) relevant.TryAdd(s.Peak, new());
         foreach (var p in focusBursts) relevant.TryAdd(p, new());
         var runningByThread = slots.ToLookup(s => (s.Process, s.Tid));
+        var stackTarget = fullHostStacks ? target : fullFocusStacks ? focus : null;
         long unjoinedSamples = 0;
         long focusEvents = 0, focusWeight = 0, focusUnjoinedWeight = 0, focusMissingStackWeight = 0, focusTruncatedWeight = 0;
         var focusStackWeights = new Dictionary<(string Stack, bool Truncated), long>();
+        var fileIoStackWeights = new Dictionary<(int Tid, string Instance, string Stack, bool Truncated), long>();
         foreach (var e in log.Events.ByEventType<SampledProfileTraceData>())
         {
             long at = e.TimeStamp.ToUniversalTime().Ticks;
             var p = byPid[e.ProcessID].SingleOrDefault(x => roles.ContainsKey(x) && Start(x) <= at && at < End(x));
             if (p == null) continue;
             var windows = relevant.Where(x => x.Key.A <= at && at < x.Key.B).ToArray();
-            bool collectFocus = fullFocusStacks && p == focus && lo <= at && at < hi;
+            bool collectFocus = p == stackTarget && lo <= at && at < hi;
             if (windows.Length == 0 && !collectFocus) continue;
             if (collectFocus) { ++focusEvents; focusWeight += e.Count; }
             var matches = runningByThread[(p, e.ThreadID)].Where(s => s.A <= at && at < s.B).Take(2).ToArray();
@@ -269,9 +319,34 @@ static class PeakSweep
                     if (truncated) focusTruncatedWeight += e.Count;
                     var key = (Stack: string.Join(";", stack), Truncated: truncated);
                     focusStackWeights[key] = focusStackWeights.GetValueOrDefault(key) + e.Count;
+                    if (fileIo && fullHostStacks)
+                    {
+                        var threadKey = (e.ThreadID, matches[0].ThreadInstance, key.Stack, key.Truncated);
+                        fileIoStackWeights[threadKey] = fileIoStackWeights.GetValueOrDefault(threadKey) + e.Count;
+                    }
                 }
             }
             foreach (var w in windows) w.Value.Add((p, e.ThreadID, matches[0].ThreadInstance, e.Count, stack));
+        }
+        var hostOperations = new List<(long At, int Tid, string ThreadInstance, string Kind, string Path)>();
+        if (fileIo)
+        {
+            foreach (var e in log.Events)
+            {
+                if (e.ProcessID != pid) continue;
+                long t = e.TimeStamp.ToUniversalTime().Ticks;
+                if (t < lo || t >= hi) continue;
+                string? path = e switch
+                {
+                    FileIOCreateTraceData create => create.FileName ?? "",
+                    FileIOReadWriteTraceData access => access.FileName ?? "",
+                    FileIOInfoTraceData info => info.FileName ?? "",
+                    _ => null
+                };
+                if (path == null) continue;
+                var runs = runningByThread[(target, e.ThreadID)].Where(s => s.A <= t && t < s.B).Take(2).ToArray();
+                if (runs.Length == 1) hostOperations.Add((t, e.ThreadID, runs[0].ThreadInstance, e.OpcodeName, path));
+            }
         }
         object Window(string scope, int windowMs, Peak p, List<Slot> rows)
         {
@@ -282,13 +357,36 @@ static class PeakSweep
                 roles = threads.GroupBy(t => roles[t.G.Key.Process]).OrderByDescending(g => g.Sum(t => t.Ticks)).Select(g => new { role = g.Key, scheduledMs = g.Sum(t => t.Ticks)/(decimal)Ms }),
                 threads = threads.Take(12).Select(t => new { pid = t.G.Key.Process.ProcessID, process = t.G.Key.Process.Name, role = roles[t.G.Key.Process],
                     tid = t.G.Key.Tid, threadInstance = t.G.Key.ThreadInstance, scheduledMs = t.Ticks/(decimal)Ms }),
+                leadingHostFileOperations = fileIo && scope == "host" && threads.Length != 0 ? hostOperations
+                    .Where(e => p.A <= e.At && e.At < p.B && e.Tid == threads[0].G.Key.Tid && e.ThreadInstance == threads[0].G.Key.ThreadInstance)
+                    .GroupBy(e => (e.Kind, e.Path)).OrderByDescending(g => g.Count())
+                    .Select(g => new { op = g.Key.Kind, path = g.Key.Path, count = g.Count() }).ToArray() : null,
                 samples = relevant[p].Where(s => threads.Any(t => t.G.Key == (s.Process, s.Tid, s.ThreadInstance)))
                     .GroupBy(s => (s.Process, s.Tid, s.ThreadInstance, Stack: string.Join(";", s.Frames))).OrderByDescending(g => g.Sum(s => s.Weight))
                     .Select(g => new { pid = g.Key.Process.ProcessID, tid = g.Key.Tid, threadInstance = g.Key.ThreadInstance, weight = g.Sum(s => s.Weight), frames = g.Key.Stack.Length == 0 ? Array.Empty<string>() : g.Key.Stack.Split(';') }) };
         }
+        // Only host membership is pinned by the held process receipt. Tree
+        // ancestry uncertainty needs separate evidence, not a tighter bound.
+        var hostSpans = slots.Where(s => s.Process == target).Select(s => (s.A, s.B)).ToArray();
+        var hostSignal = new Integral(hostSpans);
+        var hostPossible = unresolved.Length == 0 ? hostSignal : new Integral(hostSpans.Concat(unresolved));
+        var hostPeakBounds = overlappingRuns ? null : WindowWidthsMs.Where(w => w * Ms <= hi-lo).Select(w => new {
+            windowMs = w,
+            lowerScheduledMs = Maximum(hostSignal, lo, hi, w * Ms)/(decimal)Ms,
+            upperScheduledMs = Maximum(hostPossible, lo, hi, w * Ms)/(decimal)Ms }).ToArray();
         var report = new { status = gaps.Count == 0 && unknown.Count == 0 ? "COMPLETE_SCHEDULER_INTERVAL" : "PARTIAL_INTERVAL_OBSERVED_PEAKS_ONLY",
             beginUtc = Program.Iso(lo), endUtc = Program.Iso(hi), logicalProcessors = cpus, targetPid = pid, model.Switches, model.Counts,
-            unobservedCpuMs = gaps.Sum(g => g.B-g.A)/(decimal)Ms, unboundCpuMs = unknown.Sum(g => g.B-g.A)/(decimal)Ms,
+            unobservedCpuMs = gaps.Sum(g => g.B-g.A)/(decimal)Ms, unboundCpuMs = unknown.Sum(g => g.Run.B-g.Run.A)/(decimal)Ms,
+            unboundReasons = unknown.GroupBy(g => g.Reason).OrderBy(g => g.Key).Select(g => new { reason = g.Key, runs = g.Count(),
+                scheduledMs = g.Sum(u => u.Run.B-u.Run.A)/(decimal)Ms,
+                longest = g.OrderByDescending(u => u.Run.B-u.Run.A).Take(4).Select(u => new { pid = u.Run.Thread.Owner?.Pid,
+                    tid = u.Run.Thread.Tid, u.Run.Thread.Origin, cpu = u.Run.Cpu, startUtc = Program.Iso(u.Run.A), endUtc = Program.Iso(u.Run.B),
+                    scheduledMs = (u.Run.B-u.Run.A)/(decimal)Ms,
+                    observedProcessStart = u.Run.Thread.Owner?.Start, observedProcessStop = u.Run.Thread.Owner?.Stop,
+                    indexedProcesses = byPid[u.Run.Thread.Owner?.Pid ?? -1].Take(4).Select(p => new { start = Start(p), stop = End(p) }),
+                    switchIn = u.Run.RawA, switchOut = u.Run.RawB, ownerStopAtSwitchOut = u.Run.OwnerStopAtSwitchOut }) }),
+            boundFinalSwitchOutRuns, boundFinalSwitchOutMs = boundFinalSwitchOutTicks/(decimal)Ms,
+            hostPeakBounds, hostPeakBoundsStatus = overlappingRuns ? "UNAVAILABLE_OVERLAPPING_CPU_RUNS" : "LOWER_KNOWN_HOST_UPPER_ALL_UNRESOLVED",
             sampleStacksPresent = log.HasCallStacks, unjoinedSamples,
             rootImage = new { path = image, pdbGuid = rootModule.PdbSignature, pdbAge = rootModule.PdbAge },
             note = "Peaks require unbroken CSwitch coverage and bound running owners in the selected window. Partial intervals cannot prove the maximum over the capture. Duration is scheduled residency including possible interrupts; sample weight and RVAs are location evidence only. Parentage of pre-existing descendants is ETW rundown evidence; detached helpers are outside the tree.",
@@ -299,23 +397,47 @@ static class PeakSweep
             peaks = selected.Select(s => Window(s.Name, s.Width, s.Peak, s.Slots)) };
         // The burst threshold is useful for cadence, but cannot tell 14 ms from 1 ms.
         // Keep this exact covered peak and the RVA identities in the opt-in report.
-        var bestFocus = fullFocusStacks ? Pick(focusSignal, problem, lo, hi, 25 * Ms, limit: 1).FirstOrDefault() : null;
-        var focusStacks = fullFocusStacks ? new { pid = focus!.ProcessID, beginUtc = Program.Iso(lo), endUtc = Program.Iso(hi),
-            bestCovered25ms = bestFocus == null ? null : new { startUtc = Program.Iso(bestFocus.A), endUtc = Program.Iso(bestFocus.B),
+        var bestFocus = stackTarget != null ? Pick(fullHostStacks ? hostSignal : focusSignal, problem, lo, hi, 25 * Ms, limit: 1).FirstOrDefault() : null;
+        var focusStacks = stackTarget != null ? new Dictionary<string, object?> { ["pid"] = stackTarget.ProcessID,
+            ["beginUtc"] = Program.Iso(lo), ["endUtc"] = Program.Iso(hi),
+            ["bestCovered25ms"] = bestFocus == null ? null : new { startUtc = Program.Iso(bestFocus.A), endUtc = Program.Iso(bestFocus.B),
                 scheduledMs = bestFocus.Ticks/(decimal)Ms },
-            images = focus.LoadedModules.Select(m => new { path = m.FilePath, name = m.ModuleFile.Name, size = m.ModuleFile.ImageSize,
+            ["images"] = stackTarget.LoadedModules.Select(m => new { path = m.FilePath, name = m.ModuleFile.Name, size = m.ModuleFile.ImageSize,
                 checksum = m.ModuleFile.ImageChecksum, buildTimeUtc = m.ModuleFile.BuildTime.ToUniversalTime() })
                 .Distinct().OrderBy(m => m.path, StringComparer.OrdinalIgnoreCase).ToArray(),
-            events = focusEvents, weight = focusWeight, unjoinedWeight = focusUnjoinedWeight, missingStackWeight = focusMissingStackWeight,
-            truncatedWeight = focusTruncatedWeight, stacks = focusStackWeights.OrderByDescending(k => k.Value)
+            ["events"] = focusEvents, ["weight"] = focusWeight, ["unjoinedWeight"] = focusUnjoinedWeight,
+            ["missingStackWeight"] = focusMissingStackWeight, ["truncatedWeight"] = focusTruncatedWeight,
+            ["stacks"] = focusStackWeights.OrderByDescending(k => k.Value)
                 .ThenBy(k => k.Key.Stack, StringComparer.Ordinal).ThenBy(k => k.Key.Truncated)
                 .Select(k => new { frames = k.Key.Stack.Split(';'), truncated = k.Key.Truncated, weight = k.Value }) } : null;
+        if (focusStacks != null && fileIo && fullHostStacks)
+        {
+            var stacksByThread = fileIoStackWeights.ToLookup(k => (k.Key.Tid, k.Key.Instance));
+            focusStacks["fileIoThreads"] = hostOperations.ToLookup(x => (x.Tid, x.ThreadInstance))
+                .Select(g => new { threadInstance = g.Key.ThreadInstance, tid = g.Key.Tid,
+                    operations = g.GroupBy(o => (o.Kind, o.Path)).Select(o => new { op = o.Key.Kind, path = o.Key.Path, count = o.Count() })
+                        .OrderByDescending(o => o.count).ThenBy(o => o.op, StringComparer.Ordinal).ThenBy(o => o.path, StringComparer.Ordinal),
+                    stacks = stacksByThread[g.Key].OrderByDescending(k => k.Value)
+                        .ThenBy(k => k.Key.Stack, StringComparer.Ordinal).ThenBy(k => k.Key.Truncated)
+                        .Select(k => new { frames = k.Key.Stack.Split(';'), truncated = k.Key.Truncated, weight = k.Value }) })
+                .OrderBy(t => t.threadInstance, StringComparer.Ordinal);
+        }
         return (report, focusStacks);
     }
 
     public static int SelfTest()
     {
         static void Check(bool ok) { if (!ok) throw new InvalidDataException("Peak sweep control failed."); }
+        var model = new Model(0, 100, 1, 1, 99);
+        model.Process(12, 1, "fixture", 1, true);
+        model.Switch(0, 5, 0, 0, 21, 12);
+        model.StopProcess(12, 10);
+        model.Switch(0, 15, 21, 12, 0, 0);
+        var final = model.Runs.Single();
+        Check(MatchesFinalSwitchOut(final, 1, 10));
+        Check(!MatchesFinalSwitchOut(final with { OwnerStopAtSwitchOut = null }, 1, 10));
+        Check(!MatchesFinalSwitchOut(final with { RawA = 11 }, 1, 10));
+        Check(!MatchesFinalSwitchOut(final, 2, 10) && !MatchesFinalSwitchOut(final, 1, 11));
         var empty = new Integral(Array.Empty<(long,long)>());
         var signal = new Integral(new (long,long)[] { (23,43), (30,45), (210,220) });
         var top = Pick(signal, empty, 0, 300, 25);
@@ -323,6 +445,11 @@ static class PeakSweep
         Check(top[1].Ticks == 10 && top[1].A >= top[0].B);
         var loss = new Integral(new (long,long)[] { (20,48) });
         Check(Pick(signal, loss, 0, 300, 25)[0].Ticks == 10);
+        var upper = new Integral(new (long,long)[] { (23,43), (30,45), (210,220), (20,48) });
+        Check(Maximum(signal, 0, 300, 25) == 35 && Maximum(upper, 0, 300, 25) == 60);
+        Check(Maximum(empty, 0, 300, 25) == 0);
+        for (int width = 1; width <= 50; ++width)
+            Check(Maximum(upper, 0, 300, width) == Enumerable.Range(0, 301-width).Max(i => upper.Between(i, i+width)));
         Check(Pick(empty, empty, 0, 300, 25).Length == 0);
         Check(Pick(signal, empty, 0, 24, 25).Length == 0);
         var repeated = new Integral(new (long,long)[] { (50*Ms, 73*Ms), (180*Ms, 198*Ms), (3100*Ms, 3120*Ms), (6100*Ms, 6114*Ms) });
@@ -330,7 +457,13 @@ static class PeakSweep
         var quiet = new Integral(new (long,long)[] { (30*Ms, 44*Ms) });
         Check(Bursts(quiet, empty, 0, 100*Ms).Length == 0 &&
             Pick(quiet, empty, 0, 100*Ms, 25*Ms, limit: 1).Single() == new Peak(19*Ms, 44*Ms, 14*Ms));
-        Console.WriteLine("PASS peak sweep controls: cross-boundary, parallel CPU, gaps, non-overlap, empty and short intervals");
+        var startup = new Integral(new (long,long)[] { (31*Ms, 56*Ms), (101*Ms, 110*Ms), (102*Ms, 111*Ms) });
+        var ranked = PickWidths(startup, empty, 0, 300*Ms).GroupBy(p => p.Width).ToDictionary(g => g.Key, g => g.First().Peak);
+        Check(ranked.Keys.SequenceEqual(new[] { 10, 25, 100, 250 }));
+        Check(ranked[10] == new Peak(101*Ms, 111*Ms, 18*Ms) && ranked[25] == new Peak(31*Ms, 56*Ms, 25*Ms));
+        var shortGap = new Integral(new (long,long)[] { (101*Ms, 111*Ms) });
+        Check(PickWidths(startup, shortGap, 0, 300*Ms).First().Peak == new Peak(31*Ms, 41*Ms, 10*Ms));
+        Console.WriteLine("PASS peak sweep controls: cross-boundary, parallel CPU, gaps, non-overlap, empty intervals, and independent 10/25 ms peaks");
         return 0;
     }
 }

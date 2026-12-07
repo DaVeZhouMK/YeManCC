@@ -34,8 +34,10 @@ def run(context):
     original_reader = block('static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,uint32_t bytes) noexcept {')
     reader = original_reader.replace('readSharedSystemPower(', 'productionReadSharedSystemPower(', 1)
     sender = function('sgRequestSystemSleep')
+    button_mode = function('sgPowerButtonSleepMode')
     parts = {'ENUMS': '\n'.join(enums), 'RESULT': block('struct SgSystemSleepRequestResult {')+';',
-             'USER_VETO': function('sgUserWakeCancelsSleepIntent'), 'READER': reader, 'SENDER': sender}
+             'USER_VETO': function('sgUserWakeCancelsSleepIntent'), 'READER': reader, 'SENDER': sender,
+             'BUTTON_MODE': button_mode}
     cpp = template
     for name, value in parts.items():
         token = '@@'+name+'@@'
@@ -59,6 +61,7 @@ def run(context):
                'sourceRaw':{'path':str(args.source),'sha256':hashlib.sha256(args.source.read_bytes()).hexdigest()},
                'decodedSource':{'encoding':'utf-8-sig with Python universal-newline decoding','sha256':hashlib.sha256(source.encode()).hexdigest()},
                'senderSha256':hashlib.sha256(sender.encode()).hexdigest(),
+               'buttonModeSha256':hashlib.sha256(button_mode.encode()).hexdigest(),
                'readerSha256':hashlib.sha256(original_reader.encode()).hexdigest(),
                'readerAdaptations':[{'from':'readSharedSystemPower(','to':'productionReadSharedSystemPower(','count':1}],
                'senderBodyAdaptations':0,'compiledSha256':hashlib.sha256(cpp.encode()).hexdigest(),'copiedHeaders':copied,

@@ -4,6 +4,12 @@
 namespace ymcc::inputEdgeLogScope {
 inline constexpr unsigned rowSchema=1,version=1;
 inline constexpr char marker[]="edgeScopeSchema";
+inline constexpr char foregroundDefaultsField[]="injectedGamepadForegroundDefaultsV1";
+
+inline nlohmann::json foregroundDefaults() {
+    return {{"version",1},{"capturePhase","event-callback"},
+        {"senderPidProven",false},{"consumerReceiptProven",false}};
+}
 
 inline nlohmann::json fields() {
     return {

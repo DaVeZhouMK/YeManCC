@@ -8,6 +8,10 @@ focus专用就绪判断要求当前会话候选PID/出生身份、5秒内accepte
 下方每3秒重复/最多20组为已被用户替代的历史记录。
 <!-- /SINGLE-INPUT-HANDOFF-20261024 -->
 
+### Scope: Steam boot focus is not game EXE focus
+
+`steam.boot-focus` checks the Steam Big Picture startup window. The separate custom-library `--vbs-entry` case in `tools/custom_steam_library_launch_file_selftest.cpp` checks that VBS -> BAT -> EXE execution propagates its result; it does not check foreground ownership. The configured game EXE focus requirement remains `NOT_RUN`. A directed custom-library test must observe the foreground window owner matching the configured executable path and current process identity, reject script hosts, Steam, and same-name executables at other paths, and fail within a bounded deadline when no matching window appears. Do not count a launch receipt or an activation request as observed focus, or add this coverage to the Steam boot minimum or release gate.
+
 <!-- WINDOWS-STEAM-FOCUS-20261024 -->
 2026-10-24 用户替代旧“三轮/永久让步”规则：启动60秒内唯一目标为现有Steam大屏；每秒观察、命令间隔至少3秒、最多20次。Steam已在前台仍执行 Windows `nircmd win activate handle <HWND>` 和 `win focus handle <HWND>`，不使用Steam URI重新打开界面。GetGUIThreadInfo独立读取活动窗口与键盘焦点；命令退出0/顶层前台均不能伪装成手柄消费确认。既有Xbox清理、立即启动Steam、CSS归YMCC和后续只读尾部保持。
 

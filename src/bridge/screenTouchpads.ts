@@ -1,6 +1,7 @@
 import { invoke, isNativeRuntime } from './ipc';
 import { screenTouchpadDefaults } from './screenTouchpadDefaults';
 import { captureBootPreferenceWrite, type BootPreferenceContext } from './bootModeGlobalPreferences';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 export { screenTouchpadDefaults, SCREEN_TOUCHPAD_DEFAULT, normalizeScreenTouchpadSummon } from './screenTouchpadDefaults';
 
 export type ScreenTouchpadLayout = 'off' | 'dual' | 'single';
@@ -133,22 +134,37 @@ function previewState(persona: ScreenTouchpadPersona): ScreenTouchpadState {
   return preview[persona] ??= { ...screenTouchpadDefaults(persona), persona, ok: true, available: true,
     steamDeckAvailable: false, ps5Available: false, visible: false, reason: 'preview-only' };
 }
-export function screenTouchpadsGet(persona: ScreenTouchpadPersona = 'steamdeck'): Promise<ScreenTouchpadState> {
-  return isNativeRuntime ? invoke<ScreenTouchpadState>('screenTouchpads.get', { persona }) : Promise.resolve({ ...previewState(persona) });
+export function screenTouchpadsGet(persona: ScreenTouchpadPersona = 'steamdeck', signal?: AbortSignal): Promise<ScreenTouchpadState> {
+  return isNativeRuntime ? invoke<ScreenTouchpadState>('screenTouchpads.get', { persona }, { signal }) : Promise.resolve({ ...previewState(persona) });
 }
 function allowedProfilePatch(patch: Partial<ScreenTouchpadConfig>, persona: ScreenTouchpadPersona): boolean {
   return !(!validateScreenTouchpadPatch(patch) || (persona !== 'steamdeck' && (patch.leftMode === 'steamdeck' || patch.rightMode === 'steamdeck')) || (persona !== 'dualsense-edge' && (patch.singleMode === 'dualsense' || patch.leftMode === 'dualsense' || patch.rightMode === 'dualsense')) ||
       (persona === 'disabled' && ((patch.specialEnabled === true) || (patch.specialMask !== undefined && Number(patch.specialMask) !== 0))) ||
       (!['steamdeck','dualsense-edge'].includes(persona) && ((patch.rearEnabled === true) || (patch.rearMask !== undefined && Number(patch.rearMask) !== 0))));
 }
-export function screenTouchpadsSet(patch: Partial<ScreenTouchpadConfig>, persona: ScreenTouchpadPersona = 'steamdeck'): Promise<ScreenTouchpadState> {
+export function screenTouchpadWriteKey(): string {
+  if (!isNativeRuntime) return 'browser';
+  const power = getSharedPowerLifecycle();
+  const key = power?.known === true && !power.scopeReadbackPending && sharedPowerOperationKey(power);
+  if (!key) throw Error('电源状态尚未就绪，未确认触摸板修改');
+  return key;
+}
+async function touchpadWrite<T>(command: string, args: object, expectedKey?: string): Promise<T> {
+  const key = screenTouchpadWriteKey();
+  if (expectedKey !== undefined && expectedKey !== key) throw Error('电源状态已变化，旧触摸板修改已取消');
+  const powerScope = sharedPowerWriteScope(getSharedPowerLifecycle());
+  const value = await invoke<T>(command, { ...args, powerScope });
+  if (screenTouchpadWriteKey() !== key) throw Error('电源状态已变化，未确认本次触摸板修改');
+  return value;
+}
+export async function screenTouchpadsSet(patch: Partial<ScreenTouchpadConfig>, persona: ScreenTouchpadPersona = 'steamdeck'): Promise<ScreenTouchpadState> {
   if (!allowedProfilePatch(patch, persona))
     return Promise.reject(new Error('触摸板设置超出允许范围'));
   if (!isNativeRuntime) { const next = { ...previewState(persona), ...patch };
     if (patch.layout !== undefined) next.enabled = patch.layout !== 'off';
     else if (patch.enabled !== undefined) next.layout = patch.enabled ? 'dual' : 'off';
     preview[persona] = next; return Promise.resolve({ ...preview[persona]! }); }
-  return invoke<ScreenTouchpadState>('screenTouchpads.set', { persona, config: patch.summonPosition !== undefined ? { ...patch, summonPlacementVersion: 1 } : patch });
+  return touchpadWrite<ScreenTouchpadState>('screenTouchpads.set', { persona, config: patch.summonPosition !== undefined ? { ...patch, summonPlacementVersion: 1 } : patch });
 }
 
 /** Save the scene's changed personas in one native settings transaction. */
@@ -156,6 +172,7 @@ export async function screenTouchpadsSaveProfiles(
   patches: Partial<Record<ScreenTouchpadPersona, Partial<ScreenTouchpadConfig>>>,
   expectedProfiles: Partial<Record<ScreenTouchpadPersona, Partial<ScreenTouchpadConfig>>>,
   bootContext?: ScreenTouchpadBootContext,
+  expectedPowerKey?: string,
 ): Promise<ScreenTouchpadProfilesResult> {
   const context = bootContext && captureBootPreferenceWrite({ origin: 'boot-mode', bootContext }).bootContext;
   const entries = Object.entries(patches) as Array<[ScreenTouchpadPersona, Partial<ScreenTouchpadConfig>]>;
@@ -163,10 +180,10 @@ export async function screenTouchpadsSaveProfiles(
       !['disabled', 'elite', 'steamdeck', 'dualsense-edge'].includes(persona) || !patch ||
       !allowedProfilePatch(patch, persona) || !expectedProfiles[persona]))
     throw new Error('触摸预设批次或原配置无效，未保存任何档位');
-  if (isNativeRuntime) return invoke<ScreenTouchpadProfilesResult>('screenTouchpads.saveProfiles', {
+  if (isNativeRuntime) return touchpadWrite<ScreenTouchpadProfilesResult>('screenTouchpads.saveProfiles', {
     profiles: structuredClone(patches), expectedProfiles: structuredClone(expectedProfiles),
     ...(context ? { origin: 'boot-mode', bootContext: context } : {}),
-  });
+  }, expectedPowerKey);
   const staged: Partial<Record<ScreenTouchpadPersona, ScreenTouchpadState>> = {};
   for (const [persona, patch] of entries) {
     const current = previewState(persona), expected = expectedProfiles[persona]!;

@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {begin,compile,verify,receipt,sha,save,run,source,generated} from '../../../fixtures/radial_private/scope.mjs';
+import {stageBudget} from './native-budget.mjs';
 const repo=path.resolve(import.meta.dirname,'../../../..'),args=process.argv.slice(2);
 const shutdown=args.length===4&&args[2]==='--scope'&&args[3]==='shutdown';
 const intent=args.length===4&&args[2]==='--scope'&&args[3]==='shutdown-intent';
@@ -6,6 +7,8 @@ const dispatch=intent||(args.length===4&&args[2]==='--scope'&&args[3]==='shutdow
 assert([2,4].includes(args.length)&&args[0]==='--out'&&path.isAbsolute(args[1])&&(args.length===2||args[2]==='--mutation'||shutdown||dispatch));
 const mutation=shutdown||dispatch?null:args[3]??null;
 assert([null,'skip-retired-create-admission','ignore-destroy-failure'].includes(mutation));
+const preparationStarted=performance.now();
+stageBudget(1);
 const out=path.resolve(args[1]),scope=begin(repo,out,'tools/ymcc_sim/global/monitor-notice-lifecycle/native-lease-selftest.mjs'),started=new Date().toISOString();let state={startedAt:started,status:'OWNED_NATIVE_LEASE_FIXTURE_COMPILING',out,normalYmccStarted:false,manualSleepAcceptanceReady:false,wholeGoalComplete:false};const record=path.join(out,'NATIVE-LEASE-PROCESS.json'),saveState=()=>save(record,state);saveState();try{const fixture=path.join(import.meta.dirname,'native-lease-selftest.cpp'),beforeNative=new Map(),mainFile=path.join(repo,'native/main.cpp'),mainBytes=fs.readFileSync(mainFile),mainText=mainBytes.toString('utf8');const mainSha256=source(scope,mainFile,mainBytes).row.sha256;
  if(shutdown||dispatch){
   const projectionFile=path.join(import.meta.dirname,'notice-root-exit-projection.mjs');
@@ -41,7 +44,12 @@ const out=path.resolve(args[1]),scope=begin(repo,out,'tools/ymcc_sim/global/moni
  const intentIncludes=new Set(['notice-root-intent-cases.inc','notice-root-exit-ipc.inc','notice-root-exit-receiver.inc','notice-root-web-message.inc']);
  function bindQuoted(file){file=fs.realpathSync(file);const key=file.toLowerCase();if(beforeNative.has(key))return;const bytes=fs.readFileSync(file);const sha256=file.startsWith(out+path.sep)?createHash('sha256').update(bytes).digest('hex'):source(scope,file,bytes).row.sha256;beforeNative.set(key,{path:file,sha256});for(const match of bytes.toString('utf8').matchAll(/^\s*#\s*include\s*"([^"]+)"/gm)){if(match[1]==='notice-root-web-registration.inc'||(!dispatch&&match[1]==='notice-root-destroy-fixture.h')||(!intent&&intentIncludes.has(match[1])))continue;const choices=[path.resolve(path.dirname(file),match[1]),path.resolve(out,match[1]),path.resolve(repo,'native',match[1]),path.resolve(repo,'deps/json',match[1]),path.resolve(repo,'deps/webview2/build/native/include',match[1])];const chosen=choices.find(fs.existsSync);assert(chosen,'QUOTED_NATIVE_INPUT_NOT_FOUND '+match[1]);bindQuoted(chosen);}}
  bindQuoted(fixture);state.beforeNativeInputs=[...beforeNative.values()];saveState();
- const exe=await compile(scope,fixture,'NativeNoticeLease.exe');
+ const buildStarted=performance.now();
+ state.phaseMs={preparation:buildStarted-preparationStarted};
+ let exe;
+ source(scope,path.join(import.meta.dirname,'native-budget.mjs'));
+ try{exe=await compile(scope,fixture,'NativeNoticeLease.exe',undefined,stageBudget);}
+ finally{state.phaseMs.build=performance.now()-buildStarted;}
  const graph=JSON.parse(fs.readFileSync(path.join(out,'native-build-graph.json'),'utf8'));
  for(const pin of graph.nativeInputs.filter(x=>x.role==='source')){assert(beforeNative.has(fs.realpathSync(pin.path).toLowerCase()),'COMPILER_SOURCE_NOT_BOUND_BEFORE '+pin.path);assert.equal(beforeNative.get(fs.realpathSync(pin.path).toLowerCase()).sha256,pin.sha256);}
  for(const pin of beforeNative.values())assert.equal(sha(pin.path),pin.sha256,'POST_COMPILE_SOURCE_CHANGED '+pin.path);
@@ -55,7 +63,9 @@ const out=path.resolve(args[1]),scope=begin(repo,out,'tools/ymcc_sim/global/moni
  }
  state.status='OWNED_NATIVE_LEASE_FIXTURE_EXECUTING';state.exe={path:exe,sha256:sha(exe)};saveState();
  const raw=path.join(out,'native-result.json');let execution,rejected=false;
- try{execution=await run(exe,dispatch||shutdown?[raw,`--${args[3]}`]:[raw],{cwd:out,windowsHide:true,timeout:15000,maxBuffer:2e6});}catch(error){execution=error;rejected=true;}
+ const nativeStarted=performance.now();
+ try{execution=await run(exe,dispatch||shutdown?[raw,`--${args[3]}`]:[raw],{cwd:out,windowsHide:true,timeout:stageBudget(15000),maxBuffer:2e6});}catch(error){execution=error;rejected=true;}
+ finally{state.phaseMs.nativeExecution=performance.now()-nativeStarted;}
  fs.writeFileSync(path.join(out,'run.log'),(execution.stdout??'')+(execution.stderr??''),{flag:'wx'});
  state.execution={exitCode:rejected?(Number.isInteger(execution.code)?execution.code:null):0,signal:execution.signal??null,killed:execution.killed??false,
   ...(rejected&&typeof execution.code==='string'?{errorCode:execution.code}:{})};
@@ -102,8 +112,9 @@ const out=path.resolve(args[1]),scope=begin(repo,out,'tools/ymcc_sim/global/moni
    state.exitOwnerBinding.dispatchScope='Exact projected WM_DESTROY case on three real private root HWNDs; other owners mocked; installed app not started';
   }
  }else{
-  assert.equal(result.status,'FAIL');const ids=result.cases.filter(c=>!c.passed).map(c=>c.id);
-  assert(mutation==='skip-retired-create-admission'?ids.includes('retirement-before-create-revokes-native-admission-without-a-window'):ids.includes('first-destroywindow-failure-keeps-owner-for-exact-retirement-retry'));state.expectedNegativeFailures=ids;
+  source(scope,path.join(import.meta.dirname,'native-global.mjs'));
+  const {validateNativeResult}=await import('./native-global.mjs');
+  state.expectedNegativeFailures=validateNativeResult(result,state.execution,mutation).failedCaseIds;
  }
  state.status=intent?'PROJECTED_PRODUCTION_EXIT_INTENT_TO_NOTICE_DESTROY_PASS':dispatch?'PROJECTED_PRODUCTION_WM_DESTROY_DISPATCH_PASS':shutdown?'ACTUAL_CARRIER_SHUTDOWN_OWNED_WINDOWS_TIMER_AND_COM_ABI_PASS':mutation?'NATIVE_LEASE_SINGLE_GUARD_NEGATIVE_DETECTED_ORIGINAL_FAILURES_RETAINED':'ACTUAL_PRODUCTION_CARRIER_HIDDEN_HWND_TIMER_COM_ABI_AND_EXACT_MAIN_LEASE10_PASS';
  state.finishedAt=new Date().toISOString();state.result={path:raw,sha256:sha(raw)};state.counts=result.counts;state.toolProof=verify(scope);state.receipt=receipt(scope,{status:state.status,boundary:result});saveState();

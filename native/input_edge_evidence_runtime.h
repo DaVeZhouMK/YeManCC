@@ -189,7 +189,7 @@ static void inputEdgeUpdateGate(bool wanted,ULONGLONG now) noexcept {
 }
 struct InputEdgeDrainReceipt {
     bool attempted=false,drained=false,enabled=false,emissionAttempted=false;
-    std::uint64_t drainId=0,events=0,overwritten=0,contention=0,lastSequence=0;
+    std::uint64_t drainId=0,events=0,overwritten=0,contention=0,discardedOnConfig=0,lastSequence=0;
     const char* status="not-attempted";
 };
 static std::mutex g_inputEdgeDrainMutex;
@@ -197,7 +197,7 @@ static std::uint64_t g_inputEdgeDrainSequence=0;
 static std::atomic<std::uint64_t> g_inputEdgeDrainContention{0};
 static json inputEdgeDrainReceiptJson(const InputEdgeDrainReceipt& r) {
     return {{"attempted",r.attempted},{"drained",r.drained},{"enabled",r.enabled},{"emissionAttempted",r.emissionAttempted},{"drainId",r.drainId},{"events",r.events},{"overwritten",r.overwritten},{"recorderContention",r.contention},{"lastEventSequence",r.lastSequence},{"status",r.status},
-        {"drainOwnerContentionSinceProcessStart",g_inputEdgeDrainContention.load()},{"durableWriteProven",false},{"scope","This export invocation only. Join drainId to focus-trace.log input-edge-window;missing row or failed drain is a coverage gap,not absence of input."}};
+        {"discardedOnConfig",r.discardedOnConfig},{"drainOwnerContentionSinceProcessStart",g_inputEdgeDrainContention.load()},{"durableWriteProven",false},{"scope","This export invocation only. Join drainId to focus-trace.log input-edge-window;missing row or failed drain is a coverage gap,not absence of input."}};
 }
 static void inputEdgeFlushEvidence(const json& idle,ULONGLONG now,bool force=false,InputEdgeDrainReceipt* receipt=nullptr) noexcept {
     const DWORD saved=GetLastError();
@@ -206,7 +206,7 @@ static void inputEdgeFlushEvidence(const json& idle,ULONGLONG now,bool force=fal
         std::unique_lock<std::mutex> drainOwner(g_inputEdgeDrainMutex,std::try_to_lock);
         if(!drainOwner){g_inputEdgeDrainContention.fetch_add(1,std::memory_order_relaxed);if(receipt)receipt->status="drain-owner-contended";SetLastError(saved);return;}
         const auto snapshot=g_inputEdgeEvents.take();
-        if(receipt){receipt->drained=snapshot.drained;receipt->enabled=snapshot.enabled;receipt->events=snapshot.count;receipt->overwritten=snapshot.overwritten;receipt->contention=snapshot.contention;receipt->lastSequence=snapshot.count?snapshot.events[snapshot.count-1].sequence:0;}
+        if(receipt){receipt->drained=snapshot.drained;receipt->enabled=snapshot.enabled;receipt->events=snapshot.count;receipt->overwritten=snapshot.overwritten;receipt->contention=snapshot.contention;receipt->discardedOnConfig=snapshot.discardedOnConfig;receipt->lastSequence=snapshot.count?snapshot.events[snapshot.count-1].sequence:0;}
         if(!snapshot.drained){if(receipt)receipt->status="recorder-contended";SetLastError(saved);return;}
         static bool previousKeyboard=false,previousMouse=false,haveCoverage=false;
         static std::uint64_t previousEpoch=0;
@@ -214,20 +214,54 @@ static void inputEdgeFlushEvidence(const json& idle,ULONGLONG now,bool force=fal
         const bool coverageChanged=!haveCoverage||keyboard!=previousKeyboard||mouse!=previousMouse;
         if(!snapshot.enabled&&!snapshot.count&&!snapshot.discardedOnConfig){if(receipt)receipt->status="diagnostics-disabled";SetLastError(saved);return;}
         if(!force&&!coverageChanged&&!snapshot.count&&!snapshot.overwritten&&!snapshot.contention&&!snapshot.discardedOnConfig){if(receipt)receipt->status="empty-unchanged-window";SetLastError(saved);return;}
+        const auto keyboardError=g_inputEdgeKeyboardError.load(),mouseError=g_inputEdgeMouseError.load();
+        const auto postFailures=g_inputEdgeHookPostsFailed.load(),logFailures=g_inputEdgeLogFailures.load();
+        const bool keepScope=force||receipt||coverageChanged||snapshot.epoch!=previousEpoch||!snapshot.enabled||!snapshot.count||
+            snapshot.overwritten||snapshot.contention||snapshot.discardedOnConfig||keyboardError||mouseError||postFailures||logFailures;
+        using Channel=ymcc::inputEdges::Channel;
+        const bool compactItems=!keepScope && std::all_of(snapshot.events.begin(),snapshot.events.begin()+snapshot.count,[](const auto& e){
+            if(e.foreground.attempted||e.source||e.requested||e.returned||e.inputIndex)return false;
+            switch(e.channel){
+            case Channel::HookKeyboard:return !e.device&&!e.wheel;
+            case Channel::RawKeyboard:return !e.eventTime&&!e.wheel;
+            case Channel::HookMouse:return !e.device&&!e.down&&e.code==e.message;
+            case Channel::RawMouse:return !e.eventTime&&!e.scan&&!e.message&&!e.down&&e.code==e.flags;
+            default:return false;
+            }
+        });
+        std::size_t steadyForegroundCount=0;
+        bool foregroundBoundary=false;
+        if(!keepScope&&!compactItems)for(std::size_t i=0;i<snapshot.count;++i){const auto& e=snapshot.events[i];const auto& f=e.foreground;
+            if(!f.attempted)continue;
+            if(e.channel!=Channel::HookKeyboard||!(e.flags&0x10u)||!ymcc::inputEdges::gamepadNavigationVirtualKey(e.code)||
+                !f.before||f.before!=f.after||!f.pidKnown||!f.pid){foregroundBoundary=true;break;}
+            ++steadyForegroundCount;
+        }
+        const bool sharedForegroundDefaults=!foregroundBoundary&&steadyForegroundCount>1;
         auto events=json::array();auto devices=json::array();unsigned nameBudget=4;
         std::array<std::uintptr_t,4> named{};std::size_t namedCount=0;
         for(std::size_t i=0;i<snapshot.count;++i){const auto& e=snapshot.events[i];
             const char* channel=e.channel==ymcc::inputEdges::Channel::HookKeyboard?"passive-keyboard-hook":e.channel==ymcc::inputEdges::Channel::RawKeyboard?"raw-keyboard":e.channel==ymcc::inputEdges::Channel::HookMouse?"passive-mouse-hook":e.channel==ymcc::inputEdges::Channel::RawMouse?"raw-mouse":"YMCC-self-send-return";
             events.push_back({{"channel",channel},{"tick",e.tick},{"sequence",e.sequence},{"powerGeneration",e.powerGeneration},{"deviceGeneration",e.deviceGeneration},
-                {"deviceHandle",e.device},{"code",e.code},{"scan",e.scan},{"flags",e.flags},{"message",e.message},{"eventTime32",e.eventTime},{"extraInfo",e.extraInfo},
-                {"down",e.down},{"wheelDelta",e.wheel},{"sourceId",e.source},{"requestedInputs",e.requested},{"returnedInputs",e.returned},{"inputIndex",e.inputIndex}});
+                {"flags",e.flags},{"extraInfo",e.extraInfo}});
+            const bool hook=e.channel==Channel::HookKeyboard||e.channel==Channel::HookMouse;
+            const bool keyboardItem=e.channel==Channel::HookKeyboard||e.channel==Channel::RawKeyboard;
+            auto& item=events.back();
+            if(!compactItems||!hook)item["deviceHandle"]=e.device;
+            if(!compactItems||keyboardItem)item["code"]=e.code;
+            if(!compactItems||e.channel!=Channel::RawMouse){item["scan"]=e.scan;item["message"]=e.message;}
+            if(!compactItems||hook)item["eventTime32"]=e.eventTime;
+            if(!compactItems||keyboardItem)item["down"]=e.down;
+            if(!compactItems||!keyboardItem)item["wheelDelta"]=e.wheel;
+            if(!compactItems)events.back().update({{"sourceId",e.source},{"requestedInputs",e.requested},
+                {"returnedInputs",e.returned},{"inputIndex",e.inputIndex}});
             if(e.foreground.attempted){const auto& f=e.foreground;
-                events.back()["injectedGamepadForeground"]={{"version",1},{"capturePhase","event-callback"},
-                    {"windowBefore",f.before},{"windowAfter",f.after},{"pidKnown",f.pidKnown},
+                auto& foreground=item["injectedGamepadForeground"];
+                foreground={{"windowBefore",f.before},{"windowAfter",f.after},{"pidKnown",f.pidKnown},
                     {"foregroundPid",f.pidKnown?json(f.pid):json(nullptr)},
                     {"foregroundPidReadError",f.before&&!f.pidKnown?json(f.error):json(nullptr)},
-                    {"sameWindowAcrossPidQuery",f.before&&f.pidKnown?json(f.before==f.after):json(nullptr)},
-                    {"senderPidProven",false},{"consumerReceiptProven",false}};
+                    {"sameWindowAcrossPidQuery",f.before&&f.pidKnown?json(f.before==f.after):json(nullptr)}};
+                if(!sharedForegroundDefaults)foreground.update(ymcc::inputEdgeLogScope::foregroundDefaults());
             }
             if(e.device&&namedCount<named.size()&&std::find(named.begin(),named.begin()+namedCount,e.device)==named.begin()+namedCount){
                 ymcc::keyboardEvents::Event origin{};origin.device=e.device;origin.deviceGeneration=e.deviceGeneration;origin.tick=e.tick;
@@ -235,16 +269,15 @@ static void inputEdgeFlushEvidence(const json& idle,ULONGLONG now,bool force=fal
             }
         }
         const auto drainId=++g_inputEdgeDrainSequence;
-        const auto keyboardError=g_inputEdgeKeyboardError.load(),mouseError=g_inputEdgeMouseError.load();
-        const auto postFailures=g_inputEdgeHookPostsFailed.load(),logFailures=g_inputEdgeLogFailures.load();
         json row={{"schemaVersion",ymcc::inputEdgeLogScope::rowSchema},{"drainId",drainId},{"drainTick",now},{"configEpoch",snapshot.epoch},{"enabled",snapshot.enabled},{"events",std::move(events)},{"rawDeviceNamesAtDrain",std::move(devices)},
             {"capacity",ymcc::inputEdges::capacity},{"overwrittenOldest",snapshot.overwritten},{"droppedContention",snapshot.contention},{"discardedOnConfig",snapshot.discardedOnConfig},{"coalescedRepeatDowns",snapshot.repeats},
             {"passiveKeyboardHookInstalledCached",keyboard},{"passiveMouseHookInstalledCached",mouse},{"keyboardHookInstallError",keyboardError},{"mouseHookInstallError",mouseError},
             {"lastKeyboardHookTick",g_inputEdgeLastKeyboardTick.load()},{"lastMouseButtonHookTick",g_inputEdgeLastMouseTick.load()},{"hookCallbacksSinceProcessStart",g_inputEdgeHookCallbacks.load()},{"rawCallbacksSinceProcessStart",g_inputEdgeRawCallbacks.load()},
             {"hookPostFailures",postFailures},{"logFailures",logFailures},{"mouseMoveObservationsCoordinatesOmitted",g_inputEdgeMouseMoves.load()},{"selfUnicodeInputsContentsOmitted",g_inputEdgeUnicodeOmitted.load()},
             {"completeSystemCoverage",false},{"externalSenderPidKnown",false},{"unicodePacketScanContentsOmitted",true},{"textDecoded",false},{"mouseCoordinatesRetained",false}};
-        const bool keepScope=force||receipt||coverageChanged||snapshot.epoch!=previousEpoch||!snapshot.enabled||!snapshot.count||
-            snapshot.overwritten||snapshot.contention||snapshot.discardedOnConfig||keyboardError||mouseError||postFailures||logFailures;
+        if(snapshot.repeatsSinceRecorderStart)row["coalescedRepeatDownsSinceRecorderStart"]=snapshot.repeatsSinceRecorderStart;
+        if(compactItems)row["edgeItemScopeSchema"]=2;
+        if(sharedForegroundDefaults)row[ymcc::inputEdgeLogScope::foregroundDefaultsField]=ymcc::inputEdgeLogScope::foregroundDefaults();
         if(keepScope)row.update(ymcc::inputEdgeLogScope::fields());
         else row[ymcc::inputEdgeLogScope::marker]=ymcc::inputEdgeLogScope::version;
         for(const char* key:{"hostRunId","hostEpoch","hostPersona","hostProcessPresent","samplePowerGeneration","recentStopSignalContext"})if(idle.contains(key))row[key]=idle[key];

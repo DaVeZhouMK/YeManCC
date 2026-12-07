@@ -21,7 +21,7 @@ const powerPaused = ref(batteryPowerPaused(getSharedPowerLifecycle()));
 let readFailures = 0, refreshQueued = false, powerGeneration = 0;
 let readyReadRepairSpent = false;
 let powerSuspendSerial: number | undefined, powerNotificationSequence: number | undefined;
-let pendingRead: AbortController | undefined;
+let pendingRead: { controller: AbortController; confirmed?: SharedPowerLifecycleSnapshot } | undefined;
 let applyPreflightEpoch: number | undefined;
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
@@ -88,11 +88,11 @@ function requestRead() {
 async function refresh(source: Extract<BatteryChargeReadSource, `settings-${string}`> = 'settings-edge') {
   if (!active || loading.value || applyBlocksRead()) return;
   const epoch = generation;
-  const owner = new AbortController();
+  const owner: NonNullable<typeof pendingRead> = { controller: new AbortController() };
   pendingRead = owner;
   refreshQueued = false; loading.value = true; stopTimer();
   try {
-    const next = await batteryCharge.get(owner.signal, source);
+    const next = await batteryCharge.get(owner.controller.signal, source);
     if (active && generation === epoch) {
       accept(next); error.value = preferenceWarning.value;
       // Known unsupported hardware stays idle. An unknown transport/host or a
@@ -110,7 +110,7 @@ async function refresh(source: Extract<BatteryChargeReadSource, `settings-${stri
       pendingRead = undefined;
       loading.value = false;
       if (active && generation !== epoch) requestRead();
-      else scheduleRead();
+      else if (!owner.confirmed || refreshQueued || !repairExhaustedRead(owner.confirmed)) scheduleRead();
     }
   }
 }
@@ -177,9 +177,22 @@ function retireRead() {
   const retired = pendingRead;
   pendingRead = undefined;
   loading.value = false;
-  retired.abort();
+  retired.controller.abort();
 }
 function appeared() { if (!active) activate(); else if (!loading.value && !busy.value) requestRead(); }
+function repairExhaustedRead(snapshot: SharedPowerLifecycleSnapshot) {
+  if (!active || powerPaused.value || batteryPowerPaused(snapshot) || busy.value || readyReadRepairSpent ||
+      snapshot.generation !== powerGeneration || snapshot.suspendSerial !== powerSuspendSerial ||
+      snapshot.observedNotificationSequence !== powerNotificationSequence) return false;
+  if (pendingRead) {
+    if (readFailures === retryDelays.length) pendingRead.confirmed = snapshot;
+    return false;
+  }
+  if (readFailures <= retryDelays.length) return false;
+  readyReadRepairSpent = true;
+  void refresh('settings-retry');
+  return true;
+}
 onMounted(() => {
   let observedPower='';
   let observedAdmissionRevision: number | undefined;
@@ -197,11 +210,7 @@ onMounted(() => {
       (pendingRead !== undefined || busy.value);
     powerNotificationSequence = sequence;
     if(next===observedPower&&!admissionChanged&&!retireNotificationWork){
-      if(notificationAdvanced&&active&&!powerPaused.value&&!busy.value&&!loading.value&&
-          readFailures>retryDelays.length&&!readyReadRepairSpent){
-        readyReadRepairSpent=true;
-        void refresh('settings-retry');
-      }
+      if(notificationAdvanced)repairExhaustedRead(snapshot);
       return;
     }
     observedPower=next;
@@ -212,7 +221,7 @@ onMounted(() => {
     powerPaused.value=batteryPowerPaused(snapshot);
     if(powerPaused.value||scopeChanged||admissionChanged||retireNotificationWork){suspend();retireRead();}
     if(!powerPaused.value)appeared();
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: repairExhaustedRead });
   stopVisibility = onUiVisibilityChange(({ documentVisible, nativeWindowVisible }) => {
     if (documentVisible && nativeWindowVisible) activate(); else suspend();
   });

@@ -1,11 +1,18 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 
 namespace ymcc::sleeppower {
 inline constexpr unsigned kernelCycleReadLimit=8;
+// On Win5, an idle reason-12 506 can open a screen-off segment without
+// entering sleep. Actual Native Suspend/S4 receipts have their own path.
+inline constexpr bool isKernelDisplayIdleEntry(int reason) noexcept { return reason==12; }
+inline constexpr bool kernelEntryMayRevokeControl(int reason) noexcept {
+    return reason>=0 && !isKernelDisplayIdleEntry(reason);
+}
 // Diagnostic attribution only. A power-source transition can start a new segment.
 inline constexpr bool longScreenOffEntryReason(int reason,bool continuingAcSegment) noexcept {
     return reason==5 || reason==12 || (!continuingAcSegment&&reason==28);
@@ -55,7 +62,7 @@ inline bool completedKernelCycle(const KernelCycleSample& entry,const KernelCycl
     return !exit.continuing && enteredKernelCycle(entry,exit,earlyWindowMs);
 }
 
-enum class KernelCycleResult { Unknown, Completed, ManualWake, SystemWake, EnteredInProgress };
+enum class KernelCycleResult { Unknown, Completed, ManualWake, SystemWake, EnteredInProgress, UnclassifiedExit };
 struct OriginalKernelCycle {
     std::uint64_t entry=0;
     KernelCycleResult result=KernelCycleResult::Unknown;
@@ -67,28 +74,33 @@ struct KernelWakeRecord {
     std::uint64_t at=0;
     int id=0,reason=-1,target=-1;
     bool completed=false;
+    KernelCycleIdentity identity{};
 };
 class KernelWakeReadback {
     std::uint64_t entry_,boundary_;
-    bool matched_=false,ambiguous_=false;
+    bool matched_=false,cycleAmbiguous_=false,latestAmbiguous_=false;
+    KernelCycleIdentity entryIdentity_{};
     KernelWakeRecord latest_{};
 public:
     KernelWakeReadback(std::uint64_t entry,std::uint64_t boundary) noexcept : entry_(entry),boundary_(boundary) {}
     bool observe(KernelWakeRecord event) noexcept {
-        if(!event.at){ambiguous_=true;return false;}
+        if(!event.at){cycleAmbiguous_=true;return false;}
         if(event.id==506){
-            if(event.at>entry_||(event.at==entry_&&matched_))ambiguous_=true;
-            if(event.at==entry_)matched_=true;
+            if(event.at>entry_||(event.at==entry_&&matched_))cycleAmbiguous_=true;
+            if(event.at==entry_){matched_=true;entryIdentity_=event.identity;}
             return false;
         }
         if(event.at<=entry_||event.at<=boundary_)return false;
-        if(event.at>latest_.at){latest_=event;return true;}
-        if(event.at==latest_.at)ambiguous_=true;
+        if(event.at>latest_.at){latest_=event;latestAmbiguous_=false;return true;}
+        if(event.at==latest_.at)latestAmbiguous_=true;
         return false;
     }
     KernelWakeRecord result(std::uint64_t now) const noexcept {
-        if(!matched_||ambiguous_||!latest_.at||latest_.at>now||now-latest_.at>60000ULL*10000)return {};
-        if((latest_.id==107&&latest_.target==5)||(latest_.id==507&&latest_.completed))return latest_;
+        if(!matched_||cycleAmbiguous_||latestAmbiguous_||!latest_.at||latest_.at>now||now-latest_.at>60000ULL*10000)return {};
+        if(latest_.id==107&&latest_.target==5)return latest_;
+        if(latest_.id==507&&latest_.completed&&
+           sameKnownKernelId(entryIdentity_.boot,latest_.identity.boot)&&
+           sameKnownKernelId(entryIdentity_.scenarioV2,latest_.identity.scenarioV2))return latest_;
         return {};
     }
 };
@@ -112,6 +124,10 @@ public:
             if(exit.at<entry.at)continue;
             if(exit.reason==1)return {entry.at,KernelCycleResult::ManualWake};
             if(exit.reason==20)out.result=KernelCycleResult::SystemWake;
+            else if(exit.reason<0){
+                if(out.result==KernelCycleResult::Unknown||out.result==KernelCycleResult::EnteredInProgress)
+                    out.result=KernelCycleResult::UnclassifiedExit;
+            }
             else if((out.result==KernelCycleResult::Unknown||out.result==KernelCycleResult::EnteredInProgress)&&
                     completedKernelCycle(entry,exit,earlyWindowMs))
                 out.result=KernelCycleResult::Completed;
@@ -125,10 +141,22 @@ public:
 // Callback identity is captured before rendering. Keep older valid exits
 // available until their matching entry and parser result have both arrived.
 class KernelCycleObservations {
+public:
+    struct ScreenOffExit {
+        std::uint64_t at=0,generation=0,totalUs=0,screenOffUs=0;
+        int reason=-1;
+        std::optional<bool> audioPlaying;
+        std::optional<std::uint64_t> audioPlaybackUs;
+    };
+    struct ScreenOffPair { KernelCycleSample entry; ScreenOffExit exit; };
+private:
     using Samples=std::array<KernelCycleSample,kernelCycleReadLimit>;
     mutable std::mutex mutex_;
     Samples entries_{},exits_{},completedExits_{},continuingExits_{};
+    KernelCycleSample controlSuspendEntry_{};
+    std::atomic<std::uint64_t> controlSuspendEntryAt_{0};
     KernelCycleSample latestExit_{},latestUnclassifiedExit_{};
+    ScreenOffExit pendingScreenOffExit_{};
     std::uint64_t lastLongScreenOffReported_=0,lastBriefSleepScreenOffReported_=0,unknownBoundaryGeneration_=0;
     static bool newer(KernelCycleSample a,KernelCycleSample b) noexcept {
         return a.at>b.at||(a.at==b.at&&a.generation>b.generation);
@@ -144,15 +172,36 @@ class KernelCycleObservations {
 public:
     struct Latest { KernelCycleSample entry,exit; };
     Latest latest() const noexcept {std::lock_guard lock(mutex_);return {entries_.front(),latestExit_};}
+    bool unclassifiedExitSupersedes(std::uint64_t origin,std::uint64_t classifiedAt) const noexcept {
+        std::lock_guard lock(mutex_);
+        return origin&&latestUnclassifiedExit_.at>=origin&&
+            latestUnclassifiedExit_.at>=(classifiedAt?classifiedAt:latestExit_.at);
+    }
+    bool controlSuspendEntryCurrent(std::uint64_t generation,std::uint64_t originalAt) const noexcept {
+        std::lock_guard lock(mutex_);
+        return generation&&originalAt&&controlSuspendEntry_.generation==generation&&controlSuspendEntry_.at==originalAt;
+    }
+    std::uint64_t latestControlSuspendEntryAt() const noexcept {
+        return controlSuspendEntryAt_.load(std::memory_order_acquire);
+    }
     void reset() noexcept {
         std::lock_guard lock(mutex_);entries_={};exits_={};completedExits_={};continuingExits_={};latestExit_={};latestUnclassifiedExit_={};
         lastLongScreenOffReported_=lastBriefSleepScreenOffReported_=unknownBoundaryGeneration_=0;
+        pendingScreenOffExit_={};
+        controlSuspendEntry_={};
+        controlSuspendEntryAt_.store(0,std::memory_order_release);
     }
     void record(int id,KernelCycleSample sample) noexcept {
         if((id!=506&&id!=507&&id!=107)||!sample.generation)return;
         std::lock_guard lock(mutex_);
         if(!sample.at){if(sample.generation>unknownBoundaryGeneration_)unknownBoundaryGeneration_=sample.generation;return;}
-        if(id==506)insert(entries_,sample);
+        if(id==506){
+            insert(entries_,sample);
+            if(kernelEntryMayRevokeControl(sample.reason)&&newer(sample,controlSuspendEntry_)){
+                controlSuspendEntry_=sample;
+                controlSuspendEntryAt_.store(sample.at,std::memory_order_release);
+            }
+        }
         else if(id==507) {
             insert(exits_,sample);
             auto& latest=sample.reason>=0?latestExit_:latestUnclassifiedExit_;
@@ -177,6 +226,13 @@ public:
            !continuing.at||continuing.at>=tail.at||tail.at-continuing.at>maxReentryGap||
            !origin.at||origin.at>=continuing.at||(origin.reason!=1&&origin.reason!=3)||origin.generation!=prior||
            exits_[2].at>=origin.at)return {};
+        auto boot=origin.identity.boot;
+        for(const auto* sample:{&continuing,&tail,&last}){
+            if(!sameKnownKernelId(boot,sample->identity.boot))return {};
+            if(!boot)boot=sample->identity.boot;
+        }
+        if(!sameKnownKernelId(origin.identity.scenarioV2,continuing.identity.scenarioV2)||
+           !sameKnownKernelId(tail.identity.scenarioV2,last.identity.scenarioV2))return {};
         for(const auto& parsed:continuingExits_)
             if(parsed.at==continuing.at&&parsed.generation==prior&&parsed.reason==55&&
                enteredKernelCycle(origin,parsed,earlyWindowMs))return origin;
@@ -239,10 +295,10 @@ public:
         }
         return {};
     }
-    KernelCycleSample claimLongScreenOffExit(std::uint64_t at,std::uint64_t generation,int reason,
+private:
+    KernelCycleSample claimLongScreenOffExitLocked(std::uint64_t at,std::uint64_t generation,int reason,
                                              std::uint64_t totalUs,std::uint64_t systemWake,
                                              bool continuingAcSegment=false) noexcept {
-        std::lock_guard lock(mutex_);
         if(!generation||at<=lastLongScreenOffReported_||reason<0||reason==20||latestExit_.at!=at||
            latestExit_.generation!=generation||latestExit_.reason!=reason||!newer(latestExit_,latestUnclassifiedExit_))return {};
         auto entry=entries_.front();
@@ -268,6 +324,36 @@ public:
         if((elapsedUs>totalUs?elapsedUs-totalUs:totalUs-elapsedUs)>maxSkewUs)return {};
         lastLongScreenOffReported_=at;
         return entry;
+    }
+public:
+    KernelCycleSample claimLongScreenOffExit(std::uint64_t at,std::uint64_t generation,int reason,
+                                             std::uint64_t totalUs,std::uint64_t systemWake,
+                                             bool continuingAcSegment=false) noexcept {
+        std::lock_guard lock(mutex_);
+        return claimLongScreenOffExitLocked(at,generation,reason,totalUs,systemWake,continuingAcSegment);
+    }
+    ScreenOffPair observeFinalScreenOffExit(ScreenOffExit exit,std::uint64_t systemWake) noexcept {
+        std::lock_guard lock(mutex_);
+        if(exit.at!=latestExit_.at||exit.generation!=latestExit_.generation||
+           exit.reason!=latestExit_.reason||exit.at<=lastLongScreenOffReported_)return {};
+        const auto entry=claimLongScreenOffExitLocked(exit.at,exit.generation,exit.reason,exit.totalUs,systemWake);
+        if(entry.at){pendingScreenOffExit_={};return {entry,exit};}
+        // An older entry can arrive after the final exit. Retain only the latest
+        // diagnostic as long as no newer entry or unknown boundary forbids pairing.
+        if(entries_.front().at<exit.at&&systemWake<exit.at&&unknownBoundaryGeneration_<exit.generation)
+            pendingScreenOffExit_=exit;
+        return {};
+    }
+    ScreenOffPair completeFinalScreenOffExit(std::uint64_t at,std::uint64_t generation,
+                                              std::uint64_t systemWake) noexcept {
+        std::lock_guard lock(mutex_);
+        const auto exit=pendingScreenOffExit_;
+        if(!exit.at||entries_.front().at!=at||entries_.front().generation!=generation||
+           generation!=exit.generation)return {};
+        const auto entry=claimLongScreenOffExitLocked(exit.at,exit.generation,exit.reason,exit.totalUs,systemWake);
+        if(!entry.at)return {};
+        pendingScreenOffExit_={};
+        return {entry,exit};
     }
     KernelCycleSample claimBriefSleepScreenOffExit(std::uint64_t at,std::uint64_t generation,
                                                    std::uint64_t totalUs,std::uint64_t systemWake) noexcept {

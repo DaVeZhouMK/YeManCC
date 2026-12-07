@@ -27,7 +27,7 @@ import ControllerCalibrationCard from '@/components/ControllerCalibrationCard.vu
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtectionActive, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
 import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
@@ -84,14 +84,21 @@ let channelStatusMounted = false;
 let channelWasInactive = false;
 let channelPower: SharedPowerLifecycleSnapshot | null = null;
 let channelPowerReady = false;
-let channelRead: AbortController | null = null;
+let channelRead: { controller: AbortController; rechecked: boolean } | null = null;
 let channelReadFailed = false, channelRepairSpent = false;
 const oemUsage = ref<OemInputUsage | null>(null);
 const observedOemKeys = ref<string[]>([]);
 function retireChannelRead(): void {
   const old = channelRead;
   channelRead = null;
-  old?.abort();
+  old?.controller.abort();
+}
+function repairPhysicalChannelRead(): void {
+  if (!channelStatusMounted || !controllerActive || !channelPowerReady || channelRead || !channelReadFailed || channelRepairSpent) return;
+  const scope = sharedPowerOperationKey(channelPower);
+  if (!scope || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) return;
+  channelRepairSpent = true;
+  void readPhysicalChannelCapabilities();
 }
 // Presentation reads only the existing OEM catalog/source state. No sensor
 // enumeration, remapping, target creation or settings write is added here.
@@ -99,21 +106,30 @@ async function readPhysicalChannelCapabilities(): Promise<void> {
   if (!channelStatusMounted || !controllerActive || !channelPowerReady) return;
   retireChannelRead();
   channelReadFailed = false;
-  const owner = channelRead = new AbortController();
+  const owner = channelRead = { controller: new AbortController(), rechecked: false };
+  const options = { signal: owner.controller.signal, timeoutMs: 3000 };
   const current = () => channelRead === owner && channelStatusMounted && controllerActive && channelPowerReady;
   try {
-    const raw = await invoke<unknown>('oem.keys.status', {}, { signal: owner.signal });
+    const raw = await invoke<unknown>('oem.keys.status', {}, options);
     if (!current()) return;
     const usage = normalizeOemInputUsage(raw);
     oemUsage.value = usage;
-    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}, { signal: owner.signal }));
+    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}, options));
     if (!current()) return;
     if (!state.supported) { physicalBackButtons.value = null; physicalBackButtonsCaptured.value = null; return; }
     const keys = state.keys.filter(key => key.backIndex !== null);
     physicalBackButtons.value = keys.length;
     physicalBackButtonsCaptured.value = keys.filter(key => key.captureImplemented !== false).length;
   } catch { if (current()) { oemUsage.value = null; channelReadFailed = true; } }
-  finally { if (channelRead === owner) channelRead = null; }
+  finally {
+    if (channelRead === owner) {
+      channelRead = null;
+      if (channelReadFailed && !channelRepairSpent) {
+        if (owner.rechecked) repairPhysicalChannelRead();
+        else requestSharedPowerLifecycleReconcile('oem-channel-status-read-failed');
+      }
+    }
+  }
 }
 const externalPriorityRuntime = ref<ExternalPriorityRuntimeState | null>(null);
 type ControllerRuntimeReceipt = {
@@ -122,6 +138,7 @@ type ControllerRuntimeReceipt = {
   output: VirtualOutputRuntimeState | null;
 };
 let pendingControllerRuntime: ControllerRuntimeReceipt | null = null;
+let lastReadyControllerScope: SharedPowerWriteScope | null = null;
 const powerReceiptFloor = (power: SharedPowerLifecycleSnapshot | null) =>
   [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
 function applyControllerRuntime(receipt: ControllerRuntimeReceipt): void {
@@ -139,14 +156,18 @@ function observeControllerRuntime(wire: unknown, priority: ExternalPriorityRunti
     applyControllerRuntime(receipt);
     return;
   }
-  // The device receipt can precede its public Ready. Retain only a strictly
-  // later scope; a cached receipt from a closed gate cannot grant admission.
+  // The device receipt can overtake the matching Ready publication.
+  // Never reuse a receipt from a scope whose Ready was already withdrawn.
   const floor = powerReceiptFloor(power);
-  if (scope.some((n,i) => n < floor[i]) || scope.every((n,i) => n === floor[i]) ||
+  const atFloor = scope.every((n,i) => n === floor[i]);
+  const awaitingReady = power?.phase === 'resuming' ||
+    (power?.phase === 'ready' && power.known === true && power.notificationPending === true);
+  if (scope.some((n,i) => n < floor[i]) ||
+      (atFloor && (!awaitingReady || lastReadyControllerScope?.every((n,i) => n === scope[i]))) ||
       pendingControllerRuntime?.scope.some((n,i) => n > scope[i])) return;
   const alreadyRequested = pendingControllerRuntime?.scope.every((n,i) => n === scope[i]);
   pendingControllerRuntime = receipt;
-  if (!alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
+  if (!atFloor && !alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
 }
 const externalControllerPriority = ref(false);
 const externalPriorityBusy = ref(false);
@@ -555,6 +576,7 @@ onMounted(() => {
     channelPower = state;
     channelPowerReady = isUiPowerReady(state) && state.scopeReadbackPending !== true;
     const nextRuntimeScope = channelPowerReady ? sharedPowerOperationKey(state) : undefined;
+    if (nextRuntimeScope) lastReadyControllerScope = sharedPowerWriteScope(state);
     if (!nextRuntimeScope || nextRuntimeScope !== sharedPowerOperationKey(previous)) {
       externalPriorityRuntime.value = null;
       virtualOutputRuntime.value = null;
@@ -562,8 +584,9 @@ onMounted(() => {
     if (pendingControllerRuntime) {
       const pending = pendingControllerRuntime;
       const floor = powerReceiptFloor(state);
-      if (pending.scope.some((n,i) => n < floor[i])) pendingControllerRuntime = null;
-      else if (nextRuntimeScope && pending.scope.every((n,i) => n === floor[i])) {
+      const atFloor = pending.scope.every((n,i) => n === floor[i]);
+      if (pending.scope.some((n,i) => n < floor[i]) || (atFloor && state.phase === 'suspended')) pendingControllerRuntime = null;
+      else if (nextRuntimeScope && atFloor) {
         pendingControllerRuntime = null;
         applyControllerRuntime(pending);
       }
@@ -586,7 +609,13 @@ onMounted(() => {
       if (repairChannel) channelRepairSpent = true;
       void readPhysicalChannelCapabilities();
     }
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: state => {
+    if (!channelStatusMounted || !controllerActive || !channelPowerReady || channelRepairSpent) return;
+    const scope = sharedPowerOperationKey(state);
+    if (!scope || scope !== sharedPowerOperationKey(channelPower) || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) return;
+    if (channelRead) channelRead.rechecked = true;
+    else repairPhysicalChannelRead();
+  } });
   stopPhysicalGyro = on<{ sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry', state => {
     if (!controllerActive || !channelPowerReady || !displayTargetEnabled.value) return;
     // Existing virtual telemetry only; native mode never starts a gyro query.
@@ -641,6 +670,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   channelStatusMounted = false; retireChannelRead(); releaseShortcutRuntime(); stopChannelPower?.(); stopChannelPower = null;
   pendingControllerRuntime = null;
+  lastReadyControllerScope = null;
   stopPhysicalGyro?.();
   setGyroTelemetryInterest(physicalGyroSupported, false);
   stopOemObserved?.();

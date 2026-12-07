@@ -21,6 +21,7 @@ internal interface ISuperXKernelChannel : IDisposable
 {
     void Open(string path);
     SuperXIoResult Ioctl(uint code,byte[] input);
+    SuperXIoResult IoctlRead(uint code,byte[] input,byte[] output)=>throw new NotSupportedException();
 }
 
 // Source-exact firmware limit writer. No generic EC address or bypass setter is exposed.
@@ -123,6 +124,9 @@ internal sealed class SuperXNativeKernelChannel : ISuperXKernelChannel
     [DllImport("kernel32.dll",SetLastError=true)]
     [return:MarshalAs(UnmanagedType.Bool)]
     static extern bool DeviceIoControl(SafeFileHandle handle,uint code,byte[] input,uint inputBytes,IntPtr output,uint outputBytes,out uint returned,IntPtr overlapped);
+    [DllImport("kernel32.dll",EntryPoint="DeviceIoControl",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool DeviceIoControlRead(SafeFileHandle handle,uint code,byte[] input,uint inputBytes,[Out] byte[] output,uint outputBytes,out uint returned,IntPtr overlapped);
     [DllImport("kernel32.dll",SetLastError=true)]
     [return:MarshalAs(UnmanagedType.Bool)]
     static extern bool CloseHandle(IntPtr handle);
@@ -153,6 +157,16 @@ internal sealed class SuperXNativeKernelChannel : ISuperXKernelChannel
             if(code!=SuperXCheckedLpcSession.LoadIoctl&&code!=SuperXCheckedLpcSession.ExecuteIoctl)throw new IOException("驱动命令超出固定接口");
             bool ok=DeviceIoControl(reference,code,input,checked((uint)input.Length),IntPtr.Zero,0,out uint returned,IntPtr.Zero);
             int error=ok?0:Marshal.GetLastWin32Error();return new(ok,returned,error);
+        }
+    }
+    public SuperXIoResult IoctlRead(uint code,byte[] input,byte[] output)
+    {
+        lock(gate)
+        {
+            if(stopped||raw==IntPtr.Zero||reference is null)throw new IOException("PawnIO channel is closed");
+            if(code!=SuperXCheckedLpcSession.ExecuteIoctl||output.Length!=sizeof(long))throw new IOException("Unexpected fixed LPC read interface");
+            bool ok=DeviceIoControlRead(reference,code,input,checked((uint)input.Length),output,sizeof(long),out uint returned,IntPtr.Zero);
+            return new(ok,returned,ok?0:Marshal.GetLastWin32Error());
         }
     }
     public void Dispose()
@@ -209,16 +223,20 @@ internal sealed class SuperXCheckedLpcSession : ISuperXPortSession
         if(!result.Ok)throw new IOException("PawnIO 未确认"+stage,new Win32Exception(result.Error));
         if(result.Returned!=0)throw new IOException("PawnIO 返回长度与固定无输出接口不符："+stage);
     }
+    static byte[] Packet(string command,long[] arguments)
+    {
+        byte[] packet=new byte[32+arguments.Length*8];
+        var name=Encoding.ASCII.GetBytes(command);if(name.Length>31)throw new IOException("Invalid fixed LPC command name");
+        name.CopyTo(packet,0);
+        for(int i=0;i<arguments.Length;i++)BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(32+i*8,8),arguments[i]);
+        return packet;
+    }
     void Call(string command,params long[] arguments)
     {
         EnsureLoaded();
         try
         {
-            byte[] packet=new byte[32+arguments.Length*8];
-            var name=Encoding.ASCII.GetBytes(command);if(name.Length>31)throw new IOException("固定命令名称超长");
-            name.CopyTo(packet,0);
-            for(int i=0;i<arguments.Length;i++)BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(32+i*8,8),arguments[i]);
-            Check(kernel!.Ioctl(ExecuteIoctl,packet),command);
+            Check(kernel!.Ioctl(ExecuteIoctl,Packet(command,arguments)),command);
         }
         catch{faulted=true;throw;}
     }
@@ -232,6 +250,29 @@ internal sealed class SuperXCheckedLpcSession : ISuperXPortSession
         if(port!=0x4e&&port!=0x4f)throw new IOException("Super X 端口超出固定接口");
         if(!slotSelected)throw new IOException("未确认选择固定 LpcIO 槽位，禁止端口写入");
         Call("ioctl_pio_outb",port,value);
+    }
+    internal byte ReadGpdDataPort()
+    {
+        if(!slotSelected)throw new IOException("LpcIO slot has not been selected");
+        EnsureLoaded();
+        try
+        {
+            var output=new byte[sizeof(long)];
+            var result=kernel!.IoctlRead(ExecuteIoctl,Packet("ioctl_pio_inb",[0x4f]),output);
+            if(!result.Ok)throw new IOException("PawnIO did not confirm the GPD charge read",new Win32Exception(result.Error));
+            if(result.Returned!=sizeof(long))throw new IOException("Unexpected PawnIO GPD read length");
+            long raw=BinaryPrimitives.ReadInt64LittleEndian(output);
+            if(raw is <0 or >255)throw new IOException("Invalid PawnIO GPD read byte");
+            return (byte)raw;
+        }
+        catch{faulted=true;throw;}
+    }
+    internal void ExitGpdConfiguration()
+    {
+        // Only the fixed exit is allowed after a failed IOCTL on this slot.
+        if(stopped||!loaded||!slotSelected)throw new IOException("GPD configuration slot is not available for exit");
+        try{Check(kernel!.Ioctl(ExecuteIoctl,Packet("ioctl_pio_outb",[0x4e,0xaa])),"GPD configuration exit");}
+        catch{faulted=true;throw;}
     }
     public void Dispose()
     {

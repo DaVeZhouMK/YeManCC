@@ -1,0 +1,52 @@
+#include "json.hpp"
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+
+using DWORD = std::uint32_t;
+using json = nlohmann::json;
+namespace ymcc::hidHideCliWriterRuntime {
+@@BATCH_CONSTANTS@@
+}
+namespace ymcc::logging {
+struct FixtureReceipt {
+    unsigned observe(unsigned) { return 1; }
+    void diagnosticException() { std::terminate(); }
+};
+static auto& hidHideFailureReceiptState() {
+    static struct { std::mutex mutex; FixtureReceipt value; } state;
+    return state;
+}
+}
+
+static unsigned currentPowerGeneration() { return 1; }
+static std::string W2U(const std::wstring& text) {
+    std::string ascii;
+    for (wchar_t value : text) {
+        if (value > 127) std::terminate();
+        ascii.push_back(static_cast<char>(value));
+    }
+    return ascii;
+}
+static json rows = json::array();
+static void appendNativeLifecycleLog(const char* event, const json& row) {
+    if (std::string_view(event) != "hidhide.command-failed") std::terminate();
+    rows.push_back(row);
+}
+
+static void fail(const std::wstring& arguments) {
+    DWORD code = 5;
+    DWORD* exitCodeOut = &code;
+@@RECEIPT@@
+}
+
+int main() {
+    fail(ymcc::hidHideCliWriterRuntime::visibilitySnapshotBatchArguments);
+    fail(L"--dev-list");
+    fail(L"--dev-list --app-list --cloak-state --inv-state");
+    if (rows.size() != 3 || rows[0].at("commandTag") != "visibility-snapshot-batch") return 1;
+    auto batch = rows[0];
+    batch.erase("commandTag");
+    return batch == rows[1] && batch == rows[2] && batch.at("operation") == "--dev-list" ? 0 : 2;
+}

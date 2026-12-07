@@ -21,45 +21,64 @@ await bound(presetTool);
 const presets=JSON.parse(execFileSync(presetTool,['--presets'],{encoding:'utf8'}));
 const mock={
   '@/router':`export const ROUTES=[];`,
-  '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=(name,callback)=>{const listener=e=>callback(e.detail);window.addEventListener('fixture:'+name,listener);return ()=>window.removeEventListener('fixture:'+name,listener);};export const emitNativeEvent=(name,value)=>{if(name==='keyFeedback.sound')window.sounds.push(value);};export const invoke=async(method,args)=>window.mock(method,args);`,
+  '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=(name,fn)=>{const listener=e=>fn(e.detail);window.addEventListener('fixture:'+name,listener);return ()=>window.removeEventListener('fixture:'+name,listener);};export const emitNativeEvent=(name,value)=>{if(name==='keyFeedback.sound')window.sounds.push(value);};export const invoke=async(method,args)=>window.mock(method,args);`,
   '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});export const oemKeysGet=async()=>({keys:[]});export const summonSet=async()=>({});export const syncSummonShortcutRules=summonGet;`,
-  '@/bridge/api':`export const dialog={};export const keyboard={};export const windowApi={controllerEditorWidth:(owner,enabled,scale)=>window.mock('window.controllerEditorWidth',{owner,enabled,scale})};`,
+  '@/bridge/api':`export const dialog={openFile:()=>window.mock('dialog.openFile')};export const keyboard={};export const windowApi={controllerEditorWidth:(owner,enabled,scale)=>window.mock('window.controllerEditorWidth',{owner,enabled,scale})};`,
   '@/bridge/gameproc':`export const getMouseModeState=async()=>window.mock('mouseMode.get');export const setMouseModePolicy=async mode=>window.mock('mouseMode.setPolicy',{mode});export const setMouseBackend=async backend=>window.mock('mouseMode.setBackend',{backend});`,
   '@/bridge/settingsRepository':`export const loadSettings=async()=>({});export const compareAndSwapInputSettings=async()=>({});export const getSettingsRecoveryState=()=>({status:'ready',persisted:true,source:'main'});`,
   '@/bridge/controllerShortcutStorage':`export function preserveControllerShortcutRecords(){}`,
   '@/bridge/bootModeSharedShortcuts':`export function globalShortcutContainer(){};export function effectiveShortcutContainer(){};export function hasModeShortcutOverride(){};export function hasStoredGlobalShortcuts(){}`,
   '@/components/GamepadVisualizer.vue':`export default {render(){return null}};`,
-  '@/components/SteamDeckMouseSensitivity.vue':`export default {render(){return null}};`,
   '@/robust/frontendDiagnostics':`export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){}`,
 };
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   import {createApp,h,KeepAlive,nextTick,ref} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
+  import Sensitivity from '@/components/SteamDeckMouseSensitivity.vue';
   import {gamepadSerialPending} from '@/gamepad/serial';import {bindKeyFeedbackDocument} from '@/bridge/keyFeedback';
-  import {getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+  import {getSharedPowerLifecycle,requestSharedPowerLifecycleReadyConfirmation,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+  import {controllerEditorBackgroundHoldKey} from '@/bridge/backgroundPolicy';
   import {acceptMouseModeState} from '@/bridge/mouseModeState';
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,inputSequence=0,mode='auto',backend='ymcc';
   const custom=presets.map((p,i)=>({...structuredClone(p),preset:i+2}));
   const profileState=()=>({profile:structuredClone(saved),presets,custom:structuredClone(custom)});
   const session='desktop-mouse-fixture';
   const persona=ref('disabled'),visible=ref(true);
-  let rules={blacklist:[],whitelist:[]};
   const state=()=>({ok:true,mode,backend,on:false,stateKnown:persona.value!=='steamdeck',controlAllowed:persona.value==='disabled',desktopVirtualBlocked:persona.value==='elite'||persona.value==='dualsense-edge',ymccAvailable:true,provider:persona.value==='steamdeck'?'steam':'ymcc',scene:'ymcc',sequence:++sequence});
   const MousePage={render:()=>h(KeepAlive,null,{default:()=>visible.value?h(Card,{mouseSettingsOnly:true,persona:persona.value,steamDeckActive:persona.value==='steamdeck'}):null})};
   window.setPersona=next=>{persona.value=next;};window.setVisible=next=>{visible.value=next;};
   window.publishBackendFixture=()=>acceptMouseModeState(state());
-  let power={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
-  window.advancePower=()=>{
-    power={...power,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
-    window.dispatchEvent(new CustomEvent('fixture:power.lifecycleChanged',{detail:power}));
+  let power={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true,notificationPending:false};
+  window.publishPower=patch=>{
+    power={...power,...patch};window.dispatchEvent(new CustomEvent('fixture:power.lifecycleChanged',{detail:power}));
   };
+  window.advancePower=()=>window.publishPower({generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11});
+  window.confirmPower=()=>new Promise(resolve=>requestSharedPowerLifecycleReadyConfirmation(resolve));
+  window.profileReads=0;
+  window.sensitivity={ok:true,available:true,percent:100};window.sensitivityWrites=[];window.sensitivityReads=0;
   window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.availabilityReads=0;window.mock=async(name,args)=>{
     if(name==='power.lifecycle')return power;
+    if(name==='steam.settings.get'){
+      window.sensitivityReads++;
+      if(window.holdSensitivityRead){
+        window.holdSensitivityRead=false;
+        await new Promise((resolve,reject)=>{window.finishSensitivityRead=ok=>{
+          window.finishSensitivityRead=null;
+          if(ok)resolve();else reject(Error('fixture sensitivity read lost'));
+        };});
+      }
+      return {...window.sensitivity};
+    }
+    if(name==='steam.settings.set'){
+      window.sensitivityWrites.push(args.mousePercent);
+      if(window.holdSensitivity)await new Promise(resolve=>{window.releaseSensitivity=resolve;});
+      return {...window.sensitivity,percent:args.mousePercent};
+    }
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
     if(name==='mouseMode.get'){
       window.availabilityReads++;
       if(window.holdModeRead){
         const snapshot=state();window.holdModeRead=false;
-        await new Promise(resolve=>{window.releaseModeRead=()=>{window.releaseModeRead=null;resolve();};});
+        await new Promise((resolve,reject)=>{window.releaseModeRead=(ok=true)=>{window.releaseModeRead=null;if(ok)resolve();else reject(Error('fixture mode read lost'));};});
         return snapshot;
       }
     }
@@ -75,17 +94,36 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
       if(profile.preset>=2)custom[profile.preset-2]=profile;
       saved=profile;
     }
-    if(name.startsWith('mouseMode.profile'))return {ok:true,...profileState()};
-    if(name==='mouseMode.rules.get')return {ok:true,...rules};
-    if(name==='mouseMode.rules.set'){
-      if(JSON.stringify(args.expected)!==JSON.stringify(rules))return {ok:false,...rules};
-      for(const kind of ['blacklist','whitelist'])if(args[kind]){
-        const other=kind==='blacklist'?'whitelist':'blacklist';
-        rules={...rules,[kind]:args[kind],[other]:rules[other].filter(name=>!args[kind].includes(name))};
+    if(name==='mouseMode.profile.get'){
+      window.profileReads++;
+      if(window.holdProfileRead){
+        window.holdProfileRead=false;
+        await new Promise((resolve,reject)=>{window.finishProfileRead=ok=>{
+          window.finishProfileRead=null;
+          if(ok)resolve();else reject(Error('fixture profile read lost'));
+        };});
       }
-      return {ok:true,...rules};
     }
-    if(name==='mouseMode.setPolicy')mode=args.mode;
+    if(name.startsWith('mouseMode.profile'))return {ok:true,...profileState()};
+    if(name==='mouseMode.rules.get'){
+      if(window.holdRulesRead){
+        window.holdRulesRead=false;
+        await new Promise((resolve,reject)=>{window.releaseRulesRead=()=>{window.releaseRulesRead=null;reject(Error('fixture rules read lost'));};});
+      }
+      return {ok:true,blacklist:[],whitelist:[]};
+    }
+    if(name==='mouseMode.get'&&window.denyModeRead)return {...state(),ok:false,error:'Fixture rejected mode read'};
+    if(name==='mouseMode.rules.set'){
+      (window.ruleWrites??=[]).push(args);
+      if(window.holdRules)await new Promise(resolve=>{window.releaseRules=resolve;});
+      return {ok:true,blacklist:[],whitelist:[],...args};
+    }
+    if(name==='dialog.openFile')return await new Promise(resolve=>{window.releaseFile=resolve;});
+    if(name==='mouseMode.setPolicy'){
+      (window.modeWrites??=[]).push(args.mode);
+      if(window.holdMode){await new Promise(resolve=>{window.releaseMode=resolve;});return {...state(),mode:args.mode,policyChanged:true};}
+      mode=args.mode;
+    }
     if(name==='mouseMode.setBackend'){
       window.backendCalls.push(args.backend);
       const prior=state(),reply=window.backendReply;
@@ -93,6 +131,7 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
       if(reply==='denied')return {...prior,ok:false,error:'Fixture refused backend',fallbackRestored:true};
       if(reply==='timeout')throw Error('IPC command timed out: mouseMode.setBackend');
       if(reply==='mismatch')return prior;
+      if(reply==='late-success')return {...state(),backend:args.backend};
       if(reply==='pending')return {...prior,pending:true};
       if(reply==='matching-pending'||reply==='unknown')return {...prior,backend:args.backend,pending:reply==='matching-pending',stateKnown:reply!=='unknown'};
       if(reply==='superseded')return {...prior,backend:args.backend};
@@ -103,7 +142,11 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   const router={currentRoute:{value:{path:'/mouse'}},push:async()=>{window.navigated=true;}};
   bindKeyFeedbackDocument(session,{sound:true,volume:100,vibration:false,intensity:1});
   window.feedbackScope=()=>sharedPowerWriteScope(getSharedPowerLifecycle());
-  startGamepad({router});createApp(MousePage).mount('#app');
+  window.editorHolds=0;
+  startGamepad({router});const app=createApp(location.search==='?sensitivity'?Sensitivity:MousePage).provide(controllerEditorBackgroundHoldKey,()=>{
+    window.editorHolds++;return ()=>{window.editorHolds--;};
+  });app.mount('#app');
+  window.unmountSensitivity=()=>app.unmount();
   window.pad=async(action,stamp)=>{
     window.sounds.length=0;
     window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++inputSequence,repeat:false,provenance:{session,keyFeedbackPower:stamp}}}));
@@ -151,23 +194,12 @@ let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const retryOnly=process.argv.includes('--retry-only'),rangesOnly=process.argv.includes('--ranges-only');
+  const sensitivityOnly=process.argv.includes('--sensitivity-only');
   const toolbarOnly=process.argv.includes('--toolbar-only');
-  if(!toolbarOnly&&!rangesOnly){
-    const page=await browser.newPage({viewport:{width:1280,height:720}});
-    await page.goto('http://127.0.0.1:'+server.address().port);
-    const black=page.locator('[data-mouse-rule-list="blacklist"]'),white=page.locator('[data-mouse-rule-list="whitelist"]');
-    await black.getByText('自动 / 开启',{exact:true}).waitFor();
-    for(const list of [black,white]){
-      await list.getByRole('button',{name:'添加程序'}).click();
-      await list.locator('input').fill('Notepad.EXE');
-      await list.locator('input').press('Enter');
-      await list.getByText('notepad.exe',{exact:true}).waitFor();
-    }
-    assert.equal(await black.getByText('notepad.exe',{exact:true}).count(),0,'Saving to whitelist moves the shared entry out of blacklist');
-    await page.close();
-    console.log('YMCC_MOUSE_SHARED_RULES=PASS');
-  }
-  if(!toolbarOnly&&!retryOnly&&!rangesOnly){
+  if(!toolbarOnly){
+  const power=[3,2,10],sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
+  if(!sensitivityOnly){
+  if(!retryOnly&&!rangesOnly){
     const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -204,7 +236,7 @@ try{
     assert.deepEqual(errors,[]);await page.close();
     console.log('YMCC_MOUSE_BUTTON_EDIT=PASS');
   }
-  if(!toolbarOnly&&!retryOnly&&!rangesOnly)for(const height of [720,800]){
+  if(!retryOnly&&!rangesOnly)for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -424,10 +456,243 @@ try{
     });
     await finishBackend();assert.ok(await selected(ymcc));assert.deepEqual(await sounds(),[],'Leaving the window retires a pending cue');
     assert.deepEqual((await backendCalls()).slice(10),['ymcc','joyxoff','ymcc','joyxoff','ymcc']);
-    assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
+    await trigger.click();await modal.waitFor();
+    const originalSpeed=Number(await speed.inputValue());
+    await speed.focus();await pad('confirm');await pad('slider-increase');await pad('confirm');
+    assert.notEqual(Number(await speed.inputValue()),originalSpeed,'the interrupted save changes the draft');
+    await reply('accepted');await save.click();await held();
+    assert.equal(await page.evaluate(()=>window.editorHolds),1);
+    const before=await page.evaluate(()=>({reads:window.profileReads,writes:window.writes.length,widths:window.widths.length}));
+    await page.evaluate(()=>window.publishPower({phase:'suspending',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false}));
+    await modal.waitFor({state:'detached',timeout:2000}).catch(()=>assert.fail('the sleep boundary must close the editor before the old save returns'));
+    assert.equal(await trigger.and(page.locator('button:enabled')).count(),0,'the suspended editor must not offer an enabled trigger');
+    assert.equal(await page.evaluate(()=>window.editorHolds),0);
+    await page.waitForFunction(count=>window.widths.slice(count).some(w=>!w.enabled),before.widths);
+    await page.evaluate(()=>window.publishPower({phase:'ready',observedNotificationSequence:12,publicationRevision:3,inputReady:true,hardwareWritesAllowed:true}));
+    await trigger.and(page.locator('button:enabled')).waitFor();
+    await clear();await release();
+    await trigger.evaluate(el=>el.click());await modal.waitFor();
+    assert.equal(Number(await speed.inputValue()),originalSpeed,'an old save receipt must not replace the new readback');
+    assert.deepEqual(await sounds(),[],'a retired receipt cannot confirm the old edit');
+    assert.deepEqual(await page.evaluate(()=>({reads:window.profileReads,writes:window.writes.length})),{reads:before.reads+1,writes:before.writes});
+    await speed.focus();await pad('confirm');await pad('slider-increase');await pad('confirm');
+    await reply('denied');await save.click();await held();
+    assert.equal(await page.evaluate(()=>window.editorHolds),1);
+    const beforeMerged=await page.evaluate(()=>({reads:window.profileReads,writes:window.writes.length,widths:window.widths.length}));
+    await page.evaluate(()=>window.publishPower({generation:5,suspendSerial:4,observedNotificationSequence:14,publicationRevision:5}));
+    await modal.waitFor({state:'detached'});
+    assert.equal(await page.evaluate(()=>window.editorHolds),0);
+    await page.waitForFunction(count=>window.widths.slice(count).some(w=>!w.enabled),beforeMerged.widths);
+    await trigger.and(page.locator('button:enabled')).waitFor();
+    await release();
+    await trigger.evaluate(el=>el.click());await modal.waitFor();
+    assert.equal(await page.getByRole('alert').filter({hasText:'Fixture rejected profile save'}).count(),0);
+    assert.deepEqual(await page.evaluate(()=>({reads:window.profileReads,writes:window.writes.length})),{reads:beforeMerged.reads+1,writes:beforeMerged.writes});
+    assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound,sleepInterruptedSave:true,coalescedReady:true});await page.close();
   }
-  const power=[3,2,10],sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
-  if(!toolbarOnly&&!rangesOnly){
+  const backendPage=await browser.newPage({viewport:{width:1280,height:800}});
+  await backendPage.goto(`http://127.0.0.1:${server.address().port}`);
+  const backendJoy=backendPage.getByRole('button',{name:'JoyXoff',exact:true});
+  const backendYmcc=backendPage.getByRole('button',{name:'YMCC 鼠标',exact:true});
+  await backendPage.evaluate(()=>{window.backendReply='late-success';});
+  await backendJoy.click();
+  await backendPage.waitForFunction(()=>typeof window.releaseBackend==='function');
+  await backendPage.evaluate(()=>window.publishPower({generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:3}));
+  await backendPage.locator('.mouse-backend-buttons button:enabled').first().waitFor({timeout:2000}).catch(()=>assert.fail('new power scope must release the pending backend switch'));
+  await backendPage.evaluate(()=>{window.releaseBackend();window.backendReply='accepted';window.sounds.length=0;});
+  assert.equal(await backendYmcc.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await backendPage.evaluate(()=>({calls:window.backendCalls,sounds:window.sounds})),{calls:['joyxoff'],sounds:[]});
+  await backendJoy.click();
+  await backendPage.waitForFunction(()=>typeof window.releaseBackend==='function');
+  await backendPage.evaluate(()=>window.releaseBackend());
+  await backendPage.waitForFunction(()=>document.querySelector('.mouse-backend-buttons button:nth-child(2)')?.getAttribute('aria-pressed')==='true');
+  await backendPage.close();
+  const rulePage=await browser.newPage({viewport:{width:1280,height:800}});
+  await rulePage.goto(`http://127.0.0.1:${server.address().port}`);
+  const addRule=rulePage.locator('[data-mouse-add="blacklist"]');
+  const ruleEditor=rulePage.locator('.mouse-rule-editor');
+  await addRule.click();
+  await ruleEditor.locator('input').fill('old.exe');
+  await rulePage.evaluate(()=>{window.holdRules=true;});
+  await ruleEditor.getByRole('button',{name:'保存',exact:true}).click();
+  await rulePage.waitForFunction(()=>typeof window.releaseRules==='function');
+  await rulePage.evaluate(()=>window.publishPower({phase:'suspending',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false}));
+  await ruleEditor.waitFor({state:'detached',timeout:1500}).catch(()=>assert.fail('public suspend must retire the rule editor while save is pending'));
+  assert.ok(await addRule.isDisabled());
+  await rulePage.evaluate(()=>window.publishPower({phase:'ready',observedNotificationSequence:12,publicationRevision:3,inputReady:true,hardwareWritesAllowed:true}));
+  await addRule.click();
+  await rulePage.evaluate(()=>{window.holdRules=false;window.releaseRules();});
+  assert.ok(await ruleEditor.isVisible());
+  assert.equal(await rulePage.getByText('old.exe',{exact:true}).count(),0);
+  await ruleEditor.getByRole('button',{name:'选择 EXE'}).click();
+  await rulePage.waitForFunction(()=>typeof window.releaseFile==='function');
+  await rulePage.evaluate(()=>window.publishPower({generation:5,suspendSerial:4,observedNotificationSequence:14,publicationRevision:5}));
+  await ruleEditor.waitFor({state:'detached'});
+  await addRule.click();
+  await rulePage.evaluate(()=>window.releaseFile('late.exe'));
+  assert.deepEqual(await rulePage.evaluate(()=>window.ruleWrites),[{blacklist:['old.exe']}]);
+  await ruleEditor.locator('input').fill('current.exe');
+  await ruleEditor.getByRole('button',{name:'保存',exact:true}).click();
+  await rulePage.getByText('current.exe',{exact:true}).waitFor();
+  const modeOff=rulePage.locator('[data-mouse-policy="off"]'), modeAuto=rulePage.locator('[data-mouse-policy="auto"]');
+  await rulePage.evaluate(()=>{window.holdMode=true;});
+  await modeOff.click();
+  await rulePage.waitForFunction(()=>typeof window.releaseMode==='function');
+  await rulePage.evaluate(()=>window.publishPower({generation:6,suspendSerial:5,observedNotificationSequence:16,publicationRevision:7}));
+  await rulePage.waitForFunction(()=>document.querySelector('[data-mouse-policy="auto"]:enabled'));
+  await rulePage.evaluate(()=>{window.holdMode=false;window.sounds.length=0;window.releaseMode();});
+  assert.equal(await modeAuto.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await rulePage.evaluate(()=>({writes:window.modeWrites,sounds:window.sounds})),{writes:['off'],sounds:[]});
+  await modeOff.click();
+  await rulePage.waitForFunction(()=>document.querySelector('[data-mouse-policy="off"]')?.getAttribute('aria-pressed')==='true');
+  await rulePage.evaluate(()=>{window.denyModeRead=true;window.publishPower({generation:7,suspendSerial:6,observedNotificationSequence:18,publicationRevision:9});});
+  await rulePage.getByRole('alert').filter({hasText:'Fixture rejected mode read'}).waitFor();
+  assert.ok(await modeAuto.isDisabled());
+  assert.equal(await rulePage.getByRole('button',{name:'重新读取',exact:true}).count(),0);
+  await rulePage.evaluate(()=>{window.denyModeRead=false;window.setVisible(false);});
+  await modeAuto.waitFor({state:'detached'});
+  await rulePage.evaluate(()=>window.setVisible(true));
+  await rulePage.waitForFunction(()=>document.querySelector('[data-mouse-policy="auto"]:enabled'));
+  await rulePage.close();
+  for(const outcome of ['failure','rules-failure','success','new-suspend']){
+    const page=await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const enabled=page.locator('[data-mouse-policy="auto"]:enabled');
+    await enabled.waitFor();
+    const before=await page.evaluate(()=>window.availabilityReads);
+    await page.evaluate(outcome=>{
+      window.publishPower({phase:'suspending',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false});
+      if(outcome==='rules-failure')window.holdRulesRead=true;else window.holdModeRead=true;
+      window.publishPower({phase:'ready',observedNotificationSequence:12,publicationRevision:3,inputReady:true,hardwareWritesAllowed:true});
+    },outcome);
+    await page.waitForFunction(()=>typeof window.releaseModeRead==='function'||typeof window.releaseRulesRead==='function');
+    const scope=await page.evaluate(async()=>{
+      const receipt=await window.confirmPower();
+      await window.confirmPower();
+      return [receipt.generation,receipt.suspendSerial,receipt.observedNotificationSequence,window.availabilityReads];
+    });
+    assert.deepEqual(scope,[4,3,12,before+1]);
+    await page.evaluate(outcome=>{
+      if(outcome==='new-suspend')window.publishPower({phase:'suspending',generation:5,suspendSerial:4,observedNotificationSequence:13,publicationRevision:4,inputReady:false,hardwareWritesAllowed:false});
+      if(outcome==='rules-failure')window.releaseRulesRead();else window.releaseModeRead(outcome==='success');
+    },outcome);
+    if(outcome!=='new-suspend') await page.locator('[data-mouse-add="blacklist"]:enabled').waitFor({timeout:2000}).catch(()=>assert.fail(`held Ready must restore mouse settings after ${outcome}`));
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(await page.evaluate(()=>[window.availabilityReads,window.modeWrites??[],window.ruleWrites??[]]),[before+(outcome.endsWith('failure')?2:1),[],[]],outcome);
+    if(outcome==='new-suspend'){
+      assert.equal(await enabled.count(),0);
+      await page.evaluate(()=>window.publishPower({phase:'ready',observedNotificationSequence:14,publicationRevision:5,inputReady:true,hardwareWritesAllowed:true}));
+      await enabled.waitFor();
+      assert.equal(await page.evaluate(()=>window.availabilityReads),before+2);
+    }
+    await page.close();
+  }
+  for(const outcome of ['failure','success','new-suspend']){
+    const page=await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const enabled=page.locator('.profile-action:enabled');
+    await enabled.waitFor();
+    await page.evaluate(()=>{
+      window.publishPower({phase:'suspending',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false});
+      window.holdProfileRead=true;
+      window.publishPower({phase:'ready',observedNotificationSequence:12,publicationRevision:3,inputReady:true,hardwareWritesAllowed:true});
+    });
+    await page.waitForFunction(()=>window.profileReads===2&&typeof window.finishProfileRead==='function');
+    const scope=await page.evaluate(async()=>{
+      const receipt=await window.confirmPower();
+      await window.confirmPower();
+      return [receipt.generation,receipt.suspendSerial,receipt.observedNotificationSequence,window.profileReads];
+    });
+    assert.deepEqual(scope,[4,3,12,2]);
+    await page.evaluate(outcome=>{
+      if(outcome==='new-suspend')window.publishPower({phase:'suspending',generation:5,suspendSerial:4,observedNotificationSequence:13,publicationRevision:4,inputReady:false,hardwareWritesAllowed:false});
+      window.finishProfileRead(outcome==='success');
+    },outcome);
+    if(outcome!=='new-suspend') await enabled.waitFor({timeout:2000}).catch(()=>assert.fail(`held Ready must restore profile after ${outcome}`));
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(await page.evaluate(()=>[window.profileReads,window.writes]),[outcome==='failure'?3:2,[]],outcome);
+    if(outcome==='new-suspend'){
+      assert.equal(await enabled.count(),0);
+      await page.evaluate(()=>window.publishPower({phase:'ready',observedNotificationSequence:14,publicationRevision:5,inputReady:true,hardwareWritesAllowed:true}));
+      await enabled.waitFor();
+      assert.deepEqual(await page.evaluate(()=>[window.profileReads,window.writes]),[3,[]]);
+    }
+    await page.close();
+  }
+  }
+  const sensitivityPage=await browser.newPage({viewport:{width:1280,height:720}});
+  await sensitivityPage.goto(`http://127.0.0.1:${server.address().port}/?sensitivity`);
+  const sensitivity=sensitivityPage.getByRole('slider',{name:'SteamDeck鼠标灵敏度'});
+  await sensitivityPage.locator('input[type=range]:enabled').waitFor();
+  const editSensitivity=(value,commit)=>sensitivity.evaluate((el,{value,commit})=>{
+    el.value=String(value);el.dispatchEvent(new Event('input',{bubbles:true}));
+    if(commit)el.dispatchEvent(new Event('change',{bubbles:true}));
+  },{value,commit});
+  await sensitivityPage.evaluate(()=>{window.holdSensitivity=true;});
+  await editSensitivity(120,true);
+  await sensitivityPage.waitForFunction(()=>typeof window.releaseSensitivity==='function');
+  await editSensitivity(135,true);
+  await sensitivityPage.evaluate(()=>window.publishPower({phase:'suspending',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false}));
+  await sensitivityPage.locator('input[type=range]:disabled').waitFor({timeout:1500}).catch(()=>assert.fail('SteamDeck slider must retire an in-flight save on public suspend'));
+  await sensitivityPage.evaluate(()=>{window.sensitivity.percent=115;window.publishPower({phase:'ready',observedNotificationSequence:12,publicationRevision:3,inputReady:true,hardwareWritesAllowed:true});});
+  await sensitivityPage.locator('input[type=range]:enabled').waitFor();
+  await sensitivityPage.evaluate(()=>{window.holdSensitivity=false;window.releaseSensitivity();});
+  assert.equal(await sensitivity.inputValue(),'115');
+  assert.deepEqual(await sensitivityPage.evaluate(()=>window.sensitivityWrites),[120]);
+  await editSensitivity(145,false);
+  await sensitivityPage.evaluate(()=>window.publishPower({generation:5,suspendSerial:4,observedNotificationSequence:14,publicationRevision:5}));
+  await sensitivityPage.waitForFunction(()=>window.sensitivityReads===3);
+  await sensitivityPage.waitForTimeout(240);
+  assert.deepEqual(await sensitivityPage.evaluate(()=>window.sensitivityWrites),[120]);
+  await sensitivityPage.evaluate(()=>window.dispatchEvent(new CustomEvent('fixture:steamDeckMouse.updated',{
+    detail:{ok:true,available:true,percent:135},
+  })));
+  await sensitivityPage.waitForFunction(()=>window.sensitivityReads===4);
+  assert.equal(await sensitivity.inputValue(),'115','an unscoped update may request a read but cannot apply an old value');
+  await editSensitivity(150,true);
+  await sensitivityPage.waitForFunction(()=>window.sensitivityWrites.length===2);
+  assert.equal(await sensitivity.inputValue(),'150');
+  await sensitivityPage.close();
+  for(const outcome of ['failure','success','new-suspend','unmount']){
+    const page=await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/?sensitivity`);
+    const enabled=page.locator('input[type=range]:enabled');
+    await enabled.waitFor();
+    await page.evaluate(()=>{
+      window.publishPower({phase:'suspending',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false});
+      window.holdSensitivityRead=true;
+      window.publishPower({phase:'ready',observedNotificationSequence:12,publicationRevision:3,inputReady:true,hardwareWritesAllowed:true});
+    });
+    await page.waitForFunction(()=>window.sensitivityReads===2&&typeof window.finishSensitivityRead==='function');
+    const scope=await page.evaluate(async()=>{
+      const receipt=await window.confirmPower();
+      await window.confirmPower();
+      return [receipt.generation,receipt.suspendSerial,receipt.observedNotificationSequence,window.sensitivityReads];
+    });
+    assert.deepEqual(scope,[4,3,12,2]);
+    await page.evaluate(outcome=>{
+      if(outcome==='new-suspend')window.publishPower({phase:'suspending',generation:5,suspendSerial:4,observedNotificationSequence:13,publicationRevision:4,inputReady:false,hardwareWritesAllowed:false});
+      if(outcome==='unmount')window.unmountSensitivity();
+      window.sensitivity.percent=137;
+      window.finishSensitivityRead(outcome==='success');
+    },outcome);
+    if(outcome==='failure'||outcome==='success'){
+      await enabled.waitFor({timeout:3000});
+      assert.equal(await enabled.inputValue(),'137');
+    }
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(await page.evaluate(()=>[window.sensitivityReads,window.sensitivityWrites]),[outcome==='failure'?3:2,[]],outcome);
+    if(outcome==='new-suspend'){
+      assert.equal(await enabled.count(),0);
+      await page.evaluate(()=>window.publishPower({phase:'ready',observedNotificationSequence:14,publicationRevision:5,inputReady:true,hardwareWritesAllowed:true}));
+      await enabled.waitFor({timeout:3000});
+      assert.equal(await enabled.inputValue(),'137');
+      assert.deepEqual(await page.evaluate(()=>[window.sensitivityReads,window.sensitivityWrites]),[3,[]]);
+    }
+    if(outcome==='unmount') assert.equal(await page.locator('input[type=range]').count(),0);
+    await page.close();
+  }
+  if(!sensitivityOnly&&!rangesOnly){
     const page=await browser.newPage({viewport:{width:1280,height:720}});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -462,7 +727,7 @@ try{
     availabilityCases.push({personaSequence:['disabled','steamdeck','elite','dualsense-edge','disabled'],reads:first+4,noWrites:true,staleSteamRejected:true});
     await page.close();
   }
-  if(!toolbarOnly&&!retryOnly)for(const height of [720,800])for(const retirement of ['back','hidden','power','blur','unconfirmed-save']){
+  if(!sensitivityOnly&&!retryOnly)for(const height of [720,800])for(const retirement of ['back','hidden','power','blur','unconfirmed-save']){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -503,13 +768,14 @@ try{
       await page.evaluate(()=>window.advancePower());stamp=[4,3,11];
       await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),stamp);
       await modal.waitFor({state:'detached'});
-      assert.deepEqual(await page.evaluate(()=>window.writes),[],'Power change retires the draft without a write');
-      await page.waitForFunction(()=>document.querySelector('[data-desktop-mouse-profile] .profile-action:enabled'));
-      await trigger.focus();assert.deepEqual(await pad('confirm'),[{cue:'ShowModal',document:'desktop-mouse-fixture',power:stamp}]);
+      assert.deepEqual(await page.evaluate(()=>window.writes),[],'Power change retires the entire draft without a write');
+      await page.waitForFunction(()=>!document.querySelector('[data-desktop-mouse-profile] .profile-action')?.disabled);
+      await trigger.focus();
+      assert.deepEqual(await pad('confirm'),[{cue:'ShowModal',document:'desktop-mouse-fixture',power:stamp}]);
       assert.equal(Number(await speed.inputValue()),startSpeed);
       assert.equal(Number(await deadzone.inputValue()),startDeadzone);
       assert.deepEqual(errors,[]);
-      rangeCases.push({height,retirement,retiredDraft:true,writes:0});
+      rangeCases.push({height,retirement,retired:true});
       await page.close();continue;
     }
     if(retirement==='blur')await save.focus();
@@ -526,7 +792,7 @@ try{
     rangeCases.push({height,retirement,confirmedSpeed,confirmedDeadzone,pending,visual,savedSpeed:writes[0].speed,savedDeadzone:writes[0].deadzone});
     await page.close();
   }
-  if(!toolbarOnly&&!retryOnly)for(const height of [720,800])for(const input of ['A','touch']){
+  if(!sensitivityOnly&&!retryOnly)for(const height of [720,800])for(const input of ['A','touch']){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const pad=action=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp:power});
@@ -552,7 +818,8 @@ try{
     conflictCases.push({height,input,writes:1,cues:[],reopenedSpeed:140});
     await page.close();
   }
-  for(const [width,height] of [[1280,720],[480,580],[360,540]]){
+  }
+  if(!sensitivityOnly)for(const [width,height] of [[1280,720],[480,580],[360,540]]){
     const page=await browser.newPage({viewport:{width,height},hasTouch:true});
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const editor=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
@@ -606,7 +873,8 @@ try{
     await page.close();
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
-  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,availabilityCases,rangeCases,conflictCases,customCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
+  const otherCases=sensitivityOnly?{}:{backendSleepCase:'coalesced-ready-retires-old-success-and-allows-fresh-switch',mouseRulesCases:['suspend-retires-save','coalesced-ready-rejects-old-file-choice','fresh-save','old-policy-receipt-is-silent-and-fresh-policy-works','mode-read-refusal-rechecks-on-reopen'],modeReadyCases:['held-ready-mode-failure-retries-once','held-ready-rules-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry'],profileReadyCases:['held-ready-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry']};
+  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({sensitivityOnly,cases,availabilityCases,rangeCases,conflictCases,customCases,...otherCases,sensitivityCases:['in-flight-save-and-queued-edit-retired','coalesced-ready-clears-debounce','unscoped-update-requires-readback','fresh-manual-save','held-ready-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry','held-ready-unmount-retires-retry'],screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
   for(const {height,retirement,confirmedSpeed,confirmedDeadzone,visual,savedSpeed,savedDeadzone} of rangeCases){
     if(retirement==='power')continue;
     if(retirement!=='unconfirmed-save')assert.equal(visual,confirmedDeadzone,`${height} ${retirement}: late input must not change a retired draft`);

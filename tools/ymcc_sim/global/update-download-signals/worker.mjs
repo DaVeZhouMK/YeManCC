@@ -15,7 +15,12 @@ const powerInputSource=`const input=globalThis.__updateSharedPowerInput??=(
 export function getSharedPowerLifecycle(){input.reads++;return input.snapshot?{...input.snapshot}:null;}
 export function onSharedPowerLifecycle(listener){input.listeners.add(listener);input.subscriptions++;const state=getSharedPowerLifecycle();if(state)listener(state);let released=false;return()=>{if(released)return;released=true;input.releases++;input.listeners.delete(listener);};}
 export function requestSharedPowerLifecycleReconcile(_reason){input.reconcileRequests++;}
+export function requestSharedPowerLifecycleReadyConfirmation(){throw Error('REAL_SHARED_POWER_CONFIRMATION_OUTSIDE_UPDATE_FIXTURE');}
 export function beginSharedPowerLifecycleReadback(){throw Error('REAL_SHARED_POWER_READBACK_OUTSIDE_UPDATE_FIXTURE');}
+export function isUiPowerReady(state:SharedPowerLifecycleSnapshot|null|undefined):boolean {
+  return !!state&&state.known!==false&&state.phase==='ready'&&
+    state.notificationPending!==true&&state.scopeReadbackPending!==true;
+}
 export function isSharedPowerLifecycleAdmitted(state:SharedPowerLifecycleSnapshot|null|undefined):boolean {
   return !!state&&state.known!==false&&state.phase==='ready'&&
     state.hardwareWritesAllowed===true&&state.notificationPending!==true;
@@ -63,7 +68,7 @@ async function bundle(id,entry,usedPlugin=plugin){const output=path.join(evidenc
 function execute(id,file,args=[]){const child=spawnSync(process.execPath,[file,...args],{cwd:repoRoot,encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:2*1024*1024});const text=(child.stdout??'')+(child.stderr??'');fs.writeFileSync(path.join(evidenceDir,id+'.log'),text);return {exitCode:child.status,errorCode:child.error?.code??null,stdout:child.stdout??''};}
 try{
  const powerText=fs.readFileSync(path.join(repoRoot,'src/bridge/powerLifecycleState.ts'),'utf8');
- for(const name of ['isSharedPowerLifecycleAdmitted','sharedPowerOperationKey']){
+ for(const name of ['isUiPowerReady','isSharedPowerLifecycleAdmitted','sharedPowerOperationKey']){
   const start=powerText.indexOf(`export function ${name}(`),end=powerText.indexOf('\n}',start);
   if(start<0||end<0||!powerInputSource.includes(powerText.slice(start,end+2)))throw Error('INERT_POWER_HELPER_NOT_EXACT_PRODUCT:'+name);
  }

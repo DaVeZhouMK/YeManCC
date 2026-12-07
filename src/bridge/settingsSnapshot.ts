@@ -20,11 +20,19 @@ export function snapshotSettingsData<T>(value: T): T {
     }
     const existing = seen.get(raw);
     if (existing) return existing;
-    const out = Array.isArray(raw) ? new Array(raw.length) : Object.create(prototype);
+    if (!Array.isArray(raw)) {
+      // The final structured clone produces a plain object either way.
+      // A null-prototype intermediate also makes __proto__ an ordinary key.
+      const out = Object.create(null) as Record<string, unknown>;
+      seen.set(raw, out);
+      for (const key of Object.keys(raw)) out[key] = unwrap((raw as Record<string, unknown>)[key]);
+      return out;
+    }
+    const out = new Array(raw.length);
     seen.set(raw, out);
     for (const key of Object.keys(raw)) {
       Object.defineProperty(out, key, {
-        value: unwrap((raw as Record<string, unknown>)[key]),
+        value: unwrap(Reflect.get(raw, key)),
         enumerable: true, configurable: true, writable: true,
       });
     }

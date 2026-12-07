@@ -19,9 +19,9 @@ masked = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
                 lambda m: ' '*len(m.group()), source, flags=re.S)
 
 def function(name):
-    match = re.search(r'\bstatic\s+[^;{}]*?\b'+re.escape(name)+r'\s*\([^;{}]*?\)\s*(?:noexcept\s*)?\{', masked)
+    match = re.search(r'\bstatic\s+[^;{}]*?\b'+re.escape(name)+r'\s*\((?:[^;{}]|\{\})*?\)\s*(?:noexcept\s*)?(\{)', masked)
     assert match, f'missing function {name}'
-    opening = masked.index('{', match.start())
+    opening = match.start(1)
     depth, end = 1, opening+1
     while depth:
         depth += (masked[end]=='{')-(masked[end]=='}')
@@ -180,7 +180,7 @@ assert message_route, 'ordinary WndProc must route deferred focus delivery'
 summon_body=function('nativeYmccShortcutSummon')
 paused_gate=re.search(r'const FocusTargetSnapshot empty\{\};\s*const auto& target = [^;]+;',summon_body)
 assert paused_gate, 'summon must select a safe target before binding'
-assert paused_gate.end() < summon_body.index('g_pendingSummonTarget = target;') < summon_body.index('gameOverlayTryBegin(target,maximizeWindow)')
+assert paused_gate.end() < summon_body.index('g_pendingSummonTarget = target;') < summon_body.index('gameOverlayTryBegin(target,maximizeWindow,rogFse)')
 assert 'queueSummonGameRegistration(captured,' not in summon_body, 'registration cannot bypass the selected target'
 summon_gate='static FocusTargetSnapshot fixtureSummonTarget(const FocusTargetSnapshot& captured){'+paused_gate.group(0)+'return target;}\n'
 checks=r"""

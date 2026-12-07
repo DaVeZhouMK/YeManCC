@@ -331,6 +331,10 @@ static void verifyDesktopResume(const std::filesystem::path& root, const std::ws
  observer.shutdown();guard.shutdown();g_steamModeObserver.shared=nullptr;g_steamCssGuard.actual=nullptr;
 }
 
+// Leave production callbacks optimized; only the fixture driver is unoptimized.
+#ifdef _MSC_VER
+#pragma optimize("", off)
+#endif
 int wmain(int argc,wchar_t**argv){try{
  if(argc==3&&std::wstring(argv[1])==L"--desktop-resume") {
   const std::filesystem::path selected=argv[2];

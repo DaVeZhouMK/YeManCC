@@ -17,6 +17,7 @@ namespace YeMan.Setup {
   internal const string Entry = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\YeManCC.Core";
   internal const string Launcher = "启动YeManCC.exe";
   internal const string MainImage = @"YeManCC\YeManCC.exe";
+  internal const string SteamShortcutImage = @"YeManCC\CustomSteamLibrary\YeManSteamShortcut.exe";
   internal const string ExeName = "YeManCC-Uninstall.exe";
   internal static string State { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YeManCC-Maintenance"); } }
   internal static string Bin { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "YeManCC Maintenance"); } }
@@ -66,6 +67,7 @@ namespace YeMan.Setup {
    catch (InvalidOperationException) { }
    foreach (var name in SafeFiles.TreeFiles(app)) files.Add(ProgramPath(name.Substring(app.Length + 1)));
    files.ExceptWith(mutable);
+   Config.ExcludeUserSettingsPaths(files);
    files.Add(Launcher);
    files.Add(@".ymcc-setup\state.json");
 

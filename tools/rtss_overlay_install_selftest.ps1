@@ -1,9 +1,9 @@
 [CmdletBinding()]
-param([string]$WorkspaceRoot = $env:YEMAN_WORKSPACE_ROOT)
+param([string]$WorkspaceRoot = $env:YEMAN_WORKSPACE_ROOT, [string]$BridgePath)
 $ErrorActionPreference = 'Stop'
 $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $WorkspaceRoot) { $WorkspaceRoot = [IO.Path]::GetFullPath((Join-Path $project '..\..')) }
-$source = Join-Path $WorkspaceRoot 'Build\App\Native\YMCCOverlayBridge.dll'
+$source = if ($BridgePath) { $BridgePath } else { Join-Path $WorkspaceRoot 'Build\App\Native\YMCCOverlayBridge.dll' }
 if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw 'Build the RTSS bridge before running the installation test' }
 $out = Join-Path $WorkspaceRoot ('Build\Validation\RTSS\startup-install-' + [Guid]::NewGuid().ToString('N'))
 $rtss = Join-Path $out 'RTSS'
@@ -13,6 +13,7 @@ $powerControl = Join-Path $out 'PowerControl'
 New-Item -ItemType Directory -Path $client,$program,$powerControl -Force | Out-Null
 Copy-Item -LiteralPath $source -Destination (Join-Path $program 'YMCCOverlayBridge.dll')
 Copy-Item -LiteralPath (Join-Path $project 'PowerControl\RTSS-start.ps1') -Destination $powerControl
+Copy-Item -LiteralPath (Join-Path $project 'PowerControl\RTSS-InjectionBlacklist.ps1') -Destination $powerControl
 Copy-Item -LiteralPath (Join-Path $project 'PowerControl\RTSS-Overlays') -Destination $powerControl -Recurse
 # These are file markers, NOT executables/DLLs. InstallOnly must never launch
 # them, use the installed RTSS, discover processes, or load third-party code.
@@ -32,6 +33,10 @@ $config = Join-Path $rtss 'Profiles\Config'
 Require (-not (Test-Path -LiteralPath $bridge)) 'boot-script fixture begins without deployed bridge'
 Prepare
 Require ((Test-Path -LiteralPath $bridge -PathType Leaf) -and (Hash $bridge) -eq (Hash $source)) 'boot script installs missing bridge from retained program file'
+foreach ($name in @('NieRAutomata.exe','NieRAutomataCompat.exe')) {
+    $profile = Join-Path $rtss ('Profiles\' + $name + '.cfg')
+    Require ((Get-Content -LiteralPath $profile -Raw) -match '(?m)^EnableHooking=0\r?$') "boot provisions RTSS-only exclusion for $name"
+}
 Require ((Hash (Join-Path $program 'YMCCOverlayBridge.dll')) -eq (Hash $source)) 'boot script retains original DLL beside YMCC'
 $configText = Get-Content -LiteralPath $config -Raw
 Require ($configText -match '(?m)^YMCCOverlayBridge\.dll=1\r?$' -and $configText -match '(?m)^OverlayEditor\.dll=1\r?$') 'boot script creates config and enables both plugins'
@@ -46,11 +51,20 @@ Set-Content -LiteralPath $editor -Value "[Settings]`r`nLayout=user-custom.ovl`r`
 Set-Content -LiteralPath $global -Value "[Framerate]`r`nLimit=144`r`n[OSD]`r`nZoomRatio=3" -Encoding ascii
 Set-Content -LiteralPath $config -Value "[Plugins]`r`nHotkeyHandler.dll=0`r`nOverlayEditor.dll=0`r`nYMCCOverlayBridge.dll=0`r`n[Other]`r`nKeep=7" -Encoding ascii
 $before = @{}
-foreach ($path in @($custom,$editor,$global)) { $before[$path] = Hash $path }
+$unrelated = Join-Path $rtss 'Profiles\Unrelated.exe.cfg'
+$nier = Join-Path $rtss 'Profiles\NieRAutomata.exe.cfg'
+Set-Content -LiteralPath $unrelated -Value "[Hooking]`r`nEnableHooking=1" -Encoding ascii
+Set-Content -LiteralPath $nier -Value "[Hooking]`r`nEnableHooking=1`r`nInjectionDelay=200`r`n[Framerate]`r`nLimit=60" -Encoding Unicode
+foreach ($path in @($custom,$editor,$global,$unrelated)) { $before[$path] = Hash $path }
 $bridgeTime = (Get-Item -LiteralPath $bridge).LastWriteTimeUtc
 Prepare
 Require ((Get-Item -LiteralPath $bridge).LastWriteTimeUtc -eq $bridgeTime) 'repeat boot script does not replace an installed bridge'
-foreach ($path in @($custom,$editor,$global)) { Require ((Hash $path) -eq $before[$path]) 'repeat boot script preserves custom template Layout FPS zoom and editor config' }
+foreach ($path in @($custom,$editor,$global,$unrelated)) { Require ((Hash $path) -eq $before[$path]) 'repeat boot script preserves unrelated profiles and configuration' }
+$nierText = Get-Content -LiteralPath $nier -Raw
+Require ($nierText -match '(?m)^EnableHooking=0\r?$' -and $nierText -match '(?m)^InjectionDelay=200\r?$' -and $nierText -match '(?m)^Limit=60\r?$') 'existing Unicode game profile keeps non-exclusion fields'
+$nierBefore = Hash $nier
+Prepare
+Require ((Hash $nier) -eq $nierBefore) 'repeated exclusion preserves already-correct profile bytes'
 $configText = Get-Content -LiteralPath $config -Raw
 Require ($configText -match '(?m)^HotkeyHandler\.dll=0\r?$' -and $configText -match '(?m)^Keep=7\r?$') 'boot script preserves unrelated INI settings'
 Require ($configText -match '(?m)^YMCCOverlayBridge\.dll=1\r?$' -and $configText -match '(?m)^OverlayEditor\.dll=1\r?$') 'boot script re-enables required plugins'

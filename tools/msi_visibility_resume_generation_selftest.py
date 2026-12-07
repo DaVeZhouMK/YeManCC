@@ -108,7 +108,7 @@ def extract_inputs(raw: dict[str, bytes]) -> tuple[dict[str, bytes], dict]:
                   "ipc_emit msiVisibilityObserverNoteResume active call catch clearPowerResumeReady "
                   "consume deliverS4 observedSleepBoundarySequence radialInputIsolationInvalidate readPowerResumeReady "
                   "revokeSharedPowerMirrors s4Current sgCompleteSharedWakeClassification sgResumeClassificationHeld "
-                  "sgSleepTimeoutObservationHeld shutdown wakeBoundaryMatches".split())
+                  "sgSleepTimeoutObservationHeld shutdown wakeBoundaryMatches activeResumeReceiptTick".split())
     actual_calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", masked))
     if actual_calls - allowed:
         raise RuntimeError("Unreviewed resume dependency: " + repr(sorted(actual_calls - allowed)))
@@ -176,7 +176,7 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_sensorSuspendCallbackActive{false}, g_inputReady{true};
 static std::atomic<bool> g_exitRequested{false};
 static std::atomic<ULONGLONG> g_sharedPowerSuspendSerial{0},g_sgLatestSleepEntryFileTime{0};
-static struct { ULONGLONG observedSleepBoundarySequence() const { return 0; } } g_sleepPowerDispatch;
+static struct { ULONGLONG observedSleepBoundarySequence() const { return 0; } ULONGLONG activeResumeReceiptTick() const { return 0; } } g_sleepPowerDispatch;
 static std::atomic<bool> g_inputHostPowerAdmissionRevoked{false}, g_sgSleepCycleActive{false};
 static bool g_sgSleepQueryGateClosed=false, g_sgSleepQueryOwnsGeneration=false;
 static ULONGLONG g_sgSleepQueryGeneration=0, g_sgRetryDueTick=0, g_lastResumeNotifyTick=0;
@@ -298,6 +298,13 @@ static void sgQueueWork(SgWork work,ULONGLONG generation,ULONGLONG=0,const SgWor
 static bool sgResumeClassificationHeld(ULONGLONG) { return false; }
 static void sgCompleteSharedWakeClassification(ULONGLONG) {}
 static bool sgSleepTimeoutObservationHeld(ULONGLONG) { return false; }
+// The MSI fixture's fake Ready commit owns the receipt, not the observer.
+struct FakeReadyReceipt { ULONGLONG ticket=0; };
+static ULONGLONG fakeReadySerial=0;
+static FakeReadyReceipt readPowerResumeReady(ULONGLONG generation) {
+    return {g_resumeReadyGeneration.load()==generation&&fakeReadySerial==g_sharedPowerSuspendSerial.load()?1ULL:0ULL};
+}
+static void clearPowerResumeReady() { g_resumeReadyGeneration=0; }
 static void revokeSharedPowerMirrors() {}
 static void radialInputIsolationInvalidate() {}
 static struct { bool active() const { return false; } void shutdown() {} } g_radialOverlay;
@@ -330,7 +337,7 @@ static void earlyReceipt() {
 }
 // Ready commit is a fake boundary, not execution of the complete UI handler.
 static void readyCommit(ULONGLONG generation) {
-    g_powerLifecycle=PowerLifecycle::Ready;g_resumeReadyGeneration=generation;
+    g_powerLifecycle=PowerLifecycle::Ready;g_resumeReadyGeneration=generation;fakeReadySerial=g_sharedPowerSuspendSerial.load();
     g_inputReady=true;hardwareGate=true;g_inputHostPowerAdmissionRevoked=false;record("fake-ready-commit",generation);
 #include "actual_ready_call.inc"
 }

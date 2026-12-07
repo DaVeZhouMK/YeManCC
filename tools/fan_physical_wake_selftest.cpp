@@ -10,6 +10,7 @@ void check(const char* name,bool ok){++checks;if(!ok)++failures;std::cout<<(ok?"
 // Only their external dependencies are stubs: no Windows, Host, network or hardware I/O.
 #ifdef YMCC_FAN_PHYSICAL_WAKE_NATIVE_CALLERS
 #include <cstdint>
+#include "../native/sleep_kernel_cycle.h"
 #include "../native/sleep_power_observation.h"
 #include "../native/fan_response_contract.h"
 #include <algorithm>
@@ -66,6 +67,7 @@ using LPARAM=::std::intptr_t;
 constexpr unsigned ES_CONTINUOUS=1,ES_SYSTEM_REQUIRED=2,WM_FAN_PHYSICAL_WAKE_READY=3;
 int g_hwnd=1,disarms=0,workerStarts=0,readyPosts=0,readyLogs=0,wakeLogs=0,sharedWakeOffers=0;
 bool active=false,failThread=false,sleepRetry=false,throwSuspend=false;
+void (*beforeThreadFailure)()=nullptr;
 bool failSuspendNotification=false;
 bool failCloseTrace=false;
 unsigned closeTraceFailures=0,writeCancels=0;
@@ -81,6 +83,11 @@ static bool rejectPublicWakePost=false,clearRetryDuringPolicy=false;
 static bool fixtureAcceptUserS0=false;
 static constexpr unsigned long long kFanResumeObserveWindowMs=15000;
 static unsigned publicWakePosts=0,publicWakeDispatches=0,publicWakeSignals=0;
+static bool failPublicWakeSignal=false,crossThreadKernelWake=false,acceptKernelWakeHint=false;
+static bool acceptKernelWakeNotify=false;
+static unsigned kernelWakeHints=0,kernelWakeNotifies=0;
+static bool duplicateDuringKernelDrain=false;
+static bool replaceEntryDuringKernelDrain=false, suspendDuringKernelDrain=false;
 #define CALLBACK
 using FanFixtureTimer=void (*)(HWND,UINT,UINT_PTR,DWORD);
 static FanFixtureTimer fanWakeTimer=nullptr;
@@ -104,6 +111,20 @@ struct SgWorkItem;
 ULONGLONG g_sgAcceptedS4WakeFileTime=0;
 ::std::atomic<ULONGLONG> g_sgLastPowerButtonSleepIntentFileTime{0},g_sgLatestUserSleepEntryFileTime{0};
 ::std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+// Port doubles for the coordinator: legacy tests supply admitted entries;
+// the display-only tests expose a newer raw record without changing admission.
+static bool useKernelControlEvidence=false;
+static ymcc::sleeppower::KernelCycleObservations fixtureKernelControlEvidence;
+static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
+ return useKernelControlEvidence?fixtureKernelControlEvidence.latestControlSuspendEntryAt():
+     g_sgLatestSleepEntryFileTime.load(::std::memory_order_acquire);
+}
+static bool sgKernelControlSuspendEntryCurrent(ULONGLONG generation,ULONGLONG originalAt) noexcept {
+ if(useKernelControlEvidence)return fixtureKernelControlEvidence.controlSuspendEntryCurrent(generation,originalAt);
+ // A few older cases supply the producer post directly, before setting the
+ // fixture watermark; the integrated display cases do not use this shortcut.
+ return originalAt&&originalAt>=sgLatestKernelControlSuspendEntryFileTime();
+}
 ::std::atomic<ULONGLONG> g_sgClosedSleepIntentFileTime{0};
 #ifndef PBT_APMSUSPEND
 constexpr unsigned PBT_APMSUSPEND=4;
@@ -119,7 +140,7 @@ static struct {
  ULONGLONG observedSleepBoundarySequence() const {return boundary.sequence;}
  ULONGLONG observedSequence() const {return sharedNotificationSequence;}
  bool pendingSuspend() const {return sharedPowerPending;}
- bool signalOwnerWake() const {++publicWakeSignals;return true;}
+ bool signalOwnerWake() const {++publicWakeSignals;return !failPublicWakeSignal;}
 } g_sleepPowerDispatch;
 static ::std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
 static struct { ULONGLONG dispatchFileTime=0; } g_sgInternalSleepRequest;
@@ -153,6 +174,7 @@ unsigned long long sharedGeneration=2;
 ::std::vector<json> eventDetails;
 ::std::vector<json> projectedPowerEvents;
 ::std::vector<unsigned long long> closes,resumes;
+::std::vector<::std::string> closeReasons;
 ::std::deque<::std::function<void()>> workers;
 static unsigned long long currentPowerGeneration(){return sharedGeneration;}
 static unsigned long long currentFanPowerGeneration(){return g_fanPhysicalWake.generation(sharedGeneration);}
@@ -197,8 +219,16 @@ static unsigned long long g_resumeProbeGeneration=0,g_resumeProbeTicket=0;
 static unsigned g_resumeProbeAttempts=0;
 static bool g_resumeProbeInFlight=false,g_resumeProbeForcedReset=false;
 static void armPowerResumeWatchdog(unsigned long long){}
-static void nudgeWebViewAfterResume(bool){}
-static void schedulePowerResumeProbe(unsigned long long,uint64_t,unsigned){}
+static bool suspendDuringReadyNudge=false;
+static unsigned resumeProbeSchedules=0;
+static void nudgeWebViewAfterResume(bool){
+ if(!suspendDuringReadyNudge)return;
+ ++g_sharedPowerSuspendSerial;
+ g_powerLifecycle=PowerLifecycle::Suspended;
+ hardwareGate=false;
+ g_resumeProbeTicket=0;
+}
+static void schedulePowerResumeProbe(unsigned long long,uint64_t,unsigned){++resumeProbeSchedules;}
 static bool sgShouldKeepInputDuringStandby(){return true;}
 static ::std::mutex g_fanLeaseKeepaliveMx;
 static ::std::string g_fanLeaseId;
@@ -243,16 +273,21 @@ static FanResumeScheduleResult fanHostScheduleFanResume(unsigned long long g,boo
  if(!continuing)resumes.push_back(g);
  return {true,manual?(continuing?continuing:1ULL):0ULL};
 }
-static bool fanHostEmergencySuspend(const char*,unsigned long long g){closes.push_back(g);executionRequestsOwned=executionRequestsOwned&&executionThread!=0&&executionStates[0]==0&&(executionStates.at(executionThread)&ES_SYSTEM_REQUIRED)!=0;if(throwSuspend)throw ::std::runtime_error("fixture-suspend-failed");return true;}
+static bool fanHostEmergencySuspend(const char* reason,unsigned long long g){closes.push_back(g);closeReasons.emplace_back(reason);executionRequestsOwned=executionRequestsOwned&&executionThread!=0&&executionStates[0]==0&&(executionStates.at(executionThread)&ES_SYSTEM_REQUIRED)!=0;if(throwSuspend)throw ::std::runtime_error("fixture-suspend-failed");return true;}
 static unsigned SetThreadExecutionState(unsigned state){const auto previous=executionStates.at(executionThread);executionStates.at(executionThread)=state&ES_SYSTEM_REQUIRED;return previous;}
-static bool PostMessageW(int,UINT message,WPARAM,LPARAM){
+static bool PostMessageW(int,UINT message,WPARAM w,LPARAM l){
+ if(message==WM_SG_S4_WAKE&&!w&&!l){++kernelWakeHints;return acceptKernelWakeHint;}
  if(message==WM_FAN_PHYSICAL_WAKE_READY){++readyPosts;return true;}
  ++publicWakePosts;return !rejectPublicWakePost;
 }
 static DWORD GetWindowThreadProcessId(HWND,DWORD* process){*process=1;return 1;}
 static DWORD GetCurrentProcessId(){return 1;}
-static DWORD GetCurrentThreadId(){return 1;}
-static bool SendNotifyMessageW(HWND,UINT,WPARAM,LPARAM){throw ::std::logic_error("unexpected second replay path");}
+static DWORD GetCurrentThreadId(){return crossThreadKernelWake?2:1;}
+static bool SendNotifyMessageW(HWND,UINT message,WPARAM w,LPARAM l){
+ if(!crossThreadKernelWake||message!=WM_SG_S4_WAKE||w||l)throw ::std::logic_error("unexpected kernel wake owner hint");
+ ++kernelWakeNotifies;
+ return acceptKernelWakeNotify;
+}
 static LRESULT SendMessageW(HWND,UINT,WPARAM,LPARAM);
 static LRESULT fixtureSharedS0Policy(WPARAM,LPARAM){
  ++publicWakeDispatches;
@@ -289,7 +324,7 @@ class thread {
  ::std::function<void()> work_;
 public:
  template<class F> explicit thread(F&& work):work_(::std::forward<F>(work)){
-  if(failThread)throw ::std::runtime_error("fixture-thread-schedule-failed");
+  if(failThread){if(beforeThreadFailure)beforeThreadFailure();throw ::std::runtime_error("fixture-thread-schedule-failed");}
  }
  void detach(){workers.push_back(::std::move(work_));++workerStarts;}
 };
@@ -308,7 +343,17 @@ static long fanKernelPowerFact(LPARAM l){
 #include "fan_physical_wake_native_fact.inc"
 }
 static LRESULT SendMessageW(HWND,UINT message,WPARAM w,LPARAM l){
- if(message==WM_FAN_KERNEL_POWER_FACT)return fanKernelPowerFact(l);
+ if(message==WM_SG_S0_WAKE&&duplicateDuringKernelDrain){
+  duplicateDuringKernelDrain=false;
+  sgPostKernelWake(g_hwnd,currentPowerGeneration(),static_cast<ULONGLONG>(l),message,w);
+  sgPostKernelWake(g_hwnd,currentPowerGeneration(),static_cast<ULONGLONG>(l)+10,message,w);
+ }
+ if(message==WM_FAN_KERNEL_POWER_FACT){
+  const auto result=fanKernelPowerFact(l);
+  if(replaceEntryDuringKernelDrain){replaceEntryDuringKernelDrain=false;g_sgLatestSleepEntryFileTime=120;}
+  if(suspendDuringKernelDrain){suspendDuringKernelDrain=false;g_sleepPowerDispatch.boundary={120,4};}
+  return result;
+ }
  return message==WM_SG_S0_WAKE?fanSharedS0(w,l):fanSharedS4(w,l);
 }
 // Legacy leaf scenarios recheck the same wake explicitly. The worker-to-
@@ -341,14 +386,19 @@ static void reset(){
   failWakeLog=nullptr;failedWakeLogs=0;
   failCloseTrace=false;closeTraceFailures=writeCancels=0;g_fanLeaseId.clear();g_fanLeaseKeepaliveArmed=false;
   executionThread=0;executionStates.assign(1,0);executionRequestsOwned=true;
- events.clear();eventDetails.clear();projectedPowerEvents.clear();closes.clear();resumes.clear();
+ events.clear();eventDetails.clear();projectedPowerEvents.clear();closes.clear();closeReasons.clear();resumes.clear();
  dropFanWakeEvents=failFanWakeTimer=false;fanWakeDrops=0;fanWakeTimer=nullptr;fanWakeTimerId=0;fanWakeTimerDue=0;++fanWakeIntentRevision;
  clearPowerResumeReady();g_inputReady.store(false);g_resumeReadyTick=0;fakeTick=1000;lastCommitGeneration=0;hardwareGate=true;commitCalls=0;
  g_sgAcceptedS4WakeFileTime=0;g_sleepPowerDispatch.boundary={};g_sgLastPowerButtonSleepIntentFileTime=0;
  g_sgLatestUserSleepEntryFileTime=0;g_sgLatestSleepEntryFileTime=0;g_sgInternalSleepRequest={};renewS4=true;s4CommonWake=0;
+ useKernelControlEvidence=false;fixtureKernelControlEvidence.reset();
  s4IngressDuringAbort={};
  g_sgFailedS4Delivery={};g_sgOriginalHibernateIngress={};publicWakePosts=publicWakeDispatches=publicWakeSignals=0;
  rejectPublicWakePost=clearRetryDuringPolicy=false;
+ failPublicWakeSignal=crossThreadKernelWake=acceptKernelWakeHint=acceptKernelWakeNotify=false;
+ kernelWakeHints=kernelWakeNotifies=0;
+ duplicateDuringKernelDrain=false;
+ replaceEntryDuringKernelDrain=suspendDuringKernelDrain=false;
  fixtureAcceptUserS0=false;
  g_powerLifecycle=PowerLifecycle::Resuming;
  (void)recordPowerResumeReady(sharedGeneration,capturePowerResumeBoundary(),true);
@@ -373,6 +423,35 @@ static void testWakeDiagnostics(){
   fixtureFanProjection.attempted=0;fanSharedReadyProjection();
   check("wake diagnostics do not duplicate a completed physical wake",
       resumes.size()==offers&&readyCount()==notices&&closes.size()==1&&commitCalls==0);
+ }
+}
+static void testDisplayOnlyKeepsFanControl(){
+ const auto recordEntry=[](ULONGLONG at,int reason){
+  g_sgLatestSleepEntryFileTime=at;
+  fixtureKernelControlEvidence.record(506,{at,currentPowerGeneration(),reason});
+ };
+ for(const bool deliverEntry:{true,false}){
+  reset();active=true;g_fanLeaseId="display-off-live-lease";g_fanLeaseKeepaliveArmed=true;
+  const auto generation=currentFanPowerGeneration();
+  useKernelControlEvidence=true;recordEntry(100,12);
+  if(deliverEntry)dispatchFact(506,100);
+  check(deliverEntry?"display-only 506 does not disarm or queue Close":"display-only observation does not revoke Fan write admission",
+        fanHostPowerMayWrite()&&currentFanPowerGeneration()==generation&&disarms==0&&workers.empty());
+  dispatchFact(507,110);drain();
+  check(deliverEntry?"display-only exit does not rearm Fan":"display-only exit cannot replay an unadmitted 506",
+        fanHostPowerMayWrite()&&currentFanPowerGeneration()==generation&&disarms==0&&closes.empty()&&resumes.empty());
+  recordEntry(120,1);
+  dispatchFact(506,120);drain();
+  check("real sleep after display-only still disarms and closes",!fanHostPowerMayWrite()&&disarms==1&&closes.size()==1);
+  dispatchFact(507,130);fanSharedReadyProjection();
+  const auto sleepGeneration=currentFanPowerGeneration();
+  const auto priorWakeLogs=wakeLogs;
+  check("real sleep still restores Fan after its own exit",fanHostPowerMayWrite()&&resumes.size()==1);
+  recordEntry(140,12);
+  dispatchFact(506,140);dispatchFact(507,150);drain();
+  check("display-only exit cannot refresh an older matched Fan wake",
+        currentFanPowerGeneration()==sleepGeneration&&fanHostPowerMayWrite()&&disarms==1&&closes.size()==1&&
+        resumes.size()==1&&wakeLogs==priorWakeLogs);
  }
 }
 static void testColdStartupGrant(){
@@ -628,6 +707,14 @@ static void testFanSharedReadyOrdering(){
   }
   g_powerResumeReadyRedelivery=0;
  }
+ reset();g_powerLifecycle=PowerLifecycle::Resuming;
+ const auto ticket=recordPowerResumeReady(sharedGeneration,capturePowerResumeBoundary(),true);
+ resumeProbeSchedules=0;suspendDuringReadyNudge=true;
+ fanSharedReadyDispatch(sharedGeneration,ticket);
+ suspendDuringReadyNudge=false;
+ check("new Suspend during WebView nudge must not rearm the previous Ready probe",
+       ticket&&commitCalls==1&&g_powerLifecycle==PowerLifecycle::Suspended&&
+       !g_resumeProbeTicket&&resumeProbeSchedules==0);
 }
 static void testFanCanceledSleepDelivery(){
  for(bool wantFan:{true,false}){
@@ -753,6 +840,70 @@ static void testSharedFanProjectionRedelivery(){
       resumes.back()!=suspendedWake&&projectedPowerEvents.front().value("fanWakeGeneration",0ULL)==resumes.back());
 }
 static void testCoordinatorFanEntryDelivery(){
+ reset();active=true;
+ const auto queuedScope=currentFanPowerGeneration();
+ g_sgLatestSleepEntryFileTime=120;
+ fanKernelPowerFact(100);
+ check("a queued stale Fan 506 cannot start Close or advance the Fan scope",
+       workers.empty()&&workerStarts==0&&currentFanPowerGeneration()==queuedScope);
+ fanKernelPowerFact(120);drain();
+ check("the latest queued Fan 506 closes exactly once without granting wake",
+       closes.size()==1&&workerStarts==1&&resumes.empty()&&!fanHostPowerMayWrite());
+ for(bool unknownTime:{false,true}){
+  reset();active=true;
+  const auto before=currentFanPowerGeneration();
+  g_sgLatestSleepEntryFileTime=100;
+  g_sleepPowerDispatch.boundary={unknownTime?0ULL:120ULL,4};
+  fanKernelPowerFact(100);
+  check("a queued Fan 506 behind the current Native Suspend cannot start Close",
+        workers.empty()&&workerStarts==0&&currentFanPowerGeneration()==before);
+  if(!unknownTime){
+   g_sgLatestSleepEntryFileTime=130;
+   fanKernelPowerFact(130);fanKernelPowerFact(130);drain();
+   check("an entry after the dated Native Suspend still closes exactly once",
+         closes.size()==1&&workerStarts==1&&resumes.empty()&&!fanHostPowerMayWrite());
+  }
+ }
+ for(bool replay:{false,true}){
+  reset();active=true;rejectPublicWakePost=replay;
+  const auto before=currentFanPowerGeneration(),shared=currentPowerGeneration();
+  g_sgLatestSleepEntryFileTime=100;
+  sgPostKernelWake(g_hwnd,shared,100,WM_FAN_KERNEL_POWER_FACT,0);
+  g_sgOriginalHibernateIngress={shared,120,WM_SG_S4_WAKE,shared};
+  if(replay)sgRedeliverS4Wake(g_hwnd);else fanKernelPowerFact(100);
+  check("Fan 506 overtaken by same-generation original 107 cannot start Close",
+        currentFanPowerGeneration()==before&&workerStarts==0&&workers.empty());
+  g_sgLatestSleepEntryFileTime=130;
+  sgPostKernelWake(g_hwnd,shared,130,WM_FAN_KERNEL_POWER_FACT,0);
+  if(replay)sgRedeliverS4Wake(g_hwnd);else fanKernelPowerFact(130);
+  drain();
+  check("Fan 506 newer than original 107 closes once without granting wake",
+        closes.size()==1&&workerStarts==1&&resumes.empty()&&!fanHostPowerMayWrite());
+ }
+ for(bool superseded:{false,true}){
+  reset();active=true;g_sgLatestSleepEntryFileTime=120;
+  fanKernelPowerFact(100);
+  // The classified exit reaches the window before the current Fan entry post.
+  (void)fanSharedS0(12,130);
+  const auto scope=currentFanPowerGeneration();
+  fanKernelPowerFact(120);
+  fanSharedReadyProjection();
+  check("current S0 exit catches up the latest 506 without resuming during Close",
+        currentFanPowerGeneration()==scope&&g_fanPhysicalWake.physical(scope,120)&&
+        workerStarts==1&&resumes.empty()&&!fanHostPowerMayWrite());
+  if(superseded)g_sgLatestSleepEntryFileTime=140;
+  const auto beforeCloseReturned=sharedWakeOffers;
+  drain();
+  if(!superseded)check("Close completion asks the public owner to project again",sharedWakeOffers>beforeCloseReturned);
+  // The fixture counts publication requests; the real owner dispatches them.
+  fixtureFanProjection.attempted=0;
+  (void)fanSharedS0(12,130);
+  fanSharedReadyProjection();
+  const auto read=fanLifecycleSnapshot({});
+  check("only a current 506/507 pair resumes once after Close and duplicate delivery",
+        closes.size()==1&&resumes.size()==static_cast<unsigned>(!superseded)&&
+        read.value("resumeReady",false)==!superseded&&commitCalls==0);
+ }
  for(bool enabled:{true,false}){
   reset();active=enabled;rejectPublicWakePost=true;
   const auto shared=currentPowerGeneration();
@@ -858,6 +1009,23 @@ static void testCoordinatorS0FanDelivery(){
  check("replayed and duplicate normal 507 yield one Close and one background resume",
        closes==::std::vector<ULONGLONG>{generation}&&resumes==::std::vector<ULONGLONG>{generation}&&commitCalls==0);
 
+ for(bool timerAccepted:{true,false}){
+  reset();active=true;g_sgLatestSleepEntryFileTime=100;
+  failPublicWakeSignal=true;acceptKernelWakeHint=true;
+  kernelWakeTestTimer=true;kernelWakeTestTimerAccepted=timerAccepted;
+  sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12,true);
+  check(timerAccepted?"same-thread wake uses accepted timer without hint":
+      "same-thread wake queues hint when event and timer refuse",publicWakeSignals==1&&
+      kernelWakeHints==(timerAccepted?0u:1u)&&kernelWakeNotifies==0&&publicWakeDispatches==0&&
+      g_sgFailedS4Delivery.modern.originalWake==110);
+  if(timerAccepted||kernelWakeHints==1){
+   sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+   drain();fanCloseWake(currentFanPowerGeneration());
+   check("same-thread wake fallback drains the original once",publicWakeDispatches==1&&resumes.size()==1);
+  }
+  kernelWakeTestTimer=false;g_sleepPowerRedeliveryArmed=false;
+ }
+
  reset();active=true;rejectPublicWakePost=true;g_sgLatestSleepEntryFileTime=100;
  sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12);
  g_sgLatestSleepEntryFileTime=120;
@@ -876,6 +1044,74 @@ static void testCoordinatorS0FanDelivery(){
  check("readback departure and late matching live notice cannot duplicate Fan recovery",
        closes.size()==1&&resumes.size()==1&&commitCalls==0);
 
+ for(int route:{0,1,2}){
+  reset();active=true;g_sgLatestSleepEntryFileTime=100;
+  crossThreadKernelWake=failPublicWakeSignal=true;
+  acceptKernelWakeNotify=route==0;
+  acceptKernelWakeHint=route==1;
+  rejectPublicWakePost=route==2;
+  sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12,route!=2);
+  const char* name=route==0?"successful owner notification needs no queued hint":route==1?
+    "refused cross-thread owner notification queues one hint": "refused owner transports retain debt without spinning";
+  check(name,publicWakePosts==(route==2?1u:0u)&&publicWakeSignals==1&&kernelWakeNotifies==1&&
+      kernelWakeHints==(route==0?0u:1u)&&publicWakeDispatches==0&&workers.empty()&&
+      g_sgFailedS4Delivery.modern.originalWake==110);
+  if(route==2){
+   // A later live receipt reuses the retained slot when the owner hint can queue.
+   acceptKernelWakeHint=true;
+   sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12);
+   check("matching live receipt retries the retained owner hint once",publicWakePosts==1&&
+       publicWakeSignals==2&&kernelWakeNotifies==2&&kernelWakeHints==2&&publicWakeDispatches==0);
+  }
+  if(route!=2||kernelWakeHints==2){
+   if(route==1&&kernelWakeHints!=1)continue;
+   sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+   drain();fanCloseWake(currentFanPowerGeneration());
+   check("accepted owner hint drains original wake exactly once",publicWakeDispatches==1&&resumes.size()==1);
+  }
+ }
+
+ reset();active=true;rejectPublicWakePost=true;g_sgLatestSleepEntryFileTime=100;
+ sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12);
+ rejectPublicWakePost=false;
+ sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12);
+ // Deliver any successful direct post, then drain the original mailbox.
+ if(publicWakePosts==2)(void)fanSharedS0(12,110);
+ sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+ drain();fanCloseWake(currentFanPowerGeneration());
+ check("live duplicate cannot dispatch separately from its retained receipt",
+       publicWakeDispatches==1&&resumes.size()==1);
+
+ reset();active=true;rejectPublicWakePost=true;g_sgLatestSleepEntryFileTime=100;
+ sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,12);
+ rejectPublicWakePost=false;
+ duplicateDuringKernelDrain=true;
+ sgRedeliverS4Wake(g_hwnd);
+ drain();fanCloseWake(currentFanPowerGeneration());
+ check("in-flight mailbox receipt suppresses only the exact live duplicate",
+       !duplicateDuringKernelDrain&&publicWakePosts==2&&publicWakeDispatches==1&&resumes.size()==1);
+
+ for(bool nativeFirst:{false,true}){
+  reset();active=true;rejectPublicWakePost=true;g_sgLatestSleepEntryFileTime=100;
+  const auto owner=currentPowerGeneration();
+  sgPostKernelWake(g_hwnd,owner,100,WM_FAN_KERNEL_POWER_FACT,0);
+  sgPostKernelWake(g_hwnd,owner,110,WM_SG_S0_WAKE,12);
+  suspendDuringKernelDrain=nativeFirst;
+  replaceEntryDuringKernelDrain=!nativeFirst;
+  sgRedeliverS4Wake(g_hwnd);
+  drain();fanCloseWake(currentFanPowerGeneration());
+  check("a new original 506 or Native suspend during the drain blocks the old exit",
+        !suspendDuringKernelDrain&&!replaceEntryDuringKernelDrain&&publicWakeDispatches==0&&
+        closes.size()==1&&resumes.empty()&&!fanHostPowerMayWrite());
+  g_sgLatestSleepEntryFileTime=120;
+  sgPostKernelWake(g_hwnd,owner,120,WM_FAN_KERNEL_POWER_FACT,0);
+  sgPostKernelWake(g_hwnd,owner,130,WM_SG_S0_WAKE,12);
+  sgRedeliverS4Wake(g_hwnd);drain();fanCloseWake(currentFanPowerGeneration());
+  sgRedeliverS4Wake(g_hwnd);
+  check("the replacement sleep can still recover exactly once through the same mailbox",
+        publicWakeDispatches==1&&resumes.size()==1&&commitCalls==0);
+ }
+
  reset();active=true;rejectPublicWakePost=true;g_sgLatestSleepEntryFileTime=100;
  sgPostKernelWake(g_hwnd,currentPowerGeneration(),110,WM_SG_S0_WAKE,1);
  g_sgLatestSleepEntryFileTime=120;
@@ -883,6 +1119,25 @@ static void testCoordinatorS0FanDelivery(){
  sgRedeliverS4Wake(g_hwnd);drain();fanCloseWake(currentFanPowerGeneration());
  check("stale queued power-button exit cannot discard the next sleep's completed 507",
        publicWakeDispatches==1&&closes.size()==1&&resumes.size()==1);
+
+ for(bool newerFirst:{false,true}){
+  reset();active=true;rejectPublicWakePost=true;g_sgLatestSleepEntryFileTime=100;
+  const auto owner=currentPowerGeneration();
+  sgPostKernelWake(g_hwnd,owner,110,WM_SG_S0_WAKE,1);
+  g_sgLatestSleepEntryFileTime=120;
+  rejectPublicWakePost=false;
+  sgPostKernelWake(g_hwnd,owner,130,WM_SG_S0_WAKE,12);
+  check("new cycle's distinct 507 gets a direct post while the old receipt is retained",
+        publicWakePosts==2&&publicWakeSignals==1&&g_sgFailedS4Delivery.modern.originalWake==110);
+  if(newerFirst)(void)fanSharedS0(12,130);
+  sgRedeliverS4Wake(g_hwnd);
+  check("either mixed route order retires the old 507 without processing it",
+        publicWakeDispatches==(newerFirst?1u:0u)&&!g_sgFailedS4Delivery.modern.generation);
+  if(!newerFirst)(void)fanSharedS0(12,130);
+  drain();fanCloseWake(currentFanPowerGeneration());
+  check("mixed routes recover once under the new 506 in either order",
+        publicWakeDispatches==1&&closes.size()==1&&resumes.size()==1&&commitCalls==0);
+ }
 
  reset();active=true;dispatchFact(506,100);drain();
  (void)fanSharedS0(20,110);
@@ -899,6 +1154,43 @@ static void testCoordinatorS0FanDelivery(){
  check("Fan consumes original receipt only after the public policy releases retry",resumes.size()==1);
 }
 static void testCoordinatorReadbackS4FanDelivery(){
+ // Win5 2026-12-06 15:49 export, sleep-facts.log 180, 186 and 184:
+ // the writer's later journal time is not the original 107 time.
+ constexpr ULONGLONG original107=134409617125185552ULL;
+ constexpr ULONGLONG journalDelay=55102405ULL*10000;
+ constexpr ULONGLONG sameSuspend=original107-3138ULL*10000;
+ for (const auto scenario:{0,1,2}) {
+  reset();active=true;g_powerLifecycle=PowerLifecycle::Suspended;
+  fakeTick=original107+journalDelay;
+  const auto scopedGeneration=currentPowerGeneration();
+  g_sleepPowerDispatch.boundary={scenario==1?original107+1:sameSuspend,4};
+  fanSharedS4(scenario==2?scopedGeneration-1:scopedGeneration,original107);
+  if(scenario==0){
+   check("Win5 long-gap original 107 reaches the common wake in its own suspend scope",
+        s4CommonWake==1&&g_sgAcceptedS4WakeFileTime==original107);
+   fanSharedS4(scopedGeneration,original107);
+   check("duplicate long-gap 107 cannot repeat the common wake",s4CommonWake==1);
+  }else{
+   check(scenario==1?"newer Native suspend boundary rejects the same long-gap 107":
+                    "retired callback generation rejects the same long-gap 107",
+        s4CommonWake==0&&g_sgAcceptedS4WakeFileTime==0&&resumes.empty());
+  }
+ }
+ reset();active=true;g_sgLatestSleepEntryFileTime=100;
+ const auto mixedOwner=currentPowerGeneration();
+ rejectPublicWakePost=true;
+ sgPostKernelWake(g_hwnd,mixedOwner,110,WM_SG_S0_WAKE,12);
+ g_sgOriginalHibernateIngress={mixedOwner,120,WM_SG_S4_WAKE,mixedOwner};
+ rejectPublicWakePost=false;
+ sgPostKernelWake(g_hwnd,mixedOwner,120,WM_SG_S4_WAKE,mixedOwner);
+ sgRedeliverS4Wake(g_hwnd);
+ check("direct 107 ingress fences older retained 507 before the 107 window runs",
+       publicWakePosts==2&&publicWakeDispatches==0&&s4CommonWake==0&&workers.empty()&&resumes.empty());
+ (void)fanSharedS4(mixedOwner,120);
+ check("direct 107 still reaches the common wake owner after draining the stale 507",
+       s4CommonWake==1&&g_sgAcceptedS4WakeFileTime==120&&!fanHostPowerMayWrite()&&resumes.empty());
+ drain();
+
  reset();active=true;dispatchFact(506,100);drain();
  const auto owningGeneration=currentPowerGeneration();
  g_sgOriginalHibernateIngress={owningGeneration,120,WM_SG_S4_WAKE,owningGeneration};
@@ -1295,7 +1587,7 @@ static void testCallers(){
  const auto old=g_fanPhysicalWake.recordSleep(sharedGeneration,100);
  fanHostQueueSuspend("kernel-power-506-physical",old);
  const auto next=g_fanPhysicalWake.recordSleep(sharedGeneration,200);
- fanHostQueueSuspend("kernel-power-506-physical",next);
+ fanHostQueueSuspend("suspend-broadcast",next);
  check("real native new generation queued behind owner invalidates immediately",next>old&&disarms==2&&events==::std::vector<::std::string>{"fan.suspending","fan.suspending"}&&workerStarts==1&&workers.size()==1);
  fanHostQueueSuspend("duplicate-new-pending",next);
  check("real native same pending generation invalidates only once",disarms==2&&events.size()==2&&workerStarts==1);
@@ -1304,6 +1596,7 @@ static void testCallers(){
  check("real native queued generation cannot publish early",resumes.empty()&&readyLogs==0&&events.size()==2);
  drain();
  check("real native one worker drains old and newest Close in order",closes==::std::vector<unsigned long long>{old,next}&&workerStarts==1&&sharedWakeOffers==1&&readyPosts==0&&g_fanPhysicalWake.ready(next));
+ check("queued Close keeps its own reason despite a duplicate",closeReasons==::std::vector<::std::string>{"kernel-power-506-physical","suspend-broadcast"});
  fanHostPublishPhysicalWake(next);
  check("real native newest completion permits one current ready publication",resumes==::std::vector<unsigned long long>{next}&&readyLogs==1&&events.back()=="fan.resume-ready");
  reset();
@@ -1411,6 +1704,92 @@ static void testCallers(){
  drain();fanHostPublishPhysicalWake(withLostStart);fanHostPublishPhysicalWake(withLostStart);
  check("current 507 resumes once after the restarted Close returns",
        closes==::std::vector<unsigned long long>{withLostStart}&&resumes==closes&&readyLogs==1&&commitCalls==0);
+ for(const bool persistentFailure:{false,true}){
+  reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspended);failThread=true;
+  beforeThreadFailure=[] {
+    beforeThreadFailure=nullptr;
+    dispatchFact(507,200);
+    fanHostScheduleEmergencyResume(sharedGeneration);
+    sharedWakeOffers=0; // Consume deliveries that preceded the failed start.
+  };
+  const auto racedStart=g_fanPhysicalWake.recordSleep(sharedGeneration,100);
+  fanHostQueueSuspend("suspend-broadcast",racedStart);
+  const auto failureDeliveries=sharedWakeOffers;
+  check("wake consumed before constructor failure gets one fresh public delivery without opening writes",
+        failureDeliveries==1&&workers.empty()&&closes.empty()&&resumes.empty()&&!fanHostPowerMayWrite());
+  failThread=persistentFailure;
+  if(failureDeliveries)fanHostScheduleEmergencyResume(sharedGeneration);
+  if(persistentFailure){
+   check("failed wake retry posts no further delivery and leaves writes blocked",
+         sharedWakeOffers==failureDeliveries&&workers.empty()&&closes.empty()&&resumes.empty()&&
+         g_fanPhysicalWake.needsClose(racedStart)&&!fanHostPowerMayWrite());
+  }else{
+   drain();fanHostPublishPhysicalWake(racedStart);
+   check("failure delivery restarts and resumes only the current generation",
+         closes==::std::vector<unsigned long long>{racedStart}&&resumes==closes&&workerStarts==1&&commitCalls==0);
+   drain();
+  }
+ }
+ reset();active=true;failThread=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
+ dispatchFact(506,100);const auto failedOlderStart=currentFanPowerGeneration();
+ dispatchFact(507,200);
+ beforeThreadFailure=[] {
+   beforeThreadFailure=nullptr;
+   dispatchFact(506,300);
+   dispatchFact(507,400);
+   fanHostScheduleEmergencyResume(sharedGeneration);
+   sharedWakeOffers=0;
+ };
+ fanHostScheduleEmergencyResume(sharedGeneration);
+ const auto failedNewerStart=currentFanPowerGeneration(), newStartOffers=static_cast<ULONGLONG>(sharedWakeOffers);
+ check("old retry failure preserves a fresh delivery for a newly queued and already woken generation",
+       failedNewerStart>failedOlderStart&&newStartOffers==1&&workers.empty()&&closes.empty()&&
+       g_fanPhysicalWake.needsClose(failedNewerStart)&&!fanHostPowerMayWrite());
+ failThread=false;
+ if(newStartOffers)fanHostScheduleEmergencyResume(sharedGeneration);
+ drain();fanHostPublishPhysicalWake(failedNewerStart);
+ check("newer generation performs its own Close and resumes once after the old retry failure",
+       closes==::std::vector<ULONGLONG>{failedNewerStart}&&resumes==closes&&workerStarts==1&&commitCalls==0);
+ drain();
+ reset();active=true;failThread=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
+ g_sgLatestSleepEntryFileTime=100;dispatchFact(506,100);
+ const auto supersededStart=currentFanPowerGeneration();
+ dispatchFact(507,200);failThread=false;
+ // The shared delivery entered before the newer 506 reached the Fan window.
+ g_sgLatestSleepEntryFileTime=300;
+ fanHostPublishPhysicalWake(supersededStart,true);
+ check("unstarted Close cannot retry after newer raw entry wins before Fan delivery",
+       workers.empty()&&closes.empty()&&resumes.empty()&&disarms==1&&!fanHostPowerMayWrite());
+ dispatchFact(506,300);const auto nextStart=currentFanPowerGeneration();
+ dispatchFact(507,400);drain();fanHostPublishPhysicalWake(nextStart,true);
+ check("new raw entry keeps its own Close and resumes once",
+       nextStart>supersededStart&&closes==::std::vector<ULONGLONG>{nextStart}&&resumes==closes&&workerStarts==1);
+ reset();active=true;failThread=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
+ g_sgLatestSleepEntryFileTime=100;dispatchFact(506,100);
+ const auto postedRetry=currentFanPowerGeneration();
+ dispatchFact(507,200);failThread=false;
+ fanHostPublishPhysicalWake(postedRetry,true);
+ check("current wake retry installs a worker before the next raw entry",workers.size()==1&&closes.empty());
+ g_sgLatestSleepEntryFileTime=300;drain();
+ check("new raw entry prevents an already posted retry from reaching the Host",
+       closes.empty()&&resumes.empty()&&g_fanPhysicalWake.needsClose(postedRetry)&&!fanHostPowerMayWrite());
+ dispatchFact(506,300);const auto postedSuccessor=currentFanPowerGeneration();
+ dispatchFact(507,400);drain();fanHostPublishPhysicalWake(postedSuccessor,true);
+ check("posted stale retry does not prevent the next cycle from resuming",
+       postedSuccessor>postedRetry&&closes==::std::vector<ULONGLONG>{postedSuccessor}&&resumes==closes);
+ reset();active=true;failThread=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
+ g_sgLatestSleepEntryFileTime=100;dispatchFact(506,100);
+ const auto retryAcrossHold=currentFanPowerGeneration();
+ dispatchFact(507,200);failThread=false;
+ fanHostPublishPhysicalWake(retryAcrossHold,true);
+ check("current wake posts one Close before retry holds classification again",workers.size()==1&&closes.empty());
+ sleepRetry=true;drain();
+ check("a posted wake retry leaves Close unstarted while sleep retry is active",
+       closes.empty()&&resumes.empty()&&g_fanPhysicalWake.needsClose(retryAcrossHold));
+ sleepRetry=false;fanHostPublishPhysicalWake(retryAcrossHold,true);drain();
+ fanHostPublishPhysicalWake(retryAcrossHold,true);
+ check("renewed public delivery starts the held Close once and resumes once",
+       closes==::std::vector<ULONGLONG>{retryAcrossHold}&&resumes==closes&&workerStarts==2);
  reset();active=true;failThread=true;
  const auto lostOnShared=g_fanPhysicalWake.confirmedSuspend(sharedGeneration);
  fanHostQueueSuspend("schedule-failure",lostOnShared);
@@ -1542,19 +1921,23 @@ static void testCallers(){
   check("critical broadcast with no Fan intent does not start Host or Close",
       workers.empty()&&closes.empty()&&resumes.empty()&&events.empty());
 
-  reset();active=true;dispatchFact(506,100);const auto retiredClose=currentFanPowerGeneration();
-  fanCriticalResume({4,200});
-  ++sharedGeneration; // Public resume without PBT suspend allocates a generation.
-  const auto currentCloseSuccessor=currentFanPowerGeneration();
-  check("new public Ready waits while an older Fan Close owns cleanup",
-      currentCloseSuccessor>retiredClose&&fanHostScheduleEmergencyResume(sharedGeneration)==FanReadyDelivery::Idle&&resumes.empty());
-  const auto offersBeforeReturn=sharedWakeOffers;
-  drain();
-  check("older Close return redelivers the new public Fan generation",
-      closes==::std::vector<ULONGLONG>{retiredClose}&&sharedWakeOffers==offersBeforeReturn+1&&resumes.empty());
-  if(sharedWakeOffers>offersBeforeReturn)fanHostScheduleEmergencyResume(sharedGeneration);
-  check("new public generation resumes after the older Close without another wake",
-      resumes==::std::vector<ULONGLONG>{currentCloseSuccessor}&&fanHostPowerMayWrite());
+  for(const bool projectedBeforeReturn:{true,false}){
+   reset();active=true;dispatchFact(506,100);const auto retiredClose=currentFanPowerGeneration();
+   dispatchFact(506,150);const auto queuedRetiredClose=currentFanPowerGeneration();
+   check("intermediate Fan Close queues behind the existing worker",queuedRetiredClose>retiredClose&&disarms==2&&workerStarts==1);
+   fanCriticalResume({4,200});
+   ++sharedGeneration; // Public resume without PBT suspend allocates a generation.
+   if(projectedBeforeReturn)check("new public Ready waits while an older Fan Close owns cleanup",
+       currentFanPowerGeneration()>queuedRetiredClose&&fanHostScheduleEmergencyResume(sharedGeneration)==FanReadyDelivery::Idle&&resumes.empty());
+   const auto offersBeforeReturn=sharedWakeOffers;
+   drain();
+   const auto currentCloseSuccessor=currentFanPowerGeneration();
+   check("older Close return drops obsolete queued Close and redelivers current public Fan generation",
+       currentCloseSuccessor>queuedRetiredClose&&closes==::std::vector<ULONGLONG>{retiredClose}&&sharedWakeOffers==offersBeforeReturn+1&&resumes.empty());
+   if(sharedWakeOffers>offersBeforeReturn)fanHostScheduleEmergencyResume(sharedGeneration);
+   check("new public generation resumes after the older Close without another wake",
+       resumes==::std::vector<ULONGLONG>{currentCloseSuccessor}&&fanHostPowerMayWrite());
+  }
 
   for(const bool hibernate:{false,true}){
    reset();active=true;dispatchFact(506,100);drain();
@@ -1626,6 +2009,7 @@ int main(int argc,char** argv){
  if(callersOnly){
   native_fixture::testCallers();
   native_fixture::testWakeDiagnostics();
+  native_fixture::testDisplayOnlyKeepsFanControl();
   ::std::cout<<"checks="<<checks<<" failures="<<failures<<" selected_suite=callers-only scope=selected-original-native-callers-no-hardware\n";
   return failures?1:0;
  }
@@ -1635,6 +2019,12 @@ int main(int argc,char** argv){
   return 2;
  }
 #endif
+ {
+     Observation diagnostic;
+     check("diagnostic reads do not synchronize or advance fan wake generation",
+         diagnostic.diagnosticGeneration(2)==0 && diagnostic.diagnosticGeneration(1)==1 &&
+         diagnostic.generation(2)==2 && diagnostic.diagnosticGeneration(2)==2);
+ }
  Observation o;
  check("initial awake generation unchanged",o.generation(1)==1 && o.ready(1));
  check("wake without sleep rejected",!o.recordWake(1,100,false));
@@ -1727,6 +2117,7 @@ int main(int argc,char** argv){
  native_fixture::testCoordinatorReadbackS4FanDelivery();
  native_fixture::testSharedFanProjectionRedelivery();
  native_fixture::testWakeDiagnostics();
+ native_fixture::testDisplayOnlyKeepsFanControl();
 #else
  check("production native caller extraction must be supplied by original runner",false);
 #endif

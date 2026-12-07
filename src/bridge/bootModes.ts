@@ -2,8 +2,9 @@ import { normalizeScreenTouchpadSummon } from './screenTouchpadDefaults';
 /** Scenes replace the one global configuration; dedicated game profiles keep priority. */
 import { loadSettings, updateSettings, updateSettingsForInputReceipt, compareAndSwapInputSettings, getSettingsRecoveryState, getSettingsGeneration, assertSettingsGeneration, saveQuickAppList, type UnifiedSettings, type InputSettingsSnapshot } from './settingsRepository';
 import { inputApplicationRequest, readInputApplicationRequest, inputApplicationFromGamepad, sameInputApplication, type InputApplicationProof, type InputApplicationRequest } from './inputApplicationReceipt';
-import { cloneBootValue, normalizeBootConfig, normalizeBootModeDocument, normalizeBootStartupResult, previewBootMode, unresolvedBootModeModules, mergeBootConfig, isBootModeId, type BootStartupResult, type BootModuleReceipt, type BootModuleReceipts, resolveBootMode, executeBootModeSteps, BOOT_MODE_MODULES, type BootModeDocument, type BootModeId, type BootModeCategory, type BootModeSnapshot, type BootModeModule, type BootDeviceCapabilities, type BootApplyStep } from './bootModeModel';
-import { BOOT_PREPARATION_STEPS, normalizeBootPreparation, sameBootModeEditableContent, startupBootMode, type BootModePreparation, type BootPreparationStep, type BootConfig } from './bootModeModel';
+import { isRetiredBootModeModule, readBootModeDocumentHeader, cloneBootValue, normalizeBootConfig, normalizeBootModeDocument, normalizeBootStartupResult, previewBootMode, unresolvedBootModeModules, mergeBootConfig, isBootModeId, type BootStartupResult, type BootModuleReceipt, type BootModuleReceipts, resolveBootMode, executeBootModeSteps, BOOT_MODE_MODULES, type BootModeDocument, type BootModeId, type BootModeCategory, type BootModeSnapshot, type BootModeModule, type BootDeviceCapabilities, type BootApplyStep } from './bootModeModel';
+import { BOOT_PREPARATION_STEPS, normalizeBootPreparation, retainBootModeDocumentMetadata, sameBootModeEditableContent, startupBootMode, type BootModePreparation, type BootPreparationStep, type BootConfig } from './bootModeModel';
+import { snapshotSettingsData } from './settingsSnapshot';
 import { normalizeContinuousControls, normalizeControlPowerSchemes, performanceConsumptionSignature } from './performanceControls';
 import { continuousControlsFromSchedule, snapshotPerformanceSchedule, loadPerformanceSchedule, applyPerformanceConfiguration, onContinuousPerformanceApplied, type ContinuousPerformanceApplicationContext } from './performanceSchedule';
 import { getPolicyGame } from './gamePolicyTarget';
@@ -11,7 +12,7 @@ import { isGameStatusCurrent } from './gamedetect';
 import { frameRatePair } from './frameRateModel';
 import { normalizeMonitorOutput } from './monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorOutputPreferences, monitorOutputCoordinator, onMonitorOutputApplied } from './monitorOutput';
-import { screenTouchpadsGet, screenTouchpadsSaveProfiles, screenTouchpadDefaults, type ScreenTouchpadPersona, type ScreenTouchpadConfig } from './screenTouchpads';
+import { screenTouchpadsGet, screenTouchpadsSaveProfiles, screenTouchpadDefaults, screenTouchpadWriteKey, type ScreenTouchpadPersona, type ScreenTouchpadConfig } from './screenTouchpads';
 import { getMouseModeState, setMouseModeEnabled, setMouseModePolicy, setMouseBackend, type MouseModeState, type MouseBootContext } from './gameproc';
 import { batteryCharge } from './batteryCharge';
 import { quickAppPathKey as applicationKey } from './quickAppDefaults';
@@ -31,7 +32,7 @@ import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLife
 import {fxSound} from './fxSound';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { computeInputConfigHash } from './inputConfigHash';
-import {bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite} from './bootModeGlobalPreferences';
+import {bootStartupReceiptOwner, projectBootPreferenceExtensions, startupMarkerKeys, type BootStartupReceiptOwner, type BootPreferenceWrite} from './bootModeGlobalPreferences';
 import { readGamingHomeConfiguration, writeGamingHomeStartup, steamMasterSet, steamAddonExists, STEAM_ADDONS, fxExists, getTdpExecutionCapability, detectCoreArchitecture } from './yeman';
 const PERSONAS = ['disabled', 'elite', 'steamdeck', 'dualsense-edge'] as const;
 const MODULE_KEY = 'bootModes';
@@ -72,26 +73,43 @@ let readGeneration = -1;
  * it settles unless the observation is scoped to a single owner. A scoped
  * caller waits for a new opportunity instead of reusing another owner's read.
  * Writes deliberately never use this helper: a timeout is not cancellation. */
-async function readOnce<T>(read: () => Promise<T>, label: string, reusePending = true): Promise<T> {
+async function readOnce<T>(read: () => Promise<T>, label: string, reusePending = true, scope?: { key: string; signal: AbortSignal }): Promise<T> {
+    scope?.signal.throwIfAborted();
     const generation = getSettingsGeneration();
     if (readGeneration !== generation) { pendingReads.clear(); readGeneration = generation; }
-    let pending = pendingReads.get(label) as Promise<T> | undefined;
+    const key = scope ? `${label}:${scope.key}` : label;
+    let pending = pendingReads.get(key) as Promise<T> | undefined;
     if (pending && !reusePending) throw Error(label + '读取尚未结束，请稍后重试');
     if (!pending) {
-        pending = Promise.resolve().then(read);
-        pendingReads.set(label, pending);
+        pending = Promise.resolve().then(() => {
+            scope?.signal.throwIfAborted();
+            return read();
+        });
+        pendingReads.set(key, pending);
         const observed = pending;
-        const forget = () => { if (pendingReads.get(label) === observed) pendingReads.delete(label); };
+        const forget = () => { if (pendingReads.get(key) === observed) pendingReads.delete(key); };
         void pending.then(forget, forget);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let abort: (() => void) | undefined;
     try {
         const result = await Promise.race([pending, new Promise<T>((_, reject) => {
             timer = setTimeout(() => reject(Error(label + '读取超时，请稍后重试')), READ_TIMEOUT_MS);
+            if (scope) {
+                abort = () => {
+                    if (pendingReads.get(key) === pending) pendingReads.delete(key);
+                    reject(scope.signal.reason);
+                };
+                scope.signal.addEventListener('abort', abort, { once: true });
+            }
         })]);
+        scope?.signal.throwIfAborted();
         assertSettingsGeneration(generation);
         return result;
-    } finally { if (timer !== undefined) clearTimeout(timer); }
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (abort) scope?.signal.removeEventListener('abort', abort);
+    }
 }
 async function optional<T>(read: () => Promise<T>, label: string): Promise<T | null> {
     try { return await readOnce(read, label); }
@@ -172,19 +190,22 @@ export async function captureBootModeSnapshot(shared?: BootModeSharedReads, obse
     // Effective Steam ownership may belong to a dedicated game. Capture the base route only.
     const delegated = input.outputTarget.persona === 'steamdeck';
     const masked = mouse?.controlAllowed === false || mouse?.provider === 'steam';
-    const baseBackend = masked ? settings.gamepad.mouseBackend : mouse?.backend;
+    const rawBackend = masked ? settings.gamepad.mouseBackend : mouse?.backend;
+    const baseBackend = String(rawBackend) === 'gamebar' ? 'ymcc' : rawBackend;
     const basePolicy = masked ? settings.gamepad.mouseMode : mouse?.mode;
     const baseMouse = delegated ? 'steamdeck' : masked
-        ? basePolicy === 'off' ? 'off' : basePolicy === 'on' && ['ymcc', 'gamebar', 'joyxoff'].includes(baseBackend)
-            ? baseBackend === 'joyxoff' ? 'joyxoff' : 'ymcc' : null
-        : mouse?.stateKnown === false ? null : mouse ? mouse.on ? mouse.backend : 'off' : null;
+        ? basePolicy === 'off' ? 'off' : basePolicy === 'on' && (baseBackend === 'ymcc' || baseBackend === 'joyxoff')
+            ? baseBackend : basePolicy === 'auto' ? 'auto' : null
+        : mouse?.stateKnown === false ? null : mouse ? mouse.mode === 'auto' ? 'auto'
+            : mouse.mode === 'on' ? baseBackend : 'off' : null;
     // A failed read stays unknown. It must not become a fabricated OFF value later applied to hardware.
     const chargeLimit = charge?.ok === true ? charge.requestedLimit ?? charge.currentLimit ?? null : null;
     const chargeEnabled = charge?.ok !== true ? null : charge.managed === false ? false : typeof chargeLimit === 'number' ? chargeLimit < 100 : null;
     return cloneBootValue({
         performance: { schedule: config, powerSchemes: normalizeControlPowerSchemes(config.powerSchemes), controls: continuousControlsFromSchedule(config), frames: frameRatePair(settings.rtss.frameRates) },
         charge: { enabled: chargeEnabled, limit: chargeLimit },
-        input: { persona: input.outputTarget.persona, outputTarget: input.outputTarget, ownership: bootInputOwnership(input.ownership), mouseBackend: baseBackend ?? null, mousePolicy: basePolicy ?? null, mouse: baseMouse },
+        input: { persona: input.outputTarget.persona, outputTarget: input.outputTarget, ownership: bootInputOwnership(input.ownership), mouseBackend: baseBackend ?? null, mousePolicy: basePolicy ?? null, mouse: baseMouse,
+            ...(mouse?.desktopMousePreset !== undefined && !masked ? { desktopMousePreset: mouse.desktopMousePreset } : {}) },
         gyro: { motion: bootGyroMotion(input.gyroMotion) },
         touch: { profiles: Object.fromEntries(profiles.filter(([, state]) => state).map(([persona, state]) => [persona, touchConfig(state!)])) },
         audioOptimization: { enabled: fx }, frameGeneration: { enabled: scaling }, softwareLaunch: { paths: [], timing: 'scene', delay: 0 },
@@ -246,13 +267,9 @@ function assertInitialModeSource(settings: UnifiedSettings, source?: BootModeIni
 }
 export function readStoredBootMode(settings: UnifiedSettings, baseline: BootModeSnapshot): BootModeDocument {
     const saved = settings.extensions?.[MODULE_KEY];
-    if (saved !== undefined && saved !== null && (typeof saved !== 'object' || Array.isArray(saved)))
-        throw Error('开机模式配置格式无效，原配置已保留');
-    const raw = object(saved);
-    const document = normalizeBootModeDocument(raw, baseline);
-    // Ordinary virtual toggles stay temporary. Only explicit startup choices
-    // seed a new draft or fill absent legacy startup fields; saved OFF wins.
-    const fresh = raw.schema !== 1;
+    const document = normalizeBootModeDocument(saved, baseline);
+    // Runtime input and the old startupDesired mirror are not boot intent.
+    const fresh = object(saved).schema !== 1;
     if (fresh) {
         // Existing durable choices win over temporary native state on every
         // first-document entry, including the full editor and startup restore.
@@ -266,44 +283,37 @@ export function readStoredBootMode(settings: UnifiedSettings, baseline: BootMode
         const decky = object(settings.extensions?.deckySidebar).enabled;
         if (typeof decky === 'boolean') document.global.steamDecky.enabled = decky;
     }
-    const startup = normalizeInputStartupPreferences(settings.startupDesired);
     const input = document.global.input;
-    if (fresh || !Object.prototype.hasOwnProperty.call(input, 'persona') && Object.prototype.hasOwnProperty.call(settings.startupDesired ?? {}, 'virtualGamepadPersona')) {
-        const persona = startup.virtualGamepadPersona;
-        input.persona = persona;
-        input.outputTarget = { ...object(input.outputTarget), persona,
-            buttonMappingEnabled: persona !== 'disabled', gyroEnabled: persona !== 'disabled' && startup.gyroPreset !== 'off' };
-        if (persona === 'steamdeck') input.mouse = 'steamdeck';
-        else if (input.mouse === 'steamdeck') input.mouse = settings.gamepad.mouseMode === 'off' ? 'off'
-            : ['gamebar','ymcc'].includes(settings.gamepad.mouseBackend) ? 'ymcc' : 'joyxoff';
+    if (fresh) {
+        input.persona = 'disabled';
+        input.outputTarget = { ...object(input.outputTarget), persona: 'disabled', buttonMappingEnabled: false, gyroEnabled: false };
     }
     const motion = object(document.global.gyro.motion);
-    if (fresh || !Object.prototype.hasOwnProperty.call(motion, 'enabled') && Object.prototype.hasOwnProperty.call(settings.startupDesired ?? {}, 'gyroPreset'))
-        motion.enabled = input.persona !== 'disabled' && startup.gyroPreset !== 'off';
-    if (fresh || (!Object.prototype.hasOwnProperty.call(motion, 'preset') && !Object.prototype.hasOwnProperty.call(motion, 'activePreset') && Object.prototype.hasOwnProperty.call(settings.startupDesired ?? {}, 'gyroPreset'))) {
-        const preset = startup.gyroPreset;
-        if (preset !== 'off') Object.assign(motion, gyroMotionParamsForPreset(preset, motion.presets), { preset, activePreset: preset, outputMode: 'virtual-stick' });
-    }
+    if (fresh) motion.enabled = false;
     document.global.gyro = { ...document.global.gyro, motion };
     if (fresh) {
         const source = Object.freeze({ generation: getSettingsGeneration() });
         initialSourceSnapshots.set(source, firstModeSourceValues(settings));
         initialDocumentSources.set(document, source);
     }
+    Object.assign(document.global.input, savedMousePreference(settings.gamepad));
     return normalizeBootGyroSnapshots(document);
+}
+function savedMousePreference(gamepad: UnifiedSettings['gamepad']) {
+    const backend = ['gamebar', 'ymcc'].includes(gamepad.mouseBackend) ? 'ymcc' : 'joyxoff';
+    const policy = !['steam'].includes(gamepad.mouseBackend) && (gamepad.mouseMode === 'auto' || gamepad.mouseMode === 'on') ? gamepad.mouseMode : 'off';
+    return { mouse: policy === 'on' ? backend : policy, mousePolicy: policy, mouseBackend: backend };
 }
 /** Overview reads durable preferences only. Unknown device values remain null;
  * this view must never substitute for the editor's live capture. */
 function savedOverviewSnapshot(settings: UnifiedSettings, schedule = snapshotPerformanceSchedule(settings.performanceSchedule as any)): BootModeSnapshot {
     const input = settings.input, gamepad = settings.gamepad;
     const ui = { ...getUiSettings(), ...object(settings.ui) };
-    const mouse = input.outputTarget.persona === 'steamdeck' ? 'steamdeck' : gamepad.mouseMode === 'off' ? 'off'
-        : gamepad.mouseMode === 'on' ? ['gamebar','ymcc'].includes(gamepad.mouseBackend) ? 'ymcc' : 'joyxoff' : null;
     return cloneBootValue({
         performance: { schedule, powerSchemes: normalizeControlPowerSchemes(schedule.powerSchemes), controls: continuousControlsFromSchedule(schedule), frames: frameRatePair(settings.rtss.frameRates) },
         charge: { enabled: null, limit: null },
         input: { persona: input.outputTarget.persona, outputTarget: input.outputTarget, ownership: bootInputOwnership(input.ownership),
-            mouseBackend: gamepad.mouseBackend, mousePolicy: gamepad.mouseMode, mouse },
+            ...savedMousePreference(gamepad) },
         gyro: { motion: bootGyroMotion(input.gyroMotion) },
         touch: { profiles: object(settings.screenTouchpads).profiles || {} },
         audioOptimization: { enabled: null }, frameGeneration: { enabled: null },
@@ -326,7 +336,7 @@ function nextBootRevision(revision: number): number {
 /** A new mode document must resolve first-install defaults through the same
  * hardware-aware reader as the performance page. Saved mode intent is never reseeded. */
 async function initialPerformanceSchedule(settings: UnifiedSettings) {
-    if (object(settings.extensions?.[MODULE_KEY]).schema === 1) return undefined;
+    if (readBootModeDocumentHeader(settings.extensions?.[MODULE_KEY])) return undefined;
     const schedule = await readOnce(loadPerformanceSchedule, '开机模式初始性能设置');
     const latest = await readOnce(loadSettings, '开机模式初始配置');
     if (!equalSettingsDocuments(settings.performanceSchedule, latest.performanceSchedule) ||
@@ -336,7 +346,7 @@ async function initialPerformanceSchedule(settings: UnifiedSettings) {
 }
 function storedOverviewBank(settings: UnifiedSettings): BootModeSnapshot | undefined {
     const raw = object(settings.extensions?.[MODULE_KEY]), global = object(raw.global);
-    if (raw.schema !== 1 || Array.isArray(raw.unresolvedGlobal) && raw.unresolvedGlobal.some(module => module !== 'fan') ||
+    if (raw.schema !== 1 || Array.isArray(raw.unresolvedGlobal) && raw.unresolvedGlobal.some(module => !isRetiredBootModeModule(module)) ||
         !BOOT_MODE_MODULES.every(module => global[module] && typeof global[module] === 'object' && !Array.isArray(global[module]))) return;
     return Object.fromEntries(BOOT_MODE_MODULES.map(module => [module, normalizeBootConfig(global[module])])) as BootModeSnapshot;
 }
@@ -369,10 +379,11 @@ export async function loadBootModes(options: { overviewOnly?: boolean; editorOnl
         return { document, initialSource: initialDocumentSources.get(document), startupResult: normalizeBootStartupResult(settings.extensions?.bootModesStartupResult, object(settings.input).startupObservedBoot), baseline: previewBootMode(document, 'global', baseline), support, apps: Array.isArray(settings.quickApps.apps) ? cloneBootValue(settings.quickApps.apps) : [] };
     });
 }
-export function saveBootModes(document: BootModeDocument, expectedRevision = document.revision, source?: BootModeInitialSource, editorSource?: BootModeDocument): Promise<BootModeDocument> {
+export async function saveBootModes(document: BootModeDocument, expectedRevision = document.revision, source?: BootModeInitialSource, editorSource?: BootModeDocument): Promise<BootModeDocument> {
     const initialSource = source ?? initialDocumentSources.get(document);
     const editorBaseline = editorSource && cloneBootValue(editorSource);
     const generation = getSettingsGeneration();
+    const draft = snapshotSettingsData(document);
     return serialized(async () => {
         assertSettingsGeneration(generation);
         await readOnce(loadSettings, '开机模式设置'); assertSettingsGeneration(generation); assertBootSettingsReady();
@@ -382,12 +393,22 @@ export function saveBootModes(document: BootModeDocument, expectedRevision = doc
         await updateSettings(settings => {
             assertSettingsGeneration(generation);
             assertInitialModeSource(settings, initialSource);
-            const current = readStoredBootMode(settings, document.activeSnapshot ?? document.global);
+            const hasStoredDocument = object(settings.extensions?.[MODULE_KEY]).schema === 1;
+            const current = readStoredBootMode(settings, draft.activeSnapshot ?? draft.global);
             // Recovery or replacement can reuse a revision from before the editor opened.
+            // Before the first save, the source token guards durable preferences;
+            // two synthesized documents can legitimately differ in captured runtime fields.
             if (current.revision !== expectedRevision || editorBaseline &&
-                (editorBaseline.revision !== expectedRevision || !sameBootModeEditableContent(current, editorBaseline)))
+                (editorBaseline.revision !== expectedRevision || hasStoredDocument && !sameBootModeEditableContent(current, editorBaseline)))
                 throw Error('开机模式已被其他窗口修改，请重新读取');
-            saved = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
+            saved = normalizeBootGyroSnapshots(normalizeBootModeDocument(draft, draft.global));
+            retainBootModeDocumentMetadata(saved, current);
+            if (saved.global.input.mouse !== current.global.input.mouse) {
+                const intent = bootMouseIntent(saved.global.input);
+                if (intent) settings.gamepad = { ...settings.gamepad, mouseMode: intent.policy,
+                    ...(intent.policy === 'on' && intent.backend ? { mouseBackend: intent.backend } : {}) };
+            }
+            Object.assign(saved.global.input, savedMousePreference(settings.gamepad));
             saved.revision = nextBootRevision(current.revision);
             saved.activeSnapshot = cloneBootValue(current.activeSnapshot);
             saved.current = current.current;
@@ -416,18 +437,18 @@ export async function bootModeConnections(_id: BootModeId): Promise<Array<{ labe
     return [];
 }
 /** Setting next boot never applies runtime settings, changes mouse ownership or launches applications. */
-export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabled = true, source?: BootModeInitialSource): Promise<BootModeDocument> {
+export async function chooseBootMode(id: BootModeId, document: BootModeDocument, enabled = true, source?: BootModeInitialSource): Promise<BootModeDocument> {
     const initialSource = source ?? initialDocumentSources.get(document);
     const generation = getSettingsGeneration();
+    const draft = snapshotSettingsData(document);
     return serialized(async () => {
         if (!isBootModeId(id) || typeof enabled !== 'boolean') throw new Error('开机模式选择无效');
         assertSettingsGeneration(generation);
         await readOnce(loadSettings, '开机模式设置'); assertSettingsGeneration(generation); assertBootSettingsReady();
-        const requested = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
+        const requested = normalizeBootGyroSnapshots(normalizeBootModeDocument(draft, draft.global));
         const boot = await optional(() => invoke<string>('bootMode.startup.identity', {}, { timeoutMs: 3000 }), 'Windows 启动标识');
         const readFrameStartup = () => invoke<{ ok: boolean; row?: { enabled: boolean; token: string | null }; powerScope?: readonly [number, number, number] }>(
             'steam.links.config.get', { key: 'steamscale' }, { timeoutMs: 3000 });
-        const frameBaseline = id === 'global' ? undefined : await optional(readFrameStartup, '小黄鸭开机入口原始配置');
         assertSettingsGeneration(generation);
         let copy!: BootModeDocument;
         await updateSettings(settings => {
@@ -436,13 +457,16 @@ export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabl
             const hasStoredDocument = object(settings.extensions?.[MODULE_KEY]).schema === 1;
             const baseline = hasStoredDocument ? storedOverviewBank(settings) ?? savedOverviewSnapshot(settings) : requested.global;
             const latest = readStoredBootMode(settings, baseline);
-            if (latest.revision !== document.revision) {
+            // A restored document can reuse a revision with a different next-boot choice.
+            if (hasStoredDocument && (latest.boot !== requested.boot || latest.bootEnabled !== requested.bootEnabled))
+                throw Error('开机模式配置已变化');
+            if (latest.revision !== draft.revision) {
                 const startup = normalizeBootStartupResult(settings.extensions?.bootModesStartupResult, boot);
                 const sameTemplates = (['global', 'scenes', 'presets', 'unresolvedGlobal'] as const).every(key =>
                     equalSettingsDocuments(latest[key], requested[key]));
-                if (!startup || startup.status === 'failed' || startup.sourceRevision !== document.revision ||
+                if (!startup || startup.status === 'failed' || startup.sourceRevision !== draft.revision ||
                     startup.revision !== latest.revision || latest.current !== startup.mode ||
-                    latest.boot !== document.boot || latest.bootEnabled !== document.bootEnabled || !sameTemplates)
+                    !sameTemplates)
                     throw Error('开机模式配置已变化');
             }
             // Only the first selection may materialize a template from the captured bank.
@@ -474,17 +498,22 @@ export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabl
         const currentPreparation = async () => {
             assertSettingsGeneration(generation);
             const settings = await readOnce(loadSettings, '开机准备所属配置');
+            assertSettingsGeneration(generation);
+            assertBootSettingsReady();
             const latest = readStoredBootMode(settings, copy.global);
             if (!ownsPreparation(latest)) throw Error('开机准备所属配置已变化，旧操作已停止');
             return settings;
         };
         const writePreparedSteamStartup = async (on: boolean) => {
-            assertSettingsGeneration(generation);
-            const settings = await readOnce(loadSettings, 'Steam 开机准备所属配置');
-            if (!ownsPreparation(readStoredBootMode(settings, copy.global)))
-                throw Error('开机准备所属配置已变化，旧 Steam 写入已停止');
+            const settings = await currentPreparation();
             await steamMasterSet(on, true, { origin: 'boot-mode', bootContext: mouseBootContext(settings) });
         };
+        // Read only after our durable selection wins, but before changing any startup owner.
+        let frameBaseline: Awaited<ReturnType<typeof readFrameStartup>> | undefined | null;
+        if (id !== 'global') {
+            await currentPreparation();
+            frameBaseline = await optional(readFrameStartup, '小黄鸭开机入口原始配置');
+        }
         const pending: string[] = [];
         const xbox = enabled && (id === 'xbox' || id === 'xbox-steam');
         const steam = enabled && (id === 'steam' || id === 'xbox-steam');
@@ -588,9 +617,9 @@ function assertSteamStartup(observed: Awaited<ReturnType<typeof readBootSteamSta
 function assertMouseState(state: MouseModeState, enabled: boolean) {
     if (state.controlAllowed === false)
         throw new BootMouseUnavailable(state.error || state.reason || '鼠标提供程序尚未连接');
-    // The YMCC mode can be saved while this UI is foreground; injection must stay paused.
-    if (enabled && state.backend === 'ymcc' && state.ok && state.mode === 'on' && !state.pending) return;
-    if (!state.ok || state.stateKnown === false || state.on !== enabled || state.pending)
+    // A selected ON policy can pause injection while YMCC has focus.
+    const confirmed = enabled ? state.mode === 'on' : state.mode === 'off' && !state.on;
+    if (!state.ok || state.stateKnown === false || !confirmed || state.pending)
         throw Error(state.error || state.reason || '模拟鼠标状态未确认');
 }
 type MouseOwnerCheck = ((settings?: UnifiedSettings) => boolean | Promise<boolean>) & { bootContext?: () => MouseBootContext; dispatchCurrent?: () => boolean };
@@ -610,42 +639,58 @@ function bootPreferenceWrite(owner?:MouseOwnerCheck):BootPreferenceWrite {
 function mouseBootContext(settings: UnifiedSettings): MouseBootContext {
     return { input: cloneBootValue(settings.input), extensions: cloneBootValue(projectBootPreferenceExtensions(settings.extensions)) };
 }
-async function stopMouse(isCurrent: MouseOwnerCheck = () => true) {
-    const state = await readOnce(getMouseModeState, '模拟鼠标状态');
+async function stopMouse(isCurrent: MouseOwnerCheck = () => true, readScope?: { key: string; signal: AbortSignal }) {
+    const state = await readOnce(getMouseModeState, '模拟鼠标状态', true, readScope);
     if (state.controlAllowed === false)
         throw new BootMouseUnavailable(state.reason || '模拟鼠标提供程序尚未连接');
     if (state.stateKnown === false)
         throw Error('原鼠标模拟状态未知，请重新检测');
     if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
-    if (state.on || state.mode !== 'off')
+    if (state.on || state.mode !== 'off' || state.desktopMousePreset !== undefined)
         assertMouseState(await setMouseModeEnabled(false, isCurrent.bootContext?.()), false);
 }
-async function applyMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
-    const target = value.mouse === 'microsoft' ? 'ymcc' : value.mouse;
-    if (target === null || target === undefined)
-        throw Error('目标模拟鼠标配置尚未确认');
-    if (!['off', 'ymcc', 'joyxoff', 'steamdeck'].includes(target))
-        throw Error('未知模拟鼠标配置');
+function bootMouseIntent(value: BootModeSnapshot['input']) {
+    const target = value.mouse;
+    if (target === 'auto') return { policy: 'auto' as const, backend: value.mouseBackend === 'joyxoff' ? 'joyxoff' as const :
+        ['gamebar', 'ymcc'].includes(String(value.mouseBackend)) ? 'ymcc' as const : null };
+    if (target === 'off') return { policy: 'off' as const, backend: null };
+    if (target === 'ymcc' || target === 'microsoft' || target === 'joyxoff' || target === 'gamebar')
+        return { policy: 'on' as const, backend: target === 'joyxoff' ? 'joyxoff' as const : 'ymcc' as const };
+    return null;
+}
+async function applyMouse(value: BootModeSnapshot['input'], isCurrent: MouseOwnerCheck = () => true, readScope?: { key: string; signal: AbortSignal }) {
+    const target = value.mouse;
     if (target === 'steamdeck' && value.persona !== 'steamdeck')
         throw Error('SteamDeck 鼠标需要 SteamDeck 虚拟手柄');
     // Steam owns its desktop layout. YMCC cannot truthfully verify or switch that mapping.
     if (value.persona === 'steamdeck')
         throw new BootMouseUnavailable('由 Steam 管理，桌面鼠标布局状态未确认');
-    await stopMouse(isCurrent);
+    const intent = bootMouseIntent(value);
+    if (!intent) throw Error('目标模拟鼠标配置尚未确认');
+    await stopMouse(isCurrent, readScope);
     if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
-    if (target === 'off')
+    if (intent.policy === 'off')
         return;
-    const backendName = target === 'ymcc' ? 'ymcc' : 'joyxoff';
-    const backend = await setMouseBackend(backendName, isCurrent.bootContext?.());
-    if (backend.controlAllowed === false)
-        throw new BootMouseUnavailable(backend.error || backend.reason || '鼠标提供程序尚未连接');
-    if (!backend.ok || backend.backend !== backendName)
-        throw Error(backend.error || '模拟鼠标软件切换未确认');
+    if (intent.backend) {
+        const backend = await setMouseBackend(intent.backend, isCurrent.bootContext?.());
+        if (backend.controlAllowed === false)
+            throw new BootMouseUnavailable(backend.error || backend.reason || '鼠标提供程序尚未连接');
+        if (!backend.ok || backend.backend !== intent.backend)
+            throw Error(backend.error || '模拟鼠标软件切换未确认');
+    }
     if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
-    assertMouseState(await setMouseModeEnabled(true, isCurrent.bootContext?.()), true);
+    const preset = intent.backend === 'ymcc' && typeof value.desktopMousePreset === 'number' ? value.desktopMousePreset : undefined;
+    if (preset !== undefined || intent.policy === 'auto') {
+        const result = await setMouseModePolicy(intent.policy, isCurrent.bootContext?.(), undefined, undefined, preset);
+        if (result.controlAllowed === false)
+            throw new BootMouseUnavailable(result.error || result.reason || '鼠标提供程序尚未连接');
+        if (!result.ok || result.mode !== intent.policy || result.stateKnown === false ||
+            preset !== undefined && result.desktopMousePreset !== preset)
+            throw Error(result.error || '模拟鼠标策略或模板未确认');
+    } else assertMouseState(await setMouseModeEnabled(true, isCurrent.bootContext?.()), true);
 }
 async function restoreMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
     const settings = await readOnce(loadSettings, '开机模式设置');
@@ -665,10 +710,12 @@ async function restoreMouse(value: any, isCurrent: MouseOwnerCheck = () => true)
     }
     if (!await isCurrent()) throw Error('模拟鼠标所属模式已变化，未恢复旧状态');
     if (value.mousePolicy === 'auto') {
-        const result = await setMouseModePolicy('auto', isCurrent.bootContext?.());
+        const preset = typeof value.desktopMousePreset === 'number' ? value.desktopMousePreset : undefined;
+        const result = await setMouseModePolicy('auto', isCurrent.bootContext?.(), undefined, undefined, preset);
         if (result.controlAllowed === false)
             throw new BootMouseUnavailable(result.error || result.reason || '原鼠标提供程序尚未连接');
-        if (!result.ok || result.mode !== 'auto' || result.stateKnown === false)
+        if (!result.ok || result.mode !== 'auto' || result.stateKnown === false ||
+            preset !== undefined && result.desktopMousePreset !== preset)
             throw Error('原自动鼠标策略恢复未确认');
     }
     else
@@ -681,7 +728,6 @@ interface DeferredBootMouse {
     input: BootModeSnapshot['input'];
     receipt: BootModeReceipt;
     stop: Array<() => void>;
-    queued: boolean;
 }
 let deferredMouse: DeferredBootMouse | null = null;
 let deferredMouseEpoch = 0;
@@ -691,52 +737,65 @@ export function cancelBootModeDeferredMouse(): void {
     deferredMouse = null;
     previous?.stop.forEach(stop => stop());
 }
-function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeReceipt, generation: number, baseline: BootModeSnapshot): void {
+function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeReceipt, generation: number, baseline: BootModeSnapshot, gamepad: UnifiedSettings['gamepad']): void {
     cancelBootModeDeferredMouse();
-    const request: DeferredBootMouse = { generation, mode: receipt.mode, input: cloneBootValue(input), receipt, stop: [], queued: false };
+    const preference = savedMousePreference(gamepad);
+    const request: DeferredBootMouse = { generation, mode: receipt.mode, input: cloneBootValue(input), receipt, stop: [] };
     deferredMouse = request;
     const current = () => deferredMouse === request && getSettingsGeneration() === generation;
+    const powerKey = () => sharedPowerOperationKey(getSharedPowerLifecycle());
+    let attempt: { key: string; controller: AbortController } | undefined;
+    let lastPowerKey: string | undefined;
+    // Ready may arrive while an old write is still settling in the shared queue.
+    let resumePending = false;
     const wake = () => {
-        if (request.queued || !current()) {
+        if (!current()) {
             if (deferredMouse === request && !current())
                 cancelBootModeDeferredMouse();
             return;
         }
-        request.queued = true;
+        const key = powerKey();
+        if (!key || attempt) return;
+        const controller = new AbortController();
+        attempt = { key, controller };
+        const scope = { key: `deferred-mouse:${deferredMouseEpoch}:${key}`, signal: controller.signal };
+        const admitted = () => current() && !scope.signal.aborted && powerKey() === key;
         void serialized(async () => {
             try {
-                if (!current())
+                if (!admitted())
                     return;
-                const settings = await readOnce(loadSettings, '开机模式设置');
+                const settings = await readOnce(loadSettings, '开机模式设置', true, scope);
+                if (!admitted()) return;
                 const document = readStoredBootMode(settings, baseline);
                 // Edited boot drafts describe a future launch, not this in-flight startup handoff.
-                if (!current() || document.current !== request.mode || settings.input.outputTarget.persona !== input.persona || document.activeSnapshot.input.persona !== input.persona) {
+                if (!current() || !same(savedMousePreference(settings.gamepad), preference) || document.current !== request.mode || settings.input.outputTarget.persona !== input.persona || document.activeSnapshot.input.persona !== input.persona) {
                     if (deferredMouse === request)
                         cancelBootModeDeferredMouse();
                     return;
                 }
-                const state = await readOnce(getMouseModeState, '模拟鼠标状态');
-                if (!current() || state.controlAllowed === false || state.stateKnown === false || state.pending)
+                const state = await readOnce(getMouseModeState, '模拟鼠标状态', true, scope);
+                if (!admitted() || state.controlAllowed === false || state.stateKnown === false || state.pending)
                     return;
                 const identity = { revision: settings.input.revision, hash: computeInputConfigHash(settings.input) };
                 const expected = mouseBootContext(settings);
                 let lost = false, verified = settings;
                 const owns = (value?: UnifiedSettings) => {
-                    if (value && (value.input.revision !== identity.revision || computeInputConfigHash(value.input) !== identity.hash ||
+                    if (value && (!same(savedMousePreference(value.gamepad), preference) || value.input.revision !== identity.revision || computeInputConfigHash(value.input) !== identity.hash ||
                         !equalSettingsDocuments(mouseBootContext(value).extensions, expected.extensions))) lost = true;
-                    return current() && !lost;
+                    return admitted() && !lost;
                 };
                 const guarded: MouseOwnerCheck = async value => {
                     if (!owns()) return false;
-                    const latest = value ?? await readOnce(loadSettings, '待接续鼠标所属配置');
+                    const latest = value ?? await readOnce(loadSettings, '待接续鼠标所属配置', true, scope);
                     assertBootSettingsReady();
                     if (!owns(latest)) return false;
                     verified = latest;
                     return true;
                 };
                 guarded.bootContext = () => mouseBootContext(verified);
-                await applyMouse(input, guarded);
-                if (!current())
+                guarded.dispatchCurrent = admitted;
+                await applyMouse(input, guarded, scope);
+                if (!admitted())
                     return;
                 const committed = await updateSettingsForInputReceipt(identity, value => {
                     if (!owns(value)) return false;
@@ -747,6 +806,7 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                     value.extensions = { ...value.extensions, [MODULE_KEY]: latest };
                     return true;
                 }, owns, { origin: 'boot-mode' });
+                if (!admitted()) return;
                 if (!committed) {
                     if (deferredMouse === request) cancelBootModeDeferredMouse();
                     return;
@@ -760,7 +820,7 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                 await publishReceipt(receipt);
             }
             catch (error) {
-                if (!current() || error instanceof BootMouseUnavailable)
+                if (!admitted() || error instanceof BootMouseUnavailable)
                     return;
                 receipt.pending = receipt.pending.filter(row => row !== MOUSE_WAITING);
                 receipt.pending.push('模拟鼠标：' + text(error));
@@ -768,11 +828,24 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                 await publishReceipt(receipt);
             }
             finally {
-                request.queued = false;
+                attempt = undefined;
+                if (resumePending) {
+                    resumePending = false;
+                    wake();
+                }
             }
         });
     };
-    request.stop.push(on('mouseMode.changed', wake), on('gamepad.mouse-toggle', wake));
+    request.stop.push(on('mouseMode.changed', wake), on('gamepad.mouse-toggle', wake), () => attempt?.controller.abort());
+    request.stop.push(onSharedPowerLifecycle(() => {
+        const key = powerKey();
+        if (attempt && attempt.key !== key) attempt.controller.abort();
+        if (key === lastPowerKey) return;
+        lastPowerKey = key;
+        if (!key) return;
+        if (attempt) resumePending = true;
+        else wake();
+    }, { observeSuspendSerial: true, observeNotificationSequence: true }));
     // Close the gap between the failed apply and subscription without a timer or poller.
     wake();
 }
@@ -832,6 +905,7 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             }
         }
         if (Object.keys(patches).length) {
+            const touchPowerKey = screenTouchpadWriteKey();
             const settings = await readOnce(loadSettings, '开机模式设置');
             const mode = object(settings.extensions?.[MODULE_KEY]);
             const owner = startupOwners.get(receipt);
@@ -840,7 +914,8 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             const boot = object(settings.input).startupObservedBoot;
             if (typeof boot !== 'string' || !boot) throw Error('Windows 启动标识尚未确认，未提交触摸预设');
             const result = await ownedBootAction(actionOwner,()=>screenTouchpadsSaveProfiles(patches, expected,
-                { boot, mode: receipt.mode, revision: mode.revision, ...(actionOwner?.bootContext?.() ?? mouseBootContext(settings)) }));
+                { boot, mode: receipt.mode, revision: mode.revision, ...(actionOwner?.bootContext?.() ?? mouseBootContext(settings)) }, touchPowerKey));
+            if (screenTouchpadWriteKey() !== touchPowerKey) throw Error('电源状态已变化，旧触摸预设回执未采用');
             if (result.settingsSaved !== true) throw Error((result.persona ? result.persona + '：' : '') + (result.reason || '触摸预设未保存'));
             if (result.ok === true && result.activeApplication === 'applied' && result.applicationConfirmed === true) {
                 recordModule(receipt, id, 'active', '原生已确认当前触摸档位的配置，不代表实体输入已验证');
@@ -1192,8 +1267,12 @@ function bootStartupTiming() {
         },
     };
 }
+function startupMarkers(settings: UnifiedSettings): unknown[] {
+    return startupMarkerKeys.map(key => settings.extensions?.[key]);
+}
 interface StartupContext {
     boot: string; generation: number; mode: BootModeId;
+    markers: unknown[];
     sourceRevision: number; revision: number; writeId: string; committed: boolean; savedResult?: string; activeBootMarked?: boolean; markActive?: () => Promise<boolean>; timing?: ReturnType<typeof bootStartupTiming>;
 }
 const startupOwners = new WeakMap<BootModeReceipt, StartupContext>();
@@ -1286,10 +1365,15 @@ export function observeBootModeRuntimeReceipts(): () => void {
                 while (performanceDirty && current()) {
                     performanceDirty = false;
                     const observed = performanceProof;
-                    if (observed) await observePerformance(observed);
+                    if (observed) {
+                        try { await observePerformance(observed); }
+                        catch (error) {
+                            if (error !== retiredPerformanceReceipt) console.warn('性能开机回执保存未确认：', text(error));
+                        }
+                    }
                 }
             } finally { performanceQueued = false; }
-        }).catch(error => { if (error !== retiredPerformanceReceipt) console.warn('性能开机回执保存未确认：', text(error)); });
+        });
     };
     const stopPerformance = onContinuousPerformanceApplied((signature, context) => {
         const version = ++performanceVersion;
@@ -1373,9 +1457,15 @@ export function observeBootModeRuntimeReceipts(): () => void {
         if (queued) return;
         queued = true;
         void serialized(async () => {
-            try { while (dirty && current()) { dirty = false; await observeInput(); } }
+            try {
+                while (dirty && current()) {
+                    dirty = false;
+                    try { await observeInput(); }
+                    catch (error) { console.warn('输入开机回执保存未确认：', text(error)); }
+                }
+            }
             finally { queued = false; }
-        }).catch(error => { console.warn('输入开机回执保存未确认：', text(error)); });
+        });
     };
     const setProof = (next: InputApplicationProof | undefined) => {
         const key = next ? JSON.stringify(next) : '';
@@ -1384,8 +1474,14 @@ export function observeBootModeRuntimeReceipts(): () => void {
         enqueueInput();
     };
     const stopPower = onSharedPowerLifecycle(power => {
+        if (!current()) return;
+        const floor = [power.generation, power.suspendSerial ?? 0, power.observedNotificationSequence ?? 0];
+        if (pendingInput && (floor.some((value, i) => value > pendingInput!.scope[i]) ||
+            (power.known && power.phase === 'suspended' && floor.every((value, i) => value === pendingInput!.scope[i])))) {
+            pendingInput = undefined;
+        }
         const key = sharedPowerOperationKey(power);
-        if (!current() || key === inputPowerKey) return;
+        if (key === inputPowerKey) return;
         inputPowerKey = key;
         proof = undefined; proofKey = '';
         shortcutKey = '';
@@ -1422,6 +1518,7 @@ export function observeBootModeRuntimeReceipts(): () => void {
         // The controller snapshot can precede the matching public Ready publication.
         const known = [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
         if (scope.some((value, i) => value < known[i]) || lastInputScope?.every((value, i) => value === scope[i])) return;
+        if (power?.known && power.phase === 'suspended' && scope.every((value, i) => value === known[i])) return;
         if (pendingInput && !scope.every((value, i) => value >= pendingInput!.scope[i])) return;
         pendingInput = {scope, proof: next};
         requestSharedPowerLifecycleScopedReadback(scope);
@@ -1476,7 +1573,8 @@ async function rememberStartupResult(result: BootStartupResult, owner: StartupCo
     if (getSettingsGeneration() !== owner.generation) return false;
     const ownsResult = (settings: UnifiedSettings): boolean => {
         if (settings.extensions?.bootModesAppliedBoot !== owner.boot || settings.input.startupObservedBoot !== owner.boot ||
-            settings.extensions.bootModesClaimWriteId !== owner.writeId) return false;
+            settings.extensions.bootModesClaimWriteId !== owner.writeId ||
+            !equalSettingsDocuments(startupMarkers(settings), owner.markers)) return false;
         const active = object(settings.extensions?.[MODULE_KEY]);
         // A late v1 publisher cannot replace evidence owned by a newer format.
         if (active.schema !== 1 || object(settings.extensions?.bootModesStartupResult).schema > 1) return false;
@@ -1595,7 +1693,10 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
     cancelBootModeLaunches();
     document = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
     owner?.timing?.mark('apply:settings');
-    const generation = getSettingsGeneration(), beforeSettings = await readOnce(loadSettings, '开机模式设置'), before = await captureBootModeSnapshot(undefined, owner?.timing ? stage => owner.timing!.mark('apply-capture:' + stage) : undefined), next = resolveBootMode(document, id), receipt: BootModeReceipt = { mode: id, applied: [], skipped: [], pending: [...startupPending],
+    const generation = getSettingsGeneration(), beforeSettings = await readOnce(loadSettings, '开机模式设置');
+    Object.assign(document.global.input, savedMousePreference(beforeSettings.gamepad));
+    delete document.global.input.desktopMousePreset;
+    const before = await captureBootModeSnapshot(undefined, owner?.timing ? stage => owner.timing!.mark('apply-capture:' + stage) : undefined), next = resolveBootMode(document, id), receipt: BootModeReceipt = { mode: id, applied: [], skipped: [], pending: [...startupPending],
         modules: Object.fromEntries(BOOT_MODE_MODULES.map(module => [module, same(before[module], next[module]) ? { state: 'unchanged' as const } : { state: 'waiting' as const, detail: '尚未处理本次启动配置' }])) };
     if (owner) { startupOwners.set(receipt, owner); startupReceipt = receipt; }
     if (next.display.hz === 'native')
@@ -1616,9 +1717,11 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
     markUnresolved();
     const inputClaim = (settings: UnifiedSettings) =>
         [settings.extensions?.bootModes, settings.extensions?.bootModesAppliedBoot, settings.extensions?.bootModesActiveBoot,
-            settings.extensions?.bootModesStartupResult, settings.input.startupObservedBoot, settings.extensions?.bootModesClaimWriteId];
+            settings.extensions?.bootModesStartupResult, settings.input.startupObservedBoot, settings.extensions?.bootModesClaimWriteId,
+            ...startupMarkers(settings)];
     const claimedInputOwner = inputClaim(beforeSettings);
-    if (owner && claimedInputOwner[5] !== owner.writeId) throw Error('开机预设领取归属已变化');
+    if (owner && (claimedInputOwner[5] !== owner.writeId || !equalSettingsDocuments(claimedInputOwner.slice(6), owner.markers)))
+        throw Error('开机预设领取归属已变化');
     let inputOwnerLost = false;
     let inputStage = 'initial', inputOwnerDiagnostic = '';
     let verifiedMouseSettings = beforeSettings;
@@ -1634,7 +1737,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
             // Capture the first failed comparison from this existing read only.
             // No fresh probe, retry, raw settings payload or owner relaxation.
             try {
-                const names = ['mode', 'appliedBoot', 'activeBoot', 'startupResult', 'observedBoot', 'claimWriteId'];
+                const names = ['mode', 'appliedBoot', 'activeBoot', 'startupResult', 'observedBoot', 'claimWriteId', ...startupMarkerKeys];
                 const expectedMode = object(claimedInputOwner[0]), actualMode = object(actual?.[0]);
                 const fields = actual ? names.filter((_, index) => !equalSettingsDocuments(actual[index], claimedInputOwner[index])) : [];
                 if (settings && settings.input.revision !== inputRevision) fields.push('inputRevision');
@@ -1657,6 +1760,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
             const current = settings ?? await readOnce(loadSettings, '开机输入所属配置');
             assertBootSettingsReady();
             if (!isCurrent(current)) return false;
+            if (!same(savedMousePreference(current.gamepad), savedMousePreference(beforeSettings.gamepad))) return false;
             verifiedMouseSettings = current;
             return true;
         } catch (error) { inputOwnerLost = true; throw error; }
@@ -1688,7 +1792,11 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
     };
     // Native-only metadata is not input intent. No dedicated game profile is written here.
     const inputChanged = !same(inputPatch(before, beforeSettings, false), inputPatch(next, beforeSettings, true));
-    const mouseChanged = before.input.persona !== next.input.persona || (next.input.mouse !== null && (before.input.mouse !== next.input.mouse || (before.input.mousePolicy !== null && before.input.mousePolicy !== (next.input.mouse === 'off' ? 'off' : 'on'))));
+    const beforeMouse = bootMouseIntent(before.input), nextMouse = bootMouseIntent(next.input);
+    const mouseChanged = before.input.persona !== next.input.persona || (next.input.mouse != null &&
+        (nextMouse ? beforeMouse?.policy !== nextMouse.policy || !!nextMouse.backend && beforeMouse.backend !== nextMouse.backend ||
+            (before.input.desktopMousePreset ?? null) !== (nextMouse.backend === 'ymcc' ? next.input.desktopMousePreset ?? null : null)
+            : before.input.mouse !== next.input.mouse));
     const steps: BootApplyStep[] = [];
     let inputRevision = beforeSettings.input.revision;
     let inputHash = computeInputConfigHash(beforeSettings.input);
@@ -1718,7 +1826,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
                 inputRevision = result.value.revision;
                 inputHash = computeInputConfigHash(result.value);
             } });
-    if (mouseChanged && next.input.mouse !== null)
+    if (mouseChanged && next.input.mouse != null)
         steps.push({ id: 'mouse-start', apply: async () => {
                 try {
                     await applyMouse(next.input, currentInputOwner);
@@ -1834,7 +1942,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
     if (!unresolved.has('softwareLaunch')) await scheduleLaunches(next, receipt, generation, currentSoftwareOwner);
     markUnresolved();
     if (deferMouse && mouseEpoch === deferredMouseEpoch)
-        deferBootMouse(next.input, receipt, generation, saved.global);
+        deferBootMouse(next.input, receipt, generation, saved.global, beforeSettings.gamepad);
     await publishReceipt(receipt);
     if (owner) owner.markActive = async () => {
         let mayHavePublished = false;
@@ -1942,21 +2050,22 @@ export function restoreSelectedBootMode(): Promise<void> {
             const writeId = crypto.randomUUID();
             const result = !currentResult && (storedResult === undefined || object(storedResult).schema === 1)
                 ? unconfirmedStartupClaim(boot, mode, document.revision) : storedResult;
-            attempt.value = { document: cloneBootValue(document), writeId, result: cloneBootValue(result),
-                input: { revision: settings.input.revision, hash: computeInputConfigHash(settings.input) },
-                owner: { boot, generation, mode, sourceRevision: document.revision, writeId,
-                    revision: document.revision, committed: false, timing } };
             // Persist the claim and its diagnostic receipt together, before any scene writes.
             // Keep existing same-boot evidence and records owned by a newer schema.
             settings.extensions = { ...settings.extensions, bootModesAppliedBoot: boot, bootModesClaimWriteId: writeId,
                 ...(mode === 'global' ? { bootModesGlobalClaimBoot: boot } : {}),
                 ...(result !== undefined ? { bootModesStartupResult: result } : {}),
                 ...(raw.schema !== 1 ? { [MODULE_KEY]: cloneBootValue(document) } : {}) };
+            attempt.value = { document: cloneBootValue(document), writeId, result: cloneBootValue(result),
+                input: { revision: settings.input.revision, hash: computeInputConfigHash(settings.input) },
+                owner: { boot, generation, mode, sourceRevision: document.revision, writeId,
+                    revision: document.revision, markers: structuredClone(startupMarkers(settings)), committed: false, timing } };
             return true;
         };
         const claimStillCurrent = (value: UnifiedSettings, claim: StartupClaim): boolean =>
             belongsToBoot(value) && value.extensions?.bootModesAppliedBoot === boot &&
             value.extensions.bootModesClaimWriteId === claim.writeId &&
+            equalSettingsDocuments(startupMarkers(value), claim.owner.markers) &&
             value.input.revision === claim.input.revision && computeInputConfigHash(value.input) === claim.input.hash &&
             equalSettingsDocuments(readStoredBootMode(value, savedOverviewSnapshot(value)), claim.document);
         const readClaimSettings = async (label: string) => {

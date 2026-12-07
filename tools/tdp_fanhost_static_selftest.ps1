@@ -24,16 +24,24 @@ class Entry {
   type.GetProperty("Diagnostic",all)!.SetValue(backend,sink);
   type.GetProperty("PowerObservationContext",all)!.SetValue(backend,(Func<object?>)(()=>new{powerGeneration=41,powerState="Ready",controlCycleId="fixture-cycle"}));
   var begin=type.GetMethod("BeginPowerObservation",all)!;
+  bool ExactTiming(string name,int offset){
+   var pair=rows.Skip(offset).Where(r=>r.Item1==name).Select(r=>r.Item2).ToArray();
+   if(pair.Length!=2||pair[0].GetProperty("state").GetString()!="entered"||pair[1].GetProperty("state").GetString()!="scope-ended")return false;
+   long a=pair[0].GetProperty("monotonicTick").GetInt64(),b=pair[1].GetProperty("monotonicTick").GetInt64();
+   return b>=a&&pair[1].GetProperty("durationMs").GetInt64()==b-a;
+  }
   using(var scope=(IDisposable?)begin.Invoke(backend,new object?[]{"fixture-owner","fixture-boundary",null})){}
   Check("actual-candidate-Host-static-scope-entered-and-ended",rows.Count(r=>r.Item1=="oem.power-boundary")==2);
+  Check("ordinary-boundary-duration-matches-its-retained-ticks",ExactTiming("oem.power-boundary",0));
   Check("locked-HC-leaf-gap-explicit-not-fabricated",rows.Any(r=>r.Item1=="oem.power-hook-unavailable"&&r.Item2.GetProperty("leafEvidence").GetString()!.Contains("not-observed")));
   Check("scope-ended-not-physical-or-leaf-success",rows.Any(r=>r.Item1=="oem.power-boundary"&&r.Item2.GetProperty("state").GetString()=="scope-ended"&&r.Item2.GetProperty("outcome").GetString()!.StartsWith("not-observed")));
   var before=rows.Count;var device=new FakeDevice();type.GetField("device",all)!.SetValue(backend,device);type.GetMethod("OpenHcDevice",all)!.Invoke(backend,null);
   Check("actual-Open-body-calls-fake-device-exactly-once",device.Calls==1&&(bool)type.GetProperty("IsOpen",all)!.GetValue(backend)!);
   Check("Open-call-correlated-with-Host-boundary",rows.Skip(before).Count(r=>r.Item1=="oem.power-boundary")==2);
   Check("missing-hook-gap-once-per-Host-backend-not-every-call",rows.Count(r=>r.Item1=="oem.power-hook-unavailable")==1);
-  before=rows.Count;using(var scope=(IDisposable?)begin.Invoke(backend,new object?[]{"FanHost.HC.Open","OpenHcDevice",null})){}
+  before=rows.Count;using(var scope=(IDisposable?)begin.Invoke(backend,new object?[]{"FanHost.HC.Open","OpenHcDevice",null})){System.Threading.Thread.Sleep(40);}
   Check("repeated-unchanged-Host-boundary-detail-not-permanent-base",rows.Skip(before).Count(r=>r.Item1=="oem.power-boundary-sample")==2&&!rows.Skip(before).Any(r=>r.Item1=="oem.power-boundary"));
+  Check("sample-boundary-duration-matches-its-retained-ticks",ExactTiming("oem.power-boundary-sample",before));
   type.GetProperty("Diagnostic",all)!.SetValue(backend,(Action<string,object?>)((_,_)=>throw new IOException("fixture-sink-failure")));
   type.GetMethod("OpenHcDevice",all)!.Invoke(backend,null);Check("logging-failure-does-not-change-Open-return-or-call-count",device.Calls==2);
   device.Result=false;bool failed=false;try{type.GetMethod("OpenHcDevice",all)!.Invoke(backend,null);}catch(TargetInvocationException e){failed=e.InnerException is InvalidOperationException;}

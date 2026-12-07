@@ -50,7 +50,7 @@ public:
                 "nativeSteamAppId","steamStoreAppId","storefrontAppId","appId","steamAppId","steamId","steam_appid",
                 "formalName","displayName","name","manifestName","manualName","query",
                 "nativeSteamGameDirectory","nativeSteamExecutable","executable",
-                "nativeSteam","steamNativeRecord","steam","match","resolvedIdentity"
+                "steamNative","nativeSteam","steamNativeRecord","steam","match","resolvedIdentity"
             };
             frame.next=std::find(std::begin(fields),std::end(fields),k)!=std::end(fields)?View::Keep:View::Skip;
         }

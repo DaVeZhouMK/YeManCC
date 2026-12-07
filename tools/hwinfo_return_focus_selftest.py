@@ -21,6 +21,8 @@ if '--inventory-only' in __import__('sys').argv:
 parser = argparse.ArgumentParser()
 parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/HWiNFO-ReturnFocus-20261009'))
 parser.add_argument('--source', type=Path, help='Archived main.cpp for a same-consumer negative control')
+parser.add_argument('--window-recheck-only', action='store_true', help='Run only the exact-window predicate checks')
+parser.add_argument('--window-lookup-only', action='store_true', help='Exercise the real selected-PID window enumeration')
 args = parser.parse_args()
 repo = Path(__file__).resolve().parent.parent
 out = args.output.resolve()
@@ -53,6 +55,7 @@ preamble = r'''
 #include <cwctype>
 #include <iostream>
 #include <map>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -67,7 +70,7 @@ struct FocusSessionState {
  ULONGLONG returnStarted=0,returnDeadline=0;
 };
 struct Window {
- DWORD pid; HWND root; bool visible=true,iconic=false,tool=false,cloaked=false;
+ DWORD pid; HWND root; bool visible=true,iconic=false,tool=false,cloaked=false,emptyRect=false;
 };
 static HWND handle(int n){return reinterpret_cast<HWND>(static_cast<INT_PTR>(n));}
 static std::map<HWND,Window> windows;
@@ -115,7 +118,7 @@ static DWORD fakeThread(HWND h,DWORD* pid){if(pid)*pid=fakeIsWindow(h)?windows.a
 static DWORD fakeCurrentPid(){return 1;}
 static LONG_PTR fakeStyle(HWND h,int){return windows.at(h).tool?WS_EX_TOOLWINDOW:0;}
 static HRESULT fakeDwm(HWND h,DWORD,void* v,DWORD){*static_cast<BOOL*>(v)=windows.at(h).cloaked;return S_OK;}
-static BOOL fakeRect(HWND,RECT* r){*r={0,0,1000,700};return TRUE;}
+static BOOL fakeRect(HWND h,RECT* r){*r=windows.at(h).emptyRect?RECT{}:RECT{0,0,1000,700};return TRUE;}
 static HMONITOR fakeMonitor(HWND,DWORD){return reinterpret_cast<HMONITOR>(1);}
 static HWND fakeForeground(){return foreground;}
 static BOOL fakeShow(HWND h,int command){
@@ -151,16 +154,34 @@ static bool focusMonitorInfo(HMONITOR,std::wstring* device,RECT* rect){
 static bool focusWindowLooksFullscreen(HWND,RECT){return false;}
 static bool focusGameControlBlocked(){return blocked;}
 static bool focusPidIsManuallyPaused(DWORD pid){return pid!=0&&pid==g_manualPausedPid;}
+#ifdef YMCC_WINDOW_LOOKUP_ONLY
+static int enumLimit=-1;
+static BOOL fakeEnumWindows(WNDENUMPROC callback, LPARAM data){
+ ++findWindows;
+ int visited=0;
+ for(const auto& [h,w]:windows){
+  if(enumLimit==visited++)return FALSE;
+  if(!callback(h,data))return FALSE;
+ }
+ return TRUE;
+}
+static HWND fakeGetWindow(HWND,UINT){return nullptr;}
+#define EnumWindows fakeEnumWindows
+#define GetWindow fakeGetWindow
+#else
 static HWND focusFindWindowForPid(DWORD pid,const FocusTargetSnapshot* =nullptr){
  ++findWindows;for(const auto& [h,w]:windows)if(w.pid==pid)return h;return nullptr;
 }
+#endif
 static DWORD focusFindProcessByPath(const std::wstring& path){
  ++findProcesses;for(const auto& [pid,p]:paths)if(_wcsicmp(path.c_str(),p.c_str())==0)return pid;return 0;
 }
+#ifndef YMCC_WINDOW_RECHECK_ONLY
 static bool focusResolveTarget(FocusTargetSnapshot&);
 static FocusTargetSnapshot focusRememberedGameTarget(){
  auto candidate=remembered;if(candidate.valid&&focusResolveTarget(candidate))return candidate;return {};
 }
+#endif
 struct Game {DWORD pid=0;std::wstring path;};
 static Game nativeDetectGame(){return {};}
 static void focusReleaseOwnedTopmost(){g_focusSession.ownedTopmost=false;}
@@ -197,6 +218,71 @@ static FocusTargetSnapshot snapshot(HWND h){
 }
 static bool noActivation(){return showCalls==0&&restoreCalls==0&&activations==0;}
 int main(){
+#ifdef YMCC_WINDOW_LOOKUP_ONLY
+ reset();
+ const char* lookup="stale";
+ enumLimit=0;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-enumeration-incomplete",
+       "incomplete enumeration does not imply no candidate");
+ enumLimit=-1;
+ check(!focusFindWindowForPid(999,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-no-eligible-candidate",
+       "completed lookup without matching visible owner");
+ windows.at(handle(2)).tool=true;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-lookup-tool-style",
+       "matching visible owner rejected by tool-window style");
+ windows.at(handle(2)).tool=false;
+ windows.at(handle(2)).cloaked=true;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-lookup-cloaked",
+       "matching visible owner is cloaked");
+ windows[handle(10)]={42,handle(10),true,false,true};
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-lookup-mixed-filters",
+       "distinct first filters on visible owned windows produce mixed evidence");
+ windows[handle(10)].tool=false;
+ windows[handle(10)].cloaked=true;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-lookup-cloaked",
+       "multiple windows rejected by the same first filter retain the single reason");
+ windows.erase(handle(10));
+ windows.at(handle(2)).cloaked=false;
+ windows.at(handle(2)).emptyRect=true;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-lookup-rect-unavailable-or-empty",
+       "matching visible owner has no positive-area rectangle");
+ windows.at(handle(2)).emptyRect=false;
+ windows.at(handle(2)).visible=false;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-no-eligible-candidate",
+       "a hidden window is not attributed to a later filter");
+ windows.at(handle(2)).visible=true;
+ check(!focusFindWindowForPid(77,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-lookup-background-monitor",
+       "visible background monitor is rejected at its original filter");
+ windows.at(handle(2)).tool=true;
+ enumLimit=2;
+ check(!focusFindWindowForPid(42,nullptr,&lookup)&&lookup&&std::string_view(lookup)=="window-enumeration-incomplete",
+       "incomplete scan takes precedence over observed filtered candidates");
+ windows.at(handle(2)).tool=false;
+ check(focusFindWindowForPid(42,nullptr,&lookup)==handle(2)&&!lookup,
+       "preserve candidate obtained before incomplete enumeration");
+ enumLimit=-1;
+ check(focusFindWindowForPid(42,nullptr,&lookup)==handle(2)&&!lookup&&focusFindWindowForPid(42)==handle(2),
+       "successful lookup clears stale diagnostic and agrees with ordinary caller");
+ check(findWindows==13,"one enumeration per lookup");
+#endif
+#ifdef YMCC_WINDOW_REJECTION_STAGE
+ reset();const char* stage=nullptr;
+ const auto rejected=[&](HWND h,DWORD pid,const char* expected){
+  return !focusIsRestorableExactWindow(h,pid,&stage)&&stage&&std::string_view(stage)==expected;
+ };
+ check(rejected(handle(1),1,"window-invalid-or-self"),"exact window recheck labels own window");
+ check(rejected(handle(2),77,"window-owner-not-confirmed"),"exact window recheck labels owner mismatch");
+ check(rejected(handle(3),77,"window-background-monitor"),"exact window recheck labels background monitor");
+ windows.at(handle(2)).tool=true;
+ check(rejected(handle(2),42,"window-tool-style"),"exact window recheck labels tool window");
+ windows.at(handle(2)).tool=false;windows.at(handle(2)).cloaked=true;
+ check(rejected(handle(2),42,"window-cloaked"),"exact window recheck labels cloaked window");
+ windows.at(handle(2)).cloaked=false;windows.at(handle(2)).emptyRect=true;
+ check(rejected(handle(2),42,"window-rect-unavailable-or-empty"),"exact window recheck labels empty rectangle");
+ windows.at(handle(2)).emptyRect=false;
+ check(focusIsRestorableExactWindow(handle(2),42,&stage)&&!stage,"accepted exact window clears stale rejection");
+#endif
+#ifndef YMCC_WINDOW_RECHECK_ONLY
  reset();check(!focusCaptureTarget(handle(4)).valid,"visible HWiNFO sensors must not capture its hidden root-owner window");
  reset();check(!focusCaptureTarget(handle(3)).valid,"hidden HWiNFO main window is never a captured return target");
  reset();g_focusSession.target=snapshot(handle(3));focusBeginReturnToPreviousWindow(1000);
@@ -261,12 +347,32 @@ int main(){
  check(!focusIsBackgroundMonitorWindow(handle(4))&&snapshotCalls==1&&snapshotCloses==0,"unavailable process snapshot stays unverifiable without closing an invalid handle");
  reset();identityEmpty.insert(77);snapshotNames.erase(77);
  check(!focusIsBackgroundMonitorWindow(handle(4))&&snapshotCalls==1&&snapshotCloses==1,"missing PID in snapshot stays unverifiable and releases its handle");
+#endif
  std::cout<<"production return-focus regression: "<<passed<<" PASS, "<<failed<<" FAIL\n";
  return failed?1:0;
 }
 '''
 cpp = out / 'hwinfo_return_focus_native_selftest.cpp'
-cpp.write_text(preamble + '\n' + '\n'.join(function(n, optional=n.startswith('focusBackground') or n == 'focusIsBackgroundMonitorWindow') for n in names) + '\n' + checks, 'utf-8')
+if args.window_lookup_only:
+    names = names[:6] + ['isUsableFocusWindow', 'findFocusWindowEnum', 'focusFindWindowForPid']
+elif args.window_recheck_only:
+    names = names[:6] + ['focusIsRestorableExactWindow']
+production = '\n'.join(function(n, optional=n.startswith('focusBackground') or n == 'focusIsBackgroundMonitorWindow') for n in names)
+if 'FocusWindowLookupFilter' in production:
+    lookup_filter = re.search(r'^enum class FocusWindowLookupFilter\b[^}]*};', source, re.M)
+    assert lookup_filter, 'missing production FocusWindowLookupFilter'
+    production = lookup_filter.group() + '\n' + production
+rejection_tests = '#define YMCC_WINDOW_REJECTION_STAGE 1\n' if 'const char** rejectionStage' in production else ''
+if args.window_recheck_only:
+    if not rejection_tests:
+        raise RuntimeError('Selected source does not support window rejection stages')
+    rejection_tests += '#define YMCC_WINDOW_RECHECK_ONLY 1\n'
+if args.window_lookup_only:
+    candidate = re.search(r'^struct FocusWindowCandidate \{.*?^\};', source, re.M | re.S)
+    assert candidate, 'missing production FocusWindowCandidate'
+    production = candidate.group() + '\n' + production
+    rejection_tests += '#define YMCC_WINDOW_LOOKUP_ONLY 1\n#define YMCC_WINDOW_RECHECK_ONLY 1\n'
+cpp.write_text(rejection_tests + preamble + '\n#include <string_view>\n' + production + '\n' + checks, 'utf-8')
 vs = Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 assert vs.is_file(), f'compiler setup missing: {vs}'
 exe = out / 'hwinfo_return_focus_native_selftest.exe'

@@ -100,6 +100,11 @@ internal sealed partial class FanRemotePowerScope : IDisposable
         get { lock (owner.Gate) return CurrentLocked(); }
     }
 
+    internal bool FinalReturnPrepared
+    {
+        get { lock (owner.Gate) return owner.ReturnedPrepared; }
+    }
+
     // Cancellation hint only. A false result cannot authorize a device action;
     // final dispatch must still call IsCurrent against the unique Native source.
     internal bool IsRevoked
@@ -155,7 +160,15 @@ internal sealed partial class FanRemotePowerScope : IDisposable
         {
             // Current performs the actual Native/provider/purpose check. A
             // readable observation alone never authorizes a fan operation.
-            if (SameBinding(owner.Binding, owner.Scope.Binding) && owner.Scope.Current(owner.Purpose)) return true;
+            if (SameBinding(owner.Binding, owner.Scope.Binding))
+            {
+                if (owner.Scope.Current(owner.Purpose)) return true;
+                // The concrete FanWrite importer keeps its kernel handles
+                // live on an unknown transport result. This call fails; it
+                // cannot turn an unconfirmed reply into permanent revocation.
+                if (owner.Purpose == RemotePowerPurpose.FanWrite && owner.Scope is RemoteNativePowerScope &&
+                    !owner.Scope.Revoked.WaitOne(0) && !owner.Scope.ProviderExited.WaitOne(0)) return false;
+            }
         }
         catch (Exception error) { owner.Failure = error; }
         owner.Cancelled = true;

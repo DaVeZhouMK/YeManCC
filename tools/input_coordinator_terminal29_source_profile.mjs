@@ -49,9 +49,69 @@ const publicReadyAlreadyOffFixture={...publicReadyHidHideFixture,
  fixture:{...publicReadyHidHideFixture.fixture,
   original:{bytes:372277,sha256:'4d3384626a96db0f1eda2551e6f622e5b6a68aee229d127e0ad8a47a6eb9337e'},
   projected:{bytes:374281,sha256:'d4dd620e49bb9e5d978a00d2ac2194de021a263622fb942b219337bcaa8e8625'}}};
+// The HELLO expiry selector is opt-in; the default full pipe remains selected without it.
+const publicReadyHelloExpiryFixture={...publicReadyAlreadyOffFixture,
+ fixture:{...publicReadyAlreadyOffFixture.fixture,
+  original:{bytes:372419,sha256:'2abaf7d77ad593112404f984f369bb6a81752ff25caf1b8d0cad7318e1d2bb7d'},
+  projected:{bytes:374423,sha256:'730bb1c15a3f4e028ef62e31e8f0b9d808957988edd5fafde8a8138d8e8a1797'}}};
+const publicReadyRadialPowerFixture={...publicReadyHelloExpiryFixture,
+ fixture:{...publicReadyHelloExpiryFixture.fixture,
+  original:{bytes:372501,sha256:'75693baf3ba080872e6a229d903d56095b6dd39fc5597fa382e41614bf0f6ecf'},
+  projected:{bytes:374505,sha256:'a6d7c33d09a4c5c41fa1775c3e98d09be3c85456153e8f67c2feef6e752cd023'}}};
 // The PC wake-after-OFF probe is opt-in; the formal case calls keep the default.
 const publicReadyLatePcPipeCases={...publicReadyFixture.pipeCases,
  original:{bytes:279719,sha256:'249afe032a3d10e64a37865b3f3389586ce712e70592981b2c67b06e77800dd2'}};
+// Failure evidence and first-Start timeout assertions extend the existing cases.
+const publicReadyTimeoutEvidencePipeCases={...publicReadyLatePcPipeCases,
+ original:{bytes:281247,sha256:'d93fb1b79604647f89620c35d4444ace823a0e9524e2e7a61d424e0064cd6bd2'}};
+// The quarantine case also reports the retired run's return transaction IDs.
+const publicReadyReturnTransactionsPipeCases={...publicReadyTimeoutEvidencePipeCases,
+ original:{bytes:281752,sha256:'6d4fbd4a52c274c3736b2bf0f0a979ae1d1f3b727b12109caee0788411c72abf'}};
+// Exact pair with opt-in managed EOF and stricter owned child receipt checks.
+const publicReadyManagedEofFixture={...publicReadyRadialPowerFixture,
+ fixture:{...publicReadyRadialPowerFixture.fixture,
+  original:{bytes:377897,sha256:'99b3d471b555dfadc251548dc040f9e5e382a5096983bb8706a7a806c1121013'},
+  projected:{bytes:379901,sha256:'52720702ff444a5543b2f43f0beaffe58900d95d06504da1b9d3a631bb19cf43'}}};
+// Only wmain's private settings root checks change; the managed EOF cases stay paired.
+const publicReadyPrivateSettingsFixture={...publicReadyManagedEofFixture,
+ fixture:{...publicReadyManagedEofFixture.fixture,
+  original:{bytes:379520,sha256:'45a1bf7ab268227fee81e527045048c8446a87ba78c883623ae12d33fe1b248f'},
+  projected:{bytes:381524,sha256:'7a1bc165072ebd1e61b2ebb4ffa4893f165a02af6a38020eed1eb6c1ec8a08dd'}}};
+// The opt-in PC wake case uses the same full-pipe and lifecycle defaults.
+const publicReadyPcWakeFixture={...publicReadyPrivateSettingsFixture,
+ fixture:{...publicReadyPrivateSettingsFixture.fixture,
+  original:{bytes:385585,sha256:'ba02ed34051eb8233f656629b5ab6a5c1d8129cd8572b3708425fdc4859e8f4b'},
+  projected:{bytes:387589,sha256:'89e77dc83743b801a79d5ad5083bb7224c1d263c1f185015a9cc6cfb13b7c8f6'}}};
+// The opt-in Win5 issued-frame case leaves default full-pipe modes unchanged.
+const publicReadyWin5IssuedFrameFixture={...publicReadyPcWakeFixture,
+ fixture:{...publicReadyPcWakeFixture.fixture,
+  original:{bytes:385883,sha256:'f9d7fba113d43ebf680f5684b9fea19e62869fb653cf61f0da8eff6d64b88490'},
+  projected:{bytes:387887,sha256:'f32ac7edf2f98485812d84979c6ee9dce61df8d83035f065a89a4103bd1fbdc5'}}};
+const publicReadyMouseStopReceiptFixture={...publicReadyWin5IssuedFrameFixture,
+ fixture:{...publicReadyWin5IssuedFrameFixture.fixture,
+  original:{bytes:386280,sha256:'212616532cc618134f62071ec696e940741cb34c19bf43c3d61cae542ba40ab4'},
+  projected:{bytes:388284,sha256:'c23a3992273e2da050c145ceb7b6e171b8d7efbf064dda3520f27466fd60c611'}},
+ tuple:{relative:'tools/fixtures/input_coordinator_lifecycle/tuple_recovery_cases.inc',
+  bytes:63560,sha256:'2448da666e439f037c48a2ecaa4cb10b34a85af393b988e802ad3be070697e25'}};
+const publicReadyManagedEofPipeCases={...publicReadyReturnTransactionsPipeCases,
+ original:{bytes:294834,sha256:'6a082f627bca2abb92303cde58419a8a703218bedb2806d5fe0a49fda6c2a079'}};
+const publicReadyPcWakePipeCases={...publicReadyManagedEofPipeCases,
+ original:{bytes:298051,sha256:'92a44a772f434bcc421e028425ed2d4ef6496c51ae3642a77b7629f3f4ecaf95'}};
+const publicReadyPcWakeDiagnosticPipeCases={...publicReadyPcWakePipeCases,
+ original:{bytes:298782,sha256:'473876cc550f74ced27b90c7fcab46ac4fa84b80160f7b508bed39d8e48e37ca'}};
+// Keep the same PC wake cases and deadlines while binding the child settlement trace.
+const publicReadyPcWakeSettlementPipeCases={...publicReadyPcWakeDiagnosticPipeCases,
+ original:{bytes:301234,sha256:'ce5f5d51005e2260754410ee30048e9e234d0066c2d2fb314e21b4fff416536e'}};
+const publicReadyPcWakeMouseReceiptPipeCases={...publicReadyPcWakeSettlementPipeCases,
+ original:{bytes:301920,sha256:'399d9ff42674b1494a36232d51b8b9ca30cddc6950d535d88804de2ddeee5d35'}};
+const publicReadyPcWakeQueuedMouseReceiptPipeCases={...publicReadyPcWakeMouseReceiptPipeCases,
+ original:{bytes:301960,sha256:'cc2fffe6570270df6a7e373027124e33f6f9f1e4cbfc6cd830e9c0638f878767'},
+ prepareAck:{relative:'tools/fixtures/input_coordinator_lifecycle/prepare_ack_cases.inc',bytes:12154,sha256:'8299845cfc48a03e2aff7250f8cfdb44eb85a6f3f381005aa15cfb6f95e1a4b6'}};
+const publicReadyDeferredPsReturnPipeCases={...publicReadyPcWakeQueuedMouseReceiptPipeCases,
+ original:{bytes:303449,sha256:'22124869e16f5e4929721e83252f1417d3d9b1e15d3da4cd1e1452214592a576'},
+ prepareAck:{...publicReadyPcWakeQueuedMouseReceiptPipeCases.prepareAck,bytes:12527,sha256:'7829d42f980b234c4b875d359a64e5b8e61ef3913f9c844858f10496ea570a05'}};
+const publicReadyRecreateRevocationPipeCases={...publicReadyDeferredPsReturnPipeCases,
+ original:{bytes:304510,sha256:'af8e05bc242dcef1bf6ca1fc8af5691d74c052adf8af5a9c157ec1a80cb4c591'}};
 // Directed cases added outside both accepted log literals. Their selection stays unchanged.
 const publicReadyDirectedProducer={bytes:259158,sha256:'158bc756e0b163bd9dc0967619d95dbb3ab8d6e98539f8415bcd0f1ce0da4024',
  locations:[{sourceLine:753,sourceUtf8Byte:106541},{sourceLine:862,sourceUtf8Byte:122766}]};
@@ -67,6 +127,52 @@ const publicReadyFactPortProducer={bytes:260032,sha256:'97d9106b4eb502ad3c0544bb
 // Updated directed projection adapters only shift the two immutable log literals.
 const publicReadyDeferredConsumerProducer={bytes:260078,sha256:'4833b6f0d3c9762ef9adb7df5bf8bfc92def88c568eb42b184ec6734451d6809',
  locations:[{sourceLine:760,sourceUtf8Byte:107300},{sourceLine:869,sourceUtf8Byte:123525}]};
+// Directed failed-Start build diagnostics leave both log rows unchanged.
+const publicReadyFailedStartDiagnosticsProducer={bytes:260961,sha256:'7dc82ddefc333cb91b7dd973cb5ebc3a7019a60854c64d6e44bc8b3205f3bd2f',
+ locations:publicReadyDeferredConsumerProducer.locations};
+// The directed HELLO expiry selector and its plan-only variant shift the log rows.
+const publicReadyHelloExpiryProducers=[
+ {bytes:267950,sha256:'9fc8692b00ea8e4257be34f53445b5c8af409a15d569927fdc0a5edc33a6ada7',
+  locations:[{sourceLine:766,sourceUtf8Byte:108016},{sourceLine:875,sourceUtf8Byte:124241}]},
+ {bytes:267826,sha256:'bca004eec87b0e0c147dd7d02906009db2e21e5ccf4afab8e606b8b44c791f36',
+  locations:[{sourceLine:765,sourceUtf8Byte:107958},{sourceLine:874,sourceUtf8Byte:124183}]},
+ {bytes:265571,sha256:'102eb8a7e572daa09a62411b0e6288d93e4c265ae3391b5bea5fee89535312bf',
+  locations:[{sourceLine:748,sourceUtf8Byte:106721},{sourceLine:857,sourceUtf8Byte:122946}]},
+ // Build-stage observations are emitted only for directed cases.
+ {bytes:265737,sha256:'60d77f1ea35815d05ec4f96dde34814d6b88765d30eb99dce55112ea661e1912',
+  locations:[{sourceLine:748,sourceUtf8Byte:106721},{sourceLine:857,sourceUtf8Byte:122946}]},
+ {bytes:261879,sha256:'35b28c00ad5ea12daa173daa39f1044903c0f6d32acdb3366557c5c28e9fbf46',
+  locations:[{sourceLine:762,sourceUtf8Byte:107682},{sourceLine:871,sourceUtf8Byte:123907}]},
+ {bytes:262305,sha256:'273fea04192d47d966ea56409cf0be257ff23824fc3ab875091354c2cb0427eb',
+  locations:[{sourceLine:770,sourceUtf8Byte:108131},{sourceLine:879,sourceUtf8Byte:124356}]},
+ {bytes:263396,sha256:'e196d337c41050df79e44bb43526fd609a610d9ec49d248070f52af71e43ad43',
+  locations:[{sourceLine:771,sourceUtf8Byte:108241},{sourceLine:880,sourceUtf8Byte:124466}]},
+ // Directed Failed Start dependency capture and PS exit build timing leave both log rows unchanged.
+ {bytes:263608,sha256:'76f3c5bdc5b717cc76c051bf082069f5c62ce830411fb6198d6ce2f0b7a6f6e3',
+  locations:[{sourceLine:774,sourceUtf8Byte:108432},{sourceLine:883,sourceUtf8Byte:124657}]},
+ {bytes:264370,sha256:'b8e2ece4d018995a9c53e30310afb7d164a497a15bfd81df83e229a0b54fd087',
+  locations:[{sourceLine:775,sourceUtf8Byte:108572},{sourceLine:884,sourceUtf8Byte:124797}]},
+ // Only the directed PS exit receipt pair accepts an explicit optimization mode.
+ {bytes:264442,sha256:'72504e02fcc7604476f6cf74dd354b3ae2d75cc4e722f65d3f6c05e9e8c07395',
+  locations:[{sourceLine:775,sourceUtf8Byte:108644},{sourceLine:884,sourceUtf8Byte:124869}]},
+ // Preparation and compile timing changed; the two decoded log rows are unchanged.
+ {bytes:268942,sha256:'e6ac33edd6a73e20ff9dd6f1fbfcc16b6930c404e7ae5bd6c7478cdba55ced3c',
+  locations:[{sourceLine:778,sourceUtf8Byte:108926},{sourceLine:887,sourceUtf8Byte:125151}]},
+ {bytes:269414,sha256:'cc8355d431f3bb630155b4bd8399ca9e25dcc531a1e4eb6fc458f904e9534ac8',
+  locations:[{sourceLine:778,sourceUtf8Byte:109188},{sourceLine:887,sourceUtf8Byte:125413}]},
+ // The Win5 issued-frame classifier checks the GPD device identity after both log rows.
+ {bytes:269649,sha256:'7e60b5929441e12bd47864bb2f00a64057699d5cfc23ff8ac264aa0cea9aa7f6',
+  locations:[{sourceLine:778,sourceUtf8Byte:109188},{sourceLine:887,sourceUtf8Byte:125413}]},
+ // The directed Win5 OFF case adds one selector line before both log rows.
+ {bytes:269990,sha256:'6e9d4516d7deb1d3d580dd79b4d06135c67f27299f1aba756d545cd05f303f17',
+  locations:[{sourceLine:779,sourceUtf8Byte:109261},{sourceLine:888,sourceUtf8Byte:125486}]},
+ // The PS binding mutation changes only the fixture generator after both log rows.
+ {bytes:270544,sha256:'231e7c0a0dc7ab3ca9b0b26b59e93d6979cc9f112b33c0701ff3bf791bfea0a5',
+  locations:[{sourceLine:779,sourceUtf8Byte:109261},{sourceLine:888,sourceUtf8Byte:125486}]},
+ // Directed Win5 query-no-data cases leave both log literals unchanged.
+ {bytes:270670,sha256:'b634837e92788b85561d523bd18491588b44e588d1f70997bc14c35fd4c350cb',
+  locations:[{sourceLine:780,sourceUtf8Byte:109382},{sourceLine:889,sourceUtf8Byte:125607}]},
+];
 const steamRouteStatusHeaders=[
  {relative:'native/steam_original_recovery_runtime.h',bytes:120398,
   sha256:'1aea9f3a528ded1da119aaf13729fda4ea28f361955b8541dfbf5f3a3cfbafe2'},
@@ -84,12 +190,28 @@ const steamRouteStatusHeaders=[
  // Wake queue continuation leaves all three offline guard bodies unchanged.
  {relative:'native/steam_original_recovery_runtime.h',bytes:126388,
   sha256:'fefd1e254b292b8d295be48f167b3e9c880c75913680c23d5dd70c695fd70d53'},
+ // Equivalent live and historical startup handoffs select the live receipt.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:126518,
+  sha256:'0c9c760f8d3b7dd67edf5ead747489f733ce65f7be84681f0321365644ebc67f'},
+ // The game-log wakeup for an unbound startup preserves the three offline guards.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:129165,
+  sha256:'004910814765c74f8c3d2db2ba120ebf16d5ce6a46285e87ed045d464ed092ca'},
+ // Exact startup-removal successor; Start, export and engine guards retain their pins.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:132417,
+  sha256:'bd554fdf19aed957818bf21ee5e73153db255ef27b38e7aa7bf46f4236cf4add'},
+ {relative:'native/steam_original_recovery_runtime.h',bytes:133873,
+  sha256:'04a85fc6816eb842bd0980216056389a2652688e7903269c9a0bbe2c84dbcc3b'},
 ];
 export {relative as terminal29CompileProfileRelative,settledRelative as terminal29SettledProfileRelative};
 export const terminal29ExternalPriorityTopology=Object.freeze({
  relative:'native/external_controller_priority_runtime.h',bytes:46071,
  sha256:'86c8d4199d449b14aaa6ffb68c3266bb5b2005ace1d08e442fb88ead00e919ee',
 });
+export const terminal29ExternalPriorityTopologyVariants=Object.freeze([
+ terminal29ExternalPriorityTopology,
+ Object.freeze({relative:terminal29ExternalPriorityTopology.relative,bytes:47302,
+  sha256:'b9868aa280095d89b6231c6f232d43b6259e287213cb83af9c03331d62201e3c'}),
+]);
 function exact(root,row){assert(row&&typeof row.relative==='string'&&!path.isAbsolute(row.relative)&&!row.relative.includes('\\')&&row.relative.split('/').every(p=>p!=='.'&&p!=='..'),'TERMINAL29_RELATIVE_SOURCE_REQUIRED');const file=path.join(root,row.relative),st=fs.lstatSync(file);assert(st.isFile()&&!st.isSymbolicLink(),'TERMINAL29_REGULAR_SOURCE_REQUIRED');assert.equal(path.resolve(fs.realpathSync(file)).toLowerCase(),path.resolve(file).toLowerCase(),'TERMINAL29_REDIRECTED_SOURCE');const bytes=fs.readFileSync(file);assert.equal(bytes.length,row.bytes,'TERMINAL29_SOURCE_SIZE:'+row.relative);assert.equal(sha(bytes),row.sha256,'TERMINAL29_SOURCE_SHA:'+row.relative);return bytes;}
 const key=file=>path.resolve(file).toLowerCase();
 function verifyCaptureRoot(sourceRoot,pins){
@@ -117,28 +239,47 @@ function bindSettledFixture(profile,sourceRoot,pins){
  const settled=JSON.parse(settledBytes);
  assert.equal(settled.schemaVersion,1);assert.equal(settled.kind,'TERMINAL29_GPD_SETTLED_FIXTURE_INPUT_SUCCESSOR');
  assert.equal(settled.priorProfileSha256,PROFILE);
- const hidHideRegistry=[publicReadyHidHideFixture,publicReadyAlreadyOffFixture].find(row=>fixtureBytes===row.fixture.original.bytes);
+ const hidHideRegistry=[publicReadyHidHideFixture,publicReadyAlreadyOffFixture,publicReadyHelloExpiryFixture,publicReadyRadialPowerFixture,publicReadyManagedEofFixture,publicReadyPrivateSettingsFixture,publicReadyPcWakeFixture,publicReadyWin5IssuedFrameFixture,publicReadyMouseStopReceiptFixture].find(row=>fixtureBytes===row.fixture.original.bytes);
  const psSuspend=Boolean(hidHideRegistry)||fixtureBytes===psSuspendFixture.fixture.original.bytes;
  const pipeBytes=psSuspend?fs.statSync(path.join(sourceRoot,psSuspendFixture.pipeCases.relative)).size:0;
  const psExitReceipt=pipeBytes===psExitReceiptFixture.pipeCases.original.bytes;
- const latePcPipe=hidHideRegistry===publicReadyAlreadyOffFixture&&pipeBytes===publicReadyLatePcPipeCases.original.bytes;
- const publicReady=latePcPipe||pipeBytes===publicReadyFixture.pipeCases.original.bytes;
+ const pcWake=hidHideRegistry===publicReadyPcWakeFixture||hidHideRegistry===publicReadyWin5IssuedFrameFixture||hidHideRegistry===publicReadyMouseStopReceiptFixture;
+ const managedEof=hidHideRegistry===publicReadyManagedEofFixture||hidHideRegistry===publicReadyPrivateSettingsFixture||pcWake;
+ const helloExpiry=managedEof||hidHideRegistry===publicReadyHelloExpiryFixture||hidHideRegistry===publicReadyRadialPowerFixture;
+ const latePcPipe=pcWake
+  ?[publicReadyPcWakePipeCases,publicReadyPcWakeDiagnosticPipeCases,publicReadyPcWakeSettlementPipeCases,publicReadyPcWakeMouseReceiptPipeCases,publicReadyPcWakeQueuedMouseReceiptPipeCases,publicReadyDeferredPsReturnPipeCases,publicReadyRecreateRevocationPipeCases].find(row=>pipeBytes===row.original.bytes)
+  :managedEof
+  ?(pipeBytes===publicReadyManagedEofPipeCases.original.bytes?publicReadyManagedEofPipeCases:undefined)
+  :helloExpiry
+  ?[publicReadyTimeoutEvidencePipeCases,publicReadyReturnTransactionsPipeCases].find(row=>pipeBytes===row.original.bytes)
+  :hidHideRegistry===publicReadyAlreadyOffFixture&&
+  [publicReadyLatePcPipeCases,publicReadyTimeoutEvidencePipeCases].find(row=>pipeBytes===row.original.bytes);
+ const publicReady=Boolean(latePcPipe)||pipeBytes===publicReadyFixture.pipeCases.original.bytes;
+ if(helloExpiry)assert(latePcPipe,'TERMINAL29_HELLO_EXPIRY_FIXTURE_PAIR_REQUIRED');
  if(hidHideRegistry)assert(publicReady,'TERMINAL29_HIDHIDE_REGISTRY_PUBLIC_READY_FIXTURE_PAIR_REQUIRED');
  const {fixture,pipeCases:previousPipeCases,producerData:previousProducer}=hidHideRegistry??(publicReady?publicReadyFixture:psExitReceipt?psExitReceiptFixture:psSuspend?psSuspendFixture:settled);
- const pipeCases=latePcPipe?publicReadyLatePcPipeCases:previousPipeCases;
+ const pipeCases=latePcPipe||previousPipeCases;
  const producerBytes=fs.statSync(path.join(sourceRoot,profile.producerData.relative)).size;
- const producerData=(publicReady?[publicReadyDirectedProducer,publicReadyIpcProducer,publicReadyBusProducer,publicReadyFactPortProducer,publicReadyDeferredConsumerProducer].find(row=>row.bytes===producerBytes):undefined)??previousProducer;
+ const producerData=(publicReady?[publicReadyDirectedProducer,publicReadyIpcProducer,publicReadyBusProducer,publicReadyFactPortProducer,publicReadyDeferredConsumerProducer,publicReadyFailedStartDiagnosticsProducer,...publicReadyHelloExpiryProducers].find(row=>row.bytes===producerBytes):undefined)??previousProducer;
  assert.equal(fixture.relative,profile.fixture.relative);
  assert.equal(profile.fixtureSourceOverrides.filter(row=>row.relative===pipeCases.relative).length,1);
  assert.deepEqual(profile.lifecycleInputRepair.changes,[]);
  const withIdentity=(relative,value)=>({relative,...value});
  const replacements=new Map([[fixture.relative,fixture.original],[pipeCases.relative,pipeCases.original]]);
+ if(hidHideRegistry?.tuple){
+  const {relative,...identity}=hidHideRegistry.tuple;
+  assert.deepEqual(profile.tupleInputRepair.changes,[]);
+  replacements.set(relative,identity);
+  profile.tupleInputRepair={before:identity,after:identity,changes:[]};
+ }
+ if(pipeCases.prepareAck)replacements.set(pipeCases.prepareAck.relative,pipeCases.prepareAck);
  if(psSuspend){const {relative,...identity}=psSuspendFixture.psWakeCases;replacements.set(relative,identity);}
  assert([...replacements].every(([relative])=>profile.inputs.filter(row=>row.relative===relative).length===1));
  profile.inputs=profile.inputs.map(row=>replacements.has(row.relative)?withIdentity(row.relative,replacements.get(row.relative)):row);
  profile.fixture=withIdentity(fixture.relative,fixture.original);
  profile.lifecycleInputRepair={before:fixture.projected,after:fixture.projected,changes:[]};
- profile.fixtureSourceOverrides=profile.fixtureSourceOverrides.map(row=>row.relative!==pipeCases.relative?row:
+ profile.fixtureSourceOverrides=profile.fixtureSourceOverrides.map(row=>row.relative===pipeCases.prepareAck?.relative?
+  {...row,before:pipeCases.prepareAck,after:pipeCases.prepareAck,changes:[]}:row.relative!==pipeCases.relative?row:
   psSuspend?{...row,before:pipeCases.original,after:pipeCases.original,changes:[]}:
    {...row,before:pipeCases.original,after:pipeCases.projected});
  assert.equal(producerData.locations.length,profile.producerData.literals.length);
@@ -183,8 +324,9 @@ export function terminal29CompileSourceProfile(sourceRoot){
  }
  // The revised product's connector read has a separate fixture OS port.
  let externalTopologyHeaderSuccessor;
- const topology=terminal29ExternalPriorityTopology;
- if(fs.statSync(path.join(sourceRoot,topology.relative)).size===topology.bytes){
+ const topologySize=fs.statSync(path.join(sourceRoot,terminal29ExternalPriorityTopology.relative)).size;
+ const topology=terminal29ExternalPriorityTopologyVariants.find(row=>row.bytes===topologySize);
+ if(topology){
   exact(sourceRoot,topology);
   const prior=profile.inputs.filter(row=>row.relative===topology.relative);
   assert.equal(prior.length,1);
@@ -206,6 +348,9 @@ function bindRadialFixturePower(text,sourceRoot){
  const shared='static void radialInputIsolationOwnership(bool active,const ymcc::sleeppower::SharedPowerV1& power) {';
  assert(signature[0]===legacy||signature[0]===shared,'TERMINAL29_RADIAL_OWNER_DECLARATION_CHANGED');
  const before='CachedRadialOwnerScope(){radialInputIsolationOwnership(true);}';
+ const current='CachedRadialOwnerScope(){ymcc::sleeppower::SharedPowerV1 power;if(captureSharedPowerLifecycle(power))radialInputIsolationOwnership(true,power);}';
+ if(signature[0]===shared&&text.split(current).length===2&&text.split(before).length===1)
+  return {text,receipt:{relative,headerSha256:sha(header),usesSharedPower:true,inputSha256:sha(text),outputSha256:sha(text)}};
  assert.equal(text.split(before).length,2,'TERMINAL29_EXACT_RADIAL_FIXTURE_OWNER_REQUIRED');
  const after='CachedRadialOwnerScope(){ymcc::sleeppower::SharedPowerV1 power; if(!captureSharedPowerLifecycle(power))throw std::logic_error("foreground-neutral-public-power-capture-failed"); radialInputIsolationOwnership(true,power);}';
  const usesSharedPower=signature[0]===shared;

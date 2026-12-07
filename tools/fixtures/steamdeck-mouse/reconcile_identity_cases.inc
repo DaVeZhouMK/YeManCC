@@ -6,6 +6,7 @@ const auto beginReconcile=[&](int presence=1){
  published->presence=presence;published->session={mockRoot,presence==1?1234u:0u,42,presence==1?100ull:0ull};published->registeredPid=1234;published->processEpoch=published->accountEpoch=1;
  fixtureIdentityRead=[&]()->std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>{reconcilePostGetCheckpoint();return published;};
  receipts={{"account",42u},{"path",W2U(path)},{"group","77"},{"desired",145},{"phase","live-inflight"},{"pending",true},{"error","live-transport-uncertain"}};
+ g_sdmPowerCurrent=sdmCaptureRequestPower(json::object());g_sdmPowerDocument=receipts;
 };
 unsigned actualCases=0;std::vector<std::string> actualNames;
 const auto test=[&](const char* name,const std::function<void()>& run){

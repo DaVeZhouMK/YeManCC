@@ -1,5 +1,5 @@
 from pathlib import Path
-import copy,json,sys,tempfile,unittest,zipfile
+import copy,hashlib,json,sys,tempfile,unittest,zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import log_lane_audit as a
 class OverlayEntryTests(unittest.TestCase):
@@ -34,4 +34,67 @@ class OverlayEntryTests(unittest.TestCase):
    with zipfile.ZipFile(p,'w') as z:z.writestr('log-export-availability.json',json.dumps(self.row()))
    r=a.audit_zip(p,a.source_policy(source))
   self.assertEqual(r['commonEvidence']['rendererOverlaySessionEntry']['state'],'projected')
+
+ def test_joint_snapshot_replayed_from_unique_root(self):
+  from build_joint_log_handoff import renderer_delivery_handoff
+  from verify_log_decision_summary import verify_renderer_delivery
+
+  field='rendererDiagnosticDeliveryEvidence'
+  member='log-export-availability.json'
+  source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
+  policy=a.source_policy(source)
+  zero=self.row()
+  self.value(zero)['snapshotAtomicWithNative']=False
+  invalid=copy.deepcopy(zero)
+  self.value(invalid)['counts']['activePass']=False
+  with tempfile.TemporaryDirectory(prefix='ymcc-overlay-joint-') as d:
+   p=Path(d)/'evidence.zip'
+
+   def write(*rows):
+    with zipfile.ZipFile(p,'w') as z:
+     for row in rows:z.writestr(member,json.dumps(row))
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+   def check(entry):
+    return verify_renderer_delivery({'laneAuditDecisionSummary':{'inputs':[entry]}},[p],check_unlisted=True)
+
+   def handoff(entry,verified):
+    return renderer_delivery_handoff(dict(inputsOmitted=0,inputs=[entry]),dict(rendererDeliveryWitnesses=verified))
+
+   for row,state in ((zero,'projected'),(invalid,'invalid-fields'),({field:{}},None)):
+    sha=write(row)
+    full=a.audit_zip(p,policy)
+    entry=dict(inputIndex=0,archiveSha256=sha,**{field:a._renderer_delivery_decision_evidence(full['availabilityReceipt'])})
+    verified=check(entry)
+    self.assertEqual(verified['countsByState'],{'verified':1})
+    snapshot,=handoff(entry,verified)['snapshots']
+    self.assertEqual((snapshot['archiveSha256'],snapshot['member']),(sha,member))
+    if state is None:
+     self.assertNotIn('overlaySessionEntry',snapshot)
+     continue
+    overlay=snapshot['overlaySessionEntry']
+    self.assertEqual(overlay['state'],state)
+    self.assertIs(overlay['reportedSnapshotAtomicWithNative'],False)
+    self.assertIs(overlay['rendererInstanceContinuityProven'],False)
+    self.assertIs(overlay['actionOrDeliveryProven'],False)
+    if state=='invalid-fields':
+     self.assertIsNone(overlay['counts']['activePass'])
+     continue
+    self.assertIs(type(overlay['counts']['activePass']),int)
+    self.assertEqual(overlay['counts']['activePass'],0)
+    self.assertIs(overlay['zeroIsNoInputProof'],False)
+    projected_zero=copy.deepcopy(entry)
+    for tamper in ('change-count','omit-overlay'):
+     edited=copy.deepcopy(projected_zero)
+     if tamper=='change-count':edited[field]['overlaySessionEntry']['counts']['activePass']=False
+     else:del edited[field]['overlaySessionEntry']
+     mismatch=check(edited)
+     self.assertEqual(mismatch['countsByState'],{'renderer-delivery-projection-mismatch':1})
+     self.assertNotIn('snapshots',handoff(edited,mismatch))
+   with self.assertWarns(UserWarning):
+    duplicate=write(zero,zero)
+   projected_zero['archiveSha256']=duplicate
+   rejected=check(projected_zero)
+   self.assertEqual(rejected['countsByState'],{'ambiguous-member':1})
+   self.assertNotIn('snapshots',handoff(projected_zero,rejected))
 if __name__=='__main__':unittest.main()

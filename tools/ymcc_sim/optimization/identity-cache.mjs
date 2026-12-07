@@ -127,7 +127,8 @@ function shaFile(file, byteCache) {
     let bytes;
     while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, bytes));
     const sha256 = hash.digest('hex');
-    if (byteCache && fileVersion(fs.fstatSync(fd, { bigint: true })) === version) byteCache.set(file, { version, sha256 });
+    if (fileVersion(fs.fstatSync(fd, { bigint: true })) !== version) throw new Error('INPUT_CHANGED_DURING_HASH');
+    if (byteCache) byteCache.set(file, { version, sha256 });
     return sha256;
   } finally { fs.closeSync(fd); }
 }
@@ -166,6 +167,7 @@ export function fingerprintCase({ repoRoot, adapter, toolIdentities = [], option
       reasons.push(problem('INVALID_ADAPTER', 'adapter'));
     }
     if (adapter.blockedReason) reasons.push(problem('ADAPTER_BLOCKED', 'adapter.blockedReason'));
+    if (adapter.cacheAcceptance === false) reasons.push(problem('CACHE_ACCEPTANCE_DISABLED', 'adapter.cacheAcceptance'));
     if (adapter.resultFiles !== undefined && (!Array.isArray(adapter.resultFiles) || adapter.resultFiles.some(file =>
       typeof file !== 'string' || !file || path.isAbsolute(file) || file.split(/[\\/]/).includes('..') || /[\0\r\n]/.test(file)))) {
       reasons.push(problem('INVALID_RESULT_FILES', 'adapter.resultFiles'));
@@ -201,6 +203,17 @@ export function fingerprintCase({ repoRoot, adapter, toolIdentities = [], option
   add(SELF, 'runtime.engine', 'cache-engine', true);
   for(const file of CACHE_ENGINE_DEPENDENCIES)add(file,'runtime.engineDependency','cache-engine',true);
   if (Array.isArray(toolIdentities)) for (const entry of toolIdentities) add(entry, 'toolIdentities', 'tool', true);
+  // Keep both role observations for diagnosis, but never authorize a key
+  // that requires two byte versions of the same pathname or real file.
+  const byPath = new Map();
+  for (const row of [...inputs, ...tools]) {
+    for (const file of new Set([row.path, row.realPath])) {
+      const key = process.platform === 'win32' ? file.toLowerCase() : file;
+      const prior = byPath.get(key);
+      if (prior !== undefined && prior !== row.sha256) reasons.push(problem('INPUT_CHANGED_BETWEEN_ROLES', row.role, file));
+      else byPath.set(key, row.sha256);
+    }
+  }
   const unique = rows => [...new Map(rows.map(row => [stable(row), row])).values()].sort((a, b) => compare(stable(a), stable(b)));
   const manifest = { schemaVersion: SCHEMA_VERSION, repoRoot: root, adapter: description, options: normalizedOptions,
     runtime: { node: process.version, platform: process.platform, arch: process.arch }, inputs: unique(inputs), tools: unique(tools) };
@@ -216,6 +229,7 @@ function identityProblems(identity, adapter) {
     if (identity?.schemaVersion !== SCHEMA_VERSION || identity.cacheable !== true || !Array.isArray(identity.reasons) || identity.reasons.length ||
         !SHA.test(identity.identity) || digest(stable(wireIdentityManifest(identity.manifest))) !== identity.identity) throw new Error('INVALID_IDENTITY');
     const m = identity.manifest;
+    if (m.adapter?.cacheAcceptance === false || adapter?.cacheAcceptance === false) throw new Error('CACHE_ACCEPTANCE_DISABLED');
     if (m.schemaVersion !== SCHEMA_VERSION || m.options?.closureComplete !== true || m.options?.toolClosureComplete !== true ||
         !Array.isArray(m.options.resolvedInputs) || !Array.isArray(m.inputs) || !Array.isArray(m.tools) ||
         stable(m.runtime) !== stable({ node: process.version, platform: process.platform, arch: process.arch })) throw new Error('INCOMPLETE_IDENTITY');
@@ -287,13 +301,14 @@ export function inspectCachedResult({ identity, cacheEntry } = {}) {
     if (!cacheEntry.result || !SHA.test(cacheEntry.result.sha256 ?? '')) throw new Error('RESULT_PIN_REQUIRED');
     if (!Array.isArray(cacheEntry.evidencePins) || cacheEntry.evidencePins.length === 0) throw new Error('EVIDENCE_PINS_REQUIRED');
     const pins = new Map();
+    const receiptByteCache = new Map();
     for (const pin of cacheEntry.evidencePins) {
       if (!pin || !SHA.test(pin.sha256 ?? '')) throw new Error('INVALID_EVIDENCE_PIN');
-      const row = snapshot(pin, { role: 'receipt' });
+      const row = snapshot(pin, { role: 'receipt', byteCache: receiptByteCache });
       if (pins.has(row.path) && pins.get(row.path).sha256 !== row.sha256) throw new Error('CONFLICTING_EVIDENCE_PIN');
       pins.set(row.path, row);
     }
-    const resultPin = snapshot(cacheEntry.result, { role: 'result' });
+    const resultPin = snapshot(cacheEntry.result, { role: 'result', byteCache: receiptByteCache });
     const requirePin = (file, expected) => {
       if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error('ABSOLUTE_EVIDENCE_PATH_REQUIRED');
       const pin = pins.get(path.resolve(file));
@@ -332,8 +347,10 @@ export function inspectCachedResult({ identity, cacheEntry } = {}) {
       const relative=identity.manifest.adapter.cacheOutputManifest;
       if(typeof relative!=='string'||path.isAbsolute(relative)||!identity.manifest.adapter.resultFiles?.includes(relative))throw new Error('INVALID_CACHE_OUTPUT_MANIFEST');
       const manifestFile=path.resolve(caseDir,relative);if(!inside(caseDir,manifestFile))throw new Error('CACHE_OUTPUT_MANIFEST_OUTSIDE_CASE');
-      requirePin(manifestFile);
-      const graph=JSON.parse(fs.readFileSync(manifestFile,'utf8').replace(/^\uFEFF/,''));
+      const manifestPin=requirePin(manifestFile);
+      const graphBytes=fs.readFileSync(manifestPin.realPath);
+      if(digest(graphBytes)!==manifestPin.sha256)throw Error('CACHE_OUTPUT_GRAPH_CHANGED_DURING_READ');
+      const graph=JSON.parse(graphBytes.toString('utf8').replace(/^\uFEFF/,''));
       if(!Array.isArray(graph.sourceHashes)||graph.sourceHashes.length<1||graph.sourceHashes.length>10000)throw new Error('CACHE_OUTPUT_GRAPH_INVALID');
       sourceEquivalence=verifyWireProjectionReference({manifest:identity.manifest,graph,caseDir,requirePin});
       const readOnlyRoles=wireReadOnlyVerifierRoles({manifest:identity.manifest,raw,cacheEntry,requirePin,declared});

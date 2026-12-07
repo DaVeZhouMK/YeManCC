@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "sleep_wake_password.h"
+#include "yeman_pcie_power_savings.h"
 #include <objbase.h>
 #include <json.hpp>
 #include <filesystem>
@@ -130,6 +131,81 @@ int wmain(int argc, wchar_t** argv) {
             FakePowerApi api; api.ac = 2;
             check(!apply(api, true).ok && api.writes == 0 && api.activations == 0, "Invalid index rejection");
             cases.push_back("Invalid/unsupported indices are rejected without writes");
+        }
+        {
+            int fallback = 0;
+            const auto powerWrite = [&]() -> DWORD { ++fallback; return ERROR_SUCCESS; };
+            check(writePlanIndex([] { return ERROR_ACCESS_DENIED; }, powerWrite) == ERROR_SUCCESS && fallback == 1,
+                "Access denied falls back once to the power API");
+            check(writePlanIndex([] { return ERROR_SUCCESS; }, powerWrite) == ERROR_SUCCESS && fallback == 1,
+                "Successful registry write does not repeat");
+            check(writePlanIndex([] { return ERROR_FILE_NOT_FOUND; }, powerWrite) == ERROR_FILE_NOT_FOUND && fallback == 1,
+                "Missing scheme never reaches the power writer");
+            bool revoked = false, stopped = false;
+            try {
+                writePlanIndex([&] { revoked = true; return ERROR_ACCESS_DENIED; }, powerWrite, [&] { return !revoked; });
+            } catch (const std::runtime_error&) { stopped = true; }
+            check(stopped && fallback == 1, "Revocation stops before fallback");
+            cases.push_back("Only access denial triggers the one-shot fixed-plan API fallback; revocation and missing plans stop it");
+        }
+        {
+            namespace pcie = ymcc::yeman_pcie_power_savings;
+            check(guidText(pcie::Subgroup) == "{501a4d13-42af-4429-9fd1-a8218c268e20}" &&
+                guidText(pcie::Setting) == "{ee12f906-d277-404b-b6da-e5fa1a576df5}", "PCIe ASPM setting IDs");
+            FakePowerApi api;
+            check(pcie::DefaultLevel == 2 && pcie::apply(api, pcie::DefaultLevel, false).ok &&
+                api.ac == 2 && api.dc == 2 && api.activations == 1, "First startup applies max to AC and DC");
+            auto noop = pcie::apply(api, 2, false);
+            check(noop.ok && !noop.changed && api.writes == 2 && api.activations == 1, "Matching startup does not reapply");
+            check(pcie::apply(api, 0, true).ok && api.ac == 0 && api.dc == 0, "Explicit zero is a valid saved level");
+            api.yemanActive = false;
+            check(pcie::apply(api, 1, true).ok && api.ac == 1 && api.dc == 1 && api.activations == 2,
+                "Inactive YMCC can be edited without switching plans");
+            api.failWriteAt = api.writes + 2;
+            const auto partial = pcie::apply(api, 2, true);
+            check(!partial.ok && partial.rollbackOk && api.ac == 1 && api.dc == 1, "Half-written PCIe setting is restored");
+            check(!pcie::apply(api, 3, true).ok && api.ac == 1 && api.dc == 1, "Invalid level rejected");
+            cases.push_back("PCIe ASPM: fixed GUIDs, default 2, explicit 0/1, no redundant startup apply, no plan switch, partial rollback, invalid level rejected");
+            FakePowerApi restored;
+            restored.ac = 2;
+            restored.dc = 2;
+            restored.yemanActive = false;
+            const auto selectedOff = pcie::apply(restored, 0, false);
+            check(selectedOff.ok && selectedOff.changed && !selectedOff.reactivated &&
+                restored.ac == 0 && restored.dc == 0 && restored.activations == 0, "Saved zero overrides imported values without activating YMCC");
+            check(pcie::apply(restored, 0, false).ok && restored.writes == 2 && restored.queries == 1,
+                "Matching saved zero performs no write or active-scheme query");
+            cases.push_back("PCIe ASPM: saved zero survives startup and restores both indices after plan import");
+
+            FakePowerApi missing;
+            missing.failReadAt = 1;
+            check(!pcie::apply(missing, 2, false).ok && missing.writes == 0 && missing.queries == 0,
+                "Missing plan is not created or activated by the setting");
+            FakePowerApi refused;
+            refused.failActivateAt = 1;
+            const auto unapplied = pcie::apply(refused, 2, true);
+            check(unapplied.ok && !unapplied.reactivated && unapplied.reactivationError == ERROR_ACCESS_DENIED &&
+                refused.ac == 2 && refused.dc == 2, "Separate retained index and activation error receipts");
+            check(pcie::apply(refused, 2, true).reactivated && refused.writes == 2 && refused.activations == 2,
+                "Explicit retry reapplies without duplicating writes");
+            bool expired = false;
+            FakePowerApi stale;
+            try { pcie::apply(stale, 2, false, [] { return false; }); }
+            catch (const std::runtime_error&) { expired = true; }
+            check(expired && stale.reads == 0 && stale.writes == 0 && stale.activations == 0,
+                "Expired startup request is denied before touching the plan");
+            cases.push_back("PCIe ASPM: missing plan and expired scope are read/write bounded; failed activation is separately retryable");
+            FakePowerApi partialRevoked;
+            expired = false;
+            try { pcie::apply(partialRevoked, 2, true, [&] { return partialRevoked.writes == 0; }); }
+            catch (const std::runtime_error&) { expired = true; }
+            check(expired && partialRevoked.writes == 1 && partialRevoked.ac == 2 && partialRevoked.dc == 0 &&
+                partialRevoked.queries == 0 && partialRevoked.activations == 0,
+                "Revocation after PCIe AC commit suppresses DC, reactivation and rollback");
+            cases.push_back("PCIe ASPM: revocation after AC commit cannot write DC, reactivate or roll back");
+            pcie::WindowsPowerApi system;
+            const auto pcieLive = read(system, {}, 2);
+            std::cout << "PCIe read-only: known=" << pcieLive.known << " AC=" << pcieLive.ac << " DC=" << pcieLive.dc << " code=" << pcieLive.error << '\n';
         }
         // The only live-system action in this selftest is reading the fixed plan.
         // There are deliberately no calls to WindowsPowerApi::write or any scheme activation.

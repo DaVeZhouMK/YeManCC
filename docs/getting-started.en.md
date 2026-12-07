@@ -22,7 +22,7 @@ C:\SOFT\YeMan\
 
 The complete package includes the custom game library under `YeManCC/CustomSteamLibrary`. Use the runtime ZIP for installation; source archives are for development and review.
 
-The updater validates the package manifest and preserves user data. Back up configuration before upgrading. The package manifest and release notes define the components required by each version.
+The updater validates the package manifest and preserves user data. For a manual upgrade, close YMCC and extract the new package over the existing installation without deleting it first. The main configuration, including the four startup modes, is stored in `PowerControl/yeman-settings.json`. Its backup, `PowerControl/yeman-settings.json.bak`, is in the same installation folder. Deleting the folder removes both files. If you need to clear the folder, back up your user data outside it first. The package manifest and release notes define the components required by each version.
 
 ## Build from source
 

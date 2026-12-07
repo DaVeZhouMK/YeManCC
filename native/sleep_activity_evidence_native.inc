@@ -44,7 +44,7 @@ static void sgSleepActivityRecord(const char* boundary,const char* source,ULONGL
         {"sampling","existing-UI-power-events-only;no-polling-or-wake-timer"},
         {"eventDeliveryAgeMs",eventTime&&s.fileTime>=eventTime?json((s.fileTime-eventTime)/10000):json(nullptr)},
         {"observationMayIncludeResumeWork",true},{"unbiasedTimeIsS0SleepWitness",false},
-        {"eventTimeAssociation","507-window checkpoints use latest callback high-water; not exact window-message identity"},
+        {"eventTimeAssociation","507-window checkpoints use the original time carried by that message"},
         {"physicalPowerAssessment","UNKNOWN"},{"powerActionAuthorized",false},
         {"detailLogsRequired",false},{"mandatoryEvidence",true}};
     sgRecordFact("sleep-activity-evidence",detail);
@@ -127,11 +127,19 @@ static void sgSleepActivityOnFact(const char* event,const json& details) {
     }
     if(std::strcmp(event,"s0-intent-ignored")==0){g_sleepActivityPendingIntent=0;return;}
     if(std::strcmp(event,"s0-wake-message")==0) {
-        if(details.value("acceptedUserWake",false)) {
-            g_sleepActivityPendingIntent=0;
-            const auto wake=g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire);
-            if(g_sleepActivityWindow.active()&&wake>=g_sleepActivityWindow.intent)sgSleepActivityEnd("power-button-wake",wake,1);
-        } else sgSleepActivityObserve("kernel-power-507-window-message",details.value("latestKernel507FileTime100ns",0ULL),details.value("reason",-1));
+        if(!details.value("userWakeCandidate",false)) {
+            const auto eventTime=details.value("eventFileTime100ns",0ULL);
+            if(eventTime&&eventTime<=sgNowFileTime())
+                sgSleepActivityObserve("kernel-power-507-window-message",eventTime,details.value("reason",-1));
+        }
+        return;
+    }
+    if(std::strcmp(event,"s0-user-wake-accepted")==0) {
+        const auto wake=details.value("eventFileTime100ns",0ULL);
+        if(!wake||details.value("generation",0ULL)!=currentPowerGeneration())return;
+        if(wake>=g_sleepActivityPendingIntent)g_sleepActivityPendingIntent=0;
+        if(g_sleepActivityWindow.active()&&wake>=g_sleepActivityWindow.intent)
+            sgSleepActivityEnd("power-button-wake",wake,1);
         return;
     }
     if(std::strcmp(event,"s4-wake-message")==0){sgSleepActivityEnd("kernel-s4-wake",0,-1);return;}

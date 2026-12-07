@@ -80,9 +80,13 @@ function Get-TrainerCustomLibraryIdentity([string]$ExecutablePath,[string]$Root)
     if(-not $name.Trim() -or $name -match '\.(exe|dll|bat|cmd)$'){return $null}
     return @{appId=$appId;name=$name;sourcePath=$planPath;executablePath=$ExecutablePath}
 }
-function Get-TrainerAppIdAliases([string]$AppId,[string]$Name,[string]$DatabasePath) {
+function Get-TrainerAppIdAliases([string]$AppId,[string]$Name,[string]$DatabasePath,[ref]$CatalogMatch) {
     $rows=@(Get-GcmCatalogRows $DatabasePath 'translations.json')
+    Select-TrainerAppIdAliases $AppId $Name $rows $CatalogMatch
+}
+function Select-TrainerAppIdAliases([string]$AppId,[string]$Name,[object[]]$Rows,[ref]$CatalogMatch) {
     $matched=@($rows|Where-Object{[string](Get-TrainerProperty $_ 'steam_id' '') -eq $AppId})
+    if($null -ne $CatalogMatch){$CatalogMatch.Value=$matched.Count -gt 0}
     $names=@($matched|ForEach-Object{Get-TrainerNameKey ([string](Get-TrainerProperty $_ 'en_US' ''))}|Select-Object -Unique)
     if($names.Count -gt 1){
         # A verified manifest/library title may select an exact variant of this same ID.

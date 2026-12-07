@@ -2,6 +2,17 @@
 
 // Shared Windows evidence owner. These observations never admit power actions.
 static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
+static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG origin,ULONGLONG classifiedAt) noexcept {
+    return g_sgKernelCycles.unclassifiedExitSupersedes(origin,classifiedAt);
+}
+// Also used by consumers that recover a lost window post from the original
+// entry timestamp. Never infer admission from a subsequent display/507 hint.
+[[maybe_unused]] static bool sgKernelControlSuspendEntryCurrent(ULONGLONG generation,ULONGLONG originalAt) noexcept {
+    return g_sgKernelCycles.controlSuspendEntryCurrent(generation,originalAt);
+}
+[[maybe_unused]] static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
+    return g_sgKernelCycles.latestControlSuspendEntryAt();
+}
 static std::atomic<ULONGLONG> g_sgKernelSystemWake{0};
 static ymcc::sleeppower::KernelCycleIdentity sgKernelEntryIdentity(const std::string& xml) noexcept {
     try {
@@ -59,7 +70,11 @@ static DWORD sgVisitOriginalKernelCycle(Current current,Visit visit) {
         query=EvtQuery(nullptr,L"System",L"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=506 or EventID=507 or EventID=107)]]",
                        EvtQueryChannelPath|EvtQueryReverseDirection);
         if(!query)return GetLastError();
-        if(!EvtNext(query,kernelCycleReadLimit,events,0,0,&count)){error=GetLastError();close();return error;}
+        if(!EvtNext(query,kernelCycleReadLimit,events,0,0,&count)){
+            error=GetLastError();
+            if(error==ERROR_NO_MORE_ITEMS&&!count)error=ERROR_SUCCESS;
+            else{close();return error;}
+        }
         if(count>kernelCycleReadLimit){close();return ERROR_INVALID_DATA;}
         std::vector<wchar_t> buffer(32768,L'\0');
         for(DWORD index=0;index<count;++index){
@@ -95,12 +110,14 @@ static SgOriginalKernelWakeReadback sgReadOriginalKernelWake(ULONGLONG entry,ULO
     KernelWakeReadback evidence(entry,boundary);
     out.error=sgVisitOriginalKernelCycle(current,[&](std::string& xml,ULONGLONG at,int id,int reason){
         KernelWakeRecord event{at,id,reason};
+        if(id==506&&at==entry)event.identity=sgKernelEntryIdentity(xml);
         if(id==107)event.target=target(xml,"TargetState");
         if(id==507&&at>entry&&at>boundary&&reason>=0&&reason!=20){
             const auto residency=ymcc::sleep_residency::makeEvidence(xml);
             // Unknown accounting cannot promote an ordinary exit recovered
             // from history. The explicit manual reason is independently valid.
             event.completed=reason==1||ymcc::sleep_residency::sessionInProgressOnExit(residency)==false;
+            if(event.completed)event.identity=sgKernelExitIdentity(residency);
             if(event.completed&&(reason==7||reason==8)){
                 const auto exit=sgKernelSleepExit(residency,at,0,reason);
                 event.completed=completedKernelCycle({entry},exit,SG_S0_ENTRY_FAILURE_WINDOW_MS);
@@ -125,16 +142,28 @@ static SgOriginalKernelCycleReadback sgReadOriginalKernelCycle(const ymcc::sleep
     const auto current=[&]{return !g_exitRequested.load(std::memory_order_acquire)&&
         powerObservationCurrent(&readSharedSystemPower,power);};
     ReverseKernelCycle evidence;
+    KernelCycleSample latestEntry;
+    ULONGLONG latestSystemWake=0;
     out.error=sgVisitOriginalKernelCycle(current,[&](const std::string& xml,ULONGLONG at,int id,int reason){
-        if(id==107){out.fact.result=KernelCycleResult::SystemWake;return false;}
+        if(id==107){
+            latestSystemWake=(std::max)(latestSystemWake,at);
+            return true;
+        }
         if(id==507){
             auto exit=sgKernelSleepExit(ymcc::sleep_residency::makeEvidence(xml),at,power.generation,reason);
             evidence.exit(exit.sessionUs ? exit : KernelCycleSample{at,power.generation,reason});
             return true;
         }
-        // A newer entry, even if not eligible, ends this read's cycle.
-        out.fact=evidence.original({at,power.generation,reason},observed,closed,SG_S0_ENTRY_FAILURE_WINDOW_MS);
-        return false;
+        // Record order need not match event time. A newer or tied non-button
+        // entry must not let an older button entry authorize the timeout.
+        if(at>latestEntry.at||(at==latestEntry.at&&reason!=1))
+            latestEntry={at,power.generation,reason};
+        return true;
     });
+    if(!out.error){
+        out.fact=evidence.original(latestEntry,observed,closed,SG_S0_ENTRY_FAILURE_WINDOW_MS);
+        if(out.fact.entry&&latestSystemWake>=out.fact.entry)
+            out.fact.result=KernelCycleResult::SystemWake;
+    }
     return out;
 }

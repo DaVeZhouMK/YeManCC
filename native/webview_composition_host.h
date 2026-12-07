@@ -161,11 +161,14 @@ public:
     bool active()const noexcept{return composition_!=nullptr;}
     HRESULT error()const noexcept{return lastError_;}
     const char* failureStage()const noexcept{return failureStage_;}
-    HRESULT prepare(HWND window,ICoreWebView2Environment* environment) {
+    HRESULT prepare(HWND window,ICoreWebView2Environment* environment,ICoreWebView2Environment3* knownEnvironment=nullptr) {
         reset();if(!window||!environment)return lastError_=E_INVALIDARG;
         window_=window;failureStage_="window-creation-style";
         HRESULT hr=(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP)?S_OK:E_INVALIDARG;
-        if(SUCCEEDED(hr)){failureStage_="environment-query";hr=environment->QueryInterface(IID_PPV_ARGS(&environment_));}
+        if(SUCCEEDED(hr)){
+            if(knownEnvironment)environment_=knownEnvironment;
+            else{failureStage_="environment-query";hr=environment->QueryInterface(IID_PPV_ARGS(&environment_));}
+        }
         if(SUCCEEDED(hr)){failureStage_="composition-device";hr=DCompositionCreateDevice(nullptr,IID_PPV_ARGS(&device_));}
         if(SUCCEEDED(hr)){failureStage_="composition-target";hr=device_->CreateTargetForHwnd(window,TRUE,&target_);}
         if(SUCCEEDED(hr)){failureStage_="composition-visual";hr=device_->CreateVisual(&visual_);}
@@ -173,12 +176,15 @@ public:
         if(SUCCEEDED(hr)){failureStage_="composition-commit";hr=device_->Commit();}
         if(FAILED(hr))reset();else failureStage_="prepared";return lastError_=hr;
     }
-    HRESULT attach(HWND window,ICoreWebView2Environment* environment,ICoreWebView2CompositionController* composition) {
+    HRESULT attach(HWND window,ICoreWebView2Environment* environment,ICoreWebView2CompositionController* composition,
+        ICoreWebView2Controller* knownController=nullptr) {
         if(!window||!environment||!composition)return lastError_=E_INVALIDARG;
         HRESULT hr=S_OK;
         if(window_!=window||!visual_||!target_||!device_)hr=prepare(window,environment);
         if(SUCCEEDED(hr)){
-            composition_=composition;failureStage_="controller-query";hr=composition->QueryInterface(IID_PPV_ARGS(&controller_));
+            composition_=composition;
+            if(knownController)controller_=knownController;
+            else{failureStage_="controller-query";hr=composition->QueryInterface(IID_PPV_ARGS(&controller_));}
         }
         if(SUCCEEDED(hr)){failureStage_="webview-visual-root";hr=composition_->put_RootVisualTarget(visual_.Get());}
         if(SUCCEEDED(hr)){failureStage_="composition-commit";hr=device_->Commit();}

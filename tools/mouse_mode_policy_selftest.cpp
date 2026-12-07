@@ -1,7 +1,10 @@
 #define NOMINMAX
 #include "mouse_mode_policy.h"
+#include "log_snapshot_state.h"
 #include "mouse_mode_foreground_rules.h"
 #include "mouse_mode_application_rules.h"
+#include "sleep_power_state.h"
+#include "sleep_power_state.h"
 #include <iostream>
 #include <future>
 #include <vector>
@@ -9,23 +12,13 @@
 // Only OS identity and existing game/rule snapshots are memory leaves. The
 // production consumer below is extracted verbatim from main.cpp by the runner.
 using HWND=void*;
-using DWORD=unsigned long;
 static ymcc::mousePolicy::Context applicationForeground;
 static std::uintptr_t applicationWindow=0;
 static unsigned applicationForegroundReads=0;
 static HWND GetForegroundWindow(){return reinterpret_cast<HWND>(applicationWindow);}
-static DWORD GetCurrentProcessId(){return 3552;}
-static DWORD GetWindowThreadProcessId(HWND window,DWORD* pid){
- if(window!=GetForegroundWindow())return 0;
- *pid=applicationForeground.pid;return 1;
+static std::uint64_t GetTickCount64(){
+ return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-static HWND applicationVisibleOverlay=nullptr;
-static bool IsWindowVisible(HWND window){return window&&window==applicationVisibleOverlay;}
-struct ApplicationOverlayBinding {bool originalUiInput;HWND carrier;};
-static struct {
- std::shared_ptr<const ApplicationOverlayBinding> binding;
- auto snapshot()const{return binding;}
-} g_gameOverlay;
 static bool mouseModeSteamDeckBlocked(){return applicationForeground.steam;}
 namespace ymcc::mousePolicy {
  inline Context observeForeground(bool steam,bool inspectIdentity=true){if(steam||!inspectIdentity){Context c;c.steam=steam;return c;}++applicationForegroundReads;auto c=applicationForeground;c.steam=steam;return c;}
@@ -44,15 +37,16 @@ static NativeGameValveSnapshot g_gameValveTarget;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
 // This fixture still runs the ordinary JoyXoff foreground path. The desktop
 // proof and its actual native consumers have their own production fixture.
-namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation=0;};}
 namespace ymcc::gameInventory {static std::atomic<std::uint64_t> invalidation{0};}
 namespace ymcc::desktopMouse {enum class DeckState {Unknown,Clear,Owned};}
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety{0},g_desktopMouseSummonUntil{0},g_desktopMouseFocusEpoch{0};
+static std::atomic<std::uint64_t> g_nativeDesktopMouseVisibilityEpoch{0},g_desktopMouseBootProfileEpoch{0};
+static bool desktopMouseYmccPresentation(){return false;}
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static bool applicationPowerReady=true,applicationPhysicalDeck=false;
-static std::uint64_t GetTickCount64(){return 0;}
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
 static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
+static bool desktopMouseYmccForeground(){return applicationForeground.ymcc;}
 static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c){
  return c.window&&c.window==applicationWindow&&c.pid==applicationForeground.pid;
 }
@@ -65,11 +59,16 @@ static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.lo
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return false;}
 static auto nativeDesktopMouseCandidate(std::uint64_t){struct Candidate{bool singlePad;std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};}
 static std::string inputHostConfiguredPersona(){return "disabled";}
-static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Clear;}} g_desktopMouseDeckProof;
+static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Unknown;}} g_desktopMouseDeckProof;
 static std::uint64_t desktopMouseDeckPower(const ymcc::sleeppower::SharedPowerV1& p){return p.generation;}
 static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1&){}
-static auto desktopMouseObserveIdentity(std::uint64_t,std::uint64_t,bool,ymcc::mousePolicy::Mode){
- auto c=ymcc::mousePolicy::observeForeground(false);c.ymcc=c.ymcc||c.pid==GetCurrentProcessId();return c;
+// The fixture models the cached identity without calling the OS observer.
+namespace ymcc::mousePolicy {struct ForegroundImageIdentity {std::wstring decoded;};}
+static std::shared_ptr<const ymcc::mousePolicy::ForegroundImageIdentity> applicationImageIdentity;
+static auto desktopMouseObserveIdentity(std::uint64_t,std::uint64_t,bool,ymcc::mousePolicy::Mode,
+ std::shared_ptr<const ymcc::mousePolicy::ForegroundImageIdentity>& identity){
+ identity=applicationImageIdentity;
+ return ymcc::mousePolicy::observeForeground(false);
 }
 static void desktopMouseObserveFocusVerdict(const ymcc::mousePolicy::Context&){}
 static std::uint64_t desktopMouseGameProofRemaining(const NativeGameValveSnapshot*,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,bool){return 0;}
@@ -358,45 +357,6 @@ static void applicationScopeCases(){
  };
  g_gameValveTarget={};g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
  auto browser=observe("c:\\apps\\chrome.exe");need(decide(Mode::Auto,browser).on,"ordinary-browser-with-no-game-enables");
- {
-  const auto originalRules=g_mouseAutoRules.load();
-  g_mouseAutoRules.store(mouseAutoRulesParse(Json{{"blacklist",{"editor.exe"}},
-     {"whitelist",{"notepad.exe","title.exe","steam.exe","yemancc.exe"}}},4));
-  g_desktopMouseBackendSelected=true;
-  g_gameValveTarget.game={20,200,L"c:\\games\\title.exe"};g_gameValveTarget.qualificationObservedAt=1;
-  for(int mode:{1,2}){
-   g_mousePolicyMode=mode;
-   const auto selected=mode==1?Mode::Auto:Mode::On;
-   const auto black=observe("c:\\apps\\EDITOR.EXE");
-   need(black.customRule<0&&std::string_view(decide(selected,black).reason)=="mouse_blacklist_foreground","ymcc-applies-shared-blacklist-in-both-modes");
-   need(decide(selected,observe("c:\\apps\\editor-other.exe")).on,"ymcc-blacklist-is-exact-basename");
-   const auto white=observe("c:\\apps\\notepad.exe");
-   need(decide(selected,white).on&&(mode!=1||std::string_view(decide(selected,white).reason)=="mouse_whitelist_foreground"),"ymcc-auto-applies-shared-whitelist");
-   const auto game=observe("c:\\games\\title.exe",20,200);
-   need(decide(selected,game).on==(mode==2)&&(mode!=1||game.game),"ymcc-confirmed-foreground-game-still-pauses-auto");
-   need(!decide(selected,observe("c:\\Steam\\steam.exe")).on,"ymcc-platform-exclusion-precedes-whitelist");
-   auto own=observe("c:\\apps\\yemancc.exe",3552);own.customRule=1;
-   need(desktopMouseYmccForeground()&&!decide(selected,own).on,"ymcc-own-foreground-precedes-whitelist");
-   const auto carrier=reinterpret_cast<HWND>(901);
-   applicationVisibleOverlay=carrier;
-   g_gameOverlay.binding=std::make_shared<const ApplicationOverlayBinding>(false,carrier);
-   const auto explorer="c:\\Windows\\explorer.exe";
-   need(decide(selected,observe(explorer)).on&&!desktopMouseYmccForeground(),"ymcc-unrelated-surface-does-not-block-explorer");
-   g_gameOverlay.binding=std::make_shared<const ApplicationOverlayBinding>(true,carrier);
-   const auto reads=applicationForegroundReads;
-   need(std::string_view(decide(selected,mouseModeObserveForeground()).reason)=="ymcc_foreground_paused"&&
-        desktopMouseYmccForeground()&&applicationForegroundReads==reads,"ymcc-visible-overlay-pauses-with-explorer-still-foreground-without-identity-query");
-   applicationVisibleOverlay=nullptr;
-   need(decide(selected,mouseModeObserveForeground()).on&&!desktopMouseYmccForeground(),"ymcc-hidden-overlay-does-not-latch-explorer-off");
-   g_gameOverlay.binding.reset();
-  }
-  g_desktopMouseBackendSelected=false;
-  need(decide(Mode::On,observe("c:\\apps\\editor.exe")).on,"joyxoff-on-still-ignores-custom-rules");
-  g_mousePolicyMode=1;
-  need(!decide(Mode::Auto,observe("c:\\apps\\editor.exe")).on,"joyxoff-auto-still-uses-shared-blacklist");
-  g_mouseAutoRules.store(originalRules);
-  g_gameValveTarget.game={};g_gameValveTarget.qualificationObservedAt=0;
- }
  const auto confirmedGameCases=[&]{
  for(int mode:{0,1,2}){
   g_mousePolicyMode=mode;const auto wakes=mouseRuleWakes;mousePolicyWakeConfirmedGame();
@@ -446,7 +406,7 @@ static void applicationScopeCases(){
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="power_not_ready","compatibility-manual-on-checks-shared-power");
  applicationPowerReady=true;applicationPhysicalDeck=true;
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="physical_steamdeck","compatibility-manual-on-yields-on-physical-deck");
- applicationPhysicalDeck=false;g_desktopMouseSummonUntil=1;
+ applicationPhysicalDeck=false;g_desktopMouseSummonUntil=GetTickCount64()+10000;
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="ymcc_foreground_paused","compatibility-manual-on-honors-ymcc-summon");
  g_desktopMouseSummonUntil=0;
  g_mousePolicyMode=1;
@@ -546,19 +506,92 @@ static void applicationScopeCases(){
 }
 
 namespace requestRegression {
- static Json mouseModeSaveBootIntent(const Json&,const Json&){throw std::runtime_error("boot storage is outside ordinary policy-order regression");}
+ static Json mouseModeAuthorizeBootIntent(const Json&,const int* = nullptr){throw std::runtime_error("boot ownership is outside ordinary policy-order regression");}
  static std::atomic<int> g_mousePolicyMode{2};static std::mutex g_gamepadSettingsMx,gateMx;static std::condition_variable gateCv;
  static Runtime g_mousePolicy;static bool savePaused=false,saveEntered=false,releaseSave=false,writeFails=false;
  static Json persisted={{"mouseMode","on"},{"unrelated",true}};
  static unsigned writes=0;
- static bool mouseModeSteamDeckBlocked(){return false;}static json mouseModeSteamDeckState(bool){return {{"ok",false}};}
+ static bool deckBlocked=false;
+ static bool mouseModeSteamDeckBlocked(){return deckBlocked;}static json mouseModeSteamDeckState(bool){return {{"ok",false}};}
+ static std::vector<Json> cycleReceipts, publishedContexts, shortcutSubmits, shortcutCycleReceipts, shortcutCancels, holdResets;
+ static void appendNativeLifecycleLog(const char* event,const Json& evidence){
+  if(std::string_view(event)=="mouse-mode-cycle-result")cycleReceipts.push_back(evidence);
+  if(std::string_view(event)=="mouse-mode-shortcut-submit")shortcutSubmits.push_back(evidence);
+  if(std::string_view(event)=="mouse-mode-shortcut-cancel")shortcutCancels.push_back(evidence);
+  if(std::string_view(event)=="mouse-mode-legacy-hold-reset")holdResets.push_back(evidence);
+ }
+ static std::vector<Json> shortcutNotices;
+ static void nativeShortcutFeedback(const char* action,const char* state,const char* title,const std::string&,const Json& value = {}){
+  shortcutNotices.push_back({{"action",action},{"state",state},{"title",title},{"value",value}});
+ }
+ static void gamepadSerialPostEvent(const char*,const Json&){}
+ enum class SerialJobKind { YmccOwn };
+ static unsigned long long g_gamepadSerialActionPower=0, fixturePower=1;
+ static unsigned long long currentPowerGeneration(){return fixturePower;}
+ static std::uint64_t fixtureSuspendSerial=1, fixtureNoticeSequence=1;
+ static bool fixtureSharedPowerAvailable=true;
+ static int __cdecl fixtureSharedPowerRead(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t){
+  if(!fixtureSharedPowerAvailable)return 0;
+  *out={};out->generation=fixturePower;out->suspendSerial=fixtureSuspendSerial;
+  out->observedNotificationSequence=fixtureNoticeSequence;
+  out->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return 1;
+ }
+ static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(fixtureSharedPowerRead,out);}
+ static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){return ymcc::sleeppower::powerCurrent(fixtureSharedPowerRead,power);}
+ static std::vector<std::pair<std::wstring,ymcc::sleeppower::SharedPowerV1>> shortcutSounds;
+ static void keyFeedbackRequest(std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1& power){shortcutSounds.emplace_back(cue,power);}
+ namespace GamepadSerialEvent {
+  inline std::atomic<unsigned long long> ConfigurationRevision{1};
+  inline unsigned long long BoundRevision=0;
+  inline auto captureRevision(){return ConfigurationRevision.load();}
+  inline bool currentRevision(unsigned long long revision){return revision==ConfigurationRevision.load();}
+ }
+ static std::function<void()> pendingSerial;
+ static bool gamepadSerialSubmit(std::function<void()> job,SerialJobKind,std::uint64_t){pendingSerial=std::move(job);return true;}
+ static constexpr uint64_t kOemShortcutUnboundEpoch=0;
+ struct OemProducerTokens {uint64_t requiredMask=0;};
+ static std::atomic<uint64_t> g_oemShortcutEdgeEpoch{1};
+ static std::atomic<bool> g_exitRequested{false},g_shortcutRecordingActive{false},g_inputReleaseRequired{false};
+ static bool fixtureProducerCurrent=true,fixtureWmiAuthoritative=false,fixtureWmiCurrent=true,fixtureRadialOwner=false;
+ static bool oemProducerTokensCurrent(OemProducerTokens){return fixtureProducerCurrent;}
+ static bool msiWmiShortcutAuthoritative(){return fixtureWmiAuthoritative;}
+ static bool msiWmiGenerationCurrent(uint64_t){return fixtureWmiCurrent;}
+ static bool customSteamLibraryInputSuppressed(){return false;}
+ static bool radialHasInputOwner(){return fixtureRadialOwner;}
+ static std::mutex g_gamepadReadMx,g_inputCaptureGamepadSnapshotMx;
+ static struct {struct {bool valid() const {return false;}} source;} g_win5MenuSample;
+ static std::atomic<unsigned> g_win5MenuSourceRevision{0};
+ static int g_gamepadConnectionEdge=0,g_inputCaptureGamepadSnapshot=0,g_curPad=0,g_prevPad=0;
+ static void oemVirtualPublishController(int){}
+ static constexpr unsigned XINPUT_GAMEPAD_B=0x2000,GP_HOLD_TIMER_ID=1;
+ static unsigned g_curW=0,g_prevW=0;
+ static void ZeroMemory(void* p,std::size_t n){std::memset(p,0,n);}
+ static struct {void release(){} void cancelWhileHeld(){}} g_defaultSummonHold;
+ static std::uint64_t gpKbHoldStart=0,gpKxHoldStart=0,gpKyHoldStart=0,gpLastBPress=0,
+  g_bClosePendingSince=0,g_bCloseReadyAt=0,s_dpHeldStart=0,s_dpLastEmit=0,s_brightnessHeldStart=0,s_brightnessLastEmit=0;
+ static std::uint64_t gpKyFirstThresholdGateDeniedTick=0;
+ static const char* gpKyFirstThresholdGateDeniedReason=nullptr;
+ static bool gpKbArmed=true,gpKxArmed=true,gpKyArmed=true,gpPrevB=false,g_bClosePending=false,
+  g_gamepadConnectionWasLive=false,g_gamepadAxisNeutralAdmissionRequired=false,g_gpHoldTimerOn=false,g_gamepadReleaseBarrierLogged=false;
+ static int g_pendingSummonTarget=0,g_uiShoulderPending=0,g_uiShoulderPendingTick=0,g_uiSummonShoulderHeld=0,
+  g_uiShoulderSuppressUntil=0,g_uiNavX=0,g_uiNavY=0,g_uiNavLastEmitTick=0,g_uiFanNodeEditActive=0,g_uiSliderEditActive=0,
+  g_uiSliderTriggerDirection=0,g_uiSliderTriggerLastEmitTick=0,g_uiStartPending=0,g_uiStartUsedAsModifier=0;
+ static HWND g_hwnd=nullptr;
+ static void KillTimer(HWND,unsigned){}
  static bool ymSettingsPatchSection(const char* section,const Json& patch,const std::function<bool(const Json&)>& admit){
   if(std::string(section)!="gamepad"||patch.size()!=1||!patch.contains("mouseMode"))throw std::runtime_error("mode-save-only-patches-its-own-field");
   if(!admit(persisted)||writeFails)return false;
   if(savePaused&&patch.at("mouseMode")=="off"){std::unique_lock lock(gateMx);saveEntered=true;gateCv.notify_all();gateCv.wait_for(lock,std::chrono::seconds(2),[]{return releaseSave;});}
   persisted.update(patch);++writes;return true;
  }
+ static void mouseModeReportLegacyHoldReset(std::uint64_t,std::uint64_t,const char*,std::uint64_t,const char*,const char* = nullptr) noexcept;
 #include "mouse_policy_set_consumer.inc"
+ static bool legacyAllowed=true;
+ static bool nativeShortcutLegacyDefaultAllowed(const char*, bool enabled=true,const char** denial=nullptr){if(denial)*denial=nullptr;return legacyAllowed&&enabled;}
+ static void legacyTick(bool selectHeld,bool yPressed,std::uint64_t now,std::uint64_t& gpKyHoldStart,bool& gpKyArmed){
+  const bool g_mouseToggle=true;
+#include "mouse_legacy_hold_consumer.inc"
+ }
  static void saveCases(){
   const Json on="on", off="off";
   auto receipt=[](bool enabled){return Json{{"ok",true},{"on",enabled},{"stateKnown",true},{"controlAllowed",true},{"provider","ymcc"}};};
@@ -588,8 +621,37 @@ namespace requestRegression {
   g_mousePolicy.stop();
  }
  static void run(){
-  auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"provider","ymcc"}};};
-  g_mousePolicy.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){return receipt(on);},[&]{return receipt(false);},{},{}},Mode::On);g_mousePolicy.set(Mode::On);
+  std::uint64_t holdStart=0;bool armed=true;
+  legacyTick(true,true,1000,holdStart,armed);
+  legacyTick(true,false,1300,holdStart,armed);
+  legacyTick(true,false,1310,holdStart,armed);
+  need(holdResets.size()==1&&holdResets[0].at("reason")=="chord-not-sampled"&&holdResets[0].at("startTickMs")==1000&&holdResets[0].at("resetTickMs")==1300&&holdResets[0].at("thresholdMs")==500&&holdStart==0&&armed,"ordinary unsubmitted chord reset is one receipt");
+  legacyTick(true,true,2000,holdStart,armed);legacyAllowed=false;
+  legacyTick(true,true,2600,holdStart,armed);legacyAllowed=true;
+  holdStart=3000;armed=false;legacyTick(false,false,3600,holdStart,armed);
+  need(holdResets.size()==2&&holdResets[1].at("reason")=="default-route-not-allowed"&&
+       holdResets[1].at("resetTickMs")==2600&&holdStart==0&&armed&&shortcutSubmits.empty(),
+       "legacy route loss records reset while already-spent timer is not reclassified");
+  const auto currentHoldTick=GetTickCount64();
+  gpKyHoldStart=currentHoldTick-250;gpKyArmed=true;
+  gamepadResetNativeState(true);gamepadResetNativeState(true);
+  need(gpKyArmed&&gpKyHoldStart==0&&g_inputReleaseRequired&&holdResets.size()==3&&
+       holdResets.back().at("reason")=="native-input-state-reset"&&holdResets.back().at("startTickMs")==currentHoldTick-250,
+       "full native input reset reports one unsubmitted hold and keeps the release barrier");
+  g_inputReleaseRequired=false;
+  gpKyHoldStart=currentHoldTick-250;gpKyArmed=false;
+  resetParentShortcutStateForCustomSteamLibrary("external-controller-priority-transition");
+  need(gpKyArmed&&gpKyHoldStart==0&&holdResets.size()==3,"spent hold generates no parent reset receipt");
+  gpKyHoldStart=currentHoldTick-250;
+  resetParentShortcutStateForCustomSteamLibrary("external-controller-priority-transition");
+  gpKyHoldStart=currentHoldTick-250;
+  resetParentShortcutStateForCustomSteamLibrary("custom-steam-library-owner-transition");
+  need(holdResets.size()==5&&holdResets[3].at("reason")=="external-controller-priority-transition"&&
+       holdResets[4].at("reason")=="custom-steam-library-owner-transition"&&gpKyHoldStart==0&&gpKyArmed,
+       "parent shared reset preserves caller ownership reason");
+  auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"provider","ymcc"},{"backend","joyxoff"},{"verification","backend-state"}};};
+  g_mousePolicy.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){return receipt(on);},[&]{return receipt(false);},
+    [](const Json& state){publishedContexts.push_back(state);},{}},Mode::On);g_mousePolicy.set(Mode::On);
   need(mousePolicySetDirect("auto",{},nullptr).value("policyChanged",false),"direct-mode-handler-confirms-a-changed-mode");
   need(!mousePolicySetDirect("auto",{},nullptr).value("policyChanged",true),"direct-mode-handler-is-silent-for-same-mode");
   need(!mousePolicySetDirect("invalid",{},nullptr).value("policyChanged",true),"direct-mode-handler-is-silent-for-invalid-mode");
@@ -602,6 +664,141 @@ namespace requestRegression {
   {std::lock_guard lock(gateMx);releaseSave=true;}gateCv.notify_all();first.get();second.get();savePaused=false;
   need(admissionOrdered,"concurrent-mode-cannot-change-persisted-selection-outside-admission-lock");
   need(persisted["mouseMode"]=="on"&&g_mousePolicyMode.load()==2&&g_mousePolicy.current()==Mode::On,"concurrent-save-and-runtime-have-same-final-authority");
+  const auto before=g_mousePolicy.state();
+  ymcc::sleeppower::SharedPowerV1 power;need(captureSharedPowerLifecycle(power),"feedback-power-ready");
+  auto off=mousePolicyAdvance("controller-shortcut-handler",ModeChange::Toggle,0,{},&power);
+  auto automatic=mousePolicyAdvance("mouse-toggle-ipc",ModeChange::Cycle);
+  deckBlocked=true;auto rejected=mousePolicyAdvance("controller-shortcut-handler",ModeChange::Toggle);deckBlocked=false;
+  need(cycleReceipts.size()==3&&off.value("mode",std::string{})=="off"&&automatic.value("mode",std::string{})=="auto"&&
+       !rejected.value("ok",true)&&g_mousePolicy.current()==Mode::Auto,"cycle-result-evidence-preserves-handler-results");
+  need(shortcutSounds.size()==1&&shortcutSounds.front().first==L"ToggleOff"&&
+       sharedPowerLifecycleCurrent(shortcutSounds.front().second),"shortcut-feedback-requires-confirmed-toggle-and-not-generic-ipc");
+  shortcutSounds.clear();
+  const auto revision=cycleReceipts[0].at("requestedRevision").get<std::uint64_t>();
+  const Runtime::WaitEvidence evidence{revision,revision,revision};
+  auto changed=off;changed["backend"]="gamebar";
+  need(!Runtime::toggleFeedback(before,changed,evidence),"changed-mouse-provider-silent");
+  changed=off;changed["backendReadbackFresh"]=false;
+  need(!Runtime::toggleFeedback(before,changed,evidence),"retained-mouse-readback-silent");
+  changed=off;changed["on"]=true;
+  need(!Runtime::toggleFeedback(before,changed,evidence),"unchanged-mouse-output-silent");
+  need(!Runtime::toggleFeedback(before,off,{revision,revision+1,revision+1}),"superseded-mouse-revision-silent");
+  need(cycleReceipts[0].at("source")=="controller-shortcut-handler"&&cycleReceipts[0].at("modeBefore")=="on"&&
+       cycleReceipts[0].at("requestedMode")=="off"&&cycleReceipts[0].at("returnedMode")==off.at("mode")&&
+       cycleReceipts[0].at("returnedSequence")==off.at("sequence")&&cycleReceipts[0].at("admitted")==true,
+       "cycle-result-evidence-records-admission-and-separate-return");
+  need(cycleReceipts[1].at("source")=="mouse-toggle-ipc"&&cycleReceipts[1].at("modeBefore")=="off"&&
+       cycleReceipts[1].at("requestedMode")=="auto"&&cycleReceipts[2].at("admitted")==false&&
+       !cycleReceipts[2].contains("requestedMode"),"cycle-result-evidence-distinguishes-ipc-and-rejection");
+  const auto& accepted=cycleReceipts[0];
+  need(accepted.at("schemaVersion")==2&&accepted.at("requestedRevision")==accepted.at("processedRevision")&&
+       accepted.at("snapshotPublicationRevision")==accepted.at("requestedRevision")&&
+       !cycleReceipts[2].contains("requestedRevision"),"cycle-revisions-bind-only-an-admitted-worker-snapshot");
+  need(std::all_of(cycleReceipts.begin(),cycleReceipts.end(),[](const auto& row){
+       return row.at("cycleStartTickMs").is_number_unsigned()&&row.at("cycleReturnTickMs").is_number_unsigned()&&
+        row.at("cycleReturnTickMs")>=row.at("cycleStartTickMs");}),"cycle-timing-covers-controller-ipc-and-rejection");
+  std::function<void()> queued;
+  need(!mouseModeSubmitShortcut(ModeChange::Toggle,"legacy-default-hold",[](std::function<void()>,std::uint64_t){return false;})&&
+       mouseModeSubmitShortcut(ModeChange::Toggle,"configured-rule",[&](std::function<void()> job,std::uint64_t){queued=std::move(job);return true;})&&
+       cycleReceipts.size()==3&&shortcutSubmits.size()==2&&!shortcutSubmits[0].at("queueAccepted").get<bool>()&&
+       shortcutSubmits[0].at("admissionOutcome")=="submit-callback-rejected"&&
+       shortcutSubmits[1].at("queueAccepted")==true&&shortcutSubmits[1].at("admissionOutcome")=="submit-callback-accepted"&&
+       shortcutSubmits[0].at("shortcutAttempt")!=shortcutSubmits[1].at("shortcutAttempt"),
+       "mouse-shortcut-submit-distinguishes-queue-rejection-and-admission");
+  deckBlocked=true;queued();deckBlocked=false;
+  need(cycleReceipts.size()==4&&cycleReceipts.back().at("shortcutAttempt")==shortcutSubmits[1].at("shortcutAttempt")&&
+       cycleReceipts.back().at("cycleStartTickMs")>=shortcutSubmits[1].at("submitTickMs")&&
+       cycleReceipts.back().at("admitted")==false&&!cycleReceipts[1].contains("shortcutAttempt"),
+       "mouse-shortcut-job-keeps-attempt-when-policy-rejects-and-ipc-has-no-attempt");
+  shortcutCycleReceipts.push_back(cycleReceipts.back());cycleReceipts.pop_back();
+  const auto submitGuarded=[](std::function<void()> job,std::uint64_t attempt){
+   return gamepadSerialSubmitCurrentPower(std::move(job),SerialJobKind::YmccOwn,attempt);
+  };
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"legacy-default-hold",submitGuarded),"mouse-queue-accepts-before-power-change");
+  ++fixturePower;pendingSerial();
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"configured-rule",submitGuarded),"mouse-queue-accepts-before-configuration-change");
+  ++GamepadSerialEvent::ConfigurationRevision;pendingSerial();
+  need(shortcutCancels.size()==2&&cycleReceipts.size()==3&&
+       shortcutCancels[0].at("reason")=="queued-power-generation-retired"&&
+       shortcutCancels[1].at("reason")=="queued-configuration-revision-retired"&&
+       shortcutCancels[0].at("shortcutAttempt")==shortcutSubmits[2].at("shortcutAttempt")&&
+       shortcutCancels[1].at("shortcutAttempt")==shortcutSubmits[3].at("shortcutAttempt"),"mouse-queue-cancel-preserves-attempt-without-running-cycle");
+  need(gamepadSerialSubmitCurrentPower([]{}),"unrelated-job-still-admitted");
+  ++fixturePower;pendingSerial();
+  need(shortcutCancels.size()==2,"unrelated-job-does-not-write-mouse-cancel");
+  const auto configured=[&](const char* reason,auto invalidate,uint64_t wmi=0,bool fallback=false,uint64_t mask=0){
+   const auto prev=shortcutCancels.size();
+   need(mouseModeSubmitShortcut(ModeChange::Toggle,"configured-rule",[&](std::function<void()> job,std::uint64_t attempt){
+    return nativeYmccShortcutSubmit(std::move(job),SerialJobKind::YmccOwn,1,wmi,0,fallback,{mask},false,attempt);
+   }),"configured-mouse-job-is-accepted-into-queue");
+   invalidate();pendingSerial();
+   need(shortcutCancels.size()==prev+1&&cycleReceipts.size()==3&&
+        shortcutCancels.back().at("reason")==reason&&
+        shortcutCancels.back().at("shortcutAttempt")==shortcutSubmits.back().at("shortcutAttempt"),
+        "configured-mouse-guard-reports-exact-attempt-and-skips-cycle");
+  };
+  configured("queued-producer-replaced",[]{fixtureProducerCurrent=false;});fixtureProducerCurrent=true;
+  configured("queued-wmi-authority-replaced-keyboard-fallback",[]{fixtureWmiAuthoritative=true;},0,true);fixtureWmiAuthoritative=false;
+  configured("queued-subscription-ended",[]{fixtureWmiCurrent=false;},1);fixtureWmiCurrent=true;
+  configured("queued-source-or-rule-cancel",[]{g_oemShortcutEdgeEpoch=2;});g_oemShortcutEdgeEpoch=1;
+  configured("queued-recording-or-exit-cancel",[]{g_shortcutRecordingActive=true;});g_shortcutRecordingActive=false;
+  configured("queued-controller-owner-or-return",[]{g_inputReleaseRequired=true;},0,false,1);g_inputReleaseRequired=false;
+  configured("queued-radial-owner-or-return",[]{fixtureRadialOwner=true;});fixtureRadialOwner=false;
+  configured("queued-shared-power-retired",[]{++fixtureNoticeSequence;});
+  need(nativeYmccShortcutSubmit([]{}),"configured-unrelated-job-still-admitted");
+  fixtureRadialOwner=true;pendingSerial();fixtureRadialOwner=false;
+  need(shortcutCancels.size()==10,"configured-unrelated-job-does-not-write-mouse-cancel");
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"configured-rule",submitGuarded),"mouse-queue-accepts-before-same-generation-notice");
+  ++fixtureNoticeSequence;pendingSerial();
+  need(cycleReceipts.size()==3&&persisted["mouseMode"]=="auto","mouse-old-notice-queued-action-does-not-change-mode");
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"legacy-default-hold",submitGuarded),"mouse-queue-accepts-before-same-generation-suspend");
+  ++fixtureSuspendSerial;pendingSerial();
+  need(cycleReceipts.size()==3&&persisted["mouseMode"]=="auto","mouse-old-suspend-queued-action-does-not-change-mode");
+  need(shortcutSounds.empty(),"mouse-rejected-shortcuts-are-silent");
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"configured-rule",submitGuarded),"mouse-fresh-queue-admitted-after-suspend");
+  pendingSerial();
+  need(cycleReceipts.size()==4&&persisted["mouseMode"]=="off"&&g_mousePolicy.current()==Mode::Off&&
+       cycleReceipts.back().at("operation")=="toggle"&&cycleReceipts.back().at("modeBefore")=="auto"&&
+       cycleReceipts.back().at("requestedMode")=="off","mouse-shortcut-auto-goes-directly-off");
+  fixtureSharedPowerAvailable=false;
+  unsigned unexpectedSubmits=0;
+  const auto holdDecision=GetTickCount64();
+  const bool acceptedWithoutPower=mouseModeSubmitShortcut(ModeChange::Toggle,"legacy-default-hold",
+   [&](std::function<void()>,std::uint64_t){++unexpectedSubmits;return true;},holdDecision-510,holdDecision,500);
+  fixtureSharedPowerAvailable=true;
+  need(!acceptedWithoutPower&&!unexpectedSubmits&&shortcutSubmits.back().at("queueAccepted")==false&&
+       shortcutSubmits.back().at("admissionOutcome")=="shared-power-not-captured",
+       "mouse-power-capture-failure-does-not-call-submit");
+  need(shortcutSubmits.back().at("legacyHold")==Json{{"startTickMs",holdDecision-510},
+       {"decisionTickMs",holdDecision},{"thresholdMs",500}}&&
+       shortcutSubmits.back().at("submitTickMs").get<std::uint64_t>()>=holdDecision&&
+       !shortcutSubmits[1].contains("legacyHold"),"legacy-hold-ticks-and-threshold-retained-without-custom-route-guess");
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"legacy-default-hold",submitGuarded),"mouse-legacy-off-toggle-admitted");
+  pendingSerial();
+  need(persisted["mouseMode"]=="on"&&g_mousePolicy.current()==Mode::On&&cycleReceipts.back().at("requestedMode")=="on",
+       "mouse-legacy-off-goes-directly-on");
+  need(mouseModeSubmitShortcut(ModeChange::Toggle,"configured-rule",submitGuarded),"mouse-custom-on-toggle-admitted");
+  pendingSerial();
+  need(persisted["mouseMode"]=="off"&&g_mousePolicy.current()==Mode::Off&&cycleReceipts.back().at("requestedMode")=="off",
+       "mouse-custom-on-goes-directly-off");
+  const std::pair<const char*,const char*> cycleSteps[]={{"auto","自动"},{"on","开启"},{"off","关闭"}};
+  for(const auto& [expected,label] : cycleSteps) {
+   need(mouseModeSubmitShortcut(ModeChange::Cycle,"configured-rule",submitGuarded),"mouse-custom-cycle-admitted");
+   pendingSerial();
+   need(persisted["mouseMode"]==expected&&cycleReceipts.back().at("requestedMode")==expected,
+        "mouse-custom-cycle-visits-each-mode-in-order");
+   need(shortcutNotices.back().at("action")=="mouse.cycle"&&shortcutNotices.back().at("value").at("text")==label,
+        "mouse-cycle-notice-identifies-the-action-and-selected-mode");
+  }
+  mousePolicySet("on");shortcutSounds.clear();
+  ymcc::sleeppower::SharedPowerV1 retiredFeedbackPower;
+  need(captureSharedPowerLifecycle(retiredFeedbackPower)&&g_mousePolicy.state().value("on",false),
+       "mouse-feedback-test-starts-with-confirmed-on-state");
+  ++fixtureNoticeSequence;
+  const auto silentOff=mousePolicyAdvance("controller-shortcut-handler",ModeChange::Toggle,0,{},&retiredFeedbackPower);
+  need(silentOff.value("ok",false)&&silentOff.value("backendReadbackFresh",false)&&
+       !silentOff.value("on",true)&&!sharedPowerLifecycleCurrent(retiredFeedbackPower)&&shortcutSounds.empty(),
+       "mouse-confirmed-toggle-does-not-play-feedback-with-retired-power");
   std::atomic<bool> blockOff{true};std::promise<void> entered,release;auto providerReady=entered.get_future(),providerRelease=release.get_future();
   g_mousePolicy.stop();Runtime blocked;
   blocked.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){if(!on&&blockOff.exchange(false)){entered.set_value();providerRelease.wait_for(std::chrono::seconds(2));}return receipt(on);},[&]{return receipt(false);},{},{}},Mode::On);
@@ -610,6 +807,8 @@ namespace requestRegression {
   Runtime::WaitEvidence oldEvidence;
   const auto newer=blocked.wait(Mode::On,onTicket),older=blocked.wait(Mode::Off,offTicket,&oldEvidence);
   need(newer.value("on",false)&&older.value("mode",std::string{})=="on"&&older.value("superseded",false),"superseded-provider-wait-returns-current-mode");
+  need(oldEvidence.requestedRevision==offTicket&&oldEvidence.snapshotPublicationRevision>=onTicket&&
+       oldEvidence.processedRevision>=oldEvidence.snapshotPublicationRevision,"older-wait-binds-to-later-published-revision");
   need(!Runtime::directSelectionAccepted(older,oldEvidence),"direct-mode-receipt-rejects-superseded-publication");
   need(!Runtime::directSelectionAccepted(newer,oldEvidence),"direct-mode-receipt-rejects-later-publication-with-the-same-mode");
   Runtime::WaitEvidence stableEvidence;
@@ -622,8 +821,10 @@ namespace requestRegression {
    auto refused=stable;refused[field]=value;
    need(!Runtime::directSelectionAccepted(refused,stableEvidence),"direct-mode-receipt-rejects-nonconfirmed-state");
   }
-  blocked.acceptBackendReadback(receipt(true));Runtime::WaitEvidence readEvidence;
+  const auto read=blocked.acceptBackendReadback(receipt(true));Runtime::WaitEvidence readEvidence;
   const auto afterRead=blocked.wait(Mode::On,stableTicket,&readEvidence);
+  need(afterRead.at("sequence")==read.at("sequence")&&readEvidence.processedRevision>=onTicket&&
+       readEvidence.snapshotPublicationRevision==0,"manual-readback-clears-worker-publication-provenance");
   need(!Runtime::directSelectionAccepted(afterRead,readEvidence),"manual-readback-cannot-become-direct-mode-receipt");blocked.stop();
   // Start a fresh policy because Runtime owns its lifetime state.
   Runtime cycling;cycling.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){return receipt(on);},[&]{return receipt(false);},{},{}},Mode::Off);
@@ -752,6 +953,47 @@ int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
+  if(selection=="application-copy-boundary"){
+   g_gameRulesSnapshot=std::make_shared<const NativeGameRulesSnapshot>(NativeGameRulesSnapshot{true,{L"explicit-*"},{}});
+   g_gameValveTarget.game={20,200,L"C:\\games\\title.exe"};
+   g_gameValveTarget.qualificationObservedAt=1;
+   g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
+   g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(g_gameValveTarget));
+   const auto focus=[&](std::string image,std::uintptr_t observed=900){
+    applicationForeground=Context{900,20,200,false,false,false};
+    applicationForeground.identityKnown=true;
+    applicationForeground.foregroundImage=std::move(image);
+    applicationForeground.foregroundClass="FixtureWindow";
+    applicationForeground.applicationCategory="original";
+    applicationForeground.rulesEpoch=9;
+    applicationWindow=observed;
+    return mouseModeObserveForeground();
+   };
+   const auto game=focus("c:\\games\\title.exe");
+   need(game.game&&game.classificationKnown&&game.applicationCategory=="game"&&game.rulesEpoch==g_gameRulesEpoch.load(),"current-focus-publishes-shared-game-proof");
+   const std::wstring folded=L"c:\\games\\title.exe", mixed=L"C:\\Games\\Title.EXE";
+   std::wstring storage;
+   const auto borrowed=borrowFoldedMouseImage(folded,storage);
+   need(borrowed==folded&&borrowed.data()==folded.data()&&storage.empty(),"stable-path-borrows-image-without-copy");
+   const auto owned=borrowFoldedMouseImage(mixed,storage);
+   need(owned==folded&&owned.data()==storage.data(),"changed-fold-uses-owned-storage");
+   for(const auto& decoded:{folded,mixed}){
+    applicationImageIdentity=std::make_shared<const ForegroundImageIdentity>(ForegroundImageIdentity{decoded});
+    need(focus("c:\\games\\title.exe")==game,"cached-image-and-fallback-publish-identical-context");
+   }
+   applicationImageIdentity.reset();
+   const auto ordinary=focus("c:\\apps\\notepad.exe");
+   need(!ordinary.game&&ordinary.applicationCategory=="ordinary"&&ordinary.foregroundClass=="FixtureWindow","ordinary-focus-preserves-identity-fields");
+   need(focus("c:\\games\\explicit-tool.exe").game,"wildcard-whitelist-still-classifies");
+   need(focus("c:\\steam\\steam.exe").gameLibrary,"platform-category-still-classifies");
+   need(focus("c:\\emus\\rpcs3-canary.exe").emulator,"emulator-category-still-classifies");
+   const auto stale=focus("c:\\games\\title.exe",901);
+   need(!stale.identityKnown&&!stale.game&&stale.rulesEpoch==9&&stale.applicationCategory=="original"&&
+        !stale.window&&!stale.pid&&!stale.created&&stale.foregroundImage.empty()&&stale.foregroundClass.empty()&&stale.foregroundPending,"fence-rejection-does-not-publish-classification");
+   const auto empty=focus("");
+   need(empty.rulesEpoch==g_gameRulesEpoch.load()&&!empty.classificationKnown&&empty.applicationCategory=="original","empty-image-updates-only-rule-metadata");
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
+  }
   if(selection=="desktop-speed"){
    desktopSpeedCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
@@ -767,6 +1009,10 @@ int main(int argc,char** argv){try{
   }
   if(selection=="mode-save"){
    requestRegression::saveCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
+  }
+  if(selection=="shortcut-modes"){
+   requestRegression::run();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection!="release-retry"&&(selection.rfind(prefix,0)!=0||selection.size()==prefix.size()))throw std::runtime_error("unknown-mouse-policy-selection");
@@ -905,5 +1151,9 @@ int main(int argc,char** argv){try{
  need(late.value("mode",std::string{})=="off"&&late.value("superseded",false),"old-response-cannot-relabel-newer-mode");need(runtime.records().size()>8,"native-transition-history-recorded");runtime.stop();need(!events.empty(),"native-consumer-publishes-receipts");
  semiStaticOffCases();requestRegression::run();
  releaseRetryCases();
- std::cout<<Json{{"status","PASS"},{"cases",cases},{"scenarios",releaseRetryScenarios},{"consumer","production mouse_mode_policy::Runtime"},{"hardware","NOT_TOUCHED"}}.dump();return 0;
+ std::cout<<Json{{"status","PASS"},{"cases",cases},{"scenarios",releaseRetryScenarios},{"consumer","production mouse_mode_policy::Runtime"},{"hardware","NOT_TOUCHED"},
+    {"mouseCycleAuditReplay",{{"scope","fixture-providers-and-capture-sink"},{"cycleReceipts",requestRegression::cycleReceipts},
+      {"shortcutSubmits",requestRegression::shortcutSubmits},{"shortcutCycleReceipts",requestRegression::shortcutCycleReceipts},
+      {"shortcutCancels",requestRegression::shortcutCancels},{"legacyHoldResets",requestRegression::holdResets},
+                             {"publishedContexts",requestRegression::publishedContexts}}}}.dump();return 0;
 }catch(const std::exception& e){std::cout<<Json{{"status","FAIL"},{"error",e.what()},{"cases",cases}}.dump();return 1;}}

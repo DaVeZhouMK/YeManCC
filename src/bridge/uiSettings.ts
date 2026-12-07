@@ -1,7 +1,7 @@
 import { normalizeBackgroundPosition, type BackgroundPosition } from './backgroundPosition';
 import { snapshotSettingsData } from './settingsSnapshot';
 import {captureBootPreferenceWrite} from './bootModeGlobalPreferences';
-import { getSettingsGeneration, assertSettingsGeneration, readSettingsSection, saveSettingsSection, saveWallpaperPosition } from './settingsRepository';
+import { getSettingsGeneration, assertSettingsGeneration, readPersistedDynamicBackgroundEnabled, readSettingsSection, saveSettingsSection, saveWallpaperPosition, saveWallpaperTuning } from './settingsRepository';
 
 export interface UiSettings {
   theme: 'blue-black' | 'red-black' | 'cyberpunk';
@@ -146,12 +146,13 @@ export async function loadUiSettings(): Promise<void> {
   }
 }
 
-export function setUiSettings(patch: Partial<UiSettings>, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}): Promise<void> {
+export function setUiSettings(patch: Partial<Omit<UiSettings, 'dynamicBackgroundEnabled'>>, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}): Promise<void> {
   const submitted = snapshotSettingsData(patch);
   const submittedOrigin = captureBootPreferenceWrite(options);
   const generation = getSettingsGeneration();
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
+    if (Object.prototype.hasOwnProperty.call(submitted, 'dynamicBackgroundEnabled')) throw Error('DYNAMIC_BACKGROUND_POWER_REQUIRED');
     const current = await readSettingsSection<Partial<UiSettings>>('ui');
     const next = normalize({ ...current, ...submitted });
     const changed: Partial<UiSettings> = {};
@@ -167,17 +168,96 @@ export function setUiSettings(patch: Partial<UiSettings>, options: import('./boo
   return run;
 }
 
-export function setUiWallpaperPosition(expected: BackgroundPosition, position: BackgroundPosition, isCurrent: () => boolean) {
+type DynamicBackgroundWritePower = NonNullable<Parameters<typeof saveSettingsSection>[5]>;
+
+export function setUiDynamicBackgroundEnabled(enabled: boolean, current: () => boolean, power: DynamicBackgroundWritePower) {
+  const generation = getSettingsGeneration();
+  const origin = captureBootPreferenceWrite({});
+  const check = () => { if (!current()) throw Error('DYNAMIC_BACKGROUND_POWER_SUPERSEDED'); };
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    check();
+    await saveSettingsSection('ui', { dynamicBackgroundEnabled: enabled }, generation, origin, check, power);
+    assertSettingsGeneration(generation);
+    check();
+    const persisted = await readPersistedDynamicBackgroundEnabled();
+    assertSettingsGeneration(generation);
+    check();
+    if (persisted !== enabled) throw Error('动态壁纸开关保存回读不一致');
+    applyDynamicBackgroundSetting(persisted);
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+export function refreshUiDynamicBackgroundEnabled(current: () => boolean) {
+  const generation = getSettingsGeneration();
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    if (!current()) return;
+    const enabled = await readPersistedDynamicBackgroundEnabled();
+    assertSettingsGeneration(generation);
+    if (current()) {
+      applyDynamicBackgroundSetting(enabled);
+      return { enabled };
+    }
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+function applyDynamicBackgroundSetting(enabled: boolean) {
+  if (settings.dynamicBackgroundEnabled === enabled) return;
+  settings = { ...settings, dynamicBackgroundEnabled: enabled };
+  window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
+}
+
+export function setUiWallpaperPosition(expected: BackgroundPosition, position: BackgroundPosition, isCurrent: () => boolean,
+    power: Parameters<typeof saveWallpaperPosition>[3]) {
   const generation = getSettingsGeneration(), baseline = { ...expected }, requested = { ...position };
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
-    const saved = await saveWallpaperPosition(baseline, requested, isCurrent);
+    const saved = await saveWallpaperPosition(baseline, requested, isCurrent, power);
     assertSettingsGeneration(generation);
+    if (!isCurrent()) return;
     if (saved) {
       settings = { ...settings, backgroundPositionX: saved.position.x, backgroundPositionY: saved.position.y };
       window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
     }
     return saved;
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+export function setUiWallpaperTuning(...args: Parameters<typeof saveWallpaperTuning>) {
+  const generation = getSettingsGeneration(), isCurrent = args[3];
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    if (!isCurrent()) return;
+    const saved = await saveWallpaperTuning(...args);
+    assertSettingsGeneration(generation);
+    if (!isCurrent() || !saved) return;
+    settings = { ...settings, ...saved.patch };
+    window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
+    return saved;
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+export function refreshUiWallpaperTuning(isCurrent: () => boolean) {
+  const generation = getSettingsGeneration();
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    if (!isCurrent()) return;
+    const fromDisk = await readSettingsSection<Partial<UiSettings>>('ui', { retryTransientRead: true });
+    assertSettingsGeneration(generation);
+    if (!isCurrent()) return;
+    const { backgroundOpacity, backgroundBlur } = normalize(fromDisk);
+    settings = { ...settings, backgroundOpacity, backgroundBlur };
+    window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
+    return true;
   });
   writeQueue = run.then(() => {}, () => {});
   return run;

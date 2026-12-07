@@ -1,6 +1,7 @@
 import {selectedNativeTools,selectedOwnedTools,simulationCorePath,HOST_ENVIRONMENT_SOURCE_INPUTS} from './ymcc_sim/global/release-host-environment.mjs';
 import {resourceFixtureEnvironment} from './ymcc_sim/global/decky-persistent-lifecycle/baseline-environment.mjs';
 import {verifyResourceFixtureTools} from './ymcc_sim/global/decky-update-recovery/resource-fixture-tools.mjs';
+import {explicitOfficialLoaderData,officialLoaderRelativePath} from './ymcc_sim/global/decky-update-recovery/official-loader-data.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -106,7 +107,7 @@ function resourceSession(root, out, config) {
     'tools/ymcc_sim/global/decky-update-recovery/resource-fixture-tools.json','tools/ymcc_sim/global/decky-update-recovery/resource-fixture-tools.mjs']) freeze(path.join(root,relative));
   save(path.join(out,'SOURCE-FREEZE.json'),{schemaVersion:1,root,frozen,files:pins});
   const lock=JSON.parse(fs.readFileSync(path.join(frozen,'decky-plugin/vendor/decky-loader.lock.json'),'utf8'));
-  const loader=path.join(root,'PowerControl/decky/PluginLoader_noconsole.exe'); canonical(loader);
+  const loader=explicitOfficialLoaderData(root)?.path??path.join(root,officialLoaderRelativePath); canonical(loader);
   assert.equal(hash(fs.readFileSync(loader)),lock.asset.sha256,'Official data file changed');
   const manifest=selectedNativeTools();
   const tools=manifest.native, declared=new Map(),reviewed=new Map();

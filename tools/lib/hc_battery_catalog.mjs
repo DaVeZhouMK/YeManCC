@@ -14,6 +14,8 @@ export const BATTERY_INPUT_PATHS=Object.freeze({
 const SUPERX_ROUTE='oxp-superx-dual-ec',SUPERX_CLASS='OneXPlayerSuperX';
 const SUPERX_FACTS='capabilities/upstream/xmax-6d728795/SuperXCharge.source-facts.json';
 const X2_MINI_PRO_FACTS='capabilities/upstream/onexconsole-0.10.4-fix3/X2MiniProCharge.source-facts.json';
+const GPD_FACTS='capabilities/gpdtool-1.70-charge.source-facts.json';
+const GPD_ROUTE='gpd-tool-charge-ec',GPD_CHOICES=[70,80,90,100];
 const SUPERX_FACTS_SHA256='e564eb505a90f8dd5e04070492ef80c3d8143342668bc6284d9e94660b42f3fb';
 const X2_MINI_PRO_FACTS_SHA256='9e67e2fae0d48ac5966d30d9d24707c1c37697888223d24f8d6a050d24894c5f';
 const OXP3_OVERLAY='native/BatteryHost/oxp3-battery-route.json';
@@ -145,6 +147,7 @@ const reviewedRouteSemantics=new Map([
  ['valve-deck-firmware',[percent,40,{kind:'exact-board-firmware',pairs:[pair(10,0xb030),...[0x1010,0x1050,0x1090,0x1100].map(fw=>pair(5,fw))]}]],
  ['gpd-win-mini-2025',[percent,60,{kind:'exact-reviewed-firmware',bios:'2.10',ecMajor:2,ecMinor:7}]],
  ['oxp-superx-dual-ec',[percent,75,overlayProbe]],
+ [GPD_ROUTE,[percent,70,probe,GPD_CHOICES]],
 ]);
 
 export function validateBatteryRouteSemantics(rules,admittedProviderRoutes){
@@ -154,7 +157,7 @@ export function validateBatteryRouteSemantics(rules,admittedProviderRoutes){
   const spec=reviewedRouteSemantics.get(row?.route);
   if(!spec)throw Error(`BATTERY_ROUTE_SEMANTICS_INVALID: row ${index}: unexpected route ${q(row?.route)}`);
   seen.add(row.route);
-  for(const [i,key] of ['kind','min','firmwareGate'].entries()){
+  for(const [i,key] of ['kind','min','firmwareGate','choices'].entries()){
    if(!isDeepStrictEqual(row[key],spec[i]))throw Error(`BATTERY_ROUTE_SEMANTICS_INVALID: ${row.route} row ${index}: ${key}; expected ${q(spec[i])}, got ${q(row[key])}`);
   }
  }
@@ -205,6 +208,16 @@ export function buildReviewedBatteryRoutes({repo,policy=readBatteryPolicy({repo}
  const superx=validateSuperXChargeOverlay({repo});
  assert.ok(!rules.some(r=>r.route===superx.route),'Super X overlay route must not duplicate another route');
  rules.push({route:superx.route,family:superx.family,kind:superx.kind,identity:superx.identity,firmwareGate:superx.firmwareGate,min:superx.min});
+ const gpd=readReviewedJson(repo,GPD_FACTS,'3e89240d79d403008981f9d9edda6792774183966462d2d32d853626665d7a60','GPDTOOL_170_SOURCE_FACTS');
+ exact(gpd.protocol.choices,GPD_CHOICES,'UNREVIEWED_GPD_BATTERY_CHOICES');
+ requireValue(rules.some(r=>r.route==='gpd-win-mini-2025'&&r.identity.values.includes(gpd.preservedProduct)),
+  'MISSING_EXISTING_GPD_MINI_ACPI_RULE');
+ for(const board of gpd.boards){
+  const values=board.products.filter(product=>product!==gpd.preservedProduct);
+  rules.push({route:GPD_ROUTE,family:board.family,kind:percent,
+   identity:{manufacturers:['GPD'],field:'boardProduct',values,deviceClass:board.deviceClass},
+   firmwareGate:probe,min:GPD_CHOICES[0],choices:GPD_CHOICES});
+ }
  const routeCount=validateBatteryRouteSemantics(rules,policy.admittedProviderRoutes);
  return {rules,routeCount,research,x2,superx,bytes:Buffer.from(JSON.stringify(rules,null,2)+'\n','utf8')};
 }
@@ -230,7 +243,7 @@ export function buildBatteryArtifacts({repo,catalog}){
  strings(policy.sourceProvenance,'INVALID_BATTERY_PROVENANCE_POLICY');
  for(const file of [BATTERY_POLICY_PATH,BATTERY_CATALOG_MODULE])
   requireValue(policy.sourceProvenance.includes(file),'MISSING_BATTERY_CATALOG_PROVENANCE: '+file);
- exact(policy.reviewedRouteOverlays,['native/BatteryHost/oxp3-battery-route.json','native/BatteryHost/superx-charge-route.json',X2_MINI_PRO_FACTS],'UNREVIEWED_BATTERY_OVERLAYS');
+ exact(policy.reviewedRouteOverlays,['native/BatteryHost/oxp3-battery-route.json','native/BatteryHost/superx-charge-route.json',X2_MINI_PRO_FACTS,GPD_FACTS],'UNREVIEWED_BATTERY_OVERLAYS');
  const {rules,research,x2,superx,bytes}=buildReviewedBatteryRoutes({repo,policy});
  requireValue(policy.reviewedExtensionModels.includes(SUPERX_CLASS),'UNREGISTERED_SUPERX_BATTERY_ROUTE');
  for(const file of [SUPERX_FACTS,...Object.values(SUPERX_CONSUMERS)])
@@ -241,7 +254,7 @@ export function buildBatteryArtifacts({repo,catalog}){
  const by=new Map(catalog.devices.map(d=>[d.name,d])),extensions=new Set(policy.reviewedExtensionModels),ruleKeys=new Set(),identityKeys=new Set();
  requireValue(!by.has(SUPERX_CLASS),'SUPERX_BATTERY_MUST_BE_REVIEWED_EXTENSION');
  const rows=rules.map((rule,index)=>{
-  keys(rule,['route','family','kind','identity','firmwareGate','min'],'INVALID_BATTERY_RULE_SHAPE');
+  keys(rule,['route','family','kind','identity','firmwareGate','min','choices'],'INVALID_BATTERY_RULE_SHAPE');
   requireValue(text(rule.route)&&text(rule.family)&&['firmware-percent','firmware-fixed','software-bypass-threshold'].includes(rule.kind)&&Number.isInteger(rule.min)&&rule.min>=0&&rule.min<=100&&object(rule.firmwareGate)&&text(rule.firmwareGate.kind),'INVALID_BATTERY_RULE_SHAPE');
   const identity=rule.identity;
   keys(identity,['manufacturers','field','values','deviceClass','processorPattern','manufacturerMatch','valueMatch'],'INVALID_BATTERY_IDENTITY_RULE');
@@ -265,7 +278,7 @@ export function buildBatteryArtifacts({repo,catalog}){
    const key=q([identity.field,manufacturerMatch,valueMatch,manufacturerMatch==='normalized-exact'?normalize(manufacturer):manufacturer,valueMatch==='normalized-exact'?normalize(value):value,identity.processorPattern??null]);
    requireValue(!identityKeys.has(key),'DUPLICATE_BATTERY_IDENTITY');identityKeys.add(key);
   }
-  return {index,ruleId,deviceId:device?.deviceId??'ymcc.device.'+name,deviceClass:name,origin:device?'frozen-HC-identity':'reviewed-native-extension',sourceDeclaredBattery:!!device?.declared.Capabilities.possible.some(c=>c.startsWith('Battery')),provider:rule.route,identity,firmwareGate:rule.firmwareGate,min:rule.min,kind:rule.kind};
+  return {index,ruleId,deviceId:device?.deviceId??'ymcc.device.'+name,deviceClass:name,origin:device?'frozen-HC-identity':'reviewed-native-extension',sourceDeclaredBattery:!!device?.declared.Capabilities.possible.some(c=>c.startsWith('Battery')),provider:rule.route,identity,firmwareGate:rule.firmwareGate,min:rule.min,kind:rule.kind,...(rule.choices?{choices:rule.choices}:{})};
  });
  requireValue(rows.filter(r=>r.provider===SUPERX_ROUTE).length===1&&rows.filter(r=>r.deviceClass===SUPERX_CLASS).length===1,'SUPERX_BATTERY_RULE_CARDINALITY');
  requireValue(rows.filter(r=>r.provider===x2.route).length===1&&rows.filter(r=>r.deviceClass===x2.identity.deviceClass).length===1&&extensions.has(x2.identity.deviceClass),'X2_MINI_PRO_BATTERY_RULE_CARDINALITY');

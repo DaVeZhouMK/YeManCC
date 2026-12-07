@@ -142,7 +142,7 @@ function exclusion(rel,isDirectory,parentHasProject,projectContext,release){
 }
 /** Enumerate only included content. Excluded directories are recorded as roots,
  * not traversed; their bytes are never claimed as frozen or current. */
-function inventory(root,{snapshot=false,captureRoot=null,onCaptured=()=>{},guardedRead=false}={}){
+function inventory(root,{snapshot=false,captureRoot=null,onCaptured=()=>{},guardedRead=false,ownedCopies=null}={}){
  directory(root);const release=staticReleaseMembers(root),files=[],directories=[],excluded=[];
  const scratchBuffer=guardedRead?Buffer.allocUnsafe(1024*1024):undefined;
  function walk(dir,prefix,ancestorHasProject=false){
@@ -166,7 +166,7 @@ function inventory(root,{snapshot=false,captureRoot=null,onCaptured=()=>{},guard
    const reason=exclusion(rel,st.isDirectory(),parentHasProject,projectContext,release);
    if(reason){if(guardedRead&&st.isFile())noReparse(file);excluded.push({path:rel,type:st.isDirectory()?'directory':'file',rule:reason,reason:EXCLUSION_REASONS.get(reason)});continue;}
    if(st.isDirectory()){directories.push(rel);walk(file,rel,projectContext);}
-   else{need(st.isFile(),'SNAPSHOT_SPECIAL_FILE_REJECTED',{path:rel});need(files.length<MAX_FILES,'SNAPSHOT_FILE_COUNT_LIMIT');if(captureRoot)onCaptured({phase:'before-capture-file',path:rel});const expected=release.files.get(rel);if(expected)need(st.size===expected.size,'SNAPSHOT_STATIC_RELEASE_BYTES_DIFFER',{path:rel});const identity=captureRoot?captureOneAtRead(root,captureRoot,rel,expected?.size):readHash(file,expected?.size,scratchBuffer,guardedRead);if(expected)need(same(identity,expected),'SNAPSHOT_STATIC_RELEASE_HASH_DIFFER',{path:rel});files.push({path:rel,...identity});if(captureRoot)onCaptured({phase:'after-capture-file',path:rel});}
+   else{need(st.isFile(),'SNAPSHOT_SPECIAL_FILE_REJECTED',{path:rel});need(files.length<MAX_FILES,'SNAPSHOT_FILE_COUNT_LIMIT');if(captureRoot)onCaptured({phase:'before-capture-file',path:rel});const expected=release.files.get(rel);if(expected)need(st.size===expected.size,'SNAPSHOT_STATIC_RELEASE_BYTES_DIFFER',{path:rel});const identity=captureRoot?captureOneAtRead(root,captureRoot,rel,expected?.size,ownedCopies):readHash(file,expected?.size,scratchBuffer,guardedRead);if(expected)need(same(identity,expected),'SNAPSHOT_STATIC_RELEASE_HASH_DIFFER',{path:rel});files.push({path:rel,...identity});if(captureRoot)onCaptured({phase:'after-capture-file',path:rel});}
   }
   if(dirBefore){
    noReparse(dir);const after=fs.lstatSync(dir,{bigint:true});
@@ -230,11 +230,11 @@ function copyOne(sourceRoot,snapshotRoot,row){
 }
 /** Capture and hash one descriptor's bytes in one pass, without reopening a
  * later source revision for copy. A change DURING that read is still a failure. */
-function captureOneAtRead(sourceRoot,snapshotRoot,rel,maxBytes=Number.MAX_SAFE_INTEGER){
+function captureOneAtRead(sourceRoot,snapshotRoot,rel,maxBytes=Number.MAX_SAFE_INTEGER,ownedCopies=null){
  const source=member(sourceRoot,rel),target=member(snapshotRoot,rel);noReparse(source);noReparse(snapshotRoot);
  fs.mkdirSync(path.dirname(target),{recursive:true});noReparse(path.dirname(target));need(!exists(target),'SNAPSHOT_COPY_OVERWRITE_REJECTED',{path:rel});
  const initial=fs.lstatSync(source,{bigint:true});need(initial.isFile(),'SNAPSHOT_REGULAR_FILE_REQUIRED');
- const from=fs.openSync(source,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));let to,streamIdentity,buffer;
+ const from=fs.openSync(source,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));let to,streamIdentity,buffer,ownedIdentity;
  try{
   const state=fs.fstatSync(from,{bigint:true});need(fileState(state)===fileState(initial),'SNAPSHOT_FILE_CHANGED_DURING_CAPTURE',{path:rel});need(state.size<=BigInt(maxBytes),'SNAPSHOT_FILE_SIZE_LIMIT',{path:rel});
   to=fs.openSync(target,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL,Number(state.mode&0o777n));
@@ -243,9 +243,12 @@ function captureOneAtRead(sourceRoot,snapshotRoot,rel,maxBytes=Number.MAX_SAFE_I
   fs.fsyncSync(to);noReparse(source);
   need(fileState(state)===fileState(fs.fstatSync(from,{bigint:true}))&&fileState(state)===fileState(fs.lstatSync(source,{bigint:true}))&&BigInt(size)===state.size,'SNAPSHOT_FILE_CHANGED_DURING_CAPTURE',{path:rel});
   streamIdentity={size,sha256:h.digest('hex')};
+  if(ownedCopies)ownedIdentity=fileState(fs.fstatSync(to,{bigint:true}));
  }finally{if(to!==undefined)fs.closeSync(to);fs.closeSync(from);}
  // The independent destination read checks the full path both before and after hashing.
- const copied=readHash(target,Number.MAX_SAFE_INTEGER,buffer);need(same(copied,streamIdentity),'SNAPSHOT_COPIED_BYTES_DIFFER',{path:rel});return copied;
+ const copied=readHash(target,Number.MAX_SAFE_INTEGER,buffer);need(same(copied,streamIdentity),'SNAPSHOT_COPIED_BYTES_DIFFER',{path:rel});
+ if(ownedCopies)ownedCopies.set(target,ownedIdentity);
+ return copied;
 }
 /** A callback is diagnostic/test instrumentation only. The CLI supplies none.
  * No retries, deletions, VCS checkout or program launch occur on any path. */
@@ -275,15 +278,19 @@ export function createSourceSnapshot({repoRoot,outDir,onProgress=()=>{}}={}){
  * strict. Every byte is saved from the same descriptor that was hashed, then the
  * entire tree is independently verified. No atomic cross-file time is claimed;
  * source-after drift remains an original FAIL and cannot approve current source. */
-export function createCapturedSourceSnapshot({repoRoot,outDir,onProgress=()=>{},guardedReadback=false}={}){
+export function createCapturedSourceSnapshot({repoRoot,outDir,onProgress=()=>{},guardedReadback=false,reclaimOnCopyPinDrift=false}={}){
  need(typeof onProgress==='function','SNAPSHOT_PROGRESS_CALLBACK_INVALID');
  need(typeof guardedReadback==='boolean','SNAPSHOT_GUARDED_READBACK_INVALID');
  const bound=roots(repoRoot,outDir,{fresh:true}),{sourceRoot,snapshotRoot}=bound;
  fs.mkdirSync(snapshotRoot);fs.mkdirSync(path.join(snapshotRoot,SNAPSHOT_METADATA));
  const manifest={schemaVersion:SNAPSHOT_SCHEMA,kind:'ymcc-fixed-source-snapshot',captureMode:'same-descriptor-capture',atomicSourceTreeClaimed:false,status:'CREATING',...bound,sourceWorkspaceRoot:path.resolve(sourceRoot,'../../..'),snapshotWorkspaceRoot:path.resolve(snapshotRoot,'../../..'),startedAt:new Date().toISOString(),policy:SNAPSHOT_POLICY,metadataDirectory:SNAPSHOT_METADATA,files:[],directories:[],excluded:[],main:{path:'native/main.cpp',before:null,snapshot:null,sourceAfter:null},isCurrent:false,currentAsOf:null,requiresFinalCurrentComparison:true,snapshotPassApprovesChangedSource:false,copyVerifiedFiles:0,executionPerformed:false,installationPayloadFrozen:false};
  const manifestFile=path.join(snapshotRoot,...SNAPSHOT_MANIFEST.split('/'));writeJson(snapshotRoot,SNAPSHOT_MANIFEST,manifest);
+ const owned=reclaimOnCopyPinDrift?new Map():null;
  try{
-  const before=inventory(sourceRoot,{captureRoot:snapshotRoot,onCaptured:event=>{if(event.phase==='after-capture-file')manifest.copyVerifiedFiles++;onProgress({...event,sourceRoot,snapshotRoot});}});need(before.main,'SNAPSHOT_MAIN_CPP_REQUIRED');
+  const before=inventory(sourceRoot,{captureRoot:snapshotRoot,ownedCopies:owned,onCaptured:event=>{
+   if(event.phase==='after-capture-file')manifest.copyVerifiedFiles++;
+   onProgress({...event,sourceRoot,snapshotRoot});
+  }});need(before.main,'SNAPSHOT_MAIN_CPP_REQUIRED');
   manifest.files=before.files;manifest.directories=before.directories;manifest.excluded=before.excluded;manifest.main.before=before.main;
   manifest.sourceBefore=writeJson(snapshotRoot,SNAPSHOT_METADATA+'/source-before.json',before);writeJson(snapshotRoot,SNAPSHOT_MANIFEST,manifest);
   onProgress({phase:'source-before',sourceRoot,snapshotRoot,fileCount:before.fileCount});
@@ -300,7 +307,25 @@ export function createCapturedSourceSnapshot({repoRoot,outDir,onProgress=()=>{},
   need(manifest.copyVerifiedFiles===before.files.length&&manifest.snapshotDiff.equal&&manifest.sourceDiff.equal,'SNAPSHOT_SOURCE_OR_COPY_DRIFT');
   manifest.status='PASS';manifest.isCurrent=true;manifest.currentAsOf=new Date().toISOString();
  }catch(error){manifest.status='FAIL';manifest.isCurrent=false;manifest.failure={code:error.code??'SNAPSHOT_OPERATION_FAILED',message:String(error.message).slice(0,500),details:error.details??null};}
- manifest.finishedAt=new Date().toISOString();writeJson(snapshotRoot,SNAPSHOT_MANIFEST,manifest);return {manifestFile,...manifest};
+ manifest.finishedAt=new Date().toISOString();writeJson(snapshotRoot,SNAPSHOT_MANIFEST,manifest);
+ const pinDrift=owned&&manifest.status==='FAIL'&&!manifest.sourceBefore&&
+  /^TERMINAL29_PREFLIGHT_(MAIN|PROGRAM|SOURCE)_CHANGED$/.exec(manifest.failure.code);
+ const failurePhase=manifest.failure?.details?.phase;
+ if(pinDrift&&(failurePhase==='copy-checkpoint'||failurePhase==='captured-'+pinDrift[1].toLowerCase())){
+  // Commit the failure receipt first. Never remove untracked or replaced files.
+  const reclaim={tracked:owned.size,removed:0,retained:0,removedBytes:0};
+  for(const [file,identity] of owned){
+   try{
+    noReparse(file);
+    const stat=fs.lstatSync(file,{bigint:true});
+    need(stat.isFile()&&fileState(stat)===identity,'SNAPSHOT_RECLAIM_IDENTITY_CHANGED');
+    fs.unlinkSync(file);reclaim.removed++;reclaim.removedBytes+=Number(stat.size);
+   }catch{reclaim.retained++;}
+  }
+  manifest.partialCopyReclaim=reclaim;
+  writeJson(snapshotRoot,SNAPSHOT_MANIFEST,manifest);
+ }
+ return {manifestFile,...manifest};
 }
 // Parse only the bytes read and hashed together from the bounded descriptor.
 function readMetadata(file){return readHash(file,MAX_MANIFEST_BYTES,undefined,false,true);}

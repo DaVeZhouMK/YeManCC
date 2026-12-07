@@ -27,6 +27,7 @@ LIMITS = dict(archiveBytes=256*1024*1024, centralBytes=8*1024*1024,
               lineBytes=1024*1024, rows=200000, events=20000,
               nodes=200000, depth=64, scalarChars=4096)
 ROTATION = r"(?:\.(?:1|prev|previous))?"
+ZIP_EXPORT_BLOCK_BYTES = 10 * 1024
 JSON_MEMBERS = {"wake-recovery-current.json": "current",
                 "wake-recovery-last.json": "last",
                 "steam-game-link-current.json": "game-link-current"}
@@ -93,6 +94,9 @@ wakeAdmission wakeReadiness postReturnObservation contactRecovery contactProof t
 originalIdentity original gameIdentity steamIdentity session off secondaryRejection log""".split())
 STAGES = {"before", "after", "receipt", "observations", "history", "timeline", "associationHistory"}
 CAPTURE_EVENTS = {"sleep-steam-original-captured", "sleep-steam-boundary-prepared"}
+WAKE_ARM_EVENTS = {"sleep-steam-wake-await-kernel", "sleep-recovery-automatic-armed"}
+WAKE_RESULT_EVENT = "sleep-recovery-automatic-result"
+WAKE_ATTEMPT_FIELDS = ("list", "input", "inputDispatches")
 
 
 def unique(pairs):
@@ -122,7 +126,7 @@ def pointer(parts):
 def member_kind(name):
     if name in JSON_MEMBERS:
         return "json", JSON_MEMBERS[name]
-    if re.fullmatch("sleep-facts.log" + ROTATION, name):
+    if re.fullmatch(r"sleep-facts\.log" + ROTATION, name):
         return "jsonl", "sleep-facts"
     if re.fullmatch(r"native-lifecycle\.log" + ROTATION, name):
         return "jsonl", "native-lifecycle"
@@ -235,6 +239,38 @@ class Extractor:
                     break
                 return {"value": value, "source": self.source(member, path+(key,), lines)}
         return {"value": "unknown", "source": "unknown"}
+
+    def wake_report_boundary(self, data, member, lines):
+        def uint64(v):
+            return type(v) is int and 0 <= v < 1 << 64
+
+        def project(node, path, field, valid):
+            if valid(node.get(field)):
+                return self.value(node, (field,), path, member, lines)
+            return {"value": "unknown", "source": "unknown"}
+
+        current = {k: project(data, (), k, uint64)
+                   for k in ("currentPowerGeneration", "currentConfigEpoch")}
+        path = ("lastCompletedReport",)
+        raw = data.get(path[0])
+        raw = raw if isinstance(raw, dict) else {}
+        available = project(raw, path, "available", lambda v: type(v) is bool)
+        previous = raw if available["value"] is True else {}
+        fields = {
+            "generation": uint64,
+            "writerPid": lambda v: type(v) is int and 0 < v < 1 << 32,
+            "writerProcessCreation100ns": lambda v: (isinstance(v, str) and
+                re.fullmatch(r"[1-9][0-9]{0,19}", v) and int(v) < 1 << 64),
+            "phase": lambda v: isinstance(v, str),
+            "reason": lambda v: isinstance(v, str),
+            "recordEpoch": lambda v: uint64(v) or (type(v) is float and 0 <= v < 1 << 64),
+            # Saved producer claim only, including for older exporters. Do not
+            # infer or verify report ownership by comparing projected values.
+            "sameGenerationAsCurrent": lambda v: type(v) is bool,
+        }
+        current["lastCompletedReport"] = {"available": available, **{
+            k: project(previous, path, k, valid) for k, valid in fields.items()}}
+        return current
 
     def identity(self, node, path, member, lines, event):
         identities = {}
@@ -465,6 +501,16 @@ class Extractor:
                 "time": [], "facts": []}
         item["time"] = self.clocks(node, path, member, lines) or "unknown"
         self.result["events"].append(item)
+        wake_arm = scope["role"] == "sleep-facts" and event in WAKE_ARM_EVENTS
+        wake_result = scope["role"] == "sleep-facts" and event == WAKE_RESULT_EVENT and path == ("details",)
+        wake_input_receipt = (scope["role"] == "sleep-facts" and event == "sleep-steam-input-resume-result"
+                              and path == ("details",))
+        attempt_fields = ()
+        if wake_result:
+            attempt_fields = WAKE_ATTEMPT_FIELDS
+        elif scope["role"] == "current" and event == "snapshot" and not path:
+            attempt_fields = WAKE_ATTEMPT_FIELDS + ("pidWindow",)
+        attempt_path = path + ("attempts",)
 
         def collect(obj, p, level, clocks=None):
             self.nodes += 1
@@ -488,6 +534,14 @@ class Extractor:
                     return
                 own_clocks = self.clocks(obj, p, member, lines)
                 clocks = own_clocks or clocks
+                if attempt_fields and p == attempt_path:
+                    for k in attempt_fields:
+                        value = obj.get(k)
+                        if type(value) is int and value >= 0:
+                            item["facts"].append({"namespace": "attemptCounter", "field": k, "value": value,
+                                                  "source": self.source(member, p+(k,), lines),
+                                                  "timeContext": clocks or "unknown"})
+                    return
                 if p[-2:] == RECORD_PREDICATE_CONTAINER:
                     # Saved bytes/uint32 inputs only; no current branch/return,
                     # Running, input, Continue or recovery verdict follows.
@@ -510,16 +564,26 @@ class Extractor:
                     q = p+(k,)
                     if k in {"truncated", "runningTruncated", "moduleTruncated"} and v is True:
                         self.error("PRODUCER_TRUNCATED", member, lines.get(q), q)
-                    if k in FIELD_GROUP and type(v) in (str, int, float, bool):
+                    group = FIELD_GROUP.get(k)
+                    if wake_result and p == path and k == "feedbackSaved" and type(v) is bool:
+                        group = "reportReceipt"
+                    if wake_input_receipt and p == path and k == "requestDispatched" and type(v) is bool:
+                        group = "dispatchReceipt"
+                    if wake_arm and p == path:
+                        # Legacy values described arming, not an action dispatch.
+                        if k == "repairTriggered" or (k == "observationArmed" and p == ("details",)):
+                            group = "observation" if type(v) is bool else None
+                    if group and type(v) in (str, int, float, bool):
                         if isinstance(v, str) and len(v) > self.limits["scalarChars"]:
                             self.error("SCALAR_LIMIT", member, lines.get(q), q)
                             continue
-                        item["facts"].append({"namespace": FIELD_GROUP[k], "field": k, "value": v,
+                        item["facts"].append({"namespace": group, "field": k, "value": v,
                                               "source": self.source(member, q, lines), "timeContext": clocks or "unknown"})
                     predicate_container = (k == RECORD_PREDICATE_CONTAINER[1] and
                                            p[-1:] == RECORD_PREDICATE_CONTAINER[:1] and isinstance(v, dict))
                     popup_container = k in (OVERLAY_POPUP_CONTAINER, OVERLAY_PROVIDER_CONTAINER) and isinstance(v, dict)
-                    if (k in CONTAINERS or predicate_container or popup_container) and isinstance(v, (dict, list)):
+                    attempt_container = attempt_fields and q == attempt_path and isinstance(v, dict)
+                    if (k in CONTAINERS or predicate_container or popup_container or attempt_container) and isinstance(v, (dict, list)):
                         if k in STAGES and isinstance(v, dict):
                             self.emit(v, q, member, lines, scope, k, level+1)
                         else:
@@ -579,6 +643,8 @@ class Extractor:
             return
         boundary = {field: self.value(data, (field,), (), member, lines)
                     for field in ("generation", "configEpoch", "recordEpoch", "linkSerial")}
+        if role == "current":
+            boundary.update(self.wake_report_boundary(data, member, lines))
         self.emit(data, (), member, lines, {"role": role, "reportBoundary": boundary}, "snapshot")
 
     def parse(self, raw, member, kind, role):
@@ -638,7 +704,13 @@ class Extractor:
             raise ValueError("ZIP64_OR_MULTIDISK_UNSUPPORTED")
         if count > self.limits["members"] or central > self.limits["centralBytes"]:
             raise ValueError("ZIP_DIRECTORY_LIMIT")
-        if at+22+comment != len(tail) or offset+central != size-len(tail)+at:
+        end = at + 22 + comment
+        if end > len(tail) or offset+central != size-len(tail)+at:
+            raise ValueError("INVALID_ZIP_DIRECTORY")
+        padding = tail[end:]
+        # Ordinary field exports can zero-fill their last 10 KiB block.
+        if padding and (comment or size % ZIP_EXPORT_BLOCK_BYTES or
+                        len(padding) >= ZIP_EXPORT_BLOCK_BYTES or any(padding)):
             raise ValueError("INVALID_ZIP_DIRECTORY")
         stream.seek(0)
         return count

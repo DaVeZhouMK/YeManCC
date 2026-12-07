@@ -408,7 +408,7 @@ onBeforeUnmount(() => {
                   <span>{{ selected === 'global' ? '旧配置缺少此栏目的全局数据。当前显示值仅供参考，尚未保存为全局。' : '全局数据待确认；单独设置以当前显示值为起点，不会改写全局。' }}</span>
                   <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" data-key-feedback-own-cue :disabled="blocked" @click="adoptGlobal(module, $event)">采用当前显示值</button>
                 </div>
-                <BootModeFields :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
+                <BootModeFields :scene="selected !== 'global'" :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
               </article>
             </div>
           </main>

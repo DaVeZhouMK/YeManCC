@@ -26,11 +26,27 @@ int wmain(int argc, wchar_t** argv) {
         check(launch.at("errorKind") == "startup-launch" && launch.at("win32Code") == 5, "launch error code");
         check(exportInstallTrace(readCase(L"timeout"), journal).at("errorKind") == "handshake-timeout", "timeout projection");
         check(exportInstallTrace(readCase(L"commit"), journal).at("outcome") == "committed", "commit projection");
+        auto parent = exportInstallTrace(readCase(L"parent-timeout"), journal);
+        check(parent.at("status") == "matched" && parent.at("errorKind") == "parent-exit-unconfirmed" &&
+              parent.at("rollback") == "not-required" && parent.at("relaunch") == "not-attempted" &&
+              parent.at("issues").at("parent-exit") == 1, "parent exit failure projection");
         image.value["path"] = "C:/private/data";
         image.value["message"] = "https://invalid.example/private-token";
         image.value["repairAuthorized"] = true;
         check(exportInstallTrace(image, journal) == out && !out.contains("operationId") &&
               !out.contains("sha256") && !out.contains("authorizedAt"), "private and authority fields are not exported");
+        for (const auto* step : {"recover-ordinary-files", "tdp-stage-ready", "tdp-backup-moved",
+                "retry-locked-files", "retry-locked-exe", "retire-old-input-archive",
+                "confirm-old-input-archive-retired", "tdp-cleanup-backup"}) {
+            auto current = image;
+            current.value["step"] = step;
+            current.value["issues"] = {{"recover-ordinary-files", 1}, {"restore-file-attributes", 2},
+                {"cleanup-ordinary-undo", -1}, {"C:/private/data", 1}};
+            const auto projected = exportInstallTrace(current, journal);
+            check(projected.value("status", "") == "matched" && projected.at("step") == step &&
+                  projected.at("issues") == Json{{"recover-ordinary-files", 1}, {"restore-file-attributes", 2}} &&
+                  projected.dump().find("private") == std::string::npos, step);
+        }
         auto newer = journal;
         newer["authorizedAt"] = 1001;
         check(exportInstallTrace(image, newer) == Json{{"status", "superseded"}}, "same version and operation retried");

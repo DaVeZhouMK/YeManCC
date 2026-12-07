@@ -34,6 +34,19 @@ static void timingCases(){
     auto evicted=overflow.forwarded(oldResume.sequence,oldResume.type,502);need(bool(evicted)&&evicted.tick==0,"diagnostic eviction must not become an admission gate");overflow.complete(evicted,503);
     auto kept=overflow.snapshot();need(kept["recentDeliveries"].size()==8&&kept["diagnosticHistoryEvictions"]==57,"history stays bounded during storm");++cases;
     auto replay=overflow.pendingReplay();need(replay.sequence==65,"existing latest replay is preserved");auto last=overflow.forwarded(replay.sequence,replay.type,504);overflow.complete(last,505);need(!overflow.hasPending()&&!overflow.pendingSuspend(),"overflow replay still releases public fence");++cases;
+    {
+        Dispatch d;
+        const auto wake=d.window(PBT_APMRESUMECRITICAL,100,1000);
+        need(d.activeResumeReceiptTick()==100,"active wake owns its receive tick");
+        for(unsigned i=0;i!=12;++i)
+            d.window(PBT_APMQUERYSUSPEND,101+i,2000+i,Dispatch::QueryDisposition::ObserveOnly);
+        need(d.activeResumeReceiptTick()==100,"diagnostic eviction cannot erase the active wake clock");
+        d.complete(wake,120);
+        need(d.activeResumeReceiptTick()==0,"completed wake cannot lend its clock to another call");
+        const auto suspend=d.window(PBT_APMSUSPEND,121,3000);
+        need(d.activeResumeReceiptTick()==0,"a suspend clock is not a resume clock");
+        d.complete(suspend,122);++cases;
+    }
     Dispatch unknown;auto w=unknown.window(PBT_APMRESUMEAUTOMATIC,1);unknown.complete(w);need(unknown.snapshot()["recentDeliveries"][0]["completedTickMs"].is_null(),"unobserved completion time is unknown");++cases;
     {
         unsigned revocations=0;
@@ -97,6 +110,116 @@ static void timingCases(){
         need(next.type==PBT_APMRESUMECRITICAL&&!next.callback&&next.fileTime100ns==200,"direct window Resume retains original receipt for redelivery");
         direct.complete(direct.forwarded(next.sequence,next.type,5),6);
         need(!direct.pendingSuspend()&&!direct.hasPending(),"direct window redelivery settles both receipts");++cases;
+    }
+    {
+        Dispatch d;Dispatch::Receipt automatic,interactive,queued;
+        d.callback(PBT_APMRESUMEAUTOMATIC,1,[&](auto r){automatic=r;return true;},100);
+        d.callback(PBT_APMRESUMESUSPEND,2,[&](auto r){interactive=r;return false;},200);
+        unsigned posts=0;
+        const auto post=[&](auto receipt){queued=receipt;++posts;return true;};
+        d.scheduleReceiptReplay(post);
+        need(posts==1&&queued.sequence==interactive.sequence,"window fallback must queue the interactive receipt");
+        const auto outer=d.forwarded(automatic.sequence,automatic.type,3);
+        need(outer.sequence==automatic.sequence,"already posted automatic wake can start first");
+        need(!d.forwarded(queued.sequence,queued.type,4),"fallback taken during reentry must defer");
+        d.scheduleReceiptReplay(post);
+        need(posts==1,"no second window fallback while outer receipt is active");
+        d.complete(outer,5);
+        d.scheduleReceiptReplay(post);
+        d.scheduleReceiptReplay(post);
+        need(posts==2&&queued.sequence==interactive.sequence,"deferred window fallback must rearm once after outer completion");
+        const auto delivered=d.forwarded(queued.sequence,queued.type,6);
+        need(delivered.fileTime100ns==200&&delivered.tick==2,"rearmed fallback keeps original wake evidence");
+        d.complete(delivered,7);
+        d.scheduleReceiptReplay(post);
+        need(posts==2&&!d.hasPending()&&!d.forwarded(queued.sequence,queued.type,8),"settled fallback cannot replay");
+        ++cases;
+    }
+    {
+        Dispatch d;Dispatch::Receipt automatic,interactive,replacement;
+        d.callback(PBT_APMRESUMEAUTOMATIC,1,[&](auto r){automatic=r;return true;},100);
+        d.callback(PBT_APMRESUMESUSPEND,2,[&](auto r){interactive=r;return true;},200);
+        unsigned posts=0;
+        const auto refuse=[&](auto){++posts;return false;};
+        d.scheduleReceiptReplay(refuse);
+        const auto outer=d.forwarded(automatic.sequence,automatic.type,3);
+        need(!d.forwarded(interactive.sequence,interactive.type,4),"primary wake defers under the active receipt");
+        d.complete(outer,5);
+        d.scheduleReceiptReplay(refuse);
+        need(posts==1&&d.pendingReplay().sequence==interactive.sequence,"refused fallback remains pending without spinning");
+        d.callback(PBT_APMSUSPEND,6,[&](auto r){replacement=r;return false;},300);
+        d.scheduleReceiptReplay([&](auto r){++posts;return r.sequence==replacement.sequence;});
+        need(posts==2&&d.pendingSuspend()&&d.pendingReplay().sequence==replacement.sequence,
+             "a newer Suspend can use the fallback without releasing the older wake");
+        d.complete(d.forwarded(replacement.sequence,replacement.type,7),8);
+        need(!d.hasPending()&&!d.pendingSuspend()&&!d.forwarded(interactive.sequence,interactive.type,9),
+             "accepted newer Suspend does not restore the old wake");
+        ++cases;
+    }
+    for(const auto disposition:{Dispatch::SuspendDisposition::Ignored,Dispatch::SuspendDisposition::Accepted}){
+        Dispatch d;Dispatch::Receipt wake,suspend,queued;
+        d.callback(PBT_APMRESUMESUSPEND,1,[&](auto r){wake=r;return false;},100);
+        d.callback(PBT_APMSUSPEND,2,[&](auto r){suspend=r;return true;},200);
+        for(unsigned i=0;i!=10;++i)
+            d.window(PBT_APMQUERYSUSPEND,3+i,300+i,Dispatch::QueryDisposition::ObserveOnly);
+        need(!d.forwarded(wake.sequence,wake.type,14)&&d.pendingReplay().sequence==suspend.sequence,
+             "older wake must wait for the newer Suspend disposition");
+        const auto active=d.forwarded(suspend.sequence,suspend.type,15);
+        need(active.sequence==suspend.sequence&&!d.forwarded(wake.sequence,wake.type,16)&&d.pendingSuspend(),
+             "an in-flight Suspend cannot release a quarantined wake");
+        d.complete(active,17,disposition);
+        unsigned posts=0;
+        const auto post=[&](auto receipt){queued=receipt;++posts;return true;};
+        d.scheduleReceiptReplay(post);
+        d.scheduleReceiptReplay(post);
+        if(disposition==Dispatch::SuspendDisposition::Ignored){
+            need(posts==1&&queued.sequence==wake.sequence&&d.pendingSuspend(),
+                 "ignored Suspend restores one fallback and keeps the fence until wake completion");
+            const auto restored=d.forwarded(queued.sequence,queued.type,18);
+            need(restored.sequence==wake.sequence&&restored.tick==1&&restored.fileTime100ns==100&&restored.callback,
+                 "restored wake below the claim watermark preserves original evidence after diagnostic eviction");
+            d.complete(restored,19);
+        }else need(posts==0,"accepted Suspend permanently discards the pre-boundary wake");
+        need(!d.pendingSuspend()&&!d.hasPending()&&!d.forwarded(wake.sequence,wake.type,20),
+             "settled wake cannot be delivered again in either Suspend disposition");
+        ++cases;
+    }
+    {
+        Dispatch d;Dispatch::Receipt staleWake,firstSuspend,currentWake,duplicateSuspend,queued;
+        const auto failed=[&](ULONG type,Dispatch::Sequence tick,Dispatch::Receipt& saved){
+            d.callback(type,tick,[&](auto r){saved=r;return false;},100*tick);
+        };
+        failed(PBT_APMRESUMECRITICAL,1,staleWake);
+        failed(PBT_APMSUSPEND,2,firstSuspend);
+        const auto active=d.forwarded(firstSuspend.sequence,firstSuspend.type,3);
+        need(active.sequence==firstSuspend.sequence,"first Suspend must be active before nested ingress");
+        failed(PBT_APMRESUMEAUTOMATIC,4,currentWake);
+        failed(PBT_APMSUSPEND,5,duplicateSuspend);
+        const auto query=d.window(PBT_APMQUERYSUSPEND,6,600,Dispatch::QueryDisposition::ObserveOnly);
+        need(query.queryObserveOnly&&!d.forwarded(currentWake.sequence,currentWake.type,7),
+             "diagnostic Query cannot release a wake during nested Suspend delivery");
+        d.complete(active,8,Dispatch::SuspendDisposition::Accepted);
+        unsigned posts=0;
+        const auto post=[&](auto receipt){queued=receipt;++posts;return true;};
+        d.scheduleReceiptReplay(post);
+        need(posts==1&&queued.sequence==duplicateSuspend.sequence&&d.pendingSuspend(),
+             "second Suspend receives its own classification before releasing the wake");
+        const auto duplicate=d.forwarded(queued.sequence,queued.type,9);
+        need(duplicate.sequence==duplicateSuspend.sequence,"second Suspend enters the handler");
+        d.complete(duplicate,10,Dispatch::SuspendDisposition::Ignored);
+        d.scheduleReceiptReplay(post);
+        d.scheduleReceiptReplay(post);
+        need(posts==2&&queued.sequence==currentWake.sequence&&d.pendingSuspend(),
+             "ignored duplicate restores only the wake after the accepted Suspend");
+        need(!d.forwarded(staleWake.sequence,staleWake.type,11),"older critical wake remains revoked");
+        const auto restored=d.forwarded(queued.sequence,queued.type,12);
+        need(restored.sequence==currentWake.sequence&&restored.tick==4&&restored.fileTime100ns==400,
+             "restored automatic wake keeps its original receipt");
+        d.complete(restored,13);
+        d.scheduleReceiptReplay(post);
+        need(posts==2&&!d.hasPending()&&!d.pendingSuspend()&&
+             !d.forwarded(currentWake.sequence,currentWake.type,14),"restored wake settles once and releases the fence");
+        ++cases;
     }
     {
         Dispatch superseded;Dispatch::Receipt oldSuspend,replacement;

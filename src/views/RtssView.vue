@@ -12,6 +12,7 @@ import {
   rtssRunning,
   setRtssLimit,
   toggleRtss,
+  captureRtssOverlayPower,
   readOverlayLayout,
   setOverlayLayout,
   readRtssZoom,
@@ -29,6 +30,7 @@ import {
 } from '@/bridge/yeman';
 import { detectGame, getCurrentGame, isGameStatusCurrent, subscribeGameStatus, subscribeGameTargetReadiness, type DetectedGame } from '@/bridge/gamedetect';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 
 const rtssOn = ref(false);
 const monOn = ref(false);
@@ -55,6 +57,7 @@ interface PendingRtssRequest {
   epoch: number;
   noGameRevision: number | null;
   effectsStarted: boolean;
+  power: ReturnType<typeof captureRtssOverlayPower>;
   accepted?: () => void;
   reset?: { opener: HTMLElement; openOrigin: KeyFeedbackScope | null; approval?: { origin: KeyFeedbackScope | null } };
 }
@@ -74,7 +77,8 @@ function rtssPageCurrent(epoch: number): boolean {
     getUiVisibilityState().visible;
 }
 function rtssRequestCurrent(request: PendingRtssRequest): boolean {
-  return pendingRtssRequest === request && rtssPageCurrent(request.epoch);
+  if (pendingRtssRequest !== request || !rtssPageCurrent(request.epoch)) return false;
+  try { request.power.check(); return true; } catch { return false; }
 }
 function rtssNoGameCurrent(request: PendingRtssRequest): boolean {
   return rtssRequestCurrent(request) && request.noGameRevision !== null &&
@@ -128,10 +132,13 @@ function onRtssBack(event: Event): void {
   event.preventDefault();
   dismissRtssRequest(captureKeyFeedbackGamepadPower(), gameWaitCancel.value ?? undefined);
 }
-function beginRtssRequest(action: PendingRtssAction, accepted?: () => void): PendingRtssRequest {
+function beginRtssRequest(action: PendingRtssAction, accepted?: () => void): PendingRtssRequest | null {
   cancelGameWatch();
+  let power: ReturnType<typeof captureRtssOverlayPower>;
+  try { power = captureRtssOverlayPower(); }
+  catch { errMsg.value = '电源状态未就绪，未执行 RTSS 关闭或复位。'; return null; }
   const request: PendingRtssRequest = {
-    action, epoch: rtssRequestEpoch, noGameRevision: null, effectsStarted: false, accepted,
+    action, epoch: rtssRequestEpoch, noGameRevision: null, effectsStarted: false, accepted, power,
   };
   pendingRtssRequest = request;
   // Invalidation counters only: no independent facts, selector or timer.
@@ -139,6 +146,20 @@ function beginRtssRequest(action: PendingRtssAction, accepted?: () => void): Pen
     subscribeGameStatus(() => { ++rtssGameRevision; }),
     subscribeGameTargetReadiness(() => { ++rtssGameRevision; }),
   ];
+  const retirePower = () => {
+    if (pendingRtssRequest !== request) return;
+    try { request.power.check(); } catch {
+      errMsg.value = request.effectsStarted
+        ? '电源状态已变化，RTSS 操作结果未确认。'
+        : '电源状态已变化，已取消等待中的 RTSS 操作。';
+      cancelGameWatch();
+    }
+  };
+  const stopPower = onSharedPowerLifecycle(retirePower, {
+    observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck: retirePower,
+  });
+  if (pendingRtssRequest !== request) { stopPower(); return null; }
+  stopRtssObservations.push(stopPower);
   return request;
 }
 async function guardGameRunning(request: PendingRtssRequest): Promise<boolean> {
@@ -213,7 +234,8 @@ async function toggleRtssOn(enable: boolean, accepted: () => void) {
   if (busy.value || !rtssPageCurrent(rtssRequestEpoch)) return;
   errMsg.value = '';
   if (!enable) {
-    await doToggleRtssOff(beginRtssRequest('stopRtss', accepted));
+    const request = beginRtssRequest('stopRtss', accepted);
+    if (request) await doToggleRtssOff(request);
   } else {
     cancelGameWatch();
     const epoch = rtssRequestEpoch;
@@ -235,7 +257,7 @@ async function doToggleRtssOff(request: PendingRtssRequest) {
     if (await guardGameRunning(request)) return;
     requireRtssNoGame(request);
     request.effectsStarted = true; // Never replay an uncertain dispatched effect.
-    await toggleRtss(false, async () => rtssNoGameCurrent(request), true);
+    await toggleRtss(false, async () => rtssNoGameCurrent(request), true, request.power);
     requireRtssNoGame(request);
     rtssOn.value = false;
     request.accepted?.();
@@ -291,19 +313,40 @@ async function toggleMonitor(enable: boolean, accepted: () => void) {
 // RTSS OSD 缩放：拖动结束（commit）后才下发，与程序内其它滑块一致（拖动中不写，延迟生效）。
 // OSD 缩放无需像电源方案那样等 2 秒激活——写入 + 重载后 RTSS 实时读取，游戏内监控即时缩放。
 let zoomTimer: number | null = null;
+let zoomRequest: AbortController | null = null;
+function cancelZoomRequest() {
+  if (zoomTimer !== null) window.clearTimeout(zoomTimer);
+  zoomTimer = null;
+  zoomRequest?.abort();
+  zoomRequest = null;
+  zoomHint.value = '';
+}
 function onZoomCommit(z: number) {
+  cancelZoomRequest();
   zoomPct.value = z;
   const ratio = Math.round(z / 20); // 百分比 → ZoomRatio 整数
-  if (zoomTimer !== null) window.clearTimeout(zoomTimer);
+  const request = new AbortController();
+  let power: ReturnType<typeof captureRtssOverlayPower>;
+  try { power = captureRtssOverlayPower(request.signal); }
+  catch { errMsg.value = '电源状态未就绪，未保存 OSD 缩放。'; return; }
+  zoomRequest = request;
+  const checkPower = () => {
+    if (zoomRequest !== request) return false;
+    try { power.check(); return true; }
+    catch { errMsg.value = '电源状态已变化，OSD 缩放未确认。'; return false; }
+  };
   zoomTimer = window.setTimeout(() => {
     zoomTimer = null;
+    if (!checkPower()) return;
     errMsg.value = '';
-    setRtssZoom(ratio)
+    setRtssZoom(ratio, power)
       .then(() => {
+        if (!checkPower()) return;
         zoomHint.value = 'OSD 缩放已更新，游戏中监控即时生效';
-        setTimeout(() => (zoomHint.value = ''), 4000);
+        setTimeout(() => { if (zoomRequest === request) zoomHint.value = ''; }, 4000);
       })
       .catch((e) => {
+        if (!checkPower()) return;
         errMsg.value = 'OSD 缩放设置失败：' + (e as Error).message;
       });
   }, 500);
@@ -325,6 +368,7 @@ async function toggleTaskSafe(name: string, on: boolean, key: TaskKey) {
 function resetAll(event: MouseEvent) {
   if (busy.value || confirmingReset.value || gameRunningWarn.value || !rtssPageCurrent(rtssRequestEpoch)) return;
   const request = beginRtssRequest('reset');
+  if (!request) return;
   request.reset = { opener: event.currentTarget as HTMLElement, openOrigin: captureKeyFeedbackPopupActivation(event) };
   void prepareReset(request);
 }
@@ -364,20 +408,21 @@ async function doReset(request: PendingRtssRequest) {
     request.effectsStarted = true;
     ++overlayRevision;
     const current = async () => rtssNoGameCurrent(request);
-    await toggleRtss(false, current, true);
+    await toggleRtss(false, current, true, request.power);
     requireRtssNoGame(request);
     rtssOn.value = false;
-    if (!await setRtssLimit(0, () => rtssNoGameCurrent(request))) throw Error('未确认清除锁帧');
+    if (!await setRtssLimit(0, () => rtssNoGameCurrent(request), undefined, request.power.powerScope, false,
+      request.power.publicationRevision)) throw Error('未确认清除锁帧');
     requireRtssNoGame(request);
-    await saveFps('ac', 0);
+    await saveFps('ac', 0, request.power);
     requireRtssNoGame(request);
-    await saveFps('dc', 0);
+    await saveFps('dc', 0, request.power);
     requireRtssNoGame(request);
     // Original global reset only; dedicated records remain independent.
-    if (await toggleBootRtss(false) !== false) throw Error('未确认关闭 RTSS 启动任务');
+    if (await toggleBootRtss(false, request.power) !== false) throw Error('未确认关闭 RTSS 启动任务');
     requireRtssNoGame(request);
     tasks.bootRtss = false;
-    await setOverlayLayout('off', undefined, current);
+    await setOverlayLayout('off', undefined, current, request.power);
     requireRtssNoGame(request);
     monOn.value = false;
     // A confirmed request can also resume after its own dialog closed to wait for a game.
@@ -420,7 +465,7 @@ onMounted(() => {
   rtssPageActive = true;
   window.addEventListener('ipc:gamepad-back', onRtssBack);
   stopUiVisibility = onUiVisibilityChange(({ visible }) => {
-    if (!visible) cancelGameWatch();
+    if (!visible) { cancelGameWatch(); cancelZoomRequest(); }
     // Showing the page cannot revive a cancelled destructive request.
   });
 });
@@ -431,14 +476,14 @@ onActivated(() => {
 onDeactivated(() => {
   rtssPageActive = false;
   cancelGameWatch();
-  if (zoomTimer !== null) { window.clearTimeout(zoomTimer); zoomTimer = null; }
+  cancelZoomRequest();
 });
 onUnmounted(() => {
   rtssPageDisposed = true;
   window.removeEventListener('ipc:gamepad-back', onRtssBack);
   rtssPageActive = false;
   cancelGameWatch();
-  if (zoomTimer !== null) { window.clearTimeout(zoomTimer); zoomTimer = null; }
+  cancelZoomRequest();
   stopUiVisibility?.();
   stopUiVisibility = null;
 });

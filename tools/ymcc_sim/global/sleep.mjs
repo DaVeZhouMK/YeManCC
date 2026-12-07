@@ -55,7 +55,9 @@ export function getSleepAdapters(repoRoot, { identityOnly = false, selectedIds }
     // This existing test includes a separate policy model. It is a source
     // contract only and must not be counted as executing the native sleep task.
     adapter('task-policy-source', 'Native sleep policy source contract (includes illustrative model)',
-      'typescript', 'tools/sleep_task_policy_selftest.ts', ['native/main.cpp'], { scope: 'source-contract' }),
+      'typescript', 'tools/sleep_task_policy_selftest.ts',
+      ['native/main.cpp', 'native/sleep_resume_classification_native.inc', 'native/sleep_retry_budget.h'],
+      { scope: 'source-contract' }),
     adapter('replay-and-resume-regression', 'Whitelist replay and actual product rejection regression',
       'node', 'tools/ymcc_sim/global/sleep.test.mjs',
       ['tools/ymcc_sim/global/sleep.mjs', 'src/bridge/powerResume.ts', 'native/main.cpp']),
@@ -92,10 +94,52 @@ const EVENTS = Object.freeze([
   'sleep-orphan-recovery-start', 'sleep-orphan-recovery-complete', 'display-idle-state',
 ]);
 const EVENT_SET = new Set(EVENTS);
+const RECEIPT_EVENTS = new Set(['s0-user-wake-accepted', 'sleep-request-dispatch', 'sleep-request-route-result']);
 const DEFAULTS = Object.freeze({ maxBytes: 8 * 1024 * 1024, maxLines: 50000, maxLineBytes: 65536, rapidWakeMs: 5000 });
 const BOUNDS = { maxBytes: [1, 64 * 1024 * 1024], maxLines: [1, 200000], maxLineBytes: [1, 1024 * 1024], rapidWakeMs: [0, 60000] };
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
+const positive = value => integer(value) && value > 0;
+// FILETIME exceeds JS's safe integer range. Check shape only; never use the
+// rounded value to compare, join, deduplicate, or report events.
+const fileTimeShape = value => Number.isInteger(value) && value > 0 && value < 2 ** 64;
+
+function observeReceipt(event, detail, counts) {
+  if (!positive(detail.generation)) return false;
+  if (event === 's0-user-wake-accepted') {
+    if (detail.eventFileTime100ns === 0) counts.userWakeAcceptedWithoutOriginalTimeRows++;
+    else if (fileTimeShape(detail.eventFileTime100ns)) counts.userWakeAcceptedRows++;
+    else return false;
+  } else if (event === 'sleep-request-dispatch') {
+    // Legacy rows had neither field and are still not API-call receipts.
+    if ((detail.phase !== undefined || detail.apiCalled !== undefined) &&
+        (detail.phase !== 'before-final-veto' || detail.apiCalled !== false)) return false;
+    counts.dispatchPreflightRows++;
+  } else {
+    if (detail.hibernate !== false || !Array.isArray(detail.attempts) || detail.attempts.length > 2) return false;
+    let called = 0, accepted = 0;
+    const targets = new Set(), serials = new Set();
+    for (const step of detail.attempts) {
+      if (!isRecord(step) || !['modern-standby', 'sleep'].includes(step.target) || targets.has(step.target) ||
+          typeof step.invoked !== 'boolean') return false;
+      targets.add(step.target);
+      const call = step.apiCall;
+      if (call === null) continue;
+      if (!step.invoked || !isRecord(call) || !positive(call.callSerial) || serials.has(call.callSerial) ||
+          call.generation !== detail.generation || !integer(call.notificationSequence) ||
+          !fileTimeShape(call.preflightFileTime) || !fileTimeShape(call.returnedFileTime) ||
+          typeof call.accepted !== 'boolean' || !integer(call.win32Error) || call.win32Error > 0xffffffff ||
+          (call.accepted && call.win32Error !== 0)) return false;
+      serials.add(call.callSerial);
+      called++;
+      if (call.accepted) accepted++;
+    }
+    counts.routeResultRows++;
+    counts.apiCallReceipts += called;
+    counts.apiAcceptedReceipts += accepted;
+  }
+  return true;
+}
 
 function settings(options) {
   if (!isRecord(options) || Object.keys(options).some(key => ![...Object.keys(DEFAULTS), 'requiredScenarios'].includes(key))) {
@@ -134,16 +178,19 @@ function report(config) {
     claims: { productLogicExecuted: false, operatingSystemSleepPerformed: false, physicalHardwareValidated: false,
       installedApplicationExercised: false, fullApplicationValidated: false },
     limits: { ...config },
-    counts: { lines: 0, records: 0, recognized: 0, ignored: 0, malformed: 0, invalidFields: 0,
+    counts: { lines: 0, records: 0, recognized: 0, ignored: 0, supplementalRows: 0, malformed: 0, invalidFields: 0,
       missingTimestamps: 0, unknownTargetStates: 0, duplicateRecords: 0, joinedNotifications: 0, outOfOrderTimestamps: 0,
       generationRegressions: 0, suspendEdges: 0, resumeEdges: 0, cancelEdges: 0, pairedCycles: 0,
       unpairedResumeEdges: 0, incompleteCycles: 0, rapidCycles: 0 },
     eventCounts: Object.fromEntries(EVENTS.map(event => [event, 0])), matrix: [],
+    receiptCounts: { userWakeAcceptedRows: 0, userWakeAcceptedWithoutOriginalTimeRows: 0, dispatchPreflightRows: 0, routeResultRows: 0,
+      apiCallReceipts: 0, apiAcceptedReceipts: 0 },
     boundaries: [
       'OBSERVATION_ONLY_NOT_PRODUCT_EXECUTION', 'LOCAL_WALL_CLOCK_NOT_MONOTONIC',
       'S3_NOT_IDENTIFIABLE_FROM_NATIVE_BROADCASTS', 'REQUESTED_MODE_NOT_PHYSICAL_SLEEP_TYPE',
       'LOG_EOF_NOT_PROOF_OF_PROCESS_CRASH', 'NO_RAW_LOG_VALUES_OR_PATHS_EXPORTED',
       'RAPID_WAKE_REQUIRES_KNOWN_COMPATIBLE_GENERATIONS',
+      'RECEIPTS_NOT_DEDUPLICATED_OR_JOINED', 'API_ACCEPTANCE_NOT_SLEEP_ENTRY',
       'NO_OS_SLEEP_OR_INSTALLED_HOST_OR_INPUT_VALIDATION',
     ],
   };
@@ -202,6 +249,12 @@ export async function replaySleepLog(filePath, options = {}) {
       let row;
       try { row = JSON.parse(line); } catch { counts.malformed++; continue; }
       counts.records++;
+      // Supplemental receipts are independent of the legacy broadcast matrix.
+      if (isRecord(row) && RECEIPT_EVENTS.has(row.event)) {
+        if (isRecord(row.details) && observeReceipt(row.event, row.details, out.receiptCounts)) counts.supplementalRows++;
+        else counts.invalidFields++;
+        continue;
+      }
       if (!isRecord(row) || typeof row.event !== 'string' || !EVENT_SET.has(row.event)) { counts.ignored++; continue; }
       const event = row.event;
       // sgRecordFact nests details; appendNativeLifecycleLog flattens them.

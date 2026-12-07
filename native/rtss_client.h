@@ -235,7 +235,7 @@ static json nativeRtssLoadOverlay(const std::wstring& dir, const std::string& la
     }
     const auto config=(fspath::path(dir)/L"Plugins/Client/OverlayEditor.cfg").wstring();
     nativeRtssRequireCurrent(current);
-    const auto prepared=ymcc::rtssprofiletext::normalize(config,[&](const std::wstring&path,const std::string&bytes){nativeRtssRequireCurrent(current);return sgWriteFileAtomic(path,bytes);},current);
+    const auto prepared=ymcc::rtssprofiletext::normalize(config,[&](const std::wstring&path,const std::string&bytes){return sgWriteFileAtomicFlags(path,bytes,true,nullptr,current);},current);
     if(!prepared.ok)return json{{"ok",false},{"error","RTSS 模板配置准备失败，未加载新模板"},{"errorCode",prepared.code},{"win32Error",prepared.error},{"path",W2U(config)}};
     static std::atomic<std::uint32_t> next{static_cast<std::uint32_t>(GetTickCount()) | 1u};
     packet.requestId = ++next;

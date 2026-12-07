@@ -18,16 +18,6 @@ export interface ShortcutActionFeedback {
   presentation: { fullscreen: true; leftMonitor: true };
 }
 
-const visibleTransitions = new Set([
-  'window.summon', 'window.hideToTray', 'os.openTouchKeyboard',
-  'os.returnDesktop', 'os.switchProgram', 'input.frontendButton',
-]);
-export function shouldPresentShortcutFeedback(actionId: string, state: ShortcutFeedbackState): boolean {
-  if (actionId === 'mouse.toggle') return false;
-  // Failed requests have no visible outcome. Preserve their readable error.
-  return state === 'failed' || (!visibleTransitions.has(actionId) && !actionId.startsWith('keyboard.'));
-}
-
 export function normalizeShortcutActionFeedback(raw: unknown, now = Date.now()): ShortcutActionFeedback | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Partial<ShortcutActionFeedback>;
@@ -37,7 +27,6 @@ export function normalizeShortcutActionFeedback(raw: unknown, now = Date.now()):
       !Number.isSafeInteger(value.occurredAtUnixMs) || !Number.isSafeInteger(value.expiresAtUnixMs) || !Number.isSafeInteger(value.powerGeneration)) return null;
   const occurredAtUnixMs = value.occurredAtUnixMs!, expiresAtUnixMs = value.expiresAtUnixMs!;
   if (value.powerGeneration! < 0 || occurredAtUnixMs > now + 1000 || expiresAtUnixMs <= now || expiresAtUnixMs <= occurredAtUnixMs || expiresAtUnixMs - occurredAtUnixMs > 10000) return null;
-  if (!shouldPresentShortcutFeedback(value.actionId, value.state!)) return null;
   const result: ShortcutActionFeedback = {
     schemaVersion: 1, id: value.id, actionId: value.actionId, origin: value.origin!, state: value.state!,
     title: value.title, message: value.message, occurredAtUnixMs, expiresAtUnixMs, powerGeneration: value.powerGeneration!,

@@ -6,7 +6,7 @@ const fanReadbackNames=['fan-readback-sequence','fan-readback-coalesced','fan-re
 const inputReadNames=['held-input-preparation','held-input-global-read','held-input-saved-read','held-input-saved-read-same-wheel','settling-input-cas'];
 const settingsActionReadNames=['held-action-settings','held-tdp-final-settings','held-action-shared-settings'];
 const utilityAndPerfReadNames=['held-monitor-preflight','held-monitor-after-save','held-steam-preflight','held-steam-after-submit','held-performance-capability','held-performance-snapshot','held-tdp-capability'];
-const sleepArgs=process.argv.slice(3),allowedBoundaryNames=['same-scope-readmission','pending-active','pending-summon','held-power','held-settings','summon-readback-first','summon-readback-held-power','held-checkpoint','held-create','missing-ready','duplicate-ready','held-fan-power',...fanReadbackNames,'held-action-power','action-readback-first','held-input-power','held-utility-power','settling-performance',...inputReadNames,...settingsActionReadNames,...utilityAndPerfReadNames];
+const sleepArgs=process.argv.slice(3),allowedBoundaryNames=['same-scope-readmission','pending-active','pending-summon','incomplete-ready','held-power','held-settings','summon-readback-first','summon-readback-held-power','held-checkpoint','held-create','missing-ready','duplicate-ready','held-fan-power',...fanReadbackNames,'held-action-power','action-readback-first','held-input-power','held-utility-power','settling-performance',...inputReadNames,...settingsActionReadNames,...utilityAndPerfReadNames];
 if(sleepArgs.some(arg=>arg!=='--exercise-development'&&arg!=='--sleep-lifecycle-only'&&!arg.startsWith('--sleep-boundary='))||sleepArgs.filter(arg=>arg==='--sleep-lifecycle-only').length>1||sleepArgs.filter(arg=>arg.startsWith('--sleep-boundary=')).length>1||sleepArgs.some(arg=>arg.startsWith('--sleep-boundary=')&&(!sleepArgs.includes('--sleep-lifecycle-only')||!allowedBoundaryNames.includes(arg.slice('--sleep-boundary='.length)))))throw Error('Unknown or unsupported exact radial sleep selection');
 let toolScope;try{toolScope=beginRadialHostTools(root,process.argv[2]);}catch(error){const report={pass:false,status:'BLOCKED',reason:'RADIAL_HOST_TOOL_AUTHORITY_UNAVAILABLE',error:error.message,checks:0,hardwareWrites:0,installedApplicationMutated:false};if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));console.error(JSON.stringify(report));process.exit(7);}
 const {build}=require(toolScope.authority.compilerEntry);
@@ -28,7 +28,7 @@ async function advanceHeartbeat(ms){const end=heartbeatClock+ms;for(;;){const ne
 
 // The real preference/normalization/testing contract uses only this process's repository and storage terminals.
 const originalStorage=globalThis.localStorage,storage=new Map();globalThis.localStorage={getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,String(value)),removeItem:key=>storage.delete(key)};
-state.sections={ui:{}};state.testingAck=true;state.testingRequests=[];
+state.sections={ui:{}};state.testingAck=true;state.testingRequests=[];state.rejectNextDisable=false;
 const sourceHashes=toolScope.sourceHashes,hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 let checks=0,phase='default-admission',finalReport;
 process.on('uncaughtExceptionMonitor',error=>{const output=process.argv[2];if(output)fs.writeFileSync(output,JSON.stringify({pass:false,checks,phase,error:error.stack,sourceHashes,toolScope:toolScope.report,hardwareWrites:0,installedApplicationMutated:false},null,2));});
@@ -70,7 +70,7 @@ state.model.pages[0].items[4]={id:'settings',label:'设置',action:'page.setting
 const inputPage=defaultRadialSettings().pages[0];inputPage.id='input-test';inputPage.items.forEach(item=>{if(!item.action.startsWith('input.'))item.id='input-fixture-'+item.id;item.children?.forEach(child=>child.id='input-fixture-'+child.id)});state.model.pages.push(inputPage);state.model.pages[0].items[2]={id:'monitor',label:'监控',action:'page.monitor',enabled:true};
 const utilityPage=defaultRadialSettings().pages[0];utilityPage.id='utility-test';utilityPage.items.forEach(item=>{item.id='utility-'+item.id;item.children?.forEach(child=>child.id='utility-'+child.id)});state.model.pages.push(utilityPage);
 state.nativePower=()=>({phase:state.ready?'ready':'suspending',generation:state.power,suspendSerial:state.suspendSerial,inputReady:state.ready,hardwareWritesAllowed:state.hardwareWritesAllowed,notificationPending:state.notificationPending,known:state.known,publicationRevision:state.publicationRevision,observedNotificationSequence:state.publicationRevision});
-state.invoke=async(cmd,args)=>{if(cmd==='power.lifecycle')return state.nativePower();if(cmd==='radial.testing.configure'){state.testingRequests.push(structuredClone(args));return {ok:!args.enabled||state.testingAck,enabled:!!args.enabled&&state.testingAck,reason:'fixture native admission refused'};}state.calls.push({cmd,args});if(cmd==='radial.create'){const receipt={id:state.created.length+1,nonce:args.nonce};state.created.push({receipt,args});if(state.delay)await state.delay.promise;return receipt;}if(cmd==='radial.result'){state.results.push(args);return true;}if(cmd==='radial.close'){state.closed.push(args);return true;}return true;};
+state.invoke=async(cmd,args)=>{if(cmd==='power.lifecycle')return state.nativePower();if(cmd==='radial.testing.configure'){state.testingRequests.push(structuredClone(args));const failedDisable=!args.enabled&&state.rejectNextDisable;if(failedDisable)state.rejectNextDisable=false;return {ok:!failedDisable&&(!args.enabled||state.testingAck),enabled:!!args.enabled&&state.testingAck,reason:'fixture native admission refused'};}state.calls.push({cmd,args});if(cmd==='radial.create'){const receipt={id:state.created.length+1,nonce:args.nonce};state.created.push({receipt,args});if(state.delay)await state.delay.promise;return receipt;}if(cmd==='radial.result'){state.results.push(args);return true;}if(cmd==='radial.close'){state.closed.push(args);return true;}return true;};
 const nativePowerTransition=ready=>{state.ready=ready;state.hardwareWritesAllowed=ready;state.notificationPending=false;state.publicationRevision++;emit('power.lifecycleChanged',state.nativePower());};
 const invokeOrdinary=state.invoke;
 state.invoke=(cmd,args,options)=>{
@@ -94,9 +94,21 @@ const check=(v)=>{assert.ok(v);checks++;};
 const defaultGateChecks=checks;
 phase='public-contract-refusal';
 state.testingAck=false;await assert.rejects(setRadialTestingPreference(true),/fixture native admission refused/);check(!isRadialTestingEnabled());check(state.handlers.size===0&&state.calls.length===0&&state.created.length===0);
-await setRadialTestingPreference(false);check(!isRadialTestingEnabled());
+state.rejectNextDisable=true;
+const beforeOffRetry=state.testingRequests.length;
+await assert.rejects(setRadialTestingPreference(false),/fixture native admission refused/);
+await syncRadialTestingPreference();check(!isRadialTestingEnabled());
+assert.deepEqual(state.testingRequests.slice(beforeOffRetry),[{enabled:false},{enabled:false}]);checks++;
+phase='public-contract-repeat-disabled';
+const settledOffCount=state.testingRequests.length;
+await Promise.all([syncRadialTestingPreference(),syncRadialTestingPreference(),syncRadialTestingPreference()]);
+assert.equal(state.testingRequests.length,settledOffCount,'An acknowledged disable must not repeat native cleanup');checks++;
 phase='public-contract-admission';
 state.testingAck=true;await setRadialTestingPreference(true);check(isRadialTestingEnabled()&&getUiSetting('radialTestingEnabled'));check(state.testingRequests.some(value=>value.enabled===true));
+const beforeSecondOff=state.testingRequests.length;
+await setRadialTestingPreference(false);
+assert.deepEqual(state.testingRequests.slice(beforeSecondOff),[{enabled:false}]);checks++;
+await setRadialTestingPreference(true);check(isRadialTestingEnabled());
 // Explicit menu data is local to the original memory settings terminal.
 state.model.enabled=true;
 host=startRadialHost(router);
@@ -146,6 +158,7 @@ let request=0;
 async function intent(itemId,extra={}){const before=state.results.length,id='request-'+(++request),now=Date.now();const body={requestId:id,itemId,revision:state.model.revision,issuedAt:now,expiresAt:now+5000,...extra};emit('radial.intent',{...owner,intent:body});await until(()=>state.results.length>before);return {outcome:state.results.at(-1).result,body};}
 const sleepBoundaryNames=allowedBoundaryNames;
 const sleepResults=[];
+const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve,entered:false};};
 async function sleepFlush(){for(let n=0;n<180;n++)await Promise.resolve();await new Promise(resolve=>originalSetTimeout(resolve,2));}
 async function exerciseSleepBoundaries(){
  host.stop();await sleepFlush();
@@ -157,7 +170,6 @@ async function exerciseSleepBoundaries(){
  const isClosed=current=>state.closed.some(row=>row.wheelId===current.wheelId&&row.nonce===current.nonce);
  let requestId=0;
  const sendIntent=(current,itemId,extra={})=>{const now=Date.now(),id='sleep-'+(++requestId);emit('radial.intent',{...current,intent:{requestId:id,itemId,revision:state.model.revision,issuedAt:now,expiresAt:now+4000,...extra}});return id;};
-const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve,entered:false};};
  for(const name of selected){
   phase='sleep-'+name;let held=null,heldFrame,refuseFrame,stopEarlier;
   const invoke=state.invoke;
@@ -202,6 +214,18 @@ const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);re
     await closeCurrent(current);pending();await sleepFlush();
     emit('radial.summon-request',{source:'settings'});await sleepFlush();
     assert.equal(state.created.length,createdBefore,'unadmitted Ready must reject a fresh radial summon');ready();await sleepFlush();
+   }else if(name==='incomplete-ready'){
+    const incomplete={...state.nativePower(),publicationRevision:undefined};
+    held=deferred();state.powerRead=held;
+    const id=sendIntent(current,'settings');await until(()=>held.entered);
+    held.resolve(incomplete);await until(()=>state.results.some(row=>row.result.requestId===id)||state.windows.length!==windowsBefore);
+    assert.equal(state.windows.length,windowsBefore,'an incomplete direct receipt must not open a page');
+    assert.equal(state.results.find(row=>row.result.requestId===id)?.result.ok,false);
+    await closeCurrent(current);
+    held=deferred();state.powerRead=held;
+    emit('radial.summon-request',{source:'settings'});await until(()=>held.entered);
+    held.resolve(incomplete);await sleepFlush();
+    assert.equal(state.created.length,createdBefore,'an incomplete direct receipt must not create a wheel');
    }else if(name==='held-power'||name==='held-settings'){
     await closeCurrent(current);held=deferred();const captured=state.nativePower();
     if(name==='held-power')state.powerRead=held;else state.settingsRead=held;
@@ -300,6 +324,7 @@ const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);re
     const old=monitor?selectUtility('monitor.templates',newTemplate):steam?selectUtility('steam.controls','bigpicture'):selectPerf(16);
     await until(()=>held.entered||getResult(old));assert(held.entered,'expected to reach the selected real action read');
     assert.equal(state.utility.calls.length,before+(post?1:0));assert.equal(state.writes.length,writes);
+    assert.equal(cueFor(old).length,steam&&post?1:0,'Steam acceptance precedes the held read; preflight has no cue');
     const next=publish();await sleepFlush();
     assert.equal(getResult(old)?.ok,false,'retired utility or performance read must release the wheel before its return');
     assert.equal(isClosed(current),false);
@@ -313,11 +338,12 @@ const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);re
      assert.equal(receipt.utilityChoice,monitorChoice);assert.equal(receipt.utilityRevision,monitorRevision);
      assert.equal(getResult(old)?.utilityRevision,undefined,'retired monitor selection does not carry audio authority');
     }
+    if(steam)assert.equal(cueFor(successor).length,1);
     held.resolve();emit('power.lifecycleChanged',prior);await sleepFlush();
     const expectedCalls=monitor?(post?['template:'+newTemplate,'template:'+oldTemplate]:['template:'+newTemplate]):steam?(post?['bigpicture:123','stop:123']:['stop:123']):[];
     assert.deepEqual(state.utility.calls.slice(before),expectedCalls);
     assert.equal(getResult(old)?.feedbackProof,undefined,'retired utility cannot confirm after a power notification');
-    assert.equal(cueFor(old).length,steam&&post?1:0,'Steam acceptance precedes the held read; preflight has no cue');
+    assert.equal(cueFor(old).length,steam&&post?1:0,'retiring an old read never replays its cue');
     assert.deepEqual(state.writes.slice(writes).map(row=>row.patch.tdp),utility?[]:[18]);
     assert.equal(getSharedPowerLifecycle().observedNotificationSequence,next.observedNotificationSequence);
     await closeCurrent(current);
@@ -326,12 +352,10 @@ const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);re
    }else if(settingsActionReadNames.includes(name)){
     const getResult=id=>state.results.find(r=>r.result.requestId===id)?.result;
     const frame=()=>state.calls.findLast(c=>c.cmd==='radial.frame'&&c.args.wheelId===current.wheelId&&c.args.frame.tdp.available);
-    if(steam)assert.equal(cueFor(successor).length,1);
     await until(frame);await sleepFlush();
     const prior=state.nativePower(),oldSettings=structuredClone(state.model),writes=state.writes.length;
     const shared=name==='held-action-shared-settings';
     held=deferred();held.shared=shared;held.skip=name==='held-tdp-final-settings'?1:0;state.settingsRead=held;
-    assert.equal(cueFor(old).length,steam&&post?1:0,'retiring an old read never replays its cue');
     state.ack=true;
     const old=sendIntent(current,'tdp',{value:16});await until(()=>held.entered||getResult(old));
     assert.equal(held.entered,true,'fixture must reach the selected settings checkpoint');
@@ -624,21 +648,9 @@ try{
  const utilityCount=state.utility.calls.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.utility.calls.length===utilityCount);
  result=await intent('utility-monitor',{utilityChoice:'stop',utilityRevision:utilityFrame('monitor.templates').sourceRevision});check(!result.outcome.ok&&state.utility.calls.length===utilityCount);
  result=await intent('utility-steam',{utilityChoice:'bigpicture',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&result.outcome.applied&&state.utility.calls.includes('bigpicture:123'));
- result=await intent('utility-steam',{utilityChoice:'stop',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&result.outcome.pending&&!result.outcome.applied&&state.utility.calls.includes('stop:123'));
- const old=owner,power=state.nativePower();
- const sourceEdge={known:true,ac:false,generation:power.generation,revision:2,suspendSerial:power.suspendSerial,observedNotificationSequence:power.observedNotificationSequence};
- const stopSource=module.exports.startForegroundPowerSourceRefresh(()=>assert.fail('hidden fixture must not perform a foreground AC/DC read'));
- try{
-  emit('power.sourceChanged',{...sourceEdge,observedNotificationSequence:sourceEdge.observedNotificationSequence-1});
-  await sleepFlush();assert(!state.closed.some(c=>c.wheelId===old.wheelId),'old AC/DC receipt must not close the current wheel');
-  emit('power.sourceChanged',sourceEdge);await until(()=>state.closed.some(c=>c.wheelId===old.wheelId));
-  emit('power.sourceChanged',sourceEdge);await sleepFlush();check(state.closed.filter(c=>c.wheelId===old.wheelId).length===1);
- }finally{stopSource();}
- let release;state.delay={promise:new Promise(r=>release=r)};const before=state.created.length;emit('radial.summon-request',{source:'shortcut'});await until(()=>state.created.length>before);const late=state.created.at(-1).receipt;host.stop();release();await until(()=>state.closed.some(c=>c.wheelId===late.id&&c.nonce===late.nonce));check(true);
- check([...state.handlers.values()].every(v=>v.size===0));
  check(cueFor(result.body.requestId).length===1&&cueFor(result.body.requestId)[0].result.utilityChoice==='bigpicture');
  result=await intent('utility-steam',{utilityChoice:'bigpicture',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&cueFor(result.body.requestId).length===0);
- await exerciseSleepBoundaries();
+ result=await intent('utility-steam',{utilityChoice:'stop',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&result.outcome.pending&&!result.outcome.applied&&state.utility.calls.includes('stop:123'));
  check(cueFor(result.body.requestId).length===1&&cueFor(result.body.requestId)[0].result.utilityChoice==='stop');
  // Keep the original result immediate, while a newer explicit operation retires the OFF audio ticket.
  result=await intent('fanControls',{fanChoice:'aggressive',fanRevision:fanRevision()});check(result.outcome.ok);await until(()=>state.fan.ready);await advanceHeartbeat(2000);await sleepFlush();
@@ -659,6 +671,18 @@ try{
  }finally{sleepingOff.resolve();}
  await sleepFlush();check(cueFor(beforeSleep.body.requestId).length===0);
  nativePowerTransition(true);owner=await summon();
+ const old=owner,power=state.nativePower();
+ const sourceEdge={known:true,ac:false,generation:power.generation,revision:2,suspendSerial:power.suspendSerial,observedNotificationSequence:power.observedNotificationSequence};
+ const stopSource=module.exports.startForegroundPowerSourceRefresh(()=>assert.fail('hidden fixture must not perform a foreground AC/DC read'));
+ try{
+  emit('power.sourceChanged',{...sourceEdge,observedNotificationSequence:sourceEdge.observedNotificationSequence-1});
+  await sleepFlush();assert(!state.closed.some(c=>c.wheelId===old.wheelId),'old AC/DC receipt must not close the current wheel');
+  emit('power.sourceChanged',sourceEdge);await until(()=>state.closed.some(c=>c.wheelId===old.wheelId));
+  emit('power.sourceChanged',sourceEdge);await sleepFlush();check(state.closed.filter(c=>c.wheelId===old.wheelId).length===1);
+ }finally{stopSource();}
+ let release;state.delay={promise:new Promise(r=>release=r)};const before=state.created.length;emit('radial.summon-request',{source:'shortcut'});await until(()=>state.created.length>before);const late=state.created.at(-1).receipt;host.stop();release();await until(()=>state.closed.some(c=>c.wheelId===late.id&&c.nonce===late.nonce));check(true);
+ check([...state.handlers.values()].every(v=>v.size===0));
+ await exerciseSleepBoundaries();
  finalReport={pass:true,checks,defaultGateChecks,sleepBoundaries:sleepResults,selectedSleepNames:sleepBoundaryNames,heartbeat:{virtualTime:true,idleObservationMs:120000,idleCallbacks:idleCallbackDelta,normalPeriodMs:2000,slowReadPeakInFlight:1,ownedTimersAfterStop:heartbeatTimers.size},sourceHashes,toolScope:toolScope.report,gateContract:'Actual uiSettings -> setRadialTestingPreference -> syncRadialTestingPreference -> inert native receipt -> actual testingState; no environment bypass or direct ref write',actualConsumer:'src/radial/host.ts',performanceProvider:'memory fixture; real schedule writer separately covered by continuous_performance_selftest',hardwareWrites:0,installedApplicationMutated:false};
  }
 }finally{host.stop();await setRadialTestingPreference(false);assert.equal(isRadialTestingEnabled(),false,'Public contract restores default-closed admission');for(const [input,digest]of Object.entries(sourceHashes))assert.equal(hash(path.join(root,input)),digest,'Source changed: '+input);verifyRadialHostTools(toolScope);if(finalReport){finalReport.restoredAdmissionClosed=true;finalReport.testingRequests=state.testingRequests;const output=process.argv[2];if(output)fs.writeFileSync(output,JSON.stringify(finalReport,null,2));console.log(JSON.stringify({pass:true,checks,defaultGateChecks,restoredAdmissionClosed:true}));}globalThis.setInterval=originalSetInterval;globalThis.clearInterval=originalClearInterval;globalThis.setTimeout=originalSetTimeout;globalThis.clearTimeout=originalClearTimeout;globalThis.localStorage=originalStorage;delete globalThis.__radialHostFixture;}

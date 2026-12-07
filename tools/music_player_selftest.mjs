@@ -19,8 +19,10 @@ async function check(name, test) {
   cases.push(name);
 }
 
-function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true } = {}) {
-  const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [] };
+function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true, openFolder, setFolder, getState, readDir } = {}) {
+  const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [], writes: [] };
+  let power = { key: 'ready-1' };
+  const powerListeners = new Map();
   let randomValue = 0.8;
   let audio;
   let rejectPlay = false;
@@ -57,32 +59,191 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
   const state = { enabled, folder: 'C:/fixture/music', baseUrl: 'https://music-assets.invalid/', mode, volume: 0.35 };
   const api = {
     music: {
-      get: async () => { calls.get++; return state; },
-      setFolder: async () => state,
+      get: async signal => { calls.get++; return getState ? getState(signal, state) : state; },
+      setFolder: async (picked, signal) => { calls.writes.push(picked); return setFolder ? setFolder(picked, signal) : state; },
       setMode: async value => { calls.modes.push(value); return { mode: value }; },
       setVolume: async () => {},
     },
-    fs: { readDir: async () => names.map(name => ({ isFile: true, name })) },
-    dialog: { openFolder: async () => { calls.folder++; return enabled ? state.folder : null; } },
+    fs: { readDir: async (_path, options) => readDir ? readDir(options?.signal) : names.map(name => ({ isFile: true, name })) },
+    dialog: { openFolder: async signal => { calls.folder++; return openFolder ? openFolder(signal) : enabled ? state.folder : null; } },
   };
   const math = Object.create(Math);
   math.random = () => { calls.random++; return randomValue; };
   const module = { exports: {} };
   vm.runInNewContext(code, {
-    module, exports: module.exports, Audio: FakeAudio, Math: math,
+    module, exports: module.exports, Audio: FakeAudio, Math: math, AbortController,
     window: { location: { reload() { calls.reload++; } } },
     require(name) {
       if (name === 'vue') return vue;
       if (name === './api') return api;
+      if (name === './ipc') return { isNativeRuntime: true };
+      if (name === './powerLifecycleState') return {
+        getSharedPowerLifecycle: () => power,
+        sharedPowerOperationKey: state => state?.key,
+        onSharedPowerLifecycle(listener, options) { powerListeners.set(listener, options); return () => powerListeners.delete(listener); },
+      };
       throw new Error('Unexpected import ' + name);
     },
   });
   return {
-    music: module.exports, audio, calls,
+    music: module.exports, get audio() { return audio; }, calls,
+    power(key) { power = { key }; for (const listener of [...powerListeners.keys()]) listener(power); },
+    recheck() { for (const options of [...powerListeners.values()]) options?.onReadyRecheck?.(power); },
     random(value) { randomValue = value; },
     rejectPlay(value) { rejectPlay = value; },
   };
 }
+
+for (const stage of ['settings', 'directory']) {
+  await check(`Music initialization releases held ${stage} and resumes from current Ready`, async () => {
+    const reads = [];
+    const hold = (signal, result) => {
+      if (reads.length) return result;
+      return new Promise(resolve => reads.push({signal, resolve}));
+    };
+    const f = fixture({
+      getState: (signal, state) => stage === 'settings' ? hold(signal, state) : state,
+      readDir: signal => stage === 'directory' ? hold(signal, [{isFile: true, name: 'Current.mp3'}]) : [{isFile: true, name: 'Current.mp3'}],
+    });
+    let retired = false;
+    const initial = f.music.initMusic().then(() => { retired = true; });
+    await new Promise(setImmediate);
+    assert.equal(reads.length, 1);
+    if (stage === 'directory') {
+      f.power(undefined);
+      await new Promise(setImmediate);
+      assert.equal(f.calls.get, 1, 'suspended work does not read');
+    }
+    f.power('ready-2');
+    await new Promise(setImmediate);
+    assert.equal(reads[0].signal?.aborted, true, 'old IPC is canceled without its reply');
+    assert.equal(retired, true, 'old initialization waiters are released');
+    assert.equal(f.calls.get, 2, 'new Ready resumes initialization without a click');
+    assert.deepEqual(Array.from(f.music.tracks.value), ['Current.mp3']);
+    reads[0].resolve(stage === 'settings' ? {enabled: false, mode: 'sequential'} : [{isFile: true, name: 'Stale.mp3'}]);
+    await initial;
+    await new Promise(setImmediate);
+    assert.deepEqual(Array.from(f.music.tracks.value), ['Current.mp3']);
+    assert.equal(f.music.mode.value, 'random');
+    f.power('ready-2');
+    assert.equal(f.calls.get, 2, 'duplicate Ready does not reload music');
+    assert.deepEqual(f.calls.writes, []);
+  });
+}
+
+for (const nestedReady of [true, false]) {
+  await check(`Music initialization keeps the newer power receipt during abort (${nestedReady ? 'Ready' : 'Suspend'})`, async () => {
+    let resolveFirst;
+    const f = fixture({getState: (signal, state) => {
+      if (f.calls.get !== 1) return state;
+      signal.addEventListener('abort', () => f.power(nestedReady ? 'ready-3' : undefined), {once:true});
+      return new Promise(resolve => { resolveFirst = resolve; });
+    }});
+    const old = f.music.initMusic();
+    f.power('ready-2');
+    await old;
+    await new Promise(setImmediate);
+    assert.equal(f.calls.get, nestedReady ? 2 : 1, 'the outer Ready cannot start a superseded read');
+    assert.equal(f.music.hasFolder.value, nestedReady, 'only the latest Ready can initialize music');
+    resolveFirst({enabled:false,mode:'sequential'});
+    if (!nestedReady) f.power('ready-3');
+    await new Promise(setImmediate);
+    assert.equal(f.calls.get, 2);
+    assert.equal(f.music.hasFolder.value, true);
+    assert.equal(f.music.mode.value, 'random');
+    assert.deepEqual(f.calls.writes, []);
+  });
+}
+
+for (const recovery of ['in-flight', 'settled', 'persistent']) {
+  await check(`Same-scope Ready confirmation recovers music initialization (${recovery})`, async () => {
+    let rejectFirst;
+    let reads = 0;
+    const f = fixture({
+      getState: (_signal, state) => {
+        if (++reads === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+        if (reads === 2 && recovery === 'persistent') throw new Error('still unavailable');
+        return state;
+      },
+    });
+    f.power(undefined);
+    await f.music.initMusic();
+    f.power('ready-2');
+    if (recovery === 'in-flight') {
+      f.recheck();
+      f.recheck();
+      assert.equal(f.calls.get, 1, 'confirmation does not start a concurrent read');
+    }
+    rejectFirst(new Error('temporarily unavailable'));
+    await new Promise(setImmediate);
+    if (recovery !== 'in-flight') {
+      assert.equal(f.calls.get, 1, 'no retry without a public confirmation');
+      f.recheck();
+    }
+    await new Promise(setImmediate);
+    assert.equal(f.calls.get, 2, 'same-scope confirmation retries the failed read');
+    f.recheck();
+    await new Promise(setImmediate);
+    assert.equal(f.calls.get, 2, 'same-scope retry budget is not renewed');
+    if (recovery === 'persistent') {
+      f.power('ready-3');
+      await new Promise(setImmediate);
+      assert.equal(f.calls.get, 3, 'new Ready still starts initialization');
+    }
+    assert.equal(f.music.hasFolder.value, true);
+    assert.deepEqual(f.calls.writes, []);
+    assert.equal(f.audio, undefined);
+  });
+}
+
+for (const explicitSuspend of [true, false]) {
+  await check(`An old music picker cannot lock or write after ${explicitSuspend ? 'Suspend and Ready' : 'coalesced Ready'}`, async () => {
+    const pending = [];
+    const f = fixture({openFolder: signal => new Promise(resolve => pending.push({signal, resolve}))});
+    const old = f.music.chooseFolder();
+    if (explicitSuspend) {
+      f.power(undefined);
+      await f.music.chooseFolder();
+      assert.equal(pending.length, 1);
+    }
+    f.power('ready-2');
+    const next = f.music.chooseFolder();
+    assert.equal(pending.length, 2);
+    assert.equal(pending[0].signal.aborted, true);
+    pending[0].resolve('C:/old');
+    await old;
+    await f.music.chooseFolder();
+    assert.equal(pending.length, 2, 'old finally must not release the next picker');
+    assert.deepEqual(f.calls.writes, []);
+    pending[1].resolve('C:/fixture/music');
+    await next;
+    assert.deepEqual(f.calls.writes, ['C:/fixture/music']);
+  });
+}
+
+await check('An old save acknowledgement cannot reload or replace the new music choice', async () => {
+  const pending = [];
+  let picked = 'C:/old';
+  const f = fixture({openFolder: async () => picked, setFolder: (path, signal) =>
+    new Promise(resolve => pending.push({path, signal, resolve}))});
+  const old = f.music.chooseFolder();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 1);
+  f.power('ready-2');
+  assert.equal(pending[0].signal.aborted, true);
+  picked = 'C:/new';
+  const next = f.music.chooseFolder();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 2);
+  const receipt = (folder, reloadRecommended) => ({enabled: true, folder, baseUrl: 'https://music-assets.invalid/', reloadRecommended});
+  pending[1].resolve(receipt(picked, false));
+  await next;
+  pending[0].resolve(receipt('C:/old', true));
+  await old;
+  assert.equal(f.music.folder.value, picked);
+  assert.equal(f.calls.reload, 0);
+  assert.deepEqual(f.calls.writes, ['C:/old', 'C:/new']);
+});
 
 await check('Restore saved random mode without auto-playing; first start chooses a random song', async () => {
   const f = fixture();
@@ -90,8 +251,7 @@ await check('Restore saved random mode without auto-playing; first start chooses
   assert.equal(f.music.mode.value, 'random');
   assert.equal(f.music.index.value, 0);
   assert.equal(f.music.playing.value, false);
-  assert.equal(f.audio.src, '');
-  assert.equal(f.audio.playCalls, 0);
+  assert.equal(f.audio, undefined);
   f.music.togglePlay();
   assert.equal(f.music.index.value, 2);
   assert.equal(f.music.currentName.value, 'Song 3.mp3');
@@ -206,7 +366,7 @@ await check('A single track starts safely; an empty folder never assigns a bogus
   await empty.music.initMusic();
   empty.music.togglePlay();
   assert.equal(empty.music.index.value, -1);
-  assert.equal(empty.audio.playCalls, 0);
+  assert.equal(empty.audio, undefined);
   assert.equal(empty.calls.random, 0);
   assert.equal(empty.music.error.value, '没有可播放的曲目');
 });
@@ -217,8 +377,29 @@ await check('Without a configured folder, start opens folder selection rather th
   f.music.togglePlay();
   await Promise.resolve();
   assert.equal(f.calls.folder, 1);
-  assert.equal(f.audio.playCalls, 0);
+  assert.equal(f.audio, undefined);
   assert.equal(f.calls.random, 0);
+});
+
+await check('Idle controls do not allocate audio; first playback inherits state and reuses the element', async () => {
+  const f = fixture();
+  await f.music.initMusic();
+  assert.equal(f.music.volume.value, 0.35);
+  f.music.pause();
+  f.music.stop();
+  f.music.setVolume(0.42);
+  f.music.toggleMute();
+  assert.equal(f.audio, undefined);
+  f.music.togglePlay();
+  const first = f.audio;
+  assert.equal(first.volume, 0.42);
+  assert.equal(first.muted, true);
+  f.music.setVolume(0.5);
+  assert.equal(first.muted, false);
+  assert.equal(f.music.muted.value, false);
+  f.music.stop();
+  f.music.togglePlay();
+  assert.equal(f.audio, first);
 });
 
 await check('A rejected play can be retried without unexpectedly selecting another random song', async () => {

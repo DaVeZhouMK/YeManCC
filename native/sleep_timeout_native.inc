@@ -321,6 +321,11 @@ static void sgSleepTimeoutRetireClassification(const char* reason,unsigned long 
 static bool sgSleepTimeoutDeferClassification() {
     const auto generation=currentPowerGeneration();
     if(!sgResumeClassificationHeld(generation))return false;
+    const auto now=sgNowFileTime();
+    if((g_sgSleepTimeoutWindow.requested||g_sgSleepTimeoutWindow.due(now))&&
+       !g_sgSleepTimeoutWindow.canDispatchAt(now)){
+        sgSleepTimeoutRetireClassification("timeout-dispatch-window-expired",generation);return true;
+    }
     if(g_sgSleepTimeoutClassificationGeneration!=generation||g_sgSleepTimeoutClassificationOrigin!=g_sgSleepTimeoutWindow.origin){
         if(!ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,g_sgSleepTimeoutClassificationPower)||
            (g_sgSleepTimeoutClassificationPower.flags&ymcc::sleeppower::kNotificationPending)){
@@ -360,6 +365,10 @@ static void sgSleepTimeoutClassificationComplete(unsigned long long generation) 
         return;
     }
     const auto now=sgNowFileTime();
+    if(now<origin){
+        try{sgSleepTimeoutRetireClassification("classification-return-clock-rollback",generation);}catch(...){}
+        return;
+    }
     if((g_sgSleepTimeoutWindow.requested||g_sgSleepTimeoutWindow.due(now))&&
        !g_sgSleepTimeoutWindow.canDispatchAt(now)){
         try{sgSleepTimeoutRetireClassification("timeout-dispatch-window-expired",generation);}catch(...){}
@@ -407,6 +416,9 @@ static void sgSleepTimeoutStop(const char* reason) noexcept {
 static ULONGLONG sgSleepTimeoutOriginalIntent() {
     return g_sgSleepTimeoutWindow.active()?g_sgSleepTimeoutWindow.origin:0;
 }
+static ULONGLONG sgSleepTimeoutOwnedOriginalIntent() {
+    return g_sgSleepTimeoutGeneration==currentPowerGeneration() ? sgSleepTimeoutOriginalIntent() : 0;
+}
 static bool sgSleepTimeoutOvertakenByNativeSuspend(ULONGLONG origin) {
     if(!origin||g_sgSleepTimeoutReentry.adopted||
        g_sleepPowerDispatch.observedSleepBoundarySequence()==g_sgSleepTimeoutOriginalNativeBoundary)return false;
@@ -432,6 +444,8 @@ static bool sgSleepTimeoutCurrent() {
         (inherited==0||inherited==origin)&&
         !sgSleepTimeoutOvertakenByNativeSuspend(origin)&&
         g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)<=ownedEntry&&
+        // Unlike wake retry, timeout has no classified exit to compare against.
+        !sgUnclassifiedKernelExitSupersedes(origin,origin)&&
         !sgUserWakeCancelsSleepIntent(origin,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire))&&
         !sgSleepTimeoutSuccessAfter(origin)&&
         (!g_sgSleepTimeoutAdoptedEntry||!sgSleepTimeoutSuccessAfter(g_sgSleepTimeoutAdoptedEntry));
@@ -463,17 +477,21 @@ static bool sgSleepTimeoutDispatchPermitted() {
 static void sgSleepTimeoutArm(int reason,ULONGLONG original) {
     // Only original physical-button506 Reason1 can arm this independent feature.
     // Programmatic506, lid/idle, screen-off, S4 and unknown actions cannot arm it.
-    if(reason!=1||!original||!g_guardEnabled||!g_sgRetrySleepTimeout||
-        g_exitRequested.load(std::memory_order_acquire)||
-        g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire)!=original||
-        g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire)!=original||
-        sgPowerButtonSleepMode()!=SgSleepMode::S3)return;
+    if(reason!=1||!original)return;
+    const auto generation=currentPowerGeneration();
+    const auto originCurrent=[&]{return generation==currentPowerGeneration()&&g_guardEnabled&&g_sgRetrySleepTimeout&&
+        !g_exitRequested.load(std::memory_order_acquire)&&
+        g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire)==original&&
+        g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire)==original&&
+        g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)<=original;};
+    // Original entry callbacks can advance while the applicable action is read.
+    if(!originCurrent()||sgPowerButtonSleepMode()!=SgSleepMode::S3||!originCurrent())return;
     const auto now=sgNowFileTime();
     if(sgUserWakeCancelsSleepIntent(original,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire))||
        sgSleepTimeoutSuccessAfter(original))return;
     if(!g_sgSleepTimeoutWindow.arm(original,now))return;
     sgSleepTimeoutClearReentry();
-    g_sgSleepTimeoutGeneration=currentPowerGeneration();
+    g_sgSleepTimeoutGeneration=generation;
     g_sgSleepTimeoutOriginalNativeBoundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
     g_sgSleepTimeoutEvidenceEndTick=g_sgSleepTimeoutEvidenceEntry=0;
     g_sgSleepTimeoutPendingExitTick=g_sgSleepTimeoutPendingSuccessorExit=0;
@@ -525,6 +543,7 @@ static const char* sgSleepTimeoutEvidenceVeto() {
        g_sleepPowerDispatch.observedSleepBoundarySequence()!=g_sgSleepTimeoutOriginalNativeBoundary)return "new-native-suspend";
     if(sgUserWakeCancelsSleepIntent(origin,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire)))return "manual-wake";
     if(sgSleepTimeoutSuccessfulExitTime()>=origin)return "hibernate-or-s4";
+    if(sgUnclassifiedKernelExitSupersedes(origin,origin))return "unclassified-kernel-exit";
     const auto inherited=g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire);
     if((inherited&&inherited!=origin)||g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire)!=origin||
        g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)>=origin)return "new-or-closed-human-intent";
@@ -609,7 +628,20 @@ static void sgSleepTimeoutTick() {
     if(g_hwnd)KillTimer(g_hwnd,SG_SLEEP_TIMEOUT_TIMER_ID);
     if(g_sgSleepTimeoutObservation.waiting&&!sgSleepTimeoutResolveObservation())return;
     if(!g_sgSleepTimeoutWindow.waiting)return;
-    if(!sgSleepTimeoutCurrent()||sgPowerButtonSleepMode()!=SgSleepMode::S3||!sgSleepTimeoutCurrent()) {
+    const bool checkedButtonAction=sgSleepTimeoutCurrent();
+    const auto waitForDeadline=[](ULONGLONG now){
+        const auto wait=(std::max)(1ULL,static_cast<ULONGLONG>(g_sgSleepTimeoutWindow.remainingMs(now)));
+        if(!g_hwnd||!SetTimer(g_hwnd,SG_SLEEP_TIMEOUT_TIMER_ID,static_cast<UINT>(wait),nullptr))
+            sgSleepTimeoutStop("timer-registration-failed");
+    };
+    if(checkedButtonAction){
+        const auto now=sgNowFileTime();
+        if(now<g_sgSleepTimeoutWindow.origin){sgSleepTimeoutStop("clock-rollback");return;}
+        // A queued timer can belong to an older arm of the same timer ID.
+        if(!g_sgSleepTimeoutWindow.due(now)){waitForDeadline(now);return;}
+    }
+    const auto buttonMode=checkedButtonAction?sgPowerButtonSleepMode():SgSleepMode::Unknown;
+    if(!checkedButtonAction||buttonMode!=SgSleepMode::S3||!sgSleepTimeoutCurrent()) {
         if(sgSleepTimeoutDeferReentryPublication())return;
         if(sgSleepTimeoutWaitForContinuationEvidence(sgNowFileTime()))return;
         const auto origin=g_sgSleepTimeoutWindow.origin;
@@ -618,16 +650,15 @@ static void sgSleepTimeoutTick() {
             {"originalHumanIntent100ns",origin},{"newerOriginalEntry",g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)>ownedEntry},
             {"originalEntryHadSleep",g_sgKernelCycles.entered(origin,currentPowerGeneration(),SG_S0_ENTRY_FAILURE_WINDOW_MS)},
             {"systemWakeAfterIntent",sgSleepTimeoutSuccessfulExitTime()>=origin},
+            {"buttonActionAtDeadline",!checkedButtonAction?json(nullptr):json(
+                buttonMode==SgSleepMode::S3?"sleep":buttonMode==SgSleepMode::S4?"hibernate":"unknown-or-non-sleep")},
             {"hardVeto",veto?json(veto):json(nullptr)},{"powerActionAuthorized",false},{"mandatoryEvidence",true}});}catch(...){}
         sgSleepTimeoutStop("intent-setting-wake-or-success-veto");return;
     }
     const auto now=sgNowFileTime();
     if(now<g_sgSleepTimeoutWindow.origin){sgSleepTimeoutStop("clock-rollback");return;}
     if(!g_sgSleepTimeoutWindow.due(now)) {
-        const auto wait=(std::max)(1ULL,static_cast<ULONGLONG>(g_sgSleepTimeoutWindow.remainingMs(now)));
-        if(!g_hwnd||!SetTimer(g_hwnd,SG_SLEEP_TIMEOUT_TIMER_ID,static_cast<UINT>(wait),nullptr))
-            sgSleepTimeoutStop("timer-registration-failed");
-        return;
+        waitForDeadline(now);return;
     }
     // An overdue timer can arrive with resume broadcasts. Preserve their
     // existing classification instead of racing a delayed human507.

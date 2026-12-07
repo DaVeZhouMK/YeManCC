@@ -16,6 +16,22 @@ static void gameOverlaySurfaceRecord(const char* phase,const json& facts=json::o
     appendNativeLifecycleLog("game-overlay-surface",data);
     }catch(...){}
 }
+static void gameOverlaySurfaceDismiss(const char* entrypoint,const char* reason) noexcept {
+    const auto binding=g_gameOverlay.snapshot();
+    if(!binding)return;
+    const auto started=std::chrono::steady_clock::now();
+    gameOverlayStop(reason);
+    const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-started).count();
+    // Keep the request attributable without sampling DWM or enumerating
+    // windows before the user can see the dismissal.
+    try{
+        appendNativeLifecycleLog("game-overlay-surface",{{"phase","hide-request"},
+            {"entrypoint",entrypoint},{"reason",reason},{"dismissUs",elapsed},{"recordedAfterDispatch",true},
+            {"pointerInteractive",binding->pointerInteractive},
+            {"presentation",{{"overlay",{{"session",binding->session},{"power",binding->power}}}}}});
+    }catch(...){}
+}
 // Independent monitor-style HWND on the existing UI thread. The original main
 // HWND stays hidden and its ordinary show/focus callbacks never host this view.
 static ymcc::gameoverlayinput::PanelReceiver g_gameOverlayPanel;
@@ -42,15 +58,21 @@ static bool gameOverlaySurfacePeerOccluded() noexcept {
 static bool gameOverlaySurfaceRestore(){
     const HWND surface=g_gameOverlaySurface;
     if(!surface)return true;
+    using Clock=std::chrono::steady_clock;
+    const auto started=Clock::now();
     g_gameOverlaySurfaceReturnPending=false;
     g_gameOverlayPanel.close();
     g_mainWebViewComposition.setBackgroundInput(false);
     if(g_ctrl)g_ctrl->put_IsVisible(FALSE);
-    ShowWindow(surface,SW_HIDE);
+    if(IsWindowVisible(surface))ShowWindow(surface,SW_HIDE);
     const bool treeRestored=g_gameOverlayDisplayTree.restore();
+    const auto retargetStarted=Clock::now();
     if(!treeRestored)gameOverlaySurfaceRecord("display-child-restore-incomplete");
     const HRESULT restored=g_mainWebViewComposition.retarget(g_hwnd);
-    gameOverlaySurfaceRecord("surface-return",{{"originalParentRestored",SUCCEEDED(restored)},{"hresult",static_cast<std::int64_t>(restored)}});
+    const auto retargetFinished=Clock::now();
+    gameOverlaySurfaceRecord("surface-return",{{"originalParentRestored",SUCCEEDED(restored)},{"hresult",static_cast<std::int64_t>(restored)},
+        {"prepareReturnUs",std::chrono::duration_cast<std::chrono::microseconds>(retargetStarted-started).count()},
+        {"retargetUs",std::chrono::duration_cast<std::chrono::microseconds>(retargetFinished-retargetStarted).count()}});
     if(FAILED(restored)||!treeRestored||(!DestroyWindow(surface)&&IsWindow(surface))){
         g_gameOverlaySurfaceReturnPending=true;
         return false;
@@ -159,6 +181,9 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                     LR"((()=>{document.getElementById('ymcc-visibility-probe')?.remove();const b=document.createElement('div');b.id='ymcc-visibility-probe';b.textContent='鼠标 / 触摸验证 · 手柄隔离未就绪 · Ctrl+Alt+F10 收回';b.style.cssText='position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#102433;color:#bce2ff;border:1px solid #64b3ee;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none';document.body.appendChild(b)})())":
                     LR"((()=>{document.getElementById('ymcc-visibility-probe')?.remove();const b=document.createElement('div');b.id='ymcc-visibility-probe';b.textContent='鼠标 / 触摸 / 手柄交互验证 · Ctrl+Alt+F10 收回';b.style.cssText='position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#102433;color:#bce2ff;border:1px solid #64b3ee;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none';document.body.appendChild(b)})())",nullptr);
             }else{
+                // Carrier already hid the display; withdraw the separate hit
+                // surface before focus, isolation or renderer cleanup.
+                g_gameOverlayPanel.hide();
                 const auto cause = std::string_view(reason ? reason : "");
                 const bool presented = g_keyFeedbackPresentedOverlay == display;
                 if(presented) g_keyFeedbackPresentedOverlay=nullptr;
@@ -187,7 +212,8 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         },
         []{return g_gameOverlayDisplayTree.protect();},
         []{return g_gameOverlayPanel.synchronize();},
-        []{return gameOverlaySurfacePeerOccluded();}
+        []{return gameOverlaySurfacePeerOccluded();},
+        true // The independent surface never becomes an ordinary window.
     });
     if(begun && !observation && IsWindowVisible(display)) {
         if(returnBinding->originalUiInput)desktopMousePresentationChanged();

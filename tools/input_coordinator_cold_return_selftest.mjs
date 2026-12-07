@@ -21,7 +21,7 @@ if(options.sharedRecord){
  if(selection.startsWith('durable-write-'))assert(inside(options.sharedRecord,out)&&!fs.existsSync(options.sharedRecord),'durable writer requires a fresh owned output record');
  else assert(fs.existsSync(options.sharedRecord)&&fs.lstatSync(options.sharedRecord).isFile()&&!fs.lstatSync(options.sharedRecord).isSymbolicLink(),'durable reader requires explicit existing private record');
 }
-const started=performance.now(),preparation=prepareColdSources({repo,out,selection,configurations:variants.map(v=>v.name)});
+const started=performance.now(),preparation=await prepareColdSources({repo,out,selection,configurations:variants.map(v=>v.name)});
 const {snapshot,records,primary,prepared,localLeaves,generated,coldStruct}=preparation;tools.push(...preparation.toolInputs);
 const sourceToolPolicy='CURRENT_CANONICAL_SOURCE_BOUND_PREPARATION_V2';
 const historicalFreeze=path.resolve(repo,'../../../Build/Validation/VirtualController-Lifecycle-20261019/player-switch-lock12/cold-runtime-tools131/SOURCE-FREEZE131.json');

@@ -5,8 +5,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import Toggle from '@/components/Toggle.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import {computed,ref,reactive,onMounted,onUnmounted,onActivated,onDeactivated,inject,watch,type Ref} from 'vue';
-import {taskExists,toggleTask,searchState,openSearchFolder,readBootMirrorState,toggleBootMirror,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
-import {shell} from '@/bridge/api';
+import {taskExists,toggleTask,searchState,openSearchFolder,openStartupTaskTool,readBootMirrorState,setBootMirrorPreference,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
 import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeStartup} from '@/bridge/desktopModeStartup';
 import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup} from '@/bridge/networkAccelerationStartup';
@@ -14,6 +13,7 @@ import {readSettingsSection,saveSettingsSection,saveFanBootPreference} from '@/b
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
 import {captureKeyFeedbackControlChange,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
 const desktopBootOn=ref(false),bootOn=ref(false),fanControlOnBoot=ref(false),rtssBootOn=ref(false),steamCommunityBoot=ref(false);
+const desktopBootKnown=ref(false);
 const steamOverlayOnBoot=ref(true);
 const gameBarControllerOn=ref(false),gameBarControllerKnown=ref(false);
 const hardwareGpuSchedule=ref(false),gpuScheduleKnown=ref(false),gpuScheduleReadFailed=ref(false);
@@ -24,6 +24,7 @@ const gpuScheduleDescription=computed(()=>{
 const tasks=reactive({energyStar:false,cleanMem:false});type TaskKey=keyof typeof tasks;
 const searchSt=ref<'hidden'|'trimmed'|'full'>('full');
 const busy=ref(false),errMsg=ref(''),taskToolsMsg=ref('');
+const bootRetry = ref<boolean | null>(null);
 let startupFeedbackEpoch=0;
 let fanBootSettingRevision=0,desktopBootSettingRevision=0,networkBootSettingRevision=0,steamOverlayBootRevision=0,gameBarControllerRevision=0,refreshRevision=0;
 async function safeExists(name:string){return taskExists(name).catch(()=>false);}
@@ -71,7 +72,7 @@ watch(busy,value=>{
 },{flush:'sync'});
 async function readRefresh(){
  const revision=++refreshRevision,fanRevision=fanBootSettingRevision,desktopRevision=desktopBootSettingRevision,networkRevision=networkBootSettingRevision,overlayRevision=steamOverlayBootRevision,gameBarRevision=gameBarControllerRevision;
- const results=await Promise.allSettled([safeExists('节能-能源之星'),safeExists('内存-开机自动内存清理并关闭'),readNetworkAccelerationStartup(),searchState(),readBootMirrorState(),readBootRtssState(),readSettingsSection<{fanControl?:boolean;steamOverlayOnBoot?:boolean}>('startupDesired'),readHardwareGpuSchedule(),safeExists(DESKTOP_MODE_BOOT_TASK),readGameBarControllerEnabled()]);
+ const results=await Promise.allSettled([safeExists('节能-能源之星'),safeExists('内存-开机自动内存清理并关闭'),readNetworkAccelerationStartup(),searchState(),readBootMirrorState(),readBootRtssState(),readSettingsSection<{fanControl?:boolean;steamOverlayOnBoot?:boolean}>('startupDesired'),readHardwareGpuSchedule(),taskExists(DESKTOP_MODE_BOOT_TASK),readGameBarControllerEnabled()]);
  if(revision!==refreshRevision||!canRefresh()||busy.value)return;
  const [energy,memory,community,search,boot,rtss,fan,gpu,desktop,gameBar]=results;
  if(energy.status==='fulfilled')tasks.energyStar=energy.value;if(memory.status==='fulfilled')tasks.cleanMem=memory.value;
@@ -81,30 +82,47 @@ async function readRefresh(){
  if(overlayRevision===steamOverlayBootRevision&&fan.status==='fulfilled')steamOverlayOnBoot.value=fan.value.steamOverlayOnBoot===undefined||fan.value.steamOverlayOnBoot===true;
  if(gpu.status==='fulfilled'){hardwareGpuSchedule.value=gpu.value;gpuScheduleKnown.value=true;gpuScheduleReadFailed.value=false;}
  else{gpuScheduleKnown.value=false;gpuScheduleReadFailed.value=true;}
- if(desktopRevision===desktopBootSettingRevision&&desktop.status==='fulfilled')desktopBootOn.value=desktop.value;
+ if(desktopRevision===desktopBootSettingRevision){desktopBootKnown.value=desktop.status==='fulfilled';if(desktop.status==='fulfilled')desktopBootOn.value=desktop.value;}
  if(gameBarRevision===gameBarControllerRevision){gameBarControllerKnown.value=gameBar.status==='fulfilled';if(gameBar.status==='fulfilled')gameBarControllerOn.value=gameBar.value;}
  if(results.some(result=>result.status==='rejected'))errMsg.value='部分通用启动状态未能读取，可收回后重新打开。';
 }
 async function onDesktopBootToggle(v:boolean,accepted:()=>void) {
- errMsg.value='';busy.value=true;++desktopBootSettingRevision;const previous=desktopBootOn.value;
+ if(!desktopBootKnown.value)return;
+ errMsg.value='';busy.value=true;++desktopBootSettingRevision;
  try{await setDesktopModeStartup(v);desktopBootOn.value=v;accepted();}
- catch(error){desktopBootOn.value=previous;errMsg.value='桌面模式开机设置失败：'+(error as Error).message;}
+ catch(error){
+  errMsg.value='桌面模式开机设置失败：'+(error as Error).message;
+  try{desktopBootOn.value=await taskExists(DESKTOP_MODE_BOOT_TASK);}
+  catch{desktopBootKnown.value=false;}
+ }
  finally{busy.value=false;}
 }
 async function onBootToggle(v: boolean, accepted: () => void) {
+  if (busy.value) return;
   errMsg.value = '';
   busy.value = true;
   try {
-    await saveSettingsSection('startupDesired', { bootControlCenter: v });
-    const taskOn = await toggleBootMirror(v);
-    bootOn.value = taskOn;
-    if (taskOn !== v) throw new Error('任务计划未达到请求状态');
+    bootOn.value = await setBootMirrorPreference(v);
+    bootRetry.value = null;
     accepted();
   } catch (e) {
-    errMsg.value = '设置失败：' + (e as Error).message + '（创建开机任务需管理员权限，请右键以管理员身份运行 YeManCC）';
+    bootRetry.value = v;
+    errMsg.value = '设置控制中心开机启动失败：' + (e as Error).message;
+    try { bootOn.value = await readBootMirrorState(); } catch { /* Retain the last observed state. */ }
   } finally {
     busy.value = false;
   }
+}
+
+function retryBootToggle(event: MouseEvent) {
+  const requested = bootRetry.value;
+  if (requested === null || busy.value || !canRefresh()) return;
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
+  const epoch = startupFeedbackEpoch;
+  return onBootToggle(requested, () => {
+    if (ownsStartupFeedback(epoch)) confirm('DefaultOk');
+  });
 }
 
 async function onSteamOverlayBootToggle(v:boolean,accepted:()=>void):Promise<void>{
@@ -193,13 +211,14 @@ async function runStartupTool(event: MouseEvent, failure: string, perform: () =>
 
 function openBootTaskTool(event: MouseEvent) {
   return runStartupTool(event, '打开开机启动调节程序失败', async () => {
-    if (await shell.execute('C:\\SOFT\\开机启动-计划任务.exe', []) !== true) throw new Error('系统未接受启动请求');
+    if (await openStartupTaskTool() !== true) throw new Error('系统未接受启动请求');
     return true;
   });
 }
 
 function closeAllYemanTasks(event: MouseEvent) {
   return runStartupTool(event, '关闭全部任务失败', async () => {
+    bootRetry.value = null;
     const count = await deleteAllYemanTasks();
     taskToolsMsg.value = count > 0 ? `已删除「野蛮优化整合系统」目录中的 ${count} 个任务。` : '当前没有任务可关闭。';
     return count > 0;
@@ -208,6 +227,7 @@ function closeAllYemanTasks(event: MouseEvent) {
 
 function restoreAllTasks(event: MouseEvent) {
   return runStartupTool(event, '恢复全部任务失败', async () => {
+    bootRetry.value = null;
     const result = await restoreAllYemanTasks();
     if (result.failed.length) {
       taskToolsMsg.value = `已恢复 ${result.imported} 个任务，${result.failed.length} 个任务失败：${result.failed.join('、')}`;
@@ -289,7 +309,7 @@ const startupSwitch = {
 };
 const globalRefreshKey=inject<Ref<number>>('globalRefreshKey');if(globalRefreshKey)watch(globalRefreshKey,()=>{void refresh();});
 async function onBootMirrorChanged(){bootOn.value=await readBootMirrorState().catch(()=>bootOn.value);}
-function onDesktopModeBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++desktopBootSettingRevision;desktopBootOn.value=value;}}
+function onDesktopModeBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++desktopBootSettingRevision;desktopBootOn.value=value;desktopBootKnown.value=true;}}
 function onNetworkAccelerationBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++networkBootSettingRevision;steamCommunityBoot.value=value;}}
 onMounted(()=>{
  stopRefreshVisibility=onUiVisibilityChange(state=>{
@@ -306,7 +326,9 @@ onDeactivated(()=>{startupFeedbackEpoch++;refreshActive=false;refreshRevision++;
 
 <template>
 <IntegratedPage class="boot-startup-page" title="开机模式" hide-heading><div class="page startup-sections" data-gp-scope="power-startup"><BootModesPanel/><section class="boot-common-startup"><header class="boot-common-heading"><h2>通用开机启动</h2></header><div v-if="errMsg" class="err-bar">{{errMsg}}</div><div v-if="taskToolsMsg" class="info-bar">{{taskToolsMsg}}</div>
- <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle :model-value="bootOn" label="YeManCC野蛮系统控制中心" description="开机启动此程序，推荐开启" :disabled="busy" :commit="startupSwitch.boot"/><Toggle :model-value="desktopBootOn" label="全局桌面模式" description="开启后解决桌面模式显示异常，推荐开启" :disabled="busy" :commit="startupSwitch.desktop"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="startupSwitch.steam"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" :commit="startupSwitch.gameBar"/><Toggle
+ <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle :model-value="bootOn" label="YeManCC野蛮系统控制中心" description="开机启动此程序，推荐开启" :disabled="busy" :commit="startupSwitch.boot"/>
+  <button v-if="bootRetry !== null" type="button" class="mini-btn boot-retry-btn" :disabled="busy"
+    data-key-feedback-own-cue @click="retryBootToggle">{{ bootRetry ? '重试启用控制中心开机启动' : '重试停用控制中心开机启动' }}</button><Toggle :model-value="desktopBootOn" label="全局桌面模式" :description="desktopBootKnown ? '开启后解决桌面模式显示异常，推荐开启' : '任务状态未确认'" :disabled="busy || !desktopBootKnown" :commit="startupSwitch.desktop"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="startupSwitch.steam"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" :commit="startupSwitch.gameBar"/><Toggle
         :model-value="fanControlOnBoot"
         label="风扇控制"
         description="开机应用风扇挡位并启动"
@@ -441,6 +463,7 @@ onDeactivated(()=>{startupFeedbackEpoch++;refreshActive=false;refreshRevision++;
   max-width: 200px;
   text-align: right;
 }
+.boot-retry-btn{margin:4px 0 8px}
 .mini-btn:focus-visible {
   box-shadow: var(--focus-ring);
 }

@@ -16,7 +16,13 @@ constexpr int INVALID_HANDLE_VALUE=-1;
 static std::string ymccFamilyName(int family){return family==1?"msi-claw":family==2?"asus-rog-ally-x":family==7?"onexplayer":family>=4?"ayanero":"gpd";}
 static std::vector<json> logs;static json pulseResponse;static int pulseCalls=0,seenStrength=0,seenDuration=0;
 static void appendNativeLifecycleLog(const char* name,const json& body){logs.push_back(json{{"event",name},{"body",body}});}
-static json nativeGamepadFeedbackPulse(int strength,int duration){++pulseCalls;seenStrength=strength;seenDuration=duration;return pulseResponse;}
+struct PowerWriteAdmissionRejected : std::runtime_error {using std::runtime_error::runtime_error;};
+struct PowerPolicyWriteScope {
+ bool valid;
+ explicit PowerPolicyWriteScope(const json& a) : valid(a.value("powerPublicationRevision",0)==7 && a.value("powerScope",json())==json::array({3,2,10})) {}
+ bool publicationCurrent() const {return valid;}
+};
+static json nativeGamepadFeedbackPulse(int strength,int duration,bool,const char*,const PowerPolicyWriteScope* power=nullptr){if(power&&!power->publicationCurrent())throw std::logic_error("expired ticket reached backend");++pulseCalls;seenStrength=strength;seenDuration=duration;return pulseResponse;}
 static json invokeVibrate(const json& a){auto ipc_on=[](const char*,auto callback){return callback;};auto callback=
 `+handler+String.raw`
 ;return callback(a);}
@@ -47,6 +53,30 @@ int main(){json modelReceipts=json::object();unsigned checks=0;auto check=[&](bo
   for(auto it=response.begin();it!=response.end();++it)check(body.at(it.key())==it.value(),"actual backend result preserved in log");
   check(body.at("deviceClass")==g_machineIdentity.deviceClass&&body.at("family")==ymccFamilyName(family),"manual receipt bound to actual model identity");check(body.at("physicalEffectVerified")==false&&body.at("proofScope")=="request-and-backend-receipt","write receipt cannot claim physical effect");check(body.at("requestedStrength")==seenStrength&&body.at("requestedDurationMs")==seenDuration,"requested vs returned clamped values distinguishable");if(defaults){auto& row=modelReceipts[g_machineIdentity.deviceClass];row["family"]=ymccFamilyName(family);if(!row.contains("receipts"))row["receipts"]=json::array();row["receipts"].push_back(result);row["lastRequestLog"]=body;}
  }
+ const int beforeManual=pulseCalls;
+ json manual={{"feedbackSource","manual-test"},{"strength",25}};
+ check(invokeVibrate(manual).value("reason",std::string{})=="power-transition"&&pulseCalls==beforeManual,"missing manual ticket reached backend");
+ manual["powerScope"]=json::array({3,2,10});manual["powerPublicationRevision"]=6;
+ check(invokeVibrate(manual).value("reason",std::string{})=="power-transition"&&pulseCalls==beforeManual,"old manual ticket reached backend");
+ manual["powerPublicationRevision"]=7;
+ for(const auto& scope:std::vector<json>{json::array({2,2,10}),json::array({3,1,10}),json::array({3,2,9})}){
+  manual["powerScope"]=scope;const auto before=logs.size();const auto refused=invokeVibrate(manual);
+  check(refused==json{{"ok",false},{"attempted",false},{"reason","power-transition"}}&&pulseCalls==beforeManual,"wrong scope must fail before invoking the backend");
+  check(logs.size()==before+1&&logs.back().at("event")=="gamepad-vibrate-request","wrong scope retains exactly one request receipt");
+  const auto& body=logs.back().at("body");
+  check(body.at("requestSource")=="manual-test"&&body.at("attempted")==false&&body.at("physicalEffectVerified")==false,"wrong scope receipt cannot claim a write or physical vibration");
+ }
+ manual["powerScope"]=json::array({3,2,10});
+ check(invokeVibrate(manual)==pulseResponse&&pulseCalls==beforeManual+1&&seenStrength==25,"fresh manual ticket did not reach backend");
+ auto preview=manual;preview["feedbackSource"]="gyro-preview";preview["durationMs"]=60;
+ preview["powerPublicationRevision"]=6;
+ check(invokeVibrate(preview).value("reason",std::string{})=="power-transition"&&pulseCalls==beforeManual+1,"old preview ticket reached backend");
+ preview["powerPublicationRevision"]=7;preview["strength"]=0;
+ check(invokeVibrate(preview).value("reason",std::string{})=="invalid-preview-pulse"&&pulseCalls==beforeManual+1,"preview's unowned zero reached backend");
+ preview["strength"]=25;preview["durationMs"]=251;
+ check(invokeVibrate(preview).value("reason",std::string{})=="invalid-preview-pulse"&&pulseCalls==beforeManual+1,"oversized preview reached backend");
+ preview["durationMs"]=60;
+ check(invokeVibrate(preview)==pulseResponse&&pulseCalls==beforeManual+2&&seenDuration==60,"fresh scoped preview did not reach backend");
  for(bool enabled:{false,true})for(const auto& result:std::vector<json>{{{"ok",false},{"reason","power-transition"}},{{"ok",false},{"reason","invalid-color"}},{{"ok",true},{"effectApplied",true},{"brightnessApplied",true},{"backend","msi-hid"}}}){
   const json a={{"enabled",enabled},{"mode","ambilight"},{"color","#ff0000"},{"color2","#0000ff"}};const auto n=logs.size();const auto returned=invokeLedReceipt(a,result);auto expected=result;expected["capabilityId"]=result.value("capabilityId",std::string{"hc.device.fixture"});expected["requestedCapabilityId"]="hc.device.fixture";expected["capabilityCatalogSha256"]=ymcc::lighting::kCatalogSha256;expected["physicalEffectVerified"]=false;check(returned==expected,"LED response retains outcome and adds unified identity/proof metadata");check(logs.size()==n+1,"one LED receipt including early failure");const auto& b=logs.back().at("body");check(b.at("requestedColor")=="#ff0000"&&b.at("requestedColor2")=="#0000ff","both requested colors are available for physical side evidence");check(b.at("physicalEffectVerified")==false,"LED software write does not claim physical effect");check(b.at("schema")==2&&b.at("deviceClass")==g_machineIdentity.deviceClass,"LED receipt version and family identity");
  }

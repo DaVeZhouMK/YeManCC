@@ -114,7 +114,7 @@ async function chooseDiagram(value: string | number, accepted: () => void): Prom
   selectedDiagramPersona.value = option.value;
   accepted();
 }
-const gamepad = ref<GamepadSettings>({ enabled: true, bDoubleMinimize: true, startDoubleF7: false, tdpShortcut: true, fpsShortcut: true, killGame: true, openKeyboard: true, returnDesktop: true, mouseToggle: true, mouseBackend: 'joyxoff' });
+const gamepad = ref<GamepadSettings>({ enabled: true, bDoubleMinimize: true, startDoubleF7: false, tdpShortcut: true, fpsShortcut: true, killGame: true, openKeyboard: true, returnDesktop: true, mouseToggle: true, mouseBackend: 'ymcc' });
 const rules = ref<ControllerShortcutRule[]>([]);
 const activeId = ref('');
 const previewFocus = useShortcutPreviewFocus();
@@ -268,6 +268,7 @@ const activeGpdMenu = computed(() => activeRule.value?.inputs.some(isGpdMenu) ||
 const activeOemClickOnly = computed(() => !activeGpdMenu.value && (activeRule.value?.inputs.some(input => input.source === 'oem' && oemKeys.value.keys.some(key => key.keyId === input.code && key.triggerCapability === 'click-only')) || false));
 const oemTriggerOptions = computed(() => {
   if (activeGpdMenu.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press');
+  if (activeRule.value?.actionId === 'input.gyroPower' && !activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value !== 'repeat');
   if (!activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS;
   return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press' || option.value === 'double');
 });
@@ -559,6 +560,7 @@ function chooseAction(value: string | number): void {
   updateRule({
     actionId,
     params,
+    ...(actionId === 'input.gyroPower' && activeRule.value?.trigger === 'repeat' ? { trigger: 'press' as const } : {}),
   });
   if(creating.value){newOutputChosen.value=true;newStep.value='finish';creationProblem.value=''}
 }

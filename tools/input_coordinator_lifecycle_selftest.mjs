@@ -50,6 +50,7 @@ function inspectCliBoundarySelection(results){
  return {selectedCase:'owned-readback-cli-boundary',expectedCases,actualCases,exact,sourceDeclaredParameterTable:'CliBoundaryCases: host-journal,power',scope:'actual reconcile capture/contract/publish/repair; exact observed commands and unchanged successor repair state; external OS leaves controlled'};
 }
 // CLI_BOUNDARY_REVIEW_FUNCTION_END
+const preparationStarted=performance.now();
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');const rawArgs=process.argv.slice(2),planOnly=rawArgs.includes('--plan'),prepareOnly=rawArgs.includes('--prepare-only');if(rawArgs.filter(arg=>arg==='--plan').length>1)throw Error('DUPLICATE_PLAN_OPTION');if(rawArgs.filter(arg=>arg==='--prepare-only').length>1)throw Error('DUPLICATE_PREPARE_OPTION');const args=rawArgs.filter(arg=>arg!=='--plan'&&arg!=='--prepare-only');if(![2,4,6,8,10,12,14,16,18,20,22,24,26].includes(args.length)||args[0]!=="--out")throw Error("Use --out ABS_NEW_ROOT [--mutation ID] [--managed-dll SDK_FREE_DLL] [--suite all|off-lifecycle|persona-lifecycle|family-lifecycle|cold-archive|cold-msi-archive|late-hide-pending|late-hide-publication|late-hide-current|late-hide-inflight|late-hide-inflight-edges|late-hide-orphaned-inflight|recovery-cost|worker-cost|focus-recovery|switch-recovery|tuple-protection] [--product-before SAVED_ROOT] [--product-candidate ABS_ROOT (exact GPD expired-first-ON wake only)] [--family onex|aokzoe (family-lifecycle only)] [--native-optimization O2|Od (Od requires exact OneX family or input-application selection)]");
 let selectedRuntimeRoot=null;let nativeWriterReturn=null;let selectedDotnet=null,inputRequests=null;let selectedCase=null;let nativeOptimization="O2",family=null,mutation=null,managedDll=null,suite=null,coldRecord=null,productBefore=null,productCandidate=null,reuseSuite=null,reuseBudgetMs=null;const seen=new Set();for(let i=2;i<args.length;i+=2){const key=args[i];if(!["--runtime-root","--dotnet","--input-requests","--case","--native-optimization","--family","--mutation","--managed-dll","--suite","--cold-record","--product-before","--product-candidate","--reuse-suite","--reuse-budget-ms","--native-writer-return"].includes(key)||seen.has(key)||!args[i+1])throw Error("Invalid or repeated option");seen.add(key);if(key==="--runtime-root"){if(!path.isAbsolute(args[i+1])||/[\0\r\n]/.test(args[i+1]))throw Error("ABSOLUTE_PRIVATE_RUNTIME_ROOT_REQUIRED");selectedRuntimeRoot=path.resolve(args[i+1]);}else if(key==="--native-writer-return"){if(args[i+1]!=="actual")throw Error("GPD_NATIVE_WRITER_RETURN_REQUIRES_ACTUAL");nativeWriterReturn=args[i+1];}else if(key==="--dotnet"){if(!path.isAbsolute(args[i+1])||path.basename(args[i+1]).toLowerCase()!=="dotnet.exe")throw Error("EXPLICIT_DOTNET_PATH_INVALID");selectedDotnet=path.resolve(args[i+1]);}else if(key==="--input-requests")inputRequests=path.resolve(args[i+1]);else if(key==="--case")selectedCase=args[i+1];else if(key==="--native-optimization"){if(!["O2","Od"].includes(args[i+1]))throw Error("INVALID_NATIVE_OPTIMIZATION");nativeOptimization=args[i+1];}else if(key==="--family")family=args[i+1];else if(key==="--mutation")mutation=args[i+1];else if(key==="--managed-dll")managedDll=path.resolve(args[i+1]);else if(key==="--cold-record")coldRecord=path.resolve(args[i+1]);else if(key==="--product-before")productBefore=path.resolve(args[i+1]);else if(key==="--product-candidate"){if(!path.isAbsolute(args[i+1]))throw Error("PRODUCT_CANDIDATE_REQUIRES_ABSOLUTE_ROOT");productCandidate=path.resolve(args[i+1]);}else if(key==="--reuse-suite")reuseSuite=args[i+1];else if(key==="--reuse-budget-ms")reuseBudgetMs=/^\d+$/.test(args[i+1])?Number(args[i+1]):NaN;else{if(!["input-application","lifecycle-directed","target-return","target-return-family","all","off-lifecycle","persona-lifecycle","family-lifecycle","cold-archive","cold-msi-archive","late-hide-pending","late-hide-publication","late-hide-current","late-hide-inflight","late-hide-inflight-edges","late-hide-orphaned-inflight","recovery-cost","worker-cost","focus-recovery","switch-recovery","tuple-protection"].includes(args[i+1]))throw Error("Unknown suite");suite=args[i+1];}}
 
@@ -59,7 +60,7 @@ const psExitReceiptSelected=selectedCase===psExitReceiptBase||psExitReceiptPair;
 const psExitReceiptCases=['ROG/ps-wake/exit-held-ownership-receipt',...(psExitReceiptPair?['ROG/ps-wake/exit-held-ownership-receipt/skip-post-probe-admission']:[])];
 const psExitReceiptModes=['full-pipe-core',...(psExitReceiptPair?['full-pipe-core-negative']:[])];
 if(psExitReceiptSelected){
- const scopeOptions=['--suite','--case','--managed-dll','--dotnet'];
+ const scopeOptions=['--suite','--case','--managed-dll','--dotnet',...(psExitReceiptPair?['--native-optimization']:[])];
  const dllArg=seen.has('--managed-dll')?args[args.indexOf('--managed-dll',2)+1]:'';
  if(suite!=='lifecycle-directed'||!path.isAbsolute(args[1])||(!planOnly&&(!managedDll||!selectedDotnet))||
     (managedDll&&!path.isAbsolute(dllArg))||[...seen].some(option=>!scopeOptions.includes(option)))throw Error('PS_EXIT_RECEIPT_EXACT_MANAGED_SCOPE_REQUIRED');
@@ -86,7 +87,10 @@ const gpdPreHideSelected=selectedCase?.startsWith(gpdPreHidePrefix)===true;
 if(selectedRuntimeRoot&&!gpdPreHideSelected)throw Error('RUNTIME_ROOT_REQUIRES_EXACT_GPD_PRE_HIDE_SELECTION');
 const gpdPreHideRuntimeRoot=gpdPreHideSelected?(selectedRuntimeRoot??path.join(path.resolve(args[1]),'family-lifecycle')):null;
 if(gpdPreHideSelected&&!planOnly&&fs.existsSync(gpdPreHideRuntimeRoot))throw Error('FRESH_GPD_PRE_HIDE_RUNTIME_ROOT_REQUIRED');
-if(prepareOnly&&(!gpdPreHideSelected||planOnly))throw Error('PREPARE_ONLY_EXACT_GPD_PRE_HIDE_SCOPE_REQUIRED');
+const failedStartPrepare=prepareOnly&&suite==='switch-recovery'&&selectedCase==='actual-classified-failed-start-off-on-recovery';
+const pcPublicSelected=selectedCase==='wake-dead-host:PC:public-ready';
+const pcPublicRuntimeBudget={runtimeBudgetMs:68_000,cleanupReserveMs:6_800};
+if(prepareOnly&&((!gpdPreHideSelected&&!failedStartPrepare&&!pcPublicSelected)||planOnly))throw Error('PREPARE_ONLY_EXACT_SCOPE_REQUIRED');
 const gpdPreHideParameterSource=path.resolve(repo,gpdPreHideParameterPath);
 function inspectGpdPreHideSelection(selection,results){
  const inspection=inspectGpdPreHideBatch(selection,results);
@@ -116,6 +120,36 @@ const sourceWakeFiles=Object.freeze(['native/main.cpp','native/virtual_wake_exec
 if(sourceWakeSelected&&(suite!==(sourceReconfirmSelected?'switch-recovery':'lifecycle-directed')||family||mutation||inputRequests||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null||nativeOptimization!=='O2'||!path.isAbsolute(args[1])||(sourceReconfirmSelected?(managedDll||selectedDotnet):(!planOnly&&(!managedDll||!selectedDotnet)))))throw Error('SOURCE_WAKE_REQUIRES_EXACT_EXPLICIT_SCOPE');
 if(productCandidate&&!terminalFallbackSelected&&!delayedSuccessorSelected&&!sourceWakeSelected&&!sdOffSourceLostSelected&&(suite!=='switch-recovery'||selectedCase!=='gpd-first-on-expired-wake'||planOnly||family||mutation||managedDll||selectedDotnet||inputRequests||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null||nativeOptimization!=='O2'||!path.isAbsolute(args[1])))throw Error('PRODUCT_CANDIDATE_REQUIRES_EXACT_GPD_NATIVE_WAKE_SCOPE');
 const wakeKeptSelected=selectedCase==='wake-kept-visibility';
+if(selectedCase==='wake-dead-host:PC:public-ready'){
+ if(suite!=='lifecycle-directed'||!path.isAbsolute(args[1])||(planOnly?args.length!==6:prepareOnly&&(args.length!==10||!managedDll||!selectedDotnet||[...seen].some(x=>!['--suite','--case','--managed-dll','--dotnet'].includes(x)))))
+  throw Error('PC_PUBLIC_READY_EXACT_PLAN_SCOPE_REQUIRED');
+ if(!planOnly&&!prepareOnly)throw Error('PC_PUBLIC_READY_OWNED_RUNTIME_NOT_BOUND');
+ if(planOnly){
+ console.log(JSON.stringify({status:'PLANNED_ONLY_NOT_EXECUTED',selectedCase,
+  requestedModes:['full-pipe-core'],...pcPublicRuntimeBudget,
+  compilerInvocations:0,businessExecutions:0,evidenceWrites:0},null,2));
+ process.exit(0);
+ }
+}
+const initialHelloExpirySelected=selectedCase==='initial-pipe-hello-expiry';
+const managedHelloEofReady=selectedCase==='managed-hello-eof-ready';
+const managedHelloEofSelected=selectedCase==='managed-hello-eof'||managedHelloEofReady;
+if(managedHelloEofSelected){
+ const allowed=['--suite','--case','--managed-dll','--dotnet'];
+ const dllArg=seen.has('--managed-dll')?args[args.indexOf('--managed-dll',2)+1]:'';
+ if(planOnly||suite!=='lifecycle-directed'||!path.isAbsolute(args[1])||!managedDll||!path.isAbsolute(dllArg)||
+    !selectedDotnet||[...seen].some(option=>!allowed.includes(option)))throw Error('MANAGED_HELLO_EOF_EXACT_SCOPE_REQUIRED');
+}
+const initialHelloExpiryCaseName='INITIAL-PIPE-BUDGET/PC/expiry-real-managed-pipe';
+if(initialHelloExpirySelected){
+ const allowed=planOnly?['--suite','--case']:['--suite','--case','--managed-dll','--dotnet'];
+ const dllArg=seen.has('--managed-dll')?args[args.indexOf('--managed-dll',2)+1]:'';
+ if(suite!=='lifecycle-directed'||!path.isAbsolute(args[1])||(!planOnly&&(!managedDll||!path.isAbsolute(dllArg)||!selectedDotnet))||[...seen].some(option=>!allowed.includes(option)))throw Error('INITIAL_HELLO_EXPIRY_EXACT_MANAGED_SCOPE_REQUIRED');
+ if(planOnly){
+  console.log(JSON.stringify({status:'PLANNED_ONLY_NOT_EXECUTED',selectedCase,requestedModes:['full-pipe-core'],expectedCases:[initialHelloExpiryCaseName],requiresSdkFreeManagedFixture:true,compilerInvocations:0,businessExecutions:0,evidenceWrites:0}));
+  process.exit(0);
+ }
+}
 if(wakeKeptSelected&&(suite!=='lifecycle-directed'||family||mutation||inputRequests||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null||(!planOnly&&(!managedDll||!selectedDotnet))))throw Error('WAKE_KEPT_REQUIRES_EXACT_REAL_PIPE_SCOPE');
 const gpdLiveSdTransferSelected=selectedCase==='gpd-live-sd-transfer';
 const oemAfterOffSelected=selectedCase==='oem-after-off';
@@ -157,11 +191,11 @@ if(runtimeFaultSelection?.[3]&&!terminalFallbackSelected){
 }
 if(selectedCase?.startsWith('runtime-after-final:')&&(!runtimeFaultSelection||suite!=='family-lifecycle'||!managedDll||!selectedDotnet||family||mutation||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error('RUNTIME_FAULT_EXACT_MANAGED_SELECTION_REQUIRED');
 if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps','classified-fault-cleanup-ps:win5-issued-frame'].includes(selectedCase)&&(suite!=='family-lifecycle'||!managedDll||!selectedDotnet||family||mutation||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("CLASSIFIED_CLEANUP_EXACT_MANAGED_SCOPE_REQUIRED");
-if(selectedCase!==null&&!failedStartSelected&&!psExitReceiptSelected&&!prepareRejectionSelected&&!gpdPreHideSelected&&!oneXParameterizedSelected&&!sourceWakeSelected&&!sdOffSourceLostSelected&&!wakeKeptSelected&&!gpdLiveSdTransferSelected&&!oemAfterOffSelected&&!gpdExpiredFirstOnFullCycleSelected&&!runtimeFaultSelection&&!["ps-return-root","ps-return-proof","ps-nopin-proof","ps-return-all","classified-fault-cleanup-elite","classified-fault-cleanup-ps","classified-fault-cleanup-ps:win5-issued-frame"].includes(selectedCase)&&(!["gpd-persona-mutex-race","gpd-first-on-expired-wake","owned-readback-cli-current","owned-readback-cli-boundary:host-journal","owned-readback-cli-boundary","partial-start-cleanup-owner","partial-start-cleanup-preflight","startup-exception-owner","serial-thread-start","serial-entry-diagnostic","serial-exit-owner","serial-power-action","serial-config-action"].includes(selectedCase)||suite!=="switch-recovery"||family||mutation||managedDll||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("INVALID_EXPLICIT_QUEUED_EXCEPTION_SELECTION");
+if(selectedCase!==null&&!pcPublicSelected&&!managedHelloEofSelected&&!initialHelloExpirySelected&&!failedStartSelected&&!psExitReceiptSelected&&!prepareRejectionSelected&&!gpdPreHideSelected&&!oneXParameterizedSelected&&!sourceWakeSelected&&!sdOffSourceLostSelected&&!wakeKeptSelected&&!gpdLiveSdTransferSelected&&!oemAfterOffSelected&&!gpdExpiredFirstOnFullCycleSelected&&!runtimeFaultSelection&&!["ps-return-root","ps-return-proof","ps-nopin-proof","ps-return-all","classified-fault-cleanup-elite","classified-fault-cleanup-ps","classified-fault-cleanup-ps:win5-issued-frame"].includes(selectedCase)&&(!["gpd-persona-mutex-race","gpd-first-on-expired-wake","owned-readback-cli-current","owned-readback-cli-boundary:host-journal","owned-readback-cli-boundary","partial-start-cleanup-owner","partial-start-cleanup-preflight","startup-exception-owner","serial-thread-start","serial-entry-diagnostic","serial-exit-owner","serial-power-action","serial-config-action"].includes(selectedCase)||suite!=="switch-recovery"||family||mutation||managedDll||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("INVALID_EXPLICIT_QUEUED_EXCEPTION_SELECTION");
 if(family!==null&&(!["onex","aokzoe"].includes(family)||suite!=="family-lifecycle"||mutation||!managedDll||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("ONEX_REQUIRES_EXACT_FAMILY_LIFECYCLE_AND_CURRENT_MANAGED_DLL_NO_MUTATION_OR_REUSE");
 // Functional selections with reviewed scope can disable optimization. The default
 // suite and product builds remain O2; /Od does not prove optimized equivalence.
-if(nativeOptimization!=="O2"&&!["onex","aokzoe"].includes(family)&&suite!=="input-application"&&!failedStartSelected)throw Error("OD_REQUIRES_EXACT_ONEX_OR_INPUT_APPLICATION_SELECTION");
+if(nativeOptimization!=="O2"&&!["onex","aokzoe"].includes(family)&&suite!=="input-application"&&!failedStartSelected&&!psExitReceiptPair)throw Error("OD_REQUIRES_EXACT_ONEX_OR_INPUT_APPLICATION_SELECTION");
 if(reuseSuite && (suite!=="switch-recovery" || reuseSuite!=="late-hide-pending" || mutation || managedDll || coldRecord || productBefore))throw Error("REUSE_REQUIRES_EXACT_SWITCH_AND_PENDING_NATIVE_PAIR");
 if((reuseSuite && reuseBudgetMs===null) || (reuseBudgetMs!==null && (!reuseSuite || !Number.isSafeInteger(reuseBudgetMs) || reuseBudgetMs<1000 || reuseBudgetMs>45000)))throw Error("REUSE_REQUIRES_EXPLICIT_BOUNDED_1000_TO_45000_MS");
 if(!planOnly&&!gpdPreHideSelected&&(!(suite==="target-return"&&selectedCase==="ps-nopin-proof"&&mutation==="rollback-ps-return-family")&&suite&&family!=="onex"&&!["switch-recovery","tuple-protection","late-hide-pending","late-hide-publication","late-hide-current","late-hide-inflight","late-hide-inflight-edges","late-hide-orphaned-inflight","recovery-cost","worker-cost"].includes(suite)&&(!managedDll||(mutation&&!((suite==="cold-msi-archive"&&mutation==="rollback-cold-observed-id")||(suite==="focus-recovery"&&mutation==="rollback-focus-neutral"))))))throw Error("All suites require an owned managed DLL and no directed mutation");
@@ -447,6 +481,17 @@ function productCandidateDrift(){
 const out=path.resolve(args[1]);if(fs.existsSync(out))throw Error('Fresh out required');fs.mkdirSync(out,{recursive:true});const snapshot=path.join(out,'source'),sha=b=>crypto.createHash('sha256').update(b).digest('hex'),records=[];let managedProof=managedDll?{dll:{path:managedDll,sha256:sha(fs.readFileSync(managedDll))},manifest:path.join(path.dirname(managedDll),'fixture-manifest.json')}:null;if(managedProof){managedProof.manifestSha256=sha(fs.readFileSync(managedProof.manifest));const m=JSON.parse(fs.readFileSync(managedProof.manifest));if(m.realSdkLoaded!==false||m.hardwareIo!==false||m.status!=='BUILT'||path.resolve(m.fixtureDll)!==managedDll)throw Error('Not an owned SDK-free compiled fixture');
  try{const b=m.inputBindings;if(!Array.isArray(b?.sources)||b.sources.length<1||b.sources.length>64||!Array.isArray(b.generatedInputs)||b.generatedInputs.length>64||!Array.isArray(m.runtimeArtifacts)||m.runtimeArtifacts.length>32)throw Error('MANAGED_PREREQUISITE_BINDINGS_INVALID');for(const row of b.sources){if(sha(fs.readFileSync(row.path))!==row.sha256||sha(fs.readFileSync(row.snapshot))!==row.sha256)throw Error('MANAGED_PREREQUISITE_STALE_SOURCE:'+row.relative);}for(const row of [...b.generatedInputs,...m.runtimeArtifacts])if(sha(fs.readFileSync(row.path))!==row.sha256)throw Error('MANAGED_PREREQUISITE_STALE_ARTIFACT:'+row.path);managedProof.preflight={sourceBindings:b.sources.length,generatedBindings:b.generatedInputs.length,runtimeArtifacts:m.runtimeArtifacts.length,status:'VERIFIED-BEFORE-NATIVE-COMPILE'};}catch(error){fs.writeFileSync(path.join(out,'managed-prerequisite-failure.json'),JSON.stringify({status:'REJECTED',stage:'before-native-compilation',reason:error.message,managedProof,normalHostMainExecuted:false,realDeviceIo:false},null,2));throw error;}
 }
+const inheritedBuildDeadline=failedStartSelected&&!prepareOnly?process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS:undefined;
+function compileBudget(stage){
+ const reservedRuntimeMs=45000;
+ const timeoutMs=inheritedBuildDeadline===undefined?300000:/^[1-9]\d*$/.test(inheritedBuildDeadline)&&Number.isSafeInteger(Number(inheritedBuildDeadline))?Math.min(300000,Number(inheritedBuildDeadline)-Date.now()-reservedRuntimeMs):NaN;
+ if(Number.isSafeInteger(timeoutMs)&&timeoutMs>0)return timeoutMs;
+ const reason='FAILED_START_INSUFFICIENT_COMPILE_BUDGET';
+ fs.writeFileSync(path.join(out,'build-process.json'),JSON.stringify({status:'NOT_RUN_BUDGET',reason,stage,
+  compilerInvocations:0,exitCode:null,timedOut:false,timeoutMs:null,reservedRuntimeMs},null,2),{flag:'wx'});
+ throw Error(reason);
+}
+if(inheritedBuildDeadline!==undefined)compileBudget('before-source-preparation');
 let applicationRequestBinding=null,motionLibraryBinding=null;
 if(applicationRequestsBefore){const frozen=path.join(out,'input-application-requests.json');fs.copyFileSync(inputRequests,frozen,fs.constants.COPYFILE_EXCL);applicationRequestBinding={path:inputRequests,snapshot:frozen,sha256:applicationRequestsBefore.sha256,bytes:applicationRequestsBefore.bytes};}
 if(motionLibraryBefore){
@@ -519,9 +564,12 @@ if(productCandidateBinding){
 for(const rel of [...(gpdSettledFirstOnFullCycleSelected?['tools/gpd-idle-wake.mjs']:[]),...(prepareRejectionSelected?['tools/fixtures/input_coordinator_lifecycle/prepare_rejection_cases.inc']:[]),...(deniedTouchpadInputSelected?[deniedTouchpadInputSource]:[]),...(gpdPreHideSelected?['tools/fixtures/input_coordinator_lifecycle/pre_hide_cases.inc']:[]),...(nativeWriterReturn?['tools/fixtures/input_coordinator_lifecycle/gpd_native_writer_return.inc']:[]),'tools/msi_late_hide_pending_regression.h','tools/msi_late_hide_publication_regression.h','tools/msi_late_hide_inflight_regression.h','tools/fixtures/input_coordinator_lifecycle/fixture.cpp','tools/fixtures/input_coordinator_lifecycle/focus_recovery_cases.inc','tools/fixtures/input_coordinator_lifecycle/cold_archive_cases.inc','tools/fixtures/input_coordinator_lifecycle/cold_msi_archive_cases.inc','tools/fixtures/input_coordinator_lifecycle/recovery_cost_cases.inc','tools/fixtures/input_coordinator_lifecycle/worker_cost_cases.inc','tools/fixtures/input_coordinator_lifecycle/target_return_cases.inc','tools/fixtures/input_coordinator_lifecycle/persona_lifecycle_cases.inc','tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc','tools/fixtures/input_coordinator_lifecycle/off_lifecycle_cases.inc','tools/fixtures/input_coordinator_lifecycle/prepare_ack_cases.inc','tools/fixtures/input_coordinator_lifecycle/ps_return_cases.inc','tools/fixtures/input_coordinator_lifecycle/tuple_recovery_cases.inc','tools/fixtures/input_coordinator_lifecycle/ps_wake_cases.inc','tools/input_coordinator_lifecycle_selftest.mjs','tools/ymcc_sim/global/inputhost-protocol/adapter.mjs','tools/ymcc_sim/global/inputhost-protocol/toolchain-inputs.json','tools/virtual_controller_runtime_source.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/input_coordinator_lifecycle/compiler_inputs.mjs','tools/fixtures/input_coordinator_lifecycle/settings_mutex_isolation.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_controller_motion_fixture.mjs']){const target=path.join(snapshot,rel);fs.mkdirSync(path.dirname(target),{recursive:true});const original=rel==='tools/fixtures/input_coordinator_lifecycle/pre_hide_cases.inc'?gpdPreHideParameterSource:rel==='tools/input_coordinator_lifecycle_selftest.mjs'?originalConsumerSource:rel==='tools/fixtures/input_coordinator_lifecycle/fixture.cpp'?originalFixtureCppSource:rel==='tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc'?originalFixturePipeSource:path.join(repo,rel);const bytes=fs.readFileSync(original);fs.writeFileSync(target,bytes);records.push({path:rel,original,snapshot:target,sha256:sha(bytes)});}
 let failedStartSelection;
 if(failedStartSelected){
- const original=path.join(repo,failedStartSelectionSource),target=path.join(snapshot,failedStartSelectionSource),bytes=fs.readFileSync(original);
- fs.writeFileSync(target,bytes,{flag:'wx'});records.push({path:failedStartSelectionSource,original,snapshot:target,sha256:sha(bytes)});
- failedStartSelection=await import(pathToFileURL(target).href);
+ for(const relative of [failedStartSelectionSource,'tools/ymcc_sim/global/controller-coordinator-pipe/r3-terminal26-switch-expectations.json']){
+  const original=path.join(repo,relative),target=path.join(snapshot,relative),bytes=fs.readFileSync(original);
+  fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,bytes,{flag:'wx'});
+  records.push({path:relative,original,snapshot:target,sha256:sha(bytes)});
+ }
+ failedStartSelection=await import(pathToFileURL(path.join(snapshot,failedStartSelectionSource)).href);
 }
 // Bind the exact selected Stop receipt checker without changing the native recipe.
 const gpdStopReceiptSource='tools/fixtures/input_coordinator_lifecycle/gpd_stop_receipt.mjs';
@@ -642,52 +690,22 @@ if(wakeKeptSourceSelected){
  inert=replaceUniqueSourceText(inert,original,adapted,'actual source projection observation');
  substitutions.push({symbol,observationOnly:true,selectedCase,sourceLockPreserved:true,actualProjectionPreserved:true,beforeSha256:sha(original),afterSha256:sha(adapted),before:original,after:adapted,reverse:{from:after,to:before},scope:'One-shot callback after the original source projection while retaining the original sourceLock; the exact observed Source is returned. Only wake-kept-source activates this adapter.'});
 }
-if(selectedCase==='wake-kept-source:ROG:public-ready'){
+if(selectedCase==='wake-kept-source:ROG:public-ready'||selectedCase==='wake-dead-host:PC:public-ready'){
  const symbol='projectSharedPowerLifecycle',before=extract(inert,symbol).code;
  if(before!==extract(source,symbol).code)throw Error('INPUT_PUBLIC_READY_PROJECTION_PREIMAGE_CHANGED');
- const sharedFactPort=[['ipc_emit_shared_power_fact(state,sameFact,superseded,delivery.refusedFactReceivers)','((void)state,true)'],
-  ['ipc_emit_shared_power_fact(state,sameFact&&delivery.mainPostRefused,superseded)','((void)state,true)'],
-  ['ipc_emit_shared_power_fact(state,sameFact&&delivery.mainPostRefused)','((void)state,true)'],
-  ['ipc_emit_shared_power_fact(state,delivery.mainPostRefused)','((void)state,true)']].find(([from])=>before.includes(from));
- if(before.includes('ipc_emit_shared_power_fact(')&&!sharedFactPort)throw Error('INPUT_PUBLIC_READY_UNKNOWN_FACT_PORT');
- const ports=[
-  ['g_gameOverlay.sharedPowerChanged(power);','(void)power;'],
-  ['radialOverlaySharedPowerChanged(power)','true'],
-  ['(void)cpuUvTrialPowerChanged();','(void)0;'],
-  ['focusIsolationSharedPowerChanged(power)','true'],
-  ['if(!sgOfferStartupResume(power))readyDeferred=true;','(void)power;'],
-  ['[&]{sgNotifyParkedWakeGameRecovery();}','[&]{/* non-Input consumer */}'],
-  ['!inputCaptureResumeSensorsForPower()','false'],
-  ['admitted?msiNativeForegroundSharedPowerReady(power):msiNativeForegroundSharedPowerBoundary(power)','true'],
-  ['SleepRecoveryAuto::powerReady(power.generation);','(void)power;'],
-  ['steamOriginalRecoveryPowerReady(power.generation);','(void)power;'],
-  ['ymcc::lossless::runtimeMonitor().powerChanged();','(void)0;'],
-  ['SteamControllerCursor::power(power);','(void)power;'],
-  ['ymcc::screenpads::ownerSharedPowerChanged(power);','(void)power;'],
-  ['monitorSharedPowerChanged();','(void)0;'],
-  ['fanHostPhysicalWakeCurrent()','false'],
-  ['admitted?fanHostScheduleEmergencyResume(power.generation):fanHostPublishPhysicalWake(fanGeneration,true)','FanReadyDelivery::Idle'],
-  ['cssDeferred=!steamAppearancePublicReady(power.generation,&power);','cssDeferred=false;'],
-  ['nativeAyaLightingPublicReady(power)','true'],
-  ['projectPowerSourceRecovery(window,power)','true'],
-  ['deckySidebarRecheckPublicReady(power)','true'],
-  ['steamWallpaperForegroundSharedPowerChanged(power)','true'],
-  ...(sharedFactPort?[sharedFactPort]:
-   [['ipc_emit("power.lifecycleChanged",state);','(void)state;']])
- ];
- // Exact local ports only. The projection reads the original authority and
- // invokes the actual Input delivery; unrelated owners do not run on this lane.
- let after=before;const edits=[];
- for(const [from,to] of ports){
-  const locations=after.split(from).length-1;
-  if(locations!==(from.includes('sgNotifyParkedWakeGameRecovery')?2:1))throw Error('INPUT_PUBLIC_READY_PORT_CHANGED:'+from);
-  const marker=`/* input-fixture-port:${edits.length} */${to}`;
-  after=after.split(from).join(marker);edits.push({from,marker,locations});
- }
- let restored=after;for(const {from,marker,locations} of edits){if(restored.split(marker).length!==locations+1)throw Error('INPUT_PUBLIC_READY_PORT_REVERSE_CHANGED');restored=restored.split(marker).join(from);}
- if(restored!==before)throw Error('INPUT_PUBLIC_READY_NONPORT_CHANGE');
+ const rel='tools/fixtures/input_coordinator_lifecycle/public_ready_ports.mjs';
+ const original=path.join(repo,rel), frozen=path.join(snapshot,rel), bytes=fs.readFileSync(original);
+ fs.writeFileSync(frozen,bytes,{flag:'wx'});
+ records.push({path:rel,original,snapshot:frozen,sha256:sha(bytes)});
+ const {isolatePublicReadyConsumers,isolatePublicPcWakeFanout}=await import(pathToFileURL(frozen));
+ const {after,edits}=isolatePublicReadyConsumers(before);
  inert=replaceUniqueSourceText(inert,before,after,'Input Ready projection ports');
  substitutions.push({symbol,selectedCase,beforeSha256:sha(before),afterSha256:sha(after),edits,scope:'Actual projection and original Input Ready consumer. Non-input effect ports isolated; no new Reader or permission.'});
+ if(selectedCase==='wake-dead-host:PC:public-ready'){
+  const preimage=inert;
+  inert=isolatePublicPcWakeFanout(preimage);
+  substitutions.push({symbol:'public PC wake effect ports',selectedCase,beforeSha256:sha(preimage),afterSha256:sha(inert),scope:'Isolated OEM, desktop, statistics and Raw Input effects; original rearm and rescan preserved.'});
+ }
 }
 let gpdPersonaMutexObservation=null;
 if(gpdPersonaMutexSelected){
@@ -1027,7 +1045,15 @@ if(mutation==='rollback-ps-endpoint-ownership'){
  inert=inert.replace(original,original.slice(0,a)+legacy+original.slice(b));substitutions.push({symbol:'psWakeProbeOwnEndpoint',negativeControl:true,scope:'Only replace SDK-root CM ancestry verdict with original profile-marker matching; completeness, session, request, target generation and managed pipe remain unchanged.'});
 }
 if(mutation==='rollback-ps-binding-revision'){
- const original=extract(inert,'inputHostPerformPsWakeRearm').code,a=original.indexOf('    // A replacement of the same intended target'),b=original.indexOf('    const bool rebuiltAlready =',a);if(a<0||b<=a)throw Error('PS target revision rollback anchor');inert=inert.replace(original,original.slice(0,a)+original.slice(b));substitutions.push({symbol:'inputHostPerformPsWakeRearm',negativeControl:true,scope:'Only bypass per-target binding revision and same-intent bounded fresh-read after slow query; request/Host/power checks and exact endpoint ownership remain.'});
+ const original=extract(inert,'inputHostPerformPsWakeRearm').code,a=original.indexOf('    // A replacement of the same intended target'),b=original.indexOf('    const bool rebuiltAlready =',a);
+ if(a<0||b<=a)throw Error('PS target revision rollback anchor');
+ const reuseGuard='if (g_psEndpointOwnership.revision() != ownership.revision) {';
+ const reuse=original.indexOf('if (std::strcmp(decision.action, "reuse") == 0)',b);
+ const rebuild=original.indexOf('if (std::strcmp(decision.action, "rebuild") == 0)',reuse);
+ if(reuse<b||rebuild<=reuse)throw Error('PS target revision rollback reuse branch');
+ const mutatedReuse=replaceUniqueSourceText(original.slice(reuse,rebuild),reuseGuard,'if (false) {','PS target revision rollback locked reuse anchor');
+ inert=inert.replace(original,()=>original.slice(0,a)+original.slice(b,reuse)+mutatedReuse+original.slice(rebuild));
+ substitutions.push({symbol:'inputHostPerformPsWakeRearm',negativeControl:true,scope:'Bypass the early binding revision check and the locked reuse revision check. Keep the rebuild checks and all request, Host, power and endpoint ownership checks.'});
 }
 if(mutation==='rollback-switch-return-rearm'){
  const anchor='const bool switchRecoveryRearmPreserved=inputHostSwitchRecoveryReturnedLocked(retiredHostEpoch,retiredRunId);';
@@ -1323,7 +1349,7 @@ if(gpdSettledFirstOnFullCycleSelected){
  inert+='\nstatic void fixtureGpdOriginalBusAdmission(){\n'+fragment+'}\n';
  fragments.push({symbol:'inputCaptureBusTick/admission-dispatch',source:'native/main.cpp',sourceRange:{start,end},sha256:sha(fragment),exact:true,scope:'Unchanged BUS dispatch slice, invoking the actual serialized enqueue API; complete BUS sampling is not run.'});
 }
-fs.writeFileSync(path.join(snapshot,'native/main.inert.cpp'),inert);const settingsMutexIsolation=isolateCurrentFixtureSettingsMutex(fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/fixture.cpp'),'utf8'),suite==='input-application'?{runtimeRoot:path.join(out,'input-application'),moduleMaintenance:true}:(psExitReceiptSelected||wakeKeptSourceSelected||gpdExpiredFirstOnFullCycleSelected)?{runtimeRoot:path.join(out,'full-pipe-core'),moduleMaintenance:true}:(suite==='lifecycle-directed'||suite==='target-return')?{runtimeRoot:path.join(out,'target-return'),moduleMaintenance:true}:suite==='target-return-family'?{runtimeRoot:path.join(out,'target-return-family'),moduleMaintenance:true}:suite==='family-lifecycle'?{runtimeRoot:gpdPreHideSelected?gpdPreHideRuntimeRoot:path.join(out,'family-lifecycle'),moduleMaintenance:true,gpdPreHideBatchCount:gpdPreHideBatch?.length}:suite==='persona-lifecycle'?{runtimeRoot:path.join(out,'persona-lifecycle'),moduleMaintenance:true}:suite==='switch-recovery'?{runtimeRoot:path.join(out,'switch-recovery'),moduleMaintenance:true}:suite==='tuple-protection'?{runtimeRoot:path.join(out,'tuple-protection'),moduleMaintenance:true}:suite==='off-lifecycle'?{runtimeRoot:sdOffSourceLostSelected?path.join(out,'off-lifecycle',sdOffSelection.selectedVariants[0]):path.join(out,'off-lifecycle'),moduleMaintenance:true}:['late-hide-pending','late-hide-current'].includes(suite)?{runtimeRoot:path.join(out,'late-hide-pending'),moduleMaintenance:true}:managedDll&&!suite?{runtimeRoot:path.join(out,'full-pipe'),moduleMaintenance:true}:undefined);
+fs.writeFileSync(path.join(snapshot,'native/main.inert.cpp'),inert);const settingsMutexIsolation=isolateCurrentFixtureSettingsMutex(fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/fixture.cpp'),'utf8'),suite==='input-application'?{runtimeRoot:path.join(out,'input-application'),moduleMaintenance:true}:(pcPublicSelected||managedHelloEofSelected||initialHelloExpirySelected||psExitReceiptSelected||wakeKeptSourceSelected||gpdExpiredFirstOnFullCycleSelected)?{runtimeRoot:path.join(out,'full-pipe-core'),moduleMaintenance:true}:(suite==='lifecycle-directed'||suite==='target-return')?{runtimeRoot:path.join(out,'target-return'),moduleMaintenance:true}:suite==='target-return-family'?{runtimeRoot:path.join(out,'target-return-family'),moduleMaintenance:true}:suite==='family-lifecycle'?{runtimeRoot:gpdPreHideSelected?gpdPreHideRuntimeRoot:path.join(out,'family-lifecycle'),moduleMaintenance:true,gpdPreHideBatchCount:gpdPreHideBatch?.length}:suite==='persona-lifecycle'?{runtimeRoot:path.join(out,'persona-lifecycle'),moduleMaintenance:true}:suite==='switch-recovery'?{runtimeRoot:path.join(out,'switch-recovery'),moduleMaintenance:true}:suite==='tuple-protection'?{runtimeRoot:path.join(out,'tuple-protection'),moduleMaintenance:true}:suite==='off-lifecycle'?{runtimeRoot:sdOffSourceLostSelected?path.join(out,'off-lifecycle',sdOffSelection.selectedVariants[0]):path.join(out,'off-lifecycle'),moduleMaintenance:true}:['late-hide-pending','late-hide-current'].includes(suite)?{runtimeRoot:path.join(out,'late-hide-pending'),moduleMaintenance:true}:managedDll&&!suite?{runtimeRoot:path.join(out,'full-pipe'),moduleMaintenance:true}:undefined);
 if(oemAfterOffSelected){
  const before='static HANDLE fixturePrivateSettingsMutex(LPSECURITY_ATTRIBUTES attributes,BOOL initialOwner,LPCWSTR requestedName) {';
  const after=before+String.raw`
@@ -1385,7 +1411,9 @@ if(runtimeFaultSelection){
  const families=tokens('runtimeFamilyTokens140'),personas=tokens('runtimePersonaTokens140');
  const one=text=>{const matches=text.match(/root!=normalizeWindowsPathForCompare\(L"(?:\\.|[^"\\])*"\)/g)??[];if(matches.length!==1)throw Error('EXACT_ONE_PRIVATE_RUNTIME_ROOT_REQUIRED');return matches[0];};
  const first=one(settingsMutexIsolation.text);
- const runtimeParameters=families.flatMap(family=>personas.map(persona=>({family,persona,boundary:''})));const edgeTable=/runtimeCancellationEdges140\[\]\s*=\s*\{([^}]+)\}/.exec(fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/persona_lifecycle_cases.inc'),'utf8'));const boundaryTokens=[...(edgeTable?.[1]??'').matchAll(/"([^"\r\n]+)"/g)].map(row=>row[1]);if(boundaryTokens.length!==6||new Set(boundaryTokens).size!==6)throw Error('RUNTIME_CANCEL_EDGE_TABLE_INVALID');for(const [family,persona] of [['rog','steamdeck'],['gpd','elite']])for(const boundary of boundaryTokens)runtimeParameters.push({family,persona,boundary});for(const boundary of ['persistent-budget','persistent-off','persistent-start-failure','persistent-prepared-failure','persistent-repeat-before-observer','persistent-repeat-after-observer'])runtimeParameters.push({family:'gpd',persona:'elite',boundary});const roots=runtimeParameters.map(({family,persona,boundary})=>{const root=path.join(out,'runtime-'+family+'-'+persona+(boundary?'-'+boundary:'')),bound=isolateCurrentFixtureSettingsMutex(originalFixture,{runtimeRoot:root,moduleMaintenance:true});return {family,persona,root,condition:one(bound.text),isolatedSha256:bound.isolatedSha256};});
+ const runtimeParameters=families.flatMap(family=>personas.map(persona=>({family,persona,boundary:''})));const edgeTable=/runtimeCancellationEdges140\[\]\s*=\s*\{([^}]+)\}/.exec(declarations);const boundaryTokens=[...(edgeTable?.[1]??'').matchAll(/"([^"\r\n]+)"/g)].map(row=>row[1]);if(boundaryTokens.length!==6||new Set(boundaryTokens).size!==6)throw Error('RUNTIME_CANCEL_EDGE_TABLE_INVALID');for(const [family,persona] of [['rog','steamdeck'],['gpd','elite']])for(const boundary of boundaryTokens)runtimeParameters.push({family,persona,boundary});for(const boundary of ['persistent-budget','persistent-off','persistent-start-failure','persistent-prepared-failure','persistent-repeat-before-observer','persistent-repeat-after-observer'])runtimeParameters.push({family:'gpd',persona:'elite',boundary});
+ runtimeParameters.push({family:'gpd',persona:'dualsense-edge',boundary:'off-after-stop'});
+ const roots=runtimeParameters.map(({family,persona,boundary})=>{const root=path.join(out,'runtime-'+family+'-'+persona+(boundary?'-'+boundary:'')),bound=isolateCurrentFixtureSettingsMutex(originalFixture,{runtimeRoot:root,moduleMaintenance:true});return {family,persona,root,condition:one(bound.text),isolatedSha256:bound.isolatedSha256};});
  if(new Set(roots.map(row=>row.root)).size!==roots.length)throw Error('RUNTIME_PRIVATE_ROOT_DUPLICATED');
  const combined='('+[first,...roots.map(row=>row.condition)].join(' && ')+')';
  const merged=replaceUniqueSourceText(settingsMutexIsolation.text,first,combined,'exact-source-declared-independent-runtime-roots');
@@ -1411,7 +1439,7 @@ if(applicationMatrixRows){
  settingsMutexIsolation.scope+=' Sixteen independently validated exact private roots only; no parent/prefix admission.';
 }
 
-if(suite==='lifecycle-directed'&&!psExitReceiptSelected&&!gpdExpiredFirstOnFullCycleSelected){
+if(suite==='lifecycle-directed'&&!managedHelloEofSelected&&!initialHelloExpirySelected&&!psExitReceiptSelected&&!gpdExpiredFirstOnFullCycleSelected){
  const originalFixture=fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/fixture.cpp'),'utf8');
  const oneCondition=text=>{const rows=text.match(/root!=normalizeWindowsPathForCompare\(L"(?:\\.|[^"\\])*"\)/g)??[];if(rows.length!==1)throw Error('EXACT_ONE_PRIVATE_RUNTIME_ROOT_REQUIRED');return rows[0];};
  const first=oneCondition(settingsMutexIsolation.text),others=['family-lifecycle','full-pipe-core'].map(mode=>{const root=path.join(out,mode),extra=isolateCurrentFixtureSettingsMutex(originalFixture,{runtimeRoot:root,moduleMaintenance:true});return {root,condition:oneCondition(extra.text),sha256:extra.isolatedSha256};});
@@ -1424,6 +1452,21 @@ if(suite==='lifecycle-directed'&&!psExitReceiptSelected&&!gpdExpiredFirstOnFullC
 }
 
 let fixture=settingsMutexIsolation.text;
+if(managedHelloEofReady){
+ const matches=[...source.matchAll(/^    case WM_APP_EXIT_READY: \{\r?\n[\s\S]*?^    \}(?=\r?$)/gm)];
+ if(matches.length!==1)throw Error('MANAGED_EOF_READY_COMPLETE_CASE_REQUIRED');
+ const ready=matches[0][0];
+ const marker='// MANAGED_HELLO_EOF_READY_SOURCE';
+ if(fixture.split(marker).length!==2)throw Error('MANAGED_EOF_READY_INSERTION_REQUIRED');
+ const captureMarker='// MANAGED_HELLO_EOF_CAPTURE_STOP_SOURCE',attribute='[[nodiscard]] ';
+ const stop=attribute+extract(source.replace(`${attribute}static ymcc::captureLifecycle::StopReceipt inputCaptureStop(`,'static ymcc::captureLifecycle::StopReceipt inputCaptureStop('),'inputCaptureStop').code;
+ if(source.split(stop).length!==2||fixture.split(captureMarker).length!==2)throw Error('MANAGED_EOF_CAPTURE_STOP_SOURCE_REQUIRED');
+ const settlement=['inputCaptureExitOwnershipReleased','inputCaptureAwaitStopForExit'].map(name=>extract(source,name).code);
+ const released=[...source.matchAll(/^static std::atomic<bool> g_captureExitReleased\{false\};\r?$/gm)];
+ if(released.length!==1)throw Error('MANAGED_EOF_CAPTURE_RELEASE_STATE_REQUIRED');
+ fixture='#define YMCC_FIXTURE_MANAGED_HELLO_EOF_READY 1\n'+fixture.replace(marker,()=>ready).replace(captureMarker,()=>[released[0][0],stop,...settlement].join('\n'));
+ fs.writeFileSync(path.join(out,'managed-hello-eof-ready-source.json'),JSON.stringify({readySha256:sha(ready),ready,captureStopSha256:sha(stop),captureStop:stop},null,2),{flag:'wx'});
+}
 if(failedStartSelected){
  const projected=failedStartSelection.selectFailedStartFixture(fixture);
  fixture=projected.text;substitutions.push(projected.receipt);
@@ -1540,28 +1583,54 @@ const runtimeSuccessorDefines=(runtimeFaultSelection||gpdPreHideSelected||delaye
 const workerCostDefines=suite==='worker-cost'?' /DYMCC_WORKER_COST_PRODUCTION_METADATA /DYMCC_MSI_HOST_STAGE_DIAGNOSTIC /DYMCC_MSI_VISIBILITY_DIAGNOSTIC /DYMCC_MSI_USB_NAME_ORIGIN_DIAGNOSTIC /DYMCC_MSI_VISIBILITY_RAW_DIAGNOSTIC /DYMCC_MSI_VISIBILITY_WAKE_DIAGNOSTIC':'';
 const sourceReconfirmCollectionCompiled=sourceReconfirmSelected&&source.includes('static bool xinputReconfirmSelectedCollectionSource(');
 const sourceReconfirmCollectionDefines=sourceReconfirmCollectionCompiled?' /DYMCC_FIXTURE_SOURCE_RECONFIRM_COLLECTION=1':'';
-const sdOffDefines=(psExitReceiptSelected?' /DYMCC_FIXTURE_PS_EXIT_RECEIPT=1':'')+(gpdPreHideSelected?' /DYMCC_FIXTURE_GPD_PENDING_BEFORE_HIDE=1':'')+(sdOffSourceLostSelected?' /DYMCC_FIXTURE_SD_OFF_SOURCE_LOST=1':'')+(oemAfterOffSelected?' /DYMCC_FIXTURE_OEM_AFTER_OFF=1':'')+(nativeWriterReturn?' /DYMCC_FIXTURE_GPD_NATIVE_WRITER_RETURN=1':'')+(gpdSettledFirstOnFullCycleSelected?' /DYMCC_FIXTURE_GPD_SETTLED_FIRST_ON=1':'');
+const sdOffDefines=(pcPublicSelected?' /DYMCC_FIXTURE_PUBLIC_PC_WAKE=1':'')+(managedHelloEofSelected?' /DYMCC_FIXTURE_MANAGED_HELLO_EOF=1':'')+(psExitReceiptSelected?' /DYMCC_FIXTURE_PS_EXIT_RECEIPT=1':'')+(gpdPreHideSelected?' /DYMCC_FIXTURE_GPD_PENDING_BEFORE_HIDE=1':'')+(sdOffSourceLostSelected?' /DYMCC_FIXTURE_SD_OFF_SOURCE_LOST=1':'')+(oemAfterOffSelected?' /DYMCC_FIXTURE_OEM_AFTER_OFF=1':'')+(nativeWriterReturn?' /DYMCC_FIXTURE_GPD_NATIVE_WRITER_RETURN=1':'')+(gpdSettledFirstOnFullCycleSelected?' /DYMCC_FIXTURE_GPD_SETTLED_FIRST_ON=1':'');
 const gpdWakeBoundaryDefines=(gpdR4CandidateBinding?' /DYMCC_GPD_WAKE_R4_BOUNDARY_PROBES=1':gpdPersonaMutexSelected?' /DYMCC_GPD_PERSONA_MUTEX_PROBES=1':'')+sourceReconfirmCollectionDefines;
 const nativeCompilerConfiguration={nativeWriterReturn:nativeWriterReturn==='actual',nativeWriterReturnDefine:nativeWriterReturn?'YMCC_FIXTURE_GPD_NATIVE_WRITER_RETURN=1':null,sdOffSelection,sdOffDefine:sdOffSourceLostSelected?'YMCC_FIXTURE_SD_OFF_SOURCE_LOST=1':null,...(sourceWakeSelected?{nativeOnly:sourceReconfirmSelected,managed:wakeKeptSourceSelected,sourceReconfirmCollectionCompiled,sourceReconfirmCollectionDefine:sourceReconfirmCollectionCompiled?'YMCC_FIXTURE_SOURCE_RECONFIRM_COLLECTION=1':null}:{}),gpdPersonaMutexProbes:gpdPersonaMutexSelected,gpdWakeR4BoundaryProbes:!!gpdR4CandidateBinding,optimization:nativeOptimization,fullOriginalCaseSelection:!selectedCase,performanceEvidence:false,optimizedProductEquivalence:nativeOptimization==='O2'};fs.writeFileSync(path.join(out,'NATIVE-COMPILER-CONFIGURATION.json'),JSON.stringify(nativeCompilerConfiguration,null,2)+'\n');
 const buildStarted=performance.now();
-const build=calibrationToolchainPreamble(vc)+'chcp 65001 >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE'+workerCostDefines+runtimeSuccessorDefines+gpdWakeBoundaryDefines+sdOffDefines+(prepareRejectionSelected?' /DYMCC_PREPARE_REJECTION_COLD_CASE=1':'')+' /c "'+path.join(out,'fixture.cpp')+'" /I"'+native+'" /I"'+json+'" /I"'+webview+'" /Fo"'+path.join(out,'fixture.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'dsu_server.cpp')+'" /Fo"'+path.join(out,'dsu.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'steam_original_recovery_engine.cpp')+'" /I"'+json+'" /Fo"'+path.join(out,'steam-original-recovery.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo "'+path.join(out,'fixture.obj')+'" "'+path.join(out,'dsu.obj')+'" "'+path.join(out,'steam-original-recovery.obj')+'" /Fe"'+path.join(out,'CoordinatorFixture.exe')+'" /link /SUBSYSTEM:CONSOLE /MACHINE:x64 "'+path.join(repo,'deps/webview2/build/native/x64/WebView2LoaderStatic.lib')+'" "%WindowsSdkDir%Lib\\%WindowsSDKVersion%um\\x64\\WindowsApp.lib" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib\r\nexit /b %errorlevel%\r\n';fs.writeFileSync(path.join(out,'build.cmd'),build);
+let build=calibrationToolchainPreamble(vc)+'chcp 65001 >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE'+workerCostDefines+runtimeSuccessorDefines+gpdWakeBoundaryDefines+sdOffDefines+(prepareRejectionSelected?' /DYMCC_PREPARE_REJECTION_COLD_CASE=1':'')+' /c "'+path.join(out,'fixture.cpp')+'" /I"'+native+'" /I"'+json+'" /I"'+webview+'" /Fo"'+path.join(out,'fixture.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'dsu_server.cpp')+'" /Fo"'+path.join(out,'dsu.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /'+nativeOptimization+' /showIncludes /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c "'+path.join(native,'steam_original_recovery_engine.cpp')+'" /I"'+json+'" /Fo"'+path.join(out,'steam-original-recovery.obj')+'"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo "'+path.join(out,'fixture.obj')+'" "'+path.join(out,'dsu.obj')+'" "'+path.join(out,'steam-original-recovery.obj')+'" /Fe"'+path.join(out,'CoordinatorFixture.exe')+'" /link'+(failedStartSelected?' /VERBOSE:LIB':'')+' /SUBSYSTEM:CONSOLE /MACHINE:x64 "'+path.join(repo,'deps/webview2/build/native/x64/WebView2LoaderStatic.lib')+'" "%WindowsSdkDir%Lib\\%WindowsSDKVersion%um\\x64\\WindowsApp.lib" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib\r\nexit /b %errorlevel%\r\n';
+if(failedStartSelected||psExitReceiptSelected){
+ const stages=['fixture-tu','dsu-tu','steam-recovery-tu','link'];
+ let next=0;
+ build=build.replace(/^cl [^\r\n]+/gm,command=>{
+  const stage=stages[next++];
+  if(!stage)throw Error('UNEXPECTED_COORDINATOR_BUILD_STAGE');
+  return `echo YMCC_BUILD_STAGE ${stage} START %TIME%\r\n${command}\r\nset "YMCC_STAGE_EXIT=%errorlevel%"\r\necho YMCC_BUILD_STAGE ${stage} END %TIME% %YMCC_STAGE_EXIT%\r\nif not "%YMCC_STAGE_EXIT%"=="0" exit /b %YMCC_STAGE_EXIT%`;
+ });
+ if(next!==stages.length)throw Error('MISSING_COORDINATOR_BUILD_STAGE');
+}
+fs.writeFileSync(path.join(out,'build.cmd'),build);
 if(prepareOnly){
  const pin=file=>{const bytes=fs.readFileSync(file);return {path:path.resolve(file),bytes:bytes.length,sha256:sha(bytes)};};
  const sourceChanges=records.filter(row=>sha(fs.readFileSync(row.original))!==row.sha256||sha(fs.readFileSync(row.snapshot))!==row.sha256).map(row=>row.path);
  const generated=compiledGenerated.map(row=>{const actual=pin(row.path);if(actual.sha256!==row.sha256)throw Error('PREPARED_GENERATED_INPUT_CHANGED:'+row.path);return actual;});
- const prepare={schemaVersion:1,status:sourceChanges.length?'REJECTED_PREPARATION_SOURCE_DRIFT':'PREPARED_NOT_COMPILED',out,runtimeRoot:gpdPreHideRuntimeRoot,selectedCase,selection:gpdPreHideSelection,
+ const preparedModeTimeoutMs=pcPublicSelected?pcPublicRuntimeBudget.runtimeBudgetMs:failedStartPrepare?45000:90000;
+ const runtimeRoot=pcPublicSelected?path.join(out,'full-pipe-core'):failedStartPrepare?path.join(out,'switch-recovery'):gpdPreHideRuntimeRoot;
+ const prepare={schemaVersion:1,status:sourceChanges.length?'REJECTED_PREPARATION_SOURCE_DRIFT':'PREPARED_NOT_COMPILED',out,runtimeRoot,selectedCase,selection:pcPublicSelected?{suite,expectedCases:['WAKE/PC/wake-dead-host-public-ready-real-managed-pipe']}:failedStartPrepare?{suite,expectedCases:[selectedCase],nativeOnly:true,nativeOptimization}:gpdPreHideSelection,
+  ...(pcPublicSelected?{nativeLaunch:{executable:path.join(out,'CoordinatorFixture.exe'),arguments:[runtimeRoot,'full-pipe-core','case:'+selectedCase,managedDll],cwd:runtimeRoot,environment:{YEMAN_POWER_CONTROL_DIR:runtimeRoot,YMCC_FIXTURE_DOTNET:selectedDotnet,LOCALAPPDATA:path.join(runtimeRoot,'local'),TEMP:path.join(runtimeRoot,'temp'),TMP:path.join(runtimeRoot,'temp')},timeoutMs:preparedModeTimeoutMs,cleanupReserveMs:pcPublicRuntimeBudget.cleanupReserveMs},managedArtifacts:[managedDll,managedProof.manifest,managedDll.replace(/\.dll$/i,'.deps.json'),managedDll.replace(/\.dll$/i,'.runtimeconfig.json'),selectedDotnet].map(pin)}:{}),
+  ...(failedStartPrepare?{nativeLaunch:{executable:path.join(out,'CoordinatorFixture.exe'),arguments:[runtimeRoot,'switch-recovery'],cwd:runtimeRoot,environment:{YEMAN_POWER_CONTROL_DIR:runtimeRoot,YMCC_FIXTURE_FAMILY:'',YMCC_FIXTURE_DOTNET:'',YMCC_FIXTURE_MOTION_DLL:'',YMCC_FIXTURE_INPUT_BOOT:'',YMCC_FIXTURE_INPUT_INDEX:''},timeoutMs:preparedModeTimeoutMs}}:{}),
   snapshotRoot:snapshot,sourceCopies:records,sourceExpansion,expandedSource:pin(expandedFile),generated,buildRecipe:pin(path.join(out,'build.cmd')),
   core,structCore,compilerHeaderBindings,substitutions,fragments,settingsMutexIsolation,executingConsumer,
   sourceManifest:pin(path.join(out,'source-manifest.json')),sourceChanges,sourceFullTranslationUnit:true,
-  compilerInvocations:0,businessExecutions:0,compilerObservedClosureEstablished:false,originalCompileTimeoutMs:300000,originalModeTimeoutMs:90000,
+  compilerInvocations:0,businessExecutions:0,compilerObservedClosureEstablished:false,originalCompileTimeoutMs:300000,originalModeTimeoutMs:preparedModeTimeoutMs,
   meaning:'Original preparation and exact build recipe only. Actual compiler-observed closure, Native result, current whole parent and hardware remain unaccepted.'};
  const prepareFile=path.join(out,'PREPARE.json');fs.writeFileSync(prepareFile,JSON.stringify(prepare,null,2)+'\n',{flag:'wx'});
  const result={schemaVersion:1,status:prepare.status,preparation:pin(prepareFile),selectedCase,sourceCopies:records.length,generated:generated.length,
-  compilerInvocations:0,businessExecutions:0,sourceChanges,preparationMs:performance.now()-buildStarted,compileTimeoutMs:300000,modeTimeoutMs:90000};
+  compilerInvocations:0,businessExecutions:0,sourceChanges,preparationMs:performance.now()-preparationStarted,compileTimeoutMs:300000,modeTimeoutMs:preparedModeTimeoutMs};
  fs.writeFileSync(path.join(out,'PREPARE-ONLY-RESULT.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result));process.exit(sourceChanges.length?1:0);
 }
 
-const p=spawnSync('cmd.exe',['/d','/c',path.join(out,'build.cmd')],{cwd:out,windowsHide:true,encoding:'utf8',timeout:300000,maxBuffer:4*1024*1024});fs.writeFileSync(path.join(out,'build.log'),(p.stdout??'')+(p.stderr??''));fs.writeFileSync(path.join(out,'build-process.json'),JSON.stringify({elapsedMs:performance.now()-buildStarted,exitCode:p.status,signal:p.signal,error:p.error?{code:p.error.code,message:p.error.message}:null,timedOut:p.error?.code==='ETIMEDOUT',timeoutMs:300000},null,2),{flag:'wx'});if(p.status!==0)throw Error('full native fixture compile failed '+p.status+' '+path.join(out,'build.log'));
+const compileTimeoutMs=compileBudget('before-compile');
+const p=spawnSync('cmd.exe',['/d','/c',path.join(out,'build.cmd')],{cwd:out,windowsHide:true,encoding:'utf8',timeout:compileTimeoutMs,maxBuffer:4*1024*1024});
+const elapsedMs=performance.now()-buildStarted,buildLog=(p.stdout??'')+(p.stderr??'');
+fs.writeFileSync(path.join(out,'build.log'),buildLog);
+const linkObservation=(failedStartSelected||psExitReceiptSelected)?await import('./fixtures/input_coordinator_lifecycle/link_observation.mjs'):null;
+fs.writeFileSync(path.join(out,'build-process.json'),JSON.stringify({elapsedMs,exitCode:p.status,signal:p.signal,error:p.error?{code:p.error.code,message:p.error.message}:null,timedOut:p.error?.code==='ETIMEDOUT',timeoutMs:compileTimeoutMs,
+ ...(linkObservation?{buildStages:linkObservation.observeBuildStages(p.stdout??'')}:{}),
+},null,2),{flag:'wx'});
+if(p.status!==0)throw Error('full native fixture compile failed '+p.status+' '+path.join(out,'build.log'));
+if(failedStartSelected){
+ fs.writeFileSync(path.join(out,'link-observation.json'),JSON.stringify(linkObservation.observeLinkLibraries(buildLog),null,2),{flag:'wx'});
+}
 const closure=nativeCompilerInputClosure({records,buildLog:(p.stdout??'')+(p.stderr??''),snapshotRoot:snapshot,generatedFiles:compiledGenerated.map(r=>r.path),requiredSources:[...(gpdLiveSdTransferSelected?['native/msi_native_foreground_isolation_runtime.h','native/native_visibility_cold_runtime.h','native/virtual_switch_execution_return_runtime.h']:[]),...expansionInputs,...mutatedHeaderInputs,'native/dsu_server.cpp','native/steam_original_recovery_engine.cpp',...records.filter(r=>r.path.startsWith('tools/')).map(r=>r.path)]});
 for(const r of compiledGenerated)if(sha(fs.readFileSync(r.path))!==r.sha256)throw Error('GENERATED_INPUT_CHANGED_DURING_COMPILE:'+r.path);
 
@@ -1579,7 +1648,7 @@ const snapshotCopies=[...records];records.splice(0,records.length,...closure.rec
 // One immutable compiled candidate runs native and pipe modes in separate owned processes.
 // Reusing this exact EXE saves the former second full-TU build; no stale executable cache.
 const nativeModes=['entry','mutation1','mutation2','rollback','queued-exception','queued-exception-common','healthy-log-exception','start-protection','recovery-protection','record-read','switch-recovery','tuple-protection'];
-const modes=psExitReceiptSelected?psExitReceiptModes:(wakeKeptSourceSelected||wakeKeptSelected||gpdExpiredFirstOnFullCycleSelected)?['full-pipe-core']:suite==='input-application'?(applicationMatrixRows?applicationMatrixRows.map(row=>row.runtimeMode):['input-application']):suite==='lifecycle-directed'?['target-return','family-lifecycle','full-pipe-core']:suite==='target-return'?['target-return']:suite==='target-return-family'?['target-return-family']:suite==='switch-recovery'?['switch-recovery']:suite==='tuple-protection'?['tuple-protection']:suite==='off-lifecycle'?['off-lifecycle']:suite==='focus-recovery'?['focus-recovery']:suite==='worker-cost'?[...nativeModes,'late-hide-pending','late-hide-publication','late-hide-inflight','late-hide-inflight-edges','late-hide-orphaned-inflight','worker-cost']:suite==='recovery-cost'?[...nativeModes,'late-hide-pending','late-hide-publication','late-hide-inflight','late-hide-inflight-edges','late-hide-orphaned-inflight','recovery-cost']:suite==='late-hide-orphaned-inflight'?['late-hide-orphaned-inflight']:suite==='late-hide-inflight-edges'?['late-hide-inflight-edges']:suite==='late-hide-inflight'?['late-hide-inflight']:suite==='late-hide-current'?['late-hide-pending','late-hide-publication','late-hide-inflight','late-hide-inflight-edges','late-hide-orphaned-inflight']:suite==='late-hide-publication'?['late-hide-publication']:suite==='late-hide-pending'?['late-hide-pending']:suite==='cold-msi-archive'?['cold-msi-archive']:suite==='cold-archive'?['cold-archive']:suite==='family-lifecycle'?['family-lifecycle']:suite==='persona-lifecycle'?['persona-lifecycle']:managedDll?(suite==='all'?[...nativeModes,'full-pipe','persona-lifecycle','focus-recovery',...(coldRecord?['cold-archive']:[])]:['full-pipe']):mutation?(mutation==='bypass-admission'?['start-protection']:mutation.startsWith('rollback-switch-')?['switch-recovery']:['recovery-protection']):nativeModes;
+const modes=psExitReceiptSelected?psExitReceiptModes:(managedHelloEofSelected||initialHelloExpirySelected||wakeKeptSourceSelected||wakeKeptSelected||gpdExpiredFirstOnFullCycleSelected)?['full-pipe-core']:suite==='input-application'?(applicationMatrixRows?applicationMatrixRows.map(row=>row.runtimeMode):['input-application']):suite==='lifecycle-directed'?['target-return','family-lifecycle','full-pipe-core']:suite==='target-return'?['target-return']:suite==='target-return-family'?['target-return-family']:suite==='switch-recovery'?['switch-recovery']:suite==='tuple-protection'?['tuple-protection']:suite==='off-lifecycle'?['off-lifecycle']:suite==='focus-recovery'?['focus-recovery']:suite==='worker-cost'?[...nativeModes,'late-hide-pending','late-hide-publication','late-hide-inflight','late-hide-inflight-edges','late-hide-orphaned-inflight','worker-cost']:suite==='recovery-cost'?[...nativeModes,'late-hide-pending','late-hide-publication','late-hide-inflight','late-hide-inflight-edges','late-hide-orphaned-inflight','recovery-cost']:suite==='late-hide-orphaned-inflight'?['late-hide-orphaned-inflight']:suite==='late-hide-inflight-edges'?['late-hide-inflight-edges']:suite==='late-hide-inflight'?['late-hide-inflight']:suite==='late-hide-current'?['late-hide-pending','late-hide-publication','late-hide-inflight','late-hide-inflight-edges','late-hide-orphaned-inflight']:suite==='late-hide-publication'?['late-hide-publication']:suite==='late-hide-pending'?['late-hide-pending']:suite==='cold-msi-archive'?['cold-msi-archive']:suite==='cold-archive'?['cold-archive']:suite==='family-lifecycle'?['family-lifecycle']:suite==='persona-lifecycle'?['persona-lifecycle']:managedDll?(suite==='all'?[...nativeModes,'full-pipe','persona-lifecycle','focus-recovery',...(coldRecord?['cold-archive']:[])]:['full-pipe']):mutation?(mutation==='bypass-admission'?['start-protection']:mutation.startsWith('rollback-switch-')?['switch-recovery']:['recovery-protection']):nativeModes;
 if(reuseSuite)modes.push(reuseSuite);
 if(suite==='late-hide-pending'||reuseSuite==='late-hide-pending'){
  const header=fs.readFileSync(path.join(snapshot,'native/msi_late_hide_pending.h'),'utf8');
@@ -1745,6 +1814,35 @@ if(gpdPreHideSelected){
   sourceHashes:armEvidence.flatMap(({native,managed})=>[native,managed])};
  fs.writeFileSync(path.join(out,'ps-exit-receipt-selection-observed.json'),JSON.stringify(selectedCaseScope,null,2),{flag:'wx'});
  if(!exact)throw Error('PS_EXIT_RECEIPT_EXPLICIT_SCOPE_MISMATCH');
+}else if(managedHelloEofSelected){
+ const [producer]=results, rows=producer?.result?.cases??[], [proof]=rows;
+ const exact=results.length===1&&producer.mode==='full-pipe-core'&&rows.length===1&&proof.name===selectedCase;
+ const semanticPassed=exact&&producer.exitCode===0&&producer.result.status==='PASS'&&producer.result.forbiddenIo===0&&
+  proof.passed===true&&proof.verifiedLiveOwner===true&&proof.transportStopped===true&&
+  proof.actualReadyExecuted===managedHelloEofReady&&proof.hostExitGateAcceptance===managedHelloEofReady&&
+  (!managedHelloEofReady||(proof.ready?.retainedBeforeEof===true&&proof.ready?.retainedAfterEof===true&&proof.ready?.wrongHostCreationRejected===true&&proof.ready?.staleCaptureGenerationRejected===true&&proof.ready?.retainedForCaptureAfterHostReturn===true&&proof.ready?.captureWorkerRetainedAndClosedByActualStop===true&&proof.ready?.closeAttempts===1&&proof.ready?.teardownAfterClose===true))&&
+  proof.managedChild?.nativeObservedExitCode===5&&proof.managedChild?.terminalSettlement?.Reason==='read-failed';
+ selectedCaseScope={status:semanticPassed?'PASS':'FAIL',selectedCase,exact,semanticPassed,actualReadyExecuted:managedHelloEofReady&&semanticPassed,actualCases:rows.map(row=>row.name),producer};
+ fs.writeFileSync(path.join(out,selectedCase+'-observed.json'),JSON.stringify(selectedCaseScope,null,2),{flag:'wx'});
+ if(!semanticPassed)throw Error('MANAGED_HELLO_EOF_EVIDENCE_INCOMPLETE');
+}else if(initialHelloExpirySelected){
+ const expectedCases=[initialHelloExpiryCaseName];
+ const producer=results[0],rows=producer?.result?.cases;
+ const actualCases=rows?.map(row=>row.name),proof=rows?.[0]?.initialPipeBudget;
+ const exact=results.length===1&&producer.mode==='full-pipe-core'&&JSON.stringify(actualCases)===JSON.stringify(expectedCases);
+ const trace=producer?.result?.assertionTrace;
+ const requiredAssertions=[
+  'timed-out first Start cannot report a prepared or neutralized target',
+  'first Start timing out in HELLO publishes one failure and no success for its original ON request',
+  'OFF after timed-out first Start leaves no prepared, neutralized or possible target state',
+ ];
+ const semanticPassed=exact&&producer.exitCode===0&&producer.result.status==='PASS'&&producer.result.forbiddenIo===0&&
+  Array.isArray(trace)&&trace.length>0&&trace.length===producer.result.checks&&
+  trace.every((row,index)=>row?.case===initialHelloExpiryCaseName&&row.checkIndex===index+1&&row.passed===true)&&
+  requiredAssertions.every(assertion=>trace.filter(row=>row.assertion===assertion).length===1)&&
+  proof?.started===false&&proof.expires===true&&proof.finalSuccess===0&&proof.finalFailure===1;
+ selectedCaseScope={selectedCase,expectedCases,actualCases,exact,semanticPassed};
+ if(!selectedCaseScope.exact)throw Error('INITIAL_HELLO_EXPIRY_EXPLICIT_SCOPE_MISMATCH');
 }else if(wakeKeptSelected){
  const expected=wakeKeptScope(fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc'),'utf8')),actualCases=results[0]?.result?.cases?.map(row=>row.name);
  selectedCaseScope={...expected,actualCases,exact:results.length===1&&results[0].mode==='full-pipe-core'&&JSON.stringify(expected.expectedCases)===JSON.stringify(actualCases)};
@@ -1833,4 +1931,4 @@ const applicationMatrixSelection=applicationMatrixRows?{
  notRun:applicationMatrixRows.slice(results.length),sharedRuntimeBudgetMs:45000,elapsedMs:performance.now()-applicationMatrixStarted,
  exactScope:results.length===16&&results.every((row,index)=>row.mode===applicationMatrixRows[index].runtimeMode&&row.nativeMode==='input-application'&&row.result?.cases?.length===1&&row.result.cases[0].from===applicationMatrixRows[index].from&&row.result.cases[0].mode===applicationMatrixRows[index].mode&&row.result.cases[0].boot===applicationMatrixRows[index].boot)
 }:null;
-const candidateChanged=productCandidateDrift();const candidateSourceGraph=productCandidateBinding?{manifest:path.join(out,'source-manifest.json'),manifestSha256:sha(fs.readFileSync(path.join(out,'source-manifest.json'))),records:records.length,observedIncludePaths:closure.observedIncludePaths.length,candidateRecords:records.filter(row=>selectedCandidateFiles.includes(row.path))}:null;const changed=records.filter(r=>sha(fs.readFileSync(r.original))!==r.sha256||sha(fs.readFileSync(r.snapshot))!==r.sha256).map(r=>r.path);if(managedProof&&(sha(fs.readFileSync(managedDll))!==managedProof.dll.sha256||sha(fs.readFileSync(managedProof.manifest))!==managedProof.manifestSha256))changed.push('managed-prerequisite');changed.push(...candidateChanged);const result={...(sourceWakeSelected?{nativeOnly:sourceReconfirmSelected,managed:wakeKeptSourceSelected}:{}),selectedCaseScope,gpdPersonaMutexObservation,executingConsumer,productCandidateBinding,sourceWakeSelection,candidateCoreAudit,candidateSourceGraph,status:sha(fs.readFileSync(expandedFile))===sourceExpansion.expandedSha256&&compiledGenerated.every(r=>sha(fs.readFileSync(r.path))===r.sha256)&&(!(psExitReceiptSelected||prepareRejectionSelected||gpdPreHideSelected||failedStartSelected)||selectedCaseScope?.semanticPassed===true)&&(!familySelection||familySelection.exactScope)&&(!applicationMatrixSelection||applicationMatrixSelection.exactScope)&&results.every(r=>r.result&&r.result.forbiddenIo===0&&(r.mode==='full-pipe-core-negative'?selectedCaseScope?.negativeObserved===true:orphanBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedOrphanFailures.length&&expectedOrphanFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):inflightBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedInflightFailures.length&&expectedInflightFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):publicationBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedPublicationFailures.length&&expectedPublicationFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):lateHideBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedLateHideFailures.length&&expectedLateHideFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):mutation?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.some(f=>f.assertion===expectedMutationAssertion):(r.mode.startsWith('mutation')?r.exitCode===1&&r.result.status==='FAIL':r.exitCode===0&&r.result.status==='PASS')))&&changed.length===0?'PASS':'FAIL',results,changed,productionEdited:false,nativeCompilerConfiguration,mutation,suite,family,familySelection,reuseSuite,reuseBudgetMs,requestedModes:[...modes],selectedDotnet,applicationRequestBinding,motionLibraryBinding,applicationMatrixSelection,productBeforeBinding,expectedLateHideFailures:lateHideBefore?expectedLateHideFailures:[],expectedPublicationFailures:publicationBefore?expectedPublicationFailures:[],expectedInflightFailures:inflightBefore?expectedInflightFailures:[],expectedOrphanFailures:orphanBefore?expectedOrphanFailures:[],coldRecordBinding,oneCompiledCandidate:true,managedProof,managedPreparation,expandedSourceChanged:sha(fs.readFileSync(expandedFile))!==sourceExpansion.expandedSha256,compiledGeneratedChanged:compiledGenerated.filter(r=>sha(fs.readFileSync(r.path))!==r.sha256).map(r=>r.path),copiedButUncompiledChanged:closure.copiedButUncompiled.filter(r=>sha(fs.readFileSync(r.original))!==r.sha256).map(r=>r.path),sourceFullTranslationUnit:true,normalProductMainExecuted:false,realDeviceIo:false};fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2));process.exitCode=result.status==='PASS'?0:1;
+const candidateChanged=productCandidateDrift();const candidateSourceGraph=productCandidateBinding?{manifest:path.join(out,'source-manifest.json'),manifestSha256:sha(fs.readFileSync(path.join(out,'source-manifest.json'))),records:records.length,observedIncludePaths:closure.observedIncludePaths.length,candidateRecords:records.filter(row=>selectedCandidateFiles.includes(row.path))}:null;const changed=records.filter(r=>sha(fs.readFileSync(r.original))!==r.sha256||sha(fs.readFileSync(r.snapshot))!==r.sha256).map(r=>r.path);if(managedProof&&(sha(fs.readFileSync(managedDll))!==managedProof.dll.sha256||sha(fs.readFileSync(managedProof.manifest))!==managedProof.manifestSha256))changed.push('managed-prerequisite');changed.push(...candidateChanged);const result={...(sourceWakeSelected?{nativeOnly:sourceReconfirmSelected,managed:wakeKeptSourceSelected}:{}),selectedCaseScope,gpdPersonaMutexObservation,executingConsumer,productCandidateBinding,sourceWakeSelection,candidateCoreAudit,candidateSourceGraph,status:sha(fs.readFileSync(expandedFile))===sourceExpansion.expandedSha256&&compiledGenerated.every(r=>sha(fs.readFileSync(r.path))===r.sha256)&&(!(initialHelloExpirySelected||psExitReceiptSelected||prepareRejectionSelected||gpdPreHideSelected||failedStartSelected)||selectedCaseScope?.semanticPassed===true)&&(!familySelection||familySelection.exactScope)&&(!applicationMatrixSelection||applicationMatrixSelection.exactScope)&&results.every(r=>r.result&&r.result.forbiddenIo===0&&(r.mode==='full-pipe-core-negative'?selectedCaseScope?.negativeObserved===true:orphanBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedOrphanFailures.length&&expectedOrphanFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):inflightBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedInflightFailures.length&&expectedInflightFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):publicationBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedPublicationFailures.length&&expectedPublicationFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):lateHideBefore?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.length===expectedLateHideFailures.length&&expectedLateHideFailures.every(a=>r.result.failures.some(f=>f.assertion===a)):mutation?r.exitCode===1&&r.result.status==='FAIL'&&r.result.failures.some(f=>f.assertion===expectedMutationAssertion):(r.mode.startsWith('mutation')?r.exitCode===1&&r.result.status==='FAIL':r.exitCode===0&&r.result.status==='PASS')))&&changed.length===0?'PASS':'FAIL',results,changed,productionEdited:false,nativeCompilerConfiguration,mutation,suite,family,familySelection,reuseSuite,reuseBudgetMs,requestedModes:[...modes],selectedDotnet,applicationRequestBinding,motionLibraryBinding,applicationMatrixSelection,productBeforeBinding,expectedLateHideFailures:lateHideBefore?expectedLateHideFailures:[],expectedPublicationFailures:publicationBefore?expectedPublicationFailures:[],expectedInflightFailures:inflightBefore?expectedInflightFailures:[],expectedOrphanFailures:orphanBefore?expectedOrphanFailures:[],coldRecordBinding,oneCompiledCandidate:true,managedProof,managedPreparation,expandedSourceChanged:sha(fs.readFileSync(expandedFile))!==sourceExpansion.expandedSha256,compiledGeneratedChanged:compiledGenerated.filter(r=>sha(fs.readFileSync(r.path))!==r.sha256).map(r=>r.path),copiedButUncompiledChanged:closure.copiedButUncompiled.filter(r=>sha(fs.readFileSync(r.original))!==r.sha256).map(r=>r.path),sourceFullTranslationUnit:true,normalProductMainExecuted:false,realDeviceIo:false};fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2));process.exitCode=result.status==='PASS'?0:1;

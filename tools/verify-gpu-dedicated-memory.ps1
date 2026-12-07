@@ -46,7 +46,32 @@ Compile ($common+@('/W4','/WX','/O2','/DNDEBUG',"/I$(Join-Path $root 'deps\json'
     '/link','gdi32.lib','ole32.lib','advapi32.lib')) 'windows-compile.txt'
 $windowsReceipt=@(& (Join-Path $OutputRoot 'windows.exe') $OutputRoot (Join-Path $root 'tools\fixtures\gpu-dedicated-memory-g3e-20261014.json'))
 if($LASTEXITCODE -or $windowsReceipt.Count -ne 1 -or $windowsReceipt[0] -notmatch '^GPU_DEDICATED_MEMORY_WINDOWS_SELFTEST_OK cases=(\d+) hardware=fake registry=fake$'){throw 'Windows transport receipt failed'}
-$windowsCases=[int]$matches[1];$windowsReceipt|Tee-Object -FilePath (Join-Path $OutputRoot 'windows-receipt.txt')
+function Assert-WindowsGpuMemoryResult([pscustomobject]$Result, [int]$Cases) {
+    if ($Cases -le 0 -or $Result.ok -isnot [bool] -or !$Result.ok -or
+        $Result.hardwareAccess -isnot [bool] -or $Result.hardwareAccess -or
+        $Result.registryAccess -isnot [bool] -or $Result.registryAccess -or
+        $Result.cases -isnot [System.Collections.IList] -or $Result.cases.Count -ne $Cases) {
+        throw 'Windows transport report does not match the mock-only completion receipt'
+    }
+    $expected = [ordered]@{
+        'power-expired-at-intake' = $false
+        'power-expired-at-journal-publish' = $false
+        'power-expired-at-firmware-submit' = $false
+        'power-expired-after-submit' = $true
+    }
+    foreach ($name in $expected.Keys) {
+        $row = $Result.candidateResponses.$name
+        $attempted = $row.writeDiagnostics.valueWriteAttempted
+        if ($row.ok -isnot [bool] -or $row.ok -or $row.available -isnot [bool] -or $row.available -or
+            $attempted -isnot [bool] -or $attempted -ne $expected[$name]) {
+            throw "Windows transport power-retirement report mismatch: $name"
+        }
+    }
+}
+$windowsCases=[int]$matches[1]
+$windowsResult=Get-Content -LiteralPath (Join-Path $OutputRoot 'windows-result.json') -Raw | ConvertFrom-Json
+Assert-WindowsGpuMemoryResult $windowsResult $windowsCases
+$windowsReceipt|Tee-Object -FilePath (Join-Path $OutputRoot 'windows-receipt.txt')
 Compile ($common+@('/W4','/WX','/O2','/DNDEBUG',"/I$(Join-Path $root 'deps\json')",
     (Join-Path $root 'tools\gpu_dedicated_memory_probe.cpp'),"/Fo$OutputRoot\probe.obj","/Fe$OutputRoot\YMCC-G3E-Memory-ReadOnly.exe",
     '/link','gdi32.lib','ole32.lib','advapi32.lib')) 'probe-compile.txt'

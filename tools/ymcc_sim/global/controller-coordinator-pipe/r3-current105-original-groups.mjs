@@ -2,7 +2,7 @@
 // entry name differs; counts/status/exact occurrence admission belongs to the current oracle.
 import {LIFECYCLE_VERSION,verifyR3ProtectedPs,verifyR3BoundaryPs} from './r3-contract.mjs';
 import {LEGACY_SPEC} from './r3-reviewed-contract.mjs';
-import {terminal29PsSuspendReport} from './r3-current105-ordered-observation.mjs';
+import {terminal29PsSuspendReport,terminal29RecreateRevocationPipeSha256} from './r3-current105-ordered-observation.mjs';
 const need=(ok,code)=>{if(!ok)throw Error(code);};
 const PS_CASE='ROG/full-coordinator-real-managed-pipe/';
 export function verifySwitchVerification(test,options={}){
@@ -208,6 +208,11 @@ if(kind==='refresh'){
  }else need(q.requestedPersonaAfter==='dualsense-edge'&&q.requestedMatchesBound&&follow.newProcesses===0&&child.creates===1&&child.events.filter(e=>e==='frame').length===7&&follow.requestId===q.requestIdAfter,'SAME_PERSONA_REENTRY_DID_NOT_COMPLETE_OWN_NEW_REQUEST');
 }
 }
-verifyTargetBinding(r.cases[16],options);verifyLateOwnership(r.cases[17],options);verifyLineageReceipt(r.cases[18]);verifyR3ProtectedPs(r.cases[19]);for(const row of r.cases.filter(c=>['natural-return','expired-queued-task','new-same-persona-ticket','unprotected-task-new-ticket'].some(kind=>c.name==='PS-WAKE/protected-boundary/'+kind)))verifyR3BoundaryPs(row);verifyReader(r.cases.find(row=>row.name==='PS-WAKE/read-only-endpoint-enumeration'),options);
+// This fixture pair retains independent binding protection under cancellation rollback.
+const retainsBinding=options.cancellationRollback===true&&options.psPowerPauseContinuation===true&&
+ options.managedInputContract==='current105-terminal29-shared-input-power-v1'&&
+ options.pipeCasesSourceSha256===terminal29RecreateRevocationPipeSha256&&
+ options.prepareAckCasesSourceSha256==='7829d42f980b234c4b875d359a64e5b8e61ef3913f9c844858f10496ea570a05';
+verifyTargetBinding(r.cases[16],retainsBinding?{bindingRollback:false}:options);verifyLateOwnership(r.cases[17],options);verifyLineageReceipt(r.cases[18]);verifyR3ProtectedPs(r.cases[19]);for(const row of r.cases.filter(c=>['natural-return','expired-queued-task','new-same-persona-ticket','unprotected-task-new-ticket'].some(kind=>c.name==='PS-WAKE/protected-boundary/'+kind)))verifyR3BoundaryPs(row);verifyReader(r.cases.find(row=>row.name==='PS-WAKE/read-only-endpoint-enumeration'),options);
 if(options.managedInputContract==='current105-terminal26-sdk-lifetime-compact-v1'||options.managedInputContract==='current105-terminal29-shared-input-power-v1')verifyTerminal26ReturnGroups(r);
 }

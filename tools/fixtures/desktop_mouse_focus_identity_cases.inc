@@ -63,20 +63,28 @@ static struct Executor {
 } g_mouseFocusReads;
 static unsigned reads=0;
 static bool readable=false;
+static bool reuseInputPresent=false;
 struct ForegroundObserver {
-    Context observe(bool){
-        ++reads;
+    std::shared_ptr<const ForegroundImageIdentity> image;
+    Context observe(bool,bool,HWND expectedWindow,DWORD expectedPid,
+        const std::shared_ptr<const ForegroundImageIdentity>& previous){
         Context context;
         context.window=reinterpret_cast<std::uintptr_t>(foreground);
         context.pid=foregroundPid;
+        if(foreground!=expectedWindow||foregroundPid!=expectedPid)return context;
+        ++reads;
+        reuseInputPresent=static_cast<bool>(previous);
         context.identityKnown=readable;
         if(readable){
+            image=std::make_shared<const ForegroundImageIdentity>();
             context.created=foregroundBirth;
             context.foregroundImage=foregroundImage;
             context.desktop=context.explorer=foregroundExplorer;
         }
+        else image.reset();
         return context;
     }
+    std::shared_ptr<const ForegroundImageIdentity> imageIdentity()const{return image;}
 };
 static unsigned startMenuChecks=0;
 static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsShell){
@@ -431,6 +439,15 @@ static void test(){
     };
     const auto observe=[] {return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
         g_desktopMouseBackendSelected,g_mousePolicy.current());};
+    reset();readable=true;
+    observe();g_mouseFocusReads.finishRead()();
+    need(!reuseInputPresent&&g_desktopMouseFocusIdentity.load()->imageIdentity,"first queued observation publishes the image fact");
+    foreground=&windowB;++g_desktopMouseFocusEpoch;g_mousePolicy.selected=Mode::On;
+    observe();g_mouseFocusReads.finishRead()();
+    need(reuseInputPresent,"a new window and mode still receive the prior image fact for birth validation");
+    ++g_desktopMouseBoundary;
+    observe();g_mouseFocusReads.finishRead()();
+    need(!reuseInputPresent,"a changed safety boundary does not lend the prior image fact");
     for(const bool desktopOnly:{false,true}){
         reset();g_desktopMouseBackendSelected=desktopOnly;
         const auto originalFocus=g_desktopMouseFocusEpoch.load();

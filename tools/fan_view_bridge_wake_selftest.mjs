@@ -22,7 +22,7 @@ const mocks={
   '@/bridge/fanHost':`export {fanHostLifecycle,resolveFanEntryAction} from ${JSON.stringify(fixture)};`,
   '@/bridge/topmon':'export const topMonitorData={value:{tempC:55}};',
   '@/bridge/fanFeature':`import ${JSON.stringify(fixture)};export const FAN_FORCE_PREVIEW=false;export function getFanFeatureSettings(){return {configured:true,preset:'balanced',presetCurves:window.__chain.curves,nodes:structuredClone(window.__chain.curves.balanced),motionEnabled:false};}export function getFanPresetCurve(n){return structuredClone(window.__chain.curves[n]);}export async function recordFanHandshake(){}export async function saveFanPresetSelection(name){const nodes=getFanPresetCurve(name);await saveFanCurve(nodes,name);return nodes;}export async function saveFanCurve(){}export function setFanDiagnosticLoggingEnabled(){}export function setFanControlActive(v){window.__chain.lastControlActive=v;}export function setFanNavigationDuty(v){window.__chain.lastNavDuty=v;}export async function setFanMotionEnabled(){}`,
-  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}',
+  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}export async function saveFanBootPreference(expected, enabled){return {changed:expected!==enabled,enabled};}',
 };
 const styles=[];
 const appSuspendBinding=duplicateOnly ? `import {fanHostLifecycle} from '@/bridge/fanHost';
@@ -34,6 +34,7 @@ const fanDiagnosticLog=()=>{},ensureFanAutoStart=()=>{window.__chain.note('app-f
 ${appFanBinding.join('\n')}
 on('fan.resume-ready',({generation})=>onFanResumeReady(Number(generation)||0));
 onSharedPowerLifecycle(onSharedFanWake,{observeFanWakeGeneration:true,onFanSuspending:onFanPhysicalSuspending});
+window.__chain.sharedPower=getSharedPowerLifecycle;
 window.__chain.committedWake=(generation)=>{latestResumeGeneration=generation;fanHostLifecycle.observePowerBoundary('resumed',generation);requestFanCommittedResume(generation);};` : '';
 const mergedReadyOnly=process.env.YMCC_FAN_WAKE_MERGED_READY_ONLY==='1';
 const mergedReadyBinding=mergedReadyOnly?`import {onSharedPowerLifecycle as subscribeBeforePage} from '@/bridge/powerLifecycleState';
@@ -248,7 +249,17 @@ try{
        if(hintFirst)window.dispatchEvent(new CustomEvent('ipc:fan.resume-ready',{detail:{generation:6}}));
        window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{generation:3,phase:'suspended',known:true,notificationPending:false,hardwareWritesAllowed:false,publicationRevision:103,observedNotificationSequence:2,suspendSerial:2,fanWakeOnly:true,fanWakeGeneration:6}}));},hintFirst);
      await page.waitForFunction(misses=>window.__chain.trace.filter(t=>t.op==='power-read-unavailable'&&t.generation===6).length===misses,hintFirst?4:2);
-     await success();const caughtUp=await snapshot();scopedCatchup.push({hintFirst,...caughtUp});
+     await page.waitForFunction(()=>window.__chain.boundary.writes===true&&!window.__chain.lifecycle.recoveryActive);
+     const beforeReadback=await page.evaluate(()=>({power:window.__chain.sharedPower(),pressed:document.querySelector('.fan-toggle').getAttribute('aria-pressed')}));
+     assert.equal(beforeReadback.power.scopeReadbackPending,true,'Fan-only notification advances the readback fence');
+     assert.notEqual(beforeReadback.pressed,'true','Host writes do not clear the page readback fence');
+     // Settle that fence without granting public wake or input.
+     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{generation:3,phase:'suspended',known:true,notificationPending:false,hardwareWritesAllowed:false,inputReady:false,publicationRevision:104,observedNotificationSequence:2,suspendSerial:2}})));
+     await success();
+     const afterReadback=await page.evaluate(()=>window.__chain.sharedPower());
+     assert.notEqual(afterReadback.scopeReadbackPending,true,'current public snapshot settles the fence');
+     assert.equal(afterReadback.phase,'suspended');assert.equal(afterReadback.inputReady,false);assert.equal(afterReadback.hardwareWritesAllowed,false);
+     const caughtUp=await snapshot();scopedCatchup.push({hintFirst,beforeReadback,afterReadback,...caughtUp});
      assert.equal(caughtUp.trace.filter(t=>t.op==='enable'&&t.generation===6).length,1,'one public Fan receipt survives missed reads without a second wake or click');
      assert.equal(caughtUp.trace.filter(t=>t.op==='launch').length,1,'scoped catchup reuses the live Host');
     }

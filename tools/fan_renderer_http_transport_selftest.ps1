@@ -47,7 +47,7 @@ $fanExtract=$fanMetadata+"`n"+$fanExtract
 $bodyRead='try { respBody = request.readAll(8u << 20); }'
 if($fanExtract.Split($bodyRead).Count -ne 2){throw 'Actual final body boundary missing'}
 $fanExtract=$fanExtract.Replace($bodyRead,'try { respBody = request.readAll(8u << 20); fixtureAfterBody(); }')
-if($fanReceiver){$fanExtract+="`nstatic void fixtureReceive(json args) {`n const std::string cmd=`"http.request`";json resp=json::object();const auto generation=1ULL;const int targetChildId=0;const bool traceRenderHandshake=false;auto it=fixtureHandlers.find(cmd);`n"+$fanReceiver+"`n}`n"}
+if($fanReceiver){$fanExtract+="`nstatic void fixtureReceive(json args) {`n const std::string cmd=`"http.request`";json resp=json::object();const auto generation=1ULL;const int targetChildId=0;const bool traceRenderHandshake=false;[[maybe_unused]] const bool quickGameControl=false;[[maybe_unused]] void* sourceView=nullptr;auto it=fixtureHandlers.find(cmd);`n"+$fanReceiver+"`n}`n"}
 
 $fanExtract=$fanExtract.Replace('uc.nPort == 8765','uc.nPort == fixturePort').Replace('port != 8765','port != fixturePort').Replace('components.nPort!=8765','components.nPort!=fixturePort')
 $fanEvidence=[IO.Path]::GetFullPath($EvidenceRoot)

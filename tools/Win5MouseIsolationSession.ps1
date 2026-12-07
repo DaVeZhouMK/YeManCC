@@ -140,6 +140,8 @@ function Get-LogUtcMs($Time,[int]$Bias){
 
 function Read-DesktopLeaseRows($Path,$Native,[int]$Bias,[long]$OffsetLow,[long]$OffsetHigh){
     $leases=[Collections.Generic.List[object]]::new()
+    $diagnostics=[Collections.Generic.List[object]]::new()
+    $diagnosticsQualified=$true
     $zip=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $Path).FullName)
     try {
         $entries=@($zip.Entries | Where-Object FullName -CMatch '^native-lifecycle\.log(\.1)?$')
@@ -150,20 +152,31 @@ function Read-DesktopLeaseRows($Path,$Native,[int]$Bias,[long]$OffsetLow,[long]$
             try {
                 while($null -ne ($line=$reader.ReadLine())){
                     if($line -cnotmatch '"event"\s*:\s*"native-foreground-isolation"' -or
-                        $line -cnotmatch '"phase"\s*:\s*"(config-cycle-accepted|config-returned)"'){continue}
-                    try {$row=ConvertFrom-Json -InputObject $line -ErrorAction Stop} catch {return @{state='LOG_UNQUALIFIED'}}
+                        $line -cnotmatch '"phase"\s*:\s*"(config-cycle-accepted|config-returned|restore-refresh-unverified)"'){continue}
+                    $leaseLine=$line -cmatch '"phase"\s*:\s*"(config-cycle-accepted|config-returned)"'
+                    try {$row=ConvertFrom-Json -InputObject $line -ErrorAction Stop} catch {
+                        if($leaseLine){return @{state='LOG_UNQUALIFIED'}}
+                        $diagnosticsQualified=$false
+                        continue
+                    }
                     if($row.event -cne 'native-foreground-isolation' -or $row.pid -ne $Native.pid -or
                         [string]$row.writerProcessCreation100ns -cne [string]$Native.writerProcessCreation100ns -or
                         $row.family -cne 'gpd' -or $row.desktopMouse -isnot [bool] -or !$row.desktopMouse -or
                         $row.desktopMouseBackend -cne 'ymcc'){continue}
                     $ms=Get-LogUtcMs $row.time $Bias
+                    if($row.phase -ceq 'restore-refresh-unverified'){
+                        if($null -eq $ms){$diagnosticsQualified=$false;continue}
+                        $diagnostics.Add(@{blocker=$row.admissionBlocker;low=$ms-$OffsetHigh-32;high=$ms-$OffsetLow+32})
+                        continue
+                    }
+                    if($row.phase -cnotin @('config-cycle-accepted','config-returned')){continue}
                     if($null -eq $ms){return @{state='LOG_UNQUALIFIED'}}
                     $leases.Add(@{row=$row;low=$ms-$OffsetHigh-32;high=$ms-$OffsetLow+32})
                 }
             } finally {$reader.Dispose()}
         }
     } finally {$zip.Dispose()}
-    @{state='LEASE_ROWS_READ';rows=$leases}
+    @{state='LEASE_ROWS_READ';rows=$leases;diagnostics=$diagnostics;diagnosticsQualified=$diagnosticsQualified}
 }
 
 function Select-LeaseWindow($Rows,[long]$Start,[long]$End){
@@ -172,6 +185,26 @@ function Select-LeaseWindow($Rows,[long]$Start,[long]$End){
         return @{state='LEASE_TIME_AMBIGUOUS'}
     }
     @{state='LEASE_ROWS_READ';rows=$overlap}
+}
+
+function Read-ReturnPlanDiagnostics($Leases,[long]$Start,[long]$End){
+    if($Leases.state -cne 'LEASE_ROWS_READ' -or !$Leases.diagnosticsQualified){return @{state='LOG_UNQUALIFIED'}}
+    $window=Select-LeaseWindow $Leases.diagnostics $Start $End
+    if($window.state -cne 'LEASE_ROWS_READ'){return @{state='DIAGNOSTIC_TIME_AMBIGUOUS'}}
+    $counts=[ordered]@{
+        'return-inventory-incomplete'=0
+        'return-no-admitted-target'=0
+        'return-no-admitted-xusb'=0
+        'return-target-limit-exceeded'=0
+    }
+    $unclassified=0
+    foreach($receipt in $window.rows){
+        $blocker=$receipt.blocker
+        if($blocker -is [string] -and $blocker -cin $counts.Keys){$counts[$blocker]++}
+        else{$unclassified++}
+    }
+    $state=if($window.rows.Count){'UNVERIFIED_REFRESH_RECEIPTS_OBSERVED'}else{'NO_UNVERIFIED_REFRESH_RECEIPT_OBSERVED'}
+    @{state=$state;blockers=$counts;unclassifiedReceipts=$unclassified}
 }
 
 function Test-LeasePair($a,$b,[string]$Instance){
@@ -393,6 +426,14 @@ $leaseReturn=@{state='CLOCK_UNQUALIFIED'}
 $leaseRoundTrip=$leaseReturn
 $gameYieldAndReturn=$leaseReturn
 $joyReport=$report
+$returnPlanDiagnostics=[ordered]@{}
+if($session.backend -ceq 'ymcc'){
+    if($gameScenario){
+        $returnPlanDiagnostics.gameForeground=@{state='CLOCK_UNQUALIFIED'}
+        $returnPlanDiagnostics.desktopReturn=@{state='CLOCK_UNQUALIFIED'}
+    }
+    if($handoffScenario){$returnPlanDiagnostics.afterHandoff=@{state='CLOCK_UNQUALIFIED'}}
+}
 if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
     $bias=[int]$native.timeZoneBiasMinutes
@@ -412,15 +453,19 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
         elseif($report.knownOn){'ON_ROW_WITHOUT_EXCLUSIVE_CLAIM_IN_AUTO_WINDOW'}
         elseif($report.knownOff){'OFF_ROW_IN_AUTO_WINDOW'}
         else{'NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW'}
+    if($returnPlanDiagnostics.Count){$leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh}
     if($gameScenario){
         $game=$observation.phases.'game-foreground'
         $desktop=$observation.phases.'desktop-return'
         $gameReport=Read-ProviderWindow $rows $game.modeAcknowledgedTick $game.endTick $offsetLow $offsetHigh
         $returnReport=Read-ProviderWindow $rows $desktop.modeAcknowledgedTick $desktop.endTick $offsetLow $offsetHigh
+        if($session.backend -ceq 'ymcc'){
+            $returnPlanDiagnostics.gameForeground=Read-ReturnPlanDiagnostics $leases $game.modeAcknowledgedTick $game.endTick
+            $returnPlanDiagnostics.desktopReturn=Read-ReturnPlanDiagnostics $leases $desktop.modeAcknowledgedTick $desktop.endTick
+        }
         if($session.backend -cne 'ymcc'){$leaseReturn=$leaseRoundTrip=@{state='NOT_APPLICABLE'}}
         elseif(!$observation.leaseJoinCandidate){$leaseReturn=$leaseRoundTrip=@{state='NO_MATCHED_RAW_COLLECTION'}}
         else{
-            $leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh
             if($leases.state -cne 'LEASE_ROWS_READ'){$leaseReturn=$leaseRoundTrip=$leases}
             else{
                 $leaseReturn=Read-LeaseReturn $leases.rows $before $auto $game $game.modeAcknowledgedTick $observation.leaseJoinCandidate
@@ -432,9 +477,9 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
     if($handoffScenario){
         $joyRows=@($autoRows | Where-Object {$_.row.backend -ceq 'joyxoff'})
         $joyReport=Read-ProviderWindow $joyRows $auto.endTick $after.endTick $offsetLow $offsetHigh
+        $returnPlanDiagnostics.afterHandoff=Read-ReturnPlanDiagnostics $leases $auto.endTick $after.endTick
         if(!$observation.leaseJoinCandidate){$leaseReturn=@{state='NO_MATCHED_RAW_COLLECTION'}}
         else{
-            $leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh
             $leaseReturn=if($leases.state -cne 'LEASE_ROWS_READ'){$leases}else{
                 # Opening YMCC to switch can release the lease before the selection is saved.
                 Read-LeaseReturn $leases.rows $before $auto $after $auto.endTick $observation.leaseJoinCandidate
@@ -465,6 +510,7 @@ if($handoffScenario){
     $result.scope='Operator-marked backend handoff. Raw Input may verify a Windows collection after returned configuration; it does not prove use by JoyXoff or bind the XInput slot.'
 }
 if(($gameScenario -or $handoffScenario) -and $session.backend -ceq 'ymcc'){
+    $result.returnPlanDiagnostics=$returnPlanDiagnostics
     $sameCollection=$observation.rawCollections.phases.$finalPhase.comparedToBeforeOff -ceq 'SAME_WINDOWS_COLLECTION_OBSERVED'
     $result.desktopExternalInput=[ordered]@{
         initial=Read-DesktopExternalInput $auto $report $before $after $sameCollection $contextRows $autoStart $offsetLow $offsetHigh

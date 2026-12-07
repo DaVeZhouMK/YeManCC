@@ -2,14 +2,20 @@
 // Native, powercfg, registry and filesystem commands are never executed.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
-import {dirname,resolve} from 'node:path';
+import {readFileSync,writeFileSync,mkdirSync,realpathSync} from 'node:fs';
+import {dirname,resolve,relative,isAbsolute,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 const repo=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const out=resolve(process.argv[2]||resolve(repo,'../../Build/Validation/PowerSchemeRebuild'));
-mkdirSync(out,{recursive:true});
+const memoryBundle=process.argv[3]==='--memory-bundle';
+if(memoryBundle){
+ const workspace=realpathSync(resolve(repo,'../../..'));
+ const location=relative(workspace,realpathSync(dirname(out)));
+ assert(location!=='..'&&!location.startsWith('..'+sep)&&!isAbsolute(location),'Evidence parent must be inside the workspace');
+ mkdirSync(out); // A fresh directory prevents overwriting an earlier receipt.
+}else mkdirSync(out,{recursive:true});
 const {build,stop}=createRequire(resolve(repo,'package.json'))('esbuild');
 const entry=String.raw`
 import assert from 'node:assert/strict';
@@ -19,7 +25,7 @@ const A='9e3d8a66-1513-451a-b489-f99dbdd37198',B='dfa153a8-6515-46c4-bb03-54a97e
 const NONE='fea3413e-7e05-4911-9a71-700331f1c294',PERSONALITY='245d8541-3943-4422-b025-13a784f679b7';
 const listeners=[],windowListeners=new Map();let fixture=null,fixtureScope=0;const tests=[];const NO_REPLY=Symbol('no IPC response');
 const deliver=(id,result)=>{for(const fn of listeners)fn({data:{id,result}});};
-const readyPower=()=>({phase:'ready',known:true,generation:41,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:8,publicationRevision:12});
+const readyPower=()=>({phase:'ready',known:true,generation:41,suspendSerial:0,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:8,publicationRevision:12});
 function publishPower(){
  for(const fn of listeners)fn({data:{event:'power.lifecycleChanged',data:{...fixture.power}}});
 }
@@ -40,6 +46,12 @@ function dispatch(cmd,args){
  if(!fixture)throw Error('IPC before fixture was ready: '+cmd);
  fixture.ipc.push({cmd,args});
  if(cmd==='power.lifecycle')return {...fixture.power};
+ if(cmd==='power.pcieSavings'){
+  assert.equal(args.operation,'ensure');
+  assert.equal(args.powerScope.length,3);
+  assert(Number.isSafeInteger(args.powerPublicationRevision));
+  return {ok:true,stage:'confirmed',code:0,level:0,ac:0,dc:0};
+ }
  if(cmd==='power.activeScheme')return fixture.active;
  if(cmd==='power.schemeExists'){
   assert.deepEqual(Object.keys(args),['scheme']);assert.equal(typeof args.scheme,'string');
@@ -53,9 +65,11 @@ function dispatch(cmd,args){
  }
  if(cmd==='power.setActiveScheme'){
   if(!fixture.nativeSetActiveScheme)throw Error('unknown command: power.setActiveScheme');
-  const scoped=fixture.expectedScope||fixture.nativeActivationScope&&args.powerScope;
-  assert.deepEqual(Object.keys(args),scoped?['scheme','powerScope']:['scheme']);
+  const keys=args.powerPublicationRevision!==undefined?['scheme','powerScope','powerPublicationRevision']:args.powerScope?['scheme','powerScope']:['scheme'];
+  assert.deepEqual(Object.keys(args),keys);
   if(fixture.expectedScope)assert.deepEqual(args.powerScope,fixture.expectedScope);
+  if(args.powerPublicationRevision!==undefined&&args.powerPublicationRevision!==fixture.power.publicationRevision)
+   throw Error('power policy write publication expired');
   if(fixture.nativeActivationScope && args.powerScope && JSON.stringify(args.powerScope)!==JSON.stringify(fixture.nativeActivationScope))
    throw Error('power policy write scope expired');
   const guid=args.scheme;
@@ -67,6 +81,8 @@ function dispatch(cmd,args){
  }
  if(cmd==='registry.writePowerBatch'){
   assert.deepEqual(args.powerScope,fixture.expectedScope);
+  if(args.powerPublicationRevision!==undefined&&args.powerPublicationRevision!==fixture.power.publicationRevision)
+   throw Error('power policy write publication expired');
   return {ok:true,written:args.entries.length,failed:[]};
  }
  if(cmd==='log.write'){
@@ -93,7 +109,14 @@ function dispatch(cmd,args){
  if(cmd==='shell.run'){
   assert.equal(args.program,'powercfg','Only in-memory powercfg is allowed');
   const [verb,guid]=args.args;fixture.calls.push(args.args);
+  if(verb===fixture.renewReadyBeforeVerb){
+   fixture.renewReadyBeforeVerb=undefined;
+   changePower({hardwareWritesAllowed:false});changePower({hardwareWritesAllowed:true});
+  }
+  if(args.expectedPowerPublicationRevision!==undefined&&args.expectedPowerPublicationRevision!==fixture.power.publicationRevision)
+   throw Error('shell.run original power publication expired');
   if(verb==='/overlaysetactive'&&fixture.nativeActivationScope)return ok();
+  if(verb==='/overlaysetactive'&&fixture.expectWakeOverlay)return ok();
   if(verb==='/query')return fixture.plans.has(guid) && fixture.queryMissing!==guid?ok():bad('specified power scheme does not exist');
   if(verb==='/setacvalueindex'||verb==='/setdcvalueindex'){
    const side=verb==='/setacvalueindex'?'AC':'DC';
@@ -228,6 +251,14 @@ p=await run('Manual Windows scheme remains owned by the user',{active:B,personal
 let f=await run('Reported machine: two Balanced names with custom GUIDs');
 assert.deepEqual(f.calls.filter(c=>c[0]==='/setactive'),[['/setactive',A],['/setactive',YM]]);
 assert.equal(f.calls.some(c=>c[0]==='/setactive'&&c[1]===BAL),false);
+const boundRebuild=await run('Manual rebuild binds fallback, delete, import, both repairs and final activation',{personality:[2,2]});
+const boundWrites=boundRebuild.ipc.filter(({cmd,args})=>cmd==='shell.run'&&['/setactive','/delete','/import','/setacvalueindex','/setdcvalueindex'].includes(args.args[0]));
+assert.equal(boundWrites.length,6);
+for(const {args} of boundWrites)assert.deepEqual([args.expectedPowerGeneration,args.expectedPowerSuspendSerial,args.expectedPowerNotificationSequence,args.expectedPowerPublicationRevision],[boundRebuild.power.generation,boundRebuild.power.suspendSerial,boundRebuild.power.observedNotificationSequence,boundRebuild.power.publicationRevision]);
+const refusedDelete=await run('Renewed Ready with unchanged power tuple cannot execute queued deletion',{renewReadyBeforeVerb:'/delete'},/original power publication expired/);
+assert(refusedDelete.plans.has(YM));assert.equal(refusedDelete.active,A);assert(!refusedDelete.calls.some(c=>c[0]==='/import'));
+const refusedImport=await run('After committed deletion renewed Ready refuses the queued import without replay',{renewReadyBeforeVerb:'/import'},/original power publication expired/);
+assert(!refusedImport.plans.has(YM));assert.equal(refusedImport.active,A);assert.equal(refusedImport.calls.filter(c=>c[0]==='/import').length,1);
 f=await run('Localized list and uppercase GUIDs', {listText:'电源方案 GUID: '+A.toUpperCase()+' (平衡)\n电源方案 GUID: '+B+' (平衡)\n电源方案 GUID: '+YM+' (野蛮系统优化电源V20) *'});
 assert.equal(f.calls.find(c=>c[0]==='/setactive')[1],A);
 f=await run('Existing standard Balanced may serve as transition', {plans:new Set([YM,BAL,A])});assert.equal(f.calls.find(c=>c[0]==='/setactive')[1],BAL);
@@ -381,6 +412,89 @@ async function wakeCase(name,options,run){
  try{await run(f);}finally{Date.now=now;off();}
  tests.push({name,action:'reconcilePowerSchemeAfterWake',pass:true,calls:f.calls,ipc:f.ipc});
 }
+await wakeCase('Ordinary recovery without a supplied scope binds import, repair and native activation',{
+ plans:new Set([A,B]),personality:[2,2],
+},async f=>{
+ const revision=f.power.publicationRevision;
+ await yeman.ensureRememberedYemanSchemeActive();
+ const payloads=f.ipc.filter(r=>r.cmd==='shell.run'&&['/import','/setacvalueindex','/setdcvalueindex'].includes(r.args.args[0]));
+ assert.equal(payloads.length,3);assert(payloads.every(r=>r.args.expectedPowerPublicationRevision===revision));
+ assert.equal(f.ipc.find(r=>r.cmd==='power.setActiveScheme').args.powerPublicationRevision,revision);
+ assert.equal(f.settings.power.scheme.mode,'auto');
+});
+await wakeCase('Ordinary remembered restore does not replace the owner after expired publication admission',{
+ plans:new Set([A,B]),renewReadyBeforeVerb:'/import',settings:{schemaVersion:1},
+},async f=>{
+ const revision=f.power.publicationRevision;
+ await assert.rejects(yeman.reconcileRememberedPowerScheme(),/original power publication expired/);
+ const imports=f.ipc.filter(r=>r.cmd==='shell.run'&&r.args.args[0]==='/import');
+ assert.equal(imports.length,1);assert.equal(imports[0].args.expectedPowerPublicationRevision,revision);
+ assert.equal(f.active,A);assert(!f.plans.has(YM));
+ assert.deepEqual(f.settings.power?.scheme,{},'Settings repair may create the empty scheme, not remember an owner');
+ assert(!f.ipc.some(r=>r.cmd==='power.setActiveScheme'||(r.cmd==='shell.run'&&r.args.args[0]==='/setactive')));
+});
+await wakeCase('Automatic wake cannot import into a renewed Ready publication with the same tuple',{
+ plans:new Set([A,B]),renewReadyBeforeVerb:'/import',
+},async f=>{
+ const origin={...f.power};
+ await assert.rejects(yeman.ensureRememberedYemanSchemeActive({current:()=>true,read:work=>work()}),/original power publication expired/);
+ assert(!f.plans.has(YM));assert.equal(f.active,A);
+ const imports=f.ipc.filter(r=>r.cmd==='shell.run'&&r.args.args[0]==='/import');
+ assert.equal(imports.length,1);assert.equal(imports[0].args.expectedPowerPublicationRevision,origin.publicationRevision);
+ assert.equal(f.power.observedNotificationSequence,origin.observedNotificationSequence);
+ assert.equal(f.settings.power?.scheme?.mode,'manual','A failed import must not replace the original scheme owner');
+ assert(!f.ipc.some(r=>r.cmd==='shell.run'&&r.args.args[0]==='/setactive'));
+});
+await wakeCase('Scoped remembered overlay activation and refresh carry the same original publication',{
+ active:B,plans:new Set([A,B,YM,BAL]),expectWakeOverlay:true,
+ settings:{schemaVersion:1,power:{scheme:{...manualScheme,guid:BAL,selectedGuid:BAL,selectedKey:'besteff'}}},
+},async f=>{
+ const scope=power.sharedPowerWriteScope(power.getSharedPowerLifecycle());
+ assert.equal(await yeman.reconcileRememberedPowerScheme(()=>true,scope),'manual');
+ const actual=f.ipc.find(r=>r.cmd==='power.setActiveScheme').args;
+ const overlay=f.ipc.find(r=>r.cmd==='shell.run'&&r.args.args[0]==='/overlaysetactive').args;
+ assert.deepEqual(actual.powerScope,scope);
+ assert.equal(actual.powerPublicationRevision,f.power.publicationRevision);
+ assert.deepEqual([overlay.expectedPowerGeneration,overlay.expectedPowerSuspendSerial,overlay.expectedPowerNotificationSequence],scope);
+ assert.equal(overlay.expectedPowerPublicationRevision,actual.powerPublicationRevision);
+});
+await wakeCase('Explicit selection queued behind old work cannot borrow same-tuple Ready',{},async f=>{
+ let held;
+ f.deferReply=(request,result)=>{if(!held&&request.cmd==='power.activeScheme'){held={id:request.id,result};return true;}return false;};
+ const blocker=yeman.reconcileRememberedPowerScheme();
+ const blocked=assert.rejects(blocker,/request retired/);
+ await flushWake();assert(held);
+ const selected=yeman.switchScheme('yeman');
+ const outcome=assert.rejects(selected,/电源方案请求已失效/);
+ try{
+  changePower({hardwareWritesAllowed:false});changePower({hardwareWritesAllowed:true});
+  await blocked;await outcome;
+  deliver(held.id,held.result);await flushWake();
+  assert(!f.ipc.some(r=>r.cmd==='power.setActiveScheme'));assert.deepEqual(f.calls,[]);
+ }finally{deliver(held.id,held.result);await Promise.allSettled([blocker,selected]);}
+});
+await wakeCase('Explicit overlay cannot borrow renewed Ready after the base plan has committed',{
+ active:B,plans:new Set([A,B,YM,BAL]),expectWakeOverlay:true,renewReadyBeforeVerb:'/overlaysetactive',
+},async f=>{
+ const revision=f.power.publicationRevision;
+ await assert.rejects(yeman.switchScheme('bal'),/original power publication expired/);
+ assert.equal(f.active,BAL);
+ const activation=f.ipc.find(r=>r.cmd==='power.setActiveScheme');
+ const overlays=f.ipc.filter(r=>r.cmd==='shell.run'&&r.args.args[0]==='/overlaysetactive');
+ assert.equal(activation.args.powerPublicationRevision,revision);
+ assert.equal(overlays.length,1);assert.equal(overlays[0].args.expectedPowerPublicationRevision,revision);
+ assert.equal(f.settings.power.scheme.selectedGuid,A);
+});
+await wakeCase('Unscoped scheduled selection uses one publication for both base and overlay',{
+ active:B,plans:new Set([A,B,YM,BAL]),expectWakeOverlay:true,
+},async f=>{
+ await yeman.ensureSelectedPowerScheme('bal');
+ const activation=f.ipc.find(r=>r.cmd==='power.setActiveScheme').args;
+ const overlay=f.ipc.find(r=>r.cmd==='shell.run'&&r.args.args[0]==='/overlaysetactive').args;
+ assert.equal(activation.powerPublicationRevision,f.power.publicationRevision);
+ assert.equal(overlay.expectedPowerPublicationRevision,activation.powerPublicationRevision);
+ assert.deepEqual([overlay.expectedPowerGeneration,overlay.expectedPowerSuspendSerial,overlay.expectedPowerNotificationSequence],activation.powerScope);
+});
 for(const reentrant of [false,true])await wakeCase(reentrant?'nested same scope Ready releases an old active scheme read':'same generation Ready releases an old active scheme read before its reply',{},async f=>{
  let held;let attempts=0;let first,second;
  let armed=false;
@@ -434,7 +548,7 @@ for(const activated of [false,true])await wakeCase(activated?'selected manual sc
   controller.abort();
   next=yeman.ensureSelectedPowerScheme('bal').then(()=>{second='settled';});
   await flushWake();
-  assert.equal(first,'selected scheme read retired','the old active scheme read must release the queue');
+  assert.match(first??'',/selected scheme read retired|电源方案请求已失效/,'the old active scheme read must release the queue');
   assert.equal(second,'settled');assert.equal(reads,activated?3:2);assert.deepEqual(f.calls,calls);
   deliver(held.id,held.result);await flushWake();
   assert.deepEqual(f.calls,calls);assert.deepEqual(f.settings,settings);assert.equal(activations().length,Number(activated));
@@ -449,6 +563,72 @@ await wakeCase('selected scheme activation is denied when Native has a newer bou
  await assert.rejects(yeman.ensureSelectedPowerScheme('bal',async()=>true,{read:work=>work()}), /power policy write scope expired/);
  assert.equal(f.active,B);
  assert.deepEqual(f.calls,[]);
+});
+await wakeCase('selected scheme cannot borrow a reopened admission with the same Native scope',{
+ active:B,plans:new Set([A,B,YM,BAL]),settings:{schemaVersion:1,power:{scheme:{...manualScheme,guid:BAL,selectedGuid:BAL,selectedKey:'bal'}}},
+},async f=>{
+ let held;
+ f.deferReply=(r,result)=>{if(r.cmd==='power.activeScheme'&&!held){held={id:r.id,result};return true;}return false;};
+ const origin=power.getSharedPowerLifecycle();
+ const read={read:work=>work()};
+ const old=yeman.ensureSelectedPowerScheme('bal',async()=>true,read).then(()=>null,error=>error);
+ let next;
+ try{
+  await flushWake();assert(held);
+  changePower({hardwareWritesAllowed:false});
+  changePower({hardwareWritesAllowed:true});
+  const current=power.getSharedPowerLifecycle();
+  const scope=power.sharedPowerWriteScope(current);
+  assert.deepEqual(scope,power.sharedPowerWriteScope(origin));
+  assert.equal(current.admissionRevision,origin.admissionRevision+1);
+  f.expectedScope=scope;
+  f.nativeActivationScope=scope;
+  assert(!f.ipc.some(row=>row.cmd==='power.setActiveScheme'));
+  let completed=false;
+  next=yeman.ensureSelectedPowerScheme('bal',async()=>true,read).then(()=>{completed=true;});
+  await flushWake();
+  assert.equal(completed,true,'the new request must finish while the old read is still held');
+  assert.match((await old)?.message??'',/电源方案请求已失效/);
+  assert.equal(f.active,BAL);
+  deliver(held.id,held.result);
+  await flushWake();
+  assert.equal(f.ipc.filter(row=>row.cmd==='power.setActiveScheme').length,1);
+ }finally{if(held)deliver(held.id,held.result);await Promise.allSettled([old,next]);}
+});
+await wakeCase('scoped ordinary reconciliation releases a retired active scheme read',{},async f=>{
+ let held,old,next;
+ f.deferReply=(r,result)=>{if(!held&&r.cmd==='power.activeScheme'){held={id:r.id,result};return true;}return false;};
+ const scope=()=>power.sharedPowerWriteScope(power.getSharedPowerLifecycle());
+ try{
+  old=yeman.reconcileRememberedPowerScheme(()=>true,scope()).then(()=>null,error=>error);
+  await flushWake();assert(held);
+  changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
+  let result;
+  next=yeman.reconcileRememberedPowerScheme(()=>true,scope()).then(value=>{result=value;});
+  await flushWake();
+  assert.equal(result,'manual','ordinary Ready work must finish before the retired read returns');
+  assert.match((await old)?.message??'',/request retired/);
+  deliver(held.id,B);await flushWake();
+  assert.equal(f.active,A);assert.deepEqual(f.calls,[]);
+ }finally{if(held)deliver(held.id,held.result);await Promise.allSettled([old,next]);}
+});
+await wakeCase('scoped ordinary reconciliation waits for an issued activation', {active:B},async f=>{
+ let held,old,next;
+ const scope=()=>power.sharedPowerWriteScope(power.getSharedPowerLifecycle());
+ f.expectedScope=scope();
+ f.deferReply=(r,result)=>{if(!held&&r.cmd==='power.setActiveScheme'){held={id:r.id,result};return true;}return false;};
+ try{
+  let retired,completed;
+  old=yeman.reconcileRememberedPowerScheme(()=>true,scope()).then(()=>null,error=>{retired=error;});
+  await flushWake();assert(held);assert.equal(f.active,A);
+  changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
+  next=yeman.reconcileRememberedPowerScheme(()=>true,scope()).then(value=>{completed=value;});
+  await flushWake();assert.equal(retired,undefined);assert.equal(completed,undefined);
+  deliver(held.id,held.result);await Promise.all([old,next]);
+  assert.equal(retired?.message,'电源方案请求已失效','Activation must recheck selection ownership after its native receipt');
+  assert.equal(completed,'manual');
+  assert.equal(f.ipc.filter(row=>row.cmd==='power.setActiveScheme').length,1);
+ }finally{if(held)deliver(held.id,held.result);await Promise.allSettled([old,next]);}
 });
 await wakeCase('same generation Ready preserves settlement of an issued scheme activation',{active:B},async f=>{
  let held,first,second;
@@ -496,6 +676,7 @@ await wakeCase('automatic wake scheme loses a queued request before it touches t
  let held;
  f.deferReply=(r,result)=>{if(!held&&r.cmd==='power.activeScheme'){held={id:r.id,result};return true;}return false;};
  const blocker=yeman.reconcileRememberedPowerScheme();
+ const blocked=assert.rejects(blocker,/request retired/);
  let old;
  try{
   const handoff=()=>new Promise(resolve=>setImmediate(resolve));
@@ -511,9 +692,8 @@ await wakeCase('automatic wake scheme loses a queued request before it touches t
   changePower({observedNotificationSequence:sequence+1});
   await handoff();
   assert.equal(power.getSharedPowerLifecycle()?.observedNotificationSequence,sequence+1);
-  assert.equal(outcome,undefined,'The older plan activity must retain its queue position');
+  await blocked;
   deliver(held.id,held.result);
-  assert.equal(await blocker,'manual');
   await old;assert.match(outcome?.message??'',/request retired/);
   assert.equal(f.active,A);
   assert.equal(f.settings.power.scheme.mode,'manual');
@@ -526,19 +706,72 @@ await wakeCase('automatic wake scheme loses a queued request before it touches t
   assert.equal(activation.length,1);
   assert.equal(activation[0].args.expectedPowerNotificationSequence,sequence+1);
   assert.equal(activation[0].args.expectedPowerSuspendSerial,2);
- }finally{if(held)deliver(held.id,held.result);await blocker;await old;}
+ }finally{if(held)deliver(held.id,held.result);await Promise.allSettled([blocker,blocked,old]);}
+});
+for(const writing of [false,true])await wakeCase(writing?'automatic wake preserves settlement of an issued import':'automatic wake releases a retired missing-scheme read',{
+ plans:new Set([A,B]),power:{...readyPower(),suspendSerial:2},
+},async f=>{
+ let held,first,second,next;
+ const request=()=>yeman.ensureRememberedYemanSchemeActive({current:()=>true,read:work=>work()});
+ const imports=()=>f.calls.filter(c=>c[0]==='/import').length;
+ const activations=()=>f.calls.filter(c=>c[0]==='/setactive');
+ const arm=writing?'issued import':'missing-scheme read';
+ const retired='Wake power scheme request retired';
+ f.deferReply=(r,result)=>{
+  if(!held&&(writing?r.cmd==='shell.run'&&r.args.args[0]==='/import':r.cmd==='power.schemeExists')){
+   held={id:r.id,result};return true;
+  }
+  return false;
+ };
+ const old=request().then(()=>{first='completed';},error=>{first=error.message;});
+ try{
+  await flushWake();assert(held);assert.equal(imports(),Number(writing));
+  changePower({});await flushWake();assert.equal(first,undefined,'a publication refresh must not retire the request');
+  changePower({hardwareWritesAllowed:false});
+  changePower({hardwareWritesAllowed:true});
+  next=request().then(()=>{second='completed';},error=>{second=error.message;});
+  await flushWake();
+  if(writing){
+   assert.equal(first,undefined);assert.equal(second,undefined);
+   assert.equal(f.ipc.filter(r=>r.cmd==='power.schemeExists').length,1,'no successor reads before import settlement');
+   assert.equal(activations().length,0,'no activation before import settlement');
+   deliver(held.id,held.result);await Promise.all([old,next]);
+  }else{
+   assert.equal(first,retired,'the old read must retire before its IPC reply');
+   assert.equal(second,'completed','new Ready can recover before the old missing-scheme reply');
+   deliver(held.id,held.result);await flushWake();
+  }
+  assert.equal(first,retired,arm+' must reject at the wake owner check');
+  assert.equal(second,'completed');
+  assert.equal(imports(),1);assert.equal(f.active,YM);
+  assert.deepEqual(activations(),[['/setactive',YM]],arm+' must activate only once');
+ }finally{if(held)deliver(held.id,held.result);await Promise.all([old,next]);}
 });
 for(const side of ['ac','dc']){
  const expectedScope=[4,2,8],f=resetFixture({nativeSetActiveScheme:true,expectedScope});
- await yeman.setCoreModeForPowerScope(side,'only-small',expectedScope);
- await yeman.setActiveSchemeForPowerScope(YM,expectedScope);
+ const revision=f.power.publicationRevision;
+ await yeman.setCoreModeForPowerScope(side,'only-small',expectedScope,revision);
+ await yeman.setActiveSchemeForPowerScope(YM,expectedScope,revision);
  assert.deepEqual(f.ipc.map(row=>row.cmd),['registry.writePowerBatch','power.setActiveScheme']);
  const batch=f.ipc[0].args;
  assert.equal(batch.scheme,YM);assert.equal(batch.subGroup,yeman.PW.SUB);
  assert.equal(batch.valueName,side==='ac'?'ACSettingIndex':'DCSettingIndex');
  assert.deepEqual(batch.entries,[{setting:yeman.PW.G_CORE,value:2},{setting:yeman.PW.G_HETERO,value:3},{setting:yeman.PW.G_SHORT,value:3}]);
  assert.deepEqual(f.ipc.map(row=>row.args.powerScope),[expectedScope,expectedScope]);
+ assert.deepEqual(f.ipc.map(row=>row.args.powerPublicationRevision),[revision,revision]);
  tests.push({name:'Scoped delayed core refresh wire '+side,action:'setCoreModeForPowerScope',pass:true,ipc:f.ipc});
+}
+{
+ const scope=[4,2,8],f=resetFixture({expectedScope:scope});
+ const publication=f.power.publicationRevision;
+ const params={acFreq:1800,dcFreq:1800,acAggr:50,dcAggr:50,acTurbo:false,dcTurbo:false};
+ assert.equal(await yeman.applyManualPowerParams(params,{power:{scope,publication}}),true);
+ assert.deepEqual(f.ipc.map(row=>[row.cmd,row.args.valueName,row.args.powerScope,row.args.powerPublicationRevision]),
+  [['registry.writePowerBatch','ACSettingIndex',scope,publication],['registry.writePowerBatch','DCSettingIndex',scope,publication]]);
+ f.power.publicationRevision++;
+ await assert.rejects(yeman.applyManualPowerParams(params,{power:{scope,publication}}),/publication expired/);
+ assert.equal(f.ipc.length,3,'Rejected AC does not dispatch DC');
+ tests.push({name:'CPU batches bind both sides to the original publication',action:'applyManualPowerParams',pass:true,ipc:f.ipc});
 }
 {
  const f=resetFixture();
@@ -546,21 +779,52 @@ for(const side of ['ac','dc']){
  assert.deepEqual(f.ipc.map(row=>row.cmd),['power.setActiveScheme']);
  tests.push({name:'Scoped activation cannot fall back to an unscoped command',action:'setActiveSchemeForPowerScope',pass:true,ipc:f.ipc});
 }
+for (const test of ['native','legacy','retired-before-post','retired-after-commit','retired-before-fallback']) {
+ const f=resetFixture({active:A,nativeSetActiveScheme:test!=='legacy'&&test!=='retired-before-fallback',
+  power:{...readyPower(),suspendSerial:(power.getSharedPowerLifecycle()?.suspendSerial??0)+1}});
+ const off=power.onSharedPowerLifecycle(()=>{});publishPower();
+ try {
+  await flushWake();
+  assert.equal(power.getSharedPowerLifecycle().publicationRevision,f.power.publicationRevision);
+  const expected=[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence];
+  const revision=f.power.publicationRevision;
+  const retire=()=>changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
+  let checks=0;
+  const validate=async()=>{++checks;if(test==='retired-before-post'||(test==='retired-before-fallback'&&checks===2))retire();return true;};
+  if(test==='retired-after-commit')f.deferReply=(r,result)=>{
+   if(r.cmd!=='power.setActiveScheme')return false;
+   retire();deliver(r.id,result);return true;
+  };
+  const action=yeman.setActiveScheme(YM,validate);
+  if(test.startsWith('retired'))await assert.rejects(action,/电源状态已变化/);
+  else await action;
+  const writes=f.ipc.filter(row=>row.cmd==='power.setActiveScheme'||row.cmd==='shell.run');
+  assert.equal(writes.length,test==='retired-before-post'?0:test==='legacy'?2:1);
+  if(writes.length){assert.deepEqual(writes[0].args.powerScope,expected);assert.equal(writes[0].args.powerPublicationRevision,revision);}
+  if(test==='legacy')assert.deepEqual([writes[1].args.expectedPowerGeneration,writes[1].args.expectedPowerSuspendSerial,
+    writes[1].args.expectedPowerNotificationSequence,writes[1].args.expectedPowerPublicationRevision],[...expected,revision]);
+  assert.equal(f.active,['native','legacy','retired-after-commit'].includes(test)?YM:A);
+  tests.push({name:'Original ordinary activation permit: '+test,action:'setActiveScheme',pass:true,ipc:writes});
+ } finally {off();}
+}
 const runtimeClosure={remainingOwnedTimers:ownedTimers.size,memoryWebViewOnly:true,realPowercfgExecuted:false,nativeApiExecuted:false,ipcTimeoutMs:5000,timeoutClock:'No-reply cases use the original bounded fast clock (10ms); requested IPC timeout is asserted as 5000ms'};
 writeFileSync(process.argv[2],JSON.stringify({passed:tests.length,total:tests.length,tests,coverage,runtimeClosure,actualBridgeModule:true,memoryIpcOnly:true,realPowercfgExecuted:false},null,2));
 console.log(tests.length+'/'+tests.length+' power-scheme rebuild tests passed');
 `;
 const sha256=file=>createHash('sha256').update(readFileSync(file)).digest('hex');
 const sourceFile=resolve(repo,'src/bridge/yeman.ts'),sourceBefore=sha256(sourceFile);
-const built=await build({stdin:{contents:entry,resolveDir:repo,loader:'js'},bundle:true,platform:'node',format:'esm',target:'node22',outfile:resolve(out,'fixture.mjs'),alias:{'@':resolve(repo,'src')},metafile:true});
-await stop();
+const bundlePath=resolve(out,'fixture.mjs'),resultPath=resolve(out,'results.json');
+const built=await build({stdin:{contents:entry,resolveDir:repo,loader:'js'},bundle:true,platform:'node',format:'esm',target:'node22',outfile:bundlePath,alias:{'@':resolve(repo,'src')},metafile:true,write:!memoryBundle}).finally(stop);
 assert.equal(sha256(sourceFile),sourceBefore,'Shared yeman.ts must not drift during fixture bundling');
 const sources=Object.keys(built.metafile.inputs).filter(file=>file!=='<stdin>').map(file=>({file:resolve(repo,file),sha256:sha256(resolve(repo,file))}));
 writeFileSync(resolve(out,'bundle-metafile.json'),JSON.stringify(built.metafile,null,2));
 const witness={file:sourceFile,sha256:sourceBefore,sources,consumer:{file:fileURLToPath(import.meta.url),sha256:sha256(fileURLToPath(import.meta.url))},memoryIpcOnly:true};
 writeFileSync(resolve(out,'source-witness.json'),JSON.stringify(witness,null,2));
 const startedAt=new Date().toISOString(),started=performance.now();
-const run=spawnSync(process.execPath,[resolve(out,'fixture.mjs'),resolve(out,'results.json')],{encoding:'utf8',windowsHide:true,timeout:60000});
-writeFileSync(resolve(out,'process-receipt.json'),JSON.stringify({startedAt,finishedAt:new Date().toISOString(),elapsedMs:performance.now()-started,cwd:process.cwd(),node:process.execPath,nodeVersion:process.version,hostPid:process.pid,childPid:run.pid,command:[process.execPath,resolve(out,'fixture.mjs'),resolve(out,'results.json')],timeoutMs:60000,status:run.status,signal:run.signal,error:run.error?String(run.error):null,esbuildStopped:true},null,2));
+const args=memoryBundle?['--input-type=module','-',resultPath]:[bundlePath,resultPath];
+const input=memoryBundle?Buffer.from(built.outputFiles[0].contents):undefined;
+const bundleInput=input?{delivery:'stdin',bytes:input.length,sha256:createHash('sha256').update(input).digest('hex')}:undefined;
+const run=spawnSync(process.execPath,args,{input,encoding:'utf8',windowsHide:true,timeout:60000});
+writeFileSync(resolve(out,'process-receipt.json'),JSON.stringify({startedAt,finishedAt:new Date().toISOString(),elapsedMs:performance.now()-started,cwd:process.cwd(),node:process.execPath,nodeVersion:process.version,hostPid:process.pid,childPid:run.pid,command:[process.execPath,...args],timeoutMs:60000,status:run.status,signal:run.signal,error:run.error?String(run.error):null,esbuildStopped:true,bundleInput},null,2));
 writeFileSync(resolve(out,'run.log'),(run.stdout||'')+(run.stderr||''));
 assert.equal(run.status,0,run.stdout+'\n'+run.stderr);console.log(run.stdout.trim());

@@ -13,7 +13,9 @@ import { STEAM_APPEARANCE_THEMES } from '@/bridge/steamAppearance';
 import { switchMonitorHudTemplate } from '@/bridge/monitorHudModel';
 import { screenTouchpadProfile } from '@/bridge/screenTouchpads';
 import { gyroMotionParamsForPreset, isGyroPresetKey, isSteamControlledGyro } from '@/bridge/gyroPresetModel';
+import { mousePresetNames } from '@/bridge/desktopMouseProfile';
 const props = defineProps<{
+    scene: boolean;
     module: BootModeModule;
     value: BootConfig;
     disabled: boolean;
@@ -69,6 +71,7 @@ function gyroParams(motion: any): Record<string, unknown> {
     return params;
 }
 function get(path: string): any {
+    if (path === 'desktopMousePreset') return data.value.desktopMousePreset ?? -1;
     if (props.module === 'gyro' && path === 'motion.motionMode') return gyroUiMode(data.value.motion);
     return path.split('.').reduce((value, key) => value?.[key], data.value);
 }
@@ -106,6 +109,7 @@ function set(path: string, value: unknown) {
         next.motion.unit = 'deg/s';
     }
     if (props.module === 'input') {
+        if (path === 'desktopMousePreset' && value === -1) delete next.desktopMousePreset;
         if (path === 'mouse' && value === 'steamdeck') next.persona = 'steamdeck';
         if (path === 'persona' && value === 'steamdeck' && next.mouse && next.mouse !== 'off') next.mouse = 'steamdeck';
         if (path === 'persona' && value !== 'steamdeck' && next.mouse === 'steamdeck') next.mouse = 'off';
@@ -144,8 +148,13 @@ const fields = computed<Field[]>(() => {
     }
     if (props.module === 'charge')
         return [t('随模式设置充电上限', 'enabled'), s('充电上限', 'limit', options([...new Set([...Array.from({ length: 11 }, (_, i) => 50 + 5 * i), ...(props.support.charge?.choices || [])])]).map(item => ({ ...item, label: item.label + '%' })))];
-    if (props.module === 'input')
-        return [s('虚拟手柄', 'persona', personas), s('模拟鼠标', 'mouse', [{ value: 'off', label: '关闭' }, ...(data.value.persona === 'steamdeck' ? [] : [{ value: 'ymcc', label: 'YMCC 鼠标' }, { value: 'joyxoff', label: 'JoyXoff' }]), { value: 'steamdeck', label: 'SteamDeck 鼠标' }])];
+    if (props.module === 'input') {
+        const ymcc = data.value.persona !== 'steamdeck' && (data.value.mouse === 'ymcc' ||
+            data.value.mouse === 'auto' && data.value.mouseBackend === 'ymcc');
+        const presets = [{ value: -1, label: '沿用全局模板' }, ...mousePresetNames.map((label, value) => ({ value, label }))];
+        return [s('虚拟手柄', 'persona', personas), s('模拟鼠标', 'mouse', [{ value: 'off', label: '关闭' }, ...(data.value.persona === 'steamdeck' ? [] : [{ value: 'auto', label: '自动' }, { value: 'ymcc', label: 'YMCC 鼠标' }, { value: 'joyxoff', label: 'JoyXoff' }]), { value: 'steamdeck', label: 'SteamDeck 鼠标' }]),
+            ...(props.scene && ymcc ? [s('YMCC 鼠标模板', 'desktopMousePreset', presets)] : [])];
+    }
     if (props.module === 'gyro') {
         const steering = data.value.motion?.motionInput === 'joystick-steering';
         const triggers = [{ value: '', label: '未设置' }, ...options(['LT', 'RT', 'LB', 'RB'])];
@@ -233,7 +242,7 @@ onBeforeUnmount(() => {
   <div v-if="performanceManual && field.path==='controls.'+side+'.tdpCeiling'" class="boot-power-schemes" role="group" aria-label="电源方案" :data-field="'performance.powerSchemes.'+side">
    <button v-for="option in CONTROL_POWER_SCHEMES" :key="option.value" :aria-pressed="powerScheme===option.value" :disabled="disabled" data-key-feedback-own-cue @click="changePowerScheme($event,option.value)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
   </div>
-  <div class="boot-field" :data-field="module+'.'+field.path">
+  <div class="boot-field" :style="field.path === 'desktopMousePreset' ? { gridColumn: '2' } : undefined" :data-field="module+'.'+field.path">
    <Toggle v-if="field.type==='toggle'" :model-value="get(field.path)===true" :label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
    <Slider v-else-if="field.type==='range'" :model-value="typeof get(field.path)==='number'?get(field.path):field.min" :label="field.label" :min="field.min" :max="field.max" :step="field.step" :unit="field.unit" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
    <label v-else><span>{{field.label}}</span><Dropdown :model-value="get(field.path)??''" :options="field.options||[]" :aria-label="field.label" :disabled="disabled||field.disabled" v-bind="field.path==='controls.'+side+'.mode' ? scheduleModeSelection : undefined" @update:model-value="set(field.path,$event)"/></label>

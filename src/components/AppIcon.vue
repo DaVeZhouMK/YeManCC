@@ -1,7 +1,4 @@
-<script setup lang="ts">
-import { computed } from 'vue';
-import { ICONS } from '@/icons';
-import classicMouse from '../assets/mouse-classic.png';
+<script lang="ts">
 import controller_xbox from '../assets/input-status/controller-xbox.svg';
 import controller_native from '../assets/input-status/controller-native.svg';
 import controller_sd from '../assets/input-status/controller-sd.svg';
@@ -14,9 +11,15 @@ import calibration_steam from '../assets/input-status/calibration-steam-517.svg'
 import return_desktop from '../assets/input-status/return-desktop-steam-69.svg';
 import custom_touch from '../assets/custom-touch/custom.svg';
 const statusMasks:Record<string,string>={'controller-xbox':controller_xbox,'controller-native':controller_native,'controller-sd':controller_sd,'controller-ps5':controller_ps5,'mouse-solid':mouse_solid,'gyro-on':gyro_on,'gyro-off':gyro_off,'touch-steam':touch_steam,'calibration-steam':calibration_steam,'return-desktop':return_desktop,'custom-touch':custom_touch};
+const lightIconNames = new Set(['gauge', 'gamepad', 'rotate']);
+</script>
+
+<script setup lang="ts">
+import { computed } from 'vue';
+import { ICONS } from '@/icons';
+import classicMouse from '../assets/mouse-classic.png';
 
 const props = defineProps<{ name: string; strokeWidth?: number }>();
-const lightIconNames = new Set(['gauge', 'gamepad', 'rotate']);
 const resolvedStrokeWidth = computed(() => props.strokeWidth ?? (lightIconNames.has(props.name) ? 1.2 : 1.6));
 </script>
 

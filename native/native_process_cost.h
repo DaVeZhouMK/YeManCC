@@ -53,12 +53,53 @@ public:
     }
 };
 inline constexpr char ProcessScope[] = "Whole Native process, including all its threads; not virtual-input-only, not Host or WebView child processes";
+inline constexpr char CounterMetadataMarker[] = "counterMetadataV1";
+inline constexpr char CounterSource[] = "GetProcessTimes";
+inline constexpr char CounterUnit[] = "100ns";
+inline constexpr char MemorySource[] = "GetProcessMemoryInfo";
+
+inline void compactObservedCounterMetadata(nlohmann::json& row, bool native) {
+    const auto exact = [&](const char* key, const nlohmann::json& value) {
+        const auto it = row.find(key);
+        return it != row.end() && *it == value;
+    };
+    const auto positive = [&](const char* key) {
+        const auto it = row.find(key);
+        return it != row.end() && (it->is_number_unsigned() ? it->get<std::uint64_t>() > 0 :
+            it->is_number_integer() && it->get<std::int64_t>() > 0);
+    };
+    if (row.contains(CounterMetadataMarker) || !positive("schemaVersion") || !exact("schemaVersion", 1) ||
+        !positive("pid") || !positive("processCreation100ns") || !exact("cpuStatus", "observed") ||
+        !exact("cpuCounterAvailable", true) || !exact("cpuRateAvailable", true) ||
+        !exact("cpuCounterSource", CounterSource) || !exact("cpuCounterUnit", CounterUnit)) return;
+    if (native ? (!exact("memoryAvailable", true) || !exact("memorySource", MemorySource) || row.contains("memoryError")) :
+        (!exact("identityVerified", true) || row.contains("memorySource") || row.contains("memoryAvailable") || row.contains("memoryError"))) return;
+    if (row.contains("cpuError") || row.contains("win32Error")) return;
+    row.emplace(CounterMetadataMarker, 1);
+    row.erase("cpuCounterSource");
+    row.erase("cpuCounterUnit");
+    if (native) row.erase("memorySource");
+}
+
+inline void compactIdleWindowCounterMetadata(nlohmann::json& row) noexcept {
+    try {
+        if (auto it = row.find("nativeProcessCost"); it != row.end()) compactObservedCounterMetadata(*it, true);
+        if (auto it = row.find("steamDeckyProcessCost"); it != row.end() && it->is_object()) {
+            const auto schema = it->find("schemaVersion");
+            const auto processes = it->find("processes");
+            if (schema != it->end() && schema->is_number_integer() && *schema == 1 &&
+                processes != it->end() && processes->is_array())
+                for (auto& process : *processes) compactObservedCounterMetadata(process, false);
+        }
+    } catch (...) {} // Optional encoding must not suppress the observation.
+}
+
 inline nlohmann::json toJson(const Observation& row, bool includeScope = true) {
     const auto& c = row.current;
     nlohmann::json result = {{"schemaVersion",1},{"pid",c.processId},{"sampleTick",c.tick},
-        {"cpuCounterSource","GetProcessTimes"},{"cpuCounterUnit","100ns"},
+        {"cpuCounterSource",CounterSource},{"cpuCounterUnit",CounterUnit},
         {"cpuCounterAvailable",c.cpuKnown},{"cpuRateAvailable",row.rateKnown},{"cpuStatus",row.status},
-        {"memorySource","GetProcessMemoryInfo"},{"memoryAvailable",c.memoryKnown}};
+        {"memorySource",MemorySource},{"memoryAvailable",c.memoryKnown}};
     if (includeScope) result["scope"] = ProcessScope;
     if (c.cpuKnown) {
         result["processCreation100ns"] = c.creation100ns;

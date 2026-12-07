@@ -13,6 +13,15 @@
 // The exact root case is compiled below. Only the notice Carrier and owned
 // Win32 windows/timers run; every neighboring owner has a fixture substitute.
 namespace noticeRootDestroy {
+static HWND g_hwnd{};
+static thread_local bool g_nativeQuitPosted=false;
+static void postNativeQuit(int code) {
+    g_nativeQuitPosted=true;
+    PostQuitMessage(code);
+}
+// File-dialog COM ownership is outside this fixture; no modal dialog exists.
+static struct IdleDialogQueue { void reset() noexcept {} } g_queuedFileDialog;
+static void retireShowingFileDialog(HWND, bool) noexcept {}
 static std::atomic<bool> g_exitRequested{},g_ccdStop{};
 static std::atomic<int> g_exitCode{73};
 static std::atomic<HWND> g_wakeGameRecoveryStatusWindow{};
@@ -41,6 +50,7 @@ static InertOwner g_deckySidebarRuntime,g_fxSoundRecovery,g_gestureSummon,
 static InertOwner *g_gamepadSerialEventMailbox=&inert,*g_steamTrackerCompletionDispatcher=&inert,*g_ipcResultMailbox=&inert;
 struct GameSteamContext { static void cancelCompletionNotice(){} };
 namespace ymcc {
+ namespace keyfeedback { static void publishWindowEpoch(HWND, unsigned long long) noexcept {} }
  namespace batterycharge { static void seal(){} }
  namespace lossless { static InertOwner& runtimeMonitor(){return inert;} }
  namespace powerSource { static InertOwner& owner(){return inert;} }
@@ -97,7 +107,6 @@ static unsigned exitStarts{},hides{},recoveryStops{};
 static std::string_view exitTrigger;
 static Json intentStages=Json::array();
 static Json appExitIpc=Json::object();
-static HWND g_hwnd{};
 enum : UINT_PTR {EXIT_CLEANUP_WATCHDOG_TIMER_ID=30,SG_RETRY_TIMER_ID,SG_MONITOR_ENTRY_FAILURE_TIMER_ID,
  GP_STATE_FALLBACK_TIMER_ID,WEBVIEW_RECOVERY_TIMER_ID,WEBVIEW_RECOVERY_ACTION_TIMER_ID};
 static bool steamOriginalRecoveryStopped(){return true;}
@@ -107,6 +116,12 @@ static bool gamepadSerialExitOwnershipReleased(){return true;}
 static void stopRecoveryService(){++recoveryStops;}
 static void saveWindowState(){}
 static void ipc_emit(const char*){}
+static void ipc_emit(const char*,const json&){throw std::logic_error("Unexpected game rules event");}
+static void mousePolicyGameContextChanged(){throw std::logic_error("Unexpected game rules refresh");}
+template<class View, class Handler>
+static bool queueFileDialogRequest(View*,int,const json&,const Handler&,const json&){
+ throw std::logic_error("Unexpected file dialog request");
+}
 static void hideWindowAnimated(HWND){++hides;}
 static void beginAsyncExit(HWND,WPARAM code,const char* trigger){++exitStarts;exitTrigger=trigger;g_exitCode=static_cast<int>(code);g_exitBeginTick=GetTickCount64();g_exitRequested=true;}
 static LRESULT intentCase(HWND h,UINT m,WPARAM w){

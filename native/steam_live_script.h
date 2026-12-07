@@ -980,7 +980,7 @@ R"YMSTEAM(/ app lifetime events, not PID/birth/path, GameID, input or a Running
       const overlayPopupCacheDiagnosticRead=()=>{
         const rows=[...new Set(ids)].map(appid=>({appid,available:false,reason:'cache-read-unavailable',popupCount:null,pidCandidates:null}));
         const result={implementation:'steam-overlay-popup-cache-v1',readOnly:true,sourceMatched:false,rows,
-          sourceContract:'GetOverlayInstances-179-sp5a28',normalGetterCalls:0,snapshotAtomic:false,
+          sourceContract:null,normalGetterCalls:0,snapshotAtomic:false,
           steamContactVerified:false,actualInputVerified:false,actualContinueVerified:false,recoveryAdmission:false};
         const unknown=reason=>{for(const row of rows)Object.assign(row,{available:false,reason,popupCount:null,pidCandidates:null});return result;};
         if(!rows.length)return unknown('no-target');
@@ -993,8 +993,13 @@ R"YMSTEAM(/ app lifetime events, not PID/birth/path, GameID, input or a Running
             const d=Object.getOwnPropertyDescriptor(owner,'GetOverlayInstances');
             if(d){if('value' in d&&typeof d.value==='function')method=d.value;break;}
           }
-          const expected='GetOverlayInstances(Zt){let Nt=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return Nt=Nt.filter(Er=>Er.params.browserInfo.m_unAppID==Zt),Nt}';
-          if(!method||Function.prototype.toString.call(method).trim()!==expected)return unknown('getter-source-unverified');
+          const body=method&&Function.prototype.toString.call(method).trim();
+          // The installed Big Picture bundle renames locals but keeps this same filter.
+          if(body==='GetOverlayInstances(Zt){let Nt=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return Nt=Nt.filter(Er=>Er.params.browserInfo.m_unAppID==Zt),Nt}')
+            result.sourceContract='GetOverlayInstances-179-sp5a28';
+          else if(body==='GetOverlayInstances(Zt){let sr=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return sr=sr.filter(lr=>lr.params.browserInfo.m_unAppID==Zt),sr}')
+            result.sourceContract='GetOverlayInstances-win64-1794536281-sp';
+          else return unknown('getter-source-unverified');
           result.sourceMatched=true;
           const cache=dataField(ws,'m_mapOverlayPopupByPID'),sizeGet=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
           let data=cache,wrapped=false,size;
@@ -1073,12 +1078,12 @@ R"YMSTEAM(/ app lifetime events, not PID/birth/path, GameID, input or a Running
           };
           // Callback-decorated methods can hide their original bodies.
           // These two already-frozen ordinary methods are inspected only.
-          const anchors=[{"name":"RegisterForBrowserCreated","expected":"RegisterForBrowserCreated(C){return this.m_OnBrowserCreatedCallbacks.Register(C)}"},{"name":"OverlayBrowserCreated","expected":"OverlayBrowserCreated(C,P,D,z){j.Debug(`Creating overlay browser window - pid: ${C.m_unPID}, browserid: ${C.m_nBrowserID}, for app ${C.m_unAppID} at ${P}x${D}, ${z} dpi`),this.m_OnBrowserCreatedCallbacks.Dispatch(C,P,D,z)}"}];
+          const anchors=[{"name":"RegisterForBrowserCreated","expected":"RegisterForBrowserCreated(C){return this.m_OnBrowserCreatedCallbacks.Register(C)}"},{"name":"OverlayBrowserCreated","expected":"OverlayBrowserCreated(C,P,D,z){j.Debug(`Creating overlay browser window - pid: ${C.m_unPID}, browserid: ${C.m_nBrowserID},)YMSTEAM"
+R"YMSTEAM( for app ${C.m_unAppID} at ${P}x${D}, ${z} dpi`),this.m_OnBrowserCreatedCallbacks.Dispatch(C,P,D,z)}"}];
           const methods=anchors.map(anchor=>methodOf(provider,anchor.name));
           if(methods.some((method,i)=>!method||Function.prototype.toString.call(method).trim()!==anchors[i].expected))return unknown('provider-source-unverified');
           result.sourceMatched=true;
-          con)YMSTEAM"
-R"YMSTEAM(st map=own(provider,'m_mapBrowserInfo'),sizeGet=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
+          const map=own(provider,'m_mapBrowserInfo'),sizeGet=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
           let size;try{size=sizeGet.call(map);}catch{return unknown('map-brand-unqualified');}
           if(!Number.isInteger(size)||size<0||size>128)return unknown('map-budget');
           result.sourcePathQualified=true;
@@ -1183,13 +1188,13 @@ R"YMSTEAM(st map=own(provider,'m_mapBrowserInfo'),sizeGet=Object.getOwnPropertyD
             const appid=object?payload.unAppID:null,running=object?payload.bRunning:null,rawInstance=object?payload.nInstanceID:null;
             const instance=typeof rawInstance==='number'&&Number.isSafeInteger(rawInstance)&&rawInstance>=0?String(rawInstance):typeof rawInstance==='string'&&/^\d{1,20}$/.test(rawInstance)?rawInstance:null;
             if(!Number.isInteger(appid)||appid<0||appid>0xffffffff||typeof running!=='boolean'||instance===null){watch.schemaInvalidEvents++;return;}
-            const event={sequence:++watch.nextEventSequence,receivedAtUnixMs:Date.now(),receivedAtPerformanceMs:Math.max(0,performance.now()),unAppID:appid>>>0,nInstanceID:instance,bRunning:running};
+            const event={sequence:++watch.nextEventSequence,rece)YMSTEAM"
+R"YMSTEAM(ivedAtUnixMs:Date.now(),receivedAtPerformanceMs:Math.max(0,performance.now()),unAppID:appid>>>0,nInstanceID:instance,bRunning:running};
             watch.events.push(event);
             if(watch.events.length>64){watch.events.shift();watch.droppedEvents++;}
           };
           window.__ymccSteamAppLifetimeWatch=watch;
-          watch.registrationAttempted=true;result.registrationAttempted=t)YMSTEAM"
-R"YMSTEAM(rue;
+          watch.registrationAttempted=true;result.registrationAttempted=true;
           try{
             const subscription=api.RegisterForAppLifetimeNotifications(watch.observe);
             watch.subscription=subscription;
@@ -1281,14 +1286,14 @@ R"YMSTEAM(rue;
         const exactGameMenuOpen=()=>{
           try{
             const storeCurrent=()=>window.SteamUIStore===ui&&dataField(ui,'m_WindowStore')===ws;
-            if(!storeCurrent())return false;
+   )YMSTEAM"
+R"YMSTEAM(         if(!storeCurrent())return false;
             const cache=dataField(ws,'m_mapOverlayPopupByPID');
             const sizeOf=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
             let map=cache,wrapped=false,size;
             try{size=sizeOf.call(map);}catch{map=dataField(cache,'data_');wrapped=true;size=sizeOf.call(map);}
             if(size<1||size>64)return false;
-    )YMSTEAM"
-R"YMSTEAM(        const appid=ids[0];
+            const appid=ids[0];
             let visited=0,selected;
             for(const [pid,cell] of Map.prototype.entries.call(map)){
               if(++visited>size)return false;
@@ -1366,12 +1371,12 @@ R"YMSTEAM(        const appid=ids[0];
         // membership from existing backend overviews; no set.push/splice or fake status.
         if(!ids.length)fail('steam-target-required');
         if(before.overviews.some(o=>!o.overviewAvailable))fail('steam-target-overview-unavailable');
-        const contactRequested=request.contactRecovery===true;
+        const contactRequested=request.contactRecovery=)YMSTEAM"
+R"YMSTEAM(==true;
         const contact=request.contactProof;
         const sessionProof=request.sleepSessionProcess;
         const contactRequestValid=contactRequested&&contact&&typeof contact==='object'&&contact.connected===true&&Number.isInteger(contact.appid)&&contact.appid===ids[0]&&
-          Number.isInteger(contact.pid)&&contact.pid>0&&contact.pid<=0xffffffff&&typeof contact.created==='string'&&)YMSTEAM"
-R"YMSTEAM(/^[1-9][0-9]*$/.test(contact.created)&&
+          Number.isInteger(contact.pid)&&contact.pid>0&&contact.pid<=0xffffffff&&typeof contact.created==='string'&&/^[1-9][0-9]*$/.test(contact.created)&&
           sessionProof&&typeof sessionProof==='object'&&Number.isInteger(sessionProof.pid)&&sessionProof.pid>0&&typeof sessionProof.created==='string'&&/^[1-9][0-9]*$/.test(sessionProof.created)&&typeof sessionProof.root==='string'&&sessionProof.root.length>0;
         const targetBefore=before.overviews.length===1?before.overviews[0]:null;
         // ScopeRunningApps is global: its verified Valve body recomputes all
@@ -1445,8 +1450,8 @@ R"YMSTEAM(/^[1-9][0-9]*$/.test(contact.created)&&
     // Private candidate: one passive, event-bounded window per qualified alias.
     // Source entry is an observation point, never proof of hardware delivery.
     const createMenuGameInputTrace = (entry, receiver, proof) => {
-      const profile={"OnButtonDown":"OnButtonDown(u,B,d,S){B===void 0&&(B=-1),this.SetControllerActive(B),this.m_ButtonRepeatHandler.HandleInputButtonDown(u,()=>this.DispatchButtonDown(u,!1,d,S),()=>this.DispatchButtonDown(u,!0,d,S))}","OnButtonUp":"OnButtonUp(u,B){B===void 0&&(B=-1),this.SetControllerActive(B),this.m_ButtonRepeatHandler.HandleInputButtonUp(u),this.m_ButtonUpCallbacks.Dispatch(u,this.m_eNavigationSourceType,this.m_nLastActiveControllerIndex)}","OnButtonActionInternal":"OnButtonActionInternal(Zt,sr,lr,Rr,Ai,mi,dn,qi,Ji,Gr){for(let Ti=this.m_rgCatchAllGamepadInput.length-1;Ti>=0;Ti--)if(this.m_rgCatchAllGamepadInput[Ti](sr,Zt,Ai??!1)){Zt&&he(\"Ignoring button press - gamepad input is suppressed by parent window\");return}oe(!!mi==!!dn,\"Must set both overrideContext and overrideElement or neither\");let hi=mi,li=dn;if((hi==null||li==null)&&([hi,li]=this.GetEventTarget(sr,lr,Zt)),li?.BIsGamepadInputSuppressed()&&!qi){he(`Suppressing ${n.pR[sr]} input on element ${hi?.className} because tree ${li?.m_LastActiveNavTree?.id} has it disabled`);return}this.ChangeNavigationSource(lr,Rr,Ji,Gr),Zt&&he(`Firing ${n.pR[sr]} in tree ${li?)YMSTEAM"
-R"YMSTEAM(.m_LastActiveNavTree?.id} at `,hi),this.BatchedUpdate(()=>(0,w.AE)(hi,Zt?\"vgp_onbuttondown\":\"vgp_onbuttonup\",{button:sr,source:lr,is_repeat:Ai}))}","GetEventTarget":"GetEventTarget(Zt,sr,lr=!1){let Rr=this.GetActiveContext();if(this.m_nSystemKeyAppIDHint&&!Rr?.FindNavTreeInFocusedWindow()){const mi=this.m_fnSystemKeyContextResolver?.(this.m_nSystemKeyAppIDHint);mi&&mi!=Rr&&this.BCanActivateContext(mi)&&(he(`GetEventTarget: using ${mi.LogName()} for system key AppID ${this.m_nSystemKeyAppIDHint} instead of ${Rr?.LogName()??\"no context\"}`),Rr?.ActiveWindow&&Rr.OnDeactivate(Rr.ActiveWindow),mi.OnActivate(mi.m_LastActiveFocusNavTree?.Window??mi.RootWindow),Rr=mi)}!Rr&&lr&&(Rr=this.FindAnActiveContext());let Ai=Rr?.ActiveWindow?.document.activeElement;if(Rr?.m_LastActiveNavTree){if(sr||(sr=this.m_navigationSource?.Value?.eActivationSourceType),!Rr.m_LastActiveNavTree.GetLastFocusedNode()&&(0,n.UE)(sr)&&(he(`GetEventTarget: Context ${Rr.LogName()} tree ${Rr.m_LastActiveNavTree.id} has no focused node, ${lr?\"finding one\":\"will not find one\"}`),lr&&Rr.m_LastActiveNavTree.TakeFocus(w.D$.GAMEPAD,!0),!this.BGlobalGamepadButton(Zt)))return[void 0,Rr];Rr.m_LastActiveNavTree.GetLastFocusedNode()?Ai=Rr.m_LastActiveNavTree?.GetLastFocusedNode()?.Element:he(`GetEventTarget: Context ${Rr.LogName()} tree ${Rr.m_LastActiveNavTree.id} still has no focused node - will fall back to document.activeElement`)}return[Ai,Rr]}","GetActiveContext":"GetActiveContext(){return this.m_ActiveContext}","GetFocusNavContext":"GetFocusNavContext(){return this.IsVRGamepadUIOverlayWindow()?l.oy.WindowStore.VRGamepadUIMainWindowInstance.GetFocusNavContext():l.oy.NavigationManager.FindContextForRootWindow(this.m_BrowserWindow)}","sourceEnum":{"UNKNOWN":0,"GAMEPAD":1,"KEYBOARD_SIMULATOR":2,"MOUSE":3,"TOUCH":4,"LPAD":5,"RPAD":6}};
+      const profile={"OnButtonDown":"OnButtonDown(u,B,d,S){B===void 0&&(B=-1),this.SetControllerActive(B),this.m_ButtonRepeatHandler.HandleInputButtonDown(u,()=>this.DispatchButtonDown(u,!1,d,S),()=>this.DispatchButtonDown(u,!0,d,S))}","OnButtonUp":"OnButtonUp(u,B){B===void 0&&(B=-1),this.SetControllerActive(B),this.m_ButtonRepeatHandler.HandleInputButtonUp(u),this.m_ButtonUpCallbacks.Dispatch(u,this.m_eNavigationSourceType,this.m_nLastActiveControllerIndex)}","OnButtonActionInternal":"OnButtonActionInternal(Zt,sr,lr,Rr,Ai,mi,dn,qi,Ji,Gr){for(let Ti=this.m_rgCatchAllGamepadInput.length-1;Ti>=0;Ti--)if(this.m_rgCatchAllGamepadInput[Ti](sr,Zt,Ai??!1)){Zt&&he(\"Ignoring button press - gamepad input is suppressed by parent window\");return}oe(!!mi==!!dn,\)YMSTEAM"
+R"YMSTEAM("Must set both overrideContext and overrideElement or neither\");let hi=mi,li=dn;if((hi==null||li==null)&&([hi,li]=this.GetEventTarget(sr,lr,Zt)),li?.BIsGamepadInputSuppressed()&&!qi){he(`Suppressing ${n.pR[sr]} input on element ${hi?.className} because tree ${li?.m_LastActiveNavTree?.id} has it disabled`);return}this.ChangeNavigationSource(lr,Rr,Ji,Gr),Zt&&he(`Firing ${n.pR[sr]} in tree ${li?.m_LastActiveNavTree?.id} at `,hi),this.BatchedUpdate(()=>(0,w.AE)(hi,Zt?\"vgp_onbuttondown\":\"vgp_onbuttonup\",{button:sr,source:lr,is_repeat:Ai}))}","GetEventTarget":"GetEventTarget(Zt,sr,lr=!1){let Rr=this.GetActiveContext();if(this.m_nSystemKeyAppIDHint&&!Rr?.FindNavTreeInFocusedWindow()){const mi=this.m_fnSystemKeyContextResolver?.(this.m_nSystemKeyAppIDHint);mi&&mi!=Rr&&this.BCanActivateContext(mi)&&(he(`GetEventTarget: using ${mi.LogName()} for system key AppID ${this.m_nSystemKeyAppIDHint} instead of ${Rr?.LogName()??\"no context\"}`),Rr?.ActiveWindow&&Rr.OnDeactivate(Rr.ActiveWindow),mi.OnActivate(mi.m_LastActiveFocusNavTree?.Window??mi.RootWindow),Rr=mi)}!Rr&&lr&&(Rr=this.FindAnActiveContext());let Ai=Rr?.ActiveWindow?.document.activeElement;if(Rr?.m_LastActiveNavTree){if(sr||(sr=this.m_navigationSource?.Value?.eActivationSourceType),!Rr.m_LastActiveNavTree.GetLastFocusedNode()&&(0,n.UE)(sr)&&(he(`GetEventTarget: Context ${Rr.LogName()} tree ${Rr.m_LastActiveNavTree.id} has no focused node, ${lr?\"finding one\":\"will not find one\"}`),lr&&Rr.m_LastActiveNavTree.TakeFocus(w.D$.GAMEPAD,!0),!this.BGlobalGamepadButton(Zt)))return[void 0,Rr];Rr.m_LastActiveNavTree.GetLastFocusedNode()?Ai=Rr.m_LastActiveNavTree?.GetLastFocusedNode()?.Element:he(`GetEventTarget: Context ${Rr.LogName()} tree ${Rr.m_LastActiveNavTree.id} still has no focused node - will fall back to document.activeElement`)}return[Ai,Rr]}","GetActiveContext":"GetActiveContext(){return this.m_ActiveContext}","GetFocusNavContext":"GetFocusNavContext(){return this.IsVRGamepadUIOverlayWindow()?l.oy.WindowStore.VRGamepadUIMainWindowInstance.GetFocusNavContext():l.oy.NavigationManager.FindContextForRootWindow(this.m_BrowserWindow)}","sourceEnum":{"UNKNOWN":0,"GAMEPAD":1,"KEYBOARD_SIMULATOR":2,"MOUSE":3,"TOUCH":4,"LPAD":5,"RPAD":6}};
       const game=receiver.game,w=receiver.window;
       // Immutable creation-time tuple from the already-verified alias proof.
       // A diagnostic copy never becomes a current identity/admission proof.
@@ -1534,15 +1539,15 @@ R"YMSTEAM(.m_LastActiveNavTree?.id} at `,hi),this.BatchedUpdate(()=>(0,w.AE)(hi,
       const method=(object,key)=>{
         for(let n=0;object&&n<8;++n,object=Object.getPrototypeOf(object)){
           const d=Object.getOwnPropertyDescriptor(object,key);
-          if(d)return 'value'in d&&typeof d.value==='function'?d.value:null;
+          if()YMSTEAM"
+R"YMSTEAM(d)return 'value'in d&&typeof d.value==='function'?d.value:null;
         }
         return null;
       };
       // Valve's independent useEffect subscription calls returned.unregister().
       // This observer never replaces/calls the original bound action callback.
       // Collect only exact held-Host events; no input/focus/state permission.
-      const activationKey='__ymccMenuNativeActivatio)YMSTEAM"
-R"YMSTEAM(nObservation';
+      const activationKey='__ymccMenuNativeActivationObservation';
       let activationAttempted=false,activationStatus='not-started',activationReason='no-explicit-action';
       let activationResource=null,activationSlot=null,activationRegister=null,activationApi=null;
       let activationCallbacks=0,activationIgnored=0,activationInvalid=0,activationCleaning=false;
@@ -1655,13 +1660,13 @@ R"YMSTEAM(nObservation';
           else if(activationSlotIsOurs())try{delete window[activationKey];}catch{}
         }
       };
-      const activationSnapshot=()=>{activationLive();return Object.freeze({schema:1,diagnosticOnly:true,
+      const activationSnapshot=()=>{activationLive();return Object.freeze({schema:1,diagnos)YMSTEAM"
+R"YMSTEAM(ticOnly:true,
         source:'steam-native-overlay-activation-subscription',attempted:activationAttempted,
         status:activationStatus,reason:activationReason,callbackReceived:activationCallbacks>0,
         matchingCallbackReceived:activationEvents.length>0,
         callbacksObserved:activationCallbacks,ignoredCallbacks:activationIgnored,invalidMatchingPayloads:activationInvalid,
-        e)YMSTEAM"
-R"YMSTEAM(ventCount:activationEvents.length,maxCallbacks:16,windowLimitMs:10000,
+        eventCount:activationEvents.length,maxCallbacks:16,windowLimitMs:10000,
         expiry:'semantic-window-checked-on-callback-or-existing-snapshot',noTimer:true,
         ownSubscriptionUnregistered:activationResource?.clean===true,
         cleanupPending:activationAttempted&&activationResource?.clean!==true,
@@ -1770,12 +1775,12 @@ R"YMSTEAM(ventCount:activationEvents.length,maxCallbacks:16,windowLimitMs:10000,
         for(let n=0;n<contexts.length;++n){const d=Object.getOwnPropertyDescriptor(contexts,String(n));if(!d||!('value'in d))return false;if(d.value===context)++matches;}
         if(matches!==1||data(manager,'m_rgGamepadInputSources')!==sources||!Array.isArray(sources)||
           sources.length!==sourceItems.length||sources.length>64)return false;
-        for(let n=0;n<sourceItems.length;++n){const d=Object.getOwnPropertyDescriptor(sources,String(n));if(!d||!('value'in d)||d.value!==sourceItems[n])return false;}
+        for(let n=0;n<sourceItems.length;++n){const d=Object.getOwnPropertyDescriptor(sources,String(n));if(!d|)YMSTEAM"
+R"YMSTEAM(|!('value'in d)||d.value!==sourceItems[n])return false;}
         if(!nativeSource(source)||context.m_LastActiveNavTree!==tree||tree.Window!==treeWindow||
           w.BrowserWindow!==browser||treeWindow.document!==docs[0]||browser.document!==(docs[1]??docs[0]))return false;
         if(![1,2].includes(w.MenuStore.GetOpenSideMenu()))return false;
-        return hooks.every(item=>same(Object.getOw)YMSTEAM"
-R"YMSTEAM(nPropertyDescriptor(item.object,item.key),item.installed));
+        return hooks.every(item=>same(Object.getOwnPropertyDescriptor(item.object,item.key),item.installed));
       };
       const live=()=>{
         if(status!=='observing'){cleanup();publishTerminal();return false;}
@@ -1901,13 +1906,13 @@ R"YMSTEAM(nPropertyDescriptor(item.object,item.key),item.installed));
           if(!ownerCurrent())throw new Error('trace-owner');
           startTime=performance.now();if(!Number.isFinite(startTime)){startTime=null;throw new Error('trace-clock');}
           observedWindowMs=0;installationComplete=true;
-          status='observing';reason='passive-window-open';
+          sta)YMSTEAM"
+R"YMSTEAM(tus='observing';reason='passive-window-open';
         }catch(error){
           // Only our fixed locally-created error message selects an enum.
           const known=['trace-owner','trace-manager','trace-profile','trace-arrays','trace-source','trace-documents','trace-clock'];
           let why='installation-unavailable';try{if(known.includes(error?.message))why=error.message;}catch{}
-         )YMSTEAM"
-R"YMSTEAM( stop(why);
+          stop(why);
         }
       };
       const render=()=>{
@@ -2020,12 +2025,12 @@ R"YMSTEAM( stop(why);
       if(typeof lookup!=='function'||typeof list!=='function'||!replaceable(lookupOwn)||!replaceable(listOwn))
         fail('steam-menu-game-input-lookup-immutable');
       const menuStore=w.MenuStore;
-      const entry={window:w,logical:game.logical,registered:game.registered,lastState:null,activated:menuStore.GetOpenSideMenu()!==0,disposed:false,failed:false};
+      const entry={window:w,logical:game.logical,registered:game.registered,lastState:n)YMSTEAM"
+R"YMSTEAM(ull,activated:menuStore.GetOpenSideMenu()!==0,disposed:false,failed:false};
       entry.inputLookupVersion=2;
       entry.current=(checkUniqueHost=false)=>!entry.disposed && SteamClient.Overlay===api && api.SetOverlayState===entry.wrapper &&
         window.SteamUIStore?.WindowStore===windows&&windows.GetOverlayInstance===entry.lookup&&
-        windows.GetOverlayInstances===entry.list&&game.cur)YMSTEAM"
-R"YMSTEAM(rent()&&cacheCurrent(checkUniqueHost);
+        windows.GetOverlayInstances===entry.list&&game.current()&&cacheCurrent(checkUniqueHost);
       entry.sideMenuOpen=()=>{
         const owned=()=>window.__ymccMenuGameAlias===entry&&!entry.disposed&&w.MenuStore===menuStore;
         if(!owned())return false;
@@ -2142,7 +2147,8 @@ R"YMSTEAM(rent()&&cacheCurrent(checkUniqueHost);
           const desired=cs.GetOverridingComposition()??cs.ComputeOverallMinimumRequestedComposition();
           if(state!==desired)return result;
           entry.submit(state);
-        }catch{try{entry.dispose(false);}catch{}} // Alias bookkeeping never changes the original API result.
+        }catch{try{entry.dispose(false);}catch{}} // Alias bookkeeping never changes the )YMSTEAM"
+R"YMSTEAM(original API result.
         return result;
       };
       entry.destroy=function(...args){try{entry.dispose(true);}catch{}return originalDestroy.apply(this,args);};
@@ -2150,8 +2156,7 @@ R"YMSTEAM(rent()&&cacheCurrent(checkUniqueHost);
       mutated=true;
       try{
         Object.defineProperty(api,'SetOverlayState',{...own,value:entry.wrapper});
-        if(destroyOwn)Object.defineProperty(w,'Destroy',{...destroyOwn,value:entry.destroy});)YMSTEAM"
-R"YMSTEAM(else w.Destroy=entry.destroy;
+        if(destroyOwn)Object.defineProperty(w,'Destroy',{...destroyOwn,value:entry.destroy});else w.Destroy=entry.destroy;
         Object.defineProperty(windows,'GetOverlayInstance',lookupOwn?{...lookupOwn,value:entry.lookup}:{value:entry.lookup,writable:true,configurable:true});
         Object.defineProperty(windows,'GetOverlayInstances',listOwn?{...listOwn,value:entry.list}:{value:entry.list,writable:true,configurable:true});
         if(w.Destroy!==entry.destroy||!entry.current())throw new Error('alias-installation-changed');
@@ -2260,15 +2265,15 @@ R"YMSTEAM(else w.Destroy=entry.destroy;
             const running=ui?.m_runningAppIDs;
             return running==null?restoreMissing&&!existingOnly&&!observationOnly:
               Array.isArray(running)&&running.length<=32&&running.some(id=>isApp(id));
-          }
+ )YMSTEAM"
+R"YMSTEAM(         }
           return typeof apps?.get==='function'&&apps.get(appid)==null&&apps.get(appid|0)==null;
         }
         const id=overview?.gameid;
         if(id!==proof.gameid64&&!(allowPending&&id==null)){
           if(allowPending&&strictQam&&!exact&&(short||base)&&id===proof.registeredGameid64&&isApp(overview.appid)){
             const type=overview.app_type;
-            // An unpublis)YMSTEAM"
-R"YMSTEAM(hed list may reach the existing read, but only a
+            // An unpublished list may reach the existing read, but only a
             // published, uncontested list can pass the dispatch check.
             if(Number.isInteger(type)&&type>=-0x80000000&&type<=0xffffffff&&(type&0x40000000)!==0&&aliasUncontested(true)){
               registeredAliasBeforeRead=true;
@@ -2382,12 +2387,12 @@ R"YMSTEAM(hed list may reach the existing read, but only a
       if(registrationFailure)fail(registrationFailure);
       const ownersCurrent=()=>window.SteamUIStore===ui && ui.WindowStore===windows && accountCurrent() &&
         (heldShortcut?ui.GetShowingLockScreen?.()===false:overviewCurrent());
-      const compositionOverrideCurrent=(override,running)=>override==null||override===0||isApp(override)||
+    )YMSTEAM"
+R"YMSTEAM(  const compositionOverrideCurrent=(override,running)=>override==null||override===0||isApp(override)||
         isApp(override,proof.registeredAppid)&&Array.isArray(running)&&!running.some(id=>isApp(id,proof.registeredAppid));
       const compositionCurrent=w=>{
         const running=w.MainRunningApp,override=running?.shortcut_override_appid;
-        return isApp(w.MainRunningAppID)&&running===)YMSTEAM"
-R"YMSTEAM(overview&&running?.gameid===proof.gameid64&&
+        return isApp(w.MainRunningAppID)&&running===overview&&running?.gameid===proof.gameid64&&
           compositionOverrideCurrent(override,ui.m_runningAppIDs)&&
           (!existingOnly||override==null||override===0||isApp(override));
       };
@@ -2519,12 +2524,12 @@ R"YMSTEAM(overview&&running?.gameid===proof.gameid64&&
         const main=windows?.GamepadUIMainWindowInstance;
         // Valve's constructor uses the live main mode, not the overlay cache's mode.
         if(ui.MainInstanceUIMode!==4||store?.m_eUIMode!==4||store.m_bVRMode!==false||!main||main.IsAnyVRWindow?.()!==false||
-           windows.BHasVRMainWindow?.()!==false||ui.GetShowingLockScreen?.()!==false)
+          )YMSTEAM"
+R"YMSTEAM( windows.BHasVRMainWindow?.()!==false||ui.GetShowingLockScreen?.()!==false)
           fail('steam-menu-game-overlay-repair-unavailable');
         const cacheReady=Number.isInteger(cache?.size)&&cache.size>=1&&cache.size<=16&&typeof cache.values==='function';
         if(!cacheReady&&(!strictQam||!(cache==null||cache.size===0)))fail('steam-menu-game-overlay-repair-unavailable');
-        const ca)YMSTEAM"
-R"YMSTEAM(nCreate=cacheReady&&typeof create==='function'&&rows.filter(r=>r?.unPID===proof.hostPid).length===1&&
+        const canCreate=cacheReady&&typeof create==='function'&&rows.filter(r=>r?.unPID===proof.hostPid).length===1&&
            [row.nScreenWidth,row.nScreenHeight].every(x=>Number.isInteger(x)&&x>0&&x<=32768)&&
            Number.isFinite(row.flDisplayScale)&&row.flDisplayScale>0&&row.flDisplayScale<=8;
         if(!strictQam&&!canCreate)fail('steam-menu-game-overlay-repair-unavailable');
@@ -2623,7 +2628,8 @@ R"YMSTEAM(nCreate=cacheReady&&typeof create==='function'&&rows.filter(r=>r?.unPI
         qamDeadline();
         if(republished)trace.overviewHandoff='same-store-receiver-confirmed';
         if(!exact)receiver.game.entry=installMenuGameAlias(receiver,proof,qamDeadline);
-      };
+ )YMSTEAM"
+R"YMSTEAM(     };
       qamDeadline?.();
       if(!observationOnly&&!heldShortcut&&!existingOnly&&(exact||!receiver.game.finishMenuHandoff))
         receiver.game.entry=installMenuGameAlias(receiver,proof,qamDeadline);
@@ -2631,8 +2637,7 @@ R"YMSTEAM(nCreate=cacheReady&&typeof create==='function'&&rows.filter(r=>r?.unPI
     };
     // Only an explicit QAM button may retire an exited game library route.
     // A proven unique foreground game/host remains the sole navigation owner.
-  )YMSTEAM"
-R"YMSTEAM(  // Inspect, followup, sleep and healthy/exact registrations never enter here.
+    // Inspect, followup, sleep and healthy/exact registrations never enter here.
     const returnMenuGameToRunning = (receiver, target) => {
       const game=receiver?.game,w=receiver?.window,ui=window.SteamUIStore;
       if(!game||game.overlayOnly||game.registered===game.logical)return;
@@ -2707,13 +2712,13 @@ R"YMSTEAM(  // Inspect, followup, sleep and healthy/exact registrations never en
         if(!context||context!==dataField(w,'m_FocusNavContext')||
            dataField(context,'m_controller')!==manager||dataField(context,'m_bMounted')!==true||
            contexts.filter(value=>value===context).length!==1||context.BIsVR?.()!==false||
-           context.BIsGamepadInputSuppressed?.()!==false||manager.BCanActivateContext(context)!==true)
+           context.B)YMSTEAM"
+R"YMSTEAM(IsGamepadInputSuppressed?.()!==false||manager.BCanActivateContext(context)!==true)
           return skip('held-context-unavailable');
         const active=manager.GetActiveContext();
         if(active===context&&context.IsActive?.Value===true){
           if(!game.current()||!game.entry.current())return skip('context-changed-before-prepare');
-          result.status='already-current';result.pre)YMSTEAM"
-R"YMSTEAM(pared=true;return;
+          result.status='already-current';result.prepared=true;return;
         }
         if(game.qamCompositionCurrent&&(active!=null||!game.qamCompositionCurrent()))
           return skip('other-active-context-preserved');
@@ -2828,13 +2833,13 @@ R"YMSTEAM(pared=true;return;
           return skip('composition-window-lookup-unqualified');
         const running=ui.m_runningAppIDs;
         if(!Array.isArray(running)||running.length>32)return skip('composition-running-list-unknown');
-        const selected=running.filter(id=>appid(id)&&(id>>>0)===game.appid);
+        const selected=runn)YMSTEAM"
+R"YMSTEAM(ing.filter(id=>appid(id)&&(id>>>0)===game.appid);
         if(selected.length!==1)return skip('composition-game-representation-ambiguous');
         const sourceId=selected[0],apps=window.appStore?.m_mapApps;
         const a=apps?.get?.(game.appid),b=apps?.get?.(game.appid|0),overview=a||b;
         const overviewAppid=overview?.appid,overviewType=overview?.app_type;
-        if(!overview||(a&&b&&)YMSTEAM"
-R"YMSTEAM(a!==b)||!appid(overviewAppid)||(overviewAppid>>>0)!==game.appid||
+        if(!overview||(a&&b&&a!==b)||!appid(overviewAppid)||(overviewAppid>>>0)!==game.appid||
            overview.gameid!==game.logical||!Number.isInteger(overviewType)||
            (overviewType&0x40000000)===0)return skip('composition-game-overview-unconfirmed');
         const override=overview.shortcut_override_appid;
@@ -2930,19 +2935,19 @@ R"YMSTEAM(a!==b)||!appid(overviewAppid)||(overviewAppid>>>0)!==game.appid||
     // from the window-focus coordinator; only the held active QAM popup may
     // reassert that original activation after the measured no-registration case.
     // Exact current React/Portal data only binds the observer. No callback or native focus is added.
-    const popupNativeFocusProfiles={"ye":"function Ye(nr){const{active:zt,embeddedView:ue,expanded:Qe,visible:mt,vr:Dt}=nr,$t=m.useRef(void 0),vr=(0,C.Dt)(nr.onFocusNavDeactivated),{onFocusNavActivated:Tr}=nr,Jr=m.useCallback(($r,ti)=>{for(let or=ti;!zt&&or;or=or.Parent)if(or===$r)return;Tr?.()},[zt,Tr]),Dr=m.useRef(void 0),Br=m.useRef(void 0),zr=(0,g.q3)(()=>Br.current?.BFocusWithin()??!1),pr=m.useCallback($r=>{zr&&ue&&Br.current.Node()?.GetLastFocusElement()?.scrollIntoView({behavior:\"auto\",inline:\"end\"})},[zr,ue,Br]),Wr=(0,ht.wY)(pr),kr=(0,C.Y$)(c.Ez.QuickAccess),xr=(0,He.fe)();m.useEffect(()=>{Dt||(zt?$t.current.Activate(!0):$t.current?.BIsActive()&&$t.current.Deactivate())},[zt,Dt]);const Ge=m.useCallback(()=>(Br.current.TakeFocus(),!0),[]),ie=m.useCallback(()=>()YMSTEAM"
-R"YMSTEAM(Dr.current.TakeFocus(),!0),[]),Re=(0,o.ch)(),Vt=(0,g.q3)(()=>Re.BQuickAccessContentFocusRequested());m.useEffect(()=>{if(!zt||!Vt)return;Re.SetQuickAccessContentFocusRequested(!1);const $r=Dr.current?.Node();$r?.Tree.DeferredFocus.RequestFocus($r,{bFocusDescendant:!0})},[zt,Vt,Re]);const Ct=ot(\"quick-access-menu\");let Pt=(0,c.i4)();const wt=(0,ct.Eb)();Pt=(0,g.q3)(()=>Ct.some(ti=>ti.key===Pt&&!jt(ti))?Pt:Ct.length>0?Ct[0].key:void 0);const dr=(0,O.A)(\"BasicUI\",xr,Z().Container,nr.visible&&Z().Open,Dt&&Z().BottomTabs,Dt&&Z().VR,wt&&Z().OOBE,Qe&&\"QAMFriendExpanded\",Qe&&Z().Expanded,nr.showHeaderAndFooter&&Z().HeaderAndFooterVisible);let ir=m.useCallback($r=>{$r.stopPropagation(),$r.preventDefault()},[]);const Kt=m.useCallback(()=>(Ge(),!0),[Ge]),Ir=(0,n.K1)();let Hr=(0,d.Qu)();const pi=(0,h.W6)(),Ei=m.useCallback(()=>{pi.replace(a.BV.GamepadUI.Keyboard())},[pi]),yi=m.useCallback(()=>{Ir(),Ei()},[Ir,Ei]);m.useEffect(()=>{Ge()},[Pt,Ge]);const Qi=(0,C.on)(),Xi=(0,O.A)(Z().QuickAccessMenu,nr.showHeaderAndFooter&&Z().HeaderAndFooterVisible),cn=(0,O.A)(Z().Tabs,nr.showHeaderAndFooter&&Z().TabsWithFooter),ln=(0,Xt.uw)(\"frame\"),Qr=(0,e.jsxs)(K.SR,{children:[(0,e.jsx)(st,{bQuickAccessMenuVisible:mt}),(0,e.jsxs)(M.g,{children:[(0,e.jsxs)(D.Z,{id:\"QuickAccess-Menu\",className:Xi,onClick:ir,children:[(0,e.jsx)(\"div\",{className:Z().HeaderContainer,children:(0,e.jsx)(i.hB,{quickAccessHeader:!0,visible:nr.showHeaderAndFooter})}),(0,e.jsxs)(D.Z,{className:Z().Menu,children:[(0,e.jsxs)(D.Z,{className:cn,ref:Wr,navRef:Br,autoFocus:!0,focusable:!1,onCancel:Dt?void 0:Ir,onActivate:ie,onMoveRight:ie,navEntryPreferPosition:y.iU.PREFERRED_CHILD,children:[(0,e.jsx)(cr,{tabs:Ct,activeTab:Pt,vr:Dt}),Hr&&!Dt&&(0,e.jsx)(D.Z,{className:Z().KeyboardButton,focusable:!0,onActivate:yi,children:(0,e.jsx)(R.ShowKeyboard,{})})]}),(0,e.jsx)(D.Z,{className:Z().PanelOuterNav,onMoveLeft:Dt?void 0:Kt,onMoveDown:Dt?Kt:void 0,onCancelButton:Dt?Ge:void 0,navRef:Dr,children:(0,e.jsx)(tt,{tabs:Ct,activeTab:Pt,bMenuVisible:mt})})]}),nr.showHeaderAndFooter&&(0,e.jsx)(Gt.w,{className:Z().Footer,location:\"quick-access\"})]}),!Dt&&(0,e.jsx)(Je.i,{bQAMVersion:!0})]})]});return Dt?(0,e.jsx)(D.Z,{className:dr,onMoveLeft:E.ru,onMoveRight:E.ru,children:Qr}):(0,e.jsx)(f.B2,{navID:\"QuickAccess-NA\",enabled:zt||kr,navTreeRef:$t,onActivated:Jr,onDeactivated:vr,autoFocus:!0,className:dr,onCancelButton:Ge,onGlobalButtonDown:Qi,...ln,children:nr.refModalManager?(0,e.jsx)(J,{refModalManager:nr.refModalManager,refContextMenuManager:nr.refContextMenuManager,children:Qr}):Qr})}","owner":"class Id{m_viewWindow;m_rootElement;m_renderWhenReady;m_bMounted=!1;m_browserView;m_browserViewName;m_DynamicCSSObserver;constructor(){}CreateView(E,T,L){const{name:R,strVROverlayKey:P,eCreationFlags:O}=T;this.m_browserView&&this.DestroyView();let v=L?.ownerWindow?.SteamClient.Browser.GetBrowserID(),z=\"BrowserViewPopup\";R?.length>0&&(z=R),v&&(z+=\"_uid\"+v),z=Id.GetUniqueBrowserViewName(z);const p={parentPopupBrowserID:v,strVROverlayKey:P,strName:z};let{strCreateURL:C,browserView:k}=SteamClient.BrowserView.CreatePopup(p);O&&(C+=\"&createflags=\"+O);let q=window.open(C,z,\"top=0,left=0,width=540,height=700,resizable=yes,status=0,toolbar=0,menubar=0,location=0\");if(!q){console.error(`Failed to create popup, browser/CEF may be blocking popups for \"${window.location.origin}\"`);return}q.document.write('<!DOCTYPE html><html ><head><title></title></head><body  style=\"overflow: hidden\"><div id=\"browserview_target\"></div></body></html>'),q.document.title=z,q.document.close();let V=q.document.getElementById(\"browserview_target\");q.addEventListener(\"unload\",this.OnUnload),this.m_viewWindow=q,this.m_rootElement=V,this.m_browserView=k,this.m_browserViewName=z,o.Oe(this.m_viewWindow,o.yU()),this.m_renderWhenReady=new n.Q(q.document,V),this.m_renderWhenReady.SetTarget(E)}DestroyView(){this.m_browserView&&(Id.DelayedReleaseBrowserViewName(this.m_browserViewName),SteamClient.BrowserView.Destroy(this.m_browserView),this.m_browserView=void 0),this.m_DynamicCSSObserver&&(this.m_DynamicCSSObserver.disconnect(),this.m_DynamicCSSObserver=void 0)}GetBrowserView(){return this.m_browserView}GetRenderElement(){return this.m_rootElement}GetViewWindow(){return this.m_viewWindow}OnUnload(){}static m_setActiveBrowserViewNames=new Set;static GetUniqueBrowserViewName(E){let T=E,L=0;for(;Id.m_setActiveBrowserViewNames.has(T);)T=`${E}_${L++}`;return Id.m_setActiveBrowserViewNames.add(T),T}static DelayedReleaseBrowserViewName(E){window.setTimeout(()=>Id.m_setActiveBrowserViewNames.delete(E),100)}}","focus":"()=>{j?.GetBrowserView().SetFocus(!0);const T=j?.GetViewWindow();T&&y?.OnActivate(T),I(),f.ToggleSideMenu(F,!0)}","subscriber":"($r,ti)=>{for(let or=ti;!zt&&or;or=or.Parent)if(or===$r)return;Tr?.()}","parent":"function(zt){const{active:ue}=zt,[Qe,mt]=m.useState(ue),Dt=Qe||ue;m.useEffect(()=>mt(ue),[ue]);const $t=(0,z.OU)(a.BV.GamepadUI.AppRunning());(0,i.iW)(Dt&&!$t,\"QuickAccessMenuBrowserView\");const vr=(0,L.Jo)({name:\"QuickAccess\"});(0,re.kV)(vr?.GetRenderElement()?.ownerDocument.defaultView);const Jr=(0,c.i4)()==c.qE.Friends,Dr=(0,g.q3)(()=>s.LN.qamFriendsExpanded)&&Jr,[Br,zr]=m.useState(null),[pr,Wr]=m.useState(null),kr=W(pr??void 0),xr=Dr||kr,{fnOnFocusNavActivated:Ge,fnOnFocusNavDeactivated:ie}=(0,C.k6)(c.Ez.QuickAccess,vr,Br??zt.ModalManager,xr&&pr||void 0);m.useEffect(()=>{ue||(pr?.ActiveMenu?.OnCancel(),Br?.CloseLegacyModals())},[ue,Br,pr]);const Re=(0,n.K1)();(0,s.PG)(vr?.GetViewWindow());const Vt=(0,pe.u6)(),Ct=(0,g.q3)(()=>lt.O.BKeyboardIMEVisible);if((0,C.Vs)(vr,ue),!vr)return null;const Pt={nDuration:300,fnStep:Lt},wt={nDuration:200,fnStep:vt};let dr=$t?\"transparent\":\"darkblur\",ir=(0,O.A)(Z().ViewPlaceholder,$t&&Z().FullHeight,xr&&Z().Expanded,Vt&&Z().OSKActive,Ct&&Z().IMEVisible,$t&&Z().HeaderAndFooterVisible);return(0,e.jsxs)(r.H,{appearance:dr,visible:Dt,onClick:Re,children:[(0,e.jsx)(L.m4,{className:ir,browser:vr.GetBrowserView(),visible:Dt,animateIn:Pt,animateOut:wt}),(0,e.jsx)(b.b5,{ownerWindow:vr.GetViewWindow(),children:w.createPortal((0,e.jsx)(Ye,{active:ue,visible:Dt,expanded:xr,showHeaderAndFooter:$t,onFocusNavActivated:Ge,onFocusNavDeactivated:ie,refModalManager:zr,refContextMenuManager:Wr}),vr.GetRenderElement())})]})}","b2":"function B(w){const{navID:h,onActivated:F,onDeactivated:j,navTreeRef:A,enabled:b=!0,modal:f=!1,virtualFocus:M=!1,historyMode:D,children:I,parentEmbeddedNavTree:y,onGlobalButtonDown:x,disableFocusClasses:E=!1,disabledRoot:T=!1,excludeFromScrollRegionSearch:L=!1,\"flow-children\":R,...P}=w,{elemProps:O,navOptions:v,gamepadEvents:z}=(0,i.sl)(P),{refDiv:p,tree:C}=d({navID:h,parentEmbeddedNavTree:y,disabledRoot:T,enabled:b,onGlobalButtonDown:x,navTreeRef:A,virtualFocus:M,modal:f,historyMode:D,excludeFromScrollRegionSearch:L});(0,a.hL)(C.OnActivateCallbacks,F),(0,a.hL)(C.OnDeactivateCallbacks,j),(0,l.KF)(z,p,C),o.useLayoutEffect(()=>{const H=(0,n.O)(R);C.Root.SetProperties({...v,layout:H})});const k=(0,r.Ue)(p,I.props.ref);return(0,e.jsx)(g,{tree:T?null:C,disableFocusClasses:E||T,children:(0,e.jsx)(i.TJ.Provider,{value:T?null:C.Root,children:o.cloneElement(I,{id:h,\"data-react-nav-root\":h,ref:k})})})}","deckyAfter":"function (...args) {\n        let ret = patch.original.call(this, ...args);\n        ret = handler.call(this, args, ret);\n        if (options.singleShot) {\n            patch.unpatch();\n        }\n        return ret;\n    }"};
+    const popupNativeFocusProfiles={"ye":"function Ye(nr){const{active:zt,embeddedView:ue,expanded:Qe,visible:mt,vr:Dt}=nr,$t=m.useRef(void 0),vr=(0,C.Dt)(nr.onFocusNavDeactivated),{onFocusNavActivated:Tr}=nr,Jr=m.useCallback(($r,ti)=>{for(let or=ti;!zt&&or;or=or.Parent)if(or===$r)return;Tr?.()},[zt,Tr]),Dr=m.useRef(void 0),Br=m.useRef(void 0),zr=(0,g.q3)(()=>Br.current?.BFocusWithin)YMSTEAM"
+R"YMSTEAM(()??!1),pr=m.useCallback($r=>{zr&&ue&&Br.current.Node()?.GetLastFocusElement()?.scrollIntoView({behavior:\"auto\",inline:\"end\"})},[zr,ue,Br]),Wr=(0,ht.wY)(pr),kr=(0,C.Y$)(c.Ez.QuickAccess),xr=(0,He.fe)();m.useEffect(()=>{Dt||(zt?$t.current.Activate(!0):$t.current?.BIsActive()&&$t.current.Deactivate())},[zt,Dt]);const Ge=m.useCallback(()=>(Br.current.TakeFocus(),!0),[]),ie=m.useCallback(()=>(Dr.current.TakeFocus(),!0),[]),Re=(0,o.ch)(),Vt=(0,g.q3)(()=>Re.BQuickAccessContentFocusRequested());m.useEffect(()=>{if(!zt||!Vt)return;Re.SetQuickAccessContentFocusRequested(!1);const $r=Dr.current?.Node();$r?.Tree.DeferredFocus.RequestFocus($r,{bFocusDescendant:!0})},[zt,Vt,Re]);const Ct=ot(\"quick-access-menu\");let Pt=(0,c.i4)();const wt=(0,ct.Eb)();Pt=(0,g.q3)(()=>Ct.some(ti=>ti.key===Pt&&!jt(ti))?Pt:Ct.length>0?Ct[0].key:void 0);const dr=(0,O.A)(\"BasicUI\",xr,Z().Container,nr.visible&&Z().Open,Dt&&Z().BottomTabs,Dt&&Z().VR,wt&&Z().OOBE,Qe&&\"QAMFriendExpanded\",Qe&&Z().Expanded,nr.showHeaderAndFooter&&Z().HeaderAndFooterVisible);let ir=m.useCallback($r=>{$r.stopPropagation(),$r.preventDefault()},[]);const Kt=m.useCallback(()=>(Ge(),!0),[Ge]),Ir=(0,n.K1)();let Hr=(0,d.Qu)();const pi=(0,h.W6)(),Ei=m.useCallback(()=>{pi.replace(a.BV.GamepadUI.Keyboard())},[pi]),yi=m.useCallback(()=>{Ir(),Ei()},[Ir,Ei]);m.useEffect(()=>{Ge()},[Pt,Ge]);const Qi=(0,C.on)(),Xi=(0,O.A)(Z().QuickAccessMenu,nr.showHeaderAndFooter&&Z().HeaderAndFooterVisible),cn=(0,O.A)(Z().Tabs,nr.showHeaderAndFooter&&Z().TabsWithFooter),ln=(0,Xt.uw)(\"frame\"),Qr=(0,e.jsxs)(K.SR,{children:[(0,e.jsx)(st,{bQuickAccessMenuVisible:mt}),(0,e.jsxs)(M.g,{children:[(0,e.jsxs)(D.Z,{id:\"QuickAccess-Menu\",className:Xi,onClick:ir,children:[(0,e.jsx)(\"div\",{className:Z().HeaderContainer,children:(0,e.jsx)(i.hB,{quickAccessHeader:!0,visible:nr.showHeaderAndFooter})}),(0,e.jsxs)(D.Z,{className:Z().Menu,children:[(0,e.jsxs)(D.Z,{className:cn,ref:Wr,navRef:Br,autoFocus:!0,focusable:!1,onCancel:Dt?void 0:Ir,onActivate:ie,onMoveRight:ie,navEntryPreferPosition:y.iU.PREFERRED_CHILD,children:[(0,e.jsx)(cr,{tabs:Ct,activeTab:Pt,vr:Dt}),Hr&&!Dt&&(0,e.jsx)(D.Z,{className:Z().KeyboardButton,focusable:!0,onActivate:yi,children:(0,e.jsx)(R.ShowKeyboard,{})})]}),(0,e.jsx)(D.Z,{className:Z().PanelOuterNav,onMoveLeft:Dt?void 0:Kt,onMoveDown:Dt?Kt:void 0,onCancelButton:Dt?Ge:void 0,navRef:Dr,children:(0,e.jsx)(tt,{tabs:Ct,activeTab:Pt,bMenuVisible:mt})})]}),nr.showHeaderAndFooter&&(0,e.jsx)(Gt.w,{className:Z().Footer,location:\"quick-access\"})]}),!Dt&&(0,e.jsx)(Je.i,{bQAMVersion:!0})]})]});return Dt?(0,e.jsx)(D.Z,{className:dr,onMoveLeft:E.ru,onMoveRight:E.ru,children:Qr}):(0,e.jsx)(f.B2,{navID:\"QuickAccess-NA\",enabled:zt||kr,navTreeRef:$t,onActivated:Jr,onDeactivated:vr,autoFocus:!0,className:dr,onCancelButton:Ge,onGlobalButtonDown:Qi,...ln,children:nr.refModalManager?(0,e.jsx)(J,{refModalManager:nr.refModalManager,refContextMenuManager:nr.refContextMenuManager,children:Qr}):Qr})}","owner":"class Id{m_viewWindow;m_rootElement;m_renderWhenReady;m_bMounted=!1;m_browserView;m_browserViewName;m_DynamicCSSObserver;constructor(){}CreateView(E,T,L){const{name:R,strVROverlayKey:P,eCreationFlags:O}=T;this.m_browserView&&this.DestroyView();let v=L?.ownerWindow?.SteamClient.Browser.GetBrowserID(),z=\"BrowserViewPopup\";R?.length>0&&(z=R),v&&(z+=\"_uid\"+v),z=Id.GetUniqueBrowserViewName(z);const p={parentPopupBrowserID:v,strVROverlayKey:P,strName:z};let{strCreateURL:C,browserView:k}=SteamClient.BrowserView.CreatePopup(p);O&&(C+=\"&createflags=\"+O);let q=window.open(C,z,\"top=0,left=0,width=540,height=700,resizable=yes,status=0,toolbar=0,menubar=0,location=0\");if(!q){console.error(`Failed to create popup, browser/CEF may be blocking popups for \"${window.location.origin}\"`);return}q.document.write('<!DOCTYPE html><html ><head><title></title></head><body  style=\"overflow: hidden\"><div id=\"browserview_target\"></div></body></html>'),q.document.title=z,q.document.close();let V=q.document.getElementById(\"browserview_target\");q.addEventListener(\"unload\",this.OnUnload),this.m_viewWindow=q,this.m_rootElement=V,this.m_browserView=k,this.m_browserViewName=z,o.Oe(this.m_viewWindow,o.yU()),this.m_renderWhenReady=new n.Q(q.document,V),this.m_renderWhenReady.SetTarget(E)}DestroyView(){this.m_browserView&&(Id.DelayedReleaseBrowserViewName(this.m_browserViewName),SteamClient.BrowserView.Destroy(this.m_browserView),this.m_browserView=void 0),this.m_DynamicCSSObserver&&(this.m_DynamicCSSObserver.disconnect(),this.m_DynamicCSSObserver=void 0)}GetBrowserView(){return this.m_browserView}GetRenderElement(){return this.m_rootElement}GetViewWindow(){return this.m_viewWindow}OnUnload(){}static m_setActiveBrowserViewNames=new Set;static GetUniqueBrowserViewName(E){let T=E,L=0;for(;Id.m_setActiveBrowserViewNames.has(T);)T=`${E}_${L++}`;return Id.m_setActiveBrowserViewNames.add(T),T}static DelayedReleaseBrowserViewName(E){window.setTimeout(()=>Id.m_setActiveBrowserViewNames.delete(E),100)}}","focus":"()=>{j?.GetBrowserView().SetFocus(!0);const T=j?.GetViewWindow();T&&y?.OnActivate(T),I(),f.ToggleSideMenu(F,!0)}","subscriber":"($r,ti)=>{for(let or=ti;!zt&&or;or=or.Parent)if(or===$r)return;Tr?.()}","parent":"function(zt){const{active:ue}=zt,[Qe,mt]=m.useState(ue),Dt=Qe||ue;m.useEffect(()=>mt(ue),[ue]);const $t=(0,z.OU)(a.BV.GamepadUI.AppRunning());(0,i.iW)(Dt&&!$t,\"QuickAccessMenuBrowserView\");const vr=(0,L.Jo)({name:\"QuickAccess\"});(0,re.kV)(vr?.GetRenderElement()?.ownerDocument.defaultView);const Jr=(0,c.i4)()==c.qE.Friends,Dr=(0,g.q3)(()=>s.LN.qamFriendsExpanded)&&Jr,[Br,zr]=m.useState(null),[pr,Wr]=m.useState(null),kr=W(pr??void 0),xr=Dr||kr,{fnOnFocusNavActivated:Ge,fnOnFocusNavDeactivated:ie}=(0,C.k6)(c.Ez.QuickAccess,vr,Br??zt.ModalManager,xr&&pr||void 0);m.useEffect(()=>{ue||(pr?.ActiveMenu?.OnCancel(),Br?.CloseLegacyModals())},[ue,Br,pr]);const Re=(0,n.K1)();(0,s.PG)(vr?.GetViewWindow());const Vt=(0,pe.u6)(),Ct=(0,g.q3)(()=>lt.O.BKeyboardIMEVisible);if((0,C.Vs)(vr,ue),!vr)return null;const Pt={nDuration:300,fnStep:Lt},wt={nDuration:200,fnStep:vt};let dr=$t?\"transparent\":\"darkblur\",ir=(0,O.A)(Z().ViewPlaceholder,$t&&Z().FullHeight,xr&&Z().Expanded,Vt&&Z().OSKActive,Ct&&Z().IMEVisible,$t&&Z().HeaderAndFooterVisible);return(0,e.jsxs)(r.H,{appearance:dr,visible:Dt,onClick:Re,children:[(0,e.jsx)(L.m4,{className:ir,browser:vr.GetBrowserView(),visible:Dt,animateIn:Pt,animateOut:wt}),(0,e.jsx)(b.b5,{ownerWindow:vr.GetViewWindow(),children:w.createPortal((0,e.jsx)(Ye,{active:ue,visible:Dt,expanded:xr,showHeaderAndFooter:$t,onFocusNavActivated:Ge,onFocusNavDeactivated:ie,refModalManager:zr,refContextMenuManager:Wr}),vr.GetRenderElement())})]})}","b2":"function B(w){const{navID:h,onActivated:F,onDeactivated:j,navTreeRef:A,enabled:b=!0,modal:f=!1,virtualFocus:M=!1,historyMode:D,children:I,parentEmbeddedNavTree:y,onGlobalButtonDown:x,disableFocusClasses:E=!1,disabledRoot:T=!1,excludeFromScrollRegionSearch:L=!1,\"flow-children\":R,...P}=w,{elemProps:O,navOptions:v,gamepadEvents:z}=(0,i.sl)(P),{refDiv:p,tree:C}=d({navID:h,parentEmbeddedNavTree:y,disabledRoot:T,enabled:b,onGlobalButtonDown:x,navTreeRef:A,virtualFocus:M,modal:f,historyMode:D,excludeFromScrollRegionSearch:L});(0,a.hL)(C.OnActivateCallbacks,F),(0,a.hL)(C.OnDeactivateCallbacks,j),(0,l.KF)(z,p,C),o.useLayoutEffect(()=>{const H=(0,n.O)(R);C.Root.SetProperties({...v,layout:H})});const k=(0,r.Ue)(p,I.props.ref);return(0,e.jsx)(g,{tree:T?null:C,disableFocusClasses:E||T,children:(0,e.jsx)(i.TJ.Provider,{value:T?null:C.Root,children:o.cloneElement(I,{id:h,\"data-react-nav-root\":h,ref:k})})})}","deckyAfter":"function (...args) {\n        let ret = patch.original.call(this, ...args);\n        ret = handler.call(this, args, ret);\n        if (options.singleShot) {\n            patch.unpatch();\n        }\n        return ret;\n    }"};
     const captureCommittedPopupActivation=(element,tree,popup,context,menuStore,callbacks,profiles)=>{
       const note={schema:1,scope:'committed-current-qam-native-focus',status:'unavailable',
         capturedActive:null,currentActive:null,nativeRequestSubmitted:false,
         inputCapabilityGranted:false,physicalInputProven:false};
-      let proofStage='committed-fiber',readFault=null,reads=0,registration=null;
+      let proofSt)YMSTEAM"
+R"YMSTEAM(age='committed-fiber',readFault=null,reads=0,registration=null;
       try{
         const stringify=Function.prototype.toString,own=Object.getOwnPropertyDescriptor;
         const text=fn=>typeof fn==='function'?Reflect.apply(stringify,fn,[]):null;
         const rows=[],byObject=new WeakMap(),protos=[];
-        const rejectRead=reason=>{readFault=reason;throw Error('popup-focus-data-rejected');})YMSTEAM"
-R"YMSTEAM(;
+        const rejectRead=reason=>{readFault=reason;throw Error('popup-focus-data-rejected');};
         const data=(object,key,optional=false)=>{
           if(++reads>4096)return rejectRead('read-limit');
           if(!object||!['object','function'].includes(typeof object))return rejectRead('invalid-owner');
@@ -3068,7 +3073,8 @@ R"YMSTEAM(;
             if(typeof original!=='function'||original===type)return null;
             type=original;
           }
-          return null;
+          return )YMSTEAM"
+R"YMSTEAM(null;
         };
         const choices=[];
         for(const path of paths)for(let index=0;index<path.length;++index){
@@ -3076,8 +3082,7 @@ R"YMSTEAM(;
           if(depth!==null&&!choices.some(x=>x.fiber===path[index]))choices.push({fiber:path[index],path,index,depth});
         }
         note.componentMatchCount=Math.min(3,choices.length);
-        if(choices.lengt)YMSTEAM"
-R"YMSTEAM(h!==1)return fail('committed-component-unconfirmed');
+        if(choices.length!==1)return fail('committed-component-unconfirmed');
         const {fiber,path,index,depth}=choices[0],props=data(fiber,'memoizedProps');
         note.componentWrapperDepth=depth;
         const active=data(props,'active'),focus=data(props,'onFocusNavActivated');note.currentActive=typeof active==='boolean'?active:null;
@@ -3177,13 +3182,13 @@ R"YMSTEAM(h!==1)return fail('committed-component-unconfirmed');
       binding.note.nativeFocus=note;
       try{
         if(typeof binding.current!=='function'||!binding.current())return null;
-        const object=binding.view,original=binding.nativeFocus,own=Object.getOwnPropertyDescriptor(object,'SetFocus');
+        const object=binding.view,original=binding.nativeFocus,own=Object.ge)YMSTEAM"
+R"YMSTEAM(tOwnPropertyDescriptor(object,'SetFocus');
         const descriptor=own??Object.getOwnPropertyDescriptor(binding.methodOwner,'SetFocus');
         if(!descriptor||!('value'in descriptor)||descriptor.value!==original||
            (own?!(own.configurable||own.writable):!Object.isExtensible(object))){note.status='slot-not-reversible';return null;}
         const state={active:true,object,note};
-   )YMSTEAM"
-R"YMSTEAM(     const observer=function(){
+        const observer=function(){
           'use strict';
           const args=arguments;
           if(!state.active)return Reflect.apply(original,this,args);
@@ -3282,13 +3287,13 @@ R"YMSTEAM(     const observer=function(){
         // receiver's root instead of its still-selected popup tree window.
         const canUseRoot=typeof game.qamCompositionCurrent==='function';
         let rootHandoff=canUseRoot&&activeSlot===browser;
-        const current=(expectedWindow=rootHandoff?browser:popup,selectWindow=false)=>{
+        const current=(expectedWindow=rootHandoff?browser:popup,selectW)YMSTEAM"
+R"YMSTEAM(indow=false)=>{
           // Complete original observable calls before the held mount/owner
           // suffix. A late composition or game-current read may revoke it.
           const isActive=tree.BIsActive(),contextActive=tree.BIsContextActive(),enabled=tree.BIsEnabled();
           const connected=element.isConnected,activeContext=manager.GetActiveContext();
-          const rootWindow=contex)YMSTEAM"
-R"YMSTEAM(t.RootWindow,activeWindow=selectWindow?undefined:context.ActiveWindow;
+          const rootWindow=context.RootWindow,activeWindow=selectWindow?undefined:context.ActiveWindow;
            const menu=menuStore.GetOpenSideMenu(),composition=w.CompositionStateStore?.GetCompositionState?.();
           const validGame=game.current()&&game.entry?.current?.(),running=ui.m_runningAppIDs;
           let failed=null;
@@ -3393,14 +3398,14 @@ R"YMSTEAM(t.RootWindow,activeWindow=selectWindow?undefined:context.ActiveWindow;
         const heldSubscription=pending?.popupSubscription;
         if(heldSubscription&&(!holderConfirmed||
            heldSubscription.owner!==nativeBinding.owner||heldSubscription.view!==nativeBinding.view||
-           heldSubscription.methodOwner!==nativeBinding.methodOwner||heldSubscription.nativeFocus!==nativeBinding.nativeFocus||
+           heldSubscription.methodOwner!==nativeBinding.methodOwner||heldSubscription.nativeFocus!==nativeBinding.nativeFocu)YMSTEAM"
+R"YMSTEAM(s||
            heldSubscription.currentCallback!==nativeBinding.currentCallback))
           return skip('popup-ticket-subscription-owner-changed');
         const registration=nativeBinding.registration;
         if(registration){
           if(!(nativeBinding.current??registration.current)())return skip('popup-registration-owner-changed');
-          // At admission only, a committed root handoff)YMSTEAM"
-R"YMSTEAM( can have no original
+          // At admission only, a committed root handoff can have no original
           // subscriber yet. Pin the same holder/callback in the existing ticket;
           // consumption still requires its one exact live subscription.
           const awaitingFirstSubscription=!pending&&rootHandoff&&registration.count===0;
@@ -3498,12 +3503,12 @@ R"YMSTEAM( can have no original
                 if(now.writable!==installed.writable||now.enumerable!==installed.enumerable||now.configurable!==installed.configurable){
                   note.status='slot-descriptor-changed-during-callback';return;
                 }
-                if(own)Object.defineProperty(object,'Dispatch',own);
+           )YMSTEAM"
+R"YMSTEAM(     if(own)Object.defineProperty(object,'Dispatch',own);
                 else if(!Reflect.deleteProperty(object,'Dispatch')){note.status='slot-restore-failed';return;}
                 note.restored=true;
                 note.status=!own&&(Object.getPrototypeOf(object)!==owner||Object.getOwnPropertyDescriptor(owner,'Dispatch')?.value!==original)?
-                  'prototype-source-changed-aft)YMSTEAM"
-R"YMSTEAM(er-observation':'original-dispatch-scope-observed';
+                  'prototype-source-changed-after-observation':'original-dispatch-scope-observed';
               }catch{note.status='slot-restore-failed';}
             });
             return true;
@@ -3609,12 +3614,12 @@ R"YMSTEAM(er-observation':'original-dispatch-scope-observed';
     };
 
     // Resolve only this explicit action's held root and active tree window.
-    // Steam may register a popup tree in a different window's original module
+    // Steam may register a)YMSTEAM"
+R"YMSTEAM( popup tree in a different window's original module
     // singleton. A source profile alone never authorizes another tree or owner.
     const reassertMenuGameWindowFocus = (receiver, target, focusCorrection, openingCurrent=null) => {
       const game=receiver?.game,w=receiver?.window,composition=target.composition;
-      const corrected=composition?.sameGameWindowCorrection===true&&compositio)YMSTEAM"
-R"YMSTEAM(n.status==='per-browser-composition-submitted';
+      const corrected=composition?.sameGameWindowCorrection===true&&composition.status==='per-browser-composition-submitted';
       if(!game||game.registered===game.logical||!(corrected||composition?.sameTupleInputReassert===true&&
          composition.status==='per-browser-composition-reassert-submitted'))return;
       const result={schema:2,scope:'selected-registered-tree-original-focus',status:'not-attempted',
@@ -3674,12 +3679,12 @@ R"YMSTEAM(n.status==='per-browser-composition-submitted';
              text(find)!=='FindTree(M){return this.m_rgTrees.find(D=>D.tree==M)}'||
              text(viewLookup)!=='GetActiveBrowserViewWithinTree(M){return this.FindTree(M)?.browser}'||
              !descriptor||text(descriptor.get)!==bindGetter){observation.status='coordinator-profile-unverified';incomplete=true;continue;}
-          observation.profileVerified=true;
+          observation.profileVerif)YMSTEAM"
+R"YMSTEAM(ied=true;
           const unverifiedRows=rows.filter(value=>{const d=value&&Object.getOwnPropertyDescriptor(value,'tree');return !d||!('value'in d);}).length;
           observation.unverifiedRowCount=unverifiedRows;
           if(unverifiedRows){observation.status='registration-tree-slot-unverified';incomplete=true;continue;}
-          const row=find.call(coordinator,tree),matches=rows.filter(v)YMSTEAM"
-R"YMSTEAM(alue=>data(value,'tree')===tree);
+          const row=find.call(coordinator,tree),matches=rows.filter(value=>data(value,'tree')===tree);
           record.row=row;record.matches=matches.length;record.qualified=true;
           observation.findReturnedRow=!!row;observation.matchingDataRows=matches.length;
           const rowSlot=row&&Object.getOwnPropertyDescriptor(row,'tree');
@@ -3776,7 +3781,8 @@ R"YMSTEAM(alue=>data(value,'tree')===tree);
         try{
           const reply=callback.call(coordinator,tree);
           if(reply&&typeof reply.then==='function'){
-            Promise.resolve(reply).catch(()=>{});result.status='original-focus-callback-uncertain';
+            Promise.resolve(reply).catch(()=>{});result.status=)YMSTEAM"
+R"YMSTEAM('original-focus-callback-uncertain';
           }
         }catch{result.status='original-focus-callback-uncertain';}
         if(!current())result.status='registered-focus-owner-ended-after-callback';
@@ -3785,8 +3791,7 @@ R"YMSTEAM(alue=>data(value,'tree')===tree);
 
     const syncMenuGameState = (receiver, menuStoreCurrent=null) => {
       const game=receiver?.game;
-      if(!game))YMSTEAM"
-R"YMSTEAM(return null;
+      if(!game)return null;
       if(!game.current())fail('steam-menu-game-window-changed');
       if(game.overlayOnly)return {status:'held-overlay-only',stateWritten:false};
       if(game.registered===game.logical)return {status:'exact-identity',stateWritten:false};
@@ -3900,13 +3905,13 @@ R"YMSTEAM(return null;
         // At most the current main/overlay contexts; restore an evicted wrapper.
         if(state.entries.length===2){const e=state.entries.shift();try{if(e.window.OnQuickAccessButtonPressed===e.wrapper){if(e.own)Object.defineProperty(e.window,'OnQuickAccessButtonPressed',e.own);else delete e.window.OnQuickAccessButtonPressed;}}catch{}}
         const own=Object.getOwnPropertyDescriptor(w,'OnQuickAccessButtonPressed');
-        if(own&&(!('value'in own)||!own.configurable&&!own.writable))return result('receiver-not-writable');
+        if(own&&(!('value'in own)||!own.configurable&&!o)YMSTEAM"
+R"YMSTEAM(wn.writable))return result('receiver-not-writable');
         entry={window:w,menu:m,original:w.OnQuickAccessButtonPressed,own,serial:0,event:null,previous:null};
         entry.wrapper=function(...args){
           let event=null;
           try {event={serial:++entry.serial,at:Date.now(),before:read(),pending:false,failed:false,
-            history:w.m_history?.location?.pathname,home:w.m_flLast)YMSTEAM"
-R"YMSTEAM(HomePressMS};entry.previous=entry.event;entry.event=event;}catch{entry.event=null;}
+            history:w.m_history?.location?.pathname,home:w.m_flLastHomePressMS};entry.previous=entry.event;entry.event=event;}catch{entry.event=null;}
           // Bookkeeping failures must never block Steam's original receiver.
           let value;try{value=entry.original.apply(this,args);}catch(error){if(event)event.failed=true;throw error;}
           if(event)try {
@@ -4016,12 +4021,12 @@ R"YMSTEAM(HomePressMS};entry.previous=entry.event;entry.event=event;}catch{entry
       return {ok:true,mutated:owned,menuGameState:{status:'disposed',...traceTarget},via:'live'};
     }
     if(request.operation==='menu.inspect'&&request.menuGameRead===true){
-      const accountObject=window.settingsStore?.m_CMInterface?.steamid;
+      const accountObjec)YMSTEAM"
+R"YMSTEAM(t=window.settingsStore?.m_CMInterface?.steamid;
       const account=accountObject?.GetAccountID?.();
       if(!Number.isInteger(account)||account<=0||window.SteamUIStore?.GetShowingLockScreen?.())fail('steam-menu-game-read-unavailable');
       const rows=await bounded(SteamClient.Overlay.GetOverlayBrowserInfo());
-      if(!Array.isArray(rows)||rows.length>16)fail('steam-menu-game-registration-)YMSTEAM"
-R"YMSTEAM(invalid');
+      if(!Array.isArray(rows)||rows.length>16)fail('steam-menu-game-registration-invalid');
       const hint=request.menuGamePublicationHint;
       let menuGamePublication;
       if(hint!==undefined)try{
@@ -4120,15 +4125,15 @@ R"YMSTEAM(invalid');
       const handler = request.menu === 'main' ? 'OnHomeButtonPressed' : 'OnQuickAccessButtonPressed';
       const route=request.qamRoute, strictGame=route==='game', strictMain=route==='steam-main';
       if(route!==undefined&&(request.operation!=='menu.button'||request.menu!=='quick-access'||
-          !(strictGame&&request.menuGame||strictMain&&!request.menuGame)))fail('invalid-steam-qam-route');
+          !(strictGame&&request.menuGame||strictMain&&!request.menuGa)YMSTEAM"
+R"YMSTEAM(me)))fail('invalid-steam-qam-route');
       let qamDeadline=null;
       if(strictGame){
         menuTarget={buttonDispatch:'not-invoked'};
         const {issuedAt,deadline}=request.qamEdge??{};
         if(!Number.isSafeInteger(issuedAt)||issuedAt<=0||!Number.isSafeInteger(deadline)||deadline<issuedAt||deadline-issuedAt>3000)
           fail('steam-qam-game-edge-invalid');
-        // The Windows)YMSTEAM"
-R"YMSTEAM(/CDP clock bridge never grants a fresh gesture at eval
+        // The Windows/CDP clock bridge never grants a fresh gesture at eval
         // start. The local monotonic cap also covers jumps during this eval.
         let lastWall=Date.now(),lastMono=performance.now();
         const monoEnd=lastMono+(deadline-lastWall);
@@ -4232,9 +4237,9 @@ R"YMSTEAM(/CDP clock bridge never grants a fresh gesture at eval
           // Observable fields can be accessors. Only these exact shipped pure
           // reads and the exact MobX field getter may observe them; other getters stay unknown.
           const mainMode=ownInteger(s,'m_mainInstanceUIMode')??integer(originalCacheRead(s,'MainInstanceUIMode','get MainInstanceUIMode(){return this.m_mainInstanceUIMode}',true,'m_mainInstanceUIMode'));
-          const cachedAppid=ownInteger(focusCache,'m_unFocusedAppID',-0x80000000)??integer(originalCacheRead(focusCache,'GetFocusedAppID','GetFocusedAppID(){return this.m_unFocusedAppID}',false,'m_unFocusedAppID'),-0x80000000);
-          const cachedWindow=ownInteger(focusCache,'m_nFocusedWindowID',0,Number.MAX_SAFE_INTEGER)??integer(originalCacheRead(focusCache,'GetFocusedWindowID','GetFocusedWindo)YMSTEAM"
-R"YMSTEAM(wID(){return this.m_nFocusedWindowID}',false,'m_nFocusedWindowID'),0,Number.MAX_SAFE_INTEGER);
+      )YMSTEAM"
+R"YMSTEAM(    const cachedAppid=ownInteger(focusCache,'m_unFocusedAppID',-0x80000000)??integer(originalCacheRead(focusCache,'GetFocusedAppID','GetFocusedAppID(){return this.m_unFocusedAppID}',false,'m_unFocusedAppID'),-0x80000000);
+          const cachedWindow=ownInteger(focusCache,'m_nFocusedWindowID',0,Number.MAX_SAFE_INTEGER)??integer(originalCacheRead(focusCache,'GetFocusedWindowID','GetFocusedWindowID(){return this.m_nFocusedWindowID}',false,'m_nFocusedWindowID'),0,Number.MAX_SAFE_INTEGER);
           const observed={
             steamFocusCache:{scope:'existing-qualified-cache-read',diagnosticOnly:true,cacheFreshnessKnown:false,
               mainInstanceUIMode:mainMode,focusedAppid:cachedAppid,
@@ -4346,13 +4351,13 @@ R"YMSTEAM(wID(){return this.m_nFocusedWindowID}',false,'m_nFocusedWindowID'),0,N
       // The original QAM handler can toggle m_MenuStore directly. After the
       // final owner checks, compare its held data slot without another getter.
       if(storeChanged||heldMenuStoreBacking&&menuStoreBacking()!==m){
-        stage='menu-game-store-before-key';fail('steam-qam-menu-store-changed-before-key');
+        stage='menu-game-store-before-key';fail('steam-qam-)YMSTEAM"
+R"YMSTEAM(menu-store-changed-before-key');
       }
       const finalBacking=commitBacking&&menuBacking();
       const sameMenuBacking=(a,b)=>a&&b&&a.read===b.read&&a.accessor===b.accessor&&a.admin===b.admin&&a.map===b.map&&a.holder===b.holder;
       const backingChanged=commitBacking&&(!sameMenuBacking(commitBacking,finalBacking)||
-        commitBacking.value!==commitMenu||finalBacking.value!==commitMen)YMSTEAM"
-R"YMSTEAM(u);
+        commitBacking.value!==commitMenu||finalBacking.value!==commitMenu);
       if(commitMenu!==null&&(commitMenu!==before||backingChanged)){
         const observed=commitMenu!==before?commitMenu:finalBacking?.value;
         menuTarget.menuStateAtCommit={before,observed:[0,1,2].includes(observed)?observed:null};
@@ -4474,14 +4479,14 @@ R"YMSTEAM(u);
         before[key]=pair[0];
         if(request.operation==='settings.set'){
           const value=request.values[key];
-          if(typeof value!==spec[0] || (spec[0]==='number' && (!Number.isFinite(value) || value<spec[1]-1e-6 || value>spec[2]+1e-6 || (spec[3] ? !Number.isInteger(value) : Math.abs(value*10-Math.round(value*10))>1e-5))))fail('invalid-steam-settings');
+          if(typeof value!==spec[0] || (spec[0]==='number' && (!Number.isFinite(value) || value<spec[1]-1e-6 || value>spec[2]+1e-6 || (s)YMSTEAM"
+R"YMSTEAM(pec[3] ? !Number.isInteger(value) : Math.abs(value*10-Math.round(value*10))>1e-5))))fail('invalid-steam-settings');
           desired[key]=value;
         }
       }
       if(request.operation==='settings.get')return {ok:true,values:before,via:'live'};
       // Preflight every field before the first mutation. One request/one Steam context,
-      // setters remain Steam-owned; never write its liv)YMSTEAM"
-R"YMSTEAM(e VDF from YMCC.
+      // setters remain Steam-owned; never write its live VDF from YMCC.
       for(const key of keys){
         checkAccount();const value=desired[key];
         if(before[key]!==value){stage='setting';mutated=true;await bounded(s.GetClientSetting(key)[1](value));}
@@ -4583,13 +4588,13 @@ R"YMSTEAM(e VDF from YMCC.
     try {
       const name = error?.name;
       const known = typeof name === 'string' && ['Error','TypeError','ReferenceError','SyntaxError','RangeError','EvalError','URIError','AggregateError','DOMException'].includes(name);
-      steamFailure = { schema: 1, domain: 'javascript', sourceStage: 'evaluate', codeKnown: false,
+      steamFailure = { schema: 1, domain: 'javascript', sourceStage: 'evaluate', codeKnown: )YMSTEAM"
+R"YMSTEAM(false,
         exceptionClassKnown: known, ...(known ? { exceptionClass: name } : {}) };
     } catch {} // Diagnostic access cannot replace the original failure.
     return { ok: false, reason: error.reason || 'live-api-error', stage, mutated, ...leaseFields,
       ...(steamFailure ? { steamFailure } : {}),
-      ...(settledNativeReturn ? { nativeReturn: settledNativeReturn } : {}), ...(menuTa)YMSTEAM"
-R"YMSTEAM(rget ? { menuTarget, keyDelivered } : {}) };
+      ...(settledNativeReturn ? { nativeReturn: settledNativeReturn } : {}), ...(menuTarget ? { menuTarget, keyDelivered } : {}) };
   } finally {
     if (window.__ymccSteamLiveBusy === token) delete window.__ymccSteamLiveBusy;
   }
@@ -5218,4 +5223,8 @@ R"YMSTEAM(roller < -1 || controllersSeen.has(controller)) fail('gamepad-lease-so
     if (window.__ymccSteamLiveBusy === token) delete window.__ymccSteamLiveBusy;
   }
 }))YMSTEAM";
+inline constexpr const char kUiModePacketPrefix[] =
+R"YMSTEAM({"id":1,"method":"Runtime.evaluate","params":{"awaitPromise":true,"expression":"// Embedded in steam_live_script.h. Regenerate/check with tools/steam_live_script_embed.mjs.\n(async function ymccSteamLive(request) {\n  let mutated = false, stage = 'preflight', menuTarget = null, keyDelivered = false, settledNativeReturn = null;\n  let retireUnsentQamAlias = null;\n  const token = `${Date.now()}-${Math.random()}`;\n  const lightGamepadLease = request.operation === 'input.gamepadLease';\n  const fail = reason => { throw Object.assign(new Error(reason), { reason }); };\n  const bounded = async promise => {\n    let timer;\n    try { return await Promise.race([Promise.resolve(promise), new Promise((_, reject) => {\n      timer = setTimeout(() => reject(Object.assign(new Error('live-timeout'), { reason: 'live-timeout' })), 4000);\n    })]); } finally { clearTimeout(timer); }\n  };\n  const waitFor = async test => {\n    const end = performance.now() + 3000;\n    while (!test()) { if (performance.now() >= end) fail('live-readback-failed'); await new Promise(r => setTimeout(r, 25)); }\n  };\n  if (!lightGamepadLease && window.__ymccSteamLiveBusy) return { ok: false, reason: 'live-busy', mutated: false, stage };\n  if (!lightGamepadLease) window.__ymccSteamLiveBusy = token;\n  try {\n    // Only the independent, account/process-bound running-link read may own a\n    // transient native subscription. This flag never grants a setter authority.\n    if (request.nativeFocusFeedbackRead !== undefined &&\n        (typeof request.nativeFocusFeedbackRead !== 'boolean' || request.operation !== 'sleep.inspect' || request.runningLinkRead !== true))\n      fail('invalid-steam-native-focus-read');\n    if (request.nativeAppLifetimeFeedbackRead !== undefined &&\n        (typeof request.nativeAppLifetimeFeedbackRead !== 'boolean' || request.operation !== 'sleep.inspect' || request.runningLinkRead !== true))\n      fail('invalid-steam-app-lifetime-read');\n    if (request.nativeRecordIdentityRead !== undefined &&\n        (typeof request.nativeRecordIdentityRead !== 'boolean' || !['sleep.session.inspect','sleep.inspect'].includes(request.operation)))\n      fail('invalid-steam-native-record-read');\n    // A private native diagnostic identity channel. The native caller strips\n    // this reply before logging/export; no SteamID is persisted in JS state.\n    const readNativeRecordIdentity = () => {\n      const unknown=reason=>({status:'unavailable',reason});\n      if(request.nativeRecordIdentityRead!==true)return null;\n      try {\n        if(!Number.isInteger(request.account)||request.account<=0||request.account>0xffffffff)return unknown('native-record-ui-account-unavailable');\n        const ids=request.appids;\n        if(!Array.isArray(ids)||ids.length!==1||!Number.isInteger(ids[0])||ids[0]<=0||ids[0]>0xffffffff)return unknown('native-record-ui-game-unavailable');\n        const id=window.settingsStore?.m_CMInterface?.steamid;\n        if(!id||typeof id.GetAccountID!=='function'||typeof id.ConvertTo64BitString!=='function')return unknown('native-record-ui-account-unavailable');\n        if(Function.prototype.toString.call(id.ConvertTo64BitString)!=='ConvertTo64BitString(){return this.m_ulSteamID.toString()}')return unknown('native-record-ui-identity-schema-changed');\n        const account=id.GetAccountID();\n        if(account!==request.account)return unknown('native-record-ui-account-unavailable');\n        const full=id.ConvertTo64BitString();\n        if(typeof full!=='string'||!/^[1-9][0-9]{0,19}$/.test(full)||(BigInt(full)>0xffffffffffffffffn||(BigInt(full)&0xffffffffn)!==BigInt(account)))return unknown('native-record-ui-account-unavailable');\n        const map=window.appStore?.m_mapApps;\n        if(!map||typeof map.get!=='function')return unknown('native-record-ui-game-unavailable');\n        const unsigned=map.get(ids[0]),signed=map.get(ids[0]|0);\n        if(unsigned&&signed&&unsigned!==signed)return unknown('native-record-ui-game-unavailable');\n        const overview=unsigned||signed,appid=overview?.appid,gameid=overview?.gameid,type=overview?.app_type;\n        if(typeof appid!=='number'||!Number.isInteger(appid)||appid< -0x80000000||appid>0xffffffff||(appid>>>0)!==ids[0]||\n          typeof gameid!=='string'||!/^[1-9][0-9]{0,19}$/.test(gameid)||!Number.isInteger(type)||type<0||type>0xffffffff)return unknown('native-record-ui-game-unavailable');\n        const raw=BigInt(gameid),shortcut=(type&0x40000000)!==0;\n        if(raw>0xffffffffffffffffn||!((!shortcut&&raw===BigInt(ids[0])&&raw<=0xffffffn)||(shortcut&&raw>>32n===BigInt(ids[0])&&(raw&0xffffffffn)===0x02000000n)))return unknown('native-record-ui-game-unavailable');\n        if(window.settingsStore?.m_CMInterface?.steamid!==id||id.GetAccountID()!==account||id.ConvertTo64BitString()!==full||overview.gameid!==gameid)return unknown('native-record-ui-identity-raced');\n        return {status:'observed',identity:id,overview,steamid64:full,gameid64:gameid,appid:ids[0]};\n      } catch {return unknown('native-record-ui-identity-unavailable');}\n    };\n    const privateRecordStart=readNativeRecordIdentity();\n    const privateNativeRecordReply=()=>{\n      if(request.nativeRecordIdentityRead!==true)return {};\n      const end=readNativeRecordIdentity();\n      if(privateRecordStart?.status!=='observed'||end?.status!=='observed')return {_ymccPrivateNativeRecord:{status:'unavailable',reason:privateRecordStart?.reason||end?.reason||'native-record-ui-identity-unavailable'}};\n      if(privateRecordStart.identity!==end.identity||privateRecordStart.overview!==end.overview||privateRecordStart.steamid64!==end.steamid64||privateRecordStart.gameid64!==end.gameid64||privateRecordStart.appid!==end.appid)\n        return {_ymccPrivateNativeRecord:{status:'unavailable',reason:'native-record-ui-identity-raced'}};\n      return {_ymccPrivateNativeRecord:{status:'observed',source:'steam-ui-exact-native-record-identity',steamid64:end.steamid64,gameid64:end.gameid64,appid:end.appid}};\n    };\n    // UI mode is process-wide, available before account login. Do not couple it\n    // to CSSLoader, controller settings or whichever window currently has focus.\n    if (request.operation === 'ui.mode.get') {\n      stage = 'ui-mode-read';\n      if (typeof globalThis.SteamClient?.UI?.GetUIMode !== 'function') fail('live-api-unavailable');\n      // An O(1) mode callback remembers quick leave/re-enter transitions between\n      // native window-event reads. No timers, DOM changes or CSS/Steam launches.\n      const classify = value => value === 4 || value === 1 ? 'bigpicture' : value === 7 || value === 0 ? 'desktop' : 'unknown';\n      let watch = window.__ymccSteamUiModeWatch;\n      if (!watch) {\n        watch = { version: 1, id: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entries: 0, mode: 'unknown', revision: 0, lastRaw: null, active: false };\n        window.__ymccSteamUiModeWatch = watch;\n        watch.observe = value => { const next = classify(value); if (next === 'unknown') return;\n          if (next === 'bigpicture' && watch.mode !== next) watch.entries++;\n          watch.mode = next; watch.lastRaw = value; watch.revision++;\n        };\n        try {\n          if (typeof SteamClient.UI.RegisterForUIModeChanged === 'function') {\n            watch.subscription = SteamClient.UI.RegisterForUIModeChanged(watch.observe); watch.active = true;\n          }\n        } catch {} // Older Steam retains the verified current-mode fallback.\n      }\n      const beforeRead = watch.revision;\n      let raw = await bounded(SteamClient.UI.GetUIMode());\n      if (watch.revision === beforeRead) watch.observe(raw);\n      else raw = watch.lastRaw; // A real event during the async read wins over its older reply.\n      // Valve's current EUIMode: VGUI=0, Tenfoot=1, Gamepad=4, Desktop=7.\n      const mode = raw === 4 || raw === 1 ? 'bigpicture' : raw === 7 || raw === 0 ? 'desktop' : 'unknown';\n      // Narrow update residue only: no credentials, endpoint, settings or new subscription.\n      // A prior active YMCC module differing from the installed module proves an update\n      // remains unconsum)YMSTEAM"
+R"YMSTEAM(ed in this existing Steam context. An arbitrary Steam page does not.\n      let deckyFrontendLoaded;\n      try {\n        if (window === window.top && location.origin === 'https://steamloopback.host')\n          deckyFrontendLoaded = !!window.deckyHasLoaded || !!window.DeckyPluginLoader;\n      } catch {} // Unknown is never permission to risk restarting Steam's UI.\n      // Share successful version reads within this snapshot only. A failed\n      // proof read or a replaced Loader/state must not mask the backend check.\n      let versionOwner, versionState, knownLoaderVersion;\n      const readDeckyLoaderVersion = loader => {\n        const state=loader?.deckyState;\n        if(state&&loader===versionOwner&&state===versionState)return knownLoaderVersion;\n        const version=state?.publicState?.()?.versionInfo?.current;\n        if(typeof version==='string'&&version){versionOwner=loader;versionState=state;knownLoaderVersion=version;}\n        return version;\n      };\n      let deckyUpdateResidue, deckyEmptyFrontend;\n      try {\n        const prior=window.__YMCC_DECKY_FRONTEND__,bridge=window.__YMCC_DECKY_MIRROR__;\n        // Revoked bridge keeps only build/run provenance, never credentials.\n        if(window===window.top&&location.origin==='https://steamloopback.host'&&window.DeckyPluginLoader&&prior?.active===true&&/^[a-f0-9]{64}$/.test(prior.buildId||'')&&/^[a-f0-9]{32}$/.test(bridge?.runId||'')&&((bridge?.revoked===true&&Object.keys(bridge).length===3&&bridge.frontendBuildId===prior.buildId)||(/^[a-f0-9]{64}$/.test(bridge?.token||'')&&/^ws:\\/\\/127\\.0\\.0\\.1:[1-9][0-9]{0,4}\\/mirror$/.test(bridge?.endpoint||''))))\n          deckyUpdateResidue={protocol:1,active:true,bridgePresent:true,frontendBuildId:prior.buildId};\n        // An existing module cannot supply empty-document proof.\n        if(prior==null&&window===window.top&&location.origin==='https://steamloopback.host'){\n          const emptyLoader=window.DeckyPluginLoader;\n          if(Array.isArray(emptyLoader?.plugins)&&emptyLoader.plugins.length===0&&/^[a-f0-9]{64}$/.test(bridge?.frontendBuildId||'')&&/^[a-f0-9]{32}$/.test(bridge?.runId||'')&&/^[a-f0-9]{64}$/.test(bridge?.token||'')&&new RegExp('^ws://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/mirror$').test(bridge?.endpoint||'')){\n            const emptyVersion=readDeckyLoaderVersion(emptyLoader);\n            if(/^v[0-9]+\\.[0-9]+\\.[0-9]+$/.test(emptyVersion||''))\n              deckyEmptyFrontend={protocol:1,frontendBuildId:bridge.frontendBuildId,loaderVersion:emptyVersion};\n          }\n        }\n        if(deckyUpdateResidue){try{const loaded=readDeckyLoaderVersion(window.DeckyPluginLoader);if(typeof loaded==='string'&&/^v[0-9]+\\.[0-9]+\\.[0-9]+$/.test(loaded)&&loaded.length<=32)deckyUpdateResidue.loaderVersion=loaded;}catch{}}\n      } catch {} // Recovery evidence is optional; a read failure never grants launch.\n      // Reuse sleep.session.inspect's current UI identity read. Account discovery\n      // stays read-only and account-independent for mode/CSS; Decky alone may\n      // consume this proof when ActiveUser is zero in a logged-in offline session.\n      let observedAccount;\n      try {\n        const id=window.settingsStore?.m_CMInterface?.steamid;\n        if(typeof id?.GetAccountID==='function'){\n          const account=id.GetAccountID();\n          if(Number.isInteger(account)&&account>0&&account<=0xffffffff&&\n             window.settingsStore?.m_CMInterface?.steamid===id&&id.GetAccountID()===account)observedAccount=account;\n        }\n      } catch {} // Missing/racing identity never prevents a process-wide mode read.\n      // One optional native registration attempt per document, shared by all\n      // rebinds. A missing/throwing hook or delayed initial callback must not\n      // permanently block a valid current UI getter after offline/sleep startup.\n      // Upgrade contract: read/refresh/subscribe is the stable document-owned\n      // interface with readbackPolicy=2. Older complete objects can retain a\n      // logout veto forever when the same account returns without a callback;\n      // migrate them as notifications-only, without a second native hook set. An older object without this contract supplies\n      // notifications only: its cached-account predicate must not veto live UI.\n      const hadAccountWatch=Object.prototype.hasOwnProperty.call(window,'__YMCC_DECKY_ACCOUNT_WATCH__');\n      let accountWatch=window.__YMCC_DECKY_ACCOUNT_WATCH__;\n      if(!accountWatch||accountWatch.version!==1||accountWatch.readbackPolicy!==2||typeof accountWatch.read!=='function'||\n         typeof accountWatch.refresh!=='function'||typeof accountWatch.subscribe!=='function'){\n        const legacy=accountWatch;\n        const listeners=new Set();let loggedOut=false,lastUiAccount=observedAccount||0;\n        const read=expected=>{\n          if(loggedOut||!Number.isInteger(expected)||expected<=0||expected>0xffffffff)return false;\n          try {const id=window.settingsStore?.m_CMInterface?.steamid;\n            return typeof id?.GetAccountID==='function'&&id.GetAccountID()===expected&&\n              window.settingsStore?.m_CMInterface?.steamid===id&&id.GetAccountID()===expected;\n          }catch{return false;}\n        };\n        const changed=()=>{for(const fn of Array.from(listeners).slice(0,4)){try{fn();}catch{}}};\n        // Borrow the existing mode read to catch lost account callbacks. No\n        // extra timer/read or native subscription, and no healthy-state events.\n        const refresh=account=>{\n          if(!Number.isInteger(account)||account<0||account>0xffffffff)return;\n          // Logout revokes the old run immediately. A later actual mode read\n          // may confirm the SAME current account after a missed login callback;\n          // an empty UI still cannot reopen it. Healthy reads stay silent.\n          const returned=loggedOut&&account>0;\n          if(account===lastUiAccount&&!returned)return;\n          lastUiAccount=account;if(account>0)loggedOut=false;changed();\n        };\n        accountWatch={version:1,readbackPolicy:2,read,refresh,subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);}};\n        Object.defineProperty(window,'__YMCC_DECKY_ACCOUNT_WATCH__',{value:accountWatch,configurable:true});\n        if(hadAccountWatch){\n          // One forwarding listener for the lifetime of this Steam document.\n          // A broken/opaque legacy observer falls back to existing UI readback;\n          // do not call its read() or guess whether native hooks were installed.\n          try{legacy?.subscribe?.(changed);}catch{}\n        }else{\n        try{\n          SteamClient.User?.RegisterForCurrentUserChanges?.(user=>{\n            let next=0;\n            try {const id=user?.strSteamID;\n              if(typeof id==='string'&&/^[1-9][0-9]{0,19}$/.test(id)){\n                const full=BigInt(id);if(full<=0xffffffffffffffffn&&((full>>52n)&15n)===1n)next=Number(full&0xffffffffn);\n              }\n            }catch{}\n            // A callback can lag the actual UI after resume/account changes.\n            // It wakes validation; its cached account is not a second veto.\n            if(next)loggedOut=false;changed();\n          });\n        }catch{} // No retries/subscription buildup; read still validates the UI.\n        try{\n          SteamClient.User?.RegisterForLoginStateChange?.(name=>{\n            loggedOut=typeof name!=='string'||!name;\n            changed();\n          });\n        }catch{} // Independent hooks: a failed first registration cannot skip this one.\n        }\n      }\n      accountWatch?.refresh?.(observedAccount||0);\n      const deckyAccountWatchAvailable=accountWatch?.version===1&&!!observedAccount&&accountWatch.read(observedAccount);\n      // Reviewed official v3.3.1 fields. Unknown versions remain UNKNOWN;\n      // installed hooks are only a structural check, never visual acceptance.\n      let deckyBackendConnected,deckyBackendState,deckyHooksInstalled,deckyClientConnected,deckyClientVerified,deckyClientChecking,deckyClientState,deckyQamPanelState;\n      let deckyBackendProbeGap;\n      try {\n        const eligi)YMSTEAM"
+R"YMSTEAM(ble=window===window.top&&window.location.origin==='https://steamloopback.host';\n        const loader=eligible?window.DeckyPluginLoader:null;\n        const version=readDeckyLoaderVersion(loader);\n        if(mode==='bigpicture'&&version!=='v3.3.1')deckyBackendProbeGap=!eligible?'document-ineligible':!loader?'loader-not-present':\n          typeof version==='string'&&version?'version-unreviewed':'version-unavailable';\n        if(version==='v3.3.1'){\n          const ws=window.DeckyBackend?.ws,readyState=ws?.readyState;\n          if(ws&&Number.isInteger(readyState))deckyBackendConnected=readyState===1;\n          // Reuse this read only: a closed official socket must not masquerade\n          // as a missing YMCC peer, nor trigger an extra probe or UI restart.\n          deckyBackendState=!ws?'socket-missing':readyState===0?'socket-connecting':readyState===1?'socket-open':\n            readyState===2?'socket-closing':readyState===3?'socket-closed':'socket-unavailable';\n          const hooks=window.__TABS_HOOK_INSTANCE,frontend=window.__YMCC_DECKY_FRONTEND__;\n          const active=patch=>!!patch&&patch.hasUnpatched===false;\n          deckyHooksInstalled=!!(hooks&&hooks===window.DeckyPluginLoader.tabsHook&&active(hooks.qamBrowserViewPatch)&&\n            (!hooks.qamEmbeddedPatch||active(hooks.qamEmbeddedPatch))&&frontend?.qamReady!==false&&\n            Array.isArray(hooks.tabs)&&hooks.tabs.some(tab=>tab?.id===999));\n          deckyClientConnected=frontend?.active===true&&frontend.connectionReady===true;\n          deckyClientChecking=frontend?.active===true&&frontend.connectionChecking===true;\n          // Optional native reply proof is a memory getter, not another request.\n          try{const verified=frontend?.active===true&&frontend.connectionVerified;if(typeof verified==='boolean')deckyClientVerified=verified;}catch{}\n          // Optional local explanation only; the original booleans remain\n          // authoritative. A diagnostic getter failure cannot discard them.\n          try{\n            if(!frontend)deckyClientState='frontend-absent';\n            else if(frontend.active!==true)deckyClientState='frontend-inactive';\n            else{const state=frontend.connectionState;if(['disposed','native-run-missing','binding-run-missing','run-mismatch','socket-missing','socket-connecting','socket-closing','socket-closed','socket-unavailable','transport-unconfirmed','opening-reply-missing','connected','module-dismounted','frontend-absent','frontend-inactive','read-failed'].includes(state))deckyClientState=state;}\n          }catch{deckyClientState='read-failed';}\n          // Optional commit evidence. Missing/hidden and old frontends cannot\n          // prove a failed mount, and this value never changes hook health.\n          try{\n            const state=mode==='bigpicture'&&frontend?.active===true?frontend.qamPanelState:undefined;\n            if(state==='unobserved'||state==='committed'||state==='native-ready-commit')deckyQamPanelState=state;\n          }catch{}\n        }\n      }catch{if(mode==='bigpicture'&&!deckyBackendState)deckyBackendProbeGap='probe-read-failed';}\n      // Diagnostic only: unknown must not become socket-closed, and no raw\n      // version, router URL, external error text or source object is returned.\n      return { ok: true, ...(deckyBackendProbeGap?{deckyBackendProbeGap}:{}), ...(typeof deckyBackendConnected==='boolean'?{deckyBackendConnected}:{}), ...(typeof deckyBackendState==='string'?{deckyBackendState}:{}), ...(typeof deckyHooksInstalled==='boolean'?{deckyHooksInstalled}:{}), ...(typeof deckyClientConnected==='boolean'?{deckyClientConnected}:{}), ...(typeof deckyClientChecking==='boolean'?{deckyClientChecking}:{}), ...(typeof deckyClientVerified==='boolean'?{deckyClientVerified}:{}), ...(typeof deckyClientState==='string'?{deckyClientState}:{}), ...(deckyQamPanelState?{deckyQamPanelState}:{}), ...(observedAccount?{observedAccount}:{}), deckyAccountWatchAvailable, mode, rawMode: Number.isInteger(raw) ? raw : null, modeEpoch: watch.active ? watch.id + ':' + watch.entries : '', ...(deckyUpdateResidue?{deckyUpdateResidue}:{}), ...(deckyEmptyFrontend?{deckyEmptyFrontend}:{}), ...(typeof deckyFrontendLoaded === 'boolean'?{deckyFrontendLoaded}:{}), mutated: false, via: 'live' };\n    }\n  } catch (error) {\n    try{retireUnsentQamAlias?.();}catch{} // Keep the original refusal and mutation receipt.\n    // A later account/interactive veto must retain a settled bounded native\n    // return for diagnosis. It grants no acknowledgment, replay or acceptance.\n    let leaseFields = {};\n    if (request.operation === 'input.gamepadLease') {\n      leaseFields = { enabled: false, releasing: false, pendingReleaseCount: 0,\n        serial: Number.isSafeInteger(request.serial) && request.serial > 0 ? request.serial : 0, remainingMs: 0, scope: 'steam-gamepad-navigation' };\n      try { leaseFields = window.__ymccLightGamepadLease?.receipt() || leaseFields; } catch {}\n    }\n    // Preserve a caught Steam exception class before the generic business reason\n    // erases it. Never inspect/log its message, stack, URL, or request contents.\n    let steamFailure;\n    try {\n      const name = error?.name;\n      const known = typeof name === 'string' && ['Error','TypeError','ReferenceError','SyntaxError','RangeError','EvalError','URIError','AggregateError','DOMException'].includes(name);\n      steamFailure = { schema: 1, domain: 'javascript', sourceStage: 'evaluate', codeKnown: false,\n        exceptionClassKnown: known, ...(known ? { exceptionClass: name } : {}) };\n    } catch {} // Diagnostic access cannot replace the original failure.\n    return { ok: false, reason: error.reason || 'live-api-error', stage, mutated, ...leaseFields,\n      ...(steamFailure ? { steamFailure } : {}),\n      ...(settledNativeReturn ? { nativeReturn: settledNativeReturn } : {}), ...(menuTarget ? { menuTarget, keyDelivered } : {}) };\n  } finally {\n    if (window.__ymccSteamLiveBusy === token) delete window.__ymccSteamLiveBusy;\n  }\n})({\"operation\":\"ui.mode.get\"})","returnByValue":true,"timeout":)YMSTEAM";
 }

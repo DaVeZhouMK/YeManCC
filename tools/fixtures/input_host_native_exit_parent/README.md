@@ -90,3 +90,21 @@ Only the late-retirement control may issue `HIDHIDE_QUERY`; the second audit
 readback must not query. The fixture separately checks local owner return and
 does not exercise peer EOF or device access. This option leaves the default 11
 cases, helper, completion gates and release behavior unchanged.
+
+## In-flight exit regression
+
+Use the existing test ID and the explicit in-flight selection:
+
+```powershell
+& 'G:\YeManCC-Work\Testing\YMCC\Run.ps1' -Optimized -Mode run -Tests controller.host-exit-owned -Rerun -BudgetSeconds 150 -ExtraArgs @('--host-exit-inflight')
+```
+
+Use `-Mode plan` without `-Rerun` to inspect the selection without running it. The runner supplies the inherited deadline, creates fresh evidence, and binds the current `native/main.cpp` hash. The native child selects the original `exit-inflight-recovery` and `exit-inflight-no-fence-control` pair with `--fixed-native-build`. This explicit route does not reuse cached results or populate the formal parent cache; it does not change the default or full acceptance selection.
+
+### Separate failed-start recovery preparation
+
+The coordinator's `actual-classified-failed-start-off-on-recovery` case is not part of the native exit parent matrix. Its existing entry, `tools/input_coordinator_lifecycle_selftest.mjs`, accepts `--out <fresh-absolute-evidence-path> --suite switch-recovery --case actual-classified-failed-start-off-on-recovery --native-optimization Od --prepare-only`. This emits `PREPARE.json` without compiling or running the case.
+
+For a directed continuation, verify the preparation and generated-input pins, then use the declared build recipe under an owned Job. Use `nativeLaunch` for the compiled fixture's exact arguments, working directory, environment overrides, and timeout. The JavaScript case selector is not a third native argument; the private settings root is fixed in the generated fixture and cannot be renamed for retries. If a failed launch wrote into that root, preserve its evidence instead of clearing it for an unrecorded retry. A verified binary may be reused without compiling again when only launch arguments were wrong and the admitted root is still untouched. Report snapshot execution, live-source drift, and any launch failures separately. None of these results substitute for public PC Ready or complete exit acceptance.
+
+Release and Checked each exercise exit while a pipe operation is in flight. The positive case checks that the exit fence drops queued work and refuses late recovery. The negative control omits the fence, checks that the queue exposes the defect, and restores the fence so the same worker can retire. `assertionsPassed` counts the Job accounting observation once regardless of polling frequency. Inspect `executedThisRun`, the named scenarios and their verdicts, local ownership return, and the outer Job receipt. The scoped receipt remains `parentStatus: INCOMPLETE` until the formal parent requirements are satisfied.

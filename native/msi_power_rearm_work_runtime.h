@@ -240,7 +240,7 @@ struct Scope {
         g_inputHostSwitchRecoveryStartRequestId=w.request;g_inputHostSwitchRecoveryStartPower=w.power;
     }
     bool claim() {
-        if(claimed||!work.bound||stale(work,inputHostStartProtectionNow())||!ready())return false;
+        if(publicPower||!work.bound||stale(work,inputHostStartProtectionNow())||!ready())return false;
         sleeppower::SharedPowerV1 authorized;
         {
             std::lock_guard<std::mutex> lock(g_inputHostPowerRequestMx);
@@ -256,19 +256,22 @@ struct Scope {
             std::lock_guard<InputHostMutex> lock(g_inputHostMx);
             if(g_inputHostEpoch!=work.epoch||!atomicOwnerCurrent(work,inputHostStartProtectionNow())||!permission->current())return false;
         }
-        if(stale(work,inputHostStartProtectionNow())||!ready()||!permission->current())return false;
+        publicPower=std::move(permission);return true;
+    }
+    bool beginEffects() {
+        if(claimed||!publicPower||stale(work,inputHostStartProtectionNow())||!ready()||!publicPower->current())return false;
         {
             std::lock_guard<std::mutex> lock(g_inputHostPowerRequestMx);
             const auto now=inputHostStartProtectionNow();
             if(!samePendingLocked(work)||!first.queued||!first.deliveryAuthorized||
-                !sleeppower::samePowerRevocation(first.admitted,authorized)||
-                !atomicOwnerCurrent(work,now)||now>=fixedDeadline||!ready()||!permission->current())return false;
-            // Consume only at the final real branch, never at BUS dequeue.
+                !sleeppower::samePowerRevocation(first.admitted,publicPower->power())||
+                !atomicOwnerCurrent(work,now)||now>=fixedDeadline||!ready()||!publicPower->current())return false;
+            // Preserve the original queue owner until the caller is about to act.
             // After this commit uncertain/dispatched effects are never replayed.
             consumed=true;first.queued=false;
             g_inputHostPowerRearmRequested.store(false,std::memory_order_release);
         }
-        publicPower=std::move(permission);claimed=true;active=this;return true;
+        claimed=true;active=this;return true;
     }
     bool effectCurrent(bool originalEpoch=true) const {
         return claimed&&publicPower&&publicPower->current()&&ready()&&

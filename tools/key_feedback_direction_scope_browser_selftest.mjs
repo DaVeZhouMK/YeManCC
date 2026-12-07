@@ -1,40 +1,60 @@
 // Real MonitorOutputSettings + Native UI input receiver, with memory-only IPC.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fingerprints, listenBootFixture, repo } from './boot_modes_fixture/harness.mjs';
+import { buildProductPreview } from './ymcc_sim/global/ui-navigation/templates/build.mjs';
 
-assert(process.argv[2], 'Specify a fresh evidence directory');
-const out = path.resolve(process.argv[2]), preview = path.join(out, 'preview');
-fs.mkdirSync(out);
+const [target, ...extraArgs] = process.argv.slice(2);
+assert(target && extraArgs.length === 0 && (target === '--stdout' || !target.startsWith('--')),
+  'Specify a fresh evidence directory or --stdout for a summary without a receipt file');
+const intendedCore = path.resolve(repo, '../../../Testing/YMCC');
+const core = fs.realpathSync(intendedCore);
+assert.equal(path.relative(intendedCore, core), '', 'The YMCC core directory must not be redirected');
+const assertInsideCore = (location, label) => {
+  assert(location, `${label} must be set to an existing directory under ${core}`);
+  const resolved = fs.realpathSync(location);
+  const relative = path.relative(core, resolved);
+  assert(relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`),
+    `${label} escapes ${core}: ${resolved}`);
+  assert(fs.statSync(resolved).isDirectory(), `${label} must be a directory`);
+};
+const out = target === '--stdout' ? null : path.resolve(target);
+if (out) assertInsideCore(path.dirname(out), 'Evidence parent');
+assertInsideCore(tmpdir(), 'Effective temp');
+for (const name of ['TMP', 'TEMP', 'TMPDIR', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'CHROME_CRASHPAD_DATABASE_PATH']) {
+  assertInsideCore(process.env[name], name);
+}
+if (process.env.NODE_COMPILE_CACHE && process.env.NODE_DISABLE_COMPILE_CACHE !== '1') {
+  assertInsideCore(process.env.NODE_COMPILE_CACHE, 'NODE_COMPILE_CACHE');
+}
 const template = 'tools/ymcc_sim/global/ui-navigation/templates';
-fs.cpSync(path.join(repo, template), preview, { recursive: true, errorOnExist: true, force: false });
-const built = spawnSync(process.execPath, [path.join(preview, 'build.mjs')], {
-  cwd: repo, env: { ...process.env, YMCC_UI_SOURCE_ROOT: repo, YMCC_UI_INCLUDE_LIBRARY_ENTRY: '0' }, stdio: 'inherit',
-});
-if (built.error) throw built.error;
-assert.equal(built.status, 0, 'Production preview build');
 const modules = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const { chromium } = createRequire(path.join(modules, '_direction-scope.cjs'))('playwright');
 const types = { '/product.html': 'text/html', '/product.js': 'text/javascript', '/product.css': 'text/css' };
+let preview;
 const server = createServer((req, res) => {
   const name = new URL(req.url, 'http://127.0.0.1').pathname;
   if (!Object.hasOwn(types, name)) { res.writeHead(404).end(); return; }
   res.setHeader('Content-Type', types[name] + '; charset=utf-8');
-  res.end(fs.readFileSync(path.join(preview, 'site', name.slice(1))));
+  res.end(preview.assets[name]);
 });
 const cases = [], errors = [];
 const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/bridge/keyFeedback.ts',
   'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue', 'src/components/MonitorEditorWindow.vue', 'src/views/MonitorOutputView.vue',
   'src/components/Dropdown.vue', 'src/components/Slider.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
 let browser;
+if (out) fs.mkdirSync(out);
 try {
+  preview = await buildProductPreview({ sourceRoot: repo, memoryOnly: true, includeLibraryEntry: false,
+    log: out ? console.log : console.error });
   await listenBootFixture(server);
   const origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'msedge', headless: true });
+  browser = await chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu'] });
   for (const height of [720, 800]) {
     const page = await browser.newPage({ viewport: { width: 1280, height }, hasTouch: true });
     page.setDefaultTimeout(8000);
@@ -47,19 +67,20 @@ try {
         publicationRevision: 10, notificationPending: false, hardwareWritesAllowed: true, inputReady: true, hibernateAvailable: true };
       window.__uiPowerFixture.state = state;
       window.__emitNativeEvent('power.lifecycleChanged', state);
-      window.__sectionFeedback.start(false);
+      window.__sectionFeedback.start(true);
     });
     const power = [3,2,10];
     await page.waitForFunction(stamp => JSON.stringify(window.__sectionFeedback.scope()) === JSON.stringify(stamp), power);
     let seq = 0;
-    const input = (action, stamp = power) => page.evaluate(async ({ action, stamp, uiSeq }) => {
+    const input = (action, stamp = power, keyFeedbackConfirm = false) => page.evaluate(async ({ action, stamp, uiSeq, keyFeedbackConfirm }) => {
       const f = window.__sectionFeedback;
       f.sounds.length = 0;
+      f.confirms.length = 0;
       window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input', { detail: { action, uiSeq, repeat: false,
-        provenance: { session: 'direction-scope', keyFeedbackPower: stamp } } }));
+        provenance: { session: 'direction-scope', keyFeedbackPower: stamp, keyFeedbackConfirm } } }));
       while (f.pending()) await new Promise(requestAnimationFrame);
       return f.sounds.slice();
-    }, { action, stamp, uiSeq: ++seq });
+    }, { action, stamp, uiSeq: ++seq, keyFeedbackConfirm });
     const cue = name => [{ cue: name, document: 'section-feedback', power }];
     const active = control => control.evaluate(el => el === document.activeElement);
     await page.locator('[data-monitor-edit]').focus();
@@ -296,6 +317,27 @@ try {
     assert.equal(await writes(), priorWrites, 'An interrupted edit cannot save a preset');
     cases.push({ height, path: 'an armed range cannot step, sound, consume A or B, or save from under a new modal' });
 
+    const confirms = () => page.evaluate(() => window.__sectionFeedback.confirms.slice());
+    await arm();
+    await addCover(null);
+    await cover.evaluate(button => {
+      button.dataset.clickCount = '0';
+      button.addEventListener('click', () => { button.dataset.clickCount = String(Number(button.dataset.clickCount) + 1); });
+      const range = document.querySelector('input[aria-label="数据预设"]');
+      range.addEventListener('gp:slider-edit-cancel', () => button.focus(), { once: true });
+    });
+    assert.deepEqual(await input('confirm', power, true), [], 'A cannot activate a button focused by cancellation of an old draft');
+    assert.equal(await active(cover), true);
+    assert.equal(await cover.getAttribute('data-click-count'), '0');
+    assert.deepEqual(await confirms(), []);
+    assert.deepEqual(await input('confirm', power, true), cue('DefaultOk'), 'A new press can still activate that button');
+    assert.equal(await cover.getAttribute('data-click-count'), '1');
+    assert.equal((await confirms()).length, 1);
+    await uncover();
+    assert.equal(await writes(), priorWrites);
+    assert.equal(await preset.inputValue(), original);
+    cases.push({ height, path: 'cancel callbacks cannot retarget A, while fresh A emits one sound and one physical confirmation' });
+
     // Put the layer handoff inside the real range's synchronous input dispatch,
     // after initial admission but before the engine can send a slider cue.
     for (const action of ['nav-right', 'slider-increase']) {
@@ -335,27 +377,42 @@ try {
 
     // Insert a competing owned dropdown without moving DOM focus. This is the
     // same aria-controls contract as Dropdown, with no distractor focus event.
-    const coverWithMenu = () => preset.evaluate(el => {
-      const trigger = document.createElement('button');
-      trigger.id = 'slider-menu-fixture-trigger';
-      trigger.dataset.gpDropdown = '';
-      trigger.setAttribute('aria-expanded', 'true');
-      trigger.setAttribute('aria-haspopup', 'listbox');
-      trigger.setAttribute('aria-controls', 'slider-menu-fixture-list');
-      trigger.textContent = 'Fixture menu';
-      el.closest('[data-gp-modal]').append(trigger);
-      const menu = document.createElement('div');
-      menu.id = 'slider-menu-fixture-list';
-      menu.setAttribute('role', 'listbox');
-      menu.dataset.gpDropdownMenu = '';
-      menu.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:40px;z-index:99999';
-      document.body.append(menu);
-    });
+    const coverWithMenu = (onConfirm = false) => preset.evaluate((el, onConfirm) => {
+      const add = () => {
+        const trigger = document.createElement('button');
+        trigger.id = 'slider-menu-fixture-trigger';
+        trigger.dataset.gpDropdown = '';
+        trigger.setAttribute('aria-expanded', 'true');
+        trigger.setAttribute('aria-haspopup', 'listbox');
+        trigger.setAttribute('aria-controls', 'slider-menu-fixture-list');
+        trigger.textContent = 'Fixture menu';
+        el.closest('[data-gp-modal]').append(trigger);
+        const menu = document.createElement('div');
+        menu.id = 'slider-menu-fixture-list';
+        menu.setAttribute('role', 'listbox');
+        menu.dataset.gpDropdownMenu = '';
+        menu.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:40px;z-index:99999';
+        document.body.append(menu);
+      };
+      if (onConfirm) window.addEventListener('gp:page-command', event => { if (event.detail.action === 'confirm') add(); }, { once: true });
+      else add();
+    }, onConfirm);
     const closeMenuCover = () => page.evaluate(() => {
       document.getElementById('slider-menu-fixture-trigger').remove();
       document.getElementById('slider-menu-fixture-list').remove();
     });
     const settlePreset = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await preset.focus();
+    await coverWithMenu(true);
+    assert.deepEqual(await input('confirm', power, true), [], 'An unconsumed page command cannot arm or sound beneath the dropdown it opened');
+    assert.equal(await active(preset), true);
+    assert.deepEqual(await confirms(), []);
+    assert.equal(await page.locator('#slider-menu-fixture-list').count(), 1);
+    await closeMenuCover();
+    assert.deepEqual(await input('slider-increase'), [], 'The covered A did not leave an edit armed');
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'non-consuming page command which opens a dropdown cannot let the same A touch an underlying range' });
     const presetEvent = type => preset.evaluate((el, type) => {
       window.__sectionFeedback.sounds.length = 0;
       el.dispatchEvent(new Event(type, { bubbles: true }));
@@ -597,12 +654,19 @@ try {
     await page.close();
   }
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: cases.length }));
+  if (out) console.log(JSON.stringify({ passed: cases.length }));
 } catch (error) {
   errors.push(String(error));
   throw error;
 } finally {
   await browser?.close();
   if (server.listening) await new Promise(resolve => server.close(resolve));
-  fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ cases, errors, sourceHashes }, null, 2));
+  const assetHashes = preview ? Object.fromEntries(Object.entries(preview.assets).map(([url, value]) =>
+    [url, createHash('sha256').update(value).digest('hex')])) : null;
+  if (out) {
+    const previewBuild = preview ? { ...preview.receipt, assetHashes } : null;
+    fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ cases, errors, sourceHashes, previewBuild }, null, 2), { flag: 'wx' });
+  } else {
+    console.log(JSON.stringify({ passed: cases.length, errors: errors.length, assetHashes }));
+  }
 }

@@ -14,10 +14,10 @@ FIX='tools/fixtures/input_host_clear_retirement'
 SELF='tools/input_host_clear_retirement_selftest.py'
 MEMORY='tools/input_pipe_retirement_memory_selftest.cpp'
 NATIVE=('inputHostPrimaryThreadRetirementProvenLocked','inputHostPipeOnlyReturnAdmittedLocked','inputHostPipeCloseOwned','inputHostPipeRetirementProvenLocked','inputHostClearLocked',
-        'inputHostReconcileQuarantine','inputHostReconcileQuarantineOnLifecycleThread')
+        'inputHostReconcileQuarantine','inputHostReconcileQuarantineOnLifecycleThread','msiExplicitRearmRestoredLocked')
 STOP=('inputHostOwnedCleanupProvenLocked','inputHostDisabledCleanupProvenLocked')
 SOURCES=('native/main.cpp','native/input_host_pipe_transport.h','native/virtual_controller_stop_runtime.h',
-         'native/input_host_process_retirement.h','native/log_snapshot_state.h',
+         'native/input_host_process_retirement.h','native/log_snapshot_state.h','native/msi_explicit_rearm_ticket.h',
          'native/input_host_shared_power.h','native/input_host_remote_power.h',
          'native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h',
          'native/sleep_power_remote_transport.h','native/sleep_power_remote_provider.h','native/sleep_power_remote_contract.h',
@@ -62,9 +62,23 @@ def variants(parts):
          ('drop-lifecycle-pipe-gate',clear,lifecycle.replace(early,'if (false) return;',1),True),
          ('rearm-before-clear',clear,reordered,True)]
 
+def render(template,prefix,raw,parts,clear,lifecycle):
+ replacements={'@@PIPE_LEAVES@@':prefix,'@@PIPE_CLOSE@@':parts['inputHostPipeCloseOwned']['text'],
+   '@@PIPE_WRAPPER@@':raw[0]+'\n'+parts['inputHostPipeRetirementProvenLocked']['text'],
+   '@@PRIMARY_HELPER@@':parts['inputHostPrimaryThreadRetirementProvenLocked']['text'],
+   '@@MSI_REARM@@':parts['msiExplicitRearmRestoredLocked']['text'],
+   '@@CLEAR@@':clear,'@@OWNED@@':parts[STOP[0]]['text'],'@@DISABLED@@':parts[STOP[1]]['text'],
+   '@@PIPE_ONLY_HELPER@@':parts['inputHostPipeOnlyReturnAdmittedLocked']['text'],
+   '@@QUARANTINE_LOG@@':'template<class Build>\n'+parts['inputHostLogQuarantineObservationLocked']['text'],
+   '@@BUS_QUARANTINE@@':parts['inputHostReconcileQuarantine']['text'],'@@LIFECYCLE_QUARANTINE@@':lifecycle}
+ generated=template
+ for mark,value in replacements.items():need(generated.count(mark)==1,'fixture marker '+mark);generated=generated.replace(mark,value)
+ return generated
+
 def main():
  ap=argparse.ArgumentParser(description=__doc__)
  ap.add_argument('--out',type=Path);ap.add_argument('--toolchain',type=Path,default=CAPTURE)
+ ap.add_argument('--compare-generated',type=Path,help='Offline comparison only; never runs or accepts the suite')
  args=ap.parse_args()
  requested=args.out or EVIDENCE/('r'+datetime.datetime.now().strftime('%H%M%S-%f')+'-'+str(os.getpid()))
  need(requested.is_absolute(),'fresh absolute output required');out=requested.resolve()
@@ -87,6 +101,30 @@ def main():
   leaf=inputs[MEMORY].decode('utf-8-sig');anchor='using json=nlohmann::json;';need(leaf.count(anchor)==1,'existing memory leaves anchor');prefix=leaf[:leaf.index(anchor)]
   need(prefix.count('#include "input_host_pipe_transport.h"')==1,'actual Runtime included once')
   template=inputs[FIX+'/suite.cpp.in'].decode('utf-8-sig')
+  if args.compare_generated:
+   previous=args.compare_generated.resolve(); original=read(previous/'RESULT.json')
+   need(original.get('executionPassed') is True,'comparison requires an executed original matrix')
+   old=read(previous/'SOURCE-FREEZE.json')
+   prior={x['relative']:x['sha256'] for x in old['sources']}
+   need(set(prior)==set(inputs),'different declared source closure')
+   changed=[name for name,data in inputs.items() if sha(data)!=prior[name]]
+   run_pins={(row['profile'],row['variant']):row.get('generatedSourceSha256') for row in original['runs'] if row['accepted'] is True}
+   need(len(original['runs'])==8 and len(run_pins)==8,'comparison requires all eight accepted matrix receipts')
+   rows=[]
+   for name,clear,lifecycle,negative in variants(parts):
+    projected=render(template,prefix,raw,parts,clear,lifecycle).encode('utf-8')
+    for profile in ('Release','Checked'):
+     earlier=(previous/(profile+'-'+name)/'fixture.cpp').read_bytes()
+     pin=run_pins.get((profile,name))
+     rows.append({'profile':profile,'variant':name,'matches':projected==earlier,'sha256':sha(projected),
+                  'executedSourceBinding':'MISSING' if pin is None else 'MATCH' if pin==sha(earlier) else 'MISMATCH'})
+   tools=[*original['toolchain']['tools'],*original['boundToolInputs']]
+   drift=[x['path'] for x in tools if not Path(x['path']).is_file() or sha(Path(x['path']).read_bytes())!=x['sha256']]
+   during=[name for name,data in inputs.items() if (ROOT/name).read_bytes()!=data]
+   result={'status':'OFFLINE_COMPARISON_ONLY','pass':False,'actualCases':0,'comparisonMatches':all(x['matches'] for x in rows),
+       'changedWholeFiles':changed,'sourceChangedDuringReadback':during,'toolDrift':drift,'rows':rows,'originalReceipt':identity(previous/'RESULT.json')}
+   save(out/'COMPARISON.json',result)
+   return 0 if result['comparisonMatches'] and all(x['executedSourceBinding']=='MATCH' for x in rows) and not drift and not during and set(changed)<= {'native/main.cpp',SELF,FIX+'/README.md'} else 2
   tc=args.toolchain.resolve();capPath=tc/'build-environment.json';manPath=tc/'toolchain-manifest.json';cap=read(capPath);man=read(manPath)
   env=dict(cap['environment'])
   for k in list(env):
@@ -105,15 +143,7 @@ def main():
   for profile,flags in [('Release',['/O2','/DNDEBUG']),('Checked',['/Od','/RTC1'])]:
    for name,clear,lifecycle,negative in all_variants:
     target=out/(profile+'-'+name);target.mkdir();fixture=target/'fixture.cpp';deps=target/'dependencies.json';exe=target/'fixture.exe'
-    replacements={'@@PIPE_LEAVES@@':prefix,'@@PIPE_CLOSE@@':parts['inputHostPipeCloseOwned']['text'],
-      '@@PIPE_WRAPPER@@':raw[0]+'\n'+parts['inputHostPipeRetirementProvenLocked']['text'],
-      '@@PRIMARY_HELPER@@':parts['inputHostPrimaryThreadRetirementProvenLocked']['text'],
-      '@@CLEAR@@':clear,'@@OWNED@@':parts[STOP[0]]['text'],'@@DISABLED@@':parts[STOP[1]]['text'],
-      '@@PIPE_ONLY_HELPER@@':parts['inputHostPipeOnlyReturnAdmittedLocked']['text'],
-      '@@QUARANTINE_LOG@@':'template<class Build>\n'+parts['inputHostLogQuarantineObservationLocked']['text'],
-      '@@BUS_QUARANTINE@@':parts['inputHostReconcileQuarantine']['text'],'@@LIFECYCLE_QUARANTINE@@':lifecycle}
-    generated=template
-    for mark,value in replacements.items():need(generated.count(mark)==1,'fixture marker '+mark);generated=generated.replace(mark,value)
+    generated=render(template,prefix,raw,parts,clear,lifecycle)
     fixture.write_text(generated,encoding='utf-8',newline='\n')
     cmd=[cl,'/nologo','/std:c++20','/utf-8','/EHsc','/W4','/WX','/wd4505','/MT',*flags,
          '/I'+str(src/'native'),'/I'+str(src/'deps/json'),'/I'+str(src/'tools'),
@@ -131,18 +161,21 @@ def main():
     for file in libs:
      p=Path(file.strip()).resolve();key=str(p).lower();need(key in bytool and sha(p.read_bytes())==bytool[key]['sha256'],'linker input outside captured authority '+file);closure[key]=identity(p)
     ran=execute([exe],target,env,target/'run.log',20);need(ran.stdout.strip(),'no executed consumer result '+str(target));result=json.loads(ran.stdout);save(target/'RESULT.json',result)
+    required_assertions=[REQUIRED_NEGATIVE[name]] if negative else []
+    if name=='rearm-before-clear':
+     required_assertions.append('actual Clear permits consumption of the exact newer ON ticket')
     if negative:
-     accepted=ran.returncode==2 and result['pass'] is False and REQUIRED_NEGATIVE[name] in result['failures']
+     accepted=ran.returncode==2 and result['pass'] is False and all(a in result['failures'] for a in required_assertions)
     else:
      accepted=ran.returncode==0 and result['pass'] is True and result['negativeOnlyRawSalvage']==0
     need(result['oracleLiveBeforeExit']==0 and result['handlesBefore']==result['handlesAfter'],'private resources not returned before exit')
     imp=execute([dump,'/imports',exe],target,env,target/'imports.txt',15)
     need(imp.returncode==0 and not any(x in imp.stdout.lower() for x in ('hid.dll','setupapi.dll','xinput','dinput8.dll','steam_api','winmm.dll','user32.dll')),'unexpected product/device import')
     row={'profile':profile,'variant':name,'expectedNegative':negative,'accepted':accepted,'exitCode':ran.returncode,'checks':result['checks'],
-         'failedAssertions':result['failures'],'requiredNegative':REQUIRED_NEGATIVE.get(name),
+         'failedAssertions':result['failures'],'requiredNegative':REQUIRED_NEGATIVE.get(name),'requiredNegativeAssertions':required_assertions,
          'privateHandlesBefore':result['handlesBefore'],'privateHandlesAfter':result['handlesAfter'],
          'oracleLiveBeforeExit':result['oracleLiveBeforeExit'],'negativeOnlyRawSalvage':result['negativeOnlyRawSalvage'],
-         'compilerInputCount':len(actual),'binary':identity(exe),'result':identity(target/'RESULT.json')}
+         'compilerInputCount':len(actual),'generatedSourceSha256':sha(generated.encode()),'binary':identity(exe),'result':identity(target/'RESULT.json')}
     receipt['runs'].append(row);save(out/'PROGRESS.json',receipt['runs'])
     print(json.dumps({k:row[k] for k in ('profile','variant','accepted','checks','exitCode')}),flush=True)
     need(accepted,'consumer did not satisfy required original assertion contract '+profile+'/'+name)

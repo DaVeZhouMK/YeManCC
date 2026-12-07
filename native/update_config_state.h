@@ -170,9 +170,20 @@ inline Json exportEvidence(const Json& progress,const Json& state,const Json& jo
         const char* detailKey=in.contains("error")&&in["error"].is_string()&&in["error"]!=""?"error":"lastError";
         if(in.contains(detailKey)&&text(in[detailKey],16384)&&in[detailKey]!=""){
             const auto& detail=in[detailKey].get_ref<const std::string&>();
+            for(const auto& [code,kind]:std::initializer_list<std::pair<std::string_view,const char*>>{
+                {"UPDATE_INSTALLER_LAUNCH_BLOCKED_BY_ANTIVIRUS","helper-antivirus-block"},
+                {"UPDATE_INSTALLER_LAUNCH_FAILED","helper-launch"},
+                {"UPDATE_INSTALLER_HELPER_EXITED","helper-exited"},
+                {"UPDATE_INSTALLER_HELPER_OBSERVATION_FAILED","helper-observation"},
+                {"UPDATE_INSTALLER_START_FAILED","helper-start"}}){
+                if(detail==code||(detail.starts_with(code)&&detail[code.size()]==':')){
+                    out["errorKind"]=kind;
+                    return out;
+                }
+            }
             out["errorKind"]="other";
             for(const auto& [prefix,kind]:std::initializer_list<std::pair<const char*,const char*>>{
-                {"UPDATE_INSTALLER_START_FAILED","helper-start"},{"UPDATE_INSTALLER_ACTIVE","installer-active"},
+                {"UPDATE_INSTALLER_ACTIVE","installer-active"},
                 {"UPDATE_RECOVERY_","recovery-record"},{"MODULE_MAINTENANCE_BUSY","module-busy"},
                 {"Failed to write update helper script","helper-write"},{"Failed to launch update helper","helper-launch"},
                 {"No update package downloaded","missing-package"},{"Update package checksum mismatch","checksum"},
@@ -213,15 +224,17 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
         !row.contains("authorizedAt")||!integer(row["authorizedAt"])||!row.contains("updatedAt")||!integer(row["updatedAt"]))
         return status("damaged");
     auto out=status("matched");
-    const auto label=[&](const char* key,std::initializer_list<const char*> allowed){
-        if (!hasText(key,32)) return false;
+    const auto label=[&](const char* key,std::initializer_list<const char*> allowed,std::size_t maxLength=32){
+        if (!hasText(key,maxLength)) return false;
         for (const auto* value:allowed) if (row[key]==value) { out[key]=value; return true; }
         return false;
     };
     if (!label("step",{"prepare-journal","stop-hooks","claim-install","parent-exit","verify-layout","plan-decky",
-                       "verify-payloads","stop-residents","plan-input","backup-files","copy-files","apply-fan-hc",
-                       "apply-input","apply-decky","apply-rules","apply-tdp","replace-exe","copy-program","child-health",
-                       "prepare-launch","launch-new","await-handshake","commit"})||
+                       "verify-payloads","stop-residents","plan-input","recover-ordinary-files","backup-files","copy-files","apply-fan-hc",
+                       "apply-input","apply-decky","apply-rules","apply-tdp","tdp-stage-ready","tdp-backup-moved",
+                       "replace-exe","copy-program","retry-locked-files","retry-locked-exe","child-health",
+                       "prepare-launch","launch-new","await-handshake","commit","retire-old-input-archive",
+                       "confirm-old-input-archive-retired","tdp-cleanup-backup"},48)||
         !label("outcome",{"running","failed","committed"})||
         !label("rollback",{"not-attempted","pending","blocked-child","not-required","failed","succeeded"})||
         !label("relaunch",{"not-attempted","starting","started","failed"})) return status("damaged");
@@ -231,7 +244,9 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
         for (const auto* key:{"stop-hooks","parent-exit","stop-child","stop-layout","stop-residents",
              "old-file-backup","write-state","temp-cleanup","YeManCC","PowerControl","Support","CustomSteamLibrary",
              "plan-decky","apply-decky","decky-lease","apply-input","apply-fan-hc","cleanup-old-hc",
-             "apply-tdp","rollback-tdp","rollback-file","child-health"}) {
+             "apply-tdp","rollback-tdp","rollback-file","child-health","restore-file-attributes",
+             "recover-ordinary-files","recover-ordinary-conflict","invalid-ordinary-undo","cleanup-ordinary-undo",
+             "cleanup-old-input-archive","verify-core-after-start"}) {
             const auto& issues=row["issues"];
             if (issues.contains(key)&&integer(issues[key],1000000)) counts[key]=issues[key];
         }
@@ -248,14 +263,14 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
             const auto reason=kinds->find(step);
             if (count==counts->end()||*count==0||reason==kinds->end()||!text(*reason,32)) continue;
             for (const auto* allowed:{"backend-unavailable","preparation-lease-invalid","maintenance-busy","package-invalid",
-                    "target-changed","path-refused","write-verification-failed","file-busy","access-denied","unclassified"}) {
+                    "target-changed","path-refused","write-verification-failed","file-busy","access-denied","rollback-incomplete","unclassified"}) {
                 if (*reason==allowed) { reasons[step]=allowed; break; }
             }
         }
         if (!reasons.empty()) out["deckyIssueKinds"]=std::move(reasons);
     }
     if (row["outcome"]=="failed") {
-        if (!label("errorKind",{"step-failed","startup-launch","startup-exited","handshake-timeout","handshake-check"})||
+        if (!label("errorKind",{"step-failed","parent-exit-unconfirmed","startup-launch","startup-exited","handshake-timeout","handshake-check"})||
             !row.contains("immutableRepairPending")||!row["immutableRepairPending"].is_boolean()) return status("damaged");
         out["immutableRepairPending"]=row["immutableRepairPending"];
         for (const auto* key:{"exitCode","hresult","win32Code"}) if (row.contains(key)) {

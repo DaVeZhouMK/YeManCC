@@ -160,6 +160,17 @@ namespace ymcc::earlystart {
 static json read(){++ownerState->serviceReads;ownerPause("service");return {{"known",true},{"installed",true},{"automatic",true},{"running",true},{"fixture","memory-service"}};}
 static json repair(){++ownerState->serviceRepairs;ownerPause("service");return {{"known",true},{"installed",true},{"automatic",true},{"running",true},{"fixture","memory-service"}};}
 }
+static std::string W2U(const std::wstring& text){
+    const int size=::WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);
+    ownerNeed(size>0,"fixture UTF-8 conversion size");std::string bytes(size,'\0');
+    ownerNeed(::WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),bytes.data(),size,nullptr,nullptr)==size,"fixture UTF-8 conversion");
+    return bytes;
+}
+namespace ymcc::maintenance {
+// Isolate the independent maintenance journal and service; execute the real Startup callback.
+template<class Write> bool writeEarlyStart(const std::wstring& file,const std::string&,bool,Write write){ownerPath(file);return write();}
+template<class Encode> json repairEarlyStartService(Encode){return earlystart::repair();}
+}
 // The code behind these terminals stays byte-identical. Only API leaves for
 // owned files and the isolated mutex are bound here, never an owner model.
 #define CreateMutexW ownerCreateMutex
@@ -194,6 +205,9 @@ static void ownerChange(const std::string& change){
     }
     else if(change=="result")next["extensions"]["bootModesStartupResult"]={{"schema",1},{"revision",99}};
     else if(change=="observed")next["input"]["startupObservedBoot"]="new-owned-boot";
+    else if(change=="deferred-marker")next["extensions"]["bootModesDeferredBoot"]="peer-boot";
+    else if(change=="global-claim-marker")next["extensions"].erase("bootModesGlobalClaimBoot");
+    else if(change=="migration-marker")next["extensions"]["bootModesIdentityMigration"]["to"]="peer-boot";
     else if(change=="unsupported")next["schemaVersion"]=99;
     else if(change=="preparation-selection"){next["extensions"]["bootModes"]["revision"]=4;next["extensions"]["bootModes"]["boot"]=next["extensions"]["bootModes"]["boot"]=="global"?"xbox":"global";}
     else if(change=="preparation-new-request"){next["extensions"]["bootModes"]["revision"]=4;next["extensions"]["bootModes"]["preparation"]["revision"]=4;}
@@ -302,6 +316,11 @@ static json ownerCase(const ownerfs::path& suite,const json& row){
         modeDocument["preparation"]={{"schema",1},{"mode",mode},{"enabled",true},{"revision",3},{"observedBoot","owned-boot"},{"status","preparing"},{"steps",{{"steam",{{"state","waiting"}}}}}};
     }
     if(change=="claim"||change=="claim-rebased"||change=="claim-current")document["extensions"]["bootModesClaimWriteId"]="original-steam-claim";
+    if(change=="markers-current"||change=="deferred-marker"||change=="global-claim-marker"||change=="migration-marker"){
+        document["extensions"]["bootModesDeferredBoot"]="owned-boot";
+        document["extensions"]["bootModesGlobalClaimBoot"]="owned-boot";
+        document["extensions"]["bootModesIdentityMigration"]={{"from","old-boot"},{"to","owned-boot"}};
+    }
     if(scenario=="route"&&change.rfind("disabled-",0)==0)document["extensions"]["bootModes"]["bootEnabled"]=false;
     if(scenario=="route"&&change.rfind("unconfigured-",0)==0)document["extensions"]["bootModes"].erase("boot");
     ownerWrite(YM_SETTINGS_FILE,document.dump());ownerWrite(YM_SETTINGS_BACKUP_FILE,document.dump());
@@ -309,7 +328,7 @@ static json ownerCase(const ownerfs::path& suite,const json& row){
     ownerWrite(root/L"peer-authority.json",json{{"kind","ymcc-steam-startup-owner-peer.v1"},{"token",std::string(ownerSuiteToken.begin(),ownerSuiteToken.end())},{"image",ownerfs::path(fixtureImage()).generic_string()},{"row",row}}.dump());
     json args={{"enabled",enabled},{"repairCommand",true},{"origin","boot-mode"},{"bootContext",{{"input",document.at("input")},{"extensions",document.at("extensions")}}}};
     if(scenario=="stale-dispatch")ownerChange(change);
-    if((scenario=="current"||scenario=="preparation")&&change!="none")ownerChange(change);
+    if((scenario=="current"||scenario=="preparation")&&change!="none"&&change!="markers-current")ownerChange(change);
     if(scenario=="ordinary"){args.erase("bootContext");if(change=="absent-origin")args.erase("origin");else args["origin"]=change;}
     if(scenario=="custom-refused")args["repairCommand"]=false;
     if(scenario=="invalid"){

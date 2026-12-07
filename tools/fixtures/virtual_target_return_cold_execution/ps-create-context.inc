@@ -14,7 +14,14 @@ static std::wstring fixtureCreateRecordPath;
 static std::optional<tr::Origin> fixtureCreateOwner;
 static unsigned fixtureCreateReads=0;
 static const struct {bool ownedByCurrentThread()const{return true;}} g_inputHostMx;
-static bool nativeForegroundIsExactWin5(){return true;}
+enum class YmccFamily { Unknown, Gpd };
+static struct {
+    bool resolved=true;
+    YmccFamily family=YmccFamily::Gpd;
+    std::string deviceClass="HandheldCompanion.Devices.GPDWin5",product="G1618-05";
+} g_machineIdentity;
+static bool nativeForegroundIsExactWin5(){return g_machineIdentity.resolved &&
+    g_machineIdentity.family==YmccFamily::Gpd && g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5";}
 static std::wstring inputHostTargetReturnRecordPath(){return fixtureCreateRecordPath;}
 static std::string inputHostTargetReturnMachineBinding(){return strong;}
 static std::uint64_t currentPowerGeneration(){return fixtureCreatePower;}
@@ -30,6 +37,7 @@ static bool contextCurrent(){return fixtureCreateCurrent;}
 static void note(const char*,const char*,const duty::Origin* = nullptr){}
 static std::optional<duty::Origin> currentOwner(){return fixtureCreateOwner;}
 static std::uint64_t psWallTime100ns(){return fixtureCreateClock;}
+#include "ps-cold-model.inc"
 #include "ps-create-reservation.inc"
 }
 

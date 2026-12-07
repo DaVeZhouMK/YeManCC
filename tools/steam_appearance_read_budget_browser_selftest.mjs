@@ -827,6 +827,79 @@ try{
  assert.deepEqual(await hiddenPower.reads(),['Status','Status','Reconcile'],'the retired reply cannot trigger a duplicate read or repair');
  cases.push('a suspend and Ready while hidden retire the old Status wait before the window returns');
  await hiddenPower.close();
+ const retryPower=await sessionPage({power:{...powerState(20,1),suspendSerial:20}});
+ await retryPower.snapshot();await retryPower.mode('桌面Steam运行中');await retryPower.advance();
+ await retryPower.page.evaluate(()=>{window.__fixture.failRead=true;});
+ for(const fact of [powerState(21,2,'suspended'),powerState(21,3)])await retryPower.page.evaluate(fact=>{
+  const p=window.__sessionProbe;p.power={...fact,suspendSerial:21};p.deliver({event:'power.lifecycleChanged',data:p.power});
+ },fact);
+ await retryPower.advance();
+ for(let i=0;i<2;i++){
+  await retryPower.page.evaluate(()=>window.dispatchEvent(new Event('ipc:steamAppearance.backendChanged')));
+  await retryPower.advance();
+ }
+ await assertSessionReads(retryPower,4,'exhaust a visible wake read budget');
+ await retryPower.page.evaluate(()=>{
+  const p=window.__sessionProbe;window.__fixture.failRead=false;
+  p.deliver({event:'power.resumed',data:p.power});
+ });
+ await retryPower.advance();
+ await assertSessionReads(retryPower,5,'accepted same-scope Ready must recover a stopped appearance observation once');
+ await retryPower.advance();
+ await assertSessionReads(retryPower,5,'same-scope recovery does not poll or write');
+ cases.push('a confirmed same-scope Ready repairs an exhausted visible appearance observation once');
+ await retryPower.close();
+ const newerReady=await sessionPage({power:{...powerState(20,1),suspendSerial:20}});
+ await newerReady.snapshot();await newerReady.mode('桌面Steam运行中');await newerReady.advance();
+ const publishNewerReady=fact=>newerReady.page.evaluate(fact=>{
+  const p=window.__sessionProbe;p.power={...fact,suspendSerial:21};p.deliver({event:'power.lifecycleChanged',data:p.power});
+ },fact);
+ await newerReady.page.evaluate(()=>{window.__fixture.failRead=true;});
+ await publishNewerReady(powerState(21,2,'suspended'));
+ await publishNewerReady(powerState(21,3));
+ await newerReady.advance();
+ for(let i=0;i<2;i++){
+  await newerReady.page.evaluate(()=>window.dispatchEvent(new Event('ipc:steamAppearance.backendChanged')));
+  await newerReady.advance();
+ }
+ await assertSessionReads(newerReady,4,'exhaust Status after Ready');
+ await newerReady.page.evaluate(()=>{window.__fixture.failRead=false;});
+ await publishNewerReady(powerState(21,3));await newerReady.advance();
+ await assertSessionReads(newerReady,4,'a duplicate publication does not restore the budget');
+ await publishNewerReady({...powerState(21,4),observedNotificationSequence:22});await newerReady.advance();
+ await assertSessionReads(newerReady,5,'a newer same-scope Ready publication repairs the exhausted Status');
+ await publishNewerReady({...powerState(21,5),observedNotificationSequence:23});await newerReady.advance();
+ await assertSessionReads(newerReady,5,'a successful read does not repeat on a later Ready publication');
+ cases.push('a newer same-scope Ready publication repairs exhausted Status without writing');
+ await newerReady.close();
+ const heldRetry=await sessionPage({power:{...powerState(20,1),suspendSerial:20}});
+ await heldRetry.snapshot();await heldRetry.mode('桌面Steam运行中');await heldRetry.advance();
+ await heldRetry.page.evaluate(()=>{window.__fixture.failRead=true;});
+ for(const fact of [powerState(21,2,'suspended'),powerState(21,3)])await heldRetry.page.evaluate(fact=>{
+  const p=window.__sessionProbe;p.power={...fact,suspendSerial:21};p.deliver({event:'power.lifecycleChanged',data:p.power});
+ },fact);
+ await heldRetry.advance();
+ await heldRetry.page.evaluate(()=>window.dispatchEvent(new Event('ipc:steamAppearance.backendChanged')));
+ await heldRetry.advance();
+ await assertSessionReads(heldRetry,3);
+ await heldRetry.page.evaluate(()=>{
+  window.__sessionProbe.holdStatus=true;
+  window.dispatchEvent(new Event('ipc:steamAppearance.backendChanged'));
+ });
+ await heldRetry.advance();
+ await heldRetry.page.waitForFunction(()=>window.__sessionProbe.releaseStatus);
+ await heldRetry.page.evaluate(async()=>{
+  const p=window.__sessionProbe;p.deliver({event:'power.resumed',data:p.power});
+  await new Promise(resolve=>setTimeout(resolve,0));
+ });
+ await assertSessionReads(heldRetry,4,'early Ready does not start a parallel Status');
+ await heldRetry.release('Status');
+ await heldRetry.advance();await heldRetry.advance();
+ await assertSessionReads(heldRetry,5,'early Ready must recover a Status that subsequently exhausts the budget');
+ await heldRetry.advance();
+ await assertSessionReads(heldRetry,5,'early Ready permits only one additional Status');
+ cases.push('an early same-scope Ready survives the final in-flight Status failure');
+ await heldRetry.close();
  if(!process.env.YMCC_APPEARANCE_TEST_POWER_ONLY){
  const sections=await sessionPage();
  await sections.snapshot();await sections.mode('桌面Steam运行中');await sections.advance();

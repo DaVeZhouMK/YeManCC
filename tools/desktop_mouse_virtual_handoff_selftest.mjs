@@ -4,10 +4,25 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withDesktopMouseFixtureOutput,desktopMouseFixtureEnv} from './fixtures/desktop_mouse_fixture_output.mjs';
 
-const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);
+const root=path.resolve(import.meta.dirname,'..');
+withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-handoff-',runFixture);
+
+function runFixture(out){
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
 const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_isolation_runtime.h'),'utf8');
+const steamLight=fs.readFileSync(path.join(root,'native/steam_light_gamepad_runtime.h'),'utf8');
+const steamLightState=steamLight.match(/^struct SteamLightGamepadLeaseState \{[\s\S]*?^static constexpr ULONGLONG kSteamLightGamepadRenewalMs = \d+;/m)?.[0];
+assert.ok(steamLightState,'Expected the production light lease and intent state');
+const steamLightUi=[steamLightState,...['steamLightGamepadRequireFallback','steamLightGamepadFallbackRequired',
+    'steamLightGamepadEndIsolation',...(steamLight.includes('static void steamLightGamepadRetireInactiveLease(')?['steamLightGamepadRetireInactiveLease']:[]),
+    'steamLightGamepadUiChanged'].map(name=>extract(steamLight,name).code)].join('\n');
+const lightTicketBegin=extract(main,'focusLightIsolationBegin').code;
+const lightTicketAdmission=[...(lightTicketBegin.includes('msiNativeForegroundPublishLightTicket(')?
+    [extract(isolation,'msiNativeForegroundPublishLightTicket').code]:[]),lightTicketBegin].join('\n');
+const lightPresentationQualification=extract(main,'focusLightNoGameQualified').code
+    .replace('focusLightNoGameQualified(', 'actualFocusLightNoGameQualified(');
 const sampler=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp'),'utf8');
 const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.cpp'),'utf8');
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
@@ -19,6 +34,8 @@ const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferF
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
   .concat([extract(requestGuard,'nativeDesktopMouseRequestMatches').code.replace('nativeDesktopMouseRequestMatches(', 'testNativeDesktopMouseRequestMatches(')])
   .concat([extract(sampler,'nativeDesktopMouseObserveXinput').code])
+  .concat([steamLightUi,lightTicketAdmission,lightPresentationQualification,extract(main,'focusEndIsolationOnUi').code,
+    extract(main,'sgBaseName').code,extract(main,'focusSummonExcludesSteamLight').code])
   .concat(['nativeDesktopMousePlanContains','nativeDesktopMouseExactXusbRoot','nativeDesktopMouseLateRefreshCurrent',
     'nativeDesktopMouseLateRefreshAdmitted','nativeForegroundRefreshLocked','nativeDesktopMouseNewLeafLocked','nativeDesktopMouseFilterStackFailure',
     'nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseQueueLateLeafLocked','nativeDesktopMouseCompleteRefreshLocked',
@@ -35,7 +52,7 @@ const physicalReturn=[extract(isolation,'nativeDesktopMouseSetRequest').code,
   .join('\n').replaceAll('msiNativeForegroundRestoreLocked(', 'applyPhysicalReturn(')
   .replaceAll('nativeDesktopMouseReturn(', 'queuePhysicalReturn(');
 assert.match(refreshDispatch,/s\.attemptedEdge==facts\.edge\s*&&\s*\(!desktop \|\| s\.desktopMouse!=desktop \|\| !g_msiNativeForegroundSourceRetryNeeded \|\|\s*!nativeDesktopMouseRetryMissingSourceLocked\(\*desktop,GetTickCount64\(\)\)\)/);
-assert.match(refreshDispatch,/if\(s\.desktopMouse && candidates\.empty\(\)\)\s*nativeDesktopMouseScheduleMissingSourceRetryLocked\(/);
+assert.match(refreshDispatch,/if\(candidates\.empty\(\)\)\{\s*if\(s\.desktopMouse\)nativeDesktopMouseScheduleMissingSourceRetryLocked\(/);
 const refresh=extract(isolation,'nativeForegroundRefreshLocked').code;
 const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
 assert.ok(exactRootAdmission>0 && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
@@ -79,7 +96,8 @@ const returnScope=extract(isolation,'msiNativeForegroundRestoreLocked').code;
 assert.match(returnScope,/if\(!msiNativeForegroundDurableReturn\(returned\)\)\{[^}]*return false;\s*\}\s*s\.configurationReturned=true;[\s\S]*?nativeDesktopMouseEndVisibilityLocked\(\*s\.desktopMouse\)/);
 const unissuedReturn=returnScope.indexOf('"desktop-visibility-not-issued"');
 assert.ok(unissuedReturn>returnScope.indexOf('msiNativeForegroundDurableReturn(') &&
-  unissuedReturn<returnScope.indexOf('nativeForegroundRefreshLocked(true,exitOwner)'));
+  unissuedReturn<returnScope.indexOf('nativeForegroundRefreshLocked(true,exitOwner,&planBlocker)'));
+assert.ok(returnScope.includes('msiNativeForegroundReceipt("restore-refresh-unverified",reason,planBlocker)'));
 assert.ok(returnScope.includes('g_desktopRefreshProofDue.store(0,std::memory_order_release)'));
 assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*nativeDesktopMouseRequestMatches\(\*next\)[\s\S]*nativeDesktopMouseSetRequest\(std::move\(next\)\)/);
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
@@ -94,7 +112,15 @@ const presentation=[extract(main,'desktopMouseYmccPresentation').code,
 const surface=fs.readFileSync(path.join(root,'native/game_overlay_surface.h'),'utf8');
 assert.match(surface,/if\(returnBinding->originalUiInput&&!active\)desktopMousePresentationChanged\(\);/);
 const overlay=extract(main,'gameOverlayTryBegin').code;
-assert.match(overlay,/focusPrepareSummonSession\(&mouseSummonTicket\)/);
+const shortcut=extract(main,'nativeYmccShortcutSummon').code;
+assert.match(shortcut,/bringToFront\(g_hwnd, maximizeWindow, outsideSteamFse\)/,
+    'ordinary shortcut summon must apply the same Steam-light scope as the floating presentation');
+assert.match(overlay,/rogFse=rog&&fse;\s*if\(!enabled\)return GameOverlayAttempt::Ordinary;/);
+assert.match(overlay,/focusClearSession\(\);[\s\S]*?focusSummonExcludesSteamLight\(target,rogFse\);[\s\S]*?if\(!focusPrepareSummonSession\(&mouseSummonTicket,outsideSteamFse\)\)\{focusEndIsolationOnUi\(\);/);
+assert.match(shortcut,/gameOverlayTryBegin\(target,maximizeWindow,rogFse\)[\s\S]*?gameOverlaySurfacePrepareMainShow\(\)[\s\S]*?focusSummonExcludesSteamLight\(target,rogFse\)[\s\S]*?!outsideSteamFse && focusLightNoGameQualified/);
+assert.match(extract(main,'bringToFront').code,/focusPrepareSummonSession\(nullptr, outsideSteamFse\)/);
+assert.match(extract(main,'focusPrepareSummonSession').code,
+    /if \(sequence != g_focusSessionSequence\) return false;[\s\S]*?g_focusIsolationNonSteamFse\.store\(\*outsideSteamFse,[^;]*;\s*const auto lightTicketSerial = focusLightIsolationBegin\(\);/);
 assert.match(overlay,/if\(samePresentation&&g_gameOverlay\.snapshot\(\)==presentation\)\s*desktopMouseSummonHidden\(mouseSummonTicket,presentation->carrier\);/);
 assert.match(surface,/try\{if\(ended\)ended\(\);\}catch[\s\S]*?if\(returnBinding->originalUiInput&&!active\)desktopMousePresentationChanged\(\);/);
 assert.match(surface,/if\(begun && !observation && IsWindowVisible\(display\)\) \{\s*if\(returnBinding->originalUiInput\)desktopMousePresentationChanged\(\);/);
@@ -109,7 +135,7 @@ const focusVerdict=extract(main,'desktopMouseObserveFocusVerdict').code;
 const gamePublisher=['mousePolicyWakeConfirmedGame','nativeValveStoreObservation'].map(name=>extract(main,name).code).join('\n');
 assert.match(observe,/const bool async=enabled&&/);
 assert.match(observe,/!automatic&&async&&context\.identityKnown&&!context\.ymcc&&desktopMouseFocusCurrent\(context\)/);
-assert.match(observe,/std::find\(platforms\.begin\(\),platforms\.end\(\),executable\)!=platforms\.end\(\)/);
+assert.match(observe,/context\.gameLibrary=manualMouseGameLibrary\(image\)/);
 assert.doesNotMatch(extract(main,'desktopMouseAuthorityCurrent').code,/GameProof|desktopInventory|identityKnown/);
 const mousePump=extract(main,'desktopMousePump').code;
 assert.match(mousePump,/if\(desktopMouseRetireUnselectedLease\(\)\)return;\s*if\(!g_desktopMouseFeeding\.load/);
@@ -133,12 +159,14 @@ for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD
   fs.writeFileSync(path.join(dir,'desktop_mouse_presentation_consumer.inc'),presentation);
   const cmd=path.join(dir,'compile.cmd'),exe=path.join(dir,'test.exe');
   fs.writeFileSync(cmd,preamble+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 ${flags} /I"${dir}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_virtual_handoff_selftest.cpp" /Fo"${dir}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
-  const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,encoding:'utf8',windowsHide:true,timeout:90000});
+  const env=desktopMouseFixtureEnv(dir);
+  const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:90000});
   fs.writeFileSync(path.join(dir,'compile.log'),(build.stdout??'')+(build.stderr??''));
   assert.equal(build.status,0,(build.stdout??'')+(build.stderr??''));
-  const run=spawnSync(exe,[],{cwd:dir,encoding:'utf8',windowsHide:true,timeout:30000});
+  const run=spawnSync(exe,[],{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:30000});
   assert.equal(run.status,0,run.stderr);
   results[variant]=JSON.parse(run.stdout);
 }
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(results,null,2));
 console.log(JSON.stringify(results));
+}

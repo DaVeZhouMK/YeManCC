@@ -17,6 +17,22 @@ int wmain(int argc,wchar_t** argv){try{
     (void)ymcc::sleepfactlog::writerIdentity();DWORD before=0,after=0;if(!GetProcessHandleCount(GetCurrentProcess(),&before))return 3;
     ConnectionPad pad;connectionTruthOffer(true,pad,1,false);flushNativeLifecycleLogs(false);auto rows=connectionRows(root);
     check(rows.size()==1&&rows[0]["connectedMask"]==1&&rows[0]["guide"]==false,"original-first-connection-truth-is-resident");
+#ifndef YMCC_CONNECTION_TRUTH_OLD_ONLY
+    const auto initialDetailWrites=g_nativeDetailWrites;
+    const auto initialForegroundCalls=fixtureForegroundCalls;
+    g_xinputConnectedMask=3;connectionTruthOffer(true,pad,1,false);rows=connectionRows(root);
+    check(rows.size()==2&&rows.back()["connectedMask"]==3&&rows.back()["admittedMask"]==1&&
+        rows.back()["diagnosticRecoveryReoffer"]==false&&g_nativeDetailWrites==initialDetailWrites,
+        "visible-mask-only-edge-remains-resident-with-detail-off");
+    g_domainLogEnabled[1]=true;
+    connectionTruthOffer(true,pad,1,false);check(fixtureForegroundCalls==initialForegroundCalls+1,
+        "steady-visible-mask-does-not-repeat-the-log-or-foreground-query");
+    g_xinputConnectedMask=1;connectionTruthOffer(true,pad,1,false);rows=connectionRows(root);
+    check(rows.size()==3&&rows.back()["connectedMask"]==1&&rows.back()["admittedMask"]==1&&
+        g_nativeDetailWrites==initialDetailWrites&&g_gamepadInputSampleMask==1,
+        "visible-mask-only-return-does-not-create-a-digital-sample-with-detail-on");
+    g_domainLogEnabled[1]=false;
+#endif
     closeStreams();g_testRoot=(root/L"missing"/L"parent").wstring();g_xinputConnectedMask=3;
     const auto failuresBefore=count(Failure::eventOpen);connectionTruthOffer(true,pad,3,true);
     check(count(Failure::eventOpen)==failuresBefore+1&&ymcc::logging::nativeLogFailureEvidence().eventFailurePending.load(),"actual-resident-open-failure-loses-original-changed-connection-row");
@@ -30,7 +46,11 @@ int wmain(int argc,wchar_t** argv){try{
     g_domainLogEnabled[1]=true;const auto detailBefore=g_nativeDetailWrites;const auto cachedBefore=g_gamepadInputSamplePad;static_cast<void>(detailBefore);static_cast<void>(cachedBefore);const auto preceding=connectionRows(root).size();connectionTruthOffer(true,pad,3,true);flushNativeLifecycleLogs(false);rows=connectionRows(root);g_domainLogEnabled[1]=false;
     bool restored=rows.size()==preceding+1&&rows.back()["connectedMask"]==3&&rows.back()["admittedMask"]==3;
 #ifndef YMCC_CONNECTION_TRUTH_OLD_ONLY
-    restored=restored&&rows.back()["diagnosticRecoveryReoffer"]==true&&rows.back()["observationScope"]=="current-connection-truth;not-input-edge-or-device-recovery"&&g_nativeDetailWrites==detailBefore&&g_gamepadInputSamplePad.wButtons==cachedBefore.wButtons&&g_gamepadInputSamplePad.bLeftTrigger==cachedBefore.bLeftTrigger&&cachedBefore.bLeftTrigger!=pad.bLeftTrigger;
+    restored=restored&&rows.back()["diagnosticRecoveryReoffer"]==true&&
+        rows.back().contains("connectionTruthScopeV1")&&rows.back()["connectionTruthScopeV1"].is_number_integer()&&
+        rows.back()["connectionTruthScopeV1"]==1&&!rows.back().contains("observationScope")&&
+        g_nativeDetailWrites==detailBefore&&g_gamepadInputSamplePad.wButtons==cachedBefore.wButtons&&
+        g_gamepadInputSamplePad.bLeftTrigger==cachedBefore.bLeftTrigger&&cachedBefore.bLeftTrigger!=pad.bLeftTrigger;
 #endif
     check(restored,"original-outer-gate-allows-only-current-truth-reoffer-not-extra-digital-trajectory-or-cache-update");
 #ifndef YMCC_CONNECTION_TRUTH_OLD_ONLY

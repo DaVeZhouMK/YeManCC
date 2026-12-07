@@ -29,7 +29,7 @@ int wmain(int argc,wchar_t** argv){try{
 #ifdef YMCC_CAPTURE_FINALIZATION_OLD_ONLY
     return finish();
 #else
-    check("normal child completion has no deadline job query",!phases.deadlineJob.observed&&captureAccountingCalls==0);
+    check("normal child completion has no deadline job query",!phases.deadlineJob.observed&&!phases.postWaitJob.observed&&captureAccountingCalls==0);
     const auto started=GetTickCount64();
     const auto b=productionRunCapture(held,100,{},nullptr,nullptr,nullptr,&phases);
     const auto wall=GetTickCount64()-started;
@@ -40,8 +40,14 @@ int wmain(int argc,wchar_t** argv){try{
         {"totalProcesses",job.totalProcesses},{"activeProcesses",job.activeProcesses},{"elapsedMs",job.elapsedMs},
         {"userTime100ns",job.userTime100ns},{"kernelTime100ns",job.kernelTime100ns},{"win32Error",job.win32Error}};
     check("deadline samples the actual owned job once before termination",job.observed&&job.available&&job.win32Error==0&&
-        captureAccountingCalls==1&&captureTerminationsAtAccounting==1&&captureTerminationCalls==2&&
+        captureFirstTerminationsAtAccounting==1&&captureTerminationCalls==2&&
         job.activeProcesses>0&&job.activeProcesses<=job.totalProcesses&&job.userTime100ns>=0&&job.kernelTime100ns>=0);
+    const auto& post=phases.postWaitJob;
+    captureFinalizationRows.back()["postWaitJobAccounting"]={{"observed",post.observed},{"available",post.available},
+        {"totalProcesses",post.totalProcesses},{"activeProcesses",post.activeProcesses},{"win32Error",post.win32Error}};
+    check("one additional owned job sample follows the original root wait",captureAccountingCalls==2&&
+        captureTerminationsAtAccounting==2&&captureWaitsAtAccounting==2&&post.observed&&post.available&&
+        post.win32Error==0&&post.totalProcesses>=1&&post.activeProcesses<=post.totalProcesses);
     check("deadline is within the capture loop, alongside non-overlapping setup and finalization",phases.observed&&phases.loopElapsedMs>=100&&
         phases.setupThroughResumeElapsedMs+phases.loopElapsedMs+job.elapsedMs+b.captureFinalization.jobTerminationElapsedMs+b.captureFinalization.rootWaitElapsedMs<=wall);
     check("deadline wrapper mapping and captured finalization remain separate",b.ran&&b.exitCode==ERROR_TIMEOUT&&b.completion==std::string("deadline")&&b.captureFinalization.entered&&b.captureFinalization.jobTerminationAccepted&&b.captureFinalization.rootWaitResult==WAIT_OBJECT_0);
@@ -64,14 +70,14 @@ int wmain(int argc,wchar_t** argv){try{
     check("failed final wait does not prevent separate exact owned root settlement observation",captureWitnessReturned());
     const auto before=productionRunCapture(held,5000,[]{return true;},nullptr,nullptr,nullptr,&phases);record("canceled-before-start",before);
     check("pre-start cancellation clears previous timing and deadline job observations",
-        !phases.observed&&!phases.deadlineJob.observed&&phases.waitTimeoutCount==0);
+        !phases.observed&&!phases.deadlineJob.observed&&!phases.postWaitJob.observed&&phases.waitTimeoutCount==0);
     const auto absent=ymcc::sleepexport::captureFinalizationEvidence(before.captureFinalization);
     check("pre-start cancellation remains unentered with null finalization returns",!before.ran&&before.exitCode==ERROR_CANCELLED&&!before.captureFinalization.entered&&absent["jobTerminationAccepted"].is_null()&&absent["rootWaitResult"].is_null()&&absent.contains("jobTerminationElapsedMs")&&absent.at("jobTerminationElapsedMs").is_null()&&absent.contains("rootWaitElapsedMs")&&absent.at("rootWaitElapsedMs").is_null()&&!captureRootWitness);
     const auto reference=ymcc::sleepexport::captureFinalizationEvidence(d.captureFinalization);bool safe=reference.is_object();unsigned faults=0;
     for(unsigned at=1;at<=96;++at){evidenceTrack=true;evidenceCount=0;evidenceFailAt=at;evidenceFault=false;auto value=ymcc::sleepexport::captureFinalizationEvidence(d.captureFinalization);evidenceTrack=false;evidenceFailAt=0;if(evidenceFault){++faults;safe=safe&&value.is_null();}else safe=safe&&value==reference;}
     check("96 optional JSON fault arms return null or original exact finalization without throw",safe&&faults>0);
     check("five original finalization sites invoke exactly five job terminations and five root waits",captureTerminationCalls==5&&capturePostWaitCalls==5);
-    check("deadline without the observer, cancellations and normal exits add no job query",captureAccountingCalls==1);
+    check("deadline without the observer, cancellations and normal exits add no job query",captureAccountingCalls==2);
     return finish();
 #endif
 }catch(const std::exception& ex){evidenceTrack=false;evidenceFailAt=0;if(captureRootWitness){CloseHandle(captureRootWitness);captureRootWitness=nullptr;}std::cerr<<ex.what()<<std::endl;return 4;}}

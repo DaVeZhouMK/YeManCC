@@ -24,6 +24,63 @@ def extract(source: str, signature: str) -> str:
     raise ValueError("Unclosed function: " + signature)
 
 
+def run_input_capture_writer_identity_case(args):
+    import zipfile
+    from log_lane_audit import audit_zip
+
+    run = args.output_dir.resolve() / ('run-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + str(os.getpid()))
+    run.mkdir(parents=True, exist_ok=False)
+    source = args.source.resolve() if args.source else ROOT / 'native/main.cpp'
+    raw = source.read_bytes()
+    main = raw.decode('utf-8-sig').replace('\r\n', '\n')
+    extracted = run / 'input-capture-writer-extracted.h'
+    signatures = ('template<class Record>\nstatic void inputCaptureAppendRecord(Record&& rec) {',
+                  'static void inputCaptureAppend(const json& rec) {',
+                  'static void inputCaptureAppendOwned(json&& rec) {')
+    extracted.write_text('\n\n'.join(extract(main, signature) for signature in signatures) + '\n', encoding='utf-8')
+    recipe = json.loads((ROOT / 'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json')
+                        .read_text(encoding='utf-8-sig'))['native']
+    fixture = ROOT / 'tools/fixtures/input_capture_writer_identity.cpp'
+    exe, capture = run / 'Fixture.exe', run / 'input-capture.jsonl'
+    command = [recipe['compiler'], '/nologo', '/std:c++20', '/utf-8', '/EHsc', '/W4', '/WX', '/O2', '/MD',
+               *['/I' + directory for directory in recipe['include']], '/I' + str(run), '/I' + str(ROOT / 'native'),
+               '/I' + str(ROOT / 'deps/json'), str(fixture), '/Fo' + str(run / 'Fixture.obj'), '/Fe' + str(exe),
+               '/link', *['/LIBPATH:' + directory for directory in recipe['lib']]]
+    for name, invocation, timeout in (('compile', command, 75), ('fixture', [str(exe), str(capture)], 15)):
+        result = subprocess.run(invocation, cwd=run, capture_output=True, timeout=timeout)
+        (run / f'{name}.stdout').write_bytes(result.stdout)
+        (run / f'{name}.stderr').write_bytes(result.stderr)
+        if result.returncode:
+            raise RuntimeError(f'{name} failed with exit {result.returncode}: {run}')
+    writer = json.loads(result.stdout)
+    pid = writer['writerPid']
+    operation = dict(writer, schema=1, id=f'{pid}-1000-1', ordinal='1', startedTickMs='1000',
+                     scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+    archive = run / 'fixture.zip'
+    with zipfile.ZipFile(archive, 'x') as bundle:
+        bundle.writestr('YeManCC-export-manifest.txt', f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
+        bundle.write(capture, 'input-capture.jsonl')
+    audited = audit_zip(archive, {'baseEvents': []})
+    evidence, = [member['mouseDefaultChordSampleEvidence'] for member in audited['files']
+                 if 'mouseDefaultChordSampleEvidence' in member]
+    checks = dict(currentSourceUnchanged=source.read_bytes() == raw,
+                  archiveReadable=audited['memberReadCoverageComplete'],
+                  writerMatches=evidence['reportedExportWriter'] == writer,
+                  exactOwnerSamples=evidence['backAndYSetSamplesByWriter'] == {'export-writer': 16},
+                  oneSampleWindow=evidence['sampledWindows'] == 1 and
+                  evidence['lastSampledWindows'][0]['observedSpanMs'] == 750)
+    for edge in evidence['lastSampledWindows']:
+        data = capture.read_bytes()
+        checks['sampleWitnessesMatchNativeBytes'] = all(
+            hashlib.sha256(data[row['byteOffset']:row['byteOffset']+row['byteLength']]).hexdigest() == row['rawLineSha256']
+            for row in (edge['first'], edge['last']))
+    report = run / 'report.json'
+    report.write_text(json.dumps(dict(checks=checks, sourceSha256=hashlib.sha256(raw).hexdigest(),
+                                     evidence=evidence), indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(dict(report=str(report), checks=checks)))
+    return 0 if all(checks.values()) else 1
+
+
 def run_http_failure_reason_case(args):
     """Original log-frequency consumer,only the HTTP failure metadata producer."""
     import time
@@ -588,6 +645,8 @@ static void appendDomainLog(const char*,const char*,const json& value){fixtureBe
     check("system-readback-detail-off-still-updated-last-button-state",fixtureLow.size()==1&&fixtureHigh.empty()&&fixtureBeats.size()==1&&fixtureFocus==2&&fixtureReads==12);
     fixtureTick=5000;fixtureButtons=XINPUT_GAMEPAD_B;systemXInputReadbackTick();
     check("system-readback-detail-on-button-change-in-detail-only",fixtureLow.size()==1&&fixtureHigh.size()==1&&fixtureHigh[0]["reason"]=="buttons-change"&&fixtureHigh[0]["buttons0"]==XINPUT_GAMEPAD_B);
+    check("system-readback-detail-scope-marker-only-on-button-change",fixtureHigh[0].value("observerScopeSchema",0)==1&&
+          !fixtureHigh[0].contains("observerScope")&&fixtureLow[0].contains("observerScope")&&!fixtureLow[0].contains("observerScopeSchema"));
     fixtureTick=6000;fixtureDetail=false;fixtureMask=0;systemXInputReadbackTick();
     check("system-readback-detail-off-disconnection-resident-and-heartbeat-armed",fixtureLow.size()==2&&fixtureLow[1]["reason"]=="mask-change"&&fixtureLow[1]["connectedMask"]==0&&g_systemXInputHeartbeatUntilTick==66000);
     fixtureTick=7000;fixtureMask=1;++g_xinputTopologyEpoch;systemXInputReadbackTick();
@@ -609,6 +668,23 @@ static void appendDomainLog(const char*,const char*,const json& value){fixtureBe
     check("sleep-device-tree-sample-suppressed-or-detailed",routesToSample(treeSample)&&
           chordLane("sleep-device-tree-sample",deviceSample,false)==NativeLane::suppressed&&
           chordLane("sleep-device-tree-sample",deviceSample,true)==NativeLane::detail);
+    auto idle=treeSample;idle.update({{"guardEnabled",true},{"resleepEnabled",false},{"standbyAgeMs",0}});
+    const json packed={{"factEvent","device-change"},{"idleDetailsV1",1}};
+    check("sleep-device-tree-compact-exact-idle-and-same-lane",ymcc::logging::sleepDeviceTreeIdleDefaultsV1(idle)&&
+          chordLane("sleep-device-tree-sample",packed,false)==NativeLane::suppressed&&
+          chordLane("sleep-device-tree-sample",packed,true)==NativeLane::detail);
+    bool inlineRequired=true;
+    for(auto field=idle.begin();field!=idle.end();++field){
+        auto missing=idle;missing.erase(field.key());
+        auto changed=idle;changed[field.key()]=nullptr;
+        inlineRequired &= !ymcc::logging::sleepDeviceTreeIdleDefaultsV1(missing)&&!ymcc::logging::sleepDeviceTreeIdleDefaultsV1(changed);
+    }
+    auto extra=idle;extra["future"]=true;
+    auto floatAge=idle;floatAge["standbyAgeMs"]=0.0;
+    auto retryOff=idle;retryOff["retryCandidate"]=false;
+    check("sleep-device-tree-preserves-missing-changed-and-extra-fields",inlineRequired&&
+          !ymcc::logging::sleepDeviceTreeIdleDefaultsV1(extra)&&!ymcc::logging::sleepDeviceTreeIdleDefaultsV1(floatAge)&&
+          !ymcc::logging::sleepDeviceTreeIdleDefaultsV1(retryOff));
     auto changed=treeSample;changed["code"]=7;
     check("sleep-device-tree-signed-integer-code",routesToSample(changed));
     changed["code"]=32768;
@@ -1248,11 +1324,16 @@ def fan_lifecycle_failure_fixture(source: str) -> str:
 
 
 def fan_lifecycle_envelope_fixture(source: str) -> str:
-    """Existing log-frequency consumer: full Fan projector/writer, private files."""
+    """Existing log-frequency consumer: Fan write handler/projector/writer, private files."""
     template = (ROOT / 'tools/fixtures/log_frequency_fan_lifecycle.cpp').read_text(encoding='utf-8-sig')
     start = source.index('static const char* const kFanLifecycleEvidenceFields[] = {')
     end = source.index('static json projectFanLifecycleEvidence(', start)
+    registration = 'ipc_on("fanLog.write", '
+    if source.count(registration) != 1:
+        raise ValueError('Fan log write registration changed')
+    handler = extract(source, registration + '[](const json& a) -> json {')
     parts = {'FIELDS': source[start:end],
+        'HANDLER': 'static const auto fanLogWrite = ' + handler[len(registration):] + ';',
         'CLASSIFIER': extract(source, 'static bool fanLifecycleEvidenceAlwaysLogged(const std::string& event) {'),
         'PROJECTOR': extract(source, 'static json projectFanLifecycleEvidence(const json& details) {'),
         'WRITER': extract(source, 'static void appendFanLifecycleLog(const char* event, json detail) {')}
@@ -1515,10 +1596,10 @@ def run_intent_observation_preflight_case(args):
 def domain_truth_observation_region(source):
     marker='appendNativeLifecycleLog("domain-pad-truth", {'
     assert source.count(marker)==1
-    at=source.index(marker);start=source.rfind('    const bool triggerCrossed =',0,at)
+    at=source.index(marker);start=source.rfind('    const bool leftTriggerCrossed =',0,at)
     end=source.index('    if (!publishUi || !g_view) return;',at)
     region=source[start:end]
-    assert start>=0 and region.count(marker)==1 and region.count('appendNativeLifecycleLog("gamepad-xinput-input", {')==1
+    assert start>=0 and region.count(marker)==1 and region.count('appendNativeLifecycleLog("gamepad-xinput-input", inputEvidence)')==1
     return region
 
 
@@ -1590,7 +1671,7 @@ def run_native_sink_failure_case(args):
             '@@ACTUAL_SOURCE@@':measured,'@@ACTUAL_SOURCE_EXPORT@@':source[exportStart:exportEnd]}
         if args.haptic_preparation_phase=='queue-clear':
             worker=extract(source,'static bool gamepadSerialStartLocked() {')
-            closing='if(closing){g_gamepadSerialQ.clear();nativeTouchHapticSummaryQueueCleared();}'
+            closing='if(closing){discarded.clear(g_gamepadSerialQ,GetTickCount64);nativeTouchHapticSummaryQueueCleared();}'
             if worker.count(closing)!=1:raise ValueError('original worker closing clear changed')
             claim=extract(worker,'if(!g_exitRequested.compare_exchange_strong(exiting,false,std::memory_order_acq_rel,std::memory_order_acquire))')
             values.update({'@@ACTUAL_QUEUE_CLEAR_HELPER@@':extract(source,'static void nativeTouchHapticSummaryQueueCleared() noexcept {'),
@@ -1656,6 +1737,21 @@ def run_native_sink_failure_case(args):
         code=code[:code.index('int wmain(')]+selected
     if args.native_sink_case=='ui-output-recovery':
         if getattr(args,'ui_output_recovery_phase',None)=='connection-truth':
+            # Bind the current writer/classifier dependencies; only the outer
+            # fixture ports (paths, clocks and devices) are substituted.
+            headers=('gamepad_driver_setup.h','hidhide_snapshot_target_log.h',
+                     'oem_key_catalog_log.h','screen_touchpad_log_scope.h')
+            includes='#include <charconv>\n#pragma warning(push)\n#pragma warning(disable:4996)\n'
+            includes+=f'#include "{headers[0]}"\n#pragma warning(pop)\n'
+            includes+=''.join(f'#include "{name}"\n' for name in headers[1:])
+            includes+='using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;\n'
+            helpers='\n'.join(extract(source, signature) for signature in (
+                'static bool nativeCalibrationWaitIsStreaming(', 'static bool nativeLateHideOffIsStreaming('))
+            header_anchor='#include "input_pipe_test_allocation_fault.h"\n'
+            writer_anchor='static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {'
+            if code.count(header_anchor)!=1 or code.count(writer_anchor)!=1:
+                raise ValueError('connection truth writer dependency anchors changed')
+            code=code.replace(header_anchor,header_anchor+includes,1).replace(writer_anchor,helpers+'\n'+writer_anchor,1)
             selected=(ROOT/'tools/fixtures/log_frequency_connection_truth_recovery.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
             if selected.count('@@DOMAIN_TRUTH_REGION@@')!=1:raise ValueError('connection truth producer token changed')
             code=code[:code.index('int wmain(')]+selected.replace('@@DOMAIN_TRUTH_REGION@@',domain_truth_observation_region(source),1)
@@ -1817,6 +1913,23 @@ def run_native_sink_failure_case(args):
     if args.native_sink_case=='boundary-failures':
         code=code[:code.index('int wmain(')]+(ROOT/'tools/fixtures/log_frequency_boundary_failures.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
     if args.native_sink_case=='preselection-stages':
+        helpers=('static bool nativeCalibrationWaitIsStreaming(', 'static bool nativeLateHideOffIsStreaming(')
+        functions='\n'.join(extract(source,signature) for signature in helpers)
+        anchor=signatures[0]
+        if code.count(anchor)!=1:raise ValueError('preselection fixture helper anchor changed')
+        code=code.replace(anchor,functions+'\n'+anchor,1)
+        code='''#include <charconv>
+#pragma warning(push)
+#pragma warning(disable:4996)
+#include "gamepad_driver_setup.h"
+#pragma warning(pop)
+#include "hidhide_snapshot_target_log.h"
+#include "log_snapshot_state.h"
+#include "oem_key_catalog_log.h"
+#include "screen_touchpad_log_scope.h"
+#include "steam_game_link_log_policy.h"
+using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;
+'''+code
         projection=extract(source,'static json nativeSteamGameLinkLogDetail(const json& detail) {')
         inner=extract(projection,'            for (const auto& fields : *candidates) {')
         renamed=re.sub(r'\bfields\b','candidateFields',inner)
@@ -1902,13 +2015,18 @@ def run_native_sink_failure_case(args):
     if args.native_sink_case=='quarantine-source':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_quarantine_source_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h'])
     if args.native_sink_case=='retained-session':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_retained_session_recovery.inc',ROOT/'tools/input_pipe_retirement_memory_selftest.cpp',ROOT/'tools/fixtures/input_host_clear_retirement/suite.cpp.in',ROOT/'native/input_host_shared_power.h',ROOT/'native/sleep_power_observation.h',ROOT/'native/sleep_power_revocation.h',ROOT/'native/sleep_power_state.h',ROOT/'native/input_host_pipe_transport.h',ROOT/'native/input_host_process_retirement.h',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h'])
     if args.native_sink_case=='ui-output-recovery':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_connection_truth_recovery.inc'] if getattr(args,'ui_output_recovery_phase',None)=='connection-truth' else [ROOT/'native/virtual_controller_ui_output_runtime.h',ROOT/'tools/fixtures/log_frequency_ui_output_recovery.inc'])
+    if args.native_sink_case=='ui-output-recovery' and getattr(args,'ui_output_recovery_phase',None)=='connection-truth':
+        sourcePaths.extend(ROOT/'native'/name for name in headers)
     if args.native_sink_case=='foreground-wait':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_foreground_wait.inc',ROOT/'native/msi_native_foreground_isolation_runtime.h',args.foreground_wait_replay])
-    if args.native_sink_case=='touch-haptic-preparation':sourcePaths.extend([ROOT/'tools/fixtures'/('log_frequency_touch_haptic_queue_clear.inc' if args.haptic_preparation_phase=='queue-clear' else 'log_frequency_touch_haptic_preparation.inc'),ROOT/'native/touch_haptic_dispatch.h'])
+    if args.native_sink_case=='touch-haptic-preparation':sourcePaths.extend([ROOT/'tools/fixtures'/('log_frequency_touch_haptic_queue_clear.inc' if args.haptic_preparation_phase=='queue-clear' else 'log_frequency_touch_haptic_preparation.inc'),ROOT/'native/touch_haptic_dispatch.h',ROOT/'native/gamepad_serial_job.h'])
     if args.native_sink_case=='touch-haptic-lanes':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_touch_haptic_lanes.inc',ROOT/'native/touch_haptic_dispatch.h',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h',ROOT/'native/buffered_domain_log.h'])
     if args.native_sink_case=='classifier-text':sourcePaths.append(ROOT/'tools/fixtures'/('log_frequency_command_boolean.inc' if args.classifier_phase=='command-result' else 'log_frequency_classifier_text.inc'))
     if args.native_sink_case=='finite-terminals':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_finite_terminals.inc',ROOT/'native/msi_target_intent_evidence.h'])
     if args.native_sink_case=='boundary-failures':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_boundary_failures.inc')
-    if args.native_sink_case=='preselection-stages':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_preselection_stages.inc')
+    if args.native_sink_case=='preselection-stages':
+        sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_preselection_stages.inc', *[ROOT/'native'/name for name in (
+            'gamepad_driver_setup.h','hidhide_snapshot_target_log.h','oem_key_catalog_log.h',
+            'screen_touchpad_log_scope.h','steam_game_link_log_policy.h')]])
     if args.native_sink_case=='path-preparation':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_path_preparation.inc')
     if args.native_sink_case=='record-preparation':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_record_preparation.inc')
     if args.native_sink_case=='ipc-reoffer':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_ipc_reoffer.inc')
@@ -2093,9 +2211,10 @@ def main() -> int:
     parser.add_argument("--output-dir", type=pathlib.Path,
                         default=ROOT.parents[1] / "Build/Validation/LogFrequency")
     parser.add_argument("--gpu-windows-result", type=pathlib.Path, help="Production Windows offline transport responses for capability-log checks")
+    parser.add_argument("--oem-parser-only", action="store_true", help="Compile the extracted ROG and OneX parsers with inert log and publication ports")
     parser.add_argument("--sdk-first-response",type=pathlib.Path,help="Actual-source fake-SDK reply for Native journal bridge replay")
     parser.add_argument("--review-existing-run",type=pathlib.Path,help="Read an immutable completed producer after a postcheck repair;never rebuild or rerun it")
-    parser.add_argument("--case", choices=["aya-keyboard-source", "exit-event-owner", "adaptation-facts", "decky-mode-health", "fan-lifecycle-envelope", "primary-log-retry", "native-sink-failure", "http-failure-reason"], help="Directed existing logging consumer; default suite remains separate")
+    parser.add_argument("--case", choices=["aya-keyboard-source", "exit-event-owner", "adaptation-facts", "decky-mode-health", "fan-lifecycle-envelope", "primary-log-retry", "native-sink-failure", "http-failure-reason", "input-capture-writer-identity"], help="Directed logging consumer; default suite remains separate")
     parser.add_argument("--deferred-post-phase",choices=["submission-kinds"],help="Only the original deferred diagnostic submission exception boundaries")
     parser.add_argument("--decky-log-phase",choices=["memo-exception","memo-last-commit","jsonl-boundary","failure-counters","loader-lifecycle"],help="Only the selected Decky log writer boundary")
     parser.add_argument("--startup-finite-phase",choices=["feedback-stop","lifecycle-outcomes","calibration-restore"],help="Only selected finite lifecycle receipts;default startup selection retained")
@@ -2154,6 +2273,10 @@ def main() -> int:
     if args.foreground_wait_replay and (args.case!="native-sink-failure" or args.native_sink_case!="foreground-wait"):parser.error("--foreground-wait-replay requires foreground-wait")
     if args.native_sink_case=="foreground-wait" and not args.foreground_wait_replay:parser.error("foreground-wait requires explicit --foreground-wait-replay")
     if args.native_sink_case and args.case != "native-sink-failure":parser.error("--native-sink-case requires native-sink-failure")
+    if args.case == "input-capture-writer-identity":
+        if any(value for key, value in vars(args).items() if key not in ('case', 'source', 'output_dir')):
+            parser.error("input-capture-writer-identity requires an exclusive directed selection")
+        return run_input_capture_writer_identity_case(args)
     if args.case == "http-failure-reason":
         return run_http_failure_reason_case(args)
     if args.case == "native-sink-failure":
@@ -2218,10 +2341,17 @@ def main() -> int:
     # rotateOneLogFile has a forward declaration with a default argument. Select
     # its definition explicitly to avoid extracting the next unrelated function.
     functions[2] = extract(source, "static void rotateOneLogFile(const std::wstring& path, unsigned long long maxBytes) {")
-    aya_prepared_writer = args.case == "aya-keyboard-source" and "static void appendNativeLifecyclePrepared(" in source
-    if aya_prepared_writer:
+    prepared_writer = "static void appendNativeLifecyclePrepared(" in source
+    if prepared_writer:
         functions[7] = extract(source,"static void appendNativeLifecyclePrepared(const char* event,const json& detail,bool baseEvent,const std::string* encoded) {") + "\n" + functions[7]
-        extra_headers["input_host_diagnostic_dispatch.h"]=(ROOT/"native/input_host_diagnostic_dispatch.h").read_bytes()
+    classifier_helpers = [extract(source, selector) for selector in (
+        "static bool nativeCalibrationWaitIsStreaming(", "static bool nativeLateHideOffIsStreaming(") if selector in source]
+    device_change_selector = "static void sgRecordDeviceChange(unsigned long long code, bool userStandby,"
+    device_change_writer = extract(source, device_change_selector) if device_change_selector in source else None
+    writer_headers = ("gamepad_driver_setup.h", "hidhide_snapshot_target_log.h",
+        "input_host_diagnostic_dispatch.h", "oem_key_catalog_log.h", "oem_shortcut_trace.h",
+        "screen_touchpad_log_scope.h", "steam_game_link_log_policy.h")
+    extra_headers.update({name: (ROOT/"native"/name).read_bytes() for name in writer_headers})
     functions.append(extract(source,"static json inputHostRecoveryEpisodeLogRecord(const json& requestId,unsigned long long hostEpoch,"))
     fan = extract(source, 'ipc_on("fanLog.setEnabled", [](const json& a) -> json {')
     fan_body = fan[fan.index("{"):]
@@ -2239,6 +2369,7 @@ def main() -> int:
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -2325,6 +2456,7 @@ static uint64_t g_inputCaptureBytes = 0;
 static uint32_t g_inputCaptureSampleWrites = 0;
 static std::mutex g_inputCaptureSampleQueueMx;
 static std::deque<json> g_inputCaptureSampleQueue;
+static std::atomic<bool> g_inputCaptureSampleQueuePending{false};
 static uint64_t g_inputCaptureSampleQueueDrops = 0;
 static constexpr size_t kInputCaptureSampleQueueLimit = 256;
 static std::wstring fan_host_state_dir() { return g_testRoot; }
@@ -2339,8 +2471,10 @@ static void flushDomainLogs(bool) {} // Real domain buffering has a separate R20
 static void flushNativeLifecycleLogs(bool closeDetail = false);
 static void rotateOneLogFile(const std::wstring&, unsigned long long maxBytes = kLogMaxBytes);
 """
-    if aya_prepared_writer:
-        prelude += '\n#include "input_host_diagnostic_dispatch.h"\n'
+    prelude += '\n' + ''.join(f'#include "{name}"\n' for name in writer_headers)
+    prelude += 'using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;\n'
+    prelude += 'static ymcc::oemShortcutTrace::Buffer g_oemShortcutTrace;\n'
+    if prepared_writer:
         prelude += 'static void inputHostDeferNativeDiagnostic(const char*,json,bool,bool=false) noexcept { std::terminate(); }\n'
     prelude += "\n" + extract(source,"static unsigned long long currentPowerGeneration() {")
     oem_constants = "\n".join(line for line in source.splitlines() if line.startswith("static constexpr uint64_t kOemBit"))
@@ -2355,28 +2489,75 @@ static const ymcc::capabilities::oem::InputBinding<OemCatalogRef>& oemUnifiedInp
 }
 """
     prelude += "\n" + oem_constants + catalog_fixture + '\n#include "model_adaptation_log_native.inc"\n'
-    rog_parser=extract(source,"static void rogOemKeyParse(const BYTE* data, size_t len, uint64_t actionGeneration) {")
+    rog_signature=("static void rogOemKeyParse(const BYTE* data, size_t len, uint64_t actionGeneration,\n"
+                   "                           const ymcc::sleeppower::SharedPowerV1& observationPower) {")
+    onex_signature=("static void onexBackParse(const BYTE* data, size_t len, uint64_t actionGeneration,\n"
+                    "                          const ymcc::sleeppower::SharedPowerV1* observationPower = nullptr) {")
+    rog_parser=extract(source,rog_signature)
     rog_constants="\n".join(line for line in source.splitlines() if line.startswith("static constexpr BYTE kRogKeyEvent") or line.startswith("static constexpr ULONGLONG kRogKeyPulseMs"))
     onex_constants="\n".join(line for line in source.splitlines() if line.startswith("static constexpr BYTE kOnexBack"))
-    onex_real_parser=extract(source,"static void onexBackParse(const BYTE* data, size_t len, uint64_t actionGeneration) {")
+    onex_real_parser=extract(source,onex_signature)
     rog_fixture=r"""
 enum class OemProducerId { RogClick, OneX };
+#include "sleep_power_state.h"
+static const ymcc::sleeppower::SharedPowerV1 fixtureOemPower=[] {
+    ymcc::sleeppower::SharedPowerV1 power;
+    power.generation=71;
+    power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    return power;
+}();
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){
+    return ymcc::sleeppower::samePowerRevocation(power,fixtureOemPower);
+}
 static bool oemProducerCurrent(OemProducerId,unsigned long long generation){return generation==71;}
-static struct {uint64_t pulseMask=0;ULONGLONG pulseUntil=0;} g_rogOemKey;
+static struct {uint64_t pulseMask=0;ULONGLONG pulseUntil=0;ymcc::sleeppower::SharedPowerV1 pulsePower;} g_rogOemKey;
 static std::atomic<uint64_t> g_oemKeyMaskRog{0};
 static unsigned rogPublications=0;
-static bool oemProducerPublishRogClick(unsigned long long, BYTE, uint64_t){++rogPublications;return true;}
+static bool oemProducerPublishRogClick(unsigned long long, BYTE, uint64_t,const ymcc::sleeppower::SharedPowerV1& power){if(!sharedPowerLifecycleCurrent(power))return false;++rogPublications;return true;}
 """ + rog_constants + "\n" + rog_parser + r"""
 static struct {ymcc::capabilities::oem::onex::Descriptor desc{true,true,ymcc::capabilities::oem::onex::InitProfile::Apex,true};
-    bool feLatched=false;int state=0;uint64_t auxKeys=0,actionGeneration=71;} g_onexBack;
+    bool feLatched=false,reinitRequested=false;int state=0;uint64_t auxKeys=0,actionGeneration=71;
+    ymcc::sleeppower::SharedPowerV1 reinitStatusPower;} g_onexBack;
 static std::atomic<uint64_t> g_oemKeyMaskHid{0};static std::atomic<int> g_oemBackState{0};
 static unsigned onexReinit=0,onexPublications=0;static uint64_t onexObserved=0;
 static void onexBackRequestReinit(){++onexReinit;}
-static bool oemProducerPublish(OemProducerId,uint64_t,uint64_t,uint64_t observed){++onexPublications;onexObserved=observed;return true;}
+static bool oemProducerPublish(OemProducerId,uint64_t,uint64_t,uint64_t observed,const ymcc::sleeppower::SharedPowerV1*){++onexPublications;onexObserved=observed;return true;}
 """ + onex_constants + "\n" + onex_real_parser + "\n"
+    if args.oem_parser_only:
+        template = ROOT / 'tools/fixtures/log_frequency_oem_parser_rebind.cpp.in'
+        cpp = run / 'oem-parser.cpp'
+        exe = run / 'oem-parser.exe'
+        cpp.write_text(template.read_text(encoding='utf-8').replace('/* PRODUCTION_CONSTANTS */', oem_constants)
+                       .replace('/* EXACT_PARSER_FIXTURE */', rog_fixture), encoding='utf-8')
+        vcvars = pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
+        cmd = (f'call "{vcvars}" >nul && cl /nologo /std:c++20 /EHsc /utf-8 /MT '
+               f'/I"{ROOT / "native"}" /I"{ROOT / "deps/json"}" oem-parser.cpp /Feoem-parser.exe')
+        with (run / 'oem-parser-compile.log').open('wb') as log:
+            compiled = subprocess.run(f'"{os.environ["COMSPEC"]}" /d /c {cmd}', cwd=run,
+                                      stdout=log, stderr=subprocess.STDOUT, timeout=60)
+        if compiled.returncode:
+            print((run / 'oem-parser-compile.log').read_text(encoding='utf-8', errors='replace'))
+            return compiled.returncode
+        result = subprocess.run([exe], cwd=run, timeout=10, capture_output=True)
+        (run / 'oem-parser-result.log').write_bytes(result.stdout + result.stderr)
+        print(result.stdout.decode('utf-8', errors='replace').strip())
+        print(run)
+        return result.returncode
     tests = r"""
 static json checks = json::array();
 static void check(const char* name, bool pass) { checks.push_back({{"name", name}, {"pass", pass}}); }
+static bool virtualFrameHasNoDeliveryProof(const json& row) {
+    const auto& sample = row.at("firstSample");
+    const auto marker = row.find("virtualFrameSampleSchema");
+    if (marker == row.end())
+        return sample.contains("hostSdkDeliveryProven") && sample.at("hostSdkDeliveryProven") == false &&
+               sample.contains("steamConsumptionProven") && sample.at("steamConsumptionProven") == false;
+    return marker->is_number_integer() && *marker == 1 && row.at("schema") == "ymcc.model-adaptation/1" &&
+           row.at("event") == "virtual-adaptation-witness" &&
+           (row.at("category") == "virtual-submit-first-witness" || row.at("category") == "virtual-sdk-first-witness") &&
+           row.at("uniqueKey").at("category") == row.at("category") &&
+           !sample.contains("hostSdkDeliveryProven") && !sample.contains("steamConsumptionProven");
+}
 static json readVirtualStepProducer(const json& row) {
     namespace scope=ymcc::adaptlog::journalScope;
     auto producer=row.at("firstSample").at("producer");
@@ -2407,6 +2588,7 @@ static void reset(const fspath::path& root, const wchar_t* name) {
     g_inputCaptureLog.close(); g_inputCaptureLog.clear();
     g_inputCaptureBytes = 0; g_inputCaptureSampleWrites = 0;
     g_inputCaptureSampleQueue.clear(); g_inputCaptureSampleQueueDrops = 0;
+    g_inputCaptureSampleQueuePending.store(false, std::memory_order_release);
     kLogMaxBytes = 256;
     g_nativeLifecycleFrameWrites = 0; g_nativeDetailWrites = 0;
     g_nativeDetailLastFlushTick = GetTickCount64();
@@ -2436,7 +2618,7 @@ int wmain(int argc, wchar_t** argv) {
     check("virtual-50000-frames-three-first-outcome-samples",rows.size()==4&&virtualAdaptationSelector().selected()==3);
     const auto& sample=rows[1]["firstSample"];
     check("virtual-frame-sample-preserves-exact-source-and-request",sample["source"]["pad"]["buttons"]==4096&&sample["source"]["pad"]["ltByte"]==128&&sample["replayRequest"]["buttons"]==4096&&sample["commandSequence"]==300&&rows[1]["uniqueKey"]["identity"]["hostInstanceId"]=="Host-before-call");
-    check("virtual-transport-auth-not-logged-and-external-proof-false",sample.dump().find("must-not-retain-this")==std::string::npos&&!sample["replayRequest"].contains("startupNonce")&&!sample["nativeReceiptJson"].contains("frameReplyBinding")&&sample["hostSdkDeliveryProven"]==false&&sample["steamConsumptionProven"]==false);
+    check("virtual-transport-auth-not-logged-and-external-proof-false",sample.dump().find("must-not-retain-this")==std::string::npos&&!sample["replayRequest"].contains("startupNonce")&&!sample["nativeReceiptJson"].contains("frameReplyBinding")&&virtualFrameHasNoDeliveryProof(rows[1]));
     check("virtual-stage-original-power-retained",readVirtualStepProducer(rows[0]).at("powerGeneration")==22);
     check("virtual-independent-budget-and-no-per-write-rescan",virtualAdaptationStatus()["maxBytes"]==8ull*1024*1024&&virtualAdaptationJournal().status()["journalReadScans"]<=1);
     ymcc::virtualAdaptation::FrameSelector bounded;unsigned selected=0;
@@ -2448,7 +2630,7 @@ int wmain(int argc, wchar_t** argv) {
         auto sdkStamp=stamp;sdkStamp.neutral=false;sdkStamp.accepted=true;
         virtualAdaptationFrameReceipt(sdkStamp,json::object(),wire,"bridge-request",reply);
         auto bridged=readRows(L"virtual-adaptation.log");
-        check("virtual-actual-Host-SDK-first-witness-survives-native-sampler",bridged.size()==5&&bridged.back()["category"]=="virtual-sdk-first-witness"&&bridged.back()["firstSample"]["nativeReceiptJson"]["sdkFirstWitnesses"]==reply["sdkFirstWitnesses"]&&bridged.back()["firstSample"]["hostSdkDeliveryProven"]==false);
+        check("virtual-actual-Host-SDK-first-witness-survives-native-sampler",bridged.size()==5&&bridged.back()["category"]=="virtual-sdk-first-witness"&&bridged.back()["firstSample"]["nativeReceiptJson"]["sdkFirstWitnesses"]==reply["sdkFirstWitnesses"]&&virtualFrameHasNoDeliveryProof(bridged.back()));
         reply["sdkFirstWitnesses"]=json::array();reply["sdkFirstWitnessCoverage"]={{"dropped",1},{"emissionFailures",0}};
         virtualAdaptationFrameReceipt(sdkStamp,json::object(),wire,"gap-1",reply);
         reply["sdkFirstWitnessCoverage"]["dropped"]=2;
@@ -2756,11 +2938,14 @@ int wmain(int argc, wchar_t** argv) {
     inputCaptureDrainQueuedSamples();
     const auto imuRows = readRows(L"input-capture.jsonl");
     check("family-imu-writer-preserves-values-and-sample-batching", imuRows.size() == 16 && g_inputCaptureSampleWrites == 16 && imuRows.front()["dps"]["x"] == 0 && imuRows.back()["dps"]["x"] == 15);
-    check("sample-writer-pid-preserves-sample-values", imuRows.front()["writerPid"] == GetCurrentProcessId());
-    inputCaptureAppend({{"kind","identity-fixture"},{"pid",12345},{"writerPid",0},{"t",98765}});
+    const auto& captureWriterBirth = ymcc::sleepfactlog::writerCreation100nsJson();
+    check("sample-writer-identity-preserves-sample-values", captureWriterBirth.is_string() &&
+        imuRows.front()["writerPid"] == GetCurrentProcessId() && imuRows.front().value("writerProcessCreation100ns", json()) == captureWriterBirth);
+    inputCaptureAppend({{"kind","identity-fixture"},{"pid",12345},{"writerPid",0},{"writerProcessCreation100ns","1"},{"t",98765}});
     const auto identitySample = readRows(L"input-capture.jsonl").back();
-    check("sample-writer-pid-does-not-relabel-business-pid-or-producer-time",
-        identitySample["writerPid"] == GetCurrentProcessId() && identitySample["pid"] == 12345 && identitySample["t"] == 98765);
+    check("sample-writer-identity-does-not-relabel-business-pid-or-producer-time",
+        identitySample["writerPid"] == GetCurrentProcessId() && identitySample.value("writerProcessCreation100ns", json()) == captureWriterBirth &&
+        identitySample["pid"] == 12345 && identitySample["t"] == 98765);
     check("sample-kind-policy-does-not-batch-lifecycle-events", ymcc::logging::inputSampleKind("sample") && ymcc::logging::inputSampleKind("controller-family-imu") && !ymcc::logging::inputSampleKind("stop") && !ymcc::logging::inputSampleKind("worker-exception"));
     reset(root,L"capture-interrupted-tail");kLogMaxBytes=1024*1024;
     const std::string captureBroken="{\"kind\":\"old-fragment\",\"value\":";
@@ -2935,6 +3120,13 @@ int wmain(int argc, wchar_t** argv) {
     bool survived = true;
     try { appendNativeLifecycleLog("app-exit-ipc", {{"fixture", true}}); } catch(...) { survived = false; }
     check("writer-failure-never-changes-caller-control-flow", survived && !g_nativeLifecycleLog.is_open());
+    if (ymcc::logging::nativeLogFailureEvidence().eventFailurePending.load(std::memory_order_acquire)) {
+        reset(root,L"screen-writer-recovery-precondition");
+        const auto epoch=ymcc::logging::nativeLogFailureEvidence().recoveryEpoch();
+        appendNativeLifecycleLog("app-exit-ipc", {{"fixtureRecovery", true}});
+        check("resident-append-recovers-previous-case-before-screen-steady-test",readRows(L"native-lifecycle.log").size()==1&&
+              ymcc::logging::nativeLogFailureEvidence().recoveryEpoch()>epoch);
+    }
     reset(root,L"screen-off-fast-producer");kLogMaxBytes=5*1024*1024;++g_powerGeneration;
     json borrowed={{"available",true},{"cursorFallbackQueries",1}};
     logScreenTouchpadObservation("screenTouchpads.get","steamdeck",borrowed);
@@ -3219,13 +3411,16 @@ int wmain(int argc, wchar_t** argv) {
     reset(root,L"rog-adaptation");kLogMaxBytes=1024*1024;
     g_machineIdentity.manufacturer="ASUSTeK";g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAlly";
     const BYTE unknown[]={0x5A,0x77};const auto previousTypes=modelAdaptationSignals().status()["knownTypes"];
-    rogOemKeyParse(unknown,sizeof(unknown),70);modelAdaptationFlush();
+    rogOemKeyParse(unknown,sizeof(unknown),70,fixtureOemPower);modelAdaptationFlush();
     check("adaptation-ROG-stale-source-not-promoted",modelAdaptationSignals().status()["knownTypes"]==previousTypes&&!fspath::exists(fspath::path(g_testRoot)/L"model-adaptation.log"));
-    for(unsigned i=0;i<5000;++i)rogOemKeyParse(unknown,sizeof(unknown),71);
+    auto stalePower=fixtureOemPower;++stalePower.suspendSerial;
+    rogOemKeyParse(unknown,sizeof(unknown),71,stalePower);modelAdaptationFlush();
+    check("adaptation-ROG-stale-power-not-promoted",modelAdaptationSignals().status()["knownTypes"]==previousTypes&&!fspath::exists(fspath::path(g_testRoot)/L"model-adaptation.log"));
+    for(unsigned i=0;i<5000;++i)rogOemKeyParse(unknown,sizeof(unknown),71,fixtureOemPower);
     modelAdaptationFlush();auto rows=readRows(L"model-adaptation.log");
     check("adaptation-ROG-unknown-one-raw-type-no-business-publication",rows.size()==1&&rows[0]["firstSample"]["mappingFound"]==false&&rogPublications==0&&rows[0]["firstSample"]["firstRawReportHex"]=="5a77");
     check("adaptation-ROG-unknown-no-resident-input-flood",readRows(L"native-lifecycle.log").empty());
-    const BYTE known[]={0x5A,kRogKeyEventAc};rogOemKeyParse(known,sizeof(known),71);modelAdaptationFlush();
+    const BYTE known[]={0x5A,kRogKeyEventAc};rogOemKeyParse(known,sizeof(known),71,fixtureOemPower);modelAdaptationFlush();
     rows=readRows(L"model-adaptation.log");
     check("adaptation-ROG-mapped-parser-retains-publication",rows.size()==2&&rogPublications==1&&g_oemKeyMaskRog.load()==kOemBitAc&&rows[1]["firstSample"]["mappingFound"]==true);
     }
@@ -3266,7 +3461,29 @@ static void episodeLogProbe(ymcc::VirtualStartProtection& protection,unsigned lo
     }
 }
 """
-    code = prelude + steam_log_projection + "\n\n" + "\n\n".join(functions) + "\nstatic json fanToggle(const json& a) " + fan_body + "\nstatic void familyImuLog(double gx, double gy, double gz, double ax, double ay, double az) {\n" + "struct Context { unsigned long long power=1, rawGeneration=1; }; struct Sample { Context context; unsigned long long capturedAt=0; } value; const auto* controllerMotion=&value; const auto now=GetTickCount64();\n" + family_log + "\n}\n" + inspection_log + "\n" + decky_log + "\n" + screen_log + "\n" + rog_fixture + "\n" + tests
+    if device_change_writer:
+        marker = '    // REQUIRED default-log contract for sleep repair; no frequent log opt-in.'
+        assert tests.count(marker) == 1
+        tests = tests.replace(marker, r'''    reset(root, L"sleep-device-typed-routing");
+    sgRecordDeviceChange(7, false, 0, false, true, false, true);
+    sgRecordDeviceChange(32768, false, 0, false, true, false, false);
+    sgRecordDeviceChange(32772, false, 0, false, true, false, false);
+    sgRecordDeviceChange(7, false, 35, true, true, false, true);
+    const auto typedFacts = readRows(L"sleep-facts.log");
+    check("typed-device-facts-remain-resident-with-detail-off", readRows(L"native-detail.log").empty() && typedFacts.size()==3 &&
+          typedFacts.at(0).at("details").at("code")==32768 && typedFacts.at(1).at("details").at("code")==32772 &&
+          typedFacts.at(2).at("details").at("standbyAgeEligible")==true);
+    g_domainLogEnabled[1]=true;
+    sgRecordDeviceChange(7, false, 0, false, true, false, true);
+    sgRecordDeviceChange(7, false, 35, false, true, false, true);
+    const auto typedDetail = readRows(L"native-detail.log");
+    check("typed-device-compact-and-inline-samples-stay-in-detailed-file", typedDetail.size()==2 &&
+          typedDetail.at(0).at("event")=="sleep-device-tree-sample" && typedDetail.at(0).at("idleDetailsV1")==1 &&
+          !typedDetail.at(0).contains("details") && typedDetail.at(1).at("details").at("standbyAgeMs")==35 &&
+          readRows(L"native-lifecycle.log").empty() && readRows(L"sleep-facts.log")==typedFacts);
+''' + marker)
+    bound_writers = classifier_helpers + functions + ([device_change_writer] if device_change_writer else [])
+    code = prelude + steam_log_projection + "\n\n" + "\n\n".join(bound_writers) + "\nstatic json fanToggle(const json& a) " + fan_body + "\nstatic void familyImuLog(double gx, double gy, double gz, double ax, double ay, double az) {\n" + "struct Context { unsigned long long power=1, rawGeneration=1; }; struct Sample { Context context; unsigned long long capturedAt=0; } value; const auto* controllerMotion=&value; const auto now=GetTickCount64();\n" + family_log + "\n}\n" + inspection_log + "\n" + decky_log + "\n" + screen_log + "\n" + rog_fixture + "\n" + tests
     code = code.replace("static json fanToggle",episode_log_probe+"static json fanToggle",1)
 
     if args.case == "aya-keyboard-source":
@@ -3414,7 +3631,11 @@ int wmain(int argc,wchar_t**argv){
         result = subprocess.run(run_args, cwd=run, capture_output=True, text=True, errors="replace")
         (run / "result.json").write_text(result.stdout, encoding="utf-8")
         if result.stderr: (run / "stderr.log").write_text(result.stderr, encoding="utf-8")
-        report = json.loads(result.stdout)
+        try:
+            report = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Native log fixture exit {result.returncode}; invalid report in {run / 'result.json'}; "
+                               f"stderr: {result.stderr.strip()}") from exc
         producer_exit_code=result.returncode
         report["executedThisRun"]=True
     else:
@@ -3437,20 +3658,27 @@ int wmain(int argc,wchar_t**argv){
     current_bytes = source_path.read_bytes()
     current_source = current_bytes.decode("utf-8-sig").replace("\r\n", "\n")
     bound_functions = functions
-    if aya_prepared_writer:
+    if prepared_writer:
         bound_functions = functions[:7] + [extract(source,"static void appendNativeLifecyclePrepared(const char* event,const json& detail,bool baseEvent,const std::string* encoded) {"),
             extract(source,"static void appendNativeLifecycleLog(const char* event, const json& observed) {")] + functions[8:]
-    stable_functions = all(extract(current_source, f[:f.index("{")].strip() + " {") == f for f in bound_functions)
+    stable_functions = all(extract(current_source, f[:f.index("{")].strip() + " {") == f for f in classifier_helpers + bound_functions)
+    if device_change_writer:
+        stable_functions = stable_functions and extract(current_source, device_change_selector) == device_change_writer
     stable_fan = extract(current_source, 'ipc_on("fanLog.setEnabled", [](const json& a) -> json {') == fan
     current_family = extract(current_source, "        if (controllerMotion) {")
     stable_family = extract(current_family, "if (g_sensorDetailLogging.load(std::memory_order_acquire)) {") == family_log
+    add_rotated = extract(source, 'auto addRotated = [&](const std::wstring& base) {')
+    detail_export = ('addRotated(appDir + L"\\\\native-detail.log");' in source or
+                     'const auto nativeDetailLogPath = appDir + L"\\\\native-detail.log";\n        addRotated(nativeDetailLogPath);' in source)
     static_checks = {
         "identity-observation-helper-called-after-selected-update": identity_observer.index("g_hidHidePhysicalIdentity = resolved;") < identity_observer.index("hidHideLogPhysicalIdentityObservation(resolved, resolvedGeneration, changed, generationNotification);"),
         "identity-observer-stable-during-selftest": extract(current_source, "static void hidHideObserveRawInputDevice(HANDLE rawDevice) {") == identity_observer,
         "identity-detail-off-gates-before-json": extract(source,"static void hidHideLogPhysicalIdentityObservation(").index('if (!changed && (!selectedChanged || !domainLogEnabled("virtual"))) return;') < extract(source,"static void hidHideLogPhysicalIdentityObservation(").index('appendNativeLifecycleLog('),
         "wake-truth-gated-before-json-construction": wake.index('if (!domainLogEnabled("virtual")) return;') < wake.index('appendDomainLog('),
         "mirror-gated-before-string-allocation": mirror.index('if (!domainLogEnabled("gyro") && !domainLogEnabled("virtual")) return;') < mirror.index('std::string name'),
-        "detail-export-includes-active-and-rotated": 'addRotated(appDir + L"\\\\native-detail.log");' in source,
+        "detail-export-includes-active-and-rotated": detail_export and all(
+            call in add_rotated for call in ('addFile(base);', 'addFile(base + L".1");',
+                                             'addFile(base + L".prev");', 'addFile(base + L".previous");')),
         "export-flushes-pending-detail-batch": 'flushNativeLifecycleLogs(); // export includes the latest partial detail batch' in source,
         "bus-transition-helper-used-in-production": 'busRateLogState.closeWindow(static_cast<unsigned long long>(busWindowMs),readyPower,evidenceRateFlags)' in source and 'else if (window.transition) {' in source,
         "periodic-bus-samples-have-separate-name": 'appendNativeLifecycleLog("input-capture-bus-rate-sample", rateEvidence(true));' in source,
@@ -3464,7 +3692,7 @@ int wmain(int argc,wchar_t**argv){
         "sleep-post-action-read-labels-preserved": all(x in (ROOT/"native/sleep_recovery_auto.h").read_text(encoding="utf-8-sig") for x in ('inspect(gen,"reconcile-postflight")','inspect(gen,"input-postflight")')),
         "sleep-pre-action-labels-preserved": all(x in inspection_source for x in ('"input-preflight"','"reconcile-preflight"','"native-return-preflight"','"suspend-baseline"')),
     }
-    onex_parser=extract(source,"static void onexBackParse(const BYTE* data, size_t len, uint64_t actionGeneration) {")
+    onex_parser=extract(source,onex_signature)
     static_checks.update({
         "virtual-sample-bound-before-actual-request-and-observed-after": source.index("virtualEvidenceStamp.captureBinding") < source.index('accepted = frameTextReady') < source.index("virtualAdaptationFrameReceipt(virtualEvidenceStamp"),
         "virtual-no-extra-submit-in-observer": "inputHostRequest" not in (ROOT/"native/virtual_adaptation_log_native.inc").read_text(encoding="utf-8"),
@@ -3472,8 +3700,8 @@ int wmain(int argc,wchar_t**argv){
         "episode-log-block-no-protection-view-or-new-clock": "g_virtualStartProtection" not in episode_log_block and "GetTickCount64" not in episode_log_block and "inputHostStartProtectionNow" not in episode_log_block,
         "episode-log-builder-has-no-new-os-query": "GetProcessTimes" not in extract(source,"static json inputHostRecoveryEpisodeLogRecord(") and "writerIdentity()" in extract(source,"static json inputHostRecoveryEpisodeLogRecord("),
         "episode-log-builder-only-called-for-accepted-reset": source.count("inputHostRecoveryEpisodeLogRecord(")==2 and extract(source,"static void inputHostRecoveryMaintenanceTick() {").index("g_inputHostRecoveryIntentReset.exchange") < extract(source,"static void inputHostRecoveryMaintenanceTick() {").index("inputHostRecoveryEpisodeLogRecord("),
-        "adaptation-OneX-parser-bound-to-source": extract(current_source,"static void onexBackParse(const BYTE* data, size_t len, uint64_t actionGeneration) {")==onex_real_parser,
-        "adaptation-ROG-parser-bound-to-source": extract(current_source,"static void rogOemKeyParse(const BYTE* data, size_t len, uint64_t actionGeneration) {")==rog_parser,
+        "adaptation-OneX-parser-bound-to-source": extract(current_source,onex_signature)==onex_real_parser,
+        "adaptation-ROG-parser-bound-to-source": extract(current_source,rog_signature)==rog_parser,
         "adaptation-tap-after-current-source-guard": onex_parser.index("!oemProducerCurrent") < onex_parser.index("modelAdaptationOnexReport") < onex_parser.index("inputFrame"),
         "adaptation-export-file-and-status": 'addFile(dataDir + L"\\\\model-adaptation.log");' in source and 'availability["modelAdaptation"]=modelAdaptationStatus();' in source,
         "adaptation-observer-no-disk": "Journal().record" not in extract((ROOT/"native/model_adaptation_log_native.inc").read_text(encoding="utf-8"),"static void modelAdaptationObserveRecord(const char* event,const json& detail) noexcept {"),

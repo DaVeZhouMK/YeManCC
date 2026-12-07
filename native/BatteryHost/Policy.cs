@@ -13,9 +13,10 @@ internal sealed record FirmwarePair(int BoardId,int Firmware);
 internal sealed record FirmwareGate(string Kind,int MajorMin,int MinorMin,string? Bios,int EcMajor,int EcMinor,FirmwarePair[]? Pairs);
 internal sealed record Route(string RouteId,string Family,string Kind,MatchRule Identity,FirmwareGate FirmwareGate,int Min)
 {
+    public int[]? DiscreteChoices {get;init;}
     public bool Software => Kind == "software-bypass-threshold";
     public bool Fixed => Kind == "firmware-fixed";
-    public int[] Choices => Fixed ? [80,100] : Enumerable.Range(Math.Max(Min,50)/5, (100-Math.Max(Min,50))/5+1).Select(x=>x*5).ToArray();
+    public int[] Choices => DiscreteChoices is not null ? (int[])DiscreteChoices.Clone() : Fixed ? [80,100] : Enumerable.Range(Math.Max(Min,50)/5, (100-Math.Max(Min,50))/5+1).Select(x=>x*5).ToArray();
 }
 internal static class Policy
 {
@@ -27,7 +28,8 @@ internal static class Policy
         using var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("YeManBatteryHost.battery-routes.json")!;
         using var buffer=new MemoryStream();stream.CopyTo(buffer);var bytes=buffer.ToArray();
         using var doc=JsonDocument.Parse(bytes);
-        Routes=doc.RootElement.EnumerateArray().Select(x=>new Route(x.GetProperty("route").GetString()!,x.GetProperty("family").GetString()!,x.GetProperty("kind").GetString()!,x.GetProperty("identity").Deserialize<MatchRule>(Json)!,x.GetProperty("firmwareGate").Deserialize<FirmwareGate>(Json)!,x.GetProperty("min").GetInt32())).ToArray();
+        Routes=doc.RootElement.EnumerateArray().Select(x=>new Route(x.GetProperty("route").GetString()!,x.GetProperty("family").GetString()!,x.GetProperty("kind").GetString()!,x.GetProperty("identity").Deserialize<MatchRule>(Json)!,x.GetProperty("firmwareGate").Deserialize<FirmwareGate>(Json)!,x.GetProperty("min").GetInt32())
+            {DiscreteChoices=x.TryGetProperty("choices",out var choices)?choices.Deserialize<int[]>(Json):null}).ToArray();
         capabilityRoutes=YeManFanBackend.Capabilities.HcBatteryCapabilityCatalog.Bind(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)),Routes,r=>r.RouteId,r=>r.Identity.DeviceClass);
     }
     static string Norm(string value)=>value.Trim().ToUpperInvariant();

@@ -11,7 +11,18 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef YMCC_FIXTURE_WIN4_LEGACY_REPLAY
+#include <atomic>
+#include <mutex>
+#endif
 #include "virtual_target_return_session.h"
+#ifdef YMCC_FIXTURE_SESSION_END
+#include "input_host_shared_power.h"
+#endif
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+#include "input_host_remote_power.h"
+#include "session-remote-peer.inc"
+#endif
 // Product execution may reach only Environment ports. Session above retains
 // real private file APIs; these fences catch accidental new direct OS/device IO.
 #define DeviceIoControl forbidden_DeviceIoControl
@@ -24,6 +35,11 @@
 #include "win5_ps_return_reclaim_pnp.h"
 #include "win5_ps_return_reclaim_claim.h"
 #include "win5_ps_legacy_setupapi_reader.h"
+#include "elite_target_return_witness.h"
+#include "elite_target_return_reclaim.h"
+#ifdef YMCC_FIXTURE_WIN4_LEGACY_REPLAY
+#include "virtual_target_return_pnp_absence.h"
+#endif
 namespace tr=ymcc::targetReturn;namespace cold=tr::coldExecution;using J=nlohmann::json;
 namespace timeline=tr::psPnpTimeline;
 namespace reclaimPnp=tr::psReclaimPnp;
@@ -99,7 +115,7 @@ enum class Fact {Proven,Alive,Unknown};
 struct Environment {
     std::wstring directory,file;std::string binding;std::unique_ptr<tr::Session> session;
     bool active=true,ancestry=true,visibilityKnown=true,apply=true,ack=true,throwVisibility=false;
-    bool win5Off=false,exactWin5=false,refreshAccepted=true,dropPsOnRefresh=false,requireRootDutyForRefresh=false;
+    bool win5Off=false,exactWin5=false,knownWin4=false,refreshAccepted=true,dropPsOnRefresh=false,requireRootDutyForRefresh=false;
     std::string persona="disabled";
     std::wstring reclaimWitnessFile;
     std::string reclaimBoot;
@@ -240,7 +256,7 @@ struct Environment {
     }
     std::unique_ptr<ReclaimLease> acquireWin5PsReclaim(const tr::Obligation& candidate){
         ++reclaimRequests;
-        if(reclaim==Reclaim::Unavailable||!cold::win5PsTargetReclaimRequest(persona,exactWin5)||
+        if(reclaim==Reclaim::Unavailable||!cold::psColdTargetReclaimRequest(persona,exactWin5||knownWin4,exactWin5)||
             !candidate.acceptedPsPin||(!reclaimTrustsCensusCaller&&!exactPinnedTargetSeen(*candidate.acceptedPsPin)))return {};
         if(reclaimRequiresCreateWitness){
             const auto proof=tr::load(reclaimWitnessFile,binding,tr::RecordRole::PsWitness);
@@ -330,6 +346,9 @@ struct Environment {
 };
 J observation;
 void runCase(const std::string& name,const std::function<void()>& body){if(!onlyAlgorithmCase.empty()&&name!=onlyAlgorithmCase)return;active=name;observation=J::object();const auto old=assertions;const auto count=failures.size();try{body();}catch(const std::exception& e){check(false,(std::string("fixture-exception:")+e.what()).c_str());}observation["name"]=name;observation["assertions"]=assertions-old;observation["failures"]=failures.size()-count;cases.push_back(observation);}
+#ifdef YMCC_FIXTURE_WIN4_LEGACY_REPLAY
+#include "win4-legacy-replay.inc"
+#endif
 void normalCase(const std::string& name,const std::function<void(Environment&)>& setup,cold::Reason reason,bool clean,unsigned unhide=0,bool preserve=false,const std::function<void(const Environment&)>& verify={}){runCase(name,[&]{Environment env;const auto o=origin();env.addPath(o);setup(env);const auto before=encoded(*env.session->record()),disk=read(env.file);const auto result=cold::run(env);check(result.reason==reason,"actual reason matches proof/settlement outcome");check(result.clean()==clean,"actual clean state matches committed duties");check(env.unhideCalls==unhide,"only bounded exact owned unhide attempted");if(preserve){check(encoded(*env.session->record())==before,"rejected proof leaves actual Session record unchanged");check(read(env.file)==disk,"rejected proof leaves actual file unchanged");}env.verifySafety();observation=env.observe(result);if(verify)verify(env);});}
 constexpr char visibilityUnknownName[]="guard/visibility-unknown";
 constexpr char win5PsColdOffName[]="win5/ps-edge-cold-off-physical-return";
@@ -439,13 +458,455 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
         stuckTargets.push_back({{"oldPersona",oldMode},{"resumed",env.observe(result)}});
     }
     observation["stuckTargetsAcrossSwitches"]=std::move(stuckTargets);
+
+    // The offline SteamDeck run left its SDK owner row and one target-only debt,
+    // but all USB/IP devnodes vanished once the recorded Host exited.
+    J steamDeckOff=J::array();
+    for(const auto second:{Fact::Proven,Fact::Alive,Fact::Unknown}){
+        Environment env;
+        env.persona="disabled";
+        const auto prior=origin("vm-steamdeck-dead-owner-row","steamdeck",false);
+        env.addTarget(prior);env.reopen();
+        const auto bytes=read(env.file);const auto revision=env.revision();
+        env.target=second;env.transientAbsentAt=1;
+        const auto result=cold::run(env);
+        check(env.targetCalls==2&&!env.reclaimWrites&&!env.unhideCalls&&!env.refreshCalls,
+            "SteamDeck OFF confirms absence without attempting device or physical-path removal");
+        if(second==Fact::Proven){
+            check(result.clean()&&env.consumeOrigins==1&&env.revision()==revision+1&&
+                env.session->record()->obligations.empty(),"dead SDK metadata is not itself a present SteamDeck target");
+            env.reopen();
+            check(cold::run(env).clean()&&env.consumeOrigins==1&&env.revision()==revision+1,
+                "subsequent OFF does not settle the retired SteamDeck origin again");
+        }else{
+            check(!result.clean()&&result.reason==cold::Reason::TargetAbsenceUnproven&&
+                !env.consumeOrigins&&env.revision()==revision&&read(env.file)==bytes,
+                "a late or unknown SteamDeck target retains the exact old debt");
+        }
+        steamDeckOff.push_back({{"secondRead",second==Fact::Proven?"absent":second==Fact::Alive?"present":"unknown"},
+            {"result",env.observe(result)}});
+    }
+    observation["steamDeckOffAfterDeadOwner"]=std::move(steamDeckOff);
+
+    // R2 stock-SDK residue and same-boot replacement: both creators used the
+    // same nodes and index. The ledger and CLI guard inputs are modeled here.
+    constexpr auto eliteRoot="SWD\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\HM_0000";
+    constexpr auto eliteChild="HID\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\1&74102611&0&0000";
+    J eliteOff=J::array();
+    for(const bool reused:{false,true}){
+        Environment env;
+        auto prior=origin("vm-elite-r2-dead-sdk-writer","elite",false);
+        prior.host={1180,"134409051570662080"};
+        env.addTarget(prior);env.reopen();
+        const auto bytes=read(env.file);const auto revision=env.revision();
+        env.target=Fact::Alive;
+        if(reused)env.cli=Fact::Alive;
+        const auto result=cold::run(env);
+        check(!result.clean()&&result.reason==(reused?cold::Reason::CliWriterUnproven:cold::Reason::TargetAbsenceUnproven),
+            "an Elite residue blocks OFF even after creator death; a competing writer is an earlier veto");
+        check(!env.reclaimRequests&&!env.reclaimWrites&&!env.consumeOrigins&&!env.unhideCalls&&!env.refreshCalls&&
+            env.revision()==revision&&read(env.file)==bytes&&env.persona=="disabled",
+            "an unqualified Elite residue or same-ID writer cannot authorize uninstall or clear its old duty");
+        check(env.targetCalls==(reused?0u:1u),"the competing writer is rejected before the cold PnP census");
+        eliteOff.push_back({{"provenance",reused?"stock-sdk-real-replacement-modeled-writer-veto":"stock-sdk-r2-observed"},
+            {"root",eliteRoot},{"child",eliteChild},{"transportIndex",0},
+            {"oldCreator",{{"pid",1180},{"birth100ns","134409051570662080"}}},
+            {"replacementCreator",reused?J{{"pid",2336},{"birth100ns","134409057695551272"}}:J(nullptr)},
+            {"result",env.observe(result)}});
+    }
+    observation["eliteOffAfterDeadOwner"]=std::move(eliteOff);
+
+    namespace elite=tr::eliteWitness;
+    const auto scope=elite::scope(eliteRoot,"HM_0000",0);
+    need(scope.has_value(),"SDK observed Elite root, token and index agree");
+    // Times are the guest's exported millisecond values expressed in FILETIME.
+    // Dispatch bounds below are fixture inputs, not observed YMCC requests.
+    const elite::DeviceTimes oldRoot={134409050812850000ULL,134409050814610000ULL,134409051575840000ULL};
+    const elite::DeviceTimes oldChild={134409051575620000ULL,134409051575620000ULL,134409051576350000ULL};
+    const elite::DeviceTimes newRoot={oldRoot.firstInstall,oldRoot.lastInstall,134409057707870000ULL};
+    const elite::DeviceTimes newChild={134409057707700000ULL,134409057707700000ULL,134409057708450000ULL};
+    struct Reader {
+        const elite::Scope& scope;
+        std::string childId;
+        elite::DeviceTimes rootTimes,childTimes;
+        bool extra=false,missingArrival=false,changed=false;
+        unsigned locations=0;
+        ULONGLONG now() const {return 0;}
+        bool started(DEVINST) const {return true;}
+        std::string id(DEVINST node) const {return node==52?childId:std::string{};}
+        CONFIGRET locate(const std::wstring&,DEVINST& out){out=(++locations%2==0&&changed)?53:51;return CR_SUCCESS;}
+        bool exactId(DEVINST node,const std::wstring& expected) const {
+            return expected==std::wstring(node==51?scope.root.begin():childId.begin(),node==51?scope.root.end():childId.end());
+        }
+        CONFIGRET parent(DEVINST,DEVINST& out) const {out=51;return CR_SUCCESS;}
+        CONFIGRET child(DEVINST node,DEVINST& out) const {if(node!=51)return CR_NO_SUCH_DEVNODE;out=52;return CR_SUCCESS;}
+        CONFIGRET sibling(DEVINST,DEVINST& out) const {if(!extra)return CR_NO_SUCH_DEVNODE;out=54;return CR_SUCCESS;}
+        std::string text(DEVINST,const DEVPROPKEY&) const {return "MSHIDUMDF";}
+        timeline::Stamp stamp(DEVINST node,const DEVPROPKEY& key) const {
+            const auto& t=node==51?rootTimes:childTimes;
+            return key.pid==elite::lastArrivalKey.pid
+                ?(missingArrival?timeline::Stamp{}:timeline::Stamp{CR_SUCCESS,t.lastArrival})
+                :timeline::Stamp{CR_SUCCESS,key.pid==timeline::firstInstallKey.pid?t.firstInstall:t.lastInstall};
+        }
+    } reader{*scope,eliteChild,oldRoot,oldChild};
+    const auto old=elite::readPresent(reader,*scope);
+    const auto oldAgain=elite::readPresent(reader,*scope);
+    check(old&&elite::withinCreate(old->fingerprint,134409051570662080ULL,134409051571000000ULL,134409051580000000ULL),
+        "both observed arrivals qualify within the modeled old create window despite a reused root installation");
+    need(old.has_value(),"R2 exact PnP observations give a fingerprint");
+    check(elite::sameIncarnation(old->fingerprint,old,oldAgain),"two stable complete reads corroborate the old incarnation");
+    reader.rootTimes=newRoot;reader.childTimes=newChild;
+    const auto next=elite::readPresent(reader,*scope);
+    check(next&&elite::withinCreate(next->fingerprint,134409057695551272ULL,134409057697000000ULL,134409057711000000ULL),
+        "the replacement is a valid new incarnation on the same SDK scope");
+    check(!elite::sameIncarnation(old->fingerprint,old,next)&&!elite::sameIncarnation(old->fingerprint,next,next),
+        "same IDs, slot and root install timestamps cannot substitute for the old arrival and child generation");
+    check(!elite::withinCreate(old->fingerprint,134409057695551272ULL,134409057697000000ULL,134409057711000000ULL),
+        "a later create reply cannot borrow timestamps of the old arrival");
+    check(!elite::scope(eliteRoot,"HM_0000",1)&&!elite::scope(eliteRoot,"HM_1234",0)&&!elite::scope(win5Root,"HM_0000",0),
+        "mismatched token or slot and physical roots do not enter the Elite reader");
+    reader.extra=true;
+    check(!elite::readPresent(reader,*scope),"unknown extra child on the root refuses partial ownership");
+    reader.extra=false;reader.missingArrival=true;
+    check(!elite::readPresent(reader,*scope),"an unreadable arrival timestamp cannot become an install witness");
+    reader.missingArrival=false;reader.changed=true;reader.locations=0;
+    check(!elite::readPresent(reader,*scope),"a root which relocates during the scan cannot yield a fingerprint");
+
+    Environment published;
+    auto oldOrigin=origin("vm-elite-witness-old","elite",false);
+    oldOrigin.host={1180,"134409051570662080"};
+    auto replacement=origin("vm-elite-witness-replacement","elite",false);
+    replacement.host={2336,"134409057695551272"};
+    const std::string boot="windows-volatile-v2|{00000000-0000-0000-0000-000000000001}";
+    const elite::CreateProof oldProof{old->fingerprint,"80970624BCF84DE5BD72E8E2B26E7DDE",boot,1};
+    need(next.has_value(),"qualified replacement fingerprint required");
+    const elite::CreateProof newProof{next->fingerprint,"7A63D8D760464E89ABBDF55E6662E45B",boot,2};
+    reader.changed=false;reader.rootTimes=oldRoot;reader.childTimes=oldChild;
+    unsigned ownerReads=0;
+    bool changeOwner=false,retire=false;
+    const auto collect=[&]{
+        ownerReads=0;
+        return elite::capture([&]() -> std::optional<elite::SdkOwner> {
+            ++ownerReads;
+            return elite::SdkOwner{changeOwner&&ownerReads==2?newProof.ownerToken:oldProof.ownerToken,*scope};
+        },reader,[&]{return !(retire&&ownerReads>0);},134409051570662080ULL,134409051571000000ULL,
+            boot,1,[]{return 134409051580000000ULL;});
+    };
+    check(collect()==oldProof&&ownerReads==2,"accepted Elite capture must bind both observations of the same live owner");
+    changeOwner=true;
+    check(!collect()&&ownerReads==2,"same root and slot cannot save a witness after the owner token changes");
+    changeOwner=false;retire=true;
+    check(!collect()&&ownerReads==1,"retired capture stops before the endpoint read and cannot publish");
+    const auto& exactScope=oldProof.fingerprint.endpoint;
+    const auto observeOld=[&](elite::RetiredOwnerCensus& scan){
+        return scan.observe(oldProof.ownerToken,oldOrigin.host,exactScope.token,exactScope.index,exactScope.root,true);
+    };
+    elite::RetiredOwnerCensus alone(oldProof,oldOrigin.host);
+    check(alone.observe(newProof.ownerToken,replacement.host,"HM_0001",1,
+          "SWD\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\HM_0001",true)&&
+          !alone.complete(true,ERROR_FILE_NOT_FOUND)&&observeOld(alone)&&alone.complete(true,ERROR_FILE_NOT_FOUND),
+        "retired owner requires the exact historical row; an unrelated complete row does not block it");
+    check(!alone.complete(false,ERROR_FILE_NOT_FOUND)&&!alone.complete(true,ERROR_SEM_TIMEOUT)&&
+          !alone.complete(true,ERROR_ACCESS_DENIED),"partial census, held owner pipe, and unknown absence each refuse");
+    check(!observeOld(alone)&&!alone.complete(true,ERROR_FILE_NOT_FOUND),"repeated historical owner row is ambiguous");
+    const auto otherRoot="SWD\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\HM_0001";
+    const tr::ProcessIdentity reusedPid{oldOrigin.host.pid,replacement.host.creationTime};
+    struct OwnerConflict { const char* name; std::string owner; tr::ProcessIdentity process;
+        std::string token; std::uint32_t index; std::string root; bool eliteUmdf; };
+    const OwnerConflict conflicts[]={
+        {"same root, different token and index",newProof.ownerToken,replacement.host,"HM_0001",1,exactScope.root,true},
+        {"same token, different root and index",newProof.ownerToken,replacement.host,exactScope.token,1,otherRoot,true},
+        {"same index, different root and token",newProof.ownerToken,replacement.host,"HM_0001",exactScope.index,otherRoot,true},
+        {"same PID but different birth",oldProof.ownerToken,reusedPid,exactScope.token,exactScope.index,exactScope.root,true},
+        {"old owner token moved to another endpoint",oldProof.ownerToken,replacement.host,"HM_0001",1,otherRoot,true},
+        {"old process under a different owner token",newProof.ownerToken,oldOrigin.host,"HM_0001",1,otherRoot,true},
+        {"old owner with unknown profile or backend",oldProof.ownerToken,oldOrigin.host,exactScope.token,exactScope.index,exactScope.root,false},
+    };
+    for(const auto& row:conflicts){
+        elite::RetiredOwnerCensus conflict(oldProof,oldOrigin.host);
+        check(!conflict.observe(row.owner,row.process,row.token,row.index,row.root,row.eliteUmdf)&&
+              !observeOld(conflict)&&!conflict.complete(true,ERROR_FILE_NOT_FOUND),
+              row.name);
+    }
+    unsigned retiredOwnerReads=0;
+    auto pair=elite::readRetiredPair(oldProof,[&]{++retiredOwnerReads;return true;},reader,[]{return true;});
+    check(pair&&pair->fingerprint==oldProof.fingerprint&&retiredOwnerReads==2,
+        "both owner observations enclose the exact PnP reads");
+    retiredOwnerReads=0;
+    check(!elite::readRetiredPair(oldProof,[&]{return ++retiredOwnerReads==1;},reader,[]{return true;})&&
+          retiredOwnerReads==2,"late owner mismatch invalidates the exact PnP readback");
+    retiredOwnerReads=0;
+    check(!elite::readRetiredPair(oldProof,[&]{++retiredOwnerReads;return true;},reader,[&]{return retiredOwnerReads==0;})&&
+          retiredOwnerReads==1,"retirement during the first owner observation prevents the census");
+    retiredOwnerReads=0;reader.rootTimes=newRoot;reader.childTimes=newChild;
+    check(!elite::readRetiredPair(oldProof,[&]{++retiredOwnerReads;return true;},reader,[]{return true;})&&
+          retiredOwnerReads==1,"the old owner row does not authorize the same-ID new PnP incarnation");
+    reader.rootTimes=oldRoot;reader.childTimes=oldChild;
+    const auto witnessPath=published.directory+L"\\elite-create-witness.json";
+    {
+        auto witness=tr::Session::openEliteWitness(witnessPath,published.binding);
+        check(witness.ready()&&!witness.saveEliteCreateProof(*published.session->record(),oldOrigin,oldProof),
+            "an unreserved create cannot mint an Elite sidecar");
+        published.addTarget(oldOrigin);
+        const auto main=read(published.file);
+        check(witness.saveEliteCreateProof(*published.session->record(),oldOrigin,oldProof)&&read(published.file)==main,
+            "the exact Elite reservation permits an atomic sidecar write without mutating the canonical ledger");
+        const auto bytes=read(witnessPath);
+        const auto rev=witness.record()->revision;
+        check(witness.saveEliteCreateProof(*published.session->record(),oldOrigin,oldProof)&&witness.record()->revision==rev,
+            "repeated identical publication is idempotent");
+        check(!witness.saveEliteCreateProof(*published.session->record(),oldOrigin,newProof)&&read(witnessPath)==bytes,
+            "the same reservation cannot be rebound to a different incarnation");
+        check(tr::load(witnessPath,published.binding).state==tr::LoadState::Invalid,
+            "an Elite proof sidecar is never an ordinary target-return ledger");
+    }
+    published.reopen();
+    auto witness=tr::Session::openEliteWitness(witnessPath,published.binding);
+    const auto saved=tr::matchingEliteWitness(*published.session->record(),oldOrigin,*witness.record());
+    check(saved&&*saved==oldProof,"the exact Elite origin and immutable generation survive a durable reopen");
+    using Lease=reclaimClaim::Lease<Environment::ClaimPort>;
+    using Reclaim=Environment::Reclaim;
+    const auto& ledger=*published.session->record();
+    const auto& sidecar=*witness.record();
+    const auto savedLedgerBytes=read(published.file),savedWitnessBytes=read(witnessPath);
+    const auto current=[] {return true;};
+    Environment::ClaimPort claimed;
+    {
+        auto exact=Lease::acquireElite(claimed,ledger,oldOrigin,sidecar,boot,current);
+        check(exact&&exact->active()&&claimed.trail=="IXP"&&claimed.legacyProbes==1,
+            "the precise same-boot Elite witness acquires identity, index and PnP in SDK order");
+    }
+    check(claimed.trail=="IXPpxi"&&!claimed.pnpCurrent(),"the exact Elite lease releases in reverse order");
+    const std::string otherBoot="windows-volatile-v2|{00000000-0000-0000-0000-000000000002}";
+    auto invalid=sidecar;
+    invalid.obligations.front().eliteCreateProof->fingerprint.endpoint.index=1;
+    Environment::ClaimPort denied;
+    check(!Lease::acquireElite(denied,ledger,oldOrigin,sidecar,otherBoot,current)&&
+          !Lease::acquireElite(denied,ledger,replacement,sidecar,boot,current)&&
+          !Lease::acquireElite(denied,ledger,oldOrigin,invalid,boot,current)&&denied.trail.empty(),
+        "different boot, same-ID replacement and mismatched index each reject before acquiring any claim");
+    for(const auto& [mode,trail]:std::initializer_list<std::pair<Reclaim,const char*>>{
+            {Reclaim::SameIdLiveOwner,"I"},{Reclaim::IndexContended,"IXi"},
+            {Reclaim::PnpContended,"IXPxi"},{Reclaim::LegacyOccupied,"IXPpxi"},{Reclaim::LegacyUnknown,"IXPpxi"}}){
+        Environment::ClaimPort refused;
+        refused.mode=mode;
+        check(!Lease::acquireElite(refused,ledger,oldOrigin,sidecar,boot,current)&&
+              refused.trail==trail&&!refused.pnpCurrent(),
+            "Elite denies competition or unknown exclusivity and returns every acquired resource");
+    }
+    Environment::ClaimPort retired;
+    check(!Lease::acquireElite(retired,ledger,oldOrigin,sidecar,boot,[&]{return retired.trail.empty();})&&
+          retired.trail=="Ii"&&!retired.pnpCurrent(),"retired Elite work cannot acquire the next claim");
+    check(read(published.file)==savedLedgerBytes&&read(witnessPath)==savedWitnessBytes,
+        "Elite claim success and refusal do not mutate the ledger or witness");
+    observation["eliteClaimQualification"]={{"matchedSameBoot",true},{"rejectedCrossBootAndReplacement",true},
+        {"contendedOrUnknownControls",5},{"realClaims",false},{"deviceRemoval",false}};
+    published.addTarget(replacement);
+    check(!tr::matchingEliteWitness(*published.session->record(),replacement,*witness.record())&&
+        !witness.saveEliteCreateProof(*published.session->record(),replacement,newProof),
+        "same-ID replacement cannot borrow the witness or overwrite a still-unsettled duty");
+    need(published.session->consumeOrigin(published.revision(),oldOrigin),"original private settlement test precondition");
+    check(!tr::matchingEliteWitness(*published.session->record(),oldOrigin,*witness.record())&&
+        witness.saveEliteCreateProof(*published.session->record(),replacement,newProof),
+        "a retired obligation loses the sidecar binding; a distinct admitted replacement may publish its own witness");
+
+    namespace reclaim=tr::eliteReclaim;
+    using Fence=tr::EliteReclaimState;
+    using Outcome=reclaim::Outcome;
+    J reclaimCases=J::array();
+    for(const std::string mode:{"accepted","foreign-at-final-check","wrong-boot","no-restart-ack-late","reboot-required",
+                               "second-absence-unknown","retire-after-first-absence","denied","arm-io-failed",
+                               "ack-io-failed","commit-io-failed","definitively-unsent"}){
+        Environment attempt;
+        attempt.addTarget(oldOrigin);
+        const auto ledgerBefore=*attempt.session->record();
+        const auto bytesBefore=read(attempt.file);
+        const auto sidePath=attempt.directory+L"\\elite-create-witness.json";
+        unsigned confirmCalls=0,uninstalls=0,absences=0,commits=0;
+        bool active=true,resuming=false;
+        const auto current=[&]{return active;};
+        const auto confirm=[&](const elite::CreateProof& p)->std::optional<elite::PresentPair>{
+            ++confirmCalls;
+            if(p!=oldProof)return {};
+            return mode=="foreign-at-final-check"&&confirmCalls>1?next:old;
+        };
+        const auto absent=[&](const elite::Fingerprint& expected){
+            check(expected==oldProof.fingerprint&&active,"absence census remains on the original exact target and context");
+            ++absences;
+            if(!resuming&&mode=="retire-after-first-absence")active=false;
+            return resuming||mode!="second-absence-unknown"||absences!=2;
+        };
+        const auto commit=[&]{
+            ++commits;
+            return attempt.session->consumeOrigin(ledgerBefore.revision,oldOrigin);
+        };
+        std::unique_ptr<Handle> hold;
+        reclaim::Result first;
+        Fence persisted=Fence::None;
+        {
+            auto side=tr::Session::openEliteWitness(sidePath,attempt.binding);
+            need(side.ready()&&side.saveEliteCreateProof(ledgerBefore,oldOrigin,oldProof),"write private Elite creation witness");
+            if(mode=="commit-io-failed"||mode=="arm-io-failed"){
+                const auto& path=mode=="commit-io-failed"?attempt.file:sidePath;
+                hold=std::make_unique<Handle>(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+                need(hold->valid(),"block the exact private file's atomic replacement");
+            }
+            const auto uninstall=[&](DEVINST node,std::string_view id,const auto& final)->reclaimPnp::UninstallReply{
+                check(node==old->root&&id==exactScope.root,"dispatch is bound to the old root only");
+                if(!final()||mode=="definitively-unsent")return {};
+                ++uninstalls;
+                const auto onDisk=tr::load(sidePath,attempt.binding,tr::RecordRole::EliteWitness);
+                check(onDisk.record&&onDisk.record->eliteReclaim==Fence::MayHaveIssued,
+                    "exact write-ahead fence must already be durable at dispatch");
+                if(mode=="no-restart-ack-late")active=false;
+                if(mode=="ack-io-failed"){
+                    hold=std::make_unique<Handle>(CreateFileW(sidePath.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+                    need(hold->valid(),"block acknowledgement persistence after write-ahead");
+                }
+                return {true,mode!="denied",mode=="reboot-required",static_cast<DWORD>(mode=="denied"?ERROR_ACCESS_DENIED:ERROR_SUCCESS)};
+            };
+            first=reclaim::run(side,ledgerBefore,oldOrigin,mode=="wrong-boot"?otherBoot:boot,current,confirm,uninstall,absent,commit);
+            persisted=side.record()->eliteReclaim;
+            if(persisted!=Fence::None){
+                const auto disk=read(sidePath);
+                const auto rev=side.record()->revision;
+                check(side.saveEliteCreateProof(ledgerBefore,oldOrigin,oldProof)&&side.record()->revision==rev&&read(sidePath)==disk,
+                    "an identical creation-witness receipt cannot erase the attempt fence");
+                tr::Record rejected;
+                check(!tr::decode(disk,rejected)&&!tr::decode(disk,rejected,nullptr,tr::RecordRole::PsWitness),
+                    "Elite dispatch state is private to the Elite witness role");
+            }
+        }
+        hold.reset();
+        const bool dispatch=mode=="accepted"||mode=="no-restart-ack-late"||mode=="reboot-required"||
+            mode=="second-absence-unknown"||mode=="retire-after-first-absence"||mode=="denied"||
+            mode=="ack-io-failed"||mode=="commit-io-failed";
+        const bool accepted=mode=="accepted"||mode=="second-absence-unknown"||
+            mode=="retire-after-first-absence"||mode=="commit-io-failed";
+        check(first.uninstall.issued==dispatch&&uninstalls==(dispatch?1u:0u),"each proven Elite origin dispatches at most once");
+        check(persisted==(accepted?Fence::AcceptedNoRestart:dispatch?Fence::MayHaveIssued:Fence::None),
+            "only a current accepted no-restart result advances the durable fence");
+        check((first.outcome==Outcome::Settled)==(mode=="accepted")&&
+            (mode=="accepted"?attempt.session->record()->obligations.empty():read(attempt.file)==bytesBefore),
+            "first call only settles after two complete reads and a successful durable commit");
+        if(!accepted)check(!absences&&!commits,"unaccepted dispatch and unsent cases cannot request absence or commit");
+        if(persisted!=Fence::None){
+            auto reopen=tr::Session::openEliteWitness(sidePath,attempt.binding);
+            check(reopen.ready()&&reopen.record()->eliteReclaim==persisted,"phase is durable across an independent reopen");
+            if(!attempt.session->record()->obligations.empty()){
+                active=true;resuming=true;
+                const auto priorUninstalls=uninstalls,priorAbsences=absences,priorCommits=commits;
+                const auto repeat=reclaim::run(reopen,ledgerBefore,oldOrigin,boot,current,confirm,
+                    [&](DEVINST,std::string_view,const auto&)->reclaimPnp::UninstallReply{++uninstalls;return {};},absent,commit);
+                check(uninstalls==priorUninstalls&&!repeat.uninstall.issued,"an existing durable attempt never redispatches");
+                check(accepted?(repeat.outcome==Outcome::Settled&&absences==priorAbsences+2&&commits==priorCommits+1&&
+                    attempt.revision()==ledgerBefore.revision+1&&attempt.session->record()->obligations.empty()):
+                    (repeat.outcome==Outcome::PendingReceipt&&absences==priorAbsences&&commits==priorCommits&&read(attempt.file)==bytesBefore),
+                    "reopen resumes verification only for a durable accepted reply and settles exactly once");
+            }
+        }
+        reclaimCases.push_back({{"mode",mode},{"dispatches",uninstalls},{"firstOutcome",static_cast<int>(first.outcome)},
+            {"firstFence",static_cast<int>(persisted)},{"absenceReads",absences},{"commitCalls",commits},
+            {"debtRemaining",!attempt.session->record()->obligations.empty()}});
+    }
+    observation["eliteReclaimFence"]=std::move(reclaimCases);
+
+    struct EliteCold : Environment {
+        using Route=elite::ReturnRoute;
+        std::wstring sidePath=directory+L"\\elite-create-witness.json";
+        std::string boot;
+        std::function<void()> onSecondCensus;
+        unsigned dispatched=0,verified=0;
+        elite::ReturnCheck eliteReturnInfo(const tr::Obligation& group) {
+            return reclaim::inspect(*record(),group,tr::load(sidePath,binding,tr::RecordRole::EliteWitness),boot);
+        }
+        bool targetOriginMaySettle(const tr::Obligation& group){
+            if(!elite::targetGroup(group))return Environment::targetOriginMaySettle(group);
+            const auto route=eliteReturnInfo(group).route;
+            return route!=Route::Blocked&&route!=Route::VerifyAccepted;
+        }
+        bool targetAbsent(const std::vector<std::string>& ids){
+            const bool absent=Environment::targetAbsent(ids);
+            if(targetCalls==2&&onSecondCensus)onSecondCensus();
+            return absent;
+        }
+        cold::ReclaimDispatch dispatchWin5EliteReclaim(const tr::Obligation& group,const elite::ReturnCheck& info,bool initiallyAbsent){
+            if(info.route!=Route::VerifyAccepted&&(initiallyAbsent||lastCensus!=Fact::Alive||
+                    !cold::containsPath(info.ids,lastCensusMatch)))return cold::ReclaimDispatch::NotAdmitted;
+            ++dispatched;
+            if(info.route==Route::VerifyAccepted)++verified;
+            check(elite::targetGroup(group)&&tr::sameOrigin(group.origin,record()->obligations.front().origin),
+                "only the old Elite target is passed to the worker");
+            return cold::ReclaimDispatch::Pending;
+        }
+    };
+    J routeCases=J::array();
+    for(const std::string mode:{"present-linked","accepted-linked","pending-absent","late-fence","missing-absent",
+            "missing-present","foreign-present","unknown-pnp","retired","live-old-writer","unrelated-duty","old-boot-absent"}){
+        EliteCold env;
+        env.boot=mode=="old-boot-absent"?"windows-volatile-v2|{00000000-0000-0000-0000-000000000002}":boot;
+        env.persona=mode=="present-linked"?"steamdeck":mode=="accepted-linked"?"dualsense-edge":"disabled";
+        env.addTarget(oldOrigin);
+        auto physical=oldOrigin;physical.transactionId="phys-elite-return";physical.physicalRoot=root;
+        if(mode=="present-linked"||mode=="accepted-linked")env.addPath(physical);
+        if(mode=="unrelated-duty"){physical.epoch++;env.addPath(physical);}
+        const auto ledger=*env.record();
+        const auto setFence=[&](Fence to){
+            auto side=tr::Session::openEliteWitness(env.sidePath,env.binding);
+            need(side.transitionEliteReclaim(ledger,oldOrigin,boot,Fence::None,Fence::MayHaveIssued),"arm exact private route witness");
+            if(to==Fence::AcceptedNoRestart)
+                need(side.transitionEliteReclaim(ledger,oldOrigin,boot,Fence::MayHaveIssued,to),"accept exact private route witness");
+        };
+        const bool missing=mode=="missing-absent"||mode=="missing-present";
+        if(!missing){
+            auto side=tr::Session::openEliteWitness(env.sidePath,env.binding);
+            need(side.saveEliteCreateProof(ledger,oldOrigin,oldProof),"seed exact private return-route witness");
+        }
+        if(mode=="accepted-linked")setFence(Fence::AcceptedNoRestart);
+        if(mode=="pending-absent"||mode=="old-boot-absent")setFence(Fence::MayHaveIssued);
+        if(mode=="late-fence")env.onSecondCensus=[&]{setFence(Fence::MayHaveIssued);};
+        const bool present=mode=="present-linked"||mode=="missing-present"||mode=="foreign-present"||
+            mode=="retired"||mode=="unrelated-duty";
+        if(present){env.target=Fact::Alive;env.matchedPsId=mode=="foreign-present"?B:oldProof.fingerprint.endpoint.root;}
+        if(mode=="unknown-pnp")env.target=Fact::Unknown;
+        if(mode=="live-old-writer")env.host=Fact::Alive;
+        if(mode=="retired")env.retireOnCensus=1;
+        const auto before=read(env.file);
+        const auto result=cold::run(env);
+        const bool dispatch=mode=="present-linked"||mode=="accepted-linked";
+        const bool clean=mode=="missing-absent"||mode=="old-boot-absent";
+        check(env.dispatched==(dispatch?1u:0u)&&env.verified==(mode=="accepted-linked"?1u:0u),
+            "exact present and accepted verification alone reach the bounded worker");
+        check(result.clean()==clean&&env.consumeOrigins==(clean?1u:0u)&&!env.consumePaths&&!env.unhideCalls&&
+            (clean?env.record()->obligations.empty():read(env.file)==before),
+            "no ordinary settlement or physical write can overtake an unfinished Elite target");
+        if(mode=="live-old-writer"||mode=="pending-absent")check(!env.targetCalls,"live writer and uncertain receipt veto before census");
+        else if(!missing)check(env.census.at(0)==std::vector<std::string>{oldProof.fingerprint.endpoint.root,oldProof.fingerprint.child},
+            "both exact old nodes reach the complete presence census");
+        if(mode=="late-fence")check(result.reason==cold::Reason::TargetReclaimBootPending,
+            "late fence is read at final generic settlement");
+        if(dispatch){
+            check(result.reason==cold::Reason::ContextRetired,"pending worker does not spend an original R3 observation");
+            check(env.session->consumeOrigin(ledger.revision,oldOrigin)&&env.record()->obligations.size()==1,
+                "modeled exact worker commit retains the linked physical duty");
+            env.target=Fact::Proven;
+            const auto follow=cold::run(env);
+            check(follow.clean()&&env.consumePaths==1&&env.unhideCalls==1&&env.dispatched==1&&
+                env.record()->obligations.empty(),"existing physical return follows only after exact old target commit");
+        }
+        routeCases.push_back({{"mode",mode},{"dispatches",env.dispatched},{"verificationDispatches",env.verified},{"initialReason",cold::reasonName(result.reason)}});
+    }
+    observation["eliteColdReturnRoutes"]=std::move(routeCases);
 });}
 #ifdef YMCC_FIXTURE_PS_CREATE_RECEIPT
-J verifyCreateReceiptToColdOff(){
+J verifyCreateReceiptToColdOff(bool win4=false){
     auto& producer=ymcc::inputHost::targetReturnRuntime::state;
+    const auto priorModel=g_machineIdentity;
+    if(win4){g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin4";g_machineIdentity.product="G1618-04";}
     J rows=J::array();
     for(const std::string mode:{"prepare","recreate","ownership-query","other-sequence","stale-power",
                                  "stale-intent","host-exited","steamdeck","elite"}){
+        if(win4&&mode!="prepare"&&mode!="recreate")continue;
         Environment env;
         env.session.reset();
         fixtureCreateRecordPath=env.file;
@@ -495,7 +956,9 @@ J verifyCreateReceiptToColdOff(){
         check((stored.record&&tr::matchingPsWitness(*canonical,canonical->obligations.front(),*stored.record))==shouldWitness,
             "only the original current create receipt can authorize matching independent evidence");
         check(fixtureCreateReads==(shouldWitness?1u:0u),"stale and non-PS receipts never probe install metadata");
-        env.exactWin5=true;env.win5Off=true;env.target=Fact::Alive;env.matchedPsId=win5Pin.sdkRootInstanceId;
+        env.exactWin5=nativeForegroundIsExactWin5();
+        env.knownWin4=!env.exactWin5&&ymcc::inputHost::targetReturnRuntime::psColdReclaimModelSupported();
+        env.win5Off=!win4;env.target=Fact::Alive;env.matchedPsId=win5Pin.sdkRootInstanceId;
         env.reclaim=Environment::Reclaim::Owned;
         env.reclaimRequiresCreateWitness=true;env.reclaimWitnessFile=witness;
         const auto before=read(env.file);
@@ -519,6 +982,7 @@ J verifyCreateReceiptToColdOff(){
         }
     }
     fixtureCreateOwner.reset();
+    g_machineIdentity=priorModel;
     return rows;
 }
 #endif
@@ -789,6 +1253,7 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
     const auto legacyInstallationRows=verifyLegacyInstallationHistory();
 #ifdef YMCC_FIXTURE_PS_CREATE_RECEIPT
     const auto createReceiptRows=verifyCreateReceiptToColdOff();
+    const auto win4CreateReceiptRows=verifyCreateReceiptToColdOff(true);
 #endif
     const auto seed=[](Environment& env,bool sameOwner=true){
         auto physical=origin("r-13368-134407480874876939-13364-134407481482701011-1","dualsense-edge");
@@ -1048,6 +1513,28 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
         const auto* matched=tr::matchingPsWitness(*created.session->record(),current,*reopened.record);
         check(matched&&*matched==*witness&&read(created.file)==ordinary&&read(boot.file)==bootBytes,
             "only the exact new transaction can read its stored witness and both ordinary ledgers are byte-identical");
+        const auto& liveLedger=*created.session->record();
+        const auto* liveGroup=reclaimPnp::currentNativeGroup(liveLedger,newOwner,newOwner.parent,win5Pin,true);
+        check(liveGroup==&current&&tr::matchingPsWitness(liveLedger,*liveGroup,*reopened.record),
+            "same Native and exact exited Host select the matching witnessed runtime debt");
+        check(!reclaimPnp::currentNativeGroup(liveLedger,newOwner,newOwner.parent,win5Pin,false),
+            "live or unproved Host cannot select same-Native runtime removal");
+        auto reusedParent=newOwner.parent;reusedParent.creationTime="134407480874876940";
+        auto newerHost=newOwner;newerHost.host.creationTime="134407481482701012";
+        auto replugged=win5Pin;++replugged.bindingGeneration;
+        check(!reclaimPnp::currentNativeGroup(liveLedger,newOwner,reusedParent,win5Pin,true)&&
+            !reclaimPnp::currentNativeGroup(liveLedger,newerHost,newOwner.parent,win5Pin,true)&&
+            !reclaimPnp::currentNativeGroup(liveLedger,newOwner,newOwner.parent,replugged,true),
+            "reused Native, replacement Host and changed PS pin never inherit cleanup authority");
+        auto overlap=liveLedger;auto rival=current;rival.origin.transactionId="other-live-return";
+        overlap.obligations.push_back(rival);
+        check(!reclaimPnp::currentNativeGroup(overlap,newOwner,newOwner.parent,win5Pin,true),
+            "a competing target duty blocks current-Native destructive return");
+        check(reclaimPnp::liveQuarantineMaySettle(true,false,false)&&
+              reclaimPnp::liveQuarantineMaySettle(true,true,true)&&
+             !reclaimPnp::liveQuarantineMaySettle(false,true,true)&&
+             !reclaimPnp::liveQuarantineMaySettle(true,true,false),
+            "pending lease or possibly issued removal without qualified absence still fences restore and commit");
         check(!tr::matchingPsWitness(*loaded,legacy,*reopened.record),
             "same PS root and HID ids do not transfer the witness to legacy rev 1744");
         auto stale=*reopened.record;stale.obligations.front().acceptedPsPin->bindingGeneration++;
@@ -1243,14 +1730,44 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
         verifyCompletion(Outcome::Acknowledged,3,0,true,Completion::ContextRetired,2,0);
         verifyCompletion(Outcome::Acknowledged,0,2,true,Completion::AbsenceUnproven,2,0);
         verifyCompletion(Outcome::Acknowledged,0,0,false,Completion::CommitUnconfirmed,2,1);
+
+        const reclaimPnp::Result accepted{Outcome::Acknowledged,{}, {true,true,false,ERROR_SUCCESS}};
+        const auto recheckBefore=read(queued.file);
+        int initialReads=0,lateCommits=0;
+        const auto retired=reclaimPnp::finishWitnessedUninstall(accepted,[]{return false;},
+            [&]{++initialReads;return true;},[&]{++lateCommits;return true;});
+        check(retired==Completion::ContextRetired&&!initialReads&&!lateCommits&&
+            reclaimPnp::liveReceiptMayBeRechecked(accepted,retired),
+            "OFF during an acknowledged live uninstall retires the worker before readback but admits a new read-only proof");
+        auto restart=accepted;restart.outcome=Outcome::RestartRequired;restart.uninstall.restartRequired=true;
+        auto uncertain=accepted;uncertain.outcome=Outcome::RequestFailed;uncertain.uninstall.accepted=false;
+        auto fence=accepted;fence.outcome=Outcome::FenceCommitFailed;fence.retryFenceClear=true;
+        check(!reclaimPnp::liveReceiptMayBeRechecked(restart,retired)&&
+            !reclaimPnp::liveReceiptMayBeRechecked(uncertain,retired)&&
+            !reclaimPnp::liveReceiptMayBeRechecked(fence,retired)&&
+            !reclaimPnp::liveReceiptMayBeRechecked(accepted,Completion::Settled),
+            "restart, unknown acknowledgement and armed fence never borrow ordinary read-only reproof");
+        reclaimPnp::LiveAbsenceRecheck recheck;
+        int census=0;
+        const auto sample=[&](std::uint64_t power,std::uint64_t intent,bool exact,bool absent,bool after=true){
+            int ownerChecks=0;
+            return recheck.sample(power,intent,[&]{return exact&&(++ownerChecks==1||after);},[&]{++census;return absent;});
+        };
+        check(!sample(1,1,true,true)&&!sample(1,2,true,true)&&!sample(2,2,true,true),
+            "neither OFF nor a new power generation inherits an earlier absence sample");
+        check(!sample(2,2,true,true,false)&&!sample(2,2,true,true)&&!sample(2,2,false,true)&&census==5,
+            "retirement during the read resets progress and wrong origin does not read the old devices");
+        check(!sample(2,2,true,true)&&!sample(2,2,true,false)&&!sample(2,2,true,true)&&sample(2,2,true,true)&&
+            census==9&&read(queued.file)==recheckBefore&&!lateCommits,
+            "two fresh complete reads after an unknown or present result can admit original return without repeating uninstall or writing the ledger");
     }
 
     J scopedReclaims=J::array();
     const auto scopedReclaim=[&](Environment::Reclaim mode,const std::string& persona, bool win5,cold::Reason reason,unsigned writes,
-                                  std::string_view census="exact"){
+                                  std::string_view census="exact",bool win4=false){
         Environment scoped;
         scoped.session.reset();raw(scoped.file,bootBytes);scoped.reopen();
-        scoped.exactWin5=win5;scoped.win5Off=persona=="disabled";scoped.persona=persona;
+        scoped.exactWin5=win5;scoped.knownWin4=win4;scoped.win5Off=win5&&persona=="disabled";scoped.persona=persona;
         scoped.target=Fact::Alive;scoped.matchedPsId=win5Pin.sdkRootInstanceId;scoped.reclaim=mode;
         if(census=="unknown-after-match"){scoped.target=Fact::Unknown;scoped.reclaimTrustsCensusCaller=true;}
         if(census=="different-target"){scoped.matchedPsId=B;scoped.reclaimTrustsCensusCaller=true;}
@@ -1321,7 +1838,7 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
         if(scoped.reclaimTrustsCensusCaller)
             check(!scoped.reclaimRequests&&scoped.targetCalls==1,
                 "only fresh exact presence can request the scoped reclaim port");
-        scopedReclaims.push_back({{"mode",static_cast<int>(mode)},{"persona",persona},{"exactWin5",win5},
+        scopedReclaims.push_back({{"mode",static_cast<int>(mode)},{"persona",persona},{"exactWin5",win5},{"knownWin4",win4},
             {"initialCensus",census},{"leaseRequests",scoped.reclaimRequests},
             {"reason",cold::reasonName(result.reason)},{"writes",scoped.reclaimWrites},{"readbacksHeld",scoped.reclaimReadbacksHeld},
             {"removeOutcome",static_cast<int>(scoped.reclaimResult.outcome)},{"cmStatus",scoped.reclaimResult.reply.status},
@@ -1338,6 +1855,12 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
     scopedReclaim(Reclaim::Owned,"elite",false,cold::Reason::TargetAbsenceUnproven,0);
     scopedReclaim(Reclaim::Owned,"unknown-persona",true,cold::Reason::TargetAbsenceUnproven,0);
     scopedReclaim(Reclaim::Owned,"disabled",false,cold::Reason::TargetAbsenceUnproven,0);
+    scopedReclaim(Reclaim::UninstallAccepted,"dualsense-edge",false,cold::Reason::Complete,1,"exact",true);
+    scopedReclaim(Reclaim::UninstallAccepted,"disabled",false,cold::Reason::Complete,1,"exact-child",true);
+    scopedReclaim(Reclaim::UninstallAccepted,"steamdeck",false,cold::Reason::TargetAbsenceUnproven,0,"exact",true);
+    scopedReclaim(Reclaim::UninstallAccepted,"elite",false,cold::Reason::TargetAbsenceUnproven,0,"exact",true);
+    scopedReclaim(Reclaim::UninstallAccepted,"dualsense-edge",false,cold::Reason::TargetAbsenceUnproven,0,"different-target",true);
+    scopedReclaim(Reclaim::AbsenceThenUnknown,"dualsense-edge",false,cold::Reason::TargetAbsenceUnproven,1,"exact",true);
     scopedReclaim(Reclaim::Reused,"disabled",true,cold::Reason::TargetReclaimUnconfirmed,0);
     scopedReclaim(Reclaim::ExtraChild,"disabled",true,cold::Reason::TargetReclaimUnconfirmed,0);
     scopedReclaim(Reclaim::MissingInstall,"disabled",true,cold::Reason::TargetReclaimUnconfirmed,0);
@@ -1514,22 +2037,48 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
         {"selectedPsDisappearedDuringReturn",dropped.observe(droppedResult)}};
 #ifdef YMCC_FIXTURE_PS_CREATE_RECEIPT
     observation["productionCreateReceiptToColdOff"]=createReceiptRows;
+    observation["win4ProductionCreateReceiptToColdOff"]=win4CreateReceiptRows;
 #endif
     observation["legacyInstallationHistory"]=legacyInstallationRows;
 });}
 #ifdef YMCC_FIXTURE_SESSION_END
 constexpr char win5PsSessionName[]="win5/ps-edge-session-end-stale";
 std::vector<std::string> sessionCalls;
-bool g_sgCleanupDone=true;
+bool g_sgCleanupDone=false, g_sgInSuspend=false;
+std::mutex g_sgOpMtx;
+namespace sessionPower=ymcc::sleeppower;
+namespace inputPower=ymcc::inputHost::sharedPower;
+sessionPower::SharedPowerV1 sessionPowerValue;
+int __cdecl readSessionPower(sessionPower::SharedPowerV1* out,std::uint32_t bytes){
+    if(!out||bytes!=sizeof(*out))return 0;
+    *out=sessionPowerValue;return 1;
+}
 struct { void requestExitFence(){sessionCalls.emplace_back("decky-fence");} } g_deckySidebarRuntime;
 namespace ymcc::screenpads { void release(){sessionCalls.emplace_back("pads-release");} }
 void cpuUvTrialStop(const char*){}
 void closeScreenTouchpadsForExit(const char*){sessionCalls.emplace_back("pads-close");}
 void inputEvidenceFlushForExit(){sessionCalls.emplace_back("flush");}
-bool sgCleanupBeforeExit(bool nonBlocking,bool finalize=true){
-    need(nonBlocking,"session cleanup must remain nonblocking");
-    sessionCalls.emplace_back(finalize?"sg-final":"sg-query");return true;
+struct SgSleepTarget { bool markerOwned=false; unsigned long long powerGeneration=0; };
+struct SgResumeResult { int count=0; };
+enum class SgDirectoryResumePurpose { ExitCleanup };
+constexpr auto SG_SLEEP_LEASE_DIR="sleep",SG_MANUAL_DIR="manual";
+void sgCancelWakeGameRecoveryUnlocked(const char*){sessionCalls.emplace_back("cancel-game-recovery");}
+void sgRecordFact(const char* name,const J& detail=J::object()){
+    if(std::string_view(name)=="sleep-exit-cleanup-complete"){
+        const auto final=detail.at("finalizeSession").get<bool>();
+        need(final==detail.at("sessionClean").get<bool>(),"only final cleanup may mark session clean");
+        sessionCalls.emplace_back(final?"sg-final":"sg-query");
+    }
 }
+bool sgReadSleepTarget(SgSleepTarget&){return false;}
+bool sgResumeSleepTargetUnlocked(unsigned long long,bool,int,std::function<bool()>,void*,SgDirectoryResumePurpose){
+    throw std::runtime_error("unexpected sleep target resume");
+}
+SgResumeResult sgResumeTrackedAllUnlocked(SgDirectoryResumePurpose){sessionCalls.emplace_back("resume-owned");return {};}
+bool sgHasMarkerFiles(const char*){return false;}
+bool sessionMarkerMarkClean(){sessionCalls.emplace_back("persist-session-clean");return true;}
+static bool sgCleanupBeforeExit(bool nonBlocking,bool finalizeSession=true);
+#include "nonfinal-cleanup.inc"
 void inputCaptureBeginExitOwner(WPARAM code,const char* reason){
     need(code==0&&std::string_view(reason)=="end-session","use the existing terminal owner");
     sessionCalls.emplace_back("input-exit-seal");
@@ -1541,15 +2090,85 @@ LRESULT sessionMessage(HWND h,UINT m,WPARAM w){
     default:return -1;
     }
 }
+#ifdef YMCC_FIXTURE_SESSION_CLAIMED_OFFER
+#include "session-claimed-case.inc"
+#endif
 void win5PsSessionCase(){runCase(win5PsSessionName,[]{
-    sessionCalls.clear();g_sgCleanupDone=true;
+    sessionCalls.clear();g_sgCleanupDone=false;g_sgInSuspend=true;
+    sessionPowerValue={};sessionPowerValue.generation=1;
+    sessionPowerValue.flags=sessionPower::kKnown|sessionPower::kHardwareAllowed;
+    sessionPower::RevocationMirrors powerMirrors;
+    inputPower::Cache inputCache;
+    const auto beforeQuery=inputCache.acquire(readSessionPower,powerMirrors,false);
+    check(beforeQuery&&beforeQuery->current(),"active input has a current original shared-power scope");
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+    namespace remote=sessionRemote::remote;
+    sessionRemote::Peer peer;
+    need(peer.start(),"private process peer could not start");
+    remote::NativeProvider provider(readSessionPower,powerMirrors,1);
+    remote::NativeRemoteTransport transport(provider);
+    inputPower::RemoteOffers offers;
+    const std::string run="private-session-ps5",nonce="private-nonce";
+    constexpr auto frame=remote::Purpose::InputFrame;
+    const std::string* header=nullptr;
+    inputPower::RemoteOffers::Ticket originalOffer;
+    const auto prepare=[&](const auto& scope,auto& ticket){
+        return offers.prepare(provider,transport,scope,peer.handle(),run,3,nonce,frame,header,ticket);
+    };
+    check(prepare(beforeQuery,originalOffer)&&header&&!header->empty()&&originalOffer.remote&&
+        provider.outstanding()==1,"real provider publishes an original authenticated frame offer");
+    // No managed Host is used; feed the corresponding ACK into the local cache.
+    if(originalOffer.remote)offers.accepted(originalOffer);
+#endif
     check(sessionMessage(nullptr,WM_QUERYENDSESSION,0)==TRUE &&
-        sessionCalls==std::vector<std::string>{"pads-release","sg-query"},"query leaves input exit owner open");
+        sessionCalls==std::vector<std::string>{"pads-release","cancel-game-recovery","resume-owned","sg-query"},
+        "query runs actual nonfinal cleanup without persisting a clean session or sealing input");
+    check(!g_sgInSuspend&&!g_sgCleanupDone&&beforeQuery&&beforeQuery->current(),
+        "nonfinal local cleanup does not revoke an unchanged public Ready observation");
     sessionCalls.clear();
     check(sessionMessage(nullptr,WM_ENDSESSION,FALSE)==0 && sessionCalls.empty() && !g_sgCleanupDone,
         "canceled session does not seal or start cleanup");
+    const auto afterCancel=inputCache.acquire(readSessionPower,powerMirrors,false);
+    check(beforeQuery&&afterCancel==beforeQuery&&afterCancel->current(),
+        "canceled session retains the original input scope without a new generation or a manual re-enable");
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+    inputPower::RemoteOffers::Ticket afterCancelOffer;
+    const auto retainedOffer=prepare(afterCancel,afterCancelOffer)&&!header&&afterCancelOffer.remote&&
+        afterCancelOffer.remote==originalOffer.remote&&provider.outstanding()==1;
+    check(retainedOffer,"production RemoteOffers reuses the acknowledged offer after query and cancel");
+#endif
+    sessionPowerValue.flags|=sessionPower::kNotificationPending;
+    ++sessionPowerValue.observedNotificationSequence;
+    check(beforeQuery&&!beforeQuery->current()&&!inputCache.acquire(readSessionPower,powerMirrors,false),
+        "real input admission still vetoes a pending notification after cancellation");
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+    inputPower::RemoteOffers::Ticket rejectedOffer=afterCancelOffer;
+    const auto pendingRejected=!prepare(beforeQuery,rejectedOffer)&&!header&&!rejectedOffer.remote&&
+        originalOffer.remote&&!originalOffer.remote->current(peer.handle(),frame);
+    check(pendingRejected,"pending notification invalidates the real cached offer without returning an old ticket");
+#endif
+    sessionPowerValue.flags&=~sessionPower::kNotificationPending;
+    ++sessionPowerValue.generation;
+    const auto nextReady=inputCache.acquire(readSessionPower,powerMirrors,false);
+    check(nextReady&&nextReady!=beforeQuery&&nextReady->current()&&beforeQuery&&!beforeQuery->current(),
+        "new Ready supplies a fresh scope and does not resurrect the expired scope");
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+    inputPower::RemoteOffers::Ticket newOffer;
+    const auto freshOffer=prepare(nextReady,newOffer)&&header&&!header->empty()&&newOffer.remote&&
+        newOffer.remote!=originalOffer.remote&&newOffer.remote->binding().captured.generation==sessionPowerValue.generation&&
+        provider.outstanding()==1;
+    check(freshOffer,"new Ready grants a fresh real offer for the original held peer with no extra outstanding slot");
+    const auto exited=peer.finish();
+    inputPower::RemoteOffers::Ticket deadOffer=newOffer;
+    const auto deadRejected=exited&&nextReady&&nextReady->current()&&
+        !prepare(nextReady,deadOffer)&&!header&&!deadOffer.remote;
+    check(deadRejected,"a genuinely exited held peer cannot obtain or reuse a real offer even in Ready");
+    offers.reset(&provider);transport.stop();
+    check(!transport.running(),"private provider transport stops and joins");
+#endif
     check(sessionMessage(nullptr,WM_ENDSESSION,TRUE)==0 && sessionCalls==std::vector<std::string>{
-        "decky-fence","input-exit-seal","pads-close","existing-exit-worker","flush","sg-final"},
+        "decky-fence","input-exit-seal","pads-close","existing-exit-worker","flush",
+        "cancel-game-recovery","resume-owned","persist-session-clean","sg-final"}&&g_sgCleanupDone,
         "confirmed session seals input and dispatches existing exit worker before marking session clean");
 
     Environment env;
@@ -1580,6 +2199,14 @@ void win5PsSessionCase(){runCase(win5PsSessionName,[]{
     check(env.session->record()->obligations.empty(),"both original duties stay settled on reopen");
     env.verifySafety();observation=env.observe(returned);
     observation["blockedOff"]=blockedObservation;observation["sessionDispatch"]=sessionCalls;
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+    observation["remoteOffer"]={{"actualProvider",true},{"retainedAfterCancel",retainedOffer},
+        {"pendingNotificationRejected",pendingRejected},{"freshOfferInNewReady",freshOffer},
+        {"signaledPeerRejected",deadRejected},{"peerExitZero",exited},{"managedHostImportExecuted",false}};
+#endif
+#ifdef YMCC_FIXTURE_SESSION_CLAIMED_OFFER
+    observation["claimedManagedOffers"]=verifyManagedClaimedSessionOffers();
+#endif
 });}
 #endif
 void visibilityUnknownCase(bool selected=false){
@@ -1625,6 +2252,43 @@ void algorithmTests(){
     normalCase("guard/CLI-pending",[](auto& e){e.cli=Fact::Alive;},cold::Reason::CliWriterUnproven,false,0,true);
     normalCase("guard/CLI-unknown",[](auto& e){e.cli=Fact::Unknown;},cold::Reason::CliWriterUnproven,false,0,true);
     normalCase("guard/target-present",[](auto& e){e.target=Fact::Alive;},cold::Reason::TargetAbsenceUnproven,false,0,true);
+#ifdef YMCC_FIXTURE_WIN4_LEGACY_REPLAY
+    win4LegacyReplay();
+#else
+    runCase("win4/ps-edge-present-after-writer-exit",[]{
+        // The default suite retains the generic no-authority guard. The
+        // explicit selector also compiles the production async legacy worker.
+        J alternatives=J::array();
+        for(const auto& match:{win5Pin.sdkRootInstanceId,win5Pin.hidInstanceIds.front()}){
+            Environment env;
+            const auto prior=origin("win4-ps-edge-present","dualsense-edge",false);
+            env.addTarget(prior);env.addPin(prior,win5Pin);env.reopen();
+            env.persona="dualsense-edge";env.exactWin5=false;env.target=Fact::Alive;
+            env.matchedPsId=match;env.reclaim=Environment::Reclaim::Owned;
+            const auto before=read(env.file);
+            const auto revision=env.revision();
+            cold::Result result;
+            for(unsigned pass=1;pass<=3;++pass){
+                result=cold::run(env);
+                check(result.reason==cold::Reason::TargetAbsenceUnproven&&!result.clean(),
+                    "both dead writers do not prove historical PS target absence");
+                check(env.targetCalls==pass&&env.reclaimRequests==pass&&!env.reclaimAcquire&&!env.reclaimWrites,
+                    "exact census match without a supported model gets no lease or writes");
+                check(env.census[pass-1]==J::array({win5Pin.sdkRootInstanceId,win5Pin.hidInstanceIds.front()}),
+                    "both exact ledger IDs reach each absence census");
+                check(!env.unhideCalls&&!env.refreshCalls&&!env.consumePaths&&!env.consumeOrigins&&
+                    env.revision()==revision&&read(env.file)==before,
+                    "deferred pass preserves the historical duty byte for byte");
+                env.reopen();
+            }
+            check(env.session->record()->obligations.size()==1,"one original duty remains after reopen");
+            env.verifySafety();
+            alternatives.push_back({{"modeledMatch",match==win5Pin.sdkRootInstanceId?"root":"hid-child"},
+                {"result",env.observe(result)}});
+        }
+        observation["alternatives"]=std::move(alternatives);
+    });
+#endif
     normalCase("guard/target-unknown",[](auto& e){e.target=Fact::Unknown;},cold::Reason::TargetAbsenceUnproven,false,0,true);
     visibilityUnknownCase();
     normalCase("guard/ancestry-unproven",[](auto& e){e.ancestry=false;},cold::Reason::PhysicalAncestryUnproven,false,0,true);
@@ -1647,6 +2311,10 @@ void expiryMatrix(){
 }
 }
 int wmain(int argc,wchar_t** argv){
+#ifdef YMCC_FIXTURE_SESSION_REMOTE_OFFER
+    if(argc==2&&std::wstring_view(argv[1])==sessionRemote::kPeerSwitch)return 0;
+    if(argc!=4||std::wstring_view(argv[3])!=L"win5/ps-edge-session-end-stale")return 2;
+#endif
     bool selected=false;
 #ifdef YMCC_FIXTURE_CLI_READBACK
     selected=argc==4&&std::wstring(argv[3])==L"guard/visibility-unknown";
@@ -1658,7 +2326,8 @@ int wmain(int argc,wchar_t** argv){
     const bool sharedLateWriter=argc==4&&std::wstring(argv[3])==L"settlement/all-personas-late-writer";
     if(argc==4){
         const std::wstring key=argv[3];
-        if(key==L"owned/exact-A-foreign-B"||key==L"settlement/still-hidden-retains-duty")onlyAlgorithmCase.assign(key.begin(),key.end());
+        if(key==L"owned/exact-A-foreign-B"||key==L"settlement/still-hidden-retains-duty"||
+           key==L"win4/ps-edge-present-after-writer-exit")onlyAlgorithmCase.assign(key.begin(),key.end());
     }
     if(argc!=3&&!selected&&!coldOff&&!sharedLateWriter&&onlyAlgorithmCase.empty())return 2;
     outputRoot=argv[1];

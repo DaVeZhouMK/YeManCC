@@ -4,7 +4,7 @@ import AppIcon from './AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-const props = defineProps<{ gameName: string; busy: boolean; error?: string; feedbackOrigin?: KeyFeedbackScope | null }>();
+const props = defineProps<{ gameName: string; busy: boolean; autoMemory?: boolean; error?: string; feedbackOrigin?: KeyFeedbackScope | null }>();
 const emit = defineEmits<{ (e: 'cancel'): void; (e: 'confirm', accepted: () => boolean): void }>();
 const panel = ref<HTMLElement | null>(null);
 const cancel = ref<HTMLButtonElement | null>(null);
@@ -52,7 +52,7 @@ onBeforeUnmount(() => window.removeEventListener('gp:page-command', pageCommand)
   <Teleport to="body"><div class="profile-remove-shade" @click.self="dismiss">
     <section ref="panel" class="profile-remove-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-remove-title" aria-describedby="profile-remove-description" data-gp-modal data-gp-page-lock data-gp-game-quick-dialog>
       <h2 id="profile-remove-title"><AppIcon name="warning" />解除专属游戏模式</h2>
-      <p id="profile-remove-description">删除 <strong>{{ gameName }}</strong> 的专属配置？性能与帧率将恢复使用公用设置。</p>
+      <p id="profile-remove-description">删除 <strong>{{ gameName }}</strong> 的专属配置？性能与帧率将恢复使用公用设置。<template v-if="autoMemory"> 此游戏也将加入专属拒绝名单。</template></p>
       <p v-if="error" class="remove-error" role="alert">{{ error }}</p>
       <div class="profile-remove-actions"><button ref="cancel" :disabled="busy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span> 取消</button><button class="confirm" :disabled="busy" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="confirm">{{ busy ? '正在解除…' : '确认解除' }}</button></div>
     </section>

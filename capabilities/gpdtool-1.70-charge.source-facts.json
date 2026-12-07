@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "release": "https://github.com/diuleilaomao/GPDTool/releases/tag/1.70",
+  "releaseDate": "2026-12-02",
+  "sourceStatus": "Public mirrors contain no implementation source or license; independent implementation from static protocol evidence only.",
+  "serviceSha256": "9c762c4f7819bf51acee122f93e055e8535b49333d178ab31f60e94717db5d1f",
+  "serviceEvidence": {
+    "boardClassification": "0x140047090",
+    "chargeAdmission": "0x140031E90",
+    "addressSelection": "0x140032420",
+    "chargeWriteAndReadback": "0x140032600",
+    "settingsQuery": "0x140031DC0 returns stored preferences, not the physical charge byte"
+  },
+  "protocol": {
+    "register": "0x041D",
+    "indexPort": "0x4E",
+    "dataPort": "0x4F",
+    "enter": ["0x87", "0x87"],
+    "exit": "0xAA",
+    "choices": [70, 80, 90, 100],
+    "disabled": 100
+  },
+  "boards": [
+    { "family": "GPD WIN 5", "deviceClass": "GPDWin5", "products": ["G1618-05"] },
+    { "family": "GPD WIN Max 3", "deviceClass": "GPDWinMax3", "products": ["G1638-01"] },
+    { "family": "GPD WIN Mini Ultra", "deviceClass": "GPDWinMiniUltra", "products": ["G1688-09"] },
+    { "family": "GPD Pocket 4", "deviceClass": "GPDPocket4", "products": ["G1628-04", "G1628-04-L"] },
+    { "family": "GPD WIN Mini 2025", "deviceClass": "GPDWinMini_HX370", "products": ["G1617-02", "G1617-02-L"] },
+    { "family": "GPD Duo", "deviceClass": "GPDDuo", "products": ["G1622-01", "G1622-01-L"] }
+  ],
+  "preservedProduct": "G1617-02"
+}

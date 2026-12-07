@@ -40,10 +40,10 @@ export function on(name,fn){let set=listeners.get(name);if(!set)listeners.set(na
 window.__power={known:true,phase:'ready',generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:10,hardwareWritesAllowed:true};
 window.__emit=(name,state)=>{if(name==='gamepad.state'&&!Object.hasOwn(state,'inputReceiptPowerScope')){const p=window.__power;state={...state,inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence]}}for(const fn of listeners.get(name)||[])fn(state)};
 window.__listenerCount=()=>[...listeners.values()].reduce((n,set)=>n+set.size,0);
-export async function invoke(cmd,args={}){window.f.calls.push({cmd,args:structuredClone(args)});
+export async function invoke(cmd,args={},options={}){window.f.calls.push({cmd,args:structuredClone(args)});
 if(cmd==='power.lifecycle'){window.f.calls.pop();return structuredClone(window.__power)};
 if(cmd==='gamepad.feedbackCapabilities')return structuredClone(window.f.caps);
-if(cmd==='gamepad.vibrate'){window.f.vibrations.push(args.strength);const reply=window.f.vibrationReplies?.shift();if(reply?.deferred)return await new Promise((resolve,reject)=>window.f.pendingVibrations.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_IPC_TIMEOUT');return structuredClone(reply?.result??reply??{ok:true})};
+if(cmd==='gamepad.vibrate'){window.f.vibrations.push(args.strength);const reply=window.f.vibrationReplies?.shift();if(reply?.deferred)return await new Promise((resolve,reject)=>window.f.pendingVibrations.push({resolve,reject,signal:options.signal}));if(reply?.reject)throw Error('MEMORY_IPC_TIMEOUT');return structuredClone(reply?.result??reply??{ok:true})};
 if(cmd==='gamepad.setLed'){if(!window.f.persistenceTest)throw Error('Unexpected hardware lighting request');window.f.applies.push(structuredClone(args));return {ok:true,ownershipRequestCompleted:args.ownership==='oem',physicalEffectVerified:false}};
 if(cmd==='clipboard.writeText')return {};throw Error('Unexpected IPC: '+cmd)};
 export function emitNativeEvent(name,args){window.f.calls.push({cmd:name,args})};`;
@@ -321,6 +321,38 @@ try {
       await edge([3,4,14]);check(await live.count()===1,route+' current read pulses');
       await page.clock.fastForward(3100);check(await live.count()===0,route+' pulse does not invent a hold');
     }
+    await page.evaluate(()=>window.catalog({supported:true,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayerApex',keys:[{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true}]}));
+    await power({phase:'resuming',hardwareWritesAllowed:false,suspendSerial:5,observedNotificationSequence:15,publicationRevision:15});
+    await frame([3,5,15]);check(await key.count()===0,'same-scope Resuming frame does not light the preview');
+    await power({phase:'ready',hardwareWritesAllowed:true,publicationRevision:16});
+    check(await key.count()===1,'same-scope Resuming frame is visible after the matching Ready');
+    await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:gamepad.testmode',{detail:true})));
+    await page.clock.fastForward(3100);
+    check(await page.evaluate(()=>window.__testExits)===1,'a buffered frame cannot arm the test-mode hold');
+    await mount('card');
+    const vibration=page.locator('.vibrate-button');
+    await power({});
+    await page.evaluate(()=>{window.f.vibrationReplies=[{deferred:true},{deferred:true},{ok:true}];});
+    await vibration.evaluate(button=>button.click());
+    check(await page.evaluate(()=>window.f.pendingVibrations.length)===1,'old manual test has one command in flight');
+    await power({suspendSerial:6,observedNotificationSequence:16,publicationRevision:17});
+    check(!(await vibration.isDisabled()),'merged Ready unlocks manual vibration before the old reply');
+    await vibration.evaluate(button=>button.click());
+    check(await page.evaluate(()=>window.f.pendingVibrations.length)===2,'new explicit test starts with the old transport still held');
+    await page.evaluate(()=>window.f.pendingVibrations.shift().resolve({ok:true}));
+    await page.clock.fastForward(200);
+    check(await vibration.isDisabled()&&await page.evaluate(()=>window.f.vibrations.length)===2,'late old success cannot clear the active test or dispatch its second pulse');
+    await page.evaluate(()=>window.f.pendingVibrations.shift().resolve({ok:true}));
+    await page.clock.fastForward(200);
+    check(!(await vibration.isDisabled())&&await page.evaluate(()=>window.f.vibrations.length)===3,'new manual test alone completes both pulses');
+    await page.evaluate(()=>{window.f.vibrationReplies=[{deferred:true}];});
+    await vibration.evaluate(button=>button.click());
+    await power({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:7,observedNotificationSequence:17,publicationRevision:18});
+    check(await page.evaluate(()=>window.f.pendingVibrations[0]?.signal?.aborted===true),'Suspend aborts the renderer IPC wait');
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:18,publicationRevision:19});
+    await page.evaluate(()=>window.f.pendingVibrations.shift().resolve({ok:true}));
+    await page.clock.fastForward(200);
+    check(!(await vibration.isDisabled())&&await page.evaluate(()=>window.f.vibrations.length)===4,'ordinary Ready leaves the control usable and never replays the retired test');
   }else if(!ayaVibrationSelected&&!persistenceSelected){
   for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });

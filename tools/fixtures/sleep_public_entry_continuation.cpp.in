@@ -26,10 +26,18 @@ static bool sharedSleepWakeClassified(unsigned long long g){return fixtureClassi
 static ULONGLONG sgNowFileTime(){return fixtureNow;}
 static ULONGLONG GetTickCount64(){return fixtureTick;}
 static ULONGLONG currentPowerGeneration(){return fixtureGeneration;}
-static bool sgModernStandbyRepairSupported(){return true;}
+static bool fixtureAdvanceEpochAfterCapture=false;
+static bool sgModernStandbyRepairSupported(){
+ if(fixtureAdvanceEpochAfterCapture){fixtureAdvanceEpochAfterCapture=false;++g_sleepRecoveryAutoConfigEpoch;}
+ return true;
+}
 static void sgNotifyWork(){}
 static void postSleepRecoveryAutoStatus(){}
-static void sgRecordFact(const char*,const json&){}
+static std::vector<std::pair<std::string,json>> armFacts;
+static void sgRecordFact(const char* event,const json& details){
+ const std::string name(event);
+ if(name=="sleep-steam-wake-await-kernel"||name=="sleep-recovery-automatic-armed")armFacts.emplace_back(name,details);
+}
 static void steamOriginalRecoveryWake(unsigned long long){}
 static unsigned queued=0;
 static bool poolSubmit(std::function<void()>){++queued;return true;}
@@ -43,7 +51,10 @@ struct Captured {ULONGLONG generation=7,configEpoch=1,boundaryGeneration=7,power
  std::shared_ptr<Request> request=std::make_shared<Request>();std::shared_ptr<ProcessPort> selectedProcess=std::make_shared<ProcessPort>();std::shared_ptr<Identity> identitySnapshot=std::make_shared<Identity>();};
 static Captured captured;
 static bool originalRulesCurrent(const Captured& v,ULONGLONG e){return v.request&&captured.request==v.request&&!v.request->revoked&&v.request->serial==9&&e==1&&v.generation==fixtureGeneration&&v.configEpoch==g_sleepRecoveryAutoConfigEpoch;}
-static Captured capturedFor(ULONGLONG g){return g==captured.generation&&captured.configEpoch==g_sleepRecoveryAutoConfigEpoch&&captured.request&&!captured.request->revoked&&captured.request->cancellation->current()?captured:Captured{};}
+static Captured capturedFor(ULONGLONG g){
+ if(g==captured.generation&&captured.configEpoch==g_sleepRecoveryAutoConfigEpoch&&captured.request&&!captured.request->revoked&&captured.request->cancellation->current())return captured;
+ return Captured{0,0,0,0,{0,0},nullptr,nullptr,nullptr};
+}
 static Captured wakeBoundaryFor(ULONGLONG g){return capturedFor(g);}
 static json capturedPauseState(ULONGLONG){return {{"available",true},{"manualPauseHeld",false},{"waitForSleepRelease",false}};}
 }
@@ -105,7 +116,7 @@ static bool admitted(){return g_sleepRecoveryAutoPending&&state.phase=="waiting"
 
 static constexpr ULONGLONG entryJoinE=134392908500000000ULL,entryJoinC=entryJoinE+10000ULL,entryJoinOld=entryJoinE-10000ULL,entryJoinNew=entryJoinE+20000ULL;
 static void entryJoinReset(){fixtureAllowed=fixtureClassified=true;fixtureRetrying=false;g_exitRequested=false;g_sleepRecoveryAutoConfigEpoch=1;fixtureGeneration=7;fixtureTick=4000;fixtureNow=entryJoinE+10000000ULL;
- g_steamSettingsObserver.current=true;g_powerLifecycle=PowerLifecycle::Ready;g_sleepRecoveryAutoPending=false;queued=0;SleepSteamRecovery::captured={};state={};ymcc::sleeppower::nativeWakeFacts.resetLocked();}
+ fixtureAdvanceEpochAfterCapture=false;g_steamSettingsObserver.current=true;g_powerLifecycle=PowerLifecycle::Ready;g_sleepRecoveryAutoPending=false;queued=0;SleepSteamRecovery::captured={};state={};ymcc::sleeppower::nativeWakeFacts.resetLocked();}
 static void entryJoinOldPbt(){ymcc::sleeppower::nativeWakeFacts.interactive(7,7,2999,4000,fixtureNow);}
 static void entryJoinNewPbt(){ymcc::sleeppower::nativeWakeFacts.interactive(7,7,3002,4000,fixtureNow);}
 static void entryJoinEntry(){ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,entryJoinE,fixtureNow);}
@@ -117,6 +128,69 @@ static void strictInitial(){entryJoinReset();ymcc::sleeppower::nativeWakeFacts.k
 static void strictLateEntry(){fixtureTick+=100;fixtureNow+=1000000;ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,strictEntry,fixtureNow);}
 static void strictSuccessor(){fixtureTick+=100;fixtureNow+=1000000;ymcc::sleeppower::nativeWakeFacts.interactive(7,7,fixtureTick,fixtureTick,fixtureNow);ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictNext,fixtureNow);ymcc::sleeppower::nativeWakeFacts.ready(7);captureReady(7);}
 int main(int argc,char** argv){
+
+ if(argc==2&&std::string(argv[1])=="arm-receipt"){
+   test("arming Steam observation is not a repair action",[]{
+     entryJoinReset();armFacts.clear();
+     arm(7);arm(7);
+     require(armFacts.size()==1&&armFacts[0].first=="sleep-steam-wake-await-kernel","missing-or-duplicate-wait-event");
+     require(!armFacts[0].second.value("repairTriggered",true),"waiting-misreported-as-repair");
+     ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictFirst,fixtureNow);
+     captureReady(7);arm(7);
+     require(armFacts.size()==2&&armFacts[1].first=="sleep-recovery-automatic-armed","missing-or-duplicate-armed-event");
+     require(g_sleepRecoveryAutoPending&&state.phase=="waiting"&&queued==0,"arm-did-not-stop-before-worker-dispatch");
+     require(!armFacts[1].second.value("repairTriggered",true),"observation-misreported-as-repair");
+     require(!armFacts[0].second.value("observationArmed",true)&&armFacts[1].second.value("observationArmed",false),"observation-state-not-reported");
+   });
+   std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"selection","arm-receipt"},{"nativeOsActions",0}}.dump()<<"\n";return failed?3:0;
+ }
+
+ if(argc==2&&std::string(argv[1])=="boundary-diagnostics"){
+   test("wake admission distinguishes a usable captured boundary from an empty capture",[]{
+     const auto evaluate=[](const char* expected,bool fresh,bool allowed){
+       arm(7);
+       require(state.wakeAdmission.value("originalBoundaryStatus",std::string())==expected,"wrong-original-boundary-status");
+       require(state.wakeAdmission.value("proofFresh",!fresh)==fresh,"wrong-proof-freshness");
+       require(g_sleepRecoveryAutoPending==allowed&&queued==0,"diagnostics-changed-admission");
+       require(state.wakeAdmission.value("kernelWakeConfirmed",!allowed)==allowed,"wrong-kernel-confirmation");
+     };
+     const auto proof=[](){ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictFirst,fixtureNow);};
+     entryJoinReset();SleepSteamRecovery::captured.powerBoundaryFileTime=0;proof();evaluate("missing",true,false);
+     entryJoinReset();SleepSteamRecovery::captured.configEpoch=2;proof();evaluate("missing",true,false);
+     entryJoinReset();SleepSteamRecovery::captured.generation=6;proof();evaluate("missing",true,false);
+     entryJoinReset();evaluate("current",false,false);
+     entryJoinReset();proof();evaluate("current",true,true);
+   });
+   test("epoch change after capture read leaves fresh proof unconfirmed",[]{
+     entryJoinReset();
+     ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictFirst,fixtureNow);
+     fixtureAdvanceEpochAfterCapture=true;
+     arm(7);
+     const auto& receipt=state.wakeAdmission;
+     require(state.configEpoch==2&&receipt.value("originalBoundaryStatus",std::string())=="not-current","old-copy-misreported-as-current");
+     require(receipt.value("boundaryFileTime",std::string())==std::to_string(SleepSteamRecovery::captured.powerBoundaryFileTime),"old-copy-lost-original-boundary");
+     require(receipt.value("proofFresh",false)&&!receipt.value("kernelWakeConfirmed",true),"fresh-proof-borrowed-old-epoch-boundary");
+     require(state.phase=="wake-proof-wait"&&!state.seenGeneration&&!g_sleepRecoveryAutoPending&&queued==0,"old-epoch-capture-armed-work");
+   });
+   test("late capture requires proof without resetting the first wait clock",[]{
+     entryJoinReset();const auto capture=SleepSteamRecovery::captured;
+     SleepSteamRecovery::captured.powerBoundaryFileTime=0;
+     arm(7);
+     const auto first=state.wakeAdmission;const auto firstWait=state.wakeCandidateAt;
+     require(first.value("originalBoundaryStatus",std::string())=="missing"&&firstWait==fixtureTick,"first-wait-not-recorded");
+     SleepSteamRecovery::captured=capture;fixtureTick+=120;
+     captureReady(7);arm(7);
+     require(state.wakeAdmission==first&&state.wakeCandidateAt==firstWait,"capture-or-duplicate-rewrote-first-wait");
+     require(!state.seenGeneration&&!g_sleepRecoveryAutoPending&&queued==0,"capture-alone-armed-work");
+     ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictFirst,fixtureNow);
+     captureReady(7);
+     const auto& receipt=state.wakeAdmission;
+     require(state.phase=="waiting"&&g_sleepRecoveryAutoPending&&queued==0,"joined-proof-did-not-arm");
+     require(receipt.value("originalBoundaryStatus",std::string())=="current"&&receipt.value("kernelWakeConfirmed",false),"admission-retained-stale-diagnostics");
+     require(receipt.value("deferredCandidateObserved",false)&&receipt.value("candidateWaitMs",0)==120,"admission-lost-first-wait-clock");
+   });
+   std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"selection","boundary-diagnostics"},{"nativeOsActions",0}}.dump()<<"\n";return failed?3:0;
+ }
 
  if(argc==2&&std::string(argv[1])=="expired-then-next-generation"){
  test("expired-operation-does-not-block-a-new-confirmed-generation",[]{

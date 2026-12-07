@@ -1,12 +1,15 @@
 import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
 import {need,hash,read} from './contract.mjs';
 const save=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n');
-function execute({program,args,cwd,name,timeout,env}){
- const startedAt=new Date().toISOString(),child=spawnSync(program,args,{cwd,env,windowsHide:true,encoding:null,timeout,maxBuffer:4*1024*1024});
+function executeProbe({program,args,cwd,name,timeout,env}){
+ const startedAt=new Date().toISOString(),started=performance.now(),child=spawnSync(program,args,{cwd,env,windowsHide:true,encoding:null,timeout,maxBuffer:4*1024*1024});
+ const returned=performance.now(),endedAt=new Date().toISOString();
  const stdout=path.join(cwd,name+'.stdout.log'),stderr=path.join(cwd,name+'.stderr.log');fs.writeFileSync(stdout,child.stdout??Buffer.alloc(0));fs.writeFileSync(stderr,child.stderr??Buffer.alloc(0));
- const record={program,args,pid:child.pid,startedAt,endedAt:new Date().toISOString(),exitCode:child.status,error:child.error?.code??null,signal:child.signal,naturalExit:child.status!==null&&!child.error&&!child.signal,stdout,stderr,stdoutSha256:hash(stdout),stderrSha256:hash(stderr)};save(path.join(cwd,name+'.execution.json'),record);need(record.naturalExit,'SUPPLEMENTAL_OWNED_PROCESS_INCOMPLETE:'+name);return{record,stdout:(child.stdout??Buffer.alloc(0)).toString('utf8'),stderr:(child.stderr??Buffer.alloc(0)).toString('utf8')};
+ const record={program,args,pid:child.pid,startedAt,endedAt,processWallMs:returned-started,exitCode:child.status,error:child.error?.code??null,signal:child.signal,naturalExit:child.status!==null&&!child.error&&!child.signal,stdout,stderr,stdoutSha256:hash(stdout),stderrSha256:hash(stderr)};record.logWriteAndHashMs=performance.now()-returned;save(path.join(cwd,name+'.execution.json'),record);need(record.naturalExit,'SUPPLEMENTAL_OWNED_PROCESS_INCOMPLETE:'+name);return{record,stdout:(child.stdout??Buffer.alloc(0)).toString('utf8'),stderr:(child.stderr??Buffer.alloc(0)).toString('utf8')};
 }
-export async function runHostSupplementalProbe({inputRoot,moduleRelative,root,managed}){
+export async function runHostSupplementalProbe({inputRoot,moduleRelative,root,managed,stageTimeout=cap=>cap}){
+ stageTimeout(1);
+ const execute=options=>executeProbe({...options,timeout:stageTimeout(options.timeout)});
  const leaf=path.join(inputRoot,moduleRelative),spec=read(path.join(leaf,'spec.json')),tool=read(path.join(leaf,'toolchain-inputs.json')),contract=read(path.join(leaf,'managed-compiler-contract.json')),snapshot=read(path.join(root,'input-snapshot.json'));
  const directory=path.join(root,'host-supplemental-probe');need(!fs.existsSync(directory),'FRESH_SUPPLEMENTAL_ROOT_REQUIRED');fs.mkdirSync(directory);
  const host=managed.programs.find(r=>r.project==='Host');need(host?.exitCode===0&&hash(host.dll)===host.dllSha256,'CURRENT_COMPILED_HOST_REQUIRED');

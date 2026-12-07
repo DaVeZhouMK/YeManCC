@@ -6,6 +6,9 @@ This entry runs the existing five TypeScript test suites without changing their 
 node tools/ymcc_sim/global/consumer/fan-global/run.mjs --evidence-root <fresh absolute directory> --output <result.json>
 ```
 
+For an explicit local selection without retained artifacts, use `--transient --test display-evidence`.
+This runs the same checks in a private G-drive directory, prints a summary, and removes its scratch directory on normal exit or handled failure. Do not combine it with `--evidence-root` or `--output`; use explicit evidence mode for a durable receipt.
+
 Optional `--repo-root` identifies the current checkout; the default is this containing repository. Optional `--test startup-self-heal,control-self-heal,lifecycle,wake-progress,display-evidence` selects only those reviewed original suites. The exported API is `runFanGlobalRegressions({repoRoot,evidenceRoot,output,timeoutMs,tests})`.
 
 | Suite | Original entry | Meaning |

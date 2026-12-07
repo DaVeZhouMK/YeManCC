@@ -1,8 +1,21 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
 const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
 export function extractFunction(source,name){
- const m=new RegExp('^static[^\\n;{]*\\b'+name+'\\s*\\(','m').exec(source);if(!m)throw Error('STARTUP_FUNCTION_MISSING:'+name);
- const start=m.index,open=source.indexOf('{',start);let depth=0,state='code',end;
+ const pattern=new RegExp('^static[^\\n;{]*\\b'+name+'\\s*\\(','gm');
+ let match,open=-1;
+ while((match=pattern.exec(source))){
+  let params=1;
+  for(let i=pattern.lastIndex;i<source.length;i++){
+   const c=source[i];
+   if(c==='(')params++;
+   else if(c===')')params--;
+   else if(params===0&&c===';')break;
+   else if(params===0&&c==='{'){open=i;break;}
+  }
+  if(open>=0)break;
+ }
+ if(open<0)throw Error('STARTUP_FUNCTION_MISSING:'+name);
+ const start=match.index;let depth=0,state='code',end;
  for(let i=open;i<source.length;i++){const c=source[i],n=source[i+1];if(state==='line'){if(c==='\n')state='code';continue;}if(state==='block'){if(c==='*'&&n==='/'){state='code';i++;}continue;}if(state==='string'||state==='char'){if(c==='\\'){i++;continue;}if(c===(state==='string'?'"':"'"))state='code';continue;}if(c==='/'&&n==='/'){state='line';i++;continue;}if(c==='/'&&n==='*'){state='block';i++;continue;}if(c==='"'||c==="'"){state=c==='"'?'string':'char';continue;}if(c==='{')depth++;if(c==='}'&&--depth===0){end=i+1;break;}}
  if(!end)throw Error('STARTUP_UNCLOSED_FUNCTION:'+name);const code=source.slice(start,end);return {name,code,startLine:source.slice(0,start).split('\n').length,endLine:source.slice(0,end).split('\n').length,sha256:sha(code)};
 }

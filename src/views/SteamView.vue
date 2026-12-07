@@ -70,12 +70,18 @@ async function requestWallpaperDownloads(event:MouseEvent){
   const cancel=wallpaperManualActive.value, prior=wallpaperDownloads.value.manualRequestId;
   const acknowledge=captureKeyFeedbackAction(event), target=event.currentTarget as HTMLElement;
   const sectionEpoch=steamSectionFeedbackEpoch;
+  const powerAtClick=cancel?null:getSharedPowerLifecycle();
+  const powerKey=sharedPowerOperationKey(powerAtClick),publication=powerAtClick?.publicationRevision;
   const current=()=>sectionEpoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&target.isConnected;
   wallpaperDownloadBusy.value=true;wallpaperDownloadError.value='';
   try{
     if(cancel&&!prior){wallpaperDownloadError.value='未确认当前补齐批次';return;}
     const result=cancel?await gameMediaDownloads.cancelManual(prior!):await gameMediaDownloads.requestNow();
-    if(!current())return;
+    if(!current()||!result)return;
+    if(!cancel){
+      const live=getSharedPowerLifecycle();
+      if(live?.scopeReadbackPending||sharedPowerOperationKey(live)!==powerKey||live?.publicationRevision!==publication)return;
+    }
     const receipt=result?.manualReceipt;
     const accepted=receipt?.action===(cancel?'cancel':'start')&&typeof receipt.requestId==='string'&&receipt.requestId!==''&&
       (cancel?receipt.requestId===prior:receipt.requestId!==prior);
@@ -135,7 +141,7 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import { dialog, shell } from '@/bridge/api';
 import { isUiVisible, onUiVisibilityChange, getUiVisibilityState } from '@/bridge/uiLifecycle';
 import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey,
-  sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+  sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { steamUi, type SteamUiState } from '@/bridge/steamUi';
 import { createSteamReadBudget, STEAM_AUTOMATIC_READ_GAP_MS } from '@/bridge/steamReadBudget';
 import {
@@ -261,6 +267,7 @@ let steamActive = false;
 let steamPowerIntent = 0, steamPowerPending = false;
 let stopUiVisibility: (() => void) | null = null;
 let stopSteamPowerObservation: (() => void) | null = null;
+let steamWakeObservation: 'idle' | 'queued' | 'reading' | 'confirmed-while-reading' | 'failed' = 'idle';
 let steamVisibilitySeedPending = false;
 const customLibrarySummary = ref<CustomSteamLibrarySummary | null>(null);
 const customLibraryBusy = ref(false);
@@ -313,7 +320,7 @@ function steamObservationDelay(kind: SteamObservationKind): number | null {
 function resumeQueuedSteamObservation(): void {
   if (steamStateRefreshQueued) queueSteamStateRefresh(steamStateRefreshQueued);
 }
-async function refreshSteamState(options?: { automatic: true; publishedOnly?: true }): Promise<SteamUiState | null> {
+async function refreshSteamState(options?: { automatic?: true; publishedOnly?: true; wakeObservation?: true }): Promise<SteamUiState | null> {
   if (steamObservationBlocked) return null;
   const automatic = options?.automatic === true;
   const kind = options?.publishedOnly ? 'published' : 'passive';
@@ -332,6 +339,8 @@ async function refreshSteamState(options?: { automatic: true; publishedOnly?: tr
   steamStateReadBusy = true;
   const { signal } = steamObservationCancellation = new AbortController();
   const epoch = steamObservationEpoch;
+  const wakeObservation = options?.wakeObservation === true;
+  if (wakeObservation) steamWakeObservation = 'reading';
   steamLastStatusRead = performance.now();
   let probing = kind === 'passive';
   const visibilitySeed = steamVisibilitySeedPending && automatic && probing;
@@ -363,6 +372,11 @@ async function refreshSteamState(options?: { automatic: true; publishedOnly?: tr
     if (probing && epoch === steamObservationEpoch) steamReadBudget.finished(confirmed);
     if (epoch === steamObservationEpoch && steamActive && steamReadVisible()) {
       acceptSteamState(state);
+      if (wakeObservation && (steamWakeObservation === 'reading' || steamWakeObservation === 'confirmed-while-reading')) {
+        const rechecked = steamWakeObservation === 'confirmed-while-reading';
+        steamWakeObservation = confirmed ? 'idle' : 'failed';
+        if (rechecked && !confirmed) recheckSteamWakeObservation();
+      } else if (confirmed && steamWakeObservation === 'failed') steamWakeObservation = 'idle';
       if (visibilitySeed && !confirmed) queueSteamResumeRefresh();
     }
     return epoch === steamObservationEpoch ? state : null;
@@ -390,7 +404,7 @@ function queueSteamStateRefresh(kind: SteamObservationKind = 'published') {
     if (wait !== null && wait > 0) { queueSteamStateRefresh(queued); return; }
     steamStateRefreshQueued = null;
     const force = steamForceObservation; steamForceObservation = false;
-    void refreshSteamState(force ? undefined : queued === 'published'
+    void refreshSteamState(force ? (steamWakeObservation === 'queued' ? { wakeObservation: true } : undefined) : queued === 'published'
       ? { automatic: true, publishedOnly: true } : { automatic: true });
   }, Math.max(350, delay ?? 0));
 }
@@ -398,6 +412,14 @@ function queueSteamStateRefresh(kind: SteamObservationKind = 'published') {
 function queueSteamResumeRefresh() {
   steamReadBudget.renew(); steamForceObservation = true;
   queueSteamStateRefresh('passive'); // One renewed observation only; never a launch/mode action.
+}
+function recheckSteamWakeObservation() {
+  if (steamObservationBlocked || !steamActive || !steamReadVisible()) return;
+  if (steamWakeObservation === 'reading') steamWakeObservation = 'confirmed-while-reading';
+  else if (steamWakeObservation === 'failed') {
+    steamWakeObservation = 'idle';
+    queueSteamResumeRefresh();
+  }
 }
 function stopSteamConfirmation() {
   steamConfirmation?.cancel();
@@ -426,6 +448,7 @@ function finishSteamPower(intent: number) {
 }
 function retireSteamObservation(acrossPowerBoundary = false) {
   ++steamObservationEpoch;
+  steamWakeObservation = 'idle';
   steamVisibilitySeedPending = false;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamStateRefreshQueued = null; steamForceObservation = false;
@@ -564,44 +587,122 @@ const addonEditBusy = ref(false);
 const addonLaunchBusy = ref(false);
 let addonRefreshPending = false, addonRecoveryPending = false, addonViewEpoch = 0;
 let addonRead: AbortController | null = null;
+let addonRecheckRead: AbortController | null = null;
+let addonSubmitted: { scope: SharedPowerWriteScope; reply: AbortController; key: string; requestId: string; readyRechecked?: boolean } | null = null;
+let addonUncertainRequest: { scope: SharedPowerWriteScope; requestId: string; retries: number } | null = null;
+let addonSettlementTimer: ReturnType<typeof setTimeout> | undefined;
+const addonSettlementRetryMs = [1000, 2000, 4000] as const;
+let addonQueuedRecheckKey: string | undefined;
+let addonRetiredEditScope: SharedPowerWriteScope | undefined;
 
 function retireAddonRead(requeue: boolean) {
   const previous = addonRead;
   addonRead = null;
+  addonRecheckRead = null;
   if (!previous) return;
   if (requeue) addonRefreshPending = true;
   previous.abort();
 }
 function retireAddonRefresh() {
   ++addonViewEpoch;
+  if (addonSettlementTimer !== undefined) addonRefreshPending = true;
+  cancelAddonSettlementTimer();
+  addonQueuedRecheckKey = undefined;
+  if (addonSubmitted) addonSubmitted.readyRechecked = false;
   retireAddonRead(true);
+}
+function cancelAddonSettlementTimer() {
+  if (addonSettlementTimer !== undefined) clearTimeout(addonSettlementTimer);
+  addonSettlementTimer = undefined;
+}
+function scheduleAddonSettlementCheck(request: NonNullable<typeof addonUncertainRequest>, key: string) {
+  const delay = addonSettlementRetryMs[request.retries];
+  if (delay === undefined) return;
+  addonSettlementTimer = setTimeout(() => {
+    addonSettlementTimer = undefined;
+    if (addonUncertainRequest !== request || addonRetiredEditScope || addonPowerKey.value !== key ||
+        !steamActive || !isUiVisible()) return;
+    ++request.retries;
+    addonRefreshPending = true;
+    void flushAddonRefresh();
+  }, delay);
 }
 const addonPresentationEvents = ['ipc:window.keyFeedbackEpoch', 'ipc:window.overlayPresentation'];
 function retireAddonPresentation() { ++addonViewEpoch; }
 function linkedPowerKey(power: SharedPowerLifecycleSnapshot | null) {
   return power?.scopeReadbackPending ? undefined : sharedPowerOperationKey(power);
 }
+function addonScopeAdvanced(live: SharedPowerWriteScope | null, old: SharedPowerWriteScope) {
+  return !!live && live.every((value, i) => value >= old[i]) && live.some((value, i) => value > old[i]);
+}
 function updateAddonPower(power: SharedPowerLifecycleSnapshot) {
   const next = linkedPowerKey(power);
   if (next === addonPowerKey.value) return;
   if (addonPowerKey.value !== undefined) retireAddonRefresh();
   addonPowerKey.value = next;
-  if (next) void flushAddonRefresh();
+  if (next) {
+    const live = sharedPowerWriteScope(power);
+    const pending = addonSubmitted;
+    if (pending && addonScopeAdvanced(live, pending.scope)) {
+      addonRetiredEditScope = pending.scope;
+      pending.reply.abort();
+    }
+    if (addonUncertainRequest && addonScopeAdvanced(live, addonUncertainRequest.scope))
+      addonRetiredEditScope = addonUncertainRequest.scope;
+    if (addonRecoveryPending) addonRefreshPending = true;
+    void flushAddonRefresh();
+  }
+}
+function onAddonEditCompleted(event: Event) {
+  if (!addonUncertainRequest || (event as CustomEvent).detail?.requestId !== addonUncertainRequest.requestId) return;
+  if (!steamActive || !isUiVisible()) {
+    addonRefreshPending = true;
+    return;
+  }
+  const power = getSharedPowerLifecycle();
+  if (power) recheckAddonRecovery(power);
+}
+function recheckAddonRecovery(power: SharedPowerLifecycleSnapshot) {
+  const key = linkedPowerKey(power);
+  if (!key || key !== addonPowerKey.value || !steamActive || !isUiVisible()) return;
+  if (addonSubmitted?.key === key) {
+    addonSubmitted.readyRechecked = true;
+    return;
+  }
+  if (!addonRecoveryPending) return;
+  if (addonRead) addonRecheckRead = addonRead;
+  else {
+    addonRefreshPending = true;
+    void flushAddonRefresh();
+  }
 }
 async function flushAddonRefresh() {
-  if ((!addonRefreshPending && !addonRecoveryPending) || addonRead || addonEditBusy.value ||
+  if (!addonRefreshPending || addonRead || addonEditBusy.value ||
       !steamActive || !isUiVisible() || (addonRecoveryPending && !addonPowerKey.value)) return;
   addonRefreshPending = false;
+  cancelAddonSettlementTimer();
   const owner = addonRead = new AbortController();
+  const request = addonUncertainRequest, key = addonPowerKey.value;
+  if (addonQueuedRecheckKey !== undefined && addonQueuedRecheckKey === addonPowerKey.value) addonRecheckRead = owner;
+  addonQueuedRecheckKey = undefined;
   try {
-    const config = await readSteamLinkedConfig(owner.signal).catch(() => null);
+    const result = await readSteamLinkedConfig(owner.signal, addonRetiredEditScope, request?.requestId).catch(() => null);
     if (addonRead !== owner || !steamActive || !isUiVisible()) return;
-    addonRecoveryPending = false;
+    const config = result === 'pending' ? null : result;
+    if (config) {
+      addonRecoveryPending = false;
+      addonRetiredEditScope = undefined;
+      addonUncertainRequest = null;
+    }
+    else if (addonRecheckRead === owner) addonRefreshPending = true;
+    else if (result === 'pending' && request && key && addonUncertainRequest === request && addonPowerKey.value === key)
+      scheduleAddonSettlementCheck(request, key);
     addonConfirmed.value = config !== null;
     if (config) addonConfig.value = config;
     addonConfigError.value = config ? '' : '联动配置未确认。';
   } finally {
     if (addonRead === owner) {
+      addonRecheckRead = null;
       addonRead = null;
       void flushAddonRefresh();
     }
@@ -664,6 +765,7 @@ function recoverAddonConfig(status: 'conflict' | 'unavailable' | 'unconfirmed') 
   if (status !== 'unavailable') {
     addonConfirmed.value = false;
     addonRecoveryPending = true;
+    addonRefreshPending = true;
   }
 }
 
@@ -690,8 +792,11 @@ async function runAddonEdit(
 
     // Only an actual edit supersedes the old read. The picker alone does not.
     retireAddonRead(false);
+    const requestId = crypto.randomUUID();
     submitted = true;
-    const result = await editSteamLinkedConfig(config, edit, powerScope);
+    const reply = new AbortController();
+    addonSubmitted = { scope: powerScope, reply, key, requestId };
+    const result = await editSteamLinkedConfig(config, edit, powerScope, reply.signal, requestId);
     if (key !== linkedPowerKey(getSharedPowerLifecycle())) {
       recoverAddonConfig('unconfirmed');
     } else if ('config' in result) {
@@ -704,9 +809,16 @@ async function runAddonEdit(
       recoverAddonConfig(result.status);
     }
   } catch {
-    if (submitted) recoverAddonConfig('unconfirmed');
+    if (submitted && addonSubmitted) {
+      const { scope, requestId } = addonSubmitted;
+      addonUncertainRequest = { scope, requestId, retries: 0 };
+      recoverAddonConfig('unconfirmed');
+    }
     else if (current()) addonConfigError.value = '无法打开程序选择窗口。';
   } finally {
+    if (addonRecoveryPending && addonSubmitted?.readyRechecked && addonSubmitted.key === addonPowerKey.value)
+      addonQueuedRecheckKey = addonSubmitted.key;
+    addonSubmitted = null;
     addonEditBusy.value = false;
     void flushAddonRefresh();
   }
@@ -901,9 +1013,11 @@ async function openCustomLibrary() {
   }
 }
 
-function onCustomLibraryClosed() {
+function onCustomLibraryClosed(event: Event) {
   customLibraryRunning.value = false;
   customLibraryBusy.value = false;
+  const startupError = (event as CustomEvent<{ startupError?: string }>).detail?.startupError;
+  if (startupError) showNotice(startupError);
   void refreshCustomLibrarySummary();
 }
 
@@ -959,14 +1073,21 @@ onMounted(() => {
     if (steamObservationBlocked) return;
     if (stage <= wakeStage) return;
     wakeStage = stage;
-    if (!first && steamActive && steamReadVisible()) queueSteamResumeRefresh();
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    if (!first && steamActive && steamReadVisible()) {
+      steamWakeObservation = 'queued';
+      queueSteamResumeRefresh();
+    }
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: power => {
+    recheckSteamWakeObservation();
+    recheckAddonRecovery(power);
+  } });
   for (const event of steamReadonlyEvents) window.addEventListener(event, queueSteamResumeRefresh);
   // document visibility can return after resume-ready while powerReady is still false.
   // The aggregate lifecycle suppresses that unchanged false state; read-only Steam
   // detection must not miss the document's own visibility edge.
   document.addEventListener('visibilitychange', queueSteamResumeRefresh);
   for (const event of addonPresentationEvents) window.addEventListener(event, retireAddonPresentation);
+  window.addEventListener('ipc:steam.links.config.editCompleted', onAddonEditCompleted);
   window.addEventListener('customSteamLibrary:closed', onCustomLibraryClosed);
   window.addEventListener('customSteamLibrary:conflict', onCustomLibraryConflict);
   let subscribing = true;
@@ -1006,6 +1127,7 @@ onBeforeUnmount(() => {
   for (const event of steamReadonlyEvents) window.removeEventListener(event, queueSteamResumeRefresh);
   document.removeEventListener('visibilitychange', queueSteamResumeRefresh);
   for (const event of addonPresentationEvents) window.removeEventListener(event, retireAddonPresentation);
+  window.removeEventListener('ipc:steam.links.config.editCompleted', onAddonEditCompleted);
   window.removeEventListener('customSteamLibrary:closed', onCustomLibraryClosed);
   window.removeEventListener('customSteamLibrary:conflict', onCustomLibraryConflict);
   steamActive = false;

@@ -127,7 +127,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "3e785016d3aba08026f570693fc218880ca9b63e9e1066815cdf5b95ebcee5bf"
+      "sha256": "6d14b62b07cf29acd7e6ec38c5fc4c781bf4db2400388bc62044c6c24ade482d"
     },
     {
       "path": "src/bridge/aiFanMock.ts",
@@ -135,11 +135,11 @@
     },
     {
       "path": "src/bridge/api.ts",
-      "sha256": "4b781c0525323fc792859a9ee2461131de82cafd3c6b7a93a82657b17e1b46d3"
+      "sha256": "b4cfd3778e49ffe048d074d32da4810fcd0e82ff5195a351a3c540f3e463371f"
     },
     {
       "path": "src/bridge/bootModeGlobalPreferences.ts",
-      "sha256": "52a02beeafabf7a03af3cf2c5b78b9bcbf2c6f76439f26d554bcea1def255894"
+      "sha256": "d7f33145c72658096df164a88e2b4151beff35585c3695cc6f93dfdf6ce7574c"
     },
     {
       "path": "src/bridge/bootModeSharedShortcuts.ts",
@@ -151,7 +151,7 @@
     },
     {
       "path": "src/bridge/fanApi.ts",
-      "sha256": "355db71b1061ea728d733b7d292d4520b6eb76cacb30a6c38d88cf66f34f0133"
+      "sha256": "da04cdff9f533b927235bc4647c5e31ee3731ba0a5964a88896445deeab2fc57"
     },
     {
       "path": "src/bridge/fanCurve.ts",
@@ -167,7 +167,7 @@
     },
     {
       "path": "src/bridge/fanHost.ts",
-      "sha256": "c882814ea0d2346eeb884c95e95d36eae999cb387b0487ada8216695a8284bac"
+      "sha256": "eb287c8a1e74bf7f31f49d044c6d137c792ed8b1c5b296aaa37fa372dab8c28d"
     },
     {
       "path": "src/bridge/fanHost/capabilityAdmission.ts",
@@ -187,11 +187,11 @@
     },
     {
       "path": "src/bridge/fanHostInstallerRepair.ts",
-      "sha256": "7890e2ac4d246fe9bc30edb3d391b74aec1202c618aff3b7fbfcabd8c0668145"
+      "sha256": "a6e22758b670d61bf5a19ac616d83199b8d4e2cb14b3ef489dda5c9a6b0d87a0"
     },
     {
       "path": "src/bridge/fanSessionEvidence.ts",
-      "sha256": "efa7f17270e6f9dc1d61d972ba648650a2295476ef19b905f78daa5b05707e41"
+      "sha256": "9c1a7ef1f1e175140c056c64e75bdc608ee833c140f0b588e111da7445b658fb"
     },
     {
       "path": "src/bridge/hardwareCoordinator.ts",
@@ -211,7 +211,7 @@
     },
     {
       "path": "src/bridge/ipc.ts",
-      "sha256": "dd43d7efe55e90d457145b226d204008d523ea1022943482470fe30c83432cb5"
+      "sha256": "12f3ffa527d64e19f9930bc2934779074da64d3765206801c9760e272acab0d3"
     },
     {
       "path": "src/bridge/monitorAppliedTdp.ts",
@@ -227,7 +227,7 @@
     },
     {
       "path": "src/bridge/monitorData.ts",
-      "sha256": "b202d0f72d28bd5f0960ff5a30f1ac0a4161b517775527ef49ad069428f94043"
+      "sha256": "4bb124284b2bf52280f0c84337a5d617882c4a97d49523e198bb3ae28f2b86d6"
     },
     {
       "path": "src/bridge/monitorDisplayFeed.ts",
@@ -267,11 +267,11 @@
     },
     {
       "path": "src/bridge/powerLifecycleState.ts",
-      "sha256": "77f3606fc90f5074ce7a5439f81a596f3cb51efab2d564b3e8dcb6393b25be94"
+      "sha256": "62461bf68d2722e2b59dce0bb74424736dbba9c95d122df18c730b92ab063c77"
     },
     {
       "path": "src/bridge/powerSource.ts",
-      "sha256": "aa0db7ab717de757ca48639b53a7eda331337301ab1ae0c34ceaa01de68b89da"
+      "sha256": "036507e07587c189baa02439380e4902f630d28feabc643b75459d37f219cc52"
     },
     {
       "path": "src/bridge/quickAppDefaults.ts",
@@ -283,11 +283,11 @@
     },
     {
       "path": "src/bridge/settingsRepository.ts",
-      "sha256": "69abf07a597d785ad2c67d983c8fc7d01fc19dff9ad63c376aef71eda4529b83"
+      "sha256": "9a70a32efd08642a58edd2bc6dcce0a0fb6f4bfe7f88500ff299729730f5058e"
     },
     {
       "path": "src/bridge/settingsSnapshot.ts",
-      "sha256": "a12b387d0bd2067759be829512a3abbe4284e0c2ebcf14981f7332b1d8894f25"
+      "sha256": "f5efea815e328b982441f2183af429bfb57784627a42daff7289ea5bb8f84aeb"
     },
     {
       "path": "src/bridge/steamInstallationFacts.ts",
@@ -299,11 +299,11 @@
     },
     {
       "path": "src/bridge/topmon.ts",
-      "sha256": "403cfe3831a6e978c35fea10969c81749735dc64377c73200640d4d028b002a5"
+      "sha256": "ccd5441f7016f3f5258d399e51f835fe9cd96bb562ace2e7e7c51fb869948b5b"
     },
     {
       "path": "src/bridge/uiLifecycle.ts",
-      "sha256": "bbd4be72247645481d7c2e260edac5060496d34d3b134ba62692d662dfa4e86e"
+      "sha256": "a4e2fba38759f32743ae495a758cd364b3f2a3ced3b222d4161e342e2147ceca"
     },
     {
       "path": "tools/fan_close_observation_refusal_selftest.ts",
@@ -340,6 +340,50 @@
     {
       "path": "tsconfig.node.json",
       "sha256": "9e2abb169ea87b7190613a1d4da57ca608463a453bd4231fa3aeee5e308370dd"
+    },
+    {
+      "path": "src/bridge/monitorControlFeed.ts",
+      "sha256": "1880b376ea507b2ef9db9849ac89ff5e361e4b2bf193ea7c82fc86956ddf4b9d"
+    },
+    {
+      "path": "src/bridge/virtualOutputStatus.ts",
+      "sha256": "5a9cc689e7ee4d5877deee8e370d9e92238259ec4bb56ec2cee6aacc6100e677"
+    },
+    {
+      "path": "src/bridge/virtualTargetPolicy.ts",
+      "sha256": "17c4541fbdc5bf9383a5f8504c430356925c86beeb42ff5ca1a0611a05b31841"
+    },
+    {
+      "path": "src/bug-report/availability.ts",
+      "sha256": "d28150b6bf84500f67dfbf6e8b0d06fd38706c2384ea56de4eaae8103691e014"
+    },
+    {
+      "path": "src/bug-report/classify.ts",
+      "sha256": "cd2c669450617f93fc367647d9f8d9286eaa9d6a81248e8a3a9947d496d2d167"
+    },
+    {
+      "path": "src/bug-report/client.ts",
+      "sha256": "bc4052f5a05960cbe4cec28b9c3c84336987b311cda14f7b44ac3fd95d45263f"
+    },
+    {
+      "path": "src/bug-report/endpoint.mjs",
+      "sha256": "e45be00c02d5336a8c749865e058e217373a18e2dd0bd15d50a0e2e8aebd6570"
+    },
+    {
+      "path": "src/bug-report/queue.ts",
+      "sha256": "20e7f280dc86af1989a6be78414d86c0c2773926267b966655c8cbd897715d79"
+    },
+    {
+      "path": "src/bug-report/rules.json",
+      "sha256": "2c9b72dd4fedbdd5e8a43a24b1c8a62ca6906c095cb4db8a8afaf685f0b6c36e"
+    },
+    {
+      "path": "src/bug-report/wire-values.json",
+      "sha256": "546b5ac13979e83eda63735ac80ebe848f91fa53aea02a7566f0e7a3b051db36"
+    },
+    {
+      "path": "src/version.ts",
+      "sha256": "a4894f41e06c37f9f1564dcdb4c18c103e8c621399cf5b1b1a636e47ef1c28fa"
     }
   ],
   "realHttp": false,

@@ -131,7 +131,7 @@ export interface FanState {
 export interface FanApiAdapter {
   readonly enabled: boolean;
   handshake(timeoutMs?: number): Promise<FanHandshake>;
-  getState(timeoutMs?: number, diagnosticSource?: 'page-telemetry'): Promise<FanState>;
+  getState(timeoutMs?: number, diagnosticSource?: FanStateDiagnosticSource): Promise<FanState>;
   enable(nodes: readonly FanNode[], leaseId?: string): Promise<FanState>;
   applyPreset(name: FanPreset, leaseId?: string, nodes?: readonly FanNode[]): Promise<FanState>;
   disable(leaseId?: string, options?: { controlIntentOnly?: boolean }): Promise<FanState>;
@@ -159,7 +159,8 @@ export class FanApiError extends Error {
   /** Local request provenance; never populated from a Host error payload. */
   readonly requestPath?: string;
 
-  constructor(message: string, status: number, errorCode?: string, requestPath?: string) {
+  constructor(message: string, status: number, errorCode?: string, requestPath?: string,
+    readonly acquireOfferFinalized = false) {
     super(message);
     this.name = 'FanApiError';
     this.status = status;
@@ -197,6 +198,10 @@ const FAN_DIAGNOSTIC_STATE_KEYS = [
     'sourceFanMode', 'sourceFanOwnerEntered', 'sourceFanClosePending', 'sourceFanClosed', 'sourceFanAutomaticReturned', 'sourceFanGeneration',
     'resumeAccepted', 'resumeNoop', 'controlIntentCancelled',
   ] as const;
+
+export type FanStateDiagnosticSource = 'page-telemetry' | 'on-demand' | 'session-resync' |
+  'recovery-admission' | 'background-recovery' | 'startup-readback' | 'release-readback' |
+  'reattach-readback' | 'resume-readback' | 'close-readback' | 'close-cleanup-poll' | 'close-safety-poll';
 
 function summarizeFanState(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object') return undefined;
@@ -459,7 +464,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
     return new FanApiError(`${code}: 风扇返回收据无效，请核对实际状态后重试`, status, code, path);
   }
   private async request(path: string, method: 'GET' | 'POST', body?: unknown, timeoutMs?: number,
-    diagnosticSource?: 'page-telemetry'): Promise<any> {
+    diagnosticSource?: FanStateDiagnosticSource): Promise<any> {
     const startedAt = Date.now();
     const bodyText = body === undefined ? undefined : JSON.stringify(body);
     let responseReceived = false;
@@ -484,24 +489,26 @@ export class HttpFanApiAdapter implements FanApiAdapter {
       if (fanDiagnosticLoggingEnabled.value) {
         try { diagnosticRequestId = responseHeader(response.headers, 'X-YeMan-Fan-Request-Id'); } catch { /* diagnostic-only */ }
       }
+      // A mutation's 409 is actionable only with a complete, typed refusal.
+      const needsConflictCode = response.status === 409 && method === 'POST' && path !== '/api/handshake';
       if (response.bodyComplete !== undefined && response.bodyComplete !== true) {
         // The Host may have committed a POST. Do not parse/promote its prefix
         // or turn missing body proof into an automatic retry. HTTP auth status
         // remains authoritative even when its error body did not finish.
-        if (response.status < 200 || response.status >= 300)
+        if (!needsConflictCode && (response.status < 200 || response.status >= 300))
           throw new FanApiError(`Fan API 请求失败 (${response.status})`, response.status, undefined, path);
         throw this.invalidResponse(path, method, response.status);
       }
       let decoded: unknown;
       try { decoded = JSON.parse(response.body || '{}'); }
       catch {
-        if (response.status < 200 || response.status >= 300) {
+        if (!needsConflictCode && (response.status < 200 || response.status >= 300)) {
           throw new FanApiError(`Fan API 请求失败 (${response.status})`, response.status, undefined, path);
         }
         throw this.invalidResponse(path, method, response.status);
       }
       if (!isFanResponseObject(decoded)) {
-        if (response.status < 200 || response.status >= 300) {
+        if (!needsConflictCode && (response.status < 200 || response.status >= 300)) {
           throw new FanApiError(`Fan API 请求失败 (${response.status})`, response.status, undefined, path);
         }
         throw this.invalidResponse(path, method, response.status);
@@ -558,21 +565,24 @@ export class HttpFanApiAdapter implements FanApiAdapter {
             observationSchemaVersion: 2,
             method,
             path,
-            status: response.status,
-            ok: response.status >= 200 && response.status < 300 && parsed.ok !== false && receiptValid,
             durationMs,
             requestId: diagnosticRequestId,
-            receiptValid,
-            bodyCompleteObserved: typeof response.bodyComplete === 'boolean',
-            ...(typeof response.bodyComplete === 'boolean' ? { bodyComplete: response.bodyComplete } : {}),
             generation,
-            errorCode: code,
-            ...(compactHeartbeat ? { heartbeatReceiptSchema: 1 } : { receipt, request, response: loggedState }),
-            ...(stateSnapshot ? { diagnosticSource, stateSnapshot } : {}),
+            ...(compactHeartbeat ? { heartbeatReceiptSchema: 2 } : {
+              status: response.status,
+              ok: response.status >= 200 && response.status < 300 && parsed.ok !== false && receiptValid,
+              receiptValid,
+              bodyCompleteObserved: typeof response.bodyComplete === 'boolean',
+              ...(typeof response.bodyComplete === 'boolean' ? { bodyComplete: response.bodyComplete } : {}),
+              errorCode: code, receipt, request, response: loggedState,
+            }),
+            ...(diagnosticSource ? { diagnosticSource } : {}),
+            ...(stateSnapshot ? { stateSnapshot } : {}),
           };
         });
       }
       if (response.status < 200 || response.status >= 300 || parsed.ok === false) {
+        if (needsConflictCode && !code?.trim()) throw this.invalidResponse(path, method, response.status);
         // Preserve a Host error code for lifecycle safety policy. The UI still
         // translates it for users, while the lifecycle can distinguish a known
         // external-controller conflict from a retryable transport failure.
@@ -581,7 +591,13 @@ export class HttpFanApiAdapter implements FanApiAdapter {
           if (validFanResponseState(state)) faultModel = state.sourceModelClass;
         }
         const message = (typeof hostError?.message === 'string' ? hostError.message : undefined) || `Fan API 请求失败 (${response.status})`;
-        throw new FanApiError(code ? `${code}: ${message}` : message, response.status, code, path);
+        // Only a complete, typed refusal on the actual Acquire route proves
+        // that the sealed offer was refused before Host business intake.
+        const acquireOfferFinalized = method === 'POST' && path === '/api/acquire-control'
+          && response.status === 409 && response.bodyComplete === true && parsed.ok === false
+          && code === 'FAN_PUBLIC_POWER_SUPERSEDED' && isFanResponseObject(hostError?.details)
+          && hostError.details.offerFinalized === true;
+        throw new FanApiError(code ? `${code}: ${message}` : message, response.status, code, path, acquireOfferFinalized);
       }
       if (!receiptValid) throw this.invalidResponse(path, method, response.status);
       return parsed;
@@ -595,6 +611,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
           durationMs: Date.now() - startedAt,
           generation: getFanDiagnosticPowerGeneration(),
           responseReceived,
+          ...(diagnosticSource ? { diagnosticSource } : {}),
           ...(responseStatus !== undefined ? { status: responseStatus } : {}),
           ...(diagnosticRequestId ? { requestId: diagnosticRequestId } : {}),
           ...(error instanceof FanApiError && error.errorCode ? { errorCode: error.errorCode } : {}),
@@ -617,7 +634,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
     return fanResponseState(path, parsed) as FanState;
   }
   handshake(timeoutMs?: number): Promise<FanHandshake> { return this.request('/api/handshake', 'POST', undefined, timeoutMs); }
-  async getState(timeoutMs?: number, diagnosticSource?: 'page-telemetry'): Promise<FanState> {
+  async getState(timeoutMs?: number, diagnosticSource: FanStateDiagnosticSource = 'on-demand'): Promise<FanState> {
     return (await this.request('/api/state', 'GET', undefined, timeoutMs, diagnosticSource)).state as FanState;
   }
   async enable(nodes: readonly FanNode[], leaseId?: string): Promise<FanState> {

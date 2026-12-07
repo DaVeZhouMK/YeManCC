@@ -36,6 +36,8 @@ The original full-source before/after, tool pins, explicit Windows Job, error, r
 
 ## Current Host fixture update (2026-10-20)
 
+For offline receipt review, set `YMCC_FAN_OFF_ARCHIVED_REVIEW` to the absolute directory containing `ARCHIVED-CONTRACT-READBACK.json` and `ARCHIVED-FAULT-ENCODING-READBACK.json`, then run `node --test tools/ymcc_sim/global/fan-explicit-off-host-chain-consumer/contract.test.mjs`. The test checks the current spec hash and each archive input before applying the existing assertions. This does not launch the current Host or replace historical originals. Unset the variable to use the default historical route.
+
 C34 actually compiled and loaded Program8c5f and passed the original public fan consumers. Its original result remains tied to B34. This maintenance reviews the later captured full Program ec00 change, including five required Host payload declarations. The outer source review and actual managed compiler pin are maintained together. All original41 compilation inputs/options/references/analyzers,412 positives, exact1/81 fault, native13, six authenticated HTTP timelines and original deadlines remain.
 
 The same leaf separately compiles a12-input actual Host declaration-gate probe, the existing12 STA dispatch checks and10 STA thread identity checks, then runs the existing16 manual-continuation scenarios. Every supplement has source/compiler/reference/analyzer/process and actual loaded-Host observations. The original mock engine, real WPF STA with inert route objects, real HC initialization/ABI, installation and physical evidence remain separate.

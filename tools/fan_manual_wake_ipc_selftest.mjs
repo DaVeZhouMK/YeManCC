@@ -64,7 +64,7 @@ const viewSource=fs.readFileSync(viewPath,'utf8');
 const viewFunction=name=>{const match=viewSource.match(new RegExp('(?:async )?function '+name+'\\([\\s\\S]*?\\n\\}'));assert(match,'actual page function missing: '+name);return match[0];};
 const pageSuspendObserver=viewFunction('onFanPowerSuspending');
 const pageFunctions=[pageSuspendObserver,
- ...(pageSuspendObserver.includes('retireFanPagePowerWork(')?[viewFunction('retireFanPagePowerWork')]:[]),
+ ...(pageSuspendObserver.includes('retireFanPagePowerWork(')?['retireFanPagePowerWork','discardCurveDrag','clearCurveDrag','stopGraphNodeEditing','ownsCurveDraft'].map(viewFunction):[]),
  ...['ensureSupported','confirmFanHostBeforeWrite','commitControlCurve','publishControlIntent','hostHasLiveControl'].map(viewFunction)].join('\n');
 const observerModule=`export function makeFanWakeApp(fanHostLifecycle: any, curve: any[], settings: {on:boolean; readBarrier?:Promise<void>}, sharedPower: any) {
  const aiFanMockActive=false, resumeLifecycleActive=true;
@@ -94,6 +94,9 @@ export function makeFanPage(fanHostLifecycle:any, curve:any[], {isSharedFanSuspe
  const controlCommitPending=ref(true),controlActive=ref(true),recovering=ref(true),closing=ref(false),busy=ref(true),connecting=ref(true);
  const supported=ref(false),controlReady=ref(false),startAttempted=ref(false),hostState=ref('stopped'),statusMessage=ref('');
  const hardwareControlConfirmed=ref(false),nodes=ref(curve),selectedPreset=ref('balanced'),expectedDuty=ref(65);
+ let pointerCurveDrag=null,armedCurveDraft=null,armedCurveFeedbackPower=null;
+ const draggingNode=ref(null),graphDragArmed=ref(null);
+ const syncGraphNodeEditMarker=()=>{},emitNativeEvent=()=>{};
  const syncControlSwitchLock=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},stopTelemetry=()=>{},startTelemetry=()=>{};
  const adoptConfirmedControlSupport=()=>{},refreshTelemetry=async()=>{},recordFanHandshake=async()=>{},fanDiagnosticLog=()=>{},readableFanError=(e:any)=>String(e);
  ${pageFunctions}
@@ -121,7 +124,7 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
  const clear=key=>timers.delete(key),win=new EventTarget();
  win.setTimeout=(fn,ms)=>timer(fn,ms);win.clearTimeout=clear;win.setInterval=(fn,ms)=>timer(fn,ms,true);win.clearInterval=clear;
  const deliver=(msg,result,error)=>listener?.({data:error?{id:msg.id,error}:{id:msg.id,result}});
- const publishFanWake=patch=>listener?.({data:{event:'power.lifecycleChanged',data:{...shared,...patch,fanWakeOnly:true}}});
+ const publishFanWake=patch=>listener?.({data:{event:'power.lifecycleChanged',data:{suspendSerial:0,...shared,...patch,fanWakeOnly:true}}});
  const hintPowerScope=(generation,suspendSerial,notificationSequence)=>listener?.({data:{event:'power.resumed',data:{
   generation,readbackScope:{suspendSerial,notificationSequence}}}});
  win.chrome={webview:{addEventListener:(_t,fn)=>listener=fn,postMessage(msg){calls.push(msg);
@@ -226,7 +229,7 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
    const fn=names[route];if(!fn)throw Error('unexpected inert HTTP route '+route);
    void Promise.resolve(host[fn](body)).then(value=>{if(route==='/api/acquire-control'){value.leaseId='safe-'+String(value.generation).padStart(32,'0');host.lease={...value};}return deliver(msg,{status:200,body:JSON.stringify({ok:true,...(route==='/api/acquire-control'||route==='/api/heartbeat'?{lease:value}:{state:value})}),headers:''});},error=>{
     if(error?.code!=='FAN_PUBLIC_POWER_SUPERSEDED'&&!(route==='/api/heartbeat'&&error?.code==='LEASE_INVALID'))throw error;
-    deliver(msg,{status:409,body:JSON.stringify({ok:false,error:{code:error.code,message:error.message}}),headers:''});
+    deliver(msg,{status:409,body:JSON.stringify({ok:false,error:{code:error.code,message:error.message,details:error.details}}),headers:'',bodyComplete:error.bodyComplete});
    });
    return;
   }
@@ -383,6 +386,7 @@ for(const fanOnly of [false,true])await check('shared-ready completed Fan Close 
  let stop,stopPage;
  try{
   await f.boot(true);stop=f.watchSharedWake();stopPage=f.watchPageClose();await f.flush();
+  if(fanOnly){f.publishShared({suspendSerial:0});await f.flush();}
   f.setNative({generation:4,phase:'ready',known:true,resumeReady:true,hardwareWritesAllowed:true,notificationPending:false});
   await f.host.resume({generation:4});
   f.holdNextFanRead();
@@ -645,6 +649,34 @@ for(const field of ['suspendSerial','observedNotificationSequence']){
   }finally{stopAdmitted?.();stop?.();await f.done();}
  });
 }
+await check('shared-ready newer scoped Fan receipt can continue before public readback catches up',async()=>{
+ const f=fixture('ack','HandheldCompanion.Devices.GPDWin5',true);
+ const admitted=[];
+ let stop,stopAdmitted;
+ try{
+  await f.boot();await f.host.resume({generation:4});
+  stop=f.watchSharedWake();stopAdmitted=f.life.onWakeAdmitted(generation=>admitted.push(generation));
+  f.publishShared({phase:'suspended',suspendSerial:12,hardwareWritesAllowed:false});await f.flush();
+  f.setNative({generation:4,phase:'suspended',known:true,notificationPending:false,resumeReady:false,hardwareWritesAllowed:false});
+  f.holdNextFanRead();
+  f.publishFanWake({fanWakeGeneration:4,observedNotificationSequence:11,publicationRevision:2});await f.flush();
+  f.publishFanWake({fanWakeGeneration:4,observedNotificationSequence:12,publicationRevision:3});await f.flush();
+  const before=f.api.getSharedPowerLifecycle();
+  assert.equal(before.observedNotificationSequence,10,'fixture must keep the old ordinary receipt during both scoped deliveries');
+  assert.equal(before.scopeReadbackPending,true);
+  assert.deepEqual(admitted,[],'scoped receipts cannot replace the held Native read');
+  f.setNative({phase:'ready',resumeReady:true,hardwareWritesAllowed:true});
+  f.releaseFanRead();await f.advance(2000);
+  assert.deepEqual(admitted,[4],'the newer scoped receipt must get its own continuation after the old reply denies admission');
+  assert.equal(f.host.calls.filter(c=>c==='enable').length,1);
+  f.publishFanWake({fanWakeGeneration:4,observedNotificationSequence:12,publicationRevision:4});await f.advance(1000);
+  assert.deepEqual(admitted,[4]);
+  assert.equal(f.host.calls.filter(c=>c==='enable').length,1);
+  assert.equal(f.api.getSharedPowerLifecycle().phase,'suspended');
+  assert.equal(f.manuals,0);
+  return {ordinarySequence:before.observedNotificationSequence,scopedSequences:[11,12],admitted,enableCount:1};
+ }finally{stopAdmitted?.();stop?.();await f.done();}
+});
 for(const hold of ['unknown','pending'])await check('shared-ready in-flight Fan reply cannot clear a public '+hold+' hold at equal ordinals',async()=>{
  const f=fixture('ack','HandheldCompanion.Devices.GPDWin5',true);
  const admitted=[];
@@ -1007,6 +1039,7 @@ for(const boundary of ['resume','redelivery','read','off','new-sleep','pending',
    await f.boot();
    // The parent stays in public generation 3 throughout. Fan has its own
    // completed Close and physical wake in generation 4. No page or F5 IPC event.
+   f.publishShared({suspendSerial:0});
    f.rootSuspend({generation:4,scope:'fan-only'});
    let ordinaryNotices=0;
    if(boundary!=='read'){
@@ -1933,6 +1966,43 @@ await check('native-owner real HTTP ordinary wake loses its public grant while a
   assert.equal(f.starts,1);assert.equal(f.manuals,0);assert.equal(f.life.recoveryActive,false);
   return {writes:1,acquires:1,starts:f.starts,manualRequests:f.manuals};
  }finally{release?.();await nativeDone(f);}
+});
+for(const outcome of ['sealed','regrant','generic','truncated','off','new-sleep'])await check('native-owner real HTTP sealed acquire stays in the same bounded recovery: '+outcome,async()=>{
+ const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');try{
+  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await f.host.resume({generation:4});f.host.lease=null;f.host.calls=[];
+  const attempt=f.host.attempt, acquire=f.host.acquireControl.bind(f.host);
+  let refused=false;
+  f.host.acquireControl=async (...args)=>{
+   if(refused)return acquire(...args);
+   refused=true;f.host.calls.push('acquire-refused');
+   if(['regrant','off','new-sleep'].includes(outcome))f.setNative({resumeReady:false});
+   throw Object.assign(new Error('acquire refused before business intake'),{code:'FAN_PUBLIC_POWER_SUPERSEDED',
+    details:outcome==='generic'?undefined:{offerFinalized:true},bodyComplete:outcome!=='truncated'});
+  };
+  f.setNative({phase:'ready',resumeReady:true,hardwareWritesAllowed:true,physicalWakeObserved:true});
+  f.rootReady();await f.flush();
+  assert(refused,'ordinary recovery must reach the first acquire');
+  assert(!f.host.calls.includes('enable'),'no immediate write on refusal');
+  if(['regrant','off','new-sleep'].includes(outcome)){
+   await f.advance(1000);
+   assert(!f.host.calls.includes('acquire')&&!f.host.calls.includes('enable'),'no retry while the grant is absent');
+  }
+  if(outcome==='off'){
+   const off=f.observe(f.life.disable());await f.advance(1000);assert.equal(off.status,'fulfilled',off.error??'OFF pending');
+   f.setNative({resumeReady:true});
+  }else if(outcome==='new-sleep'){
+   f.setNative({generation:5,phase:'suspending',resumeReady:false,hardwareWritesAllowed:false});
+   f.rootSuspend({generation:5,scope:'fan-only'});
+  }else if(outcome==='regrant')f.setNative({resumeReady:true});
+  await f.advance(8000);
+  const count=name=>f.host.calls.filter(c=>c===name).length;
+  const expected=Number(outcome==='sealed'||outcome==='regrant');
+  assert.equal(count('acquire'),expected,'same-attempt reacquire after current idle readback: '+JSON.stringify({calls:f.host.calls,action:f.life.recoveryIntent?.selfHeal?.context.action,preparation:f.life.recoveryIntent?.selfHeal?.preparationPath,localLease:Boolean(f.life.lease),state:f.life.state}));
+  assert.equal(count('enable'),expected);
+  assert.equal(f.host.attempt,attempt);assert.equal(f.starts,1);assert.equal(f.manuals,0);
+  return {outcome,attempt,acquires:count('acquire'),writes:count('enable')};
+ }finally{await nativeDone(f);}
 });
 for(const outcome of ['republish','off','new-sleep'])await check('native-owner real HTTP telemetry recovery rechecks its public grant after acquisition: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let release;try{

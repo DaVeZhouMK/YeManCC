@@ -1,4 +1,5 @@
 import { fs, proc, registry } from './api';
+import { captureTaskBatchPower, type TaskPower } from './yeman';
 
 // Catalog state only. The native card owner and the transaction helper own
 // card creation and file backups, respectively.
@@ -170,13 +171,24 @@ async function readPending(paths: ClientPaths): Promise<PendingSnapshot> {
   }
   return {text,updates:value};
 }
-async function writePending(paths: ClientPaths, updates: OptiClientUpdate[], expectedText: string | null): Promise<void> {
+function configWriteOptions(power: TaskPower) {
+  power.check();
+  const {powerScope, publicationRevision: powerPublicationRevision} = power;
+  if (powerPublicationRevision === undefined) throw new Error('电源状态未确认，未提交 OPT 配置写入');
+  return {powerScope, powerPublicationRevision};
+}
+async function writeConfig(file: string, content: string, power: TaskPower): Promise<void> {
+  await fs.writeTextFileAtomic(file, content, undefined, configWriteOptions(power));
+  power.check();
+}
+async function writePending(paths: ClientPaths, updates: OptiClientUpdate[], expectedText: string | null, power: TaskPower): Promise<void> {
   const content = configBytes(updates);
   if (updates.length > 1000) throw new Error('待登记队列已满');
-  if (!(await fs.mkdir(paths.queueDirectory))) throw new Error('无法创建待登记目录');
+  if (!(await fs.mkdir(paths.queueDirectory, undefined, configWriteOptions(power)))) throw new Error('无法创建待登记目录');
   if ((await readPending(paths)).text !== expectedText) throw new Error('待登记记录已变化，已保留待重试');
-  await fs.writeTextFileAtomic(paths.pending, content);
+  await writeConfig(paths.pending, content, power);
   if ((await readPending(paths)).text !== content) throw new Error('待登记写入后回读不一致，未确认保存或清空');
+  power.check();
 }
 async function clientRunning(): Promise<boolean> {
   // Native proc.running expects image names WITHOUT .exe.
@@ -192,7 +204,7 @@ async function readCatalog(paths: ClientPaths, file = paths.games): Promise<{ te
     throw new Error('OPT 游戏列表格式异常，已保留原文件');
   return {text,games};
 }
-async function flushPendingLocked(paths: ClientPaths): Promise<OptiClientSyncResult> {
+async function flushPendingLocked(paths: ClientPaths, power: TaskPower): Promise<OptiClientSyncResult> {
   const pending = await readPending(paths), updates = pending.updates;
   if (!updates.length) return { status: 'idle', message: '' };
   if (await clientRunning()) return { status: 'pending', message: 'OPT 客户端正在运行：登记已暂存，请关闭后从 YMCC 再次打开以同步。' };
@@ -201,12 +213,12 @@ async function flushPendingLocked(paths: ClientPaths): Promise<OptiClientSyncRes
   const original = await readCatalog(paths);
   const merged = mergeOptiClientGames(original.games, updates, () => crypto.randomUUID().slice(0, 8));
   if (updates.every(item => item.catalogMode === 'existing') && JSON.stringify(original.games) === JSON.stringify(merged)) {
-    await writePending(paths, [], pending.text);
+    await writePending(paths, [], pending.text, power);
     return { status: 'synced', message: 'OPT 列表无需变更。' };
   }
   if (merged.length > 20000) throw new Error('OPT 游戏列表已满');
   const content = configBytes(merged);
-  if (!(await fs.mkdir(paths.clientDirectory))) throw new Error('无法创建 OPT 配置目录');
+  if (!(await fs.mkdir(paths.clientDirectory, undefined, configWriteOptions(power)))) throw new Error('无法创建 OPT 配置目录');
   // Compare exact observed bytes; this is not a cross-process atomic CAS.
   const baseline = await readCatalog(paths);
   if (baseline.text !== original.text) throw new Error('OPT 列表已被其他程序修改，登记已保留待重试');
@@ -215,25 +227,29 @@ async function flushPendingLocked(paths: ClientPaths): Promise<OptiClientSyncRes
   if (original.text !== null) {
     const backup = `${paths.games}.ymcc.bak`;
     await readCatalog(paths, backup); // Never replace a damaged or future backup.
-    await fs.writeTextFileAtomic(backup, original.text);
+    await writeConfig(backup, original.text, power);
     if ((await readCatalog(paths, backup)).text !== original.text) throw new Error('OPT 备份回读不一致，未覆盖列表');
   }
   if ((await readCatalog(paths)).text !== original.text) throw new Error('OPT 列表已被其他程序修改，登记已保留待重试');
   if ((await readPending(paths)).text !== pending.text) throw new Error('待登记记录已变化，已保留待重试');
   if (await clientRunning()) return {status:'pending',message:'OPT 客户端已启动，未覆盖列表；登记已保留。'};
-  await fs.writeTextFileAtomic(paths.games, content);
+  await writeConfig(paths.games, content, power);
   const verified = await readCatalog(paths);
   if (verified.text !== content) throw new Error('OPT 登记写入后发生冲突，待登记记录已保留');
-  await writePending(paths, [], pending.text);
+  await writePending(paths, [], pending.text, power);
   return { status: 'synced', message: `已同步 ${updates.length} 个游戏到 OPT 客户端列表；不代表插帧已生效。` };
 }
 function failed(error: unknown): OptiClientSyncResult {
   return { status: 'error', message: `OPT 客户端登记未完成：${error instanceof Error ? error.message : String(error)}。不影响已完成的 OPT 文件操作。` };
 }
 export async function syncOptiClientGame(gamePath: string, installed: boolean, version?: string,
-  catalogMode?: OptiClientUpdate['catalogMode']): Promise<OptiClientSyncResult> {
+  catalogMode?: OptiClientUpdate['catalogMode'], originalPower?: TaskPower): Promise<OptiClientSyncResult> {
+  let power: TaskPower;
+  try { power = originalPower ?? captureTaskBatchPower(); configWriteOptions(power); }
+  catch (error) { return failed(error); }
   return serialized(async () => {
     try {
+      power.check();
       const paths = await resolvePaths();
       const executablePath = gamePath.trim().replace(/\//g, '\\');
       const update: OptiClientUpdate = { executablePath,
@@ -248,14 +264,24 @@ export async function syncOptiClientGame(gamePath: string, installed: boolean, v
         if (update.catalogMode === undefined) delete pending[index].catalogMode;
       } else pending.push(update);
       if (pending.length > 1000) throw new Error('待登记队列已满');
-      await writePending(paths, pending, snapshot.text);
-      return await flushPendingLocked(paths);
+      await writePending(paths, pending, snapshot.text, power);
+      const result = await flushPendingLocked(paths, power);
+      power.check();
+      return result;
     } catch (error) { return failed(error); }
   });
 }
-export async function flushOptiClientGames(): Promise<OptiClientSyncResult> {
+export async function flushOptiClientGames(originalPower?: TaskPower): Promise<OptiClientSyncResult> {
+  let power: TaskPower;
+  try { power = originalPower ?? captureTaskBatchPower(); configWriteOptions(power); }
+  catch (error) { return failed(error); }
   return serialized(async () => {
-    try { return await flushPendingLocked(await resolvePaths()); }
+    try {
+      power.check();
+      const result = await flushPendingLocked(await resolvePaths(), power);
+      power.check();
+      return result;
+    }
     catch (error) { return failed(error); }
   });
 }

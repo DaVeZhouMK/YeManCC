@@ -250,6 +250,9 @@ public:
 // Two independent bounded source observations, never an atomic Steam/UI
 // snapshot and never a cached authority. Only the producer mints this result.
 enum class TrackerGroupCapturePolicy { None, Capture };
+struct SteamLogSourceView;
+// Wake evidence only. The owner must repeat the complete join on retry.
+using StartupRemovalWatch = std::function<bool(const SteamLogSourceView&)>;
 struct TrackerFreshObservation {
     bool complete=false;
     std::shared_ptr<const TrackerSnapshot> tracker;
@@ -263,6 +266,7 @@ struct TrackerFreshObservation {
     TrackerOwnerCurrent startupHandoffCurrent;
     std::shared_ptr<const HistoricalStartupHandoffEvidence> historicalStartupHandoff;
     TrackerOwnerCurrent historicalStartupHandoffCurrent;
+    StartupRemovalWatch startupRemovalWatch;
 };
 inline ymcc::sleepsteam::Json trackerSourceMetadata(const TrackerSourceObservation& observation){
     using Json=ymcc::sleepsteam::Json;Json result=Json::object();

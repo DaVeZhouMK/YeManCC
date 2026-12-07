@@ -643,6 +643,8 @@ int main() {
                 expect(s.sharedCandidate == candidate && s.serial == 42 && s.configEpoch == 7, "matrix never retargets original");
                 expect(s.dueTick == (ended ? 0 : 100 + (exact ? 10000 : transport ? 2000 : 1000)),
                     "matrix cadence distinguishes healthy, evidence loss, unavailable transport, and terminal");
+                expect(state.dueTick() == s.dueTick && state.configEpoch() == s.configEpoch && state.serial() == s.serial,
+                    "scalar readers match the detached snapshot");
                 ++combinations;
             }
             expect(combinations == 41472, "every enum and transport combination was exercised");

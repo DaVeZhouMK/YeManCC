@@ -419,6 +419,37 @@ static void runPipeCancellationCases(Checks& c){
 #include "request_cases.inc"
 static void runOriginalCases(Checks& c){
  if(!c.selected.empty())runLocalPublicVetoCases(c);
+ if(!c.selected.empty())c.run("recreate-power-retired-at-WriteFile",[&]{
+  using Scope=ymcc::inputHost::sharedPower::Scope;
+  using Use=ymcc::inputHost::sharedPower::Use;
+  const auto scope=[](){return Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle);};
+  auto& runtime=ymcc::inputHost::pipeTransport::processRuntime();
+  g_inputHostServerPipe=inputHostCreateServerPipeLocked();
+  unsigned claims=0;char data[2]{};DWORD error=0;bool rejected=false;
+  InputHostRecreateWrite oldWrite{[&]{++claims;return true;}};
+  {
+   auto old=scope();c.check(old&&old->current(),"original recreate owns current public power before transport preparation");
+   if(!old)return;
+   InputHostRequestPowerScope request(old);
+   // Model publication advancing before delivery of the revocation signal.
+   fake::createHook=[] {++fixtureSuspendSerial;++fixtureNotification;g_powerLifecycle=PowerLifecycle::Suspended;};
+   const auto ok=inputHostPipeIo(g_inputHostServerPipe,true,data,sizeof(data),100,nullptr,&error,&rejected,{},nullptr,&oldWrite);
+   c.check(!fake::createHook&&WaitForSingleObject(old->event(),0)==WAIT_TIMEOUT,"new suspend observed before cancellation signal is delivered");
+   c.check(!ok&&rejected&&error==ERROR_OPERATION_ABORTED&&claims==0&&!oldWrite.issued&&fake::writes==0,
+    "stale recreate cannot spend a claim or issue bytes");
+  }
+  g_sharedPowerRevocations.revoke();++fixturePublication;g_powerLifecycle=PowerLifecycle::Ready;
+  {
+   auto fresh=scope();c.check(fresh&&fresh->current(),"same Host can acquire the successor Ready scope");
+   InputHostRequestPowerScope request(fresh);
+   InputHostRecreateWrite newWrite{[&]{++claims;return true;}};
+   const auto issue=[&]{return inputHostPipeIo(g_inputHostServerPipe,true,data,sizeof(data),100,nullptr,&error,&rejected,{},nullptr,&newWrite);};
+   c.check(issue()&&newWrite.issued&&claims==1&&fake::writes==1,"only successor recreate spends its claim and issues bytes");
+   c.check(!issue()&&rejected&&claims==1&&fake::writes==1,"reusing an issued recreate cannot spend another claim or write again");
+  }
+  inputHostPipeCloseOwned(g_inputHostServerPipe);g_inputHostServerPipe=nullptr;runtime.maintenance();
+  c.check(runtime.stopped()&&fake::duplicateClosesWhilePending==0,"all pipe operations and ownership return");
+ });
  c.run("normal-xinput",[&]{auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&!r.neutral&&fake::writes==1,"current normal frame writes");});
  c.run("unknown-route-becomes-full-neutral",[&]{auto s=makeSample("unknown");auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["backButtons"]==0&&r.frame["raw"]["bLeftTrigger"]==0&&r.frame["imu"]["gyroDps"]["x"]==0,"unknown data cannot leak buttons/axes/IMU");});
  c.run("counterexample/source-absent-same-host-neutral",[&]{auto s=makeSample("none",0);s.live=false;auto r=submit(&s,false);c.check(r.neutral,"actual first-lock source code chooses semantic neutral");c.check(r.sent&&fake::writes==1,"same target must receive full neutral to release last held buttons even without source");});

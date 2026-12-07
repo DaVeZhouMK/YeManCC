@@ -37,6 +37,7 @@ struct Snapshot {
     std::array<Event,capacity> events{};
     std::size_t count=0;
     std::uint64_t epoch=0, repeats=0, overwritten=0, contention=0, discardedOnConfig=0;
+    std::uint64_t repeatsSinceRecorderStart=0;
     bool enabled=false, drained=false;
 };
 class Recorder {
@@ -45,7 +46,7 @@ class Recorder {
     std::array<Event,capacity> events_{};
     std::array<Key,1024> keys_{};
     std::size_t begin_=0,count_=0;
-    std::uint64_t sequence_=0,repeats_=0,overwritten_=0,discarded_=0;
+    std::uint64_t sequence_=0,repeats_=0,repeatsSinceRecorderStart_=0,overwritten_=0,discarded_=0;
     std::atomic<std::uint64_t> state_{0},contention_{0};
 public:
     bool enabled() const noexcept {return (state_.load(std::memory_order_acquire)&1)!=0;}
@@ -66,7 +67,7 @@ public:
         if((event.channel==Channel::HookKeyboard||event.channel==Channel::RawKeyboard)&&event.code<256){
             const auto extended=event.channel==Channel::HookKeyboard ? (event.flags&1u)!=0 : (event.flags&6u)!=0;
             auto& key=keys_[(event.channel==Channel::RawKeyboard?512:0)+(extended?256:0)+event.code];
-            if(event.down&&key.known&&key.down&&key.device==event.device&&key.scan==event.scan&&key.flags==event.flags){++repeats_;return;}
+            if(event.down&&key.known&&key.down&&key.device==event.device&&key.scan==event.scan&&key.flags==event.flags){++repeats_;++repeatsSinceRecorderStart_;return;}
             key={true,event.down,event.device,event.scan,event.flags};
         }
         event.sequence=++sequence_;
@@ -79,6 +80,7 @@ public:
         const auto state=state_.load(std::memory_order_relaxed);out.enabled=(state&1)!=0;out.epoch=state>>1;out.drained=true;
         out.count=count_;for(std::size_t i=0;i<count_;++i)out.events[i]=events_[(begin_+i)%capacity];
         out.repeats=repeats_;out.overwritten=overwritten_;out.contention=contention_.exchange(0,std::memory_order_relaxed);
+        out.repeatsSinceRecorderStart=repeatsSinceRecorderStart_;
         out.discardedOnConfig=discarded_;begin_=count_=0;repeats_=overwritten_=discarded_=0;return out;
     }
 };

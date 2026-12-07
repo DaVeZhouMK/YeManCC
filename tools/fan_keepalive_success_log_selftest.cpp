@@ -176,8 +176,8 @@ int main(int argc,char** argv){
    expect(postCalls==1&&countEvent("native-lease-keepalive-miss")==0,"diagnostic fault changed transport or invented a row");
    --failureDetailConstructions; // One explicitly failed construction, no row.
    expectedDetails=0;
-  }else if(scenario=="busy-admission"){
-   const auto candidate=g_fanLeaseId;postOk=false;postStatus=409;postError="HC_OPERATION_BUSY";
+  }else if(scenario=="busy-admission"||scenario=="public-power-admission"){
+   const auto candidate=g_fanLeaseId;postOk=false;postStatus=409;postError=scenario=="public-power-admission"?"FAN_PUBLIC_POWER_SUPERSEDED":"HC_OPERATION_BUSY";
    tick();expect(g_fanLeaseKeepaliveArmed&&g_fanLeaseId==candidate&&disarmCalls==0,"unsubmitted HC busy retired the only native renewal owner");expect(g_fanLeaseKeepaliveLastRenewTick==0&&countEvent("native-lease-keepalive-success")==0,"busy response invented lease renewal");
    tick();expect(postCalls==2&&g_fanLeaseKeepaliveArmed&&g_fanLeaseKeepaliveLastRenewTick==0,"second existing-cadence probe lost its candidate or claimed success");
    postOk=true;postStatus=200;postError.clear();tick();expect(postCalls==3&&g_fanLeaseKeepaliveArmed&&disarmCalls==0&&g_fanLeaseKeepaliveLastRenewTick!=0,"current native owner could not recover after transient busy");expect(countEvent("native-lease-keepalive-success")==1,"first confirmed recovery lost its evidence");expectedDetails=1;

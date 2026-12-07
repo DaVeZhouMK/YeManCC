@@ -34,7 +34,7 @@ let noticeOrigin: KeyFeedbackScope | null = null;
 let noticeOpener: HTMLElement | null = null;
 const snapshot = computed(() => documentState.value ? resolveBootMode(documentState.value, selected.value) : null);
 const personaLabels: Record<string, string> = { disabled: '关闭', elite: 'Xbox', steamdeck: 'SteamDeck', 'dualsense-edge': 'PS5' };
-const mouseLabels: Record<string, string> = { off: '关闭', ymcc: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
+const mouseLabels: Record<string, string> = { off: '关闭', auto: '自动', ymcc: 'YMCC 鼠标', microsoft: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
 let disposed = false, returnFocus: HTMLElement | null = null;
 let panelActive = true, noticeEpoch = 0;
 let editorSupportEpoch = 0;

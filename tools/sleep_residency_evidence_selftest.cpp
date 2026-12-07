@@ -4,6 +4,7 @@
 #endif
 #include "sleep_residency_evidence.h"
 #include "sleep_export_diagnostics.h"
+#include "log_snapshot_state.h" // Load production declarations before fixture globals.
 #if __has_include("sleep_power_revocation.h")
 #include "sleep_power_revocation.h" // Static-wake companion, before fixture globals.
 #endif
@@ -34,6 +35,7 @@ static void sgSleepTimeoutObserveCompleted(const json&,unsigned long long,unsign
 #endif
 static bool productionCapture(bool leaving, const std::string& xml, unsigned long long eventFileTime=123456789,
                               unsigned long long callbackGeneration=771,int reason=5) {
+    const unsigned long long observedAt = eventFileTime;
     const unsigned long long recordedFileTime = eventFileTime;
     const auto observe=[](const char*,auto&& observation){observation();};
 #include "production_capture_hook.inc"
@@ -154,6 +156,7 @@ int main(int argc, char** argv) {
 #else
         const auto sleepActivityNativeChecks=sleepActivityNativeTests();
         check(sleepActivityNativeChecks>0,"formal activity header and native observer execute nonzero checks");
+        std::cout << "SLEEP_ACTIVITY_NATIVE_CHECKS " << sleepActivityNativeChecks << '\n';
 #endif
 #ifdef YMCC_SLEEP_TIMEOUT_NATIVE_SHARED
         const unsigned sleepTimeoutNativeChecks=0;

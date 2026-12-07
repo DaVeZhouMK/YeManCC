@@ -1132,7 +1132,7 @@ async function main(): Promise<void> {
     bridgeSource.includes('recoverLockedHostBeforeStart / recoverAfterMutationFailure / recoverAfterHidRemoval / isObservedRouteLoss 已删') &&
     !bridgeSource.includes('private recoveryOwner') &&
     !bridgeSource.includes('recoverAfterHidRemoval(') &&
-    replayRead.includes('try { remote = await this.adapter.getState(); }') &&
+    replayRead.includes("try { remote = await this.adapter.getState(undefined, 'resume-readback'); }") &&
     replayRead.includes('if (isTerminalFanControlRefusal(error)) {') &&
     replayRead.includes('this.parkTerminalControlRefusal(intentRevision, generation, readProcess, readEpoch, error);') &&
     replayRead.includes('throw error;') &&
@@ -2354,9 +2354,9 @@ async function main(): Promise<void> {
     switchSource.includes('START_STAGE_TEXT') &&
     switchSource.includes('正在启动风扇服务…'),
   'the inner page must name the current stage before and during a start');
-  const toggleAt = switchSource.indexOf('@click="toggleControl"');
-  assert(toggleAt > 0, 'the enable toggle must still be wired to toggleControl');
-  const toggleMarkup = switchSource.slice(Math.max(0, toggleAt - 400), toggleAt);
+  const toggleMarkup = /<button\s+class="control-state control-button fan-toggle"[\s\S]*?(?=<\/button>)/.exec(switchSource)?.[0] ?? '';
+  assert(/@click="(?:toggleControl|feedbackOnChange\(\$event, 'switch', !controlEstablished, \(\) => controlEstablished, toggleControl\))"/.test(toggleMarkup),
+    'the enable toggle must still be wired to toggleControl');
   const toggleDisabled = /:disabled="([^"]+)"/.exec(toggleMarkup);
   assert(toggleDisabled !== null && toggleDisabled[1].includes('controlSwitchLocked'),
     `the enable toggle must use the fixed protection lock (busy/connecting remain code guards), got ${toggleDisabled === null ? 'no binding' : toggleDisabled[1]}`);
@@ -2438,7 +2438,7 @@ async function main(): Promise<void> {
   const powerRow = powerRows[0];
   const fanBootBinding = powerRow.includes('v-model="fanControlOnBoot"') || powerRow.includes(':model-value="fanControlOnBoot"');
   const fanBootCopy = /\bdescription="([^"]+)"/.exec(powerRow)?.[1];
-  assert(fanBootBinding && powerRow.includes('@update:model-value="onFanControlBootToggle"') &&
+  assert(fanBootBinding && powerRow.includes(':commit="onFanControlBootToggle"') &&
     !powerRow.includes(':disabled="true"') &&
     (fanBootCopy === '\u6839\u636e\u9002\u914d\u673a\u578b\u81ea\u52a8\u542f\u52a8\u98ce\u6247' ||
       fanBootCopy === '\u5f00\u673a\u5e94\u7528\u98ce\u6247\u6321\u4f4d\u5e76\u542f\u52a8'),

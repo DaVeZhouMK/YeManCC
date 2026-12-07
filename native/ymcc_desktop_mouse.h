@@ -137,7 +137,7 @@ public:
 struct SampleCadence {
     static constexpr std::uint64_t analogIntervalUs=15000;
     static constexpr std::uint64_t repeatSampleIntervalMs=40;
-    struct Admission {bool edge=false,queue=false,active=false;unsigned activeSticks=0;};
+    struct Admission {bool edge=false,queue=false,active=false;unsigned activeSticks=0;std::uint32_t buttons=0;};
     template<class MotionClock>
     Admission inspect(Frame& f,std::uint64_t session,StickInterest interest,MotionClock readMotion,
                       RepeatInterest repeats={}) const noexcept {
@@ -149,11 +149,11 @@ struct SampleCadence {
         // Repeat-only samples use the coarse clock for admission and read the motion clock only when queued.
         f.motionUs=f.live&&(edge||sticks||repeatDue)?readMotion():0;
         const auto time=f.motionTime();
-        return {edge,edge||repeatDue||(sticks&&time>=motionTick_&&time-motionTick_>=analogIntervalUs),buttons!=0||sticks!=0,sticks};
+        return {edge,edge||repeatDue||(sticks&&time>=motionTick_&&time-motionTick_>=analogIntervalUs),buttons!=0||sticks!=0,sticks,buttons};
     }
-    void accepted(const Frame& f,std::uint64_t session,StickInterest interest) noexcept {
+    void accepted(const Frame& f,std::uint64_t session,const Admission& admission) noexcept {
         session_=session;lease_=f.lease;frameTick_=f.tick;motionTick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
-        buttons_=f.live?digital(f.pad):0;sticks_=f.live?interest.activeMask(f.pad):0;
+        buttons_=admission.buttons;sticks_=admission.activeSticks;
     }
 private:
     std::uint64_t session_=0,lease_=0,frameTick_=0,motionTick_=0,sourceSerial_=0;

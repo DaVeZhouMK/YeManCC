@@ -1,6 +1,6 @@
 param([string]$OutputDirectory='G:\YeManCC-Work\_scratch\steamdeck-mouse-20261005\native-selftest', [string]$CompilerEnvironment='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat', [switch]$ReceiptStormOnly, [switch]$ReadObservationOnly, [switch]$PrepareOnly, [string]$CaseFilter="read-observation")
 $ErrorActionPreference='Stop'
-if($CaseFilter -notin @('read-observation','read-probe-owner-control','reconcile-identity','reconcile-after-get','reconcile-target-after-get','apply-identity','apply-post-set-control','apply-offline-guards','apply-target-control','apply-final-value-control','enqueue-identity','enqueue-stale-control')){throw 'Unknown or empty native mouse case filter'}
+if($CaseFilter -notin @('read-observation','read-probe-owner-control','reconcile-identity','reconcile-after-get','reconcile-target-after-get','apply-identity','apply-post-set-control','apply-offline-guards','apply-target-control','apply-final-value-control','enqueue-identity','enqueue-stale-control','power-boundaries')){throw 'Unknown or empty native mouse case filter'}
 if($CaseFilter -ne 'read-observation' -and -not $ReadObservationOnly){throw 'Reconcile selection requires original ReadObservationOnly scope'}
 $root=Split-Path $PSScriptRoot
 $main=[IO.File]::ReadAllText((Join-Path $root 'native\main.cpp'))
@@ -15,7 +15,8 @@ $identityCurrent=@(foreach($method in @('matchesEpoch','sameIdentityEpoch')){
     $definitions[0].Value
 }) -join "`n"
 $start=$main.IndexOf('// SteamDeck desktop right-stick sensitivity.')
-$end=$main.IndexOf('#include "steam_settings_runtime.h"',$start)
+$end=$main.IndexOf('// End of SteamDeck mouse runtime.',$start)
+if($end -lt 0){$end=$main.IndexOf('#include "steam_settings_runtime.h"',$start)}
 if($start -lt 0 -or $end -lt $start){throw 'Production SteamDeck mouse runtime block not found'}
 $storm=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_storm.inc'))
 if($ReceiptStormOnly -and $ReadObservationOnly){throw 'Select only one native mouse scope'}
@@ -30,6 +31,7 @@ if($ReadObservationOnly){
  if($CaseFilter -in @('reconcile-identity','reconcile-after-get','reconcile-target-after-get')){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\reconcile_identity_cases.inc'));if($CaseFilter -eq 'reconcile-after-get'){$cases='#define YMCC_SDM_RECONCILE_AFTER_GET_ONLY 1'+"`n"+$cases};if($CaseFilter -eq 'reconcile-target-after-get'){$cases='#define YMCC_SDM_RECONCILE_TARGET_ONLY 1'+"`n"+$cases}}
  if($CaseFilter -in @('apply-identity','apply-post-set-control','apply-target-control','apply-final-value-control','enqueue-identity','enqueue-stale-control')){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\apply_identity_cases.inc'));if($CaseFilter -eq 'apply-post-set-control'){$cases='#define YMCC_SDM_APPLY_POST_SET_ONLY 1'+"`n"+$cases};if($CaseFilter -eq 'apply-target-control'){$cases='#define YMCC_SDM_APPLY_TARGET_ONLY 1'+"`n"+$cases};if($CaseFilter -eq 'apply-final-value-control'){$cases='#define YMCC_SDM_APPLY_FINAL_VALUE_ONLY 1'+"`n"+$cases}}
  if($CaseFilter -eq 'apply-offline-guards'){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\apply_offline_cases.inc'))}
+ if($CaseFilter -eq 'power-boundaries'){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\power_boundaries_cases.inc'))}
  if($CaseFilter -in @('enqueue-identity','enqueue-stale-control')){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\enqueue_identity_cases.inc'));if($CaseFilter -eq 'enqueue-stale-control'){$cases='#define YMCC_SDM_ENQUEUE_STALE_ONLY 1'+"`n"+$cases}}
  $fixture='#define YMCC_SDM_READ_OBSERVATION_ONLY 1'+"`n"+[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$main.Substring($start,$end-$start)).Replace('//__READ_OBSERVATION_PORTS__',$ports).Replace('//__READ_OBSERVATION_CASES__',$cases)
 }elseif($ReceiptStormOnly){

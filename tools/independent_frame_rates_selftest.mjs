@@ -13,24 +13,26 @@ const settingsModel=directed?null:evaluate(req('esbuild').buildSync({entryPoints
 let prefs={rtss:{future:'KEEP'},tdp:{fpsLimit:75,tdpMax:27,future:'TDP'},performanceSchedule:{}},generation=1,mode='ac',game=null,initialized=true,phase='ready',actual=75,failWrite=false,failReload=false,reliablePower=true,deviceTemplate='portable',readHook=null,storeHook=null;
 let custom={entries:{},rtss:{}},schedule={configured:true,enabled:true,active:{ac:'balanced',dc:'balanced'},profiles:{ac:{balanced:{cpuPreset:'turbo',tdpMax:25,fpsTarget:30}},dc:{balanced:{cpuPreset:'balanced',tdpMax:12,fpsTarget:120}}}};
 let targetAdmission=true,powerReadHook=null,writePreparationHook=null,reloadReceiptHook=null,templateReads=0;
+let liveRtssLimit=null;
 const readinessListeners=new Set(),appliedListeners=new Set();
 const detectionPort={isGameStatusCurrent:()=>targetAdmission,isCurrentGameTarget:captured=>targetAdmission && captured===game,
  subscribeGameTargetReadiness:cb=>{readinessListeners.add(cb);return()=>readinessListeners.delete(cb);}};
-let optimizer={enabled:false,target:90};const trace={writes:[],rtss:[],targets:[],performance:[],cores:[],phaseReads:0,powerReads:0,rtssReads:0};
+let optimizer={enabled:false,target:90};const trace={writes:[],rtss:[],reloads:[],targets:[],performance:[],cores:[],phaseReads:0,powerReads:0,rtssReads:0};
 const source=vue.ref('ac'),gameListeners=new Set(),customListeners=new Set(),scheduleListeners=new Set(),tasks=new Map();
 const repository={getSettingsGeneration:()=>generation,assertSettingsGeneration:expected=>{if(expected!==generation)throw Error('generation-changed')},async readSettingsSection(key){if(storeHook){const hook=storeHook;storeHook=null;await hook()}return structuredClone(prefs[key]||{})},async saveSettingsSection(key,patch,expected){repository.assertSettingsGeneration(expected);prefs[key]={...prefs[key],...structuredClone(patch)};trace.writes.push({key,patch:structuredClone(patch)})}};
 repository.updateSettings=async mutate=>{const next=structuredClone(prefs);await mutate(next);prefs=next;trace.writes.push({key:'rtss',patch:structuredClone(next.rtss)});};
 const target={getPolicyGame:()=>game,isPolicyGameInitialized:()=>initialized,gamePolicyKey:g=>g?g.path.split(/[\/]/).at(-1).toLowerCase():'',subscribePolicyGameStatus(cb){gameListeners.add(cb);cb(game);return()=>gameListeners.delete(cb)}};
 const float={isContinuousFloat:()=>false,getFloatInfo:()=>({...optimizer}),setFloatRtssLinked:()=>{},async setFloatTarget(fps){optimizer.target=fps;trace.targets.push(fps)}};
-const yeman={async detectPerformanceTemplate(){templateReads++;return deviceTemplate},async detectPowerModeReliable(){trace.powerReads++;if(powerReadHook)await powerReadHook(trace.powerReads);return reliablePower?mode:null},async detectPowerMode(){trace.powerReads++;return mode},async readRtssLimit(){trace.rtssReads++;if(readHook){const hook=readHook;readHook=null;await hook()}return actual},async setRtssLimit(fps,current,retired){if(writePreparationHook){const hook=writePreparationHook;writePreparationHook=null;const read=hook();await (retired?Promise.race([read,retired]):read);}if(current&&!current())return false;if(failWrite)throw Error('simulated-RTSS-write-failure');actual=fps;trace.rtss.push(fps);if(failReload)throw Error('simulated-live-reload-failure');if(reloadReceiptHook){const hook=reloadReceiptHook;reloadReceiptHook=null;await hook()}return true}};
+const yeman={async detectPerformanceTemplate(){templateReads++;return deviceTemplate},async detectPowerModeReliable(){trace.powerReads++;if(powerReadHook)await powerReadHook(trace.powerReads);return reliablePower?mode:null},async detectPowerMode(){trace.powerReads++;return mode},async readRtssLimit(){trace.rtssReads++;if(readHook){const hook=readHook;readHook=null;await hook()}return actual},async setRtssLimit(fps,current,retired,_scope,reuseMatchingLimit=false){if(writePreparationHook){const hook=writePreparationHook;writePreparationHook=null;const read=hook();await (retired?Promise.race([read,retired]):read);}if(current&&!current())return false;if(failWrite)throw Error('simulated-RTSS-write-failure');if(!reuseMatchingLimit||actual!==fps){actual=fps;trace.rtss.push(fps);}trace.reloads.push(fps);if(failReload)throw Error('simulated-live-reload-failure');if(reloadReceiptHook){const hook=reloadReceiptHook;reloadReceiptHook=null;await hook()}if(liveRtssLimit!==null)liveRtssLimit=actual;return true}};
 let powerFact=null,residentNow=100000;
-const powerSnapshot=()=>({phase,hardwareWritesAllowed:phase==='ready',generation:1,suspendSerial:0,observedNotificationSequence:0,...powerFact});
-let lifecycleReadHook=null;
+const powerSnapshot=()=>({phase,hardwareWritesAllowed:phase==='ready',generation:1,suspendSerial:0,observedNotificationSequence:0,
+ ...(powerFact??{known:true,publicationRevision:1,notificationPending:false})});
+let lifecycleReadHook=null, sharedLifecycleReadHook=null;
 const api={powerLifecycle:{async get(_timeout,signal){trace.phaseReads++;return lifecycleReadHook?lifecycleReadHook(signal):powerSnapshot()}}};
 const powerEvents=new Map();
 const powerTimers=new Map();
 const powerModule=evaluate(fs.readFileSync('src/bridge/powerLifecycleState.ts','utf8'),{'./ipc':{}},{queueMicrotask,setTimeout,clearTimeout,AbortController});
-const sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>powerSnapshot(),listen(name,callback){powerEvents.set(name,callback);return()=>powerEvents.delete(name);},
+const sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>sharedLifecycleReadHook?sharedLifecycleReadHook():powerSnapshot(),listen(name,callback){powerEvents.set(name,callback);return()=>powerEvents.delete(name);},
  ...(sharedPowerOnly?{clock:{setTimeout(fn,delay){const key={};powerTimers.set(key,{fn,delay});return key;},clearTimeout:key=>powerTimers.delete(key)}}:{})});
 const perf={isPerformanceScheduleBusy:()=>false,async loadGameCustomConfig(){return structuredClone(custom)},async loadPerformanceSchedule(){return structuredClone(schedule)},resolveGameCustomProfiles:entry=>({ac:entry.acMode?schedule.profiles.ac[entry.acMode]:entry.ac,dc:entry.dcMode?schedule.profiles.dc[entry.dcMode]:entry.dc}),onGameCustomConfigChanged(cb){customListeners.add(cb);return()=>customListeners.delete(cb)},onPerformanceScheduleChanged(cb){scheduleListeners.add(cb);return()=>scheduleListeners.delete(cb)},async restorePerformanceScheduleIfConfigured(_side,options){trace.performance.push(game?.pid||null);return options?.withReceipt?{ownership:'auto',scope:game?'dedicated':'global',applied:true}:'auto'},reconcilePerformanceScheduleTdp:async()=>true};
 if(!directed){
@@ -40,7 +42,7 @@ if(!directed){
 const loadLimits=backend=>evaluate(fs.readFileSync('src/bridge/frameRateLimits.ts','utf8'),{'./gamedetect':detectionPort,'./settingsRepository':repository,'./yeman':yeman,'./gamePolicyTarget':target,'./frameRateModel':model,'./performanceSchedule':perf,'./autofloat':backend,'./api':api,'./powerSource':{powerSourceMode:source},'./powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted}},{AbortController});
 const limits=loadLimits(float);
 perf.onContinuousPerformanceApplied=cb=>{appliedListeners.add(cb);return()=>appliedListeners.delete(cb);};
-const runtime=directed?null:evaluate(fs.readFileSync('src/bridge/gamePolicyRuntime.ts','utf8'),{'./performanceControls':performanceModels,'./gamedetect':detectionPort,'./powerSource':{powerSourceMode:source,powerSourceBatteryPresent:vue.ref(true)},'./yeman':yeman,'./frameRateLimits':limits,'./autofloat':float,'./gamePolicyTarget':target,'./performanceSchedule':perf,'@/scheduler':{registerScheduledTask(name,ms,run){tasks.set(name,{ms,run});return()=>tasks.delete(name)}},'./api':api,'./quickActionLock':{isQuickActionBusy:()=>false},'./gameCorePolicy':{detectGameCorePolicy:async()=>({heterogeneous:false,smtAvailable:false}),applyGameCorePolicy:async()=>({ok:true,applied:true}),clearGameCorePolicy:async()=>{trace.cores.push('clear');return true}},
+const runtime=directed?null:evaluate(fs.readFileSync('src/bridge/gamePolicyRuntime.ts','utf8'),{'./performanceControls':performanceModels,'./gamedetect':detectionPort,'./powerSource':{powerSourceMode:source,powerSourceBatteryPresent:vue.ref(true)},'./yeman':yeman,'./frameRateLimits':limits,'./autofloat':float,'./gamePolicyTarget':target,'./performanceSchedule':perf,'@/scheduler':{registerScheduledTask(name,ms,run){tasks.set(name,{ms,run});return()=>tasks.delete(name)}},'./api':api,'./quickActionLock':{isQuickActionBusy:()=>false},'./gameCorePolicy':{onForegroundSmtApplied:()=>()=>{},detectGameCorePolicy:async()=>({heterogeneous:false,smtAvailable:false}),applyGameCorePolicy:async()=>({ok:true,applied:true}),clearGameCorePolicy:async()=>{trace.cores.push('clear');return true}},
  './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},
  './powerResume':evaluate(fs.readFileSync('src/bridge/powerResume.ts','utf8')),
  './monitorData':{subscribeMonitorControlSnapshot:()=>()=>{}},
@@ -52,13 +54,58 @@ async function settleResident(){
  for(const advance of [0,3000,7000]){residentNow+=advance;await tasks.get('game-policy-runtime-retry')?.run();await flush();}
 }
 async function check(name,run){await run();cases.push(name)}
-function resetTrace(){for(const key of ['writes','rtss','targets','performance','cores'])trace[key]=[]}
+function resetTrace(){for(const key of ['writes','rtss','reloads','targets','performance','cores'])trace[key]=[]}
 function rates(ac,dc){return model.frameRatePair({},ac,dc)}
 function record(ac,dc){return model.dedicatedFrameRateRecord(rates(ac,dc))}
 
 if(sharedPowerOnly){
  const results=[];
  const publish=patch=>{powerFact={...powerFact,...patch};powerEvents.get('power.lifecycleChanged')?.(powerSnapshot());};
+ {
+  const kind='retire-legacy-frame-migration-before-settings-dispatch';
+  const saved=repository.saveSettingsSection;
+  const previous=prefs;
+  let entered,release,ready=true;
+  const queued=new Promise(resolve=>{entered=resolve;});
+  const held=new Promise(resolve=>{release=resolve;});
+  const restore={read:work=>work(),check(){assert(ready,'retired frame migration');},admitted:()=>ready};
+  try{
+   game=null;generation++;prefs={rtss:{},tdp:{fpsLimit:45},performanceSchedule:{}};resetTrace();
+   repository.saveSettingsSection=async(key,patch,expected,options,beforeSubmit)=>{
+    entered();await held;beforeSubmit?.();return saved(key,patch,expected,options);
+   };
+   const first=limits.ensureGlobalFrameRates(restore).then(()=>null,error=>error);
+   await queued;ready=false;release();
+   const retired=await first;
+   assert.equal(trace.writes.length,0,'the retired migration sent a settings write');
+   assert.match(retired?.message??'',/retired frame migration/);
+   const pair=await limits.ensureGlobalFrameRates({...restore,check(){},admitted:()=>true});
+   assert.equal(pair.ac.fps,45);assert.equal(trace.writes.length,1);
+   results.push({kind,status:'PASS'});
+  }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
+  finally{release();repository.saveSettingsSection=saved;prefs=previous;generation++;}
+ }
+ {
+  const kind='incomplete-direct-ready-cannot-admit-before-public-readback';
+  powerFact={phase:'ready',known:true,generation:78,hardwareWritesAllowed:true,inputReady:true,observedNotificationSequence:5,suspendSerial:10};
+  game=null;prefs={rtss:{frameRates:rates(30,30)}};mode='ac';source.value='ac';initialized=true;actual=80;
+  optimizer={enabled:true,target:75};resetTrace();
+  let releasePublic;
+  const heldPublic=new Promise(resolve=>{releasePublic=resolve;});
+  sharedLifecycleReadHook=()=>heldPublic;
+  const off=sharedPower.onSharedPowerLifecycle(()=>{});
+  try{
+   await flush();
+   assert.equal(powerModule.isSharedPowerLifecycleAdmitted(sharedPower.getSharedPowerLifecycle()),false);
+   assert.equal(await limits.applyIndependentFrameRates(),false,'a Ready without publication identity cannot grant an RTSS write');
+   assert.deepEqual([trace.rtss,trace.reloads,trace.targets],[[],[],[]]);
+   publish({publicationRevision:1});await flush();
+   assert.equal(await limits.applyIndependentFrameRates(),true,'a complete current Ready can still resume');
+   assert.deepEqual([trace.rtss,trace.reloads,trace.targets],[[30],[30],[30]]);
+   results.push({kind,status:'PASS'});
+  }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
+  finally{off();sharedLifecycleReadHook=null;releasePublic(null);powerFact=null;assert.equal(powerTimers.size,0);}
+ }
  {
   const kind='held-lifecycle-ipc-retires-on-merged-suspend';
   powerFact={phase:'ready',known:true,generation:79,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:6,suspendSerial:11};
@@ -199,7 +246,7 @@ if(sharedPowerOnly){
    if(confirmed)assert.equal(oldResult.value,false,'the old scope cannot report current success');
    else assert.match(oldResult.error?.message??'',/reload did not complete/);
    assert.equal(await next,true);
-   assert.deepEqual(trace.rtss,confirmed?[30]:[30,30],'only an unconfirmed reload should be repeated');
+   assert.deepEqual(trace.rtss,[30],'a matching profile is not rewritten');assert.deepEqual(trace.reloads,confirmed?[30]:[30,30],'only an unconfirmed reload should be repeated');
    assert.deepEqual(trace.targets,[30],'only the current scope applies the optimizer target');
    results.push({kind,status:'PASS'});
   }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
@@ -247,9 +294,11 @@ if(sharedPowerOnly){
   const kind='ready-while-float-owner-drains',intervals=new Set();let interval,release,enter,closing;
   const held=new Promise(resolve=>{release=resolve}),reached=new Promise(resolve=>{enter=resolve});
   const realFloat=evaluate(fs.readFileSync('src/bridge/autofloat.ts','utf8'),{
+   './powerLifecycleState':{...powerModule,...sharedPower},
    './gamePolicyTarget':target,'./performanceControls':performanceModels,
    './monitorControlFramerate':evaluate(fs.readFileSync('src/bridge/monitorControlFramerate.ts','utf8')),
-   './monitorSnapshotSignals':{},'./ipc':{invoke:async()=>({ok:false})},'./settingsRepository':repository,
+   './monitorSnapshotSignals':{},'./tdpStaticDiagnostics':{observePerformanceReceipt:()=>{}},
+   './ipc':{invoke:async()=>({ok:false})},'./settingsRepository':repository,
    './monitorData':{acquireMonitorDemand:()=>()=>{},subscribeMonitorControlSnapshot:()=>()=>{},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,
     readMonitorSnapshot:()=>{enter();return held;}},
    './yeman':{...yeman,PW:{YEMAN:'policy'},getActiveScheme:async()=>'',readPowerParams:async()=>null,
@@ -345,7 +394,7 @@ await check('Read-only/unchanged FPS reconciliation does not reload RTSS',async(
 await check('Recording a noncurrent power-side value does not apply it to current output',async()=>{resetTrace();mode='ac';source.value='ac';await limits.saveGlobalFrameRate('dc',40);await limits.applyIndependentFrameRates();assert.equal(actual,110);assert.deepEqual(trace.rtss,[])});
 await check('Native power gate and uninitialized game policy defer hardware changes',async()=>{actual=10;phase='resuming';assert.equal(await limits.applyIndependentFrameRates(),false);assert.equal(actual,10);phase='ready';initialized=false;assert.equal(await limits.applyIndependentFrameRates(),false);initialized=true});
 await check('Unknown power status defers independent RTSS changes instead of defaulting to AC',async()=>{const before=actual;reliablePower=false;resetTrace();assert.equal(await limits.applyIndependentFrameRates(),false);assert.equal(actual,before);assert.deepEqual(trace.rtss,[]);reliablePower=true});
-await check('Failed live reload is retried even after disk Limit already equals the saved target',async()=>{game=null;mode='ac';source.value='ac';actual=10;resetTrace();failReload=true;await assert.rejects(limits.applyIndependentFrameRates());assert.equal(actual,110);failReload=false;assert(await limits.applyIndependentFrameRates());assert.deepEqual(trace.rtss,[110,110])});
+await check('Failed live reload is retried even after disk Limit already equals the saved target',async()=>{game=null;mode='ac';source.value='ac';actual=10;resetTrace();failReload=true;await assert.rejects(limits.applyIndependentFrameRates());assert.equal(actual,110);failReload=false;assert(await limits.applyIndependentFrameRates());assert.deepEqual(trace.rtss,[110]);assert.deepEqual(trace.reloads,[110,110])});
 await check('Power changes during RTSS read cancel stale side before file write',async()=>{game=null;mode='ac';source.value='ac';actual=10;resetTrace();readHook=async()=>{mode='dc';source.value='dc'};assert.equal(await limits.applyIndependentFrameRates(),false);assert.deepEqual(trace.rtss,[]);await limits.applyIndependentFrameRates();assert.equal(actual,40)});
 await check('Game PID reuse/switch during queued read cannot replay old dedicated cap',async()=>{game=A;mode='ac';source.value='ac';actual=10;resetTrace();readHook=async()=>{game=B};assert.equal(await limits.applyIndependentFrameRates(),false);assert.deepEqual(trace.rtss,[]);await limits.applyIndependentFrameRates();assert.equal(actual,96)});
 await check('Save failure keeps both prior independent modes and other feature fields',async()=>{const before=JSON.stringify(prefs);const previous=repository.updateSettings;repository.updateSettings=async()=>{throw Error('write-failed')};try{await assert.rejects(limits.saveGlobalFrameRate('ac',200));assert.equal(JSON.stringify(prefs),before)}finally{repository.updateSettings=previous}});
@@ -384,8 +433,14 @@ await check('Resident waits through suspend and late game readiness, then reads 
  targetAdmission=true;for(const callback of readinessListeners)callback(true);await settleResident();
  assert.deepEqual(trace.rtss,[40]);assert.equal(actual,40);assert.equal(tasks.size,0);
  resetTrace();const frameReads=trace.rtssReads;
+ liveRtssLimit=0;
  await publishResidentPower({publicationRevision:7,observedNotificationSequence:6,suspendSerial:4});await settleResident();
- assert.equal(trace.rtssReads,frameReads+1,'new physical sleep revalidates an already healthy cap');assert.deepEqual(trace.rtss,[]);assert.equal(tasks.size,0);
+ assert.equal(trace.rtssReads,frameReads+1,'new physical sleep revalidates the stored cap');
+ assert.equal(liveRtssLimit,40,'unchanged disk Limit does not prove the live cap survived sleep');
+ assert.deepEqual(trace.rtss,[],'restoring the live limit must not rewrite a matching profile');assert.equal(tasks.size,0);
+ await publishResidentPower({publicationRevision:8,observedNotificationSequence:6,suspendSerial:4});await settleResident();
+ assert.deepEqual(trace.reloads,[40],'a repeated Ready in the same wake cannot reload again');
+ liveRtssLimit=null;
 });
 await check('Resident restores the cap when its Native read sees the new sleep scope before any event',async()=>{
  resetTrace();actual=0;
@@ -404,6 +459,20 @@ await check('Legacy FPS normalization materializes remembered45FPS once and neve
 await check('Battery templates resolve desktop200/portable120 with DC60; explicit saved120 is preserved',async()=>{const before=prefs;deviceTemplate='desktop';prefs=settingsModel.normalizeSettings({});generation++;resetTrace();let pair=await limits.loadGlobalFrameRates();assert.equal(pair.ac.fps,200);assert.equal(pair.dc.fps,60);assert.equal(trace.writes.length,0);prefs=settingsModel.normalizeSettings({rtss:{frameRates:rates(120,60)}});generation++;pair=await limits.loadGlobalFrameRates();assert.equal(pair.ac.fps,120);assert.equal(prefs.rtss.templateDefaults,false);deviceTemplate='portable';prefs=settingsModel.normalizeSettings({});generation++;assert.equal((await limits.loadGlobalFrameRates()).ac.fps,120);prefs=before;generation++});
 const editor=fs.readFileSync('src/views/PerformanceScheduleView.vue','utf8'),pair=fs.readFileSync('src/components/FrameRatePair.vue','utf8'),widget=fs.readFileSync('src/components/RtssFrameLimit.vue','utf8'),app=fs.readFileSync('src/App.vue','utf8'),perfText=fs.readFileSync('src/bridge/performanceSchedule.ts','utf8');
 await check('Source contract removes profile FPS editors/gates/toggle and old AC-only startup replay',()=>{assert(!editor.includes('editingDraft.fpsTarget'));assert(!editor.includes('fpsCeiling'));assert(!widget.includes('Toggle'));assert(!widget.includes('autoMode'));assert(!app.includes('applyRtssLimitConfig'));assert(pair.includes("value===0?'关闭锁帧'"));assert(perfText.includes('await enableContinuousFloat('));assert(!perfText.includes('hasFpsFloatTarget'));});
+await check('Resident retries a failed first native power read after Ready without another wake',async()=>{
+ mode='dc';source.value='dc';actual=40;runtime.startGamePolicyRuntime();await settleResident();
+ resetTrace();liveRtssLimit=0;
+ let reads=0;
+ try{
+  lifecycleReadHook=async()=>{if(++reads===1)throw Error('transient lifecycle read failure');return powerSnapshot();};
+  await publishResidentPower({publicationRevision:powerFact.publicationRevision+1,observedNotificationSequence:powerFact.observedNotificationSequence+1,suspendSerial:powerFact.suspendSerial+1});
+  assert.equal(reads,1);assert.deepEqual(trace.reloads,[]);assert.equal(liveRtssLimit,0);
+  assert(tasks.has('game-policy-runtime-retry'),'current wake remains pending after read failure');
+  await settleResident();
+  assert.deepEqual(trace.reloads,[40]);assert.deepEqual(trace.rtss,[]);assert.equal(liveRtssLimit,40);
+  assert.equal(tasks.size,0,'successful recovery retires the original retry task');
+ }finally{lifecycleReadHook=null;liveRtssLimit=null;runtime.stopGamePolicyRuntime();}
+});
 const report={suite:'Independent frame-rate production service/runtime',passed:cases.length,cases,scope:'Actual TypeScript model/service/runtime and legacy normalizer; storage/native/hardware are memory-only'};fs.writeFileSync(path.join(out,'service-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
 
 }

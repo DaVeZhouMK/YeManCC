@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {getAdapters} from '../global/adapters.mjs';
 import {getSleepAdapters} from '../global/sleep.mjs';
-import {executeAdapter,validateAdapters,sha256File,makeRunDirectory} from '../global/runner.mjs';
+import {executeAdapter,validateAdapters,sha256File,makeRunDirectory,orderDeckyOwnedAfterParent,deckyOwnedExecutionOptions,deckyOwnedParentNotRun} from '../global/runner.mjs';
 import {configureCandidateAdapters,validateCommonHidSelection,validateInputResumeSelection} from '../global/candidate-options.mjs';
 import {INPUT_RESUME_ID} from '../global/input-resume-options.mjs';
 import {BUNDLED_AUTHORITY_SOURCES,lockBundledNodeTools} from '../global/bundled-node-tool-authority.mjs';
@@ -41,6 +41,7 @@ export function parseOptions(args){
   if(a==='--common-hid-runtime-only'){if(o.commonHidRuntimeOnly)throw Error('DUPLICATE_COMMON_HID_RUNTIME_ONLY');o.commonHidRuntimeOnly=true;continue;}
    if(a==='--input-resume-only'){if(o.inputResumeOnly)throw Error('DUPLICATE_INPUT_RESUME_ONLY');o.inputResumeOnly=true;continue;}
   if(a==='--reference-only'){o.referenceOnly=true;continue;}
+  if(a==='--host-exit-inflight'){o.hostExitInflight=true;continue;}
   if(a==='--help'){o.help=true;continue;}
   const key=a.slice(2);if(!a.startsWith('--')||!['mode','tier','profile','module','test','powershell',...Object.keys(aliases)].includes(key)||!args[i+1]||args[i+1].startsWith('--'))throw Error('INVALID_OPTIMIZATION_ARGUMENT:'+a);
    const value=args[++i];if(['input-resume-case','expected-main-sha256'].includes(key)&&o[aliases[key]]!==undefined)throw Error('DUPLICATE_INPUT_RESUME_ARGUMENT:'+key);if(['common-hid-runtime-case','MainFile','HeaderRoot'].includes(key)&&o[aliases[key]]!==undefined)throw Error('DUPLICATE_COMMON_HID_ARGUMENT:'+key);if(key==='coordinator-case'&&o.coordinatorCase!==undefined)throw Error('DUPLICATE_COORDINATOR_CASE');if(key==='coordinator-tool-plan'&&o.coordinatorToolPlan!==undefined)throw Error('DUPLICATE_COORDINATOR_TOOL_PLAN');if(key==='profile')o.profileExplicit=true;
@@ -56,11 +57,12 @@ export function parseOptions(args){
  if(o.referenceOnly&&(o.mode!=='run'||o.rerun||o.fullAcceptance))throw Error('REFERENCE_ONLY_REQUIRES_RUN_WITHOUT_RERUN_OR_FULL');
  if(o.mode==='full'){o.profile='full';o.tier='module';}
  if(o.bugPlan&&(o.modules.length||o.tests.length||o.mode==='full'))throw Error('BUG_PLAN_REQUIRES_EXACT_BUG_SELECTION');
+ if(o.hostExitInflight&&(o.modules.length||o.bugPlan||o.fullAcceptance||o.mode==='full'||o.tests.length!==1||o.tests[0]!=='controller.host-exit-owned'||o.mode==='run'&&!o.rerun))throw Error('HOST_EXIT_INFLIGHT_REQUIRES_EXPLICIT_SINGLE_TEST');
  o.modules=o.modules.map(x=>CONFIG.aliases[x]??x);
  for(const m of o.modules)if(!CONFIG.modules[m])throw Error('UNKNOWN_MODULE:'+m);
  if(o.coordinatorCase!==undefined&&(o.coordinatorCase.trim()!==o.coordinatorCase||!o.coordinatorCase||o.modules.length||o.bugPlan||o.fullAcceptance||o.mode==='full'||o.tests.length!==1||o.tests[0]!=='controller.coordinator-lifecycle'))throw Error('COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST');
  if(o.coordinatorToolPlan!==undefined&&o.coordinatorCase!=='onex-diagnostic-tls-startup')throw Error('COORDINATOR_TOOL_PLAN_REQUIRES_ONEX_TLS_CASE');
- if((o.coordinatorManagedDll!==undefined||o.coordinatorDotnet!==undefined)&&!['prepare-rejection-cold','gpd-expired-first-on-full-cycle','gpd-settled-first-on-full-cycle','gpd-win5-elite-quarantine-then-on','wake-kept-source:GPD:expired-then-current','wake-dead-host:PC:direct-control','ps-exit-held-ownership-receipt','ps-exit-held-ownership-receipt:pair'].includes(o.coordinatorCase))throw Error('COORDINATOR_PREREQUISITES_REQUIRE_MANAGED_CASE');
+ if((o.coordinatorManagedDll!==undefined||o.coordinatorDotnet!==undefined)&&!['prepare-rejection-cold','gpd-expired-first-on-full-cycle','gpd-settled-first-on-full-cycle','gpd-win5-elite-quarantine-then-on','wake-kept-source:GPD:expired-then-current','wake-dead-host:PC:direct-control','wake-dead-host:PC:public-ready','ps-exit-held-ownership-receipt','ps-exit-held-ownership-receipt:pair','managed-hello-eof','managed-hello-eof-ready'].includes(o.coordinatorCase))throw Error('COORDINATOR_PREREQUISITES_REQUIRE_MANAGED_CASE');
  if(!o.help&&!o.bugPlan&&!o.modules.length&&!o.tests.length&&o.mode!=='plan'&&o.mode!=='full')throw Error('EXPLICIT_MODULE_OR_TEST_REQUIRED');
  validateInputResumeSelection(o);validateCommonHidSelection(o);
  return o;
@@ -112,14 +114,26 @@ export async function selectCases(o,repoRoot=REPO){
  const directHostIds=o.mode==='run'?selectedExtra.filter(id=>[HOST_PROTOCOL_ID,HOST_PARENT_ID].includes(id)):[];
  const directPreHost=selectedExtra.includes(PREHOST_ID)&&(win5ReturnExit2||(o.mode==='run'&&process.env.YMCC_FOREGROUND_SHIELD_MODE==='prehost-writer'));
   const generalExtra=selectedExtra.filter(id=>(!directWire||id!==WIRE_ID)&&!directHostIds.includes(id)&&(!directPreHost||id!==PREHOST_ID)&&(!(directCoordinator||preparedCoordinator)||id!=='controller.coordinator-lifecycle')&&(!directCommonHid||id!=='controller.unified-standard-input')&&(!directInputResume||id!==INPUT_RESUME_ID));
-  const deferred=deferExtra?generalExtra.map(id=>extraRows.find(a=>a.id===id)).filter(a=>a.profiles.includes(o.profile)):[];
+ if(o.hostExitInflight){
+  const index=generalExtra.indexOf('controller.host-exit-owned');
+  if(index<0)throw Error('HOST_EXIT_INFLIGHT_REGISTRATION_REQUIRED');
+  generalExtra.splice(index,1);
+ }
+ const libraryId='game-library.workspace-datachain-consumer';
+ const libraryReference=o.referenceOnly&&o.tests.includes(libraryId)&&generalExtra.includes(libraryId)&&extraRows.find(a=>a.id===libraryId).profiles.includes(o.profile)
+  ?(await import('../global/library-workspace-datachain-consumer/adapter.mjs')).getAdapter(repoRoot):null;
+ const deferred=deferExtra?generalExtra.filter(id=>id!==libraryReference?.id).map(id=>extraRows.find(a=>a.id===id)).filter(a=>a.profiles.includes(o.profile)):[];
  const coordinator=directCoordinator?(await import('../global/controller-coordinator-lifecycle/supplemental.mjs')).getSupplementalAdapter({caseName:o.coordinatorCase,deadlineEpochMs:o.coordinatorDeadlineEpochMs,planning:o.mode==='plan',toolPlan:o.coordinatorToolPlan,managedDll:o.coordinatorManagedDll,dotnet:o.coordinatorDotnet}):null;
  const prepared=preparedCoordinator?(await import('../global/extra-adapters.mjs')).getExtraAdapters(repoRoot,{selectedIds:['controller.coordinator-lifecycle']}).find(a=>a.id==='controller.coordinator-lifecycle'):null;
  const commonHid=directCommonHid?(await import('../global/controller-catalog/adapter.mjs')).getControllerCatalogAdapters(repoRoot).find(a=>a.id==='controller.unified-standard-input'):null;
   // A view of the existing indexed ID, not another registration or parent factory.
   const inputResume=directInputResume?{...extraRows.find(a=>a.id===INPUT_RESUME_ID),title:'Original input resume selection',kind:'node',path:'tools/input_power_gate_r122_selftest.mjs',args:[],timeoutMs:180000,scope:'behavioral-mock',evidenceInputs:['tools/input_power_gate_r122_selftest.mjs']}:null;
  const extra=[...directHostIds.map(id=>hostLifecycleCacheAdapter(id)),...(commonHid?[commonHid]:[]),...(inputResume?[inputResume]:[]),...(coordinator?[coordinator]:[]),...(prepared?[prepared]:[]),...(generalExtra.length&&!deferExtra?(await import('../global/extra-adapters.mjs')).getExtraAdapters(repoRoot,{selectedIds:generalExtra}):[]),...(directWire?(await import('../global/controller-lifecycle-pipe/adapter.mjs')).getControllerLifecyclePipeAdapters():[]),...(directPreHost?(await import('../global/controller-foreground-latency/adapter.mjs')).getControllerForegroundLatencyAdapters({win5ReturnExit2}).filter(a=>a.id===PREHOST_ID):[])];
- const byId=new Map([...core,...extra].map(a=>[a.id,a]));
+ if(o.hostExitInflight){
+  const {MODULE}=await import('../global/controller-host-exit/adapter.mjs');
+  extra.push({id:'controller.host-exit-owned',domain:'controller',title:'In-flight exit fence positive and omission control',kind:'node',path:MODULE+'/run.mjs',args:['--inflight-only','{outDir}/host-exit-inflight'],scope:'behavioral-mock',profiles:['desktop','full'],timeoutMs:150000,inheritExecutionDeadline:true,cacheAcceptance:false,evidenceInputs:['tools/input_host_native_exit_parent_selftest.py','tools/fixtures/input_host_native_exit_parent/suite.cpp.in','native/main.cpp',MODULE+'/tool-profile.mjs',MODULE+'/tool-profile.json'],resultFiles:['host-exit-inflight/result.json']});
+ }
+ const byId=new Map([...core,...extra,...(libraryReference?[libraryReference]:[])].map(a=>[a.id,a]));
  const selected=wanted.map(id=>byId.get(id)).filter(a=>a&&a.profiles.includes(o.profile));
  if(bugSelection){
   const present=new Set([...selected,...deferred].map(a=>a.id));
@@ -220,6 +234,8 @@ async function executePlan(args=process.argv.slice(2),context){
   plan.push({id:a.id,domain:a.domain,scope:a.scope,source:a.path,timeoutMs:a.timeoutMs,cacheable:identity.cacheable,reasons:inspection.reasons,decision,identity:identity.identity,...(explicitRerunRequired?{explicitRerunRequired:true}:{})});}
  for(const a of selection.deferred)plan.push({id:a.id,domain:a.domain,scope:null,source:null,decision:o.mode==='full'?'RUN_EXPLICIT':'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,reasons:[o.mode==='full'?'Full delegates this registered ID to global; closure materialization and execution verdict remain unverified':'Legacy descriptor and tool preparation deferred; use explicit single-case Rerun or full acceptance'],executedThisRun:false});
  for(const a of selection.adapters){if(a.id===PREHOST_ID&&a.args.includes('--win5-return-exit2'))plan.find(row=>row.id===a.id).arguments=a.args;}
+ const hostExitProjection=o.hostExitInflight?{projection:'host-exit-inflight-only',originalParentExecuted:false}:{};
+ if(o.hostExitInflight)Object.assign(plan[0],hostExitProjection);
  const identityMs=performance.now()-identityStart;
  write(path.join(runDir,'plan.json'),{schemaVersion:1,mode:o.mode,tier:o.tier,modules:o.modules,moduleCoverage:o.modules.map(m=>({module:m,description:CONFIG.modules[m].description})),knownCount:selection.knownCount,requested:selection.requested,selectionPolicy:selection.selectionPolicy,deduplicated:selection.duplicateReferences,tests:plan,...(selection.commonHidSelection?{commonHidSelection:selection.commonHidSelection}:{}),...(selection.inputResumeSelection?{inputResumeSelection:selection.inputResumeSelection}:{}),...(selection.bugSelection?{bugSelection:selection.bugSelection,bugPlan:selection.bugPlan}:{}),...(selection.coordinatorSelection?{coordinatorSelection:selection.coordinatorSelection}:{}),toolError,selectionMs,identityMs,noTestsExecuted:true,fullProductAcceptance:false});
  if(o.mode==='plan'){console.log(JSON.stringify({status:'PLAN_ONLY',runDir,planned:plan.length,duplicateReferences:selection.duplicateReferences.length,selectionMs,identityMs,wallMs:performance.now()-start}));return 0;}
@@ -228,11 +244,14 @@ async function executePlan(args=process.argv.slice(2),context){
   const legacy=await import('../global/cli.mjs');const argv=['--mode','run','--profile','full','--require-all','--out-dir',path.join(runDir,'full-acceptance')];
   if(o.modules.length||o.tests.length)argv.push('--test',selection.selectedIds.join(','));
   for(const [key,flag]of Object.entries({'payloadRoot':'payload-root','runtimeRoot':'runtime-root','sharedRuntimeRoot':'shared-runtime-root','lightingPayloadRoot':'lighting-payload-root','expectedHelperSha256':'expected-helper-sha256','hcProfile':'hc-profile','hcVersion':'hc-version','legacyHostRoot':'legacy-host-root','fanToolLoadPlan':'fan-tool-load-plan','fanToolLoadPlanSha256':'fan-tool-load-plan-sha256','powershell':'powershell','completeHostContract':'complete-host-contract'}))if(o[key])argv.push('--'+flag,o[key]);
-  const exitCode=await legacy.main(argv);write(path.join(runDir,'result.json'),{schemaVersion:1,status:'EXPLICIT_FULL_DELEGATED',exitCode,cacheUsed:false,originalLifecycleAndCoverageGates:true,wallMs:performance.now()-start,fullProductAcceptance:false});return exitCode;
+  const dispatchDeadlineEpochMs=context?context.deadlineEpochMs-context.cleanupReserveMs-Math.min(1000,context.cleanupReserveMs):undefined;
+  const exitCode=await legacy.main(argv,{dispatchDeadlineEpochMs});write(path.join(runDir,'result.json'),{schemaVersion:1,status:'EXPLICIT_FULL_DELEGATED',exitCode,dispatchDeadlineEpochMs,cacheUsed:false,originalLifecycleAndCoverageGates:true,wallMs:performance.now()-start,fullProductAcceptance:false});return exitCode;
  }
- const rows=selection.deferred.map(a=>({id:a.id,status:'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,executedThisRun:false,actualPassedThisRun:false}));let failedBug=null,lockedIdentityMs=0;for(const a of selection.adapters){
+ const rows=selection.deferred.map(a=>({id:a.id,status:'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,reason:'ADAPTER_MATERIALIZATION_DEFERRED',cacheEvaluated:false,executedThisRun:false,actualPassedThisRun:false}));let failedBug=null,lockedIdentityMs=0,lockedFingerprintMs=0,lockedReferenceCheckMs=0;for(const a of orderDeckyOwnedAfterParent(selection.adapters)){
   if(failedBug){rows.push({id:a.id,status:'NOT_RUN_AFTER_FAILURE',reason:'REQUIRED_RELEASE_BUG_FAILED',blockedBy:failedBug.id,blockingStatus:failedBug.status,attemptedThisRun:false,executedThisRun:false,actualPassedThisRun:false,durationMs:0});continue;}
   if(context&&context.remainingMs()<=0){rows.push({id:a.id,status:'NOT_RUN_BUDGET',executedThisRun:false,actualPassedThisRun:false});continue;}
+  const parentNotRun=deckyOwnedParentNotRun(a,selection.adapters,rows);
+  if(parentNotRun){rows.push(parentNotRun);continue;}
   const file=cacheFile(a);let lock;
   try{lock=fs.openSync(file+'.lock','wx');}
   catch(e){rows.push({id:a.id,status:'NOT_RUN_BUSY',reason:e.code,executedThisRun:false,actualPassedThisRun:false});continue;}
@@ -240,10 +259,14 @@ async function executePlan(args=process.argv.slice(2),context){
    try{fs.writeFileSync(lock,JSON.stringify({pid:process.pid,at:new Date().toISOString(),id:a.id}));}
    catch(e){rows.push({id:a.id,status:'NOT_RUN_LOCK_RECORDING_FAILED',reason:e.code??e.name,lockRecordingError:String(e.message??e).slice(0,1600),attemptedThisRun:false,executedThisRun:false,actualPassedThisRun:false});continue;}
    const lockedIdentityStart=performance.now();
-   const prior=cached(file);const identity=identityFor(a,prior,o,authority,runDir);const inspection=inspectSelectedCache(a,identity,prior);
-   lockedIdentityMs+=performance.now()-lockedIdentityStart;
+   const prior=cached(file);const identity=identityFor(a,prior,o,authority,runDir);
+   const referenceStarted=performance.now();const inspection=inspectSelectedCache(a,identity,prior);
+   const referenceFinished=performance.now();
+   lockedFingerprintMs+=referenceStarted-lockedIdentityStart;
+   lockedReferenceCheckMs+=referenceFinished-referenceStarted;
+   lockedIdentityMs+=referenceFinished-lockedIdentityStart;
    if(inspection.reusable&&!o.rerun){rows.push({id:a.id,status:inspection.status,previousStatus:inspection.previousStatus,reference:prior.result,executedThisRun:false,actualPassedThisRun:false,durationMs:0});if(o.bugPlan&&inspection.status==='UNCHANGED_FAILURE_REFERENCE')failedBug={id:a.id,status:inspection.status};continue;}
-   if(o.referenceOnly){rows.push({id:a.id,status:'NOT_RUN_NO_VALID_REFERENCE',reason:inspection.reasons,executedThisRun:false,actualPassedThisRun:false,durationMs:0});continue;}
+   if(o.referenceOnly){rows.push({id:a.id,status:identity.cacheable?'NOT_RUN_NO_VALID_REFERENCE':'NOT_RUN_UNPROVEN_CLOSURE',reason:identity.cacheable?inspection.reasons:identity.reasons,cacheEvaluated:true,executedThisRun:false,actualPassedThisRun:false,durationMs:0});continue;}
    if(!identity.cacheable&&!o.rerun){rows.push({id:a.id,status:'NOT_RUN_UNPROVEN_CLOSURE',reason:identity.reasons,executedThisRun:false,actualPassedThisRun:false});continue;}
    let hostProtocolEvidence;
    if(isHostLifecycleCacheAdapter(a)){
@@ -251,18 +274,27 @@ async function executePlan(args=process.argv.slice(2),context){
     write(before,{schemaVersion:1,stage:'before',atUtc:new Date().toISOString(),snapshot:captureHostProtocolLookupGuards(REPO,caseDir,{negativeGroup:a.id===HOST_PARENT_ID?'negative-cancellation-omitted':'negative-dispose-retention-omitted'})});
     hostProtocolEvidence={kind:'optimized',result:path.join(runDir,'result.json'),guards:[runDir],lookupGuards:{before:pin(before)}};
    }
-   const t=performance.now();const result=await executeAdapter(a,{repoRoot:REPO,runDir,powershell:o.powershell??'pwsh.exe',payloadRoot:o.payloadRoot,remainingMs:context?.remainingMs});
+   const t=performance.now();const result=await executeAdapter(a,deckyOwnedExecutionOptions(a,selection.adapters,{repoRoot:REPO,runDir,powershell:o.powershell??'pwsh.exe',payloadRoot:o.payloadRoot,remainingMs:context?.remainingMs}));
    if(hostProtocolEvidence){
     const after=path.join(runDir,a.id===HOST_PARENT_ID?'host-parent-lookups-after.json':'host-protocol-lookups-after.json');
     write(after,{schemaVersion:1,stage:'after',atUtc:new Date().toISOString(),snapshot:captureHostProtocolLookupGuards(REPO,path.join(runDir,'cases',a.id),{negativeGroup:a.id===HOST_PARENT_ID?'negative-cancellation-omitted':'negative-dispose-retention-omitted'})});
     hostProtocolEvidence.lookupGuards.after=pin(after);
    }
-   const row={id:a.id,status:result.status,attemptedThisRun:true,executedThisRun:Number.isInteger(result.pid),actualPassedThisRun:result.status==='PASS'&&Number.isInteger(result.pid),durationMs:performance.now()-t,reference:pin(path.join(result.evidenceDir,'result.json'))};rows.push(row);
+   const row={id:a.id,status:result.status,attemptedThisRun:true,executedThisRun:Number.isInteger(result.pid),actualPassedThisRun:result.status==='PASS'&&Number.isInteger(result.pid),durationMs:performance.now()-t,reference:pin(path.join(result.evidenceDir,'result.json')),
+    ...(typeof result.reason==='string'?{reason:result.reason}:{}),cacheAdmission:{decision:o.rerun?'RUN_EXPLICIT':'RUN_NO_REUSABLE_REFERENCE',reasons:inspection.reasons}};rows.push(row);
    const dependencyPaths=[...new Set([...(result.dependencyInputs??[]).map(r=>r.path),...preHostDependencyPaths(result,a)])];
    const after=identityFor(a,{dependencyPaths},o,authority,runDir);
    const currentPins=new Map([...after.manifest.inputs,...after.manifest.tools].map(r=>[r.role+'|'+r.path,r.sha256]));
-   const identityDrift=[...identity.manifest.inputs,...identity.manifest.tools].some(r=>currentPins.get(r.role+'|'+r.path)!==r.sha256)||(isPreHostCacheAdapter(a)&&identity.manifest.options.preHostFixedContract?.inputFingerprint!==after.manifest.options.preHostFixedContract?.inputFingerprint)||(isHostLifecycleCacheAdapter(a)&&JSON.stringify(identity.manifest.options.hostProtocolFixedContract)!==JSON.stringify(after.manifest.options.hostProtocolFixedContract))||(a.uiPowerCacheContract&&identity.identity!==after.identity);
-   if(identityDrift){row.status='INCOMPLETE_IDENTITY_DRIFT';row.actualPassedThisRun=false;row.identityChangedDuringExecution=true;}
+   const changedPins=[...identity.manifest.inputs,...identity.manifest.tools].flatMap(({role,path,sha256})=>{
+    const currentSha256=currentPins.get(role+'|'+path);
+    return currentSha256===sha256?[]:[{role,path,beforeSha256:sha256,afterSha256:currentSha256??null}];
+   });
+   const changedContracts=[];
+   if(isPreHostCacheAdapter(a)&&identity.manifest.options.preHostFixedContract?.inputFingerprint!==after.manifest.options.preHostFixedContract?.inputFingerprint)changedContracts.push('preHostFixedContract.inputFingerprint');
+   if(isHostLifecycleCacheAdapter(a)&&JSON.stringify(identity.manifest.options.hostProtocolFixedContract)!==JSON.stringify(after.manifest.options.hostProtocolFixedContract))changedContracts.push('hostProtocolFixedContract');
+   if(a.uiPowerCacheContract&&identity.identity!==after.identity)changedContracts.push('uiPowerCacheContract');
+   const identityDrift=changedPins.length>0||changedContracts.length>0;
+   if(identityDrift){row.status='INCOMPLETE_IDENTITY_DRIFT';row.actualPassedThisRun=false;row.identityChangedDuringExecution=true;row.identityDriftDetails={changedPins,changedContracts};}
    const cacheCandidate=after.cacheable&&!identityDrift;
    const needsEvidenceValidation=a.cacheOutputManifest||a.uiPowerCacheContract||isPreHostCacheAdapter(a)||isHostLifecycleCacheAdapter(a);
    // Keep dedicated output/proof validation even when a cache entry cannot be stored.
@@ -278,12 +310,16 @@ async function executePlan(args=process.argv.slice(2),context){
    if(o.bugPlan&&['FAIL','TIMEOUT','INCOMPLETE_IDENTITY_DRIFT'].includes(row.status))failedBug={id:a.id,status:row.status};
   }finally{fs.closeSync(lock);fs.unlinkSync(file+'.lock');}
  }
+ const selectionOrder=new Map([...selection.deferred,...selection.adapters].map((a,i)=>[a.id,i]));
+ rows.sort((a,b)=>selectionOrder.get(a.id)-selectionOrder.get(b.id));
  const summary=summarize(rows);const failure=rows.some(r=>['FAIL','TIMEOUT','UNCHANGED_FAILURE_REFERENCE'].includes(r.status));
  const blocked=rows.some(r=>!['PASS','CACHED_REFERENCE'].includes(r.status));
  const result={schemaVersion:1,status:failure?'FAIL':blocked?'INCOMPLETE':summary.cachedReferences?'COMPLETE_WITH_CACHED_REFERENCES':'PASS_SELECTED_SCOPE',runDir,tier:o.tier,modules:o.modules,summary,rows,
   duplicateReferences:selection.duplicateReferences,selectionPolicy:selection.selectionPolicy,...(selection.commonHidSelection?{commonHidSelection:selection.commonHidSelection}:{}),...(selection.inputResumeSelection?{inputResumeSelection:selection.inputResumeSelection}:{}),...(selection.coordinatorSelection?{coordinatorSelection:selection.coordinatorSelection}:{}),...(selection.bugSelection?{bugSelection:selection.bugSelection,bugPlan:selection.bugPlan}:{}),selectionMs,identityMs,lockedIdentityMs,executionMs:rows.reduce((n,r)=>n+(r.durationMs??0),0),wallMs:performance.now()-start,
   sourceCoverage:'Selected registered adapters only; full lifecycle/hardware acceptance is separate',fullAcceptance:false,fullProductAcceptance:false};
- write(path.join(runDir,'result.json'),result);console.log(JSON.stringify({status:result.status,runDir,...summary,selectionMs,identityMs,lockedIdentityMs,wallMs:result.wallMs}));return failure?2:blocked?10:0;
+ if(o.hostExitInflight)Object.assign(rows[0],hostExitProjection);
+ Object.assign(result,{lockedFingerprintMs,lockedReferenceCheckMs});
+ write(path.join(runDir,'result.json'),result);console.log(JSON.stringify({status:result.status,runDir,...summary,selectionMs,identityMs,lockedIdentityMs,lockedFingerprintMs,lockedReferenceCheckMs,wallMs:result.wallMs}));return failure?2:blocked?10:0;
 }
 function finalizeCompletedParentCache(runDir,o,budget,kind='prehost'){
  const host=kind==='host-protocol'||kind==='host-parent',prefix=host?kind:'prehost';

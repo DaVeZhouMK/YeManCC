@@ -7,6 +7,7 @@
 #include "shared_game_media_download_queue.h"
 #include "shared_game_media_identity_worker.h"
 #include "custom-steam-library/custom_steam_library_network_policy.h"
+#include "custom-steam-library/custom_steam_library_console_video.h"
 #include <regex>
 #include <cmath>
 #include <memory>
@@ -846,6 +847,110 @@ class Worker {
       throw;
     }
   }
+  static const custom_steam_library::console_video::Offer* consoleFallbackOffer(const Json& target) {
+    return (pendingShortcut(target)||pendingLocalConsole(target))?localConsoleOffer(target):nullptr;
+  }
+  static bool consoleSlotAvailable(const Json& entry,const std::string& exe) {
+    return stringField(entry,"key")=="exe-"+digestKey(normalized(exe))&&entry.value("appId",int64_t{})==0&&
+        !entry.value("identityVerified",false)&&!entry.value("deleted",false)&&!entry.value("dynamicReady",false)&&
+        !entry.value("manualSlots",Json::object()).value("dynamic",false)&&!entry.value("deletedSlots",Json::object()).value("dynamic",false)&&
+        entry.value("selectedVideo",Json::object()).empty()&&!pendingMediaRefresh(entry,"dynamic");
+  }
+  bool prepareConsoleFallback(const Json& target,Json& observation,int64_t& deferredUntil) {
+    const auto* offer=consoleFallbackOffer(target);
+    if(!offer)return false;
+    observation["consoleOfferId"]=offer->id;
+    const auto stage=[&](const char* value){observation["consoleFallbackStage"]=value;};
+    stage("steam-search-not-conclusive");
+    if(!observation.value("steamFreshSearchNoVerificationCandidates",false))return false;
+    const auto exe=stringField(target,"executable"),dir=stringField(target,"gameDirectory");
+    const bool local=pendingLocalConsole(target);
+    Store store(queue_.root());
+    const Json request={{"executable",exe},{"gameDirectory",dir},{"demandConsumer","background"}};
+    const auto authorize=[&]{
+      if(!queue_.currentIdentityClaim(token_,target))throw std::runtime_error("media-download-cancelled");
+      if(!local)identity_.requireCurrent(target,queue_.root());
+      if(!store.consoleOwnerCurrent(target)){stage("owner-not-current");return false;}
+      bool storageUnavailable=false;
+      if(store.identity(exe,&storageUnavailable).value("verified",false)){stage("steam-identity-found");return false;}
+      if(storageUnavailable)throw std::runtime_error("media-storage-unavailable");
+      if(store.shortcutWallpaperIdentity(exe).value("verified",false)){stage("steam-identity-found");return false;}
+      if(!consoleSlotAvailable(store.resolve(request),exe)){stage("slot-protected");return false;}
+      return true;
+    };
+    Json lease;
+    stage("checking-owner");
+    {Lock guard(queue_.root());if(!authorize())return false;lease=store.begin(request);}
+    stage("slot-not-acquired");
+    if(!lease.value("acquired",false)){
+      const auto leaseUntil=lease.value("leaseUntil",int64_t{0});
+      const auto retryAt=lease.value("retryAt",int64_t{0});
+      deferredUntil=(std::max)(retryAt,leaseUntil>now()&&!leaseOwnerGone(lease)?leaseUntil:int64_t{0});
+      return false;
+    }
+    try{
+      const auto slots=lease.value("taskSlots",Json::array());
+      if(std::find(slots.begin(),slots.end(),"dynamic")==slots.end()){store.cancel(lease);return false;}
+      stage("starting-transfer");
+      // Publication copies the staged asset before removing it.
+      capacity::require(queue_.root(),offer->bytes,true,2*uint64_t{offer->bytes});
+      const auto folder=queue_.root()/L"cache"/L"jobs"/L"game-media";
+      fs::create_directories(custom_steam_library::ioPath(folder));
+      const auto name=randomId()+".part";const auto staged=folder/wide(name);
+      queue_.trackTemporary(token_,name);
+      struct Cleanup { Queue& queue;const std::string& token;const std::string& name;const fs::path& path;
+        ~Cleanup(){try{std::error_code ec;fs::remove(custom_steam_library::ioPath(path),ec);if(!ec)queue.releaseTemporary(token,name);}catch(...){}}
+      } cleanup{queue_,token_,name,staged};
+      const auto helper=(identity_.appRoot.empty()?identityAppRoot():identity_.appRoot)/L"SteamArtworkLab.exe";
+      auto command=identityQuote(helper.wstring())+L" --download-console-wallpaper "+identityQuote(wide(std::string(offer->id)))+L" "+identityQuote(staged.wstring());
+      HANDLE job=CreateJobObjectW(nullptr,nullptr);
+      if(!job)throw std::runtime_error("media-console-download-launch-failed");
+      struct Job { HANDLE h;~Job(){CloseHandle(h);} } jobOwner{job};
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION jobLimits{};
+      jobLimits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&jobLimits,sizeof jobLimits))
+        throw std::runtime_error("media-console-download-launch-failed");
+      STARTUPINFOW startup{sizeof startup};PROCESS_INFORMATION child{};
+      if(!ymcc::processEfficiency::createProcess(helper.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED|IDLE_PRIORITY_CLASS,
+          nullptr,helper.parent_path().c_str(),&startup,&child))throw std::runtime_error("media-console-download-launch-failed");
+      struct Child { PROCESS_INFORMATION p;
+        ~Child(){if(WaitForSingleObject(p.hProcess,0)==WAIT_TIMEOUT){TerminateProcess(p.hProcess,16);WaitForSingleObject(p.hProcess,2000);}CloseHandle(p.hThread);CloseHandle(p.hProcess);}
+      } owner{child};
+      if(!AssignProcessToJobObject(job,child.hProcess)||ResumeThread(child.hThread)==DWORD(-1))
+        throw std::runtime_error("media-console-download-launch-failed");
+      timeoutStage_=TimeoutStage::transfer;
+      stage("transferring");
+      for(;;){
+        progress("downloading",0,offer->bytes,true);
+        const auto wait=WaitForSingleObject(child.hProcess,1000);
+        if(wait==WAIT_OBJECT_0)break;
+        if(wait!=WAIT_TIMEOUT)throw std::runtime_error("media-console-download-failed");
+        if(!local&&identity_.source&&!identity_.source->current())throw std::runtime_error("media-steam-facts-unavailable");
+      }
+      DWORD code=1;
+      if(!GetExitCodeProcess(child.hProcess,&code)||code!=0){
+        stage("transfer-helper-failed");
+        throw std::runtime_error("media-console-download-failed");
+      }
+      std::error_code outputError;
+      const auto outputBytes=fs::file_size(custom_steam_library::ioPath(staged),outputError);
+      if(outputError||outputBytes!=offer->bytes){
+        stage(outputError?"transfer-output-unavailable":"transfer-size-mismatch");
+        throw std::runtime_error("media-console-download-failed");
+      }
+      timeoutStage_=TimeoutStage::validation;
+      stage("validating");
+      validateDownloadedVideo(staged);timeoutStage_=TimeoutStage::publication;
+      progress("publishing",offer->bytes,offer->bytes,true);check(true);
+      Lock guard(queue_.root());
+      if(!authorize()){store.cancel(lease);return false;}
+      stage("publishing");
+      lease["slot"]="dynamic";lease["consoleAutomatic"]=true;
+      lease=store.publish(lease,staged,false);store.finish(lease);
+      stage("installed");
+      return true;
+    }catch(...){try{store.cancel(lease);}catch(...){}throw;}
+  }
   void prepare(const Json &target) {
     timeoutStage_=TimeoutStage::unreported;
     check();
@@ -1044,8 +1149,7 @@ public:
       });
       const auto admission=queue_.snapshot();
       const bool parallelOwner=admission.value("ownerProtocol",0)>=2&&admission.value("ownerProtocolSession",std::string{})==token_;
-      auto parallel=parallelOwner?(std::clamp)(admission.value("maxParallel",maximumParallel),1,maximumParallel):1;
-      if(scopedManual(admission))parallel=(std::min)(parallel,static_cast<int>(admission["manualTargets"].size()));
+      auto parallel=parallelOwner?permittedDownloadLanes(admission,token_):1;
       parallel=(std::min)(parallel,int((std::max)(uint64_t{1},
         (WorkerContext::stagingLimit-(std::min)(context_->used,WorkerContext::stagingLimit))/(2*capacity::maxAssetBytes))));
       const auto space=capacity::inspect(queue_.root());
@@ -1077,11 +1181,35 @@ public:
             lane.taskStarted_=GetTickCount64();lane.taskProgressAt_=0;lane.taskBudget_=(std::min)(limits_.attempt,target.value("attemptBudgetMs",uint64_t(automaticAttemptMs)));
             if(target.value("identityPending",false)) {
               std::string identityStamp;try{identityStamp=identityPrerequisites((identity_.appRoot.empty()?identityAppRoot():identity_.appRoot)/L"SteamArtworkLab.exe",stringField(target,"executable")).stamp;}catch(...){}
-              try{identifyShortcut(queue_.root(),target,identity_,[&]{lane.progress("identifying",0,0,true);});lane.check();
-                identity_.requireCurrent(target);
+              try{
+                const auto exe=stringField(target,"executable");
+                const bool fresh=consoleFallbackOffer(target)&&consoleSlotAvailable(Store(queue_.root()).resolve({{"executable",exe}}),exe);
+                auto ports=identity_;
+                if(pendingLocalConsole(target)){
+                  ports.source.reset();
+                  ports.current=[&](const Json& row){
+                    if(!queue_.currentIdentityClaim(token_,row))throw std::runtime_error("media-download-cancelled");
+                    if(!Store(queue_.root()).consoleOwnerCurrent(row))throw std::runtime_error("media-identity-target-unavailable");
+                    return true;
+                  };
+                }
+                identifyShortcut(queue_.root(),target,ports,[&]{lane.progress("identifying",0,0,true);},fresh);lane.check();
+                ports.requireCurrent(target,queue_.root());
                 if(!queue_.promoteIdentity(token_,target))throw std::runtime_error("media-identity-unconfirmed");
               }catch(const ShortcutMembershipRejected& error){queue_.result(token_,lane.key_,false,error.what(),0,identityStamp,error.observation);}
-              catch(const IdentityLookupRejected& error){queue_.result(token_,lane.key_,false,error.what(),0,identityStamp,Json{},error.observation);}
+              catch(const IdentityLookupRejected& error){
+                auto observation=error.observation;
+                try{
+                  int64_t deferredUntil=0;
+                  const bool installed=lane.prepareConsoleFallback(target,observation,deferredUntil);
+                  queue_.result(token_,lane.key_,installed,installed?"console-video-installed":deferredUntil>now()?"cache-owned-or-deferred":error.what(),deferredUntil,identityStamp,Json{},observation);
+                }catch(const ShortcutMembershipRejected& refused){queue_.result(token_,lane.key_,false,refused.what(),0,identityStamp,refused.observation,observation);}
+                catch(const std::exception& failed){
+                  const std::string reason=failed.what();
+                  if(reason.find("cancelled")!=std::string::npos||reason.find("power-paused")!=std::string::npos||reason=="wallpaper-on-battery"||reason=="wallpaper-power-unknown"||reason=="media-stale-wallpaper-power"||reason==sleeppower::task::paused)throw;
+                  queue_.result(token_,lane.key_,false,reason,0,identityStamp,Json{},observation,lane.timeoutStage_);
+                }
+              }
               catch(const std::exception& error){const std::string reason=error.what();if(reason.find("cancelled")!=std::string::npos||reason.find("power-paused")!=std::string::npos||reason=="wallpaper-on-battery"||reason=="wallpaper-power-unknown"||reason=="media-stale-wallpaper-power"||reason==sleeppower::task::paused)throw;if(reason=="media-identity-helper-unavailable"||reason=="media-identity-target-unavailable")identityStamp=reason;
                 queue_.result(token_,lane.key_,false,reason,0,identityStamp);}
             } else {

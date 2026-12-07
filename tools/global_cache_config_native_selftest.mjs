@@ -26,7 +26,8 @@ if(rulesOnly){fs.mkdirSync(path.dirname(out),{recursive:true});fs.mkdirSync(out)
 const writeArtifact=(file,data)=>fs.writeFileSync(path.join(out,file),data,rulesOnly?{flag:'wx'}:undefined);
 function fn(name){const matches=[...source.matchAll(new RegExp('^static [^'+String.fromCharCode(10)+']+ '+name+'[(]', 'gm'))].filter(hit=>{const a=hit.index,brace=source.indexOf('{',a),semi=source.indexOf(';',a);if(brace<0||(semi>=0&&semi<brace))return false;return name!=='W2U'||source.startsWith('static std::string W2U(const wchar_t*',a)});if(matches.length!==1)throw Error('Missing/ambiguous definition '+name);const a=matches[0].index,b=source.indexOf(String.fromCharCode(10)+'}',a);if(b<0)throw Error('Missing function end '+name);return source.slice(a,b+2)}
 const guard=rulesOnly?'':source.slice(source.indexOf('class SettingsFileGuard {'),source.indexOf('\n};',source.indexOf('class SettingsFileGuard {'))+3);
-const names=['ymSettingsApplyDelta','ymSettingsFillMissing','ymSettingsReadUnlocked','ymSettingsHasCompatibleWriteBase','ymSettingsPreserveMainBeforeWrite','ymSettingsArchiveDamagedSources','ymSettingsWriteDocumentUnlocked','ymSettingsWriteDocument','ymSettingsReadSnapshot','ymSettingsResetApplication','ymSettingsRead','ymSettingsWriteSection','ymSettingsSection','ymSettingsPatchSection'];
+const stampHelpers=source.includes('static std::string ymSettingsFileStamp(')?['ymSettingsFileStamp','ymSettingsReadPreimageMatches']:[];
+const names=['ymSettingsApplyDelta','ymSettingsFillMissing','ymSettingsReadUnlocked','ymSettingsHasCompatibleWriteBase','ymSettingsPreserveMainBeforeWrite','ymSettingsArchiveDamagedSources',...stampHelpers,'ymSettingsWriteDocumentUnlocked','ymSettingsWriteDocument','ymSettingsReadSnapshot','ymSettingsResetApplication','ymSettingsRead','ymSettingsWriteSection','ymSettingsSection','ymSettingsPatchSection'];
 // ymSettingsSection has a forward declaration before the definition.
 function body(name){if(name!=='ymSettingsSection')return fn(name);const a=source.indexOf('static json ymSettingsSection(const char* section) {');return source.slice(a,source.indexOf('\n}',a)+2)}
 const rulesPrefix=source.slice(source.indexOf('static const std::wstring SG_GAME_RULE_JOURNAL'),source.indexOf('// Validate the complete rollback record'));
@@ -46,8 +47,10 @@ function ruleEditPublishSource(){
 const pathWire=rulesOnly?fn('U2W'):fn('normalizeWindowsPathForCompare')+'\n'+fn('sameWindowsPath')+'\n'+fn('U2W')+'\nstatic const std::wstring POWER_CONTROL_DIR=L"fixture-native-root";\n'+['location','read','reset'].map(name=>'static json fixtureSettings'+name+'(const json& a){'+ipcBody('settings.'+name)+'\n}').join('\n');
 
 const ruleOwnerNames=["nativeGameRulesDiskStamp", "nativeGameRulesDiskStampEquals", "nativeCustomExeStem", "nativeConfiguredGameExes", "nativeReadGameRulesSnapshotLocked", "nativeGameRulesUnknownLocked", "nativeReconcileGameRulesLocked", "nativeWriteGameRulesLocked"];
+if(source.includes('static void sgReadRecognitionGameRulesImpl('))rulesFunctions.splice(rulesFunctions.indexOf('sgReadRecognitionGameRules'),0,'sgReadRecognitionGameRulesImpl');
 const ruleStamp=source.slice(source.indexOf("struct NativeGameRulesFileStamp {"),source.indexOf("\n};",source.indexOf("struct NativeGameRulesFileStamp {"))+3);
-const ruleOwner=ruleStamp+"\nstatic std::vector<NativeGameRulesFileStamp> g_gameRulesDiskStamp;static bool g_gameRulesDiskStampReady=false;\n"+ruleOwnerNames.map(fn).join("\n\n");
+const ruleStampType=source.match(/^using NativeGameRulesDiskStamp = [^;]+;/m)?.[0]??'using NativeGameRulesDiskStamp = std::vector<NativeGameRulesFileStamp>;';
+const ruleOwner=ruleStamp+"\n"+ruleStampType+"\nstatic NativeGameRulesDiskStamp g_gameRulesDiskStamp;static bool g_gameRulesDiskStampReady=false;\n"+ruleOwnerNames.map(fn).join("\n\n");
 let cpp=(rulesOnly?'#define YMCC_FIXTURE_RULES_ONLY\n':'')+(ruleEditOnly?'#define YMCC_FIXTURE_RULE_EDIT_ONLY\n':'')+String.raw`#define NOMINMAX
 #include <windows.h>
 #include <string>
@@ -209,7 +212,9 @@ static HANDLE fixtureCreateMutexW(LPSECURITY_ATTRIBUTES,BOOL,LPCWSTR){return fai
 static DWORD fixtureWaitForSingleObject(HANDLE,DWORD){return mutexWait;}
 static BOOL fixtureReleaseMutex(HANDLE){return TRUE;}
 static BOOL fixtureCloseHandle(HANDLE){return TRUE;}
+static std::function<DWORD(const std::wstring&)> fixtureRuleMetadataProbe;
 static BOOL fixtureGetAttributes(LPCWSTR p,GET_FILEEX_INFO_LEVELS,LPVOID target){
+ if(fixtureRuleMetadataProbe){const auto error=fixtureRuleMetadataProbe(p);if(error){SetLastError(error);return FALSE;}}
  if(!files.count(p)){SetLastError(ERROR_FILE_NOT_FOUND);return FALSE;}
  auto* a=static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(target);*a={};a->nFileSizeLow=static_cast<DWORD>(files[p].size());a->ftLastWriteTime.dwLowDateTime=static_cast<DWORD>(fileStamps[p]);a->ftCreationTime.dwLowDateTime=1;return TRUE;
 }
@@ -494,6 +499,33 @@ int main(int argc,char** argv){const bool selected=argc>1&&std::string(argv[1])=
  const auto batchSeed=[](){files[SG_GAME_SYSTEM_BLACKLIST]="system.exe\n";files[SG_GAME_PLAYER_BLACKLIST]="player.exe\n";files[SG_GAME_WHITELIST]="allowed.exe\n";};
  const auto batchGuardReleased=[](){require(fixtureRuleGuard.creates==1&&fixtureRuleGuard.opens==1&&fixtureRuleGuard.waits==1&&fixtureRuleGuard.releases==1&&fixtureRuleGuard.closes==1&&fixtureRuleGuard.held==0);};
  const auto batchFresh=[&](){batchGuardReleased();require(rawReads==3&&fixtureRuleReadPaths==std::vector<std::wstring>(batchPaths.begin(),batchPaths.end()));};
+ check("game-rule full snapshot keeps one guard through reading and parsing",[&]{
+  batchSeed();unsigned reads=0,parses=0;
+  fixtureRuleReadProbe=[&](const std::wstring& p){if(std::find(batchPaths.begin(),batchPaths.end(),p)!=batchPaths.end()){++reads;require(fixtureRuleGuard.held==1&&fixtureRuleFilesMutexHeld()&&!g_gameRuleRecoveryNeeded);}};
+  fixtureRuleParseProbe=[&]{++parses;require(fixtureRuleGuard.held==1&&!fixtureRuleFilesMutexHeld());};
+  NativeGameRulesDiskStamp stamps;const auto rules=nativeReadGameRulesSnapshotLocked(stamps);
+  batchGuardReleased();require(reads==3&&parses==1&&stamps.size()==4&&rules.known&&sgNameExcludedBy(L"player",rules.excludes)&&rules.whitelist==std::vector<std::wstring>({L"allowed"}));
+ });
+ check("game-rule full snapshot rejects an in-flight same-size external edit",[&]{
+  batchSeed();fixtureRuleParseProbe=[&]{files[SG_GAME_WHITELIST]="changed.exe\n";fileStamps[SG_GAME_WHITELIST]=++stamp;};
+  NativeGameRulesDiskStamp stamps;bool rejected=false;try{nativeReadGameRulesSnapshotLocked(stamps);}catch(const std::exception& e){rejected=std::string(e.what())=="Game rules changed during the coordinated read";}
+  batchGuardReleased();require(rejected&&std::none_of(stamps.begin(),stamps.end(),[](const auto& e){return e.available;})&&files[SG_GAME_WHITELIST]=="changed.exe\n");
+ });
+ check("game-rule full snapshot keeps abandoned recovery fail-closed",[&]{
+  batchSeed();g_gameRuleRecoveryNeeded=false;files[SG_GAME_RULE_JOURNAL]="{bad-debt";const auto before=files;FixtureAbandonedRuleMutex abandoned;
+  NativeGameRulesDiskStamp stamps;bool rejected=false;try{nativeReadGameRulesSnapshotLocked(stamps);}catch(const std::exception& e){rejected=std::string(e.what())=="Game-rule recovery is pending";}
+  batchGuardReleased();require(rejected&&fixtureRuleGuard.abandoned==1&&g_gameRuleRecoveryNeeded&&std::none_of(stamps.begin(),stamps.end(),[](const auto& e){return e.available;})&&files==before&&std::find(fixtureRuleReadPaths.begin(),fixtureRuleReadPaths.end(),SG_GAME_SYSTEM_BLACKLIST)==fixtureRuleReadPaths.end());
+  files.erase(SG_GAME_RULE_JOURNAL);fixtureResetRuleObservation();const auto recovered=nativeReadGameRulesSnapshotLocked(stamps);
+  batchGuardReleased();require(!g_gameRuleRecoveryNeeded&&recovered.known&&recovered.whitelist==std::vector<std::wstring>({L"allowed"}));
+ });
+ check("game-rule metadata probes all four paths and distinguishes missing from unavailable",[&]{
+  batchSeed();files.erase(SG_GAME_PLAYER_BLACKLIST);fileStamps[SG_GAME_SYSTEM_BLACKLIST]=17;
+  std::vector<std::wstring> observed;fixtureRuleMetadataProbe=[&](const std::wstring& p)->DWORD{observed.push_back(p);return p==SG_GAME_WHITELIST?ERROR_ACCESS_DENIED:ERROR_SUCCESS;};
+  const auto result=nativeGameRulesDiskStamp();fixtureRuleMetadataProbe={};
+  require(observed==std::vector<std::wstring>({SG_GAME_SYSTEM_BLACKLIST,SG_GAME_PLAYER_BLACKLIST,SG_GAME_WHITELIST,GAME_CUSTOM_CONFIG_JSON}));
+  require(result.size()==4&&result[0].available&&result[0].exists&&result[0].modified==17&&result[0].size==files.at(SG_GAME_SYSTEM_BLACKLIST).size()&&
+   result[1].available&&!result[1].exists&&!result[2].available&&!result[2].exists&&result[3].available&&!result[3].exists);
+ });
  check("game-rule batch matches independent semantics with three fresh reads and one coordination",[&]{
   files[SG_GAME_SYSTEM_BLACKLIST]=std::string("\xef\xbb\xbf",3)+"# system\r\n C:\\Games\\SYSTEM*.EXE # comment\r\nShared.EXE\n\xe6\xb8\xb8\xe6\x88\x8f.exe\n";
   files[SG_GAME_PLAYER_BLACKLIST]="\tPlayer.EXE\r\nshared.exe\n";
@@ -569,7 +601,7 @@ if(startupOnly){
  if(atomicStart<0||atomicEnd<0)throw Error('Missing actual window-state atomic writer');
  const packagedConfig=fs.readFileSync(path.join(root,'app.config.json'),'utf8');if(packagedConfig.includes(')YMCC_CFG_BYTES"'))throw Error('Unexpected packaged config delimiter');
  const gpuEnum=source.match(/^enum class WebViewGpuMode[^\n]+/m)[0];const infoStart=source.indexOf('struct WebViewFailureInfo {'),gpuInfo=source.slice(infoStart,source.indexOf('\n};',infoStart)+3);
- const startupSource=gpuEnum+'\nstatic WebViewGpuMode g_webviewGpuMode=WebViewGpuMode::Software;\n'+gpuInfo+'\n'+utf8Functions+'\n'+source.slice(atomicStart,atomicEnd+2)+'\n'+fn('sgWriteFileAtomic')+'\n'+fn('sgReadFile')+'\n'+startupFunctions.map(fn).join('\n\n');
+ const startupSource=gpuEnum+'\nstatic WebViewGpuMode g_webviewGpuMode=WebViewGpuMode::Software;\n'+gpuInfo+'\n'+utf8Functions+'\n'+source.slice(atomicStart,atomicEnd+2)+'\n'+fn('sgWriteFileAtomic')+'\n'+fn('sgReadFile')+'\n'+startupFunctions.map(name=>name==='startupReadJsonFile'?`#define GetFileAttributesW fixtureStartupParentAttributes\n${fn(name)}\n#undef GetFileAttributesW`:fn(name)).join('\n\n');
  const boot=source.slice(source.indexOf('    g_cfg = loadConfig();'),source.indexOf('    COLORREF bgClr = currentWindowBackgroundColor();',source.indexOf('    g_cfg = loadConfig();')));
  const consumed=[...new Set(boot.match(/winCfg\.value\((?:[^()]|\([^()]*\))*\)/g)||[])];
  const pointerExpressions=[...new Set(source.match(/g_cfg\.value\("\/window\/[^"]+"_json_pointer,\s*(?:[^()]|\([^()]*\))*\)/g)||[])];
@@ -606,7 +638,8 @@ static std::string fixtureRuntime="fixture-webview-runtime";
 static unsigned fixtureIsolations=0,fixtureCrashReports=0;
 static bool fixtureIsolationSucceeds=true;
 static std::wstring webview_data_dir(){return fixtureWebViewData;}
-static std::string available_webview_runtime_version(){return fixtureRuntime;}
+static unsigned fixtureRuntimeQueries=0;
+static std::string available_webview_runtime_version(){++fixtureRuntimeQueries;return fixtureRuntime;}
 static bool isolateWebViewProfile(const char*,fspath::path* movedTo=nullptr){++fixtureIsolations;if(movedTo)*movedTo=fspath::path(fixtureWebViewData)/L"inert-isolated-profile";return fixtureIsolationSucceeds;}
 static void reportBrowserCrashModule(const fspath::path&,int){++fixtureCrashReports;}
 
@@ -631,6 +664,8 @@ static void ipc_on(const char* name,std::function<json(const json&)> action){sta
 static std::vector<std::wstring> production_asset_dirs(){return fixtureAssetDirs;}
 static std::wstring app_data_dir(){return fixtureAppData;}
 static std::string loadResourceString(int){return fixtureEmbeddedConfig;}
+static thread_local unsigned startupParentProbes=0;
+static DWORD fixtureStartupParentAttributes(LPCWSTR path){++startupParentProbes;return ::GetFileAttributesW(path);}
 `+'\n'+startupSource+'\n'+consume+String.raw`
 static void need(bool value,const char* why){if(!value)throw std::runtime_error(why);}
 static void put(const fspath::path& path,const std::string& raw){fspath::create_directories(path.parent_path());std::ofstream out(path,std::ios::binary);out.write(raw.data(),static_cast<std::streamsize>(raw.size()));out.flush();need(static_cast<bool>(out),"fixture write failed");}
@@ -641,6 +676,30 @@ int main(){try{
  const json embedded={{"window",{{"title","embedded-default"},{"width",580},{"height",780},{"fullHeight",true},{"saveWindowState",false}}}};
  auto check=[&](const std::string& name,const std::function<void(const fspath::path&)>& action){const auto selected=std::getenv("YMCC_STARTUP_CONFIG_CASE");if(selected&&name!=selected)return;const auto scope=std::getenv("YMCC_STARTUP_CONFIG_SCOPE");if(scope&&name.rfind(std::string(scope),0)!=0)return;const auto dir=root/std::to_wstring(cases.size());fspath::create_directories(dir);fixtureAssetDirs={(dir/L"first").wstring(),(dir/L"second").wstring()};fixtureAppData=(dir/L"legacy").wstring();g_stateFile=(dir/L"window-state.json").wstring();g_saveWindowState=true;fixtureEmbeddedConfig=embedded.dump();fixtureWebViewData=(dir/L"webview").wstring();fspath::create_directories(fixtureWebViewData);fixtureRuntime="fixture-webview-runtime";fixtureIsolations=fixtureCrashReports=0;fixtureIsolationSucceeds=true;fixturePlacementOk=true;fixtureWriteFault=0;fixtureFlushFault=false;fixtureSilentReplace=false;g_controllerEditorWidth.editing=false;fixturePlacement={sizeof(WINDOWPLACEMENT)};fixturePlacement.rcNormalPosition={-120,40,580,940};fixturePlacement.showCmd=SW_SHOWNORMAL;reg_state();try{action(dir);cases.push_back({{"name",name},{"ok",true}});}catch(const std::exception& error){cases.push_back({{"name",name},{"ok",false},{"error",error.what()}});}};
  check("startup-config healthy file preserves typed window preferences",[&](const auto&){const json value={{"window",{{"title","custom"},{"width",600},{"height",900},{"fullHeight",true},{"rounded",false}}},{"unknown",{{"note","keep"}}}};put(fspath::path(fixtureAssetDirs[0])/L"app.config.json",value.dump());const auto result=loadConfig();consumeStartupConfig(result);need(result==value,"healthy preferences changed");});
+ check("startup-config read-only misses skip parent probes but legacy fallback still classifies",[&](const auto& dir){
+    startupParentProbes=0;
+    need(loadConfig()==embedded,"missing config did not retain embedded defaults");
+    need(persistedWebViewGpuMode()==WebViewGpuMode::Default,"missing GPU state changed mode");
+    recordHealthyWebViewGpuBoot();isolateMarkedWebViewProfile();
+    need(startupParentProbes==0&&fixtureIsolations==0&&!fspath::exists(webview_gpu_state_path()),"read-only miss probed parents or changed state");
+    json value;bool missing=false;
+    need(!startupReadJsonFile((dir/L"absent"/L"settings.json").wstring(),value,&missing)&&missing&&startupParentProbes==2,"missing ancestor was not classified");
+    const auto blocked=dir/L"ordinary-file";put(blocked,"{}");
+    need(!startupReadJsonFile((blocked/L"settings.json").wstring(),value,&missing)&&!missing,"non-directory ancestor was classified as missing");
+ });
+ check("startup-config preimage survives parse rejection but not incomplete reads",[&](const auto& dir){
+    const auto file=dir/L"preimage.json";
+    json value;bool complete=false;std::string before;
+    const std::string good="{\"note\":\""+std::string(65536,'a')+"\"}",bad=good.substr(0,good.size()-1);
+    put(file,good);
+    need(startupReadJsonFile(file.wstring(),value,nullptr,&before,&complete)&&complete&&before==good&&value["note"]==std::string(65536,'a'),"valid parse or original bytes changed");
+    put(file,bad);
+    need(!startupReadJsonFile(file.wstring(),value,nullptr,&before,&complete)&&complete&&before==bad,"malformed complete bytes lost");
+    put(file,std::string((1u<<20)+1,'a'));
+    need(!startupReadJsonFile(file.wstring(),value,nullptr,&before,&complete)&&!complete&&before.empty(),"oversized read published preimage");
+    before="previous";complete=true;
+    need(!startupReadJsonFile((dir/L"absent.json").wstring(),value,nullptr,&before,&complete)&&!complete&&before.empty(),"missing read published preimage");
+ });
  for(const auto& bad:std::vector<json>{nullptr,true,7,"broken",json::array()})check("startup-config nonobject "+bad.dump(),[&,bad](const auto&){put(fspath::path(fixtureAssetDirs[0])/L"app.config.json",bad.dump());const auto result=loadConfig();consumeStartupConfig(result);need(result==embedded,"nonobject did not reach embedded fallback");});
  for(const auto& bad:std::vector<json>{nullptr,true,42,"bad",json::array()})check("startup-config wrong window container "+bad.dump(),[&,bad](const auto&){put(fspath::path(fixtureAssetDirs[0])/L"app.config.json",json{{"window",bad},{"unknown","keep"}}.dump());const auto result=loadConfig();consumeStartupConfig(result);need(result["window"].is_object(),"window container not repaired");});
  for(const auto& field:std::vector<std::string>{"title","width","height","minWidth","minHeight","frameless","rounded","saveWindowState","fullHeight","singleInstance","singleInstanceKey","showWhenReady","visible","allowWebviewPermissions","center","effect","backgroundColor","followSystemTheme"})check("startup-config bad consumed field "+field,[&,field](const auto&){auto value=embedded;value["window"][field]=json::array();value["unknown"]="keep";put(fspath::path(fixtureAssetDirs[0])/L"app.config.json",value.dump());const auto result=loadConfig();consumeStartupConfig(result);need(result.value("unknown",std::string{})=="keep","valid unknown sibling lost");need(result["window"].value("title",std::string{})=="embedded-default","default title lost");need(!result["window"].contains(field)||!result["window"][field].is_array(),"invalid known field retained");});
@@ -689,6 +748,29 @@ int main(){try{
  const json gpuGood={{"mode","software"},{"runtimeVersion","fixture-webview-runtime"},{"healthyBoots",0},{"failureCount",1},{"reason","test"},{"time","2026-11-01T00:00:00.000"}};
  auto gpuBytes=[&]{return bytes(webview_gpu_state_path());};
  check("webview-gpu healthy matching legacy snapshot is software",[&](const auto&){put(webview_gpu_state_path(),gpuGood.dump());need(persistedWebViewGpuMode()==WebViewGpuMode::Software&&gpuBytes()==gpuGood.dump(),"healthy legacy snapshot not retained");});
+ check("webview-gpu startup exposes only a version it queried",[&](const auto&){
+  constexpr int64_t at=1800000000;
+  std::string observed="stale-observation";
+  const auto queries=fixtureRuntimeQueries;
+  need(persistedWebViewGpuMode(at,&observed)==WebViewGpuMode::Default&&observed.empty()&&fixtureRuntimeQueries==queries,"missing state queried runtime");
+  auto expired=gpuGood;expired["healthyBoots"]=3;put(webview_gpu_state_path(),expired.dump());
+  need(persistedWebViewGpuMode(at,&observed)==WebViewGpuMode::Default&&observed.empty()&&fixtureRuntimeQueries==queries,"expired state queried runtime");
+  expired["browserFailureUnixSeconds"]=at-10;put(webview_gpu_state_path(),expired.dump());
+  need(persistedWebViewGpuMode(at,&observed)==WebViewGpuMode::Software&&observed==fixtureRuntime&&fixtureRuntimeQueries==queries+1,"active cooldown lost version observation");
+  fixtureRuntime="other-runtime";
+  need(persistedWebViewGpuMode(at,&observed)==WebViewGpuMode::Default&&observed==fixtureRuntime&&fixtureRuntimeQueries==queries+2,"mismatched version was not reported");
+  fixtureRuntime.clear();
+  need(persistedWebViewGpuMode(at,&observed)==WebViewGpuMode::Default&&observed.empty()&&fixtureRuntimeQueries==queries+3,"failed lookup cannot be reused");
+ });
+ check("webview-gpu healthy boot queries runtime only for actionable state",[&](const auto&){
+  constexpr int64_t at=1800000000;
+  const auto queries=fixtureRuntimeQueries;
+  recordHealthyWebViewGpuBoot(at);need(fixtureRuntimeQueries==queries&&!fspath::exists(webview_gpu_state_path()),"absent state queried runtime or wrote a file");
+  put(webview_gpu_state_path(),"{broken");recordHealthyWebViewGpuBoot(at);need(fixtureRuntimeQueries==queries&&gpuBytes()=="{broken","invalid state queried runtime or changed");
+  auto cooling=gpuGood;cooling["browserFailureUnixSeconds"]=at-10;put(webview_gpu_state_path(),cooling.dump());recordHealthyWebViewGpuBoot(at);need(fixtureRuntimeQueries==queries&&gpuBytes()==cooling.dump(),"cooldown queried runtime or changed");
+  auto stale=gpuGood;stale["runtimeVersion"]="other";put(webview_gpu_state_path(),stale.dump());recordHealthyWebViewGpuBoot(at);need(fixtureRuntimeQueries==queries+1&&gpuBytes()==stale.dump(),"runtime mismatch was not checked or preserved");
+  put(webview_gpu_state_path(),gpuGood.dump());recordHealthyWebViewGpuBoot(at);need(fixtureRuntimeQueries==queries+2&&json::parse(gpuBytes())["healthyBoots"]==1,"eligible state did not check runtime and advance");
+ });
  check("webview-gpu absent counters retain legacy defaults",[&](const auto&){auto value=gpuGood;value.erase("healthyBoots");value.erase("failureCount");put(webview_gpu_state_path(),value.dump());need(persistedWebViewGpuMode()==WebViewGpuMode::Software,"legacy optional counters rejected");});
  check("webview-gpu absent or different runtime uses default",[&](const auto&){need(persistedWebViewGpuMode()==WebViewGpuMode::Default,"missing snapshot used software");auto value=gpuGood;value["runtimeVersion"]="other";put(webview_gpu_state_path(),value.dump());need(persistedWebViewGpuMode()==WebViewGpuMode::Default&&gpuBytes()==value.dump(),"old runtime adopted");});
  for(const auto& value:std::vector<json>{nullptr,true,9,"bad",json::array()})check("webview-gpu nonobject defaults "+value.dump(),[&,value](const auto&){put(webview_gpu_state_path(),value.dump());need(persistedWebViewGpuMode()==WebViewGpuMode::Default&&gpuBytes()==value.dump(),"bad root adopted or changed");});
@@ -762,7 +844,7 @@ const pin=file=>({path:fs.realpathSync(file),bytes:fs.statSync(file).size,sha256
 const file=path.join(out,'native-settings-current.cpp');writeArtifact('native-settings-current.cpp',cpp);
 const rulesClosure=rulesOnly?[
  ['W2U overloads',utf8Functions],['U2W',pathWire],['name matching helpers',ruleNames],['game-rule globals',rulesPrefix],
- ...rulesFunctions.map(name=>[name,fn(name)]),...ruleOwnerNames.map(name=>[name,fn(name)]),['NativeGameRulesFileStamp',ruleStamp],['game.rules.set',ipcBody('game.rules.set')]
+ ...rulesFunctions.map(name=>[name,fn(name)]),...ruleOwnerNames.map(name=>[name,fn(name)]),['NativeGameRulesFileStamp',ruleStamp],['NativeGameRulesDiskStamp',ruleStampType],['game.rules.set',ipcBody('game.rules.set')]
 ].map(([name,text])=>({name,bytes:Buffer.byteLength(text),sha256:digest(text)})):undefined;
 const rulesIdentity=rulesOnly?{
  selectedCase:rulesCase,selectionSpec:rulesCase!==null?pin(rulesSpecPath):null,

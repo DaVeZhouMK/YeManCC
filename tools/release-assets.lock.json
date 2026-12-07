@@ -104,14 +104,14 @@
       "releasePath": "pawnio/YeManTdpCtl.exe",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/YeManTdpCtl.exe",
       "fallbackPath": "PowerControl/pawnio/YeManTdpCtl.exe",
-      "sha256": "D6B5C1240DBD1E4C053F911E493C8C9D8937EFB61A16C778FE00EB98104F86F8"
+      "sha256": "8E701A5CD7089A10C891B3B76A84B3A3014965F62FE1053D4F06ADCDAD2F4AA7"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/base_library.zip",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/base_library.zip",
       "fallbackPath": "PowerControl/pawnio/_internal/base_library.zip",
-      "sha256": "DD1CDC10F9966D75A3651EB43B3683F5F829AAEEA1A81AD5C872AC142CFA44D5"
+      "sha256": "52842FC537DBC82CEC9A794A2A5E52383EB8B08A889D1B78D837BF81D2386006"
     },
     {
       "component": "PawnIO",
@@ -125,7 +125,7 @@
       "releasePath": "pawnio/_internal/libcrypto-3.dll",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/libcrypto-3.dll",
       "fallbackPath": "PowerControl/pawnio/_internal/libcrypto-3.dll",
-      "sha256": "09499E186CF0E434FFA17AD153AA9A66D6048C54A2C03B823E2A06C49D9AFFE4"
+      "sha256": "75495FE0E079AB00D49BE740D3C710A0B94E3F74F9648CB7CC9F768FC7F52319"
     },
     {
       "component": "PawnIO",
@@ -139,84 +139,84 @@
       "releasePath": "pawnio/_internal/libssl-3.dll",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/libssl-3.dll",
       "fallbackPath": "PowerControl/pawnio/_internal/libssl-3.dll",
-      "sha256": "28C395290279FA4F4F54A57B85CD66D853895F925FEFB8F6FDEBC0D8B1CDD07C"
+      "sha256": "8957182A9C385BFD9F3F790921DE2DDC614CF91F99EDBED4E9E5446A46504E32"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/python313.dll",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/python313.dll",
       "fallbackPath": "PowerControl/pawnio/_internal/python313.dll",
-      "sha256": "3A7A6170EA840BF2A2A76D05B687B946FCDC8D0CFEDFE159012B38F1E8959A7C"
+      "sha256": "26026530507A7389E7892CE130E7C1753B32A2DF03EC3721D45AD8C1705D40EB"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/select.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/select.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/select.pyd",
-      "sha256": "A208997EB871B5C7785EB9BCC6A22BA8C43262255B59A3394FBE9912F38B4692"
+      "sha256": "F2B8F6008D9E8697700B73FD645A76D83E096E8214A6E31E644DE32F56122F6A"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/unicodedata.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/unicodedata.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/unicodedata.pyd",
-      "sha256": "7F8D28574732959CDB1188127FE3494C3618B602EEDE69C0A71846F0B5CC8A15"
+      "sha256": "541F46CF1AB49239B008A563EEE6762086C7288F64631CB5CF59451CF22FC70C"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/VCRUNTIME140.dll",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/VCRUNTIME140.dll",
       "fallbackPath": "PowerControl/pawnio/_internal/VCRUNTIME140.dll",
-      "sha256": "052AD6A20D375957E82AA6A3C441EA548D89BE0981516CA7EB306E063D5027F4"
+      "sha256": "D1F4225DF2CD877DBF130D5668A021DCE3F94118455FF5EC952061C30AFC9CE7"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_bz2.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_bz2.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_bz2.pyd",
-      "sha256": "76A33E2BAA3880AA46290CC7D5810B3155C5E2F5A1CC7D3F7B751F6434144ADA"
+      "sha256": "0ADF0680F54EEC173401230DF0AA561AA188C7F4D40E5F2BA790D333C6057D8D"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_ctypes.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_ctypes.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_ctypes.pyd",
-      "sha256": "75687620596877B0DDE462E74AE12140D695B3C78DF3C6C099D55717768DDE42"
+      "sha256": "487D9041455132D74ED26C0EAE514675C31010A926DB0CD6C6F391FCCCC66C42"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_decimal.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_decimal.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_decimal.pyd",
-      "sha256": "906964C01D04B360C316A2BB86D03D9CA9864E039BAA01FA866815E6DCE4A9B1"
+      "sha256": "7E8E5D026E22BE2669B2AC6175FECE6B7FBE2FAF1E456FA4785130832D244955"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_hashlib.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_hashlib.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_hashlib.pyd",
-      "sha256": "5EB4A2AA9E28B49CB2A4F6ECEE21F3C2B629B43A0709BAD1D7E6204BAC74EAC2"
+      "sha256": "FC9075F3A836FDCBB826B541F4D1E9382D84C73F830F5F51F8CA3B9CCB9D42CB"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_lzma.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_lzma.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_lzma.pyd",
-      "sha256": "F221ED5F1C2789AA357F3C2DC4CD22AF134B4B91ACB3FB78F9FA5F7F9A7B62E4"
+      "sha256": "09596EE41DADFABE006429F1CBB7505A3006DAA80206AE2DD2D0D8D5936B6229"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_socket.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_socket.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_socket.pyd",
-      "sha256": "BA944001AA6B53350F8C64E93643742ABF1A08DD07C7DBBC13996E7D4D8A9EFA"
+      "sha256": "03AC131EC3FA4C550D36FA7C5CAD3601CBE6C8F18E1A65B9BD8A65CE1131F9E1"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/_ssl.pyd",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/_ssl.pyd",
       "fallbackPath": "PowerControl/pawnio/_internal/_ssl.pyd",
-      "sha256": "1CF939510359F5AA3C5F51A0AD994D9B819F5603DD100872CD30A1E25CD83F05"
+      "sha256": "74BFE7A396737CF5910CF4A789D9CF4263BA6BA93C994CE8D5E2F61FA972097D"
     },
     {
       "component": "Physpanel",

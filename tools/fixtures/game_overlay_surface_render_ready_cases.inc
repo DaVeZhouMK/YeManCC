@@ -9,9 +9,6 @@ static std::string g_webviewRouteStatus="route-ready";
 static std::atomic<ymcc::StartupInputState> g_startupInputState=ymcc::StartupInputState::Ready;
 static std::atomic<bool> g_emptyTelemetryHiddenHint=false;
 static constexpr UINT WEBVIEW_RENDER_READY_TIMER_ID=31,WEBVIEW_POST_SHOW_NUDGE_TIMER_ID=32;
-static unsigned long long g_focusSessionSequence=0;
-static unsigned g_summonFocusRetries=0;
-static bool g_summonAltTried=false;
 static unsigned regularReveals=0;
 static void traceLog(const char*,...){}
 static void gamepadDriverSetupRequestRead(){}
@@ -128,15 +125,19 @@ template<class Test>static void runReadinessCases(Test test){
     });
     test("expired-request-does-not-replace-startup",[]{
         prepareRecovery(true);
+        const auto failures=summonFailedNotices;
         need(nativeYmccShortcutSummon(currentTarget()),"request accepted temporarily");
         summonTick+=ymcc::kSummonIntentLifetimeMs+1;ready();
         need(gameOverlayMainPresented(g_hwnd)&&!g_gameOverlay.active()&&regularReveals==1&&!g_pendingShortcutSummon,"expired queued request must not present");
+        need(summonFailedNotices==failures,"expired render request must not present a stale notice");
     });
     test("refused-surface-returns-to-scheduled-startup",[]{
         prepareRecovery(true);
+        const auto failures=summonFailedNotices;
         need(nativeYmccShortcutSummon(currentTarget()),"request accepted before fault");
         attachFailures=1;ready();
         need(gameOverlayMainPresented(g_hwnd)&&!g_gameOverlay.active()&&regularReveals==1&&!g_gameOverlaySurface&&GetParent(child)==g_hwnd,"no leaked owner on failed attachment; scheduled desktop fallback remains");
+        need(summonFailedNotices==failures+1,"refused current render request emits exactly one failure");
     });
     test("ordinary-summon-with-overlay-off-reveals-only-once",[]{
         prepareRecovery(true,SW_MAXIMIZE);ordinaryRoute=true;

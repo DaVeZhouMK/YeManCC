@@ -5,7 +5,18 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_msiDinputSourceValid{true},g_msiDinputRouteConfirmed{false},g_msiMode1TerminalAttempted{false};
 static std::atomic<unsigned long long> g_msiFeedbackSamplePower{9},g_msiFeedbackSampleMode{4},g_msiFeedbackSampleTopology{8};
 struct HidHidePhysicalIdentity {bool resolved=true;unsigned vendorId=0x0db0,productId=0x1902;std::string baseContainerDeviceInstanceId;};
-struct HidHideMsiMainSourceRecord {bool valid=true;unsigned generation=1,vendorId=0x0db0,productId=0x1902;std::string usbInstance,interfacePath;};
+struct HidHideMsiMainSourceRecord {bool valid=true;unsigned generation=1,vendorId=0x0db0,productId=0x1902;std::string interfacePath,usbInstance;};
+static HidHideMsiMainSourceRecord g_reboundSource;
+static bool g_reboundAvailable=false,g_reboundReleaseOk=true;
+static unsigned g_reboundReleases=0,g_reboundClears=0;
+static void resetMsiReboundBoundary(){g_reboundSource={};g_reboundAvailable=false;g_reboundReleaseOk=true;g_reboundReleases=g_reboundClears=0;}
+// These startup cases supply no historical application logs.
+static bool msiCrashNativeLegacyRecord(msiRecovery::Record&){return false;}
+static bool msiCrashReturnNativeConfiguration(const msiRecovery::Record& record){
+    if(record.transactionId.rfind("native-foreground:",0)==0 || record.transactionId.rfind("native-legacy:",0)==0)
+        throw std::runtime_error("native configuration return requires a separate fixture");
+    return false;
+}
 struct HidHideVisibilitySnapshot {bool valid=true,cloaking=true;std::vector<std::wstring> hidden,applications;};
 struct StartupJournal {bool active=false,applicationAdded=false,ownedApplicationResponsibilityUnknown=false,cloakChanged=false;
     HidHideVisibilitySnapshot before{false,true,{},{}};std::string transactionId;HidHidePhysicalIdentity physical;
@@ -42,7 +53,7 @@ static bool sgWriteFileAtomic(const std::wstring&,const std::string& text){
     g_fakeDurableText=text;
     return true;
 }
-static bool msiDinputMainSourceRecordSnapshot(HidHideMsiMainSourceRecord& source){source=g_fakeSource;return g_msiDinputSourceValid.load() && source.valid;}
+static bool msiDinputMainSourceRecordSnapshot(HidHideMsiMainSourceRecord& source){if(g_reboundAvailable){source=g_reboundSource;return true;}source=g_fakeSource;return g_msiDinputSourceValid.load() && source.valid;}
 static bool msiCrashResolveDinputIdentity(const HidHideMsiMainSourceRecord& source,HidHidePhysicalIdentity& physical){
     physical={};physical.baseContainerDeviceInstanceId=source.usbInstance;
     if(g_fakeIdentityHook){auto hook=std::move(g_fakeIdentityHook);g_fakeIdentityHook={};hook();}
@@ -58,12 +69,11 @@ static bool hidHideRestorePhysicalTransaction(const char*){
     HidHideVisibilitySnapshot after;const bool readback=hidHideCaptureVisibilitySnapshot(after);
     msiCrashRecoveryAfterOwnedRestore(after,readback);return readback && g_fakeUnhideOk;
 }
-static void msiDinputReleasePad(const char*){}
-static void msiDinputClearOwnedState(const char*){if(g_fakeLocalClearOk)g_msiDinputSourceValid=false;}
+static void msiDinputReleasePad(const char*){if(g_reboundAvailable){++g_reboundReleases;if(g_reboundReleaseOk){g_reboundAvailable=false;g_targetAbsent=true;}}}
+static void msiDinputClearOwnedState(const char*){if(g_reboundReleases)++g_reboundClears;else if(g_fakeLocalClearOk)g_msiDinputSourceValid=false;}
 static void ymccResolveMachineIdentityOnce(){}
 static bool msiControllerTraceEnabled(){return false;}
 static void msiControllerTraceLog(const char*,const json&,bool){}
-static void msiTerminalReturnSchedule(const char*,const MsiClawCommandOutcome&){++g_fakeSchedules;g_msiTerminalReturnPending=true;}
 static MsiClawCommandOutcome msiClawSwitchMode(BYTE mode){
     MsiClawCommandOutcome outcome=g_fakeInitialOutcome;outcome.diag=g_commandDiag;
     if(!g_commandAvailable){outcome={};outcome.write.state=MsiClawIoState::NoDevice;return outcome;}

@@ -4,13 +4,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createRequire} from 'node:module';
 import {createPerformanceMemoryFixture,evaluatePerformanceModule as evaluate,models} from './fixtures/performance_memory_fixture.mjs';
+import {preparePerformanceEvidence} from './fixtures/performance_entry_evidence.mjs';
+const index=process.argv.indexOf('--out-dir');
+const output=index>=0?process.argv[index+1]:undefined;
+assert(index<0||output&&!output.startsWith('--'),'--out-dir requires a directory within the workspace');
 if(process.argv.includes('--power-schemes-only')) {
  const {verifyPowerSchemes}=await import('./fixtures/performance_power_schemes/verify.mjs');
- const index=process.argv.indexOf('--out-dir');
- const report=await verifyPowerSchemes({output:index>=0?process.argv[index+1]:undefined});
+ const report=await verifyPowerSchemes({output});
  console.log(JSON.stringify(report,null,2));
  process.exit(report.pass?0:1);
 }
+const writeEvidence=preparePerformanceEvidence(index>=0?output:process.argv[2]?.startsWith('--')?undefined:process.argv[2],
+ 'performance-entry-parity.json',{allowExisting:true});
 const require=createRequire(path.resolve('package.json')),ts=require('typescript');
 const clone=x=>structuredClone(x),read=file=>fs.readFileSync(file,'utf8');
 const mirrorModel=evaluate(read('decky-plugin/src/performanceModel.ts'));
@@ -23,18 +28,20 @@ function descendants(node){if(!node)return[];if(Array.isArray(node))return node.
 function vueEditor(f,scope) {
  const script=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(read('src/components/ContinuousPerformancePanel.vue'))[1];
  const ast=ts.createSourceFile('panel.ts',script,ts.ScriptTarget.Latest,true);
- const methods=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['merge','change','commit','flushRefresh','sameEditContext'].includes(n.name?.text)).map(n=>n.getText(ast)).join('\n');
+ const methods=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['merge','change','commit','flushRefresh','finishSave','sameEditContext','commitChoice','tdpCeiling'].includes(n.name?.text)).map(n=>n.getText(ast)).join('\n');
  let lastNotice='';
- return {get notice(){return lastNotice;},async commit(patch){
+ async function run(invoke){
   const snapshot={value:await f.schedule.getContinuousPerformanceSnapshot(scope)},note={value:''};
-  const module=evaluate('let pending=null,draftRevision=0;const alive=true,epoch=0,contextInvalidated=false,editingInput=null,refreshPending=false;\n'+methods+'\nexport {commit};',{}, {
+  const module=evaluate('let pending=null,draftRevision=0,writingScheme,readEpoch=0,refreshPending=false;const alive=true,epoch=0,contextInvalidated=false,editingInput=null;\n'+methods+'\nexport {commit,tdpCeiling};',{}, {
    props:{readonlyPreview:false},snapshot,powerScheme:{get value(){return snapshot.value?.powerScheme??'yeman'}},cpuManaged:{get value(){return snapshot.value.bank.mode!=='manual'||snapshot.value.powerScheme==='yeman'}},draft:{value:clone(snapshot.value.bank)},saving:{value:false},removalBusy:{value:false},note,
-   frames:{value:clone(snapshot.value.frameRates)},frame:{value:clone(snapshot.value.frameRates[snapshot.value.side])},
+   savingChoice:{value:false},frames:{value:clone(snapshot.value.frameRates)},frame:{value:clone(snapshot.value.frameRates[snapshot.value.side])},
    patchContinuousBank:models.patchContinuousBank,continuousPerformanceSaveNotice:models.continuousPerformanceSaveNotice,updateContinuousPerformanceControls:f.schedule.updateContinuousPerformanceControls,
-   emit(){},load:async()=>{},
+   ceilingOptions:{value:[{value:30}]},emit(){},load:async()=>{},
   });
-  await module.commit(patch);lastNotice=note.value;assert(note.value.startsWith('设置已保存'),'actual save must retain its persistence notice');return snapshot.value;
- }};
+  await invoke(module);lastNotice=note.value;assert(note.value.startsWith('设置已保存'),'actual save must retain its persistence notice');return snapshot.value;
+ }
+ return {get notice(){return lastNotice;},commit:patch=>run(module=>module.commit(patch)),
+  chooseTdpCeiling:(value,accepted)=>run(module=>module.tdpCeiling(value,accepted))};
 }
 function deckyEditor(f,beforeUpdate,sharedLock) {
  let live=true,phase='ready';const lock=sharedLock??lockModule();
@@ -65,7 +72,7 @@ await check('TDP consistency: actual Vue failed30W save distinguishes durable ta
  const saved=await editor.commit({tdp:30});assert.equal(saved.bank.tdp,30);assert.equal(saved.tdpWriteReceipt.ok,false);
  assert.match(editor.notice,/本次 TDP 写入未确认/);assert.doesNotMatch(editor.notice,/已生效|已确认写入/);
  assert.equal(f.settings.performanceSchedule.controls.ac.tdp,30);assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').length,0);
- ports.beforeTdpWrite=undefined;assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),true);assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').at(-1)?.watts,30);
+ ports.beforeTdpWrite=undefined;assert.equal(await f.reconcileResidentTdp(),true);assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').at(-1)?.watts,30);
 });
 await check('TDP consistency: invalid CPU in exported automatic bank is visibly paused while TDP30 remains independent',()=>{
  const controls=models.normalizeContinuousControls(undefined);controls.ac.tdp=30;controls.ac.tdpCeiling=30;controls.ac.cpuValid=false;
@@ -87,10 +94,10 @@ await check('TDP consistency: same-side pending, inactive-bank saves and range-l
 await check('TDP dropdown actual Vue expression and commit save and dispatch30 from invalid bank',async()=>{
  const f=createPerformanceMemoryFixture({mode:'auto'}),s=f.settings.performanceSchedule.controls.ac;
  s.tdpValid=false;s.cpuValid=false;const editor=vueEditor(f,'global');
- const binding=read('src/components/ContinuousPerformancePanel.vue').match(/<Dropdown :model-value="draft\.tdpCeiling"[^>]*@update:model-value="([^"]+)"/);
- assert(binding,'actual maximum TDP dropdown binding');
- const handler=evaluate('export const choose='+binding[1],{},{commit:patch=>editor.commit(patch)});
- const result=await handler.choose('30');assert.equal(result.bank.tdp,30);assert.equal(result.bank.tdpCeiling,30);assert.notEqual(result.bank.tdpValid,false);
+ assert.match(read('src/components/ContinuousPerformancePanel.vue'),/<Dropdown :model-value="draft\.tdpCeiling"[^>]*:commit="tdpCeiling"/,'actual maximum TDP dropdown binding');
+ let confirmed=0;
+ const result=await editor.chooseTdpCeiling(30,()=>{confirmed++;assert.equal(f.settings.performanceSchedule.controls.ac.tdp,30);});
+ assert.equal(confirmed,1);assert.equal(result.bank.tdp,30);assert.equal(result.bank.tdpCeiling,30);assert.notEqual(result.bank.tdpValid,false);
  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='tdp'),[{kind:'tdp',side:'ac',watts:30}]);assert.equal(f.hardwareWrites.filter(w=>w.kind==='cpu').length,0);
  assert.equal(f.settings.performanceSchedule.controls.ac.tdp,30);assert.notEqual(f.settings.performanceSchedule.controls.ac.tdpValid,false);
 });
@@ -264,13 +271,23 @@ for(const mode of ['auto','manual'])await check('Decky全局→专属→全局�
  assert.equal((await select('dedicated')).saved,true);let s=await f.schedule.getContinuousPerformanceSnapshot();assert.equal(s.identity.scope,'dedicated');assert.deepEqual(clone(s.controls),clone(global.controls));assert.equal(s.bank.mode,mode);
  assert.equal((await select('global')).saved,true);s=await f.schedule.getContinuousPerformanceSnapshot();assert.equal(s.identity.scope,'global');assert.equal(s.bank.mode,mode);assert.deepEqual(clone(s.controls),clone(global.controls));
 });
-await check('主线入口约定：性能页跟随生效配置、顶部专属、Decky绑定同一写入函数',()=>{
+await check('主线入口约定：顶部管理专属，性能页跟随生效配置并与 Decky 共用写入函数',()=>{
  assert.match(read('src/views/PerformanceScheduleView.vue'),/ContinuousPerformancePanel scope="effective"/);
- assert.match(read('src/components/GameCustomProfilePanel.vue'),/ContinuousPerformancePanel v-if="hasConfiguration" scope="dedicated"/);
+ const panel=read('src/components/ContinuousPerformancePanel.vue');
+ assert.match(panel,/getContinuousPerformanceSnapshot\(props\.scope, side,/);
+ assert.match(panel,/updateContinuousPerformanceControls\(identity, submitted,/);
+ assert.match(read('src/components/GameQuickActions.vue'),/<GameCustomProfilePanel\s+:game="policyGame"\s+:open="open"/);
+ const profile=read('src/components/GameCustomProfilePanel.vue');
+ assert.match(profile,/@click\.stop="entry \? requestRemoval\(\$event\) : addProfile\(\$event\)"/);
+ assert.match(profile,/@confirm="confirmRemoval"/);
+ assert.match(profile,/@click\.stop="toggleAutoMemory"/);
+ assert.match(profile,/await createGameCustomProfile\(target, name\)/);
+ assert.match(profile,/await removeGameCustomProfile\(request\.target, request\.revision\)/);
+ assert.match(profile,/await setGameCustomAutoMemory\(enabled, generation\)/);
  assert.match(read('src/bridge/deckyMirrorHost.ts'),/createPerformanceMirrorActions\(\{[^\n]*read:\(\)=>getContinuousPerformanceSnapshot\(\),update:updateContinuousPerformanceControls/);
  assert.match(read('decky-plugin/src/index.tsx'),/mutate\('performance\.setControls',\{patch:intent\.patch\}/);
  assert.doesNotMatch(read('src/bridge/deckyPerformanceActions.ts'),/from ['"].*(?:yeman|autofloat)['"]/);
 });
 const report={pass:cases.length>0&&cases.every(c=>c.pass),count:cases.length,failed:cases.filter(c=>!c.pass).length,cases,selection:filter??'all',notRun,hardwareCalls:0,scope:filter?'Selected named actual consumer cases only; unselected cases NOT_RUN; no installed app or device operations.':process.argv.includes('--profile-actions-only')?'Selected cases only: actual Decky profile adapter -> shared performance store global/dedicated round trips in auto/manual, plus static entry wiring assertions. Vue commit and TSX event cases NOT_RUN; no installed app or device operations.':'Actual Vue commit methods and shipped Decky TSX controls -> mirror action -> shared performanceSchedule and memory hardware boundary; actual profile import/remove. No installed app or device operations.'};
-const outIndex=process.argv.indexOf('--out-dir');const out=outIndex>=0?process.argv[outIndex+1]:process.argv[2]?.startsWith('--')?undefined:process.argv[2];if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'performance-entry-parity.json'),JSON.stringify(report,null,2)+'\n')}
+writeEvidence?.(report);
 console.log(JSON.stringify(report,null,2));if(!report.pass)process.exitCode=1;

@@ -567,7 +567,7 @@ export async function invoke(cmd:string,args:any={}){
   const restored=settingsFeedback?.deleteReply!=='restore-fail';
   fixture().logTrace.push('clear','restore');fixture().loggingEnabled=restored&&before;
   if(settingsFeedback?.deleteReply==='malformed')return {ok:true};
-  return {protocol:'ymcc.current-diagnostic-logs.v2',ok:restored,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:restored&&before,virtual:restored&&before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:restored?'':'fixture-restore-unconfirmed'};
+  return {protocol:'ymcc.current-diagnostic-logs.v3',ok:restored,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:restored&&before,virtual:restored&&before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:restored?'':'fixture-restore-unconfirmed'};
  }
  if(cmd==='logs.exportAll'){
   if(settingsFeedback){settingsFeedback.exportCalls++;await holdSettingsFeedback();}
@@ -756,6 +756,24 @@ export async function invoke(cmd:string,args:any={}){
   save(position);
   return {status:'changed',position};
  }
+ if(cmd==='settings.wallpaperTuning.write'){
+  const tuning=fixture()?.appearanceTuning;
+  if(!tuning)throw Error('Unexpected wallpaper tuning write');
+  const opacity=args.channel==='opacity',key=opacity?'backgroundOpacity':'backgroundBlur',factor=opacity?100:1;
+  tuning.writes.push(opacity?{opacity:args.value/100}:{blur:args.value});
+  if(tuning.hold){
+   tuning.hold=false;
+   const reply=await new Promise<string>(resolve=>{tuning.release=(reply:string)=>{tuning.release=null;resolve(reply);};});
+   if(reply==='reject')return {status:'write-failed'};
+   if(reply==='mismatch')return {status:'changed',value:args.expected};
+  }
+  const document=JSON.parse(files.get(shortcutSettingsPath)||'{}'),ui=document.ui??={};
+  const live=Math.round((ui[key]??(opacity?0.64:0))*factor);
+  if(live!==args.expected)return {status:'conflict',value:live};
+  ui[key]=args.value/factor;
+  files.set(shortcutSettingsPath,JSON.stringify(document));stamp++;
+  return {status:'changed',value:args.value};
+ }
  if(cmd==='settings.write'||cmd==='settings.controllerLighting.write'){
   const ownership=fixture()?.controllerOwnershipFeedback;
   if(ownership&&cmd==='settings.write'&&args.path===shortcutSettingsPath&&args.expectedInputRevision!==undefined){
@@ -797,17 +815,6 @@ export async function invoke(cmd:string,args:any={}){
     }
     if(reply!=='mismatch')lighting.editDisk(delta);
     return {ok:true,content:files.get(args.path)};
-   }
-  }
-  const tuning=fixture()?.appearanceTuning;
-  if(tuning){
-   const submitted=JSON.parse(args.content);
-   tuning.writes.push({opacity:submitted.ui?.backgroundOpacity,blur:submitted.ui?.backgroundBlur});
-   if(tuning.hold){
-    tuning.hold=false;
-    const reply=await new Promise<string>(resolve=>{tuning.release=(reply:string)=>{tuning.release=null;resolve(reply);};});
-    if(reply==='reject')return {ok:false,content:''};
-    if(reply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
    }
   }
   const prefs=fixture()?.diagnosticPreferences??fixture()?.appearancePreferences;
@@ -1122,7 +1129,7 @@ export async function invoke(cmd:string,args:any={}){
  // The production control requires both stateKnown and controlAllowed before it is focusable.
  if(cmd.startsWith('mouseMode.')){
   const f=fixture();const sd=f?.mousePersona==='steamdeck';
-  const base={ok:true,backend:'joyxoff',provider:sd?'steam':'ymcc',mode:'off',scene:'ymcc',on:false,controlAllowed:!sd,stateKnown:!sd,mappingVerified:false,verification:'backend-state',joyxoffOn:false,ymccOn:false,joyxoffAvailable:true,ymccAvailable:true,...f?.mouseModeState};
+  const base={ok:true,backend:'joyxoff',provider:sd?'steam':'ymcc',mode:'off',scene:'ymcc',on:false,controlAllowed:!sd,stateKnown:!sd,mappingVerified:false,verification:'backend-state',joyxoffOn:false,gamebarOn:false,joyxoffAvailable:true,gamebarAvailable:true,...f?.mouseModeState};
   if(sd)Object.assign(base,{provider:'steam',on:false,controlAllowed:false,stateKnown:false,verification:'unobserved'});
   if(cmd==='mouseMode.rules.get')return {ok:true,...(f.mouseRules??{blacklist:[],whitelist:[]})};
   if(cmd==='mouseMode.rules.set'){
@@ -1194,8 +1201,8 @@ export async function invoke(cmd:string,args:any={}){
   if(cmd==='mouseMode.setBackend'){
    if(args.backend==='steam')return {...base,ok:false,reason:'steam-desktop-mouse-retired'};
    if(f?.mouseBackendThrow)throw new Error('IPC command timed out: mouseMode.setBackend');
-   if(args.backend==='ymcc'&&f?.legacyMouseRetirementFailure)return {...base,ok:false,mutated:false,reason:'legacy_mouse_retirement_failed',error:'旧鼠标映射未确认清除，未切换后端。'};
-   if(!['ymcc','joyxoff'].includes(args.backend))return {...base,ok:false,mutated:false,reason:'invalid_backend'};
+   if(args.backend==='gamebar'&&f?.mouseRogModel)return {...base,ok:false,mutated:false,reason:'gamebar_model_unsupported',error:'ROG 家族机型暂不支持微软鼠标，请使用 JoyXoff。此限制无法通过安装环境组件解除。'};
+   if(args.backend==='gamebar'&&f?.mouseComponentMissing)return {...base,ok:false,mutated:false,reason:'gameinput_redist_missing',error:'未找到微软鼠标组件'};
    const state={...base,backend:args.backend,provider:'ymcc',on:false,mode:'off',scene:'ymcc',controlAllowed:true,stateKnown:true};
    if(f){f.mouseModeState=state;f.mouseWrites=(f.mouseWrites??0)+1;}return state;
   }

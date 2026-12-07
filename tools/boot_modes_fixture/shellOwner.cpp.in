@@ -22,6 +22,7 @@
 // ORIGINAL_STEAM_PATH_LOWER
 #include "sleep_power_dispatch.h"
 #include "sleep_cancel_ready.h"
+#include "shell_cleanup_completion.h"
 static std::mutex powerHandlesMx;
 static std::set<HANDLE> powerHandles;
 static unsigned powerOpens=0,powerCloses=0;
@@ -60,9 +61,14 @@ static ymcc::sleeppower::CancellationReady g_sgCancellationReady;
 static ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
 static ymcc::sleeppower::Dispatch g_sleepPowerDispatch{[](void*)noexcept{g_sharedPowerRevocations.revoke();},nullptr};
 static void traceLog(const char*,...){}
+struct PowerWriteAdmissionRejected : std::runtime_error {using std::runtime_error::runtime_error;};
 // ORIGINAL_SHARED_POWER_FUNCTIONS
 // ORIGINAL_HARDWARE_WRITE_LEASE
 struct MirrorBroker{bool acceptsRequest(const std::string&,const std::string&,unsigned long long){return false;}};
+static ymcc::shellcleanup::Completions settledShellCleanups;
+static ymcc::shellcleanup::Receipt parseShellCleanupReceipt(const json&){throw std::logic_error("unexpected cleanup receipt request");}
+static bool observeShellCleanupTarget(const ymcc::shellcleanup::Receipt&){return false;}
+static bool gamepadSerialTryPostEvent(const std::string&,const json&,unsigned long long,unsigned long long){return false;}
 static MirrorBroker g_deckyMirrorBroker;
 static json tdpParentContext(const json&,const char*){return json::object();}
 static void observeTdpRuntimeIdentity(bool=false){}
@@ -157,7 +163,7 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
  std::ofstream raw(rawFile,std::ios::app|std::ios::binary);json rows=json::array();std::string error;powerSelection=true;
  try{
   json defaults;std::ifstream(defaultsFile)>>defaults;fixtureDocument=defaults;registerShell();
-  const std::vector<std::string> names={"current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create"};
+  const std::vector<std::string> names={"current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create"};
   need(selected=="all"||selected=="invalid"||std::find(names.begin(),names.end(),selected)!=names.end(),"unknown public power selector");
   if(selected=="invalid"){
    json checks=json::array();const std::vector<json> bad={nullptr,true,"1",-1,0.5,9007199254740992ull};
@@ -176,19 +182,28 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
    if(name=="plan-legacy-current")fixtureDocument["sleep"].erase("sleepPowerPlanOptimizationEnabled");
    const auto initial=g_sleepPowerDispatch.window(PBT_APMRESUMEAUTOMATIC,GetTickCount64());g_sleepPowerDispatch.complete(initial,GetTickCount64());
    g_hardwareWriteGate.store(true);const auto sequence=g_sleepPowerDispatch.observedSequence();
-   const bool plain=name=="ordinary-create",read=name=="read-only-create",unscoped=name=="unguarded-create"||read||plain;
+   const bool strict=name.rfind("strict-",0)==0;
+   const bool plain=strict||name=="ordinary-create",read=name=="read-only-create",unscoped=name=="unguarded-create"||read||plain;
    const bool planCurrent=name=="plan-current"||name=="plan-legacy-current";
    const bool planOperation=name.rfind("plan-",0)==0;
-   const bool allowed=name=="current"||plain||read||name=="publication-create"||planCurrent||name=="manual-plan-disabled-create";
+   const bool allowed=name=="current"||name=="strict-current"||(!strict&&plain)||read||name=="publication-create"||planCurrent||name=="manual-plan-disabled-create";
    stage=name=="resume"?"resume":name=="exit"?"exit":name=="current"||name=="stale-dispatch"||name=="deny-start"||planCurrent?"none":"create";
    change=name=="publication-create"?"publication":name=="same-fact-create"?"same-fact":"ingress";
+   if(strict){stage=name=="strict-revoke-create"?"create":"none";change="same-fact";}
    if(name=="plan-disabled-create"||name=="manual-plan-disabled-create")change="plan-off";
    if(name=="plan-invalid-setting-create")change="plan-invalid";
    if(name=="plan-unknown-create")change="plan-unknown";
    created=0;resumed=0;settingsReads=0;changed=false;powerDeniedObserved=false;powerRestoredObserved=false;jobZeroBeforeClose=true;imageMatched=true;heldProcess=nullptr;trackedJob=nullptr;handlesCreated=0;handlesClosed=0;powerOpens=0;powerCloses=0;
    json request={{"program",plain?"owned-worker.exe":"powercfg"},{"args",plain?json::array():read?json({"/list"}):json({"/setacvalueindex","01234567-89ab-cdef-0123-456789abcdef","238c9fa8-0aad-41ed-83f4-97be242c8f20","94ac6d29-73ce-41a6-809f-6363ba21b47e","0"})},{"timeoutMs",1000}};
    if(!unscoped){request["expectedPowerGeneration"]=4;request["expectedPowerNotificationSequence"]=sequence;}
-   if(planOperation)request["requireSleepPowerPlanEnabled"]=true;
+   if(strict){
+    const auto revision=g_sharedPowerPublicationRevision.fetch_add(1)+1;
+    request["expectedPowerGeneration"]=4;
+    request["expectedPowerNotificationSequence"]=sequence;
+    request["expectedPowerSuspendSerial"]=g_sharedPowerSuspendSerial.load();
+    request["expectedPowerPublicationRevision"]=name=="strict-stale-dispatch"?revision-1:revision;
+   }
+   if(planOperation){request["requireSleepPowerPlanEnabled"]=true;request["expectedPowerSuspendSerial"]=g_sharedPowerSuspendSerial.load();}
    if(name=="stale-dispatch")powerMutate();if(name=="deny-start")g_hardwareWriteGate.store(false);
    json reply;std::string failure;const auto begin=GetTickCount64();
    try{reply=handlers.at("shell.run")(request);}catch(const std::exception& e){failure=e.what();}
@@ -201,7 +216,8 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
    raw<<row.dump()<<"\n"<<std::flush;rows.push_back(row);
    need(childExited&&jobZeroBeforeClose&&imageMatched&&explicitHandles.empty()&&handlesCreated==handlesClosed,"actual owned child/Job/handle cleanup failed");
    need(powerHandles.empty()&&powerOpens==powerCloses&&g_hardwareWriteInFlight.load()==0,"public power event or original hardware lease retained");
-   if(name!="current"&&name!="deny-start"&&!planCurrent)need(changed,"selected original shell boundary not reached");
+   if(name!="current"&&name!="deny-start"&&!planCurrent&&(!strict||name=="strict-revoke-create"))need(changed,"selected original shell boundary not reached");
+   if(strict&&!allowed)need(resumed==0&&created==(name=="strict-revoke-create"?1u:0u),"strict shell resumed or crossed its declared boundary");
    if(planOperation&&!allowed)need(created==1&&resumed==0&&!failure.empty(),"revoked public shell child resumed after plan preference or public authorization changed");
    if(name=="manual-plan-disabled-create")need(settingsReads==0,"manual powercfg acquired an optimizer settings constraint");
    if(allowed)need(failure.empty()&&reply.value("exitCode",-1)==0&&resumed==1,"current or unrelated read-only/ordinary shell was rejected");

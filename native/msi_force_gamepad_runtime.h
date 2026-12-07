@@ -4,6 +4,8 @@
 
 static std::mutex g_msiForceGamepadMx;
 static ymcc::msi::forceGamepad::Plan g_msiForceGamepadPlan;
+static ymcc::sleeppower::SharedPowerV1 g_msiForceGamepadPower;
+static ymcc::sleeppower::RevocationMirrors::Registration g_msiForceGamepadPowerCancellation;
 static std::atomic<bool> g_msiForceGamepadPending{false},g_msiForceGamepadRestorePending{false};
 static bool g_msiForceGamepadPreferenceSeen=false;
 static std::atomic<bool> g_msiForceGamepadEnabled{false};
@@ -20,8 +22,20 @@ static void msiForceGamepadRequest(const char* reason,unsigned delayMs) {
     const auto trigger=reason && std::strcmp(reason,"lb-rb")==0 ? Trigger::Shoulders :
         reason && std::strcmp(reason,"window-open")==0 ? Trigger::WindowOpen :
         reason && std::strcmp(reason,"wake")==0 ? Trigger::Wake : Trigger::Startup;
+    ymcc::sleeppower::SharedPowerV1 origin;
+    if(!ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,origin))return;
+    const bool admitted=ymcc::sleeppower::powerAdmitted(origin);
+    if(!admitted&&!canWaitForPower(trigger,origin))return;
+    auto cancellation=admitted ? observeSharedPowerRevocation(origin) : ymcc::sleeppower::RevocationMirrors::Registration{};
+    if(admitted&&(!cancellation||cancellation.cancelled()||!sharedPowerLifecycleCurrent(origin)))return;
     std::lock_guard lock(g_msiForceGamepadMx);
-    if(g_msiForceGamepadPlan.request(trigger,GetTickCount64(),currentPowerGeneration(),delayMs)) {
+    if(origin.generation!=currentPowerGeneration()||origin.suspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire))return;
+    if(g_msiForceGamepadPlan.pending()&&(!samePowerCohort(g_msiForceGamepadPower,origin)||
+        (g_msiForceGamepadPowerCancellation&&g_msiForceGamepadPowerCancellation.cancelled())))
+        g_msiForceGamepadPlan.discardPending();
+    if(g_msiForceGamepadPlan.request(trigger,GetTickCount64(),origin.generation,delayMs)) {
+        g_msiForceGamepadPower=origin;
+        g_msiForceGamepadPowerCancellation=std::move(cancellation);
         g_msiForceGamepadSequence.store(g_msiForceGamepadPlan.sequence(),std::memory_order_release);
         g_msiForceGamepadPending.store(true,std::memory_order_release);
     }
@@ -37,6 +51,7 @@ static void msiForceGamepadShieldChanged(bool enabled) {
         g_msiForceGamepadRevision.store(g_msiForceGamepadPlan.revision(),std::memory_order_release);
         g_msiForceGamepadEnabled.store(enabled,std::memory_order_release);
         g_msiForceGamepadPending.store(false,std::memory_order_release);
+        g_msiForceGamepadPowerCancellation.reset();
         // OFF must attempt inherited cleanup too; the policy owner verifies the journal.
         g_msiForceGamepadRestorePending.store(!enabled,std::memory_order_release);
     }
@@ -133,8 +148,8 @@ static bool msiForceGamepadApply(const std::function<bool()>& current,const char
         {"powerGeneration",power},{"hostEpoch",host}});
     return outcome.write.ok;
 }
-static void msiForceGamepadBeforeVirtualStart() {
-    if(!msiForceGamepadEligible()||ymStartSeamActive()||!hardwareWriteAllowed())return;
+static void msiForceGamepadBeforeVirtualStart(const std::function<bool()>& startCurrent) {
+    if(!msiForceGamepadEligible()||ymStartSeamActive()||!startCurrent())return;
     const auto power=currentPowerGeneration();
     const auto intent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
     uint64_t revision=0;
@@ -145,13 +160,14 @@ static void msiForceGamepadBeforeVirtualStart() {
         revision=g_msiForceGamepadPlan.revision();
         ymcc::msi::forceGamepad::Request consumed;
         g_msiForceGamepadPlan.take(GetTickCount64(),power,true,consumed);
+        if(!g_msiForceGamepadPlan.pending())g_msiForceGamepadPowerCancellation.reset();
         g_msiForceGamepadPending.store(g_msiForceGamepadPlan.pending(),std::memory_order_release);
     }
     // The original Ensure immediately below this hook owns the one physical
     // transition to mode2. Never pulse mode1 here: its USB re-enumeration could
     // remove the command interface just before that existing mode2 write.
     const bool applied=msiForceGamepadPolicyApply([=]{
-        return msiForceGamepadCurrent(power,revision)&&
+        return startCurrent()&&msiForceGamepadCurrent(power,revision)&&
             g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)==intent;
     });
     appendNativeLifecycleLog("msi-claw-gamepad-mode",{{"action","force-gamepad-before-virtual"},
@@ -169,15 +185,28 @@ static void msiForceGamepadMaintenance() {
     }
     if(!g_msiForceGamepadPending.load(std::memory_order_acquire))return;
     ymcc::msi::forceGamepad::Request request;
+    ymcc::sleeppower::SharedPowerV1 admitted;
+    ymcc::sleeppower::RevocationMirrors::Registration cancellation;
     {
         std::lock_guard lock(g_msiForceGamepadMx);
+        using namespace ymcc::msi::forceGamepad;
+        const auto& origin=g_msiForceGamepadPower;
+        const bool wasAdmitted=ymcc::sleeppower::powerAdmitted(origin);
+        const bool retired=origin.suspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire)||
+            (wasAdmitted&&(!g_msiForceGamepadPowerCancellation||g_msiForceGamepadPowerCancellation.cancelled()||
+                !sharedPowerLifecycleCurrent(origin)));
+        if(retired)g_msiForceGamepadPlan.discardPending();
+        const bool ready=!retired&&(wasAdmitted||(captureSharedPowerLifecycle(admitted)&&samePowerCohort(origin,admitted)));
         const bool taken=g_msiForceGamepadPlan.take(GetTickCount64(),currentPowerGeneration(),
-            hardwareWriteAllowed()&&!g_inputHostVirtualIntentWriters.load(std::memory_order_acquire),request);
+            ready&&!g_inputHostVirtualIntentWriters.load(std::memory_order_acquire),request);
         g_msiForceGamepadPending.store(g_msiForceGamepadPlan.pending(),std::memory_order_release);
-        if(!taken)return;
+        if(!taken){if(!g_msiForceGamepadPlan.pending())g_msiForceGamepadPowerCancellation.reset();return;}
+        if(wasAdmitted){admitted=origin;cancellation=std::move(g_msiForceGamepadPowerCancellation);}
     }
+    if(!cancellation)cancellation=observeSharedPowerRevocation(admitted);
     auto current=[&] {
-        return msiForceGamepadCurrent(request.power,request.revision,request.sequence);
+        return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(admitted)&&
+            msiForceGamepadCurrent(request.power,request.revision,request.sequence);
     };
     (void)msiForceGamepadApply(current,request.trigger==ymcc::msi::forceGamepad::Trigger::Shoulders?"lb-rb-after-3s":
         request.trigger==ymcc::msi::forceGamepad::Trigger::WindowOpen?"window-open":
@@ -190,6 +219,7 @@ static void msiForceGamepadExitRestore() {
         g_msiForceGamepadRevision.store(g_msiForceGamepadPlan.revision(),std::memory_order_release);
         g_msiForceGamepadEnabled.store(false,std::memory_order_release);
         g_msiForceGamepadPending.store(false,std::memory_order_release);
+        g_msiForceGamepadPowerCancellation.reset();
         g_msiForceGamepadRestorePending.store(false,std::memory_order_release);
     }
     if(msiClawKnownBoardAuthority()&&!g_aiFanMockSession.isolated)

@@ -241,7 +241,7 @@ await check('global input refuses a stale power receipt across a new public susp
   const f=await fixture(seed(),{readHooks:{power:()=>holdAt&&++reads===holdAt?gate:undefined}});
   try{
    if(!hasGame)f.state.game=null;
-   Object.assign(f.state.power,{suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+   Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
    const original=structuredClone(f.state.power),before=f.replies.length;
    f.ready();const old=await f.read();assert.equal(old.actions.global,!hasGame);assert.equal(old.actions.game,hasGame);
    holdAt=boundary==='coalesced-ready'?2:1;
@@ -278,7 +278,7 @@ await check('global input refuses a stale power receipt across a new public susp
  const f=await fixture(seed(),{readHooks:{inputCommit:()=>commitGate}});
  try{
   f.state.game=null;
-  Object.assign(f.state.power,{suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+  Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
   f.ready();const old=await f.read(),before=f.replies.length;
   const request={command:'global.setField',args:{field:'padPersona',value:'elite'},runId,id:'committed:1',clientId:'committed',sequence:1,generation:old.generation,revision:old.revision,identity:''};
   const send=()=>f.emit('deckySidebar.mirrorRequest',{...peer,request});
@@ -309,7 +309,7 @@ for(const edge of ['coalesced suspend','same-suspend notification'])await check(
   const gate=new Promise(resolve=>release=resolve);
   const f=await fixture(seed(),{readHooks:{power:()=>{if(hold&&!entered){entered=true;return gate;}}}});
   try{
-   Object.assign(f.state.power,{suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+   Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
    const original=structuredClone(f.state.power);
    f.ready();const old=await f.read();assert.equal(old.actions[action],true,command);
    const start=f.replies.length;
@@ -422,7 +422,7 @@ for(const reentrant of [false,true])await check(reentrant?'same-scope reentrant 
  }}});
  let stopPower;
  try{
-  Object.assign(f.state.power,{suspendSerial:3,observedNotificationSequence:21,publicationRevision:10});
+  Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10});
   let denied=0;
   if(reentrant)stopPower=f.observeSharedPower(value=>{
    if(value.hardwareWritesAllowed!==false||value.publicationRevision!==12)return;
@@ -466,7 +466,7 @@ await check('saved monitor switch waits for the current public scope before appl
   const f=await fixture(seed(),{readHooks:{monitor:()=>{if(f.counts.monitorSaves===1&&!entered){entered=true;return gate;}}}});
   try{
    f.state.monitor.enabled=!enabled;
-   Object.assign(f.state.power,{suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+   Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
    f.ready();const old=await f.read();assert.equal(old.actions.monitor,true);
    const start=f.replies.length;
    assert.equal(await f.request('monitor.setEnabled',{enabled},old),undefined);assert(entered);
@@ -1097,7 +1097,7 @@ async function fanPowerFixture({active=false}={}){
    void io.promise.then(()=>{signal?.removeEventListener('abort',abort);resolve(source);});
   });
  }}});
- Object.assign(f.state.power,{publicationRevision:1,observedNotificationSequence:1,suspendSerial:1,notificationPending:false});
+ Object.assign(f.state.power,{known:true,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1,notificationPending:false});
  f.ready();const snapshot=await f.read();assert.equal(snapshot.actions.fan,true);
  const publish=async patch=>{Object.assign(f.state.power,patch);f.emit('power.lifecycleChanged',{known:true,...f.state.power});await flush();};
  const replies=()=>f.replies.filter(x=>x.message.type==='reply').map(x=>x.message);

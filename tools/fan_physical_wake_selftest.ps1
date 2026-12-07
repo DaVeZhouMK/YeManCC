@@ -1,4 +1,4 @@
-param([string]$ProjectRoot=(Split-Path -Parent $PSScriptRoot),[string]$EvidenceRoot,[string]$NativeSourcePath,[switch]$CallersOnly,[switch]$SharedPowerOnly,[switch]$WakeDiagnosticsOnly,[switch]$SharedInputAdmission,[switch]$S4WireOnly)
+param([string]$ProjectRoot=(Split-Path -Parent $PSScriptRoot),[string]$EvidenceRoot,[string]$NativeSourcePath,[switch]$CallersOnly,[switch]$SharedPowerOnly,[switch]$WakeDiagnosticsOnly,[switch]$SharedInputAdmission,[switch]$S4WireOnly,[string]$OfflineX64ToolchainManifest)
 $ErrorActionPreference='Stop'
 if(@($CallersOnly,$SharedPowerOnly,$WakeDiagnosticsOnly,$SharedInputAdmission,$S4WireOnly).Where({$_}).Count -gt 1){throw 'Explicit selections are mutually exclusive'}
 if($SharedInputAdmission -and (-not $EvidenceRoot -or (Test-Path -LiteralPath $EvidenceRoot))){throw 'Shared input admission requires a fresh explicit evidence root'}
@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Force -Path $EvidenceRoot | Out-Null
 $nativePath=if($NativeSourcePath){[IO.Path]::GetFullPath($NativeSourcePath)}else{Join-Path $ProjectRoot 'native/main.cpp'}
 $headerPath=Join-Path $ProjectRoot 'native/fan_physical_wake.h'
 $fixturePath=Join-Path $ProjectRoot 'tools/fan_physical_wake_selftest.cpp'
-$sharedHeaders=@('native/sleep_power_state.h','native/sleep_power_observation.h')|ForEach-Object{ $p=Join-Path $ProjectRoot $_;@{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash} }
+$sharedHeaders=@('native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_kernel_cycle.h')|ForEach-Object{ $p=Join-Path $ProjectRoot $_;@{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash} }
 $runnerPath=$PSCommandPath
 $jsonPath=Join-Path $ProjectRoot 'deps/json/json.hpp'
 $jsonSha=(Get-FileHash -LiteralPath $jsonPath -Algorithm SHA256).Hash
@@ -96,9 +96,10 @@ if($s4Handler.Contains('sgArmS4WakeRedelivery(g_hwnd)')){
     $deliveryAnchor=if($native.Contains('static void sgPostKernelWake(')){'static void sgPostKernelWake('}else{'static void sgPostS4Wake('}
     $deliveryEnd=$native.IndexOf($deliveryAnchor,[StringComparison]::Ordinal)
     if($deliveryStart -lt 0 -or $deliveryEnd -le $deliveryStart){throw 'production S4 delivery state missing'}
-    $publish+="`nusing HWND=int;`nstatic void sleepPowerArmRedelivery(HWND){throw ::std::logic_error(`"unexpected window timer in Fan physical fixture`");}`n"
+    $publish+="`nusing HWND=int;`nstatic bool kernelWakeTestTimer=false,kernelWakeTestTimerAccepted=false;`nstatic std::atomic<bool> g_sleepPowerRedeliveryArmed{false};`nstatic void sleepPowerArmRedelivery(HWND){if(!kernelWakeTestTimer)throw ::std::logic_error(`"unexpected window timer in Fan physical fixture`");g_sleepPowerRedeliveryArmed=kernelWakeTestTimerAccepted;}`n"
     $publish+=$native.Substring($deliveryStart,$deliveryEnd-$deliveryStart)
-    $publish+=(Get-ProductionFunction 'static void sgArmS4WakeRedelivery(HWND window) {')+"`n"
+    $armSignature=if($native.Contains('static bool sgArmS4WakeRedelivery(')){'bool'}else{'void'}
+    $publish+=(Get-ProductionFunction "static $armSignature sgArmS4WakeRedelivery(HWND window) {")+"`n"
     $publish+=(Get-ProductionFunction 'static void sgPostKernelWake(HWND window,')+"`n"
     $publish+=(Get-ProductionFunction 'static void sgRedeliverS4Wake(HWND window) {')+"`n"
 }
@@ -127,7 +128,7 @@ $s0Case=[regex]::Match($native,'(?ms)^    case WM_SG_S0_WAKE: \{(?<before>.*?)  
 if(!$s0Case.Success){throw 'production coordinator S0 dispatch wrapper missing'}
 $publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
 $readyDispatch=[regex]::Match($native,'(?ms)^    case WM_POWER_RESUME_READY: \{(?<body>.*?)^    \}\r?$')
-$publicFan=[regex]::Match($native,'(?ms)^    constexpr unsigned fanBit=512;(?<body>.*?)^    // A cancelled suspend can publish admitted Ready')
+$publicFan=[regex]::Match($native,'(?ms)^(?:    constexpr unsigned fanBit=512;|    // \[LIFECYCLE:FAN:POST-GATE\] Continue the original F5 owner after Native)(?<body>(?:(?!^\}).)*?)^    // A cancelled suspend can publish admitted Ready')
 $cancelTail=[regex]::Match($native,'(?ms)^    deliverReady\("input-host-rearm", \[&\]\{inputHostRequestPowerRearm\(nativeGeneration, "sleep-intent-canceled"\);\}\);\r?\n(?<body>.*?)^\}\r?\n\r?\n// Idle owns no periodic wakeup')
 if(!$readyDispatch.Success -or !$publicFan.Success -or !$cancelTail.Success){throw 'production public Ready dispatch, Fan projection or cancellation tail missing'}
 $publicReadyCode=''
@@ -176,10 +177,10 @@ if($factClose -le $factOpen){throw 'production Fan kernel fact braces missing'}
 $fact=$factCase.Substring($factOpen+1,$factClose-$factOpen-1)
 if($publish -match 'commitPowerResume|g_powerLifecycle.store|g_powerGeneration.store|gamepad.restart|scheduleResumeTransaction'){throw 'private Fan wake changed shared recovery'}
 $publish+=$publicReadyCode
-$entryNeedles=@('fanHostObserveKernelEntry(currentPowerGeneration(),eventFileTime)','g_fanPhysicalWake.recordSleep(generation,eventFileTime)')
+$entryNeedles=@('fanHostObserveKernelEntry(generation,eventFileTime)','g_fanPhysicalWake.recordSleep(generation,eventFileTime)')
 $wakeStamp='g_fanPhysicalWake\.recordWake\(generation,eventFileTime,sgSleepRetryActive\(\),startupUntil,\s+suspendSerial,boundary\.sequence\)'
 if($native -notmatch $wakeStamp){throw 'production startup wake missing the original public boundary stamp'}
-foreach($needle in ($entryNeedles + @('fanHostQueueSuspend("kernel-power-506-physical",fanGeneration)','next=g_fanPhysicalWake.completeClose(current)','ipc_on("power.fanLifecycle"','generation != currentFanPowerGeneration()'))){if(-not $native.Contains($needle)){throw "production caller missing: $needle"}}
+foreach($needle in ($entryNeedles + @('fanHostQueueSuspend("kernel-power-506-physical",fanGeneration)','next=g_fanPhysicalWake.completeClose(current,&reasonText,!staleRetry)','ipc_on("power.fanLifecycle"','generation != currentFanPowerGeneration()'))){if(-not $native.Contains($needle)){throw "production caller missing: $needle"}}
 $utf8=New-Object Text.UTF8Encoding($false)
 $queuePath=Join-Path $EvidenceRoot 'fan_physical_wake_native_queue.inc'
 $publishPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_publish.inc'
@@ -214,6 +215,19 @@ if($SharedInputAdmission){
 [IO.File]::WriteAllText($queuePath,$queue,$utf8)
 [IO.File]::WriteAllText($publishPath,$publish,$utf8)
 [IO.File]::WriteAllText($factPath,$fact,$utf8)
+$compiler='cl.exe'
+if($OfflineX64ToolchainManifest){
+    $offline=(Get-Content -LiteralPath $OfflineX64ToolchainManifest -Raw | ConvertFrom-Json).offlineX64
+    $vcRoot=(Resolve-Path -LiteralPath $offline.vcRoot).Path
+    $sdkRoot=(Resolve-Path -LiteralPath $offline.sdkRoot).Path
+    $sdkInclude=Join-Path $sdkRoot ('Include\'+$offline.sdkVersion)
+    $sdkLib=Join-Path $sdkRoot ('Lib\'+$offline.sdkVersion)
+    $bin=Join-Path $vcRoot 'bin\Hostx64\x64'
+    $compiler=(Resolve-Path -LiteralPath (Join-Path $bin 'cl.exe')).Path
+    $env:Path=$bin+';'+$env:Path
+    $env:INCLUDE=((Join-Path $vcRoot 'include'),(Join-Path $sdkInclude 'um'),(Join-Path $sdkInclude 'shared'),(Join-Path $sdkInclude 'ucrt')) -join ';'
+    $env:LIB=((Join-Path $vcRoot 'lib\x64'),(Join-Path $sdkLib 'um\x64'),(Join-Path $sdkLib 'ucrt\x64')) -join ';'
+}else{
 $vc='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 $lines=& $env:ComSpec /d /s /c "`"$vc`" >nul && set"
 if($LASTEXITCODE -ne 0){throw 'vcvars64 failed'}
@@ -226,9 +240,12 @@ $fanSdkLibrary=Join-Path $env:WindowsSdkDir ('Lib\'+$env:WindowsSDKVersion)
 if(-not (Test-Path -LiteralPath (Join-Path $fanSdkInclude 'ucrt\crtdbg.h'))){throw 'installed Windows SDK UCRT headers unavailable'}
 $env:INCLUDE=(Join-Path $fanSdkInclude 'um')+';'+(Join-Path $fanSdkInclude 'shared')+';'+(Join-Path $fanSdkInclude 'ucrt')+';'+$env:INCLUDE
 $env:LIB=(Join-Path $fanSdkLibrary 'um\x64')+';'+(Join-Path $fanSdkLibrary 'ucrt\x64')+';'+$env:LIB
+}
 $exe=Join-Path $EvidenceRoot 'physical-wake.exe'
-& cl.exe /nologo $cppStandard /EHsc /utf-8 /DYMCC_FAN_PHYSICAL_WAKE_NATIVE_CALLERS @jointDefines "/I$EvidenceRoot" ('/I'+(Split-Path -Parent $jsonPath)) $fixturePath "/Fo$EvidenceRoot\physical-wake.obj" "/Fe$exe" *> (Join-Path $EvidenceRoot 'build.out')
+$compileClock=[Diagnostics.Stopwatch]::StartNew()
+& $compiler /nologo $cppStandard /EHsc /utf-8 /DYMCC_FAN_PHYSICAL_WAKE_NATIVE_CALLERS @jointDefines "/I$EvidenceRoot" ('/I'+(Split-Path -Parent $jsonPath)) $fixturePath "/Fo$EvidenceRoot\physical-wake.obj" "/Fe$exe" *> (Join-Path $EvidenceRoot 'build.out')
 if($LASTEXITCODE -ne 0){Get-Content (Join-Path $EvidenceRoot 'build.out');throw 'physical gate compile failed'}
+$compileClock.Stop()
 # Bind extraction and compilation to one source identity; source drift is not a PASS.
 foreach($binding in @(@($nativePath,$nativeSha),@($headerPath,$headerSha),@($fixturePath,$fixtureSha),@($runnerPath,$runnerSha),@($jsonPath,$jsonSha))){if((Get-FileHash -LiteralPath $binding[0] -Algorithm SHA256).Hash -ne $binding[1]){throw "source changed during native fixture preparation: $($binding[0])"}}
 if([IO.File]::ReadAllText($queuePath) -cne $queue -or [IO.File]::ReadAllText($publishPath) -cne $publish -or [IO.File]::ReadAllText($factPath) -cne $fact -or [IO.File]::ReadAllText($gatesPath) -cne $gates -or [IO.File]::ReadAllText($lifecyclePath) -cne $lifecycle -or [IO.File]::ReadAllText($manualPath) -cne $manual){throw 'extracted native caller bytes changed'}
@@ -236,9 +253,15 @@ foreach($binding in $sharedHeaders){if((Get-FileHash -LiteralPath $binding.path 
 if([IO.File]::ReadAllText($snapshotPath) -cne $sharedSnapshot){throw 'extracted shared Fan projection bytes changed'}
 if([IO.File]::ReadAllText($readyPath) -cne $ready){throw 'extracted Ready receipt helpers changed'}
 $selection=if($CallersOnly){'--callers-only'}elseif($SharedPowerOnly){'--shared-power-only'}elseif($WakeDiagnosticsOnly){'--wake-diagnostics-only'}elseif($SharedInputAdmission){'--shared-input-admission'}elseif($S4WireOnly){'--s4-wire-only'}
+$runClock=[Diagnostics.Stopwatch]::StartNew()
 & $exe @($selection | Where-Object {$_}) *> (Join-Path $EvidenceRoot 'gate.out');$code=$LASTEXITCODE
+$runClock.Stop()
 Get-Content (Join-Path $EvidenceRoot 'gate.out') -Tail 2
 if($code -ne 0){throw 'physical gate failed'}
+$expectedSuite=if($selection){$selection.Substring(2)}else{'all'}
+$gateText=Get-Content -LiteralPath (Join-Path $EvidenceRoot 'gate.out') -Raw
+$summary=[regex]::Matches($gateText,'(?m)^checks=(?<checks>[1-9][0-9]*) failures=0 selected_suite=(?<suite>[a-z0-9-]+)(?: scope=(?<scope>[^\r\n]+))?\r?$')
+if($summary.Count -ne 1 -or $summary[0].Groups['suite'].Value -cne $expectedSuite){throw 'physical gate returned no unique successful summary for the requested suite'}
 $joint=$null
 if($SharedInputAdmission){
     $controlPath=Join-Path $EvidenceRoot 'shared-input-control.out'
@@ -258,6 +281,8 @@ if($SharedInputAdmission){
 }
 $receipt=@{
     scope='production-Fan-physical-cycle-and-serialized-Close-owner; extracted-production-queue-publisher-kernel-fact-Fan-gates-and-manual-lifecycle-IPCs; no hardware'
+    selection=$expectedSuite;checks=[int]$summary[0].Groups['checks'].Value;failures=0
+    executedScope=$summary[0].Groups['scope'].Value;compileAndLinkMs=$compileClock.ElapsedMilliseconds;selectedRunMs=$runClock.ElapsedMilliseconds
     exit=$code;headerSha256=$headerSha;nativeSourcePath=$nativePath;nativeSha256=$nativeSha;fixtureSha256=$fixtureSha;runnerSha256=$runnerSha;jsonSha256=$jsonSha
     extractedSources=@(@{path=$queuePath;sha256=(Get-FileHash -LiteralPath $queuePath -Algorithm SHA256).Hash},@{path=$publishPath;sha256=(Get-FileHash -LiteralPath $publishPath -Algorithm SHA256).Hash},@{path=$factPath;sha256=(Get-FileHash -LiteralPath $factPath -Algorithm SHA256).Hash},@{path=$gatesPath;sha256=(Get-FileHash -LiteralPath $gatesPath -Algorithm SHA256).Hash},@{path=$lifecyclePath;sha256=(Get-FileHash -LiteralPath $lifecyclePath -Algorithm SHA256).Hash},@{path=$manualPath;sha256=(Get-FileHash -LiteralPath $manualPath -Algorithm SHA256).Hash})
     sharedPowerHeaders=$sharedHeaders

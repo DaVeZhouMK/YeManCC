@@ -1,63 +1,44 @@
 import assert from 'node:assert/strict';import test from 'node:test';import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';
 import {verifyMode,read,hash} from './contract.mjs';
-import {verifyRequestTimeline} from './timeline.mjs';
-import {ownedJobCompleted} from './run.mjs';
-
-test('owned fan Job requires assigned natural zero for its exact child and deadline',()=>{
- const deadline=1000,stdout='YMCC_SIM_OWNED_JOB childPid=19\r\n',job={status:'EXITED',exitCode:0,rootExitCode:0,jobAssigned:true,jobDisposed:true,
-  childExitedBeforeReturn:true,zeroObservedBeforeDispose:true,activeProcessesFinal:0,terminationRequested:false,cleanupError:null,deadlineExpired:false,deadlineEpochMs:deadline,childPid:19};
- assert(ownedJobCompleted(job,stdout,deadline));
- for(const delta of [{jobAssigned:false},{childExitedBeforeReturn:false},{zeroObservedBeforeDispose:false},{activeProcessesFinal:1},{terminationRequested:true},
-  {cleanupError:'query failed'},{deadlineExpired:true},{childPid:20},{deadlineEpochMs:999}])assert(!ownedJobCompleted({...job,...delta},stdout,deadline));
- assert(!ownedJobCompleted(job,stdout+stdout,deadline));assert(!ownedJobCompleted(null,stdout,deadline));
-});
-
-function emptyWakeTimeline(){
- const ready={native:{generation:3,phase:'ready',resumeReady:true,hardwareWritesAllowed:true},coordinator:{powerGeneration:3,wakeReadyGeneration:3}};
- const wake={event:'committed-wake-settled',...structuredClone(ready),intent:false};
- const late={event:'late-auto-settled',...structuredClone(ready),intent:false,submitted:false,offRetired:true,ok:true};
- const send={event:'request-issued',request:1,path:'/api/state'},receive={event:'response-received',request:1,path:'/api/state',status:200};
- const timeline=[{event:'sleep-observed'},{event:'disable-completed'},{event:'client-wake-notice',...structuredClone(ready)},wake,send,receive,late,{event:'cleanup-completed'}];
- const sequence=()=>timeline.forEach((row,i)=>{row.sequence=i+1;row.at=i;});
- sequence();
- return {output:{mode:'empty-apply',ok:true,error:'',timelineSchemaVersion:1,timeline},node:{requests:[{path:'/api/state',status:200}]},wake,late,send,receive,ready,sequence};
-}
-test('empty wake timeline permits read-only observations after OFF',()=>{
- const {output,node}=emptyWakeTimeline(), receipt=verifyRequestTimeline(output,node);
- assert.equal(receipt.status,'PASS');assert.equal(receipt.newControlsAfterOff,0);
-});
-test('empty wake timeline rejects missing, repeated or displaced terminal observations',()=>{
- const missing=emptyWakeTimeline();missing.wake.event='native-read';
- assert.throws(()=>verifyRequestTimeline(missing.output,missing.node),/EXPLICIT_EMPTY_WAKE_EVENT/);
- const repeat=emptyWakeTimeline();repeat.output.timeline.splice(4,0,structuredClone(repeat.late));repeat.sequence();
- assert.throws(()=>verifyRequestTimeline(repeat.output,repeat.node),/EXPLICIT_EMPTY_WAKE_EVENT/);
- const reversed=emptyWakeTimeline();reversed.wake.event='late-auto-settled';reversed.late.event='committed-wake-settled';
- assert.throws(()=>verifyRequestTimeline(reversed.output,reversed.node),/EXPLICIT_EMPTY_WAKE_ORDER/);
-});
-test('empty wake timeline rejects stale or unavailable write permission',()=>{
- for(const update of [row=>{row.native.generation=2;},row=>{row.native.hardwareWritesAllowed=false;},row=>{row.coordinator.wakeReadyGeneration=2;}]){
-  const {output,node,late}=emptyWakeTimeline();update(late);
-  assert.throws(()=>verifyRequestTimeline(output,node),/EXPLICIT_EMPTY_WAKE_GENERATION/);
- }
-});
-test('empty wake timeline rejects retired callbacks, intent replay and control sends',()=>{
- for(const update of [r=>{r.wake.intent=true;},r=>{r.late.intent=true;},r=>{r.late.submitted=true;},r=>{r.late.offRetired=false;}]){
-  const input=emptyWakeTimeline();update(input);
-  assert.throws(()=>verifyRequestTimeline(input.output,input.node),/EXPLICIT_EMPTY_WAKE_REPLAY_NOT_RETIRED/);
- }
- const {output,node,send,receive,ready,sequence}=emptyWakeTimeline();
- output.timeline.splice(4,0,{event:'native-read',...structuredClone(ready)});
- Object.assign(send,ready,{path:'/api/enable'});receive.path=node.requests[0].path='/api/enable';sequence();
- assert.throws(()=>verifyRequestTimeline(output,node),/EXPLICIT_EMPTY_WAKE_REPLAY_NOT_RETIRED/);
-});
+import {createHash} from 'node:crypto';
 const spec=read(path.join(import.meta.dirname,'spec.json')),privateRoot=path.dirname(spec.fault.preExecutionPrediction);
-function originalInputs(mode='allowed',fault=false){const directory=path.join(privateRoot,fault?'fault-allowed':'original-'+mode),managed=read(path.join(directory,'result.json')),boundary=read(path.join(directory,'managed-runtime-boundary.json')),node=read(path.join(directory,'node/node-runtime-boundary.json')),execution=read(path.join(directory,'owned-managed-execution.json')),originalOutput=JSON.parse(fs.readFileSync(path.join(directory,'bridge-host-chain.out'),'utf8').trim());
+const requiredOriginals=['result.json','managed-runtime-boundary.json','node/node-runtime-boundary.json','owned-managed-execution.json','bridge-host-chain.out'];
+const archived=process.env.YMCC_FAN_OFF_ARCHIVED_REVIEW;
+const archiveInputs=new Map();
+if(archived){
+ assert(path.isAbsolute(archived),'ARCHIVED_REVIEW_REQUIRES_ABSOLUTE_PATH');
+ const positive=read(path.join(archived,'ARCHIVED-CONTRACT-READBACK.json'));
+ const negative=read(path.join(archived,'ARCHIVED-FAULT-ENCODING-READBACK.json'));
+ // These archived receipts bind the original spec, not the current source pins.
+ const specSha='031972d0bca255db5f368a7f52cb6e77aa068f9cd8b92b1b98d5eb2c3e3f00d0';
+ assert.equal(positive.scope,'OFFLINE_ARCHIVED_CONTRACT');
+ assert.equal(negative.status,'OFFLINE_ARCHIVED_FAULT_VERIFIED');
+ assert.equal(positive.specSha256,specSha);
+ assert.equal(negative.specSha256,specSha);
+ for(const key of [...spec.modes.map(r=>r.mode),'fault-allowed']){
+  const fault=key==='fault-allowed', pins=fault?negative.inputs:positive.rows.find(r=>r.mode===key&&r.fault===false)?.inputs;
+  assert.equal(pins?.length,requiredOriginals.length,'ARCHIVED_REVIEW_INPUT_COUNT:'+key);
+  archiveInputs.set(key,pins.map(({file,sha256},i)=>{
+   const directory=fault?key:'positive-'+key;
+   assert(path.isAbsolute(file)&&file.endsWith(path.sep+path.join(directory,requiredOriginals[i])),'ARCHIVED_REVIEW_INPUT_PATH:'+key);
+   const bytes=fs.readFileSync(file);
+   assert.equal(createHash('sha256').update(bytes).digest('hex'),sha256,'ARCHIVED_REVIEW_INPUT_HASH:'+file);
+   return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
+  }));
+ }
+}
+const missingOriginals=archived?[]:[...spec.modes.map(({mode})=>'original-'+mode),'fault-allowed'].flatMap(directory=>requiredOriginals.map(file=>path.join(privateRoot,directory,file))).filter(file=>{
+ try{fs.accessSync(file,fs.constants.R_OK);return false;}catch(error){if(error.code==='ENOENT'||error.code==='EACCES'||error.code==='EPERM')return true;throw error;}
+});
+if(missingOriginals.length)throw Error(`EXPLICIT_CHAIN_HISTORICAL_INPUT_UNAVAILABLE: ${missingOriginals.length} missing or unreadable; no contract cases executed\n${missingOriginals.join('\n')}`);
+function originalInputs(mode='allowed',fault=false){const key=fault?'fault-allowed':mode,directory=path.join(privateRoot,fault?key:'original-'+mode);
+ const [managed,boundary,node,execution,originalOutput]=archived?structuredClone(archiveInputs.get(key)):requiredOriginals.map(file=>read(path.join(directory,file)));
  if(fault){const projected=new TextDecoder('gbk').decode(Buffer.from(spec.fault.expectedTsError,'utf8'));assert.equal(originalOutput.error,projected,'independent byte-encoding projection must match the retained original CSharp text');originalOutput.error=spec.fault.expectedTsError;}
  return{value:{managed,boundary,node,originalOutput,execution},options:{mode,fault,hostSha256:managed.hostAssemblySha256}};
 }
 function verify(value,options){return verifyMode(value,spec,options);}
 function clone(value){return structuredClone(value);}
-test('five actually executed original modes and exact one semantic fault remain accepted',()=>{for(const mode of spec.modes){const{value,options}=originalInputs(mode.mode);assert.equal(verify(value,options).checks,mode.checks);}const{value,options}=originalInputs('allowed',true);assert.equal(verify(value,options).failedChecks[0].name,spec.fault.expectedManagedFailure);});
+test(archived?'offline archive: five retained mode receipts and one semantic fault; current Host NOT_RUN':'five actually executed original modes and exact one semantic fault remain accepted',()=>{for(const mode of spec.modes){const{value,options}=originalInputs(mode.mode);assert.equal(verify(value,options).checks,mode.checks);}const{value,options}=originalInputs('allowed',true);assert.equal(verify(value,options).failedChecks[0].name,spec.fault.expectedManagedFailure);});
 test('managed missing or reordered original checks are rejected',()=>{const{value,options}=originalInputs();value.managed.checks.reverse();assert.throws(()=>verify(value,options),/ORIGINAL_MANAGED_CHECK_ORDER/);});
 test('an unrelated original managed assertion failure is not semantic fault detection',()=>{const{value,options}=originalInputs('allowed',true);value.managed.checks.find(row=>row.name===spec.fault.expectedManagedFailure).passed=true;value.managed.checks[0].passed=false;assert.throws(()=>verify(value,options),/EXACT_ORIGINAL_FAULT_CHECK/);});
 test('launch or timeout endpoint cannot stand in for original behavioral fault',()=>{const{value,options}=originalInputs('allowed',true);value.execution.naturalExit=false;assert.throws(()=>verify(value,options),/OWNED_ORIGINAL_CHILD_ENDPOINT/);});

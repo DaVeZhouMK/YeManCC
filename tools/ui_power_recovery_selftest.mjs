@@ -26,7 +26,7 @@ for(let i=2;i<process.argv.length;i++){
 }
 assert(!trainerSequenceCase||trainerSequenceOnly,'Trainer sequence case requires its scope');
 assert(!trainerSequenceOnly||!uiOnly&&!hardeningOnly&&!readyAdmissionOnly&&!diagnosticsOnly,'Selections are mutually exclusive');
-assert(trainerSequenceCase===null||['scope','read-newer','read-missing','read-suspended','read-merged-ready','held-launch','held-recovery','cycles','reentrant'].includes(trainerSequenceCase),'Unknown trainer notification case');
+assert(trainerSequenceCase===null||['scope','read-newer','read-missing','read-suspended','read-merged-ready','held-launch','held-recovery','cycles','reentrant','hidden-document','cached-document-owner-replaced'].includes(trainerSequenceCase),'Unknown trainer notification case');
 assert(!notificationScopeOnly||!trainerSequenceOnly&&!uiOnly&&!hardeningOnly&&!readyAdmissionOnly&&!diagnosticsOnly,'Selections are mutually exclusive');
 const {build:sourceBuild,receipt}=observeUiPowerBuilds(root);let publicGraphSerial=0;
 const build=async options=>{
@@ -36,7 +36,7 @@ const build=async options=>{
  const result=await sourceBuild({...options,metafile:true,plugins});const directory=process.env.YMCC_PUBLIC_POWER_GRAPH_DIR;fs.mkdirSync(directory,{recursive:true});const stem=path.join(directory,String(++publicGraphSerial).padStart(4,'0'));
  fs.writeFileSync(stem+'.cjs',result.outputFiles[0].text,{flag:'wx'});fs.writeFileSync(stem+'.metafile.json',JSON.stringify(result.metafile,null,2),{flag:'wx'});fs.writeFileSync(stem+'.ports.json',JSON.stringify({substitutions},null,2),{flag:'wx'});return result;
 };
-if(notificationScopeOnly){const checks=[];const coverage=await runSharedPowerCases({root,build,selection:'notification-scope',test:async(name,fn)=>{await fn();checks.push(name);}});const result={pass:true,checks,coverage};if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-notification-scope.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));process.exit(0);}
+if(notificationScopeOnly){const checks=[];const coverage=await runSharedPowerCases({root,build,selection:'notification-scope',test:async(name,fn)=>{await fn();checks.push(name);}});const result={pass:true,checks,coverage,observedBuilds:receipt()};if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-notification-scope.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));process.exit(0);}
 if(trainerSequenceOnly){
  const checks=[],started=performance.now();
  const {runTrainerNotificationSequenceCases}=await import('./fixtures/game_trainer_recovery_fixture.mjs');
@@ -87,11 +87,15 @@ if(hardeningOnly||readyAdmissionOnly){
   await runTrainerPowerHardeningCases({test});
   const expectRejected=async(name,run,expected)=>{let error;try{await run();}catch(e){error=e;}assert.equal(error?.code,'ERR_ASSERTION',name+' must fail a behavioral assertion');assert.match(error.message,expected);negatives.push({name,rejected:true,assertion:error.message});console.log('EXPECTED_REJECTION '+name);};
   const source=fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8');
-  const needle="if(admitted&&(!event||freshFact||settlesScopedRead)){";assert(source.includes(needle));
+  const needle="if(admitted&&!metadataOnlyDirectReady&&(!event||freshFact||settlesScopedRead)){";assert(source.includes(needle));
   await expectRejected('settle nonReady reconciliation demand as Ready',()=>runSharedPowerCases({root,build,selection:'hardening',powerSource:source.replace(needle,'if(!event||freshFact){'),test:async(_name,fn)=>fn()}),/known nonReady must retain exactly one retry/);
   const trainer=fs.readFileSync(path.join(root,'src/bridge/trainerLifecycle.ts'),'utf8');
   const guard='if (recoveryPending) return; // Only this recovery\'s fresh read may resume trainer work.';assert(trainer.includes(guard));
-  await expectRejected('remove trainer fresh-read gate',()=>runTrainerPowerHardeningCases({lifecycleSource:trainer.replace(guard,''),test:async(name,fn)=>{if(name.includes('publication during recovery'))await fn();}}),/publication cannot resume Auto before authoritative read/);
+  const notifyGuard="function notifyReady(callbacks = readyObservers): void {\n  if (documentState !== 'active' || recoveryPending) return;";
+  const trainerNormalized=trainer.replaceAll('\r\n','\n');
+  assert.equal(trainerNormalized.split(notifyGuard).length,2,'one trainer Ready fanout guard');
+  const trainerWithoutRecoveryFence=trainerNormalized.replace(guard,'').replace(notifyGuard,notifyGuard.replace(' || recoveryPending',''));
+  await expectRejected('remove trainer fresh-read fence from publication and fanout',()=>runTrainerPowerHardeningCases({lifecycleSource:trainerWithoutRecoveryFence,test:async(name,fn)=>{if(name.includes('publication during recovery'))await fn();}}),/publication cannot resume Auto before authoritative read/);
   assert.deepEqual(pin(),before,'source drift during directed execution');assert.equal(checks.length,7);assert.equal(negatives.length,2);
   const result={pass:true,selection:'hardening-only',checks,negatives,legacy14Executed:0,legacy27Executed:0,sourceHashes:before,elapsedMs:performance.now()-started,scope:'Actual shared source, trainer lifecycle, Auto and Recovery; inert IPC/files/DOM/logical time; no system or product operations'};
   if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-hardening.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));
@@ -159,9 +163,22 @@ await test('managed legacy resumed cannot bypass native suspended state',async()
 await test('missing all transition notifications still reconciles a newer native generation',async()=>{const f=await fixture();await f.suspend(2);f.port.state=ready(3);await f.event('ipc:window.shown');await f.nextRead();assert.equal(f.life.isUiVisible(),true);assert.equal(f.life.getUiVisibilityState().powerGeneration,3);});
 await test('root unmount invalidates held read and removes reconciliation ownership',async()=>{const f=await fixture();await f.suspend(2);f.port.state=ready(2);f.port.hold=true;await f.event('ipc:window.shown');await f.nextRead();f.reader.stop();await f.release();assert.equal(f.life.isUiVisible(),false);const count=f.calls.length;await f.event('ipc:window.focus');await f.advance(60000);assert.equal(f.calls.length,count);assert.equal(f.handlers.size,0);assert.equal(f.timers.size,0);});
 
-assert.equal(cases.length,27,'the directed UI subset is exactly the original 27 cases');
+assert.equal(cases.length,27,'the original UI cases remain intact');
+for(const viaSetter of [false,true])await test('native show reconciles fully missed boundaries '+(viaSetter?'via App setter':'via window event'),async()=>{
+ const f=await fixture();
+ if(viaSetter)f.life.setNativeWindowVisible(false);else await f.event('ipc:window.hidden');
+ assert.equal(f.document.visibilityState,'visible');
+ assert.equal(f.calls.length,1,'hidden window must not trigger a power read');
+ f.port.state=ready(2);
+ if(viaSetter)f.life.setNativeWindowVisible(true);else await f.event('ipc:window.shown');
+ await flush();await f.nextRead();
+ assert.equal(f.life.getUiVisibilityState().powerGeneration,2,'show must refresh the stale cached Ready');
+ f.life.setNativeWindowVisible(true);
+ await flush();
+ assert.equal(f.calls.length,2,'repeating the visible setter must not add a read');
+});
 const sharedPowerCoverage=uiOnly?{executed:false,cases:0,status:'NOT_RUN_DIRECTED_UI_SELECTION'}:await runSharedPowerCases({root,build,test});
-assert.equal(cases.length,uiOnly?27:47,'default and directed selections are mutually exclusive');
+assert.equal(cases.length,uiOnly?29:49,'default and directed selections are mutually exclusive');
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const semanticChanges=[
  {original:'native Ready without inputReady cannot reopen the renderer',current:'native Ready without inputReady displays UI without hardware authorization',basis:'User authorized system Ready and device inputReady separation; UI presentation is not a hardware capability.'},
@@ -169,6 +186,6 @@ const semanticChanges=[
  {original:'failed native read waits for another existing edge',current:'failed native read observes capped backoff despite existing-edge storms',basis:'Shared source owns 1/2/5/15/30-second retry; ordinary focus cannot bypass it.'},
  {original:'H5 legacy events work without a native reader',current:'H5 without a common subscription does not consume raw power events',basis:'Only the shared source consumes system power; unsubscribed H5 cannot invent system transitions.'}
 ];
-const result={pass:true,cases:cases.length,checks:cases,selection:{mode:uiOnly?'ui-consumers-only':'default',uiCases:27,sharedCases:uiOnly?0:20},scope:'Actual UI consumer and shared source together; only ipc.invoke/on, DOM and logical clock mocked; no hardware or system sleep',semanticChanges,sharedPowerCoverage,sourceHashes:{'src/bridge/uiLifecycle.ts':sha(source),'src/App.vue':sha(app),'src/bridge/powerLifecycleState.ts':sha(sharedBytes),'tools/fixtures/ui_shared_power_cases.mjs':sha(fs.readFileSync(path.join(root,'tools/fixtures/ui_shared_power_cases.mjs'))),'tools/ui_power_recovery_selftest.mjs':sha(fs.readFileSync(import.meta.filename))}};
+const result={pass:true,cases:cases.length,checks:cases,selection:{mode:uiOnly?'ui-consumers-only':'default',uiCases:29,sharedCases:uiOnly?0:20},scope:'Actual UI consumer and shared source together; only ipc.invoke/on, DOM and logical clock mocked; no hardware or system sleep',semanticChanges,sharedPowerCoverage,sourceHashes:{'src/bridge/uiLifecycle.ts':sha(source),'src/App.vue':sha(app),'src/bridge/powerLifecycleState.ts':sha(sharedBytes),'tools/fixtures/ui_shared_power_cases.mjs':sha(fs.readFileSync(path.join(root,'tools/fixtures/ui_shared_power_cases.mjs'))),'tools/ui_power_recovery_selftest.mjs':sha(fs.readFileSync(import.meta.filename))}};
 result.observedBuilds=receipt();
 if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-recovery.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));

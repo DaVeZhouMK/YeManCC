@@ -23,7 +23,13 @@ namespace YeMan.Setup {
   internal virtual bool Admin {get{return Native.IsAdmin;}}
   internal virtual SystemObservation Compatibility(){return Native.SystemSupport();}
   internal virtual IDefenderClient Defender {get{return new WindowsDefenderClient();}}
-  internal virtual void ClosePrograms(string root,Action<string> log){InstalledProcesses.Close(root,string.Equals(root,Root,StringComparison.OrdinalIgnoreCase),log);}
+  internal virtual void ConfirmCoreExit(string root,Action<string> log){InstalledProcesses.CloseCoreForInstall(root,log);}
+  internal virtual void ClosePrograms(string root,Action<string> log){
+   bool core=string.Equals(root,Root,StringComparison.OrdinalIgnoreCase);
+   if(core)ConfirmCoreExit(root,log);
+   InstalledProcesses.Close(root,core,log,skipCoreMain:core);
+   if(core)ConfirmCoreExit(root,log); // Catch a restart while accessory processes were closing.
+  }
   internal virtual string Work(){return Engine.SecureWork(Parent);}
   internal virtual void AssertDirectory(string path){WorkSecurity.AssertDirectory(path);}
   internal virtual void AssertFile(string path){WorkSecurity.AssertFile(path);}
@@ -60,7 +66,71 @@ namespace YeMan.Setup {
    if(!core)return SafeFiles.Under(image,root);
    return SafeFiles.Under(image,Path.Combine(root,"YeManCC"))||SafeFiles.Under(image,Path.Combine(root,"PowerControl"))||string.Equals(Path.Combine(root,"启动YeManCC.exe"),image,StringComparison.OrdinalIgnoreCase);
   }
-  internal static void Close(string root,bool core,Action<string> log,bool graceful=false,ISet<string> ownedFiles=null) {
+  internal static bool IsSteamShortcutImage(string root,string image) {
+   return string.Equals(Path.GetFullPath(Path.Combine(root,MaintenanceRegistration.SteamShortcutImage)),image,StringComparison.OrdinalIgnoreCase);
+  }
+  internal static void RequireSteamShortcutIdle(string root) {
+   string expected=Path.GetFullPath(Path.Combine(root,MaintenanceRegistration.SteamShortcutImage));
+   SafeFiles.NoLinks(expected);
+   if(!File.Exists(SafeFiles.IoPath(expected)))return;
+   const string busy="请先退出通过 Steam 快捷方式启动的游戏，再更新 YeManCC";
+   var processes=Process.GetProcessesByName(Path.GetFileNameWithoutExtension(expected));
+   try {
+    foreach(var process in processes) {
+     IntPtr handle=OpenProcess(QueryLimited|Synchronize,false,process.Id);
+     if(handle==IntPtr.Zero) {
+      if(Marshal.GetLastWin32Error()==87)continue; // The enumerated PID no longer exists.
+      throw new InstallTargetBusyException(busy);
+     }
+     try {
+      if(WaitForSingleObject(handle,0)==Signaled)continue;
+      var image=new StringBuilder(32768);int length=image.Capacity;
+      if(!QueryFullProcessImageName(handle,0,image,ref length)) {
+       if(WaitForSingleObject(handle,0)==Signaled)continue;
+       throw new InstallTargetBusyException(busy);
+      }
+      if(string.Equals(expected,image.ToString(),StringComparison.OrdinalIgnoreCase)&&WaitForSingleObject(handle,0)!=Signaled)
+       throw new InstallTargetBusyException(busy);
+     } finally {CloseHandle(handle);}
+    }
+   } finally {foreach(var process in processes)process.Dispose();}
+  }
+  internal static void CloseCoreForInstall(string root,Action<string> log) {
+   if(!Directory.Exists(root))return;
+   RequireSteamShortcutIdle(root);
+   string expected=Path.GetFullPath(Path.Combine(root,MaintenanceRegistration.MainImage));
+   SafeFiles.NoLinks(expected);
+   var clock=Stopwatch.StartNew();
+   // Only the exact installed main image is a hard gate. Accessories and
+   // same-name executables elsewhere retain their existing independent policy.
+   for(int pass=0;pass<2;++pass) {
+    bool found=false;
+    var processes=Process.GetProcessesByName(Path.GetFileNameWithoutExtension(expected));
+    try {
+     foreach(var process in processes) {
+      IntPtr handle=OpenProcess(Terminate|QueryLimited|Synchronize,false,process.Id);
+      bool mayTerminate=handle!=IntPtr.Zero;
+      if(!mayTerminate)handle=OpenProcess(QueryLimited|Synchronize,false,process.Id);
+      if(handle==IntPtr.Zero)continue;
+      try {
+       var image=new StringBuilder(32768);int length=image.Capacity;
+       if(!QueryFullProcessImageName(handle,0,image,ref length)||!string.Equals(expected,image.ToString(),StringComparison.OrdinalIgnoreCase))continue;
+       if(WaitForSingleObject(handle,0)==Signaled)continue;
+       if(pass>0)throw new InstallTargetBusyException("YeManCC 已重新启动，请完全退出后重试");
+       found=true;
+       if(RequestExit(process.Id)&&WaitForSingleObject(handle,(uint)Math.Max(0,12000-clock.ElapsedMilliseconds))==Signaled)continue;
+       if(WaitForSingleObject(handle,0)==Signaled)continue;
+       if(mayTerminate)TerminateProcess(handle,0);
+       if(WaitForSingleObject(handle,(uint)Math.Max(0,15000-clock.ElapsedMilliseconds))!=Signaled)
+        throw new InstallTargetBusyException("无法确认 YeManCC 已退出，请完全退出后重试");
+       log("已关闭 YeManCC 主程序");
+      }finally{CloseHandle(handle);}
+     }
+    }finally{foreach(var process in processes)process.Dispose();}
+    if(!found)return;
+   }
+  }
+  internal static void Close(string root,bool core,Action<string> log,bool graceful=false,ISet<string> ownedFiles=null,bool skipCoreMain=false) {
    // Identify processes on the same handle used to terminate, never by name alone.
    if(!Directory.Exists(root))return;
    SafeFiles.NoLinks(root);
@@ -78,6 +148,8 @@ namespace YeMan.Setup {
      try {
       var path=new StringBuilder(1024);int length=path.Capacity;
       if(!QueryFullProcessImageName(handle,0,path,ref length)||!OwnsImage(root,core,path.ToString()))continue;
+      if(core&&IsSteamShortcutImage(root,path.ToString()))continue;
+      if(skipCoreMain&&string.Equals(path.ToString(),Path.Combine(root,MaintenanceRegistration.MainImage),StringComparison.OrdinalIgnoreCase))continue;
       if(ownedFiles!=null&&!ownedFiles.Contains(path.ToString().Substring(root.Length+1)))continue;
       if(WaitForSingleObject(handle,0)!=Timeout)continue;
       try{SafeFiles.NoLinks(path.ToString());}catch(UnsafeInstallPathException){continue;}

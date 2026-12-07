@@ -3,7 +3,7 @@
 归属：**YMCC 自行适配**。风扇和专用按键共用 `ymcc.device.GPDWinMax3` / `YeManCC.SourceDevices.GPDWinMax3`，由 `GPD / G1638-01` 精确识别。已接主线源码，物理转速、OEM 交还和按键帧待真机确认。
 
 - 风扇消费：[固定来源目录](PinnedFanSourceCatalog.cs)，参照 GPDTool v1.67，自有风扇会话，复用现有传输与唯一睡眠协调层。关控制时清零已经发出调速命令的通道；独立记录写入回执和终端关闭，不用未经证明的 duty 回读挡住恢复，也不称已确认物理归还。
-- 专用键消费：[GPD V2 输入绑定](HcOemInputCapabilityBinding.h)，首批只做 L4/R4；和风扇共用机型身份，输入与风扇分开验收。Win5 的其他能力不继承；不按 CPU、营销名称或通用外接 HID 放行。
+- 专用键消费：[GPD V2 输入绑定](HcOemInputCapabilityBinding.h)。同一机型登记下已接入 L4、R4、鼠标/手柄切换、Home、Keyboard；输入和风扇分开验收。Win5 的 Menu/Guide 不继承；不按 CPU、营销名称或通用外接 HID 放行。
 
 ## 现场与当前能力库
 

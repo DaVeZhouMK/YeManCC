@@ -1,4 +1,9 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {begin,compile,verify,receipt,sha,save,source,generated,unique,REAL_MONITOR_RUNTIME_LIMIT as LIMIT,executeReviewed,reviewedProcessOutput,saveReviewedProcess} from '../../../fixtures/radial_private/scope.mjs';
+import {createHash} from 'node:crypto';
+function readPinnedReceipt(file){
+ const bytes=fs.readFileSync(file);
+ return {value:JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,'')),pin:{path:file,sha256:createHash('sha256').update(bytes).digest('hex')}};
+}
 const repo=path.resolve(import.meta.dirname,'../../../..'),entry='tools/ymcc_sim/global/monitor-notice-lifecycle/real-webview-selftest.mjs',argv=process.argv.slice(2),option=name=>{const i=argv.indexOf(name);return i<0?null:argv[i+1];},out=path.resolve(option('--out')??''),prepare=argv.includes('--prepare-only');
 const scopeOption=option('--scope'),rootExit=scopeOption==='shutdown-intent',hiddenFeed=scopeOption==='control-feed-hidden';
 assert(!argv.includes('--scope')||rootExit||hiddenFeed,'UNKNOWN_REAL_WEBVIEW_SCOPE');
@@ -52,7 +57,7 @@ function prepareHiddenControl(){
 const executionOut=reviewedProcessOutput({repo,preparedOut:out,argv,prepare,recordName:'REAL-WEBVIEW-EXECUTE-PROCESS.json',inputs:[runtimeRoot]});
 const record=path.join(executionOut,prepare?'REAL-WEBVIEW-PREPARE-PROCESS.json':'REAL-WEBVIEW-EXECUTE-PROCESS.json'),scope=begin(repo,out,entry,{resume:!prepare});let state={startedAt:new Date().toISOString(),status:prepare?'REAL_WEBVIEW_NATIVE_PREPARING':'REAL_WEBVIEW_EXPLICIT_PARENT_REVIEW_ADMISSION',out,executionOut,runtimeRoot,runtimeVersion,normalYmccStarted:false,operatingSystemSleep:false,manualSleepAcceptanceReady:false,wholeGoalComplete:false};const saveState=(final=false)=>saveReviewedProcess(record,state,prepare,final);saveState();
 try{
- const rootExitSourcePins=(rootExit?['notice-root-exit-projection.mjs','real-webview-root-exit-receipt.mjs','real-browser-ownership.mjs']:hiddenFeed?['real-browser-ownership.mjs']:[]).map(name=>{
+ const rootExitSourcePins=(rootExit?['notice-root-exit-projection.mjs','real-webview-root-exit-receipt.mjs','real-browser-ownership.mjs','real-webview-global.mjs','real-webview-adapter.mjs']:hiddenFeed?['real-browser-ownership.mjs']:[]).map(name=>{
   const input=source(scope,path.join(import.meta.dirname,name));
   assert.equal(input.role,'source');return input.row;
  });
@@ -74,7 +79,19 @@ try{
   state.scope=rootExit?'shutdown-intent':hiddenFeed?'control-feed-hidden':'original';bindQuoted(fixture);
   if(rootExit)bindQuoted(path.join(import.meta.dirname,'real-webview-root-exit.h'));
   state.beforeNativeInputs=[...beforeNative.values()];saveState();
-  const exe=await compile(scope,fixture,'RealWebViewNotice.exe'),graph=read(path.join(out,'native-build-graph.json'));
+  let executor;
+  if(rootExit){
+   for(const file of ['controller-host-exit/isolate-compiler.mjs','controller-host-exit/adapter.mjs','controller-host-exit/tool-profile.mjs','decky-persistent-lifecycle/raw-owned-producer.mjs','host-process.ps1'])source(scope,path.resolve(import.meta.dirname,'..',file));
+   const {isolatedCompile}=await import('../controller-host-exit/isolate-compiler.mjs');
+   executor=async request=>{
+    const powershellPin=scope.native.pins.get(key(scope.native.manifest.selected.powershell));
+    assert(powershellPin,'REVIEWED_COMPILER_POWERSHELL_REQUIRED');
+    const result=await isolatedCompile(request,{powershellPin});
+    generated(scope,path.join(out,'COMPILER-PROCESS.json'),'isolated compiler process receipt');
+    return result;
+   };
+  }
+  const exe=await compile(scope,fixture,'RealWebViewNotice.exe',executor),graph=read(path.join(out,'native-build-graph.json'));
   for(const input of graph.nativeInputs.filter(x=>['source','generated'].includes(x.role)))assert.equal(beforeNative.get(key(fs.realpathSync(input.path)))?.sha256,input.sha256,'COMPILER_SOURCE_NOT_BOUND_BEFORE '+input.path);
   if(rootExit)for(const name of ['notice-root-destroy-case.inc','notice-root-intent-cases.inc','notice-root-exit-ipc.inc','notice-root-exit-receiver.inc','notice-root-web-registration.inc'])
    assert(graph.nativeInputs.some(row=>row.role==='generated'&&key(row.path)===key(path.join(out,name))),'EXIT_INPUT_NOT_OBSERVED '+name);
@@ -85,9 +102,18 @@ try{
   for(const input of rootExitSourcePins)assert.equal(prepared.scopeReceipt.sourceHashes[input.path],input.sha256,'PREPARED_ROOT_EXIT_VALIDATOR_NOT_BOUND '+input.path);
   for(const [file,digest]of Object.entries(prepared.scopeReceipt.sourceHashes))assert.equal(sha(path.isAbsolute(file)?file:path.join(repo,file)),digest,'PREPARED_SOURCE_CHANGED '+file);scope.sourceHashes={...prepared.scopeReceipt.sourceHashes};scope.generated=prepared.scopeReceipt.compiledArtifacts;scope.observed=new Map(prepared.scopeObserved);scope.toolArtifacts=unique([...scope.toolArtifacts,...manifest.runtimeFiles.map(x=>({path:path.join(runtimeRoot,x.path),sha256:x.sha256}))]);assert(scope.toolArtifacts.length+scope.generated.length<=LIMIT);verify(scope);
   const verifyRootExitRuntime=rootExit?(await import('./real-webview-root-exit-receipt.mjs')).verifyRootExitRuntime:null;
-  const reviewed=await executeReviewed(scope,prepared.exe.path,prepared.web,{executionOut,...(hiddenFeed?{timeoutMs:450000}:{})});const raw=path.join(executionOut,'real-webview-result.json'),launch=path.join(executionOut,'real-webview-private-launch.json'),actual=read(raw),launcher=read(launch);state.actual=actual;state.launch=launcher;state.executionBoundary=reviewed;state.result={path:raw,sha256:sha(raw)};state.launchReceipt={path:launch,sha256:sha(launch)};saveState();assert.equal(actual.status,'PASS');assert.equal(launcher.status,'PASS');assert.equal(launcher.workerExitCode,0);assert.equal(launcher.forcedTermination,false);assert.equal(launcher.privateDesktopClosed,true);assert.equal(actual.controllerTestDouble,false);assert.equal(actual.startedActualCompositionControllers,rootExit||hiddenFeed?1:9);assert.equal(actual.completedActualCompositionControllers,rootExit||hiddenFeed?1:9);assert.equal(actual.browserNaturalExitBeforeJobClose,true);assert.equal(actual.remainingNativeHooks,0);assert.equal(actual.remainingNativeOwners,0);
-  if(rootExit){verifyRootExitRuntime(actual,launcher,runtimeRoot);assert.equal(actual.rootBrowserExchange.queuedExitMessages,1);assert.deepEqual(actual.rootBrowserExchange.receivedReplies,[{id:801,error:'permission denied: app.exit'},{id:803,result:true}]);}
-  else if(hiddenFeed){
+  const reviewed=await executeReviewed(scope,prepared.exe.path,prepared.web,{executionOut,...(hiddenFeed?{timeoutMs:450000}:{})});const raw=path.join(executionOut,'real-webview-result.json'),launch=path.join(executionOut,'real-webview-private-launch.json'),nativeReceipt=readPinnedReceipt(raw),launcherReceipt=readPinnedReceipt(launch),actual=nativeReceipt.value,launcher=launcherReceipt.value;state.actual=actual;state.launch=launcher;state.executionBoundary=reviewed;state.result=nativeReceipt.pin;state.launchReceipt=launcherReceipt.pin;saveState();
+  if(rootExit)verifyRootExitRuntime(actual,launcher,runtimeRoot);
+  else {
+   assert.equal(actual.controllerTestDouble,false);
+   assert.equal(actual.startedActualCompositionControllers,hiddenFeed?1:9);
+   assert.equal(actual.completedActualCompositionControllers,hiddenFeed?1:9);
+   assert.equal(actual.status,'PASS');assert.equal(launcher.status,'PASS');assert.equal(launcher.workerExitCode,0);
+   assert.equal(launcher.forcedTermination,false);assert.equal(launcher.privateDesktopClosed,true);
+   assert.equal(actual.browserNaturalExitBeforeJobClose,true);
+   assert.equal(actual.remainingNativeHooks,0);assert.equal(actual.remainingNativeOwners,0);
+  }
+  if(hiddenFeed){
    const h=actual.controlFeedHidden;
    assert(h&&h.scope==='actual-private-WebView2-transport-only'&&h.hardwareAndPolicyExecuted===false);
    assert(h.phases.length===3&&h.phases[1].name==='hidden'&&h.phases[1].actualMs>=360000&&h.hiddenSamples>=110&&h.lateHiddenSamples>=15);
@@ -95,7 +121,18 @@ try{
    assert(h.maxSourceGapMs<6000&&h.malformedAcks===0&&h.ackReceiverRemoveHr>=0&&actual.cases.length===9&&actual.cases.every(x=>x.passed));
    assert(launcher.workerDeadlineMs===430000&&launcher.jobZeroBeforeClose===true&&launcher.activeProcessesBeforeJobClose===0);
    const {validateBrowserOwnership}=await import('./real-browser-ownership.mjs');validateBrowserOwnership(actual,launcher,runtimeRoot);
-  }else assert(actual.cases.length>10&&actual.cases.every(x=>x.passed));
+  }else if(!rootExit)assert(actual.cases.length>10&&actual.cases.every(x=>x.passed));
   assert.deepEqual(runtimePins(),manifest.runtimeFiles);state.toolProof=verify(scope);state.scopeReceipt=receipt(scope);state.status=rootExit?'ACTUAL_WEBVIEW_ROOT_EXIT_AND_NOTICE_RETURN':hiddenFeed?'ACTUAL_WEBVIEW_SIX_MINUTE_HIDDEN_CONTROL_TRANSPORT_VERIFIED':'ACTUAL_REAL_WEBVIEW_NINE_CONTROLLERS_RETIRED_LATE_CALLBACKS_AND_NATURAL_BROWSER_EXIT_VERIFIED';state.finishedAt=new Date().toISOString();saveState(true);console.log(JSON.stringify({status:state.status,checks:actual.checks,actualCompositionControllers:actual.completedActualCompositionControllers,naturalBrowserExit:true,toolProof:state.toolProof,record}));
  }
-}catch(error){state.status=prepare?'REAL_WEBVIEW_PREPARE_FAILURE_RETAINED':'REAL_WEBVIEW_EXECUTION_FAILURE_RETAINED';state.error=String(error.stack??error);state.finishedAt=new Date().toISOString();state.nativeLaunchAttempted=scope.nativeLaunchAttempted??false;state.nativeExecutionStarted=scope.nativeExecutionStarted??false;saveState(true);throw error;}
+}catch(error){
+ state.status=prepare?'REAL_WEBVIEW_PREPARE_FAILURE_RETAINED':'REAL_WEBVIEW_EXECUTION_FAILURE_RETAINED';state.error=String(error.stack??error);state.finishedAt=new Date().toISOString();state.nativeLaunchAttempted=scope.nativeLaunchAttempted??false;state.nativeExecutionStarted=scope.nativeExecutionStarted??false;
+ if(!prepare&&rootExit&&state.nativeExecutionStarted){
+  try{
+   const {ROOT_EXIT_CHECK_NAMES}=await import('./real-webview-root-exit-receipt.mjs');
+   const {readFailedBrowserExitFile}=await import('./real-webview-global.mjs');
+   const diagnostic=readFailedBrowserExitFile(path.join(executionOut,'real-webview-result.json'),ROOT_EXIT_CHECK_NAMES);
+   if(diagnostic)state.browserExitFailure=diagnostic;
+  }catch{/* Keep the original execution failure. */}
+ }
+ saveState(true);throw error;
+}

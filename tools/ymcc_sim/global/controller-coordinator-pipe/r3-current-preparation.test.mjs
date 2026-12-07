@@ -70,6 +70,37 @@ test('strict Terminal29 parallel source bookends preserve compile authority',asy
  const opts=(name,more)=>({layout,actualToolFiles:[tool],receiptDirectory:path.join(authorizedBuildRoot,name),requireCurrentSource:true,parallelSource:true,...more});
  const read=(name,phase)=>JSON.parse(fs.readFileSync(path.join(authorizedBuildRoot,name,`authority-${phase}.json`),'utf8'));
  const parallel='parallel-primary-and-copy';
+ await t.test('compile witness preserves exact profile bytes without allowing live tool drift',async()=>{
+  const profile=path.join(primaryRoot,'tools/input_coordinator_terminal29_source_profile.mjs');
+  const original=Buffer.from([0xef,0xbb,0xbf,13,10]);
+  fs.writeFileSync(profile,original);
+  try{
+   const o=opts('profile-witness',{actualToolFiles:[profile],requireCurrentSource:false,parallelSource:false});
+   const token=beginCurrentCompileBatch(o);
+   const witness=read('profile-witness','before').compileProfileWitness;
+   assert.deepEqual(witness,{original:profile,path:path.join(o.receiptDirectory,'terminal29-source-profile.witness'),sha256:sha(original)});
+   assert.deepEqual(fs.readFileSync(witness.path),original);
+   fs.writeFileSync(profile,'changed');
+   assert.throws(()=>finishCurrentCompileBatch(token),/ACTUAL_TOOL_CHANGED/);
+   assert.equal(fs.existsSync(path.join(o.receiptDirectory,'authority-after.json')),false);
+   assert.deepEqual(fs.readFileSync(witness.path),original);
+  }finally{fs.unlinkSync(profile);}
+ });
+ await t.test('tool drift during opening Node proof refuses compile authority',async st=>{
+  const consumed=write(owner,'opening-tool.fixture','original'),o=opts('tool-open',{actualToolFiles:[consumed]});
+  const read=fs.readFileSync;
+  let injected=false;
+  st.mock.method(fs,'readFileSync',function(file,...args){
+   if(!injected&&file===binding.bindingManifestFile){
+    injected=true;
+    fs.writeFileSync(consumed,'changed during Node proof');
+   }
+   return read.call(this,file,...args);
+  });
+  await assert.rejects(beginCurrentCompileBatch(o),error=>error.message.includes('ACTUAL_TOOL_CHANGED:')&&error.message.includes(consumed));
+  assert.equal(injected,true);
+  assert.equal(fs.existsSync(o.receiptDirectory),false);
+ });
  await t.test('serial callers keep synchronous token and two complete checks',()=>{
   const token=beginCurrentCompileBatch(opts('serial',{parallelSource:false}));
   assert.equal(requireCurrentCompileBatch(token).sourceRoot,sourceRoot);
@@ -117,10 +148,11 @@ test('strict Terminal29 parallel source bookends preserve compile authority',asy
   assert.deepEqual(fs.readdirSync(o.receiptDirectory),['sentinel.txt']);
  });
  await t.test('tool bytes changed during finish cannot get a success receipt',async()=>{
-  const consumed=write(owner,'actual-tool.fixture','original'),o=opts('tool-close',{actualToolFiles:[consumed]});
+  const consumed=write(owner,'actual-tool.fixture','original'),removed=write(owner,'removed-tool.fixture','original'),o=opts('tool-close',{actualToolFiles:[consumed,removed]});
   const token=await beginCurrentCompileBatch(o),pending=finishCurrentCompileBatch(token);
   fs.writeFileSync(consumed,'changed');
-  await assert.rejects(pending,/ACTUAL_TOOL_CHANGED/);
+  fs.unlinkSync(removed);
+  await assert.rejects(pending,error=>error.message.includes('ACTUAL_TOOL_CHANGED:')&&error.message.includes(consumed)&&error.message.includes(removed+' (ENOENT)'));
   assert.deepEqual(fs.readdirSync(o.receiptDirectory),['authority-before.json']);
  });
 });

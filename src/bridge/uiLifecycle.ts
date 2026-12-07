@@ -87,8 +87,12 @@ function initialize(): void {
 }
 initialize();
 export function setNativeWindowVisible(visible: boolean): void {
-  initialize(); nativeWindowVisible = visible; emitIfChanged('window');
-  if (visible && !powerReady) requestNativePowerSnapshot();
+  initialize();
+  const shown = visible && !nativeWindowVisible;
+  nativeWindowVisible = visible;
+  emitIfChanged('window');
+  // App can synchronize visibility without delivering a window event to the shared source.
+  if (nativeWindowVisible && (shown || !powerReady)) requestNativePowerSnapshot();
 }
 export function onUiVisibilityChange(handler: (state: UiVisibilityState, source: UiVisibilitySource) => void): () => void {
   initialize();
@@ -115,24 +119,36 @@ export function startUiPowerReconciliation(
   }
   stopPowerRead?.();
   let stopped = false;
-  const release = onSharedPowerLifecycle(state => {
-    if (stopped) return;
-    powerGeneration = state.generation;
-    // Presentation follows system Ready; device input readiness is not a UI gate.
-    powerReady = isUiPowerReady(state);
-    if (powerReady && !documentVisible()) documentPowerReadNeeded = false;
-    emitIfChanged('power');
-  });
+  let subscribing = true;
+  let release: (() => void) | undefined;
   function reconcile(): void {
     if (!stopped) requestSharedPowerLifecycleReconcile('ui-lifecycle');
   }
   function stop(): void {
     if (stopped) return;
-    stopped = true; release();
+    stopped = true;
     if (requestPowerRead === reconcile) requestPowerRead = null;
     if (stopPowerRead === stop) stopPowerRead = null;
+    release?.();
   }
+  // Cached replay can synchronously replace this owner via a visibility listener.
   requestPowerRead = reconcile; stopPowerRead = stop;
-  reconcile();
+  try {
+    release = onSharedPowerLifecycle(state => {
+      if (stopped) return;
+      powerGeneration = state.generation;
+      // Presentation follows system Ready; device input readiness is not a UI gate.
+      powerReady = isUiPowerReady(state);
+      // The synchronous subscription replay can predate the hidden interval.
+      if (!subscribing && powerReady && !documentVisible()) documentPowerReadNeeded = false;
+      emitIfChanged('power');
+    });
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  subscribing = false;
+  if (stopped) release();
+  else reconcile();
   return { reconcile, stop };
 }

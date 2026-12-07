@@ -37,8 +37,18 @@ export function buildManagedFixture(out,options={}){
  const within=base=>{const rel=path.relative(base,out);return rel&&rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel);};
  const currentEvidenceRoot=options.evidenceRoot===undefined?null:path.resolve(options.evidenceRoot);
  if(currentEvidenceRoot){const roots=['../../../Build/Validation','../../../Testing/YMCC/Evidence'].map(n=>path.resolve(repo,n)),admitted=roots.some(root=>{const rel=path.relative(root,currentEvidenceRoot);return rel&&rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel);});need(path.isAbsolute(options.evidenceRoot)&&admitted&&fs.realpathSync(currentEvidenceRoot).toLowerCase()===currentEvidenceRoot.toLowerCase(),'Explicit current evidence root must be an existing owned Validation/Testing child');}
- need(within(evidenceRoot)||within(ownershipEvidenceRoot)||(currentEvidenceRoot&&within(currentEvidenceRoot)),'--out must be a new child of an authorized lifecycle evidence root');
- need(!fs.existsSync(out),'Fresh output required: '+out);fs.mkdirSync(out,{recursive:true});
+ const hasOwnershipOverride=options.ownershipEvidenceRoot!==undefined;
+ if(hasOwnershipOverride){
+  need(options.psOwnershipSelfTest&&path.isAbsolute(options.ownershipEvidenceRoot),'Explicit ownership evidence root requires the PS ownership fixture and an absolute path');
+  const root=path.resolve(options.ownershipEvidenceRoot);
+  need(fs.statSync(root,{throwIfNoEntry:false})?.isDirectory()&&fs.realpathSync(root).toLowerCase()===root.toLowerCase(),'Explicit ownership evidence root must be an existing canonical directory');
+  need(within(root)&&path.dirname(out).toLowerCase()===root.toLowerCase(),'--out must be a new direct child of the explicit ownership evidence root');
+ }else if(options.psOwnershipSelfTest){
+  need(within(ownershipEvidenceRoot),'--out must be a new child of the repo-relative ownership evidence root');
+ }else{
+  need(within(evidenceRoot)||within(ownershipEvidenceRoot)||(currentEvidenceRoot&&within(currentEvidenceRoot)),'--out must be a new child of an authorized lifecycle evidence root');
+ }
+ need(!fs.existsSync(out),'Fresh output required: '+out);fs.mkdirSync(out,{recursive:!hasOwnershipOverride});
  const commands=[];
  const declared=JSON.parse(fs.readFileSync(path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/toolchain-inputs.json'),'utf8').replace(/^\uFEFF/,''));
  const toolchain=relocatedToolchain(repo,options.toolchainRoot??declared.dotnetRoot);
@@ -57,6 +67,19 @@ export function buildManagedFixture(out,options={}){
  const source=read('InputHost/Program.cs'),host=path.join(repo,'InputHost');
  const generated=createOfflineHostFixture(out,host,true,{externalGameOutputHelper:true,externalGameFeedbackCatalog:true,
   ...(mandatoryPower?{powerBindingMode:'authenticated-native',externalProcessExitOwner:true}:{})});let fake=generated.fake;
+  if(options.psOwnershipSelfTest){
+   // Direct ownership tests have no native power-offer producer. Keep this
+   // admission substitute out of the paired pipe fixture.
+   if(mandatoryPower){
+    fake=replaceOnce(fake,member(fake,'private bool BeginCommandPower(').text,'private bool BeginCommandPower(CommandEnvelope e) => true;');
+    fake=replaceOnce(fake,'private bool CommandPowerCurrent => _commandPower is { Current: true };','private bool CommandPowerCurrent => true;');
+    fake=replaceOnce(fake,'private bool CommandHardwareCurrent => _commandPower is { HardwareCurrent: true };','private bool CommandHardwareCurrent => true;');
+    generated.receipt=generated.receipt.filter(r=>!['BeginCommandPower','CommandPowerCurrent','CommandHardwareCurrent'].includes(r.name));
+    generated.receipt.push({name:'Direct ownership test power port',substitution:'Private admission/currentness results only. No native power offers/handles; Release does not require an offer.'});
+   }
+   fake=replaceOnce(fake,'Fixture.Events.Add("observe");if(Fixture.ProbeThrows)',
+    'Fixture.Events.Add(requireInstanceIds?"observe:strict":"observe");if(Fixture.ProbeThrows)');
+  }
  need(!/\bclass\s+HcControllerGameFeedbackCapabilityCatalog\b/.test(fake),'Game feedback catalog must be compiled separately, not embedded');
  // Compile the real passive signal helper and its current session methods.
  // The state type remains an inert SDK terminal; no diagnostic method is stubbed.

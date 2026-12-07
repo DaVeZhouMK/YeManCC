@@ -41,11 +41,29 @@ static XINPUT_GAMEPAD g_curPad{};static WORD g_curW=0;
 static std::atomic<bool> g_inputReleaseRequired{false};
 static bool g_gamepadAxisNeutralAdmissionRequired=false;
 static std::mutex g_gamepadReadMx;
-static bool enabled=true,fse=true;
-static bool gameOverlayEnabled(){return enabled;}
+static bool enabled=true,fse=true,fseKnown=true;
+static unsigned overlaySettingsReads=0,platformReads=0;
+static ULONGLONG backgroundUiTick=10000;
+static ULONGLONG backgroundUiTestTick(){return backgroundUiTick;}
+static const char* overlaySettingsCostFile=nullptr;
+static bool gameOverlayEnabled(){
+    ++overlaySettingsReads;
+    if(overlaySettingsCostFile){
+        static std::vector<char> bytes(4*1024*1024);
+        HANDLE file=CreateFileA(overlaySettingsCostFile,GENERIC_READ,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file==INVALID_HANDLE_VALUE)throw std::runtime_error("cost fixture open failed");
+        LARGE_INTEGER size{};DWORD read=0;
+        const bool ok=GetFileSizeEx(file,&size)&&size.QuadPart>0&&size.QuadPart<=static_cast<LONGLONG>(bytes.size())&&
+            ReadFile(file,bytes.data(),static_cast<DWORD>(size.QuadPart),&read,nullptr)&&read==size.QuadPart;
+        const bool closed=CloseHandle(file)!=FALSE;
+        if(!ok||!closed)throw std::runtime_error("cost fixture read or close failed");
+    }
+    return enabled;
+}
 struct Carrier {bool shown=false;bool active()const{return shown;}};
 static Carrier g_gameOverlay;
-namespace ymcc::bootmode {struct Platform {bool activeKnown=true,active=true;};static Platform readPlatform(){return {true,fse};}}
+namespace ymcc::bootmode {struct Platform {bool activeKnown=true,active=true;};static Platform readPlatform(){++platformReads;return {fseKnown,fse};}}
 static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
 static std::string W2U(const std::wstring& s){std::string out;for(wchar_t c:s)out.push_back(static_cast<char>(c));return out;}
 static std::vector<json> logs;
@@ -55,12 +73,58 @@ static unsigned evaluations=0;
 static void gamepadEval(){++evaluations;}
 #include <initguid.h>
 #include <devpkey.h>
+#define GetTickCount64 backgroundUiTestTick
 #include "../native/background_controller_ui_runtime.h"
+#undef GetTickCount64
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"hid.lib")
 #pragma comment(lib,"cfgmgr32.lib")
 static unsigned checks=0;
 static void check(bool value,const char* text){++checks;if(!value)throw std::runtime_error(text);}
+static json backgroundUiCost(const char* file){
+    using namespace ymccBackgroundUi;
+    constexpr unsigned calls=16000;
+    constexpr ULONGLONG stepMs=4;
+    const auto process=GetCurrentProcess();
+    const auto measureCpu=[&] {
+        FILETIME birth{},exit{},kernel{},user{};
+        check(GetProcessTimes(process,&birth,&exit,&kernel,&user)!=FALSE,"process CPU counter unavailable");
+        const auto ticks=[](FILETIME t){return (static_cast<ULONGLONG>(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+        return ticks(kernel)+ticks(user);
+    };
+    LARGE_INTEGER frequency{};
+    check(QueryPerformanceFrequency(&frequency)!=FALSE,"wall clock frequency unavailable");
+    overlaySettingsCostFile=file;fse=false;
+    check(!eligible(),"warm synthetic file and inactive platform");
+    json rows=json::array();
+    for(unsigned pair=0;pair<6;++pair){
+        for(unsigned order=0;order<2;++order){
+            const bool after=((pair+order)%2)!=0;
+            const auto settingsBefore=overlaySettingsReads,platformBefore=platformReads;
+            unsigned admitted=0;
+            backgroundUiTick+=fseCacheMs;
+            ULONGLONG cyclesBefore=0,cyclesAfter=0;
+            LARGE_INTEGER start{},end{};
+            const auto cpuBefore=measureCpu();
+            check(QueryProcessCycleTime(process,&cyclesBefore)!=FALSE&&QueryPerformanceCounter(&start)!=FALSE,"cost start counters unavailable");
+            for(unsigned i=0;i<calls;++i){
+                // A retains the original settings-first predicate; both arms use the same platform cache.
+                admitted+=after?eligible():(gameOverlayEnabled()&&(g_gameOverlay.active()||fseActive()));
+                backgroundUiTick+=stepMs;
+            }
+            check(QueryPerformanceCounter(&end)!=FALSE&&QueryProcessCycleTime(process,&cyclesAfter)!=FALSE,"cost end counters unavailable");
+            const auto cpuAfter=measureCpu();
+            const auto refreshes=static_cast<unsigned>((calls*stepMs)/fseCacheMs);
+            check(!admitted&&platformReads-platformBefore==refreshes,"same denial and refresh cadence");
+            check(overlaySettingsReads-settingsBefore==(after?refreshes:calls),"verified full synthetic file reads");
+            rows.push_back({{"pair",pair},{"arm",after?"B":"A"},{"settingsReads",overlaySettingsReads-settingsBefore},
+                {"platformReads",platformReads-platformBefore},{"cycles",cyclesAfter-cyclesBefore},
+                {"cpuMs",static_cast<double>(cpuAfter-cpuBefore)/10000.0},
+                {"wallMs",static_cast<double>(end.QuadPart-start.QuadPart)*1000.0/frequency.QuadPart}});
+        }
+    }
+    return {{"callsPerArm",calls},{"simulatedStepMs",stepMs},{"scope","runtime eligibility with synthetic real file I/O, not full product"},{"rows",rows}};
+}
 #if defined(YMCC_ISOLATION_HID_PORT_INCLUDE)
 namespace isolationPortTest {
 static bool bindDetailEnabled=true;
@@ -1516,6 +1580,9 @@ static void checkIsolationHidReader(){
 }
 int main(int argc,char** argv)try {
     if(argc>1){
+        if(argc==3&&std::string_view(argv[1])=="--overlay-settings-cost"){
+            std::cout<<backgroundUiCost(argv[2]).dump()<<'\n';return 0;
+        }
 #if defined(YMCC_ISOLATION_HID_PORT_INCLUDE)
         if(argc==2&&std::string_view(argv[1])=="--isolation-hid-idle-withdrawal"){
             isolationPortTest::checkIdleWithdrawal();
@@ -1559,6 +1626,25 @@ int main(int argc,char** argv)try {
 #endif
     }
     using namespace ymccBackgroundUi;
+    enabled=false;
+    check(!eligible()&&overlaySettingsReads==1&&!platformReads,"cold disabled route keeps original refresh order");
+    enabled=true;fse=false;
+    check(!eligible()&&overlaySettingsReads==2&&platformReads==1,"cold inactive route samples settings and platform once");
+    for(unsigned i=0;i<32;++i)check(!eligible(),"hot inactive route stays denied");
+    check(overlaySettingsReads==2&&platformReads==1,"hot denial eliminates repeated settings and platform calls");
+    const auto sampled=backgroundUiTick;
+    check(!freshInactiveFse(sampled-1),"rolling back clock does not authorize reuse");
+    backgroundUiTick=sampled+999;
+    check(!eligible()&&overlaySettingsReads==2&&platformReads==1,"hot denial still applies just before expiry");
+    g_gameOverlay.shown=true;
+    check(eligible()&&overlaySettingsReads==3&&platformReads==1,"active overlay reads live settings despite cached inactive FSE");
+    enabled=false;
+    check(!eligible()&&overlaySettingsReads==4&&platformReads==1,"active overlay still honors settings changes");
+    g_gameOverlay.shown=false;enabled=true;fseKnown=false;backgroundUiTick=sampled+1000;
+    check(!eligible()&&overlaySettingsReads==5&&platformReads==2,"expired negative keeps the original refresh path");
+    check(!eligible()&&overlaySettingsReads==6&&platformReads==2,"unknown platform never suppresses the fresh settings read");
+    fseKnown=true;fse=true;backgroundUiTick+=1000;
+    check(eligible()&&overlaySettingsReads==7&&platformReads==3,"live FSE becomes eligible at the existing expiry");
     g_axisCalibrationXinputKeys[0]=std::make_shared<const std::string>("\\\\?\\usb#actual-selected-source");
     using namespace ymcc::input::identityRefresh;
     g_xinputFeedbackIdentity[0].observe({true,true,false,false,L"actual-selected-source",Kind::Physical,3,3,1,1});

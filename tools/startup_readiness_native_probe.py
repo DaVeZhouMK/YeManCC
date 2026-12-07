@@ -3,7 +3,7 @@ import re,sys
 root=Path(__file__).resolve().parent.parent
 out=Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
 source=(root/'native/main.cpp').read_text(encoding='utf-8-sig')
-names=['effectiveRuntimeInputSettings','publishStartupInputState','skipDisabledStartupInputGate','initializeStartupInputGate','recordStartupInputAttempt','observeStartupInputGate']
+names=['effectiveInputShortcutRuntimeLocked','effectiveRuntimeInputSettings','publishStartupInputState','skipDisabledStartupInputGate','initializeStartupInputGate','recordStartupInputAttempt','observeStartupInputGate']
 parts=[]
 for name in names:
  m=re.search(r'^static (?:void|json) '+name+r'\([^\n]*\) \{\n.*?^\}\n',source,re.M|re.S)
@@ -41,6 +41,9 @@ static void appendNativeLifecycleLog(const char*, const json& data) { logs.push_
 static json settings = json::object();
 static std::mutex g_inputShortcutRuntimeMx;
 static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
+// Desktop mouse proof publication is outside this startup observer fixture.
+static int g_desktopMouseDeckProof;
+struct DesktopMouseDeckChange { void begin(int&) {} };
 // Isolated owner-session boundary only; real override resolver comes from the header.
 static const std::string& gameInputOwnerSession() { static const std::string fixture; return fixture; }
 static json ymSettingsSection(const char*) { return settings; }

@@ -7,6 +7,7 @@ export function getBatterySignalAdapters(){
   evidenceInputs:[
    'capabilities/HcDeviceCapabilityCatalog.cs','capabilities/HcDeviceCapabilityCatalog.generated.cs','capabilities/HcSecondaryDisplayCapabilityCatalog.cs','capabilities/HcBatteryCapabilityCatalog.cs','capabilities/HcBatteryCapabilityCatalog.generated.cs','capabilities/hc-device-catalog.json','capabilities/hc-battery-policy.json','docs/battery-charge-capabilities.json','tools/battery-charge-generate-routes.mjs','tools/lib/hc_battery_catalog.mjs',
    'tools/ymcc_sim/global/battery-signals/adapter.mjs',
+   'capabilities/gpdtool-1.70-charge.source-facts.json','native/BatteryHost/GpdChargeProvider.cs','native/BatteryHostTests/GpdChargeFixture.cs',
    'tools/ymcc_sim/global/battery-signals/ControllerBridge.cs','tools/ymcc_sim/global/battery-signals/extract-dispatch.mjs','tools/ymcc_sim/global/battery-signals/controller-proxy.mjs','tools/ymcc_sim/global/battery-signals/live-browser-cases.mjs',
    'tools/ymcc_sim/global/battery-signals/BatteryHostSimulation.csproj','tools/ymcc_sim/global/battery-signals/NativeBoundary.cs',
    'native/BatteryHostTests/Program.cs','native/BatteryHostTests/MsiFixture.cs','native/BatteryHostTests/InProcessFixture.cs','native/BatteryHostTests/SuperXUmaChargeReaderFixture.cs','native/BatteryHostTests/SuperXChargeTransportFixture.cs','native/BatteryHostTests/SuperXChargeLifecycleFixture.cs','native/BatteryHostTests/SuperXChargeIdentityFixture.cs','native/BatteryHostTests/OneXFieldFeedbackFixture.cs',

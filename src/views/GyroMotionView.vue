@@ -22,7 +22,7 @@ import Dropdown from '@/components/Dropdown.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { normalizeGyroTelemetry } from '@/bridge/inputContracts';
-import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
+import { invoke, isNativeRuntime, on, setGyroTelemetryInterest } from '@/bridge/ipc';
 import { useInputShortcutRuntime } from '@/bridge/inputShortcutRuntimeState';
 import { readGameInputEditor, onGameInputEditorChanged, type GameInputEditor } from '@/bridge/gameInputEditor';
 import {saveGyroEditorPatch} from '@/bridge/gyroPresetSave';
@@ -31,7 +31,7 @@ import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
-import { isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
 let simulationFeedbackOrigin: KeyFeedbackScope | null = null;
@@ -1362,9 +1362,9 @@ function observeVirtualOutput(state: { virtualOutput?: VirtualOutputRuntimeState
   } else if (!sameScope(floor, scope)) {
     pendingVirtualReceipt = { scope, output };
     requestSharedPowerLifecycleScopedReadback(scope);
-  } else if (virtualPower?.phase === 'resuming' && !sameScope(lastReadyVirtualScope, scope)) {
-    // Resuming may already carry the new scope. The existing power readback
-    // will settle it; do not discard the device receipt or start a second read.
+  } else if (!sameScope(lastReadyVirtualScope, scope) && (virtualPower?.phase === 'resuming' ||
+      (virtualPower?.phase === 'ready' && virtualPower.known === true && virtualPower.notificationPending === true))) {
+    // The new scope can be visible before its Ready is confirmed.
     pendingVirtualReceipt = { scope, output };
   }
 }
@@ -1441,8 +1441,20 @@ const sourceProbeMessage = ref('');
 let sourceProbePollToken = 0;
 async function detectMotionSources(event: MouseEvent): Promise<void> {
   if (!loaded.value || sourceProbeRunning.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), powerPublicationRevision = power?.publicationRevision;
+  const operation = sharedPowerOperationKey(power);
+  if (isNativeRuntime && (!isUiPowerReady(power) || power?.known !== true || power.scopeReadbackPending || !operation || !powerScope ||
+    typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0)) return;
   const accepted = captureGyroConfirmation(event);
   const token = ++sourceProbePollToken;
+  const current = () => {
+    if (token !== sourceProbePollToken) return false;
+    if (!isNativeRuntime) return true;
+    const live = getSharedPowerLifecycle();
+    return isUiPowerReady(live) && live?.known === true && !live.scopeReadbackPending &&
+      live.publicationRevision === powerPublicationRevision && sharedPowerOperationKey(live) === operation;
+  };
   sourceProbeRunning.value = true;
   sourceProbeMessage.value = '正在检测，请轻轻转动设备';
   const messages: Record<string, string> = {
@@ -1452,22 +1464,25 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     'source-changed': '来源已变化，请稍后重新检测',
     'sensor-thread-unavailable': '当前无法检测，请开启陀螺仪后重试',
     'sensor-thread-wake-failed': '检测未开始，请重试',
+    'power-transition': '检测因电源状态变化而中断，请重试',
     busy: '已有检测正在进行，稍后可导出日志',
   };
   try {
-    const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start', {});
-    if (token !== sourceProbePollToken) return;
+    if (!current()) return;
+    const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start',
+      isNativeRuntime ? { powerScope, powerPublicationRevision } : {});
+    if (!current()) return;
     if (request?.ok !== true || !Number.isSafeInteger(request.requestId) || Number(request.requestId) <= 0) {
       sourceProbeMessage.value = messages[request?.reason || ''] || '暂时无法检测，请导出日志';
       return;
     }
     accepted?.();
-    for (let i = 0; i < 24 && token === sourceProbePollToken; i++) {
+    for (let i = 0; i < 24 && current(); i++) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
-      if (token !== sourceProbePollToken) return;
+      if (!current()) return;
       const result = await invoke<{ busy?: boolean; contextCurrent?: boolean; observationState?: string;
         lastObservation?: { requestId?: number }; currentPairEvidence?: { parts?: { kind?: string; rawSourceCurrent?: boolean }[] }[] }>('gyro.windowsSourceProbe.get', {});
-      if (token !== sourceProbePollToken) return;
+      if (!current()) return;
       if (result.lastObservation?.requestId !== request.requestId) continue;
       if (result.busy) continue;
       const sources = (result.currentPairEvidence || []).flatMap((entry) => entry.parts || []).filter((part) => part.rawSourceCurrent === true);
@@ -1479,11 +1494,14 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         : '尚未确认持续六轴数据，请导出日志';
       return;
     }
-    if (token === sourceProbePollToken) sourceProbeMessage.value = '检测仍在进行，稍后可导出日志';
+    if (current()) sourceProbeMessage.value = '检测仍在进行，稍后可导出日志';
   } catch {
-    if (token === sourceProbePollToken) sourceProbeMessage.value = '检测暂未完成，请导出日志';
+    if (current()) sourceProbeMessage.value = '检测暂未完成，请导出日志';
   } finally {
-    if (token === sourceProbePollToken) sourceProbeRunning.value = false;
+    if (token === sourceProbePollToken) {
+      if (!current()) sourceProbeMessage.value = messages['power-transition'];
+      sourceProbeRunning.value = false;
+    }
   }
 }
 </script>

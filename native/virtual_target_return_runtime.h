@@ -4,6 +4,7 @@
 #include "virtual_target_return_physical_path.h"
 #include "virtual_target_return_pnp_absence.h"
 #include "win5_ps_return_pnp_timeline.h"
+#include "elite_target_return_witness.h"
 
 static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnPsProfileAbsence(){
     return ymcc::targetReturn::pnpAbsence::verifyPsProfile();
@@ -20,6 +21,8 @@ struct Target {
     std::uint64_t psDispatchPower=0,psDispatchIntent=0;
     bool psDispatchRecreate=false;
     std::optional<ymcc::targetReturn::Obligation> pendingPsWitness;
+    std::uint64_t eliteDispatchUtc=0,eliteDispatchPower=0,eliteDispatchIntent=0;
+    bool eliteDispatchRecreate=false,eliteCaptureAttempted=false;
 };
 struct Physical { ymcc::targetReturn::Origin origin; std::string journalId; };
 struct State {
@@ -59,6 +62,12 @@ static std::optional<ymcc::targetReturn::ProcessIdentity> inputHostTargetReturnC
 
 namespace ymcc::inputHost::targetReturnRuntime {
 namespace duty=ymcc::targetReturn;
+static bool psColdReclaimModelSupported() noexcept {
+    return nativeForegroundIsExactWin5() ||
+        (g_machineIdentity.resolved && g_machineIdentity.family==YmccFamily::Gpd &&
+         g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin4" &&
+         g_machineIdentity.product=="G1618-04");
+}
 static std::uint64_t psWallTime100ns() noexcept {
     FILETIME time{};
     GetSystemTimePreciseAsFileTime(&time);
@@ -184,14 +193,68 @@ static bool inputHostTargetReturnBeforeCreateLocked(const char* command,std::uin
         if(state.session->record()->revision!=previous)note("target-reserved",command,&entry->origin);
         const auto after=currentOwner();
         if(!contextCurrent()||!after||!sameFlow(*after,*current))return false;
-        if(after->persona=="dualsense-edge"&&nativeForegroundIsExactWin5()&&!entry->psDispatchUtc){
+        if(after->persona=="dualsense-edge"&&psColdReclaimModelSupported()&&!entry->psDispatchUtc){
             entry->psDispatchUtc=psWallTime100ns();
             entry->psDispatchPower=currentPowerGeneration();
             entry->psDispatchIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
             entry->psDispatchRecreate=std::strcmp(command,"RECREATE_TARGET")==0;
         }
+        if(after->persona=="elite"&&!entry->eliteDispatchUtc){
+            entry->eliteDispatchUtc=psWallTime100ns();
+            entry->eliteDispatchPower=currentPowerGeneration();
+            entry->eliteDispatchIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
+            entry->eliteDispatchRecreate=std::strcmp(command,"RECREATE_TARGET")==0;
+        }
         return true;
     }catch(...){state.lastError="target-record-exception";note("reservation-rejected",state.lastError.c_str());return false;}
+}
+
+// Only the existing accepted create paths call this. Evidence capture cannot
+// admit a target or change a successful command if the witness is unavailable.
+static void inputHostTargetReturnAcceptEliteLocked(const json& receipt) noexcept {
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    namespace elite=duty::eliteWitness;
+    try {
+        if(!g_inputHostMx.ownedByCurrentThread()||!receipt.is_object()||receipt.value("persona",std::string{})!="elite"||
+           !receipt.value("ok",false)||!receipt.value("targetPnpAdmitted",false)||
+           receipt.value("status",std::string{})!="target-prepared"||!state.session||!state.session->ready()||
+           !state.session->historyBindingMatched()||!contextCurrent()||g_inputHostTransportFault)return;
+        const auto owner=currentOwner();if(!owner||owner->persona!="elite")return;
+        if(receipt.value("hostInstanceId",std::string{})!=owner->hostInstanceId||receipt.value("runId",std::string{})!=owner->runId||
+           receipt.value("epoch",0ULL)!=owner->epoch||receipt.value("targetId",std::string{})!=owner->targetId)return;
+        const auto sequence=receipt.value("sequence",0ULL);if(!sequence)return;
+        auto entry=std::find_if(state.targets.begin(),state.targets.end(),[&](const auto& x){
+            return x.sequence==sequence&&sameFlow(x.origin,*owner);
+        });
+        if(entry==state.targets.end()||!entry->eliteDispatchUtc||entry->eliteCaptureAttempted||
+           receipt.value("command",std::string{})!=(entry->eliteDispatchRecreate?"RECREATE_TARGET":"PREPARE_TARGET"))return;
+        const auto* record=state.session->record();
+        if(!record||record->machineBinding.rfind("windows-machine-guid:",0)!=0||
+           std::none_of(record->obligations.begin(),record->obligations.end(),[&](const auto& g){
+               return elite::targetGroup(g)&&duty::sameOrigin(g.origin,entry->origin);
+           }))return;
+        const auto process=g_inputHostProcess;
+        const auto current=[&] {
+            if(!process||g_inputHostProcess!=process||g_inputHostTransportFault||!contextCurrent()||
+               currentPowerGeneration()!=entry->eliteDispatchPower||
+               g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)!=entry->eliteDispatchIntent||
+               WaitForSingleObject(process,0)!=WAIT_TIMEOUT)return false;
+            const auto now=currentOwner();return now&&sameFlow(*now,*owner);
+        };
+        if(!current())return;
+        entry->eliteCaptureAttempted=true;
+        const auto birth=std::stoull(owner->host.creationTime);
+        elite::ProductionReader reader;
+        const auto candidate=elite::capture([&]{return elite::observeCreatingOwner(owner->host);},reader,current,birth,
+            entry->eliteDispatchUtc,bootModeStartupIdentity(),sequence,psWallTime100ns);
+        if(!candidate){note("elite-witness-not-recorded","live-create-evidence-incomplete",&entry->origin);return;}
+        const auto path=(fspath::path(state.path).parent_path()/L"elite-create-witness.json").wstring();
+        auto witness=duty::Session::openEliteWitness(path,record->machineBinding);
+        if(!current())return;
+        const bool saved=witness.saveEliteCreateProof(*record,entry->origin,*candidate);
+        note(saved?"elite-witness-recorded":"elite-witness-not-recorded",
+            saved?"exact-live-owner-and-endpoint":witness.error().reason.c_str(),&entry->origin);
+    }catch(...){note("elite-witness-not-recorded","live-create-evidence-exception");}
 }
 
 // Exact current proof is independent of loaded cold history.

@@ -4,6 +4,8 @@ import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {simulationCorePath} from '../release-host-environment.mjs';
+import {parentRunEvidenceInputs} from './current-parent-global.mjs';
+import {cancellationDeadline} from './typed-async-parent.mjs';
 
 const entry=fileURLToPath(new URL('./current-parent-global.mjs',import.meta.url));
 const evidence=simulationCorePath('Evidence');
@@ -11,6 +13,20 @@ const output=path.join(evidence,'DeckyParentDiagnostic','argv-control-never-crea
 const planOutput=path.join(evidence,'DeckyParentGlobal-20261023','argv-control-never-created');
 const frozenMarker=simulationCorePath('.ymcc-local-check-core.json');
 const stage='current.typed-async-cancellation-regression';
+test('cancellation deadline uses the earlier inherited and local boundaries',()=>{
+ assert.equal(cancellationDeadline(1000),136000);
+ assert.equal(cancellationDeadline(1000,'1250'),1250);
+ assert.equal(cancellationDeadline(1000,'200000'),136000);
+ assert.throws(()=>cancellationDeadline(1000,'bad'),/INVALID_CANCELLATION_DEADLINE/);
+});
+test('cancellation diagnostic omits only the unused Loader inputs',()=>{
+ const retained=['decky-plugin/vendor/decky-loader.lock.json','native/decky_sidebar_async_http.h'];
+ const evidenceInputs=Object.freeze([retained[0],'PowerControl/decky/PluginLoader_noconsole.exe',retained[1],'PowerControl/decky/LICENSE.decky-loader']);
+ const declaration={evidenceInputs};
+ assert.deepEqual(parentRunEvidenceInputs(declaration,stage),retained);
+ assert.equal(parentRunEvidenceInputs(declaration),evidenceInputs);
+ assert.throws(()=>parentRunEvidenceInputs(declaration,'other'),/UNKNOWN_PARENT_DIAGNOSTIC_STAGE/);
+});
 const run=['--mode','run','--evidence-dir',output];
 const plan=['--mode','plan','--evidence-dir',planOutput];
 const baseline=['--baseline-result',path.join(output,'result.json'),'--baseline-process',path.join(output,'process.json'),'--baseline-process-sha256','a'.repeat(64)];

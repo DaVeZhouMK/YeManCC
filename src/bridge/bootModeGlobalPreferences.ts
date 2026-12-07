@@ -11,7 +11,8 @@ const record = (value: unknown): value is RecordValue => !!value && typeof value
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const copy = <T>(value: T): T => structuredClone(value);
 const at = (value: any, path: readonly string[]): any => path.reduce((item, key) => record(item) ? item[key] : undefined, value);
-const bootOwnerKeys=['bootModes','bootModesAppliedBoot','bootModesActiveBoot','bootModesStartupResult','bootModesClaimWriteId'];
+export const startupMarkerKeys = ['bootModesDeferredBoot', 'bootModesGlobalClaimBoot', 'bootModesIdentityMigration'] as const;
+const bootOwnerKeys=['bootModes','bootModesAppliedBoot','bootModesActiveBoot','bootModesStartupResult','bootModesClaimWriteId',...startupMarkerKeys];
 
 export function projectBootPreferenceExtensions(extensions?:RecordValue):RecordValue {
   return Object.fromEntries(bootOwnerKeys.filter(key=>extensions?.[key]!==undefined).map(key=>[key,extensions![key]]));

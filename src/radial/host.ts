@@ -29,6 +29,13 @@ const periodAdmitted=(period:PowerPeriod,power:SharedPowerLifecycleSnapshot)=>is
   power.generation===period.powerGeneration&&power.suspendSerial===period.powerSuspendSerial;
 const admissionCurrent=(admission:PowerAdmission,power:SharedPowerLifecycleSnapshot)=>periodAdmitted(admission,power)&&
   admission.admissionRevision===(power.admissionRevision??0);
+function readbackAdmitted(admission:PowerAdmission,power:PowerLifecycleState):boolean {
+  const shared=getSharedPowerLifecycle();
+  return !!shared&&shared.known===true&&power.known===true&&admissionCurrent(admission,shared)&&
+    periodAdmitted(admission,power)&&power.observedNotificationSequence!==undefined&&
+    power.observedNotificationSequence===shared.observedNotificationSequence&&
+    power.publicationRevision!==undefined&&power.publicationRevision===shared.publicationRevision;
+}
 const newerPeriod=(next:PowerPeriod,prior:PowerPeriod)=>next.powerGeneration>=prior.powerGeneration&&next.powerSuspendSerial>=prior.powerSuspendSerial&&
   (next.powerGeneration>prior.powerGeneration||next.powerSuspendSerial>prior.powerSuspendSerial);
 const pageRoutes:Readonly<Record<string,string>>={'page.schedule':'/schedule','page.fan':'/fan','page.monitor':'/rtss','page.settings':'/settings','page.radial':'/radial'};
@@ -98,10 +105,10 @@ export function startRadialHost(router:Router){
   const matches=(data:Identity)=>!!session&&session.wheelId===data.wheelId&&session.nonce===data.nonce;
   const identity=(s:Identity)=>({wheelId:s.wheelId,nonce:s.nonce});
   function retireSession(){const s=session;session=null;stopHeartbeat();s?.powerRead.abort();return s;}
-  async function closeSession(){const s=retireSession();if(s)await invoke('radial.close',identity(s),{timeoutMs:2500}).catch(()=>undefined);}
+  async function closeSession(userInitiated=false){const s=retireSession();if(s)await invoke('radial.close',{...identity(s),userInitiated},{timeoutMs:2500}).catch(()=>undefined);}
   function retireOpening(){++epoch;const old=opening;opening=null;old?.controller.abort();}
   function retireSummonProbe(){const old=summonProbe;summonProbe=null;old?.controller.abort();}
-  async function close(){retireOpening();retireSummonProbe();await closeSession();}
+  async function close(userInitiated=false){retireOpening();retireSummonProbe();await closeSession(userInitiated);}
   async function configure(){if(!isNativeRuntime||ended)return;const value=await loadRadialSettings();if(ended)return;await invoke('radial.configure',{enabled:value.enabled,monitorHold:value.monitorHold,holdMs:value.holdMs,fullScreenHold:value.fullScreenHold},{timeoutMs:2500});if(session)await close();}
   async function loadTdp(s:Session){
     try{const capability=await getTdpExecutionCapability(true),snapshot=await getContinuousPerformanceSnapshot('effective');if(ended||session!==s)return;
@@ -117,7 +124,7 @@ export function startRadialHost(router:Router){
     if(session?.powerGeneration===period.powerGeneration&&session.powerSuspendSerial===period.powerSuspendSerial){
       // A queued toggle can predate this wheel even when the power period stayed the same.
       if(data.issuedAt!<session.summonIssuedAt)return;
-      if(data.source==='shortcut'||data.source==='settings'||!data.source)await close();return;
+      if(data.source==='shortcut'||data.source==='settings'||!data.source)await close(true);return;
     }
     const admission={...period,admissionRevision:getSharedPowerLifecycle()?.admissionRevision??0};
     const sharedAdmits=()=>{const shared=getSharedPowerLifecycle();return !!shared&&admissionCurrent(admission,shared);};
@@ -132,7 +139,7 @@ export function startRadialHost(router:Router){
         confirmed=await readPower(probe.controller.signal,signal=>powerLifecycle.get(undefined,signal));
         if(ended||summonProbe!==probe||data.expiresAt!<=Date.now()||!periodAdmitted(period,confirmed))return;
         accept(confirmed);
-        if(summonProbe!==probe||opening||!sharedAdmits())return;
+        if(summonProbe!==probe||opening||!readbackAdmitted(admission,confirmed))return;
       }catch{return;}
       finally{if(summonProbe===probe)summonProbe=null;}
     }
@@ -141,7 +148,7 @@ export function startRadialHost(router:Router){
     try{const [settings,power]=await Promise.all([loadRadialSettings(),confirmed??readPower(work.controller.signal,signal=>powerLifecycle.get(undefined,signal))]);
       if(ended||ticket!==epoch||!settings.enabled||!periodAdmitted(period,power)||data.expiresAt!<=Date.now())return;
       if(!confirmed)accept(power);
-      if(ticket!==epoch||!sharedAdmits())return;
+      if(ticket!==epoch||!readbackAdmitted(admission,power))return;
       if(session)await closeSession();
       if(ended||ticket!==epoch||!sharedAdmits()||data.expiresAt!<=Date.now())return;
       const nonce=crypto.randomUUID(),s:Session={wheelId:0,nonce,summonIssuedAt:data.issuedAt!,settings,generation:getSettingsGeneration(),...admission,tdp:emptyTdp(),performance:emptyRadialPerformance(),fan:emptyRadialFan(),powerRead:new AbortController(),input:emptyRadialInput(),utilities:emptyRadialUtilities(),pending:false,seen:new Set()};
@@ -157,8 +164,7 @@ export function startRadialHost(router:Router){
     const power=await readPower(signal,load);
     // Native can observe the next boundary before the window delivers its event.
     accept(power);checkPowerRead(signal);
-    const shared=getSharedPowerLifecycle();
-    if(!shared||!admissionCurrent(s,shared)||!periodAdmitted(s,power)||power.observedNotificationSequence!==shared.observedNotificationSequence)throw powerChanged();
+    if(!readbackAdmitted(s,power))throw powerChanged();
     return power;
   }
   async function checkpoint(s:Session,signal:AbortSignal){if(ended||session!==s||s.generation!==getSettingsGeneration())throw new Error('会话或设置已变化，请重新呼出。');

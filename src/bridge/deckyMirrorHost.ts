@@ -285,8 +285,12 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   const relay = new ReadOnlyMirrorRelay({
     async readMutationPower(load){
       const receipt=await readObservedPower(load),current=getSharedPowerLifecycle();
-      if(!isSharedPowerLifecycleAdmitted(receipt)||current&&(publicPowerAhead(current,receipt)||
-        receipt.observedNotificationSequence!==undefined&&!isSharedPowerLifecycleAdmitted(current)))throw Error('MIRROR_POWER_SCOPE_CHANGED');
+      const ordered=current?.observedNotificationSequence!==undefined||receipt.observedNotificationSequence!==undefined;
+      if(!current||!isSharedPowerLifecycleAdmitted(receipt)||!isSharedPowerLifecycleAdmitted(current)||
+        publicPowerAhead(current,receipt)||mirrorPowerScope(current)!==mirrorPowerScope(receipt)||
+        (ordered&&(receipt.known!==true||current.known!==true||receipt.suspendSerial===undefined||
+          receipt.observedNotificationSequence===undefined||receipt.publicationRevision===undefined||
+          receipt.publicationRevision!==current.publicationRevision)))throw Error('MIRROR_POWER_SCOPE_CHANGED');
       return receipt;
     },
     diagnostic:(event,detail)=>{void invoke<boolean>('deckySidebar.mirrorDiagnostic',{event,...detail},{timeoutMs:1000}).catch(()=>{});},

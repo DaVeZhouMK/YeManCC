@@ -2,7 +2,7 @@ import {mouseModeState} from './mouseModeState';
 import {captureBootPreferenceWrite,type BootPreferenceWrite} from './bootModeGlobalPreferences';
 import { readMonitorCpuName } from './monitorHardwareMetadata';
 import { startMonitorNoticeHost } from './monitorNoticeHost';
-import { onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted } from './powerLifecycleState';
+import { onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, requestSharedPowerLifecycleReconcile } from './powerLifecycleState';
 import { subscribeMonitorGameLogo } from './monitorGameLogo';
 // One sample source, ONE YMCC output adapter, two native/H5 carrier ports.
 import { invoke, on } from './ipc';
@@ -15,6 +15,7 @@ import { createHudSampleSource } from './monitorHudSampleSource';
 import { createHudClock } from './monitorHudClock';
 import { acquireMonitorDemand, readMonitorSnapshot, subscribeMonitorHudSnapshot, subscribeMonitorTdpState, acceptPublishedMonitorSnapshot, isOwnedMonitorDisplaySnapshot } from './monitorData';
 import { hudNativeDemand, normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
+import { readSettingsSection, type UnifiedSettings } from './settingsRepository';
 import { monitorOutputCoordinator, publishMonitorHudAvailability, onMonitorOutputPreferencesChanged, onMonitorOutputApplied,
   readMonitorOutputPreferences, saveMonitorHudPlacement, saveMonitorHudTemplate, onMonitorOutputApplying, registerYmccHudOutputAdapter } from './monitorOutput';
 export function startMonitorHudHost() {
@@ -31,7 +32,11 @@ export function startMonitorHudHost() {
   let retryTimer:number|null=null,retryAt=0,retryLease:(()=>void)|null=null,retrySerial=0;
   let settingsPending=false,settingsAttempts=0,restoreAttempts=0;
   let settingsPowerRevision=0,settingsReadRevision:number|null=null;
+  let confirmedSettingsReadRevision:number|null=null;
+  let queuedSettingsConfirmation:number|null=null;
   let settingsCommittedScope=0,finalSettingsReadContinued=false;
+  let consumedSettingsConfirmation:number|null=null;
+  let wakeSettingsConfirmationAvailable=false;
   let requestRevision=0,lastApplyOk=false,powerHeld=true,powerGeneration=-1,committedPowerGeneration=-1;
   let powerNotificationSequence:number|undefined,powerSuspendSerial:number|undefined,committedSuspendSerial:number|undefined;
   let powerAdmissionRevision:number|undefined;
@@ -96,6 +101,7 @@ export function startMonitorHudHost() {
     if(!visibilityLease){try{visibilityLease=clock.acquire();}catch{note('visibility-clock-unavailable');}}
   }
   function cancelRetry(keepDeadline=false){
+    queuedSettingsConfirmation=null;
     ++retrySerial;if(retryTimer!==null)window.clearTimeout(retryTimer);retryTimer=null;
     if(!keepDeadline)retryAt=0;
     const release=retryLease;retryLease=null;release?.();
@@ -103,7 +109,15 @@ export function startMonitorHudHost() {
   function scheduleRetry(){
     const attempts=settingsPending?settingsAttempts:restoreAttempts;
     if(ended||!ready||powerHeld||retryTimer!==null||(!settingsPending&&!wantsHud()))return;
-    if(attempts>=maxAttempts||desktop.inspect().recoveryBlocked){note('recovery-stopped');return;}
+    if(attempts>=maxAttempts){
+      note('recovery-stopped');
+      if(settingsPending&&settingsReadRevision===null&&!finalSettingsReadContinued&&wakeSettingsConfirmationAvailable){
+        wakeSettingsConfirmationAvailable=false;
+        requestSharedPowerLifecycleReconcile('monitor-hud-wake-settings-failed');
+      }
+      return;
+    }
+    if(desktop.inspect().recoveryBlocked){note('recovery-stopped');return;}
     const now=Date.now();
     if(!retryAt)retryAt=now+retryDelays[Math.max(0,attempts-1)];
     if(retryAt<=now){advanceRecovery();return;}
@@ -114,8 +128,9 @@ export function startMonitorHudHost() {
   }
   function advanceRecovery(){
     if(ended||powerHeld||!retryAt||Date.now()<retryAt)return;
+    const confirmed=queuedSettingsConfirmation===settingsPowerRevision;
     cancelRetry();
-    if(settingsPending)void loadStartupPreferences();else invalidate();
+    if(settingsPending)void loadStartupPreferences(confirmed);else invalidate();
   }
   function configureSource(prefs:MonitorOutputPreferences){
     if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(prefs.ymcc.fields));
@@ -123,13 +138,23 @@ export function startMonitorHudHost() {
     source.setGameLogoEnabled(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.underlay==='game-logo');
     clock.setFrameTime(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.fields.frametimeGraph===true);
   }
-  async function loadStartupPreferences(){
+  function continueFinalSettingsRead(confirmed=false){
+    if(ended||!settingsPending||settingsAttempts!==maxAttempts||finalSettingsReadContinued&&!confirmed)return false;
+    if(confirmed){
+      if(consumedSettingsConfirmation===settingsPowerRevision)return false;
+      consumedSettingsConfirmation=settingsPowerRevision;
+    }
+    finalSettingsReadContinued=true;--settingsAttempts;return true;
+  }
+  async function loadStartupPreferences(confirmed=false){
     if(ended||settingsReadRevision!==null||(powerHeld&&powerGeneration!==-1))return;
     const powerAt=settingsReadRevision=settingsPowerRevision;
+    if(confirmed&&settingsAttempts===maxAttempts-1)confirmedSettingsReadRevision=powerAt;
     const committedAt=settingsCommittedScope;
     const preferenceAt=preferenceRevision,intentAt=latestIntent;
     try{
-      ++settingsAttempts;const prefs=await readMonitorOutputPreferences();
+      ++settingsAttempts;const prefs=await readMonitorOutputPreferences(() =>
+        readSettingsSection<UnifiedSettings['rtss']>('rtss',{retryTransientRead:true}));
       if(ended||powerAt!==settingsPowerRevision)return;
       // An already-published intent owns startup, even if its apply was waiting
       // for this host. A later ordinary save supplies the current startup bank.
@@ -141,12 +166,12 @@ export function startMonitorHudHost() {
       else{if(latestIntent===0&&preferenceDraft)activePreferences=preferenceDraft;settingsPending=false;}
     }finally{
       settingsReadRevision=null;
+      const confirmed=confirmedSettingsReadRevision===powerAt;
+      confirmedSettingsReadRevision=null;
       if(!ended){
         // A superseded last read settled without applying any HUD settings.
-        if(settingsPending&&powerAt!==settingsPowerRevision&&committedAt===settingsCommittedScope&&
-          settingsAttempts===maxAttempts&&!finalSettingsReadContinued){
-          finalSettingsReadContinued=true;--settingsAttempts;
-        }
+        if(committedAt===settingsCommittedScope&&
+          (powerAt!==settingsPowerRevision||confirmed&&!powerHeld))continueFinalSettingsRead(confirmed&&!powerHeld&&powerAt===settingsPowerRevision);
         if(activePreferences){configureSource(activePreferences);noticeHost.ready(activePreferences);}
         const first=!ready;ready=true;if(first)relay.preferencesReady();note('preferences-loaded');
         // The repository may share or repair the document. Revalidate only
@@ -277,6 +302,7 @@ export function startMonitorHudHost() {
       committedPowerGeneration=snapshot.generation;
       if(newCommittedGeneration||snapshot.suspendSerial!==undefined)committedSuspendSerial=snapshot.suspendSerial;
       if(newCommittedBoundary){
+        wakeSettingsConfirmationAvailable=settingsCommittedScope>0;
         ++settingsCommittedScope;finalSettingsReadContinued=false;
         router.resetSteamFallback();
         restoreAttempts=0;
@@ -287,7 +313,18 @@ export function startMonitorHudHost() {
         if(!retainedReadyAdvance&&settingsAttempts<maxAttempts)void loadStartupPreferences();
       }else invalidate();
     }
-  },{observeNotificationSequence:true,observeSuspendSerial:true});
+  },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:()=>{
+    if(ended||powerHeld||!settingsPending||consumedSettingsConfirmation===settingsPowerRevision)return;
+    if(settingsReadRevision===null&&retryAt&&settingsAttempts===maxAttempts-1){
+      queuedSettingsConfirmation=settingsPowerRevision;return;
+    }
+    if(settingsAttempts!==maxAttempts)return;
+    // Only the shared owner's fresh same-scope read can retain a continuation.
+    // A settings repository read already in flight keeps its original slot.
+    if(settingsReadRevision!==null){
+      if(settingsReadRevision===settingsPowerRevision)confirmedSettingsReadRevision=settingsReadRevision;
+    }else if(continueFinalSettingsRead(true))scheduleRetry();
+  }});
   return {
     async ready(){
       if(ended)return;

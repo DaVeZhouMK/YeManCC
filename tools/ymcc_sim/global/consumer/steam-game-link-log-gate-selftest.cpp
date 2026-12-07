@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -25,9 +26,14 @@
 #include "sleep_fact_log_record.h"
 #include "log_jsonl_boundary.h"
 #include "steam_overlay_provider_cache_diagnostic.h"
+#include "gamepad_driver_setup.h"
+#include "hidhide_snapshot_target_log.h"
+#include "oem_key_catalog_log.h"
+#include "screen_touchpad_log_scope.h"
 using json = nlohmann::json;
 namespace fspath = std::filesystem;
 static fspath::path fixtureRoot;
+static std::wstring yemancc_data_dir() { return fixtureRoot.wstring(); }
 static std::wstring app_data_dir() { return fixtureRoot.wstring(); }
 static HWND g_hwnd = nullptr;
 enum class PowerLifecycle { Ready };
@@ -51,6 +57,7 @@ static void virtualAdaptationObserveRecord(const char*,const json&) noexcept {}
 namespace ymcc::inputHost::diagnostics {struct Scope {static bool active() noexcept{return false;}};}
 static bool domainLogEnabled(const char*) {return false;}
 static void inputHostDeferNativeDiagnostic(const char*,json,bool,bool=false) noexcept {}
+using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;
 #include "extracted-startup-type.h"
 #include "extracted-main.h"
 namespace SteamGameLink {
@@ -93,6 +100,108 @@ int main(int argc, char** argv) {
         check("ordinary-gate-off-does-not-claim-contact", baseRows.size() == 1 && !baseRows[0].value("contactConnected", true) && !baseRows[0].value("transportConnected", true));
     }
     if (!ordinaryOnly) {
+        {
+            scenario(root, "key-feedback-asset-failure");
+            appendNativeLifecycleLog("key-feedback-sound-unavailable",
+                {{"file", "deck_ui_into_game_detail.wav"}, {"assetFailureV1", "open-failed"}});
+            const auto log = rows(L"native-lifecycle.log");
+            check("key-feedback-asset-failure-survives-detail-off", log.size() == 1 &&
+                  log[0].value("event", "") == "key-feedback-sound-unavailable" &&
+                  log[0].value("assetFailureV1", "") == "open-failed" && !fspath::exists(fixtureRoot / L"native-detail.log"));
+        }
+        for (const bool detail : {false, true}) {
+            scenario(root, detail ? "key-feedback-output-detail-on" : "key-feedback-output-detail-off", detail);
+            appendNativeLifecycleLog("key-feedback-output-failure",
+                {{"outputFailureV1", "stream-start"}, {"hresult", 0x88890004u}});
+            const auto log = rows(L"native-lifecycle.log");
+            check(detail ? "output-failure-detail-on-stays-resident" : "output-failure-survives-detail-off",
+                  log.size() == 1 && log[0].value("outputFailureV1", "") == "stream-start" &&
+                  log[0].value("hresult", 0u) == 0x88890004u && !fspath::exists(fixtureRoot / L"native-detail.log"));
+        }
+        {
+            auto c = scenario(root, "binding-stage");
+            auto detail = idle();
+            detail["binding"] = {{"stageV1", "window-unavailable"}, {"selection", {{"path", "private-path"}}}};
+            SteamGameLink::publish(c, detail, true);
+            detail["binding"]["stageV1"] = "private-path";
+            SteamGameLink::publish(c, detail, false);
+            const auto unchanged = rows(L"native-lifecycle.log");
+            SteamGameLink::publish(c, detail, true);
+            const auto all = rows(L"native-lifecycle.log");
+            check("binding-stage-survives-both-log-projections", unchanged.size() == 1 && unchanged[0].value("bindingStageV1", "") == "window-unavailable");
+            check("binding-stage-does-not-leak-raw-binding", unchanged.size() == 1 && !unchanged[0].contains("binding") && unchanged[0].dump().find("private-path") == std::string::npos);
+            check("binding-stage-unknown-is-omitted", all.size() == 2 && !all[1].contains("bindingStageV1"));
+            check("binding-stage-does-not-replace-original-snapshot", c->snapshot["binding"] == detail["binding"]);
+            auto expectedRows = all.size();
+            detail["binding"]["stageV1"] = "selection-cache-rules-epoch-unverified";
+            for (const auto& [reason, checkpoint] : {std::pair{"running-link-selected-identity-changed", "after-association"},
+                    std::pair{"running-link-selected-final-check-refused", "before-binding"}}) {
+                detail["binding"]["reason"] = reason;
+                SteamGameLink::publish(c, detail, true);
+                const auto updated = rows(L"native-lifecycle.log");
+                check(checkpoint, updated.size() == ++expectedRows && updated.back().value("bindingSelectionRecheckV1", "") == checkpoint &&
+                    updated.back().contains("logPublicationV1") && !updated.back().contains("binding"));
+            }
+            for (const auto* stage : {"window-no-eligible-candidate", "window-candidate-rejected",
+                    "window-invalid-or-self", "window-owner-not-confirmed", "window-background-monitor",
+                    "window-tool-style", "window-cloaked", "window-rect-unavailable-or-empty"}) {
+                detail["binding"]["stageV1"] = stage;
+                SteamGameLink::publish(c, detail, true);
+                const auto updated = rows(L"native-lifecycle.log");
+                check(stage, updated.size() == ++expectedRows && updated.back().value("bindingStageV1", "") == stage &&
+                             !updated.back().contains("binding") && !updated.back().contains("bindingSelectionRecheckV1") &&
+                             !fspath::exists(fixtureRoot / L"native-detail.log"));
+            }
+        }
+        {
+            auto c = scenario(root, "same-phase-refusal");
+            auto refused = idle();
+            refused["binding"] = {{"stageV1", "selection-unavailable"}};
+            c->startupCaptureDiagnostic.logPending = true;
+            SteamGameLink::publish(c, refused, false);
+            const auto startup = rows(L"native-lifecycle.log");
+            check("refusal-change-reuses-startup-receipt", startup.size() == 1 &&
+                  startup.back().value("publicationCauseV1", 0) == 2 && c->bindingStageExtraReportsRemaining == 16);
+            refused["binding"]["stageV1"] = "window-cloaked";
+            SteamGameLink::publish(c, refused, false);
+            for (unsigned i = 0; i < 1000; ++i) SteamGameLink::publish(c, refused, false);
+            const auto edge = rows(L"native-lifecycle.log");
+            check("same-phase-refusal-change-logs-without-heartbeat", edge.size() == 2 &&
+                  edge.back().value("publicationCauseV1", 0) == 4 && edge.back().value("bindingStageV1", "") == "window-cloaked");
+            check("same-phase-refusal-change-retains-previous-stage", edge.size() == 2 &&
+                  edge.back().value("previousBindingStageV1", "") == "selection-unavailable" &&
+                  !edge.front().contains("previousBindingStageV1") && !c->snapshot.contains("previousBindingStageV1"));
+            for (unsigned i = 0; i < 32; ++i) {
+                refused["binding"]["stageV1"] = i % 2 ? "window-cloaked" : "window-tool-style";
+                SteamGameLink::publish(c, refused, false);
+            }
+            check("refusal-change-budget-does-not-grow-history", rows(L"native-lifecycle.log").size() == 17 &&
+                  c->history.empty() && !c->bindingStageExtraReportsRemaining && !fspath::exists(fixtureRoot / L"native-detail.log"));
+            SteamGameLink::publish(c, refused, true);
+            const auto final = rows(L"native-lifecycle.log");
+            check("refusal-change-budget-does-not-block-state-receipt", final.size() == 18 &&
+                  final.back().value("publicationCauseV1", 0) == 1 && !final.back().contains("previousBindingStageV1") &&
+                  c->history.size() == 1);
+            bool slots = final.size() == 18 && !final.front().contains("bindingStageReportSlotV1") &&
+                !final.back().contains("bindingStageReportSlotV1");
+            for (unsigned i = 1; slots && i <= 16; ++i)
+                slots = final[i].value("publicationCauseV1", 0) == 4 && final[i].value("bindingStageReportSlotV1", 0u) == i;
+            check("refusal-change-slots-number-only-extra-receipts", slots);
+            const auto id = std::to_string(c->bindingStageControlId);
+            check("refusal-control-id-stays-on-its-sixteen-extra-rows", slots && id != "0" &&
+                  !final.front().contains("bindingStageControlIdV1") && !final.back().contains("bindingStageControlIdV1") &&
+                  !c->snapshot.contains("bindingStageControlIdV1") &&
+                  std::all_of(final.begin()+1, final.end()-1, [&](const json& row) {
+                      return row.value("bindingStageControlIdV1", "") == id;
+                  }));
+            auto successor = scenario(root, "same-phase-refusal-successor");
+            SteamGameLink::publish(successor, refused, false);
+            const auto successorRows = rows(L"native-lifecycle.log");
+            check("successor-control-starts-at-slot-one-with-new-id", successorRows.size() == 1 &&
+                  successorRows.front().value("bindingStageReportSlotV1", 0) == 1 &&
+                  successorRows.front().value("bindingStageControlIdV1", "") == std::to_string(successor->bindingStageControlId) &&
+                  successor->bindingStageControlId != c->bindingStageControlId);
+        }
         {
             auto c = scenario(root, "no-periodic-logging");
             SteamGameLink::publish(c, idle(), true);
@@ -190,6 +299,27 @@ int main(int argc, char** argv) {
 #endif
         }
         {
+            auto c = scenario(root, "startup-rejection");
+            auto detail = idle();
+            auto& capture = c->startupCaptureDiagnostic.capture;
+            capture.considered = 1;
+            capture.rejectedPid = 11336;
+            capture.rejection = "process-open-failed";
+            capture.openError = 87;
+            detail["startupLaunchCapture"] = {{"considered", 1}, {"captured", 0},
+                {"firstRejectedRow", {{"pid", 11336}, {"reason", "process-open-failed"},
+                    {"openError", 87}, {"unexpected", "private"}}}};
+            SteamGameLink::publish(c, detail, true);
+            const auto log = rows(L"native-lifecycle.log");
+            const json expected = {{"pid", 11336}, {"reason", "process-open-failed"}, {"openError", 87}};
+            check("startup-rejection-survives-ordinary-native-log",
+                log.size() == 1 && log[0]["startupLaunchCapture"].value("firstRejectedRow", json::object()) == expected);
+#ifdef YMCC_STEAM_LOG_PROJECTION
+            check("startup-rejection-log-projection-drops-unexpected-fields",
+                nativeSteamGameLinkLogDetail(detail)["startupLaunchCapture"]["firstRejectedRow"] == expected);
+#endif
+        }
+        {
             auto c = scenario(root, "escaped-byte-budget");
             auto detail = idle(); const std::string escaped(256, '\x01');
             for (const auto* key : {"linkSerial", "configEpoch", "observationSequence", "observedAtTick", "dueTick", "readFailures", "appid", "trackerGameIdExactString", "originalPid", "originalCreated", "verifiedReadAvailable", "gameIdentitySame", "steamIdentitySame", "accountMatched", "trackerExact", "nativePrimaryExact", "ymccSinglePidAccepted", "nativeOverviewAssociated"}) detail[key] = escaped;
@@ -214,9 +344,104 @@ int main(int argc, char** argv) {
         }
         {
             auto c = scenario(root, "contact-only-snapshot-boundary");
-            SteamGameLink::publish(c, idle(), true); auto detail = idle(); detail["contactConnected"] = true;
+            SteamGameLink::publish(c, idle(), true);
+            const auto first = c->snapshot.at("logPublicationV1");
+            const auto firstRows = rows(L"native-lifecycle.log");
+            check("publication-key-pairs-snapshot-with-native-row", firstRows.size() == 1 &&
+                  firstRows[0].at("logPublicationV1") == first && first.at("sequence") == "1" &&
+                  first.at("writerPid") == firstRows[0].at("pid") &&
+                  first.at("writerProcessCreation100ns") == firstRows[0].at("writerProcessCreation100ns"));
+            auto detail = idle(); detail["contactConnected"] = true;
             SteamGameLink::publish(c, detail, false);
             check("contact-only-history-change-does-not-add-a-log-trigger", c->snapshot.value("contactConnected", false) && c->history.size() == 2 && rows(L"native-lifecycle.log").size() == 1);
+            check("quiet-publication-clears-key", !c->snapshot.contains("logPublicationV1"));
+            SteamGameLink::publish(c, idle(), true);
+            const auto second = c->snapshot.at("logPublicationV1");
+            const auto secondRows = rows(L"native-lifecycle.log");
+            check("next-native-row-has-next-key", second.at("sequence") == "2" &&
+                  first.at("controlId") == second.at("controlId") && secondRows.size() == 2 &&
+                  secondRows.back().at("logPublicationV1") == second);
+            g_sleepRecoveryAutoEnabled.store(false);
+            const auto snapshotPath = SteamGameLink::steamGameLinkExportSnapshot();
+            g_sleepRecoveryAutoEnabled.store(true);
+            std::ifstream snapshotFile{fspath::path(snapshotPath), std::ios::binary};
+            const auto snapshot = json::parse(snapshotFile, nullptr, false);
+            check("exported-snapshot-retains-exact-native-publication", snapshot.is_object() &&
+                  snapshot.at("logPublicationV1") == secondRows.back().at("logPublicationV1") &&
+                  snapshot.at("observedAtTick") == secondRows.back().at("observedAtTick"));
+            const auto published = snapshot.value("publishedCoreV1", json::object());
+            check("read-time-disable-preserves-published-core", snapshot.value("phase", "") == "off" &&
+                  published.value("phase", "") == "idle" &&
+                  published.value("reason", "") == "waiting-unique-original-instance" &&
+                  published.value("linked", true) == false && snapshot.at("logPublicationV1") == second);
+        }
+        {
+            auto c = scenario(root, "selection-checkpoint-roundtrip");
+            auto detail = idle();
+            detail["binding"] = {{"bindingPolicy", "ymcc-selected-instance-steam-join-v2"},
+                {"gameIdentitySource", "ymcc-unique-game-valve"}, {"selectionRead", "cached-observation"},
+                {"reason", "running-link-selected-target-unavailable"}, {"stageV1", "selection-observation-pending"},
+                {"selectionReadCheckpointV1", "before-client-discovery"}};
+            SteamGameLink::publish(c, detail, true);
+            detail["binding"]["selectionReadCheckpointV1"] = "after-client-discovery";
+            SteamGameLink::publish(c, detail, false);
+            check("unchanged-refusal-stage-does-not-add-checkpoint-only-log", rows(L"native-lifecycle.log").size() == 1 &&
+                !c->snapshot.contains("logPublicationV1"));
+            SteamGameLink::publish(c, detail, true);
+            const auto log = rows(L"native-lifecycle.log");
+            const auto snapshotPath = SteamGameLink::steamGameLinkExportSnapshot();
+            std::ifstream snapshotFile{fspath::path(snapshotPath), std::ios::binary};
+            const auto snapshot = json::parse(snapshotFile, nullptr, false);
+            check("selection-checkpoints-reach-file-and-pair-to-exported-snapshot", log.size() == 2 &&
+                log.front().value("bindingSelectionReadCheckpointV1", "") == "before-client-discovery" &&
+                log.back().value("bindingSelectionReadCheckpointV1", "") == "after-client-discovery" &&
+                snapshot.is_object() && snapshot.at("binding").at("selectionReadCheckpointV1") == "after-client-discovery" &&
+                snapshot.at("logPublicationV1") == log.back().at("logPublicationV1") &&
+                snapshot.at("observedAtTick") == log.back().at("observedAtTick"));
+        }
+        {
+            auto c = scenario(root, "window-publication-roundtrip");
+            auto detail = idle();
+            detail["binding"] = {{"bindingPolicy", "ymcc-selected-instance-steam-join-v2"},
+                {"gameIdentitySource", "ymcc-unique-game-valve"}, {"selectionRead", "cached-observation"},
+                {"reason", "running-link-selected-window-unavailable"}, {"stageV1", "window-lookup-cloaked"},
+                {"selection", {{"pid", 91}, {"created", "20"}}}};
+            SteamGameLink::publish(c, detail, false);
+            const auto logged = rows(L"native-lifecycle.log");
+            const auto snapshotPath = SteamGameLink::steamGameLinkExportSnapshot();
+            std::ifstream snapshotFile{fspath::path(snapshotPath), std::ios::binary};
+            const auto snapshot = json::parse(snapshotFile, nullptr, false);
+            snapshotFile.close();
+            check("window-stage-change-pairs-snapshot-with-native-row", logged.size() == 1 && snapshot.is_object() &&
+                snapshot.value("logPublicationDispositionV1", "") == "key-stamped" &&
+                snapshot.contains("logPublicationV1") && logged[0].contains("logPublicationV1") &&
+                snapshot.at("logPublicationV1") == logged[0].at("logPublicationV1") &&
+                snapshot.at("observedAtTick") == logged[0].at("observedAtTick") &&
+                snapshot.at("binding").at("stageV1") == logged[0].at("bindingStageV1") &&
+                logged[0].value("bindingStageV1", "") == "window-lookup-cloaked" &&
+                logged[0].value("publicationCauseV1", 0) == 4 && !fspath::exists(fixtureRoot / L"native-detail.log"));
+            if (!snapshotPath.empty()) {
+                fspath::copy_file(snapshotPath, fixtureRoot / L"paired-snapshot.json", fspath::copy_options::overwrite_existing);
+            }
+            SteamGameLink::publish(c, detail, false);
+            const auto quietPath = SteamGameLink::steamGameLinkExportSnapshot();
+            std::ifstream quietFile{fspath::path(quietPath), std::ios::binary};
+            const auto quiet = json::parse(quietFile, nullptr, false);
+            check("quiet-window-snapshot-retains-stage-without-reusing-key", quiet.is_object() &&
+                quiet.at("binding").at("stageV1") == "window-lookup-cloaked" &&
+                quiet.value("logPublicationDispositionV1", "") == "not-admitted" && !quiet.contains("logPublicationV1") &&
+                !SteamGameLink::get().contains("logPublicationDispositionV1") && rows(L"native-lifecycle.log").size() == 1);
+        }
+        {
+            auto c = scenario(root, "publication-key-unavailable");
+            check("unpublished-control-reports-no-observation", SteamGameLink::get(true).value("logPublicationDispositionV1", "") == "no-observation");
+            c->logPublicationSequence = ULLONG_MAX;
+            SteamGameLink::publish(c, idle(), true);
+            const auto logged = rows(L"native-lifecycle.log");
+            const auto snapshot = SteamGameLink::get(true);
+            check("exhausted-key-sequence-preserves-unkeyed-receipt", logged.size() == 1 &&
+                !logged[0].contains("logPublicationV1") && !snapshot.contains("logPublicationV1") &&
+                snapshot.value("logPublicationDispositionV1", "") == "key-unavailable");
         }
         {
             auto c = scenario(root, "gate-on-and-unrelated-events", true);

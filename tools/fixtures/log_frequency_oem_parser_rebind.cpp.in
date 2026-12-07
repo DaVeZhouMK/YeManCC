@@ -1,0 +1,41 @@
+#define NOMINMAX
+#include <windows.h>
+#include <atomic>
+#include <cassert>
+#include <iostream>
+#include <vector>
+#include "json.hpp"
+#include "../capabilities/HcOneXVendorInputContract.h"
+using json = nlohmann::json;
+static std::vector<std::string> events;
+static unsigned rawRog=0,rawOneX=0;
+static void appendNativeLifecycleLog(const char* event,const json&){events.emplace_back(event);}
+static void modelAdaptationRogReport(const BYTE*,size_t,BYTE,uint64_t){++rawRog;}
+static void modelAdaptationOnexReport(const BYTE*,size_t,bool){++rawOneX;}
+/* PRODUCTION_CONSTANTS */
+/* EXACT_PARSER_FIXTURE */
+
+int main(){
+    const BYTE unknown[]={0x5a,0x77}, known[]={0x5a,kRogKeyEventAc};
+    auto stale=fixtureOemPower;
+    ++stale.suspendSerial;
+    rogOemKeyParse(known,sizeof(known),70,fixtureOemPower);
+    rogOemKeyParse(known,sizeof(known),71,stale);
+    rogOemKeyParse(unknown,sizeof(unknown),71,stale);
+    assert(events.empty()&&rawRog==0&&rogPublications==0);
+    rogOemKeyParse(unknown,sizeof(unknown),71,fixtureOemPower);
+    assert(events.size()==1&&events.back()=="rog-oem-key-unknown"&&rawRog==1&&rogPublications==0);
+    rogOemKeyParse(known,sizeof(known),71,fixtureOemPower);
+    assert(events.size()==2&&events.back()=="rog-oem-key"&&rawRog==2&&rogPublications==1);
+    assert(ymcc::sleeppower::samePowerRevocation(g_rogOemKey.pulsePower,fixtureOemPower));
+    BYTE frame[64]{};
+    frame[0]=kOnexBackBtnCmd;
+    frame[1]=frame[62]=0x3f;
+    frame[6]=kOnexBackL4Id;
+    frame[12]=1;
+    onexBackParse(frame,sizeof(frame),70,&fixtureOemPower);
+    assert(rawOneX==0&&onexPublications==0);
+    onexBackParse(frame,sizeof(frame),71,&fixtureOemPower);
+    assert(rawOneX==1&&onexPublications==1&&onexObserved==kOemBitL4&&events.back()=="onex-back-buttons");
+    std::cout<<"OEM parser fixture passed\n";
+}

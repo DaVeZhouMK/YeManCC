@@ -6,6 +6,7 @@ import GameTrainerMenu from '@/components/GameTrainerMenu.vue';
 import GameLosslessMenu from '@/components/GameLosslessMenu.vue';
 import losslessAppIcon from '@/assets/apps/lossless-scaling.png';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
+import { captureTaskBatchPower, executePowerScoped } from '@/bridge/yeman';
 import GameCustomProfilePanel from '@/components/GameCustomProfilePanel.vue';
 import GameRulePanel from '@/components/GameRulePanel.vue';
 import Dropdown from '@/components/Dropdown.vue';
@@ -81,10 +82,11 @@ let losslessReadEpoch = 0;
 let menuStateEpoch = 0;
 let menuStateRefreshPending = false;
 let taskViewSessionEpoch = 0;
-let controlStateRead: AbortController | null = null;
+let controlStateRead: { abort: AbortController; scope: string; readyConfirmed: boolean } | null = null;
 let resumePreflight: AbortController | null = null;
 let stopWakeGameRecovery: (() => void) | null = null;
 let wakeGameRecoveryRevision = 0;
+let failedPauseObservationScope: string | undefined;
 let pauseObservationScope: string | undefined;
 let targetEpoch = 0;
 let disposed = false;
@@ -294,23 +296,24 @@ async function refreshSpeedState(target: DetectedGame | null): Promise<void> {
 }
 
 function retireControlStateRead(): void {
+  failedPauseObservationScope = undefined;
   const read = controlStateRead;
   controlStateRead = null;
-  read?.abort();
+  read?.abort.abort();
 }
 
 async function refreshControlState(target: DetectedGame | null, targetReady = isGameStatusCurrent()): Promise<void> {
   if (!props.open || disposed || (targetReady && !isTargetCurrent(target))) return;
   retireControlStateRead();
-  const read = new AbortController();
-  controlStateRead = read;
   const wakeRevision = wakeGameRecoveryRevision;
   const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  if (!powerScope) return;
+  const read = { abort: new AbortController(), scope: powerScope, readyConfirmed: false };
+  controlStateRead = read;
   try {
-    if (!powerScope) return;
     // Resume owns the saved record; only the per-target marker needs recognition.
     const readMarker = () => hasSuspendedState(targetReady ? target?.pid : undefined,
-      targetReady ? target?.processCreated : undefined, read.signal, true);
+      targetReady ? target?.processCreated : undefined, read.abort.signal, true);
     let state = await readMarker();
     if (state.unconfirmed && targetReady &&
         controlStateRead === read && props.open && !disposed && isGameStatusCurrent() && isTargetCurrent(target) &&
@@ -320,7 +323,12 @@ async function refreshControlState(target: DetectedGame | null, targetReady = is
     if (controlStateRead === read && props.open && !disposed &&
         (targetReady ? isGameStatusCurrent() && isTargetCurrent(target) : state.suspended)) {
       if (wakeRevision !== wakeGameRecoveryRevision || sharedPowerOperationKey(getSharedPowerLifecycle()) !== powerScope) return;
-      if (state.unconfirmed) { pauseStateKnown.value = false; return; }
+      if (state.unconfirmed) {
+        pauseStateKnown.value = false;
+        failedPauseObservationScope = powerScope;
+        if (read.readyConfirmed) refreshMenuState();
+        return;
+      }
       paused.value = state.suspended;
       pauseStateKnown.value = true;
     }
@@ -850,6 +858,7 @@ async function runFsr(event?: MouseEvent): Promise<void> {
     const picked = decision.action;
     if (picked === 'client') { await onOpenOptiConsole(); return; }
     if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭', true, decision.origin); return; }
+    const power = captureTaskBatchPower();
     if (targetGame.value) {
       target = await ensureTarget();
       fsrTargetGuard = { target, allowExit: false, invalidated: false };
@@ -894,6 +903,7 @@ async function runFsr(event?: MouseEvent): Promise<void> {
         antiCheatAcknowledged = true;
       }
     }
+    const restartPower = !uninstall && !antiCheatAcknowledged ? power : undefined;
     if (target) {
       assertFsrContext();
       if (!await openDialog('需要结束当前游戏', `OptiScaler ${action}前需要结束「${selectedGameName}」。\n是否立即结束游戏并继续？`, '结束游戏并继续')) {
@@ -903,28 +913,37 @@ async function runFsr(event?: MouseEvent): Promise<void> {
       const validated = await validateGameTarget(target);
       if (!validated || !sameTarget(validated, target)) throw new Error('游戏目标已变化，已停止后续步骤');
       assertFsrContext();
+      power.check();
       // Ending this captured game is an expected A -> none transition. A new
       // game (including A selected in a newer identity generation) cancels it.
       fsrTargetGuard!.allowExit = true;
-      const closed = await closeGame(target.pid, target.name, target.processCreated, target);
+      const closed = await closeGame(target.pid, target.name, target.processCreated, target, power);
       assertFsrContext();
       if (!closed.ok) throw new Error(closed.msgs?.join('；') || '关闭游戏失败');
-      if (!(await waitForProcessExit(target.pid, target.processCreated))) throw new Error('游戏进程仍未退出');
+      const exited = await waitForProcessExit(target.pid, target.processCreated, power);
+      power.check();
+      if (!exited) throw new Error('未确认原游戏进程已退出');
       await refreshGameStatusStrict();
       assertFsrContext();
     }
     assertFsrContext();
-    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged });
+    power.check();
+    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
     assertFsrContext();
     if (!result.ok) throw new Error(result.msgs?.join('；') || `${action}失败`);
+    power.check();
     const completedName = selectedGameName;
     if (canReportFsr()) status(`OptiScaler ${action}成功（${result.backend === 'xess' ? 'XeSS' : result.backend === 'fsr' ? 'FSR4' : '自动'}）${result.version ? ` · ${result.version}` : ''}${result.warnings?.length ? `\n${result.warnings.join('\n')}` : ''}${result.clientSyncMessage ? `\n${result.clientSyncMessage}` : ''}${antiCheatAcknowledged || result.antiCheat ? '\n未自动启动：请自行使用已确认的离线方式；未执行反作弊绕过。' : ''}`);
     if (target) releaseTarget(target);
-    if (canReportFsr() && !uninstall && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true) && await openDialog('是否启动游戏', `「${completedName}」已安装完成，是否现在启动游戏？`, '启动游戏')) {
+    if (canReportFsr() && restartPower && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true) && await openDialog('是否启动游戏', `「${completedName}」已安装完成，是否现在启动游戏？`, '启动游戏')) {
       assertFsrContext();
       if (!canReportFsr()) return;
-      await shell.execute(gamePath, []);
-      if (canReportFsr()) status(`已启动：${completedName}，请按 Y 刷新`);
+      try {
+        if (!await executePowerScoped(gamePath, [], canReportFsr, restartPower)) throw new Error('系统未接受启动请求');
+        if (canReportFsr()) status(`已启动：${completedName}，请按 Y 刷新`);
+      } catch (error) {
+        if (canReportFsr()) status('', `OptiScaler ${action}已完成，但未确认启动游戏：${(error as Error).message}`);
+      }
     }
   } catch (error) {
     if (canReportFsr()) status('', `OptiScaler 操作失败：${(error as Error).message}`);
@@ -985,6 +1004,13 @@ function onWakeGameRecovery(power: SharedPowerLifecycleSnapshot): void {
   if (scope) refreshMenuState();
 }
 
+function onWakeGameReadyRecheck(power: SharedPowerLifecycleSnapshot): void {
+  const scope = sharedPowerOperationKey(power);
+  if (!scope) return;
+  if (controlStateRead?.scope === scope) controlStateRead.readyConfirmed = true;
+  else if (scope === failedPauseObservationScope) refreshMenuState();
+}
+
 function onCustomStatus(value: { message?: string; error?: string }): void {
   status(value.message || '', value.error || '');
 }
@@ -1019,6 +1045,7 @@ onMounted(() => {
   window.addEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
   stopWakeGameRecovery = onSharedPowerLifecycle(onWakeGameRecovery, {
     observeGameWakeRecovery: true, observeSuspendSerial: true, observeNotificationSequence: true,
+    onReadyRecheck: onWakeGameReadyRecheck,
   });
   window.addEventListener('game-quick-target-lost', onTargetLost);
   refreshMenuState();

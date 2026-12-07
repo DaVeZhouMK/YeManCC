@@ -83,12 +83,17 @@ const negativeIdleWindow=excerptControl('negative-immediate-idle-window','runtim
     'if(pendingHints==waitpolicy::Window&&','if(false&&pendingHints==waitpolicy::Window&&',
     '--idle-window-only','qualified idle window storm allows one audit and forwards all hints');
 const negativeIdleDiscovery=excerptControl('negative-ungated-idle-discovery','runtime_idle_discovery.inc',idleDiscovery,
-    'qualifiedEmpty||!nativeValveReadCachedSelection(&targetHint)','qualifiedEmpty||(!nativeValveReadCachedSelection(&targetHint)&&false)',
+    'qualifiedEmpty||!nativeValveReadCachedSelection(&targetHint,&selectionRefusal)',
+    'qualifiedEmpty||(!nativeValveReadCachedSelection(&targetHint,&selectionRefusal)&&false)',
     '--idle-discovery-only','no selected target skips Steam round trip without proving absence');
 const negativeHintRetry=excerptControl('negative-hint-no-retry','runtime_hint_notify.inc',hintNotify,
     'if(!pending||!c->hintWakeSucceeded)','if(!pending)',
     '--hint-wake-only','duplicate retries a failed wake');
-const status=p.status===0&&negativeDetected&&droppedDetected&&negativeInitialScope.detected&&negativeInitialWatch.detected&&negativeIdleWindow.detected&&negativeIdleDiscovery.detected&&negativeHintRetry.detected?0:1;
+const recoveryHint='if(gameChanged||consoleChanged||connection)steamOriginalRecoveryObserveHint();';
+const negativeLateCapture=excerptControl('negative-capture-after-recovery-hint','runtime_directory.inc',directoryConsumer.replace(recoveryHint,''),
+    'if(gameChanged){',`${recoveryHint}\n                    if(gameChanged){`,
+    '', 'short-lived launch is pinned before recovery hint even with an active link');
+const status=p.status===0&&negativeDetected&&droppedDetected&&negativeInitialScope.detected&&negativeInitialWatch.detected&&negativeIdleWindow.detected&&negativeIdleDiscovery.detected&&negativeHintRetry.detected&&negativeLateCapture.detected?0:1;
 const inputs=[file,'native/steam_game_link_state.h','native/steam_game_link_wait_policy.h','native/steam_game_link_log_watch.h',...tests.map(t=>'tools/'+t+'.cpp'),'tools/steam_game_link_wait_policy_selftest.mjs'].map(f=>({path:path.join(root,f),sha256:crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')}));
-fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({status,positiveStatus:p.status,tests,negativeConsoleUrgent:{status:negative.status,detected:negativeDetected},negativeDropSuccessor:{status:dropped.status,detected:droppedDetected},negativeInitialScope,negativeInitialWatch,negativeIdleWindow,negativeIdleDiscovery,negativeHintRetry,inputs,method:'Production notify/observation queue/wait/directory/predicate/link retirement/startup enrollment and idle discovery excerpts; virtual clock and scripted interleaving, fault-injected SetEvent with real Windows event handles on success. No application/Steam/game/sleep run.'},null,2));
+fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({status,positiveStatus:p.status,tests,negativeConsoleUrgent:{status:negative.status,detected:negativeDetected},negativeDropSuccessor:{status:dropped.status,detected:droppedDetected},negativeInitialScope,negativeInitialWatch,negativeIdleWindow,negativeIdleDiscovery,negativeHintRetry,negativeLateCapture,inputs,method:'Production notify/observation queue/wait/directory/predicate/link retirement/startup enrollment and idle discovery excerpts; virtual clock and scripted interleaving, fault-injected SetEvent with real Windows event handles on success. No application/Steam/game/sleep run.'},null,2));
 console.log(p.stdout||'');console.error(p.stderr||'');console.log(negativeDetected?'PASS negative console-urgent control rejected by 10s interval assertion':negativeLog);console.log(droppedDetected?'PASS negative old link retirement loses discovery':droppedLog);process.exit(status);

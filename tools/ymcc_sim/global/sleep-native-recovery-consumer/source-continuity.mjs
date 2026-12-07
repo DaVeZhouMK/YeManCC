@@ -10,12 +10,34 @@ const previousExactInputsHash='a2f6ca59d4082b895184c9b977461ead429ca9ec4684d87cc
 const previousExecutionInputsHash='442fd31cce959e0c0b381e268965bc9676d8b29d1708c2c82fffbfdcd9c32db8';
 const previousCurrentExecutionHash='e8f677f3af55f49d76a3c2b9bbd013a4a315d8d3028f29d74f7ce3b4221e8e98';
 const capturedExecutionPredecessorHash='47599fcc742720f152cf96af834ee608cff5979ef737ad1222cdf00d5748f4e5';
-const bookHash='2f7afd97eabce4656119267da7f40bdfca0dbbc347888f8c1b64f47fbddb6015';
+const receiptPortPredecessorHash='2f7afd97eabce4656119267da7f40bdfca0dbbc347888f8c1b64f47fbddb6015';
+const backlogPredecessorHash='4ed370dfd91db0ad83a3f75076889f42b311356129ff328f0edcde6721886609';
+const concurrentInputsPredecessorHash='3944410c453685dc069ce7b28682304da188cc986a9760d0d26b3b9de7058b8e';
+const bookHash='14321489ebc09b1f5bbe8a69e79ea38291813b92ccc43c53ccde67d2341eeba3';
 const sha=b=>hash('sha256',b);
 
 function parseBook(manifest){
  assert.equal(sha(manifest),bookHash,'SOURCE_CONTINUITY_BOOK_CHANGED');
- const {capturedExecutionInputs,...observedBook}=JSON.parse(manifest);
+ const {concurrentCoordinatorInputs,...backlogBook}=JSON.parse(manifest);
+ assert(concurrentCoordinatorInputs?.schemaVersion===1&&concurrentCoordinatorInputs.sourceApproval===false&&
+  concurrentCoordinatorInputs.previousBookSha256===concurrentInputsPredecessorHash,'SOURCE_CONTINUITY_COORDINATOR_INPUTS_SCHEMA');
+ assert.equal(sha(JSON.stringify(backlogBook)+'\n'),concurrentInputsPredecessorHash,'SOURCE_CONTINUITY_PREDECESSOR_COORDINATOR_INPUTS_CHANGED');
+ const concurrentInputs=new Map(concurrentCoordinatorInputs.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(concurrentInputs.size,concurrentCoordinatorInputs.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_COORDINATOR_INPUT');
+ const concurrentResumeDefinition=concurrentCoordinatorInputs.resumeDefinition;
+ const {s4ConfirmationBacklogInputs,...receiptPortBook}=backlogBook;
+ assert(s4ConfirmationBacklogInputs?.schemaVersion===1&&s4ConfirmationBacklogInputs.sourceApproval===false&&
+  s4ConfirmationBacklogInputs.previousBookSha256===backlogPredecessorHash,'SOURCE_CONTINUITY_BACKLOG_SCHEMA');
+ assert.equal(sha(JSON.stringify(receiptPortBook)+'\n'),backlogPredecessorHash,'SOURCE_CONTINUITY_PREDECESSOR_BACKLOG_CHANGED');
+ const backlog=new Map(s4ConfirmationBacklogInputs.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(backlog.size,s4ConfirmationBacklogInputs.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_BACKLOG_INPUT');
+ const {gamePauseReceiptPortInputs,...capturedBook}=receiptPortBook;
+ assert(gamePauseReceiptPortInputs?.schemaVersion===1&&gamePauseReceiptPortInputs.sourceApproval===false&&
+  gamePauseReceiptPortInputs.previousBookSha256===receiptPortPredecessorHash,'SOURCE_CONTINUITY_GAME_PAUSE_RECEIPT_PORT_SCHEMA');
+ assert.equal(sha(JSON.stringify(capturedBook)+'\n'),receiptPortPredecessorHash,'SOURCE_CONTINUITY_PREDECESSOR_RECEIPT_PORT_CHANGED');
+ const receiptPort=new Map(gamePauseReceiptPortInputs.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(receiptPort.size,gamePauseReceiptPortInputs.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_RECEIPT_PORT_INPUT');
+ const {capturedExecutionInputs,...observedBook}=capturedBook;
  assert(capturedExecutionInputs?.schemaVersion===1&&capturedExecutionInputs.sourceApproval===false&&
   capturedExecutionInputs.previousBookSha256===capturedExecutionPredecessorHash,'SOURCE_CONTINUITY_CAPTURED_EXECUTION_SCHEMA');
  assert.equal(sha(JSON.stringify(observedBook)+'\n'),capturedExecutionPredecessorHash,'SOURCE_CONTINUITY_PREDECESSOR_OBSERVED_INPUTS_CHANGED');
@@ -51,7 +73,7 @@ function parseBook(manifest){
  assert.equal(sha(JSON.stringify(book)+'\n'),previousBookHash,'SOURCE_CONTINUITY_PREDECESSOR_BOOK_CHANGED');
  const successor=new Map(currentSourceSuccessor.deltas.map(delta=>[delta.path,delta]));
  assert.equal(successor.size,currentSourceSuccessor.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_CURRENT_SUCCESSOR');
- return {book,stages:[captured,observed,currentExecution,execution,latest,successor]};
+ return {book,concurrentResumeDefinition,stages:[concurrentInputs,backlog,receiptPort,captured,observed,currentExecution,execution,latest,successor]};
 }
 function reverseSuccessors(name,bytes,stages,reverseReviewedDelta){
  for(const stage of stages){
@@ -60,7 +82,6 @@ function reverseSuccessors(name,bytes,stages,reverseReviewedDelta){
  }
  return bytes;
 }
-const readCurrentS4Ingress=()=>parseBook(fs.readFileSync(new URL('./source-continuity.json',import.meta.url))).book;
 export function reverseCurrentS4Ingress(name,bytes,reverseReviewedDelta){
  const {book,stages}=parseBook(fs.readFileSync(new URL('./source-continuity.json',import.meta.url)));
  bytes=reverseSuccessors(name,bytes,stages,reverseReviewedDelta);
@@ -71,7 +92,8 @@ export function reverseCurrentS4Ingress(name,bytes,reverseReviewedDelta){
  return bytes;
 }
 export function reverseS4IngressDefinition(bytes,reverseReviewedDelta){
- const book=readCurrentS4Ingress();
+ const {book,concurrentResumeDefinition}=parseBook(fs.readFileSync(new URL('./source-continuity.json',import.meta.url)));
+ if(sha(bytes)!==concurrentResumeDefinition.beforeSha256)bytes=reverseReviewedDelta(bytes,concurrentResumeDefinition);
  if(book.s4ReadyTicketDefinition)bytes=reverseReviewedDelta(bytes,book.s4ReadyTicketDefinition);
  return reverseReviewedDelta(bytes,book.s4IngressDefinition);
 }

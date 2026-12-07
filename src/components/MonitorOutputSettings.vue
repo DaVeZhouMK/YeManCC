@@ -243,7 +243,7 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
       if (!active || epoch !== feedbackEpoch || failed.value || monitorHudChoiceContext(prefs) !== context || (admit && !admit())) return false;
       const saved = await saveMonitorHudChoice(context, choice, admit);
       if (!matchesMonitorHudChoice(saved, context, choice)) throw Error('监控设置保存回读不一致');
-      if (!active || epoch !== feedbackEpoch || monitorHudChoiceContext(prefs) !== context) return false;
+      if (!active || epoch !== feedbackEpoch || monitorHudChoiceContext(prefs) !== context || (admit && !admit())) return false;
       // Keep a newer drag already delivered while the write was in flight.
       if ((prefs.ymcc.dragRevision ?? 0) > (saved.ymcc.dragRevision ?? 0)) {
         const {dragX, dragY, dragLocked, dragRevision} = prefs.ymcc;
@@ -361,35 +361,52 @@ function fpsEmphasis(value: boolean, accepted: () => void) {
 }
 const underlayInput = ref<HTMLInputElement | null>(null), underlayImporting = ref(false), underlayPicking = ref(false), underlayError = ref('');
 const underlayBusy = computed(() => underlayPicking.value || underlayImporting.value);
-type UnderlayPicker = { context: string; epoch: number; from: string; modeSaved?: Promise<boolean>; accepted?: () => void };
-let browserUnderlayPicker: UnderlayPicker | undefined;
+type UnderlayPicker = { context: string; power: string; from: string; controller?: AbortController; modeSaved?: Promise<boolean>; accepted?: () => void };
+let underlayPicker: UnderlayPicker | undefined;
+function ownsUnderlayPicker(request: UnderlayPicker) { return underlayPicker === request; }
+function underlayPickerCurrent(request: UnderlayPicker) {
+  return active && ownsUnderlayPicker(request) && request.power === presetPower() && request.context === monitorHudChoiceContext(prefs);
+}
+function finishUnderlayPicker(request = underlayPicker) {
+  if (!request || !ownsUnderlayPicker(request)) return;
+  underlayPicker = undefined;
+  underlayPicking.value = false;
+  underlayImporting.value = false;
+  request.controller?.abort();
+}
 function openUnderlayPicker(event: MouseEvent) {
-  if (loading.value || busy.value || underlayBusy.value) return;
-  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch,
+  const power = presetPower();
+  if (!active || !power || loading.value || busy.value || underlayBusy.value) return;
+  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), power,
     from: prefs.ymcc.underlayImage ?? '', accepted: captureKeyFeedbackAction(event)});
 }
 async function showUnderlayPicker(request: UnderlayPicker) {
+  underlayPicker = request;
+  underlayError.value = '';
   // Native A uses a programmatic click, without browser user activation.
   // Reuse YMCC's Windows dialog; offline browser previews retain the file input.
-  if (!isNativeRuntime) { browserUnderlayPicker = request; underlayInput.value?.click(); return; }
-  underlayPicking.value = true; underlayError.value = '';
+  if (!isNativeRuntime) { underlayInput.value?.click(); return; }
+  underlayPicking.value = true;
+  const controller = request.controller = new AbortController();
   try {
-    const file = await pickNativeHudUnderlayFile();
+    const file = await pickNativeHudUnderlayFile(() => underlayPickerCurrent(request), controller.signal);
     if (file) await importUnderlayFile(file, request);
-  } catch (error) { if (active) underlayError.value = error instanceof Error ? error.message : '图片选择失败'; }
-  finally { underlayPicking.value = false; }
+  } catch (error) { if (underlayPickerCurrent(request)) underlayError.value = error instanceof Error ? error.message : '图片选择失败'; }
+  finally { finishUnderlayPicker(request); }
 }
 function chooseUnderlay(value: string | number, accepted: () => void) {
   const preset = HUD_UNDERLAY_PRESETS.find(item => item.value === value)?.value;
   if (!preset || underlayBusy.value) return;
+  const power = presetPower();
+  if (!power) return;
   const autoPick = preset === 'custom';
-  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, autoPick ? undefined : accepted);
+  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, autoPick ? undefined : accepted, () => power === presetPower());
   if (!modeSaved) return;
   underlayError.value = '';
   // Keep the browser's original user activation. The returned file still needs
   // the accepted custom mode, in the same template, before it can be imported.
   if (autoPick) {
-    const picking = showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch,
+    const picking = showUnderlayPicker({context: monitorHudChoiceContext(prefs), power,
       from: prefs.ymcc.underlayImage ?? '', modeSaved});
     // The picker temporarily disables the dropdown that owns the mode cue.
     void Promise.all([modeSaved, picking]).then(([saved]) => { if (saved) accepted(); });
@@ -397,24 +414,25 @@ function chooseUnderlay(value: string | number, accepted: () => void) {
 }
 async function importUnderlay(event: Event) {
   const input = event.target as HTMLInputElement, file = input.files?.[0]; input.value = '';
-  const request = browserUnderlayPicker ?? {context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch, from: prefs.ymcc.underlayImage ?? ''};
-  browserUnderlayPicker = undefined;
-  if (file) await importUnderlayFile(file, request);
+  const request = underlayPicker;
+  if (isNativeRuntime || !request) return;
+  try { if (file) await importUnderlayFile(file, request); }
+  finally { finishUnderlayPicker(request); }
 }
 async function importUnderlayFile(file: File, request: UnderlayPicker) {
-  if (underlayImporting.value || !active) return;
+  if (underlayImporting.value || !underlayPickerCurrent(request)) return;
   underlayImporting.value = true; underlayError.value = '';
+  const current = () => underlayPickerCurrent(request) && prefs.ymcc.underlayPreset === 'custom';
   try {
     if (request.modeSaved && !await request.modeSaved) return;
-    const current = () => active && request.epoch === feedbackEpoch && monitorHudChoiceContext(prefs) === request.context && prefs.ymcc.underlayPreset === 'custom';
     if (!current()) return;
     const image = await prepareHudUnderlayFile(file);
-    if (image === request.from) return;
+    if (image === request.from || !current()) return;
     await hudChoiceWork;
     if (current()) await commitHudChoice({key: 'underlayImage', from: request.from, value: image}, request.accepted, current);
   }
-  catch (error) { underlayError.value = error instanceof Error ? error.message : '图片导入失败'; }
-  finally { underlayImporting.value = false; }
+  catch (error) { if (current()) underlayError.value = error instanceof Error ? error.message : '图片导入失败'; }
+  finally { if (ownsUnderlayPicker(request)) underlayImporting.value = false; }
 }
 const readHideUnavailable = (value: MonitorOutputPreferences) => value.ymcc.hideUnavailable === true;
 function toggleHideUnavailable(event: MouseEvent) {
@@ -469,12 +487,14 @@ function observePresetEdits() {
   if (props.overviewOnly || offPresetPower) return;
   offPresetPower = onSharedPowerLifecycle(state => {
     if (presetEdit.value && presetEdit.value.power !== presetPower(state)) invalidatePresetEdit();
+    if (underlayPicker && underlayPicker.power !== presetPower(state)) finishUnderlayPicker();
   }, {observeNotificationSequence: true, observeSuspendSerial: true});
   window.addEventListener('ipc:window.hidden', retirePresetPresentation);
   window.addEventListener('ipc:window.minimized', retirePresetPresentation);
 }
 function stopPresetEdits() {
   retirePresetPresentation();
+  finishUnderlayPicker();
   offPresetPower?.(); offPresetPower = undefined;
   window.removeEventListener('ipc:window.hidden', retirePresetPresentation);
   window.removeEventListener('ipc:window.minimized', retirePresetPresentation);

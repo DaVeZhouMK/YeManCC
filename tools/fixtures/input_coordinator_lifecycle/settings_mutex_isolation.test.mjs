@@ -1,6 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';import path from 'node:path';import {createHash} from 'node:crypto';
 import {privateSettingsMutexDefinition,privateSettingsMutexDefinitionForRuntimeRoot,isolateCurrentFixtureSettingsMutex,
  TERMINAL29_LIFECYCLE_RUNTIME_POLICY,terminal29LifecycleRuntimeLayout,terminal29LifecycleRuntimeDirectory} from './settings_mutex_isolation.mjs';
+import {readFileSync} from 'node:fs';
 const root=path.resolve(import.meta.dirname,'../../../../../../Testing/YMCC/Evidence/RuntimeCurrent105-20261023/runtime');
 test('legacy definition and generated include wrapper retain the existing default',()=>{assert.equal(privateSettingsMutexDefinitionForRuntimeRoot(),privateSettingsMutexDefinition);const source='// fixture\n#include "main.inert.cpp"\n';const result=isolateCurrentFixtureSettingsMutex(source);assert(result.text.includes(privateSettingsMutexDefinition));assert.equal(result.text.replace(result.edits[0].after,result.edits[0].before),source);});
 test('one explicit core runtime root replaces the old substring admission only',()=>{const generated=privateSettingsMutexDefinitionForRuntimeRoot(root);assert(generated.includes('root!=normalizeWindowsPathForCompare(L'+JSON.stringify(root)+')'));assert(!generated.includes('root.find('));assert(generated.includes('FILE_FLAG_OPEN_REPARSE_POINT'));assert(generated.includes('identity.nFileIndexHigh'));assert(generated.includes('return ::CreateMutexW(attributes,initialOwner,name.c_str());'));});
@@ -90,4 +91,24 @@ test('explicit Terminal29 reuse rejects foreign layout, role, mode or nonce',()=
  for(const badRoot of [path.join(root,'qualification-runtime'),path.resolve(runtime29,'../../../../qualification-runtime'),'D:\\outside\\qualification-runtime'])
   assert.throws(()=>terminal29LifecycleRuntimeLayout(badRoot,null),/EXACT29_CORE_WORKSPACE_RUNTIME_REQUIRED/);
  assert.throws(()=>isolateCurrentFixtureSettingsMutex(source29,{...reuse29,runtimeParameterLayout:'anything'}),/ORIGINAL_MODE_ROOT_OPTIONS_EXCLUSIVE/);
+});
+
+test('current fixture keeps both runtime root guards in Terminal29 compilation',()=>{
+ const source=readFileSync(new URL('./fixture.cpp',import.meta.url),'utf8').replaceAll('\r\n','\n');
+ const result=isolateCurrentFixtureSettingsMutex(source,reuse29);
+ const wmain=result.text.slice(result.text.indexOf('int wmain(int argc,wchar_t**argv)'));
+ assert.match(wmain,/FIXTURE_PRIVATE_SETTINGS_ROOT_REQUIRED/);
+ assert.match(wmain,/&YM_SETTINGS_FILE,&YM_SETTINGS_BACKUP_FILE/);
+ assert.match(wmain,/argc!=3\|\|!fixturePrivateRuntimeRootAllowed\(argv\[1\],true,argv\[2\]\)/);
+ assert.equal(result.edits.slice().reverse().reduce((text,edit)=>text.replace(edit.after,edit.before),result.text),source);
+ assert.throws(()=>isolateCurrentFixtureSettingsMutex(source.replace('if(component==L"." || component==L"..")','if(false)'),reuse29),/EXACT_ORIGINAL_MAIN_ADMISSION_REQUIRED/);
+});
+
+test('failed-start evidence root cannot be substituted for a reusable Terminal29 owner',()=>{
+ const directed=path.join(root,'switch-recovery');
+ const fixed=isolateCurrentFixtureSettingsMutex(source29,{runtimeRoot:directed,moduleMaintenance:true});
+ assert(fixed.text.includes(`root!=normalizeWindowsPathForCompare(L${JSON.stringify(directed)})`));
+ assert.equal(fixed.lifecycleRuntimeLayout,undefined);
+ assert.throws(()=>isolateCurrentFixtureSettingsMutex(source29,{...reuse29,runtimeRoot:directed}),/EXACT29_RUNTIME_OWNER_REQUIRED/);
+ assert.throws(()=>isolateCurrentFixtureSettingsMutex(source29,{...reuse29,runtimeRoot:path.join(root,'qualification-runtime')}),/EXACT29_CORE_WORKSPACE_RUNTIME_REQUIRED/);
 });

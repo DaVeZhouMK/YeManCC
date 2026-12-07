@@ -41,7 +41,7 @@ import {
 } from '@/bridge/gameproc';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { fs, shell, dialog, display, registry, type DisplayMode, type DisplayTopology } from '@/bridge/api';
-import { launchSteamAddon } from '@/bridge/yeman';
+import { captureTaskBatchPower, executePowerScoped, launchSteamAddon } from '@/bridge/yeman';
 import { readSettingsSection, saveQuickAppList, QuickAppListChanged, getSettingsRecoveryState } from '@/bridge/settingsRepository';
 import {
   folder,
@@ -473,10 +473,7 @@ async function applyScale(value: string | number, accepted: () => void) {
   errMsg.value = '';
   statusMsg.value = '';
   try {
-    // Do not change the selected value if the DPI enable flag cannot be saved.
-    const enabled = await registry.write('HKCU', 'Control Panel\\Desktop', 'Win8DpiScaling', 1);
-    if (enabled !== true || await registry.write('HKCU', 'Control Panel\\Desktop', 'LogPixels', Math.round(pct * 96 / 100)) !== true)
-      throw new Error('注册表写入未确认');
+    if (!await display.setScale(pct)) throw new Error('注册表写入未确认');
     scalePct.value = pct;
     saved = true;
     statusMsg.value = `Windows缩放已设置为 ${pct}%，注销或重启后完全生效`;
@@ -753,6 +750,7 @@ async function onOptiScalerCurrent() {
     if (!picked) { statusMsg.value = '已取消 OptiScaler 操作。'; return; }
     if (picked === 'client') { await onOpenOptiConsole(); return; }
     if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, 'info', true); return; }
+    const power = captureTaskBatchPower();
     // A button click must use a fresh detection result. refreshGameStatus may
     // intentionally retain the last shared state after a transient poll error;
     // that is useful for the page, but unsafe for a destructive file operation.
@@ -813,6 +811,7 @@ async function onOptiScalerCurrent() {
         antiCheatAcknowledged = true;
       }
     }
+    const restartPower = !uninstall && !antiCheatAcknowledged ? power : undefined;
     if (current && gamePid > 0) {
       const terminate = await showFsrConfirm(
         '需要结束当前游戏',
@@ -825,13 +824,16 @@ async function onOptiScalerCurrent() {
       }
 
       statusMsg.value = `正在结束 ${gameName}…`;
-      const closed = await closeGame(gamePid, gameName, current.processCreated, current);
+      power.check();
+      const closed = await closeGame(gamePid, gameName, current.processCreated, current, power);
       if (!closed.ok) {
         errMsg.value = '关闭游戏失败：' + (closed.msgs?.join('；') || '未知错误');
         await showFsrMessage('OptiScaler 操作失败', errMsg.value, 'error');
         return;
       }
-      if (!(await waitForProcessExit(gamePid, current.processCreated))) {
+      const exited = await waitForProcessExit(gamePid, current.processCreated, power);
+      power.check();
+      if (!exited) {
         errMsg.value = `已发送结束命令，但原游戏 PID ${gamePid} 仍在运行，已终止${action}。`;
         await showFsrMessage('OptiScaler 操作失败', errMsg.value, 'error');
         return;
@@ -841,13 +843,15 @@ async function onOptiScalerCurrent() {
     if (gamePid > 0 && game.value?.pid === gamePid) game.value = null;
 
     statusMsg.value = `${action}中，请稍候…`;
-    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged });
+    power.check();
+    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
     if (!result.ok) {
       errMsg.value = `${action}失败：${result.msgs?.join('；') || '未知错误'}`;
       await showFsrMessage(`OptiScaler ${action}失败`, errMsg.value, 'error');
       return;
     }
 
+    power.check();
     let detail = uninstall
       ? `已卸载当前游戏的 OptiScaler。${result.restored ? `\n还原 ${result.restored} 个原文件。` : ''}${result.removed ? `\n清理 ${result.removed} 个文件。` : ''}`
       : `已为当前游戏安装 OptiScaler（${result.backend ? backendLabel(result.backend) : selectedBackendLabel}）。${result.written ? `\n写入 ${result.written} 个文件。` : ''}${result.version ? `\n版本：${result.version}` : ''}`;
@@ -857,7 +861,8 @@ async function onOptiScalerCurrent() {
     statusMsg.value = detail.replace(/\n/g, '');
     await showFsrMessage(`OptiScaler ${action}成功`, detail, 'success');
 
-    if (!uninstall && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true)) {
+    if (restartPower && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true)) {
+      restartPower.check();
       const restart = await showFsrConfirm(
         '是否重启游戏',
         `「${gameName}」已安装完成。\n是否现在启动游戏？`,
@@ -865,7 +870,7 @@ async function onOptiScalerCurrent() {
       );
       if (restart) {
         try {
-          await shell.execute(gamePath, []);
+          if (!await executePowerScoped(gamePath, [], undefined, restartPower)) throw new Error('系统未接受启动请求');
           statusMsg.value = `已启动：${gameName}`;
         } catch (e) {
           errMsg.value = '重启游戏失败：' + (e as Error).message;
@@ -1174,7 +1179,9 @@ async function launchApp(index: number, event: MouseEvent) {
   statusMsg.value = '';
   launchBusy.value = true;
   try {
-    if (!await launchSteamAddon(app.path, { userInitiated: true })) throw new Error('原生组件未确认启动请求');
+    if (!await launchSteamAddon(app.path, { userInitiated: true,
+      isCurrent: () => quickPageActive && epoch === quickPageEpoch,
+    })) throw new Error('原生组件未确认启动请求');
     statusMsg.value = `已发送启动请求：${app.name}`;
     confirmLaunchAction(epoch, origin);
   } catch (e) {

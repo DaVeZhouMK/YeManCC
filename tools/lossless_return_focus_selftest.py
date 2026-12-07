@@ -47,7 +47,7 @@ def main():
     source = (REPO / 'native/main.cpp').read_text('utf-8-sig')
     names = ['sgBaseName', 'focusFileTimeTicks', 'focusKnownOverlayName', 'focusBackgroundMonitorName',
              'focusWindowProcessName', 'focusIsKnownOverlayWindow', 'focusIsBackgroundMonitorWindow',
-             'focusIsolationSharedPowerChanged', 'focusSessionPowerAllowsAction',
+             'focusEndIsolationOnUi', 'focusIsolationSharedPowerChanged', 'focusSessionPowerAllowsAction',
              'focusTargetIdentityMatches', 'focusIsRestorableExactWindow', 'focusResolveTarget',
              'resolvePreviousFocusWindow', 'focusForegroundMatchesTarget', 'refocusPreviousWindow',
              'focusReleaseOwnedTopmost', 'focusClearSession', 'focusPrepareSummonSession',
@@ -78,6 +78,10 @@ def main():
     assert 'focusLosslessReturnInvalidate();' in function(source, 'nativeValveClearLocked')
     prefix = '\n'.join(blocks[n] for n in names[:-2])
     production = prefix + '\n#include "lossless_return_focus.h"\n' + blocks[names[-2]] + '\n' + blocks[names[-1]]
+    hide = function(source, 'hideWindowAnimated')
+    post_hide = re.search(r'if \(isMainWindow\) \{\s*focusEndIsolationOnUi\(\);\s*msiNativeForegroundUiEvent\(true\);\s*\}', hide)
+    assert post_hide and hide.index('ShowWindow(hwnd, SW_HIDE);') < post_hide.start(), 'missing ordinary post-hide isolation retirement'
+    production += '\nstatic void msiNativeForegroundUiEvent(bool){}\nstatic void fixtureHideIsolation(){const bool isMainWindow=true;\n' + post_hide[0] + '\n}\n'
     production += '\nstatic void registerLosslessIpc(){\n' + ipc_body + '\n}\n'
     production += '\nstatic LRESULT dispatchReturnTimer(WPARAM w=RETURN_GAME_FOCUS_TIMER_ID){\n' + timer_body + '\nreturn 0;\n}\n'
     production += '\nstatic LRESULT dispatchTaskViewCancellation(WPARAM w=RETURN_GAME_FOCUS_TIMER_ID){\n' + view_body + '\nreturn 0;\n}\n'
@@ -129,8 +133,12 @@ def main():
         results.append({'profile': profile, 'checks': int(count.group(1)), 'pass': True, 'realUiInputProcessImports': forbidden})
     controls = []
     for name, filename, old, new, expected in [
-        ('without-target-priority', 'production_focus.inc', 'if (focusLosslessReturnBegin(now)) return;',
-         '(void)now;', 'double-B overrides LS snapshot'),
+        ('without-summon-fse-scope', 'production_focus.inc', 'g_focusIsolationNonSteamFse.store(*outsideSteamFse, std::memory_order_release);',
+         'g_focusIsolationNonSteamFse.store(false, std::memory_order_release);', 'ROG FSE scope precedes the first light authorization attempt'),
+        ('without-hidden-fse-retirement', 'production_focus.inc', 'g_focusIsolationNonSteamFse.store(false, std::memory_order_release);',
+         '(void)0;', 'ordinary hide retires the FSE scope before returning focus'),
+        ('without-target-priority', 'production_focus.inc', 'if (focusLosslessReturnBegin(now)) {',
+         'if (false) {', 'double-B overrides LS snapshot'),
         ('without-three-request-limit', 'lossless_return_focus.h', 'state.attempts >= kLosslessReturnMaxAttempts',
          'false', 'denied foreground requests spend exactly three attempts'),
         ('without-public-lossless-retirement', 'production_focus.inc',
@@ -148,7 +156,7 @@ def main():
             if item.is_file() and item.suffix in {'.h', '.hpp', '.cpp', '.inc'}:
                 shutil.copyfile(item, control / item.name)
         changed = (control / filename).read_text('utf-8-sig')
-        assert changed.count(old) == 1, 'negative control mutation must be exact'
+        assert changed.count(old) == 1, f'{name}: negative control mutation must be exact'
         (control / filename).write_text(changed.replace(old, new), 'utf-8')
         exe = control / 'control.exe'
         cmd = control / 'compile.cmd'
@@ -166,6 +174,7 @@ def main():
         print('Negative control rejected: ' + name)
     current = (REPO / 'native/main.cpp').read_text('utf-8-sig')
     assert all(function(current, name) == body for name, body in blocks.items()), 'consumed main.cpp functions changed during run'
+    assert function(current, 'hideWindowAnimated') == hide, 'ordinary hide changed during run'
     assert braced(current, current.index('ipc_on("game.losslessReturnTarget",')) + ');' == ipc_body, 'IPC entry changed during run'
     assert braced(current, current.index('if (w == RETURN_GAME_FOCUS_TIMER_ID) {')) == timer_body, 'timer entry changed during run'
     assert braced(current, current.index(view_anchor)) == view_body, 'Task View timer entry changed during run'
@@ -177,6 +186,7 @@ def main():
                'sourceHashes': {p: sha(data) for p, data in snapshots.items()},
                'functionHashes': {name: sha(body.encode()) for name, body in blocks.items()},
                'entryHashes': {'ipc': sha(ipc_body.encode()), 'timer': sha(timer_body.encode()), 'power': sha(power_body.encode()),
+                               'ordinaryPostHideIsolation': sha(post_hide[0].encode()),
                                'taskViewTimerCancel': sha(view_body.encode()), 'taskViewAdmission': sha(view_admission.encode())},
                'profiles': results, 'negativeControls': controls, 'realApplicationsOrHardwareRun': False}
     (out / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n', 'utf-8')

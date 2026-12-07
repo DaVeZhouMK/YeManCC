@@ -12,9 +12,21 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const build = path.resolve(repo, '../../Build/CustomSteamLibrary');
 const root = path.resolve(process.argv[2] || path.join(build, 'controller-input-' + Date.now()));
 const coreEvidence=path.resolve(repo,'../../../Testing/YMCC/Evidence');
-assert([build,coreEvidence].some(base=>root.startsWith(base+path.sep)) && !fs.existsSync(root), 'Use a fresh isolated Build or Testing/YMCC/Evidence directory');
+assert([build,coreEvidence].some(base=>root.startsWith(base+path.sep)) && !fs.lstatSync(root,{throwIfNoEntry:false}), 'Use a fresh isolated Build or Testing/YMCC/Evidence directory');
+// Reject redirected parents before any profile or report files are created.
+for(let parent=path.dirname(root);;parent=path.dirname(parent)){
+  const entry=fs.lstatSync(parent,{throwIfNoEntry:false});
+  assert(!entry||entry.isDirectory()&&path.relative(parent,fs.realpathSync.native(parent))==='',`Fixture output parent is redirected: ${parent}`);
+  if(parent===path.dirname(parent))break;
+}
 fs.mkdirSync(root, { recursive: true });
 fs.mkdirSync(path.join(root,'case-observations'),{recursive:false});
+const childScratch=path.join(root,'scratch');
+fs.mkdirSync(childScratch);
+const childEnvironment={...process.env};
+const privateVariables=new Set(['TEMP','TMP','TMPDIR','LOCALAPPDATA','APPDATA']);
+for(const name of Object.keys(childEnvironment))if(privateVariables.has(name.toUpperCase()))delete childEnvironment[name];
+for(const name of privateVariables)childEnvironment[name]=childScratch;
 const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(process.env.YMCC_LIBRARY_CONTROLLER_CASES):null;
 const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const draftDropdownCases=[720,800].flatMap(height=>['primary','launch'].map(kind=>'editor-'+kind+'-draft-feedback-'+height));
@@ -116,7 +128,10 @@ const mock = `
         return;
       }
       const complete=()=>{
-        if(request.command==='removeGame'&&window.fixtureRemovalRefreshError){fixtureEmit({kind:'response',id:request.id,ok:false,error:'fixture refresh failed'});return;}
+        if(request.command==='removeGame'&&window.fixtureRemovalRefreshError){
+          const error=window.fixtureRemovalRefreshError;
+          fixtureEmit({kind:'response',id:request.id,ok:false,error:typeof error==='string'?error:'fixture refresh failed'});return;
+        }
         if(request.command==='commit'&&window.fixtureSteamRunning){listeners.forEach(listener=>listener({data:{kind:'response',id:request.id,ok:false,error:'fixture Steam is running'}}));return;}
         listeners.forEach(listener=>listener({data:{kind:'response',id:request.id,ok:true,result}}));
       };
@@ -134,10 +149,14 @@ const mock = `
       if(request.command==='closeSteam'&&window.fixtureHoldSteamStatusClose){window.fixtureReleaseSteamStatusClose=complete;return;}
       if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixtureHoldPicker){window.fixtureReleasePicker=complete;return;}
       if(['addRoot','addGame'].includes(request.command)&&window.fixtureHoldPickerWrite){window.fixtureReleasePickerWrite=complete;return;}
-      if(['removeGame','deleteFromSteam'].includes(request.command)&&window.fixtureHoldRemoval){window.fixtureReleaseRemoval=complete;return;}
+      if(['removeGame','deleteFromSteam'].includes(request.command)&&window.fixtureHoldRemoval){
+        window.fixtureReleaseRemoval=reply=>{if(reply)result=structuredClone(reply);complete();};return;
+      }
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
-      if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
+      if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){
+        window.fixtureReleaseArtworkRepair=reply=>{if(reply)result=structuredClone(reply);complete();};return;
+      }
       setTimeout(complete,request.command==='commit'?80:0);
     }
   };
@@ -155,9 +174,11 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const log = fs.openSync(path.join(root, 'browser.log'), 'w');
 const browser = spawn(edge, ['--headless=new','--disable-gpu','--no-first-run','--disable-extensions',
-  '--disable-background-networking','--remote-debugging-port=0','--remote-debugging-address=127.0.0.1',
+  '--disable-background-networking','--disable-component-update','--disable-domain-reliability','--disable-sync','--no-default-browser-check',
+  '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=127.0.0.1;localhost','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
+  '--remote-debugging-port=0','--remote-debugging-address=127.0.0.1',
   '--window-size=1280,900','--user-data-dir=' + path.join(root,'profile'),'about:blank'],
-  {windowsHide:true,stdio:['ignore',log,log]});
+  {windowsHide:true,stdio:['ignore',log,log],env:childEnvironment});
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const waiting = new Map(), cases = [];
 let socket, nextId = 1;
@@ -1829,6 +1850,18 @@ try {
         check(writes.length===1&&JSON.stringify([...writes[0].arguments.selectedGameDirectories].sort())===JSON.stringify([...dirs].sort()),
           'Batch wrote the wrong selection '+JSON.stringify({expected:dirs,writes:writes.map(call=>call.arguments.selectedGameDirectories)}));
         batchCues(1,1);
+        await stageBatchCommit(receipt=>{
+          receipt.accountResults.splice(1);
+          receipt.partialSteamAccounts=true;
+          receipt.skippedAccountCount=1;
+          receipt.accountCommitWarning='睡眠状态变化取消了后续账户；已确认的账户回执仍有效，请刷新核对，勿重复加入。';
+          fixtureSnapshot.steamAccountWriteWarning=receipt.accountCommitWarning;
+        });
+        start();await waitFor(()=>activeWorkspaceModal()?.id==='steam-add-notice-modal');
+        check($('#steam-add-notice-message').textContent.includes('部分完成 2 项')&&
+          $('#steam-add-notice-message').textContent.includes('勿重复加入'),'Power-stop receipt lost completed account results or warned incorrectly');
+        batchCues(1,0);await finishBatch();await frames();
+        check(batchCalls('commit').length===1&&!batchCalls('closeSteam').length,'Acknowledging partial account results replayed a write');
         for(const mutate of [
           receipt=>{const first=receipt.accountResults[0];first.committed=false;first.shortcutsVdfModified=false;first.reason='nothing-ready-to-add';first.items[0].status='already-in-steam';},
           receipt=>{receipt.partialSteamAccounts=true;},
@@ -2553,7 +2586,7 @@ try {
             input:workspaceInputTarget(document.activeElement),draftMatches:editDraft?.game===selectedActionGame}));
           return calls('refreshSteamArtwork')[0].arguments;
         };
-        const finish=async()=>{fixtureReleaseArtworkRepair();await waitFor(()=>!steamArtworkRequestInFlight&&!busyOwner);await frames();};
+        const finish=async reply=>{fixtureReleaseArtworkRepair(reply);await waitFor(()=>!steamArtworkRequestInFlight&&!busyOwner);await frames();};
         const originalButton=await stage(true);start();let args=await waiting();expect(1,0);
         check(args.expectedPrimaryExecutable===fixtureGame.primaryExecutable,'Single card lost primary binding');
         originalButton.click();await finish();expect(1,1);
@@ -2561,6 +2594,27 @@ try {
         await stage(false,{steamArtworkViewStale:true});start();args=await waiting();expect(1,0);
         check(args.expectedArtworkPrimaries.length===1&&normalizedUiPath(args.expectedArtworkPrimaries[0].primaryExecutable)===normalizedUiPath(fixtureGame.primaryExecutable),'Batch lost selected primary');
         await finish();expect(1,1);
+        await stage();start();await waiting();
+        await finish({dataRoot:fixtureSnapshot.dataRoot,steamWriteViewUnavailable:true,steamPlanError:'fixture refresh revoked',
+          steamArtworkWriteConfirmed:true,steamArtworkFilesRepaired:1,steamArtworkViewStale:true,steamArtworkPartial:false,
+          steamArtworkCoverageIncomplete:false,steamAccountWriteWarning:'游戏库列表刷新未确认，请刷新列表核对，勿重复修复。'});
+        expect(1,1);
+        check(snapshot.steamPlanReadPending===true&&snapshot.library.games.length===1,'Minimal write receipt replaced the cached library or allowed stale plan use');
+        check($('#steam-add-notice-title').textContent==='Steam 素材已写入'&&$('#steam-add-notice-message').textContent.includes('勿重复修复'),
+          'Confirmed write with a revoked refresh was presented as an incomplete write');
+        cleanup();await frames();
+        check(calls('refreshSteamArtwork').length===1&&!calls('commit').length&&!calls('closeSteam').length,'Acknowledging stale view replayed a write');
+        await stage();start();await waiting();
+        await finish({dataRoot:fixtureSnapshot.dataRoot,steamWriteViewUnavailable:true,steamPlanError:'fixture refresh revoked',
+          steamArtworkWriteConfirmed:false,steamArtworkFilesRepaired:2,steamArtworkViewStale:true,steamArtworkPartial:true,
+          steamArtworkCoverageIncomplete:false,steamAccountWriteWarning:'已确认的账户回执仍有效，请刷新核对，勿重复修复。'});
+        expect(1,0);
+        check(snapshot.steamPlanReadPending===true&&snapshot.library.games.length===1,'Partial repair discarded the cached library');
+        const partialMessage=$('#steam-add-notice-message').textContent;
+        check(partialMessage.includes('已写入并校验 2 个素材文件，部分账户未完成')&&partialMessage.includes('勿重复修复'),
+          'Partial repair lost confirmed file count or overstated completion');
+        cleanup();await frames();
+        check(calls('refreshSteamArtwork').length===1&&!calls('commit').length&&!calls('closeSteam').length,'Acknowledging partial repair replayed a write');
         for(const patch of [{steamArtworkFilesRepaired:0},{steamArtworkWriteConfirmed:false},{steamArtworkPartial:true},
                             {steamArtworkCoverageIncomplete:true},{dataRoot:'G:/Fixture/Wrong'}]){
           await stage(false,patch);start();await waiting();await finish();expect(1,0);
@@ -2645,13 +2699,22 @@ try {
         };
         const waiting=async()=>{await waitFor(()=>fixtureReleaseRemoval);check(calls('deleteFromSteam').length===1&&!calls('removeGame').length,'Wrong Steam-only submission');return calls('deleteFromSteam')[0].arguments;};
         const publish=(patch={})=>fixtureEmit({kind:'event',event:'library-game-removal-committed',sequence:calls('deleteFromSteam')[0]?.arguments.feedbackSequence,dataRoot:fixtureSnapshot.dataRoot,...patch});
-        const finish=async()=>{fixtureReleaseRemoval();await waitFor(()=>!busyOwner);await frames();};
+        const finish=async reply=>{fixtureReleaseRemoval(reply);await waitFor(()=>!busyOwner);await frames();};
         await stage(true);choose('confirm-confirm');let args=await waiting();
         check(args.expectedPrimaryExecutable===fixtureGame.primaryExecutable,'Wrong single card binding');expect(1,0);
         publish({dataRoot:'G:/Fixture/Wrong'});expect(1,0);publish();publish();expect(1,1);await finish();expect(1,1);
 
         await stage();choose('steam-delete-confirm');args=await waiting();check(args.expectedDeletePrimaries.length===1,'Wrong batch identity');expect(1,0);
         publish();expect(1,1);await finish();
+        await stage();choose('steam-delete-confirm');await waiting();publish();
+        await finish({dataRoot:fixtureSnapshot.dataRoot,steamWriteViewUnavailable:true,steamRemovalViewStale:true,steamRemovalPartial:false,
+          steamPlanError:'fixture refresh revoked',steamAccountWriteWarning:'游戏库状态尚未确认更新，请重新打开或刷新游戏库核对。'});
+        expect(1,1);
+        check(snapshot.steamPlanReadPending===true&&snapshot.library.games.length===1,'Minimal delete receipt replaced the local library or trusted stale membership');
+        check($('#steam-add-notice-title').textContent==='移出 Steam：请核对'&&$('#steam-add-notice-message').textContent.includes('Steam 删卡回执已确认，本地记录保留。'),
+          'Committed delete with a revoked refresh lost the confirmation or implied local removal');
+        closeSteamAddNotice();await frames();
+        check(calls('deleteFromSteam').length===1&&!calls('removeGame').length&&!calls('closeSteam').length,'Acknowledging stale delete view replayed a write');
         await stage(false,true);choose('steam-delete-confirm');await waitFor(()=>activeWorkspaceModal()?.id==='confirm-modal');
         expect(1,0);choose('confirm-confirm');args=await waiting();expect(2,0);
         check(args.forceCloseSteam&&args.feedbackSequence===receipts()[1].sequence,'Second consent did not replace first grant');
@@ -2734,6 +2797,13 @@ try {
 
         await stage(false,false);choose('confirm-alternative');await inFlight();
         check(call('removeGame')[0].arguments.removeSteamShortcut===true,'Missing combined deletion');emit();await finish();counts(1,1);
+        await stage(false,false);choose('confirm-alternative');await inFlight();
+        fixtureRemovalRefreshError='Steam 快捷方式已确认移除；睡眠状态变化取消了本地库记录删除。无需再次从 Steam 移除。';
+        await finish();counts(1,0);
+        check(snapshot.library.games.length===1&&snapshot.steamPlanReadPending===true,'Steam-only completion discarded the local card or left the old membership actionable');
+        check($('#steam-add-notice-message').textContent===fixtureRemovalRefreshError,'Combined deletion lost the committed Steam stage or the local cancellation');
+        closeSteamAddNotice();await frames();
+        check(call('removeGame').length===1&&!call('deleteFromSteam').length&&!call('closeSteam').length,'Acknowledging partial removal replayed a write');
         await stage(false,true);choose('confirm-alternative');await waitFor(()=>$('#confirm-title').textContent==='关闭 Steam 并删除');
         const first=sounds()[0].sequence;choose();await inFlight();
         check(call('removeGame')[0].arguments.forceCloseSteam===true&&sounds()[1].sequence!==first,'Exit dialog reused first authorization');

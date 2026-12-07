@@ -37,6 +37,12 @@ Reset-Focus;$script:sim.Accept=$false;$ok=Invoke-SteamFocus (New-FocusPorts) 3 '
 Assert ($ok -and $script:sim.Logs[0] -like '*submitted=False*confirmed=True*') 'observed foreground can succeed independently of request submission'
 Reset-Focus;$script:sim.Steal=$true;$ok=Invoke-SteamFocus (New-FocusPorts) 2 'startup-guard'
 Assert (-not $ok -and $script:sim.Logs[0] -like '*after=0x400/666*confirmed=False*') 'foreground stolen during handoff is observed rather than concealed'
+Reset-Focus;$ports=New-FocusPorts;$ports.Wait={$script:sim.Front.Pid=999}
+$ok=Invoke-SteamFocus $ports 2 'startup-guard'
+Assert (-not $ok -and $script:sim.Calls -eq 1 -and $script:sim.Logs[0] -like '*after=0x100/999*confirmed=False*') 'a matching HWND cannot confirm focus for a different process'
+Reset-Focus;$ports=New-FocusPorts;$ports.Wait={$script:sim.Target=[pscustomobject]@{Hwnd=[IntPtr]256;Pid=888;Birth=124L}}
+$ok=Invoke-SteamFocus $ports 2 'startup-guard'
+Assert (-not $ok -and $script:sim.Calls -eq 1 -and $script:sim.Logs[0] -like '*confirmed=False*') 'process replacement after dispatch cannot confirm the original target'
 Reset-Focus;$script:sim.Stale=$true;$ok=Invoke-SteamFocus (New-FocusPorts) 2 'startup-guard'
 Assert (-not $ok -and $script:sim.Calls -eq 0) 'retired target is rejected again immediately before dispatch'
 Reset-Focus;$script:sim.Mode='fseApi=False';$ok=Invoke-SteamFocus (New-FocusPorts) 1 'startup-guard'

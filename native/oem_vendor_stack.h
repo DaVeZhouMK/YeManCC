@@ -67,6 +67,7 @@ static const char* g_oemVendorStackQueueStage = "idle";
 static ULONGLONG g_oemVendorStackQueuedAt = 0, g_oemVendorStackStartedAt = 0;
 struct OemVendorStackQueueTicket {
     unsigned long long submittedEpoch = 0;
+    std::function<bool()> applyPowerCurrent;
     ~OemVendorStackQueueTicket() noexcept {
         try {
             std::lock_guard<std::mutex> lock(g_oemVendorStackMx);
@@ -436,8 +437,8 @@ static bool oemVendorServiceStable(SC_HANDLE service, DWORD& state) {
     }
     return false;
 }
-static bool oemVendorStackIntentCurrent(unsigned long long epoch) {
-    if (g_exitRequested.load(std::memory_order_acquire)) return false;
+static bool oemVendorStackIntentCurrent(unsigned long long epoch, const std::function<bool()>& powerCurrent = {}) {
+    if (g_exitRequested.load(std::memory_order_acquire) || (powerCurrent && !powerCurrent())) return false;
     std::lock_guard<std::mutex> lock(g_oemVendorStackMx);
     return g_oemVendorStackWanted && epoch == g_oemVendorStackRequested &&
         (epoch != g_oemVendorShieldWake.epoch || oemVendorStackShieldWakeAliveLocked(GetTickCount64()));
@@ -530,11 +531,13 @@ static bool oemVendorTaskQuery(const std::wstring& name, OemVendorTaskFacts& fac
 }
 #include "msi_task_xml_control.h"
 
-static bool oemVendorTaskSet(const std::wstring& name, bool enabled, bool stop, bool run) {
+static bool oemVendorTaskSet(const std::wstring& name, bool enabled, bool stop, bool run,
+                             const std::function<bool()>& current) {
     bool exists = false;
     const bool ok = oemVendorTaskAccess(name, [&](IRegisteredTask* task) {
-        HRESULT hr = task->put_Enabled(enabled ? VARIANT_TRUE : VARIANT_FALSE);
-        if (SUCCEEDED(hr) && stop) hr = task->Stop(0);
+        const auto allowed = [&] { return !current || current(); };
+        HRESULT hr = allowed() ? task->put_Enabled(enabled ? VARIANT_TRUE : VARIANT_FALSE) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        if (SUCCEEDED(hr) && stop) hr = allowed() ? task->Stop(0) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
         if (SUCCEEDED(hr) && run) { VARIANT empty{}; VariantInit(&empty); ComPtr<IRunningTask> running; hr = task->Run(empty, &running); }
         if (FAILED(hr)) SetLastError(static_cast<DWORD>(hr));
         return SUCCEEDED(hr);
@@ -548,7 +551,7 @@ static bool oemVendorProcessMatches(const std::wstring& image, const std::vector
     return std::any_of(names.begin(), names.end(), [&](const auto& n) { return _wcsicmp(base.c_str(), (n + L".exe").c_str()) == 0; });
 }
 static bool oemVendorProcessesStop(const std::vector<std::wstring>& names, unsigned long long epoch,
-                                  OemVendorWakeReadback* wake = nullptr) {
+                                  OemVendorWakeReadback* wake, const std::function<bool()>& powerCurrent) {
     if (names.empty()) return true;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
@@ -564,7 +567,7 @@ static bool oemVendorProcessesStop(const std::vector<std::wstring>& names, unsig
     if (!more && GetLastError() != ERROR_NO_MORE_FILES) ok = false;
     for (; more; more = Process32NextW(snapshot, &entry)) {
         if (!oemVendorProcessMatches(entry.szExeFile, names)) continue;
-        if (++matched > 32 || GetTickCount64() >= deadline || !oemVendorStackIntentCurrent(epoch)) { ok = false; break; }
+        if (++matched > 32 || GetTickCount64() >= deadline || !oemVendorStackIntentCurrent(epoch, powerCurrent)) { ok = false; break; }
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, entry.th32ProcessID);
         DWORD error = ERROR_SUCCESS; bool stopped = false;
         bool runningBeforeKnown = false, runningBefore = false, terminationAttempted = false, terminationAccepted = false;
@@ -576,7 +579,7 @@ static bool oemVendorProcessesStop(const std::vector<std::wstring>& names, unsig
             runningBefore = runningBeforeKnown && code == STILL_ACTIVE;
             if (runningBeforeKnown && !runningBefore) { stopped = true; exitVerified = true; ++alreadyExited; }
             else if (QueryFullProcessImageNameW(process, 0, image, &size) &&
-                     oemVendorProcessMatches(std::wstring(image, size), names) && oemVendorStackIntentCurrent(epoch)) {
+                     oemVendorProcessMatches(std::wstring(image, size), names) && oemVendorStackIntentCurrent(epoch, powerCurrent)) {
                 terminationAttempted = true; ++terminationAttempts;
                 terminationAccepted = TerminateProcess(process, 0) != FALSE;
                 stopped = terminationAccepted &&
@@ -621,11 +624,12 @@ static bool oemVendorProcessesStop(const std::vector<std::wstring>& names, unsig
 #else
 static OemVendorTaskDiscovery oemVendorTaskDiscover(const std::vector<std::wstring>&);
 static bool oemVendorTaskQuery(const std::wstring&, OemVendorTaskFacts&);
-static bool oemVendorTaskSet(const std::wstring&, bool, bool, bool);
+static bool oemVendorTaskSet(const std::wstring&, bool, bool, bool, const std::function<bool()>&);
 static bool oemVendorTaskRemovalReady(const std::wstring&);
-static bool oemVendorTaskRemove(const std::wstring&);
+static bool oemVendorTaskRemove(const std::wstring&, const std::function<bool()>&);
 static bool oemVendorTaskImport(const std::wstring&);
-static bool oemVendorProcessesStop(const std::vector<std::wstring>&, unsigned long long, OemVendorWakeReadback* = nullptr);
+static bool oemVendorProcessesStop(const std::vector<std::wstring>&, unsigned long long,
+                                  OemVendorWakeReadback*, const std::function<bool()>&);
 #endif
 
 static std::wstring oemVendorStackJournalPath() { return POWER_CONTROL_DIR + L"\\oem-vendor-stack-lease.json"; }
@@ -880,10 +884,10 @@ static bool oemVendorStackRestoreLocked(const char* reason, bool tasksOnly = fal
                     // A disabled-but-running task is unusual but legal. Run it
                     // through a temporary enabled state, then restore the
                     // disabled policy without stopping the running instance.
-                    ok = (facts.running || oemVendorTaskSet(lease.name, true, false, true)) &&
-                        oemVendorTaskSet(lease.name, false, false, false);
+                    ok = (facts.running || oemVendorTaskSet(lease.name, true, false, true, {})) &&
+                        oemVendorTaskSet(lease.name, false, false, false, {});
                 } else {
-                    ok = oemVendorTaskSet(lease.name, lease.wasEnabled, false, lease.wasRunning && !facts.running);
+                    ok = oemVendorTaskSet(lease.name, lease.wasEnabled, false, lease.wasRunning && !facts.running, {});
                 }
             }
             ok = ok && oemVendorTaskQuery(lease.name, facts) && facts.enabled == lease.wasEnabled &&
@@ -909,7 +913,8 @@ static bool oemVendorStackRestoreLocked(const char* reason, bool tasksOnly = fal
     }
     return (tasksOnly || g_oemVendorServiceLeases.empty()) && g_oemVendorTaskLeases.empty();
 }
-static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long requestedEpoch = 0) {
+static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long requestedEpoch,
+                                        const std::function<bool()>& powerCurrent) {
     // The serial I/O owner protects this one memo. Consume it up front, so a
     // failed, skipped, or ordinary apply cannot certify any later pass as quiet.
     struct QuietPass {
@@ -938,7 +943,8 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
       epoch = requestedEpoch ? requestedEpoch : g_oemVendorStackRequested;
       wakePass = epoch == g_oemVendorShieldWake.epoch;
       if (wakePass && controllerOnly && !taskReleaseWanted) wake.generation = g_oemVendorShieldWake.generation; }
-    if (!oemVendorStackIntentCurrent(epoch)) return false;
+    const auto current = [&] { return oemVendorStackIntentCurrent(epoch, powerCurrent); };
+    if (!current()) return false;
     const auto delivery = wake.generation ? oemVendorStackLogDeliveryEpoch() : 0;
     const auto observedPhase = wake.generation ? g_powerLifecycle.load(std::memory_order_acquire) : PowerLifecycle::Ready;
     const bool cachedPaths = !taskNames.empty() && !g_oemVendorTaskPaths.empty() && g_oemVendorTaskDiscoveryComplete;
@@ -959,7 +965,7 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
         { std::lock_guard<std::mutex> lock(g_oemVendorStackMx); g_oemVendorMsiServiceInventory = inventory; }
         appendNativeLifecycleLog("oem-vendor-stack", {{"state", "msi-service-inventory"}, {"requestedEpoch", epoch},
             {"inventory", inventory}, {"action", "read-only"}, {"discoveryAuthorizesMutation", false}});
-        if (!oemVendorStackIntentCurrent(epoch)) return false;
+        if (!current()) return false;
     }
     // Discover once per ordinary request. The short wake guard reuses exact
     // paths, preserving its original low-cost readback and retry schedule.
@@ -978,7 +984,7 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
     if (!taskNames.empty()) allOk = allOk && g_oemVendorTaskDiscoveryComplete;
     // The explicit MSI shield removes tasks; legacy takeover retains its disable path.
     for (const auto& name : taskNames.empty() ? std::vector<std::wstring>{} : g_oemVendorTaskPaths) {
-        if (!oemVendorStackIntentCurrent(epoch)) return false;
+        if (!current()) return false;
         OemVendorTaskFacts facts;
         if (!oemVendorTaskQuery(name, facts)) {
             allTasksAbsent = false;
@@ -1006,8 +1012,8 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
                 if (!oemVendorStackSaveJournal()) { lease->removePrepared = false; return false; }
             }
             if (ok) {
-                mutationAttempted = oemVendorStackIntentCurrent(epoch);
-                ok = mutationAttempted && oemVendorTaskRemove(name);
+                mutationAttempted = current();
+                ok = mutationAttempted && oemVendorTaskRemove(name, current);
                 if (ok) {
                     ok = oemVendorTaskQuery(name, facts);
                     if (ok && facts.exists) { SetLastError(ERROR_REVISION_MISMATCH); ok = false; }
@@ -1031,15 +1037,15 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
         const OemVendorTaskFacts before = facts;
         bool ok = true, mutationAttempted = false;
         if (facts.enabled || facts.running) {
-            mutationAttempted = oemVendorStackIntentCurrent(epoch);
-            ok = mutationAttempted && oemVendorTaskSet(name, false, facts.running, false);
+            mutationAttempted = current();
+            ok = mutationAttempted && oemVendorTaskSet(name, false, facts.running, false, current);
         }
         // Already inactive tasks need one read on a periodic pass. Only a
         // mutation needs another readback; keep the original full audit for
         // ordinary settings requests.
         if (!wakePass || mutationAttempted) {
             const auto deadline = GetTickCount64() + 2000;
-            while (ok && oemVendorStackIntentCurrent(epoch) && oemVendorTaskQuery(name, facts) && facts.running && GetTickCount64() < deadline) Sleep(50);
+            while (ok && current() && oemVendorTaskQuery(name, facts) && facts.running && GetTickCount64() < deadline) Sleep(50);
             ok = ok && oemVendorTaskQuery(name, facts) && facts.exists && !facts.enabled && !facts.running;
         }
         appendNativeLifecycleLog("oem-vendor-stack", {{"state", ok ? "task-disabled" : "task-disable-failed"},
@@ -1053,7 +1059,7 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
     SC_HANDLE scm = names.empty() ? nullptr : oemVendorStackIoCall("apply", "OpenSCManagerW", L"SCM", [&] { return OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT); });
     if (!names.empty() && !scm) { appendNativeLifecycleLog("oem-vendor-stack", {{"state", "apply-failed"}, {"reason", "scm-open-failed"}, {"win32Error", GetLastError()}}); return false; }
     for (const auto& name : names) {
-        if (!oemVendorStackIntentCurrent(epoch)) { allOk = false; break; }
+        if (!current()) { allOk = false; break; }
         SC_HANDLE service = oemVendorStackIoCall("apply", "OpenServiceW", name.c_str(), [&] { return OpenServiceW(scm, name.c_str(), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_CHANGE_CONFIG); });
         if (!service) {
             const auto error = GetLastError();
@@ -1084,10 +1090,10 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
         }
         bool disabled = original == SERVICE_DISABLED, stopSent = false;
         DWORD disableError = ERROR_SUCCESS, stopError = ERROR_SUCCESS;
-        if (!disabled && oemVendorStackIntentCurrent(epoch)) disabled = oemVendorStackIoCall("apply", "ChangeServiceConfigW:DISABLED", name.c_str(), [&] { return ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_DISABLED,
+        if (!disabled && current()) disabled = oemVendorStackIoCall("apply", "ChangeServiceConfigW:DISABLED", name.c_str(), [&] { return ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_DISABLED,
             SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr); }) != FALSE;
         if (!disabled) disableError = GetLastError();
-        if (disabled && before != SERVICE_STOPPED && oemVendorStackIntentCurrent(epoch)) {
+        if (disabled && before != SERVICE_STOPPED && current()) {
             SERVICE_STATUS status{}; stopSent = oemVendorStackIoCall("apply", "ControlService:STOP", name.c_str(), [&] { return ControlService(service, SERVICE_CONTROL_STOP, &status); }) != FALSE;
             if (stopSent) { if (!oemVendorStackIoCall("apply", "service-stopped-poll", name.c_str(), [&] { return oemVendorServiceWait(service, SERVICE_STOPPED, kOemVendorServiceBudgetMs); })) stopError = GetLastError(); }
             else stopError = GetLastError();
@@ -1105,11 +1111,11 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
         oemVendorStackIoCall("apply", "CloseServiceHandle", name.c_str(), [&] { return CloseServiceHandle(service); });
     }
     if (scm) oemVendorStackIoCall("apply", "CloseServiceHandle:SCM", L"SCM", [&] { return CloseServiceHandle(scm); });
-    if (oemVendorStackIntentCurrent(epoch)) {
+    if (current()) {
         // Preserve the process evidence when task presence, discovery or a
         // failure has already made this pass interesting.
         wake.repeat = wake.repeat && allTasksAbsent && allOk;
-        allOk = oemVendorProcessesStop(processNames, epoch, wake.generation ? &wake : nullptr) && allOk;
+        allOk = oemVendorProcessesStop(processNames, epoch, wake.generation ? &wake : nullptr, powerCurrent) && allOk;
     }
     else allOk = false;
     if (controllerOnly && !wakePass) {
@@ -1123,7 +1129,7 @@ static bool oemVendorStackApplyIfNeeded(const char* reason, unsigned long long r
     }
     // Missing declared services are explicit, not an assertion of a suppressed key.
     const bool serviceTargetsOk = names.empty() || (existing > 0 && confirmed == existing && unavailable == 0);
-    allOk = allOk && serviceTargetsOk && oemVendorStackIntentCurrent(epoch);
+    allOk = allOk && serviceTargetsOk && current();
     const bool quiet = wake.generation && allOk && allTasksAbsent && wake.noProcessMatches;
     oemVendorStackReadbackLog(wake, quiet && wake.repeat, [&] { return json{
         {"state", allOk ? "applied" : "partial-or-unavailable"}, {"existingServices", existing},
@@ -1150,7 +1156,13 @@ static void oemVendorStackSchedule() {
       if (g_oemVendorStackOpQueued || g_oemVendorStackRequested == g_oemVendorStackCompleted ||
           g_exitRequested.load(std::memory_order_acquire) || g_machineIdentity.family == YmccFamily::Unknown ||
           (g_oemVendorStackRetryAt && GetTickCount64() < g_oemVendorStackRetryAt)) return;
+      std::function<bool()> applyPowerCurrent;
+      if (g_machineIdentity.family == YmccFamily::MsiClaw && g_oemVendorStackWanted) {
+          applyPowerCurrent = oemVendorStackCaptureApplyPower();
+          if (!applyPowerCurrent) return;
+      }
       ticket = std::make_shared<OemVendorStackQueueTicket>();
+      ticket->applyPowerCurrent = std::move(applyPowerCurrent);
       g_oemVendorStackOpQueued = true;
       ticket->submittedEpoch = g_oemVendorStackRequested;
       g_oemVendorStackQueueOwner = ticket.get();
@@ -1167,6 +1179,9 @@ static void oemVendorStackSchedule() {
           g_oemVendorStackStartedAt = GetTickCount64(); }
         oemVendorStackQueueLog("worker-started", ticket->submittedEpoch, epoch, true);
         const auto started = GetTickCount64();
+        const bool requiresPower = wanted && g_machineIdentity.family == YmccFamily::MsiClaw;
+        const auto powerRetired = [&] { return requiresPower && (epoch != ticket->submittedEpoch ||
+            !ticket->applyPowerCurrent || !ticket->applyPowerCurrent()); };
         bool ok = false;
         try {
           std::lock_guard<std::mutex> io(g_oemVendorStackIoMx);
@@ -1180,7 +1195,7 @@ static void oemVendorStackSchedule() {
           { std::lock_guard<std::mutex> lock(g_oemVendorStackMx);
             current = epoch == g_oemVendorStackRequested &&
                 (!wakePass || oemVendorStackShieldWakeAliveLocked(GetTickCount64())); }
-          if (current) {
+          if (current && !powerRetired()) {
               if (!g_oemVendorStackStartupRecovered) {
                   // A current MSI ON intent continues validated task-only leases.
                   // Restoring them first would enable/run the official frontend
@@ -1194,10 +1209,10 @@ static void oemVendorStackSchedule() {
                       appendNativeLifecycleLog("oem-vendor-stack", {{"state", "startup-task-leases-retained"},
                           {"requestedEpoch", epoch}, {"taskCount", g_oemVendorTaskLeases.size()}, {"restoredBeforeApply", false}});
               }
-              if (g_oemVendorStackStartupRecovered) {
+              if (g_oemVendorStackStartupRecovered && !powerRetired()) {
                   if (wanted && !g_exitRequested.load(std::memory_order_acquire))
-                      ok = oemVendorStackApplyIfNeeded(wakePass ? "msi-wake-guard" : "configured-oem-rule", epoch);
-                  else ok = oemVendorStackRestoreLocked("intent-cleared");
+                      ok = oemVendorStackApplyIfNeeded(wakePass ? "msi-wake-guard" : "configured-oem-rule", epoch, ticket->applyPowerCurrent);
+                  else if (!wanted) ok = oemVendorStackRestoreLocked("intent-cleared");
               }
           }
         }
@@ -1206,13 +1221,16 @@ static void oemVendorStackSchedule() {
             // consumer's publication or account for its existing retry budget.
             oemVendorStackQueueLog("worker-exception", ticket->submittedEpoch, epoch, false);
         }
+        bool retired, successor;
         bool exhausted = false;
         { std::lock_guard<std::mutex> lock(g_oemVendorStackMx);
           g_oemVendorStackOpQueued = false;
           g_oemVendorStackQueueOwner = nullptr;
           g_oemVendorStackQueueStage = "settled";
           oemVendorStackShieldWakeRefreshLocked(GetTickCount64());
-          if (epoch == g_oemVendorStackRequested &&
+          retired = powerRetired();
+          successor = ticket->submittedEpoch != g_oemVendorStackRequested;
+          if (!retired && epoch == g_oemVendorStackRequested &&
               (!wakePass || oemVendorStackShieldWakeAliveLocked(GetTickCount64()))) {
               if (wakePass) g_oemVendorShieldWake.next = GetTickCount64() + kOemVendorShieldWakeIntervalMs;
               ++g_oemVendorStackAttempts;
@@ -1226,12 +1244,13 @@ static void oemVendorStackSchedule() {
                   GetTickCount64() + (g_oemVendorStackAttempts == 1 ? 1000 : 3000);
           }
         }
-        oemVendorStackQueueLog("worker-finished", ticket->submittedEpoch, epoch, ok);
-        if (wakePass) appendNativeLifecycleLog("oem-vendor-stack", {{"state", "wake-guard-pass"},
+        oemVendorStackQueueLog(retired ? "worker-power-retired" : "worker-finished", ticket->submittedEpoch, epoch, ok && !retired);
+        if (wakePass && !retired) appendNativeLifecycleLog("oem-vendor-stack", {{"state", "wake-guard-pass"},
             {"requestedEpoch", epoch}, {"ok", ok}, {"durationMs", GetTickCount64() - started},
             {"intervalMs", kOemVendorShieldWakeIntervalMs}});
         if (exhausted) appendNativeLifecycleLog("oem-vendor-stack", {{"state", "retry-exhausted"}, {"attempts", kOemVendorMaxAttempts}, {"externalDefaultActionSuppressed", "NOT_CONFIRMED"}});
-        oemVendorStackSchedule(); // Newer intent only, or later existing 400ms refresh.
+        // A new intent can claim a fresh ticket. An unchanged retired intent waits for maintenance.
+        if (!retired || successor) oemVendorStackSchedule();
     }); } catch (...) { accepted = false; }
     if (!accepted) {
         std::lock_guard<std::mutex> lock(g_oemVendorStackMx);

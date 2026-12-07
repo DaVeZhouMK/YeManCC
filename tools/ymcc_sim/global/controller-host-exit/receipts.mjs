@@ -12,7 +12,8 @@ const read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,'')),norm=p
 const nativeExitChildReceiptLimit=8*1024*1024;
 const directReceiptPath=file=>path.isAbsolute(file)&&path.relative(file,fs.realpathSync.native(file))==='';
 // Match descriptor and path observations; Windows may report different volume IDs for them.
-const sameReceiptState=(a,b)=>a.isFile()&&b.isFile()&&(process.platform==='win32'||a.dev===b.dev)&&
+const sameReceiptState=(a,b,pathToHandle=false)=>a.isFile()&&b.isFile()&&
+ (a.dev===b.dev||(pathToHandle&&process.platform==='win32'&&a.dev===0n))&&
  a.ino===b.ino&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
 export function readBoundedChildReceipt(file){
  const initial=fs.lstatSync(file,{bigint:true});
@@ -22,7 +23,7 @@ export function readBoundedChildReceipt(file){
  const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
  try{
   const before=fs.fstatSync(fd,{bigint:true});
-  need(sameReceiptState(initial,before),changed);
+  need(sameReceiptState(initial,before,true),changed);
   // Read at most the initial size plus one byte, to detect growth without chasing the writer.
   const raw=Buffer.allocUnsafe(size+1);
   let offset=0;
@@ -32,7 +33,7 @@ export function readBoundedChildReceipt(file){
    offset+=count;
   }
   need(offset===size&&sameReceiptState(before,fs.fstatSync(fd,{bigint:true}))&&
-   sameReceiptState(before,fs.lstatSync(file,{bigint:true}))&&directReceiptPath(file),changed);
+   sameReceiptState(initial,fs.lstatSync(file,{bigint:true}))&&directReceiptPath(file),changed);
   return raw.subarray(0,size);
  }finally{fs.closeSync(fd);}
 }
@@ -79,7 +80,7 @@ function validateRetainedParentCase(name,x){
   return;
  }
  need(x.actualEnsure?.returned===true&&x.actualEnsure.actualLocalGetter===true&&x.actualEnsure.wholeMainAndWmAppReadyExecuted===false&&c?.cleanupCompleted===true&&c.readyPosts===1&&c.cleanupCode===0&&c.sameWorkerCompleted===true&&Number.isSafeInteger(c.originalTid)&&c.originalTid>0,'NATIVE_EXIT_PARENT_SAME_WORKER_COMPLETES');
- need(b?.workerStillRunning===true&&b.workerTid===c.originalTid&&b.cleanupCompleted===false&&b.readyPosts===0&&b.checkpointLogCount===1&&b.actualAwaitStageElapsedMs>=31000&&b.actualAwaitStageElapsedMs<32000&&b.steppedSleepCalls>0&&b.steppedSleepCalls<=124&&b.retainedReceipt?.observationEnded===false&&b.retainedReceipt.continuationRetained===true&&b.retainedReceipt.processExitAuthorized===false,'NATIVE_EXIT_PARENT_RETAINED_CHECKPOINT');
+ need(b?.workerStillRunning===true&&b.workerTid===c.originalTid&&b.cleanupCompleted===false&&b.readyPosts===0&&b.checkpointLogCount===1&&Number.isFinite(b.actualAwaitStageElapsedMs)&&b.actualAwaitStageElapsedMs>=31000&&b.actualAwaitStageElapsedMs<32000&&Number.isSafeInteger(b.steppedSleepCalls)&&b.steppedSleepCalls>0&&b.steppedSleepCalls<=124&&b.retainedReceipt?.observationEnded===false&&b.retainedReceipt.continuationRetained===true&&b.retainedReceipt.processExitAuthorized===false,'NATIVE_EXIT_PARENT_RETAINED_CHECKPOINT');
  const captureReady=name==='busy-host-budget'||name==='permanent-close-budget';
  const producerReady=captureReady||name==='capture-nonproducer-debt';
  const independentHost=name==='capture-nonproducer-debt',closeDebt=name==='permanent-close-budget';

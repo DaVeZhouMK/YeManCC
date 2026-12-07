@@ -2,7 +2,8 @@
 #include "gamepad_backend_cost.h"
 #include <utility>
 namespace ymcc::input::backendCost {
-inline constexpr char kWindowSchema[] = "ymcc-gamepad-backend-cost-v2";
+inline constexpr char kLegacyWindowSchema[] = "ymcc-gamepad-backend-cost-v2";
+inline constexpr char kWindowSchema[] = "ymcc-gamepad-backend-cost-v3";
 inline constexpr unsigned kEmptyRouteToken = 0;
 
 template<class Json> Json snapshotJson(const Snapshot& s) {
@@ -34,15 +35,19 @@ template<class Json> Json compactSnapshotJson(const Snapshot& s) {
         if (row.n) return snapshotJson<Json>(s);
     return Json(kEmptyRouteToken);
 }
-template<class Json> Json windowJson(Counters& counters) {
+template<class Json> Json windowDescriptionV3() {
     Json value = Json::object();
-    value["schema"] = kWindowSchema;
     value["measurement"] = "steady_clock elapsed around calls; not thread CPU or pure hardware I/O";
     value["windowSemantics"] = "enabled observations since preceding drain; gate gaps may exist; independent atomic counters may straddle emissions";
     value["resultCodeCapacityPerRoute"] = kResultCodeCapacity;
     value["resultCodeAssignment"] = "first eight distinct U32 results per route per process; assignments retained across drains; overflow counted with last observed sample";
     value["coverage"] = "gamepadReadState wrappers (before fault override), MSI Poll/GetDeviceState and System32 diagnostic; lifecycle target probes excluded";
     value["msiCanonicalSnapshot"] = "published atomic frame copy inside gpRead; no new device call and no separate duration here";
+    return value;
+}
+template<class Json> Json windowJson(Counters& counters) {
+    Json value = Json::object();
+    value["schema"] = kWindowSchema;
     static constexpr const char* sources[kSourceCount] = {"bus", "ui-wm-input", "ui-timer", "other"};
     static constexpr const char* purposes[kPurposeCount] = {"realtime", "discovery", "guard"};
     Json xinput = Json::object();
@@ -50,11 +55,13 @@ template<class Json> Json windowJson(Counters& counters) {
         Json byPurpose = Json::object();
         for (std::size_t p = 0; p < kPurposeCount; ++p) {
             Json apis = Json::object();
-            apis["canonical"] = compactSnapshotJson<Json>(counters.xinput[Counters::route(src, p, false)].drain());
-            apis["ordinal100"] = compactSnapshotJson<Json>(counters.xinput[Counters::route(src, p, true)].drain());
-            byPurpose[purposes[p]] = std::move(apis);
+            auto canonical = compactSnapshotJson<Json>(counters.xinput[Counters::route(src, p, false)].drain());
+            auto ordinal = compactSnapshotJson<Json>(counters.xinput[Counters::route(src, p, true)].drain());
+            if (canonical.is_object()) apis["canonical"] = std::move(canonical);
+            if (ordinal.is_object()) apis["ordinal100"] = std::move(ordinal);
+            if (!apis.empty()) byPurpose[purposes[p]] = std::move(apis);
         }
-        xinput[sources[src]] = std::move(byPurpose);
+        if (!byPurpose.empty()) xinput[sources[src]] = std::move(byPurpose);
     }
     value["xinputWrappers"] = std::move(xinput);
     value["system32Diagnostic"] = compactSnapshotJson<Json>(counters.system32.drain());

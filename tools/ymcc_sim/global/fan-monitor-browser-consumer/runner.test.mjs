@@ -2,7 +2,25 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 import {allocateScratch,verifyScratch,scratchFor,cleanupScratch} from './scratch.mjs';import {parseArgs,verifyWorker} from './run.mjs';import {getFanMonitorBrowserAdapters,CASE_ID,REPO} from './adapter.mjs';import {buildVersionedBrowserFixture} from './fixture-contract.mjs';
 const spec=JSON.parse(fs.readFileSync(new URL('./spec.json',import.meta.url),'utf8')),tool=JSON.parse(fs.readFileSync(new URL('./toolchain-inputs.json',import.meta.url),'utf8'));
 const raw=()=>({passed:true,status:'PASS',original:{status:'INCOMPATIBLE_SYNTHETIC_FPS_FIXTURE',line:18},originalAssertionsRecoverable:true,positive:{checks:41,naturalOriginalEndpoint:true,caseNames:[...spec.expectedCaseNames]},negative:{line:15,expectedCase:spec.fault.expectedCase},nativeBusinessReexecuted:false,physicalAcceptance:false,productChanges:0});
-test('descriptor binds exact upstream source/artifact identities and actual renderer sources',()=>{const[a]=getFanMonitorBrowserAdapters();assert.equal(a.id,CASE_ID);assert(a.evidenceInputs.includes('src/components/MonitorHudTemplate.vue'));assert(a.evidenceInputs.includes('src/bridge/monitorHudRenderer.ts'));assert(a.evidenceInputs.includes('native/main.cpp'),'upstream main provenance remains current');assert(a.artifactInputs.length<=640);assert(a.artifactInputs.some(file=>file.endsWith('NATIVE-FAN-PAYLOADS.json')));assert.deepEqual(a.resultFiles,['fan-browser/result.json']);});
+const readUpstream=()=>JSON.parse(fs.readFileSync(new URL('./upstream-current.json',import.meta.url),'utf8'));
+function mockOriginal(t,respond){const upstream=readUpstream(),readFile=fs.readFileSync;t.mock.method(fs,'readFileSync',(file,...args)=>file===upstream.originalGlobalResult?respond():readFile(file,...args));return upstream;}
+test('descriptor binds exact upstream source/artifact identities and actual renderer sources',t=>{
+ const candidate='fixture-candidate.dll';
+ mockOriginal(t,()=>JSON.stringify({results:[{id:'sensor.passive-fan-monitor-consumer',sourceInputs:[{path:'native/main.cpp'}],candidateArtifacts:[{path:candidate}]}]}));
+ const [a]=getFanMonitorBrowserAdapters();assert.equal(a.id,CASE_ID);assert.equal(a.blockedReason,undefined);assert(a.evidenceInputs.includes('src/components/MonitorHudTemplate.vue'));assert(a.evidenceInputs.includes('src/bridge/monitorHudRenderer.ts'));assert(a.evidenceInputs.includes('native/main.cpp'),'upstream main provenance remains current');assert(a.artifactInputs.length<=640);assert(a.artifactInputs.includes(candidate));assert(a.artifactInputs.some(file=>file.endsWith('NATIVE-FAN-PAYLOADS.json')));assert.deepEqual(a.resultFiles,['fan-browser/result.json']);
+});
+test('descriptor blocks only a missing original and preserves the upstream paths',t=>{
+ const missing=Object.assign(new Error('missing original'),{code:'ENOENT'});
+ const upstream=mockOriginal(t,()=>{throw missing;});
+ const [a]=getFanMonitorBrowserAdapters();assert.equal(a.id,CASE_ID);assert.equal(a.blockedReason,'FAN_BROWSER_UPSTREAM_ORIGINAL_MISSING');
+ for(const file of [upstream.originalGlobalResult,upstream.payload,upstream.sourceReceipt])assert(a.artifactInputs.includes(file));
+});
+test('descriptor still rejects malformed, unrelated, or unreadable originals',t=>{
+ let respond=()=>'{';mockOriginal(t,()=>respond());
+ assert.throws(()=>getFanMonitorBrowserAdapters(),SyntaxError);
+ respond=()=>JSON.stringify({results:[]});assert.throws(()=>getFanMonitorBrowserAdapters(),/FAN_BROWSER_UPSTREAM_DESCRIPTOR_MISSING/);
+ const denied=Object.assign(new Error('unreadable original'),{code:'EACCES'});respond=()=>{throw denied;};assert.throws(()=>getFanMonitorBrowserAdapters(),error=>error===denied);
+});
 test('all41 exact original case names and natural endpoint are mandatory',()=>{assert.deepEqual(verifyWorker(raw(),spec),{versionedRendererChecks:41,originalAssertCallSites:14});for(const change of ['count','case','endpoint']){const r=raw();if(change==='count')r.positive.checks--;else if(change==='case')r.positive.caseNames.pop();else r.positive.naturalOriginalEndpoint=false;assert.throws(()=>verifyWorker(r,spec),/V2_INCOMPLETE/);}});
 test('original FPS failure stays separate and cannot be relabelled a complete original pass',()=>{for(const change of ['status','line','recoverable']){const r=raw();if(change==='status')r.original.status='PASS';else if(change==='line')r.original.line=17;else r.originalAssertionsRecoverable=false;assert.throws(()=>verifyWorker(r,spec),/ORIGINAL_COMPATIBILITY/);}});
 test('wrong renderer fault, duplicate native execution and physical/product upgrades remain rejected',()=>{for(const change of ['fault','line','native','physical','product']){const r=raw();if(change==='fault')r.negative.expectedCase='wrong';else if(change==='line')r.negative.line=14;else if(change==='native')r.nativeBusinessReexecuted=true;else if(change==='physical')r.physicalAcceptance=true;else r.productChanges=1;assert.throws(()=>verifyWorker(r,spec),/FAULT_OR_SCOPE/);}});

@@ -70,6 +70,33 @@ static void steamLightGamepadEndIsolation() {
     g_steamLightGamepadLeaseState.store({}, std::memory_order_release);
 }
 
+static void steamLightGamepadRetireInactiveLease() {
+    const auto lease = g_steamLightGamepadLeaseState.load(std::memory_order_acquire);
+    if (lease && lease->nativeOnly &&
+        g_focusIsolationPrepared.load(std::memory_order_acquire) &&
+        g_controllerFrontendIsolationEnabled.load(std::memory_order_acquire) &&
+        !g_exitRequested.load(std::memory_order_acquire) &&
+        g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Ready &&
+        inputHostConfiguredPersona() == "disabled" && lease->proof->power == currentPowerGeneration() &&
+        lease->proof->intent == g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)) {
+        if (lease->fallback.load(std::memory_order_acquire)) return;
+        if (!g_focusIsolationGameOpen.load(std::memory_order_acquire) &&
+            !lease->acknowledgedDeadline.load(std::memory_order_acquire)) {
+            const auto intent = g_steamLightGamepadIntent.load(std::memory_order_acquire);
+            if (intent && intent->enabled && intent->lease == lease) {
+                auto parked = std::make_shared<SteamLightGamepadLeaseState>();
+                parked->proof = lease->proof;
+                parked->session = lease->session;
+                parked->initialDeadline = lease->initialDeadline;
+                parked->nativeOnly = true;
+                g_steamLightGamepadLeaseState.store(std::move(parked), std::memory_order_release);
+            }
+            return;
+        }
+    }
+    steamLightGamepadEndIsolation();
+}
+
 static bool steamLightGamepadIntentCurrent(const std::shared_ptr<const SteamLightGamepadIntent>& intent) {
     if (!intent || g_steamLightGamepadIntent.load(std::memory_order_acquire) != intent) return false;
     if (!intent->enabled) return true;
@@ -222,7 +249,7 @@ static void steamLightGamepadUiChanged() {
     const bool demand = !g_exitRequested.load(std::memory_order_acquire) &&
         g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Ready &&
         gamepadUiOutputIsolationEligible() && !radialHasInputOwner() && !customSteamLibraryInputSuppressed();
-    if (!demand) steamLightGamepadEndIsolation();
+    if (!demand) steamLightGamepadRetireInactiveLease();
     const auto previous = g_steamLightGamepadIntent.load(std::memory_order_acquire);
     const auto proof = g_focusLightIsolationTicket.load(std::memory_order_acquire);
     bool enabled = demand && proofQualified && proof == checkedProof;

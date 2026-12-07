@@ -13,6 +13,8 @@
 #include <vector>
 #include "json.hpp"
 #include "sleep_power_state.h"
+#include "mouse_mode_policy.h"
+static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 @@HEADER@@
 using json=nlohmann::json;using ULONGLONG=unsigned long long;
 static std::atomic<bool> failAllocation{false},armAuthorityAllocation{false};static unsigned allocationFailures=0;

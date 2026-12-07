@@ -54,6 +54,8 @@ export function originalLifecycleRuntimeLabels(mutation=null){
 }
 export const TERMINAL29_LIFECYCLE_RUNTIME_POLICY='owned-lifecycle-child-v1';
 const originalRuntimeEntry='if(argc!=3&&argc!=4&&argc!=5)return 2;const std::wstring mode=argv[2];std::wstring selectedCase;';
+const guardedRuntimePrefixSha256='f39dbbe71d8e9e2df515109ccbf87a55c64f30d7a30fc81a93eda664effd5f45';
+const runtimeModeDeclaration='const std::wstring mode=argv[2];std::wstring selectedCase;';
 export const terminal29LifecycleRuntimeEntry='if(argc!=3||!fixturePrivateRuntimeRootAllowed(argv[1],true,argv[2]))return 2;const auto fixtureRuntimeRoot=normalizeWindowsPathForCompare(argv[1]);if(normalizeWindowsPathForCompare(POWER_CONTROL_DIR)!=fixtureRuntimeRoot||normalizeWindowsPathForCompare(YM_SETTINGS_FILE)!=fixtureRuntimeRoot+L"\\\\yeman-settings.json"||normalizeWindowsPathForCompare(YM_SETTINGS_BACKUP_FILE)!=fixtureRuntimeRoot+L"\\\\yeman-settings.json.bak")return 2;const std::wstring mode=argv[2];std::wstring selectedCase;';
 function runtimeOwnership(canonical){
  const base=path.resolve(import.meta.dirname,'../../../../../../Testing/YMCC/Evidence'),relative=path.relative(base,canonical);
@@ -198,8 +200,20 @@ export function isolateCurrentFixtureSettingsMutex(original,{runtimeRoot,moduleM
  if(runtimeReusePolicy!==undefined&&!runtimeBoundaryOnly){
   const entry=originalRuntimeEntry;
   const guarded=runtimeReusePolicy===TERMINAL29_LIFECYCLE_RUNTIME_POLICY?terminal29LifecycleRuntimeEntry:'if(argc!=3&&argc!=4&&argc!=5)return 2;if(!fixturePrivateRuntimeRootAllowed(argv[1],true))return 2;const auto fixtureRuntimeRoot=normalizeWindowsPathForCompare(argv[1]);if(normalizeWindowsPathForCompare(POWER_CONTROL_DIR)!=fixtureRuntimeRoot||normalizeWindowsPathForCompare(YM_SETTINGS_FILE)!=fixtureRuntimeRoot+L"\\\\yeman-settings.json"||normalizeWindowsPathForCompare(YM_SETTINGS_BACKUP_FILE)!=fixtureRuntimeRoot+L"\\\\yeman-settings.json.bak")return 2;const std::wstring mode=argv[2];std::wstring selectedCase;';
-  assert.equal(text.split(entry).length,2,'EXACT_ORIGINAL_MAIN_ADMISSION_REQUIRED');
-  text=text.replace(entry,guarded);edits.push({before:entry,after:guarded});
+  const starts=[...text.matchAll(/^ if\(argc!=3&&argc!=4&&argc!=5\)return 2;\r?\n const fspath::path runtimeRoot\(argv\[1\]\);/gm)];
+  if(starts.length===0){
+   assert.equal(text.split(entry).length,2,'EXACT_ORIGINAL_MAIN_ADMISSION_REQUIRED');
+   text=text.replace(entry,guarded);edits.push({before:entry,after:guarded});
+  }else{
+   assert.equal(starts.length,1,'EXACT_ORIGINAL_MAIN_ADMISSION_REQUIRED');
+   const start=starts[0].index,mode=text.indexOf(' '+runtimeModeDeclaration,start);
+   const prefix=text.slice(start,mode);
+   assert(mode>start&&sha(prefix.replaceAll('\r\n','\n'))===guardedRuntimePrefixSha256,'EXACT_ORIGINAL_MAIN_ADMISSION_REQUIRED');
+   // Keep the source fixture's filesystem checks before adding the generated mode boundary.
+   const before=prefix+' '+runtimeModeDeclaration,after=prefix+' '+guarded;
+   assert.equal(text.split(before).length,2,'EXACT_ORIGINAL_MAIN_ADMISSION_REQUIRED');
+   text=text.replace(before,after);edits.push({before,after});
+  }
  }
  let inverse=text;for(const edit of edits.slice().reverse()){assert.equal(inverse.split(edit.after).length,2);inverse=inverse.replace(edit.after,edit.before);}
  assert.equal(inverse,original);

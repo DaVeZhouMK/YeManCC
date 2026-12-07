@@ -76,6 +76,7 @@ static std::unique_ptr<ymcc::sleeppower::remote::NativeRemoteRuntimeGate> remote
 #define g_sleepPowerDispatch (*dispatchStorage)
 #define g_sgCancellationReady (*cancellationReadyStorage)
 #define g_sharedNativeRemotePowerRuntimeGate (*remoteGateStorage)
+static void desktopMouseBoundary() noexcept {}
 @@DISPATCH_FACTORY@@
 @@READER@@
 @@CURRENT_ACCESSORS@@
@@ -86,6 +87,7 @@ static ULONGLONG moduleSawFocusCutoff=0;
 namespace ymcc::batterycharge{static void notifySystemPower(){++orderedModuleCalls;moduleSawCancellation=beforeModule&&beforeModule->cancelled()&&WaitForSingleObject(beforeModule->event(),0)==WAIT_OBJECT_0;moduleSawFocusCutoff=g_focusLightSuspendProofAfter.load();}}
 static void sgStaticScanCancel(const char*){}
 static void msiDinputInvalidateFeedbackLease(){}
+static void gamepadSerialRetireKeyFeedbackEpoch(bool){}
 template<class... Args>static void traceLog(const char*,Args...){}
 static ULONGLONG fixtureFocusProofTick(){return 500;}
 #define GetTickCount64 fixtureFocusProofTick

@@ -13,6 +13,7 @@ import CcdCard from '@/components/CcdCard.vue';
 import UndervoltCard from '@/components/UndervoltCard.vue';
 import GpuDedicatedMemorySettings from '@/components/GpuDedicatedMemorySettings.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
+import PcieLinkSavingsSettings from '@/components/PcieLinkSavingsSettings.vue';
 import BackgroundEffectPreview from '@/components/BackgroundEffectPreview.vue';
 import Slider from '@/components/Slider.vue';
 import KeyFeedbackSettings from '@/components/KeyFeedbackSettings.vue';
@@ -23,7 +24,7 @@ const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
 import { getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { ref, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
@@ -50,20 +51,15 @@ import {
   setBackgroundPosition,
   notifyBackgroundChanged,
   previewBackgroundOpacity,
-  setBackgroundOpacity,
   getBackgroundBlur,
   previewBackgroundBlur,
-  setBackgroundBlur,
+  saveBackgroundTuning,
+  refreshBackgroundTuning,
   type BackgroundState,
 } from '@/bridge/background';
 import type { BackgroundPosition } from '@/bridge/backgroundPosition';
-import {
-  getDynamicBackgroundConfig,
-  refreshDynamicBackground,
-  setDynamicBackgroundEnabled,
-} from '@/bridge/dynamicBackground';
-import { cleanGameTitle, detectGame } from '@/bridge/gamedetect';
-import { getUiSetting, loadUiSettings, setUiSettings } from '@/bridge/uiSettings';
+import { getDynamicBackgroundConfig } from '@/bridge/dynamicBackground';
+import { getUiSetting, loadUiSettings, refreshUiDynamicBackgroundEnabled, setUiDynamicBackgroundEnabled, setUiSettings } from '@/bridge/uiSettings';
 import {
   getFanFeatureSettings,
   initializeFanFeature,
@@ -130,6 +126,7 @@ const theme = ref<ThemeName>(getTheme());
 const bgEnabled = ref(false);
 const bgBusy = ref(false);
 let backgroundSelector = '', backgroundReadRevision = 0;
+let backgroundNeedsReconcile = false, stopBackgroundPower: (() => void) | undefined;
 const bgKind = ref<'image' | 'video'>('image');
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
@@ -156,24 +153,40 @@ const bgOpacityMin = Math.round(BACKGROUND_OPACITY_MIN * 100);
 const bgPositionSaved = ref(getBackgroundPosition());
 const bgPosition = ref(bgPositionSaved.value), bgPositionSaving = ref(false);
 let bgPositionRevision = 0, bgPositionEditing = false;
+function capturePositionPower() {
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerPublicationRevision = power?.publicationRevision;
+  if (!powerScope || !key || power?.known !== true || power.scopeReadbackPending ||
+      typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  return { wire: { powerScope, powerPublicationRevision }, current: () => {
+    const live = getSharedPowerLifecycle();
+    return live?.known === true && !live.scopeReadbackPending && live.publicationRevision === powerPublicationRevision &&
+      sharedPowerOperationKey(live) === key;
+  } };
+}
+let bgPositionPower: ReturnType<typeof capturePositionPower> = null;
 function previewPosition(value: BackgroundPosition) {
+  if (!bgPositionEditing) bgPositionPower = capturePositionPower();
   ++bgPositionRevision; bgPositionEditing = true;
   bgPosition.value = previewBackgroundPosition(value);
 }
 function cancelPositionEdit() {
   ++bgPositionRevision;
   bgPositionEditing = false;
+  bgPositionPower = null;
   bgPosition.value = previewBackgroundPosition(bgPositionSaved.value);
 }
 async function savePosition(value: BackgroundPosition, accepted?: () => void) {
   if (bgPositionSaving.value) return;
   const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
-  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const permit = bgPositionEditing ? bgPositionPower : capturePositionPower();
   const current = () => revision === bgPositionRevision && epoch === settingsFeedbackEpoch && settingsActive.value &&
-    settingsSection.value === 'appearance' && isUiVisible() && !!scope && scope === sharedPowerOperationKey(getSharedPowerLifecycle());
+    settingsSection.value === 'appearance' && isUiVisible() && !!permit?.current();
+  if (!permit || !current()) { cancelPositionEdit(); return; }
   bgPositionSaving.value = true;
   try {
-    const saved = await setBackgroundPosition(bgPositionSaved.value, value, current);
+    const saved = await setBackgroundPosition(bgPositionSaved.value, value, current, permit.wire);
     if (revision !== bgPositionRevision) return;
     bgPosition.value = previewBackgroundPosition(saved?.position ?? getBackgroundPosition());
     if (!saved || !current()) return;
@@ -185,7 +198,7 @@ async function savePosition(value: BackgroundPosition, accepted?: () => void) {
     if (current()) errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;
   } finally {
     bgPositionSaving.value = false;
-    if (revision === bgPositionRevision) bgPositionEditing = false;
+    if (revision === bgPositionRevision) { bgPositionEditing = false; bgPositionPower = null; }
   }
 }
 const bgBlurMin = BACKGROUND_BLUR_MIN;
@@ -194,15 +207,13 @@ const dynamicEnabled = ref(getDynamicBackgroundConfig().enabled);
 // The fallback motion also previews visibility and blur without a video asset.
 const backgroundControlEnabled = true;
 const dynamicStatus = ref('等待识别当前游戏');
-let dynamicToggleGeneration = 0;
 const onDynamicProgress = (event: Event) => {
   dynamicStatus.value = (event as CustomEvent<string>).detail || '正在处理动态背景';
 };
 
-function createBackgroundTuning(read: () => number, publish: (value: number) => void,
-  save: (value: number) => Promise<number>, label: string) {
+function createBackgroundTuning(channel: 'opacity' | 'blur', read: () => number, publish: (value: number) => void, label: string) {
   const value = ref(read()), busy = ref(false);
-  let draft: { input: HTMLInputElement; baseline: number } | undefined;
+  let draft: { input: HTMLInputElement; baseline: number; permit: NonNullable<ReturnType<typeof capturePositionPower>> } | undefined;
   const visible = () => settingsActive.value && settingsSection.value === 'appearance' && isUiVisible();
   const present = (next: number) => {
     if (value.value === next) return;
@@ -220,11 +231,14 @@ function createBackgroundTuning(read: () => number, publish: (value: number) => 
   function begin(event: Event) {
     const input = event.target;
     if (!(input instanceof HTMLInputElement) || busy.value || !visible() || draft) return;
-    draft = { input, baseline: read() };
+    const permit = capturePositionPower();
+    if (permit) draft = { input, baseline: read(), permit };
   }
   function preview(next: number) {
-    if (draft && visible()) present(next);
+    if (draft && (!visible() || !draft.permit.current())) cancel();
+    if (draft) present(next);
   }
+  function observePower() { if (draft && !draft.permit.current()) cancel(); }
   function sync() {
     if (busy.value) return;
     const saved = read();
@@ -233,31 +247,51 @@ function createBackgroundTuning(read: () => number, publish: (value: number) => 
   }
   async function commit(next: number) {
     if (!draft) return;
-    if (!visible() || read() !== draft.baseline) { cancel(); return; }
-    const baseline = draft.baseline;
+    const { baseline, permit } = draft, epoch = settingsFeedbackEpoch;
+    const current = () => permit.current() && epoch === settingsFeedbackEpoch && visible();
+    if (!current() || read() !== baseline) { cancel(); return; }
     draft = undefined;
     if (next === baseline) { present(baseline); return; }
     busy.value = true;
     errMsg.value = '';
     try {
-      const saved = await save(next);
-      present(saved);
-      if (saved !== next) throw new Error('保存回读不一致');
+      const saved = await saveBackgroundTuning(channel, baseline, next, current, permit.wire);
+      if (!saved || !current()) { backgroundTuningNeedsRead = true; return; }
+      present(saved.value);
+      if (!saved.changed) errMsg.value = `${label}已被其他操作更改，请核对后重试。`;
     } catch (error) {
-      present(read());
-      errMsg.value = `${label}保存失败：${error instanceof Error ? error.message : String(error)}`;
-    } finally { busy.value = false; }
+      backgroundTuningNeedsRead = true;
+      if (current()) errMsg.value = `${label}保存未确认：${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      busy.value = false;
+      sync();
+      reconcileBackgroundTuning();
+    }
   }
-  return { value, busy, begin, preview, commit, cancel, sync };
+  return { value, busy, begin, preview, commit, cancel, sync, observePower };
 }
 
 const opacityTuning = createBackgroundTuning(
-  () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100),
-  async value => Math.round(await setBackgroundOpacity(value / 100) * 100), '背景可见度');
-const blurTuning = createBackgroundTuning(getBackgroundBlur, previewBackgroundBlur, setBackgroundBlur, '背景模糊');
+  'opacity', () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100), '背景可见度');
+const blurTuning = createBackgroundTuning('blur', getBackgroundBlur, previewBackgroundBlur, '背景模糊');
 const { value: bgOpacity, busy: opacitySaving } = opacityTuning;
 const { value: bgBlur, busy: blurSaving } = blurTuning;
 function cancelBackgroundTuning() { opacityTuning.cancel(); blurTuning.cancel(); }
+let backgroundTuningNeedsRead = false, backgroundTuningReading = false;
+function reconcileBackgroundTuning() {
+  opacityTuning.observePower(); blurTuning.observePower();
+  if (!backgroundTuningNeedsRead || backgroundTuningReading || !settingsActive.value || opacitySaving.value || blurSaving.value) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  backgroundTuningReading = true;
+  const current = () => settingsActive.value && permit.current();
+  void refreshBackgroundTuning(current).then(ok => {
+    if (ok && current()) backgroundTuningNeedsRead = false;
+  }).catch(() => {}).finally(() => {
+    backgroundTuningReading = false;
+    if (!current() && settingsActive.value && capturePositionPower()) reconcileBackgroundTuning();
+  });
+}
 
 function applyBackgroundSelection(state: BackgroundState) {
   backgroundSelector = typeof state.selector === 'string' ? state.selector : '';
@@ -268,10 +302,16 @@ function applyBackgroundSelection(state: BackgroundState) {
 }
 
 async function loadBackgroundState() {
+  const reconcile = backgroundNeedsReconcile;
+  const permit = reconcile ? capturePositionPower() : undefined;
+  if (reconcile && !permit) return;
   const read = ++backgroundReadRevision;
   const state = await backgroundReadSelection().catch(() => null);
-  if (read !== backgroundReadRevision) return;
-  if (state && typeof state.enabled === 'boolean') applyBackgroundSelection(state);
+  if (read !== backgroundReadRevision || (reconcile && !permit?.current())) return;
+  if (state && typeof state.enabled === 'boolean') {
+    applyBackgroundSelection(state);
+    if (reconcile) { backgroundNeedsReconcile = false; notifyBackgroundChanged(state); }
+  }
   else backgroundSelector = '';
 }
 
@@ -279,7 +319,9 @@ async function changeBackground(event: MouseEvent, clearing = false) {
   if (bgBusy.value || (clearing && !bgEnabled.value)) return;
   const target = event.currentTarget as HTMLElement;
   const epoch = settingsFeedbackEpoch;
-  const current = () => settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  const current = () => permit.current() && settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch;
   const ownsPresentation = () => {
     const modal = topGamepadModal(document);
     return current() && isUiVisible() && target.isConnected && target.getClientRects().length > 0 &&
@@ -291,6 +333,7 @@ async function changeBackground(event: MouseEvent, clearing = false) {
   ++backgroundReadRevision;
   bgBusy.value = true;
   errMsg.value = '';
+  let submitted = false;
   try {
     if (!expected) {
       await loadBackgroundState();
@@ -299,19 +342,24 @@ async function changeBackground(event: MouseEvent, clearing = false) {
     }
     let state: BackgroundState;
     if (clearing) {
-      state = await backgroundClear(expected);
+      if (!current()) return;
+      submitted = true;
+      state = await backgroundClear(expected, permit.wire);
     } else {
       const picked = await dialog.openFile([
         { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
       ]);
       if (!picked || !ownsPresentation()) return;
-      state = await backgroundInstall(picked, expected);
+      submitted = true;
+      state = await backgroundInstall(picked, expected, permit.wire);
     }
+    if (!current()) return;
     if (typeof state?.selector !== 'string' || !state.selector || state.selector === expected ||
         (clearing ? state.enabled !== false || state.url !== '' : state.enabled !== true || !state.file || !state.url ||
           (state.kind !== 'image' && state.kind !== 'video'))) throw new Error('BACKGROUND_RECEIPT_UNKNOWN');
     const fallback = clearing && document.activeElement === target ? target.parentElement?.querySelector('button') : null;
     ++backgroundReadRevision;
+    backgroundNeedsReconcile = false;
     applyBackgroundSelection(state);
     notifyBackgroundChanged(state);
     if (origin && ownsPresentation()) sendKeyFeedback('DefaultOk', target, origin);
@@ -322,6 +370,8 @@ async function changeBackground(event: MouseEvent, clearing = false) {
     });
   } catch (e) {
     const message = (e as Error).message;
+    if (message === 'BACKGROUND_POWER_SUPERSEDED') { backgroundNeedsReconcile = true; return; }
+    if (!current()) return;
     await loadBackgroundState();
     if (!current()) return;
     errMsg.value = message === 'BACKGROUND_SELECTION_CONFLICT' ? '壁纸已被其他操作更改，请核对后重试。'
@@ -330,47 +380,57 @@ async function changeBackground(event: MouseEvent, clearing = false) {
       : (clearing ? '清除背景失败：' : '壁纸设置失败：') + message;
   } finally {
     bgBusy.value = false;
+    if (submitted && !current()) backgroundNeedsReconcile = true;
+    if (backgroundNeedsReconcile && settingsActive.value) void loadBackgroundState();
   }
 }
 
 const dynamicToggleBusy = ref(false);
+let dynamicNeedsReconcile = false, dynamicReconcileBusy = false;
+
+async function reconcileDynamicSetting(): Promise<void> {
+  if (!dynamicNeedsReconcile || dynamicToggleBusy.value || dynamicReconcileBusy) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  dynamicReconcileBusy = true;
+  try {
+    const result = await refreshUiDynamicBackgroundEnabled(permit.current);
+    if (!result || !permit.current()) return;
+    dynamicNeedsReconcile = false;
+    dynamicEnabled.value = result.enabled;
+    dynamicStatus.value = result.enabled ? '' : '已关闭';
+    window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed', { detail: { reconciled: true } }));
+  } catch { /* The next Ready or page activation can recheck the persisted setting. */ }
+  finally {
+    dynamicReconcileBusy = false;
+    if (!permit.current() && capturePositionPower()) void reconcileDynamicSetting();
+  }
+}
+
 async function onDynamicToggle(value: boolean, accepted: () => void): Promise<void> {
-  if (dynamicToggleBusy.value) return;
+  if (dynamicToggleBusy.value || dynamicReconcileBusy) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
   const epoch = settingsFeedbackEpoch;
-  const generation = ++dynamicToggleGeneration;
   dynamicToggleBusy.value = true;
   errMsg.value = '';
   try {
-    await setDynamicBackgroundEnabled(value);
+    await setUiDynamicBackgroundEnabled(value, permit.current, permit.wire);
+    if (!permit.current()) { dynamicNeedsReconcile = true; return; }
+    dynamicNeedsReconcile = false;
     dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
-    if (dynamicEnabled.value !== value) throw new Error('保存回读不一致');
-    if (epoch === settingsFeedbackEpoch) accepted();
-    window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed'));
     dynamicStatus.value = value ? '正在识别当前游戏' : '已关闭';
-    if (value) void syncDynamicRecognition(generation);
+    window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed', { detail: { current: permit.current } }));
+    if (permit.current() && epoch === settingsFeedbackEpoch) accepted();
   } catch (error) {
-    dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
-    dynamicStatus.value = '设置保存失败';
-    errMsg.value = `动态壁纸开关保存失败：${error instanceof Error ? error.message : String(error)}`;
-  } finally { dynamicToggleBusy.value = false; }
-}
-
-async function syncDynamicRecognition(generation = dynamicToggleGeneration): Promise<void> {
-  if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
-  dynamicStatus.value = '正在识别当前游戏';
-  const game = await detectGame(true).catch(() => null);
-  if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
-  if (!game) {
-    dynamicStatus.value = '未识别到当前游戏进程';
-    return;
-  }
-  const title = cleanGameTitle(game.title || game.name);
-  dynamicStatus.value = `已识别当前游戏：${title}`;
-  try {
-    await refreshDynamicBackground(game);
-  } catch (error) {
-    if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
-    dynamicStatus.value = `失败：${(error as Error).message || 'Steam 连接失败'}`;
+    dynamicNeedsReconcile = true;
+    if (permit.current() && epoch === settingsFeedbackEpoch) {
+      dynamicStatus.value = '设置保存未确认';
+      errMsg.value = `动态壁纸开关保存未确认：${error instanceof Error ? error.message : String(error)}`;
+    }
+  } finally {
+    dynamicToggleBusy.value = false;
+    void reconcileDynamicSetting();
   }
 }
 
@@ -528,40 +588,112 @@ watch(settingsActive, (active, _, onCleanup) => {
   let observing = true;
   let scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   let cancelConfirmation: (() => void) | undefined;
+  type WakeRead = { scope: NonNullable<typeof scope>; phase: 'initial' | 'waiting' | 'retry' | 'exhausted' | 'done'; rechecked: boolean };
+  let pending: WakeRead | undefined;
+  const current = (read: WakeRead) => observing && settingsActive.value && pending === read &&
+    read.scope === sharedPowerOperationKey(getSharedPowerLifecycle());
+  const readOnceMore = (read: WakeRead) => {
+    if (!current(read) || read.phase !== 'exhausted') return;
+    read.phase = 'done';
+    void ensureUpdateManager();
+  };
+  const resume = (next: typeof scope) => {
+    if (next === undefined) return;
+    const read: WakeRead = { scope: next, phase: 'initial', rechecked: false };
+    pending = read;
+    // Let the manager's subscriber retire the previous read before taking its slot.
+    queueMicrotask(async () => {
+      if (!current(read)) return;
+      const ok = await ensureUpdateManager();
+      if (!current(read)) return;
+      if (ok) { read.phase = 'done'; return; }
+      read.phase = 'waiting';
+      const retry = () => {
+        // The read starting this retry also reaches onReadyRecheck synchronously.
+        queueMicrotask(async () => {
+          if (!current(read) || read.phase !== 'waiting') return;
+          read.rechecked = false;
+          read.phase = 'retry';
+          const recovered = await ensureUpdateManager();
+          if (!current(read)) return;
+          read.phase = recovered ? 'done' : 'exhausted';
+          if (read.rechecked) readOnceMore(read);
+        });
+      };
+      if (read.rechecked) { retry(); return; }
+      cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
+        cancelConfirmation = undefined;
+        if (sharedPowerOperationKey(confirmed) === next) retry();
+      });
+    });
+  };
+  const initialScope = scope;
   const stop = onSharedPowerLifecycle(state => {
     const next = sharedPowerOperationKey(state);
     if (next === scope) return;
     cancelBackgroundTuning();
     scope = next;
+    pending = undefined;
     cancelConfirmation?.();
     cancelConfirmation = undefined;
-    if (next === undefined) return;
-    const current = () => observing && settingsActive.value && next === scope &&
-      next === sharedPowerOperationKey(getSharedPowerLifecycle());
-    // Let the manager's subscriber retire the previous read before taking its slot.
-    queueMicrotask(async () => {
-      if (!current() || await ensureUpdateManager() || !current()) return;
-      cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
-        cancelConfirmation = undefined;
-        if (sharedPowerOperationKey(confirmed) !== next) return;
-        queueMicrotask(() => { if (current()) void ensureUpdateManager(); });
-      });
-    });
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    resume(next);
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck(confirmed) {
+    const read = pending;
+    if (!read || !current(read) || sharedPowerOperationKey(confirmed) !== read.scope) return;
+    if (read.phase === 'initial' || read.phase === 'retry') read.rechecked = true;
+    else readOnceMore(read);
+  } });
+  resume(initialScope);
   onCleanup(() => { observing = false; cancelConfirmation?.(); stop(); });
 });
 
 // This native status read walks the process inventory. Only the Updates panel uses it.
-watch(() => settingsActive.value && settingsSection.value === 'updates', async (visible, _, onCleanup) => {
-  if (!visible || uaBusy.value) return;
-  let current = true;
-  onCleanup(() => { current = false; uaReading.value = false; });
-  uaReading.value = true;
-  const next = await updateAccelGet();
-  if (current) {
-    updateAccel.value = next;
+watch(() => settingsActive.value && settingsSection.value === 'updates', (visible, _, onCleanup) => {
+  if (!visible) return;
+  let scope: ReturnType<typeof sharedPowerOperationKey>;
+  let attempts = 0;
+  let rechecked = false;
+  let read: AbortController | undefined;
+  const retire = () => {
+    const previous = read;
+    read = undefined;
     uaReading.value = false;
-  }
+    previous?.abort();
+  };
+  const refresh = () => {
+    const next = sharedPowerOperationKey(getSharedPowerLifecycle());
+    if (next !== scope) {
+      scope = next;
+      attempts = 0;
+      rechecked = false;
+      retire();
+      updateAccel.value = { ...updateAccel.value, known: false };
+    }
+    if (!next || read || uaBusy.value || (attempts !== 0 &&
+        (attempts !== 1 || !rechecked || updateAccel.value.known !== false))) return;
+    ++attempts;
+    rechecked = false;
+    const attempt = read = new AbortController();
+    uaReading.value = true;
+    void updateAccelGet(attempt.signal).then(status => {
+      if (read === attempt && next === sharedPowerOperationKey(getSharedPowerLifecycle())) {
+        updateAccel.value = status;
+        retire();
+        if (status.known === false && rechecked) refresh();
+      }
+    });
+  };
+  const stopPower = onSharedPowerLifecycle(refresh, { observeSuspendSerial: true, observeNotificationSequence: true,
+    onReadyRecheck(confirmed) {
+      if (!scope || sharedPowerOperationKey(confirmed) !== scope ||
+          sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope || attempts !== 1) return;
+      rechecked = true;
+      refresh();
+    },
+  });
+  const stopBusy = watch(uaBusy, refresh);
+  onCleanup(() => { stopPower(); stopBusy(); retire(); });
+  refresh();
 });
 const fanDiagnosticLoggingEnabled = ref(getFanFeatureSettings().diagnosticLoggingEnabled === true);
 const fanLogBusy = ref(false);
@@ -625,7 +757,7 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
       ok?: boolean; path?: string; count?: number; reason?: string;
       exportOperation?: OrdinaryExportOperation;
       unverifiedPath?: string; lastError?: string; win32Error?: number; attempts?: number; cleanupOk?: boolean;
-      snapshotBoundaryWarnings?: number; snapshotInspectionFailures?: number;
+      snapshotBoundaryWarnings?: number; snapshotInspectionFailures?: number; snapshotWriterFlushFailures?: number;
       steamLogs?: { status?: string; copied?: number; skipped?: number; discoveryIssues?: number };
     }>(
       'logs.exportAll',
@@ -647,7 +779,8 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
       return;
     }
     detailLogStatus.value = `日志 ZIP 已导出到桌面（本次收集 ${r.count ?? 0} 个日志文件）：${r.path}`;
-    if ((r.snapshotBoundaryWarnings ?? 0) > 0) detailLogStatus.value += `；${r.snapshotBoundaryWarnings} 个日志存在快照半条尾记录，原始内容已保留，详见 log-export-snapshot.json`;
+    if ((r.snapshotBoundaryWarnings ?? 0) > 0) detailLogStatus.value += `；${r.snapshotBoundaryWarnings} 项日志快照异常（如尾记录不完整或源日志变化），详见 log-export-snapshot.json`;
+    if ((r.snapshotWriterFlushFailures ?? 0) > 0) detailLogStatus.value += `；${r.snapshotWriterFlushFailures} 个日志刷新失败，已保留可读取的内容，详见 log-export-snapshot.json`;
     if ((r.snapshotInspectionFailures ?? 0) > 0) detailLogStatus.value += `；${r.snapshotInspectionFailures} 项快照检查未完成，详见 log-export-snapshot.json`;
     if (r.steamLogs) {
       const steam = r.steamLogs;
@@ -849,12 +982,21 @@ function onUpdateAccelClick(event: MouseEvent) {
 
 async function onUpdateAccelToggle(expected: boolean, accepted: () => void) {
   const epoch = settingsFeedbackEpoch;
+  const origin = getSharedPowerLifecycle();
+  const scope = sharedPowerOperationKey(origin), revision = origin?.publicationRevision;
+  if (!scope || revision === undefined || origin?.scopeReadbackPending || uaBusy.value || uaReading.value) return;
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return epoch === settingsFeedbackEpoch && !live?.scopeReadbackPending && live?.publicationRevision === revision &&
+      scope === sharedPowerOperationKey(live);
+  };
   errMsg.value = '';
   uaBusy.value = true;
   try {
     const next = await updateAccelToggle();
+    if (!current()) return;
     updateAccel.value = next;
-    if (next.ok && next.known === true && next.running === expected && epoch === settingsFeedbackEpoch) {
+    if (next.ok && next.known === true && next.running === expected) {
       accepted();
     } else if (!next.ok) {
       if (next.known === false) { errMsg.value = '加速器状态读取失败，请重新进入页面重试'; return; }
@@ -865,7 +1007,7 @@ async function onUpdateAccelToggle(expected: boolean, accepted: () => void) {
           : '加速器文件未找到';
     }
   } catch (e) {
-    errMsg.value = '更新加速操作失败：' + (e as Error).message;
+    if (current()) errMsg.value = '更新加速操作失败：' + (e as Error).message;
   } finally {
     uaBusy.value = false;
   }
@@ -1123,13 +1265,19 @@ async function openUninstall(event: MouseEvent) {
 }
 onMounted(async () => {
   settingsActive.value = true;
+  const reconcileBackground = () => {
+    reconcileBackgroundTuning();
+    void reconcileDynamicSetting();
+    if (backgroundNeedsReconcile && !bgBusy.value) void loadBackgroundState();
+  };
+  stopBackgroundPower = onSharedPowerLifecycle(reconcileBackground, { observeNotificationSequence: true, observeSuspendSerial: true,
+    onReadyRecheck: reconcileBackground });
   void invoke<boolean>('app.maintenanceAvailable').then(value => { maintenanceAvailable.value = value === true; }).catch(() => {});
   const fanSettings = await initializeFanFeature();
   await initializeInputDiagnosticsUi();
   await refreshNativeInputLogFiles();
   await refreshDomainLogStates();
   fanDiagnosticLoggingEnabled.value = fanSettings.diagnosticLoggingEnabled === true;
-  await ensureUpdateManager();
   await loadUiSettings();
   floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
@@ -1150,8 +1298,9 @@ onMounted(async () => {
 // （2026-08-05 补充 onActivated）。
 onActivated(() => {
   settingsActive.value = true;
+  reconcileBackgroundTuning();
+  void reconcileDynamicSetting();
   syncAppearanceSettings();
-  void ensureUpdateManager();
   load();
   void refreshSleepFacts();
   void refreshNativeInputLogFiles();
@@ -1159,7 +1308,10 @@ onActivated(() => {
 });
 onDeactivated(() => { settingsActive.value = false; });
 onBeforeUnmount(() => {
+  settingsActive.value = false;
   ++settingsFeedbackEpoch;
+  ++backgroundReadRevision;
+  stopBackgroundPower?.();
   cancelBackgroundTuning();
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
@@ -1215,9 +1367,10 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy" data-msi-controller-shield-toggle :commit="onMsiControllerShieldToggle" />
       <p class="muted body" role="status">微星屏蔽 {{ msiControllerShield.enabled ? '开启' : '关闭' }} · {{ msiShieldExecutionStatus }}</p>
       <p class="muted body">专用键接管 {{ msiShieldShortcutStatus }} · 基础服务 {{ msiShieldServiceStatus }} · 重启 无需</p>
-      <p class="muted body">开启后关闭 MSI Center M 前端并删除 Server/Updater 启动任务；关闭屏蔽后从 XML 恢复任务，保留基础服务。运行期间保持手柄用途：打开 YMCC 时核对，LB＋RB 切换后延迟 3 秒核对并恢复；虚拟手柄启动前先恢复手柄策略，随后保留采集模式。<br />按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
+      <p class="muted body">按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
       <p v-if="msiShieldStatus" class="muted body" role="status">{{ msiShieldStatus }}</p>
     </section>
+ <PcieLinkSavingsSettings v-if="active" />
  <section v-if="active" class="card usbip-settings-card" aria-label="USB/IP 配套">
    <h3 class="card-title"><InlineIcon name="tools" /> USB/IP 配套</h3>
    <UsbipUpgradeStatus />

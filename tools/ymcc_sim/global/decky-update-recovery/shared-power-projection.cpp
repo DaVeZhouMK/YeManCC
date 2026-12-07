@@ -32,6 +32,7 @@ static HANDLE fixtureCreateRevocationEvent(LPSECURITY_ATTRIBUTES attrs,BOOL manu
 #undef CreateEventW
 #include "sleep_power_observation.h"
 #include "startup_resume_delivery.h"
+#include "steam_game_tracker_observation.h"
 #include "fan_physical_wake.h"
 #include "fan_resume_owner.h"
 #include "recovery_power_boundary.h"
@@ -106,6 +107,7 @@ static bool deckyFirstRequestThrows=false;
 @@POWER_ENUM@@
 @@MESSAGES@@
 static std::atomic<bool> g_exitRequested{false},g_hardwareWriteGate{true},g_inputReady{true};
+static thread_local bool g_nativeQuitPosted=false;
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<unsigned long long> g_powerGeneration{10},g_resumeReadyGeneration{10};
 static std::atomic<uint64_t> g_sharedPowerPublicationRevision{10},g_sharedPowerSuspendSerial{10};
@@ -114,6 +116,7 @@ static std::atomic<bool> g_ayaLightingProjectionRecheck{false};
 static struct {bool isolated=false;}g_aiFanMockSession;
 static ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
 static ymcc::sleeppower::RecoveryBoundaryMirror g_recoveryPowerBoundary;
+static std::mutex g_powerResumeReadyMx;
 static unsigned readerIngress=0;
 static bool publishIngressCompletion=false;
 static uint64_t serial=100;
@@ -133,6 +136,7 @@ static std::optional<WPARAM> projectionQueue;
 static std::vector<std::pair<WPARAM,LPARAM>> rawReceiptQueue;
 static std::vector<ymcc::sleeppower::Dispatch::Receipt>* rawReceiptClaims=nullptr;
 static bool failProjectionPost=false,failProjectionTimer=false;
+static unsigned failProjectionPostOnce=0;
 static void publishSharedPowerLifecycle(const char*);
 static void queueSharedPowerPublication(HWND);
 static void sleepPowerArmRedelivery(HWND);
@@ -148,6 +152,8 @@ static unsigned arms=0,posts=0,msiAttempts=0;
 static void sgCompleteSharedWakeClassification(unsigned long long);
 static void fixturePublishRawEntry();
 static void fixtureReplaceFanIntent();
+static void deliverProjection();
+static void require(bool condition,const char* text);
 static void stage(const char* name,uint64_t generation){
  calls.push_back({name,generation,g_sharedPowerPublicationRevision.load()});
  if(faultStage==name&&edge=="throw-always")throw std::runtime_error("persistent projection failure");
@@ -166,6 +172,14 @@ static void stage(const char* name,uint64_t generation){
   ++g_powerGeneration;++g_sharedPowerSuspendSerial;g_resumeReadyGeneration=g_powerGeneration.load();
   publishSharedPowerLifecycle("reentrant-new-native-generation");
   if(faultStage=="radial-create")projectSharedPowerLifecycle(g_hwnd);
+ }else if(edge=="nested-suspend"||edge=="nested-suspend-all-refuse"||edge=="nested-suspend-exit"){
+  ++g_sharedPowerSuspendSerial;g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;
+  publishSharedPowerLifecycle("nested-suspend");
+  if(edge=="nested-suspend-all-refuse")failProjectionPost=true;
+  deliverProjection();
+  require(!projectionQueue,"nested pump cannot consume a second projection while the outer owner is active");
+  require(arms==0,"nested pump cannot arm a timer that it could fire again before the outer owner returns");
+  if(edge=="nested-suspend-exit")g_exitRequested=true;
  }else if(edge=="phase"){
   g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;
   publishSharedPowerLifecycle("reentrant-suspend");
@@ -178,6 +192,14 @@ static unsigned count(const char* name){return static_cast<unsigned>(std::count_
 static struct {void sharedPowerChanged(const ymcc::sleeppower::SharedPowerV1& power){stage("ui-presentation",power.generation);}}g_gameOverlay;
 static ymcc::sleeppower::CancellationReady g_sgCancellationReady;
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+// These projection cases supply only qualified entries. The Fan physical
+// wake fixture separately runs mixed display/sleep records through the owner.
+static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
+ return g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
+}
+static bool sgKernelControlSuspendEntryCurrent(ULONGLONG generation,ULONGLONG at) noexcept {
+ return generation && at && at==sgLatestKernelControlSuspendEntryFileTime();
+}
 static unsigned long long currentPowerGeneration();
 @@READY_RECEIPT@@
 // Inject actual Dispatch ingress between the unmodified reader's scalar samples.
@@ -212,10 +234,16 @@ static std::atomic<unsigned long long> g_lastPowerResumeCommitTick{0};
 static ymcc::sleeppower::RecoveryResumeCommit g_recoveryResumeCommit;
 static ULONGLONG readyFixtureNow=100000;
 static bool readyReenter=false,readyNestedResult=true;
+static ULONG readyIngressAfterGate=0;
 static unsigned readySignals=0,readyCloseCalls=0;
 static std::vector<std::string> readyCommitScenarios;
 static bool commitPowerResume(unsigned long long,const char*);
-static ULONGLONG readyFixtureTick(){if(readyReenter){readyReenter=false;const bool open=g_hardwareWriteGate.exchange(false);readyNestedResult=commitPowerResume(g_powerGeneration.load(),"fixture-reentrant-already-ready");g_hardwareWriteGate.store(open);}return readyFixtureNow;}
+static ULONGLONG readyFixtureTick(){
+    if(const auto type=std::exchange(readyIngressAfterGate,0UL))
+        g_sleepPowerDispatch.callback(type,readyFixtureNow,[](auto){return true;});
+    if(readyReenter){readyReenter=false;const bool open=g_hardwareWriteGate.exchange(false);readyNestedResult=commitPowerResume(g_powerGeneration.load(),"fixture-reentrant-already-ready");g_hardwareWriteGate.store(open);}
+    return readyFixtureNow;
+}
 #define GetTickCount64 readyFixtureTick
 
 static bool fixtureFanActive=false;
@@ -386,6 +414,7 @@ static RadialProjectionPort g_radialOverlay;
 [[maybe_unused]] static void radialInputIsolationInvalidate(){g_radialReturning=false;stage("radial-invalidate",g_powerGeneration.load());}
 @@RADIAL_PUBLIC_POWER@@
 static std::atomic<bool> g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false};
+static std::atomic<bool> g_focusIsolationNonSteamFse{false};
 static std::pair<std::uint64_t,std::uint64_t> g_focusIsolationPowerPeriod;
 static std::pair<std::uint64_t,std::uint64_t> g_focusSessionPowerPeriod;
 static struct FocusSessionPort{bool active=false,lightNoGame=false,returning=false;ULONGLONG returnStarted=0,returnDeadline=0;} g_focusSession;
@@ -393,7 +422,7 @@ static std::uint64_t g_focusSessionSequence=0;
 static bool focusTimerArmed=false;
 static constexpr WPARAM RETURN_GAME_FOCUS_TIMER_ID=1;
 static std::atomic<std::shared_ptr<const FocusLightIsolationTicket>> g_focusLightIsolationTicket;
-static std::shared_ptr<const bool> g_focusLightFallbackObservation;
+static std::atomic<std::shared_ptr<const bool>> g_focusLightFallbackObservation;
 static std::atomic<ULONGLONG> g_focusLightProofNotBefore{0};
 static void steamLightGamepadEndIsolation(){stage("focus-end",g_powerGeneration.load());}
 static void focusClearSession(){g_focusSessionPowerPeriod={};g_focusSession={};++g_focusSessionSequence;focusTimerArmed=false;stage("focus-clear",g_powerGeneration.load());}
@@ -431,7 +460,15 @@ static std::vector<std::string> webViewProbeEvents;
 static void ipc_broadcast_json_event(const json& message);
 static void recordLifecycleWire(const json& value){emitted.push_back(value);stage("ipc",g_powerGeneration.load());}
 static std::vector<std::pair<std::string,json>> acdcWire;
-static void ipc_emit(const char* name,const json& value){if(std::string_view(name).starts_with("power.resume-ui-")){webViewProbeEvents.emplace_back(name);return;}if(std::string(name)=="fan.resume-ready"){++fixtureFanReadySignals;return;}if(std::string(name)=="cpu.undervolt.state"){stage("cpu-undervolt-state",g_powerGeneration.load());return;}if(std::string_view(name)=="power.sourceChanged"||std::string_view(name)=="power.acChanged"||std::string_view(name)=="power.sourceHeartbeat"){acdcWire.emplace_back(name,value);return;}if(std::string(name)!="power.lifecycleChanged")throw std::runtime_error("unexpected event");if(value.value("fanWakeOnly",false)){ipc_broadcast_json_event({{"event",name},{"data",value}});return;}recordLifecycleWire(value);}
+static unsigned acdcMainRefusals=0,acdcMainAttempts=0,acdcChildDeliveries=0;
+static bool acdcSuspendDuringMainPost=false;
+static ymcc::sleeppower::Dispatch::Receipt acdcReenteredSuspend;
+static bool recordAcDcMain(const json& value){
+ ++acdcMainAttempts;
+ if(acdcMainRefusals){--acdcMainRefusals;return false;}
+ acdcWire.emplace_back("power.sourceChanged",value);return true;
+}
+static void ipc_emit(const char* name,const json& value){if(std::string_view(name).starts_with("power.resume-ui-")){webViewProbeEvents.emplace_back(name);return;}if(std::string(name)=="fan.resume-ready"){++fixtureFanReadySignals;return;}if(std::string(name)=="cpu.undervolt.state"){stage("cpu-undervolt-state",g_powerGeneration.load());return;}if(std::string_view(name)=="power.sourceChanged"){recordAcDcMain(value);return;}if(std::string_view(name)=="power.acChanged"||std::string_view(name)=="power.sourceHeartbeat"){acdcWire.emplace_back(name,value);return;}if(std::string(name)!="power.lifecycleChanged")throw std::runtime_error("unexpected event");if(value.value("fanWakeOnly",false)){ipc_broadcast_json_event({{"event",name},{"data",value}});return;}recordLifecycleWire(value);}
 struct UiCostIpcScope{explicit UiCostIpcScope(const char*){}};
 struct FixtureIpcChild{bool view=true;};
 static FixtureIpcChild fixtureIpcChild;
@@ -448,6 +485,18 @@ static std::map<int,unsigned> sharedFactChildAttempts,sharedFactChildRefusals;
 static std::map<int,std::vector<json>> sharedFactChildReceived;
 static json childRetryObservations=json::array();
 [[maybe_unused]] static bool ipc_post_json(int child,const json& message,const std::string&,std::optional<std::wstring>*){
+ if(message.at("event")=="power.acDcChanged")return true;
+ if(message.at("event")=="power.acChanged"){
+  if(!child)acdcWire.emplace_back("power.acChanged",message.at("data"));
+  return true;
+ }
+ if(message.at("event")=="power.sourceChanged"){
+  if(child){++acdcChildDeliveries;return true;}
+  const bool accepted=recordAcDcMain(message.at("data"));
+  if(accepted&&std::exchange(acdcSuspendDuringMainPost,false))
+   acdcReenteredSuspend=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,++serial);
+  return accepted;
+ }
  if(child){
   ++sharedFactChildPosts;++sharedFactChildAttempts[child];
   if(auto& refusals=sharedFactChildRefusals[child];refusals){--refusals;return false;}
@@ -496,7 +545,8 @@ static BOOL fixturePostMessage(HWND window,UINT message,WPARAM w,LPARAM l){
   rawReceiptQueue.emplace_back(w,l);return TRUE;
  }
  if(message!=kSharedPowerStateMessage)throw std::runtime_error("unexpected post");
- ++posts;if(failPost||failProjectionPost)return FALSE;projectionQueue=w;return TRUE;
+ ++posts;if(failProjectionPostOnce){--failProjectionPostOnce;return FALSE;}
+ if(failPost||failProjectionPost)return FALSE;projectionQueue=w;return TRUE;
 }
 static LRESULT fixtureSendMessage(HWND h,UINT message,WPARAM w,LPARAM l){
  if(message==WM_POWER_RESUME_COMMIT)return 0;
@@ -538,7 +588,12 @@ static_assert(cpuFixtureTimerId==CPU_UV_TRIAL_TIMER);
 @@FAN_WAKE_DELIVERY@@
 static void inputCaptureSensorThreadRetryPowerWake(HWND){} // Sensor owner is exercised by the original sensor-power-only selector.
 static void inputCaptureSensorThreadRecoverReturned(HWND){} // Actual STA recovery executes in sleep.gyro-power power-wake.
+[[maybe_unused]] static void retireShowingFileDialog(HWND) noexcept {} // No modal dialog in this projection.
+static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
+static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long){} // Device return executes in the feedback owner.
 @@DELIVERY@@
+static void redeliverPowerResumeReady(HWND){} // This scenario has no worker Ready receipt; see the original committed-delivery selector.
+@@OWNER_EVENT_REPLAY@@
 #define SetEvent readyFixtureSetEvent
 static constexpr UINT_PTR SG_RESUME_CLASSIFY_TIMER_ID=0x7A71;
 static std::atomic<ULONGLONG> g_sgLastPowerButtonSleepIntentFileTime{0},g_sgLastPowerButtonWakeEventFileTime{0};
@@ -547,7 +602,11 @@ static std::atomic<ULONGLONG> g_sgOriginalPowerButtonWakeFileTime{0};
 static ULONGLONG fixtureKernelNow=0;
 [[maybe_unused]] static ULONGLONG sgNowFileTime(){return fixtureKernelNow;}
 @@CANCELLATION_READY_READBACK@@
-static void fixturePublishRawEntry(){sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,fixtureKernelNow);}
+static void fixturePublishRevokingEntry(ULONGLONG at){
+ g_sgCancellationReady.observeRevokingKernelEntry(at);
+ sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,at);
+}
+static void fixturePublishRawEntry(){fixturePublishRevokingEntry(fixtureKernelNow);}
 static bool classificationRetry=false,classificationManual=false,classificationSuccess=false;
 static unsigned classificationFacts=0,classificationHandlerCalls=0,classificationInteractive=0;
 static bool g_sgModernStandbyActive=false,g_sgModernWakeClassified=false;
@@ -666,6 +725,7 @@ static ymcc::powerSource::Snapshot acdcFixtureSource() noexcept {
 @@POWER_SOURCE_RECOVERY@@
 @@POWER_SOURCE_SNAPSHOT@@
 static int g_lastAcState=-1;
+static int g_lastPublishedAcState=-1;
 static std::vector<DWORD> g_acSwitchTicks;
 static constexpr UINT WM_APP_EXIT=WM_APP+1;
 static void sgNoteExternalDeviceAcDcChange(){}
@@ -676,13 +736,26 @@ static_assert(acdcFixtureTimerId==TIMER_ID_POWER_SOURCE_RECOVERY);
 [[maybe_unused]] static ymcc::steamwallpaperForeground::Authority& steamWallpaperForegroundOwner(){
  static ymcc::steamwallpaperForeground::Authority owner("fixture-wallpaper");return owner;
 }
+namespace ymcc::sleeppower {
+static unsigned refuseWallpaperBoundaryReads=0;
+static bool fixtureWallpaperObservationCurrent(Reader reader,const SharedPowerV1& power){
+ if(refuseWallpaperBoundaryReads){--refuseWallpaperBoundaryReads;return false;}
+ return powerObservationCurrent(reader,power);
+}
+}
+#define powerObservationCurrent fixtureWallpaperObservationCurrent
 @@WALLPAPER_POWER_READY@@
+#undef powerObservationCurrent
 @@PROJECTION@@
 @@PROJECTION_WINDOW@@
 static std::vector<unsigned long long> workerReadyReconciliations;
 static unsigned webViewNudges=0,webViewHardNudges=0;
 static void reconcilePowerResumeReady(unsigned long long generation){workerReadyReconciliations.push_back(generation);}
-static void nudgeWebViewAfterResume(bool hard){++(hard?webViewHardNudges:webViewNudges);}
+static std::function<void()> webViewHardNudgeHook;
+static void nudgeWebViewAfterResume(bool hard){
+ ++(hard?webViewHardNudges:webViewNudges);
+ if(hard)if(auto hook=std::exchange(webViewHardNudgeHook,{}))hook();
+}
 static std::vector<json> webViewProbeDiagnostics;
 static void appendWebViewDiagnostic(json row){webViewProbeDiagnostics.push_back(std::move(row));}
 static std::string W2U(LPCWSTR value){std::string text;while(*value)text.push_back(static_cast<char>(*value++));return text;}
@@ -690,7 +763,11 @@ struct ICoreWebView2ExecuteScriptCompletedHandler {};
 using ResumeProbeCallback=std::function<HRESULT(HRESULT,LPCWSTR)>;
 template<class Interface,class F> static auto Callback(F fn){struct Holder {ResumeProbeCallback fn;const ResumeProbeCallback& Get() const{return fn;}};return Holder{std::move(fn)};}
 static std::vector<ResumeProbeCallback> webViewProbeRequests;
-static struct {HRESULT ExecuteScript(LPCWSTR,const ResumeProbeCallback& complete){webViewProbeRequests.push_back(complete);return S_OK;}} webViewProbeView;
+static unsigned webViewScriptRefusals=0;
+static struct {HRESULT ExecuteScript(LPCWSTR,const ResumeProbeCallback& complete){
+ if(webViewScriptRefusals){--webViewScriptRefusals;return E_FAIL;}
+ webViewProbeRequests.push_back(complete);return S_OK;
+}} webViewProbeView;
 static auto* fixtureResumeProbeView(){return g_view?&webViewProbeView:nullptr;}
 #define g_view fixtureResumeProbeView()
 @@RESUME_PROBE@@
@@ -733,6 +810,7 @@ static void reset(){
  if(projectionQueue){g_exitRequested=true;deliverProjection();} // Retire the real receipt between independent fixture cases.
  rawReceiptQueue.clear();
  failProjectionPost=failProjectionTimer=false;
+ failProjectionPostOnce=0;
  g_view=true;g_children.clear();sharedFactMainPosts=sharedFactChildPosts=sharedFactRefusals=0;
  g_sharedFanWakeDelivery={};fanWakeFixtureDue=0;fanWakeFixtureCallback=nullptr;refuseFanWakeTimer=false;
  sharedFactChildLast=nullptr;sharedFactChildAttempts.clear();sharedFactChildReceived.clear();sharedFactChildRefusals.clear();
@@ -740,12 +818,15 @@ static void reset(){
  g_steamWallpaperForegroundPending=false;refuseWallpaperPost=false;wallpaperAttempts=wallpaperPosts=0;
  g_sgResumeClassification.generation=0;g_sgResumeClassification.observedGeneration=0;g_sgWakeClassificationBlockedGeneration=0;
  settle();g_exitRequested=false;g_hardwareWriteGate=true;g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;clearPowerResumeReady();
+ // Independent scenarios can rewind their synthetic kernel clock.
+ std::destroy_at(&g_sgCancellationReady);
+ std::construct_at(&g_sgCancellationReady);
  g_powerGeneration.fetch_add(10);g_resumeReadyGeneration=g_powerGeneration.load();g_sharedPowerPublicationRevision.fetch_add(10);g_sharedPowerSuspendSerial.fetch_add(10);
  g_sharedPowerProjectionPending=false;g_sleepPowerRedeliveryArmed=false;g_sensorSuspendCallbackActive=false;g_aiFanMockSession.isolated=false;
  g_msiNativeForegroundPowerHold=true;g_msiNativeForegroundResumePending=true;g_msiNativeForegroundPowerTransitionObserved=true;g_msiNativeForegroundLastResumeGeneration=0;
  g_focusIsolationPrepared=false;g_focusIsolationGameOpen=false;g_focusLightProofNotBefore=0;
  g_focusIsolationPowerPeriod={};g_focusSessionPowerPeriod={};g_focusSession={};g_focusSessionSequence=0;focusTimerArmed=false;
- g_focusLightIsolationTicket.store({});g_focusLightFallbackObservation.reset();
+ g_focusLightIsolationTicket.store({});g_focusLightFallbackObservation.store({});
  g_radialOverlayPower={};g_radialOverlay.open=false;g_radialReturning=false;
  calls.clear();inputReadyReceipts.clear();emitted.clear();diagnostics.clear();faultStage.clear();edge.clear();injected=failPost=throwDiagnostic=publishIngressCompletion=refuseAya=false;arms=posts=msiAttempts=readerIngress=ayaAttempts=0;
 }
@@ -1062,7 +1143,7 @@ int main(int argc,char** argv){
             fixtureKernelNow=base+100;
             require(g_sgCancellationReady.bind(offered.generation,base,g_sleepPowerDispatch.observedSleepBoundarySequence()),
                 "fixture binds the existing cancellation Ready witness");
-            sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,base+10);
+            fixturePublishRevokingEntry(base+10);
             require(!hardwareWriteAllowed()&&!sharedPowerLifecycleCurrent(offered),"raw entry closes the same-sequence Ready gate");
             watchIdle=true;fixtureTick.fetch_add(1000);SetEvent(go.handle);
             require(WaitForSingleObject(settled.handle,2500)==WAIT_OBJECT_0&&started==1&&healthWakes==0,
@@ -1405,7 +1486,23 @@ int main(int argc,char** argv){
  });
 
  run("normal-ready-and-late-message",[]{gameRecoveryParked=true;start();currentReady();require(count("sensors")==1&&count("msi")==1&&count("cursor")==1&&count("ipc")==1&&count("game-recovery-power")==1,"one current publication reaches every independent consumer");require(!g_msiNativeForegroundPowerHold&&!g_msiNativeForegroundResumePending&&g_msiNativeForegroundLastResumeGeneration==g_powerGeneration.load(),"actual MSI scalar consumer releases private power hold");deliverProjection();require(count("sensors")==1&&count("ipc")==1&&count("game-recovery-power")==1,"late message without debt cannot replay consumers");require(!g_sleepPowerRedeliveryArmed,"healthy delivery creates no retry polling");});
- run("sensor-exception-isolated",[]{faultStage="sensors";edge="throw";start();require(count("sensors")==1&&count("msi")==1&&count("cursor")==1&&count("ipc")==1,"a failed sensor consumer cannot strand MSI/cursor/current facts");require(diagnostics==std::vector<std::string>{"sensors"},"sensor failure remains visible");currentReady();});
+ run("sensor-exception-isolated",[]{
+  faultStage="sensors";edge="throw";start();
+  require(count("sensors")==1&&count("msi")==1&&count("cursor")==1&&count("ipc")==1,
+          "a failed sensor consumer cannot strand MSI/cursor/current facts");
+  require(diagnostics==std::vector<std::string>{"sensors"},"sensor failure remains visible");currentReady();
+  faultStage.clear();
+  require(sleepPowerQueueProjection(g_hwnd),"same-publication projection can be queued");
+  deliverProjection();
+  require(count("sensors")==1&&count("msi")==1&&count("cursor")==1&&count("ipc")==1,
+          "same-publication delivery cannot replay uncertain sensor work or successful siblings");
+  ++g_sharedPowerSuspendSerial;g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;start();
+  require(count("sensors")==1&&!emitted.back().value("hardwareWritesAllowed",true),
+          "new suspend closes admission without replaying the failed Ready");
+  g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;start();currentReady();
+  require(count("sensors")==2&&!g_sleepPowerRedeliveryArmed&&diagnostics==std::vector<std::string>{"sensors"},
+          "the next sleep scope delivers healthy sensor work once and retains no retry debt");
+ });
  run("msi-exception-isolated",[]{faultStage="msi";edge="throw";start();require(count("cursor")==1&&count("ipc")==1,"accepted MSI leaf exception cannot block later projections");require(!g_msiNativeForegroundPowerHold,"MSI acceptance remains owned despite a later UI exception");currentReady();});
  run("cursor-exception-isolated",[]{faultStage="cursor";edge="throw";start();require(count("ipc")==1,"cursor failure cannot suppress common facts");currentReady();});
  run("diagnostic-exception-isolated",[]{faultStage="sensors";edge="throw";throwDiagnostic=true;start();require(count("msi")==1&&count("cursor")==1&&count("ipc")==1,"diagnostic exception cannot break independent consumers");});
@@ -1499,8 +1596,8 @@ int main(int argc,char** argv){
   g_sgCancellationReady.bind(generation,base,g_sleepPowerDispatch.observedSleepBoundarySequence());
   fixtureKernelNow=base+100;
   const auto ready=productionSharedPowerLifecycleSnapshot();
-  // Inject the original 506 time at the same watermark the Kernel callback updates.
-  sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,base+10);
+  // Mirror both original 506 watermarks for an entry that revokes control.
+  fixturePublishRevokingEntry(base+10);
   const auto denied=productionSharedPowerLifecycleSnapshot();
   require(!sgRenewCancellationReady(base+5)&&!hardwareWriteAllowed(),"wake predating the new 506 cannot restore the old gate");
   require(sgRenewCancellationReady(base+20),"current wake renews the cancellation receipt");
@@ -1520,7 +1617,7 @@ int main(int argc,char** argv){
   require(recordPowerResumeReady(generation,capturePowerResumeBoundary(base+20),true)!=0,
       "an original wake opens the actual worker receipt without committing public Ready");
   const auto f5Before=productionSharedPowerLifecycleSnapshot();
-  sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,base+30);
+  fixturePublishRevokingEntry(base+30);
   const auto f5Denied=productionSharedPowerLifecycleSnapshot();
   require(!recordPowerResumeReady(generation,capturePowerResumeBoundary(base+29),true),
       "the older receipt cannot renew F5 past the new 506");
@@ -1837,21 +1934,60 @@ int main(int argc,char** argv){
    require(diagnostics==std::vector<std::string>{"power-source-monitor"}&&acdcMonitorCalls==monitorCalls+1,"uncertain monitor admission is isolated");
    start();require(acdcReceipts==before+2&&acdcMonitorCalls==monitorCalls+1,"metadata cannot replay uncertain source admission");
    currentReady();
-   acdcWire.clear();g_lastAcState=0;g_acSwitchTicks.clear();acdcDebounceFixtureCallback=nullptr;
+   acdcWire.clear();g_lastAcState=g_lastPublishedAcState=0;g_acSwitchTicks.clear();acdcDebounceFixtureCallback=nullptr;
    (void)ymcc::powerSource::refresh(true);
+   const auto sourcePending=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,++serial);
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-pending-source");
+   require(acdcWire.empty()&&!acdcDebounceFixtureCallback,
+       "pending power can observe a physical AC edge without sending or scheduling a scoped event");
+   require(g_lastAcState==1&&g_acSwitchTicks.size()==1,
+       "pending power still records the physical edge for storm protection");
+   g_sleepPowerDispatch.complete(sourcePending,++serial);settle();
    productionPublishPowerSourceReceipt(g_hwnd,"fixture-ready-source");
    require(acdcWire.size()==2&&acdcDebounceFixtureCallback&&acdcWire.front().first=="power.sourceChanged"&&acdcWire.back().first=="power.sourceHeartbeat",
        "original source publisher emits immediate and heartbeat facts in current Ready");
+   require(g_acSwitchTicks.size()==1,"Ready delivery does not count a deferred edge twice");
    if(acdcWire.size()!=2||!acdcDebounceFixtureCallback)return;
    const auto previous=g_sharedPowerSuspendSerial.load();
    const auto sequence=g_sleepPowerDispatch.observedSequence();
    for(const auto& [name,row]:acdcWire)require(row.at("generation")==currentPowerGeneration()&&row.at("suspendSerial")==previous&&
        row.at("observedNotificationSequence")==sequence,"source receipt carries the captured public wake scope");
    ++g_sharedPowerSuspendSerial;
+   readyFixtureNow+=ACDC_DEBOUNCE_MS;
    acdcDebounceFixtureCallback(g_hwnd,WM_TIMER,TIMER_ID_ACDC,0);
    require(acdcWire.size()==2,"a prior Ready debounce cannot send a fact for a new same-generation scope");
    productionPublishPowerSourceReceipt(g_hwnd,"fixture-successor-source");
-   require(acdcWire.size()==3&&acdcWire.back().second.at("suspendSerial")==previous+1,"fresh heartbeat reaches the successor scope");
+   require(acdcWire.size()==4&&acdcWire[2].first=="power.acChanged"&&acdcWire[2].second.at("suspendSerial")==previous+1&&
+       acdcWire.back().first=="power.sourceHeartbeat","a fresh Ready sample settles the same edge in the successor scope");
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-successor-repeat");
+   require(std::count_if(acdcWire.begin(),acdcWire.end(),[](const auto& item){return item.first=="power.acChanged";})==1,
+       "ordinary samples do not repeat an already settled edge");
+   acdcWire.clear();acdcMainRefusals=1;acdcMainAttempts=acdcChildDeliveries=0;
+   g_lastAcState=g_lastPublishedAcState=0;acdcDebounceFixtureCallback=nullptr;
+   g_children.emplace_back(1,&fixtureIpcChild);
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-refused-source");
+   require(acdcMainAttempts==1&&g_lastPublishedAcState==0&&!acdcDebounceFixtureCallback&&acdcChildDeliveries==0,
+       "explicit main refusal leaves the edge undelivered without arming its settled notification");
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-recovery-source");
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-repeat-source");
+   require(acdcMainAttempts==2&&g_lastPublishedAcState==1&&acdcDebounceFixtureCallback&&acdcChildDeliveries==1,
+       "existing current sample retries the edge and duplicate samples do not replay it");
+   acdcMainAttempts=acdcChildDeliveries=0;
+   g_lastAcState=g_lastPublishedAcState=0;acdcDebounceFixtureCallback=nullptr;
+   g_view=false;
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-main-absent");
+   require(!acdcMainAttempts&&!acdcChildDeliveries&&!acdcDebounceFixtureCallback&&g_lastPublishedAcState==0,
+       "an absent main window leaves the edge pending without dispatching it to children");
+   g_view=true;acdcSuspendDuringMainPost=true;
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-suspend-reenters-main-post");
+   require(acdcMainAttempts==1&&!acdcChildDeliveries&&!acdcDebounceFixtureCallback&&g_lastPublishedAcState==0,
+       "suspend ingress during the main post prevents settling or forwarding the superseded edge");
+   g_sleepPowerDispatch.complete(std::exchange(acdcReenteredSuspend,{}),++serial);
+   settle();
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-current-after-reentry");
+   require(acdcMainAttempts==2&&acdcChildDeliveries==1&&acdcDebounceFixtureCallback&&g_lastPublishedAcState==1,
+       "the current scope picks up the edge after superseded main delivery");
+   g_children.clear();
  });
  run("power-source-refused-timer-continues-current-scope",[]{
    ymcc::powerSource::setExternalReader(acdcFixtureSource);
@@ -1893,6 +2029,14 @@ int main(int argc,char** argv){
        "public redelivery repairs only the retained timer and preserves the source scope");
    reconcileAcDcSourceHeartbeat(g_hwnd);
    require(acdcReceipts==before+4&&acdcReceiptAttempts==receiptAttempts+2,"live heartbeat publishes the next sample after the initial receipt failed");
+   acdcIngress=AcDcIngress::Sample;
+   reconcileAcDcSourceHeartbeat(g_hwnd);
+   require(acdcIngress==AcDcIngress::None&&acdcReceiptAttempts==receiptAttempts+2&&g_powerSourceRecoveryRunning,
+       "notification ingress during a heartbeat sample suppresses the old receipt without retiring the heartbeat");
+   settle();
+   reconcileAcDcSourceHeartbeat(g_hwnd);
+   require(acdcReceiptAttempts==receiptAttempts+3&&g_powerSourceRecoveryRunning,
+       "the heartbeat can publish again once the current scope admits its next sample");
    currentReady();
    for(const auto interrupt:{AcDcIngress::Sample,AcDcIngress::Monitor}){
      reset();acdcHasBattery=interrupt==AcDcIngress::Sample;acdcIngress=interrupt;
@@ -2253,7 +2397,12 @@ int main(int argc,char** argv){
   require(owner.ticket()==oldTicket&&wallpaperAttempts==0,"temporary pending admission without a new scope does not revoke the current owner");
   settle();
   ++g_sharedPowerSuspendSerial;g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;
+  ymcc::sleeppower::refuseWallpaperBoundaryReads=1;
   start(); // No WM_POWERBROADCAST and no foreground read takes place.
+  require(!ymcc::sleeppower::refuseWallpaperBoundaryReads&&owner.ticket()==oldTicket&&wallpaperAttempts==0,
+          "refused boundary recheck leaves retirement unclaimed");
+  require(!emitted.empty()&&!emitted.back().value("hardwareWritesAllowed",true),"refusal cannot withhold public denial");
+  deliverProjection();
   require(owner.ticket()!=oldTicket&&wallpaperAttempts==0,"public NonReady retires the previous lease without a raw suspend or foreground read");
   require(!owner.observeForPower(facts,oldTicket,firstPower,readSharedSystemPower).value("current",true),"an old in-flight read cannot return a positive proof");
   g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;start();
@@ -2276,6 +2425,21 @@ int main(int argc,char** argv){
   require(owner.ticket()==nextTicket&&wallpaperPosts==2,"delayed Ready offers one read without revoking an accepted successor proof");
   owner.retirePreviousPower(recoveredPower);
   require(owner.observeForPower(facts,nextTicket,nextPower,readSharedSystemPower)==next,"an older projection cannot revoke the successor lease");
+
+  ++g_sharedPowerSuspendSerial;g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;
+  g_steamWallpaperForegroundPending=false;
+  ymcc::sleeppower::refuseWallpaperBoundaryReads=3;
+  start();deliverProjection();
+  require(ymcc::sleeppower::refuseWallpaperBoundaryReads==1&&owner.ticket()==nextTicket&&wallpaperPosts==2,
+          "persistent denial gets one boundary retry and no foreground read");
+  require(!projectionQueue&&!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,
+          "exhausted boundary retry stops without a queued projection or timer");
+  ymcc::sleeppower::refuseWallpaperBoundaryReads=0;
+  ++g_sharedPowerSuspendSerial;start();
+  require(owner.ticket()!=nextTicket&&wallpaperPosts==2&&!emitted.back().value("hardwareWritesAllowed",true),
+          "a new suspend still retires the old lease without a foreground read");
+  g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;start();currentReady();
+  require(wallpaperPosts==3&&!g_sleepPowerRedeliveryArmed,"a valid successor Ready resumes the foreground reader once");
  });
  run("wallpaper-current-public-ready",[]{
   start();currentReady();
@@ -2538,12 +2702,12 @@ int main(int argc,char** argv){
    const auto ticket=std::make_shared<FocusLightIsolationTicket>();
    require(captureSharedPowerLifecycle(ticket->sharedPower),"light ticket starts in a current Ready period");
    g_focusIsolationPowerPeriod={ticket->sharedPower.generation,ticket->sharedPower.suspendSerial};
-   g_focusLightIsolationTicket.store(ticket);g_focusLightFallbackObservation=std::make_shared<const bool>(true);
+   g_focusLightIsolationTicket.store(ticket);g_focusLightFallbackObservation.store(std::make_shared<const bool>(true));
    g_focusIsolationPrepared=true;
    return ticket;
   };
   const auto requireRevoked=[] {
-   require(!g_focusIsolationPrepared&&!g_focusLightIsolationTicket.load()&&!g_focusLightFallbackObservation&&count("focus-end")==1&&count("focus-clear")==1,"old ticket and fallback retire exactly once through the actual focus consumer");
+   require(!g_focusIsolationPrepared&&!g_focusLightIsolationTicket.load()&&!g_focusLightFallbackObservation.load()&&count("focus-end")==1&&count("focus-clear")==1,"old ticket and fallback retire exactly once through the actual focus consumer");
   };
   start();currentReady();
   prepareFocus();
@@ -2634,7 +2798,7 @@ int main(int argc,char** argv){
    g_focusSessionPowerPeriod={generation,g_sharedPowerSuspendSerial.load()};
    g_focusSession={true,false,true,GetTickCount64(),GetTickCount64()+2200};focusTimerArmed=true;
    fixtureKernelNow=base+100;
-   sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,base+10);
+   fixturePublishRevokingEntry(base+10);
    const auto held=productionSharedPowerLifecycleSnapshot();
    require(held.value("phase",std::string{})=="ready"&&!held.value("hardwareWritesAllowed",true)&&
        !held.value("notificationPending",true),"the raw boundary denies current Ready without a pending broadcast");
@@ -2746,6 +2910,42 @@ int main(int argc,char** argv){
  run("sensor-new-publication-stops-old-suffix",[]{faultStage="sensors";edge="advance";const auto old=g_powerGeneration.load();start();require(msiAttempts==0&&emitted.empty(),"new publication during sensor callback retires old suffix");drain();currentReady();require(std::none_of(calls.begin(),calls.end(),[&](const auto& call){return call.name=="msi"&&call.generation==old;}),"old callback never relabels MSI work as successor generation");});
  run("cursor-new-publication-never-emits-old-ready",[]{faultStage="cursor";edge="advance";start();require(std::all_of(emitted.begin(),emitted.end(),[](const auto& value){return value.value("generation",0ull)==g_powerGeneration.load();}),"cursor callback cannot emit its previously captured older Ready payload");drain();currentReady();});
  run("same-publication-reentrancy-is-coalesced",[]{faultStage="sensors";edge="reentrant";start();drain();require(count("sensors")==1&&count("msi")==1&&count("cursor")==1,"nested same-publication delivery cannot duplicate accepted module callbacks");require(arms==1,"reentrant debt uses one original50ms timer");});
+ run("nested-suspend-recovers-when-projection-timer-refuses",[]{
+  faultStage="sensors";edge="nested-suspend";failProjectionTimer=true;start();
+  require(emitted.empty(),"interrupted Ready cannot escape");
+  require(projectionQueue.has_value(),"the superseding Suspend must retain a live window receipt when its nested projection and timer cannot deliver");
+  if(projectionQueue)deliverProjection();
+  require(emitted.size()==1&&emitted.back().at("phase")=="suspended"&&!emitted.back().value("hardwareWritesAllowed",true),"one current Suspend arrives without any unrelated publication");
+  require(count("sensors")==1&&!projectionQueue&&!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,"no old Ready replay or residual delivery");
+  reset();faultStage="sensors";edge="nested-suspend-all-refuse";failProjectionTimer=true;start();
+  require(!projectionQueue&&!g_sleepPowerRedeliveryArmed&&g_sharedPowerProjectionPending&&emitted.empty(),"when every route refuses, nested delivery parks without replay or a busy loop");
+  failProjectionPost=failProjectionTimer=false;
+  publishSharedPowerLifecycle("fixture-next-suspend-publication");deliverProjection();
+  require(emitted.size()==1&&emitted.back().at("phase")=="suspended"&&!g_sharedPowerProjectionPending,"later publication drains the retained current denial");
+  reset();faultStage="sensors";edge="nested-suspend";start();
+  require(arms==1&&g_sleepPowerRedeliveryArmed&&!projectionQueue&&emitted.empty(),"one timer may take over after the outer owner returns");
+  productionTimer();
+  require(emitted.size()==1&&emitted.back().at("phase")=="suspended"&&!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,"accepted timer settles only the current denial");
+  reset();
+  if(!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("nested projection requires its original owner event");
+  struct CloseNestedWake{~CloseNestedWake(){g_sleepPowerDispatch.closeReceiptWake();}} closeWake;
+  const auto wake=g_sleepPowerDispatch.receiptWakeHandle();
+  faultStage="sensors";edge="nested-suspend-all-refuse";failProjectionTimer=true;start();
+  const bool signaled=WaitForSingleObject(wake,0)==WAIT_OBJECT_0;
+  require(signaled&&!projectionQueue&&!g_sleepPowerRedeliveryArmed&&emitted.empty(),"after unwind the original event can carry the superseding Suspend without a timer or window post");
+  if(signaled)sleepPowerReplayWindowDelivery(g_hwnd);
+  require(emitted.size()==1&&emitted.back().at("phase")=="suspended"&&!emitted.back().value("hardwareWritesAllowed",true),"event fallback publishes only the current denial");
+  failProjectionPost=failProjectionTimer=false;
+  g_powerLifecycle=PowerLifecycle::Resuming;
+  require(commitPowerResume(g_powerGeneration.load(),"fixture-after-nested-event"),"the same newer round can commit genuine Ready");
+  if(projectionQueue)deliverProjection();
+  currentReady();
+  require(emitted.size()==2&&count("sensors")==2&&!projectionQueue&&!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed&&
+      WaitForSingleObject(wake,0)==WAIT_TIMEOUT&&!g_sleepPowerDispatch.takeProjectionWake(),"Suspend and current Ready reach consumers once each and retire the original event debt");
+  g_sleepPowerDispatch.closeReceiptWake();
+  reset();faultStage="sensors";edge="nested-suspend-exit";start();
+  require(arms==0&&posts==2&&!projectionQueue&&!g_sleepPowerRedeliveryArmed&&emitted.empty(),"exit during the outer projection prevents all nested followup delivery");
+ });
  run("exit-during-sensors-stops-projection",[]{faultStage="sensors";edge="exit";start();require(msiAttempts==0&&count("cursor")==0&&emitted.empty(),"exit prevents every remaining module and fact publication");require(!g_sleepPowerRedeliveryArmed,"exit does not create a recovery loop");});
  run("suspending-diagnostics-only",[]{g_powerLifecycle=PowerLifecycle::Suspending;g_hardwareWriteGate=false;start();require(count("sensors")==0&&msiAttempts==0&&count("cursor")==1&&emitted.back().at("phase")=="suspending","nonReady facts do not grant module admission");require(!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,"stable nonReady diagnostics do not poll");});
  run("resuming-diagnostics-only",[]{g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;start();require(count("sensors")==0&&msiAttempts==0&&count("cursor")==1&&emitted.back().at("phase")=="resuming","projection cannot turn resume progress into Ready permission");});
@@ -2754,15 +2954,40 @@ int main(int argc,char** argv){
  run("queued-successor-current-facts",[]{faultStage="cursor";edge="advance";start();require(posts==2,"new publication retains its actual queued successor window message");deliverProjection();if(g_sleepPowerRedeliveryArmed.load())productionTimer();currentReady();require(std::all_of(emitted.begin(),emitted.end(),[](const auto& value){return value.value("generation",0ull)==g_powerGeneration.load();}),"even with successor window delivery, no older Ready payload may escape");require(!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,"actual successor window delivery and timer both settle");});
  run("refused-post-and-timer-recover-on-next-publication",[]{
   failProjectionPost=failProjectionTimer=true;publishSharedPowerLifecycle("fixture-refused-delivery");
-  require(posts==1&&arms==1&&!projectionQueue&&!g_sleepPowerRedeliveryArmed&&g_sharedPowerProjectionPending,"refused Post and timer leave unscheduled debt");
+  require(posts==2&&arms==1&&!projectionQueue&&!g_sleepPowerRedeliveryArmed&&g_sharedPowerProjectionPending,"both refused posts and the refused timer leave unscheduled debt");
   failProjectionPost=failProjectionTimer=false;++g_powerGeneration;++g_sharedPowerSuspendSerial;g_resumeReadyGeneration=g_powerGeneration.load();
   publishSharedPowerLifecycle("fixture-next-current-ready");publishSharedPowerLifecycle("fixture-coalesced-ready");
-  require(posts==2&&arms==1&&projectionQueue,"next publication must post exactly one accepted current receipt");
+  require(posts==3&&arms==1&&projectionQueue,"next publication must post exactly one accepted current receipt");
   if(!projectionQueue)return;
   deliverProjection();currentReady();
   require(count("sensors")==1&&count("input-host-rearm")==1&&count("cursor")==1&&count("ipc")==1&&!g_sharedPowerProjectionPending,"current consumers and frontend receive one projection");
   productionProjectionWindow(g_hwnd,0);
   require(count("sensors")==1&&count("input-host-rearm")==1&&count("ipc")==1&&!g_sleepPowerRedeliveryArmed,"late untagged receipt does not redispatch or arm a timer");
+ });
+ run("initial-post-transient-refusal-without-event-or-timer",[]{
+  failProjectionPostOnce=1;failProjectionTimer=true;
+  publishSharedPowerLifecycle("fixture-transient-first-post-refusal");
+  require(posts==2&&arms==1&&projectionQueue&&!g_sleepPowerRedeliveryArmed,
+      "one final window attempt can deliver without another publication");
+  if(!projectionQueue)return;
+  deliverProjection();currentReady();
+  require(count("sensors")==1&&count("ipc")==1&&!g_sharedPowerProjectionPending&&!projectionQueue,
+      "current projection settles once without residual debt");
+  reset();failProjectionPostOnce=1;failProjectionTimer=true;
+  publishSharedPowerLifecycle("fixture-transient-post-before-suspend");
+  require(posts==2&&projectionQueue&&!g_sleepPowerRedeliveryArmed,"fallback post is queued before new suspend ingress");
+  g_sleepPowerDispatch.callback(PBT_APMSUSPEND,++serial,[](const auto&){return false;});
+  require(g_sleepPowerDispatch.pendingSuspend(),"new suspend ingress is authoritative before the fallback executes");
+  deliverProjection();
+  require(count("sensors")==0&&count("input-host-rearm")==0&&msiAttempts==0,
+      "queued fallback cannot run old Ready consumers across the new suspend");
+  require(emitted.size()==1&&emitted.back().value("notificationPending",false)&&
+      !emitted.back().value("hardwareWritesAllowed",true),"fallback publishes the new pending denial rather than the old Ready");
+  settle();failProjectionTimer=false;++g_powerGeneration;++g_sharedPowerSuspendSerial;
+  g_resumeReadyGeneration=g_powerGeneration.load();start();currentReady();
+  require(count("sensors")==1&&count("input-host-rearm")==1&&emitted.size()==2&&
+      !projectionQueue&&!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,
+      "next current Ready continues once without leftover delivery debt");
  });
  run("refused-projection-requeue-recovers-on-next-publication",[]{
   failProjectionTimer=true;faultStage="snapshot";edge="throw";start();
@@ -2783,6 +3008,25 @@ int main(int argc,char** argv){
  run("ready-commit-original-recovery-postgate",[]{
     const auto scenario=[&](const char* name,const std::function<void()>& body){reset();g_lastPowerResumeCommitTick=0;g_recoveryResumeCommit.record({});readyFixtureNow+=100000;readyCommitScenarios.push_back(name);body();};
     scenario("normal-commit-queues-original-worker-after-gate",[]{ReadyConsumerScope owner;g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;require(commitPowerResume(g_powerGeneration.load(),"fixture-normal"),"actual native Ready commit succeeds");deliverProjection();require(readyWorkerAttempts==1&&readyWorkerUnknown==0&&readyWorkerAdmissions==1,"one actual post-gate projection automatically queues and admits original Wake without a second commit call");const auto signals=readySignals;const auto tick=g_lastPowerResumeCommitTick.load();for(unsigned i=0;i!=5;++i){publishSharedPowerLifecycle("diagnostic-only-publication");deliverProjection();}require(readySignals==signals&&readyWorkerAttempts==1&&g_lastPowerResumeCommitTick==tick,"same Native notification identity never repeats Ready consumer or resets its commit tick");});
+    for(const bool superseded:{false,true})scenario(superseded?"postgate-new-suspend-veto":"postgate-sibling-resume-completes",[&]{
+        ReadyConsumerScope owner;
+        g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;
+        const auto sequence=g_sleepPowerDispatch.observedSequence();
+        const auto generation=g_powerGeneration.load();
+        const auto suspendSerial=g_sharedPowerSuspendSerial.load();
+        readyIngressAfterGate=superseded?PBT_APMSUSPEND:PBT_APMRESUMESUSPEND;
+        const bool committed=commitPowerResume(generation,"fixture-postgate-ingress");
+        require(!readyIngressAfterGate&&g_sleepPowerDispatch.observedSequence()>sequence,"post-gate Windows ingress advances the notification sequence");
+        if(superseded){
+            require(!committed&&!g_recoveryResumeCommit.read().tick&&!hardwareWriteAllowed()&&readyWorkerAttempts==0,"new Suspend still vetoes old Ready stamp, writes and consumer delivery");
+        }else{
+            const auto stamp=g_recoveryResumeCommit.read();
+            require(committed&&stamp.tick&&stamp.generation==generation&&stamp.suspendSerial==suspendSerial,"sibling Resume cannot leave a committed gate without its Ready receipt");
+            deliverProjection();
+            require(readyWorkerAdmissions==1&&readySignals==1,"original Ready publication reaches the same-round consumer once");
+        }
+        settle();
+    });
     scenario("first-recovery-listener-failure-is-isolated",[]{ReadyConsumerScope owner;g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;faultStage="sleep-recovery";edge="throw";require(commitPowerResume(g_powerGeneration.load(),"fixture-listener-failed"),"commit does not enter consumer early");deliverProjection();require(readyWorkerAdmissions==1&&readyWorkerUnknown==0&&diagnostics==std::vector<std::string>{"sleep-recovery"},"failed first recovery listener cannot strand the original Steam recovery queue");const auto attempts=readyWorkerAttempts.load();publishSharedPowerLifecycle("after-listener-error");deliverProjection();require(readyWorkerAttempts==attempts,"uncertain listener work and successful sibling are not replayed by diagnostics");});
     scenario("already-ready-second-call-while-gate-closed",[]{ReadyConsumerScope owner;g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;readyReenter=true;require(commitPowerResume(g_powerGeneration.load(),"fixture-outer"),"outer commit continues after nested alreadyReady call");deliverProjection();require(!readyNestedResult&&readyWorkerUnknown==0&&readyWorkerAdmissions==1&&readySignals==1,"nested Ready-before-gate call cannot consume or publish early recovery");});
     scenario("nonready-during-precommit-cannot-be-overwritten",[]{ReadyConsumerScope owner;g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;faultStage="close-episode";edge="phase";require(!commitPowerResume(g_powerGeneration.load(),"fixture-interrupted"),"new NonReady cancels the original commit");deliverProjection();require(g_powerLifecycle==PowerLifecycle::Suspended&&!g_hardwareWriteGate&&readyWorkerAttempts==0,"old commit never overwrites newer NonReady or wakes its consumer");});
@@ -2835,6 +3079,23 @@ int main(int argc,char** argv){
   require(webViewProbeRequests.size()==4&&!g_resumeProbeInFlight&&webViewProbeTimerAt&&webViewProbeEvents.size()==3&&webViewHardNudges==1,"old document completion cannot confirm or reset the new document");
   expire();webViewProbeRequests.back()(S_OK,healthy);timer();
   require(webViewProbeRequests.size()==5&&!g_resumeProbeInFlight&&!webViewProbeTimerAt&&webViewProbeEvents.size()==4&&webViewProbeEvents.back()=="power.resume-ui-stable","current document confirms recovery and retires its reply deadline");
+  ++g_powerGeneration;renewed();
+  webViewScriptRefusals=2;
+  const auto beforeHard=webViewHardNudges;
+  schedulePowerResumeProbe(currentPowerGeneration(),g_resumeProbeTicket,180);
+  expire();expire();expire();
+  require(!webViewScriptRefusals&&webViewProbeRequests.size()==6&&g_resumeProbeInFlight&&g_resumeProbeAttempts==3,"only the final probe was accepted after two refused script submissions");
+  if(webViewProbeRequests.size()!=6)return;
+  webViewHardNudgeHook=[]{
+   g_sleepPowerDispatch.callback(PBT_APMSUSPEND,++serial,[](auto){return true;});
+  };
+  webViewProbeRequests.back()(E_FAIL,nullptr);
+  require(webViewHardNudges==beforeHard+1&&g_sleepPowerDispatch.pendingSuspend()&&!g_resumeProbeInFlight&&!webViewProbeTimerAt&&webViewProbeEvents.size()==4,"new Suspend during the final visibility reset vetoes the retired degraded notice");
+  settle();++g_powerGeneration;renewed();
+  schedulePowerResumeProbe(currentPowerGeneration(),g_resumeProbeTicket,180);expire();
+  require(webViewProbeRequests.size()==7,"next Ready starts a new probe after the revoked notice");
+  if(webViewProbeRequests.size()==7)webViewProbeRequests.back()(S_OK,healthy);
+  require(!g_resumeProbeInFlight&&!webViewProbeTimerAt&&webViewProbeEvents.size()==5&&webViewProbeEvents.back()=="power.resume-ui-stable","new Ready receives its own result without a retained timer");
  });
 
  run("ready-classification-original-recovery",[]{

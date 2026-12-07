@@ -59,6 +59,21 @@ Check 'superseded owned runtime cleaned, unrelated directory retained' {
  @{schemaVersion=1;runtimeId='HC-OLD-OWNED';files=@()}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $older 'HandheldCompanion.runtime.json');[IO.File]::WriteAllText((Join-Path $older 'Old.dll'),'old');[IO.File]::WriteAllText((Join-Path $foreign 'keep.txt'),'keep')
  Remove-YmccSupersededHcRuntimes $pc (Split-Path -Leaf $source);Need (!(Test-Path -LiteralPath $older)) 'old runtime retained';Need (Test-Path -LiteralPath (Join-Path $foreign 'keep.txt')) 'unrelated directory deleted'
 }
+Check 'locked retired HC does not block later owned cleanup and retries after unlock' {
+ $runtimeRoot=Join-Path $pc 'handheldcompanion-runtime';$first=Join-Path $runtimeRoot 'HC-00-LOCKED';$later=Join-Path $runtimeRoot 'HC-99-FREE'
+ foreach($directory in @($first,$later)){
+  [IO.Directory]::CreateDirectory($directory)|Out-Null
+  @{schemaVersion=1;runtimeId=(Split-Path -Leaf $directory);files=@()} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'HandheldCompanion.runtime.json')
+  [IO.File]::WriteAllText((Join-Path $directory 'Old.dll'),'old')
+ }
+ $lock=[IO.File]::Open((Join-Path $first 'Old.dll'),'Open','Read','None');$failure=$null
+ try{try{Remove-YmccSupersededHcRuntimes $pc (Split-Path -Leaf $source)}catch{$failure=$_.Exception.Message}}finally{$lock.Dispose()}
+ Need ($failure -match '^HC_RUNTIME_CLEANUP_INCOMPLETE: 1;') 'locked retired runtime was not reported once'
+ Need ([IO.File]::Exists((Join-Path $first 'HandheldCompanion.runtime.json'))) 'blocked runtime lost its ownership manifest'
+ Need (![IO.Directory]::Exists($later)) 'later runtime cleanup was skipped'
+ Remove-YmccSupersededHcRuntimes $pc (Split-Path -Leaf $source)
+ Need (![IO.Directory]::Exists($first) -and [IO.Directory]::Exists($target)) 'cleanup retry did not keep only the active runtime'
+}
 Check 'locked library fails within budget and recovers after release' {
  $locked=Join-Path $target 'HandheldCompanion.dll';$stream=[IO.File]::Open($locked,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None);$clock=[Diagnostics.Stopwatch]::StartNew();$failed=$false
  try{try{$null=Sync-YmccHcRuntime $source $pc}catch{$failed=$true}}finally{$stream.Dispose()}
@@ -89,7 +104,10 @@ Check 'shared stale libraries and same-size corruption are repaired' {
  $null=Sync-YmccSharedRuntime $sharedSource $pc $runtimeId;Need (!(Test-Path -LiteralPath $stale)) 'shared obsolete library survived';Assert-TreeMatch $sharedSource $sharedTarget 'shared stale/corruption repair'
 }
 Check 'unlisted shared source is rejected before target mutation' {
- $bad=Join-Path $ev 'bad-shared-source';Copy-Item -LiteralPath $sharedSource -Destination $bad -Recurse;[IO.File]::WriteAllText((Join-Path $bad 'unexpected.dll'),'unexpected')
+ $badRoot=Join-Path $ev 'bad-shared-package';$bad=Join-Path $badRoot 'ymcc-shared-runtime'
+ [IO.Directory]::CreateDirectory((Join-Path $badRoot 'handheldcompanion-runtime'))|Out-Null
+ Copy-Item -LiteralPath $source -Destination (Join-Path $badRoot 'handheldcompanion-runtime') -Recurse
+ Copy-Item -LiteralPath $sharedSource -Destination $bad -Recurse;[IO.File]::WriteAllText((Join-Path $bad 'unexpected.dll'),'unexpected')
  $rejected=$false;try{$null=Sync-YmccSharedRuntime $bad $pc $runtimeId}catch{$rejected=$_.Exception.Message -match 'SOURCE_INVENTORY_MISMATCH'};Need $rejected 'unlisted source accepted';Assert-TreeMatch $sharedSource $sharedTarget 'bad source did not mutate target'
 }
 Check 'corrupt shared source is rejected before target mutation' {

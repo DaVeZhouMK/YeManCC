@@ -22,8 +22,10 @@ $results=@()
 foreach($phase in $phases){
  $began=[DateTime]::UtcNow
  $phaseArguments=@($phase.arguments)
+ $elapsed=[Diagnostics.Stopwatch]::StartNew()
  & $engine -NoProfile -NonInteractive -File $phase.script @phaseArguments *> (Join-Path $EvidenceDir ($phase.id+'.log'))
  $code=$LASTEXITCODE
+ $elapsed.Stop()
  $exists=Test-Path -LiteralPath $phase.receipt -PathType Leaf
  $value=if($exists){Get-Content -LiteralPath $phase.receipt -Raw -Encoding UTF8|ConvertFrom-Json}else{$null}
  $fresh=$exists -and (Get-Item -LiteralPath $phase.receipt).LastWriteTimeUtc -ge $began.AddSeconds(-1)
@@ -33,7 +35,7 @@ foreach($phase in $phases){
   $bindings=@($value.identities|Where-Object { [IO.Path]::GetFileName($_.file) -eq 'YeManFanHost.dll' })
   $ok=$ok -and $bindings.Count -eq 1 -and $bindings[0].sha256 -eq $hostHash -and @($value.nativeAttempts).Count -eq 0 -and $value.knownBadReadyTerminalRejected -eq $true
  }
- $results+=@{phase=$phase.id;passed=[bool]$ok;exitCode=$code;fresh=$fresh;receipt=$phase.receipt}
+ $results+=@{phase=$phase.id;passed=[bool]$ok;exitCode=$code;fresh=$fresh;receipt=$phase.receipt;wallMs=$elapsed.Elapsed.TotalMilliseconds}
 }
 $unchanged=(Get-FileHash -LiteralPath $hostPath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $hostHash
 $passed=$results.Count -eq 2 -and @($results|Where-Object {$_.passed -ne $true}).Count -eq 0 -and $unchanged

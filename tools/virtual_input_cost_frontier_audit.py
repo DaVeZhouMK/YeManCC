@@ -29,7 +29,7 @@ def main():
   wanted={'exportedAtLocal','processId','appVersion','domainLogsVirtual','nativeSha256','hostSha256','hostExeSha256','hostDllSha256','nativeBuildId','hostBuildId'}
   identity={k:v for line in manifest.splitlines() if '=' in line for k,v in [line.split('=',1)] if k in wanted or k.lower().endswith('sourcehash')}
   for info in z.infolist():
-   if not (info.filename.startswith('virtual-gamepad.log') or info.filename=='input-host-cost.log'):continue
+   if not (info.filename.startswith(('virtual-gamepad.log', 'virtual-gamepad-samples.log')) or info.filename=='input-host-cost.log'):continue
    content=z.read(info);members.append({'member':info.filename,'bytes':len(content),'sha256':digest(content)})
    for number,line in enumerate(content.decode('utf-8-sig',errors='replace').splitlines(),1):
     try:row=json.loads(line)

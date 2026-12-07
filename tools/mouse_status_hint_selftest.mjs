@@ -4,9 +4,9 @@ import vm from 'node:vm';
 import {createRequire} from 'node:module';
 export async function verifyMouseStatusHint(root) {
  const {build}=createRequire(path.join(root,'package.json'))('esbuild');
- const compiled=await build({stdin:{contents:"export {admitDesktopHudFrame} from './src/bridge/desktopHudProtocol';export {acceptMouseModeState,watchMouseModeState,mouseModeState} from './src/bridge/mouseModeState';export {createMouseStatusHint,MOUSE_STATUS_HINT_MS} from './src/bridge/mouseStatusHint';export {mouseModeText} from './src/bridge/mouseModePresentation';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel';export {shouldPresentShortcutFeedback} from './src/bridge/shortcutActionFeedback';",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',globalName:'consumer',plugins:[{name:'isolated-ipc',setup(b){b.onResolve({filter:/^\.\/ipc$/},()=>({path:'ipc',namespace:'memory'}));b.onLoad({filter:/.*/,namespace:'memory'},()=>({contents:'export const on=()=>()=>{};',loader:'js'}));}}]});
+ const compiled=await build({stdin:{contents:"export {admitDesktopHudFrame} from './src/bridge/desktopHudProtocol';export {acceptMouseModeState,watchMouseModeState,mouseModeState} from './src/bridge/mouseModeState';export {createMouseStatusHint,MOUSE_STATUS_HINT_MS} from './src/bridge/mouseStatusHint';export {mouseModeText} from './src/bridge/mouseModePresentation';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel';export {createShortcutFeedbackChannel} from './src/bridge/shortcutActionFeedback';",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',globalName:'consumer',plugins:[{name:'isolated-ipc',setup(b){b.onResolve({filter:/^\.\/ipc$/},()=>({path:'ipc',namespace:'memory'}));b.onLoad({filter:/.*/,namespace:'memory'},()=>({contents:'export const on=()=>()=>{};',loader:'js'}));}}]});
  const context=vm.createContext({structuredClone,setTimeout,clearTimeout});vm.runInContext(compiled.outputFiles[0].text,context);
- const {createMouseStatusHint,mouseModeText,normalizeMonitorOutput,shouldPresentShortcutFeedback}=context.consumer;
+ const {createMouseStatusHint,mouseModeText,normalizeMonitorOutput,createShortcutFeedbackChannel}=context.consumer;
  const cases=[];const need=(v,name)=>{assert.ok(v,name);cases.push(name);};
  const base={mode:'auto',on:true,stateKnown:true,provider:'ymcc',controlAllowed:true,mappingVerified:false,verification:'process-liveness',scene:'desktop',pending:false,ok:true,sequence:1,policyReason:'desktop_foreground'};
  let now=0,id=0,shown=null;const tasks=new Map();
@@ -41,8 +41,20 @@ export async function verifyMouseStatusHint(root) {
  const initialPending=createMouseStatusHint({emit:s=>shown=s,setTimer:()=>0,clearTimer:()=>{}});
  initialPending.accept({...base,pending:true});initialPending.accept({...base,sequence:2});need(shown===null,'initial-pending-settlement-is-quiet');initialPending.dispose();
  const prefs=normalizeMonitorOutput({mouseStatusEnabled:false});need(prefs.mouseStatusEnabled===false,'mouse-status-preference-normalizes-false');need(normalizeMonitorOutput({}).mouseStatusEnabled===true,'mouse-status-preference-defaults-enabled');
- for(const state of ['applied','failed','pending','saved'])need(!shouldPresentShortcutFeedback('mouse.toggle',state),'legacy-large-mouse-notice-rejected-'+state);
- need(shouldPresentShortcutFeedback('display.brightnessAdjust','applied')&&shouldPresentShortcutFeedback('app.updateReady','saved'),'unrelated-notifications-stay-visible');
+ let publishFeedback, stopped=0;
+ const notices=[];
+ const channel=createShortcutFeedbackChannel(listener=>{publishFeedback=listener;return ()=>{publishFeedback=undefined;stopped++;};},()=>1000);
+ const unsubscribe=channel.subscribe(value=>notices.push(value));
+ const feedback={schemaVersion:1,id:'mouse-current',actionId:'mouse.toggle',origin:'controller-shortcut',state:'applied',title:'Mouse',message:'Changed',occurredAtUnixMs:900,expiresAtUnixMs:1200,powerGeneration:5};
+ publishFeedback({...feedback,id:'expired',expiresAtUnixMs:1000});
+ need(notices.length===0,'expired-native-notice-is-dropped');
+ publishFeedback(feedback);publishFeedback(feedback);
+ need(notices.length===1&&notices[0].actionId==='mouse.toggle'&&notices[0].powerGeneration===5,'native-mouse-receipt-delivered-once-with-power-identity');
+ publishFeedback({...feedback,id:'display',actionId:'display.brightnessAdjust'});
+ publishFeedback({...feedback,id:'update',actionId:'app.updateReady',origin:'updater',state:'saved'});
+ need(notices.length===3,'unrelated-native-notices-remain-eligible');
+ unsubscribe();
+ need(stopped===1&&publishFeedback===undefined,'feedback-unsubscribe-releases-native-listener');
  // Exhaust all supported foreground pairs in all three modes/personas/settings,
  // with both a direct receipt and a pending transition. YMCC is silent both ways.
  const scenes=['desktop','explorer','game-window','game-full','ymcc','other-app','unknown'];

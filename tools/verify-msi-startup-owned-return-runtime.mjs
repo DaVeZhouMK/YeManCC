@@ -54,6 +54,8 @@ const sources = [
   'native/sleep_power_state.h',
   'native/msi_owned_return_runtime.h',
   'native/msi_owned_return_recovery.h',
+  'native/msi_owned_return_off_endpoint.h',
+  'native/virtual_controller_stop_runtime.h',
   'native/virtual_output_status.h',
   'native/msi_crash_recovery_journal.h',
   'native/xinput_identity_refresh_policy.h',
@@ -78,7 +80,18 @@ function extract(kind, name) {
   const re = new RegExp(prefix, 'mg');
   let match;
   while ((match = re.exec(main))) {
-    const brace = main.indexOf('{', match.index), semicolon = main.indexOf(';', match.index);
+    let brace = main.indexOf('{', match.index), semicolon = main.indexOf(';', match.index);
+    if (kind === 'function') {
+      brace = -1;
+      let depth = 1;
+      for (let i = re.lastIndex; i < main.length; ++i) {
+        const c = main[i];
+        if (c === '(') ++depth;
+        else if (c === ')') --depth;
+        else if (depth === 0 && c === ';') break;
+        else if (depth === 0 && c === '{') { brace = i; break; }
+      }
+    }
     if (brace < 0 || (semicolon >= 0 && semicolon < brace)) continue;
     let end = endBrace(main, brace);
     if (kind !== 'function') { assert.equal(main[end], ';', name); ++end; }
@@ -101,6 +114,7 @@ const types = [
 const debt = [
   ['enum', 'MsiReturnDebtBasis'], ['function', 'msiReturnDebtBasisName'],
   ['function', 'msiReturnDebtDischarge'], ['function', 'msiDinputTryDischargeReturnDebt'],
+  ['function', 'msiTerminalReturnMissingTransport'],
   ['function', 'xinputNonVirtualConnectedMask'], ['function', 'xinputPhysicalConnectedMask'],
 ].map(([kind, name]) => extract(kind, name)).join('\n\n');
 fs.writeFileSync(path.join(snapshot, 'tools/production_types.h'), '#pragma once\n#include "../native/touch_haptic_dispatch.h"\n' + types + '\n');
@@ -130,6 +144,11 @@ rebindFragments={source:'native/main.cpp',entry:exactEntry,routeFacts,openBlock:
 }
 const gates = ['msiModeReadbackFacts','msiMode1TerminalReason','msiMode1WritebackVerdict'].map(name=>extract('function',name)).join('\n\n');
 const restore = ['msiClawFinishXinputRestore','msiClawRestoreXInputMode'].map(name=>extract('function',name)).join('\n\n');
+main=frozen.get('native/virtual_controller_stop_runtime.h').toString('utf8');
+extractionSource='native/virtual_controller_stop_runtime.h';
+const cleanup=['inputHostOwnedCleanupProvenLocked','inputHostDisabledCleanupProvenLocked']
+  .map(name=>extract('function',name)).join('\n\n');
+fs.writeFileSync(path.join(snapshot,'tools/production_restore_helpers.h'),'#pragma once\n'+cleanup+'\n');
 const crash = frozen.get('native/msi_crash_recovery_runtime.h').toString('utf8');
 const globalStart=crash.indexOf('namespace msiRecovery ='),globalEnd=crash.indexOf('static std::wstring msiCrashRecoveryPath');
 assert(globalStart>=0 && globalEnd>globalStart);
@@ -149,18 +168,29 @@ const realDecls=['static void msiOwnedReturnRecordInitial(const char*,const MsiC
 const fixtureNames=['boundaries.inc','cases.inc'];
 const fixtureBytes=new Map(fixtureNames.map(name=>[name,fs.readFileSync(path.join(fixtureDirectory??path.join(runnerRoot,'tools/fixtures/msi_startup_owned_return'),name))]));
 let test = frozen.get('tools/msi_owned_return_runtime_selftest.cpp').toString('utf8').replace(/\r\n/g,'\n');
-test=test.replace(/\/\/ STUB-BEGIN Rebound DInput source boundaries[\s\S]*?\/\/ STUB-END/, 'static void resetMsiReboundBoundary(){}');
+test=test.replace(/\/\/ STUB-BEGIN Rebound DInput source boundaries[\s\S]*?\/\/ STUB-END/, '');
 if(includeRebindSourceFragments){
  test=test.replace('static bool g_targetAbsent = true;',sourceHelpers+'\nstatic bool g_rebindFixtureEnabled=false;\nstatic bool g_targetAbsent = true;');
  test=test.replace('return g_targetAbsent;','return g_rebindFixtureEnabled?rebindActualDeviceTargetAbsent():g_targetAbsent;');
 }
 
 function replaceOnce(before,after){assert.equal(test.split(before).length,2,'Fixture seam drift: '+before.slice(0,80));test=test.replace(before,after);}
+for (const definition of [
+  'constexpr DWORD FILE_FLAG_OVERLAPPED = 0x40000000;',
+  'static std::atomic<bool> g_msiMode1TerminalAttempted{false};',
+  'static void ymccResolveMachineIdentityOnce() {}',
+  'static bool msiControllerTraceEnabled() { return false; }',
+  'static void msiControllerTraceLog(const char*,const json&,bool) {}',
+  'static struct {bool active=false;} g_hidHideVisibilityJournal;',
+]) replaceOnce(definition,'');
+const terminalStub=test.match(/^static MsiClawCommandOutcome msiClawSwitchMode\(BYTE mode\) \{[\s\S]*?^\}/m);
+assert(terminalStub,'Missing owned terminal command boundary');
+replaceOnce(terminalStub[0],'');
 replaceOnce('#include "json.hpp"', '#include "json.hpp"\n#include "../native/virtual_output_status.h"');
 replaceOnce('static msiRecovery::Record g_msiCrashRecord;','');
 replaceOnce('static bool g_msiCrashStoreInvalid = false;','');
 replaceOnce('static std::mutex g_msiCrashMx, g_gamepadReadMx, g_inputCaptureGamepadSnapshotMx;','static std::mutex g_gamepadReadMx, g_inputCaptureGamepadSnapshotMx;\n'+crashGlobals);
-const mockDischarge=test.match(/static (?:bool|void) msiCrashRecoveryAfterModeDischarge\(\) \{[^}]*\}/);
+const mockDischarge=test.match(/^static (?:bool|void) msiCrashRecoveryAfterModeDischarge\((?:const std::function<bool\(\)>& proofCurrent = \{\})?\) \{[\s\S]*?^\}/m);
 assert(mockDischarge,'Missing original discharge boundary');
 replaceOnce(mockDischarge[0],extractDecl(crashBodies.get('msiCrashRecoveryAfterModeDischarge')));
 replaceOnce('#include "production_debt_helpers.h"', '#include "startup_boundaries.inc"\n'+realDecls+'\n'+crashDecls+'\n'+gates+'\n'+[...crashBodies].filter(([name])=>!['msiCrashRecoveryMaintenance','msiCrashRetireStartupJournal'].includes(name)).map(([,body])=>body).join('\n\n')+'\n#include "production_debt_helpers.h"');

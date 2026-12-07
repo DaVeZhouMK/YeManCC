@@ -117,6 +117,69 @@ test('PBT and a requested S3 mode do not prove an actual S3 or S4 transition', a
   assert.equal(result.status, 'INCOMPLETE');
 });
 
+const receiptFileTime = 134409656485319920;
+const attempt = (target, callSerial, accepted) => ({ target, invoked: true, apiCall: {
+  callSerial, generation: 2, notificationSequence: 0, accepted, win32Error: accepted ? 0 : 50,
+  preflightFileTime: receiptFileTime, returnedFileTime: receiptFileTime,
+} });
+const route = attempts => fact('sleep-request-route-result', { generation: 2, hibernate: false, attempts });
+
+test('supplemental wake and API receipts stay separate from candidates, dispatch and broadcast pairing', async t => {
+  const base = [pbt(4), fact('s0-wake-message', { generation: 2, userWakeCandidate: true }), pbt(7, 2)];
+  const baseline = await replay(t, base);
+  assert.equal(baseline.receiptCounts.userWakeAcceptedRows, 0);
+  const result = await replay(t, [...base,
+    fact('s0-user-wake-accepted', { generation: 2, eventFileTime100ns: receiptFileTime, privateValue: 'not-exported' }),
+    fact('s0-user-wake-accepted', { generation: 2, eventFileTime100ns: 0 }),
+    fact('sleep-request-dispatch', { generation: 2, phase: 'before-final-veto', apiCalled: false }),
+    fact('sleep-request-dispatch', { generation: 2 }),
+    route([{ target: 'sleep', invoked: true, apiCall: null }]),
+    route([attempt('modern-standby', 1, false), attempt('sleep', 2, true)]),
+  ]);
+  assert.deepEqual(result.receiptCounts, { userWakeAcceptedRows: 1, userWakeAcceptedWithoutOriginalTimeRows: 1, dispatchPreflightRows: 2,
+    routeResultRows: 2, apiCallReceipts: 2, apiAcceptedReceipts: 1 });
+  assert.equal(result.counts.supplementalRows, 6);
+  assert.equal(result.counts.invalidFields, 0);
+  assert.deepEqual(result.matrix, baseline.matrix);
+  assert.deepEqual(result.claims, baseline.claims);
+  assert.equal(result.counts.pairedCycles, 1);
+  assert(!JSON.stringify(result).includes('not-exported'));
+  assert(!JSON.stringify(result).includes(String(receiptFileTime)));
+});
+
+test('a wake receipt with unavailable original time cannot establish a sleep cycle or S0 observation', async t => {
+  const baseline = await replay(t, [pbt(4)], { requiredScenarios: ['s0'] });
+  const result = await replay(t, [pbt(4),
+    fact('s0-user-wake-accepted', { generation: 1, eventFileTime100ns: 0 }),
+  ], { requiredScenarios: ['s0'] });
+  assert.equal(result.receiptCounts.userWakeAcceptedWithoutOriginalTimeRows, 1);
+  assert.equal(result.receiptCounts.userWakeAcceptedRows, 0);
+  assert.equal(result.counts.invalidFields, 0);
+  assert.equal(result.counts.pairedCycles, 0);
+  assert.equal(scenario(result, 's0').status, 'NOT_COVERED');
+  assert.equal(result.status, baseline.status);
+  assert.deepEqual(result.matrix, baseline.matrix);
+  assert.deepEqual(result.claims, baseline.claims);
+});
+
+test('inconsistent or incomplete receipts do not partially count as calls or accepted wakes', async t => {
+  const mismatched = attempt('sleep', 2, true);
+  mismatched.apiCall.generation = 3;
+  const result = await replay(t, [
+    fact('s0-user-wake-accepted', { generation: 2 }),
+    fact('s0-user-wake-accepted', { generation: 2, eventFileTime100ns: null }),
+    fact('s0-user-wake-accepted', { generation: 2, eventFileTime100ns: '0' }),
+    fact('s0-user-wake-accepted', { generation: 0, eventFileTime100ns: 0 }),
+    fact('sleep-request-dispatch', { generation: 2, phase: 'before-final-veto', apiCalled: true }),
+    route([attempt('modern-standby', 1, false), mismatched]),
+    route([{ target: 'sleep', invoked: true }]),
+    route([attempt('hibernate', 3, true)]),
+  ]);
+  assert.equal(result.status, 'FAIL');
+  assert.equal(result.counts.invalidFields, 8);
+  assert(Object.values(result.receiptCounts).every(value => value === 0));
+});
+
 test('native TargetState=5 hibernate witness is distinct from an S4 request', async t => {
   const result = await replay(t, [fact('kernel-power-107', { eventId: 107, targetState: 5 })], { requiredScenarios: ['s4'] });
   assert.equal(result.status, 'OBSERVED');
@@ -242,7 +305,7 @@ test('raw secrets, arbitrary keys, diagnostics and prototype names never reach o
   assert(!encoded.includes(marker));
   assert(!encoded.includes('123456789'));
   assert(!encoded.includes('2026-10-18'));
-  assert.deepEqual(Object.keys(result).sort(), ['schemaVersion', 'domain', 'mode', 'scope', 'status', 'reason', 'inputFormat', 'claims', 'limits', 'counts', 'eventCounts', 'matrix', 'boundaries'].sort());
+  assert.deepEqual(Object.keys(result).sort(), ['schemaVersion', 'domain', 'mode', 'scope', 'status', 'reason', 'inputFormat', 'claims', 'limits', 'counts', 'eventCounts', 'receiptCounts', 'matrix', 'boundaries'].sort());
   assert.equal(result.counts.ignored, 2);
 });
 

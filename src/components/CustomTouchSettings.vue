@@ -2,7 +2,7 @@
 import {computed,nextTick,onBeforeUnmount,onDeactivated,onMounted,ref,shallowRef,watch} from 'vue';
 import AppIcon from './AppIcon.vue';import Toggle from './Toggle.vue';import Slider from './Slider.vue';
 import ControllerOutputKeyboard from './ControllerOutputKeyboard.vue';
-import {customTouchDefaults,customTouchGet,customTouchSet,customTouchEdit,type CustomTouchConfig,type CustomTouchKey,type CustomTouchState} from '@/bridge/customTouch';
+import {captureCustomTouchWrite,customTouchDefaults,customTouchGet,customTouchSet,customTouchEdit,type CustomTouchConfig,type CustomTouchKey,type CustomTouchState,type CustomTouchWrite} from '@/bridge/customTouch';
 import {keyboardOutputKeyLabel,type KeyboardOutputKey} from '@/bridge/controllerKeyboardSequence';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {isNativeRuntime,on} from '@/bridge/ipc';
@@ -12,39 +12,71 @@ import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
 import {getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,sharedPowerOperationKey} from '@/bridge/powerLifecycleState';
 const root=ref<HTMLElement|null>(null),config=ref(customTouchDefaults()),stored=ref(customTouchDefaults());
 const loaded=ref(false),busy=ref(false),error=ref(''),editing=ref(false);
-const picker=ref<{key:CustomTouchKey;trigger:HTMLElement;isNew:boolean}|null>(null);
+const picker=ref<{key:CustomTouchKey;trigger:HTMLElement;isNew:boolean;permit:CustomTouchWrite}|null>(null);
 const disabled=computed(()=>!loaded.value||busy.value||editing.value);
 const templates=[{value:'steamdeck',label:'SD',name:'SD 按键模板'},{value:'ps5',label:'PS',name:'PS 按键模板'},{value:'xbox',label:'Xbox',name:'Xbox 按键模板'}] as const;
 let alive=true,request=0;
+let powerScope:string|undefined,scopeEpoch=0,loading=false,recheckLoad=false;
 let published:CustomTouchState|undefined;
+let editorTicket:number|undefined;
 let openFeedback:KeyFeedbackScope|null=null;
 const clone=<T,>(value:T):T=>JSON.parse(JSON.stringify(value));
-function accept(state:CustomTouchState){if(!alive)return;if(state.config){config.value=clone(state.config);stored.value=clone(state.config);}editing.value=!!state.editing;error.value=state.ok?'':state.reason==='native-custom-touch-failed'?'触控设置已保存，窗口未能应用，请重新选择重试':state.reason||'读取自定义触控失败';loaded.value=!!state.config;}
-async function load(){const ticket=++request;try{const state=await customTouchGet();if(ticket===request)accept(state);}catch{if(alive)error.value='读取自定义触控失败，请重新进入页面';}}
-async function update(patch:Partial<CustomTouchConfig>){
-  if(!alive||disabled.value)return;
+function accept(state:CustomTouchState){if(!alive)return;if(state.config){config.value=clone(state.config);stored.value=clone(state.config);}editing.value=!!state.editing;editorTicket=state.editing?state.editorTicket:undefined;error.value=state.ok?'':state.reason==='native-custom-touch-failed'?'触控设置已保存，窗口未能应用，请重新选择重试':state.reason||'读取自定义触控失败';loaded.value=!!state.config;}
+function scopeCurrent(epoch:number){return alive&&epoch===scopeEpoch&&!!powerScope&&powerScope===scalePower();}
+async function load(){
+  const epoch=scopeEpoch;
+  const permit=captureCustomTouchWrite();
+  if(loading||!permit||!scopeCurrent(epoch))return;
+  const ticket=++request,publication=published;
+  loading=true;
+  let failed=false;
+  try{
+    const state=await customTouchGet(permit);
+    if(scopeCurrent(epoch)&&ticket===request&&publication===published&&permit.current()){
+      if(state.reason!=='custom-touch-power-superseded')accept(state);
+      failed=!state.config;
+    }
+  }catch{
+    if(scopeCurrent(epoch)&&ticket===request&&publication===published&&permit.current()){failed=true;error.value='读取自定义触控失败，请重新进入页面';}
+  }finally{
+    if(scopeCurrent(epoch)&&ticket===request){
+      loading=false;
+      const retry=!permit.current()||(failed&&recheckLoad);
+      recheckLoad=false;
+      if(retry)void load();
+    }
+  }
+}
+async function update(patch:Partial<CustomTouchConfig>,permit=captureCustomTouchWrite()){
+  const epoch=scopeEpoch;
+  const current=()=>scopeCurrent(epoch)&&permit?.current()===true;
+  if(!permit||!current()||disabled.value)return;
   busy.value=true;error.value='';
   const publication=published;
   try{
     const expected=clone(stored.value);
-    const state=await customTouchSet({...expected,...clone(patch)},expected);
-    if(!alive)return;
+    const state=await customTouchSet({...expected,...clone(patch)},expected,permit);
+    if(!current()||state.reason==='custom-touch-power-superseded'){
+      if(scopeCurrent(epoch)&&!permit.current())void load();
+      return;
+    }
     if(state.settingsSaved){
       // Native publishes the updated state before replying. Do not replay an older snapshot over a newer event.
       if(publication===published)accept(state);
-      return state;
+      return {...state,current};
     }
     const message=state.reason==='custom-touch-settings-conflict'?'配置已变化，已重新读取；请再次选择':'设置未保存';
     await load();
-    if(alive)error.value=message;
+    if(current())error.value=message;
   }catch{
-    if(alive){config.value=clone(stored.value);error.value='设置未保存，请重试';}
-  }finally{busy.value=false;}
+    if(current()){config.value=clone(stored.value);error.value='设置未保存，请重试';}
+    else if(scopeCurrent(epoch)&&!permit.current())void load();
+  }finally{if(scopeCurrent(epoch))busy.value=false;}
 }
 async function commitSwitch(field:'enabled'|'gamepad',value:boolean,accepted:()=>void){
   if(stored.value[field]===value)return;
   const state=await update({[field]:value});
-  if(alive&&state?.settingsSaved&&state.ok&&state.config?.[field]===value&&stored.value[field]===value&&!editing.value&&!error.value)accepted();
+  if(state?.current()&&state.settingsSaved&&state.ok&&state.config?.[field]===value&&stored.value[field]===value&&!editing.value&&!error.value)accepted();
 }
 function ownsFeedback(target: HTMLElement|null): target is HTMLElement {
   if(!target?.isConnected||!root.value?.contains(target)||!isUiVisible()||!isControlAvailable(target))return false;
@@ -52,7 +84,7 @@ function ownsFeedback(target: HTMLElement|null): target is HTMLElement {
   return !modal||modal.contains(target);
 }
 type ScaleField='buttonScale'|'stickScale';
-type ScaleDraft={field:ScaleField;input:HTMLInputElement;panel:HTMLElement;from:number;value:number;power:string};
+type ScaleDraft={field:ScaleField;input:HTMLInputElement;panel:HTMLElement;from:number;value:number;permit:CustomTouchWrite};
 const scaleDraft=shallowRef<ScaleDraft>();
 let stopScalePower:(()=>void)|undefined;
 let stopScaleVisibility:(()=>void)|undefined;
@@ -78,19 +110,19 @@ function retireScale(){
 }
 function beginScale(field:ScaleField,event:Event){
   const {target:input,currentTarget:panel}=event;
-  const power=scalePower();
-  if(!power||!scaleAvailable(field)||!(input instanceof HTMLInputElement)||!(panel instanceof HTMLElement)||!ownsFeedback(input))return;
+  const permit=captureCustomTouchWrite();
+  if(!permit||!scaleAvailable(field)||!(input instanceof HTMLInputElement)||!(panel instanceof HTMLElement)||!ownsFeedback(input))return;
   if(scaleDraft.value?.input===input)return;
   retireScale();
   const from=stored.value[field];
-  const draft={field,input,panel,from,value:from,power};
+  const draft={field,input,panel,from,value:from,permit};
   scaleDraft.value=draft;
   const stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible)retireScale();});
   if(scaleDraft.value!==draft){stopVisibility();return;}
   stopScaleVisibility=stopVisibility;
   if(!isNativeRuntime)return;
-  const stopPower=onSharedPowerLifecycle(state=>{
-    if(scaleDraft.value&&scaleDraft.value.power!==scalePower(state))retireScale();
+  const stopPower=onSharedPowerLifecycle(()=>{
+    if(scaleDraft.value&&!scaleDraft.value.permit.current())retireScale();
   },{observeNotificationSequence:true,observeSuspendSerial:true});
   if(scaleDraft.value===draft)stopScalePower=stopPower;
   else stopPower();
@@ -113,19 +145,19 @@ function commitScale(field:ScaleField,value:number){
   const draft=scaleDraft.value;
   if(draft?.field!==field)return;
   cancelScale();
-  if(value!==draft.value||value===draft.from||stored.value[field]!==draft.from||draft.power!==scalePower()||
+  if(value!==draft.value||value===draft.from||stored.value[field]!==draft.from||!draft.permit.current()||
      !scaleAvailable(field)||!ownsFeedback(draft.input))return;
-  void update({[field]:value});
+  void update({[field]:value},draft.permit);
 }
 watch([stored,disabled],()=>{
   const draft=scaleDraft.value;
   if(draft&&(!scaleAvailable(draft.field)||stored.value[draft.field]!==draft.from))retireScale();
 },{flush:'sync'});
-async function confirmSaved(state: CustomTouchState|undefined, matches: (value:CustomTouchConfig)=>boolean,
+async function confirmSaved(state: Awaited<ReturnType<typeof update>>, matches: (value:CustomTouchConfig)=>boolean,
     target: HTMLElement|null, origin: KeyFeedbackScope|null){
   if(!origin||state?.scope!=='global'||state.settingsSaved!==true||state.ok!==true||!state.config||!matches(state.config))return;
   await nextTick();
-  if(alive&&!disabled.value&&!error.value&&matches(stored.value)&&ownsFeedback(target))sendKeyFeedback('DefaultOk',target,origin);
+  if(state.current()&&!disabled.value&&!error.value&&matches(stored.value)&&ownsFeedback(target))sendKeyFeedback('DefaultOk',target,origin);
 }
 async function commitTemplate(template:CustomTouchConfig['template'],event:MouseEvent){
   const target=event.currentTarget as HTMLButtonElement;
@@ -136,8 +168,9 @@ async function commitTemplate(template:CustomTouchConfig['template'],event:Mouse
 function openPicker(key:CustomTouchKey,event:MouseEvent,isNew:boolean){
   const trigger=event.currentTarget as HTMLElement;
   if(disabled.value||!config.value.enabled||!ownsFeedback(trigger))return;
+  const permit=captureCustomTouchWrite();if(!permit)return;
   openFeedback=captureKeyFeedbackPopupActivation(event);
-  picker.value={key,trigger,isNew};
+  picker.value={key,trigger,isNew,permit};
 }
 function add(event:MouseEvent){openPicker({id:'key-'+crypto.randomUUID(),label:'Ins',keys:[{actionId:'keyboard.rightFunction',code:'Insert'}]},event,true);}
 function edit(key:CustomTouchKey,event:MouseEvent){openPicker(clone(key),event,false);}
@@ -151,7 +184,7 @@ async function chooseKeys(keys:KeyboardOutputKey[],origin:KeyFeedbackScope|null)
   if(pending.isNew ? index>=0 : index<0||!sameKeys(rows[index].keys,pending.key.keys)||sameKeys(rows[index].keys,keys))return;
   const value:CustomTouchKey={id:pending.key.id,label:keys.map(key=>key.code==='Insert'?'Ins':keyboardOutputKeyLabel(key)).join(' + '),keys:clone(keys)};
   if(index<0)rows.push(value);else rows[index]=value;
-  await confirmSaved(await update({keys:rows}),config=>config.keys.some(row=>row.id===value.id&&row.label===value.label&&sameKeys(row.keys,value.keys)),pending.trigger,origin);
+  await confirmSaved(await update({keys:rows},pending.permit),config=>config.keys.some(row=>row.id===value.id&&row.label===value.label&&sameKeys(row.keys,value.keys)),pending.trigger,origin);
 }
 async function remove(id:string,event:MouseEvent){
   const target=event.currentTarget as HTMLButtonElement;
@@ -172,11 +205,32 @@ async function resetPositions(event:MouseEvent){
   const origin=captureKeyFeedbackActivationPower(event);
   await confirmSaved(await update({positions:{}}),config=>Object.keys(config.positions).length===0,target,origin);
 }
-async function adjust(event:MouseEvent){if(disabled.value||!ownsFeedback(event.currentTarget as HTMLElement))return;const activation=keyFeedbackNativeActivation(event);busy.value=true;error.value='';try{const state=await customTouchEdit('begin',activation);if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{error.value='无法进入位置调整，请重试';}finally{busy.value=false;}}
-let unsubscribe:(()=>void)|undefined;
-onMounted(()=>{unsubscribe=on<CustomTouchState>('customTouch.updated',state=>{if(state?.scope==='global'){published=state;accept(state);}});void load();});
+async function adjust(event:MouseEvent){const epoch=scopeEpoch,permit=captureCustomTouchWrite();if(!permit||!scopeCurrent(epoch)||disabled.value||!ownsFeedback(event.currentTarget as HTMLElement))return;const current=()=>scopeCurrent(epoch)&&permit.current();const activation=keyFeedbackNativeActivation(event);busy.value=true;error.value='';try{const state=await customTouchEdit('begin',activation,permit);if(!current()||state.reason==='custom-touch-power-superseded')return;if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{if(current())error.value='无法进入位置调整，请重试';}finally{if(scopeCurrent(epoch)){busy.value=false;if(!permit.current())void load();}}}
+let unsubscribe:(()=>void)|undefined,stopPagePower:(()=>void)|undefined;
+onMounted(()=>{
+  powerScope=scalePower();
+  unsubscribe=on<CustomTouchState>('customTouch.updated',state=>{
+    const wire=captureCustomTouchWrite()?.wire;
+    const current=!isNativeRuntime||(wire&&state?.powerPublicationRevision===wire.powerPublicationRevision&&
+      state.powerScope?.length===3&&wire.powerScope.every((value,index)=>value===state.powerScope?.[index]));
+    if(current&&scopeCurrent(scopeEpoch)&&state?.scope==='global'){published=state;accept(state);}
+  });
+  if(isNativeRuntime)stopPagePower=onSharedPowerLifecycle(state=>{
+    const next=scalePower(state);
+    if(next===powerScope)return;
+    powerScope=next;++scopeEpoch;
+    loading=recheckLoad=busy.value=loaded.value=editing.value=false;
+    picker.value=null;openFeedback=null;retireScale();
+    if(next)void load();
+  },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:state=>{
+    if(scalePower(state)!==powerScope||!scopeCurrent(scopeEpoch)||loaded.value)return;
+    if(loading)recheckLoad=true;
+    else void load();
+  }});
+  void load();
+});
 onDeactivated(retireScale);
-onBeforeUnmount(()=>{alive=false;++request;retireScale();unsubscribe?.();if(editing.value)void customTouchEdit('cancel').catch(()=>{});});
+onBeforeUnmount(()=>{const cancel=editing.value,ticket=editorTicket;alive=false;++request;retireScale();stopPagePower?.();unsubscribe?.();if(cancel)void customTouchEdit('cancel',undefined,undefined,ticket).catch(()=>{});});
 </script>
 <template>
   <div ref="root" class="custom-touch-content" aria-label="全局自定义触控" data-gp-spatial="nearest">

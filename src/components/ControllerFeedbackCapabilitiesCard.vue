@@ -9,7 +9,7 @@ import Toggle from '@/components/Toggle.vue';
 import { gamepadFeedback, type LedFeedbackCapabilities } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { getSettingsRecoveryState, loadSettings, saveControllerLightingTuning, saveSettingsSection } from '@/bridge/settingsRepository';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
@@ -68,7 +68,7 @@ const ownershipOptions = computed(() => [
 const vibrationTestBusy = ref(false);
 const vibrationTestMessage = ref('');
 const vibrationTestFailed = ref(false);
-let vibrationTestRequest = 0;
+let retireVibrationTest: (() => void) | undefined;
 function vibrationFailure(reason?: string): string {
   if (reason === 'no-xinput-physical-source' || reason === 'source-pending') return '实体手柄震动源未就绪，请待手柄恢复后再试。';
   if (reason === 'source-changed') return '实体手柄来源已变化，本次测试未完成。';
@@ -84,37 +84,65 @@ function feedbackWritePowerKey(): string | undefined {
 }
 async function triggerVibration(event: MouseEvent): Promise<void> {
   if (!feedbackActive || !vibrationAvailable.value || vibrationTestBusy.value) return;
-  const power = feedbackWritePowerKey();
+  const original = getSharedPowerLifecycle();
+  const power = feedbackWritePowerKey(), powerScope = sharedPowerWriteScope(original);
+  const powerPublicationRevision = original?.publicationRevision;
   const powerCurrent = () => {
-    if (power && feedbackWritePowerKey() === power) return true;
+    const live = getSharedPowerLifecycle();
+    if (original?.known === true && power && powerScope && powerPublicationRevision !== undefined &&
+        Number.isSafeInteger(powerPublicationRevision) && powerPublicationRevision >= 0 &&
+        live?.known === true && live.publicationRevision === powerPublicationRevision && feedbackWritePowerKey() === power) return true;
     vibrationTestFailed.value = true;
     vibrationTestMessage.value = vibrationFailure('power-transition');
     return false;
   };
-  if (!powerCurrent()) return;
+  if (!powerCurrent() || !powerScope || powerPublicationRevision === undefined) return;
+  const permit = { powerScope, powerPublicationRevision };
   const confirmSound = captureKeyFeedbackAction(event);
-  const epoch = feedbackEpoch, request = ++vibrationTestRequest;
+  const epoch = feedbackEpoch;
+  const controller = new AbortController();
+  let stopPower: (() => void) | undefined;
+  const finish = () => {
+    if (retireVibrationTest !== finish) return;
+    retireVibrationTest = undefined;
+    stopPower?.();
+    controller.abort();
+    vibrationTestBusy.value = false;
+  };
+  retireVibrationTest = finish;
   const strength = settings.value.vibrationStrength;
-  const current = () => currentFeedbackSession(epoch) && request === vibrationTestRequest;
+  const current = () => currentFeedbackSession(epoch) && retireVibrationTest === finish;
   vibrationTestBusy.value = true;
   vibrationTestFailed.value = false;
   vibrationTestMessage.value = '正在等待实体震动请求回执…';
   try {
-    const first = await gamepadFeedback.vibrate(strength);
+    stopPower = onSharedPowerLifecycle(() => {
+      if (current() && !powerCurrent()) finish();
+    }, { observeNotificationSequence: true, observeSuspendSerial: true });
+    if (!current()) { stopPower(); return; }
+    const first = await gamepadFeedback.vibrate(strength, permit, controller.signal);
     if (!current() || !powerCurrent()) return;
     if (first?.ok !== true) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = vibrationFailure(first?.reason);
       return;
     }
-    await new Promise(resolve => window.setTimeout(resolve, 125));
+    await new Promise<void>(resolve => {
+      const done = () => {
+        window.clearTimeout(timer);
+        controller.signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = window.setTimeout(done, 125);
+      controller.signal.addEventListener('abort', done, { once: true });
+    });
     if (!current() || !powerCurrent()) return;
     if (!vibrationAvailable.value) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = '实体手柄状态已变化，本次测试未完成。';
       return;
     }
-    const second = await gamepadFeedback.vibrate(strength);
+    const second = await gamepadFeedback.vibrate(strength, permit, controller.signal);
     if (!current() || !powerCurrent()) return;
     vibrationTestFailed.value = second?.ok !== true;
     vibrationTestMessage.value = second?.ok !== true
@@ -126,7 +154,7 @@ async function triggerVibration(event: MouseEvent): Promise<void> {
     vibrationTestFailed.value = true;
     vibrationTestMessage.value = '未取得震动回执，实际结果未确认；本次不会自动重试。';
   } finally {
-    if (request === vibrationTestRequest) vibrationTestBusy.value = false;
+    finish();
   }
 }
 // 能力探测进行中（首帧 capabilites 未返回）：灯光块显示"加载中"，控件禁用。
@@ -272,18 +300,18 @@ async function refreshCapabilities(showLoading = false, epoch = feedbackEpoch): 
   clampPresetToCaps();
 }
 
-async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }): Promise<boolean> {
+async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }, permit?: LightingPermit): Promise<boolean> {
   if (!feedbackActive || ayaLightingLoading.value) return false;
   const epoch = feedbackEpoch, request = ++feedbackSaveRequest;
   feedbackSavePending = true;
   try {
-    await saveSettingsSection('gamepad', { feedback: patch });
-    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest) feedbackSaveIssue.value = '';
+    await saveSettingsSection('gamepad', { feedback: patch }, undefined, undefined, permit?.check, permit?.wire);
+    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest && (!permit || permit.current())) feedbackSaveIssue.value = '';
     return true;
   } catch {
     // Ordinary lighting still applies best-effort. A request receipt cannot
     // confirm the separately failed settings write or silence its warning.
-    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest) feedbackSaveIssue.value = 'failed';
+    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest && (!permit || permit.current())) feedbackSaveIssue.value = 'failed';
     return false;
   } finally {
     if (request === feedbackSaveRequest) feedbackSavePending = false;
@@ -291,13 +319,27 @@ async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibra
 }
 
 let applyTimer: number | undefined;
-function scheduleLedApply(): void {
+function captureLightingPermit() {
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerPublicationRevision = power?.publicationRevision;
+  if (power?.known !== true || power.scopeReadbackPending || !powerScope || !key ||
+      powerPublicationRevision === undefined || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return live?.known === true && !live.scopeReadbackPending && sharedPowerOperationKey(live) === key && live.publicationRevision === powerPublicationRevision;
+  };
+  return { wire: { powerScope, powerPublicationRevision }, current,
+    check: () => { if (!current()) throw Error('灯光操作的电源许可已失效'); } };
+}
+type LightingPermit = NonNullable<ReturnType<typeof captureLightingPermit>>;
+function scheduleLedApply(permit: LightingPermit): void {
   if (!feedbackActive || !ledAvailable.value || ownershipBusy.value || oemLightingSelected.value) return;
   if (applyTimer !== undefined) window.clearTimeout(applyTimer);
   const epoch = feedbackEpoch;
   applyTimer = window.setTimeout(() => {
     applyTimer = undefined;
-    if (currentFeedbackSession(epoch)) void applyLed();
+    if (currentFeedbackSession(epoch) && permit.current()) void applyLed(permit);
   }, 250);
 }
 
@@ -316,8 +358,8 @@ async function copyDiagnostics(): Promise<void> {
   }
 }
 let ledApplyRequest = 0;
-async function applyLed(): Promise<void> {
-  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value) return;
+async function applyLed(permit: LightingPermit): Promise<void> {
+  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || !permit.current()) return;
   const epoch = feedbackEpoch;
   const request = ++ledApplyRequest;
   const light = settings.value.lighting;
@@ -337,9 +379,9 @@ async function applyLed(): Promise<void> {
       color2: light.color2,
       speed: light.speed,
       brightness: light.enabled ? (light.off ? 0 : light.brightness) : 0,
-    });
+    }, permit.wire);
     if (request !== ledApplyRequest) return;
-    if (!currentFeedbackSession(epoch)) return;
+    if (!currentFeedbackSession(epoch) || !permit.current()) return;
     status.value = oemLightingSelected.value
       ? result.ok && result.ownershipRequestCompleted === true
         ? '归还请求已完成，原厂灯光和充电显示仍需手动确认。'
@@ -351,7 +393,7 @@ async function applyLed(): Promise<void> {
         : '灯光请求已完成，实体效果仍需手动确认。';
   } catch (error) {
     if (request !== ledApplyRequest) return;
-    if (!currentFeedbackSession(epoch)) return;
+    if (!currentFeedbackSession(epoch) || !permit.current()) return;
     status.value = `灯光应用失败：${(error as Error).message}`;
   }
 }
@@ -363,6 +405,8 @@ async function onOwnership(value: string | number, accepted: () => void): Promis
 }
 async function commitLighting<K extends keyof LightingSettings>(field: K, value: LightingSettings[K], accepted: () => void) {
   if (!feedbackActive || !feedbackLoaded.value || !ledAvailable.value || capsLoading.value || ownershipBusy.value) return;
+  const permit = captureLightingPermit();
+  if (!permit) return;
   const light = settings.value.lighting;
   if (light[field] === value || (field !== 'ownership' && (oemLightingSelected.value || (field !== 'enabled' && !light.enabled)))) return;
   cancelLightingDraft();
@@ -379,17 +423,17 @@ async function commitLighting<K extends keyof LightingSettings>(field: K, value:
     const patch: Partial<LightingSettings> = { [field]: value };
     // Native wake consumes the saved preset ID directly, not the UI fallback.
     if (field === 'mode' && value === 'preset') patch.presetId = light.presetId;
-    saved = await saveFeedback({ lighting: patch });
+    saved = await saveFeedback({ lighting: patch }, permit);
+    if (!currentFeedbackSession(epoch) || !permit.current()) return;
     if (saved || bestEffort) settings.value.lighting[field] = value;
-    if (!currentFeedbackSession(epoch)) return;
     if (direct) {
-      if (saved) await applyLed();
+      if (saved) await applyLed(permit);
       else status.value = field === 'ownership' ? '灯光来源保存失败，未发送本次切换请求，请手动重试。' : '灯光开关未保存，未发送本次灯光请求。';
     }
   } finally { ownershipBusy.value = false; }
-  if (!currentFeedbackSession(epoch)) return;
+  if (!currentFeedbackSession(epoch) || !permit.current()) return;
   if (saved) accepted();
-  if (!direct && (saved || bestEffort)) scheduleLedApply();
+  if (!direct && (saved || bestEffort)) scheduleLedApply(permit);
 }
 function chooseLighting(field: 'presetId' | 'mode' | 'color' | 'color2', value: string | number, accepted: () => void) {
   const options = field === 'mode' ? effectOptions.value : field === 'presetId' ? presetOptions.value : colorOptions.value;
@@ -400,7 +444,7 @@ function chooseLighting(field: 'presetId' | 'mode' | 'color' | 'color2', value: 
   return commitLighting(field, value, accepted);
 }
 type LightingRange = 'brightness' | 'speed';
-type LightingDraft = { field: LightingRange; baseline: { value: number; mode: string }; input: HTMLInputElement; epoch: number; power: string; retired: boolean };
+type LightingDraft = { field: LightingRange; baseline: { value: number; mode: string }; input: HTMLInputElement; epoch: number; permit: LightingPermit; retired: boolean };
 const lightingDraft = shallowRef<LightingDraft>();
 const lightingPreview = ref(0);
 let stopLightingVisibility: (() => void) | undefined;
@@ -431,12 +475,12 @@ function cancelLightingDraft(): void {
 }
 function beginLightingDraft(field: LightingRange, event: Event): void {
   const input = event.target;
-  const power = feedbackWritePowerKey();
-  if (lightingDraft.value || !feedbackActive || !isUiVisible() || !power || ownershipBusy.value ||
+  const permit = captureLightingPermit();
+  if (lightingDraft.value || !feedbackActive || !isUiVisible() || !permit || ownershipBusy.value ||
       !lightingRangeAvailable(field) || !(input instanceof HTMLInputElement)) return;
   const baseline = { value: settings.value.lighting[field], mode: settings.value.lighting.mode };
   lightingPreview.value = baseline.value;
-  const draft = { field, baseline, input, epoch: feedbackEpoch, power, retired: false };
+  const draft = { field, baseline, input, epoch: feedbackEpoch, permit, retired: false };
   lightingDraft.value = draft;
   const withdraw = () => {
     draft.retired = true;
@@ -447,7 +491,7 @@ function beginLightingDraft(field: LightingRange, event: Event): void {
     if (source !== 'initial' && !state.visible) withdraw();
   });
   stopLightingPower = onSharedPowerLifecycle(() => {
-    if (feedbackWritePowerKey() !== power) withdraw();
+    if (!permit.current()) withdraw();
   }, { observeNotificationSequence: true, observeSuspendSerial: true });
 }
 function previewLighting(field: LightingRange, value: number): void {
@@ -457,7 +501,7 @@ async function commitLightingDraft(field: LightingRange, value: number): Promise
   const draft = lightingDraft.value;
   if (!draft || draft.field !== field) return;
   retireLightingDraft();
-  const current = () => !draft.retired && currentFeedbackSession(draft.epoch) && isUiVisible() && feedbackWritePowerKey() === draft.power;
+  const current = () => !draft.retired && currentFeedbackSession(draft.epoch) && isUiVisible() && draft.permit.current();
   if (value === draft.baseline.value || ownershipBusy.value || !lightingRangeAvailable(field) || !current()) {
     stopLightingObservers();
     return;
@@ -468,8 +512,8 @@ async function commitLightingDraft(field: LightingRange, value: number): Promise
   feedbackSaveIssue.value = '';
   let apply = false;
   try {
-    const receipt = await saveControllerLightingTuning(field, value, draft.baseline, current);
-    if (!receipt || !currentFeedbackSession(draft.epoch)) return;
+    const receipt = await saveControllerLightingTuning(field, value, draft.baseline, current, draft.permit.wire);
+    if (!receipt || !current()) return;
     settings.value.lighting = readLighting(receipt.lighting);
     clampLedModeToCaps();
     clampPresetToCaps();
@@ -479,7 +523,7 @@ async function commitLightingDraft(field: LightingRange, value: number): Promise
     }
     apply = current();
   } catch {
-    if (currentFeedbackSession(draft.epoch) && request === feedbackSaveRequest) feedbackSaveIssue.value = 'failed';
+    if (current() && request === feedbackSaveRequest) feedbackSaveIssue.value = 'failed';
   } finally {
     if (request === feedbackSaveRequest) feedbackSavePending = false;
     ownershipBusy.value = false;
@@ -487,7 +531,7 @@ async function commitLightingDraft(field: LightingRange, value: number): Promise
   }
   if (apply && current()) {
     if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
-    void applyLed();
+    void applyLed(draft.permit);
   }
 }
 
@@ -514,13 +558,14 @@ function activateFeedback(): void {
   feedbackActive = true;
   const epoch = ++feedbackEpoch;
   const initialize = !feedbackLoaded.value;
+  const permit = captureLightingPermit();
   void refreshCapabilities(true, epoch).then(async () => {
     if (!currentFeedbackSession(epoch)) return;
     if (initialize) await loadFeedback(epoch);
     if (!currentFeedbackSession(epoch)) return;
     if (initialize && oemLightingSelected.value && caps.value.oemRestoreAvailable !== true)
       status.value = '本机暂无经确认的原厂灯光归还通路，未应用缓存灯效。';
-    if (initialize && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value) void applyLed();
+    if (initialize && permit && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value) void applyLed(permit);
   });
 }
 function deactivateFeedback(): void {
@@ -532,7 +577,7 @@ function deactivateFeedback(): void {
   feedbackSavePending = false;
   ++feedbackSaveRequest;
   feedbackActive = false;
-  ++vibrationTestRequest;
+  retireVibrationTest?.();
   vibrationTestBusy.value = false;
   vibrationTestMessage.value = '';
   vibrationTestFailed.value = false;

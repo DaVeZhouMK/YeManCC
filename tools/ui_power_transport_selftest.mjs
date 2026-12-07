@@ -15,7 +15,21 @@ if(scopeArg>=0){
  process.exitCode=await runMonitorNoticeRecovery(root,out);
 }else{
 const {build,receipt}=observeUiPowerBuilds(root);
-const compiled=(await build({stdin:{contents:"import * as life from './src/bridge/uiLifecycle';import {powerLifecycle} from './src/bridge/api';import {getSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {life,powerLifecycle,getSharedPowerLifecycle};",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'cjs',metafile:true,define:{'process.env.NODE_ENV':'"production"'}}));
+const inside=(dir,file)=>{const rel=path.relative(dir,file);return rel!==''&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep);};
+const nodeToolsRoot=path.resolve(root,'../../../Testing/YMCC/Workspace/NodeTools/node_modules');
+const consumedExternal=new Map();
+const externalEvidencePlugin={name:'ui-power-external-compiler-evidence',setup(builder){
+ builder.onLoad({filter:/.*/,namespace:'file'},args=>{
+  const file=fs.realpathSync(args.path);
+  if(inside(root,file))return;
+  assert(inside(nodeToolsRoot,file)&&/\.(?:mjs|cjs|js)$/i.test(file),'UI_POWER_UNOWNED_COMPILER_INPUT:'+file);
+  const bytes=fs.readFileSync(file);
+  if(consumedExternal.has(file))assert(bytes.equals(consumedExternal.get(file)),'UI_POWER_EXTERNAL_INPUT_DRIFT');
+  consumedExternal.set(file,bytes);
+  return {contents:bytes,loader:'js',resolveDir:path.dirname(args.path)};
+ });
+}};
+const compiled=(await build({stdin:{contents:"import * as life from './src/bridge/uiLifecycle';import {powerLifecycle} from './src/bridge/api';import {getSharedPowerLifecycle,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {life,powerLifecycle,getSharedPowerLifecycle,onSharedPowerLifecycle};",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'cjs',metafile:true,plugins:[externalEvidencePlugin],define:{'process.env.NODE_ENV':'"production"'}}));
 const flush=async()=>{for(let i=0;i<35;i++)await Promise.resolve();};
 const ready=generation=>({known:true,phase:'ready',generation,publicationRevision:generation*10+1,inputReady:true,hardwareWritesAllowed:true});
 let activeFixture=null;
@@ -25,7 +39,7 @@ async function fixture(){
  const wire={state:ready(1),hold:false,deliver:data=>{assert.ok(receiver);receiver({data});},async release(){assert.ok(held.length);held.shift()();await flush();}};
  window.chrome={webview:{addEventListener(name,fn){assert.equal(name,'message');assert.equal(receiver,undefined);receiver=fn;},postMessage(message){assert.equal(message.cmd,'power.lifecycle','UI issued a control instead of a read');sent.push(structuredClone(message));const result=structuredClone(wire.state),reply=()=>wire.deliver({id:message.id,result});if(wire.hold){wire.hold=false;held.push(reply);}else reply();}}};
  const context=vm.createContext({window,document,CustomEvent,AbortController,console,queueMicrotask,structuredClone,module:{exports:{}},setTimeout:(fn,ms)=>{const id=++nextTimer;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id)});
- vm.runInContext(compiled.outputFiles[0].text,context);const {life,powerLifecycle,getSharedPowerLifecycle}=context.module.exports;
+ vm.runInContext(compiled.outputFiles[0].text,context);const {life,powerLifecycle,getSharedPowerLifecycle,onSharedPowerLifecycle}=context.module.exports;
  let legacyCalls=0;
  const reader=life.startUiPowerReconciliation(()=>{legacyCalls++;throw Error('Obsolete UI power reader must not run');});
  const event=async(name,data={})=>{wire.deliver({event:name,data});await flush();};
@@ -37,7 +51,7 @@ async function fixture(){
  const hintWithBackoff=async(name,ms)=>{const count=sent.length;await event(name);assert.equal(sent.length,count,'a hint cannot bypass the shared retry timer');await fire(ms);assert.equal(sent.length,count+1,'the armed timer starts exactly one read');};
  const cleanup=async()=>{reader.stop();while(held.length)await wire.release();await flush();assert.equal(timers.size,0,'no pending IPC timeout or shared retry survives disposal');assert.equal(legacyCalls,0);};
  const visibility=async state=>{document.visibilityState=state;document.dispatchEvent(new Event('visibilitychange'));await flush();};
- activeFixture={wire,life,powerLifecycle,getSharedPowerLifecycle,reader,event,suspend,fire,hintWithBackoff,sent,held,timers,cleanup,visibility};
+ activeFixture={wire,life,powerLifecycle,getSharedPowerLifecycle,onSharedPowerLifecycle,reader,event,suspend,fire,hintWithBackoff,sent,held,timers,cleanup,visibility};
  await flush();return activeFixture;
 }
 const checks=[];
@@ -97,5 +111,59 @@ await test('document-only visibility return repairs a missed suspend behind cach
  assert.equal(f.sent.length,settled,'a current Ready or duplicate visible event must not start another read');
  assert.equal(f.life.getUiVisibilityState().powerGeneration,3);
 });
-const hashes=Object.keys(compiled.metafile.inputs).filter(f=>f!=='<stdin>').map(f=>path.resolve(root,f));const result={pass:true,scope:'Production uiLifecycle + api + ipc, inert WebView message boundary only; no installed application or hardware',cases:checks.length,checks,sourceHashes:Object.fromEntries(hashes.map(f=>[path.relative(root,f),createHash('sha256').update(fs.readFileSync(f)).digest('hex')])),observedBuilds:receipt()};if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-transport.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));
+await test('replacing a hidden presentation owner cannot settle the visible read from cached Ready',async()=>{
+ const f=await fixture();const keep=f.onSharedPowerLifecycle(()=>{});let replacement;
+ try{
+  await f.visibility('hidden');
+  // Replacement initially reads while hidden; that old in-flight reply must
+  // not discharge the separate requirement to reconcile on reappearance.
+  f.wire.hold=true;
+  replacement=f.life.startUiPowerReconciliation();await flush();
+  assert.equal(f.held.length,1);
+  f.wire.state={...ready(2),phase:'suspended',inputReady:false,hardwareWritesAllowed:false};
+  await f.visibility('visible');await f.wire.release();
+  assert.equal(f.life.isUiVisible(),false,'cached Ready must not suppress the visible edge read');
+  assert.equal(f.life.getUiVisibilityState().powerGeneration,2);
+ }finally{replacement?.stop();keep();}
+});
+await test('reentrant presentation replacement owns the only remaining power subscription',async()=>{
+ const f=await fixture();const keep=f.onSharedPowerLifecycle(()=>{});let winner,outer;
+ f.reader.stop();
+ const unlisten=f.life.onUiVisibilityChange((state,source)=>{
+  if(source==='power'&&!state.visible&&!winner)winner=f.life.startUiPowerReconciliation();
+ });
+ try{
+  const denied={...ready(2),phase:'suspended',inputReady:false,hardwareWritesAllowed:false};
+  f.wire.state=denied;await f.event('power.lifecycleChanged',denied);
+  assert.equal(f.life.isUiVisible(),true);
+  outer=f.life.startUiPowerReconciliation();await flush();
+  assert.ok(winner);
+  winner.stop();keep();
+  const count=f.sent.length;
+  await f.event('window.shown');
+  assert.equal(f.sent.length,count,'stopping the replacement must release the last power reader');
+  assert.equal(f.timers.size,0);
+ }finally{unlisten();winner?.stop();outer?.stop();keep();}
+});
+const shaBytes=bytes=>createHash('sha256').update(bytes).digest('hex');
+const hashes={},externalCompilerInputs=[];let externalEvidenceDir;
+for(const entry of Object.keys(compiled.metafile.inputs).filter(file=>file!=='<stdin>')){
+ const resolved=fs.realpathSync(path.resolve(root,entry));
+ if(inside(root,resolved)){hashes[path.relative(root,resolved)]=shaBytes(fs.readFileSync(resolved));continue;}
+ const bytes=consumedExternal.get(resolved);
+ assert(bytes,'UI_POWER_EXTERNAL_COMPILER_READ_MISSING:'+resolved);
+ const sha256=shaBytes(bytes);
+ const pin={path:resolved,sha256,bytes:bytes.length};
+ if(out){
+  if(!externalEvidenceDir){fs.mkdirSync(out,{recursive:true});externalEvidenceDir=path.join(out,'compiler-input-evidence');fs.mkdirSync(externalEvidenceDir);}
+  const snapshot=path.join(externalEvidenceDir,`${sha256}.bin`);
+  if(!Object.hasOwn(hashes,snapshot))fs.writeFileSync(snapshot,bytes,{flag:'wx'});
+  hashes[snapshot]=sha256;pin.snapshot=snapshot;
+ }
+ externalCompilerInputs.push(pin);
+}
+assert.equal(externalCompilerInputs.length,consumedExternal.size,'UI_POWER_EXTERNAL_GRAPH_MISMATCH');
+for(const pin of externalCompilerInputs)assert.equal(shaBytes(fs.readFileSync(pin.path)),pin.sha256,'UI_POWER_EXTERNAL_INPUT_DRIFT');
+const result={pass:true,scope:'Production uiLifecycle + api + ipc, inert WebView message boundary only; no installed application or hardware',cases:checks.length,checks,sourceHashes:hashes,externalCompilerInputs,observedBuilds:receipt()};
+if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-transport.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));
 }

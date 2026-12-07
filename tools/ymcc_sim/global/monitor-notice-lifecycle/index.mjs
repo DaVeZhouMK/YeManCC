@@ -12,13 +12,27 @@ const option = key => { const at = argv.indexOf(key); return at < 0 ? undefined 
 const gateFile = path.resolve(option('--lifecycle-gate-module') ?? path.join(import.meta.dirname, '../capability-lifecycle/index.mjs'));
 const { lifecycleContractFingerprint, EXIT_REQUIREMENTS, PERSISTENT_REQUIREMENTS } = await import(pathToFileURL(gateFile));
 const root = path.resolve(option('--repo-root') ?? path.resolve(import.meta.dirname, '../../../..'));
-if (!option('--evidence-dir')) throw Error('EXPLICIT_FRESH_EVIDENCE_DIR_REQUIRED');
-const out = path.resolve(option('--evidence-dir'));
+const stdoutOnly = argv.includes('--stdout-only');
+const evidenceDir = option('--evidence-dir');
+if (stdoutOnly && argv.includes('--evidence-dir')) throw Error('SELECT_ONE_EVIDENCE_MODE');
+if (!stdoutOnly && !evidenceDir) throw Error('EXPLICIT_FRESH_EVIDENCE_DIR_REQUIRED');
+const out = stdoutOnly ? null : path.resolve(evidenceDir);
 const inside = (parent, child) => { const relative = path.relative(parent, child); return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative)); };
-if (inside(root, out)) throw Error('EVIDENCE_MUST_BE_OUTSIDE_READ_ONLY_PRODUCT_REPO');
-if (fs.existsSync(out)) throw Error('FRESH_EVIDENCE_DIR_REQUIRED');
-fs.mkdirSync(out, { recursive: true });
-const write = (relative, value) => { const file = path.join(out, relative); if (!inside(out, file)) throw Error('OUTPUT_PATH_ESCAPE'); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', { flag: 'wx' }); };
+if (out) {
+  if (inside(root, out)) throw Error('EVIDENCE_MUST_BE_OUTSIDE_READ_ONLY_PRODUCT_REPO');
+  if (fs.existsSync(out)) throw Error('FRESH_EVIDENCE_DIR_REQUIRED');
+  fs.mkdirSync(out, { recursive: true });
+}
+const write = (relative, value) => {
+  if (!out) {
+    if (relative === 'result.json') console.log(JSON.stringify(value));
+    return;
+  }
+  const file = path.join(out, relative);
+  if (!inside(out, file)) throw Error('OUTPUT_PATH_ESCAPE');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
+};
 const { sha256: hash } = await import(pathToFileURL(path.join(root, 'tools/ymcc_sim/global/monitor-signals/common.mjs')));
 const legacyMonitorInput = await import(pathToFileURL(path.join(root, 'tools/ymcc_sim/global/monitor-input/adapter.mjs')));
 const legacyMonitorSignals = await import(pathToFileURL(path.join(root, 'tools/ymcc_sim/global/monitor-signals/adapter.mjs')));
@@ -105,7 +119,7 @@ async function run(id, name, requirement, exercise) {
   } catch (error) { row.infrastructureFailure = true; row.error = String(error.stack ?? error); }
   // This is fixture teardown after the verdict; it cannot change the observed result.
   if (env) {
-    row.traceFile = 'traces/' + id + '.json';
+    if (out) row.traceFile = 'traces/' + id + '.json';
     const teardown = row.harnessTeardown = { verdictAlreadyCaptured: true, behaviorPassedBeforeTeardown: row.passed, nativeForceDestroyExecuted: false };
     try {
       row.observedBeforeHarnessTeardown = env.snapshot();
@@ -117,7 +131,7 @@ async function run(id, name, requirement, exercise) {
       row.infrastructureFailure = true;
       row.passed = false;
     }
-    write(row.traceFile, env.trace);
+    if (out) write(row.traceFile, env.trace);
   }
   row.durationMs = performance.now() - begin; cases.push(row);
 }
@@ -208,9 +222,9 @@ await run('shared-power-unknown-ready-denies-recovery', 'Actual shared unknown R
 });
 await run('shared-power-new-ready-once-stale-and-duplicate-no-replay', 'Current shared Ready recovers one generation while stale and duplicate publications do not replay work', 'recoverAfterSleep', async make => {
   const e=make();await e.ready();e.feedback();await e.clock.flush();const initial=e.health('before-shared-sleep');
-  e.publishPowerSnapshot({phase:'suspending',generation:1,known:true,inputReady:false,hardwareWritesAllowed:false,publicationRevision:30,observedNotificationSequence:30,notificationPending:false});
+  e.publishPowerSnapshot({phase:'suspending',generation:1,known:true,inputReady:false,hardwareWritesAllowed:false,publicationRevision:30,observedNotificationSequence:30,suspendSerial:1,notificationPending:false});
   e.externalLoss('shared sleep retires old owner');e.nextGeneration();const marker=e.trace.length;
-  const ready={phase:'ready',generation:2,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:31,observedNotificationSequence:31,notificationPending:false};
+  const ready={phase:'ready',generation:2,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:31,observedNotificationSequence:31,suspendSerial:1,notificationPending:false};
   e.publishPowerSnapshot(ready);await e.clock.flush();const recovered=e.health('after-shared-ready');
   e.publishPowerSnapshot({...ready,generation:1,publicationRevision:29,observedNotificationSequence:29},{store:false});
   e.publishPowerSnapshot({...ready,publicationRevision:32,observedNotificationSequence:32});e.publishPowerSnapshot({...ready,publicationRevision:32,observedNotificationSequence:32});await e.clock.advance(30000);
@@ -329,7 +343,7 @@ const report = { schemaVersion: 1, id: 'lifecycle.monitor-notice-host', status: 
   observedFailures: failures.map(row => ({ caseId: row.id, reason: row.checks.filter(item => !item.passed).map(item => item.name), infrastructureFailure: row.infrastructureFailure })),
   durationMs: performance.now() - started, preservedFailurePolicy: 'Any real product behavior failure keeps status FAIL and exit code 2; fixture teardown and expected failures cannot turn this green.' };
 write('result.json', report);
-console.log(JSON.stringify({ status: report.status, out, ...report.counts, failedCases: failures.map(row => row.id), sourceDrift: drift.length, toolBindingStatus: toolBinding.status, toolArtifactCount: toolBinding.before?.tools.length }));
+if (out) console.log(JSON.stringify({ status: report.status, out, ...report.counts, failedCases: failures.map(row => row.id), sourceDrift: drift.length, toolBindingStatus: toolBinding.status, toolArtifactCount: toolBinding.before?.tools.length }));
 process.exitCode = report.ok ? 0 : 2;
 
 

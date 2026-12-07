@@ -143,6 +143,9 @@ public:
     }
 
     bool active() const noexcept { return state_.active; }
+    std::uint64_t dueTick() const noexcept { return state_.dueTick; }
+    std::uint64_t configEpoch() const noexcept { return state_.configEpoch; }
+    std::uint64_t serial() const noexcept { return state_.serial; }
     Snapshot snapshot() const { return state_; }
     bool linked() const noexcept { return state_.linked; }
 

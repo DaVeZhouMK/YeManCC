@@ -215,14 +215,22 @@ static void sgQueueStrictWakeConfirmationUnlocked(const SgSleepTarget& target,un
     if (!current()) return;
     auto& pending = g_sgWakeRecovery;
     if (sgWakeGameRecoveryHasWork()) {
-        if (pending.generation != generation || pending.entries.size() >= 64) return;
+        if (pending.generation != generation) return;
         if (std::any_of(pending.entries.begin(),pending.entries.end(),[&](const auto& existing) {
             return !existing.done && sgCanceledSleepRecoveryBoundaryCurrent(existing) &&
                 existing.dir == entry.dir && existing.pid == entry.pid &&
                 existing.created == entry.created && existing.sleepOwnerGeneration == entry.sleepOwnerGeneration &&
                 existing.markerText == entry.markerText;
         })) return;
-        pending.entries.push_back(std::move(entry));
+        // A revoked confirmation cannot run again, even if the worker has not seen it yet.
+        const auto retired = std::find_if(pending.entries.begin(),pending.entries.end(),[](const auto& existing) {
+            return existing.strictConfirmation && (existing.done || !sgCanceledSleepRecoveryBoundaryCurrent(existing));
+        });
+        if (retired != pending.entries.end()) *retired = std::move(entry);
+        else {
+            if (pending.entries.size() >= 64) return;
+            pending.entries.push_back(std::move(entry));
+        }
     } else {
         SgWakeRecoveryBatch batch;
         batch.generation = generation;

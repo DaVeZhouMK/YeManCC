@@ -136,7 +136,7 @@ static UINT keyboardSelfSendWithEvidence(ymcc::keyboardEvents::SourceId,UINT req
  if(fixtureRejectKeyUps.load()&&requested&&(inputs[0].ki.dwFlags&KEYEVENTF_KEYUP)){fixtureRejectedKeyUps.fetch_add(1);sequenceTraceCv.notify_all();return 0;}
  std::lock_guard<std::mutex> lock(sequenceTraceMx);for(UINT i=0;i<requested;++i)sequenceTrace.push_back({inputs[i].ki.wVk,(inputs[i].ki.dwFlags&KEYEVENTF_KEYUP)!=0,GetTickCount64(),(inputs[i].ki.dwFlags&KEYEVENTF_EXTENDEDKEY)!=0});sequenceTraceCv.notify_all();return requested;
 }
-enum class SerialJobKind{ExternalInjection};
+enum class SerialJobKind{ExternalInjection,YmccOwn};
 static bool nativeYmccShortcutSubmit(std::function<void()> job,SerialJobKind,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){job();return true;}
 #include "keyboard_shortcut_sequence_runtime.h"
 
@@ -186,6 +186,12 @@ static void toggleMouseMode(const std::string&){++legacyCounts[7];}
 template<class F>static void gamepadSerialSubmit(F job){job();}
 // Same memory action sink; no real serial/power lifecycle or game operation.
 template<class F>static bool gamepadSerialSubmitCurrentPower(F job){job();return true;}
+template<class F>static bool gamepadSerialSubmitCurrentPower(F job,SerialJobKind,std::uint64_t){job();return true;}
+template<class F>static bool mouseModeSubmitShortcut(const std::string& backend,const char*,F,
+    std::uint64_t=0,std::uint64_t=0,std::uint64_t=0){toggleMouseMode(backend);return true;}
+static void mouseModeReportLegacyHoldReset(std::uint64_t,std::uint64_t,const char*){}
+static constexpr std::uint64_t kLegacyMouseHoldThresholdMs=500;
+static void nativeShortcutFeedback(const char*,const char*,const char*,const char*){}
 static std::mutex g_gamepadSettingsMx;static std::string g_mouseBackend="fixture";
 static bool g_summonEnabled=true,g_bDoubleMinimize=true,g_tdpShortcut=true,g_fpsShortcut=true,g_killGame=true,g_openKeyboard=true,g_returnDesktop=true,g_mouseToggle=true;
 static WORD g_prevW=0;
@@ -364,9 +370,9 @@ for(const auto& bad:json::array({nullptr,7,"bad",json::object()})){
 for(const auto& variant:variants){const auto r=variant["rule"];const auto action=r["actionId"].get<std::string>(),name=variant["name"].get<std::string>();load(json::array({r}));check(g_nativeKeyboardShortcuts.size()==1,name+" parses exactly once");if(g_nativeKeyboardShortcuts.empty())continue;const auto p=g_nativeKeyboardShortcuts[0];
  if(action.rfind("keyboard.",0)==0){check(p.virtualKey!=0&&p.ownAction.empty()&&p.uiAction.empty()&&p.inputAction.empty(),name+" keyboard dispatch category");check(p.requiresShift==(action=="keyboard.symbol"),name+" symbol shift");const auto code=r["params"]["key"].get<std::string>();check(p.forceExtendedKey==(code=="NumpadEnter"),name+" keypad Enter flag");if(action=="keyboard.letter")check(p.virtualKey==code[3],name+" letter virtual key");if(code.rfind("Digit",0)==0)check(p.virtualKey==code[5],name+" digit virtual key");}
  else if(ui.count(action)){check(p.uiAction==action&&p.uiParams==r["params"],name+" UI output params preserved");}
- else if(action=="input.gyroToggle"||action=="input.virtualGamepadToggle"){check(p.inputAction==action&&p.preset==r["params"]["preset"].get<std::string>(),name+" input toggle preset");}
+ else if(ymcc::inputShortcutAction(action)){check(p.inputAction==action&&p.preset==r["params"].value("preset",std::string{}),name+" input toggle preset");}
  else {check(p.ownAction==action,name+" native dispatch category");if(action=="power.tdpAdjust"||action=="display.brightnessAdjust"){const std::string dir=r["params"]["direction"];const auto amount=r["params"]["amount"];const int n=amount.is_string()?std::stoi(amount.get<std::string>()):amount.get<int>();check(p.actionDelta==((dir=="up"||dir=="right")?n:-n),name+" signed delta");}}
- for(const char* trigger:{"press","hold","release","double","repeat"}){auto edit=r;edit["trigger"]=trigger;edit["holdMs"]=500;edit["doubleWindowMs"]=500;edit["intervalMs"]=150;load(json::array({edit}));if(edit["params"].contains("keySequence")&&json::parse(edit["params"]["keySequence"].get<std::string>())["mode"]=="toggle"&&std::string(trigger)=="repeat"){check(g_nativeKeyboardShortcuts.empty(),"loop cannot toggle on every repeat frame");continue;}tick(XINPUT_GAMEPAD_A,0,10000);check(emissions==0,name+" "+trigger+" revision held blocked");tick(0,0,10010);tick(XINPUT_GAMEPAD_A,0,10100);tick(XINPUT_GAMEPAD_A,0,10600);tick(0,0,10610);tick(XINPUT_GAMEPAD_A,0,10650);tick(XINPUT_GAMEPAD_A,0,11150);tick(0,0,11160);const int expected=std::string(trigger)=="double"?0:2;check(emissions==expected,name+" "+trigger+" edge counts");}
+ for(const char* trigger:{"press","hold","release","double","repeat"}){auto edit=r;edit["trigger"]=trigger;edit["holdMs"]=500;edit["doubleWindowMs"]=500;edit["intervalMs"]=150;load(json::array({edit}));if(std::string(trigger)=="repeat"&&(action==ymcc::kInputShortcutGyroPower||(edit["params"].contains("keySequence")&&json::parse(edit["params"]["keySequence"].get<std::string>())["mode"]=="toggle"))){check(g_nativeKeyboardShortcuts.empty(),name+" cannot toggle on every repeat frame");continue;}tick(XINPUT_GAMEPAD_A,0,10000);check(emissions==0,name+" "+trigger+" revision held blocked");tick(0,0,10010);tick(XINPUT_GAMEPAD_A,0,10100);tick(XINPUT_GAMEPAD_A,0,10600);tick(0,0,10610);tick(XINPUT_GAMEPAD_A,0,10650);tick(XINPUT_GAMEPAD_A,0,11150);tick(0,0,11160);const int expected=std::string(trigger)=="double"?0:2;check(emissions==expected,name+" "+trigger+" edge counts");}
 }
 for(const char* trigger:{"press","hold","release","double","repeat"})for(int count=1;count<=4;count++){auto r=row();r["trigger"]=trigger;r["holdMs"]=100;r["inputs"]=json::array({key("a")});if(count>=2)r["inputs"].push_back(key("l4","oem"));if(count>=3)r["inputs"].push_back(key("F14","keyboard"));if(count>=4)r["inputs"].push_back(key("KeyK","keyboard"));load(json::array({r}));check(g_nativeKeyboardShortcuts.size()==1,std::string(trigger)+" mixed input count "+std::to_string(count));if(g_nativeKeyboardShortcuts.empty())continue;tick(0,0,10000);uint64_t oem=0;if(count>=2)nativeKeyboardShortcutMaskBit("l4",oem);if(count>=3)desktopDown.insert(VK_F14);if(count>=4)desktopDown.insert('K');tick(XINPUT_GAMEPAD_A,oem,10100);tick(XINPUT_GAMEPAD_A,oem,10200);desktopDown.clear();tick(0,0,10210);if(count>=3)desktopDown.insert(VK_F14);if(count>=4)desktopDown.insert('K');tick(XINPUT_GAMEPAD_A,oem,10300);tick(XINPUT_GAMEPAD_A,oem,10400);desktopDown.clear();tick(0,0,10410);check(emissions==(std::string(trigger)=="double"?1:2),std::string(trigger)+" mixed input trigger semantics");}
 json savedDocuments;std::ifstream("SAVED-INPUTS.json")>>savedDocuments;

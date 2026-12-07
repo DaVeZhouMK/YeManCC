@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {lockBundledNodeTools,BUNDLED_AUTHORITY_SOURCES} from '../bundled-node-tool-authority.mjs';
 import {getNativeLaunchNoIoToolDeclaration} from '../decky-update-recovery/native-launch-noio/index.mjs';
+import {rawProgramLauncherDeclaration} from './raw-owned-producer.mjs';
 export const OWNED_ID='plugins.decky-owned-runtime-lifecycle';
 export const OWNED_MODULE='tools/ymcc_sim/global/decky-persistent-lifecycle';
 export const OWNED_SOURCES=Object.freeze([
@@ -75,8 +76,8 @@ export const OWNED_SOURCES=Object.freeze([
  "tools/ymcc_sim/global/decky-update-recovery/native-source-admission.mjs",
  "tools/decky_binding_runtime_selftest.mjs"
 ]);
-export const OWNED_INPUTS=Object.freeze([...new Set([...OWNED_SOURCES,...HOST_ENVIRONMENT_SOURCE_INPUTS,...BUNDLED_AUTHORITY_SOURCES,'tools/fixtures/steam_session_observer_publication.mjs','tools/ymcc_sim/global/capability-lifecycle/index.mjs',OWNED_MODULE+'/owned-adapter.mjs',OWNED_MODULE+'/owned-run.mjs',OWNED_MODULE+'/typed-binding-gate.mjs',OWNED_MODULE+'/owned-tools.json',OWNED_MODULE+'/README.md','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/index.mjs','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json'])]);
-export function ownedToolDeclaration(repo){
+export const OWNED_INPUTS=Object.freeze([...new Set([...OWNED_SOURCES,...HOST_ENVIRONMENT_SOURCE_INPUTS,...BUNDLED_AUTHORITY_SOURCES,'tools/fixtures/steam_session_observer_publication.mjs','tools/ymcc_sim/global/capability-lifecycle/index.mjs',OWNED_MODULE+'/owned-adapter.mjs',OWNED_MODULE+'/owned-run.mjs',OWNED_MODULE+'/raw-owned-producer.mjs','tools/ymcc_sim/global/host-process.ps1',OWNED_MODULE+'/typed-binding-gate.mjs',OWNED_MODULE+'/owned-tools.json','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/index.mjs','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json'])]);
+export function ownedToolDeclaration(repo,{includeAuthority=false}={}){
  const native=getNativeLaunchNoIoToolDeclaration();if(native.blockedReason)return native;
  try{const pins=selectedOwnedTools().files;
   for(const row of pins){if(fs.realpathSync(row.path).toLowerCase()!==path.resolve(row.path).toLowerCase()||crypto.createHash('sha256').update(fs.readFileSync(row.path)).digest('hex')!==row.sha256)throw Error('OWNED_NATIVE_TOOL_CHANGED:'+row.path);}
@@ -89,13 +90,24 @@ export function ownedToolDeclaration(repo){
    if(!file||fs.realpathSync(file).toLowerCase()!==path.resolve(file).toLowerCase())throw Error('OWNED_SELECTED_SDK_INPUT_MISSING_OR_REPARSED:'+name);
    return file;
   });
-  const rows=[...new Set([...native.artifactInputs,...sdkInputs,...lockBundledNodeTools(repo).tools.map(r=>r.path),...pins.map(r=>r.path)])];if(rows.length>3072)throw Error('TOOL_LIMIT');return {artifactInputs:rows};
+  const authority=lockBundledNodeTools(repo);
+  const rows=[...new Set([...native.artifactInputs,...sdkInputs,...authority.tools.map(r=>r.path),...pins.map(r=>r.path)])];if(rows.length>3072)throw Error('TOOL_LIMIT');return {artifactInputs:rows,...(includeAuthority?{authority}:{})};
  }catch(error){return {artifactInputs:[],blockedReason:'OWNED_RUNTIME_TOOL_DECLARATION:'+error.message};}
 }
-export function getDeckyOwnedRuntimeLifecycleAdapter(repo=path.resolve(import.meta.dirname,'../../../..')){return {
+export function standaloneOwnedToolDeclaration(repo){
+ const existing=ownedToolDeclaration(repo);if(existing.blockedReason)return existing;
+ try{
+  const launcher=rawProgramLauncherDeclaration({YMCC_SIM_RAW_PROGRAM_PWSH:process.env.YMCC_SIM_RAW_PROGRAM_PWSH??'G:/YeManCC-Work/Environment/Toolchains/PowerShell/7.4.6/pwsh.exe'});
+  const telemetry=path.join(path.dirname(selectedNativeTools().native.compiler),'vctip.exe');
+  if(!fs.statSync(telemetry).isFile()||fs.realpathSync(telemetry).toLowerCase()!==telemetry.toLowerCase())throw Error('OWNED_COMPILER_TOOL_NOT_PLAIN');
+  return {artifactInputs:[...new Set([...existing.artifactInputs,...launcher.files,telemetry])],launcher,telemetry};
+ }catch(error){return {artifactInputs:[],blockedReason:'OWNED_STANDALONE_TOOL_DECLARATION:'+error.message};}
+}
+export function getDeckyOwnedRuntimeLifecycleAdapter(repo=path.resolve(import.meta.dirname,'../../../..')){
+ const {artifactInputs,blockedReason}=standaloneOwnedToolDeclaration(repo);return {
  id:OWNED_ID,domain:'plugins',kind:'node',title:'Persistent Decky: current production Runtime/Client/Owner destruction and stalled owned binding component',
  path:OWNED_MODULE+'/owned-run.mjs',args:['--evidence-dir','{outDir}/decky-owned-runtime-lifecycle'],timeoutMs:150000,profiles:['desktop','full'],scope:'behavioral-mock',
- resultFiles:['decky-owned-runtime-lifecycle/result.json'],evidenceInputs:[...OWNED_INPUTS],...ownedToolDeclaration(repo),
+ resultFiles:['decky-owned-runtime-lifecycle/result.json'],evidenceInputs:[...OWNED_INPUTS],artifactInputs,...(blockedReason?{blockedReason}:{}),
  lifecycleComponent:{
   "featureId": "plugins.decky",
   "persistence": "persistent",

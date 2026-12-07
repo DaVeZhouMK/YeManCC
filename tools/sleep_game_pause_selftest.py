@@ -160,6 +160,18 @@ unsigned long long g_resumeWatchdogGeneration=0;
 std::vector<unsigned long long> readyMessages;
 std::vector<std::pair<WPARAM,LPARAM>> readyPostAttempts;
 unsigned refusedReadyPosts=0,readyOwnerSignals=0;
+unsigned readyRepairArms=0;
+std::vector<std::pair<WPARAM,LPARAM>> readyRepairDeliveries;
+constexpr int kSleepPowerForwardMessage=9,kSharedPowerStateMessage=10,kSleepPowerRedeliveryTimer=11;
+static std::atomic<bool> g_sleepPowerRedeliveryArmed{false},g_sharedPowerProjectionPending{false};
+static std::function<void()> readyRepairSuspend;
+static int SetTimer(HWND,int id,unsigned delay,void*){
+ assert(id==kSleepPowerRedeliveryTimer&&delay==50);++readyRepairArms;return 1;
+}
+static void sgRedeliverS4Wake(HWND){}
+static void inputCaptureSensorThreadRetryPowerWake(HWND){}
+static void inputCaptureSensorThreadRecoverReturned(HWND){}
+static void sleepPowerRedeliverCommitted(HWND){}
 bool readyOwnerEventAvailable=true;
 bool PostMessageW(HWND,int message,WPARAM generation,LPARAM ticket){
  if(message==WM_POWER_RESUME_READY){
@@ -168,7 +180,13 @@ bool PostMessageW(HWND,int message,WPARAM generation,LPARAM ticket){
  }
  readyMessages.push_back(generation);return true;
 }
-void SendMessageW(HWND,int,WPARAM,LPARAM){assert(false && "unselected window replay");}
+void SendMessageW(HWND,int message,WPARAM generation,LPARAM ticket){
+ if(message==kSleepPowerForwardMessage){
+  auto suspend=std::exchange(readyRepairSuspend,{});assert(suspend);suspend();return;
+ }
+ assert(message==WM_POWER_RESUME_READY && "unselected window replay");
+ readyRepairDeliveries.emplace_back(generation,ticket);
+}
 constexpr bool FALSE = false;
 constexpr int PROCESS_SUSPEND_RESUME = 1, PROCESS_QUERY_LIMITED_INFORMATION = 2;
 constexpr DWORD GENERIC_READ=0x80000000ul, FILE_SHARE_READ=1, FILE_SHARE_WRITE=2, FILE_SHARE_DELETE=4;
@@ -213,11 +231,12 @@ std::atomic<ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget{ymcc::sleepreques
 struct {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchFileTime=0;} g_sgInternalSleepRequest;
 std::atomic<ULONGLONG> g_powerGeneration{7}, g_resumeReadyGeneration{0}, g_sgPauseWorkCompletedGeneration{0};
 std::atomic<ULONGLONG> g_gamepadUiWakeSuspendSerial{0},g_gamepadUiWakeGeneration{0};
+std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
 std::atomic<ULONGLONG> g_sgLastPowerButtonSleepIntentFileTime{0},g_sgLatestSleepEntryFileTime{0},g_sgOriginalPowerButtonWakeFileTime{0};
 ymcc::sleeppower::CancellationReady g_sgCancellationReady;
 // Existing portable test has no ingress producer; the optional cancellation
 // group below executes the actual Native Dispatch and source callback.
-struct CancelReceiptPort {ULONGLONG sequence=0,fileTime100ns=0;explicit operator bool()const{return sequence!=0;}};
+struct CancelReceiptPort {ULONGLONG sequence=0,fileTime100ns=0;unsigned type=0;explicit operator bool()const{return sequence!=0;}};
 extern "C" void returnedPublicReset();
 extern "C" void returnedPublicPublish(unsigned long type,unsigned long long time,bool posted);
 extern "C" void returnedPublicRead(unsigned long long* sequence,unsigned long long* time);
@@ -227,7 +246,10 @@ struct CancelDispatchPort {CancelReceiptPort resume;CancelReceiptPort latestSlee
 #else
  return resume;
 #endif
-}bool pendingSuspend()const{return false;}ULONGLONG observedSleepBoundarySequence()const{return 0;}ULONGLONG observedSequence()const{return latestResumeBoundary().sequence;}bool signalOwnerWake(){++readyOwnerSignals;return readyOwnerEventAvailable;}} g_sleepPowerDispatch;
+}bool pendingSuspend()const{return false;}ULONGLONG activeResumeReceiptTick()const{return 0;}ULONGLONG observedSleepBoundarySequence()const{return 0;}ULONGLONG observedSequence()const{return latestResumeBoundary().sequence;}bool signalOwnerWake(){++readyOwnerSignals;return readyOwnerEventAvailable;}
+ CancelReceiptPort pendingReplay()const{return readyRepairSuspend?CancelReceiptPort{1,0,4}:CancelReceiptPort{};}
+ template<class Forward> void scheduleReceiptReplay(Forward&&){assert(false && "unselected timer rejection");}
+} g_sleepPowerDispatch;
 ULONGLONG sgNowFileTime(){return 1000000000ULL;}
 std::atomic<bool> g_sgInSuspend{false}, g_sgGameActuallySuspended{false}, g_sgSleepCycleActive{true};
 std::atomic<bool> g_inputReady{true}, g_inputHostPowerAdmissionRevoked{false}, g_wakeHoldPhysicalUnhide{false};
@@ -423,6 +445,8 @@ returned_source=(args.source.resolve().parent/'sleep_returned_pause_native.inc')
 preamble,returned_functions=runpy.run_path(str(Path(__file__).parent/'fixtures/sleep_non_user_wake/retained_delivery.py'))['bind_pause'](globals(),returned_source)
 ready_lifecycle=source[source.index('static bool powerLifecycleMatches('):source.index('static void closeHardwareWriteGate(')]
 functions=returned_functions+'\n'+ready_lifecycle+'\n'+'\n\n'.join(function(name) for name in names)
+ready_repair_timer=section('        if(w==kSleepPowerRedeliveryTimer){','        // R2（')
+functions+='\n'+function('sleepPowerArmRedelivery')+'\nstatic int runReadyRepairTimer(HWND h,WPARAM w){\n'+ready_repair_timer+'\n return -1;\n}\n'
 drain_functions = function('sgDrainProcessSuspendCount')
 if re.search(r'static bool sgDrainProcessSuspendCountIfCurrent\(',source):
     drain_functions = 'template<class Current>\n' + function('sgDrainProcessSuspendCountIfCurrent') + '\n' + drain_functions
@@ -492,10 +516,13 @@ static bool sgPrepareWakeRecoveryForSleep(unsigned long long,
 checks = r'''
 void reset(){
  g_powerLifecycle=PowerLifecycle::Suspending;g_powerGeneration=7;clearPowerResumeReady();
+ g_keyFeedbackReturnGeneration=0;
  g_exitRequested=false;g_sgWakeRecoveryPending=false;g_sgWakeRecovery={};
  __RESET_STRICT_WAKE__
  g_hardwareWriteGate=true;g_hardwareWriteInFlight=0;g_aiFanMockSession.isolated=false;g_resumeWatchdogGeneration=0;readyMessages.clear();
  readyPostAttempts.clear();refusedReadyPosts=readyOwnerSignals=0;readyOwnerEventAvailable=true;g_powerResumeReadyRedelivery=0;
+ readyRepairArms=0;readyRepairDeliveries.clear();
+ g_sleepPowerRedeliveryArmed=false;g_sharedPowerProjectionPending=false;readyRepairSuspend={};
  g_sensorSuspendCallbackActive=false;g_sgLastKernel506EventFileTime=0;g_sgLastKernel507EventFileTime=0;g_sgInternalSleepRequest={};g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;
  g_sgTask={};g_sgInSuspend=false;g_sgGameActuallySuspended=false;g_sgSleepCycleActive=true;
  g_inputReady=true;g_inputHostPowerAdmissionRevoked=false;g_wakeHoldPhysicalUnhide=false;
@@ -641,6 +668,33 @@ int main(){
  publishReady(7);
  assert(readyOwnerSignals==1&&readyPostAttempts.size()==1&&readyMessages.empty()&&g_powerResumeReadyRedelivery!=0);
  pass("healthy owner event still takes precedence over the window retry");
+ const auto pendingTicket=g_powerResumeReadyRedelivery.load();
+ const auto oldReceipt=readPowerResumeReady(7,pendingTicket);
+ g_keyFeedbackReturnGeneration=19;
+ unsigned long long feedbackReturn=0;
+ ++g_sharedPowerSuspendSerial;
+ assert(!commitPowerResumeGate(oldReceipt,g_sleepPowerDispatch.observedSequence(),true,false,feedbackReturn));
+ assert(!hardwareWriteAllowed()&&feedbackReturn==0);
+ const auto currentTicket=recordPowerResumeReady(7,capturePowerResumeBoundary(),true);
+ assert(currentTicket>pendingTicket);
+ assert(commitPowerResumeGate(readPowerResumeReady(7,currentTicket),g_sleepPowerDispatch.observedSequence(),true,false,feedbackReturn));
+ assert(hardwareWriteAllowed()&&feedbackReturn==19);
+ pass("only the current worker receipt commits Ready and returns the captured feedback generation");
+ for(bool superseded:{false,true}){
+  reset();g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;
+  g_resumeWatchdogGeneration=7;reconcilePowerResumeReady(7); // Nudge ran before the worker finished.
+  readyOwnerEventAvailable=false;refusedReadyPosts=2;publishReady(7);
+  assert(readyPostAttempts.size()==2&&readyMessages.empty()&&readyRepairArms==1);
+  const auto ticket=g_powerResumeReadyRedelivery.load();
+  assert(ticket&&readyPostAttempts[0]==readyPostAttempts[1]);
+  if(superseded)readyRepairSuspend=[]{++g_sharedPowerSuspendSerial;g_powerLifecycle=PowerLifecycle::Suspended;};
+  assert(g_sleepPowerRedeliveryArmed&&runReadyRepairTimer(g_hwnd,kSleepPowerRedeliveryTimer)==0);
+  assert(runReadyRepairTimer(g_hwnd,kSleepPowerRedeliveryTimer)==0); // Already queued duplicate timer.
+  assert(!readyRepairSuspend&&!g_sleepPowerRedeliveryArmed&&g_powerResumeReadyRedelivery==0&&readyRepairArms==1&&!hardwareWriteAllowed());
+  assert(readyRepairDeliveries.size()==(superseded?0u:1u));
+  if(!superseded)assert(readyRepairDeliveries[0]==readyPostAttempts[0]);
+ }
+ pass("worker finishing after the nudge can spend one common timer repair without reviving an older Ready");
  nowTick=10000;const auto previousProcessGeneration=initialPowerGeneration()+5;
  nowTick=20000;assert(initialPowerGeneration()>previousProcessGeneration&&initialPowerGeneration()>0);
  pass("Kernel-Power 507 user evidence releases held lease after input Ready");
@@ -774,8 +828,16 @@ if 'confirmationOriginalWakeFileTime' in strict_header:
   assert(g_sgWakeRecovery.entries.size()==1&&sgCanceledSleepRecoveryEntryCurrent(g_sgWakeRecovery.entries.front()));
   g_sgLatestSleepEntryFileTime=300;
   assert(!sgCanceledSleepRecoveryEntryCurrent(g_sgWakeRecovery.entries.front())&&markerExists&&g_sgWakeAcceptedMarkers.size()==1);
-  sgQueueStrictWakeConfirmationUnlocked(owner,8,sequence,serial,originalMarker,400);
-  assert(g_sgWakeRecovery.entries.size()==2&&sgCanceledSleepRecoveryEntryCurrent(g_sgWakeRecovery.entries.back())&&markerExists&&ntResumeAttempts==0);
+  // No worker turn between these receipts: stale strict rows must not consume
+  // all 64 slots or hide the last admitted, exact confirmation.
+  for(ULONGLONG wakeTime=400;wakeTime<=6800;wakeTime+=100){
+   g_sgLatestSleepEntryFileTime=wakeTime-50;
+   sgQueueStrictWakeConfirmationUnlocked(owner,8,sequence,serial,originalMarker,wakeTime);
+  }
+  assert(std::any_of(g_sgWakeRecovery.entries.begin(),g_sgWakeRecovery.entries.end(),[](const auto& entry){
+   return entry.confirmationOriginalWakeFileTime==6800&&sgCanceledSleepRecoveryEntryCurrent(entry);
+  })&&"latest owned S4 confirmation must survive a full stale backlog");
+  assert(g_sgWakeRecovery.entries.size()==1&&markerExists&&ntResumeAttempts==0&&g_sgWakeAcceptedMarkers.size()==1);
   g_sgLatestSleepEntryFileTime=0;
  }
  pass("a newer Kernel 506 revokes an old strict confirmation without consuming the retained witness or blocking its successor");

@@ -45,6 +45,13 @@ export function steamStartupOwnerSelection() {
   }
   rows.push({scenario:'route',change:'unconfigured-opposite',mode:'global',enabled:true});
   rows.push({scenario:'route',change:'unconfigured-current',mode:'global',enabled:false});
+  for(const mode of modes){
+    rows.push({scenario:'current',change:'markers-current',mode});
+    for(const change of ['deferred-marker','global-claim-marker','migration-marker']){
+      rows.push({scenario:'stale-dispatch',change,mode});
+      rows.push({scenario:'preparation-lock-wait',change,mode});
+    }
+  }
   return rows.map((row, index) => ({index:index + 1, enabled:row.mode === 'steam' || row.mode === 'xbox-steam', ...row}));
 }
 function bodyEnd(text, open) {
@@ -107,6 +114,7 @@ export function prepareSteamStartupOwner(root, out, {authorizedWriteRoot, source
   const main=read('native/main.cpp'), windows=read('native/steam_native_launch_windows.h'), preferences=read('native/boot_mode_preferences.h');
   const launchPath=read('native/steam_launch_path.h');
   const guard=fragment(main,/^class SettingsFileGuard\s*\{/gm,'SettingsFileGuard',true);
+  const lockTimeout=fragment(main,/^class SettingsLockTimeout\s*:/gm,'SettingsLockTimeout',true);
   const match=extract(main,'ymSettingsBootWriteMatches'), owner=extract(main,'mouseModeBootOwnerCheck');
   const registration=fragment(main,/^    ipc_on\("steam\.startup\.set",/gm,'ipc_on(steam.startup.set)');
   const originalRegistration=registration.code+');';
@@ -133,7 +141,7 @@ export function prepareSteamStartupOwner(root, out, {authorizedWriteRoot, source
   const generated=['// Original source fragments. Only the recorded IPC constructor is adapted.',
     'namespace ymcc::bootPreferences { using Json=nlohmann::json;',enumMatches[0][0],origin.code,'}',
     'namespace ymcc::steamlaunch { namespace pathfs=std::filesystem;',helpers[0].code,helpers[1].code,
-    observation.code,helpers[2].code,helpers[3].code,legacyFlag[0][0],startup.code,'}',guard.code,match.code,owner.code,
+    observation.code,helpers[2].code,helpers[3].code,legacyFlag[0][0],startup.code,'}',lockTimeout.code,guard.code,match.code,owner.code,
     'static void registerStartupOwnerHandler(){',adapted,'}',
     'static json startupOwnerSelection(){return json::parse('+selectionLiterals+');}'].join('\n');
   assert(!generated.includes('#include "steam_native_launch_windows.h"'),'No accidental WindowsPorts/launcher in selected branch');
@@ -155,7 +163,7 @@ export function prepareSteamStartupOwner(root, out, {authorizedWriteRoot, source
     fs.writeFileSync(file,bytes,{flag:'wx'});};
   write('steam-startup-owner-original.inc',generated);
   write('selection.json',JSON.stringify(selected,null,2)+'\n');
-  const fragments=[{...guard,source:'native/main.cpp'},{...match,source:'native/main.cpp'},{...owner,source:'native/main.cpp'},
+  const fragments=[{...lockTimeout,source:'native/main.cpp'},{...guard,source:'native/main.cpp'},{...match,source:'native/main.cpp'},{...owner,source:'native/main.cpp'},
     {...registration,source:'native/main.cpp'},{...origin,source:'native/boot_mode_preferences.h'},
     ...helpers,...[observation,startup].map(row=>({...row,source:'native/steam_native_launch_windows.h'}))];
   for(const row of fragments)write(row.symbol.startsWith('ipc_on')?'original-steam.startup.set.cpp':row.symbol+'.original.cpp',row.code);

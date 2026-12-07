@@ -74,12 +74,13 @@ public:
     }
     // The shared reader already did the debounced, rate-limited CDP read.
     // Accept its verified result now; do not impose a second five-second gap.
-    bool confirmed(ULONGLONG now, const ModeSample& sample) {
+    bool confirmed(ULONGLONG now, const ModeSample& sample, bool* documentReplaced = nullptr) {
         armed_ = false; attempts_ = 0; nextAllowed_ = std::max(nextAllowed_, now + gap_);
-        return finish(now, sample);
+        return finish(now, sample, documentReplaced);
     }
-    bool finish(ULONGLONG now, const ModeSample& sample) {
+    bool finish(ULONGLONG now, const ModeSample& sample, bool* documentReplaced = nullptr) {
         const auto mode = sample.mode;
+        if (documentReplaced) *documentReplaced = false;
         if (mode == UiMode::Unknown) {
             if (attempts_ < 3) { armed_ = true; due_ = std::max(now + gap_, nextAllowed_); }
             else nextAllowed_ = std::max(nextAllowed_, now + failureGap_);
@@ -96,6 +97,7 @@ public:
         const bool coalescingEntry = requested_ && now < requestedUntil_;
         const bool entered = mode == UiMode::BigPicture && (replacedBigPicture ||
             (!coalescingEntry && (last_ != mode || ymcc::steamui::laterModeEntry(epoch_, sample.epoch))));
+        if (documentReplaced) *documentReplaced = entered && replacedBigPicture;
         last_ = mode; if (ymcc::steamui::updateModeEpoch(epoch_, sample.epoch)) epoch_ = sample.epoch; requested_ = false; return entered;
     }
 };

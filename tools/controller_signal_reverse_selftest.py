@@ -359,6 +359,15 @@ class ReverseSignalTests(unittest.TestCase):
                          "otherRows": 0, "unboundRows": 0, "crossFileDuplicates": 1})
         self.assertEqual(result["summary"].get("frameEvidenceRows", 0), 0)
 
+    def test_activity_receipt_does_not_require_a_virtual_log(self):
+        row = dict(self.activity(), activityScopeSchema=1, droppedContention=2)
+        result = self.archive({'focus-trace.log': [row]})
+        legacy = self.archive({'virtual-gamepad.log': [row]})
+        self.assertEqual(result['summary'], legacy['summary'])
+        self.assertEqual(result['summary']['activityDrainRows'], 1)
+        self.assertEqual(result['coverage']['activityDrains'], {'focusRows': 1, 'virtualRows': 0,
+                         'otherRows': 0, 'unboundRows': 0, 'crossFileDuplicates': 0})
+
     def test_activity_missing_or_invalid_binding_is_retained_in_each_carrier(self):
         for change in ({"writerProcessCreation100ns": None}, {"writerPid": True}, {"schemaVersion": 2},
                        {"writerEnvelopeSchema": True}, {"configEpoch": 0}, {"windowId": True}, {"drainTick": 1 << 64}):

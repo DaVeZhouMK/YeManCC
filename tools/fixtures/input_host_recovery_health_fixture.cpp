@@ -42,7 +42,10 @@ enum class PowerLifecycle{Ready,Suspended};static std::atomic<PowerLifecycle> g_
 static int personaCopies=0;static std::string configuredPersona="elite",boundPersona="elite";static const char* inputHostPersona(){return configuredPersona.c_str();}static std::string inputHostBoundPersonaValue(){personaCopies++;return boundPersona;}
 static bool exitFence=false,writerAllowed=true,releaseWindow=false;static bool inputHostExitFenceRaised(){return exitFence;}static bool sgVirtualWriterAllowedNow(){return writerAllowed;}static bool physicalReleaseWindowActive(){return releaseWindow;}
 static bool fakeMsiBoard=true,fakeMsiEligible=true;static bool msiClawKnownBoardAuthority(){return fakeMsiBoard;}static std::atomic<bool> g_msiDinputRouteDinputArmed{false};static bool msiDinputMainSourceEligible(){return fakeMsiEligible;}static bool msiControllerRepairScope(){return g_msiDinputRouteDinputArmed.load()&&msiClawKnownBoardAuthority();}static bool msiControllerNeutralCleanupAllowed(bool semanticNeutral){return semanticNeutral&&msiClawKnownBoardAuthority();}
-namespace ymcc::screenpads {static void observeNativeTransport(unsigned long long,bool){}}
+namespace ymcc::screenpads {
+enum class NativeTransportReason { Unspecified, SourceSuppressed };
+static void observeNativeTransport(unsigned long long,bool,NativeTransportReason=NativeTransportReason::Unspecified){}
+}
 static int queueCalls=0,ackCalls=0;static std::vector<json> logs;static void appendNativeLifecycleLog(const char*,const json& row){logs.push_back(row);}static bool inputHostQueueLifecycleWork(const char*){queueCalls++;return true;}
 enum class InputHostRecoveryAdmission{Allowed,DeferredPower,Cancelled,BudgetExhausted};static InputHostRecoveryAdmission inputHostRecoveryAdmissionLocked(){return InputHostRecoveryAdmission::Allowed;}
 static bool g_inputHostActive=true;static std::string g_inputHostLifecycle="ready";
@@ -59,6 +62,11 @@ static void inputHostSwitchVerificationMaintenanceLocked(){}
 static bool inputHostTupleRecoveryMaintenanceLocked(std::string&){return false;}
 // Diagnostic sink only; it is not the production writer-identity consumer.
 static json inputHostRecoveryEpisodeLogRecord(const json&,unsigned long long,const std::string&,const std::string&,unsigned long long,unsigned long long,unsigned long long,unsigned long long){return json::object();}
+// This fixture supplies an Elite target; the Win5 retained Steam Deck policy
+// is tested separately. Keep the current proof implementation in this fixture.
+static const auto& g_inputHostBoundPersona=boundPersona;
+static bool inputHostWin5KeptSteamDeckWake(const std::string&){return false;}
+static std::atomic<unsigned long long> g_sharedPowerSuspendSerial{0},g_wakeKeptTargetSuspendSerial{0};
 @@WAKE_BINDING@@
 // Downstream serial feedback is outside health settlement; no output worker runs.
 static void gamepadSerialRevokeGameFeedback() {}

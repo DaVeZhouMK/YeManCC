@@ -3,6 +3,7 @@
 #include "controller_persona_settings.h"
 #include "desktop_mouse_deck_proof.h"
 #include "shortcut_settings_sync.h"
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -62,7 +63,19 @@ static struct MousePolicy { void wake() { ++wakes; } } g_mousePolicy;
 static std::mutex g_gamepadSettingsMx;
 static bool g_summonEnabled, g_bDoubleMinimize, g_tdpShortcut, g_fpsShortcut, g_killGame, g_openKeyboard,
     g_returnDesktop, g_mouseToggle = true, g_startDoubleF7 = true;
-static const std::string g_mouseBackend = "ymcc";
+static std::string g_mouseBackend = "ymcc";
+static std::atomic<int> g_mousePolicyMode{0},g_desktopMouseBootPreset{-1};
+static bool g_mousePolicyStarted=false;
+static std::string fixtureWindowsBoot;
+static const std::string& bootModeStartupIdentity() {return fixtureWindowsBoot;}
+static void selectMouseBackendLocked(const std::string& backend) {g_mouseBackend=backend;}
+static struct {
+    unsigned calls=0;
+    int preset=-1,policy=0;
+    std::string backend;
+    void resume() {++calls;preset=g_desktopMouseBootPreset.load();policy=g_mousePolicyMode.load();backend=g_mouseBackend;}
+} g_mouseFocusReads;
+#include "startup-admission.inc"
 static std::function<json(const json&)> shortcutHandler;
 static void ipc_on(const char* name, std::function<json(const json&)> handler) {
     require(std::string(name)=="summon.syncShortcutRules", "wrong handler");
@@ -162,6 +175,68 @@ int main() {
         json::parse(files.at(YM_SETTINGS_FILE)) == document(alternate, migratedSlots) && writes == 1 && backups == 1,
         "builtin activation discarded the legacy custom");
     cases.push_back("legacy preset 2 migrates into custom 1 before builtin activation; missing arrowRepeat gets the codec default");
+    ymcc::desktopMouse::Profile resolved;
+    const auto sceneGamepad=document(alternate,firstSlots).at("gamepad");
+    require(desktopMouseResolveBootPreset(sceneGamepad,2,resolved)&&ymcc::desktopMouse::encode(resolved)==firstSlots.at(0),"scene did not resolve custom 1");
+    require(desktopMouseResolveBootPreset(sceneGamepad,3,resolved)&&ymcc::desktopMouse::encode(resolved)==firstSlots.at(1),"scene did not resolve custom 2");
+    require(desktopMouseResolveBootPreset(document(legacy).at("gamepad"),2,resolved)&&ymcc::desktopMouse::encode(resolved)==migrated,"scene discarded a legacy custom profile");
+    require(desktopMouseResolveBootPreset(document(slot2).at("gamepad"),3,resolved)&&ymcc::desktopMouse::encode(resolved)==slot2,"scene discarded custom 2 when its slot array was absent");
+    require(!desktopMouseResolveBootPreset(sceneGamepad,4,resolved),"scene accepted an invalid preset number");
+    cases.push_back("boot preset resolver reads both independent slots and legacy profiles");
+    auto sameBoot=document(alternate,bothSlots);
+    sameBoot["input"]={{"startupObservedBoot","boot-1"},{"outputTarget",{{"persona","disabled"}}}};
+    auto& extensions=sameBoot["extensions"];
+    extensions={{"bootModesAppliedBoot","boot-1"},{"bootModesActiveBoot","boot-1"},
+        {"bootModes",{{"schema",1},{"current","xbox"},{"boot","steam"},
+            {"activeSnapshot",{{"input",{{"persona","disabled"},{"mouse","auto"},
+                {"mouseBackend","ymcc"},{"desktopMousePreset",3}}}}}}}};
+    seed(sameBoot);
+    int policy=0;
+    require(desktopMouseReadSameBootPreset("boot-1",policy)==3&&policy==1&&!writes,
+        "reopen did not select the confirmed slot without changing global settings");
+    require(desktopMouseReadSameBootPreset("boot-2",policy)==-1,"new Windows boot replayed the previous template");
+    const auto rejected=[&](const char* pointer,const json& value) {
+        auto changed=sameBoot;
+        changed[json::json_pointer(pointer)]=value;
+        seed(changed);
+        int unused=0;
+        require(desktopMouseReadSameBootPreset("boot-1",unused)==-1&&!writes&&!unused,pointer);
+    };
+    rejected("/extensions/bootModesActiveBoot",nullptr);
+    rejected("/extensions/bootModesAppliedBoot","boot-2");
+    rejected("/extensions/bootModes/current","global");
+    rejected("/extensions/bootModes/activeSnapshot/input/mouse",nullptr);
+    rejected("/extensions/bootModes/activeSnapshot/input/mouseBackend","joyxoff");
+    rejected("/extensions/bootModes/activeSnapshot/input/desktopMousePreset",4);
+    rejected("/extensions/bootModes/activeSnapshot/input/desktopMousePreset",nullptr);
+    rejected("/input/outputTarget/persona","steamdeck");
+    cases.push_back("same-boot scene reopen reads the applied snapshot, not the next-boot draft");
+    const auto start=[&](const json& settings,const char* boot,int preset,int mode,const char* backend) {
+        seed(settings);
+        fixtureWindowsBoot=boot;
+        g_mousePolicyStarted=false;
+        g_mousePolicyMode=2;
+        g_desktopMouseBootPreset=-1;
+        g_mouseBackend="joyxoff";
+        g_mouseFocusReads={};
+        const auto before=files;
+        mousePolicyStart();
+        mousePolicyStart();
+        require(g_mouseFocusReads.calls==1&&g_mouseFocusReads.preset==preset&&
+            g_mouseFocusReads.policy==mode&&g_mouseFocusReads.backend==backend,
+            "startup did not publish the expected config before starting mouse focus reads");
+        require(!writes&&files==before,"mouse startup rewrote persistent preferences");
+        g_mouseBackend="ymcc";
+    };
+    start(sameBoot,"boot-1",3,1,"ymcc");
+    start(sameBoot,"boot-2",-1,2,"joyxoff");
+    auto incomplete=sameBoot;
+    incomplete["extensions"].erase("bootModesActiveBoot");
+    start(incomplete,"boot-1",-1,2,"joyxoff");
+    auto modeOn=sameBoot;
+    modeOn["extensions"]["bootModes"]["activeSnapshot"]["input"]["mouse"]="ymcc";
+    start(modeOn,"boot-1",3,2,"ymcc");
+    cases.push_back("native startup admission publishes the selected backend, policy, and template before focus initialization");
 
     seed(document(base)); files.clear();
     const auto clean = readProfile();

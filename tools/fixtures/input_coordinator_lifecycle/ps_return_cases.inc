@@ -10,6 +10,7 @@ static void fullPipePsReturnEvidenceCase(DWORD connected,PsWakeProbe expected,bo
  const bool rootBlocked=std::string_view(rootState)=="present"||std::string_view(rootState)=="error";
  if(selectedName)cases.back()["name"]=selectedName;
  const auto spawns=fullPipeSpawnCount;const auto on=targetDocument("dualsense-edge",0),off=targetDocument("disabled",1);check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"PS return witness starts with a private real settings request");inputCaptureRefreshRealStickSettings(true);
+ fullPipeConfirmInactiveDesktopMouse();
  check(inputHostStart()&&fullPipeSpawnCount==spawns+1,"PS return witness creates exactly one actual managed target");const auto epoch=g_inputHostEpoch;const auto run=g_inputHostRunId;const auto pin=g_psEndpointOwnership.snapshot();
  check(pin.capable&&pin.valid&&!pin.rootInstanceId.empty()&&!pin.hidInstanceIds.empty(),"actual accepted managed PREPARE supplies the exact old PS ownership witness");
  const auto currentDuty=[&](){const auto loaded=ymcc::targetReturn::load(fixtureTargetReturnRecordPath(),"fixture-machine");

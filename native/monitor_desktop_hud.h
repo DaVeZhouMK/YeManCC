@@ -83,6 +83,7 @@ class Carrier {
  struct State {
    Carrier* owner=nullptr;int id=0;unsigned long long noticeLease=0;std::string nonce;std::shared_ptr<Target> target;bool global=false,notice=false;HMONITOR monitor=nullptr;
    std::function<bool()> pendingOwner; // Released by the first valid prepared/painted receipt.
+   std::function<bool()> noticeFrameOwner;
    HWND hwnd=nullptr;ComPtr<ICoreWebView2Controller> controller;ComPtr<ICoreWebView2> view;
    ComPtr<ICoreWebView2CompositionController> composition;ComPtr<IDCompositionDevice> device;ComPtr<IDCompositionTarget> visualTarget;ComPtr<IDCompositionVisual> visual;
    bool closed=false,ready=false,armed=false,layout=false,queued=false,queuedRaise=false,crosshair=false,failed=false,retiring=false,closing=false;
@@ -104,6 +105,7 @@ class Carrier {
  bool radialSuspended=false;ULONGLONG radialHideAt=0;
  Config config;int nextId=1;hudrecovery::Budget recovery;
  unsigned long long noticeLeaseSerial=0;std::string noticeLeaseNonce;bool noticeLeaseRetired=true;
+ std::function<bool()> noticeReservationOwner;
  inline static thread_local std::vector<HWINEVENTHOOK> sharedHooks;
  inline static thread_local std::vector<Carrier*> eventOwners;
  static bool alive(const State& s){if(s.global)return true;DWORD pid=0;return s.target&&s.target->process&&WaitForSingleObject(s.target->process,0)==WAIT_TIMEOUT&&
@@ -210,7 +212,7 @@ class Carrier {
    if(admitted)return true;
    // Cancellation is not a renderer failure. Reuse deferred teardown so a
    // WebView callback never destroys its own COM controller synchronously.
-   retireFromRenderer(s,"boot_request_expired");return false;
+   retireFromRenderer(s,s->notice?"notice-power-expired":"boot_request_expired");return false;
  }
  static Json inputStateBeforeWithdrawal(const State& s){
    RECT rect{};if(s.inputWindow)GetWindowRect(s.inputWindow,&rect);POINT point{};const bool cursorKnown=GetPhysicalCursorPos(&point)!=FALSE;
@@ -527,7 +529,9 @@ class Carrier {
  }
  void refresh(const std::shared_ptr<State>& s,bool raise=false){
    if(!pendingCurrent(s))return;
-   if(!powerPermits()){s->armed=false;s->reason="shared-power-held";hideOutput(s.get());return;}
+   if(!powerPermits()||(s->notice&&s->armed&&!requestCurrent(s->noticeFrameOwner))){
+     s->armed=false;s->noticeFrameOwner={};s->reason="shared-power-held";hideOutput(s.get());return;
+   }
    if(radialSuspended){stopInteraction(s);if(!radialHideAt||GetTickCount64()>=radialHideAt)hideOutput(s.get());return;}
    // Revalidate before showing/raising, including returning-game and data events.
    // Fail closed: an invalid display HWND may not become an input blocker.
@@ -628,6 +632,7 @@ class Carrier {
        s->ready=true;s->reason="renderer-ready";RECT r{};clientArea(*s,r);if(s->notice){s->crosshair=true;KillTimer(s->hwnd,leaseTimer);}
        const auto viewport=readViewport(*s);
        response["result"]=viewport.message();s->lastViewport=viewport;
+       if(s->notice){if(!pendingCurrent(s))return;s->pendingOwner={};}
        emit(s,"desktopHud.ready");
      }else if(cmd=="desktopHud.layout"){
        const double w=a.value("width",0.0),h=a.value("height",0.0);const int p=a.value("position",1);
@@ -716,7 +721,7 @@ class Carrier {
        }
        return 0;
      }}
-     if(msg==WM_TIMER&&w==leaseTimer){KillTimer(hwnd,leaseTimer);s->armed=false;s->reason="parent-data-lease-expired";hideOutput(s);if(s->notice)s->owner->send(s->owner->current,{{"event","monitorNotice.hide"},{"data",Json::object()}});if(s->owner&&s->owner->current.get()==s)s->owner->emit(s->owner->current,"desktopHud.expired");return 0;}
+     if(msg==WM_TIMER&&w==leaseTimer){KillTimer(hwnd,leaseTimer);s->armed=false;s->noticeFrameOwner={};s->reason="parent-data-lease-expired";hideOutput(s);if(s->notice)s->owner->send(s->owner->current,{{"event","monitorNotice.hide"},{"data",Json::object()}});if(s->owner&&s->owner->current.get()==s)s->owner->emit(s->owner->current,"desktopHud.expired");return 0;}
      if(msg==WM_CLOSE){if(s->owner)s->owner->close(s->id,s->nonce,"window-close");return 0;}
      if(msg==WM_DESTROY){
        auto* owner=s->owner;auto state=owner&&owner->current.get()==s?owner->current:std::shared_ptr<State>{};
@@ -750,10 +755,11 @@ public:
  bool available()const{return environment&&bool(config.serve)&&recovery.available();}
  // One monotonic native lease, constant storage. Old queued creates cannot
  // regain admission after retirement or after a newer lease replaces them.
- Json reserveNotice(const std::string& nonce){
-   if(!config.noticeOnly||!tokenValid(nonce)||current)throw std::runtime_error("Notice owner reservation rejected");
+ Json reserveNotice(const std::string& nonce,std::function<bool()> admission={}){
+   if(!config.noticeOnly||!tokenValid(nonce)||current||!requestCurrent(admission))throw std::runtime_error("Notice owner reservation rejected");
    if(noticeLeaseSerial>=9007199254740991ULL)throw std::runtime_error("Notice owner generation exhausted");
    ++noticeLeaseSerial;noticeLeaseNonce=nonce;noticeLeaseRetired=false;
+   noticeReservationOwner=std::move(admission);
    return {{"leaseId",noticeLeaseSerial},{"nonce",nonce}};
  }
  Json retireNotice(unsigned long long lease,const std::string& nonce){
@@ -762,6 +768,7 @@ public:
    if(obsolete)return {{"leaseRetired",true},{"resourcesDestroyed",true},{"ownedOnly",true},{"obsolete",true}};
    if(lease!=noticeLeaseSerial||nonce!=noticeLeaseNonce)return {{"leaseRetired",false},{"resourcesDestroyed",false},{"ownedOnly",true}};
    noticeLeaseRetired=true; // Revoke create admission BEFORE any destruction.
+   noticeReservationOwner={};
    if(current&&(current->noticeLease!=lease||current->nonce!=nonce))return {{"leaseRetired",true},{"resourcesDestroyed",false},{"ownedOnly",true}};
    const bool destroyed=!current||close(current->id,current->nonce,"notice-owner-retired");
    return {{"leaseRetired",true},{"resourcesDestroyed",destroyed},{"ownedOnly",true},{"obsolete",false}};
@@ -769,10 +776,15 @@ public:
  Json create(DWORD pid,ULONGLONG birth,const std::string& nonce,bool global=false,unsigned long long lease=0,std::function<bool()> admission={}){
    if(!requestCurrent(admission))throw std::runtime_error("MONITOR_OUTPUT_REQUEST_EXPIRED");
    if(config.noticeOnly&&(!lease||lease!=noticeLeaseSerial||nonce!=noticeLeaseNonce||noticeLeaseRetired))throw std::runtime_error("Notice owner lease retired or replaced");
+   if(config.noticeOnly&&!requestCurrent(noticeReservationOwner))throw std::runtime_error("MONITOR_OUTPUT_REQUEST_EXPIRED");
    if(!available())throw std::runtime_error(recovery.available()?"Native HUD WebView2 environment unavailable":"Native HUD recovery stopped after repeated renderer failures");
    if(current)throw std::runtime_error("A desktop HUD is already owned");if(!tokenValid(nonce))throw std::runtime_error("Invalid HUD nonce");
    auto s=std::make_shared<State>();s->owner=this;s->id=nextId++;s->nonce=nonce;s->global=global;s->notice=config.noticeOnly;s->noticeLease=s->notice?lease:0;
-   s->pendingOwner=std::move(admission);
+   if(s->notice&&noticeReservationOwner){
+     s->pendingOwner=[reserved=noticeReservationOwner,admission=std::move(admission)]{
+       return requestCurrent(reserved)&&requestCurrent(admission);
+     };
+   }else s->pendingOwner=std::move(admission);
    if(global)s->monitor=MonitorFromWindow(config.anchor,MONITOR_DEFAULTTOPRIMARY);else s->target=bindTarget(pid,birth);
    s->url=std::string("https://app.localhost/")+(s->notice?"notice-output.html":"hud-output.html")+"?hudId="+std::to_string(s->id)+"&nonce="+nonce;
    WNDCLASSEXW cls{sizeof(cls)};cls.lpfnWndProc=proc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"YMCC_DesktopMonitorHUD";cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -859,21 +871,24 @@ public:
  bool ownsPresentationWindow(HWND h)const{return h&&current&&(h==current->hwnd||h==current->inputWindow);}
  bool hasPointerContact()const{return current&&(current->touchContact||current->mouseContact||current->drag.contact()||current->radialContact||current->radialArmed);}
  HMONITOR display()const{return current?current->monitor:MonitorFromWindow(config.anchor,MONITOR_DEFAULTTOPRIMARY);}
- bool noticeHide(int id,const std::string& nonce,unsigned long long sequence=0){auto s=current;if(!s||!s->notice||s->id!=id||s->nonce!=nonce||sequence<s->seq)return false;s->armed=false;KillTimer(s->hwnd,leaseTimer);hideOutput(s.get());send(s,{{"event","monitorNotice.hide"},{"data",Json::object()}});return true;}
- bool noticeFrame(int id,const std::string& nonce,const Json& payload){
+ bool noticeHide(int id,const std::string& nonce,unsigned long long sequence=0){auto s=current;if(!s||!s->notice||s->id!=id||s->nonce!=nonce||sequence<s->seq)return false;s->armed=false;s->noticeFrameOwner={};KillTimer(s->hwnd,leaseTimer);hideOutput(s.get());send(s,{{"event","monitorNotice.hide"},{"data",Json::object()}});return true;}
+ bool noticeFrame(int id,const std::string& nonce,const Json& payload,std::function<bool()> admission={}){
    auto s=current;if(!s||!s->notice||s->id!=id||s->nonce!=nonce||!owns(s)||!s->ready||!payload.is_object())return false;
    if(payload.dump().size()>8192||payload.value("type",std::string{})!="monitor-notice"||payload.value("protocol",0)!=1||payload.value("hudId",0)!=id||payload.value("nonce",std::string{})!=nonce||!payload.contains("feedback"))return false;
    const auto now=wallNow(),expires=payload.value("expiresAt",0ULL),sequence=payload.value("seq",0ULL);const auto& feedback=payload["feedback"];
    if(!feedback.is_object()||expires<=now||expires>now+10000||sequence<=s->seq||feedback.value("expiresAtUnixMs",0ULL)!=expires)return false;
-   hideOutput(s.get());s->seq=sequence;s->expires=expires;s->armed=true;s->layout=false;s->crosshair=true;s->reason="transient-notice";
+   if(!powerPermits()||!requestCurrent(admission))return false;
+   hideOutput(s.get());if(!owns(s)||s->seq>=sequence||!requestCurrent(admission))return false;
+   s->noticeFrameOwner=std::move(admission);s->seq=sequence;s->expires=expires;s->armed=true;s->layout=false;s->crosshair=true;s->reason="transient-notice";
    // Resume only to measure this admitted frame. HWND stays hidden until its
    // matching layout receipt; stale geometry cannot flash during a new notice.
-   if(s->controller&&FAILED(s->controller->put_IsVisible(TRUE))){s->armed=false;hideOutput(s.get());return false;}
+   if(s->controller&&FAILED(s->controller->put_IsVisible(TRUE))){s->armed=false;s->noticeFrameOwner={};hideOutput(s.get());return false;}
+   if(!owns(s)||s->seq!=sequence||!s->armed||!requestCurrent(s->noticeFrameOwner)){if(owns(s)&&s->seq==sequence)refresh(s);return false;}
    KillTimer(s->hwnd,leaseTimer);
    if(!SetTimer(s->hwnd,leaseTimer,(UINT)(expires-now),nullptr)){
      fail(s,"parent-data-lease-timer-unavailable");close(s->id,s->nonce,s->reason);return false;
    }
-   send(s,{{"event","monitorNotice.frame"},{"data",payload}});refresh(s);return true;
+   send(s,{{"event","monitorNotice.frame"},{"data",payload}});refresh(s);return owns(s)&&s->seq==sequence&&s->armed;
  }
  Json status()const{
    if(!current)return {{"leaseProtocol",config.noticeOnly?1:0},{"available",available()},{"rendererFailures",recovery.failures()},{"recoveryBlocked",!recovery.available()},{"id",0},{"ready",false},{"armed",false},{"visible",false},{"hiddenConfirmed",true}};
@@ -978,7 +993,7 @@ public:
    if(s->closing)return false;
    s->closing=true;
    struct ClosingScope {bool& active;~ClosingScope(){active=false;}} closing{s->closing};
-   if(s->notice&&s->noticeLease==noticeLeaseSerial&&s->nonce==noticeLeaseNonce)noticeLeaseRetired=true;
+   if(s->notice&&s->noticeLease==noticeLeaseSerial&&s->nonce==noticeLeaseNonce){noticeLeaseRetired=true;noticeReservationOwner={};}
    s->closed=true;s->ready=false;s->armed=false;s->reason=reason;stopInteraction(s,true);unhook();
    if(s->hwnd){KillTimer(s->hwnd,leaseTimer);KillTimer(s->hwnd,radialFadeTimer);hideOutput(s.get());}
    // Detach this visual before closing its WebView input/composition site.
@@ -988,7 +1003,7 @@ public:
    if(s->hwnd&&IsWindow(s->hwnd)||s->inputWindow&&IsWindow(s->inputWindow)){s->reason="owned-window-destruction-unconfirmed";return false;}
    s->hwnd=nullptr;s->inputWindow=nullptr;emit(s,"desktopHud.closed");s->owner=nullptr;current.reset();return true;
  }
- void shutdown(){noticeLeaseRetired=true;if(current)close(current->id,current->nonce,"main-process-shutdown");unhook();environment.Reset();}
+ void shutdown(){noticeLeaseRetired=true;noticeReservationOwner={};if(current)close(current->id,current->nonce,"main-process-shutdown");unhook();environment.Reset();}
  ~Carrier(){shutdown();}
 };
 } // namespace ymcc::desktophud

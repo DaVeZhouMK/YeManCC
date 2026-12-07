@@ -14,7 +14,10 @@ int main(int argc, char** argv) {
         std::cout << json{{"document",next},{"decision",decision}}.dump() << std::endl; return 0;
     }
     std::vector<std::string> cases;
-    auto check = [&](const char* label, std::function<void()> fn) { fn(); cases.emplace_back(label); };
+    auto check = [&](const char* label, std::function<void()> fn) {
+        try { fn(); } catch (const std::exception& e) { std::cerr << label << ": " << e.what() << std::endl; std::exit(1); }
+        cases.emplace_back(label);
+    };
     const json saved = {{"revision", 15}, {"schemaVersion", 1}, {"unknownRoot", {{"keep", true}}},
         {"outputTarget", {{"persona", "elite"}, {"buttonMappingEnabled", true}, {"gyroEnabled", true}, {"oemRearMap", {{"m1", "left"}}}, {"backMapping", true}}},
         {"buttonMapping", {{"rules", {{"custom", "keep"}}}}},
@@ -112,7 +115,10 @@ int main(int argc, char** argv) {
         input["startupAppliedSession"] = "old-process";
         input["startupAppliedBoot"] = "windows-boot-1";
         return json{{"input", input}, {"startupDesired", on},
-            {"extensions", {{"bootModes", {{"schema", 1}, {"current", "global"}, {"boot", "steam"}}}}},
+            {"extensions", {{"bootModes", {{"schema", 1}, {"current", "global"}, {"boot", "steam"},
+                {"controllerDefaultsVersion", 2},
+                {"global", {{"input", {{"persona", "steamdeck"}}},
+                    {"gyro", {{"motion", {{"enabled", true}, {"preset", "fps"}}}}}}}}}}},
             {"gameProfiles", {{"fixture-game", {{"dedicated", true}}}}}};
     };
     check("same Windows boot retires dead owners without consuming next-boot input or tuning", [&] {
@@ -176,11 +182,11 @@ int main(int argc, char** argv) {
         expect(next["input"]["outputTarget"] == doc["input"]["outputTarget"]);
         expect(next["input"]["gyroMotion"] == doc["input"]["gyroMotion"]);
     });
-    check("applications without a boot-mode document retain the existing process startup policy", [&] {
+    check("applications without a boot-mode document start with physical input", [&] {
         auto doc = bootDocument();doc["extensions"].erase("bootModes");
         const auto next = ymcc::initializeBootModeInputStartup(doc, "legacy-process", "windows-boot-1");
-        expect(next["input"]["outputTarget"]["persona"] == "steamdeck");
-        expect(next["input"]["gyroMotion"]["preset"] == "fps");
+        expect(next["input"]["outputTarget"]["persona"] == "disabled");
+        expect(next["input"]["gyroMotion"]["enabled"] == false);
         expect(next["input"]["startupAppliedBoot"] == "windows-boot-1");
     });
     check("startup result observations are current only for the boot actually read", [&] {
@@ -225,7 +231,7 @@ int main(int argc, char** argv) {
         const auto next = ymcc::initializeBootModeInputStartup(doc, "win5-next-process", "windows-boot-2", &facts);
         expect(next == ymcc::initializeBootModeInputStartup(doc, "win5-next-process", "windows-boot-2"));
         expect(facts["configured"] == false && facts["selectedMode"].is_null());
-        expect(facts["source"] == "legacy-startupDesired" && facts["requestedPersona"] == "disabled");
+        expect(facts["source"] == "physical-default" && facts["requestedPersona"] == "disabled");
         expect(facts["action"] == "apply-startup-preferences");
         expect(next["input"]["outputTarget"]["persona"] == "disabled");
     });
@@ -262,8 +268,7 @@ int main(int argc, char** argv) {
     });
     // 2026-11-11 supersedes only bootEnabled=false => forced disabled/off.
     // A disabled mode selection now consumes GLOBAL input on the next boot.
-    // Explicit global/scene OFF, and missing-document startupDesired OFF (the
-    // original Win5 case above), remain authoritative. All original cases stay.
+    // Explicit mode choices remain authoritative; a missing document defaults to physical input.
     // These additions call the production JSON policy only; synthetic boot and
     // process strings never query boot_mode_identity::current or start a Host.
     const char* modeIds[] = {"global", "xbox", "steam", "xbox-steam"};
@@ -325,7 +330,7 @@ int main(int argc, char** argv) {
                             {"preset", "fps"}, {"activePreset", "fps"}}}}}};
                 }
                 const auto preferences = expectedPreferences(pad, gyro);
-                expect(ymcc::bootModeInputStartupPreferences(document["extensions"]["bootModes"], document["startupDesired"]) == preferences);
+                expect(ymcc::bootModeInputStartupPreferences(document["extensions"]["bootModes"]) == preferences);
                 json facts;
                 const auto next = ymcc::initializeBootModeInputStartup(document, "matrix-first-process", "windows-boot-2", &facts);
                 expectAppliedPreferences(next, pad, gyro);
@@ -380,7 +385,7 @@ int main(int argc, char** argv) {
             });
         }
     for (int shape = 0; shape < 3; ++shape) {
-        const std::string label = std::string("missing mode configuration uses explicit startupDesired: ") +
+        const std::string label = std::string("missing mode configuration ignores stale startupDesired: ") +
             (shape == 0 ? "absent" : shape == 1 ? "null" : "empty");
         check(label.c_str(), [&] {
             for (const char* pad : padIds) for (const char* gyro : gyroIds) {
@@ -392,10 +397,10 @@ int main(int argc, char** argv) {
                 document["startupDesired"] = {{"virtualGamepadPersona", pad}, {"gyroPreset", gyro}, {"unknownStartup", "keep"}};
                 json facts;
                 const auto next = ymcc::initializeBootModeInputStartup(document, "fallback-process", "windows-boot-2", &facts);
-                expectAppliedPreferences(next, pad, gyro);
-                const auto preferences = expectedPreferences(pad, gyro);
+                expectAppliedPreferences(next, "disabled", "off");
+                const auto preferences = expectedPreferences("disabled", "off");
                 expect(facts["configured"] == false && facts["selectedMode"].is_null() && facts["effectiveMode"] == "global");
-                expect(facts["source"] == "legacy-startupDesired" && facts["bootEnabled"].is_null() && facts["revision"].is_null());
+                expect(facts["source"] == "physical-default" && facts["bootEnabled"].is_null() && facts["revision"].is_null());
                 expect(facts["requestedPersona"] == preferences["virtualGamepadPersona"] && facts["requestedGyroPreset"] == preferences["gyroPreset"]);
                 expect(facts["action"] == "apply-startup-preferences");
                 expect(next["extensions"] == document["extensions"] && next["startupDesired"] == document["startupDesired"]);
@@ -409,6 +414,16 @@ int main(int argc, char** argv) {
         });
     }
     for (const char* mode : modeIds) for (bool enabled : {false, true}) {
+        const std::string defaultLabel = std::string("missing mode persona defaults to physical input: ") + mode + (enabled ? "/enabled" : "/disabled");
+        check(defaultLabel.c_str(), [&] {
+            auto document = globalDocument(mode, enabled, "disabled", "off");
+            auto& global = document["extensions"]["bootModes"]["global"];
+            global["input"].erase("persona");
+            global.erase("gyro");
+            document["startupDesired"]["virtualGamepadPersona"] = "steamdeck";
+            document["startupDesired"]["gyroPreset"] = "fps";
+            expectAppliedPreferences(ymcc::initializeBootModeInputStartup(document, "missing-persona", "windows-boot-2"), "disabled", "off");
+        });
         const std::string label = std::string("missing scene fields inherit known global: ") + mode + (enabled ? "/enabled" : "/disabled");
         check(label.c_str(), [&] {
             for (int shape = 0; shape < 6; ++shape) {
@@ -499,7 +514,7 @@ int main(int argc, char** argv) {
         expect(rebooted["extensions"] == next["extensions"]);
     });
     check("disabled-to-global fallback still rejects corrupt mode input instead of treating it as missing", [&] {
-        for (bool enabled : {false, true}) for (int corruption = 0; corruption < 6; ++corruption) {
+        for (bool enabled : {false, true}) for (int corruption = 0; corruption < 8; ++corruption) {
             auto document = globalDocument("steam", enabled, "elite", "racing");
             auto& modes = document["extensions"]["bootModes"];
             if (corruption == 0) modes["schema"] = 2;
@@ -508,10 +523,36 @@ int main(int argc, char** argv) {
             if (corruption == 3) modes["global"]["gyro"]["motion"]["enabled"] = "true";
             if (corruption == 4) modes["scenes"]["steam"] = {{"overrides", {{"input", {{"persona", true}}}}}};
             if (corruption == 5) modes["boot"] = "unknown";
+            if (corruption == 6) modes["current"] = "Steam";
+            if (corruption == 7) modes["current"] = nullptr;
+            const auto before = document;
             bool rejected = false;
             try { ymcc::initializeBootModeInputStartup(document, "invalid-fallback", "windows-boot-2"); }
             catch (...) { rejected = true; }
             expect(rejected);
+            expect(document == before);
+        }
+    });
+    check("startup preparation identity must match the persisted selection before applying input", [&] {
+        for (const auto* id : {"global", "xbox", "steam", "xbox-steam"}) for (bool enabled : {false, true}) {
+            auto document = globalDocument(id, enabled, "elite", "racing");
+            auto& modes = document["extensions"]["bootModes"];
+            modes["revision"] = 9;
+            modes["preparation"] = {{"schema",1},{"mode",id},{"enabled",enabled},{"revision",7},{"observedBoot",nullptr}};
+            const auto prepared = ymcc::initializeBootModeInputStartup(document, "valid-preparation", "windows-boot-2");
+            expect(prepared["extensions"]["bootModes"] == modes);
+            for (const auto& wrong : std::vector<json>{nullptr, json{{"schema",1}},
+                json{{"schema",1},{"mode",id},{"enabled",!enabled},{"revision",7}},
+                json{{"schema",1},{"mode",std::string_view(id)=="xbox"?"steam":"xbox"},{"enabled",enabled},{"revision",7}},
+                json{{"schema",1},{"mode",id},{"enabled",enabled},{"revision",10}},
+                json{{"schema",1},{"mode",id},{"enabled",enabled},{"revision",0.5}}}) {
+                modes["preparation"] = wrong;
+                const auto before = document;
+                bool rejected = false;
+                try { ymcc::initializeBootModeInputStartup(document, "invalid-preparation", "windows-boot-2"); }
+                catch (const std::runtime_error& error) { rejected = std::string_view(error.what()) == "boot-mode-startup-data-invalid"; }
+                expect(rejected && document == before);
+            }
         }
     });
     std::cout << json{{"suite", "Input startup native JSON policy"}, {"passed", cases.size()}, {"cases", cases}, {"hardwareOperations", 0}}.dump(2) << std::endl;

@@ -87,6 +87,20 @@ try {
       catch (error) { cases.push({ height, name, pass: false, error: String(error.stack || error) }); }
     };
     const expectCue = (actual, cue) => assert.deepEqual(actual, cue ? [{ cue, document: 'boot-feedback', power: [2, 0, 0] }] : []);
+    await verify('desktop scheduler read failure preserves the last state without accepting a change', async () => {
+      assert.equal(await checked(desktop), 'true');
+      await configure({desktopReadFailure:true});
+      await page.evaluate(async () => { window.__bootShowPower(false); await window.__bootAfterRender(); window.__bootShowPower(true); });
+      await page.getByText('任务状态未确认', {exact:true}).waitFor();
+      assert.equal(await desktop.isDisabled(), true);
+      assert.equal(await checked(desktop), 'true');
+      assert.deepEqual(await writes(), []);
+      await configure({desktopReadFailure:false});
+      await page.evaluate(async () => { window.__bootShowPower(false); await window.__bootAfterRender(); window.__bootShowPower(true); });
+      await desktop.and(page.locator(':enabled')).waitFor();
+      assert.equal(await checked(desktop), 'true');
+      assert.deepEqual(await writes(), []);
+    });
     await verify('real directional entry and one acknowledged A, touch', async () => {
       await focus(boot);
       async function move(direction, next) {
@@ -149,7 +163,7 @@ try {
       await boot.tap();
       await page.waitForFunction(() => document.querySelector('[aria-label="YeManCC野蛮系统控制中心"]:enabled'));
       await afterRender();
-      assert.deepEqual((await writes()).map(x => x.op), ['common.write.settings', 'common.write.bootMirror']);
+      assert.deepEqual((await writes()).map(x => x.op), mode === 'ack' ? ['common.write.bootMirror', 'common.write.settings'] : ['common.write.bootMirror']);
       expectCue(await sounds(), mode === 'ack' ? 'ToggleOn' : null);
       assert.equal(await checked(boot), String(mode === 'ack'), 'switch displays task state, not saved-only intent');
       assert.equal(await configReads(), readsBefore, 'no feedback-only config read');
@@ -160,7 +174,7 @@ try {
         await afterRender();
         assert.equal(await checked(boot), 'true');
         expectCue(await sounds(), 'ToggleOn');
-        assert.deepEqual((await writes()).map(x => x.op), ['common.write.settings', 'common.write.bootMirror', 'common.write.settings', 'common.write.bootMirror']);
+        assert.deepEqual((await writes()).map(x => x.op), ['common.write.bootMirror', 'common.write.bootMirror', 'common.write.settings']);
       }
     });
     await page.close();

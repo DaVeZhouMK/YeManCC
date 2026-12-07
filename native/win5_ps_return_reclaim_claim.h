@@ -8,6 +8,15 @@ struct Names {
     std::wstring identity,index,legacy;
 };
 
+namespace claimDetail {
+inline Names namesForEndpoint(const std::wstring& token,DWORD index) {
+    constexpr auto prefix=L"\\\\.\\pipe\\ProtectedPrefix\\Administrators\\HIDMaestro.";
+    const auto slot=std::to_wstring(index);
+    return Names{std::wstring(prefix)+L"Identity."+token,std::wstring(prefix)+L"Index."+slot,
+        L"\\\\.\\pipe\\HIDMaestroOwner"+slot};
+}
+}
+
 inline std::optional<Names> names(const Obligation& group) {
     if(!group.targetMayExist || !group.paths.empty() || !group.origin.physicalRoot.empty() ||
        group.origin.persona!="dualsense-edge" || group.origin.cliWriterProtocol!=1 ||
@@ -15,10 +24,7 @@ inline std::optional<Names> names(const Obligation& group) {
     const auto root=psOwnerEvidence::rootIdentity(group.acceptedPsPin->sdkRootInstanceId);
     // A keyed identity does not encode its transport index. Never guess it.
     if(!root.defaultIndex)return {};
-    constexpr auto prefix=L"\\\\.\\pipe\\ProtectedPrefix\\Administrators\\HIDMaestro.";
-    const auto index=std::to_wstring(*root.defaultIndex);
-    return Names{std::wstring(prefix)+L"Identity."+root.token,std::wstring(prefix)+L"Index."+index,
-        L"\\\\.\\pipe\\HIDMaestroOwner"+index};
+    return claimDetail::namesForEndpoint(root.token,*root.defaultIndex);
 }
 
 struct ProductionPort {
@@ -100,16 +106,17 @@ private:
 template<class Port> class Lease final {
 public:
     template<class Current> static std::unique_ptr<Lease> acquire(Port& port,const Obligation& group,Current&& current) {
-        auto scope=names(group);
-        if(!scope || !current())return {};
-        auto lease=std::unique_ptr<Lease>(new Lease(port,std::move(*scope)));
-        lease->identity_=port.claim(lease->names_.identity,Port::Slot::Identity);
-        if(lease->identity_==Port::missing || !current())return {};
-        lease->index_=port.claim(lease->names_.index,Port::Slot::Index);
-        if(lease->index_==Port::missing || !current())return {};
-        lease->pnp_=port.lockPnp();
-        if(!lease->pnp_ || !current() || !lease->legacyPipeAbsent() || !current())return {};
-        return lease;
+        return acquireNames(port,names(group),current);
+    }
+    // The creation witness can select an exact lock triple, not authorize a device write.
+    template<class Current> static std::unique_ptr<Lease> acquireElite(Port& port,const Record& ledger,
+            const Origin& oldOwner,const Record& sidecar,std::string_view currentBoot,Current&& current) {
+        if(!current()||!detail::psBootIdentity(currentBoot))return {};
+        const auto* proof=matchingEliteWitness(ledger,oldOwner,sidecar);
+        if(!proof||detail::fold(proof->boot)!=detail::fold(currentBoot))return {};
+        const auto& endpoint=proof->fingerprint.endpoint;
+        return acquireNames(port,claimDetail::namesForEndpoint(
+            std::wstring(endpoint.token.begin(),endpoint.token.end()),endpoint.index),current);
     }
     ~Lease(){
         if(pnp_)port_.unlockPnp();
@@ -123,6 +130,17 @@ public:
         return active()&&port_.legacyProbe(names_.legacy)==ERROR_FILE_NOT_FOUND;
     }
 private:
+    template<class Current> static std::unique_ptr<Lease> acquireNames(Port& port,std::optional<Names> scope,Current& current) {
+        if(!scope || !current())return {};
+        auto lease=std::unique_ptr<Lease>(new Lease(port,std::move(*scope)));
+        lease->identity_=port.claim(lease->names_.identity,Port::Slot::Identity);
+        if(lease->identity_==Port::missing || !current())return {};
+        lease->index_=port.claim(lease->names_.index,Port::Slot::Index);
+        if(lease->index_==Port::missing || !current())return {};
+        lease->pnp_=port.lockPnp();
+        if(!lease->pnp_ || !current() || !lease->legacyPipeAbsent() || !current())return {};
+        return lease;
+    }
     Lease(Port& port,Names scope):port_(port),names_(std::move(scope)){}
     Port& port_;
     Names names_;

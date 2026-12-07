@@ -266,7 +266,8 @@ export const CONTROLLER_SHORTCUT_ACTIONS: ControllerShortcutAction[] = [
   { id: 'os.returnDesktop', label: '返回桌面', category: '系统', scope: 'native-global', available: true },
   { id: 'game.killCurrent', label: '结束当前游戏', category: '游戏', scope: 'native-global', available: true },
   { id: 'os.openTouchKeyboard', label: '打开触控键盘', category: '系统', scope: 'native-global', available: true },
-  { id: 'mouse.toggle', label: '模拟鼠标', category: '输入', scope: 'native-global', available: true },
+  { id: 'mouse.toggle', label: '模拟鼠标开关', category: '输入', scope: 'native-global', available: true, description: '手动开启／关闭' },
+  { id: 'mouse.cycle', label: '模拟鼠标模式切换', category: '输入', scope: 'native-global', available: true, description: '关闭 → 自动 → 开启 → 关闭' },
   {
     id: 'input.frontendButton', label: '前端呼出按钮', category: '输入', scope: 'native-global', available: true,
     description: 'Steam 键和三点键与触摸专用键使用同一 Steam 菜单通道，无需虚拟手柄。PS / Xbox 需对应虚拟手柄；Gamebar 发送 Win+G。不切换预设。',
@@ -276,13 +277,14 @@ export const CONTROLLER_SHORTCUT_ACTIONS: ControllerShortcutAction[] = [
     ] }],
   },
   {
-    id: 'input.gyroToggle', label: '陀螺仪开关', category: '输入', scope: 'native-global', available: true,
+    id: 'input.gyroToggle', label: '陀螺仪预设切换', category: '输入', scope: 'native-global', available: true,
     description: '已开启则关闭，已关闭则按所选预设开启。仅本次运行生效，不记忆开关或改写预设；全局与游戏专用配置都可使用。',
     parameters: [{ id: 'preset', label: '开启预设', type: 'select', default: 'fps', options: [
       { value: 'fps', label: 'FPS射击' }, { value: 'racing', label: '赛车' },
       { value: 'custom', label: '自定义' }, { value: 'steam', label: 'Steam' },
     ] }],
   },
+  { id: 'input.gyroPower', label: '陀螺仪开关', category: '输入', scope: 'native-global', available: true, description: '关闭 ↔ 开启 · 保持当前预设' },
   {
     id: 'input.virtualGamepadToggle', label: '虚拟手柄开关', category: '输入', scope: 'native-global', available: true,
     description: '已开启则关闭，已关闭则按所选预设开启。仅本次运行生效，不记忆开关或改写全局/游戏专用配置。',
@@ -605,6 +607,7 @@ export function validateControllerShortcutRules(rules: ControllerShortcutRule[],
     if ((rule.trigger === 'hold' || rule.trigger === 'repeat') && !validTime(rule.holdMs, rule.trigger === 'repeat' ? 0 : 100, 10000)) problems.push('请重新选择有效的长按时间。');
     if (rule.trigger === 'double' && !validTime(rule.doubleWindowMs, 200, 2000)) problems.push('请重新选择 200 至 2000 ms 的双击窗口。');
     if (rule.trigger === 'repeat' && !validTime(rule.intervalMs, 40, 2000)) problems.push('请重新选择 40 至 2000 ms 的连发间隔。');
+    if (rule.actionId === 'input.gyroPower' && rule.trigger === 'repeat') problems.push('陀螺仪开关不支持连发。');
     if (rule.actionId.startsWith('keyboard.') && Object.prototype.hasOwnProperty.call(rule.params, 'keySequence') && !parseKeyboardSequence(rule.params.keySequence)) problems.push('键盘组合或顺序无效，请检查按键、时长和等待步骤。');
     if (rule.actionId.startsWith('keyboard.') && parseKeyboardSequence(rule.params.keySequence)?.mode === 'toggle' && rule.trigger === 'repeat') problems.push('循环输出请使用按下、长按、松开或双击触发，避免连发反复开关。');
     const action = actionMap.get(rule.actionId);

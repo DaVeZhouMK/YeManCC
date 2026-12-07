@@ -3,7 +3,7 @@ import { computed, ref, onMounted, onActivated, onDeactivated, onBeforeUnmount }
 import Dropdown from './Dropdown.vue';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
-import { gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
+import { captureDedicatedMemoryWrite, gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
   dedicatedMemoryStatus, type DedicatedMemorySnapshot } from '@/bridge/gpuDedicatedMemory';
 const snapshot = ref<DedicatedMemorySnapshot | null>(null);
 const draft = ref(''), busy = ref(false), error = ref(''), clock = ref(Date.now());
@@ -58,13 +58,15 @@ async function save(event: MouseEvent) {
   const current = snapshot.value;
   if (!active || !visible.value || !current || !dirty.value || busy.value || Date.now() - receivedAt < 0 || Date.now() - receivedAt > 30000 ||
       !ownsDeviceAction(event)) return;
+  const permit = captureDedicatedMemoryWrite();
+  if (!permit) return;
   const feedback = captureKeyFeedbackAction(event);
   const option = draft.value;
   busy.value = true; error.value = '';
   const epoch = ++generation; pendingRead = null;
   try {
-    const raw = await gpuDedicatedMemory.save(current.fence, option);
-    if (active && epoch === generation) {
+    const raw = await gpuDedicatedMemory.save(current.fence, option, permit);
+    if (active && epoch === generation && permit.current()) {
       const next = accept(raw, true);
       // The same request must prove configuration readback, not post-reboot capacity adoption.
       if (feedback && sameAdapter(current, next) && next.ok && next.selected === option &&
@@ -73,7 +75,7 @@ async function save(event: MouseEvent) {
         error.value = '保存未确认，请读取';
     }
   } catch {
-    if (active && epoch === generation) {
+    if (active && epoch === generation && permit.current()) {
       snapshot.value = null; clearTimer();
       error.value = '保存未确认';
     }

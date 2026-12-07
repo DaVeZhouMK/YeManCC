@@ -3,6 +3,8 @@
 
 namespace ymcc::idle {
 inline constexpr unsigned WindowScopeSchema = 1;
+inline constexpr char EmptyChannelMaskField[] = "emptyChannelMaskV1";
+inline constexpr const char* IdleChannelFields[]{"physicalBeforePublication", "actualSubmitAttempts", "hostAcceptedContent"};
 inline constexpr char ProcessCostScopeSchemaField[] = "processCostScopeSchema";
 inline constexpr unsigned ProcessCostScopeSchema = 1;
 inline constexpr char SteamDeckyCpuScope[] = "Whole identified OS process; Steam owner/UI candidates and other plugins may share work. Not exclusive wallpaper or Decky JS CPU. GPU engine utilization and video-decode attribution unavailable; candidate process type not guaranteed.";

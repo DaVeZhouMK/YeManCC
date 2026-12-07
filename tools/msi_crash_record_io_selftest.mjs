@@ -26,6 +26,14 @@ const FAULTS={
    'failed IO returns false','failed IO retains exact old content and ownership','failed IO never publishes a new record','failed IO preserves flush ordering']))}
 };
 const need=(v,m)=>{if(!v)throw Error('MSI_RECORD_IO_'+m);};
+function applyFault(exact,variant){
+ const {before,after}=FAULTS[variant];
+ const matches=['\n','\r\n'].map(eol=>[before.replaceAll('\n',eol),after.replaceAll('\n',eol)]);
+ const unique=[...new Map(matches).entries()];
+ need(unique.reduce((count,[anchor])=>count+exact.split(anchor).length-1,0)===1,'MUTATION_SITE_NOT_UNIQUE:'+variant);
+ const [anchor,replacement]=unique.find(([candidate])=>exact.includes(candidate));
+ return exact.replace(anchor,()=>replacement);
+}
 const hash=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const digest=s=>crypto.createHash('sha256').update(s).digest('hex');
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
@@ -45,7 +53,8 @@ function outputRoot(value,repo,toolchainFile){
  const root=path.resolve(value),validation=path.join(workspace,'Build/Validation/VirtualController-Lifecycle-20261019');
  const caseRoot=path.dirname(root),marker=path.join(caseRoot,'input-snapshot.json');let publicCase=false;
  if(path.basename(root)==='i'&&path.basename(caseRoot)==='startup-return'&&path.basename(path.dirname(caseRoot))==='controller.startup-return'&&
-    path.basename(path.dirname(path.dirname(caseRoot)))==='cases'&&inside(path.join(workspace,'Build'),root)&&fs.existsSync(marker)){
+    path.basename(path.dirname(path.dirname(caseRoot)))==='cases'&&
+    ['Build','Testing/YMCC/Evidence'].some(relative=>inside(path.join(workspace,relative),root))&&fs.existsSync(marker)){
   const captured=read(marker);need(captured.schemaVersion===1&&Array.isArray(captured.sources),'PUBLIC_SNAPSHOT_SCHEMA');
   need(path.resolve(repo)===path.join(caseRoot,'frozen-project'),'PUBLIC_REPO_NOT_FROZEN_PROJECT');
   for(const rel of INPUTS){const row=captured.sources.find(r=>r.path===rel);need(row&&inside(caseRoot,row.copy)&&hash(row.copy)===row.sha256&&hash(path.join(repo,rel))===row.sha256,'PUBLIC_SOURCE_NOT_FROZEN:'+rel);}
@@ -81,7 +90,7 @@ export function verifyRecordIoResult(result){
  need(isDeepStrictEqual(funcs.map(({code,...r})=>r),result.functions),'FUNCTION_RANGE_OR_HASH_CHANGED');const exact=funcs.map(f=>f.code).join('\n\n')+'\n';
  need(isDeepStrictEqual(Object.keys(result.generated),['original',...Object.keys(FAULTS)]),'GENERATED_VARIANTS_CHANGED');
  for(const [variant,row]of Object.entries(result.generated)){
-  const expected=variant==='original'?exact:exact.replace(FAULTS[variant].before,()=>FAULTS[variant].after);
+  const expected=variant==='original'?exact:applyFault(exact,variant);
   need(fs.readFileSync(row.path,'utf8')===expected&&hash(row.path)===row.sha256,'EXACT_EXTRACT_OR_MUTATION_CHANGED');
  }
  need(isDeepStrictEqual(Object.keys(result.profiles),['Release','Checked']),'PROFILES_MISSING');
@@ -103,7 +112,13 @@ export function verifyRecordIoResult(result){
  return {status:'PASS',profiles:result.profiles,functions:result.functions,testsPerExecution:16,assertionsPerExecution:67,
   compiledSemanticNegatives:Object.keys(FAULTS),inputHashesStable:true};
 }
-export function runRecordIo({out,repo=DEFAULT_REPO,toolchainFile=path.join(repo,MODULE,'toolchain-inputs.json')}){
+export function recordIoSelection(selection){
+ if(selection===undefined)return {profiles:['Release','Checked'],variants:['original',...Object.keys(FAULTS)]};
+ need(selection==='checked-negatives','UNKNOWN_RECORD_IO_SELECTION');
+ return {profiles:['Checked'],variants:Object.keys(FAULTS)};
+}
+export function runRecordIo({out,repo=DEFAULT_REPO,toolchainFile=path.join(repo,MODULE,'toolchain-inputs.json'),selection}){
+ const selected=recordIoSelection(selection);
  need(process.platform==='win32','WINDOWS_REQUIRED');repo=path.resolve(repo);toolchainFile=path.resolve(toolchainFile);
  const root=outputRoot(out,repo,toolchainFile);fs.mkdirSync(root,{recursive:true});const steps=[];
  try{
@@ -121,7 +136,7 @@ export function runRecordIo({out,repo=DEFAULT_REPO,toolchainFile=path.join(repo,
   const exact=funcs.map(f=>f.code).join('\n\n')+'\n',generated={};
   for(const variant of ['original',...Object.keys(FAULTS)]){
    const dir=path.join(root,variant);fs.mkdirSync(dir);let text=exact;
-   if(variant!=='original'){need(exact.split(FAULTS[variant].before).length===2,'MUTATION_SITE_NOT_UNIQUE');text=exact.replace(FAULTS[variant].before,()=>FAULTS[variant].after);}
+   if(variant!=='original')text=applyFault(exact,variant);
    const include=path.join(dir,'actual-record-functions.inc');fs.writeFileSync(include,text,{flag:'wx'});generated[variant]={path:include,sha256:hash(include),mutation:FAULTS[variant]??null};
   }
   write(path.join(root,'source-binding.json'),{sourceBindings,functions:funcs.map(({code,...r})=>r),generated,assertionsSharedByAllVariants:true,businessPredicatesRewritten:false});
@@ -132,14 +147,16 @@ export function runRecordIo({out,repo=DEFAULT_REPO,toolchainFile=path.join(repo,
   const artifacts=new Map(toolchain.files.map(r=>[path.resolve(r.path).toLowerCase(),r.sha256]));
   function bind(file,kind){const resolved=path.resolve(file),sha256=hash(resolved);need(inside(root,resolved)||artifacts.get(resolved.toLowerCase())===sha256,'UNPINNED_COMPILER_INPUT:'+resolved);compilerRows.push({path:resolved,sha256,kind});}
   function execute(label,exe,args,cwd,timeout){
+   const started=performance.now();
    const p=spawnSync(exe,args,{cwd,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:8*1024*1024});
+   const durationMs=performance.now()-started;
    const stdout=path.join(cwd,label+'.stdout.log'),stderr=path.join(cwd,label+'.stderr.log');fs.writeFileSync(stdout,p.stdout??'');fs.writeFileSync(stderr,p.stderr??'');
-   const command={executable:exe,args,cwd,exitCode:p.status,signal:p.signal,error:p.error?.message??null,stdout,stderr};write(path.join(cwd,label+'.command.json'),command);steps.push(command);
+   const command={executable:exe,args,cwd,durationMs,exitCode:p.status,signal:p.signal,error:p.error?.message??null,stdout,stderr};write(path.join(cwd,label+'.command.json'),command);steps.push(command);
    need(!p.error&&!p.signal&&Number.isInteger(p.status),'PROCESS_INCOMPLETE:'+label);return p;
   }
   let libraries=0;
-  for(const profile of ['Release','Checked']){
-   profiles[profile]={};for(const variant of Object.keys(generated)){
+  for(const profile of selected.profiles){
+   profiles[profile]={};for(const variant of selected.variants){
     const dir=path.join(root,variant,profile);fs.mkdirSync(dir);const exe=path.join(dir,'selftest.exe'),depfile=path.join(dir,'selftest.cpp.json');
     const flags=['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/WX','/permissive-','/sdl','/Zc:__cplusplus',
      ...(profile==='Release'?['/O2','/MT','/DNDEBUG']:['/Od','/MTd','/RTC1','/Zi','/D_DEBUG']),
@@ -162,6 +179,11 @@ export function runRecordIo({out,repo=DEFAULT_REPO,toolchainFile=path.join(repo,
   need(libraries>0,'LIBRARY_CLOSURE_MISSING');for(const row of sourceBindings)need(hash(row.source)===row.sha256&&hash(row.snapshot)===row.sha256,'SOURCE_CHANGED:'+row.path);
   verifyStartupToolchain(toolchain);need(hash(toolchainFile)===toolchainHash,'TOOLCHAIN_DESCRIPTOR_CHANGED');
   const compilerInputs={dependencyFiles:dependencyFiles.length,libraries,rows:compilerRows};write(path.join(root,'evaluated-compiler-inputs.json'),compilerInputs);write(path.join(root,'process-ledger.json'),{steps});
+  if(selection!==undefined){
+   const result={schemaVersion:1,status:'SCOPED_PASS',selection,fullMatrix:'NOT_RUN',profiles,sourceBindings,generated,compilerInputs,
+    functions:funcs.map(({code,...row})=>row),inputHashesStable:true};
+   write(path.join(root,'scoped-result.json'),result);return result;
+  }
   const result={schemaVersion:1,status:'PASS',passed:true,actualFunctionsVerbatim:true,functions:funcs.map(({code,...r})=>r),sourceBindings,profiles,generated,compilerInputs,
    originalAssertionsUnchanged:true,inputHashesStable:true,toolchainArtifacts:toolchain.files.length,productBugObserved:false,
    boundary:{privateRealFilesystem:true,privateOwnedProcessesOnly:true,oneOwnedChildAtATime:true,writerInterruptedAfterFlushCloseBeforeRename:true,
@@ -171,7 +193,7 @@ export function runRecordIo({out,repo=DEFAULT_REPO,toolchainFile=path.join(repo,
  }catch(error){write(path.join(root,'failure.json'),{status:'FAIL',reason:error.message,steps,compileFailureAcceptedAsNegative:false});throw error;}
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- try{const args=process.argv.slice(2),options={},keys={'--out':'out','--repo':'repo','--toolchain':'toolchainFile'};need(args.length>=2&&args.length%2===0,'ARGUMENTS');
+ try{const args=process.argv.slice(2),options={},keys={'--out':'out','--repo':'repo','--toolchain':'toolchainFile','--selection':'selection'};need(args.length>=2&&args.length%2===0,'ARGUMENTS');
   for(let i=0;i<args.length;i+=2){need(Object.hasOwn(keys,args[i])&&!Object.hasOwn(options,keys[args[i]]),'ARGUMENTS');options[keys[args[i]]]=args[i+1];}
   const result=runRecordIo(options);console.log(JSON.stringify({status:result.status,out:options.out,profiles:result.profiles,functions:result.functions,compilerDependencies:result.compilerInputs.dependencyFiles,productBugObserved:result.productBugObserved}));
  }catch(error){console.error(error.stack??error.message);process.exitCode=2;}

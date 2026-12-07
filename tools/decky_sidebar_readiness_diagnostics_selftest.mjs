@@ -592,7 +592,7 @@ await check('read recovery: pause and disposal release the single timer and late
 });
 for(const field of ['monitor','performance'])await check('read recovery: actual host restores '+field+' after its owner returns without a source event',async()=>{
  let fail=false;const f=await createMirrorHostFixture({readHooks:{[field]:async()=>{if(fail)throw Error('PRIVATE owner unavailable');}}});
- try{f.ready();await request(f);await flush();fail=true;f.monitorChanged();await flush();
+ try{f.ready();await request(f);await flush();fail=true;f.scheduleChanged();await flush();
   let snapshot=f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot;
   assert.equal(snapshot.ready,true);assert.equal(snapshot.actions[field],false);assert.equal(snapshot.actions.game,true);assert.equal(f.controllerTimerCount(),1);
   fail=false;await flush();assert.equal(f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot.actions[field],false);
@@ -678,18 +678,18 @@ await check('read recovery: missed Ready notification refreshes native facts wit
   assert.equal(h.counts.power,reads);assert.equal(h.controllerTimerCount(),0);assert.equal(h.sharedPowerTimerCount(),0);
   for(const name of ['saves','inputSaves','performanceUpdates','frameApplies','monitorSaves','monitorApplies','fxSoundWrites'])assert.equal(h.counts[name]??0,0,name);
   console.log(JSON.stringify({sharedPowerHostMeasurement:{boundary:'changed-before-native-return-then-missed-Ready',counts,nativeSnapshotReads:h.counts.power,sharedPowerReads:h.counts.sharedPowerReads,sharedDiagnostics:h.sharedPowerDiagnostics(),duplicatePublications:1000,businessWrites:0}}));
+  // The host substitutes the newer shared fact before the business batch.
+  // The stale Native value is ignored without retiring the whole relay read.
   const retired=h.diagnostics.filter(row=>row.event==='snapshot-read-finished'&&row.discarded);
-  assert.equal(retired.length,1);
-  assert.equal(retired[0].failureKind,'source-changed');assert.equal(retired[0].discardReason,'source-changed');
+  assert.equal(retired.length,0);
   const currentReceipt=h.diagnostics.find(row=>row.event==='snapshot-read-finished'&&!row.discarded);
   assert.ok(currentReceipt);assert.equal(currentReceipt.invalidatedBy,undefined,'The current retry must not inherit the retired read cause');
-  console.log(JSON.stringify({sharedPowerDiscardMeasurement:{discardedReads:retired.length,source:retired[0].invalidatedBy,currentRetryTagged:'invalidatedBy' in currentReceipt}}));
-  assert.equal(retired[0].invalidatedBy,'power','A newer shared power fact that supersedes the direct read must identify its source');
+  console.log(JSON.stringify({sharedPowerDiscardMeasurement:{discardedReads:retired.length,currentRetryTagged:'invalidatedBy' in currentReceipt}}));
  }finally{gate.resolve();h.stop();await flush();assert.equal(h.sharedPowerTimerCount(),0);assert.equal(h.sharedPowerDiagnostics().subscriberCount,0);assert.equal(h.controllerTimerCount(),0);assert.equal(h.fxTimerCount(),0);assert.equal(h.observerStats().ipc,0);}
 });
 
 await check('read recovery: unrelated monitor intent still reaches its owner during a performance outage and is not replayed',async()=>{
- const f=await createMirrorHostFixture();try{f.ready();await request(f);await flush();f.state.performanceReadError=true;f.monitorChanged();await flush();
+ const f=await createMirrorHostFixture();try{f.ready();await request(f);await flush();f.state.performanceReadError=true;f.scheduleChanged();await flush();
   const snapshot=f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot;
   assert.equal(snapshot.actions.performance,false);assert.equal(snapshot.actions.monitor,true);const enabled=!snapshot.monitor.enabled;
   f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'monitor.setEnabled',runId,id:'readfix:1',clientId:'readfix',sequence:1,generation:snapshot.generation,revision:snapshot.revision,args:{enabled}}});await flush();
@@ -703,7 +703,7 @@ await check('read recovery: unrelated monitor intent still reaches its owner dur
  // A real admission edge must remain observable during an unrelated long fault.
  // Reuse this original case, the same Host clock, and original owner IO seams.
  const latest=f=>f.replies.filter(r=>r.message.type==='snapshot').at(-1)?.message.snapshot;
- const capped=async f=>{f.ready();await request(f);f.state.performanceReadError=true;f.monitorChanged();await flush();for(const delay of [250,1000,3000,10000]){f.advanceController(delay);await flush();}assert.equal(f.controllerTimerCount(),1);};
+ const capped=async f=>{f.ready();await request(f);f.state.performanceReadError=true;f.scheduleChanged();await flush();for(const delay of [250,1000,3000,10000]){f.advanceController(delay);await flush();}assert.equal(f.controllerTimerCount(),1);};
  {
   const f=await createMirrorHostFixture();try{
    await capped(f);const beforeReads=f.counts.power;
@@ -732,10 +732,11 @@ await check('read recovery: unrelated monitor intent still reaches its owner dur
    disable:async()=>{disableCalls++;life.controlCancellationRevision++;life.hasControlIntent=false;life.controlReady=false;return {state:'AwaitingControl'};}};
   const feature={FAN_IMPORT_ENABLED:true,FAN_FORCE_PREVIEW:false,fanFeatureEnabled:{value:true},fanControlActive:{get value(){return active;}},getFanSelectedPreset:()=> 'balanced',getFanFeatureSettings:()=>({preset:'balanced'}),getFanPresetCurve:()=>[],saveFanCurve:async()=>{throw Error('Unexpected fan save');},setFanControlActive:value=>{active=value;},setFanNavigationDuty:()=>{},recordFanHandshake:async()=>{}};
   const f=await createMirrorHostFixture({fanOwner:{lifecycle:life,featureBindings:feature,close:async()=>{}}});try{
-   await capped(f);const old=latest(f),reads=f.counts.power;life.controlReady=true;life.state='ready';f.emit('fan.resume-ready',{generation:1});await flush();const snapshot=latest(f);
+   await capped(f);const old=latest(f),reads=f.counts.power;life.controlReady=true;life.state='ready';
+   const wake={...f.state.power,known:true,fanWakeGeneration:1};f.emit('power.lifecycleChanged',wake);await flush();const snapshot=latest(f);
    assert.equal(snapshot.fan.supported,true,'Actual fan owner readiness cannot wait for an unrelated fault');assert.equal(snapshot.actions.fan,true);assert.equal(snapshot.fan.canToggle,true);
    assert.equal(snapshot.actions.performance,false);assert.equal(f.counts.power,reads+1);
-   const stable=f.counts.power;for(let i=0;i<100;i++)f.emit('fan.resume-ready',{generation:1});await flush();assert.equal(f.counts.power,stable,'Duplicate readiness signals cannot start additional batches');assert.equal(f.controllerTimerCount(),1);
+   const stable=f.counts.power;for(let i=0;i<100;i++)f.emit('power.lifecycleChanged',wake);await flush();assert.equal(f.counts.power,stable,'Duplicate readiness signals cannot start additional batches');assert.equal(f.controllerTimerCount(),1);
    const off={command:'fan.setEnabled',runId,id:'edge:1',clientId:'edge',sequence:1,generation:old.generation,revision:old.revision,args:{enabled:false}};
    f.emit('deckySidebar.mirrorRequest',{...peer,request:off});await flush();assert.equal(f.replies.find(r=>r.message.id===off.id)?.message.ok,false,'Stale delivered authority is still rejected');assert.equal(disableCalls,0);
    const current=latest(f),fresh={...off,id:'edge:2',sequence:2,generation:current.generation,revision:current.revision};
@@ -749,7 +750,7 @@ await check('read recovery: unrelated monitor intent still reaches its owner dur
 await check(speedCompletionCase,async()=>{
  if(!speedCompletionOnly){
  const gate=defer();let hold=false,started=0;const f=await createMirrorHostFixture({readHooks:{performance:async()=>{if(hold){started++;await gate.promise;}}}});
- try{f.ready();await request(f);await flush();f.state.performanceReadError=true;f.monitorChanged();await flush();
+ try{f.ready();await request(f);await flush();f.state.performanceReadError=true;f.scheduleChanged();await flush();
   hold=true;f.advanceController(250);await flush();assert.equal(started,1);const old=f.state.game;
   f.state.game={...old,pid:202,processCreated:'birth-B',path:'C:/Other/GameB.exe'};f.state.power={...f.state.power,generation:2};
   f.gameChanged();f.powerChanged();f.state.performanceReadError=false;hold=false;const boundary=f.replies.length;gate.resolve();await flush();
@@ -786,10 +787,11 @@ await check(speedCompletionCase,async()=>{
    await flush();hold=false;gate.resolve();await flush();
    assert.equal(applications,0,'An old or revoked audio intent must never apply');
    const reply=f.replies.find(row=>row.message.id==='audio-generation:1')?.message;
-   if(change==='generation'||change==='native-dispatch-generation'){
+    if(change==='native-dispatch-generation'){
     assert.equal(calls.length,1);assert.equal(calls[0].expectedGeneration,original.generation);assert.equal(calls[0].nativeGeneration,original.generation+1);assert.equal(reply?.ok,false);
-   }else if(change==='gate'){assert.equal(reply?.result.applied,false);assert.equal(reply?.result.pending,true);}
-   else assert.equal(calls.length,0,'Revoked peer/source cannot reach the native transaction');
+    }else if(change==='generation'||change==='gate'){
+     assert.equal(calls.length,0,'A delivered power change retires the old intent before Native dispatch');assert.equal(reply?.ok,false);
+    }else assert.equal(calls.length,0,'Revoked peer/source cannot reach the native transaction');
    if(change!=='peer'){
     const requests=calls.length;f.emit('deckySidebar.mirrorRequest',intent);await flush();assert.equal(calls.length,requests);assert.equal(applications,0,'Duplicate failed intent cannot replay across a wake');
    }
@@ -854,7 +856,7 @@ await check('read recovery: duplicate probe and native context events cannot cre
  const f=relayFixture(async()=>{throw Error('PRIVATE offline');});try{await f.open();for(let n=0;n<100;n++)await f.relay.request({...peer,request:{command:'snapshot',runId,probeId:'probe:test:'+n}});
   assert.equal(f.reads,1);assert.equal(f.timers.size,1);await f.fire(250);assert.equal(f.reads,2);
  }finally{f.dispose();}
- const h=await createMirrorHostFixture();try{h.ready();await request(h);await flush();h.state.monitorReadError=true;h.monitorChanged();await flush();h.powerChanged();await flush();
+ const h=await createMirrorHostFixture();try{h.ready();await request(h);await flush();h.state.monitorReadError=true;h.scheduleChanged();await flush();h.powerChanged();await flush();
   const reads=h.counts.power;for(let n=0;n<100;n++){h.powerChanged();h.gameChanged();h.monitorChanged();}await flush();assert.equal(h.counts.power,reads);assert.equal(h.controllerTimerCount(),1);
  }finally{h.stop();}
 
@@ -1153,6 +1155,7 @@ async function jointDisplayFixture({automatic=false,readHooks={},defaultEvents=f
   subscribeInvalidation:callback=>{sourceListeners.add(callback);return()=>sourceListeners.delete(callback);},
   invoke:invokeNative=async(command,args,options)=>{
    assert(['gameSteam.context.get','gameSteam.context.refresh'].includes(command));const deferred=defer(),slot={command,target:structuredClone(args.expectedGame),generation:f.state.power.generation,signal:options?.signal,resolve:value=>deferred.resolve(value),wire:()=>wire(slot)};
+   slot.expire=()=>{if(options?.timeoutMs>0)deferred.reject(Error('Inert native reply timed out'));};
    slots.push(slot);active.add(slot);const abort=()=>deferred.reject(Error('Inert native request retired'));
    options?.signal?.addEventListener('abort',abort,{once:true});if(options?.signal?.aborted)abort();
    if(automatic||command==='gameSteam.context.refresh')queueMicrotask(()=>slot.resolve(wire(slot)));
@@ -1179,6 +1182,19 @@ await check('optional shared Steam metadata never blocks controls or replays an 
   x.f.emit('deckySidebar.mirrorRequest',request);await flush();assert.equal(x.f.counts.monitorSaves,1);assert.equal(x.f.counts.monitorApplies,1);assert.equal(x.getSlots().length,1);
   const reply=x.f.replies.filter(row=>row.message.type==='reply').at(-1)?.message;assert.equal(reply?.ok,true);
   x.f.emit('deckySidebar.mirrorRequest',request);await flush();assert.equal(x.f.counts.monitorSaves,1);assert.equal(x.f.counts.monitorApplies,1);
+ }finally{await x.finish();}
+});
+await check('lost shared Steam metadata reply releases the current game query slot',async()=>{
+ const x=await jointDisplayFixture();try{
+  x.f.ready();x.request();await flush();assert(x.latest()?.ready);
+  const old=x.getSlots()[0];assert(old);
+  const joined=x.reader.read();await flush();assert.equal(x.getSlots().length,1);
+  let failure;void joined.then(value=>{failure=value;});
+  old.expire();await flush();assert(failure,'a missing metadata reply must release its readers');
+  assert.equal(x.getSlots().length,1,'timeout does not replay the query by itself');
+  const fresh=x.reader.read();await flush();assert.equal(x.getSlots().length,2);
+  const current=x.getSlots()[1];old.resolve(old.wire());await flush();
+  current.resolve(current.wire());assert.equal((await fresh).game?.pid,current.target.pid);
  }finally{await x.finish();}
 });
 await check('optional shared metadata completes the same fast snapshot and never creates a warm loop',async()=>{

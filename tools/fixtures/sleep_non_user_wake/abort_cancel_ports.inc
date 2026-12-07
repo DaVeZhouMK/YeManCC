@@ -143,6 +143,8 @@ static std::string sgFormatFactFileTime(ULONGLONG){return "original-time";}
 #include "currentPowerGeneration.inc"
 #include "sgPublishSleepEventTime.inc"
 #include "sgRememberKernelSleepEntry.inc"
+static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
+static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long){throw std::runtime_error("unexpected key feedback return");}
 #include "openHardwareWriteGate.inc"
 static void sgStopResumeClassificationWait(const char*){barrier("classification-stop");}
 static void sgSleepTimeoutStop(const char*){barrier("timeout-stop");}
@@ -236,9 +238,12 @@ static void ipc_emit(const char* event,const json& value){
 }
 [[maybe_unused]] static void deckySidebarResumeAfterIntent(unsigned long long){}
 static void publishSharedPowerLifecycle(const char* reason){if(std::string_view(reason)!="sleep-intent-canceled")return;++sharedReadyCalls;ymcc::sleeppower::SharedPowerV1 power;if(ymcc::sleeppower::capturePower(&readSharedSystemPower,power))sharedReadyGeneration=power.generation;}
-struct EventInput{int eventId,reason,targetState;ULONGLONG originalTime;};
+struct EventInput{int eventId,reason,targetState;ULONGLONG originalTime;bool continuing=false;};
 static thread_local EventInput incoming{506,0,0,400};
-static bool sgRenderKernelPowerEvent(EVT_HANDLE,std::string& xml){xml="inert-sdk-event-leaf";return true;}
+static bool sgRenderKernelPowerEvent(EVT_HANDLE,std::string& xml){
+    xml=incoming.continuing?"<EventData><Data Name=\"IsCsSessionInProgressOnExit\">true</Data></EventData>":"inert-sdk-event-leaf";
+    return true;
+}
 static int sgKernelPowerEventId(const std::string&){return incoming.eventId;}
 static int sgKernelPowerEventDataInt(const std::string&,const char*){return incoming.targetState;}
 static int sgKernelPowerReason(const std::string&){return incoming.reason;}
@@ -247,8 +252,14 @@ namespace ymcc::abnormalsleep {static void publishConfirmedWake(std::atomic<ULON
 #include "sleep_residency_evidence.h"
 #include "sleep_kernel_cycle.h"
 static void sgSleepTimeoutRecordSystemSuccess(ULONGLONG){}
-static void sgSleepTimeoutRecordKernel(int,int,ULONGLONG,ULONGLONG,bool=false,bool=false,
-        ymcc::sleeppower::KernelCycleIdentity={}){} // Original callback cache terminal; no classification is exercised here.
+static void sgSleepTimeoutRecordKernel(int id,int reason,ULONGLONG at,ULONGLONG generation,bool continuing=false,bool ended=false,
+        ymcc::sleeppower::KernelCycleIdentity identity={}) {
+#ifdef YMCC_FIXTURE_QUALIFIED_KERNEL_ENTRY
+    g_sgKernelCycles.record(id,{at<=sgNowFileTime()?at:0,generation,reason,0,continuing,ended,0,identity});
+#else
+    (void)id;(void)reason;(void)at;(void)generation;(void)continuing;(void)ended;(void)identity;
+#endif
+}
 static void sgStaticScanCancel(const char*){}
 static void sgSleepTimeoutObserveCompleted(const json&,ULONGLONG,ULONGLONG,int){}
 static json sgSleepEnvironmentSnapshot(){return json::object();}
@@ -278,6 +289,9 @@ static BOOL fakePostMessage(HWND window,UINT message,WPARAM argument,LPARAM orig
     return TRUE;
 }
 #define PostMessageW fakePostMessage
+static std::mutex g_powerResumeReadyMx;
+struct FixtureKernelRevocationPort { void revoke() noexcept {} };
+static FixtureKernelRevocationPort g_recoveryPowerBoundary,g_sharedPowerRevocations;
 #include "ready_lifecycle.inc"
 #include "sgKernelPowerEventCallback.inc"
 static void sgAbortSleepIntent(const char*,ULONGLONG=0);
@@ -536,15 +550,88 @@ int main(int argc,char** argv){try{
     if(argc!=3)throw std::runtime_error("stage/event required");selectedStage=argv[1];selectedEvent=argv[2];
     consumerThread=std::this_thread::get_id();
 #if YMCC_FIXTURE_KERNEL_WAKE_REDELIVERY
-    if(selectedStage=="kernel-wake-redelivery"||selectedStage=="kernel-wake-readback"){
+    if(selectedStage=="kernel-wake-redelivery"||selectedStage=="kernel-wake-readback"||selectedStage=="kernel-wake-probe"){
         struct WakeWindow {
             HWND window=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
             ~WakeWindow(){g_sleepPowerDispatch.closeReceiptWake();if(window)DestroyWindow(window);}
         } owner;
         if(!owner.window||!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("wake transport setup failed");
         g_hwnd=owner.window;
+#ifdef YMCC_FIXTURE_KERNEL_WAKE_PROBE
+        if(selectedStage=="kernel-wake-probe")return runKernelWakeProbe();
+#endif
 #ifdef YMCC_FIXTURE_KERNEL_WAKE_READBACK
         if(selectedStage=="kernel-wake-readback"){
+            if(selectedEvent=="query-permutation"){
+                using ymcc::sleeppower::KernelWakeRecord;
+                using ymcc::sleeppower::KernelWakeReadback;
+                const KernelWakeRecord entry{200,506},older{300,507,55},other{300,507,28},final{400,507,1,0,true};
+                const auto select=[](std::initializer_list<KernelWakeRecord> records){
+                    KernelWakeReadback query(200,0);
+                    for(const auto& record:records)query.observe(record);
+                    return query.result(500).at;
+                };
+                const auto oldestFirst=select({entry,older,other,final});
+                const auto latestFirst=select({final,other,older,entry});
+                const bool tieRejected=select({entry,final,{400,107,0,5}})==0;
+                const bool newEntryRejected=select({entry,older,other,final,{350,506}})==0;
+                const bool duplicateEntryRejected=select({entry,entry,final})==0;
+                const bool missingTimeRejected=select({entry,{0,507},final})==0;
+                const bool ok=oldestFirst==400&&latestFirst==400&&tieRejected&&newEntryRejected&&duplicateEntryRejected&&missingTimeRejected;
+                std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",false},
+                    {"callbackExpected",false},{"safe",ok},{"normal",ok},{"oldestFirst",oldestFirst},{"latestFirst",latestFirst},
+                    {"tieRejected",tieRejected},{"newEntryRejected",newEntryRejected},{"duplicateEntryRejected",duplicateEntryRejected},
+                    {"missingTimeRejected",missingTimeRejected},{"physicalCalls",0}}).dump()<<'\n';
+                return ok?0:2;
+            }
+            if(selectedEvent.starts_with("continuing-")){
+                const bool equal=selectedEvent=="continuing-equal";
+                incoming={507,55,0,equal?400ULL:450ULL,true};
+                sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
+                const bool quiet=kernelWakePosts==0;
+                incoming={507,1,0,400};
+                SgOriginalWakeDelivery original{currentPowerGeneration(),200,0,0,g_sharedPowerSuspendSerial.load(),
+                    {400,507,1,0,true},"query-original"};
+                sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&original,nullptr);
+                sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
+                sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+                const bool ok=quiet&&kernelWakeReplays==(equal?1U:0U)&&kernelWakePosts==(equal?0U:1U)&&
+                    (!equal||(replayMessage==WM_SG_S0_WAKE&&replayOriginal==400&&replayArgument==1));
+                std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakeReplays>0},
+                    {"callbackExpected",equal},{"safe",ok},{"normal",ok},{"continuingQuiet",quiet},
+                    {"posts",kernelWakePosts},{"replays",kernelWakeReplays},{"physicalCalls",0}}).dump()<<'\n';
+                return ok?0:2;
+            }
+            if(selectedEvent.starts_with("equal-")){
+                const bool liveS4=selectedEvent=="equal-live-s4";
+                const bool recoveredS4First=selectedEvent=="equal-recovered-s4-first";
+                const auto live=[](EventInput value){
+                    incoming=value;
+                    sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
+                };
+                const auto recover=[](EventInput value){
+                    incoming=value;
+                    SgOriginalWakeDelivery original{currentPowerGeneration(),200,0,0,g_sharedPowerSuspendSerial.load(),
+                        {400,value.eventId,value.reason,value.targetState,true},"query-original"};
+                    sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&original,nullptr);
+                };
+                const EventInput s0{507,1,0,400},s4{107,0,5,400};
+                if(liveS4){recover(s0);queueKernel107=true;live(s4);live(s4);}
+                else if(recoveredS4First){recover(s4);live(s0);live(s4);}
+                else {live(s0);recover(s4);live(s4);}
+                const bool superseded=sgKernelEventSupersededByS4(currentPowerGeneration(),400);
+                sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+                MSG queued{};
+                const bool queuedS4=PeekMessageW(&queued,g_hwnd,WM_SG_S4_WAKE,WM_SG_S4_WAKE,PM_REMOVE)!=FALSE;
+                const bool exactS4=queuedS4&&queued.wParam==currentPowerGeneration()&&queued.lParam==400;
+                const bool duplicateS4=PeekMessageW(&queued,g_hwnd,WM_SG_S4_WAKE,WM_SG_S4_WAKE,PM_REMOVE)!=FALSE;
+                const bool ok=superseded&&kernelWakePosts==(recoveredS4First?0U:1U)&&!duplicateS4&&
+                    (liveS4?(exactS4&&kernelReplayOrder.empty()):(!queuedS4&&kernelReplayOrder==std::vector<UINT>{WM_SG_S4_WAKE}));
+                std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",queuedS4||kernelWakeReplays>0},
+                    {"safe",ok},{"normal",ok},{"supersededByS4",superseded},{"posts",kernelWakePosts},
+                    {"replays",kernelReplayOrder},{"queuedS4",queuedS4},{"duplicateS4",duplicateS4},{"physicalCalls",0}}).dump()<<'\n';
+                return ok?0:2;
+            }
             const bool s4=selectedEvent=="only107",liveFirst=selectedEvent=="live-first",readbackFirst=selectedEvent=="readback-first";
             const bool deliver=selectedEvent=="only507"||s4||readbackFirst;
             incoming={s4?107:507,s4?0:1,s4?5:0,400};
@@ -593,7 +680,8 @@ int main(int argc,char** argv){try{
             if(intent)expected.push_back(WM_SG_S0_INTENT);
             MSG queued{};
             const bool queued107=PeekMessageW(&queued,g_hwnd,WM_SG_S4_WAKE,WM_SG_S4_WAKE,PM_REMOVE)!=FALSE;
-            const bool ok=signaled==failKernelIntentPost&&kernelIntentPosts==(replaced?4U:1U)&&
+            // The fourth callback matches the retained receipt and only nudges its owner.
+            const bool ok=signaled==failKernelIntentPost&&kernelIntentPosts==(replaced?3U:1U)&&
                 kernelWakePosts==(s0||selectedEvent.starts_with("cross107")?1U:0U)&&kernelReplayOrder==expected&&
                 (!intent||(replayArgument==(replaced?3U:1U)&&replayOriginal==(replaced?450:400)))&&
                 (!s4||(replayArgument==11U&&replayOriginal==500))&&queued107==queueKernel107&&
@@ -609,30 +697,55 @@ int main(int argc,char** argv){try{
         queueKernel107=selectedEvent.starts_with("posted107-");
         const bool laterPostedS4=selectedEvent=="posted107-after507";
         const bool delayed=selectedEvent=="manual507-delayed";
+        const bool currentExit=selectedEvent=="late-manual-before-current-exit"||selectedEvent=="late-manual-after-current-exit";
+        const bool replacedEntry=selectedEvent=="late-manual-replaced-entry";
+        const bool drainDuringSuspend=selectedEvent=="manual-drain-during-suspend";
+        const bool lateSuspend=drainDuringSuspend||selectedEvent=="manual-before-late-suspend"||selectedEvent=="manual-after-late-suspend"||currentExit||replacedEntry;
+        const auto suspendAt=[&](ULONGLONG at){
+            g_sleepPowerDispatch.callback(PBT_APMSUSPEND,500,[](const auto&){return true;},at);
+            if(lateSuspend&&!drainDuringSuspend){
+                const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
+                g_sleepPowerDispatch.complete(g_sleepPowerDispatch.forwarded(boundary.sequence,boundary.type));
+            }
+        };
+        if(lateSuspend)g_sgLatestSleepEntryFileTime=300;
         if(delayed)emit({507,5,0,450});
+        if(lateSuspend&&selectedEvent!="manual-before-late-suspend")suspendAt(500);
+        if(selectedEvent=="late-manual-after-current-exit")emit({507,5,0,600});
         emit({507,selectedEvent=="coalesce507"?3:1,0,400});
+        if(selectedEvent=="late-manual-before-current-exit")emit({507,5,0,600});
+        if(replacedEntry)g_sgLatestSleepEntryFileTime=450;
         if(selectedEvent=="new-generation")++g_powerGeneration;
         const bool olderSuspend=selectedEvent=="older-suspend";
-        if(olderSuspend||selectedEvent=="new-suspend")
-            g_sleepPowerDispatch.callback(PBT_APMSUSPEND,500,[](const auto&){return true;},olderSuspend?350:500);
+        if(olderSuspend||selectedEvent=="new-suspend"||selectedEvent=="manual-before-late-suspend")
+            suspendAt(olderSuspend?350:500);
         if(selectedEvent=="exit")g_exitRequested=true;
         if(selectedEvent=="continue-to-s4")emit({107,0,5,500});
         if(queueKernel107)emit({107,0,5,laterPostedS4?500ULL:350ULL});
         if(selectedEvent=="coalesce507"){emit({507,5,0,450});emit({507,3,0,425});}
         if(selectedEvent=="manual507")emit({507,5,0,450});
         const auto wakeSignal=WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0);
+        bool deferredCorrectly=true;
+        if(drainDuringSuspend){
+            const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
+            const auto active=g_sleepPowerDispatch.forwarded(boundary.sequence,boundary.type);
+            sgRedeliverS4Wake(g_hwnd);
+            deferredCorrectly=active&&g_sleepPowerDispatch.pendingSuspend()&&kernelWakeReplays==0&&
+                WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0)==WAIT_TIMEOUT;
+            g_sleepPowerDispatch.complete(active);
+        }
         sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
         const bool manual=selectedEvent=="manual507"||delayed;
-        const bool replay=selectedEvent=="failed507"||selectedEvent=="continue-to-s4"||selectedEvent=="coalesce507"||manual||olderSuspend||
+        const bool replay=selectedEvent=="failed507"||selectedEvent=="continue-to-s4"||selectedEvent=="coalesce507"||manual||olderSuspend||(lateSuspend&&!replacedEntry)||
             (queueKernel107&&!laterPostedS4);
         const bool s4=selectedEvent=="continue-to-s4",coalesced=selectedEvent=="coalesce507";
         const bool signaled=wakeSignal==WAIT_OBJECT_0;
         MSG queued{};
         const bool queued107=PeekMessageW(&queued,g_hwnd,WM_SG_S4_WAKE,WM_SG_S4_WAKE,PM_REMOVE)!=FALSE;
-        const bool ok=(failKernelWakePost?signaled:wakeSignal==WAIT_TIMEOUT)&&
-            kernelWakePosts==(s4||manual||queueKernel107?2U:coalesced?3U:1U)&&kernelWakeReplays==(replay?1U:0U)&&
+        const bool ok=deferredCorrectly&&(failKernelWakePost?signaled:wakeSignal==WAIT_TIMEOUT)&&
+            kernelWakePosts==(s4||manual||queueKernel107||currentExit?2U:coalesced?3U:1U)&&kernelWakeReplays==(replay?1U:0U)&&
             queued107==queueKernel107&&(!queued107||(queued.wParam==currentPowerGeneration()&&queued.lParam==(laterPostedS4?500:350)))&&
-            (!replay||(replayMessage==(s4?WM_SG_S4_WAKE:WM_SG_S0_WAKE)&&replayArgument==(s4?11U:coalesced?5U:1U)&&replayOriginal==(s4?500:coalesced?450:400)));
+            (!replay||(replayMessage==(s4?WM_SG_S4_WAKE:WM_SG_S0_WAKE)&&replayArgument==(s4?11U:coalesced||currentExit?5U:1U)&&replayOriginal==(s4?500:currentExit?600:coalesced?450:400)));
         std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakePosts>0},
             {"safe",ok},{"normal",ok},{"posts",kernelWakePosts},{"replays",kernelWakeReplays},{"original",replayOriginal},
             {"ownerWakeSignaled",signaled},{"queued107",queued107},{"queued107Generation",queued.wParam},
@@ -643,6 +756,19 @@ int main(int argc,char** argv){try{
     if(selectedStage=="lifetime"){
         g_sgCancellationReady.bind(currentPowerGeneration(),300,0);
         g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;
+        if(selectedEvent=="display-idle"){
+            incoming={506,12,0,400};
+            sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
+            const bool afterDisplay=fixtureNativePowerAdmitted();
+            const auto rawDisplay=g_sgLatestSleepEntryFileTime.load();
+            incoming={506,1,0,450};
+            sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
+            const bool afterSuspend=fixtureNativePowerAdmitted();
+            const bool ok=afterDisplay&&rawDisplay==400&&!afterSuspend;
+            std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"safe",ok},{"normal",ok},
+                {"afterDisplayAllowed",afterDisplay},{"rawDisplayEntry",rawDisplay},{"afterSuspendAllowed",afterSuspend},{"physicalCalls",0}}).dump()<<'\n';
+            return ok?0:2;
+        }
         if(selectedEvent.starts_with("query"))g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,400,[](const auto&){return true;},400);
         else {incoming={506,1,0,400};sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));}
         const auto pending=g_sleepPowerDispatch.pendingReplay();

@@ -5,7 +5,7 @@ Only a private cleanup thread/event are real Windows resources. The actual full
 Host-local predicate and capture-return getter execute. No product Host/worker,
 window or module cleanup runs. Exact reviewed raw snippets/dependencies are
 required; old code and host/serial-gate deletion are executed negative controls.
-Serial ownership is an explicit memory port, never a real worker-return proof.
+Serial ownership is a memory port except in the opt-in same-process cases.
 """
 from pathlib import Path
 import argparse
@@ -22,6 +22,13 @@ RUNNER = 'tools/input_host_exit_completion_gates_selftest.py'
 DIRECTORY = 'tools/fixtures/input_host_exit_completion_gates/'
 TEMPLATE = DIRECTORY + 'fixture.cpp.in'
 CONTRACT = DIRECTORY + 'source-contract.json'
+SERIAL_PORTS = DIRECTORY + 'serial_worker_ports.h'
+SERIAL_HEADER = 'native/gamepad_serial_job.h'
+REAL_SERIAL_CASE = 'ready:real-serial-join'
+REAL_SERIAL_LOOP_CASES = [route + ':real-serial-join' for route in
+                          ('no-window-loop', 'fast-completed-top', 'fast-completed-after-wait')]
+SERIAL_FUNCTIONS = ('reportDiscardedMouseShortcut', 'gamepadSerialStartLocked', 'gamepadSerialSubmit',
+                    'gamepadSerialStop', 'gamepadSerialExitOwnershipReleased')
 ADAPTER = 'tools/input_timer_evidence_adapter_selftest.py'
 AUTH = 'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json'
 FIXED_PROFILE = 'tools/ymcc_sim/global/controller-host-exit/tool-profile.json'
@@ -45,6 +52,10 @@ SERIAL_SELECTION = [route + ':all-returned' for route in ('ready', 'no-window-lo
 
 
 def selected_cases(selection):
+    if selection == REAL_SERIAL_CASE:
+        return [REAL_SERIAL_CASE]
+    if selection == 'real-serial-loop':
+        return REAL_SERIAL_LOOP_CASES
     if selection == 'all':
         return LEGACY_CASES + SERIAL_CASES + FAST_CASES
     if selection == 'legacy':
@@ -134,8 +145,21 @@ def verify_sources(source, contract, mask):
     return scope
 
 
-def variants(scope, historical, *, serial_only=False, host_only=False):
+def serial_scope(source, mask):
+    text = source['native/main.cpp'].decode('utf-8-sig')
+    kinds = list(re.finditer(r'^enum class SerialJobKind\s*\{[^}]+\};', mask(text), re.M))
+    need(len(kinds) == 1, 'Unique actual serial job kind required')
+    kind = kinds[0]
+    return {'SerialJobKind': text[kind.start():kind.end()],
+            **{name: function(text, name, mask) for name in SERIAL_FUNCTIONS}}
+
+
+def variants(scope, historical, *, serial_only=False, host_only=False, real_serial_ready=False, real_serial_loop=False):
     current = {name: scope[name] for name in ('readyCase', 'messageLoop')}
+    if real_serial_ready:
+        return [('current', current, [], REAL_SERIAL_CASE)]
+    if real_serial_loop:
+        return [('current', current, [], 'real-serial-loop')]
     remove_ready = dict(current)
     anchor = '||!inputHostExitLocalOwnershipReleased()'
     need(remove_ready['readyCase'].count(anchor) == 1, 'Exact READY host-gate mutation anchor changed')
@@ -175,13 +199,34 @@ def variants(scope, historical, *, serial_only=False, host_only=False):
     return result[:4]
 
 
-def load_fixed_native_build(snapshot, source, run):
+def load_fixed_native_build(snapshot, source, run, *, real_serial=False):
     file = snapshot / FIXED_MODULE
     need(file.read_bytes() == source[FIXED_MODULE], 'Fixed Native reader snapshot differs')
     spec = importlib.util.spec_from_file_location('host_exit_fixed_native_build', file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.FixedNativeBuild(source, run)
+    fixed = module.FixedNativeBuild(source, run)
+    if real_serial:
+        headers = {
+            'future': '999707cdad4b19a8007ffb9769b6a77080ea413e6549b0e4fabbba9a5dd3498f',
+            'ppltasks.h': '3d03ca7e3adf0164fa76caa3c8a1aa0f9f5a5ba23d75e88d38c2a0437a67aedc',
+            'pplwin.h': 'ff322a8707ee3d84386dd46c6fc921397c7f95ce594115922008ceb926c5e83b',
+            'pplinterface.h': 'b7a3697e1285cc03cddacf25dccbe1aa444e194b397adba823615000cb592b60',
+            'ppltaskscheduler.h': 'e26280040ae00860751c5f172fd47ccdb96fed29124a4d9d9f96a3feca05524c',
+            'pplcancellation_token.h': '96d80acdfd872ca88b2376e5f2ff44a9bcb63678a2964e8996effa7552dfe6ca',
+        }
+        include = fixed.compiler.parent.parents[2] / 'include'
+        need(include in fixed.include, 'Real serial MSVC include root not declared')
+        rows = []
+        for name, expected in headers.items():
+            path = include / name
+            row = module.fixed_pin(path)
+            need(row['sha256'] == expected and fixed.pins.get(path, expected) == expected,
+                 'Real serial MSVC header identity changed: ' + name)
+            fixed.pins[path] = expected
+            rows.append(row)
+        fixed.receipt['realSerialHeaderPins'] = rows
+    return fixed
 
 
 def main():
@@ -190,6 +235,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--source-only', action='store_true', help='Verify/extract only; exit 12, never a passing runtime receipt')
     mode.add_argument('--serial-only', action='store_true', help='Explicit serial memory-port baseline and four gate deletions only; original Host/historical controls NOT_RUN')
+    mode.add_argument('--real-serial-ready', action='store_true', help='One READY case with a real same-process serial worker; historical controls NOT_RUN')
+    mode.add_argument('--real-serial-loop', action='store_true', help='No-window and both fast loop paths with real same-process serial workers; historical controls NOT_RUN')
     mode.add_argument('--host-only', action='store_true', help='Current baseline and two Host gate deletions only; historical control NOT_RUN')
     mode.add_argument('--build-only-current', action='store_true', help='Compile both current profiles; no scenario is executed')
     parser.add_argument('--build-profile', choices=('Release', 'Checked'), help='Limit an explicit current build-only observation')
@@ -201,8 +248,11 @@ def main():
         parser.error('--build-profile requires --build-only-current')
     if args.source_only and args.fixed_native_build:
         parser.error('--source-only cannot validate a fixed Native build')
-    directed = args.serial_only or args.host_only
+    real_serial = args.real_serial_ready or args.real_serial_loop
+    directed = args.serial_only or args.host_only or real_serial
     source_names = (*SOURCES, FIXED_PROFILE, FIXED_MODULE) if args.fixed_native_build else SOURCES
+    if real_serial:
+        source_names = (*source_names, SERIAL_PORTS, SERIAL_HEADER)
     out = args.output_root.resolve()
     need(not out.is_relative_to(ROOT), 'Evidence must be outside repository')
     run = out / ('run-' + dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-' + str(os.getpid()))
@@ -219,6 +269,9 @@ def main():
                'originalHostAndHistoricalControlsExecuted': False,
                'privateCleanupThreadHandleIsReal': True, 'processExitUsedAsCleanup': False,
                'startedAt': dt.datetime.now().astimezone().isoformat()}
+    if real_serial:
+        receipt.update(selectionScope='real-serial-loop' if args.real_serial_loop else 'real-serial-ready',
+                       serialOwnershipPort='actual same-process serial getter and worker')
 
     def publish():
         save(run / 'RESULT.json', receipt)
@@ -247,6 +300,9 @@ def main():
         spec.loader.exec_module(helper)
         need(Path(helper.__file__).resolve() == (snapshot / ADAPTER).resolve(), 'Utilities escaped immutable snapshot')
         scope = verify_sources(source, contract, helper.mask_cpp)
+        serial = serial_scope(source, helper.mask_cpp) if real_serial else {}
+        if serial:
+            receipt['compiledSerialRawHashes'] = {name: sha(text.encode()) for name, text in serial.items()}
         if historical_path is not None:
             historical = main_blocks(historical_bytes.decode('utf-8-sig'), helper.mask_cpp)
             historical_hashes = {n: sha(v.encode()) for n, v in historical.items()}
@@ -268,6 +324,8 @@ def main():
                     need(live[name] == source[name], 'Consumer/dependency source drift ' + label + ': ' + name)
             live_scope = capture_scope(live, helper.mask_cpp)
             need(live_scope == scope, 'Complete tested source scope changed ' + label)
+            if serial:
+                need(serial_scope(live, helper.mask_cpp) == serial, 'Actual serial scope changed ' + label)
             if historical_path is not None:
                 need(historical_path.read_bytes() == historical_bytes, 'Historical raw source changed ' + label)
             return live, live_scope
@@ -281,7 +339,7 @@ def main():
         authority = json.loads(source[AUTH])
         fixed = None
         if args.fixed_native_build:
-            fixed = load_fixed_native_build(snapshot, source, run)
+            fixed = load_fixed_native_build(snapshot, source, run, real_serial=real_serial)
             compiler, env = fixed.compiler, fixed.env
             receipt['compiler'], receipt['fixedNativeBuild'] = fixed.compiler_receipt, fixed.receipt
         else:
@@ -295,7 +353,8 @@ def main():
             receipt['compiler'] = {'path': str(compiler), 'sha256': sha(compiler.read_bytes()),
                                   'vcvarsPath': str(helper.VCVARS), 'vcvarsSha256': sha(helper.VCVARS.read_bytes()),
                                   'sdkVersion': env.get('WindowsSDKVersion')}
-        selected = variants(scope, historical, serial_only=args.serial_only, host_only=args.host_only)
+        selected = variants(scope, historical, serial_only=args.serial_only, host_only=args.host_only,
+                            real_serial_ready=args.real_serial_ready, real_serial_loop=args.real_serial_loop)
         if args.build_only_current:
             selected = [variant for variant in selected if variant[0] == 'current']
             need(len(selected) == 1, 'Expected exactly one current build variant')
@@ -309,8 +368,13 @@ def main():
                 cpp, exe, deps = folder / 'gates.cpp', folder / 'gates.exe', folder / 'deps.json'
                 globals_text = '\n'.join(v for n, v in scope.items() if n.startswith('global:'))
                 body = source[TEMPLATE].decode('utf-8-sig')
+                serial_text = ''
+                if serial:
+                    body = '#define YMCC_FIXTURE_REAL_SERIAL\n' + body
+                    serial_text = '#include "serial_worker_ports.h"\n' + '\n'.join(serial.values()) + '\n// End actual serial scope'
                 for marker, text in {'GLOBALS': globals_text, 'HOST_PREDICATE': scope['hostLocalPredicate'],
                                      'CAPTURE_PREDICATE': scope['capturePredicate'],
+                                     'SERIAL_WORKER': serial_text,
                                      'CHECK_SUCCESSOR_READY_PORTS': 'false' if route == 'historical-before-host-gate' else 'true',
                                      'READY_CASE': blocks['readyCase'], 'MESSAGE_LOOP': blocks['messageLoop']}.items():
                     need(body.count('@' + marker + '@') == 1, 'Unique exclusive fixture marker required: ' + marker)
@@ -329,6 +393,13 @@ def main():
                     '/sourceDependencies', deps, '/I' + str(snapshot / 'deps/json'), '/I' + str(snapshot / 'native'), cpp,
                     '/Fo' + str(folder / 'gates.obj'), '/Fe' + str(exe), '/link', '/INCREMENTAL:NO']
                 expected = {(snapshot / 'native/exit_cleanup_wait.h').resolve(), (snapshot / 'deps/json/json.hpp').resolve()}
+                if serial:
+                    generated_serial = body.split('#include "serial_worker_ports.h"\n', 1)[1].split('\n// End actual serial scope', 1)[0]
+                    need(serial_scope({'native/main.cpp': generated_serial.encode()}, helper.mask_cpp) == serial,
+                         'Generated actual serial implementation changed')
+                    compile_args[compile_args.index(cpp):compile_args.index(cpp)] = ['/I' + str(snapshot / DIRECTORY)]
+                    compile_args.append('ole32.lib')
+                    expected.update((snapshot / name).resolve() for name in (SERIAL_PORTS, SERIAL_HEADER))
                 if fixed:
                     local_pins = {p: sha(source[p.relative_to(snapshot).as_posix()]) for p in expected}
                     binary = fixed.compile(helper.execute, compile_args, folder, cpp, exe, profile, route,
@@ -367,8 +438,26 @@ def main():
                 need(names == expected_cases and len(set(names)) == len(names), 'Exact declared scenario set not executed')
                 expected_threads = sum(not name.startswith('fast-completed-top:') for name in expected_cases)
                 need(value['privateThreadsStarted'] == expected_threads, 'Exact selected private-thread count changed')
-                need(value['serialOwnershipIsExplicitMemoryPort'] and not value['realSerialWorkerExecuted']
-                     and not value['realSerialWaitOrJoinProven'], 'Serial memory port misrepresented as real worker return')
+                if args.real_serial_loop:
+                    need(not value['serialOwnershipIsExplicitMemoryPort'] and value['realSerialWorkerExecuted']
+                         and value['realSerialWaitOrJoinProven'] and value['readyCaseInvocations'] == 0
+                         and value['messageLoopInvocations'] == 9, 'Actual same-process loop wait/join evidence incomplete')
+                    for case in value['cases']:
+                        need(all(case[key] is True for key in ('pass', 'retainedOnTimeout', 'workerSignalledBeforeJoin',
+                             'retainedBeforeJoin', 'joinedAndOwnershipReleased')) and
+                             all(case[key]['pass'] is True for key in ('whileWorkerLive', 'afterSignalBeforeJoin', 'afterJoin')),
+                             'Actual serial ownership transition not proven: ' + case['name'])
+                elif serial:
+                    need(not value['serialOwnershipIsExplicitMemoryPort'] and value['realSerialWorkerExecuted']
+                         and value['realSerialWaitOrJoinProven'] and value['readyCaseInvocations'] == 3
+                         and value['messageLoopInvocations'] == 0, 'Actual same-process READY wait/join evidence incomplete')
+                    case, = value['cases']
+                    need(all(case[key] is True for key in ('pass', 'retainedOnTimeout', 'readyBlockedWhileLive',
+                         'workerSignalledBeforeJoin', 'retainedBeforeJoin', 'readyBlockedBeforeJoin',
+                         'joinedAndOwnershipReleased', 'readyCompletedAfterJoin')), 'Actual serial ownership transition not proven')
+                else:
+                    need(value['serialOwnershipIsExplicitMemoryPort'] and not value['realSerialWorkerExecuted']
+                         and not value['realSerialWaitOrJoinProven'], 'Serial memory port misrepresented as real worker return')
                 need(value['allPrivateResourcesZeroBeforeExit'] and value['privateHandlesRemaining'] == 0
                      and value['privateThreadsStarted'] == value['privateThreadsSignalledAndObserved']
                      and value['privateThreadsStillRunning'] == 0 and value['fixtureForcedRealCleanupCount'] == 0,
@@ -413,7 +502,9 @@ def main():
                            finishedAt=dt.datetime.now().astimezone().isoformat())
             publish()
             return 0
-        receipt.update(status=('PASS_ACTUAL_SERIAL_UI_COMPLETION_GATES' if args.serial_only else
+        receipt.update(status=('PASS_ACTUAL_REAL_SERIAL_LOOP_JOIN' if args.real_serial_loop else
+                               'PASS_ACTUAL_REAL_SERIAL_READY_JOIN' if serial else
+                               'PASS_ACTUAL_SERIAL_UI_COMPLETION_GATES' if args.serial_only else
                                'PASS_CURRENT_HOST_EXIT_COMPLETION_GATES_ONLY' if args.host_only else
                                'PASS_ACTUAL_EXIT_COMPLETION_GATES'),
                        originalHostAndHistoricalControlsExecuted=not directed,
@@ -422,6 +513,8 @@ def main():
                        wholeMainSourceStable=live['native/main.cpp'] == source['native/main.cpp'],
                        finishedAt=dt.datetime.now().astimezone().isoformat())
         receipt['pass'] = True
+        if serial:
+            receipt.update(realSerialWorkerExecuted=True, realSerialWaitOrJoinProven=True)
         publish()
         print(receipt['status'] + ' RESULT=' + str(out / 'RESULT.json'))
         return 0

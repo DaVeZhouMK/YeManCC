@@ -117,7 +117,9 @@ internal static class ExternalControllerPortCycle
         string s = (systemProduct ?? "").Replace("\0", "").Trim();
         if (m.Equals("ASUSTEK COMPUTER INC.", StringComparison.OrdinalIgnoreCase)) return HasModel(b, AsusModels);
         if (m.Contains("MICRO-STAR", StringComparison.OrdinalIgnoreCase)) return HasModel(b, MsiModels);
-        if (m.Contains("GPD", StringComparison.OrdinalIgnoreCase)) return HasModel(b, GpdModels);
+        if (m.Contains("GPD", StringComparison.OrdinalIgnoreCase))
+            return (m.Equals("GPD", StringComparison.OrdinalIgnoreCase) &&
+                    b.Equals("G1638-01", StringComparison.OrdinalIgnoreCase)) || HasModel(b, GpdModels);
         if (m.Contains("LENOVO", StringComparison.OrdinalIgnoreCase))
         {
             // Lenovo uses SystemProductName, including the ten-character MTM.
@@ -241,6 +243,9 @@ internal static class ExternalControllerPortCycle
         Check("SuiPlay board", IsKnownHandheld("MYSTEN", "SUIPLAY0X1"));
         Check("DMI case/whitespace/NUL", IsKnownHandheld(" ASUSTeK COMPUTER INC.\0 ", " ROG Ally rc71l\0 "));
         Check("model token boundary", !IsKnownHandheld("GPD", "G1618-040"));
+        Check("WIN MAX 3 board", IsKnownHandheld(" gpd\0 ", " g1638-01\0 ", "G1638-01"));
+        Check("WIN MAX 3 wrong board", !IsKnownHandheld("GPD", "G1638-01-PRO", "G1638-01"));
+        Check("WIN MAX 3 wrong manufacturer", !IsKnownHandheld("NOT GPD", "G1638-01", "G1638-01"));
         Check("model prefix boundary", !IsKnownHandheld("ASUSTeK COMPUTER INC.", "NOTRC71L"));
         Check("unlisted variant", !IsKnownHandheld("Micro-Star International Co., Ltd.", "MS-1T91-UNKNOWN"));
         Check("foreign manufacturer", !IsKnownHandheld("ASUSTeK COMPUTER INC.", "MS-1T91"));

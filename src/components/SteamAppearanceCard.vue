@@ -29,11 +29,12 @@ let deferredObservationUntil = 0;
 let earlyResume: { generation: number; until: number } | null = null;
 let observationEpoch = 0;
 let backendCompletionEpoch = 0;
-type ActiveRead = { completion: number; dispatched: boolean; deferredCompletion: boolean; retire(): void };
+type ActiveRead = { completion: number; dispatched: boolean; deferredCompletion: boolean; readyRechecked: boolean; retire(): void };
 let activeRead: ActiveRead | undefined;
 let stopVisibility: (() => void) | null = null;
 let stopPower: (() => void) | null = null;
 let powerScopePending = false;
+let readyRepairSpent = false;
 type StatusSession = Pick<AppearanceSnapshot, 'steamRunning' | 'steamPid' | 'steamBirth'>;
 let observedSession: (StatusSession & { afterSteamEpoch: number }) | undefined;
 let lastKnownSteam: SteamUiState | null = null;
@@ -169,7 +170,7 @@ async function read(automatic = false) {
   const epoch = observationEpoch;
   let retire!: () => void;
   const retired = new Promise<undefined>(resolve => { retire = () => resolve(undefined); });
-  const observation: ActiveRead = { completion: backendCompletionEpoch, dispatched: false, deferredCompletion: false, retire };
+  const observation: ActiveRead = { completion: backendCompletionEpoch, dispatched: false, deferredCompletion: false, readyRechecked: false, retire };
   activeRead = observation;
   const current = () => epoch === observationEpoch && alive && active && readVisible();
   let coveredCompletion = false;
@@ -194,6 +195,7 @@ async function read(automatic = false) {
       const steam = steamWhileReading;
       steamWhileReading = null;
       reading.value = false;
+      if (observation.readyRechecked && current()) retryAfterReady();
       if (observation.deferredCompletion && !coveredCompletion && current()) queueObservation();
       if (steam && !coveredByStatus(steam)) queueObservation();
       scheduleObservation();
@@ -245,6 +247,11 @@ function queueObservation(kind: 'normal' | 'power-return' = 'normal') {
   if (deferredObservationUntil) { deferredObservationUntil = 0; clearReadTimer(); kind = 'normal'; }
   if (!appearanceReadQueued || kind === 'normal') appearanceReadQueued = kind;
   scheduleObservation();
+}
+function retryAfterReady() {
+  if (readyRepairSpent || !alive || !active || !readVisible() || !appearanceReadBudget.allowOneRetry()) return;
+  readyRepairSpent = true;
+  queueObservation();
 }
 function canDeferResumeObservation() {
   return (!appearanceReadQueued || appearanceReadQueued === 'power-return') && !reading.value &&
@@ -344,6 +351,7 @@ onMounted(() => {
     const revision = state.admissionRevision ?? 0;
     const mergedSuspend = ready && powerReady && (serial !== suspendSerial ||
       (admissionRevision !== undefined && revision !== admissionRevision));
+    if (lostReady || mergedSuspend) readyRepairSpent = false;
     const newerObservation = ready && powerReady && sequence !== undefined &&
       notificationSequence !== undefined && sequence > notificationSequence;
     powerReady = ready;
@@ -357,12 +365,25 @@ onMounted(() => {
     }
     if (mergedSuspend && !wasPending) retireObservation(true);
     if (ready && (mergedSuspend || wasPending)) visibilityChanged(state.generation);
-    else if (newerObservation && activeRead) {
-      // Replace only an in-flight observation and keep its existing read budget.
-      retireObservation(true);
-      queueObservation();
+    else if (newerObservation) {
+      if (activeRead) {
+        // Replace the in-flight observation and keep its existing read budget.
+        retireObservation(true);
+        queueObservation();
+      } else retryAfterReady();
     }
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, {
+    observeSuspendSerial: true,
+    observeNotificationSequence: true,
+    onReadyRecheck(state) {
+      if (readyRepairSpent || !powerReady || !isUiPowerReady(state) || !alive || !active || !readVisible()) return;
+      if (activeRead) {
+        activeRead.readyRechecked = true;
+        return;
+      }
+      retryAfterReady();
+    },
+  });
   void read(true);
   window.addEventListener('global:refresh', explicitRefresh); window.addEventListener('ipc:steamAppearance.backendChanged', backendChanged);
 });

@@ -42,7 +42,10 @@ function Resolve-YmccDeckyPath([string]$Root, [string]$Relative='') {
   return $full
 }
 function Get-YmccDeckyHash([string]$Path) {
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+  # Keep real sharing/lock HRESULTs available to the transaction and repair caller.
+  $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  try { return (Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() }
+  finally { $stream.Dispose() }
 }
 function Test-YmccDeckyOwnedFile([string]$Name) {
   # Historical receipt entries can retire only immutable code in our namespace.
@@ -114,9 +117,9 @@ function Assert-YmccDeckyManifest($Manifest, [switch]$Previous) {
 }
 function New-YmccDeckyManifest([string]$Source, [string]$LoaderLock) {
   $lock=Read-YmccDeckyDocument $LoaderLock
-  if (!(Test-YmccDeckyInteger $lock.schemaVersion) -or $lock.schemaVersion -ne 1 -or $lock.origin -isnot [string] -or $lock.repository -isnot [string] -or $lock.byteIdentical -isnot [bool] -or
 )YMCCDECKYPKG"
-R"YMCCDECKYPKG(      !(Test-YmccDeckyInteger $lock.loaderPatches) -or !(Test-YmccDeckyInteger $lock.asset.size) -or $lock.asset.size -le 0 -or $lock.asset.size -gt 134217728 -or
+R"YMCCDECKYPKG(  if (!(Test-YmccDeckyInteger $lock.schemaVersion) -or $lock.schemaVersion -ne 1 -or $lock.origin -isnot [string] -or $lock.repository -isnot [string] -or $lock.byteIdentical -isnot [bool] -or
+      !(Test-YmccDeckyInteger $lock.loaderPatches) -or !(Test-YmccDeckyInteger $lock.asset.size) -or $lock.asset.size -le 0 -or $lock.asset.size -gt 134217728 -or
       $lock.asset.sha256 -isnot [string] -or $lock.asset.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $lock.version -isnot [string] -or
       $lock.origin -cne 'official-release' -or $lock.byteIdentical -ne $true -or $lock.loaderPatches -ne 0 -or $lock.repository -cne 'SteamDeckHomebrew/decky-loader') { throw 'DECKY_OFFICIAL_LOCK_INVALID' }
   $files=@(foreach ($name in Get-YmccDeckyFiles) {
@@ -229,11 +232,11 @@ function Get-YmccDeckyPlan {
     try{$document=Read-YmccDeckyDocument $InstalledManifestPath;Assert-YmccDeckyManifest $document -Previous;$previous=$document}catch{Write-Warning 'UPDATE_LEGACY_DECKY_MANIFEST_IGNORED'}
   }
   # The verified incoming YMCC bundle is the baseline, including Loader bytes.
-  # Old version labels cannot veto this already authorized installation.
+)YMCCDECKYPKG"
+R"YMCCDECKYPKG(  # Old version labels cannot veto this already authorized installation.
   foreach ($file in @($Manifest.files)) {
     $src=Resolve-YmccDeckyPath $sourceHome $file.path
-)YMCCDECKYPKG"
-R"YMCCDECKYPKG(    $dst=Resolve-YmccDeckyUpdateFileTarget $targetHome $file.path $leaseState $BackendPort
+    $dst=Resolve-YmccDeckyUpdateFileTarget $targetHome $file.path $leaseState $BackendPort
     if (![IO.File]::Exists($src) -or ([IO.FileInfo]$src).Length -ne $file.bytes -or (Get-YmccDeckyHash $src) -cne $file.sha256) { throw ('DECKY_PACKAGE_HASH_MISMATCH '+$file.path) }
     $oldHash=$null
     if ([IO.File]::Exists($dst)) { $oldHash=Get-YmccDeckyHash $dst }
@@ -348,13 +351,15 @@ function Invoke-YmccDeckyInstall($Plan, [string]$BackupRoot) {
     }
     # Final identity, including unchanged files; receipt alone is never healthy proof.
     foreach ($file in $Plan.manifest.files) {
-      if ((Get-YmccDeckyHash (Resolve-YmccDeckyPath $Plan.target $file.path)) -cne $file.sha256) { throw 'DECKY_FINAL_HASH_MISMATCH' }
+)YMCCDECKYPKG"
+R"YMCCDECKYPKG(      if ((Get-YmccDeckyHash (Resolve-YmccDeckyPath $Plan.target $file.path)) -cne $file.sha256) { throw 'DECKY_FINAL_HASH_MISMATCH' }
     }
     return $transaction
   } catch {
-    $failure=$_.Exception.Message
-)YMCCDECKYPKG"
-R"YMCCDECKYPKG(    try { Undo-YmccDeckyTransaction $transaction } catch { throw ($failure+'; Decky rollback: '+$_.Exception.Message) }
+    $failure=$_
+    try { Undo-YmccDeckyTransaction $transaction } catch {
+      throw [IO.IOException]::new(('DECKY_ROLLBACK_INCOMPLETE: '+$failure.Exception.Message+'; Decky rollback: '+$_.Exception.Message),$_.Exception)
+    }
     throw $failure
   }
 }

@@ -20,6 +20,7 @@ struct Work {
     std::uint64_t epoch=0,generation=0,requestId=0,serial=0,playerDeadline=0;
     std::uint64_t suspendSerial=0;
     bool suspendBound=false;
+    std::uint64_t publicPcOldHost=0;
     bool fseReconnectOptedIn=false,fseReconnectClaimed=false;
     std::uint64_t fseReconnectIntent=0,fseReconnectHost=0;
     ULONGLONG armedAt=0,maxAgeMs=0;
@@ -190,7 +191,7 @@ static bool load(const std::string& reason,Work& w) {
     std::lock_guard<std::mutex> lock(mx);if(!sameLocked(key))return false;
     w=episode;w.epoch=key.epoch;return true;
 }
-static void arm(std::uint64_t generation) {
+static void arm(std::uint64_t generation,bool publicPcHandoff=false) {
     if(!generation)return;const auto clock=inputHostStartProtectionNow();const auto view=g_virtualStartProtection.view(clock);const auto now=GetTickCount64();
     std::lock_guard<std::mutex> lock(mx);
     const auto suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
@@ -202,7 +203,7 @@ static void arm(std::uint64_t generation) {
         reconnectIntent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
     const auto readerDemand=g_inputHostRecoveryIntent.revision();
     const bool win5KeptSd=inputHostWin5KeptSteamDeckWake(inputHostConfiguredPersona());
-    const bool suspendBound=fseReconnectOptedIn || win5KeptSd || msiClawKnownBoardAuthority() ||
+    const bool suspendBound=publicPcHandoff || fseReconnectOptedIn || win5KeptSd || msiClawKnownBoardAuthority() ||
         (sgShouldKeepInputDuringStandby() && psWakePolicyActive());
     if(suspendBound && generation!=currentPowerGeneration())return;
     // The existing public resume dispatcher can deliver another wake without
@@ -223,6 +224,7 @@ static void arm(std::uint64_t generation) {
     if(++nextSerial==0)++nextSerial;
     returnWait={};sourceWait={};episode={};episode.generation=generation;episode.requestId=view.requestId;episode.serial=nextSerial;
     episode.suspendBound=suspendBound;episode.suspendSerial=suspendSerial;
+    if(publicPcHandoff)episode.publicPcOldHost=reconnectHost;
     episode.fseReconnectOptedIn=fseReconnectOptedIn;
     episode.fseReconnectIntent=reconnectIntent;
     episode.fseReconnectHost=reconnectHost;
@@ -252,6 +254,12 @@ static void arm(std::uint64_t generation) {
     g_wakeHotReplaceRetryAfterTick.store(0,std::memory_order_release);g_wakeRescanRequested.store(true,std::memory_order_release);
     g_wakeTruthSnapshotUntilTick.store(now+30000,std::memory_order_release);log(episode,"armed","explicit-power-wake");
 }
+static bool ownsPublicPcReturn(std::uint64_t epoch,std::uint64_t pendingPower,std::uint64_t pendingSuspend) {
+    std::lock_guard<std::mutex> lock(mx);
+    // The public rearm is signaled before its paired rescan is armed.
+    if(pendingPower && (episode.generation!=pendingPower || episode.suspendSerial!=pendingSuspend))return true;
+    return episode.publicPcOldHost==epoch && !retiredLocked(episode) && wanted();
+}
 static bool pending(Work& w) {
     // The idle BUS tick can skip the lock. Recheck before borrowing the wake episode.
     if(!g_wakeRescanRequested.load(std::memory_order_acquire))return false;
@@ -268,7 +276,7 @@ static bool queue(const Work& w,std::uint64_t epoch,QueueReceipt& receipt,Submit
     std::string reason;
     {std::lock_guard<std::mutex> lock(mx);
         if(const auto stale=retiredLocked(w)){retireLocked(w,stale);return false;}
-        if(paused()||!wanted())return false;
+        if(paused()||!wanted()||(w.publicPcOldHost&&!g_wakeRescanRequested.load(std::memory_order_acquire)))return false;
         auto queued=w;queued.epoch=epoch;reason=encode(queued);episode.epoch=epoch;
         if(episode.pendingPhysicalReturnRetry&&episode.physicalReturnWaitHost==epoch)
             receipt.afterPhysicalReturnWaits=episode.physicalReturnWaits;

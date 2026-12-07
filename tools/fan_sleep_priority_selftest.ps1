@@ -46,17 +46,18 @@ function Get-NativeFunction([string]$Signature) {
 }
 $suspendScheduler = Get-NativeFunction '^static void fanHostScheduleEmergencySuspend\(const char\* reason,\s*unsigned long long sharedGeneration,\s*unsigned long long confirmedAt\)\s*\{'
 $closeQueue = Get-NativeFunction '^static void fanHostQueueSuspend\(const char\* reason,\s*unsigned long long generation,\s*bool resumeUnstarted\)\s*\{'
-$closeWorkerStart = $closeQueue.IndexOf('std::thread([reasonText=std::string(reason?reason:"unknown"),generation]')
+$closeWorkerStart = $closeQueue.IndexOf('std::thread([reasonText=std::string(reason?reason:"unknown"),generation,resumeUnstarted]')
 $closeWorker = if ($closeWorkerStart -ge 0) { $closeQueue.Substring($closeWorkerStart) } else { '' }
 
 $checks = [ordered]@{
   nativeBoundedHostOperation = $native.Contains('static bool fanHostEmergencyPost')
   nativeAsyncScheduler = $suspendScheduler.Contains('g_fanPhysicalWake.confirmedSuspend(sharedGeneration,confirmedAt)') -and
     $suspendScheduler.Contains('if(generation)fanHostQueueSuspend(reason,generation);') -and
-    $closeQueue.Contains('g_fanPhysicalWake.admitClose(generation,resumeUnstarted)') -and
+    $closeQueue.Contains('g_fanPhysicalWake.admitClose(generation,resumeUnstarted,reason,') -and
+    $closeQueue.Contains('resumeUnstarted?g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire):0') -and
     $closeQueue.Contains('if(admission!=ymcc::fan_wake::Observation::CloseAdmission::StartWorker)return;') -and
-    $closeWorker.Contains('fanHostEmergencySuspend(reasonText.c_str(),current)') -and
-    $closeWorker.Contains('next=g_fanPhysicalWake.completeClose(current)') -and
+    $closeWorker.Contains('fanHostEmergencySuspend(reasonText.empty()?"unknown":reasonText.c_str(),current)') -and
+    $closeWorker.Contains('next=g_fanPhysicalWake.completeClose(current,&reasonText,!staleRetry)') -and
     $closeWorker.Contains('}).detach();') -and
     -not $suspendScheduler.Contains('fanHostEmergencySuspend(') -and
     $closeWorkerStart -ge 0 -and -not $closeQueue.Substring(0, $closeWorkerStart).Contains('fanHostEmergencySuspend(')

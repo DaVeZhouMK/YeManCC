@@ -17,72 +17,89 @@
   },
   "lifecycleReview": {
     "currentSource": "src/bridge/uiLifecycle.ts",
-    "componentOwnedResources": "8 tracked event subscriptions/listeners, IPC subscription, RAF, width owner and haptics; root presentation listeners remain separately counted",
+    "componentOwnedResources": "Event subscriptions/listeners, IPC subscription, RAF, width owner and haptics; root presentation listeners remain separately tracked.",
     "nativeBrowserBlur": "Browser blur clears transient input while native owner remains; ipc:window.blur and real presentation visibility drive neutralize/stop",
-    "safety": "Only actual bridge terminals, DOM visibility/time/RAF/gamepad terminals are inert. Real component/model/haptics/renderers/focus/uiLifecycle are compiled and executed."
+    "safety": "Only actual bridge terminals, DOM visibility/time/RAF/gamepad terminals are inert. Real component/model/haptics/renderers/focus/uiLifecycle are compiled and executed.",
+    "nativeHaptics": "The shared power IPC feeds the real projection. Finite positive pulses carry the original scope/publication; stop, disconnect and late reply must never issue a zero or replay a pulse."
   },
   "sources": [
     {
       "path": "src/components/GyroSimulationWindow.vue",
-      "sha256": "d2d2af5f4e6444f900f21b534695d8fa6a38a582243e07e6a40a739a57aa05f3"
+      "sha256": "4dddb2bd8e710e70bf6e14ab4dd01805ce258d11ce338f72865ab5c7fcaa18b5"
     },
     {
       "path": "src/gyroSimulation/haptics.ts",
-      "sha256": "755a35afc8e10749c98f78357c33e88f312ad7522c0d3c42fc55d31f86d1392e"
+      "sha256": "34c8c4764fdfcab499367b7a8b47991f7223a1359cf0dea743ed52550de79896"
     },
     {
       "path": "src/gyroSimulation/model.ts",
-      "sha256": "c9de30a3be5fb16abb39b0df1704cc54c37532c31f664af483521a9ea3fb371e"
+      "sha256": "ee4b2819b5a1c9b14ab311ba702938fd9acb2383a5f785fd3b75b4cd9cad6781"
     },
     {
       "path": "src/gyroSimulation/motorcycle.ts",
-      "sha256": "4341284d2cda93ec841a1b799900dd1ab2b4777c39eacd5d0a1a90d1ebb6ea32"
+      "sha256": "0aab34d9ddb966de7c6d202aa72cd0dabaf9ec65afced18105cf0fd11b633cf8"
     },
     {
       "path": "src/gyroSimulation/motorcycleRenderer.ts",
-      "sha256": "b42a311b8005823140990ca6465aa3095b9e0e7e977372f417d34a243b5026bc"
+      "sha256": "0b2b1511f0200f94868e9ff871f40e64f113d26e8fe2a279ff5f0ebcf8f6e59c"
     },
     {
       "path": "src/components/MotorcycleHandlebar.vue",
-      "sha256": "b0b96b62f2463444e7691ff0466a15d5fe659b2e78cd0cb6fa3e135ad856c8ae"
+      "sha256": "3ed6cd4bd5760a596f32506a1d40436d616e692eb9e2175f77ece89cbf658d39"
     },
     {
       "path": "src/gyroSimulation/renderer.ts",
-      "sha256": "820c586f3e2395ecd0b0a85c49ee7a76bedd0a628fdbc2cca00fcddf6acde0e1"
+      "sha256": "15aa8522797b411fa6fe1e91609446adc83413c45d05e7746ba1aa35e53e3078"
     },
     {
       "path": "src/gyroSimulation/range3d.ts",
-      "sha256": "263f31b4c6e41256bf7db9ae8eb4cff7527b27b5b9051e66fd32472f99ea2b09"
+      "sha256": "51a2eba0c17fd54f9259a9c055ca6b11dbc0c46e19c4ef865dae786edafeb2a9"
     },
     {
       "path": "src/gamepad/focus.ts",
-      "sha256": "2e9bace4568ce018f9ce6d3bf44c277ee585549d97fd3288e8d89ab832c36f55"
+      "sha256": "e6bd0865c0babec1d2f87136e4f16715dc1a4c3c696dcb27b64f4ae7b7c74e79"
     },
     {
       "path": "src/bridge/uiLifecycle.ts",
-      "sha256": "ba428457023b8a03019a4b0f9740a83714ebac9a910cff4272262c808a0a2d99"
+      "sha256": "276de1546be409d1785fd3688701b3273377182510d878c0302e3858a63b2401"
     },
     {
       "path": "src/styles/tokens.css",
       "sha256": "4909488c688e5230c67e3a86bbc1b6ddd89133a54187e67fd593527993bbd0d7"
+    },
+    {
+      "path": "src/bridge/powerLifecycleState.ts",
+      "sha256": "df7a781385660f406ae8ec4a885e7de0c91d91e46ed82187979dcc2eacafb1ee"
+    },
+    {
+      "path": "src/bridge/keyFeedback.ts",
+      "sha256": "75b0cdd62957ac6ba2563d300c0b91a0fe0b638c036c256318a60983b5bdcd6c"
+    },
+    {
+      "path": "src/gamepad/activationEvidence.ts",
+      "sha256": "3346d66de5fef3ee28e3ba27425be950ae7637ecfd4f935825d7aeebfe7761cf"
+    },
+    {
+      "path": "src/gamepad/controlScope.ts",
+      "sha256": "c5e8c62a622de99e4cf6e6e1b0966f6774889bd1facdd3d69a08d417826d65c0"
     }
   ],
   "authoritySources": [
     {
       "path": "tools/ymcc_sim/global/runner.mjs",
-      "sha256": "778598433550e8f2ca985b24125dfe751eb2123d7500cb12d935ffda80cdeea7"
+      "sha256": "0918dde97d39bc20377c24e6a5a8f227df504a0b7440c0ffe5bc04cefdd5c198"
     },
     {
       "path": "tools/ymcc_sim/global/bundled-node-tool-authority.mjs",
-      "sha256": "df4dc4b3b8b410315bb85c38efe73f46a8567497f2d7b22ccb7feb825ce37c46"
+      "sha256": "36a88a628eceb06bde3416a0526348fdc12670e0bdabc1688fff827e02900458"
     },
     {
       "path": "tools/ymcc_sim/global/snapshot-node-tools.mjs",
-      "sha256": "563521308628c61bacef7377bb2b9ba49c045f5f43f568ce948ba829cca84a1a"
+      "sha256": "302fdbe0a37485fdd64821ccb5eb85fac7c31f38bb4d06cbf1daaa82e176e971"
     },
     {
       "path": "tools/ymcc_sim/global/source-snapshot.mjs",
-      "sha256": "5098f2b8a1a221ec8b4940fdc22da6e8b2d2fd171729719cfea2cf819493ba6a"
+      "sha256": "780b36edccd7eb39194afdfd7de0e27e31308541c36a8bea71ad021a173faaa5"
     },
     {
       "path": "tools/fixtures/battery_ui_native_recovery/snapshot-node-binding.mjs",
@@ -98,11 +115,11 @@
     },
     {
       "path": "tools/ymcc_sim/global/ui-navigation/tool-inputs.mjs",
-      "sha256": "0cd051fadda048fa302341815365bc8b479f268303dcf49e758158249027d6cb"
+      "sha256": "0a20bc31a6371c32542559c971960f5eb678201af706d130d8596c0bbdb9bdc8"
     },
     {
       "path": "tools/ymcc_sim/global/ui-navigation/toolchain-inputs.json",
-      "sha256": "5e9e3dffbe6533b1b70c4001f34ed8264e52339fedbb7c37cfdeabd859ea23e7"
+      "sha256": "a42740bed8ed931102856eae025acdaa0b46feea9a12e756f35427457d2b5e30"
     }
   ],
   "moduleFiles": [

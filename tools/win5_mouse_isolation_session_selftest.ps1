@@ -1,9 +1,37 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$OutputDirectory,
     [Parameter(Mandatory)][string]$VerifiedPackage
 )
 $ErrorActionPreference='Stop'
+$workspace='G:\YeManCC-Work'
+$managedRun=!$PSBoundParameters.ContainsKey('OutputDirectory')
+if($managedRun){$OutputDirectory=Join-Path $workspace 'Testing\YMCC\Workspace\Win5MouseSessionSelfTest-current'}
+if([string]::IsNullOrWhiteSpace($OutputDirectory)){throw 'OutputDirectory must not be empty.'}
+$OutputDirectory=[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutputDirectory,(Get-Location).ProviderPath))
+if(!$OutputDirectory.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase) -or
+    $OutputDirectory.Substring($workspace.Length+1) -match '[:*?\[\]]|[ .](?:\\|$)'){
+    throw 'OutputDirectory must be a new directory under G:\YeManCC-Work.'
+}
+function Assert-PlainOutputPath {
+    param([IO.FileSystemInfo]$Item)
+    for($dir=$Item;$null -ne $dir;$dir=$dir.Parent){
+        if($dir -isnot [IO.DirectoryInfo] -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            throw "Output paths must use plain directories: $($dir.FullName)"
+        }
+    }
+}
+$parent=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($OutputDirectory)) -Force
+Assert-PlainOutputPath $parent
+if(Test-Path -LiteralPath $OutputDirectory){throw "Output directory already exists; inspect it before retrying: $OutputDirectory"}
+$null=New-Item -ItemType Directory -Path $OutputDirectory
+$oldTemp=$env:TEMP
+$oldTmp=$env:TMP
+try {
+$temp=Join-Path $OutputDirectory 'tmp'
+$null=New-Item -ItemType Directory -Path $temp
+$env:TEMP=$temp
+$env:TMP=$temp
 $shell=(Get-Process -Id $PID).Path
 $subject=Join-Path $PSScriptRoot 'Win5MouseIsolationSession.ps1'
 $crossings=Join-Path $OutputDirectory 'crossings'
@@ -107,6 +135,14 @@ function Write-Log([string]$Path,$Case){
                 }
             }
         }
+        foreach($item in $Case.diagnostics){
+            $diag=@{event='native-foreground-isolation';pid=800;writerProcessCreation100ns=($item.birth ?? $birth);
+                family='gpd';desktopMouse=$true;desktopMouseBackend='ymcc';phase='restore-refresh-unverified';
+                time=$utcBase.AddHours(8).AddMilliseconds($item.tick).ToString('yyyy-MM-ddTHH:mm:ss.fff')}
+            if($item.blocker){$diag.admissionBlocker=$item.blocker}
+            if($item.badTime){$diag.time='invalid'}
+            $diag
+        }
     )
     $op=@{schema=1;writerPid=800;writerProcessCreation100ns=($Case.logBirth ?? $birth);startedTickMs=[string]($Case.exportTick ?? 40000)} |
         ConvertTo-Json -Compress
@@ -146,6 +182,16 @@ $cases=@(
     @{name='lease-after-raw';lease=$true;leaseTick=19700;leaseState='LEASE_OR_RAW_ORDER_UNQUALIFIED'},
     @{name='lease-at-edge';lease=$true;leaseTick=21405;leaseState='LEASE_TIME_AMBIGUOUS'},
     @{name='lease-different-collection';lease=$true;crossing='identity-different-path';leaseState='NO_MATCHED_RAW_COLLECTION'},
+    @{name='game-return-plan-diagnostics';lease=$true;crossing='identity-different-path';leaseState='NO_MATCHED_RAW_COLLECTION';
+        diagnostics=@(@{tick=19000;blocker='return-no-admitted-xusb'},@{tick=19100;blocker='return-inventory-incomplete'},
+            @{tick=19200;blocker='return-inventory-incomplete';birth='134408771825053997'},@{tick=22300;blocker='return-no-admitted-target'},
+            @{tick=22400;blocker='return-target-limit-exceeded'},@{tick=22500},@{tick=22600;blocker='unexpected-private-value'},
+            @{tick=32000;blocker='return-target-limit-exceeded'});
+        diagnosticExpectations=@{gameForeground=@{'return-no-admitted-xusb'=1;'return-inventory-incomplete'=1};
+            desktopReturn=@{'return-no-admitted-target'=1;'return-target-limit-exceeded'=1;unclassifiedReceipts=2}}},
+    @{name='diagnostic-invalid-time-does-not-break-lease';lease=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT';
+        diagnostics=@(@{tick=19000;badTime=$true;blocker='return-inventory-incomplete'});
+        diagnosticExpectations=@{gameForeground=@{state='LOG_UNQUALIFIED'}}},
     @{name='round-trip';roundTrip=$true;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9700;rowTick=9750;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS';
         attribution='MATCHED_GAME_YIELD_AND_RETURN_BEFORE_RAW_REPORT';gamePrior='OFF_OBSERVED';gamePolicyReason='game_foreground'},
@@ -198,6 +244,12 @@ $cases=@(
     @{name='round-trip-reacquire-at-edge';roundTrip=$true;reacquireTick=22005;roundTripState='LEASE_TIME_AMBIGUOUS'},
     @{name='round-trip-extra-gap-event';roundTrip=$true;extraGap=$true;roundTripState='NO_UNIQUE_ROUND_TRIP'},
     @{name='handoff-same-collection';handoff=$true;lease=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'},
+    @{name='handoff-return-plan-diagnostic';handoff=$true;lease=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT';
+        diagnostics=@(@{tick=24100;blocker='return-no-admitted-xusb'});
+        diagnosticExpectations=@{afterHandoff=@{'return-no-admitted-xusb'=1}}},
+    @{name='handoff-diagnostic-at-edge';handoff=$true;lease=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT';
+        diagnostics=@(@{tick=18000;blocker='return-no-admitted-xusb'});
+        diagnosticExpectations=@{afterHandoff=@{state='DIAGNOSTIC_TIME_AMBIGUOUS'}}},
     @{name='handoff-other-collection';handoff=$true;lease=$true;crossing='identity-final-different-instance';leaseState='NO_MATCHED_RAW_COLLECTION'},
     @{name='handoff-late-return';handoff=$true;lease=$true;leaseTick=27100;leaseState='LEASE_OR_RAW_ORDER_UNQUALIFIED'},
     @{name='handoff-without-live-joy-row';handoff=$true;lease=$true;noJoyRow=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'},
@@ -256,6 +308,23 @@ foreach($case in $cases){
     }
     if($case.lease -and ($result.leaseReturn.state -cne $case.leaseState -or $result.physicalIdentity -cne 'NOT_BOUND' -or
         ($actual -join "`n") -cmatch 'instanceId|leaseJoinCandidate|HID\\\\A')){throw "Unexpected lease readback $($case.name): $actual"}
+    if($case.diagnosticExpectations){
+        foreach($window in $case.diagnosticExpectations.Keys){
+            $expected=$case.diagnosticExpectations[$window]
+            $diag=$result.returnPlanDiagnostics.$window
+            if($diag.state -cne ($expected.state ?? 'UNVERIFIED_REFRESH_RECEIPTS_OBSERVED') -or
+                $result.physicalReturn -cne 'NOT_DETERMINED' -or ($actual -join [Environment]::NewLine) -match 'unexpected-private-value'){
+                throw "Unexpected return diagnosis $($case.name)/$window"
+            }
+            if(!$expected.state){
+                if($diag.unclassifiedReceipts -ne ($expected.unclassifiedReceipts ?? 0) -or
+                    @($diag.blockers.PSObject.Properties).Count -ne 4){throw "Invalid receipt counts $($case.name)/$window"}
+                foreach($blocker in $diag.blockers.PSObject.Properties){
+                    if($blocker.Value -ne ($expected[$blocker.Name] ?? 0)){throw "Wrong blocker count $($case.name)/$window/$($blocker.Name)"}
+                }
+            }
+        }
+    }
     if($case.handoff -and ($result.scenario -cne 'handoff' -or !$result.phases.'after-handoff'.startTick -or
         $result.afterHandoff.provider.knownOn -ne [int](!$case.noJoyRow) -or $result.physicalReturn -cne 'NOT_DETERMINED')){
         throw "Unexpected handoff readback $($case.name): $actual"
@@ -348,4 +417,27 @@ foreach($case in $exitCases){
     }
 }
 $total=$cases.Count+$exitCases.Count+1
+} catch {
+    throw "Win5 mouse self-test failed; fixture evidence retained at $OutputDirectory. $($_.Exception.Message)"
+} finally {
+    $env:TEMP=$oldTemp
+    $env:TMP=$oldTmp
+}
+if($managedRun){
+    $run=Get-Item -LiteralPath $OutputDirectory -Force
+    Assert-PlainOutputPath $run
+    if($run.FullName -ine (Join-Path $workspace 'Testing\YMCC\Workspace\Win5MouseSessionSelfTest-current')){
+        throw "Unexpected scratch path; not removing: $($run.FullName)"
+    }
+    $pending=[Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push($run)
+    while($pending.Count){
+        foreach($item in Get-ChildItem -LiteralPath ($pending.Pop().FullName) -Force){
+            if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Scratch contains a reparse point; not removing: $($item.FullName)"}
+            if($item.PSIsContainer){$pending.Push($item)}
+        }
+    }
+    Remove-Item -LiteralPath $run.FullName -Recurse
+    if(Test-Path -LiteralPath $OutputDirectory){throw "Successful fixture left scratch behind: $OutputDirectory"}
+}
 "WIN5_MOUSE_ISOLATION_SESSION_SELFTEST PASS ($total/$total; no controller I/O)"

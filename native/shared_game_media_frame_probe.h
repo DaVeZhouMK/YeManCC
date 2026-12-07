@@ -10,19 +10,21 @@
 #include <vector>
 
 namespace ymcc::media::frameProbe {
-inline constexpr int cadenceSchema=6;
+inline constexpr int cadenceSchema=7;
 struct Cadence {
     uint32_t timescale = 0;
     uint32_t samples = 0;
     uint64_t ticks = 0;
     uint32_t shortSamples = 0;
     bool fastWindow = false;
+    uint32_t width = 0, height = 0;
 
     explicit operator bool() const { return samples >= 2 && timescale && ticks; }
     double averageFps() const { return *this ? double(samples) * timescale / double(ticks) : 0; }
     // The final sample's duration belongs to the movie span, not to the
     // presentation cadence: there is no subsequent frame at its end.
     bool exceeds30() const { return *this && fastWindow; }
+    bool exceeds720() const { return width&&height&&(width>1280||height>720); }
 };
 
 namespace detail {
@@ -209,6 +211,17 @@ inline void displayCadence(Cadence& c,std::vector<DisplaySample>& frames) {
 
 inline void sampleTable(File& file,Box media,Cadence& c) {
     const auto stbl=file.child(file.child(media,four('m','i','n','f')),four('s','t','b','l'));
+    // Optional dimensions must not change the acceptance of the timing table.
+    try {
+        const auto stsd=file.child(stbl,four('s','t','s','d'));
+        if(stsd&&stsd.end-stsd.data>=16&&file.field(stsd,4)==1){
+            const auto visual=file.box(stsd.data+8,stsd.end);
+            if(visual.end==stsd.end&&visual.end-visual.data>=28){
+                const auto size=file.field(visual,24);
+                c.width=size>>16;c.height=size&0xffff;
+            }
+        }
+    }catch(const std::runtime_error&){}
     const auto stts=file.child(stbl,four('s','t','t','s'));
     auto stsz=file.child(stbl,four('s','t','s','z'));
     const auto stz2=file.child(stbl,four('s','t','z','2'));
@@ -232,17 +245,42 @@ inline void sampleTable(File& file,Box media,Cadence& c) {
     if(version>1 || (flags&0xffffffu) || offsetRuns>c.samples || ctts.end-ctts.data!=8+uint64_t(offsetRuns)*8)
         throw std::runtime_error("mp4-timing-ctts-invalid");
     uint32_t covered=0,firstOffset=0;
-    bool varying=false;
+    bool varying=false,wrapped=false,unwrapped=false;
     for(uint32_t i=0;i<offsetRuns;++i){
         const auto at=8+uint64_t(i)*8;
         const auto run=file.field(ctts,at),offset=file.field(ctts,at+4);
         if(!run||run>c.samples-covered)throw std::runtime_error("mp4-timing-ctts-coverage");
         covered+=run;
+        wrapped|=offset>=0x80000000u;
+        unwrapped|=offset<0x80000000u;
         if(!i)firstOffset=offset;
         else varying|=offset!=firstOffset;
     }
     if(covered!=c.samples)throw std::runtime_error("mp4-timing-ctts-coverage");
     if(!varying)return;
+
+    // Some encoders wrote signed offsets into v0. Accept that interpretation
+    // only if it bijectively reorders the entire constant-rate decode grid.
+    if(version==0&&wrapped&&unwrapped&&count==1){
+        const auto step=int64_t(file.field(stts,12));
+        std::vector<bool> occupied(c.samples);
+        uint32_t sample=0;
+        bool complete=true;
+        for(uint32_t i=0;i<offsetRuns&&complete;++i){
+            const auto at=8+uint64_t(i)*8;
+            const auto run=file.field(ctts,at);
+            const auto offset=sampleOffset(1,file.field(ctts,at+4));
+            for(uint32_t j=0;j<run;++j,++sample){
+                const auto display=int64_t(sample)*step+offset;
+                if(display<0||display%step||display/step>=c.samples||occupied[static_cast<size_t>(display/step)]){
+                    complete=false;
+                    break;
+                }
+                occupied[static_cast<size_t>(display/step)]=true;
+            }
+        }
+        if(complete)return; // Same cadence and duration as the decode grid.
+    }
 
     // Only variable composition offsets need per-frame storage. Read each
     // table in order, avoiding page churn between stts and ctts.

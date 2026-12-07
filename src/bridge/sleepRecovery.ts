@@ -55,7 +55,8 @@ export async function exportSleepRecoveryFeedback(feedback: SleepRecoveryFeedbac
 export interface AutomaticSleepRecoveryStatus {
   ok: boolean;
   enabled: boolean;
-  phase: 'idle' | 'off' | 'waiting' | 'command-wait' | 'game-wait' | 'session-wait' | 'settle-wait' | 'inspecting' | 'confirm-wait' | 'verifying' | 'recorded' | 'blocked';
+  statusRevision?: number;
+  phase: 'idle' | 'off' | 'wake-proof-wait' | 'waiting' | 'command-wait' | 'game-wait' | 'session-wait' | 'settle-wait' | 'inspecting' | 'confirm-wait' | 'verifying' | 'recorded' | 'blocked';
   generation: number;
   reason?: string;
   healthVerified: false;

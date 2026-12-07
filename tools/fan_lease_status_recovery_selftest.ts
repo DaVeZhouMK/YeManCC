@@ -14,7 +14,7 @@ class Clock{
  remove(h:any){if(!h)return;const row=this.timers.get(h.id);if(row?.period)this.intervalsCleared++;this.timers.delete(h.id);}
  intervals(){return [...this.timers.values()].filter(t=>t.period>0).length;}
  async flush(){for(let i=0;i<100;i++)await Promise.resolve();}
- async advance(ms:number){const target=this.now+ms;for(let step=0;step<1000;step++){const next=[...this.timers.values()].filter(t=>t.due<=target).sort((a,b)=>a.due-b.due||a.id-b.id)[0];if(!next)break;this.now=next.due;if(next.period)next.due+=next.period;else this.timers.delete(next.id);next.fn();await this.flush();}this.now=target;await this.flush();}
+ async advance(ms:number){const target=this.now+ms;for(let step=0;step<1000;step++){const next=[...this.timers.values()].filter(t=>t.due<=target).sort((a,b)=>a.due-b.due||a.id-b.id)[0];if(!next)break;this.now=next.due;if(next.period)next.due+=next.period;else this.timers.delete(next.id);next.fn();await this.flush();}assert(![...this.timers.values()].some(t=>t.due<=target),'fan lease fixture clock exhausted its 1000-callback budget');this.now=target;await this.flush();}
 }
 class LeaseHost extends NoIoHost{
  writes=false;observed=false;restored=false;expirations=0;heartbeatAt:number[]=[];enabledAt:number[]=[];expiry:any=null;failHeartbeatOnce=false;holdHeartbeat=false;heartbeatEntered=false;releaseHeartbeat:(()=>void)|null=null;
@@ -52,7 +52,7 @@ async function make(model:any,controlled=true){
  (globalThis as any).setTimeout=(fn:()=>void,ms=0)=>clock.once(fn,Math.max(0,ms));(globalThis as any).clearTimeout=(v:any)=>clock.remove(v);
  Object.defineProperty(globalThis,'performance',{configurable:true,value:{now:()=>clock.now}});
  const life=new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs:5000,resumeWaitDeadlineMs:800,readNativeActivity:async()=>null,readNativePowerState:async()=>({generation:gen,phase:phase as any,resumeReady:phase==='ready',inputReady:phase==='ready',hardwareWritesAllowed:phase==='ready',hibernateAvailable:true}),launcher:{start:async()=>{starts++;return{pid:1069,executable:'inert-fan.exe'};},stop:async()=>{stops++;}}});
- async function settle<T>(task:Promise<T>,budget=20000):Promise<T>{let done=false,value:T|undefined,error:unknown;task.then(v=>{done=true;value=v;},e=>{done=true;error=e;});const until=clock.now+budget;await clock.flush();while(!done&&clock.now<until)await clock.advance(Math.min(50,until-clock.now));if(!done)throw Error('virtual operation exceeded bounded observation '+JSON.stringify({state:life.state,calls:h.calls.slice(-12),gen,phase}));if(error)throw error;return value!;}
+ async function settle<T>(task:Promise<T>,budget=20000):Promise<T>{let done=false,rejected=false,value:T|undefined,error:unknown;task.then(v=>{done=true;value=v;},e=>{done=true;rejected=true;error=e;});const until=clock.now+budget;await clock.flush();while(!done&&clock.now<until)await clock.advance(Math.min(50,until-clock.now));if(!done)throw Error('virtual operation exceeded bounded observation '+JSON.stringify({state:life.state,calls:h.calls.slice(-12),gen,phase}));if(rejected)throw error;return value!;}
  async function sleep(next=4){gen=next;phase='suspending';life.setPowerGeneration(gen);life.observePowerBoundary('suspending',gen);await h.suspend();await settle(life.suspend());phase='suspended';}
  async function wake(){phase='ready';await h.resume({generation:gen});life.observePowerBoundary('resuming',gen);life.observePowerBoundary('resume-ready',gen);await settle(life.resume());}
  function native(next:number,value:string){gen=next;phase=value;}
@@ -64,6 +64,67 @@ async function make(model:any,controlled=true){
 async function check(model:any,scenario:string,work:(f:Awaited<ReturnType<typeof make>>)=>Promise<unknown>,controlled=true){let f:Awaited<ReturnType<typeof make>>|undefined;try{f=await make(model,controlled);const evidence=await work(f);cases.push({model:model.name,scenario,ok:true,evidence});}catch(error){cases.push({model:model.name,scenario,ok:false,error:String(error)});}finally{if(f)await f.done();}}
 
 const adjusted=curve.map(n=>({...n,dutyPercent:Math.min(100,n.dutyPercent+7)}));
+{
+ const clock=new Clock();let callbacks=0;
+ const schedule=()=>clock.once(()=>{callbacks++;schedule();},0);
+ schedule();
+ await assert.rejects(()=>clock.advance(1),/exhausted its 1000-callback budget/);
+ assert.equal(callbacks,1000);
+ assert.equal(clock.now,0,'an exhausted clock must not jump past pending work');
+}
+const win5=domain.find((m:any)=>m.name==='GPDWin5');
+assert(win5?.supported,'field replay requires the registered Win5 route');
+await check(win5,'fixture wait preserves a rejection without a reason',async f=>{
+ const outcome=await f.settle(Promise.reject(undefined)).then(
+   ()=>({rejected:false}),reason=>({rejected:true,reason}));
+ assert.deepEqual(outcome,{rejected:true,reason:undefined});
+ return {rejectionPreserved:true};
+},false);
+for(const outcome of ['idle','off','sleep','no-lease-evidence','lease-held','stale-held-lease'] as const) await check(win5,`same-awake expiry and lost recovery acquire: ${outcome}`,async f=>{
+ const heartbeat=f.h.heartbeat.bind(f.h),acquire=f.h.acquireControl.bind(f.h),snapshot=f.h.snapshot.bind(f.h);
+ const held=outcome==='lease-held'||outcome==='stale-held-lease';
+ let congestion=true,misses=0;
+ f.h.heartbeat=async id=>{if(congestion)throw new FanApiError('heartbeat receipt lost',0,'FAN_HTTP_RESULT_UNKNOWN','/api/heartbeat');return heartbeat(id);};
+ await f.clock.advance(15001);
+ assert.equal(f.h.expirations,1);assert.equal(f.h.writes,false);
+ const firstWriteCount=f.h.enabledAt.length;
+ f.h.acquireControl=async()=>{
+   if(misses===0){
+     misses++;congestion=false;
+     if(held){
+       await acquire();
+       if(outcome==='stale-held-lease')f.h.snapshot=()=>({...snapshot(),resumePhaseGeneration:2,powerOperationGeneration:2});
+     }
+     f.h.calls.push('acquire-receipt-lost');
+     throw new FanApiError('acquire receipt lost',0,'FAN_HTTP_RESULT_UNKNOWN','/api/acquire-control');
+   }
+   return acquire();
+ };
+ assert(await f.life.requestRecoveryAfterObservedHostState('telemetry-host-not-ready'));
+ for(let i=0;i<40&&!misses;i++)await f.clock.advance(50);
+ assert.equal(misses,1);assert.equal(f.h.enabledAt.length,firstWriteCount);
+ if(outcome==='off')await f.settle(f.life.disable());
+ if(outcome==='sleep')await f.sleep();
+ if(outcome==='no-lease-evidence')f.h.snapshot=()=>({...snapshot(),lease:undefined});
+ const heldLease=f.h.lease?.leaseId;
+ const acquireCount=f.h.calls.filter(x=>x==='acquire').length;
+ await f.clock.advance(13000);
+ if(held){
+   assert(heldLease,'the lost reply must correspond to a committed lease');
+   assert.equal(f.h.lease?.leaseId,heldLease,'the committed lease must still be live');
+   assert.equal(f.h.calls.filter(x=>x==='acquire').length,acquireCount,'must not retry while the committed lease is held');
+ }
+ if(outcome==='lease-held'){
+   const afterLoss=f.h.calls.slice(f.h.calls.lastIndexOf('acquire-receipt-lost')+1);
+   assert(afterLoss.includes('state')&&afterLoss.indexOf('state')<afterLoss.indexOf('enable'),'write must follow a Host state read');
+ }
+ const recovered=outcome==='idle'||outcome==='lease-held';
+ assert.equal(f.h.enabledAt.length,firstWriteCount+(recovered?1:0),'unexpected curve write count after lost acquire reply');
+ assert.equal(f.h.writes,recovered);
+ assert.equal(f.counts().starts,1,'lost acquire reply must not restart the Host');
+ if(outcome==='stale-held-lease')f.h.snapshot=snapshot;
+ return {expirations:f.h.expirations,recoveredWrites:f.h.enabledAt.length-firstWriteCount,hostStarts:f.counts().starts};
+});
 for(const model of domain.filter((m:any)=>m.supported)){
  for(const mode of ['wake-resume','manual-curve','manual-preset'])await check(model,mode+': known lease rejection plus failed status read self-recovers in one request',async f=>{
   if(mode==='wake-resume')await f.sleep();

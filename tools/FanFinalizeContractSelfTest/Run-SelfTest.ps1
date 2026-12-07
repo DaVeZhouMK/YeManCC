@@ -16,9 +16,9 @@ $tool=Join-Path $artifacts 'bin\FanFinalizeContractSelfTest\release\FanFinalizeC
 $code=$LASTEXITCODE
 if($code -ne 0){Get-Content -LiteralPath (Join-Path $EvidenceRoot 'execution.log');exit $code}
 $result=Get-Content -LiteralPath (Join-Path $EvidenceRoot 'verification.json') -Raw -Encoding UTF8|ConvertFrom-Json
-if($result.status -ne 'PASS' -or $result.passed -ne $true){throw 'Finalize contract result invalid'}
-# A real copied Host DLL with only its failure-terminal state changed to Ready
-# must fail the exact same test. This DLL never has an EXE or payload manifest.
+if($result.status -ne 'PASS' -or $result.passed -ne $true -or $result.terminalOnly -ne $false){throw 'Full finalize contract result invalid'}
+# The copied Host DLL must fail the same terminal assertion in directed mode.
+# This DLL never has an EXE or payload manifest.
 $negativeHost=Join-Path $EvidenceRoot 'negative-host'
 New-Item -ItemType Directory -Path $negativeHost | Out-Null
 foreach($name in @('YeManFanBackend.dll','Microsoft.Windows.SDK.NET.dll','WinRT.Runtime.dll')){
@@ -29,11 +29,13 @@ foreach($name in @('YeManFanBackend.dll','Microsoft.Windows.SDK.NET.dll','WinRT.
 if($LASTEXITCODE -ne 0){throw 'Exact honest-terminal mutation fixture failed'}
 $negativeEvidence=Join-Path $EvidenceRoot 'negative-evidence'
 $negativeReceipt=Join-Path $EvidenceRoot 'negative-verification.json'
-& dotnet $tool $negativeHost $negativeEvidence $negativeReceipt *> (Join-Path $EvidenceRoot 'negative-execution.log')
+& dotnet $tool $negativeHost $negativeEvidence $negativeReceipt --negative-terminal-only *> (Join-Path $EvidenceRoot 'negative-execution.log')
 $negativeCode=$LASTEXITCODE
 $negativeBytes=[IO.File]::ReadAllBytes($negativeReceipt)
 $negative=[Text.Encoding]::UTF8.GetString($negativeBytes).TrimStart([char]0xFEFF)|ConvertFrom-Json
-if($negativeCode -eq 0 -or $negative.status -ne 'FAIL' -or $negative.failure -notmatch 'exhausted finalize is honest failure'){
+if($negativeCode -ne 1 -or $negative.status -ne 'FAIL' -or $negative.terminalOnly -ne $true -or
+ @($negative.checks).Count -ne 1 -or $negative.checks[0].name -ne 'exhausted finalize is honest failure, never restoration success' -or
+ $negative.checks[0].passed -ne $false -or $negative.checks[0].detail.state -ne 'Ready' -or @($negative.nativeAttempts).Count -ne 0){
  throw 'A forged Ready terminal was not rejected by the actual state assertion'
 }
 $result|Add-Member -NotePropertyName knownBadReadyTerminalRejected -NotePropertyValue $true

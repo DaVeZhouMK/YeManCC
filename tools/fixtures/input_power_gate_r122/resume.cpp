@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "sleep_power_dispatch.h"
 #include "sleep_power_observation.h"
@@ -21,6 +22,7 @@ using json=nlohmann::json;
 @@MESSAGES@@
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_exitRequested{false},g_sleepPowerRedeliveryArmed{false},g_sharedPowerProjectionPending{false};
+static thread_local bool g_nativeQuitPosted=false;
 static std::atomic<bool> g_ayaLightingProjectionRecheck{false};
 static std::atomic<unsigned long long> fixturePowerGeneration{100};
 static unsigned long long sharedPowerGeneration=0;
@@ -29,14 +31,16 @@ static ymcc::sleeppower::Dispatch g_sleepPowerDispatch;
 static ymcc::sleeppower::RecoveryResumeCommit g_recoveryResumeCommit;
 static unsigned long long serial=1;
 static bool sharedPowerKnown=true,unavailableReadWithoutPublication=false;
+static bool quitOnPowerRead=false;
 
 static std::atomic<uint64_t> g_sharedPowerPublicationRevision{1},g_sharedPowerSuspendSerial{1};
 static bool sharedPowerAllowed=true;
 // Move the publication revision without changing the committed suspend scope.
 static bool hardwareWriteAllowed(){if(!sharedPowerKnown)g_sharedPowerPublicationRevision.fetch_add(1);return sharedPowerAllowed&&!g_exitRequested.load()&&!g_sleepPowerDispatch.pendingSuspend()&&g_powerLifecycle.load()==PowerLifecycle::Ready;}
 static unsigned rawReadCount=0,rawFailAt=0;static bool rawFailDenied=false,unknownAfterSend=false,failNextRaw=false;
+static bool advanceSuspendOnRead=false;
 @@RAW_READER@@
-static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,uint32_t bytes) noexcept {const bool fail=(++rawReadCount==rawFailAt)||failNextRaw;failNextRaw=false;const bool wasKnown=sharedPowerKnown,wasAllowed=sharedPowerAllowed;if(fail){if(rawFailDenied)sharedPowerAllowed=false;else sharedPowerKnown=false;}const auto result=unavailableReadWithoutPublication&&!sharedPowerKnown?0:fixtureProductionReadSharedSystemPower(out,bytes);sharedPowerKnown=wasKnown;sharedPowerAllowed=wasAllowed;return result;}
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,uint32_t bytes) noexcept {if(std::exchange(quitOnPowerRead,false))g_nativeQuitPosted=true;if(std::exchange(advanceSuspendOnRead,false))++g_sharedPowerSuspendSerial;const bool fail=(++rawReadCount==rawFailAt)||failNextRaw;failNextRaw=false;const bool wasKnown=sharedPowerKnown,wasAllowed=sharedPowerAllowed;if(fail){if(rawFailDenied)sharedPowerAllowed=false;else sharedPowerKnown=false;}const auto result=unavailableReadWithoutPublication&&!sharedPowerKnown?0:fixtureProductionReadSharedSystemPower(out,bytes);sharedPowerKnown=wasKnown;sharedPowerAllowed=wasAllowed;return result;}
 @@POWER_CAPTURE@@
 @@POWER_CURRENT@@
 static std::vector<std::string> calls,allCalls;
@@ -67,9 +71,18 @@ static void boundary(const char* name,bool core){
  else if(edge=="generation"){++fixturePowerGeneration;g_inputReady.silent(true);}
  else if(edge=="phase"){g_powerLifecycle=PowerLifecycle::Suspended;g_inputReady.silent(false);}
  else if(edge=="exit"){g_exitRequested=true;g_inputReady.silent(true);}
+ else if(edge=="native-quit")g_nativeQuitPosted=true;
  else if(edge=="reentrant")recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));
  else if(edge=="reentrant-successor"){++fixturePowerGeneration;recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));}
+ else if(edge=="reentrant-committed-successor"){
+  const auto generation=++fixturePowerGeneration;
+  g_recoveryResumeCommit.record({generation,++g_sharedPowerSuspendSerial,++serial});
+  g_inputReady.silent(false);
+  recoverMessage(static_cast<WPARAM>(generation));
+ }
  else if(edge=="unknown")sharedPowerKnown=false;
+ else if(edge=="advance-suspend-on-read")advanceSuspendOnRead=true;
+ else if(edge=="advance-suspend")++g_sharedPowerSuspendSerial;
  else if(edge=="throw")throw std::runtime_error("accepted test leaf failed");
 }
 static bool gamepadRegisterRawInput(bool gamepadOnly=false){boundary(gamepadOnly?"raw-retry":"raw",!gamepadOnly);return rawResult;}
@@ -77,7 +90,8 @@ static bool sgShouldKeepInputDuringStandby(){return keepWriter;}
 static void gamepadResetNativeState(bool){boundary("reset");}
 static void gamepadReadState(){boundary("read");}
 static void inputHostRequestPowerRearm(unsigned long long,const char*){boundary("rearm");}
-static void inputHostRequestWakeRescan(unsigned long long){boundary("rescan");}
+static bool inputHostUsesPublicPcWakeHandoff(){return false;} // Host policy has its own lifecycle fixture.
+static void inputHostRequestWakeRescan(unsigned long long,bool=false){boundary("rescan");}
 static void inputHostQueueSubmitStatsJob(const char*){boundary("stats");}
 static bool projectInputPublications=false;
 static void productionPublishSharedPowerLifecycle(const char*);
@@ -109,8 +123,10 @@ static HWND g_hwnd=reinterpret_cast<HWND>(static_cast<UINT_PTR>(1));
 static thread_local bool fixtureBoundaryHeld=false;
 struct ObservedTimedMutex {
  std::timed_mutex value;
- bool try_lock(){const bool ok=value.try_lock();if(ok)fixtureBoundaryHeld=true;return ok;}
- template<class Duration>bool try_lock_for(Duration duration){waitEntered=true;const bool ok=value.try_lock_for(duration);if(ok)fixtureBoundaryHeld=true;return ok;}
+ static inline unsigned recursiveAttempts=0;
+ static inline bool releaseBeforeDeferredPublication=false;
+ bool try_lock(){if(fixtureBoundaryHeld){++recursiveAttempts;return false;}const bool ok=value.try_lock();if(ok)fixtureBoundaryHeld=true;return ok;}
+ template<class Duration>bool try_lock_for(Duration duration){waitEntered=true;if(std::exchange(releaseBeforeDeferredPublication,false))return false;const bool ok=value.try_lock_for(duration);if(ok)fixtureBoundaryHeld=true;return ok;}
  void unlock(){fixtureBoundaryHeld=false;value.unlock();}
  void lock(){value.lock();fixtureBoundaryHeld=true;}
 };
@@ -127,7 +143,9 @@ static void rogBindInputHid(){
 @@ROG_PENDING@@
 @@ROG_BIND@@
 @@ROG_CONSUME@@
-static bool rogRecoverBindSerialized(const char* why,unsigned long long generation=0,bool* dispatched=nullptr){
+static bool rogRecoverBindSerialized(const char* why,unsigned long long generation=0,bool* dispatched=nullptr,
+                                     const std::function<bool()>& admitted=nullptr){
+ (void)admitted;
  ++rogAttempts;boundary("rog");
  @@ROG_INVOKE@@
 }
@@ -157,6 +175,8 @@ static BOOL fixturePostRawReceipt(HWND,UINT,WPARAM,LPARAM);
 [[maybe_unused]] static void sleepPowerArmRedelivery(HWND);
 static void inputCaptureSensorThreadRetryPowerWake(HWND){} // Sensor owner is exercised by the original sensor-power-only selector.
 static void inputCaptureSensorThreadRecoverReturned(HWND){} // Actual STA recovery executes in sleep.gyro-power power-wake.
+[[maybe_unused]] static void retireShowingFileDialog(HWND) noexcept {} // No modal dialog in the input recovery fixture.
+static void redeliverPowerResumeReady(HWND){} // Worker Ready receipts are exercised by the sleep-game fixture.
 @@DELIVERY@@
 #undef PostMessageW
 
@@ -263,9 +283,11 @@ static void diagnosticPumpOnlyScheduled(){
  throw std::runtime_error("unexpected unbounded original delivery activity");
 }
 
+#define PostMessageW fixturePostRawReceipt
 static LRESULT recoverMessage(WPARAM w){[[maybe_unused]] HWND h=g_hwnd;
 @@INPUT_CASE@@
 }
+#undef PostMessageW
 static LRESULT repairTimer(){HWND h=g_hwnd;WPARAM w=kSleepPowerRedeliveryTimer;
 @@TIMER@@
 return 0;
@@ -280,6 +302,8 @@ static void settle(){const auto r=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEN
 static void clearPending(){@@CLEAR_ROG_PENDING@@}
 static bool hasPending(){@@HAS_ROG_PENDING@@}
 static void reset(){
+ g_nativeQuitPosted=quitOnPowerRead=false;
+ advanceSuspendOnRead=false;
  @@RESET_PUBLIC_PROJECTION@@
  projectInputPublications=false;gameWakeReadyNotices=0;
  observeReady=false;settle();fixturePowerGeneration+=10;g_exitRequested=false;g_powerLifecycle=PowerLifecycle::Ready;g_inputReady.silent(true);
@@ -315,11 +339,30 @@ int main(int argc,char** argv){
  const std::string selected=argc==2?argv[1]:"";
  const auto run=[&](const std::string& name,const std::function<void()>& body){
   registeredCases.push_back(name);
-  const bool keepSelection=(selected=="unknown-delivery"&&name.rfind("unknown-delivery-",0)==0)||selected=="keep-resubscription"&&(name=="normal"||name=="registration-failure"||name=="fault-raw"||name.rfind("keep-",0)==0||name.rfind("fault-keep-",0)==0);
+  const bool keepSelection=(selected=="input-native-quit"&&name.rfind("input-native-quit-",0)==0)||(selected=="unknown-delivery"&&name.rfind("unknown-delivery-",0)==0)||selected=="keep-resubscription"&&(name=="normal"||name=="registration-failure"||name=="fault-raw"||name.rfind("keep-",0)==0||name.rfind("fault-keep-",0)==0);
   if(!selected.empty()&&selected!=name&&!keepSelection&&(selected!="input-faults"||name.rfind("fault-",0)!=0))return;
   reset();cases.push_back(name);body();
  };
  run("normal",[]{successor();});
+ run("input-native-quit-before",[]{
+  g_powerInputRecoverRedelivery=fixturePowerGeneration.load();g_nativeQuitPosted=true;
+  recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));
+  require(rawReadCount==0&&allCalls.empty()&&g_powerInputRecoverRedelivery==fixturePowerGeneration,
+          "queued input recovery cannot read or claim after Native quit");
+ });
+ run("input-native-quit-read",[]{
+  g_powerInputRecoverRedelivery=fixturePowerGeneration.load();quitOnPowerRead=true;
+  unavailableReadWithoutPublication=true;sharedPowerKnown=false;
+  recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));
+  require(g_nativeQuitPosted&&allCalls.empty()&&repairArms==0&&g_powerInputRecoverRedelivery==fixturePowerGeneration,
+          "quit during unknown read cannot arm a retry");
+ });
+ run("input-native-quit-consumer",[]{
+  interruptAt="screenpads";edge="native-quit";
+  recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));
+  require(allCalls==std::vector<std::string>{"screenpads"}&&repairArms==0,
+          "quit during input recovery stops later consumers");
+ });
  run("registration-failure",[]{rawResult=false;recoverMessage(static_cast<WPARAM>(fixturePowerGeneration));if(g_sleepPowerRedeliveryArmed)repairTimer();require(!g_inputReady&&publications==1,"registration failure remains truthful");require(calls==std::vector<std::string>{"raw","rog","face","reset","read","stats"},"registration failure grants no Host rearm or rescan");for(unsigned i=0;i<20;++i)recoverMessage(static_cast<WPARAM>(fixturePowerGeneration));require(count("raw-retry")==1&&repairArms==1&&!g_sleepPowerRedeliveryArmed&&g_powerInputRecoverRedelivery==0,"persistent rejection spends exactly one deferred retry and retires debt");successor();});
  run("registration-retry-current-generation",[]{
   const auto generation=static_cast<WPARAM>(fixturePowerGeneration.load());rawResult=false;recoverMessage(generation);
@@ -341,6 +384,58 @@ int main(int argc,char** argv){
  run("registration-retry-timer-failure",[]{
   rawResult=false;failRepairTimer=true;recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));
   require(!g_inputReady&&count("raw-retry")==1&&count("rearm")==0&&repairArms==1&&!g_sleepPowerRedeliveryArmed&&g_powerInputRecoverRedelivery==0,"failed timer spends the one admitted retry inline and keeps persistent rejection closed");
+ });
+ run("gamepad-steps-wait-for-matching-suspend-commit",[]{
+  const auto generation=fixturePowerGeneration.load();
+  g_inputReady.silent(false);interruptAt="raw";edge="advance-suspend";
+  recoverMessage(static_cast<WPARAM>(generation));
+  require(calls==std::vector<std::string>{"raw"}&&publications==0&&
+      g_powerInputRecoverRedelivery==generation&&!g_inputReady,
+      "old input scope must stop the gamepad steps after accepted raw registration");
+  g_recoveryResumeCommit.record({generation,g_sharedPowerSuspendSerial.load(),++serial});
+  recoverMessage(static_cast<WPARAM>(generation));
+  completeOnce(false);
+  require(g_powerInputRecoverRedelivery==0,"matching Ready resumes the original steps without repeating raw registration");
+ });
+ run("input-ready-readback-new-suspend-before-commit",[]{
+  const auto generation=fixturePowerGeneration.load();
+  g_inputReady.silent(false);interruptAt="screenpads";edge="advance-suspend-on-read";
+  recoverMessage(static_cast<WPARAM>(generation));
+  require(count("screenpads")==1&&count("msi")==0&&count("raw")==0&&publications==0&&
+      g_powerInputRecoverRedelivery==generation&&!g_inputReady,
+      "old input callback must stop when the read sees a newer suspend serial than its Ready commit");
+  g_recoveryResumeCommit.record({generation,g_sharedPowerSuspendSerial.load(),++serial});
+  recoverMessage(static_cast<WPARAM>(generation));
+  completeOnce(false);
+  require(g_powerInputRecoverRedelivery==0,"a matching Ready commit settles the parked suffix");
+ });
+ for(const std::string transport:{"window","event","superseded"})run(transport=="window"?"nested-input-successor-refused-timer":"nested-input-successor-refused-timer-"+transport,[&]{
+  if(transport=="event"&&!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
+  failRepairTimer=true;interruptAt="raw";edge="reentrant-committed-successor";
+  const auto previous=fixturePowerGeneration.load();
+  recoverMessage(static_cast<WPARAM>(previous));
+  require(fixturePowerGeneration>previous&&g_powerInputRecoverRedelivery==fixturePowerGeneration&&
+      calls==std::vector<std::string>{"raw"}&&!g_inputReady&&publications==0,
+      "the old recovery stops and the nested committed input remains pending");
+  calls.clear();allCalls.clear();
+  if(transport=="superseded"){
+   ++g_sharedPowerSuspendSerial;
+   diagnosticPumpOnlyScheduled();
+   require(calls.empty()&&publications==0&&!g_inputReady,"stale window tag cannot deliver input under an uncommitted successor serial");
+   g_recoveryResumeCommit.record({fixturePowerGeneration.load(),g_sharedPowerSuspendSerial.load(),++serial});
+   recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));
+  }else if(transport=="event"){
+   const bool signaled=WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0)==WAIT_OBJECT_0;
+   ymcc::sleeppower::Dispatch::Sequence generation=0,suspendSerial=0;
+   const bool took=signaled&&g_sleepPowerDispatch.takeCommittedWake(generation,suspendSerial);
+   require(took&&generation==fixturePowerGeneration&&suspendSerial==g_sharedPowerSuspendSerial,"owner event carries only the exact successor commit");
+   if(took)sleepPowerRedeliverCommitted(g_hwnd,generation,suspendSerial);
+   g_sleepPowerDispatch.closeReceiptWake();
+  }
+  diagnosticPumpOnlyScheduled();
+  require(g_inputReady&&count("raw")==1&&count("rearm")==1&&count("rescan")==1&&publications==1&&
+      g_powerInputRecoverRedelivery==0&&diagnosticMessages.empty()&&!g_sleepPowerRedeliveryArmed,
+      "refused timer must still deliver the current committed input exactly once");
  });
  for(const std::string initial:{"generation","phase","exit"})run("initial-"+initial,[&]{const auto captured=fixturePowerGeneration.load();if(initial=="generation")++fixturePowerGeneration;if(initial=="phase")g_powerLifecycle=PowerLifecycle::Suspended;if(initial=="exit")g_exitRequested=true;recoverMessage(static_cast<WPARAM>(captured));require(calls.empty()&&publications==0,"invalid original message performs no recovery");successor();});
  const std::vector<std::string> stages={"raw","rog","face","reset","read","rearm","rescan","stats"};
@@ -370,18 +465,95 @@ int main(int argc,char** argv){
   });
   run(mode+"-duplicates",[&]{keepWriter=keep;recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));for(unsigned i=0;i<20;i++)recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));completeOnce(keep);});
  }
- for(const std::string change:{"pending","generation","phase","exit","device"})run("actual-rog-wait-"+change,[&]{
+ for(const std::string change:{"pending","generation","phase","exit","device","suspend-serial"})run("actual-rog-wait-"+change,[&]{
   g_rogRemapBoundaryMx.lock();std::thread worker([&]{recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));});const bool entered=waitFor([]{return waitEntered.load();});
   require(entered,"actual bounded ROG waiter reaches the held real timed mutex");
-  if(change=="pending")g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](const auto&){return false;});else if(change=="generation")++fixturePowerGeneration;else if(change=="phase")g_powerLifecycle=PowerLifecycle::Suspended;else if(change=="exit")g_exitRequested=true;else ++g_rogRemapDevGen;
+  if(change=="pending")g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](const auto&){return false;});else if(change=="generation")++fixturePowerGeneration;else if(change=="phase")g_powerLifecycle=PowerLifecycle::Suspended;else if(change=="exit")g_exitRequested=true;else if(change=="suspend-serial")++g_sharedPowerSuspendSerial;else ++g_rogRemapDevGen;
   g_rogRemapBoundaryMx.unlock();worker.join();require(binds==0,"invalid original ROG waiter cannot bind after the session lock becomes available");
   if(change=="pending"){require(g_powerInputRecoverRedelivery==fixturePowerGeneration,"pending lock waiter retains UI continuation");settle();repairTimer();completeOnce(false);}
+  else if(change=="suspend-serial"){require(g_powerInputRecoverRedelivery==fixturePowerGeneration,"same-generation waiter parks until matching commit");g_recoveryResumeCommit.record({fixturePowerGeneration.load(),g_sharedPowerSuspendSerial.load(),++serial});recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));completeOnce(false);require(binds==1,"matching commit binds once");}
   else if(change=="generation"){calls.clear();allCalls.clear();publications=binds=0;recoverMessage(static_cast<WPARAM>(fixturePowerGeneration.load()));completeOnce(false);}
  });
- for(const std::string change:{"pending","generation","device","exit"})run("actual-rog-deferred-"+change,[&]{
+ run("actual-rog-deferred-owner-release",[]{
+  bool dispatched=false;
+  {
+   RogRemapGuardScope guard;RogRemapBoundaryScope owner;
+   require(guard.acquired&&owner.entered,"existing ROG owner holds the original boundary");
+   std::thread waiter([&]{(void)rogRecoverBindSerialized("resume",fixturePowerGeneration.load(),&dispatched);});
+   waiter.join();
+   require(dispatched&&hasPending()&&binds==0,"timed out recovery is queued without device I/O");
+  }
+  require(!hasPending()&&binds==1,"ordinary owner release drains the pending bind without a later remap");
+ });
+ run("actual-rog-deferred-after-lock-became-free",[]{
+  bool dispatched=false;
+  // Simulate a timed wait failing just as the other owner releases, before queue publication.
+  ObservedTimedMutex::releaseBeforeDeferredPublication=true;
+  (void)rogRecoverBindSerialized("resume",fixturePowerGeneration.load(),&dispatched);
+  require(dispatched&&g_entryTestRecoverBindDeferred==1,"the timed-out bind enters the original deferred path");
+  require(!hasPending()&&binds==1,"queue publication must drain the now-free device boundary without another notification");
+ });
+ for(const bool superseded:{false,true})run(superseded?"actual-rog-reentered-bind-retired":"actual-rog-reentered-bind-after-release",[&]{
+  bool dispatched=false;
+  {
+   RogRemapGuardScope guard;RogRemapBoundaryScope owner;
+   require(guard.acquired&&owner.entered,"outer device operation owns the ROG boundary");
+   const auto generation=fixturePowerGeneration.load();
+   (void)rogRecoverBindSerialized("resume",generation,&dispatched);
+   require(dispatched&&hasPending()&&binds==0,"same-thread public recovery parks rather than binding inside the device operation");
+   if(superseded)++fixturePowerGeneration;
+  }
+  require(!hasPending()&&binds==(superseded?0u:1u),"release consumes only the still-current request");
+ });
+ run("actual-rog-reentrant-deferred-owner",[]{
+  bool dispatched=false;
+  const auto before=ObservedTimedMutex::recursiveAttempts;
+  {
+   RogRemapGuardScope guard;RogRemapBoundaryScope owner;
+   require(guard.acquired&&owner.entered,"original owner holds the device lock");
+   std::thread waiter([&]{(void)rogRecoverBindSerialized("resume",fixturePowerGeneration.load(),&dispatched);});
+   waiter.join();
+   require(dispatched&&hasPending()&&binds==0,"other thread parks the original recovery");
+   const auto commit=g_recoveryResumeCommit.read();
+   rogRemapTryDrainDeferredRecover(&commit);
+   require(ObservedTimedMutex::recursiveAttempts==before,"reentered Ready must not attempt to lock its own device mutex");
+   require(hasPending()&&binds==0,"reentry leaves the pending bind for the owner");
+  }
+  require(!hasPending()&&binds==1,"owner release still consumes the bind once");
+ });
+ run("actual-rog-deferred-ready-after-owner-release",[]{
+  const auto generation=fixturePowerGeneration.load();
+  {
+   RogRemapGuardScope guard;RogRemapBoundaryScope owner;
+   diagnosticOriginalCommit(0,static_cast<LPARAM>(generation));
+   std::thread waiter([]{diagnosticPumpOnlyScheduled();});waiter.join();
+   require(guard.acquired&&owner.entered&&hasPending()&&binds==0&&count("raw")==1,"original input recovery dispatched once while existing ROG owner held the boundary");
+   ++g_sharedPowerSuspendSerial;
+   sharedPowerAllowed=false;
+  }
+  require(hasPending()&&binds==0,"owner release without admission preserves the bind");
+  sharedPowerAllowed=true;
+  g_recoveryResumeCommit.record({generation,g_sharedPowerSuspendSerial.load(),++serial});
+  diagnosticOriginalCommit(0,static_cast<LPARAM>(generation));
+  diagnosticPumpOnlyScheduled();
+  require(!hasPending()&&binds==1&&count("raw")==1&&count("face")==1,"matching public Ready drains only the deferred bind without replaying accepted device stages");
+  diagnosticOriginalCommit(0,static_cast<LPARAM>(generation));
+  diagnosticPumpOnlyScheduled();
+  require(binds==1&&!hasPending(),"duplicate public delivery does not repeat the bind");
+ });
+ for(const std::string change:{"pending","generation","device","exit","suspend-serial"})run("actual-rog-deferred-"+change,[&]{
   bool dispatched=false;g_rogRemapBoundaryMx.lock();std::thread waiter([&]{(void)rogRecoverBindSerialized("resume",fixturePowerGeneration.load(),&dispatched);});waiter.join();g_rogRemapBoundaryMx.unlock();
   require(dispatched&&hasPending()&&g_entryTestRecoverBindDeferred==1,"original800ms budget retains a coherent device and power pending owner");
   if(change=="pending"){g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](const auto&){return false;});require(!consumePending()&&hasPending()&&binds==0,"pending same-generation deferred owner is held without binding or being lost");settle();require(consumePending()&&!hasPending()&&binds==1,"same owner consumes the deferred bind exactly once after cancellation");}
+  else if(change=="suspend-serial"){
+   ++g_sharedPowerSuspendSerial;
+   require(!consumePending()&&hasPending()&&binds==0,"stale Ready cannot consume deferred bind");
+   g_recoveryResumeCommit.record({fixturePowerGeneration.load(),g_sharedPowerSuspendSerial.load(),++serial});
+   sharedPowerAllowed=false;
+   require(!consumePending()&&hasPending()&&binds==0,"matching commit alone cannot consume while public hardware admission is closed");
+   sharedPowerAllowed=true;
+   require(consumePending()&&!consumePending()&&!hasPending()&&binds==1,"matching admitted Ready consumes parked deferred bind once");
+  }
   else{if(change=="generation")++fixturePowerGeneration;else if(change=="device")++g_rogRemapDevGen;else g_exitRequested=true;require(!consumePending()&&!hasPending()&&binds==0&&g_entryTestRecoverBindDropped==1,"retired deferred owner cannot bind another power or device generation");}
  });
 
@@ -598,6 +770,7 @@ int main(int argc,char** argv){
   ++fixturePowerGeneration;waitEntered=false;const auto next=fixturePowerGeneration.load();std::thread newer([&]{(void)rogRecoverBindSerialized("resume",next,&newDispatched);});require(waitFor([]{return waitEntered.load();}),"new owner enters the same original device wait");
   older.join();newer.join();g_rogRemapBoundaryMx.unlock();
   require(!oldDispatched&&newDispatched&&g_entryTestRecoverBindDeferred==1,"only the current waiter may publish coherent deferred ownership");
+  g_recoveryResumeCommit.record({next,g_sharedPowerSuspendSerial.load(),++serial});
   require(hasPending()&&consumePending()&&!hasPending()&&binds==1,"new request survives old waiter completion and consumes once");
  });
  if(cases.empty()){std::cerr<<"UNKNOWN_INPUT_RESUME_CASE\n";return 2;}

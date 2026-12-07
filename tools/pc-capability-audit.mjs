@@ -72,7 +72,7 @@ const lifecycle = (entry, catalog) => {
 };
 const rows = latest.filter(d => d.instantiable).map(d => {
   const pinned = current.find(x => x.name === d.name);
-  const routes = battery.filter(x => x.identity.deviceClass === d.name).map(r => ({ ...r, uiMinimum: Math.max(50, r.min), uiChoices: r.kind === 'firmware-fixed' ? [80, 100] : Array.from({ length: (100 - Math.max(50, r.min)) / 5 + 1 }, (_, i) => Math.max(50, r.min) + i * 5) }));
+  const routes = battery.filter(x => x.identity.deviceClass === d.name).map(r => ({ ...r, uiMinimum: Math.max(50, r.min), uiChoices: r.choices ?? (r.kind === 'firmware-fixed' ? [80, 100] : Array.from({ length: (100 - Math.max(50, r.min)) / 5 + 1 }, (_, i) => Math.max(50, r.min) + i * 5)) }));
   const batteryGate = chain(d, latest).flatMap(owner => owner.methods.filter(m => m.name === 'IsBatteryProtectionSupported').map(method => ({ owner: owner.name, file: owner.file, line: method.line, constantBooleanReturn: method.constantBooleanReturn, sourceSha256: method.sourceSha256 }))).at(-1);
   // Reviewed HC X1 path: CheckIsBatteryProtectionSupported returns the virtual
   // IsBatteryProtectionSupported result or false; X2/3 explicitly return false.

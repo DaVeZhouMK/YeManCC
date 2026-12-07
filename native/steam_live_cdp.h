@@ -47,6 +47,25 @@ inline bool isRunningLinkRead(const Json& request) {
         steamrequest::classify(operation->get_ref<const std::string&>()).runningLinkRead&&
         flag!=request.end()&&flag->is_boolean()&&flag->get<bool>();
 }
+// Both pieces use the same JSON string encoder as the full packet.
+inline std::string runningLinkPacket(const std::string& arguments, DWORD timeout) {
+    static const std::string prefix = [] {
+        auto script = Json(kScript).dump();
+        script.back() = '(';
+        return R"({"id":1,"method":"Runtime.evaluate","params":{"awaitPromise":true,"expression":)" + script;
+    }();
+    const auto encodedArguments = Json(arguments).dump();
+    const auto timeoutText = std::to_string(timeout);
+    constexpr std::string_view suffix = R"wire()","returnByValue":true,"timeout":)wire";
+    std::string packet;
+    packet.reserve(prefix.size() + encodedArguments.size() - 2 + suffix.size() + timeoutText.size() + 2);
+    packet.append(prefix);
+    packet.append(encodedArguments, 1, encodedArguments.size() - 2);
+    packet.append(suffix);
+    packet.append(timeoutText);
+    packet.append("}}");
+    return packet;
+}
 // One conservative classification for transport failure and its native wrapper.
 // The JS dispose-only branch accepts exactly bool true. A present menuGame
 // remains a possible alias write even when its payload is invalid.
@@ -497,11 +516,13 @@ inline bool isHeldMenuPopupActivation(const Json& request, std::string_view oper
 }
 struct ModeTransportObservation {
     enum class Wait { None, Acquired, Busy, Cancelled };
+    enum class TimeoutStage { None, BeforeDispatch, AfterDispatch };
     Wait wait = Wait::None;
     DWORD waitMs = 0;
     bool rendererBusy = false;
     TransportHolderSample holderAtBusy;
     unsigned sleepInspectExtraSlices = 0;
+    TimeoutStage timeoutStage = TimeoutStage::None;
 };
 inline void appendModeTransportHolder(Json& detail, const ModeTransportObservation& observation) {
     if(observation.wait!=ModeTransportObservation::Wait::Busy)return;
@@ -752,8 +773,26 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         pendingSocket.h = nullptr; // The fully constructed watchdog now owns this socket.
         if (!process.current() || !stillOwned(steam, endpoint, expectedSteamPid)) throw std::runtime_error("live-debug-owner-mismatch");
         std::string message;
-        {
-            std::string expression = std::string(lightGamepadLease ? kLightGamepadScript : operation == "ui.mode.get" ? kUiModeScript : kScript) + "(" + request.dump() + ")";
+        if (!lightGamepadLease && operation == "ui.mode.get" && request.size() == 1 &&
+            request.contains("operation") && request["operation"] == "ui.mode.get") {
+            // Only the parameterless mode read has a generated wire prefix.
+            constexpr auto prefixBytes = sizeof(kUiModePacketPrefix) - 1;
+            message.reserve(prefixBytes + 12); // DWORD decimal plus two closing braces.
+            message.append(kUiModePacketPrefix, prefixBytes);
+            message += std::to_string(finiteRead ? remaining() : 14000);
+            message += "}}";
+        } else if (!lightGamepadLease && runningLinkRead) {
+            const auto arguments = request.dump();
+            message = runningLinkPacket(arguments, finiteRead ? remaining() : 14000);
+        } else {
+            const std::string_view script=lightGamepadLease ? kLightGamepadScript : operation == "ui.mode.get" ? kUiModeScript : kScript;
+            const auto arguments=request.dump();
+            std::string expression;
+            expression.reserve(script.size()+arguments.size()+2);
+            expression.append(script);
+            expression.push_back('(');
+            expression.append(arguments);
+            expression.push_back(')');
             Json::object_t params;
             params["expression"] = std::move(expression);
             params["returnByValue"] = true;
@@ -845,6 +884,10 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         }
     } catch (const std::exception& e) {
         const bool uncertainMutation=sent&&(menuGameMutation(request,readOperation)||!finiteRead||lightGamepadLease||readOperation=="menu.qam.retry");
+        if(modeFacts && !uncertainMutation && std::string_view(e.what())=="live-ui-read-timeout") {
+            using Stage=ModeTransportObservation::TimeoutStage;
+            modeFacts->timeoutStage=sent ? Stage::AfterDispatch : Stage::BeforeDispatch;
+        }
         Json result={{"ok", false}, {"reason", uncertainMutation ? "live-transport-uncertain" : e.what()}, {"mutated", uncertainMutation}, {"requestDispatched",sent}};
         if (!failure.is_null()) result["steamFailure"] = std::move(failure);
         if(!settledNativeReturn.is_null()){

@@ -7,7 +7,7 @@ import { emitNativeEvent } from '@/bridge/ipc';
 import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
 import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
-  requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+  requestSharedPowerLifecycleReconcile, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 // gamepad/engine.ts — 手柄全量导航引擎（对齐 PLAN §五）
 //
 // Native Raw Input/XInput supplies page actions; this module maps those
@@ -85,7 +85,7 @@ let gpSettings: GamepadSettings = {
   openKeyboard: true,
   returnDesktop: true,
   mouseToggle: true,
-  mouseBackend: 'joyxoff',
+  mouseBackend: 'ymcc',
 };
 // 快捷应用「模拟鼠标」开启时：屏蔽内页按键选择/功能（上下导航、A/X），
 // 保留 LR 切页、B 返回和 Y 编辑游戏；只消费统一准入后的鼠标状态。
@@ -342,6 +342,7 @@ if (typeof window !== 'undefined') {
     // re-check it at execution time so a stale semantic action cannot run
     // after ownership has been revoked.
     const admission = inputOwnerRuntime.semanticAction();
+    const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
     const feedbackPresentation = captureKeyFeedbackInputPresentation();
     publishOwnerTrace();
     if (traceable) traceNativeGamepadAction('entry-pass', action, uiSeq, prov, { admissionEpoch: admission.epoch });
@@ -373,6 +374,10 @@ if (typeof window !== 'undefined') {
       }
       if (!engineOpts || testMode) {
         traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'engine-gone-at-exec' });
+        return;
+      }
+      if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== powerScope) {
+        traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'power-scope-changed' });
         return;
       }
       if (isDuplicateUiAction(prov, uiSeq)) {
@@ -592,6 +597,7 @@ function tracePageNavigation(stage: string, dir: -1 | 1, link: NativeUiActionLin
   traceGamepadAdmission(stage, dir < 0 ? 'page-prev' : 'page-next', link ? { ...detail, uiActionLink: link } : detail);
 }
 function navigate(opts: GamepadEngineOptions, dir: -1 | 1, link?: NativeUiActionLink): boolean {
+  const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
   if (offerPageCommand(dir < 0 ? 'page-prev' : 'page-next')) {
     if (link) tracePageNavigation('nav-not-started', dir, link, { gate: 'before-queue', reason: 'page-command-handled' });
     return false;
@@ -602,12 +608,17 @@ function navigate(opts: GamepadEngineOptions, dir: -1 | 1, link?: NativeUiAction
     return false;
   }
   const power = captureKeyFeedbackPower();
-  enqueueGamepadTaskDetached(() => navigateNow(opts, dir, link, power));
+  enqueueGamepadTaskDetached(() => navigateNow(opts, dir, link, power, powerScope));
   return true;
 }
 
 async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: NativeUiActionLink | undefined,
-  power: ReturnType<typeof captureKeyFeedbackPower>) {
+  power: ReturnType<typeof captureKeyFeedbackPower>, powerScope: string | undefined) {
+  const powerCurrent = () => sharedPowerOperationKey(getSharedPowerLifecycle()) === powerScope;
+  if (!powerCurrent()) {
+    if (link) tracePageNavigation('nav-not-started', dir, link, { gate: 'after-queue', reason: 'power-scope-changed' });
+    return;
+  }
   // Fullscreen editors retain controller ownership; LB/RB must not change the underlying page.
   const modalOpen = navigationModalOpen();
   if (modalOpen || document.querySelector('[data-gp-page-lock]')) {
@@ -630,7 +641,7 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: Native
     const result = await opts.router.push(target);
     const arrived = opts.router.currentRoute.value;
     const routerFailure = isNavigationFailure(result) ? result.type : null;
-    const ownsArrival = () => routerFailure === null && target !== cur && !arrived.redirectedFrom &&
+    const ownsArrival = () => powerCurrent() && routerFailure === null && target !== cur && !arrived.redirectedFrom &&
       opts.router.currentRoute.value === arrived && arrived.path === target && browserLoopAllowed() &&
       !navigationModalOpen() && !document.querySelector('[data-gp-page-lock]');
     const focusAtArrival = document.activeElement;
@@ -1266,13 +1277,22 @@ function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
 
 // ── 激活当前焦点 ──
 function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void) {
+  const el = document.activeElement as HTMLElement | null;
   const modal = topGamepadModal(document);
   const dropdown = openGamepadDropdown(modal);
+  // A synchronous callback can hand off focus or open a different layer.
+  // The new target must wait for a fresh press.
+  const stillOwnsPress = () => {
+    if (document.activeElement !== el || topGamepadModal(document) !== modal) return false;
+    const current = openGamepadDropdown(modal);
+    return current?.trigger === dropdown?.trigger && current?.menu === dropdown?.menu;
+  };
   keepFanNodeEditorIn(modal, !!dropdown);
   keepSliderEditIn(modal, !!dropdown);
-  if (!dropdown && (!modal || modal.contains(document.activeElement)) &&
-      !document.activeElement?.closest(GAMEPAD_DROPDOWN_MENU) && offerPageCommand('confirm')) return;
-  const el = document.activeElement as HTMLElement | null;
+  if (!stillOwnsPress()) return;
+  if (!dropdown && (!modal || modal.contains(el)) && !el?.closest(GAMEPAD_DROPDOWN_MENU)) {
+    if (offerPageCommand('confirm') || !stillOwnsPress()) return;
+  }
   if (dropdown && (!el || !dropdown.menu.contains(el) || !el.matches(FOCUSABLE) || !isGamepadFocusCandidate(el))) {
     // The press cannot activate either the underlay or the recovered option.
     if (el !== dropdown.trigger) {

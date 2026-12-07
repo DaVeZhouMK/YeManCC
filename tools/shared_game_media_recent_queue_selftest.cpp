@@ -77,7 +77,12 @@ int wmain(int argc,wchar_t** argv){try{
  check(Limits{}.recheck==20000,"recovery is 20 seconds");check(Limits{}.startup==30000,"startup remains protected for 30 seconds");
  {
   Queue q(root/L"order");Json targets=Json::array();for(int id=1;id<=12;++id)targets.push_back(target(id,id*10,id%2?1:2,id%2?"steam-native":"ymcc-confirmed"));targets.push_back(target(570,99999,0,"popular"));q.enqueue(targets);
-  check(!q.document()["jobs"].contains("steam-570"),"popular feed cannot enqueue work");check(q.document()["maxParallel"]==10,"ten slots are saved");auto token=q.start();Json claims=Json::array();
+  check(!q.document()["jobs"].contains("steam-570"),"popular feed cannot enqueue work");check(q.document()["maxParallel"]==10,"manual ceiling remains saved");
+  auto token=q.start();const auto first=q.claim(token);
+  check(first.value("appId",0)==12&&q.snapshot()["activeCount"]==1&&q.claim(token).is_null(),"automatic session cannot claim a second game under the legacy ten-lane setting");
+  q.result(token,stringField(first,"key"),false,"media-http-503");const auto next=q.claim(token);
+  check(next.value("appId",0)==11&&q.snapshot()["activeCount"]==1,"automatic retry backoff leaves the one lane available for the next game");
+  q.end(token,"paused");q.requestSupplement(true);q.inventoryReady(q.document().value("inventoryRequestId",std::string{}));token=q.start();Json claims=Json::array();
   for(int n=0;n<10;++n){auto row=q.claim(token);check(row.value("appId",0)==12-n,"recent order ignores native/confirmed source");claims.push_back(row);}
   check(q.snapshot()["activeCount"]==10,"ten independent items admitted");check(q.claim(token).is_null(),"eleventh claim cannot exceed cap");q.result(token,claims[0]["key"],true);q.enqueue(Json::array({target(99,9999,2,"ymcc-confirmed")}));check(q.claim(token).value("appId",0)==99,"new recent game takes freed slot without stopping other work");check(q.snapshot()["activeCount"]==10,"other active transfers preserved");q.end(token,"completed");
  }
@@ -97,7 +102,7 @@ int wmain(int argc,wchar_t** argv){try{
   auto job=q.document()["jobs"][key];check(job.value("autoStopped",false)&&job["attempts"]==2,"cumulative time budget stops before third attempt");check(job["automaticElapsedMs"]==automaticGameMs,"six minutes is the cumulative active budget");check(q.delay()<0,"time budget exhaustion leaves no retry timer");q.end(token,"completed");
  }
  {
-  Queue q(root/L"isolated-watchdog");q.enqueue(Json::array({target(401,200),target(402,100)}));auto token=q.start();auto failed=claimKey(q,token),healthy=claimKey(q,token);q.recover(token,"worker-stalled",failed);auto d=q.document();check(d["jobs"][failed]["attempts"]==1,"watchdog charges failed lane");check(d["jobs"][healthy]["attempts"]==0&&d["jobs"][healthy]["state"]=="pending","healthy interrupted lane retains budget");
+  Queue q(root/L"isolated-watchdog");q.enqueue(Json::array({target(401,200),target(402,100)}));q.requestSupplement(true);q.inventoryReady(q.document().value("inventoryRequestId",std::string{}));auto token=q.start();auto failed=claimKey(q,token),healthy=claimKey(q,token);q.recover(token,"worker-stalled",failed);auto d=q.document();check(d["jobs"][failed]["attempts"]==1,"watchdog charges failed lane");check(d["jobs"][healthy]["attempts"]==0&&d["jobs"][healthy]["state"]=="pending","healthy interrupted lane retains budget");
  }
  {
   Queue q(root/L"no-material");q.enqueue(Json::array({target(501,100)}));auto token=q.start();auto key=claimKey(q,token);q.result(token,key,true,"no-dynamic-video");check(q.document()["jobs"][key].value("autoStopped",false),"confirmed no-material game stops automatic attempts");check(q.delay()<0,"no daily rescan for absent video");q.enqueue(Json::array({target(501,999)}));check(q.document()["jobs"][key].value("autoStopped",false),"recency does not undo no-material stop");q.end(token,"completed");

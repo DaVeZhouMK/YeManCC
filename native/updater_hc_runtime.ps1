@@ -186,9 +186,10 @@ function Remove-YmccSupersededHcRuntimes([string]$PowerControl,[string]$CurrentI
     $pc=[IO.Path]::GetFullPath($PowerControl).TrimEnd('\');$root=Join-Path $pc 'handheldcompanion-runtime'
     if(!(Test-Path -LiteralPath $root -PathType Container)){return}
     if((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'HC_RUNTIME_ROOT_REPARSE_POINT'}
-    $retiredCount=0
-    foreach($directory in @(Get-ChildItem -LiteralPath $root -Directory -Force)){
+    $retiredCount=0;$failedCount=0;$firstFailure=$null
+    foreach($directory in @(Get-ChildItem -LiteralPath $root -Directory -Force | Sort-Object Name)){
         if($directory.Name -ieq $CurrentId -or $directory.Name -notmatch '^(YMCC-|HC-)[A-Za-z0-9_.-]+$'){continue}
+        try {
         $manifestPath=Join-Path $directory.FullName 'HandheldCompanion.runtime.json'
         if(!(Test-Path -LiteralPath $manifestPath -PathType Leaf) -or (Get-Item -LiteralPath $manifestPath).Length -gt 4194304){continue}
         Assert-YmccHcTree $directory.FullName
@@ -213,5 +214,11 @@ function Remove-YmccSupersededHcRuntimes([string]$PowerControl,[string]$CurrentI
             }
             throw
         }
+        } catch {
+            $failedCount++
+            if(!$firstFailure){$firstFailure=$_.Exception.Message}
+            if($_.Exception.Message -ceq 'HC_RUNTIME_CLEANUP_BUDGET_EXHAUSTED'){break}
+        }
     }
+    if($failedCount){throw ('HC_RUNTIME_CLEANUP_INCOMPLETE: '+$failedCount+'; '+$firstFailure)}
 }

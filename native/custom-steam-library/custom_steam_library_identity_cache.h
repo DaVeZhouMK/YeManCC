@@ -384,7 +384,7 @@ inline std::wstring nonce() {
     unsigned char bytes[16]{}; need(BCryptGenRandom(nullptr, bytes, sizeof bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0, "identity-entropy-failed");
     std::wstring result; for (const auto byte : bytes) { result += L"0123456789abcdef"[byte >> 4]; result += L"0123456789abcdef"[byte & 15]; } return result;
 }
-inline void commit(const fs::path& file, const Snapshot& before, const Json& value, bool preserveCorrupt, const std::function<void()>& observationGuard) {
+inline void commit(const fs::path& file, const Snapshot& before, const Json& value, bool preserveCorrupt, const std::function<void()>& observationGuard, const std::function<void()>& beforePublish = {}) {
     ancestry(file); std::error_code error; fs::create_directories(ioPath(file.parent_path()), error); need(!error, "identity-directory-unavailable"); ancestry(file);
     const auto bytes = value.dump(2); need(bytes.size() <= byteLimit, "identity-write-too-large");
     const auto stage = file.parent_path() / (L".identity-next-" + nonce());
@@ -399,6 +399,7 @@ inline void commit(const fs::path& file, const Snapshot& before, const Json& val
         const auto staged = readSnapshot(stage); need(staged.parsed && staged.value == value && staged.bytes == bytes, "identity-stage-readback-failed");
         observationGuard();
         need(sameSnapshot(before, readSnapshot(file)), "identity-concurrent-cache-change");
+        if (beforePublish) beforePublish();
         if (preserveCorrupt && before.exists) {
             const auto backup = file.parent_path() / (L".identity-corrupt-" + nonce());
             need(MoveFileExW(ioPath(file).c_str(), ioPath(backup).c_str(), MOVEFILE_WRITE_THROUGH) != FALSE, "identity-preserve-failed");

@@ -44,7 +44,7 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
   document.boot=mode;document.current=mode;document.revision=7;
   const value=structuredClone(defaults);value.screenTouchpads=structuredClone(bank);value.input.startupObservedBoot='file-fixture-boot-1';
   value.extensions={...value.extensions,peerExtension:{retained:true},bootModes:document};
-  const args={profiles:Object.fromEntries(Object.keys(bank.profiles).map(persona=>[persona,{transparency:65}])),expectedProfiles:structuredClone(bank.profiles),origin:'boot-mode',bootContext:{boot:'file-fixture-boot-1',mode,revision:7,input:structuredClone(value.input),extensions:{bootModes:structuredClone(document)}}};
+  const args={profiles:Object.fromEntries(Object.keys(bank.profiles).map(persona=>[persona,{transparency:65}])),expectedProfiles:structuredClone(bank.profiles),origin:'boot-mode',bootContext:{boot:'file-fixture-boot-1',mode,revision:7,input:structuredClone(value.input),extensions:{bootModes:structuredClone(document)}},powerScope:[4,7,11]};
   const controls={active:-1};mutate?.({value,args,controls});
   const before=JSON.stringify(value,null,2);fs.writeFileSync(file,before);
   const receipt=await native.invoke(file,{operation:'touchProfiles',args,controls});
@@ -101,6 +101,15 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
  for(const field of ['bootModesAppliedBoot','bootModesActiveBoot','bootModesStartupResult'])await one('changed ownership '+field+' after request capture refuses the whole bank','xbox',({value})=>{
   value.extensions[field]=field==='bootModesStartupResult'?{schema:1,boot:'new-result',mode:'xbox',sourceRevision:7,revision:8,status:'partial',applied:[],skipped:[],pending:[]}: 'new-owner-boot';
  },rejected);
+ const markers={bootModesDeferredBoot:'deferred-boot',bootModesGlobalClaimBoot:'claim-boot',bootModesIdentityMigration:{from:'old',to:'new'}};
+ for(const field of [null,...Object.keys(markers)])await one(field?'changed startup marker '+field+' refuses the touch bank':'unchanged startup markers allow the touch bank','xbox',({value,args})=>{
+  Object.assign(args.bootContext.extensions,structuredClone(markers));
+  Object.assign(value.extensions,structuredClone(markers));
+  if(field)delete value.extensions[field];
+ },context=>{
+  if(field){rejected(context);assert.equal(context.receipt.result.reason,'boot-mode-context-changed');}
+  else committed(context);
+ });
  await one('same input ACK progress does not cancel the owned touch bank','steam',({value})=>{Object.assign(value.input,{appliedRevision:value.input.revision,appliedConfigHash:'fixture-proof',pendingConfigHash:'fixture-proof',hostAcknowledgedRevision:value.input.revision,hostAcknowledgedConfigHash:'fixture-proof',applyStatus:'active'});},context=>{committed(context);assert.equal(context.saved.input.hostAcknowledgedConfigHash,'fixture-proof');});
  await one('unrelated settings change remains outside touch ownership','global',({value})=>{value.extensions.peerExtension.current='retained-new-value';},context=>{committed(context);assert.equal(context.saved.extensions.peerExtension.current,'retained-new-value');});
  await one('reordered current mode object remains the same touch owner','global',({value})=>{value.extensions.bootModes=Object.fromEntries(Object.entries(value.extensions.bootModes).reverse());},committed);
@@ -115,6 +124,18 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
  for(const change of ['active-profile','teardown','configuration','deck-output'])await one('owner observation changed during configure '+change+' cannot acknowledge the old request','steam',({args,controls})=>{controls.active=change==='deck-output'?1:0;controls.afterConfigure=change;if(change==='deck-output'){controls.steamDeckAvailable=true;args.profiles.steamdeck={transparency:65,masterEnabled:true,enabled:true,layout:'dual',leftMode:'steamdeck',rightMode:'steamdeck'};}},context=>{committed(context);assert.equal(context.receipt.result.ok,false);assert.equal(context.receipt.result.activeApplication,'pending');});
  for(const mode of model.BOOT_MODE_IDS)await one('ordinary whole-bank save projects only user fields into global in the same commit',mode,({args,value})=>{delete args.origin;delete args.bootContext;value.extensions.bootModesClaimWriteId='fixture-claim-current';value.extensions.bootModes.global.touch.profiles.disabled.scale=135;},context=>{committed(context);const before=context.value.extensions.bootModes,after=context.saved.extensions.bootModes;for(const persona of Object.keys(bank.profiles))assert.equal(after.global.touch.profiles[persona].transparency,65);assert.equal(after.global.touch.profiles.disabled.scale,135);assert.deepEqual(after.scenes,before.scenes);assert.deepEqual(context.saved.extensions.peerExtension,context.value.extensions.peerExtension);assert.equal(context.saved.extensions.bootModesClaimWriteId,context.value.extensions.bootModesClaimWriteId);});
  for(const [persona,patch]of [['disabled',{leftMode:'steamdeck'}],['elite',{singleMode:'dualsense'}],['disabled',{specialMask:3}],['elite',{rearMask:1}]])await one('inactive '+persona+' still rejects unsupported static persona mapping '+JSON.stringify(patch),'global',({args})=>{Object.assign(args.profiles[persona],patch);},context=>{rejected(context);assert.equal(context.receipt.result.reason,'persona-mapping-not-supported');});
+ for(const kind of ['missing','older','powerClosed','retireBeforeReplace','retireAfterCommit','duringConfigure'])await one('shared power '+kind,'global',({args,controls})=>{
+  controls.active=0;
+  if(kind==='missing')delete args.powerScope;
+  else if(kind==='older')args.powerScope=[4,7,10];
+  else if(kind==='duringConfigure')controls.afterConfigure='power';
+  else controls[kind]=true;
+ },context=>{
+  const {receipt}=context;
+  if(kind==='retireAfterCommit'||kind==='duringConfigure')committed(context);else rejected(context);
+  assert.equal(receipt.result.ok,false);assert.equal(receipt.result.reason,'touchpad-power-expired');
+  assert.equal(receipt.runtime.appliedProfile,kind==='duringConfigure'?0:-1);assert.deepEqual(receipt.events,[]);
+ });
  assert(!(selection.from!==undefined&&selection.only!==undefined),'Choose touch-profile exact cases or continuation');
  const names=scenarios.map(row=>row.key);assert.equal(new Set(names).size,names.length,'Duplicate original touch-profile key');
  const start=selection.from===undefined?0:names.indexOf(selection.from);assert(start>=0,'Unknown exact touch-profile continuation');
@@ -129,14 +150,25 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
  * existing native-touch scope, never substituted by this IPC transport port. */
 export async function productionTouchBridge(out){
  const esbuild=require('esbuild'),file=path.join(out,'touch-production-wire.mjs');
- const result=await esbuild.build({entryPoints:[path.join(repo,'src/bridge/screenTouchpads.ts')],bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'touch-owned-ipc-port',setup(build){build.onResolve({filter:/^\.\/ipc$/},args=>args.importer.endsWith('screenTouchpads.ts')?{path:'ipc',namespace:'touch-wire'}:undefined);build.onLoad({filter:/.*/,namespace:'touch-wire'},()=>({contents:'export const isNativeRuntime=true;export const invoke=(op,args)=>globalThis.__bootTouchWire.invoke(op,args);',loader:'js'}));}}]});
+ const result=await esbuild.build({stdin:{contents:`export * from './src/bridge/screenTouchpads';
+ export {onSharedPowerLifecycle,beginSharedPowerLifecycleReadback} from './src/bridge/powerLifecycleState';
+ export {project} from 'touch-test-port';`,resolveDir:repo},bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'touch-owned-ipc-port',setup(build){
+  build.onResolve({filter:/^touch-test-port$|^\.\/ipc$/},args=>args.path==='touch-test-port'||/[/\\](screenTouchpads|powerLifecycleState)\.ts$/.test(args.importer)?{path:'ipc',namespace:'touch-wire'}:undefined);
+  build.onLoad({filter:/.*/,namespace:'touch-wire'},()=>({contents:`export const isNativeRuntime=true;
+   const listeners=new Map();let state={phase:'ready',known:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:19,hardwareWritesAllowed:true,notificationPending:false};
+   export const on=(name,cb)=>{listeners.set(name,cb);return()=>listeners.delete(name);};
+   export const project=(patch,emit=true)=>{state={...state,...patch};if(emit)listeners.get('power.lifecycleChanged')?.(structuredClone(state));return structuredClone(state);};
+   export const invoke=(op,args)=>op==='power.lifecycle'?Promise.resolve(structuredClone(state)):globalThis.__bootTouchWire.invoke(op,args);`,loader:'js'}));
+ }}]});
  fs.writeFileSync(file,result.outputFiles[0].text,{flag:'wx'});const bridge=await import(pathToFileURL(file));
  const inputs=evidenceInputs(result.metafile);assert(inputs.includes('touch-wire:ipc'),'Missing explicit IPC transport port');
  const sourceHashes=fingerprints([...inputs.filter(name=>name!=='touch-wire:ipc'),'tools/boot_modes_fixture/touchProfilesFileCases.mjs']);
- return {bridge,sourceHashes};
+ const stopPower=bridge.onSharedPowerLifecycle(()=>{}, {observeNotificationSequence:true,observeSuspendSerial:true});
+ await new Promise(resolve=>setImmediate(resolve));
+ return {bridge,sourceHashes,stopPower};
 }
 export async function runTouchProfileFrontendWire(out){
- const esbuild=require('esbuild'),{bridge,sourceHashes}=await productionTouchBridge(out),seedDirectory=path.join(out,'wire-seed');fs.mkdirSync(seedDirectory);
+ const esbuild=require('esbuild'),{bridge,sourceHashes,stopPower}=await productionTouchBridge(out),seedDirectory=path.join(out,'wire-seed');fs.mkdirSync(seedDirectory);
  const runtime=await runtimeBundle(seedDirectory),rows=[];
  const before=globalThis.__bootTouchWire;let call,release,count=0;
  globalThis.__bootTouchWire={invoke(op,args){count++;call={op,args:structuredClone(args)};return new Promise(resolve=>release=resolve);}};
@@ -147,6 +179,7 @@ export async function runTouchProfileFrontendWire(out){
    const patch={disabled:{transparency:65}},expected={disabled:{transparency:80}},original=structuredClone(context),start=count;
    const pending=bridge.screenTouchpadsSaveProfiles(patch,expected,context);
    assert.equal(count,start+1);assert.equal(call.op,'screenTouchpads.saveProfiles');assert.equal(call.args.origin,'boot-mode');assert.deepEqual(call.args.bootContext,original);
+   assert.deepEqual(call.args.powerScope,[4,7,11]);
    context.input.revision++;context.extensions.bootModes.revision++;patch.disabled.transparency=1;expected.disabled.transparency=2;
    assert.deepEqual(call.args.bootContext,original);assert.equal(call.args.profiles.disabled.transparency,65);assert.equal(call.args.expectedProfiles.disabled.transparency,80);
    release({ok:true,settingsSaved:true,reason:'saved',activeApplication:'not-requested',applicationConfirmed:false});assert.equal((await pending).settingsSaved,true);
@@ -154,16 +187,28 @@ export async function runTouchProfileFrontendWire(out){
   }
   const pending=bridge.screenTouchpadsSaveProfiles({disabled:{transparency:65}},{disabled:{transparency:80}});assert.equal('origin' in call.args,false);assert.equal('bootContext' in call.args,false);release({ok:true,settingsSaved:true,reason:'saved'});await pending;
   const beforeInvalid=count;await assert.rejects(()=>bridge.screenTouchpadsSaveProfiles({disabled:{transparency:65}},{disabled:{transparency:80}},{boot:'fixture',mode:'global',revision:7,input:{revision:-1},extensions:{bootModes:{schema:1}}}),/INVALID_BOOT_PREFERENCE_CONTEXT/);assert.equal(count,beforeInvalid);
+  const oldKey=bridge.screenTouchpadWriteKey();
+  const oldWrite=bridge.screenTouchpadsSet({scale:115},'disabled');
+  assert.equal(call.op,'screenTouchpads.set');assert.deepEqual(call.args.powerScope,[4,7,11]);
+  const accept=bridge.beginSharedPowerLifecycleReadback({confirmReady:true});
+  accept(bridge.project({hardwareWritesAllowed:false},false));
+  assert.throws(()=>bridge.screenTouchpadWriteKey(),/尚未就绪/);
+  bridge.project({hardwareWritesAllowed:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.notEqual(bridge.screenTouchpadWriteKey(),oldKey);
+  release({ok:true,settingsSaved:true});await assert.rejects(oldWrite,/未确认/);
+  await assert.rejects(()=>bridge.screenTouchpadsSaveProfiles({disabled:{transparency:65}},{disabled:{transparency:80}},undefined,oldKey),/旧触摸板修改/);
+  assert.equal(count,beforeInvalid+1);
   const current=fingerprints(Object.keys(sourceHashes));assert.deepEqual(current,sourceHashes);
-  const summary={rows,ordinaryPayloadUnchanged:true,invalidOwnerRejectedBeforeIpc:true,actualBridge:true,nativeRequests:0,sourceHashes};
+  const summary={rows,ordinaryPayloadOmitsBootContext:true,invalidOwnerRejectedBeforeIpc:true,actualBridge:true,expiredSameStampReceiptRejected:true,oldBatchNotDispatched:true,nativeRequests:0,sourceHashes};
   fs.writeFileSync(path.join(out,'touch-production-wire.json'),JSON.stringify(summary,null,2),{flag:'wx'});return summary;
- }finally{globalThis.__bootTouchWire=before;esbuild.stop();}
+ }finally{stopPower();globalThis.__bootTouchWire=before;esbuild.stop();}
 }
 
 /** Original boot producer -> actual serializer -> native configuration IPC.
  * Other feature owners remain the existing isolated fixture endpoints. */
 export async function runTouchProfileProducerCases(native,out,assertions,selection={}){
- const {createDiskRuntime}=await import('./diskSettings.mjs'),{bridge,sourceHashes}=await productionTouchBridge(out),rows=[];
+ const {createDiskRuntime}=await import('./diskSettings.mjs'),{bridge,sourceHashes,stopPower}=await productionTouchBridge(out),rows=[];
  const modes=['global','xbox','steam','xbox-steam'];
  const original=modes.flatMap(mode=>['current','late-input','late-claim','active','pending','retired-reply'].map(kind=>({mode,kind,name:mode+'/'+kind,restore:false})));
  const cases=[...original,...modes.flatMap(mode=>['current','active','pending','retired-reply'].map(kind=>({mode,kind,name:mode+'/startup-'+kind,restore:true})))];
@@ -259,5 +304,5 @@ export async function runTouchProfileProducerCases(native,out,assertions,selecti
   assert.deepEqual(fingerprints(Object.keys(sourceHashes)),sourceHashes);
   fs.writeFileSync(path.join(out,'touch-production-integration.json'),JSON.stringify({rows,actualRows:rows.length,sourceHashes},null,2),{flag:'wx'});
   return {actualProducerRows:rows.length,actualSerializedNativeIpc:true,actualRepositoryAndFiles:true,physicalInput:false};
- }finally{globalThis.__bootTouchWire=prior;}
+ }finally{stopPower();globalThis.__bootTouchWire=prior;}
 }

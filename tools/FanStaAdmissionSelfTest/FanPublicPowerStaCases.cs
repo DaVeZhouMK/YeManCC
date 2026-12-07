@@ -171,6 +171,8 @@ public class FanPublicPowerScopePort : DispatchProxy, IDisposable
     public object Purpose { get; private set; } = null!;
     public int Disposals { get; private set; }
     public int Settlements { get; private set; }
+    public bool AllowSettlement { get; set; }
+    public object Binding => binding!;
     public int CurrentCalls { get; private set; }
     public Action? BeforeCurrent { get; set; }
     public bool HandlesClosed => revoked?.SafeWaitHandle.IsClosed == true && exited?.SafeWaitHandle.IsClosed == true;
@@ -219,7 +221,17 @@ public class FanPublicPowerScopePort : DispatchProxy, IDisposable
             case "Current": CurrentCalls++; BeforeCurrent?.Invoke(); return Disposals == 0 && !revoked!.WaitOne(0) && !exited!.WaitOne(0) && Equals(arguments![0], Purpose);
             case "CancelLocal": Revoke(); return null;
             case "TryReadCurrent": arguments![0] = binding!.GetType().GetField("Captured")!.GetValue(binding); return Disposals == 0;
-            case "TryCreateSettlement": Settlements++; arguments![2] = Activator.CreateInstance(host!.GetType("YeManCC.SharedSleepPower.RemotePowerSettlementV1", true)!); return false;
+            case "TryCreateSettlement":
+                Settlements++;
+                var receipt = Activator.CreateInstance(host!.GetType("YeManCC.SharedSleepPower.RemotePowerSettlementV1", true)!)!;
+                arguments![2] = receipt;
+                if (!AllowSettlement) return false;
+                void SetReceipt(string name, object? value) => receipt.GetType().GetField(name)!.SetValue(receipt, value);
+                SetReceipt("Size", 80U); SetReceipt("Version", 1U);
+                foreach (var name in new[] { "Scope", "Request", "Provider", "Consumer" })
+                    SetReceipt(name, Binding.GetType().GetField(name)!.GetValue(Binding));
+                SetReceipt("Outcome", arguments[0]); SetReceipt("Flags", arguments[1]);
+                return true;
             case "Dispose": ReleasePort(); return null;
             default: throw new NotSupportedException(method.Name);
         }

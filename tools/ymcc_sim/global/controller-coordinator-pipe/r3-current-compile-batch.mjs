@@ -55,14 +55,30 @@ export function beginCurrentCompileBatch({layout,actualToolFiles,receiptDirector
  }
  const tools=actualToolFiles.map(file=>{need(path.isAbsolute(file)&&fs.lstatSync(file).isFile()&&!fs.lstatSync(file).isSymbolicLink(),'ACTUAL_REGULAR_TOOL_FILE_REQUIRED');return {path:file,sha256:hash(file),bytes:fs.statSync(file).size};});
  const source=currentProof??sourceAuthority(layout),node=nodeTools(layout);
+ verifyActualTools(tools);
+ const profile=layout.managedInputContract===TERMINAL_SHARED_INPUT_POWER_MANAGED_CONTRACT&&tools.find(row=>same(row.path,path.join(layout.primaryRoot,'tools/input_coordinator_terminal29_source_profile.mjs')));
+ const witness=profile&&(()=>{
+  need(profile.bytes<=1024*1024,'SOURCE_PROFILE_WITNESS_TOO_LARGE');
+  const bytes=fs.readFileSync(profile.path);
+  need(bytes.length===profile.bytes&&sha(bytes)===profile.sha256,'ACTUAL_TOOL_CHANGED:'+profile.path);
+  return {bytes,record:{original:profile.path,path:path.join(receiptDirectory,'terminal29-source-profile.witness'),sha256:profile.sha256}};
+ })();
  fs.mkdirSync(receiptDirectory,{recursive:true});
- writeAuthorityReceipt(receiptDirectory,'before',{source,nodeTools:node,actualTools:tools,fullSourceVerificationCalls:1,sourceApprovalGranted:false,...mode});
+ if(witness)fs.writeFileSync(witness.record.path,witness.bytes,{flag:'wx'});
+ writeAuthorityReceipt(receiptDirectory,'before',{source,nodeTools:node,actualTools:tools,fullSourceVerificationCalls:1,sourceApprovalGranted:false,...(witness?{compileProfileWitness:witness.record}:{}),...mode});
  const token=Object.freeze({kind:'CURRENT_CAPTURE_COMPILE_ONLY_IN_PROCESS_CAPABILITY'});
  active.set(token,{layout:structuredClone(layout),actualTools:tools,receiptDirectory,source,nodeTools:node,requireCurrentSource,parallelSource,fullSourceVerificationCalls:1,memberAdmissions:0,closed:false});
  return token;
  }
 }
-function verifyActualTools(rows){for(const row of rows)need(hash(row.path)===row.sha256,'ACTUAL_TOOL_CHANGED:'+row.path);}
+function verifyActualTools(rows){
+ const changed=[];
+ for(const row of rows){
+  try{if(hash(row.path)!==row.sha256)changed.push(row.path);}
+  catch(error){changed.push(row.path+' ('+(error.code??error.name)+')');}
+ }
+ need(changed.length===0,'ACTUAL_TOOL_CHANGED:'+changed.join('\n'));
+}
 export function requireCurrentCompileBatch(token,{sourceRoot,output,memberAdmission=false}={}){const state=active.get(token);need(state&&!state.closed,'LIVE_BRANDED_BATCH_REQUIRED');if(sourceRoot)need(same(sourceRoot,state.layout.sourceRoot),'SOURCE_ROOT_DIFFERS');if(output)outputRequired(state.layout,output);verifyActualTools(state.actualTools);if(memberAdmission)state.memberAdmissions++;return structuredClone(state.layout);}
 export function verifyCurrentManagedSourceRows(value,sourceRoot,{batchAuthority}={}){const layout=requireCurrentCompileBatch(batchAuthority,{sourceRoot,memberAdmission:true}),rows=value?.inputBindings?.sources;const contract=managedCompileContract(layout.managedInputContract);if(contract.id===LEGACY_MANAGED_CONTRACT)need(rows?.length===21&&new Set(rows.map(r=>r.relative)).size===21,'EXACT21_MANAGED_INPUTS_REQUIRED');else validateManagedCompileRows(rows,contract.id);verifyManagedDecoderCompileEvidence(value,contract.id,layout.authorizedBuildRoot);const mapped=[];for(const row of rows){const expected=layout.expectedManagedSources.find(r=>r.relative===row.relative);need(expected&&row.sha256===expected.sha256&&same(row.path,path.join(sourceRoot,row.relative))&&within(layout.authorizedBuildRoot,row.snapshot),'EXACT_CURRENT_MANAGED_MEMBER_REQUIRED');need(hash(row.path)===row.sha256&&hash(row.snapshot)===row.sha256,'CURRENT_MANAGED_INPUT_CHANGED:'+row.relative);mapped.push({relative:row.relative,currentPath:path.join(sourceRoot,row.relative),actualOriginalPath:row.path,actualSnapshot:row.snapshot,sha256:row.sha256});}return mapped;}
 export function finishCurrentCompileBatch(token){
@@ -71,7 +87,7 @@ export function finishCurrentCompileBatch(token){
   requireCurrentCompileBatch(token);state.fullSourceVerificationCalls++;
   const source=sourceAuthority(state.layout,state.parallelSource);
   if(state.parallelSource)return source.then(proof=>{
-   layoutRequired(state.layout);outputRequired(state.layout,state.receiptDirectory);verifyActualTools(state.actualTools);
+   layoutRequired(state.layout);outputRequired(state.layout,state.receiptDirectory);
    return publish(proof);
   });
   return publish(source);
@@ -80,6 +96,7 @@ export function finishCurrentCompileBatch(token){
  function publish(source){
   const node=nodeTools(state.layout);
   need(node.graphSha256===state.nodeTools.graphSha256,'BATCH_NODE_GRAPH_DRIFT');
+  verifyActualTools(state.actualTools);
   const drift=state.requireCurrentSource&&source.isCurrent!==true;
   const result={status:drift?'CURRENT_SOURCE_DRIFT_AFTER_COMPILE':'AUTHORITY_STABLE',source,nodeTools:node,actualTools:state.actualTools,fullSourceVerificationCalls:state.fullSourceVerificationCalls,memberAdmissions:state.memberAdmissions,managedMemberAdmissionFullTreeScans:0,sourceApprovalGranted:false,currentConsumerAccepted:false,scope:'Explicit full current capture compile-only authority; no target execution',...(state.parallelSource?{sourceVerificationMode:'parallel-primary-and-copy'}:{})};
   writeAuthorityReceipt(state.receiptDirectory,'after',result);

@@ -49,7 +49,7 @@ if($LASTEXITCODE -ne 0){throw ('Fan keepalive fixture compile failed; see '+(Joi
 & node (Join-Path $PSScriptRoot 'fan_keepalive_transport_selftest.mjs') $fanEvidence 'CONTROL' @($(if($SharedPowerOnly){'--shared-power-only'})) *> (Join-Path $fanEvidence 'CONTROL.out')
 if($LASTEXITCODE -ne 0){throw ('Fan keepalive transport gate failed; see '+(Join-Path $fanEvidence 'CONTROL.out'))}
 $fanResult=Get-Content -LiteralPath (Join-Path $fanEvidence 'CONTROL.json') -Raw | ConvertFrom-Json
-$expectedCases=if($SharedPowerOnly){6}else{25}
+$expectedCases=if($SharedPowerOnly){6}else{29}
 if(-not $fanResult.ok -or $fanResult.cases -ne $expectedCases){throw 'Fan keepalive transport gate is incomplete'}
 if((Get-FileHash -LiteralPath $fanSourcePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $fanSourceHash -or (Get-FileHash -LiteralPath $fanHeaderPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $fanHeaderHash){throw 'Source/transport changed while validating; result needs rebinding'}
 foreach($name in $fanAdditionalHeaders.Keys){if((Get-FileHash -LiteralPath (Join-Path $fanProject ('native/'+$name))).Hash.ToLowerInvariant() -ne $fanAdditionalHeaders[$name]){throw ('Fan additional transport input changed: '+$name)}}

@@ -72,9 +72,19 @@ static DWORD GetLastError(){return fixtureLastError;}static void SetLastError(DW
 static std::wstring yemancc_data_dir(){return L"fixture";}static std::string nativeLifecycleTimestamp(){return "fixture-time";}
 static bool sgWriteFileAtomic(const std::wstring& p,const std::string& body){++fixtureWrites;fixtureLastError=99;if(!fixtureWriteOk)return false;fixtureFiles[p]=body;return true;}
 // @@SOURCE@@
+static unsigned fixturePublication=1;
+static bool fixtureAdmitted=true;
+struct PowerPolicyWriteScope {
+ unsigned publication=fixturePublication;
+ bool publicationCurrent()const{return fixtureAdmitted&&publication==fixturePublication;}
+};
 // @@PROBE@@
+static json inputCaptureWindowsSourceProbeRequest(){return inputCaptureWindowsSourceProbeRequest(PowerPolicyWriteScope{});}
 // Qualification behavior is composed in the dedicated selection fixture.
 static json inputCaptureWindowsSourceEligibilityStatus(){return {{"scope","qualification-fixture-not-run"}};}
+static json inputCaptureSensorApiInventoryStatus(){return json::object();}
+static json inputCaptureWindowsProcessingReceiptSnapshot(){return json::object();}
+static json inputCaptureWindowsSourceSelectionStatus(){return json::object();}
 // @@EXPORT@@
 static void prepareProbe(){fixtureAfterInventoryQueryHook={};fixtureMetaHook={};reset();fixtureHandlers.clear();fixtureNextToken=0;openCalls=subscribeCalls=unsubscribeCalls=pumpCalls=currentReads=intervalWrites=0;fixtureReportInterval=16;fixtureReadingTransform=0;fixtureFrameFailure=false;fixtureNullReading=false;fixtureGetterHook={};fixtureThreadAlive=fixtureWakeSuccess=g_inputCaptureReady=true;fixtureDuplicate=fixtureBadNumeric=fixtureWrongId=false;fixtureOpenHook={};fixturePumpHook={};fixtureOpenErrors.clear();fixtureLastError=71;fixtureWriteOk=true;fixtureWrites=0;fixtureFiles.clear();g_powerLifecycle=PowerLifecycle::Ready;g_windowsSourceProbeHistory.clear();g_windowsSourceProbePending.reset();g_windowsSourceProbeBusy=false;g_windowsSourceProbeNextId=0;inputCaptureWindowsProbeSetStaOpen(true);inputCaptureObserveWindowsInventory(ticket());}
 static json runProbe(){const auto owner=g_inputCaptureSink;const auto selected=fixtureMeta;const auto beforeSamples=owner->samples;const auto ack=inputCaptureWindowsSourceProbeRequest();check(ack.value("ok",false),"request accepted with current qualified metadata");if(!ack.value("ok",false))return json::object();inputCaptureRunWindowsSourceProbe();const auto status=inputCaptureWindowsSourceProbeStatus();check(!g_windowsSourceProbeBusy&&fixtureHandlers.empty()&&subscribeCalls==unsubscribeCalls,"all subscriptions removed and busy cleared");check(intervalWrites==0,"probe never writes report interval");check(owner->samples==beforeSamples&&fixtureMeta.gyroDeviceId==selected.gyroDeviceId&&fixtureMeta.accelDeviceId==selected.accelDeviceId,"probe cannot write selected input or metadata");check(status.contains("lastObservation")&&status["lastObservation"].value("requestId",uint64_t{})==ack["requestId"],"result preserves exact request id");return status;}
@@ -114,10 +124,22 @@ int main(int argc,char**argv){try{
  prepareProbe();fixtureAfterInventoryQueryHook=[]{g_inputCaptureSink=std::make_shared<Sink>();};check(inputCaptureWindowsSourceProbeRequest()["reason"]=="source-changed"&&openCalls==0&&!g_windowsSourceProbeBusy,"owner replacement after metadata query cannot borrow old observation at equal counters");fixtureAfterInventoryQueryHook={};
  prepareProbe();check(inputCaptureWindowsSourceProbeRequest().value("ok",false),"request before close accepted");inputCaptureWindowsProbeSetStaOpen(false);inputCaptureRunWindowsSourceProbe(true);check(!g_windowsSourceProbeBusy&&!g_windowsSourceProbePending&&inputCaptureWindowsSourceProbeRequest()["reason"]=="sensor-thread-unavailable"&&openCalls==0,"closed probe inbox cannot accept after final drain while STA handle remains live");
  for(unsigned race=0;race<100;++race){prepareProbe();std::atomic<bool> go{false};std::thread poster([&]{while(!go.load())std::this_thread::yield();(void)inputCaptureWindowsSourceProbeRequest();});std::thread closing([&]{while(!go.load())std::this_thread::yield();inputCaptureWindowsProbeSetStaOpen(false);});go=true;poster.join();closing.join();inputCaptureRunWindowsSourceProbe(true);check(!g_windowsSourceProbeBusy&&!g_windowsSourceProbePending&&openCalls==0,"request/STA-close race leaves no pending or busy orphan");}
+ prepareProbe();fixtureAdmitted=false;
+ check(inputCaptureWindowsSourceProbeRequest()["reason"]=="power-transition"&&openCalls==0&&!g_windowsSourceProbeBusy,"denied probe cannot enter the inbox");
+ fixtureAdmitted=true;
+ prepareProbe();fixtureAfterInventoryQueryHook=[]{++fixturePublication;};
+ check(inputCaptureWindowsSourceProbeRequest()["reason"]=="power-transition"&&!g_windowsSourceProbePending&&!g_windowsSourceProbeBusy,"publication change during preparation rejects before queue");
+ prepareProbe();check(inputCaptureWindowsSourceProbeRequest().value("ok",false),"current publication queues a probe");
+ ++fixturePublication;inputCaptureRunWindowsSourceProbe();
+ check(openCalls==0&&!g_windowsSourceProbeBusy&&inputCaptureWindowsSourceProbeStatus()["observationState"]=="source-retired","new Ready publication cannot open old pending probe");
+ prepareProbe();fixtureOpenHook=[]{++fixturePublication;};status=runProbe();
+ check(openCalls==1&&subscribeCalls==0&&status["observationState"]=="source-retired","same-cycle publication change in open prevents subscription and later opens");
+ prepareProbe();fixturePumpHook=[]{++fixturePublication;};status=runProbe();
+ check(subscribeCalls!=0&&subscribeCalls==unsubscribeCalls&&status["observationState"]=="source-retired","publication change during observation removes subscriptions and retires result");
  prepareProbe();g_windowsSensorInventory.clear();check(inputCaptureWindowsSourceProbeRequest()["reason"]=="inventory-not-current"&&openCalls==0,"missing census cannot become open request");
  prepareProbe();fixtureEnumerate=[](auto,auto,const auto&){return inv::Listing{};};inputCaptureObserveWindowsInventory(ticket());status=inputCaptureWindowsSourceProbeRequest();check(status["reason"]=="no-observable-winrt-source"&&status["doesNotMeanNoPhysicalSensor"]==true&&openCalls==0,"empty WinRT metadata does not deny MSI SensorAPI motion");
  prepareProbe();fixtureThreadAlive=false;check(inputCaptureWindowsSourceProbeRequest()["reason"]=="sensor-thread-unavailable"&&!g_windowsSourceProbeBusy,"dead STA cannot retain request");prepareProbe();fixtureWakeSuccess=false;check(inputCaptureWindowsSourceProbeRequest()["reason"]=="sensor-thread-wake-failed"&&!g_windowsSourceProbeBusy&&!g_windowsSourceProbePending,"failed wake rolls back queued probe");
- prepareProbe();status=runProbe();auto path=exportWindowsSensorEvidence();check(!path.empty()&&fixtureLastError==71,"actual export saves and restores caller error");const auto exported=json::parse(fixtureFiles.at(path));check(exported["sourceProbe"]["lastObservation"]["requestId"]==status["lastObservation"]["requestId"]&&exported["nativeEvidenceVersion"]==2,"existing log export includes actual raw probe evidence");fixtureWriteOk=false;check(exportWindowsSensorEvidence().empty(),"failed export cannot claim stale file");
+ prepareProbe();status=runProbe();auto path=exportWindowsSensorEvidence();check(!path.empty()&&fixtureLastError==71,"actual export saves and restores caller error");const auto exported=json::parse(fixtureFiles.at(path));check(exported["sourceProbe"]["lastObservation"]["requestId"]==status["lastObservation"]["requestId"]&&exported["nativeEvidenceVersion"]==3&&exported["exportEntry"]=="logs.exportAll","existing log export includes actual raw probe evidence");fixtureWriteOk=false;check(exportWindowsSensorEvidence().empty(),"failed export cannot claim stale file");
  const auto report=json{{"status",failures.empty()?"pass":"fail"},{"checks",checks},{"failures",failures},{"actualNativeProbeRequest",true},{"actualNativeProbeExecution",true},{"actualNativeQueryAndExport",true},{"winrtBoundaryControlled",true},{"wholeNativeThreadProcExecuted",false},{"hardwareIo",false},{"normalAppStarted",false},{"newProductDlls",json::array()}};std::ofstream(argv[1])<<report.dump(2);std::cout<<checks<<" checks / "<<failures.size()<<" failures\n";return failures.empty()?0:1;
  }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 2;}}
 

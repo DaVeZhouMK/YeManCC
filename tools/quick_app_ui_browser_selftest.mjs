@@ -12,7 +12,7 @@ const req = createRequire(path.join(root, 'package.json'));
 const { build } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const flags=process.argv.slice(2);assert(flags.length<=1&&flags.every(v=>v==='--build-only'),'unknown QuickApp browser selection');
+const flags=process.argv.slice(2);assert(flags.length<=1&&flags.every(v=>v==='--build-only'||v==='--scale-only'),'unknown QuickApp browser selection');
 const { chromium } = flags.includes('--build-only') ? {chromium:null} : createRequire(path.join(runtime, '_quick-app-ui-selftest.cjs'))('playwright');
 const out = process.env.YMCC_UI_BROWSER_OUT || path.resolve(root, '../../Build/Validation/quick-app-ui-20261006');
 fs.mkdirSync(out, { recursive: true });
@@ -54,22 +54,30 @@ const mocks = {
     export const shell={execute:async(p,args)=>{window.__fixture.executions.push({path:p,args});return !window.__fixture.failLaunch},open:async()=>{},run:async()=>({stdout:''})};
     export const dialog={openFile:async()=>window.__fixture.picked};
     async function holdDisplay(port){const f=window.__fixture;if(f.displayHold===port)await new Promise(resolve=>{f.releaseDisplay=()=>{f.releaseDisplay=null;resolve();};});}
-    export const registry={read:async()=>window.__fixture.logPixels??96,write:async(root,path,name,value)=>{
+    export const registry={read:async()=>window.__fixture.logPixels??96};
+    const mockScaleWrite=async(name,value)=>{
+      const root='HKCU',path='Control Panel\\\\Desktop';
       const f=window.__fixture;(f.scaleWrites??=[]).push({root,path,name,value});await holdDisplay(name);
       if(f.scaleRefusal===name)return false;if(name==='LogPixels')f.logPixels=value;return true;
-    }};
+    };
     export const display={getModes:async()=>structuredClone(window.__fixture.displayState??{current:'fixture',modes:[{id:'fixture',width:1920,height:1080,refresh:60,orientation:0}]}),setMode:async(m,options)=>{
       const f=window.__fixture;(f.displayWrites??=[]).push({mode:JSON.parse(JSON.stringify(m)),options:JSON.parse(JSON.stringify(options))});await holdDisplay('mode');
       const result=f.displayReply??{...m,ok:true,changed:true,preferenceSaved:!f.failDisplayPreference,preferenceReason:'开机全局显示偏好未保存'};
       if(f.displayState)f.displayState.current=result.id;return JSON.parse(JSON.stringify(result));
-    },setTopology:async topology=>{const f=window.__fixture;(f.topologyCalls??=[]).push(topology);await holdDisplay('topology');return !f.topologyRefused;}};
+    },setTopology:async topology=>{const f=window.__fixture;(f.topologyCalls??=[]).push(topology);await holdDisplay('topology');return !f.topologyRefused;},setScale:async percent=>{
+      const f=window.__fixture;(f.scaleRequests??=[]).push(percent);
+      const origin=f.scaleEpoch;
+      const check=()=>{if(f.scaleEpoch!==origin)throw Error('DISPLAY_POWER_EXPIRED');};
+      if(!await mockScaleWrite('Win8DpiScaling',1))return false;
+      check();const ok=await mockScaleWrite('LogPixels',percent*96/100);check();return ok;
+    }};
   `,
   '@/bridge/music': `
-    import {ref} from 'vue';export const folder=ref(''),baseUrl=ref(''),tracks=ref([]),index=ref(0),playing=ref(false),mode=ref('order'),error=ref(''),currentName=ref(''),hasFolder=ref(false),volume=ref(1),muted=ref(false);
+    import {ref} from 'vue';export const folder=ref(''),baseUrl=ref(''),tracks=ref([]),index=ref(0),playing=ref(false),mode=ref('order'),modeSaving=ref(false),error=ref(''),currentName=ref(''),hasFolder=ref(false),volume=ref(1),muted=ref(false);
     export const chooseFolder=async()=>{},scanFolder=async()=>{},togglePlay=()=>{},playNext=()=>{},playPrev=()=>{},setMode=v=>mode.value=v,setVolume=v=>volume.value=v,persistVolume=()=>{},toggleMute=()=>muted.value=!muted.value;
   `,
   '@/bridge/performanceSchedule': 'export async function loadPerformanceSchedule(){return {quickMode:false}};',
-  '@/bridge/yeman': `import {shell} from '@/bridge/api';const invoke=async()=>{throw Error('Steam native dispatch is outside this generic UI fixture');};${launchBridgeSlice}
+  '@/bridge/yeman': `import {shell} from '@/bridge/api';const captureTaskBatchPower=()=>({powerScope:[4,6,9],publicationRevision:3,check(){},async confirm(){}});const invoke=async(cmd,args)=>{if(cmd==='shell.executeScoped'&&args.powerScope.join(':')==='4:6:9'&&args.powerPublicationRevision===3)return shell.execute(args.program,args.args);throw Error('Steam native dispatch is outside this generic UI fixture');};${launchBridgeSlice}
 export async function summonGet(){return {enabled:true}};`,
   '@/robust/frontendDiagnostics': 'export function reportFrontendTrace(){} export function observeGamepadOverlaySessionEntry(){}',
   '@/router': "export const ROUTES=[{path:'/quickapp'}];",
@@ -126,11 +134,41 @@ const server = createServer((request, response) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const cases = [], screenshots = [], errors = [];
+async function checkScaleOnly(page) {
+  await page.setViewportSize({width:1280,height:800});
+  const scale=page.getByRole('button',{name:'Windows缩放和布局',exact:true});
+  for(const {name,hold,revoke,refuse,writes,pct,error} of [
+    {name:'current scale',hold:'LogPixels',writes:['Win8DpiScaling','LogPixels'],pct:125},
+    {name:'first write refused',hold:'Win8DpiScaling',refuse:'Win8DpiScaling',writes:['Win8DpiScaling'],pct:100,error:/注册表写入未确认/},
+    {name:'revoked between writes',hold:'Win8DpiScaling',revoke:true,writes:['Win8DpiScaling'],pct:100,error:/DISPLAY_POWER_EXPIRED/},
+    {name:'revoked at receipt',hold:'LogPixels',revoke:true,writes:['Win8DpiScaling','LogPixels'],pct:125,error:/DISPLAY_POWER_EXPIRED/},
+  ]) {
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.evaluate(({hold,refuse})=>Object.assign(window.__fixture,{displayHold:hold,scaleRefusal:refuse,scaleEpoch:1}),{hold,refuse});
+    await scale.click();await page.getByRole('option',{name:'125%',exact:true}).click();
+    await page.waitForFunction(()=>typeof window.__fixture.releaseDisplay==='function');
+    await page.evaluate(revoke=>{const f=window.__fixture;if(revoke)++f.scaleEpoch;f.releaseDisplay();},revoke);
+    if(error)await page.getByText(error).waitFor();
+    else await page.getByText(/Windows缩放已设置为 125%/).waitFor();
+    await page.waitForFunction(pct=>{
+      const el=document.querySelector('[aria-label="Windows缩放和布局"]');return !el?.disabled&&el?.textContent.includes(pct+'%');
+    },pct);
+    const actual=await page.evaluate(()=>({requests:window.__fixture.scaleRequests,writes:window.__fixture.scaleWrites.map(w=>w.name)}));
+    assert.deepEqual(actual,{requests:[125],writes});
+    cases.push(name);
+  }
+  assert.deepEqual(errors,[]);
+  const report={scope:'Actual QuickAppView with synthetic scale IPC, no Windows writes',cases,pageErrors:errors,sourceHashes};
+  fs.writeFileSync(path.join(out,'scale-results.json'),JSON.stringify(report,null,2),{flag:'wx'});
+  console.log(cases);
+}
 let browser;
 try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
   const page = await browser.newPage();
   page.on('pageerror', error => errors.push(error.message));
+  if(flags.includes('--scale-only'))await checkScaleOnly(page);
+  else {
   for (const [width, height] of [[580,800], [420,800], [1280,720]]) {
     await page.setViewportSize({ width, height });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -151,6 +189,11 @@ try {
     await page.screenshot({ path: screenshot, fullPage: true }); screenshots.push(screenshot);
   }
   await page.setViewportSize({ width: 580, height: 800 });
+  // Vue may retain the outgoing menu until its leave transition finishes.
+  const openLaunchMenu = async card => {
+    await page.locator('.launch-menu').waitFor({ state: 'detached' });
+    await card.click();
+  };
   await page.locator('.launch-card').first().focus();
   await page.locator('.launch-card').first().press('Enter');
   await page.waitForSelector('.launch-menu');
@@ -171,13 +214,13 @@ try {
   assert.equal(await page.evaluate(() => window.__fixture.writes.length), 1);
   cases.push('Duplicate add remains rejected without extra write');
   await page.evaluate(() => { window.prompt = () => '改名测试'; });
-  await page.locator('.launch-card').first().click();
+  await openLaunchMenu(page.locator('.launch-card').first());
   await page.getByRole('button', { name: '重命名', exact: true }).click();
   assert.equal(await page.locator('.launch-name').first().textContent(), '改名测试');
   assert.deepEqual(await page.evaluate(() => window.__fixture.apps[0].futureField), { keep: 0 });
   assert.equal(await page.evaluate(()=>JSON.parse(window.__fixture.files[window.__settingsFile]).quickApps.apps[0].name),'改名测试');
   cases.push('Rename preserves path and unknown app fields and is durably saved');
-  await page.locator('.launch-card').last().click();
+  await openLaunchMenu(page.locator('.launch-card').last());
   await page.getByRole('button', { name: '删除', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.launch-card').length === 6);
   assert.equal(await page.evaluate(()=>JSON.parse(window.__fixture.files[window.__settingsFile]).quickApps.apps.length),6);
@@ -217,14 +260,14 @@ try {
   cases.push('Failed add reports error, keeps old UI/disk and never claims success');
   const nameBefore=await page.locator('.launch-name').first().textContent();
   await page.evaluate(()=>{window.prompt=()=> '未保存改名';});
-  await page.locator('.launch-card').first().click();
+  await openLaunchMenu(page.locator('.launch-card').first());
   await page.getByRole('button',{name:'重命名',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('保存自定义应用失败'));
   assert.equal(await page.locator('.launch-name').first().textContent(),nameBefore);
   assert.equal(await page.evaluate(()=>window.__fixture.files[window.__settingsFile]),diskBeforeFailure);
   assert.equal(await page.locator('.ok-bar').count(),0);
   cases.push('Failed rename preserves old name/path/disk and never claims success');
-  await page.locator('.launch-card').first().click();
+  await openLaunchMenu(page.locator('.launch-card').first());
   await page.getByRole('button',{name:'删除',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('保存自定义应用失败'));
   assert.equal(await page.locator('.launch-card').count(),6);
@@ -440,7 +483,7 @@ try {
   assert.equal(await page.evaluate(() => window.__fixture.writes.length), 0);
   cases.push('First-run five survive real F5/reload and are not rewritten on subsequent load');
   for (let remaining = 4; remaining >= 0; remaining--) {
-    await page.locator('.launch-card').first().click();
+    await openLaunchMenu(page.locator('.launch-card').first());
     await page.getByRole('button', { name: '删除', exact: true }).click();
     await page.waitForFunction(count => document.querySelectorAll('.launch-card').length === count, remaining);
   }
@@ -546,7 +589,7 @@ try {
   },iconFixtures);
   await page.getByRole('button',{name:'+ 添加应用',exact:true}).click();
   await page.waitForFunction(()=>document.querySelectorAll('.launch-card').length===15&&window.__fixture.releaseIcons?.['C:/fixture/deleted-before-icon.exe']);
-  await page.locator('.launch-card').last().click();await page.getByRole('button',{name:'删除',exact:true}).click();
+  await openLaunchMenu(page.locator('.launch-card').last());await page.getByRole('button',{name:'删除',exact:true}).click();
   await page.waitForFunction(()=>document.querySelectorAll('.launch-card').length===14);
   await page.evaluate(()=>window.__fixture.releaseIcons['C:/fixture/deleted-before-icon.exe']());
   await page.waitForFunction(()=>window.__fixture.activeIcons===0);
@@ -584,7 +627,7 @@ try {
   const focused=control=>control.evaluate(el=>el===document.activeElement);
   for(const height of [720,800]){
     await page.setViewportSize({width:1280,height});
-    await page.evaluate(()=>{const f=window.__fixture;Object.assign(f,{displayWrites:[],scaleWrites:[],topologyCalls:[],logPixels:96,failDisplayPreference:false,scaleRefusal:null,topologyRefused:false});f.displayState={current:'1920x1080@60/0',known:true,modes:[{id:'1920x1080@60/0',width:1920,height:1080,refresh:60,orientation:0},{id:'1920x1080@120/0',width:1920,height:1080,refresh:120,orientation:0},{id:'1280x720@60/0',width:1280,height:720,refresh:60,orientation:0},{id:'1280x720@120/0',width:1280,height:720,refresh:120,orientation:0}]};window.__remountPage();});
+    await page.evaluate(()=>{const f=window.__fixture;Object.assign(f,{displayWrites:[],scaleWrites:[],scaleRequests:[],topologyCalls:[],logPixels:96,failDisplayPreference:false,scaleRefusal:null,topologyRefused:false});f.displayState={current:'1920x1080@60/0',known:true,modes:[{id:'1920x1080@60/0',width:1920,height:1080,refresh:60,orientation:0},{id:'1920x1080@120/0',width:1920,height:1080,refresh:120,orientation:0},{id:'1280x720@60/0',width:1280,height:720,refresh:60,orientation:0},{id:'1280x720@120/0',width:1280,height:720,refresh:120,orientation:0}]};window.__remountPage();});
     const resolution=page.getByRole('button',{name:'当前显示器分辨率',exact:true}),refresh=page.getByRole('button',{name:'当前显示器刷新率',exact:true});
     const scale=page.getByRole('button',{name:'Windows缩放和布局',exact:true});
     const clone=page.getByRole('button',{name:/^复制/}),extend=page.getByRole('button',{name:/^扩展/});
@@ -632,6 +675,7 @@ try {
     await releaseDisplay();await waitEnabled(scale);await page.waitForFunction(()=>window.__sounds.length===1);
     assert.deepEqual(await displaySounds(),['DefaultOk']);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.scaleWrites.map(w=>[w.name,w.value])),[['Win8DpiScaling',1],['Win8DpiScaling',1],['LogPixels',120]]);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.scaleRequests),[125,125]);
 
     await clone.focus();assert.deepEqual(await displayInput('nav-right'),['BasicNav']);assert.equal(await focused(extend),true);
     assert.deepEqual(await displayInput('nav-left'),['BasicNav']);assert.equal(await focused(clone),true);
@@ -776,6 +820,7 @@ try {
   const report = { suite: 'Quick app UI browser', passed: cases.length, cases, screenshots, pageErrors: errors, sourceHashes, sourceChanges, scope: 'Real QuickAppView + real settingsRepository and Vue reactivity; synthetic disk/native-write ACK and feedback power/playback only mocked; save failures, reload and legacy/backup recovery tested; no installed config changes' };
   fs.writeFileSync(path.join(out, 'browser-results.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
+  }
 } finally {
   if (browser) await browser.close();
   await new Promise(resolve => server.close(resolve));

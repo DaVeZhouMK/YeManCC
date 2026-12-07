@@ -12,12 +12,11 @@ def before_power_admission(setter):
  for block in (
   '    struct PowerRetired : std::runtime_error { using std::runtime_error::runtime_error; };\n',
   '''        ymcc::sleeppower::SharedPowerV1 power;
-        const auto scope = a.find("powerScope");
-        if (scope == a.end() || !captureTdpPowerScope(*scope, power) || power.generation != generation)
-            throw PowerRetired("MSI TDP requires current original power scope");
+        if (!captureTdpPowerPublication(a, power) || power.generation != generation)
+            throw PowerRetired("MSI TDP requires current original power publication");
 ''',
   '''        const auto requirePower = [&] {
-            if (!sharedPowerLifecycleCurrent(power) || !hardwareWriteAllowed())
+            if (!ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower, power) || !hardwareWriteAllowed())
                 throw PowerRetired("MSI TDP power scope retired; no subsequent step");
         };
         requirePower();

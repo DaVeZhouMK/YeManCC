@@ -161,7 +161,6 @@ namespace YeMan.Setup {
     long expanded=0;foreach(string file in new[]{"program.zip","hw.zip","rtss.zip"})expanded=checked(expanded+ExpandedSize(Path.Combine(resources,file)));
     long needed=checked(expanded*2+512L*1024*1024);
     platform.Space(root,needed);platform.Space(work,needed);
-    defender.Prepare(plan.DefenderExclusions);
     string version=bundle.Version;string program=Path.Combine(resources,"program.zip");
     string app=Path.Combine(work,"app");Log("正在展开 YMCC 程序并检查目录");
     SafeFiles.Extract(program,app,n=>n.StartsWith("YeManCC/",StringComparison.OrdinalIgnoreCase)||n.StartsWith("PowerControl/",StringComparison.OrdinalIgnoreCase),
@@ -172,14 +171,16 @@ namespace YeMan.Setup {
     string hwStage=Path.Combine(work,"hw"),rtStage=Path.Combine(work,"rtss");
     SafeFiles.Extract(Path.Combine(resources,"hw.zip"),hwStage,n=>true);SafeFiles.Extract(Path.Combine(resources,"rtss.zip"),rtStage,n=>true);
     ValidateTarget(root);Result.Version=version;
-    platform.BackupDirectory(Result.Backup);tx=new FileTransaction(Result.Backup,work);Result.Phase="applying";platform.Save(receipt,Result);
+    platform.ConfirmCoreExit(root,Log);
+    defender.Prepare(plan.DefenderExclusions);
     Result.SystemActions="RUNNING";
     var system=platform.Compatibility();
     if(system.Allowed)platform.Runtimes(resources,work,plan.DownloadWebView,Log,b=>Result.RebootRequired|=b,s=>Result.Warnings.Add(s));
     else {Result.Warnings.Add("当前系统未验证：已跳过运行库和驱动安装。");Log(system.Error);}
     ValidateTarget(root);platform.ClosePrograms(root,Log);
+    platform.BackupDirectory(Result.Backup);tx=new FileTransaction(Result.Backup,work);Result.Phase="applying";platform.Save(receipt,Result);
     Directory.CreateDirectory(root);SafeFiles.NoLinks(root);Directory.CreateDirectory(Path.Combine(root,".ymcc-setup"));
-    Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p));
+    Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p),excludePath:p=>Config.IsUserSettingsPath(p,true));
     InstallComponent(tx,"HWiNFO",hwStage,hw,null);
     InstallComponent(tx,"RTSS",rtStage,rtss,p=>p.StartsWith("Profiles\\",StringComparison.OrdinalIgnoreCase));
     tx.Put(Path.Combine(resources,"launcher.exe"),Path.Combine(root,"启动YeManCC.exe"));
@@ -195,9 +196,11 @@ namespace YeMan.Setup {
     }
     if(!File.Exists(Path.Combine(root,@"YeManCC\YeManCC.exe")))throw new IOException("主程序文件未完成写入");
     defender.Finish();tx.VerifyApplied();
+    bool retireLegacyInput=CanRetireLegacyInputArchive(app,root,version,tx);
+    if(retireLegacyInput)Result.LegacyInputArchiveCleanup="pending";
     // Publish the completion marker only after every installed file and environment check.
     string marker=Path.Combine(root,".ymcc-setup");Directory.CreateDirectory(marker);
-    Func<object> state=()=>new {Schema=1,Version=Result.Version,CoreVersion=bundle.CoreVersion,Root=root,RebootRequired=Result.RebootRequired,Warnings=Result.Warnings,CompletedUtc=DateTime.UtcNow.ToString("o")};
+    Func<object> state=()=>new {Schema=1,Version=Result.Version,CoreVersion=bundle.CoreVersion,Root=root,RebootRequired=Result.RebootRequired,Warnings=Result.Warnings,LegacyInputArchiveCleanup=Result.LegacyInputArchiveCleanup,CompletedUtc=DateTime.UtcNow.ToString("o")};
     string stateTemp=Path.Combine(work,"state.json"),installedState=Path.Combine(marker,"state.json");Json.Save(stateTemp,state());tx.Put(stateTemp,installedState);
     Result.Phase=Result.HidHide.Status=="LEGACY_UNINSTALL_QUEUED"?"program-committed":(Result.RebootRequired?"reboot-required":"completed");
     Result.SystemActions="PROGRAM_INSTALLED; HARDWARE_NOT_RUN";
@@ -205,6 +208,7 @@ namespace YeMan.Setup {
     // Driver removal is outside the committed program transaction and cannot roll it back.
     tx=null;
     int committedWarnings=Result.Warnings.Count;
+    if(retireLegacyInput)RetireLegacyInputArchive(root);
     bool legacyQueued=Result.HidHide.Status=="LEGACY_UNINSTALL_QUEUED";
      try{platform.PublishMaintenance(app,version,mutableSettings,s=>{Result.Warnings.Add(s);TryLog(s);});}
      catch(Exception e){Result.Warnings.Add("YMCC 已安装，未能登记 Windows 卸载入口。");TryLog("卸载入口："+e.Message);}
@@ -215,11 +219,14 @@ namespace YeMan.Setup {
      Result.RebootRequired|=Result.HidHide.RebootRequired;
      string warning=YeMan.Setup.HidHide.Warning(Result.HidHide);if(warning!=null)Result.Warnings.Add(warning);
     }
-    if(legacyQueued||Result.Warnings.Count!=committedWarnings)
+    if(legacyQueued||retireLegacyInput||Result.Warnings.Count!=committedWarnings)
      try{SafeFiles.NoLinks(installedState);Json.Save(installedState,state());}catch(Exception e){Result.Warnings.Add("未能更新本地安装摘要，请以本次完成页为准。");TryLog(e.Message);}
     Result.SystemActions=Result.Warnings.Count==0?"PROGRAM_INSTALLED; NO_COMPONENT_WARNINGS; HARDWARE_NOT_RUN":"PROGRAM_INSTALLED; COMPONENTS_PENDING; HARDWARE_NOT_RUN";Result.Phase=Result.RebootRequired?"reboot-required":"completed";TryLog(Result.RebootRequired?"YMCC 已安装，请自行重启":Result.Warnings.Count==0?"YMCC 和基础环境已准备好":"YMCC 已安装，部分配套组件待处理");
    }catch(Exception e){Result.Error=e.Message;Result.ErrorType=e.GetType().FullName;Result.ErrorHResult=e.HResult;Result.ErrorDetails=e.ToString();Result.Phase="failed";TryLog("未完成："+e.Message);
-    try{if(tx!=null){TryLog("正在恢复本次改动的文件");tx.Rollback();}}
+    try{if(tx!=null){
+     if(tx.HasChangesUnder(root))platform.ConfirmCoreExit(root,TryLog);
+     TryLog("正在恢复本次改动的文件");tx.Rollback();
+    }}
     catch(Exception re){Result.Phase="repair-required";Result.Error+="\r\n"+re.Message;}
     try{defender.Rollback();}catch(Exception re){Result.Phase="repair-required";Result.Error+="\r\n"+re.Message;}
    }finally{
@@ -231,6 +238,57 @@ namespace YeMan.Setup {
     if(Result.Phase=="completed"||Result.Phase=="reboot-required"||Result.Phase=="failed")Cleanup(work);
    }
    TryLog("记录与备份："+receipt);return Result;
+  }
+  const string LegacyInputArchiveRelative=@"PowerControl\redist\ymcc-input-payload.zip";
+  sealed class InputPayloadManifest {
+   public int schemaVersion {get;set;}
+   public string owner {get;set;}
+   public string packageVersion {get;set;}
+   public InputPayloadFile[] files {get;set;}
+   public InputPayloadManifest(){}
+  }
+  sealed class InputPayloadFile {
+   public string path {get;set;}
+   public string sha256 {get;set;}
+   public InputPayloadFile(){}
+  }
+  static bool CanRetireLegacyInputArchive(string app,string root,string version,FileTransaction tx) {
+   // An older package can still legitimately ship/use the archive. Only the
+   // current, verified direct-module layout authorizes post-commit retirement.
+   try{
+    string archive=Path.Combine(app,LegacyInputArchiveRelative);
+    if(File.Exists(archive)||Directory.Exists(archive))return false;
+    string path=Path.Combine(app,@"YeManCC\module-package.json");
+    if(!File.Exists(path)||new FileInfo(path).Length>1024*1024)return false;
+    var manifest=Json.Read<InputPayloadManifest>(File.ReadAllText(path));
+    if(manifest==null||manifest.schemaVersion!=1||manifest.owner!="YMCC"||manifest.packageVersion!=version||manifest.files==null||manifest.files.Length>512)return false;
+    var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach(var item in manifest.files){
+     if(item==null||string.IsNullOrEmpty(item.path)||!System.Text.RegularExpressions.Regex.IsMatch(item.sha256??"",@"\A[0-9a-fA-F]{64}\z"))return false;
+     string name=SafeFiles.EntryName(item.path);
+     if(!name.StartsWith("feature-assets/virtual-gamepad/",StringComparison.Ordinal)&&!name.StartsWith("feature-assets/gyro-motion/",StringComparison.Ordinal))return false;
+     if(name.EndsWith("/",StringComparison.Ordinal)||!names.Add(name)||!tx.MatchesExpectedFile(Path.Combine(root,"PowerControl",name.Replace('/','\\')),item.sha256))return false;
+    }
+    foreach(string name in new[]{"HIDMaestro.Core.dll","YeManInputHost.exe","YeManInputHost.dll","YeManInputHost.deps.json","YeManInputHost.runtimeconfig.json"})
+     if(!names.Contains("feature-assets/virtual-gamepad/"+name))return false;
+    return true;
+   }catch(Exception){return false;} // Incomplete cleanup proof must not block installing the core.
+  }
+  void RetireLegacyInputArchive(string root) {
+   string path=Path.Combine(root,LegacyInputArchiveRelative);
+   try {
+    SafeFiles.SharingIo(()=>{
+     SafeFiles.NoLinks(path);
+     FileAttributes attributes;
+     try{attributes=File.GetAttributes(path);}catch(FileNotFoundException){return;}catch(DirectoryNotFoundException){return;}
+     if((attributes&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)throw new IOException("旧输入归档不是普通文件");
+     File.Delete(SafeFiles.IoPath(path));
+    });
+    Result.LegacyInputArchiveCleanup="complete";
+   }catch(Exception error){
+    Result.Warnings.Add("旧输入 ZIP 未清理。若被占用，请关闭占用程序后重新运行安装器。");
+    TryLog("旧输入 ZIP 保留："+error.Message);
+   }
   }
   void TryLog(string message){try{Log(message);}catch{}}
   static long ExpandedSize(string path){long size=0;using(var archive=ZipFile.OpenRead(path))foreach(var entry in archive.Entries)size=checked(size+entry.Length);return size;}
@@ -257,7 +315,7 @@ namespace YeMan.Setup {
     var errors=new List<string>();string backup=Path.Combine(op,"backup");
     try{string journal=Path.Combine(backup,"file-journal.json");if(Directory.Exists(backup)){platform.AssertDirectory(backup);if(File.Exists(journal))platform.AssertFile(journal);}if(!File.Exists(journal)&&(receipt.Phase=="applying"||(Directory.Exists(backup)&&Directory.GetFileSystemEntries(backup).Length>0)))throw new IOException("本次恢复缺少文件事务日志，已保留原文件和备份："+op);FileTransaction.Recover(backup,target=>SafeFiles.Under(target,platform.Root)||SafeFiles.Under(target,platform.Hw)||SafeFiles.Under(target,platform.Rtss)||IsShortcutTarget(target,()=>platform.ShortcutFile)||IsShortcutTarget(target,()=>platform.StartMenuFile)||(receipt.RemovedHidHideDesktopShortcuts!=null&&receipt.RemovedHidHideDesktopShortcuts.Contains(target)&&DesktopShortcuts.IsHidHideDesktopPath(target,platform.Desktops)),targets=>{
      foreach(string root in new[]{platform.Root,platform.Hw,platform.Rtss})if(Array.Exists(targets,t=>SafeFiles.Under(t,root)))platform.ClosePrograms(root,s=>{try{progress(s);}catch{}});
-    });}catch(Exception error){errors.Add(error.Message);}
+    }, target=>Config.IsUserSettingsTarget(platform.Root,target));}catch(Exception error){errors.Add(error.Message);}
     try{if(receipt.Defender!=null)new DefenderExclusions(platform.Defender,receipt.Defender,op,()=>platform.Save(path,receipt),s=>{try{progress(s);}catch{}}).Rollback();}catch(Exception error){errors.Add(error.Message);}
     receipt.Phase=errors.Count==0?"rolled-back":"repair-required";receipt.FinishedUtc=DateTime.UtcNow.ToString("o");if(errors.Count>0)receipt.Error=string.Join("；",errors);
     platform.Save(path,receipt);if(errors.Count>0)throw new IOException("先前安装恢复未完成，已保留现场："+receipt.Error);recovered++;

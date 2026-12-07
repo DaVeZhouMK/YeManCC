@@ -180,6 +180,11 @@ public:
 
 struct OutputFault { OutputFailure stage; HRESULT code; };
 
+// Only the synchronous submission site can name a cue. Worker faults belong to the stream.
+constexpr const wchar_t* outputSubmissionAsset(std::optional<size_t> index) noexcept {
+    return index && *index < cues.size() ? cues[*index].file : nullptr;
+}
+
 class Endpoint {
 #ifdef YMCC_KEY_FEEDBACK_ENDPOINT_TEST
     friend struct EndpointFixture;
@@ -450,7 +455,7 @@ class Owner {
     const sleeppower::Reader readPower_;
     void (*const missing_)(const wchar_t*, PcmReadFailure);
     sleeppower::RevocationMirrors* const revocations_;
-    void (*const outputFault_)(OutputFault);
+    void (*const outputFault_)(OutputFault, std::optional<size_t>);
     OutputFailureBudget outputFailures_;
     std::optional<CueRequest> pendingEdge_, pending_;
     sleeppower::SharedPowerV1 throttlePower_;
@@ -464,9 +469,9 @@ class Owner {
     ComPtr<DefaultRouteWatch> testWatch_;
 #endif
 
-    void reportOutputFault(OutputFault fault) noexcept {
+    void reportOutputFault(OutputFault fault, std::optional<size_t> submittedCue = std::nullopt) noexcept {
         if (outputFault_ && outputFailures_.select(fault.stage)) {
-            try { outputFault_(fault); } catch (...) {}
+            try { outputFault_(fault, submittedCue); } catch (...) {}
         }
     }
 
@@ -632,7 +637,7 @@ class Owner {
                     if (routeChanged) output.close();
                     else if (!submitted) {
                         backoff(activePower, activeEpoch, activePresentation, activeScope);
-                        if (fault) reportOutputFault(*fault);
+                        if (fault) reportOutputFault(*fault, cue->index);
                     }
                     else if (activePresentation && playbackBegan) {
                         std::lock_guard lock(mutex_);
@@ -710,7 +715,7 @@ class Owner {
 public:
     explicit Owner(std::filesystem::path root, sleeppower::Reader readPower,
                    void (*missing)(const wchar_t*, PcmReadFailure) = nullptr, sleeppower::RevocationMirrors* revocations = nullptr,
-                   void (*outputFault)(OutputFault) = nullptr)
+                   void (*outputFault)(OutputFault, std::optional<size_t>) = nullptr)
         : root_(std::move(root)), readPower_(readPower), missing_(missing), revocations_(revocations), outputFault_(outputFault) {}
 
 #ifdef YMCC_KEY_FEEDBACK_TEST

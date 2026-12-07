@@ -86,7 +86,9 @@ const states = new Map<string, GcmSearchResult>();
 const listeners = new Set<() => void>();
 let workerQueue: Promise<unknown> = Promise.resolve();
 let sourceGeneration = getSettingsGeneration();
-let pathsPromise: Promise<{ cacheRoot: string; script: string }> | null = null;
+type TrainerPaths = { cacheRoot: string; script: string };
+let pathsPromise: Promise<TrainerPaths> | null = null;
+let pathsPendingEpoch: number | undefined;
 const EMULATORS = new Set(['cemu.exe', 'yuzu.exe', 'ryujinx.exe', 'citra.exe', 'citra-qt.exe', 'desmume.exe', 'mgba.exe', 'duckstation.exe', 'duckstation-qt.exe', 'pcsx2.exe', 'pcsx2-qt.exe', 'ppssppwindows.exe', 'ppsspp.exe', 'rpcs3.exe']);
 const terminal = new Set<TrainerPreparationState>(['ready', 'unavailable', 'failed', 'cancelled', 'budget-limited']);
 
@@ -250,15 +252,19 @@ function validateStoredTrainer(value:Record<string,any>,title:string):GcmSearchR
   return validateTrainerResult(value,title);
 }
 
-async function trainerPaths(): Promise<{ cacheRoot: string; script: string }> {
+async function trainerPaths(): Promise<TrainerPaths> {
   const generation = syncTrainerSource();
-  if (!pathsPromise) {
+  const epoch = getTrainerLifecycleEpoch();
+  if (!pathsPromise || (pathsPendingEpoch !== undefined && pathsPendingEpoch !== epoch)) {
     const pending = trainerConfigIO(Promise.all([app.powerControlDir(TRAINER_CONFIG_IO_MS), app.dataDir(TRAINER_CONFIG_IO_MS)]),'读取修改器目录').then(([powerControl, data]) => {
       assertTrainerSource(generation);
+      if (epoch !== getTrainerLifecycleEpoch()) throw new TrainerPowerChangedError('电源或页面状态已改变，修改器目录回读已取消');
       if (![powerControl,data].every(value=>typeof value==='string'&&/^(?:[a-z]:[\\/]|\\\\)/i.test(value)&&!/[\x00-\x1f]/.test(value)&&!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value))) throw new Error('无法确定修改器工作目录');
+      if (pathsPromise === pending) pathsPendingEpoch = undefined;
       return { cacheRoot: `${data.replace(/[\\/]+$/, '')}\\trainer-cache`, script: `${powerControl.replace(/[\\/]+$/, '')}\\YeManTrainerPrepare.ps1` };
     }).catch((error) => { if (pathsPromise === pending) pathsPromise = null; throw error; });
     pathsPromise = pending;
+    pathsPendingEpoch = epoch;
   }
   return pathsPromise;
 }
@@ -405,7 +411,8 @@ export function restoreReadyGameTrainer(gameName: string, processPath: string, o
 }): Promise<InstalledGameTrainer | null> {
   const generation = syncTrainerSource(), title = cleanGameTitle(gameName).trim();
   const target = { ...options.processTarget }, key = trainerTaskKey(title, processPath);
-  if (!trainerGameKey(title) || title.length > 240 || !/^(?:[a-z]:[\\/]|\\\\)/i.test(processPath)
+  const titleKey = trainerGameKey(title);
+  if (!titleKey || title.length > 240 || !/^(?:[a-z]:[\\/]|\\\\)/i.test(processPath)
     || !Number.isSafeInteger(target.pid) || target.pid <= 0 || !/^[1-9][0-9]*$/.test(target.processCreated)) return Promise.resolve(null);
   const requestKey = JSON.stringify([generation, key, target.pid, target.processCreated]);
   const lifecycleEpoch = getTrainerLifecycleEpoch();
@@ -440,12 +447,15 @@ export function restoreReadyGameTrainer(gameName: string, processPath: string, o
     if (exists !== true) throw new TrainerReadFaultError('修改器缓存存在性回执无效');
     const index = await readTrainerDocument(indexPath, 8 << 20,true);
     if (!current()) return null;
-    if (Object.keys(index).length > 4096) throw new TrainerOversizeConfigError('修改器缓存条目超过读取限制');
+    const entryKeys = Object.keys(index);
+    if (entryKeys.length > 4096) throw new TrainerOversizeConfigError('修改器缓存条目超过读取限制');
     const candidates = new Map<string, GcmSearchResult>();
     let candidateFault: unknown;
-    for (const [entryKey, entry] of Object.entries(index)) {
+    const titlePrefix = `${titleKey}|`;
+    for (const entryKey of entryKeys) {
       // Backend keys are a normalized title, optionally followed by an EXE hash.
-      if (entryKey.split('|')[0] !== trainerGameKey(title)) continue;
+      if (entryKey !== titleKey && !entryKey.startsWith(titlePrefix)) continue;
+      const entry = index[entryKey];
       try {
         if (!trainerObject(entry)) throw new TrainerConfigError('修改器缓存条目不是对象');
         if (typeof entry.gameName !== 'string' || !trainerGameKey(entry.gameName)) throw new TrainerConfigError('修改器缓存缺少有效游戏名称');
@@ -454,8 +464,8 @@ export function restoreReadyGameTrainer(gameName: string, processPath: string, o
         // executable stem before the native window title became available.
         // Only its exact identity aliases can join the new display name; PID,
         // birth, EXE path, provenance and both file hashes still have to match.
-        if (trainerGameKey(cached.gameName) !== trainerGameKey(title)
-          && !cached.identity?.aliases?.some(alias => trainerGameKey(alias) === trainerGameKey(title))) continue;
+        if (trainerGameKey(cached.gameName) !== titleKey
+          && !cached.identity?.aliases?.some(alias => trainerGameKey(alias) === titleKey)) continue;
         if(cached.ok!==true)continue;
         if (cached.state !== 'ready' || !matchesRunningGame(cached.identity, processPath, target)
           || !hasConfirmedIdentity(cached.identity, title, processPath) || !/^[a-f0-9]{64}$/i.test(cached.sha256 || '')) continue;

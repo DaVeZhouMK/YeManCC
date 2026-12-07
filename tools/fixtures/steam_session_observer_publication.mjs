@@ -8,6 +8,8 @@ export const OBSERVER_PUBLICATION_GENERATOR='tools/fixtures/steam_session_observ
 const originalPin=Object.freeze({path:OBSERVER_PUBLICATION_SOURCE,bytes:30391,sha256:'3b4d7ad634e8a78fe19ffca05e4ca0f5594ed3edd5e4ee5fdf90c26eda0abad3'});
 const derivedPin=Object.freeze({path:OBSERVER_PUBLICATION_SOURCE,bytes:31695,sha256:'041139e02cf983cd71d296048ca813729e2808e972467a022f35c8f29578d59f'});
 const declaredEpochs=Object.freeze([
+    // Desktop launch hints without Steam identity; the private adapter is unchanged.
+    Object.freeze({"original":{"path":"native/steam_session_observer.h","bytes":48604,"sha256":"caa603eb8485415bf1fe3738b9cbd688bbffd4bc63ea79f6568056498ea6fe52"},"derived":{"path":"native/steam_session_observer.h","bytes":49908,"sha256":"1c2b1277c9a07bb1fae03a055f0819626cc114446db2afaa5c5c52950faa1cd1"}}),
     // Scoped window name hooks; publication and the private adapter are unchanged.
     Object.freeze({"original":{"path":"native/steam_session_observer.h","bytes":47766,"sha256":"12111a0d2271417fe33b1928946bddb8ba042ddd3a0b46328c31ad8e066ece22"},"derived":{"path":"native/steam_session_observer.h","bytes":49070,"sha256":"092e327a3ab6682296567baf90c5a7c61abd31f8a223584883b93632604cbae9"}}),
     // Idle clock reads now require a pending retry; the publication adapter is unchanged.

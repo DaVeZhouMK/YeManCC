@@ -62,6 +62,12 @@ export function createSettingsFixture(compiled, initial, initialBackup, options 
               return;
             }
             let raw = state.files.get(key(file));
+            const preimage = args.readPreimage;
+            if (preimage && (preimage.main !== (raw ?? 'missing') || Object.hasOwn(preimage, 'backup') &&
+                preimage.backup !== (state.files.get(key(file + '.bak')) ?? 'missing'))) {
+              receiver({ data: { id: message.id, result: { ok: false, reason: 'read-preimage-changed', content: '' } } });
+              return;
+            }
             // The memory terminal mirrors native recovery archival. This is
             // repository evidence only; the native file consumer remains separate.
             const documentValue = value => {
@@ -98,6 +104,16 @@ export function createSettingsFixture(compiled, initial, initialBackup, options 
             if (args.expectedInputRevision !== undefined && (JSON.parse(raw ?? '{}').input?.revision !== args.expectedInputRevision || !module.exports.baseline.equalSettingsDocuments(inputIntent(JSON.parse(raw ?? '{}')),inputIntent(args.baseline)))) {
               receiver({ data: { id: message.id, result: { ok: false, reason: 'revision-conflict', content: raw ?? '{}' } } });
               return;
+            }
+            if (args.baseline && !args.initialize) {
+              const next = JSON.parse(args.content), current = JSON.parse(raw ?? '{}');
+              const same = module.exports.baseline.equalSettingsDocuments;
+              const mouse = value => [value.gamepad?.mouseMode ?? null, value.gamepad?.mouseBackend ?? null];
+              if (!same(next.extensions?.bootModes, args.baseline.extensions?.bootModes) &&
+                  !same(mouse(next), mouse(args.baseline)) && !same(mouse(current), mouse(args.baseline))) {
+                receiver({ data: { id: message.id, result: { ok: false, content: raw ?? '{}' } } });
+                return;
+              }
             }
             if (raw !== undefined) state.files.set(key(file + '.bak'), raw);
             state.files.set(key(file), args.content); state.writes.push(args);

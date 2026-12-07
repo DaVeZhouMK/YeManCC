@@ -1,6 +1,7 @@
 #pragma once
 #include "steam_process_parent_evidence.h"
 #include "steam_window_event_budget.h"
+#include <array>
 #include <string>
 #include <memory>
 #include <utility>
@@ -35,12 +36,15 @@ class HistoricalExitedParentEvidence final {
     const DWORD parentPid_,windowsSession_,creatorPid_;
     const std::uint64_t born_,exited_;
     const std::wstring parentNativeImage_,childNativeImage_;
+    using Bridges=std::array<std::shared_ptr<detail::Handle>,2>;
+    const Bridges bridges_;
     HistoricalExitedParentEvidence(std::shared_ptr<const ProcessObjectEvidence> child,std::shared_ptr<detail::Handle> parent,
         DWORD pid,DWORD session,DWORD creator,std::uint64_t born,std::uint64_t exited,
-        std::wstring parentImage,std::wstring childImage) noexcept
+        std::wstring parentImage,std::wstring childImage,Bridges bridges={}) noexcept
         :child_(std::move(child)),parent_(std::move(parent)),parentPid_(pid),windowsSession_(session),creatorPid_(creator),
-        born_(born),exited_(exited),parentNativeImage_(std::move(parentImage)),childNativeImage_(std::move(childImage)){}
+        born_(born),exited_(exited),parentNativeImage_(std::move(parentImage)),childNativeImage_(std::move(childImage)),bridges_(std::move(bridges)){}
 public:
+    static constexpr unsigned maxDepth=3;
     HistoricalExitedParentEvidence(const HistoricalExitedParentEvidence&)=delete;
     HistoricalExitedParentEvidence& operator=(const HistoricalExitedParentEvidence&)=delete;
     const std::shared_ptr<const ProcessObjectEvidence>& child()const noexcept{return child_;}
@@ -54,6 +58,44 @@ public:
     bool childStillAlive()const noexcept{return child_&&child_->stillAlive();}
     bool relationCurrent()const noexcept{return parentExited()&&childStillAlive();}
 };
+inline std::shared_ptr<const HistoricalExitedParentEvidence> ProcessParentEvidenceOwner::captureHistoricalAncestor(
+    std::shared_ptr<const ProcessObjectEvidence> child,unsigned depth)const noexcept {
+    try{
+        if(!depth||depth>HistoricalExitedParentEvidence::maxDepth||!child||!child->stillAlive())return {};
+        if(depth==1)return captureHistoricalParent(std::move(child));
+        HistoricalExitedParentEvidence::Bridges bridges;
+        const auto image=[](HANDLE object){
+            std::wstring value(32768,L'\0');DWORD count=static_cast<DWORD>(value.size());
+            if(!QueryFullProcessImageNameW(object,PROCESS_NAME_NATIVE,value.data(),&count)||!count||count>=value.size())return std::wstring{};
+            value.resize(count);return value;
+        };
+        const auto childImage=image(child->handle_.value);if(childImage.empty())return {};
+        auto downstream=child->handle_.value;
+        auto downstreamBirth=child->witness_.created;
+        for(unsigned hop=1;hop<=depth;++hop){
+            const auto pid=detail::parent(downstream);
+            if(!pid||pid==GetProcessId(downstream))return {};
+            auto object=std::make_shared<detail::Handle>(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid));
+            DWORD session=0;
+            if(!object->value||GetProcessId(object->value)!=pid||!ProcessIdToSessionId(pid,&session)||session!=child->windowsSession_)return {};
+            const auto wait=WaitForSingleObject(object->value,0);
+            if((wait!=WAIT_TIMEOUT&&wait!=WAIT_OBJECT_0)||(hop==depth&&wait!=WAIT_OBJECT_0))return {};
+            FILETIME b{},e{},k{},u{};if(!GetProcessTimes(object->value,&b,&e,&k,&u))return {};
+            const auto born=(std::uint64_t(b.dwHighDateTime)<<32)|b.dwLowDateTime;
+            const auto exit=(std::uint64_t(e.dwHighDateTime)<<32)|e.dwLowDateTime;
+            if(!born||born>=downstreamBirth||(wait==WAIT_OBJECT_0&&(!exit||exit<downstreamBirth))||
+                detail::parent(downstream)!=pid||!child->stillAlive())return {};
+            if(hop==depth){
+                auto parentImage=image(object->value);if(parentImage.empty())return {};
+                auto result=std::shared_ptr<const HistoricalExitedParentEvidence>(new HistoricalExitedParentEvidence(child,std::move(object),
+                    pid,session,GetCurrentProcessId(),born,exit,std::move(parentImage),childImage,std::move(bridges)));
+                return result->relationCurrent()?result:std::shared_ptr<const HistoricalExitedParentEvidence>{};
+            }
+            downstream=object->value;downstreamBirth=born;bridges[hop-1]=std::move(object);
+        }
+        return {};
+    }catch(...){return {};}
+}
 inline std::shared_ptr<const HistoricalExitedParentEvidence> ProcessParentEvidenceOwner::captureHistoricalParent(
     std::shared_ptr<const ProcessObjectEvidence> childInput)const noexcept {
     struct PreserveError {DWORD value=GetLastError();~PreserveError(){SetLastError(value);}} preserve;

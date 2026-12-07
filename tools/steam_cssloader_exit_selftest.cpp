@@ -2,6 +2,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "steam_cssloader_guard.h"
+#include "steam_ui_mode_observer.h"
+#include "decky_sidebar_diagnostics.h"
 #include <json.hpp>
 #include <atomic>
 #include <fstream>
@@ -21,7 +23,19 @@ static std::atomic<bool>g_exitRequested=false;static struct{bool isolated=false;
 enum class PowerLifecycle{Ready,Suspended};static std::atomic<PowerLifecycle>g_powerLifecycle=PowerLifecycle::Ready;
 static struct{Session value;Session sessionSnapshot(){return value;}}g_steamSettingsObserver;
 static struct{std::function<bool(const Session&)> port;bool invalidateForResume(const Session&s,bool=true){return port&&port(s);}}g_steamCssUse;
-static struct{std::function<bool(const Session&)> port;bool requestRefresh(const Session&s){return port&&port(s);}}g_steamModeObserver;
+static struct{std::function<bool(const Session&)> port;bool requestRefresh(const Session&s){return port&&port(s);}void setDemand(steamui::ModeConsumer,bool){}}g_steamModeObserver;
+static std::mutex receiptMutex;
+static std::vector<json> receipts;
+static void deckySidebarDiagnostic(const char* event,const json& detail,bool){
+ std::lock_guard lock(receiptMutex);
+ if(receipts.size()<128)receipts.push_back(deckydiag::record(event,detail));
+}
+static void deckySidebarPost(const char*,const json&){}
+static json guardReceipt(const char* reason){
+ std::lock_guard lock(receiptMutex);
+ for(auto row=receipts.rbegin();row!=receipts.rend();++row)if(row->value("reason",std::string{})==reason)return *row;
+ return json::object();
+}
 #include "production-css-exit.h"
 struct Scene {
  std::filesystem::path dir,link,image;Session session{L"C:\\owned-fixture-steam",42,0,100};
@@ -42,6 +56,7 @@ struct Scene {
  }
  steamcss::Runtime runtime;DWORD delay;
  Scene(const std::filesystem::path&root,const wchar_t*name,DWORD ms=180):dir(root/name),link(dir/L"links/backend.path"),image(dir/L"CssLoader-Standalone-Headless.exe"),traceSleep(std::wstring(name)==L"sleep"),delay(ms){
+  {std::lock_guard lock(receiptMutex);receipts.clear();}
   std::filesystem::create_directories(link.parent_path());std::filesystem::copy_file(self(),image);std::ofstream(link)<<"C:\\owned-css\\CssLoader-Standalone-Headless.exe";
   helper.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!helper.value)throw std::runtime_error("fixture helper event");
   g_steamSettingsObserver.value=session;g_powerLifecycle=PowerLifecycle::Ready;g_exitRequested=false;g_aiFanMockSession.isolated=false;
@@ -57,7 +72,9 @@ struct Scene {
   c.mayLaunch=[] {return !g_exitRequested&&!g_aiFanMockSession.isolated&&g_powerLifecycle==PowerLifecycle::Ready;};
   c.readMode=[this](const auto&){return steamcss::ModeSample{mode.load(),"same-document:1"};};
   c.invalidateBackend=productionExitInvalidation;c.refreshMode=productionExitRefresh;
-  if(traceSleep)c.changed=[this](const auto& state){
+  c.changed=[this](const auto& state){
+   productionExitChanged(state);
+   if(!traceSleep)return;
    trace(state.phase+" "+state.reason+" crash-waves="+std::to_string(state.automaticRecoveries));
    if(state.reason=="unconfirmed-mode")readyModeUnconfirmed=refreshes.load();
   };
@@ -98,20 +115,32 @@ int wmain(int argc,wchar_t**argv){try{
   const auto first=f.active.load();f.stop();check(until([&]{return f.runtime.snapshot().phase=="recovering";}),"abnormal process HANDLE exit schedules bounded recovery");check(!f.confirmed&&f.invalidations==1,"exact production callback revokes the old confirmation");
   const auto exit=f.runtime.snapshot().backendExit;
   check(exit.observed&&exit.codeKnown&&exit.pid==GetProcessId(first)&&exit.birth&&exit.code==0xc0000005UL,"crash receipt preserves exact exited process and its status before the handle closes");
+  check(until([]{return !guardReceipt("loader-crash-delayed-recovery").empty();}),"A real crash reaches the production guard log callback");
+  const auto crashed=guardReceipt("loader-crash-delayed-recovery");
+  check(crashed.value("automaticRecoveries",0u)==1u&&crashed.value("backendExit",json{})==json{{"pid",exit.pid},{"birth",std::to_string(exit.birth)},{"codeKnown",true},{"code",exit.code}},
+    "Guard log retains the exact abnormal exit identity, code and spent recovery wave");
   for(unsigned n=0;n<50000;++n)f.runtime.observeMode(f.session,{steamcss::UiMode::BigPicture,"same-document:1"});Sleep(35);check(f.starts==0&&f.reads==1,"50000 mode hints do not shorten the exit delay or search again");
   f.recover(1);check(!live(first)&&live(f.active)&&f.children.size()==2,"replacement starts only after previous owned process is actually gone");
   check(!f.runtime.snapshot().backendExit.observed,"later ready state does not repeat an old exit receipt");
+  check(until([]{return guardReceipt("appearance-applied-resident").value("automaticRecoveries",0u)==1u;}),"Recovered readiness reaches the same guard log with the spent recovery wave");
+  check(!guardReceipt("appearance-applied-resident").contains("backendExit"),"Recovered readiness does not carry stale exit data");
   f.stop();f.recover(2);f.stop();check(until([&]{return f.runtime.snapshot().reason=="loader-crash-budget-exhausted";}),"third abnormal exit stops at the hard crash cap");
   for(unsigned n=0;n<1000;++n)f.runtime.observeMode(f.session,{steamcss::UiMode::BigPicture,"same-document:2"});check(f.runtime.requestResumeRecovery(f.session,1),"a real Ready event can be consumed without resetting exhausted budget");Sleep(300);check(f.starts==2&&f.refreshes==2&&f.runtime.snapshot().automaticRecoveries==2,"mode and Ready events cannot bypass crash exhaustion");const auto before=cpu();const auto r=f.reads.load();Sleep(200);idleCpu=(cpu()-before)/10000.0;check(f.reads==r,"exhausted backend waits without repeated process discovery");crashStarts=f.starts;
   f.runtime.requestManualRecovery();f.fresh();check(until([&]{return f.runtime.snapshot().phase=="ready"&&f.starts==3;}),"an explicit manual action can recover after the automatic cap");
  }
  {
   Scene f(root,L"clean");f.start();f.stop(0);check(until([&]{return f.runtime.snapshot().reason=="loader-exit-not-abnormal";}),"normal process exit stays closed");check(!f.confirmed,"normal exit also revokes stale success");f.fresh();f.runtime.requestResumeRecovery(f.session,1);Sleep(300);check(f.starts==0&&f.refreshes==0,"normal close is not undone by mode or Ready hints");
+  const auto clean=guardReceipt("loader-exit-not-abnormal");
+  check(clean.contains("backendExit")&&clean["backendExit"].value("codeKnown",false)&&clean["backendExit"].value("code",1u)==0u&&clean.value("automaticRecoveries",1u)==0u,
+    "Normal exit reaches the log as known code zero with no automatic recovery");
  }
  {
   Scene f(root,L"unknown");f.start(true);SetEvent(f.eventBackend.value);check(until([&]{return f.runtime.snapshot().reason=="loader-exit-not-abnormal";}),"nonprocess wait handle gives unknown exit rather than a crash grant");Sleep(250);check(f.starts==0&&f.refreshes==0,"unknown exit never starts a missing backend");
   const auto exit=f.runtime.snapshot().backendExit;
   check(exit.observed&&!exit.codeKnown&&!exit.pid&&!exit.birth,"unqueryable wait handle emits an unknown exit without misattributing it");
+  const auto unknown=guardReceipt("loader-exit-not-abnormal");
+  check(unknown.value("backendExit",json{})==json{{"pid",0u},{"birth","0"},{"codeKnown",false}}&&unknown.value("automaticRecoveries",1u)==0u,
+    "Unknown exit reaches the log without an invented code or claimed recovery");
  }
  {
   Scene f(root,L"off");f.start();f.stop();check(until([&]{return f.runtime.snapshot().phase=="recovering";}),"OFF test owns a pending crash window");std::filesystem::remove(f.link);check(until([&]{return f.runtime.snapshot().phase=="disabled";}),"link OFF cancels pending recovery through directory event");Sleep(250);check(f.starts==0&&f.refreshes==0,"OFF cancels delayed CSS work with no new process");

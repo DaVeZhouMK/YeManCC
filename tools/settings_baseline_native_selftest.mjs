@@ -38,28 +38,33 @@ if(inputRuntimePower&&[cleanupOnly,sectionCacheOnly,serialConfigOnly,upgradeBoun
 if(caseAt>=0&&(!(cleanupOnly||upgradeBoundaries||inputRuntimePower)||!process.argv[caseAt+1]))throw Error('Exact case requires explicit original scope');
 const selectedCase=caseAt>=0?process.argv[caseAt+1]:null;
 if(!evidence)throw Error('Set YMCC_BASELINE_EVIDENCE to an owned isolated evidence directory');
-const out=path.resolve(evidence), sourceRoot=path.resolve(root);
+const {displayOwnerDirectory:boundedEvidenceDirectory}=await import(pathToFileURL(path.join(root,'tools/boot_modes_fixture/harness.mjs')).href);
+const out=boundedEvidenceDirectory(evidence), sourceRoot=path.resolve(root);
 if(out===sourceRoot||out.toLowerCase().startsWith(path.join(sourceRoot,'PowerControl').toLowerCase()+path.sep))throw Error('Evidence directory cannot overwrite configuration sources');
 const setup=process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
 for(const value of [root,out])if(/["%\r\n]/.test(value))throw Error('Unsupported shell path');
-// A referenced raw result is immutable. New attempts require a fresh output.
-if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay||monitorEditor||wallpaperPositionCas||keyFeedbackCas){fs.mkdirSync(out);}
-else if((sourceMainCandidate||serialConfigOnly)&&fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Explicit candidate evidence directory must be empty');
-fs.mkdirSync(out,{recursive:true});
-// Keep future compiler/native temporary files under this explicit Evidence.
-const runtimeTemp=path.join(out,'runtime-temp');fs.mkdirSync(runtimeTemp,{recursive:true});
-const processEnvironment={...process.env,TEMP:runtimeTemp,TMP:runtimeTemp};
+// Preparation reserves the generated source exclusively and refuses nonempty evidence.
+await import('./settings_baseline_native_prepare.mjs');
+const runtimeTemp=path.join(out,'runtime-temp');fs.mkdirSync(runtimeTemp);
+const processEnvironment=Object.fromEntries(Object.entries(process.env).filter(([key])=>!['TEMP','TMP','TMPDIR','YMCC_BASELINE_EVIDENCE'].includes(key.toUpperCase())));
+Object.assign(processEnvironment,{TEMP:runtimeTemp,TMP:runtimeTemp,TMPDIR:runtimeTemp,YMCC_BASELINE_EVIDENCE:out});
 const runRecorded=(name,program,args,options)=>{
   const startedAtUtc=new Date().toISOString(),started=performance.now();
   const value=spawnSync(program,args,{...options,env:processEnvironment});
-  fs.writeFileSync(path.join(out,name+'-process.json'),JSON.stringify({program,args,cwd:options.cwd,startedAtUtc,endedAtUtc:new Date().toISOString(),elapsedMs:performance.now()-started,pid:value.pid??null,exitCode:value.status,signal:value.signal??null,error:value.error?.message??null,budgetMs:options.timeout,temporaryEnvironment:{TEMP:runtimeTemp,TMP:runtimeTemp}},null,2)+'\n');
+  fs.writeFileSync(path.join(out,name+'-process.json'),JSON.stringify({program,args,cwd:options.cwd,startedAtUtc,endedAtUtc:new Date().toISOString(),elapsedMs:performance.now()-started,pid:value.pid??null,exitCode:value.status,signal:value.signal??null,error:value.error?.message??null,budgetMs:options.timeout,temporaryEnvironment:{TEMP:runtimeTemp,TMP:runtimeTemp,TMPDIR:runtimeTemp}},null,2)+'\n');
   return value;
 };
-await import('./settings_baseline_native_prepare.mjs');
 const inputs=JSON.parse(fs.readFileSync(path.join(out,'native-source-inputs.json'),'utf8'));
 const before=fs.readFileSync(path.join(out,'settings-baseline-native.cpp'));
 const sha=value=>crypto.createHash('sha256').update(value).digest('hex');
+function removeCompiledObject(){
+ const file=path.join(out,'settings-baseline-native.obj'),entry=fs.lstatSync(file);
+ if(!entry.isFile()||entry.isSymbolicLink())throw Error('Unexpected native baseline object');
+ const receipt={path:file,bytes:entry.size,sha256:sha(fs.readFileSync(file))};
+ fs.unlinkSync(file);
+ return receipt;
+}
 const environmentInputs=[setup,path.join(root,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')].map(file=>({path:path.resolve(file),sha256:sha(fs.readFileSync(file))}));
 const verifyInputs=()=>{
  for(const input of [...inputs,...environmentInputs])if(sha(fs.readFileSync(path.isAbsolute(input.path)?input.path:path.join(root,input.path)))!==input.sha256)throw Error('NATIVE_BASELINE_INPUT_CHANGED '+input.path);
@@ -141,7 +146,7 @@ if(keyFeedbackCas){
  await unchanged('broken main is not silently recovered by a tier change',request('sound',2),'unavailable');
  verifyInputs();
  fs.writeFileSync(path.join(out,'key-feedback-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,
-  generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program))},null,2),{flag:'wx'});
+  generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program)),removedObject:removeCompiledObject()},null,2),{flag:'wx'});
  console.log(`PASS native key feedback CAS: ${cases.length} cases`);
  process.exit(0);
 }
@@ -161,7 +166,8 @@ if(wallpaperPositionCas){
    try{const row=JSON.parse(stdout);assert(row.pid===child.pid,'writer PID mismatch');resolve(row);}catch(error){reject(error);}
   });
  });
- const expected={x:50,y:50},position={x:59.3,y:50},request={expected,position};
+ const expected={x:50,y:50},position={x:59.3,y:50};
+ const power={powerScope:[7,3,19],powerPublicationRevision:11},request={expected,position,...power};
  const peer={...seed,ui:{...seed.ui,backgroundPositionY:65,opaque:10}};
  set(peer);
  const legacy=await run({legacy:true,before:seed,next:{...seed,ui:{...seed.ui,backgroundPositionX:59.3}}});
@@ -175,14 +181,18 @@ if(wallpaperPositionCas){
  }
  await rejectCase('the other axis changed',peer,request,'conflict',r=>r.position.x===50&&r.position.y===65);
  await rejectCase('peer already chose identical coordinates',{...seed,ui:{...seed.ui,backgroundPositionX:59.3}},request,'conflict',r=>r.position.x===59.3&&r.position.y===50);
- await rejectCase('same value',seed,{expected,position:expected},'invalid-request');
- await rejectCase('excess precision',seed,{expected,position:{x:23.456,y:32}},'invalid-request');
+ await rejectCase('same value',seed,{...request,position:expected},'invalid-request');
+ await rejectCase('excess precision',seed,{...request,position:{x:23.456,y:32}},'invalid-request');
+ await rejectCase('missing publication',seed,{expected,position,powerScope:power.powerScope},'invalid-request');
+ await rejectCase('old publication',seed,{...request,powerPublicationRevision:10},'power-superseded');
+ await rejectCase('retired before backup replace',seed,{...request,fixtureRetireOnFlush:1},'power-superseded');
+ await rejectCase('retired before main replace',seed,{...request,fixtureRetireOnFlush:2},'power-superseded');
  await rejectCase('invalid persisted coordinate',{...seed,ui:{...seed.ui,backgroundPositionY:'50'}},request,'unavailable');
  await rejectCase('unsupported primary',{...seed,schemaVersion:2},request,'unavailable');
  await rejectCase('damaged primary','{',request,'unavailable');
  const sibling={...seed,ui:{...seed.ui,opaque:11}};
  set(sibling);const raw=snapshot()[0];
- const rows=await Promise.all([run(request),run({expected,position:{x:50,y:88.4}})]);
+ const rows=await Promise.all([run(request),run({...request,position:{x:50,y:88.4}})]);
  const winner=rows.find(row=>row.receipt.status==='changed'),loser=rows.find(row=>row.receipt.status==='conflict');
  const [mainRaw,backupRaw]=snapshot(),committed=JSON.parse(mainRaw);
  assert(winner&&loser&&winner.pid!==loser.pid&&backupRaw===raw,'competing writers did not keep one winner and one preimage backup');
@@ -194,10 +204,25 @@ if(wallpaperPositionCas){
  const migrated=await run(request);
  assert(migrated.receipt.status==='changed'&&JSON.parse(snapshot()[0]).ui.opaque===12,'legacy missing coordinates did not accept the centered baseline');
  cases.push({name:'missing legacy coordinates use the center',...migrated});
+ const tuningStart=cases.length;
+ const opacity={channel:'opacity',expected:64,value:72,...power};
+ const blur={channel:'blur',expected:0,value:8,...power};
+ await rejectCase('tuning rejects old publication',seed,{...opacity,powerPublicationRevision:10},'power-superseded');
+ await rejectCase('tuning rejects out of range opacity',seed,{...opacity,value:81},'invalid-request');
+ await rejectCase('tuning rejects unrelated field',seed,{...opacity,channel:'theme'},'invalid-request');
+ await rejectCase('tuning loses same field CAS',{...seed,ui:{...seed.ui,backgroundOpacity:0.66}},opacity,'conflict',r=>r.value===66);
+ await rejectCase('tuning retires before backup replacement',seed,{...opacity,fixtureRetireOnFlush:1},'power-superseded');
+ await rejectCase('tuning retires before main replacement',seed,{...opacity,fixtureRetireOnFlush:2},'power-superseded');
+ set(seed);
+ const tuningRows=await Promise.all([run(opacity),run(blur)]),tuningDisk=JSON.parse(snapshot()[0]);
+ assert(tuningRows.every(row=>row.receipt.status==='changed')&&tuningRows[0].pid!==tuningRows[1].pid&&
+   tuningDisk.ui.backgroundOpacity===0.72&&tuningDisk.ui.backgroundBlur===8&&tuningDisk.ui.opaque===9&&
+   tuningDisk.ui.backgroundPositionX===50&&tuningDisk.extensions.unrelated.keep===true,'unrelated tuning writes or settings lost');
+ cases.push({name:'both tuning fields commit independently',rows:tuningRows});
  verifyInputs();
  fs.writeFileSync(path.join(out,'wallpaper-position-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,
-   generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program))},null,2),{flag:'wx'});
- console.log(`PASS native wallpaper position CAS: ${cases.length} cases`);
+   positionCases:tuningStart,tuningCases:cases.length-tuningStart,generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program)),removedObject:removeCompiledObject()},null,2),{flag:'wx'});
+ console.log(`PASS native wallpaper position CAS: ${tuningStart} cases; tuning CAS: ${cases.length-tuningStart} cases`);
  process.exit(0);
 }
 if(quickAppList)nativeArgs.push('--quick-app-list',path.join(out,'quick-app-list-owned'));
@@ -212,7 +237,7 @@ if(fanBootCas){
  const set=value=>{fs.writeFileSync(file,raw(value));fs.writeFileSync(backup,raw(seed));};
  const assert=(value,message)=>{if(!value)throw Error(message);};
  const run=(expected,enabled)=>new Promise((resolve,reject)=>{
-  execFile(path.join(out,'settings-baseline-native.exe'),[...nativeArgs,'--fan-boot-cas',owned,mutex,expected,enabled],{windowsHide:true,timeout:10000},(error,stdout,stderr)=>{
+  execFile(path.join(out,'settings-baseline-native.exe'),[...nativeArgs,'--fan-boot-cas',owned,mutex,expected,enabled],{cwd:out,env:processEnvironment,windowsHide:true,timeout:10000},(error,stdout,stderr)=>{
    if(error)return reject(new Error(stderr||error.message));
    try{resolve(JSON.parse(stdout));}catch(error){reject(error);}
   });
@@ -244,7 +269,7 @@ if(fanBootCas){
  assert(legacy.status==='changed'&&legacy.enabled===true&&JSON.parse(snapshot()[0]).startupDesired.steamOverlayOnBoot===true,'legacy absence did not behave as OFF');
  cases.push({name:'legacy missing field',receipt:legacy});
  verifyInputs();
- fs.writeFileSync(path.join(out,'fan-boot-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false},null,2));
+ fs.writeFileSync(path.join(out,'fan-boot-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,removedObject:removeCompiledObject()},null,2),{flag:'wx'});
  console.log(`PASS native fan boot CAS: ${cases.length} cases`);
  process.exit(0);
 }
@@ -266,7 +291,7 @@ if(!sectionCacheOnly&&!sourceMainCandidate&&!serialConfigOnly&&!virtualStartWrit
 const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
 if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_QUICK_APP_LIST_SCOPE_MISMATCH');
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
-if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==10||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
+if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==14||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
 if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==17||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
 if(monitorEditor&&(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||result.cases?.length!==23||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
 if(monitorEditor){
@@ -324,4 +349,5 @@ if(result.sourceSegmentsExtracted.cleanupUpgradePort)result.upgradeRecoveryBound
  purePolicyInput:result.sourceSegmentsExtracted.cleanupUpgradePort.purePolicy,
  purePolicyTransitiveInputs:result.sourceSegmentsExtracted.cleanupUpgradePort.purePolicyTransitive
 };
-fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
+if(result.status==='PASS')result.removedObject=removeCompiledObject();
+fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result));

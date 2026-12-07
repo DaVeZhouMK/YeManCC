@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -59,12 +60,14 @@ static Valve g_gameValveTarget;
 static FocusSessionState g_focusSession;
 static unsigned long long g_focusSessionSequence=0;
 static std::pair<std::uint64_t,std::uint64_t> g_focusSessionPowerPeriod,g_focusIsolationPowerPeriod;
-static std::atomic<bool> g_focusIsolationPrepared{false};
+static std::atomic<bool> g_focusIsolationPrepared{false},g_focusIsolationNonSteamFse{false},g_focusIsolationGameOpen{false};
 static std::atomic<ULONGLONG> g_focusLightProofNotBefore{0};
 static std::atomic<unsigned long long> g_summonRegistrationGeneration{0};
-static std::atomic<std::shared_ptr<const bool>> g_focusLightIsolationTicket;
+static std::atomic<std::shared_ptr<const bool>> g_focusLightIsolationTicket,g_focusLightFallbackObservation;
 static bool g_deferFirstShow=false;
 static bool taskViewPaused=false;
+static bool fixtureLightQualified=false;
+static unsigned fixtureLightAdmissions=0;
 static int g_summonFocusRetries=0,g_asyncMode=2;
 static bool g_summonAltTried=false,g_bClosePending=false;
 static ULONGLONG g_bClosePendingSince=0,g_bCloseReadyAt=0;
@@ -176,17 +179,23 @@ static DWORD focusFindProcessByPath(const std::wstring&) { ++findProcesses;retur
 static Game nativeDetectGame() { ++detectCalls;return {}; }
 static bool focusResolveTarget(FocusTargetSnapshot&);
 static FocusTargetSnapshot focusRememberedGameTarget() { auto t=g_rememberedGameTarget;if(t.valid&&focusResolveTarget(t))return t;return {}; }
-static void hideWindowAnimated(HWND w) { windows.at(w).visible=false;if(foreground==w)foreground=afterHide; }
+static void fixtureHideIsolation();
+static void hideWindowAnimated(HWND w) { windows.at(w).visible=false;if(foreground==w)foreground=afterHide;if(w==g_hwnd)fixtureHideIsolation(); }
 static void focusLosslessReturnCancel();
 static void focusLosslessReturnInvalidate();
 static void focusClearSession(bool retainFloatingPresentation=false);
 static bool focusLosslessSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&);
 static bool taskViewSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
-static void focusEndIsolationOnUi(){g_focusIsolationPrepared=false;}
+static void steamLightGamepadEndIsolation(){}
 static void focusPrepareIsolationBeforeShow(){g_focusIsolationPrepared=true;g_focusIsolationPowerPeriod={powerGeneration,suspendSerial};}
 static std::uint64_t desktopMouseSummonBoundary() noexcept {return 1;}
-static unsigned long long focusLightIsolationBegin(){return 0;}
-static bool focusLightIsolationCurrent(){return false;}
+static unsigned long long focusLightIsolationBegin(){
+    ++fixtureLightAdmissions;
+    if (!fixtureLightQualified || g_focusIsolationNonSteamFse) return 0;
+    g_focusLightIsolationTicket.store(std::make_shared<const bool>(true));
+    return 1;
+}
+static bool focusLightIsolationCurrent(){return !g_focusIsolationNonSteamFse && !!g_focusLightIsolationTicket.load();}
 static bool focusLightReturnTick(ULONGLONG){return true;}
 static FocusTargetSnapshot focusCaptureTarget(HWND){return {};}
 static void shortcutSummonClearRenderWait(){}
@@ -202,6 +211,7 @@ template<class F> static void powerConsumer(const char*,F&& consume){consume();}
 static struct { struct Presentation{bool originalUiInput;}; const Presentation* snapshot(){return nullptr;} bool active(){return false;} } g_gameOverlay;
 static bool gameOverlayInputEligible(){return false;}
 static void gameOverlayStop(const char*){}
+static void gameOverlaySurfaceDismiss(const char*,const char*) noexcept {std::abort();}
 using IpcFn=std::function<json(const json&)>;
 static std::map<std::string,IpcFn> commands;
 static void ipc_on(const std::string& cmd,IpcFn fn) { commands[cmd]=std::move(fn); }
@@ -217,7 +227,9 @@ static json identity(bool enabled=true,DWORD pid=42) { const auto t=target(pid);
 static json call(const json& args) { return commands.at("game.losslessReturnTarget")(args); }
 static void reset() {
     g_losslessReturnFocus={};g_losslessReturnArmed=false;g_focusSession={};g_pendingSummonTarget={};timers.clear();postedTimers.clear();
-    g_focusSessionPowerPeriod={};g_focusIsolationPrepared=false;knownPower=true;pendingPower=false;allowedPower=true;suspendSerial=0;powerRevision=1;taskViewPaused=false;
+    g_focusSessionPowerPeriod={};g_focusIsolationPowerPeriod={};g_focusIsolationPrepared=false;g_focusIsolationNonSteamFse=false;g_focusLightIsolationTicket.store({});
+    knownPower=true;pendingPower=false;allowedPower=true;suspendSerial=0;powerRevision=1;taskViewPaused=false;
+    fixtureLightQualified=false;fixtureLightAdmissions=0;
     windows={{h(1),{1}},{h(2),{42}},{h(3),{77}},{h(4),{55}},{h(5),{43}}};
     windows.at(h(4)).cls=L"Notepad";
     processes={{1,{L"C:\\YMCC.exe"}},{42,{L"C:\\Games\\Game.exe"}},{77,{L"C:\\LS\\LosslessScaling.exe"}},{55,{L"C:\\Windows\\notepad.exe"}},{43,{L"C:\\Games\\Other.exe",456}}};
@@ -232,8 +244,35 @@ static void tick(ULONGLONG relative) { clockMs=10000+relative;dispatchReturnTime
 static ymcc::sleeppower::SharedPowerV1 observePower(){ymcc::sleeppower::SharedPowerV1 power;readSharedSystemPower(&power,sizeof(power));return power;}
 static void noResources(const char* label) { check(timers.empty()&&!g_losslessReturnFocus.target.valid&&!g_losslessReturnArmed&&!g_focusSession.returning,label); }
 static void noMoreRequests() { const int before=requests;tick(11000);tick(20000);check(requests==before,"late timers cannot revive a stopped session"); }
+static void testSummonIsolationLifecycle() {
+    reset();
+    fixtureLightQualified=true;
+    foreground=h(4);afterHide=h(4);g_pendingSummonTarget=target(55,h(4));
+    check(focusPrepareSummonSession(nullptr,true) && g_focusSession.active && !g_focusSession.lightNoGame &&
+        g_focusIsolationNonSteamFse && !g_focusLightIsolationTicket.load() && fixtureLightAdmissions==1,
+        "ROG FSE scope precedes the first light authorization attempt");
+    foreground=g_hwnd;
+    begin();
+    check(!windows.at(g_hwnd).visible && !g_focusIsolationPrepared && !g_focusIsolationNonSteamFse &&
+        !g_focusLightIsolationTicket.load() && foreground==h(4),"ordinary hide retires the FSE scope before returning focus");
+    g_pendingSummonTarget=target(55,h(4));
+    check(focusPrepareSummonSession(nullptr,false) && g_focusSession.lightNoGame && focusLightIsolationCurrent(),
+        "next Steam-eligible summon immediately regains light admission");
+
+    reset();
+    fixtureLightQualified=true;g_pendingSummonTarget=target(55,h(4));foreground=h(4);pendingPower=true;
+    check(!focusPrepareSummonSession(nullptr,true) && !g_focusIsolationNonSteamFse && !fixtureLightAdmissions,
+        "rejected summon cannot publish a scope or attempt a ticket");
+    pendingPower=false;
+    check(focusPrepareSummonSession(nullptr,true) && g_focusIsolationNonSteamFse && !g_focusSession.lightNoGame,
+        "next current FSE summon can claim the ordinary route");
+    ++suspendSerial;++powerRevision;
+    check(focusIsolationSharedPowerChanged(observePower()) && !g_focusIsolationNonSteamFse && !g_focusSession.active &&
+        !g_focusLightIsolationTicket.load(),"new power period retires the exclusion and its session");
+}
 int main() {
     registerLosslessIpc();
+    testSummonIsolationLifecycle();
     for(int mode=0;mode<=3;++mode){g_asyncMode=mode;check(!ipc_cmd_async("game.losslessReturnTarget"),"IPC executes on owner/UI thread in every async mode");}
     reset();auto args=identity();args.erase("enabled");check(call(args)["ok"]==true&&timers.empty()&&requests==0,"registration defaults ON with no immediate focus or polling");
     begin();check(requests==1&&destinations.back()==h(2)&&g_focusSession.target.pid==42,"double-B overrides LS snapshot with the exact identified game");

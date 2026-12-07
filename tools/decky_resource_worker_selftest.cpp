@@ -446,7 +446,11 @@ int wmain(int argc,wchar_t** argv){
             {"reason",r.value("reason",std::string{})}});
         need(clean,"resource worker re-opened its owned root or failed to confirm bounded cleanup");
     });
-    check("OFF during a stuck child stops only its owned Job without waiting for callback release",[&]{SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",L"stall");const auto started=GetTickCount64();const auto r=worker::prepare(steam,home,metadata,[&]{return GetTickCount64()-started<150;},true);const auto elapsed=GetTickCount64()-started;SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",nullptr);need(elapsed<=1000&&r.value("reason",std::string{})=="preparation-cancelled"&&r.value("resourceWorkerDestroyed",false),"OFF blocked on resource child");
+    check("OFF during a stuck child stops only its owned Job without waiting for callback release",[&]{SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",L"stall");const auto started=GetTickCount64();const auto r=worker::prepare(steam,home,metadata,[&]{return GetTickCount64()-started<150;},true);const auto elapsed=GetTickCount64()-started;SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",nullptr);
+        const auto reason=r.value("reason",std::string{});
+        const bool destroyed=r.value("resourceWorkerDestroyed",false);
+        if(!(elapsed<=1000&&reason=="preparation-cancelled"&&destroyed))
+            throw std::runtime_error("OFF blocked on resource child: "+Json{{"elapsedMs",elapsed},{"limitMs",1000},{"reason",reason},{"resourceWorkerDestroyed",destroyed}}.dump());
         const auto logged=ymcc::deckydiag::record("prepare",r);
         need(!logged.value("resourceWorkerChildExitKnown",true)&&!logged.contains("resourceWorkerChildExitCode"),"our own OFF termination was reported as prior child exit");
         need(!logged.contains("resourceWorkerReturn")&&handles()==count,"confirmed OFF cleanup added failure facts or leaked handles");

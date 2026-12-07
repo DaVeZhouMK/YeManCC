@@ -180,6 +180,13 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
                 {"userTime100ns",deadlineRoot.available?json(deadlineRoot.userTime100ns):json(nullptr)},
                 {"kernelTime100ns",deadlineRoot.available?json(deadlineRoot.kernelTime100ns):json(nullptr)}};
         }catch(...){}
+        const auto& postWaitJob=captureLoopTiming.postWaitJob;
+        if(commandTimedOut&&postWaitJob.observed&&result.receipt.contains("query")&&current())try {
+            result.receipt["deadlinePostWaitJobAccounting"]={{"schema",1},{"scope","owned-command-job-after-root-wait-before-handle-close"},
+                {"available",postWaitJob.available},{"win32Error",postWaitJob.available?json(nullptr):json(postWaitJob.win32Error)},
+                {"totalProcesses",postWaitJob.available?json(postWaitJob.totalProcesses):json(nullptr)},
+                {"activeProcesses",postWaitJob.available?json(postWaitJob.activeProcesses):json(nullptr)}};
+        }catch(...){}
         // Inspect the owned output name once after capture, without consuming a failed report.
         if(commandTimedOut&&result.receipt.contains("query")&&!reportPath.empty()&&current())try {
             WIN32_FILE_ATTRIBUTE_DATA info{};

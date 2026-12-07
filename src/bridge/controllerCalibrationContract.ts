@@ -85,9 +85,10 @@ export interface ApplyRequest {
 }
 export type ApplyReceipt =
   | { ok: true; saved: true; requestId: string; snapshot: CalibrationSnapshot }
+  | { ok: false; saved: true; requestId: string; reason: 'calibration-power-expired'; snapshot: null }
   | { ok: false; saved: false; requestId: string;
       reason: 'revision-conflict' | 'source-changed' | 'unsupported-route' | 'invalid-config' |
-        'write-failed' | 'ownership-denied' | 'cancelled-before-commit';
+        'write-failed' | 'ownership-denied' | 'cancelled-before-commit' | 'calibration-power-expired';
       snapshot: CalibrationSnapshot | null };
 export interface CenterRequest {
   protocol: typeof AXIS_CALIBRATION_PROTOCOL;

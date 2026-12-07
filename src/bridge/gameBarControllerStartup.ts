@@ -1,5 +1,6 @@
 import { registry } from './api';
-import { loadSettings, saveSettingsSection, getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState } from './settingsRepository';
+import { loadSettings, updateSettings, getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState } from './settingsRepository';
+import { captureTaskBatchPower, withFirstTaskPower, type TaskPower } from './yeman';
 
 // Only the current user's controller launch shortcut. Game Bar/Win+G remain available.
 export const GAME_BAR_CONTROLLER_PATH = 'Software\\Microsoft\\GameBar';
@@ -8,6 +9,7 @@ export const GAME_BAR_CONTROLLER_CHANGED_EVENT = 'game-bar-controller-startup:ch
 let pending: Promise<unknown> = Promise.resolve();
 let startupGeneration = -1;
 let startupFlight: Promise<void> | undefined;
+let startupLifetime: AbortController | undefined;
 let manualRevision = 0;
 function serialized<T>(run: () => Promise<T>): Promise<T> {
     const next = pending.then(run);
@@ -27,56 +29,79 @@ async function rawState(): Promise<0 | 1 | null> {
 export async function readGameBarControllerEnabled(): Promise<boolean> {
     return (await rawState()) !== 0;
 }
-async function apply(enabled: boolean, current: () => void): Promise<void> {
+function publication(power: TaskPower): number {
+    if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交 Game Bar 手柄入口设置。');
+    return power.publicationRevision;
+}
+async function apply(enabled: boolean, power: TaskPower, current: () => void): Promise<void> {
     current();
     const desired = enabled ? 1 : 0;
     const before = await rawState();
     current();
+    await power.confirm();
+    current();
     if (before === desired) return;
-    const written = await registry.write('HKCU', GAME_BAR_CONTROLLER_PATH, GAME_BAR_CONTROLLER_VALUE, desired);
+    const written = await registry.writeGameBarController(enabled, power.powerScope, publication(power));
     current();
     if (written !== true) throw new Error('Windows 未确认 Game Bar 手柄入口设置写入。');
     const after = await rawState();
+    await power.confirm();
     current();
     if (after !== desired) throw new Error('Game Bar 手柄入口设置回读不一致，请检查 Windows 设置。');
 }
-/** One startup pass per settings generation; no wake hook, timer or registry polling. */
-export function ensureGameBarControllerStartup(): Promise<void> {
+/** Wait for initial admission outside the write queue; never retry admitted work after sleep. */
+export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<void> {
     const generation = getSettingsGeneration();
     if (startupGeneration === generation && startupFlight) return startupFlight;
     startupGeneration = generation;
     const revision = manualRevision;
-    startupFlight = serialized(async () => {
+    startupLifetime?.abort();
+    const lifetime = new AbortController();
+    startupLifetime = lifetime;
+    const abort = () => lifetime.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    startupFlight = withFirstTaskPower(lifetime.signal, power => serialized(async () => {
         const current = () => {
             assertSettingsGeneration(generation);
             if (revision !== manualRevision) throw new Error('Game Bar 启动设置已由用户操作接管。');
+            power.check();
         };
         current();
+        publication(power);
         const settings = await loadSettings();
         current();
         if (!getSettingsRecoveryState().persisted) throw new Error('配置尚未确认，暂不修改 Game Bar 手柄入口。');
         const choice = settings.startupDesired.gameBarControllerOnBoot;
         if (choice !== undefined && typeof choice !== 'boolean') throw new Error('Game Bar 开机偏好无效。');
-        await apply(choice === true, current); // Missing preference defaults OFF, including existing installs.
+        await apply(choice === true, power, current); // Missing preference defaults OFF, including existing installs.
         current();
         notify(choice === true);
+    })).finally(() => {
+        signal?.removeEventListener('abort', abort);
+        if (startupLifetime === lifetime) startupLifetime = undefined;
     });
     return startupFlight;
 }
-export function setGameBarControllerEnabled(enabled: boolean): Promise<void> {
-    if (typeof enabled !== 'boolean') return Promise.reject(new Error('Game Bar 手柄入口必须为开启或关闭。'));
+export async function setGameBarControllerEnabled(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') throw new Error('Game Bar 手柄入口必须为开启或关闭。');
     const generation = getSettingsGeneration();
+    const power = captureTaskBatchPower();
+    const powerPublicationRevision = publication(power);
     ++manualRevision; // Revoke an older startup read before the explicit operation is queued.
+    startupLifetime?.abort();
     return serialized(async () => {
-        const current = () => assertSettingsGeneration(generation);
+        const current = () => { assertSettingsGeneration(generation); power.check(); };
         current();
         await loadSettings();
         current();
         if (!getSettingsRecoveryState().persisted) throw new Error('配置尚未确认，无法保存 Game Bar 手柄入口。');
         // Durable intent first. A Windows failure is reported and receives no background retry.
-        await saveSettingsSection('startupDesired', { gameBarControllerOnBoot: enabled });
+        await updateSettings(settings => {
+            settings.startupDesired.gameBarControllerOnBoot = enabled;
+        }, {}, { ...power, powerPublicationRevision, check: current });
         current();
-        await apply(enabled, current);
+        await apply(enabled, power, current);
         current();
         notify(enabled);
     });

@@ -71,8 +71,8 @@ export function createPowerResumeQueue() {
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * Run one bounded wake transaction. Native Ready is committed first; the
- * daemon rebuild remains best-effort afterwards. App starts FanHost F5 from
+ * Acknowledge the Native Ready commit before best-effort daemon recovery.
+ * The acknowledgement itself is read-only and may be retried. App starts FanHost F5 from
  * power.resume-ready independently, so this transaction never waits for it.
  */
 export async function runPowerResumeTransaction(
@@ -91,10 +91,7 @@ export async function runPowerResumeTransaction(
   let lastReason: string | undefined;
   let commitAccepted = false;
 
-  // HC SystemReady completes synchronously: managers resume and the device
-  // open is fire-and-forget in a background task. The fan F5 is already
-  // triggered by `power.resume-ready`; the native Ready commit below never
-  // waits for it, matching upstream rather than gating the wake on the device.
+  // Native owns the commit; this read-only acknowledgement never waits for Fan F5.
   for (; commitAttempts < commitAttemptsLimit && !lastReason?.startsWith('superseded'); commitAttempts++) {
     if (!isCurrent()) {
       lastReason = 'superseded';

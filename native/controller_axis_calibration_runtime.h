@@ -180,6 +180,7 @@ static std::atomic<bool> acceptedCurrent{false};
 static std::atomic<bool> centerActive{false},watchActive{false};
 static std::atomic<std::uint64_t> ordinal{0};
 struct Center {bool active=false;std::string id;Binding source;long long revision=0;bool right=false;
+    std::optional<PowerPolicyWriteScope> power;
     std::uint64_t started=0,lastSequence=0,lastStored=0;std::size_t count=0;
     std::array<double,512> xs{},ys{};};
 static Center center;
@@ -421,11 +422,16 @@ static json apply(const json& request) {
     if(config.enabled&&config.applyToLocal)return failure(request,"unsupported-route");
     const auto expected=request["expectedInputRevision"].get<long long>();
     if(expected<0||expected>=9007199254740991LL)return failure(request,"invalid-config");
+    if(!request.contains("powerScope")||!request.contains("powerPublicationRevision"))return failure(request,"calibration-power-expired");
+    std::optional<PowerPolicyWriteScope> power;
+    try{power.emplace(request);}catch(const PowerWriteAdmissionRejected&){return failure(request,"calibration-power-expired");}
+    const auto powerCurrent=[&]{return power->publicationCurrent();};
     json committed;const char* rejected=nullptr;bool written=false;
     {
         SettingsFileGuard settingsLock;
         const auto current=ymSettingsReadUnlocked();const auto input=current.value("input",json::object());
-        if(input.value("revision",0LL)!=expected)rejected="revision-conflict";
+        if(!powerCurrent())rejected="calibration-power-expired";
+        else if(input.value("revision",0LL)!=expected)rejected="revision-conflict";
         else {
             InputCaptureGamepadSnapshot sample;Binding source;
             const bool requestedSource=request.contains("source")&&!request["source"].is_null();
@@ -460,8 +466,9 @@ static json apply(const json& request) {
                     if((config.enabled||bindCurrent)&&!same(source,binding(latest,GetTickCount64())))rejected="source-changed";
                     else {
                         bool conflict=false,protectedSwitch=false;
-                        written=ymSettingsWriteDocumentUnlocked(next.dump(),nullptr,&current,&committed,false,expected,&conflict,&protectedSwitch);
-                        if(!written)rejected=conflict?"revision-conflict":protectedSwitch?"ownership-denied":"write-failed";
+                        written=ymSettingsWriteDocumentUnlocked(next.dump(),nullptr,&current,&committed,false,expected,&conflict,&protectedSwitch,
+                            false,{},nullptr,nullptr,{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,powerCurrent);
+                        if(!written)rejected=!powerCurrent()?"calibration-power-expired":conflict?"revision-conflict":protectedSwitch?"ownership-denied":"write-failed";
                     }
                 }
             }
@@ -469,10 +476,15 @@ static json apply(const json& request) {
     }
     if(!written){refresh(ymSettingsSection("input"));return failure(request,rejected?rejected:"write-failed");}
     refresh(committed.at("input"));
+    const auto savedOnly=[&]{return json{{"ok",false},{"saved",true},{"requestId",request["requestId"]},
+        {"reason","calibration-power-expired"},{"snapshot",nullptr}};};
+    if(!powerCurrent())return savedOnly();
     const auto result=snapshot(true);
     appendNativeLifecycleLog("controller-axis-calibration-apply",{{"requestId",request["requestId"]},
         {"inputRevision",expected+1},{"inputConfigHash",result["inputConfigHash"]},{"saved",true},{"outputAccepted",false}});
+    if(!powerCurrent())return savedOnly();
     gamepadSerialPostOwnedEvent("controller.axisCalibration.changed",result);
+    if(!powerCurrent())return savedOnly();
     return {{"ok",true},{"saved",true},{"requestId",request["requestId"]},{"snapshot",result}};
 }
 static json startCenter(const json& request) {
@@ -481,6 +493,8 @@ static json startCenter(const json& request) {
     if(request.value("protocol",std::string{})!=protocol||!request.contains("source")||
        !request.contains("expectedInputRevision")||!request["expectedInputRevision"].is_number_integer())throw std::runtime_error("invalid-center-request");
     const auto side=request.value("side",std::string{});if(side!="left"&&side!="right")throw std::runtime_error("invalid-center-side");
+    if(!request.contains("powerScope")||!request.contains("powerPublicationRevision"))throw std::runtime_error("center-power-expired");
+    PowerPolicyWriteScope power(request);
     InputCaptureGamepadSnapshot sample;{std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);sample=g_inputCaptureGamepadSnapshot;}
     const auto b=binding(sample,GetTickCount64());if(!matches(request["source"],b))throw std::runtime_error("center-source-changed");
     const auto rev=request["expectedInputRevision"].get<long long>();if(rev!=inputRevision.load(std::memory_order_acquire))throw std::runtime_error("center-revision-conflict");
@@ -497,14 +511,15 @@ static json startCenter(const json& request) {
         throw std::runtime_error("center-input-stopped");
     if(!std::atomic_load_explicit(&published,std::memory_order_acquire)||
        rev!=inputRevision.load(std::memory_order_acquire))throw std::runtime_error("center-revision-conflict");
+    if(!power.publicationCurrent())throw PowerWriteAdmissionRejected("center-power-expired");
     if(center.active)throw std::runtime_error("center-session-busy");
     center={};center.active=true;center.id=std::move(requested);
-    center.source=b;center.revision=rev;center.right=side=="right";center.started=GetTickCount64();
+    center.source=b;center.revision=rev;center.right=side=="right";center.started=GetTickCount64();center.power=std::move(power);
     centerActive.store(true,std::memory_order_release);return {{"sessionId",center.id}};
 }
 static json cancelCenter(const json& request) {
     std::lock_guard<std::mutex> lock(mx);
-    if(center.active&&request.value("sessionId",std::string{})==center.id){center.active=false;centerActive.store(false,std::memory_order_release);}
+    if(center.active&&request.value("sessionId",std::string{})==center.id){center.active=false;center.power.reset();centerActive.store(false,std::memory_order_release);}
     return {{"ok",true}};
 }
 static json observe(const json& request) {
@@ -532,11 +547,12 @@ static json observe(const json& request) {
 static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
     if(!centerActive.load(std::memory_order_acquire)&&!watchActive.load(std::memory_order_acquire))return;
     try {
-        const auto now=GetTickCount64();json receipt;bool publish=false;std::string observedWatch;
+        const auto now=GetTickCount64();json receipt;std::optional<PowerPolicyWriteScope> receiptPower;bool publish=false;std::string observedWatch;
         {std::lock_guard<std::mutex> lock(mx);
             if(center.active){
                 const auto b=binding(sample,now);const char* reason=nullptr;
-                if(!same(b,center.source))reason="source-changed";
+                if(!center.power||!center.power->current())reason="center-power-expired";
+                else if(!same(b,center.source))reason="source-changed";
                 else if(inputRevision.load(std::memory_order_acquire)!=center.revision)reason="revision-conflict";
                 if(!reason&&sample.readAttemptSequence!=center.lastSequence&&(!center.lastStored||now-center.lastStored>=5)&&center.count<center.xs.size()){
                     center.lastSequence=sample.readAttemptSequence;center.lastStored=now;
@@ -557,7 +573,8 @@ static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
                             {"side",center.right?"right":"left"},{"sampleCount",n},{"centerX",cx},{"centerY",cy},{"noiseP99",noise[index]}};
                         else receipt["reason"]="source-not-stably-centered";
                     }
-                    center.active=false;centerActive.store(false,std::memory_order_release);
+                    if(receipt.value("ok",false))receiptPower=center.power;
+                    center.active=false;center.power.reset();centerActive.store(false,std::memory_order_release);
                 }
             }
             if(watchActive.load(std::memory_order_acquire)&&gamepadUiInputEligible()&&(!lastWatchAt||now-lastWatchAt>=100)){
@@ -565,7 +582,13 @@ static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
             }
         }
         if(!receipt.is_null()){
+            const auto retireStaleReceipt=[&]{
+                if(receiptPower&&!receiptPower->current()&&receipt.value("ok",false))
+                    receipt={{"ok",false},{"sessionId",receipt.at("sessionId")},{"reason","center-power-expired"}};
+            };
+            retireStaleReceipt();
             appendNativeLifecycleLog("controller-axis-calibration-center",receipt);
+            retireStaleReceipt();
             gamepadSerialPostOwnedEvent("controller.axisCalibration.changed",std::move(receipt));
         }
         if(publish){
@@ -588,7 +611,7 @@ static void stop() noexcept {
     acceptedCurrent.store(false,std::memory_order_release);
     try {std::unique_lock<InputHostMutex> hostLock(g_inputHostMx,std::try_to_lock);
         if(hostLock.owns_lock())accepted={};}catch(...){}
-    try {std::lock_guard<std::mutex> lock(mx);center.active=false;centerActive.store(false,std::memory_order_release);
+    try {std::lock_guard<std::mutex> lock(mx);center.active=false;center.power.reset();centerActive.store(false,std::memory_order_release);
         watchActive.store(false,std::memory_order_release);watchId.clear();}catch(...){}
 }
 } // namespace axisCalibrationRuntime

@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const source = filename => fs.readFileSync(new URL('../' + filename, import.meta.url), 'utf8');
+function select(text, ...names) {
+  const ast = ts.createSourceFile('fixture.ts', text, ts.ScriptTarget.Latest, true);
+  return names.map(name => {
+    const n = ast.statements.find(n => n.name?.text === name || n.declarationList?.declarations.some(d => d.name.getText(ast) === name));
+    return n?.getText(ast).replace(/^export /, '') ?? '';
+  }).join('\n');
+}
+const power = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'onBootToggle', 'retryBootToggle');
+const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror');
+function fixture({ desired = false, task = false, taskFailure = false, lateTaskFailure = false, saveFailure = false } = {}) {
+  const calls = [];
+  const context = vm.createContext({
+    busy: { value: false }, bootOn: { value: task }, errMsg: { value: '' }, bootRetry: { value: null },
+    canRefresh: () => true, captureKeyFeedbackControlChange: () => cue => calls.push(['cue', cue]),
+    startupFeedbackEpoch: 1, ownsStartupFeedback: epoch => epoch === 1,
+    BOOT_CONTROL_CENTER_TASK: 'control-center',
+    captureTaskBatchPower() { return { powerScope: [1, 0, 0], check() {}, async confirm() {} }; },
+    withFirstTaskPower(signal, run) { return run(context.captureTaskBatchPower()); },
+    getSettingsGeneration() { return 1; }, assertSettingsGeneration(generation) { assert.equal(generation, 1); },
+    async toggleTask(name, on) {
+      assert.equal(name, 'control-center');
+      calls.push(['task', on]);
+      if (taskFailure) throw Error('scheduler denied');
+      task = on;
+      if (lateTaskFailure) { lateTaskFailure = false; throw Error('confirmation lost after scheduler write'); }
+      return on;
+    },
+    async bootMirrorExists() { calls.push(['exists']); return task; },
+    async readBootMirrorState() { calls.push(['readback']); return task; },
+    async readSettingsSection() { calls.push(['read']); return { bootControlCenter: desired }; },
+    async updateSettings(mutator) {
+      const settings = { startupDesired: { bootControlCenter: desired } };
+      mutator(settings);
+      calls.push(['save', settings.startupDesired.bootControlCenter]);
+      if (saveFailure) throw Error('storage denied');
+      desired = settings.startupDesired.bootControlCenter;
+    },
+  });
+  vm.runInContext(ts.transpileModule(power + '\n' + bridge + '\n' +
+    'globalThis.press = onBootToggle; globalThis.retry = typeof retryBootToggle === "function" ? retryBootToggle : null; globalThis.heal = typeof healBootMirror === "function" ? healBootMirror : null;',
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  return { context, calls, state: () => [desired, task], async press(on) { await context.press(on, () => calls.push(['accept'])); } };
+}
+
+for (const initial of [false, true]) {
+  const failed = fixture({ desired: initial, task: initial, taskFailure: true });
+  await failed.press(!initial);
+  assert.deepEqual(failed.state(), [initial, initial], 'scheduler rejection persisted an unfulfilled request');
+  assert(!failed.calls.some(([call]) => call === 'save' || call === 'accept'));
+  assert.match(failed.context.errMsg.value, /scheduler denied/);
+  const ok = fixture({ desired: initial, task: initial });
+  await ok.press(!initial);
+  assert.deepEqual(ok.state(), [!initial, !initial]);
+  assert.deepEqual(ok.calls, [['task', !initial], ['save', !initial], ['accept']]);
+}
+const saveFailure = fixture({ saveFailure: true });
+await saveFailure.press(true);
+assert.deepEqual(saveFailure.state(), [false, true]);
+assert.equal(saveFailure.context.bootOn.value, true, 'UI hid the actual task after a storage failure');
+assert.match(saveFailure.context.errMsg.value, /storage denied/);
+assert(!saveFailure.calls.some(([call]) => call === 'accept'));
+
+const queued = fixture({ desired: true, task: true });
+await Promise.all([queued.press(false), queued.context.heal()]);
+assert.deepEqual(queued.state(), [false, false]);
+assert.deepEqual(queued.calls.filter(([call]) => call !== 'accept'), [['task', false], ['save', false], ['read']]);
+const repair = fixture({ desired: true });
+await Promise.all([repair.context.heal(), repair.press(false)]);
+assert.deepEqual(repair.state(), [false, false]);
+assert.deepEqual(repair.calls, [['read'], ['exists'], ['task', true], ['task', false], ['save', false], ['accept']]);
+const failedDisable = fixture({ desired: true, task: true, saveFailure: true });
+await Promise.all([failedDisable.press(false), failedDisable.context.heal()]);
+assert.deepEqual(failedDisable.state(), [true, false]);
+assert(!failedDisable.calls.some(([call, on]) => call === 'task' && on));
+const lostConfirmation = fixture({ desired: true, task: true, lateTaskFailure: true });
+await Promise.all([lostConfirmation.press(false), lostConfirmation.context.heal()]);
+assert.deepEqual(lostConfirmation.state(), [true, false], 'queued healing must not restore a task removed before confirmation failed');
+assert.equal(lostConfirmation.context.bootOn.value, false);
+assert.match(lostConfirmation.context.errMsg.value, /confirmation lost/);
+assert.deepEqual(lostConfirmation.calls, [['task', false], ['readback']]);
+assert.equal(lostConfirmation.context.bootRetry.value, false, 'UI should retain the requested OFF direction');
+await lostConfirmation.context.retry({});
+assert.deepEqual(lostConfirmation.state(), [false, false], 'retry should save OFF without turning the task back on');
+assert.deepEqual(lostConfirmation.calls.slice(2), [['task', false], ['save', false], ['cue', 'DefaultOk']]);
+assert.equal(lostConfirmation.context.bootRetry.value, null);
+assert.equal(lostConfirmation.context.errMsg.value, '');
+await lostConfirmation.context.retry({});
+assert.equal(lostConfirmation.calls.length, 5, 'no retry should remain after success');
+console.log('PASS: control-center task persistence, serialization and same-direction retry');

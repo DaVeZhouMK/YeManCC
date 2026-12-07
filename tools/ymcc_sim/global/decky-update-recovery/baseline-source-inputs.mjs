@@ -5,7 +5,8 @@ import {NATIVE_LAUNCH_NOIO_SOURCE_INPUTS} from './native-launch-noio/index.mjs';
 import {NATIVE_LAUNCH_WORKER_SOURCE_INPUTS} from './native-launch-worker.mjs';
 import {CSS_APPEARANCE_WORKER_SOURCE_INPUTS} from './css-appearance-worker.mjs';
 import {getCssAppearanceInputs} from './css-appearance-sequence.mjs';
-export function getBaselineSourceFiles(repoRoot){
+import {officialLoaderRelativePath} from './official-loader-data.mjs';
+export function getBaselineSourceFiles(repoRoot,{externalLoader=false}={}){
 const root=path.resolve(repoRoot),here=path.join(root,'tools/ymcc_sim/global/decky-update-recovery');
 function closure(file,seen=new Set()) {if(seen.has(file)||!fs.existsSync(file))return seen;seen.add(file);for(const m of fs.readFileSync(file,'utf8').matchAll(/^\s*#include\s+"([^"\n]+)"/gm)){const candidate=[path.resolve(path.dirname(file),m[1]),path.join(root,'native',m[1]),path.join(root,'deps/json',m[1])].find(fs.existsSync);if(candidate&&candidate.startsWith(root+path.sep))closure(candidate,seen);}return seen;}
 const files=[path.join(root,'tools/ymcc_sim/global/decky-persistent-lifecycle/baseline-environment.mjs'),path.join(root,'tools/decky_wake_chain_selftest.mjs'),path.join(root,'tools/fixtures/decky_mirror_host_fixture.mjs'),path.join(root,'src/bridge/deckyMirrorRelay.ts'),path.join(root,'tools/decky_sidebar_frontend_boot_selftest.mjs'),path.join(root,'native/decky_sidebar_frontend_update.js'),path.join(root,'native/decky_sidebar_frontend_update_script.h'),path.join(root,'tools/decky_manual_repair_selftest.mjs'),path.join(root,'src/bridge/deckySidebar.ts'),path.join(root,'native/decky_sidebar_manual_repair.h'),...new Set([...closure(path.join(here,'native-fixture.cpp')),...closure(path.join(root,'native/decky_update_recovery.h')),path.join(root,'native/main.cpp'),path.join(root,'native/steam_live.js'),path.join(root,'native/steam_live_script.h'),path.join(root,'native/steam_ui_mode.h'),...fs.readdirSync(here).filter(f=>!f.endsWith('.md')&&fs.statSync(path.join(here,f)).isFile()).map(f=>path.join(here,f))])];
@@ -56,9 +57,14 @@ for(let index=0;index<files.length;index++){
 }
 // Nested native consumers compile their own source trees, not only the main
 // recovery fixture. Close every declared native translation unit/header too.
+files.push(path.join(root,'native/steam_window_event_budget.h'),path.join(root,'native/steam_startup_capture_diagnostic.h'));
 const nestedNative=new Set();for(const file of [...files])if(/\.(?:cpp|h)$/.test(file)&&file!==path.join(root,'native/main.cpp'))closure(file,nestedNative);
 for(const file of nestedNative)if(!files.includes(file))files.push(file);
 // Existing explicit shared-power variant; no default producer or new ID.
 for(const relative of ["native/sleep_power_observation.h","native/sleep_power_remote_contract.h","native/sleep_power_remote_provider.h","tools/ymcc_sim/global/decky-update-recovery/shared-power-remote-provider.h","native/recovery_power_projection.h","native/recovery_resume_commit.h","native/recovery_state_publisher.h","native/recovery_power_boundary.h","native/steam_original_recovery_runtime.h","native/steam_original_recovery_policy.h","native/sleep_recovery_auto.h","native/sleep_resume_classification_native.inc","native/sleep_power_revocation.h","native/recovery_service.cpp","native/recovery_ui_progress.h","native/sleep_power_state.h","tools/recovery_ui_progress_win32_selftest.cpp","tools/fixtures/recovery_shared_power.mjs","tools/fixtures/recovery_shared_power_cases.h"]){const file=path.join(root,relative);if(!files.includes(file))files.push(file);}
-return files;
+for(const relative of ['tools/ymcc_sim/global/decky-update-recovery/official-loader-data.mjs','tools/decky-loader-contract.mjs']){
+ const file=path.join(root,relative);
+ if(!files.includes(file))files.push(file);
+}
+return externalLoader?files.filter(file=>file!==path.join(root,officialLoaderRelativePath)):files;
 }

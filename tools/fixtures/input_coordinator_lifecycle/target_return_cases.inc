@@ -116,6 +116,7 @@ static void preparePcCase(const std::string& name){
  g_inputShortcutRuntime.clear();g_externalPriorityVirtualSuspended=false;g_inputCaptureStop=false;reg_fs();
  cases.push_back({{"name","TARGET-RETURN/PC/"+name},{"controlledFamily","unregistered ordinary PC"},{"realManagedChild",true},{"sourcePresent",false}});
  const auto on=targetDocument("dualsense-edge",0);check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"target return PC seeds an actual private settings request");inputCaptureRefreshRealStickSettings(true);
+ fullPipeConfirmInactiveDesktopMouse();
 }
 static duty::Record historical(){
  duty::Record record;record.machineBinding="fixture-machine";

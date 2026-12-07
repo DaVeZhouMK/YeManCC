@@ -62,7 +62,7 @@ function privateFault(bytes){
  `    throw std::runtime_error(provider + " returned unusable metadata: " + reason);`);
  s=one(s,`        if (!body.is_null() && !usableIgdbResponse(url, body, result))
             throwMetadataSemanticFailure(url, provider, "igdb-search-envelope", "invalid-provider-envelope", attempts);`,'');
- s=one(s,`        if (!usable(data))
+ s=one(s,`        if (!usableSteamSearchEnvelope(data, shape))
             throwMetadataSemanticFailure(url, "steam", "steam-search-envelope", "invalid-provider-envelope", attempts);`,'');
  s=one(s,`    if (evidence.retryableFailures > 0) {
         failures.push_back({{"stage", "artwork-discovery"}`,`    if (false && evidence.retryableFailures > 0) {

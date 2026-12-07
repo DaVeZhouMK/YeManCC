@@ -78,7 +78,7 @@ YMCC / PowerControl 并列。经源码盘点，启动、输入、风扇、调度
 
 ## 构建与验收
 
-`build.ps1` 只读指定本地资源和本机 HWiNFO EXE，先固定安装器源码，再生成资源清单并调用 `Compile-Setup.ps1`。WebView2 SDK 使用仓库已有的必要三个二进制及许可。已压缩资源的外层 ZIP 使用 NoCompression，避免重复压缩导致体积膨胀。构建记录包含所有源字节、资源/安装器身份和 HWiNFO 来源。
+`build.ps1` 必须显式传入已下载并验收的 `-ProgramZip` 和同一发布的 `-ReleaseManifest`。它用共享发布读回验证 ZIP 哈希、包内版本和 EXE，并要求源码 `package.json` / `version.json` 同版本。安装器显示核心版本，EXE 文件版本为 `<核心版本>.<InstallerRevision>`（默认修订 `1`）。它只读指定本地资源和本机 HWiNFO EXE，先固定安装器源码，再生成资源清单并调用 `Compile-Setup.ps1`。WebView2 SDK 使用仓库已有的必要三个二进制及许可。已压缩资源的外层 ZIP 使用 NoCompression。构建记录包含源字节、发布清单/ZIP/安装器身份和 HWiNFO 来源。
 
 `--validate <新隔离目录>` 实际展开并校验八项资源，不运行它们。构建输出及证据均在仓库外；历史 EXE、预览和失败证据保持原样。
 

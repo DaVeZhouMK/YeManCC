@@ -1,7 +1,7 @@
 """Own offline tests only; fixtures and receipts stay in --output-dir.
 
 The default suite requires a registered ordinary historical export.
---native-lifecycle-only runs bounded synthetic cases without that archive.
+--native-lifecycle-only and --wake-arm-only run bounded cases without that archive.
 No native compilation, application, network or process control is performed.
 """
 from __future__ import annotations
@@ -193,10 +193,12 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--historical-zip")
     parser.add_argument("--registration", help="explicit project's archive move/registration JSON")
-    parser.add_argument("--native-lifecycle-only", action="store_true",
+    selections = parser.add_mutually_exclusive_group()
+    selections.add_argument("--native-lifecycle-only", action="store_true",
                         help="only native lifecycle admission/budget cases; no historical replay")
+    selections.add_argument("--wake-arm-only", action="store_true", help="only wake arming projection and field ZIP cases")
     args = parser.parse_args(argv)
-    if not args.native_lifecycle_only and not (args.historical_zip and args.registration):
+    if not (args.native_lifecycle_only or args.wake_arm_only) and not (args.historical_zip and args.registration):
         parser.error("--historical-zip and --registration are required for the default suite")
     out = Path(args.output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -231,9 +233,201 @@ def main(argv=None):
     original = {"pid": 101, "created": "134367300000000001", "path": "D:\\Games\\Original.exe", "windowsSession": 2}
     client = {"pid": 202, "created": "134367200000000001", "root": "D:\\Steam", "windowsSession": 2,
               "accountKnown": True, "accountPinned": True, "identityToken": "opaque-account-bound-token", "account": 12345}
-    native_lifecycle_cases(case, archive, errors, facts, original, client)
-    if args.native_lifecycle_only:
-        return write_results(out, checks, {"skipped": True, "reason": "native-lifecycle-only; no historical archive read"})
+    if not args.wake_arm_only:
+        native_lifecycle_cases(case, archive, errors, facts, original, client)
+        if args.native_lifecycle_only:
+            return write_results(out, checks, {"skipped": True, "reason": "native-lifecycle-only; no historical archive read"})
+
+    def wake_arming_projection():
+        armed = "sleep-recovery-automatic-armed"
+        waiting = "sleep-steam-wake-await-kernel"
+        records = [
+            {"event": armed, "details": {"repairTriggered": True}},
+            {"event": armed, "details": {"repairTriggered": False, "observationArmed": True}},
+            {"event": waiting, "details": {"repairTriggered": False, "observationArmed": False}},
+            {"event": armed, "details": {"repairTriggered": "true", "observationArmed": 1}},
+            {"event": "steam-other-event", "details": {"repairTriggered": True, "observationArmed": True}},
+            {"event": armed, "repairTriggered": True, "observationArmed": True},
+        ]
+        p = archive("wake-arming.zip", [("sleep-facts.log", "".join(json.dumps(row)+"\n" for row in records))])
+        report = TOOL.Extractor().run(p)
+        require(report["status"] == "parsed", str(report["errors"]))
+        projected = [[(f["namespace"], f["field"], f["value"]) for f in e["facts"]] for e in report["events"]]
+        require(projected == [
+            [("observation", "repairTriggered", True)],
+            [("observation", "repairTriggered", False), ("observation", "observationArmed", True)],
+            [("observation", "repairTriggered", False), ("observation", "observationArmed", False)],
+            [], [("actionReceipt", "repairTriggered", True)], [("observation", "repairTriggered", True)],
+        ], str(projected))
+        require(report["events"][0]["facts"][0]["source"] == {
+            "member": "sleep-facts.log", "line": 1, "jsonPointer": "/details/repairTriggered"})
+    case("wake-armed-facts-are-observations-not-action-receipts", wake_arming_projection)
+
+    def wake_attempt_counters():
+        terminal = "sleep-recovery-automatic-result"
+        counters = {"list": 0, "input": 1, "inputDispatches": 2, "pidWindow": 3}
+        records = [
+            {"event": terminal, "details": {"attempts": {**counters, "after": {"repairTriggered": True}}}},
+            {"event": terminal, "details": {"attempts": {"list": True, "input": "1", "inputDispatches": -1}}},
+            {"event": terminal, "details": {"attempts": [{"list": 0}], "receipt": {"attempts": counters}}},
+            {"event": terminal, "attempts": counters},
+            {"event": "sleep-recovery-automatic-armed", "details": {"attempts": counters}},
+            {"event": terminal, "details": {"attempts": {"inputDispatches": 0.0, "list": None}}},
+            {"event": terminal, "details": {"attempts": {"inputDispatches": 0}}},
+        ]
+        p = archive("wake-attempt-counters.zip", [
+            ("sleep-facts.log", "".join(json.dumps(row)+"\n" for row in records)),
+            ("sleep-factsXlog", json.dumps(records[0])+"\n"),
+            ("wake-recovery-current.json", {"attempts": counters, "details": {"attempts": counters}}),
+            ("wake-recovery-last.json", {"attempts": counters}),
+        ])
+        report = TOOL.Extractor().run(p)
+        require(report["status"] == "parsed" and not report["errors"], str(report["errors"]))
+        require(not facts(report, "repairTriggered"))
+        actual = sorted((f["source"]["member"], f["source"]["line"], f["source"]["jsonPointer"],
+                         f["namespace"], f["field"], f["value"])
+                        for e in report["events"] for f in e["facts"] if f["field"] in counters)
+        expected = [("sleep-facts.log", 1, "/details/attempts/"+k, "attemptCounter", k, v)
+                    for k, v in counters.items() if k != "pidWindow"]
+        expected.append(("sleep-facts.log", 7, "/details/attempts/inputDispatches",
+                         "attemptCounter", "inputDispatches", 0))
+        expected.extend(("wake-recovery-current.json", i, "/attempts/"+k, "attemptCounter", k, v)
+                        for i, (k, v) in enumerate(counters.items(), 3))
+        require(actual == sorted(expected), str(actual))
+    case("wake-attempt-counters-require-exact-path-and-nonnegative-integer", wake_attempt_counters)
+
+    def wake_report_receipt():
+        terminal = "sleep-recovery-automatic-result"
+        rows = [
+            {"event": terminal, "details": {"feedbackSaved": True}},
+            {"event": terminal, "details": {"feedbackSaved": False}},
+            {"event": terminal, "details": {"feedbackSaved": 0}},
+            {"event": terminal, "details": {"feedbackSaved": "true"}},
+            {"event": terminal, "details": {"feedbackSaved": None}},
+            {"event": terminal, "feedbackSaved": True},
+            {"event": terminal, "details": {"receipt": {"feedbackSaved": True}}},
+            {"event": "sleep-recovery-automatic-armed", "details": {"feedbackSaved": True}},
+        ]
+        p = archive("wake-report-receipt.zip", [
+            ("sleep-facts.log", "".join(json.dumps(row)+"\n" for row in rows)),
+            ("wake-recovery-current.json", {"feedbackSaved": True}),
+        ])
+        report = TOOL.Extractor().run(p)
+        require(report["status"] == "parsed" and not report["errors"], str(report["errors"]))
+        actual = [(f["namespace"], f["value"], f["source"]) for f in facts(report, "feedbackSaved")]
+        require(actual == [("reportReceipt", value, {"member": "sleep-facts.log", "line": line,
+                    "jsonPointer": "/details/feedbackSaved"}) for line, value in [(1, True), (2, False)]], str(actual))
+        require(all(type(value) is bool for _, value, _ in actual))
+    case("wake-report-save-receipt-is-not-action-or-input-evidence", wake_report_receipt)
+
+    def wake_input_dispatch_receipt():
+        event = "sleep-steam-input-resume-result"
+        rows = [{"event": event, "details": {"generation": 9, "configEpoch": 3, "requestDispatched": value}}
+                for value in (False, True, None, 0, "false")]
+        rows.extend([{"event": event, "requestDispatched": True},
+                     {"event": event, "details": {"receipt": {"requestDispatched": True}}},
+                     {"event": "sleep-recovery-automatic-result", "details": {"requestDispatched": True,
+                                                                              "attempts": {"inputDispatches": 2}}}])
+        p = archive("wake-input-dispatch-receipt.zip", [("sleep-facts.log.1", "".join(json.dumps(r)+"\n" for r in rows)),
+                    ("wake-recovery-current.json", {"requestDispatched": True})])
+        report = TOOL.Extractor().run(p)
+        require(report["status"] == "parsed")
+        actual = [(f["namespace"], f["value"], f["source"]) for f in facts(report, "requestDispatched")]
+        require(actual == [("dispatchReceipt", v, {"member": "sleep-facts.log.1", "line": line,
+                    "jsonPointer": "/details/requestDispatched"}) for line, v in [(1, False), (2, True)]], str(actual))
+        require(len(facts(report, "inputDispatches")) == 1 and facts(report, "inputDispatches")[0]["namespace"] == "attemptCounter")
+    case("wake-input-dispatch-receipt-is-not-an-attempt-counter", wake_input_dispatch_receipt)
+
+    def wake_report_boundary():
+        previous = {"available": True, "generation": 12, "writerPid": 33,
+                    "writerProcessCreation100ns": "134409231233878387", "phase": "blocked",
+                    "reason": "overlay", "recordEpoch": 456.25, "sameGenerationAsCurrent": False}
+        current = {"generation": 12, "configEpoch": 4, "currentPowerGeneration": 13,
+                   "currentConfigEpoch": 5, "lastCompletedReport": previous}
+        p = archive("wake-report-boundary.zip", [("wake-recovery-current.json", current),
+                                                  ("wake-recovery-last.json", current)])
+        report = TOOL.Extractor().run(p)
+        require(report["status"] == "parsed")
+        scopes = {e["scope"]["role"]: e["scope"]["reportBoundary"] for e in report["events"]}
+        boundary = scopes["current"]
+        for field, line in [("generation", 2), ("configEpoch", 3), ("currentPowerGeneration", 4),
+                            ("currentConfigEpoch", 5)]:
+            require(boundary.get(field) == {"value": current[field], "source": {
+                "member": "wake-recovery-current.json", "line": line, "jsonPointer": "/"+field}}, field)
+        for line, (field, value) in enumerate(previous.items(), 7):
+            require(boundary["lastCompletedReport"][field] == {"value": value, "source": {
+                "member": "wake-recovery-current.json", "line": line,
+                "jsonPointer": "/lastCompletedReport/"+field}}, field)
+        require(set(scopes["last"]) == {"generation", "configEpoch", "recordEpoch", "linkSerial"})
+    case("wake-report-boundary-keeps-task-current-and-history-separate", wake_report_boundary)
+
+    def wake_report_boundary_unknown():
+        invalid = {"available": True, "generation": -1, "writerPid": 0,
+                   "writerProcessCreation100ns": 17, "phase": False, "reason": [],
+                   "recordEpoch": -3.5, "sameGenerationAsCurrent": 1}
+        samples = [
+            ({"after": {"currentPowerGeneration": 9, "currentConfigEpoch": 2,
+                        "lastCompletedReport": {"available": True, "sameGenerationAsCurrent": True}}}, {}),
+            ({"currentPowerGeneration": True, "currentConfigEpoch": 1 << 64,
+              "lastCompletedReport": invalid}, {"available": True}),
+            ({"lastCompletedReport": {"available": False, "sameGenerationAsCurrent": True}}, {"available": False}),
+            ({"generation": 9, "currentPowerGeneration": 9, "configEpoch": 2, "currentConfigEpoch": 2,
+              "lastCompletedReport": {"available": True, "generation": 9}}, {"available": True, "generation": 9}),
+            ({"lastCompletedReport": {"available": 1, "sameGenerationAsCurrent": True}}, {}),
+        ]
+        unknown = {"value": "unknown", "source": "unknown"}
+        for i, (snapshot, expected) in enumerate(samples):
+            p = archive(f"wake-report-boundary-unknown-{i}.zip", [("wake-recovery-current.json", snapshot)])
+            report = TOOL.Extractor().run(p)
+            require(report["status"] == "parsed")
+            boundary = report["events"][0]["scope"]["reportBoundary"]
+            for field in ("currentPowerGeneration", "currentConfigEpoch"):
+                item = boundary.get(field)
+                if i == 3:
+                    require(item is not None and item["value"] == snapshot[field], field)
+                else:
+                    require(item == unknown, f"{i}: {field}")
+            for field in invalid:
+                item = boundary["lastCompletedReport"][field]
+                if field in expected:
+                    require(item["value"] == expected[field] and type(item["value"]) is type(expected[field]), field)
+                else:
+                    require(item == unknown, f"{i}: {field}: {item}")
+    case("wake-report-boundary-missing-and-invalid-fields-are-not-inferred", wake_report_boundary_unknown)
+
+    def field_zip_padding():
+        p = archive("wake-export-unpadded.zip", [("sleep-facts.log", json.dumps({
+            "event": "sleep-recovery-automatic-armed", "details": {"repairTriggered": True}})+"\n")])
+        original = p.read_bytes()
+        block = 10240
+        padding = b"\0" * (-len(original) % block)
+        require(len(padding) > 1)
+        baseline = TOOL.Extractor().run(p)
+        require(baseline["status"] == "parsed")
+        padded = fixtures / "wake-export-padded.zip"
+        padded.write_bytes(original + padding)
+        report = TOOL.Extractor().run(padded)
+        require(report["status"] == "parsed", str(report["errors"]))
+        require(report["events"] == baseline["events"] and report["members"] == baseline["members"])
+        require(report["input"]["sha256"] == hashlib.sha256(original + padding).hexdigest())
+        require("ARCHIVE_BYTE_LIMIT" in errors(TOOL.Extractor({"archiveBytes": len(original)}).run(padded)))
+        wrong_offset = bytearray(original)
+        struct.pack_into("<I", wrong_offset, len(original)-6, 0)
+        comment_with_padding = original[:-2] + b"\x01\x00a" + padding[1:]
+        for name, data in {
+            "nonzero": original + padding[:-1] + b"x",
+            "unaligned": original + padding[:-1],
+            "extra-block": original + padding + b"\0" * block,
+            "wrong-offset": bytes(wrong_offset) + padding,
+            "comment-with-padding": comment_with_padding,
+        }.items():
+            invalid = fixtures / f"wake-export-padding-{name}.zip"
+            invalid.write_bytes(data)
+            refused = TOOL.Extractor().run(invalid)
+            require(not refused["events"] and "INVALID_ZIP_DIRECTORY" in errors(refused), name)
+    case("field-zip-only-accepts-one-aligned-zero-filled-final-block", field_zip_padding)
+    if args.wake_arm_only:
+        return write_results(out, checks, {"skipped": True, "reason": "wake-arm-only; no historical archive read"})
 
     before = {"generation": 8, "game": original, "steamClient": client,
               "nativeRecordDiagnostic": {"recordState": "present-original-primary", "nativeUiAppState": {"nativeAppFlags": 8196}},

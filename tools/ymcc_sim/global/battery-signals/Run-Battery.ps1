@@ -14,6 +14,7 @@ $inputs=@('tools/ymcc_sim/global/battery-signals/Run-Battery.ps1','tools/ymcc_si
 $inputs+=@('capabilities/HcDeviceCapabilityCatalog.cs','capabilities/HcDeviceCapabilityCatalog.generated.cs','capabilities/HcSecondaryDisplayCapabilityCatalog.cs','capabilities/HcBatteryCapabilityCatalog.cs','capabilities/HcBatteryCapabilityCatalog.generated.cs','capabilities/hc-device-catalog.json','capabilities/hc-battery-policy.json','docs/battery-charge-capabilities.json','tools/battery-charge-generate-routes.mjs','tools/lib/hc_battery_catalog.mjs')
 $inputs+=@(Get-ChildItem -LiteralPath (Join-Path $repo 'native/BatteryHost') -File | Where-Object {$_.Extension -in '.cs','.csproj','.json'} | ForEach-Object {'native/BatteryHost/'+$_.Name})
 $inputs+=@('PowerControl/settings-baseline.json')
+$inputs+=@('capabilities/gpdtool-1.70-charge.source-facts.json','native/BatteryHostTests/GpdChargeFixture.cs')
 function Snapshot-Sources {
  $hashes=[ordered]@{}
  foreach($name in ($inputs|Sort-Object -Unique)){$hashes[$name]=(Get-FileHash -LiteralPath (Join-Path $repo $name) -Algorithm SHA256).Hash.ToLowerInvariant()}

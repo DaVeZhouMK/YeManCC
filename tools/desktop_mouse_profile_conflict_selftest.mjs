@@ -21,9 +21,11 @@ const bodies = [
   block('static bool ymSettingsHasCompatibleWriteBase(const std::string& mainRaw, const json& recovered,', '// Inspect the prior backup'),
   block('static bool ymSettingsPatchSectionUnlocked(const char* section, const json& patch,', 'static json ymSettingsWriteFanBootPreference('),
   block('static bool desktopMouseStoredProfile(', 'static json mouseModeStateLocked() {'),
+  block('static void mousePolicyStart() {', '    g_mousePolicy.start({[]{return mouseModeObserveForeground();}'),
   block('    ipc_on("summon.syncShortcutRules", [](const json& a) -> json {', '    ipc_on("summon.set",'),
 ];
-fs.writeFileSync(path.join(output, 'production.inc'), bodies.slice(0, -1).join('\n'));
+fs.writeFileSync(path.join(output, 'production.inc'), bodies.slice(0, -2).join('\n'));
+fs.writeFileSync(path.join(output, 'startup-admission.inc'), bodies.at(-2) + '}\n');
 fs.writeFileSync(path.join(output, 'shortcut-registration.inc'), bodies.at(-1));
 const source = path.join(root, 'tools/fixtures/desktop_mouse_profile_conflict.cpp');
 const includes = [output, path.join(root, 'native'), path.join(root, 'deps/json')];

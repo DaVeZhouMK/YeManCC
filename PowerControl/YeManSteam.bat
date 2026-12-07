@@ -654,6 +654,55 @@ function Invoke-BootInputWarmup($P) {
     $start=& $P.Now;$context=& $P.InputContext
     & $P.Log 'input-prewarm' ('stage=observe-only policy=BAT-STEAM-EARLY-LAUNCH-20261024-R1 elapsedMs='+((& $P.Now)-$start)+' state='+$context.state+' localReady='+$context.ready+' limitMs=0 launchBlocked=False steamConsumptionProven=False')
 }
+function Get-BootXInputEvidence($Row) {
+    $physical=[ordered]@{time=$Row.time;pid=$Row.pid;source=$Row.source;connected=$Row.connected;slot=$Row.primarySlot;admittedMask=$Row.admittedMask;buttons=$Row.buttonMask;lx=$Row.leftX;ly=$Row.leftY;rx=$Row.rightX;ry=$Row.rightY;lt=$Row.leftTrigger;rt=$Row.rightTrigger}
+    $v1=$Row.PSObject.Properties['xinputDefaultSlotContextV1']
+    $v2=$Row.PSObject.Properties['xinputDefaultSlotContextV2']
+    $v3=$Row.PSObject.Properties['xinputDefaultSlotContextV3']
+    if($v3){
+        $marker=$v3.Value
+        $valid=($marker -is [int] -or $marker -is [long]) -and $marker -eq 1 -and -not ($v1 -or $v2) -and $Row.connected -is [bool]
+        foreach($name in @('connectedMask','primarySlot','multipleActive','specialXbox','rogRawInputSubstitution','inputSlotPolicy','admittedMask','source')){
+            if($null -ne $Row.PSObject.Properties[$name]){$valid=$false}
+        }
+        if($valid){
+            $physical.slot=0
+            $physical.admittedMask=[int]$Row.connected
+            $physical.source=if($Row.connected){'xinput'}else{'none'}
+        }
+        $physical.slotEncoding=if($valid){'restored'}else{'invalid-or-conflicting'}
+    }elseif($v1 -or $v2){
+        $marker=if($v1){$v1.Value}else{$v2.Value}
+        $valid=($marker -is [int] -or $marker -is [long]) -and $marker -eq 1 -and -not ($v1 -and $v2) -and
+            $Row.connected -is [bool] -and ($Row.admittedMask -is [int] -or $Row.admittedMask -is [long]) -and
+            $Row.admittedMask -eq [int]$Row.connected -and $Row.source -is [string] -and
+            $Row.source -ceq $(if($Row.connected){'xinput'}else{'none'})
+        foreach($name in @('connectedMask','primarySlot','multipleActive','specialXbox','rogRawInputSubstitution')){
+            if($null -ne $Row.PSObject.Properties[$name]){$valid=$false}
+        }
+        if($v1 -and ($Row.inputSlotPolicy -isnot [string] -or $Row.inputSlotPolicy -cne 'single-lowest-connected-slot')){$valid=$false}
+        if($v2 -and $null -ne $Row.PSObject.Properties['inputSlotPolicy']){$valid=$false}
+        if($valid){$physical.slot=0}
+        $physical.slotEncoding=if($valid){'restored'}else{'invalid-or-conflicting'}
+    }
+    if($null -ne $Row.PSObject.Properties['xinputAnalogZeroMaskV1']){
+        $mask=$Row.xinputAnalogZeroMaskV1
+        $valid=($mask -is [int] -or $mask -is [long]) -and $mask -ge 1 -and $mask -le 63
+        $names=@('leftTrigger','rightTrigger','leftX','leftY','rightX','rightY')
+        $output=@('lt','rt','lx','ly','rx','ry')
+        if($valid){
+            for($i=0;$i -lt $names.Count;$i++){
+                $field=$Row.PSObject.Properties[$names[$i]]
+                if($mask -band (1 -shl $i)){
+                    if($null -ne $field){$valid=$false;break}
+                }elseif($null -eq $field -or -not ($field.Value -is [int] -or $field.Value -is [long])){$valid=$false;break}
+            }
+        }
+        if($valid){for($i=0;$i -lt $names.Count;$i++){if($mask -band (1 -shl $i)){$physical[$output[$i]]=0}}}
+        $physical.analogEncoding=if($valid){'restored'}else{'invalid-or-conflicting'}
+    }
+    return $physical
+}
 function Get-BootPipelineEvidence {
     $result=[ordered]@{physical=$null;publication=$null;sdk=$null;errors=@()}
     $dir=Join-Path $env:LOCALAPPDATA 'YeManCC'
@@ -668,7 +717,8 @@ function Get-BootPipelineEvidence {
                 if($file -eq 'input-host-cost.log' -and $line -notmatch '"steamDeckPadSubmissions"'){continue}
                 try{$row=$line|ConvertFrom-Json}catch{continue}
                 if($file -eq 'native-detail.log'){
-                    $result.physical=[ordered]@{time=$row.time;pid=$row.pid;source=$row.source;connected=$row.connected;slot=$row.primarySlot;admittedMask=$row.admittedMask;buttons=$row.buttonMask;lx=$row.leftX;ly=$row.leftY;rx=$row.rightX;ry=$row.rightY;lt=$row.leftTrigger;rt=$row.rightTrigger}
+                    if($row.event -cne 'gamepad-xinput-input'){continue}
+                    $result.physical=Get-BootXInputEvidence $row
                 }elseif($file -eq 'focus-trace.log'){
                     $result.publication=[ordered]@{time=$row.time;pid=$row.writerPid;runId=$row.hostRunId;epoch=$row.hostEpoch;physical=$row.physicalBeforePublication;attempted=$row.actualSubmitAttempts;accepted=$row.hostAcceptedContent;rejected=$row.hostRejectedAttempts}
                 }else{
@@ -698,17 +748,56 @@ function Get-BootSettingsPath {
     if([string]::IsNullOrWhiteSpace($env:YEMAN_STARTUP_SOURCE)){throw 'startup-source-unavailable'}
     return [IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($env:YEMAN_STARTUP_SOURCE)),'yeman-settings.json')
 }
+function Assert-BootSteamConfigKeys($Object,[string[]]$Names) {
+    # PowerShell resolves properties case-insensitively; the settings readers do not.
+    foreach($name in $Names) {
+        $property=$Object.PSObject.Properties[$name]
+        if($null -ne $property -and $property.Name -cne $name){throw 'startup-settings-key-case-invalid'}
+    }
+}
+function Assert-BootSteamSettingsVersion($Settings) {
+    # Keep these admission bounds aligned with settings-baseline.json and the native reader.
+    $schema=$Settings.PSObject.Properties['schemaVersion']
+    if($null -ne $schema -and ($schema.Value -isnot [ValueType] -or $schema.Value -is [bool] -or $schema.Value -notin @(0,1))) {
+        throw 'startup-settings-schema-unsupported'
+    }
+    $entry=$Settings.PSObject.Properties['configurationBaseline']
+    if($null -eq $entry){return}
+    $stamp=$entry.Value
+    if($null -eq $stamp -or $stamp.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') {
+        throw 'startup-settings-baseline-unsupported'
+    }
+    Assert-BootSteamConfigKeys $stamp @('id','revision','legacyImported')
+    if($stamp.id -isnot [string] -or $stamp.id -cne 'ymcc-settings' -or
+       $stamp.revision -isnot [ValueType] -or $stamp.revision -is [bool] -or $stamp.revision -ne 1 -or
+       $stamp.legacyImported -isnot [bool] -or -not $stamp.legacyImported) {
+        throw 'startup-settings-baseline-unsupported'
+    }
+}
 function Get-BootSteamAdmission($Settings) {
     if($null -eq $Settings -or $Settings.GetType().FullName -ne 'System.Management.Automation.PSCustomObject'){throw 'startup-settings-invalid'}
+    Assert-BootSteamConfigKeys $Settings @('schemaVersion','configurationBaseline','extensions')
+    Assert-BootSteamSettingsVersion $Settings
     $extensions=$Settings.PSObject.Properties['extensions']
     if($null -eq $extensions){return [pscustomobject]@{Allowed=$false;Mode='global';Reason='unconfigured-global'}}
     if($null -eq $extensions.Value -or $extensions.Value.GetType().FullName -ne 'System.Management.Automation.PSCustomObject'){throw 'startup-extensions-invalid'}
+    Assert-BootSteamConfigKeys $extensions.Value @('bootModes')
     $entry=$extensions.Value.PSObject.Properties['bootModes']
     if($null -eq $entry -or $null -eq $entry.Value){return [pscustomobject]@{Allowed=$false;Mode='global';Reason='unconfigured-global'}}
     $mode=$entry.Value
     if($mode.GetType().FullName -ne 'System.Management.Automation.PSCustomObject'){throw 'startup-mode-invalid'}
     if(@($mode.PSObject.Properties).Count -eq 0){return [pscustomobject]@{Allowed=$false;Mode='global';Reason='unconfigured-global'}}
+    Assert-BootSteamConfigKeys $mode @('schema','revision','current','bootEnabled','boot','preparation')
     if($mode.schema -isnot [ValueType] -or $mode.schema -is [bool] -or $mode.schema -ne 1){throw 'startup-mode-schema-invalid'}
+    $revision=$mode.PSObject.Properties['revision']
+    if($null -ne $revision -and ($revision.Value -isnot [ValueType] -or $revision.Value -is [bool] -or
+       $revision.Value -lt 0 -or $revision.Value -gt 9007199254740991 -or [Math]::Truncate([double]$revision.Value) -ne $revision.Value)) {
+        throw 'startup-mode-revision-invalid'
+    }
+    $current=$mode.PSObject.Properties['current']
+    if($null -ne $current -and ($current.Value -isnot [string] -or $current.Value -cnotin @('global','xbox','steam','xbox-steam'))) {
+        throw 'startup-mode-current-invalid'
+    }
     $enabled=$mode.PSObject.Properties['bootEnabled']
     if($null -ne $enabled -and $enabled.Value -isnot [bool]){throw 'startup-mode-enabled-invalid'}
     $selected=$mode.PSObject.Properties['boot']
@@ -717,6 +806,24 @@ function Get-BootSteamAdmission($Settings) {
     if($null -ne $enabled -and -not $enabled.Value){return [pscustomobject]@{Allowed=$false;Mode='global';Reason='disabled-scene-global'}}
     $allowed=$name -cin @('steam','xbox-steam')
     return [pscustomobject]@{Allowed=$allowed;Mode=$name;Reason=$(if($allowed){'selected-steam-mode'}else{'selected-non-steam-mode'})}
+}
+function Read-BootSteamSettingsText([string]$File) {
+    # Use the same size limit as settings-baseline.json. Read from the handle
+    # we measured; an atomic replacement does not change that handle's bytes.
+    $stream=[IO.File]::Open($File,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    try {
+        $length=$stream.Length
+        if($length -gt 4194304){throw 'startup-settings-too-large'}
+        $bytes=[byte[]]::new([int]$length)
+        for($offset=0;$offset -lt $bytes.Length;$offset+=$count){
+            $count=$stream.Read($bytes,$offset,$bytes.Length-$offset)
+            if($count -eq 0){throw 'startup-settings-incomplete'}
+        }
+        if($stream.ReadByte() -ne -1){throw 'startup-settings-size-changed'}
+    } finally {$stream.Dispose()}
+    $start=0
+    if($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191){$start=3}
+    return [Text.UTF8Encoding]::new($false,$true).GetString($bytes,$start,$bytes.Length-$start)
 }
 function Read-BootSteamAdmission {
     param([switch]$CaptureRequest,$ExpectedRequest)
@@ -727,7 +834,7 @@ function Read-BootSteamAdmission {
     }
     # Missing or unreadable settings cannot authorize an advanced launch.
     if(-not [IO.File]::Exists($file)){return [pscustomobject]@{Allowed=$false;Mode='global';Reason='settings-missing-global'}}
-    $json=[IO.File]::ReadAllText($file,[Text.Encoding]::UTF8)
+    $json=Read-BootSteamSettingsText $file
     # Windows PowerShell enumerates a root array on the pipeline. Require the
     # serialized object root before decoding, so [validSteamDocument] cannot
     # acquire the authority of that single object.
@@ -754,11 +861,16 @@ function Get-BootSteamRequestKey($Settings) {
     $entry=$mode.PSObject.Properties['preparation']
     if($null -ne $entry) {
         $p=$entry.Value
-        if($null -eq $p -or $p.GetType().FullName -ne 'System.Management.Automation.PSCustomObject' -or
-           $p.schema -isnot [ValueType] -or $p.schema -is [bool] -or $p.schema -ne 1 -or
+        if($null -eq $p -or $p.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') {
+            throw 'startup-selection-request-invalid'
+        }
+        Assert-BootSteamConfigKeys $p @('schema','mode','enabled','revision','observedBoot')
+        # Admission already validated the document revision; legacy absence means 0.
+        $documentRevision=[long]$mode.revision
+        if($p.schema -isnot [ValueType] -or $p.schema -is [bool] -or $p.schema -ne 1 -or
            $p.mode -isnot [string] -or $p.mode -cne $admission.Mode -or $p.enabled -isnot [bool] -or -not $p.enabled -or
            $p.revision -isnot [ValueType] -or $p.revision -is [bool] -or $p.revision -lt 0 -or
-           $p.revision -gt 9007199254740991 -or [Math]::Truncate([double]$p.revision) -ne $p.revision -or
+           $p.revision -gt $documentRevision -or [Math]::Truncate([double]$p.revision) -ne $p.revision -or
            ($null -ne $p.observedBoot -and ($p.observedBoot -isnot [string] -or $p.observedBoot.Length -eq 0 -or $p.observedBoot.Length -gt 500))) {
             throw 'startup-selection-request-invalid'
         }

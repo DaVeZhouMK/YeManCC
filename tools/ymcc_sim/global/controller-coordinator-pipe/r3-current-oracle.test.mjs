@@ -1,9 +1,10 @@
 import fs from 'node:fs';import test from 'node:test';import assert from 'node:assert/strict';
 import {currentRoles,currentExpected,verifyCurrentSemantics,verifyCurrentChildren} from './r3-current-oracle.mjs';
-import {requireCurrentPreparedContext,verifyCurrentPreparedExecution,validateCurrentProfileShape,currentPreparedProfileActive,openCurrentPreparedContext} from './r3-current-prepared.mjs';
+import {currentExpected as current105Expected} from './r3-current105-oracle.mjs';
+import {requireCurrentPreparedContext,verifyCurrentPreparedExecution,validateCurrentProfileShape,currentPreparedProfileActive,openCurrentPreparedContext,verifyCurrentManagedExpectations} from './r3-current-prepared.mjs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {LEGACY_MANAGED_CONTRACT,TERMINAL_MANAGED_CONTRACT,managedCompileContract} from './r3-managed-input-contract.mjs';
+import {LEGACY_MANAGED_CONTRACT,TERMINAL_MANAGED_CONTRACT,TERMINAL_SHARED_INPUT_POWER_MANAGED_CONTRACT,managedCompileContract} from './r3-managed-input-contract.mjs';
 const verifyAdmittedCurrentExecution=(context,report)=>verifyCurrentPreparedExecution(context,report,{});
 const root=import.meta.dirname,read=f=>JSON.parse(fs.readFileSync(f,'utf8').replace(/^\uFEFF/,''));
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -86,6 +87,52 @@ function terminalReferenceProfile(){
 test('terminal22 declaration validates exact schema without runtime authority',()=>{
  const p=terminalReferenceProfile(),contract=managedCompileContract(TERMINAL_MANAGED_CONTRACT);assert.equal(p.expectedManagedSources.length,22);assert.deepEqual(p.expectedManagedSources.map(row=>row.relative),contract.names);assert.equal(p.managedContractCodeSha256,hash(path.join(root,'r3-managed-input-contract.mjs')));
  assert.deepEqual(validateCurrentProfileShape(p),{active:true,sourceVersion:p.sourceVersion});assert.throws(()=>requireCurrentPreparedContext(p),{message:'R3_CURRENT_PREPARED_LIVE_BRANDED_CONTEXT_REQUIRED'});
+});
+test('Terminal29 PS fault expectations require the reviewed pair of compiled sources',()=>{
+ const options={managedInputContract:TERMINAL_SHARED_INPUT_POWER_MANAGED_CONTRACT,psPowerPauseContinuation:true,
+  pipeCasesSourceSha256:'22124869e16f5e4929721e83252f1417d3d9b1e15d3da4cd1e1452214592a576',
+  prepareAckCasesSourceSha256:'7829d42f980b234c4b875d359a64e5b8e61ef3913f9c844858f10496ea570a05'};
+ for(const role of ['psOwnership','psBinding']){
+  const expected=current105Expected(role,options),legacy=current105Expected(role);
+  assert.deepEqual(expected.exactFailures,legacy.exactFailures);
+  assert.equal(expected.expectedExit,1);
+  assert.equal(expected.expectedOwnedChildren,124);
+  assert.throws(()=>current105Expected(role,{...options,pipeCasesSourceSha256:undefined}),/TERMINAL29_ROLE_NOT_QUALIFIED/);
+  assert.throws(()=>current105Expected(role,{...options,prepareAckCasesSourceSha256:undefined}),/TERMINAL29_DEFERRED_PS_STOP_FIXTURE_PAIR_REQUIRED/);
+ }
+ assert.throws(()=>current105Expected('cancellation',options),/TERMINAL29_ROLE_NOT_QUALIFIED/);
+ const recreatePair={...options,pipeCasesSourceSha256:'af8e05bc242dcef1bf6ca1fc8af5691d74c052adf8af5a9c157ec1a80cb4c591'};
+ for(const role of ['psOwnership','psBinding']){
+  assert.deepEqual(current105Expected(role,recreatePair),current105Expected(role,options));
+  assert.throws(()=>current105Expected(role,{...recreatePair,prepareAckCasesSourceSha256:undefined}),/TERMINAL29_DEFERRED_PS_STOP_FIXTURE_PAIR_REQUIRED/);
+ }
+ const cancellation=current105Expected('cancellation',recreatePair),legacy=current105Expected('cancellation');
+ const protectedIds=cancellation.requiredOriginalPassingInstances.filter(row=>legacy.exactFailures.some(old=>old.id===row.id));
+ assert.deepEqual(protectedIds.map(row=>row.checkIndex),[1398,1401,1444,1935,1937]);
+ assert.equal(cancellation.exactFailures.length,10);
+ assert.equal(cancellation.requiredOriginalPassingInstances.length,19);
+ assert.throws(()=>current105Expected('cancellation',{...recreatePair,prepareAckCasesSourceSha256:undefined}),/TERMINAL29_DEFERRED_PS_STOP_FIXTURE_PAIR_REQUIRED/);
+});
+test('formal Terminal29 managed pins accept only the reviewed repository inputs',()=>{
+ const repo=path.resolve(root,'../../../..');
+ const shared=path.join(root,'r3-current105-expectations.json');
+ const managed=path.join(root,'r3-terminal29-managed-source-expectations.json');
+ const contract=managedCompileContract(TERMINAL_SHARED_INPUT_POWER_MANAGED_CONTRACT);
+ const p={...referenceProfile(contract.id),expectations:{path:shared,sha256:hash(shared)},
+  managedContractCodeSha256:hash(path.join(root,'r3-managed-input-contract.mjs')),
+  expectedManagedSources:read(managed).managedSources};
+ assert.deepEqual(p.expectedManagedSources.map(row=>row.relative),contract.names);
+ assert.equal(validateCurrentProfileShape(p).active,true);
+ assert.deepEqual(verifyCurrentManagedExpectations(p,repo),{path:managed,sha256:hash(managed)});
+ assert.throws(()=>requireCurrentPreparedContext(p),/LIVE_BRANDED_CONTEXT_REQUIRED/);
+ const changed=structuredClone(p);changed.expectedManagedSources[0].sha256='0'.repeat(64);
+ assert.throws(()=>verifyCurrentManagedExpectations(changed,repo),/REVIEWED_EXACT29_MANAGED_PROFILE_CHANGED/);
+ assert.throws(()=>verifyCurrentManagedExpectations({...p,expectedManagedSources:p.expectedManagedSources.slice(1)},repo),/REVIEWED_EXACT29_MANAGED_PROFILE_CHANGED/);
+ assert.throws(()=>verifyCurrentManagedExpectations({...p,managedContractCodeSha256:'0'.repeat(64)},repo),/REVIEWED_TERMINAL29_CONTRACT_REQUIRED/);
+ assert.throws(()=>verifyCurrentManagedExpectations({...p,expectations:{path:managed,sha256:hash(managed)}},repo),/REPOSITORY_EXPECTATION_REQUIRED/);
+ const legacy={expectations:p.expectations,expectedManagedSources:read(shared).managedSources};
+ assert.equal(verifyCurrentManagedExpectations(legacy,repo),null);
+ assert.throws(()=>verifyCurrentManagedExpectations({...legacy,expectedManagedSources:p.expectedManagedSources},repo),/REVIEWED_EXACT21_MANAGED_PROFILE_CHANGED/);
 });
 for(const [name,mutate,reason]of[
  ['wrong contract code pin',p=>p.managedContractCodeSha256='0'.repeat(64),'R3_CURRENT_PREPARED_EXPLICIT_TERMINAL22_CONTRACT_PIN_REQUIRED'],

@@ -201,10 +201,15 @@ struct Store {
         }
         return !error;
     }
-    Json get(const std::string& key = {}) const {
+    Json get(const std::string& key = {}, bool settleEdit = false) const {
         std::vector<File> pins;
         const auto backing = pin(pins, false, [] { return false; });
         if (backing == Presence::Unknown) return {{"ok", false}, {"reason", "directory-unavailable"}};
+        File gate;
+        if (settleEdit && backing == Presence::Present) {
+            gate = lock();
+            if (!gate) return {{"ok", false}, {"reason", "edit-in-flight"}};
+        }
         Json slots = Json::object();
         for (const auto& item : fixed) {
             if (key.empty() || key == item.key) {
@@ -227,6 +232,25 @@ struct Store {
             if (!row.is_null()) custom.push_back(std::move(row));
         }
         return {{"ok", true}, {"fixed", std::move(slots)}, {"custom", std::move(custom)}};
+    }
+
+    Json getAfterEditScope(const Json& old, const std::array<std::uint64_t, 3>& live,
+                           const std::function<bool()>& current) const {
+        if (!old.is_array() || old.size() != live.size()) return {{"ok", false}};
+        bool advanced = false;
+        for (size_t i = 0; i != live.size(); ++i) {
+            const auto& part = old[i];
+            if (!part.is_number_integer() || part < 0 || part > 9007199254740991ULL || part > live[i])
+                return {{"ok", false}};
+            advanced |= part != live[i];
+        }
+        if (!advanced || old[0] == 0) return {{"ok", false}};
+        // The old scope cannot start a new commit. Share the existing writer
+        // lock so an old commit already in progress cannot race the read.
+        auto result = get({}, true);
+        if (!current()) return {{"ok", false}};
+        if (result.value("ok", false)) result["editScopeRetired"] = true;
+        return result;
     }
 
     bool publish(const fs::path& target, const std::string& contents, Record& record,

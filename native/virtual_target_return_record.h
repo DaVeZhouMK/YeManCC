@@ -27,7 +27,8 @@ struct Origin {
     unsigned cliWriterProtocol=0;
 };
 enum class DispatchStage { Reserved, MayHaveIssued };
-enum class RecordRole { ReturnLedger, PsWitness, PsLegacyFence };
+enum class RecordRole { ReturnLedger, PsWitness, PsLegacyFence, EliteWitness };
+enum class EliteReclaimState { None, MayHaveIssued, AcceptedNoRestart };
 struct PathDebt { std::string instanceId; DispatchStage stage=DispatchStage::Reserved; };
 struct PsInstallWitness {
     std::uint64_t rootFirst=0,rootLast=0,childFirst=0,childLast=0;
@@ -42,7 +43,42 @@ struct AcceptedPsPin {
     std::uint64_t bindingGeneration=0;
     std::optional<PsInstallWitness> installWitness;
 };
-struct Obligation { Origin origin; std::vector<PathDebt> paths; std::optional<AcceptedPsPin> acceptedPsPin; bool targetMayExist=false; };
+namespace eliteWitness {
+struct Scope {
+    std::string root,token;
+    std::uint32_t index=0;
+    bool operator==(const Scope&) const=default;
+};
+struct DeviceTimes {
+    std::uint64_t firstInstall=0,lastInstall=0,lastArrival=0;
+    bool complete()const noexcept {return firstInstall&&lastInstall>=firstInstall&&lastArrival>=lastInstall;}
+    bool operator==(const DeviceTimes&) const=default;
+};
+struct Fingerprint {
+    Scope endpoint;
+    std::string child;
+    DeviceTimes rootTime,childTime;
+    bool operator==(const Fingerprint&) const=default;
+};
+struct CreateProof {
+    Fingerprint fingerprint;
+    std::string ownerToken,boot;
+    std::uint64_t sequence=0;
+    bool operator==(const CreateProof&) const=default;
+};
+enum class ReturnRoute { Untracked, Blocked, Observe, MayRemove, VerifyAccepted };
+struct ReturnCheck {
+    ReturnRoute route=ReturnRoute::Untracked;
+    std::vector<std::string> ids;
+};
+}
+struct Obligation {
+    Origin origin;
+    std::vector<PathDebt> paths;
+    std::optional<AcceptedPsPin> acceptedPsPin;
+    bool targetMayExist=false;
+    std::optional<eliteWitness::CreateProof> eliteCreateProof;
+};
 struct Record {
     unsigned schema=schemaVersion;
     std::string machineBinding;
@@ -50,6 +86,8 @@ struct Record {
     std::vector<Obligation> obligations;
     // Only the PS witness sidecar may record a write-ahead reclaim attempt.
     std::string psReclaimBoot;
+    // Only the Elite witness sidecar can carry the exact witnessed attempt.
+    EliteReclaimState eliteReclaim=EliteReclaimState::None;
     // In-memory candidate basis only, never wire data or endpoint authority.
     mutable std::string sourceRecord;
 };
@@ -127,6 +165,37 @@ inline bool uintValue(const nlohmann::json&j,std::uint64_t max,std::uint64_t&out
 inline bool bump(Record& r,std::string*e){if(r.revision==(std::numeric_limits<std::uint64_t>::max)())return fail(e,"revision-overflow");++r.revision;return true;}
 }
 inline bool sameOrigin(const Origin&a,const Origin&b){return detail::sameOrigin(a,b);}
+namespace eliteWitness {
+inline constexpr std::string_view rootPrefix="SWD\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\";
+inline constexpr std::string_view childPrefix="HID\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\";
+inline std::optional<Scope> scope(std::string_view root,std::string_view token,std::uint32_t index) {
+    if(index>0x7fff'ffff||!detail::instance(root))return {};
+    auto digits=std::to_string(index);
+    if(digits.size()<4)digits.insert(0,4-digits.size(),'0');
+    const auto name="HM_"+digits;
+    auto folded=detail::fold(root);
+    if(detail::fold(token)!=name||folded!=std::string(rootPrefix)+name)return {};
+    return Scope{std::move(folded),name,index};
+}
+inline bool complete(const Fingerprint& value) {
+    const auto canonical=scope(value.endpoint.root,value.endpoint.token,value.endpoint.index);
+    return canonical&&*canonical==value.endpoint&&detail::instance(value.child)&&
+        value.child==detail::fold(value.child)&&std::string_view(value.child).starts_with(childPrefix)&&
+        value.rootTime.complete()&&value.childTime.complete();
+}
+inline bool validOwnerToken(std::string_view token) noexcept {
+    return token.size()==32&&std::all_of(token.begin(),token.end(),[](char c){
+        return (c>='0'&&c<='9')||(c>='A'&&c<='F');
+    });
+}
+inline bool valid(const CreateProof& proof) {
+    return proof.sequence&&validOwnerToken(proof.ownerToken)&&detail::psBootIdentity(proof.boot)&&complete(proof.fingerprint);
+}
+inline bool targetGroup(const Obligation& group) {
+    return group.targetMayExist&&group.paths.empty()&&!group.acceptedPsPin&&group.origin.physicalRoot.empty()&&
+        group.origin.persona=="elite"&&group.origin.cliWriterProtocol==1;
+}
+}
 inline bool psLegacyFenceGroup(const Obligation& group){
     return group.targetMayExist&&group.paths.empty()&&group.origin.physicalRoot.empty()&&
         group.origin.persona=="dualsense-edge"&&group.origin.cliWriterProtocol==1&&group.acceptedPsPin&&
@@ -140,10 +209,16 @@ inline bool validRecord(const Record&r,std::string*error=nullptr,RecordRole role
     if(r.schema!=schemaVersion||!detail::text(r.machineBinding,4096)||!r.revision||r.obligations.size()>maxOrigins)return detail::fail(error,"record-envelope-invalid");
     const bool witnessOnly=role==RecordRole::PsWitness;
     const bool legacyFence=role==RecordRole::PsLegacyFence;
+    const bool eliteOnly=role==RecordRole::EliteWitness;
     if(!r.psReclaimBoot.empty()&&((!witnessOnly&&!legacyFence)||r.obligations.size()!=1||!detail::psBootIdentity(r.psReclaimBoot)))
         return detail::fail(error,"ps-reclaim-boot-invalid");
     if(witnessOnly&&(r.obligations.size()>1||r.machineBinding.rfind("windows-machine-guid:",0)!=0))
         return detail::fail(error,"ps-install-witness-envelope-invalid");
+    if(eliteOnly&&(r.obligations.size()>1||r.machineBinding.rfind("windows-machine-guid:",0)!=0))
+        return detail::fail(error,"elite-witness-envelope-invalid");
+    if(r.eliteReclaim!=EliteReclaimState::None&&(!eliteOnly||r.obligations.size()!=1||
+        (r.eliteReclaim!=EliteReclaimState::MayHaveIssued&&r.eliteReclaim!=EliteReclaimState::AcceptedNoRestart)))
+        return detail::fail(error,"elite-reclaim-state-invalid");
     if(legacyFence&&(r.obligations.size()>1||r.machineBinding.rfind("windows-machine-guid:",0)!=0||
         r.obligations.empty()!=r.psReclaimBoot.empty()||
         (!r.obligations.empty()&&!psLegacyFenceGroup(r.obligations.front()))))
@@ -157,6 +232,9 @@ inline bool validRecord(const Record&r,std::string*error=nullptr,RecordRole role
         if(hasWitness!=witnessOnly)return detail::fail(error,"ps-install-witness-record-role-mismatch");
         if(hasWitness&&(!o.targetMayExist||!o.paths.empty()||!o.origin.physicalRoot.empty()||o.origin.cliWriterProtocol!=1))
             return detail::fail(error,"ps-install-witness-no-target-reservation");
+        if(o.eliteCreateProof.has_value()!=eliteOnly||
+           (eliteOnly&&(!eliteWitness::targetGroup(o)||!eliteWitness::valid(*o.eliteCreateProof))))
+            return detail::fail(error,"elite-witness-record-role-or-binding-invalid");
         for(const auto&p:o.paths){if(!detail::instance(p.instanceId)||(p.stage!=DispatchStage::Reserved&&p.stage!=DispatchStage::MayHaveIssued)||!paths.insert(detail::fold(p.instanceId)).second||++count>maxPaths)return detail::fail(error,"path-invalid-or-conflicting");}
     }return true;
 }
@@ -170,8 +248,18 @@ inline bool encode(const Record&r,std::string&out,std::string*error=nullptr,Reco
                 {"hostInstanceId",o.hostInstanceId},{"runId",o.runId},{"epoch",o.epoch},{"targetId",o.targetId},{"persona",o.persona},{"physicalRoot",o.physicalRoot}}},{"paths",paths},{"acceptedPsPin",pin},{"targetMayExist",g.targetMayExist}});
             // Preserve the legacy representation for unknown provenance; never promote it.
             if(o.cliWriterProtocol)groups.back()["origin"]["cliWriterProtocol"]=o.cliWriterProtocol;
+            if(g.eliteCreateProof){
+                const auto& p=*g.eliteCreateProof;const auto& f=p.fingerprint;
+                const auto times=[](const eliteWitness::DeviceTimes& t){return J{
+                    {"firstInstall",t.firstInstall},{"lastInstall",t.lastInstall},{"lastArrival",t.lastArrival}};};
+                groups.back()["eliteCreateProof"]={{"ownerToken",p.ownerToken},{"boot",p.boot},{"sequence",p.sequence},
+                    {"root",f.endpoint.root},{"token",f.endpoint.token},{"index",f.endpoint.index},{"child",f.child},
+                    {"rootTime",times(f.rootTime)},{"childTime",times(f.childTime)}};
+            }
         }J envelope={{"schemaVersion",r.schema},{"machineBinding",r.machineBinding},{"revision",r.revision},{"obligations",groups}};
         if(!r.psReclaimBoot.empty())envelope["psReclaimBoot"]=r.psReclaimBoot;
+        if(r.eliteReclaim!=EliteReclaimState::None)envelope["eliteReclaim"]=
+            r.eliteReclaim==EliteReclaimState::MayHaveIssued?"may-have-issued":"accepted-no-restart";
         auto bytes=envelope.dump();if(bytes.size()>maxRecordBytes)return detail::fail(error,"record-byte-limit");out=std::move(bytes);return true;
     }catch(...){return detail::fail(error,"record-encode-failed");}
 }
@@ -181,7 +269,7 @@ inline bool decode(std::string_view bytes,Record&out,std::string*error=nullptr,R
         auto callback=[&](int depth,J::parse_event_t event,J&parsed){if(depth>12){depthInvalid=true;throw std::runtime_error("record-depth-limit");}
             if(event==J::parse_event_t::object_start)stack.emplace_back();else if(event==J::parse_event_t::key){if(stack.empty()||!stack.back().insert(parsed.get<std::string>()).second)duplicate=true;}
             else if(event==J::parse_event_t::object_end){if(stack.empty())duplicate=true;else stack.pop_back();}return true;};
-        const auto j=J::parse(bytes.begin(),bytes.end(),callback,true,false);if(duplicate||depthInvalid||!detail::keys(j,{"schemaVersion","machineBinding","revision","obligations"},{"psReclaimBoot"}))return detail::fail(error,"record-shape-invalid");
+        const auto j=J::parse(bytes.begin(),bytes.end(),callback,true,false);if(duplicate||depthInvalid||!detail::keys(j,{"schemaVersion","machineBinding","revision","obligations"},{"psReclaimBoot","eliteReclaim"}))return detail::fail(error,"record-shape-invalid");
         std::uint64_t n=0;if(!detail::uintValue(j.at("schemaVersion"),schemaVersion,n)||n!=schemaVersion||!j.at("machineBinding").is_string())return detail::fail(error,"record-schema-invalid");
         Record r;r.machineBinding=j.at("machineBinding").get<std::string>();if(!detail::uintValue(j.at("revision"),(std::numeric_limits<std::uint64_t>::max)(),r.revision))return detail::fail(error,"record-revision-invalid");
         if(j.contains("psReclaimBoot")){
@@ -189,10 +277,15 @@ inline bool decode(std::string_view bytes,Record&out,std::string*error=nullptr,R
             r.psReclaimBoot=j.at("psReclaimBoot").get<std::string>();
             if(!detail::psBootIdentity(r.psReclaimBoot))return detail::fail(error,"ps-reclaim-boot-invalid");
         }
+        if(j.contains("eliteReclaim")){
+            if(j.at("eliteReclaim")=="may-have-issued")r.eliteReclaim=EliteReclaimState::MayHaveIssued;
+            else if(j.at("eliteReclaim")=="accepted-no-restart")r.eliteReclaim=EliteReclaimState::AcceptedNoRestart;
+            else return detail::fail(error,"elite-reclaim-state-invalid");
+        }
         if(!j.at("obligations").is_array()||j.at("obligations").size()>maxOrigins)return detail::fail(error,"record-origins-invalid");
         auto proc=[&](const J&v,ProcessIdentity&p){std::uint64_t pid=0;if(!detail::keys(v,{"pid","creationTime"})||!detail::uintValue(v.at("pid"),(std::numeric_limits<std::uint32_t>::max)(),pid)||!v.at("creationTime").is_string())return false;p.pid=std::uint32_t(pid);p.creationTime=v.at("creationTime").get<std::string>();return detail::process(p);};
         for(const auto&v:j.at("obligations")){
-            if(!detail::keys(v,{"origin","paths"},{"acceptedPsPin","targetMayExist"}))return detail::fail(error,"obligation-shape-invalid");const auto&o=v.at("origin");
+            if(!detail::keys(v,{"origin","paths"},{"acceptedPsPin","targetMayExist","eliteCreateProof"}))return detail::fail(error,"obligation-shape-invalid");const auto&o=v.at("origin");
             if(!detail::keys(o,{"transactionId","parent","host","hostInstanceId","runId","epoch","targetId","persona","physicalRoot"},{"cliWriterProtocol"}))return detail::fail(error,"origin-shape-invalid");
             Obligation g;
             if(o.contains("cliWriterProtocol")){const auto& protocol=o.at("cliWriterProtocol");
@@ -218,6 +311,25 @@ inline bool decode(std::string_view bytes,Record&out,std::string*error=nullptr,R
                     pin.installWitness=std::move(witness);
                 }
                 g.acceptedPsPin=std::move(pin);}
+            if(v.contains("eliteCreateProof")){
+                const auto& p=v.at("eliteCreateProof");
+                if(!detail::keys(p,{"ownerToken","boot","sequence","root","token","index","child","rootTime","childTime"}))
+                    return detail::fail(error,"elite-witness-shape-invalid");
+                for(const auto key:{"ownerToken","boot","root","token","child"})if(!p.at(key).is_string())
+                    return detail::fail(error,"elite-witness-type-invalid");
+                const auto& index=p.at("index");
+                eliteWitness::CreateProof proof;
+                constexpr auto max=(std::numeric_limits<std::uint64_t>::max)();
+                const auto times=[&](const J& j,eliteWitness::DeviceTimes& t){return detail::keys(j,{"firstInstall","lastInstall","lastArrival"})&&
+                    detail::uintValue(j.at("firstInstall"),max,t.firstInstall)&&detail::uintValue(j.at("lastInstall"),max,t.lastInstall)&&
+                    detail::uintValue(j.at("lastArrival"),max,t.lastArrival);};
+                if(!index.is_number_unsigned()||index.get<std::uint64_t>()>0x7fff'ffff||!detail::uintValue(p.at("sequence"),max,proof.sequence)||
+                   !times(p.at("rootTime"),proof.fingerprint.rootTime)||!times(p.at("childTime"),proof.fingerprint.childTime))
+                    return detail::fail(error,"elite-witness-numeric-invalid");
+                proof.ownerToken=p.at("ownerToken");proof.boot=p.at("boot");
+                proof.fingerprint.endpoint={p.at("root"),p.at("token"),index.get<std::uint32_t>()};
+                proof.fingerprint.child=p.at("child");g.eliteCreateProof=std::move(proof);
+            }
             r.obligations.push_back(std::move(g));
         }if(!validRecord(r,error,role))return false;out=std::move(r);return true;
     }catch(...){return detail::fail(error,"record-decode-failed");}
@@ -225,6 +337,18 @@ inline bool decode(std::string_view bytes,Record&out,std::string*error=nullptr,R
 inline bool revisionMatches(const Record&r,std::uint64_t expected,std::string*e,RecordRole role=RecordRole::ReturnLedger){
     if(!(r.revision==expected||detail::fail(e,"stale-revision")))return false;
     std::string source;if(!encode(r,source,e,role))return false;r.sourceRecord=std::move(source);return true;
+}
+// A sidecar may survive ordinary retirement. It never attaches to any future
+// transaction solely because the SDK gives that transaction the same IDs.
+inline const eliteWitness::CreateProof* matchingEliteWitness(const Record& ledger,const Origin& origin,const Record& sidecar){
+    if(ledger.machineBinding!=sidecar.machineBinding||!validRecord(ledger)||
+       !validRecord(sidecar,nullptr,RecordRole::EliteWitness)||sidecar.obligations.size()!=1)return nullptr;
+    const auto& saved=sidecar.obligations.front();
+    if(!sameOrigin(saved.origin,origin))return nullptr;
+    const auto inLedger=std::find_if(ledger.obligations.begin(),ledger.obligations.end(),[&](const auto& g){
+        return eliteWitness::targetGroup(g)&&sameOrigin(g.origin,origin);
+    });
+    return inLedger==ledger.obligations.end()?nullptr:&*saved.eliteCreateProof;
 }
 // Historical corroboration only. A match does not grant removal authority.
 inline const PsInstallWitness* matchingPsWitness(const Record& ledger,const Obligation& exact,const Record& witness){

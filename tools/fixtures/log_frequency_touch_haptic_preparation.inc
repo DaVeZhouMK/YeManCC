@@ -2,12 +2,13 @@
 #include <deque>
 #include <functional>
 #include "touch_haptic_dispatch.h"
+#include "gamepad_serial_job.h"
 @@ACTUAL_KIND@@
 @@ACTUAL_LIMIT@@
 static std::atomic<bool> g_exitRequested{false};
 static std::mutex g_gamepadSerialMx;
 static std::condition_variable g_gamepadSerialCv;
-static std::deque<std::function<void()>> g_gamepadSerialQ;
+static std::deque<ymcc::gamepad_serial::Job> g_gamepadSerialQ;
 static bool g_gamepadSerialStopping=false;
 static bool gamepadSerialStartLocked(){return true;} // Original worker-start fact only;no worker is started here.
 @@ACTUAL_SUBMIT@@
@@ -34,13 +35,13 @@ static bool sameSummary(const ymcc::touchhaptic::Summary& a,const ymcc::touchhap
     a.notAttemptedFailures==b.notAttemptedFailures&&a.unknownAttemptFailures==b.unknownAttemptFailures&&a.reasons==b.reasons&&a.errors==b.errors;}
 static unsigned long long ingressNow(){return g_touchHapticIngressFailures[static_cast<size_t>(ymcc::touchhaptic::Reason::SourcePending)].load();}
 static void seedSummary(){
-    ymcc::testing::allocationFault::failAfter(-1);std::deque<std::function<void()>>{}.swap(g_gamepadSerialQ);g_touchHapticSummaryQueued=false;g_touchHapticSummary={};for(auto& n:g_touchHapticIngressFailures)n=0;
+    ymcc::testing::allocationFault::failAfter(-1);decltype(g_gamepadSerialQ){}.swap(g_gamepadSerialQ);g_touchHapticSummaryQueued=false;g_touchHapticSummary={};for(auto& n:g_touchHapticIngressFailures)n=0;
     g_touchHapticSummary.record(true,false);g_touchHapticSummary.record(true,false);g_touchHapticSummary.record(true,true,ymcc::touchhaptic::kStrongStrengthPercent);
     ymcc::touchhaptic::Receipt failed;failed.reason=ymcc::touchhaptic::Reason::WriteFailed;failed.error=5;failed.attempted=true;failed.outputBaselineAttempted=true;g_touchHapticSummary.record(failed);
     g_touchHapticSummary.failure(ymcc::touchhaptic::Reason::SourceChanged,false,ymcc::touchhaptic::FailureAttempt::NotAttempted);
     g_touchHapticSummary.failure(ymcc::touchhaptic::Reason::QueueFull,true);g_touchHapticIngressFailures[static_cast<size_t>(ymcc::touchhaptic::Reason::SourcePending)]=4;
 }
-static bool drainOne(){if(g_gamepadSerialQ.empty())return false;auto job=std::move(g_gamepadSerialQ.front());g_gamepadSerialQ.pop_front();try{job();return false;}catch(const std::bad_alloc&){return true;}}
+static bool drainOne(){if(g_gamepadSerialQ.empty())return false;auto job=std::move(g_gamepadSerialQ.front().run);g_gamepadSerialQ.pop_front();try{job();return false;}catch(const std::bad_alloc&){return true;}}
 static json lastNativeSummary(){const auto rows=readRecoveryRows(fspath::path(g_testRoot));for(auto i=rows.rbegin();i!=rows.rend();++i)if(i->value("event",std::string{})=="gamepad-touch-haptics-summary")return *i;return nullptr;}
 static unsigned long long sourceCount(ymcc::logging::TouchHapticSummaryPreparationEvidence::Kind kind){return ymcc::logging::touchHapticSummaryPreparationEvidence().observations[kind].load();}
 int wmain(int argc,wchar_t** argv){try{
@@ -81,7 +82,7 @@ int wmain(int argc,wchar_t** argv){try{
     check(!first&&!second&&ingressAdded==3&&remaining==3&&ingressNow()==0&&capture.size()==2&&capture[0]["failed"]==6&&capture[1]["failed"]==3,"ingress-increment-between-snapshot-and-original-offer-is-retained-for-next-summary");g_touchHapticSummaryTestRows=nullptr;
  }
  if(wanted(L"refusal")){
-    seedSummary();const auto original=g_touchHapticSummary;const auto refused=sourceCount(SourceFailure::submitRefused);for(size_t i=0;i<GAMEPAD_SERIAL_QUEUE_LIMIT;++i)g_gamepadSerialQ.push_back([]{});nativeTouchHapticSummaryEnd();
+    seedSummary();const auto original=g_touchHapticSummary;const auto refused=sourceCount(SourceFailure::submitRefused);for(size_t i=0;i<GAMEPAD_SERIAL_QUEUE_LIMIT;++i)g_gamepadSerialQ.push_back({[]{}});nativeTouchHapticSummaryEnd();
     check(!g_touchHapticSummaryQueued.load()&&sameSummary(original,g_touchHapticSummary)&&ingressNow()==4&&g_gamepadSerialQ.size()==GAMEPAD_SERIAL_QUEUE_LIMIT&&sourceCount(SourceFailure::submitRefused)==refused+1,"original-full-queue-refusal-never-runs-or-clears-summary-counters");g_gamepadSerialQ.clear();
     g_exitRequested=true;nativeTouchHapticSummaryEnd();g_exitRequested=false;check(!g_touchHapticSummaryQueued.load()&&sameSummary(original,g_touchHapticSummary)&&ingressNow()==4&&sourceCount(SourceFailure::submitRefused)==refused+2,"original-exit-refusal-keeps-counts-and-distinct-refusal-observation");
  }

@@ -126,7 +126,7 @@ int main(int argc,char** argv){
         binding['generated'] += [pin(out/n) for n in ['production_static_pool_try.inc','input_host_diagnostic_dispatch.h','input_host_diagnostic_runtime.h']]
     save('static-schedule-binding.json',json.dumps(binding,ensure_ascii=False,indent=2)+'\n')
     return binding
-def run(project,out,case,prepare_only):
+def run(project,out,case,prepare_only,cleanup_build_files):
     started=time.perf_counter();binding=prepare(project,out,case)
     if prepare_only:
         print(json.dumps({'status':'PREPARED_NOT_RUN','source':str(out/'static_schedule.cpp'),'scenario':case}));return 0
@@ -144,5 +144,6 @@ def run(project,out,case,prepare_only):
         with (out/name).open('xb') as f:f.write(b)
     stable=all(hashlib.sha256(Path(r['path']).read_bytes()).hexdigest()==r['sha256'] for r in binding['sourceInputs'])
     receipt={'status':'passed' if execution.returncode==0 and stable else 'failed','componentScope':'static-wake-schedule','scenario':case,'compileExit':compile_run.returncode,'runExit':execution.returncode,'sourceIdentityStable':stable,'sourceInputs':binding['sourceInputs'],'selection':{'exactOneScheduleCase':True,'otherResidencyGroupsExecuted':False},'realSleepTriggered':False,'hardwareCalls':0,'elapsedMs':(time.perf_counter()-started)*1000}
+    cleanup_build_files(receipt,'static_schedule')
     with (out/'receipt.json').open('x',encoding='utf-8') as f:json.dump(receipt,f,ensure_ascii=False,indent=2)
     print(execution.stdout.decode('utf-8'));return 0 if receipt['status']=='passed' else 1

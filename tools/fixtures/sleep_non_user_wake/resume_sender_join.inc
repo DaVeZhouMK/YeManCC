@@ -63,17 +63,28 @@ void joinLongReason1Control(){
        "manual receipt: diagnostic correction changed cancellation, owner return or request account");
  // The parsed message time is zero when missing even when the callback
  // published a nonzero collection-time fallback. Keep that absence explicit.
- for(const std::string mode:{"missing-original","later-callback","future-original"}){
+ for(const std::string mode:{"missing-original","later-callback","future-original","matching-original"}){
   baseCycle(false,false);const auto original=nowFile;originalEntry(original);handle506(1,original);
   at(nowTick+2000);resumeAutomatic();drainActualWake();
   check(classificationTimerDue,"manual receipt: parsed-message control did not establish classifier");
   const auto eventTime=mode=="missing-original"?0ULL:mode=="future-original"?nowFile+10000:nowFile-10000;
-  g_sgLastPowerButtonWakeEventFileTime=nowFile;g_sgOriginalPowerButtonWakeFileTime=mode=="missing-original"?0:nowFile;
+  const auto witness=mode=="matching-original"?eventTime:0ULL;
+  g_sgLastPowerButtonWakeEventFileTime=mode=="matching-original"?eventTime:nowFile;
+  g_sgOriginalPowerButtonWakeFileTime=mode=="later-callback"?nowFile:witness;
+  check(g_sgAutomaticSleepBudget.consume(),"manual receipt: initial request charge failed");
   handle507Native(1,eventTime);drainActualWake();const auto& exact=receipt();
-  check(exact.value("confirmedUserWake",false)==(mode=="later-callback"),
+  check(exact.value("confirmedUserWake",false)==(witness!=0),
         "manual receipt: missing/future original or later callback replaced this message witness");
-  check(exact.at("powerButtonWake100ns")==eventTime,
+  check(exact.at("powerButtonWake100ns")==witness,
         "manual receipt: original GUI message time was replaced with callback collection time");
+  unsigned accepted=0;
+  for(const auto& [name,detail]:facts)if(name=="s0-user-wake-accepted"){
+   ++accepted;
+   check(detail.at("eventFileTime100ns")==witness,
+         "manual acceptance: unusable original time was exported as a pairing witness");
+  }
+  check(accepted==1,"manual acceptance: missing or repeated acceptance receipt");
+  check(g_sgAutomaticSleepBudget.requests()==(witness?0:1),"manual acceptance: request budget requires the matching original wake");
   check(!requestCount&&!sgSleepRetryActive()&&!classificationTimerDue,
         "manual receipt: missing original diagnostic changed accepted human cancellation");
  }
@@ -520,7 +531,10 @@ void joinRepairUnknownOrNonButton506(){
 void joinRepairRetiredOrInvalidOriginal506(){
  for(const std::string kind:{"expired","entry-off-on","guard-off-on","missing","future","older-than-latest"}){
   JoinRepairHooksScope hooks;
-  const auto origin=joinRepairSettle(false,true,true,true),start=(origin-epoch)/10000ULL;
+  const bool hasOriginal=kind!="missing"&&kind!="future";
+  const auto origin=joinRepairSettle(false,true,hasOriginal,hasOriginal),start=(origin-epoch)/10000ULL;
+  if(!hasOriginal)check(!g_sgLatestUserSleepEntryFileTime.load(),
+   "repair: invalid 506 control already had a confirmed original entry");
   ULONGLONG incoming=origin;
   if(kind=="expired")at(start+SG_S0_ENTRY_FAILURE_WINDOW_MS+1);
   else if(kind=="entry-off-on"){
@@ -543,11 +557,12 @@ void joinRepairRetiredOrInvalidOriginal506(){
    !timerDue&&!timeoutTimerDue&&g_sgAutomaticSleepBudget.requests()==spent,
    "repair: invalid or retired original506 revived an intent, request or disabled timeout");
   if(kind!="older-than-latest"){
-   at(nowTick+1);sgObserveEntryFailureDisplay(1,"repair-invalid506-old-on");joinLateEntryDeliver507(origin);
+   at((std::max)(nowTick+1,start+4414));sgObserveEntryFailureDisplay(1,"repair-invalid506-old-on");
+   at((std::max)(nowTick,start+5415));joinLateEntryDeliver507(origin);
    if(monitorTimerDue){at(monitorTimerDue);sgMonitorEntryFailureTick();}
    sgDispatchSameModeRetry();
    check(!requestCount&&!sgSleepRetryActive()&&!timerDue&&g_sgAutomaticSleepBudget.requests()==spent,
-    "repair: rejected original506 revived through subsequent old ON/507/timer");
+    ("repair: rejected original506 revived through subsequent old ON/507/timer: "+kind).c_str());
   }
  }
  passed("joined-repair-retired-or-invalid-original506-six-lifecycle-boundaries");
@@ -1143,6 +1158,26 @@ void joinFinalReadManualKinds(){
 }
 
 void joinKernelSuccessBeforeJournal(){
+ for(const int id:{506,507}){
+  baseCycle(false,false);
+  auto& lastTime=id==506?g_sgLastKernel506EventFileTime:g_sgLastKernel507EventFileTime;
+  auto& lastReason=id==506?g_sgLastKernel506Reason:g_sgLastKernel507Reason;
+  const auto original=nowFile-10000ULL;
+  joinKernelXml=timeoutXml(id,32,original,false);
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  check(lastTime.load()==original&&lastReason.load()==32,"valid Kernel boundary did not update the consumer cache");
+  for(const bool missing:{false,true}){
+   joinKernelXml=timeoutXml(id,7,nowFile+10000ULL,false);
+   if(missing){
+    const auto start=joinKernelXml.find("<TimeCreated "),end=joinKernelXml.find("/>",start);
+    check(start!=std::string::npos&&end!=std::string::npos,"missing Kernel cache timestamp fixture anchor");
+    joinKernelXml.erase(start,end+2-start);
+   }
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+   check(lastTime.load()==original&&lastReason.load()==32,
+    "invalid Kernel timestamp replaced a valid boundary used by the retry consumer");
+  }
+ }
  for(const unsigned kind:{0U,1U,2U}){
   JoinRepairHooksScope hooks;
   if(kind==0){const auto origin=joinRepairSettle(true,false,true,true);joinRepairSchedule(origin);}
@@ -1158,9 +1193,11 @@ void joinKernelSuccessBeforeJournal(){
  }
  // Unavailable/zero/invalid completed accounting is not success and never
  // turns into an automatic failure signal. Keep the original timeout policy.
- for(const std::string mode:{"positive","zero","not-entered","inconsistent","missing-time","throw"}){
+ for(const std::string mode:{"positive","zero","not-entered","inconsistent","missing-time","future-catches-up","throw"}){
   JoinRepairHooksScope hooks;const auto origin=joinRepairSettle(true,false,true,true);joinRepairSchedule(origin);
-  joinKernelXml=timeoutXml(507,32,nowFile,true);
+  const auto stamp=mode=="future-catches-up"?nowFile+10000ULL:nowFile;
+  joinKernelXml=timeoutXml(507,32,stamp,true);
+  if(mode=="future-catches-up")joinKernelDuringEvidence=[]{at(nowTick+1);};
   const auto change=[&](const std::string& from,const std::string& to){
    const auto at=joinKernelXml.find(from);check(at!=std::string::npos,"callback negative XML anchor missing");
    joinKernelXml.replace(at,from.size(),to);
@@ -1172,6 +1209,10 @@ void joinKernelSuccessBeforeJournal(){
   else if(mode=="missing-time"){const auto at=joinKernelXml.find("<TimeCreated "),end=joinKernelXml.find("/>",at);check(at!=std::string::npos&&end!=std::string::npos,"callback missing-time anchor");joinKernelXml.erase(at,end+2-at);}
   const auto success=sgSleepTimeoutSuccessfulExitTime(),builds=static_cast<ULONGLONG>(joinKernelEvidenceBuilds);joinKernelBeforeJournal=[]{dispatch();};
   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  if(mode=="future-catches-up"){
+   check(!joinKernelDuringEvidence&&nowFile>=stamp,"clock did not catch up during residency parsing");
+   check(g_sgKernelCycles.latest().exit.at!=stamp,"future-at-ingress 507 became an original completed cycle after parsing");
+  }
   check(requestCount==1&&sgSleepTimeoutSuccessfulExitTime()==success,
         "callback negative: unknown accounting manufactured success or blocked current valid retry");
   check(joinKernelEvidenceBuilds==builds+1&&!joinKernelEvidenceThrows,
@@ -1467,6 +1508,30 @@ void joinCleanupSignalBoundaries(){
 }
 
 
+static void joinEntryFailureUnclassifiedExit(){
+ {
+  JoinRepairHooksScope hooks;
+  joinNew506Arm(0,0);
+  const auto spent=g_sgAutomaticSleepBudget.requests();
+  sgSleepTimeoutRecordKernel(507,-1,nowFile,generation);
+  dispatch();
+  check(!requestCount&&!sgSleepRetryActive()&&!timerDue&&g_sgAutomaticSleepBudget.requests()==spent,
+        "unknown exit before the timer must cancel without spending a request");
+ }
+ for(const bool stale:{false,true}){
+  JoinRepairHooksScope hooks;
+  joinNew506Arm(0,0);
+  const auto origin=g_sgLastPowerButtonSleepIntentFileTime.load();
+  check(origin!=0,"entry failure missing its original intent");
+  joinDispatchHook=stale?+[]{sgSleepTimeoutRecordKernel(507,-1,g_sgLastPowerButtonSleepIntentFileTime.load()-1,generation);}
+                       :+[]{sgSleepTimeoutRecordKernel(507,-1,nowFile,generation);};
+  dispatch();
+  check(!joinDispatchHook&&requestCount==(stale?1u:0u),"entry failure sender did not distinguish old and current unknown exits");
+  if(!stale)check(!sgSleepRetryActive()&&!timerDue,"unknown exit left the old retry armed");
+ }
+ passed("entry-failure-unclassified-exit-veto");
+}
+
 static unsigned joinPreparationMode=0;
 static void joinPreparationPublicInput(){
  const ULONG codes[]={PBT_APMRESUMEAUTOMATIC,PBT_APMRESUMESUSPEND,PBT_APMRESUMECRITICAL,PBT_APMQUERYSUSPENDFAILED,PBT_APMQUERYSTANDBYFAILED,PBT_APMSUSPEND};
@@ -1480,6 +1545,20 @@ static void joinPreparationPublicInput(){
 }
 void joinPreparationPublicObservation(){
  json rows=json::array();
+ for(const unsigned kind:{0U,1U,2U}){
+  JoinRepairHooksScope hooks;joinNew506Arm(kind,0);requestAccepted=true;
+  const auto spent=g_sgAutomaticSleepBudget.requests();const auto seq=g_sleepPowerDispatch.observedSequence();
+  joinRetryBeforePreparationHook=[] {
+   g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPENDFAILED,nowTick,[](const auto&){return true;},nowFile);
+  };
+  dispatch();
+  check(!joinRetryBeforePreparationHook&&g_sleepPowerDispatch.observedSequence()>seq,
+        "preparation: fresh notification arrived before snapshot capture");
+  check(!requestCount&&!timerDue&&!sgSleepRetryActive(),"preparation: old retry must not borrow a newer coherent snapshot");
+  check(g_sgAutomaticSleepBudget.requests()==spent+1,"preparation: superseded retry retains its original charge");
+  rows.push_back({{"kind",kind},{"input","notification-before-capture"},{"requests",requestCount},
+                  {"sequenceBefore",seq},{"sequenceAfter",g_sleepPowerDispatch.observedSequence()}});
+ }
  for(const unsigned kind:{0U,1U,2U})for(const unsigned mode:{0U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U}){
   JoinRepairHooksScope hooks;joinNew506Arm(kind,0);requestAccepted=true;
   const auto spent=g_sgAutomaticSleepBudget.requests();const auto oldGeneration=generation;
@@ -1509,6 +1588,41 @@ static void joinReturnObservationInput(){
 }
 void joinReturnPublicObservation(){
  json rows=json::array();
+ {
+  JoinRepairHooksScope hooks;joinNew506Arm(1,0);requestAccepted=false;
+  const auto origin=sgSleepTimeoutOriginalIntent();
+  check(origin!=0,"timeout return: independent original intent remains active");
+  g_sgLastPowerButtonSleepIntentFileTime=0;
+  joinAfterCallHook=[] {sgSleepTimeoutRecordSystemSuccess(nowFile);};
+  dispatch();
+  check(requestCount==1&&!joinAfterCallHook&&sgSleepTimeoutSuccessfulExitTime()>=origin,
+        "timeout return: original call and later Windows completion were observed");
+  check(!sgSleepRetryActive()&&!timerDue&&g_powerLifecycle.load()==PowerLifecycle::Suspending,
+        "timeout return: Windows success uses the independent original intent after the generic marker is cleared");
+  rows.push_back({{"kind",1},{"input","timeout-origin-after-generic-clear"},{"calls",requestCount},{"active",sgSleepRetryActive()},{"timer",timerDue}});
+  requestAccepted=true;
+ }
+ for(const unsigned kind:{0U,1U,2U})for(const bool entering:{false,true}){
+  JoinRepairHooksScope hooks;joinNew506Arm(kind,0);requestAccepted=false;
+  const auto resumed=resumeCount;
+  const auto priorEntry=g_sgLatestSleepEntryFileTime.load();
+  joinCleanupFactEvent="internal-sleep-request-cleared";
+  joinCleanupFactSource="sleep-retry-request-rejected";
+  joinCleanupFactFired=false;
+  if(entering){
+   joinAnyCalls=joinAnyMode=0;joinAnyTime=0;joinAnyReason=32;
+   joinCleanupFactHook=[] {joinPowerReadHook=joinAnyEntryPublish;};
+  }else joinCleanupFactHook=[] {joinPowerReadHook=[] {sgSleepTimeoutRecordSystemSuccess(nowFile);};};
+  dispatch();
+  check(requestCount==1&&joinCleanupFactFired&&!joinPowerReadHook&&
+        (entering ? joinAnyCalls==1&&g_sgLatestSleepEntryFileTime.load()>priorEntry : sgSleepTimeoutSuccessfulExitTime()==nowFile),
+        "return observation: Windows evidence arrives inside the final public read");
+  check(!sgSleepRetryActive()&&!timerDue&&resumeCount==resumed,
+        entering ? "return observation: entry during final read must veto stale rearm and recovery" :
+        "return observation: completion during final read must veto stale rearm and recovery");
+  rows.push_back({{"kind",kind},{"input",entering?"entry-inside-final-read":"completion-inside-final-read"},{"calls",requestCount},{"active",sgSleepRetryActive()},{"timer",timerDue}});
+  requestAccepted=true;
+ }
  for(const unsigned kind:{0U,1U,2U})for(const unsigned stage:{0U,1U,2U,3U,4U,5U})for(const unsigned mode:{0U,1U,2U,3U,4U,5U}){
   JoinRepairHooksScope hooks;joinNew506Arm(kind,0);requestAccepted=false;keepInput=stage==5;
   if(stage>=4){g_sgTask.retryAttempt=SG_MAX_ENTRY_RETRIES-1;while(g_sgAutomaticSleepBudget.requests()<SG_MAX_ENTRY_RETRIES-1)check(g_sgAutomaticSleepBudget.consume(),"return observation: original final request slot");}
@@ -1773,6 +1887,89 @@ void joinRetryTimerFailure(){
  for(const unsigned kind:{1U,2U,0U})for(const unsigned stage:{0U,1U,2U,3U})for(const unsigned input:{0U,1U,2U,3U,4U,5U,6U,7U})one(kind,stage,input);
  for(const unsigned input:{0U,1U,2U,3U,4U,5U,6U,7U})one(0,4,input);
  for(const unsigned input:{8U,9U,10U,11U})one(1,0,input);
+ for(const unsigned kind:{0U,1U,2U}){
+  JoinRepairHooksScope hooks;joinNew506Arm(kind,0);
+  const auto queued=actualWakeQueue.size();const auto phase=g_powerLifecycle.load();const auto calls=requestCount;
+  at(nowTick+1);sgSleepTimeoutRecordSystemSuccess(nowFile);
+  const auto beforeTimerCalls=joinTimerCalls;
+  const bool armed=sgArmSleepRetryTimer(1,"completed-before-timer-test");
+  std::cout<<"TIMER_COMPLETED_BEFORE_ARM "<<json({{"kind",kind},{"armed",armed},
+   {"timerCalls",joinTimerCalls-beforeTimerCalls},{"queued",actualWakeQueue.size()-queued}}).dump()<<std::endl;
+  check(!armed&&!sgSleepRetryActive()&&!timerDue&&requestCount==calls&&joinTimerCalls==beforeTimerCalls&&
+    actualWakeQueue.size()==queued&&g_powerLifecycle.load()==phase,
+    "timer completion: completed Windows sleep was absorbed as the timer baseline");
+ }
+ for(const unsigned kind:{0U,1U,2U}){
+  JoinRepairHooksScope hooks;joinNew506Arm(kind,0);
+  const auto queued=actualWakeQueue.size();const auto phase=g_powerLifecycle.load();const auto calls=requestCount;
+  const auto closed=g_sgClosedSleepIntentFileTime.load();
+  g_sgTask.retryAttempt=SG_MAX_ENTRY_RETRIES;
+  at(nowTick+1);sgSleepTimeoutRecordSystemSuccess(nowFile);
+  sgScheduleNextSleepRetry("request-rejected");
+  std::cout<<"CLEANUP_COMPLETED_BEFORE_ENTRY "<<json({{"kind",kind},{"queued",actualWakeQueue.size()-queued},
+    {"timer",timerDue},{"closedOldIntent",g_sgClosedSleepIntentFileTime.load()!=closed}}).dump()<<std::endl;
+  check(!sgSleepRetryActive()&&!timerDue&&requestCount==calls&&actualWakeQueue.size()==queued&&
+    g_powerLifecycle.load()==phase&&g_sgClosedSleepIntentFileTime.load()==closed,
+    "cleanup completion: completed Windows sleep was absorbed as the cleanup baseline");
+ }
+ for(const unsigned kind:{0U,1U,2U})for(const bool exhausted:{false,true}){
+  JoinRepairHooksScope hooks;joinNew506Arm(kind,0);
+  const auto cutoff=g_sgTask.retryEntryFileTime;const auto queued=actualWakeQueue.size();
+  const auto calls=requestCount;const auto phase=g_powerLifecycle.load();
+  g_sgTask.retryAttempt=exhausted?SG_MAX_ENTRY_RETRIES:1;
+  joinAnyCalls=joinAnyMode=0;joinAnyTime=0;joinAnyReason=32;
+  joinAnyEntryPublish();
+  sgScheduleNextSleepRetry("request-rejected");
+  std::cout<<"REARM_ENTRY_BOUNDARY "<<json({{"kind",kind},{"cutoff",cutoff},{"exhausted",exhausted},
+    {"newEntry",g_sgLatestSleepEntryFileTime.load()},{"timer",timerDue},{"queued",actualWakeQueue.size()-queued}}).dump()<<std::endl;
+  check(joinAnyCalls==1&&g_sgLatestSleepEntryFileTime.load()>cutoff,"retry rearm: successor input missing");
+  check(!sgSleepRetryActive()&&!timerDue&&requestCount==calls&&actualWakeQueue.size()==queued&&
+    g_powerLifecycle.load()==phase,exhausted?"retry exhaustion: rejected request borrowed the successor entry":
+      "retry rearm: rejected request borrowed the successor entry");
+ }
+ for(const unsigned kind:{0U,1U,2U}){
+  JoinRepairHooksScope hooks;joinNew506Arm(kind,0);
+  const auto phase=g_powerLifecycle.load();const auto queued=actualWakeQueue.size();
+  const auto calls=requestCount;const bool paused=frozen;
+  joinAnyCalls=joinAnyMode=0;joinAnyTime=0;joinAnyReason=32;
+  joinPowerReadHook=joinAnyEntryPublish;
+  sgFinishSleepRetryFailure("cleanup-power-read-test");
+  std::cout<<"CLEANUP_POWER_READ "<<json({{"kind",kind},{"callbacks",joinAnyCalls},
+    {"queued",actualWakeQueue.size()-queued},{"phase",static_cast<unsigned>(g_powerLifecycle.load())}}).dump()<<std::endl;
+  check(joinAnyCalls==1&&!joinPowerReadHook,"cleanup power read: original boundary was not injected");
+  check(!sgSleepRetryActive()&&!timerDue&&requestCount==calls&&frozen==paused&&
+        actualWakeQueue.size()==queued&&g_powerLifecycle.load()==phase,
+        "cleanup power read: old recovery borrowed the new Windows entry");
+ }
+ for(const bool exhausted:{false,true}){
+  JoinRepairHooksScope hooks;joinNew506Arm(1,0);
+  check(g_sgTask.retryKind==SgRetryKind::SleepTimeout,"timeout terminal: wrong retry kind");
+  const auto origin=sgSleepTimeoutOriginalIntent();
+  check(origin&&g_sgLastPowerButtonSleepIntentFileTime.load()==origin,"timeout terminal: missing original intent");
+  g_sgLastPowerButtonSleepIntentFileTime=0;
+  const auto queued=actualWakeQueue.size();const auto phase=g_powerLifecycle.load();const bool paused=frozen;
+  const auto calls=requestCount;joinCleanupFactFired=false;joinCleanupSignalMode=2;
+  if(exhausted){
+   g_sgTask.retryAttempt=SG_MAX_ENTRY_RETRIES-1;
+   while(g_sgAutomaticSleepBudget.requests()<SG_MAX_ENTRY_RETRIES-1)
+    check(g_sgAutomaticSleepBudget.consume(),"timeout terminal: prepare last budget slot");
+   joinCleanupFactEvent="sleep-retry-finished";joinCleanupFactSource.clear();joinCleanupFactHook=joinCleanupSignal;
+   requestAccepted=false;dispatch();requestAccepted=true;
+  }else{
+   joinTimerApiHook=joinCleanupSignal;joinTimerFail=true;
+   fakeKillTimer(g_hwnd,SG_RETRY_TIMER_ID);
+   (void)sgArmSleepRetryTimer(1,"timeout-terminal-test");
+  }
+  std::cout<<"TIMEOUT_TERMINAL_BUTTON "<<json({{"exhausted",exhausted},{"wake",g_sgOriginalPowerButtonWakeFileTime.load()},
+    {"queued",actualWakeQueue.size()},{"phase",static_cast<unsigned>(g_powerLifecycle.load())}}).dump()<<std::endl;
+  check(g_sgOriginalPowerButtonWakeFileTime.load()>origin,"timeout terminal: physical wake input not published");
+  check(!sgSleepRetryActive()&&!timerDue&&actualWakeQueue.size()==queued&&frozen==paused&&
+     g_powerLifecycle.load()==(exhausted?PowerLifecycle::Suspending:phase),
+     "timeout terminal: cleared ordinary marker hid a confirmed physical wake");
+  sgDispatchSameModeRetry();
+  check(requestCount==calls+(exhausted?1:0),"timeout terminal: retired request reached the sender again");
+  joinTimerApiHook=joinCleanupFactHook=nullptr;joinTimerFail=false;
+ }
  for(const unsigned fault:{0U,1U,2U,3U,4U}){
   JoinRepairHooksScope hooks;joinNew506Arm(2,0);requestAccepted=false;keepInput=fault==2;
   const auto resumes=resumeCount;const auto queued=actualWakeQueue.size();const bool paused=frozen;
@@ -2067,9 +2264,463 @@ void joinOwnerOverdueVetoes(){
 }
 
 
+static void joinUnexpectedWakeMissingReason(){
+ for(const char* source:{"pbt-resume-automatic","pbt-resume-suspend"}){
+  joinAdmissionPrepare(true,0);
+  g_sgNonUserWakeObserved=false;
+  g_sgLastKernel507EventFileTime=0;
+  const bool admitted=sgObserveNonUserWake(source);
+  if(timerDue)dispatch();
+  check(!admitted&&!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!requestCount&&
+        !g_sgAutomaticSleepBudget.requests(),"bare resume broadcast authorized an unexpected-wake request");
+ }
+ for(const int reason:{-1,28}){
+  joinAdmissionPrepare(true,0);
+  g_sgNonUserWakeObserved=false;
+  const auto exit=nowFile;
+  g_sgLastKernel507Reason=reason;
+  g_sgLastKernel507EventFileTime=exit;
+  handle507Native(reason,exit);
+  if(timerDue)dispatch();
+  if(reason<0){
+   check(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!requestCount&&
+         !g_sgAutomaticSleepBudget.requests(),"missing 507 reason armed or sent an unexpected-wake request");
+  }else{
+   check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,
+         "a confirmed charger wake lost its original retry path");
+  }
+ }
+ passed("missing-507-reason-cannot-authorize-resleep");
+}
+
+static void joinUnclassifiedWakePublication(){
+ joinAdmissionPrepare(true);
+ auto& facts=ymcc::sleeppower::nativeWakeFacts;
+ facts.resetLocked();
+ g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+ const auto baseline=facts.snapshot().revision;
+ const auto generation=currentPowerGeneration();
+ const auto deliver=[](int reason){
+  joinKernelXml=timeoutXml(507,reason,nowFile);
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+ };
+ deliver(-1);
+ check(facts.snapshot().revision==baseline,"unclassified 507 became a public completion");
+ check(sgUnclassifiedKernelExitSupersedes(nowFile,nowFile),"unclassified exit lost its original veto evidence");
+ at(nowTick+1);deliver(5);
+ const auto completion=facts.snapshot().completedResume;
+ check(completion.generation==generation&&completion.eventId==507&&completion.eventFileTime==nowFile,
+       "classified 507 lost its normal public completion");
+ passed("unclassified-507-not-published-as-completion");
+}
+
+static void joinTimeoutDeadlineButtonAction(){
+ for(const auto mode:{SgSleepMode::S4,SgSleepMode::Unknown,SgSleepMode::S3}){
+  g_sgOriginalHibernateIngress={}; // The fixture restarts the clock and generation.
+  const auto origin=joinAdmissionPrepare(false,0);
+  check(g_sgSleepTimeoutWindow.waiting,"deadline action diagnostic did not arm the original timeout");
+  suspendConfiguredMode=mode;
+  if(mode==SgSleepMode::S3)g_sgLastPowerButtonWakeEventFileTime=nowFile;
+  sgSleepTimeoutTick();
+  check(!requestCount&&!g_sgAutomaticSleepBudget.requests()&&!g_sgSleepTimeoutWindow.active(),
+        "a deadline action veto must stop without dispatch or a budget charge");
+  const auto event=std::find_if(facts.begin(),facts.end(),[](const auto& fact){return fact.first=="sleep-timeout-deadline-blocked";});
+  check(event!=facts.end()&&event->second.at("originalHumanIntent100ns")==origin&&
+        event->second.at("powerActionAuthorized")==false,"deadline action diagnostic lost the original intent or no-action flag");
+  const auto& details=event->second;
+  const json action=mode==SgSleepMode::S4?json("hibernate"):mode==SgSleepMode::Unknown?json("unknown-or-non-sleep"):json(nullptr);
+  check(details.contains("buttonActionAtDeadline")&&details.at("buttonActionAtDeadline")==action,
+        "blocked deadline omitted the sampled button action or reported one without a read");
+  if(mode==SgSleepMode::S3)check(details.at("hardVeto")=="manual-wake","manual veto reason was replaced by the action diagnostic");
+ }
+ passed("timeout-deadline-logs-sampled-button-action");
+}
+
+static void joinTimeoutClassificationExpiry(){
+ for(const bool scheduled:{false,true})for(const bool expired:{false,true}){
+  g_sgOriginalHibernateIngress={};
+  baseCycle(true,false);
+  const auto origin=nowFile,start=nowTick,gen=generation;
+  originalEntry(origin);handle506(1,origin);
+  if(scheduled){
+   at(start+240000);sgSleepTimeoutTick();
+   check(sgSleepRetryActive()&&g_sgSleepTimeoutWindow.requested&&timerDue,"classification expiry did not schedule original timeout");
+  }
+  at(start+269998);resumeAutomatic();resumeInteractive();
+  check(classificationTimerDue&&sgResumeClassificationHeld(gen),"classification expiry did not hold actual resume classifier");
+  at(start+(expired?270000:269999));
+  if(scheduled)sgDispatchSameModeRetry();else sgSleepTimeoutTick();
+  check(!requestCount&&!g_sgAutomaticSleepBudget.requests(),"classification wait sent or spent a sleep request");
+  check(classificationTimerDue&&sgResumeClassificationHeld(gen),"expiring timeout stopped normal resume classification");
+  if(expired){
+   check(!g_sgSleepTimeoutWindow.active()&&!sgSleepRetryActive()&&!g_sgSleepTimeoutClassificationOrigin,
+         "expired timeout was retained by the resume classifier");
+  }else{
+   check(g_sgSleepTimeoutWindow.active()&&g_sgSleepTimeoutClassificationOrigin==origin,
+         "timeout was not deferred while still inside its dispatch window");
+  }
+  at(classificationTimerDue);sgResumeClassificationTick();drainActualWake();
+  check(!requestCount&&!g_sgSleepTimeoutWindow.active()&&!timerDue&&!timeoutTimerDue,
+        "classification return revived an expired timeout");
+ }
+ passed("timeout-classification-cannot-retain-expired-request");
+}
+
+static void joinTimeoutClassificationReturnClock(){
+ for(const bool scheduled:{false,true})for(const bool rollback:{false,true}){
+  g_sgOriginalHibernateIngress={};
+  baseCycle(true,false);
+  const auto origin=nowFile,start=nowTick,gen=generation;
+  originalEntry(origin);handle506(1,origin);
+  if(scheduled){
+   at(start+240000);sgSleepTimeoutTick();
+   check(sgSleepRetryActive()&&g_sgSleepTimeoutWindow.requested&&timerDue,"classification return did not schedule the original timeout");
+  }
+  at(start+240010);resumeAutomatic();resumeInteractive();
+  check(classificationTimerDue&&sgResumeClassificationHeld(gen),"classification return did not hold the actual classifier");
+  if(scheduled)sgDispatchSameModeRetry();else sgSleepTimeoutTick();
+  check(g_sgSleepTimeoutClassificationOrigin==origin&&!timerDue&&!timeoutTimerDue,"original timeout was not handed off");
+  if(rollback)nowFile=origin-1;
+  sgSleepTimeoutClassificationComplete(gen);
+  check(!requestCount&&!g_sgAutomaticSleepBudget.requests(),"classification return itself sent or spent a request");
+  if(rollback){
+   check(!g_sgSleepTimeoutWindow.active()&&!sgSleepRetryActive()&&!timerDue&&!timeoutTimerDue,
+         "classification return rearmed an original intent after clock rollback");
+   const auto stopped=std::find_if(facts.begin(),facts.end(),[](const auto& fact){return fact.first=="sleep-timeout-stopped";});
+   check(stopped!=facts.end()&&stopped->second.at("reason")=="classification-return-clock-rollback",
+         "classification return did not distinguish clock rollback from an elapsed deadline");
+  }else{
+   check(g_sgSleepTimeoutWindow.active()&&(scheduled?timerDue:timeoutTimerDue),"unchanged clock lost the original timer on return");
+  }
+ }
+ passed("timeout-classification-return-rejects-clock-rollback");
+}
+
+static void joinTimeoutEarlyTimer(){
+ for(const bool manual:{false,true}){
+  g_sgOriginalHibernateIngress={};
+  const auto origin=joinAdmissionPrepare(false,0);
+  const auto deadline=timeoutTimerDue;
+  check(deadline==nowTick&&g_sgSleepTimeoutWindow.waiting,"early timer test did not arm the original deadline");
+  at(deadline-1);
+  suspendConfiguredMode=SgSleepMode::Unknown;
+  if(manual)g_sgLastPowerButtonWakeEventFileTime=nowFile;
+  sgSleepTimeoutTick();
+  check(!requestCount&&!g_sgAutomaticSleepBudget.requests(),"early timer sent or spent a sleep request");
+  if(manual){
+   check(!g_sgSleepTimeoutWindow.active()&&!timeoutTimerDue,"early timer ignored a confirmed manual wake");
+   continue;
+  }
+  check(g_sgSleepTimeoutWindow.waiting&&g_sgSleepTimeoutWindow.origin==origin&&timeoutTimerDue==deadline,
+        "early timer retired or moved the original deadline when the button setting was transiently unknown");
+  suspendConfiguredMode=SgSleepMode::S3;
+  at(deadline);sgSleepTimeoutTick();
+  if(timerDue)dispatch();
+  check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"original deadline did not send exactly once");
+ }
+ passed("timeout-early-timer-preserves-original-deadline");
+}
+
+static void joinUnexpectedWakeButtonModeBeforeBudget(){
+ for(const auto mode:{SgSleepMode::S4,SgSleepMode::Unknown,SgSleepMode::S3}){
+  joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::UnexpectedWake&&timerDue,
+        "button-mode control did not schedule the unexpected-wake retry");
+  suspendConfiguredMode=mode;
+  dispatch();
+  if(mode==SgSleepMode::S3){
+   check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+         "unchanged sleep button mode did not use the retained final slot");
+  }else{
+   check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+         "unexpected-wake button-mode veto consumed the last slot without calling Windows");
+  }
+ }
+ for(bool current:{false,true}){
+  const auto origin=joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  const auto notification=g_sleepPowerDispatch.observedSequence();
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  const auto stamp=current?nowFile:origin-10000;
+  joinKernelXml=timeoutXml(507,1,stamp);
+  joinButtonModeReadHook=[]{sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));};
+  dispatch();
+  check(!joinButtonModeReadHook&&g_sgOriginalPowerButtonWakeFileTime==stamp&&
+        g_sleepPowerDispatch.observedSequence()==notification,"manual-wake control did not publish the original 507 without a new notice");
+  if(current)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                   "manual 507 during button-mode read charged the old retry");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "manual 507 from before this intent incorrectly vetoed the current retry");
+ }
+ joinAdmissionPrepare(true);
+ joinAdmissionStart(true);
+ joinButtonModeReadHook=[]{suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr);};
+ dispatch();
+ check(!joinButtonModeReadHook&&g_sleepPowerDispatch.pendingSuspend(),"button-mode read did not receive a pending Suspend");
+ check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+       "new Suspend during button-mode read was used to send or charge the old retry");
+ for(bool valid:{false,true}){
+  joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  const auto notification=g_sleepPowerDispatch.observedSequence();
+  const auto success=sgSleepTimeoutSuccessfulExitTime();
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  joinButtonModeReadHook=valid?+[]{
+   joinKernelXml=timeoutXml(107,1,nowFile);
+   joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>5</Data>");
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  }:+[]{
+   joinKernelXml=timeoutXml(107,1,nowFile+10000);
+   joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>5</Data>");
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  dispatch();
+  check(!joinButtonModeReadHook&&g_sleepPowerDispatch.observedSequence()==notification&&
+        sgSleepTimeoutSuccessfulExitTime()==(valid?nowFile:success),"S4 control did not preserve ingress timestamp and notification identity");
+  if(valid)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                 "S4 completion during button-mode read charged the old retry");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "future S4 event incorrectly vetoed the current retry");
+ }
+ for(bool current:{false,true}){
+  const auto origin=joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  const auto notice=g_sleepPowerDispatch.observedSequence();
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  joinKernelXml=timeoutXml(507,-1,current?nowFile:origin-10000);
+  joinButtonModeReadHook=[]{sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));};
+  dispatch();
+  check(!joinButtonModeReadHook&&g_sleepPowerDispatch.observedSequence()==notice&&
+        sgUnclassifiedKernelExitSupersedes(origin,0)==current,"unknown-507 control did not publish the intended original exit");
+  if(current)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                   "same-cycle unclassified 507 charged the old retry");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "unclassified 507 before this intent incorrectly vetoed the current retry");
+ }
+ for(const int reason:{0,1})for(const bool newer:{false,true}){
+  joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  const auto cutoff=g_sgTask.retryEntryFileTime;
+  const auto notice=g_sleepPowerDispatch.observedSequence();
+  const auto stamp=cutoff+(newer?1:0);
+  joinKernelXml=timeoutXml(506,reason,stamp);
+  joinButtonModeReadHook=[]{sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));};
+  dispatch();
+  check(!joinButtonModeReadHook&&g_sleepPowerDispatch.observedSequence()==notice&&
+        g_sgLatestSleepEntryFileTime.load()==stamp,"506 control did not publish the entry on the callback side alone");
+  if(newer)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                 "newer 506 during button-mode read charged the old retry");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "506 at the old retry cutoff incorrectly vetoed the current retry");
+ }
+ for(const ULONGLONG age:{119999ULL,120000ULL}){
+  const auto origin=joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  check(sgSleepRetryActive()&&timerDue,"late original exit control did not schedule the provisional retry");
+  const auto notice=g_sleepPowerDispatch.observedSequence();
+  const auto stamp=origin+age*10000ULL;
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  joinKernelXml=timeoutXml(507,32,stamp);
+  joinButtonModeReadHook=[]{sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));};
+  dispatch();
+  check(!joinButtonModeReadHook&&g_sgLastKernel507EventFileTime==stamp&&g_sleepPowerDispatch.observedSequence()==notice,
+        "late original exit did not reach ingress without a window notification");
+  if(age==119999)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                       "late short standby still charged the old retry");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "original exit exactly at the standby threshold lost its authorized retry");
+ }
+ for(const int tail:{0,1,2,3,4,5,6}){
+  const auto origin=joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  check(sgSleepRetryActive()&&timerDue,"out-of-order exit control did not schedule the provisional retry");
+  const auto notice=g_sleepPowerDispatch.observedSequence();
+  const auto stamp=origin+(tail==6?120000ULL:119999ULL)*10000ULL;
+  const auto next=tail==1?stamp-10000:tail==2?stamp:tail==3?0:tail==4?nowFile+1000000000ULL:
+                  tail==5?stamp+10000:origin-10000;
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  joinKernelXml=timeoutXml(507,32,stamp)+"\n"+timeoutXml(507,tail==5?1:7,next);
+  joinButtonModeReadHook=[]{
+   const auto split=joinKernelXml.find('\n');
+   const auto second=joinKernelXml.substr(split+1);
+   joinKernelXml.resize(split);
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+   joinKernelXml=second;
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  dispatch();
+  check(tail==6?(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3):
+        (!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2),
+        "out-of-order exit changed retry eligibility or overrode a manual wake");
+  check(!joinButtonModeReadHook&&g_sleepPowerDispatch.observedSequence()==notice&&
+        g_sgLastKernel507EventFileTime==(tail==5?next:stamp)&&g_sgLastKernel507Reason==(tail==5?1:32),
+        "out-of-order exit replaced the latest valid original exit");
+ }
+ for(const bool rollback:{true,false}){
+  const auto origin=joinAdmissionPrepare(true);
+  joinAdmissionStart(true);
+  check(sgSleepRetryActive()&&timerDue,"exit clock control did not schedule the provisional retry");
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  const auto notice=g_sleepPowerDispatch.observedSequence();
+  joinButtonModeReadHook=rollback?+[]{
+   joinKernelXml=timeoutXml(507,32,nowFile);
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+   nowFile-=10000;
+  }:+[]{
+   joinKernelXml=timeoutXml(507,32,nowFile);
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  dispatch();
+  check(!joinButtonModeReadHook&&g_sleepPowerDispatch.observedSequence()==notice&&
+        g_sgLastKernel507EventFileTime==nowFile+(rollback?10000:0)&&nowFile-origin>=120000ULL*10000,
+        "exit clock control did not roll back across the published exit alone");
+  if(rollback)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                    "rollback across original 507 still sent or charged the retry");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "original 507 equal to current time incorrectly vetoed the retry");
+ }
+ passed("unexpected-wake-button-mode-rechecked-before-budget");
+}
+
+static void joinEntryFailureButtonModeBeforeBudget(){
+ for(const int control:{0,1,2,3,4}){
+  g_sgOriginalHibernateIngress={}; // Each control restarts the fixture clock and generation.
+  const auto origin=joinRepairSettle(false,false,true,true);
+  joinRepairSchedule(origin);
+  check(g_sgAutomaticSleepBudget.consume()&&g_sgAutomaticSleepBudget.consume(),"entry failure control missing retained budget");
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  if(control==2)joinButtonModeReadHook=[]{suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr);};
+  else if(control!=4){
+   const bool entry=control==1||control==3;
+   const auto stamp=control==3?origin-10000:nowFile;
+   joinKernelXml=timeoutXml(entry?506:507,entry?0:1,stamp);
+   joinButtonModeReadHook=[]{sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));};
+  }
+  dispatch();
+  check(!joinButtonModeReadHook,"entry failure did not read applicable button action");
+  if(control==0)check(g_sgOriginalPowerButtonWakeFileTime>origin,"entry failure missed original manual wake");
+  if(control==1)check(g_sgLatestSleepEntryFileTime>origin,"entry failure missed newer original entry");
+  if(control==2)check(g_sleepPowerDispatch.pendingSuspend(),"entry failure missed pending suspend");
+  if(control<3)check(!requestCount&&!sgSleepRetryActive()&&g_sgAutomaticSleepBudget.requests()==2,
+                     "entry failure spent budget or dispatched after a superseding callback");
+  else check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==3,
+             "unchanged entry failure lost its authorized request");
+ }
+ passed("entry-failure-button-mode-rechecked-before-budget");
+}
+
+static void joinS0KernelGeneration(){
+ joinAdmissionPrepare(true);
+ auto& facts=ymcc::sleeppower::nativeWakeFacts;
+ facts.resetLocked();
+ g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+ const auto ingress=currentPowerGeneration();
+ const auto notifications=joinKernelSteamNotifications;
+ const auto posts=joinKernelS0Posts;
+ const auto deliver=[](){
+  joinKernelXml=timeoutXml(507,1,nowFile);
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+ };
+ joinKernelBeforeJournal=[]{++generation;};
+ deliver();
+ check(!joinKernelBeforeJournal&&currentPowerGeneration()==ingress+1,"S0 control did not advance generation during journaling");
+ check(joinKernelS0Posts==posts+1,"S0 exit lost its window delivery during generation change");
+ const auto older=facts.snapshot();
+ check(older.completedResume.generation==ingress&&older.completedResume.sourceGeneration==ingress&&
+       older.completedResume.eventFileTime==nowFile,"S0 completion was relabeled into the next generation");
+ check(joinKernelSteamNotifications==notifications,"old S0 exit notified Steam in the next generation");
+ at(nowTick+1);
+ deliver();
+ const auto current=facts.snapshot();
+ check(current.completedResume.generation==ingress+1&&current.completedResume.eventFileTime==nowFile&&
+       joinKernelSteamNotifications==notifications+1,"current-generation S0 exit lost its completion or Steam notification");
+ passed("s0-kernel-completion-keeps-ingress-generation");
+}
+
+static void joinKernelPublicationTime(){
+ joinAdmissionPrepare(true);
+ auto& facts=ymcc::sleeppower::nativeWakeFacts;
+ facts.resetLocked();
+ g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+ for(int id:{507,107,506}){
+  const auto deliver=[&](ULONGLONG stamp){
+   joinKernelXml=timeoutXml(id,1,stamp);
+   if(id==107)joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>5</Data>");
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  const auto revision=facts.snapshot().revision;
+  const auto notifications=joinKernelSteamNotifications;
+  const auto posts=joinKernelPosts;
+  at(nowTick+1);
+  deliver(0);
+  check(facts.snapshot().revision==revision,"missing original time published a kernel fact");
+  check(joinKernelPosts==posts+(id!=107),"missing original time changed kernel window delivery");
+  if(id==507)check(g_sgLastPowerButtonWakeEventFileTime==nowFile,"missing time lost the immediate manual wake veto");
+  const auto future=nowFile+10000;
+  joinKernelBeforeJournal=[]{at(nowTick+2);};
+  deliver(future);
+  check(!joinKernelBeforeJournal&&nowFile>future,"future timestamp control did not advance the clock inside the callback");
+  check(facts.snapshot().revision==revision,"future-at-ingress timestamp published a kernel fact");
+  check(joinKernelPosts==posts+2*(id!=107),"future-at-ingress timestamp changed kernel window delivery");
+  check(joinKernelSteamNotifications==notifications,"invalid original time notified Steam without a public kernel fact");
+  at(nowTick+1);
+  deliver(nowFile);
+  check(facts.snapshot().revision>revision&&joinKernelSteamNotifications==notifications+1,
+        "valid original time must still publish a kernel fact and notify Steam");
+ }
+ passed("kernel-publication-requires-original-time-at-ingress");
+}
+
+static void joinS4KernelGeneration(){
+ joinAdmissionPrepare(true);
+ auto& facts=ymcc::sleeppower::nativeWakeFacts;
+ facts.resetLocked();
+ g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+ const auto baseline=facts.snapshot().revision;
+ const auto previous=currentPowerGeneration();
+ const auto steamCalls=joinKernelOtherConsumers;
+ const auto deliver=[&](const std::string& target){
+  joinKernelXml=timeoutXml(107,5,nowFile);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>"+target+"</Data>");
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+ };
+ const auto posts=joinKernelPosts;
+ const auto success=sgSleepTimeoutSuccessfulExitTime();
+ deliver("5invalid");
+ check(facts.snapshot().revision==baseline&&joinKernelOtherConsumers==steamCalls&&
+       joinKernelPosts==posts&&sgSleepTimeoutSuccessfulExitTime()==success,
+       "malformed TargetState published an S4 completion or posted a wake");
+ at(nowTick+1);
+ joinKernelXml=timeoutXml(507,20,nowFile);
+ sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+ check(sgSleepTimeoutSuccessfulExitTime()==nowFile&&joinKernelPosts==posts+1,
+       "hibernate handoff lost its timeout veto or window delivery");
+ check(facts.snapshot().revision==baseline&&joinKernelOtherConsumers==steamCalls+1,
+       "hibernate handoff published recovery before the original 107");
+ const auto consumersAfterHandoff=joinKernelOtherConsumers;
+ at(nowTick+1);
+ joinKernelBeforeJournal=[]{++generation;};
+ deliver("5");
+ check(!joinKernelBeforeJournal&&currentPowerGeneration()==previous+1,"S4 generation changed during kernel journaling");
+ check(facts.snapshot().revision==baseline,"retired S4 callback published an original 107 into the next generation");
+ check(joinKernelOtherConsumers==consumersAfterHandoff,"retired S4 callback notified Steam for the next generation");
+ at(nowTick+1);
+ deliver(" 5 ");
+ const auto current=facts.snapshot();
+ check(current.revision>baseline&&current.completedResume.generation==previous+1&&
+       current.completedResume.eventId==107&&current.completedResume.eventFileTime==nowFile,
+       "current S4 callback must publish its original 107 and generation");
+ check(joinKernelOtherConsumers==consumersAfterHandoff+1,"current S4 callback must notify Steam once");
+ passed("s4-kernel-publication-respects-ingress-generation");
+}
+
 void joinKernelDeliveryOrder(const std::string& kind){
  if(kind=="before-gui"){
   baseCycle(false,false);
+  // This case restarts the simulated clock. Discard the previous case's entry watermark.
+  g_sgCancellationReady.~CancellationReady();
+  new (&g_sgCancellationReady) ymcc::sleeppower::CancellationReady{};
   const auto closed=nowFile-20000;
   g_sgClosedSleepIntentFileTime=closed;
   g_sgLastPowerButtonWakeEventFileTime=0;
@@ -2095,19 +2746,32 @@ void joinKernelDeliveryOrder(const std::string& kind){
    }
    return joinKernelFanPosts-before;
   };
-  check(sendFanFact(506,nowFile+1)==0,"future original 506 cannot create a Fan Close boundary");
+  check(sendFanFact(506,nowFile+1,32)==0,"future original 506 cannot create a Fan Close boundary");
   const auto futureWake=nowFile+10000ULL;
   joinKernelBeforeJournal=[&](){at(nowTick+2);};
   check(sendFanFact(507,futureWake)==0,"future original 507 cannot become a Fan wake during callback logging");
   check(!joinKernelBeforeJournal&&nowFile>futureWake,"Fan future receipt control advanced the clock before posting");
-  check(sendFanFact(506,0)==0&&sendFanFact(507,0)==0,"missing original time cannot change Fan ordering");
+  check(sendFanFact(506,0,32)==0&&sendFanFact(507,0)==0,"missing original time cannot change Fan ordering");
   const auto validEntry=futureWake-1,validWake=futureWake;
-  check(sendFanFact(506,validEntry)==1&&joinLastFanFact==validEntry,
-        "valid original 506 still reaches Fan with its exact timestamp");
+  check(sendFanFact(506,validEntry-1,12)==0,"display-idle 506 alone cannot create a Fan Close boundary");
+  check(sendFanFact(506,validEntry,32)==1&&joinLastFanFact==validEntry,
+        "valid control-revoking 506 still reaches Fan with its exact timestamp");
   check(sendFanFact(507,validWake,55,true)==0,
         "continuing 507 must not reach Fan as a completed wake");
   check(sendFanFact(507,validWake)==1&&joinLastS0At==validWake,
         "valid original 507 reaches the common window with its exact timestamp");
+  const auto savedDelivery=g_sgFailedS4Delivery;
+  const auto savedRecovered=g_sgLastRecoveredKernelExit;
+  g_sgLastRecoveredKernelExit=validWake;
+  g_sgFailedS4Delivery.modern={currentPowerGeneration(),validWake,WM_SG_S0_WAKE,12};
+  const auto lookups=joinKernelOwnerLookups;
+  check(sendFanFact(507,validWake)==0&&joinKernelOwnerLookups==lookups+1,
+        "live copy of recovered 507 can rearm only the already retained delivery");
+  g_sgFailedS4Delivery.modern={};
+  check(sendFanFact(507,validWake)==0&&joinKernelOwnerLookups==lookups+1,
+        "live copy cannot recreate a settled recovered delivery");
+  g_sgLastRecoveredKernelExit=savedRecovered;
+  g_sgFailedS4Delivery=savedDelivery;
  }
  baseCycle(true,false);joinInjectSuspendOnDispatch=joinInjectManualOnDispatch=false;
  const auto observed=nowFile,start=nowTick,from=generation;
@@ -2306,6 +2970,48 @@ static void joinWin5LongScreenOff(){
   }
   check(!requestCount&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests(),"Win5 055735: observation changed automatic sleep authority");
  }
+ // Win5 2026-12-02 System records 12220 and 12307. Shift both times to the fixture epoch.
+ const auto fieldIdentity=boot+"<Data Name='ScenarioInstanceIdV2'>19</Data>";
+ const auto fieldExit=fieldIdentity+ended+entered+zero+
+     "<Data Name='DurationInUs'>14216223804</Data><Data Name='ScreenOffDurationInUs'>14216223101</Data>";
+ for(bool reverse:{false,true}){
+  baseCycle(false,true);
+  sgSleepTimeoutStop("fixture-no-human-origin");
+  const auto entry=nowFile;
+  const auto start=nowTick;
+  if(!reverse)deliver(506,12,entry,fieldIdentity);
+  at(start+14218608);
+  const auto exit=entry+142186079502ULL;
+  deliver(507,1,exit,fieldExit);
+  if(reverse){
+   check(count()==0,"Win5 12307: exit without a paired entry cannot claim the diagnostic");
+   deliver(506,12,entry,fieldIdentity);
+   check(count()==1,"Win5 12307: late matching entry must settle the diagnostic without replaying 507");
+  }
+  deliver(507,1,exit,fieldExit);
+  check(count()==1,"Win5 12307: paired observation must survive delivery order and duplicate exit");
+  const auto found=std::find_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="s0-long-screen-off-not-entered";});
+  check(found->second.at("screenOffUs")==14216223101ULL&&found->second.at("entryFileTime100ns")==entry&&
+        found->second.at("exitFileTime100ns")==exit&&found->second.at("powerActionAuthorized")==false,
+        "Win5 12307: preserve original accounting and diagnostic authority");
+  drainActualWake();
+  check(!requestCount&&!g_sgAutomaticSleepBudget.requests(),"Win5 12307: explicit wake cannot dispatch sleep");
+ }
+ for(int boundary:{0,1,2,3}){
+  baseCycle(false,true);
+  sgSleepTimeoutStop("fixture-no-human-origin");
+  const auto entry=nowFile;
+  at(nowTick+14218608);
+  const auto exit=entry+142186079502ULL;
+  deliver(507,1,exit,fieldExit);
+  if(boundary==1)deliver(506,12,nowFile,fieldIdentity);
+  if(boundary==2)sgSleepTimeoutRecordSystemSuccess(exit);
+  if(boundary==3)++generation;
+  deliver(506,12,entry,boundary==0?"<Data Name='BootId'>2</Data><Data Name='ScenarioInstanceIdV2'>19</Data>":fieldIdentity);
+  drainActualWake();
+  check(count()==0&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+        "Win5 12307: foreign boot, new entry, system resume and changed generation block delayed diagnosis");
+ }
  passed("win5-055735-long-screen-off-windows-evidence-only");
 }
 static void joinG3ELongScreenOffAfterPowerChange(){
@@ -2441,7 +3147,7 @@ static void joinWin5BriefSleepScreenOff(bool deadlineHold=false){
   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
  };
  if(deadlineHold){
-  for(unsigned mode=0;mode<10;++mode){
+  for(unsigned mode=0;mode<12;++mode){
    baseCycle(false,false);g_sgOriginalHibernateIngress={};
    const auto origin=nowFile,start=nowTick;
    const auto first=origin+11034825ULL,tail=origin+195624044ULL,third=origin+2422762806ULL;
@@ -2469,12 +3175,14 @@ static void joinWin5BriefSleepScreenOff(bool deadlineHold=false){
    check(std::count_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-timeout-armed";})==1,
     "brief continuing Sleep must not rearm or restart the original deadline");
    at(start+242279);
-   deliver(507,mode==1?1:continued,third,222714334,221710008,1004539,mode!=1);
+   const bool unknown=mode>=10;
+   deliver(507,unknown?-1:mode==1?1:continued,mode==11?origin-1:third,
+           222714334,221710008,unknown?0:1004539,mode!=1&&!unknown);
    if(mode==0)deliver(506,continued,origin+2422781025ULL);
    if(mode==9)deliver(506,12,origin+2422781025ULL);
    sgSleepTimeoutTick();
-   check(requestCount==0&&!sgSleepTimeoutDispatchPermitted()&&g_sgSleepTimeoutWindow.active()==(mode==0),
-    "same-cycle continuation keeps only the original timer; late manual wake and unrelated entry retire it");
+   check(requestCount==0&&!sgSleepTimeoutDispatchPermitted()&&g_sgSleepTimeoutWindow.active()==(mode==0||mode==11),
+    "manual wake, current unknown exit or unrelated entry must retire the continuation hold");
    at(start+270000);sgSleepTimeoutTick();
    check(!requestCount&&!g_sgSleepTimeoutWindow.active()&&!g_sgAutomaticSleepBudget.requests(),
     "original dispatch grace expires once with zero dispatch or retry budget");
@@ -2663,15 +3371,21 @@ static void joinG3EFiveSecondWakeTail(){
  constexpr ULONGLONG continuedOffset=72203914185ULL,reentryOffset=72203925308ULL,exitOffset=72254754019ULL;
  bool admissionContract=true,dispatchContract=true;
  enum Control { Off, On, ManualAfter, NoCounters, NoSleepProof, MissingTail, DistantTail,
-                NewEntry, NewSuspend, LateManualAtDispatch, NewEntryAtDispatch, S4After, UnknownEntry, ReorderedTail };
+                NewEntry, NewSuspend, LateManualAtDispatch, NewEntryAtDispatch, S4After, UnknownEntry, ReorderedTail,
+                WrongOriginExit, WrongTailExit, WrongTailBoot };
  for(const auto control:{Off,On,ManualAfter,NoCounters,NoSleepProof,MissingTail,DistantTail,
-                       NewEntry,NewSuspend,LateManualAtDispatch,NewEntryAtDispatch,S4After,UnknownEntry,ReorderedTail}){
+                       NewEntry,NewSuspend,LateManualAtDispatch,NewEntryAtDispatch,S4After,UnknownEntry,ReorderedTail,
+                       WrongOriginExit,WrongTailExit,WrongTailBoot}){
   const bool enabled=control!=Off, optionalMissing=control==NoCounters;
+  const bool identityConflict=control==WrongOriginExit||control==WrongTailExit||control==WrongTailBoot;
+  const auto identity=[&](int boot,int scenario){return optionalMissing?std::string{}:
+   "<Data Name='BootId'>"+std::to_string(boot)+"</Data><Data Name='ScenarioInstanceIdV2'>"+
+   std::to_string(scenario)+"</Data>";};
   baseCycle(true,enabled);const auto origin=nowFile,start=nowTick;
   g_sgOriginalHibernateIngress={}; // Each archive replay represents a separate Native process.
   joinInjectSuspendOnDispatch=joinInjectManualOnDispatch=false;
   at(start+16);if(control!=ReorderedTail)sgObserveSleepSessionDisplay(1,0);
-  at(start+7220410);deliver(506,1,origin);
+  at(start+7220410);deliver(506,1,origin,identity(1,30));
   at(start+7220563);resumeAutomatic();resumeInteractive();drainActualWake();
   at(start+7220588);handle506(1,origin);
   const std::string optional=optionalMissing?"":
@@ -2679,15 +3393,17 @@ static void joinG3EFiveSecondWakeTail(){
     "<Data Name='EnergyDrain'>201</Data>";
   at(start+7221380);
   const auto tail=origin+reentryOffset+(control==DistantTail?2000000ULL:0);
-  if(control==ReorderedTail){deliver(506,55,tail);handle506(55,tail);}
+  const auto tailIdentity=identity(control==WrongTailBoot?2:1,31);
+  if(control==ReorderedTail){deliver(506,55,tail,tailIdentity);handle506(55,tail);}
   const std::string sleep=control==NoSleepProof?
     "<Data Name='SleepEntered'>false</Data><Data Name='SleepDurationInUs'>0</Data>":
     "<Data Name='SleepEntered'>true</Data><Data Name='SleepDurationInUs'>7220340182</Data>";
   deliver(507,55,origin+continuedOffset,
     "<Data Name='PowerStateAc'>false</Data><Data Name='IsCsSessionInProgressOnExit'>true</Data>"+sleep+
-    "<Data Name='DurationInUs'>7220391475</Data><Data Name='ScreenOffDurationInUs'>51057</Data>"+optional);
+    "<Data Name='DurationInUs'>7220391475</Data><Data Name='ScreenOffDurationInUs'>51057</Data>"+optional+
+    identity(1,control==WrongOriginExit?29:30));
   at(start+7221383);
-  if(control!=MissingTail&&control!=ReorderedTail){deliver(506,55,tail);handle506(55,tail);}
+  if(control!=MissingTail&&control!=ReorderedTail){deliver(506,55,tail,tailIdentity);handle506(55,tail);}
   if(control==UnknownEntry)deliver(506,-1,0);
   if(classificationTimerDue){at((std::max)(classificationTimerDue,nowTick));sgResumeClassificationTick();drainActualWake();}
   check(sgSleepTimeoutSuccessAfter(origin)==(control!=NoSleepProof)&&!requestCount&&!sgSleepRetryActive(),
@@ -2699,13 +3415,14 @@ static void joinG3EFiveSecondWakeTail(){
   at(start+7226452);deliver(507,32,origin+exitOffset,
     "<Data Name='PowerStateAc'>false</Data><Data Name='IsCsSessionInProgressOnExit'>false</Data>"
     "<Data Name='SleepEntered'>false</Data><Data Name='SleepDurationInUs'>0</Data>"
-    "<Data Name='DurationInUs'>5083507</Data><Data Name='ScreenOffDurationInUs'>5084586</Data>");
+    "<Data Name='DurationInUs'>5083507</Data><Data Name='ScreenOffDurationInUs'>5084586</Data>"+
+    identity(1,control==WrongTailExit?32:31));
   at(start+7226454);
   if(control==NewEntry)deliver(506,3,origin+exitOffset+1);
   handle507Native(32,origin+exitOffset);
   const bool admitted=sgSleepRetryActive();
   const bool qualifies=enabled&&control!=NoSleepProof&&control!=MissingTail&&control!=DistantTail&&
-     control!=NewEntry&&control!=UnknownEntry;
+     control!=NewEntry&&control!=UnknownEntry&&!identityConflict;
   admissionContract=admissionContract&&!requestCount&&admitted==qualifies;
   ULONGLONG suppressedAgeMs=0;
   unsigned accounting=0,matchedRelights=0;
@@ -2811,6 +3528,10 @@ int main(int argc,char** argv){try{
  run("timeout-veto-exit",[]{timeoutObservationVeto("exit");});
  run("timeout-veto-generation",[]{timeoutObservationVeto("generation");});
  run("timeout-veto-new-pbt",[]{timeoutObservationVeto("new-pbt");});
+ run("timeout-source-prior-107",[]{timeoutObservationSystemWake(true);});
+ run("timeout-source-current-107",[]{timeoutObservationSystemWake(false);});
+ run("timeout-source-unclassified-exit",timeoutObservationUnclassifiedWake);
+ run("entry-failure-unclassified-exit",joinEntryFailureUnclassifiedExit);
  run("timeout-source-unknown",[]{timeoutObservationSource("unknown");});
  run("timeout-source-non-button",[]{timeoutObservationSource("non-button");});
  run("timeout-source-old-entry",[]{timeoutObservationSource("old-entry");});
@@ -2910,6 +3631,18 @@ int main(int argc,char** argv){try{
  run("drips-source-only",joinDripsAuxiliarySource);
  run("boundary-unexpected-new-success",joinUnexpectedNewSuccess);
  run("boundary-unexpected-resume-witness",joinUnexpectedResumeWitness);
+ run("s4-kernel-generation",joinS4KernelGeneration);
+ run("unexpected-wake-missing-reason",joinUnexpectedWakeMissingReason);
+ run("unclassified-wake-publication",joinUnclassifiedWakePublication);
+ // The real callback records a manual veto; keep it out of older scenarios.
+ run("kernel-publication-time",joinKernelPublicationTime);
+ run("s0-kernel-generation",joinS0KernelGeneration);
+ run("unexpected-wake-button-mode-before-budget",joinUnexpectedWakeButtonModeBeforeBudget);
+ run("entry-failure-button-mode-before-budget",joinEntryFailureButtonModeBeforeBudget);
+ run("timeout-deadline-button-action",joinTimeoutDeadlineButtonAction);
+ run("timeout-early-timer",joinTimeoutEarlyTimer);
+ run("timeout-classification-expiry",joinTimeoutClassificationExpiry);
+ run("timeout-classification-return-clock",joinTimeoutClassificationReturnClock);
  if(!selectedCount){std::cerr<<"unknown or empty joined selector\n";return 3;}
  std::cout<<"RESUME_SENDER_JOIN "<<json{{"cases",resumeCases},{"count",resumeCases.size()},{"assertions",joinAssertions},{"selectors",selectedNames},{"caseBindings",joinedCaseBindings},{"actualSender",true},{"actualReader",true},{"actualCommonAndWorkers",true},{"realSystemSleep",false}}.dump()<<"\n";return 0;
 }catch(const std::exception& e){std::cerr<<"ASSERTION: "<<e.what()<<"\n";return 2;}}

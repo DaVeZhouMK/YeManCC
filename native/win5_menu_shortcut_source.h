@@ -56,8 +56,8 @@ static void win5MenuConfirmUsbAsync(const ymcc::win5Menu::Source& source, std::w
                 std::lock_guard<std::mutex> lock(g_win5MenuProofMx);
                 g_win5MenuUsbProof = {source, path, kind};
             }
-            appendNativeLifecycleLog("win5-menu-source", {{"slot", source.slot}, {"episode", source.episode},
-                {"power", source.power}, {"topology", source.topology}, {"identity", source.identity},
+            appendNativeLifecycleLog("win5-menu-source", {{"sourceLaneV1", 1}, {"slot", source.slot}, {"episode", source.episode},
+                {"power", source.power}, {"topology", source.topology}, {"identity", source.identity}, {"intent", source.intent},
                 {"portKind", kind}, {"root", root}, {"admitted", kind == 0}, {"readOnly", true}});
         })) return;
     } catch (...) { /* No probe means no new source admission. */ }

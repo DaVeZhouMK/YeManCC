@@ -58,20 +58,25 @@ export function validateAdapters(adapters, repoRoot) {
   }
   return adapters;
 }
-export function fingerprintInputs(repoRoot, entries) {
-  return [...new Set(entries)].sort().map(entry => {
+export function fingerprintInputs(repoRoot, entries, shouldContinue = () => true) {
+  const rows=[];
+  for(const entry of [...new Set(entries)].sort()){
+    if(!shouldContinue(rows.length))break;
     try {
       const file = sourcePath(repoRoot, entry);
-      if (!fs.statSync(file).isFile()) return { path: slash(entry), sha256: null, status: 'NOT_A_FILE' };
-      return { path: slash(entry), sha256: sha256File(file), status: 'OK' };
-    } catch { return { path: slash(entry), sha256: null, status: 'MISSING_OR_OUTSIDE_REPOSITORY' }; }
-  });
+      rows.push(fs.statSync(file).isFile()?{path:slash(entry),sha256:sha256File(file),status:'OK'}:{path:slash(entry),sha256:null,status:'NOT_A_FILE'});
+    } catch { rows.push({path:slash(entry),sha256:null,status:'MISSING_OR_OUTSIDE_REPOSITORY'}); }
+  }
+  return rows;
 }
-export function fingerprintArtifacts(entries) {
-  return [...new Set(entries)].sort().map(file=>{
-    try {if(!path.isAbsolute(file)||!fs.statSync(file).isFile())throw Error();return {path:file,sha256:sha256File(file),status:'OK'};}
-    catch{return {path:file,sha256:null,status:'MISSING_OR_NOT_A_FILE'};}
-  });
+export function fingerprintArtifacts(entries, shouldContinue = () => true) {
+  const rows = [];
+  for(const file of [...new Set(entries)].sort()){
+    if(!shouldContinue())break;
+    try {if(!path.isAbsolute(file)||!fs.statSync(file).isFile())throw Error();rows.push({path:file,sha256:sha256File(file),status:'OK'});}
+    catch{rows.push({path:file,sha256:null,status:'MISSING_OR_NOT_A_FILE'});}
+  }
+  return rows;
 }
 /** A process result is not a hardware result; missing/timeout/stale evidence never passes. */
 export function evaluateResult(result) {
@@ -220,7 +225,9 @@ export function checkStructuredEvidence(caseDir, adapter, repoRoot) {
     const file = path.join(caseDir, relative);
     try {
       if(fs.statSync(file).size>16*1024*1024)throw new Error('RECEIPT_SIZE_LIMIT');
-      const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      const raw = fs.readFileSync(file);
+      if(raw.length>16*1024*1024)throw new Error('RECEIPT_SIZE_LIMIT');
+      const value = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
       const cases = Array.isArray(value.cases) ? value.cases : null;
       const caseSuccess = item => item && typeof item === 'object' && (item.passed === true || item.pass === true || item.ok === true);
       const affirmative = value.ok === true || value.pass === true || value.passed === true || value.allPassed === true ||
@@ -238,12 +245,13 @@ export function checkStructuredEvidence(caseDir, adapter, repoRoot) {
             sourceMismatches.push(source?.path ?? 'INVALID_SOURCE_RECEIPT');
         } catch { sourceMismatches.push(source?.path ?? 'SOURCE_OUTSIDE_REPOSITORY_OR_MISSING'); }
       }
-      paths.push({ path: file, sha256: sha256File(file), failed:failed || sourceMismatches.length>0,
+      paths.push({ path: file, sha256: hash(raw), failed:failed || sourceMismatches.length>0,
         reportedSourceCount:sourceRows.length, sourceMismatches });
     } catch { problems.push(relative); }
   }
   return { paths, missing: problems.length > 0, missingPaths: problems, failed: paths.some(item => item.failed) };
 }
+const budgetReason=value=>!Number.isFinite(value)?'PARENT_WALL_BUDGET_INVALID':value<=0?'PARENT_WALL_BUDGET_EXHAUSTED':null;
 export async function executeAdapter(adapter, { repoRoot, runDir, powershell = 'pwsh.exe', payloadRoot, env = process.env, remainingMs } = {}) {
   const artifactLimit=artifactInputLimit(adapter);
   let baselineLaunch = null;
@@ -255,33 +263,44 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     startedAt: new Date().toISOString(), source: adapter.path, evidenceDir: caseDir,
     claims: { physicalHardwareValidated: false, operatingSystemSleepPerformed: false, installedApplicationExercised: false },
   };
-  const budgetExhausted=()=>remainingMs&&remainingMs()<=0;
-  const notRunBudget=()=>{
-    Object.assign(result,{status:'NOT_RUN_BUDGET',reason:'PARENT_WALL_BUDGET_EXHAUSTED',executedThisRun:false,actualPassedThisRun:false});
+  const remainingBudget=()=>remainingMs?remainingMs():adapter.timeoutMs;
+  const notRunBudget=(reason)=>{
+    Object.assign(result,{status:'NOT_RUN_BUDGET',reason,executedThisRun:false,actualPassedThisRun:false});
     fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));
     return result;
   };
-  if(budgetExhausted())return notRunBudget();
+  const initialBudgetReason=budgetReason(remainingBudget());
+  if(initialBudgetReason)return notRunBudget(initialBudgetReason);
   if (adapter.blockedReason) {
     result.reason = adapter.blockedReason;
     fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
     return result;
   }
-  const inputs = fingerprintInputs(repoRoot, [adapter.path, ...adapter.evidenceInputs, ...(adapter.kind === 'typescript' ? BUNDLED_AUTHORITY_SOURCES : [])]);
+  let sourceBudgetReason;
+  const canReadInput=()=>!(sourceBudgetReason=budgetReason(remainingBudget()));
+  const inputs = fingerprintInputs(repoRoot, [adapter.path, ...adapter.evidenceInputs, ...(adapter.kind === 'typescript' ? BUNDLED_AUTHORITY_SOURCES : [])],index=>index===0||canReadInput());
   result.sourceInputs = inputs;
+  if(sourceBudgetReason){result.sourceInputsIncomplete=true;return notRunBudget(sourceBudgetReason);}
   if(adapter.referenceInputs?.length) {
-    result.referenceInputs=fingerprintInputs(repoRoot,adapter.referenceInputs);
+    result.referenceInputs=fingerprintInputs(repoRoot,adapter.referenceInputs,canReadInput);
     result.referenceClosure='UNVERIFIED_NOT_EXECUTED_BY_THIS_TEST';
     result.claims.referenceSourcesBehaviorVerified=false;
+    if(sourceBudgetReason){result.referenceInputsIncomplete=true;return notRunBudget(sourceBudgetReason);}
   }
   if (inputs.some(item => item.status !== 'OK')) {
     result.reason = 'REQUIRED_INPUT_MISSING'; result.missingInputs = true;
     fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
     return result;
   }
-  if(budgetExhausted())return notRunBudget();
+  const inputBudgetReason=budgetReason(remainingBudget());
+  if(inputBudgetReason)return notRunBudget(inputBudgetReason);
   if(adapter.artifactInputs?.length){
-    result.candidateArtifacts=fingerprintArtifacts(adapter.artifactInputs);
+    let artifactBudgetReason;
+    result.candidateArtifacts=fingerprintArtifacts(adapter.artifactInputs,()=>!(artifactBudgetReason=budgetReason(remainingBudget())));
+    if(artifactBudgetReason){
+      result.candidateArtifactsIncomplete=true;
+      return notRunBudget(artifactBudgetReason);
+    }
     if(result.candidateArtifacts.some(row=>row.status!=='OK')){
       result.reason='EXPLICIT_CANDIDATE_ARTIFACT_MISSING';result.missingInputs=true;
       fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));return result;
@@ -292,7 +311,10 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
     return result;
   }
-  if(adapter.artifactInputs?.length&&budgetExhausted())return notRunBudget();
+  if(adapter.artifactInputs?.length){
+    const reason=budgetReason(remainingBudget());
+    if(reason)return notRunBudget(reason);
+  }
   try {
     const entry = sourcePath(repoRoot, adapter.path);
     let executable = process.execPath, args = [...adapter.args];
@@ -302,7 +324,8 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
       result.bundledToolAuthority = lockBundledNodeTools(repoRoot, {env, limit:MAX_ARTIFACT_INPUTS});
       result.explicitAdapterArtifacts = result.candidateArtifacts ?? [];
       result.candidateArtifacts = bundledArtifacts(result.bundledToolAuthority, result.explicitAdapterArtifacts, [], artifactLimit);
-      if(budgetExhausted())return notRunBudget();
+      const reason=budgetReason(remainingBudget());
+      if(reason)return notRunBudget(reason);
       const require = createRequire(path.join(repoRoot, 'package.json'));
       const esbuild = require('esbuild');
       const outfile = path.join(caseDir, 'entry.mjs');
@@ -335,8 +358,8 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     }
     args = args.map(arg => arg.replaceAll('{outDir}', caseDir));
     const allocationEpochMs=Date.now();
-    const remaining=remainingMs?remainingMs():adapter.timeoutMs;
-    if(remaining<=0)return notRunBudget();
+    const remaining=remainingBudget(), reason=budgetReason(remaining);
+    if(reason)return notRunBudget(reason);
     let timeoutMs=Math.min(adapter.timeoutMs,remaining);result.executionBudget={originalTimeoutMs:adapter.timeoutMs,effectiveTimeoutMs:timeoutMs};
     const childEnv = cleanEnvironment(env, caseDir, payloadRoot);
     if(adapter.inheritExecutionDeadline===true){
@@ -361,17 +384,22 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
         sharingAuthorized:false,sameInvocationQualified:false,parentToolScopeVerified:false,recordingErrors:[],
       };
       // Added selected-only preparation consumes the original shared remainder.
-      const launchRemaining = remainingMs ? remainingMs() : adapter.timeoutMs;
-      if (launchRemaining <= 0) return notRunBudget();
+      const launchRemaining=remainingBudget(), launchReason=budgetReason(launchRemaining);
+      if(launchReason)return notRunBudget(launchReason);
       timeoutMs=Math.min(adapter.timeoutMs,launchRemaining);
       result.executionBudget.effectiveTimeoutMs=timeoutMs;
     }
-    const processResult = await runProcess(executable, args, {cwd:repoRoot,env:childEnv,timeoutMs,
+    const processObservationStarted = performance.now();
+    const processResult = await runProcess(executable, args, {cwd:repoRoot,env:childEnv,timeoutMs,boundTimedOutOutput:true,
       ...(baselineLaunch ? {baselineLaunch} : {})});
     const { stdout, stderr, ...safeResult } = processResult;
+    const phases = result.postLaunchPhaseMs = { processObservation: performance.now()-processObservationStarted };
+    let phaseStarted = performance.now();
     Object.assign(result, safeResult);
     fs.writeFileSync(path.join(caseDir, 'stdout.log'), stdout);
     fs.writeFileSync(path.join(caseDir, 'stderr.log'), stderr);
+    phases.outputWrite = performance.now()-phaseStarted;
+    phaseStarted = performance.now();
     if(result.referenceInputs) {
       result.referenceInputsAfter=fingerprintInputs(repoRoot,result.referenceInputs.map(item=>item.path));
       result.referenceInputChanges=result.referenceInputs.filter((item,index)=>JSON.stringify(item)!==JSON.stringify(result.referenceInputsAfter[index])).map(item=>item.path);
@@ -382,9 +410,15 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     if (result.dependencyInputs) result.sourceChanged ||= JSON.stringify(result.dependencyInputs) !== JSON.stringify(fingerprintInputs(repoRoot, result.dependencyInputs.map(item => item.path)));
     if(result.candidateArtifacts) {
       const toolsAfter=fingerprintArtifacts(result.candidateArtifacts.map(row=>row.path));
-      result.candidateArtifactChanged=JSON.stringify(result.candidateArtifacts)!==JSON.stringify(toolsAfter);
+      result.candidateArtifactChanges=result.candidateArtifacts.flatMap((before,index)=>{
+        const after=toolsAfter[index];
+        return JSON.stringify(before)===JSON.stringify(after)?[]:[{path:before.path,before,after}];
+      });
+      result.candidateArtifactChanged=result.candidateArtifactChanges.length>0;
       if(baselineLaunch)baselineLaunch.toolArtifactsAfter=toolsAfter;
     } else if(baselineLaunch)baselineLaunch.toolArtifactsAfter=[];
+    phases.identityRecheck = performance.now()-phaseStarted;
+    phaseStarted = performance.now();
     const consumeEvidence=()=>{
     if(adapter.completionContract!==undefined)result.completionProof=verifyExecutionCompletion({...result,stdout,stderr},adapter.completionContract);
     const evidence = checkStructuredEvidence(caseDir, adapter, repoRoot);
@@ -402,6 +436,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
       if(first){result.status='FAIL';result.buildError=true;result.reason=String(first.message).slice(0,1600);}
       if(checked.status==='PASS')result.bundledToolProof=checked.proof;
     }else consumeEvidence();
+    phases.evidenceConsumption = performance.now()-phaseStarted;
   } catch (error) {
     result.status = 'FAIL'; result.buildError = true;
     result.reason = String(error.message ?? error).slice(0, 1600);
@@ -469,14 +504,20 @@ async function referenceParentBaseline(adapter,parentExecution,options,runStarte
   claims:{physicalHardwareValidated:false,operatingSystemSleepPerformed:false,installedApplicationExercised:false}};
  if(parentExecution?.status!=='PASS'||parentExecution.exitCode!==0){
   result.reason='BASELINE_NOT_RUN_PARENT_NOT_PASS';result.parentStatus=parentExecution?.status??'NOT_RUN';
-  if(parentExecution?.status==='NOT_RUN_BUDGET'){result.status='NOT_RUN_BUDGET';result.reason='PARENT_WALL_BUDGET_EXHAUSTED';}
- }else if(options.remainingMs&&options.remainingMs()<=0){
-  result.status='NOT_RUN_BUDGET';result.reason='PARENT_WALL_BUDGET_EXHAUSTED';
+  if(parentExecution?.status==='NOT_RUN_BUDGET'){result.status='NOT_RUN_BUDGET';result.reason=parentExecution.reason;}
  }else{
   try{
+   const reason=options.remainingMs?budgetReason(options.remainingMs()):null;
+   if(reason){
+    result.status='NOT_RUN_BUDGET';result.reason=reason;
+   }else{
    const {verifyCurrentRunParentBaselineReference}=await import('../optimization/release-baseline-reference.mjs');
    const {baselineEnvironment}=await import('./decky-persistent-lifecycle/baseline-environment.mjs');
    const {simulationCorePath}=await import('./release-host-environment.mjs');
+   const verificationReason=options.remainingMs?budgetReason(options.remainingMs()):null;
+   if(verificationReason){
+    result.status='NOT_RUN_BUDGET';result.reason=verificationReason;
+   }else{
    result.sharedReference=verifyCurrentRunParentBaselineReference({repoRoot:options.repoRoot,coreRoot:simulationCorePath(),runDir:options.runDir,
     runStartedAt,parentExecution,expectedEnvironment:baselineEnvironment(options.env??process.env)});
    result.verificationExecuted=true;
@@ -489,27 +530,77 @@ async function referenceParentBaseline(adapter,parentExecution,options,runStarte
    if(evidence.missing||evidence.failed||primary?.sha256!==original.sha256)throw Error('BASELINE_REFERENCE_ORIGINAL_STRUCTURED_EVIDENCE_REJECTED');
    result.status='SHARED_REFERENCE';
    if(!qualifiedBaselineReference(result))throw Error('BASELINE_REFERENCE_RESULT_CONTRACT_INVALID');
-   if(options.remainingMs&&options.remainingMs()<=0){result.status='TIMEOUT';result.reason='PARENT_WALL_BUDGET_EXHAUSTED_AFTER_REFERENCE';}
+   const finalReason=options.remainingMs?budgetReason(options.remainingMs()):null;
+   if(finalReason){result.status=finalReason==='PARENT_WALL_BUDGET_INVALID'?'FAIL':'TIMEOUT';result.reason=finalReason+'_AFTER_REFERENCE';}
+   }
+   }
   }catch(error){result.status='FAIL';result.reason='BASELINE_PARENT_REFERENCE_REJECTED:'+String(error.message??error);}
  }
  result.finishedAt=new Date().toISOString();result.durationMs=Date.now()-started;
  fs.writeFileSync(file,JSON.stringify(result,null,2)+'\n',{flag:'wx'});return result;
 }
+function deckyOwnedPair(adapters) {
+ const parent=adapters.find(row=>row.id===PERSISTENT_PARENT_ID&&row.kind==='node'&&slash(row.path)===PERSISTENT_PARENT_ENTRY&&
+  JSON.stringify(row.args)===JSON.stringify(['--mode','run','--evidence-dir','{outDir}/decky-persistent-lifecycle']));
+ const owned=adapters.find(row=>row.id==='plugins.decky-owned-runtime-lifecycle'&&row.kind==='node'&&
+  slash(row.path)==='tools/ymcc_sim/global/decky-persistent-lifecycle/owned-run.mjs'&&!row.blockedReason&&
+  JSON.stringify(row.args)===JSON.stringify(['--evidence-dir','{outDir}/decky-owned-runtime-lifecycle']));
+ return parent&&owned?{parent,owned}:null;
+}
+export function orderDeckyOwnedAfterParent(adapters,pair=deckyOwnedPair(adapters)) {
+ if(!pair)return adapters;
+ const {parent,owned}=pair;
+ if(adapters.indexOf(parent)<adapters.indexOf(owned))return adapters;
+ return adapters.filter(row=>row!==owned).flatMap(row=>row===parent?[row,owned]:[row]);
+}
+
+export function deckyOwnedExecutionOptions(adapter,adapters,options) {
+ if(adapter.id!=='plugins.decky-owned-runtime-lifecycle')return options;
+ return {...options,env:{...(options.env??process.env),YMCC_DECKY_REQUIRE_SAME_RUN_PARENT:adapter===deckyOwnedPair(adapters)?.owned?'1':'0'}};
+}
+
+export function deckyOwnedParentNotRun(adapter,adapters,rows){
+ const pair=deckyOwnedPair(adapters);
+ if(pair?.owned!==adapter)return null;
+ const parent=rows.find(row=>row.id===pair.parent.id);
+ if(parent?.executedThisRun===true||Number.isInteger(parent?.pid))return null;
+ return {id:adapter.id,status:'NOT_RUN_PARENT',reason:'SAME_RUN_PARENT_NOT_EXECUTED',blockedBy:pair.parent.id,
+  blockingStatus:parent?.status??null,attemptedThisRun:false,executedThisRun:false,actualPassedThisRun:false,durationMs:0};
+}
+
 export async function runAdapters(adapters, options = {}) {
  const runStartedAt=new Date().toISOString();validateAdapters(adapters, options.repoRoot);
  if(adapters.length===0)return [];
  fs.mkdirSync(options.runDir,{recursive:true});
- const pair=exactParentBaselinePair(adapters),byId=new Map();
+ const pair=exactParentBaselinePair(adapters),ownedPair=deckyOwnedPair(adapters),byId=new Map();
  const checkpoint=()=>fs.writeFileSync(path.join(options.runDir,'progress.json'),JSON.stringify({completed:byId.size,total:adapters.length,
   deferredToParent:pair&&!byId.has(BASELINE_ID)?[BASELINE_ID]:[],results:adapters.filter(a=>byId.has(a.id)).map(a=>byId.get(a.id))},null,2));
- const complete=result=>{byId.set(result.id,result);options.onProgress?.({id:result.id,phase:'complete',status:result.status,durationMs:result.durationMs??0});checkpoint();};
+ let budgetCheckpointPending=false;
+ const complete=result=>{
+  byId.set(result.id,result);
+  options.onProgress?.({id:result.id,phase:'complete',status:result.status,durationMs:result.durationMs??0});
+  if(result.status==='NOT_RUN_BUDGET')budgetCheckpointPending=true;
+  else{checkpoint();budgetCheckpointPending=false;}
+ };
  // The original parent owns its baseline. Preserve other order and return original selection order.
- for(const adapter of adapters){
+ for(const adapter of orderDeckyOwnedAfterParent(adapters,ownedPair)){
   if(pair&&adapter.id===BASELINE_ID){checkpoint();continue;}
+  if(adapter===ownedPair?.owned&&(!options.remainingMs||!budgetReason(options.remainingMs()))){
+   const skipped=deckyOwnedParentNotRun(adapter,adapters,[byId.get(ownedPair.parent.id)].filter(Boolean));
+   if(skipped){
+    const evidenceDir=path.join(options.runDir,'cases',adapter.id);
+    fs.mkdirSync(evidenceDir,{recursive:true});
+    const result={...skipped,domain:adapter.domain,scope:adapter.scope,source:adapter.path,evidenceDir};
+    fs.writeFileSync(path.join(evidenceDir,'result.json'),JSON.stringify(result,null,2));
+    complete(result);continue;
+   }
+  }
   options.onProgress?.({id:adapter.id,phase:'start'});
-  const result=await executeAdapter(adapter,options);complete(result);
+  const executionOptions=deckyOwnedExecutionOptions(adapter,adapters,options);
+  const result=await executeAdapter(adapter,executionOptions);complete(result);
   if(pair&&adapter.id===PERSISTENT_PARENT_ID)complete(await referenceParentBaseline(pair.baseline,result,options,runStartedAt));
  }
+ if(budgetCheckpointPending)checkpoint();
  return adapters.map(adapter=>byId.get(adapter.id));
 }
 
@@ -517,7 +608,7 @@ export async function runAdapters(adapters, options = {}) {
 export function compareRuns(before, after) {
   if (!Array.isArray(before.results) || !Array.isArray(after.results) || before.results.length === 0 || after.results.length === 0) throw new Error('COMPARISON_RUN_EVIDENCE_REQUIRED');
   const comparableStatuses = ['PASS','FAIL','TIMEOUT'];
-  const nonExecutionStatuses = ['BLOCKED','NOT_RUN','NOT_RUN_BUDGET','SHARED_REFERENCE'];
+  const nonExecutionStatuses = ['BLOCKED','NOT_RUN','NOT_RUN_BUDGET','NOT_RUN_PARENT','SHARED_REFERENCE'];
   for (const run of [before, after]) {
     const ids = new Set();
     for (const item of run.results) {

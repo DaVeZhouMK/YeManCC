@@ -32,6 +32,56 @@ internal static class FaultGateChecks
             var free=((IEnumerable)LogType.GetField("GateFreeFaultEvents",All)!.GetValue(null)!).Cast<string>().ToArray();Assert(free.Length>20,"fixture must cover actual production responsibility whitelist");
             Check("missing/disabled flag keeps ordinary logs off and both responsibility forms durable",()=>{foreach(var value in new string?[]{null,"disabled"}){var log=Log(value is null?"absent":"disabled",value);var calls=0;Emit(log,"hc-operation.begin");Emit(log,"auth.rejected");EmitLazy(log,"parent-exit-handoff.accepted",()=>{calls++;return new {phase="fixture"};});Assert(calls==1&&Rows(Runtime(log)).Count==0&&Rows(Fault(log)).Count==2,"ordinary gate or fault exemption changed");}});
             Check("enabled flag keeps runtime and responsibility evidence with identical row",()=>{var log=Log("enabled","enabled");Emit(log,"hc-operation.begin");Emit(log,"auth.rejected");EmitLazy(log,"parent-exit-handoff.accepted",()=>new {phase="fixture"});var runtime=Rows(Runtime(log));var fault=Rows(Fault(log));Assert(runtime.Count==3&&fault.Count==2,"enabled row counts changed");Assert(JsonElement.DeepEquals(runtime[1],fault[0])&&JsonElement.DeepEquals(runtime[2],fault[1]),"fault/runtime content diverged");});
+            Check("typed polling replies compact without moving or dropping other receipts",()=>{
+                var method=LogType.GetMethod("WriteApiRequestSuccess",All)!;
+                var off=Log("poll-off");
+                method.Invoke(off,["off","GET","/api/state","Ready",1d]);
+                Assert(Rows(Runtime(off)).Count==0&&Rows(Fault(off)).Count==0,"ordinary gate bypassed");
+                var on=Log("poll-on","enabled");
+                method.Invoke(on,["state","GET","/api/state","Ready",1d]);
+                method.Invoke(on,["heartbeat","POST","/api/heartbeat","Ready",2d]);
+                method.Invoke(on,["resume","POST","/api/resume","Ready",3d]);
+                method.Invoke(on,["wrong-method","POST","/api/state","Suspended",4d]);
+                Write.Invoke(on,["api.request-success",new {requestId="untyped",method="GET",path="/api/state",state="Failed",durationMs=5d,httpStatus=200}]);
+                var rows=Rows(Runtime(on));
+                Assert(rows.Count==5&&Rows(Fault(on)).Count==0,"wrong runtime or fault count");
+                var ids=new[]{"state","heartbeat","resume","wrong-method","untyped"};
+                for(var i=0;i<rows.Count;i++){
+                    var row=rows[i];var details=row.GetProperty("details");
+                    Assert(details.GetProperty("requestId").GetString()==ids[i]&&details.GetProperty("durationMs").GetDouble()==i+1,
+                        "request identity or duration changed");
+                    Assert(row.GetProperty("operation").GetString()=="api.request-success","operation fallback changed");
+                    Assert(row.TryGetProperty("runtimeEnvelopeDefaultsV1",out var marker)==(i<2)&&
+                        (i>=2||marker.GetInt32()==1)&&row.TryGetProperty("source",out _)==(i>=2),"wrong encoding");
+                }
+            });
+            Check("power receipts compact only exact default envelopes without losing rows",()=>{
+                var names=new[]{"oem.power-boundary","power.remote-resource-settlement","power.suspend-preclose-release-decision",
+                    "power.resume-placeholder-lease-created","power.resume-placeholder-lease-revoked"};
+                var fields=new[]{"source","phase","deviceType","sku","provider","protocolResult","transportResult","callbackResult",
+                    "readback","readbackMatch","physicalObservation","physicalWindow","owner","ownerPid","generation","error","timeout"};
+                foreach(var enabled in new[]{false,true}){
+                    var log=Log(enabled?"envelope-on":"envelope-off",enabled?"enabled":null);
+                    foreach(var name in names){
+                        Write.Invoke(log,[name,new {requestId="retained",operation="explicit-operation"}]);
+                        Emit(log,name);
+                    }
+                    Write.Invoke(log,["oem.power-boundary-summary",new {repeatCount=2}]);
+                    var fault=Rows(Fault(log));var runtime=Rows(Runtime(log));
+                    Assert(fault.Count==11&&runtime.Count==(enabled?11:0),"power receipt count or sink changed");
+                    for(var i=0;i<names.Length;i++){
+                        var row=fault[i*2];var observed=fault[i*2+1];
+                        Assert(row.GetProperty("eventName").GetString()==names[i]&&row.GetProperty("runtimeEnvelopeDefaultsV1").GetInt32()==1
+                            &&fields.All(f=>!row.TryGetProperty(f,out _)),"exact defaults were not compacted");
+                        Assert(row.GetProperty("operation").GetString()=="explicit-operation"
+                            &&row.GetProperty("details").GetProperty("requestId").GetString()=="retained","receipt content changed");
+                        Assert(!observed.TryGetProperty("runtimeEnvelopeDefaultsV1",out _)&&fields.All(f=>observed.TryGetProperty(f,out _))
+                            &&observed.GetProperty("error").GetString()=="fake-no-device-failure","observed evidence compacted");
+                    }
+                    Assert(!fault[^1].TryGetProperty("runtimeEnvelopeDefaultsV1",out _),"nonselected summary compacted");
+                    if(enabled) Assert(fault.Zip(runtime).All(pair=>JsonElement.DeepEquals(pair.First,pair.Second)),"fault and runtime copies disagree");
+                }
+            });
             foreach(var enabled in new[]{false,true})
                 Check("power boundary keeps fresh compact terminal and original lanes (gate "+enabled+")",()=>{
                     var log=Log(enabled?"boundary-on":"boundary-off",enabled?"enabled":null);

@@ -9,6 +9,7 @@ import type { startRadialHost } from './host';
 let pending: Promise<void> = Promise.resolve();
 let startHost: typeof startRadialHost | undefined;
 let lifetime = 0;
+let nativeDisableConfirmed = false;
 /** Serialize native admission with preference changes; stale enables never open UI. */
 export function syncRadialTestingPreference(): Promise<void> {
   if (!getUiSetting('radialTestingEnabled')) radialTestingEnabled.value = false;
@@ -22,6 +23,9 @@ export function syncRadialTestingPreference(): Promise<void> {
       if (owner !== lifetime || !getUiSetting('radialTestingEnabled')) return;
     }
     if (isNativeRuntime) {
+      // The first disable also retires native resources left by an older renderer.
+      if (!enabled && nativeDisableConfirmed) return;
+      nativeDisableConfirmed = false;
       const receipt = await invoke<{ok: boolean; enabled: boolean; reason?: string}>(
         'radial.testing.configure', {enabled}, {timeoutMs: 3000});
       if (owner !== lifetime) return;
@@ -29,6 +33,7 @@ export function syncRadialTestingPreference(): Promise<void> {
         radialTestingEnabled.value = false;
         throw new Error(receipt?.reason || '轮盘测试通道未确认，请重试。');
       }
+      nativeDisableConfirmed = !enabled;
     }
     radialTestingEnabled.value = enabled && getUiSetting('radialTestingEnabled');
   });
@@ -54,6 +59,7 @@ export function startRadialTestingHost(router: Router): {stop(): void} {
   if (uiSettingsLoaded()) changed();
   return {stop() {
     ++lifetime;
+    nativeDisableConfirmed = false;
     stopWatch(); host?.stop(); host = null;
     radialTestingEnabled.value = false;
     window.removeEventListener('ui-settings:loaded', changed);

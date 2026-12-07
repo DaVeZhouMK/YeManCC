@@ -199,9 +199,13 @@ static void sgAbnormalTick(bool evidenceEvent=false) {
         {"error",request.requestError},{"target",ymcc::sleeprequest::name(request.target)}});
     // SetSuspendState may return only after resume; never rearm a canceled episode.
     if(!g_sgAbnormalEpisode.active()||g_sgAbnormalEpisode.origin!=origin)return;
-    if(decision.action==Action::Hibernate)g_sgAbnormalEpisode.hibernateResult(request.accepted);
-    else g_sgAbnormalEpisode.invalidate();
     if(request.requestError==ERROR_CANCELLED){sgAbnormalStop("request-canceled");return;}
+    if(decision.action==Action::Hibernate){
+        const auto& call=request.apiCalls[static_cast<unsigned>(ymcc::sleeprequest::Mode::Hibernate)];
+        // A policy skip or prerequisite failure is not a Windows S4 rejection.
+        if(!call.called){sgAbnormalStop("hibernate-not-dispatched");return;}
+        g_sgAbnormalEpisode.hibernateResult(call.accepted);
+    }else g_sgAbnormalEpisode.invalidate();
     sgAbnormalSchedule();
 }
 static void sgAbnormalEtwPublish(unsigned id,const std::string& xml,ULONGLONG at,ULONGLONG origin) {

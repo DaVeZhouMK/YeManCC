@@ -27,6 +27,7 @@ const keyboardKeys=computed(()=>{if(!isKeyboard.value)return [];const step=keybo
 const keyboardPrimary = computed(() => keyboardKeys.value[keyboardKeys.value.length - 1]);
 const currentKey=computed(()=>current.value?.parameters?.find(p=>p.id==='key')?.options?.find(o=>o.value===props.rule.params.key)?.label||String(props.rule.params.key||''));
 const summary=computed(()=>props.unselected?'选择要执行的动作':props.summaryLabel?props.summaryLabel:isKeyboard.value?`键盘 · ${currentKey.value}`:current.value?.label||'选择输出动作');
+const summaryDetail=computed(()=>!props.unselected && !current.value?.parameters?.length && current.value?.description || '选择功能或键盘按键');
 const iconFor=(id:string)=>id.startsWith('keyboard.')?'keyboard':id.startsWith('input.')||id.startsWith('mouse.')?'gamepad':id.startsWith('display.')?'monitor':id.startsWith('power.')?'bolt':id.startsWith('window.')?'monitor':'settings';
 const shown=computed(()=>available.filter(a=>group.value==='输入功能'?a.category==='输入':a.category!=='输入'&&!a.id.startsWith('keyboard.')));
 const focusUnclaimed=(from:Element|null)=>document.activeElement===from||document.activeElement===document.body;
@@ -173,7 +174,7 @@ function back(event:Event){
 <template>
  <section ref="root" class="output-action-editor" :data-output-variant="variant" @keydown.esc="escapeOutput" @ipc:gamepad-back="back">
   <div class="output-heading"><strong>输出动作</strong><button v-if="isKeyboard" class="output-type-change" type="button" :disabled="disabled" data-key-feedback-own-cue @click="changePicker($event,true)">更换输出类型</button><span v-else>执行什么</span></div>
-  <button type="button" class="output-summary" :disabled="disabled" :aria-expanded="opened||keyboardOpen" data-key-feedback-own-cue aria-haspopup="dialog" @click="changePicker($event)"><InlineIcon :name="iconFor(rule.actionId)"/><span class="output-summary-copy"><b>{{summary}}</b><small>选择功能或键盘按键</small></span><span class="output-change">点击更换动作</span></button>
+  <button type="button" class="output-summary" :disabled="disabled" :aria-expanded="opened||keyboardOpen" data-key-feedback-own-cue aria-haspopup="dialog" @click="changePicker($event)"><InlineIcon :name="iconFor(rule.actionId)"/><span class="output-summary-copy"><b>{{summary}}</b><small>{{summaryDetail}}</small></span><span class="output-change">点击更换动作</span></button>
   <div v-if="opened&&!keyboardOpen" ref="picker" class="output-picker" :class="{'output-library-overlay':variant==='library'}" :data-gp-modal="variant==='library'?'output-actions':undefined" role="dialog" aria-label="选择输出动作">
    <div class="picker-head"><strong>{{variant==='steps'&&step===0?'先选输出类型':'选择输出动作'}}</strong><button type="button" :disabled="disabled" data-key-feedback-own-cue @click="cancelPicker">取消</button></div>
    <template v-if="variant==='steps'&&step===0"><div class="output-types"><button v-for="g in groups" :key="g" type="button" :disabled="disabled" :data-output-group="g" data-key-feedback-own-cue @click="chooseGroup(g,$event)"><InlineIcon :name="g==='键盘按键'?'keyboard':g==='输入功能'?'gamepad':'settings'"/><span>{{g}}</span><span aria-hidden="true">›</span></button></div></template>

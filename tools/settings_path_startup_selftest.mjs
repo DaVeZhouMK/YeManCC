@@ -9,14 +9,38 @@ async function fixture(dir='G:\\fixture-override\\PowerControl'){
  const reply=(id,value,error)=>receiver({data:error?{id,error:String(error.message||error)}:{id,result:value}});
  const webview={addEventListener(type,fn){assert.equal(type,'message');receiver=fn},postMessage(message){fx.calls.push(message);queueMicrotask(async()=>{try{const{cmd,args,id}=message;let value;if(cmd==='settings.location')value=fx.locationHook?await fx.locationHook():{directory:fx.dir,file:fx.file,backup:fx.file+'.bak'};else if(cmd==='settings.read'||cmd==='settings.write'){if(key(args.path)!==key(fx.file))throw Error('Invalid unified settings path');if(cmd==='settings.read'){if(fx.readFailure)throw Error('fixture read I/O failure');const raw=fx.files.get(key(args.path));value={stamp:raw===undefined?'missing':raw,unchanged:raw!==undefined&&raw===args.stamp,content:raw??''}}else{const raw=args.content;fx.files.set(key(args.path),raw);fx.writes.push(args);value=args.baseline?{ok:true,content:raw}:true}}else if(cmd==='fs.rename'){const from=key(args.from??args.src),to=key(args.to??args.dst);if(!fx.files.has(from))throw Error('rename source missing');fx.files.set(to,fx.files.get(from));fx.files.delete(from);fx.renames.push(args);value=true}else if(cmd==='fs.exists')value=fx.files.has(key(args.path));else if(cmd==='fs.readTextFile'){if(!fx.files.has(key(args.path)))throw Error('missing fixture');value=fx.files.get(key(args.path))}else throw Error('Forbidden native request '+cmd);reply(id,value)}catch(e){reply(message.id,null,e)}})}};
  fx.fullCopies=0;
+ fx.encodedTexts=[];
  const copy=value=>{if(value?.schemaVersion&&value.input&&value.tdp&&value.performanceSchedule)fx.fullCopies++;return structuredClone(value);};
- const module={exports:{}},context={module,exports:module.exports,console,setTimeout,clearTimeout,queueMicrotask,structuredClone:copy,TextEncoder,TextDecoder,window:{chrome:{webview},dispatchEvent(){return true},addEventListener(){},removeEventListener(){}},CustomEvent:class{constructor(type,init){this.type=type;this.detail=init?.detail}},document:{},process:{env:{NODE_ENV:'production'}}};
+ const module={exports:{}},context={module,exports:module.exports,console,setTimeout,clearTimeout,queueMicrotask,structuredClone:copy,TextEncoder:class extends TextEncoder{encode(text){fx.encodedTexts.push(text);return super.encode(text)}},TextDecoder,window:{chrome:{webview},dispatchEvent(){return true},addEventListener(){},removeEventListener(){}},CustomEvent:class{constructor(type,init){this.type=type;this.detail=init?.detail}},document:{},process:{env:{NODE_ENV:'production'}}};
  vm.runInNewContext(compiled.outputFiles[0].text,context,{filename:'actual-settings-ipc-startup.cjs'});
  const repo=module.exports.repo,initial=repo.normalizeSettings({tdp:{tdpMax:37},performanceSchedule:{enabled:false},input:{revision:12},future:{preserve:true}});fx.files.set(key(fx.file),JSON.stringify(initial));return{fx,repo,initial,Barrier:module.exports.StartupWorkBarrier};
 }
 const selected=new Set();for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!selected.has(name),'Use --case with a unique exact name');selected.add(name);}
 const cases=[];async function check(name,fn){if(selected.size&&!selected.has(name))return;try{await fn();cases.push({name,ok:true});console.log('PASS '+name)}catch(e){cases.push({name,ok:false,error:e.message});console.log('FAIL '+name+': '+e.message)}}
 const ticks=async()=>{for(let i=0;i<15;i++)await Promise.resolve()};
+await check('settings size guard avoids encoding ordinary JSON but checks the exact UTF-8 boundary',async()=>{
+ const {fx,repo,initial}=await fixture(), file=key(fx.file), max=4*1024*1024;
+ const ordinary=JSON.stringify(initial);
+ assert.equal((await repo.loadSettings({requireReady:true})).input.revision,12);
+ assert.ok(!fx.encodedTexts.includes(ordinary));
+ initial.future.payload='\u{1f600}\ud800';
+ const spare=max-Buffer.byteLength(JSON.stringify(initial));
+ initial.future.payload+='\u4e2d'.repeat(Math.floor(spare/3))+'a'.repeat(spare%3);
+ const limit=JSON.stringify(initial);
+ assert.equal(Buffer.byteLength(limit),max);
+ fx.files.set(file,limit);
+ assert.equal((await repo.loadSettings({requireReady:true})).input.revision,12);
+ assert.ok(fx.encodedTexts.includes(limit));
+ const writes=fx.writes.length;
+ for(const oversized of [limit+' ',ordinary+' '.repeat(max)]){
+  fx.files.set(file,oversized);
+  await assert.rejects(repo.loadSettings({requireReady:true}));
+  assert.equal(fx.files.get(file),oversized);
+ }
+ assert.equal(fx.writes.length,writes);
+ assert.ok(fx.encodedTexts.includes(limit+' '));
+ assert.ok(!fx.encodedTexts.includes(ordinary+' '.repeat(max)));
+});
 await check('explicit settings reload rejects runtime fallback without another read',async()=>{
  const {fx,repo,initial}=await fixture();
  assert.equal((await repo.loadSettings({requireReady:true})).input.revision,12);

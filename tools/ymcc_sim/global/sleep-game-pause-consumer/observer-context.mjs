@@ -25,7 +25,19 @@ export function materializeObserverContext({project,out,moduleDir,reviewSha256,c
  let currentReview=null;
  if(compatibilityReview){need(compatibilityReview.manifest==='tools/ymcc_sim/global/sleep-game-pause-consumer/observer-context-current.json'&&compatibilityReview.sha256==='8c1c8e804ce0485b915645cfd0dc686f4bbd19540b547173aa09c5b5249fe762','GAME_MSI_CURRENT_REVIEW_BINDING');const bytes=fs.readFileSync(path.join(moduleDir,'observer-context-current.json'));need(sha256(bytes)===compatibilityReview.sha256,'GAME_MSI_CURRENT_REVIEW_CHANGED');currentReview=JSON.parse(bytes);need(currentReview.schemaVersion===1&&currentReview.kind==='exact-current-observer-context-pairing'&&currentReview.sourceApproval===false&&currentReview.defaultParentApprovalRenewed===false&&currentReview.priorReviewSha256===reviewSha256,'GAME_MSI_CURRENT_REVIEW_SCHEMA');}
  const bindings=review.sources.map(row=>{const bytes=fs.readFileSync(path.join(project,row.path)),actual=sha256(bytes);if(actual!==row.sha256){const pair=currentReview?.sourcePairs.find(x=>x.path===row.path);need(pair&&pair.beforeSha256===row.sha256,'GAME_MSI_SOURCE_NOT_REVIEWED:'+row.path);need(sha256(reverseReviewedDelta(row.path===wakeSourcePair.path?currentWake(bytes,wakeSourcePair):bytes,pair))===row.sha256,'GAME_MSI_SOURCE_NOT_REVIEWED:'+row.path);}return {...row,currentSha256:actual,exactHistoricalPairing:actual!==row.sha256};});
- const definitions=review.definitions.map(row=>{const bytes=fs.readFileSync(path.join(project,row.path));const revised=compatibilityReview&&row.path===wakeDefinitionPair.path&&row.signature===wakeDefinitionPair.signature;const actualSignature=revised?'static void handlePowerResumeNotification(SgWork work, const char* reason, SgWorkItem* originalS4=nullptr) {':row.signature;const text=completeDefinition(bytes.toString('utf8'),actualSignature),actual=sha256(text);if(actual!==row.completeLfSha256){const pair=currentReview?.definitionPairs.find(x=>x.path===row.path&&x.signature===row.signature);need(pair&&pair.beforeSha256===row.completeLfSha256&&!row.token,'GAME_MSI_DEFINITION_NOT_REVIEWED:'+row.signature);const checked=revised?currentWake(reverseS4IngressDefinition(Buffer.from(text),reverseReviewedDelta),wakeDefinitionPair):Buffer.from(text);need(sha256(reverseReviewedDelta(checked,pair))===row.completeLfSha256,'GAME_MSI_DEFINITION_NOT_REVIEWED:'+row.signature);}return {...row,currentCompleteLfSha256:actual,exactHistoricalPairing:actual!==row.completeLfSha256,text};});
+ const definitions=review.definitions.map(row=>{
+  const bytes=fs.readFileSync(path.join(project,row.path));
+  const revised=compatibilityReview&&row.path===wakeDefinitionPair.path&&row.signature===wakeDefinitionPair.signature;
+  const actualSignature=revised?'static void handlePowerResumeNotification(SgWork work, const char* reason, SgWorkItem* originalS4=nullptr) {':row.signature;
+  const text=completeDefinition(bytes.toString('utf8'),actualSignature),actual=sha256(text);
+  if(actual!==row.completeLfSha256){
+   const pair=currentReview?.definitionPairs.find(x=>x.path===row.path&&x.signature===row.signature);
+   need(pair&&pair.beforeSha256===row.completeLfSha256&&!row.token,'GAME_MSI_DEFINITION_NOT_REVIEWED:'+row.signature);
+   const checked=revised?currentWake(reverseS4IngressDefinition(Buffer.from(text),reverseReviewedDelta),wakeDefinitionPair):Buffer.from(text);
+   need(sha256(reverseReviewedDelta(checked,pair))===row.completeLfSha256,'GAME_MSI_DEFINITION_NOT_REVIEWED:'+row.signature);
+  }
+  return {...row,currentCompleteLfSha256:actual,exactHistoricalPairing:actual!==row.completeLfSha256,text};
+ });
  const template=fs.readFileSync(path.join(moduleDir,'observer-context.h.in'));need(sha256(template)===review.templateSha256,'GAME_MSI_TEMPLATE_CHANGED');let header=lf(template.toString('utf8'));
  for(const row of definitions.filter(x=>x.token)){need(header.split(row.token).length===2,'GAME_MSI_CONTEXT_TOKEN_NOT_UNIQUE');header=header.replace(row.token,row.text);}
  need(!header.includes('@@PRODUCT_'),'GAME_MSI_CONTEXT_UNRESOLVED');

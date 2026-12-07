@@ -78,6 +78,85 @@ await check('disabled details stay lazy; responsibility evidence remains enabled
 await check('preview mode constructs no lazy details and sends no evidence IPC', async () => {
   const f = fixture({ native: false }); try { f.api.adoptFanDiagnosticLoggingState(true); f.api.fanDiagnosticLogLazy('preview', () => { throw Error('preview factory executed'); }); f.api.fanLifecycleEvidence('lifecycle.resume-wait-started', {}); assert.equal(f.calls.length, 0); assert.equal(f.timers.size, 0); } finally { await f.done(); }
 });
+for (const [supersede, hostEvidence, expectedEvidence] of [
+  [false, 'compat-route-callback-returned-no-scope', 'compat-route-callback-returned-no-scope'],
+  [true, 'transported', 'transported'],
+  [false, undefined, 'not-observed'],
+  [false, 'untrusted-host-value', 'not-observed'],
+]) await check(`wake replay keeps current software receipt evidence (${hostEvidence}, supersede=${supersede})`, async () => {
+  const f = fixture();
+  const host = new f.api.NoIoHost();
+  host.completeResume = true;
+  let generation = 1;
+  const life = new f.api.FanHostLifecycle({ enabled: true, adapter: host, heartbeatIntervalMs: 0,
+    readNativeActivity: async () => null, readNativePowerState: async () => ({ generation, phase: 'ready',
+      resumeReady: true, inputReady: true, hardwareWritesAllowed: true, hibernateAvailable: true }),
+    launcher: { start: async () => ({ pid: 111403, executable: 'inert.exe' }), stop: async () => {} } });
+  const event = 'lifecycle.resume-curve-restored';
+  const receipts = () => f.calls.filter(v => v.args.event === event);
+  try {
+    f.api.adoptFanDiagnosticLoggingState(false);
+    life.setPowerGeneration(1); life.observePowerBoundary('resume-ready', 1);
+    await life.start();
+    await life.apply([{ tempC: 0, dutyPercent: 20 }, { tempC: 40, dutyPercent: 35 },
+      { tempC: 70, dutyPercent: 65 }, { tempC: 100, dutyPercent: 100 }]);
+    assert.equal(receipts().length, 0, 'manual apply is not a wake replay');
+
+    const publishWake = async (nextGeneration, suspendRenderer) => {
+      generation = nextGeneration;
+      life.setPowerGeneration(generation);
+      life.observePowerBoundary('suspending', generation);
+      await host.suspend();
+      if (suspendRenderer) await life.suspend();
+      await host.resume({ generation });
+      life.observePowerBoundary('resuming', generation);
+      life.observePowerBoundary('resume-ready', generation);
+    };
+    await publishWake(2, true);
+    let release, entered;
+    const held = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    const enable = host.enable.bind(host);
+    const originalEnable = async (...args) => ({ ...await enable(...args), lastControlWriteEvidence: hostEvidence });
+    host.enable = async (...args) => {
+      host.enable = originalEnable;
+      const response = await originalEnable(...args);
+      entered();
+      await held;
+      return response;
+    };
+    const replay = life.resume().then(() => ({ ok: true }), error => ({ ok: false, error: String(error) }));
+    let successor;
+    try {
+      await Promise.race([started, replay.then(() => { throw Error('replay did not reach the Host write'); })]);
+      assert.equal(receipts().length, 0, 'a submitted write is not a completed receipt');
+      if (supersede) {
+        await publishWake(3, false);
+        const callsBeforeSuccessor = host.calls.length;
+        successor = life.resumeAfterCommittedPowerWake(3)
+          .then(() => ({ ok: true }), error => ({ ok: false, error: String(error) }));
+        await f.flush();
+        assert.equal(host.calls.length, callsBeforeSuccessor, 'successor must wait for the in-flight write');
+        assert.equal(receipts().length, 0);
+      }
+    } finally { release(); await replay; await successor; }
+    const outcome = await replay;
+    if (supersede) {
+      assert.equal(outcome.ok, false);
+      assert.match(outcome.error, /FAN_CONTROL_INTENT_SUPERSEDED/);
+      assert.deepEqual(await successor, { ok: true });
+    } else {
+      assert.deepEqual(outcome, { ok: true });
+    }
+    await f.flush();
+    assert.equal(receipts().length, 1);
+    const details = JSON.parse(JSON.stringify(receipts()[0].args.details));
+    assert(Number.isSafeInteger(details.intentRevision));
+    assert.deepEqual(details, { caller: 'fanHost-lifecycle', state: 'ready', generation: supersede ? 3 : 2,
+      intentRevision: details.intentRevision, reason: 'current-control-write-receipt', detail: expectedEvidence, ok: true });
+    return { details, hardwareCalls: 0 };
+  } finally { try { await life.close(); } finally { await f.done(); } }
+});
 await check('enabled lazy details use current state once per emitted event and preserve redaction', async () => {
   const f = fixture(); try {
     f.api.adoptFanDiagnosticLoggingState(true); let state = 'ready', builds = 0;

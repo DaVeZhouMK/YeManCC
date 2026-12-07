@@ -30,11 +30,11 @@ static BOOL domainProcessTimes(HANDLE process,LPFILETIME creation,LPFILETIME exi
 static std::wstring root;
 static std::wstring yemancc_data_dir(){++pathQueries;return root;}
 static std::mutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[3];
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
 static std::atomic<bool> g_domainLogEnabled[2]={false,false};
 static unsigned long long kLogMaxBytes=4*1024*1024;
 static std::string nativeLifecycleTimestamp(){return "producer-time-"+std::to_string(++timeQueries);}
-static void rotateOneLogFile(const std::wstring&,unsigned long long){}
+// ACTUAL_ROTATE
 static void appendDomainLog(const char*,const char*,const json&);
 static const std::string* inputHostCriticalDiagnosticReplayTime() noexcept;
 static const std::string* inputHostCriticalDiagnosticReplayDomainPayload() noexcept;
@@ -65,7 +65,7 @@ int wmain(int argc,wchar_t** argv){try{
     for(unsigned i=0;i<100000;++i){appendDomainLog("gyro","gyro-status-second",payload);appendDomainLog("virtual","sample",payload);appendDomainLog("focus","sample",payload);}
     const auto arm=ymcc::testing::allocationFault::countdown.load();ymcc::testing::allocationFault::failAfter(-1);
     check(arm==0&&processTimeQueries==0&&pathQueries==0&&timeQueries==0&&fspath::is_empty(root),"300000 disabled Domain offers do no heap path timestamp or identity work");
-    g_domainLogEnabled[0]=true;const auto original=payload;appendDomainLog("gyro","gyro-status-second",payload);flushDomainLogs(false);auto first=read(L"gyro-motion.log");
+    g_domainLogEnabled[0]=true;const auto original=payload;appendDomainLog("gyro","gyro-status-second",payload);flushDomainLogs(false);auto first=read(L"gyro-motion-samples.log");
     check(first.size()==1&&first[0].value("writerEnvelopeSchema",0)==1&&first[0].contains("writerProcessCreation100ns")&&first[0]["writerProcessCreation100ns"]==ymcc::sleepfactlog::writerCreation100nsJson(),"actual ordinary Domain writer retains cached current process lifetime envelope");
 #ifdef YMCC_DOMAIN_WRITER_OLD_ONLY
     return finish();
@@ -75,7 +75,7 @@ int wmain(int argc,wchar_t** argv){try{
     check(processTimeQueries==1&&(fixtureUnknownBirth?first[0]["writerProcessCreation100ns"].is_null():first[0]["writerProcessCreation100ns"].is_string()),"known decimal birth and failed cached observation null stay distinct");
     const auto beforeToggle=fixtureUnknownBirth;fixtureUnknownBirth=false;
     for(unsigned i=0;i<8;++i)appendDomainLog("gyro","repeat",{{"n",i}});flushDomainLogs(false);
-    auto repeated=read(L"gyro-motion.log");check(processTimeQueries==1&&repeated.size()==9&&repeated.back()["writerProcessCreation100ns"]==first[0]["writerProcessCreation100ns"],"repeated enabled records never retry the original process-time observation");fixtureUnknownBirth=beforeToggle;
+    auto repeated=read(L"gyro-motion.log");check(processTimeQueries==1&&repeated.size()==8&&repeated.back()["writerProcessCreation100ns"]==first[0]["writerProcessCreation100ns"],"repeated enabled records never retry the original process-time observation");fixtureUnknownBirth=beforeToggle;
     inputHostCriticalDiagnosticsStartup();const auto beforeDeferredRows=read(L"gyro-motion.log").size();const auto beforeTime=timeQueries;
     {ymcc::inputHost::diagnostics::Scope critical;appendDomainLog("gyro","deferred-sample",payload);}
     const auto queueBefore=inputHostCriticalDiagnosticsEvidence();
@@ -86,6 +86,27 @@ int wmain(int argc,wchar_t** argv){try{
     check(after.back()["producerWriterPid"]==9&&otherSinks==0&&inputHostCriticalDiagnosticsEvidence()["sinkReturned"]==1,"deferred Domain path preserves subject metadata and touches no other sink");
     g_domainLogEnabled[1]=true;appendDomainLog("virtual","virtual-test",payload);appendDomainLog("focus","focus-test",payload);flushDomainLogs(false);
     check(read(L"virtual-gamepad.log").size()==1&&read(L"focus-trace.log").size()==1&&read(L"virtual-gamepad.log")[0]["writerEnvelopeSchema"]==1&&read(L"focus-trace.log")[0]["writerEnvelopeSchema"]==1,"all three existing Domain files use the same writer envelope");
+    for (const auto* e : {"input-idle-window", "input-capture-tick-cost", "input-capture-ui-cost", "system-xinput-heartbeat"})
+        appendDomainLog("virtual",e,payload);
+    appendDomainLog("virtual","input-idle-window",{{"ok",false}});
+    appendDomainLog("virtual","input-signal-activity",payload);
+    flushDomainLogs(false);
+    const auto samples=read(L"virtual-gamepad-samples.log"), events=read(L"virtual-gamepad.log");
+    check(samples.size()==4&&std::all_of(samples.begin(),samples.end(),[](const auto& row){
+        return ymcc::logging::virtualPeriodicSample(row.at("event").template get<std::string>())&&row.at("writerEnvelopeSchema")==1;
+    }),"exact four periodic events moved with their writer envelopes");
+    check(events.size()==3&&events.at(1).at("ok")==false&&events.at(2).at("event")=="input-signal-activity",
+          "explicit failure and low-frequency evidence remain in the events file");
+    g_domainLogEnabled[1]=false;
+    appendDomainLog("virtual","input-idle-window",payload);flushDomainLogs(false);
+    check(read(L"virtual-gamepad-samples.log")==samples,"existing virtual gate blocks the sampling stream too");
+    g_domainLogEnabled[1]=true;
+    kLogMaxBytes=1;
+    appendDomainLog("virtual","input-idle-window",payload);flushDomainLogs(false);
+    kLogMaxBytes=4*1024*1024;
+    check(read(L"virtual-gamepad-samples.log.1")==samples&&read(L"virtual-gamepad-samples.log").size()==1&&
+        read(L"virtual-gamepad.log")==events&&!fspath::exists(fspath::path(root)/L"virtual-gamepad.log.1"),
+        "actual sample rotation retains prior samples without touching the event stream");
     const auto unsupportedQueries=processTimeQueries;appendDomainLog("unknown","ignored",payload);appendDomainLog(nullptr,"ignored",payload);
     check(processTimeQueries==unsupportedQueries&&fixturePosted.empty(),"unknown and null domains retain their original no-write admission");
     const auto priorSize=read(L"gyro-motion.log").size();g_domainLogEnabled[0]=false;
@@ -97,7 +118,7 @@ int wmain(int argc,wchar_t** argv){try{
     appendDomainLog("gyro","array-input",json::array({1}));flushDomainLogs(false);auto normalized=read(L"gyro-motion.log");check(normalized.back()["writerEnvelopeSchema"]==1&&!normalized.back().contains("0"),"original nonobject-to-empty normalization keeps only new writer metadata");
     inputHostCriticalDiagnosticsClose();pump();const auto finalQueue=inputHostCriticalDiagnosticsEvidence();auto* owner=inputHostCriticalDiagnostics::queue.exchange(nullptr);delete owner;
     check(finalQueue["pendingRows"]==0&&!finalQueue["sinkActive"].get<bool>()&&fixturePosted.empty(),"original diagnostic owner closes with pending callbacks and fixture owner returned");
-    flushDomainLogs(true);check(!g_domainLogStreams[0].isOpen()&&!g_domainLogStreams[1].isOpen()&&!g_domainLogStreams[2].isOpen(),"all original Domain streams close after explicit flush");
+    flushDomainLogs(true);check(std::none_of(std::begin(g_domainLogStreams),std::end(g_domainLogStreams),[](const auto& s){return s.isOpen();}),"all domain streams close after explicit flush");
     return finish();
 #endif
 }catch(const std::exception& e){ymcc::testing::allocationFault::failAfter(-1);std::cerr<<e.what()<<std::endl;return 4;}}

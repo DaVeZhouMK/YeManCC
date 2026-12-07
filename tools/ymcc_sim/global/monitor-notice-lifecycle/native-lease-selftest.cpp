@@ -59,6 +59,18 @@ static std::vector<Json> noticeDiagnosticReceipts;
 static void appendNativeLifecycleLog(const char* event,Json value){value["event"]=event;noticeDiagnosticReceipts.push_back(std::move(value));}
 #include "notice-log-helper.inc"
 static Carrier g_monitorNoticeCarrier;
+// Deterministic shared-power port; the projected IPC and Carrier are production code.
+static unsigned long long fixturePublication=11,fixtureRevocation=1;
+struct PowerWriteAdmissionRejected : std::runtime_error {using std::runtime_error::runtime_error;};
+class PowerPolicyWriteScope {
+ unsigned long long publication,revocation;
+public:
+ explicit PowerPolicyWriteScope(const Json& args):publication(args.at("powerPublicationRevision").get<unsigned long long>()),revocation(fixtureRevocation){
+  if(args.at("powerScope")!=Json::array({4,7,9})||!publicationCurrent())throw PowerWriteAdmissionRejected("MONITOR_OUTPUT_REQUEST_EXPIRED");
+ }
+ bool current()const{return revocation==fixtureRevocation;}
+ bool publicationCurrent()const{return current()&&publication==fixturePublication;}
+};
 static std::map<std::string,std::function<Json(const Json&)>> nativeHandlers;
 static void ipc_on(const std::string& name,std::function<Json(const Json&)> handler){nativeHandlers[name]=std::move(handler);}
 static void registerExactNoticeHandlers(){
@@ -145,7 +157,23 @@ int wmain(int argc,wchar_t** argv){
  test("input-window-destruction-failure-also-retains-and-retries-owner",[&]{Carrier c;setup(c);auto lease=c.reserveNotice(a)["leaseId"].get<unsigned long long>();auto windows=CarrierTestAccess::attach(c,lease,a);probe::deny[windows.second]=1;need(!c.close(CarrierTestAccess::id(c),a),"Failed input window destruction reported success");need(IsWindow(windows.second)&&CarrierTestAccess::retained(c),"Input resource owner discarded");need(c.retireNotice(lease,a)["resourcesDestroyed"]&&!IsWindow(windows.second),"Input window retry failed");});
  test("controller-close-error-still-releases-owned-com-reference-and-windows",[&]{Carrier c;setup(c);auto lease=c.reserveNotice(a)["leaseId"].get<unsigned long long>();auto windows=CarrierTestAccess::attach(c,lease,a,E_FAIL);need(c.retireNotice(lease,a)["resourcesDestroyed"],"Retirement failed with HRESULT error");need(!controllerLive&&!IsWindow(windows.first)&&!IsWindow(windows.second),"Owned ABI test controller or HWND retained");});
  test("repeated-retirement-is-idempotent-and-native-generation-never-wraps",[&]{Carrier c;setup(c);auto lease=c.reserveNotice(a)["leaseId"].get<unsigned long long>();for(int i=0;i<5;i++)need(c.retireNotice(lease,a)["resourcesDestroyed"],"Repeated retirement changed result");CarrierTestAccess::forceGeneration(c,9007199254740991ULL);bool refused=false;try{c.reserveNotice(b);}catch(...){refused=true;}need(refused,"JSON-safe generation wrapped");});
- test("exact-main-reserve-create-retire-handlers-enforce-native-lease-and-request-shape",[&]{registerExactNoticeHandlers();auto reserved=nativeHandlers.at("monitorNotice.reserve")({{"nonce",a}});const auto lease=reserved["leaseId"].get<unsigned long long>();need(nativeHandlers.at("monitorNotice.retire")({{"leaseId",lease},{"nonce",a}})["resourcesDestroyed"],"Exact main retirement handler failed");bool retired=false,shape=false;try{nativeHandlers.at("monitorNotice.create")({{"leaseId",lease},{"nonce",a}});}catch(const std::exception& e){retired=std::string(e.what()).find("lease retired or replaced")!=std::string::npos;}try{nativeHandlers.at("monitorNotice.retire")({{"hudId",1},{"nonce",a}});}catch(...){shape=true;}need(retired&&shape,"Exact main request admission was bypassed");});
+ test("exact-main-reserve-create-retire-handlers-enforce-native-lease-and-request-shape",[&]{
+  registerExactNoticeHandlers();
+  const Json reserve={{"nonce",a},{"powerScope",Json::array({4,7,9})},{"powerPublicationRevision",11}};
+  bool expired=false;try{auto stale=reserve;stale["powerPublicationRevision"]=10;nativeHandlers.at("monitorNotice.reserve")(stale);}
+  catch(const PowerWriteAdmissionRejected&){expired=true;}need(expired,"Expired reservation reached Carrier");
+  const auto lease=nativeHandlers.at("monitorNotice.reserve")(reserve)["leaseId"].get<unsigned long long>();
+  auto create=reserve;create["leaseId"]=lease;
+  bool unavailable=false;try{nativeHandlers.at("monitorNotice.create")(create);}catch(const std::exception& e){unavailable=std::string(e.what()).find("WebView2 environment unavailable")!=std::string::npos;}
+  need(unavailable,"Current reservation did not reach the expected creation boundary");
+  ++fixtureRevocation; // Same-stamp close and reopen before create enters Native.
+  expired=false;try{nativeHandlers.at("monitorNotice.create")(create);}catch(const std::exception& e){expired=std::string(e.what())=="MONITOR_OUTPUT_REQUEST_EXPIRED";}
+  need(expired,"Revoked reservation regained create admission");
+  need(nativeHandlers.at("monitorNotice.retire")({{"leaseId",lease},{"nonce",a}})["resourcesDestroyed"],"Exact main retirement handler failed");
+  bool retired=false,shape=false;try{nativeHandlers.at("monitorNotice.create")(create);}catch(const std::exception& e){retired=std::string(e.what()).find("lease retired or replaced")!=std::string::npos;}
+  try{nativeHandlers.at("monitorNotice.retire")({{"hudId",1},{"nonce",a}});}catch(...){shape=true;}
+  need(retired&&shape,"Exact main request admission was bypassed");
+ });
  }
 #endif
  unsigned remaining=0;for(HWND h:probe::owned)if(IsWindow(h))++remaining;need(!controllerLive,"Controller reference remained at final audit");Json report={{"status",all&&remaining==0?"PASS":"FAIL"},{"cases",cases},{"timerDiagnostics",timerDiagnostics},{"counts",{{"cases",cases.size()},{"passed",std::count_if(cases.begin(),cases.end(),[](const auto& c){return c["passed"].template get<bool>();})}}},{"remainingOwnedWindows",remaining},{"controllerLive",controllerLive},{"controllerDestroyed",controllerDestroyed},{"controllerCloseCalls",controllerClosed},{"actualDestroyWindowSuccesses",probe::destroyed},{"unownedDestroyAttempts",probe::rejected},{"hiddenOwnWindowsOnly",true},{"productionCarrierExecuted",true},{"controllerAbiTestDouble",true},{"realWebView2ControllerExecuted",false},{"deviceIo",false},{"normalYmccStarted",false},{"operatingSystemSleep",false},{"manualSleepAcceptanceReady",false}};

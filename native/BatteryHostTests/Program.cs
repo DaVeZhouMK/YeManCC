@@ -199,7 +199,12 @@ internal static class Program
         var native=new PackedFacts{Value=PackedFacts.Pack()};
         var current=new SharedSystemPowerV1{Size=48,Version=1,Generation=10,PublicationRevision=1,Flags=3};
         int reads=0,owners=0,ownerCloses=0,timerCloses=0,eventCloses=0;bool coherent=true;
-        NativeSystemPowerReader.Callback reader=(ref SharedSystemPowerV1 value,uint bytes)=>{reads++;Check(bytes==48);value=current;return coherent?1:0;};
+        Action? afterPowerRead=null;
+        NativeSystemPowerReader.Callback reader=(ref SharedSystemPowerV1 value,uint bytes)=>{
+            reads++;Check(bytes==48);value=current;
+            var afterRead=afterPowerRead;afterPowerRead=null;afterRead?.Invoke();
+            return coherent?1:0;
+        };
         var address=((ulong)System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(reader)).ToString(System.Globalization.CultureInfo.InvariantCulture);
         var pending=new Queue<Action>();Action? tick=null,onQueueRejection=null;int rejectQueues=0;
         var rig=new Rig("ayaneo-cec-bypass");var provider=new SystemPowerBoundaryProvider(rig.Device);
@@ -223,6 +228,55 @@ internal static class Program
             var first=PowerCall(runtime,"get",systemPointer:address);Check(first.GetProperty("ok").GetBoolean());Drain();
             Check(PowerCall(runtime,"set",fence:first.GetProperty("fence").GetString(),target:80).GetProperty("ok").GetBoolean());
             int writes=rig.Device.Writes;Check(rig.Device.Raw==0x55);
+            if(resumeCase is "maintenance-admission-recovery" or "maintenance-admission-user-off" or "maintenance-admission-budget")
+            {
+                native.Value=PackedFacts.Pack(percent:75);
+                tick!();
+                Check(rig.Device.Raw==0xaa&&rig.Device.Writes==writes+1,"maintenance did not return to normal charging");
+                writes=rig.Device.Writes;
+                native.Value=PackedFacts.Pack(percent:90);
+                var saved=rig.Store.Data[Controller.SettingsFile];
+                provider.AfterRead=()=>{current.ObservedNotificationSequence++;current.PublicationRevision++;};
+                tick!();
+                Check(pending.Count==0&&rig.Device.Raw==0xaa&&rig.Device.Writes==writes&&
+                    !rig.Store.Data.ContainsKey(Controller.RecoveryFile)&&rig.Store.Data[Controller.SettingsFile]==saved,
+                    "revoked maintenance wrote or retained stale ownership");
+                bool disabled=resumeCase=="maintenance-admission-user-off";
+                bool exhaust=resumeCase=="maintenance-admission-budget";
+                if(disabled)
+                    Check(PowerCall(runtime,"release").GetProperty("ok").GetBoolean(),"user could not turn off policy after revocation");
+                if(exhaust)
+                {
+                    for(int attempt=0;attempt<3;attempt++)
+                    {
+                        int readsToPolicy=3; bool revoked=false;
+                        void RevokeAtPolicyRead()
+                        {
+                            if(--readsToPolicy!=0){provider.AfterRead=RevokeAtPolicyRead;return;}
+                            revoked=true;current.ObservedNotificationSequence++;current.PublicationRevision++;
+                        }
+                        provider.AfterRead=RevokeAtPolicyRead;
+                        tick!();
+                        Check(revoked&&rig.Device.Raw==0xaa&&rig.Device.Writes==writes&&
+                            !rig.Store.Data.ContainsKey(Controller.RecoveryFile),"nested retry lost its budget or wrote with an expired admission");
+                    }
+                }
+                tick!();
+                Check(disabled||exhaust?rig.Device.Raw==0xaa&&rig.Device.Writes==writes:rig.Device.Raw==0x55&&rig.Device.Writes==writes+1,
+                    "maintenance readback lost the valid policy or replayed a disabled policy");
+                runtime.NotifySystemPower();Drain();tick!();
+                Check(rig.Device.Writes==writes+(disabled||exhaust?0:1),"late publication duplicated or resurrected the policy");
+                if(exhaust)
+                {
+                    var fresh=PowerCall(runtime,"get");
+                    Check(PowerCall(runtime,"set",fence:fresh.GetProperty("fence").GetString(),target:80).GetProperty("ok").GetBoolean()&&
+                        rig.Device.Raw==0x55&&rig.Device.Writes==writes+1,"exhausted retry blocked a current manual request");
+                }
+                Check(PowerCall(runtime,"shutdown").GetProperty("cleanupCompleted").GetBoolean()&&
+                    rig.Device.Raw==0xaa&&!rig.Store.Data.ContainsKey(Controller.RecoveryFile)&&pending.Count==0&&
+                    owners==ownerCloses&&timerCloses==1&&eventCloses==1,"maintenance recovery left ownership at shutdown");
+                return;
+            }
             if(resumeCase is not null)
             {
                 current.Phase=1;current.Flags=1;current.SuspendSerial++;current.PublicationRevision++;
@@ -334,6 +388,36 @@ internal static class Program
                 runtime.NotifySystemPower();Drain();
                 Check(rig.Device.Writes==writes+2,"late Ready duplicated already reconciled cycle");
             }
+
+            // Ready can arrive during the worker's read of the preceding Suspend.
+            writes=rig.Device.Writes;
+            current.Phase=1;current.Flags=1;current.SuspendSerial++;current.PublicationRevision++;
+            afterPowerRead=()=>{
+                current.Phase=0;current.Flags=3;current.ObservedNotificationSequence++;current.PublicationRevision++;
+                runtime.NotifySystemPower();runtime.NotifySystemPower();
+                Check(pending.Count==0&&runtime.SystemPowerWorkRunning==1,"Ready bypassed the active worker");
+            };
+            runtime.NotifySystemPower();pending.Dequeue()();
+            Check(rig.Device.Raw==0xaa&&rig.Device.Writes==writes+1&&pending.Count==1,
+                "running worker lost the newer Ready or resumed before finishing Suspend");
+            Drain();
+            Check(rig.Device.Raw==0x55&&rig.Device.Writes==writes+2&&runtime.SystemPowerWorkOutstanding==0,
+                "coalesced Ready did not resume exactly once after the running worker returned");
+
+            // The only Ready publication may arrive before the shared reader is coherent.
+            writes=rig.Device.Writes;
+            current.Phase=1;current.Flags=1;current.SuspendSerial++;current.PublicationRevision++;
+            runtime.NotifySystemPower();Drain();
+            Check(rig.Device.Raw==0xaa&&rig.Device.Writes==writes+1,"policy did not return before the readback failure");
+            current.Phase=0;current.Flags=3;current.PublicationRevision++;
+            coherent=false;
+            runtime.NotifySystemPower();Drain();
+            Check(rig.Device.Raw==0xaa&&rig.Device.Writes==writes+1&&runtime.SystemPowerWorkOutstanding==0,
+                "failed shared readback resumed the policy or stranded a work item");
+            coherent=true;
+            tick!();tick!();
+            Check(rig.Device.Raw==0x55&&rig.Device.Writes==writes+2&&pending.Count==0,
+                "maintenance did not recover exactly once after the only Ready publication failed readback");
 
             // Both publications can be missed. The existing maintenance read
             // must still reconcile a complete cycle in the same generation.
@@ -511,7 +595,8 @@ internal static class Program
     static void Main(string[] args)
     {
         if(args.Length==4&&args[0]=="--case"&&args[1]=="in process controller uses shared native power and seals callback on shutdown"&&args[2]=="--part"&&
-           args[3] is "resume-preflight-read-recovery" or "resume-preflight-read-budget" or "resume-preflight-final-read" or "resume-preflight-user-off"){
+           args[3] is "resume-preflight-read-recovery" or "resume-preflight-read-budget" or "resume-preflight-final-read" or "resume-preflight-user-off"
+               or "maintenance-admission-recovery" or "maintenance-admission-user-off" or "maintenance-admission-budget"){
             Test(args[1],()=>SharedSystemPowerBoundaries(args[3]));
             Console.WriteLine($"Selected case part={args[3]}; groups={count}; assertions={assertions}; realHardwareCalls=0.");return;
         }
@@ -648,6 +733,9 @@ internal static class Program
             try{Check(PowerCall(production,"get").GetProperty("error").GetString()!.Contains("nativePowerReader"));}
             finally{_=production.Shutdown();}
             SharedSystemPowerBoundaries();
+            SharedSystemPowerBoundaries("maintenance-admission-recovery");
+            SharedSystemPowerBoundaries("maintenance-admission-user-off");
+            SharedSystemPowerBoundaries("maintenance-admission-budget");
         });
         Test("standalone power fallback caches no battery until power events",()=>{
             int collects=0;
@@ -730,8 +818,9 @@ internal static class Program
             Denied(()=>{_=provider.Read();});
             Check(io.Writes==2);
         });
+        Test("GPDTool exact boards and checked EC charge transactions",GpdChargeFixture.Run);
         Test("unified catalog selects every exact actual battery rule and trusted receipt",()=>{
-            Check(Policy.Routes.Length==43);
+            Check(Policy.Routes.Length==49);
             foreach(var route in Policy.Routes)foreach(var value in route.Identity.Values){
                 var id=route.RouteId==EcProvider.X2MiniProRouteId?Rig.X2MiniProFieldIdentity():new Identity(route.Identity.Manufacturers[0],route.Identity.Field=="boardProduct"?value:"board",route.Identity.Field=="systemProduct"?value:"system","HX 370","2.10",2,route.RouteId=="gpd-win-mini-2025"?7:80);
                 var binding=Policy.ResolveCapability(id);Check(binding is not null&&ReferenceEquals(binding.Consumer,route));

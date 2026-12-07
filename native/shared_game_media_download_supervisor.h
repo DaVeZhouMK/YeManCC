@@ -283,10 +283,12 @@ class Supervisor {
     }
     return resourceReason_;
   }
-  void runOne(const std::string &token) {
-    if(SourceJob::reap())throw std::runtime_error("download-source-cleanup-incomplete");
+  void runOne(const std::string &token,const std::shared_ptr<sleeppower::task::Scope>& sharedPower,
+              const std::function<bool()>& requirePower) {
+    requirePower();
     const auto manifest =
         read(executable_.parent_path() / L"package-manifest.json");
+    requirePower();
     if(manifest.value("backgroundSharedSleepProtocol",0)!=1)throw std::runtime_error("download-sleep-worker-upgrade-required");
     if(manifest.value("backgroundSteamSourceProtocol",0)!=1)throw std::runtime_error("download-steam-source-worker-upgrade-required");
     if (manifest.value("backgroundMediaProtocol", 0) != 1)
@@ -296,14 +298,14 @@ class Supervisor {
       if(queue_.snapshot().value("remaining",size_t{0})==0) {queue_.end(token,"deferred","download-worker-upgrade-required");return;}
     }
     if(manifest.value("backgroundIdentityProtocol",0)!=1) {
-      queue_.deferUnsupportedIdentities(token);
+      queue_.deferUnsupportedIdentities(token,requirePower);
       const auto state=queue_.document();
       if(nextQueueKey(state,now()).empty()&&!queue_.catalogDue(token)){queue_.end(token,"deferred","download-identity-worker-upgrade-required");return;}
     }
-    if(manifest.value("backgroundVideoQualityPolicy",0)<videoQualityPolicy){queue_.deferUnsupportedQuality(token);const auto state=queue_.document();if(nextQueueKey(state,now()).empty()&&!queue_.catalogDue(token)){queue_.end(token,"deferred","download-quality-worker-upgrade-required");return;}}
-    if(manualRun(queue_.snapshot())&&manifest.value("backgroundManualProtocol",0)!=1){queue_.rejectManualUpgrade(token);queue_.end(token,"deferred","download-manual-worker-upgrade-required");return;}
-    if(scopedManual(queue_.snapshot())&&manifest.value("backgroundVideoSelectionProtocol",0)!=1){const std::string reason="download-video-selection-worker-upgrade-required";queue_.rejectManualUpgrade(token,reason);queue_.end(token,"deferred",reason);return;}
-    auto sharedPower=sleeppower::task::Scope::capture();if(!sharedPower)throw std::runtime_error(sleeppower::task::paused);
+    if(manifest.value("backgroundVideoQualityPolicy",0)<videoQualityPolicy){queue_.deferUnsupportedQuality(token,requirePower);const auto state=queue_.document();if(nextQueueKey(state,now()).empty()&&!queue_.catalogDue(token)){queue_.end(token,"deferred","download-quality-worker-upgrade-required");return;}}
+    if(manualRun(queue_.snapshot())&&manifest.value("backgroundManualProtocol",0)!=1){const std::string reason="download-manual-worker-upgrade-required";queue_.rejectManualUpgrade(token,reason,requirePower);queue_.end(token,"deferred",reason);return;}
+    if(scopedManual(queue_.snapshot())&&manifest.value("backgroundVideoSelectionProtocol",0)!=1){const std::string reason="download-video-selection-worker-upgrade-required";queue_.rejectManualUpgrade(token,reason,requirePower);queue_.end(token,"deferred",reason);return;}
+    requirePower();
     auto* publicTransport=sleeppower::task::transport();if(!publicTransport)throw std::runtime_error(sleeppower::task::paused);
     // Capture once. Missing source affects only shortcut lanes in this child.
     auto source=ymcc::steaminfo::transfer::Export::capture(ymcc::steaminfo::acquireSourceV2());
@@ -341,7 +343,8 @@ class Supervisor {
     if(closeJob.source()&&!closeJob.source()->current())throw std::runtime_error("media-steam-facts-unavailable");
     sleeppower::remote::Key128 publicRequest;if(!sleeppower::task::requestKey(token,publicRequest))throw std::runtime_error("media-shared-power-unavailable");sleeppower::remote::RemoteOfferV1 offer;
     if(!publicTransport->captureOwnedTask(closeJob.power(),child.hProcess,job,publicRequest,[sharedPower](auto purpose){return purpose==sleeppower::remote::Purpose::Observation&&sharedPower->current();},offer)||!closeJob.transfer().seal(offer)||!sharedPower->current())throw std::runtime_error(sleeppower::task::paused);
-    if(!queue_.beginWorkerSession(token,limits_.session))throw std::runtime_error("media-download-cancelled");
+    if(!queue_.beginWorkerSession(token,limits_.session,requirePower))throw std::runtime_error("media-download-cancelled");
+    requirePower();
     if (ResumeThread(child.hThread) == DWORD(-1))
       throw std::runtime_error("download-resume-failed");
     const auto started = GetTickCount64();
@@ -566,20 +569,54 @@ class Supervisor {
               return;
             continue;
           }
-          auto token = queue_.start();
+          // A previous Job can still owe its power borrow after Ready.
+          // Keep that cleanup outside the next download session's retry budget.
+          if (SourceJob::reap()) {
+            HANDLE events[] = {stop_, wake_};
+            if (waitOwner(2, events, FALSE, (std::max)(limits_.recheck, DWORD{250})) == WAIT_OBJECT_0)
+              return;
+            continue;
+          }
+          // An unpublished parent channel cannot admit a child. Leave the
+          // queued work untouched and recheck with the existing owner wait.
+          if (resources_.workerPowerPublished && !resources_.workerPowerPublished()) {
+            HANDLE events[] = {stop_, wake_};
+            const auto interval = (std::max)(limits_.recheck, DWORD{250});
+            if (waitOwner(2, events, FALSE, playback < 0 ? interval :
+                (std::min)(interval, static_cast<DWORD>(playback))) == WAIT_OBJECT_0)
+              return;
+            continue;
+          }
+          const auto sharedPower=sleeppower::task::Scope::capture();
+          const std::function<bool()> requirePower=[&]{
+            if(!sharedPower||!sharedPower->current())throw std::runtime_error(sleeppower::task::paused);
+            return true;
+          };
+          std::string token;
           uint64_t cooldown = 3000;
-          if (!token.empty())
-            try {
-              runOne(token);
+          try {
+            requirePower();
+            token=queue_.start(requirePower);
+            if(!token.empty()){
+              runOne(token,sharedPower,requirePower);
               launchFailures_ = 0;
-            } catch (const std::exception &e) {
-              if(std::string(e.what())==sleeppower::task::paused){queue_.end(token,"paused",sleeppower::task::paused);continue;}
-              queue_.recover(token, e.what());
-              launchFailures_ = (std::min)(8u, launchFailures_ + 1);
-              // A fixed slow retry also notices a repaired/replaced helper.
-              // Per-game exhaustion must not impose an hour on later arrivals.
-              cooldown = retryMs;
             }
+          } catch (const std::exception &e) {
+            if(std::string_view(e.what())==sleeppower::task::paused||!sharedPower||!sharedPower->current()){
+              if(!token.empty())queue_.end(token,"paused",sleeppower::task::paused);
+              if(!sharedPower&&sleeppower::task::allowed()){
+                HANDLE events[]={stop_,wake_};
+                if(waitOwner(2,events,FALSE,(std::max)(limits_.recheck,DWORD{250}))==WAIT_OBJECT_0)return;
+              }
+              continue;
+            }
+            if(token.empty())throw;
+            queue_.recover(token, e.what());
+            launchFailures_ = (std::min)(8u, launchFailures_ + 1);
+            // A fixed slow retry also notices a repaired/replaced helper.
+            // Per-game exhaustion must not impose an hour on later arrivals.
+            cooldown = retryMs;
+          }
           nextLaunchAt_ = GetTickCount64() + cooldown;
           delay = queue_.delay();
           if (delay == 0)
@@ -703,7 +740,8 @@ public:
         watcher_(root, L"main",
                  [root, changed] { changed(Queue(root).snapshot()); }) {}
   void requestPlayback30(Json claim) {if(!stopping_.load(std::memory_order_acquire))owner_.requestPlayback30(std::move(claim));}
-  Json background(const Json &request, const std::function<bool()> &policyCurrent = {}) {
+  Json background(const Json &request, const std::function<bool()> &policyCurrent = {},
+                  const std::function<bool()> &powerCurrent = {}) {
     if (!request.is_object())
       throw std::runtime_error("media-download-command-invalid");
     if(stopping_.load(std::memory_order_acquire))throw std::runtime_error("media-download-owner-stopped");
@@ -711,19 +749,25 @@ public:
     std::lock_guard lock(commandMutex_);
     if(stopping_.load(std::memory_order_acquire))throw std::runtime_error("media-download-owner-stopped");
     if(!steamDemand::allowed(request))return steamDemand::inactive();
-    if(policyCurrent&&!policyCurrent())throw std::runtime_error("media-download-policy-superseded");
-    if(request.value("recheck",false))owner_.queue().recheck();
+    const auto requireCurrent=[&]{
+      if(policyCurrent&&!policyCurrent())throw std::runtime_error("media-download-policy-superseded");
+      if(powerCurrent&&!powerCurrent())throw std::runtime_error("media-power-transition");
+    };
+    requireCurrent();
+    const std::function<bool()> beforeSave=(policyCurrent||powerCurrent)
+      ? std::function<bool()>([&]{requireCurrent();return true;}) : std::function<bool()>{};
+    if(request.value("recheck",false))owner_.queue().recheck(beforeSave);
     const bool hasPlaybackPolicy=request.contains("playback30Idle");
     const bool playbackIdle=hasPlaybackPolicy&&request.value("playback30Idle",false)&&request.contains("pauseReason")&&stringField(request,"pauseReason").empty();
     if(hasPlaybackPolicy&&!playbackIdle)owner_.configurePlayback30(false,0);
     if (request.contains("enabled"))
       owner_.queue().configure(request.value("enabled", true),
                                request.value("pauseReason", std::string{}),
-                               request.value("cpuThreshold", 15));
-    if(playbackIdle)owner_.configurePlayback30(true,request.value("cpuThreshold",15));
+                               request.value("cpuThreshold", 15),beforeSave);
+    if(playbackIdle){requireCurrent();owner_.configurePlayback30(true,request.value("cpuThreshold",15));}
     if(request.value("catalog",false)&&request.value("enabled",false)) owner_.queue().requestCatalog();
     const bool manual=request.value("manual",false);
-    const auto started=manual?owner_.queue().requestSupplement(true):std::string{};
+    const auto started=manual?owner_.queue().requestSupplement(true,{},beforeSave):std::string{};
     const bool cancelManual=request.value("cancelManual",false);
     std::string cancelled;
     if(cancelManual){
@@ -740,8 +784,8 @@ public:
     Json unchangedSnapshot;
     if (request.contains("targets"))
       owner_.queue().enqueue(request["targets"],{},request,{},
-          needsStatus&&!wake&&!request.contains("inventoryRequestId")?&unchangedSnapshot:nullptr);
-    if(request.contains("inventoryRequestId"))owner_.queue().inventoryReady(request.value("inventoryRequestId",std::string{}));
+          needsStatus&&!wake&&!request.contains("inventoryRequestId")?&unchangedSnapshot:nullptr,beforeSave);
+    if(request.contains("inventoryRequestId"))owner_.queue().inventoryReady(request.value("inventoryRequestId",std::string{}),beforeSave);
     if(wake)owner_.wake(true);
     if(!steamDemand::allowed(request))return steamDemand::inactive();
     if(!needsStatus)return nullptr;

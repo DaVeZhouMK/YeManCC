@@ -222,6 +222,7 @@ onMounted(() => {
   syncPresentationVisibility();
   window.addEventListener('ipc:gamepad.testmode', onTestModeEvent);
   stopVisibility = onUiVisibilityChange(syncPresentationVisibility);
+  let lastReadyScope: SharedPowerWriteScope | null = null;
   stopState = onIpc('gamepad.state', (payload) => {
     observePreview('receipt', payload);
     const wire = (payload as { inputReceiptPowerScope?: unknown } | null)?.inputReceiptPowerScope;
@@ -231,11 +232,15 @@ onMounted(() => {
     const live = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
     if (live?.every((n, i) => n === scope[i])) { presentCurrentFrame(payload); return; }
     const floor = [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
-    if (scope.some((n, i) => n < floor[i]) || scope.every((n, i) => n === floor[i]) ||
+    const atFloor = scope.every((n, i) => n === floor[i]);
+    const awaitingReady = power?.phase === 'resuming' ||
+      (power?.known === true && power.phase === 'ready' && power.notificationPending === true);
+    if (scope.some((n, i) => n < floor[i]) ||
+        (atFloor && (!awaitingReady || lastReadyScope?.every((n, i) => n === scope[i]))) ||
         pendingFrame?.scope.some((n, i) => n > scope[i])) return;
     const alreadyRequested = pendingFrame?.scope.every((n, i) => n === scope[i]);
     pendingFrame = { scope, payload };
-    if (!alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
+    if (!atFloor && !alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
   });
   stopOemObserved = onIpc('oem.keys.observed', payload => {
     if (!testPowerReady || !props.minimumPressFeedback || !presentationVisible()) return;
@@ -254,10 +259,12 @@ onMounted(() => {
   stopPower = onSharedPowerLifecycle(state => {
     artworkPowerPaused = !isUiPowerReady(state);
     const live = artworkPowerPaused ? null : sharedPowerWriteScope(state);
+    if (live) lastReadyScope = live;
     testPowerReady = live !== null;
     const pending = pendingFrame;
     const floor = [state.generation, state.suspendSerial ?? 0, state.observedNotificationSequence ?? 0];
-    if (pending?.scope.some((n, i) => n < floor[i])) pendingFrame = null;
+    if (pending && (pending.scope.some((n, i) => n < floor[i]) ||
+        (state.phase === 'suspended' && pending.scope.every((n, i) => n === floor[i])))) pendingFrame = null;
     if (!testPowerReady) {
       clearInputPresentation();
     }
@@ -287,7 +294,8 @@ onMounted(() => {
       pendingFrame = null;
       // A prior subscriber can synchronously advance the owner during delivery.
       const confirmed = getSharedPowerLifecycle();
-      if (isUiPowerReady(confirmed) && sharedPowerWriteScope(confirmed)?.every((n, i) => n === live[i])) presentCurrentFrame(payload);
+      // A buffered sample can draw the preview, but cannot start a held action.
+      if (isUiPowerReady(confirmed) && sharedPowerWriteScope(confirmed)?.every((n, i) => n === live[i])) presenter.accept(payload);
     }
     if (woke || (imageRefreshPending && artworkVisible())) refreshBaseImage();
   }, { observeSuspendSerial: true, observeNotificationSequence: true });

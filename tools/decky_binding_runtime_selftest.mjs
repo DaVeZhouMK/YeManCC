@@ -437,9 +437,8 @@ const mainFile=path.join(repo,'native/main.cpp'),mainBytes=fs.readFileSync(mainF
 const exitQuery=mainText.match(/case WM_QUERYENDSESSION:([\s\S]*?)case WM_ENDSESSION:/);
 assert(exitQuery&&!exitQuery[1].includes('requestExitFence'),'A query/cancelled OS session end must not seal Decky');
 assert(/case WM_ENDSESSION:\s*if \(w\) \{g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Confirmed OS session end must fence before serial cleanup');
-// The input owner can seal first on unexpected window destruction. Accept
-// only that explicit prefix; Decky must still fence before lighting cleanup.
-assert(/case WM_DESTROY:\s*(?:\{\s*const bool normalExit=g_exitRequested[.]load\(std::memory_order_acquire\);\s*(?:clearTemporaryNotification\(h\);\s*)?g_wakeGameRecoveryStatusWindow[.]store\(nullptr, std::memory_order_release\);\s*(?:steamControllerCursorShutdown\(\);\s*)?if\(!normalExit\)inputCaptureBeginExitOwner\(0,"window-destroy"\);[^\r\n]*\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);\s*nativeAyaLightingSessionStop/.test(mainText),'Actual main-window destruction must seal Decky');
+// Admit the exact dialog retirement and input-owner prefix, not arbitrary work before the fence.
+assert(/case WM_DESTROY:\s*(?:\{\s*(?:g_queuedFileDialog[.]reset\(\);\s*retireShowingFileDialog\(h, true\);\s*)?const bool normalExit=g_exitRequested[.]load\(std::memory_order_acquire\);\s*(?:if\(h==g_hwnd\)ymcc::keyfeedback::publishWindowEpoch\(h,0\);\s*)?(?:clearTemporaryNotification\(h\);\s*)?g_wakeGameRecoveryStatusWindow[.]store\(nullptr, std::memory_order_release\);\s*(?:steamControllerCursorShutdown\(\);\s*)?if\(!normalExit\)inputCaptureBeginExitOwner\(0,"window-destroy"\);[^\r\n]*\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);\s*nativeAyaLightingSessionStop/.test(mainText),'Actual main-window destruction must seal Decky');
 assert(/if \(!g_exitRequested[.]compare_exchange_strong\(expected, true\)\) return;\r?\n\s*(?:closeSharedPowerMirrors\(\);\s*)?(?:g_gamepadSerialEventMailbox->retire\(\);\s*)?(?:GameSteamContext::cancelCompletionNotice\(\);\s*g_steamTrackerCompletionDispatcher->retire\(\);\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Only accepted explicit exit may seal Decky');
 const ready=extractDeckyReady(mainText);
 const override=process.env.YMCC_DECKY_WAKE_READY_OVERRIDE;
@@ -570,9 +569,8 @@ fs.writeFileSync(path.join(out,'BACKEND-SDK-INPUTS.json'),JSON.stringify({files:
 
 const args=['/nologo',...((constructorRequested||reportMemoryRequested||loaderExitReportRequested||watchEndReportRequested||loaderStartReportRequested||bindingReportRequested)?['/DYMCC_BINDING_CONSTRUCTOR_FIXTURE']:[]),...((reportMemoryRequested||loaderExitReportRequested||watchEndReportRequested||loaderStartReportRequested)?['/DYMCC_DECKY_REPORT_ALLOCATION_FIXTURE']:[]),...(loaderCloseRequested?['/DYMCC_BINDING_LOADER_NATIVE_CLOSE_FIXTURE']:[]),'/Bv','/std:c++20','/utf-8','/EHsc','/MT','/O2','/W4','/WX','/DNOMINMAX','/DUNICODE','/D_UNICODE','/I'+path.join(source,'native'),'/I'+path.join(source,'deps/json'),path.join(source,'tools/decky_binding_runtime_selftest.cpp'),'/sourceDependencies',path.join(out,'dependencies.json'),'/Fo'+object,'/Fe'+exe,'/link','advapi32.lib','ws2_32.lib','bcrypt.lib','winhttp.lib','user32.lib','userenv.lib','shell32.lib','iphlpapi.lib','/verbose:lib'];
 
-// These directed probes exceed the regular COFF section count when compiled
-// with the complete runtime fixture. Keep the rest of the compile flags intact.
-if(resourceWorkerRequested||process.argv[4]===bindingReportPrefix+'borrowed-post-queue')args.splice(1,0,'/bigobj');
+// The complete runtime translation unit can exceed the regular COFF section limit.
+args.splice(1,0,'/bigobj');
 
 // Close the compiler's actual include set against bytes recorded BEFORE it
 // starts. Lexical discovery is a conservative superset, never proof that an

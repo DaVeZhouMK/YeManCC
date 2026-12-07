@@ -275,7 +275,8 @@ const monitorPanel: BootShape = { position: numeric, scale: numeric };
 const moduleShapes: Record<BootModeModule, BootShape> = {
     performance: { powerSchemes: { ac: choice('yeman', 'besteff', 'bal', 'bestperf'), dc: choice('yeman', 'besteff', 'bal', 'bestperf') }, controls, schedule: { configured: flag, enabled: flag, controls }, frames: { ac: { fps: numeric, lastFps: numeric, ceiling: numeric }, dc: { fps: numeric, lastFps: numeric, ceiling: numeric } } },
     charge: { enabled: flag, limit: numeric },
-    input: { persona: v => typeof v === 'string' && ['disabled', 'elite', 'steamdeck', 'dualsense-edge'].includes(v), mouse: choice('off', 'ymcc', 'microsoft', 'joyxoff', 'steamdeck'),
+    input: { desktopMousePreset: v => v === null || typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 3,
+        persona: v => typeof v === 'string' && ['disabled', 'elite', 'steamdeck', 'dualsense-edge'].includes(v), mouse: choice('off', 'auto', 'ymcc', 'microsoft', 'joyxoff', 'steamdeck'),
         outputTarget: { persona: choice('disabled', 'elite', 'steamdeck', 'dualsense-edge'), buttonMappingEnabled: flag, gyroEnabled: flag } },
     gyro: { motion }, touch: { profiles: { '*': touchProfile } },
     audioOptimization: { enabled: flag }, frameGeneration: { enabled: flag },
@@ -303,8 +304,8 @@ function assertBootSnapshot(value: unknown, path: string): void {
 }
 function assertStoredBootDocument(raw: Record<string, unknown>): void {
     if (raw.unresolvedGlobal !== undefined) {
-        const retained = Array.isArray(raw.unresolvedGlobal) ? raw.unresolvedGlobal.filter(value => value !== 'sleep') : null;
-        if (!retained || retained.some(value => value !== 'fan' && !BOOT_MODE_MODULES.includes(value as BootModeModule)) ||
+        const retained = Array.isArray(raw.unresolvedGlobal) ? raw.unresolvedGlobal.filter(value => !isRetiredBootModeModule(value)) : null;
+        if (!retained || retained.some(value => !BOOT_MODE_MODULES.includes(value as BootModeModule)) ||
             new Set(retained).size !== retained.length)
             throw new Error('开机模式全局数据来源标记无效，原配置已保留');
     }
@@ -312,7 +313,7 @@ function assertStoredBootDocument(raw: Record<string, unknown>): void {
     if (raw.bootEnabled !== undefined && typeof raw.bootEnabled !== 'boolean') throw new Error('开机模式开关格式无效');
     if (raw.revision !== undefined && (!Number.isSafeInteger(raw.revision) || Number(raw.revision) < 0)) throw new Error('开机模式版本号无效');
     if (raw.preparation !== undefined) {
-        const preparation = normalizeBootPreparation(raw.preparation, Number(raw.revision));
+        const preparation = normalizeBootPreparation(raw.preparation, Number(raw.revision ?? 0));
         if (!preparation || preparation.mode !== raw.boot || preparation.enabled !== (raw.bootEnabled !== false))
             throw new Error('开机准备回执无效，原配置已保留');
     }
@@ -377,12 +378,41 @@ export function createBootModeDocument(baseline: BootModeSnapshot): BootModeDocu
     steam.overrides.audioOptimization = { enabled: true };
     return { schema: 1, xboxDefaultsVersion: XBOX_DEFAULTS_VERSION, controllerDefaultsVersion: CONTROLLER_DEFAULTS_VERSION, audioDefaultsVersion: AUDIO_DEFAULTS_VERSION, revision: 0, current: 'global', boot: 'global', bootEnabled: false, global, activeSnapshot, scenes: { xbox, steam, 'xbox-steam': combined }, presets: {} };
 }
-export function normalizeBootModeDocument(raw: unknown, baseline: BootModeSnapshot): BootModeDocument {
-    if (object(raw) && raw.schema !== undefined && raw.schema !== 1)
+export function isRetiredBootModeModule(value: unknown): boolean {
+    return value === 'fan' || value === 'sleep';
+}
+
+export function readBootModeDocumentHeader(raw: unknown): Record<string, unknown> | undefined {
+    if (raw == null) return undefined;
+    if (!object(raw)) throw Error('开机模式配置格式无效，原配置已保留');
+    if (raw.schema === 1) return raw;
+    if (Object.keys(raw).length !== 0)
         throw new Error('开机模式配置版本不受支持，原配置已保留，请使用兼容版本。');
-    if (object(raw) && raw.schema === 1) assertStoredBootDocument(raw);
+    return undefined;
+}
+
+const bootDocumentFields: Record<keyof BootModeDocument, true> = {
+    schema: true, xboxDefaultsVersion: true, controllerDefaultsVersion: true, audioDefaultsVersion: true,
+    revision: true, current: true, boot: true, bootEnabled: true, bootNotice: true, preparation: true,
+    unresolvedGlobal: true, global: true, activeSnapshot: true, scenes: true, presets: true,
+};
+
+/** Only the stored document owns opaque top-level metadata; an editor draft cannot change it. */
+export function retainBootModeDocumentMetadata(document: BootModeDocument, stored: object): void {
+    const isKnown = (key: string) => Object.prototype.hasOwnProperty.call(bootDocumentFields, key);
+    for (const key of Object.keys(document)) if (!isKnown(key)) Reflect.deleteProperty(document, key);
+    for (const [key, value] of Object.entries(stored)) {
+        if (isKnown(key) || key === '__proto__' || key === 'constructor' || key === 'prototype' || value === undefined) continue;
+        Object.defineProperty(document, key, { value: cloneBootValue(value), enumerable: true, writable: true, configurable: true });
+    }
+}
+
+export function normalizeBootModeDocument(saved: unknown, baseline: BootModeSnapshot): BootModeDocument {
+    const raw = readBootModeDocumentHeader(saved);
+    if (raw) assertStoredBootDocument(raw);
     const out = createBootModeDocument(baseline);
-    if (!object(raw) || raw.schema !== 1) return out;
+    if (!raw) return out;
+    retainBootModeDocumentMetadata(out, raw);
     const storedGlobal = object(raw.global) ? raw.global : {};
     const unresolved = BOOT_MODE_MODULES.filter(module => !Object.prototype.hasOwnProperty.call(storedGlobal, module) ||
         (raw.unresolvedGlobal as BootModeModule[] | undefined)?.includes(module));
@@ -473,6 +503,7 @@ export function normalizeBootModeDocument(raw: unknown, baseline: BootModeSnapsh
     // reopening an editor cannot reclassify a pending default as already run.
     out.activeSnapshot = cloneBootValue(baseline);
     Reflect.deleteProperty(out.activeSnapshot, 'fan');
+    Reflect.deleteProperty(out.activeSnapshot, 'sleep');
     for (const [module, value] of Object.entries(active))
         out.activeSnapshot[module as BootModeModule] = mergeBootConfig(baseline[module as BootModeModule], value);
     retireBootControllerSnapshots(out);

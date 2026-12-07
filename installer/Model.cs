@@ -30,6 +30,7 @@ namespace YeMan.Setup {
   public string CoreVersion; public string StartedUtc; public string FinishedUtc; public string Error;
   public string ErrorType,ErrorDetails;public int? ErrorHResult;
   public bool RebootRequired; public string Backup; public string SystemActions = "NOT_RUN";
+  public string LegacyInputArchiveCleanup;
   public List<string> Events = new List<string>();
   public List<string> Warnings = new List<string>();
   public DefenderRecord Defender = new DefenderRecord();
@@ -55,8 +56,21 @@ namespace YeMan.Setup {
  public static class Config {
   public sealed class SettingsPath {public string path;public string backup;}
   public sealed class SettingsBaseline {public int formatVersion;public SettingsPath document;public SettingsPath[] legacyImports;public SettingsPath[] independentUserFiles;}
+  static readonly string[] RequiredSettingsPaths = { @"PowerControl\yeman-settings.json", @"PowerControl\yeman-settings.json.bak" };
+  // Match the package and built-in updater ownership rules independently of the incoming manifest.
+  static readonly System.Text.RegularExpressions.Regex OwnedSettings = new System.Text.RegularExpressions.Regex(
+   @"\APowerControl\\(?:yeman-settings\.json|ui-settings\.json|summon\.json|music_player\.json|performance-schedule\.json|control-config\.json|tdp\.txt|fps-ac\.txt|autofloat\.json|tdp-auto-apply\.json|cpu_profiles\.json|cpu_autostart\.json|cpu_auto_enable\.json|cpu_lock\.json|Sleep\\sleepguard\.json|launch_apps\.json|boot_config\.json|yeman-power-scheme\.json|tray_resident\.json|autoclose\.json|ui-background\\(?:background|dynamic-online|dynamic)\.json|game-custom\.json)(?:\z|\\|\.bak|\.corrupt-|\.before-(?:user-reset|upgrade|auto-recovery|bounded-recovery|backup-replacement)-|\.ymcc-retired-)",
+   System.Text.RegularExpressions.RegexOptions.IgnoreCase|System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+  internal static bool IsUserSettingsPath(string relative,bool protectContainers) {
+   string path=relative.Replace('/','\\');
+   return OwnedSettings.IsMatch(path)||(protectContainers&&(path.Equals("PowerControl",StringComparison.OrdinalIgnoreCase)||path.Equals(@"PowerControl\Sleep",StringComparison.OrdinalIgnoreCase)||path.Equals(@"PowerControl\ui-background",StringComparison.OrdinalIgnoreCase)));
+  }
+  internal static bool IsUserSettingsTarget(string root,string target) {
+   return SafeFiles.Under(target,root)&&IsUserSettingsPath(Path.GetFullPath(target).Substring(Path.GetFullPath(root).TrimEnd('\\').Length+1),false);
+  }
+  internal static void ExcludeUserSettingsPaths(ISet<string> files) { files.ExceptWith(new List<string>(files).FindAll(p=>IsUserSettingsPath(p,true))); }
   public static HashSet<string> MutableProgramPaths(string app) {
-   var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   var paths=new HashSet<string>(RequiredSettingsPaths,StringComparer.OrdinalIgnoreCase);
    string file=Path.Combine(app,@"PowerControl\settings-baseline.json");
    if(!File.Exists(file))return paths;
    var baseline=Json.Read<SettingsBaseline>(File.ReadAllText(file));

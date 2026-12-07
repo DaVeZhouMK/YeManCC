@@ -430,9 +430,14 @@ int main(int argc,char** argv){
     if(argc==2&&std::string(argv[1])=="--current-owned-fallback-descendant"){if(!currentparent::signalFallbackActorEntered(L"YMCC_CURRENT_PARENT_DESC_READY"))return 94;Sleep(30000);return 0;}
     constexpr auto readyId="native.committed-ready-executes-original-rebind-consumer";
     constexpr auto stopFallbackId="native.job-stop-failure-falls-back-to-owned-job-close";
+    constexpr auto offId="native.explicit-off-and-fatal-off-veto-late-wakes";
+    constexpr auto lateExitId="native.late-actual-recovery-callback-after-exit";
+    constexpr auto crashBudgetId="native.crash-budget-cannot-renew-on-recovery-or-unknown";
     const std::string_view selected=argc==3?argv[2]:"";
     const bool all=argc==2;
-    if(!all&&selected!=readyId&&selected!=stopFallbackId)return 64;
+    const bool lifecycleBatch=selected=="native.exit-and-ready-batch";
+    const bool exitPair=lifecycleBatch||selected=="native.exit-off-and-late-callback-pair";
+    if(!all&&!exitPair&&selected!=readyId&&selected!=stopFallbackId&&selected!=offId&&selected!=lateExitId&&selected!=crashBudgetId)return 64;
     using namespace currentparent;
     const auto actualImage=detail::executable();lstrcpynW(currentprobe::image,actualImage.c_str(),32768);
     const auto output=std::filesystem::absolute(argv[1]);std::filesystem::create_directories(output);
@@ -440,15 +445,23 @@ int main(int argc,char** argv){
     cryptoThreadsBefore=threadTable();
     const auto calibration=initializeSharedCryptoForMeasurement();cryptoThreadsAfter=threadTable();Json cases=Json::array();
     const auto test=[&](const char* id,const auto& action){currentprobe::stage=id;try{cases.push_back({{"id",id},{"passed",true},{"measurements",action()}});}catch(const std::exception& e){cases.push_back({{"id",id},{"passed",false},{"error",e.what()}});}std::ofstream(output.parent_path()/"native-progress.json",std::ios::binary)<<cases.dump(2)<<'\n';};
-    if(all){
-        test("native.exit-clears-owned-process-job-worker-event",[&]{return stopAndLate(output/"e",{},false);});
-        test("native.explicit-off-and-fatal-off-veto-late-wakes",[&]{const auto user=stopAndLate(output/"o",{},false),fatal=stopAndLate(output/"f","decky-render-failed",false);return Json{{"userOff",user},{"fatalOff",fatal},{"explicitOffHonored",true},{"fatalOffHonored",true}};});
-        test("native.late-actual-recovery-callback-after-exit",[&]{return stopAndLate(output/"l",{},true);});
-    }
-    if(all||selected==readyId)test(readyId,[&]{return committedReady(output/"p");});
+    constexpr auto exitId="native.exit-clears-owned-process-job-worker-event";
+    if(all)test(exitId,[&]{return stopAndLate(output/"e",{},false);});
+    if(all||exitPair||selected==offId)test(offId,[&]{
+        // The exit case and user OFF use the same producer and arguments.
+        // Validate fatal OFF independently, even if the shared execution failed.
+        const auto fatal=stopAndLate(output/"f","decky-render-failed",false);
+        if(all&&!cases.front().value("passed",false))throw std::runtime_error("shared-user-off-execution-failed");
+        const auto user=all?cases.front().at("measurements"):stopAndLate(output/"o",{},false);
+        Json measurements{{"userOff",user},{"fatalOff",fatal},{"explicitOffHonored",true},{"fatalOffHonored",true}};
+        if(all)measurements["userOffSameRunCase"]=exitId;
+        return measurements;
+    });
+    if(all||exitPair||selected==lateExitId)test(lateExitId,[&]{return stopAndLate(output/"l",{},true);});
+    if(all||lifecycleBatch||selected==readyId)test(readyId,[&]{return committedReady(output/"p");});
     if(all||selected==stopFallbackId)test(stopFallbackId,[&]{return jobCloseFallback(output/"j");});
-    if(all){
-        test("native.crash-budget-cannot-renew-on-recovery-or-unknown",[&]{return crashBudget(output/"b");});
+    if(all||selected==crashBudgetId){
+        test(crashBudgetId,[&]{return crashBudget(output/"b");});
     }
     const auto passed=std::count_if(cases.begin(),cases.end(),[](const Json& row){return row.value("passed",false);});
     const Json report{{"schema","ymcc.current-decky-parent-native.v1"},{"passed",static_cast<std::size_t>(passed)==cases.size()},

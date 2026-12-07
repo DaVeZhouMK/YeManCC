@@ -8,116 +8,160 @@
       "cases": [
         {
           "name": "ready lifecycle has no eager reads or saves",
-          "line": 11
+          "line": 34
         },
         {
           "name": "snapshot exposes continuous performance owner and no old six-tier/core mirror fields",
-          "line": 12
+          "line": 35
         },
         {
           "name": "old game mode/core commands are rejected without a save",
-          "line": 13
+          "line": 36
         },
         {
           "name": "performance patch crosses host relay and saves one shared owner bank",
-          "line": 14
+          "line": 38
+        },
+        {
+          "name": "performance TDP owner receipt does not await diagnostics or record a replay",
+          "line": 39
         },
         {
           "name": "input edit preserves full continuous controls",
-          "line": 15
-        },
-        {
-          "name": "performance source and power generation reject stale writes",
-          "line": 16
-        },
-        {
-          "name": "wake held by native power stays connected read-only then recovers after committed resume",
-          "line": 17
-        },
-        {
-          "name": "global performance owner is exposed when no game is confirmed",
-          "line": 23
-        },
-        {
-          "name": "stop removes observers and late requests cannot save",
-          "line": 24
-        },
-        {
-          "name": "command+ accepts one delivered unchanged control receipt during a monitor refresh",
-          "line": 30
-        },
-        {
-          "name": "slider receipt cannot cross changed ",
-          "line": 44
-        },
-        {
-          "name": "sidebar entry asks shared game owner once and repeated snapshots stay passive",
-          "line": 51
-        },
-        {
-          "name": "sidebar entry recovers an empty cached game through the shared owner and rejects old-game controls",
           "line": 55
         },
         {
+          "name": "performance source and power generation reject stale writes",
+          "line": 56
+        },
+        {
+          "name": "wake held by native power stays connected read-only then recovers after committed resume",
+          "line": 57
+        },
+        {
+          "name": "global performance owner is exposed when no game is confirmed",
+          "line": 122
+        },
+        {
+          "name": "stop removes observers and late requests cannot save",
+          "line": 123
+        },
+        {
+          "name": "command+' accepts one delivered unchanged control receipt during a monitor refresh'",
+          "line": 129
+        },
+        {
+          "name": "'slider receipt cannot cross changed '+name+' during the same refresh race'",
+          "line": 143
+        },
+        {
+          "name": "sidebar entry asks shared game owner once and repeated snapshots stay passive",
+          "line": 150
+        },
+        {
+          "name": "sidebar entry recovers an empty cached game through the shared owner and rejects old-game controls",
+          "line": 154
+        },
+        {
           "name": "an unavailable game refresh does not break the connected read-only sidebar",
-          "line": 60
+          "line": 159
         },
         {
           "name": "same PID and birth with a new native lease rejects an old sidebar receipt without a source notification",
-          "line": 65
+          "line": 164
         },
         {
           "name": "pending shared recognition rejects game-dependent controls while pure monitor and audio remain usable",
-          "line": 70
+          "line": 170
         },
         {
           "name": "unknown versus confirmed empty target cannot authorize a global input write from an old receipt",
-          "line": 80
+          "line": 180
+        },
+        {
+          "name": "global input refuses a stale power receipt across a new public suspend scope",
+          "line": 237
+        },
+        {
+          "name": "edge==='coalesced suspend'?'sidebar writes require the public scope that admitted the request':'same-suspend notification retires old sidebar writes'",
+          "line": 298
+        },
+        {
+          "name": "direct native readback retires the old sidebar scope without a public broadcast",
+          "line": 346
+        },
+        {
+          "name": "a direct pending receipt fences old Ready until current Native admission",
+          "line": 385
+        },
+        {
+          "name": "reentrant?'same-scope reentrant readmission retires the sidebar frame power read':'retired power reads release the sidebar action and original frame lock before a late reply'",
+          "line": 411
+        },
+        {
+          "name": "saved monitor switch waits for the current public scope before applying",
+          "line": 461
         },
         {
           "name": "native target becomes pending during an awaited power read and cancels before the performance write",
-          "line": 84
+          "line": 496
         },
         {
           "name": "readiness-only failure and same-target recovery repaint once per edge without repeated reads or writes",
-          "line": 91
+          "line": 503
         },
         {
-          "name": "in-flight snapshot storm preserves ",
-          "line": 112
+          "name": "'in-flight snapshot storm preserves '+boundary+' freshness'",
+          "line": 615
         },
         {
-          "name": "renderer reattach respects ",
-          "line": 146
+          "name": "snapshot probe does not borrow an ordinary push from retired demand",
+          "line": 715
         },
         {
-          "name": "late native attach cannot replace ",
-          "line": 188
+          "name": "'renderer reattach respects '+boundary+' sidebar demand'",
+          "line": 763
+        },
+        {
+          "name": "'late native attach cannot replace '+boundary",
+          "line": 1023
         },
         {
           "name": "late bridge owner confirmation establishes current native health without adopting the old peer",
-          "line": 223
+          "line": 1058
+        },
+        {
+          "name": "'fan releases a held power read on '+boundary",
+          "line": 1107
+        },
+        {
+          "name": "fan write already sent retains the mirror operation slot across a wake",
+          "line": 1124
+        },
+        {
+          "name": "fan intent accepted by the owner continues across a same-generation notification",
+          "line": 1136
         }
       ],
       "report": "stdout.log",
       "expansions": {
-        "command+ accepts one delivered unchanged control receipt during a monitor refresh": [
+        "command+' accepts one delivered unchanged control receipt during a monitor refresh'": [
           "performance.setControls accepts one delivered unchanged control receipt during a monitor refresh",
           "frame.setField accepts one delivered unchanged control receipt during a monitor refresh"
         ],
-        "slider receipt cannot cross changed ": [
+        "'slider receipt cannot cross changed '+name+' during the same refresh race'": [
           "slider receipt cannot cross changed performance bank during the same refresh race",
           "slider receipt cannot cross changed power source during the same refresh race",
           "slider receipt cannot cross changed power generation during the same refresh race",
           "slider receipt cannot cross changed process birth during the same refresh race"
         ],
-        "in-flight snapshot storm preserves ": [
+        "'in-flight snapshot storm preserves '+boundary+' freshness'": [
           "in-flight snapshot storm preserves ordinary freshness",
           "in-flight snapshot storm preserves source-change freshness",
           "in-flight snapshot storm preserves manual-probe freshness",
           "in-flight snapshot storm preserves reopen freshness"
         ],
-        "renderer reattach respects ": [
+        "'renderer reattach respects '+boundary+' sidebar demand'": [
           "renderer reattach respects explicit-pause sidebar demand",
           "renderer reattach respects pause-during-attach sidebar demand",
           "renderer reattach respects visible sidebar demand",
@@ -125,10 +169,22 @@
           "renderer reattach respects invalid-pause sidebar demand",
           "renderer reattach respects new-peer sidebar demand"
         ],
-        "late native attach cannot replace ": [
+        "'late native attach cannot replace '+boundary": [
           "late native attach cannot replace new-peer-event",
           "late native attach cannot replace disconnect-event",
           "late native attach cannot replace newer-attach"
+        ],
+        "edge==='coalesced suspend'?'sidebar writes require the public scope that admitted the request':'same-suspend notification retires old sidebar writes'": [
+          "sidebar writes require the public scope that admitted the request",
+          "same-suspend notification retires old sidebar writes"
+        ],
+        "reentrant?'same-scope reentrant readmission retires the sidebar frame power read':'retired power reads release the sidebar action and original frame lock before a late reply'": [
+          "retired power reads release the sidebar action and original frame lock before a late reply",
+          "same-scope reentrant readmission retires the sidebar frame power read"
+        ],
+        "'fan releases a held power read on '+boundary": [
+          "fan releases a held power read on same-generation notification",
+          "fan releases a held power read on coalesced suspend and ready"
         ]
       }
     },
@@ -138,27 +194,27 @@
       "cases": [
         {
           "name": "relay waits for authenticated demand",
-          "line": 8
-        },
-        {
-          "name": "relay coalesces source invalidations and does not poll",
           "line": 9
         },
         {
+          "name": "relay coalesces source invalidations and does not poll",
+          "line": 15
+        },
+        {
           "name": "relay rejects unknown and mutation commands in read-only provider",
-          "line": 10
+          "line": 16
         },
         {
           "name": "host read is side-effect free and exposes only continuous performance controls",
-          "line": 12
+          "line": 18
         },
         {
           "name": "host rejects old Decky game mode/core commands",
-          "line": 13
+          "line": 766
         },
         {
           "name": "host stop removes subscriptions and late source changes are inert",
-          "line": 14
+          "line": 767
         }
       ],
       "report": "stdout.log"
@@ -169,297 +225,305 @@
       "cases": [
         {
           "name": "missing bootstrap uses one capped local retry and recovers after a missed native event",
-          "line": 91
+          "line": 235
         },
         {
           "name": "non-loopback bootstrap rejected",
-          "line": 135
+          "line": 315
         },
         {
           "name": "one visible socket requests one snapshot, no idle polling",
-          "line": 136
+          "line": 316
         },
         {
           "name": "hidden/unloaded releases socket and timers",
-          "line": 137
+          "line": 317
         },
         {
           "name": "old view packets ignored after hide",
-          "line": 138
+          "line": 318
         },
         {
           "name": "older revisions do not overwrite fresh state",
-          "line": 139
+          "line": 319
         },
         {
           "name": "malformed snapshot rejects instead of crashing React",
-          "line": 140
+          "line": 491
         },
         {
           "name": "restart run ID disconnects and no mutation replay",
-          "line": 141
+          "line": 1744
         },
         {
           "name": "request freezes identity/generation/revision and args",
-          "line": 142
+          "line": 1845
         },
         {
           "name": "second mutation cannot overlap first",
-          "line": 143
+          "line": 1846
         },
         {
           "name": "timeout never resends a possibly applied action",
-          "line": 144
+          "line": 1847
         },
         {
           "name": "close rejects inflight mutation and reconnect does not replay it",
-          "line": 145
+          "line": 1848
         },
         {
           "name": "silent first connection has finite deadline and reconnect",
-          "line": 146
+          "line": 1849
         },
         {
           "name": "visible sidebar recovers beyond three failures with capped outage backoff",
-          "line": 147
+          "line": 1850
         },
         {
           "name": "hide cancels queued reconnect",
-          "line": 148
+          "line": 1888
         },
         {
           "name": "power not ready rejects changes without send",
-          "line": 149
+          "line": 1889
         },
         {
           "name": "fan requests do not include game identity",
-          "line": 150
+          "line": 1890
         },
         {
           "name": "late native bootstrap event replaces the cold retry immediately without duplicate work",
-          "line": 151
+          "line": 1891
         },
         {
           "name": "same native binding event cannot duplicate live connection",
-          "line": 152
+          "line": 1916
         },
         {
           "name": "new native run cancels old mutation, never replays into new host",
-          "line": 153
+          "line": 1917
         },
         {
           "name": "hidden bootstrap event starts zero sockets",
-          "line": 154
+          "line": 1918
         },
         {
           "name": "late message from closed socket cannot restore connected state",
-          "line": 155
+          "line": 1919
         },
         {
           "name": "connection owns immutable bootstrap identity, not mutable global object",
-          "line": 156
+          "line": 1920
         },
         {
           "name": "port zero and out-of-range bootstrap are rejected",
-          "line": 157
+          "line": 1921
         },
         {
           "name": "Steam runtime ID getter runs once per demand, not per render or timer",
-          "line": 158
+          "line": 1922
         },
         {
           "name": "Steam runtime getter failure cannot prevent Fan snapshot connection",
-          "line": 159
+          "line": 1923
         },
         {
           "name": "slider accepts only the exact rendered snapshot",
-          "line": 160
+          "line": 1924
         },
         {
           "name": "slider rendered revision change rejects before sending any mutation",
-          "line": 161
+          "line": 1925
+        },
+        {
+          "name": "TDP terminal diagnostic only follows the sent current operation",
+          "line": 1926
         },
         {
           "name": "slider game identity cannot migrate to a different foreground game",
-          "line": 162
+          "line": 2005
         },
         {
           "name": "failed action notice survives confirmed unchanged-state snapshot without retrying",
-          "line": 163
+          "line": 2006
         },
         {
           "name": "failed action notice cannot leak into another game or hidden/reopened session",
-          "line": 164
+          "line": 2007
         },
         {
           "name": "monitor accepts one boolean intent without requiring a game or fan permission",
-          "line": 165
+          "line": 2008
         },
         {
           "name": "monitor never sends without state/permission or with invented parameters",
-          "line": 166
+          "line": 2009
         },
         {
           "name": "malformed monitor state/permission terminates the session safely",
-          "line": 167
+          "line": 2010
         },
         {
           "name": "monitor timeout requests fresh state and never replays the intent",
-          "line": 168
+          "line": 2011
         },
         {
           "name": "connection test needs its own fresh native reply and never emits a mutation",
-          "line": 169
+          "line": 2012
         },
         {
           "name": "connection test cannot mistake unconfirmed or not-ready replies for success",
-          "line": 170
+          "line": 2013
         },
         {
           "name": "connection test timeout does not replay or block business controls",
-          "line": 171
+          "line": 2014
         },
         {
           "name": "hiding disposes the connection test and consumes late responses",
-          "line": 172
+          "line": 2015
         },
         {
           "name": "connection test reconnects existing binding without replaying writes",
-          "line": 173
+          "line": 2016
         },
         {
           "name": "trainer open requires a confirmed ready entry, not a missing or pending snapshot",
-          "line": 174
+          "line": 2017
         },
         {
           "name": "trainer request sends only open intent and exact current-game admission identity",
-          "line": 177
+          "line": 2020
         },
         {
           "name": "trainer-only pending state keeps existing game controls available and refuses a second launch",
-          "line": 180
+          "line": 2023
         },
         {
           "name": "malformed trainer states and private paths are rejected before UI sees them",
-          "line": 183
+          "line": 2026
         },
         {
           "name": "available trainer without a current game is an invalid snapshot",
-          "line": 186
+          "line": 2029
         },
         {
           "name": "trainer open rejects alternate actions and supplied file paths without sending",
-          "line": 187
+          "line": 2030
         },
         {
           "name": "trainer intent timeout refreshes state and never repeats the launch",
-          "line": 188
+          "line": 2031
         },
         {
           "name": "wallpaper passive demand does not own HUD traffic or business snapshots",
-          "line": 189
+          "line": 2032
         },
         {
           "name": "HUD and wallpaper independently release one shared connection",
-          "line": 190
+          "line": 2033
         },
         {
           "name": "a busy observer rebind cannot forward an old write into the replacement broker",
-          "line": 193
+          "line": 2036
         },
         {
           "name": "an old send throwing after rebind cannot close the new healthy broker",
-          "line": 196
+          "line": 2039
         },
         {
           "name": "a timeout observer rebind cannot send the old run snapshot request through a new broker",
-          "line": 199
+          "line": 2042
         },
         {
           "name": "a timeout observer hiding the last page cannot restart paused passive snapshot demand",
-          "line": 202
+          "line": 2045
         },
         {
           "name": "hiding during busy admission preserves one accepted write until its reply",
-          "line": 205
+          "line": 2048
         },
         {
-          "name": "failed hidden pause recovers ",
-          "line": 211
+          "name": "'failed hidden pause recovers '+consumer+' transport without replaying an uncertain action'",
+          "line": 2054
+        },
+        {
+          "name": "hiding before OPEN does not restart the shared transport",
+          "line": 2072
         },
         {
           "name": "hidden restored snapshot pause failure creates one recovery despite repeated stale packets",
-          "line": 229
+          "line": 2115
         },
         {
           "name": "OPEN wallpaper context without response times out and recovers without replay",
-          "line": 244
+          "line": 2132
         },
         {
-          "name": "correlated ",
-          "line": 247
+          "name": "'correlated '+type+' response settles context transport even when disabled or empty'",
+          "line": 2172
         },
         {
           "name": "context deadline is armed before synchronous socket response",
-          "line": 250
+          "line": 2175
         },
         {
           "name": "HUD snapshot uncorrelated ready wrong seq app and malformed status cannot cancel context deadline",
-          "line": 253
+          "line": 2178
         },
         {
           "name": "newest context owns reply while repeated demand never postpones unanswered deadline",
-          "line": 256
+          "line": 2181
         },
         {
           "name": "already queued expired context callback cannot revoke a later acknowledged generation",
-          "line": 259
+          "line": 2184
         },
         {
-          "name": "context deadline cleanup at ",
-          "line": 262
+          "name": "'context deadline cleanup at '+boundary+' ignores a late callback'",
+          "line": 2187
         },
         {
           "name": "a stale hidden context cannot cancel a newer visible context deadline",
-          "line": 273
+          "line": 2198
         },
         {
           "name": "local context serialization failure does not arm a transport deadline",
-          "line": 276
+          "line": 2201
         },
         {
           "name": "context send exception clears its deadline and keeps only original recovery",
-          "line": 279
+          "line": 2204
         },
         {
           "name": "wallpaper timeout never replays an uncertain business write",
-          "line": 282
+          "line": 2262
         },
         {
           "name": "YMCC restart while both views are hidden reacquires current state without an old write",
-          "line": 288
+          "line": 2269
         },
         {
           "name": "background outage survives capped failures and missed native restart notification",
-          "line": 321
+          "line": 2302
         },
         {
           "name": "24 mixed restart cycles fence silent connections old replies deadlines and duplicate edges",
-          "line": 340
+          "line": 2367
         }
       ],
       "report": "artifacts/validation/MIRROR-CLIENT-SELFTEST.json",
       "expansions": {
-        "failed hidden pause recovers ": [
+        "'failed hidden pause recovers '+consumer+' transport without replaying an uncertain action'": [
           "failed hidden pause recovers hud transport without replaying an uncertain action",
           "failed hidden pause recovers wallpaper transport without replaying an uncertain action",
           "failed hidden pause recovers updater transport without replaying an uncertain action"
         ],
-        "correlated ": [
+        "'correlated '+type+' response settles context transport even when disabled or empty'": [
           "correlated wallpaper response settles context transport even when disabled or empty",
           "correlated wallpaper-ready response settles context transport even when disabled or empty"
         ],
-        "context deadline cleanup at ": [
+        "'context deadline cleanup at '+boundary+' ignores a late callback'": [
           "context deadline cleanup at hide ignores a late callback",
           "context deadline cleanup at wallpaper-off ignores a late callback",
           "context deadline cleanup at close ignores a late callback",
@@ -474,31 +538,43 @@
       "cases": [
         {
           "name": "ordinary snapshot may reuse a cache, fresh probe forces a native read and correlated reply",
-          "line": 14
+          "line": 42
         },
         {
           "name": "a second test has a distinct correlation and does not acknowledge an older request",
-          "line": 15
+          "line": 43
         },
         {
           "name": "invalid probe identifiers never read state or send a fabricated confirmation",
-          "line": 16
+          "line": 44
         },
         {
           "name": "pause is not a test and ends demand",
-          "line": 17
+          "line": 45
         },
         {
           "name": "existing Steam restoration is confined to enabled Decky and validates identity/mode",
-          "line": 21
+          "line": 101
         },
         {
           "name": "watch recovery wakes the owning worker without joining itself or granting Steam startup",
-          "line": 22
+          "line": 133
         },
         {
           "name": "startup attachment returns initialization without opening business writes and ready reattaches the same peer",
-          "line": 23
+          "line": 139
+        },
+        {
+          "name": "host rejection reports bounded scalar evidence without accepting stale snapshot or write",
+          "line": 146
+        },
+        {
+          "name": "proven elevated desktop refusal keeps its specific UI reason ahead of stale recovery status",
+          "line": 147
+        },
+        {
+          "name": "global recovery exhaustion uses the existing manual status without granting repair",
+          "line": 152
         }
       ],
       "report": "artifacts/validation/CONNECTION-PROBE-SELFTEST.json"
@@ -519,9 +595,9 @@
     "native/decky_sidebar_runtime.h",
     "native/main.cpp",
     "src/App.vue",
-    "src/bridge/bootModeModel.ts",
     "src/bridge/bootModeSharedShortcuts.ts",
     "src/bridge/controllerPersona.ts",
+    "src/bridge/cpuProfiles.ts",
     "src/bridge/deckyFanActions.ts",
     "src/bridge/deckyFrameActions.ts",
     "src/bridge/deckyGameActions.ts",
@@ -534,17 +610,23 @@
     "src/bridge/deckyMonitorActions.ts",
     "src/bridge/deckyPerformanceActions.ts",
     "src/bridge/deckyProfileActions.ts",
+    "src/bridge/deckySidebar.ts",
     "src/bridge/deckySpeedActions.ts",
     "src/bridge/deckyTouchpadActions.ts",
     "src/bridge/deckyTrainerActions.ts",
     "src/bridge/frameRateLimits.ts",
     "src/bridge/frameRateModel.ts",
     "src/bridge/fxSound.ts",
+    "src/bridge/gameCorePolicy.ts",
+    "src/bridge/gameCustomProfileTarget.ts",
     "src/bridge/gameInputOverride.ts",
     "src/bridge/gamePolicyHysteresis.ts",
+    "src/bridge/gamePolicyRuntime.ts",
+    "src/bridge/gameSteamContextModel.ts",
     "src/bridge/gamedetect.ts",
     "src/bridge/gyroPresetModel.ts",
     "src/bridge/losslessScaling.ts",
+    "src/bridge/losslessProgramState.ts",
     "src/bridge/monitorCoreTiles.ts",
     "src/bridge/monitorFrameTime.ts",
     "src/bridge/monitorHudFpsVisibility.ts",
@@ -553,9 +635,10 @@
     "src/bridge/monitorOutput.ts",
     "src/bridge/monitorNativeDemand.ts",
     "src/bridge/monitorSnapshotSignals.ts",
-    "src/bridge/inputApplicationReceipt.ts",
     "src/bridge/performanceControls.ts",
     "src/bridge/performanceSchedule.ts",
+    "src/bridge/powerLifecycleState.ts",
+    "src/bridge/powerResume.ts",
     "src/bridge/quickActionLock.ts",
     "src/bridge/screenTouchpadDefaults.ts",
     "src/bridge/screenTouchpads.ts",
@@ -580,8 +663,8 @@
       "suite": "host",
       "source": "src/bridge/deckyMirrorHost.ts",
       "function": "startDeckyMirrorHost.return.ready",
-      "from": "ready() {hostReady = true; updaterHost.ready(); relay.invalidate();attach();}",
-      "to": "ready() {hostReady = false; updaterHost.ready(); relay.invalidate();attach();}",
+      "from": "ready() {if(ended)return;if(!hostReady){startupPhase('ready');hostReady=true;updaterHost.ready();relay.invalidateFresh(true);}attach();}",
+      "to": "ready() {if(ended)return;if(!hostReady){startupPhase('ready');hostReady=false;updaterHost.ready();relay.invalidateFresh(true);}attach();}",
       "expectedName": "snapshot exposes continuous performance owner and no old six-tier/core mirror fields",
       "expectedLine": 12
     },
@@ -590,10 +673,47 @@
       "suite": "host",
       "source": "src/bridge/deckyMirrorHost.ts",
       "function": "startDeckyMirrorHost.return.stop",
-      "from": "stop() { ended = true; updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); stopRequests(); stopPeers(); relay.dispose(); }",
-      "to": "stop() { ended = true; updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); stopRequests(); stopPeers(); }",
+      "from": "stop() { ended = true;gameSteamDisplayVisible=false;retireGameSteamDisplay(); updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); monitorActions.stop(); stopRequests(); stopPeers(); relay.dispose(); }",
+      "to": "stop() { ended = true;gameSteamDisplayVisible=false;retireGameSteamDisplay(); updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); monitorActions.stop(); stopRequests(); stopPeers(); }",
       "expectedName": "stop removes observers and late requests cannot save",
       "expectedLine": 24
     }
-  ]
+  ],
+  "bundleInputs": {
+    "src/bridge/settingsRepository.ts": [
+      "PowerControl/settings-baseline.json",
+      "src/bridge/api.ts",
+      "src/bridge/bootModeGlobalPreferences.ts",
+      "src/bridge/bootModeSharedShortcuts.ts",
+      "src/bridge/controllerPersona.ts",
+      "src/bridge/hcInputUtils.ts",
+      "src/bridge/inputConfigHash.ts",
+      "src/bridge/inputStartupPolicy.ts",
+      "src/bridge/ipc.ts",
+      "src/bridge/quickAppDefaults.ts",
+      "src/bridge/settingsBaseline.ts",
+      "src/bridge/settingsRepository.ts",
+      "src/bridge/settingsSnapshot.ts",
+      "src/bridge/steamInstallationFacts.ts",
+      "src/bridge/virtualOutputStatus.ts",
+      "src/bridge/virtualTargetPolicy.ts",
+      "src/bug-report/availability.ts",
+      "src/bug-report/classify.ts",
+      "src/bug-report/client.ts",
+      "src/bug-report/endpoint.mjs",
+      "src/bug-report/queue.ts",
+      "src/bug-report/rules.json",
+      "src/bug-report/wire-values.json",
+      "src/version.ts"
+    ],
+    "src/bridge/monitorHudModel.ts": [
+      "src/bridge/monitorCoreTiles.ts",
+      "src/bridge/monitorFrameTime.ts",
+      "src/bridge/monitorHudFpsVisibility.ts",
+      "src/bridge/monitorHudFreshness.ts",
+      "src/bridge/monitorHudModel.ts",
+      "src/bridge/monitorNativeDemand.ts",
+      "src/bridge/monitorSnapshotSignals.ts"
+    ]
+  }
 }

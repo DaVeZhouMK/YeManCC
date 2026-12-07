@@ -191,8 +191,12 @@ function mount(reason = 'mount') {
         current = next;
         retireContext(true);
         if (state.value.sampling) editor.cancelCenter();
+        if (next) editor.recheckObservation(() => next === scope());
       }
-    }, {observeNotificationSequence: true, observeSuspendSerial: true});
+    }, {observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck: value => {
+      const confirmed = scope(value);
+      if (confirmed) editor.recheckObservation(() => confirmed === scope());
+    }});
   }
   void editor.mount(reason);
 }

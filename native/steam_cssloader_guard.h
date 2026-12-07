@@ -555,7 +555,9 @@ class Runtime {
                     // Reading can overlap exit/disable. Never accept a stale read
                     // or let a notification authorize a different Steam process.
                     if (!allowed()) { modeWindow.reset(); continue; }
-                    const bool entered = delivered ? modeWindow.confirmed(GetTickCount64(), mode) : modeWindow.finish(GetTickCount64(), mode);
+                    bool documentReplaced = false;
+                    const bool entered = delivered ? modeWindow.confirmed(GetTickCount64(), mode, &documentReplaced) :
+                        modeWindow.finish(GetTickCount64(), mode, &documentReplaced);
                     if (mode.mode == UiMode::Desktop && awaitingResumeDesktop()) {
                         if (delivered && !mode.timing.publishedTick) {
                             // The ordinary Desktop notification has no Ready
@@ -589,7 +591,7 @@ class Runtime {
                                     delivered && sameScope ? mode.enqueuedTick : 0, GetTickCount64()};
                             }
                             // This edge immediately enters the bounded guard probe below.
-                            publish(link, session, "applying", "bigpicture-entered", 0, 0, false, handoff, false);
+                            publish(link, session, "applying", documentReplaced ? "bigpicture-document-replaced" : "bigpicture-entered", 0, 0, false, handoff, false);
                         }
                     }
                 }

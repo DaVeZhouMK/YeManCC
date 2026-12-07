@@ -4,7 +4,9 @@ import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {spawnSync} from 'node:child_process';
 import {lockBundledNodeTools,classifyBundledInput} from '../bundled-node-tool-authority.mjs';
-const [repoRoot,evidenceDir]=process.argv.slice(2);
+import {validateBackgroundBehavior} from './index.mjs';
+const [repoRoot,evidenceDir,...extra]=process.argv.slice(2);
+if(!repoRoot||!evidenceDir||extra.length)throw Error('Expected repository root and evidence directory or --behavior-stdout');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const require=createRequire(path.join(repoRoot,'package.json'));
 let authority,esbuild;
@@ -40,6 +42,37 @@ const plugin={name:'background-reviewed-io-and-exact-inputs',setup(build){
 }};
 const result={schemaVersion:1,status:'FAIL',stage:'compile-actual-product',sourceChanges:[],sourceHashes:[],compiledInputs:[],bundles:[],checks:[],inputConsumerStateFeedback:[],executedProductModules:[],remainingGaps:['Full App.vue media element rendering is not executed; existing UI bindings are source references only.','Native C++ test executes extracted production functions with isolated paths/settings, not production IPC or an installed application.','No desktop wallpaper, user settings, real process identification, network or physical sleep performed.'],safety:{appStarted:false,hostStarted:false,desktopWallpaperChanged:false,userConfigurationRead:false}};
 function execute(file,args,options={}){const response=spawnSync(file,args,{cwd:repoRoot,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2*1024*1024,...options});return {exitCode:response.status,timedOut:response.error?.code==='ETIMEDOUT',errorCode:response.error?.code??null,stdout:response.stdout??'',stderr:response.stderr??''};}
+if(evidenceDir==='--behavior-stdout'){
+ try{
+  authority=lockBundledNodeTools(repoRoot);
+  esbuild=require(authority.compilerEntry);
+  if(esbuild.version!==authority.compilerVersion)throw Error('BACKGROUND_COMPILER_VERSION_MISMATCH');
+  const built=await esbuild.build({absWorkingDir:repoRoot,entryPoints:[`${tool}/behavior-fixture.ts`],
+   bundle:true,write:false,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:[plugin]});
+  const bundle=built.outputFiles[0].contents;
+  const behavior=execute(process.execPath,['--input-type=module','-'],{input:bundle});
+  const lines=behavior.stdout.split(/\r?\n/).filter(line=>line.startsWith('BACKGROUND_BEHAVIOR_RECEIPT '));
+  if(lines.length!==1){
+   console.log(JSON.stringify({status:'FAIL',scope:'frontend-behavior-only',issues:['BACKGROUND_STDOUT_BEHAVIOR_INCOMPLETE'],
+    exitCode:behavior.exitCode,timedOut:behavior.timedOut,errorCode:behavior.errorCode,stderr:behavior.stderr.slice(0,2048)}));
+   process.exitCode=1;
+  }else{
+   const receipt=JSON.parse(lines[0].slice('BACKGROUND_BEHAVIOR_RECEIPT '.length));
+   const issues=validateBackgroundBehavior({exitCode:behavior.exitCode,timedOut:behavior.timedOut,checks:receipt.checks,safety:receipt.safety});
+   if(receipt.schemaVersion!==1||receipt.status!=='PASS'||behavior.errorCode)issues.push('BACKGROUND_STDOUT_BEHAVIOR_FAILED');
+   const inputs=[...loadedInputs.values()].sort((a,b)=>a.path.localeCompare(b.path));
+   const changed=[...inputs.filter(row=>sha(fs.readFileSync(path.join(repoRoot,row.path)))!==row.sha256),
+    ...[...loadedTools.values()].filter(row=>sha(fs.readFileSync(row.path))!==row.sha256)];
+   if(changed.length)issues.push('BACKGROUND_STDOUT_COMPILED_INPUT_CHANGED');
+   const status=issues.length?'FAIL':'PASS';
+   console.log(JSON.stringify({status,scope:'frontend-behavior-only',issues,bundleSha256:sha(bundle),
+    toolGraphSha256:authority.graphSha256,inputs,receipt}));
+   if(issues.length)process.exitCode=1;
+  }
+ }catch(error){
+  console.error(String(error.code??error.message));process.exitCode=1;
+ }
+}else{
 try{
  authority=lockBundledNodeTools(repoRoot);
  result.bundledToolAuthority=authority;
@@ -67,7 +100,7 @@ try{
  result.behavior={exitCode:behavior.exitCode,timedOut:behavior.timedOut,receipt};
  result.checks=receipt.checks??[];result.inputConsumerStateFeedback=result.checks.map(x=>({id:x.id,...x.inputConsumerStateFeedback}));
  result.executedProductModules=receipt.executedProductModules??[];
- if(behavior.exitCode!==0||receipt.status!=='PASS'||result.checks.length!==21||result.checks.some(x=>x.status!=='PASS'))throw Object.assign(Error('Formal background consumer assertions failed'),{code:'BACKGROUND_BEHAVIOR_FAILED'});
+ if(behavior.exitCode!==0||receipt.status!=='PASS'||result.checks.length!==22||result.checks.some(x=>x.status!=='PASS'))throw Object.assign(Error('Formal background consumer assertions failed'),{code:'BACKGROUND_BEHAVIOR_FAILED'});
  result.stage='original-native-tests';
  const nativeOutput=path.join(evidenceDir,'native');
  const originalNativeSource=fs.readFileSync(path.join(repoRoot,'tools/default_background_selftest.mjs'),'utf8');
@@ -104,7 +137,7 @@ try{
  result.originalNative={status:native.exitCode===0&&!native.errorCode&&Number(match?.[1])>=12?'PASS':'FAIL',exitCode:native.exitCode,timedOut:native.timedOut,checks:Number(match?.[1]??0),scope:'behavioral-mock',actualConsumer:'reviewed derived wrapper reuses original default_background_selftest.mjs production C++ extraction and isolated behavior; current UI anchor and explicit SDK compiler environment',sourceContractOnly:['UI path text','optional native virtual-host mapping']};
  result.stage='verify-exact-compiled-inputs';
  result.changedCompiledInputs=result.compiledInputs.filter(item=>sha(fs.readFileSync(path.join(repoRoot,item.path)))!==item.sha256);
- result.status=result.originalDynamic.status==='PASS'&&result.originalNative.status==='PASS'&&behavior.exitCode===0&&receipt.status==='PASS'&&result.checks.length===21&&result.checks.every(x=>x.status==='PASS')&&result.changedCompiledInputs.length===0?'PASS':'FAIL';
+ result.status=result.originalDynamic.status==='PASS'&&result.originalNative.status==='PASS'&&behavior.exitCode===0&&receipt.status==='PASS'&&result.checks.length===22&&result.checks.every(x=>x.status==='PASS')&&result.changedCompiledInputs.length===0?'PASS':'FAIL';
  result.compatibility={schemaVersion:1,status:result.status==='PASS'?'PASS':'FAIL',hcRuntimeRequired:false,
   requiredExports:['backgroundGet','backgroundInstall','backgroundClear','dynamicBackgroundGet','dynamicBackgroundInstallUrl','dynamicBackgroundInstallOnline','dynamicBackgroundClear','getBackgroundOpacity','setBackgroundOpacity','getBackgroundBlur','setBackgroundBlur','notifyBackgroundChanged','nextLowBatteryStatic','shouldSkipVideoReconcile','refreshDynamicBackground','getDynamicBackgroundState'],
   nativeConsumers:['default_background_state','background_state','ipc background.clear lambda'],
@@ -115,6 +148,4 @@ try{
 fs.writeFileSync(path.join(evidenceDir,'worker-result.json'),JSON.stringify(result,null,2));
 console.log(JSON.stringify({status:result.status,stage:result.stage,checks:result.checks.length,failure:result.failure??null}));
 process.exitCode=result.status==='PASS'?0:1;
-
-
-
+}

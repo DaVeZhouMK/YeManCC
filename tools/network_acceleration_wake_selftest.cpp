@@ -8,17 +8,20 @@
 #include <string_view>
 #include "../deps/json/json.hpp"
 #include "../native/sleep_power_state.h"
+#include "../native/sleep_power_revocation.h"
 
 namespace fspath = std::filesystem;
 using nlohmann::json;
 static unsigned long long fixtureGeneration = 10;
-static std::uint64_t fixtureSerial = 0, fixtureSequence = 0;
+static std::uint64_t fixtureSerial = 0, fixtureSequence = 0, fixtureRevision = 0;
+static ymcc::sleeppower::RevocationMirrors fixturePowerRevocations;
 static std::atomic<bool> g_exitRequested{false};
 static bool fixtureAdmitted = true, fixtureTaskEnabled = true, closeBeforeSubmit = false;
 static bool fixtureTaskReadable = true, closeDuringTaskRead = false;
 static bool blockInsideSubmit = false, runResult = true;
 static bool fixtureReadable = true, advanceOnProcessRead = false, advanceOnRun = false;
 static bool advanceOnTaskRead = false, advanceBeforeRun = false, notifyOnProcessRead = false;
+static bool revokeOnTaskRead = false, revokeOnProcessRead = false, revokeBeforeRun = false, republishOnProcessRead = false;
 static unsigned calls = 0;
 static std::optional<bool> fixtureRunning = false;
 static fspath::path g_updateAccelPath;
@@ -31,22 +34,29 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* result
     result->generation = fixtureGeneration;
     result->suspendSerial = fixtureSerial;
     result->observedNotificationSequence = fixtureSequence;
+    result->publicationRevision = fixtureRevision;
     result->flags = kKnown | (fixtureAdmitted ? kHardwareAllowed : kNotificationPending);
     return 1;
 }
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& captured) noexcept {
     return ymcc::sleeppower::powerCurrent(&readSharedSystemPower, captured);
 }
+[[maybe_unused]] static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& captured) noexcept {
+    return fixturePowerRevocations.observe(&readSharedSystemPower, captured);
+}
 static void appendNativeLifecycleLog(const char*, const json&) {}
 static auto readUpdateAccelRunning(int) {
     if (closeBeforeSubmit) fixtureAdmitted = false;
     if (advanceOnProcessRead) ++fixtureSerial;
     if (notifyOnProcessRead) ++fixtureSequence;
+    if (revokeOnProcessRead) { fixturePowerRevocations.revoke(); ++fixtureRevision; }
+    if (republishOnProcessRead) ++fixtureRevision;
     return fixtureRunning;
 }
 static bool networkAccelerationWakeTaskEnabled(bool& result) {
     if (closeDuringTaskRead) fixtureAdmitted = false;
     if (advanceOnTaskRead) ++fixtureSerial;
+    if (revokeOnTaskRead) { fixturePowerRevocations.revoke(); ++fixtureRevision; }
     result = fixtureTaskEnabled;
     return fixtureTaskReadable;
 }
@@ -64,9 +74,12 @@ static bool networkAccelerationWakeSubmit(unsigned long long) {
 static bool networkAccelerationWakeSubmit(unsigned long long, bool& deferred) {
     if (blockInsideSubmit) { deferred = true; return false; }
 #else
-static bool networkAccelerationWakeSubmit(const ymcc::sleeppower::SharedPowerV1& captured, bool& deferred) {
+static bool networkAccelerationWakeSubmit(const ymcc::sleeppower::SharedPowerV1& captured,
+    const NetworkAccelerationWakeCancellation& cancellation, bool& deferred, bool& attempted) {
     if (advanceBeforeRun) ++fixtureSerial;
-    if (blockInsideSubmit || !sharedPowerLifecycleCurrent(captured)) { deferred = true; return false; }
+    if (revokeBeforeRun) { fixturePowerRevocations.revoke(); ++fixtureRevision; }
+    if (blockInsideSubmit || !networkAccelerationWakeCurrent(captured, cancellation)) { deferred = true; return false; }
+    attempted = true;
 #endif
     ++calls;
     if (advanceOnRun) ++fixtureSerial;
@@ -88,7 +101,7 @@ static auto checkedGeneration() {
 #endif
 }
 static void reset() {
-    fixtureGeneration=10; fixtureSerial=0; fixtureSequence=0; g_exitRequested=false;
+    fixtureGeneration=10; fixtureSerial=0; fixtureSequence=0; fixtureRevision=0; g_exitRequested=false;
 #if defined(YMCC_NETWORK_ACCEL_WAKE_OLD) || defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
     g_networkAccelerationWakeChecked=9;
 #else
@@ -98,6 +111,7 @@ static void reset() {
     fixtureTaskReadable=true; closeDuringTaskRead=false;
     fixtureReadable=true; advanceOnProcessRead=false; advanceOnRun=false;
     advanceOnTaskRead=false; advanceBeforeRun=false; notifyOnProcessRead=false;
+    revokeOnTaskRead=false; revokeOnProcessRead=false; revokeBeforeRun=false; republishOnProcessRead=false;
     runResult=true; calls=0; fixtureRunning=false;
 }
 static void expect(const char* reason, unsigned launches, unsigned long long selected=10, std::uint64_t serial=0) {
@@ -108,6 +122,8 @@ static void expect(const char* reason, unsigned launches, unsigned long long sel
         check(result["generation"]==selected&&result["ok"]==false&&result["submitted"]==false,"typed proof");
 #if !defined(YMCC_NETWORK_ACCEL_WAKE_OLD) && !defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
     check(result["generation"]==selected && result["suspendSerial"]==serial,"reply scope");
+    if (std::string_view(reason)=="launch-request-failed")
+        check(result["submitted"]==true && result["ok"]==false,"failed Run still crossed submission boundary");
 #endif
 }
 
@@ -187,13 +203,23 @@ int main(int argc, char** argv) {
             auto invalid=args; invalid["notificationSequence"]=sequence; checkInvalid(invalid);
         }
         expect("launch-request-accepted",1);
+        for (auto revoke : {&revokeOnTaskRead, &revokeOnProcessRead, &revokeBeforeRun}) {
+            reset(); *revoke=true;
+            expect("power-deferred-before-launch",0);
+            check(fixtureAdmitted && fixtureSerial==0 && fixtureSequence==0 && checkedGeneration()==9,
+                "hidden same-scope revocation leaves no Run and no spent check");
+            *revoke=false;
+            expect("launch-request-accepted",1); expect("already-checked",1);
+        }
+        reset(); republishOnProcessRead=true;
+        expect("launch-request-accepted",1); expect("already-checked",1);
 #endif
         reset(); fixtureReadable=false; expect("power-deferred-before-launch",0);
         fixtureReadable=true; expect("launch-request-accepted",1);
         reset(); advanceOnRun=true; runResult=false; expect("launch-request-failed",1);
         advanceOnRun=false; runResult=true; expect("stale-or-suspended",1);
         expect("launch-request-accepted",2,10,1);
-        std::cout << "network acceleration native decision: 23 cases passed\n";
+        std::cout << "network acceleration native decision checks passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;

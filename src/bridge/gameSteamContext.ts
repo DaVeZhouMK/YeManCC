@@ -7,7 +7,7 @@ export type {GameSteamTarget,GameSteamGame,GameSteamObservation,GameSteamContext
 export interface GameSteamContextReaderDeps {
   getGame(): GameTargetIdentity | null;
   isGameCurrent(game: GameTargetIdentity): boolean;
-  invoke<T>(command: string, args: { expectedGame: GameSteamTarget }, options?: { signal?: AbortSignal }): Promise<T>;
+  invoke<T>(command: string, args: { expectedGame: GameSteamTarget }, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T>;
   subscribeInvalidation?(callback: () => void): () => void;
 }
 export interface GameSteamContextReader {
@@ -85,7 +85,7 @@ export function createGameSteamContextReader(deps: GameSteamContextReaderDeps): 
         let result: GameSteamContext;
         if (disposed || cancellation.signal.aborted || epoch !== admittedEpoch || !current(captured)) return unknown(current(captured) ? game : null, 'request-invalidated');
         try {
-          result = decode(await deps.invoke<unknown>(command, { expectedGame: { ...captured } }, { signal: cancellation.signal }), captured);
+          result = decode(await deps.invoke<unknown>(command, { expectedGame: { ...captured } }, { signal: cancellation.signal, timeoutMs: 3000 }), captured);
         } catch { result = unknown(game, 'context-query-failed'); }
         const stillCurrent = current(captured);
         if (!stillCurrent) return unknown(null, 'game-context-changed');

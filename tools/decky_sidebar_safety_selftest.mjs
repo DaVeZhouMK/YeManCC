@@ -30,8 +30,15 @@ check('ordinary and startup bridge writes retain provenance and legacy ordinary 
  const wake={exports:{}};
  const facts={exports:{}};
  vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/steamInstallationFacts.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:facts,exports:facts.exports});
- vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/api.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:wake,exports:wake.exports,Error,require:name=>{if(name==='./bootModeGlobalPreferences')return preferences.exports;if(name==='./steamInstallationFacts')return facts.exports;assert.equal(name,'./ipc');return {invoke:(...v)=>{calls.push(v);return Promise.resolve(true);}};}});
- const powerAdmission={expectedPowerGeneration:12,expectedPowerNotificationSequence:4};
+ vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/api.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:wake,exports:wake.exports,Error,require:name=>{
+  if(name==='./bootModeGlobalPreferences')return preferences.exports;
+  if(name==='./steamInstallationFacts')return facts.exports;
+  if(name==='./powerLifecycleState')return {}; // This contract supplies an explicit admission, not a power source.
+  if(name==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:true};
+  if(name==='../bug-report/client')return {captureBug:()=>assert.fail('Unexpected bug report during wake preference write')};
+  assert.equal(name,'./ipc');return {invoke:(...v)=>{calls.push(v);return Promise.resolve(true);}};
+ }});
+ const powerAdmission={expectedPowerGeneration:12,expectedPowerNotificationSequence:4,powerPublicationRevision:7};
  await wake.exports.wakePassword.set(true,{powerAdmission});await wake.exports.wakePassword.set(false,{origin:'boot-mode',powerAdmission});
  const recovery={exports:{}};
  vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/sleepRecovery.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:recovery,exports:recovery.exports,Error,require:name=>{if(name==='./bootModeGlobalPreferences')return preferences.exports;assert.equal(name,'./ipc');return {isNativeRuntime:true,invoke:(...v)=>{calls.push(v);return Promise.resolve(true);}};}});

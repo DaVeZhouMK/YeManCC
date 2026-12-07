@@ -25,6 +25,7 @@ public:
     static Session open(const std::wstring& absolutePath,const std::string& machineBinding){return Session(absolutePath,machineBinding,RecordRole::ReturnLedger);}
     static Session openPsWitness(const std::wstring& absolutePath,const std::string& machineBinding){return Session(absolutePath,machineBinding,RecordRole::PsWitness);}
     static Session openPsLegacyFence(const std::wstring& absolutePath,const std::string& machineBinding){return Session(absolutePath,machineBinding,RecordRole::PsLegacyFence);}
+    static Session openEliteWitness(const std::wstring& absolutePath,const std::string& machineBinding){return Session(absolutePath,machineBinding,RecordRole::EliteWitness);}
     ~Session()=default;
     Session(const Session&)=delete;
     Session& operator=(const Session&)=delete;
@@ -62,6 +63,48 @@ public:
     }
     bool attachAcceptedPsPin(std::uint64_t expectedRevision,const Origin& exactOrigin,const AcceptedPsPin& pin){
         return update([&](Record& candidate,std::string& error){return targetReturn::attachAcceptedPsPin(*record_,expectedRevision,exactOrigin,pin,candidate,&error);});
+    }
+    bool saveEliteCreateProof(const Record& ledger,const Origin& origin,const eliteWitness::CreateProof& proof){
+        return update([&](Record& candidate,std::string& error){
+            const auto& current=*record_;
+            if(role_!=RecordRole::EliteWitness||!historyBindingMatched_||ledger.machineBinding!=current.machineBinding||
+               !validRecord(ledger)||!eliteWitness::valid(proof))return detail::fail(&error,"elite-witness-context-invalid");
+            const auto group=std::find_if(ledger.obligations.begin(),ledger.obligations.end(),[&](const auto& g){
+                return eliteWitness::targetGroup(g)&&sameOrigin(g.origin,origin);
+            });
+            if(group==ledger.obligations.end())return detail::fail(&error,"elite-witness-reservation-missing");
+            if(!current.obligations.empty()){
+                const auto& prior=current.obligations.front();
+                if(prior.origin.transactionId==origin.transactionId){
+                    if(sameOrigin(prior.origin,origin)&&prior.eliteCreateProof==proof){candidate=current;return true;}
+                    return detail::fail(&error,"elite-witness-rewrite-refused");
+                }
+                if(std::any_of(ledger.obligations.begin(),ledger.obligations.end(),[&](const auto& g){
+                    return g.origin.transactionId==prior.origin.transactionId;
+                }))return detail::fail(&error,"elite-witness-old-duty-still-open");
+            }
+            if(!revisionMatches(current,current.revision,&error,role_))return false;
+            candidate=current;candidate.obligations={*group};candidate.obligations.front().eliteCreateProof=proof;
+            candidate.eliteReclaim=EliteReclaimState::None;
+            return detail::bump(candidate,&error)&&validRecord(candidate,&error,role_);
+        });
+    }
+    // Caller holds this Session through the one exact attempt. Only that
+    // caller may resolve MayHaveIssued via a definitive OS result or no call.
+    bool transitionEliteReclaim(const Record& ledger,const Origin& origin,std::string_view boot,
+                                EliteReclaimState from,EliteReclaimState to){
+        return update([&](Record& candidate,std::string& error){
+            const auto& current=*record_;
+            const auto* proof=role_==RecordRole::EliteWitness&&historyBindingMatched_?
+                matchingEliteWitness(ledger,origin,current):nullptr;
+            const bool legal=(from==EliteReclaimState::None&&to==EliteReclaimState::MayHaveIssued)||
+                (from==EliteReclaimState::MayHaveIssued&&(to==EliteReclaimState::None||to==EliteReclaimState::AcceptedNoRestart));
+            if(!legal||!proof||!detail::psBootIdentity(boot)||detail::fold(proof->boot)!=detail::fold(boot)||
+               current.eliteReclaim!=from)return detail::fail(&error,"elite-reclaim-transition-refused");
+            if(!revisionMatches(current,current.revision,&error,role_))return false;
+            candidate=current;candidate.eliteReclaim=to;
+            return detail::bump(candidate,&error)&&validRecord(candidate,&error,role_);
+        });
     }
     // Only for the separate single-witness Session. A signed-in controller
     // cannot rely on this optional record, and older builds never open it.

@@ -161,13 +161,14 @@ static bool oemVendorTaskRemovalReady(const std::wstring& name) {
     ComPtr<ITaskService> service; ComPtr<ITaskFolder> folder; ComPtr<ITaskDefinition> definition; std::wstring leaf;
     return oemVendorTaskXmlContext(name, service, folder, leaf) && oemVendorTaskXmlDefinition(name, service.Get(), definition) && oemVendorMsiCapture(name);
 }
-static bool oemVendorTaskRemove(const std::wstring& name) {
+static bool oemVendorTaskRemove(const std::wstring& name, const std::function<bool()>& current) {
     OemVendorTaskXmlComScope scope; if (!scope.ready()) return false;
     ComPtr<ITaskService> service; ComPtr<ITaskFolder> folder; std::wstring leaf;
     if (!oemVendorTaskXmlContext(name, service, folder, leaf)) return false;
     BSTR text = SysAllocString(leaf.c_str());
     if (!text) { SetLastError(ERROR_OUTOFMEMORY); return false; }
-    const HRESULT hr = folder->DeleteTask(text, 0); SysFreeString(text);
+    const HRESULT hr = current() ? folder->DeleteTask(text, 0) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    SysFreeString(text);
     if (FAILED(hr)) SetLastError(static_cast<DWORD>(hr));
     return SUCCEEDED(hr);
 }

@@ -10,8 +10,7 @@ const icons = {
   pending: 'M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
 };
 
-export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacity: number): HTMLElement | null {
-  if (feedback.actionId === 'mouse.toggle') return null;
+export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacity: number): HTMLElement {
   const range = confirmedNoticeRange(feedback);
   const compact = feedback.actionId === 'monitor.template' && feedback.state === 'applied';
   const label = feedback.actionId === 'display.frameRateControl' && feedback.value?.number === 0 ? '不限' : feedback.value?.text ?? '';

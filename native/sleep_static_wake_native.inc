@@ -714,17 +714,17 @@ inline Json run(bool restore,std::function<bool()> canceled) {
     const auto lockDeadline=GetTickCount64()+(restore?5000:1);
     std::unique_lock<std::timed_mutex> local(inProcess,std::defer_lock);
     if(!local.try_lock_for(std::chrono::milliseconds(restore?5000:1))) {
-        Policy policy(native.ports());auto status=policy.status();status["lastError"]="static-wake-operation-busy";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});
+        Policy policy(native.ports());auto status=policy.status(false);status["lastError"]="static-wake-operation-busy";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});
     }
     const auto lockNow=GetTickCount64();
     const DWORD lockRemaining=lockNow<lockDeadline?static_cast<DWORD>(lockDeadline-lockNow):0;
     MachineLock machine(lockRemaining);
     if(!machine.acquired) {
-        Policy policy(native.ports());auto status=policy.status();status["lastError"]="machine-journal-owner-lock-unavailable";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});
+        Policy policy(native.ports());auto status=policy.status(false);status["lastError"]="machine-journal-owner-lock-unavailable";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});
     }
     Policy policy(native.ports());const auto now=GetTickCount64();
-    if(now>=native.deadline){auto status=policy.status();status["lastError"]="operation-deadline-180s";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});}
-    return completed(restore?policy.restore(native.deadline-now):policy.scan(native.deadline-now));
+    if(now>=native.deadline){auto status=policy.status(false);status["lastError"]="operation-deadline-180s";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});}
+    return completed(restore?policy.restore(native.deadline-now,false):policy.scan(native.deadline-now,false));
 }
 }}} // namespace ymcc::staticwake::native
 

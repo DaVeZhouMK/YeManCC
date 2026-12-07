@@ -58,7 +58,7 @@ inline Outcome prepare(Store& store,const Json& claim,const std::string& token,
     }else cadence=frameProbe::inspectMp4(input);
     current();
     if(!cadence)return Outcome::unsupported;
-    if(!cadence.exceeds30())
+    if(!cadence.exceeds30()&&!(Store::consolePlaybackNeeds720(original)&&cadence.exceeds720()))
         return store.recordPlayback30Cadence(claim,cadence,current)?Outcome::original:Outcome::superseded;
 
     // Late proof or a failed reuse falls back to a fresh decoder, as before.

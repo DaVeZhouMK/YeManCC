@@ -117,6 +117,26 @@ try {
   await check('401 preserves refusal even non-JSON',async()=>{setRaw('not-json',401);let error:unknown;try{await adapter.open();}catch(e){error=e;}assert(error instanceof FanApiError);assert.equal(error.status,401);assert.notEqual(error.errorCode,'FAN_HTTP_RESULT_UNKNOWN');});
   await check('403 Host code preserved',async()=>{setReply({ok:false,error:{code:'API_SESSION_REQUIRED',message:'fixture refused'}},403);await invalid(()=>adapter.enable(curve),'API_SESSION_REQUIRED',403);});
   await check('409 resuming code preserved',async()=>{setReply({ok:false,error:{code:'POWER_RESUMING',message:'fixture resuming'}},409);await invalid(()=>adapter.resume({generation:1,source:'fixture'}),'POWER_RESUMING',409);});
+  await check('complete 409 preserves code without display message',async()=>{
+    setReply({ok:false,error:{code:'POWER_RESUMING'}},409);
+    response={...response,bodyComplete:true};
+    await invalid(()=>adapter.enable(curve,lease.leaseId),'POWER_RESUMING',409);
+  });
+  for (const error of [{message:'fixture resuming'}, {code:' ',message:'fixture resuming'}]) {
+    await check(`409 incomplete mutation refusal ${JSON.stringify(error)}`,async()=>{
+      setReply({ok:false,error},409);
+      const before=requests;
+      await invalid(()=>adapter.enable(curve,lease.leaseId),'FAN_HTTP_RESULT_UNKNOWN');
+      assert.equal(requests,before+1,'adapter must not replay a mutation with an unknown result');
+    });
+  }
+  await check('truncated 409 cannot promote an otherwise valid code',async()=>{
+    setReply({ok:false,error:{code:'POWER_RESUMING',message:'fixture resuming'}},409);
+    response={...response,bodyComplete:false};
+    const before=requests;
+    await invalid(()=>adapter.enable(curve,lease.leaseId),'FAN_HTTP_RESULT_UNKNOWN',409);
+    assert.equal(requests,before+1);
+  });
   await check('transport timeout retains existing unknown classification',async()=>{setReply({});transportFailure=new Error('IPC command timed out: http.request');await invalid(()=>adapter.enable(curve),'FAN_HTTP_RESULT_UNKNOWN');});
   await check('cancel intent requires cancellation and state receipt',async()=>{setReply({ok:true,controlIntentCancelled:true});await invalid(()=>adapter.disable(undefined,{controlIntentOnly:true}),'FAN_HTTP_RESULT_UNKNOWN');});
   await check('cancel intent valid',async()=>{setReply({ok:true,controlIntentCancelled:true,state:{...state,state:'Suspended'}});assert.equal((await adapter.disable(undefined,{controlIntentOnly:true})).state,'Suspended');});

@@ -172,7 +172,11 @@ inline Export exportHostRecords(const fs::path& hostRoot,const fs::path& destina
             const auto file=cursor->path();const auto name=file.filename().wstring(),prefix=std::wstring(kind)+L"-";
             if(name.rfind(prefix,0)==0&&name.size()>prefix.size()+5&&name.ends_with(L".json")){
                 const auto identity=name.substr(prefix.size(),name.size()-prefix.size()-5);const auto dash=identity.find(L'-');
-                const bool named=dash!=std::wstring::npos&&dash>0&&dash+1<identity.size()&&identity.find(L'-',dash+1)==std::wstring::npos&&
+                const auto sequence=dash==std::wstring::npos?dash:identity.find(L'-',dash+1);
+                const bool validSequence=sequence==std::wstring::npos||
+                    (std::wstring_view(kind)==L"crash"&&sequence>dash+1&&sequence+1<identity.size()&&
+                     identity.find(L'-',sequence+1)==std::wstring::npos);
+                const bool named=dash!=std::wstring::npos&&dash>0&&dash+1<identity.size()&&validSequence&&
                     identity.find_first_not_of(L"0123456789-")==std::wstring::npos;
                 if(named){
                     const auto attributes=GetFileAttributesW(ymcc::logexport::winPath(file).c_str());

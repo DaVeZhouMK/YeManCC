@@ -1,0 +1,916 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+import warnings
+from zipfile import ZipFile
+
+from ai_log_reader import FAN_RUNTIME_ENVELOPE_DEFAULTS
+from measure_log_zip_delta import FAN_IDENTITY_SCOPE, fan_instance_identity_evidence, measure, measure_snapshot
+from verify_log_line_locator import verify_line
+
+
+class LogZipDeltaTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.a, self.b = (Path(temp.name) / f'{name}.zip' for name in ('a', 'b'))
+
+    def archive(self, path, tick, ordinal, members, birth='92'):
+        operation = dict(id=f'37-{tick}-{ordinal}', schema=1, writerPid=37,
+                         writerProcessCreation100ns=birth, ordinal=str(ordinal), startedTickMs=str(tick),
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with ZipFile(path, 'w') as archive:
+            archive.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(operation)}\n')
+            for name, value in members:
+                archive.writestr(name, value)
+
+    def test_exact_bytes_history_attribution_and_witness(self):
+        n = 'native-detail.log'
+        first = b'{"event":"prior"}\r\n'
+        current = b'{"event":"sample","pid":37,"writerProcessCreation100ns":"92"}\r\n'
+        history = current.replace(b'"92"', b'"93"')
+        invalid = b'not-json\n'
+        self.archive(self.a, 12, 1, [(n, first)])
+        self.archive(self.b, 21, 2, [(n, first + current + history + invalid)])
+        view = measure(self.a, self.b, [n])
+        result, = view['members']
+        self.assertEqual(view['reportedExportStartDeltaMs'], 9)
+        self.assertEqual(result['state'], 'exact-lf-prefix-delta')
+        self.assertEqual(result['deltaBytes'], len(current + history + invalid))
+        self.assertEqual(result['rowsByReportedWriter'], {'export-writer': 1, 'same-pid-other-birth': 1, 'writer-unresolved': 1})
+        sample = result['events'][0]
+        self.assertEqual((sample['event'], sample['rows'], sample['bytes']), ('sample', 2, len(current + history)))
+        e = sample['example']
+        self.assertEqual((e['line'], e['byteOffset']), (2, len(first)))
+        self.assertEqual(verify_line(self.b, e['archiveSha256'], n, e['archiveEntryOccurrence'], e['line'],
+                                     e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+
+    def test_inventory_keeps_discovery_staged_claim_and_packed_bytes_separate(self):
+        cost, runtime, fault = 'input-host-cost.log', 'yeman-fan-host-runtime.log', 'fan-host-fault.log'
+        operation = dict(id='37-12-1', schema=1, writerPid=37, writerProcessCreation100ns='92', ordinal='1',
+                         startedTickMs='12', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        claimed = dict(schemaVersion=1, evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                       exportOperation=operation, files=[dict(name=cost, present=False,
+                       missingReason='not-created-or-not-retained'), dict(name=runtime, present=True),
+                       dict(name=fault, present=True), dict(name=fault, present=False)])
+        staged = dict(schemaVersion=1, evidenceScope='actual-staged-files', files=[
+            dict(entry=runtime, originalBytesRetained=True, bytes=30),
+            dict(entry=fault, originalBytesRetained=True, bytes=3)])
+        def prepare(discovery):
+            self.archive(self.a, 12, 1, [('log-export-availability.json', json.dumps(discovery)),
+                         ('log-export-snapshot.json', json.dumps(staged)), (fault, b'{}\n{}\n')])
+            return measure_snapshot(self.a, [cost, runtime, fault], include_field_inventory=True)
+
+        view = prepare(claimed)
+        a, b, c = view['members']
+        self.assertEqual(a['state'], 'missing-member')
+        self.assertEqual(a['exportMemberPresenceV1']['missingReason'], 'not-created-or-not-retained')
+        self.assertEqual(b['exportMemberPresenceV1']['stagedZipSizeComparison'], 'zip-member-absent')
+        self.assertEqual(c['exportMemberPresenceV1']['discovery'], 'ambiguous')
+        self.assertEqual(c['exportMemberPresenceV1']['stagedZipSizeComparison'], 'different-size')
+        mismatched = prepare(dict(claimed, exportOperation=dict(operation, ordinal='2', id='37-12-2')))
+        self.assertEqual(mismatched['exportMemberInventorySourcesV1']['discovery']['state'],
+                         'operation-unqualified-or-differs')
+        self.assertEqual(mismatched['members'][0]['exportMemberPresenceV1']['discovery'], 'not-reported')
+        self.assertNotIn('missingReason', mismatched['members'][0]['exportMemberPresenceV1'])
+
+    def test_virtual_snapshot_writer_boundary_stays_with_the_exact_copy(self):
+        event = 'virtual-gamepad.log'
+        sample = 'virtual-gamepad-samples.log'
+        rotation = sample + '.1'
+        copy = dict(schema=1, scope='original-shared-copy-calls-only', stage='copied',
+                    sourceSizeKnown=True, sourceBytesAtOpen=3, successfulReadBytes=3,
+                    successfulWriteBytes=3, readCalls=1, writeCalls=1, destinationCreated=True,
+                    copyComplete=True, sourceStabilityProven=False, durableWriteProven=False,
+                    resourceReturnProven=False)
+        rows = [dict(entry=name, bytes=3, originalBytesRetained=True, copyObservation=dict(copy, **fields))
+                for name, fields in ((event, {'virtualGamepadWriterBoundary': 'captured-under-writer-lock'}),
+                                     (sample, {'virtualGamepadSamplesWriterBoundary': 'flush-failed'}),
+                                     (rotation, {'virtualGamepadSamplesWriterBoundary': 'captured-under-writer-lock'}))]
+        staged = dict(schemaVersion=1, evidenceScope='actual-staged-files', files=[{}, *rows])
+        self.archive(self.a, 12, 1, [('log-export-snapshot.json', json.dumps(staged)),
+                                    *((name, b'{}\n') for name in (event, sample, rotation))])
+        members = measure_snapshot(self.a, [event, sample, rotation], include_field_inventory=True)['members']
+        for i, (m, key, state) in enumerate(zip(members, ('virtualGamepadWriterBoundary',
+                'virtualGamepadSamplesWriterBoundary', 'virtualGamepadSamplesWriterBoundary'),
+                ('captured-under-writer-lock', 'flush-failed', 'inconsistent')), 1):
+            witness = m['exportMemberPresenceV1']['copyObservationV1']
+            self.assertEqual((witness['fileRowIndex'], witness['state'], witness['packedSizeComparison']),
+                             (i, 'reported-complete', 'same-size'))
+            self.assertEqual(witness['writerBoundaries'][key]['state'], state)
+
+    def test_snapshot_separates_writers_stages_and_unterminated_tail(self):
+        name = 'native-lifecycle.log.1'
+        current = b'{"event":"input-host-cold-return","stage":"execution-deferred","pid":37,"writerProcessCreation100ns":"92"}\r\n'
+        old = current.replace(b'"92"', b'"93"').replace(b'execution-deferred', b'execution-complete')
+        unknown = current.replace(b'"execution-deferred"', b'{}').replace(b'"92"', b'null')
+        invalid = b'bad-json\n'
+        tail = current.rstrip(b'\r\n')
+        rows = [current, old, unknown, invalid]
+        self.archive(self.a, 12, 1, [(name, b''.join(rows) + tail)])
+        report = measure_snapshot(self.a, [name, 'native-lifecycle.log'])
+        member, missing = report['members']
+        self.assertEqual(missing['state'], 'missing-member')
+        self.assertEqual(member['completeLines'], 4)
+        self.assertEqual(member['rowsByParseState'], {'object': 3, 'parse-rejected': 1})
+        self.assertEqual(member['completeLineBytes'], sum(map(len, rows)))
+        self.assertEqual(member['unterminatedTailBytes'], len(tail))
+        self.assertEqual(member['memberBytes'], member['completeLineBytes'] + len(tail))
+        groups = {(g['reportedWriter'], g['stage']): g for g in member['eventWriterVolumeV1']}
+        self.assertEqual(set(groups), {('export-writer', 'execution-deferred'), ('same-pid-other-birth', 'execution-complete'),
+                                      ('writer-unresolved', 'unrecognized-stage'), ('writer-unresolved', None)})
+        for key, raw in zip((('export-writer', 'execution-deferred'), ('same-pid-other-birth', 'execution-complete'),
+                             ('writer-unresolved', 'unrecognized-stage'), ('writer-unresolved', None)), rows):
+            group = groups[key]
+            self.assertEqual((group['rows'], group['bytes']), (1, len(raw)))
+            e = group['example']
+            self.assertEqual(verify_line(self.a, e['archiveSha256'], name, e['archiveEntryOccurrence'], e['line'],
+                                         e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+
+    def test_snapshot_missing_export_identity_does_not_guess_and_duplicates_are_ambiguous(self):
+        name = 'native-lifecycle.log'
+        row = b'{"event":"sample","pid":37,"writerProcessCreation100ns":"92"}\n'
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            with ZipFile(self.a, 'w') as archive:
+                archive.writestr(name, row)
+                archive.writestr(name + '.1', row)
+                archive.writestr(name + '.1', row)
+        report = measure_snapshot(self.a, [name, name + '.1'])
+        self.assertIsNone(report['reportedExport'])
+        member, duplicate = report['members']
+        self.assertEqual(member['rowsByReportedWriter'], {'export-writer-unresolved': 1})
+        self.assertEqual(duplicate['state'], 'ambiguous-member')
+
+    def test_native_gate_volume_keeps_same_writer_on_off_and_conflicts_separate(self):
+        name = 'native-lifecycle.log'
+        common = dict(event='domain-log-gate', pid=37, writerProcessCreation100ns='92')
+        payload = b''.join(json.dumps(dict(common, **fields)).encode() + b'\n' for fields in (
+            dict(enabled=True, virtual=True), dict(enabled=False, virtual=False),
+            dict(enabled=True, virtual=False), dict(enabled=1, virtual=True),
+        ))
+        self.archive(self.a, 12, 1, [(name, payload)])
+        member, = measure_snapshot(self.a, [name])['members']
+        groups = sorted(member['eventWriterVolumeV1'], key=lambda group: group['example']['line'])
+        self.assertEqual([(g['stage'], g['reportedWriter'], g['rows']) for g in groups], [
+            ('gate-on', 'export-writer', 1), ('gate-off', 'export-writer', 1),
+            ('gate-fields-disagree', 'export-writer', 1), ('gate-fields-unqualified', 'export-writer', 1),
+        ])
+
+    def test_cold_return_requests_keep_power_and_process_epochs_separate(self):
+        name = 'native-lifecycle.log'
+
+        def line(**overrides):
+            row = dict(event='input-host-cold-return', pid=37, writerProcessCreation100ns='92',
+                       requestId=1, powerGeneration=7, stage='execution-deferred', gameInputVerified=False)
+            row.update(overrides)
+            return json.dumps(row).encode() + b'\n'
+
+        rows = [line(), line(stage='execution-complete'), line(requestId=2),
+                line(powerGeneration=8), line(writerProcessCreation100ns='93'),
+                line(requestId=True), line(gameInputVerified=1)]
+        self.archive(self.a, 12, 1, [(name, b''.join(rows))])
+        member, = measure_snapshot(self.a, [name])['members']
+        view = member['coldReturnRequestVolumeV1']
+        self.assertEqual((view['rowsWithoutQualifiedRequest'], view['rowsBeyondGroupLimit']), (1, 0))
+        groups = sorted(view['groups'], key=lambda x: x['example']['line'])
+        self.assertEqual([(g['creation100ns'], g['requestId'], g['powerGeneration'], g['stage'], g['gameInputField'])
+                          for g in groups], [
+            ('92', 1, 7, 'execution-deferred', 'reported-false'),
+            ('92', 1, 7, 'execution-complete', 'reported-false'),
+            ('92', 2, 7, 'execution-deferred', 'reported-false'),
+            ('92', 1, 8, 'execution-deferred', 'reported-false'),
+            ('93', 1, 7, 'execution-deferred', 'reported-false'),
+            ('92', 1, 7, 'execution-deferred', 'unqualified'),
+        ])
+        for group in groups:
+            e = group['example']
+            self.assertEqual(verify_line(self.a, e['archiveSha256'], name, 0, e['line'], e['byteOffset'],
+                                         e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+
+    def test_snapshot_distinguishes_host_cost_windows_and_lifecycle(self):
+        name = 'input-host-cost.log'
+        window = b'{"writerPid":99,"writerBirthFileTime":"91","windowMs":1000,"frames":0}\n'
+        lifecycle = b'{"kind":"usbip-transport-lifecycle","windowMs":1000,"frames":5,"writerPid":99}\n'
+        created = b'{"kind":"usbip-transport-lifecycle","usbipTransport":{"hostPid":37,"phase":"target-created"}}\n'
+        failed = b'{"kind":"usbip-transport-lifecycle","usbipTransport":{"phase":"target-created","state":"observation-error"}}\n'
+        summary = b'{"kind":"cost-window-summary","writerPid":99}\n'
+        worker_failure = b'{"kind":"cost-window-failed","writerPid":99}\n'
+        unknown = window.replace(b'1000', b'true')
+        self.archive(self.a, 12, 1, [(name, window + lifecycle + created + failed + summary + worker_failure + unknown)])
+        member, = measure_snapshot(self.a, [name])['members']
+        groups = {(g['event'], g['reportedWriter'], g['stage']): g['bytes'] for g in member['eventWriterVolumeV1']}
+        self.assertEqual(groups, {('host-cost-window', 'other-writer', None): len(window),
+                                  ('usbip-transport-lifecycle', 'writer-unresolved', 'observation-unavailable'): len(lifecycle),
+                                  ('usbip-transport-lifecycle', 'writer-unresolved', 'target-created'): len(created),
+                                  ('usbip-transport-lifecycle', 'writer-unresolved', 'observation-error'): len(failed),
+                                  ('cost-window-summary', 'writer-unresolved', None): len(summary),
+                                  ('cost-window-failed', 'writer-unresolved', None): len(worker_failure),
+                                  ('(unclassified)', 'other-writer', None): len(unknown)})
+
+    def test_host_cost_snapshot_exposes_budget_receipts_with_original_locations(self):
+        name = 'input-host-cost.log'
+        policy = 'VC-MSI-COST-LOG-BUDGET-20261024-R1'
+        window = dict(writerPid=37, frames=30, windowMs=1000, msiCostWindowDeferred=dict(
+            version=2, logBudgetPolicy=policy, recordMaxBytes=16384))
+        budget = dict(schemaVersion=2, policy=policy, recordMaxBytes=16384, completePayloadRetained=False,
+                      state='bulk-evidence-omitted', originalRecordBytes=32000,
+                      omittedFields=['steamDeckPadSubmissions', 'usbipTransport'])
+        bulk = dict(window, steamDeckPadSubmissions=None, usbipTransport=None, diagnosticBudget=budget)
+        summary = dict(writerPid=37, capturedFrames=40, kind='cost-window-summary', diagnosticBudget=dict(
+            schemaVersion=1, policy=policy, recordMaxBytes=16384, completePayloadRetained=False,
+            state='cost-window-summary', originalRecordBytes=47000, identityTextMayBeTruncated=True,
+            reason='non-bulk-metadata-over-budget'))
+        plain, omission, fallback = ((json.dumps(row) + '\r\n').encode() for row in (window, bulk, summary))
+        tail = fallback.rstrip(b'\r\n')
+        data = b'\xef\xbb\xbf' + plain + b'broken\n' + omission + fallback + tail
+        self.archive(self.a, 12, 1, [(name, data)])
+        member, = measure_snapshot(self.a, [name])['members']
+        report = member['msiCostBudgetEvidence']
+        self.assertEqual(report['rowsByState'], {'window-without-budget-receipt': 1, 'bulk-evidence-omitted': 1,
+                                                 'cost-window-summary': 1})
+        self.assertEqual(report['retainedLineFootprintV1']['bytesOutsideClassifiedRows'], len(b'broken\n') + len(tail))
+        self.assertEqual(report['retainedLineFootprintV1']['memberBytes'], len(data))
+        self.assertEqual(set(report['receiptLocations']), {3, 4})
+        for e in report['receiptLocations'].values():
+            self.assertEqual(verify_line(self.a, e['archiveSha256'], name, e['archiveEntryOccurrence'], e['line'],
+                                         e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                             'verified-line-bytes')
+
+    def test_host_cost_compaction_requires_exact_prior_suffix_and_complete_markers(self):
+        name = 'input-host-cost.log'
+        dropped = b'{"writerPid":37,"windowMs":1000,"frames":1}\n'
+        kept = dropped.replace(b'"frames":1', b'"frames":2')
+        omitted = b'{"kind":"cost-record-omitted","originalBytes":65537,"completePayloadRetained":false}\n'
+        cid = '1' * 32
+
+        def line(**fields):
+            return json.dumps(fields).encode() + b'\n'
+
+        begin = line(event='log-retention-begin', compactionId=cid, writerPid=73,
+                     policy='newest-lines-single-active-20MB', sourceBytes=len(dropped + kept),
+                     droppedPrefixBytes=len(dropped), retainedSourceBytes=len(kept), historyComplete=False,
+                     sourceEndedWithNewline=True, sourceOrder='retained-file-order;not-process-session-proof')
+        end = line(event='log-retention-end', compactionId=cid, retainedSourceBytes=len(kept),
+                   historyComplete=False, partialTailRetained=False, newRowsFollow=True)
+        self.archive(self.a, 12, 1, [(name, dropped + kept)])
+        self.archive(self.b, 21, 2, [(name, begin + kept + end + omitted)])
+        member, = measure(self.a, self.b, [name], recover_first_rotation=True)['members']
+        self.assertEqual(member['state'], 'not-an-established-prefix')
+        self.assertNotIn('deltaBytes', member)
+        witness = member['costCompactionWitnessV1']
+        self.assertEqual((witness['compactionId'], witness['matchedSourceBytes']), (cid, len(kept)))
+        post = witness['postMarkerRetained']
+        self.assertEqual((post['retainedLines'], post['retainedBytes']), (1, len(omitted)))
+        group, = post['eventWriterVolumeV1']
+        self.assertEqual(group['event'], 'cost-record-omitted')
+        e = group['example']
+        self.assertEqual((e['line'], e['byteOffset']), (4, len(begin + kept + end)))
+        self.assertEqual(verify_line(self.b, e['archiveSha256'], name, e['archiveEntryOccurrence'],
+                                     e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                         'verified-line-bytes')
+        escaped_end = end.replace(b'log-retention-end', b'log-\\u0072etention-end')
+        for bad in (begin + dropped + end + omitted, begin + kept + end + escaped_end + omitted,
+                    begin + kept + omitted, begin + kept + end + omitted[:-1]):
+            self.archive(self.b, 21, 2, [(name, bad)])
+            rejected, = measure(self.a, self.b, [name])['members']
+            self.assertEqual(rejected['state'], 'not-an-established-prefix')
+            self.assertNotIn('costCompactionWitnessV1', rejected)
+            self.assertNotIn('deltaLines', rejected)
+
+    def test_host_cost_delta_preserves_failure_and_rotated_locator(self):
+        name = 'input-host-cost.log'
+        old = b'{"writerPid":37,"writerBirthFileTime":"92","windowMs":1000,"frames":0}\n'
+        failure = b'{"kind":"cost-window-failed","writerPid":37,"writerBirthFileTime":"92"}\n'
+        bad = b'not-json\n'
+        active = old.replace(b'"92"', b'"93"')
+        self.archive(self.a, 12, 1, [(name, old)])
+        for entries, state in [([(name, old)], 'identical'), ([], 'missing-member'),
+                               ([(name, bad + old)], 'not-an-established-prefix'),
+                               ([(name, old + b'{')], 'not-lf-bounded')]:
+            with self.subTest(state=state):
+                self.archive(self.b, 21, 2, entries)
+                row, = measure(self.a, self.b, [name])['members']
+                self.assertEqual(row['state'], state)
+                self.assertEqual(row.get('deltaLines'), 0 if state == 'identical' else None)
+        self.archive(self.b, 21, 2, [(name, active), (name + '.1', old + failure + bad)])
+        row, = measure(self.a, self.b, [name], recover_first_rotation=True)['members']
+        self.assertEqual(row['state'], 'exact-prefix-in-first-rotation')
+        self.assertNotIn('deltaLines', row)
+        self.assertEqual(row['laterActive']['retainedLines'], 1)
+        suffix = row['rotatedSuffix']
+        self.assertEqual(suffix['rowsByParseState'], {'object': 1, 'parse-rejected': 1})
+        group = next(g for g in suffix['eventWriterVolumeV1'] if g['event'] == 'cost-window-failed')
+        self.assertEqual((group['bytes'], group['reportedWriter']), (len(failure), 'export-writer'))
+        e = group['example']
+        self.assertEqual((e['line'], e['byteOffset']), (2, len(old)))
+        self.assertEqual(verify_line(self.b, e['archiveSha256'], name + '.1', e['archiveEntryOccurrence'],
+                                     e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                         'verified-line-bytes')
+
+    def test_host_exit_receipts_reuse_settlement_validation_and_preserve_locations(self):
+        name = 'input-host-fatal.log'
+        detail = dict(ExitCode=0, SourceExitCode=0, ManagedReleaseComplete=True, Retried=False,
+                      ReleaseAttempts=1, DirectReleaseAttempts=1, ResourceDisposition='managed-release-complete',
+                      Reason='shutdown-ordered', FirstDetail='', FinalDetail='')
+        row = dict(kind='resource-settlement', reason='terminal-cleanup-complete', pid=37,
+                   writerProcessCreation100ns='92', t=123456, uptimeMs=100, detail=json.dumps(detail))
+        good = b'\xef\xbb\xbf' + json.dumps(row).encode() + b'\n'
+        bad = json.dumps(dict(row, detail=json.dumps(dict(detail, ManagedReleaseComplete=False)))).encode() + b'\n'
+        self.archive(self.a, 12, 1, [(name, good + bad + b'{')])
+        member, = measure_snapshot(self.a, [name])['members']
+        self.assertEqual(member['unterminatedTailBytes'], 1)
+        groups = sorted(member['eventWriterVolumeV1'], key=lambda g: g['example']['line'])
+        self.assertEqual([(g['event'], g['stage'], g['reportedWriter'], g['bytes']) for g in groups],
+                         [('reported-resource-settlement', 'managed-release-complete', 'writer-unresolved', len(good)),
+                          ('reported-resource-settlement', 'contradictory', 'writer-unresolved', len(bad))])
+        for group in groups:
+            e = group['example']
+            self.assertEqual(verify_line(self.a, e['archiveSha256'], name, 0, e['line'], e['byteOffset'],
+                                         e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+
+    def test_recovery_target_identity_never_uses_service_pid_as_target(self):
+        name = 'recovery-service.log'
+        rows = [b'{"event":"target-exited","pid":37}\n',
+                b'{"event":"target-exited","pid":99,"targetPid":37,"targetProcessCreation100ns":"92"}\n',
+                b'{"event":"target-exited","pid":37,"targetPid":37,"targetProcessCreation100ns":"91"}\n',
+                b'{"event":"service-started","pid":37,"targetPid":99,"targetProcessCreation100ns":"92"}\n',
+                b'{"event":"service-started","pid":37,"targetPid":37,"targetProcessCreation100ns":null}\n',
+                b'{"event":"service-started","pid":37,"targetPid":37,"targetProcessCreation100ns":92}\n',
+                b'{"event":"power-notify-registered","pid":37,"targetPid":37,"targetProcessCreation100ns":"92"}\n']
+        prefix = b'{"event":"service-exited","pid":37}\n'
+        self.archive(self.a, 12, 1, [(name, prefix)])
+        self.archive(self.b, 21, 2, [(name, prefix + b''.join(rows))])
+        expected = ('target-not-reported', 'target-is-export-writer', 'target-same-pid-other-birth',
+                    'target-other-pid', 'target-birth-unavailable', 'target-identity-invalid')
+        for report in (measure_snapshot(self.b, [name]), measure(self.a, self.b, [name])):
+            member, = report['members']
+            self.assertEqual(set(member['rowsByReportedWriter']), {'writer-unresolved'})
+            groups = sorted(member['recoveryTargetVolumeV1'], key=lambda g: g['example']['line'])
+            self.assertEqual([g['targetIdentity'] for g in groups], list(expected))
+            for line, (group, raw) in enumerate(zip(groups, rows), 2):
+                e = group['example']
+                self.assertEqual((e['line'], group['rows'], group['bytes']), (line, 1, len(raw)))
+                self.assertEqual(verify_line(self.b, e['archiveSha256'], name, e['archiveEntryOccurrence'], line,
+                                             e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+        with ZipFile(self.a, 'w') as archive:
+            archive.writestr(name, rows[1])
+        member, = measure_snapshot(self.a, [name])['members']
+        group, = member['recoveryTargetVolumeV1']
+        self.assertEqual(group['targetIdentity'], 'export-writer-unresolved')
+
+    def test_snapshot_large_event_catalog_cannot_hide_cold_return_stage(self):
+        name = 'native-lifecycle.log'
+        prefix = b''.join(f'{{"event":"legacy-{i}"}}\n'.encode() for i in range(140))
+        cold = b'{"event":"input-host-cold-return","stage":"execution-deferred","pid":37,"writerProcessCreation100ns":"92"}\n'
+        self.archive(self.a, 12, 1, [(name, prefix + cold)])
+        member, = measure_snapshot(self.a, [name])['members']
+        cold_groups = [g for g in member['eventWriterVolumeV1'] if g['event'] == 'input-host-cold-return']
+        self.assertEqual([(g['stage'], g['example']['line']) for g in cold_groups], [('execution-deferred', 141)])
+        self.assertEqual(sum(g['bytes'] for g in member['eventWriterVolumeV1']), len(prefix + cold))
+
+    def test_virtual_sample_classification_keeps_explicit_failures_and_wrong_lane_witnesses(self):
+        name = 'virtual-gamepad-samples.log'
+        data = [b'{"event":"input-idle-window","ok":true}\n',
+                b'{"event":"input-idle-window","ok":false}\n',
+                b'{"event":"system-xinput-heartbeat","success":false}\n',
+                b'{"event":"input-signal-activity"}\n',
+                b'{"event":"input-idle-window","ok":0}\n',
+                b'{"eventName":"input-idle-window"}\n']
+        self.archive(self.a, 12, 1, [(name, data[0])])
+        self.archive(self.b, 21, 2, [(name, b''.join(data)), (name + '.1', b''.join(data))])
+        snapshot, = measure_snapshot(self.b, [name + '.1'])['members']
+        delta, = measure(self.a, self.b, [name])['members']
+        for view, samples in ((snapshot, [data[0], data[4]]), (delta, [data[4]])):
+            groups = {g['kind']: g['bytes'] for g in view['virtualGamepadFrequencyV1']}
+            self.assertEqual(groups, {'periodic-sample': sum(map(len, samples)),
+                                      'explicit-failure': len(data[1] + data[2]),
+                                      'event-or-transition-evidence': len(data[3]), 'unclassified': len(data[5])})
+            for hit in view['virtualSampleWrongLaneV1']:
+                e = hit['example']
+                self.assertEqual(verify_line(self.b, e['archiveSha256'], view['member'], e['archiveEntryOccurrence'],
+                                             e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                                 'verified-line-bytes')
+            self.assertEqual({hit['example']['line'] for hit in view['virtualSampleWrongLaneV1']}, {2, 3, 4})
+
+    def test_native_readback_selections_preserve_writer_lane_and_raw_locations(self):
+        def row(reason, **fields):
+            value = dict(event='system-xinput-readback', reason=reason, source='system32-xinput1_4',
+                         pid=37, writerPid=99, writerProcessCreation100ns='92')
+            value.update(fields)
+            return json.dumps(value).encode() + b'\r\n'
+
+        scope = 'same-YMCC-process; HidHide exemption may apply; not external Steam proof'
+        detail, resident = 'native-detail.1.log', 'native-lifecycle.log.previous'
+        expected = {
+            detail: [
+                ('button-trajectory', 'export-writer', row('buttons-change', connectedMask=1, observerScopeSchema=1)),
+                ('button-trajectory', 'same-pid-other-birth', row('buttons-change', connectedMask=1, observerScope=scope,
+                                                                 writerProcessCreation100ns='91')),
+                ('button-trajectory', 'other-writer', row('buttons-change', connectedMask=1, observerScope=scope,
+                                                          pid=99, writerPid=37)),
+                ('button-reason-only', 'writer-unresolved', row('buttons-change', connectedMask=1,
+                                                               observerScopeSchema=True, pid=None, writerPid=37)),
+            ],
+            resident: [
+                ('resident-first', 'export-writer', row('first', connectedMask=0, observerScope=scope)),
+                ('resident-mask-change', 'export-writer', row('mask-change', connectedMask=1, observerScope=scope)),
+                ('resident-module-or-entrypoint-unavailable', 'export-writer',
+                 row('module-or-entrypoint-unavailable', available=False, observerScope=scope)),
+                ('unverified-receipt', 'export-writer', row('unknown', connectedMask=1, observerScope=scope)),
+            ],
+        }
+        prefix = b'{"event":"prior"}\n'
+        self.archive(self.a, 12, 1, [(name, prefix) for name in expected])
+        self.archive(self.b, 21, 2, [(name, prefix + b''.join(raw for _, _, raw in cases))
+                                     for name, cases in expected.items()])
+        results = measure(self.a, self.b, list(expected))['members']
+        for result in results:
+            name = result['member']
+            groups = {(g['selection'], g['reportedWriter']): g for g in result['systemXinputReadbackSelectionsV1']}
+            self.assertEqual(len(groups), len(expected[name]))
+            self.assertEqual(sum(g['bytes'] for g in groups.values()), result['deltaBytes'])
+            offset = len(prefix)
+            for line, (selection, writer, raw) in enumerate(expected[name], 2):
+                group = groups[selection, writer]
+                self.assertEqual((group['rows'], group['bytes']), (1, len(raw)))
+                e = group['example']
+                self.assertEqual((e['member'], e['line'], e['byteOffset']), (name, line, offset))
+                self.assertEqual(verify_line(self.b, e['archiveSha256'], name, e['archiveEntryOccurrence'], line,
+                                             offset, e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+                offset += len(raw)
+
+    def test_common_hid_delta_does_not_infer_kind_and_preserves_locations(self):
+        name = 'native-detail.previous.log'
+        base = dict(event='gamepad-common-hid-observation', reason='session-inactive', pid=37,
+                    writerPid=99, writerProcessCreation100ns='92')
+        marked = dict(base, schemaVersion=1, commonHidScopeV1=1, pipeline={}, isolationSharedReader={}, eligibility={})
+        cases = [
+            ('legacy-kind-unreported', 'session-inactive', 'export-writer', base),
+            ('unmarked-kind', 'session-inactive', 'export-writer', dict(base, observationKind='steady-sample')),
+            ('steady-sample', 'session-inactive', 'export-writer', dict(marked, observationKind='steady-sample')),
+            ('first-or-changed', 'physical-context-unavailable', 'same-pid-other-birth',
+             dict(marked, observationKind='first-or-changed', reason='physical-context-unavailable', writerProcessCreation100ns='91')),
+            ('unsupported-encoding', 'reason-unreported-or-unrecognized', 'writer-unresolved',
+             dict(marked, observationKind='first-or-changed', reason=['private'], commonHidScopeV1=True, pid=None)),
+        ]
+        prefix = b'{"event":"prior"}\n'
+        raw = [(json.dumps(row) + '\r\n').encode() for *_, row in cases]
+        self.archive(self.a, 12, 1, [(name, prefix)])
+        self.archive(self.b, 21, 2, [(name, prefix + b''.join(raw))])
+        result, = measure(self.a, self.b, [name])['members']
+        groups = {(g['selection'], g['reason'], g['reportedWriter']): g for g in result['commonHidObservationSelectionsV1']}
+        self.assertEqual(len(groups), len(cases))
+        offset = len(prefix)
+        for line, (case, span) in enumerate(zip(cases, raw), 2):
+            group = groups[case[:3]]
+            self.assertEqual((group['rows'], group['bytes']), (1, len(span)))
+            e = group['example']
+            self.assertEqual((e['member'], e['line'], e['byteOffset']), (name, line, offset))
+            self.assertEqual(verify_line(self.b, e['archiveSha256'], name, e['archiveEntryOccurrence'], line,
+                                         offset, e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+            offset += len(span)
+
+    def test_unmeasured_states_do_not_report_growth(self):
+        names = ['same.log', 'rotation.log', 'partial.log', 'duplicate.log', 'missing.log']
+        self.archive(self.a, 12, 1, [(name, b'initial\n') for name in names])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            self.archive(self.b, 21, 2, [('same.log', b'initial\n'), ('rotation.log', b'rewritten\n'),
+                                         ('partial.log', b'initial\nunclosed'), ('duplicate.log', b'initial\n'),
+                                         ('duplicate.log', b'initial\nplus\n')])
+        result = measure(self.a, self.b, names)['members']
+        self.assertEqual([r['state'] for r in result], ['identical', 'not-an-established-prefix', 'not-lf-bounded',
+                                                      'ambiguous-member', 'missing-member'])
+        self.assertEqual(result[0]['deltaBytes'], 0)
+        self.assertTrue(all('deltaBytes' not in r and 'events' not in r for r in result[1:]))
+
+    def test_fan_state_source_writer_and_failure_groups(self):
+        n = 'fan-api.log'
+        prefix = b'{"event":"prior"}\r\n'
+        omitted = object()
+
+        def row(source=omitted, event='api.response', writer_pid=37, birth='92', schema=1,
+                method='GET', path='/api/state'):
+            details = dict(method=method, path=path, pid=37)
+            if source is not omitted:
+                details['diagnosticSource'] = source
+            value = dict(event=event, details=details, writerPid=writer_pid, writerProcessCreation100ns=birth,
+                         writerEnvelopeSchema=schema, pid=37)
+            return json.dumps(value).encode() + b'\r\n'
+
+        expected = [
+            ('api.response', 'page-telemetry', 'export-writer', 'page-poll', row('page-telemetry') * 2),
+            ('api.response', 'page-telemetry', 'same-pid-other-birth', 'page-poll', row('page-telemetry', birth='91')),
+            ('api.response', 'source-not-reported', 'export-writer', 'unattributed', row()),
+            ('api.response', 'source-unrecognized', 'export-writer', 'unattributed',
+             row('must-not-leak') + row(None) + row(['page-telemetry'])),
+            ('api.response', 'on-demand', 'writer-unresolved', 'explicit-read',
+             row('on-demand', schema=True) + row('on-demand', writer_pid=None)),
+            ('api.request-failure', 'close-cleanup-poll', 'export-writer', 'boundary-poll',
+             row('close-cleanup-poll', event='api.request-failure')),
+            ('api.transport-failure', 'resume-readback', 'other-writer', 'explicit-read',
+             row('resume-readback', event='api.transport-failure', writer_pid=38)),
+        ]
+        kept = b''.join(data for *_, data in expected)
+        excluded = row('page-telemetry', path='/api/heartbeat') + row('page-telemetry', method='POST')
+        self.archive(self.a, 12, 1, [(n, prefix), ('other.log', prefix)])
+        self.archive(self.b, 21, 2, [(n, prefix + kept + excluded), ('other.log', prefix + kept)])
+        fan, other = measure(self.a, self.b, [n, 'other.log'])['members']
+        self.assertNotIn('fanStateReadSourcesV1', other)
+        groups = fan['fanStateReadSourcesV1']
+        self.assertNotIn('must-not-leak', json.dumps(fan))
+        self.assertEqual(fan['deltaBytes'], len(kept + excluded))
+        self.assertEqual(sum(g['bytes'] for g in groups), len(kept))
+        by_key = {(g['event'], g['diagnosticSource'], g['reportedWriter'], g['callerClass']): g for g in groups}
+        self.assertEqual(len(by_key), len(expected))
+        offset = len(prefix)
+        for *key, data in expected:
+            with self.subTest(key=key):
+                g = by_key[tuple(key)]
+                self.assertEqual((g['rows'], g['bytes']), (data.count(b'\n'), len(data)))
+                e = g['example']
+                self.assertEqual(e['byteOffset'], offset)
+                self.assertEqual(verify_line(self.b, e['archiveSha256'], n, e['archiveEntryOccurrence'], e['line'],
+                                             offset, e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+                offset += len(data)
+
+    def test_fan_fault_envelopes_keep_defaults_and_original_bom_locator(self):
+        name = 'fan-host-fault.log'
+        base = dict(eventName='oem.power-boundary', schemaVersion=2, diagnosticSchemaVersion=1, details={})
+        legacy = dict(base, **dict.fromkeys(FAN_RUNTIME_ENVELOPE_DEFAULTS, 'not-observed'))
+        compact = dict(base, runtimeEnvelopeDefaultsV1=1)
+        inline = dict(legacy, error='reported-error')
+        conflict = dict(compact, error='reported-error')
+        rows = [json.dumps(obj).encode() + b'\r\n' for obj in (legacy, compact, inline, conflict)]
+        rows[0] = b'\xef\xbb\xbf' + rows[0]
+        rows.append(b'\xef\xbb\xbf' + rows[1])
+        self.archive(self.a, 12, 1, [(name, b''.join(rows))])
+        member, = measure_snapshot(self.a, [name])['members']
+        self.assertEqual(member['rowsByParseState'], {'object': 4, 'parse-rejected': 1})
+        items = sorted(member['fanFaultEnvelopeVolumeV1'], key=lambda g: g['example']['line'])
+        self.assertEqual([g['envelopeState'] for g in items],
+                         ['legacy-exact-defaults', 'restored', 'legacy-kept-inline', 'conflicting-inline-fields'])
+        for i, (group, raw) in enumerate(zip(items, rows), 1):
+            example = group['example']
+            self.assertEqual((group['bytes'], example['line']), (len(raw), i))
+            self.assertEqual(verify_line(self.a, example['archiveSha256'], name, 0, i, example['byteOffset'],
+                                         example['byteLength'], example['rawLineSha256'])['state'], 'verified-line-bytes')
+
+    def test_fan_runtime_rotation_discovery_is_bounded_and_does_not_pick_duplicates(self):
+        active = 'yeman-fan-host-runtime.log'
+        rotated = lambda n: f'yeman-fan-host-runtime.{n}.log'
+        sample = b'{"eventName":"oem.power-boundary-sample","details":{"state":"entered"}}\n'
+        self.archive(self.a, 12, 1, [(active, b''), (rotated(8), sample), (rotated(9), sample),
+                                   (rotated(10), sample), (rotated(11), sample), (rotated(11), sample),
+                                   ('nested/' + rotated(12), sample), (rotated('0013'), sample)])
+        report = measure_snapshot(self.a, [active], include_fan_runtime_rotations=True)
+        self.assertEqual(report['fanRuntimeRotationSelectionV1'], dict(discoveredNames=4,
+                         selectedNames=[rotated(n) for n in (11, 10, 9)], omittedNames=1))
+        active_view, duplicate, newest, older = report['members']
+        self.assertEqual(active_view['fanPowerBoundaryVolumeV1'], [])
+        self.assertEqual(duplicate['state'], 'ambiguous-member')
+        for view in (newest, older):
+            group, = view['fanPowerBoundaryVolumeV1']
+            self.assertEqual((group['route'], group['rows'], group['bytes']), ('gated-sample', 1, len(sample)))
+            self.assertEqual(group['example']['member'], view['member'])
+
+    def test_fan_power_boundary_routes_and_summary_scope(self):
+        fault, runtime, rotated = ('fan-host-fault.log', 'yeman-fan-host-runtime.log',
+                                   'yeman-fan-host-runtime.3.log')
+
+        def row(suffix, **details):
+            return json.dumps(dict(eventName='oem.power-' + suffix, details=details)).encode() + b'\n'
+
+        entered = row('boundary', state='entered')
+        ended = row('boundary', state='scope-ended')
+        sample = row('boundary-sample', state='scope-ended')
+        summary = row('boundary-summary', repeatCount=64,
+                      evidenceScope='repeated-Host-boundaries-only-not-WMI-or-physical-success')
+        bad_summary = row('boundary-summary', repeatCount=True)
+        hook = row('hook-unavailable')
+        self.archive(self.a, 12, 1, [(fault, entered + ended + summary + bad_summary + hook + sample),
+                                   (runtime, b'\xef\xbb\xbf' + ended + sample), (rotated, sample)])
+        volumes = measure_snapshot(self.a, [fault, runtime, rotated])['members']
+        expected = [
+            [('gate-free-ledger', 'entered', entered), ('gate-free-ledger', 'scope-ended', ended),
+             ('gate-free-ledger', 'reported-32-boundary-summary', summary),
+             ('gate-free-ledger', 'unqualified-summary', bad_summary), ('gate-free-ledger', 'hook-status', hook),
+             ('sample-in-fault-ledger', 'scope-ended', sample)],
+            [('runtime-copy-or-unpaired', 'scope-ended', b'\xef\xbb\xbf' + ended), ('gated-sample', 'scope-ended', sample)],
+            [('gated-sample', 'scope-ended', sample)],
+        ]
+        for volume, rows in zip(volumes, expected):
+            groups = sorted(volume['fanPowerBoundaryVolumeV1'], key=lambda g: g['example']['line'])
+            self.assertEqual(len(groups), len(rows))
+            for group, (route, phase, raw) in zip(groups, rows):
+                e = group['example']
+                self.assertEqual((group['route'], group['phase'], group['rows'], group['bytes']),
+                                 (route, phase, 1, len(raw)))
+                self.assertEqual(verify_line(self.a, e['archiveSha256'], e['member'], 0, e['line'],
+                                             e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                                 'verified-line-bytes')
+
+    def test_virtual_writer_requires_supported_same_row_envelope(self):
+        name = 'virtual-gamepad-samples.log'
+        base = dict(event='input-idle-window', pid=999, writerPid=37, writerProcessCreation100ns='92')
+        rows = [base, dict(base, writerEnvelopeSchema=True), dict(base, writerEnvelopeSchema=2),
+                dict(base, writerEnvelopeSchema=1), dict(base, writerEnvelopeSchema=1, writerProcessCreation100ns=None),
+                dict(base, writerEnvelopeSchema=1, writerPid=None, pid=37)]
+        payload = b''.join(json.dumps(row).encode() + b'\n' for row in rows) + b'broken\n'
+        self.archive(self.a, 12, 1, [(name, payload)])
+        member, = measure_snapshot(self.a, [name])['members']
+        self.assertEqual(member['rowsByReportedWriter'], {'writer-unresolved': 6, 'export-writer': 1})
+        self.assertEqual(member['virtualWriterEnvelopeRowsByStateV1'], {
+            'legacy-pid-only': 1, 'unsupported-envelope': 2, 'reported-pid-and-birth': 1,
+            'reported-pid-birth-unavailable': 1, 'invalid-fields': 1, 'row-uninterpreted': 1})
+        self.assertEqual(sum(g['rows'] for g in member['virtualGamepadFrequencyV1']
+                             if g['kind'] == 'periodic-sample'), 6)
+
+    def test_gpd_mouse_return_keeps_blockers_and_member_identity_separate(self):
+        active = 'native-lifecycle.log'
+        rotated = 'native-lifecycle.log.1'
+        scope = dict(event='native-foreground-isolation', family='gpd', desktopMouse=True,
+                     desktopMouseBackend='ymcc', pid=37, writerProcessCreation100ns='92')
+
+        def row(phase, **fields):
+            return (json.dumps(dict(scope, phase=phase) | fields) + '\n').encode()
+
+        blocked = 'restore-refresh-unverified'
+        self.archive(self.a, 12, 1, [(active, row('config-cycle-accepted') +
+            row(blocked, admissionBlocker='return-no-admitted-xusb') +
+            row(blocked, admissionBlocker='return-inventory-incomplete', writerProcessCreation100ns='91') +
+            row(blocked, admissionBlocker=['invalid']) + row(blocked) +
+            row(blocked, desktopMouseBackend='joyxoff') + row(blocked, desktopMouse=1) +
+            row(blocked, family='msi') + row(blocked, admissionBlocker='return-no-admitted-target').rstrip()),
+            (rotated, row('config-returned', configurationReturned=True))])
+        snapshot = measure_snapshot(self.a, [active, rotated])
+        first, second = [m['gpdMouseReturnReceiptVolumeV1']['groups'] for m in snapshot['members']]
+        self.assertEqual({(g['phase'], g['admissionBlocker'], g['reportedWriter']): g['rows'] for g in first}, {
+            ('config-cycle-accepted', 'not-applicable', 'export-writer'): 1,
+            (blocked, 'return-no-admitted-xusb', 'export-writer'): 1,
+            (blocked, 'return-inventory-incomplete', 'same-pid-other-birth'): 1,
+            (blocked, 'not-reported', 'export-writer'): 1,
+            (blocked, 'unclassified', 'export-writer'): 1})
+        self.assertEqual([(g['phase'], g['rows']) for g in second], [('config-returned', 1)])
+        for group in first + second:
+            e = group['example']
+            self.assertEqual(verify_line(self.a, e['archiveSha256'], e['member'], e['archiveEntryOccurrence'],
+                                         e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                             'verified-line-bytes')
+
+    def test_fan_instance_receipts_only_join_exact_tuple_within_selected_archive(self):
+        fault = 'fan-host-fault.log'
+        runtime = 'yeman-fan-host-runtime.325.log'
+
+        def row(instance, pid=41, event='power.fault-locked', mvid='e' * 32, **overrides):
+            instance *= 32
+            return (json.dumps(dict(dict(eventName=event, processId=pid, hostInstanceId=instance,
+                runId=f'fan-host:{pid}:{instance}', details=dict(assemblyMvid=mvid, evidenceScope=FAN_IDENTITY_SCOPE)),
+                **overrides)) + '\n').encode()
+
+        self.archive(self.a, 12, 1, [(fault, row('a') + row('b') + row('a', 42) + row('c') +
+            row('d', runId='wrong') + row('d', event='host.identity').rstrip()),
+            (runtime, row('a', event='host.identity') + row('a', event='host.identity') +
+             row('b', event='host.identity', mvid='unknown') + row('c', event='host.identity') +
+             row('c', event='host.identity', mvid='f' * 32))])
+        snapshot = measure_snapshot(self.a, [fault, runtime])
+        report = fan_instance_identity_evidence(snapshot['members'])
+        groups = {(g['processId'], g['hostInstanceId'][0]): g for g in report['groups']}
+        self.assertEqual({k: g['identityState'] for k, g in groups.items()}, {
+            (41, 'a'): 'same-instance-reported-mvid', (41, 'b'): 'startup-identity-unqualified',
+            (41, 'c'): 'conflicting-startup-mvids', (42, 'a'): 'startup-identity-not-retained-in-selected-volumes'})
+        self.assertEqual([(g['member'], g['rows']) for g in groups[41, 'a']['members']], [(fault, 1), (runtime, 2)])
+        self.assertEqual(report['members'][0]['rowsWithoutQualifiedInstance'], 1)
+        a, = groups[41, 'a']['members'][1]['identityExamples']
+        e = a['example']
+        self.assertEqual(verify_line(self.a, e['archiveSha256'], runtime, e['archiveEntryOccurrence'], e['line'],
+                                     e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
+        fault_only = fan_instance_identity_evidence(snapshot['members'][:1])
+        self.assertTrue(all(g['identityState'] == 'startup-identity-not-retained-in-selected-volumes'
+                            for g in fault_only['groups']))
+
+    def test_fan_always_on_startup_marker_coexists_with_legacy_identity(self):
+        fault = 'fan-host-fault.log'
+        runtime = 'yeman-fan-host-runtime.log'
+
+        def row(n, event, details):
+            return (json.dumps(dict(processId=5, hostInstanceId=n * 32, runId='fan-host:5:' + n * 32,
+                                    eventName=event, details=details)) + '\n').encode()
+
+        start = 'host.instance-started'
+        marker = 'loadedHostMvidGuidBytesHexV1'
+        a, b = 'a' * 32, 'b' * 32
+        self.archive(self.a, 12, 1, [(fault, row('1', start, {marker: a}) + row('2', start, {}) +
+            row('3', start, {marker: None}) + row('4', start, {marker: a})),
+            (runtime, row('2', 'host.identity', dict(assemblyMvid=a, evidenceScope=FAN_IDENTITY_SCOPE)) +
+             row('4', 'host.identity', dict(assemblyMvid=b, evidenceScope=FAN_IDENTITY_SCOPE)))])
+        eligible = fan_instance_identity_evidence(measure_snapshot(self.a, [fault, runtime])['members'])['groups']
+        self.assertEqual([g['identityState'] for g in eligible], ['same-instance-reported-mvid',
+            'same-instance-reported-mvid', 'startup-identity-unqualified', 'conflicting-startup-mvids'])
+        self.assertEqual(eligible[0]['members'][0]['identityExamples'][0]['event'], start)
+        self.assertEqual(eligible[0]['reportedMvidGuidBytesHex'], a)
+
+    def test_fan_heartbeat_keeps_marker_and_outcome_independent(self):
+        name = 'yeman-fan-host-runtime.323.log'
+        operation = 'heartbeat-session-verify'
+        detail = dict(operation=operation, timedOut=False)
+        base = dict(eventName='hc-operation.return', operation=operation, details=detail,
+                    schemaVersion=2, diagnosticSchemaVersion=1)
+        compact = dict(base, runtimeEnvelopeDefaultsV1=1)
+        rows = [base, compact, dict(compact, details=dict(detail, error='failed')),
+                dict(base, details=dict(detail, timedOut=True)),
+                dict(base, eventName='hc-operation.begin', details=dict(operation=operation)),
+                dict(base, operation='unrelated'), dict(base, details=dict(detail, timedOut=0))]
+        payload = b''.join(json.dumps(row).encode() + b'\r\n' for row in rows)
+        self.archive(self.a, 12, 1, [(name, payload)])
+        member, = measure_snapshot(self.a, [name])['members']
+        groups = member['fanHeartbeatVolumeV1']
+        self.assertEqual({(g['outcome'], g['encoding']): g['rows'] for g in groups}, {
+            ('no-timeout-no-error-reported', 'unmarked'): 1, ('no-timeout-no-error-reported', 'restored'): 1,
+            ('reported-error', 'unqualified-marker'): 1, ('reported-timeout', 'unmarked'): 1,
+            ('begin', 'unmarked'): 1, ('unqualified-operation', 'unmarked'): 1,
+            ('unqualified-return', 'unmarked'): 1})
+        self.assertEqual(sum(g['bytes'] for g in groups), len(payload))
+        for group in groups:
+            e = group['example']
+            self.assertEqual(verify_line(self.a, e['archiveSha256'], name, e['archiveEntryOccurrence'],
+                                         e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                             'verified-line-bytes')
+
+    def test_fan_heartbeat_timeout_is_not_a_return_or_retirement(self):
+        name = 'fan-host-fault.log'
+        operation = 'heartbeat-session-verify'
+        detail = dict(operation=operation, phase='fixture', timeoutSeconds=15)
+        timeout = dict(eventName='hc-operation.timeout', operation=operation, details=detail)
+        rows = [timeout, dict(timeout, details=dict(detail, timeoutSeconds=15.0)),
+                dict(timeout, details=dict(detail, phase='')),
+                dict(timeout, eventName='hc.timeout-returned-retired'),
+                dict(timeout, eventName='hc-operation.return', details=dict(detail, timedOut=True)),
+                dict(timeout, eventName='api.request-failure', details=dict(detail, code='HC_OPERATION_TIMEOUT')),
+                dict(timeout, operation='other', details=dict(detail, operation='other')),
+                dict(timeout, details=dict(operation=operation, timeoutSeconds=15))]
+        payload = b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+        self.archive(self.a, 12, 1, [(name, payload)])
+        member, = measure_snapshot(self.a, [name])['members']
+        groups = {(g['event'], g['outcome']): g for g in member['fanHeartbeatVolumeV1']}
+        self.assertEqual({key: g['rows'] for key, g in groups.items()}, {
+            ('hc-operation.timeout', 'started-call-budget-exceeded'): 2,
+            ('hc-operation.timeout', 'unqualified-timeout'): 2,
+            ('hc-operation.return', 'reported-timeout'): 1})
+        e = groups['hc-operation.timeout', 'started-call-budget-exceeded']['example']
+        self.assertEqual(e['line'], 1)
+        self.assertEqual(verify_line(self.a, e['archiveSha256'], name, e['archiveEntryOccurrence'],
+                                     e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                         'verified-line-bytes')
+
+    def test_fan_timeout_delta_bounds_operation_labels_and_keeps_retirement(self):
+        name = 'fan-host-fault.log'
+        prefix = b'{"eventName":"prior"}\n'
+        def row(event, **details):
+            return json.dumps(dict(eventName=event, details=details)).encode() + b'\n'
+        suffix = b''.join(row('hc-operation.timeout', operation=f'op-{i}', timeoutSeconds=15) for i in range(65))
+        suffix += row('hc-operation.timeout', operation='op-0', timeoutSeconds=15.0)
+        suffix += b'{"eventName":"hc-operation.timeout","operation":"different","details":{"operation":"close","timeoutSeconds":15}}\n'
+        suffix += row('hc.timeout-returned-retired')
+        self.archive(self.a, 12, 1, [(name, prefix)])
+        self.archive(self.b, 21, 2, [(name, prefix + suffix)])
+        member, = measure(self.a, self.b, [name])['members']
+        evidence = member['fanTimeoutEvidenceVolumeV1']
+        self.assertEqual(evidence['memberRole'], 'fault-ledger')
+        self.assertEqual(evidence['rowsBeyondGroupLimit'], 1)
+        groups = {(g['outcome'], g['operation']): g for g in evidence['groups']}
+        self.assertEqual(len(groups), 67)
+        self.assertIn(('unqualified-timeout', 'op-0'), groups)
+        self.assertIn(('unqualified-operation', None), groups)
+        e = groups['reported-retired-return', None]['example']
+        self.assertEqual(e['line'], 69)
+        self.assertEqual(verify_line(self.b, e['archiveSha256'], name, e['archiveEntryOccurrence'],
+                                     e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                         'verified-line-bytes')
+
+    def test_fan_runtime_numbered_rotation_requires_unique_complete_byte_prefix(self):
+        n = 'yeman-fan-host-runtime.log'
+        volume = lambda i: f'yeman-fan-host-runtime.{i}.log'
+        prefix = b'{"eventName":"prior"}\n'
+        suffix = b'{"eventName":"hc-operation.begin"}\n'
+        active = b'{"eventName":"later"}\n'
+        self.archive(self.a, 12, 1, [(n, prefix), (volume(322), prefix)])
+        self.archive(self.b, 21, 2, [(n, active), (volume(322), prefix), (volume(323), prefix + suffix),
+                                     (volume(324), active)])
+        row, = measure(self.a, self.b, [n], recover_first_rotation=True)['members']
+        self.assertEqual(row['state'], 'exact-prefix-in-fan-runtime-numbered-volume')
+        self.assertEqual(row['numberedCandidates'], [323, 324])
+        self.assertNotIn('deltaBytes', row)
+        self.assertEqual(row['laterActive']['state'], 'active-member-overlap')
+        entry = row['rotatedSuffix']
+        self.assertEqual((entry['member'], entry['deltaBytes'], entry['deltaLines']), (volume(323), len(suffix), 1))
+        e = entry['events'][0]['example']
+        self.assertEqual(verify_line(self.b, e['archiveSha256'], e['member'], e['archiveEntryOccurrence'],
+                                     e['line'], e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
+                         'verified-line-bytes')
+        for candidates, status in [([], 'no-new-fan-runtime-numbered-volume'),
+                ([(volume(323), prefix + suffix), (volume(324), prefix)], 'ambiguous-rotated-prefix'),
+                ([(volume(323), prefix + suffix), (volume(323), active)], 'ambiguous-member'),
+                ([(volume(323), prefix + suffix[:-1])], 'rotated-prefix-not-lf-bounded'),
+                ([(volume(i), prefix) for i in range(323, 327)], 'fan-runtime-numbered-volume-budget-exceeded')]:
+            with self.subTest(status=status), warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                self.archive(self.b, 21, 2, [(n, active), *candidates])
+                row, = measure(self.a, self.b, [n], recover_first_rotation=True)['members']
+                self.assertEqual(row['rotationRecovery'], status)
+                self.assertNotIn('rotatedSuffix', row)
+
+    def test_first_rotation_separates_volumes_and_frequency(self):
+        n = 'virtual-gamepad.log'
+        def row(event, birth='92'):
+            return json.dumps(dict(event=event, writerEnvelopeSchema=1, writerPid=37,
+                                   writerProcessCreation100ns=birth)).encode() + b'\r\n'
+        prefix, sample, terminal, other = (row('old'), row('input-idle-window'), row('input-signal-activity'), row('unknown', '91'))
+        suffix = sample + terminal
+        self.archive(self.a, 12, 1, [(n, prefix), (n+'.1', row('older'))])
+        self.archive(self.b, 21, 2, [(n, other), (n+'.1', prefix + suffix)])
+        self.assertEqual(measure(self.a, self.b, [n])['members'][0]['state'], 'not-an-established-prefix')
+        r, = measure(self.a, self.b, [n], recover_first_rotation=True)['members']
+        self.assertEqual(r['state'], 'exact-prefix-in-first-rotation')
+        self.assertNotIn('deltaBytes', r)
+        s, a = r['rotatedSuffix'], r['laterActive']
+        self.assertEqual(s['deltaBytes'], len(suffix))
+        self.assertEqual(a['retainedBytes'], len(other))
+        self.assertNotIn('deltaBytes', a)
+        groups = {g['kind']: g['bytes'] for g in s['virtualGamepadFrequencyV1']}
+        self.assertEqual(groups, {'periodic-sample': len(sample), 'event-or-transition-evidence': len(terminal)})
+        self.assertEqual(a['virtualGamepadFrequencyV1'], [dict(kind='unclassified', reportedWriter='same-pid-other-birth', rows=1, bytes=len(other))])
+        for segment, member, expected_line in ((s, n+'.1', 2), (a, n, 1)):
+            for event in segment['events']:
+                w = event['example']
+                self.assertEqual(w['member'], member)
+                self.assertGreaterEqual(w['line'], expected_line)
+                self.assertEqual(verify_line(self.b, w['archiveSha256'], member, w['archiveEntryOccurrence'], w['line'],
+                    w['byteOffset'], w['byteLength'], w['rawLineSha256'])['state'], 'verified-line-bytes')
+
+    def test_first_rotation_keeps_low_receipt_when_later_active_is_missing(self):
+        name = 'virtual-gamepad.log'
+        rotated = name + '.1'
+        prefix = b'{"event":"older"}\n'
+        sample = b'{"event":"input-idle-window"}\n'
+        failure = b'{"event":"input-idle-window","ok":false}\n'
+        self.archive(self.a, 12, 1, [(name, prefix)])
+        self.archive(self.b, 21, 2, [(rotated, prefix + sample + failure)])
+        row, = measure(self.a, self.b, [name])['members']
+        self.assertEqual(row['state'], 'missing-member')
+        row, = measure(self.a, self.b, [name], recover_first_rotation=True)['members']
+        self.assertEqual(row['state'], 'exact-prefix-in-first-rotation')
+        self.assertEqual(row['laterActive'], dict(state='active-member-missing'))
+        self.assertNotIn('laterBytes', row)
+        self.assertNotIn('deltaBytes', row)
+        suffix = row['rotatedSuffix']
+        self.assertEqual(suffix['deltaBytes'], len(sample + failure))
+        groups = {group['kind']: group['bytes'] for group in suffix['virtualGamepadFrequencyV1']}
+        self.assertEqual(groups, {'periodic-sample': len(sample), 'explicit-failure': len(failure)})
+        for entries, expected in (([(rotated, b'unrelated\n')], 'no-exact-rotated-prefix'),
+                                  ([], 'numbered-volume-missing')):
+            self.archive(self.b, 21, 2, entries)
+            row, = measure(self.a, self.b, [name], recover_first_rotation=True)['members']
+            self.assertEqual((row['state'], row['rotationRecovery']), ('missing-member', expected))
+            self.assertNotIn('rotatedSuffix', row)
+
+    def test_first_rotation_rejects_ambiguous_or_incomplete_inputs(self):
+        n = 'virtual-gamepad.log'
+        for earlier_extra, later_extra, problem in (
+            ([], [], 'numbered-volume-missing'),
+            ([], [(n+'.1', b'junk\n')], 'no-exact-rotated-prefix'),
+            ([], [(n+'.1', b'old\npartial')], 'rotated-prefix-not-lf-bounded'),
+            ([], [(n+'.1', b'old\n'), (n+'.1', b'old\ndata\n')], 'ambiguous-member'),
+            ([(n+'.1', b'old\n')], [(n+'.1', b'old\nnew\n')], 'earlier-numbered-overlap-ambiguous'),
+        ):
+            with self.subTest(problem=problem), warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                self.archive(self.a, 12, 1, [(n, b'old\n'), *earlier_extra])
+                self.archive(self.b, 21, 2, [(n, b'active\n'), *later_extra])
+                r, = measure(self.a, self.b, [n], recover_first_rotation=True)['members']
+                self.assertEqual(r['rotationRecovery'], problem)
+                self.assertNotIn('rotatedSuffix', r)
+
+    def test_first_rotation_does_not_sum_active_reuse_or_partial_tail(self):
+        n = 'virtual-gamepad.log'
+        self.archive(self.a, 12, 1, [(n, b'old\n'), (n+'.1', b'older\n')])
+        for active, problem in ((b'older\n', 'active-member-overlap'), (b'partial', 'active-member-not-lf-bounded')):
+            self.archive(self.b, 21, 2, [(n, active), (n+'.1', b'old\nnew\n')])
+            r, = measure(self.a, self.b, [n], recover_first_rotation=True)['members']
+            self.assertEqual(r['rotatedSuffix']['deltaBytes'], 4)
+            self.assertEqual(r['laterActive'], dict(state=problem))
+
+    def test_writer_reuse_and_reversed_order_rejected(self):
+        self.archive(self.a, 12, 1, [])
+        self.archive(self.b, 21, 2, [], birth='93')
+        with self.assertRaisesRegex(ValueError, 'writers differ'):
+            measure(self.a, self.b, ['native-detail.log'])
+        self.archive(self.b, 21, 2, [])
+        with self.assertRaisesRegex(ValueError, 'operation order'):
+            measure(self.b, self.a, ['native-detail.log'])
+
+
+if __name__ == '__main__':
+    unittest.main()

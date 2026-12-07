@@ -3808,7 +3808,7 @@ def _optiscaler_template(backend, analysis, cfg):
     return sections, warnings
 
 
-def _optiscaler_configure_backend(game_dir, backend, analysis, cfg):
+def _optiscaler_configure_backend(game_dir, backend, analysis, cfg, power_current=None):
     config_path = _safe_join(game_dir, "OptiScaler.ini")
     try:
         text = _opti_read_ini(config_path)
@@ -3829,7 +3829,9 @@ def _optiscaler_configure_backend(game_dir, backend, analysis, cfg):
                 _opti_read_ini(temp)
                 if _opti_read_ini(config_path) != text:
                     raise ValueError("INI changed before publish")
-                os.replace(temp, _safe_join(game_dir, "OptiScaler.ini"))
+                target = _safe_join(game_dir, "OptiScaler.ini")
+                _opti_check_power(power_current)
+                os.replace(temp, target)
                 if _opti_read_ini(config_path) != updated:
                     raise ValueError("INI publish readback mismatch")
             finally:
@@ -4033,7 +4035,7 @@ def _opti_plain_path(path):
         current = parent
 
 
-def _opti_remove_backup(path, root=None):
+def _opti_validate_backup_cleanup(path, root):
     """Recursive cleanup is restricted to a verified child of the named store."""
     root = os.path.normcase(os.path.realpath(root or _ymcc_backup_root()))
     target = os.path.normcase(os.path.realpath(path))
@@ -4044,7 +4046,34 @@ def _opti_remove_backup(path, root=None):
     for current, dirs, files in os.walk(path):
         if any(_opti_is_reparse(os.path.join(current, n)) for n in dirs + files):
             raise ValueError("backup cleanup contains linked entry")
+
+
+def _opti_remove_backup(path, root=None, power_current=None):
+    _opti_validate_backup_cleanup(path, root)
+    _opti_check_power(power_current)
     shutil.rmtree(path)
+
+
+def _opti_retire_backup(path, root=None, power_current=None):
+    root = root or _ymcc_backup_root()
+    _opti_validate_backup_cleanup(path, root)
+    # Recovery scanners never descend into this directory. Use one slot per
+    # active path so interrupted cleanup cannot accumulate unbounded copies.
+    staging = _safe_join(root, ".ymcc-retired")
+    key = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()
+    retired = _safe_join(staging, key)
+    _opti_check_power(power_current)
+    os.makedirs(staging, exist_ok=True)
+    if os.path.lexists(retired):
+        _opti_remove_backup(retired, staging, power_current)
+    _opti_check_power(power_current)
+    os.rename(path, retired)
+    if os.path.lexists(path) or not os.path.isdir(retired):
+        raise ValueError("backup retirement unconfirmed")
+    try:
+        _opti_remove_backup(retired, staging)
+    except (OSError, ValueError) as error:
+        _olog("retired backup cleanup incomplete", error)
 
 
 def _safe_join(base, relative):
@@ -4176,7 +4205,7 @@ def _opti_manifest_target(manifest, fields):
     return targets[0]
 
 
-def _opti_empty_pending(game_dir, pending, cleanup_root=None):
+def _opti_empty_pending(game_dir, pending, cleanup_root=None, power_current=None):
     # Only an explicit install may discard its known empty preparation. There
     # are no original files or touched targets in this narrow state.
     try:
@@ -4189,7 +4218,7 @@ def _opti_empty_pending(game_dir, pending, cleanup_root=None):
                 _opti_manifest_target(m, ("game_dir",)) != _canonical_game_dir(game_dir) or
                 set(os.listdir(pending)) != {"files", "manifest.pending.json"} or os.listdir(os.path.join(pending, "files"))):
             return False
-        _opti_remove_backup(pending, cleanup_root)
+        _opti_retire_backup(pending, cleanup_root, power_current)
         return not os.path.lexists(pending)
     except (OSError, ValueError):
         return False
@@ -4258,19 +4287,30 @@ def _opti_lock(game_dir):
     # Do not unlink the inode: a waiting process may already have opened it.
 
 
-def _opti_mutation(game_dir, cfg, dry, fn, *args):
+def _opti_check_power(power_current):
+    if power_current is not None and not power_current():
+        raise RuntimeError("OPT_POWER_RETIRED")
+
+
+def _opti_mutation(game_dir, cfg, dry, fn, *args, power_current=None):
     try:
         _opti_target_check(game_dir, cfg)
         if dry:
             return fn(game_dir, cfg, True, *args)
+        _opti_check_power(power_current)
         with _opti_lock(game_dir):
-            return fn(game_dir, cfg, False, *args)
+            _opti_check_power(power_current)
+            result = fn(game_dir, cfg, False, *args, power_current=power_current)
+            if result.get("ok") and power_current is not None and not power_current():
+                return {"ok": False, "msgs": ["OPT_POWER_RETIRED: 电源许可已失效，操作可能已提交；请先检查当前状态。"]}
+            return result
     except Exception as e:
         return {"ok": False, "msgs": ["OptiScaler 已安全停止: " + str(e)]}
 
 
-def _opti_atomic_restore(source, destination, expected):
+def _opti_atomic_restore(source, destination, expected, power_current=None):
     observed = _opti_restore_hash(destination)
+    _opti_check_power(power_current)
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".YeManCC-restore-", suffix=".tmp", dir=os.path.dirname(destination))
     os.close(fd)
@@ -4280,6 +4320,7 @@ def _opti_atomic_restore(source, destination, expected):
             raise ValueError("还原文件校验失败")
         if _opti_restore_hash(destination) != observed:
             raise ValueError("restore target changed during copy")
+        _opti_check_power(power_current)
         os.replace(temp, destination)
         if _sha256(destination) != expected:
             raise ValueError("还原后校验失败")
@@ -4360,11 +4401,12 @@ def _opti_check_client_cleanup_scope(game_dir, plan):
             raise ValueError("OPT 客户端卸载可能清理已有文件，请先备份或移走后重试: " + rel)
 
 
-def _optiscaler_install(game_dir, cfg, dry, backend="auto", acknowledge_anticheat=False, executable=None):
-    return _opti_mutation(game_dir, cfg, dry, _optiscaler_install_locked, backend, acknowledge_anticheat, executable)
+def _optiscaler_install(game_dir, cfg, dry, backend="auto", acknowledge_anticheat=False, executable=None, *, power_current=None):
+    return _opti_mutation(game_dir, cfg, dry, _optiscaler_install_locked, backend, acknowledge_anticheat, executable,
+                          power_current=power_current)
 
 
-def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_anticheat=False, executable=None):
+def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_anticheat=False, executable=None, *, power_current=None):
     hard_missing = [item for item in (cfg.get("missing") or [])
                     if str(item).startswith("OptiScaler.dll")]
     if hard_missing:
@@ -4419,7 +4461,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
     if os.path.lexists(other):
         raise ValueError("发现其它未完成的安装事务，请先选择卸载并还原")
     _opti_plain_path(pending)
-    if os.path.lexists(pending) and (dry or not _opti_empty_pending(game_dir, pending, cleanup_root)):
+    if os.path.lexists(pending) and (dry or not _opti_empty_pending(game_dir, pending, cleanup_root, power_current)):
         return {"ok": False, "msgs": ["发现未完成的安装事务，已保留备份并拒绝覆盖: " + pending]}
     if dry:
         return {"ok": True, "dry": True, "count": len(plan),
@@ -4429,11 +4471,13 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
                 "source": cfg.get("source_root"),
                 "version": _optiscaler_source_version(cfg)}
 
+    _opti_check_power(power_current)
     pending_confirmed = None
     published = False
     try:
         parent = os.path.dirname(bdir)
         _opti_plain_path(parent)
+        _opti_check_power(power_current)
         os.makedirs(parent, exist_ok=True)
         if os.path.exists(pending):
             return {"ok": False, "msgs": ["发现未完成的安装事务，已保留备份并拒绝覆盖: " + pending]}
@@ -4474,7 +4518,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
         manifest["created_directories"] = sorted(created_dirs, key=lambda rel: (len(rel), rel.lower()))
         # 先完整备份并校验全部原文件，期间不覆盖游戏目录。
         for index, p in enumerate(plan):
-            dst = p["dst"]
+            _opti_check_power(power_current)
             dst = _safe_join(game_dir, p["rel"])
             exists = os.path.exists(dst)
             if exists and not os.path.isfile(dst):
@@ -4499,14 +4543,17 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
             manifest["items"].append({"rel": p["rel"], "had_original": had_original,
                                        "backup": bak_rel, "original_sha256": original_sha256,
                                        "source_sha256": source_sha256, "touched": False})
+        _opti_check_power(power_current)
         _write_json_file(os.path.join(pending, "manifest.pending.json"), manifest)
         pending_confirmed = json.loads(json.dumps(manifest))
 
         manifest["prepared"] = True
+        _opti_check_power(power_current)
         _write_json_file(os.path.join(pending, "manifest.pending.json"), manifest)
         pending_confirmed = json.loads(json.dumps(manifest))
         # Copy through a same-directory temporary file, then atomically replace.
         for index, p in enumerate(plan):
+            _opti_check_power(power_current)
             dst = _safe_join(game_dir, p["rel"])
             item = manifest["items"][index]
             current_hash = _sha256(dst)
@@ -4526,6 +4573,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
                 expected = manifest["items"][index]["source_sha256"]
                 if _sha256(tmp_dst) != expected:
                     raise RuntimeError("写入前校验失败: " + p["rel"])
+                _opti_check_power(power_current)
                 os.replace(tmp_dst, dst)
                 # Mark the destination before the post-write verification so
                 # even a verification failure can restore this file.
@@ -4540,7 +4588,8 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
                 raise RuntimeError("写入后校验失败: " + p["rel"])
             written += 1
 
-        configured = _optiscaler_configure_backend(game_dir, selected_backend, analysis, cfg)
+        _opti_check_power(power_current)
+        configured = _optiscaler_configure_backend(game_dir, selected_backend, analysis, cfg, power_current)
         if not configured.get("ok"):
             raise RuntimeError("后端配置失败: " + "；".join(configured.get("msgs") or []))
         manifest["backend_config"] = configured.get("values") or {}
@@ -4551,12 +4600,15 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
                 raise ValueError("提交前文件丢失: " + item["rel"])
         manifest["state"] = "committed"
         committed = _opti_shared_manifest(manifest, cfg) if slot else manifest
+        _opti_check_power(power_current)
         _write_json_file(os.path.join(pending, "manifest.json"), committed)
         if slot:
             if _opti_card_slot(game_dir, executable) != slot or os.path.lexists(slot):
                 raise ValueError("OPT 卡片或备份槽在安装期间变化，停止提交")
+            _opti_check_power(power_current)
             os.rename(pending, bdir)  # Windows rename refuses an existing destination.
         else:
+            _opti_check_power(power_current)
             os.replace(pending, bdir)
         published = not os.path.lexists(pending)
         if not published or _opti_load_json(ymanifest) != committed:
@@ -4586,7 +4638,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
                 # Keep any corrupt/future/foreign replacement and its originals.
                 recorded = _opti_load_json(os.path.join(pending, "manifest.pending.json"))
                 if pending_confirmed is not None and recorded == pending_confirmed:
-                    _opti_remove_backup(pending, cleanup_root)
+                    _opti_retire_backup(pending, cleanup_root)
             except (OSError, ValueError):
                 pass
         msg = "OptiScaler 安装事务失败，" + ("回滚未完成: " if rollback_errors else "已回滚: ") + str(e)
@@ -4830,7 +4882,7 @@ def _opti_client_restore_plan(game_dir, cdir, m):
     return prepared
 
 
-def _opti_apply_restore(game_dir, prepared, dry, created_dirs=None, runtime_log=False):
+def _opti_apply_restore(game_dir, prepared, dry, created_dirs=None, runtime_log=False, power_current=None):
     created_dirs = created_dirs or []
     if not isinstance(created_dirs, list) or len(created_dirs) > 4096:
         raise ValueError("创建目录清单无效")
@@ -4861,11 +4913,12 @@ def _opti_apply_restore(game_dir, prepared, dry, created_dirs=None, runtime_log=
             if item["backup"]:
                 actions.append("restore " + rel)
                 if not dry:
-                    _opti_atomic_restore(item["backup"], dst, item["hash"])
+                    _opti_atomic_restore(item["backup"], dst, item["hash"], power_current)
                     restored += 1
             elif os.path.isfile(dst):
                 actions.append("delete " + rel)
                 if not dry:
+                    _opti_check_power(power_current)
                     os.remove(dst)
                     if os.path.lexists(dst):
                         raise ValueError("delete acknowledgement mismatch")
@@ -4879,6 +4932,7 @@ def _opti_apply_restore(game_dir, prepared, dry, created_dirs=None, runtime_log=
                 if os.path.lexists(log_path):
                     if _opti_runtime_log_state(log_path) != log_state:
                         raise ValueError("运行日志在还原期间变化，已保留")
+                    _opti_check_power(power_current)
                     os.remove(log_path)
                     if os.path.lexists(log_path):
                         raise ValueError("运行日志删除未确认")
@@ -4893,6 +4947,7 @@ def _opti_apply_restore(game_dir, prepared, dry, created_dirs=None, runtime_log=
             try:
                 dd = _safe_join(game_dir, os.path.relpath(dd, game_dir))
                 if os.path.isdir(dd) and not os.listdir(dd):
+                    _opti_check_power(power_current)
                     os.rmdir(dd)
             except (OSError, ValueError) as e:
                 failures.append(dd + ": " + str(e))
@@ -4903,8 +4958,8 @@ def _opti_apply_restore(game_dir, prepared, dry, created_dirs=None, runtime_log=
     return result
 
 
-def _optiscaler_uninstall(game_dir, cfg, dry, executable=None):
-    return _opti_mutation(game_dir, cfg, dry, _optiscaler_uninstall_locked, executable)
+def _optiscaler_uninstall(game_dir, cfg, dry, executable=None, *, power_current=None):
+    return _opti_mutation(game_dir, cfg, dry, _optiscaler_uninstall_locked, executable, power_current=power_current)
 
 
 def _opti_client_backup_owned(cdir, prepared):
@@ -4922,7 +4977,7 @@ def _opti_client_backup_owned(cdir, prepared):
     return actual == expected
 
 
-def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None):
+def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None, *, power_current=None):
     ybdir = _find_ymcc_backup_dir(game_dir)
     shared = _opti_shared_pending(game_dir)
     pendings = [path for path in (_ymcc_backup_dir(game_dir) + ".pending", shared) if os.path.lexists(path)]
@@ -4939,12 +4994,12 @@ def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None):
         prepared = _opti_ymcc_restore_plan(game_dir, pending, m, recovery=True)
         if not observed or _sha256(manifest_path) != observed:
             raise ValueError("recovery manifest changed before apply")
-        result = _opti_apply_restore(game_dir, prepared, dry, m.get("created_directories", []))
+        result = _opti_apply_restore(game_dir, prepared, dry, m.get("created_directories", []), power_current=power_current)
         result.update(via="pending_recovery", backend=m.get("backend"))
         if result["ok"] and not dry:
             if _sha256(manifest_path) != observed:
                 raise ValueError("recovery manifest changed before clear")
-            _opti_remove_backup(pending, os.path.dirname(shared) if pending == shared else None)
+            _opti_retire_backup(pending, os.path.dirname(shared) if pending == shared else None, power_current)
         return result
     if ybdir:
         if _find_client_backup(game_dir):
@@ -4955,12 +5010,13 @@ def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None):
         prepared = _opti_ymcc_restore_plan(game_dir, ybdir, m)
         if not observed or _sha256(manifest_path) != observed:
             raise ValueError("manifest changed before apply")
-        result = _opti_apply_restore(game_dir, prepared, dry, m.get("created_directories", []), runtime_log=True)
+        result = _opti_apply_restore(game_dir, prepared, dry, m.get("created_directories", []), runtime_log=True,
+                                     power_current=power_current)
         result.update(via="yemancc", backend=m.get("backend"))
         if result["ok"] and not dry:
             if _sha256(manifest_path) != observed:
                 raise ValueError("manifest changed before clear")
-            _opti_remove_backup(ybdir)
+            _opti_retire_backup(ybdir, power_current=power_current)
         return result
     slot = _opti_card_slot(game_dir, executable) if executable else None
     found = _find_client_backup(game_dir, slot)
@@ -4975,7 +5031,8 @@ def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None):
             raise ValueError("client manifest changed before apply")
         log_preexisted = any(r["Existed"] and r["RelativePath"].lower() == OPTI_RUNTIME_LOG.lower()
                              for r in m.get("PreInstallKeyFiles", []))
-        result = _opti_apply_restore(game_dir, prepared, dry, m.get("InstalledDirectories", []), runtime_log=not log_preexisted)
+        result = _opti_apply_restore(game_dir, prepared, dry, m.get("InstalledDirectories", []), runtime_log=not log_preexisted,
+                                     power_current=power_current)
         result["via"] = "optiscalerclient"
         # Retire only a slot proven by the card or the official same-directory
         # key, and only after all tracked files were restored and verified.
@@ -4988,8 +5045,10 @@ def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None):
                 return result
             staging = os.path.dirname(shared)
             _opti_plain_path(staging)
+            _opti_check_power(power_current)
             os.makedirs(staging, exist_ok=True)
             retired = os.path.join(staging, os.path.basename(cdir) + ".restored-" + os.urandom(8).hex())
+            _opti_check_power(power_current)
             os.rename(cdir, retired)
             try:
                 _opti_remove_backup(retired, staging)
@@ -5001,6 +5060,19 @@ def _optiscaler_uninstall_locked(game_dir, cfg, dry, executable=None):
     return _optiscaler_uninstall_untracked(game_dir, cfg, dry)
 
 
+def _opti_inherited_power_check(value):
+    if os.name != "nt" or not re.fullmatch(r"[1-9][0-9]{0,19}", value):
+        raise ValueError("invalid OPT power event")
+    handle = int(value)
+    if handle >= (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1:
+        raise ValueError("invalid OPT power event")
+    wait = ctypes.WinDLL("kernel32", use_last_error=True).WaitForSingleObject
+    wait.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    wait.restype = ctypes.c_uint32
+    # Borrow the inherited SYNCHRONIZE-only handle until process exit.
+    return lambda: wait(handle, 0) == 258
+
+
 def optiscaler_cmd(argv, dry=False):
     try:
         if len(argv) < 2:
@@ -5008,6 +5080,7 @@ def optiscaler_cmd(argv, dry=False):
         sub, game_dir, backend = str(argv[0]).lower(), argv[1], "auto"
         acknowledge_anticheat = False
         executable = None
+        power_current = None
         if sub not in ("analyze", "status", "install", "uninstall"):
             raise ValueError("unknown optiscaler subcommand: " + sub)
         i = 2
@@ -5025,11 +5098,14 @@ def optiscaler_cmd(argv, dry=False):
                 backend = argv[i]
             elif str(arg).startswith("--backend="):
                 backend = str(arg).split("=", 1)[1]
+            elif str(arg).startswith("--ymcc-power-event=") and sub in ("install", "uninstall") and power_current is None:
+                power_current = _opti_inherited_power_check(str(arg).split("=", 1)[1])
             else:
                 raise ValueError("unknown/incomplete optiscaler option: " + str(arg))
             i += 1
         if backend not in ("auto", "fsr", "xess"):
             raise ValueError("unsupported backend: " + backend)
+        _opti_check_power(power_current)
         cfg = _optiscaler_cfg()
         if sub == "analyze":
             payload = _optiscaler_analyze(game_dir, cfg)
@@ -5040,9 +5116,10 @@ def optiscaler_cmd(argv, dry=False):
             payload = dict(st, ok=not bool(st.get("msgs")), available_backends=cfg.get("available_backends") or [], source=cfg.get("source_root"))
             payload.setdefault("version", _optiscaler_source_version(cfg))
         elif sub == "install":
-            payload = _optiscaler_install(game_dir, cfg, dry, backend, acknowledge_anticheat, executable)
+            payload = _optiscaler_install(game_dir, cfg, dry, backend, acknowledge_anticheat, executable,
+                                          power_current=power_current)
         else:
-            payload = _optiscaler_uninstall(game_dir, cfg, dry, executable)
+            payload = _optiscaler_uninstall(game_dir, cfg, dry, executable, power_current=power_current)
     except Exception as e:
         payload = {"ok": False, "msgs": ["OptiScaler 已安全停止: " + str(e)]}
     print(json.dumps(payload, ensure_ascii=True))

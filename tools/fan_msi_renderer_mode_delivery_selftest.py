@@ -16,7 +16,7 @@ def main():
     root=Path(__file__).resolve().parents[1];out=args.output.resolve();source=args.native.resolve()
     if out.exists():raise RuntimeError('Output must be new')
     out.mkdir(parents=True);raw=source.read_bytes();text=raw.decode('utf-8-sig')
-    signatures={'ArmExtract.inc':'static void fanLeaseKeepaliveArm(const std::string& leaseId, const char* source, ULONGLONG receiptEpoch = 0) {',
+    signatures={'ArmExtract.inc':'static void fanLeaseKeepaliveArm(const std::string& leaseId,',
       'NoteExtract.inc':'static void fanHostNoteMsiModeWrite(unsigned long long generation) noexcept {',
       'ModeExtract.inc':'static void fanLeaseKeepaliveAddMsiMode(json& payload) {',
       'TickExtract.inc':'static void fanLeaseKeepaliveTick() {'}
@@ -68,7 +68,7 @@ def main():
         compiled=subprocess.run(['cmd.exe','/d','/c',str(out/'compile.cmd')],cwd=out,stdout=log,stderr=subprocess.STDOUT)
     if compiled.returncode:print((out/'compile.log').read_text(encoding='utf-8',errors='replace'));return compiled.returncode
     cases=['lease-clock-ownership','lease-clock-enable','lease-clock-preset','lease-clock-mixed','lease-clock-evidence','lease-clock-refused-boundaries','renderer-starvation','duplicate-for-deferred','native-backup','zero-edge','multiple-edges','authorization','lease-boundary','malformed','existing-field','stale-power','stale-epoch','off','sleep','large-body','routing','cold-generation','header-casing','stop-flags','metadata-failure','during-epoch','during-power','during-lease','during-off','canonical-body','fallback-bodies','canonical-invalid','canonical-build-failure','fallback-during-epoch','fallback-during-power','fallback-during-lease','fallback-during-off'];results=[]
-    cases.append('renderer-expiry-rearm')
+    cases.extend(['renderer-expiry-rearm','acquire-grant-handoff','lease-log-sequence'])
     for case in cases:
         run=subprocess.run([str(out/'fixture.exe'),case],capture_output=True,text=True,encoding='utf-8');value=json.loads(run.stdout)
         if run.returncode not in(0,1)or'fixtureError'in value:raise RuntimeError(case+' fixture failure: '+run.stdout+run.stderr)

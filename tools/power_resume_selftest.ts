@@ -18,9 +18,9 @@ function createSharedAppFixture(ports: any = {}): any {
   const handlers = new Map<string, Set<(value: any) => void>>(), timers = new Map<number, { fn: () => void; ms: number }>();
   const pending: any[] = [], observed: any[] = [];
   const listen = (name: string, listener: (value: any) => void) => { let row = handlers.get(name); if (!row) handlers.set(name, row = new Set()); row.add(listener); return () => row!.delete(listener); };
-  const app = createActualAppResume({ ...ports, listen, confirmReady: (listener:any) => source.requestSharedPowerLifecycleReadyConfirmation(listener), sharedSnapshot: () => { const state = source?.getSharedPowerLifecycle() ?? null; ports.sharedRead?.(state); return state; } });
+  const app = createActualAppResume({ ...ports, listen, confirmReady: (listener:any) => source.requestSharedPowerLifecycleReadyConfirmation(listener), reconcile: (reason:string) => source.requestSharedPowerLifecycleReconcile(reason), sharedSnapshot: () => { const state = source?.getSharedPowerLifecycle() ?? null; ports.sharedRead?.(state); return state; } });
   source = createSharedPowerLifecycleSource({
-    read: () => { reads++; return new Promise((resolve, reject) => pending.push({ resolve, reject })); },
+    read: signal => { reads++; return new Promise((resolve, reject) => pending.push({ resolve, reject, signal })); },
     listen,
     clock: { setTimeout(fn, ms) { const id = ++serial; timers.set(id, { fn, ms }); return id; }, clearTimeout(id: any) { timers.delete(id); } },
   });
@@ -48,7 +48,48 @@ function createActualAppResume(ports: any = {}): any {
   throw new Error('Canonical App source preparation required');
 }
 const flushApp = async () => { for (let i = 0; i < 80; i++) await Promise.resolve(); };
-const sharedAppState = (generation: number, phase = 'ready', known = true) => ({ generation, phase, known, notificationPending: false, hardwareWritesAllowed: phase === 'ready' });
+const sharedAppState = (generation: number, phase = 'ready', known = true) => ({ generation, phase, known, suspendSerial: 0, notificationPending: false, hardwareWritesAllowed: phase === 'ready' });
+
+await test('actual App shared source stops old confirmation fanout and retains current demand', async () => {
+  const f = createSharedAppFixture();
+  const deliveries: string[] = [];
+  const released: Array<() => void> = [];
+  try {
+    await f.boot();
+    const old = f.fact('ready', 1, 1);
+    const next = f.fact('ready', 3, 3, { suspendSerial: 1 });
+    const suspend = f.fact('suspending', 2, 2, { suspendSerial: 1 });
+    released.push(f.source.onSharedPowerLifecycle(() => {}, {onReadyRecheck: (state: any) => deliveries.push(`recheck:${state.suspendSerial}`)}));
+    released.push(f.source.requestSharedPowerLifecycleReadyConfirmation((state: any) => {
+      deliveries.push(`first:${state.suspendSerial}`);
+      f.emit(suspend);
+    }));
+    released.push(f.source.requestSharedPowerLifecycleReadyConfirmation((state: any) => deliveries.push(`second:${state.suspendSerial}`)));
+    await flushApp();
+    assert.equal(f.pending.length, 1);
+    f.pending.shift().resolve(old);
+    await flushApp();
+    assert.deepEqual(deliveries, ['first:0']);
+    assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 1);
+    assert.equal(f.pending.length, 1, 'the new suspend can start its own read');
+    const retired = f.pending.shift();
+    f.emit(next);
+    await flushApp();
+    assert.equal(retired.signal.aborted, true);
+    assert.equal(f.pending.length, 1);
+    retired.resolve(suspend);
+    await flushApp();
+    assert.deepEqual(deliveries, ['first:0']);
+    f.pending.shift().resolve(next);
+    await flushApp();
+    assert.deepEqual(deliveries, ['first:0', 'second:1', 'recheck:1']);
+    assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 0);
+    assert.equal(f.timers.size, 0);
+  } finally {
+    for (const release of released.reverse()) release();
+    await f.stop();
+  }
+});
 
 async function test(name: string, run: () => Promise<void>): Promise<void> {
   if (selectedCase && selectedCase !== name) return;
@@ -92,7 +133,7 @@ await test('App fires FanHost F5 fire-and-forget on resume-ready, never gating t
   const fanReadyEnd = appSource.indexOf('\nfunction ', fanReadyStart + 1);
   const fanReadyBody = appSource.slice(fanReadyStart, fanReadyEnd > fanReadyStart ? fanReadyEnd : fanReadyStart + 1800);
   const transactionStart = appSource.indexOf('= runPowerResumeTransaction(targetGeneration, daemonRequired, {');
-  const nativeCommit = appSource.indexOf('completeResume: (resumeGeneration, meta) => powerLifecycle.completeResume(resumeGeneration, meta)', transactionStart);
+  const nativeCommit = appSource.indexOf('await powerLifecycle.completeResume(resumeGeneration, meta, suspendSerial)', transactionStart);
   assert(resumeReadyStart >= 0 && resumeReadyBody.includes('onFanResumeReady(resumeGeneration)') &&
     resumeReadyBody.includes('scheduleResumeTransaction(resumeGeneration);') &&
     fanReadyStart > resumeReadyStart && fanReadyBody.includes('void fanHostLifecycle.resumeAfterNativeReady(resumeGeneration, committedWake).then(') &&
@@ -120,12 +161,12 @@ await test('native commit does not wait for InputHost recovery', async () => {
   const receipt = gate.indexOf('powerResumeBoundaryCurrent(receipt.generation,receipt.boundary)');
   const ready = gate.indexOf('g_powerLifecycle.compare_exchange_strong(expected,PowerLifecycle::Ready');
   const write = gate.indexOf('g_hardwareWriteGate.store(true');
-  const open = commit.indexOf('if(!commitPowerResumeGate(receipt,notification,restartInput,fanOnly))return false;');
+  const open = commit.indexOf('if(!commitPowerResumeGate(receipt,notification,restartInput,fanOnly,keyFeedbackReturn))return false;');
   const publish = commit.indexOf('publishSharedPowerLifecycle("native-ready-commit")');
   const post = commit.indexOf('sleepPowerPostResumeCommit(g_hwnd,generation)');
   assert(receiver.includes('phase != PowerLifecycle::Ready') && receiver.includes('captureSharedPowerLifecycle(ready)') &&
-    receiver.includes('ready.generation!=current') && !receiver.includes('commitPowerResume('),
-    'renderer IPC can acknowledge current Ready but cannot commit it');
+    receiver.includes('ready.generation!=current') && receiver.includes('ready.suspendSerial != *suspendSerial') &&
+    !receiver.includes('commitPowerResume('), 'renderer IPC can acknowledge its own Native Ready but cannot commit it');
   assert(receipt >= 0 && ready > receipt && write > ready && open >= 0 && publish > open && post > publish &&
     commit.includes('readPowerResumeReady(generation,ticket)') &&
     nativeSource.slice(inputDispatch, inputRecoverCase).includes('PostMessageW(h, WM_POWER_INPUT_RECOVER'),
@@ -522,7 +563,7 @@ await test('actual App shared source Resuming cannot consume a retained post-com
   const held = new Promise<string>(resolve => { release = resolve; });
   const f = createSharedAppFixture({ scheme: () => { schemes++; return held; } });
   try {
-    await f.boot(); assert.equal(f.app.state().committed, 2); assert.equal(schemes, 1);
+    await f.boot(); assert.equal(f.app.state().committed, 2); assert.equal(schemes, 1, JSON.stringify({calls:f.app.calls,retries:f.app.retries}));
     f.emit({ known: false, publicationRevision: 2, observedNotificationSequence: 2 });
     release('auto'); await flushApp();
     assert.equal(f.app.calls.filter((r: any) => r[0] === 'performance').length, 0);
@@ -833,6 +874,28 @@ await test('actual App shared source newer notification replaces unfinished wake
   } finally { acknowledge({ ok: true }); await f.stop(); }
 });
 
+await test('actual App shared source delayed acknowledgement cannot settle a successor suspend', async () => {
+  const pending: { serial: number; resolve: (value: { ok: boolean }) => void }[] = [];
+  const f = createSharedAppFixture({ commit: (_generation: number, serial: number) =>
+    new Promise(resolve => { pending.push({ serial, resolve }); }) });
+  try {
+    await f.boot(false);
+    f.emit(f.fact('resuming', 1, 1, { resumeReady: true })); await flushApp();
+    assert.deepEqual(pending.map(r => r.serial), [0]);
+    f.emit(f.fact('ready', 2, 2, { suspendSerial: 1, resumeReady: true })); await flushApp();
+    assert.deepEqual(pending.map(r => r.serial), [0, 1]);
+    pending[0].resolve({ ok: true }); await flushApp();
+    assert.equal(f.app.calls.filter((row: any) => row[0] === 'daemon').length, 0);
+    assert.equal(f.app.calls.filter((row: any) => row[0] === 'performance').length, 0);
+    pending[1].resolve({ ok: true }); await flushApp();
+    assert.equal(f.app.calls.filter((row: any) => row[0] === 'daemon').length, 1);
+    assert.equal(f.app.calls.filter((row: any) => row[0] === 'performance').length, 1);
+  } finally {
+    for (const row of pending) row.resolve({ ok: false });
+    await f.stop();
+  }
+});
+
 await test('actual App shared source admitted Ready replaces unfinished wake preparation at the same notification', async () => {
   for (const stage of ['mode', 'ownership', 'commit'] as const) {
     const answer = stage === 'mode' ? 'ac' : 'none';
@@ -894,6 +957,42 @@ await test('actual App shared source admitted Ready replaces unfinished wake pre
       assert.equal(f.app.state().followup.completed, true);
     } finally { release(answer); acknowledge({ ok: true }); await f.stop(); }
   }
+});
+
+await test('actual App shared source ignores non-object envelopes and recovers on current Ready', async () => {
+  const f = createSharedAppFixture();
+  try {
+    await f.boot();
+    const ready = f.source.getSharedPowerLifecycle();
+    const direct = f.source.beginSharedPowerLifecycleReadback();
+    for (const invalid of [null, undefined, false, 5, 'ready', []]) {
+      assert.doesNotThrow(() => f.emit(invalid));
+      assert.doesNotThrow(() => direct(invalid));
+      assert.deepEqual(f.source.getSharedPowerLifecycle(), ready);
+    }
+    f.emit(f.fact('suspending', 2, 2, { suspendSerial: 1 }));
+    await flushApp();
+    f.source.requestSharedPowerLifecycleReconcile('test-invalid-read');
+    if (!f.pending.length) {
+      const next = f.timers.entries().next().value!;
+      f.timers.delete(next[0]); next[1].fn();
+    }
+    await flushApp();
+    assert.equal(f.pending.length, 1);
+    f.pending.shift().resolve(null); await flushApp();
+    const held = f.source.getSharedPowerLifecycle();
+    assert.equal(held.phase, 'suspending');
+    assert.equal(isSharedPowerLifecycleAdmitted(held), false);
+    assert.equal(f.timers.size, 1, 'an invalid reply leaves one read retry');
+    const [timer, retry] = f.timers.entries().next().value!;
+    f.timers.delete(timer); retry.fn(); await flushApp();
+    assert.equal(f.pending.length, 1);
+    f.pending.shift().resolve(f.fact('ready', 3, 2, { suspendSerial: 1 })); await flushApp();
+    const current = f.source.getSharedPowerLifecycle();
+    assert.equal(isSharedPowerLifecycleAdmitted(current), true);
+    assert.equal(current.suspendSerial, 1);
+    assert.equal(f.timers.size, 0);
+  } finally { await f.stop(); }
 });
 
 await test('actual App shared source fences delayed video until current Ready', async () => {
@@ -1124,22 +1223,49 @@ await test('actual App shared source raw F5 cannot advance the wake beyond confi
   try {
     await flushApp(); assert.equal(f.pending.length, 1);
     f.pending.shift().resolve(f.fact('resuming', 1, 1, { resumeReady: false })); await flushApp();
+    assert.equal(f.timers.size, 1, 'Native Resuming retains a shared retry');
+    const [initialId, initialRetry] = [...f.timers][0] as [number, {fn:()=>void}];
+    f.timers.delete(initialId); initialRetry.fn(); await flushApp();
+    assert.equal(f.pending.length, 1);
+    const covering = f.pending[0];
     f.wire('power.resume-ready', { generation: 200 }); await flushApp();
+    assert.equal(covering.signal.aborted, false, 'raw future F5 must preserve the covering read');
     assert.equal(f.app.state().latest, 2, 'raw future F5 must not replace the current public generation');
     assert.equal(f.app.calls.length, 0, 'unconfirmed hints cannot run recovery work');
     f.emit(f.fact('resuming', 2, 1)); await flushApp();
     assert.equal(f.app.calls.length, 0, 'a legacy snapshot without the F5 receipt must stay idle');
+    assert.equal(f.pending.length, 1, 'the future hint requested one shared read');
+    f.pending.shift().resolve(f.fact('resuming', 2, 1)); await flushApp();
     f.wire('power.resume-ready', { generation: 2 }); f.wire('power.resume-ready', { generation: 2 });
-    const [id, retry] = [...f.timers][0] as [number, {fn:()=>void}];
     assert.equal(f.timers.size, 1, 'F5 hints preserve the one shared retry');
+    const [id, retry] = [...f.timers][0] as [number, {fn:()=>void}];
     f.timers.delete(id); retry.fn(); await flushApp(); assert.equal(f.pending.length, 1);
     f.pending.shift().resolve(f.fact('resuming', 3, 1, { resumeReady: true })); await flushApp();
     assert.deepEqual(f.app.calls.filter((r: any) => r[0] === 'commit'), [['commit', 2]], 'only the public F5 read can start the current transaction');
     f.emit(f.fact('ready', 4, 1, { resumeReady: true })); await flushApp();
+    assert.equal(f.source.getSharedPowerLifecycle().hardwareWritesAllowed, true, 'the future unscoped F5 must not fence a complete current Ready');
     const calls = structuredClone(f.app.calls), reads = f.reads;
     f.wire('power.resume-ready', { generation: 2 }); f.wire('power.resume-ready', { generation: 1 }); await flushApp();
     assert.deepEqual(f.app.calls, calls); assert.equal(f.reads, reads, 'confirmed or old hints must not force another read');
     assert.deepEqual(calls.filter((r: any) => r[0] === 'performance'), [['performance', 2]]);
+  } finally { await f.stop(); }
+});
+
+await test('actual App shared source missing suspend serial waits for scoped Native confirmation', async () => {
+  const serials: number[] = [];
+  const f = createSharedAppFixture({ commit: (_g: number, serial: number) => { serials.push(serial); return { ok: true }; } });
+  try {
+    await flushApp();
+    const unscoped = f.fact('resuming', 1, 1, { resumeReady: true });
+    delete unscoped.suspendSerial;
+    f.pending.shift().resolve(unscoped); await flushApp();
+    assert.deepEqual(serials, [], 'an unscoped snapshot cannot submit a resume confirmation');
+    assert.equal(f.app.state().latest, 2);
+    assert.equal(f.timers.size, 1, 'continue through the existing shared read, not a second polling owner');
+    const [id, retry] = [...f.timers][0] as [number, {fn:()=>void}];
+    f.timers.delete(id); retry.fn(); await flushApp(); assert.equal(f.pending.length, 1);
+    f.pending.shift().resolve(f.fact('resuming', 2, 1, { resumeReady: true, suspendSerial: 5 })); await flushApp();
+    assert.deepEqual(serials, [5], 'complete current Native state permits one confirmation');
   } finally { await f.stop(); }
 });
 
@@ -1347,6 +1473,33 @@ await test('actual App sleep plan confirmation a new suspend serial bypasses a h
    f.emit(f.fact('ready',1,1));release();await f.settle();
    assert.equal(f.writes.length,12);assert.equal(f.app.sleepState().pending,false);
  } finally {release();await f.stop();}
+});
+await test('actual App sleep plan confirmation rereads after an old write loses its receipt',async()=>{
+ for(const applied of [true,false]){
+  let loseReceipt!:()=>void;
+  const held=new Promise<void>(resolve=>{loseReceipt=resolve;});
+  const f=createSleepPlanFixture({write:async(n:number,{args,admission,values}:any)=>{
+   assert.equal(admission.expectedPowerSuspendSerial,n===1?0:1);
+   if(n!==1)return;
+   if(applied)values.set([args[1],args[2],args[3],args[0]==='/setacvalueindex'].join(':'),Number(args[4]));
+   await held;
+   throw new Error('fixture lost the original write receipt');
+  }});
+  try{
+   await f.cold();f.schedule();await f.settle();
+   assert.equal(f.writes.length,1);
+   f.emit(f.fact('suspending',2,2,{generation:3,suspendSerial:1}));await f.settle();
+   f.emit(f.fact('ready',3,3,{generation:3,suspendSerial:1}));await f.settle();
+   assert.equal(f.writes.length,1,'the new scope cannot overlap the submitted old write');
+   loseReceipt();await f.settle();
+   assert.equal(f.values.size,12,'current scope completes the complete set of indices');
+   assert.equal(f.writes.length,applied?12:13);
+   assert.equal(f.writes.slice(1).filter((w:any)=>w.args.join(':')===f.writes[0].args.join(':')).length,applied?0:1);
+   assert(f.writes.slice(1).every((w:any)=>w.admission.expectedPowerGeneration===3&&w.admission.expectedPowerNotificationSequence===3));
+   assert.equal(f.app.sleepState().pending,false);
+   assert.equal(confirmationCount(f),0,'a retired request must not start a public confirmation');
+  }finally{loseReceipt();await f.stop();}
+ }
 });
 await test('actual App sleep plan confirmation new sleep waits for the previous write receipt',async()=>{
  for(const merged of [true,false]){

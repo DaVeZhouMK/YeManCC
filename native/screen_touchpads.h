@@ -1222,8 +1222,9 @@ inline bool padsNeedRefresh(const Config& cfg) {
     }
     return false;
 }
-inline bool configure(const Config& cfg,int profile=-1,bool revealFromSettings=false) {
-    if(inputTeardown)return false; // A retiring owner cannot accept queued configuration.
+inline bool configure(const Config& cfg,int profile=-1,bool revealFromSettings=false,
+                      const std::function<bool()>& settingsCurrent={}) {
+    if(inputTeardown||(settingsCurrent&&!settingsCurrent()))return false;
     const int configuredProfile=profile<0?activeProfile.load():profile;
     // Geometry changes release contacts before resizing, preventing stale coordinates/held keys.
     // Transparency-only drags still preserve active fingers.
@@ -1241,7 +1242,7 @@ inline bool configure(const Config& cfg,int profile=-1,bool revealFromSettings=f
         (nativePadInputRuntime.inputChannel->attachmentFailed()&&(padsNeedRefresh(cfg)||buttonsNeedRefresh(cfg)||ymcc::customtouch::needsRefresh())))) {
         const auto channel=nativePadInputRuntime.inputChannel;
         const auto epoch=padRefreshEpoch;const HWND parent=owner.load();const int previousProfile=appliedProfile.load();
-        const auto current=[&]{return initialized&&!inputTeardown&&owner.load()==parent&&
+        const auto current=[&]{return (!settingsCurrent||settingsCurrent())&&initialized&&!inputTeardown&&owner.load()==parent&&
             padRefreshEpoch==epoch&&appliedProfile.load()==previousProfile&&
             activeProfile.load()==configuredProfile&&nativePadInputRuntime.inputChannel==channel;};
         // All old bindings and held signals must retire before their channel
@@ -1256,7 +1257,7 @@ inline bool configure(const Config& cfg,int profile=-1,bool revealFromSettings=f
         if(detached&&nativePadInputRuntime.inputChannel==channel&&!channel->shutdown()){windowError=ERROR_TIMEOUT;return false;}
     }
 #endif
-    {std::lock_guard<std::mutex> l(mutex);core.config=cfg;}
+    {std::lock_guard<std::mutex> l(mutex);if(settingsCurrent&&!settingsCurrent())return false;core.config=cfg;}
     ymcc::customtouch::inheritedMasterEnabled.store(cfg.masterEnabled,std::memory_order_release);
     appliedProfile.store(configuredProfile);
     nativeMode.store(cfg.masterEnabled && cfg.enabled && (cfg.layout==Layout::Single?nativePad(cfg.single):nativePad(cfg.left) || nativePad(cfg.right)),std::memory_order_release);

@@ -822,7 +822,17 @@ function Invoke-AutomaticAppearanceRefresh {
     # Memoize pure plans after fresh input reads, including automatic correction.
     $planMemo=$AutomaticPlanMemo
     $offsets=@(0,2000,7000,15000,24000)
+    $advanceStyleCheck=$false
     for($i=0;$i -lt $offsets.Count;$i++){
+        if($advanceStyleCheck -and $i+1 -lt $offsets.Count){
+            $settleOffset=[Math]::Ceiling($clock.Elapsed.TotalMilliseconds+500)
+            # An overdue slot is read immediately. Spend the one advance only
+            # when a future slot can actually move, preserving the last deadline.
+            if($settleOffset -lt $offsets[$i]){
+                $offsets[$i]=$settleOffset
+                $advanceStyleCheck=$false
+            }
+        }
         $offset=$offsets[$i]
         $beforeWait=$clock.Elapsed.TotalMilliseconds
         $delay=$offset-$beforeWait
@@ -868,7 +878,7 @@ function Invoke-AutomaticAppearanceRefresh {
         $script:AppearanceHelperFlags=if($status.snapshot.backendReady){1}else{0}
         if($status.snapshot.configuredMatchesBackend){$script:AppearanceHelperFlags=$script:AppearanceHelperFlags -bor 2}
         $script:AppearanceHelperBackendCount=[Math]::Min(128,[Math]::Max(0,[int]$status.snapshot.backendProcessCount))
-        if(!$status.snapshot.backendReady){$documentPending=$false;$script:AppearanceRenderTrace[$slot+1]=2;continue}
+        if(!$status.snapshot.backendReady){$advanceStyleCheck=$false;$documentPending=$false;$script:AppearanceRenderTrace[$slot+1]=2;continue}
         if($status.snapshot.packError){throw $status.snapshot.packError}
         if($correctionChecked -and ($status.snapshot.revision -ne $correctedRevision -or $status.snapshot.targetId -ne $correctedTarget)){throw 'Appearance changed after the one correction; no automatic replay'}
         $needsPrepare=$status.snapshot.packPrepared -eq $false -or $status.snapshot.packRepairRequired -or $status.snapshot.foreignActiveCount -gt 0
@@ -895,6 +905,7 @@ function Invoke-AutomaticAppearanceRefresh {
         }
         if($correctionSynchronized -and !$status.snapshot.configuredMatchesBackend){
             # No second write is admitted. A fresh backend match is required before another DOM batch can confirm anything.
+            $advanceStyleCheck=$false
             $script:AppearanceHelperPhase=4
             $script:AppearanceRenderTrace[$slot+1]=2
             continue
@@ -902,6 +913,7 @@ function Invoke-AutomaticAppearanceRefresh {
         if($measureFirst){$domStart=$script:AppearanceTimingClock.ElapsedMilliseconds}
         $observedRoot=$script:ThemeRoot
         $render=Get-AppearanceRenderedStatus $current $status.snapshot $planMemo
+        if($advanceStyleCheck -and (!$render.checked -or $render.confirmed -or !$render.mismatched.Count -or $status.snapshot.backendReloadRequired)){$advanceStyleCheck=$false}
         # Only a known transient document read can extend backup deferral to
         # the next observation. Correction and final Idle never use this flag.
         $documentPending=!$render.checked -and (Test-AppearanceDocumentRecheck $render.reason)
@@ -926,12 +938,7 @@ function Invoke-AutomaticAppearanceRefresh {
         $correctedRoot=$observedRoot
         $correctedRevision=$applied.snapshot.revision;$correctedTarget=$applied.snapshot.targetId
         if($applied.ok -and $applied.renderConfirmed -and $applied.snapshot.configuredMatchesBackend){return $applied}
-        if($applied.styleConfirmationPending -eq $true -and $i+2 -lt $offsets.Count){
-            # Move one existing read closer to the write without spending another slot
-            # or shortening the final readiness window.
-            $settleOffset=[Math]::Ceiling($clock.Elapsed.TotalMilliseconds+500)
-            $offsets[$i+1]=[Math]::Min($offsets[$i+1],$settleOffset)
-        }
+        $advanceStyleCheck=$applied.styleConfirmationPending -eq $true
     }
     $script:AppearanceFailureCode=if($script:AppearanceHelperPhase -eq 5){6}else{3}
     throw 'Automatic appearance not confirmed within the finite loading window; configuration and resident CSS retained'

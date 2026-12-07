@@ -14,9 +14,26 @@ export function repoFile(root,relative){need(typeof relative==='string'&&!path.i
 export function fingerprint(root,files){need(files.length<=MAX_INPUTS,'INPUT_BUDGET_EXCEEDED');return [...new Set(files)].sort().map(relative=>({path:relative,actualPath:repoFile(root,relative),sha256:hash(repoFile(root,relative))}));}
 export function verifyRows(rows){for(const row of rows)need(hash(row.actualPath??row.path)===row.sha256,'INPUT_CHANGED',row);}
 export function casesIn(text){
- const matches=[...text.matchAll(/await check\((?:'([^']+)'|([A-Za-z_$][\w$]*)\+'([^']+)')/g)];
- need(matches.length===[...text.matchAll(/await check\(/g)].length,'SOURCE_CASE_EXPRESSION_UNSUPPORTED');
- return matches.map(m=>({name:m[1]??m[2]+'+'+m[3],line:text.slice(0,m.index).split('\n').length}));
+ const id='[A-Za-z_$][\\w$]*',literal=String.raw`'[^'\\\r\n]+'`,atom=`(?:${id}|${literal})`;
+ const expression=new RegExp(`^\\s*(${atom}(?:\\s*\\+\\s*${atom})*|${id}(?:\\s*===\\s*${literal})?\\s*\\?\\s*${literal}\\s*:\\s*${literal})\\s*,`);
+ const declarations=[...text.matchAll(new RegExp(`^const (${id})=(${literal});\\r?$`,'gm'))];
+ const tokens=new RegExp(`${literal}|${id}|===|[+?:]`,'g');
+ return [...text.matchAll(/await check\s*\(/g)].map(call=>{
+  const line=text.slice(0,call.index).split('\n').length;
+  const match=expression.exec(text.slice(call.index+call[0].length));
+  need(match,'SOURCE_CASE_EXPRESSION_UNSUPPORTED',{line});
+  const args=match[1].match(tokens);
+  let name=args.join('');
+  if(args.length===1){
+   if(args[0].startsWith("'"))name=args[0].slice(1,-1);
+   else {
+    const binding=declarations.filter(row=>row[1]===args[0]&&row.index<call.index);
+    need(binding.length===1,'SOURCE_CASE_EXPRESSION_UNSUPPORTED',{line});
+    name=binding[0][2].slice(1,-1);
+   }
+  }
+  return {name,line};
+ });
 }
 // Source calls and parameter-expanded report rows have distinct exact contracts.
 export function reportCaseNames(suite){
@@ -57,7 +74,8 @@ export function faultVerdict({exit,stderr,trace,loads,suite,fault,override}){
 export function sourceRows(repo,caseRoot,repoInputs,ownFiles){const rows=repoInputs.map(row=>{need(typeof row.path==='string'&&!path.isAbsolute(row.path)&&!row.path.split(/[\\\/]/).includes('..'),'REPO_RELATIVE_REQUIRED');return {path:row.path,sha256:row.sha256};});for(const file of ownFiles){safeRealPath(caseRoot,file);rows.push({path:path.resolve(file),sha256:hash(file)});}const result=[...new Map(rows.map(row=>[row.path,row])).values()];need(result.length<=MAX_INPUTS,'SOURCE_HASH_BUDGET_EXCEEDED');return result;}
 export function checkClosure(trace,loads,repoRows,tools,ownFiles){
  const declared=new Map([...repoRows.map(row=>[path.resolve(row.actualPath).toLowerCase(),row.sha256]),...tools.map(row=>[path.resolve(row.path).toLowerCase(),row.sha256]),...ownFiles.map(file=>[path.resolve(file).toLowerCase(),hash(file)])]);
- for(const row of [...trace.reads,...loads]){need(declared.get(path.resolve(row.actualPath).toLowerCase())===row.sha256,'UNDECLARED_OR_CHANGED_ACTUAL_READ',row);}
+ const bundleInputs=(trace.bundles??[]).flatMap(bundle=>bundle.inputs);
+ for(const row of [...trace.reads,...loads,...bundleInputs]){need(declared.get(path.resolve(row.actualPath).toLowerCase())===row.sha256,'UNDECLARED_OR_CHANGED_ACTUAL_READ',row);}
  need(trace.compilerErrors.length===0&&trace.violations.length===0,'OBSERVER_EXECUTION_VIOLATION',trace.violations);
- return {actualReads:trace.reads.length,esmLoads:loads.length,declaredIdentityClosed:true};
+ return {actualReads:trace.reads.length,esmLoads:loads.length,bundleInputs:bundleInputs.length,declaredIdentityClosed:true};
 }

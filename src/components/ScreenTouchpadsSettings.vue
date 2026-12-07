@@ -29,6 +29,18 @@ const error = ref('');
 let disposed = false, generation = 0;
 let feedbackEpoch = 0;
 let unsubscribe: (() => void) | undefined;
+let stopStatusPower: (() => void) | undefined;
+let statusRead: AbortController | undefined;
+let statusReadFailed = false, statusReadDeferred = false;
+let statusRecheckPending = false, statusRecheckUsed = false;
+let failedSaveReadback = false;
+function retireStatusRead() {
+  ++generation;
+  statusRead?.abort();
+  statusRead = undefined;
+  statusReadFailed = false;
+  statusRecheckPending = false;
+}
 const baseLocked = computed(() => props.disabled || loading.value);
 const masterEnabled = computed(() => state.value.masterEnabled !== false);
 const locked = computed(() => baseLocked.value || !masterEnabled.value);
@@ -83,25 +95,52 @@ function nativeFailure(state: ScreenTouchpadState): string {
 }
 const status = computed(() => error.value || ((standaloneSpecial || profile === 'steamdeck' || state.value.standaloneSpecialMode === 'steamdeck') && specialErrors[state.value.standaloneSpecialStatus ?? '']) || nativeFailure(state.value));
 async function refresh(): Promise<void> {
-  if (disposed || saving.value) return;
+  if (disposed || saving.value || statusRead) return;
   if(props.presetConfig){state.value={...resolveScreenTouchpadPreset(profile,props.presetConfig),persona:profile,ok:true,available:true,visible:false,reason:'boot-mode-preset'};loading.value=false;return;}
+  const power = getSharedPowerLifecycle();
+  if (isNativeRuntime && power && !sliderPower(power)) return;
   const ticket = ++generation;
+  const owner = statusRead = new AbortController();
+  statusReadFailed = false;
   try {
-    const next = await screenTouchpadsGet(profile);
+    const next = await screenTouchpadsGet(profile, owner.signal);
     if (next?.persona !== profile) throw new Error('触摸板档位未确认');
-    if (!disposed && ticket === generation) { state.value = next; loading.value = false; error.value = ''; }
+    if (!disposed && ticket === generation) {
+      state.value = next;
+      loading.value = false;
+      if (!failedSaveReadback) error.value = '';
+      failedSaveReadback = false;
+    }
   }
-  catch (e) { if (!disposed && ticket === generation) error.value = e instanceof Error ? e.message : String(e); }
+  catch (e) { if (!disposed && ticket === generation) {
+    statusReadFailed = true;
+    if (!failedSaveReadback) error.value = e instanceof Error ? e.message : String(e);
+  } }
+  finally {
+    if (statusRead === owner) {
+      statusRead = undefined;
+      if (statusReadFailed) retryConfirmedStatusRead();
+      else statusRecheckPending = false;
+    }
+  }
+}
+function retryConfirmedStatusRead() {
+  if (!statusRecheckPending || statusRecheckUsed) return;
+  statusRecheckPending = false;
+  statusRecheckUsed = true;
+  void refresh();
 }
 async function saveLivePatch(patch: Partial<ScreenTouchpadConfig>): Promise<ScreenTouchpadState | undefined> {
-  ++generation;
+  retireStatusRead();
+  const ticket = generation, power = sliderPower();
+  const current = () => !disposed && ticket === generation && power === sliderPower();
   saving.value = true;
   try {
     const next = await screenTouchpadsSet(patch, profile);
-    if (!disposed) {
+    if (current()) {
       if (next?.persona !== profile || (isNativeRuntime ? next.settingsSaved !== true : next.ok !== true)) {
         error.value = next?.reason === 'settings-write-failed' ? '设置保存失败，未应用。' : '设置未成功应用，请重试。';
-        await refreshAfterFailure();
+        failedSaveReadback = true;
       } else {
         state.value = next;
         // A committed config with a native error is rendered from actual state;
@@ -110,18 +149,15 @@ async function saveLivePatch(patch: Partial<ScreenTouchpadConfig>): Promise<Scre
         return next;
       }
     }
-  } catch (e) { if (!disposed) { error.value = e instanceof Error ? e.message : String(e); await refreshAfterFailure(); } }
-  finally { saving.value = false; }
-}
-async function refreshAfterFailure(): Promise<void> {
-  try {
-    const actual = await screenTouchpadsGet(profile);
-    if (actual?.persona === profile) {
-      if (!disposed) state.value = actual;
-      return;
-    }
-  } catch { /* retain failure */ }
-  if (!disposed) loading.value = true;
+  } catch (e) { if (current()) { error.value = e instanceof Error ? e.message : String(e); failedSaveReadback = true; } }
+  finally {
+    const stale = !disposed && !current();
+    const needsStatus = stale || statusReadDeferred || failedSaveReadback;
+    statusReadDeferred = false;
+    if (stale || failedSaveReadback) loading.value = true;
+    saving.value = false;
+    if (needsStatus) void refresh();
+  }
 }
 function editPreset(preset: ScreenTouchpadConfig, patch: Partial<ScreenTouchpadConfig>): void {
   state.value = { ...state.value, ...patch };
@@ -139,9 +175,10 @@ async function commitChoice(patch: Partial<ScreenTouchpadConfig>, accepted?: () 
     accepted?.();
     return;
   }
+  const power = sliderPower();
   const result = await saveLivePatch(patch);
   if (accepted && !disposed && !props.presetConfig && epoch === feedbackEpoch && result?.ok === true &&
-      matchesPatch(result, patch) && matchesPatch(state.value, patch)) accepted();
+      power === sliderPower() && matchesPatch(result, patch) && matchesPatch(state.value, patch)) accepted();
 }
 function commitMaster(value: boolean, accepted: () => void): Promise<void> {
   if (value === masterEnabled.value) return Promise.resolve();
@@ -245,16 +282,42 @@ watch(()=>props.presetConfig,()=>{if(props.presetConfig)void refresh();});
 onMounted(() => {
   window.addEventListener('ui-settings:loaded',syncPlacement);
   window.addEventListener('ui-settings:changed',syncPlacement);
-  void loadUiSettings().then(syncPlacement).catch(()=>{}); void refresh(); if(props.presetConfig)return;unsubscribe = on<ScreenTouchpadState>('screenTouchpads.updated', next => {
-  if (!disposed && next.persona === profile && !saving.value) { ++generation; state.value = next; loading.value = false; }
-}); });
+  void loadUiSettings().then(syncPlacement).catch(()=>{}); void refresh(); if(props.presetConfig)return;
+  unsubscribe = on<ScreenTouchpadState>('screenTouchpads.updated', next => {
+    if (!disposed && next.persona === profile && !saving.value) {
+      if (isNativeRuntime && !sliderPower()) return;
+      // A delayed write publication is a hint, not a receipt for this page.
+      if (isNativeRuntime && next.settingsSaved === true) { retireStatusRead(); void refresh(); return; }
+      retireStatusRead(); failedSaveReadback = false; state.value = next; loading.value = false;
+    }
+  });
+  if (!isNativeRuntime) return;
+  let powerKey = sliderPower();
+  const requestStatus = () => {
+    if (saving.value) statusReadDeferred = true;
+    else void refresh();
+  };
+  stopStatusPower = onSharedPowerLifecycle(power => {
+    const next = sliderPower(power);
+    if (next === powerKey) return;
+    powerKey = next;
+    retireStatusRead();
+    statusRecheckUsed = false;
+    statusReadDeferred = false;
+    if (next) requestStatus();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck(power) {
+    if (!powerKey || sliderPower(power) !== powerKey || statusRecheckUsed || (!statusRead && !statusReadFailed)) return;
+    statusRecheckPending = true;
+    if (!statusRead && statusReadFailed) retryConfirmedStatusRead();
+  } });
+});
 onActivated(() => { syncPlacement();void refresh(); });
 onDeactivated(() => { ++feedbackEpoch; invalidateSlider(); });
 onBeforeUnmount(() => {
   window.removeEventListener('ui-settings:loaded',syncPlacement);
   window.removeEventListener('ui-settings:changed',syncPlacement);
   invalidateSlider();
-  disposed = true; ++generation; unsubscribe?.();
+  disposed = true; retireStatusRead(); unsubscribe?.(); stopStatusPower?.();
 });
 </script>
 

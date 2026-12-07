@@ -1,13 +1,14 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {seed} from './fixtures/decky_game_memory_store.mjs';
-export async function wakeChainTests(root,out){
- const native=JSON.parse(fs.readFileSync(path.join(out,'native-wake-commit.json'),'utf8'));assert.equal(native.passed,true);assert.equal(native.productionBlockExtracted,true);assert.equal(native.bindingCalls,2);assert.equal(native.preflights,1);
+export async function wakeChainTests(root,out,{fanDirected=false}={}){
+ const native=fanDirected?null:JSON.parse(fs.readFileSync(path.join(out,'native-wake-commit.json'),'utf8'));
+ if(!fanDirected){assert.equal(native?.passed,true,'Native wake commit receipt must have passed');assert.equal(native.productionBlockExtracted,true);assert.equal(native.bindingCalls,2);assert.equal(native.preflights,1);}
  const req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),compiled=await build({entryPoints:[path.join(root,'decky-plugin/src/mirrorClient.ts')],bundle:true,write:false,platform:'node',format:'esm'}),{MirrorClient}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'));
  const source=fs.readFileSync(path.join(root,'src/bridge/deckyMirrorHost.ts'),'utf8'),flush=async()=>{for(let i=0;i<260;i++)await Promise.resolve();};
  const powerSubscription=/stops\.push\(onSharedPowerLifecycle\(snapshot=>\{\s*if\(!observing\|\|ended\)return;\s*const next=powerSnapshotSource\(snapshot\);/g;
  assert.equal([...source.matchAll(powerSubscription)].length,1,'Host must have one control-state power subscription');
  let checks=0;const check=(value,name)=>{checks++;assert(value,name);};
- async function exercise(hostSource=source){
+ async function exercise(hostSource=source,{cutFanWake=false}={}){
   let connectionSequence=0,current=null,client=null,actionPort='hold',inFlight=null,holdReply=false,heldReply=null;
   const sockets=[],timers=new Map,clientSettlements=[],ownerWrites=[];let timerId=0;
   let bootstrap={endpoint:'ws://127.0.0.1:18223/mirror',token:'a'.repeat(64),runId:'b'.repeat(32)};
@@ -43,7 +44,12 @@ export async function wakeChainTests(root,out){
     close(){if(this.closed)return;this.closed=true;f.emit('deckySidebar.mirrorPeer',{connection:this.connection,runId:this.runId,connected:false,revision:0});this.receive('close');}
   }
   client=new MirrorClient({bootstrap:()=>bootstrap,socket:url=>new Socket(url),schedule:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},cancel:id=>timers.delete(id),clientId:'wake-chain',buildId:'c'.repeat(64),tdpActionSettled:facts=>clientSettlements.push(facts)});
+  let fan,app,unsubscribe;
   try{
+   if(fanDirected){
+    ({fan,app}=await directedFanApp(root,req,f,cutFanWake));
+    unsubscribe=f.observeSharedPower(app.observe,app.sharedOptions);
+   }
    f.ready();await flush();client.setVisible(true);sockets[0].open();await flush();
    check(client.snapshot().connected&&client.snapshot().snapshot?.ready===true,'initial production Host and Client reach ready snapshot');
    const pending=client.mutate('performance.setControls',{patch:{tdp:25}}).then(()=>null,e=>e);await flush();
@@ -53,12 +59,27 @@ export async function wakeChainTests(root,out){
    check(/已连接 YMCC.*等待唤醒完成/.test(client.snapshot().snapshot.notice),'actual held notice distinguishes power gate from disconnected transport');
    for(const event of ['power.resume-ready','power.resuming']){f.emit(event,{generation:177});await flush();}
    check(client.snapshot().snapshot.ready===false,'noncommitted resume events cannot open production controls');
-   const nativeReady=native.events.find(e=>e.event==='power.resumed'&&e.data.generation===177);assert(nativeReady);
+   const nativeReady=fanDirected?{event:'power.resumed',data:{generation:177}}:native.events.find(e=>e.event==='power.resumed'&&e.data.generation===177);assert(nativeReady);
+   if(fan){check(fan.writes()===0&&fan.lifecycle.state==='suspended','suspended Fan must not write');fan.cutGenerations.length=0;fan.commit();}
    // Replay the historical commit; current Native also publishes the shared
    // lifecycle state, which is the authoritative Decky Host input.
    f.state.power={...f.state.power,phase:'ready',hardwareWritesAllowed:true};f.emit(nativeReady.event,nativeReady.data);publishPower();await flush();
    check(client.snapshot().snapshot?.ready===true&&client.snapshot().snapshot.generation===177,'native committed event must release the existing held production snapshot');
    check(f.counts.performanceUpdates===undefined&&f.counts.saves===0,'uncertain user write has not executed or replayed while waking');
+   if(fan){
+    if(!cutFanWake)await fan.restored();
+    f.emit(nativeReady.event,nativeReady.data);publishPower();await flush();
+    const adapterCalls=cutFanWake?fan.adapterCalls():await fan.restored();
+    check(client.snapshot().snapshot?.ready===true&&client.snapshot().snapshot.generation===177&&sockets.length===1,'Decky remains Ready on the original connection');
+    if(cutFanWake){
+     assert.deepEqual(fan.cutGenerations,[177],'App reached the intercepted Fan wake callback once for generation 177');checks++;
+     check(fan.lifecycle.state==='suspended'&&fan.lifecycle.hasControlIntent&&fan.lifecycle.coordinatorSnapshot.wakeReadyGeneration!==177,'Fan retains its curve intent without recovering');
+     check(adapterCalls.length===0&&fan.writes()===0&&fan.errors.length===0,'cut callback leaves no Fan adapter calls, writes, or App Fan errors');
+    }else check(fan.lifecycle.coordinatorSnapshot.wakeReadyGeneration===177,'Fan restores on the same generation as Decky');
+    client.dispose();await pending;
+    check(timers.size===0,'disposing the directed client clears its pending deadline');
+    return {generation:177,deckyReady:true,fanCurveRestores:fan.writes(),adapterCalls,...(cutFanWake?{fanState:fan.lifecycle.state,cutGenerations:fan.cutGenerations}:{})};
+   }
    const old=sockets[0];bootstrap={...bootstrap,endpoint:'ws://127.0.0.1:18224/mirror',token:'d'.repeat(64),runId:'e'.repeat(32)};client.bootstrapChanged();sockets[1].open();await flush();
    check(old.closed&&await pending instanceof Error,'new native bootstrap fences and rejects the old uncertain request');
    check(sockets[1].sent.every(m=>m.command==='snapshot'),'replacement transport requests only current state');
@@ -127,13 +148,54 @@ export async function wakeChainTests(root,out){
    check(clientSettlements.map(row=>row.outcome).join(',')==='transport-ended,write-ack,saved-unconfirmed,write-ack,owner-unconfirmed','each sent intent settles once, including the original retired transport');
    check(sockets.length===2&&timers.size===0,'completed actions and stale refusal leave no client retry timer or replacement socket');
    return {nativeGeneration:178,authenticated:true,ready:true,userIntentsSent:1,userIntentsReplayed:0,actualWrites:0,postWakeTdp:{actions,ownerWrites,delayedReceiptGeneration:178,rejectedGeneration:179,currentGeneration:180}};
-  }finally{client?.dispose();f.stop();}
+  }finally{unsubscribe?.();app?.stop();client?.dispose();f.stop();await fan?.close();}
  }
  const positive=await exercise();
+ if(fanDirected){
+  const negative=await exercise(source,{cutFanWake:true});
+  return {passed:true,checks,positive,negative,productionAppSharedCallback:true,productionNativeBlock:false,physicalHardwareWrites:0,actualWindowsSleep:false};
+ }
  // Drop only generation 177 Ready at the actual Host subscription. The
  // original power source still consumes all native signals in this control.
  const negative=source.replace(powerSubscription,match=>`${match}\nif(snapshot.generation===177&&isSharedPowerLifecycleAdmitted(snapshot))return;`);assert.notEqual(negative,source);
  let failure='';try{await exercise(negative);}catch(e){failure=e.message;}
  assert.match(failure,/native committed event must release the existing held production snapshot/,'missing production wake event subscription must fail at original held controls');
  const result={passed:true,checks,productionNativeWakeBlock:true,productionHost:true,productionClient:true,committedEventNegativeDetected:true,negativeFailure:failure,positive,actualWindowsSleep:false,actualSteamActions:0,physicalHardwareWrites:0};fs.writeFileSync(path.join(out,'wake-chain.json'),JSON.stringify(result,null,2),{flag:'wx'});return result;
+}
+
+async function directedFanApp(root,req,f,cutFanWake){
+ const {appPowerResumeSource}=await import('./fixtures/power_resume_app_source.mjs');
+ const appText=fs.readFileSync(path.join(root,'src/App.vue'),'utf8');
+ const exact=name=>{
+  const matches=[...appText.matchAll(new RegExp(`^function ${name}\\([^\\n]*\\r?\\n[\\s\\S]*?^\\}`, 'gm'))];
+  assert.equal(matches.length,1,`unique App function ${name}`);return matches[0][0];
+ };
+ let {source}=appPowerResumeSource(appText);
+ const bind=(pattern,replacement)=>{assert.equal([...source.matchAll(pattern)].length,1,`App fixture binding ${pattern}`);source=source.replace(pattern,replacement);};
+ bind(/^const fanHostLifecycle=.*$/gm,'const fanHostLifecycle=ports.lifecycle;');
+ bind(/^fanHostLifecycle\.retryCrashRecoveryAfterOrdinaryReady=.*$/gm,'');
+ bind(/^const rememberFanWakeRequest=.*$/gm,exact('rememberFanWakeRequest'));
+ const fanWake=exact('requestFanCommittedResume');
+ bind(/^const requestFanCommittedResume=.*$/gm,cutFanWake?'function requestFanCommittedResume(generation:number){ports.cutGenerations.push(generation);}':fanWake);
+ bind(/^const ensureFanAutoStart=.*$/gm,'const ensureFanAutoStart=()=>{throw Error("unexpected fallback Fan start");};');
+ bind(/^const fanDiagnosticLog=.*$/gm,'const fanDiagnosticLog=(...args:any[])=>ports.errors.push(args);');
+ const {outputFiles}=await req('esbuild').build({stdin:{contents:`
+ import {createPowerResumeQueue,runPowerResumeTransaction} from './src/bridge/powerResume';
+ import {isSharedPowerLifecycleAdmitted} from './src/bridge/powerLifecycleState';
+ export {createDirectedFanWakeOwner} from './tools/fan_resume_continuous_recovery_selftest';
+ export function createApp(ports:any){${source}}`,resolveDir:root,loader:'ts'},alias:{'@':'./src'},define:{YMCC_DIRECTED_FAN_IMPORT:'true'},bundle:true,write:false,platform:'node',format:'esm'});
+ const {createDirectedFanWakeOwner,createApp}=await import('data:text/javascript;base64,'+Buffer.from(outputFiles[0].contents).toString('base64'));
+ const fan=await createDirectedFanWakeOwner(177),errors=[],cutGenerations=[];
+ try{
+  const app=createApp({lifecycle:fan.lifecycle,sharedSnapshot:f.getSharedPower,errors,cutGenerations});
+  Object.assign(fan,{errors,cutGenerations});
+  const restored=fan.restored;fan.restored=async()=>{const calls=await restored();assert.deepEqual(errors,[]);return calls;};
+  return {fan,app};
+ }catch(error){await fan.close();throw error;}
+}
+
+if(process.argv[2]==='--fan-committed-wake-only'&&process.argv[1]&&import.meta.url===(await import('node:url')).pathToFileURL(path.resolve(process.argv[1])).href){
+ const start=performance.now();
+ const result=await wakeChainTests(path.resolve(path.dirname(process.argv[1]),'..'),null,{fanDirected:true});
+ console.log(JSON.stringify({...result,elapsedMs:Math.round(performance.now()-start)}));
 }

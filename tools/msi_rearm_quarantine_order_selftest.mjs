@@ -19,7 +19,15 @@ for (let i = 0; i < args.length; i += 2) {
 }
 const out = path.resolve(options.get('--out') ?? path.join(validation, 'quarantine-order-regression'));
 assert(!fs.existsSync(out), `Use a fresh --out directory: ${out}`);
-const before = path.resolve(options.get('--before') ?? path.join(workspace, 'Build/V105-1240/Mainline/YeManCC-source/YeManCC/native/main.cpp'));
+const originalBefore = path.join(workspace, 'Build/V105-1240/Mainline/YeManCC-source/YeManCC/native/main.cpp');
+const archivedBefore = path.join(validation, 'quarantine-order-regression/exported-V106-132424/source/Before-main.cpp');
+const useArchive = !options.has('--before') && !fs.existsSync(originalBefore);
+const before = path.resolve(options.get('--before') ?? (useArchive ? archivedBefore : originalBefore));
+if(useArchive){
+  const expected = 'daed805bfef894fda046b15cce996cb7b5c1b173f2d9921d57826d59789908b9';
+  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(before)).digest('hex'), expected,
+    'Archived default MSI rearm baseline must match the original frozen bytes');
+}
 const current = path.resolve(options.get('--source') ?? path.join(repo, 'native/main.cpp'));
 const localBefore = path.join(validation, 'before/main.cpp');
 const fixtureDir = path.join(repo, 'tools/fixtures/msi_rearm_quarantine_order');

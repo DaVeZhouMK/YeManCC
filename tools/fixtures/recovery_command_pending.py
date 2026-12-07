@@ -93,7 +93,7 @@ def _prepare_e4(args,extract):
  'readJson':'static ConfigRead readJson(const std::wstring&){return {json{{"enabled",true},{"targetMode","generic"}},true,false};}',
  'saveJson':'static void saveJson(const std::wstring& path,const json& value){saved[path]=value;}',
  'log':'static void log(const std::shared_ptr<Control>&,const char*,json){}',
- 'publish':'static void publish(const std::shared_ptr<Control>& c,json value,bool=true){std::lock_guard<std::mutex> lock(c->snapshotMx);c->snapshot.update(value);}'
+ 'publish':'static void publish(const std::shared_ptr<Control>& c,json value,const Pending* = nullptr,RouteStateLog = RouteStateLog::admission){std::lock_guard<std::mutex> lock(c->snapshotMx);c->snapshot.update(value);}'
  }
  ns=ns.replace('static std::mutex lifecycleMx,shutdownMx;','static std::mutex lifecycleMx,shutdownMx;\nstatic std::map<std::wstring,json> saved;')
  edits.append({'label':'controlled IO storage declaration','before':'static std::mutex lifecycleMx,shutdownMx;','after':'static std::mutex lifecycleMx,shutdownMx;\nstatic std::map<std::wstring,json> saved;'})
@@ -298,6 +298,11 @@ template<class T>static void originalRulesCommit(const T&,unsigned long long,uns
   if source.count(old)!=1:raise ValueError('nonunique epoch4 fixture '+label)
   diagnosticEdits.append({'label':label,'before':old,'after':new})
   source=source.replace(old,new)
+ diagnostic_once('lock.unlock();const bool ready=takeReadyStartupCommand(c,next);lock.lock();\n                if(ready)return true;', 'lock.unlock();const bool startupCommandReady=takeReadyStartupCommand(c,next);lock.lock();\n                if(startupCommandReady)return true;', 'rename shadowed local in private projection for strict compilation')
+ for declaration in ('static void compactStateTerminalCopy(', 'static void compactStateDualTerminalCopies(',
+                     'static void compactStateResultCopy(', 'static json routeAdmissionLogProjection(',
+                     'static json noUniqueGameRouteLogProjection(', 'static void steamOriginalRecoveryGameLogChanged('):
+  diagnostic_once(declaration,'[[maybe_unused]] '+declaration,'retain uncalled production helper in private projection: '+declaration)
  diagnostic_once('static Observer g_steamSettingsObserver(contextRegistryPath);','static std::unique_ptr<Observer> fixtureObserverOwner;\n#define g_steamSettingsObserver (*fixtureObserverOwner)','defer the same original Observer, preserve global owner destruction order')
  diagnostic_once('    if(argc!=3||std::wstring_view(argv[2])!=L"--command-pending-only")return 41;\n    if(!argv[1][0])return 41;','    if(!fixtureParseStartupSelection(argc,argv))return 41;\n    fixtureObserverOwner=std::make_unique<Observer>(contextRegistryPath);','reject unknown empty invalid combinations before Observer/event creation')
  diagnostic_once('cases.size()==6','cases.size()==fixtureExpectedCaseCount','selected one or unchanged default six expected count')

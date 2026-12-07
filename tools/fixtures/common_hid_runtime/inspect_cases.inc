@@ -75,9 +75,11 @@ static void observationBoundaryCases(const ymccCommonHid::Device& seed,HANDLE ha
     const auto deviceLeaves=std::array<unsigned,4>{fakeOs.rawCalls,fakeOs.hidCalls,fakeOs.cfgCalls,fakeOs.bindingCalls};
     const auto eligibilityJson=[&](unsigned mask,json capture,json priority,json release,json active){
         const auto& facts=lastObservation().at("eligibility");
-        check(facts.at("evaluatedMask")==mask&&facts.at("captureEnabled")==capture&&
-            facts.at("externalPriorityPermits")==priority&&facts.at("physicalReleasePermits")==release&&
-            facts.at("fseActive")==active,"actual read JSON records only original short-circuit evaluations");
+        const auto values=facts.at("valueMaskV1").get<unsigned>();
+        const auto condition=[&](unsigned bit)->json {return mask&bit?json((values&bit)!=0):json(nullptr);};
+        check(facts.size()==2&&facts.at("evaluatedMask")==mask&&(values&~mask)==0&&condition(1u)==capture&&
+            condition(2u)==priority&&condition(4u)==release&&condition(8u)==active,
+            "actual read JSON records only original short-circuit evaluations");
     };
     const auto countedRead=[&](bool source,unsigned clocks,unsigned platforms,unsigned registrations){
         const auto c=fakeOs.clockCalls,p=commonHidPlatformQueries,q=registrationQueries,w=windowQueries,o=windowOwnerQueries;
@@ -101,10 +103,16 @@ static void observationBoundaryCases(const ymccCommonHid::Device& seed,HANDLE ha
     check(eventCount("gamepad-common-hid-observation")==initial,"changed reason suppressed at 999ms");
     ++fakeOs.tick;check(!read(true),"waiting remains non-adopting at boundary");
     check(eventCount("gamepad-common-hid-observation")==initial+1&&lastObservation().at("reason")=="awaiting-qualified-current-hid","changed reason emits at 1000ms");
+    check(lastObservation().at("commonHidScopeV1")==1&&lastObservation().at("observationKind")=="first-or-changed"&&
+        !lastObservation().contains("diagnosticOnly")&&!lastObservation().contains("scope"),"changed observation writes the compact V1 scope");
     fakeOs.tick+=9999;check(!read(true),"same awaiting state preserves input");
     check(eventCount("gamepad-common-hid-observation")==initial+1,"awaiting repeat suppressed at 9999ms");
     ++fakeOs.tick;check(!read(true),"same awaiting state still uses original source");
     check(eventCount("gamepad-common-hid-observation")==initial+2,"awaiting repeat emits at 10000ms");
+    check(lastObservation().at("observationKind")=="steady-sample"&&
+        !lastObservation().at("pipeline").contains("snapshotAtomic")&&lastObservation().at("pipeline").contains("lastObservedSequence")&&
+        !lastObservation().at("isolationSharedReader").contains("scope")&&lastObservation().at("isolationSharedReader").contains("lastError")&&
+        !lastObservation().at("eligibility").contains("scope"),"steady observation keeps dynamic evidence and omits invariant scope");
     eligibilityJson(15,true,true,true,true);
     check(lastObservation().contains("registration"),"awaiting observation carries actual main registration helper");
     const auto initialRegistration=lastObservation().at("registration");
@@ -229,7 +237,7 @@ static void observationBoundaryCases(const ymccCommonHid::Device& seed,HANDLE ha
     for(auto stage:{PipelineStage::RawMessage,PipelineStage::SinkMessage,PipelineStage::MainMessage,PipelineStage::KeyboardHeader,PipelineStage::MouseHeader,PipelineStage::HidHeader})observePipeline(stage);
     const auto changedCounts=pipelineObservation();
     for(const char* key:{"rawMessages","sinkMessages","mainMessages","keyboardHeaders","mouseHeaders","hidHeaders"})check(changedCounts.at(key).get<std::uint64_t>()==savedCounts.at(key).get<std::uint64_t>()+1,"new counters preserve independent old/new fixed atomic observations");
-    check(GetLastError()==pipeError&&changedCounts.at("snapshotAtomic")==false,"pipeline observer preserves LastError and nontransactional scope");
+    check(GetLastError()==pipeError,"pipeline observer preserves LastError");
     runtimeProjectionCases.push_back("observation/domain-off-api-count");
     // Original capture retries at 2s; observation emits only on actual retry.
     invalidate();fakeOs.fault="device-info-read";logs.clear();fakeOs.tick=2000000;
@@ -381,7 +389,7 @@ static void commonOffFseCases(const ymccCommonHid::Device& original,HANDLE handl
     fakeOs.tick+=11000;check(!commonControllerHidRead(native,receipt,true),"waiting permits only bounded diagnostic publication");
     check(lastObservation().at("pipeline").at("parseRejected").get<unsigned>()>=2&&
         lastObservation().at("pipeline").at("reportsObserved").get<unsigned>()>=3&&
-        !lastObservation().at("pipeline").at("snapshotAtomic").get<bool>(),"read observation distinguishes parse rejection from observed packets without claiming atomic coverage");
+        lastObservation().at("commonHidScopeV1")==1,"read observation distinguishes parse rejection from observed packets under the versioned non-atomic scope");
     runtimeProjectionCases.push_back("off-fse/parser-rejection-observed");
     prepare();diagnosticEnabled=false;const auto logsBefore=eventCount("gamepad-common-hid-observation");
     SetLastError(6789);

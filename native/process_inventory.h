@@ -20,21 +20,21 @@
 // an action or replace a consumer's live handle, birth, path or owner checks.
 namespace ymcc::processInventory {
 using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
 namespace ipcPeak {
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
 struct Counts {
     unsigned basicCalls = 0, detailCalls = 0, basicSizeRetries = 0, detailSizeRetries = 0;
     unsigned fullSnapshots = 0, fullReasonMask = 0;
     const char* request = "not-admitted";
 };
 inline thread_local Counts* current = nullptr;
+#endif
 enum FullReason : unsigned {
     Cold = 1, Rules = 2, Invalidated = 4, ForegroundEntry = 8, ReaderChanged = 16,
     BasicUnavailable = 32, PreviousUnavailable = 64, SelectiveFailed = 128,
     ForegroundRefreshFailed = 256, WorkingSetDue = 512, TopologyChanged = 1024
 };
 }
-#endif
 inline constexpr ULONGLONG currentTime = (std::numeric_limits<ULONGLONG>::max)();
 enum class Status { Complete, Unavailable, Failed };
 struct Entry {

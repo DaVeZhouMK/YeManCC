@@ -1530,6 +1530,7 @@ interface FanControlSelfHeal {
   startupRequired?: boolean;
   /** The uncertain request prepared HC; this curve has not been submitted. */
   preparationPath?: '/api/open' | '/api/open-events' | '/api/acquire-control';
+  acquireOfferFinalized?: boolean;
   /** Read-only reconciliation when failed rearm leaves local phase resuming. */
   observeReadyWake?: boolean;
   /** At most one replacement after this exact owner proves HC resource retirement. */
@@ -1565,7 +1566,9 @@ function controlSelfHealMode(error: unknown): 'retry-safe' | 'observe-only' | nu
 
 /** Trust only the request route captured locally by the actual HTTP adapter. */
 function unconfirmedFanPreparationPath(error: unknown): FanControlSelfHeal['preparationPath'] {
-  if (!(error instanceof FanApiError) || error.errorCode !== 'FAN_HTTP_RESULT_UNKNOWN') return undefined;
+  if (!(error instanceof FanApiError)) return undefined;
+  if (error.acquireOfferFinalized && error.requestPath === '/api/acquire-control') return error.requestPath;
+  if (error.errorCode !== 'FAN_HTTP_RESULT_UNKNOWN') return undefined;
   return error.requestPath === '/api/open' || error.requestPath === '/api/open-events' || error.requestPath === '/api/acquire-control'
     ? error.requestPath : undefined;
 }
@@ -2877,7 +2880,7 @@ export class FanHostLifecycle {
     const session = this.sessionGeneration;
     let remote: FanState | null = null;
     // Preserve the normal 5s HTTP + 1s IPC budget, but retire obsolete reads.
-    try { remote = await this.observeAdmissionRead(() => this.adapter.getState(), 6000); }
+    try { remote = await this.observeAdmissionRead(() => this.adapter.getState(undefined, 'session-resync'), 6000); }
     catch (error) {
       if (isTerminalFanControlRefusal(error)) {
         if (session === this.sessionGeneration)
@@ -3056,7 +3059,7 @@ export class FanHostLifecycle {
       const process = this.process, session = this.sessionGeneration, epoch = this.heartbeatEpoch;
       let remote: FanState | null = null, failure: unknown = null;
       const budget = Math.max(1, Math.floor(Math.min(timeoutMs, remaining)));
-      try { remote = await this.observeAdmissionRead(() => this.adapter.getState(budget),
+      try { remote = await this.observeAdmissionRead(() => this.adapter.getState(budget, 'recovery-admission'),
         Math.max(1, Math.min(observationDeadlineAt - monotonicNowMs(), Math.max(250, budget) + 1000))); }
       catch (error) { failure = error; }
       probes += 1;
@@ -4182,6 +4185,7 @@ export class FanHostLifecycle {
         && this.isAdmissionContextCurrent(existing.context)) {
       existing.observeOnly = true;
       existing.preparationPath = unconfirmedFanPreparationPath(error);
+      existing.acquireOfferFinalized = error instanceof FanApiError && error.acquireOfferFinalized;
     }
     if (nodes?.length) this.retireLifecycleAfterUncertainMutation(context, error);
     if (!mode || (this.recoveryIntent && (this.recoveryState !== 'needs-attention' || this.recoveryIntent.selfHeal))
@@ -4201,7 +4205,8 @@ export class FanHostLifecycle {
       selfHeal: { context: { ...context }, session: this.sessionGeneration,
         deadlineAt: monotonicNowMs() + 30_000, probesLeft: startupRequired ? 10 : 5,
         probeLimit: startupRequired ? 10 : 5, writesLeft: 2, observeOnly: mode === 'observe-only', startupRequired, observeReadyWake,
-        preparationPath: unconfirmedFanPreparationPath(error) } };
+        preparationPath: unconfirmedFanPreparationPath(error),
+        acquireOfferFinalized: error instanceof FanApiError && error.acquireOfferFinalized } };
     this.recoveryAttempts = 0;
     this.recoveryState = 'queued';
     fanLifecycleEvidence('lifecycle.self-heal-registered', { generation: context.generation, mode,
@@ -4327,6 +4332,7 @@ export class FanHostLifecycle {
         heal.writesLeft -= 1;
         writeAttempted = true;
         heal.preparationPath = undefined;
+        heal.acquireOfferFinalized = false;
         const ownsWriteSession = () => ownsTask() && this.sessionGeneration === expectedSession
           && this.process === heal.context.hostProcess && this.isAdmissionContextCurrent(heal.context);
         let applied: FanState;
@@ -4389,7 +4395,7 @@ export class FanHostLifecycle {
         && heal.retiredOwner === this.lastExitedProcess;
       // http.request already allows another 1000ms for IPC completion.
       const remote = exactExitPendingStart ? null : await this.observeSelfHealRead(heal, RESUME_WAIT_MIN_PROBE_TIMEOUT_MS,
-        timeoutMs => this.adapter.getState(timeoutMs), 1000);
+        timeoutMs => this.adapter.getState(timeoutMs, 'background-recovery'), 1000);
       if (heal.context.requestCurrent) await this.requireControlRequestCurrent(heal.context);
       if (!current()) { retry(); return; }
       if (readEpoch !== this.heartbeatEpoch) { retry(); return; }
@@ -4516,10 +4522,19 @@ export class FanHostLifecycle {
           this.recoveryIntent.requirePublishedWake = true;
         return;
       }
-      // A confirmed preparatory receipt is not an uncertain curve write.
-      // Lost acquire needs its actual lease; absence cannot authorize reacquire.
+      // A lost or definitively refused acquire is not an uncertain curve write. Only the
+      // existing recovery owner can try it once more after this same awake
+      // Host confirms it is idle. Host AcquireControl still rejects a held
+      // lease, including one acquired after this read by the original request.
+      const idleAfterAcquire = heal.preparationPath === '/api/acquire-control'
+        && (heal.context.action === 'recovery-self-heal'
+          || (heal.acquireOfferFinalized && heal.context.requirePublishedWake))
+        && evidence.freshness === 'current' && remote.powerState === 'On'
+        && remote.state === 'AwaitingControl' && remote.openCalled === true && remote.openEventsCalled === true
+        && remote.lease === null && this.lease === null && remote.hardwareWritesEnabled === false;
       if (heal.observeOnly && heal.preparationPath && this.remoteControlAdmissible(remote, evidence)
-          && (heal.preparationPath !== '/api/acquire-control' || (this.lease && remote.lease?.leaseId === this.lease.leaseId)))
+          && (heal.preparationPath !== '/api/acquire-control' || idleAfterAcquire
+            || (this.lease && remote.lease?.leaseId === this.lease.leaseId)))
         heal.observeOnly = false;
       if (heal.observeOnly || !this.remoteControlAdmissible(remote, evidence)) { retry(); return; }
       await writeCurve(curve);
@@ -4551,6 +4566,7 @@ export class FanHostLifecycle {
       if ((writeAttempted || startupAttempted) && mode === 'observe-only') {
         heal.observeOnly = true;
         heal.preparationPath = unconfirmedFanPreparationPath(error);
+        heal.acquireOfferFinalized = error instanceof FanApiError && error.acquireOfferFinalized;
         if (writeAttempted && readEpoch === this.heartbeatEpoch) {
           heal.context.failedMutationEpoch = readEpoch;
           heal.context.failedMutationSession = heal.session;
@@ -4857,7 +4873,7 @@ export class FanHostLifecycle {
         // A Host refusal can be the first evidence of public retirement. The
         // old authenticated attempt is still needed even before a local edge.
         const publicPowerRetired = failureContext.requirePublishedWake && error instanceof FanApiError
-          && error.errorCode === 'FAN_PUBLIC_POWER_SUPERSEDED';
+          && error.errorCode === 'FAN_PUBLIC_POWER_SUPERSEDED' && !error.acquireOfferFinalized;
         if (writePowerReceipt && (publicPowerRetired || writePowerReceipt.epoch !== this.heartbeatEpoch)
             && writePowerReceipt.process === this.process && writePowerReceipt.session === this.sessionGeneration
             && writePowerReceipt.generation === generation) failureContext.supersededPowerAttempt = writePowerReceipt.attempt;
@@ -5477,7 +5493,7 @@ export class FanHostLifecycle {
         const readRevision = this.controlIntentRevisionValue, readGeneration = this.powerGeneration;
         const readProcess = this.process, readEpoch = this.heartbeatEpoch, readSession = this.sessionGeneration;
         let remote: FanState | null = null;
-        try { remote = await this.adapter.getState(); }
+        try { remote = await this.adapter.getState(undefined, 'startup-readback'); }
         catch (error) {
           if (options.isCurrent) await this.requireStartupRequestCurrent(options);
         this.assertStartupReadCurrent(readGeneration, readProcess, readSession, readEpoch, startupCancellationRevision);
@@ -5584,7 +5600,7 @@ export class FanHostLifecycle {
         if (isTerminalFanControlRefusal(error)) throw error;
         const readGeneration = this.powerGeneration, readProcess = this.process;
         const readSession = this.sessionGeneration, readEpoch = this.heartbeatEpoch;
-        const remote = await this.readHostStateForRecovery();
+        const remote = await this.readHostStateForRecovery('startup-readback');
         if (options.isCurrent) await this.requireStartupRequestCurrent(options);
         this.assertStartupReadCurrent(readGeneration, readProcess, readSession, readEpoch, startupCancellationRevision);
         this.syncRemoteSessionState(remote ?? undefined);
@@ -5654,7 +5670,7 @@ export class FanHostLifecycle {
     const readProcess = this.process, readEpoch = this.heartbeatEpoch, readSession = this.sessionGeneration;
     let remote: FanState | null = null;
     try {
-      remote = await this.adapter.getState(1500);
+      remote = await this.adapter.getState(1500, 'startup-readback');
     } catch (error) {
       this.assertStartupReadCurrent(readGeneration, readProcess, readSession, readEpoch, cancellationRevision);
       if (isTerminalFanControlRefusal(error)) {
@@ -6510,7 +6526,7 @@ export class FanHostLifecycle {
       // Retiring the old control session cannot cancel a newer pending ON.
       this.activeCurve = null;
       this.setState('awaiting-control');
-      const state = this.adapter.getState();
+      const state = this.adapter.getState(undefined, 'release-readback');
       if (!released) return state;
       return state.then((value) => { reportRelease?.(); return value; });
     });
@@ -7005,6 +7021,16 @@ export class FanHostLifecycle {
     const sameHostBoundary = () => generation === this.powerGeneration && sessionGeneration === this.sessionGeneration
       && hostProcess === this.process && boundaryEpoch === this.acquisitionBoundaryEpoch;
     const stillCurrent = () => revision === this.controlIntentRevisionValue && sameHostBoundary() && !this.isDisabledState();
+    const canMaintainLease = async () => {
+      if (this.publishedWakeAdmissionGeneration === generation) {
+        try { await this.requirePublishedWakeForWrite(generation, revision); }
+        catch (error) {
+          if (!stillCurrent() || error instanceof FanAutomaticNativeWakePending) return false;
+          throw error;
+        }
+      }
+      return stillCurrent();
+    };
     // A cached token proves neither current Host readiness nor current ownership.
     // Lease acquisition and its stale-result release are ownership mutations.
     // Keep them on the same queue as manual apply/OFF/Close so a late
@@ -7013,7 +7039,7 @@ export class FanHostLifecycle {
       if (!stillCurrent()) return false;
       const readEpoch = this.heartbeatEpoch;
       let remote: FanState | null = null;
-      try { remote = await this.adapter.getState(); }
+      try { remote = await this.adapter.getState(undefined, 'reattach-readback'); }
       catch (error) {
         if (isTerminalFanControlRefusal(error)) {
           if (stillCurrent()) this.parkTerminalControlRefusal(revision, generation, hostProcess, readEpoch, error);
@@ -7027,6 +7053,7 @@ export class FanHostLifecycle {
       if (!stillCurrent()) return false;
       if (this.lease) {
         if (!this.remoteFanControlHealthy(remote, generationEvidence ?? undefined)) return false;
+        if (!await canMaintainLease()) return false;
         this.startHeartbeat(); return true;
       }
       const state = String(remote.state ?? '').toLowerCase();
@@ -7063,6 +7090,8 @@ export class FanHostLifecycle {
           return false;
         }
         this.lease = acquired;
+        // Keep the token for ordered cleanup, but do not renew it on an old grant.
+        if (!await canMaintainLease()) return false;
         // Existing control was proved by the authenticated read above; acquire
         // returns only a lease, so mirror that lease into this display receipt.
         this.observeControlDisplay({ ...remote, lease: acquired, leaseGeneration: acquired.generation });
@@ -7506,13 +7535,15 @@ export class FanHostLifecycle {
     if (!this.coordinator.isWakeReady(generation) || this.coordinator.currentPhase !== 'ready')
       this.observePowerBoundary('resume-ready', generation);
     this.publishWakeAdmission(generation);
-    if (!isCurrent() || !this.coordinator.isWakeReady(generation)) return false;
+    const ownsAdmittedWake = () => isCurrent() && generation === this.powerGeneration
+      && this.coordinator.isWakeReady(generation);
+    if (!ownsAdmittedWake()) return false;
     if (await this.retryCrashRecoveryAfterPublicWake(generation))
-      return cancellationRevision === this.controlCancellationRevisionValue;
-    if (!isCurrent() || !this.coordinator.isWakeReady(generation)) return false;
+      return ownsAdmittedWake();
+    if (!ownsAdmittedWake()) return false;
     if (committedWake) await this.resumeAfterCommittedPowerWake(generation);
     else await this.resume(true);
-    return cancellationRevision === this.controlCancellationRevisionValue;
+    return ownsAdmittedWake();
   }
 
   private async awaitPreviousResume(previous: Promise<void>, generation: number, intentRevision: number): Promise<void> {
@@ -7717,8 +7748,10 @@ export class FanHostLifecycle {
         throw new FanApiError(`Fan Host 恢复握手尚未允许写入：${gate.reason ?? 'gate-denied'}`, 409, 'FAN_DEVICE_GATE_DENIED');
     }
     const readProcess = this.process, readEpoch = this.heartbeatEpoch, readSession = this.sessionGeneration;
+    const ownsReplay = () => this.isResumeReplayCurrent(generation, intentRevision)
+      && readProcess === this.process && readSession === this.sessionGeneration && readEpoch === this.heartbeatEpoch;
     let remote: FanState | null = null;
-    try { remote = await this.adapter.getState(); }
+    try { remote = await this.adapter.getState(undefined, 'resume-readback'); }
     catch (error) {
       // An explicit refusal is not a missing snapshot and cannot authorize a
       // fallback curve write. Ordinary read uncertainty retains its old path.
@@ -7730,8 +7763,7 @@ export class FanHostLifecycle {
     }
     // §3.3.2：这段只读快照的 await 期间到达的终止性意图/新电源代次必须让旧重放停手，
     // 且**不得采纳**这枚迟到快照（旧回包不能清新 lease、覆盖新 phase）。
-    if (!this.isResumeReplayCurrent(generation, intentRevision)
-        || readProcess !== this.process || readSession !== this.sessionGeneration || readEpoch !== this.heartbeatEpoch) {
+    if (!ownsReplay()) {
       this.logResumeReplaySuperseded(generation, intentRevision);
       return;
     }
@@ -7761,8 +7793,7 @@ export class FanHostLifecycle {
     this.syncRemoteSessionState(remote ?? undefined, generationEvidence ?? undefined);
     // Display subscribers can synchronously close control or advance a wake.
     // The pre-callback reuse decision cannot admit that newer boundary.
-    if (!this.isResumeReplayCurrent(generation, intentRevision)
-        || readProcess !== this.process || readSession !== this.sessionGeneration || readEpoch !== this.heartbeatEpoch) {
+    if (!ownsReplay()) {
       this.logResumeReplaySuperseded(generation, intentRevision);
       return;
     }
@@ -7770,6 +7801,7 @@ export class FanHostLifecycle {
       this.beginCoordinatorSession();
       this.admitCoordinatorHcReady();
       this.setState('ready');
+      if (!ownsReplay()) return;
       this.resumeCurve = null;
       fanDiagnosticLog('lifecycle.resume-curve-already-applied', { generation, state: this.state });
       return;
@@ -7779,15 +7811,24 @@ export class FanHostLifecycle {
       // 事件驱动重建：直接以 SetFanControl(true/曲线) 语义重写曲线，无 adapter.resume/协商/观察窗。
       // 920-v1.2 §14.2 W1：单次真实写入，重试/等待由 mutateWithBoundedRetry 在队列**外**统一负责。
       if (assertWakeWriteCurrent) await assertWakeWriteCurrent();
+      if (!ownsReplay()) return;
       this.beginCoordinatorSession();
       this.admitCoordinatorHcReady();
       this.setState('awaiting-control');
+      // State observers can replace the intent before applyMutation captures it.
+      if (!ownsReplay()) {
+        this.logResumeReplaySuperseded(generation, intentRevision);
+        return;
+      }
       const previousAttempt = this.observedHostPowerReceipt;
+      let writeEvidence: unknown;
       try {
         const applied = await this.applyMutation(this.desiredCurve as readonly FanNode[], intentRevision, undefined, assertWakeWriteCurrent);
         this.assertControlWriteCompletionCurrent(applied);
+        writeEvidence = applied.lastControlWriteEvidence;
       } catch (error) {
-        if (publishedWake && error instanceof FanApiError && error.errorCode === 'FAN_PUBLIC_POWER_SUPERSEDED') {
+        if (publishedWake && error instanceof FanApiError && error.errorCode === 'FAN_PUBLIC_POWER_SUPERSEDED'
+            && !error.acquireOfferFinalized) {
           if (previousAttempt && previousAttempt.generation === generation && previousAttempt.process === readProcess
               && previousAttempt.session === readSession && previousAttempt.epoch === readEpoch)
             context.supersededPowerAttempt = previousAttempt.attempt;
@@ -7795,7 +7836,10 @@ export class FanHostLifecycle {
         throw error;
       }
       this.resumeCurve = null;
-      fanDiagnosticLog('lifecycle.resume-curve-restored', { state: this.state });
+      fanLifecycleEvidence('lifecycle.resume-curve-restored', { state: this.state, generation,
+        intentRevision, reason: 'current-control-write-receipt',
+        detail: writeEvidence === 'transported' || writeEvidence === 'compat-route-callback-returned-no-scope'
+          ? writeEvidence : 'not-observed', ok: true });
       return;
     }
     // 无曲线：仅恢复协调状态。
@@ -7935,7 +7979,7 @@ export class FanHostLifecycle {
       // 920 F-2a：HC 已写出默认风扇表但虚拟 Close 仍在收尾。等 Host 的显式
       // pending 标记消失，而不是对同一个串行门重发 /api/close。
       await this.waitForHcCloseCleanup();
-      closed = await this.adapter.getState();
+      closed = await this.adapter.getState(undefined, 'close-readback');
       this.assertSourceReleaseGeneration(closed, expectedSourceGeneration);
       this.syncRemoteSessionState(closed);
     }
@@ -7958,8 +8002,8 @@ export class FanHostLifecycle {
   }
 
   /** Unknown transport reads remain observations; a declared refusal stays terminal. */
-  private async readHostStateForRecovery(): Promise<FanState | null> {
-    try { return await this.adapter.getState(); }
+  private async readHostStateForRecovery(source: 'startup-readback' | 'close-readback' | 'close-cleanup-poll' | 'close-safety-poll'): Promise<FanState | null> {
+    try { return await this.adapter.getState(undefined, source); }
     catch (error) {
       if (isTerminalFanControlRefusal(error)) throw error;
       return null;
@@ -7980,11 +8024,11 @@ export class FanHostLifecycle {
         if (isTerminalFanControlRefusal(waitError)) throw waitError;
         return null;
       }
-      return await this.readHostStateForRecovery();
+      return await this.readHostStateForRecovery('close-readback');
     }
     const deadline = monotonicNowMs() + 16000;
     while (monotonicNowMs() < deadline) {
-      const remote = await this.readHostStateForRecovery();
+      const remote = await this.readHostStateForRecovery('close-safety-poll');
       if (remote && (isSafeHostRecoveryState(remote, true) || hasRetiredFanResourceBoundary(remote))) return remote;
       await new Promise<void>((resolve) => setTimeout(resolve, 250));
     }
@@ -8000,7 +8044,7 @@ export class FanHostLifecycle {
   private async waitForHcCloseCleanup(): Promise<void> {
     const deadline = monotonicNowMs() + 16000;
     while (monotonicNowMs() < deadline) {
-      const remote = await this.readHostStateForRecovery();
+      const remote = await this.readHostStateForRecovery('close-cleanup-poll');
       // A transport proxy or a legacy adapter can return a partial object.
       // Do not treat “pending field absent” as completion while waiting for a
       // real HC Close boundary; require a state label and reject explicit

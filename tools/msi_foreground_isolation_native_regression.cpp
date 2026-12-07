@@ -338,12 +338,47 @@ static std::pair<unsigned,unsigned> pauseMaskOnlyLogRegression() {
         std::cout<<(ok?"PASS ":"FAIL ")<<"pause-log-cap: "<<name<<"\n";};
     flushNativeLifecycleLogs();
     const auto logPath=fspath::path(g_appDataDir)/L"native-lifecycle.log";
-    const auto logOffset=fspath::exists(logPath)?fspath::file_size(logPath):0;
+    const auto backupPath=fspath::path(logPath.wstring()+L".1");
+    const auto fileIdentity=[](const fspath::path& path)->std::optional<std::pair<DWORD,std::uint64_t>>{
+        const auto handle=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+        if(handle==INVALID_HANDLE_VALUE){
+            const auto error=GetLastError();
+            if(error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND)return std::nullopt;
+            throw std::runtime_error("cannot open fixture log identity");
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        const bool ok=GetFileInformationByHandle(handle,&info)!=FALSE;
+        CloseHandle(handle);
+        if(!ok)throw std::runtime_error("cannot query fixture log identity");
+        return std::pair{info.dwVolumeSerialNumber,(std::uint64_t{info.nFileIndexHigh}<<32)|info.nFileIndexLow};
+    };
+    const auto original=fileIdentity(logPath);
+    const auto originalBackup=fileIdentity(backupPath);
+    const auto logOffset=original?fspath::file_size(logPath):0;
+    {
+        std::lock_guard logLock(g_nativeLifecycleLogMx);
+        g_nativeLifecycleFrameWrites=0;
+    }
     auto rows=[&](std::uint64_t request){flushNativeLifecycleLogs();json result=json::array();
-        std::ifstream input(logPath);input.seekg(static_cast<std::streamoff>(logOffset));std::string line;
-        while(std::getline(input,line)){auto row=json::parse(line,nullptr,false);
-            if(!row.is_discarded()&&row.value("event","")=="input-host-switch-verification"&&
-                row.value("requestId",std::uint64_t{0})==request)result.push_back(row);}
+        const auto append=[&](const fspath::path& path,std::uintmax_t offset){
+            std::ifstream input(path,std::ios::binary);
+            if(!input || fspath::file_size(path)<offset || !input.seekg(static_cast<std::streamoff>(offset)))
+                throw std::runtime_error("fixture log bookmark is unreadable");
+            std::string line;
+            while(std::getline(input,line)){auto row=json::parse(line,nullptr,false);
+                if(!row.is_discarded()&&row.value("event","")=="input-host-switch-verification"&&
+                    row.value("requestId",std::uint64_t{0})==request)result.push_back(row);}
+            if(!input.eof() || input.bad())throw std::runtime_error("fixture log read failed");
+        };
+        const auto active=fileIdentity(logPath);
+        if(original && original==active)append(logPath,logOffset);
+        else{
+            const auto backup=fileIdentity(backupPath);
+            if(original && original!=backup)throw std::runtime_error("fixture log bookmark fell outside retention");
+            if(backup && (original || backup!=originalBackup))append(backupPath,logOffset);
+            if(active)append(logPath,0);
+        }
         return result;};
     const auto oldView=g_virtualStartProtection.view(inputHostStartProtectionNow());
     check("private consumer starts with idle authority",oldView.requestId==0&&!oldView.locked);
@@ -378,6 +413,18 @@ static std::pair<unsigned,unsigned> pauseMaskOnlyLogRegression() {
         bool boundaries=true;
         for(unsigned i=1;i<=12;++i){g_externalPriorityVirtualSuspended=(i&1)!=0;g_powerGeneration=oldPower+i;
             inputHostSwitchVerificationMaintenanceLocked();
+            if(i==7){
+                flushNativeLifecycleLogs();
+                const auto beforeRotation=fileIdentity(logPath);
+                {
+                    std::lock_guard logLock(g_nativeLifecycleLogMx);
+                    g_nativeLifecycleLog.close();
+                    g_nativeLifecycleLog.clear();
+                    rotateOneLogFile(logPath.wstring(),1);
+                }
+                check("rotation moves the current log without losing same-request rows",
+                    beforeRotation && beforeRotation==fileIdentity(backupPath) && !fileIdentity(logPath) && rows(admission.requestId).size()==8);
+            }
             if(i==8)boundaries=boundaries&&observation.pauseMaskOnlyLogAttempts==8&&observation.pauseMaskOnlyChangesOmitted==0&&rows(admission.requestId).size()==9;
             if(i==9)boundaries=boundaries&&observation.pauseMaskOnlyLogAttempts==8&&observation.pauseMaskOnlyChangesOmitted==1&&rows(admission.requestId).size()==9;}
         check("eighth mask-only row emits and ninth is omitted",boundaries&&pauseMaskOnlyLogLimit==8);

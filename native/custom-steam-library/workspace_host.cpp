@@ -74,6 +74,7 @@
 #include "../shared_game_media.h"
 #include "../shared_game_media_shortcut.h"
 #include "../power_source_channel.h"
+#include "workspace_sleep_power.h"
 #include "../shared_game_media_download_worker.h"
 
 #pragma comment(lib, "ole32.lib")
@@ -164,6 +165,7 @@ static fs::path g_dataRoot;
 static fs::path g_worker;
 static std::atomic<uint64_t> g_jsonBackupSequence{0};
 static std::atomic<bool> g_hostCrashReportInProgress{false};
+static std::atomic<unsigned> g_hostDiagnosticSequence{0};
 static std::atomic<bool> g_hostExitRecordWritten{false};
 // Host-side JSON mutations must not interleave.  Background recognition and
 // UI edits use different worker paths, so this lock protects the local
@@ -216,16 +218,27 @@ static HANDLE g_workerProcessJob = nullptr;
 // Network scraping runs outside the UI command lane.
 static std::atomic<bool> g_libraryPipelineRunning{false};
 static std::atomic<bool> g_scrapeQueueRunning{false};
-static std::atomic<bool> g_scrapeQueueForceRequested{false};
+struct ScrapePower {
+    std::function<bool()> current, worker;
+    std::string publication;
+    bool admitted() const {return current&&worker&&!publication.empty()&&current();}
+};
+struct SteamPlanPowerRevoked : std::runtime_error {
+    SteamPlanPowerRevoked() : std::runtime_error("media-power-superseded") {}
+};
+static void requireSteamPlanPower(const ScrapePower* power) {
+    if (power && !power->admitted()) throw SteamPlanPowerRevoked();
+}
 static std::mutex g_scrapeQueueStateMutex;
-static bool g_scrapeQueueFollowupRequested = false; // guarded by queue state mutex
+static ScrapePower g_scrapeQueueForceRequested,g_scrapeQueueFollowupRequested; // guarded by queue state mutex
 static std::atomic<uint64_t> g_scrapeBatchSequence{0};
 static std::atomic<bool> g_manualIdentifyRunning{false};
 static std::mutex g_manualSubmissionMutex;
 static std::atomic<bool> g_identitySearchRunning{false};
 static std::atomic<bool> g_artworkTaskRunning{false};
 static std::atomic<bool> g_networkWakeRunning{false};
-static std::atomic<bool> g_networkWakePending{false};
+static std::mutex g_networkWakeMutex;
+static ScrapePower g_networkWakePending,g_networkWakeNotification;
 static std::atomic<bool> g_networkWakeCancelRequested{false};
 static HANDLE g_networkWakeActiveProcess = nullptr;
 static std::mutex g_scrapeStateMutex;
@@ -272,6 +285,7 @@ static void closeWorkerProcessJob() noexcept {
 // slow job for one game cannot reject or overwrite an edit on another game.
 struct BackgroundJobControl {
     std::atomic<bool> cancelRequested{false};
+    bool keepOnArtworkBack = false;
     HANDLE activeProcess = nullptr;
     std::string key;
     std::string jobId;
@@ -961,6 +975,10 @@ static std::string backgroundExecutableKey(const std::string& executable) {
     return toUtf8(normalizedPathKey(fs::path(toWide(executable))));
 }
 
+static std::string consoleDownloadJobKey(const std::string& executableKey) {
+    return "console-download|" + executableKey;
+}
+
 static GameTaskLease reserveManualGameTask(const std::string& executable) {
     const auto key = backgroundExecutableKey(executable);
     std::lock_guard<std::mutex> lock(g_gameTaskLeaseMutex);
@@ -1021,12 +1039,12 @@ static bool scrapeExecutableRemoved(const BackgroundJob& owner, const std::strin
 
 static bool cancelBackgroundJobs(
     std::vector<BackgroundJob>& jobs,
-    const std::string& key = {}) {
+    const std::string& key = {}, bool artworkBack = false) {
     std::vector<BackgroundJob> targets;
     {
         std::lock_guard<std::mutex> lock(g_backgroundJobsMutex);
         for (const auto& job : jobs) {
-            if (job && (key.empty() || job->key == key)) {
+            if (job && (!artworkBack || !job->keepOnArtworkBack) && (key.empty() || job->key == key)) {
                 job->cancelRequested = true;
                 targets.push_back(job);
             }
@@ -1050,12 +1068,13 @@ static BackgroundJob beginBackgroundJob(
     const char* kind,
     std::vector<BackgroundJob>& jobs,
     std::unordered_map<std::string, uint64_t>& generations,
-    const std::string& key) {
+    const std::string& key, bool keepOnArtworkBack = false) {
     // Repeating the same action for one game replaces the older request. A
     // different game receives its own control and continues independently.
     cancelBackgroundJobs(jobs, key);
     auto job = std::make_shared<BackgroundJobControl>();
     job->key = key;
+    job->keepOnArtworkBack = keepOnArtworkBack;
     {
         std::lock_guard<std::mutex> lock(g_backgroundJobsMutex);
         job->generation = ++generations[key];
@@ -1110,7 +1129,8 @@ static std::string mappedDataUrl(const fs::path& path) {
 }
 
 static std::string jsonStringOr(const json& value, const char* key, const std::string& fallback = {});
-static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool* allAccountsConfirmed = nullptr);
+static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool* allAccountsConfirmed = nullptr,
+    const ScrapePower* power = nullptr);
 
 [[noreturn]] static void throwUnknownSteamPresence() {
     // Diagnose an orphaned workspace only after the public Steam read fails.
@@ -1443,10 +1463,15 @@ static bool hostTransientFileError(DWORD error, const fs::path& target) {
         !(attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY));
 }
 
-static void activateHostStagedFile(const fs::path& staged, const fs::path& target) {
+static void requireWorkspaceWritePower(const std::function<bool()>& current) {
+    if(current&&!current())throw std::runtime_error("media-power-superseded");
+}
+
+static void activateHostStagedFile(const fs::path& staged, const fs::path& target,const std::function<bool()>& current={}) {
     DWORD error = ERROR_SUCCESS;
     for (int attempt = 1; attempt <= 20; ++attempt) {
         requireHostDataRootWrite(target);
+        requireWorkspaceWritePower(current);
         if (MoveFileExW(custom_steam_library::ioPath(staged).c_str(), custom_steam_library::ioPath(target).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             try { ymcc::media::publishInventoryFile(g_dataRoot, target); } catch (...) {} // Notification cannot undo a successful commit.
             return;
@@ -1478,8 +1503,9 @@ public:
     ~HostDataTransaction() { release(); }
 };
 
-static void copyHostFileAtomic(const fs::path& source, const fs::path& target) {
+static void copyHostFileAtomic(const fs::path& source, const fs::path& target,const std::function<bool()>& current={}) {
     requireHostDataRootWrite(target);
+    requireWorkspaceWritePower(current);
     if (samePath(source, target)) {
         std::error_code sameError;
         if (fs::is_regular_file(custom_steam_library::ioPath(source), sameError) && !sameError) return;
@@ -1497,7 +1523,7 @@ static void copyHostFileAtomic(const fs::path& source, const fs::path& target) {
         }
         Sleep(static_cast<DWORD>((std::min)(attempt * 60, 720)));
     }
-    activateHostStagedFile(staged.path, target);
+    activateHostStagedFile(staged.path,target,current);
 }
 
 static void writeHostBytesAtomic(const fs::path& target, std::string_view bytes) {
@@ -1512,7 +1538,7 @@ static void writeHostBytesAtomic(const fs::path& target, std::string_view bytes)
 
 static void writeJsonWithLocalBackup(
     const fs::path& path, const json& document, bool writeCentralBackup = true, bool* activated = nullptr,
-    const custom_steam_library::config::Read* expected = nullptr) {
+    const custom_steam_library::config::Read* expected = nullptr,const std::function<bool()>& current={}) {
     if (activated) *activated = false;
     requireHostDataRootWrite(path);
     auto text = document.dump(2) + '\n';
@@ -1520,6 +1546,7 @@ static void writeJsonWithLocalBackup(
     // The reverse order deadlocks an RMW caller with a standalone cache writer.
     HostDataTransaction transaction;
     std::lock_guard<std::mutex> lock(g_jsonWriteMutex);
+    requireWorkspaceWritePower(current);
     std::error_code error;
     fs::create_directories(custom_steam_library::ioPath(path.parent_path()), error);
     if (error) throw std::runtime_error("无法创建配置目录");
@@ -1534,6 +1561,7 @@ static void writeJsonWithLocalBackup(
         if(text.size()>policy::limit(path))throw std::runtime_error("Configuration exceeds its read size limit");
         HostStagedFile temporary{hostTemporaryPath(path)};
         writeHostBytes(temporary.path,text);
+        requireWorkspaceWritePower(current);
         if(source.exists) {
             bool repaired=false;
             if(source.document) policy::normalize(*source.document,policy::library(path),&repaired);
@@ -1546,7 +1574,7 @@ static void writeJsonWithLocalBackup(
                 else writeHostBytesAtomic(archive,source.bytes);
             }
         }
-        activateHostStagedFile(temporary.path,path);
+        activateHostStagedFile(temporary.path,path,current);
         // Durable activation precedes optional readback/cache bookkeeping.
         if (activated) *activated = true;
         policy::remember(path,policy::read(path),committed);
@@ -1561,6 +1589,7 @@ static void writeJsonWithLocalBackup(
     }
     HostStagedFile temporary{hostTemporaryPath(path)};
     writeHostBytes(temporary.path, text);
+    requireWorkspaceWritePower(current);
     if (exists && valid) {
         const auto adjacent = path.parent_path() / (path.filename().wstring() + L".bak");
         // Back up the bytes we actually validated, not a second, potentially
@@ -1572,7 +1601,7 @@ static void writeJsonWithLocalBackup(
         const auto archive = (g_dataRoot.empty() ? path.parent_path() / L".backups" : g_dataRoot / L"backups") / L"corrupt";
         writeHostBytesAtomic(nextHostBackupPath(archive, path), before);
     }
-    activateHostStagedFile(temporary.path, path);
+    activateHostStagedFile(temporary.path, path,current);
     if (activated) *activated = true;
 }
 
@@ -1595,8 +1624,9 @@ static void appendUiError(const json& payload) noexcept {
     }
 }
 
-static fs::path copyArtworkToIsolation(const fs::path& source, const std::string& gameKey, const std::string& type, const std::string& revision = {}) {
+static fs::path copyArtworkToIsolation(const fs::path& source, const std::string& gameKey, const std::string& type, const std::string& revision = {},const std::function<bool()>& current={}) {
     requireHostDataRootReady();
+    requireWorkspaceWritePower(current);
     std::error_code error;
     if (!fs::is_regular_file(source, error)) throw std::runtime_error("指定图片不存在");
     if (!supportedArtworkFile(source)) throw std::runtime_error("仅支持 JPG、PNG、WEBP、BMP 或 ICO 图片");
@@ -1616,7 +1646,7 @@ static fs::path copyArtworkToIsolation(const fs::path& source, const std::string
     const auto fileName = toWide(type + (revision.empty() ? std::string{} : "-" + safeArtworkSegment(revision)) +
         lowerAscii(toUtf8(source.extension().wstring())));
     const auto destination = directory / fileName;
-    copyHostFileAtomic(source, destination);
+    copyHostFileAtomic(source,destination,current);
     return destination;
 }
 
@@ -1703,10 +1733,8 @@ static void pruneHostDiagnosticRecords(const fs::path& root) noexcept {
     }
 }
 
-static void writeHostCrashRecord(
-    std::string_view kind, DWORD exceptionCode = 0, std::string_view detail = {}) noexcept {
-    bool expected = false;
-    if (!g_hostCrashReportInProgress.compare_exchange_strong(expected, true)) return;
+static void writeHostDiagnosticRecord(
+    std::string_view kind, DWORD exceptionCode, std::string_view detail, unsigned sequence) noexcept {
     try {
         if (g_labRoot.empty()) return;
         if(hostRootOwnsPath(g_labRoot)&&!hostDataRootReadiness().ready)return;
@@ -1714,15 +1742,16 @@ static void writeHostCrashRecord(
         const auto root = hostCrashRoot();
         fs::create_directories(root, error);
         if (error) return;
+        const auto at = unixTimeMsHost();
         const auto path = root /
-            (L"crash-" + std::to_wstring(unixTimeMsHost()) + L"-" +
-             std::to_wstring(GetCurrentProcessId()) + L".json");
+            (L"crash-" + std::to_wstring(at) + L"-" + std::to_wstring(GetCurrentProcessId()) +
+             (sequence ? L"-" + std::to_wstring(sequence) : std::wstring{}) + L".json");
         std::ofstream output(custom_steam_library::ioPath(path), std::ios::binary | std::ios::trunc);
         if (!output) return;
         output << "{\n"
             << "  \"schemaVersion\": 1,\n"
             << "  \"kind\": \"" << diagnosticJsonString(kind) << "\",\n"
-            << "  \"at\": " << unixTimeMsHost() << ",\n"
+            << "  \"at\": " << at << ",\n"
             << "  \"processId\": " << GetCurrentProcessId() << ",\n"
             << "  \"threadId\": " << GetCurrentThreadId() << ",\n"
             << "  \"exceptionCode\": " << exceptionCode << ",\n"
@@ -1734,6 +1763,19 @@ static void writeHostCrashRecord(
         // An out-of-memory or damaged filesystem failure is not recoverable
         // here, but the original process failure must continue unmodified.
     }
+}
+
+static void writeHostCrashRecord(
+    std::string_view kind, DWORD exceptionCode = 0, std::string_view detail = {}) noexcept {
+    bool expected = false;
+    if (!g_hostCrashReportInProgress.compare_exchange_strong(expected, true)) return;
+    writeHostDiagnosticRecord(kind, exceptionCode, detail, 0);
+}
+
+static void writeHostWarningRecord(
+    std::string_view kind, DWORD exceptionCode, std::string_view detail) noexcept {
+    if (g_hostCrashReportInProgress.load()) return;
+    writeHostDiagnosticRecord(kind, exceptionCode, detail, g_hostDiagnosticSequence.fetch_add(1) + 1);
 }
 
 static void writeHostExitRecord(std::string_view fallbackKind = "wm-close") noexcept {
@@ -2094,12 +2136,13 @@ static bool hostIdentityRecordValid(const custom_steam_library::identity_cache::
     }catch(...){return false;}
 }
 static bool matchesManualIdentityRequest(const json& match, const json& request);
-static bool persistResolvedIdentityCache(const fs::path& manifestPath, const json& request = json::object()) {
+static bool persistResolvedIdentityCache(const fs::path& manifestPath, const json& request = json::object(),const std::function<bool()>& current={}) {
     namespace cache=custom_steam_library::identity_cache;
     requireHostDataRootReady();
     // Preserve the existing cross-process owner and actual worker-artifact
     // observation source. Protect the entire read/modify/commit transaction.
     HostDataTransaction transaction;
+    requireWorkspaceWritePower(current);
     const auto observed=cache::readSnapshot(manifestPath);
     if(!observed.exists||!observed.parsed||!observed.value.is_object())return false;
     const auto& manifest=observed.value;
@@ -2140,6 +2183,7 @@ static bool persistResolvedIdentityCache(const fs::path& manifestPath, const jso
     cache::commit(cachePath,previous,value,previous.exists&&!valid,[&]{
         requireHostDataRootReady();
         cache::need(cache::sameSnapshot(observed,cache::readSnapshot(manifestPath)),"identity-observation-changed");
+        requireWorkspaceWritePower(current);
     });
     const auto saved=cache::readSnapshot(cachePath);
     cache::need(hostIdentityRecordValid(saved,executable,unixTimeMsHost())&&saved.value==value,"identity-host-final-readback-failed");
@@ -2156,7 +2200,7 @@ static bool matchesManualIdentityRequest(const json& match, const json& request)
 }
 
 static bool persistResolvedIdentityFromOutput(
-    const fs::path& outputDirectory, const std::string& executable, const json& request = json::object()) {
+    const fs::path& outputDirectory, const std::string& executable, const json& request = json::object(),const std::function<bool()>& current={}) {
     std::error_code error;
     for (const auto& entry : fs::recursive_directory_iterator(outputDirectory, error)) {
         if (error) { error.clear(); break; }
@@ -2168,7 +2212,7 @@ static bool persistResolvedIdentityFromOutput(
         if (samePath(fs::path(toWide(jsonStringOr(manifest, "exe"))),
                      fs::path(toWide(executable)))) {
             if (!matchesManualIdentityRequest(jsonObjectOr(manifest, "match"), request)) continue;
-            return persistResolvedIdentityCache(entry.path(), request);
+            return persistResolvedIdentityCache(entry.path(), request,current);
         }
         error.clear();
     }
@@ -3401,6 +3445,7 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
 struct ProcessResult {
     DWORD exitCode = ERROR_GEN_FAILURE;
     std::string output;
+    bool workerExited = false;
 };
 
 enum class HostProcessAdmission { readyRoot, startupRootInitialization };
@@ -3455,7 +3500,8 @@ static ProcessResult runProcess(
     DWORD timeoutMs = kWorkerDefaultTimeoutMs,
     std::atomic<bool>* cancelFlag = nullptr,
     HANDLE* activeProcessSlot = nullptr,
-    HostProcessAdmission admission = HostProcessAdmission::readyRoot) {
+    HostProcessAdmission admission = HostProcessAdmission::readyRoot,
+    const std::function<bool()>& workerPowerCurrent = {}) {
     if (admission == HostProcessAdmission::startupRootInitialization) {
         // Only the existing startup cleanup may reach the original Worker
         // initializer before a missing record exists. Ordinary IPC/reads stay
@@ -3468,6 +3514,15 @@ static ProcessResult runProcess(
     } else if(!g_dataRoot.empty())requireHostDataRootReady();
     auto* effectiveCancelFlag = cancelFlag ? cancelFlag : &g_cancelRequested;
     auto* effectiveProcessSlot = activeProcessSlot ? activeProcessSlot : &g_activeProcess;
+    bool powerRevoked=false;
+    const auto powerLost=[&]() noexcept {
+        if(!powerRevoked&&workerPowerCurrent){
+            try{powerRevoked=!workerPowerCurrent();}catch(...){powerRevoked=true;}
+        }
+        return powerRevoked;
+    };
+    const auto powerCancelled=[] {return ProcessResult{ERROR_CANCELLED,"media-power-superseded"};};
+    if(powerLost())return powerCancelled();
     if (g_shuttingDown.load() || effectiveCancelFlag->load()) {
         return ProcessResult{ERROR_CANCELLED, "\nTASK_CANCELLED"};
     }
@@ -3532,8 +3587,8 @@ static ProcessResult runProcess(
         cancelAfterStart = g_shuttingDown.load() || effectiveCancelFlag->load();
         if (!cancelAfterStart) *effectiveProcessSlot = process.hProcess;
     }
-    if (cancelAfterStart) TerminateProcess(process.hProcess, ERROR_CANCELLED);
-    else if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+    cancelAfterStart=powerLost()||cancelAfterStart;
+    if (!cancelAfterStart && ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
         TerminateProcess(process.hProcess, ERROR_PROCESS_ABORTED);
         WaitForSingleObject(process.hProcess, 5000);
         { std::lock_guard<std::mutex> lock(g_activeProcessMutex);
@@ -3557,11 +3612,12 @@ static ProcessResult runProcess(
         if (bytes > room) outputTruncated = true;
     };
     while (!finished) {
-        if (cancelAfterStart || g_shuttingDown.load() || effectiveCancelFlag->load()) {
+        if (powerLost() || cancelAfterStart || g_shuttingDown.load() || effectiveCancelFlag->load()) {
             TerminateProcess(process.hProcess, ERROR_CANCELLED);
             result.output += "\nTASK_CANCELLED";
             forcedTermination = true;
             finished = true;
+            break;
         }
         DWORD available = 0;
         bool hadOutput = false;
@@ -3616,6 +3672,7 @@ static ProcessResult runProcess(
     }
     if (outputTruncated && result.output.find("WORKER_OUTPUT_TRUNCATED") == std::string::npos)
         result.output += "\nWORKER_OUTPUT_TRUNCATED";
+    result.workerExited = WaitForSingleObject(process.hProcess,0)==WAIT_OBJECT_0;
     GetExitCodeProcess(process.hProcess, &result.exitCode);
     if (g_shuttingDown.load() || effectiveCancelFlag->load()) {
         result.exitCode = ERROR_CANCELLED;
@@ -3628,6 +3685,7 @@ static ProcessResult runProcess(
     CloseHandle(readPipe);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    if(powerLost())return ProcessResult{ERROR_CANCELLED,"media-power-superseded",result.workerExited};
     // Worker stderr is not guaranteed to be UTF-8. Replacement decoding
     // prevents one diagnostic byte from breaking the entire WebView reply.
     result.output = toUtf8(toWide(result.output));
@@ -3646,9 +3704,10 @@ static ProcessResult runWorkerBounded(
     const std::vector<std::wstring>& arguments,
     DWORD timeoutMs,
     std::atomic<bool>* cancelFlag = nullptr,
-    HANDLE* activeProcessSlot = nullptr) {
+    HANDLE* activeProcessSlot = nullptr,
+    const std::function<bool()>& workerPowerCurrent = {}) {
     if (!fs::is_regular_file(g_worker)) throw std::runtime_error("SteamArtworkLab worker is missing");
-    return runProcess(g_worker, arguments, timeoutMs, cancelFlag, activeProcessSlot);
+    return runProcess(g_worker, arguments, timeoutMs, cancelFlag, activeProcessSlot,HostProcessAdmission::readyRoot,workerPowerCurrent);
 }
 
 static ProcessResult runStartupTransactionCleanup() {
@@ -3841,29 +3900,45 @@ static json failedSteamAccountReport(const std::string& output = {}) {
         {"error", detail.empty() ? "Steam 账户扫描未确认，请重新检测。" : detail}};
 }
 
+static bool steamPlanWorkerPowerRevoked(const ProcessResult& result) {
+    return result.exitCode == ERROR_CANCELLED &&
+        (result.output == "media-power-superseded" || result.output.find("\nWORKSPACE_POWER_REVOKED") != std::string::npos);
+}
+
+static void requireSteamPlanWorkerResult(const ScrapePower* power, const ProcessResult& result) {
+    if (power && steamPlanWorkerPowerRevoked(result))
+        throw SteamPlanPowerRevoked();
+    requireSteamPlanPower(power);
+}
+
 static json readSteamAccounts(
     const json& requestedRoots = json::array(),
     const BackgroundJob& backgroundJob = nullptr,
-    const char** failureReason = nullptr) {
+    const char** failureReason = nullptr,const ScrapePower* power=nullptr,bool publishCache=true) {
+    requireSteamPlanPower(power);
     std::vector<std::wstring> arguments = {L"--list-steam-accounts"};
+    if(!publishCache)arguments.push_back(L"--stdout-json");
     for (const auto& root : requestedRoots) {
         if (!root.is_string() || root.get<std::string>().empty()) continue;
         arguments.push_back(L"--steam-root");
         arguments.push_back(toWide(root.get<std::string>()));
     }
     const auto outputPath = g_dataRoot / L"state" / L"steam-accounts.json";
-    arguments.push_back(L"--output");
-    arguments.push_back(outputPath.wstring());
+    if(publishCache){arguments.push_back(L"--output");arguments.push_back(outputPath.wstring());}
+    if(power){arguments.push_back(L"--workspace-plan-power");arguments.push_back(toWide(power->publication));}
     // Account discovery is part of the read-only planning path.  Bound it
     // like plan generation so a damaged or disconnected Steam install cannot
     // hold a foreground snapshot request indefinitely.
     auto* cancelFlag = backgroundJob ? &backgroundJob->cancelRequested : nullptr;
     auto* activeProcess = backgroundJob ? &backgroundJob->activeProcess : nullptr;
-    const auto result = runWorkerBounded(arguments, kLocalScanWorkerTimeoutMs, cancelFlag, activeProcess);
+    const auto result=runWorkerBounded(arguments,kLocalScanWorkerTimeoutMs,cancelFlag,activeProcess,
+        power?power->worker:std::function<bool()>{});
+    requireSteamPlanWorkerResult(power,result);
     // A successful Worker may be followed by another account scan which
     // replaces the shared cache. Consume this process's immutable report,
     // keeping the durable file as a cache rather than a fresh-read receipt.
     const auto failure = [&] {
+        requireSteamPlanPower(power);
         if (failureReason) *failureReason = steamRefreshWorkerFailure(result);
         return failedSteamAccountReport(result.output);
     };
@@ -3882,7 +3957,7 @@ static json readSteamAccounts(
             payload=line.substr(std::string("STEAM_ACCOUNTS_JSON: ").size());
         }
     }
-    if (currentCount != 1 || writeCount != 1 || payloadCount != 1) return failure();
+    if (currentCount != 1 || writeCount != (publishCache?1u:0u) || payloadCount != 1) return failure();
     const auto report=json::parse(payload,nullptr,false);
     if (!hostDiscoveryDocumentValid(outputPath,report) || !report.contains("accounts") || !report["accounts"].is_array()) return failure();
     const auto status=jsonStringOr(report,"steamStatus");
@@ -3914,6 +3989,7 @@ static json readSteamAccounts(
             return blocked;
         }
     } else if (jsonBoolOr(report,"partialAccounts",false)) return failure();
+    requireSteamPlanPower(power);
     return report;
 }
 
@@ -4338,13 +4414,14 @@ static std::string nativeSteamArtworkStem(int64_t appId, const std::string& type
     return {};
 }
 
-static void backupNativeSteamArtworkFile(const fs::path& source, const fs::path& directory) {
+static void backupNativeSteamArtworkFile(const fs::path& source, const fs::path& directory,const std::function<bool()>& current={}) {
     requireHostDataRootReady();
+    requireWorkspaceWritePower(current);
     std::error_code error;
     fs::create_directories(custom_steam_library::ioPath(directory), error);
     if (error) throw std::runtime_error("无法创建原生 Steam 素材备份目录");
     const auto destination = directory / source.filename();
-    copyHostFileAtomic(source, destination);
+    copyHostFileAtomic(source,destination,current);
 }
 
 struct NativeSteamArtworkEdit {
@@ -4444,9 +4521,10 @@ class NativeSteamArtworkWrite {
     }
 public:
     NativeSteamArtworkWrite(const NativeSteamArtworkTarget& target,
-        const std::vector<NativeSteamArtworkEdit>& edits, const bool* activated = nullptr)
+        const std::vector<NativeSteamArtworkEdit>& edits, const bool* activated = nullptr,const std::function<bool()>& current={})
         : configurationActivated_(activated) {
         requireHostDataRootReady();
+        requireWorkspaceWritePower(current);
         if (target.appId <= 0 || target.grids.empty() || edits.empty())
             throw std::runtime_error("未找到原生 Steam 的本地 grid 目录；请先登录 Steam 后重试");
         if (hostSteamRunning()) {
@@ -4466,7 +4544,7 @@ public:
                     throw std::runtime_error("手动素材必须是本地 JPG、PNG、WEBP、BMP 或 ICO 文件");
                 stages_.push_back(std::make_unique<HostStagedFile>());
                 stages_.back()->path = stageRoot / (toWide(token + "-" + edit.type) + edit.source.extension().wstring());
-                copyHostFileAtomic(edit.source, stages_.back()->path);
+                copyHostFileAtomic(edit.source,stages_.back()->path,current);
                 staged = stages_.back()->path;
             }
             for (size_t gridIndex = 0; gridIndex < target.grids.size(); ++gridIndex) {
@@ -4475,7 +4553,7 @@ public:
                 observedSlots_.push_back({grid, stem});
                 const auto backup = backupRoot_ / toWide(safeArtworkSegment(account) + "-" + std::to_string(gridIndex));
                 const auto destination = edit.clear ? fs::path{} : grid / (toWide(stem) + staged.extension().wstring());
-                for (const auto& path : existing) backupNativeSteamArtworkFile(path, backup);
+                for (const auto& path : existing) backupNativeSteamArtworkFile(path,backup,current);
                 if (!edit.clear) {
                     if (!destinations.insert(normalizedPathKey(destination)).second)
                         throw std::runtime_error("原生 Steam 素材目标重复，未写入");
@@ -4491,8 +4569,9 @@ public:
             }
         }
     }
-    void write(const std::function<void()>& commit) {
+    void write(const std::function<void()>& commit,const std::function<bool()>& current={}) {
         try {
+            requireWorkspaceWritePower(current);
             verifyObservedState();
             if (hostSteamRunning()) {
                 throw std::runtime_error("原生 Steam 素材写入需要先关闭 Steam；请先退出 Steam 后再保存编辑内容");
@@ -4500,8 +4579,9 @@ public:
             for (auto& change : changes_) {
                 verifyObservedSlot(change.path.parent_path(), toUtf8(change.path.stem().wstring()));
                 verifyObservedFile(change);
+                requireWorkspaceWritePower(current);
                 if (!change.replacement.empty()) {
-                    copyHostFileAtomic(change.replacement, change.path);
+                    copyHostFileAtomic(change.replacement,change.path,current);
                     change.applied = true;
                 } else {
                     std::error_code error;
@@ -4510,6 +4590,7 @@ public:
                 }
             }
             verifyObservedState();
+            requireWorkspaceWritePower(current);
             commit();
             committed_ = true;
         } catch (...) {
@@ -4546,6 +4627,8 @@ static void writeNativeSteamArtwork(const NativeSteamArtworkTarget& target,
 
 static void requireSuccess(const ProcessResult& result) {
     if (result.exitCode != 0) {
+        if (result.exitCode==ERROR_CANCELLED&&result.output=="media-power-superseded")
+            throw std::runtime_error("media-power-superseded");
         if (result.output.find("TASK_CANCELLED") != std::string::npos) {
             throw std::runtime_error("任务已取消，残留事务将在下次打开时自动清理");
         }
@@ -4778,14 +4861,25 @@ static void projectCompletedArtworkIntoPendingPlan(json& snapshot) {
     }
 }
 
+static std::string packagedShortcutLauncherHash(const fs::path& root);
+
 static json workspaceSnapshot(
     bool refreshPlan,
     const json& requestedTarget = json::object(),
     const BackgroundJob& backgroundJob = nullptr,
     bool refreshNativeArtwork = false,
-    const json* verifiedAddCompletion = nullptr) {
+    const json* verifiedAddCompletion = nullptr,const ScrapePower* planPower=nullptr) {
     if(!hostDataRootReadiness().ready)return hostReadOnlyDataRootSnapshot();
+    requireSteamPlanPower(planPower);
     json snapshot;
+    if (refreshPlan) {
+        // This is package metadata only; the worker verifies the binary on admission.
+        static const bool shortcutLifetimeApplyAvailable = [] {
+            try { return !packagedShortcutLauncherHash(g_labRoot).empty(); }
+            catch (const std::exception&) { return false; }
+        }();
+        snapshot["shortcutLifetimeApplyAvailable"] = shortcutLifetimeApplyAvailable;
+    }
     snapshot["config"] = readJson(g_dataRoot / L"config" / L"library-config.json", json::object());
     snapshot["manualOverrides"] = readArtworkOverrides();
     // Availability is UI metadata only; never rewrite user overrides here.
@@ -4858,12 +4952,15 @@ static json workspaceSnapshot(
         if (jsonStringOr(target, "selectionMode") == "all-steam-accounts" || target.empty()) {
             const char* failureReason = nullptr;
             json discoveredAccounts;
-            try { discoveredAccounts = readSteamAccounts(json::array(), backgroundJob, &failureReason); }
+            try { discoveredAccounts=readSteamAccounts(json::array(),backgroundJob,&failureReason,planPower); }
+            catch (const SteamPlanPowerRevoked&) { throw; }
             catch (...) {
+                requireSteamPlanPower(planPower);
                 if (!hostDataRootReadiness().ready) return hostReadOnlyDataRootSnapshot();
                 failureReason = cancelled() ? nullptr : "worker-exception";
                 discoveredAccounts = failedSteamAccountReport();
             }
+            requireSteamPlanPower(planPower);
             snapshot["steamAccounts"] = discoveredAccounts;
             accountDiscoveryFailed = jsonStringOr(discoveredAccounts, "steamStatus") == "error";
             if (accountDiscoveryFailed) recordSteamPlanRefreshFailure("account-discovery", failureReason);
@@ -4879,10 +4976,12 @@ static json workspaceSnapshot(
                     accountDiscoveryFailed = true;
                     snapshot["steamAccounts"]["steamStatus"] = "error";
                     snapshot["steamAccounts"]["error"] = "上次使用的 Steam 账户暂时无法读取，已保留当前状态，未切换账户。";
+                    requireSteamPlanPower(planPower);
                     rememberSteamPlanReadTarget(target, selectedTarget);
                 }
             }
         }
+        requireSteamPlanPower(planPower);
         if (accountDiscoveryFailed) {
             // An unconfirmed account scan cannot select a default account for
             // a new plan or erase the detection error. Keep display data only;
@@ -4894,12 +4993,13 @@ static json workspaceSnapshot(
             snapshot["steamPlanError"] = jsonStringOr(snapshot["steamAccounts"], "error",
                 "Steam 账户检测未完成，请重新检测。");
         } else {
-            rememberSteamPlanReadTarget(target,selectedTarget);
+            if (!planPower) rememberSteamPlanReadTarget(target,selectedTarget);
             std::vector<std::wstring> arguments = {L"--plan-add-library-to-steam"};
             const auto targetArguments = steamTargetArguments(target);
             arguments.insert(arguments.end(), targetArguments.begin(), targetArguments.end());
             arguments.push_back(L"--output");
             arguments.push_back(workspacePlanPath().wstring());
+            if(planPower){arguments.push_back(L"--workspace-plan-power");arguments.push_back(toWide(planPower->publication));}
             // Plan generation is read-only and may touch Steam files.  Keep the
             // snapshot path bounded so a slow/disconnected Steam install cannot
             // hold the UI request forever; the newest matching cached plan is
@@ -4908,18 +5008,22 @@ static json workspaceSnapshot(
             auto* activeProcess = backgroundJob ? &backgroundJob->activeProcess : nullptr;
             ProcessResult result;
             bool workerException = false;
-            try { result = runWorkerBounded(arguments, kLocalScanWorkerTimeoutMs, cancelFlag, activeProcess); }
+            try { result=runWorkerBounded(arguments,kLocalScanWorkerTimeoutMs,cancelFlag,activeProcess,
+                planPower?planPower->worker:std::function<bool()>{}); }
             catch (...) {
                 if (!hostDataRootReadiness().ready) return hostReadOnlyDataRootSnapshot();
                 if (cancelled()) result.exitCode = ERROR_CANCELLED;
                 else workerException = true;
             }
+            requireSteamPlanWorkerResult(planPower,result);
             if (result.exitCode == 0) {
                 const auto refreshed = readJson(workspacePlanPath(), json::object());
                 const auto failureReason = !isPlanForCurrentLibrary(refreshed) ? "plan-not-current"
                     : !steamPlanMatchesTarget(refreshed, target) ? "plan-target-mismatch"
                     : !planReplyMatchesDocument(result, refreshed) ? steamRefreshWorkerFailure(result) : nullptr;
+                requireSteamPlanPower(planPower);
                 if (!failureReason) {
+                    if (planPower) rememberSteamPlanReadTarget(target,selectedTarget);
                     snapshot["steamPlan"] = refreshed;
                     snapshot["steamPlanSource"] = toUtf8(workspacePlanPath().wstring());
                     snapshot["steamPlanError"] = nullptr;
@@ -4976,12 +5080,15 @@ static json workspaceSnapshot(
         snapshot["scrape"] = g_scrapeState;
     }
     snapshot["dataRoot"] = toUtf8(g_dataRoot.wstring());
+    requireSteamPlanPower(planPower);
     return snapshot;
 }
 
-static json workspaceSnapshotAfterSteamWrite(const json& target) {
+static json workspaceSnapshotAfterSteamWrite(const json& target,const BackgroundJob& job,const ScrapePower& power) {
+    bool revoked=false;
     try {
-        auto next = workspaceSnapshot(true, target);
+        requireSteamPlanPower(&power);
+        auto next=workspaceSnapshot(true,target,job,false,nullptr,&power);
         std::set<std::wstring> directories;
         for (const auto& row : jsonArrayOr(jsonObjectOr(next, "library"), "games")) {
             const auto value = jsonStringOr(row, "gameDirectory");
@@ -4990,12 +5097,18 @@ static json workspaceSnapshotAfterSteamWrite(const json& target) {
         const auto selected = jsonArrayOr(target, "selectedGameDirectories");
         if (!jsonBoolOr(next, "readOnly") && std::all_of(selected.begin(), selected.end(), [&](const json& directory) {
             return directory.is_string() && directories.contains(normalizedPathKey(fs::path(toWide(directory.get<std::string>()))));
-        })) return next;
+        })) {
+            requireSteamPlanPower(&power);
+            return next;
+        }
+    } catch (const SteamPlanPowerRevoked&) {
+        revoked=true;
     } catch (const std::exception&) {
         // The account receipts have already been verified. A view failure cannot revoke them.
     }
     return {{"dataRoot", toUtf8(g_dataRoot.wstring())}, {"steamWriteViewUnavailable", true},
-        {"steamPlanError", "已收到 Steam 写入回执，但游戏库列表暂时无法读取。"}};
+        {"steamPlanError", revoked ? "已收到 Steam 写入回执；睡眠状态变化取消了列表刷新，请重新刷新核对。"
+                                   : "已收到 Steam 写入回执，但游戏库列表暂时无法读取。"}};
 }
 
 static void prepareMissingLibraryData() {
@@ -5042,6 +5155,14 @@ static constexpr int64_t kAutomaticIdentityRetryBaseMs = 30000;
 static constexpr int64_t kAutomaticIdentityRetryMaxMs = 10 * 60 * 1000;
 static constexpr int64_t kAutomaticIdentitySuccessCooldownMs = 30 * 60 * 1000;
 
+static constexpr int64_t automaticIdentityFailureDelayMs(int64_t attempts) {
+    if (attempts <= 7) {
+        const auto exponent = (std::clamp)(attempts, int64_t{1}, int64_t{7}) - 1;
+        return (std::min)(kAutomaticIdentityRetryMaxMs, kAutomaticIdentityRetryBaseMs * (int64_t{1} << exponent));
+    }
+    return (std::min)(int64_t{21600000}, int64_t{1800000} << (std::min)(attempts - 8, int64_t{4}));
+}
+
 static bool automaticIdentityCacheExists(const std::string& executable) {
     try {
         const auto cachePath = g_dataRoot / L"cache" / L"identity" /
@@ -5081,7 +5202,7 @@ static bool automaticIdentityAttempted(const json& overrides, const std::string&
     return attemptedAt > 0 && attemptedAt + kAutomaticIdentityRetryBaseMs > unixTimeMsHost();
 }
 static void markAutomaticIdentityAttempt(const std::string& executable,
-    const BackgroundJob& itemJob = nullptr, const BackgroundJob& ownerJob = nullptr) {
+    const BackgroundJob& itemJob = nullptr, const BackgroundJob& ownerJob = nullptr,const std::function<bool()>& current={}) {
     // Only the read/modify/write transaction is protected.  Do not use the
     // task boundary as a lock for the whole weak-network scrape job: manual
     // edits and Steam commit commands must remain available while scraping.
@@ -5097,7 +5218,7 @@ static void markAutomaticIdentityAttempt(const std::string& executable,
     if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
     auto& item = overrides["items"][toUtf8(normalizedPathKey(fs::path(toWide(executable))))];
     if (!item.is_object()) item = json::object();
-    const auto attempts = jsonIntegerOr(item, "automaticIdentityAttemptCount", 0);
+    const auto attempts = (std::clamp)(jsonIntegerOr(item, "automaticIdentityAttemptCount", 0), int64_t{0}, int64_t{999999});
     const auto now = unixTimeMsHost();
     item["automaticIdentityAttemptedAt"] = unixTimeMsHost();
     item["automaticIdentityAttemptCount"] = attempts + 1;
@@ -5105,14 +5226,14 @@ static void markAutomaticIdentityAttempt(const std::string& executable,
     item["automaticIdentityLastStatus"] = "running";
     item["automaticIdentityAttemptSource"] = "new-game-first-pass";
     item["updatedAt"] = now;
-    writeJsonWithLocalBackup(path, overrides, false);
+    writeJsonWithLocalBackup(path,overrides,false,nullptr,nullptr,current);
 
     configTransaction.release();
 }
 
 static void recordAutomaticIdentityResult(
     const std::string& executable, bool success, const std::string& error = {},
-    const BackgroundJob& itemJob = nullptr, const BackgroundJob& ownerJob = nullptr) {
+    const BackgroundJob& itemJob = nullptr, const BackgroundJob& ownerJob = nullptr,const std::function<bool()>& current={}) {
     std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
     if ((itemJob && !jobIsCurrent(g_scrapeQueueGenerations, itemJob)) ||
         scrapeExecutableRemoved(ownerJob, backgroundExecutableKey(executable))) return;
@@ -5129,36 +5250,47 @@ static void recordAutomaticIdentityResult(
     if (!item.is_object()) item = json::object();
     const auto attempts = jsonIntegerOr(item, "automaticIdentityAttemptCount", 1);
     const auto now = unixTimeMsHost();
-    int64_t delay = kAutomaticIdentitySuccessCooldownMs;
-    if (!success) {
-        const auto exponent = (std::max)(int64_t{0}, (std::min)(attempts - 1, int64_t{8}));
-        delay = (std::min)(kAutomaticIdentityRetryMaxMs,
-            kAutomaticIdentityRetryBaseMs * (int64_t{1} << exponent));
-    }
+    const auto delay = success ? kAutomaticIdentitySuccessCooldownMs : automaticIdentityFailureDelayMs(attempts);
     item["automaticIdentityAttemptedAt"] = now;
     item["automaticIdentityLastStatus"] = success ? "completed" : "failed";
+    if (success) item["automaticIdentityAttemptCount"] = 0;
     item["automaticIdentityRetryAfterAt"] = now + delay;
     item["automaticIdentityLastError"] = error.empty() ? json(nullptr) : json(error);
     item["updatedAt"] = now;
-    writeJsonWithLocalBackup(path, overrides, false);
+    writeJsonWithLocalBackup(path,overrides,false,nullptr,nullptr,current);
 
     configTransaction.release();
 }
 
 // Forward declarations for the non-blocking open-library pipeline.
-static bool startLibraryPipeline(bool allowFirstRunDefaults = false);
-static bool startScrapeQueue(bool forceManual = false, bool continueAfterBusy = false);
-static bool startManualIdentifyTask(const json& arguments);
-static json startIdentitySearchTask(const json& arguments);
-static void startArtworkTask(uint64_t id, std::string command, json arguments);
-static void startNetworkWakeTask(uint64_t id);
+static bool startLibraryPipeline(bool allowFirstRunDefaults, ScrapePower power);
+static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower power);
+static bool startManualIdentifyTask(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={},std::string publication={},json selection={});
+static json startIdentitySearchTask(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={});
+static void startArtworkTask(uint64_t id, std::string command, json arguments,
+    std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> mediaPower={});
+static void startNetworkWakeTask(uint64_t id,ScrapePower power);
 static void postPipelineEvent(const std::string& event, json payload = json::object()) noexcept;
 static void postWorkspaceMediaProgress(const fs::path& root) noexcept;
 static json identitySearchCandidatesFromDirectory(const fs::path& outputDirectory);
 static json identitySearchCachedCandidates(const fs::path& executable, const std::string& query = {});
-static json commitToAllSteamAccounts(const json& requestedTarget);
+static json commitToAllSteamAccounts(const json& requestedTarget,const ScrapePower* power=nullptr,
+    const std::function<void()>& beforeCommit={});
 static json deleteFromAllSteamAccounts(const json& requestedTarget, bool requireAllReadable = false,
-    const std::function<void()>& beforeCommit = {}, const std::function<void()>& steamRemovalCommitted = {});
+    const std::function<void()>& beforeCommit = {}, const std::function<void()>& steamRemovalCommitted = {},
+    const ScrapePower* power=nullptr);
+
+static ProcessResult runSteamTransactionWorker(std::vector<std::wstring> args,const ScrapePower* power,bool commit) {
+    requireSteamPlanPower(power);
+    if(!power)return runWorker(args);
+    args.insert(args.end(),{L"--workspace-plan-power",toWide(power->publication)});
+    // Only preparations can be killed on revocation. The committing worker
+    // fences activation itself and owns readback/rollback once it starts.
+    auto result=commit?runWorker(args):runWorkerBounded(args,kWorkerDefaultTimeoutMs,nullptr,nullptr,power->worker);
+    if(!commit)requireSteamPlanWorkerResult(power,result);
+    else if(steamPlanWorkerPowerRevoked(result))throw SteamPlanPowerRevoked();
+    return result;
+}
 static void collectIdentitySearchCandidates(const json& value, std::vector<json>& output, const std::string& providerHint = {});
 
 static bool firstRunDefaultScanPending() {
@@ -5172,7 +5304,7 @@ static bool firstRunDefaultScanPending() {
     // and surfaced the raw worker error.  Treat every empty-root state as
     // retryable; this is local directory discovery only and remains opt-in to
     // network scraping through the existing automaticScrapingEnabled switch.
-    return roots.empty();
+    return roots.empty() || jsonStringOr(jsonObjectOr(config,"firstRunDefaultScan"),"status")=="running";
 }
 
 static std::vector<std::wstring> libraryScanWorkerArguments(bool allowFirstRunDefaults = true) {
@@ -5180,6 +5312,17 @@ static std::vector<std::wstring> libraryScanWorkerArguments(bool allowFirstRunDe
     if (allowFirstRunDefaults && firstRunDefaultScanPending())
         arguments.push_back(L"--first-run-defaults");
     return arguments;
+}
+
+static ProcessResult runWorkspaceScan(bool allowFirstRunDefaults,const BackgroundJob& job,const ScrapePower& power) {
+    requireSteamPlanPower(&power);
+    auto args=libraryScanWorkerArguments(allowFirstRunDefaults);
+    args.push_back(L"--workspace-scan-power");
+    args.push_back(toWide(power.publication));
+    auto result=runWorkerBounded(args,kLocalScanWorkerTimeoutMs,job?&job->cancelRequested:nullptr,
+        job?&job->activeProcess:nullptr,power.worker);
+    requireSteamPlanWorkerResult(&power,result);
+    return result;
 }
 
 static json readManualGameChange(const ProcessResult& worker,const fs::path& directory,const fs::path& executable) {
@@ -5299,7 +5442,7 @@ static std::wstring workspaceBucketPathKey(std::wstring path) {
     return path;
 }
 
-static json changeWorkspaceEditorBucket(const json& arguments) {
+static json changeWorkspaceEditorBucket(const json& arguments,const std::function<bool()>& current) {
     namespace policy=custom_steam_library::config;
     const auto text=jsonStringOr(arguments,"gameDirectory"),bucket=jsonStringOr(arguments,"bucket");
     const auto baseline=jsonStringOr(arguments,"editorExpectedBucket");
@@ -5311,6 +5454,7 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
     const auto canonicalKey=workspaceBucketPathKey(normalizedPathKey(directory));
     const auto directKey=toUtf8(directoryKey),directPrimary=toUtf8(primaryKey);
     HostDataTransaction transaction;
+    requireWorkspaceWritePower(current);
     const auto file=g_dataRoot/L"config"/L"library-config.json";
     requireHostDataRootWrite(file);
     const auto source=policy::read(file);
@@ -5323,7 +5467,7 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
     auto& rows=config["manualBuckets"];
     const auto persist=[&]{
         bool activated=false;
-        try{writeJsonWithLocalBackup(file,config,true,&activated,&source);}
+        try{writeJsonWithLocalBackup(file,config,true,&activated,&source,current);}
         catch(...){if(!activated)throw;}
     };
     if(const auto expected=arguments.find("editorExpectedBucketRows");expected!=arguments.end()){
@@ -5414,8 +5558,8 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
         if(exeMatch&&key==directPrimary)exeDirect=value;
         if(fallback.empty()&&(visibleDirectory||exeMatch))fallback=value;
     }
-    const auto current=direct.empty()?(exeDirect.empty()?fallback:exeDirect):direct;
-    const auto effective=valid(current)||current=="in-steam"||current=="native-steam"?current:"auto";
+    const auto currentBucket=direct.empty()?(exeDirect.empty()?fallback:exeDirect):direct;
+    const auto effective=valid(currentBucket)||currentBucket=="in-steam"||currentBucket=="native-steam"?currentBucket:"auto";
     if(effective!=baseline)throw std::runtime_error("游戏分类已变化，请重新打开编辑后再保存。");
     for(const auto& key:owned){
         const auto value=jsonStringOr(rows[key],"bucket");
@@ -5443,7 +5587,7 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
 // coordinator coalesces repeated requests for the same executable while
 // allowing different executables and the library scrape queue to continue
 // independently.
-static json startIdentitySearchRequest(const json& arguments) {
+static json startIdentitySearchRequest(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={}) {
     custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);
     const auto executableText = jsonStringOr(arguments, "executable");
     const auto query = trimHost(jsonStringOr(arguments, "query"));
@@ -5451,7 +5595,7 @@ static json startIdentitySearchRequest(const json& arguments) {
     const fs::path executable = fs::path(toWide(executableText));
     if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
 
-    auto task = startIdentitySearchTask(arguments);
+    auto task = startIdentitySearchTask(arguments,std::move(current),std::move(workerCurrent));
     task["query"] = query;
     task["pending"] = true;
     task["cached"] = false;
@@ -5684,7 +5828,8 @@ static bool workspaceLaunchFileEmpty(const fs::path& path) {
 }
 
 static WorkspaceLaunchWrite writeWorkspaceLaunchScript(const fs::path& script,std::string_view text,bool updating,
-    std::optional<std::string_view> expectedOriginal=std::nullopt) {
+    std::optional<std::string_view> expectedOriginal=std::nullopt,const std::function<bool()>& current={}) {
+    requireWorkspaceWritePower(current);
     constexpr auto limit=kWorkspaceLaunchScriptLimit;
     const auto original=updating?readText(script,limit,true):std::string{};
     if(expectedOriginal&&original!=*expectedOriginal)
@@ -5693,22 +5838,24 @@ static WorkspaceLaunchWrite writeWorkspaceLaunchScript(const fs::path& script,st
     HostStagedFile staged{hostTemporaryPath(script)};
     writeHostBytes(staged.path,text);
     if(readText(staged.path,limit)!=text)throw std::runtime_error("新启动文件校验失败，未覆盖原文件");
-    fs::path backup;
+    HostStagedFile backup;
     if(updating) {
         // Updating the script does not change shortcuts.vdf or its stored AppID.
-        backup=hostTemporaryPath(script);
-        backup+=L".bak";
-        writeHostBytes(backup,original);
-        if(readText(backup,limit,true)!=original)throw std::runtime_error("旧启动文件备份校验失败，未更新");
+        backup.path=hostTemporaryPath(script);
+        backup.path+=L".bak";
+        writeHostBytes(backup.path,original);
+        if(readText(backup.path,limit,true)!=original)throw std::runtime_error("旧启动文件备份校验失败，未更新");
         if(readText(script,limit,true)!=original)
             throw std::runtime_error("启动文件已被其他程序修改，未覆盖，请重新打开后再试");
     }
     const DWORD flags=MOVEFILE_WRITE_THROUGH|(updating?MOVEFILE_REPLACE_EXISTING:0);
+    requireWorkspaceWritePower(current);
     if(!MoveFileExW(custom_steam_library::ioPath(staged.path).c_str(),custom_steam_library::ioPath(script).c_str(),flags))
         throw std::runtime_error("启动文件写入失败（系统错误码："+std::to_string(GetLastError())+"），未覆盖原文件");
+    auto recoveryBackup=std::exchange(backup.path,fs::path{});
     if(!workspaceLaunch::usableWrapper(script)||readText(script,limit)!=text)
-        throw std::runtime_error("启动文件写入后未能确认内容"+(backup.empty()?std::string{}:"；旧文件备份："+toUtf8(backup.wstring())));
-    return {true,std::move(backup)};
+        throw std::runtime_error("启动文件写入后未能确认内容"+(recoveryBackup.empty()?std::string{}:"；旧文件备份："+toUtf8(recoveryBackup.wstring())));
+    return {true,std::move(recoveryBackup)};
 }
 
 static bool workspaceLaunchMatchesPriorAuto(const workspaceLaunch::Configuration& owner,const json& prior,std::string_view original) {
@@ -5728,8 +5875,15 @@ static bool isOrdinaryLaunchSave(const std::string& command,const json& argument
     return command=="saveLaunchConfiguration" && requested!=arguments.end() && jsonStringOr(*requested,"mode")=="direct";
 }
 
-static json workspaceLaunchFileActionWithAccounts(const std::string& command,const json& arguments,const json& accounts) {
+static bool workspaceLaunchFileWrite(std::string_view command) {
+    return command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile";
+}
+
+static json workspaceLaunchFileActionWithAccounts(const std::string& command,const json& arguments,const json& accounts,
+    const std::function<bool()>& current={}) {
+    requireWorkspaceWritePower(current);
     HostDataTransaction transaction;
+    requireWorkspaceWritePower(current);
     json inventory;
     auto owner=workspaceLaunchOwner(arguments,&inventory);
     const auto script=isOrdinaryLaunchSave(command,arguments)?workspaceLaunch::wrapperPath(owner.gameRoot):resolveWorkspaceLaunchScript(owner,inventory,accounts);
@@ -5762,6 +5916,7 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
         if(!workspaceLaunch::usableWrapper(script))throw std::runtime_error("启动文件不存在或不可用");
         requireUnreferencedWorkspaceLaunchFile(accounts,script);
         if(hostSteamRunning())throw std::runtime_error("Steam 已启动，未删除启动文件");
+        requireWorkspaceWritePower(current);
         if(!DeleteFileW(custom_steam_library::ioPath(script).c_str()))throw std::runtime_error("无法删除启动文件（系统错误码："+std::to_string(GetLastError())+"）");
         auto result=state();result["deleted"]=true;return result;
     }
@@ -5838,7 +5993,7 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
             const auto original=readText(script,kWorkspaceLaunchScriptLimit,true);
             if(original==generated)scriptSync="current";
             else if(workspaceLaunchMatchesPriorAuto(owner,prior,original)) {
-                sync=writeWorkspaceLaunchScript(script,generated,true,original);
+                sync=writeWorkspaceLaunchScript(script,generated,true,original,current);
                 scriptSync=sync.changed?"updated":"current";
             } else {
                 scriptSync="preserved";
@@ -5848,7 +6003,7 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
         }
         bool configActivated=false;
         try {
-            if(configChanged)writeJsonWithLocalBackup(file,document,false,&configActivated);
+            if(configChanged)writeJsonWithLocalBackup(file,document,false,&configActivated,nullptr,current);
         } catch (...) {
             if(sync.changed&&!configActivated) {
                 const auto originalError=std::current_exception();
@@ -5856,9 +6011,15 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
                     const std::string_view generated(reinterpret_cast<const char*>(bytes.data()),bytes.size());
                     constexpr auto limit=kWorkspaceLaunchScriptLimit;
                     const auto original=readText(sync.backup,limit);
-                    if(original.empty()||!workspaceLaunch::usableWrapper(script)||readText(script,limit)!=generated)
-                        throw std::runtime_error("启动文件或备份已变化");
-                    writeHostBytesAtomic(script,original);
+                    if(original.empty())throw std::runtime_error("旧启动文件备份不可用");
+                    HostStagedFile restore{hostTemporaryPath(script)};
+                    writeHostBytes(restore.path,original);
+                    // Recheck ownership before each replacement, including retries.
+                    activateHostStagedFile(restore.path,script,[&]{
+                        if(!workspaceLaunch::usableWrapper(script)||readText(script,limit)!=generated)
+                            throw std::runtime_error("启动文件已变化");
+                        return true;
+                    });
                     if(readText(script,limit)!=original)throw std::runtime_error("旧启动文件回读失败");
                 } catch (...) {
                     throw std::runtime_error("启动配置保存失败，且无法确认旧 VBS 已还原；旧文件备份："+toUtf8(sync.backup.wstring()));
@@ -5880,7 +6041,7 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
         if(!updating&&present)return state();
         if(!updating&&!workspaceLaunch::mayCreateWrapper(script))throw std::runtime_error("已有启动文件不可用，未覆盖原文件");
         const auto bytes=workspaceLaunch::scriptBytes(settings);
-        const auto write=writeWorkspaceLaunchScript(script,{reinterpret_cast<const char*>(bytes.data()),bytes.size()},updating);
+        const auto write=writeWorkspaceLaunchScript(script,{reinterpret_cast<const char*>(bytes.data()),bytes.size()},updating,std::nullopt,current);
         auto result=state();
         result[!write.changed?"unchanged":updating?"updated":"created"]=true;
         if(updating&&write.changed)result["backup"]=toUtf8(write.backup.wstring());
@@ -5889,15 +6050,144 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
     throw std::runtime_error("未知启动文件操作");
 }
 
-static json workspaceLaunchFileAction(const std::string& command,const json& arguments,const BackgroundJob& backgroundJob = nullptr) {
+static json workspaceLaunchFileAction(const std::string& command,const json& arguments,const BackgroundJob& backgroundJob = nullptr,
+    const ScrapePower* power=nullptr) {
+    requireSteamPlanPower(power);
     // Account discovery publishes in the worker, before the data transaction.
     std::optional<ymcc::steamoffline::Guard> offline;
     if(command=="deleteLaunchFile") {
         offline.emplace();
         if(!*offline||hostSteamRunning())throw std::runtime_error("请先关闭 Steam 并等待写卡任务结束，再删除启动文件");
     }
-    const auto accounts=isOrdinaryLaunchSave(command,arguments)?json{}:readSteamAccounts(json::array(),backgroundJob);
-    return workspaceLaunchFileActionWithAccounts(command,arguments,accounts);
+    const auto accounts=isOrdinaryLaunchSave(command,arguments)?json{}:
+        readSteamAccounts(json::array(),backgroundJob,nullptr,power,workspaceLaunchFileWrite(command));
+    return workspaceLaunchFileActionWithAccounts(command,arguments,accounts,power?power->current:std::function<bool()>{});
+}
+
+static bool shortcutLifetimeCommand(std::string_view command) {
+    return command == "planSteamShortcutLifetime" || command == "applySteamShortcutLifetime" ||
+        command == "planRestoreSteamShortcutLifetime" || command == "restoreSteamShortcutLifetime";
+}
+
+static bool shortcutLifetimeWrite(std::string_view command) {
+    return command == "applySteamShortcutLifetime" || command == "restoreSteamShortcutLifetime";
+}
+
+static bool shortcutLifetimeHash(std::string_view hash) {
+    return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+static uint64_t shortcutLifetimeId(const std::string& text) {
+    uint64_t id = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(),end,id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !id || std::to_string(id) != text)
+        throw std::runtime_error("Invalid Steam shortcut identity");
+    return id;
+}
+
+static std::string packagedShortcutLauncherHash(const fs::path& root) {
+    const auto manifest = readJson(root/L"package-manifest.json",json::object());
+    if (jsonStringOr(manifest,"packageId") != "custom-steam-library" ||
+        jsonStringOr(manifest,"shortcutLifetimeLauncher") != "YeManSteamShortcut.exe")
+        throw std::runtime_error("Steam shortcut launcher is not included in this package");
+    std::string hash;
+    for (const auto& file : jsonArrayOr(manifest,"fileIndex")) {
+        if (jsonStringOr(file,"path") != "YeManSteamShortcut.exe") continue;
+        const auto value = jsonStringOr(file,"sha256");
+        if (!hash.empty() || !shortcutLifetimeHash(value)) throw std::runtime_error("Ambiguous shortcut launcher package identity");
+        hash = value;
+    }
+    if (hash.empty()) throw std::runtime_error("Missing shortcut launcher package identity");
+    return hash;
+}
+
+static json workspaceShortcutLifetimeAction(const std::string& command, const json& arguments,const ScrapePower& power) {
+    const bool restore = command == "planRestoreSteamShortcutLifetime" || command == "restoreSteamShortcutLifetime";
+    const bool write = shortcutLifetimeWrite(command);
+    const auto account = jsonStringOr(arguments,"accountId"), appText = jsonStringOr(arguments,"appid"),
+        game = jsonStringOr(arguments,"gameid");
+    const auto appid = shortcutLifetimeId(appText);
+    if (shortcutLifetimeId(account) > UINT32_MAX || appid < 0x80000000ull || appid > UINT32_MAX ||
+        shortcutLifetimeId(game) != ((appid << 32) | 0x02000000ull))
+        throw std::runtime_error("Invalid Steam shortcut identity");
+    const auto vdfText = jsonStringOr(arguments,"shortcutsVdf");
+    const auto vdf = fs::path(toWide(vdfText));
+    if (vdfText.size() >= 32767 || vdfText.find_first_of(std::string_view("\0\r\n",3)) != std::string::npos || !vdf.is_absolute())
+        throw std::runtime_error("An exact Steam shortcut file is required");
+    const auto fingerprint = jsonStringOr(arguments,"currentSha256");
+    if (write && (arguments.value("steamClosedConfirmed",json(false)) != json(true) || !shortcutLifetimeHash(fingerprint)))
+        throw std::runtime_error("Steam closure and a current shortcut preview are required");
+    std::vector<std::wstring> args{restore ? (write ? L"--restore-steam-shortcut-lifetime" : L"--plan-restore-steam-shortcut-lifetime")
+        : (write ? L"--apply-steam-shortcut-lifetime" : L"--plan-steam-shortcut-lifetime"),
+        toWide(account),toWide(appText),toWide(game)};
+    const auto transaction = jsonStringOr(arguments,"transactionId");
+    if (restore) {
+        if ((write && transaction.empty()) || transaction.size() > 64 || transaction.find_first_not_of("0123456789-") != std::string::npos)
+            throw std::runtime_error("Invalid Steam shortcut restoration receipt");
+        if (!transaction.empty()) args.push_back(toWide(transaction));
+    } else {
+        const auto exe = jsonStringOr(arguments,"originalExecutable");
+        if (exe.empty() || exe.size() >= 32767 || exe.find_first_of(std::string_view("\0\r\n",3)) != std::string::npos ||
+            !fs::path(toWide(exe)).is_absolute()) throw std::runtime_error("An exact original shortcut path is required");
+        args.push_back(toWide(exe));
+        args.push_back(toWide(packagedShortcutLauncherHash(g_labRoot)));
+    }
+    if (write) {
+        args.push_back(toWide(fingerprint));
+        args.push_back(L"--confirm-steam-closed");
+    }
+    args.push_back(L"--expected-shortcuts-vdf");
+    args.push_back(vdf.native());
+    const auto worker = runSteamTransactionWorker(std::move(args),write?&power:nullptr,write);
+    requireSuccess(worker);
+    const auto result = json::parse(worker.output);
+    const auto replyHash = jsonStringOr(result,restore && !write ? "currentSha256" : "beforeSha256");
+    const auto replyTransaction = jsonStringOr(result,"transactionId");
+    if (!result.is_object() || result.value("appid",json(0)) != json(appid) ||
+        result.value("committed",json(nullptr)) != json(write) ||
+        jsonStringOr(result,"accountId") != account || jsonStringOr(result,"gameid") != game ||
+        normalizedPathKey(fs::path(toWide(jsonStringOr(result,"shortcutsVdf")))) != normalizedPathKey(vdf) ||
+        !shortcutLifetimeHash(replyHash) || (write && (replyHash != fingerprint ||
+            !shortcutLifetimeHash(jsonStringOr(result,"afterSha256")) || jsonStringOr(result,"transactionId").empty())) ||
+        (restore && !write && (replyTransaction.empty() || replyTransaction.size() > 64 ||
+            replyTransaction.find_first_not_of("0123456789-") != std::string::npos || (!transaction.empty() && replyTransaction != transaction))))
+        throw std::runtime_error("Steam shortcut result could not be verified; refresh before retrying");
+    return result;
+}
+
+static bool workspaceMediaRequiresPower(const std::string& command) {
+    return command=="mediaCreate"||command=="mediaEdit"||command=="mediaImport"||command=="mediaDownloadNow"||command=="identifyOne"||command=="saveArtworkOverride";
+}
+static bool workspaceEditorLocalWrite(std::string_view command) {
+    return command=="saveManualName"||command=="clearManualSteamId"||command=="setBucket"||command=="setPrimary"||workspaceLaunchFileWrite(command);
+}
+static bool workspaceMediaNeedsAdmission(const std::string& command) {
+    return shortcutLifetimeWrite(command)||workspaceMediaRequiresPower(command)||workspaceEditorLocalWrite(command)||command=="mediaSearchVideos"||
+        command=="mediaSearchConsoleVideos"||command=="mediaDownloadConsoleVideo"||
+        command=="searchArtwork"||command=="downloadArtworkCandidate"||command=="searchIdentity"||command=="prepare"||command=="wakeNetwork"||
+        command=="plan"||command=="rescanChangedRoots"||command=="rescanManualGame"||command=="steamAccounts"||command=="deleteFromSteam"||command=="commit";
+}
+static bool workspaceMediaCapturesPower(const std::string& command,const json& arguments=json::object()) {
+    if(command=="saveEditor"){
+        for(const auto& operation:jsonArrayOr(arguments,"operations"))
+            if(operation.is_object()){
+                const auto action=jsonStringOr(operation,"command");
+                if(action=="identifyOne"||action=="saveArtworkOverride"||workspaceEditorLocalWrite(action))return true;
+            }
+    }
+    return workspaceMediaNeedsAdmission(command)||command=="mediaSelectVideo"||
+        command=="state"||command=="mediaDownloadStatus"||command=="openLibrary"||command=="scan"||
+        command=="startup"||command=="removeGame"||command=="refreshSteamArtwork"||command=="deleteFromSteam";
+}
+
+template<class Work>
+static void workspaceMediaMaintenance(const std::function<bool()>& current,Work&& work) {
+    if(!current||!current())return;
+    try {work();}
+    catch(const std::runtime_error& error){
+        if(std::string_view(error.what())!="media-power-transition")throw;
+    }
 }
 
 static json executeWorkspaceCommand(
@@ -5905,8 +6195,13 @@ static json executeWorkspaceCommand(
     const json& arguments,
     const BackgroundJob& backgroundJob = nullptr,
     std::shared_ptr<const ymcc::steaminfo::DeliveryWitness>* steamReadWitness = nullptr,
-    const std::function<void()>& gameRemovalCommitted = {}) {
+    const std::function<void()>& gameRemovalCommitted = {},
+    const std::function<bool()>& mediaPowerCurrent = {},const std::string& mediaPowerPublication = {},
+    const std::function<bool()>& workerPowerCurrent = {}) {
     if(auto diagnostic=admitHostDataRootCommand(command))return *diagnostic;
+    if(workspaceMediaNeedsAdmission(command)&&(!mediaPowerCurrent||!mediaPowerCurrent()))
+        throw std::runtime_error("media-power-superseded");
+    if (shortcutLifetimeCommand(command)) return workspaceShortcutLifetimeAction(command,arguments,{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication});
     if (command == "closeWorkspace") {
         // The old entry page used B to return to the first-level menu.  The
         // standalone executable now opens directly into the library, so B
@@ -5923,10 +6218,36 @@ static json executeWorkspaceCommand(
     // update library-scan.json and the batch plan while the workspace stays
     // open; merely checking that an older plan file exists left the UI stuck
     // on its previous ready-to-add count.
-    if(command=="state"){static const bool mediaInventoryRequested=[](){ymcc::media::downloads::Queue(g_dataRoot).requestSupplement();return true;}();(void)mediaInventoryRequested;static ymcc::media::downloads::Watcher downloadsWatcher(g_dataRoot,L"library",[]{postWorkspaceMediaProgress(g_dataRoot);});static ymcc::media::Watcher mediaWatcher(g_dataRoot,[]{postPipelineEvent("game-media-changed");},L"library");return workspaceSnapshot(false);}
-    if(command=="mediaDownloadNow"){ymcc::media::downloads::Queue(g_dataRoot).requestSupplement(true);return ymcc::media::downloads::Queue(g_dataRoot).snapshot();}
-    if(command=="mediaDownloadStatus"){ymcc::media::downloads::Queue queue(g_dataRoot);queue.recheck();return queue.snapshot();}
-    if(command=="mediaDownloadCancel"){ymcc::media::downloads::Queue(g_dataRoot).cancelManual();return ymcc::media::downloads::Queue(g_dataRoot).snapshot();}
+    if(command=="state"){
+        static std::once_flag mediaInventoryRequested;
+        workspaceMediaMaintenance(mediaPowerCurrent,[&]{
+            std::call_once(mediaInventoryRequested,[&]{
+                ymcc::media::downloads::Queue(g_dataRoot).requestSupplement(false,{},mediaPowerCurrent);
+            });
+        });
+        static ymcc::media::downloads::Watcher downloadsWatcher(g_dataRoot,L"library",[]{postWorkspaceMediaProgress(g_dataRoot);});
+        static ymcc::media::Watcher mediaWatcher(g_dataRoot,[]{postPipelineEvent("game-media-changed");},L"library");
+        return workspaceSnapshot(false);
+    }
+    if(command=="mediaDownloadNow"){
+        ymcc::media::downloads::Queue queue(g_dataRoot);
+        const auto id=queue.requestSupplement(true,{},mediaPowerCurrent);
+        auto reply=queue.snapshot();
+        if(!id.empty())reply["manualReceipt"]={{"action","start"},{"requestId",id}};
+        return reply;
+    }
+    if(command=="mediaDownloadStatus"){
+        ymcc::media::downloads::Queue queue(g_dataRoot);
+        workspaceMediaMaintenance(mediaPowerCurrent,[&]{queue.recheck(mediaPowerCurrent);});
+        return queue.snapshot();
+    }
+    if(command=="mediaDownloadCancel"){
+        ymcc::media::downloads::Queue queue(g_dataRoot);
+        const auto id=queue.cancelManual(jsonStringOr(arguments,"expectedManualRequestId"));
+        auto reply=queue.snapshot();
+        if(!id.empty())reply["manualReceipt"]={{"action","cancel"},{"requestId",id}};
+        return reply;
+    }
     if(command=="mediaState"){
         if(jsonBoolOr(arguments,"entryOnly",false)){
             const auto key=jsonStringOr(arguments,"key");
@@ -5937,10 +6258,12 @@ static json executeWorkspaceCommand(
         }
         return workspaceSnapshot(false);
     }
-    if(command=="mediaCreate"){return ymcc::media::Store(g_dataRoot).registerEntry(workspaceLibraryMediaArguments(arguments));}
-    if(command=="mediaEdit"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.edit(workspaceLibraryMediaArguments(arguments)));}
-    if(command=="launchFileState"||command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="editLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile")
-        return workspaceLaunchFileAction(command,arguments,backgroundJob);
+    if(command=="mediaCreate"){return ymcc::media::Store(g_dataRoot).registerEntry(workspaceLibraryMediaArguments(arguments),mediaPowerCurrent);}
+    if(command=="mediaEdit"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.edit(workspaceLibraryMediaArguments(arguments),mediaPowerCurrent));}
+    if(command=="launchFileState"||command=="editLaunchFile"||workspaceLaunchFileWrite(command)){
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        return workspaceLaunchFileAction(command,arguments,backgroundJob,workspaceLaunchFileWrite(command)?&power:nullptr);
+    }
     if(command=="saveEditor"){
         const auto operations=jsonArrayOr(arguments,"operations");
         if(operations.size()>8)throw std::runtime_error("编辑保存项目过多");
@@ -5948,7 +6271,12 @@ static json executeWorkspaceCommand(
         // Validate the complete submission before the first durable write.
         for(const auto& operation:operations)if(!operation.is_object()||!allowed.contains(jsonStringOr(operation,"command"))||!operation.contains("arguments")||!operation["arguments"].is_object())throw std::runtime_error("编辑保存项目无效");
         for(size_t i=0;i<operations.size();++i)if(jsonStringOr(operations[i],"command")=="setPrimary"&&i!=0)throw std::runtime_error("请先保存主程序选择，再保存名称和素材");
-        for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
+        for(const auto& operation:operations){
+            const auto action=jsonStringOr(operation,"command");
+            if(action=="identifyOne")validateManualIdentityIds(operation["arguments"]);
+            if((action=="identifyOne"||action=="saveArtworkOverride")&&(!mediaPowerCurrent||!mediaPowerCurrent()))
+                throw std::runtime_error("media-power-superseded");
+        }
         const bool boundPrimary=!operations.empty()&&jsonStringOr(operations.front(),"command")=="setPrimary"&&operations.front()["arguments"].contains("previousExecutable");
         if(boundPrimary){
             const auto& selection=operations.front()["arguments"];
@@ -5994,6 +6322,8 @@ static json executeWorkspaceCommand(
         }
         json launchSave, artworkSave, bucketSave;
         size_t confirmedEditorChanges=0;
+        size_t completedEditorOperations=0;
+        const bool editorUsesPower=workspaceMediaCapturesPower(command,arguments);
         bool verifiableEditorSave=!operations.empty(),primaryPublished=false;
         for(const auto& operation:operations) {
             const auto action=jsonStringOr(operation,"command");
@@ -6002,11 +6332,17 @@ static json executeWorkspaceCommand(
             if(boundPrimary&&(action=="saveLaunchConfiguration"||action=="setBucket"))args["editorPrimaryBound"]=true;
             json receipt;
             try{
-                receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
+                if(editorUsesPower&&(!mediaPowerCurrent||!mediaPowerCurrent()))throw SteamPlanPowerRevoked();
+                receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr,
+                    nullptr,{},mediaPowerCurrent,mediaPowerPublication,workerPowerCurrent);
             }catch(const std::exception& error){
-                if(!primaryPublished)throw;
-                throw std::runtime_error(std::string("主程序已保存，但其余内容未全部保存。请刷新游戏库并重新打开编辑后再重试。\n")+error.what());
+                if(primaryPublished)
+                    throw std::runtime_error(std::string("主程序已保存，但其余内容未全部保存。请刷新游戏库并重新打开编辑后再重试。\n")+error.what());
+                if(completedEditorOperations&&std::string_view(error.what())=="media-power-superseded")
+                    throw std::runtime_error(std::string("睡眠状态变化中止了后续保存。已经保存的修改仍有效，请刷新游戏库并重新打开编辑。\n")+error.what());
+                throw;
             }
+            ++completedEditorOperations;
             if(action=="setPrimary"&&args.contains("previousExecutable")&&jsonBoolOr(receipt,"saved",false)&&
                receipt.contains("editorPrimaryChanged")&&receipt["editorPrimaryChanged"].is_boolean()){
                 if(receipt["editorPrimaryChanged"].get<bool>()){primaryPublished=true;++confirmedEditorChanges;}
@@ -6035,20 +6371,22 @@ static json executeWorkspaceCommand(
             }else verifiableEditorSave=false;
             if(action=="saveLaunchConfiguration")launchSave=std::move(receipt);
         }
-        auto result=workspaceSnapshot(false,json::object(),nullptr,jsonBoolOr(arguments,"refreshNativeArtwork",false));
+        auto result=workspaceSnapshot(false,json::object(),nullptr,jsonBoolOr(arguments,"refreshNativeArtwork",false)&&
+            (!editorUsesPower||(mediaPowerCurrent&&mediaPowerCurrent())));
         if(verifiableEditorSave&&confirmedEditorChanges)result["editorSaveFeedback"]={{"operations",operations.size()},{"changed",confirmedEditorChanges}};
         if(launchSave.is_object())result["launchSave"]=std::move(launchSave);
         if(artworkSave.is_object())result["artworkSave"]=std::move(artworkSave);
         if(bucketSave.is_object())result["editorBucketSave"]=std::move(bucketSave);
         return result;
     }
-    if(command=="mediaImport"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.publish(workspaceLibraryMediaArguments(arguments),fs::path(toWide(jsonStringOr(arguments,"source"))),true));}
+    if(command=="mediaImport"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.publish(workspaceLibraryMediaArguments(arguments),fs::path(toWide(jsonStringOr(arguments,"source"))),true,mediaPowerCurrent));}
     if (command == "steamAccounts") {
         json roots = json::array();
         for (const auto& root : jsonArrayOr(arguments, "steamRoots")) {
             if (root.is_string() && !root.get<std::string>().empty()) roots.push_back(root);
         }
-        return readSteamAccounts(roots);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        return readSteamAccounts(roots,backgroundJob,nullptr,&power);
     }
     if (command == "steamCommitPreflight") {
         const auto facts=steamReadWitness ? ymcc::steaminfo::readPresenceForDelivery(*steamReadWitness)
@@ -6071,7 +6409,12 @@ static json executeWorkspaceCommand(
         // Explicitly opening this library reuses its existing plan refresh as
         // the ownership authority for YMCC managed rules. No new scan, timer
         // or YMCC-side consumer is introduced; artwork stays cache-only later.
-        return workspaceSnapshot(true, json::object(), nullptr, true);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        if (power.admitted()) {
+            try { return workspaceSnapshot(true,json::object(),backgroundJob,true,nullptr,&power); }
+            catch (const SteamPlanPowerRevoked&) {}
+        }
+        return workspaceSnapshot(false);
     }
     if (command == "refreshNativeArtwork") {
         const auto executableText = jsonStringOr(arguments, "executable");
@@ -6088,24 +6431,26 @@ static json executeWorkspaceCommand(
     // cached/local snapshot immediately, then refresh the directory and run
     // the weak-network scrape queue outside the UI command lane.
     if (command == "openLibrary") {
-        startLibraryPipeline(true);
+        startLibraryPipeline(true,{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication});
         return workspaceSnapshot(false);
     }
     if (command == "scan") {
         // Manual scan is also a first-run entry point.  New users often press
         // this button before opening the library once; without the flag the
         // worker had no --root and returned "No library roots...".
-        const bool started = startLibraryPipeline(true);
+        const bool started=startLibraryPipeline(true,{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication});
         auto snapshot=workspaceSnapshot(false);
         snapshot["scanRequest"]={{"mode","manual-scan"},{"started",started}};
         return snapshot;
     }
     if (command == "plan") {
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSteamPlanPower(&power);
         if (!arguments.empty()) setSteamTarget(arguments);
-        return workspaceSnapshot(true, arguments);
+        return workspaceSnapshot(true,arguments,backgroundJob,false,nullptr,&power);
     }
     if (command == "prepare") {
-        const bool started = startScrapeQueue(true);
+        const bool started=startScrapeQueue(true,false,{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication});
         auto result = workspaceSnapshot(false);
         result["scrapeRequest"] = {
             {"started", started},
@@ -6116,25 +6461,28 @@ static json executeWorkspaceCommand(
     }
     if (command == "commit") {
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSteamPlanPower(&power);
         if(jsonBoolOr(arguments,"updateVbsLaunch",false)&&jsonArrayOr(arguments,"selectedGameDirectories").size()!=1)
             throw std::runtime_error("更新启动文件只允许选中一张游戏卡片");
         setSteamTarget(arguments);
         const auto target = arguments;
         const bool forceClose = jsonBoolOr(target, "forceCloseSteam", false);
         if(!forceClose&&hostSteamRunning())throw std::runtime_error("请先关闭 Steam，再点击卡片中的加入 Steam 重试");
-        if (forceClose) closeSteamForShortcutCommit(target);
         // Writing shortcuts never authorizes restarting Steam or choosing its UI mode.
         json completed;
         if (target.value("selectionMode", std::string{}) == "all-steam-accounts") {
-            completed = commitToAllSteamAccounts(target);
+            completed=commitToAllSteamAccounts(target,&power,[&]{if(forceClose)closeSteamForShortcutCommit(target);});
         } else {
+            requireSteamPlanPower(&power);
+            if(forceClose)closeSteamForShortcutCommit(target);
             std::vector<std::wstring> workerArguments = {L"--commit-add-library-to-steam", L"--confirm-steam-closed"};
             if(jsonBoolOr(target,"updateVbsLaunch",false))workerArguments.push_back(L"--update-vbs-launch");
             const auto targetArguments = steamTargetArguments(target);
             workerArguments.insert(workerArguments.end(), targetArguments.begin(), targetArguments.end());
             workerArguments.push_back(L"--output");
             workerArguments.push_back(workspacePlanPath().wstring());
-            completed = readSteamAddCompletion(runWorker(workerArguments), workspacePlanPath(), target);
+            completed=readSteamAddCompletion(runSteamTransactionWorker(std::move(workerArguments),&power,true),workspacePlanPath(),target);
         }
         // Use this invocation's verified completion even if the requested
         // output remained stale. Other accounts must not change this view.
@@ -6151,6 +6499,8 @@ static json executeWorkspaceCommand(
     }
     if (command == "refreshSteamArtwork") {
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSteamPlanPower(&power);
         if (arguments.contains("expectedArtworkPrimaries")) {
             std::map<std::wstring, fs::path> captured;
             const auto selected = jsonArrayOr(arguments, "selectedGameDirectories");
@@ -6201,11 +6551,12 @@ static json executeWorkspaceCommand(
         setSteamTarget(arguments);
         const auto target = arguments;
         const bool forceClose = jsonBoolOr(target, "forceCloseSteam", false);
+        requireSteamPlanPower(&power);
         if (forceClose) closeSteamForShortcutCommit(target);
         // Success and failure both leave Steam closed; the user owns the next launch.
         bool allAccountsConfirmed=false;
-        const auto completed = refreshArtworkForAllSteamAccounts(target,&allAccountsConfirmed);
-        auto snapshot = workspaceSnapshotAfterSteamWrite(target);
+        const auto completed = refreshArtworkForAllSteamAccounts(target,&allAccountsConfirmed,&power);
+        auto snapshot=workspaceSnapshotAfterSteamWrite(target,backgroundJob,power);
         auto warning = jsonStringOr(completed, "accountReadWarning");
         const auto commitWarning = jsonStringOr(completed, "accountCommitWarning");
         if (!commitWarning.empty()) warning += (warning.empty() ? "" : "\n") + commitWarning;
@@ -6271,6 +6622,8 @@ static json executeWorkspaceCommand(
     }
     if (command == "deleteFromSteam") {
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        const ScrapePower deletePower{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSteamPlanPower(&deletePower);
         const auto target = arguments;
         const bool fromEditor = target.contains("expectedPrimaryExecutable");
         const bool confirmedBatch = target.contains("expectedDeletePrimaries");
@@ -6303,8 +6656,8 @@ static json executeWorkspaceCommand(
                 // revalidates each source after Steam has actually exited.
                 if (fromEditor || confirmedBatch) closeSteamForShortcutCommit(
                     jsonBoolOr(target, "forceCloseSteam", false) ? target : json::object());
-            }, (fromEditor || confirmedBatch) ? gameRemovalCommitted : std::function<void()>{});
-            auto snapshot = workspaceSnapshotAfterSteamWrite(target);
+            }, (fromEditor || confirmedBatch) ? gameRemovalCommitted : std::function<void()>{},&deletePower);
+            auto snapshot=workspaceSnapshotAfterSteamWrite(target,backgroundJob,{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication});
             auto warning = jsonStringOr(completed, "accountReadWarning");
             const auto summaryWarning = jsonStringOr(completed, "accountCommitWarning");
             if (!summaryWarning.empty()) warning += (warning.empty() ? "" : "\n") + summaryWarning;
@@ -6352,11 +6705,11 @@ static json executeWorkspaceCommand(
         workerArguments.push_back(L"--output");
         const auto output=g_dataRoot/L"state"/L"steam-delete-plan.json";
         workerArguments.push_back(output.wstring());
-        readSteamActionCompletion(runWorker(workerArguments),output,target,false);
+        readSteamActionCompletion(runSteamTransactionWorker(std::move(workerArguments),&deletePower,true),output,target,false);
         return workspaceSnapshot(false);
     }
     if (command == "searchIdentity") {
-        return startIdentitySearchRequest(arguments);
+        return startIdentitySearchRequest(arguments,mediaPowerCurrent,workerPowerCurrent);
     }
     if (command == "setPrimary") {
         const auto directory=fs::path(toWide(jsonStringOr(arguments,"gameDirectory")));
@@ -6369,7 +6722,8 @@ static json executeWorkspaceCommand(
         if(selected.is_null())throw std::runtime_error("当前游戏已不在库中，请刷新后重试");
         if(isNativeSteamRecord(selected))throw std::runtime_error("原生 Steam 主程序由安装清单管理，不能在此改写");
         const auto previous=jsonStringOr(arguments,"previousExecutable",jsonStringOr(selected,"primaryExecutable"));
-        const auto worker=runWorker({L"--set-library-primary",L"--game-dir",directory.wstring(),L"--exe",executable.wstring(),L"--publish-primary-state",L"--expected-primary",toWide(previous)});
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        const auto worker=runSteamTransactionWorker({L"--set-library-primary",L"--game-dir",directory.wstring(),L"--exe",executable.wstring(),L"--publish-primary-state",L"--expected-primary",toWide(previous)},&power,true);
         requireSuccess(worker);
         // The worker publishes only this game through the same scan validator.
         // Dependent identity writes now see the new EXE without a whole-library
@@ -6456,7 +6810,7 @@ static json executeWorkspaceCommand(
                 item.erase("igdbId");
                 item.erase("idCleared");
                 item["updatedAt"] = unixTimeMsHost();
-                writeJsonWithLocalBackup(overridesPath, overrides);
+                writeJsonWithLocalBackup(overridesPath,overrides,true,nullptr,nullptr,mediaPowerCurrent);
 
                 configTransaction.release();
                 return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
@@ -6470,25 +6824,24 @@ static json executeWorkspaceCommand(
             item["lastError"] = nullptr;
             item["attempts"] = 0;
             item["updatedAt"] = unixTimeMsHost();
-            writeJsonWithLocalBackup(overridesPath, overrides);
+            item["manualIdentifyRequestId"]=ymcc::media::randomId();
+            const auto selection=item;
+            writeJsonWithLocalBackup(overridesPath,overrides,true,nullptr,nullptr,mediaPowerCurrent);
 
             configTransaction.release();
-            if (!startManualIdentifyTask(workerArguments)) {
+            if (mediaPowerCurrent()&&!startManualIdentifyTask(workerArguments,mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication,selection)) {
                 throw std::runtime_error("无法启动后台识别任务；名称和 AppID 已保留，可稍后重试");
             }
         }
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",guarded}}:workspaceSnapshot(false);
     }
     if(command=="addRoot"||command=="removeRoot")return changeWorkspaceScanRoot(arguments,command=="addRoot");
-    if(command=="rescanChangedRoots") {
+    if(command=="rescanChangedRoots"||command=="rescanManualGame") {
         // The root transaction has already committed. Do not pass a stale list
         // back to the Worker or use the config-writing --save-roots route.
-        requireSuccess(runWorker({L"--scan-library"}));
-        return workspaceSnapshot(true);
-    }
-    if(command=="rescanManualGame") {
-        requireSuccess(runWorker(libraryScanWorkerArguments(true)));
-        return workspaceSnapshot(true);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSuccess(runWorkspaceScan(command=="rescanManualGame",backgroundJob,power));
+        return workspaceSnapshot(true,json::object(),backgroundJob,false,nullptr,&power);
     }
     if (command == "addGame") {
         const auto requested = fs::path(toWide(jsonStringOr(arguments, "path")));
@@ -6523,6 +6876,8 @@ static json executeWorkspaceCommand(
         if (fromCard && (!fs::path(directory).is_absolute() || expected == arguments.end() || !expected->is_string()))
             throw std::runtime_error("无法确认要删除的游戏库记录，请刷新后重试。");
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        const ScrapePower removePower{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSteamPlanPower(&removePower);
         const bool combined = jsonBoolOr(arguments, "removeSteamShortcut", false);
         if (combined) {
             const fs::path selectedDirectory(directory);
@@ -6553,7 +6908,7 @@ static json executeWorkspaceCommand(
                     {"expectedPrimaryExecutable", toUtf8(expectedPrimary.wstring())}}, true, [&] {
                     if (forceClose) closeSteamForShortcutCommit(arguments);
                     else if (hostSteamRunning()) throw std::runtime_error("Steam 在删除前启动，请重新确认同时移除。");
-                });
+                },{},&removePower);
             } catch (const std::exception& error) {
                 throw std::runtime_error(std::string(error.what()) + "\n自定义游戏库记录仍保留，可修复后重试。");
             }
@@ -6574,7 +6929,7 @@ static json executeWorkspaceCommand(
                 remove.push_back(toWide(expected->get<std::string>()));
             }
             try {
-                const auto removal=runWorker(remove);
+                const auto removal=runSteamTransactionWorker(std::move(remove),&removePower,true);
                 requireSuccess(removal);
                 if(gameRemovalCommitted&&!g_cancelRequested.load()){
                     try{
@@ -6582,6 +6937,9 @@ static json executeWorkspaceCommand(
                             gameRemovalCommitted();
                     }catch(...){ /* Feedback must not change a completed removal. */ }
                 }
+            } catch (const SteamPlanPowerRevoked&) {
+                if (!combined) throw;
+                throw std::runtime_error("Steam 快捷方式已确认移除；睡眠状态变化取消了本地库记录删除。无需再次从 Steam 移除。");
             } catch (const std::exception& error) {
                 if (!combined) throw;
                 throw std::runtime_error("Steam 快捷方式已确认移除，但本地记录删除未确认。请刷新核对本地记录，无需再次从 Steam 移除。\n" + std::string(error.what()));
@@ -6618,17 +6976,14 @@ static json executeWorkspaceCommand(
                 }
                 cancelBackgroundJobs(g_manualIdentifyJobs, executableKey);
                 cancelBackgroundJobs(g_scrapeQueueJobs, "library-item|" + executableKey);
+                cancelBackgroundJobs(g_artworkJobs, consoleDownloadJobKey(executableKey));
             }
         }
-        if (!combined) {
-            requireSuccess(runWorker(libraryScanWorkerArguments(true)));
-            return workspaceSnapshot(true);
-        }
-        // Both deletes have completed. A failed rescan must not turn this into
-        // a writable retry; return a local view and reconcile Steam read-only.
+        // Removal is committed. A failed or revoked reconciliation must not
+        // turn the already completed removal into a writable retry.
         try {
-            requireSuccess(runWorker(libraryScanWorkerArguments(true)));
-            return workspaceSnapshot(true);
+            requireSuccess(runWorkspaceScan(true,backgroundJob,removePower));
+            return workspaceSnapshot(true,json::object(),backgroundJob,false,nullptr,&removePower);
         } catch (const std::exception& error) {
             json next;
             try { next = workspaceSnapshot(false); }
@@ -6663,6 +7018,7 @@ static json executeWorkspaceCommand(
         if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
         const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
         HostDataTransaction configTransaction;
+        requireWorkspaceWritePower(mediaPowerCurrent);
         if(arguments.contains("editorExpectedName")&&arguments.contains("gameDirectory"))
             (void)requireWorkspaceEditorTarget(arguments,executable);
 
@@ -6687,7 +7043,9 @@ static json executeWorkspaceCommand(
         if (clearName) item.erase("name");
         else { item["name"] = name; item["source"] = "manual"; }
         item["updatedAt"] = unixTimeMsHost();
-        writeJsonWithLocalBackup(overridesPath, overrides);
+        bool activated=false;
+        try{writeJsonWithLocalBackup(overridesPath,overrides,true,&activated,nullptr,mediaPowerCurrent);}
+        catch(...){if(!activated)throw;}
 
         configTransaction.release();
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
@@ -6700,6 +7058,7 @@ static json executeWorkspaceCommand(
         if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
         const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
         HostDataTransaction configTransaction;
+        requireWorkspaceWritePower(mediaPowerCurrent);
         if(arguments.contains("editorExpectedIdentity")&&arguments.contains("gameDirectory")&&
            isNativeSteamRecord(requireWorkspaceEditorTarget(arguments,executable)))
             throw std::runtime_error("原生 Steam AppID 由 Steam appmanifest 管理，不能通过手动识别改写");
@@ -6742,7 +7101,9 @@ static json executeWorkspaceCommand(
             it->operator[]("updatedAt") = unixTimeMsHost();
             if (it->size() == 1 && it->contains("updatedAt")) overrides["items"].erase(key);
         }
-        writeJsonWithLocalBackup(overridesPath, overrides);
+        bool activated=false;
+        try{writeJsonWithLocalBackup(overridesPath,overrides,true,&activated,nullptr,mediaPowerCurrent);}
+        catch(...){if(!activated)throw;}
 
         configTransaction.release();
         // The tombstone is durable before retiring the older enrichment.
@@ -6752,13 +7113,14 @@ static json executeWorkspaceCommand(
     }
     if (command == "setBucket") {
         if(arguments.contains("editorExpectedBucket")){
-            auto receipt=changeWorkspaceEditorBucket(arguments);
+            auto receipt=changeWorkspaceEditorBucket(arguments,mediaPowerCurrent);
             return jsonBoolOr(arguments,"deferSnapshot",false)?std::move(receipt):workspaceSnapshot(false);
         }
         const auto directory = toWide(jsonStringOr(arguments, "gameDirectory"));
         const auto bucket = toWide(jsonStringOr(arguments, "bucket"));
         if (directory.empty() || bucket.empty()) throw std::runtime_error("Missing game category selection");
-        requireSuccess(runWorker({L"--set-library-bucket", L"--game-dir", directory, L"--bucket", bucket}));
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSuccess(runSteamTransactionWorker({L"--set-library-bucket", L"--game-dir", directory, L"--bucket", bucket},&power,true));
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
     }
     if (command=="mediaSearchConsoleVideos" || command=="mediaDownloadConsoleVideo") {
@@ -6781,28 +7143,65 @@ static json executeWorkspaceCommand(
         };
         auto* cancelFlag=backgroundJob?&backgroundJob->cancelRequested:&g_cancelRequested;
         const auto catalogPath=g_dataRoot/L"cache"/L"jobs"/L"console-video-search"/wide(key+".json");
+        const auto currentPower=[&]{
+            if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
+            if(mediaPowerPublication.empty()||!mediaPowerCurrent())throw std::runtime_error("media-power-superseded");
+            return true;
+        };
+        // An invalid saved owner must not downgrade to an unsaved draft.
+        // nullopt means conflicting ownership, an empty path means no saved row.
+        const auto savedDirectory=[&]() -> std::optional<fs::path> {
+            if(!path.is_absolute())return std::nullopt;
+            const auto inventory=readHostDiscoveryState(g_dataRoot/L"state"/L"library-scan.json",json::object());
+            const auto games=inventory.find("games");
+            if(games==inventory.end()||!games->is_array())return fs::path{};
+            const json* saved=nullptr;
+            for(const auto& row:*games){
+                const auto primary=fs::path(toWide(jsonStringOr(row,"primaryExecutable")));
+                if(!primary.is_absolute()||!samePath(path,primary))continue;
+                if(saved)return std::nullopt;
+                saved=&row;
+            }
+            if(!saved)return fs::path{};
+            if(jsonBoolOr(*saved,"steamNative",false)||jsonStringOr(*saved,"contentType")!="game")return std::nullopt;
+            const auto root=fs::path(toWide(jsonStringOr(*saved,"gameDirectory"))).lexically_normal();
+            if(!root.is_absolute())return std::nullopt;
+            const auto relative=fs::path(normalizedPathKey(path)).lexically_relative(normalizedPathKey(root));
+            if(relative.empty()||relative.is_absolute()||*relative.begin()==L".."||relative==L".")return std::nullopt;
+            return root;
+        };
         if(command=="mediaSearchConsoleVideos"){
-            const auto query=jsonStringOr(arguments,"query");
+            auto query=jsonStringOr(arguments,"query");
             if(query.size()>256)throw std::runtime_error("游戏名称过长");
+            std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
+            const auto root=savedDirectory();
+            // A scraped display name can also match the wrong catalog game.
+            // Only a saved directory and its own primary can override it.
+            if(root&&!root->empty()&&jsonBoolOr(arguments,"useLocalTitleFallback",false)){
+                if(const auto* local=console::matchLocalGame(toUtf8(root->filename().wstring()),toUtf8(path.stem().wstring()));
+                   local&&console::match(query)!=local)
+                    query=local->title;
+            }
             auto result=console::candidates(query);
             const auto* game=console::match(query);
             Lock lock(g_dataRoot);
-            if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
-            // No-result searches retire the old catalog, not the saved wallpaper.
-            std::error_code removeError;
-            fs::remove(custom_steam_library::ioPath(catalogPath),removeError);
-            if(removeError)throw std::runtime_error("无法更新动态壁纸候选，请重试");
-            if(!game)return result;
+            currentPower();
+            // A no-result publication retires the old offer through the same atomic gate.
+            if(!game){atomicWrite(catalogPath,Json::object(),currentPower);return result;}
+            if(!root)throw std::runtime_error("游戏库记录已移除或变更，请重新打开游戏卡片。");
             auto current=store.resolve(libraryTarget);
             requireLocal(current,*game);
             if(!current.value("bindingRevision",uint64_t{})){
                 auto seed=libraryTarget;seed["name"]=game->title;
-                current=store.registerEntry(seed);
+                current=store.registerEntry(seed,currentPower);
                 requireLocal(current,*game);
             }
             result["source"]="console";result["searchToken"]=randomId();result["entryKey"]=key;
             result["bindingRevision"]=current["bindingRevision"];result["createdAt"]=now();
-            atomicWrite(catalogPath,result);
+            auto ticket=result;
+            ticket["nativePowerPublication"]=mediaPowerPublication;
+            if(!root->empty())ticket["savedLibraryDirectory"]=toUtf8(root->wstring());
+            atomicWrite(catalogPath,ticket,currentPower);
             result["entry"]=describeWorkspaceMediaEntry(store,current);
             return result;
         }
@@ -6811,11 +7210,22 @@ static json executeWorkspaceCommand(
         static std::mutex consoleTransfer;
         std::unique_lock transfer(consoleTransfer,std::try_to_lock);
         if(!transfer)throw std::runtime_error("另一项主机壁纸正在下载，请稍后重试");
+        // Expiry limits new selections, not the lifetime of an admitted transfer.
+        const auto admittedAt=now();
         const auto authorize=[&](){
-            if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
+            currentPower();
             auto current=store.resolve(libraryTarget);
-            const auto& offer=console::select(current,ymcc::media::read(catalogPath),arguments,now());
+            const auto catalog=ymcc::media::read(catalogPath);
+            const auto& offer=console::select(current,catalog,arguments,admittedAt);
+            if(stringField(catalog,"nativePowerPublication")!=mediaPowerPublication)throw std::runtime_error("media-power-superseded");
             requireLocal(current,offer.game);
+            const auto currentDirectory=savedDirectory();
+            if(!currentDirectory)throw std::runtime_error("游戏库记录已移除或变更，请重新打开游戏卡片。");
+            if(catalog.contains("savedLibraryDirectory")){
+                const auto expected=fs::path(toWide(jsonStringOr(catalog,"savedLibraryDirectory")));
+                if(!expected.is_absolute()||currentDirectory->empty()||!samePath(expected,*currentDirectory))
+                    throw std::runtime_error("游戏库记录已移除或变更，请重新打开游戏卡片。");
+            }
             return std::pair{std::move(current),&offer};
         };
         const auto admitted=authorize();
@@ -6825,33 +7235,44 @@ static json executeWorkspaceCommand(
         } staged{catalogPath.parent_path()/wide(randomId()+".mp4")};
         auto* activeProcess=backgroundJob?&backgroundJob->activeProcess:&g_activeProcess;
         requireSuccess(runWorkerBounded({L"--download-console-wallpaper",wide(std::string(admitted.second->id)),staged.path.wstring()},
-                                        kArtworkWorkerTimeoutMs,cancelFlag,activeProcess));
+                                        kArtworkWorkerTimeoutMs,cancelFlag,activeProcess,workerPowerCurrent));
+        // Removal retires this exact executable's transfer under the same gate.
+        // Take it before the media lock, and never hold it during network IO.
+        std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
         Lock lock(g_dataRoot);
         auto latest=authorize();
         latest.first["demandConsumer"]="library";
         latest.first["slot"]="dynamic";
-        return describeWorkspaceMediaEntry(store,store.publish(latest.first,staged.path,true));
+        return describeWorkspaceMediaEntry(store,store.publish(latest.first,staged.path,true,currentPower));
     }
     if(command=="mediaSearchVideos"){
         auto store=ymcc::media::Store(g_dataRoot);const auto entry=store.resolve(arguments);const auto app=entry.value("appId",int64_t{0});
         ymcc::media::requireVideoIdentity(store,entry,arguments);
         auto* cancelFlag=backgroundJob?&backgroundJob->cancelRequested:&g_cancelRequested;auto* activeProcess=backgroundJob?&backgroundJob->activeProcess:&g_activeProcess;
-        const auto response=runWorkerBounded({L"--search-wallpaper-videos",std::to_wstring(app)},30000,cancelFlag,activeProcess);requireSuccess(response);
+        const auto currentPower=[&]{
+            if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
+            if(mediaPowerPublication.empty()||!mediaPowerCurrent())throw std::runtime_error("media-power-superseded");
+            return true;
+        };
+        currentPower();
+        const auto response=runWorkerBounded({L"--search-wallpaper-videos",std::to_wstring(app)},30000,cancelFlag,activeProcess,workerPowerCurrent);requireSuccess(response);
         const std::string marker="VIDEO_SEARCH_JSON: ";const auto position=response.output.rfind(marker);if(position==std::string::npos)throw std::runtime_error("动态壁纸搜索没有返回结果，可稍后重试");
         auto result=json::parse(response.output.substr(position+marker.size()));if(result.value("appId",int64_t{0})!=app)throw std::runtime_error("动态壁纸游戏身份发生变化");
         ymcc::media::Lock mediaLock(g_dataRoot);
-        if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
+        currentPower();
         const auto current=store.resolve(arguments);ymcc::media::requireVideoIdentity(store,current,arguments);
         if(current.value("key",std::string{})!=entry.value("key",std::string{})||current.value("bindingRevision",uint64_t{0})!=entry.value("bindingRevision",uint64_t{0}))
             throw std::runtime_error("壁纸设置已更新，请重新搜索后选择");
         const auto token=ymcc::media::randomId();result["searchToken"]=token;result["entryKey"]=entry["key"];result["bindingRevision"]=entry["bindingRevision"];result["createdAt"]=ymcc::media::now();
-        ymcc::media::atomicWrite(g_dataRoot/L"cache"/L"jobs"/L"media-video-search"/ymcc::media::wide(entry["key"].get<std::string>()+".json"),result);return result;
+        auto catalog=result;catalog["nativePowerPublication"]=mediaPowerPublication;
+        ymcc::media::atomicWrite(g_dataRoot/L"cache"/L"jobs"/L"media-video-search"/ymcc::media::wide(entry["key"].get<std::string>()+".json"),catalog,currentPower);
+        return result;
     }
     if(command=="mediaSelectVideo"){
         ymcc::media::Store store(g_dataRoot);
         return describeWorkspaceMediaEntry(store,ymcc::media::selectVideoForDownload(g_dataRoot,arguments,[&]{
             return backgroundJob?backgroundJob->cancelRequested.load():g_cancelRequested.load();
-        }));
+        },mediaPowerCurrent,mediaPowerPublication));
     }
     if (command == "searchArtwork") {
         custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);
@@ -6864,7 +7285,7 @@ static json executeWorkspaceCommand(
         if (!steamAppId.empty()) { searchArgs.push_back(L"--steam-app-id"); searchArgs.push_back(toWide(steamAppId)); }
         auto* cancelFlag = backgroundJob ? &backgroundJob->cancelRequested : &g_cancelRequested;
         auto* activeProcess = backgroundJob ? &backgroundJob->activeProcess : &g_activeProcess;
-        const auto result = runWorkerBounded(searchArgs, kArtworkWorkerTimeoutMs, cancelFlag, activeProcess);
+        const auto result = runWorkerBounded(searchArgs, kArtworkWorkerTimeoutMs, cancelFlag, activeProcess,workerPowerCurrent);
         if (result.exitCode != 0) requireSuccess(result);
         const std::string marker = "ARTWORK_SEARCH_JSON: ";
         const auto position = result.output.rfind(marker);
@@ -6876,6 +7297,7 @@ static json executeWorkspaceCommand(
             ? "Steam 官方优先，Playnite-IGDB 次之，百度图片兜底；至少 800×250，1920×620 或更大优先。"
             : type == "long" ? "Steam 官方优先，Playnite-IGDB 次之，百度图片兜底；至少 300×140，1196×559 或更大优先。"
             : "Steam 官方优先，Playnite-IGDB 次之，百度图片兜底；至少 240×360，600×900 或更大优先。";
+        if(!mediaPowerCurrent())throw std::runtime_error("media-power-superseded");
         return payload;
     }
     if (command == "downloadArtworkCandidate") {
@@ -6893,18 +7315,39 @@ static json executeWorkspaceCommand(
             if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
             cacheKey = artworkGameKey(executable);
         }
-        const auto output = g_dataRoot / L"cache" / L"artwork-search" /
-            toWide(cacheKey + "-" + type + "-" + std::to_string(unixTimeMsHost()) + ".jpg");
+        const auto cache = g_dataRoot / L"cache" / L"artwork-search";
+        const auto id = ymcc::media::randomId();
+        const auto output = cache / toWide(cacheKey + "-" + type + "-" + id + ".jpg");
+        const auto pending = cache / toWide(".pending-" + id);
+        requireHostDataRootWrite(output);
+        if(!mediaPowerCurrent())throw std::runtime_error("media-power-superseded");
+        fs::create_directories(custom_steam_library::ioPath(cache));
+        if(!fs::create_directory(custom_steam_library::ioPath(pending)))throw std::runtime_error("artwork-stage-unavailable");
+        // Forced worker exit can leave its own atomic-write temporary inside this directory.
+        struct PendingArtwork {
+            const fs::path& dir;
+            ~PendingArtwork() noexcept { try { std::error_code error; fs::remove_all(custom_steam_library::ioPath(dir),error); } catch (...) {} }
+        } cleanup{pending};
+        const auto staged = pending / L"candidate.jpg";
         auto* cancelFlag = backgroundJob ? &backgroundJob->cancelRequested : &g_cancelRequested;
         auto* activeProcess = backgroundJob ? &backgroundJob->activeProcess : &g_activeProcess;
-        const auto result = runWorkerBounded({L"--download-artwork", L"--url", toWide(url), L"--type", toWide(type), L"--output", output.wstring()}, kArtworkWorkerTimeoutMs, cancelFlag, activeProcess);
+        const auto result = runWorkerBounded({L"--download-artwork", L"--url", toWide(url), L"--type", toWide(type), L"--output", staged.wstring()}, kArtworkWorkerTimeoutMs, cancelFlag, activeProcess,workerPowerCurrent);
         if (result.exitCode != 0) requireSuccess(result);
         const std::string marker = "ARTWORK_DOWNLOAD_JSON: ";
         const auto position = result.output.rfind(marker);
         if (position == std::string::npos) throw std::runtime_error("候选图片下载没有返回结果");
         auto payload = json::parse(result.output.substr(position + marker.size()));
+        const auto attributes=GetFileAttributesW(custom_steam_library::ioPath(staged).c_str());
+        if(!samePath(fs::path(toWide(jsonStringOr(payload,"path"))),staged)||attributes==INVALID_FILE_ATTRIBUTES||
+           (attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))throw std::runtime_error("artwork-stage-mismatch");
+        payload["path"] = toUtf8(output.wstring());
         payload["url"] = url;
         payload["type"] = type;
+        requireHostDataRootWrite(output);
+        if(cancelFlag->load()||g_shuttingDown.load())throw std::runtime_error("TASK_CANCELLED");
+        if(!mediaPowerCurrent())throw std::runtime_error("media-power-superseded");
+        if(!MoveFileExW(custom_steam_library::ioPath(staged).c_str(),custom_steam_library::ioPath(output).c_str(),MOVEFILE_WRITE_THROUGH))
+            throw std::runtime_error("artwork-stage-publish-failed");
         return payload;
     }
     if (command == "pickArtwork" || command == "pickVideo") {
@@ -7098,7 +7541,7 @@ static json executeWorkspaceCommand(
             const auto dimensions = inspectArtworkDimensions(sourcePath);
             const auto sizeRule = artworkSizeRule(type);
             if (artworkRevision.empty()) artworkRevision = ymcc::media::randomId();
-            auto copied = copyArtworkToIsolation(sourcePath, cacheKey, type, artworkRevision);
+            auto copied = copyArtworkToIsolation(sourcePath,cacheKey,type,artworkRevision,mediaPowerCurrent);
             pendingAssets.paths.push_back(std::move(copied));
             const auto& destination = pendingAssets.paths.back();
             artworkProtection[type] = "manual";
@@ -7153,19 +7596,19 @@ static json executeWorkspaceCommand(
         const bool configChanged=!guarded||!baseline->document||overrides!=*baseline->document;
         const auto persistArtwork = [&] {
             if(!isNativeSteam&&!configChanged)return;
-            writeJsonWithLocalBackup(overridesPath,overrides,true,&pendingAssets.committed,baseline?&*baseline:nullptr);
+            writeJsonWithLocalBackup(overridesPath,overrides,true,&pendingAssets.committed,baseline?&*baseline:nullptr,mediaPowerCurrent);
         };
         bool gridChanged=false;
         if (isNativeSteam) {
-            NativeSteamArtworkWrite nativeWrite(nativeTarget, nativeEdits, &pendingAssets.committed);
-            nativeWrite.write(persistArtwork);
+            NativeSteamArtworkWrite nativeWrite(nativeTarget,nativeEdits,&pendingAssets.committed,mediaPowerCurrent);
+            nativeWrite.write(persistArtwork,mediaPowerCurrent);
             gridChanged=nativeWrite.changed();
         } else persistArtwork();
 
         configTransaction.reset();
         offline.reset();
-        if(!wallpaperPath.empty()||clearWallpaper){try{ymcc::media::Store media(g_dataRoot);const auto identified=media.identity(toUtf8(executable.wstring()));json target={{"executable",toUtf8(executable.wstring())}};if(identified.value("verified",false))target["appId"]=identified.value("appId",int64_t{0});media.registerEntry(target);}catch(const std::exception& e){postPipelineEvent("game-media-sync-error",{{"error",e.what()}});}}
-        if(!jsonBoolOr(arguments,"deferSnapshot",false))return workspaceSnapshot(false,json::object(),nullptr,isNativeSteam);
+        if((!wallpaperPath.empty()||clearWallpaper)&&mediaPowerCurrent()){try{ymcc::media::Store media(g_dataRoot);const auto identified=media.identity(toUtf8(executable.wstring()));json target={{"executable",toUtf8(executable.wstring())}};if(identified.value("verified",false))target["appId"]=identified.value("appId",int64_t{0});media.registerEntry(target,mediaPowerCurrent);}catch(const std::exception& e){if(mediaPowerCurrent())postPipelineEvent("game-media-sync-error",{{"error",e.what()}});}}
+        if(!jsonBoolOr(arguments,"deferSnapshot",false))return workspaceSnapshot(false,json::object(),nullptr,isNativeSteam&&mediaPowerCurrent());
         json saved={{"saved",true}};
         if(guarded){
             auto slots=json::object();
@@ -7177,11 +7620,16 @@ static json executeWorkspaceCommand(
         return saved;
     }
     if (command == "wakeNetwork") {
-        const auto result = runWorkerBounded({L"--wake-network-retries", L"--reason", L"network-restored"}, kWeakNetworkWorkerTimeoutMs);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        requireSteamPlanPower(&power);
+        const auto result = runWorkerBounded({L"--wake-network-retries",L"--reason",L"network-restored",
+            L"--workspace-network-power",toWide(power.publication)},kWeakNetworkWorkerTimeoutMs,
+            backgroundJob?&backgroundJob->cancelRequested:nullptr,backgroundJob?&backgroundJob->activeProcess:nullptr,power.worker);
+        requireSteamPlanWorkerResult(&power,result);
         if (result.exitCode != 0 && result.output.find("NETWORK_RETRIES_SELECTED: 0") == std::string::npos) {
             requireSuccess(result);
         }
-        return workspaceSnapshot(true);
+        return workspaceSnapshot(true,json::object(),backgroundJob,false,nullptr,&power);
     }
     if (command == "openFolder") {
         const auto path = toWide(jsonStringOr(arguments, "path"));
@@ -8209,8 +8657,8 @@ static void attachSteamAccountReadWarning(json& result, const json& report) {
         " 个 Steam 账户暂时无法读取，本次未处理这些账户，原始数据已保留。修复后可重新操作。";
 }
 
-static json steamAccountTargetsForWrite(json* discovery = nullptr) {
-    const auto report = readSteamAccounts();
+static json steamAccountTargetsForWrite(json* discovery = nullptr,const ScrapePower* power=nullptr) {
+    const auto report=readSteamAccounts(json::array(),nullptr,nullptr,power);
     if (jsonStringOr(report, "steamStatus") == "error") {
         throw std::runtime_error("Steam 账户检测未完成，请重新检测。\n" + jsonStringOr(report, "error"));
     }
@@ -8218,10 +8666,14 @@ static json steamAccountTargetsForWrite(json* discovery = nullptr) {
     return jsonArrayOr(report, "accounts");
 }
 
-static json commitToAllSteamAccounts(const json& requestedTarget) {
+static json commitToAllSteamAccounts(const json& requestedTarget,const ScrapePower* power,const std::function<void()>& beforeCommit) {
     json accountDiscovery;
-    const auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
+    const auto accounts=steamAccountTargetsForWrite(&accountDiscovery,power);
     if (accounts.empty()) throw std::runtime_error("未发现可写入的 Steam 大屏用户");
+    // Steam has normally been closed by the write gate. Keep the display
+    // account instead of substituting the first write target.
+    const auto displaySelection = steamTargetSnapshot();
+    const auto displayTarget = defaultSteamPlanAccount(accountDiscovery, true);
     const auto selected = requestedTarget.value("selectedGameDirectories", json::array());
     json results = json::array();
     std::vector<std::pair<std::vector<std::wstring>, fs::path>> prepared;
@@ -8240,12 +8692,15 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
         }
         std::vector<std::wstring> planArgs = {L"--plan-add-library-to-steam"};
         planArgs.insert(planArgs.end(), common.begin(), common.end());
-        requireSuccess(runWorker(planArgs));
+        requireSuccess(runSteamTransactionWorker(std::move(planArgs),power,false));
         prepared.push_back({common, planPath});
     }
     if (prepared.empty()) throw std::runtime_error("Steam 账户列表没有可用的账户目标");
+    requireSteamPlanPower(power);
+    if(beforeCommit)beforeCommit();
     json unconfirmedAccount;
     std::string commitError;
+    bool cancelled=false;
     for (const auto& [common, planPath] : prepared) {
         std::vector<std::wstring> commitArgs = {L"--commit-add-library-to-steam", L"--confirm-steam-closed"};
         if(jsonBoolOr(requestedTarget,"updateVbsLaunch",false))commitArgs.push_back(L"--update-vbs-launch");
@@ -8256,7 +8711,11 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
             if (common[i] == L"--steam-root") target["steamRoot"] = toUtf8(common[i+1]);
         }
         try {
-            results.push_back(readSteamAddCompletion(runWorker(commitArgs), planPath, target));
+            results.push_back(readSteamAddCompletion(runSteamTransactionWorker(std::move(commitArgs),power,true),planPath,target));
+        } catch (const SteamPlanPowerRevoked&) {
+            if(results.empty())throw;
+            cancelled=true;
+            break;
         } catch (const std::exception& error) {
             if (results.empty()) throw;
             // A missing readback may follow a real write. Do not retry or advance to another account.
@@ -8265,20 +8724,24 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
             break;
         }
     }
-    const auto displayTarget = defaultSteamPlanAccount(accountDiscovery);
     const auto display = std::find_if(results.cbegin(),results.cend(),[&](const auto& result){return steamPlanMatchesTarget(result,displayTarget);});
     const bool displayConfirmed = display != results.cend();
-    if (!displayConfirmed && unconfirmedAccount.is_null())
-        throw std::runtime_error("Steam 加入已处理，但当前账户的完成结果未能确认；请刷新核对，勿重复加入。");
     json summary = displayConfirmed ? *display : json::object();
-    rememberSteamPlanReadTarget(displayTarget,steamTargetSnapshot());
+    rememberSteamPlanReadTarget(displayTarget,displaySelection);
     summary["mode"] = "steam-library-add-commit-all-accounts";
     summary["allSteamAccounts"] = true;
     summary["accountResults"] = results;
     attachSteamAccountReadWarning(summary, accountDiscovery);
-    if (!unconfirmedAccount.is_null()) {
+    if (!displayConfirmed) {
+        summary["displayAccountCompletionConfirmed"] = false;
+        summary["accountCommitWarning"] = "当前账户没有可确认的完成结果；请刷新核对，勿重复加入。";
+    }
+    if (cancelled) {
+        summary["partialSteamAccounts"]=true;
+        summary["skippedAccountCount"]=prepared.size()-results.size();
+        summary["accountCommitWarning"]="睡眠状态变化取消了后续账户；已确认的账户回执仍有效，请刷新核对，勿重复加入。";
+    } else if (!unconfirmedAccount.is_null()) {
         const auto skipped = prepared.size() - results.size() - 1;
-        summary["displayAccountCompletionConfirmed"] = displayConfirmed;
         summary["partialSteamAccounts"] = true;
         summary["unconfirmedAccount"] = std::move(unconfirmedAccount);
         summary["skippedAccountCount"] = skipped;
@@ -8290,16 +8753,20 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
     }
     if (displayConfirmed) {
         const auto path = g_dataRoot / L"state" / L"last-steam-add-all-accounts.json";
-        if (commitError.empty()) writeJsonWithLocalBackup(path, summary);
-        else try { writeJsonWithLocalBackup(path, summary); }
-             catch (const std::exception&) { /* The verified per-account receipts remain authoritative. */ }
+        try { writeJsonWithLocalBackup(path,summary); }
+        catch (const std::exception&) {
+            auto warning=jsonStringOr(summary,"accountCommitWarning");
+            if(!warning.empty())warning+='\n';
+            summary["accountCommitWarning"]=warning+"无法保存加入 Steam 的汇总，单账户回执仍有效。";
+        }
     }
     return summary;
 }
 
-static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool* allAccountsConfirmed) {
+static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool* allAccountsConfirmed,
+    const ScrapePower* power) {
     json accountDiscovery;
-    auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
+    auto accounts = steamAccountTargetsForWrite(&accountDiscovery,power);
     const auto selected = requestedTarget.value("selectedGameDirectories", json::array());
     if (accounts.empty()) throw std::runtime_error("未发现可更新的 Steam 大屏用户");
     if (selected.empty()) throw std::runtime_error("请先在“已加入 Steam”页面选择要修复素材的游戏");
@@ -8330,6 +8797,7 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool*
     json results = json::array();
     json unconfirmedAccount;
     std::string commitError;
+    bool cancelled = false;
     for (const auto& account : accounts) {
         const auto accountId = jsonStringOr(account, "accountId");
         const auto steamRoot = jsonStringOr(account, "steamRoot");
@@ -8349,7 +8817,11 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool*
         }
         args.push_back(L"--output"); args.push_back(output.wstring());
         try {
-            results.push_back(readSteamActionCompletion(runWorker(args),output,account,true));
+            results.push_back(readSteamActionCompletion(runSteamTransactionWorker(std::move(args),power,true),output,account,true));
+        } catch (const SteamPlanPowerRevoked&) {
+            if (results.empty()) throw;
+            cancelled = true;
+            break;
         } catch (const std::exception& error) {
             if (results.empty()) throw;
             // A damaged receipt can follow a durable write. Do not replay it
@@ -8365,7 +8837,12 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool*
     summary["allSteamAccounts"] = true;
     summary["accountResults"] = results;
     attachSteamAccountReadWarning(summary, accountDiscovery);
-    if (!unconfirmedAccount.is_null()) {
+    if (cancelled) {
+        summary["committed"] = false;
+        summary["partialSteamAccounts"] = true;
+        summary["skippedAccountCount"] = accounts.size() - results.size();
+        summary["accountCommitWarning"] = "睡眠状态变化取消了后续账户；已确认的账户回执仍有效，请刷新核对。";
+    } else if (!unconfirmedAccount.is_null()) {
         const auto skipped = accounts.size() - results.size() - 1;
         summary["committed"] = false;
         summary["partialSteamAccounts"] = true;
@@ -8442,9 +8919,9 @@ static bool steamRemovalFeedbackChanged(const json& summary,size_t accountCount,
 }
 
 static json deleteFromAllSteamAccounts(const json& requestedTarget, bool requireAllReadable,
-    const std::function<void()>& beforeCommit, const std::function<void()>& steamRemovalCommitted) {
+    const std::function<void()>& beforeCommit, const std::function<void()>& steamRemovalCommitted,const ScrapePower* power) {
     json accountDiscovery;
-    const auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
+    const auto accounts=steamAccountTargetsForWrite(&accountDiscovery,power);
     if (requireAllReadable && !jsonArrayOr(accountDiscovery, "unavailableAccounts").empty())
         throw std::runtime_error("部分 Steam 账户无法读取，本次未删除 Steam 快捷方式。");
     if (accounts.empty()) throw std::runtime_error("未发现可删除的 Steam 大屏用户");
@@ -8482,7 +8959,7 @@ static json deleteFromAllSteamAccounts(const json& requestedTarget, bool require
         common.push_back(L"--output"); common.push_back(planPath.wstring());
         std::vector<std::wstring> planArgs = {L"--plan-delete-library-from-steam"};
         planArgs.insert(planArgs.end(), common.begin(), common.end());
-        const auto reply = runWorker(planArgs);
+        const auto reply=runSteamTransactionWorker(std::move(planArgs),power,false);
         requireSuccess(reply);
         constexpr std::string_view prefix = "STEAM_DELETE_SELECTION: ";
         std::istringstream lines(reply.output);
@@ -8501,6 +8978,7 @@ static json deleteFromAllSteamAccounts(const json& requestedTarget, bool require
         prepared.push_back({common, planPath});
     }
     if (prepared.empty()) throw std::runtime_error("Steam 账户列表没有可用的账户目标");
+    requireSteamPlanPower(power);
     if (beforeCommit) beforeCommit();
     try {
     for (const auto& [common, planPath] : prepared) {
@@ -8508,7 +8986,7 @@ static json deleteFromAllSteamAccounts(const json& requestedTarget, bool require
         commitArgs.insert(commitArgs.end(), common.begin(), common.end());
         json target;
         for(size_t i=0;i+1<common.size();++i){if(common[i]==L"--account")target["accountId"]=toUtf8(common[i+1]);if(common[i]==L"--steam-root")target["steamRoot"]=toUtf8(common[i+1]);}
-        results.push_back(readSteamActionCompletion(runWorker(commitArgs),planPath,target,false));
+        results.push_back(readSteamActionCompletion(runSteamTransactionWorker(std::move(commitArgs),power,true),planPath,target,false));
     }
     } catch(const std::exception& error) {
         if(!results.empty()){
@@ -8597,8 +9075,10 @@ static void postWorkspaceMediaProgress(const fs::path& root) noexcept {
 // display projection for a notification; legacy pages still receive it in full.
 static void postWorkspaceRefreshNotice(const std::string& event,
     const std::function<json()>& snapshotFactory, json payload = json::object(),
-    const BackgroundJob& job = nullptr) {
-    if (g_shuttingDown.load() || (job && job->cancelRequested.load())) return;
+    const BackgroundJob& job = nullptr,const ScrapePower* power=nullptr) {
+    const auto cancelled=[&]{return g_shuttingDown.load()||(job&&job->cancelRequested.load());};
+    if (cancelled()) return;
+    requireSteamPlanPower(power);
     const auto epoch = g_refreshDocumentEpoch.load();
     if (epoch != 0 && g_refreshProtocolEpoch.load() == epoch && workspaceRefreshEvent(event)) {
         payload["refreshRequested"] = true;
@@ -8607,7 +9087,8 @@ static void postWorkspaceRefreshNotice(const std::string& event,
     } else {
         payload["snapshot"] = snapshotFactory();
     }
-    if (g_shuttingDown.load() || (job && job->cancelRequested.load())) return;
+    if (cancelled()) return;
+    requireSteamPlanPower(power);
     postPipelineEvent(event, std::move(payload));
 }
 
@@ -8649,13 +9130,14 @@ static int scrapeArtworkConcurrency() {
     return 4;
 }
 
-static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
-    if(!hostDataRootReadiness().ready)return false;
+static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower power) {
+    if(!power.admitted()||!hostDataRootReadiness().ready)return false;
     {
     std::lock_guard<std::mutex> stateLock(g_scrapeQueueStateMutex);
+    if(!power.admitted())return false;
     bool expected = false;
     if (!g_scrapeQueueRunning.compare_exchange_strong(expected, true)) {
-        if (continueAfterBusy) g_scrapeQueueFollowupRequested = true;
+        if (continueAfterBusy&&!forceManual) g_scrapeQueueFollowupRequested=power;
         // A manual refresh is an explicit retry request.  Do not leave it
         // behind an automatic weak-network batch whose item timeout can be
         // several minutes. Cancel the current batch at its next safe
@@ -8664,18 +9146,18 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
         // preserves the no-parallel-queue invariant without making the UI
         // wait for the automatic batch's long network timeout.
         if (forceManual) {
-            g_scrapeQueueForceRequested = true;
+            g_scrapeQueueForceRequested=std::move(power);
             cancelBackgroundJobs(g_scrapeQueueJobs);
         }
         return false;
     }
-    g_scrapeQueueFollowupRequested = false;
+    g_scrapeQueueFollowupRequested={};
     }
     BackgroundJob job;
     try {
         job = beginBackgroundJob(
             "scrape-queue", g_scrapeQueueJobs, g_scrapeQueueGenerations, "library");
-        launchHostBackgroundTask([forceManual, job] {
+        launchHostBackgroundTask([forceManual,job,power=std::move(power)] {
             fs::path failureHistoryPath;
             try {
             // Early cancellation or failure can post a terminal event before
@@ -8798,11 +9280,11 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                 // automatic queue, obtain one authoritative plan when the
                 // cached plan is unavailable. This prevents an already-added
                 // shortcut from being mistaken for a new no-SteamID game.
-                if (!job->cancelRequested.load() &&
+                if (power.admitted()&&!job->cancelRequested.load() &&
                     jsonStringOr(current, "steamPlanSource") == "local-scrape-fallback") {
-                    current = workspaceSnapshot(true, json::object(), job);
+                    current=workspaceSnapshot(true,json::object(),job,false,nullptr,&power);
                 }
-                if (job->cancelRequested.load()) {
+                if (!power.admitted()||job->cancelRequested.load()) {
                     cancelled = true;
                 } else {
                     struct ScrapeQueueTarget {
@@ -9316,7 +9798,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                         {"roundTotal", stageQueue.size()}
                                     });
 
-                                if (job->cancelRequested.load() || itemJob->cancelRequested.load()) {
+                                if (!power.admitted()||job->cancelRequested.load() || itemJob->cancelRequested.load()) {
                                     cancelled = true;
                                     updateScrapeState(key, {
                                         {"status", "paused"}, {"stage", stage}, {"executable", executable}
@@ -9354,12 +9836,15 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                     finishItem();
                                     return;
                                 }
-                                if (metadataOnly && !forceManual) markAutomaticIdentityAttempt(executable, itemJob, job);
+                                const auto itemCurrent=[&]{return power.admitted()&&!job->cancelRequested.load()&&
+                                    !itemJob->cancelRequested.load()&&gameTaskLeaseIsCurrent(*gameLease);};
+                                if (metadataOnly && !forceManual) markAutomaticIdentityAttempt(executable,itemJob,job,itemCurrent);
                                 const auto itemOutputDirectory = batchOutputDirectory / toWide(stage) /
                                     (L"item-" + std::to_wstring(outputIndexOffset + queueIndex + 1));
                                 requireHostDataRootReady();fs::create_directories(custom_steam_library::ioPath(itemOutputDirectory));
                                 std::vector<std::wstring> workerArguments = {
-                                    toWide(executable), itemOutputDirectory.wstring(), L"--platform", L"pc"
+                                    toWide(executable),itemOutputDirectory.wstring(),L"--platform",L"pc",
+                                    L"--workspace-scrape-power",toWide(power.publication)
                                 };
                                 if (metadataOnly) workerArguments.push_back(L"--metadata-only");
                                 const bool explicitArtworkWorkerMode = !metadataOnly &&
@@ -9416,7 +9901,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                     result = runWorkerBounded(
                                         workerArguments,
                                         workerTimeoutMs,
-                                        &itemJob->cancelRequested, &itemJob->activeProcess);
+                                        &itemJob->cancelRequested,&itemJob->activeProcess,power.worker);
                                     }
                                 }
                                 const int64_t workerFinishedAt = unixTimeMsHost();
@@ -9424,6 +9909,11 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                     executable, stage, roundNumber, workerArguments,
                                     itemOutputDirectory, result, workerStartedAt,
                                     workerFinishedAt, workerLaunched);
+                                if(!power.admitted()||(result.exitCode==ERROR_CANCELLED&&result.output=="media-power-superseded")){
+                                    cancelled=true;
+                                    finishItem();
+                                    return;
+                                }
                                 if (scrapeRemainingMs(key) == 0) {
                                     postCompleted(target, "failed", stage, {
                                         {"reason", "per-game-timeout"},
@@ -9484,7 +9974,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                             std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
                                             if (jobIsCurrent(g_scrapeQueueGenerations, itemJob) &&
                                                 !scrapeExecutableRemoved(job, key) && gameTaskLeaseIsCurrent(*gameLease))
-                                                persistResolvedIdentityFromOutput(itemOutputDirectory, executable);
+                                                persistResolvedIdentityFromOutput(itemOutputDirectory,executable,json::object(),itemCurrent);
                                         }
                                         if (resolvedIgdbId > 0) {
                                             std::lock_guard<std::mutex> lock(stageResultMutex);
@@ -9505,7 +9995,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                         // Promote it immediately so the next
                                         // plan sees the SteamID instead of
                                         // waiting for a later full refresh.
-                                        if (!forceManual) recordAutomaticIdentityResult(executable, true, {}, itemJob, job);
+                                        if (!forceManual) recordAutomaticIdentityResult(executable,true,{},itemJob,job,itemCurrent);
                                         postStageResult("identity-ready", true, retryInfo);
                                 } else {
                                         postCompleted(target,
@@ -9522,7 +10012,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                         }
                                         const auto identityError = retryInfo.contains("error") && retryInfo["error"].is_string()
                                             ? retryInfo["error"].get<std::string>() : detail;
-                                        if (!forceManual) recordAutomaticIdentityResult(executable, false, identityError, itemJob, job);
+                                        if (!forceManual) recordAutomaticIdentityResult(executable,false,identityError,itemJob,job,itemCurrent);
                                         if (!forceManual && identityWorkerQueuedNetworkRetry(result)) {
                                             std::lock_guard<std::mutex> lock(stageResultMutex);
                                             identityNetworkRetryQueued.insert(key);
@@ -9558,8 +10048,11 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                 if (!metadataOnly) refreshPlanAfterArtwork(executable);
                                 finishItem();
                             } catch (const std::exception& error) {
+                                if(!power.admitted()||std::string_view(error.what())=="media-power-superseded"){
+                                    cancelled=true;finishItem();return;
+                                }
                                 if (metadataOnly) {
-                                    if (!forceManual) recordAutomaticIdentityResult(executable, false, error.what(), itemJob, job);
+                                    if (!forceManual) recordAutomaticIdentityResult(executable,false,error.what(),itemJob,job,power.current);
                                     postStageResult("identity-failed", false, {{"error", error.what()}});
                                 }
                                 else {
@@ -9568,8 +10061,9 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                 }
                                 finishItem();
                             } catch (...) {
+                                if(!power.admitted()){cancelled=true;finishItem();return;}
                                 if (metadataOnly) {
-                                    if (!forceManual) recordAutomaticIdentityResult(executable, false, "身份识别发生未知异常", itemJob, job);
+                                    if (!forceManual) recordAutomaticIdentityResult(executable,false,"身份识别发生未知异常",itemJob,job,power.current);
                                     postStageResult("identity-failed", false, {{"error", "身份识别发生未知异常"}});
                                 }
                                 else {
@@ -10019,6 +10513,9 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                             }
                         }
                 }
+            } catch (const SteamPlanPowerRevoked&) {
+                cancelled = true;
+                job->cancelRequested = true;
             } catch (const std::exception& error) {
                 if (job->cancelRequested.load()) cancelled = true;
                 else {
@@ -10075,10 +10572,10 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
             // the snapshot from this detached lane. That makes a verified
             // SteamID + complete artwork move to ready-to-add immediately
             // without turning the UI command lane into a blocking gate.
-            if (!job->cancelRequested.load()) {
+            if (!cancelled.load()&&power.admitted()&&!job->cancelRequested.load()) {
                 try {
-                    const auto plannedSnapshot = workspaceSnapshot(true, json::object(), job);
-                    if (!job->cancelRequested.load()) {
+                    const auto plannedSnapshot=workspaceSnapshot(true,json::object(),job,false,nullptr,&power);
+                    if (power.admitted()&&!job->cancelRequested.load()) {
                         postWorkspaceRefreshNotice("library-plan-refreshed", [&] { return plannedSnapshot; },
                             {{"source", "scrape-queue"}}, job);
                     }
@@ -10089,18 +10586,20 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                 }
             }
             finishBackgroundJob(g_scrapeQueueJobs, job);
-            bool rerunManual = false, rerunFollowup = false;
+            ScrapePower rerunManual,rerunFollowup;
             {
                 std::lock_guard<std::mutex> stateLock(g_scrapeQueueStateMutex);
-                rerunManual = g_scrapeQueueForceRequested.exchange(false);
-                rerunFollowup = g_scrapeQueueFollowupRequested;
-                g_scrapeQueueFollowupRequested = false;
+                rerunManual=std::exchange(g_scrapeQueueForceRequested,{});
+                rerunFollowup=std::exchange(g_scrapeQueueFollowupRequested,{});
                 g_scrapeQueueRunning = false;
             }
             // Only a successfully finished batch may consume an automatic
             // followup; an explicit manual retry keeps its original priority.
-            if (!g_shuttingDown.load() && (rerunManual || (rerunFollowup && !cancelled.load() && !failed.load() && !job->cancelRequested.load())))
-                startScrapeQueue(rerunManual, rerunFollowup);
+            if(!g_shuttingDown.load()){
+                if(rerunManual.admitted())startScrapeQueue(true,false,std::move(rerunManual));
+                else if(rerunFollowup.admitted()&&!cancelled.load()&&!failed.load()&&!job->cancelRequested.load())
+                    startScrapeQueue(false,true,std::move(rerunFollowup));
+            }
             } catch (const std::exception& error) {
                 markScrapeHistoryFailed(failureHistoryPath, error.what());
                 appendUiError({
@@ -10113,8 +10612,8 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                 finishBackgroundJob(g_scrapeQueueJobs, job);
                 {
                     std::lock_guard<std::mutex> stateLock(g_scrapeQueueStateMutex);
-                    g_scrapeQueueForceRequested = false;
-                    g_scrapeQueueFollowupRequested = false;
+                    g_scrapeQueueForceRequested={};
+                    g_scrapeQueueFollowupRequested={};
                     g_scrapeQueueRunning = false;
                 }
             } catch (...) {
@@ -10129,8 +10628,8 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                 finishBackgroundJob(g_scrapeQueueJobs, job);
                 {
                     std::lock_guard<std::mutex> stateLock(g_scrapeQueueStateMutex);
-                    g_scrapeQueueForceRequested = false;
-                    g_scrapeQueueFollowupRequested = false;
+                    g_scrapeQueueForceRequested={};
+                    g_scrapeQueueFollowupRequested={};
                     g_scrapeQueueRunning = false;
                 }
             }
@@ -10139,8 +10638,8 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
         finishBackgroundJob(g_scrapeQueueJobs, job);
         {
             std::lock_guard<std::mutex> stateLock(g_scrapeQueueStateMutex);
-            g_scrapeQueueForceRequested = false;
-            g_scrapeQueueFollowupRequested = false;
+            g_scrapeQueueForceRequested={};
+            g_scrapeQueueFollowupRequested={};
             g_scrapeQueueRunning = false;
         }
         throw;
@@ -10148,9 +10647,14 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
     return true;
 }
 
-static bool startManualIdentifyTask(const json& arguments) {
+static bool startManualIdentifyTask(const json& arguments,std::function<bool()> current,std::function<bool()> workerCurrent,std::string publication,json selection) {
     requireHostDataRootReady();
     custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);
+    if(!current||!workerCurrent||publication.empty())throw std::runtime_error("media-power-superseded");
+    if(!current())return true; // The choice is already durable; only enrichment was retired.
+    const fs::path outputId=toWide(jsonStringOr(selection,"manualIdentifyRequestId"));
+    if(outputId.empty()||outputId!=outputId.filename()||outputId==L"."||outputId==L"..")
+        throw std::runtime_error("manual-identify-output-unavailable");
     const auto executable = jsonStringOr(arguments, "executable");
     const auto manualName = trimHost(jsonStringOr(arguments, "manualName"));
     const auto steamId = trimHost(jsonStringOr(arguments, "steamId"));
@@ -10168,19 +10672,49 @@ static bool startManualIdentifyTask(const json& arguments) {
         releaseGameTask(gameLease);
         throw;
     }
-    const auto outputDirectory = workspaceJobsRoot() / L"workspace-identification" /
-        (std::to_wstring(unixTimeMsHost()) + L"-" + toWide(std::to_string(job->generation)));
+    // Legacy history walks raw manifests. New enrichment becomes discoverable
+    // only through the identity cache, without moving its referenced files.
+    const auto outputDirectory = workspaceJobsRoot() / L"workspace-manual-enrichment" / outputId;
     postPipelineEvent("manual-identify-started", {
         {"executable", executable}, {"jobId", job->jobId},
         {"generation", job->generation}, {"retryLimit", 3}
     });
     try {
-        launchHostBackgroundTask([executable, manualName, steamId, igdbId, outputDirectory, key, job, gameLease] {
+        launchHostBackgroundTask([executable,manualName,steamId,igdbId,outputDirectory,job,gameLease,
+            current=std::move(current),workerCurrent=std::move(workerCurrent),publication=std::move(publication),selection=std::move(selection)]() mutable {
         bool requestArtworkFollowup = false;
+        const auto overridesPath=g_dataRoot/L"config"/L"manual-overrides.json";
+        const auto selectionKey=toUtf8(normalizedPathKey(fs::path(toWide(executable))));
+        const auto ownsChoice=[&](const json& overrides){
+            const auto items=jsonObjectOr(overrides,"items");
+            const auto it=items.find(selectionKey);
+            if(it==items.end()||!it->is_object()||jsonStringOr(selection,"manualIdentifyRequestId").empty())return false;
+            for(const auto* field:{"manualIdentifyRequestId","steamId","igdbId","idCleared"})
+                if(it->value(field,json{})!=selection.value(field,json{}))return false;
+            if(steamId.empty()&&igdbId.empty()&&it->value("name",json{})!=selection.value("name",json{}))return false;
+            return true;
+        };
+        const auto active=[&]{return jobIsCurrent(g_manualIdentifyGenerations,job)&&current();};
         // Manual enrichment is also weak-network work.  Keep the boundary
         // free while the worker retries; only its local state commits lock it.
         try {
-            requireHostDataRootReady();fs::create_directories(outputDirectory);
+            requireHostDataRootReady();requireWorkspaceWritePower(active);
+            if(!hostRootOwnsPath(outputDirectory)||!hostRootPathInspectable(outputDirectory))
+                throw std::runtime_error("manual-identify-output-unavailable");
+            const auto ioOutput=custom_steam_library::ioPath(outputDirectory);
+            fs::create_directories(ioOutput.parent_path());
+            if(!fs::create_directory(ioOutput))throw std::runtime_error("manual-identify-output-unavailable");
+            const auto retireUnpublishedOutput=[&]() noexcept {
+                try {
+                    if(!hostRootOwnsPath(outputDirectory)||!hostRootPathInspectable(outputDirectory))return;
+                    std::error_code ec;
+                    for(auto it=fs::recursive_directory_iterator(ioOutput,ec);!ec&&it!=fs::recursive_directory_iterator{};it.increment(ec)){
+                        const auto attributes=GetFileAttributesW(it->path().c_str());
+                        if(attributes==INVALID_FILE_ATTRIBUTES||(attributes&FILE_ATTRIBUTE_REPARSE_POINT))return;
+                    }
+                    if(!ec)fs::remove_all(ioOutput,ec);
+                } catch (...) {}
+            };
             std::vector<std::wstring> args = {toWide(executable), outputDirectory.wstring(), L"--platform", L"pc"};
             // identifyOne already committed the user's choice. Enrichment
             // queries with that choice without replaying it after later edits.
@@ -10193,19 +10727,27 @@ static bool startManualIdentifyTask(const json& arguments) {
             // Match automatic scraping's protection rule: keep existing good
             // artwork and only fill missing/invalid fields during enrichment.
             args.push_back(L"--only-missing");
+            args.push_back(L"--workspace-manual-identify-power");args.push_back(toWide(publication));
             ProcessResult result{};
             constexpr int maxAttempts = 3;
             constexpr DWORD manualAttemptTimeoutMs = 90u * 1000u;
             int attempts = 0;
             for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
                 attempts = attempt;
-                result = runProcess(g_worker, args, manualAttemptTimeoutMs,
-                    &job->cancelRequested, &job->activeProcess);
+                requireWorkspaceWritePower(active);
+                if(!ownsChoice(readJson(overridesPath,json::object())))throw std::runtime_error("manual-identify-choice-superseded");
+                result = runWorkerBounded(args,manualAttemptTimeoutMs,&job->cancelRequested,&job->activeProcess,workerCurrent);
+                if((result.exitCode==ERROR_CANCELLED&&result.output=="media-power-superseded")||!current()){
+                    // This task has not published its manifest. Do not race a
+                    // Worker whose exit is unknown.
+                    if(result.workerExited)retireUnpublishedOutput();
+                    throw std::runtime_error("media-power-superseded");
+                }
+                requireWorkspaceWritePower(active);
                 if (result.exitCode == 0) break;
                 if (job->cancelRequested.load()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(250 * attempt));
             }
-            const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
             auto persistState = [&](const std::string& status, bool retryable, const std::string& error) {
                 if (!jobIsCurrent(g_manualIdentifyGenerations, job)) return;
                 std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
@@ -10213,6 +10755,7 @@ static bool startManualIdentifyTask(const json& arguments) {
                 HostDataTransaction configTransaction;
 
                 auto overrides = readJson(overridesPath, json{{"schemaVersion", 1}, {"items", json::object()}});
+                if(!ownsChoice(overrides))throw std::runtime_error("manual-identify-choice-superseded");
                 if (!overrides.is_object()) overrides = json::object();
                 overrides["schemaVersion"] = 1;
                 if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
@@ -10223,7 +10766,7 @@ static bool startManualIdentifyTask(const json& arguments) {
                 item["attempts"] = attempts;
                 item["lastError"] = error.empty() ? json(nullptr) : json(error);
                 item["updatedAt"] = unixTimeMsHost();
-                writeJsonWithLocalBackup(overridesPath, overrides);
+                writeJsonWithLocalBackup(overridesPath,overrides,true,nullptr,nullptr,active);
 
                 configTransaction.release();
             };
@@ -10250,7 +10793,9 @@ static bool startManualIdentifyTask(const json& arguments) {
                         bool identityAcknowledged = false;
                         {
                             std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
-                            if (jobIsCurrent(g_manualIdentifyGenerations, job)) identityAcknowledged = persistResolvedIdentityCache(entry.path(), identityRequest);
+                            HostDataTransaction transaction;
+                            if(active()&&ownsChoice(readJson(overridesPath,json::object())))
+                                identityAcknowledged=persistResolvedIdentityCache(entry.path(),identityRequest,active);
                         }
                         // A label or a refused cache write is not a verified
                         // identity receipt. Keep manual choice as a candidate.
@@ -10273,6 +10818,7 @@ static bool startManualIdentifyTask(const json& arguments) {
                             HostDataTransaction configTransaction;
 
                             auto overrides = readJson(overridesPath, json{{"schemaVersion", 1}, {"items", json::object()}});
+                            if(!ownsChoice(overrides))throw std::runtime_error("manual-identify-choice-superseded");
                             if (!overrides.is_object()) overrides = json::object();
                             if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
                             const auto currentKey = toUtf8(normalizedPathKey(fs::path(toWide(executable))));
@@ -10312,7 +10858,8 @@ static bool startManualIdentifyTask(const json& arguments) {
                                     : (metadataVerified ? "metadata-verified" : "needs-confirmation"));
                             item["identityStatus"] = finalIdentityStatus;
                             item["updatedAt"] = unixTimeMsHost();
-                            writeJsonWithLocalBackup(overridesPath, overrides);
+                            writeJsonWithLocalBackup(overridesPath,overrides,true,nullptr,nullptr,active);
+                            selection=item;
 
                             configTransaction.release();
                             resolvedSteamVerificationStatus = finalIdentityStatus;
@@ -10345,8 +10892,9 @@ static bool startManualIdentifyTask(const json& arguments) {
                         // that identity and let the normal artwork queue
                         // retry only the missing slots.
                         std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
-                        if (jobIsCurrent(g_manualIdentifyGenerations, job))
-                            partialManifest = persistResolvedIdentityFromOutput(outputDirectory, executable, identityRequest);
+                        HostDataTransaction transaction;
+                        if(active()&&ownsChoice(readJson(overridesPath,json::object())))
+                            partialManifest=persistResolvedIdentityFromOutput(outputDirectory,executable,identityRequest,active);
                     } catch (...) {
                         partialManifest = false;
                     }
@@ -10386,11 +10934,11 @@ static bool startManualIdentifyTask(const json& arguments) {
             // and fills any artwork slot that the manual worker could not
             // finish, without blocking the editor or creating a second
             // worker for the same EXE.
-            if (requestArtworkFollowup && !g_shuttingDown.load() && jobIsCurrent(g_manualIdentifyGenerations, job)) {
+            if (requestArtworkFollowup && !g_shuttingDown.load() && active()) {
                 // The manual worker already bypassed automatic suppression.
                 // The follow-up is only a detached plan/artwork continuation;
                 // keep it out of the UI's manual-refresh progress label.
-                startScrapeQueue(false, true);
+                startScrapeQueue(false,true,{current,workerCurrent,publication});
             }
             finishBackgroundJob(g_manualIdentifyJobs, job);
         });
@@ -10402,33 +10950,49 @@ static bool startManualIdentifyTask(const json& arguments) {
     return true;
 }
 
-static json startIdentitySearchTask(const json& arguments) {
+static json startIdentitySearchTask(const json& arguments,std::function<bool()> current,std::function<bool()> workerCurrent) {
     requireHostDataRootReady();
     custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);
+    if(!current||!workerCurrent||!current())throw std::runtime_error("media-power-superseded");
     const auto executable = jsonStringOr(arguments, "executable");
     const auto query = trimHost(jsonStringOr(arguments, "query"));
     const auto key = backgroundExecutableKey(executable);
     const auto job = beginBackgroundJob(
         "identity-search", g_identitySearchJobs, g_identitySearchGenerations, key);
-    const auto outputDirectory = workspaceJobsRoot() / L"workspace-identity-search" /
-        (std::to_wstring(unixTimeMsHost()) + L"-" + toWide(std::to_string(job->generation)));
     postPipelineEvent("identity-search-started", {
         {"executable", executable}, {"query", query},
         {"jobId", job->jobId}, {"generation", job->generation}
     });
     try {
-    launchHostBackgroundTask([executable, query, outputDirectory, job] {
+    launchHostBackgroundTask([executable,query,job,current=std::move(current),workerCurrent=std::move(workerCurrent)] {
         try {
-            requireHostDataRootReady();fs::create_directories(outputDirectory);
+            requireHostDataRootReady();
+            if(!current())throw std::runtime_error("media-power-superseded");
+            const auto id=toWide(ymcc::media::randomId());
+            const auto outputDirectory=workspaceJobsRoot()/L"workspace-identity-search"/id;
+            const auto pending=workspaceJobsRoot()/L"workspace-identity-search-pending"/id;
+            fs::create_directories(custom_steam_library::ioPath(pending.parent_path()));
+            if(!fs::create_directory(custom_steam_library::ioPath(pending)))throw std::runtime_error("identity-search-stage-unavailable");
+            struct PendingSearch {
+                const fs::path& path;
+                ~PendingSearch() noexcept {try{std::error_code error;fs::remove_all(custom_steam_library::ioPath(path),error);}catch(...) {}}
+            } cleanup{pending};
             const std::vector<std::wstring> args = {
-                toWide(executable), outputDirectory.wstring(), L"--platform", L"pc",
-                L"--name", toWide(query), L"--metadata-only"
+                toWide(executable), pending.wstring(), L"--platform", L"pc",
+                L"--name", toWide(query), L"--metadata-only", L"--workspace-identity-search"
             };
-            const auto result = runProcess(g_worker, args, 90u * 1000u,
-                &job->cancelRequested, &job->activeProcess);
-            const auto candidates = identitySearchCandidatesFromDirectory(outputDirectory);
+            const auto result = runWorkerBounded(args,90u*1000u,&job->cancelRequested,&job->activeProcess,workerCurrent);
+            if((result.exitCode==ERROR_CANCELLED&&result.output=="media-power-superseded")||!current())
+                throw std::runtime_error("media-power-superseded");
+            const auto candidates = identitySearchCandidatesFromDirectory(pending);
             const bool cancelled = job->cancelRequested.load();
             if (jobIsCurrent(g_identitySearchGenerations, job) && (result.exitCode == 0 || !candidates.empty())) {
+                fs::create_directories(custom_steam_library::ioPath(outputDirectory.parent_path()));
+                requireHostDataRootWrite(outputDirectory);
+                if(!jobIsCurrent(g_identitySearchGenerations,job))throw std::runtime_error("TASK_CANCELLED");
+                if(!current())throw std::runtime_error("media-power-superseded");
+                if(!MoveFileExW(custom_steam_library::ioPath(pending).c_str(),custom_steam_library::ioPath(outputDirectory).c_str(),MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("identity-search-publish-failed");
                 postPipelineEvent("identity-search-complete", {
                     {"executable", executable}, {"query", query},
                     {"jobId", job->jobId}, {"generation", job->generation},
@@ -10466,8 +11030,8 @@ static json startIdentitySearchTask(const json& arguments) {
     }
     return {{"jobId", job->jobId}, {"generation", job->generation}};
 }
-static bool startLibraryPipeline(bool allowFirstRunDefaults) {
-    if(!hostDataRootReadiness().ready)return false;
+static bool startLibraryPipeline(bool allowFirstRunDefaults,ScrapePower power) {
+    if(g_shuttingDown.load()||!hostDataRootReadiness().ready||!power.admitted())return false;
     bool expected = false;
     if (!g_libraryPipelineRunning.compare_exchange_strong(expected, true)) return false;
     const bool firstRunDiscovery = allowFirstRunDefaults && firstRunDefaultScanPending();
@@ -10487,15 +11051,12 @@ static bool startLibraryPipeline(bool allowFirstRunDefaults) {
                 {"drivePolicy", "fixed-only"}, {"autoAddToSteam", false}
             });
         }
-        launchHostBackgroundTask([job, firstRunDiscovery] {
+        launchHostBackgroundTask([job, firstRunDiscovery,power=std::move(power)] {
         // Directory enumeration is local work and must not turn the later
         // weak-network scrape queue into a foreground input gate.
         bool cancelled = false,scanConfirmed=false;
         try {
-            auto scanArguments = libraryScanWorkerArguments(firstRunDiscovery);
-            const auto result = runWorkerBounded(
-                scanArguments, kLocalScanWorkerTimeoutMs,
-                &job->cancelRequested, &job->activeProcess);
+            const auto result=runWorkspaceScan(firstRunDiscovery,job,power);
             if (result.exitCode != 0) {
                 if (job->cancelRequested.load()) cancelled = true;
                 else {
@@ -10512,26 +11073,29 @@ static bool startLibraryPipeline(bool allowFirstRunDefaults) {
             // visible library or any foreground input.
             if (scanConfirmed && !cancelled && !job->cancelRequested.load()) {
                 const auto scanSnapshot = workspaceSnapshot(false, json::object(), job);
-                postWorkspaceRefreshNotice("library-scan-complete", [&] { return scanSnapshot; }, {{"planPending", true}}, job);
+                postWorkspaceRefreshNotice("library-scan-complete", [&] { return scanSnapshot; }, {{"planPending", true}}, job,&power);
                 if (firstRunDiscovery) {
                     const auto rootCount = jsonArrayOr(scanSnapshot.value("config", json::object()), "roots").size();
                     postWorkspaceRefreshNotice("library-first-run-scan-complete", [&] { return scanSnapshot; },
-                        {{"rootCount", rootCount}, {"automatic", true}, {"autoAddToSteam", false}}, job);
+                        {{"rootCount", rootCount}, {"automatic", true}, {"autoAddToSteam", false}}, job,&power);
                 }
                 if (job->cancelRequested.load()) cancelled = true;
             }
             if (!cancelled && !job->cancelRequested.load()) {
-                const auto plannedSnapshot = workspaceSnapshot(true, json::object(), job);
+                const auto plannedSnapshot=workspaceSnapshot(true,json::object(),job,false,nullptr,&power);
                 if (job->cancelRequested.load()) cancelled = true;
-                else postWorkspaceRefreshNotice("library-plan-refreshed", [&] { return plannedSnapshot; }, json::object(), job);
+                else postWorkspaceRefreshNotice("library-plan-refreshed", [&] { return plannedSnapshot; }, json::object(), job,&power);
             }
             // Opening the library is the explicit first-pass trigger.  The
             // persisted scraping switch controls whether that first pass is
             // allowed; directory maintenance remains separately disabled by
             // kAutomaticLibraryMaintenanceEnabled.
             if (scanConfirmed && !cancelled && !job->cancelRequested.load() && automaticScrapingEnabled()) {
-                startScrapeQueue(false);
+                requireSteamPlanPower(&power);
+                startScrapeQueue(false,false,power);
             }
+        } catch (const SteamPlanPowerRevoked&) {
+            cancelled=true;
         } catch (const std::exception& error) {
             if (job->cancelRequested.load()) cancelled = true;
             else {
@@ -10615,11 +11179,24 @@ static void postWebMessageNoThrow(const json& message) noexcept {
     try { postWebMessage(message); } catch (...) {}
 }
 
-static void startNetworkWakeTask(uint64_t id) {
-    if(!hostDataRootReadiness().ready)return;
-    bool expected = false;
-    if (!g_networkWakeRunning.compare_exchange_strong(expected, true)) {
-        g_networkWakePending = true;
+static ScrapePower networkWakePower(std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> permit) {
+    if (!permit) return {};
+    return {[permit]{return permit->current();},[permit]{return permit->workerCurrent();},permit->publicationKey()};
+}
+
+static void startNetworkWakeTask(uint64_t id,ScrapePower power) {
+    if(g_shuttingDown.load()||!hostDataRootReadiness().ready)return;
+    if (!power.admitted()) {
+        if(id)postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","media-power-superseded"}});
+        return;
+    }
+    bool queued;
+    {
+        std::lock_guard lock(g_networkWakeMutex);
+        queued=g_networkWakeRunning.exchange(true);
+        if(queued)g_networkWakePending=std::move(power);
+    }
+    if (queued) {
         if (id != 0) {
             postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", true},
                 {"result", {{"queued", true}, {"alreadyRunning", true}}}});
@@ -10644,15 +11221,17 @@ static void startNetworkWakeTask(uint64_t id) {
     }
     postPipelineEvent("network-wake-started");
     try {
-    launchHostBackgroundTask([id, job] {
+    launchHostBackgroundTask([id, job, power=std::move(power)] {
         auto result = std::make_unique<AsyncResult>();
         bool cancelled = false;
         try {
+            requireSteamPlanPower(&power);
             const auto worker = runWorkerBounded(
-                {L"--wake-network-retries", L"--reason", L"network-restored"},
+                {L"--wake-network-retries",L"--reason",L"network-restored",L"--workspace-network-power",toWide(power.publication)},
                 kWeakNetworkWorkerTimeoutMs,
                 &job->cancelRequested,
-                &job->activeProcess);
+                &job->activeProcess,power.worker);
+            requireSteamPlanWorkerResult(&power,worker);
             cancelled = job->cancelRequested.load() ||
                 worker.output.find("TASK_CANCELLED") != std::string::npos;
             if (cancelled) {
@@ -10668,16 +11247,20 @@ static void startNetworkWakeTask(uint64_t id) {
             // background phase, so a slow Steam install cannot delay the
             // user's ability to return to the library or close the window.
             const auto immediateSnapshot = workspaceSnapshot(false, json::object(), job);
+            requireSteamPlanPower(&power);
             postPipelineEvent("network-wake-complete", {{"output", worker.output}, {"planPending", true}});
             result->message = {{"kind", "response"}, {"id", id}, {"ok", true},
                 {"result", immediateSnapshot}};
             if (!job->cancelRequested.load()) {
-                const auto refreshedSnapshot = workspaceSnapshot(true, json::object(), job);
-                if (!job->cancelRequested.load()) {
+                const auto refreshedSnapshot = workspaceSnapshot(true,json::object(),job,false,nullptr,&power);
+                if (!job->cancelRequested.load()&&power.admitted()) {
                     postWorkspaceRefreshNotice("network-plan-refreshed", [&] { return refreshedSnapshot; }, json::object(), job);
                 }
             }
             }
+        } catch (const SteamPlanPowerRevoked&) {
+            postPipelineEvent("network-wake-cancelled",{{"cancelled",true},{"reason","media-power-superseded"}});
+            result->message={{"kind","response"},{"id",id},{"ok",false},{"error","media-power-superseded"}};
         } catch (const std::exception& error) {
             if (job->cancelRequested.load()) {
                 cancelled = true;
@@ -10700,14 +11283,18 @@ static void startNetworkWakeTask(uint64_t id) {
             }
         }
         finishBackgroundJob(g_networkWakeJobs, job);
-        g_networkWakeRunning = false;
-        g_networkWakeCancelRequested = false;
         // A network-restored event can arrive while the current wake batch is
         // still replaying.  Preserve that edge-triggered request and run one
         // follow-up batch instead of silently dropping it.
-        const bool rerunPending = g_networkWakePending.exchange(false);
+        ScrapePower rerun;
+        {
+            std::lock_guard lock(g_networkWakeMutex);
+            rerun=std::exchange(g_networkWakePending,{});
+            g_networkWakeCancelRequested=false;
+            g_networkWakeRunning=false;
+        }
         enqueueWorkspaceResult(std::move(result));
-        if (rerunPending && !g_shuttingDown.load() && g_window) startNetworkWakeTask(0);
+        if (rerun.admitted()) startNetworkWakeTask(0,std::move(rerun));
     });
     } catch (...) {
         finishBackgroundJob(g_networkWakeJobs, job);
@@ -10716,19 +11303,23 @@ static void startNetworkWakeTask(uint64_t id) {
     }
 }
 
-static void startArtworkTask(uint64_t id, std::string command, json arguments) {
+static void startArtworkTask(uint64_t id, std::string command, json arguments,
+    std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> mediaPower) {
     requireHostDataRootReady();
     auto executable = jsonStringOr(arguments, "executable");
     auto key = backgroundExecutableKey(executable);
     if (key.empty()) key = "query:" + jsonStringOr(arguments, "query");
-    key += "|" + jsonStringOr(arguments, "type", "cover");
-    const auto job = beginBackgroundJob("artwork", g_artworkJobs, g_artworkGenerations, key);
+    const bool consoleDownload = command == "mediaDownloadConsoleVideo";
+    key = consoleDownload ? consoleDownloadJobKey(key) : key + "|" + jsonStringOr(arguments, "type", "cover");
+    const auto job = beginBackgroundJob("artwork", g_artworkJobs, g_artworkGenerations, key, consoleDownload);
     try {
-    launchHostBackgroundTask([id, command = std::move(command), arguments = std::move(arguments), job]() mutable {
+    launchHostBackgroundTask([id, command = std::move(command), arguments = std::move(arguments), job, mediaPower=std::move(mediaPower)]() mutable {
         auto result = std::make_unique<AsyncResult>();
         try {
             result->message = {{"kind", "response"}, {"id", id}, {"ok", true},
-                {"result", executeWorkspaceCommand(command, arguments, job)},
+                {"result", executeWorkspaceCommand(command,arguments,job,nullptr,{},
+                    [&]{return mediaPower&&mediaPower->current();},mediaPower?mediaPower->publicationKey():std::string{},
+                    [&]{return mediaPower&&mediaPower->workerCurrent();})},
                 {"jobId", job->jobId}, {"generation", job->generation}};
         } catch (const std::exception& error) {
             result->message = {{"kind", "response"}, {"id", id}, {"ok", false},
@@ -10773,31 +11364,40 @@ static bool requestTaskCancellation() {
     return requested;
 }
 
-struct WorkspaceQueuedCommand { uint64_t id;std::string command;json arguments;ULONGLONG steamPreflightDeadline=0; };
+struct WorkspaceQueuedCommand {
+    uint64_t id;std::string command;json arguments;ULONGLONG steamPreflightDeadline=0;
+    std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> mediaPower;
+};
 static std::mutex g_commandQueueMutex;
 static std::queue<WorkspaceQueuedCommand> g_commandQueue;
 static std::map<std::string,std::vector<uint64_t>> g_commitWaiters;
 static std::string steamCommitRequestKey(json arguments){arguments.erase("_nativeSteamDeadlineTick");auto directories=jsonArrayOr(arguments,"selectedGameDirectories");std::sort(directories.begin(),directories.end());arguments["selectedGameDirectories"]=std::move(directories);return arguments.dump();}
 static std::atomic<unsigned> g_acceptedWrites{0};
 static std::atomic<bool> g_closeAfterWrites{false};
-static bool retainedWorkspaceWrite(const std::string& command){return command=="saveEditor"||command=="commit"||command=="deleteFromSteam"||command=="removeGame"||command=="mediaEdit"||command=="mediaImport"||command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile";}
+static bool retainedWorkspaceWrite(const std::string& command){return shortcutLifetimeWrite(command)||command=="saveEditor"||command=="commit"||command=="deleteFromSteam"||command=="removeGame"||workspaceMediaRequiresPower(command)||workspaceEditorLocalWrite(command)||command=="mediaSelectVideo"||command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile";}
 static void steamCommitProgress(const WorkspaceQueuedCommand& item,const char* phase,const std::string& error={},size_t position=0){
     if(item.command=="commit")postPipelineEvent("steam-commit-progress",{{"directories",jsonArrayOr(item.arguments,"selectedGameDirectories")},{"phase",phase},{"error",error},{"position",position}});
 }
 
 static void beginCommand(uint64_t id, std::string command, json arguments = json::object()) {
+    const auto mediaPower=workspaceMediaCapturesPower(command,arguments)?
+        custom_steam_library::workspacePower::capture(g_launchOptions.parentPid,g_labRoot):nullptr;
     if (command == "startup") acceptWorkspaceRefreshProtocol(arguments);
     try {
         if(auto diagnostic=admitHostDataRootCommand(command)){
             postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",true},{"result",*diagnostic}});return;
         }
     } catch(const std::exception& error){postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});return;}
+    if(workspaceMediaNeedsAdmission(command)&&!mediaPower){
+        postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","media-power-superseded"}});return;
+    }
     if (command == "uiError") {
         appendUiError(arguments);
         return;
     }
     if (command == "cancelArtwork") {
-        const bool requested = cancelBackgroundJobs(g_artworkJobs);
+        // Gallery dismissal retires searches and image previews, not an accepted MP4 transfer.
+        const bool requested = cancelBackgroundJobs(g_artworkJobs, {}, true);
         postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", true}, {"result", {{"cancelled", requested}}}});
         return;
     }
@@ -10810,14 +11410,14 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
     }
     if (command == "searchArtwork" || command == "downloadArtworkCandidate" || command == "mediaSearchVideos" ||
         command == "mediaSearchConsoleVideos" || command == "mediaDownloadConsoleVideo") {
-        startArtworkTask(id, std::move(command), std::move(arguments));
+        startArtworkTask(id, std::move(command), std::move(arguments), mediaPower);
         return;
     }
     if (command == "wakeNetwork") {
         // Network recovery is event-driven background work. It must never
         // occupy the foreground command lane or make edit/save commands
         // return "已有任务正在运行" while the provider is unavailable.
-        startNetworkWakeTask(id);
+        startNetworkWakeTask(id,networkWakePower(mediaPower));
         return;
     }
     if (command == "cancelTask") {
@@ -10831,7 +11431,8 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
         // bounded worker; its result arrives later as an identity-search event.
         try {
             postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", true},
-                {"result", startIdentitySearchRequest(arguments)}});
+                {"result", startIdentitySearchRequest(arguments,[mediaPower]{return mediaPower&&mediaPower->current();},
+                    [mediaPower]{return mediaPower&&mediaPower->workerCurrent();})}});
         } catch (const std::exception& error) {
             postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", false}, {"error", error.what()}});
         } catch (...) {
@@ -10852,7 +11453,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
             postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","正在完成已提交的保存和加入任务，请稍后重新打开"}});return;
         }
         if(command=="commit"){auto [it,inserted]=g_commitWaiters.try_emplace(steamCommitRequestKey(arguments));it->second.push_back(id);if(!inserted)return;}
-        g_commandQueue.push({id,std::move(command),std::move(arguments),preflightDeadline});
+        g_commandQueue.push({id,std::move(command),std::move(arguments),preflightDeadline,mediaPower});
         if(retainedWorkspaceWrite(g_commandQueue.back().command))++g_acceptedWrites;
         steamCommitProgress(g_commandQueue.back(),"queued",{},g_commandQueue.size());
         if(g_taskRunning.exchange(true))return;
@@ -10890,7 +11491,9 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                         };
                     }
                     result->message={{"kind","response"},{"id",item.id},{"ok",true},{"result",executeWorkspaceCommand(item.command,item.arguments,nullptr,
-                        item.steamPreflightDeadline ? &result->steamReadWitness : nullptr,gameRemovalCommitted)}};
+                        item.steamPreflightDeadline ? &result->steamReadWitness : nullptr,gameRemovalCommitted,
+                        [power=item.mediaPower]{return power&&power->current();},item.mediaPower?item.mediaPower->publicationKey():std::string{},
+                        [power=item.mediaPower]{return power&&power->workerCurrent();})}};
                     result->refreshWatchers=item.command=="startup"||item.command=="setEnabled"||
                         ((item.command=="addRoot"||item.command=="removeRoot")&&
                          jsonBoolOr(result->message["result"].at("scanRootChange"),"changed",false));
@@ -11011,8 +11614,15 @@ static void refreshDirectoryWatchers() {
     }
 }
 
-static VOID CALLBACK networkChanged(PVOID, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE) {
-    if (row && row->Connected) PostMessageW(g_window, WM_WORKSPACE_NETWORK_RESTORED, 0, 0);
+static VOID CALLBACK networkChanged(PVOID context, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE) {
+    if (!row||!row->Connected||g_shuttingDown.load())return;
+    try {
+        auto power=networkWakePower(custom_steam_library::workspacePower::capture(g_launchOptions.parentPid,g_labRoot));
+        if (!power.admitted())return;
+        std::lock_guard lock(g_networkWakeMutex);
+        g_networkWakeNotification=std::move(power);
+        if(!PostMessageW(static_cast<HWND>(context),WM_WORKSPACE_NETWORK_RESTORED,0,0))g_networkWakeNotification={};
+    } catch (...) {}
 }
 
 static void dispatchWorkspaceAction(const wchar_t* action) {
@@ -11989,7 +12599,11 @@ static void handleWorkspaceNavigationCompleted(
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::editorSaveCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-editor-save-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::interactionCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-interaction-feedback"}});
     g_webviewNavigationRetries = 0;
-    g_webviewProcessRecoveries = 0;
+    if (const int recovered = g_webviewProcessRecoveries.exchange(0); recovered > 0) {
+        writeHostWarningRecord("webview-recovery-navigation-ready", 0,
+            "attempts=" + std::to_string(recovered) + " binding=" + std::to_string(g_webviewBindingEpoch.load()) +
+            " navigationId=" + std::to_string(navigationId));
+    }
     finishWorkspaceNavigationPresentation();
     if (g_updateHealthOnly) {
         if (writeUpdateHealthMarker("ready")) {
@@ -12178,11 +12792,12 @@ static void recoverWorkspaceWebView(COREWEBVIEW2_PROCESS_FAILED_KIND kind, int e
     if (g_shuttingDown.load() || !g_window || !IsWindow(g_window)) return;
     const auto detail = std::string("kind=") + std::to_string(static_cast<int>(kind)) + " exitCode=" + std::to_string(exitCode);
     if (!workspaceWebViewFailureNeedsRecovery(kind)) {
-        writeHostCrashRecord("webview-resource-process-warning", static_cast<DWORD>(exitCode), detail);
+        writeHostWarningRecord("webview-resource-process-warning", static_cast<DWORD>(exitCode), detail);
         return;
     }
-    writeHostCrashRecord("webview-main-process-recovery", static_cast<DWORD>(exitCode), detail);
     const int attempt = g_webviewProcessRecoveries.fetch_add(1) + 1;
+    writeHostWarningRecord("webview-main-process-recovery", static_cast<DWORD>(exitCode), detail +
+        " attempt=" + std::to_string(attempt) + " binding=" + std::to_string(g_webviewBindingEpoch.load()));
     if (attempt > kWebViewMaxProcessRecoveries) {
         setHostExitReason("webview-process-failed",
             std::string("kind=") + std::to_string(static_cast<int>(kind)) +
@@ -12423,12 +13038,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             } catch (...) {
                 postWebMessageNoThrow({{"kind", "event"}, {"event", "host-error"}, {"error", "宿主刷新目录监视器时发生未知异常"}});
             }
-            if (g_networkWakePending.exchange(false)) {
-                // A second network-restored signal is coalesced while the
-                // bounded retry worker is running.  Start the next attempt
-                // directly so it never re-enters the foreground command lane.
-                startNetworkWakeTask(0);
-            } else if (g_directoryDirty.load()) {
+            if (g_directoryDirty.load()) {
                 SetTimer(window, DIRECTORY_DEBOUNCE_TIMER, 2000, nullptr);
             }
             return 0;
@@ -12439,12 +13049,15 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             SetTimer(window, DIRECTORY_DEBOUNCE_TIMER, 2000, nullptr);
             postWebMessageNoThrow({{"kind", "event"}, {"event", "directory-change-detected"}});
             return 0;
-        case WM_WORKSPACE_NETWORK_RESTORED:
+        case WM_WORKSPACE_NETWORK_RESTORED: {
             if (!kAutomaticLibraryMaintenanceEnabled) return 0;
-            if (g_networkWakeRunning) g_networkWakePending = true;
-            else startNetworkWakeTask(0);
+            ScrapePower power;
+            {std::lock_guard lock(g_networkWakeMutex);power=std::exchange(g_networkWakeNotification,{});}
+            if (!power.admitted())return 0;
+            startNetworkWakeTask(0,std::move(power));
             postWebMessageNoThrow({{"kind", "event"}, {"event", "network-restored"}});
             return 0;
+        }
         case WM_WEBVIEW_PROCESS_FAILED: {
             std::unique_ptr<WorkspaceWebViewFailure> failure(
                 reinterpret_cast<WorkspaceWebViewFailure*>(lParam));
@@ -12467,7 +13080,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             }
             stopWorkspaceResultPosting(window);
             writeHostExitRecord();
-            g_networkWakePending = false;
+            {std::lock_guard lock(g_networkWakeMutex);g_networkWakePending={};g_networkWakeNotification={};}
             requestTaskCancellation();
             restoreParentWindow();
             DestroyWindow(window);
@@ -12593,12 +13206,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         try {
             const auto cleanup = runStartupTransactionCleanup();
             if (cleanup.exitCode != 0) {
-                writeHostCrashRecord("transaction-cleanup-warning", cleanup.exitCode, cleanup.output);
+                writeHostWarningRecord("transaction-cleanup-warning", cleanup.exitCode, cleanup.output);
             }
         } catch (const std::exception& error) {
-            writeHostCrashRecord("transaction-cleanup-warning", 0, error.what());
+                writeHostWarningRecord("transaction-cleanup-warning", 0, error.what());
         } catch (...) {
-            writeHostCrashRecord("transaction-cleanup-warning", 0, "事务清理启动失败");
+                writeHostWarningRecord("transaction-cleanup-warning", 0, "事务清理启动失败");
         }
     }
     if (!fs::is_directory(custom_steam_library::workspaceUiPath(g_labRoot))) {
@@ -12697,7 +13310,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // Parent mode receives semantic WM_COPYDATA actions and must not start a
     // second XInput poller. Standalone mode keeps the existing host-owned path.
     syncWorkspaceGamepadTimer();
-    if (kAutomaticLibraryMaintenanceEnabled && !g_updateHealthOnly) NotifyIpInterfaceChange(AF_UNSPEC, networkChanged, nullptr, FALSE, &g_networkNotification);
+    if (kAutomaticLibraryMaintenanceEnabled && !g_updateHealthOnly) NotifyIpInterfaceChange(AF_UNSPEC, networkChanged, g_window, FALSE, &g_networkNotification);
     initializeWebView();
 
     MSG message{};

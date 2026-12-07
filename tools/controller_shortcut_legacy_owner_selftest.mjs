@@ -123,7 +123,8 @@ static void gameOverlayStop(const char*){overlayActive=false;++overlayStops;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){++shortcutReturns;}
 static void focusPrepareIsolationBeforeShow(){}
 enum class GameOverlayAttempt {Ordinary,Begun,Refused};
-static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool){return GameOverlayAttempt::Ordinary;}
+static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool,bool& rogFse){rogFse=false;return GameOverlayAttempt::Ordinary;}
+static bool focusSummonExcludesSteamLight(const FocusTargetSnapshot&,bool){return false;}
 static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,ULONGLONG){return json::object();}
 static void ipc_emit(const char*,const json& = json::object()){}
 static void queueSummonGameRegistration(const FocusTargetSnapshot&,ULONGLONG){}
@@ -132,7 +133,7 @@ static bool focusLightNoGameQualified(ULONGLONG){return false;}
 static bool focusLightIsolationCurrent(){return false;}
 static std::atomic<bool> g_focusIsolationGameOpen{false};
 static struct {bool lightNoGame=false;} g_focusSession;
-static void bringToFront(HWND,bool){++shortcutOpens;}
+static void bringToFront(HWND,bool,bool){++shortcutOpens;}
 static bool g_mainWindowWasMaximized=false;
 static bool shortcutSummonWaitForRender(const FocusTargetSnapshot&,bool){return false;}
 static void shortcutSummonClearRenderWait(){}

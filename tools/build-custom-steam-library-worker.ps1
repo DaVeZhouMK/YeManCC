@@ -3,6 +3,7 @@ param(
   [string]$OutputDirectory = '',
   [switch]$RunSelfTests,
   [switch]$Publish,
+  [switch]$StageShortcutLauncher,
   [switch]$RecordPremainTools,
   [string]$CaptureCompilerTools = ''
 )
@@ -16,10 +17,28 @@ if (-not $firstModulePath -or $firstModulePath.TrimEnd('\') -ine $ownModules.Tri
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $PSScriptRoot 'custom_steam_library_build_guard.ps1')
 if($CaptureCompilerTools){Write-CslCompilerTools $CaptureCompilerTools;exit 0}
+if ($Publish -and $StageShortcutLauncher) { throw 'Shortcut launcher staging is private until Steam acceptance passes.' }
 if (-not $OutputDirectory) {
   $OutputDirectory = Join-Path $projectRoot '..\..\Build\CustomSteamLibrary'
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+if ($StageShortcutLauncher) {
+  $packageRoot = Join-Path $projectRoot 'CustomSteamLibrary'
+  if ($OutputDirectory.TrimEnd('\') -ieq $packageRoot -or
+      $OutputDirectory.StartsWith($packageRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Shortcut launcher staging must not write into the managed package.'
+  }
+  for ($dir = [IO.DirectoryInfo]::new($OutputDirectory); $null -ne $dir; $dir = $dir.Parent) {
+    $existing = Get-Item -LiteralPath $dir.FullName -Force -ErrorAction Ignore
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Shortcut launcher staging must not traverse a reparse point.'
+    }
+  }
+  $launcherSources = @(Get-CslShortcutLauncherSourcePaths | ForEach-Object { Get-CslStagePin (Join-Path $projectRoot $_) })
+  $launcherSourceIndex = @($launcherSources | ForEach-Object {
+    [pscustomobject]@{path=('native/custom-steam-library/' + [IO.Path]::GetFileName($_.path));sha256=$_.sha256}
+  })
+}
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $builder = Join-Path $projectRoot 'native\custom-steam-library\build_worker.bat'
 $testArgument = if ($RunSelfTests) { 'selftest' } else { '' }
@@ -39,7 +58,38 @@ $expectedExecutables = @('SteamArtworkLab.exe')
 if ($RunSelfTests) { $expectedExecutables += @('custom_steam_library_localconfig_selftest.exe','custom_steam_library_datachain_selftest.exe','custom_steam_library_artwork_tier_selftest.exe','custom_steam_library_worker_lifecycle_selftest.exe','custom_steam_library_http_transport_selftest.exe') }
 Assert-CustomSteamLibraryCompilation -ExitCode $buildExitCode -OutputLines $buildLines -CompilationDirectory $compileDirectory -ExpectedExecutables $expectedExecutables
 Assert-CustomSteamLibrarySourceIndex -ProjectRoot $projectRoot -Kind 'worker' -SourceIndex $sourceIndex
-foreach ($exe in $expectedExecutables) { Copy-Item -LiteralPath (Join-Path $compileDirectory $exe) -Destination (Join-Path $OutputDirectory $exe) -Force }
+if ($StageShortcutLauncher) {
+  foreach ($pin in $launcherSources) { Assert-CslStagePin $pin }
+  $launcherBuilder = Join-Path $projectRoot 'native/custom-steam-library/build_shortcut_lifetime_launcher.bat'
+  & $env:ComSpec /d /c "`"$launcherBuilder`" `"$compileDirectory`"" 2>&1 | Tee-Object -Variable launcherOutput
+  $launcherExitCode = $LASTEXITCODE
+  $launcherLog = Join-Path $compileDirectory 'launcher-compiler-output.log'
+  $launcherLines = @($launcherOutput | ForEach-Object { [string]$_ })
+  $launcherLines | Set-Content -LiteralPath $launcherLog -Encoding UTF8
+  $launcherName = 'YeManSteamShortcut.exe'
+  Assert-CustomSteamLibraryCompilation -ExitCode $launcherExitCode -OutputLines $launcherLines -CompilationDirectory $compileDirectory -ExpectedExecutables @($launcherName)
+  foreach ($pin in $launcherSources) { Assert-CslStagePin $pin }
+  Assert-CustomSteamLibrarySourceIndex -ProjectRoot $projectRoot -Kind 'worker' -SourceIndex $sourceIndex
+  $expectedExecutables += $launcherName
+}
+foreach ($exe in $expectedExecutables) {
+  $destination = Join-Path $OutputDirectory $exe
+  if ($StageShortcutLauncher) {
+    [IO.File]::Copy((Join-Path $compileDirectory $exe), $destination, $false)
+  } else {
+    Copy-Item -LiteralPath (Join-Path $compileDirectory $exe) -Destination $destination -Force
+  }
+}
+if ($StageShortcutLauncher) {
+  $builtLauncher = Get-CslStagePin (Join-Path $compileDirectory $launcherName)
+  $stagedLauncher = Get-CslStagePin (Join-Path $OutputDirectory $launcherName)
+  if ($builtLauncher.sha256 -cne $stagedLauncher.sha256) { throw 'Staged shortcut launcher differs from compiler output.' }
+  Write-CslStageJson (Join-Path $OutputDirectory 'SHORTCUT-LAUNCHER-STAGE.json') ([ordered]@{
+    schema = 2; kind = 'CSL_PRIVATE_SHORTCUT_LAUNCHER_STAGE'; sources = @($launcherSources); sourceIndex = $launcherSourceIndex;
+    launcher = $stagedLauncher; worker = (Get-CslStagePin (Join-Path $OutputDirectory 'SteamArtworkLab.exe'));
+    compilerLog = (Get-CslStagePin $launcherLog)
+  })
+}
 if($RecordPremainTools){
   $before=Get-Content -LiteralPath (Join-Path $compileDirectory 'compiler-tools-before.json') -Raw -Encoding UTF8|ConvertFrom-Json
   $after=Get-Content -LiteralPath (Join-Path $compileDirectory 'compiler-tools-after.json') -Raw -Encoding UTF8|ConvertFrom-Json
@@ -84,6 +134,7 @@ if ($Publish) {
   $packageRoot = Join-Path $projectRoot 'CustomSteamLibrary'
   $manifestPath = Join-Path $packageRoot 'package-manifest.json'
   $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-CslShortcutLauncherBuild -ProjectRoot $projectRoot -PackageRoot $packageRoot -Manifest $manifest
   # Fresh child builds must inherit the active mainline release, not a stale source manifest.
   $releaseVersion = Get-Content -LiteralPath (Join-Path $projectRoot 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if ([string]$releaseVersion.version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Invalid mainline version for child package' }
@@ -96,6 +147,7 @@ if ($Publish) {
   $entry[0].bytes = [int64](Get-Item -LiteralPath $builtWorker).Length
   $entry[0].sha256 = $hash
   foreach ($file in @($manifest.fileIndex)) {
+    if ($file.path -ceq $manifest.shortcutLifetimeLauncher) { continue }
     $path = [IO.Path]::GetFullPath((Join-Path $packageRoot ([string]$file.path)))
     if (-not $path.StartsWith($packageRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Manifest path escaped canonical child package' }
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Managed child file missing: $path" }

@@ -28,19 +28,21 @@ class StartupLaunchEvidence final {
     const std::string at_;
     const std::string sourcePath_;
     const std::string exactLine_;
+    const bool historyPinOnly_;
+    const ULONGLONG capturedAt_=GetTickCount64();
 
     StartupLaunchEvidence(TrackerSteamReceipt steam,
         std::shared_ptr<const std::atomic<bool>> epoch,
         std::shared_ptr<const ProcessObjectEvidence> launcher,
         std::uint64_t sourceRevision, std::uint32_t appid,
         std::uint64_t fullGameId, unsigned line, std::string at,
-        std::string sourcePath, std::string exactLine)
+        std::string sourcePath, std::string exactLine, bool historyPinOnly=false)
         : steam_(std::move(steam)), epoch_(std::move(epoch)),
           retained_(std::make_shared<std::atomic<bool>>(true)),
           launcher_(std::move(launcher)), sourceRevision_(sourceRevision),
           appid_(appid), fullGameId_(fullGameId), line_(line),
           at_(std::move(at)), sourcePath_(std::move(sourcePath)),
-          exactLine_(std::move(exactLine)) {}
+          exactLine_(std::move(exactLine)), historyPinOnly_(historyPinOnly) {}
 public:
     StartupLaunchEvidence(const StartupLaunchEvidence&) = delete;
     StartupLaunchEvidence& operator=(const StartupLaunchEvidence&) = delete;
@@ -56,7 +58,8 @@ public:
     const std::string& exactLine() const noexcept { return exactLine_; }
     bool sourceEpochRetained() const noexcept {
         return epoch_ && epoch_->load(std::memory_order_acquire) &&
-            retained_ && retained_->load(std::memory_order_acquire);
+            retained_ && retained_->load(std::memory_order_acquire) &&
+            (!historyPinOnly_||GetTickCount64()-capturedAt_<15000);
     }
 };
 
@@ -98,5 +101,8 @@ struct StartupLaunchCapture {
     Status status = Status::Unavailable;
     std::uint64_t sourceRevision = 0;
     unsigned considered = 0, captured = 0, reused = 0, retained = 0;
+    // First refused source row only. IDs and errors here are for correlation.
+    DWORD rejectedPid = 0, openError = 0;
+    const char* rejection = nullptr;
 };
 } // namespace ymcc::steamgamefacts

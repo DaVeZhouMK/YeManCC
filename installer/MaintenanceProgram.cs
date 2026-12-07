@@ -14,7 +14,7 @@ namespace YeMan.Setup {
    if (args.Length != 0 && !quiet) return 2;
    try {
     if (!Native.IsAdmin) throw new UnauthorizedAccessException("需要管理员权限来卸载 YeManCC。");
-    if (!quiet && MessageBox.Show("卸载 YeManCC？将保留个人配置和共享组件。", "YeManCC 野蛮系统控制中心", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return 1602;
+    if (!quiet && MessageBox.Show("卸载 YeManCC？将保留个人配置、共享组件和 Steam 快捷方式可能仍在使用的启动入口。", "YeManCC 野蛮系统控制中心", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return 1602;
     using (var mutex = new Mutex(false, MaintenanceRegistration.MutexName)) {
      bool acquired;
      try { acquired = mutex.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
@@ -64,6 +64,13 @@ namespace YeMan.Setup {
    catch (Exception e) { (required ? result.Errors : result.Warnings).Add(name + "：" + e.Message); }
   }
 
+  internal static bool RetainSteamShortcutLauncher(string root, ISet<string> files) {
+   // Steam cards can point here from other Windows profiles. This standalone
+   // entry does not require the YMCC core and must outlive its consumers.
+   return files.Remove(MaintenanceRegistration.SteamShortcutImage) &&
+    File.Exists(Path.Combine(root,MaintenanceRegistration.SteamShortcutImage));
+  }
+
   internal RemovalResult Run() {
    var files = new HashSet<string>(Core, StringComparer.OrdinalIgnoreCase);
    Step("随包程序清单不可用", false, () => { foreach (var name in MaintenanceRegistration.BundledPaths()) files.Add(name); });
@@ -71,6 +78,9 @@ namespace YeMan.Setup {
     foreach (var name in MaintenanceRegistration.ReadInventory().Files)
      Step("一项程序清单无效", false, () => files.Add(MaintenanceRegistration.ProgramPath(name)));
    });
+   Config.ExcludeUserSettingsPaths(files);
+   if (RetainSteamShortcutLauncher(Root,files))
+    result.Warnings.Add("已保留 Steam 快捷方式启动入口。还原引用它的 Steam 卡片后，才可移除该入口。");
    Step("计划任务", true, RemoveTasks);
    Step("登录启动项", true, RemoveRegistryStartup);
    Step("关闭 YeManCC", true, () => InstalledProcesses.Close(Root, true, s => {

@@ -93,16 +93,24 @@ export function readBudgetWorker(file,nonce,{coreRoot,repoRoot}){
 }
 export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budgetMs=MAX_WALL_BUDGET_MS,powershell='pwsh.exe',outDir,command,additionalInputs=[]}={}){
  const started=performance.now();validateWallBudget(budgetMs);const deadline=started+budgetMs;
+ const originalDomain=command!==undefined;
+ if(originalDomain&&(!command||typeof command.executable!=='string'||!path.isAbsolute(command.executable)||!Array.isArray(command.args)||command.args.some(a=>typeof a!=='string'||a.includes('\0'))||!Array.isArray(command.sourceInputs)||command.sourceInputs.length===0))throw Error('OWNED_COMMAND_INVALID');
  const parent=path.resolve(outDir??path.join(coreRoot,'Evidence/Build/optimized'));
  if(!inside(coreRoot,parent))throw Error('OPTIMIZATION_EVIDENCE_MUST_STAY_IN_CORE');
  let cursor=parent;while(!fs.existsSync(cursor))cursor=path.dirname(cursor);
  if(!inside(fs.realpathSync(coreRoot),fs.realpathSync(cursor)))throw Error('OPTIMIZATION_EVIDENCE_ESCAPE');
  const {runDir}=makeRunDirectory(parent),cleanupReserveMs=Math.min(120000,Math.max(250,Math.floor(budgetMs/10)));
  const context={schemaVersion:1,kind:'ymcc-fixture-wall-budget',nonce:crypto.randomBytes(24).toString('hex'),repoRoot,runDir,args,budgetMs,cleanupReserveMs,deadlineEpochMs:Date.now()+Math.max(1,Math.floor(budgetMs-(performance.now()-started)))};
+ const childDeadline=context.deadlineEpochMs-cleanupReserveMs-Math.min(1000,cleanupReserveMs);
+ const caseDeadlineName='YMCC_SIM_CASE_DEADLINE_EPOCH_MS';
+ if(originalDomain&&command.forwardCaseDeadline===true){
+  const inherited=process.env[caseDeadlineName];
+  const valid=inherited!==undefined&&/^[1-9]\d*$/.test(inherited)&&Number.isSafeInteger(Number(inherited));
+  context.caseDeadlineForwarding={status:inherited===undefined?'derived':valid?'clamped':'invalid-inherited',guardBoundEpochMs:childDeadline,
+   requestedEpochMs:valid?Number(inherited):null,effectiveEpochMs:inherited===undefined?childDeadline:valid?Math.min(Number(inherited),childDeadline):null};
+ }
  const contextFile=path.join(runDir,'budget-context.json'),argumentsFile=path.join(runDir,'budget-arguments.json'),guardReceipt=path.join(runDir,'owned-job.json');
  const helper=path.join(repoRoot,'tools/ymcc_sim/global/host-process.ps1');
- const originalDomain=command!==undefined;
- if(originalDomain&&(!command||!path.isAbsolute(command.executable)||!Array.isArray(command.args)||command.args.some(a=>typeof a!=='string'||a.includes('\0'))||!Array.isArray(command.sourceInputs)||command.sourceInputs.length===0))throw Error('OWNED_COMMAND_INVALID');
  const sourceFiles=[...new Set([helper,...additionalInputs,...(originalDomain?command.sourceInputs:[workerEntry]),fileURLToPath(import.meta.url),path.join(repoRoot,'tools/ymcc_sim/global/runner.mjs')])];
  const executable=originalDomain?command.executable:process.execPath;
  const recordingErrors=[],unpersistedRecords=[];
@@ -132,9 +140,18 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
   return finishRecording(result);
  }
  const pre=scanSourceIdentity(sourceFiles,deadline),sourcePins=pre.pins;
+ const expectedPins=originalDomain?command.expectedSourcePins:undefined;
+ let admissionDrift=[];
+ if(expectedPins!==undefined){
+  if(!Array.isArray(expectedPins)||expectedPins.some(row=>!row||typeof row.path!=='string'||!path.isAbsolute(row.path)||!/^[a-f0-9]{64}$/.test(row.sha256)))throw Error('OWNED_COMMAND_EXPECTED_PINS_INVALID');
+  const key=file=>process.platform==='win32'?path.resolve(file).toLowerCase():path.resolve(file);
+  const observed=new Map(sourcePins.map(row=>[key(row.path),row.sha256]));
+  admissionDrift=expectedPins.filter(row=>observed.get(key(row.path))!==row.sha256).map(row=>({path:row.path,sha256:row.sha256,actual:observed.get(key(row.path))??null}));
+ }
  const timeoutPhase=pre.metadata.timedOut?'source-identity-pre':performance.now()>=deadline-cleanupReserveMs?'worker-admission':null;
- if(timeoutPhase||!pre.metadata.complete){
+ if(timeoutPhase||!pre.metadata.complete||admissionDrift.length){
   const result={schemaVersion:1,status:timeoutPhase?'TIMEOUT':'INCOMPLETE_IDENTITY_READ',runDir,budgetMs,cleanupReserveMs,wallMs:performance.now()-started,exitCode:timeoutPhase?124:10,processExitCode:null,processStarted:false,launchError:null,timedOut:timeoutPhase!==null,timeoutPhase,ownedJob:null,ownedJobVerified:false,resourceZeroVerified:false,sourcePins,sourceDrift:[],sourceReadErrors:pre.readErrors,sourceIdentity:{status:'INCOMPLETE',pre:pre.metadata,post:null},sourceClosureComplete:false,sourceIdentityScope:'Wrapper, guard, runner and explicitly supplied entry/additional inputs only; transitive worker/domain closure is not established here',workerStatus:null,workerEvidenceError:null,workerActualPassedThisRun:null,partialEvidencePreserved:true,actualPassedThisRun:null,scope:originalDomain?'original-domain':'optimized-adapters',fixtureScope:'Original selected adapters/domain only; process exit and deadline are not acceptance',fullProductAcceptance:false};
+  if(!timeoutPhase&&pre.metadata.complete&&admissionDrift.length){result.status='INCOMPLETE_IDENTITY_DRIFT';result.sourceIdentity.status='DRIFT';result.sourceDrift=admissionDrift;}
   const completed=finishRecording(result);
   console.log(JSON.stringify({status:result.status,runDir,budgetMs,wallMs:result.wallMs,deadlineEnforced:false}));
   return completed;
@@ -142,7 +159,10 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  const globalEntry=path.join(repoRoot,'tools/ymcc_sim/global/cli.mjs');
  const guardedGlobal=originalDomain&&(command.legacyGlobalDispatch===true||
   (command.args[0]&&path.relative(globalEntry,path.resolve(repoRoot,command.args[0]))===''));
- const env=guardedGlobal?{...process.env,YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS:String(context.deadlineEpochMs-cleanupReserveMs-Math.min(1000,cleanupReserveMs))}:process.env;
+ const forwarding=context.caseDeadlineForwarding;
+ const env=guardedGlobal||forwarding?{...process.env}:process.env;
+ if(guardedGlobal)env.YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS=String(childDeadline);
+ if(forwarding?.effectiveEpochMs!=null)env[caseDeadlineName]=String(forwarding.effectiveEpochMs);
  const processResult=await runProcess(powershell,['-NoLogo','-NoProfile','-NonInteractive','-File',helper,'-ProgramPath',executable,'-ArgumentsPath',argumentsFile,'-DeadlineEpochMs',String(context.deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs),'-DeadlineReceiptPath',guardReceipt],{cwd:repoRoot,env,timeoutMs:Math.max(1,Math.floor(budgetMs-(performance.now()-started))),boundTimedOutOutput:true});
  record(path.join(runDir,'budget.stdout.log'),processResult.stdout??'','captured-stdout');record(path.join(runDir,'budget.stderr.log'),processResult.stderr??'','captured-stderr');
  const guardRecordingDiagnostic=readGuardRecordingDiagnostic(processResult);
@@ -202,10 +222,23 @@ export async function runLegacyRequest(request,{repoRoot=path.resolve(import.met
  const selected=validateLegacyRequest(request,repoRoot);
  return runWithWallBudget(request.arguments,{repoRoot,coreRoot,budgetMs:selected.budgetMs,powershell:'pwsh.exe',outDir:path.join(coreRoot,'Evidence/Build/budget-'+request.domain),command:selected.command});
 }
+export async function readLegacyRequest(input,{timeoutMs=10000}={}){
+ const chunks=[];let bytes=0,timer;
+ const readInput=async()=>{
+  for await(const chunk of input){
+   const buffer=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+   bytes+=buffer.length;
+   if(bytes>256*1024)throw Error('LEGACY_BUDGET_REQUEST_TOO_LARGE');
+   chunks.push(buffer);
+  }
+  return JSON.parse(Buffer.concat(chunks,bytes).toString('utf8').replace(/^\uFEFF/,''));
+ };
+ try{return await Promise.race([readInput(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('LEGACY_BUDGET_REQUEST_TIMEOUT')),timeoutMs);})]);}
+ finally{clearTimeout(timer);input.destroy();}
+}
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  Promise.resolve().then(async()=>{
   if(process.argv.length!==3||process.argv[2]!=='--legacy-request-stdin')throw Error('LEGACY_BUDGET_STDIN_REQUEST_REQUIRED');
-  const requestText=fs.readFileSync(0,'utf8');if(Buffer.byteLength(requestText)>256*1024)throw Error('LEGACY_BUDGET_REQUEST_TOO_LARGE');
-  return (await runLegacyRequest(JSON.parse(requestText.replace(/^\uFEFF/,'')))).exitCode;
+  return (await runLegacyRequest(await readLegacyRequest(process.stdin))).exitCode;
  }).then(code=>process.exitCode=code).catch(error=>{console.error('YMCC_EXECUTION_BUDGET_ERROR '+error.message);process.exitCode=3;});
 }

@@ -291,10 +291,19 @@ int wmain(int argc,wchar_t** argv) {
         }
         const auto restoreAt=GetTickCount64();
         while((IsIconic(target)||GetForegroundWindow()!=target)&&GetTickCount64()-restoreAt<1000){pump();Sleep(10);}
-        const bool restored=restoreWasMinimized&&!IsIconic(target)&&(IsZoomed(target)!=FALSE)==maximized&&(forceOnly||
-            (focusCalls==1&&pauseLandingRequests==1&&focusWhileMainMinimized&&GetForegroundWindow()==target));
+        const bool targetMinimized=IsIconic(target)!=FALSE;
+        const bool targetMaximized=IsZoomed(target)!=FALSE;
+        const bool targetForeground=GetForegroundWindow()==target;
+        const bool restored=restoreWasMinimized&&!targetMinimized&&targetMaximized==maximized&&(forceOnly||
+            (focusCalls==1&&pauseLandingRequests==1&&focusWhileMainMinimized&&targetForeground));
         std::cout<<(restored?"PASS ":"FAIL ")<<"resume handoff hides its owner before restoring the minimized owned window"
-            <<" foreground="<<(GetForegroundWindow()==target)<<"\n";
+            <<" foreground="<<targetForeground<<"\n";
+        if(!restored)std::cout<<"RESUME_HANDOFF_STATE wasMinimized="<<restoreWasMinimized
+            <<" targetMinimized="<<targetMinimized<<" targetMaximized="<<targetMaximized
+            <<" expectedMaximized="<<maximized<<" focusCalls="<<focusCalls
+            <<" pauseLandingRequests="<<pauseLandingRequests<<" focusWhileMainMinimized="<<focusWhileMainMinimized
+            <<" rejectedPosts="<<rejectedQuickPosts<<" rejectedTimers="<<rejectedQuickTimers
+            <<" postDeferred="<<g_quickGamePostDeferred<<" retryAt="<<g_quickGameWindowRetryAt<<"\n";
         ok=ok&&restored;
         if(retiredResumeCarrier)
             std::cout<<(restored?"PASS ":"FAIL ")<<"automatically retired carrier does not drop resume focus\n";

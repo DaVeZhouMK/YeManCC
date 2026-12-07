@@ -117,6 +117,27 @@ internal static class Program
         }
     }
 
+    internal static void WriteHostInstanceStarted(HostDiagnosticLog diagnostics, HostOptions options,
+        string credentialSource, bool credentialFormatOk)
+    {
+        diagnostics.Write("host.instance-started", new
+        {
+            options.Port,
+            options.RealBackend,
+            parentPid = options.ParentPid,
+            parentProcess = options.ParentProcessName,
+            parentStartTimeUtc = HostDiagnosticLog.ParentStartTimeUtc(options.ParentPid ?? 0),
+            credentialSource,
+            credentialVersionId = HostDiagnosticLog.CredentialVersionId(options.SessionToken),
+            credentialLength = options.SessionToken?.Length ?? 0,
+            credentialFormatOk,
+            instanceIdentityIsNotCredential = true,
+            credentialIsNotInstanceIdentity = true,
+            // Loaded module only; no assembly path, file access or payload hashing on this lane.
+            loadedHostMvidGuidBytesHexV1 = Convert.ToHexString(typeof(Program).Module.ModuleVersionId.ToByteArray()).ToLowerInvariant(),
+        });
+    }
+
     public static async Task<int> Main(string[] args)
     {
         YeManCC.ProcessEfficiency.ApplyCurrentProcessOnce();
@@ -230,20 +251,7 @@ internal static class Program
         var credentialSource = string.IsNullOrWhiteSpace(options.SessionTokenPath) ? "argument" : "file";
         var credentialFormatOk = options.SessionToken is { Length: 64 } candidate &&
             candidate.All(Uri.IsHexDigit);
-        diagnostics.Write("host.instance-started", new
-        {
-            options.Port,
-            options.RealBackend,
-            parentPid = options.ParentPid,
-            parentProcess = options.ParentProcessName,
-            parentStartTimeUtc = HostDiagnosticLog.ParentStartTimeUtc(options.ParentPid ?? 0),
-            credentialSource,
-            credentialVersionId = HostDiagnosticLog.CredentialVersionId(options.SessionToken),
-            credentialLength = options.SessionToken?.Length ?? 0,
-            credentialFormatOk,
-            instanceIdentityIsNotCredential = true,
-            credentialIsNotInstanceIdentity = true,
-        });
+        WriteHostInstanceStarted(diagnostics, options, credentialSource, credentialFormatOk);
         diagnostics.Write("auth.credential-loaded", new
         {
             credentialSource,
@@ -1419,6 +1427,7 @@ internal sealed class HostDiagnosticLog
         "hc.fan-dispatch-failure-retired",
         "hc.fan-dispatch-cancelled",
         "hc-operation.write-cancelled",
+        "hc-operation.timeout", // Started STA call exceeded its budget; not repeated admission refusals.
         "hc-abandoned-device-open.detected", // First observation per detected episode, not every sample.
         "temperature.monitor-stale-retired",
         "hc.timeout-returned-retired",
@@ -1757,6 +1766,7 @@ internal sealed class HostDiagnosticLog
         catch { /* Diagnostics must not affect a completed control request. */ }
     }
 
+    internal const string HeartbeatVerificationOperation = "heartbeat-session-verify";
     private long staOperationPayloadsMaterialized;
     internal long StaOperationPayloadsMaterializedForSelfTest => Interlocked.Read(ref staOperationPayloadsMaterialized);
 
@@ -1770,16 +1780,25 @@ internal sealed class HostDiagnosticLog
             bool? gateEnabledHint = null;
             if (!SelfTestCaptureEnabled)
             {
+                // Routine heartbeat disk evidence is terminal-only. The caller's
+                // timeout event and all terminal errors/late returns are unchanged.
+                if (beginning && operation == HeartbeatVerificationOperation) return;
                 lock (gate) gateEnabledHint = IsGateEnabledUnlocked();
                 if (gateEnabledHint != true) return;
             }
+            // HC readiness uses reflection. Log the actual heartbeat failure,
+            // without changing the exception observed by the caller.
+            if (!beginning && operation == HeartbeatVerificationOperation)
+                while (failure is TargetInvocationException { InnerException: { } cause }) failure = cause;
             Interlocked.Increment(ref staOperationPayloadsMaterialized);
             object details = beginning ? new { operation, phase } : new
             {
                 operation, phase, timedOut,
                 error = failure is null ? null : $"{failure.GetType().Name}: {failure.Message}",
             };
-            WriteCore(beginning ? "hc-operation.begin" : "hc-operation.return", details, gateEnabledHint);
+            WriteCore(beginning ? "hc-operation.begin" : "hc-operation.return", details, gateEnabledHint,
+                compactHeartbeatReturn: !beginning && operation == HeartbeatVerificationOperation &&
+                    phase is null && !timedOut && failure is null);
         }
         catch { /* Diagnostic failures cannot change the admitted operation. */ }
     }
@@ -1802,7 +1821,7 @@ internal sealed class HostDiagnosticLog
         internal object? Snapshot() => count == 0 ? null : new { count, lastStage, lastHResult };
     }
 
-    private void WriteCore(string eventName, object? details, bool? gateEnabledHint)
+    private void WriteCore(string eventName, object? details, bool? gateEnabledHint, bool compactHeartbeatReturn = false)
     {
         try
         {
@@ -1881,6 +1900,21 @@ internal sealed class HostDiagnosticLog
                 var error = Evidence(detailElement, "error");
                 var timeout = Evidence(detailElement, "timeout");
                 var generation = Evidence(detailElement, "generation");
+                var compactPowerEnvelope = gateFreeFault && (eventName is "oem.power-boundary" or
+                    "power.remote-resource-settlement" or "power.suspend-preclose-release-decision" or
+                    "power.resume-placeholder-lease-created" or "power.resume-placeholder-lease-revoked");
+                var compactPollingReply = eventName == "api.request-success" && details is ApiRequestSuccessDetails reply &&
+                    (reply is { Method: "GET", Path: "/api/state" } or { Method: "POST", Path: "/api/heartbeat" }) &&
+                    !string.IsNullOrEmpty(reply.RequestId) && reply.State is not null &&
+                    reply.HttpStatus == 200 && double.IsFinite(reply.DurationMs) && reply.DurationMs >= 0;
+                var compactEnvelope = (compactPowerEnvelope ||
+                    (!gateFreeFault && (eventName == "host.runtime-sample" || compactHeartbeatReturn || compactPollingReply))) &&
+                    source == "not-observed" && phase == "not-observed" && deviceType == "not-observed" &&
+                    sku == "not-observed" && provider == "not-observed" && protocolResult == "not-observed" &&
+                    transportResult == "not-observed" && callbackResult == "not-observed" && readback == "not-observed" &&
+                    readbackMatch == "not-observed" && physicalObservation == "not-observed" && physicalWindow == "not-observed" &&
+                    owner == "not-observed" && ownerPid == "not-observed" && generation == "not-observed" &&
+                    error == "not-observed" && timeout == "not-observed";
                 // Snapshot only after a file failure. The capture precedes both sink attempts.
                 var writeFailures = writeFailureEvidencePending ? new
                 {
@@ -1900,24 +1934,25 @@ internal sealed class HostDiagnosticLog
                     timestampUtc,
                     timestampLocal = timestampUtc.ToLocalTime(),
                     eventName,
-                    source,
-                    phase,
+                    runtimeEnvelopeDefaultsV1 = compactEnvelope ? (int?)1 : null,
+                    source = compactEnvelope ? null : source,
+                    phase = compactEnvelope ? null : phase,
                     operation = operation == "not-observed" ? eventName : operation,
-                    deviceType,
-                    sku,
-                    provider,
-                    protocolResult,
-                    transportResult,
-                    callbackResult,
-                    readback,
-                    readbackMatch,
-                    physicalObservation,
-                    physicalWindow,
-                    owner,
-                    ownerPid,
-                    generation,
-                    error,
-                    timeout,
+                    deviceType = compactEnvelope ? null : deviceType,
+                    sku = compactEnvelope ? null : sku,
+                    provider = compactEnvelope ? null : provider,
+                    protocolResult = compactEnvelope ? null : protocolResult,
+                    transportResult = compactEnvelope ? null : transportResult,
+                    callbackResult = compactEnvelope ? null : callbackResult,
+                    readback = compactEnvelope ? null : readback,
+                    readbackMatch = compactEnvelope ? null : readbackMatch,
+                    physicalObservation = compactEnvelope ? null : physicalObservation,
+                    physicalWindow = compactEnvelope ? null : physicalWindow,
+                    owner = compactEnvelope ? null : owner,
+                    ownerPid = compactEnvelope ? null : ownerPid,
+                    generation = compactEnvelope ? null : generation,
+                    error = compactEnvelope ? null : error,
+                    timeout = compactEnvelope ? null : timeout,
                     context,
                     details = (object?)detailElement ?? new { },
                     logWriteFailureEvidence = writeFailures,
@@ -5059,9 +5094,11 @@ internal sealed partial class RealHcBackend : IDisposable
             }
             try { Diagnostic?.Invoke(boundaryEvent, new { repeatCount, state = "entered", timeWithOffset = DateTimeOffset.Now.ToString("O"), monotonicTick = began, metadata }); } catch { }
             return new SafePowerObservationScope(() => {
+                var endedAt = DateTimeOffset.Now.ToString("O");
+                var ended = Environment.TickCount64;
                 Diagnostic?.Invoke(boundaryEvent, new {
-                    repeatCount, state = "scope-ended", timeWithOffset = DateTimeOffset.Now.ToString("O"), monotonicTick = Environment.TickCount64,
-                    durationMs = Math.Max(0, Environment.TickCount64 - began), metadata,
+                    repeatCount, state = "scope-ended", timeWithOffset = endedAt, monotonicTick = ended,
+                    durationMs = Math.Max(0, ended - began), metadata,
                     outcome = "not-observed-use-existing-Host-result-events", leafEvidence = "not-observed" });
                 if (repeated && repeatCount % 32 == 0)
                     Diagnostic?.Invoke("oem.power-boundary-summary", new { firstSeen, lastSeen = Environment.TickCount64,
@@ -6969,7 +7006,7 @@ internal sealed partial class RealHcBackend : IDisposable
     {
         // FAN-931 P0：心跳驱动的 STA 校验调用次数（P2A 的判定依据之一）。
         Interlocked.Increment(ref FanPerfCounters.StaVerifyRequests);
-        OnStaPowerBounded(heartbeatVerificationWork, "heartbeat-session-verify");
+        OnStaPowerBounded(heartbeatVerificationWork, HostDiagnosticLog.HeartbeatVerificationOperation);
     }
 
     private void VerifyActiveCurveSessionCore()
@@ -15189,10 +15226,11 @@ internal sealed partial class FanHostEngine : IDisposable
                 // EC, WMI or ACPI read result.
                 realBackend?.VerifyActiveCurveSession();
             }
-            catch (FanApiException ex) when (ex.Code == "HC_OPERATION_BUSY")
+            catch (FanApiException ex) when (ex.Code == "HC_OPERATION_BUSY" || ex.FailureOrigin == FanPowerFailureOrigin.PublicAdmission)
             {
-                // Admission exhausted, not device failure: preserve current
-                // control/lease and return an honest unexecuted request.
+                // No lease extension and no fault recovery on an unconfirmed
+                // power admission or busy STA. Only the device failure path
+                // may invalidate the hardware session here.
                 throw;
             }
             catch (Exception ex)

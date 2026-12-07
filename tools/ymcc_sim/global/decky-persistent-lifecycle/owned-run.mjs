@@ -8,7 +8,8 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
-import {OWNED_ID,OWNED_SOURCES,OWNED_INPUTS,ownedToolDeclaration} from './owned-adapter.mjs';
+import {OWNED_ID,OWNED_SOURCES,OWNED_INPUTS,ownedToolDeclaration,standaloneOwnedToolDeclaration} from './owned-adapter.mjs';
+import {startOwnedRawProducer} from './raw-owned-producer.mjs';
 
 // Reviewed registration/result pairs from the unchanged original native producer.
 // Added source cases require review; counts derive from this single contract.
@@ -155,7 +156,8 @@ export function originalManagedBackendConsumer(source){
 
 const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 const pin=file=>({path:file,sha256:sha(fs.readFileSync(file))});
-const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+const parseReceipt=bytes=>JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
+const read=file=>parseReceipt(fs.readFileSync(file));
 const key=file=>path.resolve(file).toLowerCase();
 const within=(root,file)=>key(file).startsWith(key(root)+path.sep);
 // The legacy25/7 aggregation consumes six named observations. Execute the
@@ -231,23 +233,32 @@ export function sameRunOriginal(out,repo){
  if(path.basename(out)!=='decky-owned-runtime-lifecycle')return null;
  const casesRoot=path.resolve(out,'../..');if(path.basename(casesRoot)!=='cases')return null;
  const parentFile=path.join(casesRoot,'plugins.decky-persistent-lifecycle/decky-persistent-lifecycle/result.json');if(!fs.existsSync(parentFile))return null;
- const parent=read(parentFile);assert.equal(parent.id,'plugins.decky-persistent-lifecycle','SAME_RUN_PARENT_ID');
+ const parentBytes=fs.readFileSync(parentFile),parent=parseReceipt(parentBytes);assert.equal(parent.id,'plugins.decky-persistent-lifecycle','SAME_RUN_PARENT_ID');
  assert.equal(parent.metadataIntegrity,true,'SAME_RUN_METADATA_INTEGRITY_REQUIRED');assert.equal(parent.metadataEvidence?.length,6,'SAME_RUN_METADATA_SET_REQUIRED');const metadataNames=new Set(['SOURCE-PINS.json','TOOL-PINS.json','REGRESSION-COVERAGE.json','LEGACY-TYPED-MIGRATION.json','RAW-EVIDENCE.json','HISTORY.json']);for(const row of parent.metadataEvidence){assert(metadataNames.delete(path.basename(row.path))&&within(path.dirname(parentFile),row.path),'SAME_RUN_METADATA_IDENTITY');assert.equal(pin(row.path).sha256,row.sha256,'SAME_RUN_METADATA_CHANGED');}assert.equal(metadataNames.size,0,'SAME_RUN_METADATA_MISSING');
- for(const relative of OWNED_INPUTS)assert.equal(parent.sourceHashes?.[relative],pin(path.join(repo,relative)).sha256,'SAME_RUN_PARENT_SOURCE_CHANGED:'+relative);
- const childFile=path.join(parent.childEvidence,'result.json'),binding=parent.rawEvidence?.find(row=>key(row.path)===key(childFile));assert(binding,'SAME_RUN_CURRENT_CHILD_NOT_BOUND');assert.equal(pin(childFile).sha256,binding.sha256,'SAME_RUN_CURRENT_CHILD_CHANGED');
- const child=read(childFile);assert.equal(child.id,'plugins.decky-current-parent-migration');assert.equal(child.sourceUnchanged,true);assert.equal(child.toolsUnchanged,true);
- const sourceMap=new Map(child.sourceInputs.map(row=>[row.path,row.sha256]));for(const relative of OWNED_INPUTS)assert.equal(sourceMap.get(relative),pin(path.join(repo,relative)).sha256,'SAME_RUN_CHILD_SOURCE_CHANGED:'+relative);
+ const currentSources=new Map();
+ for(const relative of OWNED_INPUTS){
+  const sha256=pin(path.join(repo,relative)).sha256;
+  assert.equal(parent.sourceHashes?.[relative],sha256,'SAME_RUN_PARENT_SOURCE_CHANGED:'+relative);
+  currentSources.set(relative,sha256);
+ }
+ const childFile=path.join(parent.childEvidence,'result.json'),binding=parent.rawEvidence?.find(row=>key(row.path)===key(childFile));assert(binding,'SAME_RUN_CURRENT_CHILD_NOT_BOUND');
+ const childBytes=fs.readFileSync(childFile),childPin={path:childFile,sha256:sha(childBytes)};assert.equal(childPin.sha256,binding.sha256,'SAME_RUN_CURRENT_CHILD_CHANGED');
+ const child=parseReceipt(childBytes);assert.equal(child.id,'plugins.decky-current-parent-migration');assert.equal(child.sourceUnchanged,true);assert.equal(child.toolsUnchanged,true);
+ const sourceMap=new Map(child.sourceInputs.map(row=>[row.path,row.sha256]));for(const [relative,sha256] of currentSources)assert.equal(sourceMap.get(relative),sha256,'SAME_RUN_CHILD_SOURCE_CHANGED:'+relative);
  const execution=child.executions?.find(row=>row.id==='original-typed');assert(execution,'SAME_RUN_ORIGINAL_PROCESS_MISSING');
  const original=execution.arguments?.[1];assert(typeof original==='string'&&within(parent.childWork,original),'SAME_RUN_ORIGINAL_OUTSIDE_OWNED_WORK');
- assert.deepEqual(execution.arguments,[path.join(repo,'tools/decky_binding_runtime_selftest.mjs'),original],'SAME_RUN_COMPLETE_COMMAND_REQUIRED');assert.equal(execution.signal,null);assert.equal(execution.error,null);assert.equal(execution.timeoutMs,135000);assert(execution.elapsedMs<=135000);assert.equal(key(execution.program.path),key(process.execPath));
+ assert.deepEqual(execution.arguments,[path.join(repo,'tools/decky_binding_runtime_selftest.mjs'),original],'SAME_RUN_COMPLETE_COMMAND_REQUIRED');assert.equal(execution.signal,null);assert.equal(execution.error,null);assert.equal(execution.timeoutMs,135000);
+ assert(Number.isFinite(execution.elapsedMs)&&execution.elapsedMs>=0&&execution.elapsedMs<=execution.timeoutMs,'SAME_RUN_ORIGINAL_ELAPSED_INVALID');
+ assert.equal(key(execution.program.path),key(process.execPath));
  for(const row of [execution.program,execution.stdout,execution.stderr])assert.equal(pin(row.path).sha256,row.sha256,'SAME_RUN_PROCESS_EVIDENCE_CHANGED');
  assert.equal(execution.exitCode,0,'SAME_RUN_ORIGINAL_PRODUCER_FAILED');
  const proof=child.originalProducer;assert(proof?.raw,'SAME_RUN_ORIGINAL_SUCCESS_PROOF_REQUIRED');
  assert.equal(key(path.dirname(proof.raw.path)),key(original),'SAME_RUN_ORIGINAL_PROOF_WORK_MISMATCH');
  for(const row of Object.values(proof)){assert(within(parent.childWork,row.path),'SAME_RUN_ORIGINAL_OUTSIDE_OWNED_WORK');assert.equal(key(fs.realpathSync(row.path)),key(row.path),'SAME_RUN_ORIGINAL_REPARSE');assert.equal(pin(row.path).sha256,row.sha256,'SAME_RUN_ORIGINAL_CHANGED');}
- return {original,execution,parent:pin(parentFile),child:pin(childFile)};
+ return {original,execution,currentSources,parent:{path:parentFile,sha256:sha(parentBytes)},child:childPin};
 }
-export async function executeOwnedRuntime({repoRoot=path.resolve(import.meta.dirname,'../../../..'),evidenceDir}){
+export async function executeOwnedRuntime({repoRoot=path.resolve(import.meta.dirname,'../../../..'),evidenceDir,requireSameRunParent=process.env.YMCC_DECKY_REQUIRE_SAME_RUN_PARENT==='1'}){
+ const parentStarted=Date.now();
  const repo=fs.realpathSync(repoRoot),out=path.resolve(evidenceDir);
  assert(!within(repo,out)&&key(repo)!==key(out),'EVIDENCE_OUTSIDE_SOURCE_REQUIRED');
  assert(!within(out,repo),'EVIDENCE_MUST_NOT_CONTAIN_SOURCE');assert(!fs.existsSync(out),'FRESH_EVIDENCE_REQUIRED');
@@ -263,26 +274,57 @@ export async function executeOwnedRuntime({repoRoot=path.resolve(import.meta.dir
  assert(fs.statSync(workspace).isDirectory(),'CORE_WORKSPACE_REQUIRED');
  const fixtureRoot=path.join(workspace,'DR');fs.mkdirSync(fixtureRoot,{recursive:true});assert.equal(key(fs.realpathSync(fixtureRoot)),key(fixtureRoot),'SHORT_WORKSPACE_REPARSE');
  try{
-  const shared=sameRunOriginal(out,repo);const original=shared?.original??path.join(fixtureRoot,crypto.randomUUID().slice(0,8));if(!shared)assert(!fs.existsSync(original));
+  const shared=sameRunOriginal(out,repo);
+  assert(shared||!requireSameRunParent,'SAME_RUN_PARENT_RECEIPT_REQUIRED');
+  const original=shared?.original??path.join(fixtureRoot,crypto.randomUUID().slice(0,8));if(!shared)assert(!fs.existsSync(original));
   report.originalWorkRoot=original;report.originalWorkRootOwner=shared?'same-global-run sibling parent original fixture, full identity reverified':'fresh single original typed-runtime fixture in the existing project core';
-  const declaration=ownedToolDeclaration(repo);assert(!declaration.blockedReason,declaration.blockedReason);
-  for(const relative of OWNED_INPUTS){const file=path.join(repo,relative);assert(within(repo,file)&&key(fs.realpathSync(file))===key(file));const row=pin(file);sourcePins.set(relative,row);report.sourceHashes[relative]=row.sha256;}
+  for(const relative of OWNED_INPUTS){const file=path.join(repo,relative);assert(within(repo,file)&&key(fs.realpathSync(file))===key(file));const row=pin(file);if(shared)assert.equal(row.sha256,shared.currentSources.get(relative),'SAME_RUN_SOURCE_CHANGED_AFTER_ADMISSION:'+relative);sourcePins.set(relative,row);report.sourceHashes[relative]=row.sha256;}
+  const declaration=shared?ownedToolDeclaration(repo):standaloneOwnedToolDeclaration(repo);assert(!declaration.blockedReason,declaration.blockedReason);
   const cpp=fs.readFileSync(path.join(repo,'tools/decky_binding_runtime_selftest.cpp'),'utf8');
   assert.deepEqual([...cpp.matchAll(/\btest\("([^"]+)"/g)].map(match=>match[1]).filter(id=>ORIGINAL_REGISTRATION_IDS.includes(id)),ORIGINAL_REGISTRATION_IDS,'ORIGINAL_SOURCE_REGISTRATIONS_CHANGED');
   report.sourceInputs=[...sourcePins].map(([relative,row])=>({path:relative,sha256:row.sha256}));
-  for(const file of [...declaration.artifactInputs,process.execPath])toolPins.set(key(file),pin(file));
+  const uniqueTools=new Map([...declaration.artifactInputs,process.execPath].map(file=>[key(file),file]));
+  for(const [id,file] of uniqueTools)toolPins.set(id,pin(file));
   report.toolArtifacts=[...toolPins.values()];
   const originalArgs=[path.join(repo,'tools/decky_binding_runtime_selftest.mjs'),original];
   if(shared){
    report.originalExecution={...shared.execution,selection:null,coverage:'complete-current-producer-including-dynamic-registrations',reusedSameRun:true};
    report.sharedExecution={status:'SHARED_ACTUAL_RECEIPT',parent:shared.parent,child:shared.child,businessProcessesStartedByThisComponent:0,originalExecutedInThisGlobalRun:true};
   }else{
-   const started=Date.now(),execution=spawnSync(process.execPath,originalArgs,{cwd:out,env:process.env,encoding:'utf8',windowsHide:true,timeout:135000,maxBuffer:8*1024*1024});
-   const log=path.join(out,'original.stdout.log');fs.writeFileSync(log,(execution.stdout??'')+(execution.stderr??''));
-   report.originalExecution={program:process.execPath,arguments:originalArgs,selection:null,coverage:'complete-current-producer-including-dynamic-registrations',exitCode:execution.status,signal:execution.signal,error:execution.error?.message??null,elapsedMs:Date.now()-started,stdout:pin(log),reusedSameRun:false};
+   const powershell=declaration.launcher.program;
+   const owner=spawnSync(powershell,['-NoLogo','-NoProfile','-NonInteractive','-Command',`([Diagnostics.Process]::GetProcessById(${process.pid})).StartTime.ToUniversalTime().Ticks.ToString()`],{encoding:'utf8',windowsHide:true,timeout:5000});
+   const ownerStartTicks=owner.stdout?.trim();assert(owner.status===0&&/^\d{17,20}$/.test(ownerStartTicks),'RAW_OWNER_BIRTH_QUERY_FAILED');
+   const allocatedAtEpochMs=Date.now(),parentBudgetMs=145000,originalBudgetMs=135000;
+   const parentRemainingBeforeMs=parentBudgetMs-(allocatedAtEpochMs-parentStarted),allocated=Math.min(originalBudgetMs,parentRemainingBeforeMs);
+   assert(allocated>5000,'STANDALONE_RAW_BUDGET_EXHAUSTED');
+   const execution=await startOwnedRawProducer({id:'decky-standalone-typed-runtime',program:process.execPath,args:originalArgs,cwd:out,env:process.env,
+    host:path.join(repo,'tools/ymcc_sim/global/host-process.ps1'),powershell,ownerStartTicks,directory:path.join(out,'original-owned'),
+    stdoutPath:path.join(out,'original.stdout.log'),stderrPath:path.join(out,'original.stderr.log'),
+    deadlineEpochMs:allocatedAtEpochMs+allocated,allocatedAtEpochMs,parentStartedAtEpochMs:parentStarted,parentBudgetMs,originalBudgetMs,parentRemainingBeforeMs,
+    sourceInputs:[...sourcePins.values()],toolArtifacts:report.toolArtifacts,maxOutputBytes:8*1024*1024,
+    toolCleanupPolicy:{kind:'MSVC_VCTIP_AFTER_ROOT_EXIT',maximumProcesses:1,program:toolPins.get(key(declaration.telemetry))}}).wait();
+   report.originalExecution={...execution,selection:null,coverage:'complete-current-producer-including-dynamic-registrations',reusedSameRun:false};
   }
   assert.equal(report.originalExecution.signal,null);assert(!report.originalExecution.error,'ORIGINAL_TYPED_RUNNER_ERROR');assert([0,1].includes(report.originalExecution.exitCode));
-  const originalResult=read(path.join(original,'typed-runtime-result.json')),originalRun=read(path.join(original,'RESULT.json'));
+  const rawPath=path.join(original,'typed-runtime-result.json');
+  if(!fs.existsSync(rawPath)){
+   const buildPath=path.join(original,'BUILD.json'),compileLog=path.join(original,'compile.log');
+   const evidence=report.incompleteProducerEvidence={};
+   if(fs.existsSync(compileLog))evidence.compileLog=pin(compileLog);
+   if(fs.existsSync(buildPath)){
+    const bytes=fs.readFileSync(buildPath);
+    evidence.build={path:buildPath,sha256:sha(bytes)};
+    let build;
+    try{build=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));}
+    catch{evidence.buildReceiptMalformed=true;}
+    if(Number.isInteger(build?.exit)&&build.exit!==0){
+     evidence.compilerExitCode=build.exit;
+     throw Error('ORIGINAL_TYPED_RUNTIME_COMPILE_FAILED: '+buildPath);
+    }
+   }
+   throw Error('ORIGINAL_TYPED_RUNTIME_RECEIPT_MISSING: '+rawPath);
+  }
+  const originalResult=read(rawPath),originalRun=read(path.join(original,'RESULT.json'));
   report.summary=validateOriginalResult(originalResult,originalRun);assert.equal(report.summary.completeCurrentProducer,true,'ORIGINAL_FULL_PRODUCER_REQUIRED');
   assert.equal(report.originalExecution.exitCode,originalResult.passed?0:1);
   const frozen=read(path.join(original,'SOURCE-PINS.json'));

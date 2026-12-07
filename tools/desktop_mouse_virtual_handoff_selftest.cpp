@@ -1,4 +1,5 @@
 #include "mouse_mode_policy.h"
+#include "sleep_power_state.h"
 #include "virtual_output_status.h"
 #include <algorithm>
 #include <bit>
@@ -10,7 +11,8 @@ using namespace ymcc::mousePolicy;
 using json=Json;
 static VirtualTakeover g_desktopMouseTakeover;
 struct FakeConfig { bool virtualTargetEnabled=true; } g_realStickTest;
-static std::string inputHostConfiguredPersona(){return "xbox";}
+static std::string fixturePersona="xbox";
+static std::string inputHostConfiguredPersona(){return fixturePersona;}
 static bool inputHostExitFenceRaised(){return false;}
 static std::atomic<bool> g_exitRequested{false},g_inputHostLifecycleWorkRequested{false};
 static void appendNativeLifecycleLog(const char*,const json&){}
@@ -99,7 +101,7 @@ struct TestVisibilityJournal {
     const TestVisibilityJournal* record()const{return this;}
 };
 namespace ymcc::nativeForeground {
-enum class Profile {Gpd,Msi};
+enum class Profile {Gpd,Msi,Rog};
 static bool nativeRootPortCycleAllowed(Profile,const std::string&){return false;}
 }
 struct MsiNativeForegroundLease {
@@ -107,6 +109,8 @@ struct MsiNativeForegroundLease {
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
     std::vector<std::string> desktopHiddenTargets;
     std::string gameSourceCandidate;
+    std::optional<std::pair<HidHidePhysicalIdentity,std::uint64_t>> gameSourceRecheck;
+    std::uint64_t gameSourceRecheckUntil=0;
     std::string root="XUSB";
     std::vector<std::string> xusbTargets{"XUSB"};
     std::vector<NativeForegroundRefreshTarget> refreshTargets{{{"HID","XUSB"},false},{{"XUSB","XUSB"},true}};
@@ -124,15 +128,20 @@ struct MsiNativeForegroundLease {
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
     bool coldReturnCycle=false,postHideCycle=false,active=false,restorePending=false,configurationReturned=false;
     bool cloakChanged=false,diagnosticSelectedPathsComplete=false,cycleIssued=false,virtualContinuationEnded=false,refreshFailed=false;
-    std::uint64_t power=2,suspendSerial=0,refreshAttemptEdge=0;
+    std::uint64_t power=2,suspendSerial=0,refreshAttemptEdge=0,edge=0;
     std::vector<std::string> pendingGameSources,deferredVirtualWork;
     std::string retiredNativeWriterAttempt;
     HidHideVisibilitySnapshot before,diagnosticReturnConfiguration;
     std::optional<TestVisibilityJournal> nativeVisibilitySession;
+    void* cycleProcess=nullptr;
+    void* nativeRefreshWriter=nullptr;
 } g_msiNativeForegroundLease;
-static auto nativeForegroundProfile(){return ymcc::nativeForeground::Profile::Gpd;}
+static auto fixtureForegroundProfile=ymcc::nativeForeground::Profile::Gpd;
+static auto nativeForegroundProfile(){return fixtureForegroundProfile;}
+static std::mutex g_msiNativeForegroundMx;
 static std::atomic<std::uint64_t> g_msiNativeForegroundEdge{1};
 static std::atomic<std::uint64_t> g_desktopRefreshProofDue{0};
+static std::atomic<std::uint64_t> g_msiNativeForegroundSourceSettleDue{0};
 static std::atomic<bool> g_msiNativeForegroundCyclePending{false},g_msiNativeForegroundPowerHold{false},g_inputReady{true};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
 static std::atomic<std::uint64_t> g_nativeDesktopMouseVisibilityEpoch{0};
@@ -168,6 +177,8 @@ static bool settleStackOnRead=false;
 static std::string restoreReason,newLeaf;
 static std::string secondLeaf;
 static bool alternateXusb=false;
+enum class LeafPlanFault { None, NoXusb, Empty, LimitExceeded };
+static LeafPlanFault leafPlanFault=LeafPlanFault::None;
 static unsigned leafPlanReads=0,noticesDuringLeafPlan=0;
 static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount,bool* incomplete=nullptr){
     ++leafPlanReads;
@@ -178,6 +189,13 @@ static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<Na
             settleTopologyDuringInventory=false;topologyComplete=true;
             noteTopology(*g_msiNativeForegroundLease.desktopMouse);
         }
+        return false;
+    }
+    if(leafPlanFault==LeafPlanFault::NoXusb){xusbCount=0;out={{{"HID",root},false}};return false;}
+    if(leafPlanFault==LeafPlanFault::Empty){out.clear();return false;}
+    if(leafPlanFault==LeafPlanFault::LimitExceeded){
+        xusbCount=1;out={{{root,root},true}};
+        for(unsigned i=0;i<16;++i)out.push_back({{"HID"+std::to_string(i),root},false});
         return false;
     }
     xusbCount=1;
@@ -196,7 +214,10 @@ static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& out){
     if(retireDuringSnapshot)ownerCurrent=false;
     return snapshotOk;
 }
-static void msiNativeForegroundReceipt(const char*,const char*){}
+static const char* lastDesktopReturnPlanBlocker=nullptr;
+static void msiNativeForegroundReceipt(const char* phase,const char*,const char* blocker=nullptr){
+    if(std::string_view(phase)=="restore-refresh-unverified")lastDesktopReturnPlanBlocker=blocker;
+}
 enum class NativeDesktopReturn { Normal, SourceFailed, OwnerRetired };
 static bool msiNativeForegroundRestoreLocked(const char* reason,bool=false,NativeDesktopReturn cause=NativeDesktopReturn::Normal){
     ++restoreCalls;restoreReason=reason;sourceFailed=cause==NativeDesktopReturn::SourceFailed;return true;
@@ -222,8 +243,11 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
 }
 static std::vector<std::wstring> msiForegroundIsolationLocations(const std::string&){return {movedRoot?L"OTHER":L"ROOT-LOC"};}
 namespace ymcc::msi {
+struct NativeForegroundFacts;
 static bool samePhysicalLocation(const std::vector<std::wstring>& a,const std::vector<std::wstring>& b){return a==b;}
 }
+static void msiNativeForegroundReadOnlyFilterAuditLocked(const ymcc::msi::NativeForegroundFacts&,
+        const char*,const HidHideVisibilitySnapshot&,bool) noexcept {}
 static bool msiNativeForegroundDurableHide(const HidHidePhysicalIdentity& source,const std::vector<std::string>& paths,
         const HidHideVisibilitySnapshot&){
     lateActions.push_back("reserve:"+source.baseContainerDeviceInstanceId+":"+paths.at(0));
@@ -269,16 +293,47 @@ static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseFocusEpo
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static std::atomic<bool> g_focusIsolationPrepared{false},g_msiNativeForegroundWaitingForLight{false},g_msiNativeForegroundDesiredUi{false};
 static struct {std::string deviceClass;} g_machineIdentity;
-static bool radialOwns=false,libraryOwns=false,overlayOwns=false,steamFallback=false,qualified=false;
+static bool radialOwns=false,libraryOwns=false,overlayOwns=false,qualified=false;
 static bool radialHasInputOwner(){return radialOwns;}
 static bool customSteamLibraryInputSuppressed(){return libraryOwns;}
 static bool gameOverlayOutputOwns(){return overlayOwns;}
-static bool steamLightGamepadFallbackRequired(){return steamFallback;}
-static bool focusLightNoGameQualified(std::uint64_t){return qualified;}
+static bool focusLightNoGameQualified(std::uint64_t,const ymcc::sleeppower::SharedPowerV1* = nullptr,
+        ymcc::sleeppower::SharedPowerV1* = nullptr){return qualified;}
 static unsigned queued=0;
 static void msiNativeForegroundQueue(){++queued;}
 using DWORD=unsigned long;
 using HWND=void*;
+struct FocusLightIsolationTicket {
+    std::uint64_t power=0,intent=0,logSerial=0,rules=0,host=0,source=0;
+    ymcc::sleeppower::SharedPowerV1 sharedPower;
+    unsigned topology=0;
+};
+static std::atomic<std::shared_ptr<const FocusLightIsolationTicket>> g_focusLightIsolationTicket;
+static unsigned long long g_focusSessionSequence=0;
+static bool lightUiDemand=false;
+static unsigned lightSteamWork=0;
+static bool gamepadUiOutputIsolationEligible(){return lightUiDemand;}
+static bool focusLightIsolationCurrent(){return g_focusLightIsolationTicket.load()!=nullptr;}
+static bool steamLightGamepadUiProbeCanIdle(){return true;}
+static void steamLightGamepadQueue(){++lightSteamWork;}
+static double sgNowEpoch(){return GetTickCount64()/1000.0;}
+static std::atomic<std::uint64_t> g_inputHostVirtualIntentRevision{0};
+static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0},g_inputHostEpochMirror{0},g_msiMainSourceRevision{0};
+static std::atomic<bool> g_controllerFrontendIsolationEnabled{true};
+enum class PowerLifecycle {Ready,Suspending};
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static std::atomic<bool> g_focusIsolationGameOpen{false};
+static std::atomic<bool> g_focusIsolationNonSteamFse{false};
+static std::atomic<std::uint64_t> g_focusLightProofNotBefore{0},g_focusLightSuspendProofAfter{0};
+static bool focusLightVirtualIdle(){return fixturePersona=="disabled";}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return true;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return true;}
+static constexpr unsigned WM_LIGHT_ISOLATION_RECHECK=1;
+static unsigned lightRecheckPosts=0;
+static HWND g_hwnd=&lightRecheckPosts;
+static void PostMessageW(HWND target,unsigned message,std::uintptr_t,std::intptr_t){
+    if(target==g_hwnd && message==WM_LIGHT_ISOLATION_RECHECK)++lightRecheckPosts;
+}
 static HWND liveColdFocus=nullptr;
 static DWORD liveColdFocusPid=0;
 static unsigned coldForegroundReads=0,coldWindowPidReads=0;
@@ -288,6 +343,7 @@ static unsigned coldForegroundReads=0,coldWindowPidReads=0;
     if(window!=liveColdFocus||!liveColdFocusPid)return 0;
     *pid=liveColdFocusPid;return 1;
 }
+namespace ymcc::mousePolicy { struct ForegroundImageIdentity {}; }
 #include "desktop_mouse_focus_identity_type.inc"
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};
@@ -308,6 +364,18 @@ static struct TestSlot { std::wstring_view path; std::wstring_view physicalPath(
 static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64_t power,const NativeDesktopMouseRequest&){
     return slot==0&&desktopMouseXboxSampleBinding(slot,identity,power)!=0;
 }
+#include "monitor_identity.h"
+struct FocusTargetSnapshot { bool valid; HWND hwnd; DWORD pid; ULONGLONG processCreated; std::wstring path; };
+static constexpr unsigned GA_ROOT=2;
+static ULONGLONG fixtureForegroundBirth=0;
+static bool fixtureProcessReadable=true,fixtureFocusChangesDuringQuery=false;
+static HWND GetAncestor(HWND hwnd,unsigned){return hwnd;}
+static bool focusQueryProcessIdentity(DWORD pid,std::wstring*,ULONGLONG* created){
+    if(!fixtureProcessReadable||pid!=liveColdFocusPid)return false;
+    *created=fixtureForegroundBirth;
+    if(fixtureFocusChangesDuringQuery)liveColdFocus=nullptr;
+    return true;
+}
 #include "desktop_mouse_virtual_handoff_consumer.inc"
 
 // Ports for the real restore routine. Keep a live helper to check visibility
@@ -315,15 +383,19 @@ static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64
 static void controllerIsolationHidWithdrawPermit(){}
 static bool msiColdReturnCleanupLocked(const char*){throw std::runtime_error("unexpected cold return");}
 static bool msiPostHideCleanupLocked(const char*){throw std::runtime_error("unexpected post-hide return");}
-static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0},g_desktopReturnRetryDue{0};
-enum class PowerLifecycle {Ready};
-static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static std::atomic<std::uint64_t> g_nativeForegroundReturnRetryDue{0};
 static bool g_msiNativeForegroundWatchGameSources=false,g_inputHostProcess=false,g_inputHostReleaseQuarantined=false;
 static struct {bool active=false;} g_hidHideVisibilityJournal;
 static bool msiNativeForegroundCloak(bool cloaking){observedConfig.cloaking=cloaking;return true;}
 static HidHideVisibilitySnapshot msiNativeForegroundConfigurationEvidence(const HidHideVisibilitySnapshot& returned,
     const std::vector<std::wstring>&,bool,const std::vector<std::wstring>&){return returned;}
 static unsigned configurationSettlements=0;
+static bool msiNativeForegroundOnlyReserved(const TestVisibilityJournal*){
+    throw std::runtime_error("unexpected ordinary visibility reservation in desktop fixture");
+}
+static bool msiNativeForegroundSettleVisibility(const HidHideVisibilitySnapshot*){
+    throw std::runtime_error("unexpected ordinary visibility settlement in desktop fixture");
+}
 static bool msiNativeForegroundDurableReturn(const HidHideVisibilitySnapshot& returned){
     if(returned.hidden!=std::vector<std::wstring>{L"FOREIGN"})return false;
     ++configurationSettlements;return true;
@@ -422,16 +494,93 @@ static void testDesktopReturnPlanSettle(){
         if(outcome==1){
             need(!applyPhysicalReturn("repeated miss") && g_msiNativeForegroundLease.refreshFailed && leafPlanReads==2 &&
                 !g_desktopRefreshProofDue && refreshedTargets.empty(),"persistent inventory gap keeps return unresolved without another retry");
+            need(lastDesktopReturnPlanBlocker&&std::string_view(lastDesktopReturnPlanBlocker)=="return-inventory-incomplete",
+                "exhausted inventory recheck reports its terminal blocker on the existing receipt");
         }else{
             need(refreshedTargets==std::vector<std::string>{"return:xusb:XUSB"} && g_msiNativeForegroundCyclePending,
                 "proved inventory resumes the original refresh without reissuing a hide");
         }
     }
     setup();
+    g_msiNativeForegroundLease.gameSourceRecheck.emplace(HidHidePhysicalIdentity{"HID","XUSB"},1);
+    g_msiNativeForegroundLease.gameSourceRecheckUntil=1200;
+    g_msiNativeForegroundSourceSettleDue=1100;
     need(!applyPhysicalReturn("direct exit",true) && !g_desktopRefreshProofDue && leafPlanReads==1,
         "direct exit never schedules another timer when inventory is incomplete");
+    need(!g_msiNativeForegroundLease.gameSourceRecheck && !g_msiNativeForegroundLease.gameSourceRecheckUntil &&
+        !g_msiNativeForegroundSourceSettleDue,"direct exit cancels the pending game source recheck");
     g_msiNativeForegroundLease={};g_desktopRefreshProofDue=0;
     g_msiNativeForegroundWorkPowerDeferred=false;topologyComplete=true;observedConfig={};lateActions.clear();
+}
+static void testDesktopReturnTerminalRefresh(){
+    const auto initialReads=configReads,initialWakes=desktopProofWakes;
+    const auto initialPlanReads=leafPlanReads;
+    const auto initialTick=testTick;
+    enum class Terminal { ReturnRejected, ReturnAccepted, HideNoXusb, HideEmpty, HideLimitExceeded };
+    for(const auto terminal:{Terminal::ReturnRejected,Terminal::ReturnAccepted,Terminal::HideNoXusb,Terminal::HideEmpty,Terminal::HideLimitExceeded}){
+        const bool returning=terminal==Terminal::ReturnRejected||terminal==Terminal::ReturnAccepted;
+        const bool accepted=terminal!=Terminal::ReturnRejected;
+        const bool canSettle=returning&&accepted;
+        auto claim=std::make_shared<NativeDesktopMouseRequest>();
+        claim->input=-1;claim->visibilityStarted=true;
+        auto& lease=g_msiNativeForegroundLease;
+        lease={};lease.active=true;lease.desktopMouse=claim;
+        lease.owned={L"HID",L"XUSB"};
+        lease.refreshSeriesActive=lease.cycleIssued=true;
+        lease.cycleForRestore=lease.refreshPlanForRestore=returning;
+        lease.cycleAccepted=false;
+        lease.nextRefreshTarget=lease.refreshTargets.size();
+        lease.refreshAttemptEdge=lease.refreshPlanAttemptEdge=g_msiNativeForegroundEdge.load();
+        observedConfig={};observedConfig.hidden={L"HID",L"XUSB",L"FOREIGN"};
+        lateActions.clear();refreshedTargets.clear();
+        g_msiNativeForegroundCyclePending=true;
+        const auto settlements=configurationSettlements;
+        need(!applyPhysicalReturn("helper still live")&&lease.active&&lease.configurationReturned&&
+            !lease.refreshFailed&&configurationSettlements==settlements+1&&
+            observedConfig.hidden==std::vector<std::wstring>{L"FOREIGN"},
+            "private configuration can return before its exact refresh helper ends");
+        const auto reads=configReads;
+        const auto planReads=leafPlanReads;
+        g_msiNativeForegroundCyclePending=false;
+        lease.cycleAccepted=accepted;
+        lastDesktopReturnPlanBlocker=nullptr;
+        const bool empty=terminal==Terminal::HideEmpty;
+        leafPlanFault=returning?LeafPlanFault::None:empty?LeafPlanFault::Empty:
+            terminal==Terminal::HideLimitExceeded?LeafPlanFault::LimitExceeded:LeafPlanFault::NoXusb;
+        bool restored=applyPhysicalReturn("helper terminal");
+        if(empty){
+            const auto due=g_desktopRefreshProofDue.load();
+            need(!restored&&!lease.refreshFailed&&!lastDesktopReturnPlanBlocker&&due>testTick&&leafPlanReads==planReads+1,
+                "first empty plan waits once without reporting a terminal blocker");
+            need(!applyPhysicalReturn("before empty recheck")&&leafPlanReads==planReads+1,
+                "incidental work does not repeat empty plan inventory");
+            testTick=due;
+            nativeDesktopMouseWakeRefreshProof();
+            restored=applyPhysicalReturn("empty recheck");
+        }
+        leafPlanFault=LeafPlanFault::None;
+        const auto expectedPlanReads=planReads+(returning?0:empty?2:1);
+        need(restored==canSettle&&lease.active!=canSettle&&lease.refreshFailed!=canSettle,
+            "terminal helper success is usable only for the matching refresh direction");
+        if(!returning)need(lease.cycleAccepted&&!lease.cycleForRestore&&lease.refreshPlanForRestore&&
+            lease.nextRefreshTarget==0&&!lease.refreshSeriesActive&&leafPlanReads==expectedPlanReads&&!g_desktopRefreshProofDue,
+            "accepted hide needs a fresh admissible return plan");
+        const auto blocker=empty?"return-no-admitted-target":terminal==Terminal::HideLimitExceeded?
+            "return-target-limit-exceeded":"return-no-admitted-xusb";
+        need(returning?!lastDesktopReturnPlanBlocker:lastDesktopReturnPlanBlocker&&
+            std::string_view(lastDesktopReturnPlanBlocker)==blocker,
+            "receipt identifies rejected return planning without mislabelling a terminal helper");
+        if(!canSettle)need(!applyPhysicalReturn("same focus edge")&&lease.active&&lease.configurationReturned&&lease.refreshFailed&&
+            leafPlanReads==expectedPlanReads,
+            "terminal unverified return keeps its obligation without retry on the same edge");
+        auto expectedActions=std::vector<std::string>{"unhide:HID","unhide:XUSB"};
+        if(empty)expectedActions.push_back("queue:msi-native-foreground");
+        need(configReads==reads&&configurationSettlements==settlements+1&&refreshedTargets.empty()&&
+            lateActions==expectedActions&&!g_nativeDesktopMouseRefreshed.load(),
+            "terminal return neither repeats configuration writes nor grants a desktop input claim");
+    }
+    g_msiNativeForegroundLease={};observedConfig={};lateActions.clear();
+    configReads=initialReads;desktopProofWakes=initialWakes;leafPlanReads=initialPlanReads;testTick=initialTick;
 }
 static json mouseModeSteamDeckState(bool){return {{"provider","steam"}};}
 static json settleEnable(const std::string& backend,const std::shared_ptr<const NativeDesktopMouseRequest>& exclusiveClaim,
@@ -778,6 +927,201 @@ static void testExactXusbRoot(){
     need(!nativeDesktopMouseExactXusbRoot(root,{})&&!nativeDesktopMouseExactXusbRoot("",{""}),"missing XUSB or root is not an exact route");
     need(!nativeDesktopMouseExactXusbRoot(root,{root+"0"}),"a different instance of the same model is not the selected root");
 }
+static void testNonSteamFsePresentation(){
+    auto observation=std::make_shared<NativeGameValveSnapshot>();
+    observation->qualificationPower=static_cast<unsigned>(currentPowerGeneration());
+    g_gameValveObservation.store(observation);
+    fixturePersona="disabled";
+    g_focusIsolationPrepared=true;
+    need(actualFocusLightNoGameQualified(testTick),"a normal no-game presentation qualifies for Steam light isolation");
+    auto savedFocus=liveColdFocus;
+    const auto savedPid=liveColdFocusPid;
+    const auto savedReads=coldForegroundReads;
+    const auto savedPidReads=coldWindowPidReads;
+    auto target=FocusTargetSnapshot{true,&fixtureForegroundBirth,123,456,L"C:\\XboxPcApp.exe"};
+    liveColdFocus=target.hwnd;
+    liveColdFocusPid=target.pid;
+    fixtureForegroundBirth=target.processCreated;
+    need(!focusSummonExcludesSteamLight(target,false),"unconfirmed FSE or non-ROG cannot exclude light");
+    for(const auto* name:{L"C:\\Steam.EXE",L"C:\\steamwebhelper.exe",L""}){
+        auto other=target;other.path=name;
+        need(!focusSummonExcludesSteamLight(other,true),"Steam or unknown target must not exclude light");
+    }
+    auto stale=target;stale.pid++;
+    need(!focusSummonExcludesSteamLight(stale,true),"foreground window PID changed");
+    stale=target;stale.processCreated++;
+    need(!focusSummonExcludesSteamLight(stale,true),"reused PID cannot exclude light");
+    stale=target;stale.processCreated=0;
+    need(!focusSummonExcludesSteamLight(stale,true),"unknown captured process birth cannot exclude light");
+    stale=target;stale.hwnd=g_hwnd;
+    need(!focusSummonExcludesSteamLight(stale,true),"stale foreground HWND cannot exclude light");
+    fixtureProcessReadable=false;
+    need(!focusSummonExcludesSteamLight(target,true),"unreadable current process birth cannot exclude light");
+    fixtureProcessReadable=true;
+    fixtureFocusChangesDuringQuery=true;
+    need(!focusSummonExcludesSteamLight(target,true),"foreground changes during identity read cannot exclude light");
+    fixtureFocusChangesDuringQuery=false;
+    liveColdFocus=target.hwnd;
+    g_focusIsolationNonSteamFse=focusSummonExcludesSteamLight(target,true);
+    need(g_focusIsolationNonSteamFse,"same captured Xbox foreground excludes Steam light");
+    liveColdFocus=savedFocus;liveColdFocusPid=savedPid;
+    coldForegroundReads=savedReads;coldWindowPidReads=savedPidReads;
+    need(!actualFocusLightNoGameQualified(testTick),"non-Steam FSE must not consume a Steam-only exemption");
+    auto nextObservation=std::make_shared<NativeGameValveSnapshot>(*observation);
+    ++nextObservation->qualificationObservedAt;
+    g_gameValveObservation.store(nextObservation);
+    need(!actualFocusLightNoGameQualified(testTick)&&!g_focusIsolationGameOpen,
+        "a new no-game observation cannot rearm light and Xbox does not count as a game");
+    focusEndIsolationOnUi();
+    need(!g_focusIsolationNonSteamFse && !g_focusIsolationPrepared && actualFocusLightNoGameQualified(testTick),
+        "dismissal clears the presentation restriction and the next summon may use light isolation");
+    fixturePersona="xbox";
+    need(!actualFocusLightNoGameQualified(testTick),"virtual output retains its original priority");
+    g_gameValveObservation.store({});
+}
+static void testRogLightCannotDisplaceOrdinary(){
+    using ymcc::nativeForeground::Profile;
+    auto& lease=g_msiNativeForegroundLease;
+    const auto savedLease=lease;
+    const auto savedQualified=qualified;
+    fixtureForegroundProfile=Profile::Rog;
+    fixturePersona="disabled";
+    qualified=true;
+    lease={};
+    lease.profile=Profile::Rog;
+    lease.power=currentPowerGeneration();
+    lease.edge=g_msiNativeForegroundEdge.load();
+    lease.suspendSerial=g_sharedPowerSuspendSerial.load();
+    lease.active=true;
+    need(!focusLightIsolationBegin() && !g_focusLightIsolationTicket.load(),
+        "ROG cannot replace the current ordinary isolate owner with a late light ticket");
+    lease.active=false;
+    need(focusLightIsolationBegin()!=0 && g_focusLightIsolationTicket.load(),
+        "ROG still chooses light when there is no ordinary owner");
+    lease.active=true;
+    lease.configurationReturned=true;
+    need(focusLightIsolationBegin()!=0,"a returned ordinary lease cannot block the next light choice");
+    lease.configurationReturned=false;
+    lease.restorePending=true;
+    need(focusLightIsolationBegin()!=0,"ordinary return in progress cannot block the next light choice");
+    lease.restorePending=false;
+    --lease.edge;
+    need(focusLightIsolationBegin()!=0,"the old ordinary edge cannot block a new one");
+    ++lease.edge;
+    --lease.power;
+    need(focusLightIsolationBegin()!=0,"retired ordinary power cannot block a new light choice");
+    ++lease.power;
+    ++lease.suspendSerial;
+    need(focusLightIsolationBegin()!=0,"an obsolete suspend generation cannot block a new light choice");
+    --lease.suspendSerial;
+    g_controllerFrontendIsolationEnabled=false;
+    need(focusLightIsolationBegin()!=0,"switching off isolation does not block light focus preparation");
+    g_controllerFrontendIsolationEnabled=true;
+    fixtureForegroundProfile=Profile::Gpd;
+    need(focusLightIsolationBegin()!=0,"another family keeps its prior light ticket rule");
+    fixtureForegroundProfile=Profile::Rog;
+    lease.active=false;
+    unsigned long long contendingResult=1;
+    {
+        const std::lock_guard hold(g_msiNativeForegroundMx);
+        std::thread publisher([&]{contendingResult=focusLightIsolationBegin();});
+        publisher.join();
+    }
+    need(!contendingResult && !g_focusLightIsolationTicket.load(),"ROG light publication defers without waiting for native work");
+    need(focusLightIsolationBegin()!=0,"ROG can retry light after native work releases the lock");
+    qualified=false;
+    need(!focusLightIsolationBegin(),"an open game or uncertain inventory still prevents light");
+    g_focusLightIsolationTicket.store({});
+    fixtureForegroundProfile=Profile::Gpd;
+    fixturePersona="xbox";
+    qualified=savedQualified;
+    lease=savedLease;
+}
+static void testLightIntentAcrossFocus(){
+    const auto startTick=testTick;
+    const auto oldPosts=lightRecheckPosts;
+    fixturePersona="disabled";
+    g_focusIsolationPrepared=true;
+    lightUiDemand=true;
+    const auto first=std::make_shared<const FocusLightIsolationTicket>(FocusLightIsolationTicket{currentPowerGeneration()});
+    g_focusLightIsolationTicket.store(first);
+    steamLightGamepadUiChanged();
+    const auto acquired=g_steamLightGamepadIntent.load();
+    need(acquired && acquired->enabled && acquired->proof==first && lightSteamWork==1,
+        "the first native-only summon requests a light lease");
+    testTick=startTick+1000;
+    lightUiDemand=false;
+    g_focusLightIsolationTicket.store({});
+    ++g_focusSessionSequence;
+    steamLightGamepadUiChanged();
+    const auto earlyRelease=g_steamLightGamepadIntent.load();
+    need(earlyRelease && !earlyRelease->enabled && !earlyRelease->proof && earlyRelease->serial>acquired->serial && lightSteamWork==2,
+        "focus loss releases Steam navigation before the native-only attempt expires");
+    g_steamLightGamepadSettledSerial.store(earlyRelease->serial);
+    const auto parked=g_steamLightGamepadLeaseState.load();
+    need(parked && parked!=acquired->lease && parked->initialDeadline==startTick+kSteamLightGamepadLeaseMs,
+        "focus loss preserves the original unconfirmed deadline without keeping the old lease");
+    acquired->lease->acknowledgedDeadline=startTick+5000;
+    ++testTick;
+    steamLightGamepadUiChanged();
+    need(g_steamLightGamepadLeaseState.load()==parked && g_steamLightGamepadIntent.load()==earlyRelease && lightSteamWork==2,
+        "continued focus loss neither renews light nor replaces the parked deadline");
+    testTick=startTick+kSteamLightGamepadLeaseMs-1;
+    lightUiDemand=true;
+    const auto requalified=std::make_shared<const FocusLightIsolationTicket>(*first);
+    g_focusLightIsolationTicket.store(requalified);
+    steamLightGamepadUiChanged();
+    const auto retried=g_steamLightGamepadIntent.load();
+    need(retried && retried->enabled && retried->proof==requalified && lightSteamWork==3 && !steamLightGamepadFallbackRequired(),
+        "native-only refocus may still try light until the original deadline");
+    need(retried->lease->initialDeadline==startTick+kSteamLightGamepadLeaseMs && !retried->lease->acknowledgedDeadline.load(),
+        "a late acknowledgement on the released lease cannot extend the same summon");
+    testTick=startTick+kSteamLightGamepadLeaseMs;
+    need(steamLightGamepadFallbackRequired(),"unconfirmed light requests ordinary at the deadline");
+    const auto failed=g_steamLightGamepadLeaseState.load();
+    ++testTick;
+    lightUiDemand=false;
+    g_focusLightIsolationTicket.store({});
+    steamLightGamepadUiChanged();
+    const auto release=g_steamLightGamepadIntent.load();
+    need(release && !release->enabled && !release->proof && release->serial>retried->serial && lightSteamWork==4,
+        "focus loss publishes the Steam release immediately even after fallback");
+    g_steamLightGamepadSettledSerial.store(release->serial);
+    ++testTick;
+    lightUiDemand=true;
+    const auto refreshed=std::make_shared<const FocusLightIsolationTicket>(*first);
+    g_focusLightIsolationTicket.store(refreshed);
+    steamLightGamepadUiChanged();
+    const auto refocused=g_steamLightGamepadIntent.load();
+    need(refocused && !refocused->enabled && g_steamLightGamepadLeaseState.load()==failed && steamLightGamepadFallbackRequired(),
+        "a new proof after refocus cannot reacquire light for the same summon");
+    lightUiDemand=false;
+    g_focusLightIsolationTicket.store({});
+    g_focusIsolationPrepared=false;
+    steamLightGamepadEndIsolation();
+    steamLightGamepadUiChanged();
+    const auto dismissed=g_steamLightGamepadIntent.load();
+    need(dismissed && !dismissed->enabled && !g_steamLightGamepadLeaseState.load(),
+        "explicit dismissal retires the fallback without keeping Steam suppression");
+    ++testTick;
+    g_focusIsolationPrepared=true;
+    ++g_focusSessionSequence;
+    lightUiDemand=true;
+    g_focusLightIsolationTicket.store(first);
+    steamLightGamepadUiChanged();
+    const auto next=g_steamLightGamepadIntent.load();
+    need(next && next->enabled && next->lease!=failed && next->lease->initialDeadline==testTick+kSteamLightGamepadLeaseMs,
+        "the next summon gets a fresh light attempt and deadline");
+    lightUiDemand=false;
+    g_focusIsolationPrepared=false;
+    g_focusLightIsolationTicket.store({});
+    steamLightGamepadEndIsolation();
+    g_steamLightGamepadIntent.store({});
+    g_steamLightGamepadReleaseUntil.store(0);
+    fixturePersona="xbox";
+    testTick=startTick;
+    lightRecheckPosts=oldPosts;
+}
 static void testLightChoice(){
     g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
     const auto proof=std::make_shared<const NativeGameValveSnapshot>();
@@ -800,9 +1144,65 @@ static void testLightChoice(){
     auto next=std::make_shared<NativeGameValveSnapshot>(*proof);++next->qualificationInventory;
     g_gameValveObservation.store(next);
     need(msiNativeForegroundLightOwnsFirstChoice(),"old fallback cannot overrule a new proof");
-    steamFallback=true;
-    need(!msiNativeForegroundLightOwnsFirstChoice(),"Steam failure keeps ordinary fallback");
-    steamFallback=false;
+    const auto startTick=testTick;
+    const auto initialQueues=queued;
+    const auto ticket=std::make_shared<const FocusLightIsolationTicket>(FocusLightIsolationTicket{currentPowerGeneration()});
+    auto lease=std::make_shared<SteamLightGamepadLeaseState>();
+    lease->proof=ticket;lease->nativeOnly=true;lease->initialDeadline=startTick+kSteamLightGamepadLeaseMs;
+    g_steamLightGamepadLeaseState.store(lease);
+    fixturePersona="disabled";
+    need(msiNativeForegroundWaitForLightDecision(),"native-only Steam lease parks ordinary acquisition");
+    testTick=startTick+2999;
+    steamLightGamepadRequireFallback(lease,"fixture-early-failure");
+    msiNativeForegroundResumeAfterLightDecision();
+    need(!lease->fallback && lightRecheckPosts==0 && queued==initialQueues && g_msiNativeForegroundWaitingForLight,
+        "native-only failure at 2999 ms cannot issue ordinary isolation");
+    testTick=startTick+3000;
+    msiNativeForegroundResumeAfterLightDecision();
+    msiNativeForegroundResumeAfterLightDecision();
+    need(lease->fallback && lightRecheckPosts==1 && queued==initialQueues+1 && !g_msiNativeForegroundWaitingForLight,
+        "native-only light expiry at 3000 ms reoffers ordinary isolation exactly once");
+    steamLightGamepadUiChanged();
+    need(g_steamLightGamepadLeaseState.load()==lease && !msiNativeForegroundLightOwnsFirstChoice(),
+        "temporary loss of UI demand cannot reopen light after the same summon fell back");
+    steamLightGamepadEndIsolation();
+    need(!g_steamLightGamepadLeaseState.load() && msiNativeForegroundLightOwnsFirstChoice(),
+        "real presentation end clears fallback and permits the next light summon");
+    for(const bool hadFallback:{false,true}){
+        for(unsigned boundary=0;boundary<8;++boundary){
+            if(hadFallback && (boundary==1 || boundary==7))continue;
+            lease->nativeOnly=boundary!=0;
+            lease->fallback=hadFallback;
+            lease->acknowledgedDeadline=boundary==1?startTick+4200:0;
+            g_focusIsolationPrepared=boundary!=2;
+            g_controllerFrontendIsolationEnabled=boundary!=3;
+            fixturePersona=boundary==4?"xbox":"disabled";
+            g_inputHostVirtualIntentRevision=boundary==5?ticket->intent+1:ticket->intent;
+            g_powerLifecycle=boundary==6?PowerLifecycle::Suspending:PowerLifecycle::Ready;
+            g_focusIsolationGameOpen=boundary==7;
+            g_steamLightGamepadLeaseState.store(lease);
+            steamLightGamepadUiChanged();
+            need(!g_steamLightGamepadLeaseState.load(),"a confirmed, virtual or retired lease is not retained out of focus");
+        }
+    }
+    lease->fallback=true;
+    g_powerLifecycle=PowerLifecycle::Ready;
+    g_focusIsolationGameOpen=false;
+    auto renewed=std::make_shared<SteamLightGamepadLeaseState>();
+    renewed->proof=ticket;renewed->nativeOnly=true;renewed->initialDeadline=lease->initialDeadline;
+    renewed->acknowledgedDeadline=startTick+4200;
+    g_steamLightGamepadLeaseState.store(renewed);
+    steamLightGamepadRequireFallback(lease,"fixture-retired-lease");
+    need(msiNativeForegroundLightOwnsFirstChoice() && lightRecheckPosts==1,
+        "a retired lease cannot preempt the renewed light owner");
+    testTick=startTick+4199;
+    need(msiNativeForegroundLightOwnsFirstChoice() && lightRecheckPosts==1,
+        "a confirmed renewal keeps the active light owner until its own deadline");
+    testTick=startTick+4200;
+    need(!msiNativeForegroundLightOwnsFirstChoice() && lightRecheckPosts==2,
+        "a confirmed renewal that expires yields to ordinary isolation");
+    g_steamLightGamepadLeaseState.store({});
+    fixturePersona="xbox";testTick=startTick;queued=initialQueues;
     for(auto* owner:{&radialOwns,&libraryOwns,&overlayOwns}){
         *owner=true;need(!msiNativeForegroundLightOwnsFirstChoice(),"independent UI consumers keep their route");*owner=false;
     }
@@ -2521,7 +2921,27 @@ static void testRelease(bool joy,bool steam){
 }
 #include "fixtures/desktop_mouse_focus_identity_cases.inc"
 
+static void testPowerRearmSurvivesMouseOwnerChange(bool parkOtherWork) {
+    g_inputHostLifecycleWorkQueue.clear();g_inputHostMouseDeferred.clear();
+    g_inputHostLifecycleWorkRequested=false;
+    g_desktopMouseTakeover.setOwned(false);g_desktopMouseTakeover.setOwned(true);
+    const auto previous=g_desktopMouseTakeover.view();
+    constexpr auto rearm="msi-power-rearm:7:8:0:2:100:200:0:xbox::power-resume-post-commit:4";
+    need(inputHostDeferForDesktopMouse("power-rearm:power-resume-post-commit",rearm),"park original public rearm");
+    need(inputHostDeferForDesktopMouse("persona-transition","old-persona"),"park old persona work");
+    g_desktopMouseTakeover.setOwned(false);g_desktopMouseTakeover.setOwned(true);
+    const auto current=g_desktopMouseTakeover.view();
+    inputHostDesktopMouseStopped(previous);
+    need(current.pending()&&g_desktopMouseTakeover.view().pending()&&g_inputHostLifecycleWorkQueue.empty(),"old mouse receipt does not replay rearm");
+    if(parkOtherWork)need(inputHostDeferForDesktopMouse("persona-transition","current-persona"),"park work for current mouse owner");
+    inputHostDesktopMouseStopped(current);
+    need(g_inputHostLifecycleWorkQueue.size()==(parkOtherWork?2:1)&&g_inputHostMouseDeferred.empty(),"current mouse receipt recovers the original rearm but drops stale persona work");
+    need(g_inputHostLifecycleWorkQueue.front().reason==rearm&&g_inputHostLifecycleWorkQueue.front().desktopMouseOwner==current.owner(),"original rearm wire and current mouse receipt are paired");
+    g_desktopMouseTakeover.setOwned(false);g_inputHostLifecycleWorkQueue.clear();g_inputHostLifecycleWorkRequested=false;
+}
+
 int main(){try{
+    testPowerRearmSurvivesMouseOwnerChange(true);testPowerRearmSurvivesMouseOwnerChange(false);
     testJoySwitchWithOldYmccReceipt(true);testJoySwitchWithOldYmccReceipt(false);
     testJoyWithoutReceiptDuringPendingFocus(true,true);testJoyWithoutReceiptDuringPendingFocus(false,false);
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
@@ -2545,7 +2965,7 @@ int main(){try{
     testJoySourceCompetition();
     testMissingFirstExclusiveInput();
     testExactXusbRoot();
-    testRelease(false,false);testRelease(true,true);testRefreshReadback();testDesktopReturnPlanSettle();testMissingSourceRetry();testLightChoice();
+    testRelease(false,false);testRelease(true,true);testRefreshReadback();testDesktopReturnPlanSettle();testDesktopReturnTerminalRefresh();testMissingSourceRetry();testNonSteamFsePresentation();testRogLightCannotDisplaceOrdinary();testLightIntentAcrossFocus();testLightChoice();
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();

@@ -6,5 +6,17 @@ test('duplicate original writer is refused',()=>assert.throws(()=>optimizeManage
 test('changed receipt serializer is refused',()=>assert.throws(()=>optimizeManagedReceipt(source.replace('await JsonSerializer.SerializeAsync(stream, receipt,','await JsonSerializer.SerializeAsync(stream, changedReceipt,'))));
 test('nonexclusive or overwriting output is refused',()=>{assert.throws(()=>optimizeManagedReceipt(source.replace('new FileStream(options.Receipt, FileMode.CreateNew, FileAccess.Write, FileShare.None)','new FileStream(options.Receipt, FileMode.Create, FileAccess.Write, FileShare.None)')));assert.throws(()=>optimizeManagedReceipt(source.replace('new FileStream(options.Receipt, FileMode.CreateNew, FileAccess.Write, FileShare.None)','new FileStream(options.Receipt, FileMode.CreateNew, FileAccess.Write, FileShare.Read)')));});
 test('missing final flush is refused',()=>assert.throws(()=>optimizeManagedReceipt(source.replace('await stream.FlushAsync().ConfigureAwait(false);',''))));
+test('ambiguous receipt stream or flush is refused',()=>{
+ const stream='using var stream = new FileStream(options.Receipt, FileMode.CreateNew, FileAccess.Write, FileShare.None);';
+ const flush='await stream.FlushAsync().ConfigureAwait(false);';
+ assert.throws(()=>optimizeManagedReceipt(source+'\n'+stream),/Exactly one owned exclusive fresh receipt stream/);
+ assert.throws(()=>optimizeManagedReceipt(source.replace(flush,flush+'\n'+flush)),/Exactly one original receipt flush/);
+});
+test('reordered flush or intervening branch is refused',()=>{
+ const write='await JsonSerializer.SerializeAsync(stream, receipt, new JsonSerializerOptions { WriteIndented = true }).ConfigureAwait(false);';
+ const flush='await stream.FlushAsync().ConfigureAwait(false);';
+ assert.throws(()=>optimizeManagedReceipt(source.replace(write,'__WRITE__').replace(flush,write).replace('__WRITE__',flush)),/adjacent and ordered/);
+ assert.throws(()=>optimizeManagedReceipt(source.replace(flush,'if (canPublish) '+flush)),/adjacent and ordered/);
+});
 
 test('a duplicate generated writer is refused',()=>assert.throws(()=>optimizeManagedReceipt(source+'\ninternal static class ManagedFixtureReceiptJson {}')));

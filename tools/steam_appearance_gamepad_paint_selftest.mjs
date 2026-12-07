@@ -123,19 +123,55 @@ try {
       return {edge,interior,contrast:Math.max(...edge.map((c,i)=>Math.abs(c-interior[i])))};
     };
     cropped[id]=await sample('');
-    if(id==='cover'){
-      await target.focus();
-      assert.equal(await target.evaluate(el=>el.matches('.gpfocus:focus')),true);
-      cropped.coverAfterFocus=await sample('-after-focus');
-      await page.locator('#outside').focus();
-      cropped.coverAfterBlur=await sample('-after-blur');
-    }
+    await target.focus();
+    assert.equal(await target.evaluate(el=>el.matches('.gpfocus:focus')),true);
+    cropped[id+'AfterFocus']=await sample('-after-focus');
+    await page.locator('#outside').focus();
+    cropped[id+'AfterBlur']=await sample('-after-blur');
   }
   fs.writeFileSync(path.join(output,'clipped-pixels.json'),JSON.stringify(cropped,null,2));
   for(const [id,pixels] of Object.entries(cropped)) assert(pixels.contrast>=45,`${id}: selected edge must be visible even with an ancestor clip`);
+  // The details actions use a fill, not a border. Verify painted pixels survive
+  // a tight clip and remain distinct from the unselected button through handoff.
+  const actionPixels = {};
+  for(const id of ['play','action']){
+    const target=page.locator('#'+id);
+    await target.evaluate(el=>{
+      const clip=document.createElement('div');
+      const {width,height}=el.getBoundingClientRect();
+      Object.assign(clip.style,{overflow:'hidden',width:`${width}px`,height:`${height}px`});
+      el.before(clip);clip.append(el);
+      Object.assign(el.style,{width:'100%',height:'100%',display:'block',boxSizing:'border-box'});
+    });
+    const sample=async phase=>{
+      const raster=await target.screenshot({path:path.join(output,id+'-'+phase+'.png'),scale:'css'});
+      const image=PNG.sync.read(raster);
+      const x=Math.floor(image.width*0.8), y=Math.floor(image.height*0.6);
+      return Array.from(image.data.subarray((y*image.width+x)*4,(y*image.width+x)*4+3));
+    };
+    await select('missing');
+    const rest=await sample('rest');
+    await select(id);
+    const before=await sample('gamepad');
+    await target.focus();
+    assert.equal(await target.evaluate(el=>el.matches('.gpfocus:focus')),true);
+    const focused=await sample('dom');
+    await page.locator('#outside').focus();
+    const after=await sample('blur');
+    actionPixels[id]={rest,before,focused,after};
+  }
+  fs.writeFileSync(path.join(output,'clipped-action-pixels.json'),JSON.stringify(actionPixels,null,2));
+  for(const [id,{rest,before,focused,after}] of Object.entries(actionPixels)){
+    const contrast=rgb=>Math.max(...rgb.map((value,i)=>Math.abs(value-rest[i])));
+    const expected=id==='play'?[89,191,64]:[26,159,255];
+    assert(contrast(before)>=45,`${id}: gamepad selection must paint a distinct fill`);
+    assert.deepEqual(before,expected,`${id}: the sample must read the fill, not a label pixel`);
+    assert.deepEqual(focused,before,`${id}: DOM focus must keep the same selection fill`);
+    assert.deepEqual(after,before,`${id}: DOM blur must return to the same gamepad fill`);
+  }
   await select('play');
   await option.evaluate(el=>el.remove());
   assert.notEqual((await read()).play.fill,rows.play.fill,'Disabling the Round outline option removes the added paint');
   await shared.evaluate(el=>el.remove());
-  console.log('PASS: native action colors and visible clipped settings, dialog and cover edges; no focus mutation, animation or layout shift');
+  console.log('PASS: same visible Play/Manage fills and visible settings/dialog/cover outlines through clipped focus handoff');
 } finally { await browser.close(); }

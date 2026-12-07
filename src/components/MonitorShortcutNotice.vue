@@ -16,7 +16,7 @@ const detail=computed(()=>range.value||compactTemplate.value?'':props.feedback.m
 const accessibleText=computed(()=>`${props.feedback.title}，${result.value}${detail.value?'，'+detail.value:''}`);
 </script>
 <template>
- <div v-if="feedback.actionId!=='mouse.toggle'" class="shortcut-notice" :class="{'shortcut-notice--compact':compactTemplate,'shortcut-notice--adjust':!!range,'shortcut-notice--attention':feedback.state!=='applied'}" :style="{'--notice-opacity':opacity}" role="status" aria-live="polite" :aria-label="accessibleText" :data-feedback-state="feedback.state">
+ <div class="shortcut-notice" :class="{'shortcut-notice--compact':compactTemplate,'shortcut-notice--adjust':!!range,'shortcut-notice--attention':feedback.state!=='applied'}" :style="{'--notice-opacity':opacity}" role="status" aria-live="polite" :aria-label="accessibleText" :data-feedback-state="feedback.state">
   <div class="shortcut-notice-head">
    <svg class="shortcut-notice-icon" viewBox="0 0 24 24" aria-hidden="true"><path v-if="feedback.state==='applied'" d="m5 12 4 4L19 6"/><path v-else-if="feedback.state==='failed'" d="m12 3 10 18H2L12 3zM12 9v5m0 3v.5"/><path v-else-if="feedback.state==='saved'" d="M5 3h12l3 3v15H4V3zM8 3v6h8V3M8 21v-7h8v7"/><path v-else d="M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0"/></svg>
    <strong class="shortcut-notice-title">{{ feedback.title }}</strong>
