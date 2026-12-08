@@ -3,7 +3,7 @@ No sleep, live process enumeration/resume, device writes or Steam operations.
 The wake suite is run first to generate the shared production fixture.
 """
 from pathlib import Path
-import argparse, subprocess, re, hashlib, json
+import argparse, subprocess, re, hashlib, json, runpy, sys
 
 def extract_native_function(text, name):
     """Unique complete C++ definition; comments, strings and raw strings are masked."""
@@ -27,15 +27,22 @@ for _bad in ['static void target(){', 'static void target(){} static void target
     except RuntimeError: pass
     else: raise AssertionError('native extraction accepted incomplete/ambiguous definition')
 
-p=argparse.ArgumentParser();p.add_argument('--output',type=Path,default=Path('../../Build/Validation/SleepResumeRetry-20261003/Round7'))
+p=argparse.ArgumentParser();p.add_argument('--output',help='Retain this run in a fresh workspace directory; default cleans scratch')
 p.add_argument('--wake-cpp-reference',type=Path)
 p.add_argument('--wake-cpp-sha256')
 p.add_argument('--api-only',action='store_true',help='Run original API groups from a pinned original wake CPP; default full chain is unchanged')
 p.add_argument('--identity-compatibility-only',action='store_true',help='Run only actual API shared-identity compatibility from a pinned wake CPP; no original groups')
 p.add_argument('--identity-compatibility-stage',choices=['all','export'],default='all',help='Continue only affected export compatibility; requires identity-compatibility-only')
-args=p.parse_args();out=args.output.resolve();out.mkdir(parents=True,exist_ok=True);root=Path.cwd()
+args=p.parse_args()
+root=Path(__file__).resolve().parents[1]
+workspace=root.parents[2] if (root.parent.name.lower(),root.parents[1].name.lower())==('yemancc-source','mainline') else root
+scope=runpy.run_path(str(root/'tools/fixtures/sleep_residency/output_scope.py'))
 if bool(args.wake_cpp_reference)!=bool(args.wake_cpp_sha256) or ((args.api_only or args.identity_compatibility_only) and not args.wake_cpp_reference) or (args.api_only and args.identity_compatibility_only) or (args.identity_compatibility_stage!='all' and not args.identity_compatibility_only):
     p.error('pinned wake CPP reference pair required for api-only')
+if args.output is None:
+    raise SystemExit(scope['run_ephemeral'](p,workspace,args,Path(__file__).resolve(),
+                                            'sleep-api-',output_flag='--output'))
+out=scope['reserve_output'](p,workspace,args.output)
 if args.wake_cpp_reference:
     reference=args.wake_cpp_reference.resolve();raw=reference.read_bytes()
     if reference.name!='sleep_wake_resume_native_selftest.cpp' or not re.fullmatch('[0-9a-f]{64}',args.wake_cpp_sha256) or hashlib.sha256(raw).hexdigest()!=args.wake_cpp_sha256:
@@ -43,10 +50,25 @@ if args.wake_cpp_reference:
     (out/'api-wake-reference.json').write_text(json.dumps({'source':str(reference),'sha256':args.wake_cpp_sha256,'apiOnly':args.api_only,'upstreamExecutedThisRun':False})+'\n',encoding='utf-8')
     cpp=raw.decode('utf-8')
 else:
-    result=subprocess.run(['python','tools/sleep_wake_resume_selftest.py','--output',str(out)],capture_output=True)
-    if result.returncode: print(result.stdout.decode(errors='replace'));raise SystemExit(result.returncode)
-    cpp=(out/'sleep_wake_resume_native_selftest.cpp').read_text('utf-8')
+    upstream=out/'wake'
+    result=subprocess.run([sys.executable,'-B',str(root/'tools/sleep_wake_resume_selftest.py'),
+                           '--output',str(upstream)],capture_output=True)
+    if result.returncode:
+        print((result.stdout+result.stderr).decode('utf-8',errors='replace'))
+        raise SystemExit(result.returncode)
+    cpp=(upstream/'sleep_wake_resume_native_selftest.cpp').read_text('utf-8')
 cpp=cpp.replace('\r\n','\n')
+# The coupled API run owns a different fresh state directory. Adapt only
+# known fixture-only path checks, not the pinned production function bodies.
+api_path_guard='assert(fspath::path(SG_DIR).filename()==L"owned-api-fixture-state"&&!fspath::exists(SG_DIR));'
+for wake_path_guard in (
+    'assert(SG_DIR.find(L"SleepResumeRetry-20261003")!=std::wstring::npos);',
+    'assert(fspath::path(SG_DIR).filename()==L"owned-fixture-state"&&!fspath::exists(SG_DIR));',
+):
+    if wake_path_guard in cpp:
+        assert cpp.count(wake_path_guard)==1
+        cpp=cpp.replace(wake_path_guard,api_path_guard,1)
+        break
 # The original wake wait closure and the API share one explicit UTC port.
 # Retain only its declaration here; the original API definition below owns it.
 queue_clock='ULONGLONG sgNowFileTime(){return 100000ULL;}\n'
@@ -387,11 +409,13 @@ cpp=cpp.replace('int wmain(int argc,wchar_t** argv){','int wmain(int argc,wchar_
 source=out/'sleep_recovery_api_selftest.cpp';source.write_text(cpp,'utf-8')
 vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat');exe=out/'sleep_recovery_api_selftest.exe';cmd=out/'run-sleep-recovery-api.cmd'
 toolchain_js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
-toolchain_prefix=subprocess.check_output(['node','--input-type=module','-e',toolchain_js,str(vs)],text=True,encoding='utf-8')
+node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+toolchain_prefix=subprocess.check_output([str(node) if node.is_file() else 'node','--input-type=module',
+                                         '-e',toolchain_js,str(vs)],cwd=root,text=True,encoding='utf-8')
 runtime_state=str(out/'owned-api-fixture-state')
 if args.identity_compatibility_only:
     runtime_state='\\\\?\\'+runtime_state
 journal_lib=' crypt32.lib' if '#include "sleep_legacy_resume_journal.h"' in cpp else ''
 cmd.write_text(toolchain_prefix+f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{source}" /I"{root / "native"}" /I"{root / "deps/json"}" /Fo"{out / "sleep_recovery_api_selftest.obj"}" /Fe"{exe}" /link advapi32.lib ole32.lib shell32.lib{journal_lib}\r\nif errorlevel 1 exit /b 1\r\n"{exe}" "{runtime_state}"\r\n',encoding='ascii')
-res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 (out/'sleep-recovery-api-selftest.log').write_bytes(res.stdout);print(res.stdout.decode('utf-8',errors='replace'));print('Native fixture return:',res.returncode);raise SystemExit(res.returncode)

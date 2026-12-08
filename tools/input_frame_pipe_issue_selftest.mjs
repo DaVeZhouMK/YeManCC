@@ -53,6 +53,10 @@ function extract(kind,name){const entry=originalExtract(main,name,kind);bindings
 function block(text,label,a,b,last=false){const hits=needle=>[...new Set([needle,needle.replaceAll('\r\n','\n').replaceAll('\n','\r\n')])].map(value=>({value,index:last?text.lastIndexOf(value):text.indexOf(value)})).filter(row=>row.index>=0);const starts=hits(a);assert.equal(starts.length,1,label+' start');const i=starts[0].index;const ends=[...new Set([b,b.replaceAll('\r\n','\n').replaceAll('\n','\r\n')])].map(value=>text.indexOf(value,i+starts[0].value.length)).filter(index=>index>i);assert.equal(ends.length,1,label+' end');const code=text.slice(i,ends[0]);bindings.push({symbol:label,kind:'actual-block',sha256:sha(code),bytes:Buffer.byteLength(code),code});return code;}
 const submit=extract('function','inputHostSubmitPad'),request=extract('function','inputHostRequestPreparedLocked');
 write('actual-inputHostRequestPreparedLocked.cpp',request);
+// Stop before envelope storage; this projection supplies inert wire bytes.
+const requestStorage=[...request.matchAll(/^    std::string (?:ownedRequestText|requestText);\r?$/gm)];
+assert.equal(requestStorage.length,1,'unique request envelope storage boundary');
+const requestStorageStart=requestStorage[0][0].trimEnd();
 const latePre=block(request,'actual r6 post-tuple/identity pre-business block',
  '        if(t_inputHostRequestPower&&!t_inputHostRequestPower->current()){\n            // Exact tuple/identity is proven above.',
  '        if (helloCommand) {');
@@ -88,7 +92,7 @@ const legacyCall=block(submit,'actual legacy SUBMIT_FRAME request call',
  PIPE_WRAPPERS:['inputHostPipeIo','inputHostWaitClientLocked'].map(n=>extract('function',n)).join('\n'),
  REQUEST_POWER_ADMISSION:block(request,'actual payload-aware request power admission','    const bool hardwarePowerRequired=','    const bool deferredVisibilityCommand='),
  PRE_ENVELOPE:block(request,'actual request transport scope and before-envelope admission','    const bool deferredVisibilityCommand','    // R2：envelope'),
- FORGET_TARGET_INPUT:block(request,'actual input retirement and compact frame unbinding','    const auto forgetTargetInput=','    std::string requestText;'),
+ FORGET_TARGET_INPUT:block(request,'actual input retirement and compact frame unbinding','    const auto forgetTargetInput=',requestStorageStart),
  TRANSPORT:block(request,'actual Connect through Read plus context/failure dispatch guards','    DWORD lastError = ERROR_SUCCESS;','    if (!read) {'),
  FAILED_CONNECT_CLEANUP:block(request,'actual transport failure resource retirement and flags','        if (pipe) {','        // Normal-use incidents'),
  LATE_ACK_TAIL:lateTail,

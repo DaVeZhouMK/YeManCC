@@ -153,15 +153,15 @@ AMD_DEFAULT_MW = 170000
 #     FireRange(9955HX) 同 CPUID 1Ah/44h → 必须用型号名区分, 纯 CPUID 会误判(历史回归教训)
 #   - Dragon/Fire Range 的 TDP 命令与桌面相同(0x4F/0x3E/0x5F), CO 走 PSMU(0x7/0x6, 未实现通道)
 # BEGIN GENERATED UXTU CAPABILITY DATA
-# Source: capabilities/uxtu-tdp-policy.json; semantic SHA256 4342190630c4bd570d4123feca7fc01c1edcccc41d471b77ec922b13fae207bf
+# Source: capabilities/uxtu-tdp-policy.json; semantic SHA256 fb581e1f436976978f7f93ad62d4655b9d4e726c448ea0d65cbe8f4559e06d08
 UXTU_CAPABILITY_LIBRARY_ID = "ymcc.uxtu.tdp"
-UXTU_CAPABILITY_LIBRARY_VERSION = "26.3.1"
-UXTU_CAPABILITY_POLICY_SHA256 = "4342190630c4bd570d4123feca7fc01c1edcccc41d471b77ec922b13fae207bf"
+UXTU_CAPABILITY_LIBRARY_VERSION = "26.3.2"
+UXTU_CAPABILITY_POLICY_SHA256 = "fb581e1f436976978f7f93ad62d4655b9d4e726c448ea0d65cbe8f4559e06d08"
 YMCC_TDP_COMPATIBILITY = {
     "revision": 1,
     "amdStrixHalo": {
     "id": "ymcc-strix-halo-pm-388-r1",
-    "ownership": "YMCC extension on existing unified capability bus; fixed UXTU 26.3.1 remains the write recipe source",
+    "ownership": "YMCC extension on existing unified capability bus; fixed UXTU 26.3.2 remains the write recipe source",
     "cpu": {
     "family": 26,
     "models": [112],
@@ -231,8 +231,8 @@ UV_POLICY = {
     "encodingProducer": {
     "nonHsmp": "u20",
     "hsmp": "u16",
-    "source": "Views/Windows/MainWindow.xaml.cs::EncodeCurveOptimiserOffset",
-    "staticAllCoreSource": "Views/Pages/CustomPresets.xaml.cs",
+    "source": "Services/PresetCommandBuilder.cs",
+    "staticAllCoreSource": "Services/PresetCommandBuilder.cs",
     "translatorSource": "Scripts/RyzenAdj_To_UXTU.cs",
     "scope": "YMCC static all-core CPU offset only",
 },
@@ -440,7 +440,8 @@ INTEL_CPU_POLICY = {
     "tdp": {
     "candidate": True,
     "mechanism": "package_rapl_msr_0x610",
-    "runtimeChecks": ["msr_0x606_unit", "msr_0x610_lock", "original_write_receipt"],
+    "runtimeChecks": ["msr_0x606_unit", "msr_0x610_lock", "reject_unrepresentable_encoded_limit_before_write", "original_write_receipt"],
+    "rawPowerFieldMaximum": 32767,
 },
     "voltage": {
     "candidate": True,
@@ -933,7 +934,7 @@ FAM_HSMP_FP10_AM5 = {
     "co_scopes": ("all_core",),
     "pbo_supported": False,
     "pbo_transport_verified": False,
-    "capabilityEvidence": "Fixed UXTU26.3.1 Socket_FP10_AM5 and ConvertHsmpPsmMargin; source verified, actual runtime readiness requires module/channel, no hardware acceptance inferred",
+    "capabilityEvidence": "Fixed UXTU26.3.2 Socket_FP10_AM5 and ConvertHsmpPsmMargin; source verified, actual runtime readiness requires module/channel, no hardware acceptance inferred",
     "co_commands": [{
     "transport": "hsmp",
     "command": 8,
@@ -2591,14 +2592,18 @@ def _intel_power_limit_value(backend, pl1_w, pl2_w, old_msr=None):
             f = o + 1
         else:
             o = max(0, f - 1)
-    unit_w, _ = _rapl_power_unit_w(backend)
+    unit_w, exponent = _rapl_power_unit_w(backend)
     if unit_w is None:
         return None, None, None, None
-    raw_pl1 = int(round(o / unit_w))
-    raw_pl2 = int(round(f / unit_w))
+    raw_pl1, raw_pl2 = o << exponent, f << exponent
+    # UXTU 26.3.2 rejects an unrepresentable RAPL value before the MSR
+    # write. Masking it would wrap the limit, including to 0 W.
+    raw_max = INTEL_CPU_POLICY["tdp"]["rawPowerFieldMaximum"]
+    if not (0 <= raw_pl1 <= raw_max and 0 <= raw_pl2 <= raw_max):
+        return None, o, f, unit_w
     # PL1 bits 0..14, PL2 bits 32..46; enable bits 15/47
-    pl1_field = (raw_pl1 & 0x7FFF) | 0x8000
-    pl2_field = (raw_pl2 & 0x7FFF) | 0x8000
+    pl1_field = raw_pl1 | 0x8000
+    pl2_field = raw_pl2 | 0x8000
     new_value = (pl2_field << 32) | pl1_field
     # RMW: 保留 old_msr 的非目标位 (Clamp/Time Window/Lock/保留字段)
     if old_msr is not None:
@@ -2708,11 +2713,15 @@ def _intel_set_pawn_observed_core(backend, pl1_w, pl2_w, dry=False):
             return 6
         # 3) 计算目标值 (RMW 保留 OEM 位)
         _tdp_observe_update(stage="unit")
-        packed = _intel_power_limit_value(backend, requested_pl1, requested_pl2, old)
-        if packed[0] is None:
-            log("  [Intel TDP] MSR 0x606 power unit 不可用 → 拒绝写入")
+        value, o, f, unit_w = _intel_power_limit_value(backend, requested_pl1, requested_pl2, old)
+        if value is None:
+            if unit_w is None:
+                log("  [Intel TDP] MSR 0x606 power unit 不可用 → 拒绝写入")
+            else:
+                _tdp_observe_raw("before", old, unit_w)
+                _tdp_observe_update(stage="unrepresentable", targetPL1W=o, targetPL2W=f)
+                log("  [Intel TDP] PL1=%dW PL2=%dW 超出当前 RAPL 单位的 15-bit 表示范围 → 拒绝写入" % (o, f))
             return 6
-        value, o, f, unit_w = packed
         _tdp_observe_raw("before", old, unit_w)
         _tdp_observe_raw("intended", value, unit_w)
         _tdp_observe_update(targetPL1W=o, targetPL2W=f, targetMask="0x0000FFFF0000FFFF", stage="write")

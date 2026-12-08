@@ -26,7 +26,7 @@ export function steamMediaDemandCurrent(value:SteamMediaDemand|undefined){return
 function steamMediaDemandFields(value:SteamMediaDemand|undefined){return value?{demandConsumer:'steam' as const,demandEpoch:value.demandEpoch,demandRevision:value.demandRevision}:{};}
 interface Job {powerScope:ReturnType<typeof sharedPowerWriteScope>;powerPublicationRevision?:number;powerKey:ReturnType<typeof sharedPowerOperationKey>;demand?:SteamMediaDemand;target:WallpaperTarget;consumer:string;priority:boolean;resolve:(entry:GameMediaEntry)=>void;reject:(error:unknown)=>void;promise:Promise<GameMediaEntry>;}
 interface SnapshotRecovery {target:WallpaperTarget;consumer:'ymcc'|'library';current:()=>boolean;}
-interface NativeAdmission {target:WallpaperTarget;cached:GameMediaEntry;}
+interface NativeAdmission {target:WallpaperTarget;cached:GameMediaEntry;powerScope:NonNullable<ReturnType<typeof sharedPowerWriteScope>>;powerKey:string;}
 // Bound the wait for other replies after the first target is ready to submit.
 const SNAPSHOT_ADMISSION_WINDOW_MS=40;
 // Wire bits; keep in order with wallpaper-inventory diagnostics on the native side.
@@ -65,8 +65,10 @@ export class SharedGameMedia {
     const epoch=this.workEpoch;
     const power=getSharedPowerLifecycle();
     const powerScope=sharedPowerWriteScope(power),powerKey=sharedPowerOperationKey(power);
-    const failed=await this.port.invoke<GameMediaEntry>('gameMedia.edit',{key:entry.key,assetId:entry.assetId,bindingRevision:entry.bindingRevision,slot:entry.kind==='image'?'static':'dynamic',action:'playback-failed',powerScope,...steamMediaDemandFields(demand)},{timeoutMs:5000,signal:this.powerWork.signal});
-    if(!this.workCurrent(epoch)||sharedPowerOperationKey(getSharedPowerLifecycle())!==powerKey)throw Error('wallpaper-power-paused');
+    if(!powerScope||!powerKey||power?.scopeReadbackPending)throw Error('wallpaper-power-paused');
+    const failed=await this.port.invoke<GameMediaEntry&{mediaDeliveryRetired?:true}>('gameMedia.edit',{key:entry.key,assetId:entry.assetId,bindingRevision:entry.bindingRevision,slot:entry.kind==='image'?'static':'dynamic',action:'playback-failed',powerScope,...steamMediaDemandFields(demand)},{timeoutMs:5000,signal:this.powerWork.signal});
+    const live=getSharedPowerLifecycle();
+    if(failed.mediaDeliveryRetired||!this.workCurrent(epoch)||live?.scopeReadbackPending||sharedPowerOperationKey(live)!==powerKey)throw Error('wallpaper-power-paused');
     if(!demand||steamMediaDemandCurrent(demand)){if(failed.retryAt)this.armRetry(failed.retryAt);this.changed('asset',failed.key);}return failed;
   }
   // Retained as an inert compatibility entry for old callers. No IPC or I/O.
@@ -78,8 +80,15 @@ export class SharedGameMedia {
     const workEpoch=this.workEpoch;
     const signal=this.lookupPower.signal;
     if(demand&&!steamMediaDemandCurrent(demand))return Promise.reject(Error('steam-demand-withdrawn'));
-    const args={...target,...steamMediaDemandFields(demand)};
-    const signature=JSON.stringify(Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key as keyof typeof args]])));
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),scopeKey=sharedPowerOperationKey(power);
+    if(power?.scopeReadbackPending||power&&!scope)return Promise.reject(Error('media-lookup-power-revoked'));
+    const powerCurrent=()=>{
+      const live=getSharedPowerLifecycle();
+      // A cold read can return before the first publication, not after a known denial.
+      return live===null?scopeKey===undefined:!!scopeKey&&!live.scopeReadbackPending&&sharedPowerOperationKey(live)===scopeKey;
+    };
+    const args={...target,...steamMediaDemandFields(demand),...(scope?{powerScope:scope}:{})};
+    const signature=JSON.stringify([scopeKey,Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key as keyof typeof args]]))]);
     let flight=this.lookupFlights.get(signature);
     // A reselected card can have the same wire ticket as a retired selection.
     if(flight?.demand?.current?.()===false){this.lookupFlights.delete(signature);flight=undefined;}
@@ -103,7 +112,7 @@ export class SharedGameMedia {
     return flight.promise.then(entry=>{
       if(this.stopped)throw Error('media-owner-stopped');
       if(!this.workCurrent(workEpoch))throw Error('wallpaper-power-paused');
-      if(signal!==this.lookupPower.signal)throw Error('media-lookup-power-revoked');
+      if(signal!==this.lookupPower.signal||!powerCurrent())throw Error('media-lookup-power-revoked');
       if(demand&&!steamMediaDemandCurrent(demand))throw Error('steam-demand-withdrawn');
       // IPC returns JSON values. Each consumer retains its own mutable result.
       return JSON.parse(JSON.stringify(entry)) as GameMediaEntry;
@@ -116,7 +125,7 @@ export class SharedGameMedia {
     if(consumer!=='steam')demand=undefined;
     if(target.executable&&target.appId>0&&target.verified!==true)target={...target,appId:0};
     const workEpoch=this.workEpoch;
-    const power=this.port.nativeBackground?null:getSharedPowerLifecycle();
+    const power=getSharedPowerLifecycle();
     const cached=await this.lookup(consumer==='ymcc'?{...target,localWallpaperDelivery:true}:target,demand);
     if(!this.workCurrent(workEpoch))return {...cached,status:'consumer-inactive',ready:false,acquired:false};
     if(demand&&!steamMediaDemandCurrent(demand))throw Error('steam-demand-withdrawn');
@@ -126,9 +135,11 @@ export class SharedGameMedia {
     // process. Merely showing a current game cannot bypass battery/CPU/boot
     // gates through the renderer's former foreground preparation lane.
     if(this.port.nativeBackground){
-      if(this.automaticPreparationEnabled()&&!this.stopped){
-        if(collect&&consumer!=='steam')collect({target,cached});
-        else await this.admitNative([{target,cached}],demand);
+      const powerScope=sharedPowerWriteScope(power),powerKey=sharedPowerOperationKey(power);
+      if(this.automaticPreparationEnabled()&&!this.stopped&&powerScope&&powerKey&&!power?.scopeReadbackPending){
+        const admission={target,cached,powerScope,powerKey};
+        if(collect&&consumer!=='steam')collect(admission);
+        else await this.admitNative([admission],demand);
       }
       if(!this.workCurrent(workEpoch))return {...cached,status:'consumer-inactive',ready:false,acquired:false};
       return cached;
@@ -168,15 +179,21 @@ export class SharedGameMedia {
     if(demand&&!steamMediaDemandCurrent(demand))throw Error('steam-demand-withdrawn');
     // Only identical in-flight IPC is shared. A new binding or changed target
     // provenance/play record still reaches native admission independently.
+    const live=getSharedPowerLifecycle(),liveKey=sharedPowerOperationKey(live);
+    if(!liveKey||live?.scopeReadbackPending)return;
     const fields=steamMediaDemandFields(demand),owned=new Map<string,WallpaperTarget>(),waiting=new Set<Promise<void>>();
-    for(const {target,cached} of admissions){
-      const signature=JSON.stringify([cached.key,cached.bindingRevision,fields,
+    let powerScope:NativeAdmission['powerScope']|undefined;
+    for(const admission of admissions){
+      const {target,cached,powerKey}=admission;
+      if(powerKey!==liveKey)continue;
+      powerScope=admission.powerScope;
+      const signature=JSON.stringify([powerKey,cached.key,cached.bindingRevision,fields,
         Object.fromEntries(Object.keys(target).sort().map(key=>[key,target[key as keyof WallpaperTarget]]))]);
       const pending=this.nativeAdmissions.get(signature);
       if(pending)waiting.add(pending);else owned.set(signature,target);
     }
-    if(owned.size){
-      const pending=this.port.invoke('gameMedia.background',{targets:[...owned.values()],...fields,replyStatus:false},{timeoutMs:30000,signal:this.powerWork.signal}).then(()=>{},()=>{});
+    if(owned.size&&powerScope){
+      const pending=this.port.invoke('gameMedia.background',{targets:[...owned.values()],...fields,replyStatus:false,powerScope},{timeoutMs:30000,signal:this.powerWork.signal}).then(()=>{},()=>{});
       for(const signature of owned.keys())this.nativeAdmissions.set(signature,pending);
       waiting.add(pending);
       void pending.then(()=>{for(const signature of owned.keys())if(this.nativeAdmissions.get(signature)===pending)this.nativeAdmissions.delete(signature);});
@@ -221,9 +238,13 @@ export class SharedGameMedia {
     const {powerScope,powerKey}=job;
     const {signal}=this.powerWork;
     if(job.consumer==='steam'&&!steamMediaDemandCurrent(job.demand))throw Error('steam-demand-withdrawn');
-    const current=()=>this.workCurrent(workEpoch)&&(!powerKey||sharedPowerOperationKey(getSharedPowerLifecycle())===powerKey)&&
-      (job.consumer!=='steam'||this.port.enabled()&&steamMediaDemandCurrent(job.demand));
+    const current=()=>{
+      const live=getSharedPowerLifecycle();
+      return this.workCurrent(workEpoch)&&!live?.scopeReadbackPending&&(!powerKey||sharedPowerOperationKey(live)===powerKey)&&
+        (job.consumer!=='steam'||this.port.enabled()&&steamMediaDemandCurrent(job.demand));
+    };
     const checkPower=()=>{if(!current())throw Error('wallpaper-power-paused');};
+    const retired=(error:unknown)=>!current()||/media-power-(?:superseded|transition)|power policy write scope expired|media-stale-settlement/.test(String(error));
     let pendingLease:{rendererLeaseId:string;appId:number;executable?:string}|undefined;
     const abandon=async()=>{
       const original=pendingLease;pendingLease=undefined;
@@ -241,6 +262,14 @@ export class SharedGameMedia {
         if(!identity&&pendingLease&&!(error instanceof IpcRemoteError)){await abandon();throw lostReceipt;}
         throw error;
       });
+    };
+    type SettlementReceipt=GameMediaEntry&{preparationRetired?:true};
+    const checkSettlement=(receipt:SettlementReceipt)=>{
+      if(receipt?.preparationRetired)throw Error('media-power-transition');
+      checkPower();
+    };
+    const finish=async (args:Record<string,unknown>)=>{
+      checkSettlement(await invokeOwned<SettlementReceipt>('gameMedia.finish',args));
     };
     const cancelLease=async (entry:GameMediaEntry)=>{
       if(entry.taskId&&entry.key&&Number.isSafeInteger(entry.bindingRevision))
@@ -277,34 +306,41 @@ export class SharedGameMedia {
           lease=next;checkPower();
         }
       }
-      if(job.consumer==='steam'&&!this.port.enabled()){await invokeOwned('gameMedia.finish',{...lease,...steamMediaDemandFields(job.demand)});return this.lookup(job.target,job.demand);}
+      if(job.consumer==='steam'&&!this.port.enabled()){await finish({...lease,...steamMediaDemandFields(job.demand)});return this.lookup(job.target,job.demand);}
       if(job.target.legacyTarget&&powerScope&&lease.taskSlots?.includes('dynamic')){
-        const migrated=await invokeOwned<GameMediaEntry>('gameMedia.legacy',{...lease,...job.target,...steamMediaDemandFields(job.demand),...job.target.legacyTarget,powerScope}).catch(error=>{if(error===lostReceipt||/stale|conflict/.test(String(error)))throw error;return null;});
+        const migrated=await invokeOwned<GameMediaEntry&{preparationRetired?:true}>('gameMedia.legacy',{...lease,...job.target,...steamMediaDemandFields(job.demand),...job.target.legacyTarget,powerScope}).catch(error=>{if(error===lostReceipt||retired(error)||/stale|conflict/.test(String(error)))throw error;return null;});
         if(migrated?.dynamicReady&&migrated.taskId===lease.taskId)lease=migrated;
-        checkPower();if(migrated?.dynamicReady){this.changed('asset',lease.key);if(!lease.taskSlots?.length){await invokeOwned('gameMedia.finish',{...lease,...steamMediaDemandFields(job.demand)});checkPower();return this.lookup(job.target,job.demand);}}
+        if(migrated?.preparationRetired)throw Error('media-power-transition');
+        checkPower();if(migrated?.dynamicReady){this.changed('asset',lease.key);if(!lease.taskSlots?.length){await finish({...lease,...steamMediaDemandFields(job.demand)});checkPower();return this.lookup(job.target,job.demand);}}
       }
       checkPower();
       const media=await this.port.candidates(job.target);
       checkPower();
-      if(job.consumer==='steam'&&!this.port.enabled()){await invokeOwned('gameMedia.finish',{...lease,...steamMediaDemandFields(job.demand)});return this.lookup(job.target,job.demand);}const needed=lease.taskSlots||['dynamic'];let last:unknown;const failures:unknown[]=[];
-      if(needed.includes('static')&&media.poster)try{lease=await invokeOwned<GameMediaEntry>('gameMedia.install',{...lease,...job.target,...steamMediaDemandFields(job.demand),source:media.poster,name:media.name},{timeoutMs:135000});checkPower();this.changed('asset',lease.key);}catch(error){if(error===lostReceipt||/stale|conflict/.test(String(error)))throw error;failures.push(error);}
+      if(job.consumer==='steam'&&!this.port.enabled()){await finish({...lease,...steamMediaDemandFields(job.demand)});return this.lookup(job.target,job.demand);}const needed=lease.taskSlots||['dynamic'];let last:unknown;const failures:unknown[]=[];
+      const install=async (args:Record<string,unknown>)=>{
+        const receipt=await invokeOwned<GameMediaEntry&{preparationRetired?:true}>('gameMedia.install',{...lease,...job.target,...steamMediaDemandFields(job.demand),...args,name:media.name},{timeoutMs:135000});
+        lease=receipt;
+        if(receipt.preparationRetired)throw Error('media-power-transition');
+        checkPower();
+      };
+      if(needed.includes('static')&&media.poster)try{await install({source:media.poster});this.changed('asset',lease.key);}catch(error){if(error===lostReceipt||retired(error)||/stale|conflict/.test(String(error)))throw error;failures.push(error);}
       const video=media.urls.filter(url=>/\.(?:webm|mp4|m3u8)(?:\?|$)/i.test(url));
       let published=!needed.includes('dynamic');
       if(needed.includes('dynamic')&&(job.consumer!=='steam'||this.port.enabled()))for(const source of video.slice(0,4))try{
-        const plan=await this.plan(source,workEpoch);lease=await invokeOwned<GameMediaEntry>('gameMedia.install',{...lease,...job.target,...steamMediaDemandFields(job.demand),...plan,videoQualityPolicy:3,name:media.name},{timeoutMs:135000});checkPower();published=true;this.changed('asset',lease.key);break;
-      }catch(error){last=error;if(error===lostReceipt||/stale|conflict/.test(String(error)))throw error;}
+        checkPower();const plan=await this.plan(source,workEpoch);await install({...plan,videoQualityPolicy:3});published=true;this.changed('asset',lease.key);break;
+      }catch(error){last=error;if(error===lostReceipt||retired(error)||/stale|conflict/.test(String(error)))throw error;}
       if(!published&&video.length&&(job.consumer!=='steam'||this.port.enabled()))failures.push(last||Error('动态素材准备失败'));
       if(failures.length)throw failures[0];
-      await invokeOwned('gameMedia.finish',{...lease,...steamMediaDemandFields(job.demand),videoUnavailable:video.length===0,staticUnavailable:!media.poster});
+      await finish({...lease,...steamMediaDemandFields(job.demand),videoUnavailable:video.length===0,staticUnavailable:!media.poster});
       checkPower();
       this.changed('asset',lease.key);return this.lookup(job.target,job.demand);
     }catch(error){
       if(error===lostReceipt)throw error;
-      if(!current()||/media-power-superseded|power policy write scope expired|media-stale-settlement/.test(String(error))){await cancelLease(lease);throw error;}
-      let failed:GameMediaEntry;
-      try{failed=await invokeOwned<GameMediaEntry>('gameMedia.fail',{...lease,...steamMediaDemandFields(job.demand),reason:String(error instanceof Error?error.message:error)});}
+      if(retired(error)){await cancelLease(lease);throw error;}
+      let failed:SettlementReceipt;
+      try{failed=await invokeOwned<SettlementReceipt>('gameMedia.fail',{...lease,...steamMediaDemandFields(job.demand),reason:String(error instanceof Error?error.message:error)});}
       catch(settlementError){if(settlementError!==lostReceipt)await cancelLease(lease);throw settlementError;}
-      checkPower();if(failed.retryAt)this.armRetry(failed.retryAt);else if(/stale|conflict/.test(String(error))&&(job.consumer!=='steam'||this.port.enabled()))this.armRetry(this.port.now()+1000);
+      checkSettlement(failed);if(failed.retryAt)this.armRetry(failed.retryAt);else if(/stale|conflict/.test(String(error))&&(job.consumer!=='steam'||this.port.enabled()))this.armRetry(this.port.now()+1000);
       this.changed('asset',failed.key);return this.lookup(job.target,job.demand).catch(reason=>{if(job.consumer==='steam')throw reason;return failed;});
     }
   }
@@ -329,20 +365,24 @@ export class SharedGameMedia {
     });
   }
   async supplement(includeInstalled=true,manual=false,inventoryRequestId='',originMask=0,signal?:AbortSignal,manualCurrent?:()=>boolean){if((!this.port.backgroundEnabled()&&!manual)||this.stopped||!this.workAllowed()||signal?.aborted)return;
-    const power=manual?getSharedPowerLifecycle():null;
+    const power=getSharedPowerLifecycle();
     const scope=sharedPowerWriteScope(power),scopeKey=sharedPowerOperationKey(power);
+    if(!scope||!scopeKey)return;
     const scanCurrent=()=>{
-      if(!manual)return true;
       const live=getSharedPowerLifecycle();
-      return !!inventoryRequestId&&!!scope&&!!scopeKey&&!live?.scopeReadbackPending&&
-        sharedPowerOperationKey(live)===scopeKey&&manualCurrent?.()!==false;
+      return !live?.scopeReadbackPending&&sharedPowerOperationKey(live)===scopeKey&&
+        (!manual||!!inventoryRequestId&&manualCurrent?.()!==false);
     };
     if(!scanCurrent())return;
     signal??=this.powerWork.signal;
     const workEpoch=this.workEpoch;
-    const readTargets=async(read:()=>Promise<WallpaperTarget[]>)=>{try{const rows=await read();return Array.isArray(rows)?rows:null;}catch{return null;}};
-    const [installed,library]=await Promise.all([includeInstalled?readTargets(()=>this.port.installed(signal)):Promise.resolve([]),readTargets(()=>this.port.invoke<WallpaperTarget[]>('gameMedia.inventory',originMask?{originMask}:undefined,{signal,timeoutMs:12000}))]);
-    if((!this.port.backgroundEnabled()&&!manual)||!this.workCurrent(workEpoch)||signal?.aborted)return;
+    let inventoryRetired=false;
+    const readTargets=async(read:()=>Promise<WallpaperTarget[]>)=>{
+      try{const rows=await read();return Array.isArray(rows)?rows:null;}
+      catch(error){if(error instanceof Error&&error.message==='media-power-transition')inventoryRetired=true;return null;}
+    };
+    const [installed,library]=await Promise.all([includeInstalled?readTargets(()=>this.port.installed(signal)):Promise.resolve([]),readTargets(()=>this.port.invoke<WallpaperTarget[]>('gameMedia.inventory',{...(originMask?{originMask}:{}),powerScope:scope},{signal,timeoutMs:12000}))]);
+    if(inventoryRetired||(!this.port.backgroundEnabled()&&!manual)||!this.workCurrent(workEpoch)||signal?.aborted||!scanCurrent())return;
     const targets=new Map<string,WallpaperTarget>();
     const add=(target:WallpaperTarget)=>{const key=wallpaperTargetKey(target),prior=targets.get(key);
       if(!prior){targets.set(key,target);return;}
@@ -368,7 +408,7 @@ export class SharedGameMedia {
     // The library process owns supplementation; display consumers keep only
     // explicit foreground demand. Both paths share native revision leases.
     const batch=confirmed?{inventoryRequestId:confirmed}:manual?{inventoryBatchId:inventoryRequestId}:{};
-    await this.port.invoke('gameMedia.background',{targets:[...targets.values()],replyStatus:false,...batch,...(manual?{powerScope:scope}:{})},{signal,timeoutMs:30000});
+    await this.port.invoke('gameMedia.background',{targets:[...targets.values()],replyStatus:false,...batch,powerScope:scope},{signal,timeoutMs:30000});
   }
   preparationDescription(){const messages:Record<string,string>={
     'wallpaper-on-battery':'离电关闭已生效，播放、缓存和下载已暂停',
@@ -509,12 +549,22 @@ export function startSharedGameMedia(){
     inventoryRequest=id;scan(InventoryOrigin.Manual);
   };
   let preparationProjection=0;
-  const policy=new GameMediaPreparationPolicy({read:signal=>wallpaperPowerBlocked()?Promise.resolve({blockedReason:wallpaperPowerReason()}):invoke('gameMedia.preparationPolicy',{}, {timeoutMs:5000,signal}),apply:state=>{
+  const policy=new GameMediaPreparationPolicy({read:async(signal,own)=>{
+    if(wallpaperPowerBlocked())return {blockedReason:wallpaperPowerReason()};
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    const current=()=>{
+      const live=getSharedPowerLifecycle();
+      return !disposed&&!signal.aborted&&!wallpaperPowerBlocked()&&!!operation&&!live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
+    };
+    own(current);
+    if(!scope||!current())return {};
+    return invoke('gameMedia.preparationPolicy',{powerScope:scope},{timeoutMs:5000,signal});
+  },apply:(state,current)=>{
     const projection=++preparationProjection;
     const value=wallpaperPowerBlocked()?{backgroundBlocked:true,storageBlocked:true,reason:wallpaperPowerReason(),playback30Idle:false}:state;
     sharedGameMedia.setPreparationState(value);
     // Policy listeners can synchronously publish another power boundary.
-    if(!disposed&&projection===preparationProjection)gameMediaDownloads.policy(value.reason,value.playback30Idle);
+    if(!disposed&&projection===preparationProjection&&current?.()!==false)gameMediaDownloads.policy(value.reason,value.playback30Idle);
   },queued:()=>sharedGameMedia.inspect().queued+Number(gameMediaDownloads.state.remaining||0)+Number(gameMediaDownloads.state.catalogPending===true),enabled:()=>!wallpaperPowerBlocked()&&(backgroundDownloadEnabled()||Number(gameMediaDownloads.state.manualUntil||0)>Date.now()),recheck:async()=>{await Promise.allSettled([refreshPolicyGameStrict(),gameMediaDownloads.recheck()]);if(!disposed)await refresh();}});
   type AdmissionGame=Parameters<typeof resolveSteamWallpaperIdentity>[0];
   let admissionGame:AdmissionGame|null=null,admissionKey='';
@@ -526,21 +576,26 @@ export function startSharedGameMedia(){
     const old=admissionRead;admissionRead=null;if(old)cancel(old.controller);
   };
   let steamReading:AbortController|null=null;
-  let steamPending=false,steamImmediate=false,steamReadEpoch=0;
+  let steamPending=false,steamImmediate=false,steamReadNeedsScope=false,steamReadEpoch=0;
   let steamContext:{pid:number;birth:string;account:number;document:string;mode:SteamUiState['mode']}|undefined;
   let steamContextCurrent=false,steamNeedsPowerRecovery=false;
   let steamWakeRead:{confirmed:boolean;failed:boolean}|null=null;
   let steamNoticeTimer:ReturnType<typeof setTimeout>|null=null,steamLastRead=-Infinity;
   const steamInventoryAllowed=()=>!disposed&&!admissionSuspended&&uiSettingsLoaded()&&!wallpaperPowerBlocked()&&(backgroundDownloadEnabled()||manualAllowed());
+  const steamInventoryOperation=()=>{
+    const power=getSharedPowerLifecycle();
+    return power?.scopeReadbackPending?undefined:sharedPowerOperationKey(power);
+  };
   const clearSteamNoticeTimer=()=>{if(steamNoticeTimer!==null){clearTimeout(steamNoticeTimer);steamNoticeTimer=null;}};
   const retireSteamInventory=(cancel=abortMediaWork)=>{
-    ++steamReadEpoch;steamPending=steamImmediate=false;clearSteamNoticeTimer();
+    ++steamReadEpoch;steamPending=steamImmediate=steamReadNeedsScope=false;clearSteamNoticeTimer();
     steamWakeRead=null;
     const work=steamReading;steamReading=null;if(work)cancel(work);
   };
   const drainSteamInventory=()=>{
     if(!steamInventoryAllowed()){retireSteamInventory();return;}
-    if(steamReading||!steamPending)return;
+    if(steamReading||!steamPending||steamReadNeedsScope)return;
+    if(!steamInventoryOperation()){clearSteamNoticeTimer();return;}
     if(!steamImmediate&&steamNoticeTimer!==null)return;
     const delay=steamLastRead+STEAM_AUTOMATIC_READ_GAP_MS-performance.now();
     if(!steamImmediate&&delay>0){
@@ -582,6 +637,8 @@ export function startSharedGameMedia(){
     scan(origins,processChanged||!!(origins&InventoryOrigin.PowerRecovery)&&manualAllowed(),origins===InventoryOrigin.SteamRevalidated);
   };
   async function readSteamInventory(){
+    const operation=steamInventoryOperation();
+    if(!operation)return;
     const work=new AbortController();
     steamReading=work;steamPending=steamImmediate=false;steamLastRead=performance.now();const epoch=steamReadEpoch;
     const wake=steamWakeRead;
@@ -589,20 +646,22 @@ export function startSharedGameMedia(){
       // Reuse the native cache when available. A cache miss may still probe;
       // ordinary notifications share one pending read and one deadline.
       const state=await steamUi.read({automatic:true,signal:work.signal,shareNotification:true});
-      if(!steamInventoryAllowed()||epoch!==steamReadEpoch)return;
+      if(!steamInventoryAllowed()||epoch!==steamReadEpoch||steamInventoryOperation()!==operation)return;
       if(wake&&steamWakeRead===wake){
         if(state.mode==='unknown')wake.failed=true;
         else steamWakeRead=null;
       }
       applySteamInventoryState(state);
     }catch{
-      if(steamInventoryAllowed()&&epoch===steamReadEpoch){
+      if(steamInventoryAllowed()&&epoch===steamReadEpoch&&steamInventoryOperation()===operation){
         if(wake&&steamWakeRead===wake)wake.failed=true;
         if(steamContextCurrent){steamContextCurrent=false;sharedGameMedia.invalidateLookups();}
       }
     }finally{
       if(steamReading===work){
         steamReading=null;
+        // A settled stale read still needs the ordinary admitted callback to repair it.
+        if(steamInventoryAllowed()&&steamInventoryOperation()!==operation){steamReadNeedsScope=true;return;}
         repairSteamWakeRead();
         if(steamPending)drainSteamInventory();
       }
@@ -617,13 +676,17 @@ export function startSharedGameMedia(){
     // Selection observation owns recency. A slow local lookup cannot make an
     // exited/replaced game newer or survive OFF, suspend, or an ABA handoff.
     const observedAt=previous?.key===key?previous.observedAt:Date.now();
-    // A new scope must not join the unresolved path lookup from before sleep.
+    // Both the cache read and the subsequent enrollment belong to this observation.
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    if(!scope||power?.scopeReadbackPending){admissionKey='';return;}
     const read=admissionRead={controller:new AbortController(),observation:{key,observedAt}};
     void resolveSteamWallpaperIdentity({...game},read.controller.signal).then(target=>{
       if(admissionRead!==read)return;
       admissionRead=null;
       if(disposed||admissionSuspended||!uiSettingsLoaded()||!backgroundDownloadEnabled()||wallpaperPowerBlocked()||!target.verified)return;
-      return invoke('gameMedia.background',{targets:[{...target,lastPlayed:observedAt}],replyStatus:false});
+      const live=getSharedPowerLifecycle();
+      if(live?.scopeReadbackPending||sharedPowerOperationKey(live)!==operation)return;
+      return invoke('gameMedia.background',{targets:[{...target,lastPlayed:observedAt}],replyStatus:false,powerScope:scope});
     }).catch(()=>{if(admissionRead===read)admissionRead=null;});
   };
   const confirmGameAdmission=(refresh:AdmissionRefresh,game:AdmissionGame|null)=>{
@@ -686,11 +749,11 @@ export function startSharedGameMedia(){
           if(admissionRead||admissionRefresh)refreshGameAdmission(false,admissionRead?.observation??admissionRefresh?.observation,cancel);
           policy.notificationAdvanced(cancel);
           if(steamWakeRead)steamWakeRead.confirmed=false;
-          if(steamReading){
+          if(steamReading||steamReadNeedsScope){
             const wake=steamWakeRead;
             retireSteamInventory(cancel);steamWakeRead=wake;
             requestSteamInventory(false);
-          }
+          }else if(steamPending)drainSteamInventory();
           if(refreshWork||recoveryWork){retireRefresh(cancel);void refresh();}
           else repairRefresh();
         }
@@ -751,14 +814,23 @@ export function startSharedGameMedia(){
   policy.request();
   function repairRefresh(){
     if(!refreshReadFailed||refreshRepairActive||disposed||admissionSuspended||wallpaperPowerBlocked())return;
-    refreshRepairActive=true;void refresh();
+    void refresh(true);
   }
-  async function refresh(){if(disposed||admissionSuspended||wallpaperPowerBlocked())return;const powerEpoch=captureWallpaperPower();if(refreshWork){refreshAgain=true;return;}const work=new AbortController();refreshWork=work;
-    refreshReadFailed=refreshReadConfirmed=false;
-    const current=()=>!disposed&&!admissionSuspended&&refreshWork===work&&wallpaperPowerCurrent(powerEpoch);
+  async function refresh(repair=false){
+    if(disposed||admissionSuspended||wallpaperPowerBlocked())return;
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    if(!scope||!operation||power?.scopeReadbackPending)return;
+    if(refreshWork){refreshAgain=true;return;}
+    const powerEpoch=captureWallpaperPower(),work=new AbortController();refreshWork=work;
+    refreshRepairActive=repair;refreshReadFailed=refreshReadConfirmed=false;
+    const stillAdmitted=()=>{
+      const live=getSharedPowerLifecycle();
+      return !disposed&&!admissionSuspended&&wallpaperPowerCurrent(powerEpoch)&&!live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
+    };
+    const current=()=>refreshWork===work&&stillAdmitted();
     try{
       let state:{entries:Record<string,MediaRefreshEntry>;aliases?:Record<string,string>};
-      try{state=await invoke<typeof state>('gameMedia.snapshot',{view:'refresh-v1',wallpaperPlayback:true}, {signal:work.signal,timeoutMs:5000});}
+      try{state=await invoke<typeof state>('gameMedia.snapshot',{view:'refresh-v1',wallpaperPlayback:true,powerScope:scope}, {signal:work.signal,timeoutMs:5000});}
       catch{if(current())refreshReadFailed=true;return;}
       if(!current())return;
       retireRecovery();
@@ -790,7 +862,7 @@ export function startSharedGameMedia(){
         const retry=owned&&recoverable&&deadline<=Date.now();
         if(consumer&&consumer!=='steam'&&(requested||retry)&&(entry.appId||entry.executable)&&!entry.deleted){
           recovery.push({target:{appId:entry.appId||0,name:entry.name||'',executable:entry.executable,verified:entry.identityVerified===true},consumer,
-            current:()=>!disposed&&!admissionSuspended&&wallpaperPowerCurrent(powerEpoch)&&(consumer==='ymcc'?getUiSetting('dynamicBackgroundEnabled'):requested||backgroundDownloadEnabled()||manualAllowed())});
+            current:()=>stillAdmitted()&&(consumer==='ymcc'?getUiSetting('dynamicBackgroundEnabled'):requested||backgroundDownloadEnabled()||manualAllowed())});
         }
       }
       if(current()&&recovery.length){recoveryWork=work;sharedGameMedia.restoreSnapshot(recovery,work.signal,()=>{if(recoveryWork===work)recoveryWork=null;});}

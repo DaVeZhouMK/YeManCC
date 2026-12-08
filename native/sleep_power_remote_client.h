@@ -20,10 +20,10 @@ class NativeObservationClient final {
     static void retain(State* s)noexcept{std::lock_guard lock(retainedMutex_);s->next=retained_;retained_=s;}
     static void release(State* s)noexcept{if(!s)return;s->retired=true;if(closeOwned(*s))delete s;else retain(s);}
     static bool sameDescriptor(const DescriptorV1& a,const DescriptorV1& b)noexcept{return std::memcmp(&a,&b,sizeof a)==0;}
-    static bool shape(const RemoteOfferV1& o)noexcept{
+    static bool shape(const RemoteOfferV1& o,Purpose expected)noexcept{
         const auto& b=o.binding;
         return validTransportStem(o.pipeName)&&b.size==sizeof b&&b.version==1&&!b.reserved&&
-            b.purpose==Purpose::Observation&&nonzeroKey(b.scope)&&nonzeroKey(b.request)&&
+            b.purpose==expected&&nonzeroKey(b.scope)&&nonzeroKey(b.request)&&
             b.provider.pid&&b.provider.birth100ns&&b.consumer.pid&&b.consumer.birth100ns&&powerAdmitted(b.captured);
     }
     static bool localCurrent(const State& s)noexcept{
@@ -65,7 +65,7 @@ class NativeObservationClient final {
                 pid==s.offer.binding.provider.pid&&processIdentity(s.parent,p)&&sameProcess(p,s.offer.binding.provider);};
             s.stage="server-identity";if(!serverCurrent()){closeTransient(s);return false;}
             s.stage="io-event";s.io=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!s.io){closeTransient(s);return false;}
-            WireRequestV1 request;request.command=command;request.purpose=Purpose::Observation;
+            WireRequestV1 request;request.command=command;request.purpose=s.offer.binding.purpose;
             request.scope=s.offer.binding.scope;request.request=s.offer.binding.request;
             s.stage="write";bool ok=transfer(s,&request,sizeof request,true,deadline);
             if(ok){s.stage="read";ok=transfer(s,&output,sizeof output,false,deadline);}
@@ -79,11 +79,13 @@ class NativeObservationClient final {
 public:
     NativeObservationClient(const NativeObservationClient&)=delete;NativeObservationClient& operator=(const NativeObservationClient&)=delete;
     ~NativeObservationClient(){release(state_);}
-    static std::shared_ptr<NativeObservationClient> import(const RemoteOfferV1& offer,HANDLE trustedNativeParent,bool creatorPairAuthenticated,NativeObservationImportDiagnostic* diagnostic=nullptr)noexcept{
+private:
+    static std::shared_ptr<NativeObservationClient> importImpl(const RemoteOfferV1& offer,HANDLE trustedNativeParent,
+            bool creatorPairAuthenticated,Purpose expected,NativeObservationImportDiagnostic* diagnostic)noexcept{
         State* s=nullptr;const auto failed=[&]{if(diagnostic){diagnostic->stage=s?s->stage:"shape";diagnostic->error=GetLastError();}release(s);s=nullptr;};
         try{
             ProcessIdentityV1 p,c;
-            if(!creatorPairAuthenticated||!shape(offer))return {};
+            if(!creatorPairAuthenticated||!shape(offer,expected))return {};
             s=new(std::nothrow)State;if(!s)return {};s->offer=offer;
             if(!DuplicateHandle(GetCurrentProcess(),GetCurrentProcess(),GetCurrentProcess(),&s->self,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0)){failed();return {};}
             if(!processIdentity(trustedNativeParent,p)||!processIdentity(s->self,c)||!sameProcess(p,offer.binding.provider)||
@@ -93,17 +95,40 @@ public:
             s->cancel=OpenEventW(SYNCHRONIZE,FALSE,cancellationEventName(offer.pipeName,offer.binding).c_str());
             WireResponseV1 response;
             if(!s->cancel||!exchange(*s,WireCommand::Bind,response)||response.accepted!=1||
-               !sameDescriptor(offer.binding,response.binding)){failed();return {};}
+               !sameDescriptor(offer.binding,response.binding)||
+               (expected==Purpose::RtssOverlayCommand&&!samePowerRevocation(offer.binding.captured,response.current))){failed();return {};}
             auto owner=std::unique_ptr<NativeObservationClient>(new NativeObservationClient(s));s=nullptr;
             std::shared_ptr<NativeObservationClient> result(std::move(owner));
-            if(!result->current()){if(diagnostic){diagnostic->stage=result->state_->stage;diagnostic->error=GetLastError();}return {};}if(diagnostic){diagnostic->stage="imported";diagnostic->error=0;}return result;
+            if(!(expected==Purpose::RtssOverlayCommand?result->rtssOverlayCurrentLocal():result->current())){if(diagnostic){diagnostic->stage=result->state_->stage;diagnostic->error=GetLastError();}return {};}if(diagnostic){diagnostic->stage="imported";diagnostic->error=0;}return result;
         }catch(...){failed();return {};}
+    }
+public:
+    static std::shared_ptr<NativeObservationClient> import(const RemoteOfferV1& offer,HANDLE trustedNativeParent,
+            bool creatorPairAuthenticated,NativeObservationImportDiagnostic* diagnostic=nullptr)noexcept{
+        return importImpl(offer,trustedNativeParent,creatorPairAuthenticated,Purpose::Observation,diagnostic);
+    }
+    // Call on the authenticated bridge's one-shot import worker, not its UI
+    // thread. Caller-supplied trust must be independent of the incoming offer.
+    // After one real kernel-peer Bind, each SDK leaf only checks owned handles.
+    static std::shared_ptr<NativeObservationClient> importRtssOverlayCommand(const RemoteOfferV1& offer,
+            HANDLE trustedNative,Key128 expectedCommand,bool trustedNativeAuthenticated,
+            NativeObservationImportDiagnostic* diagnostic=nullptr)noexcept{
+        if(!sameKey(expectedCommand,offer.binding.request))return {};
+        return importImpl(offer,trustedNative,trustedNativeAuthenticated,Purpose::RtssOverlayCommand,diagnostic);
+    }
+    bool rtssOverlayCurrentLocal() noexcept {
+        if(!state_||state_->offer.binding.purpose!=Purpose::RtssOverlayCommand)return false;
+        try{std::lock_guard lock(state_->gate);
+            if(!state_->retired&&WaitForSingleObject(state_->parent,0)==WAIT_TIMEOUT&&
+               WaitForSingleObject(state_->cancel,0)==WAIT_TIMEOUT)return true;
+            state_->retired=true;return false;
+        }catch(...){return false;}
     }
     // Metadata only;uses the same exact failed-close ledger,no action grant.
     static bool readInheritedMetadata(HANDLE handle,void* output,SIZE_T bytes)noexcept{State* state=new(std::nothrow)State;if(!state)return false;state->metadata=handle;if(!SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)){release(state);return false;}state->metadataView=MapViewOfFile(handle,FILE_MAP_READ,0,0,bytes);const bool read=state->metadataView!=nullptr;if(read)std::memcpy(output,state->metadataView,bytes);const bool closed=closeOwned(*state);if(closed)delete state;else release(state);return read&&closed;}
     HANDLE cancellationEvent()const noexcept{return state_?state_->cancel:nullptr;} // borrowed,never reset
     bool current()noexcept{
-        if(!state_)return false;try{std::lock_guard lock(state_->gate);WireResponseV1 response;
+        if(!state_||state_->offer.binding.purpose!=Purpose::Observation)return false;try{std::lock_guard lock(state_->gate);WireResponseV1 response;
             if(localCurrent(*state_)&&exchange(*state_,WireCommand::Current,response)&&response.accepted==1&&
                sameDescriptor(state_->offer.binding,response.binding)&&powerAdmitted(response.current)&&
                samePowerObservation(state_->offer.binding.captured,response.current)&&localCurrent(*state_))return true;

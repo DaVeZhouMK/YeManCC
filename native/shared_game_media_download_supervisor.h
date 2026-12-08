@@ -60,11 +60,11 @@ class Supervisor {
       return same&&streak%8!=0;
     }
   };
-  struct PlaybackTask {Json claim;PlaybackSource source;uint64_t due=0,expires=0;bool failureRetried=false;PlaybackRetryLog retryLog{};};
+  struct PlaybackTask {Json claim;PlaybackSource source;uint64_t due=0,expires=0;std::shared_ptr<sleeppower::task::Scope> permit;bool failureRetried=false;PlaybackRetryLog retryLog{};};
   std::mutex playbackMutex_;
   std::deque<PlaybackTask> playbackPending_;
   std::map<std::string,uint64_t> playbackDone_;
-  PlaybackSource playbackActive_;
+  PlaybackSource playbackActive_;std::shared_ptr<sleeppower::task::Scope> playbackActivePermit_;
   // Low byte is the threshold (zero means unknown/blocked); high bits fence
   // a job across a busy -> idle transition even if the owner wakes late.
   // The retired Job ledger can outlive the Supervisor after a failed drain.
@@ -123,15 +123,16 @@ class Supervisor {
     }
     return *reason?reason:nullptr;
   }
-  PlaybackAttempt runPlayback30(const Json& claim,uint64_t policy) {
+  PlaybackAttempt runPlayback30(const Json& claim,uint64_t policy,const std::shared_ptr<sleeppower::task::Scope>& permit) {
+    if(!permit||!permit->current())return {17,"admission-withdrawn",0,"shared-power-permit-revoked"};
     if(SourceJob::reap())return {17,"cleanup-pending"};
     const auto manifest=read(executable_.parent_path()/L"package-manifest.json");
     if(manifest.value("backgroundPlayback30Protocol",0)!=1)return {23,"package-protocol"};
     const auto token=randomId();
     const auto stage=custom_steam_library::ioPath(Store(queue_.root()).playback30Staging(token));
-    const auto permit=sleeppower::task::Scope::capture();
+    if(!permit->current())return {17,"admission-withdrawn",0,"shared-power-permit-revoked"};
     auto* transport=sleeppower::task::transport();
-    if(!permit||!transport)return {17,"power-not-ready"};
+    if(!transport)return {17,"power-not-ready"};
     SourceJob job(nullptr,stage.native());
     if(!job.transfer().prepare(token))return {24,"prepare-transfer"};
     const auto parent=GetCurrentProcessId();const auto birth=processBirthToken(parent);
@@ -184,7 +185,7 @@ class Supervisor {
     {
       std::lock_guard lock(playbackMutex_);
       if(playbackPending_.empty())return -1;
-      std::erase_if(playbackPending_,[&](const auto& pending){return tick>=pending.expires;});
+      std::erase_if(playbackPending_,[&](const auto& pending){return tick>=pending.expires||!pending.permit->current();});
       if(playbackPending_.empty())return -1;
       if(!(policy&0xff)){
         // A missing idle grant can only change on a policy wake. Keep the
@@ -199,12 +200,12 @@ class Supervisor {
     if(playbackResourceVeto(tick,policy,&retry))return retry;
     {
       std::lock_guard lock(playbackMutex_);
-      const auto next=std::find_if(playbackPending_.rbegin(),playbackPending_.rend(),[&](const auto& pending){return tick>=pending.due;});
+      const auto next=std::find_if(playbackPending_.rbegin(),playbackPending_.rend(),[&](const auto& pending){return tick>=pending.due&&pending.permit->current();});
       if(next==playbackPending_.rend())return 20000;
-      task=std::move(*next);playbackPending_.erase(std::next(next).base());playbackActive_=task.source;
+      task=std::move(*next);playbackPending_.erase(std::next(next).base());playbackActive_=task.source;playbackActivePermit_=task.permit;
     }
     PlaybackAttempt attempt;
-    try{attempt=runPlayback30(task.claim,policy);}catch(...){ }
+    try{attempt=runPlayback30(task.claim,policy,task.permit);}catch(...){ }
     const auto completed=GetTickCount64();
     const auto code=attempt.code;
     std::string observedId;
@@ -213,11 +214,12 @@ class Supervisor {
     unsigned retryStreak=0;
     {
       std::lock_guard lock(playbackMutex_);
-      playbackActive_={};
+      playbackActive_={};playbackActivePermit_.reset();
       // Policy revocation retains its normal slow retry. A generic transient
       // failure gets one retry, without repeatedly generating a bad asset.
       // Do not requeue an old worker after a newer source has taken its place.
-      const bool retryable=(code==17&&completed<task.expires)||(code==24&&!task.failureRetried&&completed+retryMs<task.expires);
+      const bool settled=task.permit->current();
+      const bool retryable=settled&&((code==17&&completed<task.expires)||(code==24&&!task.failureRetried&&completed+retryMs<task.expires));
       if(retryable&&playbackPending_.size()<8&&std::none_of(playbackPending_.begin(),playbackPending_.end(),
           [&](const auto& pending){return task.source.olderThan(pending.source);})){
         if(code==24)task.failureRetried=true;
@@ -226,7 +228,7 @@ class Supervisor {
           retryStreak=task.retryLog.streak;
         }
         task.due=completed+retryMs;playbackPending_.push_front(std::move(task));requeued=true;
-      }else{
+      }else if(settled||code==0){
         if(playbackDone_.size()>=64){const auto earliest=std::min_element(playbackDone_.begin(),playbackDone_.end(),[](const auto& a,const auto& b){return a.second<b.second;});playbackDone_.erase(earliest);}
         playbackDone_[task.source.identity]=completed+((code>=20&&code<=22)?60000:3600000);
       }
@@ -511,7 +513,7 @@ class Supervisor {
     std::lock_guard lock(playbackMutex_);
     const auto tick=GetTickCount64();
     return std::any_of(playbackPending_.begin(),playbackPending_.end(),
-        [tick](const auto& task){return tick<task.expires;});
+        [tick](const auto& task){return tick<task.expires&&task.permit->current();});
   }
   void loop() {
     for (;;) {
@@ -691,7 +693,10 @@ public:
       if(playbackPolicy_->compare_exchange_weak(policy,((policy&~uint64_t{0xff})+0x100)|limit,std::memory_order_release,std::memory_order_relaxed)){wake();break;}
     }
   }
-  void requestPlayback30(Json claim) {
+  void requestPlayback30(Json claim,const std::function<bool()>& current={}) {
+    if(current&&!current())return;
+    const auto permit=sleeppower::task::Scope::capture();
+    if(!permit)return;
     auto key=stringField(claim,"key");
     const auto id=stringField(claim,"id"),revision=stringField(claim,"revision");
     if(!safeKey(key)||!safeKey(id)||!safeKey(revision))return;
@@ -699,8 +704,10 @@ public:
     const auto tick=GetTickCount64();
     {
       std::lock_guard lock(playbackMutex_);
+      if(!permit->current()||(current&&!current()))return;
+      std::erase_if(playbackPending_,[&](const auto& pending){return tick>=pending.expires||!pending.permit->current();});
       const auto done=playbackDone_.find(source.identity);
-      if(playbackActive_.identity==source.identity||source.olderThan(playbackActive_)||
+      if((playbackActivePermit_&&playbackActivePermit_->current()&&(playbackActive_.identity==source.identity||source.olderThan(playbackActive_)))||
          (done!=playbackDone_.end()&&tick<done->second))return;
       for(auto& pending:playbackPending_){
         if(source.olderThan(pending.source))return;
@@ -712,7 +719,7 @@ public:
       }
       std::erase_if(playbackPending_,[&](const auto& pending){return pending.source.olderThan(source);});
       if(playbackPending_.size()>=8)playbackPending_.pop_front();
-      playbackPending_.push_back({std::move(claim),std::move(source),tick+3000,tick+20*60000});
+      playbackPending_.push_back({std::move(claim),std::move(source),tick+3000,tick+20*60000,permit});
     }
     wake();
   }
@@ -739,7 +746,7 @@ public:
       : owner_(root, std::move(executable), limits, std::move(resources)),
         watcher_(root, L"main",
                  [root, changed] { changed(Queue(root).snapshot()); }) {}
-  void requestPlayback30(Json claim) {if(!stopping_.load(std::memory_order_acquire))owner_.requestPlayback30(std::move(claim));}
+  void requestPlayback30(Json claim,const std::function<bool()>& current={}) {if(!stopping_.load(std::memory_order_acquire))owner_.requestPlayback30(std::move(claim),current);}
   Json background(const Json &request, const std::function<bool()> &policyCurrent = {},
                   const std::function<bool()> &powerCurrent = {}) {
     if (!request.is_object())

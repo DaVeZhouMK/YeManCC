@@ -319,20 +319,20 @@ inline std::vector<Endpoint> listeners(const std::wstring& steam, DWORD expected
     std::map<DWORD,bool> verified;
     const auto trusted = [&](DWORD pid) {
         listenersource::checkpoint();
-        const auto known = verified.find(pid);
-        if (known != verified.end()) return known->second;
+        const auto position = verified.lower_bound(pid);
+        if (position != verified.end() && position->first == pid) return position->second;
         // Both tables have passed validation by the time a row reaches this check.
         if (!parents) parents.emplace(listenerParents(gameInventory::resolveQuery(), expectedSteamPid));
         const auto parent = parents->find(pid);
         // A fresh topology mismatch only rejects; matching still needs both
         // current images in the original child-then-parent observation order.
         if (parent == parents->end() || (expectedSteamPid && parent->second != expectedSteamPid)) {
-            verified[pid] = false;
+            verified.emplace_hint(position, pid, false);
             return false;
         }
         if (held && held->applies(pid)) {
             const bool valid = held->verify(root, pid, parent->second, expectedSteamPid);
-            verified[pid] = valid;
+            verified.emplace_hint(position, pid, valid);
             return valid;
         }
         const auto image = processImage(pid);
@@ -340,7 +340,7 @@ inline std::vector<Endpoint> listeners(const std::wstring& steam, DWORD expected
         const auto parentImage = processImage(parent->second);
         listenersource::checkpoint();
         const bool valid = listenerProcessBound(root,image,parentImage,parent->second,expectedSteamPid);
-        verified[pid] = valid;
+        verified.emplace_hint(position, pid, valid);
         return valid;
     };
     std::vector<Endpoint> result;

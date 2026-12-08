@@ -94,7 +94,9 @@ let applyQueue:Promise<void>=Promise.resolve();
 // Disk Limit may already match after a failed live reload. Retain a retry so
 // an equal disk read cannot acknowledge a limit that RTSS never received.
 let rtssReloadPending=false;
-export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true, reloadAfterWake=false):Promise<boolean> {
+export type ExplicitFrameRateEdit = Readonly<{ side: FrameRateSide; dedicated: boolean; fps?: number }>;
+export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true, reloadAfterWake=false, edit?: ExplicitFrameRateEdit):Promise<boolean> {
+  const submittedEdit=edit && {...edit};
   const targetAtStart=getPolicyGame();
   let powerAtStart:SharedPowerLifecycleSnapshot|null=null, revoked=false;
   const lifecycleRead=new AbortController();
@@ -134,19 +136,24 @@ export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true, reloa
     if(!state)return false;
     const targetCurrent=()=>admitted() && (state.target ? isCurrentGameTarget(state.target) : getPolicyGame()===null);
     if(!targetCurrent() || (await readCurrent(detectPowerModeReliable()))!==side || !targetCurrent())return false;
-    setFloatRtssLinked(false);
+    // Editing another power bank/owner only saves its preferences. It must
+    // not report a dispatch or push an unrelated live cap.
+    if(submittedEdit && (submittedEdit.side!==side || submittedEdit.dedicated!==state.dedicated))return false;
     const value=state.pair[side];
+    if(submittedEdit?.fps!==undefined && submittedEdit.fps!==value.fps)return false;
+    setFloatRtssLinked(false);
     const current=()=>targetCurrent() && (powerSourceMode.value===null || powerSourceMode.value===side);
     if(!current())return false;
     // A stale read may still return later. Its result must not block the next
     // owner; writes below still settle in the original serial queue.
-    const actual=await readCurrent(readRtssLimit(current));
-    if(actual===undefined || !current())return false;
-    if(actual!==value.fps || rtssReloadPending || reloadAfterWake){
-      // The profile can survive a sleep that reset RTSS's live settings.
-      const retryReload=rtssReloadPending||reloadAfterWake;
+    const storedLimit=await readCurrent(readRtssLimit(current));
+    if(storedLimit===undefined || !current())return false;
+    // Global is a disk profile, not live RTSS state. For an explicit edit,
+    // wake or owed reload, a matching file skips only the file replacement.
+    const mustDispatch=!!submittedEdit || reloadAfterWake || rtssReloadPending;
+    if(storedLimit!==value.fps || mustDispatch){
       rtssReloadPending=true;
-      const reloaded=await setRtssLimit(value.fps,current,retiredRead,powerScope,retryReload);
+      const reloaded=await setRtssLimit(value.fps,current,retiredRead,powerScope,mustDispatch,confirmed.publicationRevision,!!submittedEdit);
       // A completed reload clears the debt even if the old caller was retired.
       if(reloaded)rtssReloadPending=false;
       if(!reloaded||!current())return false;

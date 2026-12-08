@@ -3,6 +3,7 @@
 #include <string_view>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <cwctype>
 #include <cstdint>
 #include <utility>
@@ -67,10 +68,39 @@ inline bool patternMatches(std::wstring_view value,std::wstring_view pattern){
  }
  while(p<pattern.size()&&pattern[p]==L'*')++p;return p==pattern.size();
 }
-inline const std::vector<std::wstring>& gameLibraries(){
- static const std::vector<std::wstring> rules={
+inline constexpr auto kGameLibraryRules=std::to_array<std::wstring_view>({
 #include "game_library_blacklist_entries.h"
- };return rules;
+});
+inline const std::vector<std::wstring>& gameLibraries(){
+ static const std::vector<std::wstring> rules(kGameLibraryRules.begin(),kGameLibraryRules.end());
+ return rules;
+}
+// The fixed catalog is mostly literal names. Index those once at compile
+// time; wildcard entries, if added, keep the same matching semantics.
+template<std::size_t N>
+constexpr auto makeGameLibraryIndex(std::array<std::wstring_view,N> entries){
+ const auto wildcards=std::partition(entries.begin(),entries.end(),[](std::wstring_view rule){
+  return rule.find_first_of(L"*?")==std::wstring_view::npos;
+ });
+ std::sort(entries.begin(),wildcards);
+ return std::pair{entries,static_cast<std::size_t>(wildcards-entries.begin())};
+}
+template<std::size_t N>
+inline bool matchesIndexedGameLibraryName(std::wstring_view name,
+ const std::pair<std::array<std::wstring_view,N>,std::size_t>& index){
+ const auto& [rules,count]=index;
+ const auto wildcard=rules.begin()+count;
+ return std::binary_search(rules.begin(),wildcard,name)||
+  std::any_of(wildcard,rules.end(),[&](std::wstring_view rule){return patternMatches(name,rule);});
+}
+inline constexpr auto kGameLibraryIndex=makeGameLibraryIndex(kGameLibraryRules);
+inline bool matchesGameLibraryName(std::wstring_view name){
+ // Preserve the original first-entry fast path for the common Steam case.
+ constexpr auto first=kGameLibraryRules.front();
+ if constexpr(first.find_first_of(L"*?")==std::wstring_view::npos){
+  if(name==first)return true;
+ }
+ return matchesIndexedGameLibraryName(name,kGameLibraryIndex);
 }
 inline const std::vector<std::wstring>& emulators(){
  static const auto rules=[](){std::vector<std::wstring> result;

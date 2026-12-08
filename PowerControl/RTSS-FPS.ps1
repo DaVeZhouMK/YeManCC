@@ -1,6 +1,16 @@
-param([int]$Limit = 0)
+[CmdletBinding()]
+param([ValidateRange(0,2147483647)][int]$Limit = 0, [string]$RtssDirectory)
+$ErrorActionPreference = 'Stop'
 
 function Resolve-RTSS {
+    if ($RtssDirectory) {
+        if (-not [IO.Path]::IsPathRooted($RtssDirectory)) { throw 'RTSS directory must be absolute' }
+        $dir = (Resolve-Path -LiteralPath $RtssDirectory).ProviderPath
+        foreach ($name in @('RTSS.exe','RTSSHooks64.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf)) { throw "RTSS installation is incomplete: $name" }
+        }
+        return @{ Exe=(Join-Path $dir 'RTSS.exe'); Dir=$dir }
+    }
     $candidates = @()
     try {
         $p = @(Get-Process -Name RTSS -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -29,72 +39,64 @@ function Resolve-RTSS {
 }
 
 $rtss = Resolve-RTSS
-& (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir
-$GlobalPath = Join-Path $rtss.Dir 'Profiles\Global'
-$DllPath    = Join-Path $rtss.Dir 'RTSSHooks64.dll'
-
-# ensure RTSS is running so the profile reload takes effect
-if (-not (Get-Process -Name "RTSS" -ErrorAction SilentlyContinue)) {
-    try { Start-Process -FilePath $rtss.Exe -WorkingDirectory $rtss.Dir -WindowStyle Hidden; Start-Sleep -Milliseconds 800 } catch {}
+$running = @(Get-Process -Name RTSS -ErrorAction SilentlyContinue)
+if ($running.Count -gt 0 -and ($running.Count -ne 1 -or $running[0].Path -ne $rtss.Exe)) {
+    throw 'RTSS is running from a different or unconfirmed installation'
 }
-
-# 1) write the new Limit into the Global profile file (regex match ^Limit=, same as working HTA)
-try {
-    $c = @(Get-Content -Path $GlobalPath -ErrorAction Stop)
-    $hit = $false
-    for ($i = 0; $i -lt $c.Count; $i++) {
-        if ($c[$i] -match '^Limit=\d+') { $c[$i] = "Limit=$Limit"; $hit = $true; break }
-    }
-    if (-not $hit) { $c += "Limit=$Limit" }
-    # 原子写：先写临时文件再 MoveFileEx/ReplaceFileW 替换，避免 RTSS 在游戏内持续读取时读到半截导致崩溃/损坏。
-    # ⚠ 绝不做「截断式覆盖」：若目标被 RTSS 钩子短暂占用导致替换失败，重试若干次；仍失败则
-    #   保留原 Global 不动（只留下临时文件供排查），绝不写半截 → 否则 RTSS 配置会被写坏、无法启动。
-    $tmp = "$GlobalPath.tmp"
-    Set-Content -Path $tmp -Value $c -Encoding Default
-    Add-Type -MemberDefinition @'
-        [DllImport("kernel32.dll",SetLastError=true)] public static extern bool MoveFileEx(string s,string d,int f);
-        [DllImport("kernel32.dll",SetLastError=true)] public static extern bool ReplaceFile(string repl,string replwith,string backup,int dwReplaceFlags,System.IntPtr lpExclude,System.IntPtr lpClass);
-'@ -Name RtssMv -Namespace YM -ErrorAction SilentlyContinue
-    $replaced = $false
-    for ($a = 0; $a -lt 6; $a++) {
-        if ([YM.RtssMv]::MoveFileEx($tmp, $GlobalPath, 1)) { $replaced = $true; break }   # MOVEFILE_REPLACE_EXISTING=1
-        Start-Sleep -Milliseconds 50
-    }
-    if (-not $replaced) {
-        # ReplaceFileW 更能扛「目标正被其它进程打开」的场景（REPLACEFILE_WRITE_THROUGH=1）
-        if ([YM.RtssMv]::ReplaceFile($GlobalPath, $tmp, $null, 1, [System.IntPtr]::Zero, [System.IntPtr]::Zero)) { $replaced = $true }
-    }
-    if (-not $replaced -and (Test-Path $tmp)) {
-        # 替换失败：原 Global 保持完整，临时文件改名留存（不覆盖、不截断）
-        try { Move-Item -Force $tmp "$GlobalPath.failed" -ErrorAction Stop } catch { }
-    }
-} catch {
-    # file write failed (e.g. not elevated) - silently let RTSS continue
+# Keep the exclusion check before a cold launch. When RTSS is already
+# running, this legacy command only owns the Global limiter and its dispatch.
+# A failed write to an unrelated profile must not block that dispatch.
+if (-not $running.Count) {
+    $null = & (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir
 }
+$globalPath = Join-Path $rtss.Dir 'Profiles\Global'
 
-# 2) Call the RTSS SDK exports with their real signatures.
-# LoadProfile is void(LPCSTR) and UpdateProfiles is void().  They are not
-# rundll32 entry points; rundll32 would pass HWND/HINSTANCE/LPSTR/int and can
-# make LoadProfile treat a window handle as a string pointer.
-# ⚠ 不要 SaveProfile：那会让 RTSS 把"内存里的旧状态"写回磁盘，覆盖刚改的内容甚至写坏（损坏根因）。
-try {
-    if (-not [Environment]::Is64BitProcess) { throw '需要 64 位 PowerShell 才能调用 RTSSHooks64.dll' }
-    $dllLiteral = $DllPath.Replace('\', '\\').Replace('"', '\"')
-    $source = @"
-using System;
+# Preserve the Windows INI encoding and every unrelated setting. Publish
+# a complete temp file before starting or dispatching to the RTSS host.
+if (-not ('YMCC.RtssFrameLimitIni' -as [type])) {
+    Add-Type -TypeDefinition @"
 using System.Runtime.InteropServices;
-public static class YeManRtssProfileApi {
-    [DllImport("$dllLiteral", EntryPoint="LoadProfile", CallingConvention=CallingConvention.Cdecl, CharSet=CharSet.Ansi)]
-    public static extern void LoadProfile([MarshalAs(UnmanagedType.LPStr)] string profile);
-    [DllImport("$dllLiteral", EntryPoint="UpdateProfiles", CallingConvention=CallingConvention.Cdecl)]
-    public static extern void UpdateProfiles();
-}
+using System.Text;
+namespace YMCC { public static class RtssFrameLimitIni {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool WritePrivateProfileString(string section, string key, string value, string path);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    static extern uint GetPrivateProfileString(string section, string key, string fallback, StringBuilder value, uint size, string path);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool MoveFileEx(string source, string destination, uint flags);
+    public static string ReadLimit(string path) {
+        var value = new StringBuilder(32);
+        GetPrivateProfileString("Framerate", "Limit", "", value, 32, path);
+        return value.ToString();
+    }
+}}
 "@
-    Add-Type -TypeDefinition $source -ErrorAction Stop
-    [YeManRtssProfileApi]::LoadProfile('')
-    [YeManRtssProfileApi]::UpdateProfiles()
-} catch {
-    Write-Error "RTSS profile reload failed: $($_.Exception.Message)"
 }
+$value = $Limit.ToString([Globalization.CultureInfo]::InvariantCulture)
+if ([YMCC.RtssFrameLimitIni]::ReadLimit($globalPath) -ne $value) {
+    $tmp = "$globalPath.ymcc-$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::Copy($globalPath, $tmp, $false)
+        if (-not [YMCC.RtssFrameLimitIni]::WritePrivateProfileString('Framerate','Limit',$value,$tmp) -or
+            [YMCC.RtssFrameLimitIni]::ReadLimit($tmp) -ne $value) { throw 'RTSS Global limit could not be prepared' }
+        $committed = $false
+        for ($i = 0; $i -lt 6; $i++) {
+            if ([YMCC.RtssFrameLimitIni]::MoveFileEx($tmp,$globalPath,9)) { $committed = $true; break }
+            Start-Sleep -Milliseconds 50
+        }
+        if (-not $committed) { throw 'RTSS Global limit could not be committed; live dispatch was not attempted' }
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
+}
+if ([YMCC.RtssFrameLimitIni]::ReadLimit($globalPath) -ne $value) { throw 'RTSS Global limit readback did not match' }
 
-if ($Limit -eq 0) { Write-Output "RTSS framerate limit DISABLED (no cap)" } else { Write-Output "RTSS framerate limit -> $Limit FPS" }
+if (-not $running) {
+    Start-Process -FilePath $rtss.Exe -WorkingDirectory $rtss.Dir -WindowStyle Hidden | Out-Null
+    Start-Sleep -Milliseconds 800
+}
+$running = @(Get-Process -Name RTSS -ErrorAction SilentlyContinue)
+if ($running.Count -ne 1 -or $running[0].Path -ne $rtss.Exe) { throw 'Selected RTSS process is not running' }
+# A matching Limit can follow an unsuccessful dispatch, so still reload.
+& (Join-Path $PSScriptRoot 'RTSS-ReloadProfiles.ps1') -RtssDirectory $rtss.Dir -RefreshFrameLimitUi
+Write-Output "RTSS profile dispatch acknowledged (configured limit: $Limit FPS; 0 is uncapped)"

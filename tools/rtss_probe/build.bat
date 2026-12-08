@@ -17,5 +17,5 @@ call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliar
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /utf-8 /EHsc /MT /DUNICODE /D_UNICODE /LD mock_hooks.cpp /Fo"%OUT%\mock_hooks64.obj" /Fe"%OUT%\host\RTSSHooks64.dll" /link /IMPLIB:"%OUT%\mock_hooks64.lib"
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++20 /utf-8 /EHsc /MT /DUNICODE /D_UNICODE native_client_test.cpp /I"..\..\deps\json" /Fo"%OUT%\native_client_test.obj" /Fe"%OUT%\client_test.exe" /link user32.lib
+cl /nologo /std:c++20 /utf-8 /EHsc /MT /DUNICODE /D_UNICODE native_client_test.cpp /I"..\..\deps\json" /Fo"%OUT%\native_client_test.obj" /Fe"%OUT%\client_test.exe" /link user32.lib advapi32.lib bcrypt.lib
 exit /b %errorlevel%

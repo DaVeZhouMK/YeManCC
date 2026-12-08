@@ -1,5 +1,5 @@
 import { loadSettings, updateSettings, getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState } from './settingsRepository';
-import { captureTaskBatchPower, DESKTOP_MODE_BOOT_TASK, taskExists, toggleTask, withFirstTaskPower, type TaskPower } from './yeman';
+import { bindScheduledTaskPower, captureTaskBatchPower, DESKTOP_MODE_BOOT_TASK, taskExists, toggleTask, withFirstTaskPower, type TaskPower } from './yeman';
 
 export { DESKTOP_MODE_BOOT_TASK };
 export const DESKTOP_MODE_BOOT_CHANGED_EVENT = 'desktop-mode-startup:changed';
@@ -37,7 +37,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
         await updateSettings(settings => {
             check();
             settings.startupDesired = { ...settings.startupDesired, desktopModeOnBoot: enabled };
-        }, {}, { powerScope: power.powerScope, check, confirm: async () => {
+        }, {}, { powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision, check, confirm: async () => {
             await power.confirm(); check(); settingsMayHaveCommitted = true;
         } });
         await power.confirm(); check();
@@ -58,7 +58,8 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
 /** First app startup only: prepare the next-logon task; never run its script now. */
 export function ensureDesktopModeStartupDefault(signal: AbortSignal): Promise<void> {
     const generation = getSettingsGeneration();
-    return withFirstTaskPower(signal, power => serialized(async () => {
+    return withFirstTaskPower(signal, submitted => serialized(async () => {
+        const power = bindScheduledTaskPower(submitted);
         const settings = await readConfirmedSettings(generation, power);
         // An explicit ON or OFF is also the migration receipt. Page reads and
         // later renderer/app restarts never silently replace the user's choice.
@@ -66,9 +67,9 @@ export function ensureDesktopModeStartupDefault(signal: AbortSignal): Promise<vo
         await commit(true, generation, power);
     }));
 }
-export async function setDesktopModeStartup(enabled: boolean): Promise<void> {
-    const generation = getSettingsGeneration();
-    const power = captureTaskBatchPower();
+export async function setDesktopModeStartup(enabled: boolean, submitted = captureTaskBatchPower(),
+    generation = getSettingsGeneration()): Promise<void> {
+    const power = bindScheduledTaskPower(submitted);
     return serialized(async () => {
         await readConfirmedSettings(generation, power);
         await commit(enabled, generation, power);

@@ -1,9 +1,9 @@
 #include "fan_resume_evidence.h"
 #include <iostream>
-#include <stdexcept>
 using namespace ymcc::fan_session;
 static int checks = 0;
-static void check(bool ok, const char* message) { ++checks; if (!ok) throw std::runtime_error(message); }
+static int failures = 0;
+static void check(bool ok, const char* message) { ++checks; if (!ok) { ++failures; std::cerr << "FAIL " << message << '\n'; } }
 int main() {
     using nlohmann::json;
     const auto base = json{{"state", "Ready"}, {"powerState", "On"}, {"resumePhase", "Ready"},
@@ -33,10 +33,28 @@ int main() {
             check((classifyResumeReply(reply, static_cast<std::uint64_t>(target)) == ResumeVerdict::Recovered) == (actual == target), "exact-generation matrix");
         }
     }
+    // The producer derives both the envelope and state phase from its snapshot.
+    // A contradictory phase must not make a stale Ready label authoritative.
+    for (const auto phase : {"Resuming", "Suspended", "Suspending", "AwaitingCloseCleanup", "FaultLocked", "AwaitingControl", "future-phase"}) {
+        auto state = base;
+        state["resumePhase"] = phase;
+        check(evaluate(state) == ResumeVerdict::Pending, "explicit non-Ready state phase vetoes Ready label");
+        ResumeReply reply;
+        check(parseResumeReplyValue(json{{"ok", true}, {"resumePhase", "Ready"}, {"state", state}}, &reply), "contradictory state phase parsed");
+        check(!reply.ready && classifyResumeReply(reply, 2) == ResumeVerdict::Pending, "outer Ready cannot mask explicit non-Ready state phase");
+        check(parseResumeReplyValue(json{{"ok", true}, {"resumePhase", phase}, {"state", base}}, &reply), "contradictory outer phase parsed");
+        check(!reply.ready && classifyResumeReply(reply, 2) == ResumeVerdict::Pending, "explicit non-Ready outer phase vetoes state Ready");
+    }
     auto conflict = base; conflict["powerOperationGeneration"] = 3;
     check(evaluate(conflict) == ResumeVerdict::Failed, "contradictory generations denied");
     auto noWork = base; noWork["state"] = "AwaitingControl"; noWork["resumePhase"] = "AwaitingControl"; noWork["powerOperationOutcome"] = "await-user";
     check(evaluate(noWork) == ResumeVerdict::NoWork, "empty restore is no-work, not recovered");
+    ResumeReply noWorkReply;
+    auto hiddenTransition = noWork; hiddenTransition["resumePhase"] = "Resuming";
+    check(parseResumeReplyValue(json{{"ok", true}, {"resumePhase", "AwaitingControl"}, {"state", hiddenTransition}}, &noWorkReply), "contradictory no-work snapshot parsed");
+    check(classifyResumeReply(noWorkReply, 2) == ResumeVerdict::Pending, "outer AwaitingControl cannot mask an explicit state transition");
+    check(parseResumeReplyValue(json{{"ok", true}, {"resumePhase", "Ready"}, {"state", noWork}}, &noWorkReply), "contradictory no-work envelope parsed");
+    check(classifyResumeReply(noWorkReply, 2) == ResumeVerdict::Pending, "outer Ready cannot settle state AwaitingControl");
     ResumeReply r;
     check(parseResumeReply(R"({"state":{"state":"Ready","unknownState":false,"hcCloseCleanupPending":false}})", &r), "legacy parsed");
     check(classifyResumeReply(r, 2) == ResumeVerdict::Recovered, "legacy absent fields remain compatible");
@@ -73,5 +91,6 @@ int main() {
         ResumeReply rejected; rejected.errorCode = code;
         check(isTerminalResumeRejection(409, rejected), "known rejection never becomes a Ready deadline");
     }
-    std::cout << "{\"ok\":true,\"checks\":" << checks << ",\"hardwareCalls\":0,\"networkCalls\":0,\"productionHeader\":\"fan_resume_evidence.h\"}\n";
+    std::cout << "{\"ok\":" << (failures ? "false" : "true") << ",\"checks\":" << checks << ",\"hardwareCalls\":0,\"networkCalls\":0,\"productionHeader\":\"fan_resume_evidence.h\"}\n";
+    return failures ? 1 : 0;
 }

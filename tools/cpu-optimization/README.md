@@ -556,6 +556,49 @@ TID 22512 and check sampled execution before changing query cadence or input
 policy. This non-elevated pass left WPR idle, did not change settings, and
 kept no trace, binary, or test fixture.
 
+**Installed v0.0.46 scheduling follow-up (2026-12-07).** One elevated
+10.007 s capture matched 42 GameViewer foreground observations. YMCC was
+in manual `on` / `ymcc` mouse mode; this was neither CK3 nor Auto, and
+no A/B was run. Replay reported zero lost events but 31.8369 CPU-ms
+unbound (`PARTIAL_INTERVAL_OBSERVED_PEAKS_ONLY`). Observed host peak
+lower bounds at 10 / 25 / 100 / 250 ms were 3.6754 / 3.8996 / 7.1081 /
+14.4486 CPU-ms. TID 53588 led the short windows; TID 44904 led the longer
+ones and owned the main and Raw Input sink windows in post-replay
+readback. That is not in-window stack attribution. The installed EXE
+had no matching private symbols, so these data do not attribute CPU to
+foreground EXE queries or mouse callbacks. The 112,721,920-byte ETL and
+replay scratch were removed; the compact receipt is
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\V46ManualScheduling-566ddbf8.json`.
+
+**Installed v0.0.46 manual role counters (2026-12-07).** A separate
+12.010 s observation bound the main process, its same-image Decky
+binding worker, and its recovery child by held identities. Across 48
+process-counter intervals (~231–265 ms), the main process accumulated
+234.375 CPU-ms / 1,228,605,030 cycles; the worker and recovery child
+showed 297,560 and 728,850 cycles respectively (both below the CPU-time
+counter resolution in this window). This was manual `on` / `ymcc`,
+non-CK3, and foreground observations were mixed. It narrows the observed
+work to the host among these three processes in this scene only; it is
+not stack attribution, scheduler-peak evidence, or a candidate result.
+No ETL was created. Compact receipt:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\V46ManualRoleCounters-5201339f.json`.
+
+A later scheduling attempt on that live host was canceled on a foreground
+PID change. It yielded no ETL or peak report; WPR returned idle. Keep the
+known-foreground gate rather than interpreting a mixed window as stable.
+
+**Installed v0.0.46 CK3 foreground, manual On.** Restoring the verified
+Steam-started CK3 window in the capture process qualified a 10-second
+manual `on`/`ymcc` sweep with 42 matching foreground samples. The in-game
+scene was not independently verified. Replay lost zero events but left
+98.9581 CPU-ms unbound; report coverage is partial. Host peak bounds at
+10/25/100/250 ms were 10.5963/18.7593/36.3926/52.3978 CPU-ms, with equal
+reported lower and upper limits at those widths. This does not establish
+an Auto baseline, EXE-query attribution, or a comparison across scenes.
+The 148,373,504-byte ETL and replay scratch were removed. Compact record:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\V46-CK3Manual-e52b35ab.json`.
+
+
 The mouse foreground image query and the JoyXoff exact-path check no
 longer pre-clear their 64 KiB path buffers. Both consume only the character
 range returned after a successful Win32 query. Capacity, query count,
@@ -1532,6 +1575,18 @@ cache reuses the parsed document, not stale bytes. No redundant fresh read
 within one refresh was established, so do not skip those checks based on
 these counts. This replay does not establish an installed peak reduction.
 
+The installed v0.0.46 checkpoint (`V46FileIo-3c046d08.json` in the
+YmccPeakIndex evidence directory) captured 10.013 s without a qualified
+foreground game. Four held host thread instances recorded 33 settings
+file read initiations (23, 5, 3 and 2), with the same totals for Create
+and QueryInfo. The replay lost no events but marked the interval partial
+(0.105 CPU-ms unbound). The 25 ms observed host peak was 2.8001 CPU-ms.
+The release image lacks the exact private symbol binding: the 23-read
+thread is not attributed to the old shortcut caller just because its
+count matches. No rate, per-read cost or redundancy verdict transfers
+from the old CK3 run. The single trace and replay outputs were disposed
+after checking the compact receipt.
+
 The monitor's valve reconciles the policy epoch before reading fresh
 recognition files. Matching metadata alone cannot replace those reads, and
 the target file has a separate heartbeat for legacy readers. A narrower
@@ -1574,6 +1629,73 @@ check. The updated desktop fixture passed 8,193 checks, including 495 new
 flag comparisons against the joined-path reference. The foreground fixtures
 again passed 771 and 13 checks with the same fake read counts. Compiler
 outputs were removed. This removes comparisons, not Windows image reads.
+
+The Start11 foreground check now identifies its executable suffix once and
+compares the remaining exact prefix with the two Program Files roots.
+Windows Start still requires the shell verdict and short-circuits before
+root resolution. The mapper passed 13,152 checks, including old-result
+equivalence and lazy-root admission; the extracted production wrapper
+passed MSVC syntax checking. No process query, detection interval, or
+input route changed. This local check does not measure installed peaks.
+
+Auto mouse now looks up the static game-library executable names in a
+compile-time index instead of running the wildcard matcher across every
+literal on a miss. Wildcard rules still use the original matcher, and the
+first exact match (Steam) retains a direct fast path. Manual mode, game
+and emulator precedence, and the public catalog order are unchanged.
+The native desktop mapper passed 14,018 checks, including every catalog
+entry, near misses, and a mixed literal/wildcard control. An isolated
+MSVC `/O2` leaf benchmark (11 alternating pairs per input group, same
+results checked) showed median paired thread-cycle ratios about 0.23
+for ordinary misses, 0.24 for a mixed set, and 0.40 for a first-entry
+Steam hit. The first draft without the Steam shortcut regressed that
+hit (about 1.79). These are local matcher cycles, not any change to OS
+image-query counts or installed CPU peaks. Compiler scratch was removed.
+
+Manual On was evaluated separately: folding the whole basename once and
+sharing the literal part of the Auto index (with exact matches in the
+wildcard tail) passed the frozen-main application boundary fixture
+(473 checks each in Checked and Optimized). The live worktree fixture
+compile was blocked by its missing port for a parallel UI setting;
+the selected foreground consumer was byte-equivalent after newline
+normalization. A local MSVC `/O2` leaf comparison used 11 A/B/B/A blocks
+per group and checked matching results. Median candidate/original thread
+cycles were 1.88 for ordinary misses, 1.21 for a Steam hit, 1.19 for other
+library hits and 2.42 for mixed-case names (wall ratios 1.88, 1.16, 1.19,
+2.46). Folding all characters up front is not a safe cost win over the
+old short-circuiting comparisons. The Manual candidate was discarded;
+Auto remains indexed. This comparison did not measure foreground Win32
+queries, installed exposure, or CPU peaks.
+
+`-Candidate AutoLibraryIndex0046` isolates this index in the controlled
+Auto foreground campaign. The initial build used
+`20261208-020406-mainline-fast` as A and replaced only two headers in B
+with the exact `88137b9` blobs. The ordered include sequence was identical (1,818
+entries); the catalog input and EXE/PDB layout were verified in each arm.
+Both arms were built, but the first receipt callback had a PowerShell
+variable collision. The repeated build recorded the seals and cleaned
+its scratch. Only the compact receipt was kept:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\AutoLibraryIndex0046-Build.json`.
+
+The private rollback drill passed all four cases without touching the
+installation. The live runner's read-only preflight reached the scene
+check and refused minimized CK3; no arm was installed or captured. Use
+this selector with the same `-PeakSweep`, replay, focus plan and native
+log options as `SharedForeground0046`, once CK3 stays restored when the
+comparison window is in front. This test isolates the index, not the
+Start11 or earlier name-processing changes.
+
+The Auto campaign also checks persisted controller ownership before it
+builds or swaps. The installed v0.0.46 host (PID 25780, birth
+134411408747217460) had published `steamdeck_managed` with provider Steam
+and no foreground identity. Its saved input target was SteamDeck with
+both mapping and gyro enabled. The check-only run rejected this saved
+profile without changing settings or starting WPR. A test profile must
+leave the mouse to YMCC; a saved `auto` / `ymcc` pair alone is not enough.
+The offline exposure reader also rejects explicit Steam ownership from
+the held writer inside an arm, even on an unclassified or cached row.
+Other writers and out-of-window rows remain excluded. Seven saved-owner
+controls and 45 foreground-receipt checks passed. No live A/B was run.
 
 The held-process image identity also retains one UTF-8 round-trip decode.
 Start-menu, manual, and Auto policy readers reuse that decoded path instead
@@ -2024,6 +2146,21 @@ of 128 projections per arm). This excludes file I/O, console processing,
 and startup handoff. Temporary output was removed; no log copy or ETL was
 retained. Installed CK3 peak impact remains unmeasured.
 
+The GameLink discovery and pre-bind Tracker calls intentionally do not
+share a result: the second `RunningListAndProcess` request happens after
+the client/game pins, and can refuse a change between checkpoints. The
+active round separately requests `ProcessLifetime` evidence before the
+Steam UI transaction. The existing fresh fixture requires a second
+physical game/console pair even for an otherwise equivalent post-pin
+call. Do not collapse those requests or substitute cached authority.
+Within each admitted read, `observeImpl` now consumes the immutable
+binding projection directly rather than copying its status and timestamp
+into a temporary `Binding`. The sealed snapshot still owns its original
+fields. `-TemporaryGameLinkJoin` passed 23 fresh checks (15 game and 15
+console reads) and 6 original-scope cases (33 assertions), then removed
+its private outputs. This eliminates a source-level copy, not a file read;
+installed peak impact was not measured.
+
 The frozen native pair builder now supports the build-only selection
 `GameLinkFreshProjection`. Both arms share the same two pinned Tracker
 parser headers. A reverses only the three fresh route expressions in the
@@ -2206,6 +2343,362 @@ the median thread-cycle ratio was 0.6346. Temporary outputs were removed.
 The installed manual-mode scene does not prove an active temporary override
 or a peak reduction. No settings or installed binaries were changed.
 
+The read-only Steam Deck guard now compares the existing target/motion
+objects to the saved shortcut context without cloning either object or
+constructing JSON for the comparison. Only each section's top-level
+`revision` is ignored, as before; session, owner, nested fields, saved
+fallback and the separate state-retirement path are unchanged. The old
+full verification stopped after 19 checks in both arms when it expected
+the const guard to clear state. The corrected fixture verifies denial by
+the guard and retirement by `effective()` separately. Both arms passed
+645 checks, including the same 148 canonical-context differential cases.
+On read-only local settings loaded outside the timed interval, eight
+alternating pairs of 200,000 active guard checks (matching, revision-only,
+target-changed and motion-changed) gave a median B/A thread-cycle ratio of
+0.0788, eight wins. This excludes settings I/O and other host work. No
+installed binaries, user settings or CK3 CPU acceptance changed.
+
+Effective-input revalidation also shares the borrowed comparison. It
+still copies the input for its owned result and invokes the retirement
+hook before clearing; it no longer builds a second canonical JSON just
+to test equality. Against `f6ed9ba`, both `/O2 /W4 /WX` arms passed 646
+checks, including 148 effective-output, owner and retirement comparisons.
+The first fixture run surfaced the baseline type error for a matching
+non-object array; the test then verified that both arms preserve it.
+Eight alternating 30,000-call pairs gave a median thread-cycle ratio of
+0.5135 for an active override (8/8 wins), 1.0014 for inactive (4/8).
+The timed calls include output creation/destruction but not settings
+file reads. This is not an installed-host CPU peak result.
+
+Native effective-input settings now keep the existing immutable section
+view (or borrow the already supplied input) through output construction
+and diagnostics, instead of copying a whole extra input tree. The
+ordinary reader still takes its file guard, reads current bytes, and
+selects primary/backup; supplying input still skips the read. An extracted
+native-body fixture matched read counts, snapshot replacement, diagnostics,
+active overlay, retirement and empty-input behavior. The startup observer
+passed 58 checks; its standalone invocation needed the JSON include path
+and suppression of the existing unused helper warning (C4505).
+In eight alternating 25,000-call pairs using in-memory snapshots of local
+settings, median cycle ratios were 0.3306 for supplied input and 0.3319
+for the view path (both 8/8 wins). No actual reader I/O, installation,
+or CK3 peak comparison was timed in that benchmark.
+
+Auto mouse foreground classification now borrows the already CRT-folded
+image basename and strips exactly one `.exe` in a view. The general
+mixed-case classifier still uses the original normalization. Catalog and
+custom-rule ordering, PID/birth/full-path game proof, and foreground
+fences stay unchanged; no process-query cadence is changed.
+`node tools/mouse_mode_policy_selftest.mjs <temp> --selected application-copy-boundary`
+passed 253 checks each in Checked and Optimized against the isolated
+mainline change, including 240 differential cases. The concurrent dirty
+`main.cpp` checkout could not build the fixture because an unrelated
+extracted slider shortcut references an unstubbed global.
+The default full suite stops at check 123 (`same-top-game-instance-foreground-disables`)
+on both the untouched baseline and candidate; this is not a full-suite pass.
+In a local MSVC `/O2` classifier-only microbenchmark, eleven old/new/old
+triplets of 160,000 calls per arm gave median thread-cycle ratios of
+0.6376 on a mixed basename workload and 0.8079 for short names (both
+11/11 wins). Unknown identity was also checked and still returns before
+classification. This timed already-folded input, not process queries,
+whole-app CPU, or a live CK3 workload. No installation or settings changed.
+
+Follow-up repaired only the mouse-policy fixture: it now publishes a
+qualified exact game identity, distinguishes a pending/retired observation
+from a current game-name rule, and checks that unknown focus does not
+issue an unauthorized provider command. Both unmutated full fixture
+variants passed 759 checks against the committed native source; five
+negative variants failed at their intended assertions. The runner rejects
+missing mutation anchors and removes each owned compiler directory on
+success or exception, keeping the logs and result JSON. This is fixture
+qualification, not an installed peak measurement.
+
+For the separate host-level foreground-classification comparison, use
+`Build-OverlaySettings0045Pair.ps1 -CheckOnly -Candidate FoldedForeground0046`.
+
+The live Auto consumer now also shares the extracted, suffix-stripped
+basename between explicit mouse overrides and game/application matching.
+The target proof still consumes the full folded path and exact PID/birth;
+override precedence, the empty-image metadata case, and case folding are
+unchanged. This removes a second basename/suffix pass, not a Win32 process
+query. Use `-Candidate SharedForeground0046` for the v0.0.46 stock A vs
+combined Auto changes (`5402c6c` and `fd27c02`) B comparison. The older
+`FoldedForeground0046` selector still measures `5402c6c` alone. Both read
+pinned committed header bytes, not the mutable worktree. The build callback
+must use the private arm EXEs and PDBs before returning; the builder then
+removes both arms and compiler scratch. A build-only receipt is not CPU
+measurement evidence.
+
+Manual On also now borrows a single extracted basename for its literal
+library check and YMCC override check. It keeps the original case-insensitive
+comparisons, rule precedence, and backend admission, without entering Auto
+game classification. This follow-up is not in the two pinned Auto test arms.
+On the admitted async focus path, a matching known identity returns without
+another process image query; retry and post-probe freshness guards remain.
+That source property is not a measurement of field query frequency.
+The updated native handoff fixture passed 1,333 checks in each of Checked
+and Optimized. The manual-classifier-only `/O2` test (11 alternating pairs,
+96,000 calls per arm, same-result checks) recorded median cycle ratios of
+0.677 with empty overrides and 0.826 with sparse overrides (11/11 lower in
+each). The test overlapped compilation of the unrelated handoff test, so
+report the paired thread cycles as a local result, not an idle-host or
+installed CPU claim. Compact receipt:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\ManualMouseNameCost-0a64e06229bd.json`.
+
+For the separate alternating Auto workload, pass `-AlternatingForegroundPlan`
+to `Capture-YmccCpuStacks.ps1 -Mode Capture -PeakSweep`. The JSON plan
+contains `exeSha256`, `backend`, `game` and `desktop` (each with `pid`,
+string `birth` FILETIME and string decimal `hwnd`), and an odd-length
+`sequence` alternating `game`, `desktop`, ..., `game`. The collector holds
+both process identities and passively samples foreground PID + HWND at
+roughly 100 ms intervals; the caller arranges the focus changes.
+Alternatively add `focusOffsetsMs` to opt into bounded Win32 foreground
+requests: e.g. `[0,4000,8000,12000,16000]` for a 20-second sweep. Start
+from the exact planned ordinary window; the first game activation is then
+inside the measured window, rather than relying on the change-only log to
+republish an already stable game. Both windows must be visible and not
+minimized at activation. The collector verifies actual PID/HWND after each
+request, cancels its own trace on missed deadlines or unexpected focus,
+and does not inject keys or restore/minimize any window.
+Use `Read-MouseForegroundExposure.mjs --require-trajectory` on the sweep
+window, plan and native logs. It requires the sampled sequence and native
+Auto publications to agree. This cannot prove focus between samples or
+qualify ETL coverage, cross-arm workload equivalence or CPU savings. The
+legacy steady comparison explicitly rejects alternating-focus sweeps.
+
+After `PreciseCpu --peak-sweep`, join one arm with
+`Read-AutoMousePeakArm.mjs <capture> <PEAKS.json> <plan> <native-log...>`
+while the private ETL exists. The reader rehashes the ETL and checks the
+save owner, replay PID/window, scheduler coverage, host peak bounds, and
+native Auto publications against sampled focus. It emits a compact receipt
+without retaining trace contents or promoting a partial interval to a
+complete peak. It does not delete inputs or claim a CPU win; the private
+campaign owner handles cleanup and cross-arm comparison.
+
+The `Measure-OverlaySettings0045Steady.ps1 -Candidate SharedForeground0046
+-PeakSweep` campaign takes `-GamePid`, `-GameBirth`, the pinned
+`-PeakReplayExe`, `-AutoFocusPlan`, and `-AutoNativeLog` (one to four full
+paths, oldest to newest). The input plan uses the shape above with control
+offsets; the campaign supplies each sealed EXE hash. Start with `-CheckOnly`
+(no focus or install changes). A live run needs an elevated interactive
+shell, a responsive CK3 scene with non-minimizing foreground transitions,
+and persisted Auto mode with the chosen backend. It does not edit settings.
+For the installed CK3 preflight, Native Auto had published `game` with the
+exact game PID/birth plus `game_foreground`/`complete`. The campaign was
+not started: the CK3 window was minimized and its saved display mode was
+`fullscreen`. Use borderless/windowed mode so CK3 stays restored when the
+ordinary window owns the foreground.
+
+A separate fixed-foreground Auto/ymcc diagnostic on installed 0.0.46 used
+42 matched CK3 foreground polls, zero lost events and exact export symbols
+(83/83 selected RVAs). Scheduler coverage was partial (112.15 CPU-ms
+unbound). The observed 10/25 ms host windows had 9.6599/10.9189 scheduled
+CPU-ms; one Steam GameLink worker led both at 7.8944/8.4718 scheduled
+CPU-ms, with fresh Tracker and recovery request frames in sampled stacks.
+The input BUS appeared in the 100/250 ms window samples. Separate regular
+CPU samples favored the BUS timer, so the common path and shortest peak
+leader need not be the same. These are not exclusive attribution, query
+cadence, or A/B acceptance; do not extrapolate the peak bounds or claim
+foreground EXE queries are absent. No install swap or settings change;
+ETL and replay scratch were removed. Compact peak receipt:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\V46-CK3AutoPeakStacks-c70bc2e79f.json`.
+
+### Virtual-input BUS peak with Steam-managed mouse (December 8, 2026)
+
+A ten-second installed v0.0.46 diagnostic held YMCC PID 25780 and the
+actual Escape from Tarkov foreground PID 39696 (42 matching checks).
+CK3 was absent; this was not a desktop-idle or Auto mouse A/B workload.
+The same YMCC writer's latest mouse receipt remained `steamdeck_managed`,
+with no foreground EXE identity in that receipt. No focus was changed.
+
+The same BUS timer thread led all four observed host peaks. At 10/25/100/250
+ms, it ran for 3.8993/9.1611/26.5563/66.8930 CPU-ms. The host bounds were
+[6.3418,13.5837], [11.7511,18.0607], [30.5045,34.3603], and
+[71.8787,71.8787] scheduled CPU-ms. The interval had 40.5171 unbound CPU-ms
+and zero unobserved CPU-ms. All 81 selected native RVAs resolved against
+the matching export. The leader's samples repeatedly included
+`inputHostSubmitPad`, `sgVirtualWriterAllowedNow`, and
+`sgPlatformIsAlwaysOnAlwaysConnected`. These overlapping samples are not
+exclusive cost or counts of OS calls.
+
+Source inspection identifies a candidate: the writer gate evaluates
+`sgShouldKeepInputDuringStandby()` before reading power, although Ready
+admission does not depend on that flag. The flag is necessary in Resuming;
+notification-pending, Unknown and final transport checks must still fail
+closed. Do not cache a power capability across notifications or move the
+actual issue check as part of this investigation. No BUS product edit was
+accepted from this diagnostic.
+
+Install/settings hashes matched after capture, WPR was idle, and the
+99,352,576-byte ETL and its private replay were removed. Compact receipt:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\V46-DesktopSteamManagedPeak-56aa7ec1.json`.
+
+The writer gate now omits the standby capability call when one coherent
+observation already admits Ready or denies a non-resume state. Active
+Resuming reads the live capability and then captures power again, so a
+pending notification or an unavailable reader during that call still
+rejects. No capability cache, input cadence change or transport issue
+check change. The production-function fixture passed 88 cases and 388
+assertions in each of four Checked/Release and diagnostic variants. It
+counts zero capability reads in Ready, sleep and pending states and
+checks revocation and loss of the reader during a resume capability call.
+Only the compact fixture receipt remains:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\WriterStandbyGate-f00ce383.json`.
+The hot path was qualified locally, not deployed or CPU-accepted.
+
+A separate local benchmark executed the two extracted gate bodies with
+an identical controlled snapshot provider and the real read-only
+`GetPwrCapabilities` call (11 alternating pairs per phase, 6,000 calls
+per arm). Ready gave identical admission and one snapshot per call; the
+candidate invoked the capability API zero times vs 6,000 per arm. It won
+11/11 leaf-cycle pairs. The Resuming control (non-AoAc result on this
+machine) kept the 6,000 capability reads, added one snapshot per call,
+and had a median paired cycle ratio of 1.029 (2/11 lower). A concurrent
+build was running. These intentionally isolated loops are not installed
+rates, peak reductions, or a live power transition. Compact receipt:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\WriterGateLeaf-3ca50afb.json`.
+
+`Build-OverlaySettings0045Pair.ps1 -Candidate WriterStandbyGate0046`
+originally constructed the isolated native A/B pair on
+`20261208-020406-mainline-fast`, changing only `sgVirtualWriterAllowedNow`
+from the exact `0f5c151` preimage to its postimage. Both complete arms
+passed with an identical ordered 1,818-entry include sequence. The
+EXEs, PDBs and build directory were removed after seal readback. Receipt:
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\WriterStandbyGate0046-Build.json`.
+
+The installed pair has since moved to `20261208-025613-mainline-fast`,
+which already includes both optimizations. Both selectors now pin that
+same exported EXE/identity pair (independent of the arm EXE hashes). The
+frozen source now supplies B; A restores the original single writer gate
+or the original two Auto headers, respectively. Each arm re-stages its
+own inputs into the shared private compile directory. `-CheckOnly` matched
+the current installation for both selectors and both private rollback
+profiles passed four cases without touching the install. The current
+saved controller profile still delegates Auto mouse to Steam; no setting
+was changed to force exposure.
+
+On the rebased writer pair, the first build reached B and failed its
+pre-compile hash check because A's main was still staged. Explicit
+re-staging fixed the failure; both new arms sealed with the same ordered
+1,818-entry include sequence and exactly one selected shared-power header.
+Writer A/B EXE SHA-256 prefixes: `1f4110264a7d` / `0983ba9c37da`; PDB
+prefixes: `c60e949117bd` / `673ad410388f`. Both build scratch directories
+were removed. The rebased Auto pair has passed pin checks only.
+
+The corresponding `Measure-OverlaySettings0045Steady.ps1 -Candidate
+WriterStandbyGate0046 -PeakSweep` uses the same export/slot pair, fixed
+CK3 PID/birth, unchanged saved settings and six `AAABBA` arms. This
+selector does not force foreground: put CK3 in front and keep it there.
+It refuses to proceed while Escape from Tarkov is running. It rechecks
+before each arm swap, after launch and after capture, and keeps the
+original slot rollback. The reader requires matching held-host and
+trace identities, preserves scheduling uncertainty, and records samples
+containing both BUS and pad-submit frames on the same held-host stack.
+A missing stack match is not evidence of absent work. Even six positive
+arms do not prove matched input cadence or whole-tree improvement.
+Synthetic comparison and stack controls passed, and the private rollback
+drill passed four cases. Installed check-only refused the concurrent
+Tarkov scene before build or recording; no live arm was run.
+
+The first elevated run on the rebased writer pair reached arm A launch
+but rejected the changed raw settings hash before recording; original
+EXE/identity hashes were restored and the original host restarted. The
+installed restart's adjacent backup and primary differ only in
+`input.revision` and `input.startupAppliedSession`. The writer runner
+now admits exactly one such launch transition for the held PID, with
+its session time between process birth and observation. Every other
+settings byte must match. Before launch and again from the accepted
+post-launch snapshot through capture, the raw hash must match exactly.
+The runner never writes the settings itself. It records both raw hashes
+and the byte-projection hash in the per-arm startup receipt. Private
+controls cover foreign sessions, clock bounds, repeated revisions,
+policy changes, nested fields, and malformed or ambiguous markers.
+
+A later elevated retry stopped before quiescing: the slot had been
+replaced by the RTSS field pack and the adjacent settings copy showed
+real FPS policy changes, not just startup lease metadata. The new pair
+was left untouched. Writer and Auto now check the slot before each
+private arm build and before testing settings at pre-swap; the campaign
+receipt distinguishes pre-quiesce install drift from an attempted
+rollback without verified original hashes. Runtime peak evidence remains
+unavailable for both selectors.
+
+The existing guarded slot transaction restores the original EXE/identity
+before replay. If the slot also contains the same-image Decky binding
+worker, only the exact held child of the verified main process is admitted;
+it must exit with that owner before any swap. An unrelated duplicate is
+still a hard stop. The owning compiler scratch contains the ETLs and replay
+intermediates for automatic disposal. Only compact arm and campaign receipts
+are retained in the evidence directory.
+
+For `SharedForeground0046`, compare the compact receipts in chronological
+`AAABBA` order with `Compare-AutoMousePeaks.mjs <seals.json> <six receipts>`.
+The seals JSON maps `A` and `B` to the actual callback EXE SHA-256 values.
+The comparison requires distinct traces and YMCC instances, the same
+recording profile and exact foreground scene identities, and sampled
+transition/dwell timing within 250 ms of the first run. It reports B-minus-A
+intervals for both orderings and the A/A control envelope separately at
+10/25/100/250 ms. A lower observed peak on B is not a win if its upper
+bound includes A or the A/A control variation. These are host-only
+observations. Keep build/rollback provenance and settings parity outside
+this comparison; it does not declare a CPU acceptance or whole-tree win.
+A is the pinned v0.0.46 source; B projects only `5402c6c` (the exact
+classifier header and one caller replacement). Both retain the released
+same-frame mouse sample commit. `-UsePair` builds two sealed images,
+checks common includes and exact adjacent PDBs, and deletes the owned
+tree after the callback. `FoldedForegroundPdbProof` verifies the local
+PDB match, not execution of the optimized classifier. There is no
+`Measure-OverlaySettings0045Steady.ps1` mode for this pair: producer-frame
+exposure from the mouse sample-commit test cannot establish Auto focus
+classification. Admit a live run only with Auto enabled, qualified
+foreground identities, and the same focus transitions in each arm. A
+steady already-focused game alone does not exercise that sequence. Do
+not change persisted settings or deploy the pair during build-only checks.
+
+In the build-only run both arms compiled and linked, with the same 1,814
+include events in the same order. EXE/PDB SHA-256 prefixes were
+`b2a179fa309b`/`0eb1a88a5719` (A) and `fb81eab4a974`/`1d861b8ffdba` (B).
+The callback returned compact receipts; the build directory was verified
+absent after it returned. Neither image was launched or installed.
+
+After each scheduling arm, the read-only `Read-MouseForegroundExposure.mjs`
+checks ordinary `mouse-mode-context` receipts inside the already qualified
+`PEAK-SWEEP-WINDOW.json`. Invoke with that window, a JSON plan, and up to
+four distinct native-lifecycle streams (oldest rotation first). The plan
+contains the sealed `exeSha256`, `backend`, two exact `game`/`desktop`
+identities (`pid` number, `birth` and `hwnd` decimal strings), and an
+alternating `sequence` such as `["game","desktop","game","desktop","game"]`.
+The reader requires matching writer PID/birth, Auto mode, unchanged power
+and rules generation, and a resolved native classification for each role
+in order. Cached and unresolved rows cannot satisfy a transition. The
+compact receipt includes the first publication offset and sequence numbers;
+it does not prove continuous foreground, EXE query count, matched input,
+ETL completeness or CPU acceptance. Run scene qualification and the peak
+comparison independently. The reader introduces no logging or sampling in
+the native application. Its fixtures cover positive and negative receipt
+inputs, and the actual installed `on` record was rejected (no trace run).
+
+The mouse focus reader shares a single `ListenerExecutor` slot. Posting
+now delays owning callback construction until the existing try-lock, ready
+state and busy checks have passed. Only this mouse caller uses the concrete
+callable path; existing Steam observation callers still use `post`.
+Pending/settled results, retry timing, wake-on-completion, and window,
+PID, birth and image proof remain unchanged. This removes allocations on
+rejected submissions; it does not remove a process image query.
+`Test-MouseFocusQueueCost.cpp` passed 37 checks in each of three MSVC
+`/O2 /W4 /WX` runs with the real Windows thread pool. Suspend/resume,
+completion and permanent retirement behavior matched; an admitted large
+closure still allocates once. For a held busy slot, allocation fell from
+one to zero per rejection and median new/old posting-thread cycle ratios
+were 0.430, 0.414 and 0.412 (9/9 paired wins each). That controlled busy-slot
+load does not measure how often the installed mouse encounters it or prove
+an installed CPU peak improvement. The frozen v0.0.46 whole native TU
+with the exact isolated mouse-caller edit and header passed MSVC `/Zs`
+(1,814 include events); the first invocation missed the frozen native
+include root and failed before reaching the consumer. This was compile
+checking, not linking, deployment or live sampling. Both scratch runs
+and the cost fixture outputs were removed.
+
 The simulated-mouse sampler now commits the digital and stick masks already
 computed for the same queued frame. It keeps the sample clock, edge/repeat
 admission, feed-session checks, and mailbox lock in place. The native mouse
@@ -2269,6 +2762,40 @@ builder's temporary tree, so traces, PDBs and large replay output are
 removed with that tree. Compact exposure and peak receipts remain. These
 receipts do not automatically accept the candidate: activity must be
 comparable across arms, and detail-on is not the default detail-off scene.
+
+After the v0.0.46 release, the published main already contains the sample
+commit deduplication. The v0.0.45 projection check still passes, but its
+stock hash and RVAs must not be used on v0.0.46. The installed v0.0.46
+image inspected on December 7, 2026 had no CodeView debug-directory entry.
+A new causal comparison needs two sealed v0.0.46-source builds with their
+own matching PDBs, differing only in the five sample-commit replacements.
+The v0.0.46 desktop mouse self-test passed 8,202 checks with MSVC `/W4 /WX`;
+the broader production extractor still rejects the retired
+`desktopMousePauseForFocus` symbol. Neither is a CK3 peak measurement.
+
+Use `Build-OverlaySettings0045Pair.ps1 -CheckOnly -Candidate
+MouseSampleCommit0046` to qualify the pinned v0.0.46 export. The script
+name is retained for the older candidate. In this pair, A reverses the
+five replacements in the release export and B restores the original
+release bytes; they share the remaining source, link inputs and SDK.
+`-UsePair` builds both arms with adjacent PDBs and passes the sealed pair
+to its callback before deleting the owned build directory.
+The December 7 build-only run compiled and sealed both arms with the
+same 1,814 include events. Both adjacent PDBs independently resolved the
+detail/counter RVAs to `30417505`/`29028468`; the EXE SHA-256 prefixes
+were `bc98b38e` (A) and `d3f46f40` (B). The build scratch was removed.
+
+For the field run use `Measure-OverlaySettings0045Steady.ps1 -Candidate
+MouseSampleCommit0046 -PeakSweep` with the verified replay tool and a
+responding CK3 PID and birth. The release slot requires the exact installed
+EXE and native seal. Before any swap, the v0.0.46 preflight requires an
+explicit Boolean `domainLogs.virtual=true` in the default settings file;
+it never writes settings. Each arm must also show detail on from its own
+PDB-bound reader and prove in-window enqueue exposure. In replay, the
+compact exposure receipt binds the trace hash, foreground, and writer
+identity; the raw traces and PDBs remain disposable. The private v0.0.46
+rollback drill covers normal restoration, a mixed image/seal, a failed
+capture callback, and a busy slot, without touching the install.
 
 ### GameLink running observation: transfer the consumed Steam UI reply
 
@@ -2349,6 +2876,60 @@ same wait/directory suite passed 511 checks and all eight negative controls;
 the 43 state tests compared the new reads against the detached snapshot
 across all 41,472 status combinations. No new fixture or trace was created,
 and the temporary test output was removed. Installed peak effect is unmeasured.
+
+### GameLink listener inventory: reuse the within-read memo insertion point
+
+Each endpoint inventory remembers eligible and rejected PIDs locally. The
+first encounter now uses its ordered lookup position to insert that PID's
+verdict, with no second tree search. Subsequent TCP rows reuse the same
+verdict as before. The memo is never shared across inventories; both address
+families, fresh topology and the original image checks stay in place.
+
+Old and new `endpoint-parent-prefilter` receipts were byte-identical (14
+cases, 82 checks), including ownership, stale PID and dual-family cases.
+The wider listener inventory fixture still fails the existing Basic
+shared-owner generation assertion on both inputs; that is not a pass.
+Build and fixture files were disposed. No real Steam request, install
+change or measured CPU reduction from this check.
+
+### GameLink deduplication pair for 0.0.46
+
+`Build-OverlaySettings0045Pair.ps1 -Candidate GameLinkDedup0046` keeps all
+native sources and link inputs shared except the two exact Git changes
+`404db19` (immutable Tracker binding) and `8ac7b98` (listener memo insert).
+The original sampled 0.0.46 export completed both native arms with the same
+1,818-entry compiler include sequence, individual EXE/PDB hashes and
+automatic scratch disposal. The compact build receipt is
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\GameLinkDedup0046-Build.json`.
+
+The installed slot moved independently to the other 0.0.46 export with
+native SHA `48c12b0d…`. Both slot files were verified byte-for-byte against
+`20261208-014209-mainline-fast`; its two selected headers are unchanged
+relative to the original arm A. The explicit `-Current0046` build and slot
+checks bind this second export/slot tuple without widening the historical
+profiles. The completed build-only run used the earlier source export.
+
+`Measure-OverlaySettings0045Steady.ps1 -Candidate GameLinkDedup0046
+-PeakSweep` uses the current tuple and fixes CK3 in the foreground. Its
+six `AAABBA` arms bind the held game and YMCC instance to each replay,
+compare both B/A orders against A/A noise and scheduling bounds, and
+resolve symbols while the arm PDBs remain available. Only diagnostic
+and comparison receipts survive the private build/capture directory.
+This is a held-host test, not a whole-tree or alternating mouse test.
+Read-only preflight passed on PowerShell 7.4.6; the bounds reducer passed
+both orders and rejected profile, scene, trace reuse and clock drift.
+
+The first current-tuple live attempt on December 8, 2026 completed both
+arm builds but stopped at the first arm's pre-launch scene check after
+quiescing the installed host. Foreground ownership was observed on PID
+8840 (Edge), not the held CK3 PID 40980; the guarded focus attempt did not
+qualify. No arm was launched or captured, so there is no peak comparison.
+The slot was restored to the original EXE and native identity hashes, the
+original YMCC was relaunched, WPR was idle and both campaign build scratch
+and slot backup were gone. The compact failure receipt is
+`G:\YeManCC-Work\Testing\YMCC\Evidence\YmccPeakIndex-20261201\GameLinkDedup0046Peak-a45654b54342\CAMPAIGN.json`.
+For the next run, prefer a restored, responsive borderless/windowed CK3;
+do not relax the foreground check or treat this attempt as a CPU result.
 
 ### GameLink read packet: reuse the JSON-escaped fixed script
 

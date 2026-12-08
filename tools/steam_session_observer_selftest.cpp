@@ -1312,6 +1312,13 @@ int wmain(int argc, wchar_t** argv) {
         const auto exhaustedCpu = cpuTime();Sleep(1100);const auto afterBudgetCpu=cpuTime()-exhaustedCpu;
         std::cout << "EXHAUSTED_PENDING_IDLE_CPU_MS " << afterBudgetCpu/10000.0 << " over 1100ms\n";
         expect(retryCalls==4&&changes==postRestartCount+1&&afterBudgetCpu<1000000, "exhausted pending request waits for events with no further callbacks or CPU work");observer.stop();
+        {
+            Observer competingObserver(registry.path);
+            expect(observer.ownsSource() && !competingObserver.start([](bool){},[]{return false;}),
+                "ordinary stop retains exclusive source ownership");
+        }
+        observer.finishFactReadsForExit();
+        expect(!observer.ownsSource(), "terminal retirement releases the source before delegation tests");
         delegatedIdentityCases(root,childPath,registry);
         std::cout << "STEAM_SESSION_OBSERVER_OK tests=" << tests << " actualSteamOperations=0\n";return 0;
     } catch(const std::exception& e){std::cerr<<"FAILED "<<e.what()<<'\n';return 1;}

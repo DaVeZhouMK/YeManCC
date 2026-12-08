@@ -1,0 +1,168 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <string_view>
+static bool retireAtCommit=false;
+static void revoke();
+static BOOL WINAPI fixtureMove(LPCWSTR from,LPCWSTR to,DWORD flags){
+    const auto ok=::MoveFileExW(from,to,flags);
+    if(ok&&retireAtCommit&&std::wstring_view(to).ends_with(L"\game-media.json")){
+        retireAtCommit=false;revoke();
+    }
+    return ok;
+}
+#define MoveFileExW fixtureMove
+#include "shared_game_media.h"
+#undef MoveFileExW
+#include "sleep_power_revocation.h"
+#include "shared_game_media_server.h"
+#include <iostream>
+using json=ymcc::media::Json;
+namespace fs=std::filesystem;
+namespace fspath=std::filesystem;
+namespace power=ymcc::sleeppower;
+static fs::path root,index;
+static power::SharedPowerV1 snapshot;
+static power::RevocationMirrors mirrors;
+static unsigned events=0,descriptions=0,reconciles=0;
+static bool retireInDescription=false,throwInDescription=false,throwInEvent=false;
+static bool replaceDuringStage=false, replaceAfterCommit=false, sawTransition=false;
+static void revoke(){++snapshot.publicationRevision;mirrors.revoke();sawTransition=true;}
+static std::unique_ptr<ymcc::media::Store> store;
+static std::string disk(){std::ifstream f(index,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){
+    if(size!=sizeof(snapshot))return 0;
+    if(replaceDuringStage&&!sawTransition){
+        for(const auto& entry:fs::directory_iterator(index.parent_path()))
+            if(entry.path().filename().wstring().starts_with(L"game-media.json.tmp.")){
+                ++snapshot.publicationRevision;mirrors.revoke();sawTransition=true;break;
+            }
+    }
+    if(replaceAfterCommit&&!sawTransition&&disk().find("Committed fixture")!=std::string::npos){
+        ++snapshot.publicationRevision;mirrors.revoke();sawTransition=true;
+    }
+    *out=snapshot;return 1;
+}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){return *store;}
+static std::wstring U2W(const std::string& input){std::wstring out;for(unsigned char c:input)out.push_back(c);return out;}
+struct FixtureServer{
+    std::unique_ptr<ymcc::media::Server> real;
+    void reconcile(const json& entry){if(entry.contains("key"))++reconciles;if(real)real->reconcile(entry);}
+};
+// Fixture-only loopback HEAD: verify the server map, not a simulated callback count.
+static int head(const std::string& url){
+    const auto colon=url.find(':',7),slash=url.find('/',colon);
+    if(colon==std::string::npos||slash==std::string::npos)throw std::runtime_error("fixture URL missing");
+    const auto port=url.substr(colon+1,slash-colon-1);
+    struct Socket{ SOCKET fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);~Socket(){if(fd!=INVALID_SOCKET)closesocket(fd);} } client;
+    sockaddr_in dest{};dest.sin_family=AF_INET;dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);dest.sin_port=htons(static_cast<unsigned short>(std::stoi(port)));
+    const DWORD timeout=3000;
+    if(client.fd==INVALID_SOCKET||connect(client.fd,reinterpret_cast<sockaddr*>(&dest),sizeof dest)||
+       setsockopt(client.fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof timeout))throw std::runtime_error("fixture socket");
+    const auto request="HEAD "+url.substr(slash)+" HTTP/1.1\r\nHost: 127.0.0.1:"+port+"\r\nConnection: close\r\n\r\n";
+    if(send(client.fd,request.data(),static_cast<int>(request.size()),0)!=static_cast<int>(request.size()))throw std::runtime_error("fixture send");
+    std::string response;
+    char buffer[256];
+    while(response.find('\n')==std::string::npos&&response.size()<512){
+        const auto n=recv(client.fd,buffer,sizeof buffer,0);if(n<=0)throw std::runtime_error("fixture response");response.append(buffer,n);
+    }
+    if(!response.starts_with("HTTP/1.1 ")||response.size()<12)throw std::runtime_error("fixture HTTP status");
+    return std::stoi(response.substr(9,3));
+}
+static FixtureServer fixtureServer;
+static std::atomic<FixtureServer*> g_sharedGameMediaServer{&fixtureServer};
+static json describeSharedGameMedia(json entry,bool=false,bool=false,const std::function<void()>& check={}){
+    if(check)check();++descriptions;
+    if(retireInDescription){retireInDescription=false;revoke();}
+    if(check)check();if(throwInDescription)throw std::runtime_error("fixture preview failure");
+    entry["url"]="playback-fixture";return entry;
+}
+static void ipc_emit(std::string_view event,const json& entry){
+    if(event!="gameMedia.changed"||entry.contains("url"))throw std::runtime_error("Unexpected event payload");
+    ++events;if(throwInEvent)throw std::runtime_error("fixture event error");
+}
+/* POWER_SCOPE */
+/* BACKGROUND */
+/* FINISH */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto handler=/* EDIT_HANDLER */;
+static auto import=/* IMPORT_HANDLER */;
+static unsigned checks=0;
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static void denied(const json& request,std::string_view reason){
+    const auto before=disk();const auto count=events;bool rejected=false;
+    try{(void)handler(request);}catch(const std::exception& e){rejected=std::string_view(e.what())==reason;}
+    check(rejected&&disk()==before&&events==count,"Refusal code, durable state or notification mismatch");
+}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)throw std::runtime_error("Expected new fixture root");
+    root=fs::absolute(argv[1]);if(fs::exists(root))throw std::runtime_error("Fixture root already exists");
+    index=root/L"config"/L"game-media.json";store=std::make_unique<ymcc::media::Store>(root);
+    snapshot.generation=7;snapshot.suspendSerial=2;snapshot.observedNotificationSequence=3;
+    snapshot.flags=power::kKnown|power::kHardwareAllowed;snapshot.publicationRevision=19;
+    const auto entry=store->registerEntry({{"appId",570},{"name","Before"}});
+    const json request={{"key",entry.at("key")},{"bindingRevision",entry.at("bindingRevision")},{"action","rename"},{"name","New fixture"}};
+    const json scope=json::array({7u,2u,3u});
+    for(const auto* action:{"rename","mode","delete","redownload","select-video","playback","playback-recovered"}){
+        auto old=request;old["action"]=action;denied(old,"media edit power permit required");
+        old["powerScope"]=scope;denied(old,"media edit power permit required");
+    }
+    auto proof=request;proof["powerScope"]=scope;proof["powerPublicationRevision"]=18u;
+    denied(proof,"power policy write scope expired");
+    proof["powerScope"]=json::array({6u,2u,3u});proof["powerPublicationRevision"]=19u;
+    denied(proof,"power policy write scope expired");
+    proof["powerScope"]=scope;
+    auto playback=request;playback["action"]="playback-failed";playback["powerScope"]=scope;
+    denied(ingress("gameMedia.edit",playback),"media-stale-playback");
+    replaceDuringStage=true;denied(proof,"media-power-superseded");
+    check(sawTransition,"Did not reach staged commit fence");
+    for(const auto& file:fs::directory_iterator(index.parent_path()))
+        check(!file.path().filename().wstring().starts_with(L"game-media.json.tmp."),"Revocation left a staged file");
+    replaceDuringStage=false;denied(proof,"power policy write scope expired");
+    proof["powerPublicationRevision"]=snapshot.publicationRevision;
+    const auto accepted=handler(proof);
+    check(accepted.at("name")=="New fixture"&&accepted.at("url")=="playback-fixture"&&events==1,"Current command did not commit and notify");
+    proof["bindingRevision"]=accepted.at("bindingRevision");proof["name"]="Committed fixture";
+    replaceAfterCommit=true;sawTransition=false;
+    const auto committed=handler(proof);
+    check(sawTransition&&committed.at("name")=="Committed fixture"&&events==1&&disk().find("Committed fixture")!=std::string::npos&&committed.value("mediaDeliveryRetired",false)&&!committed.contains("url")&&descriptions==1&&reconciles==2,
+          "A late revoke rolled back committed state or emitted a stale notification");
+    replaceAfterCommit=false;const auto jpg=root/L"fixture-input.jpg";
+    {std::ofstream out(jpg,std::ios::binary);const char b[]={char(0xff),char(0xd8),char(0xff),'x'};out.write(b,sizeof b);}
+    const auto makeImport=[&](unsigned id,uint64_t prior=1){return json{{"appId",id},{"bindingRevision",prior},{"source",jpg.string()},{"powerScope",scope},{"powerPublicationRevision",snapshot.publicationRevision}};};
+    // The old handler is required to fail independently when it describes a
+    // retired imported asset, even when the edit branch is left current.
+    retireAtCommit=true;sawTransition=false;const auto imported=import(makeImport(571));
+    check(sawTransition&&imported.value("mediaDeliveryRetired",false)&&!imported.contains("url")&&descriptions==1&&events==1&&reconciles==3,"retired import opened playback or lost exact invalidation");
+    check(imported.value("bindingRevision",0u)==2&&store->resolve({{"appId",571}}).at("assets").at("static")==imported.at("assets").at("static"),"retired import lost committed bytes/revision");
+    const auto normalImport=import(makeImport(572));
+    check(normalImport.value("url",std::string{})=="playback-fixture"&&events==2&&descriptions==2,"live manual import lost legacy preview");
+    retireInDescription=true;const auto raced=import(makeImport(573));
+    check(raced.value("mediaDeliveryRetired",false)&&raced.value("mediaPlaybackDeferred",false)&&!raced.contains("url")&&raced.at("bindingRevision")==2,"retirement during preview lost durable receipt or leaked URL");
+    throwInDescription=throwInEvent=true;
+    const auto observerFailure=import(makeImport(574));
+    check(!observerFailure.value("mediaDeliveryRetired",false)&&observerFailure.value("mediaPlaybackDeferred",false)&&!observerFailure.contains("url")&&observerFailure.at("bindingRevision")==2,"event/preview failure changed durable result");
+    throwInDescription=throwInEvent=false;
+    auto failed=playback;failed["key"]=normalImport.at("key");failed["assetId"]=normalImport.at("assets").at("static").at("id");failed["slot"]="static";
+    failed["bindingRevision"]=normalImport.at("bindingRevision");failed=json::parse(failed.dump());
+    auto stale=ingress("gameMedia.edit",failed);++snapshot.publicationRevision;denied(stale,"media-power-transition");
+    fixtureServer.real=std::make_unique<ymcc::media::Server>(readSharedSystemPower);
+    const auto served=fixtureServer.real->exposeSlot(*store,normalImport,"static");
+    check(head(served)==200,"fixture import was not served before committed failure");
+    const auto oldDescriptions=descriptions,oldReconciles=reconciles,oldEvents=events;
+    failed=ingress("gameMedia.edit",failed);
+    retireAtCommit=true;const auto failureReceipt=handler(failed);
+    check(failureReceipt.value("mediaDeliveryRetired",false)&&failureReceipt.contains("invalidSlots")&&!failureReceipt.contains("url")&&events==oldEvents&&reconciles==oldReconciles+1&&descriptions==oldDescriptions,"playback failure opened delivery or skipped invalidation after retirement");
+    check(head(served)==404&&fixtureServer.real->exposeSlot(*store,normalImport,"static").empty(),"committed invalidation did not retire URL and fence old exposure");
+    const auto ready=import(makeImport(575));
+    failed["key"]=ready.at("key");failed["assetId"]=ready.at("assets").at("static").at("id");failed["bindingRevision"]=ready.at("bindingRevision");
+    const auto readyDescriptions=descriptions;
+    const auto maintenance=handler(ingress("gameMedia.edit",failed));
+    check(!maintenance.value("mediaDeliveryRetired",false)&&maintenance.value("retryAt",0ll)>0&&!maintenance.contains("url")&&descriptions==readyDescriptions,"ready maintenance became playback preview");
+    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -114,9 +114,32 @@ class InputShortcutRuntime {
     InputShortcutJson context_ = nullptr;
     InputShortcutJson target_ = nullptr;
     InputShortcutJson motion_ = nullptr;
+    // context_ owns canonical objects from inputShortcutContext. Compare the
+    // live object as if its top-level revision were erased, without cloning it.
+    static bool sectionMatches(const InputShortcutJson& saved, const InputShortcutJson& base, const char* key) {
+        const auto live = base.find(key);
+        if (live == base.end() || !live->is_object()) return saved.empty();
+        auto expected = saved.begin();
+        for (auto field = live->begin(); field != live->end(); ++field) {
+            if (field.key() == "revision") continue;
+            if (expected == saved.end() || expected.key() != field.key() || !(*expected == *field)) return false;
+            ++expected;
+        }
+        return expected == saved.end();
+    }
+    bool contextMatches(const InputShortcutJson& input, const InputShortcutJson& base, const std::string& session) const {
+        const auto& storedOwner = context_.at("owner").get_ref<const std::string&>();
+        if (context_.at("session").get_ref<const std::string&>() != session) return false;
+        if (gameInputOverrideActive(input, session)) {
+            if (storedOwner != input.at("gameOverride").at("identity").get_ref<const std::string&>()) return false;
+        } else if (storedOwner != "global") return false;
+        return sectionMatches(context_.at("outputTarget"), base, "outputTarget") &&
+            sectionMatches(context_.at("gyroMotion"), base, "gyroMotion");
+    }
     template<class BeforeClear>
-    bool revalidate(const InputShortcutJson& input, const std::string& session, BeforeClear beforeClear) {
-        if (active() && context_ != inputShortcutContext(input, session)) {beforeClear();clear();}
+    bool revalidate(const InputShortcutJson& input, const InputShortcutJson& base,
+                    const std::string& session, BeforeClear beforeClear) {
+        if (active() && !contextMatches(input, base, session)) {beforeClear();clear();}
         return active();
     }
 public:
@@ -125,8 +148,9 @@ public:
     template<class BeforeClear=void(*)()>
     InputShortcutJson effective(const InputShortcutJson& input, const std::string& session,
                                 BeforeClear beforeClear=+[]{}) {
-        auto result = effectiveGameInput(input, session);
-        if (revalidate(input, session, beforeClear)) {
+        const auto& base = effectiveGameInputView(input, session);
+        auto result = base;
+        if (revalidate(input, base, session, beforeClear)) {
             result["outputTarget"] = target_;
             result["gyroMotion"] = motion_;
         }
@@ -135,7 +159,7 @@ public:
     bool steamDeckTargetEnabled(const InputShortcutJson& input, const std::string& session) const {
         const auto& base = effectiveGameInputView(input, session);
         const auto saved = base.find("outputTarget");
-        const auto* target = active() && context_ == inputShortcutContext(input, session) ? &target_ :
+        const auto* target = active() && contextMatches(input, base, session) ? &target_ :
             (saved != base.end() ? &*saved : nullptr);
         if (!target || !target->is_object()) return false;
         const auto persona = target->find("persona");

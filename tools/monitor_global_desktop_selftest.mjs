@@ -24,6 +24,25 @@ for(const enabled of [true,false]){
  const result=await coordinator.apply({...prefs,enabled:false});
  check('global off still closes RTSS OSD when the desktop close is unconfirmed',()=>{assert(!result.ok);assert.equal(result.phase,'hide-ymcc');assert(result.reason.includes('RTSS 游戏 OSD 已关闭'));assert.deepEqual(calls,['rtss:false'])});
 }
+for (const ymccConfirmed of [true,false]) {
+ const calls=[];
+ const coordinator=m.createMonitorOutputCoordinator({
+  async capabilities(){return {steam:false,ymcc:true,ymccGlobal:true}},
+  async ensureRtss(){calls.push('start RTSS')},
+  async setSteam(){calls.push('Steam')},
+  async setYmcc(show){calls.push(['ymcc',show]);if(!ymccConfirmed)throw Error('');return {confirmed:true}},
+  async setRtss(show){calls.push(['rtss',show]);throw Error('RTSS 注入黑名单未写入')},
+ });
+ const result=await coordinator.apply({...prefs,enabled:false});
+ check(`Global OFF with unconfirmed RTSS cleanup preserves full diagnostics (YMCC ACK=${ymccConfirmed})`,()=>{
+  assert.deepEqual(calls,[['ymcc',false],['rtss',false]]);
+  assert.equal(result.ok,false);
+  assert.equal(result.applied,'unknown');
+  assert.equal(result.confirmedOff,ymccConfirmed?'ymcc':undefined);
+  assert.equal(result.phase,ymccConfirmed?'hide-rtss':'hide-ymcc');
+  assert.match(result.reason,/RTSS 注入黑名单未写入/);
+ });
+}
 {
  let shown=false, starts=0;
  const coordinator=m.createMonitorOutputCoordinator({async capabilities(){return {steam:false,ymcc:true,ymccGlobal:true,ymccOwned:true}},async ensureRtss(){++starts},async setSteam(){throw Error('Steam must not be called')},async setRtss(){assert(shown);throw Error('OSD hide unconfirmed')},async setYmcc(value){shown=value;return {confirmed:true}}});

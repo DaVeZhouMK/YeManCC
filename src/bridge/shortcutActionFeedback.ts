@@ -22,9 +22,11 @@ export function normalizeShortcutActionFeedback(raw: unknown, now = Date.now()):
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Partial<ShortcutActionFeedback>;
   const text = (item: unknown, max: number): item is string => typeof item === 'string' && item.length > 0 && item.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(item);
-  if (value.schemaVersion !== 1 || (value.origin !== 'controller-shortcut' && !(value.origin === 'monitor' && ['monitor.dragLock','monitor.template'].includes(value.actionId??'') && value.state === 'applied') && !(value.origin === 'updater' && value.actionId === 'app.updateReady' && value.state === 'saved')) || !text(value.id, 128) || !text(value.actionId, 80) ||
+  if (value.schemaVersion !== 1 || (value.origin !== 'controller-shortcut' && !(value.origin === 'monitor' && ['monitor.dragLock','monitor.template','monitor.mouseMode'].includes(value.actionId??'') && value.state === 'applied') && !(value.origin === 'updater' && value.actionId === 'app.updateReady' && value.state === 'saved')) || !text(value.id, 128) || !text(value.actionId, 80) ||
       !['applied', 'saved', 'pending', 'failed'].includes(String(value.state)) || !text(value.title, 64) || !text(value.message, 256) ||
       !Number.isSafeInteger(value.occurredAtUnixMs) || !Number.isSafeInteger(value.expiresAtUnixMs) || !Number.isSafeInteger(value.powerGeneration)) return null;
+  if (value.actionId === 'monitor.mouseMode' && (value.origin !== 'monitor' ||
+      (value.value?.text !== 'mouse' && value.value?.text !== 'gamepad'))) return null;
   const occurredAtUnixMs = value.occurredAtUnixMs!, expiresAtUnixMs = value.expiresAtUnixMs!;
   if (value.powerGeneration! < 0 || occurredAtUnixMs > now + 1000 || expiresAtUnixMs <= now || expiresAtUnixMs <= occurredAtUnixMs || expiresAtUnixMs - occurredAtUnixMs > 10000) return null;
   const result: ShortcutActionFeedback = {

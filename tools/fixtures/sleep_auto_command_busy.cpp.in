@@ -1,3 +1,6 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 #include <atomic>
 #include <mutex>
 #include <memory>
@@ -15,14 +18,16 @@
 #include "sleep_steam_settle.h"
 #include "sleep_wake_admission.h"
 #include "sleep_steam_command_attempt.h"
-using json=nlohmann::json;using ULONGLONG=unsigned long long;using DWORD=unsigned long;
+using json=nlohmann::json;
 namespace fspath=std::filesystem;
 enum class PowerLifecycle{Ready,Resuming,Suspending,Suspended};
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<ULONGLONG> g_sleepRecoveryAutoConfigEpoch{1};
 static std::atomic<bool> g_sleepRecoveryAutoEnabled{true},g_sleepRecoveryAutoPending{false},g_exitRequested{false};
 static bool allowed=true,retrying=false,classified=true;static ULONGLONG tickNow=1000,utcNow=134392908258301446ULL,generation=7;
-static ULONGLONG GetTickCount64(){return tickNow;}static ULONGLONG sgNowFileTime(){return utcNow;}static ULONGLONG currentPowerGeneration(){return generation;}static ULONGLONG sgNowEpoch(){return 1;}
+static ULONGLONG fixtureTickCount64(){return tickNow;}
+#define GetTickCount64 fixtureTickCount64
+static ULONGLONG sgNowFileTime(){return utcNow;}static ULONGLONG currentPowerGeneration(){return generation;}static ULONGLONG sgNowEpoch(){return 1;}
 static bool sleepSteamRecoveryAllows(ULONGLONG g,ULONGLONG e){return allowed&&g_sleepRecoveryAutoEnabled&&!g_exitRequested&&g==generation&&e==g_sleepRecoveryAutoConfigEpoch;}
 static bool sleepRecoveryAutoAllows(ULONGLONG g,ULONGLONG e){return sleepSteamRecoveryAllows(g,e);}
 static bool sgSleepRetryActive(){return retrying;}static bool sharedSleepWakeClassified(ULONGLONG g){return classified&&g==generation;}
@@ -63,7 +68,6 @@ static bool poolSubmit(std::function<void()> fn){++fixturePoolOffers;if(fixtureP
 #include "steam_failure_diagnostics.h"
 #include "steam_native_return_evidence.h"
 #include "steam_native_record_identity.h"
-static constexpr DWORD ERROR_SUCCESS=0;
 static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
 static bool fixtureSessionCurrent=true,fixtureGameCurrent=true,fixtureSourceCurrent=true;
 static unsigned fixtureAcceptedAdmissions=0;
@@ -97,6 +101,7 @@ using Json=nlohmann::json;
 @@NORMALIZED_PATH@@
 @@MODE_TRANSPORT_WAIT@@
 @@MENU_READ_WINDOW@@
+@@MENU_BROWSER_READ@@
 @@HELD_MENU_READ@@
 @@HELD_MENU_POPUP@@
 struct ModeTransportObservation;
@@ -131,7 +136,8 @@ inline Json run(const std::wstring&,const Json& request,const std::function<bool
 }
 @@MAIN_LIVE_REQUEST@@
 static bool focusQueryProcessIdentity(DWORD pid,std::wstring* path,ULONGLONG* birth){if(!fixtureGameCurrent||pid!=10708)return false;*path=L"controlled-game.exe";*birth=134392903158823114ULL;return true;}
-static void Sleep(DWORD ms){tickNow+=ms;utcNow+=ULONGLONG(ms)*10000;}
+static void fixtureSleep(DWORD ms){tickNow+=ms;utcNow+=ULONGLONG(ms)*10000;}
+#define Sleep fixtureSleep
 static bool sleepSteamWakeOperationAllows(ULONGLONG,ULONGLONG);
 namespace SleepSteamRecovery {
 using namespace ymcc::sleepsteam;

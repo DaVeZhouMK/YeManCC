@@ -1,0 +1,71 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media_download_queue.h"
+#include <future>
+#include "sleep_power_revocation.h"
+#include <iostream>
+using json=ymcc::media::Json;
+namespace fs=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static std::unique_ptr<ymcc::media::Store> store;
+static unsigned calls=0,checks=0;
+static bool revokeOnStore=false;
+static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;*out=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++calls;if(revokeOnStore){revokeOnStore=false;revoke();}return *store;}
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto downloads=[] {
+/* HELPERS */
+    return /* DOWNLOADS */;
+}();
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static bool rejected(const auto& work){try{work();return false;}catch(const std::exception& e){return std::string_view(e.what())=="media-power-transition";}}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)return 2;
+    const fs::path dir=argv[1];
+    store=std::make_unique<ymcc::media::Store>(dir);
+    ymcc::media::downloads::Queue queue(dir);
+    queue.configure(true,"game-running");
+    const auto base=queue.snapshot();
+    check(base.value("checkpointReadable",false)&&base.value("enabled",false),"fresh queue setup failed");
+    fact.generation=5;fact.suspendSerial=2;fact.observedNotificationSequence=4;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const auto admit=[](json args=json::object()){return ingress("gameMedia.downloads",std::move(args));};
+    auto old=admit();revoke();
+    const bool stale=rejected([&]{downloads(old);});
+    std::cout<<json{{"staleRefused",stale},{"storeCalls",calls}}.dump()<<'\n';
+    check(stale&&calls==0,"old queued download read reached Store");
+    check(rejected([&]{downloads(admit({{"powerScope",json::array({5,2,4})},{"_nativeMediaReadPower",old.at("_nativeMediaReadPower")}}));})&&calls==0,"old wire scope or forged stamp reached Store");
+    fact.flags|=power::kNotificationPending;auto pending=admit();fact.flags&=~power::kNotificationPending;
+    check(rejected([&]{downloads(pending);})&&calls==0,"no Ready at ingress borrowed new authorization");
+    revokeOnStore=true;
+    check(rejected([&]{downloads(admit());})&&calls==1,"retired read was downgraded to an ordinary checkpoint result");
+    using namespace std::chrono_literals;
+    std::promise<void> beforeLock;
+    std::atomic<bool> permitted{true};
+    unsigned visits=0;
+    std::future<bool> worker;
+    bool reachedGate=false;
+    {
+        ymcc::media::Lock busy(dir);
+        worker=std::async(std::launch::async,[&]{return rejected([&]{queue.snapshot([&]{
+            if(++visits==1){beforeLock.set_value();return true;}
+            return permitted.load(std::memory_order_acquire);
+        });});});
+        reachedGate=beforeLock.get_future().wait_for(3s)==std::future_status::ready;
+        permitted.store(false,std::memory_order_release);
+    }
+    check(worker.get()&&reachedGate&&visits==2,"retired mutex waiter entered checkpoint processing");
+    visits=0;check(rejected([&]{queue.snapshot([&]{return ++visits<3;});})&&visits==3,"retirement after durable read returned a status");
+    visits=0;check(rejected([&]{queue.snapshot([&]{return ++visits<4;});})&&visits==4,"retirement after progress read returned a status");
+    check(downloads(admit())==base,"new Ready read did not preserve the original queue checkpoint state");
+    std::cout<<"PASS "<<checks<<" checks\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

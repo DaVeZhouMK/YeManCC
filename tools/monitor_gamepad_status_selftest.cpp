@@ -1,0 +1,564 @@
+// Production projection, surface lifetime and paint admission. GDI+ draws only
+// to in-memory pixels; no real HWND, controller, hooks or input are opened.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+#include <array>
+#include <string_view>
+#include "monitor_gamepad_artwork.generated.h"
+namespace art=ymcc::monitorgamepad::artwork;
+static constexpr int fixtureWidth=180,fixtureHeight=(fixtureWidth*art::height+art::width/2)/art::width;
+
+static unsigned checks=0;
+static int expectedWidth=fixtureWidth;
+static int expectedArtHeight=art::height;
+static void check(bool ok,const char* why){++checks;if(!ok)throw std::runtime_error(why);}
+static auto fixtureOwner=reinterpret_cast<HWND>(1),surface=reinterpret_cast<HWND>(2),inputSurface=reinterpret_cast<HWND>(3);
+static unsigned posts=0,creates=0,closes=0,paints=0,shows=0,inputUploads=0;
+static bool visible=false,postAllowed=true,paintAllowed=true,inputLive=false,inputVisible=false,inputEnabled=false;
+static WNDPROC windowProc=nullptr,inputProc=nullptr;
+static HDC lastDib=nullptr;
+static std::array<DWORD,fixtureWidth*fixtureHeight> lastPixels{};
+static HWND capture=nullptr;
+static POINT displayPosition{},inputPosition{};
+static SIZE inputSize{};
+static LONG_PTR inputStyle=0,inputData=0;
+static BOOL post(HWND h,UINT m,WPARAM,LPARAM){check(h==fixtureOwner&&m==WM_APP+983,"unexpected paint post");++posts;return postAllowed;}
+static HWND foreground(){return fixtureOwner;}
+static HMONITOR fixtureMonitor(HWND h,DWORD){check(h==fixtureOwner||h==surface,"wrong display owner");return reinterpret_cast<HMONITOR>(1);}
+static BOOL info(HMONITOR m,LPMONITORINFO v){check(m&&v->cbSize==sizeof(*v),"bad monitor info");v->rcWork={-1000,0,0,800};return TRUE;}
+static LONG_PTR windowLong(HWND h,int index){
+    if(h==fixtureOwner&&index==GWLP_HINSTANCE)return 1;
+    check(h==inputSurface&&(index==GWL_EXSTYLE||index==GWLP_USERDATA),"bad window data read");return index==GWL_EXSTYLE?inputStyle:inputData;
+}
+static LONG_PTR setWindowLong(HWND h,int index,LONG_PTR value){const auto previous=windowLong(h,index);(index==GWL_EXSTYLE?inputStyle:inputData)=value;return previous;}
+static ATOM reg(const WNDCLASSW* c){(c->hCursor?inputProc:windowProc)=c->lpfnWndProc;return 1;}
+static LRESULT defaultProc(HWND,UINT,WPARAM,LPARAM){return 0;}
+static HCURSOR cursor(HINSTANCE,LPCWSTR){return reinterpret_cast<HCURSOR>(1);}
+static HWND create(DWORD ex,LPCWSTR name,LPCWSTR,DWORD style,int x,int y,int w,int h,HWND,HMENU,HINSTANCE,LPVOID arg){
+    constexpr DWORD base=WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED;
+    if(!arg){check(ex==(base|WS_EX_TRANSPARENT)&&style==(WS_POPUP|WS_DISABLED)&&std::wstring_view(name)==L"YeManGamepadStatus","display must be passive and layered");++creates;return surface;}
+    check(!inputLive&&ex==base&&style==WS_POPUP&&std::wstring_view(name)==L"YeManGamepadStatusDrag","drag input window must be separate and nonactivating");
+    inputLive=inputEnabled=true;inputStyle=ex;inputPosition={x,y};inputSize={w,h};
+    CREATESTRUCTW cs{};cs.lpCreateParams=arg;inputProc(inputSurface,WM_NCCREATE,0,reinterpret_cast<LPARAM>(&cs));return inputSurface;
+}
+static UINT fixtureDpi(HWND h){check(h==surface,"wrong DPI surface");return 144;}
+static BOOL destroy(HWND h){
+    if(h==surface){check(!inputLive,"display retired before drag surface");++closes;visible=false;return TRUE;}
+    check(h==inputSurface&&inputLive&&!inputVisible&&!inputEnabled&&capture!=h,"drag surface not quiesced before destruction");inputLive=false;inputData=0;return TRUE;
+}
+static BOOL update(HWND h,HDC,const POINT* dest,const SIZE* size,HDC source,const POINT*,COLORREF,const BLENDFUNCTION* blend,DWORD flags){
+    const int expectedHeight=MulDiv(expectedWidth,expectedArtHeight,art::width);
+    check(source&&size->cx==expectedWidth&&size->cy==expectedHeight,"wrong layered geometry");
+    check(blend->AlphaFormat==AC_SRC_ALPHA&&flags==ULW_ALPHA,"wrong layered alpha");
+    if(h==inputSurface){check(inputLive&&dest->x==inputPosition.x&&dest->y==inputPosition.y,"input upload not aligned");++inputUploads;return TRUE;}
+    check(h==surface&&dest->x>=-1000&&dest->y>=0&&dest->x+size->cx<=0&&dest->y+size->cy<=800,"display out of work area");
+    DIBSECTION dib{};
+    check(GetObjectW(GetCurrentObject(source,OBJ_BITMAP),sizeof(dib),&dib)==sizeof(dib)&&dib.dsBm.bmBits,"display did not submit a DIB");
+    const auto pixels=static_cast<const DWORD*>(dib.dsBm.bmBits);
+    const auto count=expectedWidth*expectedHeight;
+    const auto opaque=std::count_if(pixels,pixels+count,[](DWORD pixel){return (pixel>>24)!=0;});
+    check(opaque>100&&opaque<count,"decoded artwork did not produce a translucent silhouette");
+    if(expectedWidth==fixtureWidth)std::copy_n(pixels,count,lastPixels.begin());
+    displayPosition=*dest;lastDib=source;++paints;return paintAllowed;
+}
+static BOOL isVisible(HWND h){return h==surface?visible:inputVisible;}
+static BOOL show(HWND h,int cmd){
+    if(h==inputSurface){check(cmd==SW_HIDE,"unexpected input show route");inputVisible=false;return TRUE;}
+    check(h==surface&&cmd==SW_SHOWNOACTIVATE,"overlay must never activate");++shows;visible=true;return TRUE;
+}
+static bool failInputShow=false,failInputResize=false,failInputMove=false;
+static BOOL positionWindow(HWND h,HWND,int x,int y,int w,int height,UINT flags){
+    if(h==inputSurface){
+        if(failInputShow&&(flags&SWP_SHOWWINDOW)){failInputShow=false;return FALSE;}
+        if(failInputResize&&!(flags&SWP_NOSIZE)){failInputResize=false;return FALSE;}
+        if(failInputMove&&!(flags&SWP_NOMOVE)&&(flags&SWP_NOSIZE)){failInputMove=false;return FALSE;}
+    }
+    check((flags&SWP_NOACTIVATE)!=0,"drag activated a window");
+    if(!(flags&SWP_NOMOVE))(h==surface?displayPosition:inputPosition)={x,y};
+    if(h==inputSurface){if(!(flags&SWP_NOSIZE))inputSize={w,height};if(flags&SWP_SHOWWINDOW)inputVisible=true;}
+    return TRUE;
+}
+static BOOL windowRect(HWND h,LPRECT r){check(h==inputSurface&&inputLive,"unexpected input rectangle");*r={inputPosition.x,inputPosition.y,inputPosition.x+inputSize.cx,inputPosition.y+inputSize.cy};return TRUE;}
+static BOOL clientRect(HWND h,LPRECT r){check(h==inputSurface&&inputLive,"unexpected input client rectangle");*r={0,0,inputSize.cx,inputSize.cy};return TRUE;}
+static BOOL clientScreen(HWND h,LPPOINT p){check(h==inputSurface,"wrong drag coordinates");p->x+=inputPosition.x;p->y+=inputPosition.y;return TRUE;}
+static DWORD windowThread(HWND h,LPDWORD pid){check(h==inputSurface&&inputLive,"wrong input thread owner");*pid=GetCurrentProcessId();return GetCurrentThreadId();}
+static BOOL liveWindow(HWND h){return h==inputSurface&&inputLive;}
+static BOOL enabledWindow(HWND h){return h==inputSurface&&inputEnabled;}
+static BOOL enableWindow(HWND h,BOOL value){check(h==inputSurface,"unexpected input enable");inputEnabled=value!=FALSE;return TRUE;}
+static BOOL registerTouch(HWND h,ULONG flags){check((h==inputSurface||h==surface)&&flags==TOUCH_HIT_TESTING_CLIENT,"wrong touch registration");return TRUE;}
+static bool trackingAllowed=true;
+static BOOL trackMouse(LPTRACKMOUSEEVENT t){check(t->hwndTrack==inputSurface,"wrong tracking owner");return (t->dwFlags&TME_CANCEL)||trackingAllowed;}
+static HWND getCapture(){return capture;}
+static LPARAM extraInfo=0;
+static LPARAM messageExtraInfo(){return extraInfo;}
+static BOOL pointerType(UINT id,POINTER_INPUT_TYPE* type){
+    if(id==70)return FALSE;
+    *type=id==71?PT_TOUCH:id==72?PT_PEN:PT_MOUSE;return TRUE;
+}
+static BOOL releaseCapture(){const HWND old=capture;capture=nullptr;if(old)inputProc(old,WM_CAPTURECHANGED,0,0);return TRUE;}
+static BOOL layeredAttributes(HWND,COLORREF*,BYTE*,DWORD*){return FALSE;}
+#define PostMessageW post
+#define GetForegroundWindow foreground
+#define MonitorFromWindow fixtureMonitor
+#define GetMonitorInfoW info
+#undef GetWindowLongPtrW
+#define GetWindowLongPtrW windowLong
+#undef SetWindowLongPtrW
+#define SetWindowLongPtrW setWindowLong
+#define DefWindowProcW defaultProc
+#define LoadCursorW cursor
+#define RegisterClassW reg
+#define CreateWindowExW create
+#define GetDpiForWindow fixtureDpi
+#define DestroyWindow destroy
+#define UpdateLayeredWindow update
+#define IsWindowVisible isVisible
+#define ShowWindow show
+#define SetWindowPos positionWindow
+#define GetWindowRect windowRect
+#define GetClientRect clientRect
+#define ClientToScreen clientScreen
+#define GetWindowThreadProcessId windowThread
+#define IsWindow liveWindow
+#define IsWindowEnabled enabledWindow
+#define EnableWindow enableWindow
+#define RegisterTouchHitTestingWindow registerTouch
+#define TrackMouseEvent trackMouse
+#define GetCapture getCapture
+#define GetMessageExtraInfo messageExtraInfo
+#define GetPointerType pointerType
+#define ReleaseCapture releaseCapture
+#define GetLayeredWindowAttributes layeredAttributes
+#include "monitor_gamepad_overlay.h"
+
+using namespace ymcc::monitorgamepad;
+static PowerScope admittedScope{};
+static unsigned powerChecks=0,expireAfter=0;
+static bool current(const PowerScope& scope) noexcept {return scope==admittedScope&&++powerChecks!=expireAfter;}
+static void run(){
+    XINPUT_GAMEPAD pad{};pad.wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_DPAD_LEFT;pad.bLeftTrigger=29;pad.bRightTrigger=30;
+    pad.sThumbLX=-32768;pad.sThumbLY=32767;
+    auto first=project(true,pad,true,0x100000);
+    check(first.pressed==((1u<<A)|(1u<<Left)|(1u<<RT))&&first.guide&&first.oem==0x100000,"wrong mask or trigger threshold");
+    check(first.sticks==std::array{-9,-9,0,0},"wrong axis projection");
+    check(project(false,pad,true,0x100000)==Frame{},"disconnect must be neutral");
+    Overlay overlay;const PowerScope old{1,2,3},fresh{1,2,4};admittedScope=old;unsigned labels=0;
+
+    auto names=[&](std::uint64_t mask,Appearance){check(mask==0x200000,"coalesced paint did not use newest frame");++labels;return std::uint8_t{1};};
+    overlay.offer(fixtureOwner,first,old);check(!posts&&!creates,"disabled overlay posted");
+    overlay.configure(fixtureOwner,true,{0,0,false,true,0},nullptr,current);overlay.offer(fixtureOwner,first,old);auto last=first;last.oem=0x200000;overlay.offer(fixtureOwner,last,old);
+    check(posts==1&&!creates,"high-rate input should coalesce without painting inline");
+    overlay.present(fixtureOwner,names);check(labels==1&&creates==1&&paints==1&&shows==1,"first paint lifecycle mismatch");
+    check(windowProc(surface,WM_NCHITTEST,0,0)==HTTRANSPARENT&&windowProc(surface,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE,"surface owns input");
+    for(int i=0;i<200;++i)overlay.offer(fixtureOwner,last,old);
+    check(posts==1&&paints==1,"stationary input churned the surface");
+    const auto originalDib=lastDib;
+    overlay.displayChanged(fixtureOwner);overlay.present(fixtureOwner,names);
+    check(posts==2&&creates==1&&paints==2&&lastDib==originalDib&&labels==1,"display refresh should reuse the backing image and OEM slot");
+    last.guide=false;overlay.offer(fixtureOwner,last,old);admittedScope=fresh;overlay.present(fixtureOwner,names);
+    check(posts==3&&paints==2&&closes==1,"stale publication painted or retained its surface");
+    overlay.offer(fixtureOwner,last,fresh);powerChecks=0;expireAfter=2;
+    overlay.present(fixtureOwner,names);expireAfter=0;
+    check(powerChecks==2&&creates==2&&closes==2&&paints==2,"second power check failed to suppress the finished paint");
+    overlay.offer(fixtureOwner,last,fresh);overlay.present(fixtureOwner,names);
+    overlay.offer(fixtureOwner,Frame{},fresh);overlay.present(fixtureOwner,names);
+    check(visible&&creates==3&&paints==4&&closes==2,"disconnect did not clear the highlights on the existing surface");
+    postAllowed=false;overlay.offer(fixtureOwner,last,fresh);const auto failedPost=posts;
+    postAllowed=true;overlay.offer(fixtureOwner,last,fresh);check(posts==failedPost+1,"failed post permanently suppressed a new offer");
+    overlay.setEnabled(false);overlay.present(fixtureOwner,names);check(creates==3&&paints==4,"queued old paint reopened after disable");
+    overlay.setEnabled(true);overlay.offer(fixtureOwner,last,fresh);paintAllowed=false;overlay.present(fixtureOwner,names);
+    const auto failedPaint=posts;overlay.offer(fixtureOwner,last,fresh);check(posts==failedPaint,"paint failure retried every input tick");
+    paintAllowed=true;overlay.displayChanged(fixtureOwner);overlay.present(fixtureOwner,names);
+    check(creates==5&&paints==6&&shows==3&&closes==4,"display change did not recover the failed surface");
+    overlay.setEnabled(false);check(closes==5&&!visible,"disable leaked a surface");
+}
+static DWORD at(int x,int y){return lastPixels.at(size_t(y)*fixtureWidth+x);}
+static unsigned blueCount(int sprite,int xShift=0,const art::Sprite* sprites=art::sprites){
+    const auto& s=sprites[sprite];unsigned found=0;
+    const auto height=MulDiv(fixtureWidth,expectedArtHeight,art::width);
+    const auto xAt=[](int i){return MulDiv(i,fixtureWidth,art::width);};
+    const auto yAt=[&](int i){return MulDiv(i,height,expectedArtHeight);};
+    for(int y=(std::max)(0,yAt(s.y));y<(std::min)(height,yAt(s.y+s.h));++y)
+        for(int x=(std::max)(0,xAt(s.x+xShift));x<(std::min)(fixtureWidth,xAt(s.x+xShift+s.w));++x){
+            const auto p=at(x,y);const auto red=(p>>16)&255,blue=p&255;
+            if((p>>24)>64&&blue>red+55)++found;
+        }
+    return found;
+}
+static void runArtPixels(){
+    Overlay overlay;const PowerScope live{8,9,10};admittedScope=live;
+    overlay.configure(fixtureOwner,true,{0,0,false,true,0},nullptr,current);
+    XINPUT_GAMEPAD pad{};
+    const auto paint=[&](bool guide=false,std::uint64_t oem=0){
+        overlay.offer(fixtureOwner,project(true,pad,guide,oem),live);
+        overlay.present(fixtureOwner,[](std::uint64_t,Appearance){return std::uint8_t{1};});
+    };
+    paint();
+    check(at(0,0)==0&&at(fixtureWidth-1,fixtureHeight-1)==0&&blueCount(A)==0&&blueCount(art::rear)==0,
+        "neutral frame is not alpha-only or lights unpressed controls");
+    pad.wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_LEFT_THUMB|XINPUT_GAMEPAD_DPAD_UP;pad.sThumbLX=32767;pad.bLeftTrigger=255;
+    const auto level=paints;
+    paint(true,1ULL<<21);
+    check(paints==level+1&&blueCount(A)>5&&blueCount(B)==0&&blueCount(Up)>3&&blueCount(LB)>6&&
+        blueCount(art::guide)>5&&blueCount(art::rear)>5&&blueCount(art::rear+1)==0,
+        "the original atlas did not light the admitted face, direction, trigger, guide and rear positions");
+    const auto left=blueCount(LS);
+    check(blueCount(LS,7)>left,"pressed stick art did not translate with its existing axis");
+    pad.bLeftTrigger=0;pad.wButtons|=XINPUT_GAMEPAD_LEFT_SHOULDER;
+    paint(true,1ULL<<21);
+    check(paints==level+1,"equivalent shoulder artwork uploaded another frame");
+    paint(true,1ULL<<22);
+    check(paints==level+1,"equivalent OEM artwork uploaded another frame");
+    pad={};paint();
+    check(blueCount(A)==0&&blueCount(Up)==0&&blueCount(LB)==0&&blueCount(art::guide)==0&&blueCount(art::rear)==0,
+        "release did not clear the active fills");
+    overlay.setEnabled(false);
+}
+static ymcc::huddrag::Position savedPosition{};
+static unsigned commits=0;
+static std::uint64_t priorRevision=0;
+static void commitPosition(const ymcc::huddrag::Position& p,std::uint64_t prior,const PowerScope& scope){check(scope==admittedScope,"placement did not retain its admitted power scope");savedPosition=p;priorRevision=prior;++commits;}
+static void mouseMessage(UINT msg,short screenX,short screenY){
+    check(inputLive,"mouse delivered to retired input port");
+    inputProc(inputSurface,msg,msg==WM_LBUTTONUP?0:MK_LBUTTON,MAKELPARAM(screenX-inputPosition.x,screenY-inputPosition.y));
+}
+static void runDrag(){
+    Overlay overlay;
+    const PowerScope live{2,4,6};admittedScope=live;
+    const ymcc::huddrag::Position initial{.10,.20,true,false,17};
+    overlay.configure(fixtureOwner,true,initial,commitPosition,current);
+    XINPUT_GAMEPAD pad{};overlay.offer(fixtureOwner,project(true,pad,false,0),live);
+    overlay.present(fixtureOwner,[](std::uint64_t,Appearance){return std::uint8_t{0};});
+    check(inputLive&&inputVisible&&inputUploads==1&&inputProc(inputSurface,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE,"unlocked drag port is not independently visible and nonactivating");
+    check(inputPosition.x==-900&&inputPosition.y==160&&displayPosition.x==inputPosition.x&&displayPosition.y==inputPosition.y,"saved placement not restored on both windows");
+    trackingAllowed=false;
+    mouseMessage(WM_LBUTTONDOWN,-890,170);mouseMessage(WM_MOUSEMOVE,-790,270);
+    check(!overlay.hasPointerContact()&&!capture&&displayPosition.x==-900&&inputPosition.x==-900&&commits==0,"failed mouse leave tracking left an active drag");
+    trackingAllowed=true;
+    mouseMessage(WM_LBUTTONDOWN,-890,170);check(overlay.hasPointerContact()&&!capture,"bounded mouse drag must not capture the desktop");
+    mouseMessage(WM_MOUSEMOVE,-888,171);check(displayPosition.x==-900&&commits==0,"below-slop move changed placement");
+    mouseMessage(WM_MOUSEMOVE,-790,270);
+    check(displayPosition.x==-800&&displayPosition.y==260&&inputPosition.x==displayPosition.x&&inputPosition.y==displayPosition.y&&commits==0,"preview did not move both windows without saving");
+    mouseMessage(WM_LBUTTONUP,-790,270);
+    check(commits==1&&priorRevision==17&&savedPosition.revision>17&&savedPosition.x==.20&&savedPosition.y==.325&&!capture,"drag release did not commit one versioned placement");
+    mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
+    inputProc(inputSurface,WM_CANCELMODE,0,0);
+    check(commits==1&&!capture&&displayPosition.x==-800&&displayPosition.y==260,"cancel did not roll back both windows and release capture");
+    mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
+    admittedScope={2,4,7};mouseMessage(WM_LBUTTONUP,-690,370);
+    check(commits==1&&!capture&&displayPosition.x==-800&&displayPosition.y==260,"revoked drag committed or retained its preview");
+    admittedScope=live;
+    const auto rejected=savedPosition.revision;
+    overlay.configure(fixtureOwner,true,initial,commitPosition,current,rejected-1);
+    overlay.configure(fixtureOwner,true,savedPosition,commitPosition,current,rejected);
+    check(displayPosition.x==-800&&inputPosition.x==-800&&commits==1,"stale rollback or nonolder replacement moved the current placement");
+    overlay.configure(fixtureOwner,true,initial,commitPosition,current,rejected);
+    check(displayPosition.x==-900&&displayPosition.y==160&&inputPosition.x==-900&&inputPosition.y==160&&commits==1,"matching rollback did not restore both windows without re-saving");
+    mouseMessage(WM_LBUTTONDOWN,-890,170);mouseMessage(WM_MOUSEMOVE,-790,270);mouseMessage(WM_LBUTTONUP,-790,270);
+    check(commits==2&&priorRevision==17&&savedPosition.x==.20&&savedPosition.y==.325,"drag after rollback did not use the restored base revision");
+    overlay.revoke();check(!inputLive&&!visible,"revoke left a hit-test window");
+    auto locked=savedPosition;locked.locked=true;
+    overlay.configure(fixtureOwner,true,locked,commitPosition,current);
+    overlay.offer(fixtureOwner,project(true,pad,false,0),admittedScope);
+    overlay.present(fixtureOwner,[](std::uint64_t,Appearance){return std::uint8_t{0};});
+    check(visible&&!inputLive&&inputUploads==1,"locked overlay still owns an input surface");
+    overlay.setEnabled(false);
+}
+static void runInputWindowFailures(){
+    Overlay overlay;const PowerScope live{11,12,13};admittedScope=live;
+    const auto initialCommits=commits;
+    const ymcc::huddrag::Position initial{.10,.20,true,false,81};
+    overlay.configure(fixtureOwner,true,initial,commitPosition,current);
+    XINPUT_GAMEPAD pad{};overlay.offer(fixtureOwner,project(true,pad,false,0),live);
+    const auto present=[&](){overlay.present(fixtureOwner,[](std::uint64_t,Appearance){return std::uint8_t{0};});};
+    const auto refresh=[&](){overlay.displayChanged(fixtureOwner);present();};
+    failInputShow=true;present();
+    check(visible&&!inputLive&&!overlay.ownsInputWindow(inputSurface),"failed show retained an invisible input window");
+    refresh();check(inputLive&&inputVisible,"display refresh could not recreate the input window");
+    failInputResize=true;refresh();
+    check(visible&&!inputLive&&!overlay.ownsInputWindow(inputSurface),"failed resize retained a stale input window");
+    refresh();check(inputLive&&inputVisible,"display refresh could not recover after resize failure");
+    mouseMessage(WM_LBUTTONDOWN,-890,170);failInputMove=true;mouseMessage(WM_MOUSEMOVE,-790,270);
+    check(visible&&!inputLive&&!capture&&!overlay.hasPointerContact()&&displayPosition.x==-900&&displayPosition.y==160&&commits==initialCommits,
+        "failed input move left a stale hit window, drag or uncommitted placement");
+    refresh();check(inputLive&&inputVisible&&inputPosition.x==displayPosition.x&&inputPosition.y==displayPosition.y,"render refresh did not restore aligned drag window");
+    overlay.setEnabled(false);
+}
+static void pointerMessage(UINT msg,UINT id,short x,short y,UINT flags=0){
+    check(inputLive,"pointer delivered to retired input port");
+    if((msg==WM_POINTERDOWN||msg==WM_POINTERUPDATE)&&!flags)flags=POINTER_MESSAGE_FLAG_INCONTACT;
+    inputProc(inputSurface,msg,MAKEWPARAM(id,flags),MAKELPARAM(x,y));
+}
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+static bool rawRadialBlocked(const Overlay&);
+static bool promotedRadialBlocked(const Overlay&,HWND);
+#endif
+static void runPointerDrag(){
+    Overlay overlay;const PowerScope live{7,8,9};admittedScope=live;
+    const auto initialCommits=commits;
+    const ymcc::huddrag::Position initial{.10,.20,true,false,27};
+    overlay.configure(fixtureOwner,true,initial,commitPosition,current);
+    XINPUT_GAMEPAD pad{};overlay.offer(fixtureOwner,project(true,pad,false,0),live);
+    overlay.present(fixtureOwner,[](std::uint64_t,Appearance){return std::uint8_t{0};});
+    const auto at=[&](long x,long y){return inputPosition.x==x&&displayPosition.x==x&&inputPosition.y==y&&displayPosition.y==y;};
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+    check(promotedRadialBlocked(overlay,inputSurface)&&!promotedRadialBlocked(overlay,surface)&&!promotedRadialBlocked(overlay,nullptr),
+        "drag input root did not block promoted radial hold");
+    check(!rawRadialBlocked(overlay),"idle status window blocked unrelated raw radial hold");
+#endif
+    for(UINT id:{70u,73u}){
+        pointerMessage(WM_POINTERDOWN,id,-890,170);pointerMessage(WM_POINTERUPDATE,id,-790,270);pointerMessage(WM_POINTERUP,id,-790,270);
+    }
+    check(at(-900,160)&&commits==initialCommits,"unknown pointer or PT_MOUSE entered touch route");
+    for(LPARAM tag:{0xFF515780LL,0xFF5157F7LL,0xFF515705LL}){
+        extraInfo=tag;
+        mouseMessage(WM_LBUTTONDOWN,-890,170);mouseMessage(WM_MOUSEMOVE,-790,270);mouseMessage(WM_LBUTTONUP,-790,270);
+        extraInfo=0;
+        check(at(-900,160)&&!capture&&commits==initialCommits,"promoted touch or pen started duplicate drag");
+    }
+    pointerMessage(WM_POINTERDOWN,71,-890,170);pointerMessage(WM_POINTERUPDATE,71,-790,270);
+    check(at(-800,260)&&!capture,"touch preview did not move both windows without mouse capture");
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+    check(rawRadialBlocked(overlay),"active drag contact did not block raw radial hold");
+#endif
+    pointerMessage(WM_POINTERDOWN,72,-790,270);pointerMessage(WM_POINTERUPDATE,72,-690,370);
+    pointerMessage(WM_POINTERCAPTURECHANGED,72,-690,370);pointerMessage(WM_POINTERUP,72,-690,370);
+    check(at(-800,260)&&commits==initialCommits,"foreign pen disturbed the active touch owner");
+    pointerMessage(WM_POINTERUPDATE,71,-790,270,POINTER_MESSAGE_FLAG_CANCELED);pointerMessage(WM_POINTERUP,71,-790,270);
+    check(at(-900,160)&&commits==initialCommits,"canceled touch did not roll back or later committed");
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+    check(!rawRadialBlocked(overlay),"canceled contact retained radial ownership");
+#endif
+    pointerMessage(WM_POINTERDOWN,72,-890,170);pointerMessage(WM_POINTERUPDATE,72,-790,270);
+    pointerMessage(WM_POINTERCAPTURECHANGED,72,-790,270);
+    check(at(-900,160)&&commits==initialCommits,"pen capture-loss did not roll back");
+    pointerMessage(WM_POINTERDOWN,72,-890,170);pointerMessage(WM_POINTERUPDATE,72,-790,270);pointerMessage(WM_POINTERUP,72,-790,270);
+    check(at(-800,260)&&commits==initialCommits+1&&priorRevision==27&&!capture,"fresh pen gesture failed after cancellation");
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+    check(!rawRadialBlocked(overlay),"completed pen gesture retained radial ownership");
+    auto locked=savedPosition;locked.locked=true;
+    overlay.configure(fixtureOwner,true,locked,commitPosition,current);
+    check(!promotedRadialBlocked(overlay,inputSurface)&&!rawRadialBlocked(overlay),"locked window retained radial ownership");
+#endif
+    overlay.setEnabled(false);
+}
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+#include <atomic>
+#include "json.hpp"
+#include "sleep_power_revocation.h"
+#include <optional>
+using json=nlohmann::json;
+using ymcc::sleeppower::SharedPowerV1;
+static SharedPowerV1 livePower;
+static int readFixturePower(SharedPowerV1* out,std::uint32_t count){if(count!=sizeof(*out))return 0;*out=livePower;return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& power) noexcept {return ymcc::sleeppower::capturePower(readFixturePower,power);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& power) noexcept {return ymcc::sleeppower::powerCurrent(readFixturePower,power);}
+static ymcc::sleeppower::RevocationMirrors revocations;
+static auto observeSharedPowerRevocation(const SharedPowerV1& power) noexcept {return revocations.observe(readFixturePower,power);}
+static std::atomic<bool> g_exitRequested{false};
+static Overlay g_gamepadStatusOverlay;
+static HWND g_hwnd=fixtureOwner;
+static XINPUT_GAMEPAD g_publishedPad{};
+static bool g_gamepadStatePublished=false,g_publishedPadConnected=false,g_publishedPadGuide=false;
+static std::uint64_t g_publishedPadOemMask=0;
+static PowerScope g_publishedPadPowerScope{};
+static int mainViewToken,childViewToken;
+static struct {void* Get()const{return &mainViewToken;}} g_view;
+static json reply;
+static unsigned handlerCalls=0;
+static void ipc_post_json(int target,const json& data){check(target==7,"wrong foreign reply route");reply=data;}
+static json placementWire;
+static void ipc_emit(const char* name,const json& data){
+    check(std::string_view(name)=="monitor.gamepadStatus.placement","unexpected event route");placementWire=data;
+} 
+#include "gamepad_status_ipc_projection.h"
+static void runIpc(){
+    const auto initialPosts=posts,initialPaints=paints;
+    const json enable={{"enabled",true},{"locked",true},{"powerScope",{4,5,6}},{"powerPublicationRevision",10u}},disable={{"enabled",false}};
+    for(void* view:{static_cast<void*>(&childViewToken),static_cast<void*>(nullptr)})
+        check(dispatchStatus(view,enable)==false&&handlerCalls==0&&!g_gamepadStatusOverlay.enabled(),"foreign renderer entered status handler");
+    check(dispatchStatus(g_view.Get(),json::object())==false&&dispatchStatus(g_view.Get(),{{"enabled",1}})==false,
+          "malformed request changed opt-in");
+    g_exitRequested=true;
+    check(dispatchStatus(g_view.Get(),enable)==false&&!g_gamepadStatusOverlay.enabled(),"exiting host accepted a new opt-in");
+    g_exitRequested=false;
+    livePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    livePower.generation=4;livePower.suspendSerial=5;livePower.observedNotificationSequence=6;livePower.publicationRevision=10;
+    check(dispatchStatus(g_view.Get(),{{"enabled",true}})==false,"missing shared power permit opened status");
+    // The RTSS/performance route is not involved: a cold opt-in must paint without
+    // any connected pad or gamepad.state publication, not wait for input.
+    g_gamepadStatePublished=false;
+    check(dispatchStatus(g_view.Get(),enable)==true,"cold mapping opt-in denied");
+    g_gamepadStatusOverlay.present(g_hwnd,[](auto,Appearance){return std::uint8_t{};});
+    check(visible&&posts==initialPosts+1&&paints==initialPaints+1,"cold mapping opt-in left no visible controller diagram");
+    const auto neutralPixels=lastPixels;
+    const auto readyScope=PowerScope{4,5,6};
+    auto neutral=[&](auto,Appearance){check(false,"unadmitted OEM mask reached a neutral paint");return std::uint8_t{};};
+    for(int i=0;i<512;++i)g_gamepadStatusOverlay.offer(g_hwnd,{},readyScope);
+    check(posts==initialPosts+1&&lastPixels==neutralPixels,"neutral idle reports posted unnecessary work");
+    g_gamepadStatusOverlay.offer(g_hwnd,{},{});
+    check(posts==initialPosts+2,"power denial did not schedule neutral surface withdrawal");
+    g_gamepadStatusOverlay.present(g_hwnd,neutral);
+    check(!visible,"an invalid scope retained the neutral surface");
+    check(dispatchStatus(g_view.Get(),enable)==true&&posts==initialPosts+3,"ready did not re-prime the neutral surface");
+    g_gamepadStatusOverlay.present(g_hwnd,neutral);
+    check(visible&&lastPixels==neutralPixels,"ready re-prime rendered something other than a neutral image");
+    dispatchStatus(g_view.Get(),disable);
+
+    auto stale=enable;stale["powerPublicationRevision"]=9u;
+    check(dispatchStatus(g_view.Get(),stale)==false,"old Ready publication enabled status in a newer snapshot");
+    g_gamepadStatePublished=true;g_publishedPadConnected=true;
+    g_publishedPad.wButtons=XINPUT_GAMEPAD_A;g_publishedPadOemMask=(1ULL<<21)|1;
+    for(const auto& scope:{PowerScope{0,5,6},PowerScope{3,5,6},PowerScope{4,4,6},PowerScope{4,5,5}}){
+        g_publishedPadPowerScope=scope;
+        const auto before=posts;
+        check(dispatchStatus(g_view.Get(),enable)==true&&posts==before+1,"stale controller snapshot blocked the neutral first paint");
+        g_gamepadStatusOverlay.present(g_hwnd,neutral);
+        check(visible&&lastPixels==neutralPixels,"stale controller snapshot lit buttons on first paint");
+        dispatchStatus(g_view.Get(),disable);
+    }
+    const auto nPosts=posts,nPaints=paints,nCloses=closes;
+    g_publishedPadPowerScope={4,5,6};
+    livePower.flags|=ymcc::sleeppower::kNotificationPending;
+    check(dispatchStatus(g_view.Get(),enable)==false&&posts==nPosts,"pending sleep publication was offered");
+    dispatchStatus(g_view.Get(),disable);livePower.flags&=~ymcc::sleeppower::kNotificationPending;
+    check(dispatchStatus(g_view.Get(),enable)==true&&posts==nPosts+1&&paints==nPaints,"fresh opt-in did not defer exactly one paint");
+    check(dispatchStatus(g_view.Get(),enable)==true&&posts==nPosts+1,"unchanged opt-in reposted");
+    unsigned labelCalls=0;
+    auto names=[&](std::uint64_t mask,Appearance){check(mask==(1ULL<<21),"ordinary input bits leaked into OEM slot projection");++labelCalls;return std::uint8_t{1};};
+    g_gamepadStatusOverlay.present(g_hwnd,names);
+    check(paints==nPaints+1&&labelCalls==1&&lastPixels!=neutralPixels,"root opt-in did not paint the admitted snapshot");
+    check(dispatchStatus(&childViewToken,disable)==false&&g_gamepadStatusOverlay.enabled()&&closes==nCloses,"foreign renderer retired the owned surface");
+    check(dispatchStatus(g_view.Get(),disable)==true&&closes==nCloses+1&&!visible,"root opt-out did not close surface");
+    check(dispatchStatus(g_view.Get(),enable)==true&&posts==nPosts+2,"fresh re-enable did not post");
+    ++livePower.observedNotificationSequence;
+    g_gamepadStatusOverlay.present(g_hwnd,names);
+    check(paints==nPaints+1&&!visible,"queued paint outlived its notification scope");
+    dispatchStatus(g_view.Get(),disable);
+    const json placed={{"enabled",true},{"powerScope",{4,5,7}},{"powerPublicationRevision",10u},{"position",{{"x",.10},{"y",.20},{"revision",19}}}};
+    g_publishedPadPowerScope={4,5,7};g_publishedPadOemMask=0;
+    check(dispatchStatus(g_view.Get(),placed)==true,"fresh placed unlock denied");
+    g_gamepadStatusOverlay.present(g_hwnd,names);
+    mouseMessage(WM_LBUTTONDOWN,-890,170);mouseMessage(WM_MOUSEMOVE,-790,270);mouseMessage(WM_LBUTTONUP,-790,270);
+    check(placementWire.at("powerScope")==json::array({4,5,7})&&placementWire.at("powerPublicationRevision")==10&&placementWire.at("priorRevision")==19&&placementWire.at("x")==.20,
+        "production placement event did not serialize its original power scope");
+    const auto wire=placementWire;
+    mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
+    ++livePower.observedNotificationSequence;const auto beforeScopePost=posts;
+    g_gamepadStatusOverlay.offer(g_hwnd,project(true,g_publishedPad,false,0),{4,5,8});
+    check(posts==beforeScopePost+1,"identical fresh frame did not post old-contact cancellation");
+    g_gamepadStatusOverlay.present(g_hwnd,names);
+    check(!capture&&!g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x==-800&&placementWire==wire,
+        "fresh-frame paint failed to roll back old contact without emitting a placement");
+    dispatchStatus(g_view.Get(),disable);
+
+    auto resize=placed;resize["powerScope"]=json::array({4,5,8});
+    const auto beforeResize=posts;
+    for(const auto& invalid:{json(49),json(201),json(100.5),json("150"),json(nullptr),json(UINT64_MAX)}){
+        resize["scale"]=invalid;
+        check(dispatchStatus(g_view.Get(),resize)==false&&!g_gamepadStatusOverlay.enabled()&&posts==beforeResize,
+            "invalid IPC scale mutated the overlay");
+    }
+    resize["scale"]=200;
+    for(const auto& invalid:{json(1),json(nullptr),json("elite"),json("xbox-custom")}){
+        resize["appearance"]=invalid;
+        check(dispatchStatus(g_view.Get(),resize)==false&&!g_gamepadStatusOverlay.enabled()&&posts==beforeResize,
+            "invalid IPC appearance mutated the overlay");
+    }
+    g_publishedPadPowerScope={4,5,8};resize["appearance"]="steamdeck";expectedArtHeight=art::steamdeck::height;
+    check(dispatchStatus(g_view.Get(),resize)==true&&posts==beforeResize+1,"valid scale failed to schedule paint");
+    expectedWidth=fixtureWidth*2;
+    g_gamepadStatusOverlay.present(g_hwnd,names);
+    check(inputSize.cx==expectedWidth,"drag width did not match the scaled surface");
+    auto rollback=resize;rollback.erase("scale");rollback["appearance"]="not-a-template";rollback["rejectedRevision"]=19;rollback.erase("position");
+    check(dispatchStatus(g_view.Get(),rollback)==true&&posts==beforeResize+1&&inputSize.cx==expectedWidth,
+        "placement rollback reset the scale");
+    check(inputSize.cy==MulDiv(expectedWidth,art::steamdeck::height,art::steamdeck::width),"placement rollback reset the template");
+    dispatchStatus(g_view.Get(),disable);expectedWidth=fixtureWidth;expectedArtHeight=art::height;
+}
+#endif
+static void runAppearance(){
+    check(personaAppearance("disabled",false)==Appearance::Xbox&&personaAppearance("steamdeck",false)==Appearance::Xbox&&
+        personaAppearance("elite",true)==Appearance::Xbox&&personaAppearance("steamdeck",true)==Appearance::SteamDeck&&
+        personaAppearance("dualsense-edge",true)==Appearance::Ps5,"wrong fallback or virtual persona template");
+    Overlay overlay;const PowerScope live{8,10,12};admittedScope=live;
+    const ymcc::huddrag::Position position{.15,.20,true,false,21};
+    overlay.configure(fixtureOwner,true,position,nullptr,current);
+    overlay.offer(fixtureOwner,Frame{},live);
+    unsigned labels=0;
+    const auto slots=[&](std::uint64_t,Appearance appearance){++labels;return static_cast<std::uint8_t>(appearance==Appearance::SteamDeck?36:72);};
+    const auto paint=[&](Appearance automatic,int height){expectedArtHeight=height;overlay.present(fixtureOwner,slots,automatic);};
+    const auto before=paints;
+    paint(Appearance::SteamDeck,art::steamdeck::height);
+    check(paints==before+1&&displayPosition.x==-850&&displayPosition.y==160&&inputSize.cy==60,"neutral follow did not use Deck geometry or moved placement");
+    paint(Appearance::Ps5,art::ps5::height);
+    check(paints==before+2&&inputSize.cy==MulDiv(fixtureWidth,art::ps5::height,art::width),"idle persona switch did not update the existing HWND");
+    const auto choose=[&](Appearance appearance){overlay.configure(fixtureOwner,true,position,nullptr,current,0,100,appearance);};
+    choose(Appearance::SteamDeck);paint(Appearance::Ps5,art::steamdeck::height);
+    check(paints==before+3&&inputSize.cy==60,"fixed Deck was not applied");
+    paint(Appearance::Xbox,art::steamdeck::height);
+    check(paints==before+3,"virtual change redrew a fixed template");
+    XINPUT_GAMEPAD pad{};pad.wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_DPAD_RIGHT|XINPUT_GAMEPAD_LEFT_THUMB;
+    pad.sThumbLX=32767;pad.bLeftTrigger=255;
+    overlay.offer(fixtureOwner,project(true,pad,true,1u<<21),live);
+    paint(Appearance::Xbox,art::steamdeck::height);
+    const auto deck=art::steamdeck::sprites;
+    check(labels==1&&blueCount(A,0,deck)>2&&blueCount(Up,0,deck)>5&&blueCount(LT,0,deck)>3&&
+        blueCount(art::guide,0,deck)>2&&blueCount(art::rear+2,0,deck)>3&&blueCount(art::steamdeck::extra[1],0,deck)>2,
+        "Deck template omitted existing active artwork");
+    choose(Appearance::Follow);paint(Appearance::Ps5,art::ps5::height);
+    const auto ps=art::ps5::sprites;
+    check(labels==2&&blueCount(A,0,ps)>5&&blueCount(art::guide,0,ps)>5&&
+        blueCount(art::rear+3,0,ps)>5&&blueCount(art::ps5::extra[2],0,ps)>5,"template switch reused the old OEM projection or missed PS5 artwork");
+    const auto staticPosts=posts,staticPaints=paints;
+    for(int i=0;i<200;++i)overlay.offer(fixtureOwner,project(true,pad,true,1u<<21),live);
+    check(posts==staticPosts&&paints==staticPaints,"fixed input on PS5 churned the overlay");
+    admittedScope={8,10,13};paint(Appearance::Xbox,art::height);
+    check(paints==staticPaints&&!visible&&!inputLive,"late appearance update bypassed retirement");
+}
+static void runDeckStickAlpha(){
+    Overlay overlay;const PowerScope live{9,10,12};admittedScope=live;
+    overlay.configure(fixtureOwner,true,{0,0,false,true,0},nullptr,current,0,100,Appearance::SteamDeck);
+    expectedArtHeight=art::steamdeck::height;
+    XINPUT_GAMEPAD pad{};
+    const auto paint=[&](){
+        overlay.offer(fixtureOwner,project(true,pad,false,0),live);
+        overlay.present(fixtureOwner,[](auto,Appearance){return std::uint8_t{};});
+    };
+    const auto samples=[&](int dx){
+        std::array<DWORD,2> centers{};
+        for(int i=0;i<2;++i){
+            const auto& s=art::steamdeck::sprites[art::neutralStick+i];
+            centers[i]=at(MulDiv(s.x+s.w/2,fixtureWidth,art::width)+(i==0?dx:-dx),MulDiv(s.y+s.h/2,fixtureWidth,art::width));
+        }
+        return centers;
+    };
+    const auto transparent=[](auto centers){return (centers[0]>>24)==0&&(centers[1]>>24)==0;};
+    paint();check(transparent(samples(0)),"idle Deck stick centers were not transparent");
+    pad.sThumbLX=32767;pad.sThumbRX=-32767;
+    paint();
+    // The moving cap can overlap an antialiased line from the fixed artwork.
+    for(const auto pixel:samples(2))check((pixel>>24)<64,"moved Deck stick centers retained an opaque fill");
+    pad.wButtons=XINPUT_GAMEPAD_LEFT_THUMB|XINPUT_GAMEPAD_RIGHT_THUMB;
+    paint();
+    for(const auto pixel:samples(2))check((pixel>>24)>200&&(pixel&255)>((pixel>>16)&255)+55,"pressed Deck stick center lost the live highlight");
+    pad={};paint();check(transparent(samples(0)),"Deck stick centers did not clear on release");
+    overlay.setEnabled(false);expectedArtHeight=art::height;
+}
+int main(){
+    ULONG_PTR token=0;Gdiplus::GdiplusStartupInput input;
+    if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 2;
+    int code=0;try{run();runArtPixels();runDrag();runPointerDrag();runInputWindowFailures();
+#ifdef YMCC_GAMEPAD_IPC_PROJECTION
+    runIpc();
+#endif
+    runAppearance();runDeckStickAlpha();
+    std::cout<<"PASS "<<checks<<" checks\n";}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';code=1;}
+    Gdiplus::GdiplusShutdown(token);return code;
+}

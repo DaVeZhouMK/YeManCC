@@ -60,7 +60,7 @@ async function toggleUv(event: MouseEvent) {
 }
 
 
-import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
+import { EDIT_LARGE_STEP, EDIT_REPEAT_BASE_MS, PERFORMANCE_EDIT_REPEAT_RATE, SAVING_LEVEL_EDIT_REPEAT_RATE } from '@/gamepad/sliderRepeat';
 import type { PerformancePanelSource } from '@/bridge/performancePanelSource';
 import Dropdown from './Dropdown.vue';
 import AppIcon from './AppIcon.vue';
@@ -169,7 +169,7 @@ let epoch = 0, readEpoch = 0, draftRevision = 0, alive = true;
 let pending: ContinuousSidePatch | null = null;
 let writingScheme: ManualPowerScheme | undefined;
 let editingInput: HTMLInputElement | null = null, refreshPending = false, contextInvalidated = false;
-const performanceSliderRepeat = computed(() => ({ accelerate: true, repeatIntervalMs: EDIT_REPEAT_BASE_MS, disabled: savingChoice.value }));
+const performanceSliderRepeat = computed(() => ({ accelerate: true, repeatIntervalMs: EDIT_REPEAT_BASE_MS, repeatRatePercent: PERFORMANCE_EDIT_REPEAT_RATE, disabled: savingChoice.value }));
 const stops: (() => void)[] = [];
 const side = computed(() => snapshot.value?.side || null);
 const actualSide = computed(() => snapshot.value?.actualSide ?? powerSourceMode.value ?? snapshot.value?.side);
@@ -316,7 +316,9 @@ async function commit(patch: ContinuousSidePatch, matches?: ChoiceMatch): Promis
     finishSave();
   }
 }
-function saveFrame(value: FrameRateSetting) { return commit({frameRate:{...value}}); }
+function saveFrame(value: number) {
+  if (frame.value) return commit({frameRate:frameRateSetting({...frame.value,fps:value})});
+}
 async function commitChoice(patch: ContinuousSidePatch, matches: ChoiceMatch, accepted: () => void) {
   const ticket = epoch;
   if (await commit(patch, matches) && alive && epoch === ticket) accepted();
@@ -457,13 +459,13 @@ defineExpose({ reload: () => load(true) });
         </div>
         <div class="slider-dropdown-row" data-gp-game-row="continuous-frame">
           <div class="metric-label"><span>目标帧率</span><strong>{{frame.fps===0?'关闭':frame.fps}}<small v-if="frame.fps"> FPS</small></strong></div>
-          <div class="range-body"><Slider :key="'fps-'+powerScheme" class="bare-slider" :model-value="frame.fps" :min="frame.fps === 0 ? 0 : 15" :max="frame.ceiling || 15" :step="5" v-bind="performanceSliderRepeat" :disabled="savingChoice || frame.fps===0" label="目标帧率" :color="color" :gp-row="3" :gp-col="0" @update:model-value="changeFrame" @commit="() => frame && saveFrame(frame)" /><div class="range-ends" aria-hidden="true"><span>15 FPS</span><span>{{frame.ceiling || 15}} FPS</span></div></div>
+          <div class="range-body"><Slider :key="'fps-'+powerScheme" class="bare-slider" :model-value="frame.fps" :min="frame.fps === 0 ? 0 : 15" :max="frame.ceiling || 15" :step="1" v-bind="performanceSliderRepeat" :repeat-large-step="EDIT_LARGE_STEP" :disabled="savingChoice || frame.fps===0" label="目标帧率" :color="color" :gp-row="3" :gp-col="0" commit-unchanged @update:model-value="changeFrame" @commit="saveFrame" /><div class="range-ends" aria-hidden="true"><span>15 FPS</span><span>{{frame.ceiling || 15}} FPS</span></div></div>
           <Dropdown :model-value="frame.ceiling" :options="frameOptions" :color="color" aria-label="帧率上限" :gp-row="3" :gp-col="1" :disabled="saving || readonlyPreview || removalBusy" :commit="frameCeiling" />
         </div>
       </div>
       <div v-if="draft.mode === 'auto'" class="control-bubble auto-bubble">
         <div class="saving-section">
-          <Slider :model-value="SAVING_LEVELS.indexOf(draft.auto.saving)" :min="0" :max="4" :step="1" v-bind="performanceSliderRepeat" label="浮动节能" :value-text="savingText" :color="color" :gp-row="4" :gp-col="0" @update:model-value="v => change({auto:{saving:SAVING_LEVELS[v]}})" @commit="savingLevel" />
+          <Slider :model-value="SAVING_LEVELS.indexOf(draft.auto.saving)" :min="0" :max="4" :step="1" v-bind="performanceSliderRepeat" :repeat-rate-percent="SAVING_LEVEL_EDIT_REPEAT_RATE" label="浮动节能" :value-text="savingText" :color="color" :gp-row="4" :gp-col="0" @update:model-value="v => change({auto:{saving:SAVING_LEVELS[v]}})" @commit="savingLevel" />
           <div class="saving-ticks" aria-hidden="true"><span v-for="level in SAVING_LEVELS" :key="level">{{SAVING_RULES[level].label}}</span></div>
         </div>
         <div class="bias-section">

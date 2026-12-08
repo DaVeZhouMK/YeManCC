@@ -36,6 +36,7 @@ static bool g_guardEnabled=true,g_sgRetryEntryFailure=false,g_sgResleepEnabled=f
 static bool g_sgRetryInProgress=false,g_sgModernWakeClassified=false,g_sgModernStandbyActive=false;
 static std::atomic<bool> g_exitRequested{false};
 static bool g_sgNonUserWakeObserved=false;
+[[maybe_unused]] static std::atomic<ULONGLONG> g_sgObservedNonUserWakeFileTime{0};
 static std::mutex g_sgOpMtx;
 static std::mutex g_powerResumeReadyMx;
 static ymcc::sleeprequest::CompletionWitness g_sgRetryWindowsSuccessAtAdmission;
@@ -54,7 +55,6 @@ static ymcc::sleeprepair::Budget g_sgAutomaticSleepBudget{3};
 enum class PowerLifecycle {Ready,Suspending,Suspended,Resuming};
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Suspending};
 static struct {SgRetryKind retryKind=SgRetryKind::None;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0,generation=771;SgSleepMode mode=SgSleepMode::S3;bool unexpectedWakeConsumed=false;} g_sgTask;
-static struct {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0;} g_sgInternalSleepRequest;
 static ULONGLONG fixtureFileTime=epoch,fixtureTick=100000,fixtureGeneration=771,g_sgRetryDueTick=0,g_sgSleepTriggerTick=1,g_sgModernWakeClassifiedTick=0,g_sgModernStandbyGeneration=0;
 static ULONGLONG g_entryFailureInterruptedAt=0;
 static ULONGLONG g_entryFailureDisplayOffFileTime=0,g_entryFailureNewOffFileTime=0;
@@ -64,6 +64,7 @@ static int g_sgLastS0WakeReason=-1;
 static double g_sgSleepTriggerEpoch=0;
 static bool timerAvailable=true,activeSchemeKnown=true,statusKnown=true,acKnown=true,dcKnown=true,capabilitiesKnown=true,modern=true,classic=true,apiAccepted=true;
 static BYTE acLine=1;
+static std::uint64_t sourceRevision=0;
 static ULONG acAction=1,dcAction=1;
 static DWORD lastError=0,apiError=ERROR_ACCESS_DENIED;
 static bool privilegeDenied=false;
@@ -93,12 +94,13 @@ static void sgStopResumeClassificationWait(const char*) {}
 // Entry observation/discovery and the complete classifier run in the joined consumer.
 static void sgCompleteSharedWakeClassification(ULONGLONG) {}
 static bool sgResumeClassificationOwned(ULONGLONG) {return false;}
+static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG){throw std::runtime_error("unselected classification owner");}
 static void sgFinishResumeClassification(const char*,ULONGLONG) {throw std::runtime_error("unselected classification owner");}
 static bool sgEntryFailureLifecycleAllowed() {throw std::runtime_error("unselected entry lifecycle");}
 #endif
 // No recovery worker is created by this confirmed506 companion.
 static void sgCancelRetryAdmission(SgRetryKind) {}
-static void sgDeferRetryAdmission(SgRetryKind,ULONGLONG,ymcc::sleeprequest::CompletionWitness) {throw std::runtime_error("unselected worker admission deferral");}
+static void sgDeferRetryAdmission(SgRetryKind,ULONGLONG,ymcc::sleeprequest::CompletionWitness,ULONGLONG,ULONGLONG) {throw std::runtime_error("unselected worker admission deferral");}
 static bool sgResumeClassificationHeld(ULONGLONG) {return false;}
 // This companion never creates a raw/classified entry-observation episode.
 // Existing explicit EntryFailure sender tests do not grant such a ticket.
@@ -114,7 +116,7 @@ static bool sgContinuedWakeAge(ULONGLONG&);
 static ULONGLONG sgSleepTimeoutSuccessfulExitTime();
 static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG,ULONGLONG) noexcept;
 static ULONGLONG sgSleepTimeoutOriginalIntent();
-static void sgStartSleepRetry(SgRetryKind,const char*,const ymcc::sleeprequest::CompletionWitness* originalSuccess=nullptr);
+static void sgStartSleepRetry(SgRetryKind,const char*,const ymcc::sleeprequest::CompletionWitness* originalSuccess=nullptr,ULONGLONG originalLatestEntry=0,ULONGLONG originalEntryCutoff=0);
 static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*);
 static void sgObserveUnattributedSleepRetryFailure(const char*,int=-1,ULONGLONG=0);
 static void sgScheduleNextSleepRetry(const char*);
@@ -124,6 +126,12 @@ static std::atomic<ULONGLONG> g_sgLastKernel507EventFileTime{0};
 #ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
 static bool sgNonUserWakeGuardEnabled();
 static bool sgExternalDeviceWakeIntentAge(ULONGLONG&);
+static std::optional<ULONGLONG> sgConfirmedUnexpectedRetryEntry(ULONGLONG,ULONGLONG,ULONGLONG,const SgInternalSleepRequestState&);
+static bool sgExternalDeviceWakeIntentAgeAt(ULONGLONG&,ULONGLONG,const SgInternalSleepRequestState*,ULONGLONG*);
+// The dispatcher slice precedes the decision definition with its default argument.
+static bool sgExternalDeviceWakeIntentAgeAt(ULONGLONG& age,ULONGLONG exit,const SgInternalSleepRequestState* cycle){
+    return sgExternalDeviceWakeIntentAgeAt(age,exit,cycle,nullptr);
+}
 static bool sgObserveNonUserWake(const char*,ULONGLONG);
 static void sgEvaluateExternalDeviceWake();
 static void sgClearUnexpectedWake(const char*,bool);
@@ -131,9 +139,9 @@ static void sgClearUnexpectedWake(const char*,bool);
 static std::atomic<int> g_sgLastKernel506Reason{1};
 static ULONGLONG g_sgIgnoredEarlyWakeFileTime=0,g_sgLastS0WakeTick=0,g_sgLastPowerButtonWakeTick=0;
 // Legacy fact-monitor preference is extracted from main, not a high-frequency gate.
-static unsigned uiRecoveryCalls=0;
+static unsigned uiRecoveryCalls=0,fanExitCalls=0,monitorEntryTimerStops=0;
 static void sgAbnormalStop(const char*){}
-static void sgStopMonitorEntryFailureTimer(const char*){}
+static void sgStopMonitorEntryFailureTimer(const char*){++monitorEntryTimerStops;}
 static void sgHandleModernStandbyWake(bool,ULONGLONG=0){++uiRecoveryCalls;}
 static void sleepRecoveryAutoArm(ULONGLONG){++uiRecoveryCalls;}
 static void sgReportSleepDisplayRelight() noexcept {} // UI diagnostics outside this fixture.
@@ -141,6 +149,12 @@ static const char* sgKernelPowerReasonName(int){return "inert-reason-label";}
 #else
 static bool sgNonUserWakeGuardEnabled(){return false;}
 static bool sgExternalDeviceWakeIntentAge(ULONGLONG& age){age=0;return false;}
+static std::optional<ULONGLONG> sgConfirmedUnexpectedRetryEntry(ULONGLONG,ULONGLONG,ULONGLONG,const SgInternalSleepRequestState&){
+    throw std::runtime_error("unselected unexpected-wake cycle proof");
+}
+[[maybe_unused]] static bool sgExternalDeviceWakeIntentAgeAt(ULONGLONG&,ULONGLONG,const SgInternalSleepRequestState*,ULONGLONG* =nullptr){
+    throw std::runtime_error("unselected unexpected-wake age");
+}
 #endif
 static bool sgAbnormalPermitted(){return false;}
 static bool sgAbnormalDispatchReady(){return false;}
@@ -168,11 +182,11 @@ static BOOL killTimer(HWND,UINT_PTR id){++timerKills;timers.erase(id);return TRU
 static UINT_PTR setTimer(HWND,UINT_PTR id,UINT delay,TIMERPROC){++timerWrites;check(id==timeoutTimerId||id==retryTimerId,"timeout uses only original timeout/retry timer IDs");if(!timerAvailable)return 0;timers[id]=fixtureTick+delay;return id;}
 static DWORD activePowerScheme(void*,GUID** value){++powerReads;if(!activeSchemeKnown)return ERROR_ACCESS_DENIED;*value=&activeScheme;return ERROR_SUCCESS;}
 static DWORD readAction(void*,const GUID* scheme,const GUID* subgroup,const GUID* setting,ULONG* value,bool ac){
-    check(scheme==&activeScheme&&subgroup==&buttonGroup&&setting==&buttonAction,"actual action reader uses system button subgroup/current plan");
+    check(scheme&&InlineIsEqualGUID(*scheme,activeScheme)&&subgroup==&buttonGroup&&setting==&buttonAction,"actual action reader uses system button subgroup/current plan");
     *value=ac?acAction:dcAction;return (ac?acKnown:dcKnown)?ERROR_SUCCESS:ERROR_ACCESS_DENIED;
 }
-static DWORD readAc(void* h,const GUID* p,const GUID* g,const GUID* s,ULONG* v){return readAction(h,p,g,s,v,true);}
-static DWORD readDc(void* h,const GUID* p,const GUID* g,const GUID* s,ULONG* v){return readAction(h,p,g,s,v,false);}
+static DWORD fixtureReadAc(void* h,const GUID* p,const GUID* g,const GUID* s,ULONG* v){return readAction(h,p,g,s,v,true);}
+static DWORD fixtureReadDc(void* h,const GUID* p,const GUID* g,const GUID* s,ULONG* v){return readAction(h,p,g,s,v,false);}
 static HLOCAL freeScheme(HLOCAL p){check(p==&activeScheme,"action reader frees only inert active scheme");return nullptr;}
 static BOOL powerStatus(SYSTEM_POWER_STATUS* value){value->ACLineStatus=acLine;const auto hook=std::move(afterPowerRead);afterPowerRead=nullptr;if(hook)hook();return statusKnown?TRUE:FALSE;}
 static BOOLEAN powerCapabilities(SYSTEM_POWER_CAPABILITIES* value){++capabilityReads;*value={};value->AoAc=modern?TRUE:FALSE;value->SystemS3=classic?TRUE:FALSE;value->SystemS4=TRUE;value->HiberFilePresent=TRUE;return capabilitiesKnown?TRUE:FALSE;}
@@ -186,8 +200,8 @@ static BOOLEAN suspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disableWake){++ap
 #define GUID_SYSTEM_BUTTON_SUBGROUP buttonGroup
 #define GUID_POWERBUTTON_ACTION buttonAction
 #define PowerGetActiveScheme activePowerScheme
-#define PowerReadACValueIndex readAc
-#define PowerReadDCValueIndex readDc
+#define PowerReadACValueIndex fixtureReadAc
+#define PowerReadDCValueIndex fixtureReadDc
 #define LocalFree freeScheme
 #define GetSystemPowerStatus powerStatus
 #define GetPwrCapabilities powerCapabilities
@@ -199,7 +213,13 @@ static BOOLEAN suspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disableWake){++ap
 #define KillTimer killTimer
 }
 namespace ymcc::powerSource {
-static BOOL read(SYSTEM_POWER_STATUS& status){return sleep_timeout_fixture::powerStatus(&status);}
+struct Snapshot{bool readable,known;int ac;std::uint64_t revision=0;};
+static Snapshot snapshot(){
+    SYSTEM_POWER_STATUS status{};
+    const auto revision=sleep_timeout_fixture::sourceRevision;
+    const bool readable=sleep_timeout_fixture::powerStatus(&status)!=FALSE;
+    return {readable,readable&&status.ACLineStatus<=1,status.ACLineStatus,revision};
+}
 }
 namespace sleep_timeout_fixture {
 // This companion selects the original confirmed506/action-policy cases only.
@@ -252,13 +272,14 @@ static SgSleepMode sgPowerButtonSleepMode();
 [[maybe_unused]] static const auto timeoutSettleCompileReference=&sgSleepTimeoutSettleClassification;
 [[maybe_unused]] static const auto timeoutReentryCompileReference=&sgSleepTimeoutStageReentry;
 [[maybe_unused]] static const auto timeoutWakeOrderCompileReference=&sgKernelPowerWakePredatesLatestEntry;
+[[maybe_unused]] static const auto timeoutIdleDisplayCompileReference=&sgKnownIdleDisplayExit;
 [[maybe_unused]] static const auto timeoutContinuedWakeCompileReference=&sgBindContinuedWake;
 [[maybe_unused]] static const auto timeoutReentryResumeCompileReference=&sgSleepTimeoutResumeDeferredReentry;
 #ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
 #include "production_late_wake_s4_state.inc"
 #include "production_late_wake_s4_veto.inc"
 #include "production_late_wake_bindings.inc"
-static void fanHostObserveKernelExit(unsigned long long,ULONGLONG,bool=false,std::uint64_t=0,ULONGLONG=0) noexcept {}
+static void fanHostObserveKernelExit(unsigned long long,ULONGLONG,bool=false,std::uint64_t=0,ULONGLONG=0) noexcept {++fanExitCalls;}
 static LRESULT s0WakeMessageNative(WPARAM w,LPARAM l){
 #include "production_late_wake_message.inc"
 }
@@ -266,7 +287,10 @@ static LRESULT s0WakeMessage(WPARAM,LPARAM reason){
     const auto time=reason==1?g_sgLastPowerButtonWakeEventFileTime.load():g_sgLastKernel507EventFileTime.load();
     return s0WakeMessageNative(static_cast<WPARAM>(reason),static_cast<LPARAM>(time?time:fixtureFileTime));
 }
-static void manualWakeCallback(ULONGLONG eventFileTime,[[maybe_unused]] ULONGLONG recordedFileTime,bool leaving=true,bool reason1=true){
+// The whole ingress fixture exercises idle-display classification; this slice
+// starts after classification and defaults to an ordinary sleep exit.
+static void manualWakeCallback(ULONGLONG eventFileTime,[[maybe_unused]] ULONGLONG recordedFileTime,
+                               bool leaving=true,bool reason1=true,[[maybe_unused]] bool idleDisplayExit=false){
 #include "production_late_wake_manual_callback.inc"
 }
 #endif
@@ -289,10 +313,9 @@ static void manualWakeCallback(ULONGLONG eventFileTime,[[maybe_unused]] ULONGLON
 #undef KillTimer
 // Execute the exact current107 classification and original-time success call.
 // The real callback ordering is independently bound before its first log/UI post.
-static int sgKernelPowerEventDataInt(const std::string& xml,const char* field){check(std::string(field)=="TargetState","S4 callback reads actual TargetState field");return std::stoi(xml);}
 static void systemWakeCallback(int eventId,int targetState,ULONGLONG eventFileTime,ULONGLONG recordedFileTime,int reason=-1){
     const bool leaving=eventId==507;
-    const std::string xml=std::to_string(targetState);
+    const std::string xml="<EventData><Data Name='TargetState'>"+std::to_string(targetState)+"</Data></EventData>";
     [[maybe_unused]] const bool originalTimeValid=eventFileTime!=0&&eventFileTime<=recordedFileTime;
 #include "production_timeout_s4_hook.inc"
 }
@@ -306,11 +329,14 @@ static void reset(){
     g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=epoch;g_sgLatestSleepEntryFileTime=0;g_sgLastPowerButtonWakeEventFileTime=g_sgOriginalPowerButtonWakeFileTime=g_sgClosedSleepIntentFileTime=0;
     g_sgTask={};g_sgTask.generation=771;g_sgTask.mode=SgSleepMode::S3;g_sgInternalSleepRequest={};g_sgRetryInProgress=false;fixtureGeneration=771;g_sgPauseWorkCompletedGeneration=771;
     g_sgAutomaticSleepBudget.confirmedUserWake();g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;g_sgRetryDueTick=0;g_sgSleepTriggerTick=1;g_sgSleepTriggerEpoch=0;g_powerLifecycle=PowerLifecycle::Suspending;
-    timerAvailable=activeSchemeKnown=statusKnown=acKnown=dcKnown=capabilitiesKnown=modern=classic=apiAccepted=true;acLine=1;acAction=dcAction=1;apiError=ERROR_ACCESS_DENIED;lastError=0;
+    timerAvailable=activeSchemeKnown=statusKnown=acKnown=dcKnown=capabilitiesKnown=modern=classic=apiAccepted=true;acLine=1;sourceRevision=0;acAction=dcAction=1;apiError=ERROR_ACCESS_DENIED;lastError=0;
     timerWrites=timerKills=powerReads=capabilityReads=apiCalls=finishes=aborts=markerClears=boundaryCalls=monitorCalls=0;
 #ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
     g_sgFailedS4Delivery={};g_sgOriginalHibernateIngress={};
-    g_sgNonUserWakeObserved=false;g_sgLastKernel507EventFileTime=0;g_sgLastKernel506Reason=1;g_sgIgnoredEarlyWakeFileTime=g_sgLastS0WakeTick=g_sgLastPowerButtonWakeTick=0;g_sgLastS0WakeReason=-1;g_sgFactMonitorEnabled=false;uiRecoveryCalls=0;
+    g_sgNonUserWakeObserved=false;g_sgObservedNonUserWakeFileTime=0;g_sgLastKernel507EventFileTime=0;g_sgLastKernel506Reason=1;g_sgIgnoredEarlyWakeFileTime=g_sgLastS0WakeTick=g_sgLastPowerButtonWakeTick=0;g_sgLastS0WakeReason=-1;g_sgFactMonitorEnabled=false;uiRecoveryCalls=fanExitCalls=0;
+#ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
+    monitorEntryTimerStops=0;
+#endif
 #endif
     timers.clear();apiArguments.clear();facts.clear();at(0);
     privilegeDenied=false;
@@ -419,13 +445,15 @@ static unsigned runTests(){
         afterPowerRead=[]{g_sgLatestSleepEntryFileTime=fixtureFileTime;};
         arm();
         check(!g_sgSleepTimeoutWindow.active()&&!timerWrites&&!apiCalls,"superseded entry armed old timeout during applicable-action read");
-        check(powerReads==1,"in-flight admission reads the applicable action only once");
+        // One action sample reads the active scheme before and after its fields.
+        const auto firstSampleReads=powerReads;
+        check(firstSampleReads==2&&!afterPowerRead,"one in-flight sample must take and revalidate the active scheme");
         arm();
-        check(powerReads==1&&!g_sgSleepTimeoutWindow.active()&&!timerWrites&&!apiCalls,
+        check(powerReads==firstSampleReads&&!g_sgSleepTimeoutWindow.active()&&!timerWrites&&!apiCalls,
             "already superseded entry is refused before another power-plan read");
         g_sgLatestUserSleepEntryFileTime=g_sgLastPowerButtonSleepIntentFileTime=fixtureFileTime;
         arm();
-        check(powerReads==2&&g_sgSleepTimeoutWindow.origin==fixtureFileTime&&timerWrites==1&&timers.at(timeoutTimerId)==fixtureTick+240000,"new original entry can arm its own complete deadline");
+        check(powerReads==2*firstSampleReads&&g_sgSleepTimeoutWindow.origin==fixtureFileTime&&timerWrites==1&&timers.at(timeoutTimerId)==fixtureTick+240000,"new original entry can arm its own complete deadline");
     });
     scenario("generation changes during arm power read",[]{
         afterPowerRead=[]{++fixtureGeneration;};arm();
@@ -466,6 +494,11 @@ static unsigned runTests(){
     scenario("new original intent owns new deadline",[]{arm();at(10000);g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=fixtureFileTime;arm();check(g_sgSleepTimeoutWindow.origin==epoch+10000*10000ULL&&timers.at(timeoutTimerId)==fixtureTick+240000,"strictly newer original arms new window");at(240000);sgSleepTimeoutTick();check(!sgSleepRetryActive()&&g_sgSleepTimeoutWindow.waiting,"stale old timer delivery cannot accelerate new intent");});
     for(const BYTE supply:{BYTE{1},BYTE{0}})for(const ULONG action:{1UL,2UL,4UL,0UL,99UL})scenario(std::string(supply?"AC":"DC")+" applicable action "+std::to_string(action),[=]{acLine=supply;acAction=supply?action:2;dcAction=supply?2:action;arm();check(g_sgSleepTimeoutWindow.active()==(action==1),"only current supply Sleep may arm; opposite supply cannot authorize");if(action==1){deadline();dispatch();check(apiCalls==1,"selected supply Sleep uses actual sender");}else check(!timerWrites&&!apiCalls,"S4 ScreenOff None unknown never dispatch");});
     for(const ULONG action:{2UL,4UL,0UL,99UL})scenario("action changes before deadline "+std::to_string(action),[=]{arm();acAction=action;deadline();check(!sgSleepRetryActive()&&!apiCalls&&!g_sgSleepTimeoutWindow.active(),"deadline rechecks current action");});
+    scenario("AC round trip during timeout action assessment vetoes",[]{
+        arm();afterPowerRead=[]{acLine=0;++sourceRevision;acLine=1;++sourceRevision;};deadline();
+        check(sourceRevision==2&&!apiCalls&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active(),
+              "equal AC endpoints cannot reuse the pre-switch timeout action");
+    });
     scenario("AC to DC switch rechecks applicable action",[]{acAction=1;dcAction=4;arm();acLine=0;deadline();check(!apiCalls&&!sgSleepRetryActive(),"new DC screenoff cannot inherit AC Sleep permission");});
     scenario("unknown current plan or action refused",[]{activeSchemeKnown=false;arm();check(!timerWrites,"unknown current scheme refuses");activeSchemeKnown=true;acKnown=false;arm();check(!timerWrites,"unreadable selected action refuses");acKnown=true;statusKnown=false;acAction=1;dcAction=2;arm();check(!timerWrites,"unknown supply with conflicting actions refuses");});
     scenario("missing original506 timestamp highwater refuses collection-time substitute",[]{g_sgLatestUserSleepEntryFileTime=0;arm();check(!g_sgSleepTimeoutWindow.active()&&!timerWrites,"absent raw506 timestamp cannot be replaced by callback collection time");g_sgLatestUserSleepEntryFileTime=epoch-1;arm();check(!g_sgSleepTimeoutWindow.active()&&!timerWrites,"different latest original timestamp cannot authorize current substitute");});

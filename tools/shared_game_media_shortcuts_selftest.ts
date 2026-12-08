@@ -1,6 +1,9 @@
 import {strict as assert} from 'node:assert';
 import {SharedGameMedia,wallpaperSourcePriority,reconcileMediaAliases} from '../src/bridge/sharedGameMedia';
 import {downloadDescription,downloadInterruptionReason} from '../src/bridge/gameMediaDownloads';
+import {beginSharedPowerLifecycleReadback,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
+const stopPower=onSharedPowerLifecycle(()=>{});
+beginSharedPowerLifecycleReadback()({phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1,known:true,notificationPending:false,hardwareWritesAllowed:true});
 let checks=0;const check=(x:unknown,label:string)=>{checks++;assert.ok(x,label);};
 const shortcut={appId:100,name:'added game',executable:'G:/Games/Added.exe',verified:true,catalogSource:'steam-shortcut',steamAccount:'17',shortcutAppId:'2415919104',sourceTier:2};
 const generic={appId:100,name:'generic alias',executable:'G:/Games/Other.exe',verified:true,catalogSource:'ymcc-confirmed',sourceTier:2};
@@ -49,9 +52,9 @@ const ordered=[{sourceTier:0},{sourceTier:1},shortcut,generic,{sourceTier:3}].ma
   throw Error(command);
  }) as any});
  try{
-  await owner.supplement(false,true);
+  await owner.supplement(false,true,'manual-local');
   check(sent[0]?.length===1&&sent[0][0].catalogSource==='local-console'&&sent[0][0].gameDirectory===local.gameDirectory&&sent[0][0].appId===0,'local provenance and path survive actual background IPC');
-  library=[local,same];await owner.supplement(false,true);
+  library=[local,same];await owner.supplement(false,true,'manual-local');
   check(sent[1]?.length===1&&sent[1][0].catalogSource==='steam-shortcut'&&sent[1][0].steamAccount==='17','same path reaches native queue once with shortcut precedence');
  }finally{owner.stop();}
 }
@@ -64,4 +67,5 @@ check(downloadInterruptionReason('media-identity-target-unavailable').includes('
 check(downloadInterruptionReason('media-identity-worker-unavailable').includes('或'),'legacy ambiguity is retained rather than blamed on only one file');
 check(downloadInterruptionReason('media-shortcut-no-longer-current').includes('账号'),'account/shortcut change has visible retry reason');
 const aliases=new Map<string,string>(),notices:Array<[string,string]>=[];const emit=(previous:string,key:string)=>notices.push([previous,key]);reconcileMediaAliases(aliases,{'exe-old':'steam-100'},emit);for(let n=0;n<100;n++)reconcileMediaAliases(aliases,{'exe-old':'steam-100'},emit);check(notices.length===1&&notices[0][0]==='exe-old','cached identity notifies its previous selected key once, without repeated progress work');
+stopPower();
 console.log(JSON.stringify({ok:true,checks,scope:'production inventory coordinator, source precedence, de-duplication and status; deterministic IPC, no live writes'}));

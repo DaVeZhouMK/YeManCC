@@ -15,8 +15,8 @@ export function subscribeGameMediaResume(handler:(event:MediaResumeEvent)=>void,
 }
 export interface MediaPreparationSnapshot {blockedReason?:string;batterySaver?:boolean;lowBattery?:boolean;}
 interface Ports {
-  read:(signal:AbortSignal)=>Promise<MediaPreparationSnapshot>;
-  apply:(state:{backgroundBlocked:boolean;storageBlocked:boolean;reason:string;playback30Idle:boolean})=>void;
+  read:(signal:AbortSignal, own:(current:()=>boolean)=>void)=>Promise<MediaPreparationSnapshot>;
+  apply:(state:{backgroundBlocked:boolean;storageBlocked:boolean;reason:string;playback30Idle:boolean}, current?:()=>boolean)=>void;
   queued:()=>number;
   enabled?:()=>boolean;
   recheck?:()=>Promise<void>;
@@ -33,10 +33,10 @@ export class GameMediaPreparationPolicy {
   private capacityReadFailed=false;private readyRepairActive=false;private readyRepairPending=false;
   private timer:ReturnType<typeof setTimeout>|null=null;private retry:ReturnType<typeof setTimeout>|null=null;
   constructor(port:Omit<Ports,'schedule'|'cancel'>&Partial<Pick<Ports,'schedule'|'cancel'>>){this.port={schedule:(...args)=>globalThis.setTimeout(...args),cancel:(timer)=>globalThis.clearTimeout(timer),...port};this.apply();}
-  private apply(){if(!this.stopped){
+  private apply(current?:()=>boolean){if(!this.stopped){
     const reason=this.suspended?'media-power-transition':!this.known?'capacity-unavailable':this.snapshot.blockedReason|| (this.snapshot.batterySaver?'battery-saver':this.snapshot.lowBattery?'low-battery':this.gameRunning?'game-running':'');
     this.port.apply({backgroundBlocked:this.gameRunning===true||this.snapshot.batterySaver===true||this.snapshot.lowBattery===true,
-      storageBlocked:this.suspended||!this.known||!!this.snapshot.blockedReason,reason,playback30Idle:!reason&&this.gameRunning===false});
+      storageBlocked:this.suspended||!this.known||!!this.snapshot.blockedReason,reason,playback30Idle:!reason&&this.gameRunning===false},current);
   }}
   game(running:boolean){if(this.stopped||this.gameRunning===running)return;this.gameRunning=running;this.apply();}
   private current(epoch:number){return !this.stopped&&!this.suspended&&epoch===this.epoch;}
@@ -82,18 +82,30 @@ export class GameMediaPreparationPolicy {
   private async read(epoch:number){
     if(!this.current(epoch))return;const read=this.reading=new AbortController();
     const current=()=>this.current(epoch)&&this.reading===read;
-    let failed=false;
-    try{const value=await this.port.read(read.signal);if(current()){this.snapshot=value;this.known=true;}}
-    catch{if(current()){this.known=false;failed=true;}}
+    let failed=false,owned=()=>true;
+    try{const value=await this.port.read(read.signal,guard=>{owned=guard;});if(current()&&owned()){this.snapshot=value;this.known=true;}}
+    catch{if(current()&&owned()){this.known=false;failed=true;}}
     finally{if(current()){
+      if(!owned()){
+        // The public view may already have advanced before the owner callback.
+        // Drop the stale projection; a later admitted fact may request one repair.
+        this.reading=null;this.again=false;this.capacityReadFailed=true;
+        this.readyRepairActive=this.readyRepairPending=false;
+        return;
+      }
       const retryResumeRead=this.retryResumeRead;this.retryResumeRead=false;
       this.capacityReadFailed=failed;
       // A failed repair can use a later public confirmation, but not one
       // received while the repair itself was queued or in flight.
       this.readyRepairActive=false;
-      if(!failed)this.readyRepairPending=false;
-      this.reading=null;this.apply();
-      if(this.current(epoch)){
+      this.apply(owned);
+      if(current()){
+        this.reading=null;
+        if(!owned()){
+          this.again=false;this.capacityReadFailed=true;this.readyRepairPending=false;
+          return;
+        }
+        if(!failed)this.readyRepairPending=false;
         this.demand();
         // A lost wake read can leave admission closed before any work queues.
         if(this.again||failed&&retryResumeRead){this.again=false;this.request();}

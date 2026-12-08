@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated } from 'vue';
 import InlineIcon from './InlineIcon.vue';
-import { editRepeatInterval } from '@/gamepad/sliderRepeat';
+import { editRepeatInterval, heldEditSteps } from '@/gamepad/sliderRepeat';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { captureKeyFeedbackPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 
@@ -15,10 +15,16 @@ const props = withDefaults(
     stepBase?: number;
     /** Keep existing accelerated keyboard behavior unless explicitly disabled. */
     accelerate?: boolean;
-    /** Opt-in continuous editing: accelerate the interval, keeping each step precise. */
+    /** Opt-in continuous editing with a bounded repeat interval. */
     repeatIntervalMs?: number;
+    /** Repeat rate relative to the default cadence; the first step stays immediate. */
+    repeatRatePercent?: number;
+    /** Optional multiplier for repeated steps after a one-second hold. */
+    repeatLargeStep?: number;
     /** A scoped draft may not be restarted by a late input or change after cancel. */
     requireEditStart?: boolean;
+    /** An owned edit can explicitly resend a hardware setting without changing it. */
+    commitUnchanged?: boolean;
     label?: string;
     ariaLabel?:string;
     icon?: string;
@@ -133,9 +139,9 @@ function onPointerup(e: PointerEvent) {
   if (!finishEdit(e)) return;
   // Complete before a parent's deferred refresh. A controlled range can lose
   // the browser's later change event when Vue updates its value during drag.
-  if(value !== start) {
+  if(value !== start || props.commitUnchanged) {
     pointerCommit=value; emit('commit',value);
-    if(feedback && ownsRange(e.target))sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target, feedback.power);
+    if(value !== start && feedback && ownsRange(e.target))sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target, feedback.power);
   }
 }
 function onChange(e: Event) {
@@ -148,7 +154,7 @@ function onChange(e: Event) {
   pointerCommit=null;
   emit('commit',value);
 }
-// Opted-in performance sliders repeat one grid step on a bounded hold timer.
+// Opted-in sliders use one bounded hold timer, with larger steps only where enabled.
 // OS autorepeat is ignored for these controls, so it cannot add a second clock.
 let keyAccelStart = 0, keyDirection = 0, keyStarted = 0, keyValue = 0;
 let keyInput: HTMLInputElement | null = null;
@@ -178,10 +184,10 @@ function repeatKeyStep() {
       input.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', {bubbles:true}));
       return;
     }
-    keyValue = keyStep(keyDirection, 1, keyValue);
+    keyValue = keyStep(keyDirection, heldEditSteps(performance.now() - keyStarted, props.repeatLargeStep), keyValue);
     emit('update:modelValue', keyValue);
     repeatKeyStep(); // schedule one next step, never replay missed ticks
-  }, editRepeatInterval(performance.now() - keyStarted, props.repeatIntervalMs, props.accelerate));
+  }, editRepeatInterval(performance.now() - keyStarted, props.repeatIntervalMs, props.accelerate, props.repeatRatePercent));
 }
 function keyDirectionFor(key: string): number {
   return key === 'ArrowRight' || key === 'ArrowUp' || (props.requireEditStart && (key === 'End' || key === 'PageUp')) ? 1 :
@@ -268,6 +274,8 @@ onBeforeUnmount(() => {
         :data-gp-step-base="stepBase"
         :data-gp-accelerate="accelerate ? undefined : 'false'"
         :data-gp-repeat-interval-ms="repeatIntervalMs"
+        :data-gp-repeat-rate-percent="repeatRatePercent"
+        :data-gp-repeat-large-step="repeatLargeStep"
         @pointerdown="beginPointerEdit"
         @pointerup="onPointerup"
         @pointercancel="cancelEdit"

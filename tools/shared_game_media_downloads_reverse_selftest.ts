@@ -1,7 +1,7 @@
 import {strict as assert} from 'node:assert';
 import {downloadDescription,MediaDownloads} from '../src/bridge/gameMediaDownloads';
 import {SharedGameMedia} from '../src/bridge/sharedGameMedia';
-import {createSharedPowerLifecycleSource} from '../src/bridge/powerLifecycleState';
+import {beginSharedPowerLifecycleReadback,createSharedPowerLifecycleSource,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
 const powerPublications=new WeakMap<EventTarget,number>();
 function nativePower(bus:EventTarget,phase:'ready'|'suspending',generation:number,flags:Record<string,unknown>={}){const revision=(powerPublications.get(bus)||0)+1;powerPublications.set(bus,revision);bus.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{phase,generation,known:true,hardwareWritesAllowed:phase==='ready',notificationPending:false,publicationRevision:revision,observedNotificationSequence:revision,...flags}}));}
 async function admitFixture(f:ReturnType<typeof fixture>,generation=1){const calls=f.calls.length;nativePower(f.bus,'ready',generation);assert.equal(f.calls.length,calls+1,'current Native Ready needs one fresh download status read');assert.equal(f.calls.at(-1).command,'gameMedia.downloads');f.pending.shift()!.resolve(f.service.state);await tick();}
@@ -14,7 +14,21 @@ await run('lost-configuration-return-retries-itself',async()=>{const f=fixture()
 await run('old-return-cannot-override-restarted-owner',async()=>{const f=fixture(),stop=f.service.start();const old=f.pending.shift()!;stop();const stopNew=f.service.start();old.resolve({statusRevision:99,enabled:false});await tick();check(f.service.state.enabled!==false,'previous lifecycle response is accepted by the restarted service');stopNew();});
 await run('on-off-on-returns-to-latest-intent',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();f.setEnabled(false);f.service.sync();const disabling=f.pending.shift()!;f.setEnabled(true);f.service.sync();disabling.resolve({statusRevision:2,enabled:false});await tick();check(f.calls.length===3&&f.calls.at(-1).args.enabled===true,'late off return loses the newest on intent');f.pending.shift()!.resolve({statusRevision:3,enabled:true});await tick();check(f.service.state.enabled===true,'latest on return was not accepted');stop();});
 await run('ambiguous-off-failure-reasserts-latest-on',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();f.setEnabled(false);f.service.sync();const disabling=f.pending.shift()!;f.setEnabled(true);f.service.sync();disabling.reject(Error('return lost after native write'));await tick();check(f.calls.length===3&&f.calls.at(-1).args.enabled,'ambiguous failure incorrectly assumes the old on state is still native');stop();});
-await run('library-refresh-cannot-bypass-native-protection',async()=>{const commands:string[]=[];const owner=new SharedGameMedia({backgroundEnabled:()=>true,invoke:(async(command:string)=>{commands.push(command);if(command==='gameMedia.resolve')return {key:'steam-570',bindingRevision:2,status:'missing',refreshRequested:true};if(command==='gameMedia.background')return {};throw Error('renderer preparation bypassed resource protection');}) as any});try{await owner.ensure({appId:570,name:'fixture',verified:true},'library',false,true);}catch{}check(commands.includes('gameMedia.background')&&!commands.includes('gameMedia.begin'),'library refresh still uses the foreground preparation lane');owner.stop();});
+await run('library-refresh-cannot-bypass-native-protection',async()=>{
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+ Object.assign(globalThis,{window:new EventTarget()});
+ const off=onSharedPowerLifecycle(()=>{}),calls:Array<{command:string;args:Record<string,unknown>}>=[];
+ const owner=new SharedGameMedia({backgroundEnabled:()=>true,invoke:(async(command:string,args:Record<string,unknown>)=>{
+  calls.push({command,args});if(command==='gameMedia.resolve')return {key:'steam-570',bindingRevision:2,status:'missing',refreshRequested:true};
+  if(command==='gameMedia.background')return {};throw Error('renderer preparation bypassed resource protection');
+ }) as any});
+ try{
+  beginSharedPowerLifecycleReadback()({phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1,known:true,notificationPending:false,hardwareWritesAllowed:true});
+  await owner.ensure({appId:570,name:'fixture',verified:true},'library',false,true);
+  check(calls.map(call=>call.command).join(',')==='gameMedia.resolve,gameMedia.background','library refresh must only use local resolution and native admission');
+  check(JSON.stringify(calls[1].args.powerScope)==='[1,0,1]','native admission retains the original Ready scope');
+ }finally{owner.stop();off();if(previous)Object.defineProperty(globalThis,'window',previous);else Reflect.deleteProperty(globalThis,'window');}
+});
 
 // A lost startup-complete push must heal even when there are no remaining jobs.
 // Keep this on the existing registered production coordinator adapter.

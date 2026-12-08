@@ -11,6 +11,15 @@ const icons = {
 };
 
 export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacity: number): HTMLElement {
+  if(feedback.actionId==='monitor.mouseMode'){
+    const ns='http://www.w3.org/2000/svg', card=document.createElement('div'), icon=document.createElementNS(ns,'svg'), glyph=document.createElementNS(ns,'path'), title=document.createElement('strong');
+    card.className='mouse-mode-notice';card.dataset.mouseModeNotice='';
+    card.setAttribute('role','status');card.setAttribute('aria-live','polite');card.setAttribute('aria-label',feedback.title);
+    icon.setAttribute('viewBox','0 0 24 24');icon.setAttribute('aria-hidden','true');
+    glyph.setAttribute('d',feedback.value?.text==='mouse'?'M6 10a6 6 0 0 1 12 0v4a6 6 0 0 1-12 0zm6-6v6':'M8 7h8c2 0 3 1 4 4l1 4c.5 2-1 3-2.5 2L16 15H8l-2.5 2C4 18 2.5 17 3 15l1-4c1-3 2-4 4-4zm0 3v4m-2-2h4m6 0h.01m2-2h.01');
+    icon.append(glyph);
+    title.textContent=feedback.title;card.append(icon,title);return card;
+  }
   const range = confirmedNoticeRange(feedback);
   const compact = feedback.actionId === 'monitor.template' && feedback.state === 'applied';
   const label = feedback.actionId === 'display.frameRateControl' && feedback.value?.number === 0 ? '不限' : feedback.value?.text ?? '';

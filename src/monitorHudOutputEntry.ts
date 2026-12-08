@@ -63,11 +63,11 @@ const off=on<unknown>('desktopHud.frame',raw=>{
   if(!frame.show){clearInteractionFeedback();container.style.visibility='hidden';return;}
   if(frame.preferences.ymcc.dragLocked)clearInteractionFeedback();
   container.style.visibility='visible';
-  if(!renderer)renderer=mountMonitorHud(container,{preferences:frame.preferences,data:frame.data,mouseMode:frame.mouseMode,viewport:screenViewport,onSize:(width,height)=>{
+  if(!renderer)renderer=mountMonitorHud(container,{preferences:frame.preferences,data:frame.data,viewport:screenViewport,onSize:(width,height)=>{
     if(!seq||disposed)return;
     layoutLane.request({width,height,position});
   },onError:()=>{container.style.visibility='hidden';close();}});
-  else {renderer.setMouseMode(frame.mouseMode??null);renderer.update(frame.preferences,frame.data);}
+  else renderer.update(frame.preferences,frame.data);
   const presentedAppearance=frame.preferences.ymcc;
   // Position changes can leave dimensions unchanged. Compare owned normalized
   // placement/field values directly; avoid JSON/DOM signatures on every frame.

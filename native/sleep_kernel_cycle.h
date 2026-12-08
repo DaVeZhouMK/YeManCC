@@ -62,7 +62,23 @@ inline bool completedKernelCycle(const KernelCycleSample& entry,const KernelCycl
     return !exit.continuing && enteredKernelCycle(entry,exit,earlyWindowMs);
 }
 
-enum class KernelCycleResult { Unknown, Completed, ManualWake, SystemWake, EnteredInProgress, UnclassifiedExit };
+enum class KernelCycleResult {
+    Unknown, Completed, ManualWake, HibernateHandoff, EnteredInProgress, UnclassifiedExit,
+    ClassicResumeUnclassified, S3Resume, S4Resume
+};
+inline constexpr const char* kernelCycleResultLabel(KernelCycleResult result) noexcept {
+    switch(result){
+    case KernelCycleResult::Completed: return "s0-entry-completed";
+    case KernelCycleResult::ManualWake: return "manual-wake";
+    case KernelCycleResult::HibernateHandoff: return "hibernate-handoff";
+    case KernelCycleResult::EnteredInProgress: return "s0-entry-in-progress";
+    case KernelCycleResult::UnclassifiedExit: return "unclassified-s0-exit";
+    case KernelCycleResult::ClassicResumeUnclassified: return "classic-resume-unclassified";
+    case KernelCycleResult::S3Resume: return "s3-resume-reported";
+    case KernelCycleResult::S4Resume: return "s4-resume-reported";
+    default: return "unknown";
+    }
+}
 struct OriginalKernelCycle {
     std::uint64_t entry=0;
     KernelCycleResult result=KernelCycleResult::Unknown;
@@ -97,7 +113,7 @@ public:
     }
     KernelWakeRecord result(std::uint64_t now) const noexcept {
         if(!matched_||cycleAmbiguous_||latestAmbiguous_||!latest_.at||latest_.at>now||now-latest_.at>60000ULL*10000)return {};
-        if(latest_.id==107&&latest_.target==5)return latest_;
+        if(latest_.id==107&&(latest_.target==4||latest_.target==5))return latest_;
         if(latest_.id==507&&latest_.completed&&
            sameKnownKernelId(entryIdentity_.boot,latest_.identity.boot)&&
            sameKnownKernelId(entryIdentity_.scenarioV2,latest_.identity.scenarioV2))return latest_;
@@ -123,7 +139,7 @@ public:
             const auto& exit=exits_[i];
             if(exit.at<entry.at)continue;
             if(exit.reason==1)return {entry.at,KernelCycleResult::ManualWake};
-            if(exit.reason==20)out.result=KernelCycleResult::SystemWake;
+            if(exit.reason==20)out.result=KernelCycleResult::HibernateHandoff;
             else if(exit.reason<0){
                 if(out.result==KernelCycleResult::Unknown||out.result==KernelCycleResult::EnteredInProgress)
                     out.result=KernelCycleResult::UnclassifiedExit;
@@ -157,14 +173,21 @@ private:
     std::atomic<std::uint64_t> controlSuspendEntryAt_{0};
     KernelCycleSample latestExit_{},latestUnclassifiedExit_{};
     ScreenOffExit pendingScreenOffExit_{};
+    Samples idleDisplayExits_{},pendingIdleDisplayExits_{}; // Negative evidence only, not a wake lineage.
     std::uint64_t lastLongScreenOffReported_=0,lastBriefSleepScreenOffReported_=0,unknownBoundaryGeneration_=0;
     static bool newer(KernelCycleSample a,KernelCycleSample b) noexcept {
         return a.at>b.at||(a.at==b.at&&a.generation>b.generation);
     }
-    static void insert(Samples& samples,KernelCycleSample value) noexcept {
-        for(const auto& sample:samples)if(sample.at==value.at&&sample.generation==value.generation)return;
+    static void insert(Samples& samples,KernelCycleSample value,bool distinguishExitReason=false) noexcept {
+        for(const auto& sample:samples){
+            if(sample.at==value.at&&sample.generation==value.generation&&
+               (!distinguishExitReason||sample.reason==value.reason))return;
+        }
         for(unsigned i=0;i<samples.size();++i){
-            if(!newer(value,samples[i]))continue;
+            const auto& current=samples[i];
+            const bool distinctExitAtSameBoundary=distinguishExitReason&&
+                current.at==value.at&&current.generation==value.generation;
+            if(!distinctExitAtSameBoundary&&!newer(value,current))continue;
             for(auto j=samples.size()-1;j>i;--j)samples[j]=samples[j-1];
             samples[i]=value;return;
         }
@@ -187,7 +210,7 @@ public:
     void reset() noexcept {
         std::lock_guard lock(mutex_);entries_={};exits_={};completedExits_={};continuingExits_={};latestExit_={};latestUnclassifiedExit_={};
         lastLongScreenOffReported_=lastBriefSleepScreenOffReported_=unknownBoundaryGeneration_=0;
-        pendingScreenOffExit_={};
+        pendingScreenOffExit_={};idleDisplayExits_={};pendingIdleDisplayExits_={};
         controlSuspendEntry_={};
         controlSuspendEntryAt_.store(0,std::memory_order_release);
     }
@@ -237,6 +260,56 @@ public:
             if(parsed.at==continuing.at&&parsed.generation==prior&&parsed.reason==55&&
                enteredKernelCycle(origin,parsed,earlyWindowMs))return origin;
         return {};
+    }
+private:
+    bool recognizeIdleDisplayExitLocked(KernelCycleSample exit,bool nativeBoundaryKnown,
+                                        std::uint64_t nativeBoundary,std::uint64_t systemWake) noexcept {
+        if(!exit.at||!exit.generation||exit.reason<0||exit.reason==20||exit.continuing||!exit.sessionEnded||
+           !exit.sessionUs||exit.sleepUs)return false;
+        for(const auto& observed:idleDisplayExits_)
+            if(observed.at==exit.at&&observed.generation==exit.generation&&observed.reason==exit.reason&&observed.sessionUs==exit.sessionUs&&
+               sameKnownKernelId(observed.identity.boot,exit.identity.boot)&&
+               sameKnownKernelId(observed.identity.scenarioV2,exit.identity.scenarioV2))return true;
+        const auto& entry=entries_.front();
+        if(!nativeBoundaryKnown||!isKernelDisplayIdleEntry(entry.reason)||!entry.at||entry.at>=exit.at||
+           entry.generation!=exit.generation||unknownBoundaryGeneration_>=entry.generation||
+           nativeBoundary>=entry.at||systemWake>=entry.at||latestUnclassifiedExit_.at>=entry.at||
+           (exits_[0].at>entry.at&&(exits_[0].at!=exit.at||exits_[0].reason!=exit.reason||exits_[0].generation!=exit.generation))||
+           !sameKnownKernelId(entry.identity.boot,exit.identity.boot)||
+           !sameKnownKernelId(entry.identity.scenarioV2,exit.identity.scenarioV2))return false;
+        const auto elapsedUs=(exit.at-entry.at)/10;
+        constexpr std::uint64_t maxSkewUs=2000000;
+        if((elapsedUs>exit.sessionUs?elapsedUs-exit.sessionUs:exit.sessionUs-elapsedUs)>maxSkewUs)return false;
+        insert(idleDisplayExits_,exit,true);
+        return true;
+    }
+public:
+    // Call only with parsed, explicit final no-sleep accounting. Keep the
+    // exact negative candidate even if its 506 has not reached us yet.
+    bool recognizeIdleDisplayExit(KernelCycleSample exit,bool nativeBoundaryKnown,
+                                  std::uint64_t nativeBoundary,std::uint64_t systemWake) noexcept {
+        std::lock_guard lock(mutex_);
+        if(recognizeIdleDisplayExitLocked(exit,nativeBoundaryKnown,nativeBoundary,systemWake))return true;
+        if(nativeBoundaryKnown&&exit.at&&exit.generation&&exit.reason>=0&&exit.reason!=20&&
+           !exit.continuing&&exit.sessionEnded&&exit.sessionUs&&!exit.sleepUs)insert(pendingIdleDisplayExits_,exit,true);
+        return false;
+    }
+    bool recheckIdleDisplayExit(std::uint64_t at,std::uint64_t generation,int reason,bool nativeBoundaryKnown,
+                                std::uint64_t nativeBoundary,std::uint64_t systemWake) noexcept {
+        if(!at||!generation||reason<0||reason==20)return false;
+        std::lock_guard lock(mutex_);
+        for(const auto& denied:idleDisplayExits_)
+            if(denied.at==at&&denied.generation==generation&&denied.reason==reason)return true;
+        for(const auto& candidate:pendingIdleDisplayExits_)
+            if(candidate.at==at&&candidate.generation==generation&&candidate.reason==reason)
+                return recognizeIdleDisplayExitLocked(candidate,nativeBoundaryKnown,nativeBoundary,systemWake);
+        return false;
+    }
+    bool knownIdleDisplayExit(std::uint64_t at) const noexcept {
+        if(!at)return false;
+        std::lock_guard lock(mutex_);
+        for(const auto& exit:idleDisplayExits_)if(exit.at==at)return true;
+        return false;
     }
     void observeSleepExit(KernelCycleSample exit) noexcept {
         if(!exit.at||!exit.generation||exit.reason<0||!exit.sessionUs)return;

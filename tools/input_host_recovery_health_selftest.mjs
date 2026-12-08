@@ -29,7 +29,18 @@ function extract(s){
  const fixed=text.includes('static ymcc::input::recoveryHealth::Window g_inputHostRecoveryHealth;');
  const adapterNames=[...(text.includes('static bool inputHostRecoveryHealthTrackingLocked()')?['inputHostRecoveryHealthTrackingLocked']:[]),'inputHostRecoveryHealthContextLocked','inputHostRecoveryHealthSource','inputHostRecoveryHealthLatestSourceLocked','inputHostRecoveryHealthObserveLocked','inputHostRecoveryHealthAcceptedLocked'];
  const helper=fixed?adapterNames.map(fn).join('\n'):'';
- const rc=text.indexOf('            const auto recoveryHealthRequestContext =',pub);let request='';if(rc>=0){const contextEnd=text.indexOf('\n',rc)+1,read=text.indexOf('            const auto recoveryHealthRequestSource =',contextEnd),re=text.indexOf('            accepted = frameTextReady',read);assert(contextEnd>rc&&read>=contextEnd&&re>read);request=record('health request context capture',rc,contextEnd)+record('health request read capture',read,re);}
+ const rc=text.indexOf('            const auto recoveryHealthRequestContext =',pub);let request='';
+ if(rc>=0){
+  const contextEnd=text.indexOf('\n',rc)+1,read=text.indexOf('            const auto recoveryHealthRequestSource =',contextEnd),re=text.indexOf('            accepted = frameTextReady',read);
+  assert(contextEnd>rc&&read>=contextEnd&&re>read);
+  const setup=text.indexOf('    const auto* commonFrameSource=t_commonFrameSource;',pub);
+  if(setup>=pub&&setup<rc){
+   const sample=text.indexOf('    frameSubmission.sample=inputHostFrameSubmissionSample(commonFrameSource,&commonFrameBinding);',setup);
+   assert(sample>setup&&sample<rc);
+   request=record('same held frame provider binding',setup,sample);
+  }
+  request+=record('health request context capture',rc,contextEnd)+record('health request read capture',read,re);
+ }
  let wakeBinding='';if(text.includes('static unsigned long long inputHostWakeBindingProofLocked()')){const a=text.indexOf('struct InputHostRecreatedWakePowerProof {'),b=text.indexOf(';',text.indexOf('static InputHostRecreatedWakePowerProof g_inputHostRecreatedWakePowerProof;',a))+1;assert(a>=0&&b>a);wakeBinding='#define HEALTH_WAKE_BINDING 1\n'+record('owned recreated wake proof ABI',a,b)+'\n'+fn('inputHostWakeBindingProofLocked');}
  let producerPrevious='',producerCommit='';if(text.includes('const auto previousHealthSource =')){const pa=text.indexOf('        const auto previousHealthSource =',text.indexOf('static void gamepadReadStateUnlocked('));producerPrevious=record('canonical producer previous source',pa,text.indexOf('\n',text.indexOf(';',pa))+1);const pc=text.indexOf('        g_inputCaptureGamepadSnapshot.readContinuityGeneration =',pa),pe=text.indexOf(';',pc)+1;const bindingStart=text.indexOf('        const auto readBinding = inputCaptureBindStandardInput(&g_inputCaptureGamepadSnapshot);',pa);if(bindingStart>=0&&bindingStart<pc)producerCommit=record('canonical producer read binding',bindingStart,text.indexOf('\n',bindingStart)+1);producerCommit+=record('canonical producer continuity commit',pc,pe);}
  let frameContext='',frameLocal='';
@@ -44,7 +55,7 @@ static void inputHostFrameSubmissionNote(ymcc::input::frameSubmission::Verdict,c
   frameLocal='InputFrameSubmission frameSubmission;';
  }
  const standardInputBinder=fn('inputCaptureBindStandardInput',false);
- const parts={WAKE_BINDING:wakeBinding,FRAME_CONTEXT:frameContext,FRAME_LOCAL:frameLocal,PRODUCER_PREVIOUS:producerPrevious,PRODUCER_COMMIT:producerCommit,STANDARD_INPUT_BINDER:'#define HEALTH_HAS_STANDARD_INPUT_BINDER '+(standardInputBinder?1:0)+'\n'+standardInputBinder,HELPERS:helper,SOURCE_GATE:fn('inputHostPhysicalPublicationSourceAdmitted'),SUPPRESS:suppression,ACK:record('accepted health branch',h,hb),REQUEST:request,MAINTENANCE:fn('inputHostRecoveryMaintenanceTick')};
+ const parts={WAKE_BINDING:wakeBinding,FRAME_CONTEXT:frameContext,FRAME_LOCAL:frameLocal,PRODUCER_PREVIOUS:producerPrevious,PRODUCER_COMMIT:producerCommit,STANDARD_INPUT_BINDER:'#define HEALTH_REUSES_FRAME_BINDING '+(request.includes('commonFrameBinding')?1:0)+'\n'+'#define HEALTH_HAS_STANDARD_INPUT_BINDER '+(standardInputBinder?1:0)+'\n'+standardInputBinder,HELPERS:helper,SOURCE_GATE:fn('inputHostPhysicalPublicationSourceAdmitted'),SUPPRESS:suppression,ACK:record('accepted health branch',h,hb),REQUEST:request,MAINTENANCE:fn('inputHostRecoveryMaintenanceTick')};
  return {parts,ranges,fixed};
 }
 fs.mkdirSync(opts.out,{recursive:true});const run=path.join(opts.out,'runs',new Date().toISOString().replace(/[:.]/g,'-')+'-'+process.pid);fs.mkdirSync(run,{recursive:true});const save=(n,j)=>fs.writeFileSync(path.join(run,n),JSON.stringify(j,null,2)+'\n');

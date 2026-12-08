@@ -26,6 +26,12 @@ namespace YeMan.Setup {
   internal virtual void ConfirmCoreExit(string root,Action<string> log){InstalledProcesses.CloseCoreForInstall(root,log);}
   internal virtual void ClosePrograms(string root,Action<string> log){
    bool core=string.Equals(root,Root,StringComparison.OrdinalIgnoreCase);
+   if(string.Equals(root,Rtss,StringComparison.OrdinalIgnoreCase)) {
+    // Closing the RTSS GUI is not proof of process exit. Do not use the
+    // general installer termination path for a game-hooking service.
+    InstalledProcesses.ConfirmRtssStopped(root);
+    return;
+   }
    if(core)ConfirmCoreExit(root,log);
    InstalledProcesses.Close(root,core,log,skipCoreMain:core);
    if(core)ConfirmCoreExit(root,log); // Catch a restart while accessory processes were closing.
@@ -128,6 +134,33 @@ namespace YeMan.Setup {
      }
     }finally{foreach(var process in processes)process.Dispose();}
     if(!found)return;
+   }
+  }
+  internal static void ConfirmRtssStopped(string root) {
+   if(!Directory.Exists(root))return;
+   SafeFiles.NoLinks(root);
+   const string hint="请先退出游戏，再从系统托盘退出 RTSS；不要仅关闭 RTSS 窗口";
+   foreach(string name in new[]{"RTSS","RTSSHooksLoader64","RTSSHooksLoader32","EncoderServer64","EncoderServer"}) {
+    var processes=Process.GetProcessesByName(name);
+    try {
+     foreach(var process in processes) {
+      var held=OpenProcess(QueryLimited|Synchronize,false,process.Id);
+      if(held==IntPtr.Zero) {
+       if(Marshal.GetLastWin32Error()==87)continue; // PID already gone.
+       throw new InstallTargetBusyException("无法确认 RTSS 是否已退出。"+hint);
+      }
+      try {
+       if(WaitForSingleObject(held,0)==Signaled)continue;
+       var image=new StringBuilder(32768);int length=image.Capacity;
+       if(!QueryFullProcessImageName(held,0,image,ref length)) {
+        if(WaitForSingleObject(held,0)==Signaled)continue;
+        throw new InstallTargetBusyException("无法确认 RTSS 进程路径。"+hint);
+       }
+       if(SafeFiles.Under(image.ToString(),root)&&WaitForSingleObject(held,0)!=Signaled)
+        throw new InstallTargetBusyException(hint);
+      } finally {CloseHandle(held);}
+     }
+    } finally {foreach(var process in processes)process.Dispose();}
    }
   }
   internal static void Close(string root,bool core,Action<string> log,bool graceful=false,ISet<string> ownedFiles=null,bool skipCoreMain=false) {

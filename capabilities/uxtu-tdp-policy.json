@@ -1,62 +1,94 @@
 {
   "schemaVersion": 1,
   "libraryId": "ymcc.uxtu.tdp",
-  "version": "26.3.1",
+  "version": "26.3.2",
   "source": {
-    "kind": "user-specified-local-archive",
-    "workspacePath": "Archives/Universal-x86-Tuning-Utility/Universal-x86-Tuning-Utility-26.3.1",
+    "kind": "user-specified-official-git-tag",
+    "repository": "https://github.com/JamesCJ60/Universal-x86-Tuning-Utility",
+    "tag": "26.3.2",
+    "commit": "c6fa1825d0c621099f94be1ae04ce65c3fa4cc86",
+    "workspacePath": "Archives/Universal-x86-Tuning-Utility/Universal-x86-Tuning-Utility-26.3.2",
     "upstreamFiles": [
       {
-        "path": "Universal x86 Tuning Utility.csproj",
-        "bytes": 21328,
-        "sha256": "693c55b7dcbc612f4f15335e7b4464f326a5a96b58d4aeca5e3a4889d6213428"
-      },
-      {
         "path": "Scripts/Family.cs",
-        "bytes": 6520,
-        "sha256": "f7382abc881434c7c586dd7c25f1bdc54faea999e422c913d3ed2561ddd4665b"
+        "snapshot": "Family.cs",
+        "bytes": 7050,
+        "sha256": "09cb7e41fbab5a3e31f74dc3c8d020edb8ccb236b1fe363819d72ae392a04985"
       },
       {
         "path": "Scripts/AMD Backend/RyzenSmu.cs",
-        "bytes": 46203,
-        "sha256": "93141b2250bac12d3092a8623e2d634b982cd02eff3a86847bb2581d38c3141a"
-      },
-      {
-        "path": "Scripts/AMD Backend/AMDPawnIO.cs",
-        "bytes": 11760,
-        "sha256": "05f27dbe2b6f0b18d880224b0b449f54166534bf1d3200125fced43f786cebc7"
+        "snapshot": "RyzenSmu.cs",
+        "bytes": 48153,
+        "sha256": "ac6f9148faf7c570b98f52e4a4191085cb31bf2d8883cf4501be8b4a80046495"
       },
       {
         "path": "Scripts/Intel Backend/Intel_Management.cs",
-        "bytes": 9765,
-        "sha256": "e951b8e06da0d477352bde6ede30d44ee2dabb537eb812581149b9f24376c437"
+        "snapshot": "Intel_Management.cs",
+        "bytes": 9210,
+        "sha256": "054d613b23cab51c14fb95f74140a76baf4d0bda99200ff4ba4178d17fb75144"
+      },
+      {
+        "path": "Scripts/Intel Backend/IntelRegisterTuning.cs",
+        "snapshot": "IntelRegisterTuning.cs",
+        "bytes": 10779,
+        "sha256": "663a248b266d67f700b32a40d81983d129e81360ff7db4b5468e089894d27d1b"
       },
       {
         "path": "Scripts/Intel Backend/IntelPawnIO.cs",
-        "bytes": 14181,
-        "sha256": "53d6bc2eb1fc58dae26e6d14000570790309639282803a30ca6c8fd80476dcb7"
+        "snapshot": "IntelPawnIO.cs",
+        "bytes": 14095,
+        "sha256": "821552d95eeaec3c5ec98188a3834fe571b4a63f51c247a8ffc509abbf69e6c0"
       },
       {
-        "path": "Services/CpuAffinityUtility.cs",
-        "bytes": 3378,
-        "sha256": "76dafb5261d5cd137a51024689eb19c876b3cf88aa3078dcdbb41ac30ae5beff"
+        "path": "Scripts/Intel Backend/IntelTuningCommands.cs",
+        "snapshot": "IntelTuningCommands.cs",
+        "bytes": 5095,
+        "sha256": "21382e7d5c3068781f7ba056d3e13736d840f12f9dcba1ae7e0552c4c2ad1d25"
       },
       {
-        "path": "Views/Windows/MainWindow.xaml.cs",
-        "bytes": 35291,
-        "sha256": "a0ea3ea8b3ecead29f8bba725b15d5fa0e8abeae045f9482d2177e00e24d3a2c"
-      },
-      {
-        "path": "Views/Pages/CustomPresets.xaml.cs",
-        "bytes": 91887,
-        "sha256": "bf76b13455d7be2747aff3c1385c296cc0287b5a8bc26133b1a80a106e887a2e"
+        "path": "Services/PresetCommandBuilder.cs",
+        "snapshot": "PresetCommandBuilder.cs",
+        "bytes": 28303,
+        "sha256": "c282b4a3241cbce2c8ae2f41cc06f0ac47c8b72f3070c377143fbdcd3e854149"
       },
       {
         "path": "Scripts/RyzenAdj_To_UXTU.cs",
-        "bytes": 19625,
-        "sha256": "1168eb83eb3c32d2322ebb923dd22294036deac61c540747e64dc035fd1b80ed"
+        "snapshot": "RyzenAdj_To_UXTU.cs",
+        "bytes": 25418,
+        "sha256": "5619f8cdc5ecc9278f4c15cc34aa1ee6ee401881d2ae7e9fae3def60dfa793e3"
+      },
+      {
+        "path": "Assets/AMD/PawnIO/RyzenSMU.bin",
+        "snapshot": "modules/RyzenSMU.bin",
+        "bytes": 50764,
+        "sha256": "301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450"
+      },
+      {
+        "path": "Assets/Intel/PawnIO/IntelMSR.bin",
+        "snapshot": "modules/IntelMSR.bin",
+        "bytes": 5452,
+        "sha256": "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12"
+      },
+      {
+        "path": "LICENSE",
+        "snapshot": "LICENSE",
+        "bytes": 35134,
+        "sha256": "3017a2b2631087345b44f1b80aa6cae979d669a6538c50e2bee235f5d723a0c9"
       }
-    ]
+    ],
+    "retainedIntelDirectWrite": {
+      "tag": "26.3.1",
+      "commit": "f0782658fe732acf9ee65722c8222c78421f3d1c",
+      "path": "Scripts/Intel Backend/Intel_Management.cs",
+      "bytes": 9765,
+      "sha256": "e951b8e06da0d477352bde6ede30d44ee2dabb537eb812581149b9f24376c437",
+      "snapshot": "Intel_Management.cs"
+    },
+    "intelVoltageComparison": {
+      "upstreamRoute": "GET 0x10 / preserve non-offset bits / SET 0x11 / check completion and read back",
+      "ymccRoute": "existing core/cache direct SET; probe separate",
+      "admission": "source-reviewed-not-activated"
+    }
   },
   "activation": {
     "tdp": true,
@@ -103,8 +135,8 @@
       "encodingProducer": {
         "nonHsmp": "u20",
         "hsmp": "u16",
-        "source": "Views/Windows/MainWindow.xaml.cs::EncodeCurveOptimiserOffset",
-        "staticAllCoreSource": "Views/Pages/CustomPresets.xaml.cs",
+        "source": "Services/PresetCommandBuilder.cs",
+        "staticAllCoreSource": "Services/PresetCommandBuilder.cs",
         "translatorSource": "Scripts/RyzenAdj_To_UXTU.cs",
         "scope": "YMCC static all-core CPU offset only"
       },
@@ -773,7 +805,7 @@
       ],
       "pbo_supported": false,
       "pbo_transport_verified": false,
-      "capabilityEvidence": "Fixed UXTU26.3.1 Socket_FP10_AM5 and ConvertHsmpPsmMargin; source verified, actual runtime readiness requires module/channel, no hardware acceptance inferred",
+      "capabilityEvidence": "Fixed UXTU26.3.2 Socket_FP10_AM5 and ConvertHsmpPsmMargin; source verified, actual runtime readiness requires module/channel, no hardware acceptance inferred",
       "co_commands": [
         {
           "transport": "hsmp",
@@ -810,14 +842,14 @@
       "action": "source-only-candidate-preserve-existing-runtime",
       "previousSha256": "dad38b36a08e2da982d4397619aee7264e32be088ea6bcb781b066adfb00efc0",
       "previousBytes": 39652,
-      "sourceOnlyCandidatePath": "capabilities/upstream/uxtu-26.3.1/modules/RyzenSMU.bin",
+      "sourceOnlyCandidatePath": "capabilities/upstream/uxtu-26.3.2/modules/RyzenSMU.bin",
       "runtimeActivation": "DEFERRED_USER_SCOPE",
       "runtimeSha256": "dad38b36a08e2da982d4397619aee7264e32be088ea6bcb781b066adfb00efc0"
     },
     {
       "name": "IntelMSR.bin",
-      "bytes": 5324,
-      "sha256": "d6ed85d65ab17a22f813ef98207d6d537155ee2ded5976a21cb48413c9b92e5f",
+      "bytes": 5452,
+      "sha256": "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12",
       "requiredExistingPublics": [
         "ioctl_read_msr",
         "ioctl_write_msr"
@@ -826,7 +858,7 @@
       "action": "source-only-candidate-preserve-existing-runtime",
       "previousSha256": "5bfda87500160076158befc77300f81a388d72b11df2c794a3939ebe66777098",
       "previousBytes": 5292,
-      "sourceOnlyCandidatePath": "capabilities/upstream/uxtu-26.3.1/modules/IntelMSR.bin",
+      "sourceOnlyCandidatePath": "capabilities/upstream/uxtu-26.3.2/modules/IntelMSR.bin",
       "runtimeActivation": "DEFERRED_USER_SCOPE",
       "runtimeSha256": "5bfda87500160076158befc77300f81a388d72b11df2c794a3939ebe66777098"
     },
@@ -847,7 +879,7 @@
       "runtimeSha256": "099dc01d6db97ea997fec4a461e191cc64b9d7ce47c9d2153c451c56c2adcf50"
     }
   ],
-  "scope": "Common CPU capability declarations and source-verified mailbox recipes from fixed UXTU26.3.1. Manual CCD/CPU-offset settings explicitly enabled by current human request; legacy autostart/automatic voltage scheduling remains off. Runtime readiness, hardware effects and stability require independent evidence; no GPU/SA voltage consumer.",
+  "scope": "Common CPU capability declarations and source-verified mailbox recipes from pinned UXTU26.3.2 (existing Intel direct-offset write retained from 26.3.1). Manual CCD/CPU-offset settings explicitly enabled by current human request; legacy autostart/automatic voltage scheduling remains off. Runtime readiness, hardware effects and stability require independent evidence; no GPU/SA voltage consumer.",
   "familyOrder": [
     "FAM_DESKTOP_AM5",
     "FAM_DESKTOP_AM4_V1",
@@ -1171,8 +1203,10 @@
       "runtimeChecks": [
         "msr_0x606_unit",
         "msr_0x610_lock",
+        "reject_unrepresentable_encoded_limit_before_write",
         "original_write_receipt"
-      ]
+      ],
+      "rawPowerFieldMaximum": 32767
     },
     "voltage": {
       "candidate": true,
@@ -1237,7 +1271,7 @@
     "revision": 1,
     "amdStrixHalo": {
       "id": "ymcc-strix-halo-pm-388-r1",
-      "ownership": "YMCC extension on existing unified capability bus; fixed UXTU 26.3.1 remains the write recipe source",
+      "ownership": "YMCC extension on existing unified capability bus; fixed UXTU 26.3.2 remains the write recipe source",
       "cpu": {
         "family": 26,
         "models": [

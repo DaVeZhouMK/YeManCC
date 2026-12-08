@@ -17,6 +17,7 @@
 #include <shlobj.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <array>
 namespace ymcc::steamlaunch {
 inline std::wstring userDirectory(int kind){wchar_t value[MAX_PATH]{};return SUCCEEDED(SHGetFolderPathW(nullptr,kind,nullptr,SHGFP_TYPE_CURRENT,value))?value:L"";}
@@ -35,13 +36,17 @@ inline bool readText(const pathfs::path& file,std::wstring& value,bool missingAl
     if(read>=2 && static_cast<unsigned char>(bytes[0])==0xff && static_cast<unsigned char>(bytes[1])==0xfe){if(read%2)return false;value.resize((read-2)/2);memcpy(value.data(),bytes.data()+2,read-2);return finish(value.find(L'\0')==std::wstring::npos);}
     const int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),read,nullptr,0);if(count<=0)return false;value.assign(count,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),read,value.data(),count);if(observation)observation->utf8=true;return finish(value.find(L'\0')==std::wstring::npos);
 }
-inline bool writeText(const pathfs::path& file,const std::wstring& value){
+inline bool writeText(const pathfs::path& file,const std::wstring& value,
+                      const std::function<bool()>& beforeReplace={}){
     const int size=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
     if(size<=0&&!value.empty())return false;std::string bytes(size,'\0');if(size)WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),bytes.data(),size,nullptr,nullptr);
     const auto temporary=file.wstring()+L".ymcc-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
     HANDLE h=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return false;
     DWORD written=0;const bool ok=WriteFile(h,bytes.data(),size,&written,nullptr)&&written==size&&FlushFileBuffers(h);CloseHandle(h);
-    if(ok&&MoveFileExW(temporary.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;DeleteFileW(temporary.c_str());return false;
+    bool admitted=ok;
+    if(admitted&&beforeReplace)try{admitted=beforeReplace();}catch(...){admitted=false;}
+    if(admitted&&MoveFileExW(temporary.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;
+    DeleteFileW(temporary.c_str());return false;
 }
 // Preserve the installed BAT contract. The old native helper spelling can be
 // migrated as a setting, but no longer grants a launch to a second process.
@@ -67,7 +72,17 @@ struct Startup {
                 {"canonical",canonical},{"encoding",known&&snapshot.exists?(snapshot.utf8?"utf-8":"utf-16le"):"unknown"}}}};
     }
     bool authorized()const{std::wstring text;return read(text)&&!command.empty()&&lower(trim(text))==lower(command);}
-    bool migrate()const{std::wstring text;if(!read(text))return false;if(trim(text).empty()||!recognized(text)||authorized())return true;return writeText(file,command+L"\r\n");}
+    bool migrate(const std::function<bool()>& current={})const{
+        if(current&&!current())return false;
+        std::wstring text;if(!read(text))return false;
+        if(trim(text).empty()||!recognized(text)||lower(trim(text))==lower(command))return true;
+        return writeText(file,command+L"\r\n",[&]{
+            // A disable or changed command observed during staging must not be overwritten.
+            // This re-read is not an atomic compare-and-swap with external writers.
+            std::wstring latest;
+            return read(latest)&&latest==text&&(!current||current());
+        });
+    }
     bool set(bool on,bool repairCommand=false)const{
         std::wstring text;if(command.empty()||file.empty())return false;
         const bool readable=read(text);

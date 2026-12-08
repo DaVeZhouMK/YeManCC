@@ -142,13 +142,15 @@ static bool fanHostPhysicalWakeCurrent(){return g_fanPhysicalWake.physical(curre
 static std::atomic<unsigned> fixtureObservationSleeps{0};
 static void fixtureSleep(DWORD delay){
  if(fixtureStatusCalls.load()>=2 &&
-   (fixtureCase=="business-unknown"||fixtureCase=="business-other-request"||fixtureCase=="business-running-global-ready"||fixtureCase=="business-duplicate-key")){
+   (fixtureCase=="business-unknown"||fixtureCase=="business-other-request"||fixtureCase=="business-running-global-ready"||fixtureCase=="business-duplicate-key"||fixtureCase=="business-phase-conflict")){
   ++fixtureObservationSleeps;fixtureClockAdvance=16000;return;
  }
  ::Sleep(delay);
 }
 #define GetTickCount64 fixtureClock
 #define Sleep fixtureSleep
+#include "sleep_kernel_cycle.h"
+#include "KernelEntryExtract.inc"
 #include "PowerExtract.inc"
 #undef Sleep
 #undef GetTickCount64

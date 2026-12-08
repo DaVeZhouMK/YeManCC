@@ -4,10 +4,10 @@
 #include "sleep_power_state.h"
 
 namespace ymcc::sleeppower::remote {
-// Candidate data contract only. No provider/transport is installed by including
-// this file. Fan's existing Native purpose gate must mint each descriptor.
+// Wire data only. Each existing Native capability owner must mint its own
+// descriptor through the unique Native provider.
 inline constexpr std::uint32_t kVersion=1;
-enum class Purpose : std::uint32_t { Observation=1, FanResume=2, FanWrite=3, InputLifecycle=4, InputFrame=5 };
+enum class Purpose : std::uint32_t { Observation=1, FanResume=2, FanWrite=3, InputLifecycle=4, InputFrame=5, RtssOverlayCommand=6 };
 inline constexpr bool inputPurpose(Purpose p) noexcept{return p==Purpose::InputLifecycle||p==Purpose::InputFrame;}
 struct Key128 {
     std::uint64_t low=0,high=0;

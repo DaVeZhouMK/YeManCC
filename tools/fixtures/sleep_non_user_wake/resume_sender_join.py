@@ -34,8 +34,16 @@ def run(c, prepared):
     args, source, function = c['args'], c['source'], c['function']
     selected = args.resume_sender_case
     choices = re.findall(r'^\s*run\("([a-z0-9-]+)",', Path(__file__).with_suffix('.inc').read_text(encoding='utf-8'), re.M)
-    if len(choices)!=148 or len(set(choices))!=148:raise RuntimeError('joined case catalog changed')
+    if len(choices)!=149 or len(set(choices))!=149:raise RuntimeError('joined case catalog changed')
+    archives=[('archived-amd-usb4-order','amd_usb4_failure.json',50,2,'joinArchivedAmdOrder'),
+              ('archived-amd-button-order','amd_power_button_wake.json',24,0,'joinArchivedButtonOrder'),
+              ('archived-g3e-delayed-entry','g3e_usb4_delayed_entry.json',7,1,'joinArchivedG3E'),
+              ('archived-intel-usb4-order','intel_usb4_failure.json',21,0,'joinArchivedIntelOrder')]
+    archive_names=[item[0] for item in archives]
+    archived=selected=='archived-field-orders' or selected in archive_names
+    if selected=='archived-field-orders':selected='from:'+archive_names[0]
     exact = selected[5:] if selected and selected.startswith('from:') else selected
+    if archived:choices.extend(archive_names)
     if selected is not None and (not exact or exact not in choices):raise RuntimeError('unknown or empty joined selector')
     out = args.output.resolve()
     def write_owned(name, data):
@@ -78,7 +86,7 @@ bool joinInjectSuspendOnDispatch=false,joinInjectManualOnDispatch=false;
 using JoinEndpointHook=void(*)();
 static JoinEndpointHook joinRecoveryHook=nullptr,joinPrivilegeHook=nullptr,joinDispatchHook=nullptr,joinStartPublishedHook=nullptr,joinPowerReadHook=nullptr;
 static JoinEndpointHook joinAfterCallHook=nullptr,joinRouteResultHook=nullptr,joinRetryResultHook=nullptr;
-static JoinEndpointHook joinCleanupFactHook=nullptr;
+static JoinEndpointHook joinCleanupFactHook=nullptr,joinInitialArmHook=nullptr;
 static JoinEndpointHook joinResumeIpcHook=nullptr;
 static std::string joinCleanupFactEvent,joinCleanupFactSource;
 static bool joinCleanupFactFired=false;
@@ -115,6 +123,9 @@ void sgRecordFact(const char* e,const json& d=json::object()){
         'bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);return true;}',
         'bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);joinRunHook(joinRecoveryHook);return true;}')
     p = replace_once(p, 'void stopPowerResumeWatchdog(){++suspendLeafCalls;}', 'void stopPowerResumeWatchdog(){++suspendLeafCalls;joinRunHook(joinStartPublishedHook);}')
+    p = replace_once(p, 'void closeHardwareWriteGate(const char*){++suspendLeafCalls;}',
+        'void closeHardwareWriteGate(const char* reason){++suspendLeafCalls;'
+        'const std::string_view name(reason);if(name=="entry-failure-retry"||name=="unexpected-wake-retry")joinRunHook(joinInitialArmHook);}')
     sender = function('sgRequestSystemSleep')
     wake_age = re.findall(r'^static bool sgExternalDeviceWakeIntentAge\([^;{}]*\);$', source, re.M)
     assert len(wake_age)==1, 'actual wake intent age declaration not unique'
@@ -123,6 +134,10 @@ void sgRecordFact(const char* e,const json& d=json::object()){
     # Actual input phases/capture/current are retained. This integration owns
     # no second power authority; its scalar facts are the original fixture's.
     ports = '''
+namespace ymcc::powerSource {
+struct Snapshot { bool readable=true, known=true; int ac=1; std::uint64_t revision=1; };
+static Snapshot snapshot(){return {};}
+}
 std::atomic<uint64_t> g_sharedPowerPublicationRevision{1};
 static bool hardwareWriteAllowed();
 static bool joinPowerReadEndpoint(){joinRunHook(joinPowerReadHook);return hardwareWriteAllowed();}
@@ -223,6 +238,27 @@ void publishSharedPowerLifecycle(const char*){++softwareReadyNotices;}
     main = checks.index('int main(int argc,char** argv){try{')
     extra=Path(__file__).with_name('timeout_observation_cases.inc').read_text(encoding='utf-8')
     checks = checks[:main]+extra+'\n'+admission_probe+'\n'+Path(__file__).with_suffix('.inc').read_text(encoding='utf-8')
+    if archived:
+        replay=Path(__file__).with_name('archived_wake_join.inc').read_text(encoding='utf-8')
+        declarations=[]; results=[]; registrations=[]
+        for i,(label,filename,count,expected,entry) in enumerate(archives):
+            path=Path(__file__).with_name(filename); raw=path.read_bytes(); trace=json.loads(raw)
+            expected_key='expectedWakeCyclesAfterFix' if label=='archived-g3e-delayed-entry' else 'expectedWakeCycles'
+            assert trace[expected_key]==expected and len(trace['events'])==count
+            packed=json.dumps(trace,ensure_ascii=True,separators=(',',':'))
+            assert ')FIELDjson"' not in packed
+            declarations.append(f'static constexpr char originalFieldArchive{i}[]=R"FIELDjson({packed})FIELDjson";')
+            registrations.append(f' try{{run("{label}",{entry});}}catch(const std::exception& e){{'
+                f'++fieldFailures;std::cerr<<"ARCHIVE_ASSERTION {label}: "<<e.what()<<"\\n";}}')
+            results.append({'selector':label,'path':str(path),'sha256':hashlib.sha256(raw).hexdigest(),
+                'events':count,'historicalExpectedRequests':expected})
+        main='int main(int argc,char** argv){try{'
+        checks=replace_once(checks,main,'\n'.join(declarations)+'\n'+replay+'\n'+main)
+        anchor=' if(!selectedCount){std::cerr<<"unknown or empty joined selector\\n";return 3;}'
+        checks=replace_once(checks,anchor,' unsigned fieldFailures=0;\n'+'\n'.join(registrations)+
+            '\n if(fieldFailures)return 2;\n'+anchor)
+        binding['archivedFieldOrders']={'inputs':results,'replayDriverSha256':hashlib.sha256(replay.encode()).hexdigest(),
+            'rawEventAndRecordedDeliverySeparate':True,'independentTimeoutRepairEnabled':False,'physicalSleep':False}
     # Execute the complete original WinEvt callback, with only rendering,
     # journal transport, posts and unrelated consumer leaves controlled.
     kernel_callback = function('sgKernelPowerEventCallback')
@@ -279,6 +315,7 @@ static json joinKernelMakeEvidence(const std::string& xml){
 static std::string joinKernelXml;
 static std::function<void()> joinKernelBeforeJournal;
 static unsigned joinKernelJournalPoints=0,joinKernelPosts=0,joinKernelOtherConsumers=0;
+static std::vector<json> joinKernelHandoffRejections;
 static unsigned joinKernelSteamNotifications=0;
 static unsigned joinKernelFanPosts=0;
 static ULONGLONG joinLastFanFact=0;
@@ -295,6 +332,7 @@ static void sgStaticScanCancel(const char*){++joinKernelOtherConsumers;++joinKer
 static void sgAbnormalPostCompleted(const std::string&,ULONGLONG){++joinKernelOtherConsumers;}
 static void sleepRecoveryAutoRecordKernelWake(ULONGLONG,int,int,int,ULONGLONG){++joinKernelOtherConsumers;++joinKernelSteamNotifications;}
 static void joinKernelRecordFact(const char* event,const json& details){
+ if(std::string(event)=="sleep-hibernate-handoff-ignored")joinKernelHandoffRejections.push_back(details);
  if(std::string(event)=="kernel-power"){
   ++joinKernelJournalPoints;auto hook=std::move(joinKernelBeforeJournal);joinKernelBeforeJournal=nullptr;if(hook)hook();
  }
@@ -430,11 +468,34 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
         result['nativeExitCode']=native.returncode
         text=native.stdout.decode('utf-8');lines=[line[len('RESUME_SENDER_JOIN '):] for line in text.splitlines() if line.startswith('RESUME_SENDER_JOIN ')]
         if len(lines)==1:result['native']=json.loads(lines[0])
+        if archived:
+            rows=[json.loads(line[len('ARCHIVED_WAKE '):]) for line in text.splitlines() if line.startswith('ARCHIVED_WAKE ')]
+            result['archivedFieldOrders']=rows
+            if native.returncode:result['error']='joined archive failed its historical request assertion or replay invariant'
+        elif native.returncode:
+            result['error']=f'joined behavior exited {native.returncode}'
         if native.returncode==0:
             result['native']=verify_behavior_completion(text, choices, selected)
+            if archived:
+                receipt_keys=('selector','events','historicalExpected')
+                by_name={label:(label,count,expected) for label,_,count,expected,_ in archives}
+                if ([tuple(row[key] for key in receipt_keys) for row in rows] !=
+                    [by_name[label] for label in result['native']['selectors']] or
+                    any(row['requests']!=row['historicalExpected'] or row['realSleep'] is not False for row in rows)):
+                    raise RuntimeError('joined archive receipt disagrees with original fixture and selector')
             result['pass']=True
     except Exception as error:result['error']=str(error)
     result['elapsedMs']=(time.perf_counter()-started)*1000
     write_owned('JOIN-RESULT.json',(json.dumps(result,indent=2)+'\n').encode('utf-8'))
+    if archived:
+        behavior=(out/'behavior.stdout.log')
+        if behavior.is_file():
+            for line in behavior.read_text(encoding='utf-8',errors='replace').splitlines():
+                if line.startswith(('ARCHIVED_WAKE ','ARCHIVED_AMD_VETO ','ARCHIVED_ENTRY_FAILURE_OFF ','ARCHIVED_FIRST_EXIT ','ARCHIVED_G3E_RECEIPT_CONTROL ')):print(line,file=sys.stderr)
+    if not result['pass']:
+        diagnostics=('compile.stderr.log','compile.stdout.log') if result.get('error')=='joined actual source compile failed' else ('behavior.stderr.log',)
+        for name in diagnostics:
+            diagnostic=out/name
+            if diagnostic.is_file():print(diagnostic.read_bytes()[-8192:].decode('utf-8',errors='replace'),file=sys.stderr)
     print(json.dumps({'pass':result['pass'],'error':result.get('error'),'cases':result.get('native',{}).get('count')}))
     return 0 if result['pass'] else 1

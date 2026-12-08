@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {SharedGameMedia} from '../src/bridge/sharedGameMedia';
 
+import {beginSharedPowerLifecycleReadback,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
+const stopPower=onSharedPowerLifecycle(()=>{});
+beginSharedPowerLifecycleReadback()({phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1,known:true,notificationPending:false,hardwareWritesAllowed:true});
 const row={appId:570,name:'Game',verified:true};
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
 for(const mode of ['automatic','manual','abort','power','disabled','stop'] as const){
@@ -37,7 +40,8 @@ for(const mode of ['automatic','manual','abort','power','disabled','stop'] as co
   }
   await pending;
   assert.equal(posts.length,mode==='automatic'||mode==='manual'?1:0);
-  if(posts.length){assert.equal(posts[0].replyStatus,false);assert.equal((posts[0].targets as typeof row[])[0].appId,row.appId);}
+  if(posts.length){assert.deepEqual(posts[0].powerScope,[1,0,1]);assert.equal(posts[0].replyStatus,false);assert.equal((posts[0].targets as typeof row[])[0].appId,row.appId);}
   owner.stop();
   console.log(`PASS ${mode}`);
 }
+stopPower();

@@ -2178,6 +2178,20 @@
     "consumerPhysicalAcceptance": false,
     "wholeGoalComplete": false
   },
+  "uxtu2632MainlineUpgrade": {
+    "dateHongKong": "2026-12-08",
+    "status": "MAINLINE_SOURCE_AND_HELPER_OFFLINE_VERIFIED_NOT_INSTALLED",
+    "sourceVersion": "26.3.2",
+    "upstreamCommit": "c6fa1825d0c621099f94be1ae04ce65c3fa4cc86",
+    "policy": "uxtu-tdp-policy.json",
+    "contract": "TDP-INTEGRATION.md",
+    "intelTdp": "Reject unrepresentable PL1 or PL2 using the runtime RAPL unit before write; retain existing lock, OEM fields and masked readback",
+    "amdTdpAndStaticCo": "Rebound to 26.3.2 source declarations; runtime routes unchanged",
+    "intelStaticOffset": "Existing 26.3.1 core/cache direct-write contract retained; 26.3.2 checked mailbox sequence and new IntelMSR.bin are source-reviewed, not activated",
+    "newModulesActivated": false,
+    "physicalAcceptance": false,
+    "formalRelease": false
+  },
   "currentVoltageSourceDataConsumption": {
     "executionId": "HC-CODEX-060",
     "dateHongKong": "2026-11-04",

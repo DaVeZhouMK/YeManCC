@@ -1,15 +1,17 @@
 // One native display clock (1Hz hardware / 5Hz active curve), independently leased by samples AND control operations.
 // Acquiring this clock never acquires sensors, reads hardware, or enumerates games.
+type HudClockPowerScope=readonly [number,number,number];
 export interface HudClockDeps {
-  nonce():string;now():number;
+  nonce():string;now():number;publicationRevision():number|undefined;
   invoke<T>(command:string,args:Record<string,unknown>,signal?:AbortSignal):Promise<T>;
   setTimer(fn:()=>void,ms:number):unknown;clearTimer(id:unknown):void;
   pulse(snapshot:unknown):void;failed(reason:string):void;
 }
 export function createHudClock(deps:HudClockDeps) {
-  type Lease={nonce:string;users:number;frameTime:boolean;enabled:boolean;failed:boolean;startDeadline:number;startTimer:unknown;
+  type Lease={nonce:string;frameTime:boolean;enabled:boolean;failed:boolean;startDeadline:number;startTimer:unknown;
     ack:{deadline:number;timer:unknown;controller:AbortController}|null};
-  let current:Lease|null=null,ended=false,frameTime=false,lastAckAt=-Infinity;
+  let current:Lease|null=null,ended=false,frameTime=false,lastAckAt=-Infinity,users=0;
+  let powerScope:HudClockPowerScope|null=null, powerKey:string|null=null;
   function disable(nonce:string) {void deps.invoke('monitor.hudPulse.set',{enabled:false,nonce}).catch(()=>{});}
   function retireAck(own:Lease) {
     const ack=own.ack;own.ack=null;
@@ -45,37 +47,40 @@ export function createHudClock(deps:HudClockDeps) {
       if(!ok)fail(own,'原生 HUD 时钟续期失败。');
     }).catch(()=>{if(own.ack===ack)fail(own,'原生 HUD 时钟续期未确认。');});
   }
+  function retire() {
+    const own=current;current=null;
+    if(own){clear(own);disable(own.nonce);}
+  }
+  function start() {
+    if(current||!users||ended||powerScope===null)return;
+    const nonce=deps.nonce();if(!/^[a-zA-Z0-9-]{16,80}$/.test(nonce))throw Error('Invalid native HUD clock nonce');
+    const own:Lease={nonce,frameTime,enabled:false,failed:false,startDeadline:deps.now()+3000,startTimer:null,ack:null};
+    current=own;lastAckAt=-Infinity;
+    own.startTimer=deps.setTimer(()=>fail(own,'原生 HUD 时钟启用超时。'),3000);
+    void deps.invoke<boolean>('monitor.hudPulse.set',{enabled:true,nonce,frameTime,powerScope,powerPublicationRevision:deps.publicationRevision()}).then(ok=>{
+      if(current!==own||own.failed){if(ok)disable(nonce);return;}
+      if(ok)enabled(own);else fail(own,'原生 HUD 时钟启用失败。');
+    }).catch(()=>fail(own,'原生 HUD 时钟启用未确认。'));
+  }
   return {
+    setPower(scope:HudClockPowerScope|null,key:string|null) {
+      if(ended||powerKey===key)return;
+      powerScope=scope;powerKey=key;
+      // Logical subscriptions may persist across sleep. Transport nonce,
+      // deadlines and all in-flight work never cross the admission boundary.
+      retire();start();
+    },
     setFrameTime(enabled:boolean) {
       if(frameTime===enabled)return;frameTime=enabled;
       if(current)configure(current);
     },
     acquire() {
       if(ended||current?.failed)throw Error('原生 HUD 时钟不可用。');
-      if(!current) {
-        const nonce=deps.nonce();if(!/^[a-zA-Z0-9-]{16,80}$/.test(nonce))throw Error('Invalid native HUD clock nonce');
-        const own:Lease={nonce,users:0,frameTime,enabled:false,failed:false,startDeadline:deps.now()+3000,startTimer:null,ack:null};
-        current=own;
-        own.startTimer=deps.setTimer(()=>fail(own,'原生 HUD 时钟启用超时。'),3000);
-        void deps.invoke<boolean>('monitor.hudPulse.set',{enabled:true,nonce,frameTime}).then(ok=>{
-          if(current!==own){if(ok)disable(nonce);return;}
-          if(own.failed){if(ok)disable(nonce);return;}
-          if(ok)enabled(own);else fail(own,'原生 HUD 时钟启用失败。');
-        }).catch(()=>fail(own,'原生 HUD 时钟启用未确认。'));
-      }
-      const own=current;++own.users;
+      ++users;try{start();}catch(error){--users;throw error;}
       let released=false;return()=>{
         if(released)return;released=true;
-        if(--own.users===0&&current===own){current=null;clear(own);disable(own.nonce);}
+        if(--users===0)retire();
       };
-    },
-    reconcileAfterWake() {
-      const own=current;
-      if(ended||!own?.enabled||own.failed)return;
-      // A pre-sleep reply cannot prove the lease survived this wake. Retire its
-      // deadline and confirm the same nonce once, even without a new pulse.
-      retireAck(own);
-      renew(own);
     },
     accept(event:{nonce:string;snapshot:unknown;expired?:boolean}) {
       const own=current;if(!own||own.failed||ended||event.nonce!==own.nonce)return false;
@@ -92,7 +97,7 @@ export function createHudClock(deps:HudClockDeps) {
       renew(own);
       return true;
     },
-    dispose(){if(ended)return;ended=true;const own=current;current=null;if(own){clear(own);disable(own.nonce);}},
-    inspect:()=>({users:current?.users??0,nonce:current?.nonce??null,enabled:current?.enabled??false,failed:current?.failed??false}),
+    dispose(){if(ended)return;ended=true;retire();},
+    inspect:()=>({users:ended?0:users,nonce:current?.nonce??null,enabled:current?.enabled??false,failed:current?.failed??false}),
   };
 }

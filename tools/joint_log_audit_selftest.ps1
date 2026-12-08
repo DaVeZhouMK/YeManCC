@@ -1,10 +1,23 @@
 #requires -Version 7.0
-param([switch] $WithNativeFanFixture, [string] $NativeRotationEvidence)
+param([switch] $WithNativeFanFixture, [string] $NativeRotationEvidence, [string] $OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
 $wrapper = Join-Path $PSScriptRoot 'Invoke-JointLogAudit.ps1'
-$temp = [System.IO.Path]::TrimEndingDirectorySeparator((Get-Item -LiteralPath ([System.IO.Path]::GetTempPath())).FullName)
-$root = (New-Item -Path (Join-Path $temp ('ymcc-joint-audit-' + [guid]::NewGuid().ToString('N'))) -ItemType Directory).FullName
+$fixturePython = 'G:\YeManCC-Work\Environment\Toolchains\python-embed\3.13.17\python.exe'
+Assert-YmccFixturePlainDirectory (Split-Path -Parent $fixturePython)
+$exe = Get-Item -LiteralPath $fixturePython -Force
+if ($exe.PSIsContainer -or ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected a regular workspace Python executable' }
+$python = {
+    if ($args.Count -lt 2 -or $args[0] -cne '-B') { throw 'Expected a no-bytecode audit invocation' }
+    if ($args[1] -ceq '-c') {
+        & $fixturePython -B -X utf8 @($args[1..($args.Count - 1)])
+    } else {
+        # The embedded runtime deliberately omits the script directory from sys.path.
+        $bootstrap = 'import os,runpy,sys; path=sys.argv[1]; sys.path.insert(0,os.path.dirname(path)); sys.argv=sys.argv[1:]; runpy.run_path(path,run_name="__main__")'
+        & $fixturePython -B -X utf8 -c $bootstrap @($args[1..($args.Count - 1)])
+    }
+}.GetNewClosure()
 
 function New-TestZip([string] $Name, [string] $Text, [string] $Manifest, [string] $Member = 'native-lifecycle.log', [string] $FocusSidecar, [string] $Availability, [hashtable] $AdditionalMembers = @{}) {
     $path = Join-Path $root $Name
@@ -37,7 +50,7 @@ function Assert-Equal($Actual, $Expected, [string] $Label) {
 }
 
 function Assert-Run([string] $Output, [string[]] $Inputs, [int] $ExitCode, [string] $AudioState) {
-    $text = @(& $wrapper -Zip $Inputs -OutputDirectory $Output)
+    $text = @(& $wrapper -PythonCommand $python -Zip $Inputs -OutputDirectory $Output)
     Assert-Equal $LASTEXITCODE $ExitCode 'Wrapper exit code'
     $headline = $text[-1] | ConvertFrom-Json
     $verifier = Get-Content -LiteralPath (Join-Path $Output 'verifier.json') -Raw | ConvertFrom-Json
@@ -86,7 +99,7 @@ function Assert-Run([string] $Output, [string[]] $Inputs, [int] $ExitCode, [stri
     Assert-Equal $handoff.fullReportBinding.fileName 'lanes.json' 'Handoff full report name'
 }
 
-function Assert-NativeFanHandoff([string] $Python) {
+function Assert-NativeFanHandoff([scriptblock] $Python) {
     $fixture = Join-Path $root 'fan-fixture'
     & $Python -B (Join-Path $PSScriptRoot 'fan_msi_renderer_mode_delivery_selftest.py') `
         --native (Join-Path $PSScriptRoot '../native/main.cpp') --output $fixture
@@ -157,7 +170,8 @@ function Assert-NativeFanHandoff([string] $Python) {
     }
 }
 
-try {
+Invoke-YmccWorkspaceFixture -Prefix 'ymcc-joint-audit' -OutputDirectory $OutputDirectory -ToolsDirectory $PSScriptRoot -Action {
+    param($root)
     $first = New-TestZip 'first [literal].zip' "{}`n"
     $second = New-TestZip 'second with spaces.zip' "{}`n{}`n"
     $partial = New-TestZip 'partial.zip' "{}`n{bad}`n"
@@ -203,7 +217,6 @@ try {
     Assert-Equal $groups[0].encoding 'full-scope' 'Full edge boundary stays explicit'
     $expectedSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('{"event":"focus-shortcut-input"}' + "`n"))).ToLowerInvariant()
     Assert-Equal $groups[1].firstRetainedRow.rawLineSha256 $expectedSha 'Shortcut boundary locator hashes original LF bytes'
-    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     if ($WithNativeFanFixture) { Assert-NativeFanHandoff $python }
     $reordered = Join-Path $focusOut 'reordered-handoff.json'
     $null = & $python -B (Join-Path $PSScriptRoot 'build_joint_log_handoff.py') `
@@ -284,7 +297,7 @@ try {
     $onWindow = @('2026-12-07T14:15:00.000', '2026-12-07T14:16:00.000')
     $unpaired = Join-Path $root 'field unpaired window'
     $windowRejected = $false
-    try { & $wrapper @fieldArgs -HighOff $fieldZips[0] -HighOn $fieldZips[1] -OffVirtualLocalWindow $offWindow -OutputDirectory $unpaired }
+    try { & $wrapper -PythonCommand $python @fieldArgs -HighOff $fieldZips[0] -HighOn $fieldZips[1] -OffVirtualLocalWindow $offWindow -OutputDirectory $unpaired }
     catch { $windowRejected = $_.Exception.Message -like 'Specify both OffVirtualLocalWindow*' }
     Assert-Equal $windowRejected $true 'One-sided virtual window is refused'
     Assert-Equal (Test-Path -LiteralPath $unpaired) $false 'No output for a one-sided virtual window'
@@ -292,11 +305,11 @@ try {
     $onAction = @('2026-12-07T15:15:00.000+09:00', '2026-12-07T15:16:00.000+09:00')
     $unpairedAction = Join-Path $root 'field unpaired action window'
     $actionRejected = $false
-    try { & $wrapper @fieldArgs -HighOff $fieldZips[0] -HighOn $fieldZips[1] -OffActionWindow $offAction -OutputDirectory $unpairedAction }
+    try { & $wrapper -PythonCommand $python @fieldArgs -HighOff $fieldZips[0] -HighOn $fieldZips[1] -OffActionWindow $offAction -OutputDirectory $unpairedAction }
     catch { $actionRejected = $_.Exception.Message -like 'Specify both OffActionWindow*' }
     Assert-Equal $actionRejected $true 'One-sided action window is refused'
     Assert-Equal (Test-Path -LiteralPath $unpairedAction) $false 'No output for a one-sided action window'
-    $fieldText = @(& $wrapper @fieldArgs -HighOff $fieldZips[0] -HighOn $fieldZips[1] -OutputDirectory $fieldOut `
+    $fieldText = @(& $wrapper -PythonCommand $python @fieldArgs -HighOff $fieldZips[0] -HighOn $fieldZips[1] -OutputDirectory $fieldOut `
         -OffVirtualLocalWindow $offWindow -OnVirtualLocalWindow $onWindow -OffActionWindow $offAction -OnActionWindow $onAction)
     Assert-Equal $LASTEXITCODE 0 'Field pair accepted for offline audit'
     $fieldHeadline = $fieldText[-1] | ConvertFrom-Json
@@ -446,7 +459,7 @@ try {
         @{off=$retainedOff; on=$fieldZips[1]; state='off-detail-retained-origin-time-unverified'}
     )) {
         $target = Join-Path $root $case.state
-        $line = @(& $wrapper @fieldArgs -HighOff $case.off -HighOn $case.on -OutputDirectory $target)[-1] | ConvertFrom-Json
+        $line = @(& $wrapper -PythonCommand $python @fieldArgs -HighOff $case.off -HighOn $case.on -OutputDirectory $target)[-1] | ConvertFrom-Json
         Assert-Equal $line.fieldInputState 'candidate-pair' "Preflight independent of evidence: $($case.state)"
         Assert-Equal $line.foregroundWaitEvidenceState $case.state 'Field foreground evidence classification'
     }
@@ -460,7 +473,7 @@ try {
         Assert-Equal $artifact.byteLength (Get-Item -LiteralPath $path).Length "$($artifact.fileName) bytes"
     }
     $rejectOut = Join-Path $root 'reversed field output'
-    $rejected = & $wrapper @fieldArgs -HighOff $fieldZips[1] -HighOn $fieldZips[0] -OutputDirectory $rejectOut
+    $rejected = & $wrapper -PythonCommand $python @fieldArgs -HighOff $fieldZips[1] -HighOn $fieldZips[0] -OutputDirectory $rejectOut
     Assert-Equal $LASTEXITCODE 1 'Reversed field labels rejected'
     Assert-Equal ($rejected | ConvertFrom-Json).fieldInputState 'not-admitted' 'Rejected pair state'
     Assert-Equal ((Get-ChildItem -LiteralPath $rejectOut).Name -join ',') 'field-inputs.json' 'Rejection retains only preflight evidence'
@@ -825,7 +838,6 @@ try {
         Assert-Equal $pair.row.rawLineSha256 $digest 'Sleep device finding raw digest'
     }
 
-    $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
     $PSNativeCommandUseErrorActionPreference = $false
     $changed = Join-Path $root 'changed-summary.json'
     $refusedHandoff = Join-Path $root 'refused-handoff.json'
@@ -858,26 +870,16 @@ try {
     $saved = Join-Path $completeOut 'verifier.json'
     $before = (Get-FileHash -LiteralPath $saved).Hash
     $refused = $false
-    try { & $wrapper -Zip @($first, $second) -OutputDirectory $completeOut | Out-Null }
+    try { & $wrapper -PythonCommand $python -Zip @($first, $second) -OutputDirectory $completeOut | Out-Null }
     catch { $refused = $true }
     Assert-Equal $refused $true 'Existing output refused'
     Assert-Equal (Get-FileHash -LiteralPath $saved).Hash $before 'Existing verifier unchanged'
 
     $missingOut = Join-Path $root 'missing input output'
     $refused = $false
-    try { & $wrapper -Zip @($first, (Join-Path $root 'missing.zip')) -OutputDirectory $missingOut | Out-Null }
+    try { & $wrapper -PythonCommand $python -Zip @($first, (Join-Path $root 'missing.zip')) -OutputDirectory $missingOut | Out-Null }
     catch { $refused = $true }
     Assert-Equal $refused $true 'Missing input refused'
     Assert-Equal (Test-Path -LiteralPath $missingOut) $false 'No output directory for missing input'
-} catch {
-    Write-Host "Self-test evidence retained at $root"
-    throw
+    'Joint log audit self-test passed.'
 }
-
-$actualRoot = Get-Item -LiteralPath $root
-if ($actualRoot -isnot [System.IO.DirectoryInfo] -or $actualRoot.FullName -ne $root -or
-    $actualRoot.Parent.FullName -ne $temp -or $actualRoot.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
-    throw "Unexpected self-test directory; refusing cleanup: $root"
-}
-Remove-Item -LiteralPath $root -Recurse
-'Joint log audit self-test passed.'

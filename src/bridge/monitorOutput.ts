@@ -1,4 +1,4 @@
-import { admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
+import { admitGamepadStatusPosition, admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
 import { readSettingsSection, saveSettingsSection, updateSettings, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -60,7 +60,9 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
   const child=raw.ymcc&&typeof raw.ymcc==='object'&&!Array.isArray(raw.ymcc)?raw.ymcc as Record<string,unknown>:{};
   const ymcc={...child,...next.ymcc};
   if(next.ymcc.dragX===undefined||next.ymcc.dragY===undefined){delete ymcc.dragX;delete ymcc.dragY;}
-  return {...raw,...next,ymcc};
+  const merged:Record<string,unknown>={...raw,...next,ymcc};
+  delete merged.mouseStatusEnabled;
+  return merged;
 }
 export interface MonitorEditorChange {
   readonly context: string;
@@ -127,6 +129,8 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
     if((saved.ymcc.dragRevision??0)>(normalized.ymcc.dragRevision??0)){
       const p=admitHudDragPlacement(saved.ymcc);if(p)normalized={...normalized,ymcc:{...normalized.ymcc,...p}};
     }
+    if((saved.gamepadStatusPosition?.revision??0)>(normalized.gamepadStatusPosition?.revision??0))
+      normalized={...normalized,gamepadStatusPosition:saved.gamepadStatusPosition};
     normalized=normalizeMonitorOutput(normalized);
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
   }, submitted);
@@ -148,6 +152,23 @@ export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDra
     const updated=normalizeMonitorOutput({...saved,ymcc:{...saved.ymcc,...p}});
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,updated);
   },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p));
+  for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
+}
+export async function saveMonitorGamepadStatusPlacement(raw:unknown,priorRevision:number,admit:()=>boolean,power:{powerScope:import("./powerLifecycleState").SharedPowerWriteScope;powerPublicationRevision:number}):Promise<void>{
+  const position=admitGamepadStatusPosition(raw);
+  if(!position||!Number.isSafeInteger(priorRevision)||priorRevision<0||position.revision<=priorRevision)return;
+  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(settings.rtss.monitorOutput);
+  const committed=await updateMonitorEditorWithReceipt(settings=>{
+    const saved=select(settings);
+    if(!admit()||!saved.gamepadStatusEnabled||saved.ymcc.dragLocked||(saved.gamepadStatusPosition?.revision??0)!==priorRevision)
+      throw Error('MONITOR_GAMEPAD_PLACEMENT_CONTEXT_CHANGED');
+    settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,{...saved,gamepadStatusPosition:position});
+  },select,saved=>{
+    const persisted=saved.gamepadStatusPosition;
+    return saved.gamepadStatusEnabled&&persisted?.revision===position.revision&&persisted.x===position.x&&persisted.y===position.y;
+  },{...power,check:()=>{if(!admit())throw Error('MONITOR_GAMEPAD_PLACEMENT_CONTEXT_CHANGED');}});
+  // The write can commit before retirement; do not replay its receipt into another owner.
+  if(!admit())return;
   for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
 // A discrete edit may only update its own fields in the current template.

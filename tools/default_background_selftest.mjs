@@ -69,7 +69,7 @@ if(!nativeOnly){
   assert(settings.includes("{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}"));
   const uiFunction=name=>{const start=settings.indexOf('function '+name+'(');assert(start>=0);const end=settings.indexOf('\n}',start);assert(end>start);return settings.slice(start,end+2);};
   const load=uiFunction('loadBackgroundState'), change=uiFunction('changeBackground'), apply=uiFunction('applyBackgroundSelection');
-  assert(load.includes('await backgroundReadSelection()')&&load.includes('applyBackgroundSelection(state)'));
+  assert(load.includes('await backgroundReadSelection(permit.wire)')&&load.includes('applyBackgroundSelection(state)'));
   assert(apply.includes(String.raw`state.file?.split(/[\\/]/).pop()`));
   assert(apply.includes('未选择背景文件'));
   assert(change.includes('await backgroundInstall(picked, expected, permit.wire)'));

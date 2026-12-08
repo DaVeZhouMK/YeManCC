@@ -1,7 +1,18 @@
 // Actual recovery + actual SM probe on isolated named mappings. Mock only process/UAC edges.
 // Compare the frozen readable-only baseline with producer-period confirmation.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),out=path.resolve(process.env.YMCC_HWINFO_PERIOD_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-period-ack-20261016').replaceAll('\\','/');fs.mkdirSync(out,{recursive:true});
+import { resolveHwinfoBaseline, withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+
+const root = process.cwd().replaceAll('\\', '/');
+const explicitOutput = process.env.YMCC_HWINFO_PERIOD_OUT;
+const inputRoot = path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-period-ack-20261016').replaceAll('\\', '/');
+withHwinfoFixtureOutput(explicitOutput, 'upstream-period', (out, childEnv) => {
+const currentOnly = process.argv[2] === '--current-only';
+assert.ok(process.argv.length === (currentOnly ? 3 : 2), 'Expected --current-only or no arguments');
+const beforeSource = currentOnly ? null : resolveHwinfoBaseline(
+    process.env.YMCC_HWINFO_BEFORE_SCRIPT || path.join(inputRoot, 'before/PowerControl/YeManHWiNFO.ps1'),
+    'f9b7a56400c4506eae7ccf74b794ca5d7aed918cb95a1397d391343aebba5c09',
+);
 const base=fs.readFileSync('tools/hwinfo_recovery_selftest.ps1','utf8').replaceAll('\r\n','\n');const start=base.indexOf("try {\n    Test-Case 'healthy start"),end=base.lastIndexOf('} finally {\n    # One shell');assert(start>0&&end>start);
 let prefix=base.slice(0,start);const cleanup=base.slice(end);
 prefix=prefix.replace('function Reset-Test([bool]', 'function Reset-TestBase([bool]');
@@ -168,13 +179,18 @@ try {
 }
 `;
 const results={};
-for(const side of ['before','after']){
+for(const side of (currentOnly ? ['after'] : ['before', 'after'])){
  const script=prefix+'\ntry {\n'+tests.replaceAll('__SIDE__',side).replace('__RESULT__',out+'/'+side+'-PERIOD-RESULT.json').replace('__CAPTURE__',"[IO.File]::WriteAllText('"+out+'/'+side+"-TESTED-PRODUCTION.ps1', $ast.Extent.Text)")+'\n'+cleanup;
  const file=out+'/'+side+'-period-fixtures.ps1';fs.writeFileSync(file,'\uFEFF'+script);
- const source=side==='before'?out+'/before/PowerControl/YeManHWiNFO.ps1':root+'/PowerControl/YeManHWiNFO.ps1';
- const r=spawnSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',file,'-RecoveryScript',source],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/'+side+'-PERIOD.log',(r.stdout||'')+(r.stderr||''));console.log(side+': '+((r.stdout||'')+(r.stderr||'')).slice(-4200));assert.equal(r.status,0,side+' period test failed');
+ const source=side==='before'?beforeSource:root+'/PowerControl/YeManHWiNFO.ps1';
+ const r=spawnSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',file,'-RecoveryScript',source],{ env: childEnv,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/'+side+'-PERIOD.log',(r.stdout||'')+(r.stderr||''));console.log(side+': '+((r.stdout||'')+(r.stderr||'')).slice(-4200));assert.equal(r.status,0,side+' period test failed');
  const result=JSON.parse(fs.readFileSync(out+'/'+side+'-PERIOD-RESULT.json','utf8').replace(/^\uFEFF/,''));assert(result.ok);
  const tested=fs.readFileSync(out+'/'+side+'-TESTED-PRODUCTION.ps1','utf8').replace(/^\uFEFF/,'');assert.equal(tested,fs.readFileSync(source,'utf8').replace(/^\uFEFF/,''),'tested production AST drift');
  result.sourceSha256=crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');result.exactTestedSource=true;fs.writeFileSync(out+'/'+side+'-PERIOD-RESULT.json',JSON.stringify(result,null,2)+'\n');results[side]=result;
 }
+if (currentOnly) {
+    console.log(JSON.stringify({ ok: true, mode: 'current-only', checks: results.after.checks, sourceSha256: results.after.sourceSha256 }));
+    return;
+}
 fs.writeFileSync(out+'/PERIOD-COMPARISON.json',JSON.stringify({ok:true,before:results.before.checks,after:results.after.checks,baselineFalseAcceptanceReproduced:true,realHWiNFOTested:false,sourceSha256:results.after.sourceSha256},null,2)+'\n');
+});

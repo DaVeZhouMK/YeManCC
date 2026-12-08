@@ -1,5 +1,18 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
-const out=path.resolve(process.argv[2]);fs.mkdirSync(out,{recursive:true});const snapshot=path.resolve(import.meta.dirname,'../native'),main=fs.readFileSync(path.join(snapshot,'main.cpp'),'utf8'),guard=fs.readFileSync(path.join(snapshot,'steam_cssloader_guard.h'),'utf8'),runtime=fs.readFileSync(path.join(snapshot,'decky_sidebar_runtime.h'),'utf8'),policy=fs.readFileSync(path.join(snapshot,'steam_link_admission.h'),'utf8');const cases=[];function check(name,value){assert(value,name);cases.push(name)}
+import vm from 'node:vm';import {createRequire} from 'node:module';
+import {preparePerformanceEvidence} from './fixtures/performance_entry_evidence.mjs';
+const args=process.argv.slice(2),migrationOnly=args.includes('--migration-only');
+const outputs=args.filter(arg=>arg!=='--migration-only');
+assert(args.length===outputs.length+Number(migrationOnly)&&outputs.length<=1&&outputs.every(arg=>!arg.startsWith('--')||arg==='--stdout-only'),
+  'Expected [evidence directory | --stdout-only] [--migration-only]');
+const out=outputs[0]==='--stdout-only'?undefined:outputs[0];
+const writeEvidence=preparePerformanceEvidence(out,'source-admission.json',{allowExisting:true,createParents:true});
+const snapshot=path.resolve(import.meta.dirname,'../native'),main=fs.readFileSync(path.join(snapshot,'main.cpp'),'utf8'),guard=fs.readFileSync(path.join(snapshot,'steam_cssloader_guard.h'),'utf8'),runtime=fs.readFileSync(path.join(snapshot,'decky_sidebar_runtime.h'),'utf8'),policy=fs.readFileSync(path.join(snapshot,'steam_link_admission.h'),'utf8');const cases=[];function check(name,value){assert(value,name);cases.push(name)}
+const migrationTail=main.split('publishSharedPowerLifecycle("steam-cursor-start" );')[1]?.split('// 手柄反馈通道')[0]??'';
+check('normal startup migration binds the current sleep publication and RTSS logon cannot run it',
+  (main.match(/steamlaunch::Startup\(POWER_CONTROL_DIR\)\.migrate\(/g)||[]).length===1&&
+  /if\(!rtssLogon\)\{[\s\S]*captureSharedPowerLifecycle\(power\)[\s\S]*observeSharedPowerRevocation\(power\)[\s\S]*steamlaunch::Startup\(POWER_CONTROL_DIR\)\.migrate\([\s\S]*powerPublicationCurrent\(&readSharedSystemPower,power\)/.test(migrationTail));
+if(migrationOnly){console.log(cases.join('\n'));process.exit(0);}
 check('startup admission is ephemeral and derives YMCC birth without configuration IO',policy.includes('currentProcessCreated()')&&policy.includes('GetProcessTimes(GetCurrentProcess()')&&!/WriteFile|WriteText|RegSet|CreateProcess|ShellExecute/.test(policy));
 check('saved appearance flags are not an admission source',!policy.replace(/\/\/[^\n]*/g, '').includes('enabled')&&!policy.replace(/\/\/[^\n]*/g, '').includes('linked')&&!policy.includes('config_USER'));
 const mode=main.slice(main.indexOf('ipc_on("steam.uiMode.set"'),main.indexOf('ipc_on("steamAppearance.guardStatus"'));
@@ -57,8 +70,62 @@ const nativeIntent=nativeSet.match(/if \(!args\.is_object\(\) \|\| !args\.contai
 const identityRead=nativeSet.indexOf('observer.identitySnapshot()');
 check('native mode command requires an explicit boolean manual intent before session or shell access',nativeIntent&&nativeIntent.index<identityRead&&identityRead<nativeSet.indexOf('dispatchClientCommandOwned('));
 check('typed bridge refuses unmarked automatic mode changes without compatibility fallback',uiBridge.includes('intent?.userInitiated !== true')&&uiBridge.includes('userInitiated: true }')&&!uiBridge.includes('switchMode(state, mode)'));
-check('only the explicit current Steam power click can call the mode service',(view.match(/steamUi\.switchMode\(/g)||[]).length===1&&view.includes('await steamUi.switchMode(state, target, { userInitiated: true })')&&view.includes('@click="toggleSteamPower"'));
-check('launch confirmation never sends a delayed mode correction',!view.includes('switchLaunchedSteamToBigPicture')&&!view.slice(view.indexOf('async function launch()'),view.indexOf('async function onAddon(')).includes('switchMode('));
+const require=createRequire(new URL('../package.json',import.meta.url)), ts=require('typescript');
+function steamViewRouting(source){
+ const script=source.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)?.[1];assert(script);
+ const tree=ts.createSourceFile('SteamView.ts',script,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
+ assert.equal(tree.parseDiagnostics.length,0);
+ const names=['switchSteamMode','toggleSteamPower','launch'];
+ const [switcher,click,launch]=names.map(name=>{
+  const declarations=tree.statements.filter(node=>ts.isFunctionDeclaration(node)&&node.name?.text===name&&node.body);
+  assert.equal(declarations.length,1);return declarations[0];
+ });
+ const serviceCalls=[],switchRefs=[],clickRefs=[];
+ function scan(node){
+  if(ts.isPropertyAccessExpression(node)&&ts.isIdentifier(node.expression)&&node.expression.text==='steamUi'&&node.name.text==='switchMode')serviceCalls.push(node);
+  if(ts.isIdentifier(node)&&node.text==='switchSteamMode'&&node!==switcher.name)switchRefs.push(node);
+  if(ts.isIdentifier(node)&&node.text==='toggleSteamPower'&&node!==click.name)clickRefs.push(node);
+  ts.forEachChild(node,scan);
+ }
+ const within=(node,owner)=>node.getStart(tree)>=owner.body.getStart(tree)&&node.end<=owner.body.end;
+ scan(tree);
+ const call=serviceCalls[0]?.parent,intent=call?.arguments?.[2],handler=switchRefs[0];
+ const guarded=handler&&ts.isCallExpression(handler.parent)&&handler.parent.expression===handler&&within(handler,click);
+ const manual=intent&&ts.isObjectLiteralExpression(intent)&&intent.properties.some(p=>ts.isPropertyAssignment(p)&&
+  ts.isIdentifier(p.name)&&p.name.text==='userInitiated'&&p.initializer.kind===ts.SyntaxKind.TrueKeyword);
+ return {valid:serviceCalls.length===1&&ts.isCallExpression(call)&&call.expression===serviceCalls[0]&&within(call,switcher)&&
+  !!manual&&switchRefs.length===1&&guarded&&clickRefs.length===0&&/@click="toggleSteamPower"/.test(source),
+  launch:launch.getText(tree),functions:[switcher,click].map(node=>node.getText(tree)).join('\n')};
+}
+const uiRoute=steamViewRouting(view);
+check('only the explicit Steam power click reaches the single manual-marked mode service',uiRoute.valid);
+check('launch confirmation never sends a delayed mode correction',!view.includes('switchLaunchedSteamToBigPicture')&&!uiRoute.launch.includes('switchMode('));
+check('source guard detects a missing manual flag and a second automatic caller',
+ !steamViewRouting(view.replace('steamUi.switchMode(state, target, { userInitiated: true','steamUi.switchMode(state, target, { userInitiated: false')).valid&&
+ !steamViewRouting(view.replace('</script>','\nfunction automaticModeProbe(){ switchSteamMode(); }\n</script>')).valid);
+const js=ts.transpileModule(uiRoute.functions+'\nmodule.exports={toggleSteamPower};',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+async function clickMode({running=true,mode='desktop',birth='old',revoke=false,submit=true}={}){
+ const events=[],module={exports:{}},busy={value:false};
+ const original={known:true,running:true,pid:13,birth:'old',mode:'desktop'};
+ const fresh={...original,mode,birth};
+ const context={module,busy,running:{value:running},steamUiState:{value:original},steamPendingTarget:{value:null},steamChecking:{value:false},
+  steamPowerIntent:0,steamReadEpoch:0,steamObservationEpoch:0,steamEventTimer:null,steamPowerPending:false,steamActive:true,
+  stopSteamConfirmation(){},captureSteamButtonFeedback:()=>()=>events.push('feedback'),isUiVisible:()=>true,
+  async launch(){events.push('launch')},async detectSteamState(){if(revoke)context.steamPowerIntent++;return fresh;},
+  acceptSteamState(){},showNotice(){},finishSteamPower(){busy.value=false;},confirmSteamState(){events.push('confirm');},
+  steamUi:{async switchMode(state,target,options){assert.equal(state,fresh);assert.equal(options.userInitiated,true);
+   events.push(target);if(submit)options.onSubmitted();}},
+ };
+ vm.runInNewContext(js,context);await module.exports.toggleSteamPower({});return events;
+}
+assert.deepEqual(await clickMode(),['bigpicture','feedback','confirm']);
+assert.deepEqual(await clickMode({submit:false}),['bigpicture','confirm']);
+check('the running click carries manual intent and only submission fires its feedback',true);
+assert.deepEqual(await clickMode({running:false}),['launch']);
+assert.deepEqual(await clickMode({mode:'bigpicture'}),[]);
+assert.deepEqual(await clickMode({birth:'other'}),[]);
+assert.deepEqual(await clickMode({revoke:true}),[]);
+check('the stopped click only launches; already-completed mode, changed birth and retired intent never switch',true);
 const library=fs.readFileSync(path.join(snapshot,'custom-steam-library/workspace_host.cpp'),'utf8'),libraryUi=fs.readFileSync(path.resolve(import.meta.dirname,'../CustomSteamLibrary/workspace-ui/app.js'),'utf8');
 check('library success and failure have no Steam relaunch or bigpicture branch',!library.includes('restartSteamBigPicture')&&!library.includes('L" -bigpicture"')&&!library.includes('steam://open/gamepadui'));
 check('library frontend does not request an implicit Steam restart',!libraryUi.includes('restartSteamBigPicture')&&!libraryUi.includes('自动重启 Steam 大屏'));
@@ -66,10 +133,10 @@ const launchCore=fs.readFileSync(path.join(snapshot,'steam_native_launch.h'),'ut
 check('manual Steam bridge never invokes a legacy launcher',!launchBridge.includes('YeManSteam.vbs')&&!launchBridge.includes('YeManSteam.bat')&&launchBridge.includes("'steam.ui.launch', selectedExecutable === undefined ? { userInitiated: true } : { userInitiated: true, selectedExecutable }"));
 check('boot preference preserves the advanced-start BAT contract',launchWindows.includes('command=L\"\\\"\"+(pathfs::path(powerControl)/L\"YeManSteam.bat\").wstring()+L\"\\\"\"')&&launchBridge.includes("'steam.startup.set', { enabled: on, ...(repairCommand ? { repairCommand: true } : {})")&&!launchBridge.includes('STEAM_EARLYSTART_CONTENT'));
 const legacyLogonCall=main.indexOf('steamlaunch::refuseLegacyLogonCommand');
-check('retired logon command exits before ordinary app and device startup',legacyLogonCall>=0&&legacyLogonCall<main.indexOf('int hwinfoExit=0;')&&!main.includes('steamlaunch::tryLogonCommand')&&main.includes('steamlaunch::Startup(POWER_CONTROL_DIR).migrate()'));
+check('retired logon command exits before ordinary app and device startup',legacyLogonCall>=0&&legacyLogonCall<main.indexOf('int hwinfoExit=0;')&&!main.includes('steamlaunch::tryLogonCommand'));
 const manualShellStart=launchWindows.indexOf('    bool spawnSteamShell('),manualShellEnd=launchWindows.indexOf('    bool spawnManualSteam(',manualShellStart),manualShell=launchWindows.slice(manualShellStart,manualShellEnd),automaticWindows=launchWindows.slice(0,manualShellStart)+launchWindows.slice(manualShellEnd);
 const shellDispatch=manualShell.indexOf('ShellExecuteExW(&request)'),manualArgs=manualShell.indexOf('if(!manualSteamArgumentsAllowed(arguments))return false;'),fallbackAllowed=manualShell.indexOf('if(!manualSteamFallbackAllowed(executable))return false;');
 check('native cold start has no observer or script fallback; shell dispatch stays manual-only',manualShellStart>0&&manualShellEnd>manualShellStart&&!/(?:Sleep\(|SetTimer|ShellExecute|wscript|cscript|powershell|CreateJobObject|AssignProcessToJobObject)/.test(automaticWindows)&&!/(?:Sleep\(|SetTimer|wscript|cscript|powershell|CreateJobObject|AssignProcessToJobObject)/.test(manualShell)&&manualArgs>=0&&manualArgs<fallbackAllowed&&fallbackAllowed<shellDispatch&&(launchWindows.match(/ShellExecuteExW\(/g)||[]).length===1&&launchCore.includes('return value.empty()||value==startupArguments;')&&/origin==Origin::Manual\s*\? io\.spawnManualSteam\(executable,selectedExecutable\.empty\(\)\?startupArguments:L""\)\s*:\s*io\.spawn\(/.test(launchCore)&&launchCore.includes('now-state.dispatchedAt<40000'));
 const consume=launchCore.indexOf('state.bootConsumed=true;'),saveAfterConsume=launchCore.indexOf('if(!receipt.saveLedger(state))',consume),firstPresence=launchCore.indexOf('io.snapshot(');
 check('logon request is consumed before Steam IO and cannot replay on restart',launchCore.indexOf('if(state.bootConsumed)')>=0&&launchCore.indexOf('if(state.bootConsumed)')<consume&&consume<saveAfterConsume&&saveAfterConsume<firstPresence&&launchWindows.includes('FlushFileBuffers(receipt_)'));
-const record={ok:true,passed:cases.length,cases,scope:'Current mainline source, startup admission/dispatch ordering checks; no real Steam or loader actions'};fs.writeFileSync(path.join(out,'source-admission.json'),JSON.stringify(record,null,2));console.log(JSON.stringify({ok:true,passed:cases.length},null,2));
+const record={ok:true,passed:cases.length,cases,scope:'Current mainline source, startup admission/dispatch ordering checks; no real Steam or loader actions'};writeEvidence?.(record);console.log(JSON.stringify({ok:true,passed:cases.length},null,2));

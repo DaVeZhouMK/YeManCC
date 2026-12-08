@@ -8,3 +8,7 @@
 .shortcut-notice-track i{display:block;height:100%;border-radius:inherit;background:var(--accent)}
 .shortcut-notice-message{margin:14px 0 0;padding:0 0 0 46px;font-size:17px;font-weight:400;line-height:1.5;color:var(--text);overflow-wrap:anywhere}
 .shortcut-notice--attention .shortcut-notice-result{font-size:23px;max-width:190px}
+
+.mouse-mode-notice{display:flex;align-items:center;gap:9px;color:#dbeaf8;pointer-events:none;filter:drop-shadow(0 2px 3px #0009);white-space:nowrap;font:13px 'Segoe UI','Microsoft YaHei UI',sans-serif}
+.mouse-mode-notice svg{width:40px;height:40px;flex:none;opacity:.86;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.mouse-mode-notice strong{font-weight:500}

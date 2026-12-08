@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "status": "ISOLATED_SOURCE_BOUND_NOT_INSTALLED",
-  "helperSha256": "8e701a5cd7089a10c891b3b76a84b3a3014965f62fe1053d4f06adcdad2f4aa7",
+  "status": "SOURCE_BOUND_OFFLINE_VERIFIED_NOT_INSTALLED",
+  "helperSha256": "8ae746d8576a6a96218e1d1b1384e5ffac3e7fbca314d1e4538b92cd391cc784",
   "pythonVersion": "3.13.17",
   "pyinstallerVersion": "6.13.0",
   "source": {
     "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.py",
-    "sha256": "39bd132dc69869fbb3399cf99d2c938248a5056a8f774db9e5d8cd970965e160",
-    "bytes": 262920
+    "sha256": "cd27171a8d5843c0b191cfa3649d592afc0cef3924e00ff41d6f15c22a9c13f5",
+    "bytes": 263545
   },
   "recipe": {
     "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.spec",
@@ -20,24 +20,24 @@
     "bytes": 105696
   },
   "sourceBinding": {
-    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\OptiHelperPower-20261207\\packaged-retirement\\embedded-source.json",
-    "sha256": "3b58d0153cbaf79251ca7669bac741bc3bcfe1079887b52adf3038102543ae99",
-    "bytes": 199
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\UXTU-26.3.2-20261208\\embedded-source.json",
+    "sha256": "abc91467cd0509c9b210525bf9f38c8fac9145a316d6555772ed9594f43e46c5",
+    "bytes": 293
   },
   "fixtureResults": {
-    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\OptiHelperPower-20261207\\packaged-retirement\\helper-results.json",
-    "sha256": "a033effdef59ab93e8c28c91b1201dd0d4873e0df4083c07ddaf43545ad405f2",
-    "bytes": 2325
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\UXTU-26.3.2-20261208\\helper-results.json",
+    "sha256": "fcde06f1815ee456078bdde887bd565f4048d25ddf57663daf930f023c4ee341",
+    "bytes": 2493
   },
   "files": [
     {
       "name": "YeManTdpCtl.exe",
-      "sha256": "8e701a5cd7089a10c891b3b76a84b3a3014965f62fe1053d4f06adcdad2f4aa7",
-      "bytes": 1702420
+      "sha256": "8ae746d8576a6a96218e1d1b1384e5ffac3e7fbca314d1e4538b92cd391cc784",
+      "bytes": 1702673
     },
     {
       "name": "_internal/base_library.zip",
-      "sha256": "52842fc537dbc82cec9a794a2a5e52383eb8b08a889d1b78d837bf81d2386006",
+      "sha256": "1df23c5685b73c878244e5fb80197686dae6799d99be916746c7e9605cd720a7",
       "bytes": 1280258
     },
     {

@@ -212,17 +212,24 @@ class Observer {
 public:
  explicit Observer(Api api=systemApi()):api_(std::move(api)){}
  Observer(const Observer&)=delete;Observer& operator=(const Observer&)=delete;
- bool configure(bool enabled,unsigned duration,std::function<std::optional<Context>()> context,std::function<void()> summon,std::function<void()> contact){
-  if(!enabled)return shutdown();duration_=std::clamp(duration,400u,1500u);context_=std::move(context);summon_=std::move(summon);contact_=std::move(contact);
-  if(registered_){const auto owner=ownsRegistration();if(!owner){enabled_=false;hold_.invalidate();timer();reason_="touch-registration-query-failed";return false;}if(*owner){enabled_=true;if(contactActive()||hold_.contact())hold_.invalidate();else hold_.reset();timer();return true;}shutdown();reason_="touch-registration-ownership-lost";return false;}
+ bool configure(bool enabled,unsigned duration,std::function<std::optional<Context>()> context,std::function<void()> summon,std::function<void()> contact,
+                const std::function<bool()>& current={}){
+  if(!enabled)return shutdown();
+  if(current&&!current())return false;
+  duration_=std::clamp(duration,400u,1500u);context_=std::move(context);summon_=std::move(summon);contact_=std::move(contact);
+  if(registered_){const auto owner=ownsRegistration();if(!owner){enabled_=false;hold_.invalidate();timer();reason_="touch-registration-query-failed";return false;}if(*owner){if(current&&!current()){shutdown();return false;}enabled_=true;if(contactActive()||hold_.contact())hold_.invalidate();else hold_.reset();timer();return true;}shutdown();reason_="touch-registration-ownership-lost";return false;}
   WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=L"YMCC_RadialRawTouch";
   if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){reason_="touch-window-class-unavailable";return false;}
+  if(current&&!current()){shutdown();return false;}
   window_=CreateWindowExW(0,wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,wc.hInstance,this);if(!window_){reason_="touch-window-unavailable";return false;}
   const auto before=api_.registrations();if(!before){shutdown();reason_="touch-registration-query-failed";return false;}
   for(const auto& d:*before)if(d.usUsagePage==digitizerPage&&d.usUsage==touchScreenUsage){shutdown();reason_="touchscreen-class-already-owned";return false;}
   const RAWINPUTDEVICE device{digitizerPage,touchScreenUsage,RIDEV_INPUTSINK|RIDEV_DEVNOTIFY,window_};
+  if(current&&!current()){shutdown();return false;}
   if(!api_.registration(device)){shutdown();reason_="touch-registration-failed";return false;}
-  registered_=enabled_=true;reason_="registered-awaiting-touch-report";return true;
+  registered_=enabled_=true;
+  if(current&&!current()){shutdown();return false;}
+  reason_="registered-awaiting-touch-report";return true;
  }
  bool installed()const{return registered_&&enabled_;}bool contactActive()const{if(!enabled_)return false;for(const auto& [_,device]:devices_)if(device.rawContact)return true;return false;}
  size_t observedDevices()const{size_t count=0;for(const auto& [_,d]:devices_)if(d.descriptor)++count;return count;}size_t observedReports()const{return observed_;}size_t rejectedReports()const{return rejected_;}const std::string& reason()const{return reason_;}

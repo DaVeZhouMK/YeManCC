@@ -1,0 +1,116 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "sleep_power_revocation.h"
+#include "monitor_idle.h"
+#include "json.hpp"
+#include <condition_variable>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <thread>
+#include <unordered_set>
+static int g_asyncMode=0;
+static struct MachineFixture {int family=0;} g_machineIdentity;
+static const char* ymccFamilyName(int){return "fixture";}
+/* DISPATCH_CLASSIFIER */
+using json=nlohmann::json;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 state;
+static power::RevocationMirrors mirrors;
+static void rotate(bool ready=true){++state.generation;++state.publicationRevision;state.flags=power::kKnown|(ready?power::kHardwareAllowed:power::kNotificationPending);mirrors.revoke();}
+static int __cdecl readPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(state))return 0;*out=state;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readPower,old);}
+/* SCOPE */
+static std::mutex g_monitorRelayMx,g_nativeMonitorMx;
+static std::condition_variable g_nativeMonitorCv;
+static std::thread g_nativeMonitorThread;
+static std::atomic<unsigned long long> g_webviewGeneration{11},g_monitorRelayEpoch{2},g_monitorRelaySession{0},g_monitorHWiNFODemandGeneration{0};
+static std::atomic<unsigned long long> g_monitorDocumentRevision{0};
+static std::atomic<bool> g_monitorFileRelayOff{false},g_monitorHWiNFORecoveryElevationAllowed{false};
+static bool g_nativeMonitorFps=false,g_nativeMonitorTop=false,g_nativeMonitorStop=false,g_nativeMonitorFileSystem=false,g_nativeMonitorFileSystemExplicit=false;
+static unsigned g_nativeMonitorFpsEpoch=0,frames=0;
+static void nativeMonitorLoop(){}
+static void monitorSnapshotOnModeChange(bool,bool,bool,bool,bool){++frames;}
+static unsigned long long monitorSnapshotGeneration(){return 12;}
+static struct MainView {int Get() const{return 1;}} g_view;
+static auto ingress(const std::string& cmd,json args,int sourceView=1){const auto generation=g_webviewGeneration.load();
+/* INGRESS */
+return args;}
+static unsigned deletes=0;
+static bool afterFirstDelete=false;
+static bool fakeDelete(const wchar_t*){++deletes;if(afterFirstDelete&&deletes==1)rotate();return true;}
+#define DeleteFileW fakeDelete
+static const std::wstring MONITOR_TOP_JSON=L"top",MONITOR_FPS_JSON=L"fps",MONITOR_FPS_HB=L"hb",MONITOR_HWINFO_OK=L"hw",MONITOR_TOP_STOP=L"top-stop",MONITOR_FPS_STOP=L"fps-stop",MONITOR_DIR=L"path";
+static bool nativeMonitorOutputsExist(){return deletes<11;}
+static std::function<void()> onWait;
+static void fakeSleep(DWORD){if(onWait)onWait();}
+#define Sleep fakeSleep
+/* DELETE */
+/* RELAY */
+/* MODE */
+static std::map<std::string,std::function<json(const json&)>> commands;
+static void ipc_on(const std::string& name,auto command){commands.emplace(name,command);}
+static json monitorSnapshotServeFn(){return nullptr;}
+static void bind(){
+/* COMMANDS */
+}
+static unsigned checks=0;
+static void check(bool value,const char* why){++checks;if(!value)throw std::runtime_error(why);}
+struct Join{~Join(){if(g_nativeMonitorThread.joinable())g_nativeMonitorThread.join();}};
+int main(){try{
+    Join join;rotate();bind();
+    const auto start="monitor.start",take="monitor.takeover",release="monitor.releaseRelay",stop="monitor.stop";
+    const auto stamp=[](json args){args["powerScope"]=json::array({state.generation,state.suspendSerial,state.observedNotificationSequence});
+        args["powerPublicationRevision"]=state.publicationRevision;return args;};
+    auto queued=[&](const std::string& cmd,json args=json::object()){
+        if(cmd==start||cmd==take)args=stamp(std::move(args));
+        return ingress(cmd,std::move(args));
+    };
+    const auto staleWire=stamp({{"top",true}});++state.publicationRevision;
+    check(commands[start](ingress(start,staleWire))["ok"]==false&&!g_nativeMonitorTop&&frames==0,"Same scope with old publication started after ingress re-stamped it");
+    check(commands[take](ingress(take,staleWire))["ok"]==false&&!g_monitorFileRelayOff&&deletes==0,"Same scope with old publication took over relay");
+    check(commands[start](ingress(start,{{"top",true}}))["ok"]==false&&!g_nativeMonitorTop,"Missing renderer publication was stamped at ingress");
+    auto previous=queued(start,{{"top",true}}),oldTake=queued(take);rotate();
+    check(commands[start](previous)["ok"]==false&&!g_nativeMonitorTop&&frames==0,"Old queued start changed demand");
+    check(commands[take](oldTake)["ok"]==false&&!g_monitorFileRelayOff&&deletes==0,"Old queued takeover mutated relay or files");
+    check(!ingress(start,previous,2).contains("_nativeMonitorPower"),"Child retained forged scope");
+    auto oldScope=stamp({{"top",true}});oldScope["powerScope"]=json::array({1u,0u,0u});
+    check(!ingress(start,oldScope).contains("_nativeMonitorPower"),"Old renderer operation was re-stamped");
+    check(!nativeMonitorSetMode(true,false,true,true,false,[]{return false;})&&frames==0,"Start did not recheck at mode lock");
+    auto oldDocument=queued(start,{{"top",true}});++g_monitorDocumentRevision;
+    check(commands[start](oldDocument)["ok"]==false&&!g_nativeMonitorTop,"Same-WebView navigation revived old start");
+    check(commands[start](queued(start,{{"top",true},{"fileSystem",false}}))["ok"]==true&&g_nativeMonitorTop&&!g_nativeMonitorFileSystem,"Current start contract changed");
+    const auto foreignStop=ingress(stop,queued(stop,{{"top",true}}),2);
+    check(commands[stop](foreignStop)["ok"]==false&&g_nativeMonitorTop,"Child could stop main demand or forge owner");
+    auto previousStop=queued(stop,{{"top",true}});++g_monitorDocumentRevision;
+    check(commands[stop](previousStop)["ok"]==false&&g_nativeMonitorTop,"Old document stop cleared retained demand");
+    rotate(false);check(commands[stop](queued(stop,{{"top",true}}))["ok"]==true&&!g_nativeMonitorTop,"Stop required Ready");rotate();
+    auto oldEpoch=queued(take);++g_monitorRelayEpoch;
+    check(commands[take](oldEpoch)["stale"]==true&&!g_monitorFileRelayOff,"Omitted renderer epoch was not bound at ingress");
+    auto changeWhileWaiting=queued(take);std::atomic<bool> held=false,unlock=false;
+    std::thread writer([&]{std::lock_guard lock(g_monitorRelayMx);held=true;while(!unlock)std::this_thread::yield();});
+    while(!held)std::this_thread::yield();
+    onWait=[&]{++g_monitorRelayEpoch;unlock=true;};auto stale=commands[take](changeWhileWaiting);onWait={};writer.join();
+    check(stale["stale"]==true&&!g_monitorFileRelayOff,"Post-lock epoch did not fence stale takeover");
+    afterFirstDelete=true;auto partial=commands[take](queued(take));afterFirstDelete=false;
+    check(partial["ok"]==true&&partial["cleaned"]==false&&g_monitorFileRelayOff&&deletes==1,"Mid-delete retirement continued or rolled back committed relay takeover");
+    auto staleRelease=queued(release);++g_webviewGeneration;monitorRelayOffLocked();
+    auto fresh=commands[take](queued(take));check(fresh["cleaned"]==true&&g_monitorFileRelayOff,"Fresh takeover could not clean current output");
+    check(commands[release](staleRelease)["stale"]==true&&g_monitorFileRelayOff,"Old release cleared new owner");
+    auto own=queued(release);rotate(false);check(commands[release](own)["ok"]==true&&!g_monitorFileRelayOff,"Exact owner could not release while suspended");
+    rotate();
+    for(g_asyncMode=0;g_asyncMode<=2;++g_asyncMode){
+        check(!ipc_cmd_async(start)&&!ipc_cmd_async(stop)&&ipc_cmd_async("monitor.hwinfo.manage"),
+            "Demand start/stop must bypass the work pool while HWiNFO management stays asynchronous");
+        // Model the inline receiver branch with the extracted admission and handlers.
+        const auto receive=[&](const char* cmd){return commands.at(cmd)(queued(cmd,{{"top",true}}));};
+        check(receive(start)["ok"]==true&&g_nativeMonitorTop&&receive(stop)["ok"]==true&&!g_nativeMonitorTop,
+            "Same-document start then stop did not retire demand");
+        check(receive(stop)["ok"]==true&&!g_nativeMonitorTop&&receive(start)["ok"]==true&&g_nativeMonitorTop,
+            "Same-document stop then start did not renew demand");
+        check(receive(stop)["ok"]==true&&!g_nativeMonitorTop,"Fixture did not retire demand after order checks");
+    }
+    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

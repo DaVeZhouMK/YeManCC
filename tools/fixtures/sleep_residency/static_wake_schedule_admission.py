@@ -1,19 +1,28 @@
 
 """Exact optional scheduler component of the original residency producer."""
 from pathlib import Path
-import hashlib,json,os,re,subprocess,time
+import hashlib,json,os,re,subprocess,sys,time
 CASES=["schedule-pool-exit-diag-active","schedule-pool-exit-diag-abandoned","schedule-pool-exit-diag-refusal-retry","schedule-pool-exit-crt-all-worker-handles","schedule-pool-exit-crt-first-direct","schedule-pool-exit-crt-empty-refusal-stop","schedule-pool-exit-crt-never-started-stop","schedule-pool-exit-crt-partial-wake","schedule-pool-exit-crt-partial-stop","schedule-pool-exit-crt-repeat-wake","schedule-pool-exit-crt-off-reenable","schedule-pool-exit-crt-tls-isolation","schedule-pool-exit-trace-format","schedule-pool-exit-trace-contention","schedule-pool-exit-timeout-retains","schedule-pool-exit-partial-actual-join","schedule-pool-exit-finite-complete","schedule-pool-exit-no-trace","schedule-pool-exit-infinite","schedule-pool-exit-idle-trace","schedule-pool-exit-empty-join",'schedule-pool-cold-off-reenable','schedule-pool-normal', 'schedule-pool-reserve-failure', 'schedule-pool-first-thread-failure', 'schedule-pool-partial-thread-failure', 'schedule-pool-partial-stop', 'schedule-pool-one-worker', 'schedule-pool-sixteen-workers', 'schedule-pool-worker-exception', 'schedule-pool-stop-drops-pending','schedule-admission-off-reenable','schedule-original', 'schedule-admission-normal', 'schedule-admission-queue-allocation', 'schedule-admission-queue-allocation-log-failure', 'schedule-admission-unavailable', 'schedule-admission-worker-log-failure', 'schedule-admission-worker-scan-failure', 'schedule-admission-stale-before-worker']
 def prepare(project,out,case):
     if case not in CASES:raise ValueError('unknown exact schedule scenario')
     out.mkdir(parents=True,exist_ok=True)
-    inputs=['native/main.cpp','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py','tools/sleep_residency_evidence_selftest.py','deps/json/json.hpp']
+    inputs=['native/main.cpp','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py','tools/sleep_residency_evidence_selftest.py','tools/fixtures/sleep_residency/output_scope.py','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','deps/json/json.hpp']
     power_headers=['native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h']
     inputs.extend(power_headers)
-    def pin(p):
-        b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+    consumed={}
+    def pin(p,data=None):
+        b=p.read_bytes() if data is None else data
+        return {'path':str(p),'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+    def read_source(relative):
+        path=project/relative
+        data=path.read_bytes()
+        consumed[relative]=pin(path,data)
+        return data
+    def copy_source(relative):
+        with (out/Path(relative).name).open('xb') as f:f.write(read_source(relative))
     def save(name,text):
         with (out/name).open('x',encoding='utf-8',newline='') as f:f.write(text)
-    source=(project/'native/main.cpp').read_text(encoding='utf-8-sig')
+    source=read_source('native/main.cpp').decode('utf-8-sig').replace('\r\n','\n').replace('\r','\n')
     mask=re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27',lambda m:re.sub(r'[^\n]',' ',m.group()),source)
     match=list(re.finditer(r'\bstatic\s+bool\s+poolSubmit\s*\(std::function<void\(\)>\s+job\)\s*\{',mask))
     if len(match)!=1:raise RuntimeError('exact original poolSubmit body missing')
@@ -36,7 +45,7 @@ def prepare(project,out,case):
             while depth and end<len(mask):depth+=(mask[end]=='{')-(mask[end]=='}');end+=1
             if depth:raise RuntimeError('incomplete cold pool function '+name)
             save(output,source[begin:end]+'\n')
-        with (out/'static_wake_pool_harness.inc').open('xb') as f:f.write((project/'tools/fixtures/sleep_residency/static_wake_pool_harness.inc').read_bytes())
+        copy_source('tools/fixtures/sleep_residency/static_wake_pool_harness.inc')
 
     if actual_exit:
         inputs.append('tools/fixtures/sleep_residency/static_wake_pool_exit_harness.inc')
@@ -52,21 +61,21 @@ def prepare(project,out,case):
         states=list(re.finditer(r'static std::atomic<bool>\s+g_traceOn[^\n]*\nstatic std::mutex\s+g_traceMx[^\n]*\nstatic FILE\*\s+g_traceFile[^\n]*\nstatic ULONGLONG\s+g_traceT0[^\n]*',source))
         if len(states)!=1:raise RuntimeError('exact original trace state declarations')
         save('production_static_trace_state.inc',states[0].group()+'\n')
-        with (out/'static_wake_pool_exit_harness.inc').open('xb') as f:f.write((project/'tools/fixtures/sleep_residency/static_wake_pool_exit_harness.inc').read_bytes())
+        copy_source('tools/fixtures/sleep_residency/static_wake_pool_exit_harness.inc')
 
     if actual_diag:
         for relative in ['native/input_host_diagnostic_dispatch.h','native/input_host_diagnostic_runtime.h']:
             inputs.append(relative)
-            with (out/Path(relative).name).open('xb') as f:f.write((project/relative).read_bytes())
+            copy_source(relative)
         save('production_static_pool_try.inc',function_text('poolTrySubmitExisting'))
 
     if actual_crt:
         inputs.append('tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc')
         save('static_crt_prelude.h','#ifndef YMCC_STATIC_CRT_PRELUDE\n#define YMCC_STATIC_CRT_PRELUDE 1\n#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#include <windows.h>\n#include \"static_wake_pool_crt_harness.inc\"\n#endif\n')
-        with (out/'static_wake_pool_crt_harness.inc').open('xb') as f:f.write((project/'tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc').read_bytes())
+        copy_source('tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc')
 
     for relative in ['native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','deps/json/json.hpp',*power_headers]:
-        with (out/Path(relative).name).open('xb') as f:f.write((project/relative).read_bytes())
+        copy_source(relative)
     code=r"""
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -110,7 +119,7 @@ int main(int argc,char** argv){
     if actual_crt:code='#define YMCC_STATIC_WAKE_REAL_CRT 1\n'+code.replace('#include <windows.h>','#include \"static_crt_prelude.h\"')
     if actual_diag:code='#define YMCC_STATIC_WAKE_REAL_DIAGNOSTIC 1\n'+code.replace('#include "static_wake_schedule_harness.inc"','#include "input_host_diagnostic_dispatch.h"\n#include "static_wake_schedule_harness.inc"')
     save('static_schedule.cpp',code)
-    binding={'status':'PREPARED_NOT_RUN','scenario':case,'completeOriginalPoolSubmit':pool,'poolSha256':hashlib.sha256(pool.encode()).hexdigest(),'poolStartPort':'Warmed existing pool only;counted inert poolStartLocked. No thread creation or cold pool startup proof. Actual mutex/deque/condition-variable/push run.','clockMessagesScanAndJournal':'Original existing static schedule harness ports;no real query,device or OS sleep','sourceInputs':[{'relative':p,**pin(project/p)} for p in inputs],'generated':[pin(out/n) for n in ['production_static_schedule_pool.inc','static_schedule.cpp','sleep_static_wake_schedule.h','sleep_static_wake_schedule_native.inc','static_wake_schedule_harness.inc','json.hpp']]}
+    binding={'status':'PREPARED_NOT_RUN','scenario':case,'completeOriginalPoolSubmit':pool,'poolSha256':hashlib.sha256(pool.encode()).hexdigest(),'poolStartPort':'Warmed existing pool only;counted inert poolStartLocked. No thread creation or cold pool startup proof. Actual mutex/deque/condition-variable/push run.','clockMessagesScanAndJournal':'Original existing static schedule harness ports;no real query,device or OS sleep','sourceInputs':[{'relative':p,**(consumed[p] if p in consumed else pin(project/p))} for p in inputs],'generated':[pin(out/n) for n in ['production_static_schedule_pool.inc','static_schedule.cpp','sleep_static_wake_schedule.h','sleep_static_wake_schedule_native.inc','static_wake_schedule_harness.inc','json.hpp']]}
     binding['generated'] += [pin(out/Path(p).name) for p in power_headers]
     if cold:
         binding['poolStartPort']='Actual original poolStartLocked/std::vector/std::thread workers. Diagnostic startup/close and thread role are inert counted terminals;join boundary uses exact owned native_handle wait and real join.'
@@ -138,12 +147,33 @@ def run(project,out,case,prepare_only,cleanup_build_files):
     compile_run=subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c',str(batch)],cwd=out,capture_output=True,timeout=90)
     for name,b in [('compile.stdout.raw',compile_run.stdout),('compile.stderr.raw',compile_run.stderr)]:
         with (out/name).open('xb') as f:f.write(b)
-    if compile_run.returncode:return compile_run.returncode
+    def save_receipt(phase,run_exit):
+        drift=[]
+        for row in binding['sourceInputs']:
+            try:actual=hashlib.sha256(Path(row['path']).read_bytes()).hexdigest()
+            except OSError:actual=None
+            if actual!=row['sha256']:
+                drift.append({'path':row['relative'],'before':row['sha256'],'after':actual})
+        passed=phase=='run' and run_exit==0 and not drift
+        receipt={'status':'passed' if passed else 'failed','phase':phase,'componentScope':'static-wake-schedule','scenario':case,'compileExit':compile_run.returncode,'runExit':run_exit,'sourceIdentityStable':not drift,'sourceDrift':drift,'sourceInputs':binding['sourceInputs'],'selection':{'exactOneScheduleCase':phase=='run','otherResidencyGroupsExecuted':False},'realSleepTriggered':False,'hardwareCalls':0,'elapsedMs':(time.perf_counter()-started)*1000}
+        if phase=='run':cleanup_build_files(receipt,'static_schedule')
+        with (out/'receipt.json').open('x',encoding='utf-8') as f:json.dump(receipt,f,ensure_ascii=False,indent=2)
+        return receipt
+    def diagnostics(stage,*streams):
+        print(f'static-wake-schedule {case}: {stage}',file=sys.stderr)
+        for data in streams:
+            if data:print(data[-8192:].decode('utf-8',errors='replace'),file=sys.stderr)
+    if compile_run.returncode:
+        save_receipt('compile',None)
+        diagnostics(f'compiler exit {compile_run.returncode}',compile_run.stdout,compile_run.stderr)
+        return compile_run.returncode
     execution=subprocess.run([str(out/'static_schedule.exe'),case],cwd=out,capture_output=True,timeout=15)
     for name,b in [('native.stdout.raw',execution.stdout),('native.stderr.raw',execution.stderr)]:
         with (out/name).open('xb') as f:f.write(b)
-    stable=all(hashlib.sha256(Path(r['path']).read_bytes()).hexdigest()==r['sha256'] for r in binding['sourceInputs'])
-    receipt={'status':'passed' if execution.returncode==0 and stable else 'failed','componentScope':'static-wake-schedule','scenario':case,'compileExit':compile_run.returncode,'runExit':execution.returncode,'sourceIdentityStable':stable,'sourceInputs':binding['sourceInputs'],'selection':{'exactOneScheduleCase':True,'otherResidencyGroupsExecuted':False},'realSleepTriggered':False,'hardwareCalls':0,'elapsedMs':(time.perf_counter()-started)*1000}
-    cleanup_build_files(receipt,'static_schedule')
-    with (out/'receipt.json').open('x',encoding='utf-8') as f:json.dump(receipt,f,ensure_ascii=False,indent=2)
-    print(execution.stdout.decode('utf-8'));return 0 if receipt['status']=='passed' else 1
+    receipt=save_receipt('run',execution.returncode)
+    if receipt['sourceDrift']:
+        print('static-wake-schedule source changed: '+', '.join(row['path'] for row in receipt['sourceDrift']),file=sys.stderr)
+    if execution.returncode:
+        diagnostics(f'fixture exit {execution.returncode}',execution.stderr)
+    print(execution.stdout.decode('utf-8',errors='replace'))
+    return 0 if receipt['status']=='passed' else 1

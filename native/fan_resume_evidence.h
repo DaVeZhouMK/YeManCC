@@ -11,7 +11,7 @@ namespace ymcc::fan_session {
 struct ResumeReply {
     bool parsed = false, noop = false, accepted = false, ready = false;
     bool unknown = false, faultLocked = false, cleanupPending = false;
-    std::string stateName, phase, powerState, opStatus, opOutcome, errorCode, leaseId;
+    std::string stateName, phase, snapshotPhase, powerState, opStatus, opOutcome, errorCode, leaseId;
     long long retryAfterMs = 0, attempt = 0;
     long long responseGeneration = -1, phaseGeneration = -1, operationGeneration = -1;
     int responseOk = -1, controlAccepting = -1, openCalled = -1, openEventsCalled = -1, fanCapabilitySupported = -1;
@@ -37,6 +37,11 @@ inline int boolean(const nlohmann::json& value, const char* field) {
     if (it == value.end()) return -1;
     return it->get<bool>() ? 1 : 0;
 }
+// Legacy replies may omit the phase; when present, neither the operation
+// envelope nor the state snapshot may contradict the terminal claim.
+inline bool permitsResumePhase(const ResumeReply& r, const char* phase) {
+    return (r.phase.empty() || r.phase == phase) && (r.snapshotPhase.empty() || r.snapshotPhase == phase);
+}
 /** Parse into a temporary value: malformed/null fields cannot leave a partial
  * parsed=true/accepted=true object for the production classifier to consume. */
 inline bool parseResumeReplyValue(const nlohmann::json& root, ResumeReply* out) {
@@ -55,7 +60,8 @@ inline bool parseResumeReplyValue(const nlohmann::json& root, ResumeReply* out) 
         result.phaseGeneration = generation(state, "resumePhaseGeneration");
         result.operationGeneration = generation(state, "powerOperationGeneration");
         result.phase = text(root, "resumePhase");
-        if (result.phase.empty()) result.phase = text(state, "resumePhase");
+        result.snapshotPhase = &state == &root ? result.phase : text(state, "resumePhase");
+        if (result.phase.empty()) result.phase = result.snapshotPhase;
         result.stateName = text(state, "state");
         result.powerState = text(state, "powerState");
         result.opStatus = text(state, "powerOperationStatus");
@@ -72,7 +78,7 @@ inline bool parseResumeReplyValue(const nlohmann::json& root, ResumeReply* out) 
         result.fanCapabilitySupported = state.contains("fanCapabilitySupported") && !state["fanCapabilitySupported"].is_null()
             ? boolean(state, "fanCapabilitySupported") : -1;
         result.faultLocked = result.stateName == "FaultLocked" || result.stateName == "ListenerFaultLocked";
-        result.ready = result.responseOk != 0 && result.stateName == "Ready" && !result.unknown && !result.faultLocked && !result.cleanupPending;
+        result.ready = result.responseOk != 0 && result.stateName == "Ready" && permitsResumePhase(result, "Ready") && !result.unknown && !result.faultLocked && !result.cleanupPending;
         result.parsed = true;
         *out = std::move(result);
         return true;
@@ -110,7 +116,8 @@ inline ResumeVerdict classifyResumeReply(const ResumeReply& r, std::uint64_t exp
     if (r.opStatus == "superseded") return ResumeVerdict::Superseded;
     if (r.phase == "Resuming" || r.powerState == "Resuming" || r.powerState == "Suspending"
         || r.powerState == "Suspended" || r.opStatus == "pending" || r.opStatus == "executing") return ResumeVerdict::Pending;
-    if (r.stateName == "AwaitingControl" && (r.opOutcome == "await-user" || r.opStatus == "completed")) return ResumeVerdict::NoWork;
+    if (r.stateName == "AwaitingControl" && permitsResumePhase(r, "AwaitingControl") &&
+        (r.opOutcome == "await-user" || r.opStatus == "completed")) return ResumeVerdict::NoWork;
     if (r.ready && r.controlAccepting != 0 && r.openCalled != 0 && r.openEventsCalled != 0) return ResumeVerdict::Recovered;
     return ResumeVerdict::Pending;
 }

@@ -1,0 +1,119 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <string_view>
+static bool retireAtIndexMove=false;
+static unsigned witnessAppId=0; static bool hasCommittedVideo(LPCWSTR);
+static unsigned retiredCommits=0;
+static void revoke();
+static BOOL WINAPI fixtureMoveFileExW(LPCWSTR from,LPCWSTR to,DWORD flags){
+    const auto ok=::MoveFileExW(from,to,flags);
+    if(ok&&retireAtIndexMove&&std::wstring_view(to).ends_with(L"\\game-media.json")&&hasCommittedVideo(to)){
+        retireAtIndexMove=false;++retiredCommits;revoke();
+    }
+    return ok;
+}
+#define MoveFileExW fixtureMoveFileExW
+#include "shared_game_media.h"
+#undef MoveFileExW
+#include "sleep_power_revocation.h"
+#include <iostream>
+using json=ymcc::media::Json;
+static bool hasCommittedVideo(LPCWSTR path){
+    const auto doc=ymcc::media::read(std::filesystem::path(path));
+    return doc.at("entries").value("steam-"+std::to_string(witnessAppId),json::object()).value("dynamicReady",false);
+}
+namespace fs=std::filesystem;
+namespace fspath=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static std::unique_ptr<ymcc::media::Store> store;
+static unsigned storeCalls=0,descriptions=0,checks=0;
+static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;*out=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++storeCalls;return *store;}
+static std::mutex g_backgroundMtx;
+static fs::path fixtureRoot;
+static unsigned configReads=0,valveCalls=0;
+static bool revokeInConfig=false;
+struct NativeDetectedGame{std::wstring path;};
+static bool nativeDynamicValveTargetMatches(const json& a,NativeDetectedGame* out=nullptr){++valveCalls;if(out){const auto exe=a.at("executable").get<std::string>();out->path=std::wstring(exe.begin(),exe.end());}return true;}
+static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
+static std::string W2U(const std::wstring& s){return std::string(s.begin(),s.end());}
+static json ymSettingsSection(std::string_view){++configReads;if(revokeInConfig){revokeInConfig=false;revoke();}return json::object();}
+static std::wstring background_assets_path(){return fixtureRoot.wstring();}
+static json describeSharedWallpaperPlayback(json entry,const json&,const std::function<bool()>& current){
+    ymcc::media::requireCommitCurrent(current);++descriptions;entry["localUrl"]="fixture-preview";return entry;
+}
+static void deckySidebarDiagnostic(const char*,const json&){}
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto legacy=/* LEGACY */;
+static auto begin=/* BEGIN */;
+static auto finish=/* FINISH */;
+static auto claim=/* CLAIM */;
+static auto cancel=/* CANCEL */;
+static json wire(){return json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence});}
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static bool rejected(const auto& work,std::string_view reason){try{work();return false;}catch(const std::exception& e){return e.what()==reason;}}
+static json cleanup(const json& entry){return json::parse(json{{"key",entry.at("key")},{"taskId",entry.at("taskId")},{"bindingRevision",entry.at("bindingRevision")}}.dump());}
+static json take(json args,char id){
+    args["powerScope"]=wire();args["rendererLeaseId"]=std::string(36,id);args["rendererLeaseDeadline"]=ymcc::media::now()+11000;
+    auto entry=begin(ingress("gameMedia.begin",args));
+    auto accepted=cleanup(entry);accepted["powerScope"]=wire();accepted["rendererLeaseId"]=args["rendererLeaseId"];
+    check(entry.value("acquired",false)&&claim(ingress("gameMedia.claim",accepted))==true,"real renderer lease handoff failed");
+    return entry;
+}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)return 2;
+    fixtureRoot=argv[1];if(fs::exists(fixtureRoot))throw std::runtime_error("fresh data directory required");fs::create_directories(fixtureRoot);
+    const auto index=fixtureRoot/L"config"/L"game-media.json";
+    const auto video=fixtureRoot/L"old.mp4";
+    {std::ofstream s(video,std::ios::binary);const char b[]={0,0,0,24,'f','t','y','p','i','s','o','m',0,0,0,0};s.write(b,sizeof b);}
+    store=std::make_unique<ymcc::media::Store>(fixtureRoot);
+    auto select=[&](unsigned id){
+        const auto executable=R"(G:\YeManCC-Work\Synthetic\game-)"+std::to_string(id)+".exe";
+        const auto cache=custom_steam_library::identity_cache::cachePath(fixtureRoot,executable);
+        ymcc::media::atomicWrite(cache,{{"executable",executable},{"updatedAt",0},{"match",{{"appId",id},{"formalName","Fixture"},
+            {"primaryProvider","steam"},{"identityStatus","verified"},{"steamVerificationStatus","steam-verified"},{"resolverVersion","steam-official-fuzzy-global-v4"}}}});
+        ymcc::media::atomicWrite(fixtureRoot/L"dynamic.json",{{"appId",id},{"file","old.mp4"}});
+        return json{{"appId",id},{"executable",executable}};
+    };
+    fact.generation=4;fact.suspendSerial=2;fact.observedNotificationSequence=5;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const auto request=[&](json a){a["powerScope"]=wire();return ingress("gameMedia.legacy",a);};
+    const auto a=select(555);
+    const auto offer=take(a,'a');auto exact=a;exact.update(cleanup(offer));
+    retireAtIndexMove=true;witnessAppId=555;
+    json receipt;
+    try{receipt=legacy(request(exact));}catch(...){auto saved=store->resolve(a);std::cerr<<"durable revision="<<saved.at("bindingRevision")<<" video="<<saved.value("dynamicReady",false)<<" retirements="<<retiredCommits<<'\n';throw;}
+    check(retiredCommits==1&&receipt.value("preparationRetired",false)&&!receipt.contains("localUrl")&&descriptions==0,"committed exact migration lost retirement ordering or opened playback");
+    check(receipt.at("taskId")==offer.at("taskId")&&receipt.at("bindingRevision").get<uint64_t>()==offer.at("bindingRevision").get<uint64_t>()+1,"exact revision lost");
+    fact.flags|=power::kNotificationPending;
+    cancel(cleanup(offer));check(store->resolve(a).value("leaseUntil",0ll)>0,"old revision returned new lease");
+    cancel(cleanup(receipt));check(store->resolve(a).value("leaseUntil",-1ll)==0&&store->resolve(a).value("dynamicReady",false),"exact cleanup lost committed bytes");
+    fact.flags&=~power::kNotificationPending;
+    const auto fresh=legacy(request(a));check(fresh.value("localUrl",std::string{})=="fixture-preview"&&descriptions==1,"current direct preview missing");
+    auto queued=request(a);++fact.publicationRevision;const auto calls=valveCalls;
+    check(rejected([&]{legacy(queued);},"media-power-transition")&&valveCalls==calls,"old scope reached process valve");
+    const auto b=select(556);revokeInConfig=true;
+    check(rejected([&]{legacy(request(b));},"media-power-superseded")&&!store->resolve(b).value("dynamicReady",false),"settings-time revoke imported bytes");
+    const auto pending=take(b,'b');
+    const auto blocked=legacy(request(b));check(!blocked.value("dynamicReady",false)&&store->resolve(b).at("taskId")==pending.at("taskId"),"standalone stole renderer lease");
+    cancel(cleanup(pending));
+    const auto c=select(557);retireAtIndexMove=true;witnessAppId=557;
+    const auto standalone=legacy(request(c));
+    check(retiredCommits==2&&standalone.value("preparationRetired",false)&&!standalone.contains("localUrl")&&store->resolve(c).value("dynamicReady",false)&&store->resolve(c).value("leaseUntil",-1ll)==0,"standalone retirement lost durable bytes or failed cleanup");
+    const auto d=select(558);auto held=take(d,'d');auto bad=d;bad.update(cleanup(held));bad["powerScope"]=json::array({4,2,0});
+    check(rejected([&]{legacy(ingress("gameMedia.legacy",bad));},"media-power-transition")&&!store->resolve(d).value("dynamicReady",false),"wrong scope reached explicit lease");
+    auto good=d;good.update(cleanup(held));auto live=legacy(request(good));
+    check(live.value("dynamicReady",false)&&!live.contains("localUrl")&&!live.contains("preparationRetired"),"active preparation response exposed playback or lost asset");
+    auto done=cleanup(live);done["powerScope"]=wire();finish(ingress("gameMedia.finish",done));
+    check(store->resolve(d).value("leaseUntil",-1ll)==0,"explicit receipt could not settle");
+    std::cout<<"PASS "<<checks<<" checks\n";return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

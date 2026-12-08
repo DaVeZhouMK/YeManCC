@@ -342,7 +342,7 @@ static void semiStaticOffCases(){
  need(!cached.state().value("backendReadbackFresh",true)&&cached.state().at("backendObservedAt")==onObservedAt,"retained-on-preserves-original-observation-time");
  backendLive=false;cached.acceptBackendReadback(receipt(false));move(160,true);
  need(applies.load()==onApplies+1&&backendLive.load(),"explicit-off-readback-invalidates-cached-on");
- {std::lock_guard lock(guard);foreground.window=161;foreground.customRule=-1;}cached.wake();
+ {std::lock_guard lock(guard);foreground.window=161;foreground.identityKnown=true;foreground.customRule=-1;}cached.wake();
  need(until([&]{return cached.state().value("scene",std::string{})=="blacklist"&&!backendLive.load();}),"new-blacklist-never-retains-old-on");
  cached.stop();
 }
@@ -432,6 +432,7 @@ static void applicationScopeCases(){
 
  need(decide(Mode::Auto,observe("c:\\apps\\steam-game.exe")).on,"platform-rules-do-not-block-similar-game-or-app-names");
  g_gameValveTarget.game={20,200,L"c:\\games\\title.exe"};
+ g_gameValveTarget.qualificationObservedAt=1;
  need(decide(Mode::Auto,observe("c:\\apps\\chrome.exe")).on,"background-game-does-not-disable-normal-app");
  auto game=observe("c:\\games\\title.exe",20,200);need(game.game&&!decide(Mode::Auto,game).on,"same-top-game-instance-foreground-disables");
  need(!observe("c:\\apps\\replacement.exe",20,201).game,"reused-pid-does-not-match-old-game-birth");
@@ -450,7 +451,9 @@ static void applicationScopeCases(){
   const auto pendingBrowser=observe("c:\\apps\\chrome.exe");
   need(!pendingBrowser.classificationKnown&&decide(Mode::Auto,pendingBrowser).on,"ordinary-browser-pending-detection-enables");
   need(decide(Mode::Auto,observe("c:\\apps\\unknown.exe")).on,"unlisted-readable-app-defaults-to-allow");
-  need(!decide(Mode::Auto,observe("c:\\games\\title.exe",20,200)).on,"positive-game-identity-remains-blocked-during-refresh");
+  const auto unqualified=observe("c:\\games\\title.exe",20,200);
+  need(!unqualified.classificationKnown&&!unqualified.game&&unqualified.gameTargetPid==0,
+       "pending-or-unavailable-publication-does-not-qualify-game-identity");
   need(decide(Mode::Auto,observe("c:\\games\\title.exe",20,201)).on,"pending-game-snapshot-cannot-block-reused-pid");
   need(!decide(Mode::Auto,observe("c:\\Steam\\steam.exe")).on,"platform-block-does-not-wait-for-game-discovery");
   need(!decide(Mode::Auto,observe("c:\\emu\\rpcs3.exe")).on,"emulator-block-does-not-wait-for-game-discovery");
@@ -458,7 +461,9 @@ static void applicationScopeCases(){
  // Missing shared observations also leave unlisted apps usable.
  observe("c:\\apps\\chrome.exe");g_gameValveObservation.store(nullptr);
  need(decide(Mode::Auto,mouseModeObserveForeground()).on,"missing-shared-game-snapshot-does-not-block-browser");
- // Mouse overrides cannot bypass a positive classification during discovery refresh.
+ // Mouse overrides cannot bypass a positive classification. An explicit
+ // current game-name rule still applies when exact selection is unqualified.
+ applicationWhitelist={L"title"};++g_gameRulesEpoch;
  const auto savedOverrides=g_mouseAutoRules.load();auto overrides=std::make_shared<MouseAutoRulesState>();
  overrides->overrides.blacklist={L"chrome.exe"};overrides->overrides.whitelist={L"title.exe",L"rpcs3.exe",L"steam.exe"};g_mouseAutoRules.store(overrides);
  need(!decide(Mode::Auto,observe("c:\\apps\\chrome.exe")).on,"dedicated-browser-blacklist-blocks-pending-foreground");
@@ -466,22 +471,28 @@ static void applicationScopeCases(){
   need(c.customRule==1&&!decide(Mode::Auto,c).on&&decide(Mode::On,c).on==!c.gameLibrary,"platform-exclusion-precedes-whitelisting-in-both-modes");
  g_mouseAutoRules.store(savedOverrides);
  g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Complete;
- // A busy new rule epoch must preserve both default allow and prior positive exclusions.
- applicationWhitelist={L"retained-game"};++g_gameRulesEpoch;g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();observe("c:\\apps\\chrome.exe");
+ // A current rules publication can classify. An epoch advance makes the
+ // old rules and old target advisory until a current snapshot is published.
+ applicationWhitelist={L"retained-game"};++g_gameRulesEpoch;g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
+ need(observe("c:\\games\\retained-game.exe").game&&observe("c:\\games\\title.exe",20,200).game,
+      "current-rules-and-exact-identity-positive-before-epoch-invalidation");
  {
   std::promise<void> locked,release;auto ready=locked.get_future();auto done=release.get_future();++g_gameRulesEpoch;
   std::thread owner([&]{std::lock_guard lock(g_gameRulesMx);locked.set_value();done.wait_for(std::chrono::milliseconds(500));});ready.wait();
   const auto browserWhileBusy=observe("c:\\apps\\chrome.exe");const auto ruleWhileBusy=observe("c:\\games\\retained-game.exe");const auto gameWhileBusy=observe("c:\\games\\title.exe",20,200);
   release.set_value();owner.join();
   need(decide(Mode::Auto,browserWhileBusy).on,"new-rules-epoch-contention-does-not-block-browser");
-  need(!decide(Mode::Auto,ruleWhileBusy).on,"busy-shared-rules-retain-last-positive-exclusion");
-  need(!decide(Mode::Auto,gameWhileBusy).on,"busy-shared-rules-retain-exact-game-identity");
+  need(!ruleWhileBusy.classificationKnown&&!ruleWhileBusy.game,"busy-new-epoch-does-not-use-retired-name-rules");
+  need(!gameWhileBusy.classificationKnown&&!gameWhileBusy.game&&gameWhileBusy.gameTargetPid==0,
+       "busy-new-epoch-does-not-authorize-retired-target-identity");
  }
  applicationWhitelist.clear();g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();observe("c:\\apps\\chrome.exe");
  ++g_gameRulesEpoch;g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();applicationRulesFail=true;const auto beforeFaultReads=applicationRuleReads;
  need(decide(Mode::Auto,observe("c:\\apps\\unknown.exe")).on,"unavailable-game-rules-do-not-block-unlisted-app");
  need(!decide(Mode::Auto,observe("c:\\Steam\\steam.exe")).on,"platform-remains-blocked-during-rule-fault");
- need(!decide(Mode::Auto,observe("c:\\games\\title.exe",20,200)).on,"exact-game-remains-blocked-during-rule-fault");
+ const auto gameDuringFault=observe("c:\\games\\title.exe",20,200);
+ need(!gameDuringFault.classificationKnown&&!gameDuringFault.game&&gameDuringFault.gameTargetPid==0,
+      "rule-fault-does-not-authorize-game-proof");
  for(unsigned i=0;i<30;++i)observe("c:\\apps\\unknown.exe");
  need(applicationRuleReads==beforeFaultReads,"unavailable-shared-rules-do-not-start-mouse-owned-disk-reads");applicationRulesFail=false;
  observe("c:\\apps\\unknown.exe");need(applicationRuleReads==beforeFaultReads,"rule-source-recovery-alone-does-not-trigger-mouse-polling");
@@ -982,6 +993,62 @@ int main(int argc,char** argv){try{
     need(focus("c:\\games\\title.exe")==game,"cached-image-and-fallback-publish-identical-context");
    }
    applicationImageIdentity.reset();
+   // Compare the already-folded path against the original general path.
+   const std::vector<std::wstring> names={L"",L"C:\\",L"D:/",L".EXE",L".exe.exe",
+    L"C:\\apps\\TITLE.EXE.EXE",L"C:/games\\EXPLICIT-Tool.ExE",L"Steam.EXE",L"RPCS3-Nightly.exe",
+    L"rpcs3.exe.exe",L"D:/apps/CK3.exe",L"E:/apps/AbC7.EXE",L"Z:/apps/\u00c9XAMPLE.EXE",
+    std::wstring(260,L'X')+L"/AbC0.ExE",L"C:/"+std::wstring(198,L'A')+L".EXE"};
+   for(const auto& image:names){
+    const auto executable=autoOverrideName(image);
+    const auto& catalog=ymcc::gameApplications::gameLibraries();
+    const auto original=ymcc::gameApplications::normalizeExecutableName(std::wstring(applicationFilename(image)));
+    need(manualMouseGameLibraryName(executable)==(std::find(catalog.begin(),catalog.end(),original)!=catalog.end()),
+         "manual-shared-name-still-matches-literal-library-entries-only");
+    Context observed;observed.identityKnown=true;observed.customRule=17;
+    const AutoOverrides overrides{true,42,{L"TITLE.EXE",L"C:/APPS/.EXE"},{L"title.exe",L"CK3.EXE",L".EXE"}};
+    const auto before=applyAutoOverrides(observed,image,overrides);
+    applyAutoOverrideName(observed,executable,!image.empty(),overrides);
+    need(observed==before,"manual-shared-name-preserves-original-unfolded-overrides");
+   }
+   for(const auto& raw:names){
+    std::wstring fullStorage,filenameStorage;
+    const auto oldImage=borrowFoldedMouseImage(raw,fullStorage);
+    const auto file=borrowFoldedMouseImage(applicationFilename(raw),filenameStorage);
+    need(foldedApplicationExecutable(file)==foldedForegroundExecutable(oldImage),"filename-only fold preserves Auto classification input");
+    const std::vector<std::wstring> targets={raw,std::wstring(oldImage),L"other/"+std::wstring(applicationFilename(raw)),
+     L"X"+raw,L"",raw+L".exe",L"C:/same/name.exe"};
+    for(const auto& path:targets)for(bool pidMatch:{false,true})for(bool birthMatch:{false,true}){
+     Context observed;observed.pid=17;observed.created=31;
+     GameContextRules rules;rules.targetPid=pidMatch?17:18;rules.targetCreated=birthMatch?31:32;rules.targetPath=path;
+     need(matchesGameTargetWithFoldedFilename(observed,raw,file,rules)==matchesGameTarget(observed,oldImage,rules),
+          "filename-only fold preserves full path and owner proof");
+    }
+   }
+   const std::vector<std::wstring> whitelist{L"",L"explicit-*",L"title.exe",L"abc?"};
+   const std::vector<std::wstring> configured{L"ck3",L"steam",L"rpcs3-*"};
+   const std::vector<std::wstring> noRules;
+   for(const auto& raw:names) for(bool known:{false,true}) for(bool created:{false,true})
+    for(bool target:{false,true}) for(bool hasRules:{false,true}){
+     Context observed;observed.identityKnown=known;observed.created=created?200:0;
+     const auto& allow=hasRules?whitelist:noRules;
+     const auto& games=hasRules?configured:noRules;
+     std::wstring foldStorage;
+     const auto after=classifyFoldedApplicationFacts(observed,borrowFoldedMouseImage(raw,foldStorage),allow,games,target);
+     const auto before=classifyApplicationFacts(observed,raw,allow,games,target);
+     need(after.applies==before.applies&&after.emulator==before.emulator&&after.gameLibrary==before.gameLibrary&&after.game==before.game,
+          "folded-classification-preserves-original-name-patterns-and-target-qualification");
+    }
+   for(const auto& raw:names) for(bool known:{false,true}) for(bool valid:{false,true}){
+    Context observed;observed.identityKnown=known;observed.customRule=17;
+    const AutoOverrides overrides{valid,42,{L"title.exe.exe",L"C:/APPS/.EXE"},{L"title.exe",L"CK3.EXE",L".EXE"}};
+    std::wstring storage;
+    const auto image=borrowFoldedMouseImage(raw,storage);
+    const auto before=applyAutoOverrides(observed,image,overrides);
+    applyAutoOverrideName(observed,foldedForegroundExecutable(image),!image.empty(),overrides);
+    need(observed==before,"shared-executable-preserves-custom-override-precedence-and-empty-image");
+   }
+   need(focus("C:\\games\\explicit-tool.EXE").game,"actual-fallback-classifies-mixed-case");
+   need(!focus("C:\\games\\title.exe.exe").game,"actual-target-rejects-different-full-path");
    const auto ordinary=focus("c:\\apps\\notepad.exe");
    need(!ordinary.game&&ordinary.applicationCategory=="ordinary"&&ordinary.foregroundClass=="FixtureWindow","ordinary-focus-preserves-identity-fields");
    need(focus("c:\\games\\explicit-tool.exe").game,"wildcard-whitelist-still-classifies");
@@ -1040,7 +1107,7 @@ int main(int argc,char** argv){try{
  }
  virtualDesktop.steam=true;
  need(std::string(decide(Mode::On,virtualDesktop).reason)=="steamdeck_managed","steam retains priority over desktop virtual owner");
- auto custom=desktop;custom.customRule=-1;
+ auto custom=desktop;custom.identityKnown=true;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(decide(Mode::On,custom).on,"manual-on-ignores-custom-blacklist");
  custom=full;custom.customRule=1;
@@ -1131,14 +1198,24 @@ int main(int argc,char** argv){try{
  move(desktop);need(until(on),"desktop-restores-after-game");
  move(unknown);std::this_thread::sleep_for(std::chrono::milliseconds(40));const auto duringGrace=runtime.set(Mode::Off);need(!duringGrace.value("on",true),"manual-off-interrupts-null-grace");
  move(desktop);runtime.set(Mode::Auto);need(until(on),"desktop-before-sustained-null");
+ const auto providerCommands=[&]{std::lock_guard lock(io);return starts+stops;};
+ const auto commandsBeforeNull=providerCommands();
  move(unknown);for(int i=0;i<12;i++){runtime.wake();std::this_thread::sleep_for(std::chrono::milliseconds(30));}
- need(until([&]{return !on()&&runtime.state().value("scene",std::string{})=="unknown";}),"null-event-storm-cannot-renew-grace-indefinitely");
+ need(until([&]{const auto state=runtime.state();return state.value("scene",std::string{})=="unknown"&&
+      !state.value("stateKnown",true)&&!state.value("pending",true);}),"null-event-storm-settles-policy-unknown");
+ need(on()&&providerCommands()==commandsBeforeNull,"expired-null-does-not-command-an-unverified-provider");
  move(desktop);runtime.set(Mode::On);need(until(on),"manual-on-before-sd-admission");
  move(sd);need(until([&]{return runtime.state().value("provider",std::string{})=="steam"&&!on();}),"sd-transition-releases-owned-mouse");need(!runtime.state().value("stateKnown",true),"sd-does-not-claim-steam-output-known");
  move(desktop);need(until(on),"leaving-sd-restores-selected-manual-mode");
- runtime.set(Mode::Off);move(desktop);runtime.set(Mode::Auto);move(unknown);need(until([&]{return !on()&&runtime.state().value("scene",std::string{})=="unknown";}),"unknown-foreground-disables");
+ runtime.set(Mode::Off);move(unknown);
+ const auto commandsBeforeCold=providerCommands();runtime.set(Mode::Auto);
+ need(until([&]{return !on()&&runtime.state().value("scene",std::string{})=="unknown";})&&
+      providerCommands()==commandsBeforeCold,"cold-null-focus-never-starts-or-releases-provider");
+ runtime.set(Mode::Off);
  // A same-HWND/PID identity change invalidates an old instance.
- auto recycled=desktop;recycled.created=999;move(desktop);move(recycled);need(until(on),"fresh-desktop-instance-qualifies");
+ auto recycled=desktop;recycled.created=999;move(desktop);move(recycled);
+ need(!on()&&runtime.current()==Mode::Off,"fresh-desktop-instance-does-not-override-manual-off");
+ runtime.set(Mode::Auto);need(until(on),"fresh-desktop-instance-qualifies-in-auto");
  // Off failure must remain visible and must never appear as a confirmed stop.
  {std::lock_guard lock(io);failStop=true;}
  const auto failed=runtime.set(Mode::Off);need(!failed.value("ok",true)&&failed.value("on",false),"failed-close-remains-on-with-error");

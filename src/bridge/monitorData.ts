@@ -34,7 +34,8 @@ import { decodeDisplayedFramerate } from './monitorControlFramerate';
 // 新 native + 旧前端 → native 默认继续写四文件（takeover 以 native 会话绑定，重载/恢复复位）；
 // 无 session 字段的过渡版快照 native ⇒ 仅按代际/序号单调校验（保守：回退即拒收，标注为兼容防护）。
 import { invoke, on } from './ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle } from './powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope,
+  type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { createMonitorControlFeed } from './monitorControlFeed';
 // Software configuration is exposed by the same YMCC monitor facade, with no sensor reader.
 export { subscribeMonitorTdpState } from './monitorAppliedTdp';
@@ -98,6 +99,7 @@ export interface MonitorHubDeps {
   invoke: (cmd: string, args?: object, options?: { timeoutMs?: number; signal?: AbortSignal }) => Promise<unknown>;
   readTextFile: (path: string, maxBytes?: number) => Promise<string>;
   now: () => number;
+  mutationPower?: {current:()=>SharedPowerLifecycleSnapshot|null;watch:(listener:()=>void)=>()=>void};
   /** 测试注入：默认全局 setTimeout/clearTimeout（仅用于有界收尾重试，不建高频轮询） */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -474,6 +476,19 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     );
   }
 
+  function currentMutationPermit(snapshot=deps.mutationPower?.current()??null){
+    const powerScope=sharedPowerWriteScope(snapshot),powerPublicationRevision=snapshot?.publicationRevision;
+    return powerScope&&!snapshot?.scopeReadbackPending&&powerPublicationRevision!==undefined&&
+      Number.isSafeInteger(powerPublicationRevision)&&powerPublicationRevision>0
+      ? {powerScope,powerPublicationRevision} : null;
+  }
+  const currentMutationKey=()=>{
+    const snapshot=deps.mutationPower?.current()??null;
+    return currentMutationPermit(snapshot)?sharedPowerOperationKey(snapshot):undefined;
+  };
+  const mutationAdmitted=()=>!deps.mutationPower||!!currentMutationPermit();
+  let mutationKey=currentMutationKey();
+  let releaseMutationPower:(()=>void)|undefined;
   function nextRetryAt(): number {
     const want = desired();
     const stopWork =
@@ -481,12 +496,14 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     const startWork = needsTopStart(want) || (want.fps && !confirmed.fps);
     const gates: number[] = [];
     if (stopWork) gates.push(stopRetryNextAt);
-    if (startWork) gates.push(startRetryNextAt);
+    if (startWork&&mutationAdmitted()) gates.push(startRetryNextAt);
     return gates.length ? Math.min(...gates) : 0;
   }
 
   function scheduleRetry(): void {
     if (!hasUnsettledWork()) return;
+    const want=desired();
+    if (!mutationAdmitted()&&!((!want.top&&(confirmed.top||pending.top))||(!want.fps&&(confirmed.fps||pending.fps)))) return;
     if (startBudget <= 0 && stopBudget <= 0) return;
     if (retryTimer !== null) return;
     const wait = Math.max(0, nextRetryAt() - deps.now());
@@ -604,6 +621,8 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
           continue; // 重算最新需求，旧意图不覆盖新意图
         }
         if (needStartTop || needStartFps) {
+          const permit=currentMutationPermit();
+          if (deps.mutationPower&&!permit){cancelRetry();break;}
           if (startBudget <= 0) break;
           if (deps.now() < startRetryNextAt) {
             scheduleRetry();
@@ -625,6 +644,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
             const res = (await deps.invoke('monitor.start', {
               top: needStartTop,
               fps: needStartFps,
+              ...permit,
               ...(explicitFileSystem ? { fileSystem: startFileSystem } : {}),
             })) as Record<string, unknown> | null;
             if (startSessionEpoch !== controlSessionEpoch) continue;
@@ -690,7 +710,8 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   // takeover：需 ok && cleaned、绑定发起时的会话与 relay epoch；迟到回执不得标记新会话。
   function maybeTakeover(): void {
     if (transport === 'files' || takeoverState === 'done' || takeoverInFlight) return;
-    if (takeoverBudget <= 0) return;
+    const permit=currentMutationPermit(),powerKey=currentMutationKey();
+    if (takeoverBudget <= 0 || (deps.mutationPower&&!permit)) return;
     takeoverInFlight = true;
     displayTakeoverNextAt = deps.now() + 1000; // Push retries also respect a request issued by read().
     attempts.takeover += 1;
@@ -698,15 +719,15 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     takeoverState = 'pending'; // 已发起未确认：不得当作 idle（更不得当作 done）
     const sessionAtIssue = expectedSession;
     const epochAtIssue = expectedRelayEpoch;
-    const args: Record<string, unknown> = {};
+    const args: Record<string, unknown> = {...permit};
     if (epochAtIssue !== null) args.epoch = epochAtIssue;
     void (async () => {
       try {
         const res = (await deps.invoke('monitor.takeover', args)) as Record<string, unknown> | null;
-        if (expectedSession !== sessionAtIssue || expectedRelayEpoch !== epochAtIssue) return; // 旧会话/旧 epoch
+        if (expectedSession !== sessionAtIssue || expectedRelayEpoch !== epochAtIssue || powerKey!==currentMutationKey()) return;
         takeoverState = res && res.ok === true && res.cleaned === true ? 'done' : 'pending';
       } catch {
-        if (expectedSession === sessionAtIssue && expectedRelayEpoch === epochAtIssue) {
+        if (expectedSession === sessionAtIssue && expectedRelayEpoch === epochAtIssue && powerKey===currentMutationKey()) {
           takeoverState = 'pending';
         }
       } finally {
@@ -1052,6 +1073,10 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
       // 未完成的接管声明随新意图恢复重试（已 done 则不重置）。
       if (takeoverState !== 'done') takeoverBudget = TAKEOVER_RETRY_BUDGET;
     }
+    if(!releaseMutationPower&&deps.mutationPower){
+      mutationKey=currentMutationKey();
+      releaseMutationPower=deps.mutationPower.watch(mutationPowerChanged);
+    }
     // Token replacement for identical demand must retain the retry deadline.
     void pump(isNewIntent ? 'intent' : 'poll');
     let released = false;
@@ -1061,6 +1086,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
       const cur = demands.get(owner);
       if (!cur || cur.token !== token) return; // 旧 disposer：不误停新订阅
       demands.delete(owner);
+      if(!demands.size){releaseMutationPower?.();releaseMutationPower=undefined;}
       // 释放=新意图：若曾发出未确认的 start，也必须推进幂等 stop（可能已真实执行）。
       startBudget = START_RETRY_BUDGET;
       stopBudget = STOP_RETRY_BUDGET;
@@ -1105,6 +1131,17 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
         now < displayTakeoverNextAt) return;
     maybeTakeover(); // Same five-attempt budget and single in-flight request.
   });
+  function mutationPowerChanged(){
+    const next=currentMutationKey();
+    if(next===mutationKey)return;
+    mutationKey=next;
+    cancelRetry();
+    if(next){
+      startBudget=START_RETRY_BUDGET;startRetryNextAt=0;
+      if(takeoverState!=='done'){takeoverBudget=TAKEOVER_RETRY_BUDGET;displayTakeoverNextAt=0;}
+    }
+    void pump('poll'); // Existing demand only; stops remain available while held.
+  }
   bindDisplayFloor?.({
     revision: () => stopFloorRevision,
     refresh: view => view ? applyStaleFloor(Object.isFrozen(view) ? structuredClone(view) : view) : null,
@@ -1171,6 +1208,8 @@ const productionHub = createMonitorDataHubOwner({
   invoke: (cmd, args, options) => invoke(cmd, args, options),
   readTextFile: (path, maxBytes) => fs.readTextFile(path, maxBytes),
   now: () => Date.now(),
+  mutationPower: {current:getSharedPowerLifecycle,watch:listener=>
+    onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true})},
 }, (copy, source) => { readDisplaySources.set(copy, source); }, floor => { productionDisplayFloor = floor; },
   acknowledge => { productionDisplayTakeover = acknowledge; });
 

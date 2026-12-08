@@ -23,7 +23,7 @@ RTSS 实际安装路径由进程路径、标准目录和卸载注册表探测，
 实际安装由 `native\rtss_client.h` 的 `nativeRtssPrepareOverlay()` 执行：
 
 - 从 YMCC 程序目录原始 DLL 复制，使用临时文件加原子替换。
-- **已加载且协议兼容的桥优先使用**：先对路径匹配的 RTSS 桥做 200ms 有界 Ping。成功后不比较/替换 DLL、不重写插件启用项；二进制哈希不同或更新源缺失都不阻断实时切换。文件维护延后至 RTSS 正常退出后的下一次准备/启动。
+- **已加载且协议兼容的桥优先使用**：对路径匹配的 RTSS 检查 200ms 有界 Ping 和 scoped V2 能力。兼容时不替换 DLL、不重写插件启用项；若同一插件目录缺少正确的 `YMCCOverlayBridge.native`，按部署权限原子补齐 YMCC 实际程序路径。同一锚点不反复写入。旧桥不接受新的实时操作，DLL 维护等到 RTSS 下次正常启动。
 - RTSS 未加载桥时才安装/更新 DLL；相同内容不重复替换，不会强制卸载正在使用的插件。
 - 真正安装失败返回错误码和目标路径；桥不响应或协议不兼容有独立错误，不会当成文件占用。
 - 为四种布局补齐缺失的 `.ovl`，不覆盖已存在的用户编辑模板。
@@ -43,11 +43,17 @@ RTSS 进程存在而模板桥仍未出现时，只在本次显式切换中等待
 
 YMCC 启动 RTSS 时将已经解析的目录通过 -RtssDirectory 传给既有启动脚本，避免多份 RTSS 安装之间的二次发现不一致。
 
-模板切换通过 RTSS 中的桥调用官方 `PostOverlayMessage("Load", "", layout)`，等待完整 rebuild 后的完成应答，再保存 Layout；模板切换本身不重启 YMCC/RTSS。
+模板切换通过 RTSS 中的桥调用官方 `PostOverlayMessage("Load", "", layout)`，在插件自身 FIFO 边界后尝试保存 Layout；模板切换本身不重启 YMCC/RTSS。V2 请求由 Native 在原 IPC 入队许可下绑定同会话的目标 RTSS 进程，桥按固定的安装锚点验证实际 Native 进程的同用户、文件身份，并向已有共享电源管道做一次有界导入。此后在阴影、模板、OSD SDK 和配置写入前查同一个不可复活的撤权事件，不再做管道等待。无权的 V1 写操作不会执行。
 
-使用自定义监控或关闭监控时，YMCC 先关闭 `Profiles/Global` 的 `[OSD] EnableOSD` 和 `Profiles/Config` 的 `[Shared] Flags` 中的 OSD 显示位，再用 `Empty.ovl` 清理旧布局。RTSS 运行时通过现有插件和 SDK 切换显示位并读回；未启动时只在配置中改这一个位，不启动 RTSS。切回 RTSS 监控时，目标模板确认加载后才开启两层开关。RTSS 锁帧、游戏检测配置和 HWiNFO 采集不变。
+SDK 调用已返回、配置已写入和实际显示是三件事。撤权后已下发的 SDK 调用不能保证撤回；只用同一次请求的只读回执报告已知事实，不授予下一步权限，不自动重发。
 
-YMCC 自定义监控不启动锁帧后台，HUD 不使用 RTSS FPS 或 RTSS 帧时间兜底；帧率上限设置与实测帧率不同。RTSS 锁帧仍可独立使用。`PowerControl/RTSS-InjectionBlacklist.ps1` 仅管理尼尔两个 EXE 的 RTSS 单游戏检测开关，不进入 YMCC 的游戏识别和黑名单链路，不改 RTSS 全局检测和其他游戏的 profile。禁止注入也会让该游戏失去 RTSS 锁帧。磁盘读回和 SDK 重载回执不证明已运行的进程卸载了钩子；用新启动的游戏验证，不在游戏内重启 RTSS。
+使用自定义监控或关闭监控时，YMCC 先关闭 `Profiles/Global` 的 `[OSD] EnableOSD` 和 `Profiles/Config` 的 `[Shared] Flags` 中的 OSD 显示位，再用 `Empty.ovl` 清理旧布局。RTSS 运行时通过现有插件和 SDK 切换显示位并读回；未启动时只在配置中改这一个位，不启动 RTSS。切回 RTSS 监控时，目标模板确认加载后才开启两层开关。先保存 Global 的 `EnableOSD=1`，再由正在运行的 x86 RTSS 插件通过 SDK 应用并读回 `EnableOSD`；之后用原 `ShowOsd` 开启显示位并通知 RTSS 界面刷新。应用 OSD 支持不调用 `SaveProfile`，不改写锁帧值。不向旧桥降级发送无睡眠许可的 OSD 命令。新版桥无可信 Native 锚点或许可已撤时停止该次操作。RTSS 锁帧、游戏检测配置和 HWiNFO 采集不变。
+
+YMCC 自定义监控不启动锁帧后台，HUD 不使用 RTSS FPS 或 RTSS 帧时间兜底；帧率上限设置与实测帧率不同。RTSS 锁帧仍可独立使用。`PowerControl/RTSS-InjectionBlacklist.ps1` 仅管理尼尔两个 EXE 的 RTSS 单游戏检测开关，不进入 YMCC 的游戏识别和黑名单链路，不改 RTSS 全局检测和其他游戏的 profile。排除规则由 RTSS 启动和启用 OSD 的路径维护；锁帧滑块不执行或等待排除维护，不读写这两个游戏配置。禁止注入也会让该游戏失去 RTSS 锁帧。磁盘读回和 SDK 重载回执不证明已运行的进程卸载了钩子；用新启动的游戏验证，不在游戏内重启 RTSS。
+
+排除规则写盘和实时下发分开确认。实时开启监控时，部分写入、脚本超时、离线保存以及 RTSS 同目录同 PID 换代，都不会被当成已下发；必须有该宿主的 SDK 重载回执才跳过额外重载。暖路径只在已有请求中检查两个专属配置，不靠定时轮询；缺失、漂移或格式不明确才重新调用脚本。关闭 OSD 不依赖排除规则写入。脚本 `-InstallOnly` 只准备磁盘；对已在运行的同目录宿主，启动脚本通过有界的 `RTSS-ReloadProfiles.ps1` 调用原 x64 助手，不杀游戏或重启 RTSS。
+
+锁帧仍按 0.0.45 的边界：设置库改动不等于实时下发；已匹配的 Global 可以跳过重写，但生效侧的显式请求仍要走 `LoadProfile("")` → `UpdateProfiles()`，不调用 `SaveProfile`。Global 写入保留 Windows 配置编码，并在发现其他写入者已改过原文时拒绝覆盖。旧 FPS 脚本也只在原子写入／读回和独立下发都完成后返回成功。SDK 回执不等于测得实际游戏帧率。锁帧下发后，针对已实测的 RTSS 7.3.8.28315，独立助手只向同安装目录的 RTSS 宿主发送 SDK `SaveProfile` 路径所用的 Global profile-saved 通知，请它重新读取 Global，不调用 `SaveProfile` 本身，也不依赖 OSD 插件。通知不受支持、窗口不存在或未响应都不撤销已完成的锁帧下发；消息送达不代表已读回界面数字。
 
 已经加载旧桥的 RTSS 不热替换；如果收到插件版本过旧提示，退出游戏后通过 YMCC 重新启动 RTSS，让启动脚本装入新桥。不需要手工复制整套 RTSS 配置。
 

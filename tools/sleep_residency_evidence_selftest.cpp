@@ -24,7 +24,7 @@ static void check(bool ok, const std::string& name) {
 }
 static std::vector<std::pair<std::string, json>> captured;
 static unsigned long long testPowerGeneration=771;
-static unsigned long long currentPowerGeneration() { return testPowerGeneration; }
+[[maybe_unused]] static unsigned long long currentPowerGeneration() { return testPowerGeneration; }
 static std::string sgFormatFactFileTime(unsigned long long) { return "fixture-original-event-time"; }
 static void (*runtimeFactObserver)(const char*,const json&)=nullptr;
 static void sgRecordFact(const char* event, const json& details) { captured.emplace_back(event, details);if(runtimeFactObserver)runtimeFactObserver(event,details); }

@@ -67,9 +67,27 @@ struct EmptyGameProof {
 };
 inline const char* name(Mode m){return m==Mode::Auto?"auto":m==Mode::On?"on":"off";}
 inline Mode mode(const std::string& s){return s=="auto"?Mode::Auto:s=="on"?Mode::On:Mode::Off;}
+// The process image already lives in an immutable ForegroundImageIdentity.
+// Context copies share only the text value, never a process/window handle.
+class ForegroundImageText {
+ std::shared_ptr<const std::string> image_;
+public:
+ void share(std::shared_ptr<const std::string> image) noexcept {image_=std::move(image);}
+ ForegroundImageText& operator=(std::string image){
+  share(image.empty()?nullptr:std::make_shared<const std::string>(std::move(image)));return *this;
+ }
+ const std::string& get()const noexcept{
+  static const std::string empty;
+  return image_?*image_:empty;
+ }
+ bool empty()const noexcept{return !image_||image_->empty();}
+ void clear()noexcept{image_.reset();}
+ bool operator==(const ForegroundImageText& other)const noexcept{return image_==other.image_||get()==other.get();}
+};
 struct Context {
  std::uintptr_t window=0;std::uint32_t pid=0;std::uint64_t created=0;bool desktop=false,ymcc=false,steam=false;
- std::string foregroundImage,foregroundClass;
+ ForegroundImageText foregroundImage;
+ std::string foregroundClass;
  bool identityKnown=false,classificationKnown=false,game=false,emulator=false,gameLibrary=false;
  std::uint64_t rulesEpoch=0;std::uint32_t gameTargetPid=0;
  std::string applicationCategory,gameObservation;
@@ -561,7 +579,7 @@ class Runtime {
   if(fresh){result["backendReadbackFresh"]=true;result["backendObservedAt"]=wall();}
   result["mode"]=name(m);result["scene"]=d.scene;result["policyReason"]=d.reason;result["requestedOn"]=d.on;result["foregroundPid"]=context.pid;
   result["foregroundCreated"]=std::to_string(context.created);result["foregroundWindow"]=std::to_string(context.window);result["pending"]=false;
-  result["foregroundImage"]=context.foregroundImage;result["foregroundClass"]=context.foregroundClass;
+  result["foregroundImage"]=context.foregroundImage.get();result["foregroundClass"]=context.foregroundClass;
   result["foregroundTransientGraceMs"]=ForegroundTransientGraceMs;
   result["foregroundCategory"]=context.applicationCategory;result["gameObservation"]=context.gameObservation;
   result["classificationRulesEpoch"]=context.rulesEpoch;result["gameTargetPid"]=context.gameTargetPid;

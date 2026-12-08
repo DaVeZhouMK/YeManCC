@@ -1,0 +1,75 @@
+#define NOMINMAX
+#include <atomic>
+#include <functional>
+#include <fstream>
+#include <unordered_set>
+#include "sleep_power_revocation.h"
+#include "monitor_hwinfo_manager.h"
+using json=nlohmann::json;
+using IpcFn=std::function<json(const json&)>;
+static int g_asyncMode=0;
+static std::atomic<bool> g_monitorHWiNFOManagementPending{false};
+static std::atomic<unsigned long long> g_monitorHWiNFODemandGeneration{1};
+static bool monitorHWiNFODemandActive(){return true;}
+static bool monitorHWiNFOCancelled(){return false;}
+static std::wstring POWER_CONTROL_DIR=L"G:/inert/PowerControl";
+static unsigned calls=0;
+static bool fail=false;
+static std::function<void()> step;
+static ymcc::hwinfo::Request seen;
+static ymcc::sleeppower::SharedPowerV1 power;
+static ymcc::sleeppower::RevocationMirrors mirrors;
+static int __cdecl readPower(ymcc::sleeppower::SharedPowerV1* p,std::uint32_t bytes){if(bytes!=sizeof(*p))return 0;*p=power;return 1;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::capturePower(readPower,p);}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::powerCurrent(readPower,p);}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return mirrors.observe(readPower,p);}
+static void appendNativeLifecycleLog(const char*,const json&){}
+static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
+namespace ymcc::hwinfo {
+static Result fixtureRun(Request request,std::function<bool()> cancelled,bool,const sleeppower::RevocationMirrors::Registration* =nullptr){
+    ++calls;seen=std::move(request);
+    if(fail)throw std::runtime_error("fixture");
+    if(step)step();
+    if(cancelled())return {15,false,ERROR_CANCELLED,"fixture cancelled",{}};
+    return {};
+}
+}
+// MANAGER_SCOPE
+#define run fixtureRun
+// MANAGER_BODY
+#undef run
+// REQUEST_BINDING
+static std::pair<std::string,IpcFn> registered;
+static void ipc_on(const std::string& key,IpcFn fn){registered={key,std::move(fn)};}
+static struct {int family=0;} g_machineIdentity;
+static std::string ymccFamilyName(int){return {};}
+// ASYNC_PREDICATE
+static IpcFn bind(){const auto* it=&registered;const auto& cmd=it->first;
+// SELECT
+    return fn;
+}
+int main(int argc,char** argv){
+    if(argc!=2)return 2;
+// REGISTER
+    bool ok=true;json checks=json::array();
+    const auto check=[&](const char* n,bool good){checks.push_back({{"name",n},{"ok",good}});ok&=good;};
+    const auto ready=[](){power.phase=0;power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;};
+    power.generation=1;power.publicationRevision=1;ready();
+    for(const int mode:{0,1,2}){g_asyncMode=mode;check("management stays off UI for every async mode",ipc_cmd_async("monitor.hwinfo.manage"));}
+    auto r=bind()(json::object());check("default request uses native start with retained period",r["ok"]==true&&calls==1&&!seen.restart&&seen.period==0&&!g_monitorHWiNFOManagementPending);
+    r=bind()({{"mode","restart"},{"periodMs",1500},{"executable","C:/portable/HWiNFO64.exe"}});check("explicit request reaches native transaction exactly",r["ok"]==true&&calls==2&&seen.restart&&seen.period==1500&&seen.executable==L"C:/portable/HWiNFO64.exe"&&!g_monitorHWiNFOManagementPending);
+    g_monitorHWiNFOManagementPending=true;r=bind()(json::object());check("overlapping request returns busy without starting another transaction",r["code"]==11&&calls==2&&g_monitorHWiNFOManagementPending);g_monitorHWiNFOManagementPending=false;
+    for(const auto& malformed:json::array({json{{"mode","bad"}},json{{"periodMs",999}},json{{"periodMs",3001}},json{{"periodMs",-1}},json{{"periodMs",1500.1}},json{{"periodMs","1500"}},json{{"periodMs",true}},json{{"executable",42}}})){
+        bool rejected=false;try{bind()(malformed);}catch(...){rejected=true;}check("malformed request is rejected before management",rejected&&!g_monitorHWiNFOManagementPending&&calls==2);
+    }
+    fail=true;bool thrown=false;try{bind()(json::object());}catch(...){thrown=true;}fail=false;check("transaction exception releases the application guard",thrown&&!g_monitorHWiNFOManagementPending);
+    auto before=calls;auto old=bind();++power.generation;mirrors.revoke();r=old({{"_nativeMonitorPower",{{"powerScope",json::array({power.generation,0,0})}}}});check("new Ready cannot grant an old request",r["code"]==15&&calls==before&&!g_monitorHWiNFOManagementPending);
+    before=calls;power.phase=2;old=bind();ready();r=old(json::object());check("closed ingress cannot borrow later Ready",r["code"]==15&&calls==before);
+    before=calls;old=bind();mirrors.revoke();r=old(json::object());check("sticky revoke with identical public fields",r["code"]==15&&calls==before);
+    before=calls;r=registered.second({{"_nativeMonitorPower",{{"powerPublicationRevision",power.publicationRevision}}}});check("direct registry invocation grants no permit",r["code"]==15&&calls==before);
+    before=calls;old=bind();++power.publicationRevision;r=old(json::object());check("diagnostic-only revision preserves work",r["ok"]==true&&calls==before+1);
+    step=[]{mirrors.revoke();};r=bind()(json::object());step={};check("registered permit stays revoked during producer work",r["code"]==15&&!g_monitorHWiNFOManagementPending);
+    r=bind()(json::object());check("fresh ingress works after previous retirement",r["ok"]==true&&!g_monitorHWiNFOManagementPending);
+    std::ofstream(argv[1])<<json({{"ok",ok},{"checks",checks},{"scope","Production IPC binding, manager and revocation registration; producer operations are inert."}}).dump(2);
+    return ok?0:1;
+}

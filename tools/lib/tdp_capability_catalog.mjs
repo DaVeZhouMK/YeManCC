@@ -3,6 +3,20 @@ import {createHash} from 'node:crypto';
 const sha=text=>createHash('sha256').update(text).digest('hex');
 const need=(ok,code)=>{if(!ok)throw Error('TDP_CATALOG_'+code);};
 const quote=JSON.stringify;
+const upstreamTag='26.3.2', upstreamCommit='c6fa1825d0c621099f94be1ae04ce65c3fa4cc86';
+function verifyUpstreamSource(source){
+ need(source?.tag===upstreamTag&&source.commit===upstreamCommit&&source.repository==='https://github.com/JamesCJ60/Universal-x86-Tuning-Utility','UPSTREAM_GIT_IDENTITY');
+ const paths=['Scripts/Family.cs','Scripts/AMD Backend/RyzenSmu.cs','Scripts/Intel Backend/Intel_Management.cs','Scripts/Intel Backend/IntelRegisterTuning.cs','Scripts/Intel Backend/IntelPawnIO.cs','Scripts/Intel Backend/IntelTuningCommands.cs','Services/PresetCommandBuilder.cs','Scripts/RyzenAdj_To_UXTU.cs','Assets/AMD/PawnIO/RyzenSMU.bin','Assets/Intel/PawnIO/IntelMSR.bin','LICENSE'];
+ const files=source.upstreamFiles;
+ need(Array.isArray(files)&&files.length===paths.length,'UPSTREAM_SNAPSHOT_MEMBERSHIP');
+ return Object.fromEntries(paths.map(path=>{
+  const row=files.find(f=>f.path===path), name=path.split('/').at(-1), snapshot=(name.endsWith('.bin')?'modules/':'')+name;
+  need(row?.snapshot===snapshot,'UPSTREAM_SNAPSHOT_PATH:'+path);
+  const bytes=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-'+upstreamTag+'/'+snapshot,import.meta.url));
+  need(row.bytes===bytes.length&&row.sha256===sha(bytes),'UPSTREAM_SOURCE_IDENTITY:'+path);
+  return [name,bytes.toString('utf8')];
+ }));
+}
 function python(value,key='') {
  if(value===null)return 'None';
  if(typeof value==='boolean')return value?'True':'False';
@@ -14,11 +28,7 @@ function python(value,key='') {
  }
  return '{\n'+Object.entries(value).map(([k,v])=>'    '+quote(k)+': '+python(v,k)+',').join('\n')+'\n}';
 }
-function validateUpstreamRecipes(p){
- const bytes=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-26.3.1/RyzenSmu.cs',import.meta.url));
- const identity=p.source?.upstreamFiles?.find(f=>f.path==='Scripts/AMD Backend/RyzenSmu.cs');
- need(identity?.sha256===sha(bytes),'UPSTREAM_SOURCE_IDENTITY');
- const source=bytes.toString('utf8');
+function validateUpstreamRecipes(p,source){
  const sockets={FAM_APU_FT5_FP5:'Socket_FT5_FP5_AM4',FAM_APU_FP6:'Socket_FP6_AM4',FAM_APU_FT6_OLD:'Socket_FT6_FP7_FP8',FAM_APU_FT6_NEW:'Socket_FT6_FP7_FP8',FAM_APU_FT6_NEW_GENERIC:'Socket_FT6_FP7_FP8',FAM_APU_VANGOGH:'Socket_FF3',FAM_DESKTOP_AM4_V1:'Socket_AM4_V1',FAM_DESKTOP_AM4_V2:'Socket_AM4_V2',FAM_DESKTOP_AM5:'Socket_AM5_V1',FAM_DRAGON_FIRE:'Socket_AM5_V1',FAM_HSMP_FP10_AM5:'Socket_FP10_AM5'};
  const encode=rows=>JSON.stringify([...new Set(rows.map(r=>JSON.stringify(r)))].sort());
  for(const [name,r] of Object.entries(p.familyRecipes)){
@@ -61,10 +71,8 @@ function validateUpstreamRecipes(p){
    }else need(r.co_commands.length===0,'UNSUPPORTED_CPU_CO_CANDIDATES:'+name);
  }
 }
-function validateCpuIdentities(p){
- const bytes=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-26.3.1/Family.cs',import.meta.url));
- need(p.source.upstreamFiles.find(f=>f.path==='Scripts/Family.cs')?.sha256===sha(bytes),'UPSTREAM_CPU_IDENTITY_SOURCE');
- const text=bytes.toString('utf8'),expected=[];
+function validateCpuIdentities(p,text,smu){
+ const expected=[];
  for(const family of [23,25,26]){
   const start=text.indexOf('if (CPUFamily == '+family+')');need(start>=0,'UPSTREAM_CPU_FAMILY');
   const open=text.indexOf('{',start);let end=open+1,depth=1;
@@ -78,7 +86,6 @@ function validateCpuIdentities(p){
    expected.push({family,models,upstreamFamily:m[2],...(names.length?{nameContainsAny:names}:{})});
   }
  }
- const smu=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-26.3.1/RyzenSmu.cs',import.meta.url),'utf8');
  const socketByFamily=new Map();
  for(const m of smu.matchAll(/if \(([^\n]+)\) (Socket_\w+)\(\);/g))for(const name of m[1].matchAll(/Family\.RyzenFamily\.(\w+)/g))socketByFamily.set(name[1],m[2]);
  const sockets={FAM_DESKTOP_AM5:'Socket_AM5_V1',FAM_DRAGON_FIRE:'Socket_AM5_V1',FAM_DESKTOP_AM4_V1:'Socket_AM4_V1',FAM_DESKTOP_AM4_V2:'Socket_AM4_V2',FAM_APU_FT5_FP5:'Socket_FT5_FP5_AM4',FAM_APU_FP6:'Socket_FP6_AM4',FAM_APU_VANGOGH:'Socket_FF3',FAM_APU_FT6_NEW:'Socket_FT6_FP7_FP8',FAM_APU_FT6_NEW_GENERIC:'Socket_FT6_FP7_FP8',FAM_APU_FT6_OLD:'Socket_FT6_FP7_FP8',FAM_HSMP_FP10_AM5:'Socket_FP10_AM5'};
@@ -88,31 +95,35 @@ function validateCpuIdentities(p){
  const key=x=>JSON.stringify([x.family,x.models,x.upstreamFamily,x.nameContainsAny??[]]);
  need(actual.every((x,i)=>key(x)===key(expected[i])&&Object.hasOwn(p.familyRecipes,x.recipe)),'UPSTREAM_CPU_IDENTITY_RULES');
 }
-function validateCpuOffsetProducer(p){
- const read=(file,upstream)=>{const bytes=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-26.3.1/'+file,import.meta.url));need(p.source.upstreamFiles.find(f=>f.path===upstream)?.sha256===sha(bytes),'UPSTREAM_CO_PRODUCER_SOURCE:'+file);return bytes.toString('utf8');};
- const main=read('MainWindow.xaml.cs','Views/Windows/MainWindow.xaml.cs');
- const presets=read('CustomPresets.xaml.cs','Views/Pages/CustomPresets.xaml.cs');
- const translator=read('RyzenAdj_To_UXTU.cs','Scripts/RyzenAdj_To_UXTU.cs');
- need(main.includes('private static uint EncodeCurveOptimiserOffset(int offset)')&&main.includes('return 0x100000u - (uint)magnitude;')&&presets.includes('--set-coall={Convert.ToUInt32(0x100000 - (uint)(-1 * (int)nudAllCO.Value))}'),'UPSTREAM_CO_NEGATIVE_SIGNED20');
+function validateCpuOffsetProducer(p,presets,translator){
+ need(presets.includes('--set-coall={Convert.ToUInt32(0x100000 - (uint)(-1 * (int)state.AllCO))}')&&presets.includes('if (state.AllCO < 0)'),'UPSTREAM_CO_NEGATIVE_SIGNED20');
  need(translator.includes('ryzenAdjCommandValue = ConvertHsmpPsmMargin(ryzenAdjCommandValue);')&&translator.includes('(value & 0x80000) != 0')&&translator.includes('(int)value - 0x100000')&&translator.includes('unchecked((ushort)(short)Math.Clamp(margin, short.MinValue, short.MaxValue))'),'UPSTREAM_HSMP_CO_SIGNED16');
  need(p.voltageOffset.amd.encodingProducer?.nonHsmp==='u20'&&p.voltageOffset.amd.encodingProducer?.hsmp==='u16'&&p.voltageOffset.amd.encodingProducer?.scope==='YMCC static all-core CPU offset only','CPU_CO_ENCODING_PRODUCER_DECLARATION');
  for(const [name,r] of Object.entries(p.familyRecipes))if(r.co_supported)need(r.co_enc===(r.co_transport==='hsmp'?'u16':'u20'),'CPU_CO_ENCODING_PRODUCER:'+name);
 }
 export function validateTdpPolicy(p,catalog){
- validateCpuOffsetProducer(p);
- need(p?.schemaVersion===1&&p.libraryId==='ymcc.uxtu.tdp'&&p.version==='26.3.1','POLICY_SCHEMA');
+ need(p?.schemaVersion===1&&p.libraryId==='ymcc.uxtu.tdp'&&p.version===upstreamTag,'POLICY_SCHEMA');
+ const upstream=verifyUpstreamSource(p.source);
+ validateCpuOffsetProducer(p,upstream['PresetCommandBuilder.cs'],upstream['RyzenAdj_To_UXTU.cs']);
  need(p.activation?.tdp===true&&p.activation.coreSwitch===false&&p.activation.voltageScheduling===false,'ACTIVATION_BOUNDARY');
  need(p.ccdControl?.operation==='process_affinity'&&p.ccdControl.effectScope==='global_process_affinity_by_l3_domain'&&p.ccdControl.mechanism==='SetProcessAffinityMask'&&p.ccdControl.topologySource==='windows_relation_cache_l3'&&p.ccdControl.minimumDomains===2&&p.ccdControl.physicalCcdPowerOff===false&&p.ccdControl.activation===true,'CCD_DECLARATION');
  need(p.voltageOffset?.operation==='static_offset'&&p.voltageOffset.activation===true,'VOLTAGE_OFFSET_DECLARATION');
  const intelBytes=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-26.3.1/Intel_Management.cs',import.meta.url));
- need(p.source.upstreamFiles.find(f=>f.path==='Scripts/Intel Backend/Intel_Management.cs')?.sha256===sha(intelBytes),'UPSTREAM_INTEL_SOURCE_IDENTITY');
+ const legacy=p.source.retainedIntelDirectWrite;
+ need(legacy?.tag==='26.3.1'&&legacy.commit==='f0782658fe732acf9ee65722c8222c78421f3d1c'&&legacy.path==='Scripts/Intel Backend/Intel_Management.cs'&&legacy.snapshot==='Intel_Management.cs'&&legacy.bytes===intelBytes.length&&legacy.sha256===sha(intelBytes),'UPSTREAM_INTEL_SOURCE_IDENTITY');
  const intel=intelBytes.toString('utf8'),ic=p.intelCpuCapabilities;
+ const registers=upstream['IntelRegisterTuning.cs'];
+ const packageBody=registers.slice(registers.indexOf('internal void SetPackageLimits('),registers.indexOf('internal int[] ReadRatios('));
+ const rawMax=packageBody.match(/if \(raw > (0x[0-9A-F]+)\)/)?.[1];
+ need(rawMax&&ic?.tdp?.rawPowerFieldMaximum===Number(rawMax)&&Number(rawMax)===0x7fff&&packageBody.includes('1UL << (int)(read(RaplUnits) & 0xF)')&&packageBody.includes('Update(PackageLimit, current, mask, data)'),'UPSTREAM_INTEL_RAPL_REPRESENTABILITY');
+ const offsetBody=registers.slice(registers.indexOf('internal void SetDomainOffset('),registers.indexOf('internal void SetGraphicsRatio('));
+ need(offsetBody.includes('Mailbox(0x10, domain, 0)')&&offsetBody.includes('Mailbox(0x11, domain, 0, (current & ~OffsetMask) | expected)')&&offsetBody.includes('VerifyOffset(domain, 0, expected)')&&p.source.intelVoltageComparison?.admission==='source-reviewed-not-activated','UPSTREAM_INTEL_OFFSET_COMPATIBILITY');
  need(intel.includes('public static void changeVoltageOffset(int value, int voltagePlane)')&&intel.includes('0 => 0x80000011UL')&&intel.includes('2 => 0x80000211UL')&&intel.includes('intelPawnIO!.WriteMsr(0x150, msrValue)'),'UPSTREAM_INTEL_CPU_PLANES_AND_WRITE');
  need(ic?.admission==='cpu_identity_and_runtime_channel'&&ic.vendor==='Intel'&&ic.familyModelRequired===true&&ic.modelNames==='diagnostics_only'&&ic.tdp?.candidate===true&&ic.tdp.mechanism==='package_rapl_msr_0x610'&&ic.voltage?.candidate===true&&JSON.stringify(ic.voltage.planes)==='["core","cache"]'&&ic.voltage.mechanism==='fivr_msr_0x150'&&ic.hardwareAcceptance===false,'INTEL_CPU_CANDIDATE_ADMISSION');
  need(p.manualControls?.mode==='explicit_settings_apply'&&p.manualControls.restoreSavedOnStartup===false&&p.manualControls.automaticReapply===false&&p.manualControls.physicalCcdPowerOff===false&&JSON.stringify(p.manualControls.voltageConsumerPlanes)==='["core","cache"]','MANUAL_CONTROL_BOUNDARY');
  // Fixed upstream continues after every non-OK. YMCC admits only typed FE/FF
  // for this same-value static setter. Raw FAILED can also be transport/mutex.
- const amdSource=fs.readFileSync(new URL('../../capabilities/upstream/uxtu-26.3.1/RyzenSmu.cs',import.meta.url),'utf8');
+ const amdSource=upstream['RyzenSmu.cs'];
  need(amdSource.includes('var originalArguments = (uint[])args.Clone();')&&amdSource.includes('Array.Copy(originalArguments, args, originalArguments.Length);')&&amdSource.includes('if (status == Status.OK)')&&amdSource.includes('if (status != Status.UNKNOWN_CMD)')&&/FAILED\s*=\s*0xFF/.test(amdSource)&&/UNKNOWN_CMD\s*=\s*0xFE/.test(amdSource),'UPSTREAM_CPU_CO_STATUS_CONTRACT');
  const cs=p.voltageOffset.amd?.candidateSelection;
  need(cs?.recipeField==='co_commands'&&JSON.stringify(cs.primaryFields)==='["co_transport","coall"]'&&cs.order==='existing-primary-then-upstream'&&cs.retryOnly?.origin==='firmware_response'&&JSON.stringify(cs.retryOnly.mailboxStatuses)==='[254,255]'&&!Object.hasOwn(cs.retryOnly,'mailboxStatus')&&cs.stopOnSuccess===true&&cs.retryOnTransportFailure===false&&cs.retryOnUnknownResult===false&&cs.eachCandidateAtMostOnce===true&&cs.originalArgumentsPerAttempt===true&&cs.hardwareAcceptanceFromDeclaration===false,'CPU_CO_CANDIDATE_EXECUTION_CONTRACT');
@@ -136,8 +147,12 @@ export function validateTdpPolicy(p,catalog){
  for(const name of p.familyOrder){const r=p.familyRecipes[name];need(/^FAM_[A-Z0-9_]+$/.test(name)&&typeof r.tag==='string'&&r.allow_legacy_fallback===false,'FAMILY_DECLARATION');}
  need(p.moduleCandidates.length===3&&new Set(p.moduleCandidates.map(m=>m.name)).size===3&&p.moduleCandidates.every(m=>/^[a-f0-9]{64}$/.test(m.sha256)&&Number.isSafeInteger(m.bytes)&&m.bytes>0),'MODULE_IDENTITY');
  need(p.moduleCandidates.every(m=>['RyzenSMU.bin','IntelMSR.bin','AMDFamily17.bin'].includes(m.name)),'MODULE_NAMES');
- validateUpstreamRecipes(p);
- validateCpuIdentities(p);
+ for(const name of ['RyzenSMU.bin','IntelMSR.bin']){
+  const row=p.source.upstreamFiles.find(f=>f.snapshot==='modules/'+name), candidate=p.moduleCandidates.find(m=>m.name===name);
+  need(candidate?.sourceOnlyCandidatePath==='capabilities/upstream/uxtu-'+upstreamTag+'/'+row.snapshot&&candidate.sha256===row.sha256&&candidate.bytes===row.bytes&&candidate.runtimeActivation==='DEFERRED_USER_SCOPE'&&candidate.runtimeSha256===candidate.previousSha256,'DEFERRED_UPSTREAM_MODULE:'+name);
+ }
+ validateUpstreamRecipes(p,amdSource);
+ validateCpuIdentities(p,upstream['Family.cs'],amdSource);
  return p;
 }
 function validateYmccStrixHalo(p){
@@ -162,7 +177,7 @@ export function tdpDomain(catalog,policy){
   consumers:{native:'native/main.cpp::tdpExecutionCapability',helper:'PowerControl/pawnio/YeManTdpCtl.py::_AMD_FAMILIES',frontend:'src/bridge/yeman.ts::getTdpExecutionCapability',manualCcd:'native/main.cpp::cpu.topology/cpu.setCcdMode',manualCpuOffset:'PowerControl/pawnio/YeManTdpCtl.py::amd_uv_set_with/intel_uv_set_pawn'},
   dispatch:'existing-engine-owners-generation-and-write-gates-retained',applyHcDeclaredLimits:false,
   machineMaximumKnown:false,activation:policy.activation,hardwareAcceptance:false,workingRoutesPreserved:true,newModulesActivated:false,deferredCapabilities:policy.deferredCapabilities,
-  ccdControl:policy.ccdControl,voltageOffset:policy.voltageOffset,manualControls:policy.manualControls,ymccCompatibility:policy.ymccCompatibility};
+  intelTdp:policy.intelCpuCapabilities.tdp,ccdControl:policy.ccdControl,voltageOffset:policy.voltageOffset,manualControls:policy.manualControls,ymccCompatibility:policy.ymccCompatibility};
 }
 export function buildTdpArtifacts({catalog,policy,helper}){
  const metadata=tdpDomain(catalog,policy),digest=metadata.policySha256;

@@ -1,5 +1,6 @@
 #pragma once
 #include "monitor_hwinfo_transaction.h"
+#include "monitor_hwinfo_elevated_power.h"
 #include "process_basic_candidates.h"
 #include "monitor_hwinfo_config_commit.h"
 #include <filesystem>
@@ -65,14 +66,23 @@ inline std::string sha256(const std::wstring&p,std::uint64_t expectedBytes=0){
     if(expectedBytes&&static_cast<std::uint64_t>(size.QuadPart)!=expectedBytes)return {};
     unsigned char buffer[65536];DWORD got=0;for(;;){if(!ReadFile(f.h,buffer,sizeof(buffer),&got,nullptr))winFail(8,"HWiNFO image hash read failed");if(!got)break;if(!CryptHashData(hash,buffer,got,0))winFail(8,"HWiNFO image hash failed");}unsigned char digest[32]{};DWORD length=32;if(!CryptGetHashParam(hash,HP_HASHVAL,digest,&length,0)||length!=32)winFail(8,"HWiNFO hash result unavailable");constexpr char hex[]="0123456789abcdef";std::string out;out.reserve(64);for(auto c:digest){out+=hex[c>>4];out+=hex[c&15];}return out;
 }
-inline void writeAtomic(const std::wstring&path,const std::string&bytes,bool keepExisting=false){
+inline void requireMutationPower(const std::function<bool()>& cancelled){
+    if(cancelled&&cancelled())throw Error(15,"Original HWiNFO power permit retired before mutation",false,ERROR_CANCELLED);
+}
+inline void writeAtomic(const std::wstring&path,const std::string&bytes,bool keepExisting=false,
+                        const std::function<void()>& beforeCommit={}){
     // One named recovery mutex serializes all callers, including legacy entries.
     if(keepExisting&&exists(path))return;static std::atomic<unsigned long long> sequence{0};const auto temp=path+L".ymcc-tmp-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++sequence);
+    if(beforeCommit)beforeCommit();
     Handle f(CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));if(!f)winFail(5,"HWiNFO staged configuration could not be created");
     struct Clean{const std::wstring& p;Handle& file;~Clean(){file.reset();DeleteFileW(p.c_str());}}clean{temp,f};DWORD wrote=0;
     if((!bytes.empty()&&(!WriteFile(f.h,bytes.data(),static_cast<DWORD>(bytes.size()),&wrote,nullptr)||wrote!=bytes.size()))||!FlushFileBuffers(f.h))winFail(5,"HWiNFO staged configuration write failed");f.reset();
+    const bool replaceExisting=!keepExisting&&exists(path);
+    // Staging/flush can finish after sleep admission has been revoked. The
+    // temporary file is still ours to clean; the live destination is not.
+    if(beforeCommit)beforeCommit();
     if(keepExisting){if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH)){const auto e=GetLastError();if((e==ERROR_FILE_EXISTS||e==ERROR_ALREADY_EXISTS)&&exists(path))return;winFail(5,"HWiNFO original backup commit failed",e);}}
-    else if(exists(path)){if(!ReplaceFileW(path.c_str(),temp.c_str(),nullptr,0,nullptr,nullptr))winFail(5,"HWiNFO configuration atomic replacement failed");}
+    else if(replaceExisting){if(!ReplaceFileW(path.c_str(),temp.c_str(),nullptr,0,nullptr,nullptr))winFail(5,"HWiNFO configuration atomic replacement failed");}
     else if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH))winFail(5,"HWiNFO configuration commit failed");
     const auto verified=readBytes(path,bytes.size()+1);if(!verified||*verified!=bytes)throw Error(5,"HWiNFO committed bytes did not verify");
 }
@@ -231,17 +241,20 @@ inline std::optional<Proof> sharedProof(unsigned expected=0){
     }return {};
 }
 inline SensorState readSensor(const std::wstring& group){require(sensorGroupAllowed(group),"Unsupported unused-sensor group identity");Key key;const auto path=L"Software\\HWiNFO64\\Sensors\\"+group;auto rc=RegOpenKeyExW(HKEY_CURRENT_USER,path.c_str(),0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&key.h);if(rc==ERROR_FILE_NOT_FOUND)return {};if(rc!=ERROR_SUCCESS)winFail(8,"HWiNFO sensor preference read failed",rc);DWORD type=0,size=sizeof(DWORD),value=0;rc=RegQueryValueExW(key.h,L"Enabled",nullptr,&type,reinterpret_cast<BYTE*>(&value),&size);if(rc==ERROR_FILE_NOT_FOUND)return {};if(rc!=ERROR_SUCCESS||type!=REG_DWORD||size!=4)throw Error(8,"Unexpected sensor Enabled registry type");return {true,value};}
-inline void writeSensor(const std::wstring&group,SensorState state){require(sensorGroupAllowed(group),"Unsupported unused-sensor group identity");Key key;const auto path=L"Software\\HWiNFO64\\Sensors\\"+group;LSTATUS rc;
-    if(state.exists){rc=RegCreateKeyExW(HKEY_CURRENT_USER,path.c_str(),0,nullptr,0,KEY_SET_VALUE|KEY_WOW64_64KEY,nullptr,&key.h,nullptr);if(rc!=ERROR_SUCCESS)winFail(8,"HWiNFO sensor preference open failed",rc);rc=RegSetValueExW(key.h,L"Enabled",0,REG_DWORD,reinterpret_cast<const BYTE*>(&state.value),sizeof(DWORD));}
-    else{rc=RegOpenKeyExW(HKEY_CURRENT_USER,path.c_str(),0,KEY_SET_VALUE|KEY_WOW64_64KEY,&key.h);if(rc==ERROR_FILE_NOT_FOUND)return;if(rc!=ERROR_SUCCESS)winFail(8,"HWiNFO sensor preference open failed",rc);rc=RegDeleteValueW(key.h,L"Enabled");if(rc==ERROR_FILE_NOT_FOUND)return;}
+inline void writeSensor(const std::wstring&group,SensorState state,const std::function<bool()>& cancelled={}){require(sensorGroupAllowed(group),"Unsupported unused-sensor group identity");Key key;const auto path=L"Software\\HWiNFO64\\Sensors\\"+group;LSTATUS rc;
+    if(state.exists){requireMutationPower(cancelled);rc=RegCreateKeyExW(HKEY_CURRENT_USER,path.c_str(),0,nullptr,0,KEY_SET_VALUE|KEY_WOW64_64KEY,nullptr,&key.h,nullptr);if(rc!=ERROR_SUCCESS)winFail(8,"HWiNFO sensor preference open failed",rc);requireMutationPower(cancelled);rc=RegSetValueExW(key.h,L"Enabled",0,REG_DWORD,reinterpret_cast<const BYTE*>(&state.value),sizeof(DWORD));}
+    else{rc=RegOpenKeyExW(HKEY_CURRENT_USER,path.c_str(),0,KEY_SET_VALUE|KEY_WOW64_64KEY,&key.h);if(rc==ERROR_FILE_NOT_FOUND)return;if(rc!=ERROR_SUCCESS)winFail(8,"HWiNFO sensor preference open failed",rc);requireMutationPower(cancelled);rc=RegDeleteValueW(key.h,L"Enabled");if(rc==ERROR_FILE_NOT_FOUND)return;}
     if(rc!=ERROR_SUCCESS)winFail(8,"HWiNFO sensor preference write failed",rc);
 }
 struct SensorJournalOperations {
-    std::wstring destination;explicit SensorJournalOperations(std::wstring path):destination(std::move(path)){}
+    std::wstring destination;
+    std::function<bool()> cancelled;
+    explicit SensorJournalOperations(std::wstring path,std::function<bool()> cancel={}):destination(std::move(path)),cancelled(std::move(cancel)){}
+    bool interrupted(){return cancelled&&cancelled();}
     std::optional<std::string> read(const std::string&kind){return readBytes(destination+L".ymcc-sensor-groups-"+sensorWide(kind)+L".json",16384,true);}
     void write(const std::string&kind,const std::string&value,const std::optional<std::string>&expected){
         const auto path=destination+L".ymcc-sensor-groups-"+sensorWide(kind)+L".json";
-        require(read(kind)==expected,"Sensor receipt changed concurrently");writeAtomic(path,value,!expected);require(read(kind)==std::optional<std::string>{value},"Sensor receipt write unconfirmed");
+        require(read(kind)==expected,"Sensor receipt changed concurrently");writeAtomic(path,value,!expected,[this]{requireMutationPower(cancelled);});require(read(kind)==std::optional<std::string>{value},"Sensor receipt write unconfirmed");
     }
     std::wstring executable;
     bool verified(){
@@ -252,7 +265,7 @@ struct SensorJournalOperations {
     bool enabled(){const auto bytes=readBytes(destination,262144);for(const auto&e:entries(decodeIni(*bytes)))if(lower(e.section)==L"settings"&&lower(e.key)==L"rememberpreferences"){unsigned n=0;if(!number(e.value,n)||!n)return false;}return true;}
     void stopped(){if(anyProcesses())throw Error(4,"Producer running; sensor debt unchanged");}
     SensorState state(const std::wstring&group){return readSensor(group);}
-    void set(const std::wstring&group,SensorState value){writeSensor(group,value);}
+    void set(const std::wstring&group,SensorState value){writeSensor(group,value,cancelled);}
 };
 inline std::optional<std::string> validateIniBackups(const std::wstring&destination){
     if(const auto original=readBytes(destination+L".ymcc-original.bak",262144,true))(void)entries(decodeIni(*original));
@@ -260,7 +273,7 @@ inline std::optional<std::string> validateIniBackups(const std::wstring&destinat
     if(last)(void)entries(decodeIni(*last));
     return last;
 }
-inline std::string applySensorBudget(const std::wstring&exe,const std::wstring&destination){SensorJournalOperations ops(destination);ops.executable=exe;return sensorJournalBudget(ops);}
+inline std::string applySensorBudget(const std::wstring&exe,const std::wstring&destination,const std::function<bool()>& cancelled={}){SensorJournalOperations ops(destination,cancelled);ops.executable=exe;return sensorJournalBudget(ops);}
 
 struct Operations {
     Handle mutex,producer;bool owned=false;
@@ -273,7 +286,7 @@ struct Operations {
     bool interrupted(){return cancelled&&cancelled();}
     bool healthy(){return anyProcesses()&&sharedProof().has_value();}
     std::string healthySensorPolicy(const Request&request){try{const auto exe=resolve(request.executable);if(exe.empty())return "unconfirmed-installation";const auto path=(fs::path(exe).parent_path()/L"HWiNFO64.INI").wstring();validateIniBackups(path);SensorJournalOperations ops(path);return sensorJournalHealth(ops);}catch(...){return "unconfirmed-journal";}}
-    void applyAffinity(){for(auto pid:processes()){Handle p(OpenProcess(PROCESS_SET_INFORMATION,FALSE,pid));if(p)SetProcessAffinityMask(p.h,0xA0);}}
+    void applyAffinity(){for(auto pid:processes()){Handle p(OpenProcess(PROCESS_SET_INFORMATION,FALSE,pid));if(p){requireMutationPower(cancelled);SetProcessAffinityMask(p.h,0xA0);}}}
     std::wstring resolve(const std::wstring& explicitPath){return hwinfo::resolve(explicitPath);}
     std::string planned(const Request&request,const std::optional<std::string>&existing){return mergeIni(managedIni(acquisition(powerControl)),existing?std::optional<Ini>{decodeIni(*existing)}:std::optional<Ini>{},request.period);}
     std::string planned(const Request&request){return planned(request,readBytes(destination,262144,true));}
@@ -288,7 +301,10 @@ struct Operations {
             DWORD code=STILL_ACTIVE;if(!GetExitCodeProcess(p.h,&code))winFail(4,"HWiNFO64.exe termination state unavailable");
             // A prior stop can leave kernel I/O completing with a non-active
             // exit code. Wait for its exact handle; never kill it repeatedly.
-            if(code==STILL_ACTIVE&&!TerminateProcess(p.h,0)&&WaitForSingleObject(p.h,0)!=WAIT_OBJECT_0)winFail(4,"HWiNFO64.exe could not be stopped");
+            if(code==STILL_ACTIVE){
+                requireMutationPower(cancelled);
+                if(!TerminateProcess(p.h,0)&&WaitForSingleObject(p.h,0)!=WAIT_OBJECT_0)winFail(4,"HWiNFO64.exe could not be stopped");
+            }
         }
         for(auto&p:running){const auto elapsed=GetTickCount64()-started;const DWORD remaining=elapsed>=10000?0:static_cast<DWORD>(10000-elapsed);const auto rc=WaitForSingleObject(p.h,remaining);if(rc!=WAIT_OBJECT_0){DWORD code=STILL_ACTIVE;const bool known=GetExitCodeProcess(p.h,&code)!=FALSE;
             throw Error(4,known&&code!=STILL_ACTIVE?"HWiNFO64.exe termination is pending; no configuration or duplicate launch was attempted":"HWiNFO64.exe exit was not confirmed within 10 seconds");}}assertStopped();
@@ -298,49 +314,35 @@ struct Operations {
         const auto lastBackup=validateIniBackups(destination);
         const auto previous=readBytes(destination,262144,true);
         const auto plan=planned(request,previous);
+        const auto checkPower=[this]{requireMutationPower(cancelled);};
+        checkPower();
         if(previous){
-            writeAtomic(destination+L".ymcc-original.bak",*previous,true);
+            writeAtomic(destination+L".ymcc-original.bak",*previous,true,checkPower);
             const auto lastPath=destination+L".ymcc-last.bak";
             // Planning can outlive the validated backup snapshot. Check the live file before skipping the write.
-            if(lastBackup!=previous||readBytes(lastPath,262144,true)!=previous)writeAtomic(lastPath,*previous);
+            if(lastBackup!=previous||readBytes(lastPath,262144,true)!=previous)writeAtomic(lastPath,*previous,false,checkPower);
         }
         assertStopped();
-        bool commitAttempted=false;
-        try{
-            commitConfiguration(previous,plan,[this]{assertStopped();},
-                [this]{return readBytes(destination,262144,true);},
-                [this,&commitAttempted](const std::string&bytes){
-                    commitAttempted=true;writeAtomic(destination,bytes);
-                },[this](unsigned delay){return wait(delay);});
-        }catch(const ConfigConflict&){
-            // The current file belongs to a concurrent edit. In particular,
-            // do not roll it back just because its bytes equal our plan.
-            throw;
-        }catch(...){
-            const auto error=std::current_exception();
-            if(commitAttempted){
-                try{
-                    assertStopped();const auto current=readBytes(destination,262144,true);
-                    if(current&&*current==plan){
-                        if(previous)writeAtomic(destination,*previous);
-                        else DeleteFileW(destination.c_str());
-                    }
-                }catch(...){ }
-            }
-            std::rethrow_exception(error);
-        }
+        // A successful replace is a commit, even if its verify read is locked
+        // or the caller retires while waiting. Never write back on that path.
+        commitConfiguration(previous,plan,[this]{assertStopped();},
+            [this]{return readBytes(destination,262144,true);},
+            [this,&checkPower](const std::string&bytes){writeAtomic(destination,bytes,false,checkPower);},
+            [this](unsigned delay){return wait(delay);});
     }
-    std::string sensorBudget(const std::wstring&exe){return applySensorBudget(exe,destination);}
+    std::string sensorBudget(const std::wstring&exe){return applySensorBudget(exe,destination,cancelled);}
     void launch(const std::wstring&exe){
         assertStopped();const auto directory=fs::path(exe).parent_path().wstring();
         // Preserve the old Start-Process shell launch semantics. Some HWiNFO
         // builds require AppInfo/UIAccess handling even from an elevated caller.
         SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
         info.lpVerb=L"open";info.lpFile=exe.c_str();info.lpDirectory=directory.c_str();info.nShow=SW_HIDE;
+        requireMutationPower(cancelled);
         if(!ShellExecuteExW(&info))winFail(6,"HWiNFO64.exe shell launch failed");
         producer=Handle(info.hProcess);
         if(!producer)throw Error(6,"Started HWiNFO64.exe process handle was not returned");
-        SetProcessAffinityMask(producer.h,0xA0);
+        // Launch already committed; do not terminate the producer on revoke.
+        if(!interrupted())SetProcessAffinityMask(producer.h,0xA0);
     }
 
     bool exited(){if(!producer)throw Error(6,"Started HWiNFO process handle unavailable");const auto rc=WaitForSingleObject(producer.h,0);if(rc==WAIT_FAILED)winFail(6,"Started HWiNFO process lifetime unavailable");return rc==WAIT_OBJECT_0;}
@@ -375,7 +377,8 @@ struct ShellApartment {
     HRESULT status=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
     ~ShellApartment(){if(SUCCEEDED(status))CoUninitialize();}
 };
-inline Result run(Request request,std::function<bool()> cancelled={},bool allowElevation=true){
+inline Result run(Request request,std::function<bool()> cancelled={},bool allowElevation=true,
+    const sleeppower::RevocationMirrors::Registration* originalPower=nullptr){
     ShellApartment apartment;
     if(FAILED(apartment.status)&&apartment.status!=RPC_E_CHANGED_MODE)return {6,false,static_cast<DWORD>(apartment.status),"HWiNFO shell apartment unavailable",{}};
     Operations ops(request.powerControl,cancelled);auto result=transaction(ops,request);
@@ -384,8 +387,21 @@ inline Result run(Request request,std::function<bool()> cancelled={},bool allowE
     const auto elevatedResult=[](Result value){value.elevationAttempted=true;return value;};
     // transaction has released the named mutex. Wait for the exact returned
     // YMCC child, never its deliberately long-lived HWiNFO descendant.
-    request.elevated=true;request.restart=true;const auto self=selfPath(),args=arguments(request),directory=fs::path(self).parent_path().wstring();SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC;info.lpVerb=L"runas";info.lpFile=self.c_str();info.lpParameters=args.c_str();info.lpDirectory=directory.c_str();info.nShow=SW_HIDE;
+    request.elevated=true;request.restart=true;
+    const auto self=selfPath(),directory=fs::path(self).parent_path().wstring();
+    auto args=arguments(request);
+    elevated::ParentGrant grant;
+    if(originalPower){
+        if(!grant.prepare(*originalPower)||(cancelled&&cancelled()))
+            return {15,false,ERROR_CANCELLED,"Original HWiNFO power permit unavailable before elevation",{}};
+        args+=L" --ymcc-power-handoff "+quoteArgument(grant.ticket());
+    }
+    SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC;info.lpVerb=L"runas";info.lpFile=self.c_str();info.lpParameters=args.c_str();info.lpDirectory=directory.c_str();info.nShow=SW_HIDE;
+    if(originalPower&&(originalPower->cancelled()||(cancelled&&cancelled())))
+        return {15,false,ERROR_CANCELLED,"Original HWiNFO power permit retired before elevation",{}};
     if(!ShellExecuteExW(&info)){result.detail="HWiNFO recovery administrator permission was not granted";result.win32=GetLastError();return elevatedResult(result);}Handle child(info.hProcess);if(!child)return elevatedResult({15,false,0,"Elevated YMCC process handle unavailable",{}});
+    if(originalPower&&!grant.grant(child.h,cancelled))
+        return elevatedResult({15,false,ERROR_CANCELLED,"Elevated HWiNFO did not obtain the original power permit",{}});
     const auto start=GetTickCount64();for(;;){const auto rc=WaitForSingleObject(child.h,100);if(rc==WAIT_OBJECT_0){DWORD code=0;if(!GetExitCodeProcess(child.h,&code)||code==STILL_ACTIVE)return elevatedResult({15,false,GetLastError(),"Elevated YMCC result unavailable",{}});return elevatedResult(confirmElevatedProducer(ops,request.period,code));}if(rc==WAIT_FAILED)return elevatedResult({15,false,GetLastError(),"Elevated YMCC wait failed",{}});if(GetTickCount64()-start>=60000||(cancelled&&cancelled()))return elevatedResult({15,false,0,"Elevated YMCC result not confirmed; process was not terminated",{}});}
 }
 inline Json asJson(const Result&r){return {{"ok",r.code==0},{"code",r.code},{"detail",r.detail},{"win32Error",r.win32},{"needsElevation",r.needsElevation},{"elevationAttempted",r.elevationAttempted},{"sensorPolicy",r.sensorPolicy},{"dataReady",r.dataReady},{"configurationConfirmed",r.code==0},{"owner","ymcc-native"}};}
@@ -393,9 +409,17 @@ inline Json asJson(const Result&r){return {{"ok",r.code==0},{"code",r.code},{"de
 // No implicit normal startup on malformed arguments or unsupported choices.
 inline bool tryCommandLine(const wchar_t*commandLine,const std::wstring&defaultPowerControl,int&exitCode){
     int count=0;auto argv=CommandLineToArgvW(commandLine,&count);if(!argv)return false;struct Free{wchar_t**p;~Free(){LocalFree(p);}}free{argv};if(count<2||wcscmp(argv[1],L"--hwinfo-manage")!=0)return false;
-    try{Request request;request.powerControl=defaultPowerControl;require(count>=3,"HWiNFO management mode missing");require(wcscmp(argv[2],L"start")==0||wcscmp(argv[2],L"restart")==0,"Invalid HWiNFO management mode");request.restart=wcscmp(argv[2],L"restart")==0;std::set<std::wstring> seen;
-        for(int i=3;i<count;++i){const std::wstring flag=argv[i];require(seen.insert(flag).second,"Duplicate HWiNFO management argument");if(flag==L"--elevated"){request.elevated=true;continue;}if(flag==L"--recover-only"){request.recoverOnly=true;continue;}require(i+1<count,"HWiNFO management argument value missing");const std::wstring value=argv[++i];if(flag==L"--period"){unsigned p=0;require(number(value,p)&&std::to_wstring(p)==value&&periodAllowed(p),"Invalid HWiNFO period argument");request.period=p;}else if(flag==L"--executable"){require(executablePathValid(value),"Invalid explicit HWiNFO image path");request.executable=value;}else if(flag==L"--power-control"){require(fs::path(value).is_absolute()&&value.find_first_of(std::wstring{L'\0',L'\r',L'\n',L'"'})==std::wstring::npos,"Invalid YMCC settings directory");request.powerControl=value;}else throw Error(8,"Unknown HWiNFO management argument");}
-        exitCode=run(request).code;
+    try{Request request;std::wstring powerHandoff;request.powerControl=defaultPowerControl;require(count>=3,"HWiNFO management mode missing");require(wcscmp(argv[2],L"start")==0||wcscmp(argv[2],L"restart")==0,"Invalid HWiNFO management mode");request.restart=wcscmp(argv[2],L"restart")==0;std::set<std::wstring> seen;
+        for(int i=3;i<count;++i){const std::wstring flag=argv[i];require(seen.insert(flag).second,"Duplicate HWiNFO management argument");if(flag==L"--elevated"){request.elevated=true;continue;}if(flag==L"--recover-only"){request.recoverOnly=true;continue;}require(i+1<count,"HWiNFO management argument value missing");const std::wstring value=argv[++i];if(flag==L"--period"){unsigned p=0;require(number(value,p)&&std::to_wstring(p)==value&&periodAllowed(p),"Invalid HWiNFO period argument");request.period=p;}else if(flag==L"--executable"){require(executablePathValid(value),"Invalid explicit HWiNFO image path");request.executable=value;}else if(flag==L"--power-control"){require(fs::path(value).is_absolute()&&value.find_first_of(std::wstring{L'\0',L'\r',L'\n',L'"'})==std::wstring::npos,"Invalid YMCC settings directory");request.powerControl=value;}else if(flag==L"--ymcc-power-handoff"){
+            sleeppower::remote::ProcessIdentityV1 identity;
+            require(elevated::parseTicket(value,identity),"Invalid HWiNFO power handoff");powerHandoff=value;
+        }else throw Error(8,"Unknown HWiNFO management argument");}
+        if(!powerHandoff.empty()){
+            require(request.elevated&&request.restart,"Power handoff is only valid for an elevated restart");
+            elevated::ChildGrant scope;
+            if(!scope.import(powerHandoff)){exitCode=15;return true;}
+            exitCode=run(request,[&scope]{return !scope.current();},false).code;
+        }else exitCode=run(request).code;
     }catch(const Error&e){exitCode=e.code;}catch(...){exitCode=1;}return true;
 }
 }

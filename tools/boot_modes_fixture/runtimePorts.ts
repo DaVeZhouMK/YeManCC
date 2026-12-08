@@ -294,5 +294,10 @@ export async function deleteTask(name:string){record('legacy.desktop.remove',nam
 export const DESKTOP_MODE_BOOT_TASK='桌面模式-开机设置为桌面模式';
 export async function taskExists(name:string){record('desktop.task.read',name);return name===DESKTOP_MODE_BOOT_TASK&&state.legacyDesktop===true;}
 export function captureTaskBatchPower(signal?:AbortSignal){const revision=hooks.taskAdmissionRevision?.();const check=()=>{if(signal?.aborted||hooks.taskAdmissionRevision?.()!==revision||hooks.taskPowerReady?.()===false)throw Error('injected:task power retired');};check();return {powerScope:[1,0,0] as const,publicationRevision:revision??1,check,async confirm(){check();}};}
+export function bindScheduledTaskPower(power:ReturnType<typeof captureTaskBatchPower>){
+ const revision=power.publicationRevision;
+ const check=()=>{power.check();if((hooks.taskAdmissionRevision?.()??1)!==revision)throw Error('injected:task power retired');};
+ return {...power,check,async confirm(){check();await power.confirm();check();}};
+}
 export async function withFirstTaskPower(signal:AbortSignal|undefined,run:(power:ReturnType<typeof captureTaskBatchPower>)=>Promise<void>){await hooks.waitFirstTaskPower?.(signal);if(!signal?.aborted)await run(captureTaskBatchPower(signal));}
 export async function toggleTask(name:string,enabled:boolean){record('desktop.task.set',{name,enabled});if(name!=='桌面模式-开机设置为桌面模式')throw Error('Unexpected desktop task');state.legacyDesktop=enabled;hooks.desktopTaskAfterCommit?.();return enabled;}

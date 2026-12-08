@@ -51,9 +51,9 @@ static struct Policy {
 } g_mousePolicy;
 static struct Executor {
     std::function<void()> read,done;
-    bool post(std::function<void()> attempt,std::function<void()> complete){
+    template<class Read,class Done> bool postCallable(Read&& attempt,Done&& complete){
         if(read)return false;
-        read=std::move(attempt);done=std::move(complete);return true;
+        read=std::forward<Read>(attempt);done=std::forward<Done>(complete);return true;
     }
     std::function<void()> finishRead(){
         auto run=std::exchange(read,{});
@@ -76,7 +76,9 @@ struct ForegroundObserver {
         reuseInputPresent=static_cast<bool>(previous);
         context.identityKnown=readable;
         if(readable){
-            image=std::make_shared<const ForegroundImageIdentity>();
+            auto decoded=U2W(foregroundImage);
+            std::transform(decoded.begin(),decoded.end(),decoded.begin(),autoOverrideLower);
+            image=std::make_shared<const ForegroundImageIdentity>(ForegroundImageIdentity{std::move(decoded)});
             context.created=foregroundBirth;
             context.foregroundImage=foregroundImage;
             context.desktop=context.explorer=foregroundExplorer;
@@ -437,8 +439,11 @@ static void test(){
         g_gameValveObservation.store({});g_mousePolicy={};g_desktopMouseBackendSelected=true;
         foreground=&windowA;foregroundPid=12;tick=100;reads=0;readable=false;
     };
-    const auto observe=[] {return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
-        g_desktopMouseBackendSelected,g_mousePolicy.current());};
+    const auto observe=[] {
+        std::shared_ptr<const ForegroundImageIdentity> image;
+        return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
+            g_desktopMouseBackendSelected,g_mousePolicy.current(),image);
+    };
     reset();readable=true;
     observe();g_mouseFocusReads.finishRead()();
     need(!reuseInputPresent&&g_desktopMouseFocusIdentity.load()->imageIdentity,"first queued observation publishes the image fact");

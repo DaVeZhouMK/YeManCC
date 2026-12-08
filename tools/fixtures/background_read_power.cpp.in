@@ -1,0 +1,81 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media_power.h"
+#include "sleep_power_revocation.h"
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+using json=nlohmann::json;
+namespace fs=std::filesystem;
+namespace fspath=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static fs::path root;
+static std::mutex g_backgroundMtx;
+static unsigned staticReads=0,detects=0,settingsReads=0,pathReads=0,checks=0;
+static bool retireStatic=false,retireSettings=false,retireFile=false;
+static json settings=json::object();
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* output,std::uint32_t size){if(size!=sizeof(fact))return 0;*output=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out)noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old)noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old)noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static void retire(){++fact.publicationRevision;mirrors.revoke();}
+struct FixtureGame{DWORD pid;unsigned long long processCreated;};
+static FixtureGame nativeDetectGame(){++detects;return {55,900};}
+static json ymSettingsSection(std::string_view){++settingsReads;if(retireSettings){retireSettings=false;retire();}return {{"dynamic",settings}};}
+static std::wstring background_assets_path(){++pathReads;if(retireFile&&pathReads==3){retireFile=false;retire();}return root.wstring();}
+static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
+static json background_state(bool selector){++staticReads;if(retireStatic){retireStatic=false;retire();}json state={{"enabled",true},{"url","fixture-static"}};if(selector)state["selector"]="exact-selector";return state;}
+/* SCOPE */
+/* BACKGROUND */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto getStatic=/* STATIC */;
+static auto getDynamic=/* DYNAMIC */;
+static void check(bool ok,const char* reason){++checks;if(!ok)throw std::runtime_error(reason);}
+static bool denied(const auto& work,std::string_view code){try{work();return false;}catch(const std::exception& e){return e.what()==code;}}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2&&argc!=3)return 2;
+    root=argv[1];if(!fs::create_directory(root))throw std::runtime_error("fresh fixture root required");
+    fact.generation=4;fact.suspendSerial=2;fact.observedNotificationSequence=9;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const auto selector=[](){return json{{"withSelector",true},{"powerScope",json::array({4,2,9})},{"powerPublicationRevision",fact.publicationRevision}};};
+    if(argc==2){
+        fact.flags|=power::kNotificationPending;
+        check(getStatic(json::object()).at("url")=="fixture-static"&&staticReads==1,"ordinary fixed background lost cold/denied availability");
+        fact.flags&=~power::kNotificationPending;
+        auto old=selector();++fact.publicationRevision;
+        const auto priorReads=staticReads;
+        check(denied([&]{getStatic(old);},"BACKGROUND_POWER_SUPERSEDED")&&staticReads==priorReads,"old selector crossed into settings read under new publication");
+        check(denied([&]{getStatic({{"withSelector",true}});},"BACKGROUND_POWER_SUPERSEDED"),"unscoped selector accepted");
+        check(getStatic(selector()).at("selector")=="exact-selector","fresh selector lost");
+        const auto same=selector();retireStatic=true;
+        check(denied([&]{getStatic(same);},"BACKGROUND_POWER_SUPERSEDED"),"revoked selector escaped result fence");
+    }
+    const auto queued=ingress("dynamicBackground.get",json::object());++fact.publicationRevision;
+    check(denied([&]{getDynamic(queued);},"media-power-transition")&&detects==0,"old dynamic request detected process under fresh publication");
+    auto forged=ingress("dynamicBackground.get",json::object());fact.flags|=power::kNotificationPending;
+    check(denied([&]{getDynamic(ingress("dynamicBackground.get",forged));},"media-power-transition")&&detects==0,"forged dynamic proof passed pending");
+    fact.flags&=~power::kNotificationPending;
+    const auto read=[](){return getDynamic(ingress("dynamicBackground.get",json::object()));};
+    settings={{"url","https://fixture.invalid/unified.mp4"},{"pid",55},{"processCreated","900"}};
+    check(read().at("url")==settings.at("url")&&pathReads==0,"current unified selection was lost or opened fallback");
+    retireSettings=true;
+    check(denied(read,"media-power-transition")&&pathReads==0,"settings read revocation leaked URL or opened fallback");
+    settings={{"legacyFallbackDisabled",true}};
+    check(!read().value("enabled",true)&&pathReads==0,"explicit disabled state reopened old fallback");
+    settings=json::object();
+    {std::ofstream f(root/L"dynamic-online.json");f<<json{{"url","https://fixture.invalid/old.mp4"},{"pid",55},{"processCreated","900"}}.dump();}
+    check(read().at("url")=="https://fixture.invalid/old.mp4","legacy online URL not preserved under original permit");
+    {std::ofstream f(root/L"dynamic-online.json",std::ios::trunc);f<<"invalid";}
+    {std::ofstream f(root/L"dynamic.json");f<<json{{"file","local.mp4"},{"stamp",1},{"pid",55},{"processCreated","900"}}.dump();}
+    {std::ofstream(root/L"local.mp4")<<"synthetic";}
+    check(read().at("url")=="https://user-assets.localhost/local.mp4?v=1","current local fallback failed");
+    pathReads=0;retireFile=true;
+    check(denied(read,"media-power-transition")&&pathReads==3,"local asset probe delivered URL after revocation");
+    {std::ofstream f(root/L"dynamic.json",std::ios::trunc);f<<json{{"file","local.mp4"},{"pid",55},{"processCreated","901"}}.dump();}
+    check(!read().value("enabled",true),"PID reuse accepted old media");
+    std::cout<<"PASS "<<checks<<" checks\n";return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

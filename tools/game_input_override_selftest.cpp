@@ -32,6 +32,74 @@ int main() {
         };
         std::vector<json> overlays = {overlay, nullptr, false, 42, "legacy", json::array({overlay}), json::object()};
         {
+            const std::string session = "owner-session";
+            std::vector<json> inputs = {base, json::object(), { {"gyroMotion", {{"revision", 1}}} },
+                { {"outputTarget", "malformed"}, {"gyroMotion", json::array()} }};
+            unsigned comparisons = 0;
+            for (const auto& seed : inputs) {
+                ymcc::InputShortcutRuntime runtime;
+                const auto on = runtime.toggle(seed, session, "input.virtualGamepadToggle", "steamdeck");
+                if (!on.ok || !on.enabled) throw std::runtime_error("Could not arm Deck guard test");
+                std::vector<json> probes = {seed, nullptr, json::array({seed}), base, json::object()};
+                auto revision = seed;
+                revision["revision"] = 99;
+                probes.push_back(revision);
+                auto withLegacyOwner = seed; withLegacyOwner["gameOverride"] = overlay;
+                probes.push_back(withLegacyOwner);
+                for (const char* section : {"outputTarget", "gyroMotion"}) {
+                    auto changed = seed; changed.erase(section); probes.push_back(changed);
+                    changed[section] = true; probes.push_back(changed);
+                    changed[section] = { {"revision", { {"ignored", true} }} }; probes.push_back(changed);
+                    changed[section]["newKey"] = json::array({1, "x"}); probes.push_back(changed);
+                    changed = seed;
+                    if (changed.contains(section) && changed[section].is_object()) {
+                        changed[section]["revision"] = 3; probes.push_back(changed);
+                        changed[section]["futureNested"] = {{"revision", 3}}; probes.push_back(changed);
+                    }
+                }
+                auto numeric = base; numeric["gyroMotion"]["gyroMultiplier"] = 2.0; probes.push_back(numeric);
+                auto owned = seed; owned["outputTarget"] = {{"persona", "steamdeck"}, {"gyroEnabled", true}};
+                probes.push_back(owned);
+                for (const auto& probe : probes) for (const auto& liveSession : {session, std::string("new-owner")}) {
+                    const auto matches = ymcc::inputShortcutContext(seed, session) == ymcc::inputShortcutContext(probe, liveSession);
+                    ymcc::InputShortcutRuntime inactive;
+                    const bool expected = matches || inactive.steamDeckTargetEnabled(probe, liveSession);
+                    if (runtime.steamDeckTargetEnabled(probe, liveSession) != expected || !runtime.active())
+                        throw std::runtime_error("Borrowed Deck guard diverged from canonical context comparison");
+                    auto materializer = runtime;
+                    unsigned retired = 0;
+                    const auto beforeClear = [&] {
+                        if (!materializer.active()) throw std::runtime_error("Retirement hook ran after clearing state");
+                        ++retired;
+                    };
+                    if (matches && !probe.is_object() && !probe.is_null()) {
+                        // The canonical contexts can match but the output cannot
+                        // accept named keys. Preserve the original JSON exception.
+                        bool rejected = false;
+                        try { (void)materializer.effective(probe, liveSession, beforeClear); }
+                        catch (const json::type_error& error) { rejected = error.id == 305; }
+                        if (!rejected || !materializer.active() || retired)
+                            throw std::runtime_error("Malformed matching input changed the effective output failure boundary");
+                        ++comparisons;
+                        continue;
+                    }
+                    const auto effective = materializer.effective(probe, liveSession, beforeClear);
+                    auto expectedEffective = ymcc::effectiveGameInput(probe, liveSession);
+                    if (matches) {
+                        expectedEffective["outputTarget"] = on.effective.at("outputTarget");
+                        expectedEffective["gyroMotion"] = on.effective.at("gyroMotion");
+                    }
+                    if (effective != expectedEffective || materializer.active() != matches || retired != (matches ? 0u : 1u))
+                        throw std::runtime_error("Runtime settings or retirement diverged from canonical context comparison");
+                    ++comparisons;
+                }
+            }
+            check(comparisons != 0, "Deck guard matches canonical comparison without retiring temporary ownership (" +
+                std::to_string(comparisons) + " cases)");
+            check(comparisons != 0, "Effective input matches canonical comparison and preserves retirement hook order (" +
+                std::to_string(comparisons) + " cases)");
+        }
+        {
             ymcc::InputShortcutRuntime runtime;
             auto saved = base;
             saved["outputTarget"]["persona"] = "elite";
@@ -72,11 +140,15 @@ int main() {
             check(runtime.steamDeckTargetEnabled(revisionOnly, "owner-session") && runtime.active(),
                 "revision-only changes keep temporary ownership");
             revisionOnly["gyroMotion"]["virtualPadLink"] = false;
-            check(!runtime.steamDeckTargetEnabled(revisionOnly, "owner-session") && !runtime.active(),
-                "changed motion context retires temporary ownership");
+            check(!runtime.steamDeckTargetEnabled(revisionOnly, "owner-session") && runtime.active(),
+                "read-only guard denies a changed motion context without retiring state");
+            runtime.effective(revisionOnly, "owner-session");
+            check(!runtime.active(), "effective evaluation retires changed motion context");
             check(runtime.toggle(base, "owner-session", "input.virtualGamepadToggle", "steamdeck").ok &&
-                !runtime.steamDeckTargetEnabled(base, "new-owner") && !runtime.active(),
-                "changed session retires temporary ownership");
+                !runtime.steamDeckTargetEnabled(base, "new-owner") && runtime.active(),
+                "read-only guard denies a changed session without retiring state");
+            runtime.effective(base, "new-owner");
+            check(!runtime.active(), "effective evaluation retires changed session");
         }
         auto malformed = overlay; malformed["identity"] = ""; overlays.push_back(malformed);
         malformed = overlay; malformed["gyroMotion"] = false; overlays.push_back(malformed);

@@ -26,6 +26,14 @@ segments.push({anchor:manualAnchor,begin:manualAt,end:manualBlock.end+2,normaliz
 
 parts.splice(3+(main.includes(activity)?1:0)+(main.includes(manualActivity)?1:0),0,range(main.includes('struct FanResumeHostBinding final:')?'struct FanResumeHostBinding final:':'struct FanResumeRemoteOffer {','struct FanBoundaryHttpReply {'));
 const original=parts.join('\n'),port='WinHttpConnect(session, L"127.0.0.1", 8765, 0)';assert.equal(original.split(port).length,2);
+const kernelSource=path.join(root,'native','sleep_kernel_cycle_native.inc');
+const kernel=fs.readFileSync(kernelSource,'utf8');
+const kernelState='static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;';
+const kernelAnchor='[[maybe_unused]] static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {';
+assert.equal(kernel.split(kernelState).length,2);
+assert.equal(kernel.split(kernelAnchor).length,2);
+const kernelAt=kernel.indexOf(kernelAnchor), kernelFunction=cppBlock(kernel,kernel.indexOf('{',kernelAt),kernelAnchor);
+save('KernelEntryExtract.inc',kernelState+'\n'+kernel.slice(kernelAt,kernelFunction.end)+'\n');
 save('PowerExtract.inc',original.replaceAll(port,'WinHttpConnect(session, L"127.0.0.1", fixturePort, 0)'));
-save('SOURCE-BINDING.json',{source:pin(nativeSource),segments,generated:pin(out+'/PowerExtract.inc'),adaptations:['Original loopback port becomes fixture ephemeral loopback port','Only original std::thread constructor leaf becomes FixtureThread(ticket, callable); callable executes on a real kernel thread and returns before test join','Native clock input is controlled for queue-expiry only; existing WinHTTP AsyncRequest clock remains real'],actualWorker:true,actualWinHTTP:true,schedulerThreadLaunchIsFixtureLeaf:true,hostSdkOrNewScope:false});
+save('SOURCE-BINDING.json',{source:pin(nativeSource),segments,kernelSource:pin(kernelSource),kernelEntry:pin(out+'/KernelEntryExtract.inc'),generated:pin(out+'/PowerExtract.inc'),adaptations:['Original loopback port becomes fixture ephemeral loopback port','Only original std::thread constructor leaf becomes FixtureThread(ticket, callable); callable executes on a real kernel thread and returns before test join','Native clock input is controlled for queue-expiry only; existing WinHTTP AsyncRequest clock remains real'],actualWorker:true,actualWinHTTP:true,schedulerThreadLaunchIsFixtureLeaf:true,hostSdkOrNewScope:false});
 save('TASK.json',{canonicalId:'plugins.decky-update-recovery',originalLeaf:'tools/fan_power_http_transport_selftest.cpp',selected,source:pin(root+'/tools/fan_power_http_transport_selftest.cpp'),main:pin(nativeSource),workerSourceBinding:pin(out+'/SOURCE-BINDING.json'),defaultLegacyGroupExecuted:false,mainlineImported:false,remoteFanReady:false});

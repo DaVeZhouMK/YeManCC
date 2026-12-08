@@ -42,6 +42,13 @@ class ListenerExecutor final {
         // already admitted here may overlap stop; it must hold no borrowed owner.
         if(publish&&done)try{done();}catch(...){}
     }
+    // Caller owns mutex_; queueing and generation semantics are shared.
+    bool available() const noexcept {return accepting_&&!retired_&&!busy_;}
+    bool submit(std::function<void()>&& read,std::function<void()>&& done){
+        if(!work_){work_=CreateThreadpoolWork(invoke,this,nullptr);if(!work_)return false;}
+        read_=std::move(read);done_=std::move(done);busy_=true;submittedGeneration_=generation_;
+        SubmitThreadpoolWork(work_);return true;
+    }
 public:
     ListenerExecutor()=default;
     ListenerExecutor(const ListenerExecutor&)=delete;
@@ -75,10 +82,17 @@ public:
     bool post(std::function<void()> read,std::function<void()> done={}) {
         if(!read)return false;
         std::unique_lock lock(mutex_,std::try_to_lock);
-        if(!lock.owns_lock()||!accepting_||retired_||busy_)return false;
-        if(!work_){work_=CreateThreadpoolWork(invoke,this,nullptr);if(!work_)return false;}
-        read_=std::move(read);done_=std::move(done);busy_=true;submittedGeneration_=generation_;
-        SubmitThreadpoolWork(work_);return true;
+        if(!lock.owns_lock()||!available())return false;
+        return submit(std::move(read),std::move(done));
+    }
+    // Do not allocate type erasure for a closure when the single slot is busy.
+    // Pass concrete callables here; existing erased callers can keep using post.
+    template<class Read,class Done>
+    bool postCallable(Read&& read,Done&& done){
+        std::unique_lock lock(mutex_,std::try_to_lock);
+        if(!lock.owns_lock()||!available())return false;
+        std::function<void()> acquired(std::forward<Read>(read)),complete(std::forward<Done>(done));
+        return acquired&&submit(std::move(acquired),std::move(complete));
     }
 };
 } // namespace ymcc::steamsession

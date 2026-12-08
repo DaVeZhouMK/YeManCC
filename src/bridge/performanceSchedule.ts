@@ -22,6 +22,7 @@ import {
   detectCoreArchitecture,
   rebuildYemanScheme,
   setTdp,
+  captureRtssLimitPower,
   setRtssLimit,
   readRtssLimit,
   switchScheme,
@@ -1250,7 +1251,7 @@ interface ScopedPerformanceEdit {
 }
 
 export async function adjustContinuousPerformanceTdp(delta: number, edit?: ScopedPerformanceEdit, origin = getSharedPowerLifecycle()): Promise<{
-  applied: boolean; side: PowerSide; tdp?: number; blocked?: 'disabled' | 'cooldown' | 'boundary';
+  applied: boolean; side: PowerSide; tdp?: number; blocked?: 'disabled' | 'cooldown' | 'boundary'; noWriteReason?: string;
 }> {
   if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 20) throw new Error('TDP 调节步长无效');
   const power = captureScheduleWriteOwner(origin);
@@ -1273,7 +1274,7 @@ export async function adjustContinuousPerformanceTdp(delta: number, edit?: Scope
   if (!admit()) throw new SkipApplyError();
   const proof = updated.tdpWriteReceipt;
   return { applied: proof?.ok === true && proof.proof === 'write-ack' && proof.requested === next && proof.accepted === next,
-    side, tdp: updated.bank?.tdp };
+    side, tdp: updated.bank?.tdp, noWriteReason: proof?.noWriteReason };
 }
 
 /** Compatibility/current-mode actions still save through the sole effective owner. */
@@ -2161,8 +2162,11 @@ export async function applyGameCustomRtssOnly(
   const captured = getPolicyGame();
   const admitted = () => isGameStatusCurrent() && (captured ? isCurrentGameTarget(captured) : getPolicyGame() === null) &&
     (!expectedTarget || currentPerformanceTarget(expectedTarget));
+  const submitted=captureRtssLimitPower();
+  if(!submitted)return {applied:false,side:await detectPowerMode(),fps:0};
+  const currentRequest=()=>admitted()&&submitted.current();
   const run = customRtssOnlyQueue.then(async () => {
-    if (!admitted()) return { applied: false, side: await detectPowerMode(), fps: 0 };
+    if (!currentRequest()) return { applied: false, side: await detectPowerMode(), fps: 0 };
     if (expectedTarget) {
       const current = await validateGameTarget(expectedTarget);
       if (!current || current.pid !== expectedTarget.pid ||
@@ -2173,14 +2177,15 @@ export async function applyGameCustomRtssOnly(
     // RTSS-only is an explicit one-shot owner. Drop a stale debounced
     // autofloat write before committing the requested FPS; this does not
     // enable/disable autofloat or touch its CPU/TDP/core state.
+    if(!currentRequest())return {applied:false,side:await detectPowerMode(),fps:0};
     cancelPendingRtssSync();
     const side = await detectPowerMode();
     const {effectiveFrameRates}=await import('./frameRateLimits');
     const fps=(await effectiveFrameRates()).pair[side].fps;
-    if (!admitted()) return { applied: false, side, fps: 0 };
-    await setRtssLimit(fps, admitted);
+    if (!currentRequest()) return { applied: false, side, fps: 0 };
+    if (!await setRtssLimit(fps, currentRequest, undefined, submitted.powerScope, true, submitted.powerPublicationRevision)) return { applied: false, side, fps: 0 };
     const actual = await readRtssLimit();
-    if (!admitted()) return { applied: false, side, fps: 0 };
+    if (!currentRequest()) return { applied: false, side, fps: 0 };
     if (actual !== fps) throw new Error(`RTSS FPS 回读不一致：期望 ${fps}，实际 ${actual}`);
     return { applied: true, side, fps };
   });
@@ -2455,6 +2460,9 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
     const legacyCpu = await read(() => loadCpuProfiles());
     const custom = await read(() => loadGameCustomConfig(profileAccess, { requireReady: !!edit }));
     const entry = expected.exe ? custom.entries[expected.exe] : undefined;
+    const requestedFrame = patch.frameRate && frameRateSetting(patch.frameRate, current.frameRates[side]);
+    const frameWrite = requestedFrame && (JSON.stringify(requestedFrame) !== JSON.stringify(current.frameRates[side]) ||
+      (expected.scope === 'dedicated' && (!custom.rtss[expected.exe] || custom.rtss[expected.exe].enabled === false)));
     const globalSmt = expected.scope === 'global' || expected.followEffective === true;
     if (patch.hyperThreadMode !== undefined && (!current.smtAvailable || (!globalSmt && !expected.exe) || !['default', 'on', 'off'].includes(patch.hyperThreadMode))) throw new Error('当前游戏或处理器不支持超线程策略');
     assertScheduleOpCurrent();
@@ -2462,20 +2470,20 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
     if (edit) { await edit.confirm(); assertScheduleOpCurrent(); verifyContext(); }
     if (expected.scope === 'dedicated') {
       if (!entry) throw new Error('请先从顶部创建当前游戏的专属配置');
-      if (performanceChanged || patch.frameRate) await mutateContinuousGameConfig(expected.generation, latest => {
+      if (performanceChanged || frameWrite) await mutateContinuousGameConfig(expected.generation, latest => {
         verifyContext();
         const previous = latest.entries[expected.exe];
         if (expected.followEffective && previous?.enabled === false) throw new SkipApplyError();
         if (!previous || JSON.stringify(continuousControlsForEntry(previous, globalForMigration, legacyCpu)[side]) !== JSON.stringify(current.controls[side])) throw new Error('专属参数已变化，请重新调整');
         if (performanceChanged) latest.entries[expected.exe] = { ...previous,
           controls: { ...continuousControlsForEntry(previous, globalForMigration, legacyCpu), [side]: bank } };
-        if (patch.frameRate) {
+        if (frameWrite && requestedFrame) {
           const pair = dedicatedFrameRatePair(latest.rtss[expected.exe], current.frameRates);
           if (JSON.stringify(pair[side]) !== JSON.stringify(current.frameRates[side])) throw new Error('帧率参数已变化，请重新调整');
           pair[side] = frameRateSetting(patch.frameRate, pair[side]); latest.rtss[expected.exe] = dedicatedFrameRateRecord(pair);
         }
       }, verifyContext, false, undefined, scopedSettings);
-    } else if (performanceChanged || patch.frameRate) {
+    } else if (performanceChanged || frameWrite) {
       await updateSettings(settings => {
         verifyContext();
         assertSettingsGeneration(expected.generation);
@@ -2488,7 +2496,7 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
           latest.controls = { ...prior, [side]: bank }; latest.configured = true; if (!coreOnly) latest.enabled = true; if (resumeRequested) latest.suspended = false;
           settings.performanceSchedule = latest as any;
         }
-        if (patch.frameRate) {
+        if (frameWrite && requestedFrame) {
           const pair = frameRatePair(settings.rtss.templateDefaults === true ? current.frameRates : settings.rtss.frameRates);
           if (JSON.stringify(pair[side]) !== JSON.stringify(current.frameRates[side])) throw new Error('帧率参数已变化，请重新调整');
           pair[side] = frameRateSetting(patch.frameRate, pair[side]); settings.rtss.frameRates = pair as any; settings.rtss.templateDefaults = false;
@@ -2576,15 +2584,21 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
       }
     }
     let frameRateApplied: boolean | undefined;
-    if (patch.frameRate) {
-      const frames = (await read(snapshot)).frameRates;
+    if (requestedFrame) {
+      const frames = frameWrite ? (await read(snapshot)).frameRates : null;
       if (scopedSettings) await scopedSettings.confirm();
-      publishFrameRatesChanged(frames);
-      // The setting is already committed. A retired action must not start a new runtime apply.
-      frameRateApplied = (!admit || admit()) && await applyIndependentFrameRates(admit);
+      // The save is complete. Queue an explicit live dispatch for the edited
+      // owner before the preference publication wakes the reconciler.
+      const frameEditCurrent = () => currentPerformanceTarget(expected) &&
+        getSettingsGeneration() === expected.generation && (!admit || admit());
+      const dispatch = frameEditCurrent() && applyIndependentFrameRates(frameEditCurrent, false,
+        { side, dedicated: expected.scope === 'dedicated', fps: requestedFrame.fps });
+      if (frames) publishFrameRatesChanged(frames);
+      try { frameRateApplied = await dispatch; }
+      catch (error) { throw new Error(`${frameWrite ? '帧率已保存，' : ''}RTSS 下发失败：${error instanceof Error ? error.message : String(error)}`); }
     }
     const updated = await read(snapshot);
-    return { ...updated, ...(patch.frameRate ? { frameRateApplied } : {}), ...(tdpWriteReceipt ? { tdpWriteReceipt } : {}) };
+    return { ...updated, ...(requestedFrame ? { frameRateApplied, frameRateSaved: !!frameWrite } : {}), ...(tdpWriteReceipt ? { tdpWriteReceipt } : {}) };
     } finally { tdpEdit?.release(); }
   }, !edit && !submitted, submitted);
 }
@@ -2746,6 +2760,7 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
   if (!await bankCheckpoint()) return false;
   const watts = Math.max(getTdpHardwareMinimum(), Math.min(150, getTdpHardwareMaximum(), bank.tdp));
   let acceptedWatts: number | null = null;
+  let noWriteReason: string | undefined;
   await runOptionalPerformanceScheduleTdp(side, watts, async () => {
     if (!tdpDataReady()) throw new Error('TDP 原始数值或当前游戏配置不可用，保留上次硬件设置并暂停浮动；CPU 参数仍独立应用');
     const applied = await setTdp(side, watts, { apply: true, save: true, source: 'schedule', maxWatts: bank.tdp, power: bankOwnerPower, currentMaxWatts: () => cachedTdpMaximum(side),
@@ -2753,11 +2768,12 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
         isGameStatusCurrent() && (game ? isCurrentGameTarget(game) : getPolicyGame() === null) &&
         (powerSourceMode.value === null || powerSourceMode.value === side) &&
         (!expectedTarget || currentPerformanceTarget(expectedTarget)) && cachedTdpOwnerCurrent(),
-      onAccepted: value => { acceptedWatts = value; } });
+      onAccepted: value => { acceptedWatts = value; }, onRaplRejection: reason => { noWriteReason = reason; } });
     if (!applied) acceptedWatts = null;
   });
   if (!bankOwnerPower.current() || operation !== scheduleOpGen || runningScheduleOpGen !== operation) return false;
-  tdpApplication = { requested: watts, accepted: acceptedWatts, ok: acceptedWatts !== null, proof: acceptedWatts === null ? 'unconfirmed' : 'write-ack' };
+  tdpApplication = { requested: watts, accepted: acceptedWatts, ok: acceptedWatts !== null, proof: acceptedWatts === null ? 'unconfirmed' : 'write-ack',
+    ...(noWriteReason ? { noWriteReason } : {}) };
   wake?.observeTdp?.(tdpApplication);
   onTdpWrite?.({ ...tdpApplication });
   if (!await bankCheckpoint()) return false;
@@ -2932,11 +2948,14 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
           assertScheduleOpCurrent();
           let accepted: number | null = null;
           const watts = Math.max(getTdpHardwareMinimum(), Math.min(150, getTdpHardwareMaximum(), bank.tdp));
+          let noWriteReason: string | undefined;
           await runOptionalPerformanceScheduleTdp(side, watts, async () => {
-            const ok = await setTdp(side, watts, { apply: true, save: true, source: 'schedule', maxWatts: bank.tdp, power: coreOrigin, currentMaxWatts: () => cachedTdpMaximum(side), isCurrent: () => editCurrent() && cachedTdpOwnerCurrent(), onAccepted: value => { accepted = value; } });
+            const ok = await setTdp(side, watts, { apply: true, save: true, source: 'schedule', maxWatts: bank.tdp, power: coreOrigin, currentMaxWatts: () => cachedTdpMaximum(side), isCurrent: () => editCurrent() && cachedTdpOwnerCurrent(),
+              onAccepted: value => { accepted = value; }, onRaplRejection: reason => { noWriteReason = reason; } });
             if (!ok) accepted = null;
           });
-          tdpApplication = { requested: watts, accepted, ok: accepted !== null, proof: accepted === null ? 'unconfirmed' : 'write-ack' };
+          tdpApplication = { requested: watts, accepted, ok: accepted !== null, proof: accepted === null ? 'unconfirmed' : 'write-ack',
+            ...(noWriteReason ? { noWriteReason } : {}) };
           receipt({ ...tdpApplication });
           if (!editCurrent() || !await checkpoint() || !editCurrent()) return false;
           currentWatts = accepted;

@@ -1,0 +1,107 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media.h"
+#include "sleep_power_revocation.h"
+#include <iostream>
+#include <future>
+using json=ymcc::media::Json;
+namespace fs=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 snapshot;
+static power::RevocationMirrors mirrors;
+static std::atomic<std::uint64_t> g_gameMediaWatchIngress{0};
+static std::unique_ptr<ymcc::media::Store> store;
+static std::vector<fs::path> revokeWhenRemoved;
+static bool ticketOnly=false, fired=false;
+static unsigned registrations=0,unregistrations=0,failures=0;
+static HWND g_hwnd=nullptr;
+static HPOWERNOTIFY watchNotify(HWND,const GUID*,DWORD){++registrations;return reinterpret_cast<HPOWERNOTIFY>(1);}
+static BOOL watchUnnotify(HPOWERNOTIFY){++unregistrations;return TRUE;}
+#define RegisterPowerSettingNotification watchNotify
+#define UnregisterPowerSettingNotification watchUnnotify
+static void gamepadSerialPostEvent(const char*,const json&){}
+static void traceLog(const char*,const char*){++failures;}
+#define YMCC_IPC_PEAK_DIAGNOSTICS
+struct MediaWatchPhase {enum Value{Lock,Collect,Watcher,PowerNotify};};
+struct MediaWatchPeak {struct Clock{explicit Clock(MediaWatchPhase::Value){} void finish(){}};};
+static auto& sharedGameMediaStore(){return *store;}
+static unsigned remaining(const std::vector<fs::path>& paths){unsigned n=0;for(const auto& p:paths)if(fs::exists(p))++n;return n;}
+static void revoke(){++snapshot.generation;++snapshot.publicationRevision;mirrors.revoke();}
+static int __cdecl readPower(power::SharedPowerV1* out,std::uint32_t size){
+    if(size!=sizeof(snapshot))return 0;
+    if(!revokeWhenRemoved.empty()&&remaining(revokeWhenRemoved)<revokeWhenRemoved.size()){
+        revokeWhenRemoved.clear();fired=true;
+        if(ticketOnly)++g_gameMediaWatchIngress;else revoke();
+    }
+    *out=snapshot;return 1;
+}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readPower,old);}
+/* POWER_SCOPE */
+static json ingress(json args){const std::string cmd="gameMedia.watch";
+/* WATCH_INGRESS */
+return args;}
+static auto handler=/* WATCH_HANDLER */;
+static unsigned checks=0;
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static fs::path file(const fs::path& dir,std::wstring_view name,bool aged=true){
+    fs::create_directories(dir);const auto path=dir/name;
+    {std::ofstream out(path,std::ios::binary);out<<"private fixture";if(!out)throw std::runtime_error("write fixture");}
+    if(aged)fs::last_write_time(path,fs::file_time_type::clock::now()-std::chrono::hours(48));
+    return path;
+}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)throw std::runtime_error("Expected fresh fixture root");
+    const auto root=fs::absolute(argv[1]);if(fs::exists(root))throw std::runtime_error("Fixture root already exists");
+    store=std::make_unique<ymcc::media::Store>(root);store->registerEntry({{"appId",570},{"name","Watch fixture"}});
+    snapshot.generation=7;snapshot.publicationRevision=19;snapshot.flags=power::kKnown|power::kHardwareAllowed;
+    const auto assets=root/L"artwork"/L"video",temps=root/L"cache"/L"jobs"/L"game-media";
+    const auto old=file(assets,L"00000000000000000000000000000001.mp4");
+    const auto temp=file(temps,L"00000000000000000000000000000002.part");
+    const auto fresh=file(assets,L"00000000000000000000000000000003.mp4",false);
+    const auto foreign=file(assets,L"not-ours.mp4");
+    const auto resume=file(temps,L"00000000000000000000000000000004.part");
+    file(temps,L"00000000000000000000000000000004.resume.json");
+    auto preSleep=ingress({{"enabled",true}});revoke();
+    check(handler(preSleep)==true&&registrations==1,"Old start did not establish passive watch");
+    check(fs::exists(old)&&fs::exists(temp),"Old queued start deleted files in new Ready");
+    auto stalePublication=ingress({{"enabled",true}});++snapshot.publicationRevision;
+    check(handler(stalePublication)==true&&fs::exists(old),"Inexact publication ran maintenance");
+    snapshot.flags|=power::kNotificationPending;
+    auto forged=ingress({{"enabled",true},{"_nativeMediaWatchIngress",999u},{"_nativeMediaWatchPower",preSleep.value("_nativeMediaWatchPower",json::object())}});
+    check(!forged.contains("_nativeMediaWatchPower")&&forged["_nativeMediaWatchIngress"]!=999u,"Ingress trusted caller stamp");
+    check(handler(forged)==true&&registrations==1&&fs::exists(old),"Pending power disturbed passive watch or cleaned");
+    auto stopped=ingress({{"enabled",false},{"_nativeMediaWatchPower",json::object()}});
+    check(!stopped.contains("_nativeMediaWatchPower")&&handler(stopped)==true&&unregistrations==1,"Stop was coupled to admission");
+    check(handler(forged)==false&&registrations==1,"Stale enable resurrected stopped watch");
+    snapshot.flags&=~power::kNotificationPending;revoke();
+    const auto preserved=file(assets,L"00000000000000000000000000000005.mp4");
+    revokeWhenRemoved={old,preserved};
+    check(handler(ingress({{"enabled",true}}))==true&&registrations==2,"Revocation broke passive ACK");
+    check(fired&&remaining({old,preserved})==1&&fs::exists(temp),"Asset sweep did not stop after first committed delete");
+    const auto temp2=file(temps,L"00000000000000000000000000000006.part.segment");
+    fired=false;ticketOnly=true;revokeWhenRemoved={temp,temp2};
+    check(handler(ingress({{"enabled",true}}))==true&&registrations==2,"Retry unnecessarily recreated watcher");
+    check(fired&&remaining({old,preserved})==0&&remaining({temp,temp2})==1,"New intent did not stop the temporary sweep");
+    check(handler(ingress({{"enabled",true}}))==true&&remaining({temp,temp2})==0,"Fresh intent failed to finish interrupted cleanup");
+    check(fs::exists(resume)&&fs::exists(fresh)&&fs::exists(foreign)&&failures==0,"Cleanup touched excluded files or threw");
+    file(assets,old.filename().wstring());
+    check(handler(ingress({{"enabled",true}}))==true&&fs::exists(old),"Completed maintenance repeated on redundant start");
+    check(handler(ingress({{"enabled",false}}))==true&&unregistrations==2,"Final passive unregister failed");
+    // The real Store mutex cannot be obtained until after the original permit is retired.
+    ymcc::media::atomicWrite(root/L"config"/L"game-media.json",json::object());
+    std::atomic<bool> permit=true;
+    std::promise<void> reached;auto waiting=reached.get_future();
+    auto held=std::make_unique<ymcc::media::Lock>(root);
+    auto sweep=std::async(std::launch::async,[&]{
+        unsigned checksAtLock=0;
+        return store->collectOrphans([&]{
+            if(++checksAtLock==1){const bool before=permit.load();reached.set_value();return before;}
+            return permit.load();
+        });
+    });
+    waiting.get();permit.store(false);held.reset();
+    check(sweep.get()["examined"]==0&&fs::exists(old),"Store inspected invalid index after permission retired while waiting");
+    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

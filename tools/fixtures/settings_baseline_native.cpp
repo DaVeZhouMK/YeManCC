@@ -1791,10 +1791,12 @@ static void ipc_on(const char* name,std::function<json(const json&)> handler){
  else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
  else if(command=="settings.monitorUnderlay.write")monitorUnderlayWriteHandler=std::move(handler);
  else if(command=="settings.monitorEditor.write")monitorEditorWriteHandler=std::move(handler);
- else if(command=="settings.fanBoot.write"||command=="settings.wallpaperPosition.write"||command=="settings.keyFeedback.write")return; // Separate real-file scopes own these endpoints.
+ else if(command=="settings.fanBoot.write"||command=="settings.wallpaperPosition.write"||command=="settings.wallpaperTuning.write"||command=="settings.keyFeedback.write")return; // Separate real-file scopes own these endpoints.
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
+// Simulated WebView/document counters for the extracted scoped settings route.
+static std::atomic<unsigned long long> g_webviewGeneration{1},g_monitorDocumentRevision{1};
 static void registerWriteHandler(){
 // SETTINGS_BASELINE_PRODUCTION_HANDLER
 }
@@ -1988,6 +1990,23 @@ static int runMonitorEditorScope(int argc, char** argv) {
    cases.push_back(name);
   };
   reject("switched bank",switched,request(before,next));
+  auto statusBefore=before;
+  monitor(statusBefore)["gamepadStatusEnabled"]=true;
+  monitor(statusBefore)["gamepadStatusPosition"]={{"x",.2},{"y",.3},{"revision",7}};
+  auto statusNext=statusBefore;
+  monitor(statusNext)["gamepadStatusPosition"]={{"x",.4},{"y",.3},{"revision",8}};
+  auto statusPeer=statusBefore;monitor(statusPeer)["gamepadStatusEnabled"]=false;
+  reject("passive gamepad disabled before commit",statusPeer,request(statusBefore,statusNext));
+  statusPeer=statusBefore;monitor(statusPeer)["ymcc"]["dragLocked"]=true;
+  reject("passive gamepad locked before commit",statusPeer,request(statusBefore,statusNext));
+  statusPeer=statusBefore;monitor(statusPeer)["gamepadStatusPosition"]["y"]=.6;
+  reject("passive gamepad full position preimage changed",statusPeer,request(statusBefore,statusNext));
+  statusPeer=statusBefore;monitor(statusPeer)["ymcc"]["gap"]=11;
+  seed(statusPeer);
+  const auto statusReceipt=monitorEditorWriteHandler(request(statusBefore,statusNext));
+  monitor(statusPeer)["gamepadStatusPosition"]=monitor(statusNext)["gamepadStatusPosition"];
+  need(statusReceipt.value("ok",false)&&disk()==statusPeer,"normal passive position lost unrelated appearance");
+  cases.push_back("passive gamepad position preserves unrelated appearance");
   auto peer=before;monitor(peer)["ymccTemplateResets"]["B"]=5;reject("new reset",peer,request(before,next));
   peer=before;monitor(peer)["output"]="rtss";reject("new output",peer,request(before,next));
   peer=before;monitor(peer)["ymccCarrier"]="steam-preferred";reject("new carrier",peer,request(before,next));
@@ -2055,22 +2074,52 @@ static int runMonitorEditorFileWriter(int argc,char** argv) {
  if(argc!=6)return 2;
  try {
   namespace io=settingsIoFixture;
-  const auto owned=std::filesystem::absolute(argv[3]);
-  const std::string token=argv[5];
+  namespace fs=std::filesystem;
+  const auto owned=fs::absolute(argv[3]).lexically_normal();
+  const DWORD required=GetEnvironmentVariableW(L"YMCC_BASELINE_EVIDENCE",nullptr,0);
+  need(required>1&&required<32768,"missing isolated evidence directory");
+  std::wstring evidence(required,L'\0');
+  const DWORD copied=GetEnvironmentVariableW(L"YMCC_BASELINE_EVIDENCE",evidence.data(),required);
+  need(copied>0&&copied<required,"isolated evidence directory changed");
+  evidence.resize(copied);
+  const fs::path base(evidence);
+  need(base.is_absolute()&&owned.parent_path()==base.lexically_normal()&&
+    (owned.filename()==L"owned"||owned.filename().wstring().starts_with(L"owned-editor-")),"writer requires a private evidence child");
+  for(auto dir=owned;;dir=dir.parent_path()){
+   const DWORD attr=GetFileAttributesW(dir.c_str());
+   need(attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY)&&!(attr&FILE_ATTRIBUTE_REPARSE_POINT),"invalid private evidence directory");
+   if(dir==dir.root_path())break;
+  }
+  for(const auto* name:{L"before.json",L"yeman-settings.json",L"yeman-settings.json.bak"}){
+   const DWORD attr=GetFileAttributesW((owned/name).c_str());
+   if(attr==INVALID_FILE_ATTRIBUTES){
+    need(std::wstring_view(name)==L"yeman-settings.json.bak"&&GetLastError()==ERROR_FILE_NOT_FOUND,"missing private settings file");
+   }else need(!(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),"invalid private settings file");
+  }
+  const std::string token=argv[5], mode=argv[4];
   need(token.size()==32&&token.find_first_not_of("0123456789abcdef")==token.npos,"invalid isolated mutex identity");
   io::sharedTestMutexId.assign(token.begin(),token.end());
   io::YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();
   io::YM_SETTINGS_BACKUP_FILE=io::YM_SETTINGS_FILE+L".bak";
   std::ifstream preimage(owned/L"before.json");json before;preimage>>before;need(!preimage.fail(),"missing preimage");
-  const auto radius=std::stoi(argv[4]);need(radius==11||radius==17,"unexpected test radius");
   auto next=before;auto& monitor=next["rtss"]["monitorOutput"];
-  monitor["ymcc"]["radius"]=radius;monitor["ymccTemplates"]["B"]["radius"]=radius;
+  json proposal={{"mode",mode}};
+  if(mode=="11"||mode=="17"){
+   const int radius=mode=="11"?11:17;
+   monitor["ymcc"]["radius"]=radius;monitor["ymccTemplates"]["B"]["radius"]=radius;
+   proposal["proposedRadius"]=radius;
+  }else if(mode=="peer-disable")monitor["gamepadStatusEnabled"]=false;
+  else if(mode=="peer-lock")monitor["ymcc"]["dragLocked"]=true;
+  else if(mode=="peer-y")monitor["gamepadStatusPosition"]["y"]=.6;
+  else if(mode=="peer-gap")monitor["ymcc"]["gap"]=11;
+  else if(mode=="position")monitor["gamepadStatusPosition"]={{"x",.4},{"y",.3},{"revision",8}};
+  else need(false,"unknown editor writer mode");
   json committed;bool conflict=false;
   const bool ok=io::ymSettingsWriteDocument(next.dump(),nullptr,&before,&committed,false,-1,nullptr,nullptr,false,{},nullptr,nullptr,
     {},nullptr,nullptr,nullptr,nullptr,nullptr,&conflict);
   need(ok!=conflict,"expected commit or typed conflict");
-  std::cout<<json{{"ok",ok},{"conflict",conflict},{"pid",::GetCurrentProcessId()},{"proposedRadius",radius},
-    {"mutexId",token},{"document",committed}}.dump()<<'\n';
+  proposal.update(json{{"ok",ok},{"conflict",conflict},{"pid",::GetCurrentProcessId()},{"mutexId",token},{"document",committed}});
+  std::cout<<proposal.dump()<<'\n';
   return 0;
  }catch(const std::exception& error){std::cerr<<"FAIL monitor-editor writer "<<error.what()<<'\n';return 1;}
 }

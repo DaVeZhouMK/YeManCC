@@ -120,10 +120,13 @@ inline bool currentRequest(const std::function<bool()>& isCurrent) noexcept {
 inline int __cdecl nativeRequestOwnerReader(std::uintptr_t context) noexcept {
     try{const auto* owner=reinterpret_cast<const std::function<bool()>*>(context);return !stopping().load(std::memory_order_acquire)&&owner&&currentRequest(*owner)?1:0;}catch(...){return 0;}
 }
-inline Json requestCore(const std::wstring& powerRoot,const std::wstring& stateRoot,const Json& input,Json& detail,const std::function<bool()>& isCurrent={}){
+inline Json powerRequestExpired(){return failure("电源状态已变化，未提交充电设置");}
+inline Json requestCore(const std::wstring& powerRoot,const std::wstring& stateRoot,const Json& input,Json& detail,
+                        const std::function<bool()>& isCurrent={},const std::function<bool()>& startCurrent={}){
     try{
         if(stopping().load(std::memory_order_acquire))return failure("充电组件正在退出");
         if(!currentRequest(isCurrent))return failure("BOOT_CHARGE_REQUEST_EXPIRED");
+        if(!currentRequest(startCurrent))return powerRequestExpired();
         detail["runtime"]=runtimeIdentity(powerRoot);detail["stage"]="load-in-process";
         component().load(powerRoot);
         if(stopping().load(std::memory_order_acquire))return failure("充电组件正在退出");
@@ -139,7 +142,11 @@ inline Json requestCore(const std::wstring& powerRoot,const std::wstring& stateR
         if(hello.value("execution",std::string{})!="in-process"||hello.value("processId",0u)!=GetCurrentProcessId())return failure("充电组件未绑定当前 YMCC 进程");
         detail["phase"]="operation";detail["stage"]="in-process-dispatch";
         auto bound=input;bound["protocol"]=kHostProtocol;bound["sourceId"]=kHostSourceId;
-        auto result=component().call(envelope(std::move(bound)));
+        auto dispatch=envelope(std::move(bound));
+        // Admission to call, not evidence of its completion: do not turn a
+        // returned device receipt into a pre-dispatch refusal after this point.
+        if(!currentRequest(startCurrent))return powerRequestExpired();
+        auto result=component().call(dispatch);
         if(stopping().load(std::memory_order_acquire)||!currentRequest(isCurrent))return failure("BOOT_CHARGE_REQUEST_EXPIRED");
         if(result.contains("error"))return failure(result.at("error").get<std::string>().c_str());return result;
     }catch(const std::exception& e){return failure(e.what());}
@@ -157,9 +164,11 @@ inline Json shutdown(const std::wstring& stateRoot){
         trace(stateRoot,"in-process-stop",result);return result;
     }catch(const std::exception& e){Json result{{"ok",false},{"reason",e.what()},{"recoveryJournalPreserved",true}};trace(stateRoot,"in-process-stop-failed",result);return result;}
 }
-inline Json request(const std::wstring& powerRoot,const std::wstring& stateRoot,const Json& input,const std::function<bool()>& isCurrent={},const char* readSource=nullptr){
+inline Json request(const std::wstring& powerRoot,const std::wstring& stateRoot,const Json& input,const std::function<bool()>& isCurrent={},
+                    const char* readSource=nullptr,const std::function<bool()>& startCurrent={}){
     if(stopping().load(std::memory_order_acquire))return failure("充电组件正在退出");
     if(!currentRequest(isCurrent))return failure("BOOT_CHARGE_REQUEST_EXPIRED");
+    if(!currentRequest(startCurrent))return powerRequestExpired();
     std::unique_lock<std::timed_mutex> serial(lock(),std::defer_lock);
     if(!serial.try_lock_for(std::chrono::seconds(30)))return failure("充电控制正在处理其他请求，请稍后重试");
     if(!currentRequest(isCurrent))return failure("BOOT_CHARGE_REQUEST_EXPIRED");
@@ -167,7 +176,7 @@ inline Json request(const std::wstring& powerRoot,const std::wstring& stateRoot,
     Json detail{{"operation",input.value("op","")}};if(input.contains("target"))detail["target"]=input["target"];
     if(readSource&&detail["operation"]=="get")detail["readSource"]=readSource;
     trace(stateRoot,"request-start",detail);
-    auto result=requestCore(powerRoot,stateRoot,input,detail,isCurrent);detail["elapsedMs"]=GetTickCount64()-start;
+    auto result=requestCore(powerRoot,stateRoot,input,detail,isCurrent,startCurrent);detail["elapsedMs"]=GetTickCount64()-start;
     for(const auto* key:{"ok","supported","batteryPresent","model","family","currentLimit","requestedLimit","managed","verification","reason"})if(result.contains(key))detail[key]=result[key];
     trace(stateRoot,"request-result",std::move(detail));return currentRequest(isCurrent)?result:failure("BOOT_CHARGE_REQUEST_EXPIRED");
 }

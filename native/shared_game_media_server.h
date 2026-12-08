@@ -132,34 +132,34 @@ public:
     // Old clients may still send a warm request. It cannot schedule file reads.
     size_t prewarm(const Store&,const Json&){return 0;}
     CachePrewarmer::Stats prewarmStats(){return {};}
-    void reconcile(const Json& entry){std::lock_guard lock(mutex_);reconcileLocked(entry,entry.value("key",std::string{}));}
-    std::string expose(const Store& store,const Json& entry,const Json* playback30=nullptr,fs::path* checkedPath=nullptr){
-        return exposeImpl(store,entry,playback30,checkedPath,nullptr);
+    void reconcile(const Json& entry,const std::function<void()>& check={}){if(check)check();std::lock_guard lock(mutex_);if(check)check();reconcileLocked(entry,entry.value("key",std::string{}));}
+    std::string expose(const Store& store,const Json& entry,const Json* playback30=nullptr,fs::path* checkedPath=nullptr,const std::function<void()>& check={}){
+        return exposeImpl(store,entry,playback30,checkedPath,nullptr,nullptr,check);
     }
-    std::string exposeSlot(const Store& store,const Json& entry,const char* slot,fs::path* checkedPath=nullptr){
-        return exposeImpl(store,entry,nullptr,checkedPath,nullptr,&entry.at("assets").at(slot));
+    std::string exposeSlot(const Store& store,const Json& entry,const char* slot,fs::path* checkedPath=nullptr,const std::function<void()>& check={}){
+        return exposeImpl(store,entry,nullptr,checkedPath,nullptr,&entry.at("assets").at(slot),check);
     }
     template<class PrepareLocal>
-    std::string exposeSelectedWithLocalPath(const Store& store,const Json& entry,PrepareLocal&& prepareLocal){
-        auto path=store.assetPath(entry.at("asset"));
+    std::string exposeSelectedWithLocalPath(const Store& store,const Json& entry,PrepareLocal&& prepareLocal,const std::function<void()>& check={}){
+        if(check)check();auto path=store.assetPath(entry.at("asset"));
         // Finish local URL generation before HTTP reconciliation or publication.
         prepareLocal(static_cast<const fs::path&>(path));
-        return exposeImpl(store,entry,nullptr,nullptr,&path);
+        return exposeImpl(store,entry,nullptr,nullptr,&path,nullptr,check);
     }
 private:
-    std::string exposeImpl(const Store& store,const Json& entry,const Json* playback30,fs::path* checkedPath,fs::path* selectedPath,const Json* slotAsset=nullptr){
-        if(checkedPath)checkedPath->clear();
-        if((!slotAsset&&!entry.contains("asset"))||entry.value("deleted",false)){reconcile(entry);return {};}
+    std::string exposeImpl(const Store& store,const Json& entry,const Json* playback30,fs::path* checkedPath,fs::path* selectedPath,const Json* slotAsset,const std::function<void()>& check){
+        if(check)check();if(checkedPath)checkedPath->clear();
+        if((!slotAsset&&!entry.contains("asset"))||entry.value("deleted",false)){reconcile(entry,check);return {};}
         const auto& original=slotAsset?*slotAsset:entry["asset"];
         const auto slot=original.value("kind",std::string{})=="video"?"dynamic":"static";
-        if(entry.contains("invalidSlots")&&entry["invalidSlots"].value(slot,std::string{})==original.value("id",std::string{})){reconcile(entry);return {};}
+        if(entry.contains("invalidSlots")&&entry["invalidSlots"].value(slot,std::string{})==original.value("id",std::string{})){reconcile(entry,check);return {};}
         if(playback30){const auto* match=Store::playback30Asset(original);if(!match||*match!=*playback30)return {};}
         const auto& asset=playback30?*playback30:original;
         auto id=asset.value("id",std::string{})+"."+asset.value("extension",std::string{});auto path=selectedPath?std::move(*selectedPath):store.assetPath(asset);
         if(checkedPath)*checkedPath=path;
         const auto entryKey=entry.value("key",std::string{}),key=entryKey+":"+asset.value("kind",std::string{});
         std::lock_guard lock(mutex_);
-        if(!reconcileLocked(entry,entryKey))return {};
+        if(check)check();if(!reconcileLocked(entry,entryKey))return {};
         const auto fallback=playback30?original.value("id",std::string{})+"."+original.value("extension",std::string{}):std::string{};
         for(auto it=assets_.begin();it!=assets_.end();)if(it->second.key==key&&it->second.fallback==fallback&&it->first!=id)it=assets_.erase(it);else ++it;
         assets_[id]={path,asset.value("mime",std::string{}),key,fallback,powerPolicy::ticket()};

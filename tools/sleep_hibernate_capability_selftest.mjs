@@ -10,19 +10,31 @@ import { preparePerformanceEvidence } from './fixtures/performance_entry_evidenc
 assert(process.argv.length === 3 && !process.argv[2].startsWith('--'), 'Supply a fresh evidence directory');
 const requested = path.resolve(process.argv[2]);
 const writeBinding = preparePerformanceEvidence(requested,'source.json');
-const binding = extract(fs.readFileSync('native/main.cpp','utf8'), 'sgHibernateState');
-writeBinding(binding);
+const source = fs.readFileSync('native/main.cpp','utf8');
+const bindings = ['sgPlatformIsAlwaysOnAlwaysConnected', 'sgModernStandbyRepairCapability', 'sgHibernateState'].map(name => extract(source, name));
+writeBinding({functions:bindings});
 const out = fs.realpathSync(requested);
 fs.writeFileSync(path.join(out,'test.cpp'),String.raw`
 #include <windows.h>
 #include <powrprof.h>
 #include <cassert>
+#include <atomic>
+#include <optional>
 #include <cstdio>
+#include <cstring>
 #include "json.hpp"
 using json = nlohmann::json;
 static SYSTEM_POWER_CAPABILITIES fixtureCaps{};
 static bool fixtureCapsKnown=true;
-static BOOLEAN mockCaps(PSYSTEM_POWER_CAPABILITIES value) {*value=fixtureCaps;return fixtureCapsKnown?TRUE:FALSE;}
+static unsigned capsCalls=0;
+static void (*afterCapsRead)()=nullptr;
+static BOOLEAN mockCaps(PSYSTEM_POWER_CAPABILITIES value) {
+    ++capsCalls;
+    *value=fixtureCaps;
+    const BOOLEAN known=fixtureCapsKnown?TRUE:FALSE;
+    if(const auto hook=afterCapsRead) { afterCapsRead=nullptr; hook(); }
+    return known;
+}
 static LSTATUS mockOpen(HKEY,LPCWSTR,DWORD,REGSAM,PHKEY){return ERROR_SUCCESS;}
 static LSTATUS mockQuery(HKEY,LPCWSTR,LPDWORD,LPDWORD type,LPBYTE data,LPDWORD){*type=REG_DWORD;*reinterpret_cast<DWORD*>(data)=1;return ERROR_SUCCESS;}
 static LSTATUS mockClose(HKEY){return ERROR_SUCCESS;}
@@ -30,8 +42,46 @@ static LSTATUS mockClose(HKEY){return ERROR_SUCCESS;}
 #define RegOpenKeyExW mockOpen
 #define RegQueryValueExW mockQuery
 #define RegCloseKey mockClose
-`+binding.code+String.raw`
-int main(){
+`+bindings.map(binding=>binding.code).join('\n')+String.raw`
+int main(int argc, char** argv){
+    if(argc==2 && std::strcmp(argv[1],"settings-first")==0){
+        fixtureCaps.AoAc=TRUE;
+        assert(sgHibernateState().at("modernStandbySupported")==true);
+        assert(sgModernStandbyRepairCapability()==true&&capsCalls==1);
+        std::puts("PASS: settings-first capability avoids bootstrap query");
+        return 0;
+    }
+    if(argc==2 && std::strcmp(argv[1],"settings-during-bootstrap")==0){
+        // Interleave the settings receipt after the old query captures classic.
+        fixtureCaps.AoAc=FALSE;
+        afterCapsRead=[] {
+            fixtureCaps.AoAc=TRUE;
+            assert(sgHibernateState().at("modernStandbySupported")==true);
+        };
+        assert(sgModernStandbyRepairCapability()==true&&capsCalls==2);
+        assert(sgModernStandbyRepairCapability()==true&&capsCalls==2);
+        std::puts("PASS: late bootstrap cannot overwrite settings capability");
+        return 0;
+    }
+    assert(argc==1);
+    // A transient bootstrap failure cannot disagree permanently with the
+    // existing sleep page's later positively identified S0 capability.
+    fixtureCapsKnown=false;
+    assert(!sgModernStandbyRepairCapability().has_value());
+    assert(!sgModernStandbyRepairCapability().has_value()&&capsCalls==1);
+    fixtureCaps.AoAc=TRUE;
+    assert(sgHibernateState().at("modernStandbySupported")==nullptr);
+    assert(!sgModernStandbyRepairCapability().has_value()&&capsCalls==2);
+    fixtureCapsKnown=true;
+    assert(sgHibernateState().at("modernStandbySupported")==true);
+    assert(sgModernStandbyRepairCapability()==true&&capsCalls==3);
+    fixtureCapsKnown=false;
+    assert(sgHibernateState().at("modernStandbySupported")==nullptr);
+    assert(sgModernStandbyRepairCapability()==true&&capsCalls==4);
+    fixtureCapsKnown=true;
+    fixtureCaps.AoAc=FALSE;
+    assert(sgHibernateState().at("modernStandbySupported")==false);
+    assert(sgModernStandbyRepairCapability()==false&&capsCalls==5);
     const auto check=[](bool s4,bool present,BYTE type,const json& expected){
         fixtureCaps.SystemS4=s4;fixtureCaps.HiberFilePresent=present;fixtureCaps.HiberFileType=type;
         const auto result=sgHibernateState();
@@ -54,17 +104,19 @@ int main(){
             assert(result.at("fullS4Available")== (known ? json(true) : json(nullptr)));
         }
     }
-    std::puts("PASS: 14 capability projections; Registry and Windows power APIs mocked");
+    std::puts("PASS: 14 capability projections and bootstrap failure recovery; Registry and Windows power APIs mocked");
 }`);
 const vc = String.raw`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`;
 const compile = path.join(out,'compile.cmd');
 fs.writeFileSync(compile,calibrationToolchainPreamble(vc)+
   `cl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /MT /I"${path.resolve('deps/json')}" test.cpp /Fe:test.exe\r\n`);
 const env = {...process.env, TMP:out, TEMP:out, TMPDIR:out};
-for(const [stage,exe,args] of [['compile','cmd.exe',['/d','/c','compile.cmd']],['run',path.join(out,'test.exe'),[]]]){
+const testExe=path.join(out,'test.exe');
+for(const [stage,exe,args] of [['compile','cmd.exe',['/d','/c','compile.cmd']],['run',testExe,[]],
+    ['settings-first',testExe,['settings-first']],['settings-during-bootstrap',testExe,['settings-during-bootstrap']]]){
   const result=spawnSync(exe,args,{cwd:out,encoding:'utf8',env});
   fs.writeFileSync(path.join(out,stage+'.log'),(result.stdout??'')+(result.stderr??''));
   assert.equal(result.status,0,result.stdout||result.stderr||String(result.error));
-  if(stage==='run') process.stdout.write(result.stdout);
+  if(stage!=='compile') process.stdout.write(result.stdout);
 }
 for (const name of ['test.exe','test.obj']) fs.unlinkSync(path.join(out,name));

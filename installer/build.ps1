@@ -76,7 +76,7 @@ $buildInfo=Join-Path $BuildRoot 'BuildInfo.cs'
 ('namespace YeMan.Setup { public static class BuildInfo { public const string CoreVersion="'+$coreVersion+'"; public const string ProgramVersion="'+$programVersion+'"; public const string DesktopRuntimeVersion="'+$desktopRuntimeVersion+'"; public const string HwVersion="'+$hwVersion+'"; public const string HwFileVersion="'+$hwFileVersion+'"; public const string ManifestSha256="'+$hash+'"; } }') | Set-Content -LiteralPath $buildInfo -Encoding utf8
 $payload=Join-Path $BuildRoot 'core-payload.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$payload,[IO.Compression.CompressionLevel]::NoCompression,$false)
-$out=Join-Path $BuildRoot '安装YeManCC.exe'
+$out=Join-Path $BuildRoot ('安装野蛮控制台YeManCC-{0}-{1}.exe' -f $programVersion,$InstallerRevision)
 & (Join-Path $sourceRoot 'Compile-Setup.ps1') -SourceRoot $sourceRoot -Payload $payload -BuildInfo $buildInfo -SdkRoot $sdkRoot -Output $out -MaintenancePublicKey $MaintenancePublicKey
 if((Get-Item -LiteralPath $out).VersionInfo.FileVersion -cne $coreVersion){throw 'Installer file version differs from its release ZIP/revision'}
 $assembly=[Reflection.Assembly]::LoadFile($out)

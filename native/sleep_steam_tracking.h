@@ -89,11 +89,12 @@ struct Binding {
     unsigned line=0;
     bool exactPath=false;
 };
-inline Binding track(const std::vector<std::string>& lines,std::uint32_t pid,const std::string& exe,
+template<typename Line>
+inline Binding trackImpl(const std::vector<Line>& lines,std::uint32_t pid,const std::string& exe,
     const std::string& earliest,const std::string& latest,
     TrackingScope scope=TrackingScope::RunningListAndProcess) {
     Binding result;if(!pid||exe.empty()||earliest.empty()||latest.empty()||earliest>latest)return result;
-    if(!trackerLinesWithinBudget(lines)){result.status="incomplete";return result;}
+    if(!trackerLinesWithinBudgetImpl(lines)){result.status="incomplete";return result;}
     std::map<std::uint32_t,Binding> live;bool removed=false;unsigned scanned=0;
     for(const auto& row:lines) {
         ++scanned;
@@ -124,6 +125,11 @@ inline Binding track(const std::vector<std::string>& lines,std::uint32_t pid,con
     }
     if(live.size()==1)return live.begin()->second;
     result.status=live.empty()?(removed?"removed":"unknown"):"ambiguous";return result;
+}
+inline Binding track(const std::vector<std::string>& lines,std::uint32_t pid,const std::string& exe,
+    const std::string& earliest,const std::string& latest,
+    TrackingScope scope=TrackingScope::RunningListAndProcess) {
+    return trackImpl(lines,pid,exe,earliest,latest,scope);
 }
 // Parse the two requested views together. Each owns its independent lifetime state;
 // the original single-view parser above remains the unchanged standalone path.

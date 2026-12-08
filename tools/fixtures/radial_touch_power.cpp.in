@@ -1,0 +1,85 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "sleep_power_revocation.h"
+#include "radial_release.h"
+#include "json.hpp"
+#include <functional>
+#include <iostream>
+using json=nlohmann::json;
+namespace sleep=ymcc::sleeppower;
+static sleep::SharedPowerV1 state;
+static sleep::RevocationMirrors mirrors;
+static int __cdecl readPower(sleep::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(state))return 0;*out=state;return 1;}
+static bool captureSharedPowerLifecycle(sleep::SharedPowerV1& out) noexcept{return sleep::capturePower(readPower,out);}
+static bool sharedPowerLifecycleCurrent(const sleep::SharedPowerV1& old) noexcept{return sleep::powerCurrent(readPower,old);}
+static auto observeSharedPowerRevocation(const sleep::SharedPowerV1& old) noexcept{return mirrors.observe(readPower,old);}
+static void deny(){state.flags=sleep::kKnown|sleep::kNotificationPending;++state.publicationRevision;mirrors.revoke();}
+static void ready(uint64_t generation){state.flags=sleep::kKnown|sleep::kHardwareAllowed;state.generation=generation;state.phase=0;++state.publicationRevision;}
+/* SCOPE */
+static std::atomic<bool> g_exitRequested{false},g_inputReady{true},g_radialUiOwnsInput{false};
+static std::atomic<unsigned long long> g_webviewGeneration{1};
+static unsigned long long g_webviewNavigationId=7;
+static HWND g_hwnd=nullptr;
+static unsigned rawInstalls=0,promotedInstalls=0,summons=0;
+static bool denyDuringRaw=false;
+namespace ymcc::radial::rawtouch {struct Context{uintptr_t window;DWORD pid;DWORD thread;uint64_t generation;};}
+static struct OverlayStub{bool hasPointerContact()const{return false;}bool ownsInputWindow(HWND)const{return false;}} g_desktopMonitorHud,g_gamepadStatusOverlay;
+namespace ymcc::screenpads {struct Surface{bool hasContacts()const{return false;}};static std::array<Surface,0> nativeInputSurfaces,nativeButtonSurfaces;}
+static bool customSteamLibraryInputSuppressed(){return false;}
+static uint64_t currentPowerGeneration(){return state.generation;}
+static struct Raw {
+    bool active=false;
+    std::function<void()> summon;
+    bool configure(bool enabled,unsigned,std::function<std::optional<ymcc::radial::rawtouch::Context>()>,std::function<void()> s,
+                   std::function<void()>,const std::function<bool()>& current={}){
+        if(!enabled)return shutdown();if(current&&!current())return false;
+        active=true;++rawInstalls;summon=std::move(s);if(denyDuringRaw)deny();return true;
+    }
+    bool installed()const{return active;}bool contactActive()const{return false;}
+    unsigned observedDevices()const{return 0;}unsigned observedReports()const{return 0;}
+    const char* reason()const{return "fixture";}
+    bool shutdown(){active=false;summon={};return true;}
+} g_radialRawTouchObserver;
+static struct Promoted{
+    bool active=false;
+    bool configure(HWND,bool enabled,unsigned,std::function<void(int,int)>,std::function<bool(POINT)>,const std::function<bool()>& current={}){
+        if(!enabled){shutdown();return true;}if(current&&!current())return false;active=true;++promotedInstalls;return true;
+    }
+    bool installed()const{return active;}void shutdown(){active=false;}void cancelContact(){}
+} g_radialTouchObserver;
+/* OWNERS */
+static void appendNativeLifecycleLog(const char*,const json&){}
+static void ipc_emit(const char*,const json&){}
+static void radialSummonRequest(const char*,int=0,int=0){++summons;}
+/* STATUS */
+static auto configure=/* CONFIGURE */;
+static void projection(){
+/* PROJECTION */
+}
+static unsigned checks=0;
+static void check(bool pass,const char* what){++checks;if(!pass)throw std::runtime_error(what);}
+int main(){try{
+  ymcc::radial::setTestingEnabled(true);ready(1);deny();
+  const json on={{"enabled",true},{"monitorHold",true},{"fullScreenHold",true}}, off={{"enabled",false}};
+  const auto stamp=[](json a){a["powerScope"]=json::array({state.generation,state.suspendSerial,state.observedNotificationSequence});a["powerPublicationRevision"]=state.publicationRevision;return a;};
+  check(configure(stamp(on))["ok"]==false&&rawInstalls==0&&promotedInstalls==0,"Raw and promoted observers installed while denied");
+  ready(2);check(configure(on)["ok"]==false&&rawInstalls==0,"Unstamped positive action was accepted");
+  const auto old=stamp(on);++state.publicationRevision;
+  check(configure(old)["ok"]==false&&rawInstalls==0,"Same tuple under old publication was accepted");
+  denyDuringRaw=true;
+  check(configure(stamp(on))["ok"]==false&&rawInstalls==1&&promotedInstalls==0&&!g_radialRawTouchObserver.installed(),"Mid-install retirement leaked or added promoted observer");
+  denyDuringRaw=false;ready(3);
+  check(configure(stamp(on))["ok"]==true&&radialTouchObserversCurrent()&&promotedInstalls==1,"Current admission did not install both observers");
+  auto staleCallback=g_radialRawTouchObserver.summon;staleCallback();
+  check(summons==1,"Current observed touch did not summon");
+  ++state.publicationRevision;projection();
+  check(radialTouchObserversCurrent()&&g_radialRawTouchObserver.installed(),"Metadata-only publication retired the live observers");
+  deny();staleCallback();
+  check(summons==1,"Retired listener callback borrowed the new power read");
+  projection();check(!g_radialTouchObserverPower&&!g_radialRawTouchObserver.installed()&&!g_radialTouchObserver.installed(),"Projection did not retire the observers");
+  check(configure(off)["ok"]==true&&!g_radialEnabled&&!g_radialMonitorHold,"OFF was not permitted during hold");
+  ready(4);check(configure(stamp(on))["ok"]==true,"Fresh Ready could not reinstall");
+  staleCallback();check(summons==1,"Old callback adopted successor observer power");
+  ++g_webviewNavigationId;projection();check(!g_radialRawTouchObserver.installed()&&!g_radialTouchObserver.installed(),"Document change left observers enabled");
+  std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

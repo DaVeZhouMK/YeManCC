@@ -6,10 +6,13 @@
 #include "json.hpp"
 #include "sleep_request_fallback.h"
 #include "sleep_power_observation.h"
+#include "sleep_kernel_cycle.h"
+#include "production_kernel_veto.inc"
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -18,12 +21,18 @@ using Mode=ymcc::sleeprequest::Mode;
 static unsigned checks=0,scenarios=0,totalSuspendCalls=0,totalMonitorCalls=0,totalWindowQueries=0;
 static void check(bool ok,const char* label){++checks;if(!ok)throw std::runtime_error(label);}
 enum class SgRetryKind {None,EntryFailure,UnexpectedWake,SleepTimeout};
+// This fixture verifies fallback routing; source transitions use the sender fixture.
+namespace ymcc::powerSource {
+struct Snapshot { bool readable=true, known=true; int ac=1; std::uint64_t revision=1; };
+static Snapshot snapshot(){return {};}
+}
 enum class SgSleepMode { Unknown, S3, S4 };
 static SgSleepMode fixtureButtonMode=SgSleepMode::S3,fixtureButtonModeAfterModern=SgSleepMode::S3;
 static SgSleepMode sgPowerButtonSleepMode(){return fixtureButtonMode;}
 struct {SgRetryKind retryKind=SgRetryKind::EntryFailure;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;} g_sgTask;
 enum class SgSuspendAdmissionKind { Retry };
-struct {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0;} g_sgInternalSleepRequest;
+struct SgInternalSleepRequestState {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0;};
+static SgInternalSleepRequestState g_sgInternalSleepRequest;
 static constexpr ULONGLONG SG_INTERNAL_SLEEP_506_WINDOW_MS=60000,SG_INTERNAL_SLEEP_506_CLOCK_SKEW_MS=2000;
 static ULONGLONG testTick=10000;
 static ULONGLONG fakeGetTickCount64(){return testTick;}
@@ -164,7 +173,7 @@ static bool productionRetrySuspendConfirmation(){
     return false;
 }
 static void reset(bool ms=true,bool ordinary=true,bool hibernate=true){
-    g_exitRequested=false;exitDuringFinalDispatch=false;
+    g_exitRequested=false;exitDuringFinalDispatch=false;g_sgKernelCycles.reset();
     g_sgInternalSleepRequest={};testTick=10000;g_sgTask.retryAttempt=0;guardArms=0;
     g_powerLifecycle=PowerLifecycle::Suspending;g_sgSleepQueryGateClosed=g_sgSleepQueryOwnsGeneration=true;g_sgSleepQueryGeneration=7;g_sgRetryDueTick=1;
     capability={};capability.AoAc=ms;capability.SystemS3=ordinary;capability.SystemS4=hibernate;capability.HiberFilePresent=hibernate;
@@ -186,11 +195,11 @@ static void setRetryIntent(ULONGLONG intent){g_sgLastPowerButtonSleepIntentFileT
 static json outcomes=json::array(),selectedCases=json::array();
 static void run(const std::string& label,const std::vector<Mode>& expected,bool accepted,Mode target,DWORD error=0,
     Mode first=Mode::ModernStandby,Mode last=Mode::Sleep,bool staged=false,
-    const ymcc::sleeppower::SharedPowerV1* preparation=nullptr,std::uint64_t retryGeneration=0,std::uint64_t retryNotification=0){
+    const ymcc::sleeppower::SharedPowerV1* preparation=nullptr,std::uint64_t retryGeneration=0,std::uint64_t retryNotification=0,ULONGLONG admittedRetryIntent=0){
     ++scenarios;selectedCases.push_back(label);
     // Exercise the production default arguments for the ordinary entry point.
     const auto result=first==Mode::ModernStandby && last==Mode::Sleep && !staged && !preparation
-        ? sgRequestSystemSleep() : sgRequestSystemSleep(first,last,staged,preparation,retryGeneration,retryNotification);
+        ? sgRequestSystemSleep() : sgRequestSystemSleep(first,last,staged,preparation,retryGeneration,retryNotification,admittedRetryIntent);
     check(calls==expected,label.c_str());check(result.accepted==accepted,label.c_str());check(result.target==target,label.c_str());
     check(result.requestError==error,label.c_str());
     check(!facts.empty() && facts.back().first=="sleep-request-route-result","route result always recorded");
@@ -370,7 +379,7 @@ int main(int argc,char**argv){try{
     reset();selectRetryKind(SgRetryKind::UnexpectedWake);modern={false,ERROR_NOT_SUPPORTED};fixtureButtonModeAfterModern=SgSleepMode::Unknown;
     run("unexpected wake rechecks unknown button action between routes",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED);
     reset();modern={false,ERROR_NOT_SUPPORTED};generationAfterModern=true;run("new power generation cancels between modes",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED);
-    for(const auto boundary:{0,1,2,3,4}){
+    for(const auto boundary:{0,1,2,3,4,5,6}){
         reset();
         testNotificationSequence=12;
         ymcc::sleeppower::SharedPowerV1 preparation;
@@ -378,13 +387,17 @@ int main(int argc,char**argv){try{
         const bool same=boundary==0;
         const auto originalGeneration=testGeneration-(boundary==1);
         const auto originalNotification=testNotificationSequence-(boundary==2);
+        const auto originalIntent=g_sgLastPowerButtonSleepIntentFileTime.load();
+        if(boundary==5)g_sgLastPowerButtonSleepIntentFileTime=originalIntent+1;
         if(boundary==3)++testGeneration;
         if(boundary==4)++testNotificationSequence;
         run(same ? "original retry scope sends" : boundary==1 ? "new generation during retry preparation vetoes" :
             boundary==2 ? "new notification during retry preparation vetoes" : boundary==3 ? "generation changed after matching retry preparation" :
-            "notification changed after matching retry preparation",same ? std::vector<Mode>{Mode::ModernStandby}:std::vector<Mode>{},
+            boundary==4 ? "notification changed after matching retry preparation" :
+            boundary==5 ? "new intent without generation or notification change cannot be borrowed" :
+            "no admitted intent cannot borrow current intent",same ? std::vector<Mode>{Mode::ModernStandby}:std::vector<Mode>{},
             same,Mode::ModernStandby,same ? ERROR_SUCCESS:ERROR_CANCELLED,Mode::ModernStandby,Mode::Sleep,false,
-            &preparation,originalGeneration,originalNotification);
+            &preparation,originalGeneration,originalNotification,boundary==6 ? 0 : originalIntent);
         if(!same)check(privilegeCalls==0,"superseded retry is rejected before acquiring privilege");
     }
     testNotificationSequence=0;
@@ -402,6 +415,15 @@ int main(int argc,char**argv){try{
     }
     reset();g_sgLastPowerButtonSleepIntentFileTime=sgNowFileTime()-20000;g_sgLastPowerButtonWakeEventFileTime=sgNowFileTime()-10000;
     run("confirmed current-cycle wake before helper start cancels",{},false,Mode::ModernStandby,ERROR_CANCELLED);
+    for(const bool retired : {false,true}){
+        reset();
+        ymcc::sleeppower::KernelCycleSample exit;
+        exit.at=g_sgLastPowerButtonSleepIntentFileTime.load()-(retired ? 0 : 1);
+        exit.generation=testGeneration;exit.reason=-1;
+        g_sgKernelCycles.record(507,exit);
+        run(retired ? "unclassified 507 at retry intent vetoes entry-failure send" : "older unclassified 507 does not veto entry-failure send",
+            retired ? std::vector<Mode>{} : std::vector<Mode>{Mode::ModernStandby},!retired,Mode::ModernStandby,retired ? ERROR_CANCELLED : ERROR_SUCCESS);
+    }
     reset();g_sgRetryEntryFailure=false;run("disabled entry feature cannot invoke request",{},false,Mode::ModernStandby,ERROR_CANCELLED);
     reset();g_sgRetryEntryFailure=false;selectRetryKind(SgRetryKind::UnexpectedWake);run("entry feature off preserves independent unexpected wake",{Mode::ModernStandby},true,Mode::ModernStandby);
     reset();g_sgRetryEntryFailure=false;run("staged permission retains its own owner checks",{Mode::ModernStandby},true,Mode::ModernStandby,0,Mode::ModernStandby,Mode::Sleep,true);

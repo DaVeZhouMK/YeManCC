@@ -2,18 +2,22 @@
 param([string]$RecoveryScript, [switch]$ConfigurationOnly, [string]$CaseFilter="*", [string]$EvidenceDir="", [switch]$KeepEvidence)
 
 $ErrorActionPreference = 'Stop'
-if (-not $RecoveryScript) { $RecoveryScript = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\PowerControl\YeManHWiNFO.ps1' }
-# Match the production Windows PowerShell 5.1 host even when launched from pwsh.
-$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
-$RecoveryScript = [IO.Path]::GetFullPath($RecoveryScript)
+$workspace = 'G:\YeManCC-Work'
+$toolsDirectory = Join-Path $workspace 'Mainline\YeManCC-source\YeManCC\tools'
+if (-not $RecoveryScript) { $RecoveryScript = Join-Path $toolsDirectory '..\PowerControl\YeManHWiNFO.ps1' }
+$RecoveryScript = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RecoveryScript)
+if ($EvidenceDir) { $EvidenceDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir) }
+. (Join-Path $toolsDirectory 'fixture_workspace_scope.ps1')
+
+$runCases = {
+param($fixtureScratch)
+$script:tempRoot = $fixtureScratch
 $tokens = $null
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($RecoveryScript, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 # Execute actual production functions, not a parallel model of the transaction.
 # Exclude the script's exit statement and mock only OS process/UAC boundaries.
-$script:tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('YMCC HWiNFO Recovery Test ' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 $definitions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Extent.Text })
 # A real file preserves PSCommandPath/PSScriptRoot inside the extracted functions,
 # and its space-containing path exercises the UAC argument quoting at runtime.
@@ -22,7 +26,6 @@ $libraryPath = Join-Path $tempRoot 'Production Recovery Functions.ps1'
 $registryCall='[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64)'
 $libraryText=($definitions -join "`r`n").Replace($registryCall,'(Open-HWiNFOTestSensorBaseKey)')
 [IO.File]::WriteAllText($libraryPath, $libraryText)
-if($EvidenceDir){$EvidenceDir=[IO.Path]::GetFullPath($EvidenceDir);[IO.Directory]::CreateDirectory($EvidenceDir)|Out-Null}
 $script:caseResults=New-Object Collections.ArrayList
 $script:failures=0
 . $libraryPath
@@ -466,12 +469,29 @@ try {
     }
     Write-Output ("HWINFO_RECOVERY_PASS ({0} cases; actual production functions; no real HWiNFO/process/UAC operations)" -f $script:passed)
 } finally {
-    # One shell, literal paths, and an absolute temp-root check before recursion.
-    $resolvedRoot = [IO.Path]::GetFullPath($script:tempRoot)
-    $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-    if (-not $resolvedRoot.StartsWith($tempParent, [StringComparison]::OrdinalIgnoreCase) -or
-        -not ([IO.Path]::GetFileName($resolvedRoot)).StartsWith('YMCC HWiNFO Recovery Test ')) {
-        throw 'Refusing to remove a test directory outside the intended temp workspace'
+    # One shell owns the scratch scope used by direct and generated cases.
+    if ($EvidenceDir -and $script:caseResults.Count) {
+        Write-Output "HWiNFO case receipt: $(Join-Path $EvidenceDir 'cases.json')"
     }
-    if(-not $KeepEvidence){Microsoft.PowerShell.Management\Remove-Item -LiteralPath $resolvedRoot -Recurse -Force}
+}
+}
+
+$originalModulePath = $env:PSModulePath
+try {
+    # Windows PowerShell must load its own built-in modules first.
+    $env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
+    if ($EvidenceDir) {
+        Invoke-YmccWorkspaceFixture -Prefix 'hwinfo-recovery-evidence' -ToolsDirectory $toolsDirectory -OutputDirectory $EvidenceDir -Action {
+            param($caseEvidenceRoot)
+            $EvidenceDir = $caseEvidenceRoot
+            $retainedScratch = if ($KeepEvidence) { Join-Path $caseEvidenceRoot 'scratch' }
+            Invoke-YmccWorkspaceFixture -Prefix 'hwinfo-recovery' -ToolsDirectory $toolsDirectory -OutputDirectory $retainedScratch -Action $runCases
+        }
+    } else {
+        $retainedScratch = if ($KeepEvidence) { Join-Path $workspace ('Temp\hwinfo-recovery-retained-' + [guid]::NewGuid().ToString('N')) }
+        Invoke-YmccWorkspaceFixture -Prefix 'hwinfo-recovery' -ToolsDirectory $toolsDirectory -OutputDirectory $retainedScratch -Action $runCases
+    }
+    if ($script:failures -gt 0) { throw "$script:failures HWiNFO recovery fixture case(s) failed" }
+} finally {
+    $env:PSModulePath = $originalModulePath
 }

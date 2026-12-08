@@ -1,13 +1,46 @@
 import fs from'node:fs';import path from'node:path';import{createRequire}from'node:module';
-const project=path.resolve(import.meta.dirname,'..'),sharedSteam=process.argv[2]==='--shared-steam-inventory',admission=process.argv[2]==='--current-game-admission',installationFlight=process.argv[2]==='--installation-flight',directed=sharedSteam||admission||installationFlight,out=process.argv[directed?3:2],before=process.argv[directed?4:3];if(!out)throw Error('evidence directory required');fs.mkdirSync(out,{recursive:true});
+const project=path.resolve(import.meta.dirname,'..'), workspace=path.resolve(project,'../../..');
+const mode=process.argv[2],sharedSteam=mode==='--shared-steam-inventory',admission=mode==='--current-game-admission',installationFlight=mode==='--installation-flight';
+const directed=sharedSteam||admission||installationFlight;
+const requestedOut=process.argv[directed?3:2],requestedBefore=process.argv[directed?4:3];
+if((mode?.startsWith('--')&&!directed)||process.argv.length>(sharedSteam?6:installationFlight?4:directed?5:4))throw Error('Invalid inventory fixture arguments');
+const before=requestedBefore&&workspacePath(requestedBefore,true);
+const inventoryBundle='inventory-'+(before?'before':'after')+'.mjs';
+const outputs=installationFlight?['installation-flight-results.json']:sharedSteam?['shared-steam-inventory.mjs','bundle-inputs.json','shared-steam-inventory-results.json']:admission?['current-game-admission.mjs','current-game-admission-results.json']:[inventoryBundle,'inventory-results.json'];
+const out=requestedOut&&workspacePath(requestedOut);
+if(out){
+ fs.mkdirSync(out,{recursive:true});workspacePath(out);
+ for(const name of outputs)if(fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}))throw Error('Fixture output already exists: '+name);
+}
+function workspacePath(value,file=false){
+ const supplied=value.replace(/\\/g,'/');
+ const body=supplied.replace(/^[a-zA-Z]:\//,'');
+ if(supplied.startsWith('//')||/[:<>"|?*\x00-\x1f]/.test(body)||body.split('/').some(part=>part==='..'||/[. ]$/.test(part)&&part!=='.'||/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?:\.|$)/i.test(part)))throw Error('Unsafe fixture path');
+ const full=path.resolve(value),rel=path.relative(workspace,full);
+ if(!rel||path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep))throw Error('Fixture path must be inside the workspace');
+ for(let current=full;;current=path.dirname(current)){
+  const entry=fs.lstatSync(current,{throwIfNoEntry:false});
+  if(entry&&(entry.isSymbolicLink()||!(file&&current===full?entry.isFile():entry.isDirectory())||path.relative(current,fs.realpathSync.native(current))))throw Error('Fixture path cannot be redirected');
+  if(!path.relative(workspace,current))break;
+ }
+ if(file&&!fs.existsSync(full))throw Error('Fixture preimage does not exist');
+ return full;
+}
+function exportFile(name,data){if(out){workspacePath(out);fs.writeFileSync(path.join(out,name),data,{flag:'wx'});}}
+function useBundle(name,bundle){
+ const files=bundle.outputFiles;
+ if(files.length!==1)throw Error('Expected one fixture bundle');
+ exportFile(name,files[0].contents);
+ return 'data:text/javascript;base64,'+Buffer.from(files[0].contents).toString('base64');
+}
 const{build}=createRequire(project+'/package.json')('esbuild');const powerAdmissionFunction=fs.readFileSync(project+'/src/bridge/powerLifecycleState.ts','utf8').match(/export function isSharedPowerLifecycleAdmitted[\s\S]*?\n}/)?.[0];if(!powerAdmissionFunction)throw Error('Public admission function unavailable');let calls=0;globalThis.__inventoryFixture={entries:[],files:{}};
 const powerHelpers=powerAdmissionFunction+['sharedPowerWriteScope','sharedPowerOperationKey'].map(name=>{
  const body=fs.readFileSync(project+'/src/bridge/powerLifecycleState.ts','utf8').match(new RegExp('export function '+name+'[\\s\\S]*?\\n}'))?.[0];if(!body)throw Error('Missing public power helper: '+name);return body;
 }).join('\n');
-if(installationFlight){if(process.argv.length!==4)throw Error('exact installation-flight selection and output required');const {installationFlightCases}=await import('./fixtures/steam_installation_consumer_flight.mjs');const record=await installationFlightCases(project);fs.writeFileSync(path.join(out,'installation-flight-results.json'),JSON.stringify(record,null,2)+'\n',{flag:'wx'});createRequire(project+'/package.json')('esbuild').stop();console.log(JSON.stringify(record));if(!record.pass)process.exitCode=1;}else if(sharedSteam){await sharedSteamInventoryProbe();}else if(admission){await currentGameAdmissionProbe();}else{
-const moduleFile=out+'/inventory-'+(before?'before':'after')+'.mjs';
-await build({entryPoints:[project+'/src/bridge/steamMediaSource.ts'],bundle:true,platform:'node',format:'esm',outfile:moduleFile,plugins:[{name:'local-files-and-identity-only',setup(api){if(before)api.onLoad({filter:/steamMediaSource\.ts$/},()=>({contents:fs.readFileSync(before,'utf8'),loader:'ts',resolveDir:project+'/src/bridge'}));api.onResolve({filter:/^\.\/(api|ipc|steamHttp|uiSettings)$/},args=>args.importer.endsWith('steamMediaSource.ts')?{path:args.path,namespace:'inventory-ports'}:null);api.onLoad({filter:/.*/,namespace:'inventory-ports'},args=>({loader:'js',resolveDir:project+'/src/bridge',contents:args.path==='./api'?`import {createSteamInstallationReader} from './steamInstallationFacts.ts';export const steamInformation={installationRoots:createSteamInstallationReader((...args)=>globalThis.__inventoryInvoke(...args))};export const registry={read:async()=>{globalThis.__inventoryPrivateReads++;throw Error('Private registry forbidden');}};export const fs={readDir:async()=>globalThis.__inventoryFixture.entries,readTextFile:async path=>path.endsWith('libraryfolders.vdf')?'':globalThis.__inventoryFixture.files[path.split('\\\\').at(-1)]};`:args.path==='./ipc'?`export const invoke=(...args)=>globalThis.__inventoryInvoke(...args);`:args.path==='./uiSettings'?`export const getUiSetting=()=>false,setUiSettings=async()=>{};`:`export const requestSteamHttp=()=>{throw Error('network forbidden in local inventory')},requestSteamJson=requestSteamHttp;`}));}}]});
-const api=await import('file:///'+moduleFile.replaceAll('\\','/'));globalThis.__inventoryPrivateReads=0;const sharedCalls=[];globalThis.__inventoryInvoke=async(command,args)=>{sharedCalls.push({command,args});if(command==='steamInformation.get')return globalThis.__inventoryFixture.sourceFacts??{available:true,version:1,requested:1,installations:[{path:'C:/FixtureSteam',source:'hkcu-steam-path',error:0}]};calls++;return{}};
+if(installationFlight){const {installationFlightCases}=await import('./fixtures/steam_installation_consumer_flight.mjs');const record=await installationFlightCases(project);exportFile('installation-flight-results.json',JSON.stringify(record,null,2)+'\n');createRequire(project+'/package.json')('esbuild').stop();console.log(JSON.stringify(record));if(!record.pass)process.exitCode=1;}else if(sharedSteam){await sharedSteamInventoryProbe();}else if(admission){await currentGameAdmissionProbe();}else{
+const moduleFile=out&&path.join(out,inventoryBundle);
+const bundled=await build({entryPoints:[project+'/src/bridge/steamMediaSource.ts'],bundle:true,platform:'node',format:'esm',outfile:moduleFile,write:false,plugins:[{name:'local-files-and-identity-only',setup(api){if(before)api.onLoad({filter:/steamMediaSource\.ts$/},()=>({contents:fs.readFileSync(before,'utf8'),loader:'ts',resolveDir:project+'/src/bridge'}));api.onResolve({filter:/^\.\/(api|ipc|steamHttp|uiSettings|powerLifecycleState)$/},args=>args.importer.endsWith('steamMediaSource.ts')?{path:args.path,namespace:'inventory-ports'}:null);api.onLoad({filter:/.*/,namespace:'inventory-ports'},args=>({loader:'ts',resolveDir:project+'/src/bridge',contents:args.path==='./powerLifecycleState'?powerHelpers+`;export const getSharedPowerLifecycle=()=>({phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:1,known:true,hardwareWritesAllowed:true,notificationPending:false});`:args.path==='./api'?`import {createSteamInstallationReader} from './steamInstallationFacts.ts';export const steamInformation={installationRoots:createSteamInstallationReader((...args)=>globalThis.__inventoryInvoke(...args))};export const registry={read:async()=>{globalThis.__inventoryPrivateReads++;throw Error('Private registry forbidden');}};export const fs={readDir:async()=>globalThis.__inventoryFixture.entries,readTextFile:async path=>path.endsWith('libraryfolders.vdf')?'':globalThis.__inventoryFixture.files[path.split('\\\\').at(-1)]};`:args.path==='./ipc'?`export const invoke=(...args)=>globalThis.__inventoryInvoke(...args);export class IpcRemoteError extends Error{}`:args.path==='./uiSettings'?`export const getUiSetting=()=>false,setUiSettings=async()=>{};`:`export const requestSteamHttp=()=>{throw Error('network forbidden in local inventory')},requestSteamJson=requestSteamHttp;`}));}}]});
+const api=await import(useBundle(inventoryBundle,bundled));globalThis.__inventoryPrivateReads=0;const sharedCalls=[];globalThis.__inventoryInvoke=async(command,args)=>{sharedCalls.push({command,args});if(command==='steamInformation.get')return globalThis.__inventoryFixture.sourceFacts??{available:true,version:1,requested:1,installations:[{path:'C:/FixtureSteam',source:'hkcu-steam-path',error:0}]};calls++;return{}};
 let checks=0;const results=[];
 const cases=[
  ['valid','570','570','Dota 2',true],['filename-mismatch','999','570','Game',false],['overflow','4294967296','4294967296','Game',false],['scientific-id','570','5.7e2','Game',false],['missing-folder','570','570','',false],['parent-folder','570','570','../Other',false],['nested-parent','570','570','Game/../Other',false],['absolute-folder','570','570','C:/Other',false],['rooted-folder','570','570','/Other',false],['dot-folder','570','570','./Other',false],['unicode-folder','570','570','游戏 文件夹',true],['nested-folder','570','570','Group/Game',true],['dots-in-name','570','570','Game..2',true],['infinite-priority','570','570','Game',true,'Infinity'],['negative-priority','570','570','Game',true,'-5'],['future-priority','570','570','Game',true,'999999999999'],
@@ -26,7 +59,9 @@ for(const [name,sourceFacts,expected]of [
  ['same-installation-case-only',{available:true,version:1,requested:1,installations:[{path:'C:/FixtureSteam',error:0},{path:'c:/fixturesteam/',error:0}]},true],
  ]){
   globalThis.__inventoryFixture={sourceFacts,entries:[{name:'appmanifest_570.acf',isFile:true}],files:{'appmanifest_570.acf':'"AppState" { "appid" "570" "name" "Fixture" "installdir" "Game" }'}};
-  const values=await api.installedSteamWallpaperTargets();checks++;results.push({name:'shared-installation-'+name,ok:(values.length===1)===expected});
+  const unavailable=['unavailable','wrong-version','wrong-mask','null-installations'].includes(name);
+  let ok=false,error;try{const rows=await api.installedSteamWallpaperTargets();ok=!unavailable&&rows.length===Number(expected);}catch(e){ok=unavailable&&e.message==='Steam installation inventory unavailable';if(!ok)error=e.message;}
+  checks++;results.push({name:'shared-installation-'+name,ok,error});
  }
  checks++;results.push({name:'shared-installation-never-reads-private-registry',ok:globalThis.__inventoryPrivateReads===0});
  checks++;results.push({name:'shared-installation-never-requests-presence',ok:sharedCalls.length>0&&sharedCalls.every(call=>call.command==='steamInformation.get'&&call.args.mask===1)});
@@ -36,19 +71,19 @@ for(const [name,sourceFacts,expected]of [
  checks++;results.push({name:'inventory-timeout-is-not-an-empty-complete-scan',ok:incomplete});
  for(const id of[570,2147483648,4294967296,Number.MAX_SAFE_INTEGER]){globalThis.__inventoryInvoke=async()=>({verified:true,appId:id,name:'cached game'});try{const target=await api.resolveSteamWallpaperIdentity({path:'C:/Game/game.exe',name:'same title'});checks++;if((target.appId>0)!==(id<=0x7fffffff))throw Error('cached identity outside Steam AppID range');results.push({name:'cache-id-'+id,ok:true});}catch(error){results.push({name:'cache-id-'+id,ok:false,error:error.message});}}
 checks++;results.push({name:'inventory-never-uses-remote-worker',ok:calls===0});
-const report={ok:results.every(v=>v.ok),cases:results.length,checks,results,scope:'production inventory and local identity, injected local files/registry/IPC only; network forbidden'};fs.writeFileSync(out+'/inventory-results.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report));if(!report.ok)process.exitCode=1;
+const report={ok:results.every(v=>v.ok),cases:results.length,checks,results,scope:'production inventory and local identity, injected local files/registry/IPC only; network forbidden'};exportFile('inventory-results.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report));if(!report.ok)process.exitCode=1;
 
 }
 
 async function currentGameAdmissionProbe(){
  const {strict:assert}=await import('node:assert');const fixtureSymbol='__currentGameMediaAdmissionFixture';
- const moduleFile=path.resolve(out,'current-game-admission.mjs');
- await build({entryPoints:[project+'/src/bridge/sharedGameMedia.ts'],bundle:true,platform:'node',format:'esm',outfile:moduleFile,plugins:[{name:'current-game-owned-ports',setup(api){
+ const moduleFile=out&&path.resolve(out,'current-game-admission.mjs');
+ const bundled=await build({entryPoints:[project+'/src/bridge/sharedGameMedia.ts'],bundle:true,platform:'node',format:'esm',outfile:moduleFile,write:false,plugins:[{name:'current-game-owned-ports',setup(api){
   if(before)api.onLoad({filter:/sharedGameMedia\.ts$/},()=>({contents:fs.readFileSync(before,'utf8'),loader:'ts',resolveDir:project+'/src/bridge'}));
   api.onResolve({filter:/^\.\/(gameMediaDownloads|ipc|gamePolicyTarget|gameMediaPreparationPolicy|uiSettings|requestSteamHttp|steamHttp|steamMediaPlaylist|steamMediaSource|steamUi|powerLifecycleState)$/},args=>args.importer.replaceAll('\\','/').endsWith('/sharedGameMedia.ts')?{path:args.path,namespace:'owned-admission-ports'}:null);
   api.onLoad({filter:/.*/,namespace:'owned-admission-ports'},args=>{const ref=`globalThis.${fixtureSymbol}`;let code='';
    if(args.path==='./gameMediaDownloads')code=`export const backgroundDownloadEnabled=()=>${ref}.enabled;export const gameMediaDownloads={state:{},start:()=>()=>{},policy:()=>{},subscribe:()=>()=>{},watchCompleted:()=>()=>{},recheck:async()=>{}};`;
-   else if(args.path==='./ipc')code=`export const invoke=(...args)=>${ref}.invoke(...args),on=(name,fn)=>{const entries=${ref}.events.get(name)||new Set();${ref}.events.set(name,entries);entries.add(fn);return()=>entries.delete(fn);};`;
+   else if(args.path==='./ipc')code=`export class IpcRemoteError extends Error {}; export const invoke=(...args)=>${ref}.invoke(...args),on=(name,fn)=>{const entries=${ref}.events.get(name)||new Set();${ref}.events.set(name,entries);entries.add(fn);return()=>entries.delete(fn);};`;
    else if(args.path==='./gamePolicyTarget')code=`export const subscribePolicyGameStatus=fn=>{${ref}.game=value=>{${ref}.currentGame=value;fn(value);};return()=>{${ref}.game=null;}},refreshPolicyGameStrict=async()=>{const f=${ref};if(f.confirmations)return new Promise((resolve,reject)=>f.confirmations.push(Object.assign(resolve,{reject})));return f.currentGame;};export const isPolicyGameCurrent=()=>${ref}.gameCurrent===true,getPolicyGame=()=>${ref}.currentGame,subscribePolicyGameReadiness=fn=>{${ref}.readiness=fn;fn(isPolicyGameCurrent());return()=>{${ref}.readiness=null;}};`;
    else if(args.path==='./gameMediaPreparationPolicy')code=`export class GameMediaPreparationPolicy{constructor(){}game(value){${ref}.gameGates.push(value)}request(){}demand(){}suspend(){}resume(){}notificationAdvanced(){}stop(){}}export const subscribeGameMediaResume=(fn,on)=>on('power.resumed',fn);`;
    else if(args.path==='./uiSettings')code=`export const getUiSetting=()=>false,setUiSettings=async()=>{},uiSettingsLoaded=()=>${ref}.loaded;`;
@@ -60,12 +95,12 @@ async function currentGameAdmissionProbe(){
    return{loader:'ts',contents:code};
   });
  }}]});
- const module=await import('file:///'+moduleFile.replaceAll('\\','/'));let checks=0;const cases=[];const check=(ok,label)=>{checks++;assert.ok(ok,label);};const flush=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
+ const module=await import(useBundle('current-game-admission.mjs',bundled));let checks=0;const cases=[];const check=(ok,label)=>{checks++;assert.ok(ok,label);};const flush=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
  const game=(id=1,extra={})=>({pid:id,processCreated:'birth-'+id,path:'G:/Games/'+id+'.exe',name:'Game '+id,title:'Game '+id,identityGeneration:id,source:'memory',...extra});
  const saved={window:globalThis.window,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,now:Date.now};
  let clock=100000,timerId=0;const timers=new Map();globalThis.window=new EventTarget();globalThis.setTimeout=(fn,delay)=>{timers.set(++timerId,{fn,delay});return timerId;};globalThis.clearTimeout=id=>timers.delete(id);Date.now=()=>clock;
  function fixture(){
-  const f={enabled:true,loaded:true,events:new Map(),gameGates:[],queries:[],submissions:[],game:null,logicalReads:0,coalesce:false,resolve(value,signal){f.logicalReads++;if(f.coalesce&&!signal){const prior=f.queries.find(q=>!q.signal&&q.game.path.toLowerCase()===value.path.toLowerCase());if(prior)return prior.promise;}let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});f.queries.push({promise,signal,game:{...value},resolve:target=>resolve(target||{appId:value.pid,name:value.name,executable:value.path,verified:true}),reject});return promise;},invoke:async(command,args)=>{if(command==='gameMedia.watch')return true;if(command==='gameMedia.snapshot')return {entries:{},aliases:{}};if(command==='gameMedia.background'){f.submissions.push(structuredClone(args));return {};}throw Error('unexpected '+command);},emit(name){if(name==='power.suspending')f.lifecycle?.({phase:'suspending',generation:2,known:true,hardwareWritesAllowed:false,notificationPending:true});else if(name==='power.resumed')f.lifecycle?.({phase:'ready',generation:2,known:true,hardwareWritesAllowed:true,notificationPending:false});for(const fn of f.events.get(name)||[])fn({});},settings(){window.dispatchEvent(new Event('ui-settings:changed'));}};
+  const f={enabled:true,loaded:true,events:new Map(),gameGates:[],queries:[],submissions:[],game:null,logicalReads:0,coalesce:false,resolve(value,signal){f.logicalReads++;if(f.coalesce&&!signal){const prior=f.queries.find(q=>!q.signal&&q.game.path.toLowerCase()===value.path.toLowerCase());if(prior)return prior.promise;}let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});f.queries.push({promise,signal,game:{...value},resolve:target=>resolve(target||{appId:value.pid,name:value.name,executable:value.path,verified:true}),reject});return promise;},invoke:async(command,args)=>{if(command==='gameMedia.watch')return true;if(command==='gameMedia.snapshot')return {entries:{},aliases:{}};if(command==='gameMedia.background'){f.submissions.push(structuredClone(args));return {};}throw Error('unexpected '+command);},emit(name){if(name==='power.suspending'||name==='power.resumed'){const ready=name==='power.resumed';f.lifecycle?.({phase:ready?'ready':'suspending',generation:2,suspendSerial:1,observedNotificationSequence:2,known:true,hardwareWritesAllowed:ready,notificationPending:!ready});}for(const fn of f.events.get(name)||[])fn({});},settings(){window.dispatchEvent(new Event('ui-settings:changed'));}};
   globalThis[fixtureSymbol]=f;f.stop=module.startSharedGameMedia();return f;
  }
  async function run(name,fn){let f;const start=checks;try{clock=100000;f=fixture();await flush();await fn(f);cases.push({name,ok:true,checks:checks-start,work:{logicalReads:f.logicalReads,localRequests:f.queries.length,nativeEnrollments:f.submissions.length}});}catch(error){cases.push({name,ok:false,error:String(error?.message||error),checks:checks-start,work:f?{logicalReads:f.logicalReads,localRequests:f.queries.length,nativeEnrollments:f.submissions.length}:null});}finally{f?.stop();await flush();timers.clear();}}
@@ -78,7 +113,7 @@ async function currentGameAdmissionProbe(){
   await run('repeated-title-updates-do-not-repeat-background-io',async f=>{f.coalesce=true;f.game(game());for(let n=0;n<50;n++)f.game(game(1,{title:'Frame '+n,name:'Window '+n}));f.queries[0].resolve();await flush();check(f.submissions.length===1,'same owned identity has one native enrollment even when resolver shares its pending read');check(f.logicalReads===1,'stable identity invokes resolver only once');for(let n=0;n<30;n++)f.game(game(1,{title:'More '+n}));await flush();check(f.queries.length===1,'healthy stable selection does not reread on title changes');});
   await run('pid-reuse-and-identity-generation-trigger-fresh-read',async f=>{f.game(game());f.queries[0].resolve();await flush();f.game(game(1,{processCreated:'new-birth'}));check(f.queries.length===2,'new birth is a distinct identity');f.queries[1].resolve();await flush();f.game(game(1,{processCreated:'new-birth',identityGeneration:99}));check(f.queries.length===3,'new authority identity revision stays distinct');f.queries[2].resolve();await flush();check(f.submissions.length===3,'each actual identity transition is preserved');});
   await run('played-at-is-observation-time',async f=>{clock=123000;f.game(game());clock=456000;f.queries[0].resolve();await flush();check(f.submissions[0].targets[0].lastPlayed===123000,'slow resolution must not fabricate later play recency');});
-  await run('suspend-retires-old-admission-and-resume-rereads',async f=>{f.game(game());f.emit('power.suspending');f.queries[0].resolve();await flush();check(f.submissions.length===0,'suspended old identity cannot admit');f.emit('power.resumed');await flush();check(f.queries.length===2,'resume requests one current fresh identity after authoritative refresh');f.queries[1].resolve();await flush();check(f.submissions.length===1,'resumed owner may enroll');});
+  await run('suspend-retires-old-admission-and-resume-rereads',async f=>{f.game(game());f.emit('power.suspending');f.queries[0].resolve();await flush();check(f.submissions.length===0,'suspended old identity cannot admit');f.emit('power.resumed');await flush();check(f.queries.length===2,'resume requests one current fresh identity after authoritative refresh');f.queries[1].resolve();await flush();check(f.submissions.length===1,'resumed owner may enroll');check(JSON.stringify(f.submissions[0].powerScope)==='[2,1,2]','resumed enrollment carries the confirmed native scope');});
   for(const merged of [false,true])await run(merged?'coalesced-ready-does-not-join-old-executable-read':'resume-does-not-join-old-executable-read',async f=>{
    f.coalesce=true;f.game(game());const old=f.queries[0];
    const ready={phase:'ready',generation:merged?1:2,suspendSerial:1,observedNotificationSequence:2,known:true,hardwareWritesAllowed:true,notificationPending:false};
@@ -91,6 +126,152 @@ async function currentGameAdmissionProbe(){
    check(f.submissions.length===1&&f.submissions[0].targets[0].appId===1&&f.queries.length===2,'the late old reply and repeated Ready cannot enroll or retry');
   });
   const admittedNotice=observedNotificationSequence=>({phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence,known:true,hardwareWritesAllowed:true,notificationPending:false});
+  await run('identity-to-enrollment-rechecks-public-scope-before-owner-callback',async f=>{
+   for(const edit of [{admissionRevision:1},{scopeReadbackPending:true},{observedNotificationSequence:2}]){
+    const initial={...admittedNotice(1),admissionRevision:0};f.powerSnapshot=initial;
+    f.game(game(f.queries.length+1));const old=f.queries.at(-1),count=f.submissions.length;
+    // Advance only the public read port. Do not let the owner callback cancel
+    // this read; the handoff to the native queue must itself reject it.
+    f.powerSnapshot={...initial,...edit};old.resolve();await flush();
+    check(!old.signal.aborted&&f.submissions.length===count,'successful old identity did not enroll under a changed public scope');
+   }
+   const fresh={...admittedNotice(7),admissionRevision:4};f.powerSnapshot=fresh;
+   f.game(game(20));f.queries.at(-1).resolve();await flush();
+   check(f.submissions.length===1&&f.submissions[0].targets[0].appId===20,'fresh verified selection enrolls once');
+   check(JSON.stringify(f.submissions[0].powerScope)==='[1,0,7]','renderer sends the captured wire scope to Native');
+  });
+  await run('cold-cache-reply-cannot-be-delivered-in-a-known-blocked-power-period',async f=>{
+   const held=[];
+   const owner=new module.SharedGameMedia({workAllowed:()=>true,invoke:(command,args,options)=>{
+    if(command!=='gameMedia.resolve')throw Error('unexpected '+command);
+    return new Promise(resolve=>held.push({args,options,resolve}));
+   }});
+   try{
+    const target={appId:570,name:'fixture',verified:true},reply={key:'steam-570',bindingRevision:1,status:'ready',ready:true};
+    f.powerSnapshot=null;
+    const cold=owner.lookup(target).then(()=>null,error=>error?.message);
+    f.powerSnapshot={...admittedNotice(1),hardwareWritesAllowed:false,scopeReadbackPending:true};
+    held[0].resolve(reply);
+    check(await cold==='media-lookup-power-revoked'&&!held[0].options.signal.aborted,'known denial before the owner callback cannot receive the cold cached reply');
+    check(await owner.lookup(target).then(()=>false,()=>true)&&held.length===1,'pending snapshot rejects a repeat without IPC');
+    f.powerSnapshot=admittedNotice(2);
+    const current=owner.lookup(target);held[1].resolve(reply);
+    check((await current).ready===true&&JSON.stringify(held[1].args.powerScope)==='[1,0,2]','fresh Ready obtains a fresh scoped reply');
+   }finally{owner.stop();}
+  });
+  await run('playback-failure-edit-obeys-public-admission-through-receipt',async f=>{
+   const held=[],changes=[];
+   const owner=new module.SharedGameMedia({workAllowed:()=>true,invoke:(command,args)=>{
+    if(command!=='gameMedia.edit')throw Error('unexpected '+command);
+    return new Promise(resolve=>held.push({args,resolve}));
+   }});
+   const off=owner.subscribe(reason=>changes.push(reason));
+   try{
+    const entry={key:'steam-570',assetId:'asset',bindingRevision:4},reply={...entry,bindingRevision:5,status:'error',retryAt:Date.now()+500};
+    for(const state of [null,{...admittedNotice(1),scopeReadbackPending:true}]){
+     f.powerSnapshot=state;
+     const refused=owner.playbackFailed(entry).then(()=>false,()=>true);
+     check(held.length===0,'unconfirmed power must not send a known-rejected native edit');
+     check(await refused,'unconfirmed power does not acknowledge failure');
+    }
+    f.powerSnapshot=admittedNotice(2);
+    const retired=owner.playbackFailed(entry).then(()=>null,error=>error?.message);
+    check(JSON.stringify(held[0].args.powerScope)==='[1,0,2]','posted edit carries its exact native scope');
+    f.powerSnapshot={...f.powerSnapshot,scopeReadbackPending:true};
+    held[0].resolve(reply);
+    check(await retired==='wallpaper-power-paused'&&changes.length===0,'retired receipt does not publish an edit');
+    check(![...timers.values()].some(timer=>timer.delay===500),'retired receipt does not schedule cache retry');
+    f.powerSnapshot=admittedNotice(3);
+    const fresh=owner.playbackFailed(entry);held[1].resolve({...reply,retryAt:0});
+    check((await fresh).bindingRevision===5&&changes.join()==='asset','fresh edit preserves native CAS result and one notification');
+   }finally{off();owner.stop();}
+  });
+  await run('cold-media-read-does-not-borrow-native-ready-for-enrollment',async f=>{
+   const calls=[];
+   const owner=new module.SharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,invoke:async(command,args)=>{
+    calls.push({command,args});return {key:'steam-570',bindingRevision:1,status:'missing'};
+   }});
+   try{
+    f.powerSnapshot=null;
+    check((await owner.ensure({appId:570,name:'target',verified:true},'library')).status==='missing','cold consumer can retain the local read result');
+    check(calls.length===1&&calls[0].command==='gameMedia.resolve','cold renderer cannot submit a scopeless enrollment');
+   }finally{owner.stop();}
+  });
+  await run('automatic-inventory-enrollment-requires-owned-public-scope',async f=>{
+   const calls=[];
+   const owner=new module.SharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,installed:async()=>[],invoke:async(command,args)=>{
+    calls.push({command,args});
+    if(command==='gameMedia.inventory')return [{appId:570,name:'target',verified:true}];
+    if(command==='gameMedia.background')return {};
+    throw Error('unexpected '+command);
+   }});
+   const step=async(readback)=>{
+    await flush();const timer=[...timers.values()].find(value=>value.delay===64);
+    check(!!timer,'automatic inventory retains the 64ms separation');
+    if(readback)f.powerSnapshot={...f.powerSnapshot,scopeReadbackPending:true};
+    timer.fn();
+   };
+   try{
+    const initial={...admittedNotice(3),admissionRevision:0};
+    f.powerSnapshot=initial;
+    const retired=owner.supplement(false);await step(true);await retired;
+    check(calls.length===1&&calls[0].command==='gameMedia.inventory','pending scope after inventory prevents automatic enqueue before the owner callback');
+    f.powerSnapshot=null;await owner.supplement(false);
+    f.powerSnapshot={...initial,scopeReadbackPending:true};await owner.supplement(false);
+    check(calls.length===1,'cold and pending readback do not start new inventory work');
+    f.powerSnapshot={...initial,admissionRevision:1};
+    const current=owner.supplement(false);await step(false);await current;
+    check(calls.map(call=>call.command).join(',')==='gameMedia.inventory,gameMedia.inventory,gameMedia.background','current explicit scan is the only queue submission');
+    check(JSON.stringify(calls[1].args.powerScope)==='[1,0,3]'&&JSON.stringify(calls[2].args.powerScope)==='[1,0,3]','read and enqueue carry the original wire scope');
+   }finally{owner.stop();}
+  });
+  await run('snapshot-batch-rechecks-power-before-timer-enrollment',async f=>{
+   const held=new Map(),posts=[];
+   const owner=new module.SharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,invoke:(command,args)=>{
+    if(command==='gameMedia.resolve')return new Promise(resolve=>held.set(args.appId,()=>resolve({key:'steam-'+args.appId,bindingRevision:1,status:'missing'})));
+    if(command==='gameMedia.background'){posts.push(args);return Promise.resolve({});}
+    throw Error('unexpected '+command);
+   }});
+   try{
+    for(const [index,edit] of [{admissionRevision:1},{scopeReadbackPending:true},{observedNotificationSequence:4},{}].entries()){
+     const first=index*2+1,second=first+1,initial={...admittedNotice(3),admissionRevision:0};
+     f.powerSnapshot=initial;
+     let completed=0;
+     const selection=new AbortController();
+     owner.restoreSnapshot([first,second].map(appId=>({target:{appId,name:'target',verified:true},consumer:'library',current:()=>true})),selection.signal,()=>completed++);
+     held.get(first)();await flush();
+     const timer=[...timers].find(([,value])=>value.delay===40);
+     check(!!timer,'first resolved target reaches the real batch timer');
+     const count=posts.length;
+     f.powerSnapshot={...initial,...edit};timer[1].fn();await flush();
+     check(posts.length===count+(index===3?1:0),'timer posts only work owned by the public scope at dispatch');
+     if(index===3)check(JSON.stringify(posts.at(-1).powerScope)==='[1,0,3]','current batch sends its original wire scope');
+     selection.abort();held.get(second)();await flush();
+     check(completed===1,'batch retires without duplicate completion');
+    }
+   }finally{owner.stop();}
+  });
+  await run('native-enrollment-flight-does-not-cross-same-wire-readmission',async f=>{
+   const posts=[],target={appId:570,name:'target',verified:true};
+   const owner=new module.SharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,invoke:(command,args)=>{
+    if(command==='gameMedia.resolve')return Promise.resolve({key:'steam-570',bindingRevision:1,status:'missing'});
+    if(command==='gameMedia.background')return new Promise(resolve=>posts.push({args,resolve}));
+    throw Error('unexpected '+command);
+   }});
+   try{
+    const initial={...admittedNotice(4),admissionRevision:0};f.powerSnapshot=initial;
+    const old=owner.ensure(target,'library');await flush();
+    check(posts.length===1,'old enrollment is in flight');
+    f.powerSnapshot={...initial,admissionRevision:1};
+    const fresh=owner.ensure(target,'library');await flush();
+    check(posts.length===2,'same wire scope with a new admission revision gets independent enrollment');
+    check(posts.every(p=>JSON.stringify(p.args.powerScope)==='[1,0,4]'),'both requests send the same original wire scope');
+    posts[0].resolve({});await old;
+    const joined=owner.ensure(target,'library');await flush();
+    check(posts.length===2,'settling old work cannot evict the successor flight');
+    posts[1].resolve({});await Promise.all([fresh,joined]);
+   }finally{owner.stop();for(const post of posts)post.resolve({});}
+  });
   await run('same-scope-readmission-replaces-held-game-identity',async f=>{
    clock=123000;f.game(game());const old=f.queries[0];
    f.lifecycle({...admittedNotice(1),publicationRevision:2});await flush();
@@ -137,25 +318,25 @@ async function currentGameAdmissionProbe(){
    f.queries[1].resolve();f.readiness?.(true);await flush();
    check(f.submissions.length===1&&f.submissions[0].targets[0].lastPlayed===123000&&f.queries.length===2,'readiness continues the same observation only once');
   });
-  await run('resume-does-not-reenroll-a-game-that-exited-during-sleep',async f=>{f.game(game());f.emit('power.suspending');f.queries[0].resolve();await flush();f.currentGame=null;f.emit('power.resumed');await flush();check(f.queries.length===1&&f.submissions.length===0,'fresh authoritative empty target wins over retained pre-sleep game');});
+  await run('resume-does-not-reenroll-a-game-that-exited-during-sleep',async f=>{f.game(game());f.emit('power.suspending');f.queries[0].resolve();await flush();f.currentGame=null;f.confirmations=[];f.emit('power.resumed');await flush();check(f.confirmations.length===1,'admitted resume asks the detector to refresh even when the game exited');f.confirmations[0](null);await flush();check(f.queries.length===1&&f.submissions.length===0,'fresh authoritative empty target wins over retained pre-sleep game');});
   await run('unloaded-settings-do-not-admit',async f=>{f.loaded=false;f.settings();f.game(game());check(f.queries.length===0,'unloaded intent cannot start identification');f.loaded=true;window.dispatchEvent(new Event('ui-settings:loaded'));check(f.queries.length===1,'loaded enabled intent reconciles current game');});
   await run('stop-ignores-already-issued-read',async f=>{f.game(game());f.stop();f.queries[0].resolve();await flush();check(f.submissions.length===0,'stop never revives accepted read callback');});
   await run('unverified-and-rejected-local-reads-never-start-network',async f=>{f.game(game());f.queries[0].resolve({appId:1,verified:false});await flush();check(f.submissions.length===0,'unverified result remains nonadmitted');f.game(game(2));f.queries[1].reject(Error('local unavailable'));await flush();check(f.submissions.length===0,'read failure never submits guessed target');});
   await run('case-only-path-and-setting-noise-remain-idle',async f=>{f.game(game());f.queries[0].resolve();await flush();f.game(game(1,{path:'g:/games/1.EXE'}));for(let n=0;n<50;n++)f.settings();await flush();check(f.queries.length===1&&f.submissions.length===1,'same identity and unchanged enabled intent cause no additional IPC');check([...timers.values()].every(t=>t.delay>=30000),'no extra background polling introduced');});
  }finally{globalThis.window=saved.window;globalThis.setTimeout=saved.setTimeout;globalThis.clearTimeout=saved.clearTimeout;Date.now=saved.now;delete globalThis[fixtureSymbol];}
- const result={ok:cases.every(c=>c.ok),cases:cases.length,checks,results:cases,scope:'actual bundled startSharedGameMedia ownership, injected event/settings/identity/native ports; no installed app or network'};fs.writeFileSync(path.join(out,'current-game-admission-results.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;
+ const result={ok:cases.every(c=>c.ok),cases:cases.length,checks,results:cases,scope:'actual bundled startSharedGameMedia ownership, injected event/settings/identity/native ports; no installed app or network'};exportFile('current-game-admission-results.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;
 }
 
 async function sharedSteamInventoryProbe(){
  const {strict:assert}=await import('node:assert');
- const selected=process.argv[5],symbol='__sharedSteamMediaInventoryFixture',moduleFile=path.resolve(out,'shared-steam-inventory.mjs');
+ const selected=process.argv[5],symbol='__sharedSteamMediaInventoryFixture',moduleFile=out&&path.resolve(out,'shared-steam-inventory.mjs');
  if(process.argv.length>6||selected!==undefined&&!selected.trim())throw Error('Invalid shared Steam inventory selection');
- await build({stdin:{contents:"export * from './src/bridge/sharedGameMedia.ts';export {steamUi} from './src/bridge/steamUi.ts';export {startForegroundPowerSourceRefresh,powerSourceMode} from './src/bridge/powerSource.ts';",resolveDir:project,loader:'ts'},bundle:true,platform:'node',format:'esm',outfile:moduleFile,metafile:true,plugins:[{name:'shared-steam-inventory-owned-ports',setup(api){
+ const bundled=await build({stdin:{contents:"export * from './src/bridge/sharedGameMedia.ts';export {steamUi} from './src/bridge/steamUi.ts';export {startForegroundPowerSourceRefresh,powerSourceMode} from './src/bridge/powerSource.ts';",resolveDir:project,loader:'ts'},bundle:true,platform:'node',format:'esm',outfile:moduleFile,write:false,metafile:!!moduleFile,plugins:[{name:'shared-steam-inventory-owned-ports',setup(api){
   api.onResolve({filter:/^\.\/(ipc|uiLifecycle|powerLifecycleState)$/},args=>args.importer.replaceAll('\\','/').endsWith('/powerSource.ts')?{path:args.path,namespace:'power-source-ports'}:null);
   api.onLoad({filter:/.*/,namespace:'power-source-ports'},args=>{
    const ref=`globalThis.${symbol}`;
    const contents={
-    './ipc':`export const invoke=(...a)=>${ref}.invoke(...a),on=(...a)=>${ref}.on(...a);`,
+    './ipc':`export class IpcRemoteError extends Error {}; export const invoke=(...a)=>${ref}.invoke(...a),on=(...a)=>${ref}.on(...a);`,
     './uiLifecycle':powerAdmissionFunction+`;export const isUiPowerReady=isSharedPowerLifecycleAdmitted,isUiVisible=()=>false,onUiVisibilityChange=()=>()=>{};`,
     './powerLifecycleState':`export const getSharedPowerLifecycle=()=>${ref}.powerScope,onSharedPowerLifecycle=fn=>{fn(${ref}.powerScope);return()=>{};};`,
    }[args.path];
@@ -167,19 +348,21 @@ async function sharedSteamInventoryProbe(){
   });
   api.onLoad({filter:/.*/,namespace:'shared-steam-inventory-ports'},args=>{
    const ref=`globalThis.${symbol}`;let contents;
-   if(args.path==='./ipc')contents=`export const invoke=(...a)=>${ref}.invoke(...a),on=(name,fn,includeDispatch)=>${ref}.on(name,fn,includeDispatch);`;
+   if(args.path==='./ipc')contents=`export class IpcRemoteError extends Error {} ${ref}.IpcRemoteError=IpcRemoteError; export const invoke=(...a)=>${ref}.invoke(...a),on=(name,fn,includeDispatch)=>${ref}.on(name,fn,includeDispatch);`;
    else if(args.path==='./gameMediaDownloads')contents=`export const backgroundDownloadEnabled=()=>${ref}.enabled;export const gameMediaDownloads={get state(){return ${ref}.downloadState;},start:()=>()=>{},policy:reason=>${ref}.preparationReasons?.push(reason),subscribe:fn=>{${ref}.downloadListeners.add(fn);return()=>${ref}.downloadListeners.delete(fn);},watchCompleted:()=>()=>{},recheck:async()=>{}};`;
    else if(args.path==='./gamePolicyTarget')contents='export const subscribePolicyGameStatus=()=>()=>{},refreshPolicyGameStrict=async()=>null,isPolicyGameCurrent=()=>false,getPolicyGame=()=>null,subscribePolicyGameReadiness=()=>()=>{};';
    else if(args.path==='./gameMediaPreparationPolicy')contents=`import {GameMediaPreparationPolicy as ActualPolicy} from './src/bridge/gameMediaPreparationPolicy.ts';export class GameMediaPreparationPolicy{constructor(ports){if(${ref}.preparationReads)return new ActualPolicy(ports);}game(){}request(){}demand(){}suspend(){}resume(){}notificationAdvanced(){}readyRechecked(){}stop(){}}`;
    else if(args.path==='./uiSettings')contents=`export const getUiSetting=()=>true,setUiSettings=async()=>{},uiSettingsLoaded=()=>${ref}.loaded;`;
    else if(args.path==='./steamMediaSource')contents=`export const installedSteamWallpaperTargets=async()=>{${ref}.installed++;if(${ref}.failInstalled)throw Error('unavailable');return[];},resolveSteamWallpaperIdentity=async()=>{throw Error('not selected');},steamWallpaperCandidates=async()=>{throw Error('network forbidden');},normalizeSteamMediaUrl=v=>v;`;
-   else if(args.path==='./powerLifecycleState')contents=powerHelpers+`;export const getSharedPowerLifecycle=()=>${ref}.powerSnapshot??null;export const onSharedPowerLifecycle=(fn,options)=>{const initial={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:21,known:true,hardwareWritesAllowed:true,notificationPending:false};${ref}.lifecycle=state=>{${ref}.powerSnapshot=state;fn(state);};${ref}.observeSuspendSerial=options?.observeSuspendSerial===true;${ref}.publishNotice=state=>{if(options?.observeNotificationSequence===true)${ref}.lifecycle(state);};${ref}.confirmReady=(state=initial)=>options?.onReadyRecheck?.(state);${ref}.lifecycle(initial);return()=>{${ref}.lifecycle=${ref}.publishNotice=null;${ref}.confirmReady=()=>{};}};`;
+   else if(args.path==='./powerLifecycleState')contents=powerHelpers+`;export const getSharedPowerLifecycle=()=>${ref}.powerSnapshot??null;export const onSharedPowerLifecycle=(fn,options)=>{const initial={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:21,known:true,hardwareWritesAllowed:true,notificationPending:false};${ref}.lifecycle=state=>{${ref}.powerSnapshot=state;fn(state);};${ref}.observeSuspendSerial=options?.observeSuspendSerial===true;${ref}.publishNotice=state=>{if(options?.observeNotificationSequence!==true)return;const current=${ref}.powerSnapshot;if(current?.observedNotificationSequence!==undefined&&state.observedNotificationSequence!==undefined&&state.observedNotificationSequence<current.observedNotificationSequence){fn(state);return;} ${ref}.lifecycle(state);};${ref}.confirmReady=(state=initial)=>options?.onReadyRecheck?.(state);${ref}.lifecycle(initial);return()=>{${ref}.lifecycle=${ref}.publishNotice=null;${ref}.confirmReady=()=>{};}};`;
    else if(args.path==='./wallpaperPowerPolicy')contents=`export const wallpaperPowerBlocked=()=>${ref}.blocked,wallpaperPowerReason=()=>'wallpaper-on-battery',subscribeWallpaperPowerChanged=fn=>{${ref}.powerChanged=fn;return()=>{${ref}.powerChanged=null;}},captureWallpaperPower=()=>${ref}.powerEpoch,wallpaperPowerCurrent=epoch=>epoch===${ref}.powerEpoch;`;
    else if(args.path==='./yeman')contents='export const steamRunning=async()=>{throw Error("Private/legacy running read forbidden");};';
    else contents='export const requestSteamHttp=async()=>{throw Error("network forbidden");},parseHlsAsset=()=>{throw Error("network forbidden");};';
    return{contents,loader:'ts',resolveDir:project};
   });
- }}]}).then(result=>fs.writeFileSync(path.join(out,'bundle-inputs.json'),JSON.stringify(result.metafile,null,2),{flag:'wx'}));
+ }}]});
+ exportFile('bundle-inputs.json',JSON.stringify(bundled.metafile,null,2));
+ const moduleUrl=useBundle('shared-steam-inventory.mjs',bundled);
  const saved={window:globalThis.window,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,now:Date.now,performance:globalThis.performance};
  let clock=100000,timerId=0,checks=0,fixtureId=0;const timers=new Map(),rows=[],fallbackGap=5000;
  globalThis.window=new EventTarget();globalThis.setTimeout=(fn,delay)=>{const id=++timerId;timers.set(id,{fn,at:clock+delay,delay});return id;};globalThis.clearTimeout=id=>timers.delete(id);Date.now=()=>clock;
@@ -188,7 +371,7 @@ async function sharedSteamInventoryProbe(){
  const advance=async delta=>{clock+=delta;for(let n=0;n<16;n++){await flush();const due=[...timers].filter(([,t])=>t.at<=clock);if(!due.length)return;for(const[id,t]of due)if(timers.delete(id))t.fn();}throw Error('Unbounded timer replay');};
  const state=(extra={})=>({known:true,running:true,mode:'bigpicture',pid:400,birth:'12345',reason:'shared',observedAccount:17,modeEpoch:'document-a:1',...extra});
  const check=(ok,label)=>{checks++;assert.ok(ok,label);};
- const origins=(f,bits)=>{checks++;assert.deepEqual(f.inventoryArgs.at(-1),{originMask:bits},'inventory request includes only the expected bounded origin mask');};
+ const origins=(f,bits)=>{checks++;assert.deepEqual(f.inventoryArgs.at(-1),{originMask:bits,...([f.powerSnapshot.generation,f.powerSnapshot.suspendSerial,f.powerSnapshot.observedNotificationSequence].every(Number.isSafeInteger)?{powerScope:[f.powerSnapshot.generation,f.powerSnapshot.suspendSerial,f.powerSnapshot.observedNotificationSequence]}:{})},'inventory preserves origin and original scope when known');};
  async function fixture(beforeBoot,setup){
   const f={enabled:true,loaded:true,blocked:false,powerEpoch:1,installed:0,inventories:0,inventoryArgs:[],holdInventory:false,inventoryFlights:[],holdSnapshot:false,snapshots:[],submissions:[],events:new Map(),reads:[],hold:false,state:state(),lifecycle:null,powerChanged:null,downloadState:{},downloadListeners:new Set(),
    on(name,fn,includeDispatch){const list=f.events.get(name)||new Set(),listener=event=>includeDispatch?fn(event.detail,event):fn(event.detail);f.events.set(name,list);list.add(listener);return()=>list.delete(listener);},
@@ -204,8 +387,8 @@ async function sharedSteamInventoryProbe(){
      r.live=true;r.resolve=value=>{clear();resolve(value);};r.reject=error=>{clear();reject(error);};
      if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
     });return structuredClone(f.state);}
-    if(command==='gameMedia.inventory'){f.inventories++;f.inventoryArgs.push(structuredClone(args));if(f.holdInventory)return new Promise(resolve=>{f.inventoryFlights.push({resolve,signal:options?.signal});f.releaseInventory=()=>resolve([]);});return[];}
-    if(command==='gameMedia.snapshot'){const r={signal:options?.signal};f.snapshots.push(r);if(f.holdSnapshot)return new Promise((resolve,reject)=>{r.resolve=resolve;r.reject=reject;});return{entries:{},aliases:{}};}
+    if(command==='gameMedia.inventory'){f.inventories++;f.inventoryArgs.push(structuredClone(args));if(f.retireInventory)throw new f.IpcRemoteError('media-power-transition');if(f.holdInventory)return new Promise(resolve=>{f.inventoryFlights.push({resolve,signal:options?.signal});f.releaseInventory=()=>resolve([]);});return[];}
+    if(command==='gameMedia.snapshot'){const r={signal:options?.signal,args:structuredClone(args)};f.snapshots.push(r);if(f.holdSnapshot)return new Promise((resolve,reject)=>{r.resolve=resolve;r.reject=reject;});return{entries:{},aliases:{}};}
     if(command==='gameMedia.preparationPolicy'&&f.preparationReads)return new Promise((resolve,reject)=>f.preparationReads.push({resolve,reject,signal:options?.signal}));
     if(command==='gameMedia.background'){f.submissions.push(structuredClone(args));return{};}
     if(command==='gameMedia.watch'){
@@ -222,7 +405,7 @@ async function sharedSteamInventoryProbe(){
     throw Error('Forbidden native command '+command);
    }};
   f.watchCalls=[];f.watchFailures=0;setup?.(f);
-  globalThis[symbol]=f;const module=await import('file:///'+moduleFile.replaceAll('\\','/')+'?fixture='+(++fixtureId));
+  globalThis[symbol]=f;const module=await import(moduleUrl+'#fixture='+(++fixtureId));
   f.startPowerSource=state=>{f.powerScope=state;f.sourceMode=module.powerSourceMode;return module.startForegroundPowerSourceRefresh(()=>{});};
   f.stop=module.startSharedGameMedia();f.displayHint=()=>module.sharedGameMedia.changed('inventory');f.subscribeMedia=fn=>module.sharedGameMedia.subscribe(fn);f.steamUi=module.steamUi;await flush();beforeBoot?.(f);await advance(30000);await advance(250);return f;
  }
@@ -288,6 +471,13 @@ async function sharedSteamInventoryProbe(){
    check(partial.inventoryBatchId==='partial-batch'&&!('inventoryRequestId' in partial),'partial targets bind the batch without confirming it');
    check(JSON.stringify(partial.powerScope)==='[1,1,22]','partial scan sends the same scoped admission');
   },undefined,f=>{f.enabled=false;f.state=state({running:false,mode:'unknown',pid:0,birth:'0'});}],
+  ['native-power-retirement-is-not-a-partial-inventory',async f=>{
+   const posts=f.submissions.length,reads=f.inventories;
+   f.retireInventory=true;f.manualRequest('retired-native-read');await advance(0);
+   check(f.inventories===reads+1&&f.submissions.length===posts,'Native retirement must not submit installed partial or confirm a batch');
+   f.retireInventory=false;f.manualRequest('new-native-read');await advance(0);
+   check(f.submissions.length===posts+1&&f.submissions.at(-1)?.inventoryRequestId==='new-native-read','fresh explicit read can confirm normally');
+  },undefined,f=>{f.enabled=false;f.state=state({running:false,mode:'unknown',pid:0,birth:'0'});}],
   ['pending-passive-inventory-does-not-run-on-dc',async f=>{const count=f.inventories;f.displayHint();await advance(0);check(timers.size===1,'one passive timer');
    f.blocked=true;f.powerEpoch++;f.powerChanged(true);await advance(10000);
    check(f.inventories===count&&timers.size===0,'pending passive work cannot read during power withdrawal');
@@ -330,7 +520,7 @@ async function sharedSteamInventoryProbe(){
    }],
   ['document-reentry-refreshes-local-only',async f=>{const count=f.inventories,installed=f.installed;f.state=state({modeEpoch:'document-b:1'});f.emit();await flush();await advance(250);check(f.inventories===count+1&&f.installed===installed,'new verified UI document refreshes local inventory only');origins(f,128);}],
   ['coalesced-ready-retires-inventory-and-snapshot',async f=>{
-   const ready={phase:'ready',generation:1,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   const ready={phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
    f.holdInventory=f.holdSnapshot=true;f.state=state({mode:'desktop'});f.emit();f.snapshotNotice();await flush();await advance(250);
    const oldInventory=f.inventoryFlights.at(-1),oldSnapshot=f.snapshots.at(-1),beforeReads=f.reads.length,beforeSubmissions=f.submissions.length;
    const changes=[];const record=e=>changes.push(e.detail);window.addEventListener('game-media:changed',record);
@@ -350,8 +540,32 @@ async function sharedSteamInventoryProbe(){
     check(stable.join() === [f.reads.length,f.inventories,f.snapshots.length].join(),'duplicate or old serial cannot replay work');
    }finally{window.removeEventListener('game-media:changed',record);}
   }],
+  ['snapshot-publication-rechecks-public-scope-before-owner-callback',async f=>{
+   f.holdSnapshot=true;
+   const changes=[],listener=e=>changes.push(e.detail.key);
+   window.addEventListener('game-media:changed',listener);
+   try{
+    const original={...f.powerSnapshot},first=f.snapshots.length;
+    f.snapshotNotice();await flush();const old=f.snapshots.at(-1);
+    check(f.snapshots.length===first+1&&JSON.stringify(old.args.powerScope)==='[1,0,21]','snapshot dispatch carries the observed streaming scope');
+    f.powerSnapshot={...original,admissionRevision:1};
+    old.resolve({entries:{old:{key:'old',bindingRevision:1,ready:true}},aliases:{'old-alias':'old'}});await flush();
+    check(!old.signal.aborted&&changes.length===0,'same-wire readmission before owner callback rejects old aliases and entries');
+    f.powerSnapshot={...original,scopeReadbackPending:true};
+    f.snapshotNotice();await flush();
+    check(f.snapshots.length===first+1,'pending public readback does not post a snapshot');
+    f.powerSnapshot={...original,admissionRevision:2,observedNotificationSequence:22};
+    f.snapshotNotice();await flush();const fresh=f.snapshots.at(-1);
+    check(fresh!==old&&JSON.stringify(fresh.args.powerScope)==='[1,0,22]','new explicit observation owns a fresh snapshot');
+    const advanceScope=e=>{if(e.detail.key==='fresh')f.powerSnapshot={...f.powerSnapshot,scopeReadbackPending:true};};
+    window.addEventListener('game-media:changed',advanceScope);
+    try{fresh.resolve({entries:{fresh:{key:'fresh',bindingRevision:1},staleTail:{key:'stale-tail',bindingRevision:1}},aliases:{}});await flush();}
+    finally{window.removeEventListener('game-media:changed',advanceScope);}
+    check(changes.join(',')==='fresh','public withdrawal during first publication stops the remaining entries');
+   }finally{window.removeEventListener('game-media:changed',listener);}
+  }],
   ['reentrant-ready-survives-old-suspend-cleanup',async f=>{
-   const ready={phase:'ready',generation:2,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   const ready={phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
    f.holdInventory=f.holdSnapshot=true;f.snapshotNotice();await flush();
    const old=f.snapshots.at(-1),changes=[];
    const record=e=>changes.push(e.detail.key);
@@ -410,6 +624,7 @@ async function sharedSteamInventoryProbe(){
     check(changes.length===0,'a pre-notification snapshot may not publish a stale asset change');
     check(held.signal?.aborted&&f.snapshots.length===reads+1,'the current scope owns one replacement without waiting for the old read');
     const replacement=f.snapshots.at(-1);
+    check(JSON.stringify(held.args.powerScope)==='[1,0,21]'&&JSON.stringify(replacement.args.powerScope)==='[1,0,22]','queued snapshot carries its own notification sequence on the wire');
     f.publishNotice(ready);f.publishNotice({...ready,observedNotificationSequence:21});await flush();
     check(!replacement.signal.aborted&&f.snapshots.length===reads+1,'duplicate and older notices cannot replace the new read');
     replacement.resolve({entries:{current:{key:'current',bindingRevision:2}},aliases:{}});await flush();
@@ -501,6 +716,26 @@ async function sharedSteamInventoryProbe(){
     reads[1].resolve({blockedReason:'media-disk-space-low'});await flush();
     check(reasons.at(-1)==='media-disk-space-low','current Ready can apply confirmed capacity');
    }finally{off();}
+  },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
+  ['preparation-reply-rechecks-public-scope-before-owner-callback',async f=>{
+   const reads=f.preparationReads,reasons=f.preparationReasons;
+   const initial={...f.powerSnapshot};
+   check(reads.length===1,'initial Ready posts a capacity read');
+   const before=reasons.length,next={...initial,observedNotificationSequence:22};
+   f.powerSnapshot=next;
+   reads[0].resolve({blockedReason:'media-disk-space-low'});await flush();
+   check(!reads[0].signal.aborted&&reasons.length===before,'superseded reply cannot project capacity before the owner callback');
+   f.publishNotice(next);await advance(250);
+   check(reads.length===2,'current notice starts one successor capacity read');
+   const last={...next,observedNotificationSequence:23};
+   const off=f.subscribeMedia(reason=>{if(reason==='policy')f.powerSnapshot=last;});
+   try{reads[1].resolve({blockedReason:'media-cache-budget-full'});await flush();}finally{off();}
+   check(reasons.length===before,'withdrawal while notifying preparation listeners blocks download policy forwarding');
+   f.publishNotice(last);await advance(250);
+   check(reads.length===3,'later admitted notice replaces the interrupted projection');
+   reads[2].resolve({blockedReason:'media-disk-space-low'});await flush();
+   check(reasons.slice(before).join()==='media-disk-space-low','fresh result alone reaches the download policy');
+   await advance(60000);check(reads.length===3,'no new idle retry loop');
   },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
   ['notification-advance-recovers-exhausted-preparation-read',async f=>{
    const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
@@ -657,9 +892,38 @@ async function sharedSteamInventoryProbe(){
     check(f.reads.length===start+2&&f.inventories===scans+1&&f.snapshots.length===snapshots,'a newer healthy notice does not replay account, inventory, or snapshot work');
    }finally{held.resolve(state());for(const r of f.reads.slice(start+1))r.resolve?.(state());}
   }],
+  ['stale-steam-source-cannot-start-inventory-before-owner-callback',async f=>{
+   const reads=f.reads.length,scans=f.inventories,next={...f.powerSnapshot,observedNotificationSequence:22};
+   f.hold=true;f.emit();const old=f.reads.at(-1);
+   try{
+    f.powerSnapshot=next;old.resolve(state({observedAccount:99}));await flush();await advance(250);
+    check(!old.options.signal?.aborted&&f.inventories===scans,'old Steam account does not borrow a newer inventory scope');
+    check(f.reads.length===reads+1,'old receipt itself cannot force a replacement');
+    f.publishNotice(next);await flush();
+    check(f.reads.length===reads+1,'admitted callback preserves the Steam read gap');
+    await advance(fallbackGap-250);check(f.reads.length===reads+2,'current callback repairs a read that already settled');
+    const current=f.reads.at(-1);
+    current.resolve(state({observedAccount:18}));await flush();await advance(250);
+    check(f.inventories===scans+1,'only the fresh Steam account can trigger one inventory scan');
+    origins(f,64);
+    f.publishNotice({...next,observedNotificationSequence:23});await advance(60000);
+    check(f.reads.length===reads+2&&f.inventories===scans+1,'healthy later notice retains the idle boundary');
+   }finally{for(const read of f.reads.slice(reads))read.resolve?.(state());}
+  }],
+  ['stale-steam-source-error-does-not-invalidate-the-current-context',async f=>{
+   const reads=f.reads.length,scans=f.inventories,next={...f.powerSnapshot,observedNotificationSequence:22};
+   f.hold=true;f.emit();const old=f.reads.at(-1);
+   try{
+    f.powerSnapshot=next;old.reject(Error('old Steam read timed out'));await flush();
+    f.publishNotice(next);await advance(fallbackGap);
+    check(f.reads.length===reads+2,'current callback replaces the old failed source read once');
+    f.reads.at(-1).resolve(state());await advance(60000);
+    check(f.inventories===scans&&f.reads.length===reads+2,'old error cannot invalidate the unchanged account or trigger a spurious scan');
+   }finally{for(const read of f.reads.slice(reads))read.resolve?.(state());}
+  }],
   ['coalesced-ready-replaces-held-steam-read',async f=>{
    const count=f.inventories,start=f.reads.length;
-   const ready={phase:'ready',generation:1,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   const ready={phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
    f.hold=true;f.emit();const old=f.reads.at(-1);
    try{
     check(f.reads.length===start+1,'first Steam read is held');
@@ -681,7 +945,7 @@ async function sharedSteamInventoryProbe(){
    f.hold=true;f.emit();const old=f.reads.at(-1);
    try{
     check(f.reads.length===start+1,'two observers of one Steam notice share one read');
-    const paused={phase:'suspending',generation:2,suspendSerial:1,known:true,hardwareWritesAllowed:false,notificationPending:true};
+    const paused={phase:'suspending',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:false,notificationPending:true};
     f.lifecycle(paused);await flush();
     check(old.live&&!old.options.signal.aborted&&f.reads.length===start+1,'media retirement preserves the shared transport while the peer still waits');
     f.lifecycle({...paused,phase:'ready',hardwareWritesAllowed:true,notificationPending:false});await flush();
@@ -719,7 +983,7 @@ async function sharedSteamInventoryProbe(){
    check(f.reads.length===before+1+Number(repair),'no polling or repeated repair on the same confirmation');
    check(f.inventories===count+Number(outcome==='error'||outcome==='success'),'only a verified Steam session scans the inventory');
   }]),
-  ['sleep-retires-pending-shared-response',async f=>{const count=f.inventories;f.hold=true;f.emit();const old=f.reads.at(-1);f.lifecycle({phase:'suspending',generation:2,known:true});old.resolve(state({observedAccount:99}));await flush();f.emit();check(f.reads.at(-1)===old,'suspend performs no new shared reads');await advance(1000);check(f.inventories===count,'suspended pending response cannot scan');f.hold=false;f.lifecycle({phase:'ready',generation:2,known:true,hardwareWritesAllowed:true,notificationPending:false});await flush();await advance(250);check(f.inventories===count+1,'committed Ready revalidates same Steam identity');const stable=f.inventories;f.hold=true;f.emit();await advance(fallbackGap-250);const waiting=f.reads.at(-1);f.lifecycle({phase:'ready',generation:2,known:true,hardwareWritesAllowed:true,notificationPending:true});waiting.resolve(state({observedAccount:99}));await flush();await advance(250);check(f.inventories===stable,'same-generation pending authority rejects old source reply');f.hold=false;f.lifecycle({phase:'ready',generation:2,known:true,hardwareWritesAllowed:true,notificationPending:false});await flush();await advance(250);check(f.inventories===stable+1,'same-generation admitted correction restores shared source read');}],
+  ['sleep-retires-pending-shared-response',async f=>{const count=f.inventories;f.hold=true;f.emit();const old=f.reads.at(-1);f.lifecycle({phase:'suspending',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true});old.resolve(state({observedAccount:99}));await flush();f.emit();check(f.reads.at(-1)===old,'suspend performs no new shared reads');await advance(1000);check(f.inventories===count,'suspended pending response cannot scan');f.hold=false;f.lifecycle({phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false});await flush();await advance(250);check(f.inventories===count+1,'committed Ready revalidates same Steam identity');const stable=f.inventories;f.hold=true;f.emit();await advance(fallbackGap-250);const waiting=f.reads.at(-1);f.lifecycle({phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:23,known:true,hardwareWritesAllowed:true,notificationPending:true});waiting.resolve(state({observedAccount:99}));await flush();await advance(250);check(f.inventories===stable,'same-generation pending authority rejects old source reply');f.hold=false;f.lifecycle({phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:23,known:true,hardwareWritesAllowed:true,notificationPending:false});await flush();await advance(250);check(f.inventories===stable+1,'same-generation admitted correction restores shared source read');}],
   ['off-and-dc-reject-pending-shared-response',async f=>{const count=f.inventories;f.hold=true;f.emit();const old=f.reads.at(-1);f.enabled=false;window.dispatchEvent(new Event('ui-settings:changed'));old.resolve(state({observedAccount:99}));await flush();const readCount=f.reads.length;for(let n=0;n<20;n++)f.emit();await advance(1000);check(f.reads.length===readCount&&f.inventories===count,'OFF performs no source reads or scans');f.enabled=true;f.blocked=true;f.powerEpoch++;f.powerChanged(true);window.dispatchEvent(new Event('ui-settings:changed'));f.emit();await flush();check(f.reads.length===readCount&&f.inventories===count,'physical DC pause performs no source reads or scans');f.hold=false;f.blocked=false;f.powerEpoch++;f.powerChanged(false);await flush();await advance(250);check(f.reads.length===readCount+1&&f.inventories===count+1,'power recovery reconciles through shared source');}],
   ['media-watch-recovers-only-after-current-ready',async f=>{
    check(f.watchCalls.join(',')==='true','no replacement registration while suspended');
@@ -831,5 +1095,5 @@ async function sharedSteamInventoryProbe(){
   }
  }finally{globalThis.window=saved.window;globalThis.setTimeout=saved.setTimeout;globalThis.clearTimeout=saved.clearTimeout;globalThis.performance=saved.performance;Date.now=saved.now;delete globalThis[symbol];}
  const result={ok:rows.length>0&&rows.every(row=>row.ok),selection:selected??'shared-steam-inventory',cases:rows.length,checks,results:rows,scope:'actual sharedGameMedia coordinator and public steamUi facade; deterministic native facts, power/lifecycle/event/timer ports; no real Steam, downloads or CPU sampling'};
- fs.writeFileSync(path.join(out,'shared-steam-inventory-results.json'),JSON.stringify(result,null,2),{flag:'wx'});console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;
+ exportFile('shared-steam-inventory-results.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;
 }

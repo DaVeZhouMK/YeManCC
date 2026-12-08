@@ -2,6 +2,9 @@
 
 // Shared Windows evidence owner. These observations never admit power actions.
 static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
+static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept {
+    return g_sgKernelCycles.knownIdleDisplayExit(at);
+}
 static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG origin,ULONGLONG classifiedAt) noexcept {
     return g_sgKernelCycles.unclassifiedExitSupersedes(origin,classifiedAt);
 }
@@ -102,8 +105,8 @@ struct SgOriginalKernelWakeReadback {
     std::string xml;
     DWORD error=ERROR_SUCCESS;
 };
-template<class Current,class Target>
-static SgOriginalKernelWakeReadback sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current current,Target target) {
+template<class Current>
+static SgOriginalKernelWakeReadback sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current current) {
     using namespace ymcc::sleeppower;
     SgOriginalKernelWakeReadback out;
     if(!entry){out.error=ERROR_INVALID_PARAMETER;return out;}
@@ -111,7 +114,12 @@ static SgOriginalKernelWakeReadback sgReadOriginalKernelWake(ULONGLONG entry,ULO
     out.error=sgVisitOriginalKernelCycle(current,[&](std::string& xml,ULONGLONG at,int id,int reason){
         KernelWakeRecord event{at,id,reason};
         if(id==506&&at==entry)event.identity=sgKernelEntryIdentity(xml);
-        if(id==107)event.target=target(xml,"TargetState");
+        if(id==107){
+            using ClassicResume=ymcc::sleep_residency::ClassicResume107;
+            const auto mode=ymcc::sleep_residency::reportedClassicResume107(xml);
+            if(mode==ClassicResume::S3)event.target=4;
+            if(mode==ClassicResume::S4)event.target=5;
+        }
         if(id==507&&at>entry&&at>boundary&&reason>=0&&reason!=20){
             const auto residency=ymcc::sleep_residency::makeEvidence(xml);
             // Unknown accounting cannot promote an ordinary exit recovered
@@ -143,10 +151,19 @@ static SgOriginalKernelCycleReadback sgReadOriginalKernelCycle(const ymcc::sleep
         powerObservationCurrent(&readSharedSystemPower,power);};
     ReverseKernelCycle evidence;
     KernelCycleSample latestEntry;
-    ULONGLONG latestSystemWake=0;
+    ULONGLONG latestClassicWake=0;
+    KernelCycleResult classicResult=KernelCycleResult::ClassicResumeUnclassified;
     out.error=sgVisitOriginalKernelCycle(current,[&](const std::string& xml,ULONGLONG at,int id,int reason){
         if(id==107){
-            latestSystemWake=(std::max)(latestSystemWake,at);
+            if(at>=latestClassicWake){
+                using ymcc::sleep_residency::ClassicResume107;
+                const auto mode=ymcc::sleep_residency::reportedClassicResume107(xml);
+                const auto result=mode==ClassicResume107::S3 ? KernelCycleResult::S3Resume :
+                    mode==ClassicResume107::S4 ? KernelCycleResult::S4Resume : KernelCycleResult::ClassicResumeUnclassified;
+                // Tied records of different types are not a mode witness.
+                classicResult=at==latestClassicWake&&result!=classicResult ? KernelCycleResult::ClassicResumeUnclassified : result;
+                latestClassicWake=at;
+            }
             return true;
         }
         if(id==507){
@@ -162,8 +179,11 @@ static SgOriginalKernelCycleReadback sgReadOriginalKernelCycle(const ymcc::sleep
     });
     if(!out.error){
         out.fact=evidence.original(latestEntry,observed,closed,SG_S0_ENTRY_FAILURE_WINDOW_MS);
-        if(out.fact.entry&&latestSystemWake>=out.fact.entry)
-            out.fact.result=KernelCycleResult::SystemWake;
+        // The original conservative veto is unchanged. A classic boundary
+        // isn't S0 success and must not hide an original manual exit.
+        if(out.fact.entry&&latestClassicWake>=out.fact.entry&&
+           (out.fact.result==KernelCycleResult::Unknown||out.fact.result==KernelCycleResult::UnclassifiedExit))
+            out.fact.result=classicResult;
     }
     return out;
 }

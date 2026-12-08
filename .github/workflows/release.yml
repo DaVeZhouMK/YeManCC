@@ -6,6 +6,7 @@ on:
       - 'v*'
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
@@ -14,7 +15,6 @@ concurrency:
 
 jobs:
   build:
-    # Keep preparation and publication on the same MSVC toolset family.
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -24,6 +24,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require complete hosted preparation for this tag commit
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve release checkout.' }
+          & tools/verify-release-preparation-run.ps1 -Repository $env:GITHUB_REPOSITORY -ExpectedCommit $commit -Tag $env:GITHUB_REF_NAME | ConvertTo-Json
 
       - name: Build and check immutable release candidate
         id: candidate
@@ -38,6 +48,7 @@ jobs:
         with:
           name: decky-update-release-evidence
           path: |
+            ${{ runner.temp }}/release-msvc.json
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/DeckyUpdate/OfficialLoader
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/ExportIdentity
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/opt-gate

@@ -36,8 +36,10 @@ inline EventData readEventData(const std::string& xml) {
     std::size_t pos = begin + 1;
     while ((pos = xml.find("<Data", pos)) != std::string::npos && pos < end) {
         const auto tagEnd = xml.find('>', pos + 5);
-        const auto valueEnd = tagEnd == std::string::npos ? std::string::npos : xml.find("</Data>", tagEnd + 1);
-        if (tagEnd == std::string::npos || valueEnd == std::string::npos || valueEnd >= end) break;
+        if (tagEnd == std::string::npos || tagEnd >= end) break;
+        const bool empty = xml[tagEnd - 1] == '/';
+        const auto valueEnd = empty ? tagEnd : xml.find("</Data>", tagEnd + 1);
+        if (valueEnd == std::string::npos || valueEnd >= end) break;
         const auto namePos = xml.find("Name", pos + 5);
         if (space(xml[pos + 5]) && namePos != std::string::npos && namePos < tagEnd && space(xml[namePos - 1])) {
             std::size_t cursor = namePos + 4;
@@ -49,13 +51,13 @@ inline EventData readEventData(const std::string& xml) {
                     const auto nameEnd = xml.find(quote, cursor);
                     if (nameEnd != std::string::npos && nameEnd < tagEnd) {
                         const auto name = xml.substr(cursor, nameEnd - cursor);
-                        if (!result.values.emplace(name, xml.substr(tagEnd + 1, valueEnd - tagEnd - 1)).second)
+                        if (!result.values.emplace(name, empty ? std::string{} : xml.substr(tagEnd + 1, valueEnd - tagEnd - 1)).second)
                             result.duplicates.insert(name);
                     }
                 }
             }
         }
-        pos = valueEnd + 7;
+        pos = valueEnd + (empty ? 1 : 7);
     }
     return result;
 }
@@ -67,6 +69,27 @@ inline std::optional<std::uint64_t> unsignedValue(const std::string& text) {
     if (parsed.ec != std::errc{} || parsed.ptr != v.data() + v.size() || value == (std::numeric_limits<std::uint64_t>::max)())
         return std::nullopt;
     return value;
+}
+
+enum class ClassicResume107 { Unknown, S3, S4 };
+// This classifies an already-received 107; it does not prove a button press.
+// Keep legacy S4 compatibility when an older record omits EffectiveState.
+inline ClassicResume107 reportedClassicResume107(const std::string& xml) noexcept {
+    try {
+        const auto data = readEventData(xml);
+        if (data.duplicates.count("TargetState") || data.duplicates.count("EffectiveState")) return ClassicResume107::Unknown;
+        const auto target = data.values.find("TargetState");
+        if (target == data.values.end()) return ClassicResume107::Unknown;
+        const auto wanted = unsignedValue(target->second);
+        const auto effective = data.values.find("EffectiveState");
+        const auto actual = effective == data.values.end() ? std::nullopt : unsignedValue(effective->second);
+        if (wanted == 5 && (effective == data.values.end() || actual == 5)) return ClassicResume107::S4;
+        if (wanted == 4 && actual == 4) return ClassicResume107::S3;
+    } catch (...) {}
+    return ClassicResume107::Unknown;
+}
+inline bool isHibernateResume107(const std::string& xml) noexcept {
+    return reportedClassicResume107(xml) == ClassicResume107::S4;
 }
 inline json makeEvidence(const std::string& xml) {
     const auto data = readEventData(xml);
@@ -189,6 +212,18 @@ inline ScreenOffWithoutSleep longScreenOffWithoutSleep(const json& evidence,std:
     if(entered==values.end()||*entered!=false||sleep!=0||!total||!off||
        *off<minimumUs||*off>*total||*total-*off>5000000)return {};
     return {*total,*off};
+}
+// The short/long display-only admission is stricter than diagnostics. No
+// inferred zero or contradictory DRIPS accounting may classify a resume away.
+inline ScreenOffWithoutSleep confirmedIdleDisplayWithoutSleep(const json& evidence) {
+    const auto off=longScreenOffWithoutSleep(evidence,1);
+    if(!off.totalUs)return {};
+    const auto& values=evidence.at("values");
+    for(const auto* name:{"HwDripsResidencyInUs","DripsResidencyInUs"}){
+        const auto value=values.find(name);
+        if(value==values.end()||!value->is_number_unsigned()||value->get<std::uint64_t>()!=0)return {};
+    }
+    return off;
 }
 inline bool isContinuingTransition(const json& evidence, int reason) noexcept {
     // Keep the explicit human veto and Windows hibernate handoff intact.

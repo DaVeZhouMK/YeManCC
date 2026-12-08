@@ -107,6 +107,16 @@ export class TdpRequestSupersededError extends Error {
   constructor() { super('TDP request superseded before hardware dispatch'); this.name = 'TdpRequestSupersededError'; }
 }
 
+// Only for a correlated Intel helper receipt proving rejection before MSR write.
+export class TdpRaplUnrepresentableError extends Error {
+  constructor(watts: number, readonly maxEncodableWatts: number) {
+    super(`Intel RAPL 无法表示 ${watts}W 的 PL1/PL2 组合，本次未写入。${maxEncodableWatts >= 2
+      ? `可改选 ${maxEncodableWatts}W 或更低后立即重试（仍须通过设备与电源校验）。`
+      : '当前编码单位下没有可表示的 YMCC 档位。'}`);
+    this.name = 'TdpRaplUnrepresentableError';
+  }
+}
+
 export interface TdpWriteResult {
   applied: boolean;
   skipped: boolean;
@@ -198,6 +208,9 @@ export class TdpCapabilityCircuitBreaker {
         if (epoch !== this.resetEpoch) return superseded();
         if (error instanceof TdpRequestSupersededError)
           return { applied: false, skipped: true, superseded: true, state: this.state, error: error.message };
+        // The TDP route keeps its own short hold for unencodable values. Do not
+        // change capability state or the independent backoff for real failures.
+        if (error instanceof TdpRaplUnrepresentableError) throw error;
         const failure = classifyTdpFailure(error);
         if (failure === 'unsupported') {
           this.state = 'unsupported';

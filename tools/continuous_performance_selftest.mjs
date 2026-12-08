@@ -217,30 +217,36 @@ async function verifyFpsCommitScope(schedule){
  game=null;side='ac';source.value='ac';
  const snapshot=await schedule.getContinuousPerformanceSnapshot('global');
  const before=writes.filter(w=>w.kind==='fps').length;
- let allowed=true;
- afterSettingsCommit=()=>{allowed=false};
+ const nextFps=snapshot.frameRates.ac.fps===45?60:45;
+ let allowed=true,commits=0;
+ afterSettingsCommit=()=>{commits++;allowed=false};
  try{
-  const saved=await schedule.updateContinuousPerformanceControls(snapshot.identity,{frameRate:{fps:45,ceiling:60,lastFps:45}},()=>allowed);
-  assert.equal(saved.frameRates.ac.fps,45);
-  assert.equal(settings.rtss.frameRates.ac.fps,45);
+  const saved=await schedule.updateContinuousPerformanceControls(snapshot.identity,{frameRate:{fps:nextFps,ceiling:60,lastFps:nextFps}},()=>allowed);
+  assert.equal(commits,1);assert.equal(saved.frameRateSaved,true);
+  assert.equal(saved.frameRates.ac.fps,nextFps);
+  assert.equal(settings.rtss.frameRates.ac.fps,nextFps);
   assert.equal(writes.filter(w=>w.kind==='fps').length,before);
   assert.equal(saved.frameRateApplied,false);
  }finally{afterSettingsCommit=null}
  const fresh=await schedule.getContinuousPerformanceSnapshot('global');
- const applied=await schedule.updateContinuousPerformanceControls(fresh.identity,{frameRate:{fps:60,ceiling:60,lastFps:60}},()=>true);
+ const successorFps=nextFps===45?60:45;
+ const applied=await schedule.updateContinuousPerformanceControls(fresh.identity,{frameRate:{fps:successorFps,ceiling:60,lastFps:successorFps}},()=>true);
+ assert.equal(applied.frameRateSaved,true);assert.equal(applied.frameRates.ac.fps,successorFps);
  assert.equal(applied.frameRateApplied,true);
  assert.equal(writes.filter(w=>w.kind==='fps').length,before+1);
 }
 if(process.argv.includes('--fps-commit-scope-only')) {
  const out=process.argv[2];assert(out&&!out.startsWith('--')&&process.argv.length===4,'Expected one evidence directory and --fps-commit-scope-only');
+ const writeEvidence=preparePerformanceEvidence(out,'state-tests.json',{allowExisting:true,createParents:true});
  await verifyFpsCommitScope(freshSchedule());
  const result={pass:true,count:1,cases:[fpsCommitCase]};
- fs.writeFileSync(path.join(out,'state-tests.json'),JSON.stringify(result,null,2),{flag:'wx'});
+ writeEvidence(result);
  console.log(JSON.stringify(result));
  process.exit(0);
 }
 if(process.argv.includes('--wake-admission-only')) {
- const out=process.argv[2];assert(out&&!out.startsWith('--'),'Explicit wake admission evidence directory required');
+ const out=process.argv[2];assert(out&&!out.startsWith('--')&&process.argv.length===4,'Expected one evidence directory and --wake-admission-only');
+ const writeEvidence=preparePerformanceEvidence(out,'wake-admission.json',{allowExisting:true,createParents:true});
  let reenterReady=false;
  const off=wakePower.onSharedPowerLifecycle(state=>{
   if(reenterReady&&state.notificationPending)publishWakePower({notificationPending:false});
@@ -419,13 +425,12 @@ if(process.argv.includes('--wake-admission-only')) {
   admitted=false;off();yeman.setCoreModeAc=setCoreAc;yeman.setCoreModeForPowerScope=setScopedCore;
   yeman.setActiveScheme=activate;yeman.setActiveSchemeForPowerScope=activateScoped;
  }
- fs.mkdirSync(out,{recursive:true});
  const rows=['revoked before actions; current wake can reapply once','revoked after TDP dispatch; later CPU phase stopped and original TDP not replayed','unconfirmed non-Steam identity returns a zero-action retry and the confirmed target can resume','same-generation Ready retires a held pre-dispatch core read while publication-only Ready preserves it','resident core update cannot activate on a newer sleep boundary; a rebuilt owner completes once'];
  rows.push('retired final settings checkpoint releases the queue before its reply and cannot replay writes');
  rows.push('retired final custom file checkpoint releases both queues before its reply and cannot replay writes');
  rows.push('retired post-write architecture read releases the queue without replaying the settled writes');
  rows.push('same-scope readmission retires a held core read and the successor writes once');
- fs.writeFileSync(path.join(out,'wake-admission.json'),JSON.stringify({pass:true,rows},null,2),{flag:'wx'});
+ writeEvidence({pass:true,rows});
  console.log(JSON.stringify({pass:true,rows}));process.exit(0);
 }
 if(process.argv.includes('--boot-preferences-only')){
@@ -444,6 +449,18 @@ if(process.argv.includes('--boot-preferences-only')){
  } finally { stopPower(); }
  process.exit(0);
 }
+const sliderOnly=process.argv.includes('--slider-only');
+const outputArgs=process.argv.slice(2).filter(arg=>arg!=='--slider-only');
+assert(outputArgs.length<=1&&!outputArgs.some(arg=>arg.startsWith('--')&&arg!=='--stdout-only')&&(!sliderOnly||process.argv.length===outputArgs.length+3),'Expected [evidence directory | --stdout-only] [--slider-only]');
+const output=outputArgs[0]==='--stdout-only'?undefined:outputArgs[0];
+const evidenceOptions={allowExisting:true,createParents:true};
+const writePrimary=preparePerformanceEvidence(output,sliderOnly?'slider-schedule-tests.json':'state-tests.json',evidenceOptions);
+if(!sliderOnly)preparePerformanceEvidence(output,'profile-input-hotkey-interleave.json',evidenceOptions);
+let profileReport;
+const stopFixturePower=wakePower.onSharedPowerLifecycle(()=>{});
+try {
+await new Promise(resolve=>setImmediate(resolve));
+assert(wakePower.isSharedPowerLifecycleAdmitted(wakePower.getSharedPowerLifecycle()),'Fixture power owner did not publish Ready');
 const cases=[];
 async function check(name,run){await run();cases.push(name)}
 await check('读取新配置不启用、不写硬件；默认掌机55/30与AC120/DC60',async()=>{const before=JSON.stringify(settings);const s=await schedule.getContinuousPerformanceSnapshot();assert.equal(s.bank.mode,'auto');assert.equal(s.bank.tdp,55);assert.equal(s.frameRates.dc.fps,60);assert.equal(JSON.stringify(settings),before);assert.equal(writes.length,0);
@@ -469,11 +486,10 @@ await check('无游戏/无GPU/无帧率时手动倾向照常写CPU，最右限�
  const s=await schedule.getContinuousPerformanceSnapshot();await schedule.updateContinuousPerformanceControls(s.identity,{mode:prior.mode,auto:prior.auto});
 });
 // Explicit minimal scope for the slider regression; the normal full selftest remains unchanged.
-if (process.argv.includes('--slider-only')) {
- const output=process.argv[2];assert(output && !output.startsWith('--'),'Slider scope requires an explicit evidence directory');fs.mkdirSync(output,{recursive:true});
+if (sliderOnly) {
  const result={pass:true,count:cases.length,cases,scope:'Direct production schedule commit with in-memory hardware; no game/FPS/GPU; slider scope only; later full-selftest cases NOT_RUN'};
- fs.writeFileSync(path.join(output,'slider-schedule-tests.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));process.exit(0);
-}
+ writePrimary?.(result);console.log(JSON.stringify(result));
+} else {
 await check('旧revision与PID复用/切游戏/切电源提交均拒绝',async()=>{let s=await schedule.getContinuousPerformanceSnapshot();await schedule.updateContinuousPerformanceControls(s.identity,{tdp:27});await assert.rejects(schedule.updateContinuousPerformanceControls(s.identity,{tdp:26}));s=await schedule.getContinuousPerformanceSnapshot();side='dc';source.value='dc';await assert.rejects(schedule.updateContinuousPerformanceControls(s.identity,{tdp:26}));side='ac';source.value='ac';s=await schedule.getContinuousPerformanceSnapshot();game={pid:9,processCreated:'1009',name:'a.exe',path:'C:/Games/a.exe'};await assert.rejects(schedule.updateContinuousPerformanceControls(s.identity,{tdp:26}))});
 await check('专属从全局复制一次，后续两套TDP和CPU参数独立保存',async()=>{const global=await schedule.loadPerformanceSchedule();const controls=schedule.continuousControlsFromSchedule(global);const profile=global.profiles.ac.performance;await schedule.saveGameCustomConfig({version:1,entries:{'a.exe':{enabled:false,displayName:'A',ac:profile,dc:profile,controls,padPersona:'dualsense-edge',gyroOverride:'racing'}},rtss:{}});let dedicated=await schedule.getContinuousPerformanceSnapshot('dedicated');await schedule.updateContinuousPerformanceControls(dedicated.identity,{tdp:18,auto:{bias:75}});const shared=await schedule.getContinuousPerformanceSnapshot('global');await schedule.updateContinuousPerformanceControls(shared.identity,{tdp:32});dedicated=await schedule.getContinuousPerformanceSnapshot('dedicated');assert.equal(dedicated.bank.tdp,18);assert.equal(dedicated.bank.auto.bias,75);const entry=(await schedule.loadGameCustomConfig()).entries['a.exe'];assert.equal(entry.padPersona,'dualsense-edge');assert.equal(entry.gyroOverride,'racing')});
 await check('仅帧率/SMT不启用未配置性能，不改TDP；公用SMT保存后只作用识别EXE',async()=>{
@@ -497,7 +513,11 @@ await check('单项五秒验收、未知CPU/Low不授权节能；低帧先撤回
  let st={watts:28,frequencyMHz:0,aggressiveness:100,stable:0,lastDown:0,recoverUntil:0};
  for(let t=1000;t<=90000;t+=1000)st=models.stepContinuousFloat(b,st,{now:t,fps:60,low:60,target:60,minimum:2,cpuBusy:0});
  assert.equal(st.watts,14);
- const recovered=models.stepContinuousFloat(b,{...st,trial:null},{now:91000,fps:40,low:29,target:60,minimum:2,cpuBusy:0});assert.equal(recovered.watts,28);assert.equal(recovered.recoverUntil,96000);
+ const sample={now:91000,fps:40,low:29,target:60,minimum:2,cpuBusy:0};
+ for(const [savingBackoff,until] of [[false,93000],[true,96000]]){
+  const recovered=models.stepContinuousFloat(b,{...st,trial:null,savingBackoff},sample);
+  assert.equal(recovered.action,'restore-tdp');assert.equal(recovered.watts,28);assert.equal(recovered.recoverUntil,until);
+ }
  for(const sample of [{cpuBusy:null,low:60},{cpuBusy:0,low:null}]){const held=models.stepContinuousFloat(b,{...st,trial:null},{now:91000,fps:60,target:60,minimum:2,...sample});assert.equal(held.watts,st.watts)}
  const noCap=models.stepContinuousFloat(b,st,{now:91000,fps:300,low:100,target:0,minimum:2,cpuBusy:0});assert.equal(noCap.watts,st.watts);
 });
@@ -578,34 +598,56 @@ await check('手柄TDP按已启用专属和当前AC/DC写入，专属关闭后�
  side='dc';source.value='dc';clockMs+=3100;result=await schedule.adjustContinuousPerformanceTdp(-1);assert.equal(result.tdp,11);entry=(await schedule.loadGameCustomConfig()).entries['a.exe'];assert.equal(entry.controls.ac.tdp,19);assert.equal(entry.controls.dc.tdp,11);assert.equal(entry.padPersona,'elite');assert.equal(entry.gyroOverride,'racing');assert.equal(entry.future.keep,true);
  side='ac';source.value='ac';
 });
-await check('顶部输入编辑与手柄TDP交错：复现旧整份快照覆盖，新字段事务保留最新瓦数和所有CPU/帧率字段',async()=>{
- const {createSourceFile,ScriptTarget,ScriptKind,isFunctionDeclaration}=require('typescript');
- const initial=clone(await schedule.loadGameCustomConfig()),globalBefore=JSON.stringify((await schedule.getContinuousPerformanceSnapshot('global')).controls),output=process.argv[2]||path.resolve('../../../Build/Tasks/ContinuousPerformance-20261017');
- async function runPanel(file){
-  await schedule.saveGameCustomConfig(clone(initial));
-  const cfg=await schedule.loadGameCustomConfig(),script=fs.readFileSync(file,'utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1],tree=createSourceFile('profile.ts',script,ScriptTarget.Latest,true,ScriptKind.TS),names=['clone','makeEntry','captureProfileTarget','saveInputPatch'];
-  const funcs=tree.statements.filter(n=>isFunctionDeclaration(n)&&names.includes(n.name?.text)).map(n=>n.getText(tree)).join('\n');
-  let expectedTdp=null,interleaved=false;const notices=[];
-  const ui=evaluateSource(funcs+'\nmodule.exports={saveInputPatch}',{...profileTargetHelpers(),toRaw:x=>x,props:{game:clone(game)},key:{value:'a.exe'},busy:{value:false},entry:{value:clone(cfg.entries['a.exe'])},config:{value:clone(cfg)},schedule:{value:await schedule.loadPerformanceSchedule()},gameName:{value:'A'},isPadPersonaOverride:()=>true,isGyroOverride:()=>true,tryAcquireQuickAction:()=>()=>{},currentVirtualTargetPolicy:()=>null,requireVirtualTargetAllowed:()=>{},getSettingsGeneration:()=>generation,loadPerformanceSchedule:schedule.loadPerformanceSchedule,loadGameCustomConfig:schedule.loadGameCustomConfig,saveGameCustomConfig:schedule.saveGameCustomConfig,patchGameCustomProfile:schedule.patchGameCustomProfile,syncInputState:()=>{},announce:(...args)=>notices.push(args),emit:()=>{},getContinuousPerformanceSnapshot:async scope=>{const snapshot=await schedule.getContinuousPerformanceSnapshot(scope);if(!interleaved){interleaved=true;clockMs+=3100;const result=await schedule.adjustContinuousPerformanceTdp(1);assert.equal(result.applied,true);expectedTdp=result.tdp;}return snapshot;}});
-  await ui.saveInputPatch({gyroOverride:'fps',padPersona:'dualsense-edge'},'saved');const saved=await schedule.loadGameCustomConfig();return {saved,expectedTdp,notices};
+await check('已下线的游戏专属输入字段被拒，旧启用编辑与手柄TDP交错仍保留最新AC/DC、CPU及FPS',async()=>{
+ const target=profileTargetHelpers().captureGameCustomProfileTarget(game,generation);
+ const initial=clone(await schedule.loadGameCustomConfig()),entry=initial.entries['a.exe'];
+ const originalFile=files.get(sourcePath),originalSettings=clone(settings),originalWrites=writes.length;
+ for(const patch of [{padPersona:'dualsense-edge'},{gyroOverride:'fps'},{gyroPreset:'fps'},
+   {inputOverrides:{outputTarget:{persona:'elite'}}},{enabled:false,padPersona:'elite'}]){
+  await assert.rejects(schedule.patchGameCustomProfile(target,patch),/游戏专属不再支持手柄和陀螺仪配置/);
  }
- function evaluateSource(source,globals){const module={exports:{}};vm.runInNewContext(transformSync(source,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,...globals});return module.exports;}
- const prior=path.join(output,'before/src/components/GameCustomProfilePanel.vue');let before=null;
- if(fs.existsSync(prior)){const r=await runPanel(prior);before={tdpAfterHotkey:r.expectedTdp,savedTdp:r.saved.entries['a.exe'].controls.ac.tdp};assert.notEqual(before.savedTdp,before.tdpAfterHotkey);}
- const after=await runPanel('src/components/GameCustomProfilePanel.vue'),a=after.saved.entries['a.exe'];assert.equal(a.controls.ac.tdp,after.expectedTdp);assert.deepEqual(clone(a.controls.ac.manual),initial.entries['a.exe'].controls.ac.manual);assert.deepEqual(clone(a.controls.dc),initial.entries['a.exe'].controls.dc);assert.deepEqual(clone(after.saved.rtss),initial.rtss);assert.equal(a.padPersona,'dualsense-edge');assert.equal(a.gyroOverride,'fps');assert.equal(a.gyroPreset,'fps');assert.equal(a.enabled,true);assert.equal(JSON.stringify((await schedule.getContinuousPerformanceSnapshot('global')).controls),globalBefore);
- fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'profile-input-hotkey-interleave.json'),JSON.stringify({pass:true,before,after:{tdpAfterHotkey:after.expectedTdp,savedTdp:a.controls.ac.tdp,padPersona:a.padPersona,gyroOverride:a.gyroOverride,otherPerformanceFieldsPreserved:true,framesPreserved:true}},null,2));
+ assert.equal(files.get(sourcePath),originalFile);assert.deepEqual(clone(settings),originalSettings);assert.equal(writes.length,originalWrites);
+ const edit={enabled:false},expectedEnabled=entry.enabled;
+ clockMs+=3100;const hotkey=await schedule.adjustContinuousPerformanceTdp(1);
+ assert.equal(hotkey.applied,true);assert.equal(hotkey.tdp,entry.controls.ac.tdp+1);
+ entry.controls.ac.tdp=hotkey.tdp;
+ assert.deepEqual(clone(await schedule.loadGameCustomConfig()),initial);
+ await schedule.patchGameCustomProfile(target,edit,undefined,{expectedEnabled});
+ entry.enabled=false;
+ assert.deepEqual(clone(await schedule.loadGameCustomConfig()),initial);
+ assert.deepEqual(clone(settings),originalSettings);
+ await schedule.patchGameCustomProfile(target,{enabled:true},undefined,{expectedEnabled:false});
+ entry.enabled=true;
+ assert.deepEqual(clone(await schedule.loadGameCustomConfig()),initial);
+ profileReport={pass:true,historicalPanelReplay:'not-run-retired-entry',after:{tdpAfterHotkey:hotkey.tdp,
+  savedTdp:entry.controls.ac.tdp,retiredInputRejections:5,otherPerformanceFieldsPreserved:true,framesPreserved:true}};
 });
-await check('专属字段事务只接收输入/启用字段，过期PID/设置代次/启用状态均拒绝，创建与回滚不覆盖性能',async()=>{
- const target=profileTargetHelpers().captureGameCustomProfileTarget(game,generation),before=await schedule.loadGameCustomConfig(),controls=clone(before.entries['a.exe'].controls);
- await assert.rejects(schedule.patchGameCustomProfile(target,{controls}));await assert.rejects(schedule.patchGameCustomProfile(target,{padPersona:'invalid'}));await assert.rejects(schedule.patchGameCustomProfile(target,{enabled:'false'}));assert.deepEqual(clone((await schedule.loadGameCustomConfig()).entries['a.exe'].controls),controls);
- game={...game,processCreated:'reused'};await assert.rejects(schedule.patchGameCustomProfile(target,{padPersona:'elite'}));game={...game,processCreated:target.processCreated};generation++;await assert.rejects(schedule.patchGameCustomProfile(target,{padPersona:'elite'}));generation--;
- await schedule.patchGameCustomProfile(target,{enabled:false},undefined,{expectedEnabled:true});await assert.rejects(schedule.patchGameCustomProfile(target,{enabled:false},undefined,{expectedEnabled:true}));
- const seed={...clone(before.entries['a.exe']),controls:{...controls,ac:{...controls.ac,tdp:3}}};await schedule.patchGameCustomProfile(target,{},seed,{createOnly:true});assert.deepEqual(clone((await schedule.loadGameCustomConfig()).entries['a.exe'].controls),controls);
- await schedule.patchGameCustomProfile(target,{padPersona:'elite'});await schedule.patchGameCustomProfile(target,{enabled:true},undefined,{expectedEnabled:false});let latest=await schedule.loadGameCustomConfig();assert.equal(latest.entries['a.exe'].padPersona,'elite');assert.deepEqual(clone(latest.entries['a.exe'].controls),controls);
- await schedule.patchGameCustomProfile(target,{enabled:false},undefined,{expectedEnabled:true});const global=await schedule.getContinuousPerformanceSnapshot('global');clockMs+=3100;const result=await schedule.adjustContinuousPerformanceTdp(-1);assert.equal(result.tdp,global.bank.tdp-1);latest=await schedule.loadGameCustomConfig();assert.deepEqual(clone(latest.entries['a.exe'].controls),controls);assert.equal(latest.entries['a.exe'].enabled,false);game=null;
+await check('专属启用事务拒绝过期PID/出生时间/设置代次和启用状态，重复创建不覆盖性能',async()=>{
+ const target=profileTargetHelpers().captureGameCustomProfileTarget(game,generation),before=clone(await schedule.loadGameCustomConfig());
+ const entry=before.entries['a.exe'],originalFile=files.get(sourcePath),originalSettings=clone(settings),originalWrites=writes.length;
+ const disable=()=>schedule.patchGameCustomProfile(target,{enabled:false},undefined,{expectedEnabled:true});
+ await assert.rejects(schedule.patchGameCustomProfile(target,{controls:entry.controls}),/游戏专属不再支持/);
+ await assert.rejects(schedule.patchGameCustomProfile(target,{enabled:'false'}),/专属配置启用状态无效/);
+ const originalGame=game,originalGeneration=generation;
+ try{
+  game={...originalGame,pid:target.pid+1};await assert.rejects(disable(),e=>e instanceof schedule.SkipApplyError);
+  game={...originalGame,processCreated:'reused'};await assert.rejects(disable(),e=>e instanceof schedule.SkipApplyError);
+  game=originalGame;generation++;await assert.rejects(disable(),/^Error: generation$/);
+ }finally{game=originalGame;generation=originalGeneration}
+ await assert.rejects(schedule.patchGameCustomProfile(target,{enabled:false},undefined,{expectedEnabled:false}),/专属配置启用状态已变化/);
+ assert.equal(files.get(sourcePath),originalFile);assert.deepEqual(clone(settings),originalSettings);assert.equal(writes.length,originalWrites);
+ const seed=clone(entry);seed.controls.ac.tdp=3;
+ await schedule.patchGameCustomProfile(target,{enabled:false},seed,{createOnly:true});
+ assert.deepEqual(clone(await schedule.loadGameCustomConfig()),before);
+ await disable();entry.enabled=false;
+ await assert.rejects(disable(),/专属配置启用状态已变化/);
+ const global=await schedule.getContinuousPerformanceSnapshot('global');clockMs+=3100;
+ const result=await schedule.adjustContinuousPerformanceTdp(-1);assert.equal(result.applied,true);assert.equal(result.tdp,global.bank.tdp-1);
+ assert.deepEqual(clone(await schedule.loadGameCustomConfig()),before);game=null;
 });
 async function verifyGamepadTdpSteps(schedule){
- const {apply,feedback,events,refresh}=gamepadTdpApp(schedule);
+ const {apply,feedback,events,refresh,stop}=gamepadTdpApp(schedule);
+ try{
  game=null;side='ac';source.value='ac';
  for(const mode of ['auto','manual']){
   const snapshot=await schedule.getContinuousPerformanceSnapshot('global');await schedule.updateContinuousPerformanceControls(snapshot.identity,{mode,tdp:20,tdpCeiling:30});const dcBefore=JSON.stringify(settings.performanceSchedule.controls.dc);
@@ -615,11 +657,13 @@ async function verifyGamepadTdpSteps(schedule){
   clockMs+=3100;await apply(-20);assert.equal(settings.performanceSchedule.controls.ac.tdp,10);assert.equal(JSON.stringify(settings.performanceSchedule.controls.dc),dcBefore);
  }
  assert.equal(refresh.value,8);assert.equal(events.length,8);for(const delta of [0,NaN,Infinity,-Infinity,.5,21,-21])await assert.rejects(schedule.adjustContinuousPerformanceTdp(delta));
+ }finally{stop()}
 }
 await check('自定义手柄TDP的真实App入口保留5W/10W步长，自动手动均遵守硬件与滑块边界，非法步长拒绝',()=>verifyGamepadTdpSteps(schedule));
 
 async function verifyGamepadTdpRepeat(schedule){
- const {press,idle,pending,feedback,events,refresh}=gamepadTdpApp(schedule);
+ const {press,idle,pending,feedback,events,refresh,stop}=gamepadTdpApp(schedule);
+ try{
  for(const owner of ['global','dedicated'])for(const powerSide of ['ac','dc'])for(const mode of ['auto','manual']){
   side=powerSide;source.value=powerSide;game=owner==='dedicated'?{pid:29,processCreated:'tdp-repeat-29',name:'repeat.exe',path:'C:/Games/repeat.exe'}:null;
   if(game){const config=await schedule.loadGameCustomConfig();const global=await schedule.loadPerformanceSchedule();config.entries['repeat.exe']={enabled:true,displayName:'repeat',controls:models.normalizeContinuousControls(undefined),ac:clone(global.profiles.ac.eco),dc:clone(global.profiles.dc.eco),padPersona:'elite',gyroOverride:'racing',future:{keep:true}};await schedule.saveGameCustomConfig(config);}
@@ -637,6 +681,7 @@ async function verifyGamepadTdpRepeat(schedule){
   if(game){const entry=(await schedule.loadGameCustomConfig()).entries['repeat.exe'];assert.equal(entry.padPersona,'elite');assert.equal(entry.gyroOverride,'racing');assert.equal(entry.future.keep,true);assert.equal(JSON.stringify((await schedule.getContinuousPerformanceSnapshot('global')).controls),globalBefore);}
  }
  assert.equal(refresh.value,96);assert.equal(events.length,96);assert.equal(pending(),0);game=null;side='ac';source.value='ac';
+ }finally{stop()}
 }
 await check('手柄连续调节移除旧调档冷却，40/150ms连发在自动手动/ACDC/全局专属均保存同一滑块值',()=>verifyGamepadTdpRepeat(schedule));
 await check('连续TDP保持上下限和持久化失败保护，不因连发溢出或回退到另一供电侧',async()=>{
@@ -665,13 +710,24 @@ await check('轮盘排队操作撤回后不能继续保存或写入',async()=>{
  const snapshot=await schedule.getContinuousPerformanceSnapshot('effective'),before=writes.length;
  await assert.rejects(schedule.updateContinuousPerformanceControls(snapshot.identity,{tdp:19},()=>false));assert.equal(writes.length,before);
 });
+// The mocked float tick, like autofloat.ts, supplies its captured power publication.
+function captureFixtureFloatPower(){
+ const state=wakePower.getSharedPowerLifecycle(),scope=wakePower.sharedPowerWriteScope(state),
+  key=wakePower.sharedPowerOperationKey(state),publication=state?.publicationRevision;
+ assert(scope&&key&&publication!==undefined&&!state?.scopeReadbackPending);
+ return {scope,publication,current(){
+  const latest=wakePower.getSharedPowerLifecycle();
+  return !latest?.scopeReadbackPending&&wakePower.sharedPowerOperationKey(latest)===key&&latest?.publicationRevision===publication;
+ }};
+}
 await check('常驻浮动100次所有权检查与核心保持不重复读配置/探测电源',async()=>{
  game=null;side='ac';source.value='ac';tdpWriteMode='ack';acceptedLimit=150;
  let snapshot=await schedule.getContinuousPerformanceSnapshot('global');
  await schedule.updateContinuousPerformanceControls(snapshot.identity,{mode:'auto',tdp:27,tdpCeiling:35,auto:{saving:'aggressive'}});
  assert.ok(residentOwner);await residentOwner.current();
  ownerReads.settings=ownerReads.files=ownerReads.source=0;
- for(let i=0;i<100;i++){assert.equal(await residentOwner.current(),true);await residentOwner.applyCore(27)}
+ const origin=captureFixtureFloatPower();assert.equal(origin.current(),true);
+ for(let i=0;i<100;i++){assert.equal(await residentOwner.current(),true);await residentOwner.applyCore(27,origin)}
  assert.deepEqual(ownerReads,{settings:0,files:0,source:0});
  settings.input={unrelated:'changed'};assert.equal(await residentOwner.current(),true);
  assert.deepEqual(ownerReads,{settings:0,files:0,source:0});
@@ -687,8 +743,8 @@ await check('已观察的配置变化才重核，控制库变化拒绝旧浮动�
  assert.equal(await residentOwner.current(),false);assert.ok(ownerReads.settings>0);
 });
 await check('电源事件撤销回调后，旧核心链也立即失效且不检测供电侧',async()=>{
- const before={...ownerReads};assert.equal(typeof residentOwner.current.revoke,'function');residentOwner.current.revoke();
- assert.equal(await residentOwner.current(),false);await residentOwner.applyCore(27);assert.deepEqual(ownerReads,before);
+ const before={...ownerReads},offset=writes.length,origin=captureFixtureFloatPower();assert.equal(typeof residentOwner.current.revoke,'function');residentOwner.current.revoke();
+ assert.equal(await residentOwner.current(),false);await residentOwner.applyCore(27,origin);assert.deepEqual(ownerReads,before);assert.equal(writes.length,offset);
 });
 
 await check('只改TDP的连续编辑不重套CPU、不停止重启浮动或FPS资源',async()=>{
@@ -717,6 +773,10 @@ await check('TDP字段提交后快捷操作撤销，旧增量不能绕过新admi
 
 await check(fpsCommitCase,()=>verifyFpsCommitScope(schedule));
 
-const output=process.argv[2]||path.resolve('../../../Build/Tasks/ContinuousPerformance-20261017');fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'state-tests.json'),JSON.stringify({pass:true,count:cases.length,cases},null,2));
-console.log(JSON.stringify({pass:true,count:cases.length,cases},null,2));
+const result={pass:true,count:cases.length,cases};
+writePrimary?.(result);
+preparePerformanceEvidence(output,'profile-input-hotkey-interleave.json',evidenceOptions)?.(profileReport);
+console.log(JSON.stringify(result,null,2));
+}
+} finally { stopFixturePower(); }
 

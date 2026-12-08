@@ -852,7 +852,8 @@ inline BOOL portIsIconic(HWND){return FALSE;}
 inline HWND portGetForegroundWindow(){return foregroundWindow;}
 inline HWND portGetAncestor(HWND window,UINT){return window;}
 inline std::wstring sgBaseName(const std::wstring& path){auto name=path.substr(path.find_last_of(L"\\/")+1);if(name.size()>4&&name.substr(name.size()-4)==L".exe")name.resize(name.size()-4);return name;}
-inline bool sgNameExcludedBy(const std::wstring& name,const std::vector<std::wstring>& names){return std::any_of(names.begin(),names.end(),[&](const auto& value){return _wcsicmp(name.c_str(),value.c_str())==0;});}
+inline bool sgNamePatternMatches(const std::wstring& name,const std::wstring& rule){return _wcsicmp(name.c_str(),rule.c_str())==0;}
+inline bool sgNameExcludedBy(const std::wstring& name,const std::vector<std::wstring>& names){return std::any_of(names.begin(),names.end(),[&](const auto& value){return sgNamePatternMatches(name,value);});}
 inline bool nativeMonitorExcluded(const std::wstring& name){return name==L"excluded";}
 inline bool nativeIsConfiguredGameExe(const std::wstring& name,const std::vector<std::wstring>& names){return sgNameExcludedBy(name,names);}
 inline std::wstring sgMatchingGameWhitelistRule(const std::wstring& name,const std::vector<std::wstring>& names){return sgNameExcludedBy(name,names)?name:L"";}

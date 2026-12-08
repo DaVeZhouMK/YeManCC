@@ -126,7 +126,7 @@ const theme = ref<ThemeName>(getTheme());
 const bgEnabled = ref(false);
 const bgBusy = ref(false);
 let backgroundSelector = '', backgroundReadRevision = 0;
-let backgroundNeedsReconcile = false, stopBackgroundPower: (() => void) | undefined;
+let backgroundSelectionReadPending = false, backgroundNeedsReconcile = false, stopBackgroundPower: (() => void) | undefined;
 const bgKind = ref<'image' | 'video'>('image');
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
@@ -302,12 +302,25 @@ function applyBackgroundSelection(state: BackgroundState) {
 }
 
 async function loadBackgroundState() {
+  if (!settingsActive.value) return;
   const reconcile = backgroundNeedsReconcile;
-  const permit = reconcile ? capturePositionPower() : undefined;
-  if (reconcile && !permit) return;
+  const permit = capturePositionPower();
+  if (!permit) { backgroundSelectionReadPending = true; return; }
+  backgroundSelectionReadPending = false;
   const read = ++backgroundReadRevision;
-  const state = await backgroundReadSelection().catch(() => null);
-  if (read !== backgroundReadRevision || (reconcile && !permit?.current())) return;
+  let denied = false;
+  const state = await backgroundReadSelection(permit.wire).catch(error => {
+    denied = error instanceof Error && error.message === 'BACKGROUND_POWER_SUPERSEDED';
+    return null;
+  });
+  if (read !== backgroundReadRevision || !settingsActive.value) return;
+  if (denied || !permit.current()) {
+    backgroundSelectionReadPending = true;
+    // The wake projection may already have been delivered while this read was in flight.
+    // Retry only with a different confirmed permit; otherwise wait for Ready readback.
+    if (!permit.current() && capturePositionPower() && !bgBusy.value) void loadBackgroundState();
+    return;
+  }
   if (state && typeof state.enabled === 'boolean') {
     applyBackgroundSelection(state);
     if (reconcile) { backgroundNeedsReconcile = false; notifyBackgroundChanged(state); }
@@ -359,6 +372,7 @@ async function changeBackground(event: MouseEvent, clearing = false) {
           (state.kind !== 'image' && state.kind !== 'video'))) throw new Error('BACKGROUND_RECEIPT_UNKNOWN');
     const fallback = clearing && document.activeElement === target ? target.parentElement?.querySelector('button') : null;
     ++backgroundReadRevision;
+    backgroundSelectionReadPending = false;
     backgroundNeedsReconcile = false;
     applyBackgroundSelection(state);
     notifyBackgroundChanged(state);
@@ -381,7 +395,7 @@ async function changeBackground(event: MouseEvent, clearing = false) {
   } finally {
     bgBusy.value = false;
     if (submitted && !current()) backgroundNeedsReconcile = true;
-    if (backgroundNeedsReconcile && settingsActive.value) void loadBackgroundState();
+    if ((backgroundNeedsReconcile || backgroundSelectionReadPending) && settingsActive.value) void loadBackgroundState();
   }
 }
 
@@ -1268,7 +1282,7 @@ onMounted(async () => {
   const reconcileBackground = () => {
     reconcileBackgroundTuning();
     void reconcileDynamicSetting();
-    if (backgroundNeedsReconcile && !bgBusy.value) void loadBackgroundState();
+    if ((backgroundNeedsReconcile || backgroundSelectionReadPending) && !bgBusy.value) void loadBackgroundState();
   };
   stopBackgroundPower = onSharedPowerLifecycle(reconcileBackground, { observeNotificationSequence: true, observeSuspendSerial: true,
     onReadyRecheck: reconcileBackground });
@@ -1306,7 +1320,7 @@ onActivated(() => {
   void refreshNativeInputLogFiles();
   void loadBackgroundState();
 });
-onDeactivated(() => { settingsActive.value = false; });
+onDeactivated(() => { settingsActive.value = false; ++backgroundReadRevision; });
 onBeforeUnmount(() => {
   settingsActive.value = false;
   ++settingsFeedbackEpoch;

@@ -19,7 +19,7 @@ function extract(signature) {
 }
 const state = source.match(/struct MonitorSnapshotState \{[\s\S]*?\n\};/)[0];
 const captureState = source.match(/struct MonitorDetailSnapshotCapture \{[\s\S]*?\n\};/)[0];
-const modeChange = extract('static void monitorSnapshotOnModeChange('), setMode = extract('static void nativeMonitorSetMode('), publish = extract('static void monitorSnapshotPublish(');
+const modeChange = extract('static void monitorSnapshotOnModeChange('), setMode = extract('static bool nativeMonitorSetMode('), publish = extract('static void monitorSnapshotPublish(');
 const before = {}, after = {};
 for (const [name, signature] of Object.entries({ serve: 'static json monitorSnapshotServeFn()', detail: 'static MonitorDetailSnapshotCapture monitorSnapshotRecordForDetail(' })) {
   before[name] = fs.readFileSync('tools/fixtures/monitor_snapshot_' + name + '_coherence_before_20261017.inc', 'utf8');

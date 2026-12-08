@@ -147,6 +147,20 @@ try{
   page.setDefaultTimeout(staticWakeOnly||keyFeedbackOnly||fullHibernateRepairOnly?5000:30000);
   await page.goto('http://127.0.0.1:'+server.address().port);
   if(fullHibernateRepairOnly){
+    await page.setViewportSize({width:360,height:800});
+    const nonManual=page.getByRole('switch',{name:'非手动唤醒重睡',exact:true});
+    await nonManual.waitFor();
+    const nonManualRow=nonManual.locator('xpath=ancestor::*[contains(@class,"toggle-row")]');
+    assert.match(await nonManualRow.locator('.toggle-desc').innerText(),/电源键发起睡眠后.*Windows 报告非手动唤醒.*插拔电源本身不会触发重睡/);
+    await nonManual.scrollIntoViewIfNeeded();
+    assert(await nonManualRow.locator('.toggle-desc').evaluate(el=>getComputedStyle(el).whiteSpace==='normal'&&el.scrollWidth<=el.clientWidth&&el.clientHeight>parseFloat(getComputedStyle(el).lineHeight)));
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+    await page.screenshot({path:path.join(out,'sleep-protection-boundary-360.png'),fullPage:true});
+    await page.getByRole('button',{name:'空闲超时',exact:true}).click();
+    await page.getByText('由 Windows 按空闲时间执行，不会替代电源键发起的睡眠补救。',{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>[window.__fixture.hibernateWrites,window.__fixture.guardWrites.length]),[0,0]);
+    cases.push('Protection and Windows idle settings display distinct action boundaries without writes');
+    await page.setViewportSize({width:680,height:960});
     const tab=page.getByRole('button',{name:'按键与休眠',exact:true});
     await tab.click();
     const repair=page.getByRole('button',{name:'恢复完整休眠',exact:true});

@@ -1,18 +1,24 @@
 """AST-extracted Intel static evidence tests. No module import, DLL or hardware.
 Compare original transaction call order, arguments, return codes and exceptions
-against the observation-only implementation using deterministic fake backends.
+against the current implementation for representable values using deterministic fake backends.
 """
 import argparse, ast, copy, hashlib, json, pathlib, time, types, os
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 FUNCTIONS=['_intel_single_target_limits','apply_tdp','_clamp_w','_rapl_power_unit_w','_intel_power_limit_value','_tdp_observe_update','_tdp_observe_raw','intel_set_pawn','_intel_set_pawn_observed_core','_daemon_dispatch_request','_daemon_dispatch_request_observed_core']
 def environment(source, original=False):
-    tree=ast.parse(source);names=set(FUNCTIONS if not original else ['_clamp_w','_rapl_power_unit_w','_intel_power_limit_value','intel_set_pawn','_daemon_dispatch_request'])
+    tree=ast.parse(source)
+    has_observation_wrapper=any(isinstance(n,ast.FunctionDef) and n.name=='_intel_set_pawn_observed_core' for n in tree.body)
+    names=set(FUNCTIONS if not original or has_observation_wrapper else ['_clamp_w','_rapl_power_unit_w','_intel_power_limit_value','intel_set_pawn','_daemon_dispatch_request'])
     nodes=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in names]
     logs=[];env={'time':time,'os':os,'json':json,'log':lambda *v:logs.append(v),'INTEL_MAX_W':300,'MSR_PKG_POWER_LIMIT':0x610,'MSR_RAPL_POWER_UNIT':0x606,'MSR_PKG_POWER_LOCK':1<<63,
         'detect_intel_capability':lambda:{'name':'fake Model CC','rapl_supported':False},'_TDP_OBSERVATION_CURRENT':None,'_TDP_OBSERVATION_LAST':None,'_TDP_OBSERVATION_FAILURES':0,'_TDP_OBSERVATION_CONTEXT':{}}
+    for n in tree.body:
+        if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='INTEL_CPU_POLICY' for t in n.targets):
+            env['INTEL_CPU_POLICY']=ast.literal_eval(n.value)
     exec(compile(ast.Module(body=nodes,type_ignores=[]),'<extracted-existing-transactions>','exec'),env)
     return env,logs
 class Fake:
+    cpu_capability={"name":"fake Model CC","identityVerified":True,"rapl_supported":True}
     def __init__(self,case):self.case=case;self.msr=object();self._tx_depth=0;self.calls=[];self.value=0x123400001234
     def _enter_tx(self):self.calls.append(('enter',));self._tx_depth=1;return self.case!='mutex'
     def _leave_tx(self):self.calls.append(('leave',));self._tx_depth=0

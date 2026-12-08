@@ -942,9 +942,8 @@ private:
             if(!parsedSource)return refuse(TrackerStatus::SourceIncomplete,true);
             groupObservation=std::make_shared<const TrackerGroupObservation>(parsedSource->processLifetime.group);
             const auto& projected=parsedSource->processLifetime.binding;
-            const auto binding=ymcc::sleepsteam::Binding{projected.status,projected.at,projected.appid,projected.sourceLine,projected.exactPath};
-            if (binding.status != "tracked" || !binding.exactPath || !binding.line) {
-                const auto status=tracker_detail::parserStatus(binding.status);
+            if (projected.status != "tracked" || !projected.exactPath || !projected.sourceLine) {
+                const auto status=tracker_detail::parserStatus(projected.status);
                 if(startup&&status==TrackerStatus::ParserUnknown)*startup={tracker_detail::sourceLines(*observation.bytes),std::move(inventories)};
                 return refuse(status,true);
             }
@@ -957,7 +956,7 @@ private:
             provenance.checkedAtTick = provenance.sourceCheckedAtTick = mainReadTailPort().nowTick();
             provenance.observationSequence = flight->sequence;
             auto snapshot = std::make_shared<const TrackerSnapshot>(TrackerStatus::CachedHistoricalAssociation,key,observation,provenance,false,
-                binding.appid,full,binding.exactPath,binding.line,binding.at,earliest,latest,parsedSource,groupObservation);
+                projected.appid,full,projected.exactPath,projected.sourceLine,projected.at,earliest,latest,parsedSource,groupObservation);
             if (!contextCurrent(lease,flight->key)) return refuse(TrackerStatus::ContextChanged);
             const auto sealed = commit(flight,snapshot); if (!sealed) return refuse(TrackerStatus::Superseded);
             if (!contextCurrent(lease,flight->key)) return unknown(TrackerStatus::ContextChanged);
@@ -985,12 +984,12 @@ public:
             source->observation=result.tracker->observation;source->complete=true;source->kind=SteamLogKind::GameProcess;source->policy=SteamLogReadPolicy::CompleteOnly;
             // Same immutable bytes and inventories as the tracker projection.
             // The handoff still owns its strings and rebinds any parent PID.
-            source->lines.reserve(startup.lines.size());
-            for(const auto line:startup.lines)source->lines.emplace_back(line);
+            source->startupLines=std::move(startup.lines);
             source->runningInventory=std::move(startup.inventories[0]);source->lifetimeInventory=std::move(startup.inventories[1]);
             const auto current=[&]{return contextCurrent(lease,flight->key)&&tracker_detail::ownerCurrent(pureOwnerCurrent);};
-            (void)captureStartupFromSource(key,current,source,startupGeneration);
-            result.startupHandoff=startupHandoffFromSource(key,lease,current,source,startupGeneration);
+            StartupSourceMatches matches{{},0,*source};
+            (void)captureStartupFromSource(key,current,source,startupGeneration,&matches);
+            result.startupHandoff=startupHandoffFromSource(key,lease,current,source,startupGeneration,&matches);
             result.historicalStartupHandoff=historicalStartupHandoffFromSource(key,lease,current,source,startupGeneration,&result.startupRemovalWatch);
             if(result.startupHandoff) {
                 const auto& original=*result.tracker;

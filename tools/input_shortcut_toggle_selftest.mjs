@@ -499,7 +499,13 @@ static void runKillBat() { fixtureOwnActions.push_back("game.killCurrent"); }
 static json nativeCaptureGameCloseTarget() { return json::object(); }
 static void runKillBat(const json&) { fixtureOwnActions.push_back("game.killCurrent"); }
 
-static void radialSummonRequest(const char*,int=0,int=0) { fixtureOwnActions.push_back("radial.summon"); }
+${source.includes('static std::atomic<uint64_t> g_radialReadyDocument{0};') ? `
+class PowerPolicyWriteScope;
+static std::atomic<uint64_t> g_radialReadyDocument{1};
+static bool radialTrySummonRequest(const char*,int,int,const PowerPolicyWriteScope*,uint64_t document) {
+    if(!document||document!=g_radialReadyDocument.load())return false;
+    fixtureOwnActions.push_back("radial.summon");return true;
+}` : `static void radialSummonRequest(const char*,int=0,int=0) { fixtureOwnActions.push_back("radial.summon"); }`}
 static bool openTouchKeyboard() { fixtureOwnActions.push_back("os.openTouchKeyboard"); return true; }
 namespace ymcc::sleeppower { struct SharedPowerV1; }
 [[maybe_unused]] static void toggleMouseMode(ymcc::mousePolicy::ModeChange change,std::uint64_t,const ymcc::sleeppower::SharedPowerV1&) {

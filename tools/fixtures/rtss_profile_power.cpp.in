@@ -1,0 +1,138 @@
+#define NOMINMAX
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <string>
+#include <functional>
+#include <optional>
+#include "json.hpp"
+#include "sleep_power_native_task.h"
+#include "process_efficiency.h"
+#include "rtss/profile_power.h"
+using json=nlohmann::json;
+using IpcFn=std::function<json(const json&)>;
+namespace fspath=std::filesystem;
+struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
+static std::wstring binaryDir;
+static std::wstring exe_dir(){return binaryDir;}
+static bool file_exists(const std::wstring& p){return fspath::is_regular_file(p);}
+static std::string W2U(const std::wstring& w){return {w.begin(),w.end()};}
+static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
+static std::string ascii_lower(std::string s){for(char& c:s)if(c>='A'&&c<='Z')c=c-'A'+'a';return s;}
+namespace ymcc::monitorrtss {static void registerDirectory(const std::wstring&){} }
+namespace ymcc::rtssconfigevidence {
+enum class Stage { ProfileReload };struct Evidence {void note(Stage,const json&,ULONGLONG){} };
+static Evidence& replies(){static Evidence ledger;return ledger;}
+}
+static std::atomic<bool> g_exitRequested=false;
+static std::function<bool()> rtssBootOwnerCheck(const json&){return {};}
+static ymcc::sleeppower::RevocationMirrors reg;
+static ymcc::sleeppower::SharedPowerV1 fact;
+static int __cdecl readPower(ymcc::sleeppower::SharedPowerV1* p,std::uint32_t n){if(n!=sizeof(*p))return 0;*p=fact;return 1;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::capturePower(readPower,p);}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::powerCurrent(readPower,p);}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return reg.observe(readPower,p);}
+// ACTUAL_POLICY
+// ACTUAL_RUNNER
+// ACTUAL_CLIENT
+// ACTUAL_INGRESS
+
+#if !FIXTURE_SCOPED
+static IpcFn registered;
+static void ipc_on(const char*,IpcFn f){registered=std::move(f);}
+static IpcFn bindRtssReloadRequest(const json&){
+// BASELINE_REGISTRATION
+    return registered;
+}
+#endif
+using Scope=ymcc::sleeppower::RevocationMirrors::Registration;
+using Handle=ymcc::sleeppower::remote::KernelHandle;
+static json callClient(const std::wstring& sdk,const Scope& original,bool refresh,bool require){
+#if FIXTURE_SCOPED
+    return nativeRtssReloadProfiles(sdk,[]{return true;},refresh,require,&original);
+#else
+    return nativeRtssReloadProfiles(sdk,[]{return true;},refresh,require);
+#endif
+}
+int wmain(int argc,wchar_t** argv){
+    if(argc!=3)return 2;
+    binaryDir=argv[1];const auto sdk=binaryDir+L"\\RTSSHooks64.dll";
+    fact.generation=1;fact.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;fact.publicationRevision=1;
+    const auto prefix=L"Local\\YMCC.ProfilePower.Fixture."+std::to_wstring(GetCurrentProcessId());
+    const auto entered=prefix+L".Entered",release=prefix+L".Release",updated=prefix+L".Updated";
+    Handle a(CreateEventW(nullptr,TRUE,FALSE,entered.c_str())),b(CreateEventW(nullptr,TRUE,FALSE,release.c_str())),c(CreateEventW(nullptr,TRUE,FALSE,updated.c_str()));
+    if(!a||!b||!c||!SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_ENTERED",entered.c_str())||
+       !SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_RELEASE",release.c_str())||!SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_UPDATED",updated.c_str()))return 3;
+    bool ok=true;json checks=json::array();
+    const auto check=[&](const char* name,bool pass){checks.push_back({{"name",name},{"ok",pass}});ok&=pass;};
+    const auto run=[&](const wchar_t* stage,bool refresh,bool require){
+        ResetEvent(a.get());ResetEvent(b.get());ResetEvent(c.get());
+        SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_STAGE",stage);
+        auto scope=observeSharedPowerRevocation(fact);
+        auto future=std::async(std::launch::async,[&]{return callClient(sdk,scope,refresh,require);});
+        const bool waiting=WaitForSingleObject(a.get(),2000)==WAIT_OBJECT_0;
+        reg.revoke(); // Deliberately don't notify the fake parent callback: the child must see the original event itself.
+        SetEvent(b.get());
+        auto result=future.get();
+        return std::make_pair(waiting,result);
+    };
+    auto [waited,reply]=run(L"load",false,false);
+    check("child cannot update after sticky revoke during SDK load",waited&&!reply.value("ok",false)&&reply.value("win32Error",0u)==ERROR_CANCELLED&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT);
+    auto [after,committed]=run(L"update",true,true);
+    check("retire after SDK commit skips GUI and preserves explicit applied receipt",after&&!committed.value("ok",true)&&committed.value("profileDispatchCompleted",false)&&!committed.value("frameLimitUiRefreshed",true)&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0);
+    auto [done,terminal]=run(L"update",false,false);
+    check("proven helper success remains success after scope retirement",done&&terminal.value("ok",false)&&terminal.value("profileDispatchCompleted",false));
+    SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_STAGE",nullptr);
+#if FIXTURE_SCOPED
+
+    ResetEvent(c.get());
+    const auto freshScope=observeSharedPowerRevocation(fact);
+    const auto unknownHost=callClient(sdk,freshScope,true,true);
+    check("unsupported UI protocol cannot turn an SDK dispatch into failure",unknownHost.value("ok",false)&&
+          unknownHost.value("profileDispatchCompleted",false)&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0);
+#endif
+    ResetEvent(c.get());
+    const auto standalone=nativeRtssReloadProfiles(sdk);
+    check("standalone CLI keeps the existing unscoped explicit invocation",standalone.value("ok",false)&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0);
+    ResetEvent(c.get());DWORD invalidCode=0;
+    const auto helper=binaryDir+L"\\YMCCRtssProfileHelper.exe";
+    const auto forgedHandles=L"\""+sdk+L"\" "+ymcc::rtss::kProfileScopeArgument+L" 1 2";
+    const auto invalid=sgRunExeSync(helper,forgedHandles,4000,{},&invalidCode);
+    check("malformed scoped invocation does not fall back to standalone SDK calls",!invalid&&invalidCode!=0&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT);
+    json args={{"dllPath",W2U(sdk)}};
+#if FIXTURE_SCOPED
+    const auto expectDenied=[&](const json& request){
+        try{auto fn=bindRtssReloadRequest(request);(void)fn;}catch(const PowerWriteAdmissionRejected&){return true;}
+        return false;
+    };
+    check("missing renderer stamp is rejected without SDK dispatch",expectDenied(args)&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT);
+    auto partial=args;partial["powerScope"]=json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence});
+    check("scope-only renderer stamp cannot borrow live publication",expectDenied(partial));
+    partial=args;partial["powerPublicationRevision"]=fact.publicationRevision;
+    check("publication-only renderer stamp cannot borrow live scope",expectDenied(partial));
+    const auto withProof=[&](json& request){
+        request["powerScope"]=json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence});
+        request["powerPublicationRevision"]=fact.publicationRevision;
+    };
+    withProof(args);
+#endif
+    auto queued=bindRtssReloadRequest(args);
+    ResetEvent(c.get());++fact.generation;reg.revoke();
+    bool denied=false;try{(void)queued(args);}catch(const PowerWriteAdmissionRejected&){denied=true;}
+    check("IPC queued before sleep cannot borrow the new Ready",denied&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT);
+#if FIXTURE_SCOPED
+    withProof(args);
+#endif
+    auto present=bindRtssReloadRequest(args);++fact.publicationRevision;
+#if FIXTURE_SCOPED
+    check("stale exact publication at ingress cannot borrow the next publication with identical scope",expectDenied(args));
+#endif
+    auto fresh=present(args);
+    check("fresh IPC survives a diagnostic-only publication advance",fresh.value("ok",false));
+    auto bad=args;bad["powerScope"]=json::array({fact.generation,0,0});bad["powerPublicationRevision"]=fact.publicationRevision+1;
+    bool forged=false;try{auto fn=bindRtssReloadRequest(bad);(void)fn;}catch(const PowerWriteAdmissionRejected&){forged=true;}
+    check("unmatched exact renderer stamp is rejected before the pool",forged);
+    std::ofstream(fspath::path(argv[2]))<<json({{"ok",ok},{"checks",checks},{"scope","Actual native runner/IPC and profile helper; owned mock SDK DLL and waitable handles. No RTSS process, live profiles or devices."}}).dump(2);
+    return ok?0:1;
+}

@@ -17,6 +17,7 @@ param(
  [string]$ExpectedImagePath='',
  [ValidateRange(0,2147483647)][int]$ExpectedForegroundProcessId=0,
  [string]$ExpectedForegroundBirthFileTime='',
+ [string]$AlternatingForegroundPlan='',
  [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$EvidenceRoot,
  [string]$OutputRoot='',
  [ValidateRange(1,65536)][int]$MinimumFreeGiB=3
@@ -39,6 +40,22 @@ if($PeakSweep){
  if($MaximumSeconds -gt 60){throw 'PeakSweep recording is limited to 60 seconds.'}
  if($ProfileMode -ne 'FileIO'){$ProfileMode='Scheduling'}
  $FileMode=$true
+}
+$focusPlan=$null;$focusSchedule=@()
+if($AlternatingForegroundPlan){
+ if(!$PeakSweep -or $ProfileMode -ne 'Scheduling' -or $Mode -ne 'Capture' -or $ExpectedForegroundProcessId -or $MouseSampleReader){throw 'Alternating foreground requires a separate Scheduling PeakSweep capture.'}
+ $planFile=Get-Item -LiteralPath $AlternatingForegroundPlan
+ if($planFile -isnot [IO.FileInfo] -or $planFile.Length -gt 65536){throw 'Invalid alternating foreground plan file.'}
+ $focusPlan=Get-Content -LiteralPath $planFile.FullName -Raw | ConvertFrom-Json
+ foreach($role in 'game','desktop'){
+  $target=$focusPlan.$role
+  if(($target.pid -isnot [long] -and $target.pid -isnot [int]) -or $target.pid -le 0 -or $target.pid -gt [int]::MaxValue -or
+     $target.birth -isnot [string] -or $target.birth -cnotmatch '^[1-9][0-9]{0,18}$' -or
+     $target.hwnd -isnot [string] -or $target.hwnd -cnotmatch '^[1-9][0-9]{0,18}$'){throw "Invalid alternating $role identity."}
+ }
+ if($focusPlan.game.pid -eq $focusPlan.desktop.pid -or $focusPlan.game.hwnd -ceq $focusPlan.desktop.hwnd){throw 'Alternating foreground targets must be distinct.'}
+ . (Join-Path $PSScriptRoot 'AlternatingFocusSchedule.ps1')
+ $focusSchedule=@(Get-AlternatingFocusSchedule $focusPlan ($MaximumSeconds * 1000))
 }
 if($ProfileMode -eq 'FileIO' -and -not $FileMode){throw 'FileIO diagnosis requires explicit -FileMode; memory history is not used for this high-volume profile.'}
 function Get-NormalizedDirectoryPath([string]$path) {
@@ -90,7 +107,12 @@ function Wait-CaptureMilliseconds([long]$duration,[Collections.Generic.List[obje
   Assert-CaptureDiskSpace
   if($null -ne $foregroundSamples){$foregroundSamples.Add((Assert-SweepForeground))}
   $remaining=$deadline-$taskClock.ElapsedMilliseconds
-  if($remaining -gt 0){Start-Sleep -Milliseconds ([int][Math]::Min($remaining,250))}
+  if($null -ne $taskTrajectorySamples){
+   if($null -ne $taskFocusControl){Update-ControlledFocus}
+   else{$taskTrajectorySamples.Add((Read-TrajectorySample))}
+  }
+  $step=if($null -ne $taskTrajectorySamples){100}else{250}
+  if($remaining -gt 0){Start-Sleep -Milliseconds ([int][Math]::Min($remaining,$step))}
  }while($remaining -gt 0)
 }
 function Get-CaptureFinishArguments([string]$instance,[string]$trace,[bool]$cancel){
@@ -135,6 +157,18 @@ public static class YmccStackCaptureReadOnly {
  [DllImport("kernel32.dll")]public static extern bool CloseHandle(IntPtr h);
  [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
  [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+ [DllImport("user32.dll")]static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")]static extern bool IsIconic(IntPtr h);
+ public static bool ForegroundTargetIsReady(long hwnd,uint expectedPid){
+  var h=new IntPtr(hwnd);
+  return GetWindowThreadProcessId(h,out uint pid)!=0 && pid==expectedPid && IsWindowVisible(h) && !IsIconic(h);
+ }
+ public static void RequestForeground(long hwnd){SetForegroundWindow(new IntPtr(hwnd));}
+ public static long ForegroundWindow(out uint pid){
+  var h=GetForegroundWindow();pid=0;
+  return h!=IntPtr.Zero && GetWindowThreadProcessId(h,out pid)!=0 && h==GetForegroundWindow()?h.ToInt64():0;
+ }
  public static uint ForegroundPid(){
   var h=GetForegroundWindow();uint pid;
   return h!=IntPtr.Zero && GetWindowThreadProcessId(h,out pid)!=0 && h==GetForegroundWindow()?pid:0;
@@ -158,6 +192,51 @@ function Write-Json($taskValue,[string]$taskPath){$taskValue|ConvertTo-Json -Dep
 $taskOwnStarted=$false;$taskRunPath=$null;$taskWriter=$null;$taskFailure=$null;$taskTraceSaved=$false;$taskStopExitCode=$null
 $taskDisk=@{nextCheckMs=0;cancel=$false}
 $taskForegroundHandle=[IntPtr]::Zero;$taskForegroundRejected=$false
+$taskTrajectoryHandles=@{};$taskTrajectorySamples=$null
+function Read-TrajectorySample {
+ [uint32]$fgPid=0
+ $fgWindow=[YmccStackCaptureReadOnly]::ForegroundWindow([ref]$fgPid)
+ [ordered]@{qpc=[Diagnostics.Stopwatch]::GetTimestamp();pid=$fgPid;hwnd=$fgWindow.ToString();
+  gameAlive=([YmccStackCaptureReadOnly]::WaitForSingleObject($taskTrajectoryHandles.game,0) -eq 258);
+  desktopAlive=([YmccStackCaptureReadOnly]::WaitForSingleObject($taskTrajectoryHandles.desktop,0) -eq 258)}
+}
+function Test-TrajectoryRole($sample,[string]$role) {
+ $target=$focusPlan.$role
+ $sample.pid -eq $target.pid -and $sample.hwnd -ceq $target.hwnd
+}
+$taskFocusControl=$null
+function Update-ControlledFocus {
+ $c=$taskFocusControl
+ $elapsed=$watch.ElapsedMilliseconds
+ if(!$c.awaiting -and $c.next -lt $focusSchedule.Count -and $elapsed -ge $focusSchedule[$c.next].offsetMs){
+  $phase=$focusSchedule[$c.next];$target=$focusPlan.($phase.role)
+  if($elapsed - $phase.offsetMs -gt 175 -or
+     [YmccStackCaptureReadOnly]::WaitForSingleObject($taskTrajectoryHandles[$phase.role],0) -ne 258 -or
+     ![YmccStackCaptureReadOnly]::ForegroundTargetIsReady([long]$target.hwnd,[uint32]$target.pid)){
+   throw 'Controlled focus target changed, is minimized, or missed its scheduled start.'
+  }
+  [YmccStackCaptureReadOnly]::RequestForeground([long]$target.hwnd)
+  $c.awaiting=$true
+ }
+ $focus=Read-TrajectorySample
+ if(!$focus.gameAlive -or !$focus.desktopAlive){throw 'Controlled foreground process exited.'}
+ if($c.awaiting){
+  $phase=$focusSchedule[$c.next]
+  if(Test-TrajectoryRole $focus $phase.role){
+   if($watch.ElapsedMilliseconds - $phase.offsetMs -gt 300){throw 'Controlled focus was not observed by its deadline.'}
+   $c.next++;$c.awaiting=$false
+  }else{
+   $prior=if($c.next -eq 0){'desktop'}else{$focusSchedule[$c.next-1].role}
+   if($watch.ElapsedMilliseconds - $phase.offsetMs -gt 300 -or !(Test-TrajectoryRole $focus $prior)){
+    throw 'Controlled focus was rejected or another window intervened.'
+   }
+  }
+ }elseif($c.next -gt 0 -and !(Test-TrajectoryRole $focus $focusSchedule[$c.next-1].role)){
+  throw 'Unexpected foreground between controlled transitions.'
+ }
+ # Initial desktop is only a transition source, not part of the game-first trajectory.
+ if($c.next -gt 0){$taskTrajectorySamples.Add($focus)}
+}
 function Read-QualifiedForeground {
  $at=[Diagnostics.Stopwatch]::GetTimestamp().ToString()
  $observed=[YmccStackCaptureReadOnly]::ForegroundPid()
@@ -197,6 +276,19 @@ try{
      [YmccStackCaptureReadOnly]::WaitForSingleObject($taskForegroundHandle,0) -ne 258){throw 'Foreground process identity did not qualify.'}
  }
 
+ if($focusPlan){
+  if($focusPlan.game.pid -eq $TargetProcessId -or $focusPlan.desktop.pid -eq $TargetProcessId -or
+     $focusPlan.exeSha256 -ine $taskExpectedIdentity.exeSha256){throw 'Alternating plan is not bound to the target image and distinct foreground processes.'}
+  foreach($role in 'game','desktop'){
+   $target=$focusPlan.$role
+   $handle=[YmccStackCaptureReadOnly]::OpenProcess(0x101000,$false,[uint32]$target.pid)
+   if($handle -eq [IntPtr]::Zero){throw "Cannot hold alternating $role process."}
+   $taskTrajectoryHandles[$role]=$handle
+   [long]$born=0;[long]$exited=0;[long]$kernel=0;[long]$user=0
+   if(![YmccStackCaptureReadOnly]::GetProcessTimes($handle,[ref]$born,[ref]$exited,[ref]$kernel,[ref]$user) -or
+      $born.ToString() -cne $target.birth -or [YmccStackCaptureReadOnly]::WaitForSingleObject($handle,0) -ne 258){throw "Alternating $role birth or liveness mismatch."}
+  }
+ }
  if($Mode -eq 'Capture' -and !$taskIsAdmin){throw 'Windows CPU stack profiling requires an elevated Administrator PowerShell here; no elevation or recording was attempted. Run this same script with -Mode Capture from an Administrator PowerShell.'}
  $taskRunId=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)
  $taskRunPath=Join-Path $taskOutputRoot $taskRunId
@@ -250,11 +342,23 @@ try{
   Wait-CaptureMilliseconds 750
    $foregroundSamples=if($ExpectedForegroundProcessId){,[Collections.Generic.List[object]]::new()}
    if($ExpectedForegroundProcessId){$foregroundSamples.Add((Assert-SweepForeground))}
+  if($focusSchedule.Count){
+   $initialFocus=Read-TrajectorySample
+   if(!$initialFocus.gameAlive -or !$initialFocus.desktopAlive -or !(Test-TrajectoryRole $initialFocus 'desktop')){
+    throw 'Controlled focus requires the exact planned desktop window before the first in-window game transition.'
+   }
+   $taskFocusControl=@{next=0;awaiting=$false}
+  }
   $begin=[DateTime]::UtcNow
   $beginQpc=[Diagnostics.Stopwatch]::GetTimestamp()
   $watch=[Diagnostics.Stopwatch]::StartNew()
   if($MouseSampleReader){$mouseStart=$MouseSampleReader.ReadSample()}
+  if($focusPlan){$taskTrajectorySamples=[Collections.Generic.List[object]]::new()}
    Wait-CaptureMilliseconds ($MaximumSeconds * 1000) $foregroundSamples
+  if($null -ne $taskFocusControl -and ($taskFocusControl.awaiting -or $taskFocusControl.next -ne $focusSchedule.Count)){
+   throw 'Controlled foreground schedule did not finish.'
+  }
+  $focusSamples=$taskTrajectorySamples;$taskTrajectorySamples=$null
   if($MouseSampleReader){$mouseEnd=$MouseSampleReader.ReadSample()}
   $endQpc=[Diagnostics.Stopwatch]::GetTimestamp()
   $end=[DateTime]::UtcNow
@@ -267,6 +371,7 @@ try{
   if(!$final.alive -or $final.birthFileTime -cne $taskInitial.birthFileTime -or $hash -cne $taskProbe.diskImageSha256){throw 'PeakSweep target identity changed.'}
    $sweep=[ordered]@{beginUtc=$begin.ToString('o');endUtc=$end.ToString('o');beginQpc=$beginQpc;endQpc=$endQpc;qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
        pid=$TargetProcessId;birthFileTime=$final.birthFileTime;diskImageSha256=$hash;heldAlive=$true;profileMode=$ProfileMode;formatVersion=1}
+  if($focusPlan){$sweep['foregroundTrajectory']=[ordered]@{version=1;gameBirth=$focusPlan.game.birth;desktopBirth=$focusPlan.desktop.birth;samples=$focusSamples.ToArray();controlledSchedule=$focusSchedule}}
    if($ExpectedForegroundProcessId){$sweep['foreground']=[ordered]@{pid=$ExpectedForegroundProcessId;birthFileTime=$ExpectedForegroundBirthFileTime;frequency=[Diagnostics.Stopwatch]::Frequency;samples=$foregroundSamples.ToArray()}}
    if($MouseSampleReader){
     $before=Convert-MouseSampleRead $mouseStart $TargetProcessId $MouseSampleReader.Birth
@@ -324,7 +429,7 @@ finally{
   if($taskOwnStarted){
   if(Test-CaptureDiskPressure $taskVolume ([long]$MinimumFreeGiB * 1GB)){$taskDisk.cancel=$true}
   $taskTrace=Join-Path $taskRunPath 'YMCC-CPU.etl'
-  $cancelTrace=$taskDisk.cancel -or (($ExpectedForegroundProcessId -or $MouseSampleReader) -and $taskFailure)
+  $cancelTrace=$taskDisk.cancel -or (($ExpectedForegroundProcessId -or $MouseSampleReader -or $focusPlan) -and $taskFailure)
   $finishArgs=Get-CaptureFinishArguments $taskInstance $taskTrace $cancelTrace
   $taskStopOutput=@(& $taskWpr @finishArgs 2>&1|ForEach-Object{[string]$_});$taskStopExitCode=$LASTEXITCODE
   $taskTraceSaved=!$cancelTrace -and $taskStopExitCode -eq 0 -and (Test-Path -LiteralPath $taskTrace)
@@ -338,6 +443,7 @@ finally{
   }
  } finally {
   if($taskForegroundHandle -ne [IntPtr]::Zero){$null=[YmccStackCaptureReadOnly]::CloseHandle($taskForegroundHandle)}
+  foreach($handle in $taskTrajectoryHandles.Values){$null=[YmccStackCaptureReadOnly]::CloseHandle($handle)}
   $null=[YmccStackCaptureReadOnly]::CloseHandle($taskProcessHandle)
  }
 }

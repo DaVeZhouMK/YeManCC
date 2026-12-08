@@ -910,6 +910,9 @@ $requiredPowerControl = @(
   'RTSS-Overlays\YeManOBS-L-1.ovl',
   'RTSS-Overlays\YeManOBS-JJ-1.ovl',
   'RTSS-Overlays\Empty.ovl',
+  # Installed legacy tasks still target these paths. Keep the compatibility stubs in upgrades.
+  'RTSS-FPS-AC.bat', 'RTSS-FPS-AC.vbs',
+  'RTSS-FPS-DC.bat', 'RTSS-FPS-DC.vbs',
   # light-setter（2026-09-16）：native 固定查找该 EXE（非 ROG 灯光通路），
   # 正式包必须携带，否则更新后灯光功能静默降级为 light-setter-missing。
   'light-setter\YeManLightSetter.exe',

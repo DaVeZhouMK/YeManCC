@@ -6,6 +6,7 @@
 #include <mutex>
 #include <future>
 #include "sleep_power_state.h"
+#include "sleep_power_revocation.h"
 #include <functional>
 #include <vector>
 #include <fstream>
@@ -30,12 +31,20 @@ static int __cdecl fixtureSharedRead(ymcc::sleeppower::SharedPowerV1* out,uint32
 }
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(&fixtureSharedRead,out);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::powerCurrent(&fixtureSharedRead,p);}
+static ymcc::sleeppower::RevocationMirrors fixtureRevocations;
+[[maybe_unused]] static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& power){return fixtureRevocations.observe(&fixtureSharedRead,power);}
 // ACTUAL_SHARED_READY
 static bool monitorHWiNFODemandActive(){return demandActive;}
 static void appendNativeLifecycleLog(const char*name,const json& detail){events.push_back({{"event",name},{"detail",detail}});}
 // ACTUAL_GLOBALS
 static ymcc::hwinfo::Result managedResult;static int managementThrows=0;
-static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,unsigned long long generation=0,unsigned long long demand=0,bool permit=true,const ymcc::sleeppower::SharedPowerV1* expectedPower=nullptr){++managedCalls;lastElevationAllowed=permit;if(managementThrows==2)throw 42;if(managementThrows==1)throw std::runtime_error("inert manager exception");if(!request.restart||!request.recoverOnly||!generation)throw std::runtime_error("wrong management request");return managedResult;}
+// ACTUAL_QUEUE_SCOPE
+#if HW_STICKY_INGRESS
+static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,const HWiNFOQueuedPower& scope,unsigned long long demand,bool permit){const auto generation=scope.power.generation;
+#else
+static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,unsigned long long generation=0,unsigned long long demand=0,bool permit=true,const ymcc::sleeppower::SharedPowerV1* expectedPower=nullptr){
+#endif
+++managedCalls;lastElevationAllowed=permit;if(managementThrows==2)throw 42;if(managementThrows==1)throw std::runtime_error("inert manager exception");if(!request.restart||!request.recoverOnly||!generation)throw std::runtime_error("wrong management request");return managedResult;}
 static bool poolSubmit(std::function<void()> job){if(!queueAvailable)return false;jobs.push_back(std::move(job));return true;}
 static bool monitorHWiNFOCancelled();
 // ACTUAL_WORKER
@@ -50,7 +59,11 @@ ymcc::sleeppower::SharedPowerV1 collectionPower;captureSharedPowerLifecycle(coll
 // ACTUAL_CONSUMER
 }
 #undef GetTickCount64
-static void publish(int code,unsigned long long power,unsigned long long demand=1){g_monitorHWiNFORecoveryGeneration=power;g_monitorHWiNFORecoveryDemandGeneration=demand;g_monitorHWiNFORecoveryResult=code;
+static void publish(int code,unsigned long long power,unsigned long long demand=1){
+#if HW_STICKY_INGRESS
+ g_monitorHWiNFORecoveryCancellation.store({});
+#endif
+g_monitorHWiNFORecoveryGeneration=power;g_monitorHWiNFORecoveryDemandGeneration=demand;g_monitorHWiNFORecoveryResult=code;
 #if HW_SHARED_POWER
  g_monitorHWiNFORecoveryNotification=sharedSequence.load();g_monitorHWiNFORecoverySuspendSerial=sharedSerial.load();
 #endif
@@ -59,19 +72,33 @@ static std::mutex g_nativeMonitorMx;static std::condition_variable g_nativeMonit
 [[maybe_unused]] static std::atomic<bool> g_nativeMonitorPowerWaiting{false};
 static unsigned monitorInvalidations=0;
 [[maybe_unused]] static void monitorSnapshotInvalidate(){++monitorInvalidations;}
-struct MonitorPowerPort {unsigned changes=0;void sharedPowerChanged(){++changes;}};
+struct MonitorPowerPort {unsigned changes=0;void sharedPowerChanged(){++changes;}bool enabled()const{return false;}void revoke(){}};
 [[maybe_unused]] static MonitorPowerPort g_desktopMonitorHud,g_monitorNoticeCarrier;
 // ACTUAL_POWER_WAIT
+[[maybe_unused]] static MonitorPowerPort g_gamepadStatusOverlay;
+struct HWiNFOFixtureHudPulse {bool current()const{return false;}};
+[[maybe_unused]] static const HWiNFOFixtureHudPulse* g_monitorHudPulsePower=nullptr;
+[[maybe_unused]] static void monitorHudPulseRetire(){}
+[[maybe_unused]] static struct {std::string nonce;} g_monitorControlLease;
+[[maybe_unused]] static bool monitorControlCurrent(){return true;}
+[[maybe_unused]] static void monitorControlClose(){}
 // ACTUAL_POWER_DELIVERY
 namespace ymcc::hwinfo {
 static unsigned fixtureManagerCalls=0;static std::function<void()> fixtureManagerStep;static std::function<bool()> fixtureCancellation;
-inline Result fixtureManagerRun(Request,std::function<bool()> cancelled,bool){++fixtureManagerCalls;fixtureCancellation=cancelled;if(fixtureManagerStep)fixtureManagerStep();return cancelled&&cancelled()?Result{15,false,ERROR_CANCELLED,"fixture cancelled",{}}:Result{};}
+inline Result fixtureManagerRun(Request,std::function<bool()> cancelled,bool,const sleeppower::RevocationMirrors::Registration* =nullptr){++fixtureManagerCalls;fixtureCancellation=cancelled;if(fixtureManagerStep)fixtureManagerStep();return cancelled&&cancelled()?Result{15,false,ERROR_CANCELLED,"fixture cancelled",{}}:Result{};}
 }
 namespace actualManagement {
 static std::wstring POWER_CONTROL_DIR=L"C:/inert/PowerControl";
 #define run fixtureManagerRun
 // ACTUAL_MANAGER
 #undef run
+}
+static auto invokeActualManager(){
+#if HW_STICKY_INGRESS
+ return actualManagement::nativeHWiNFOManage({},HWiNFOQueuedPower::capture());
+#else
+ return actualManagement::nativeHWiNFOManage({});
+#endif
 }
 static int runSharedPower(const char* output){json checks=json::array();bool ok=true;const auto check=[&](const char*name,bool good){checks.push_back({{"name",name},{"ok",good}});ok&=good;};
  const auto reset=[&]{g_powerLifecycle=PowerLifecycle::Ready;powerGeneration=7;sharedKnown=true;sharedGate=true;sharedPending=false;sharedSequence=31;sharedSerial=4;sharedRevision=20;g_poolCancel=false;demandActive=true;queueAvailable=true;g_monitorHWiNFOManagementPending=false;g_monitorHWiNFORecoveryResult=-1;g_monitorHWiNFODemandGeneration=1;jobs.clear();};
@@ -83,11 +110,13 @@ static int runSharedPower(const char* output){json checks=json::array();bool ok=
  reset();before=managedCalls;monitorLaunchHWiNFORecovery();++sharedSerial;execute();check("same-generation suspend serial retires the queued worker",managedCalls==before&&g_monitorHWiNFORecoveryResult==15);
  reset();before=managedCalls;monitorLaunchHWiNFORecovery();++sharedRevision;managedResult={};execute();check("diagnostic publication advance preserves healthy queued work",managedCalls==before+1&&g_monitorHWiNFORecoveryResult==0);
  reset();before=managedCalls;monitorLaunchHWiNFORecovery();++g_monitorHWiNFODemandGeneration;execute();check("OFF ON demand still retires old queued work",managedCalls==before&&g_monitorHWiNFORecoveryResult==15);
+ reset();before=managedCalls;const bool queuedSticky=monitorLaunchHWiNFORecovery();fixtureRevocations.revoke();execute();check("sticky Native revocation retires queued recovery even when all power fields match",queuedSticky&&managedCalls==before&&g_monitorHWiNFORecoveryResult==15&&!g_monitorHWiNFOManagementPending);
  reset();ymcc::monitorrecovery::RetryBudget b;ymcc::monitorrecovery::StalledProducer stall;consume(b,stall);b.started();publish(7,7);++sharedSequence;consume(b,stall);check("old same-generation completion cannot impose a new cooldown",!b.waiting);
+ reset();ymcc::monitorrecovery::RetryBudget deliverBudget;ymcc::monitorrecovery::StalledProducer deliverStall;consume(deliverBudget,deliverStall);deliverBudget.started();managedResult={7};const bool queuedReceipt=monitorLaunchHWiNFORecovery();execute();fixtureRevocations.revoke();consume(deliverBudget,deliverStall);check("sticky revoke after a real worker completion discards its stale retry",queuedReceipt&&!deliverBudget.waiting);
  reset();consume(b,stall);publish(7,7);consume(b,stall);check("current failure preserves the original thirty-second cooldown",b.waiting&&b.retryAt==tick+30000);
- reset();ymcc::hwinfo::fixtureManagerCalls=0;ymcc::hwinfo::fixtureManagerStep=[]{sharedPending=true;++sharedSequence;};auto res=actualManagement::nativeHWiNFOManage({});const auto cancelled=ymcc::hwinfo::fixtureCancellation;sharedPending=false;check("actual manager cannot revive its cancellation after same-generation Ready",res.code==15&&cancelled&&cancelled());
- reset();ymcc::hwinfo::fixtureManagerStep=[]{++sharedRevision;};res=actualManagement::nativeHWiNFOManage({});check("actual manager tolerates metadata-only publication",res.code==0);
- reset();sharedKnown=false;const auto managerBefore=ymcc::hwinfo::fixtureManagerCalls;res=actualManagement::nativeHWiNFOManage({});check("actual manager rejects unknown before producer operations",res.code==15&&ymcc::hwinfo::fixtureManagerCalls==managerBefore);
+ reset();ymcc::hwinfo::fixtureManagerCalls=0;ymcc::hwinfo::fixtureManagerStep=[]{sharedPending=true;++sharedSequence;};auto res=invokeActualManager();const auto cancelled=ymcc::hwinfo::fixtureCancellation;sharedPending=false;check("actual manager cannot revive its cancellation after same-generation Ready",res.code==15&&cancelled&&cancelled());
+ reset();ymcc::hwinfo::fixtureManagerStep=[]{++sharedRevision;};res=invokeActualManager();check("actual manager tolerates metadata-only publication",res.code==0);
+ reset();sharedKnown=false;const auto managerBefore=ymcc::hwinfo::fixtureManagerCalls;res=invokeActualManager();check("actual manager rejects unknown before producer operations",res.code==15&&ymcc::hwinfo::fixtureManagerCalls==managerBefore);
 #if HW_SHARED_POWER
  reset();sharedGate=false;sharedReads=0;std::promise<bool> done;auto future=done.get_future();std::thread waiter([&]{ymcc::sleeppower::SharedPowerV1 p;done.set_value(monitorWaitForSharedPower(p));});
  const auto limit=GetTickCount64()+2000;while(!sharedReads&&GetTickCount64()<limit)Sleep(1);const auto reads=sharedReads.load();const bool blocked=future.wait_for(std::chrono::milliseconds(40))==std::future_status::timeout;check("collector shared wait performs no periodic power query",blocked&&reads==sharedReads.load());
@@ -145,7 +174,7 @@ static DWORD shellError=0;static bool hidden=false,handleRequested=false,silent=
 static BOOL shell(SHELLEXECUTEINFOW* info){path=info->lpFile;directory=info->lpDirectory;verb=info->lpVerb;hidden=info->nShow==SW_HIDE;handleRequested=(info->fMask&SEE_MASK_NOCLOSEPROCESS)!=0;silent=(info->fMask&SEE_MASK_FLAG_NO_UI)!=0;if(shellError){SetLastError(shellError);return FALSE;}info->hProcess=CreateEventW(nullptr,TRUE,FALSE,nullptr);return info->hProcess!=nullptr;}
 static BOOL affinity(HANDLE,DWORD_PTR){affinityApplied=true;return TRUE;}
 struct Operations {
- Handle producer;void assertStopped(){}
+ Handle producer;std::function<bool()> cancelled;bool interrupted(){return cancelled&&cancelled();}void assertStopped(){}
 #define ShellExecuteExW shell
 #define SetProcessAffinityMask affinity
 // ACTUAL_LAUNCH
@@ -154,6 +183,7 @@ struct Operations {
 };
 }
 namespace elevationTest {
+namespace sleeppower=ymcc::sleeppower;
 using namespace ymcc::hwinfo;
 static unsigned shellCalls=0;static bool cancelBeforeElevation=false,cancelFromTransaction=false,shellReturnsChild=false,parentProofAvailable=false;
 struct Operations:TransactionOps {

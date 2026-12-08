@@ -62,6 +62,7 @@ $paths = $archivePaths + $runtimePaths + $dependencies + @(
   '.github/workflows/release-prepare.yml',
   '.github/workflows/release.yml',
   'tools/github-release-preflight.ps1',
+  'tools/test-release-frontend.ps1',
   'tools/verify-fan-release-inputs.ps1',
   'tools/hc-export-source-contract.ps1',
   'tools/hc-export-baseline-guard.ps1',
@@ -108,26 +109,30 @@ foreach ($workflow in @('.github/workflows/release-prepare.yml', '.github/workfl
   }
 }
 $action = Get-Content -LiteralPath (Join-Path $root '.github/actions/release-build/action.yml') -Raw -Encoding UTF8
-if ($action -cnotmatch '(?m)^\s+node tools/fan_manual_wake_ipc_selftest\.mjs .* --native-owner-rearm-only[ \t\r]*$' -or
-    $action -cnotmatch '(?m)^\s+node tools/fan_manual_wake_ipc_selftest\.mjs .* --background-ready-only[ \t\r]*$' -or
-    !$action.Contains('committed wake retains a curve across delayed native permission:', [StringComparison]::Ordinal) -or
-    !$action.Contains('committed wake survives an unavailable Native write fact:', [StringComparison]::Ordinal) -or
-    !$action.Contains('first manual curve waits during native unavailable', [StringComparison]::Ordinal) -or
-    !$action.Contains('first manual curve waits during public pending', [StringComparison]::Ordinal)) {
+if ($action -cnotmatch '(?m)^\s+& tools/test-release-frontend\.ps1 -EvidenceDir \$env:RUNNER_TEMP[ \t\r]*$') {
+  throw 'FAN_RELEASE_WORKFLOW_NOT_WIRED: the shared release action must execute the frontend checks.'
+}
+$frontend = Get-Content -LiteralPath (Join-Path $root 'tools/test-release-frontend.ps1') -Raw -Encoding UTF8
+if ($frontend -cnotmatch '(?m)^\s+node tools/fan_manual_wake_ipc_selftest\.mjs .* --native-owner-rearm-only[ \t\r]*$' -or
+    $frontend -cnotmatch '(?m)^\s+node tools/fan_manual_wake_ipc_selftest\.mjs .* --background-ready-only[ \t\r]*$' -or
+    !$frontend.Contains('committed wake retains a curve across delayed native permission:', [StringComparison]::Ordinal) -or
+    !$frontend.Contains('committed wake survives an unavailable Native write fact:', [StringComparison]::Ordinal) -or
+    !$frontend.Contains('first manual curve waits during native unavailable', [StringComparison]::Ordinal) -or
+    !$frontend.Contains('first manual curve waits during public pending', [StringComparison]::Ordinal)) {
   throw 'FAN_RELEASE_WAKE_REGRESSION_REQUIRED: restore the release checks for delayed permission, unavailable Native state, one-shot background wake and first manual control.'
 }
 foreach ($boundary in @('resume', 'read', 'off', 'new-sleep', 'pending', 'stale')) {
-  if (!$action.Contains("'background-ready without the private notification: $boundary'", [StringComparison]::Ordinal)) {
+  if (!$frontend.Contains("'background-ready without the private notification: $boundary'", [StringComparison]::Ordinal)) {
     throw "FAN_RELEASE_WAKE_PROJECTION_REGRESSION_REQUIRED: missing projection boundary $boundary."
   }
 }
 foreach ($boundary in @('ipc-recovers', 'ipc-off', 'ipc-still-failing')) {
-  if (!$action.Contains("'$boundary'", [StringComparison]::Ordinal)) {
+  if (!$frontend.Contains("'$boundary'", [StringComparison]::Ordinal)) {
     throw "FAN_RELEASE_WAKE_IPC_REGRESSION_REQUIRED: missing coordinator read boundary $boundary."
   }
 }
 foreach ($boundary in @('authorized', 'off-after-claim')) {
-  if (!$action.Contains("'background-ready public startup with no prior Host: $boundary'", [StringComparison]::Ordinal)) {
+  if (!$frontend.Contains("'background-ready public startup with no prior Host: $boundary'", [StringComparison]::Ordinal)) {
     throw "FAN_RELEASE_COLD_STARTUP_REGRESSION_REQUIRED: missing no-Host boundary $boundary."
   }
 }

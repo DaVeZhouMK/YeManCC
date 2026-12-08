@@ -20,7 +20,7 @@ import { isNativeRuntime } from '@/bridge/ipc';
 import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
-import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
+import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { setRtssZoom } from '@/bridge/yeman';
@@ -153,8 +153,9 @@ function adoptSaved(saved: MonitorOutputPreferences) {
 async function applyMonitorOutput(snapshot: MonitorOutputPreferences) {
   const result = await monitorOutputCoordinator.apply(snapshot);
   if (active && (result.ok || result.phase !== 'preflight')) applied.value = result.applied;
-  if (!result.ok) throw Error(result.reason);
-  if (active) { backend.value = true; failed.value = false; status.value = ''; }
+  // Do not surface a secondary RTSS OSD warning when the requested desktop HUD is already off.
+  if (!result.ok && (snapshot.enabled || result.confirmedOff !== 'ymcc')) throw Error(result.reason);
+  if (active) { if (result.ok) backend.value = true; failed.value = false; status.value = ''; }
 }
 const liveEdits = createMonitorLiveEdits<MonitorOutputPreferences, MonitorEditorChange>({
   snapshot: () => normalizeMonitorOutput(prefs),
@@ -334,8 +335,8 @@ function enabled(value: boolean, accepted: () => void) {
 function popupEnabled(value: boolean, accepted: () => void) {
   commitSwitch('popupEnabled', value, p => p.popupEnabled, p => { p.popupEnabled = value; }, accepted);
 }
-function mouseStatusEnabled(value: boolean, accepted: () => void) {
-  commitSwitch('mouseStatusEnabled', value, p => p.mouseStatusEnabled, p => { p.mouseStatusEnabled = value; }, accepted);
+function gamepadStatusEnabled(value: boolean, accepted: () => void) {
+  commitSwitch('gamepadStatusEnabled', value, p => p.gamepadStatusEnabled, p => { p.gamepadStatusEnabled = value; }, accepted);
 }
 function chooseFont(kind: 'font' | 'fpsFont', value: string | number, accepted: () => void) {
   if (kind === 'font') {
@@ -534,6 +535,25 @@ function appearance(key: keyof Pick<HudAppearance, 'textScale'|'underlayOpacity'
   if (!active || busy.value || templateSwitching.value) return;
   liveChange(key, { update: p => { p.ymcc[key] = value; }, matches: p => p.ymcc[key] === value }, {immediate});
 }
+function gamepadScaleCommit(value: number, immediate = true) {
+  if (!active || outputChoiceBusy.value || templateSwitching.value || !prefs.gamepadStatusEnabled) return;
+  liveChange('gamepadStatusScale', {
+    update: p => { p.gamepadStatusScale = value; },
+    matches: p => p.gamepadStatusScale === value,
+    admit: p => p.gamepadStatusEnabled,
+  }, {immediate});
+}
+function chooseGamepadAppearance(value: string | number, accepted: () => void) {
+  if (!active || loading.value || busy.value || templateSwitching.value || !prefs.gamepadStatusEnabled) return;
+  const mode = GAMEPAD_MAPPING_APPEARANCES.find(item => item.value === value)?.value;
+  if (!mode || mode === prefs.gamepadStatusAppearance) return;
+  const epoch = feedbackEpoch;
+  const key = 'gamepadStatusAppearance';
+  const matches = (p: MonitorOutputPreferences) => p.gamepadStatusEnabled && p.gamepadStatusAppearance === mode;
+  liveChange(key, { update: p => { p.gamepadStatusAppearance = mode; }, matches, admit: p => p.gamepadStatusEnabled }, {
+    immediate: true, confirmation: { key, accepted: saved => { if (active && epoch === feedbackEpoch && matches(saved)) accepted(); } },
+  });
+}
 function rtssCommit(value: number, immediate = true) {
   if (!active || outputChoiceBusy.value || templateSwitching.value) return;
   liveChange('rtssScale', { update: p => { p.rtssScale = value; }, matches: p => p.rtssScale === value }, {rtss: true, immediate});
@@ -580,12 +600,21 @@ defineExpose({ flushEdits });
  <section class="monitor-overview-output" aria-label="监控输出">
   <h3 class="monitor-overview-heading"><InlineIcon name="monitor"/>监控输出</h3>
   <SegButton class="monitor-overview-output-modes" :model-value="monitorOutputChoice(prefs)" :options="MONITOR_OUTPUTS" color="accent" full :disabled="loading||busy" :gp-row="0" :commit="choose" />
-  <div class="monitor-overview-controls"><Toggle :model-value="prefs.enabled" label="显示监控" :disabled="loading||busy" :gp-row="1" :gp-col="0" :commit="enabled"/><Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="loading||busy" :gp-row="1" :gp-col="1" :commit="popupEnabled"/><Toggle :model-value="prefs.mouseStatusEnabled" label="鼠标状态" :disabled="loading||busy" :gp-row="1" :gp-col="2" :commit="mouseStatusEnabled"/></div>
+  <div class="monitor-overview-controls"><Toggle :model-value="prefs.enabled" label="显示监控" :disabled="loading||busy" :gp-row="1" :gp-col="0" :commit="enabled"/><Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="loading||busy" :gp-row="1" :gp-col="1" :commit="popupEnabled"/><Toggle :model-value="prefs.gamepadStatusEnabled" label="手柄映射" :disabled="loading||busy" :gp-row="1" :gp-col="2" :commit="gamepadStatusEnabled"/></div>
+  <div v-if="prefs.gamepadStatusEnabled" class="monitor-gamepad-scale">
+    <Slider :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
+      :step="GAMEPAD_MAPPING_SCALE.step" :accelerate="false" label="手柄映射大小" unit="%" :disabled="loading || busy"
+      :gp-row="2" :gp-col="2" @update:model-value="v => gamepadScaleCommit(v, false)" @commit="gamepadScaleCommit" />
+    <label class="monitor-gamepad-appearance"><span>外观</span><Dropdown :model-value="prefs.gamepadStatusAppearance"
+      :options="GAMEPAD_MAPPING_APPEARANCES" aria-label="手柄映射外观" width="100%" color="accent" :disabled="loading || busy"
+      :gp-row="2" :gp-col="3" :commit="chooseGamepadAppearance" /></label>
+  </div>
   <div v-if="prefs.output==='ymcc'" class="monitor-top-choices monitor-overview-choices">
    <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="2" :gp-col="0" :commit="chooseVisibility"/></label>
    <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="1" :commit="chooseCrosshair" /></label>
   </div>
   <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" :commit="chooseRtssTemplate"/><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
+  <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="4" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
   <p v-if="failed" class="monitor-overview-error" role="alert">{{status}}</p>
  </section>
  <template v-if="prefs.output==='ymcc'">
@@ -627,16 +656,25 @@ defineExpose({ flushEdits });
           <Toggle :model-value="prefs.enabled" label="显示监控" compact :disabled="loading || busy" :gp-row="0" :gp-col="0" :commit="enabled" />
 
           <Toggle :model-value="prefs.popupEnabled" label="弹出提示" compact :disabled="loading || busy" :gp-row="0" :gp-col="1" :commit="popupEnabled" />
-          <Toggle :model-value="prefs.mouseStatusEnabled" label="鼠标状态" compact :disabled="loading || busy" :gp-row="0" :gp-col="2" :commit="mouseStatusEnabled" />
+          <Toggle :model-value="prefs.gamepadStatusEnabled" label="手柄映射" compact :disabled="loading || busy" :gp-row="0" :gp-col="2" :commit="gamepadStatusEnabled" />
         </div>
       </div>
       
 
 
+      <div v-if="prefs.gamepadStatusEnabled" class="monitor-gamepad-scale">
+        <Slider :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
+          :step="GAMEPAD_MAPPING_SCALE.step" :accelerate="false" label="手柄映射大小" unit="%" :disabled="loading || busy"
+          :gp-row="1" :gp-col="2" @update:model-value="v => gamepadScaleCommit(v, false)" @commit="gamepadScaleCommit" />
+        <label class="monitor-gamepad-appearance"><span>外观</span><Dropdown :model-value="prefs.gamepadStatusAppearance"
+          :options="GAMEPAD_MAPPING_APPEARANCES" aria-label="手柄映射外观" width="100%" color="accent" :disabled="loading || busy"
+          :gp-row="1" :gp-col="3" :commit="chooseGamepadAppearance" /></label>
+      </div>
       <div v-if="prefs.output === 'ymcc'" class="monitor-top-choices">
        <label class="monitor-visibility-choice"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility ?? 'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" :commit="chooseVisibility" /></label>
        <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" :commit="chooseCrosshair" /></label>
       </div>
+      <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
       <p v-if="failed" class="monitor-feedback monitor-feedback--failed" role="alert">{{ status }}</p>
     </section><div v-if="prefs.output==='rtss'"><section class="card rtss-output-card">
       <h3 class="card-title">RTSS 模板与大小</h3>
@@ -1094,6 +1132,8 @@ defineExpose({ flushEdits });
 .monitor-overview-heading .inline-icon{color:var(--accent)}
 .monitor-overview-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:8px 0}
 .monitor-overview-controls :deep(.toggle-row){border:0!important;padding:6px 0!important}
+.monitor-gamepad-scale{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,clamp(124px,32%,190px));align-items:center;gap:12px;min-width:0;margin:8px 0 12px}
+.monitor-gamepad-appearance{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;align-self:end;gap:8px;min-width:0;font-size:14px}
 .monitor-overview-visibility{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:12px;min-width:0;margin-top:4px;font-size:14px}
 .monitor-overview-visibility>span{white-space:nowrap}
 .monitor-overview-visibility :deep(.dd){width:100%;min-width:0}

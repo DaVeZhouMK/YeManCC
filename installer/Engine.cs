@@ -109,16 +109,19 @@ namespace YeMan.Setup {
    }catch(Exception error){status.Allowed=false;status.Action="blocked";status.Error="安装记录需检查："+error.Message;}
    return status;
   }
-  void InstallComponent(FileTransaction tx,string label,string source,string target,Predicate<string> preserve) {
+  const string RtssBridgeFile=@"Plugins\Client\YMCCOverlayBridge.dll";
+  const string RtssBridgeAnchor=@"Plugins\Client\YMCCOverlayBridge.native";
+  void InstallComponent(FileTransaction tx,string label,string source,string target,Predicate<string> preserve,Predicate<string> exclude=null) {
    try {
     SafeFiles.NoLinks(target);
     platform.ClosePrograms(target,Log);
     Log("正在准备 "+label+" 调度依赖");
-    tx.Tree(source,target,true,preserve,true);
+    tx.Tree(source,target,true,preserve,true,exclude);
    }catch(Exception e){
     if(!(e is InstallTargetBusyException||e is UnsafeInstallPathException||e is UnauthorizedAccessException))throw;
     tx.RestoreTree(target);
-    Result.Warnings.Add(label+" 暂时无法更新，已跳过。");Log(label+" 未更新："+e.Message+(e.InnerException==null?"":" · "+e.InnerException.Message));
+    Result.Warnings.Add(label=="RTSS" ? "RTSS 未更新，原文件已保留。退出游戏后，从系统托盘退出 RTSS，再由 YMCC 启动以更新模板桥；如需同时更新 RTSS 本体，请重新运行安装器。" : label+" 暂时无法更新，已跳过。");
+    Log(label+" 未更新："+e.Message+(e.InnerException==null?"":" · "+e.InnerException.Message));
    }
   }
   public static string SecureWork(string parent) {
@@ -170,6 +173,14 @@ namespace YeMan.Setup {
     var mutableSettings=Config.MutableProgramPaths(app);
     string hwStage=Path.Combine(work,"hw"),rtStage=Path.Combine(work,"rtss");
     SafeFiles.Extract(Path.Combine(resources,"hw.zip"),hwStage,n=>true);SafeFiles.Extract(Path.Combine(resources,"rtss.zip"),rtStage,n=>true);
+    string releaseBridge=Path.Combine(app,@"YeManCC\YMCCOverlayBridge.dll");
+    bool hasReleaseBridge=File.Exists(releaseBridge);
+    if(hasReleaseBridge) {
+     string componentBridge=Path.Combine(rtStage,RtssBridgeFile);
+     SafeFiles.NoLinks(componentBridge);
+     Directory.CreateDirectory(Path.GetDirectoryName(componentBridge));
+     File.Copy(releaseBridge,componentBridge,true);
+    }
     ValidateTarget(root);Result.Version=version;
     platform.ConfirmCoreExit(root,Log);
     defender.Prepare(plan.DefenderExclusions);
@@ -182,7 +193,10 @@ namespace YeMan.Setup {
     Directory.CreateDirectory(root);SafeFiles.NoLinks(root);Directory.CreateDirectory(Path.Combine(root,".ymcc-setup"));
     Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p),excludePath:p=>Config.IsUserSettingsPath(p,true));
     InstallComponent(tx,"HWiNFO",hwStage,hw,null);
-    InstallComponent(tx,"RTSS",rtStage,rtss,p=>p.StartsWith("Profiles\\",StringComparison.OrdinalIgnoreCase));
+    // The core release owns the YMCC bridge. The separately bundled RTSS
+    // tree may carry an older bridge and a machine-specific native anchor.
+    InstallComponent(tx,"RTSS",rtStage,rtss,p=>p.StartsWith("Profiles\\",StringComparison.OrdinalIgnoreCase)||p.StartsWith(@"Plugins\Client\Overlays\",StringComparison.OrdinalIgnoreCase),
+     p=>p.Equals(RtssBridgeAnchor,StringComparison.OrdinalIgnoreCase)||(!hasReleaseBridge&&p.Equals(RtssBridgeFile,StringComparison.OrdinalIgnoreCase)));
     tx.Put(Path.Combine(resources,"launcher.exe"),Path.Combine(root,"启动YeManCC.exe"));
     if(system.Allowed)platform.HidHide(app,work,Result.HidHide,()=>platform.Save(receipt,Result),Log,b=>Result.RebootRequired|=b);
     string hidHideWarning=YeMan.Setup.HidHide.Warning(Result.HidHide);
@@ -225,6 +239,7 @@ namespace YeMan.Setup {
    }catch(Exception e){Result.Error=e.Message;Result.ErrorType=e.GetType().FullName;Result.ErrorHResult=e.HResult;Result.ErrorDetails=e.ToString();Result.Phase="failed";TryLog("未完成："+e.Message);
     try{if(tx!=null){
      if(tx.HasChangesUnder(root))platform.ConfirmCoreExit(root,TryLog);
+     if(tx.HasChangesUnder(rtss))platform.ClosePrograms(rtss,TryLog);
      TryLog("正在恢复本次改动的文件");tx.Rollback();
     }}
     catch(Exception re){Result.Phase="repair-required";Result.Error+="\r\n"+re.Message;}

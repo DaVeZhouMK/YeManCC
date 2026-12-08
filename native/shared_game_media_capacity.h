@@ -5,6 +5,7 @@
 #include <chrono>
 #include <string>
 #include <stdexcept>
+#include <functional>
 
 namespace ymcc::media::capacity {
 inline constexpr uint64_t maxAssetBytes = 300ull * 1024 * 1024;
@@ -23,18 +24,23 @@ inline bool ownedName(const std::filesystem::path& path) {
     return ext == L".mp4" || ext == L".webm" || ext == L".jpg" || ext == L".png" || ext == L".webp" || ext == L".bmp" || ext == L".ico";
 }
 // Called only for queued work or publication, never by a resident scan timer.
-inline Snapshot inspect(const std::filesystem::path& root, size_t maxEntries = 8192) {
+inline Snapshot inspect(const std::filesystem::path& root, size_t maxEntries = 8192, const std::function<void()>& check={}) {
+    if(check)check();
     namespace fs = std::filesystem;
     Snapshot result; std::error_code ec; auto existing = custom_steam_library::ioPath(root);
     for(size_t n = 0; n < 64 && !existing.empty() && !fs::exists(existing, ec); ++n) {
+        if(check)check();
         const auto parent = existing.parent_path(); if(parent == existing) break; existing = parent; ec.clear();
     }
+    if(check)check();
     if(!existing.empty()) { const auto space = fs::space(existing, ec); if(!ec) { result.diskKnown = true; result.available = space.available; } }
     ec.clear(); const auto folder = custom_steam_library::ioPath(root / L"artwork" / L"video");
+    if(check)check();
     if(!fs::exists(folder, ec)) { result.cacheKnown = !ec; return result; }
     size_t visited = 0; fs::directory_iterator it(folder, ec), end;
     if(ec) { result.cacheKnown = false; return result; }
     for(; it != end; it.increment(ec)) {
+        if(check)check();
         if(ec || ++visited > maxEntries) { result.cacheKnown = false; break; }
         if(!ownedName(it->path())) continue;
         if(it->is_symlink(ec)) continue;
@@ -61,7 +67,9 @@ inline void require(const std::filesystem::path& root, uint64_t incoming, bool a
 }
 // Only abandoned files in the media owner's own nonrecursive job directory.
 // A live request is bounded to two minutes; use a full day before reclamation.
-inline size_t collectTemporary(const std::filesystem::path& root, size_t maxEntries = 8192) {
+template<class Allow>
+inline size_t collectTemporary(const std::filesystem::path& root, const Allow& allow, size_t maxEntries = 8192) {
+    if(!allow())return 0;
     namespace fs = std::filesystem; std::error_code ec; size_t visited = 0, removed = 0;
     // A queue ownership record delegates this directory to its original
     // PID/birth-aware cleanup. This generic legacy collector cannot validate
@@ -82,6 +90,7 @@ inline size_t collectTemporary(const std::filesystem::path& root, size_t maxEntr
         const auto checkpoint = fs::symlink_status(custom_steam_library::ioPath(metadata), ec);
         if((ec && ec != std::errc::no_such_file_or_directory) || (!ec && checkpoint.type() != fs::file_type::not_found)) { ec.clear(); continue; }
         ec.clear();
+        if(!allow())break;
         if(fs::remove(it->path(), ec)) ++removed; ec.clear();
     }
     return removed;

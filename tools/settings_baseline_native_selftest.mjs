@@ -37,11 +37,12 @@ if(upgradeBoundaries&&(cleanupOnly||sectionCacheOnly||serialConfigOnly||sourceMa
 if(inputRuntimePower&&[cleanupOnly,sectionCacheOnly,serialConfigOnly,upgradeBoundaries,sourceMainCandidate].some(Boolean))throw Error('input-runtime-power requires exclusive scope');
 if(caseAt>=0&&(!(cleanupOnly||upgradeBoundaries||inputRuntimePower)||!process.argv[caseAt+1]))throw Error('Exact case requires explicit original scope');
 const selectedCase=caseAt>=0?process.argv[caseAt+1]:null;
+async function runBaseline(evidence,monitorTools){
 if(!evidence)throw Error('Set YMCC_BASELINE_EVIDENCE to an owned isolated evidence directory');
 const {displayOwnerDirectory:boundedEvidenceDirectory}=await import(pathToFileURL(path.join(root,'tools/boot_modes_fixture/harness.mjs')).href);
 const out=boundedEvidenceDirectory(evidence), sourceRoot=path.resolve(root);
 if(out===sourceRoot||out.toLowerCase().startsWith(path.join(sourceRoot,'PowerControl').toLowerCase()+path.sep))throw Error('Evidence directory cannot overwrite configuration sources');
-const setup=process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
+const setup=monitorTools?.cl||process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
 for(const value of [root,out])if(/["%\r\n]/.test(value))throw Error('Unsupported shell path');
 // Preparation reserves the generated source exclusively and refuses nonempty evidence.
@@ -49,6 +50,12 @@ await import('./settings_baseline_native_prepare.mjs');
 const runtimeTemp=path.join(out,'runtime-temp');fs.mkdirSync(runtimeTemp);
 const processEnvironment=Object.fromEntries(Object.entries(process.env).filter(([key])=>!['TEMP','TMP','TMPDIR','YMCC_BASELINE_EVIDENCE'].includes(key.toUpperCase())));
 Object.assign(processEnvironment,{TEMP:runtimeTemp,TMP:runtimeTemp,TMPDIR:runtimeTemp,YMCC_BASELINE_EVIDENCE:out});
+if(monitorTools){
+ const override=new Set(['path','include','lib','libpath','cl','_cl_','link','_link_']);
+ for(const key of Object.keys(processEnvironment))if(override.has(key.toLowerCase()))delete processEnvironment[key];
+ Object.assign(processEnvironment,{PATH:[monitorTools.bin,path.join(process.env.SystemRoot||'C:/Windows','System32')].join(';'),
+  INCLUDE:monitorTools.includes.join(';'),LIB:monitorTools.libraries.join(';')});
+}
 const runRecorded=(name,program,args,options)=>{
   const startedAtUtc=new Date().toISOString(),started=performance.now();
   const value=spawnSync(program,args,{...options,env:processEnvironment});
@@ -65,7 +72,7 @@ function removeCompiledObject(){
  fs.unlinkSync(file);
  return receipt;
 }
-const environmentInputs=[setup,path.join(root,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')].map(file=>({path:path.resolve(file),sha256:sha(fs.readFileSync(file))}));
+const environmentInputs=(monitorTools?[setup,path.join(monitorTools.bin,'link.exe')]:[setup,path.join(root,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')]).map(file=>({path:path.resolve(file),sha256:sha(fs.readFileSync(file))}));
 const verifyInputs=()=>{
  for(const input of [...inputs,...environmentInputs])if(sha(fs.readFileSync(path.isAbsolute(input.path)?input.path:path.join(root,input.path)))!==input.sha256)throw Error('NATIVE_BASELINE_INPUT_CHANGED '+input.path);
  if(sha(fs.readFileSync(path.join(out,'settings-baseline-native.cpp')))!==sha(before))throw Error('NATIVE_BASELINE_GENERATED_INPUT_CHANGED');
@@ -73,12 +80,22 @@ const verifyInputs=()=>{
 // Explicit private candidates must retain the bytes selected by prepare, both
 // before compilation and after execution, including an expected semantic FAIL.
 if(sectionCacheOnly||sourceMainCandidate||serialConfigOnly||virtualStartWriteFailure)verifyInputs();
-const commandPreamble=process.env.YMCC_BASELINE_ENV_CMD?`@echo off\r\ncall "${setup}" >nul\r\nif errorlevel 1 exit /b 1\r\n`:calibrationToolchainPreamble(setup);
-const command=`${commandPreamble}cl /nologo /EHsc /std:c++20 /utf-8 /O1 /sourceDependencies "${path.join(out,'source-dependencies.json')}" /I"${path.join(root,'native')}" /I"${path.join(root,'deps/json')}" "${path.join(out,'settings-baseline-native.cpp')}" /Fe:"${path.join(out,'settings-baseline-native.exe')}" /Fo:"${path.join(out,'settings-baseline-native.obj')}"\r\nexit /b %errorlevel%\r\n`;
-const driver=path.join(out,'compile.cmd');fs.writeFileSync(driver,command);
-const built=runRecorded('compile',process.env.ComSpec||'cmd.exe',['/d','/c',driver],{cwd:out,encoding:'utf8',timeout:120000,windowsHide:true});
-fs.writeFileSync(path.join(out,'compile.log'),(built.stdout||'')+(built.stderr||''));
-if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.message||built.status));
+let commandPreamble='', built;
+const source=path.join(out,'settings-baseline-native.cpp'), executable=path.join(out,'settings-baseline-native.exe');
+const compileOptions={cwd:out,encoding:'utf8',timeout:120000,windowsHide:true};
+if(monitorTools){
+ built=runRecorded('compile',setup,['/nologo','/EHsc','/std:c++20','/utf-8','/O1','/sourceDependencies',
+  path.join(out,'source-dependencies.json'),`/I${path.join(root,'native')}`,`/I${path.join(root,'deps/json')}`,
+  source,`/Fe:${executable}`,`/Fo:${path.join(out,'settings-baseline-native.obj')}`],compileOptions);
+}else{
+ commandPreamble=process.env.YMCC_BASELINE_ENV_CMD?`@echo off\r\ncall "${setup}" >nul\r\nif errorlevel 1 exit /b 1\r\n`:calibrationToolchainPreamble(setup);
+ const command=`${commandPreamble}cl /nologo /EHsc /std:c++20 /utf-8 /O1 /sourceDependencies "${path.join(out,'source-dependencies.json')}" /I"${path.join(root,'native')}" /I"${path.join(root,'deps/json')}" "${source}" /Fe:"${executable}" /Fo:"${path.join(out,'settings-baseline-native.obj')}"\r\nexit /b %errorlevel%\r\n`;
+ const driver=path.join(out,'compile.cmd');fs.writeFileSync(driver,command);
+ built=runRecorded('compile',process.env.ComSpec||'cmd.exe',['/d','/c',driver],compileOptions);
+}
+const diagnostics=(built.stdout||'')+(built.stderr||'');
+fs.writeFileSync(path.join(out,'compile.log'),diagnostics);
+if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.message||built.status)+(monitorTools?'\n'+diagnostics.slice(-3500):''));
 const nativeArgs=[path.join(root,'PowerControl/settings-defaults-v1.json')];
 if(keyFeedbackCas){
  const owned=path.join(out,'owned'),file=path.join(owned,'key-feedback-test.json'),backup=file+'.bak';
@@ -284,42 +301,102 @@ if(sectionCacheOnly)nativeArgs.push('--section-cache',path.join(out,'section-cac
 if(serialConfigOnly)nativeArgs.push('--serial-config',path.join(out,'serial-config-owned'));
 fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'settings-baseline-native.exe'))).digest('hex'),args:nativeArgs,scope:monitorEditor?'monitor-editor':monitorUnderlay?'monitor-underlay':controllerLighting?'controller-lighting':fanPreset?'fan-preset':quickAppList?'quick-app-list':virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
 const ran=runRecorded('native',path.join(out,'settings-baseline-native.exe'),nativeArgs,{cwd:out,encoding:'utf8',timeout:60000,windowsHide:true});
-fs.writeFileSync(path.join(out,'result.log'),(ran.stdout||'')+(ran.stderr||''));
+const nativeDiagnostics=(ran.stdout||'')+(ran.stderr||'');
+fs.writeFileSync(path.join(out,'result.log'),nativeDiagnostics);
 if(sectionCacheOnly||sourceMainCandidate||serialConfigOnly||virtualStartWriteFailure)verifyInputs();
-if(ran.status!==0)throw Error('NATIVE_BASELINE_RUN_FAILED '+(ran.error?.message||ran.status));
+if(ran.status!==0)throw Error('NATIVE_BASELINE_RUN_FAILED '+(ran.error?.message||ran.status)+(monitorTools?'\n'+nativeDiagnostics.slice(-3500):''));
 if(!sectionCacheOnly&&!sourceMainCandidate&&!serialConfigOnly&&!virtualStartWriteFailure)verifyInputs();
 const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
 if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_QUICK_APP_LIST_SCOPE_MISMATCH');
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
 if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==14||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
 if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==17||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
-if(monitorEditor&&(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||result.cases?.length!==23||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
 if(monitorEditor){
- const owned=path.join(out,'owned');fs.mkdirSync(owned);
+ const requiredCases=['passive gamepad disabled before commit','passive gamepad locked before commit',
+  'passive gamepad full position preimage changed','passive gamepad position preserves unrelated appearance'];
+ if(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||
+    result.cases?.length!==27||new Set(result.cases).size!==27||requiredCases.some(name=>!result.cases.includes(name))||
+    result.installedSettingsWritten!==false)throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
+ const {isDeepStrictEqual:equal}=await import('node:util');
  const initial=JSON.parse(fs.readFileSync(nativeArgs[0],'utf8'));
  const style={radius:7,gap:8,dataPreset:'minimal',dataPresetVersion:1};
  initial.rtss.monitorOutput={output:'ymcc',ymccCarrier:'desktop',ymccTemplate:'B',ymccTemplateRevision:20,
-  ymcc:style,ymccTemplates:{B:style}};
- const seed=JSON.stringify(initial),main=path.join(owned,'yeman-settings.json');
- fs.writeFileSync(path.join(owned,'before.json'),seed);fs.writeFileSync(main,seed);
- const mutexId=crypto.randomBytes(16).toString('hex');
- const launch=radius=>new Promise(resolve=>{
-  const args=[nativeArgs[0],'--monitor-editor-file',owned,String(radius),mutexId], startedAtUtc=new Date().toISOString();
+  ymcc:style,ymccTemplates:{B:style},gamepadStatusEnabled:true,gamepadStatusPosition:{x:.2,y:.3,revision:7}};
+ const seed=JSON.stringify(initial), ownedPairs=[];
+ const preparePair=name=>{
+  const owned=path.join(out,name);fs.mkdirSync(owned);
+  const before=path.join(owned,'before.json'),main=path.join(owned,'yeman-settings.json');
+  const pair={owned,before,main,backup:main+'.bak',mutexId:crypto.randomBytes(16).toString('hex')};
+  ownedPairs.push(pair);
+  for(const file of [before,main])fs.writeFileSync(file,seed,{flag:'wx'});
+  return pair;
+ };
+ const launch=(pair,mode)=>new Promise((resolve,reject)=>{
+  const args=[nativeArgs[0],'--monitor-editor-file',pair.owned,String(mode),pair.mutexId];
   const child=execFile(path.join(out,'settings-baseline-native.exe'),args,{cwd:out,env:processEnvironment,windowsHide:true,timeout:30000},(error,stdout,stderr)=>{
-   const observation={pid:child.pid,args,out:stdout,stderr,exitCode:error?.code??0,error:error?.message??null,startedAtUtc,endedAtUtc:new Date().toISOString()};
-   fs.writeFileSync(path.join(out,`editor-writer-${radius}.json`),JSON.stringify(observation,null,2)+'\n');resolve(observation);
+   if(error)return reject(Error(`NATIVE_MONITOR_EDITOR_PROCESS_FAILED ${mode}: ${stderr||error.message}`));
+   try{
+    const row=JSON.parse(stdout);
+    if(row.pid!==child.pid||row.mutexId!==pair.mutexId||row.mode!==String(mode))throw Error('NATIVE_MONITOR_EDITOR_WRITER_IDENTITY '+mode);
+    resolve(row);
+   }catch(error){reject(error);}
   });
  });
- const processes=await Promise.all([launch(11),launch(17)]);
- if(processes.some(p=>p.error))throw Error('NATIVE_MONITOR_EDITOR_PROCESS_FAILED');
- const rows=processes.map(p=>JSON.parse(p.out.trim())), winners=rows.filter(row=>row.ok), losers=rows.filter(row=>row.conflict);
- const disk=JSON.parse(fs.readFileSync(main,'utf8')), winner=winners[0], loser=losers[0];
- if(winners.length!==1||losers.length!==1||winner.pid===loser.pid||rows.some((row,i)=>row.pid!==processes[i].pid||row.mutexId!==mutexId)||
-    JSON.stringify(winner.document)!==JSON.stringify(loser.document)||JSON.stringify(disk)!==JSON.stringify(winner.document)||
-    disk.rtss.monitorOutput.ymcc.radius!==winner.proposedRadius||disk.rtss.monitorOutput.ymccTemplates.B.radius!==winner.proposedRadius||
-    fs.readFileSync(main+'.bak','utf8')!==seed)throw Error('NATIVE_MONITOR_EDITOR_CROSS_PROCESS_SCOPE_MISMATCH');
+ const assertFiles=pair=>{
+  if(fs.readFileSync(pair.before,'utf8')!==seed||
+     !equal(fs.readdirSync(pair.owned).sort(),['before.json','yeman-settings.json','yeman-settings.json.bak']))
+   throw Error('NATIVE_MONITOR_EDITOR_PRIVATE_FILE_SET_CHANGED');
+ };
+ try{
+  const radius=preparePair('owned');
+  const outcomes=await Promise.allSettled([launch(radius,11),launch(radius,17)]);
+  for(const outcome of outcomes)if(outcome.status==='rejected')throw outcome.reason;
+  const rows=outcomes.map(outcome=>outcome.value), winners=rows.filter(row=>row.ok), losers=rows.filter(row=>row.conflict);
+  const disk=JSON.parse(fs.readFileSync(radius.main,'utf8')), winner=winners[0], loser=losers[0];
+  if(winners.length!==1||losers.length!==1||winner.pid===loser.pid||
+     !equal(winner.document,loser.document)||!equal(disk,winner.document)||
+     disk.rtss.monitorOutput.ymcc.radius!==winner.proposedRadius||disk.rtss.monitorOutput.ymccTemplates.B.radius!==winner.proposedRadius||
+     fs.readFileSync(radius.backup,'utf8')!==seed)throw Error('NATIVE_MONITOR_EDITOR_CROSS_PROCESS_SCOPE_MISMATCH');
+  assertFiles(radius);
+  const receipt=({document,...row})=>row;
+  result.realIoProcesses=rows.map(receipt);
+  result.orderedRealIoPairs=[];
+  for(const [mode,edit,conflict] of [
+   ['peer-disable',m=>{m.gamepadStatusEnabled=false;},true],
+   ['peer-lock',m=>{m.ymcc.dragLocked=true;},true],
+   ['peer-y',m=>{m.gamepadStatusPosition.y=.6;},true],
+   ['peer-gap',m=>{m.ymcc.gap=11;},false]
+  ]){
+   const pair=preparePair('owned-editor-'+mode), expected=JSON.parse(seed);
+   edit(expected.rtss.monitorOutput);
+   const peer=await launch(pair,mode);
+   const priorMain=fs.readFileSync(pair.main),priorBackup=fs.readFileSync(pair.backup);
+   if(peer.ok!==true||peer.conflict!==false||!equal(peer.document,expected)||
+      !equal(JSON.parse(priorMain),expected)||!priorBackup.equals(Buffer.from(seed)))
+    throw Error('NATIVE_MONITOR_EDITOR_PEER_COMMIT '+mode);
+   assertFiles(pair);
+   // Start the stale writer only after the peer exited and its bytes were observed.
+   const stale=await launch(pair,'position'), finalMain=fs.readFileSync(pair.main), finalBackup=fs.readFileSync(pair.backup);
+   if(!conflict)expected.rtss.monitorOutput.gamepadStatusPosition={x:.4,y:.3,revision:8};
+   if(peer.pid===stale.pid||stale.conflict!==conflict||stale.ok!==!conflict||
+      !equal(stale.document,expected)||!equal(JSON.parse(finalMain),expected)||
+      !finalBackup.equals(conflict?priorBackup:priorMain)||(conflict&&!finalMain.equals(priorMain)))
+    throw Error('NATIVE_MONITOR_EDITOR_STALE_POSITION '+mode+' '+JSON.stringify(receipt(stale)));
+   assertFiles(pair);
+   result.orderedRealIoPairs.push({peer:receipt(peer),stale:receipt(stale),mainUnchanged:finalMain.equals(priorMain),backupUnchanged:finalBackup.equals(priorBackup)});
+  }
+ }finally{
+  for(const {owned,before,main,backup} of ownedPairs){
+   for(const file of [before,main,backup]){
+    const info=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(info?.isFile())fs.unlinkSync(file);
+   }
+   // Remove only our known files. Unexpected entries must remain visible as a failure.
+   fs.rmdirSync(owned);
+  }
+ }
+ result.orderedRealIoOwnedDirectoriesRemoved=ownedPairs.every(({owned})=>!fs.existsSync(owned));
  verifyInputs();
- result.realIoProcesses=rows.map(({document,...receipt})=>receipt);
 }
 if(virtualStartWriteFailure){
  const rows=result.caseRecords;
@@ -338,7 +415,7 @@ if(serialConfigOnly){
  const actual=result.caseRecords;
  if(result.status!=='PASS'||result.scope!=='serial-config-storage'||!selected||!Array.isArray(actual)||result.cases!==selected.names.length||actual.length!==selected.names.length||new Set(actual.map(row=>row.name)).size!==actual.length||actual.some((row,index)=>row.name!==selected.names[index]||row.pass!==true||!Number.isInteger(row.assertions)||row.assertions<1)||result.ownedIoRemoved!==true||result.installedSettingsWritten!==false||result.hardwareValidated!==false)throw Error('NATIVE_SERIAL_CONFIG_SCOPE_MISMATCH');
 }
-result.inputIdentity='UNCHANGED';result.generatedConsumerSha256=sha(before);result.compilerEnvironment={path:setup,sha256:sha(fs.readFileSync(setup)),selection:process.env.YMCC_BASELINE_ENV_CMD?'explicit-override':'complete-installed-sdk',preambleSha256:sha(Buffer.from(commandPreamble)),inputs:environmentInputs};
+result.inputIdentity='UNCHANGED';result.generatedConsumerSha256=sha(before);result.compilerEnvironment={path:setup,sha256:sha(fs.readFileSync(setup)),selection:monitorTools?'workspace-msvc-sdk':process.env.YMCC_BASELINE_ENV_CMD?'explicit-override':'complete-installed-sdk',preambleSha256:sha(Buffer.from(commandPreamble)),inputs:environmentInputs};
 result.sourceSegmentsExtracted=JSON.parse(fs.readFileSync(path.join(out,'source-segments.json'),'utf8'));result.admissionAndFilesystem=virtualStartWriteFailure?'production guard, settings handler and writer; owned memory storage and explicit external ports':'production bodies; inert memory transactions and host callbacks plus isolated owned Win32 files and locks';
 if(result.sourceSegmentsExtracted.cleanupUpgradePort)result.upgradeRecoveryBoundary={
  route:'verified-marked-running-build',policyNamespace:'ymcc::deckyupgrade::running',
@@ -350,4 +427,68 @@ if(result.sourceSegmentsExtracted.cleanupUpgradePort)result.upgradeRecoveryBound
  purePolicyTransitiveInputs:result.sourceSegmentsExtracted.cleanupUpgradePort.purePolicyTransitive
 };
 if(result.status==='PASS')result.removedObject=removeCompiledObject();
+if(monitorTools)return result;
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result));
+}
+
+// Monitor editor builds are disposable. An explicit output reserves a new
+// directory for the compact receipt only; no source, binary, or settings pair.
+async function runMonitorEditor(){
+ const workspace=path.resolve('G:/YeManCC-Work'), temp=path.join(workspace,'Temp');
+ function plain(target,directory){
+  const rel=path.relative(workspace,target);
+  if(path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep))throw Error('Monitor editor paths must stay inside G:/YeManCC-Work');
+  for(let p=target;;p=path.dirname(p)){
+   const stat=fs.lstatSync(p);
+   if(!(directory?stat.isDirectory():stat.isFile())||stat.isSymbolicLink()||path.relative(p,fs.realpathSync.native(p)))
+    throw Error('Redirected monitor editor path or wrong file type: '+p);
+   if(!path.relative(workspace,p))break;
+   directory=true;
+  }
+ }
+ const report=evidence?path.resolve(evidence):null;
+ function validateReport(){
+  if(!report)return;
+  plain(path.dirname(report),true);
+  if(fs.lstatSync(report,{throwIfNoEntry:false}))throw Error('Monitor editor evidence directory must be new');
+ }
+ plain(root,true);plain(temp,true);validateReport();
+ const tool=path.join(temp,'SleepSdk6'), bin=path.join(tool,'vc/bin/Hostx64/x64'), cl=path.join(bin,'cl.exe');
+ const sdk=path.join(tool,'sdk'), version='10.0.26100.0';
+ const includes=[path.join(tool,'vc/include'),...['ucrt','shared','um','winrt'].map(name=>path.join(sdk,'Include',version,name))];
+ const libraries=[path.join(tool,'vc/lib/x64'),...['ucrt','um'].map(name=>path.join(sdk,'Lib',version,name,'x64'))];
+ for(const dir of [...includes,...libraries])plain(dir,true);
+ plain(cl,false);plain(path.join(bin,'link.exe'),false);
+ const work=fs.mkdtempSync(path.join(temp,'settings-monitor-editor-'));
+ process.env.YMCC_BASELINE_EVIDENCE=work;
+ let result, reclaimed;
+ try{result=await runBaseline(work,{bin,cl,includes,libraries});}
+ finally{
+  plain(work,true);
+  const allowed=new Set(['settings-baseline-native.cpp','settings-baseline-native.exe','settings-baseline-native.obj',
+   'source-segments.json','native-source-inputs.json','compile-process.json','compile.log','source-dependencies.json',
+   'native-execution-identity.json','native-process.json','result.log']);
+  const entries=fs.readdirSync(work).map(name=>{
+   const target=path.join(work,name), runtime=name==='runtime-temp';
+   if(!runtime&&!allowed.has(name))throw Error('Unexpected monitor editor scratch entry: '+name);
+   plain(target,runtime);
+   if(runtime&&fs.readdirSync(target).length)throw Error('Unexpected monitor editor runtime temporary files');
+   return {target,runtime};
+  });
+  reclaimed={files:0,bytes:0,residual:false};
+  for(const {target,runtime} of entries){
+   if(runtime)fs.rmdirSync(target);
+   else{reclaimed.bytes+=fs.statSync(target).size;fs.unlinkSync(target);++reclaimed.files;}
+  }
+  fs.rmdirSync(work);reclaimed.residual=fs.existsSync(work);
+  if(!result)console.error('MONITOR_EDITOR_FAILED_SCRATCH_RECLAIMED '+JSON.stringify(reclaimed));
+ }
+ result.scratchReclaimed=reclaimed;
+ if(report){
+  validateReport();fs.mkdirSync(report);plain(report,true);
+  fs.writeFileSync(path.join(report,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+ }
+ console.log(JSON.stringify(result));
+}
+if(monitorEditor)await runMonitorEditor();
+else await runBaseline(evidence);

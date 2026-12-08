@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const source = ts.createSourceFile('yeman.ts', readFileSync(new URL('../src/bridge/yeman.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
 const functions = ['readExactTaskDefinition', 'taskDefinedAtPath', 'taskExistsAtPath', 'taskExists', 'deleteTask', 'toggleTask',
-  'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference'];
+  'bindScheduledTaskPower', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference'];
 const code = functions.map(name => {
   const node = source.statements.find(x => ts.isFunctionDeclaration(x) && x.name?.text === name);
   assert.ok(node, name);
@@ -18,17 +18,31 @@ const legacy = BOOT_CONTROL_CENTER_TASK;
 const desktopPaths = [`test-folder\\${DESKTOP_MODE_BOOT_TASK}`, DESKTOP_MODE_BOOT_TASK];
 const state = new Set([canonical]);
 let fail, queryCommand, writes = 0, deletes = 0, submitted;
+let revision = 11, beforeNativeSettings, publicationAfterDelete;
+const settingsAdmissions = [];
 const ports = {
   BOOT_CONTROL_CENTER_TASK, DESKTOP_MODE_BOOT_TASK, taskPathCandidates: name => [`test-folder\\${name}`, name],
-  taskShellAdmission: () => ({}), captureTaskBatchPower: () => ({ check() {}, async confirm() {}, powerScope: [1, 1, 1] }),
+  isRtssBootTaskName: () => false,
+  getSharedPowerLifecycle: () => ({publicationRevision:revision}),
+  taskShellAdmission: (scope,pub) => ({scope,pub}),
+  captureTaskBatchPower: () => ({ check() {}, async confirm() {}, powerScope: [1, 1, 1], publicationRevision:revision }),
   queueBootMirrorWrite: run => run(), getSettingsGeneration: () => 1, assertSettingsGeneration: g => assert.equal(g, 1),
   loadSettings: async () => ({ startupDesired: {} }), getSettingsRecoveryState: () => ({status:'ready',persisted:true}),
-  updateSettings: async apply => { ++writes; const settings = { startupDesired: {} }; apply(settings); submitted = settings.startupDesired; },
+  updateSettings: async (apply,_options,scoped) => {
+    const settings = { startupDesired: {} };
+    scoped.check(); apply(settings); await scoped.confirm();
+    settingsAdmissions.push([scoped.powerScope,scoped.powerPublicationRevision]);
+    beforeNativeSettings?.();
+    if(scoped.powerPublicationRevision!==revision) throw Error('native rejected stale publication');
+    ++writes; submitted = settings.startupDesired;
+  },
   fs: { exists() { assert.fail('file fallback must not decide task absence'); } },
-  shell: { async run(program, argv) {
+  shell: { async run(program, argv, _timeout, _options, admission) {
     if (program === 'schtasks') {
       assert.equal(argv[0], '/Delete');
+      assert.deepEqual(admission, {scope:[1,1,1],pub:revision});
       ++deletes; state.delete(argv[2]);
+      publicationAfterDelete?.();
       return { exitCode: 0, stdout: '' };
     }
     assert.equal(program, 'powershell.exe');
@@ -90,6 +104,31 @@ await bridge.setDesktopModeStartup(false);
 assert.equal(deletes, 2);
 assert.equal(writes, 2);
 
+assert.deepEqual(settingsAdmissions, Array.from({length:4},()=>[[1,1,1],11]));
+// Same generation/serial/sequence but a new publication after the OS commit.
+state.add(desktopPaths[0]);
+publicationAfterDelete=()=>{revision++;};
+const beforeRetired={deletes,writes};
+await assert.rejects(bridge.setDesktopModeStartup(false),/电源状态已变化/);
+publicationAfterDelete=undefined;
+assert.equal(state.has(desktopPaths[0]), false);
+assert.equal(deletes, beforeRetired.deletes+1);
+assert.equal(writes, beforeRetired.writes);
+// A mutation which reached the native document writer with its original
+// stamp must not sneak through when the publication changes after readback.
+for(const [path,run] of [[canonical,()=>bridge.setBootMirrorPreference(false)],
+  [desktopPaths[0],()=>bridge.setDesktopModeStartup(false)]]) {
+    state.add(path);
+    const oldRev=revision,prevWrites=writes,prevDeletes=deletes;
+    beforeNativeSettings=()=>{revision++;};
+    await assert.rejects(run(),/native rejected stale publication/);
+    beforeNativeSettings=undefined;
+    assert.deepEqual(settingsAdmissions.at(-1),[[1,1,1],oldRev]);
+    assert.equal(state.has(path),false);
+    assert.equal(writes,prevWrites);
+    assert.equal(deletes,prevDeletes+1);
+}
+
 assert.equal(await bridge.readExactTaskDefinition(canonical, '控制中心'), false);
 const canonicalCommand = queryCommand;
 assert.equal(await bridge.readExactTaskDefinition(legacy, '控制中心'), false);
@@ -116,4 +155,4 @@ try { & ([scriptblock]::Create($env:TEST_COMMAND)); exit 0 } catch { [Console]::
     else assert.match(result.stderr, /fixture access denied/);
   }
 }
-console.log('PASS startup task confirmation: 12 bridge scenarios, 10 scheduler command scenarios');
+console.log('PASS startup task confirmation: 15 bridge scenarios, 10 scheduler command scenarios');

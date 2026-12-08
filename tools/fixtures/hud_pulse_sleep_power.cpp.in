@@ -1,0 +1,105 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "sleep_power_revocation.h"
+#include "json.hpp"
+#include <condition_variable>
+#include <iostream>
+#include <optional>
+#include <string>
+using json=nlohmann::json;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 published;
+static power::RevocationMirrors mirrors;
+static void transition(bool allow){
+    ++published.observedNotificationSequence;++published.publicationRevision;
+    published.flags=power::kKnown|(allow?power::kHardwareAllowed:power::kNotificationPending);
+    mirrors.revoke();
+}
+static int __cdecl readPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(published))return 0;*out=published;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readPower,old);}
+/* SCOPE */
+/* FAST */
+static std::mutex g_monitorSnapshotMx;
+static struct Snapshot{unsigned long long generation=7,seq=1;bool valid=true;long long collectedAt=0,heartbeatAt=0;std::string topText,fpsText;} g_monitorSnapshot;
+static std::atomic<unsigned> g_monitorSnapshotOversizeDrops{0};
+static bool revokeAtPublish=false;
+static void monitorTestBarrierPause(int){if(revokeAtPublish)transition(true);}
+namespace ymcc::monitorsnapshot {
+inline constexpr size_t fpsMaxBytes=16*1024;
+static bool retain(std::string& s,size_t cap){return s.size()<=cap;}
+static bool textFits(const std::string&,const std::string&){return true;}
+static void discard(std::string& s){std::string{}.swap(s);}
+}
+/* FRAMES */
+static ULONGLONG tick=1000;
+static unsigned timer=0,reads=0;
+static bool revokeDuringRead=false,failTimer=false;
+static HWND g_hwnd{};
+static constexpr UINT_PTR MONITOR_HUD_PULSE_TIMER_ID=0x594d;
+static UINT_PTR testSetTimer(HWND,UINT_PTR id,UINT ms,TIMERPROC){if(failTimer)return 0;timer=ms;return id;}
+static BOOL testKillTimer(HWND,UINT_PTR){timer=0;return TRUE;}
+static ULONGLONG testNow(){return tick;}
+#define SetTimer testSetTimer
+#define KillTimer testKillTimer
+#define GetTickCount64 testNow
+static std::vector<json> events;
+static void ipc_emit_monitor_hud_pulse(json event){events.push_back(std::move(event));}
+static double sgNowEpoch(){return double(tick)/1000.;}
+static json monitorSnapshotServeFn(){++reads;if(revokeDuringRead)transition(true);return {{"fps","{\"frameTimeSource\":\"rtss-current-frame\"}"},{"fpsActive",true},{"collectedAt",tick}};}
+namespace ymcc::desktophud{static bool tokenValid(const std::string& value){return value.size()>=16;}}
+/* TICK */
+static auto set=/* SET */;
+static auto ack=/* ACK */;
+static std::mutex g_nativeMonitorMx;
+static std::condition_variable g_nativeMonitorCv;
+static std::atomic<bool> g_nativeMonitorPowerWaiting{false};
+static void monitorSnapshotInvalidate(){}
+static struct Overlay{bool enabled(){return true;}void revoke(){}void sharedPowerChanged(){}}g_gamepadStatusOverlay,g_desktopMonitorHud,g_monitorNoticeCarrier;
+static struct {std::string nonce;} g_monitorControlLease;
+static bool monitorControlCurrent(){return true;}
+static void monitorControlClose(){}
+/* NOTICE */
+static unsigned checks=0;
+static void check(bool value,const char* note){++checks;if(!value)throw std::runtime_error(note);}
+static json request(const char* nonce){return {{"nonce",nonce},{"enabled",true},{"frameTime",true},{"powerPublicationRevision",published.publicationRevision},{"powerScope",json::array({published.generation,published.suspendSerial,published.observedNotificationSequence})}};}
+int main(){try{
+    published.generation=1;published.publicationRevision=17;published.flags=power::kKnown|power::kHardwareAllowed;
+    const char* a="hud-clock-owner-00001",*b="hud-clock-owner-00002",*c="hud-clock-owner-00003",*d="hud-clock-owner-00004";
+    const auto old=request(a);
+    check(set({{"nonce",a},{"enabled",true},{"frameTime",true}})==false&&!timer,"Unscoped enable armed Native");
+    check(set(old)==true&&timer==1000,"Ready scope did not start timer");
+    const auto first=g_monitorFastFrames.load();check(monitorFastFramesCurrent(first),"Fast permit did not publish");
+    ++published.publicationRevision;monitorSharedPowerChanged();monitorHudPulseTick();
+    check(reads==1&&timer==200&&events.size()==1&&events.back().at("nonce")==a,"Metadata-only revision interrupted original pulse");
+    auto delayedSameScope=request(b);
+    ++published.publicationRevision;mirrors.revoke();
+    check(set(delayedSameScope)==false&&!monitorFastFramesCurrent(first),"Same-counter retired enable borrowed new publication");
+    transition(false);
+    check(!monitorFastFramesCurrent(first),"Worker still admitted before UI received Pending");
+    monitorSharedPowerChanged();monitorHudPulseTick();
+    check(!timer&&!g_monitorFastFrames.load()&&reads==1&&events.size()==1,"Pending did not silently retire timer and fast demand");
+    transition(true);monitorSharedPowerChanged();
+    check(set(old)==false&&ack({{"nonce",a}})==false&&!timer,"Old start/ACK revived in new Ready");
+    check(set(request(b))==true,"Fresh wake start denied");
+    check(set({{"nonce",a},{"enabled",false}})==false&&timer==1000,"Old exact disable retired successor");
+    const auto second=g_monitorFastFrames.load();
+    check(set({{"nonce",b},{"enabled",true},{"update",true},{"frameTime",false}})==true&&!monitorFastFramesCurrent(second),"Old worker lease survived fast off");
+    check(set({{"nonce",b},{"enabled",true},{"update",true},{"frameTime",true}})==true&&!monitorFastFramesCurrent(second),"Old worker lease revived after fast on");
+    revokeDuringRead=true;monitorHudPulseTick();revokeDuringRead=false;
+    check(!timer&&reads==2&&events.size()==1,"Merged Ready during cached read leaked a stale tick");
+    check(ack({{"nonce",b}})==false&&set(request(c))==true,"Read retirement failed to require fresh nonce");
+    tick+=7000;check(ack({{"nonce",c}})==false&&!timer&&events.size()==2&&events.back().at("expired")==true,"Expired ACK rescued old timer or lost timeout receipt");
+    failTimer=true;check(set(request(d))==false&&!timer&&!g_monitorFastFrames.load(),"Timer start failure leaked fast demand");
+    failTimer=false;check(set(request(d))==true,"Could not retry fresh start after timer fault");
+    const auto worker=g_monitorFastFrames.load();std::string packet="fresh";
+    auto canPublish=[&]{return monitorFastFramesCurrent(worker);};
+    monitorSnapshotPublishFramesBorrowed(7,1100,packet,canPublish);
+    check(g_monitorSnapshot.seq==2&&g_monitorSnapshot.fpsText=="fresh","Fast frame commit rejected current lease");
+    revokeAtPublish=true;packet="stale";
+    monitorSnapshotPublishFramesBorrowed(7,1200,packet,canPublish);
+    check(g_monitorSnapshot.seq==2&&g_monitorSnapshot.fpsText=="fresh","Revoked frame committed after the publication barrier");
+    transition(false);check(set({{"nonce",d},{"enabled",false}})==true&&!timer&&!g_monitorFastFrames.load(),"Owner could not return clock with power denied");
+    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

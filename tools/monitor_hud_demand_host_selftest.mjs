@@ -5,10 +5,20 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
-const root=process.cwd();
-const out=path.resolve(process.env.YMCC_HUD_DEMAND_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hud-demand-closure-20261016');
-fs.mkdirSync(out,{recursive:true});
+import {fileURLToPath} from 'node:url';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const requestedOut=process.env.YMCC_HUD_DEMAND_OUT;
+const out=requestedOut===undefined?null:path.resolve(requestedOut);
+function verifyOut(){
+ const workspace=path.resolve('G:/YeManCC-Work'),relative=path.relative(workspace,out);
+ assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),'Output must stay inside G:/YeManCC-Work');
+ for(let dir=out;;dir=path.dirname(dir)){
+  const stat=fs.lstatSync(dir,{throwIfNoEntry:false});
+  if(stat)assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(dir,fs.realpathSync.native(dir))==='','Redirected output is not allowed');
+  if(path.relative(workspace,dir)==='')break;
+ }
+}
+if(out){verifyOut();assert(!fs.existsSync(out),'Output directory must be new');}
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
  // Transient notifications have separate consumer/renderer coverage; this fixture
@@ -22,6 +32,23 @@ const mocks={
  'src/bridge/settingsRepository.ts':`export async function updateSettings(edit){edit(globalThis.__hudDemandHost.settings)}export async function readSettingsSection(name){return structuredClone(globalThis.__hudDemandHost.settings[name]||{})}
   export async function loadSettings(){return structuredClone(globalThis.__hudDemandHost.settings)}
   export function cachedBootStartupReceiptOwner(){return null}
+  export class MonitorUnderlayWriteConflict extends Error{}
+  export async function updateMonitorEditorWithReceipt(edit,select,confirm,power){
+   const f=globalThis.__hudDemandHost,next=structuredClone(f.settings);power?.check();edit(next);
+   if(power){
+    f.placementWrites??=[];f.placementWrites.push({powerScope:[...power.powerScope],powerPublicationRevision:power.powerPublicationRevision});
+    if(f.beforePlacementPersist){const before=f.beforePlacementPersist;f.beforePlacementPersist=undefined;before();}
+    power.check();
+   }
+   const selected=select(next);
+   if(f.alterPlacementReceipt){
+    f.alterPlacementReceipt=false;
+    selected.gamepadStatusPosition={...selected.gamepadStatusPosition,x:.91};
+   }
+   if(!confirm(selected))throw Error('Editor receipt mismatch');
+   f.settings=next;if(power)f.afterPlacementPersist?.();return structuredClone(selected);
+  }
+  export function updateMonitorUnderlayWithReceipt(){throw Error('Unexpected underlay receipt write')}
   export async function saveSettingsSection(name,patch){Object.assign(globalThis.__hudDemandHost.settings[name],structuredClone(patch))}`,
  'src/bridge/yeman.ts':`const f=()=>globalThis.__hudDemandHost;export async function rtssRunning(){return true}
   export async function toggleRtss(show){assertRtss(show)}function assertRtss(show){if(!show)throw Error('RTSS must remain in background')}
@@ -35,14 +62,23 @@ const mocks={
 };
 const f={settings:{rtss:{}},events:new Map(),calls:[],native:null,nextId:1,extension:null,layout:'Empty.ovl',actual:{top:false,fps:false},seq:0,
  emit(name,args){for(const fn of this.events.get(name)||[])fn(args)}};
+f.power={known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1};
 const timers=new Map();let timerId=0;
 globalThis.__hudDemandHost=f;
 globalThis.document=Object.assign(new EventTarget(),{visibilityState:'visible',createElement(){return {content:{}}}});
 globalThis.window=Object.assign(new EventTarget(),{setTimeout(fn,ms){const id=++timerId;timers.set(id,{fn,ms});return id},clearTimeout(id){timers.delete(id)}});
 f.invoke=async(command,args={})=>{
  f.calls.push({command,args});
- if(command==='power.lifecycle')return {known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1};
+ if(command==='power.lifecycle')return f.power;
  if(command==='diagnostics.frontendTrace')return true;
+ if(command==='monitor.gamepadStatus.set'){
+  assert.equal(typeof args.enabled,'boolean');
+  if(args.enabled){
+   assert.deepEqual(args.powerScope,[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence]);
+   assert.equal(args.powerPublicationRevision,f.power.publicationRevision);
+  }
+  return true;
+ }
  if(command==='desktopHud.status')return {available:true,id:f.native?.id??0,nonce:f.native?.nonce};
  if(command==='desktopHud.create'){assert.equal(args.scope,'global');const v={id:f.nextId++,nonce:args.nonce};f.native=v;queueMicrotask(()=>f.emit('desktopHud.ready',v));return v}
  if(command==='desktopHud.frame'){queueMicrotask(()=>f.emit('desktopHud.painted',{id:args.hudId,nonce:args.nonce,seq:args.frame.seq}));return true}
@@ -54,13 +90,12 @@ f.invoke=async(command,args={})=>{
  if(command==='monitor.release')return {ok:true};
  throw Error('Unexpected IO '+command);
 };
-const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';
- export {normalizeMonitorOutput,HUD_METRICS} from './src/bridge/monitorHudModel.ts';
- export {monitorOutputCoordinator,saveMonitorOutputPreferences} from './src/bridge/monitorOutput.ts';
+const b=await build({absWorkingDir:root,stdin:{resolveDir:root,loader:'ts',contents:`export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';
+ export {normalizeMonitorOutput,monitorEditorContext,HUD_METRICS} from './src/bridge/monitorHudModel.ts';
+ export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorEditorChanges,onMonitorOutputPreferencesChanged} from './src/bridge/monitorOutput.ts';
  export {acquireMonitorDemand,monitorDemandConfirmed} from './src/bridge/monitorData.ts';`},bundle:true,platform:'node',format:'esm',write:false,
  plugins:[{name:'inert-edges',setup(b){b.onLoad({filter:/\.ts$/},a=>{const k=path.relative(root,a.path).replaceAll('\\','/');return mocks[k]?{contents:mocks[k],loader:'ts',resolveDir:path.dirname(a.path)}:undefined})}}]});
-const file=path.join(out,'host-demand-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);
-const m=await import(pathToFileURL(file));
+const m=await import('data:text/javascript;base64,'+Buffer.from(b.outputFiles[0].contents).toString('base64'));
 const flush=async()=>{for(let i=0;i<35;i++)await new Promise(r=>setImmediate(r))};
 const cases=[];const check=(name,fn)=>{fn();cases.push(name)};
 const flags=(...ids)=>Object.fromEntries(m.HUD_METRICS.map(v=>[v.id,ids.includes(v.id)]));
@@ -95,18 +130,169 @@ try{
  check('master-off closes the actual owned carrier and its sensors without a replacement read',()=>{assert(result.ok);assert.equal(f.native,null);assert.deepEqual(f.actual,{top:false,fps:false});assert.equal(host.inspect().sampleUsers,0);assert.equal(count('monitor.snapshot'),1)});
  host.stop();host=null;await flush();
  check('host teardown removes all event listeners, source/clock leases and guarded IO timers',()=>{assert.equal(f.extension,null);assert([...f.events.values()].every(s=>s.size===0));assert.equal(timers.size,0)});
- // A global mouse-status setting must survive a carrier recovery; retaining only
- // template appearance in activePreferences used to restore its old default.
- prefs=m.normalizeMonitorOutput({...prefs,enabled:true,mouseStatusEnabled:true});f.settings.rtss.monitorOutput=prefs;
+ // The optional passive status has its own native route; carrier recovery
+ // must not replay it or revive the retired persistent mouse watermark.
+ const status=()=>f.calls.filter(c=>c.command==='monitor.gamepadStatus.set').map(c=>c.args.enabled);
+ check('no passive gamepad status is requested by default or by the old mouse preference',()=>{
+  assert.equal(m.normalizeMonitorOutput({mouseStatusEnabled:true}).gamepadStatusEnabled,false);
+  assert.equal(m.normalizeMonitorOutput({gamepadStatusEnabled:'true'}).gamepadStatusEnabled,false);
+  assert.equal(m.normalizeMonitorOutput().gamepadStatusScale,100);
+  assert.equal(m.normalizeMonitorOutput().gamepadStatusAppearance,'follow');
+  for(const raw of [null,1,'elite','xbox-custom'])
+   assert.equal(m.normalizeMonitorOutput({gamepadStatusAppearance:raw}).gamepadStatusAppearance,'follow');
+  for(const value of ['follow','xbox','steamdeck','ps5'])
+   assert.equal(m.normalizeMonitorOutput({gamepadStatusAppearance:value}).gamepadStatusAppearance,value);
+  for(const [raw,expected] of [['150',100],[NaN,100],[-1,50],[135,140],[201,200]])
+   assert.equal(m.normalizeMonitorOutput({gamepadStatusScale:raw}).gamepadStatusScale,expected);
+  assert.deepEqual(status(),[]);
+ });
+ prefs=m.normalizeMonitorOutput({...prefs,enabled:true,gamepadStatusEnabled:true});f.settings.rtss.monitorOutput=prefs;
  host=m.startMonitorHudHost();await host.ready();await flush();
- await m.saveMonitorOutputPreferences({...prefs,mouseStatusEnabled:false});await flush();
- await new Promise(resolve=>setTimeout(resolve,1010));
- f.emit('monitor.hudPulse',{nonce:host.inspect().clock.nonce,snapshot:{schema:1,available:false,session:1,generation:1,seq:++f.seq,topActive:f.actual.top,fpsActive:f.actual.fps}});await flush();
- check('mouse-status toggle reaches an existing actual host carrier frame',()=>assert.equal(f.calls.filter(c=>c.command==='desktopHud.frame').at(-1).args.frame.preferences.mouseStatusEnabled,false));
- const priorCarrier={...f.native};f.native=null;f.emit('desktopHud.closed',priorCarrier);await flush();
- check('mouse-status OFF survives actual host carrier close and automatic recovery',()=>{assert(f.native&&f.native.id!==priorCarrier.id);assert.equal(f.calls.filter(c=>c.command==='desktopHud.frame').at(-1).args.frame.preferences.mouseStatusEnabled,false)});
+ check('saved opt-in starts the independent passive status exactly once',()=>assert.deepEqual(status(),[true]));
+ const priorCarrier={...f.native},clockBefore=host.inspect().clock.nonce;
+ const sensorsBefore=[count('monitor.start'),count('monitor.stop'),count('monitor.snapshot')];
+ async function editSwitch(key,value){
+  const current=m.normalizeMonitorOutput(f.settings.rtss.monitorOutput);
+  const result=await m.saveMonitorEditorChanges(new Map([[key,{context:m.monitorEditorContext(current),
+   matches:p=>p[key]===value,update:p=>{p[key]=value}}]]));
+  assert.equal(result.saved[key],value);return result;
+ }
+ const resize=await editSwitch('gamepadStatusScale',160);
+ await editSwitch('gamepadStatusScale',160);await flush();
+ check('scale persists and only reconfigures the independent gamepad window once',()=>{
+  const requests=f.calls.filter(c=>c.command==='monitor.gamepadStatus.set');
+  assert.deepEqual(requests.map(c=>c.args.scale),[100,160]);assert(resize.changed.has('gamepadStatusScale'));
+  assert.equal(f.settings.rtss.monitorOutput.gamepadStatusScale,160);
+  assert.deepEqual(f.native,priorCarrier);assert.equal(host.inspect().clock.nonce,clockBefore);
+  assert.deepEqual([count('monitor.start'),count('monitor.stop'),count('monitor.snapshot')],sensorsBefore);
+ });
+ Object.assign(f.settings.rtss.monitorOutput,{mouseStatusEnabled:true,unknownPreference:'preserve'});
+ const offStatus=await editSwitch('gamepadStatusEnabled',false);
+ check('a real editor save removes the legacy mouse flag while retaining unknown settings',()=>{
+  assert(!Object.hasOwn(f.settings.rtss.monitorOutput,'mouseStatusEnabled'));
+  assert.equal(f.settings.rtss.monitorOutput.unknownPreference,'preserve');
+ });
+ const duplicateStatus=await editSwitch('gamepadStatusEnabled',false);
+ assert(offStatus.changed.has('gamepadStatusEnabled'));assert.equal(duplicateStatus.changed.size,0);
+ await flush();
+ check('turning status off once does not restart HUD collection or its carrier',()=>{
+  assert.deepEqual(status(),[true,true,false]);assert.deepEqual(f.native,priorCarrier);
+  assert.equal(host.inspect().clock.nonce,clockBefore);
+  assert.deepEqual([count('monitor.start'),count('monitor.stop'),count('monitor.snapshot')],sensorsBefore);
+ });
+ f.native=null;f.emit('desktopHud.closed',priorCarrier);await flush();
+ check('carrier recovery neither reopens passive status nor sends the retired mouse field',()=>{
+  assert(f.native&&f.native.id!==priorCarrier.id);assert.deepEqual(status(),[true,true,false]);
+  assert(f.calls.filter(c=>c.command==='desktopHud.frame').every(c=>!Object.hasOwn(c.args.frame,'mouseMode')&&!Object.hasOwn(c.args.frame.preferences,'mouseStatusEnabled')));
+ });
+ const hidden=(await editSwitch('enabled',false)).saved;
+ assert((await m.monitorOutputCoordinator.apply(hidden)).ok);
+ await editSwitch('gamepadStatusEnabled',true);await flush();
+ check('enabled passive status can outlive master HUD visibility without a sampler',()=>{
+  assert.deepEqual(status(),[true,true,false,true]);assert.equal(f.native,null);assert.equal(host.inspect().sampleUsers,0);
+  assert.equal(f.calls.filter(c=>c.command==='monitor.gamepadStatus.set').at(-1).args.scale,160);
+ });
+ const appearanceBefore=count('monitor.gamepadStatus.set');
+ const snapshotsBeforeAppearance=count('monitor.snapshot');
+ const appearanceEdit=await editSwitch('gamepadStatusAppearance','ps5');
+ const sameAppearance=await editSwitch('gamepadStatusAppearance','ps5');await flush();
+ check('fixed appearance persists and only reconfigures the independent overlay, including while the HUD is hidden',()=>{
+  const request=f.calls.filter(c=>c.command==='monitor.gamepadStatus.set').at(-1).args;
+  assert(appearanceEdit.changed.has('gamepadStatusAppearance'));assert.equal(sameAppearance.changed.size,0);
+  assert.equal(request.appearance,'ps5');assert.equal(request.scale,160);
+  assert.equal(count('monitor.gamepadStatus.set'),appearanceBefore+1);
+  assert.equal(count('monitor.snapshot'),snapshotsBeforeAppearance);assert.equal(host.inspect().sampleUsers,0);
+ });
+ const drag=(x,y,revision,priorRevision,powerScope=[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence],powerPublicationRevision=f.power.publicationRevision)=>
+  f.emit('monitor.gamepadStatus.placement',{x,y,revision,priorRevision,powerScope,powerPublicationRevision});
+ const lastStatus=()=>f.calls.filter(c=>c.command==='monitor.gamepadStatus.set').at(-1).args;
+ drag(.22,.32,17,0);await flush();
+ const confirmed={x:.22,y:.32,revision:17};
+ check('native placement commits and the host sends the confirmed coordinates back',()=>{
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,confirmed);
+  assert.deepEqual(lastStatus().position,confirmed);assert.equal(lastStatus().rejectedRevision,undefined);
+  assert.deepEqual(f.placementWrites.at(-1),{powerScope:[1,1,1],powerPublicationRevision:1});
+ });
+ drag(.24,.34,18,0);await flush();
+ check('stale prior revision requests rollback to the last confirmed coordinates',()=>{
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,confirmed);
+  assert.deepEqual(lastStatus().position,confirmed);assert.equal(lastStatus().rejectedRevision,18);
+  assert.equal(lastStatus().scale,undefined);assert.equal(f.settings.rtss.monitorOutput.gamepadStatusScale,160);
+  assert.equal(lastStatus().appearance,undefined);assert.equal(f.settings.rtss.monitorOutput.gamepadStatusAppearance,'ps5');
+ });
+ f.alterPlacementReceipt=true;drag(.26,.36,19,17);await flush();
+ check('a receipt with the right revision but wrong coordinates cannot confirm a drag',()=>{
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,confirmed);
+  assert.deepEqual(lastStatus().position,confirmed);assert.equal(lastStatus().rejectedRevision,19);
+ });
+ drag(.28,.38,20,17);await flush();
+ check('a new legitimate drag after rejection can still commit',()=>{
+  const latest={x:.28,y:.38,revision:20};
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,latest);
+  assert.deepEqual(lastStatus().position,latest);assert.equal(lastStatus().rejectedRevision,undefined);
+ });
+ f.power={...f.power,phase:'suspended',generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,hardwareWritesAllowed:false};
+ f.emit('power.lifecycleChanged',f.power);await flush();
+ f.power={...f.power,phase:'ready',publicationRevision:3,hardwareWritesAllowed:true};
+ f.emit('power.lifecycleChanged',f.power);await flush();
+ const onceReady={x:.28,y:.38,revision:20};
+ const requestsAfterWake=count('monitor.gamepadStatus.set');
+ drag(.81,.82,21,20,[1,1,1],1);await flush();
+ check('a delayed pre-sleep placement cannot save or roll back under the new Ready',()=>{
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,onceReady);
+  assert.equal(count('monitor.gamepadStatus.set'),requestsAfterWake);
+  assert.deepEqual(lastStatus().powerScope,[2,2,2]);assert.equal(lastStatus().powerPublicationRevision,3);
+  assert.equal(lastStatus().scale,160);
+ });
+ drag(.81,.82,21,20,[2,2,2],2);await flush();
+ check('an old same-scope publication cannot save or roll back in the current publication',()=>{
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,onceReady);
+  assert.equal(count('monitor.gamepadStatus.set'),requestsAfterWake);
+ });
+ f.beforePlacementPersist=()=>{
+  f.power={...f.power,phase:'suspended',generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:4,hardwareWritesAllowed:false};
+  f.emit('power.lifecycleChanged',f.power);
+ };
+ drag(.91,.93,22,20);await flush();
+ check('a scope revoked inside queued settings work cannot persist the drag',()=>{
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,onceReady);
+  assert.equal(count('monitor.gamepadStatus.set'),requestsAfterWake);
+ });
+ f.power={...f.power,phase:'ready',publicationRevision:5,hardwareWritesAllowed:true};
+ f.emit('power.lifecycleChanged',f.power);await flush();
+ drag(.31,.41,22,20);await flush();
+ check('current-scope placement still saves after wake',()=>{
+  const fresh={x:.31,y:.41,revision:22};
+  assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,fresh);
+  assert.deepEqual(lastStatus().position,fresh);assert.equal(lastStatus().rejectedRevision,undefined);
+ });
+ const lateNotices=[];
+ const offLate=m.onMonitorOutputPreferencesChanged(prefs=>lateNotices.push(prefs.gamepadStatusPosition));
+ try{
+  f.afterPlacementPersist=()=>host.stop();
+  drag(.32,.42,23,22);await flush();
+  check('owner retirement after persistence keeps the position but suppresses the late preference notice',()=>{
+   assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,{x:.32,y:.42,revision:23});
+   assert.deepEqual(lateNotices,[]);
+  });
+ }finally{offLate();delete f.afterPlacementPersist;}
+ host=null;
+ check('host stop sends one final passive status off and releases listeners and timers',()=>{
+  assert.equal(lastStatus().enabled,false);assert.equal(status().filter(enabled=>!enabled).length,2);assert([...f.events.values()].every(s=>s.size===0));assert.equal(timers.size,0);
+ });
+ // Reproduce the field configuration: RTSS selected, with mapping already
+ // on at startup. No custom monitor carrier should be required for the IPC.
+ f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'rtss',gamepadStatusEnabled:true,gamepadStatusScale:130,gamepadStatusAppearance:'steamdeck'});
+ const statusBeforeRtss=count('monitor.gamepadStatus.set'),samplesBeforeRtss=count('monitor.snapshot');
+ host=m.startMonitorHudHost();await host.ready();await flush();
+ check('RTSS startup still sends the independent mapping request without a desktop HUD',()=>{
+  assert.equal(count('monitor.gamepadStatus.set'),statusBeforeRtss+1);
+  assert.equal(lastStatus().appearance,'steamdeck');
+  assert.equal(lastStatus().enabled,true);assert.equal(lastStatus().scale,130);
+  assert.equal(f.native,null);assert.equal(host.inspect().sampleUsers,0);assert.equal(count('monitor.snapshot'),samplesBeforeRtss);
+ });
  host.stop();host=null;await flush();
- check('mouse-status recovery scenario releases its owned listeners and timers',()=>{assert([...f.events.values()].every(s=>s.size===0));assert.equal(timers.size,0)});
- const resultFile={ok:true,checks:cases.length,cases,nativeFlags:{...f.actual},hardwareReads:false,realWindows:false,sourceSha256:Object.fromEntries(['src/bridge/monitorHudHost.ts','src/bridge/monitorHudModel.ts','src/bridge/monitorHudSampleSource.ts','src/bridge/monitorHudClock.ts','src/bridge/monitorData.ts','src/bridge/monitorOutput.ts'].map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')])),scope:'Actual product host/coordinator/router/desktop owner/sample/clock/unified hub; inert IPC edges, synthetic native descriptors, existing native control protocol. No deployment or HWiNFO acceptance.'};
- fs.writeFileSync(path.join(out,'HOST-DEMAND-RESULT.json'),JSON.stringify(resultFile,null,2)+'\n');console.log(JSON.stringify({ok:true,checks:cases.length,cases},null,2));
+ const resultFile={ok:true,checks:cases.length,cases,nativeFlags:{...f.actual},hardwareReads:false,realWindows:false,sourceSha256:Object.fromEntries(['src/bridge/monitorHudHost.ts','src/bridge/monitorHudModel.ts','src/bridge/monitorHudSampleSource.ts','src/bridge/monitorHudClock.ts','src/bridge/monitorData.ts','src/bridge/monitorOutput.ts'].map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')])),scope:'Actual product host/coordinator/router/desktop owner/sample/clock/unified hub; inert IPC edges, synthetic native descriptors, existing native control protocol. No deployment or HWiNFO acceptance.'};
+ if(out){verifyOut();fs.mkdirSync(out);verifyOut();fs.writeFileSync(path.join(out,'HOST-DEMAND-RESULT.json'),JSON.stringify(resultFile,null,2)+'\n',{flag:'wx'});}
+ console.log(JSON.stringify(resultFile,null,2));
 }finally{offAuto?.();host?.stop();await flush();delete globalThis.__hudDemandHost;delete globalThis.window}

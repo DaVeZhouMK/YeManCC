@@ -1,3 +1,4 @@
+import { admitGamepadStatusPosition, type GamepadStatusPosition } from './monitorHudDrag';
 import { monitorFileSystemDemand } from './monitorNativeDemand';
 import {
   monitorHardwareFresh, monitorCoreFresh, monitorCpuHasProof, monitorCpuFresh,
@@ -236,9 +237,20 @@ export const YMCC_HUD_CARRIERS = [
 export type YmccHudCarrier = typeof YMCC_HUD_CARRIERS[number]['value'];
 export type HudTemplateId = 'A' | 'B';
 export const HUD_TEMPLATES: Array<{value:HudTemplateId;label:string}> = [{value:'A',label:'A模板'}, {value:'B',label:'B模板'}];
+export const GAMEPAD_MAPPING_SCALE = { min: 50, max: 200, step: 10, normal: 100 } as const;
+export const GAMEPAD_MAPPING_APPEARANCES = [
+  { value: 'follow', label: '跟随虚拟手柄' },
+  { value: 'xbox', label: 'Xbox' },
+  { value: 'steamdeck', label: 'Steam Deck' },
+  { value: 'ps5', label: 'PS5' },
+] as const;
+export type GamepadMappingAppearance = typeof GAMEPAD_MAPPING_APPEARANCES[number]['value'];
 export interface MonitorOutputPreferences {
-  version: 1; output: MonitorOutput; enabled: boolean; popupEnabled: boolean; mouseStatusEnabled: boolean; steamPosition: number;
+  version: 1; output: MonitorOutput; enabled: boolean; popupEnabled: boolean; gamepadStatusEnabled: boolean; steamPosition: number;
   ymccCarrier: YmccHudCarrier;
+  gamepadStatusPosition?: GamepadStatusPosition;
+  gamepadStatusScale: number;
+  gamepadStatusAppearance: GamepadMappingAppearance;
   ymccTemplate?: HudTemplateId; ymccTemplateRevision?: number;
   ymccTemplates?: Partial<Record<HudTemplateId, MonitorOutputPreferences['ymcc']>>;
   // Settings-only reset epochs protect each bank from writes queued before reset.
@@ -393,14 +405,18 @@ function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', di
     if (dataPresetFields) dataPresetFields.detailed.clock = false;
     if (dataPreset === 'detailed') toggles.clock = false;
   }
+  const gamepadStatusPosition=admitGamepadStatusPosition(r.gamepadStatusPosition);
   const fieldGroup = y.fieldGroup==='附加'?'电池':y.fieldGroup==='TDP' || HUD_METRICS.some(metric => metric.group === y.fieldGroup) ? y.fieldGroup as string : 'CPU';
   return {
     version: 1, output: r.output === 'steam' || r.output === 'rtss' || r.output === 'ymcc' ? r.output : 'ymcc',
     ymccCarrier: r.ymccCarrier === 'steam-preferred' ? 'steam-preferred' : 'desktop',
     enabled: typeof r.enabled === 'boolean' ? r.enabled : true, popupEnabled: r.popupEnabled !== false,
-    mouseStatusEnabled: r.mouseStatusEnabled !== false, steamPosition: position(r.steamPosition, 1),
+    gamepadStatusEnabled: r.gamepadStatusEnabled === true, ...(gamepadStatusPosition?{gamepadStatusPosition}:{}), steamPosition: position(r.steamPosition, 1),
     rtssTemplate: r.rtssTemplate === 'L' || r.rtssTemplate === 'J' ? r.rtssTemplate : 'W',
     rtssScale: Math.round(bounded(r.rtssScale, 100, 20, 240) / 20) * 20,
+    gamepadStatusScale: Math.round(bounded(r.gamepadStatusScale, GAMEPAD_MAPPING_SCALE.normal,
+      GAMEPAD_MAPPING_SCALE.min, GAMEPAD_MAPPING_SCALE.max) / GAMEPAD_MAPPING_SCALE.step) * GAMEPAD_MAPPING_SCALE.step,
+    gamepadStatusAppearance: GAMEPAD_MAPPING_APPEARANCES.find(item => item.value === r.gamepadStatusAppearance)?.value ?? 'follow',
     ymcc: { visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: position(y.position, 1), dragLocked: y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
       ...(typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
       opacity: bounded(y.opacity, HUD_DEFAULT_APPEARANCE.opacity, 0, 1), layout: y.layout == null ? HUD_DEFAULT_TEMPLATE_LAYOUTS[bank] : normalizeHudLayout(y.layout),

@@ -14,15 +14,16 @@ struct Fixture {
  unsigned writes=0,waits=0,producerChecks=0,reads=0,failures=0,releaseAt=0;
  DWORD failureCode=ERROR_LOCK_VIOLATION;
  bool producerAppeared=false,cancel=false,postCommitVerifyLock=false;
+ std::function<bool()> cancelled=[this]{return cancel;};
  std::optional<std::string> planBase;
  std::vector<unsigned> delays;
  std::function<void(Fixture&)> onWait,onPlan;
  void assertStopped(){++producerChecks;if(producerAppeared)throw Error(4,"fixture producer appeared");}
  std::optional<std::string> readBytes(const std::wstring&p,std::size_t limit,bool optional=false){if(p==destination)++reads;return hwinfo::readBytes(p,limit,optional);}
  std::string planned(const Request&,const std::optional<std::string>&previous){planBase=previous;if(onPlan)onPlan(*this);return desired;}
- void writeAtomic(const std::wstring&p,const std::string&value,bool keep=false){
+ void writeAtomic(const std::wstring&p,const std::string&value,bool keep=false,const std::function<void()>& beforeCommit={}){
   if(p==destination){++writes;if(failures){--failures;throw Error(5,"fixture write failure",failureCode==ERROR_ACCESS_DENIED,failureCode);}}
-  hwinfo::writeAtomic(p,value,keep);
+  hwinfo::writeAtomic(p,value,keep,beforeCommit);
   if(p==destination&&postCommitVerifyLock){postCommitVerifyLock=false;throw Error(8,"fixture verify read briefly locked",false,ERROR_SHARING_VIOLATION);}
  }
  bool wait(unsigned delay){++waits;delays.push_back(delay);if(releaseAt&&waits>=releaseAt)lock.reset();if(onWait)onWait(*this);return !cancel;}
@@ -45,7 +46,7 @@ int main(int argc,char**argv){if(argc!=3)return 2;const fs::path root=argv[1];fs
  {auto f=fixture();lock(*f);f->releaseAt=1;f->onWait=[](Fixture&x){hwinfo::writeAtomic(x.destination,foreign);};auto r=run(*f);save("different user edit between attempts is preserved",*f,r,r.code==8&&r.conflict&&f->writes==1&&f->waits==1&&contents(*f)==foreign);}
  {auto f=fixture();lock(*f);f->releaseAt=1;f->onWait=[](Fixture&x){DeleteFileW(x.destination.c_str());};auto r=run(*f);save("concurrent deletion is not recreated by retry",*f,r,r.code==8&&r.conflict&&f->writes==1&&!contents(*f));}
  {auto f=fixture();lock(*f);f->releaseAt=1;f->onWait=[](Fixture&x){x.producerAppeared=true;};auto r=run(*f);save("new producer cancels further writes before next attempt",*f,r,r.code==4&&f->writes==1&&f->waits==1&&contents(*f)==original);}
- {auto f=fixture();lock(*f);f->cancel=true;auto r=run(*f);save("application exit cancels bounded wait without writing further",*f,r,r.code==15&&f->writes==1&&f->waits==1&&contents(*f)==original);}
+ {auto f=fixture();lock(*f);f->onWait=[](Fixture& x){x.cancel=true;};auto r=run(*f);save("application exit cancels bounded wait without writing further",*f,r,r.code==15&&f->writes==1&&f->waits==1&&contents(*f)==original);}
  {auto f=fixture();f->onPlan=[](Fixture&x){hwinfo::writeAtomic(x.destination,foreign);};auto r=run(*f);save("concurrent edit after planning is rejected before any commit",*f,r,r.code==8&&r.conflict&&f->writes==0&&contents(*f)==foreign&&f->planBase==original);}
  {auto f=fixture();f->onPlan=[](Fixture&x){hwinfo::writeAtomic(x.destination,desired);};auto r=run(*f);save("concurrent desired bytes are not rolled back when no commit was attempted",*f,r,r.code==8&&r.conflict&&f->writes==0&&contents(*f)==desired);}
  {auto f=fixture(false);auto r=run(*f);save("missing original config may be created through the managed plan",*f,r,r.code==0&&f->writes==1&&contents(*f)==desired&&!f->planBase);}

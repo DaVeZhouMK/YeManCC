@@ -1,30 +1,7 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([string]$PackagePath='', [string]$ManifestPath='')
 
 $ErrorActionPreference = 'Stop'
-
-# Windows PowerShell launched by pnpm/pwsh must resolve its own built-in modules first.
-$ownModules = Join-Path $PSHOME 'Modules'
-if (($env:PSModulePath -split ';')[0].TrimEnd('\') -ine $ownModules.TrimEnd('\')) {
-  $env:PSModulePath = $ownModules + ';' + $env:PSModulePath
-}
-
-$mainSource = Join-Path $PSScriptRoot '..'
-$mainNativeSource = Join-Path $mainSource 'native\main.cpp'
-if (-not (Test-Path -LiteralPath $mainNativeSource -PathType Leaf)) { throw 'main native source missing' }
-$mainNativeText = Get-Content -LiteralPath $mainNativeSource -Raw
-# Match both owners together. The main-page Y action may carry stamped input.
-$faceButtonBinding = @'
-(?x)
-if\s*\(\s*customSteamLibraryChildForeground\(\s*\)\s*\)\s*\{
-  \s*if\s*\(\s*pressed\(\s*XINPUT_GAMEPAD_X\s*\)\s*\)\s*gamepadEmitUiAction\(\s*"edit-game"\s*\)\s*;
-\s*\}\s*else\s+if\s*\(\s*pressed\(\s*XINPUT_GAMEPAD_Y\s*\)\s*\)\s*\{
-  \s*gamepadEmitUiAction\(\s*"edit-game"(?:\s*,\s*false\s*,\s*0\s*,\s*sample)?\s*\)\s*;
-\s*\}
-'@
-if ($mainNativeText -cnotmatch $faceButtonBinding) {
-  throw 'The mainline input bridge must bind child edit to X and main-page action to Y in their respective foreground branches'
-}
 
 function Get-Sha256([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
@@ -495,29 +472,7 @@ function Invoke-InstallRound(
   }
 }
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-# CI writes Release inside its checkout; local canonical builds use ../../Release.
-$workspaceRoot = if ([string]::IsNullOrWhiteSpace($env:YEMAN_WORKSPACE_ROOT)) {
-  [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..'))
-} else {
-  [IO.Path]::GetFullPath($env:YEMAN_WORKSPACE_ROOT)
-}
-$package = if ($PackagePath) { [IO.Path]::GetFullPath($PackagePath) } else { Join-Path $workspaceRoot 'Release\Packages\YeManCC.zip' }
-$releaseManifest = if ($ManifestPath) { [IO.Path]::GetFullPath($ManifestPath) } else { Join-Path $workspaceRoot 'Release\version.json' }
-if (!(Test-Path -LiteralPath $package -PathType Leaf)) { throw "release package missing: $package" }
-if (!(Test-Path -LiteralPath $releaseManifest -PathType Leaf)) { throw "release manifest missing: $releaseManifest" }
-$manifestText = (Get-Content -LiteralPath $releaseManifest -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
-$manifest = $manifestText | ConvertFrom-Json
-Assert-Equal (Get-Sha256 $package) ([string]$manifest.sha256) 'release package SHA256'
-
-$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-$testRoot = Join-Path $tempRoot ('yeman-updater-install-chain-' + [guid]::NewGuid().ToString('N'))
-if (-not ([IO.Path]::GetFullPath($testRoot).StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase))) {
-  throw "unsafe test root: $testRoot"
-}
-
-try {
-  New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+function Invoke-InstallChainFixture([string]$testRoot) {
   $packageRoot = Join-Path $testRoot 'package'
   Expand-Archive -LiteralPath $package -DestinationPath $packageRoot -Force
   $topLevel = @(Get-ChildItem -LiteralPath $packageRoot -Directory | Select-Object -ExpandProperty Name | Sort-Object)
@@ -680,7 +635,7 @@ try {
   $failureProgress = Get-Content -LiteralPath $failureResult.ProgressPath -Raw -Encoding UTF8 | ConvertFrom-Json
   Assert-Equal $failureState.phase 'rolled-back' 'rollback state phase'
   Assert-Equal $failureProgress.phase 'failed' 'rollback progress phase'
-  $recovery = Start-Process -FilePath $env:ComSpec -WorkingDirectory $failureResult.ExeDir -ArgumentList @('/c', 'exit 0') -WindowStyle Hidden -PassThru
+  $recovery = Start-Process -FilePath $env:ComSpec -WorkingDirectory $failureResult.ExeDir -ArgumentList @('/d', '/c', 'exit 0') -WindowStyle Hidden -PassThru
   $recovery.WaitForExit()
   Assert-Equal $recovery.ExitCode 0 'rollback recovery process'
 
@@ -703,8 +658,68 @@ try {
   Write-Output 'success round: CustomSteamLibrary health marker and YeManCC handshake committed, system blacklist updated, player blacklist preserved, PawnIO replaced'
   Write-Output 'failure round: YeManCC handshake failure rolled back ordinary files and PawnIO, recovery process launched'
   Write-Output 'Custom failure round: CustomSteamLibrary health failure rolled back the complete transaction and preserved data'
-} finally {
-  if (Test-Path -LiteralPath $testRoot) {
-    Remove-Item -LiteralPath $testRoot -Recurse -Force
+}
+
+$originalModulePath = $env:PSModulePath
+try {
+# Windows PowerShell launched by pnpm/pwsh must resolve its own built-in modules first.
+$ownModules = Join-Path $PSHOME 'Modules'
+if (($env:PSModulePath -split ';')[0].TrimEnd('\') -ine $ownModules.TrimEnd('\')) {
+  $env:PSModulePath = $ownModules + ';' + $env:PSModulePath
+}
+
+$mainSource = Join-Path $PSScriptRoot '..'
+$mainNativeSource = Join-Path $mainSource 'native\main.cpp'
+if (-not (Test-Path -LiteralPath $mainNativeSource -PathType Leaf)) { throw 'main native source missing' }
+$mainNativeText = Get-Content -LiteralPath $mainNativeSource -Raw
+# Match both owners together. The main-page Y action may carry stamped input.
+$faceButtonBinding = @'
+(?x)
+if\s*\(\s*customSteamLibraryChildForeground\(\s*\)\s*\)\s*\{
+  \s*if\s*\(\s*pressed\(\s*XINPUT_GAMEPAD_X\s*\)\s*\)\s*gamepadEmitUiAction\(\s*"edit-game"\s*\)\s*;
+\s*\}\s*else\s+if\s*\(\s*pressed\(\s*XINPUT_GAMEPAD_Y\s*\)\s*\)\s*\{
+  \s*gamepadEmitUiAction\(\s*"edit-game"(?:\s*,\s*false\s*,\s*0\s*,\s*sample)?\s*\)\s*;
+\s*\}
+'@
+if ($mainNativeText -cnotmatch $faceButtonBinding) {
+  throw 'The mainline input bridge must bind child edit to X and main-page action to Y in their respective foreground branches'
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+# CI writes Release inside its checkout; local canonical builds use ../../Release.
+$workspaceRoot = if ([string]::IsNullOrWhiteSpace($env:YEMAN_WORKSPACE_ROOT)) {
+  [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..'))
+} else {
+  [IO.Path]::GetFullPath($env:YEMAN_WORKSPACE_ROOT)
+}
+$package = if ($PackagePath) { [IO.Path]::GetFullPath($PackagePath) } else { Join-Path $workspaceRoot 'Release\Packages\YeManCC.zip' }
+$releaseManifest = if ($ManifestPath) { [IO.Path]::GetFullPath($ManifestPath) } else { Join-Path $workspaceRoot 'Release\version.json' }
+if (!(Test-Path -LiteralPath $package -PathType Leaf)) { throw "release package missing: $package" }
+if (!(Test-Path -LiteralPath $releaseManifest -PathType Leaf)) { throw "release manifest missing: $releaseManifest" }
+$manifestText = (Get-Content -LiteralPath $releaseManifest -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+$manifest = $manifestText | ConvertFrom-Json
+Assert-Equal (Get-Sha256 $package) ([string]$manifest.sha256) 'release package SHA256'
+
+if ($PSScriptRoot.StartsWith('G:\YeManCC-Work\', [StringComparison]::OrdinalIgnoreCase)) {
+  . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+  Invoke-YmccWorkspaceFixture -Prefix 'updater-install-chain' -ToolsDirectory $PSScriptRoot -Action {
+    param($testRoot)
+    Invoke-InstallChainFixture $testRoot
   }
+} else {
+  # The hosted release gate runs this entry from its own checkout.
+  $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+  $testRoot = Join-Path $tempRoot ('yeman-updater-install-chain-' + [guid]::NewGuid().ToString('N'))
+  if (-not ([IO.Path]::GetFullPath($testRoot).StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase))) {
+    throw "unsafe test root: $testRoot"
+  }
+  New-Item -ItemType Directory -Path $testRoot -ErrorAction Stop | Out-Null
+  try {
+    Invoke-InstallChainFixture $testRoot
+  } finally {
+    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+  }
+}
+} finally {
+  $env:PSModulePath = $originalModulePath
 }

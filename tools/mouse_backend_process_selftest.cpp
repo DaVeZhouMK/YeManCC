@@ -331,7 +331,7 @@ static void foregroundObserverCases(){
         for(unsigned i=0;i<120;++i){
             const auto before=s.calls;const auto c=observer.observe(false);
             need(allowed(c)&&c.desktop&&c.pid==101&&c.created==s.processes[0].birth&&
-                 c.foregroundImage=="c:\\windows\\explorer.exe"&&c.foregroundClass=="Progman","foreground-stable-complete-image-and-64-bit-birth");
+                 c.foregroundImage.get()=="c:\\windows\\explorer.exe"&&c.foregroundClass=="Progman","foreground-stable-complete-image-and-64-bit-birth");
             need(s.calls.open==1&&s.calls.image==1&&s.calls.times==1&&s.handles.size()==1,"foreground-120-observations-reuse-one-process-identity");
             need(s.calls.foreground>=before.foreground+2&&s.calls.windowPid>=before.windowPid+2&&
                  s.calls.window>before.window&&s.calls.visible>before.visible&&s.calls.iconic>before.iconic,"foreground-each-observation-rechecks-window-and-final-hwnd-pid");
@@ -350,6 +350,22 @@ static void foregroundObserverCases(){
     need(s.handles.empty()&&s.calls.close==1,"foreground-destructor-closes-the-single-lease");
     resetWorld();
     {
+        ForegroundObserver observer;const auto held=observer.observe(false);
+        const std::weak_ptr identity=observer.imageIdentity();
+        need(&held.foregroundImage.get()==&observer.imageIdentity()->utf8,"foreground context aliases the exact decoded observation text owner");
+        auto retained=held;
+        auto byValue=held;byValue.foregroundImage=held.foregroundImage.get();
+        need(retained==held&&byValue==held&& &retained.foregroundImage.get()==&held.foregroundImage.get(),
+             "foreground context copies retain text without changing value equality");
+        observer.reset();
+        need(s.handles.empty()&&s.calls.close==1&&!identity.expired()&&retained.foregroundImage.get()=="c:\\windows\\explorer.exe",
+             "retained text outlives observation without retaining the process handle");
+        retained.foregroundImage.clear();
+        need(retained.foregroundImage.empty()&&!held.foregroundImage.empty()&&retained!=held,
+             "clearing one context does not mutate the held immutable text");
+    }
+    resetWorld();
+    {
         ForegroundObserver observer;need(allowed(observer.observe(false)),"foreground-window-change-warmup");
         s.windows[3].type=L"Shell_TrayWnd";
         need(observer.observe(false).foregroundClass=="Shell_TrayWnd","foreground-same-hwnd-class-is-not-cached");
@@ -360,7 +376,7 @@ static void foregroundObserverCases(){
              otherWindow.foregroundClass=="#32768"&&s.calls.open==1&&s.calls.image==1&&s.calls.times==1,"foreground-same-live-process-other-hwnd-reuses-identity");
         s.foreground=hwnd(12);const auto otherProcess=observer.observe(false);
         need(allowed(otherProcess)&&!otherProcess.desktop&&otherProcess.pid==202&&otherProcess.created==s.processes[1].birth&&
-             otherProcess.foregroundImage=="q:\\fixtureonly\\editor.exe"&&s.calls.open==2&&s.calls.close==1,"foreground-new-pid-reacquires-and-reclassifies-complete-image");
+             otherProcess.foregroundImage.get()=="q:\\fixtureonly\\editor.exe"&&s.calls.open==2&&s.calls.close==1,"foreground-new-pid-reacquires-and-reclassifies-complete-image");
     }
     resetWorld();
     {
@@ -368,7 +384,7 @@ static void foregroundObserverCases(){
         s.processes[0].alive=false;s.processes[2].alive=true;
         const auto replacement=observer.observe(false);
         need(allowed(replacement)&&!replacement.desktop&&replacement.pid==old.pid&&replacement.created==s.processes[2].birth&&
-             replacement.created!=old.created&&replacement.foregroundImage=="q:\\fixtureonly\\replacement.exe"&&
+             replacement.created!=old.created&&replacement.foregroundImage.get()=="q:\\fixtureonly\\replacement.exe"&&
              replacement.foregroundImage!=old.foregroundImage,"foreground-dead-object-same-pid-reuse-has-new-birth-and-image");
         need(s.calls.open==2&&s.calls.image==2&&s.calls.times==2&&s.calls.close==1&&s.handles.size()==1,"foreground-dead-lease-closed-before-same-pid-reacquire");
     }

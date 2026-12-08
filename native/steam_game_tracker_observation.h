@@ -309,11 +309,18 @@ struct SteamLogSourceView {
     SteamLogReadPolicy policy=SteamLogReadPolicy::Raw;
     bool complete=false,diagnosticOnly=false;
     std::vector<std::string> lines;
+    // Startup views borrow from this source's immutable observation.bytes.
+    std::vector<std::string_view> startupLines;
+    std::size_t lineCount()const noexcept{return startupLines.empty()?lines.size():startupLines.size();}
+    std::string_view lineAt(std::size_t i)const noexcept{
+        return startupLines.empty()?std::string_view(lines[i]):startupLines[i];
+    }
     ymcc::sleepsteam::TrackedProcessInventory runningInventory{false,"steam-tracker-not-parsed",{}},lifetimeInventory{false,"steam-tracker-not-parsed",{}};
     ymcc::sleepsteam::Json meta()const{return trackerSourceMetadata(observation);}
     ymcc::sleepsteam::Binding binding(std::uint32_t pid,const std::string& path,const std::string& earliest,const std::string& latest,
         ymcc::sleepsteam::TrackingScope scope=ymcc::sleepsteam::TrackingScope::RunningListAndProcess)const{
         if(policy==SteamLogReadPolicy::Raw||(!complete&&!diagnosticOnly))return {};
+        if(!startupLines.empty())return ymcc::sleepsteam::trackImpl(startupLines,pid,path,earliest,latest,scope);
         return ymcc::sleepsteam::track(lines,pid,path,earliest,latest,scope);
     }
     ymcc::sleepsteam::NativePrimaryProcessInventory primary(const std::string& earliest,const std::string& latest)const{

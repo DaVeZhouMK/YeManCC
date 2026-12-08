@@ -4,5 +4,8 @@
 #define IDI_APP     100
 #define IDR_HTML    101
 #define IDR_CONFIG  102
+#define IDR_GAMEPAD_STATUS_ART 103
+#define IDR_GAMEPAD_STATUS_DECK_ART 104
+#define IDR_GAMEPAD_STATUS_PS5_ART 105
 
 #endif

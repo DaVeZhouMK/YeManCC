@@ -1,0 +1,83 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media.h"
+#include "sleep_power_revocation.h"
+#include <iostream>
+using json=ymcc::media::Json;
+namespace fspath=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static unsigned paths=0,probes=0,checks=0;
+static bool revokeOnPath=false,revokeOnRoots=false;
+static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;*out=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static std::wstring U2W(const std::string& name){++paths;if(revokeOnPath){revokeOnPath=false;revoke();}return ymcc::media::wide(name);}
+static std::string W2U(std::wstring_view name){return ymcc::media::utf8(std::wstring(name));}
+static std::string decodeWindowsConfigText(const std::string& bytes){return bytes;}
+namespace ymcc::steamsession {struct Session{};}
+namespace ymcc::steaminfo {
+enum : std::uint32_t { Installations=1,Session=2,All=7 };
+static json collect(std::uint32_t mask,int,const auto&,void*,void*,void*,const std::function<void()>& check){
+    ++probes;if(revokeOnRoots){revokeOnRoots=false;revoke();}check();return {{"available",true},{"mask",mask}};
+}
+static json encode(json value){return value;}
+}
+static int g_steamSettingsObserver=0;
+static struct {json snapshot(const ymcc::steamsession::Session&)const{return {};}} g_steamModeObserver;
+static std::atomic<bool> g_exitRequested=false;
+static struct {bool isolated=false;} g_aiFanMockSession;
+enum class PowerLifecycle { Ready };
+static std::atomic<PowerLifecycle> g_powerLifecycle=PowerLifecycle::Ready;
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto text=/* TEXT */;
+static auto directory=/* DIRECTORY */;
+static auto roots=/* ROOTS */;
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static bool retired(const auto& fn){try{fn();return false;}catch(const PowerWriteAdmissionRejected& error){return std::string_view(error.what())=="media-power-transition";}}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)return 2;
+    const fspath::path root=argv[1];fspath::create_directories(root);
+    const auto path=root/L"libraryfolders.vdf";
+    {std::ofstream out(path,std::ios::binary);out<<"fixture";if(!out)throw std::runtime_error("write fixture");}
+    fact.generation=7;fact.suspendSerial=2;fact.observedNotificationSequence=1;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const json firstScope=json::array({7,2,1});
+    const auto textArgs=[&](json scope){return json{{"path",W2U(path.wstring())},{"maxBytes",32},{"powerScope",scope}};};
+    const auto dirArgs=[&](json scope){return json{{"path",W2U(root.wstring())},{"powerScope",scope}};};
+    const auto rootArgs=[](json scope){return json{{"mask",1},{"powerScope",scope}};};
+    const auto oldText=ingress("fs.readTextFile",textArgs(firstScope));
+    const auto oldDir=ingress("fs.readDir",dirArgs(firstScope));
+    const auto oldRoots=ingress("steamInformation.get",rootArgs(firstScope));
+    revoke();
+    const bool refused=retired([&]{text(oldText);});
+    std::cout<<json{{"staleRefused",refused},{"filesystemEntries",paths}}.dump()<<'\n';
+    check(refused&&paths==0,"late text read performed disk work");
+    check(retired([&]{directory(oldDir);})&&paths==0,"late directory read performed disk work");
+    check(retired([&]{roots(oldRoots);})&&probes==0,"late root query reached the root producer");
+    const auto currentScope=[] {return json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence});};
+    auto forged=textArgs(firstScope);forged["_nativeMediaReadPower"]=oldText.at("_nativeMediaReadPower");
+    check(retired([&]{text(ingress("fs.readTextFile",forged));})&&paths==0,"forged stamp admitted stale text read");
+    fact.flags|=power::kNotificationPending;auto pending=ingress("fs.readDir",dirArgs(currentScope()));fact.flags&=~power::kNotificationPending;
+    check(retired([&]{directory(pending);})&&paths==0,"pending scope borrowed later Ready");
+    revokeOnPath=true;check(retired([&]{text(ingress("fs.readTextFile",textArgs(currentScope())));})&&paths==1,"text retirement escaped as success");
+    revokeOnPath=true;check(retired([&]{directory(ingress("fs.readDir",dirArgs(currentScope())));})&&paths==2,"directory retirement escaped as success");
+    revokeOnRoots=true;check(retired([&]{roots(ingress("steamInformation.get",rootArgs(currentScope())));})&&probes==1,"root retirement escaped as success");
+    check(text(ingress("fs.readTextFile",textArgs(currentScope())))=="fixture","current scoped text read cannot read a real file");
+    check(directory(ingress("fs.readDir",dirArgs(currentScope()))).at(0).at("name")=="libraryfolders.vdf","current scope cannot list real directory");
+    check(roots(ingress("steamInformation.get",rootArgs(currentScope()))).at("mask")==1&&probes==2,"current root query cannot use the existing producer");
+    auto forbidden=rootArgs(currentScope());forbidden["mask"]=3;
+    bool invalid=false;try{roots(ingress("steamInformation.get",forbidden));}catch(const std::runtime_error& e){invalid=std::string_view(e.what())=="Invalid Steam information query";}
+    check(invalid&&probes==2,"scoped root query grew into a Session query");
+    fact.flags|=power::kNotificationPending;
+    check(text(ingress("fs.readTextFile",{{"path",W2U(path.wstring())}}))=="fixture","ordinary filesystem read gained a media restriction");
+    check(directory(ingress("fs.readDir",{{"path",W2U(root.wstring())}})).size()==1,"ordinary directory read gained a media restriction");
+    check(roots(ingress("steamInformation.get",{{"mask",3}})).at("mask")==3&&probes==3,"ordinary Steam information query changed");
+    std::cout<<"PASS "<<checks<<" checks\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

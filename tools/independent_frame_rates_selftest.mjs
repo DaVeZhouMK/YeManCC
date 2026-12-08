@@ -391,6 +391,42 @@ custom={entries:{'a.exe':{enabled:true,ac:{cpuPreset:'turbo',tdpMax:25,fpsTarget
 await check('Dedicated FPS uses its own AC/DC map, never inherited profile FPS or global record',async()=>{game=A;mode='ac';source.value='ac';actual=110;resetTrace();assert(await limits.applyIndependentFrameRates());assert.equal(actual,85);assert.equal(prefs.rtss.frameRates.ac.fps,110);custom.entries['a.exe'].ac.fpsTarget=300;assert.equal((await limits.effectiveFrameRates()).pair.ac.fps,85)});
 await check('Disabling dedicated owner and game exit restore global values even in manual performance mode',async()=>{custom.entries['a.exe'].enabled=false;await limits.applyIndependentFrameRates();assert.equal(actual,110);custom.entries['a.exe'].enabled=true;await limits.applyIndependentFrameRates();game=null;await limits.applyIndependentFrameRates();assert.equal(actual,110)});
 await check('Read-only/unchanged FPS reconciliation does not reload RTSS',async()=>{resetTrace();assert(await limits.applyIndependentFrameRates());assert.deepEqual(trace.rtss,[]);assert.deepEqual(trace.targets,[])});
+await check('An explicit active edit resends the live cap even when Global already contains it',async()=>{
+ game=null;mode='ac';source.value='ac';actual=110;liveRtssLimit=120;resetTrace();
+ try{
+  await limits.saveGlobalFrameRate('ac',110);
+  assert.equal(liveRtssLimit,120,'saving the preference alone must not change live RTSS');
+  assert.deepEqual(trace.reloads,[]);
+  assert.equal(await limits.applyIndependentFrameRates(undefined,false,{side:'ac',dedicated:false}),true);
+  assert.equal(liveRtssLimit,110);
+  assert.deepEqual(trace.rtss,[],'a matching disk profile does not need rewriting');
+  assert.deepEqual(trace.reloads,[110]);
+  await limits.applyIndependentFrameRates();assert.deepEqual(trace.reloads,[110],'unchanged background reconciliation does not resend');
+ }finally{liveRtssLimit=null}
+});
+await check('A dedicated edit with a matching file still dispatches, and a failed dispatch stays owed',async()=>{
+ game=A;mode='ac';source.value='ac';actual=85;liveRtssLimit=120;resetTrace();failReload=true;
+ try{
+  await assert.rejects(limits.applyIndependentFrameRates(undefined,false,{side:'ac',dedicated:true}),/simulated-live-reload-failure/);
+  assert.equal(liveRtssLimit,120);
+  failReload=false;assert.equal(await limits.applyIndependentFrameRates(),true);
+  assert.equal(liveRtssLimit,85);assert.deepEqual(trace.rtss,[]);assert.deepEqual(trace.reloads,[85,85]);
+ }finally{game=null;failReload=false;liveRtssLimit=null;actual=110;}
+});
+await check('A saved target replaced before the explicit application is never acknowledged as the requested 96',async()=>{
+ const prior=prefs;game=null;mode='ac';source.value='ac';prefs={rtss:{frameRates:rates(95,60)}};actual=95;resetTrace();
+ try{
+  assert.equal(await limits.applyIndependentFrameRates(()=>true,false,{side:'ac',dedicated:false,fps:96}),false);
+  assert.deepEqual(trace.reloads,[]);assert.deepEqual(trace.rtss,[]);
+ }finally{prefs=prior;actual=110;}
+});
+await check('An explicit noncurrent bank or owner does not dispatch an unrelated cap',async()=>{
+ mode='ac';source.value='ac';actual=110;resetTrace();
+ assert.equal(await limits.applyIndependentFrameRates(undefined,false,{side:'dc',dedicated:false}),false);
+ game=A;
+ try{assert.equal(await limits.applyIndependentFrameRates(undefined,false,{side:'ac',dedicated:false}),false);assert.deepEqual(trace.reloads,[]);}
+ finally{game=null}
+});
 await check('Recording a noncurrent power-side value does not apply it to current output',async()=>{resetTrace();mode='ac';source.value='ac';await limits.saveGlobalFrameRate('dc',40);await limits.applyIndependentFrameRates();assert.equal(actual,110);assert.deepEqual(trace.rtss,[])});
 await check('Native power gate and uninitialized game policy defer hardware changes',async()=>{actual=10;phase='resuming';assert.equal(await limits.applyIndependentFrameRates(),false);assert.equal(actual,10);phase='ready';initialized=false;assert.equal(await limits.applyIndependentFrameRates(),false);initialized=true});
 await check('Unknown power status defers independent RTSS changes instead of defaulting to AC',async()=>{const before=actual;reliablePower=false;resetTrace();assert.equal(await limits.applyIndependentFrameRates(),false);assert.equal(actual,before);assert.deepEqual(trace.rtss,[]);reliablePower=true});

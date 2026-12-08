@@ -2,9 +2,9 @@
 Does not access live Steam, sleep Windows, resume games or create input devices.
 """
 from pathlib import Path
-import argparse,subprocess,re,json,uuid,importlib.util,sys
+import argparse,subprocess,re,json,uuid,importlib.util,sys,runpy
 sys.dont_write_bytecode=True
-p=argparse.ArgumentParser();p.add_argument('--output',type=Path,default=Path('../../Build/Validation/SleepSteamOnly-20261011'))
+p=argparse.ArgumentParser();p.add_argument('--output',help='Retain evidence in a fresh workspace directory; default cleans scratch')
 p.add_argument('--finish-evidence-only',action='store_true')
 p.add_argument('--command-busy-only',action='store_true')
 p.add_argument('--command-busy-case',choices=('basic','lifecycle','input','late'),default='basic')
@@ -30,7 +30,25 @@ if args.game_selection_cache_only and any((args.game_link_selection_only,args.sh
 if args.command_busy_only and any(value for key,value in vars(args).items() if key not in ('output','prepare_only','command_busy_only','command_busy_case')):
     p.error('--command-busy-only is mutually exclusive with existing selectors')
 if args.command_busy_case!='basic' and not args.command_busy_only:p.error('--command-busy-case requires --command-busy-only')
-out=args.output.resolve();out.mkdir(parents=True,exist_ok=True);root=Path.cwd()
+root=Path(__file__).resolve().parents[1]
+workspace=root.parents[2] if (root.parent.name.lower(),root.parents[1].name.lower())==('yemancc-source','mainline') else root
+scope=runpy.run_path(str(root/'tools/fixtures/sleep_residency/output_scope.py'))
+if args.prepare_only and args.output is None:
+    p.error('--prepare-only requires --output to retain generated sources')
+if args.output is None:
+    raise SystemExit(scope['run_ephemeral'](p,workspace,args,Path(__file__).resolve(),
+                                            'sleep-steam-',output_flag='--output'))
+out=scope['reserve_output'](p,workspace,args.output)
+node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+node_executable=str(node) if node.is_file() else 'node'
+
+
+def calibration_preamble():
+    vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
+    js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
+    return subprocess.check_output([node_executable,'--input-type=module','-e',js,str(vs)],
+                                   cwd=root,text=True,encoding='utf-8')
+
 def final_native_send_guard(transport):
     needle='        if (!current() || !process.current() || menuReadObsolete() || (admitAction && !admitAction())'
     if transport.count(needle)!=1:raise RuntimeError('nonunique final native guard')
@@ -66,6 +84,7 @@ if args.command_busy_only:
         ('native/steam_live_cdp.h','normalizedPath','@@NORMALIZED_PATH@@',r'^inline std::wstring normalizedPath\([\s\S]*?\)\s*\{',False),
         ('native/steam_live_cdp.h','ModeTransportWait','@@MODE_TRANSPORT_WAIT@@',r'^enum class ModeTransportWait\s*\{',True),
         ('native/steam_live_cdp.h','MenuBrowserReadWindow','@@MENU_READ_WINDOW@@',r'^struct MenuBrowserReadWindow\s*\{',True),
+        ('native/steam_live_cdp.h','isMenuGameBrowserRead','@@MENU_BROWSER_READ@@',r'^inline bool isMenuGameBrowserRead\([^\n]*\)\s*\{',False),
         ('native/steam_live_cdp.h','isHeldMenuBrowserRead','@@HELD_MENU_READ@@',r'^inline bool isHeldMenuBrowserRead\([^\n]*\)\s*\{',False),
         ('native/steam_live_cdp.h','isHeldMenuPopupActivation','@@HELD_MENU_POPUP@@',r'^inline bool isHeldMenuPopupActivation\([^\n]*\)\s*\{',False),
         ('native/steam_live_cdp.h','runOwned','@@RUN_OWNED@@',r'^template<class Source>\s*\ninline Json runOwned\([\s\S]*?\)\s*\{',False),
@@ -92,11 +111,16 @@ if args.command_busy_only:
         print(json.dumps(dict(status='PREPARED_ONLY',source=str(source),selection='command-busy-only',businessExecuted=False)))
         raise SystemExit(0)
     exe=out/'sleep_steam_only_selftest.exe'
-    compile_result=subprocess.run(['cl','/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W3','/I'+str(root/'native'),'/I'+str(root/'deps/json'),'/sourceDependencies',str(out/'dependencies.json'),str(source),'/Fo'+str(out/'sleep_steam_only_selftest.obj'),'/Fe'+str(exe),'/link','/INCREMENTAL:NO','/VERBOSE:LIB','advapi32.lib'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    compile_cmd=out/'compile-steam-command.cmd'
+    compiler_args=['cl','/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W3','/I'+str(root/'native'),
+                   '/I'+str(root/'deps/json'),'/sourceDependencies',str(out/'dependencies.json'),str(source),
+                   '/Fo'+str(out/'sleep_steam_only_selftest.obj'),'/Fe'+str(exe),'/link','/INCREMENTAL:NO','/VERBOSE:LIB','advapi32.lib']
+    compile_cmd.write_text(calibration_preamble()+subprocess.list2cmdline(compiler_args)+'\n',encoding='ascii')
+    compile_result=subprocess.run(['cmd.exe','/d','/c',str(compile_cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     with(out/'sleep-command-compile.log').open('xb')as target:target.write(compile_result.stdout)
     print(compile_result.stdout.decode('utf-8',errors='replace'))
     if compile_result.returncode:raise SystemExit(compile_result.returncode)
-    native_result=subprocess.run([str(exe),dict(basic='command-busy-only',lifecycle='command-lifecycle-boundaries',input='command-input-only',late='command-late-only')[args.command_busy_case]],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    native_result=subprocess.run([str(exe),dict(basic='command-busy-only',lifecycle='command-lifecycle-boundaries',input='command-input-only',late='command-late-only')[args.command_busy_case]],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     with(out/'sleep-command-native.json').open('x',encoding='utf-8')as target:json.dump(dict(returnCode=native_result.returncode,stdoutBytes=len(native_result.stdout),stderrBytes=len(native_result.stderr)),target)
     with(out/'sleep-command-native.stdout.log').open('xb')as target:target.write(native_result.stdout)
     with(out/'sleep-command-native.stderr.log').open('xb')as target:target.write(native_result.stderr)
@@ -135,6 +159,8 @@ observer_source=(root/'native/steam_session_observer.h').read_text('utf-8-sig').
 same_identity_epoch=queue_module.extract(observer_source,r'^[ \t]*bool\s+sameIdentityEpoch\s*\([^;{}]*\)\s*const\s*\{')[0]
 same_identity_epoch=queue_module.extract(observer_source,r'^[ \t]*static bool matchesEpoch\s*\([^;{}]*\)\s*noexcept\s*\{')[0]+'\n'+same_identity_epoch
 main=(root/'native/main.cpp').read_text('utf-8-sig')
+rule_matchers='\n'.join(queue_module.extract(main,r'^static bool '+name+r'\([^;{}]*\)\s*\{')[0]
+                        for name in ('sgNamePatternMatches','sgNameExcludedBy'))
 group_diagnostic=queue_module.extract(main,r'^struct NativeSteamOriginalRoleReadDiagnostic\s*\{',True)[0]
 rule_owner_functions='\n'.join(queue_module.extract(main,r'^static\s+[^;{}]*?\b'+name+r'\s*\([^;{}]*\)\s*(?:noexcept\s*)?\{')[0] for name in (
     'nativeQualifyOriginalGameRules','nativeBindOriginalGameRulesLocked','nativeContinueOriginalGameRulesLocked'))
@@ -529,6 +555,7 @@ cpp=r'''
 #include "sleep_recovery_diagnostics.h"
 #include "sleep_steam_tracking.h"
 #include "monitor_identity.h"
+#include "game_rule_literal.h"
 #include "sleep_steam_preferences.h"
 using json=nlohmann::json;namespace fspath=std::filesystem;
 std::wstring SG_DIR,SG_SLEEP_LEASE_DIR,steamRoot;
@@ -626,7 +653,7 @@ NativeNameIdentity nativeNameIdentityVerdict(const std::wstring& name,const std:
 __WS_CONSTANTS__
 std::vector<std::wstring> sgExcludes(){return captureExcludes;}
 std::vector<std::wstring> sgGameWhitelist(){return captureWhitelist;}
-bool sgNameExcludedBy(const std::wstring& name,const std::vector<std::wstring>& list){return std::find(list.begin(),list.end(),name)!=list.end();}
+__RULE_MATCHERS__
 bool nativeMonitorExcluded(const std::wstring& name){return name==L"redengineerrorreporter"||name==L"steamwebhelper";}
 BOOL fakeSessionId(DWORD pid,DWORD* out){++fixtureWindowsQueries;if(captureSessionQueryFails)return FALSE;*out=captureForeignSessionPids.count(pid)?2:1;return TRUE;}
 
@@ -3330,7 +3357,7 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
  std::cout<<"Steam-only production-header selftest: "<<passed<<" groups PASS\n";
 }
 '''.replace('__GAME_SELECTION_CACHE_ONLY__','true' if args.game_selection_cache_only else 'false').replace('__GAME_LINK_SELECTION_ONLY__','true' if args.game_link_selection_only else 'false').replace('__VALVE_SNAPSHOT__',valve_snapshot).replace('__VALVE_SELECTION__',valve_selection).replace('__INITIAL_BINDING_GATE__',initial_binding_gate).replace('__SAME_IDENTITY_EPOCH__',same_identity_epoch).replace('__SHARED_ACCOUNT_ONLY__','true' if args.shared_account_only else 'false').replace('__ORIGINAL_RECOVERY_EVENTS__',queue_consumer).replace('__WAKE_ADMISSION_ONLY__','true' if args.wake_admission_only else 'false').replace('__CAPTURE_BUDGET_ONLY__','true' if args.capture_budget_only else 'false').replace('__COORDINATOR_COST_ONLY__','true' if args.coordinator_cost_only else 'false').replace('__LINK_DENSE_SEAM__',link_dense_seam).replace('__STEAM_LOG_SOURCE_PORT__',steam_log_source_port).replace('__FRESH_SOURCE_PORT__',fresh_source_port).replace('__CAPTURE_BUDGET_BASELINE__','true' if args.expect_capture_budget_rejected else 'false').replace('__TAIL__',tail).replace('__ONE_PID__',one_pid).replace('__WS_CONSTANTS__',ws_constants).replace('__LIVE_WRAPPER__',live_wrapper).replace('__PREDISPATCH_GUARD__',cancel_guard).replace('__PREDISPATCH_BASELINE__','true' if args.expect_native_predispatch_blocked else 'false').replace('__FIELD_PREDISPATCH_ELAPSED__',str(field_predispatch['terminalElapsedMs'])).replace('__DELAYED_WINDOW_BASELINE__','1' if args.expect_delayed_window_blocked else '0').replace('__NATIVE_PRIMARY_BASELINE__','true' if args.expect_native_primary_old_target else 'false').replace('__FINISH_EVIDENCE_ONLY__','true' if args.finish_evidence_only else 'false')
-cpp=cpp.replace('__STEAM_TRANSPORT_HELPERS__',transport_helpers).replace('__STEAM_TRANSPORT_OWNED__',transport_owned).replace('__RULE_OWNER_FUNCTIONS__',rule_owner_functions).replace('__GROUP_DIAGNOSTIC__',group_diagnostic).replace('__GROUP_FUNCTION__',group_function).replace('__TRACKER_SOURCE_PORTS__',tracker_source_ports)
+cpp=cpp.replace('__RULE_MATCHERS__',rule_matchers).replace('__STEAM_TRANSPORT_HELPERS__',transport_helpers).replace('__STEAM_TRANSPORT_OWNED__',transport_owned).replace('__RULE_OWNER_FUNCTIONS__',rule_owner_functions).replace('__GROUP_DIAGNOSTIC__',group_diagnostic).replace('__GROUP_FUNCTION__',group_function).replace('__TRACKER_SOURCE_PORTS__',tracker_source_ports)
 cpp=cpp.replace('__STEAM_LIFECYCLE_PROJECTION__',steam_lifecycle_projection,1)
 fixture_start=cpp.index('static auto fixtureNativeWake()')
 fixture_cases=cpp[fixture_start:]
@@ -3352,17 +3379,16 @@ def copy_native_includes(text,parent=Path()):
         target.write_bytes(data)
 copy_native_includes(cpp)
 observer_js='import fs from "node:fs";import {steamSessionObserverPublication} from "./tools/fixtures/steam_session_observer_publication.mjs";const p=steamSessionObserverPublication(fs.readFileSync(process.argv[1]));fs.writeFileSync(process.argv[2],p.bytes);delete p.bytes;process.stdout.write(JSON.stringify(p));'
-publication=subprocess.check_output(['node','--input-type=module','-e',observer_js,str(fixture_headers/'steam_session_observer.h'),str(fixture_headers/'steam_session_observer.h')])
+publication=subprocess.check_output([node_executable,'--input-type=module','-e',observer_js,str(fixture_headers/'steam_session_observer.h'),str(fixture_headers/'steam_session_observer.h')],cwd=root)
 (out/'observer-publication.json').write_bytes(publication)
 source=out/'sleep_steam_only_selftest.cpp';source.write_text(re.sub(r'(^\s*#include ")([^"\n]+)(")',lambda m:m[1]+('native/' if (fixture_headers/m[2]).is_file() else '')+m[2]+m[3],cpp,flags=re.M),'utf-8')
 if args.prepare_only:
     print(json.dumps({'status':'PREPARED_ONLY','source':str(source),'selection':'game-selection-cache-only' if args.game_selection_cache_only else 'game-link-selection-only' if args.game_link_selection_only else 'shared-account-only' if args.shared_account_only else 'existing','businessExecuted':False}))
     raise SystemExit(0)
-vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat');exe=out/'sleep_steam_only_selftest.exe';fixtureDir=out/("owned-SleepSteamOnly-20261011-fixture-"+uuid.uuid4().hex[:12])
+exe=out/'sleep_steam_only_selftest.exe';fixtureDir=out/("owned-SleepSteamOnly-20261011-fixture-"+uuid.uuid4().hex[:12])
 cmd=out/'run-steam-only.cmd'
-toolchain_js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
-toolchain_prefix=subprocess.check_output(['node','--input-type=module','-e',toolchain_js,str(vs)],text=True,encoding='utf-8')
+toolchain_prefix=calibration_preamble()
 cmd.write_text(toolchain_prefix+f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{source}" /I"{root / "native"}" /I"{root / "deps/json"}" /Fo"{out / "sleep_steam_only_selftest.obj"}" /Fe"{exe}" /link advapi32.lib\r\nif errorlevel 1 exit /b 1\r\n"{exe}" "{fixtureDir}" "{root / "tools/fixtures/sleep_steam_tmnt_gameprocess_20261011.txt"}" "{root / "tools/fixtures/sleep_steam_msi_2077_wake_20261011.json"}" "{root / "tools/fixtures/sleep_steam_msi_2077_s4_s0_20261011.json"}" "{root / "tools/fixtures/sleep_steam_msi_2077_r23_073143_20261012.json"}" "{root / "tools/fixtures/sleep_steam_msi_wrong_target_213819.json"}" "{root / "tools/fixtures/sleep_steam_rog_r25_014614_20261013.json"}" "{root / "tools/fixtures/sleep_steam_msi_tmnt_r31_delayed_window_023942.json"}"\r\n',encoding='ascii')
-res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 (out/'sleep-steam-only-selftest.log').write_bytes(res.stdout);print(res.stdout.decode('utf-8',errors='replace'));print('nativeReturn',res.returncode)
 raise SystemExit(res.returncode)

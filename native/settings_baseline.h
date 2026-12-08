@@ -212,6 +212,19 @@ inline bool monitorEditorWriteMatches(const Json& disk, const Json& baseline, co
     if (!next.is_object() || before == next) return false;
     for (const auto* key : {"output", "ymccCarrier", "ymccTemplate", "ymccTemplateRevision"})
         if (field(live, key) != field(before, key)) return false;
+    // A passive gamepad drag consumes the entire prior position and the
+    // active drag permission, even if its edit changed only one coordinate.
+    if (field(before, "gamepadStatusPosition") != field(next, "gamepadStatusPosition")) {
+        const auto bankName = field(before, "ymccTemplate") == "A" ? "A" : "B";
+        const auto locked = [&](const Json& preferences) {
+            const auto& flat = field(preferences, "ymcc");
+            const auto& appearance = flat.is_null() ? field(field(preferences, "ymccTemplates"), bankName) : flat;
+            return field(appearance, "dragLocked") == true;
+        };
+        if (field(before, "gamepadStatusEnabled") != true || field(live, "gamepadStatusEnabled") != true ||
+            locked(before) || locked(live) ||
+            field(live, "gamepadStatusPosition") != field(before, "gamepadStatusPosition")) return false;
+    }
     // Switching/resetting consumes both banks, not just the changed leaves.
     for (const auto* key : {"ymccTemplate", "ymccTemplateRevision", "ymccTemplateResets"})
         if (field(before, key) != field(next, key)) return live == before;

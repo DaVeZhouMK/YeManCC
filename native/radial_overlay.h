@@ -23,6 +23,7 @@ struct Config {
  screeninput::Runtime* inputRuntime=nullptr;HWND anchor=nullptr;std::function<void(bool)> visibility;
  std::function<int()> hapticStrength;
  std::function<void(std::wstring_view)> keyFeedback;
+ std::function<bool()> powerCurrent{};
 };
 class Overlay {
 #ifdef YMCC_RADIAL_NATIVE_TEST
@@ -46,9 +47,10 @@ class Overlay {
  };
  Config config;ComPtr<ICoreWebView2Environment> environment;std::shared_ptr<State> current;int nextId=1;
  bool owns(const std::shared_ptr<State>& s)const{return current==s&&!s->closed;}
+ bool permitted()const{return !config.powerCurrent||config.powerCurrent();}
  void send(const std::shared_ptr<State>& s,const std::string& event,const Json& data){if(owns(s)&&s->view)s->view->PostWebMessageAsJson(wide(Json{{"event",event},{"data",data}}.dump()).c_str());}
  void feedbackOpen(const std::shared_ptr<State>& s){
-  if(!s->feedbackOpened&&s->ready&&s->feedbackPresented&&s->feedbackRegions&&!s->closing&&
+  if(!s->feedbackOpened&&s->ready&&s->feedbackPresented&&s->feedbackRegions&&!s->closing&&permitted()&&
      IsWindowVisible(s->window)&&IsWindowVisible(s->inputWindow)){
    s->feedbackOpened=true;if(config.keyFeedback)config.keyFeedback(L"OpenSideMenu");
   }
@@ -98,7 +100,7 @@ class Overlay {
   return DefWindowProcW(h,m,w,l);
  }
  static void pointer(HWND,const screeninput::Event& e,void* ctx){
-  auto* raw=static_cast<State*>(ctx);if(!raw||!raw->owner||raw->closed)return;auto s=raw->owner->current;if(!s||s.get()!=raw||!s->ready||s->closing)return;
+  auto* raw=static_cast<State*>(ctx);if(!raw||!raw->owner||raw->closed)return;auto s=raw->owner->current;if(!s||s.get()!=raw||!s->ready||s->closing||!raw->owner->permitted())return;
   if(!e.cancelled&&(e.phase==screeninput::Phase::Down||e.phase==screeninput::Phase::Move)){
    s->control=State::Control::Pointer;s->claimX=s->previousX;s->claimY=s->previousY;s->stickWasNeutral=std::hypot(s->previousX,s->previousY)<.26f;
   }
@@ -118,17 +120,19 @@ class Overlay {
   if(s->closing)return;
   HRGN joined=makeInputRegion(polygons,s->scale);
   if(!SetWindowRgn(s->inputWindow,joined,FALSE)){DeleteObject(joined);throw std::runtime_error("Wheel input region failed");}
+  if(!owns(s)||!permitted())throw std::runtime_error("Wheel power was revoked");
   if(!s->input.hasContacts()&&!s->input.sync())throw std::runtime_error("Wheel input sync failed");
+  if(!owns(s)||!permitted())throw std::runtime_error("Wheel power was revoked");
   ShowWindow(s->inputWindow,SW_SHOWNOACTIVATE);
   s->feedbackRegions=true;feedbackOpen(s);
  }
  void receive(const std::shared_ptr<State>& s,ICoreWebView2WebMessageReceivedEventArgs* args){
   if(!owns(s))return;LPWSTR source=nullptr,raw=nullptr;if(FAILED(args->get_Source(&source))||!source)return;
   bool valid=std::wstring(source)==wide(s->url);CoTaskMemFree(source);if(!valid)return;
-  if(FAILED(args->get_WebMessageAsJson(&raw))||!raw)return;std::wstring text(raw);CoTaskMemFree(raw);if(text.size()>65536)return;
+  if(FAILED(args->get_WebMessageAsJson(&raw))||!raw)return;std::wstring text(raw);CoTaskMemFree(raw);if(text.size()>65536||!owns(s))return;
   Json response;try{const auto request=Json::parse(utf8(text));
    if(const auto event=request.find("event");event!=request.end()&&(*event=="keyFeedback.radialShown"||*event=="keyFeedback.radialPage"||*event=="keyFeedback.radialAction")){
-    const auto d=request.find("data");if(d==request.end()||!d->is_object()||!s->ready||s->closing||
+    const auto d=request.find("data");if(d==request.end()||!d->is_object()||!s->ready||s->closing||!permitted()||
       d->value("wheelId",0)!=s->id||d->value("nonce",std::string{})!=s->nonce)return;
     if(*event=="keyFeedback.radialShown"){s->feedbackPresented=true;feedbackOpen(s);}
     else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){
@@ -141,8 +145,8 @@ class Overlay {
    }
    response["id"]=request.value("id",-1);const auto a=request.value("args",Json::object());const auto cmd=request.value("cmd",std::string{});
    if(a.value("wheelId",0)!=s->id||a.value("nonce",std::string{})!=s->nonce)throw std::runtime_error("Wheel owner mismatch");
-   if(s->closing&&cmd!="radial.close"&&cmd!="radial.transition.complete")throw std::runtime_error("Wheel is closing");
-   if(cmd=="radial.ready"){s->ready=true;response["result"]={{"id",s->id},{"nonce",s->nonce}};send(s,"radial.frame",s->payload);if(config.visibility)config.visibility(true);ShowWindow(s->window,SW_SHOWNOACTIVATE);}
+   if((s->closing||!permitted())&&cmd!="radial.close"&&cmd!="radial.transition.complete")throw std::runtime_error("Wheel is closing or power was revoked");
+   if(cmd=="radial.ready"){s->ready=true;response["result"]={{"id",s->id},{"nonce",s->nonce}};send(s,"radial.frame",s->payload);if(!owns(s)||!permitted())throw std::runtime_error("Wheel power was revoked");if(config.visibility)config.visibility(true);if(owns(s)&&permitted())ShowWindow(s->window,SW_SHOWNOACTIVATE);}
    else if(cmd=="radial.regions"){region(s,a.at("polygons"));response["result"]=true;}
    else if(cmd=="radial.intent"){
     const auto intent=a.value("intent",Json::object());if(!intent.is_object()||intent.dump().size()>2048)throw std::runtime_error("Invalid wheel intent");
@@ -172,9 +176,9 @@ class Overlay {
  }
 public:
  void initialize(ICoreWebView2Environment* env,Config c){environment=env;config=std::move(c);}
- bool active()const{return current&&!current->closed;}
+ bool active()const{return static_cast<bool>(current);}
  Json create(const std::string& nonce,const Json& payload,const std::string& source,int x=0,int y=0){
-  if(active())throw std::runtime_error("A wheel already owns input");if(!environment||!config.serve||!config.inputRuntime||!desktophud::tokenValid(nonce))throw std::runtime_error("Wheel runtime unavailable");
+  if(current)throw std::runtime_error("A wheel already owns input");if(!permitted())throw std::runtime_error("Wheel power was revoked");if(!environment||!config.serve||!config.inputRuntime||!desktophud::tokenValid(nonce))throw std::runtime_error("Wheel runtime unavailable");
   auto s=std::make_shared<State>();s->owner=this;s->nonce=nonce;s->id=nextId++;s->payload=payload;s->deadline=GetTickCount64()+12000;
   const bool pointAnchored=source=="monitor";
   const POINT anchor{x,y};const auto monitor=pointAnchored?MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST):MonitorFromWindow(config.anchor,MONITOR_DEFAULTTOPRIMARY);
@@ -192,26 +196,29 @@ public:
   wc.lpfnWndProc=inputProc;wc.lpszClassName=L"YMCC_RadialInput";RegisterClassW(&wc);
   s->inputWindow=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,L"",WS_POPUP,left,top,width,height,nullptr,nullptr,wc.hInstance,nullptr);
   if(!s->inputWindow||!s->input.attach(*config.inputRuntime,s->inputWindow,10,pointer,s.get(),true,true)){close(s->id,nonce,"input-unavailable");throw std::runtime_error("Wheel touch input unavailable");}
-  if(config.ownership)config.ownership(true);SetTimer(s->window,expireTimer,1000,nullptr);
+  if(!permitted()){close(s->id,nonce,"power-revoked");throw std::runtime_error("Wheel power was revoked");}
+  if(config.ownership)config.ownership(true);
+  if(!owns(s)||!permitted()){close(s->id,nonce,"power-revoked");throw std::runtime_error("Wheel power was revoked");}
+  SetTimer(s->window,expireTimer,1000,nullptr);
   ComPtr<ICoreWebView2Environment3> env3;if(FAILED(environment.As(&env3))){close(s->id,nonce,"composition-unavailable");throw std::runtime_error("Wheel composition unavailable");}
   const HRESULT hr=env3->CreateCoreWebView2CompositionController(s->window,Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>([this,s](HRESULT hr,ICoreWebView2CompositionController* composition)->HRESULT{
    ComPtr<ICoreWebView2Controller> controller;if(composition)composition->QueryInterface(IID_PPV_ARGS(&controller));if(!owns(s)){if(controller)controller->Close();return S_OK;}
-   const auto failure=[&]{PostMessageW(s->window,closeMessage,0,0);return S_OK;};if(FAILED(hr)||!controller)return failure();s->controller=controller;s->composition=composition;
+   const auto failure=[&]{PostMessageW(s->window,closeMessage,0,0);return S_OK;};if(FAILED(hr)||!controller)return failure();if(!permitted()){controller->Close();return failure();}s->controller=controller;s->composition=composition;
    if(FAILED(DCompositionCreateDevice(nullptr,IID_PPV_ARGS(&s->device)))||FAILED(s->device->CreateTargetForHwnd(s->window,TRUE,&s->target))||FAILED(s->device->CreateVisual(&s->visual))||FAILED(s->target->SetRoot(s->visual.Get()))||FAILED(composition->put_RootVisualTarget(s->visual.Get()))||FAILED(s->device->Commit()))return failure();
    if(FAILED(controller->get_CoreWebView2(&s->view))||!s->view)return failure();RECT bounds{};GetClientRect(s->window,&bounds);controller->put_Bounds(bounds);
-   ComPtr<ICoreWebView2Controller2> c2;ComPtr<ICoreWebView2Controller3> c3;if(FAILED(controller.As(&c2))||FAILED(controller.As(&c3))||FAILED(c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{0,0,0,0}))||FAILED(c3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS))||FAILED(c3->put_ShouldDetectMonitorScaleChanges(FALSE))||FAILED(c3->put_RasterizationScale(1.0))||!config.serve(s->view.Get()))return failure();
+   ComPtr<ICoreWebView2Controller2> c2;ComPtr<ICoreWebView2Controller3> c3;if(FAILED(controller.As(&c2))||FAILED(controller.As(&c3))||FAILED(c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{0,0,0,0}))||FAILED(c3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS))||FAILED(c3->put_ShouldDetectMonitorScaleChanges(FALSE))||FAILED(c3->put_RasterizationScale(1.0))||!owns(s)||!permitted()||!config.serve(s->view.Get())||!owns(s)||!permitted())return failure();
    ComPtr<ICoreWebView2Settings> settings;s->view->get_Settings(&settings);settings->put_AreDefaultContextMenusEnabled(FALSE);settings->put_AreDevToolsEnabled(FALSE);settings->put_IsZoomControlEnabled(FALSE);controller->put_ZoomFactor(1);controller->put_IsVisible(TRUE);
    EventRegistrationToken token{};s->view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>([this,s](ICoreWebView2*,ICoreWebView2WebMessageReceivedEventArgs*a)->HRESULT{receive(s,a);return S_OK;}).Get(),&token);
    s->view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([s](ICoreWebView2*,ICoreWebView2NavigationStartingEventArgs*a)->HRESULT{LPWSTR uri=nullptr;if(SUCCEEDED(a->get_Uri(&uri))&&uri){const bool valid=std::wstring(uri)==wide(s->url);CoTaskMemFree(uri);if(!valid)a->put_Cancel(TRUE);}return S_OK;}).Get(),&token);
    s->view->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>([s](ICoreWebView2*,ICoreWebView2ProcessFailedEventArgs*)->HRESULT{if(s->window)PostMessageW(s->window,closeMessage,0,0);return S_OK;}).Get(),&token);
-   if(FAILED(s->view->Navigate(wide(s->url).c_str())))return failure();return S_OK;
+   if(!owns(s)||!permitted()||FAILED(s->view->Navigate(wide(s->url).c_str())))return failure();return S_OK;
   }).Get());
   if(FAILED(hr)){close(s->id,nonce,"create-failed");throw std::runtime_error("Wheel renderer creation failed");}return {{"id",s->id},{"nonce",s->nonce},{"rect",{{"left",left},{"top",top},{"width",width},{"height",height}}}};
  }
- bool update(int id,const std::string& nonce,const Json& payload){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;const auto origin=s->payload.value("transitionOrigin",Json::object()),transition=s->payload.value("transition",Json::object());if(s->closing)return false;s->payload=payload;s->payload["transitionOrigin"]=origin;s->payload["transition"]=transition;if(s->ready)send(s,"radial.frame",s->payload);return true;}
- bool renew(int id,const std::string& nonce){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;s->deadline=GetTickCount64()+7000;return true;}
+ bool update(int id,const std::string& nonce,const Json& payload){auto s=current;if(!s||s->id!=id||s->nonce!=nonce||!permitted())return false;const auto origin=s->payload.value("transitionOrigin",Json::object()),transition=s->payload.value("transition",Json::object());if(s->closing)return false;s->payload=payload;s->payload["transitionOrigin"]=origin;s->payload["transition"]=transition;if(s->ready)send(s,"radial.frame",s->payload);return true;}
+ bool renew(int id,const std::string& nonce){auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing||!permitted())return false;s->deadline=GetTickCount64()+7000;return true;}
  bool result(int id,const std::string& nonce,const Json& result){
-  auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing)return false;
+  auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing||!permitted())return false;
   const auto request=result.find("requestId");
   const auto fieldIs=[&](const char* key,const auto& expected){const auto value=result.find(key);return value!=result.end()&&*value==expected;};
   const bool feedbackOnly=fieldIs("feedbackOnly",true);
@@ -254,7 +261,7 @@ public:
   if(feedbackOnly)return false;
   send(s,"radial.result",result);return true;
  }
- void pad(float lx,float ly,WORD buttons,BYTE lt,BYTE rt,ULONGLONG now){auto s=current;if(!s||!s->ready||s->closing)return;
+ void pad(float lx,float ly,WORD buttons,BYTE lt,BYTE rt,ULONGLONG now){auto s=current;if(!s||!s->ready||s->closing||!permitted())return;
   const auto magnitude=std::hypot(lx,ly),oldMagnitude=std::hypot(s->previousX,s->previousY);
   const bool changed=lx!=s->previousX||ly!=s->previousY;
   s->previousX=lx;s->previousY=ly;
@@ -303,6 +310,7 @@ public:
 
  bool dismiss(int id,const std::string& nonce,bool userInitiated=false){
   auto s=current;if(!s)return true;if(s->id!=id||s->nonce!=nonce)return false;
+  if(!permitted())return close(id,nonce,"power-revoked");
   if(s->closing)return true;if(!s->ready)return close(id,nonce,"close-before-ready");
   s->closing=true;s->touchFeedback.cancel();s->input.cancel();if(s->inputWindow)ShowWindow(s->inputWindow,SW_HIDE);
   if(userInitiated&&s->feedbackOpened&&config.keyFeedback)config.keyFeedback(L"CloseSideMenu");
@@ -313,7 +321,7 @@ public:
   return true;
  }
  bool close(int id,const std::string& nonce,const std::string& reason="close"){
-  auto s=current;if(!s)return true;if(s->id!=id||s->nonce!=nonce)return false;s->closed=true;s->touchFeedback.cancel();
+  auto s=current;if(!s)return true;if(s->id!=id||s->nonce!=nonce)return false;if(s->closed)return true;s->closed=true;s->touchFeedback.cancel();
   s->input.cancel();s->input.close();if(s->inputWindow)DestroyWindow(s->inputWindow);s->inputWindow=nullptr;
   if(config.haptic)config.haptic(false,false);if(config.ownership)config.ownership(false);if(config.visibility)config.visibility(false);
   if(s->window){KillTimer(s->window,expireTimer);KillTimer(s->window,transitionTimer);ShowWindow(s->window,SW_HIDE);}if(s->controller)s->controller->Close();

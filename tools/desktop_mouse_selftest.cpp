@@ -244,6 +244,13 @@ int main(int argc,char** argv){
                 (path==r+L"\\stardock\\start11\\start11_64.exe"||path==r+L"\\stardock\\start11\\start11.exe");};
             const bool old=(shell&&path.ends_with(L"\\startmenuexperiencehost.exe"))||oldStart11(root)||oldStart11(x86);
             verify(startMenuPointerSurface(path,shell,root,x86)==old,"Start menu path comparison matches original");
+            int rootsRead=0;
+            const bool withRoots=ymcc::mousePolicy::startMenuPointerSurfaceWithRoots(path,shell,[&]{
+                ++rootsRead;return std::pair{std::wstring_view(root),std::wstring_view(x86)};
+            });
+            const bool requireRoots=!(shell&&path.ends_with(L"\\startmenuexperiencehost.exe"))&&
+                (path.ends_with(L"\\stardock\\start11\\start11_64.exe")||path.ends_with(L"\\stardock\\start11\\start11.exe"));
+            verify(withRoots==old&&rootsRead==int(requireRoots),"Start11 resolves roots once after suffix admission only");
         }
     }
 
@@ -318,6 +325,30 @@ int main(int argc,char** argv){
     verify(!noGame.current(99,11,21,31)&&!noGame.current(30100,11,21,31),"future and expired observations fail closed");
     verify(!noGame.current(100,12,21,31)&&!noGame.current(100,11,22,31)&&!noGame.current(100,11,21,32),
         "rules, power and inventory independently revoke game absence");
+    {
+        using namespace ymcc::gameApplications;
+        const auto& catalog=gameLibraries();
+        verify(std::equal(catalog.begin(),catalog.end(),kGameLibraryRules.begin(),kGameLibraryRules.end()),
+            "library catalog order and values remain unchanged for non-Auto consumers");
+        const auto compare=[&](std::wstring_view name){
+            const bool legacy=std::any_of(catalog.begin(),catalog.end(),[&](const auto& rule){return patternMatches(name,rule);});
+            verify(matchesGameLibraryName(name)==legacy,"indexed game library agrees with the linear matcher");
+        };
+        for(const auto& name:catalog){
+            compare(name);compare(name+L".exe");compare(L"?"+name);compare(L"*"+name);
+            for(std::size_t n=0;n<name.size();++n){
+                auto changed=name;changed[n]=L'X';compare(changed);
+                compare(std::wstring_view(name).substr(0,n));
+            }
+        }
+        compare(L"");compare(L"STEAM");compare(L"ordinary-browser");compare(L"äbc");
+        constexpr auto patternCatalog=std::to_array<std::wstring_view>({L"steam",L"launch-*",L"s?ell",L"",L"*helper"});
+        constexpr auto patternIndex=makeGameLibraryIndex(patternCatalog);
+        for(const std::wstring_view name:{L"",L"steam",L"ste",L"launch-",L"launch-game",L"launch",L"shell",L"sXell",L"sell",L"webhelper",L"helperx"}){
+            const auto expected=std::any_of(patternCatalog.begin(),patternCatalog.end(),[&](auto rule){return patternMatches(name,rule);});
+            verify(matchesIndexedGameLibraryName(name,patternIndex)==expected,"index keeps wildcard and literal rules equivalent");
+        }
+    }
     const std::wstring title=L"c:\\games\\title.exe";
     GameContextRules target;
     target.targetPid=40;target.targetCreated=500;target.targetPath=L"C:\\GAMES\\Title.EXE";target.observation="selected";
@@ -364,8 +395,9 @@ int main(int argc,char** argv){
         const auto blocked=applyAutoOverrides(explorer,L"c:\\windows\\explorer.exe",mouseRules);
         verify(!decide(Mode::Auto,blocked).on&&decide(Mode::On,blocked).on!=builtin,
             "Auto obeys the mouse blacklist and manual YMCC keeps its blacklist boundary");
-        auto steam=shell;steam.desktop=steam.explorer=false;steam.foregroundImage="c:\\steam\\steam.exe";
-        const auto platform=classifyApplications(steam,L"c:\\steam\\steam.exe",target);
+        auto steamForeground=shell;steamForeground.desktop=steamForeground.explorer=false;
+        steamForeground.foregroundImage="c:\\steam\\steam.exe";
+        const auto platform=classifyApplications(steamForeground,L"c:\\steam\\steam.exe",target);
         verify(platform.gameLibrary&&!decide(Mode::Auto,platform).on&&!decide(Mode::On,platform).on,
             "confirmed platform yields in both modes");
         for(auto policy:{Mode::Auto,Mode::On}){

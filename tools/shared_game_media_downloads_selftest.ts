@@ -137,12 +137,16 @@ async function publicMediaPowerCases():Promise<void>{
    }else if(name==='late-failure'){
     hold=false;await publish({publicationRevision:2,observedNotificationSequence:2,suspendSerial:8});
     assert.equal(downloads,before+1,'new suspend scope must replace the read that will fail late');
-   }else {hold=false;await publish({publicationRevision:2,observedNotificationSequence:2});assert.equal(downloads,before,'notification sequence alone must preserve a healthy status read');}
+   }else {hold=false;await publish({publicationRevision:2,observedNotificationSequence:2});assert.equal(downloads,before,'a sequence-only notice retains the old transport deadline without accepting its result');}
    if(name==='startup-sequence'){assert.equal(timers.size,1,'one original startup observation timer');assert.equal([...timers.values()][0].at,startupDue,'sequence change moved the original startup deadline');}
    assert.equal(calls.filter(x=>x.command==='gameMedia.background'&&!x.args.recheck).length,writes,'power observation must not replay background policy writes');
-   if(!['metadata-only','stop'].includes(name))assert.equal(owner.state.completed,2,'current read must publish before old return');
+   if(!['metadata-only','stop','sequence-held-read'].includes(name))assert.equal(owner.state.completed,2,'current read must publish before old return');
    for(const held of holds.splice(0)){if(name==='late-failure')held.reject(Error('retired read failed'));else held.resolve({statusRevision:99,enabled:true,phase:'downloading',completed:name==='sequence-held-read'?3:99});}await flush();
-   if(!['metadata-only','stop'].includes(name))assert.equal(owner.state.completed,name==='sequence-held-read'?3:2,'healthy read must publish, and retired replies must not overwrite current state');
+      if(!['metadata-only','stop'].includes(name))assert.equal(owner.state.completed,2,'new read publishes and retired return never overwrites it');
+   if(name==='sequence-held-read'){
+    assert.equal(downloads,before+1,'one current follow-up replaces the settled stale read');
+    assert.deepEqual(calls.filter(x=>x.command==='gameMedia.downloads').map(x=>x.args.powerScope),[[100,7,1],[100,7,2]]);
+   }
    if(name==='held-recheck'){await owner.recheck();assert.equal(rechecks,2,'new explicit recheck must not retain previous checking promise');}
    results.push({name,passed:true,downloads,rechecks,backgroundWrites:writes});
   }catch(e){error=e;results.push({name,passed:false,error:String(e),downloads,rechecks});}
@@ -342,13 +346,34 @@ async function publicMediaIpcCase(name:any,f:any){
   await f.publish({publicationRevision:15,observedNotificationSequence:12});
   f.native.statusRevision++;f.native.completed=6;
   f.reply(successful,{result:{...f.native}});await f.flush();
-  check(reads().length===originalReads+11&&f.service.state.completed===6,'a healthy in-flight reply satisfies the notice without another read');
+  check(reads().length===originalReads+12&&f.service.state.completed===6,'the old response releases the transport; only a fresh read satisfies the notice');
   f.dropStatus(1);await f.publish({publicationRevision:16,suspendSerial:7,observedNotificationSequence:13});
   await f.publish({publicationRevision:17,observedNotificationSequence:14});
   await f.publish({phase:'suspended',notificationPending:true,hardwareWritesAllowed:false,publicationRevision:18,suspendSerial:8,observedNotificationSequence:15});
   await f.advance(80000);
-  check(reads().length===originalReads+12,'new suspend discards the queued follow-up with the old read');
+  check(reads().length===originalReads+13,'new suspend discards the queued follow-up with the old read');
   check(commands()===originalCommands,'status recovery must not recheck the queue or replay configuration or manual work');
+ }else if(name==='checkpoint-scope-retirement'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads');
+  const baseline=reads().length;
+  f.dropStatus(1);void f.service.refresh();await f.flush();
+  const old=reads().at(-1);
+  await f.publish({publicationRevision:2,observedNotificationSequence:2});
+  await f.publish({publicationRevision:3,observedNotificationSequence:3});
+  f.reply(old,{result:{...f.native,statusRevision:900,completed:900}});await f.flush();
+  check(f.service.state.completed!==900,'late checkpoint overwrote current state after a same-generation sequence advance');
+  check(reads().length===baseline+2,'superseding notices should coalesce into exactly one fresh checkpoint read');
+  assert.deepEqual(Array.from(old.args.powerScope),[100,0,1]);
+  assert.deepEqual(Array.from(reads().at(-1).args.powerScope),[100,0,3]);
+  f.dropStatus(1);const denied=f.service.refresh();await f.flush();
+  f.reply(reads().at(-1),{error:'media-power-transition'});await denied;
+  f.bus.dispatchEvent(new Event('pageshow'));await f.flush();
+  check(reads().length===baseline+3,'explicit Native retirement must not retry or reacquire the same scope on focus');
+  f.native.statusRevision++;f.native.completed=8;
+  await f.publish({publicationRevision:4,observedNotificationSequence:4});
+  check(reads().length===baseline+4&&f.service.state.completed===8,'only the successor scope repairs the retired checkpoint');
+  f.pushDownloadStatus({...f.native,statusRevision:++f.native.statusRevision,completed:9});await f.flush();
+  check(f.service.state.completed===9&&writes().length===1,'passive current progress remains usable without replaying policy');
  }else if(name==='wake-status-ready-recheck'){
   const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').length;
   const commands=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.background').length;
@@ -451,11 +476,11 @@ async function publicMediaIpcCase(name:any,f:any){
   const retained=reads().at(-1);
   check(reads().length===originalReads+1&&writes().length===1,'revoked configuration reply must trigger one status read');
   await f.publish({publicationRevision:3,observedNotificationSequence:3});
-  check(reads().length===originalReads+1,'notification-only advance must retain the current status read');
+  check(reads().length===originalReads+1,'notification-only advance keeps the old deadline, without making its result current');
   f.reply(retained,{result:{...f.native}});await f.flush();
   await f.advance(5000);
   check(f.service.state.enabled===true&&writes().length===1&&manual().length===0,'admitted matching read must confirm without replaying work');
-  check(reads().length===originalReads+1,'confirmed configuration must not leave a retry behind');
+  check(reads().length===originalReads+2,'only the fresh confirmation may settle configuration and leave no retry behind');
  }else if(name==='policy-read-timeout-new-notice'){
   const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').length;
   const originalReads=reads();

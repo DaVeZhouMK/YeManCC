@@ -2,6 +2,7 @@
 // Event-driven screen touchpads. No worker, periodic timer, input hook or WebView.
 // UI thread owns HWND/SendInput; the existing BUS reads one bounded POD snapshot.
 #include <windows.h>
+#include "screen_layered_bitmap.h"
 #include <windowsx.h>
 #include <array>
 #include <atomic>
@@ -549,17 +550,6 @@ struct OutlineUpload { bool ready=false,interiorClear=false; DWORD centre=0,edge
 inline unsigned long long outlineUploadCount=0,outlineCacheHits=0,outlinePositionMoves=0,outlineBitmapBuilds=0;
 // Two owner-thread resources. Geometry is immutable between resize events;
 // press/release and transparency changes reuse it with SourceConstantAlpha.
-struct OutlineBitmap {
-    HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ previous=nullptr;
-    DWORD* pixels=nullptr;int width=0,height=0;
-    OutlineBitmap()=default;OutlineBitmap(const OutlineBitmap&)=delete;OutlineBitmap& operator=(const OutlineBitmap&)=delete;
-    void reset() noexcept {
-        if(dc&&previous)SelectObject(dc,previous);
-        if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);
-        dc=nullptr;bitmap=nullptr;previous=nullptr;pixels=nullptr;width=height=0;
-    }
-    ~OutlineBitmap(){reset();}
-};
 inline std::array<OutlineBitmap,2> outlineBitmaps{};
 inline std::array<std::array<OutlineBitmap,2>,2> outlineFrames{};
 inline std::array<OutlineUpload,2> outlineUploads{};
@@ -854,21 +844,7 @@ inline bool renderOutline(int side,int transparency,bool force=false,DWORD* subm
     auto& image=outlineBitmaps[side];
     if(!image.dc || image.width!=width || image.height!=height) {
         for(auto& frame:outlineFrames[side])frame.reset();
-        image.reset();image.dc=CreateCompatibleDC(nullptr);
-        BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=width;
-        info.bmiHeader.biHeight=-height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-        void* bits=nullptr;
-        if(image.dc)image.bitmap=CreateDIBSection(image.dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-        if(!image.dc || !image.bitmap || !bits) {
-            windowError=GetLastError();if(!windowError)windowError=ERROR_NOT_ENOUGH_MEMORY;
-            image.reset();outlineUploads[side]={};return false;
-        }
-        const auto previous=SelectObject(image.dc,image.bitmap);
-        if(!previous || previous==HGDI_ERROR) {
-            windowError=GetLastError();if(!windowError)windowError=ERROR_INVALID_HANDLE;
-            image.reset();outlineUploads[side]={};return false;
-        }
-        image.previous=previous;image.pixels=static_cast<DWORD*>(bits);image.width=width;image.height=height;
+        if((windowError=allocateOutlineBitmap(image,width,height))!=ERROR_SUCCESS){outlineUploads[side]={};return false;}
         std::fill_n(image.pixels,(size_t)width*height,0u);
         // The interior is already zero. Rasterize only the narrow border once,
         // instead of running a shape calculation for every pixel on every tap.

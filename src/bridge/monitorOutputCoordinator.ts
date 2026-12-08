@@ -11,7 +11,11 @@ export interface MonitorOutputDeps {
   setRtss(show: boolean, preferences: MonitorOutputPreferences, current?: MonitorOutputCurrent): Promise<OutputAck>;
   setYmcc(show: boolean, preferences: MonitorOutputPreferences, current?: MonitorOutputCurrent): Promise<OutputAck>;
 }
-export interface MonitorOutputApplyResult { ok: boolean; applied: AppliedMonitorOutput; reason: string; phase: string; }
+export interface MonitorOutputApplyResult {
+  ok: boolean; applied: AppliedMonitorOutput; reason: string; phase: string;
+  // The desktop HUD closed, independently of unconfirmed RTSS cleanup.
+  confirmedOff?: 'ymcc';
+}
 // Switching managed outputs retains break-before-make acknowledgements.
 // RTSS owns its OSD and does not read or change native Steam settings.
 // Global desktop scope owns only its native desktop window: it has no Steam
@@ -49,7 +53,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
         catch(error){
           if(prefs.enabled)throw error;
           if(current)await requireCurrent();
-          hudCloseFailure=String(error instanceof Error ? error.message : error);
+          hudCloseFailure=String(error instanceof Error ? error.message : error)||'原生桌面 HUD 未确认';
         }
         if(prefs.enabled){phase='show-ymcc';ack(await owned(()=>deps.setYmcc(true,prefs,current)));}
         const warnings = new Set<string>();
@@ -62,6 +66,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
         if(current)await requireCurrent();
         if(!prefs.enabled){
           if(hudCloseFailure || warnings.size)return {ok:false,applied:'unknown',phase:hudCloseFailure?'hide-ymcc':phase,
+            ...(hudCloseFailure ? {} : {confirmedOff:'ymcc' as const}),
             reason:[hudCloseFailure?'YMCC 全局监控关闭未确认：'+hudCloseFailure:'YMCC 全局监控已关闭',
               warnings.size?'RTSS 游戏 OSD 关闭未确认：'+[...warnings].join('；'):'RTSS 游戏 OSD 已关闭'].join('；')};
           return {ok:true,applied:'off',phase:'done',reason:'YMCC 全局监控和 RTSS 游戏 OSD 已关闭；不修改 Steam，不启停 RTSS 后台。'};

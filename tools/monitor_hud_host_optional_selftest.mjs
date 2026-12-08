@@ -1,7 +1,27 @@
 // Exact host/coordinator/router/clock/relay/desktop owner integration with inert IO.
 // All native HWNDs, Steam statuses and snapshots here are synthetic test receipts.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_HUD_OPTIONAL_OUT||path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/global-followup-20261011/tests'));fs.mkdirSync(out,{recursive:true});
+const root=process.cwd(),requestedOut=process.env.YMCC_HUD_OPTIONAL_OUT;
+const out=requestedOut===undefined?null:path.resolve(requestedOut);
+function verifyOut(){
+ const workspace=path.resolve('G:/YeManCC-Work'),relative=path.relative(workspace,out);
+ assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),'Output must stay inside G:/YeManCC-Work');
+ for(let dir=out;;dir=path.dirname(dir)){
+  const stat=fs.lstatSync(dir,{throwIfNoEntry:false});
+  if(stat)assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(dir,fs.realpathSync.native(dir))==='','Redirected output is not allowed');
+  if(path.relative(workspace,dir)==='')break;
+ }
+}
+const artifactNames=['HOST-COMPILED-INPUTS.json','host-under-test.mjs','HOST-STARTUP-SELFTEST.json','HOST-OPTIONAL-STEAM-SELFTEST.json'];
+if(out){
+ verifyOut();
+ for(const name of artifactNames)assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'Output artifact already exists: '+name);
+}
+function emitArtifact(name,contents){
+ if(!out)return;
+ verifyOut();fs.mkdirSync(out,{recursive:true});verifyOut();
+ fs.writeFileSync(path.join(out,name),contents,{flag:'wx'});
+}
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
  // Transient notifications have separate consumer/renderer coverage; this fixture
@@ -15,6 +35,16 @@ const mocks={
  'src/bridge/deckyMirrorExtensions.ts':"export function registerDeckyMirrorExtension(ext){globalThis.__hudHostTest.extension=ext;return()=>{globalThis.__hudHostTest.extension=null}}",
 };
 mocks['src/bridge/settingsRepository.ts']+=`export async function updateSettingsWithReceipt(edit,select){await updateSettings(edit);return structuredClone(select(globalThis.__hudHostTest.settings))}`;
+mocks['src/bridge/settingsRepository.ts']+=`
+ export class MonitorUnderlayWriteConflict extends Error {}
+ async function writeChecked(edit,select,confirm,Conflict){
+  const fixture=globalThis.__hudHostTest,next=structuredClone(fixture.settings);
+  edit(next);const value=select(next);
+  if(!confirm(value))throw new Conflict('Synthetic settings receipt mismatch');
+  fixture.settings=next;return structuredClone(value);
+ }
+ export function updateMonitorEditorWithReceipt(edit,select,confirm){return writeChecked(edit,select,confirm,Error)}
+ export function updateMonitorUnderlayWithReceipt(edit,select,confirm){return writeChecked(edit,select,confirm,MonitorUnderlayWriteConflict)}`;
 const args=process.argv.slice(2),startupOnly=args.includes('--startup-only'),withStartup=args.includes('--with-startup');
 const selectionArgs=args.filter(v=>v.startsWith('--startup-case=')),selectedStartup=selectionArgs[0]?.slice('--startup-case='.length);
 if(args.some(v=>v!=='--startup-only'&&v!=='--with-startup'&&!v.startsWith('--startup-case='))||new Set(args).size!==args.length||selectionArgs.length>1||startupOnly&&withStartup||selectionArgs.length&&(!selectedStartup||!startupOnly&&!withStartup)||withStartup&&!selectedStartup)throw Error('Unknown HUD fixture selection');
@@ -38,12 +68,12 @@ const selectableStartupNames=[...startupNames,...powerScopeNames,...scopedVisibi
 if(startupSelection&&(new Set(startupSelection).size!==startupSelection.length||startupSelection.some(name=>!selectableStartupNames.includes(name))))throw Error('Unknown HUD startup case');
 const compiledInputs={};
 const b=await build({metafile:true,stdin:{contents:"export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel.ts';export {monitorOutputCoordinator,saveMonitorOutputPreferences} from './src/bridge/monitorOutput.ts';export {onSharedPowerLifecycle,getSharedPowerLifecycle} from './src/bridge/powerLifecycleState.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-host-io',setup(build){build.onLoad({filter:/\.ts$/},args=>{const key=path.relative(root,args.path).replaceAll('\\','/');const sourcePath=key==='src/bridge/desktopHudOwner.ts'&&process.env.YMCC_HUD_DESKTOP_SOURCE||key==='src/bridge/monitorOutput.ts'&&process.env.YMCC_HUD_OUTPUT_SOURCE||key==='src/bridge/monitorOutputCoordinator.ts'&&process.env.YMCC_HUD_COORDINATOR_SOURCE||key==='src/bridge/monitorHudHost.ts'&&process.env.YMCC_HUD_HOST_SOURCE||key==='src/bridge/monitorHudClock.ts'&&process.env.YMCC_HUD_CLOCK_SOURCE||args.path;const contents=mocks[key]??fs.readFileSync(sourcePath,'utf8');compiledInputs[args.path]={kind:mocks[key]?'synthetic-port':'production',sourcePath:mocks[key]?undefined:sourcePath,sha256:crypto.createHash('sha256').update(contents).digest('hex')};return {contents,loader:'ts',resolveDir:path.dirname(args.path)}})}}]});
-for(const input of Object.keys(b.metafile.inputs)){const resolved=path.resolve(root,input);if(!compiledInputs[resolved]&&fs.existsSync(resolved))compiledInputs[resolved]={kind:'production',sha256:crypto.createHash('sha256').update(fs.readFileSync(resolved)).digest('hex')};}fs.writeFileSync(path.join(out,'HOST-COMPILED-INPUTS.json'),JSON.stringify(compiledInputs,null,2));
-const file=path.join(out,'host-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const cases=[];let host;
+for(const input of Object.keys(b.metafile.inputs)){const resolved=path.resolve(root,input);if(!compiledInputs[resolved]&&fs.existsSync(resolved))compiledInputs[resolved]={kind:'production',sha256:crypto.createHash('sha256').update(fs.readFileSync(resolved)).digest('hex')};}emitArtifact('HOST-COMPILED-INPUTS.json',JSON.stringify(compiledInputs,null,2));
+emitArtifact('host-under-test.mjs',b.outputFiles[0].text);const cases=[];let host;
 const now=Date.now(),runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
 const game={appId:1091500,gameId:'1091500',browserGameId:'1091500',overlayTitle:'SP Overlay: 2/3/4',overlayPid:2,overlayBrowserId:3,ownerBrowserId:5,overlayBrowserType:4,overlayNativeAppId:1091500};
 const f={settings:{rtss:{}},events:new Map(),calls:[],native:null,nextId:1,extension:null,rtss:true,layout:'YeManOBS-W-1.ovl',demand:0,reads:0,nativeFaults:0,steamShown:false,steamPresence:true,failSteamShow:false,snapshot:{top:{ts:now,cpuUsage:10,tempC:50,coreUsage:[10,20,30],hwDown:false},fps:{ts:now,fps:60,fps1:40,gpu:20},hwDown:false},emit(name,args){for(const fn of this.events.get(name)||[])fn(args)}};
-f.settingsReads=0;f.settingsReadFailures=0;f.settingsReadGate=null;f.createFailures=0;f.nativeAvailable=true;f.power={known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:false,notificationPending:false,publicationRevision:1,observedNotificationSequence:1};
+f.settingsReads=0;f.settingsReadFailures=0;f.settingsReadGate=null;f.createFailures=0;f.nativeAvailable=true;f.power={known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:false,notificationPending:false,suspendSerial:1,publicationRevision:1,observedNotificationSequence:1};
 f.backendStarts=0;f.failRtssStart=false;f.rtssLoads=[];f.failRtssLoad=false;f.failNativeClose=false;f.delayCloseEvent=false;f.closedEvents=[];f.statusHolds=0;f.statusGate=null;
 globalThis.__hudHostTest=f;globalThis.document=Object.assign(new EventTarget(),{visibilityState:'visible',createElement:()=>({content:{firstChild:null}})});
 globalThis.window=Object.assign(new EventTarget(),{setTimeout,clearTimeout});
@@ -59,6 +89,12 @@ f.invoke=async(command,args={})=>{
  if(command==='monitor.hudPulse.set'){
   if(!f.pulseAdmission)return true;
   if((!args.enabled||args.update)&&args.nonce!==f.pulseNonce)return false;
+  if(args.enabled&&!args.update){
+   const power=f.power,scope=args.powerScope;
+   if(power.phase!=='ready'||!power.hardwareWritesAllowed||power.notificationPending||
+      args.powerPublicationRevision!==power.publicationRevision||scope?.length!==3||
+      scope[0]!==power.generation||scope[1]!==power.suspendSerial||scope[2]!==power.observedNotificationSequence)return false;
+  }
   f.pulseNonce=args.enabled?args.nonce:null;return true;
  }
  if(command==='monitor.hudPulse.ack')return !f.pulseAdmission||f.pulseNonce===args.nonce;
@@ -74,7 +110,7 @@ f.invoke=async(command,args={})=>{
  }
  throw Error('Unexpected test IO '+command);
 };
-const m=await import('file:///'+file.replaceAll('\\','/')),flush=async(n=12)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r))},check=(name,fn)=>{fn();cases.push(name)};
+const m=await import('data:text/javascript;base64,'+Buffer.from(b.outputFiles[0].contents).toString('base64')),flush=async(n=12)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r))},check=(name,fn)=>{fn();cases.push(name)};
 f.settings.rtss.monitorOutput=m.normalizeMonitorOutput();
 try{
  const runStartup=async()=>{
@@ -89,7 +125,7 @@ try{
   f.native=null;f.nativeFaults=0;f.nativeAvailable=true;f.createFailures=0;f.settingsReads=0;f.settingsReadFailures=0;f.settingsReadGate=null;
   f.rejectMissingFrames=false;f.visibilityStatus=undefined;f.statusFailures=0;f.statusHolds=0;f.statusGate=null;f.delayCloseEvent=false;f.failNativeClose=false;f.failSteamShow=false;f.failRtssLoad=false;f.failRtssStart=false;f.rtss=true;
   f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccCarrier:'desktop'});
-  f.power={known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:false,notificationPending:false,publicationRevision:1,observedNotificationSequence:1};
+  f.power={known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:false,notificationPending:false,suspendSerial:1,publicationRevision:1,observedNotificationSequence:1};
   const callStart=f.calls.length,readsStart=f.reads;
   const creates=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.create').length;
   const advance=async(ms)=>{currentNow+=ms;for(const [id,t]of [...timers])if(t.at<=currentNow&&timers.delete(id))t.fn();await flush(48)};
@@ -100,88 +136,60 @@ try{
   try{
    if(wakeClockNames.includes(name)){
     f.pulseAdmission=true;f.pulseNonce=null;
+    const invoke=f.invoke;
+    const pending=pendingWakeClockNames.includes(name),stopped=name==='power-wake-clock-pending-stopped';
+    let finishOld,finishCurrent,oldSignal,currentSignal;
+    const oldReply=new Promise(resolve=>{finishOld=resolve}),currentReply=new Promise(resolve=>{finishCurrent=resolve});
     try{
      await start();assert(f.native);const first=f.native,oldNonce=host.inspect().clock.nonce;
      assert(oldNonce);assert.equal(f.pulseNonce,oldNonce);assert.equal(f.demand,1);
-     const ackCount=()=>f.calls.slice(callStart).filter(([cmd,args])=>cmd==='monitor.hudPulse.ack'&&args.nonce===oldNonce).length;
-     const priorAck=ackCount();
-     if(pendingWakeClockNames.includes(name)){
-      const invoke=f.invoke;let completeOld,completeWake;
-      const oldReceipt=new Promise(resolve=>{completeOld=resolve;});
-      const wakeGate=new Promise(resolve=>{completeWake=resolve;});
-      let renewals=0;const ackSignals=[];
+     const pulseCalls=()=>f.calls.slice(callStart).filter(([cmd])=>cmd.startsWith('monitor.hudPulse.'));
+     const acks=nonce=>pulseCalls().filter(([cmd,args])=>cmd==='monitor.hudPulse.ack'&&args.nonce===nonce).length;
+     const enables=()=>pulseCalls().filter(([cmd,args])=>cmd==='monitor.hudPulse.set'&&args.enabled&&!args.update);
+     const priorAck=acks(oldNonce);
+     if(pending){
       f.invoke=async(command,args,options)=>{
-       if(command==='monitor.hudPulse.ack'&&args.nonce===oldNonce){
-        ackSignals.push(options?.signal);
-        const index=++renewals,accepted=await invoke(command,args);
-        if(index===1){assert(accepted,'first request was accepted by Native');return oldReceipt;}
-        if(index===2){await wakeGate;return accepted;}
-       }
-       return invoke(command,args);
+       const accepted=await invoke(command,args,options);
+       if(command!=='monitor.hudPulse.ack')return accepted;
+       assert(accepted,'modeled Native must accept the ACK in its own generation');
+       if(args.nonce===oldNonce){oldSignal=options?.signal;return oldReply;}
+       currentSignal=options?.signal;return currentReply;
       };
-      try{
-       currentNow+=1000;f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:f.snapshot});await flush(48);
-       assert.equal(ackCount(),priorAck+1,'exactly one old renewal remains in flight');
-       f.power={...f.power,phase:'resuming',generation:2,publicationRevision:2,observedNotificationSequence:2,hardwareWritesAllowed:false};
-       f.emit('power.lifecycleChanged',f.power);await flush(48);
-       const expired=name==='power-wake-clock-pending-expired';
-       // Browser timers do not run while hidden. Model Native expiring the
-       // lease and the expiry event being lost, independently of the ACK.
-       currentNow+=expired?8000:500;if(expired)f.pulseNonce=null;
-       f.power={...f.power,phase:'ready',publicationRevision:3,hardwareWritesAllowed:true};
-       f.emit('power.lifecycleChanged',f.power);await flush(96);
-       const stopped=name==='power-wake-clock-pending-stopped',rejected=name==='power-wake-clock-pending-rejected';
-       assert.equal(ackCount(),priorAck+2,'Ready must issue one fresh confirmation while the old ACK is pending');
-       assert.equal(timers.size,1,'only the current confirmation has a deadline');
-       assert.equal(ackSignals[0]?.aborted,true,'retired IPC is canceled instead of left outstanding');
-       assert.equal(ackSignals[1]?.aborted,false,'the new IPC still owns the confirmation');
-       if(stopped){host.stop();await flush(48);}
-       completeOld(!rejected);await flush(96);
-       if(!stopped){
-        assert.equal(creates(),1,'the old ACK may not close or replace the carrier');
-        assert.equal(timers.size,1,'the old ACK may not clear the current wake confirmation');
-       }
-       completeWake();await flush(96);
-       if(stopped){
-        assert.equal(ackCount(),priorAck+2,'stopped host must not renew from either late positive ACK');
-        assert.equal(ackSignals[1]?.aborted,true,'stop cancels the current IPC');
-        assert.equal(host.inspect().clock.users,0);assert.equal(f.pulseNonce,null);assert.equal(creates(),1);
-       }else if(expired){
-        assert.equal(creates(),2,'resume must restore HUD without a new old-clock pulse or a browser timeout');
-        assert(f.native&&f.native.id!==first.id);assert.notEqual(host.inspect().clock.nonce,oldNonce);
-        assert.equal(ackCount(),priorAck+2,'do not retry a dead nonce after the fresh confirmation rejects it');
-        assert.equal(f.demand,1);
-       }else{
-        assert.equal(ackCount(),priorAck+2,'one fresh confirmation must follow the pre-sleep ACK');
-        assert.equal(creates(),1);assert.equal(f.native,first);assert.equal(f.pulseNonce,oldNonce);assert.equal(f.demand,1);
-       }
-       const settledAcks=ackCount();currentNow+=60000;
-       f.emit('power.lifecycleChanged',{...f.power,publicationRevision:4});await flush(48);
-       assert.equal(ackCount(),settledAcks,'no renewal loop or extra confirmation from a publication-only update');
-       assert.equal(timers.size,0,'wake confirmation leaves no timer behind');
-      }finally{completeOld(false);completeWake();f.invoke=invoke;}
-     }else{
-     f.power={...f.power,phase:'resuming',generation:2,publicationRevision:2,observedNotificationSequence:2,hardwareWritesAllowed:false};
+      currentNow+=1000;f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:f.snapshot});await flush(48);
+      assert.equal(acks(oldNonce),priorAck+1);assert.equal(oldSignal?.aborted,false);
+     }
+     const oldAckCount=acks(oldNonce);
+     assert.deepEqual(enables().map(([,a])=>[a.powerScope,a.powerPublicationRevision]),[[[1,1,1],1]]);
+     f.power={...f.power,phase:'resuming',generation:2,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2,hardwareWritesAllowed:false};
      f.emit('power.lifecycleChanged',f.power);await flush(48);
-     assert.equal(ackCount(),priorAck,'no wake confirmation while shared power holds the carrier');
-     if(name==='power-wake-clock-lost')f.pulseNonce=null; // Native expiry receipt and all subsequent old pulses are missing.
+     assert.equal(f.pulseNonce,null);assert.equal(host.inspect().clock.nonce,null);assert.equal(enables().length,1);
+     if(pending)assert.equal(oldSignal?.aborted,true,'hold cancels the old outstanding ACK');
+     f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:f.snapshot});await flush(48);
+     assert.equal(acks(oldNonce),oldAckCount,'an old pulse cannot renew while held');
+     currentNow+=name==='power-wake-clock-pending-expired'?8000:500;
      f.power={...f.power,phase:'ready',publicationRevision:3,hardwareWritesAllowed:true};
      f.emit('power.lifecycleChanged',f.power);await flush(96);
-     if(name==='power-wake-clock-lost'){
-      assert.equal(creates(),2,'public Ready recovers an expired clock even when no expiry notification arrives');
-      assert(f.native&&f.native.id!==first.id);assert.notEqual(host.inspect().clock.nonce,oldNonce);
-      f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:null,expired:true});await flush(48);
-      assert.equal(creates(),2,'late expiry cannot affect the replacement carrier');
-     }else{
-      assert.equal(creates(),1,'existing carrier survives a positive wake renewal');
-      assert.equal(f.native,first);assert.equal(host.inspect().clock.nonce,oldNonce);
+     const freshNonce=host.inspect().clock.nonce;
+     assert(freshNonce&&freshNonce!==oldNonce);assert.equal(f.pulseNonce,freshNonce);
+     assert.deepEqual(enables().map(([,a])=>[a.powerScope,a.powerPublicationRevision]),[[[1,1,1],1],[[2,2,2],3]]);
+     assert.equal(acks(oldNonce),oldAckCount,'Ready never probes the retired nonce');
+     assert.equal(creates(),1);assert.equal(f.native,first);assert.equal(f.demand,1);
+     if(name!=='power-wake-clock-lost')f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:null,expired:true});
+     f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:f.snapshot});await flush(48);
+     assert.equal(host.inspect().clock.nonce,freshNonce);assert.equal(acks(oldNonce),oldAckCount);assert.equal(acks(freshNonce),0);
+     if(pending){
+      f.emit('monitor.hudPulse',{nonce:freshNonce,snapshot:f.snapshot});await flush(48);
+      assert.equal(acks(freshNonce),1);assert.equal(currentSignal?.aborted,false);assert.equal(timers.size,1);
+      if(stopped){host.stop();await flush(48);assert.equal(currentSignal?.aborted,true);assert.equal(f.pulseNonce,null);}
+      finishOld(name!=='power-wake-clock-pending-rejected');await flush(48);
+      assert.equal(timers.size,stopped?0:1,'old receipt cannot clear the current ACK deadline');
+      finishCurrent(true);await flush(48);
+      assert.equal(acks(freshNonce),1);assert.equal(timers.size,0);assert.equal(creates(),1);
+      assert.equal(host.inspect().clock.nonce,stopped?null:freshNonce);
      }
-     assert.equal(ackCount(),priorAck+1,'exactly one original nonce confirmation per wake');
-     assert.equal(f.demand,1);assert.equal(f.pulseNonce,host.inspect().clock.nonce);
-     f.emit('power.lifecycleChanged',{...f.power,publicationRevision:4});await flush(48);
-     assert.equal(ackCount(),priorAck+1,'publication-only observations do not renew the clock');
-     }
-    }finally{f.pulseAdmission=false;f.pulseNonce=null;}
+     f.power={...f.power,publicationRevision:4};f.emit('power.lifecycleChanged',f.power);await flush(48);
+     assert.equal(enables().length,2,'publication-only updates must not open another transport');
+    }finally{finishOld(false);finishCurrent(false);f.invoke=invoke;f.pulseAdmission=false;f.pulseNonce=null;}
    }else if(supervisionNames.includes(name)){
     if(name==='supervision-unavailable')f.nativeAvailable=false;
     if(name==='supervision-exhaustion')f.createFailures=99;
@@ -273,8 +281,11 @@ try{
      for(const reason of ['waiting-game','waiting-game-focus','radial-suspended']){f.visibilityStatus={visible:false,presentationAllowed:false,reason};await pulse(10000);await pulse(10000);}
      assert.equal(creates(),1);assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
     }else if(name==='visibility-sleep'){
+     const retiredNonce=host.inspect().clock.nonce;assert(retiredNonce);
      f.power={...f.power,phase:'resuming',hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2};f.emit('power.lifecycleChanged',f.power);await flush(48);
-     const held=statuses();f.visibilityStatus={visible:false};await pulse(10000);await pulse(10000);
+     const held=statuses();f.visibilityStatus={visible:false};
+     assert.equal(host.inspect().clock.nonce,null,'sleep parks the transport');
+     for(let i=0;i<2;i++){await advance(10000);f.emit('monitor.hudPulse',{nonce:retiredNonce,snapshot:f.snapshot});await flush(96);}
      assert.equal(statuses(),held,'shared sleep denies visibility probes');assert.equal(creates(),1);
     }else if(name==='visibility-late-off'){
      f.native=null;await pulse(10000);let release;f.statusGate=new Promise(resolve=>{release=resolve});f.statusHolds=1;
@@ -765,7 +776,7 @@ try{
  }
  const report={ok:startupResults.every(r=>r.ok),selected:startupResults.map(r=>r.name),cases:startupResults,actualAppChanged:false,
   scope:'Current production HUD host/coordinator/router/desktop owner/clock and shared-power source; inert settings/native leaf ports, controlled finite timers; no native pixels, installed runtime or CPU percentage claim.'};
- fs.writeFileSync(path.join(out,'HOST-STARTUP-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(!report.ok)process.exitCode=2;
+ emitArtifact('HOST-STARTUP-SELFTEST.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(!report.ok)process.exitCode=2;
  };
  if(!startupOnly){
  host=m.startMonitorHudHost();await host.ready();await flush();
@@ -891,7 +902,7 @@ try{
    f.emit('desktopHud.closed',{...closing,reason:'late-close-after-held-capability-query'});await flush(24);assert.equal(f.native,null);
   }finally{release();f.rtssOffGate=null;}
  });
- const report={ok:regressionFailures.length===0,passed:cases.length,failed:regressionFailures.length,failures:regressionFailures,switchTraces,cases,actualAppChanged:false,actualSteamWindow:false,scope:'Exact production host/coordinator/router/clock/relay/desktop owner with explicitly synthetic HWND, native cache and authenticated-plugin receipts. Not desktop/Steam pixel acceptance.'};fs.writeFileSync(path.join(out,'HOST-OPTIONAL-STEAM-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(regressionFailures.length)process.exitCode=2;
+ const report={ok:regressionFailures.length===0,passed:cases.length,failed:regressionFailures.length,failures:regressionFailures,switchTraces,cases,actualAppChanged:false,actualSteamWindow:false,scope:'Exact production host/coordinator/router/clock/relay/desktop owner with explicitly synthetic HWND, native cache and authenticated-plugin receipts. Not desktop/Steam pixel acceptance.'};emitArtifact('HOST-OPTIONAL-STEAM-SELFTEST.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(regressionFailures.length)process.exitCode=2;
  }
  if(startupOnly||withStartup&&!process.exitCode)await runStartup();
 }finally{host?.stop();await flush();delete globalThis.__hudHostTest;delete globalThis.window}

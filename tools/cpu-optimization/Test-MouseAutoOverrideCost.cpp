@@ -1,3 +1,7 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include "mouse_mode_application_rules.h"
 #include <chrono>
 #include <clocale>
@@ -50,9 +54,8 @@ int main() {
     }
     rules.whitelist.push_back(L"Tale of Wuxia.EXE");
     std::vector<std::wstring> paths={L"D:\\Games\\Tale of Wuxia.exe",L"D:\\Games\\Unmatched.exe",L"D:\\Games\\NeverMatch12.exe"};
-    using Match=Context(*)(Context,const std::wstring&,const AutoOverrides&);
     constexpr int iterations=6000;
-    const auto run=[&](Match f) {
+    const auto run=[&](auto f) {
         const auto begin=std::chrono::steady_clock::now();
         int checksum=0;
         for (int i=0;i<iterations;++i) {
@@ -77,7 +80,8 @@ int main() {
         images.push_back(L"C:/Program Files/Platform/"+entry+L".EXE");
         images.push_back(L"C:/Program Files/Platform/"+entry+L"123.EXE");
     }
-    for(const auto& image:images)if(oldPlatform(image)!=manualMouseGameLibrary(image))return 4;
+    const auto currentPlatform=[](const std::wstring& image){return manualMouseGameLibraryName(autoOverrideName(image));};
+    for(const auto& image:images)if(oldPlatform(image)!=currentPlatform(image))return 4;
     const auto measurePlatform=[&](auto match){
         const auto begin=std::chrono::steady_clock::now();
         unsigned n=0;
@@ -86,10 +90,54 @@ int main() {
     };
     for(int i=0;i<6;++i){
         std::pair<long long,unsigned> baseline,candidate;
-        if(i%2==0){baseline=measurePlatform(oldPlatform);candidate=measurePlatform(manualMouseGameLibrary);}
-        else{candidate=measurePlatform(manualMouseGameLibrary);baseline=measurePlatform(oldPlatform);}
+        if(i%2==0){baseline=measurePlatform(oldPlatform);candidate=measurePlatform(currentPlatform);}
+        else{candidate=measurePlatform(currentPlatform);baseline=measurePlatform(oldPlatform);}
         if(baseline.second!=candidate.second||!baseline.second)return 5;
         std::cout<<"Platform pair "<<i+1<<": original="<<baseline.first<<"us candidate="<<candidate.first<<"us\n";
     }
     std::cout<<"Literal platform checks: "<<images.size()<<'\n';
+
+    // Isolate the manual-YMCC consumer change, not its Win32 foreground read.
+    const auto before=[&](Context c,const std::wstring& image,const AutoOverrides& manualRules){
+        c.gameLibrary=currentPlatform(image);
+        if(c.gameLibrary)c.applicationCategory="game-library";
+        return applyAutoOverrides(std::move(c),image,manualRules);
+    };
+    const auto after=[](Context c,const std::wstring& image,const AutoOverrides& manualRules){
+        const auto executable=autoOverrideName(image);
+        c.gameLibrary=manualMouseGameLibraryName(executable);
+        if(c.gameLibrary)c.applicationCategory="game-library";
+        applyAutoOverrideName(c,executable,!image.empty(),manualRules);
+        return c;
+    };
+    const auto benchmark=[&](auto match,const std::vector<std::wstring>& input,const AutoOverrides& actual){
+        ULONG64 begin=0,end=0;
+        if(!QueryThreadCycleTime(GetCurrentThread(),&begin))std::exit(8);
+        unsigned checksum=0;
+        for(unsigned i=0;i<96000;++i){
+            Context c;c.identityKnown=true;
+            const auto v=match(std::move(c),input[i%input.size()],actual);
+            checksum+=2u*static_cast<unsigned>(v.gameLibrary)+static_cast<unsigned>(v.customRule+1);
+        }
+        if(!QueryThreadCycleTime(GetCurrentThread(),&end)||end<=begin)std::exit(8);
+        return std::pair{end-begin,checksum};
+    };
+    const std::vector<std::wstring> normal={L"C:/Program Files/Steam/Steam.EXE",L"D:\\Game\\CK3\\binaries\\ck3.exe",L"C:/Windows/notepad.exe",L"qq.exe",L".exe",L""};
+    for(bool empty:{true,false}){
+        AutoOverrides actual{true,17,{}, {}};
+        if(!empty){actual.blacklist={L"Steam.exe"};actual.whitelist={L"D:/games/ck3.exe",L".EXE"};}
+        for(const auto& image:images){
+            Context c;c.identityKnown=true;c.customRule=17;
+            if(before(c,image,actual)!=after(c,image,actual))return 6;
+        }
+        static_cast<void>(benchmark(before,normal,actual));static_cast<void>(benchmark(after,normal,actual));
+        for(int pair=0;pair<11;++pair){
+            std::pair<ULONG64,unsigned> a,b;
+            if(pair%2==0){a=benchmark(before,normal,actual);b=benchmark(after,normal,actual);}
+            else{b=benchmark(after,normal,actual);a=benchmark(before,normal,actual);}
+            if(a.second!=b.second||!a.second)return 7;
+            std::cout<<"Shared manual "<<(empty?"empty":"sparse")<<" pair "<<pair+1<<": "<<a.first<<' '<<b.first<<'\n';
+        }
+    }
+
 }

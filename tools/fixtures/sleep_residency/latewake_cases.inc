@@ -159,6 +159,101 @@ static unsigned lateWakeNativeTests(const json& payload){
     });
     lateScenario("manual507-during-privilege-preparation-vetoes",[]{observe507(5,1200000);afterPrivilege=[]{manualCallback();};dispatch();check(!apiCalls&&!monitorCalls,"privilege boundary cannot overtake callback manual veto");});
     lateScenario("manual507-during-detection-log-vetoes",[]{afterLog=[](const char* event){if(std::string(event)=="external-device-wake-evaluated")manualCallback();};observe507(5,1200000);dispatch();check(!sgSleepRetryActive()&&!apiCalls&&!monitorCalls,"actual dispatcher rejects callback human wake even if Evaluate had already cached eligible age before logging");});
+    lateScenario("late-display-proof-during-window-log-is-not-a-sleep-wake",[]{
+        for (const int reason : {1,5}) for(const bool alreadyPublished:{false,true}) {
+            lateReset();at(120000);
+            const auto exit=fixtureFileTime;
+            g_sgLastKernel507EventFileTime=exit;
+            const ymcc::sleeppower::KernelCycleSample display={exit,fixtureGeneration,reason,5000000,false,true,0};
+            check(!g_sgKernelCycles.recognizeIdleDisplayExit(display,true,0,0)&&!sgKnownIdleDisplayExit(exit),
+                "the callback retains a negative candidate, but cannot prove it before the missing 506");
+            bool learned=false;
+            afterLog=[&](const char* event){
+                if(std::string_view(event)!="s0-wake-message"||learned)return;
+                sgSleepTimeoutRecordKernel(506,12,exit-50000000,fixtureGeneration);
+                learned=true;
+                if(alreadyPublished)check(g_sgKernelCycles.recognizeIdleDisplayExit(display,true,0,0),
+                    "concurrent callback published exact display-only proof");
+                if(reason==1)manualWakeCallback(exit,exit,true,true,alreadyPublished);
+            };
+            s0WakeMessageNative(reason,static_cast<LPARAM>(exit));
+            afterLog=nullptr;
+            check(learned&&sgKnownIdleDisplayExit(exit),"exact display-only proof was published after window admission");
+            unsigned vetoRows=0;
+            for(const auto& [name,body]:facts){
+                if(name=="s0-wake-ignored"&&body.value("reason",std::string{})=="idle-display-506-during-window-delivery"&&
+                   body.at("eventFileTime100ns")==exit&&body.at("actionPermitted")==false)++vetoRows;
+                check(name!="s0-user-wake-accepted","display-only interval did not publish a confirmed manual sleep wake");
+            }
+            check(vetoRows==1,"window reports the exact display-only delivery veto once");
+            check(monitorEntryTimerStops==0 && g_sgLastS0WakeReason==-1 && !g_sgLastS0WakeTick,
+                "a late display veto preserves the entry timer and the last classified S0 wake");
+            check(!apiCalls&&!timerWrites&&!sgSleepRetryActive()&&!g_sgNonUserWakeObserved&&
+                !uiRecoveryCalls&&!fanExitCalls&&g_sgLastPowerButtonSleepIntentFileTime==epoch,
+                "display-only exit must not retire the intent or start sleep/wake recovery");
+            if(reason==1)check(g_sgLastPowerButtonWakeEventFileTime==exit,
+                "the physical-button veto survives withholding sleep-wake recovery");
+            else {observe507(5,120001);dispatch();requireSend();}
+        }
+    });
+    lateScenario("newer-506-during-window-log-preserves-successor",[]{
+        for(const int reason:{5,1,20}) for(const bool kernelOnly:{false,true}){
+            lateReset();at(120001);
+            const auto exit=fixtureFileTime-10000;
+            g_sgLastKernel507EventFileTime=exit;
+            if(reason==1)manualWakeCallback(exit,exit);
+            bool learned=false;
+            afterLog=[&](const char* event){
+                if(std::string_view(event)!="s0-wake-message"||learned)return;
+                learned=true;
+                if(kernelOnly)sgSleepTimeoutRecordKernel(506,1,fixtureFileTime,fixtureGeneration);
+                else g_sgLatestSleepEntryFileTime=fixtureFileTime;
+            };
+            s0WakeMessageNative(reason,static_cast<LPARAM>(exit));
+            afterLog=nullptr;
+            check(learned,"successor 506 crossed the actual window logging boundary");
+            check(monitorEntryTimerStops==0&&g_sgLastS0WakeReason==-1&&!g_sgLastS0WakeTick,
+                "superseded 507 cannot change the successor's entry timer or wake state");
+            check(!uiRecoveryCalls&&!fanExitCalls&&!timerWrites&&!apiCalls&&!sgSleepRetryActive()&&
+                !g_sgNonUserWakeObserved&&g_sgLastPowerButtonSleepIntentFileTime==epoch,
+                "superseded 507 cannot start a shared or Fan wake or consume the newer flow");
+            if(reason==1)check(g_sgLastPowerButtonWakeEventFileTime==exit,
+                "suppressing stale delivery does not erase the physical-button ingress receipt");
+        }
+    });
+    lateScenario("same-time-display-proof-does-not-own-distinct-wake-receipt",[]{
+        for(const bool differentGeneration:{false,true}) for(const int reason:{20,1}){
+            lateReset();at(120000);
+            const auto exit=fixtureFileTime;
+            const auto displayGeneration=fixtureGeneration;
+            sgSleepTimeoutRecordKernel(506,12,exit-50000000,displayGeneration);
+            // When only generation differs, use the same Reason=1. Otherwise
+            // the equal-time display receipt has a different reason.
+            const int displayReason=differentGeneration&&reason==1?1:5;
+            check(g_sgKernelCycles.recognizeIdleDisplayExit({exit,displayGeneration,displayReason,5000000,false,true,0},true,0,0),
+                "equal-time negative display evidence exists");
+            if(differentGeneration){
+                ++fixtureGeneration;g_sgTask.generation=fixtureGeneration;
+                check(!g_sgKernelCycles.recognizeIdleDisplayExit(
+                    {exit,fixtureGeneration,displayReason,5000000,false,true,0},true,0,0),
+                    "callback cannot qualify a successor display exit by deduplicating an old-generation proof");
+            }
+            g_sgLastKernel507EventFileTime=exit;
+            if(reason==1)manualWakeCallback(exit,exit);
+            s0WakeMessageNative(reason,static_cast<LPARAM>(exit));
+            unsigned handled=0,displayDenials=0,manualAccepted=0;
+            for(const auto& [name,body]:facts){
+                if(name=="s0-wake-message"&&body.at("reason")==reason)++handled;
+                if(name=="s0-wake-ignored"&&body.value("reason",std::string{}).find("idle-display-506-")==0)++displayDenials;
+                if(name=="s0-user-wake-accepted"&&body.at("eventFileTime100ns")==exit)++manualAccepted;
+            }
+            check(handled==1&&!displayDenials,"same FILETIME alone cannot suppress a distinct original 507");
+            if(reason==1)check(manualAccepted==1&&fanExitCalls==1&&uiRecoveryCalls!=0,
+                "independently confirmed manual wake keeps its exact window and Fan delivery");
+            else check(!manualAccepted&&!fanExitCalls&&!uiRecoveryCalls&&!apiCalls&&!timerWrites,
+                "Reason=20 remains Windows-owned hibernate handoff, not a wake or send");
+        }
+    });
     lateScenario("manual-original-before-request-but-late-callback-vetoes",[]{observe507(5,1200000);const auto originalWake=fixtureFileTime+1999*10000;afterLog=[=](const char* event){if(std::string(event)=="sleep-request-dispatch")manualWakeCallback(originalWake,originalWake);};dispatch();check(!apiCalls&&!monitorCalls,"original manual wake before sender start still cancels original intent");});
     lateScenario("old-manual507-cannot-cancel-newer-intent",[]{at(1200000);manualWakeCallback(epoch-1,epoch-1);observe507(5,1200000);dispatch();requireSend();});
     lateScenario("duplicate507-and-device-notifications-share-one-request",[]{observe507(5,1200000);for(unsigned i=0;i<20;++i){s0WakeMessage(2,5);sgNoteExternalDeviceNodeChange();sgNoteExternalDeviceAcDcChange();}check(timerWrites==1,"duplicate wake sources preserve single initial scheduler");dispatch();requireSend();});
@@ -166,8 +261,74 @@ static unsigned lateWakeNativeTests(const json& payload){
     lateScenario("rejected-sender-shared-three-attempt-budget",[]{apiAccepted=false;observe507(5,1200000);dispatch();dispatch();dispatch();check(apiCalls==3&&monitorCalls==0&&g_sgAutomaticSleepBudget.requests()==3&&!sgSleepRetryActive(),"rejected sender reuses original bounded delayed attempts");for(unsigned i=0;i<8;++i)s0WakeMessage(2,5);check(apiCalls==3,"later duplicates do not create unbounded loop");});
     lateScenario("OFF-during-two-second-grace-prevents-send",[]{observe507(5,1200000);g_sgResleepEnabled=false;dispatch();check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive(),"option revoked after classification wins before API");});
     lateScenario("archived-DC88min-manual-followup-cancels-real-UIbranch",[&]{const auto& c=*findLateCase(payload,"rog-dc-88min-reason55");replayCase(c);advanceMs(46991);manualCallback();s0WakeMessage(1,1);check(!sgSleepRetryActive()&&g_sgLastPowerButtonSleepIntentFileTime==0&&aborts==1,"archived later manual wake follows actual user branch and ends accepted retry");requireSend();},*findLateCase(payload,"rog-dc-88min-reason55"));
+    const auto checkInvalidManual507=[](bool future){
+        observe507(5,1200000);
+        check(sgSleepRetryActive(),"an older automatic retry is queued");
+        const auto intent=g_sgLastPowerButtonSleepIntentFileTime.load();
+        const auto timerStops=monitorEntryTimerStops;
+        const auto timerSets=timerWrites;
+        const auto due=g_sgRetryDueTick;
+        const auto priorWakeReason=g_sgLastS0WakeReason;
+        const auto priorWakeTick=g_sgLastS0WakeTick;
+        const auto priorFanCalls=fanExitCalls;
+        advanceMs(1);
+        const auto invalidTime=future?fixtureFileTime+10000ULL:0ULL;
+        manualWakeCallback(invalidTime,fixtureFileTime);
+        check(g_sgLastPowerButtonWakeEventFileTime.load()==fixtureFileTime&&
+            g_sgOriginalPowerButtonWakeFileTime.load()==0,
+            "invalid input publishes the immediate manual veto but no original wake timestamp");
+        s0WakeMessageNative(1,static_cast<LPARAM>(invalidTime));
+        check(g_sgLastPowerButtonSleepIntentFileTime.load()==intent&&!uiRecoveryCalls&&
+            fanExitCalls==priorFanCalls&&!apiCalls&&!aborts,
+            "invalid manual wake does not consume sleep intent, abort its lease or enter recovery");
+        check(monitorEntryTimerStops==timerStops&&timerWrites==timerSets&&g_sgRetryDueTick==due&&
+            g_sgLastS0WakeReason==priorWakeReason&&g_sgLastS0WakeTick==priorWakeTick,
+            "invalid receipt cannot change the classified wake state or existing timers");
+        dispatch();
+        check(!apiCalls&&!monitorCalls&&g_sgAutomaticSleepBudget.requests()==0,
+            "the ingress veto still prevents the pending automatic send without spending budget");
+    };
+    lateScenario("untimed-manual507-is-veto-only",[&]{checkInvalidManual507(false);});
+    lateScenario("future-manual507-cannot-deliver-recovery",[&]{checkInvalidManual507(true);});
     lateScenario("manual507-UI-without-queued-retry-clears-origin",[]{at(1200000);manualCallback();s0WakeMessage(1,1);check(g_sgLastPowerButtonSleepIntentFileTime==0&&!sgSleepRetryActive()&&uiRecoveryCalls>0,"actual no-retry manual branch invokes only inert outside-scope UI recovery");});
     lateScenario("no-highfrequency-precondition-event-driven-only",[]{check(!g_sgFactMonitorEnabled.load(),"actual legacy fact-monitor preference default OFF");const auto reads=powerReads;at(1200000);check(!timerWrites&&!apiCalls&&powerReads==reads,"elapsed time alone adds no polling action");observe507(5,1200000);dispatch();requireSend();for(const auto& fact:facts)if(fact.first=="sleep-retry-request")check(fact.second.at("kind")=="unexpected-wake"&&fact.second.at("accepted")==true,"ordinary source facts retain actual sender acceptance");});
+    lateScenario("same-time-display-proof-keeps-each-exit-reason",[]{
+        for(const bool pending:{false,true}){
+            lateReset();at(120000);
+            const auto exit=fixtureFileTime;
+            const auto entry=exit-50000000;
+            const auto generation=fixtureGeneration;
+            if(!pending)sgSleepTimeoutRecordKernel(506,12,entry,generation);
+            for(const int reason:{5,7})
+                check(g_sgKernelCycles.recognizeIdleDisplayExit(
+                    {exit,generation,reason,5000000,false,true,0},true,0,0)==!pending,
+                    "each callback is confirmed only after its display entry is available");
+            if(pending)sgSleepTimeoutRecordKernel(506,12,entry,generation);
+            else sgSleepTimeoutRecordKernel(506,1,exit+10000,generation);
+            check(g_sgKernelCycles.recheckIdleDisplayExit(exit,generation,7,pending,0,0),
+                "same-time Reason=5 must not discard Reason=7 display evidence");
+            check(g_sgKernelCycles.recheckIdleDisplayExit(exit,generation,5,pending,0,0),
+                "same-time Reason=7 must not discard Reason=5 display evidence");
+            check(!g_sgKernelCycles.recheckIdleDisplayExit(exit,generation,20,true,0,0),
+                "confirmed display exits cannot claim the same-time hibernate handoff");
+        }
+    });
+
+    lateScenario("raw-507-after-admission-cannot-replace-observed-wake",[]{
+        observe507(5,1200000);
+        check(sgSleepRetryActive(),"original wake starts the bounded retry");
+        bool crossedDispatchLog=false;
+        afterLog=[&](const char* event){
+            if(std::string(event)!="sleep-request-dispatch")return;
+            crossedDispatchLog=true;
+            // Callback high-water publication can precede the window's classification.
+            g_sgLastKernel507EventFileTime=fixtureFileTime;
+        };
+        dispatch();
+        check(crossedDispatchLog,"new raw exit arrived during the final sender preparation");
+        check(!apiCalls&&!monitorCalls,"unclassified window delivery cannot replace the admitted wake before sending");
+    });
+
     lateScenario("entry-success-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")sgSleepTimeoutRecordSystemSuccess(fixtureFileTime);};dispatch();check(!apiCalls&&!monitorCalls,"callback-side Windows success vetoes after the actual final sender log");});
     lateScenario("entry-Windows-reentry-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;g_entryFailureInterruptedAt=fixtureFileTime;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")g_sgLastKernel506EventFileTime=fixtureFileTime;};dispatch();check(!apiCalls&&!monitorCalls,"Windows reentry during final source preparation wins before actual suspend");});
     lateScenario("entry-hibernate-handoff-callback-vetoes",[]{g_sgRetryEntryFailure=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")systemWakeCallback(507,-1,fixtureFileTime,fixtureFileTime,20);};dispatch();check(!apiCalls&&!monitorCalls,"actual reason20 callback hands the entry to Windows before the sender");});

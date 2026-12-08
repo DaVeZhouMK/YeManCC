@@ -6,9 +6,18 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
+import { resolveHwinfoBaseline, withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+
 const root = process.cwd().replaceAll('\\', '/');
-const out = path.resolve(process.env.YMCC_HWINFO_READY_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-ready-progress-20261016').replaceAll('\\', '/');
-fs.mkdirSync(out, { recursive: true });
+const explicitOutput = process.env.YMCC_HWINFO_READY_OUT;
+const inputRoot = path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-ready-progress-20261016').replaceAll('\\', '/');
+withHwinfoFixtureOutput(explicitOutput, 'managed-ready', (out, childEnv) => {
+const currentOnly = process.argv[2] === '--current-only';
+assert.ok(process.argv.length === (currentOnly ? 3 : 2), 'Expected --current-only or no arguments');
+const beforeSource = currentOnly ? null : resolveHwinfoBaseline(
+    process.env.YMCC_HWINFO_BEFORE_SCRIPT || path.join(inputRoot, 'before/PowerControl/YeManHWiNFO.ps1'),
+    '0632207f9661e151e68bfb6645ae0d8225f0993c70534c634d8d6b8aa7edfe03',
+);
 const base = fs.readFileSync('tools/hwinfo_recovery_selftest.ps1', 'utf8').replaceAll('\r\n', '\n');
 const begin = base.indexOf("try {\n    Test-Case 'healthy start");
 const end = base.lastIndexOf('} finally {\n    # One shell');
@@ -317,15 +326,15 @@ try {
 }
 `;
 const results = {};
-for (const side of ['before', 'after']) {
-    const source = side === 'before' ? out + '/before/PowerControl/YeManHWiNFO.ps1' : root + '/PowerControl/YeManHWiNFO.ps1';
+for (const side of (currentOnly ? ['after'] : ['before', 'after'])) {
+    const source = side === 'before' ? beforeSource : root + '/PowerControl/YeManHWiNFO.ps1';
     const fixture = out + '/' + side + '-ready-fixtures.ps1';
     const script = prefix + '\ntry {\n' + tests.replaceAll('__SIDE__', side)
-        .replaceAll('__REFERENCE__', out + '/STABLE-TEMPLATE-REFERENCE.ini')
+        .replaceAll('__REFERENCE__', inputRoot + '/STABLE-TEMPLATE-REFERENCE.ini')
         .replace('__RESULT__', out + '/' + side + '-READY-RESULT.json')
         .replace('__CAPTURE__', "[IO.File]::WriteAllText('" + out + '/' + side + "-TESTED-PRODUCTION.ps1', $ast.Extent.Text)") + '\n' + cleanup;
     fs.writeFileSync(fixture, '\uFEFF' + script);
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fixture, '-RecoveryScript', source], { encoding: 'utf8', windowsHide: true, timeout: 45000, maxBuffer: 4e6 });
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fixture, '-RecoveryScript', source], { env: childEnv, encoding: 'utf8', windowsHide: true, timeout: 45000, maxBuffer: 4e6 });
     const log = (result.stdout || '') + (result.stderr || '');
     fs.writeFileSync(out + '/' + side + '-READY.log', log);
     console.log(side + ': ' + log.slice(-5800));
@@ -337,5 +346,10 @@ for (const side of ['before', 'after']) {
     results[side].exactTestedSource = true;
     fs.writeFileSync(out + '/' + side + '-READY-RESULT.json', JSON.stringify(results[side], null, 2) + '\n');
 }
+if (currentOnly) {
+    console.log(JSON.stringify({ ok: true, mode: 'current-only', checks: results.after.checks, sourceSha256: results.after.sourceSha256 }));
+    return;
+}
 fs.writeFileSync(out + '/READY-COMPARISON.json', JSON.stringify({ ok: true, baselineDefectsReproduced: true, before: results.before, after: results.after, realHWiNFORuntimeAcceptance: false, cpuPercentageMeasured: false }, null, 2) + '\n');
 console.log(JSON.stringify({ ok: true, before: results.before.checks, after: results.after.checks, realUpstreamChanges: false }, null, 2));
+});

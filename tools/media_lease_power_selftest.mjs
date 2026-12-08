@@ -7,7 +7,8 @@ import {transformSync} from 'esbuild';
 
 const [output,...extra]=process.argv.slice(2);
 assert.equal(extra.length,0,'Expected at most one handler output argument');
-const text=fs.readFileSync(new URL('../src/bridge/sharedGameMedia.ts',import.meta.url),'utf8');
+const rendererBefore=process.env.YMCC_MEDIA_LEASE_TEST_RENDERER_BEFORE;
+const text=fs.readFileSync(rendererBefore||new URL('../src/bridge/sharedGameMedia.ts',import.meta.url),'utf8');
 if(output){
  assert.ok(output==='--emit-native-handlers'||!output.startsWith('--'),'Unknown handler output option');
  const native=fs.readFileSync(new URL('../native/main.cpp',import.meta.url),'utf8');
@@ -85,7 +86,7 @@ for(const [command,message,lost] of [['finish','power policy write scope expired
  assert.deepEqual(calls[2].args.powerScope,[4,5,6]);
  assert.deepEqual(calls[3].args,lost?{appId:570,rendererLeaseId:calls[0].args.rendererLeaseId}:{key:lease.key,taskId:lease.taskId,bindingRevision:lease.bindingRevision});
 }
-for(const command of ['finish','fail'])for(const retire of [false,true]){
+for(const command of ['finish','fail'])for(const retire of [false,'renderer','native']){
  const calls=[],effects=[],powerWork=new AbortController();
  let key='old',deliver;
  const owner=make(()=>true,()=>({}),()=>key,()=>({}),class RemoteError extends Error{});
@@ -110,10 +111,10 @@ for(const command of ['finish','fail'])for(const retire of [false,true]){
  assert.deepEqual(calls[2].args.powerScope,[4,5,6]);
  assert.equal(calls[2].options?.signal,undefined);
  assert.deepEqual(effects,[]);
- if(retire){key='new';powerWork.abort();}
- deliver(result);
+ if(retire==='renderer'){key='new';powerWork.abort();}
+ deliver(retire==='native'?{...result,preparationRetired:true}:result);
  if(retire){
-  await assert.rejects(pending,/wallpaper-power-paused/);
+  await assert.rejects(pending,retire==='native'?/media-power-transition/:/wallpaper-power-paused/);
   assert.deepEqual(effects,[]);
   assert.deepEqual(calls.slice(3).map(c=>c.name),command==='finish'?['gameMedia.cancel']:[]);
  }else{
@@ -122,5 +123,136 @@ for(const command of ['finish','fail'])for(const retire of [false,true]){
   assert.equal(calls.length,3);
  }
 }
-console.log('MEDIA_LEASE_POWER_OK cases=13 ports=memory');
+for(const mode of ['committed-after-retirement','native-denial-before-renderer','readback-pending','fresh']){
+ const calls=[],effects=[];
+ let key=mode==='fresh'?'new':'old',pending=false;
+ class RemoteError extends Error{}
+ const owner=make(()=>true,()=>({}),()=>key,()=>({scopeReadbackPending:pending}),RemoteError);
+ const original={...lease,key:'file-test',taskSlots:['dynamic']};
+ const bound={...original,key:'steam-570',bindingRevision:2};
+ const result={key:bound.key};
+ const scope=mode==='fresh'?[7,8,9]:[4,5,6];
+ Object.assign(owner,{workAllowed:()=>true,workCurrent:()=>true,powerWork:new AbortController(),
+  changed:(...args)=>effects.push(['changed',...args]),armRetry:()=>assert.fail('power denial scheduled retry'),
+  lookup:async()=>{effects.push(['lookup']);return result;}});
+ owner.port={enabled:()=>true,candidates:async()=>{effects.push(['metadata']);return {urls:[]};},invoke:async(command,args)=>{
+  calls.push({command,args});
+  if(command==='gameMedia.begin')return original;
+  if(command==='gameMedia.claim')return true;
+  if(command==='gameMedia.identify')return {verified:true,appId:570};
+  if(command==='gameMedia.bind'){
+   if(mode==='native-denial-before-renderer')throw new RemoteError('media-power-transition');
+   if(mode==='committed-after-retirement')key='new';
+   if(mode==='readback-pending')pending=true;
+   return bound;
+  }
+  if(command==='gameMedia.cancel')return true;
+  if(command==='gameMedia.finish')return result;
+  assert.fail(`unexpected settlement ${command}`);
+ }};
+ const job=owner.prepare({target:{appId:0,executable:'fixture.exe'},consumer:'ymcc',powerScope:scope,powerKey:key});
+ const base=['begin','claim','identify','bind'].map(name=>'gameMedia.'+name);
+ if(mode==='fresh'){
+  assert.equal(await job,result);
+  assert.deepEqual(calls.map(c=>c.command),[...base,'gameMedia.finish']);
+  assert.equal(calls.at(-1).args.bindingRevision,bound.bindingRevision);
+  assert.deepEqual(effects,[['metadata'],['changed','asset',bound.key],['lookup']]);
+ }else{
+  await assert.rejects(job,mode==='native-denial-before-renderer'?/media-power-transition/:/wallpaper-power-paused/);
+  assert.deepEqual(calls.map(c=>c.command),[...base,'gameMedia.cancel']);
+  const exact=mode==='native-denial-before-renderer'?original:bound;
+  assert.deepEqual(calls.at(-1).args,{key:exact.key,taskId:exact.taskId,bindingRevision:exact.bindingRevision});
+  assert.deepEqual(effects,[]);
+ }
+ assert(calls.filter(c=>c.command!=='gameMedia.cancel').every(c=>JSON.stringify(c.args.powerScope)===JSON.stringify(scope)));
+}
+for(const mode of ['retired-poster','retired-video','native-denial','fallback']){
+ const calls=[],effects=[];
+ class RemoteError extends Error{}
+ const owner=make(()=>true,()=>({}),()=> 'old',()=>({}),RemoteError);
+ const poster=mode==='retired-poster';
+ const original={...lease,taskSlots:poster?['static','dynamic']:['dynamic']};
+ const committed={...original,bindingRevision:2};
+ const sources=['first.mp4','second.webm'];
+ Object.assign(owner,{workAllowed:()=>true,workCurrent:()=>true,powerWork:new AbortController(),
+  plan:async source=>{effects.push(['plan',source]);return {source};},
+  changed:(...args)=>effects.push(['changed',...args]),armRetry:()=>assert.fail('install retirement scheduled retry'),
+  lookup:async()=>{effects.push(['lookup']);return committed;}});
+ owner.port={enabled:()=>true,candidates:async()=>({poster:poster?'poster.jpg':undefined,urls:sources}),invoke:async(command,args)=>{
+  calls.push({command,args});
+  if(command==='gameMedia.begin')return original;
+  if(command==='gameMedia.claim'||command==='gameMedia.cancel'||command==='gameMedia.finish')return true;
+  if(command==='gameMedia.install'){
+   if(mode==='native-denial')throw new RemoteError('media-power-transition');
+   if(mode!=='fallback')return {...committed,preparationRetired:true};
+   if(args.source===sources[0])throw new RemoteError('media-download-failed');
+   return committed;
+  }
+  assert.fail(`unexpected settlement ${command}`);
+ }};
+ const job=owner.prepare({target:{appId:570},consumer:'ymcc',powerScope:[4,5,6],powerKey:'old'});
+ if(mode==='fallback'){
+  assert.equal(await job,committed);
+  assert.deepEqual(calls.map(c=>c.command),['gameMedia.begin','gameMedia.claim','gameMedia.install','gameMedia.install','gameMedia.finish']);
+  assert.equal(calls.at(-1).args.bindingRevision,2);
+  assert.deepEqual(effects,[['plan',sources[0]],['plan',sources[1]],['changed','asset',lease.key],['changed','asset',lease.key],['lookup']]);
+ }else{
+  await assert.rejects(job,/media-power-transition/);
+  assert.deepEqual(calls.map(c=>c.command),['gameMedia.begin','gameMedia.claim','gameMedia.install','gameMedia.cancel']);
+  assert.deepEqual(calls.at(-1).args,{key:lease.key,taskId:lease.taskId,bindingRevision:mode==='native-denial'?1:2});
+  assert.deepEqual(effects,poster?[]:[['plan',sources[0]]]);
+ }
+}
+for(const mode of ['legacy-committed-retired','legacy-native-denied','legacy-current']){
+ const calls=[],effects=[];
+ class RemoteError extends Error{}
+ const owner=make(()=>true,()=>({}),()=> 'old',()=>({}),RemoteError);
+ const migrated={...lease,bindingRevision:2,dynamicReady:true,taskSlots:[]};
+ Object.assign(owner,{workAllowed:()=>true,workCurrent:()=>true,powerWork:new AbortController(),
+  changed:(...args)=>effects.push(args),armRetry:()=>assert.fail('retired legacy cooled down'),
+  lookup:async()=>{effects.push(['lookup']);return migrated;}});
+ owner.port={enabled:()=>true,candidates:async()=>assert.fail('legacy returned to network candidates'),invoke:async(command,args)=>{
+  calls.push({command,args});
+  if(command==='gameMedia.begin')return lease;
+  if(command==='gameMedia.claim'||command==='gameMedia.finish'||command==='gameMedia.cancel')return true;
+  if(command==='gameMedia.legacy'){
+   if(mode==='legacy-native-denied')throw new RemoteError('media-power-superseded');
+   return mode==='legacy-current'?migrated:{...migrated,preparationRetired:true};
+  }
+  assert.fail(command);
+ }};
+ const pending=owner.prepare({target:{appId:570,legacyTarget:{pid:10,processCreated:'birth'}},consumer:'ymcc',powerScope:[4,5,6],powerKey:'old'});
+ if(mode==='legacy-current'){
+  assert.equal(await pending,migrated);
+  assert.deepEqual(effects,[['asset',lease.key],['lookup']]);
+ }else{
+  await assert.rejects(pending,/media-power-(?:transition|superseded)/);
+  assert.deepEqual(effects,[]);
+  assert.deepEqual(calls.at(-1).args,{key:lease.key,taskId:lease.taskId,bindingRevision:mode==='legacy-native-denied'?1:2});
+ }
+ assert.deepEqual(calls.map(c=>c.command),['gameMedia.begin','gameMedia.claim','gameMedia.legacy',mode==='legacy-current'?'gameMedia.finish':'gameMedia.cancel']);
+ if(mode==='legacy-current')assert.equal(calls.at(-1).args.bindingRevision,2);
+}
+for(const revision of [undefined,20]){
+ const calls=[];
+ class RemoteError extends Error{}
+ const owner=make(()=>true,()=>({}),()=> 'old',()=>({}),RemoteError);
+ const work=new AbortController();
+ Object.assign(owner,{workAllowed:()=>true,workCurrent:()=>true,powerWork:work,
+  changed:()=>assert.fail('retired identify published'),armRetry:()=>assert.fail('retired identify entered cooldown'),
+  lookup:async()=>assert.fail('retired identify attempted lookup')});
+ owner.port={enabled:()=>true,invoke:async(command,args,options)=>{
+  calls.push({command,args,options});
+  if(command==='gameMedia.begin')return lease;
+  if(command==='gameMedia.claim'||command==='gameMedia.cancel')return true;
+  if(command==='gameMedia.identify')throw new RemoteError('media-power-transition');
+  assert.fail(command);
+ }};
+ await assert.rejects(owner.prepare({target:{appId:0,executable:'fixture.exe'},consumer:'ymcc',powerScope:[4,5,6],powerKey:'old',powerPublicationRevision:revision}),/media-power-transition/);
+ assert.deepEqual(calls.map(c=>c.command),['gameMedia.begin','gameMedia.claim','gameMedia.identify','gameMedia.cancel']);
+ assert.deepEqual(calls[2].args,{executable:'fixture.exe',powerScope:[4,5,6],...(revision===undefined?{}:{powerPublicationRevision:revision})});
+ assert.equal(calls[2].options.signal,work.signal);
+ assert.deepEqual(calls[3].args,{key:lease.key,taskId:lease.taskId,bindingRevision:lease.bindingRevision});
+}
+console.log('MEDIA_LEASE_POWER_OK cases=28 ports=memory');
 }

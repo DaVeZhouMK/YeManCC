@@ -29,7 +29,13 @@ using json=nlohmann::json;
 struct MachineIdentity{YmccFamily family=YmccFamily::Unknown;};
 static MachineIdentity g_machineIdentity;
 static bool aoac=false;
-static bool sgPlatformIsAlwaysOnAlwaysConnected(){return aoac;}
+static unsigned capabilityCalls=0;
+static void (*duringCapabilityQuery)()=nullptr;
+static bool sgPlatformIsAlwaysOnAlwaysConnected(){
+    ++capabilityCalls;
+    if(duringCapabilityQuery)duringCapabilityQuery();
+    return aoac;
+}
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<ULONGLONG> fixturePowerGeneration{1},g_inputHostVirtualIntentRevision{1},g_msiMainSourceRevision{1},g_msiFeedbackModeGeneration{1};
 static std::atomic<unsigned> g_xinputTopologyEpoch{1},g_xinputSlotIdentityEpoch{1},g_inputHostVirtualIntentWriters{0};
@@ -93,7 +99,7 @@ static unsigned assertions=0;
 static void require(bool value,const char* message){++assertions;if(!value)failures.push_back(cases.back()+": "+message);}
 static InputCaptureGamepadSnapshot sample(){InputCaptureGamepadSnapshot s;s.live=true;s.connectedMask=1;s.inputSource="xinput";s.readAttemptSequence=1;s.readPowerGeneration=fixturePowerGeneration;s.readMsiSourceRevision=1;s.readMsiModeGeneration=1;s.readStartedTick=s.readCompletedTick=now;s.readTopologyGeneration=g_xinputTopologyEpoch;s.readIdentityGeneration=g_xinputSlotIdentityEpoch;s.readContextStable=true;readSharedSystemPower(&s.sharedPower,sizeof(s.sharedPower));return s;}
 static InputFrameSubmission frame(const InputCaptureGamepadSnapshot& s,bool neutral=false){InputFrameSubmission f{};f.ticket={g_inputHostEpoch,fixturePowerGeneration.load(),g_inputHostVirtualIntentRevision.load(),neutral};f.sample=inputHostFrameSubmissionSample(&s);f.physicalSourceAdmitted=true;f.sourcePower=s.sharedPower;f.powerScope=g_inputHostInputPowerCache.acquire(&readSharedSystemPower,g_sharedPowerRevocations,sgShouldKeepInputDuringStandby());return f;}
-static void reset(){g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=true;g_inputHostInputPowerCache.reset();t_inputHostRequestPower.reset();g_sharedPowerRevocations.revoke();publication=notification=suspendSerial=1;pendingNotification=false;hardwareAllowed=readerAvailable=true;readerCalls=excludedLifecycleCalls=0;t_inputHostOneXStartWrite=false;t_inputHostDeferredPhysicalHideWrite=nullptr;t_inputHostDeferredPhysicalHideRefreshIssueActive=false;g_machineIdentity.family=YmccFamily::Unknown;aoac=false;g_powerLifecycle=PowerLifecycle::Ready;fixturePowerGeneration=1;g_inputReady=true;g_inputHostPowerAdmissionRevoked=false;g_inputHostFaultHoldsStart=false;g_msiDinputRouteDinputArmed=false;g_inputHostProcess=g_inputHostPrepared=g_inputHostNeutralized=true;g_inputHostTransportFault=false;g_inputHostEpoch=7;g_inputHostVirtualIntentRevision=1;g_inputHostVirtualIntentWriters=0;g_msiMainSourceRevision=1;g_xinputTopologyEpoch=g_xinputSlotIdentityEpoch=1;now=100;exitFence=false;msiEligible=true;}
+static void reset(){g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=true;g_inputHostInputPowerCache.reset();t_inputHostRequestPower.reset();g_sharedPowerRevocations.revoke();publication=notification=suspendSerial=1;pendingNotification=false;hardwareAllowed=readerAvailable=true;readerCalls=excludedLifecycleCalls=capabilityCalls=0;duringCapabilityQuery=nullptr;t_inputHostOneXStartWrite=false;t_inputHostDeferredPhysicalHideWrite=nullptr;t_inputHostDeferredPhysicalHideRefreshIssueActive=false;g_machineIdentity.family=YmccFamily::Unknown;aoac=false;g_powerLifecycle=PowerLifecycle::Ready;fixturePowerGeneration=1;g_inputReady=true;g_inputHostPowerAdmissionRevoked=false;g_inputHostFaultHoldsStart=false;g_msiDinputRouteDinputArmed=false;g_inputHostProcess=g_inputHostPrepared=g_inputHostNeutralized=true;g_inputHostTransportFault=false;g_inputHostEpoch=7;g_inputHostVirtualIntentRevision=1;g_inputHostVirtualIntentWriters=0;g_msiMainSourceRevision=1;g_xinputTopologyEpoch=g_xinputSlotIdentityEpoch=1;now=100;exitFence=false;msiEligible=true;}
 static bool collecting=true;
 static std::string selectedCase;
 static std::vector<std::string> registeredCases;
@@ -108,6 +114,32 @@ template<class F>static void run(const std::string& name,F test){
 }
 static void suite(bool sharedOnly){
  using V=ymcc::input::frameSubmission::Verdict;
+ run("writer-ready-skips-standby-capability",[]{
+  require(sgVirtualWriterAllowedNow(),"Ready admits with ordinary PC capability");
+  require(readerCalls==1&&capabilityCalls==0,"Ready takes one power observation and no capability read");
+  hardwareAllowed=false;
+  require(!sgVirtualWriterAllowedNow()&&readerCalls==2&&capabilityCalls==0,"Ready hardware denial remains closed");
+ });
+ run("writer-closed-phases-skip-standby-capability",[]{
+  g_powerLifecycle=PowerLifecycle::Suspending;require(!sgVirtualWriterAllowedNow(),"Suspending rejects");
+  g_powerLifecycle=PowerLifecycle::Suspended;require(!sgVirtualWriterAllowedNow(),"Suspended rejects");
+  g_powerLifecycle=PowerLifecycle::Resuming;pendingNotification=true;require(!sgVirtualWriterAllowedNow(),"pending resume rejects");
+  readerAvailable=false;require(!sgVirtualWriterAllowedNow(),"unknown rejects");
+  require(readerCalls==4&&capabilityCalls==0,"closed phases avoid capability reads");
+ });
+ run("writer-resuming-keeps-live-capability",[]{
+  g_powerLifecycle=PowerLifecycle::Resuming;
+  require(!sgVirtualWriterAllowedNow()&&readerCalls==2&&capabilityCalls==1,"ordinary PC resume is denied");
+  aoac=true;
+  require(sgVirtualWriterAllowedNow()&&readerCalls==4&&capabilityCalls==2,"new capability is consumed without caching");
+ });
+ run("writer-resuming-rechecks-after-capability",[]{
+  g_powerLifecycle=PowerLifecycle::Resuming;aoac=true;
+  duringCapabilityQuery=+[]{pendingNotification=true;};
+  require(!sgVirtualWriterAllowedNow()&&readerCalls==2&&capabilityCalls==1,"notification during capability query revokes write");
+  pendingNotification=false;duringCapabilityQuery=+[]{readerAvailable=false;};
+  require(!sgVirtualWriterAllowedNow()&&readerCalls==4&&capabilityCalls==2,"lost authority during capability query rejects");
+ });
  struct Profile{const char* name;YmccFamily family;bool aoac,keep;};
  for(const auto& profile:std::vector<Profile>{{"MSI",YmccFamily::MsiClaw,false,true},{"ROG",YmccFamily::AsusRogAllyX,false,true},{"GPD",YmccFamily::Gpd,false,true},{"AYANEO",YmccFamily::Ayanero,false,true},{"OneX",YmccFamily::OneXPlayer,false,true},{"SteamMachine-PC",YmccFamily::ValveSteamMachine,false,false},{"SteamMachine-AoAc",YmccFamily::ValveSteamMachine,true,true},{"unknown-PC",YmccFamily::Unknown,false,false},{"unknown-AoAc",YmccFamily::Unknown,true,true}}){
   for(const auto& phase:std::vector<std::pair<const char*,PowerLifecycle>>{{"ready",PowerLifecycle::Ready},{"suspending",PowerLifecycle::Suspending},{"suspended",PowerLifecycle::Suspended},{"resuming",PowerLifecycle::Resuming}}){
@@ -155,6 +187,40 @@ static void suite(bool sharedOnly){
    require(old&&WaitForSingleObject(old->event(),0)==WAIT_OBJECT_0,"Ready never resets borrowed old event");
   });
  }
+ run("shared/observation-boundary-deduplication",[]{
+  const auto oldSame=[](const sp::SharedPowerV1& a,const sp::SharedPowerV1& b){
+   return sp::powerObservationKnown(a)&&sp::powerObservationKnown(b)&&a.generation==b.generation&&
+       a.suspendSerial==b.suspendSerial&&a.observedNotificationSequence==b.observedNotificationSequence&&
+       a.phase==b.phase&&a.flags==b.flags&&b.publicationRevision>=a.publicationRevision;
+  };
+  const auto verify=[&](const sp::SharedPowerV1& a,const sp::SharedPowerV1& b){
+   require(sp::samePowerObservationBoundary(a,b)==(oldSame(a,b)||oldSame(b,a)),"boundary equals old bidirectional comparison");
+   require(sp::samePowerObservation(a,b)==oldSame(a,b),"directional comparison preserves publication ordering");
+  };
+  auto ready=sample().sharedPower;
+  for(unsigned edge=0;edge<11;++edge){
+   auto other=ready;
+   switch(edge){
+   case 0: break;
+   case 1: other.publicationRevision=0;break;
+   case 2: other.publicationRevision=UINT64_MAX;break;
+   case 3: --other.size;break;
+   case 4: ++other.version;break;
+   case 5: other.generation=0;break;
+   case 6: ++other.generation;break;
+   case 7: other.phase=4;break;
+   case 8: other.flags=0;break;
+   case 9: ++other.observedNotificationSequence;break;
+   case 10: ++other.suspendSerial;break;
+   }
+   verify(ready,other);verify(other,ready);verify(other,other);
+  }
+  for(std::uint32_t phase=0;phase<4;++phase){
+   auto other=ready;other.phase=phase;other.flags|=sp::kNotificationPending;
+   verify(ready,other);verify(other,ready);verify(other,other);
+   other.flags=ready.flags;verify(ready,other);verify(other,ready);verify(other,other);
+  }
+ });
  run("shared/fresh-read-older-cached-scope-publication",[]{
   auto old=frame(sample());auto scope=old.powerScope;const HANDLE event=scope->event();
   ++publication;auto fresh=frame(sample());

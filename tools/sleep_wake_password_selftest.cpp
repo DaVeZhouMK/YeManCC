@@ -47,7 +47,9 @@ struct FakePowerApi {
 };
 int wmain(int argc, wchar_t** argv) {
     try {
-        check(argc == 2, "Output directory required");
+        check(argc == 2 || (argc == 3 && std::wstring(argv[2]) == L"--live-read-only"),
+            "Expected output directory and optional --live-read-only");
+        const bool liveReadOnly = argc == 3;
         const std::filesystem::path out(argv[1]); std::filesystem::create_directories(out);
         std::vector<std::string> cases;
         check(guidText(Scheme) == "{1cb8b882-a900-4b9f-9bac-99d151e64441}", "Fixed YMCC scheme ID");
@@ -203,19 +205,25 @@ int wmain(int argc, wchar_t** argv) {
                 partialRevoked.queries == 0 && partialRevoked.activations == 0,
                 "Revocation after PCIe AC commit suppresses DC, reactivation and rollback");
             cases.push_back("PCIe ASPM: revocation after AC commit cannot write DC, reactivate or roll back");
-            pcie::WindowsPowerApi system;
-            const auto pcieLive = read(system, {}, 2);
-            std::cout << "PCIe read-only: known=" << pcieLive.known << " AC=" << pcieLive.ac << " DC=" << pcieLive.dc << " code=" << pcieLive.error << '\n';
         }
-        // The only live-system action in this selftest is reading the fixed plan.
-        // There are deliberately no calls to WindowsPowerApi::write or any scheme activation.
-        WindowsPowerApi system;
-        const auto live = read(system);
-        cases.push_back("Actual Windows fixed-plan AC/DC snapshot is read-only; no installed power values are changed");
+        json live = nullptr;
+        json pcieLive = nullptr;
+        if (liveReadOnly) {
+            // Only opt-in fixed-plan reads; never call either adapter's write or activation methods.
+            WindowsPowerApi wakeSystem;
+            const auto wake = read(wakeSystem);
+            live = {{"known", wake.known}, {"ac", wake.ac}, {"dc", wake.dc}, {"win32Error", wake.error}};
+            ymcc::yeman_pcie_power_savings::WindowsPowerApi pcieSystem;
+            const auto pcieState = read(pcieSystem, {}, 2);
+            pcieLive = {{"known", pcieState.known}, {"ac", pcieState.ac}, {"dc", pcieState.dc}, {"win32Error", pcieState.error}};
+        }
         const json report = {{"suite", "Sleep wake password native"}, {"passed", cases.size()}, {"cases", cases},
-            {"liveReadOnly", {{"known", live.known}, {"ac", live.ac}, {"dc", live.dc}, {"win32Error", live.error}}},
-            {"scope", "Production fixed-GUID transaction with fake writes; actual YMCC scheme read-only; no Balanced/installed settings writes"}};
-        std::ofstream(out / "native-results.json") << report.dump(2);
+            {"liveReadOnlyRequested", liveReadOnly}, {"liveReadOnly", live}, {"pcieLiveReadOnly", pcieLive},
+            {"scope", "Production fixed-GUID transactions with fake Power APIs; optional fixed-plan reads only; no installed settings writes"}};
+        std::ofstream result(out / "native-results.json");
+        result << report.dump(2);
+        result.close();
+        check(static_cast<bool>(result), "Unable to write fixture results");
         std::cout << report.dump(2) << '\n'; return 0;
     } catch (const std::exception& e) {
         std::cerr << "Sleep wake password selftest failed: " << e.what() << '\n'; return 1;

@@ -1,0 +1,60 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media.h"
+#include "sleep_power_revocation.h"
+#include <iostream>
+using json=ymcc::media::Json;
+namespace fs=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static std::unique_ptr<ymcc::media::Store> store;
+static unsigned calls=0,checks=0;
+static bool revokeOnStore=false;
+static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;*out=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++calls;if(revokeOnStore){revokeOnStore=false;revoke();}return *store;}
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto identity=[] {
+/* HELPERS */
+    return /* IDENTITY */;
+}();
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static bool rejected(const auto& work){try{work();return false;}catch(const std::exception& e){return std::string_view(e.what())=="media-power-transition";}}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)return 2;
+    const fs::path dir=argv[1];
+    const std::string exe=R"(G:\YeManCC-Work\Synthetic\Example.exe)";
+    const auto cache=custom_steam_library::identity_cache::cachePath(dir,exe);
+    fs::create_directories(cache.parent_path());
+    const json match={{"appId",555},{"formalName","Fixture Game"},{"primaryProvider","steam"},{"identityStatus","verified"},
+        {"steamVerificationStatus","steam-verified"},{"resolverVersion","steam-official-fuzzy-global-v4"}};
+    const auto raw=json{{"executable",exe},{"match",match},{"updatedAt",0}}.dump();
+    {std::ofstream f(cache,std::ios::binary);f<<raw;if(!f)throw std::runtime_error("write fixture cache");}
+    store=std::make_unique<ymcc::media::Store>(dir);
+    fact.generation=5;fact.suspendSerial=2;fact.observedNotificationSequence=4;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const auto admit=[&](const auto& a){return ingress("gameMedia.identity",a);};
+    const json base={{"executable",exe}};
+    auto old=admit(base);revoke();
+    const bool stale=rejected([&]{identity(old);});
+    std::cout<<json{{"staleRefused",stale},{"storeCalls",calls}}.dump()<<'\n';
+    check(stale&&calls==0,"stale identity reached Store under newer Ready");
+    auto foreign=base;foreign["powerScope"]=json::array({5,2,4});foreign["_nativeMediaReadPower"]=old.at("_nativeMediaReadPower");
+    check(rejected([&]{identity(admit(foreign));})&&calls==0,"stale wire scope or forged proof reached Store");
+    fact.flags|=power::kNotificationPending;auto pending=admit(base);fact.flags&=~power::kNotificationPending;
+    check(rejected([&]{identity(pending);})&&calls==0,"pending ingress borrowed Ready");
+    revokeOnStore=true;
+    check(rejected([&]{identity(admit(base));})&&calls==1,"revoked Store result escaped as a hit or miss");
+    check(identity(admit(base)).at("appId")==555&&calls==2,"fresh scope cannot read the original verified cache");
+    check(identity(admit(json{{"executable",exe+".missing"}})).empty(),"ordinary cache miss became an error");
+    std::ifstream saved(cache,std::ios::binary);const std::string bytes((std::istreambuf_iterator<char>(saved)),{});
+    check(bytes==raw,"verified cache changed during read or revocation");
+    std::cout<<"PASS "<<checks<<" checks\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

@@ -15,7 +15,7 @@ pushd "%~dp0"
 if not defined YEMAN_WORKSPACE_ROOT set "YEMAN_WORKSPACE_ROOT=%~dp0..\..\..\.."
 for %%I in ("%YEMAN_WORKSPACE_ROOT%") do set "OUTDIR=%%~fI\Build\App\Native"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
-"%VCToolsInstallDir%bin\Hostx64\x86\cl.exe" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DNDEBUG /DUNICODE /D_UNICODE /LD overlay_bridge.cpp /Fo"%OUTDIR%\overlay_bridge.obj" /Fe"%OUTDIR%\YMCCOverlayBridge.dll" /link /DEF:overlay_bridge.def /IMPLIB:"%OUTDIR%\YMCCOverlayBridge.lib" /MACHINE:x86 user32.lib
+"%VCToolsInstallDir%bin\Hostx64\x86\cl.exe" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DNDEBUG /DUNICODE /D_UNICODE /LD overlay_bridge.cpp /Fo"%OUTDIR%\overlay_bridge.obj" /Fe"%OUTDIR%\YMCCOverlayBridge.dll" /link /DEF:overlay_bridge.def /IMPLIB:"%OUTDIR%\YMCCOverlayBridge.lib" /MACHINE:x86 user32.lib advapi32.lib
 set "RC=%errorlevel%"
 popd
 exit /b %RC%

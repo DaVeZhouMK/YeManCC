@@ -98,14 +98,11 @@ static bool physicalSourceReaderSample(ymcc::physicalreader::Sample&){return fal
 @@CANONICAL_AXIS@@
 @@CANONICAL_PAD@@
 @@BIND_STANDARD_INPUT@@
-struct CommonControllerHidRead {
- std::uint64_t sequence=0,observedTick=0;
- bool independentTriggers=false,completeBasic=false;
- std::uint32_t combinedTriggerRaw=0;
- bool isolationSharedRead=false;
-};
+@@COMMON_HID_READ@@
 static bool commonControllerHidRead(XINPUT_GAMEPAD&,CommonControllerHidRead&,bool,bool){return false;}
 static struct { ymcc::VirtualOutputSourceWindow window; DWORD physicalMask; unsigned identity; } g_inputHostFallbackXinputRead;
+// Independent desktop mouse observation is not an MSI admission effect.
+[[maybe_unused]] static void nativeDesktopMouseObserveXinput(const decltype(g_inputHostFallbackXinputRead)&,DWORD) {}
 static void readState(){
  const bool publishUi=false;
  const DWORD physicalMask=0;

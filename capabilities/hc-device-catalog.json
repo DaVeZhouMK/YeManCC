@@ -22956,9 +22956,9 @@
     "tdp": {
       "schemaVersion": 1,
       "libraryId": "ymcc.uxtu.tdp",
-      "version": "26.3.1",
+      "version": "26.3.2",
       "policyFile": "capabilities/uxtu-tdp-policy.json",
-      "policySha256": "4342190630c4bd570d4123feca7fc01c1edcccc41d471b77ec922b13fae207bf",
+      "policySha256": "fb581e1f436976978f7f93ad62d4655b9d4e726c448ea0d65cbe8f4559e06d08",
       "modelBinding": {
         "source": "diagnostics-only; not capability, admission or watt limits",
         "registeredModels": 92,
@@ -22994,6 +22994,17 @@
           "reason": "User confirms working 9950 path; capability difference only. Preserve original three MP1 writes; future effect-logic upgrade is out of current scope."
         }
       ],
+      "intelTdp": {
+        "candidate": true,
+        "mechanism": "package_rapl_msr_0x610",
+        "runtimeChecks": [
+          "msr_0x606_unit",
+          "msr_0x610_lock",
+          "reject_unrepresentable_encoded_limit_before_write",
+          "original_write_receipt"
+        ],
+        "rawPowerFieldMaximum": 32767
+      },
       "ccdControl": {
         "operation": "process_affinity",
         "effectScope": "global_process_affinity_by_l3_domain",
@@ -23019,8 +23030,8 @@
           "encodingProducer": {
             "nonHsmp": "u20",
             "hsmp": "u16",
-            "source": "Views/Windows/MainWindow.xaml.cs::EncodeCurveOptimiserOffset",
-            "staticAllCoreSource": "Views/Pages/CustomPresets.xaml.cs",
+            "source": "Services/PresetCommandBuilder.cs",
+            "staticAllCoreSource": "Services/PresetCommandBuilder.cs",
             "translatorSource": "Scripts/RyzenAdj_To_UXTU.cs",
             "scope": "YMCC static all-core CPU offset only"
           },
@@ -23089,7 +23100,7 @@
         "revision": 1,
         "amdStrixHalo": {
           "id": "ymcc-strix-halo-pm-388-r1",
-          "ownership": "YMCC extension on existing unified capability bus; fixed UXTU 26.3.1 remains the write recipe source",
+          "ownership": "YMCC extension on existing unified capability bus; fixed UXTU 26.3.2 remains the write recipe source",
           "cpu": {
             "family": 26,
             "models": [

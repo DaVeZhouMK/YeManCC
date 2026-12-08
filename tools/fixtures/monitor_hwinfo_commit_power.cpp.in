@@ -1,0 +1,176 @@
+#define NOMINMAX
+#include "monitor_hwinfo_manager.h"
+#include <fstream>
+#include <iostream>
+using namespace ymcc::hwinfo;
+namespace hwinfo=ymcc::hwinfo;
+
+namespace projected {
+// ACTUAL_ATOMIC
+// ACTUAL_JOURNAL
+
+struct Configuration {
+    std::wstring destination;
+    bool revokeOnPlan=false, revokeOnVerify=false, retired=false;
+    std::function<bool()> cancelled=[this]{return retired;};
+    unsigned targetWrites=0;
+    void assertStopped(){}
+    bool wait(unsigned){return !retired;}
+    std::string planned(const Request&,const std::optional<std::string>&){
+        if(revokeOnPlan)retired=true;
+        return "[Settings]\r\nSensorsSM=1\r\n";
+    }
+    void writeAtomic(const std::wstring& p,const std::string& bytes,bool keep=false,const std::function<void()>& guard={}) {
+        if(p==destination)++targetWrites;
+#if FIXTURE_SCOPED
+        projected::writeAtomic(p,bytes,keep,guard);
+#else
+        projected::writeAtomic(p,bytes,keep);
+#endif
+        if(revokeOnVerify&&p==destination&&!retired){
+            retired=true;
+            throw Error(5,"fixture: replacement succeeded; verify read locked",false,ERROR_SHARING_VIOLATION);
+        }
+    }
+// ACTUAL_CONFIGURE
+};
+struct Journal {
+    std::wstring destination;
+    std::map<std::string,std::string> files;
+    std::map<std::wstring,SensorState> states;
+    unsigned registryWrites=0;
+    bool retired=false,firstBackup=false,firstSetting=false,postCommitVerify=false;
+    explicit Journal(std::wstring path):destination(std::move(path)){
+        for(const auto& key:sensorGroups())states[key]={true,1};
+    }
+    bool interrupted(){return retired;}
+    bool enabled(){return true;}bool verified(){return true;}void stopped(){}
+    std::optional<std::string> read(const std::string& kind){auto i=files.find(kind);return i==files.end()?std::nullopt:std::optional<std::string>{i->second};}
+    std::string phase(){auto last=read("last");return last?SensorJson::parse(*last).value("phase",std::string{}):"missing";}
+    void write(const std::string& kind,const std::string& raw,const std::optional<std::string>& expected){
+        if(read(kind)!=expected)throw Error(8,"fixture concurrent write");
+        files[kind]=raw;
+        if(firstBackup&&kind=="original"){retired=true;firstBackup=false;}
+        if(postCommitVerify&&kind=="last"&&phase()=="committed"){
+            retired=true;postCommitVerify=false;
+            throw Error(5,"fixture: committed sensor receipt verify read locked",false,ERROR_SHARING_VIOLATION);
+        }
+    }
+    SensorState state(const std::wstring& key){return states.at(key);}
+    void set(const std::wstring& key,SensorState state){states[key]=state;++registryWrites;if(firstSetting){retired=true;firstSetting=false;}}
+};
+}
+
+namespace launchTest {
+static bool revoked=false,onAssert=false,onLaunch=false;
+static unsigned shellCalls=0,affinityCalls=0;
+static BOOL shell(SHELLEXECUTEINFOW* info){
+    ++shellCalls;if(onLaunch)revoked=true;
+    info->hProcess=CreateEventW(nullptr,TRUE,FALSE,nullptr);return info->hProcess!=nullptr;
+}
+static BOOL affinity(HANDLE,DWORD_PTR){++affinityCalls;return TRUE;}
+struct Operations {
+    Handle producer;
+    std::function<bool()> cancelled=[]{return revoked;};
+    bool interrupted(){return cancelled();}
+    void assertStopped(){if(onAssert)revoked=true;}
+#define ShellExecuteExW shell
+#define SetProcessAffinityMask affinity
+// ACTUAL_LAUNCH
+#undef SetProcessAffinityMask
+#undef ShellExecuteExW
+};
+}
+
+namespace registryTest {
+static bool revoked=false;
+static unsigned setCalls=0,deleteCalls=0;
+static LSTATUS create(HKEY,LPCWSTR,DWORD,LPWSTR,DWORD,REGSAM,const LPSECURITY_ATTRIBUTES,PHKEY,LPDWORD){revoked=true;return ERROR_SUCCESS;}
+static LSTATUS open(HKEY,LPCWSTR,DWORD,REGSAM,PHKEY){revoked=true;return ERROR_SUCCESS;}
+static LSTATUS set(HKEY,LPCWSTR,DWORD,DWORD,const BYTE*,DWORD){++setCalls;return ERROR_SUCCESS;}
+static LSTATUS erase(HKEY,LPCWSTR){++deleteCalls;return ERROR_SUCCESS;}
+#define RegCreateKeyExW create
+#define RegOpenKeyExW open
+#define RegSetValueExW set
+#define RegDeleteValueW erase
+// ACTUAL_REGISTRY_SET
+#undef RegCreateKeyExW
+#undef RegOpenKeyExW
+#undef RegSetValueExW
+#undef RegDeleteValueW
+}
+
+static int tryCode(const auto&fn){try{fn();return 0;}catch(const Error&e){return e.code;}}
+int main(int argc,char**argv){
+    if(argc!=3)return 2;
+    const std::filesystem::path folder=argv[1];std::filesystem::create_directories(folder);
+    const std::string original="[Settings]\r\nSensorsSM=0\r\n",planned="[Settings]\r\nSensorsSM=1\r\n";
+    const auto path=[&](const wchar_t* name){return (folder/name).wstring();};
+    bool ok=true;Json rows=Json::array();
+    const auto check=[&](const char* name,bool pass){rows.push_back({{"name",name},{"ok",pass}});ok&=pass;};
+    {
+        const auto ini=path(L"atomic.ini");hwinfo::writeAtomic(ini,original);int calls=0;
+        const auto code=tryCode([&]{
+#if FIXTURE_SCOPED
+            projected::writeAtomic(ini,planned,false,[&]{if(++calls==2)throw Error(15,"fixture revoke after flush");});
+#else
+            projected::writeAtomic(ini,planned);
+#endif
+        });
+        check("retire after staging blocks replacement and keeps original bytes",code==15&&calls==2&&readBytes(ini,1024)==original);
+    }
+    {
+        projected::Configuration c;c.destination=path(L"planning.ini");hwinfo::writeAtomic(c.destination,original);c.revokeOnPlan=true;
+        const auto code=tryCode([&]{c.configure(L"",{});});
+        check("retire during planning does not create backups or update live config",code==15&&c.targetWrites==0&&readBytes(c.destination,1024)==original&&!exists(c.destination+L".ymcc-original.bak"));
+    }
+    {
+        projected::Configuration c;c.destination=path(L"already-committed.ini");hwinfo::writeAtomic(c.destination,original);c.revokeOnVerify=true;
+        const auto code=tryCode([&]{c.configure(L"",{});});
+        check("retire while verifying an already replaced INI never restores old bytes",code==15&&c.targetWrites==1&&readBytes(c.destination,1024)==planned);
+    }
+    {
+        projected::Journal j(path(L"split-original.ini"));j.firstBackup=true;
+        const auto result=projected::sensorJournalBudget(j);
+        const bool durable=j.phase()=="prepared"&&j.files.count("original")&&j.files.size()==2&&j.registryWrites==0;
+        j.retired=false;
+        check("retire during first backup series leaves recoverable journal before registry writes",result=="unconfirmed-power-retired"&&durable&&projected::sensorJournalBudget(j)=="configured"&&j.phase()=="committed");
+    }
+    {
+        projected::Journal j(path(L"first-set.ini"));j.firstSetting=true;
+        const auto result=projected::sensorJournalBudget(j);
+        const bool stopped=j.phase()=="prepared"&&j.registryWrites==1;
+        j.retired=false;
+        check("retire after first sensor change stops further mutations and new permit reconciles",result=="unconfirmed-power-retired"&&stopped&&projected::sensorJournalBudget(j)=="configured"&&j.phase()=="committed");
+    }
+    {
+        projected::Journal j(path(L"already-committed-sensor.ini"));j.postCommitVerify=true;
+        const auto result=projected::sensorJournalBudget(j);
+        check("retire after committed sensor receipt does not roll back registry state",result=="unconfirmed-power-retired"&&j.phase()=="committed"&&j.registryWrites==sensorGroups().size()&&j.state(L"F0000101_0")==SensorState{true,0});
+    }
+    {
+        using namespace launchTest;
+        launchTest::Operations a;onAssert=true;
+        const auto status=tryCode([&]{a.launch(path(L"never-launch.exe"));});
+        check("retire during final producer check blocks Shell launch",status==15&&shellCalls==0&&affinityCalls==0);
+        onAssert=false;revoked=false;shellCalls=affinityCalls=0;onLaunch=true;
+        const auto next=tryCode([&]{a.launch(path(L"never-launch.exe"));});
+        check("retire after Shell launch retains process but skips additional affinity mutation",next==0&&shellCalls==1&&affinityCalls==0&&bool(a.producer));
+    }
+    {
+        const auto attempt=[](bool exists){return tryCode([&]{
+#if FIXTURE_SCOPED
+            registryTest::writeSensor(L"F0000101_0",SensorState{exists,0},[]{return registryTest::revoked;});
+#else
+            registryTest::writeSensor(L"F0000101_0",SensorState{exists,0});
+#endif
+        });};
+        const auto set=attempt(true);registryTest::revoked=false;const auto erase=attempt(false);
+        check("registry set and delete recheck permit after opening the key",set==15&&erase==15&&registryTest::setCalls==0&&registryTest::deleteCalls==0);
+    }
+    bool clean=true;
+    for(const auto& entry:std::filesystem::directory_iterator(folder))if(entry.path().filename().wstring().find(L".ymcc-tmp-")!=std::wstring::npos)clean=false;
+    check("no staged config temporary file escapes cleanup",clean);
+    std::ofstream(argv[2])<<Json({{"ok",ok},{"checks",rows},{"scope","Real atomic file IO; fixture-private config, projected production commit points; inert registry, HWiNFO and launch."}}).dump(2);
+    return ok?0:1;
+}

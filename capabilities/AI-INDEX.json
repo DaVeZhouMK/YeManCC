@@ -552,6 +552,72 @@
       "editMode": "preserve-source-provenance-update-through-original-owner"
     },
     {
+      "path": "capabilities/upstream/uxtu-26.3.2/Family.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/IntelPawnIO.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/IntelRegisterTuning.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/IntelTuningCommands.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/Intel_Management.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/LICENSE",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/PresetCommandBuilder.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/RyzenAdj_To_UXTU.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/RyzenSmu.cs",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/modules/IntelMSR.bin",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
+      "path": "capabilities/upstream/uxtu-26.3.2/modules/RyzenSMU.bin",
+      "group": "upstream-provenance",
+      "summary": "UXTU 26.3.2 固定 Git 来源与 SHA256；文件存在不表示当前已启用或硬件已接受。",
+      "editMode": "preserve-source-provenance-update-through-original-owner"
+    },
+    {
       "path": "capabilities/USER-SCOPE-DECISIONS.json",
       "group": "scope",
       "summary": "用户排除及性能/接线边界",

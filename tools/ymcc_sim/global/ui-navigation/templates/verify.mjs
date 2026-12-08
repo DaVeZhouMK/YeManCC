@@ -268,7 +268,7 @@ async function checkShortcutRetirement(height){
   f=await open('/sleep',height);
   await actionCase('Sleep abnormal recovery retains switch, concise disclosure, and removes long timing note',height,async()=>{
     await press(f,f.locator('[data-settings-section="protection"]'));
-    const powerChange=f.getByRole('switch',{name:'供电变动唤醒重睡',exact:true});
+    const powerChange=f.getByRole('switch',{name:'非手动唤醒重睡',exact:true});
     assert.equal(await powerChange.count(),1);
     assert.match(await powerChange.locator('xpath=ancestor::*[contains(@class,"toggle-row")]').locator('.toggle-desc').innerText(),/电源变动/);
     await press(f,powerChange);assert.equal(await f.evaluate(()=>window.__sleepFixture.retryOnNonUserWake),false);
@@ -285,10 +285,10 @@ async function checkShortcutRetirement(height){
   await actionCase('Sleep timeout independently enables guard and preserves the other retry choices',height,async()=>{
     const timeout=f.getByRole('switch',{name:'睡眠超时',exact:true});
     const entry=f.getByRole('switch',{name:'入睡失败重试',exact:true});
-    const wake=f.getByRole('switch',{name:'供电变动唤醒重睡',exact:true});
+    const wake=f.getByRole('switch',{name:'非手动唤醒重睡',exact:true});
     const pause=f.getByRole('switch',{name:'睡眠暂停游戏',exact:true});
     assert.equal(await timeout.getAttribute('aria-checked'),'false');
-    assert.equal(await timeout.locator('xpath=ancestor::*[contains(@class,"toggle-row")]').locator('.toggle-desc').innerText(),'电源键睡眠满240秒仍在运行时重试，唤醒优先');
+    assert.equal(await timeout.locator('xpath=ancestor::*[contains(@class,"toggle-row")]').locator('.toggle-desc').innerText(),'电源键发起睡眠后，满 240 秒仍未确认入睡且符合条件时重试，人工唤醒优先。');
     await press(f,pause);await press(f,entry);await press(f,wake);
     assert.equal(await f.evaluate(()=>window.__sleepFixture.enabled),false);
     await press(f,timeout);

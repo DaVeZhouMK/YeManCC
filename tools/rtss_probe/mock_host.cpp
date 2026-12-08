@@ -1,6 +1,6 @@
 #include <windows.h>
 #include <cwchar>
-#include "../../native/rtss/protocol.h"
+#include "../../native/rtss/overlay_power_wire.h"
 static WNDPROC originalBridgeProc = nullptr;
 static BOOL CALLBACK findOwnBridge(HWND window, LPARAM value) {
     DWORD pid = 0;
@@ -16,6 +16,16 @@ static BOOL CALLBACK findOwnBridge(HWND window, LPARAM value) {
 static LRESULT CALLBACK probeBridgeProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_COPYDATA && l) {
         const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(l);
+        if(data->dwData==ymcc::rtss::kOverlayPowerStatusTag&&data->cbData==sizeof(ymcc::rtss::OverlayPowerPacket)){
+            const auto reply=CallWindowProcW(originalBridgeProc,window,message,w,l);
+            if(reply==static_cast<LRESULT>(ymcc::rtss::Reply::Complete)){
+                if(GetFileAttributesW(L"mock-corrupt-persisted-layout")!=INVALID_FILE_ATTRIBUTES)
+                    WritePrivateProfileStringW(L"Settings",L"Layout",L"Empty.ovl",L".\\Plugins\\Client\\OverlayEditor.cfg");
+                if(GetFileAttributesW(L"mock-delete-persisted-layout")!=INVALID_FILE_ATTRIBUTES)
+                    DeleteFileW(L".\\Plugins\\Client\\OverlayEditor.cfg");
+            }
+            return reply;
+        }
         if (data->dwData == ymcc::rtss::kCopyDataTag && data->cbData == sizeof(ymcc::rtss::Packet) && data->lpData) {
             ymcc::rtss::Packet packet{};
             std::memcpy(&packet, data->lpData, sizeof(packet));
@@ -31,6 +41,9 @@ static LRESULT CALLBACK probeBridgeProc(HWND window, UINT message, WPARAM w, LPA
                 }
                 return reply;
             }
+            if (packet.command == ymcc::rtss::Command::ScopedCapabilities &&
+                GetFileAttributesW(L"mock-old-osd-bridge") != INVALID_FILE_ATTRIBUTES)
+                return static_cast<LRESULT>(ymcc::rtss::Reply::Invalid);
             if (packet.command == ymcc::rtss::Command::Ping) {
                 if (GetFileAttributesW(L"mock-incompatible-bridge") != INVALID_FILE_ATTRIBUTES)
                     return static_cast<LRESULT>(ymcc::rtss::Reply::Invalid);

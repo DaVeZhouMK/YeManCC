@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
  [string]$RecoveryScript='',
  [string]$BeforeScript='',
@@ -6,9 +6,13 @@ param(
 )
 $ErrorActionPreference='Stop'
 if(!$RecoveryScript){$RecoveryScript=Join-Path $PSScriptRoot '../PowerControl/YeManHWiNFO.ps1'}
-if(!$OutputDirectory){$OutputDirectory=Join-Path $PSScriptRoot '../../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-readonly-health-20261016'}
-$OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
-[void][IO.Directory]::CreateDirectory($OutputDirectory)
+$RecoveryScript = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RecoveryScript)
+if ($BeforeScript) {
+ $BeforeScript = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BeforeScript)
+}
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+Invoke-YmccWorkspaceFixture -Prefix 'hwinfo-readonly-health' -ToolsDirectory $PSScriptRoot -OutputDirectory $OutputDirectory -Action {
+ param($OutputDirectory)
 $identity='YMCC_READONLY_HEALTH_'+[Guid]::NewGuid().ToString('N')
 function Read-Functions([string]$Path){
  $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile([IO.Path]::GetFullPath($Path),[ref]$tokens,[ref]$errors)
@@ -85,20 +89,34 @@ try{
  $v.Write(32,[uint32]($v.Capacity-8));Check 'out of bounds reading remains rejected' (!(Proof after).healthy);$v.Write(32,[uint32]440)
  # Test the ACTUAL healthy-start transaction: mock only process/configuration
  # side effects, use a unique mutex and the unchanged production health function.
- foreach($name in @('Invoke-HWiNFORecovery','Test-HWiNFOHealth','Invoke-HWiNFORecoveryEntry')){. ([scriptblock]::Create((Isolate-Names $functions[$name])))}
+ $healthFunctions = @(
+  'Fail', 'Test-HWiNFOConfigFile', 'Assert-HWiNFOBackupSet',
+  'Read-HWiNFOSensorReceipt', 'Test-HWiNFOSensorReceiptPair',
+  'Invoke-HWiNFORecovery', 'Test-HWiNFOHealth', 'Invoke-HWiNFORecoveryEntry'
+ )
+ foreach($name in $healthFunctions){. ([scriptblock]::Create((Isolate-Names $functions[$name])))}
  $script:stops=0;$script:plans=0;$script:copies=0;$script:launches=0;$script:registryCalls=0;$script:resolves=0;$script:useAfter=$true
  $script:Mode='start';$script:Elevated=$false;$script:SensorIntervalMs=0;$script:ExecutablePath=''
  function Test-HWiNFOSharedMemory{param([int]$ExpectedIntervalMs=0,[ref]$ProducerProof)if($script:useAfter){return Test-AfterProbe -ExpectedIntervalMs $ExpectedIntervalMs -ProducerProof $ProducerProof}else{return Test-BeforeProbe -ExpectedIntervalMs $ExpectedIntervalMs -ProducerProof $ProducerProof}}
  function Get-Process{[CmdletBinding()]param([string]$Name,[int]$Id)return [pscustomobject]@{Id=123;ProcessorAffinity=[IntPtr]0}}
- function Resolve-HWiNFO{$script:resolves++;return 'C:\YMCC-Isolated-Never-Executed\HWiNFO64.exe'}
+ $exePath = Join-Path $OutputDirectory 'HWiNFO64.exe'
+ function Resolve-HWiNFO{$script:resolves++;return $exePath}
  function Get-HWiNFOConfigPlan{param($Destination,$RequestedIntervalMs)$script:plans++;return @{}}
  function Stop-HWiNFO{$script:stops++}
  function Copy-HWiNFOConfig{param($Destination)$script:copies++}
  function Invoke-HWiNFOSensorBudget{param($Executable,$Destination)$script:registryCalls++}
  function Start-Process{[CmdletBinding()]param($FilePath,$WorkingDirectory,$WindowStyle,[switch]$PassThru)$script:launches++;throw 'Inert launch boundary: no real process is launched'}
  for($i=0;$i -lt 8;$i++){Check ('healthy read-only start '+$i+' is a successful no-op') ((Invoke-HWiNFORecovery) -eq 0)}
- Check 'healthy read-only starts perform zero stop/config/registry/launch work' ($stops -eq 0 -and $plans -eq 0 -and $copies -eq 0 -and $launches -eq 0 -and $registryCalls -eq 0 -and $resolves -eq 0)
+ Check 'healthy read-only starts resolve the path once per start without stop/config/registry/launch work' ($resolves -eq 8 -and $stops -eq 0 -and $plans -eq 0 -and $copies -eq 0 -and $launches -eq 0 -and $registryCalls -eq 0)
  $script:SensorIntervalMs=1500;Check 'healthy explicit period change is still deferred' ((Invoke-HWiNFORecovery) -eq 12);$script:SensorIntervalMs=0
+ $debtPath = Join-Path $OutputDirectory 'HWiNFO64.INI.ymcc-original.bak'
+ [void][IO.Directory]::CreateDirectory($debtPath)
+ try {
+  Check 'healthy read-only start reports a non-regular backup' ((Invoke-HWiNFORecovery) -eq 16)
+  Check 'healthy backup rejection leaves process and configuration alone' ($stops -eq 0 -and $plans -eq 0 -and $copies -eq 0 -and $launches -eq 0 -and $registryCalls -eq 0)
+ } finally {
+  [IO.Directory]::Delete($debtPath)
+ }
  $script:useAfter=$false;try{[void](Invoke-HWiNFORecovery)}catch{}
  Check 'old access policy would enter the unnecessary recovery path' ($stops -eq 1 -and $plans -eq 1 -and $copies -eq 1 -and $registryCalls -eq 1)
  [void]$observations.Add(@{case='read-only healthy start';oldRecoveryWork=@{stops=$stops;plans=$plans;copies=$copies;registry=$registryCalls};newStarts=8;newRecoveryWork=0;realProcessOperations=0})
@@ -111,3 +129,4 @@ try{
  [IO.File]::WriteAllText((Join-Path $OutputDirectory 'READONLY-HEALTH-RESULT.json'),($result|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))
  Write-Output ('READONLY_HEALTH_PASS '+$checks.Count+' checks; actual production probe/healthy-start, isolated Windows mappings')
 }finally{Dispose-Fixtures}
+}

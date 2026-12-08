@@ -2,13 +2,18 @@ param([string]$ProjectRoot=(Split-Path -Parent $PSScriptRoot),[string]$EvidenceR
 $ErrorActionPreference='Stop'
 if(@($CallersOnly,$SharedPowerOnly,$WakeDiagnosticsOnly,$SharedInputAdmission,$S4WireOnly).Where({$_}).Count -gt 1){throw 'Explicit selections are mutually exclusive'}
 if($SharedInputAdmission -and (-not $EvidenceRoot -or (Test-Path -LiteralPath $EvidenceRoot))){throw 'Shared input admission requires a fresh explicit evidence root'}
-if(-not $EvidenceRoot){$EvidenceRoot=Join-Path $env:TEMP ('fan-physical-wake-'+[guid]::NewGuid().ToString('N'))}
-New-Item -ItemType Directory -Force -Path $EvidenceRoot | Out-Null
+$ProjectRoot=(Resolve-Path -LiteralPath $ProjectRoot).ProviderPath
+if($ProjectRoot -ine (Split-Path -Parent $PSScriptRoot)){throw 'Run this fixture against the sole workspace mainline'}
+if($NativeSourcePath){$NativeSourcePath=(Resolve-Path -LiteralPath $NativeSourcePath).ProviderPath}
+if($OfflineX64ToolchainManifest){$OfflineX64ToolchainManifest=(Resolve-Path -LiteralPath $OfflineX64ToolchainManifest).ProviderPath}
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+Invoke-YmccWorkspaceFixture -Prefix 'fan-physical-wake' -OutputDirectory $EvidenceRoot -ToolsDirectory $PSScriptRoot -Action {
+param($EvidenceRoot)
 # NativeSourcePath is an explicit private Evidence mutation input; default is production.
 $nativePath=if($NativeSourcePath){[IO.Path]::GetFullPath($NativeSourcePath)}else{Join-Path $ProjectRoot 'native/main.cpp'}
 $headerPath=Join-Path $ProjectRoot 'native/fan_physical_wake.h'
 $fixturePath=Join-Path $ProjectRoot 'tools/fan_physical_wake_selftest.cpp'
-$sharedHeaders=@('native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_kernel_cycle.h')|ForEach-Object{ $p=Join-Path $ProjectRoot $_;@{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash} }
+$sharedHeaders=@('native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_kernel_cycle.h','native/sleep_timeout_native.inc')|ForEach-Object{ $p=Join-Path $ProjectRoot $_;@{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash} }
 $runnerPath=$PSCommandPath
 $jsonPath=Join-Path $ProjectRoot 'deps/json/json.hpp'
 $jsonSha=(Get-FileHash -LiteralPath $jsonPath -Algorithm SHA256).Hash
@@ -19,14 +24,14 @@ try{$nativeSha=([BitConverter]::ToString($hasher.ComputeHash($nativeBytes))).Rep
 $headerSha=(Get-FileHash -LiteralPath $headerPath -Algorithm SHA256).Hash
 $fixtureSha=(Get-FileHash -LiteralPath $fixturePath -Algorithm SHA256).Hash
 $runnerSha=(Get-FileHash -LiteralPath $runnerPath -Algorithm SHA256).Hash
-function Get-ProductionFunction([string]$signature){
-    $start=$native.IndexOf($signature,[StringComparison]::Ordinal)
-    if($start -lt 0 -or $native.IndexOf($signature,$start+1,[StringComparison]::Ordinal) -ge 0){throw "production function missing/ambiguous: $signature"}
+function Get-ProductionFunction([string]$signature,[string]$text=$native){
+    $start=$text.IndexOf($signature,[StringComparison]::Ordinal)
+    if($start -lt 0 -or $text.IndexOf($signature,$start+1,[StringComparison]::Ordinal) -ge 0){throw "production function missing/ambiguous: $signature"}
     # Native function braces close at column zero; nested scopes are indented.
     # Preserve the body verbatim, including std::thread and all guard branches.
-    $end=$native.IndexOf("`n}",$start,[StringComparison]::Ordinal)
+    $end=$text.IndexOf("`n}",$start,[StringComparison]::Ordinal)
     if($end -le $start){throw "production function end missing: $signature"}
-    return $native.Substring($start,$end+2-$start)
+    return $text.Substring($start,$end+2-$start)
 }
 function Get-ProductionIpcBody([string]$signature){
     $start=$native.IndexOf($signature,[StringComparison]::Ordinal)
@@ -96,7 +101,7 @@ if($s4Handler.Contains('sgArmS4WakeRedelivery(g_hwnd)')){
     $deliveryAnchor=if($native.Contains('static void sgPostKernelWake(')){'static void sgPostKernelWake('}else{'static void sgPostS4Wake('}
     $deliveryEnd=$native.IndexOf($deliveryAnchor,[StringComparison]::Ordinal)
     if($deliveryStart -lt 0 -or $deliveryEnd -le $deliveryStart){throw 'production S4 delivery state missing'}
-    $publish+="`nusing HWND=int;`nstatic bool kernelWakeTestTimer=false,kernelWakeTestTimerAccepted=false;`nstatic std::atomic<bool> g_sleepPowerRedeliveryArmed{false};`nstatic void sleepPowerArmRedelivery(HWND){if(!kernelWakeTestTimer)throw ::std::logic_error(`"unexpected window timer in Fan physical fixture`");g_sleepPowerRedeliveryArmed=kernelWakeTestTimerAccepted;}`n"
+    $publish+="`nusing HWND=int;`nstatic bool kernelWakeTestTimer=false,kernelWakeTestTimerAccepted=false;`nstatic std::atomic<bool> g_sleepPowerRedeliveryArmed{false};`nstatic bool sleepPowerArmRedelivery(HWND){if(!kernelWakeTestTimer)throw ::std::logic_error(`"unexpected window timer in Fan physical fixture`");g_sleepPowerRedeliveryArmed=kernelWakeTestTimerAccepted;return kernelWakeTestTimerAccepted;}`n"
     $publish+=$native.Substring($deliveryStart,$deliveryEnd-$deliveryStart)
     $armSignature=if($native.Contains('static bool sgArmS4WakeRedelivery(')){'bool'}else{'void'}
     $publish+=(Get-ProductionFunction "static $armSignature sgArmS4WakeRedelivery(HWND window) {")+"`n"
@@ -126,6 +131,10 @@ $sharedSnapshot='static bool fanStartupWakeCurrent(const ymcc::sleeppower::Share
     (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$fanRevocation+$fanPublicationPrefix+$sharedSnapshot
 $s0Case=[regex]::Match($native,'(?ms)^    case WM_SG_S0_WAKE: \{(?<before>.*?)        const auto applySharedWakePolicy=\[&\]\(\) -> LRESULT \{.*?^        \};\r?\n(?<after>.*?)^    \}\r?$')
 if(!$s0Case.Success){throw 'production coordinator S0 dispatch wrapper missing'}
+if($s0Case.Groups['before'].Value.Contains('sgKernelPowerWakePredatesLatestEntry(') -or $s0Case.Groups['after'].Value.Contains('sgKernelPowerWakePredatesLatestEntry(')){
+    $timeoutSource=[IO.File]::ReadAllText((Join-Path $ProjectRoot 'native/sleep_timeout_native.inc'))
+    $publish+="`n"+(Get-ProductionFunction 'static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG at,ULONGLONG* laterEntry) {' $timeoutSource)+"`n"
+}
 $publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
 $readyDispatch=[regex]::Match($native,'(?ms)^    case WM_POWER_RESUME_READY: \{(?<body>.*?)^    \}\r?$')
 $publicFan=[regex]::Match($native,'(?ms)^(?:    constexpr unsigned fanBit=512;|    // \[LIFECYCLE:FAN:POST-GATE\] Continue the original F5 owner after Native)(?<body>(?:(?!^\}).)*?)^    // A cancelled suspend can publish admitted Ready')
@@ -293,3 +302,4 @@ $receipt=@{
 }
 if($SharedInputAdmission){$receipt.sharedInputAdmission=$joint}
 $receipt|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $EvidenceRoot 'result.json') -Encoding UTF8
+}

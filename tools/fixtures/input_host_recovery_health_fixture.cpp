@@ -183,6 +183,16 @@ int main(){
  }
 
 #if HEALTH_HAS_STANDARD_INPUT_BINDER
+#if HEALTH_REUSES_FRAME_BINDING
+ reset();g_msiDinputRouteDinputArmed=true;source(100,true,"msi-dinput");
+ const auto heldMsi=g_inputCaptureGamepadSnapshot;
+ const auto heldProvider=inputCaptureBindStandardInput(&heldMsi);
+ expect("prebound MSI source starts eligible",inputHostRecoveryHealthSource(&heldMsi,true,&heldProvider).live,true);
+ expect("neutral eligibility remains distinct",inputHostRecoveryHealthSource(&heldMsi,false,&heldProvider).live,false);
+ g_msiFeedbackModeGeneration=2;
+ expect("same provider binding cannot revive retired mode",inputHostRecoveryHealthSource(&heldMsi,true,&heldProvider).live,false);
+ finish("held-provider-reuse-does-not-cache-MSI-authority");
+#endif
  reset();fakeMsiBoard=false;
  for(const ULONGLONG t:{100ULL,1100ULL,2200ULL}){source(t,true,"rog-medium-xinput",17);g_inputCaptureGamepadSnapshot.physicalReaderSequence=0;expect("medium PID and mask without a physical read cannot prove health",inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true).live,false);frame();}
  expect("actual standard binder rejects medium reader without sequence",inputCaptureBindStandardInput(&g_inputCaptureGamepadSnapshot).kind()==ymcc::capabilities::controller::InputKind::None,true);

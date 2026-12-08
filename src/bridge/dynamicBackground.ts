@@ -33,7 +33,7 @@ function backgroundReadAdmitted(state:DynamicBackgroundState):boolean {
 }
 const backgroundInFlight=new Map<string,{pending:Promise<DynamicBackgroundResult|null>;signal:AbortSignal}>();
 function sameBackgroundSleep(captured:SharedPowerLifecycleSnapshot,state:SharedPowerLifecycleSnapshot|null):boolean {
-  return !!state&&isSharedPowerLifecycleAdmitted(state)&&captured.generation===state.generation&&
+  return !!state&&!state.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(state)&&captured.generation===state.generation&&
     captured.suspendSerial===state.suspendSerial&&captured.observedNotificationSequence===state.observedNotificationSequence&&
     (captured.admissionRevision??0)===(state.admissionRevision??0);
 }
@@ -48,7 +48,10 @@ async function withBackgroundPower<T>(sleep:SharedPowerLifecycleSnapshot,acdc:nu
     if(!current())return fallback;
     const retired=new Promise<T>(resolve=>cancellation.signal.addEventListener('abort',()=>resolve(fallback),{once:true}));
     // The caller can start new work even while an old media read is still pending.
-    const result=await Promise.race([retired,run(current,cancellation.signal)]);
+    const result=await Promise.race([retired,run(current,cancellation.signal)]).catch(error=>{
+      if(!current()||error instanceof Error&&['media-power-transition','media-lookup-power-revoked'].includes(error.message))return fallback;
+      throw error;
+    });
     // A public notification can overtake delivery after the race has settled.
     return current()?result:fallback;
   }finally{stop();}
@@ -73,7 +76,10 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   if(!game.processCreated)throw Error('游戏识别阀门未提供进程身份');
   const mediaReadEpoch=gameMediaRevisions.capture();
   const exact={executable:game.path,currentGameWallpaper:true,localWallpaperDelivery:true,wallpaperPlayback:true,...fallbackWire(fallback)} as const;
-  const cached=await sharedGameMedia.lookup(exact).catch(()=>null);
+  const cached=await sharedGameMedia.lookup(exact).catch(error=>{
+    if(error instanceof Error&&['media-power-transition','media-lookup-power-revoked'].includes(error.message))throw error;
+    return null;
+  });
   if(!admitted())return null;
   const target={...(cached&&hasWallpaperBinding(cached)?{appId:cached.appId||0,name:cached.name||game.title,executable:game.path,verified:cached.identityVerified===true}:await resolveSteamWallpaperIdentity(game,signal)),legacyTarget:{pid:game.pid,processCreated:game.processCreated}};
   if(!admitted())return null;
@@ -81,7 +87,16 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   const legacyArgs=powerScope&&(!intentCurrent||(typeof publication==='number'&&Number.isSafeInteger(publication)&&publication>=0))
     ?{...target,...target.legacyTarget,localWallpaperDelivery:true,wallpaperPlayback:true,...fallbackWire(fallback),powerScope,
       ...(intentCurrent?{powerPublicationRevision:publication}:{})}:null;
-  const migrated=legacyArgs&&!hasWallpaperBinding(cached)&&target.verified?await invoke<GameMediaEntry>('gameMedia.legacy',legacyArgs,{signal}).catch(()=>null):null;
+  const migrateLegacy=async (signal:AbortSignal)=>{
+    if(!legacyArgs)return null;
+    const receipt=await invoke<GameMediaEntry&{preparationRetired?:true;mediaPlaybackDeferred?:true}>('gameMedia.legacy',legacyArgs,{signal}).catch(error=>{
+      if(error instanceof Error&&/media-power-(?:transition|superseded)|power policy write scope expired/.test(error.message))throw Error('media-power-transition');
+      return null;
+    });
+    if(receipt?.preparationRetired)throw Error('media-power-transition');
+    return receipt?.mediaPlaybackDeferred?null:receipt;
+  };
+  const migrated=legacyArgs&&!hasWallpaperBinding(cached)&&target.verified?await migrateLegacy(signal):null;
   if(!admitted())return null;
   let entry=cached&&hasWallpaperBinding(cached)?cached:migrated&&hasWallpaperBinding(migrated)?migrated:null;
   const foundBinding=!!entry;
@@ -99,7 +114,7 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   if(admitted()&&foundBinding&&entry&&!entry.currentGameWallpaperFallback&&!completeCache)
     void withBackgroundPower(sleep,acdc,undefined,async (current,signal)=>{
       if(legacyArgs&&cached?.ready&&!cached.dynamicReady&&cached.asset?.kind!=='video'&&target.verified)
-        await invoke('gameMedia.legacy',legacyArgs,{signal}).catch(()=>null);
+        await migrateLegacy(signal);
       if(current())await sharedGameMedia.ensure(target,'ymcc',true,true);
     },undefined,intentCurrent).catch(()=>{});
   if(!admitted())return null;

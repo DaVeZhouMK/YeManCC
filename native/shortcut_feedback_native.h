@@ -31,5 +31,5 @@ static void nativeShortcutFeedbackFromResult(const std::string& event,const json
             nativeShortcutFeedback("display.brightnessAdjust","pending","亮度","亮度已保存到电源计划，当前生效尚未确认。");
         } else nativeShortcutFeedback("display.brightnessAdjust","failed","亮度","亮度未确认调整，请检查当前电源方案和显示设备。");
     }
-    // Mouse policy transitions use the automatic-only bottom-right HUD hint.
+    // Automatic mouse policy transitions use the existing pop-up notice carrier.
 }

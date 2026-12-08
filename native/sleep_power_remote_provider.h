@@ -82,6 +82,10 @@ class NativeScope final {
     NativeScope(DescriptorV1 binding,Reader reader,PurposeAdmission admission,
                 std::shared_ptr<std::atomic<bool>> providerOpen,CancellationEventFactory eventFactory)
         :binding_(binding),reader_(reader),purposeAdmission_(std::move(admission)),eventFactory_(std::move(eventFactory)),providerOpen_(std::move(providerOpen)){}
+    bool snapshotCurrent(const SharedPowerV1& value) const noexcept {
+        return binding_.purpose==Purpose::RtssOverlayCommand?samePowerRevocation(binding_.captured,value):
+            samePowerObservation(binding_.captured,value);
+    }
     bool purposeAdmitted() const noexcept {
         try{return purposeAdmission_&&purposeAdmission_(binding_.purpose);}catch(...){return false;}
     }
@@ -118,10 +122,10 @@ public:
         if(!purposeAdmitted()){cancel();return false;}
         SharedPowerV1 value;
         if(!read(authenticatedPeer,value)||(value.flags&kNotificationPending)||
-           !samePowerObservation(binding_.captured,value)){cancel();return false;}
+           !snapshotCurrent(value)){cancel();return false;}
         // Purpose callbacks run outside the registry/provider locks. A second
         // Native current read closes a change made while the owner was checked.
-        if(purposeAdmitted()&&powerObservationCurrent(reader_,binding_.captured)&&
+        if(purposeAdmitted()&&capturePowerObservation(reader_,value)&&snapshotCurrent(value)&&
             live()&&peerCurrent(authenticatedPeer))return true;
         cancel();return false;
     }
@@ -224,14 +228,21 @@ public:
 private:
     std::shared_ptr<NativeScope> captureImpl(HANDLE heldConsumer,Key128 request,Purpose purpose,
                                            PurposeAdmission admission,bool publish,CancellationEventFactory eventFactory={},
-                                           HANDLE nativeTaskJob=nullptr,std::shared_ptr<NativeScope>* nativeTaskOwner=nullptr) noexcept {
+                                           HANDLE nativeTaskJob=nullptr,std::shared_ptr<NativeScope>* nativeTaskOwner=nullptr,
+                                           const SharedPowerV1* rtssOriginal=nullptr) noexcept {
         try{
+            const bool rtss=purpose==Purpose::RtssOverlayCommand;
             if(!admissionOpen()||!reader_||!maximumOutstanding_||!nonzeroKey(request)||
-               (purpose!=Purpose::Observation&&purpose!=Purpose::FanResume&&purpose!=Purpose::FanWrite&&!inputPurpose(purpose))||!admission)return {};
+               (purpose!=Purpose::Observation&&purpose!=Purpose::FanResume&&purpose!=Purpose::FanWrite&&!inputPurpose(purpose)&&!rtss)||
+               !admission||rtss!=(rtssOriginal!=nullptr)||(rtss&&(!eventFactory||nativeTaskOwner)))return {};
             DescriptorV1 binding;binding.provider=provider_;binding.request=request;binding.purpose=purpose;
             if(!processIdentity(heldConsumer,binding.consumer)||
                !capturePowerObservation(reader_,binding.captured)||(binding.captured.flags&kNotificationPending)||!admission(purpose)||
                (nativeTaskOwner&&(purpose!=Purpose::Observation||!nativeTaskJob||!powerAdmitted(binding.captured))))return {};
+            if(rtss){
+                if(binding.consumer.session!=binding.provider.session||!samePowerRevocation(*rtssOriginal,binding.captured))return {};
+                binding.captured=*rtssOriginal;
+            }
             {std::lock_guard<std::mutex> lock(mutex_);
                 if(!admissionOpen()||!canPublishLocked(binding.consumer))return {};
             }
@@ -303,6 +314,22 @@ public:
         }catch(...){return false;}
         changed();return true;
     }
+private:
+    // A one-way command permit, not a device/resource loan. Writer retirement
+    // signals the event and deletes the exact ledger slot. It does not assert
+    // that the SDK never ran, that it returned, or that work has been undone.
+    bool retireRtssOverlayCommand(const std::shared_ptr<NativeScope>& scope) noexcept {
+        if(!scope||scope->binding().purpose!=Purpose::RtssOverlayCommand)return false;
+        const auto key=scope->binding().scope;
+        if(find(key)!=scope)return false;
+        scope->cancel(); // outside the ledger lock; existing event duplicates stay signalled
+        try{std::lock_guard<std::mutex> lock(mutex_);const auto i=scopes_.find(key.low);
+            if(i==scopes_.end()||i->second!=scope)return false;
+            scopes_.erase(i);
+        }catch(...){return false;}
+        changed();return true;
+    }
+public:
     bool describe(Key128 key,HANDLE authenticatedPeer,DescriptorV1& output) noexcept {
         output=DescriptorV1{};auto scope=find(key);
         if(!scope||!scope->peerCurrent(authenticatedPeer))return false;
@@ -369,7 +396,8 @@ public:
     bool cancel(Key128 key) noexcept {auto scope=find(key);if(!scope)return false;scope->cancel();return true;}
     bool settle(HANDLE authenticatedPeer,const SettlementV1& receipt) noexcept {
         auto scope=find(receipt.scope);
-        if(!scope||scope->nativeTaskBorrow_||receipt.size!=sizeof(receipt)||receipt.version!=kVersion||
+        if(!scope||scope->nativeTaskBorrow_||scope->binding().purpose==Purpose::RtssOverlayCommand||
+           receipt.size!=sizeof(receipt)||receipt.version!=kVersion||
            !sameKey(receipt.request,scope->binding().request)||
            !sameProcess(receipt.provider,scope->binding().provider)||
            !sameProcess(receipt.consumer,scope->binding().consumer)||!scope->peerCurrent(authenticatedPeer)||
@@ -433,6 +461,10 @@ public:
                 // Only a signaled kernel-held process retires Native ownership.
                 // A timeout, inaccessible PID or lost reply never gets here.
                 if(WaitForSingleObject(scope->consumer_.get(),0)!=WAIT_OBJECT_0)continue;
+                if(scope->binding().purpose==Purpose::RtssOverlayCommand){
+                    if(retireRtssOverlayCommand(scope))++retired;
+                    continue;
+                }
                 scope->cancel();
                 std::lock_guard<std::mutex> settlementLock(scope->settlementMutex_);
                 if(scope->returned_.load(std::memory_order_acquire))continue;

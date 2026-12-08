@@ -115,13 +115,16 @@ class Runtime final {
         Handle event;
         OVERLAPPED ov{};
         Kind kind=Kind::Read;
+        // Storage is retained at its initialized high-water mark. Only this
+        // issue's logical limit is passed to Win32 or accepted as a count.
+        DWORD byteLimit=0;
         Cancellation cancellation;
         bool scopeRevoked=false;
         std::uint64_t id=0;
         bool issued=false,terminal=false,accounted=false,apiTrue=false,queryAttempted=false,queryTrue=false,known=false,cancelled=false;
         DWORD initial=ERROR_SUCCESS,completion=ERROR_SUCCESS,queryError=ERROR_SUCCESS,count=0,cancelError=ERROR_SUCCESS;
         Operation(Lease* owner,Kind k,DWORD size,std::uint64_t serial)
-            :lease(owner),bytes(size),kind(k),id(serial){}
+            :lease(owner),bytes(size),kind(k),byteLimit(size),id(serial){}
     };
     std::mutex mutex_;
     std::array<Lease,kLeaseSlots> leases_{};
@@ -166,7 +169,7 @@ class Runtime final {
         return e==ERROR_BROKEN_PIPE||e==ERROR_PIPE_NOT_CONNECTED||e==ERROR_NO_DATA||e==ERROR_MORE_DATA;
     }
     static void observeBytes(Operation& op,bool success,DWORD error,DWORD n)noexcept{
-        op.known=op.kind!=Kind::Connect&&n<=op.bytes.size()&&
+        op.known=op.kind!=Kind::Connect&&n<=op.byteLimit&&
             (success||(op.kind==Kind::Read&&error==ERROR_MORE_DATA));
         op.count=op.known?n:0;
     }
@@ -200,8 +203,8 @@ class Runtime final {
     static void issue(Operation& op)noexcept{
         op.issued=true;
         const BOOL ok=op.kind==Kind::Connect?ConnectNamedPipe(op.lease->issue.get(),&op.ov):
-            op.kind==Kind::Write?WriteFile(op.lease->issue.get(),op.bytes.data(),static_cast<DWORD>(op.bytes.size()),nullptr,&op.ov):
-                ReadFile(op.lease->issue.get(),op.bytes.data(),static_cast<DWORD>(op.bytes.size()),nullptr,&op.ov);
+            op.kind==Kind::Write?WriteFile(op.lease->issue.get(),op.bytes.data(),op.byteLimit,nullptr,&op.ov):
+                ReadFile(op.lease->issue.get(),op.bytes.data(),op.byteLimit,nullptr,&op.ov);
         const DWORD e=ok?ERROR_SUCCESS:GetLastError();op.apiTrue=ok!=FALSE;op.initial=e;
         if(!ok&&e==ERROR_IO_PENDING)return;
         if(op.kind==Kind::Connect&&!ok&&e==ERROR_PIPE_CONNECTED){op.terminal=true;op.completion=ERROR_SUCCESS;return;}
@@ -224,7 +227,7 @@ class Runtime final {
         op->cancellation={}; // Same-lease terminal cache owns no public scope.
         const bool completed=op->accounted;
         if(completed){
-            payload_-=op->bytes.size();lastReaped_=op->id;lastReapedLease_=op->lease->id;lastReapedError_=op->completion;++reaped_;
+            payload_-=op->byteLimit;lastReaped_=op->id;lastReapedLease_=op->lease->id;lastReapedError_=op->completion;++reaped_;
             op->accounted=false;pending_.fetch_sub(1,std::memory_order_release);
         }
         if(completed&&!reusable_&&active_&&op->lease==active_&&!sealed_.load(std::memory_order_seq_cst)){
@@ -350,7 +353,7 @@ public:
                 if(storage){
                     if(payloadSize>storage->bytes.capacity()){
                         std::vector<unsigned char> replacement(payloadSize);storage->bytes.swap(replacement);
-                    }else storage->bytes.resize(payloadSize);
+                    }else if(payloadSize>storage->bytes.size())storage->bytes.resize(payloadSize);
                     if(!ResetEvent(storage->event.get())){r.error=GetLastError();releaseOperation(storage);return r;}
                 }else{
                     storage=std::make_unique<Operation>(active_,kind,payloadSize,nextOperation_+1);
@@ -361,7 +364,7 @@ public:
             }catch(const std::bad_alloc&){r.error=ERROR_NOT_ENOUGH_MEMORY;releaseOperation(storage);return r;}
             catch(...){r.error=ERROR_GEN_FAILURE;releaseOperation(storage);return r;}
             auto& op=*storage;
-            op.ov=OVERLAPPED{};op.kind=kind;op.id=nextOperation_+1;
+            op.ov=OVERLAPPED{};op.kind=kind;op.byteLimit=payloadSize;op.id=nextOperation_+1;
             op.cancellation=std::move(cancellation);op.scopeRevoked=false;
             op.issued=false;op.terminal=false;op.apiTrue=false;
             op.queryAttempted=false;op.queryTrue=false;op.known=false;op.cancelled=false;

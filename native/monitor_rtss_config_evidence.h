@@ -17,7 +17,7 @@ namespace ymcc::rtssconfigevidence {
 using Json = nlohmann::json;
 // One latest native reply per stage, retained only in memory until a manual
 // export. These are independent observations, not an atomic switch receipt.
-enum class Stage : std::size_t { Prepare, Load, ProfileReload, OsdOn, OsdOff, Count };
+enum class Stage : std::size_t { Prepare, Load, ProfileReload, OsdOn, OsdOff, Start, Exclusions, Count };
 class ReplyEvidence {
     mutable std::mutex lock_;
     std::array<Json,static_cast<std::size_t>(Stage::Count)> latest_{};
@@ -26,10 +26,13 @@ public:
         try {
             const auto index=static_cast<std::size_t>(stage);
             if(index>=latest_.size()||!reply.is_object()||!reply.contains("ok")||!reply["ok"].is_boolean())return;
-            static constexpr const char* names[]={"prepare","load","profile-reload","osd-on","osd-off"};
+            static constexpr const char* names[]={"prepare","load","profile-reload","osd-on","osd-off","start","exclusions"};
             Json row={{"stage",names[index]},{"observedAtMonotonicMs",tick},{"ok",reply["ok"]}};
             if(stage==Stage::Load&&(layout=="YeManOBS-W-1.ovl"||layout=="YeManOBS-L-1.ovl"||layout=="YeManOBS-JJ-1.ovl"||layout=="Empty.ovl"))row["layout"]=layout;
-            for(const auto* key:{"win32Error","bridgeCode","readinessWaitMs"}){
+            for(const auto* key:{"alreadyRunning","launchDispatched","startupCleanupPending","exclusionDirectoryCreated"}){
+                const auto value=reply.find(key);if(value!=reply.end()&&value->is_boolean())row[key]=*value;
+            }
+            for(const auto* key:{"win32Error","bridgeCode","readinessWaitMs","exclusionCommittedMask","exclusionVerifiedMask"}){
                 const auto value=reply.find(key);
                 if(value!=reply.end()&&value->is_number_integer())row[key]=*value;
             }

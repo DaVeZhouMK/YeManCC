@@ -9,6 +9,7 @@ import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.v
 import { defaultRadialSettings } from '@/radial/model';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 import { invoke, isNativeRuntime, on as onNative } from '@/bridge/ipc';
+import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 const settings=ref(defaultRadialSettings()),editorOpen=ref(false),recordOpen=ref(false),busy=ref(false),status=ref(''),holdDraft=ref(650),page=ref<HTMLElement|null>(null);
@@ -63,7 +64,9 @@ async function applyHold(event:MouseEvent){
   const saved=await save({holdMs:value});
   if(alive&&pageActive&&presentation===owner&&saved?.holdMs===value)accepted('DefaultOk');
 }
-async function preview(event:MouseEvent){if(!ownsControl(event.currentTarget))return;if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}try{const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings'});if(!result.ok)throw new Error(result.reason||'呼出失败');}catch(e){status.value=(e as Error).message;}}
+async function preview(event:MouseEvent){if(!ownsControl(event.currentTarget))return;if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}try{const snapshot=getSharedPowerLifecycle(),powerScope=sharedPowerWriteScope(snapshot),powerPublicationRevision=snapshot?.publicationRevision;
+  if(!powerScope||snapshot?.scopeReadbackPending||powerPublicationRevision===undefined||!Number.isSafeInteger(powerPublicationRevision)||powerPublicationRevision<=0)throw new Error('当前无法提交轮盘请求，请在唤醒后重试');
+  const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings',powerScope,powerPublicationRevision});if(!result.ok)throw new Error(result.reason||'呼出失败');}catch(e){status.value=(e as Error).message;}}
 function closed(restoreFocus:boolean){
   const target=entry,owner=presentation;
   editorOpen.value=false;recordOpen.value=false;entry=null;editorOrigin.value=null;

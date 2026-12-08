@@ -12,6 +12,7 @@
 #include <iostream>
 #include <functional>
 #include "json.hpp"
+#include "../../native/sleep_power_revocation.h"
 using json=nlohmann::json;
 namespace fspath=std::filesystem;
 static std::wstring exe_dir(){wchar_t p[MAX_PATH]{};GetModuleFileNameW(nullptr,p,MAX_PATH);*std::wcsrchr(p,L'\\')=0;return p;}
@@ -22,13 +23,15 @@ static std::string ascii_lower(std::string s){for(auto& c:s)c=static_cast<char>(
 static std::string sha256File(const std::wstring& p){std::ifstream f(fspath::path(p),std::ios::binary);return {std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>()};}
 static bool sameFinalPath(const std::wstring& a,const std::wstring& b){return !a.empty()&&!b.empty()&&_wcsicmp(fspath::weakly_canonical(a).c_str(),fspath::weakly_canonical(b).c_str())==0;}
 static std::wstring processImagePath(DWORD pid){HANDLE h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!h)return {};wchar_t p[MAX_PATH]{};DWORD n=MAX_PATH;bool ok=QueryFullProcessImageNameW(h,0,p,&n)!=FALSE;CloseHandle(h);return ok?std::wstring(p,n):std::wstring{};}
-static bool sgRunExeSync(const std::wstring& exe,const std::wstring& args,DWORD ms,const std::function<bool()>& current={}){
+static bool sgRunExeSync(const std::wstring& exe,const std::wstring& args,DWORD ms,const std::function<bool()>& current={},DWORD* terminal=nullptr,
+    const ymcc::sleeppower::RevocationMirrors::Registration* original=nullptr){
+    if(original)return false; // This older layout probe exercises only the unscoped standalone ABI.
     if(current&&!current())return false;
     auto command=L"\""+exe+L"\" "+args;std::vector<wchar_t>b(command.begin(),command.end());b.push_back(0);
     STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
     if(!CreateProcessW(nullptr,b.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return false;
     const auto wait=WaitForSingleObject(pi.hProcess,ms);if(wait==WAIT_TIMEOUT){TerminateProcess(pi.hProcess,ERROR_TIMEOUT);WaitForSingleObject(pi.hProcess,1000);}
-    DWORD code=STILL_ACTIVE;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+    DWORD code=STILL_ACTIVE;GetExitCodeProcess(pi.hProcess,&code);if(wait==WAIT_OBJECT_0&&terminal)*terminal=code;CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
     return wait==WAIT_OBJECT_0&&code==0;
 }
 // The data sampler owns this cache in production. This isolated template
@@ -40,18 +43,79 @@ static void registerDirectory(const std::wstring& dir) { registeredDirectory=dir
 #ifndef YMCC_RTSS_MAIN_ATOMIC
 // Controlled file port for the real client normalizer. The main image uses its
 // existing path-locked atomic writer; this fixture retains only owned-file IO.
-static bool sgWriteFileAtomic(const std::wstring&path,const std::string&bytes){
-    static std::atomic<unsigned> sequence{0};const auto temporary=path+L".probe-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(++sequence);
-    HANDLE file=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)return false;
-    DWORD written=0;bool ok=bytes.empty()||WriteFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr)&&written==bytes.size();if(ok)ok=FlushFileBuffers(file)!=FALSE;if(!CloseHandle(file))ok=false;
-    if(ok&&MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;const auto error=GetLastError();DeleteFileW(temporary.c_str());SetLastError(error);return false;
+static bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& bytes, bool durable,
+    const std::function<void()>& prepare, const std::function<bool()>& current) {
+    if (current && !current()) { SetLastError(ERROR_CANCELLED); return false; }
+    if (prepare) prepare();
+    if (current && !current()) { SetLastError(ERROR_CANCELLED); return false; }
+    static std::atomic<unsigned> sequence{0};
+    const auto temporary = path + L".probe-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++sequence);
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0, error = ERROR_SUCCESS;
+    if (!bytes.empty()) {
+        if (!WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)) error = GetLastError();
+        else if (written != bytes.size()) error = ERROR_WRITE_FAULT;
+    }
+    if (error == ERROR_SUCCESS && durable && !FlushFileBuffers(file)) error = GetLastError();
+    if (!CloseHandle(file) && error == ERROR_SUCCESS) error = GetLastError();
+    if (error == ERROR_SUCCESS) {
+        if (current && !current()) error = ERROR_CANCELLED;
+        else if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0))) return true;
+        else error = GetLastError();
+    }
+    DeleteFileW(temporary.c_str());
+    SetLastError(error);
+    return false;
 }
 #endif
 #include "../../native/rtss_client.h"
+static bool ownedProbeHost(const std::wstring& dir){return sameFinalPath(dir,(fspath::path(exe_dir())/L"host").wstring());}
+struct ProbePowerOwner {
+    ymcc::sleeppower::SharedPowerV1 value;
+    ymcc::sleeppower::RevocationMirrors mirrors;
+    ymcc::sleeppower::remote::NativeRemoteRuntime runtime;
+    ProbePowerOwner() : runtime(&read,mirrors){value.generation=value.publicationRevision=1;
+        value.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;}
+    static ProbePowerOwner& instance(){static ProbePowerOwner owner;return owner;}
+    static int __cdecl read(ymcc::sleeppower::SharedPowerV1* output,std::uint32_t n){
+        if(n!=sizeof(*output))return 0;*output=instance().value;return 1;
+    }
+    NativeRtssOverlayPower permit(){return {runtime.transport(),value,std::make_shared<ymcc::sleeppower::RevocationMirrors::Registration>(mirrors.observe(&read,value)),{}};}
+};
+static json probeLoadOverlay(const std::wstring& dir,const std::string& layout){
+    if(!ownedProbeHost(dir))return nativeRtssLoadOverlay(dir,layout); // diagnostics only; no test permit
+    if(!nativeRtssInstallAnchor(dir,{}))return {{"ok",false},{"error","probe anchor"}};
+    auto permit=ProbePowerOwner::instance().permit();return nativeRtssLoadOverlay(dir,layout,{},&permit);
+}
+static json probeSetOsdVisible(const std::wstring& dir,bool visible,const std::function<bool()>& current={}){
+    nativeRtssRequireCurrent(current);
+    if(!ownedProbeHost(dir)||!nativeRtssInstallAnchor(dir,current))return {{"ok",false},{"error","probe anchor or root"}};
+    auto permit=ProbePowerOwner::instance().permit();return nativeRtssSetOsdVisible(dir,visible,current,&permit);
+}
+static json probePrepareOverlay(const std::wstring& dir,const std::wstring& assets){return nativeRtssPrepareOverlay(dir,assets,{},true);}
 static void require(bool ok,const char* label){if(!ok)throw std::runtime_error(label);std::cout<<"PASS "<<label<<"\n";}
 static void write(const fspath::path& p,const std::string& text){std::ofstream f(p,std::ios::binary);f<<text;}
 static void verifyProfileReload(const std::wstring& root){
     require(nativeRtssReloadProfiles(root+L"\\RTSSHooks64.dll")["ok"],"isolated profile helper ABI");
+    const auto dir=fspath::path(root)/L"Profiles";
+    const auto profile=dir/L"Global", receipt=dir/L"mock-reload.ini";
+    const auto original=sha256File(profile.wstring());
+    require(GetPrivateProfileIntW(L"Applied",L"Limit",0,receipt.c_str())==120,
+        "the initial Global cap reached UpdateProfiles in the x64 helper");
+    const auto sdkProfile=dir/L"Global.mock-original";
+    fspath::copy_file(profile,sdkProfile);
+    require(WritePrivateProfileStringW(L"Framerate",L"Limit",L"85",profile.c_str())!=FALSE &&
+        WritePrivateProfileStringW(L"OSD",L"EnableOSD",L"1",profile.c_str())!=FALSE,"stage sliders and OSD support on the private profile");
+    const auto changed=sha256File(profile.wstring());
+    const auto reloaded=nativeRtssReloadProfiles(root+L"\\RTSSHooks64.dll");
+    require(reloaded.value("ok",false)&&GetPrivateProfileIntW(L"Applied",L"Limit",0,receipt.c_str())==85 &&
+        GetPrivateProfileIntW(L"Applied",L"EnableOSD",0,receipt.c_str())==1,
+        "the new cap and OSD support both reach UpdateProfiles");
+    require(sha256File(profile.wstring())==changed,"reload does not overwrite Global");
+    fspath::copy_file(sdkProfile,profile,fspath::copy_options::overwrite_existing);
+    fspath::remove(sdkProfile);
+    require(sha256File(profile.wstring())==original,"restore original private profile bytes");
     write(fspath::path(root)/L"mock-fault-sdk","1");
     require(!nativeRtssReloadProfiles(root+L"\\RTSSHooks64.dll")["ok"],"faulted helper does not crash parent");
     fspath::remove(fspath::path(root)/L"mock-fault-sdk");
@@ -61,23 +125,50 @@ int wmain(int argc,wchar_t**argv){
  try {
     if(argc==3&&!std::wcscmp(argv[1],L"--osd-gates-only")){
         const std::wstring root=argv[2];
+        require(sameFinalPath(fspath::path(root).parent_path().wstring(),exe_dir()),"OSD gates probe requires its own fixture beside the client");
         const auto config=fspath::path(root)/L"Profiles/Config";
         const auto global=fspath::path(root)/L"Profiles/Global";
+        const auto supportReceipt=fspath::path(root)/L"Profiles/mock-host-osd.ini";
+        const auto stale=fspath::path(root)/L"mock-stale-host-osd";
+        const auto reject=fspath::path(root)/L"mock-reject-host-osd";
+        const auto old=fspath::path(root)/L"mock-old-osd-bridge";
         const auto originalGlobal=sha256File(global.wstring());
+        const auto layout=fspath::path(root)/L"Plugins/Client/OverlayEditor.cfg";
+        const auto originalLayout=sha256File(layout.wstring());
+        require(GetPrivateProfileIntW(L"OSD",L"EnableOSD",0,global.c_str())==1,"fixture starts with the saved OSD support set to 1");
+        write(stale,"1");
         const auto verify=[&](const wchar_t* expected){
             wchar_t value[9]{};
             GetPrivateProfileStringW(L"Shared",L"Flags",L"",value,9,config.c_str());
             return std::wcscmp(value,expected)==0;
         };
-        require(nativeRtssSetOsdVisible(root,false)["ok"],"RTSS-owned SDK confirms HideOsd");
+        require(probeSetOsdVisible(root,false)["ok"],"RTSS-owned SDK confirms HideOsd");
         require(verify(L"80000004"),"HideOsd clears only the OSD bit; limiter and upper bits survive");
         auto expired=false;
-        try { nativeRtssSetOsdVisible(root,true,[]{return false;}); }
+        try { probeSetOsdVisible(root,true,[]{return false;}); }
         catch(const std::runtime_error& e){expired=std::string(e.what())=="BOOT_RTSS_REQUEST_EXPIRED";}
         require(expired&&verify(L"80000004"),"expired native request cannot open OSD");
-        require(nativeRtssSetOsdVisible(root,true)["ok"],"RTSS-owned SDK confirms ShowOsd");
+        require(probeSetOsdVisible(root,true)["ok"],"RTSS-owned SDK confirms ShowOsd");
         require(verify(L"80000005"),"ShowOsd sets only the OSD bit");
-        require(sha256File(global.wstring())==originalGlobal,"visibility IPC does not change FPS limit or any Global bytes");
+        require(GetPrivateProfileIntW(L"Applied",L"EnableOSD",0,supportReceipt.c_str())==1,
+            "the already-saved support setting was applied by the RTSS x86 host, even with stale cached support");
+        fspath::remove(supportReceipt);
+        require(probeSetOsdVisible(root,false)["ok"],"disable only the original visibility bit between cases");
+        write(reject,"1");
+        const auto denied=probeSetOsdVisible(root,true);
+        require(!denied.value("ok",true) && denied.value("errorCode",std::string{})=="RTSS_OSD_SUPPORT_UNCONFIRMED" &&
+            verify(L"80000005") && !fspath::exists(supportReceipt),"host refusal is not success, but the original ShowOsd still works");
+        fspath::remove(reject);
+        fspath::remove(stale);
+        require(probeSetOsdVisible(root,false)["ok"],"old bridge test starts with display off");
+        write(old,"1");
+        const auto legacy=probeSetOsdVisible(root,true);
+        require(!legacy.value("ok",true) && legacy.value("errorCode",std::string{})=="RTSS_SCOPED_BRIDGE_UPDATE_REQUIRED" &&
+            verify(L"80000004") && !fspath::exists(supportReceipt),"old bridge refuses scoped enable without falling back to unscoped display");
+        fspath::remove(old);
+        require(probeSetOsdVisible(root,true)["ok"],"later explicit enable can apply support without restarting host");
+        require(sha256File(global.wstring())==originalGlobal,"visibility and host OSD support do not rewrite Global");
+        require(sha256File(layout.wstring())==originalLayout,"OSD support confirmation does not reload or change the template");
         return 0;
     }
     if(argc==3&&!std::wcscmp(argv[1],L"--profile-reload-only")){
@@ -85,7 +176,7 @@ int wmain(int argc,wchar_t**argv){
         verifyProfileReload(root.wstring());return 0;
     }
     if(argc==3&&!std::wcscmp(argv[1],L"--startup-load-only")){
-        const auto start=GetTickCount64();const auto result=nativeRtssLoadOverlay(argv[2],"YeManOBS-W-1.ovl");
+        const auto start=GetTickCount64();const auto result=probeLoadOverlay(argv[2],"YeManOBS-W-1.ovl");
         std::cout<<json{{"result",result},{"elapsedMs",GetTickCount64()-start},{"scope","actual native client against owned delayed x86 host"}}.dump(2)<<"\n";
         return result.value("ok",false)?0:1;
     }
@@ -94,15 +185,15 @@ int wmain(int argc,wchar_t**argv){
         require(sameFinalPath(root.wstring(),(privateRoot/L"host").wstring())&&file_exists((privateRoot/L".owned-persist-fixture").wstring()),"retry mutations require exact owned private fixture");
         const auto config=root/L"Plugins/Client/OverlayEditor.cfg";const auto before=sha256File(config.wstring());json checks=json::array();
         HANDLE locked=CreateFileW(config.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);require(locked!=INVALID_HANDLE_VALUE,"private config lock");
-        const auto denied=nativeRtssLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");CloseHandle(locked);
+        const auto denied=probeLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");CloseHandle(locked);
         checks.push_back({{"name","exclusive root read fault does not LOAD or consume retry"},{"ok",!denied["ok"].get<bool>()&&denied.value("errorCode",std::string{})=="RTSS_CONFIG_READ_FAILED"&&sha256File(config.wstring())==before},{"result",denied}});
         require(SetFileAttributesW(config.c_str(),FILE_ATTRIBUTE_READONLY)!=FALSE,"owned readonly attribute");
-        const auto readonly=nativeRtssLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");SetFileAttributesW(config.c_str(),FILE_ATTRIBUTE_NORMAL);
+        const auto readonly=probeLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");SetFileAttributesW(config.c_str(),FILE_ATTRIBUTE_NORMAL);
         checks.push_back({{"name","failed normalization preserves source and returns explicit write fault"},{"ok",!readonly["ok"].get<bool>()&&readonly.value("errorCode",std::string{})=="RTSS_CONFIG_WRITE_FAILED"&&sha256File(config.wstring())==before},{"result",readonly}});
-        const auto recovered=nativeRtssLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");
+        const auto recovered=probeLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");
         checks.push_back({{"name","next explicit call in same client recovers without a restart"},{"ok",recovered.value("ok",false)&&recovered.value("configurationConfirmed",false)},{"result",recovered}});
         const auto backup=config.wstring()+L".ymcc-encoding-original.bak";const auto saved=sha256File(backup);
-        const auto repeated=nativeRtssLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");
+        const auto repeated=probeLoadOverlay(root.wstring(),"YeManOBS-W-1.ovl");
         checks.push_back({{"name","repeated explicit layout keeps first byte backup and no repeat normalization"},{"ok",repeated.value("ok",false)&&!repeated.value("configurationEncodingNormalized",true)&&saved==before&&sha256File(backup)==saved},{"result",repeated}});
         bool ok=true;for(const auto&check:checks)ok=ok&&check["ok"].get<bool>();std::cout<<json{{"ok",ok},{"checks",checks},{"scope","same original client, same private x86 host, explicit caller retries only"}}.dump(2)<<"\n";return ok?0:1;
     }
@@ -134,7 +225,7 @@ int wmain(int argc,wchar_t**argv){
         return 0;
     }
     if(argc == 4 && !std::wcscmp(argv[1], L"--live-load")) {
-        const auto result = nativeRtssLoadOverlay(argv[2], W2U(argv[3]));
+        const auto result = nativeRtssLoadOverlay(argv[2], W2U(argv[3])); // no synthetic permit for live RTSS
         std::cout << result.dump(2) << "\n";
         return result.value("ok", false) ? 0 : 1;
     }
@@ -154,13 +245,13 @@ int wmain(int argc,wchar_t**argv){
     write(unloadedConfig, "[Plugins]\r\nYMCCOverlayBridge.dll=0\r\n");
     write(unloadedLayout, "[Settings]\r\nLayout=original.ovl\r\n");
     const auto beforeUnavailable = sha256File(unloadedLayout.wstring());
-    auto missing = nativeRtssLoadOverlay(unloaded.wstring(), "YeManOBS-L-1.ovl");
+    auto missing = probeLoadOverlay(unloaded.wstring(), "YeManOBS-L-1.ovl");
     require(!missing["ok"] && missing["bridgeState"] == "not_installed" && !missing["bridgeInstalled"], "missing bridge file diagnosed separately");
     write(unloadedPlugin, "diagnostic fixture, never loaded");
-    missing = nativeRtssLoadOverlay(unloaded.wstring(), "YeManOBS-L-1.ovl");
+    missing = probeLoadOverlay(unloaded.wstring(), "YeManOBS-L-1.ovl");
     require(!missing["ok"] && missing["bridgeState"] == "disabled" && !missing["bridgeEnabled"], "installed but disabled bridge diagnosed separately");
     WritePrivateProfileStringW(L"Plugins", L"YMCCOverlayBridge.dll", L"1", unloadedConfig.c_str());
-    missing = nativeRtssLoadOverlay(unloaded.wstring(), "YeManOBS-L-1.ovl");
+    missing = probeLoadOverlay(unloaded.wstring(), "YeManOBS-L-1.ovl");
     require(!missing["ok"] && missing["bridgeState"] == "enabled_not_loaded" && missing["bridgeInstalled"] && missing["bridgeEnabled"], "enabled on disk is not loaded in running RTSS");
     require(missing["errorCode"] == "RTSS_BRIDGE_UNAVAILABLE", "structured bridge readiness error");
     require(sha256File(unloadedLayout.wstring()) == beforeUnavailable, "unavailable bridge does not persist requested layout");
@@ -175,7 +266,7 @@ int wmain(int argc,wchar_t**argv){
     const auto retainedHash = sha256File(retainedSource);
     const auto deployed = fresh / L"Plugins/Client/YMCCOverlayBridge.dll";
     require(!file_exists(deployed.wstring()) && !fspath::exists(fresh / L"Profiles"), "fresh install initially has no bridge or profiles");
-    require(nativeRtssPrepareOverlay(fresh.wstring(), assets)["ok"], "first startup installs missing bridge and config");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"], "first startup installs missing bridge and config");
     require(file_exists(deployed.wstring()) && sha256File(deployed.wstring()) == retainedHash, "installed bridge equals retained YMCC source");
     require(sha256File(retainedSource) == retainedHash, "automatic installation keeps source DLL beside YMCC");
     const auto freshConfig = fresh / L"Profiles/Config";
@@ -195,7 +286,7 @@ int wmain(int argc,wchar_t**argv){
     const auto layoutHash = sha256File((fresh / L"Plugins/Client/OverlayEditor.cfg").wstring());
     const auto globalHash = sha256File((fresh / L"Profiles/Global").wstring());
     const auto dllTime = fspath::last_write_time(deployed);
-    require(nativeRtssPrepareOverlay(fresh.wstring(), assets)["ok"], "repeat startup preparation is safe");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"], "repeat startup preparation is safe");
     require(fspath::last_write_time(deployed) == dllTime, "identical plugin is not replaced on repeat startup");
     require(sha256File(custom.wstring()) == customHash, "automatic installation preserves customized template");
     require(sha256File((fresh / L"Plugins/Client/OverlayEditor.cfg").wstring()) == layoutHash &&
@@ -203,8 +294,8 @@ int wmain(int argc,wchar_t**argv){
     require(GetPrivateProfileIntW(L"Plugins", L"HotkeyHandler.dll", -1, freshConfig.c_str()) == 0 &&
         GetPrivateProfileIntW(L"Other", L"Keep", 0, freshConfig.c_str()) == 7, "plugin enabling preserves unrelated configuration");
     require(fspath::remove(deployed), "simulate deleted plugin only in private fixture");
-    require(nativeRtssPrepareOverlay(fresh.wstring(), assets)["ok"] && file_exists(deployed.wstring()), "subsequent YMCC startup repairs deleted bridge");
-    require(nativeRtssPrepareOverlay(root,assets)["ok"],"prepare plugin and four missing templates");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"] && file_exists(deployed.wstring()), "subsequent YMCC startup repairs deleted bridge");
+    require(probePrepareOverlay(root,assets)["ok"],"prepare plugin and four missing templates");
     // Regression: file equality is NOT wire compatibility. Append a harmless
     // trailer to the retained source while the unmodified deployed DLL remains
     // loaded by our private mock RTSS. The old replacement path must fail, but
@@ -219,46 +310,46 @@ int wmain(int argc,wchar_t**argv){
     require(!rtssCopyAssetAtomic(retainedSource, livePlugin.wstring()), "loaded different-build DLL rejects replacement in regression fixture");
     HANDLE configLock = CreateFileW(liveConfig.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     require(configLock != INVALID_HANDLE_VALUE, "live plugin enable configuration locked against writes");
-    auto livePrepare = nativeRtssPrepareOverlay(root, assets);
+    auto livePrepare = probePrepareOverlay(root, assets);
     CloseHandle(configLock);
     require(livePrepare["ok"] && livePrepare["bridgeState"] == "loaded_compatible" && livePrepare["bridgeMaintenanceDeferred"], "compatible loaded bridge bypasses binary equality and update gate");
     require(sha256File(livePlugin.wstring()) == livePluginHash && fspath::last_write_time(livePlugin) == livePluginTime, "live preparation never replaces or touches loaded plugin");
     require(sha256File(liveConfig.wstring()) == liveConfigHash, "live preparation does not rewrite plugin enable flags");
-    require(nativeRtssLoadOverlay(root, "YeManOBS-L-1.ovl")["ok"], "different-build source does not prevent a complete live layout switch");
+    require(probeLoadOverlay(root, "YeManOBS-L-1.ovl")["ok"], "different-build source does not prevent a complete live layout switch");
     const auto sourceBackup = retainedSource + L".probe-backup";
     fspath::rename(retainedSource, sourceBackup);
-    livePrepare = nativeRtssPrepareOverlay(root, assets);
-    const auto noSourceInstall = nativeRtssPrepareOverlay(fresh.wstring(), assets);
+    livePrepare = probePrepareOverlay(root, assets);
+    const auto noSourceInstall = probePrepareOverlay(fresh.wstring(), assets);
     fspath::rename(sourceBackup, retainedSource);
     write(retainedSource, retainedHash);
     require(livePrepare["ok"], "missing maintenance source does not disable a compatible loaded bridge");
     require(!noSourceInstall["ok"] && noSourceInstall["errorCode"] == "RTSS_BRIDGE_SOURCE_MISSING", "missing source still fails real installation");
     const auto incompatibleMarker = fspath::path(root) / L"mock-incompatible-bridge";
     write(incompatibleMarker, "1");
-    livePrepare = nativeRtssPrepareOverlay(root, assets);
+    livePrepare = probePrepareOverlay(root, assets);
     fspath::remove(incompatibleMarker);
     require(!livePrepare["ok"] && livePrepare["errorCode"] == "RTSS_BRIDGE_INCOMPATIBLE", "incompatible bridge is rejected without unsafe DLL replacement");
     const auto slowBridgeMarker = fspath::path(root) / L"mock-slow-bridge";
     write(slowBridgeMarker, "1");
     const auto pingStart = GetTickCount64();
-    livePrepare = nativeRtssPrepareOverlay(root, assets);
+    livePrepare = probePrepareOverlay(root, assets);
     const auto pingElapsed = GetTickCount64() - pingStart;
     fspath::remove(slowBridgeMarker);
     require(!livePrepare["ok"] && livePrepare["errorCode"] == "RTSS_BRIDGE_UNRESPONSIVE" && pingElapsed < 1500, "unresponsive handshake returns promptly instead of blocking switch");
     Sleep(1000);
-    require(nativeRtssPrepareOverlay(root, assets)["ok"] && nativeRtssLoadOverlay(root, "Empty.ovl")["ok"], "switch recovers after handshake timeout without restarting RTSS");
+    require(probePrepareOverlay(root, assets)["ok"] && probeLoadOverlay(root, "Empty.ovl")["ok"], "switch recovers after handshake timeout without restarting RTSS");
     write(deployed, "old offline bridge contents");
-    require(nativeRtssPrepareOverlay(fresh.wstring(), assets)["ok"] && sha256File(deployed.wstring()) == retainedHash, "offline preparation updates a different bridge from retained source");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"] && sha256File(deployed.wstring()) == retainedHash, "offline preparation updates a different bridge from retained source");
     HANDLE lockedPlugin = CreateFileW(deployed.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     require(lockedPlugin != INVALID_HANDLE_VALUE, "private offline DLL lock established");
     write(retainedSource, retainedHash + "locked-install-trailer");
-    const auto lockedInstall = nativeRtssPrepareOverlay(fresh.wstring(), assets);
+    const auto lockedInstall = probePrepareOverlay(fresh.wstring(), assets);
     CloseHandle(lockedPlugin);
     write(retainedSource, retainedHash);
     require(!lockedInstall["ok"] && lockedInstall["errorCode"] == "RTSS_BRIDGE_INSTALL_FAILED" && lockedInstall.contains("path") && lockedInstall.value("win32Error", 0) != 0, "unavailable bridge keeps actual installation error code and target path");
-    require(!nativeRtssLoadOverlay(root,"../../evil.ovl")["ok"],"reject arbitrary paths");
+    require(!probeLoadOverlay(root,"../../evil.ovl")["ok"],"reject arbitrary paths");
     for(int i=0;i<25;++i)for(const auto*layout:{"YeManOBS-W-1.ovl","YeManOBS-L-1.ovl","YeManOBS-JJ-1.ovl","Empty.ovl"}){
-        const auto r=nativeRtssLoadOverlay(root,layout);require(r["ok"],layout);
+        const auto r=probeLoadOverlay(root,layout);require(r["ok"],layout);
         const auto state=root+L"\\Plugins\\Client\\mock-state.ini";
         wchar_t current[64]{};GetPrivateProfileStringW(L"Mock",L"Layout",L"",current,64,state.c_str());
         require(W2U(current)==layout,"ACK after mocked official queued rebuild");
@@ -271,30 +362,30 @@ int wmain(int argc,wchar_t**argv){
     require(GetPrivateProfileIntW(L"Framerate",L"Limit",-1,global.c_str())==120,"preserve FPS");
     require(GetPrivateProfileIntW(L"OSD",L"ZoomRatio",-1,global.c_str())==2,"preserve zoom");
     write(fspath::path(root)/L"mock-slow-editor","1");
-    require(nativeRtssLoadOverlay(root,"YeManOBS-W-1.ovl")["ok"],"slow official rebuild waits for completion, no repeated Load");
+    require(probeLoadOverlay(root,"YeManOBS-W-1.ovl")["ok"],"slow official rebuild waits for completion, no repeated Load");
     fspath::remove(fspath::path(root)/L"mock-slow-editor");
     const auto stalled = fspath::path(root) / L"mock-stall-editor";
     const auto mockState = (fspath::path(root) / L"Plugins/Client/mock-state.ini").wstring();
     const int updatesBeforeStall = GetPrivateProfileIntW(L"Mock", L"Updates", -1, mockState.c_str());
     write(stalled, "1");
     const auto loadStart = GetTickCount64();
-    const auto timedOutLoad = nativeRtssLoadOverlay(root, "YeManOBS-W-1.ovl");
+    const auto timedOutLoad = probeLoadOverlay(root, "YeManOBS-W-1.ovl");
     const auto loadElapsed = GetTickCount64() - loadStart;
     fspath::remove(stalled);
     require(!timedOutLoad["ok"] && loadElapsed < 5000, "stalled layout rebuild returns bounded timeout instead of hanging");
     Sleep(1200);
     require(GetPrivateProfileIntW(L"Mock", L"Updates", -1, mockState.c_str()) == updatesBeforeStall + 1, "timed out load is never automatically resent");
-    require(nativeRtssPrepareOverlay(root, assets)["ok"] && nativeRtssLoadOverlay(root, "Empty.ovl")["ok"], "later switch recovers after load timeout without restarting host");
+    require(probePrepareOverlay(root, assets)["ok"] && probeLoadOverlay(root, "Empty.ovl")["ok"], "later switch recovers after load timeout without restarting host");
     write(fspath::path(root)/L"mock-fault-editor","1");
-    require(!nativeRtssLoadOverlay(root,"YeManOBS-W-1.ovl")["ok"],"editor export exception isolated/rejected");
+    require(!probeLoadOverlay(root,"YeManOBS-W-1.ovl")["ok"],"editor export exception isolated/rejected");
     fspath::remove(fspath::path(root)/L"mock-fault-editor");
-    require(nativeRtssLoadOverlay(root,"YeManOBS-JJ-1.ovl")["ok"],"recover after rejected official export");
+    require(probeLoadOverlay(root,"YeManOBS-JJ-1.ovl")["ok"],"recover after rejected official export");
     require(GetPrivateProfileIntW(L"OSD",L"EnableBgnd",-1,global.c_str())==0,"custom overlay does not inherit black Global shadow");
     const auto path=fspath::path(root)/L"Plugins/Client/Overlays/YeManOBS-L-1.ovl";
     const auto old=sha256File(path.wstring());write(path,"[General]\nLayers=2\n[Layer0]\nText=broken\n");
-    require(!nativeRtssLoadOverlay(root,"YeManOBS-L-1.ovl")["ok"],"reject incomplete template before load");
+    require(!probeLoadOverlay(root,"YeManOBS-L-1.ovl")["ok"],"reject incomplete template before load");
     write(path,old);
-    require(nativeRtssLoadOverlay(root,"Empty.ovl")["ok"],"off after damaged template rejection");
+    require(probeLoadOverlay(root,"Empty.ovl")["ok"],"off after damaged template rejection");
     verifyProfileReload(root);
     RtssBridgeSearch search{root};EnumWindows(nativeRtssFindBridge,reinterpret_cast<LPARAM>(&search));
     DWORD pid=0;GetWindowThreadProcessId(search.window,&pid);

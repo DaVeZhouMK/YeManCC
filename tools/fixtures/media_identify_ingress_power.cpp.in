@@ -1,0 +1,82 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media_identity_worker.h"
+#include "sleep_power_revocation.h"
+#include <iostream>
+#include <thread>
+using namespace ymcc::media;
+using json=Json;
+namespace fspath=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static std::unique_ptr<Store> store;
+static fs::path helperRoot;
+static unsigned storeCalls=0,checks=0;
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* output,std::uint32_t size){if(size!=sizeof(fact))return 0;*output=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out)noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old)noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old)noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++storeCalls;return *store;}
+static std::wstring exe_dir(){return helperRoot.wstring();}
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto identify=/* HANDLER */;
+static void check(bool ok,const char* reason){++checks;if(!ok)throw std::runtime_error(reason);}
+static bool denied(const auto& work,std::string_view code){try{work();return false;}catch(const std::exception& e){return e.what()==code;}}
+static fs::path marker(const fs::path& target){return target.wstring()+L".started";}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc==4){
+        if(std::wstring_view(argv[2])!=L"--steam-identity-only")return 7;
+        const fs::path target=argv[1],out=argv[3];
+        std::ofstream(marker(target))<<GetCurrentProcessId();
+        if(target.stem()==L"slow")Sleep(2500);
+        std::ofstream(out/L"manifest.json")<<json{{"schemaVersion",2},{"exe",utf8(target.wstring())},
+            {"match",{{"appId",620},{"primaryProvider","steam"},{"identityStatus","verified"},
+            {"steamVerificationStatus","steam-verified"},{"resolverVersion","steam-official-fuzzy-global-v4"},{"formalName","Fixture Game"}}}}.dump();
+        return 0;
+    }
+    if(argc!=2&&argc!=3)return 8;
+    helperRoot=fs::absolute(argv[1]);if(fs::exists(helperRoot))throw std::runtime_error("fixture root already exists");
+    const auto helper=helperRoot/L"CustomSteamLibrary";fs::create_directories(helper);
+    fs::copy_file(argv[0],helper/L"SteamArtworkLab.exe");
+    const auto makeTarget=[&](const wchar_t* name){const auto p=helperRoot/name;std::ofstream(p)<<"fixture";return p;};
+    const auto fast=makeTarget(L"fast.exe"),slow=makeTarget(L"slow.exe"),future=makeTarget(L"future.exe");
+    const auto storeRoot=helperRoot/L"store";
+    store=std::make_unique<Store>(storeRoot);
+    fact.generation=4;fact.suspendSerial=2;fact.observedNotificationSequence=9;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const auto wire=[&](const fs::path& target){return json{{"executable",utf8(target.wstring())},{"powerScope",json::array({4,2,9})}};};
+    const auto queue=[](json args){return ingress("gameMedia.identify",std::move(args));};
+    if(argc==2){
+        auto cached=queue(wire(fast));
+        check(identify(cached).value("appId",0)==620&&fs::exists(marker(fast)),"valid ingress did not publish via real helper");
+        check(identify(queue(wire(fast))).value("appId",0)==620,"valid cache hit lost");
+        cached=queue(wire(fast));const auto calls=storeCalls;++fact.publicationRevision;
+        check(denied([&]{identify(cached);},"media-power-transition")&&calls==storeCalls,"old ingress borrowed new publication and read verified cache");
+        auto wrong=wire(future);wrong["powerPublicationRevision"]=uint64_t{20};wrong["_nativeMediaReadPower"]=cached["_nativeMediaReadPower"];
+        check(denied([&]{identify(queue(wrong));},"media-power-transition")&&calls==storeCalls,"old caller revision or forged proof accepted");
+        wrong["powerPublicationRevision"]=std::to_string(fact.publicationRevision);
+        check(denied([&]{identify(queue(wrong));},"media-power-transition")&&calls==storeCalls,"non-integer publication accepted");
+        wrong["powerPublicationRevision"]=fact.publicationRevision;
+        check(identify(queue(wrong)).value("appId",0)==620,"matched caller exact publication lost");
+        auto forbidden=wire(fast);forbidden["_nativeMediaReadPower"]=queue(wire(fast))["_nativeMediaReadPower"];
+        fact.flags|=power::kNotificationPending;
+        check(denied([&]{identify(queue(forbidden));},"media-power-transition"),"notification-pending admitted a forged receipt");
+        fact.flags&=~power::kNotificationPending;
+    }
+    const auto job=queue(wire(slow));bool deniedWork=false;
+    const auto start=GetTickCount64();
+    {
+        std::jthread cancel([&]{while(!fs::exists(marker(slow))&&GetTickCount64()-start<2000)Sleep(5);mirrors.revoke();});
+        deniedWork=denied([&]{identify(job);},"media-power-superseded");
+    }
+    const auto elapsed=GetTickCount64()-start;
+    const bool published=store->identity(utf8(slow.wstring())).value("verified",false);
+    std::cout<<json{{"helperStarted",fs::exists(marker(slow))},{"stickyDenied",deniedWork},{"published",published},{"elapsedMs",elapsed}}.dump()<<'\n';
+    check(fs::exists(marker(slow))&&deniedWork&&!published&&elapsed<2400,"same-snapshot sticky revoke did not stop real helper");
+    check(fs::is_empty(storeRoot/L"cache"/L"jobs"/L"game-media-identity"),"helper output not returned");
+    check(identify(queue(wire(future))).value("appId",0)==620,"fresh request cannot re-register after retired helper");
+    std::cout<<"PASS "<<checks<<" checks\n";return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

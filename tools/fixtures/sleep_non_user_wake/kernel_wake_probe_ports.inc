@@ -13,8 +13,8 @@ static bool poolTrySubmitExisting(std::function<void()> job) noexcept {
 }
 
 // Control the history result and worker scheduling, not callback delivery.
-template<class Current,class Target>
-static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current current,Target) {
+template<class Current>
+static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current current) {
     struct Result {ymcc::sleeppower::KernelWakeRecord fact;std::string xml;DWORD error=0;};
     ++probeReads;
     if(selectedEvent.starts_with("new-cycle-hint")){
@@ -35,16 +35,20 @@ static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current 
         return Result{{},{},ERROR_CANCELLED};
     }
     if(entry!=200||boundary||!current())return Result{{},{},ERROR_CANCELLED};
-    if(selectedEvent=="duplicate-then-s4"||selectedEvent=="hint-during-duplicate"){
+    if(selectedEvent=="duplicate-then-s4"||selectedEvent=="hint-during-duplicate"||selectedEvent=="s3-evidence-then-s4"){
         if(probeReads==1){
             if(selectedEvent=="hint-during-duplicate"){
                 probeTick+=500;
                 sgProbeMissingKernelWake();
             }
+            if(selectedEvent=="s3-evidence-then-s4"){
+                incoming={107,0,4,400};
+                return Result{{400,107,0,4,true},fixtureKernelEventData(incoming),0};
+            }
             return Result{{400,507,1,0,true},"query-original",0};
         }
         incoming={107,0,5,450};
-        return Result{{450,107,0,5,true},"query-original",0};
+        return Result{{450,107,0,5,true},fixtureKernelEventData(incoming),0};
     }
     if(probeReads==1&&selectedEvent=="denied-then-hint")return Result{{},{},ERROR_ACCESS_DENIED};
     if(selectedEvent=="timeout-followup-budget"||
@@ -80,6 +84,7 @@ static int runKernelWakeProbe(){
     const bool timeout=selectedEvent=="timeout-then-hint",duringTimeout=selectedEvent=="hint-during-timeout";
     const bool denied=selectedEvent=="denied-then-hint",timeoutBudget=selectedEvent=="timeout-followup-budget";
     const bool duplicate=selectedEvent=="duplicate-then-s4",duringDuplicate=selectedEvent=="hint-during-duplicate";
+    const bool classic=selectedEvent=="s3-evidence-then-s4";
     incoming={507,1,0,400};
     const auto pump=[] {auto job=std::move(probeJob);probeJob=nullptr;if(job)job();};
     const auto liveExit=[] {sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));};
@@ -122,16 +127,16 @@ static int runKernelWakeProbe(){
         probeTick+=500;
         sgProbeMissingKernelWake();pump();
     }
-    if(timeout||denied||timeoutBudget||duplicate){
+    if(timeout||denied||timeoutBudget||duplicate||classic){
         probeTick+=500;
         sgProbeMissingKernelWake();pump();
         probeTick+=500;
         sgProbeMissingKernelWake();pump();
     }
     sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
-    const bool replayS4=duplicate||duringDuplicate;
+    const bool replayS4=duplicate||duringDuplicate||classic;
     const bool replay=later||early||duringEmpty||duringFound||successor||timeout||duringTimeout||replayS4;
-    const bool ok=(firstQuiet||duringEmpty||duringFound||successor||duringTimeout||replayS4)&&probeReads==((later||early||duringEmpty||budget||successor||timeout||duringTimeout||timeoutBudget||replayS4)?2U:1U)&&kernelWakePosts==((live||replayS4)?1U:0U)&&
+    const bool ok=(!classic||firstQuiet)&&(firstQuiet||duringEmpty||duringFound||successor||duringTimeout||replayS4)&&probeReads==((later||early||duringEmpty||budget||successor||timeout||duringTimeout||timeoutBudget||replayS4)?2U:1U)&&kernelWakePosts==((live||duplicate||duringDuplicate)?1U:0U)&&
         kernelWakeReplays==(replay?1U:0U)&&(!replay||(replayMessage==(replayS4?WM_SG_S4_WAKE:WM_SG_S0_WAKE)&&replayOriginal==(replayS4?450:successor?700:400)))&&
         (!selectedEvent.starts_with("new-cycle-hint")||probeWorkerSubmissions==1);
     std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakePosts+kernelWakeReplays>0},

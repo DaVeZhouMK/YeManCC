@@ -3,31 +3,51 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-function resolveEvidence(output, name, allowExisting){
+const windowsDevice=/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)(\.|$)/i;
+function resolveEvidence(output,name,{allowExisting,createParents}){
  const repo=fs.realpathSync(fileURLToPath(new URL('../../',import.meta.url)));
  const checkout=path.dirname(repo),mainline=path.dirname(checkout);
  const workspace=path.basename(checkout).toLowerCase()==='yemancc-source'&&path.basename(mainline).toLowerCase()==='mainline'
   ?path.dirname(mainline):repo;
- const requested=path.resolve(output),parent=fs.realpathSync(path.dirname(requested));
- const relative=path.relative(workspace,parent);
- assert(relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative),'evidence output must stay within the workspace');
- const directory=path.join(parent,path.basename(requested));
- const existing=fs.lstatSync(directory,{throwIfNoEntry:false});
- if(existing){
-  assert(allowExisting,'evidence output directory already exists');
-  assert(existing.isDirectory()&&!existing.isSymbolicLink()&&fs.realpathSync(directory)===directory,'evidence output must be a plain directory');
+ if(process.platform==='win32'){
+  const prefix=path.parse(output).root;
+  assert(!prefix||/^[A-Za-z]:[/\\]$/.test(prefix),'unsupported evidence path root');
+  assert(output.slice(prefix.length).split(/[\\/]/).every(part=>part&&!/[ .]$/.test(part)&&!/[<>:"|?*\x00-\x1f]/.test(part)&&
+   !windowsDevice.test(part)),'unsupported evidence path segment');
  }
+ const directory=path.resolve(output),relative=path.relative(workspace,directory);
+ assert(relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative),'evidence output must stay within the workspace');
+ let closest;
+ for(let entry=directory;;entry=path.dirname(entry)){
+  const stat=fs.lstatSync(entry,{bigint:true,throwIfNoEntry:false});
+  if(stat){
+   assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(entry,fs.realpathSync.native(entry))==='',
+    'evidence output must be a plain directory without junctions or symlinks');
+   closest??={path:entry,dev:stat.dev,ino:stat.ino};
+  }
+  if(entry===path.dirname(entry))break;
+ }
+ const existing=closest.path===directory;
+ assert(!existing||allowExisting,'evidence output directory already exists');
+ assert(createParents||existing||closest.path===path.dirname(directory),'evidence output parent must exist');
  const file=path.join(directory,name);
  assert(!fs.lstatSync(file,{throwIfNoEntry:false}),'evidence report already exists');
- return {directory,file,existing:!!existing};
+ return {directory,file,existing,closest};
 }
 
-export function preparePerformanceEvidence(output,name,{allowExisting=false}={}){
+export function preparePerformanceEvidence(output,name,{allowExisting=false,createParents=false}={}){
  if(output===undefined)return undefined;
- const selected=resolveEvidence(output,name,allowExisting);
+ assert(typeof output==='string'&&output.length>0,'evidence output directory required');
+ assert(/^[a-z0-9][a-z0-9_.-]*\.json$/i.test(name)&&!windowsDevice.test(name),'invalid evidence report name');
+ const options={allowExisting,createParents};
+ const selected=resolveEvidence(output,name,options);
  return report=>{
-  assert.deepEqual(resolveEvidence(output,name,allowExisting),selected,'evidence destination changed during the run');
-  if(!selected.existing)fs.mkdirSync(selected.directory);
+  assert.deepEqual(resolveEvidence(output,name,options),selected,'evidence destination changed during the run');
+  if(!selected.existing){
+   if(createParents)fs.mkdirSync(path.dirname(selected.directory),{recursive:true});
+   fs.mkdirSync(selected.directory);
+   resolveEvidence(output,name,{allowExisting:true,createParents:false});
+  }
   fs.writeFileSync(selected.file,JSON.stringify(report,null,2)+'\n',{flag:'wx'});
  };
 }

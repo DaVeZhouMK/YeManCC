@@ -20,7 +20,6 @@ concurrency:
 
 jobs:
   prepare:
-    # Match the VS 2022 toolset used for local quick exports and formal builds.
     runs-on: windows-2022
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.build_packages && 60 || 10 }}
     env:
@@ -57,6 +56,7 @@ jobs:
           name: release-preparation-diagnostics-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/release-runner-compatibility.json
+            ${{ runner.temp }}/release-msvc.json
             ${{ runner.temp }}/release-preflight-*.json
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/ExportIdentity
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/DeckyUpdate/OfficialLoader

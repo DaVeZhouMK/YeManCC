@@ -49,6 +49,7 @@ const report = {
 };
 if (candidatePanel) { report.candidatePanel = digest(candidatePanel); report.sources.push(report.candidatePanel); }
 const tdpSelector = '.continuous-performance input[aria-label="TDP"]';
+const fpsSelector = '.continuous-performance input[aria-label="目标帧率"]';
 const evidenceState = page => page.evaluate(() => ({
   editing: window.__readEdit?.(),
   active: document.activeElement?.getAttribute('aria-label'),
@@ -597,6 +598,44 @@ try {
         await press(page, 'back'); assert.equal(await value(page), initial);
         return { initial, deltas };
       });
+      await test('frame-rate-one-fps-tap-and-five-fps-at-one-second', async page => {
+        const initial = await value(page, fpsSelector);
+        await begin(page, fpsSelector);
+        const trace = [];
+        for (const [action, repeat, heldMs, delta] of [
+          ['nav-left', false, 0, -1], ['nav-left', true, 999, -1], ['nav-left', true, 1000, -5],
+          ['nav-right', false, 1800, 1], ['slider-increase', true, 1000, 5], ['slider-decrease', false, 0, -1],
+        ]) {
+          const before = await value(page, fpsSelector);
+          await press(page, action, { repeat, heldMs });
+          const after = await value(page, fpsSelector);
+          assert.equal(after - before, delta, action + ' at ' + heldMs + 'ms');
+          trace.push({ action, repeat, heldMs, delta });
+        }
+        await noWrites(page);
+        await press(page, 'confirm');
+        assert.deepEqual((await writes(page)).map(write => write.patch.frameRate.fps), [initial - 2]);
+        assertNativeBoundaries(await nativeEvents(page), [true, false]);
+        return { initial, trace };
+      });
+      await test('frame-rate-keyboard-large-step-hold-and-release', async page => {
+        await page.locator(fpsSelector).focus(); await installCadenceClock(page, fpsSelector);
+        const start = (await cadence(page)).now;
+        await page.keyboard.down('ArrowLeft'); await settle(page);
+        await advance(page, 1200);
+        const { samples } = await cadence(page);
+        const before = samples.filter(sample => sample.at - start < 1000);
+        const after = samples.filter(sample => sample.at - start >= 1000);
+        assert(before.length > 1 && after.length > 1);
+        assertOneStep(before, -1);
+        assertOneStep(after, -1, 5);
+        await noWrites(page);
+        await page.keyboard.up('ArrowLeft'); await settle(page);
+        assert.equal((await cadence(page)).pending.length, 0);
+        assert.equal((await writes(page)).length, 1);
+        assert.equal((await writes(page))[0].patch.frameRate.fps, await value(page, fpsSelector));
+        return { before, after };
+      });
       await test('all-performance-slider-drafts', async page => {
         const controls = [];
         for (const mode of ['auto', 'manual']) {
@@ -610,10 +649,14 @@ try {
           for (const label of labels) {
             const selector = '.continuous-performance input[aria-label=' + JSON.stringify(label) + ']';
             const input = page.locator(selector);
-            assert.equal(await input.getAttribute('data-gp-repeat-interval-ms'), '55', label + ' opts into the 55ms edit cadence');
+            assert.equal(await input.getAttribute('data-gp-repeat-interval-ms'), '55', label + ' uses the original ramp as the reference');
+            const rate = label === '浮动节能' ? 50 : 70;
+            assert.equal(await input.getAttribute('data-gp-repeat-rate-percent'), String(rate));
             const initial = await value(page, selector), count = (await writes(page)).length;
             const direction = await input.evaluate(input => Number(input.value) > Number(input.min) ? 'nav-left' : 'nav-right');
-            await begin(page, selector); await press(page, direction, { repeat: false });
+            await begin(page, selector);
+            assert.equal((await nativeEvents(page)).at(-1).payload.repeatRatePercent, rate);
+            await press(page, direction, { repeat: false });
             const edited = await value(page, selector);
             assert.notEqual(edited, initial, label + ' changes draft');
             await page.evaluate(() => window.__refresh()); await settle(page);
@@ -670,18 +713,18 @@ try {
             await window.__flushVue();
             samples.push({ at, phase, before, value: Number(input.value), delta: Number(input.value) - before, inputCount: window.__sliderEvents.filter(event => event.type === 'input').length - count });
           };
-          for (let at = 1000; at <= 3400; at += 5) await frame(at, false, true, 'hold');
+          for (let at = 1000; at <= 3400; at++) await frame(at, false, true, 'hold');
           await frame(3401, true, false, 'reverse');
-          await frame(3455, true, false, 'reverse-54ms');
-          await frame(3456, true, false, 'reverse-55ms');
-          await frame(3457, false, false, 'release');
-          await frame(3458, true, false, 'fresh');
-          await frame(3512, true, false, 'fresh-54ms');
-          await frame(3513, true, false, 'fresh-55ms');
+          await frame(3479, true, false, 'reverse-78ms');
+          await frame(3480, true, false, 'reverse-79ms');
+          await frame(3481, false, false, 'release');
+          await frame(3482, true, false, 'fresh');
+          await frame(3560, true, false, 'fresh-78ms');
+          await frame(3561, true, false, 'fresh-79ms');
           await frame(10000, true, false, 'stalled');
           await frame(10000, true, false, 'same-frame');
-          await frame(10024, true, false, 'stalled-24ms');
-          await frame(accelerated ? 10025 : 10055, true, false, 'stalled-next');
+          await frame(10035, true, false, 'stalled-35ms');
+          await frame(accelerated ? 10036 : 10079, true, false, 'stalled-next');
           await frame(11000, false, false, 'released-final');
           return samples;
         }, { selector: tdpSelector, accelerated });
@@ -692,14 +735,14 @@ try {
         }
         const hold = trace.filter(sample => sample.phase === 'hold' && sample.inputCount);
         assert.equal(hold[0].at, 1000, 'Initial press responds immediately');
-        assert.equal(hold[1].at - hold[0].at, 55);
+        assert.equal(hold[1].at - hold[0].at, 79);
         const gaps = hold.slice(1).map((sample, index) => sample.at - hold[index].at);
-        assert.equal(gaps.at(-1), accelerated ? 25 : 55);
+        assert.equal(gaps.at(-1), accelerated ? 36 : 79);
         if (accelerated) assert(gaps.at(-1) < gaps[0], 'Held frame cadence becomes denser');
-        else assert(gaps.every(gap => gap === 55), 'Disabled acceleration retains a fixed cadence');
+        else assert(gaps.every(gap => gap === 79), 'Disabled acceleration retains a fixed cadence');
         const delta = phase => trace.find(sample => sample.phase === phase).delta;
-        for (const phase of ['reverse', 'reverse-55ms', 'fresh', 'fresh-55ms', 'stalled', 'stalled-next']) assert.equal(delta(phase), -1, phase + ' is exactly one step');
-        for (const phase of ['reverse-54ms', 'release', 'fresh-54ms', 'same-frame', 'stalled-24ms', 'released-final']) assert.equal(delta(phase), 0, phase + ' produces no step');
+        for (const phase of ['reverse', 'reverse-79ms', 'fresh', 'fresh-79ms', 'stalled', 'stalled-next']) assert.equal(delta(phase), -1, phase + ' is exactly one step');
+        for (const phase of ['reverse-78ms', 'release', 'fresh-78ms', 'same-frame', 'stalled-35ms', 'released-final']) assert.equal(delta(phase), 0, phase + ' produces no step');
         await noWrites(page);
         assertNativeBoundaries(await nativeEvents(page), [true]);
         await press(page, 'back');
@@ -727,8 +770,8 @@ try {
         state = await cadence(page);
         assertOneStep(state.samples);
         const delays = state.scheduled.map(timer => timer.delay);
-        assert.equal(delays[0], 55); assert.equal(delays.at(-1), 25);
-        assert(delays.every((delay, index) => delay >= 25 && delay <= 55 && (!index || delay <= delays[index - 1])), 'Timer delays shorten monotonically from 55ms to 25ms');
+        assert.equal(delays[0], 79); assert.equal(delays.at(-1), 36);
+        assert(delays.every((delay, index) => delay >= 36 && delay <= 79 && (!index || delay <= delays[index - 1])), 'Timer delays shorten monotonically from 79ms to 36ms');
         const early = state.samples.filter(sample => sample.at - start <= 400).length;
         const late = state.samples.filter(sample => sample.at - start > 1900).length;
         assert(late > early * 1.5, 'The later equal-length window contains more single steps');
@@ -752,18 +795,18 @@ try {
         await page.keyboard.down('ArrowLeft'); await settle(page);
         const reversed = await cadence(page);
         assert.equal(reversed.value, held.value - 1, 'Reversal immediately moves one step');
-        assert.equal(reversed.pending.length, 1); assert.equal(reversed.pending[0].delay, 55, 'Reversal resets cadence');
+        assert.equal(reversed.pending.length, 1); assert.equal(reversed.pending[0].delay, 79, 'Reversal resets cadence');
         await page.keyboard.up('ArrowRight'); await settle(page);
         assert.equal((await cadence(page)).pending.length, 1, 'Releasing the previous direction keeps the current hold');
         assert.equal((await writes(page)).length, 0);
-        await advance(page, 54); assert.equal((await cadence(page)).value, reversed.value);
+        await advance(page, 78); assert.equal((await cadence(page)).value, reversed.value);
         await advance(page, 1); assert.equal((await cadence(page)).value, reversed.value - 1);
         await page.keyboard.up('ArrowLeft'); await settle(page);
         assert.equal((await cadence(page)).pending.length, 0);
         await page.keyboard.down('ArrowLeft'); await settle(page);
         const fresh = await cadence(page);
         assert.equal(fresh.value, reversed.value - 2, 'Fresh hold starts with one step');
-        assert.equal(fresh.pending[0].delay, 55, 'Release resets cadence for the next hold');
+        assert.equal(fresh.pending[0].delay, 79, 'Release resets cadence for the next hold');
         await page.keyboard.up('ArrowLeft'); await settle(page);
         assert.equal((await cadence(page)).pending.length, 0);
         assert.equal((await writes(page)).length, 2, 'Only the two deliberate releases commit');

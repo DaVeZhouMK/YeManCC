@@ -1,7 +1,11 @@
 // Existing recovery functions + existing OS-boundary mocks, with upstream
 // configuration fixtures only. Never launches/stops a real HWiNFO or touches HKCU.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import crypto from 'node:crypto';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve(process.env.YMCC_HWINFO_UPSTREAM_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-upstream-control-20261016').replaceAll('\\','/');fs.mkdirSync(task,{recursive:true});
+import { withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+
+const root = process.cwd().replaceAll('\\', '/');
+const explicitOutput = process.env.YMCC_HWINFO_UPSTREAM_OUT;
+withHwinfoFixtureOutput(explicitOutput, 'upstream-config', (task, childEnv) => {
 const base=fs.readFileSync('tools/hwinfo_recovery_selftest.ps1','utf8').replaceAll('\r\n','\n'),start=base.indexOf("try {\n    Test-Case 'healthy start"),last=base.lastIndexOf('} finally {\n    # One shell');assert(start>0&&last>start);let prefix=base.slice(0,start),cleanup=base.slice(last);
 prefix=prefix.replace('function Reset-Test([bool]', 'function Reset-TestBase([bool]');
 prefix=prefix.replace("'-File \"[^\"]+\" -Mode restart -Elevated$'",()=>"'-File \"[^\"]+\" -Mode restart -Elevated(?: -SensorIntervalMs \\d+)?$'");
@@ -452,7 +456,8 @@ const script=prefix+'\n'+capture+tests.replace('__RESULT__',task+'/UPSTREAM-RESU
 const production=process.env.YMCC_HWINFO_PRODUCTION_SOURCE||root+'/PowerControl/YeManHWiNFO.ps1';
 const pin=p=>({path:path.resolve(p),sha256:crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')});
 const inputs=[production,'tools/hwinfo_upstream_config_selftest.mjs','tools/hwinfo_recovery_selftest.ps1','PowerControl/settings-baseline.json'].map(pin),started=performance.now();
-const p=spawnSync(process.env.YMCC_HWINFO_POWERSHELL||'powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',file,'-RecoveryScript',(process.env.YMCC_HWINFO_PRODUCTION_SOURCE||root+'/PowerControl/YeManHWiNFO.ps1'),'-ConfigurationOnly','-KeepEvidence','-CaseFilter',(process.env.YMCC_HWINFO_CASE_FILTER||'*'),'-EvidenceDir',task+'/case-evidence'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(task+'/UPSTREAM.log',(p.stdout||'')+(p.stderr||''));console.log(((p.stdout||'')+(p.stderr||'')).slice(-6500));const after=inputs.map(v=>pin(v.path)),drift=after.filter((v,i)=>v.sha256!==inputs[i].sha256);
+const p=spawnSync(process.env.YMCC_HWINFO_POWERSHELL||'powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',file,'-RecoveryScript',(process.env.YMCC_HWINFO_PRODUCTION_SOURCE||root+'/PowerControl/YeManHWiNFO.ps1'),'-ConfigurationOnly',...(explicitOutput ? ['-KeepEvidence'] : []),'-CaseFilter',(process.env.YMCC_HWINFO_CASE_FILTER||'*'),'-EvidenceDir',task+'/case-evidence'],{ env: childEnv,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(task+'/UPSTREAM.log',(p.stdout||'')+(p.stderr||''));console.log(((p.stdout||'')+(p.stderr||'')).slice(-6500));const after=inputs.map(v=>pin(v.path)),drift=after.filter((v,i)=>v.sha256!==inputs[i].sha256);
 fs.writeFileSync(task+'/PROCESS.json',JSON.stringify({atUtc:new Date().toISOString(),pid:p.pid,executable:process.env.YMCC_HWINFO_POWERSHELL||'powershell.exe',executableSha256:process.env.YMCC_HWINFO_POWERSHELL?pin(process.env.YMCC_HWINFO_POWERSHELL).sha256:null,exitCode:p.status,signal:p.signal,error:p.error?.message,elapsedMs:performance.now()-started,caseFilter:process.env.YMCC_HWINFO_CASE_FILTER||'*',inputs,sourceDrift:drift,node:{path:process.execPath,version:process.version,...pin(process.execPath)},generated:pin(file)},null,2));
 assert.equal(p.status,0,'upstream fixtures failed');assert.equal(drift.length,0,'input drift during actual consumer');
 const r=JSON.parse(fs.readFileSync(task+'/UPSTREAM-RESULT.json','utf8').replace(/^\uFEFF/,''));r.executedProduction={path:(process.env.YMCC_HWINFO_PRODUCTION_SOURCE||root+'/PowerControl/YeManHWiNFO.ps1'),sha256:crypto.createHash('sha256').update(fs.readFileSync(process.env.YMCC_HWINFO_PRODUCTION_SOURCE||root+'/PowerControl/YeManHWiNFO.ps1')).digest('hex')};r.sourceSha256=Object.fromEntries(['PowerControl/YeManHWiNFO.ps1','tools/hwinfo_recovery_selftest.ps1'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')]));fs.writeFileSync(task+'/UPSTREAM-RESULT.json',JSON.stringify(r,null,2)+'\n');assert(r.ok);console.log(JSON.stringify({ok:r.ok,checks:r.checks},null,2));
+});

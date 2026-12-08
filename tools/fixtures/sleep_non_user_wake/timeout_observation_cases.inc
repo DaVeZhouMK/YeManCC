@@ -53,7 +53,7 @@ static void timeoutObservationSource(const std::string& kind){
  else if(kind=="query-failed")timeoutSourceQueryAllowed=false;
  else if(kind=="pool-busy")timeoutSourcePoolAllowed=false;
  if(kind=="unknown"||kind=="query-failed"||kind=="render-failed"){
-  const auto read=sgReadOriginalKernelWake(origin,0,[]{return true;},sgKernelPowerEventDataInt);
+  const auto read=sgReadOriginalKernelWake(origin,0,[]{return true;});
   const auto expected=kind=="unknown"?ERROR_SUCCESS:kind=="query-failed"?ERROR_ACCESS_DENIED:ERROR_INVALID_DATA;
   check(read.error==expected&&!read.fact.at&&read.xml.empty()&&timeoutSourceHandles.empty(),
         "original wake reader distinguishes empty history from transport failure and returns every handle");
@@ -104,6 +104,42 @@ static void timeoutObservationUnclassifiedWake(){
   check(requestCount==(stale?1u:0u)&&g_sgAutomaticSleepBudget.requests()==requestCount,
         "timeout readback must veto only the unknown exit at or after original 506");
   check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"unknown exit changed one-shot read ownership");
+ }
+ // Readback may veto across a classic boundary without proving successful S0 entry.
+ for(const auto& expected:std::initializer_list<std::pair<const char*,const char*>>{
+      {"", "classic-resume-unclassified"},
+      {"<Data Name='TargetState'>4</Data><Data Name='EffectiveState'>4</Data>", "s3-resume-reported"},
+      {"<Data Name='TargetState'>5</Data><Data Name='EffectiveState'>5</Data>", "s4-resume-reported"},
+      {"<Data Name='TargetState'>6</Data><Data Name='EffectiveState'>5</Data>", "classic-resume-unclassified"}}){
+  for(const bool manual:{false,true}){
+   baseCycle(false,false);const auto original=nowFile-200000ULL;
+   auto xml=timeoutXml(107,0,original+2);
+   xml.insert(xml.find("</EventData>"),expected.first);
+   timeoutSourceEvents={xml,timeoutXml(506,1,original)};
+   if(manual)timeoutSourceEvents.insert(timeoutSourceEvents.begin()+1,timeoutXml(507,1,original+1));
+   at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+   if(timerDue)dispatch();
+   const auto row=std::find_if(facts.rbegin(),facts.rend(),[](const auto& r){return r.first=="sleep-timeout-original-source-rejected";});
+   check(row!=facts.rend()&&row->second.contains("originalEvidence")&&
+         row->second.at("originalEvidence")== (manual?"manual-wake":expected.second),
+         "timeout source reported classic boundary as generic success or hid original manual evidence");
+   check(!requestCount&&!timerDue&&!g_sgAutomaticSleepBudget.requests()&&timeoutSourceQueries==1&&timeoutSourceHandles.empty(),
+         "typed timeout veto changed sender, budget or observation ownership");
+  }
+ }
+ for(const bool handoff:{false,true})for(const bool reversed:{false,true}){
+  baseCycle(false,false);const auto original=nowFile-200000ULL;
+  const auto classic=[&](unsigned state){auto xml=timeoutXml(107,0,original+2);
+    const auto code=std::to_string(state);
+    xml.insert(xml.find("</EventData>"),"<Data Name='TargetState'>"+code+"</Data><Data Name='EffectiveState'>"+code+"</Data>");return xml;};
+  timeoutSourceEvents={classic(4),classic(5),timeoutXml(506,1,original)};
+  if(handoff)timeoutSourceEvents.push_back(timeoutXml(507,20,original+1));
+  if(reversed)std::reverse(timeoutSourceEvents.begin(),timeoutSourceEvents.end());
+  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  const auto row=std::find_if(facts.rbegin(),facts.rend(),[](const auto& r){return r.first=="sleep-timeout-original-source-rejected";});
+  check(row!=facts.rend()&&row->second.at("originalEvidence")== (handoff?"hibernate-handoff":"classic-resume-unclassified")&&
+        !requestCount&&!timerDue&&!g_sgAutomaticSleepBudget.requests()&&timeoutSourceQueries==1&&timeoutSourceHandles.empty(),
+        "ambiguous tied classic modes or hibernate handoff manufactured a completed resume");
  }
  baseCycle(false,false);
  const auto older=nowFile-200000ULL;
@@ -203,6 +239,44 @@ static void timeoutObservationQueryFailure(bool active){
    else
     check(timeoutTimerDue==due&&g_sgSleepTimeoutObservation.waiting&&g_sgSleepTimeoutObservation.origin==origin&&
           generation==gen&&!requestCount&&!sgSleepRetryActive(),"late query failure erased the confirmed observation or started a retry");
+  }
+  // A generic query has no physical intent. The actual full rejection
+  // handler must return its original ownership instead of starting EntryFailure.
+  for(const std::string kind:{"missing","button","programmatic","stale","manual","late-delivery","newer-entry","later-ingress","pending-suspend"}){
+   receiptFresh();g_sgRetryEntryFailure=true;g_sgLatestSleepEntryFileTime=0;
+   g_sgLastKernel506EventFileTime=0;g_sgLastKernel506Reason=-1;
+   const auto origin=nowFile;
+   if(kind!="missing"&&kind!="programmatic")originalEntry(origin);
+   else if(kind=="programmatic"){g_sgLastKernel506EventFileTime=origin;g_sgLastKernel506Reason=3;}
+   at(nowTick+(kind=="stale"?31000:1));
+   receiptAdmit(true,0);
+   at(nowTick+1);
+   if(kind=="manual")g_sgLastPowerButtonWakeEventFileTime=nowFile;
+   const auto failure=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,nowTick,nowFile);
+   check(bool(failure)&&g_sgRepairEligible&&g_sgSleepQueryOwnsGeneration,"full query fixture lost provisional ownership");
+   const auto aborts=abortCount;
+   if(kind=="late-delivery")at(nowTick+31000);
+   if(kind=="newer-entry")g_sgLatestSleepEntryFileTime=nowFile;
+   if(kind=="later-ingress"){at(nowTick+1);g_sgLatestSleepEntryFileTime=nowFile;}
+   if(kind=="pending-suspend")suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr);
+   const auto oldIntent=g_sgLastPowerButtonSleepIntentFileTime.load();
+   const auto oldTimer=timeoutTimerDue;
+   check(timeoutQueryFailureFullBranch(failure),"full query failure did not consume its receipt");
+   g_sleepPowerDispatch.complete(failure,nowTick);
+   if(kind=="button"){
+    check(sgSleepRetryActive()&&timerDue,"current original physical query failure did not schedule repair");
+    // This extracted notification leaf does not run the queued pause worker.
+    g_sgPauseWorkCompletedGeneration=generation;
+    dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"physical query failure did not use the original sender once");
+   }else if(kind=="later-ingress"||kind=="pending-suspend"){
+    check(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests()&&abortCount==aborts&&
+          g_sgLastPowerButtonSleepIntentFileTime.load()==oldIntent&&timeoutTimerDue==oldTimer,
+          "stale query result consumed sleep ownership before the new Native boundary");
+   }else{
+    if(timerDue)dispatch();
+    check(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests()&&abortCount==aborts+1,
+          ("generic query failure without a current button scheduled or sent automatic sleep: "+kind).c_str());
+   }
   }
  }
  passed(active?"timeout-query-rejection-keeps-original-retry-budget":"timeout-query-rejection-retires-unconfirmed-observation");
@@ -417,7 +491,10 @@ static ULONGLONG consumerOverdueResume(ULONGLONG elapsed=245000){
  receiptFresh();const auto original=receiptAdmit(false,0);
  at(original.tick+elapsed);originalEntry(original.fileTime100ns);
  resumeAutomatic();resumeInteractive();drainActualWake();handle506(1,original.fileTime100ns);
- check(sgResumeClassificationHeld(generation)&&classificationTimerDue&&g_sgSleepTimeoutWindow.waiting,"setup lost original public classification or overdue timeout");
+ using Policy=ymcc::sleeptimeout::Window;
+ const bool dispatchWindowOpen=elapsed<Policy::delayMs+Policy::dispatchGraceMs;
+ check(sgResumeClassificationHeld(generation)&&classificationTimerDue&&g_sgSleepTimeoutWindow.waiting==dispatchWindowOpen,
+       "setup lost original classification or armed a timeout outside the dispatch window");
  return original.fileTime100ns;
 }
 static void consumerDelayedManual443(){

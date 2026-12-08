@@ -1,9 +1,7 @@
-import {admitMouseModePresentation,type MouseModePresentation} from './mouseModePresentation';
 import { boundedHudData, normalizeHudDisplayPreferences, type HudData, type HudDisplayPreferences, type MonitorOutputPreferences } from './monitorHudModel';
 export interface DesktopHudFrame {
   type:'desktop-hud';protocol:1;hudId:number;nonce:string;seq:number;expiresAt:number;show:boolean;
   preferences:MonitorOutputPreferences;data:HudData;
-  mouseMode?:MouseModePresentation|null;
   policyGame?:{pid:number;processCreated:string}|null;
   templateReceipt?:number; // Native carrier consumes it; renderer never needs it.
   templateRejected?:number;
@@ -19,5 +17,5 @@ export function admitDesktopHudFrame(raw:unknown,id:number,nonce:string,now:numb
   const preferences=normalizeHudDisplayPreferences(value.preferences);
   if(value.show&&(!preferences.enabled||preferences.output!=='ymcc'))return null;
   return {type:'desktop-hud',protocol:1,hudId:id,nonce,seq:value.seq,expiresAt:value.expiresAt,show:value.show,
-    preferences,data:boundedHudData(value.data),mouseMode:admitMouseModePresentation(value.mouseMode)};
+    preferences,data:boundedHudData(value.data)};
 }

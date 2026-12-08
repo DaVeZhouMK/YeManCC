@@ -394,6 +394,9 @@ static bool msiNativeForegroundSharedPowerReady(const ymcc::sleeppower::SharedPo
 }
 @@FOCUS_TICKET@@
 static ymcc::sleeppower::SharedPowerV1 g_radialOverlayPower;
+static std::atomic<uint64_t> g_radialReadyDocument{1};
+class PowerPolicyWriteScope;
+static std::shared_ptr<const PowerPolicyWriteScope> g_radialOverlayPermit;
 static bool g_radialOverlayCreating=false,g_radialOverlayRetiring=false,g_radialEnabled=true;
 static bool g_radialOverlayPowerDeliveryDeferred=false;
 static std::atomic<bool> g_radialReturning{false};
@@ -402,6 +405,11 @@ namespace ymcc::radial {
  template<class Json>static Json unavailableResponse(){std::abort();}
 }
 static bool customSteamLibraryInputSuppressed(){return false;}
+// Raw Touch installation/cleanup is exercised by its own fixture; no OS hook is available here.
+static bool g_radialTouchObserverPower=false;
+static bool radialTouchObserversCurrent(){return false;}
+static bool radialRetireTouchObservers(){return true;}
+static json radialTouchSourceStatus(){return json::object();}
 struct RadialProjectionPort {
  bool open=false;
  bool active()const{return open;}
@@ -412,7 +420,28 @@ struct RadialProjectionPort {
 };
 static RadialProjectionPort g_radialOverlay;
 [[maybe_unused]] static void radialInputIsolationInvalidate(){g_radialReturning=false;stage("radial-invalidate",g_powerGeneration.load());}
+namespace ymcc::desktophud { static int64_t wallNow(){return 100;} }
+static void nativeShortcutFeedback(const char*,const char*,const char*,const char*){}
+static bool radialMailboxAccept=true;
+static json radialMailboxData;
+static unsigned radialMailboxAttempts=0;
+static bool gamepadSerialTryPostEvent(const std::string& event,const json& args){
+ ++radialMailboxAttempts;
+ if(!radialMailboxAccept||event!="radial.summon-request")return false;
+ radialMailboxData=args;return true;
+}
 @@RADIAL_PUBLIC_POWER@@
+static void stampRadialRequest(json& args){
+ ymcc::sleeppower::SharedPowerV1 power;
+ if(!captureSharedPowerLifecycle(power))throw std::runtime_error("fixture missing Ready wheel publication");
+ args["powerGeneration"]=power.generation;args["powerSuspendSerial"]=power.suspendSerial;
+ args["powerScope"]=json::array({power.generation,power.suspendSerial,power.observedNotificationSequence});
+ args["powerPublicationRevision"]=power.publicationRevision;args["nativeDocument"]=std::to_string(g_radialReadyDocument.load());
+}
+static void openFixtureWheel(){
+ json request=json::object();stampRadialRequest(request);
+ g_radialOverlayPermit=std::make_shared<const PowerPolicyWriteScope>(request);g_radialOverlay.open=true;
+}
 static std::atomic<bool> g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false};
 static std::atomic<bool> g_focusIsolationNonSteamFse{false};
 static std::pair<std::uint64_t,std::uint64_t> g_focusIsolationPowerPeriod;
@@ -580,7 +609,8 @@ static json ymSettingsRead(){return cpuTrialDisk;}
 static json ymSettingsReadUnlocked(){return cpuTrialDisk;}
 static std::string ymSettingsReadRaw(const std::wstring&){return cpuTrialDisk.dump();}
 static bool ymSettingsHasCompatibleWriteBase(const std::string&,const json&){return true;}
-static bool ymSettingsWriteDocumentUnlocked(const std::string& document,void*,const json*){
+static bool cpuUvCommitTrialDocument(const std::string& document,const json&,const std::function<bool()>& current){
+ if(!current())return false;
  cpuTrialDisk=json::parse(document);++cpuTrialWrites;return true;
 }
 #include "cpu_undervolt_trial_native.h"
@@ -616,7 +646,7 @@ static bool sgUserWakeCancelsSleepIntent(ULONGLONG,ULONGLONG){return classificat
 static bool sgSleepRetryActive(){return classificationRetry;}
 static bool sgSleepTimeoutSuccessAfter(ULONGLONG){return classificationSuccess;}
 static void sgAbortSleepIntent(const char*, ULONGLONG){}
-static struct {void confirmedUserWake(){}} g_sgAutomaticSleepBudget;
+static struct {void confirmedOriginalUserWake(bool){}} g_sgAutomaticSleepBudget;
 static void sgSleepTimeoutStop(const char*){}
 static void sgClearInternalSleepRequest(const char*){}
 static void sgClearUnexpectedWake(const char*,bool){}
@@ -827,7 +857,7 @@ static void reset(){
  g_focusIsolationPrepared=false;g_focusIsolationGameOpen=false;g_focusLightProofNotBefore=0;
  g_focusIsolationPowerPeriod={};g_focusSessionPowerPeriod={};g_focusSession={};g_focusSessionSequence=0;focusTimerArmed=false;
  g_focusLightIsolationTicket.store({});g_focusLightFallbackObservation.store({});
- g_radialOverlayPower={};g_radialOverlay.open=false;g_radialReturning=false;
+ g_radialOverlayPower={};g_radialOverlayPermit.reset();g_radialReadyDocument=1;g_radialOverlay.open=false;g_radialReturning=false;
  calls.clear();inputReadyReceipts.clear();emitted.clear();diagnostics.clear();faultStage.clear();edge.clear();injected=failPost=throwDiagnostic=publishIngressCompletion=refuseAya=false;arms=posts=msiAttempts=readerIngress=ayaAttempts=0;
 }
 static void start(){publishSharedPowerLifecycle("fixture");deliverProjection();}
@@ -2712,7 +2742,7 @@ int main(int argc,char** argv){
   start();currentReady();
   prepareFocus();
   require(captureSharedPowerLifecycle(g_radialOverlayPower),"wheel opens in the previously delivered Ready period");
-  g_radialOverlay.open=true;
+  openFixtureWheel();
   ++g_sharedPowerSuspendSerial;
   g_sharedPowerProjectionPending=true;deliverProjection();
   requireRevoked();
@@ -2722,7 +2752,7 @@ int main(int argc,char** argv){
       "same-publication coalesced Ready retires the old wheel and its input ownership");
   const auto successor=prepareFocus();
   require(captureSharedPowerLifecycle(g_radialOverlayPower),"wheel can reopen in the successor period");
-  g_radialOverlay.open=true;
+  openFixtureWheel();
   g_sharedPowerProjectionPending=true;deliverProjection();
   require(g_radialOverlay.active()&&count("radial-close")==1&&g_focusLightIsolationTicket.load()==successor,
       "duplicate Ready preserves the successor wheel and focus ticket");
@@ -2820,14 +2850,14 @@ int main(int argc,char** argv){
   }
   reset();
   require(captureSharedPowerLifecycle(g_radialOverlayPower),"wheel starts with a current public period");
-  g_radialOverlay.open=true;
+  openFixtureWheel();
   publishSharedPowerLifecycle("wheel-before-sleep");
   ++g_sharedPowerSuspendSerial;
   start();
   require(!g_radialOverlay.active()&&count("radial-close")==1&&count("radial-invalidate")==1,
       "coalesced same-generation Ready retires the old wheel and input ownership without a raw callback");
   require(captureSharedPowerLifecycle(g_radialOverlayPower),"new wheel uses the successor period");
-  g_radialOverlay.open=true;
+  openFixtureWheel();
   start();
   require(g_radialOverlay.active()&&count("radial-close")==1,"late duplicate Ready cannot close the new wheel");
   g_radialOverlay.open=false;g_radialReturning=true;
@@ -2837,23 +2867,23 @@ int main(int argc,char** argv){
       "public boundary also retires a normally closed wheel's outstanding input return");
   reset();
   json request={{"nonce","wheel"},{"frame",json::object()},{"powerGeneration",g_powerGeneration.load()},{"powerSuspendSerial",g_sharedPowerSuspendSerial.load()}};
+  stampRadialRequest(request);
   const auto initialize=[](const ymcc::sleeppower::SharedPowerV1& power){stage("radial-configure",power.generation);};
   const auto rejected=[&]{try{(void)radialCreateForPower(request,initialize);}catch(const std::runtime_error&){return true;}return false;};
   ++g_sharedPowerSuspendSerial;
   require(rejected()&&count("radial-configure")==0&&count("radial-create")==0,"old queued create cannot configure a wheel in the successor period");
-  request["powerSuspendSerial"]=g_sharedPowerSuspendSerial.load();
+  stampRadialRequest(request);
   faultStage="radial-create";edge="advance";
   require(rejected()&&!g_radialOverlay.active()&&count("radial-close")==1&&!g_radialOverlayCreating,"power moves during create: return the window and do not leave creation locked");
   require(emitted.empty(),"reentrant successor projection waits for the in-progress create to return its window");
   faultStage="radial-create";edge="throw";injected=false;
-  request["powerGeneration"]=g_powerGeneration.load();request["powerSuspendSerial"]=g_sharedPowerSuspendSerial.load();
+  stampRadialRequest(request);
   require(rejected()&&!g_radialOverlay.active()&&count("radial-close")==2&&!g_radialOverlayCreating,"creation exception returns a partially acquired window");
   faultStage.clear();
   const auto receipt=radialCreateForPower(request,initialize);
   require(g_radialOverlay.active()&&receipt.value("nonce",std::string{})=="wheel","first new request after invalidated create can acquire the wheel");
   reset();
-  request["powerGeneration"]=g_powerGeneration.load();
-  request["powerSuspendSerial"]=g_sharedPowerSuspendSerial.load();
+  stampRadialRequest(request);
   uint64_t suspendedPublication=0;
   bool interrupted=false;
   try{
@@ -2871,21 +2901,20 @@ int main(int argc,char** argv){
         "a ready-to-suspended revocation must reach WebView before the wheel returns");
    });
   }catch(const std::runtime_error&){interrupted=true;}
-  require(interrupted&&!g_radialOverlay.active()&&!g_radialOverlayCreating&&count("radial-close")==1,
-      "interrupted creation returns the old window once");
+  require(interrupted&&!g_radialOverlay.active()&&!g_radialOverlayCreating&&count("radial-create")==0&&count("radial-close")==0,
+      "revocation before acquisition prevents any window or synthetic close");
   require(projectionQueue.has_value(),"wheel creation return requeues the parked public projection without a fresh publication");
   if(projectionQueue)deliverProjection();
   require(emitted.size()==1&&emitted.back().value("phase",std::string{})=="suspended"&&
       !emitted.back().value("hardwareWritesAllowed",true)&&
       emitted.back().value("publicationRevision",0ull)==suspendedPublication&&
-      !projectionQueue&&!g_sleepPowerRedeliveryArmed&&count("radial-close")==1,
+      !projectionQueue&&!g_sleepPowerRedeliveryArmed&&count("radial-close")==0,
       "window return settles the deferred Native observation without replaying the closed-gate fact");
   ++g_powerGeneration;g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;
   g_resumeReadyGeneration=g_powerGeneration.load();
   start();currentReady();
   reset();
-  request["powerGeneration"]=g_powerGeneration.load();
-  request["powerSuspendSerial"]=g_sharedPowerSuspendSerial.load();
+  stampRadialRequest(request);
   interrupted=false;
   try{
    (void)radialCreateForPower(request,[&](const auto&){
@@ -2906,6 +2935,35 @@ int main(int argc,char** argv){
   require(emitted.size()==1&&emitted.back().value("resumeReady",false)&&
       !emitted.back().value("hardwareWritesAllowed",true)&&!projectionQueue&&!g_sleepPowerRedeliveryArmed,
       "after the Native observation settles its original scoped F5 fact reaches WebView exactly once");
+ });
+ run("radial-settings-receipt-and-original-delivery",[]{
+  radialMailboxAccept=true;radialMailboxAttempts=0;radialMailboxData=nullptr;
+  json request=json::object();stampRadialRequest(request);
+  require(!radialRequestForPower(json::object()).value("ok",false)&&radialMailboxAttempts==0,"missing scope cannot enqueue");
+  radialMailboxAccept=false;
+  require(!radialRequestForPower(request).value("ok",false)&&radialMailboxAttempts==1&&radialMailboxData.is_null(),"valid settings request reports failed post, not open or success");
+  radialMailboxAccept=true;
+  require(radialRequestForPower(request).value("ok",false)&&radialMailboxAttempts==2&&radialSummonDeliveryCurrent(radialMailboxData),"valid accepted settings post delivers only with the original authority");
+  const auto original=radialMailboxData;
+  g_radialReadyDocument=2;
+  require(!radialSummonDeliveryCurrent(original)&&!radialTrySummonRequest("shortcut",0,0,nullptr,1)&&radialMailboxAttempts==2,"new renderer cannot claim old queued edge or post");
+  request["nonce"]="wheel";request["frame"]=json::object();
+  bool oldDocumentRejected=false;
+  try{(void)radialCreateForPower(request,[](const auto&){});}catch(const std::runtime_error&){oldDocumentRejected=true;}
+  require(oldDocumentRejected&&count("radial-create")==0,"even a late renderer-side create echo cannot claim the replacement document");
+  require(radialRequestForPower(request).value("ok",false)&&radialSummonDeliveryCurrent(radialMailboxData),"new documented settings command can enqueue independently");
+  const auto current=radialMailboxData;
+  auto oldSequence=current;oldSequence["powerNotificationSequence"]=current.at("powerNotificationSequence").get<uint64_t>()+1;
+  require(!radialSummonDeliveryCurrent(oldSequence),"document and period equality cannot substitute for the original notification sequence");
+  ++g_sharedPowerPublicationRevision;
+  require(!radialRequestForPower(request).value("ok",false)&&radialMailboxAttempts==3,"stale exact settings publication cannot enqueue");
+  g_hardwareWriteGate=false;
+  require(!radialSummonDeliveryCurrent(current),"already-posted request must pass shared power again at dispatch");
+  g_hardwareWriteGate=true;
+  require(captureSharedPowerLifecycle(g_radialOverlayPower),"retirement control opens in current Ready");openFixtureWheel();
+  radialRetireDocument();radialRetireDocument();
+  require(!g_radialOverlay.active()&&!g_radialReadyDocument.load()&&!g_radialOverlayPermit&&count("radial-close")==1&&count("radial-invalidate")==1,
+      "navigation/recovery closes its original owner once, independently of power delivery");
  });
  run("sensor-new-publication-stops-old-suffix",[]{faultStage="sensors";edge="advance";const auto old=g_powerGeneration.load();start();require(msiAttempts==0&&emitted.empty(),"new publication during sensor callback retires old suffix");drain();currentReady();require(std::none_of(calls.begin(),calls.end(),[&](const auto& call){return call.name=="msi"&&call.generation==old;}),"old callback never relabels MSI work as successor generation");});
  run("cursor-new-publication-never-emits-old-ready",[]{faultStage="cursor";edge="advance";start();require(std::all_of(emitted.begin(),emitted.end(),[](const auto& value){return value.value("generation",0ull)==g_powerGeneration.load();}),"cursor callback cannot emit its previously captured older Ready payload");drain();currentReady();});

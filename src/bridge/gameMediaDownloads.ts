@@ -1,5 +1,5 @@
 import {wallpaperPowerBlocked,wallpaperPowerReason,subscribeWallpaperPowerChanged} from './wallpaperPowerPolicy';
-import {invoke,on} from './ipc';
+import {invoke,on,IpcRemoteError} from './ipc';
 import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
 import {getUiSetting,setUiSettings,uiSettingsLoaded} from './uiSettings';
 export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;manualRequestId?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
@@ -74,6 +74,7 @@ export class MediaDownloads {
   private wakeReadCanRetry=false;
   private wakeStatusPending=false;
   private wakeStatusFollowup=false;
+  private statusDeniedOperation:string|undefined;
   private active=false;private suspended=false;private syncing=false;private again=false;private epoch=0;
   private applied='';private submitted='';private failures=0;
   private checking:Promise<void>|null=null;private reading:Promise<void>|null=null;
@@ -137,7 +138,8 @@ export class MediaDownloads {
   }
   refresh(retryWakeRead=false):Promise<void>{
     if(!this.active||this.suspended)return Promise.resolve();
-    if(!this.port.ready()||!this.port.workAllowed()){
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    if(!this.port.ready()||!this.port.workAllowed()||!scope||power?.scopeReadbackPending||this.statusDeniedOperation===operation){
       if(retryWakeRead)this.wakeReadDeferred=true;
       return Promise.resolve();
     }
@@ -147,22 +149,33 @@ export class MediaDownloads {
     if(retryWakeRead||deferred!==null)this.wakeStatusPending=true;
     retryWakeRead ||= deferred===true;
     const read=this.readAbort=new AbortController();
+    const current=()=>{
+      const live=getSharedPowerLifecycle();
+      return this.readAbort===read&&this.active&&!this.suspended&&this.port.workAllowed()&&!live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
+    };
     const readStatus=async(retry:boolean):Promise<void>=>{
       this.wakeReadCanRetry=retry;
       // An original retry started here also services a queued notice.
       const retryStatus=()=>{this.wakeStatusFollowup=false;return readStatus(false);};
       const observation=this.acceptedNativeStates;
-      const mayRetry=()=>retry&&this.readAbort===read&&this.active&&!this.suspended&&
-        this.port.ready()&&this.port.workAllowed()&&observation===this.acceptedNativeStates;
+      const mayRetry=()=>retry&&current()&&this.port.ready()&&this.port.workAllowed()&&observation===this.acceptedNativeStates;
+      const preserveReadNeed=()=>{if(this.readAbort===read&&observation===this.acceptedNativeStates)this.wakeStatusPending=true;};
       let state:MediaDownloadState;
-      try{state=await this.port.invoke<MediaDownloadState>('gameMedia.downloads',{}, {signal:read.signal,timeoutMs:5000});}
-      catch{
+      try{state=await this.port.invoke<MediaDownloadState>('gameMedia.downloads',{powerScope:scope}, {signal:read.signal,timeoutMs:5000});}
+      catch(error){
+        if(error instanceof IpcRemoteError&&error.message==='media-power-transition'){
+          if(current())this.statusDeniedOperation=operation;
+          preserveReadNeed();return;
+        }
+        if(!current()){
+          preserveReadNeed();return;
+        }
         // The admitted boundary can replace one lost status read, using the
         // same cancellation scope. Never replay a queued download command.
         if(mayRetry())await retryStatus();
         return;
       }
-      if(this.readAbort!==read)return;
+      if(!current()){preserveReadNeed();return;}
       // An explicit Native checkpoint result owns its existing recovery rules.
       // Only an unresolved transport read can be repaired by the next notice.
       if(downloadReadUnavailable(state)&&!(state.reason==='queue-unreadable'&&mayRetry()))this.wakeStatusPending=false;
@@ -172,17 +185,16 @@ export class MediaDownloads {
         await retryStatus();
         return;
       }
-      // A sequence-only notice invalidates command replies, but this read
-      // still belongs to the same admitted scope and can confirm the policy.
-      if(this.readAbort===read)this.reconcileInterruptedConfiguration(state);
+      if(current())this.reconcileInterruptedConfiguration(state);
     };
     const pending=readStatus(retryWakeRead).catch(()=>{/* Keep the last actual native reason. */}).finally(()=>{
       if(this.readAbort!==read)return;
+      const currentAtSettlement=current()&&this.statusDeniedOperation!==operation;
       const followup=this.wakeStatusPending&&this.wakeStatusFollowup;
       this.readAbort=null;this.reading=null;this.wakeStatusFollowup=false;
       if(followup)void this.refresh();
       this.armStartupCheck();
-      if(!this.reading&&this.configurationInterrupted&&!this.suspended&&this.port.workAllowed())this.scheduleRetry(()=>{void this.refresh();});
+      if(currentAtSettlement&&!this.reading&&this.configurationInterrupted&&!this.suspended&&this.port.workAllowed())this.scheduleRetry(()=>{void this.refresh();});
     });
     this.reading=pending;return pending;
   }
@@ -306,7 +318,7 @@ export class MediaDownloads {
   cancelManual(expectedManualRequestId:string){return this.manualCommand({cancelManual:true,expectedManualRequestId});}
   start(){
     if(this.active)return()=>{};
-    this.active=true;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
+    this.active=true;this.statusDeniedOperation=undefined;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
     const off=this.port.listen(state=>{if(this.active&&epoch===this.epoch)this.accept(state);});
     const power=subscribeWallpaperPowerChanged(blocked=>{
       const deferredWakeRead=this.wakeReadDeferred??(this.wakeStatusPending?this.readAbort!==null&&this.wakeReadCanRetry:null);
@@ -328,7 +340,7 @@ export class MediaDownloads {
     let powerPhase='',powerGeneration=0,powerKnown:boolean|undefined,powerAdmitted:boolean|undefined,powerNotificationSequence:number|undefined,powerSuspendSerial:number|undefined;
     let powerAdmissionRevision=0, wakeReadyRecheckUsed=false;
     const lifecycle=this.port.subscribePower(state=>{
-      const admitted=isSharedPowerLifecycleAdmitted(state);
+      const admitted=!state.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(state);
       const admissionRevision=state.admissionRevision??0,admissionChanged=admissionRevision!==powerAdmissionRevision;
       if(!this.active||epoch!==this.epoch||!admissionChanged&&powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&powerNotificationSequence===state.observedNotificationSequence&&powerSuspendSerial===state.suspendSerial)return;
       const readScopeChanged=admissionChanged||powerGeneration!==state.generation||powerAdmitted!==admitted||powerSuspendSerial!==state.suspendSerial;
@@ -343,7 +355,10 @@ export class MediaDownloads {
         this.retireCommandScope(admitted&&!readScopeChanged);
         // A new receipt may repair a lost status read before its fallback timer.
         // Leave the write retry deadline alone until Native confirms the policy.
-        const recoverWakeStatus=admitted&&this.wakeStatusPending&&notificationAdvanced;
+        // Keep the existing transport deadline, but its old sequence cannot
+        // publish a result or retry. Coalesce overtaking notices into one read.
+        const recoverWakeStatus=admitted&&(this.wakeStatusPending||!!this.reading)&&notificationAdvanced;
+        if(recoverWakeStatus&&this.reading)this.wakeStatusPending=true;
         if(recoverWakeStatus&&this.reading)this.wakeStatusFollowup=true;
         if(admitted&&(readScopeChanged||recoverWakeStatus&&!this.reading||this.configurationInterrupted&&!this.reading&&(this.retry===null||notificationAdvanced)))void this.refresh(readScopeChanged);
         if(admitted&&this.configurationDeferredByPower)this.sync();
@@ -353,7 +368,7 @@ export class MediaDownloads {
       }
     },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:state=>{
       if(!this.active||epoch!==this.epoch||this.suspended||!this.wakeStatusPending||wakeReadyRecheckUsed||
-        !this.port.ready()||!this.port.workAllowed()||!isSharedPowerLifecycleAdmitted(state)||
+        !this.port.ready()||!this.port.workAllowed()||state.scopeReadbackPending||!isSharedPowerLifecycleAdmitted(state)||
         state.generation!==powerGeneration||state.suspendSerial!==powerSuspendSerial||
         state.observedNotificationSequence!==powerNotificationSequence||(state.admissionRevision??0)!==powerAdmissionRevision)return;
       // Repeated confirmations of the same scope do not replenish this attempt.

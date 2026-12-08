@@ -12,7 +12,7 @@ export function getCapabilityCatalogAdapters(repoRoot=path.resolve(here,'../../.
  const shippingInputs=[...(shippingManifest?[shippingManifest]:[]),...(fs.existsSync(shippingRoot)?fs.readdirSync(shippingRoot,{withFileTypes:true}).filter(e=>e.isFile()&&e.name.endsWith('.dll')).map(e=>path.join(shippingRoot,e.name)):[])];
  const runtimeDlls=fs.existsSync(runtimeRoot)?fs.readdirSync(runtimeRoot,{withFileTypes:true}).filter(e=>e.isFile()&&e.name.toLowerCase().endsWith('.dll')).map(e=>path.join(runtimeRoot,e.name)):[];
  let toolchain;try{toolchain=JSON.parse(fs.readFileSync(path.join(repoRoot,'tools/ymcc_sim/global/capability-catalog/toolchain-inputs.json'),'utf8'));}catch{}
- const sdkRoot=path.join(process.env.ProgramFiles??'C:/Program Files','dotnet','sdk',toolchain?.sdkVersion??'MISSING-REVIEWED-SDK','Roslyn','bincore');
+ const sdkRoot=path.join(process.env.DOTNET_ROOT || path.join(process.env.ProgramFiles??'C:/Program Files','dotnet'),'sdk',toolchain?.sdkVersion??'MISSING-REVIEWED-SDK','Roslyn','bincore');
  const sdkReferences=(toolchain?.roslynReferences??[{file:'Microsoft.CodeAnalysis.dll'},{file:'Microsoft.CodeAnalysis.CSharp.dll'}]).map(e=>path.join(sdkRoot,e.file));
  const evidenceInputs=[
  'tools/hc_capability_catalog_integrity.mjs','tools/hc_capability_catalog_integrity.test.mjs',

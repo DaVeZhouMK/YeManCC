@@ -834,13 +834,22 @@ httpPort=server.address().port;
   const models=JSON.parse(source(path.join(root,'src/bridge/controllerDiagramData.json')));
   const nodes=model=>model.nodes.flatMap(function walk(n){return [n,...(n.children||[]).flatMap(walk)]});
   const coords=()=>page.locator('.device-vector [data-stick]').evaluateAll(nodes=>nodes.map(n=>{const m=n.transform.baseVal.consolidate()?.matrix;return {stick:+n.dataset.stick,x:m?.e??0,y:m?.f??0}}).sort((a,b)=>a.stick-b.stick));
-  const sendAxes=async axes=>page.evaluate(async axes=>{const p=window.__fixture.power;window.__emit('gamepad.state',{inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],connected:true,name:'Validation Controller',buttons:[],axes});await window.__tick()},axes);
+  const sendAxes=async (axes,pressed=false)=>page.evaluate(async ({axes,pressed})=>{const p=window.__fixture.power;window.__emit('gamepad.state',{inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],connected:true,name:'Validation Controller',buttons:pressed?Array.from({length:12},(_,i)=>i===10||i===11):[],axes});await window.__tick()},{axes,pressed});
+  const stickFills=()=>page.locator('.device-vector [data-stick]').evaluateAll(nodes=>nodes.map(n=>Array.from(n.querySelectorAll('path'),path=>getComputedStyle(path).fill)));
   const close=(actual,expected)=>assert(Math.abs(actual-expected)<1e-5,'SVG translation '+actual+' != '+expected);
   for(const [persona,{diagram,travel}] of Object.entries(geometry)){
     const stickNodes=nodes(models[diagram]).filter(n=>n.stick!=null);assert.equal(stickNodes.length,2);for(const n of stickNodes)assert.deepEqual(n.travel,travel,'source-backed preview travel changed');
     await page.evaluate(persona=>window.__mount('preview',persona),persona);
     assert.equal(await page.locator('.device-diagram').getAttribute('data-diagram-persona'),diagram);
     await sendAxes([0,0,0,0]);const neutral=await coords();assert.deepEqual(neutral,[{stick:0,x:0,y:0},{stick:1,x:0,y:0}]);
+    if(diagram==='steamdeck'){
+      const clear=[['none','none'],['none','none']];
+      assert.deepEqual(await stickFills(),clear,'both Deck stick caps must show the background');
+      await sendAxes([1,0,-1,0]);assert.deepEqual(await stickFills(),clear,'axis movement must not make the Deck sticks opaque');
+      await sendAxes([1,0,-1,0],true);assert.deepEqual(await stickFills(),[['rgb(72, 151, 210)','none'],['rgb(72, 151, 210)','none']]);
+      await sendAxes([0,0,0,0]);assert.deepEqual(await stickFills(),clear,'releasing L3/R3 must restore transparency');
+      cases.push('both Deck sticks are transparent when idle or moving and highlight only while pressed');
+    }
     for(const axes of [[0,1,0,1],[0,-1,0,-1],[1,0,-1,0],[0,1,0,-1],[0.25,0.125,-0.25,-0.125]]){
       await sendAxes(axes);const drawn=await coords();assert.equal(drawn.length,2);
       for(let i=0;i<2;i++){close(drawn[i].x,neutral[i].x+axes[i*2]*travel[0]);close(drawn[i].y,neutral[i].y-axes[i*2+1]*travel[1])}

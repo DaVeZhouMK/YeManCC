@@ -1,6 +1,9 @@
 // Presentation only. Pre-own an inert surface while enabled; OFF never enables
 // the persistent HUD, changes its carrier, or starts a telemetry subscription.
 import { invoke, on, IpcRemoteError } from './ipc';
+import { watchMouseModeState, mouseModeState } from './mouseModeState';
+import { mouseModeText } from './mouseModePresentation';
+import { createMouseStatusHint, MOUSE_STATUS_HINT_MS } from './mouseStatusHint';
 import { registerUpdateReadyPresenter } from './updateReadyNotice';
 import { onShortcutActionFeedback, type ShortcutActionFeedback } from './shortcutActionFeedback';
 import { createMonitorNoticeState, noticeAppearance } from './monitorShortcutNotice';
@@ -290,6 +293,25 @@ export function startMonitorNoticeHost(){
   if(createRequests.has(closed.leaseId))void closeNative(closed);
   scheduleRecovery();
  });
+ // Reuse the automatic-mode transition gate. The notice has no dependency on
+ // the metrics HUD, its templates, crosshair or selected output carrier.
+ let mouseNoticeId:string|null=null;
+ const mouseHint=createMouseStatusHint({setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),emit:mode=>{
+  if(!mode){
+   if(mouseNoticeId&&state.inspect().current?.id===mouseNoticeId)state.clear();
+   mouseNoticeId=null;return;
+  }
+  if(!desired())return;
+  // This ambient hint must not displace a confirmed shortcut/update result.
+  if(state.inspect().current)return;
+  const now=Date.now(), label=mouseModeText(mode);
+  const value:ShortcutActionFeedback={schemaVersion:1,id:'mouse-mode-'+crypto.randomUUID(),actionId:'monitor.mouseMode',origin:'monitor',state:'applied',
+   title:label.title,message:label.title,occurredAtUnixMs:now,expiresAtUnixMs:now+MOUSE_STATUS_HINT_MS,
+   powerGeneration:powerGeneration??0,value:{text:label.icon==='mouse'?'mouse':'gamepad'},presentation:{fullscreen:true,leftMonitor:true}};
+  if(state.accept(value)){mouseNoticeId=value.id;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);}
+ }});
+ const observeMouseMode=()=>mouseHint.accept(mouseModeState.value,ready&&preferences?.popupEnabled===true&&currentPowerAdmitted());
+ const offMouseMode=watchMouseModeState(observeMouseMode);
  const offFeedback=onShortcutActionFeedback(value=>{
   if(!desired()){note('feedback-rejected',own,{reason:ended?'ended':!preferences?.popupEnabled?'off':powerHeld?'power-held':carrierBlocked?'carrier-blocked':'ambiguous'});return;}if(!state.accept(value))return;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);
  });
@@ -307,7 +329,7 @@ export function startMonitorNoticeHost(){
  function holdPower(generation:number){
   powerGeneration=generation;
   if(powerHeld)return;
-  powerHeld=true;++epoch;note('power-held');cancelRecovery();cancelReadyWait(true);prepareAgain=false;state.clear();retireStatus();
+  powerHeld=true;++epoch;note('power-held');cancelRecovery();cancelReadyWait(true);prepareAgain=false;state.clear();observeMouseMode();retireStatus();
  }
  function resumePower(generation:number,suspendSerial:number|undefined){
   const newGeneration=generation!==committedGeneration,wasHeld=powerHeld;
@@ -354,6 +376,7 @@ export function startMonitorNoticeHost(){
   // Aborting the status read can synchronously deliver a newer power state.
   if(!current())return;
   resumePower(snapshot.generation,snapshot.suspendSerial);
+  observeMouseMode();
   if(replaceStatus&&current())void prepare();
  },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:()=>{
   // A fresh public confirmation can repair a failed read, never an uncertain lease.
@@ -375,7 +398,7 @@ export function startMonitorNoticeHost(){
  return {
   ready(prefs:MonitorOutputPreferences){
    if(ended)return;
-   const enable=!preferences?.popupEnabled&&prefs.popupEnabled;ready=true;preferences=prefs;
+   const enable=!preferences?.popupEnabled&&prefs.popupEnabled;ready=true;preferences=prefs;observeMouseMode();
    if(enable)enableNotice();
    void prepare();
   },
@@ -384,7 +407,7 @@ export function startMonitorNoticeHost(){
    const previous=preferences;
    const lockChanged=previous&&(previous.ymcc.dragLocked===true)!==(prefs.ymcc.dragLocked===true);
    const templateChanged=previous&&(previous.ymccTemplate??'A')!==(prefs.ymccTemplate??'A');
-   preferences=prefs;
+   preferences=prefs;observeMouseMode();
    if(!previous?.popupEnabled&&prefs.popupEnabled)enableNotice();
    if(previous?.popupEnabled&&!prefs.popupEnabled)note('intent-off');
    if(previous&&prefs.popupEnabled&&(lockChanged||templateChanged)){
@@ -396,7 +419,7 @@ export function startMonitorNoticeHost(){
    }
    if(!prefs.popupEnabled)close();else {if(opening)prepareAgain=true;else void prepare();const value=state.inspect().current;if(value)void send(value);}
   },
-  stop(){if(ended)return;ended=true;note('stop');offUpdateReady();offFeedback();offReady();offClosed();offPower();window.removeEventListener('theme:changed',onTheme);window.removeEventListener('ui-settings:changed',onTheme);close();state.dispose();},
+  stop(){if(ended)return;ended=true;note('stop');offUpdateReady();offFeedback();offMouseMode();mouseHint.dispose();offReady();offClosed();offPower();window.removeEventListener('theme:changed',onTheme);window.removeEventListener('ui-settings:changed',onTheme);close();state.dispose();},
   inspect:()=>({diagnostics:{failedDeliveries:diagnosticFailures},owner:own?{...own}:null,opening,enabled:preferences?.popupEnabled===true,state:state.inspect(),recovery:{policy:{...RECOVERY_POLICY,retryDelaysMs:[...RECOVERY_POLICY.retryDelaysMs],resetOn:[...RECOVERY_POLICY.resetOn]},attempts,scheduled:retryTimer!==null,readyWaitPending:readyTimer!==null,powerHeld,powerGeneration,committedGeneration,ambiguousCreate,carrierBlocked},cleanup:{pending:retiring.size,retirements,fallbackRetirements,retirementFailures,lastRetirement:lastRetirement?{...lastRetirement}:null,lastRetiredLease}})
  };
 }

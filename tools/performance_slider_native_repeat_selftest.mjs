@@ -17,16 +17,36 @@ const {values, positionals} = parseArgs({allowPositionals: true, options: {
   help: {type: 'boolean', short: 'h'},
 }});
 if (values.help) {
-  console.log('Usage: node tools/performance_slider_native_repeat_selftest.mjs [--out <evidence-directory>] [--vcvars <vcvars64.bat>]');
+  console.log('Usage: node tools/performance_slider_native_repeat_selftest.mjs [--out <empty-report-directory-on-G>] [--vcvars <vcvars64.bat>]');
   process.exit(0);
 }
 if (positionals.length > 1 || (values.out && positionals.length)) throw Error('Supply one evidence output directory');
-const out = path.resolve(values.out || positionals[0] || path.join(root, '../../../Build/Validation/Performance-Slider-Cadence-20261021/native'));
+const workspace = path.resolve('G:/YeManCC-Work');
+const scratchParent = path.join(workspace, 'Temp');
+const requestedOut = values.out ?? positionals[0];
+const reportDir = requestedOut === undefined ? null : path.resolve(requestedOut);
+function verifyDirectPath(target) {
+  const relative = path.relative(workspace, target);
+  assert(relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep),
+    'Output must stay inside G:/YeManCC-Work');
+  for (let dir = target;; dir = path.dirname(dir)) {
+    const stat = fs.lstatSync(dir, {throwIfNoEntry: false});
+    if (stat) assert(stat.isDirectory() && !stat.isSymbolicLink() && path.relative(dir, fs.realpathSync.native(dir)) === '',
+      `Output must not traverse a redirected path: ${dir}`);
+    if (path.relative(workspace, dir) === '') break;
+  }
+}
+verifyDirectPath(root);
+verifyDirectPath(scratchParent);
+if (reportDir) {
+  verifyDirectPath(reportDir);
+  if (fs.existsSync(reportDir)) assert.equal(fs.readdirSync(reportDir).length, 0, 'Report directory must be empty');
+}
 const vcvars = values.vcvars || 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 const mainPath = path.join(root, 'native/main.cpp');
 const source = fs.readFileSync(mainPath, 'utf8');
 const sha256 = text => createHash('sha256').update(text).digest('hex');
-fs.mkdirSync(out, {recursive: true});
+
 
 function extract(text) {
   const sections = [];
@@ -47,14 +67,17 @@ function extract(text) {
       endLine: text.slice(0, match.index).split('\n').length, sha256: sha256(match[0]), code: match[0]});
   }
   between('ui-state-and-session', 'static WORD g_uiShoulderPending = 0;', 'static void writeLog(const std::string& level, const std::string& msg);');
-  between('native-ui-consumer', 'static bool gamepadUiInputEligible() {', 'static uint64_t gamepadShortcutRecordingMask(');
+  between('native-ui-eligibility', 'static bool gamepadUiInputEligible() {', '// Output/visibility ownership is separate from navigation admission.');
+  between('native-ui-action-types', 'struct UiActionSharedHidSample {', 'static void keyFeedbackSetSoundEnabled(');
+  between('native-ui-consumer', 'static void gamepadEmitUiAction(const char* action, bool repeat = false, ULONGLONG heldMs = 0,' +
+    (text.includes('\r\n') ? '\r\n' : '\n') + '                               const UiActionSharedHidSample& sample = {},', 'static uint64_t gamepadShortcutRecordingMask(');
   between('native-ui-reset', '\n    g_uiShoulderPending = 0;', '    if (g_gpHoldTimerOn && g_hwnd) {');
   between('ui-edit-ipc-consumer', '        if (req.value("event", std::string{}) == "gamepad.fan-node-edit") {', '        const auto generation = fromChild ? 0 : g_webviewGeneration.load(');
   return sections;
 }
 const sections = extract(source);
 const sectionCode = name => sections.find(section => section.name === name).code;
-fs.writeFileSync(path.join(out, 'native-main.snapshot.cpp'), source);
+
 
 const preamble = String.raw`
 #include <atomic>
@@ -66,6 +89,9 @@ const preamble = String.raw`
 #include <utility>
 #include <vector>
 #include "json.hpp"
+#include "touch_haptic_dispatch.h"
+#include "sleep_power_state.h"
+#include "gamepad_ui_gate_evidence.h"
 using json = nlohmann::json;
 using WORD = std::uint16_t;
 using BYTE = std::uint8_t;
@@ -98,10 +124,23 @@ static bool focusMainWindowIsForeground() { return foreground; }
 static bool radialHasInputOwner() { return radialOwner; }
 static bool customSteamLibraryInputSuppressed() { return childSuppressed; }
 static bool customSteamLibraryChildForeground() { return childForeground; }
-static bool customSteamLibrarySendSemanticAction(const char* action) {
+static bool customSteamLibrarySendSemanticAction(const char* action, bool) {
     childEvents.push_back({{"action", action}, {"at", virtualNow}}); return true;
 }
+// This cadence suite does not own a game overlay, haptics or power publication.
+struct FixtureOverlay {
+    struct Snapshot { std::uint64_t session; };
+    bool active() const { return false; }
+    std::optional<Snapshot> snapshot() const { return std::nullopt; }
+};
+static FixtureOverlay g_gameOverlay;
+static bool gameOverlayInputEligible() { return false; }
+static std::atomic<bool> g_domainLogEnabled[2]{};
+static std::atomic<unsigned long long> g_keyFeedbackConfirmEpoch{0}, g_inputHostGameMotorBindingGeneration{0};
 static void GetSystemTimeAsFileTime(FILETIME* ft) { *ft = {123, 456}; }
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) { return false; }
+static ULONGLONG GetTickCount64() { return virtualNow; }
+static void gamepadObserveUiGate(ymcc::logging::UiInputGate, WORD) {}
 static std::uint32_t GetCurrentProcessId() { return 4242; }
 static void appendNativeLifecycleLog(const char* event, const json& payload) {
     lifecycle.push_back({{"event", event}, {"data", payload}, {"at", virtualNow}});
@@ -144,7 +183,7 @@ static void tick(ULONGLONG now, WORD buttons = 0, SHORT lx = 0, SHORT ly = 0, BY
     const auto before = events.size();
     // The caller's previous-button snapshot is advanced only after the actual
     // consumer returns, as in gamepadEval. No consumer state is reset here.
-    gamepadProcessUiInput(buttons, now);
+    gamepadProcessUiInput(buttons, now, {});
     g_prevW = buttons;
     unsigned navEvents = 0, triggerEvents = 0;
     for (auto index = before; index < events.size(); ++index) {
@@ -366,7 +405,15 @@ static std::vector<TestCase> testCases() {
         gamepadEmitUiAction(nullptr); gamepadEmitUiAction(""); count(0);
         radialOwner = true; gamepadEmitUiAction("nav-right", true, 777); count(0);
         radialOwner = false; foreground = false; gamepadEmitUiAction("nav-right", true, 777); count(0);
-        check(!lifecycle.empty() && lifecycle.back().at("event") == "gamepad-ui-input-dropped", "drop logged at boundary");
+        check(lifecycle.empty(), "repeat refusal is quiet when native detail is off");
+        gamepadEmitUiAction("confirm"); count(0);
+        check(lifecycle.size() == 1 && lifecycle.back().at("event") == "gamepad-ui-input-dropped" &&
+              lifecycle.back().at("data").at("repeat") == false, "first-edge refusal is still logged");
+        g_domainLogEnabled[1] = true;
+        gamepadEmitUiAction("nav-right", true, 777); count(0);
+        check(lifecycle.size() == 2 && lifecycle.back().at("event") == "gamepad-ui-input-dropped" &&
+              lifecycle.back().at("data").at("repeat") == true, "repeat refusal is logged with detail enabled");
+        g_domainLogEnabled[1] = false;
         foreground = true; gamepadEmitUiAction("nav-right", true, 777); count(1); event(0, "nav-right", true, 777);
         gamepadEmitUiAction("confirm"); count(2); event(1, "confirm", false, 0);
     }});
@@ -546,6 +593,35 @@ static std::vector<TestCase> testCases() {
         tick(12055, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(5);
         tick(12056, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(6); event(5, "nav-right", true, 55);
     }});
+    for (const unsigned rate : {70U, 50U}) {
+        tests.push_back({"slider-rate-" + std::to_string(rate), [rate] {
+            const auto selectRate = [](const json& value, bool child = false) {
+                dispatchUiEditFixture({{"event", "gamepad.slider-edit"},
+                    {"data", {{"active", true}, {"repeatRatePercent", value}}}}, child);
+            };
+            selectRate(rate);
+            check(g_uiSliderEditRepeatRatePercent == rate, "root IPC selected rate");
+            const ULONGLONG early = rate == 70 ? 79 : 110, late = rate == 70 ? 36 : 50;
+            tick(10000, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(2);
+            event(0, "slider-increase", false, 0); event(1, "nav-right", false, 0);
+            selectRate(rate == 70 ? 50 : 70, true);
+            check(g_uiSliderEditRepeatRatePercent == rate, "child IPC cannot change rate");
+            tick(10000 + early - 1, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(2);
+            tick(10000 + early, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(4);
+            event(2, "slider-increase", true, early); event(3, "nav-right", true, early);
+            tick(12000, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(6);
+            tick(12000 + late - 1, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(6);
+            tick(12000 + late, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(8);
+            selectRate("70");
+            check(g_uiSliderEditRepeatRatePercent == 100, "non-numeric rate restores default");
+            tick(12100, XINPUT_GAMEPAD_DPAD_RIGHT, 0, 0, 0, 255); count(10);
+            event(8, "slider-increase", false, 0); event(9, "nav-right", false, 0);
+            selectRate(rate); fanEdit(true);
+            check(g_uiSliderEditRepeatRatePercent == 100 && !g_uiSliderEditActive, "fan edit restores default rate");
+            selectRate(rate); resetUiFixture();
+            check(g_uiSliderEditRepeatRatePercent == 100 && !g_uiSliderEditActive, "native reset restores default rate");
+        }});
+    }
     tests.push_back({"slider-nav-and-trigger-accelerate-from-independent-origins", [] {
         sliderEdit(true);
         tick(10000, XINPUT_GAMEPAD_DPAD_RIGHT); count(1);
@@ -657,14 +733,14 @@ function build(name, text) {
   }
   fs.writeFileSync(cpp, text);
   fs.writeFileSync(cmd, calibrationToolchainPreamble(vcvars) + 'chcp 65001 >nul\r\n' +
-    `cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /W4 /I"${path.join(root, 'deps/json')}" "${cpp}" /Fo"${obj}" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
-  const run = spawnSync('cmd.exe', ['/d', '/c', cmd], {cwd: out, encoding: 'utf8', windowsHide: true, timeout: 120000});
+    `cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /W4 /I"${path.join(root, 'deps/json')}" /I"${path.join(root, 'native')}" "${cpp}" /Fo"${obj}" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
+  const run = spawnSync('cmd.exe', ['/d', '/c', cmd], {cwd: out, env: childEnv, encoding: 'utf8', windowsHide: true, timeout: 120000});
   fs.writeFileSync(path.join(out, `${name}.build.log`), (run.stdout || '') + (run.stderr || '') + (run.error ? String(run.error) : ''));
-  assert.equal(run.status, 0, `C++ build failed; see ${name}.build.log: ${(run.stdout || '') + (run.stderr || '')}`);
+  assert.equal(run.status, 0, `C++ build failed (${name}): ${((run.stdout || '') + (run.stderr || '') + (run.error || '')).slice(0, 5000)}`);
   return {exe, cpp, fixtureSha256: sha256(text), executableSha256: sha256(fs.readFileSync(exe))};
 }
 function execute(exe, name) {
-  const run = spawnSync(exe, [name], {cwd: out, encoding: 'utf8', windowsHide: true, timeout: 15000});
+  const run = spawnSync(exe, [name], {cwd: out, env: childEnv, encoding: 'utf8', windowsHide: true, timeout: 15000});
   const output = (run.stdout || '').trim();
   let result;
   try { result = JSON.parse(output); }
@@ -675,91 +751,139 @@ function execute(exe, name) {
   return {...result, exitCode: run.status};
 }
 
-const binding = {
-  main: mainPath, mainSha256: sha256(source), test: fileURLToPath(import.meta.url),
-  testSha256: sha256(fs.readFileSync(fileURLToPath(import.meta.url))),
-  startedAt: new Date().toISOString(),
-  buildInputs: ['deps/json/json.hpp', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(relative => ({
-    path: path.join(root, relative), sha256: sha256(fs.readFileSync(path.join(root, relative))),
-  })),
-  sections: sections.map(({code, ...section}) => section),
-  productionConsumerExtractedVerbatim: true, productionFilesWritten: [], liveMutations: 0,
-  scope: 'In-memory native consumer regression; Win32/ownership/IPC transport stubbed; no YMCC or device input',
-  caseIsolation: 'Fresh fixture process for each case, including function-local hold statics',
-};
-fs.writeFileSync(path.join(out, 'source-binding.json'), JSON.stringify(binding, null, 2) + '\n');
-console.log(`Evidence: ${out}`);
-console.log('Compiling verbatim native consumer with in-memory Win32/IPC boundaries...');
-const baseline = build('performance-slider-native-repeat.fixture', fixture());
-const list = spawnSync(baseline.exe, ['--list'], {encoding: 'utf8', windowsHide: true, timeout: 15000});
-assert.equal(list.status, 0, 'Fixture case discovery failed');
-const names = JSON.parse(list.stdout);
-assert(names.length > 0 && new Set(names).size === names.length, 'Case names must be nonempty and unique');
-const results = names.map(name => {
-  const result = execute(baseline.exe, name);
-  console.log(`${result.status.toUpperCase()} ${name}${result.error ? ': ' + result.error : ''}`);
-  return result;
-});
-fs.writeFileSync(path.join(out, 'cases.json'), JSON.stringify(results, null, 2) + '\n');
-
-// Mutate only the extracted evidence fixture, never native/main.cpp. These
-// controls demonstrate failures for absent metadata, broken age and the old fixed fan rate.
-const controls = [
-  {name: 'missing-repeat-metadata', testCase: 'nav-right', section: 'native-ui-consumer',
-    from: ', {"repeat", repeat}, {"heldMs", heldMs}', to: ''},
-  {name: 'lost-trigger-held-age', testCase: 'trigger-right', section: 'native-ui-consumer',
-    from: 'now - uiTriggerHoldStarted);', to: '0);'},
-  {name: 'fan-rate-fixed-55ms', testCase: 'fan-accelerated-nav-right', section: 'ui-state-and-session',
-    from: '(GP_UI_EDIT_REPEAT_START_MS - GP_UI_EDIT_REPEAT_MIN_MS) / GP_UI_EDIT_REPEAT_RAMP_MS;', to: '0;'},
-];
-const negativeControls = [];
-console.log('Checking regression sensitivity against three mutated consumer fixtures...');
-for (const control of controls) {
-  assert.equal(results.find(result => result.case === control.testCase)?.status, 'pass', `Control needs passing baseline: ${control.testCase}`);
-  let replacements = 0;
-  const text = fixture((name, code) => {
-    if (name !== control.section) return code;
-    assert(code.includes(control.from), `Missing mutation target: ${control.name}`);
-    assert.equal(code.indexOf(control.from), code.lastIndexOf(control.from), `Ambiguous mutation target: ${control.name}`);
-    ++replacements;
-    return code.replace(control.from, control.to);
-  });
-  assert.equal(replacements, 1);
-  const mutated = build(`negative-${control.name}`, text);
-  const result = execute(mutated.exe, control.testCase);
-  const rejected = result.exitCode === 1 && result.status === 'fail';
-  negativeControls.push({name: control.name, testCase: control.testCase, rejected,
-    mutation: {section: control.section, from: control.from, to: control.to}, ...mutated, result});
-  console.log(`${rejected ? 'PASS' : 'FAIL'} negative control ${control.name}${result.error ? ': ' + result.error : ''}`);
+const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['TEMP', 'TMP', 'TMPDIR'].includes(key.toUpperCase())));
+fs.mkdirSync(scratchParent, {recursive: true});
+verifyDirectPath(scratchParent);
+const out = fs.mkdtempSync(path.join(scratchParent, 'slider-native-repeat-'));
+Object.assign(childEnv, {TEMP: out, TMP: out, TMPDIR: out});
+function buildReceipt({exe, cpp, ...hashes}) {
+  return {executableName: path.basename(exe), fixtureName: path.basename(cpp), ...hashes, buildArtifactsRetained: false};
 }
-fs.writeFileSync(path.join(out, 'negative-controls.json'), JSON.stringify(negativeControls, null, 2) + '\n');
+function caseReceipt({events, trace, lifecycle, childEvents, ...result}) {
+  const rows = {events, trace, lifecycle, childEvents};
+  const counts = Object.fromEntries(Object.entries(rows).map(([key, list]) => [key, list?.length ?? 0]));
+  const edgeRows = result.status === 'pass' ? undefined : Object.fromEntries(Object.entries(rows).map(([key, list]) =>
+    [key, !list || list.length <= 6 ? (list ?? []) : [...list.slice(0, 3), ...list.slice(-3)]]));
+  return {...result, counts, edgeRows};
+}
+function run() {
+  const binding = {
+    main: mainPath, mainSha256: sha256(source), test: fileURLToPath(import.meta.url),
+    testSha256: sha256(fs.readFileSync(fileURLToPath(import.meta.url))),
+    startedAt: new Date().toISOString(),
+    buildInputs: ['deps/json/json.hpp', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',
+      'native/touch_haptic_dispatch.h', 'native/sleep_power_state.h', 'native/gamepad_ui_gate_evidence.h'].map(relative => ({
+      path: path.join(root, relative), sha256: sha256(fs.readFileSync(path.join(root, relative))),
+    })),
+    sections: sections.map(({code, ...section}) => section),
+    productionConsumerExtractedVerbatim: true, productionFilesWritten: [], liveMutations: 0,
+    scope: 'In-memory native consumer regression; Win32/ownership/IPC transport stubbed; no YMCC or device input',
+    caseIsolation: 'Fresh fixture process for each case, including function-local hold statics',
+  };
+  fs.writeFileSync(path.join(out, 'source-binding.json'), JSON.stringify(binding, null, 2) + '\n');
+  if (reportDir) console.log(`Reports: ${reportDir}`);
+  console.log('Compiling verbatim native consumer with in-memory Win32/IPC boundaries...');
+  const baseline = build('performance-slider-native-repeat.fixture', fixture());
+  const list = spawnSync(baseline.exe, ['--list'], {cwd: out, env: childEnv, encoding: 'utf8', windowsHide: true, timeout: 15000});
+  assert.equal(list.status, 0, 'Fixture case discovery failed');
+  const names = JSON.parse(list.stdout);
+  assert(names.length > 0 && new Set(names).size === names.length, 'Case names must be nonempty and unique');
+  const results = names.map(name => {
+    const result = execute(baseline.exe, name);
+    console.log(`${result.status.toUpperCase()} ${name}${result.error ? ': ' + result.error : ''}`);
+    return result;
+  });
+  fs.writeFileSync(path.join(out, 'cases.json'), JSON.stringify(results.map(caseReceipt), null, 2) + '\n');
 
-// Concurrent changes elsewhere in main.cpp do not invalidate these bindings.
-// Any changed consumer/declaration/IPС branch does invalidate this run.
-const sourceAfter = fs.readFileSync(mainPath, 'utf8');
-let changedSections;
+  // Mutate only the extracted evidence fixture, never native/main.cpp. These
+  // controls demonstrate failures for absent metadata, broken age and the old fixed fan rate.
+  const controls = [
+    {name: 'missing-repeat-metadata', testCase: 'nav-right', section: 'native-ui-consumer',
+      from: ', {"repeat", repeat}, {"heldMs", heldMs}', to: ''},
+    {name: 'lost-trigger-held-age', testCase: 'trigger-right', section: 'native-ui-consumer',
+      from: 'now - uiTriggerHoldStarted);', to: '0);'},
+    {name: 'fan-rate-fixed-55ms', testCase: 'fan-accelerated-nav-right', section: 'ui-state-and-session',
+      from: '(GP_UI_EDIT_REPEAT_START_MS - GP_UI_EDIT_REPEAT_MIN_MS) / GP_UI_EDIT_REPEAT_RAMP_MS;', to: '0;'},
+    {name: 'ignored-slider-rate', testCase: 'slider-rate-70', section: 'ui-state-and-session',
+      from: '(interval * 100 + rate - 1) / rate;', to: 'interval;'},
+  ];
+  const negativeControls = [];
+  console.log('Checking regression sensitivity against mutated consumer fixtures...');
+  for (const control of controls) {
+    assert.equal(results.find(result => result.case === control.testCase)?.status, 'pass', `Control needs passing baseline: ${control.testCase}`);
+    let replacements = 0;
+    const text = fixture((name, code) => {
+      if (name !== control.section) return code;
+      assert(code.includes(control.from), `Missing mutation target: ${control.name}`);
+      assert.equal(code.indexOf(control.from), code.lastIndexOf(control.from), `Ambiguous mutation target: ${control.name}`);
+      ++replacements;
+      return code.replace(control.from, control.to);
+    });
+    assert.equal(replacements, 1);
+    const mutated = build(`negative-${control.name}`, text);
+    const result = execute(mutated.exe, control.testCase);
+    const rejected = result.exitCode === 1 && result.status === 'fail';
+    negativeControls.push({name: control.name, testCase: control.testCase, rejected,
+      mutation: {section: control.section, from: control.from, to: control.to}, ...buildReceipt(mutated), result: caseReceipt(result)});
+    console.log(`${rejected ? 'PASS' : 'FAIL'} negative control ${control.name}${result.error ? ': ' + result.error : ''}`);
+  }
+  fs.writeFileSync(path.join(out, 'negative-controls.json'), JSON.stringify(negativeControls, null, 2) + '\n');
+
+  // Concurrent changes elsewhere in main.cpp do not invalidate these bindings.
+  // Any changed consumer/declaration/IPС branch does invalidate this run.
+  const sourceAfter = fs.readFileSync(mainPath, 'utf8');
+  let changedSections;
+  try {
+    const after = extract(sourceAfter);
+    changedSections = sections.filter(section => after.find(item => item.name === section.name)?.sha256 !== section.sha256).map(section => section.name);
+  } catch (error) { changedSections = [String(error)]; }
+  const passed = results.filter(result => result.status === 'pass').length;
+  const failed = results.length - passed;
+  const controlsPassed = negativeControls.filter(control => control.rejected).length;
+  const exitCode = failed || controlsPassed !== controls.length || changedSections.length ? 1 : 0;
+  Object.assign(binding, {pass: exitCode === 0, count: results.length, finishedAt: new Date().toISOString(), mainSha256After: sha256(sourceAfter),
+    wholeSourceChangedDuringRun: sha256(sourceAfter) !== binding.mainSha256,
+    extractedSourceUnchangedDuringRun: changedSections.length === 0, changedSections,
+    baseline: buildReceipt(baseline), cases: results.length, passed, failed,
+    checks: results.reduce((total, result) => total + (result.checks || 0), 0),
+    negativeControls: {passed: controlsPassed, total: controls.length}, exitCode});
+  const summary = [`Native repeat regression: ${passed}/${results.length} passed; ${failed} failed.`,
+    `Assertions executed: ${binding.checks}. Negative controls rejected: ${controlsPassed}/${controls.length}.`,
+    `Extracted production source unchanged during run: ${binding.extractedSourceUnchangedDuringRun}.`,
+    ...results.filter(result => result.status !== 'pass').map(result => `FAIL ${result.case}: ${result.error}`),
+    ...changedSections.map(name => `STALE extracted source: ${name}`),
+    'Scope: in-memory native consumer only; no real YMCC, frontend or hardware validation.'];
+  fs.writeFileSync(path.join(out, 'source-binding.json'), JSON.stringify(binding, null, 2) + '\n');
+  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify(binding, null, 2) + '\n');
+  fs.writeFileSync(path.join(out, 'results.txt'), summary.join('\n') + '\n');
+  console.log(summary.join('\n'));
+  console.log(`Fixture SHA-256: ${baseline.fixtureSha256}`);
+  return exitCode;
+}
 try {
-  const after = extract(sourceAfter);
-  changedSections = sections.filter(section => after.find(item => item.name === section.name)?.sha256 !== section.sha256).map(section => section.name);
-} catch (error) { changedSections = [String(error)]; }
-const passed = results.filter(result => result.status === 'pass').length;
-const failed = results.length - passed;
-const controlsPassed = negativeControls.filter(control => control.rejected).length;
-const exitCode = failed || controlsPassed !== controls.length || changedSections.length ? 1 : 0;
-Object.assign(binding, {pass: exitCode === 0, count: results.length, finishedAt: new Date().toISOString(), mainSha256After: sha256(sourceAfter),
-  wholeSourceChangedDuringRun: sha256(sourceAfter) !== binding.mainSha256,
-  extractedSourceUnchangedDuringRun: changedSections.length === 0, changedSections,
-  baseline, cases: results.length, passed, failed,
-  checks: results.reduce((total, result) => total + (result.checks || 0), 0),
-  negativeControls: {passed: controlsPassed, total: controls.length}, exitCode});
-const summary = [`Native repeat regression: ${passed}/${results.length} passed; ${failed} failed.`,
-  `Assertions executed: ${binding.checks}. Negative controls rejected: ${controlsPassed}/${controls.length}.`,
-  `Extracted production source unchanged during run: ${binding.extractedSourceUnchangedDuringRun}.`,
-  ...results.filter(result => result.status !== 'pass').map(result => `FAIL ${result.case}: ${result.error}`),
-  ...changedSections.map(name => `STALE extracted source: ${name}`),
-  'Scope: in-memory native consumer only; no real YMCC, frontend or hardware validation.'];
-fs.writeFileSync(path.join(out, 'source-binding.json'), JSON.stringify(binding, null, 2) + '\n');
-fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify(binding, null, 2) + '\n');
-fs.writeFileSync(path.join(out, 'results.txt'), summary.join('\n') + '\n');
-console.log(summary.join('\n'));
-process.exitCode = exitCode;
+  process.exitCode = run();
+} finally {
+  verifyDirectPath(out);
+  const files = fs.readdirSync(out, {withFileTypes: true});
+  assert(files.every(file => file.isFile() && !fs.lstatSync(path.join(out, file.name)).isSymbolicLink()),
+    'Unexpected non-file in owned scratch; refusing cleanup');
+  const bytes = files.reduce((sum, file) => sum + fs.statSync(path.join(out, file.name)).size, 0);
+  try {
+    if (reportDir) {
+      verifyDirectPath(reportDir);
+      fs.mkdirSync(reportDir, {recursive: true});
+      verifyDirectPath(reportDir);
+      assert.equal(fs.readdirSync(reportDir).length, 0, 'Report directory must be empty');
+      const reports = new Set(['source-binding.json', 'summary.json', 'cases.json', 'negative-controls.json', 'results.txt']);
+      for (const {name} of files) {
+        if (reports.has(name) || name.endsWith('.build.log'))
+          fs.copyFileSync(path.join(out, name), path.join(reportDir, name), fs.constants.COPYFILE_EXCL);
+      }
+    }
+  } finally {
+    verifyDirectPath(out);
+    for (const {name} of files) fs.unlinkSync(path.join(out, name));
+    fs.rmdirSync(out);
+    console.log(`Cleaned temporary native repeat artifacts: ${files.length} files / ${bytes} bytes`);
+  }
+}

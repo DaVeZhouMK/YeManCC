@@ -7,8 +7,11 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 
 // Selected actual native gates/frame/envelope/dispatch blocks, inert transport.
 const started=performance.now();
-let repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-let out=path.resolve(repo,'../../../Build/Validation/VirtualInput-Submission-R113-20261016/submission-final');
+const scriptRepo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const sourceGroup=path.dirname(scriptRepo), mainline=path.dirname(sourceGroup);
+const workspace=path.basename(sourceGroup).toLowerCase()==='yemancc-source'&&path.basename(mainline).toLowerCase()==='mainline'
+  ? path.dirname(mainline) : scriptRepo;
+let repo=scriptRepo, out=null;
 let mainFile=null,headerRoot=null,prepareOnly=false,commonHidOnly=false,commonHidRuntimeOnly=false,commonHidRuntimeCase=null;const seenArguments=new Set();
 for(let i=2;i<process.argv.length;i++){
  const arg=process.argv[i];assert(!seenArguments.has(arg),'DUPLICATE_ARGUMENT '+arg);seenArguments.add(arg);
@@ -17,19 +20,63 @@ for(let i=2;i<process.argv.length;i++){
  if(arg==='--common-hid-runtime-only'){commonHidRuntimeOnly=true;continue;}
  assert(['--out','--repo','--MainFile','--HeaderRoot','--common-hid-runtime-case'].includes(arg),'UNKNOWN_FRAME_ARGUMENT '+arg);
  const value=process.argv[++i];assert(value&&!value.startsWith('--'),'EMPTY_FRAME_ARGUMENT '+arg);
- if(arg==='--out')out=path.resolve(value);else if(arg==='--repo')repo=path.resolve(value);
+ if(arg==='--out')out=value;else if(arg==='--repo')repo=path.resolve(value);
  else if(arg==='--MainFile')mainFile=path.resolve(value);else if(arg==='--common-hid-runtime-case')commonHidRuntimeCase=value;else headerRoot=path.resolve(value);
 }
 mainFile??=path.join(repo,'native/main.cpp');headerRoot??=path.join(repo,'native');
 assert(!(commonHidOnly&&commonHidRuntimeOnly),'MUTUALLY_EXCLUSIVE_COMMON_HID_PROJECTIONS');
 assert(!commonHidRuntimeCase||commonHidRuntimeOnly,'RUNTIME_CASE_REQUIRES_RUNTIME_PROJECTION');
+
+// An explicit --out keeps evidence for orchestrators. Default runs own just
+// one temporary tree; neither mode may redirect output through a junction.
+function checkedOutput(raw){
+ const root=path.parse(raw).root;
+ assert(!root||(path.isAbsolute(raw)&&/^[A-Za-z]:[/\\]$/.test(root)),'UNSUPPORTED_FRAME_OUTPUT_ROOT');
+ const parts=raw.slice(root.length).split(/[\\/]/);
+ assert(parts.every(p=>p&&!/[ .]$/.test(p)&&!/[<>:"|?*%&^!\x00-\x1f]/.test(p)&&
+    !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)(\.|$)/i.test(p)),
+   'UNSUPPORTED_FRAME_OUTPUT_PATH');
+ const absolute=path.resolve(raw), rel=path.relative(workspace,absolute);
+ assert(rel&&rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel),'FRAME_OUTPUT_OUTSIDE_WORKSPACE');
+ for(let parent=absolute;;parent=path.dirname(parent)){
+  const stat=fs.lstatSync(parent,{throwIfNoEntry:false});
+  if(stat)assert(stat.isDirectory()&&!stat.isSymbolicLink()&&
+     path.relative(fs.realpathSync.native(parent),parent)==='', 'FRAME_OUTPUT_REPARSE_OR_NON_DIRECTORY');
+  if(path.dirname(parent)===parent)break;
+ }
+ return absolute;
+}
+function latestIn(directory){
+ const target=path.join(checkedOutput(directory),'LATEST.json');
+ const stat=fs.lstatSync(target,{throwIfNoEntry:false});
+ if(stat)assert(stat.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1&&
+    path.relative(fs.realpathSync.native(target),target)==='', 'FRAME_OUTPUT_LATEST_LINK_OR_NON_FILE');
+ return target;
+}
+const evidenceRetained=out!==null;
+if(evidenceRetained){out=checkedOutput(out);latestIn(out);}
+else {
+ const preferred=checkedOutput(path.join(workspace,'Temp'));
+ const scratch=fs.existsSync(preferred)?preferred:workspace;
+ out=fs.mkdtempSync(path.join(scratch,'frame-submission-'));
+ const original=fs.lstatSync(out,{bigint:true});
+ const owned=out;
+ process.once('exit',()=>{
+  try{
+   assert(path.dirname(owned)===scratch&&checkedOutput(owned)===owned,'FRAME_SCRATCH_SCOPE_CHANGED');
+   const current=fs.lstatSync(owned,{bigint:true});
+   assert(current.dev===original.dev&&current.ino===original.ino,'FRAME_SCRATCH_REPLACED');
+   fs.rmSync(owned,{recursive:true});
+  }catch(error){console.error(error.message);process.exitCode=1;}
+ });
+}
 if(commonHidRuntimeOnly){
  const {runCommonHidRuntime,win5KeptWakeCase}=await import(new URL('./lib/common_hid_runtime_fixture.mjs',import.meta.url).href);
  assert(commonHidRuntimeCase!==win5KeptWakeCase||!seenArguments.has('--MainFile'),'WIN5_KEPT_WAKE_DOES_NOT_CONSUME_MAIN_FILE');
  const inherited=commonHidRuntimeCase===win5KeptWakeCase&&process.env.YMCC_SIM_GLOBAL_RUN==='1';
  const inheritedDeadlineEpochMs=inherited?Number(process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS):undefined;
  const result=await runCommonHidRuntime({repo,out,mainFile,headerRoot,prepareOnly,runtimeCase:commonHidRuntimeCase??'all',inheritedDeadlineEpochMs});
- console.log(JSON.stringify({status:result.status,run:result.run}));process.exit(process.exitCode??0);
+ console.log(JSON.stringify({status:result.status,run:result.run,evidenceRetained}));process.exit(process.exitCode??0);
 }
 const candidateFixture=path.join(path.dirname(fileURLToPath(import.meta.url)),'fixtures/input_frame_submission_fixture.cpp');
 const sourcePath=name=>name==='tools/input_frame_submission_selftest.mjs'?fileURLToPath(import.meta.url):name==='tools/fixtures/input_frame_submission_fixture.cpp'?path.join(path.dirname(fileURLToPath(import.meta.url)),'fixtures/input_frame_submission_fixture.cpp'):name==='native/main.cpp'?mainFile:
@@ -39,16 +86,23 @@ const sourcePath=name=>name==='tools/input_frame_submission_selftest.mjs'?fileUR
 const {calibrationToolchainPreamble}=await import(pathToFileURL(path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')).href);
 const {controllerInputFixtureInputs,snapshotControllerInputFixture}=await import(pathToFileURL(path.join(repo,'tools/lib/hc_controller_input_fixture.mjs')).href);
 const {extract}=await import(pathToFileURL(path.join(repo,'tools/fixtures/msi_owned_return_retired_io/source-binding.mjs')).href);
-const run=path.join(out,new Date().toISOString().replace(/[:.]/g,'-'));
-fs.mkdirSync(run,{recursive:true});
+fs.mkdirSync(out,{recursive:true});
+checkedOutput(out);
+const run=fs.mkdtempSync(path.join(out,new Date().toISOString().replace(/[:.]/g,'-')+'-'));
 const inc=path.join(run,'source');fs.mkdirSync(inc);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const save=(n,j)=>fs.writeFileSync(path.join(run,n),JSON.stringify(j,null,2)+'\n');
+function publishLatest(receipt){
+ const destination=latestIn(out);
+ const staging=path.join(checkedOutput(run),'.latest-staged.json');
+ fs.writeFileSync(staging,JSON.stringify(receipt,null,2)+'\n',{flag:'wx'});
+ fs.renameSync(staging,destination);
+}
 const identity=p=>({path:fs.realpathSync(p),bytes:fs.statSync(p).size,sha256:sha(fs.readFileSync(p))});
 let phase='freeze';
 process.on('uncaughtException',error=>{
   const receipt={passed:false,status:'FAIL',run,phase,error:String(error.stack??error),elapsedMs:performance.now()-started};
-  save('FAILURE.json',receipt);fs.writeFileSync(path.join(out,'LATEST.json'),JSON.stringify(receipt,null,2)+'\n');
+  save('FAILURE.json',receipt);publishLatest(receipt);
   console.error(receipt.error);process.exitCode=1;
 });
 const headerNames=['native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h',
@@ -70,6 +124,14 @@ function block(text,label,a,b){
   const s=text.slice(i,j);bindings.push({symbol:label,sha256:sha(s),exact:true});return s;
 }
 const submit=fn('inputHostSubmitPad'),request=fn('inputHostRequestPreparedLocked');
+const diagRuntime='native/msi_virtual_report_diagnostic_runtime.h';
+let diagnosticSuffixLeaf='/* No append leaf in selected request. */';
+if(request.includes('inputHostMsiReportDiagnosticExtendRequest(command, requestText)')){
+  const diagBytes=fs.readFileSync(sourcePath(diagRuntime));bytes.set(diagRuntime,diagBytes);
+  diagnosticSuffixLeaf='#define YMCC_FIXTURE_HAS_DIAGNOSTIC_SUFFIX 1\n'+extract(
+    diagBytes.toString('utf8').replace(/\r\n/g,'\n'),'function','inputHostMsiReportDiagnosticAppendOptional',diagRuntime,bindings);
+}
+const hasPowerOfferSuffix=request.includes('if(publicPowerOfferHeader)');
 const readState=fn('gamepadReadStateUnlocked');
 const evaluate=fn(main.includes('static void gamepadEvalImpl(')?'gamepadEvalImpl':'gamepadEval');
 const context=struct('InputFrameSubmission')+'\nstatic thread_local InputFrameSubmission* t_inputFrameSubmission=nullptr;\n'+
@@ -119,7 +181,18 @@ const parts={
   ASSEMBLY:block(submit,'effective full neutral assembly','    FocusFrameContent effectiveContent =','    // B1：hash / motionProof'),
   LEGACY_PAYLOAD:block(submit,'actual legacy frame metadata and request dispatch','            const auto submitFrameLegacy =','            bool frameTextReady = false;'),
   LEGACY_ENVELOPE:block(request,'actual legacy envelope merge and serialization','        json request = inputHostEnvelopeLocked(command, false);','        if (ymcc::inputChainCommand::supported(command))'),
-  PREPARED_ENVELOPE:block(request,'actual prepared text selection','        requestText = *preparedText;','    } else {'),
+  PREPARED_ENVELOPE:block(request,'actual prepared text ownership and selection',
+    request.includes('struct PreparedSuffixRestore')?'    std::string ownedRequestText;':'    std::string requestText;',
+    '    } else {'),
+  REQUEST_ID_BINDING:request.includes('std::string ownedRequestId;')
+    ? block(request,'actual prepared request ID borrow','    const std::string& requestIdValue =','    // Include the original authenticated offer')
+    : '/* Selected request owns its ID inside the envelope branches. */',
+  DIAGNOSTIC_SUFFIX_LEAF:diagnosticSuffixLeaf,
+  HAS_POWER_OFFER_SUFFIX:hasPowerOfferSuffix?'#define YMCC_FIXTURE_HAS_POWER_OFFER_SUFFIX 1':'/* No public offer in selected request. */',
+  POWER_OFFER_SUFFIX:hasPowerOfferSuffix?block(request,'actual public power offer suffix and budget refusal',
+    '    if(publicPowerOfferHeader){','    // GP-XBOX-2（裁决 §4）'): '/* No public offer in selected request. */',
+  COMPACT_REPLY_SUFFIX:block(request,'actual compact reply token envelope suffix and pre-pipe refusal',
+    '    const std::string* requestedReplyBinding = nullptr;','    if (std::strcmp(command, "SUBMIT_FRAME") != 0) recoverySnapNoteCommand(command);'),
   DISPATCH:block(submit,'actual prepared/legacy dispatch','            accepted = frameTextReady','\n#ifdef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC'),
   RESULT_NEUTRAL:submit.match(/^    result\["focusIsolationSemanticNeutral"\] = semanticNeutral;$/m)?.[0],
   REPORT_NEUTRAL:main.match(/^    publishedSemanticNeutral=hostFrame\.value\("focusIsolationSemanticNeutral",submitNeutral\);$/m)?.[0],
@@ -147,13 +220,14 @@ if(prepareOnly){
   resolvedInputs:[...bytes].map(([name,value])=>({name,path:sourcePath(name),bytes:value.length,sha256:sha(value)})),
   generatedFixture:identity(path.join(run,'fixture.cpp')),actualCompiles:0,actualExecutions:0,originalFourProfilesNotRun:true,
   actualWindowsEventsPrepared:true,noDeviceIo:true,fullParentExecuted:false,sourceReady:false});
- console.log(JSON.stringify({status:'PREPARED_NOT_COMPILED_NOT_EXECUTED',run}));process.exit(0);
+ console.log(JSON.stringify({status:'PREPARED_NOT_COMPILED_NOT_EXECUTED',run,evidenceRetained}));process.exit(0);
 }
 const vc=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 assert(fs.existsSync(vc));const results={};
 const quote=s=>{assert(!/["\r\n%]/.test(s));return '"'+s+'"';};
 const temporary=path.join(run,'temporary');fs.mkdirSync(temporary);
-const childEnv={...process.env,TEMP:temporary,TMP:temporary};
+const childEnv={...process.env,TEMP:temporary,TMP:temporary,TMPDIR:temporary,ESBUILD_TEMP_DIR:temporary,NODE_DISABLE_COMPILE_CACHE:'1'};
+for(const variable of ['CL','_CL_','LINK','_LINK_','NODE_OPTIONS','NODE_COMPILE_CACHE','NODE_V8_COVERAGE'])delete childEnv[variable];
 const tools=new Map([[process.execPath,identity(process.execPath)],[vc,identity(vc)]]);
 phase='build-and-execute';
 for(const profile of ['Release','Checked'])for(const diag of [false,true]){
@@ -206,5 +280,5 @@ const summary={passed:true,status:'PASS_SELECTED_SCOPE',run,results,sourceChange
   exactFragmentsOnly:true,noDeviceIo:true,noHostOrSdkExecuted:true,noPipeIo:true,
   currentMainlineSubmitRequestFunctionsSha256:sha(submit+request),relatedDefinitionsStable:true,
   fullPhysicalToConsumerAcceptance:false,elapsedMs:performance.now()-started};
-save('RESULT.json',summary);fs.writeFileSync(path.join(out,'LATEST.json'),JSON.stringify(summary,null,2)+'\n');
-console.log('Evidence: '+run);
+save('RESULT.json',summary);publishLatest(summary);
+console.log(evidenceRetained?'Evidence: '+run:'Temporary evidence removed on exit');

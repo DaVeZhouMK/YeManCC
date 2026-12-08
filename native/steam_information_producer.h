@@ -122,9 +122,10 @@ inline std::wstring readUpdateHookInstallRoot(steamsession::Observer& observer){
     }catch(...){return {};}
 }
 
-inline std::vector<Installation> installationCandidates(const std::shared_ptr<const steamsession::IdentitySnapshot>& /*identity*/){
+inline std::vector<Installation> installationCandidates(const std::shared_ptr<const steamsession::IdentitySnapshot>& /*identity*/,const std::function<void()>& check={}){
     std::vector<Installation> result;
     auto registry=[&](HKEY hive,const wchar_t* key,const wchar_t* name,const char* source){
+        if(check)check();
         wchar_t value[32768]{};DWORD size=sizeof(value);const auto error=RegGetValueW(hive,key,name,RRF_RT_REG_SZ,nullptr,value,&size);
         std::wstring text=error==ERROR_SUCCESS?value:L"";
         if(text.size()>=2&&text.front()==L'"'&&text.back()==L'"')text=text.substr(1,text.size()-2);
@@ -196,7 +197,7 @@ inline void collectPresence(Facts& result,const processInventory::Snapshot& tabl
         for(const auto* row:remaining[rank])if(qualify(row->pid,rank==0))return;
     }
 }
-inline Facts collect(std::uint32_t mask,steamsession::Observer& observer,const std::function<Json(const steamsession::Session&)>& mode,std::shared_ptr<const processInventory::Snapshot> table={},const std::function<StartupWindowFacts(const std::shared_ptr<const steamsession::IdentitySnapshot>&)>& windowReader={},const steamsession::SourceOwner::Read* borrowed=nullptr){
+inline Facts collect(std::uint32_t mask,steamsession::Observer& observer,const std::function<Json(const steamsession::Session&)>& mode,std::shared_ptr<const processInventory::Snapshot> table={},const std::function<StartupWindowFacts(const std::shared_ptr<const steamsession::IdentitySnapshot>&)>& windowReader={},const steamsession::SourceOwner::Read* borrowed=nullptr,const std::function<void()>& installationCheck={}){
     Facts result;result.requested=mask;
     // A synchronous ingress can lend its admission through collection and commit.
     const auto owned=borrowed?steamsession::SourceOwner::Read{}:observer.sourceRead();
@@ -204,7 +205,7 @@ inline Facts collect(std::uint32_t mask,steamsession::Observer& observer,const s
     if(borrowed?!observer.sourceReadCurrent(reading):!reading)return result;
     result.available=true;
     const auto identity=(mask&(Session|Presence|StartupWindow))?observer.identitySnapshot():nullptr;
-    if(mask&Installations)result.installations=installationCandidates(identity);
+    if(mask&Installations)result.installations=installationCandidates(identity,installationCheck);
     if(mask&Session){
         if(identity){
             const auto projected=steamaccount::project(*identity,mode(identity->session));

@@ -53,9 +53,15 @@ class Owner {
     bool attempted_=false, stopped_=false;
     std::shared_ptr<State> state_;
     std::thread thread_;
-    static void run(const std::shared_ptr<State>& state,const fs::path& executable,ULONGLONG started,Limits limits,bool explicitOpen=false,const fs::path& selected={}) noexcept {
+    static void run(const std::shared_ptr<State>& state,const fs::path& executable,ULONGLONG started,Limits limits,
+        bool explicitOpen=false,const fs::path& selected={},const std::function<bool()>& startCurrent={}) noexcept {
         struct Finish{State& state;~Finish(){state.childPid.store(0);state.finished.store(true);SetEvent(state.done.value);}}finish{*state};
         try {
+            const auto admitted=[&]{
+                if(WaitForSingleObject(state->stop.value,0)==WAIT_TIMEOUT&&(!startCurrent||startCurrent())&&
+                   WaitForSingleObject(state->stop.value,0)==WAIT_TIMEOUT)return true;
+                state->exitCode.store(ERROR_CANCELLED);return false;
+            };
             SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
             SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_IDLE);
             const auto elapsed=GetTickCount64()-started;
@@ -85,7 +91,7 @@ class Owner {
             if(!selected.empty())command+=L" "+quote(selected);
             STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof startup;startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW;
             startup.StartupInfo.wShowWindow=SW_HIDE;startup.lpAttributeList=attributes;PROCESS_INFORMATION child{};
-            if(WaitForSingleObject(state->stop.value,0)!=WAIT_TIMEOUT)return;
+            if(!admitted())return;
             // This is the sole launch attempt, including a missing/broken child.
             state->launches.fetch_add(1);
             if(!ymcc::processEfficiency::createProcess(executable.c_str(),command.data(),nullptr,nullptr,TRUE,
@@ -94,7 +100,7 @@ class Owner {
             Handle process{child.hProcess},thread{child.hThread};
             struct KillOwned{HANDLE process;~KillOwned(){if(WaitForSingleObject(process,0)==WAIT_TIMEOUT){TerminateProcess(process,16);WaitForSingleObject(process,2000);}}}owned{child.hProcess};
             state->childPid.store(child.dwProcessId);
-            if(!AssignProcessToJobObject(job.value,process.value)||WaitForSingleObject(state->stop.value,0)!=WAIT_TIMEOUT)return;
+            if(!AssignProcessToJobObject(job.value,process.value)||!admitted())return;
             if(ResumeThread(thread.value)==DWORD(-1))return;
             HANDLE events[]={state->stop.value,process.value};
             if(WaitForMultipleObjects(2,events,FALSE,limits.budget)!=WAIT_OBJECT_0+1){
@@ -108,7 +114,7 @@ class Owner {
 public:
     ~Owner(){stop();}
     bool start(const fs::path& executable,ULONGLONG started,Limits limits={},
-        std::optional<sleeppower::RevocationMirrors::Registration> power=std::nullopt) noexcept {
+        std::optional<sleeppower::RevocationMirrors::Registration> power=std::nullopt,std::function<bool()> startCurrent={}) noexcept {
         std::lock_guard lock(gate_);if(attempted_)return false;attempted_=true;
         try {
             state_=std::make_shared<State>();
@@ -118,10 +124,10 @@ public:
                 powerLink=power->linkEvent(state_->stop.value);
                 if(!powerLink||power->cancelled())return false;
             }
-            thread_=std::thread([state=state_,executable,started,limits,power=std::move(power),powerLink=std::move(powerLink)]{
+            thread_=std::thread([state=state_,executable,started,limits,power=std::move(power),powerLink=std::move(powerLink),startCurrent=std::move(startCurrent)]{
                 // Retain both owners through the child's final commit and exit.
                 if(power&&(!powerLink||power->cancelled()))SetEvent(state->stop.value);
-                run(state,executable,started,limits);
+                run(state,executable,started,limits,false,{},startCurrent);
             });
             return true;
         }catch(...){if(state_)state_->finished.store(true);return false;}
@@ -129,20 +135,21 @@ public:
     // Called on the IPC worker only. Duplicate explicit requests do not queue
     // more passes. An outstanding automatic pass is cancelled and joined first.
     DWORD prepareForOpen(const fs::path& executable,Limits limits={0,workerBudgetMs},const fs::path& selected={},
-        const sleeppower::RevocationMirrors::Registration* power=nullptr) noexcept {
+        const sleeppower::RevocationMirrors::Registration* power=nullptr,std::function<bool()> startCurrent={}) noexcept {
         std::unique_lock request(requestGate_,std::try_to_lock);
         if(!request.owns_lock())return ERROR_BUSY;
         std::shared_ptr<State> state;
         std::thread previous;
         std::shared_ptr<sleeppower::RevocationMirrors::CancellationLink> powerLink;
         try {
-            if(power&&power->cancelled())return ERROR_CANCELLED;
+            if((power&&power->cancelled())||(startCurrent&&!startCurrent()))return ERROR_CANCELLED;
             {
                 std::lock_guard lock(gate_);if(stopped_)return ERROR_CANCELLED;
                 if(state_&&state_->stop.value)SetEvent(state_->stop.value);
                 previous=std::move(thread_);attempted_=true;
             }
             if(previous.joinable())previous.join();
+            if((power&&power->cancelled())||(startCurrent&&!startCurrent()))return ERROR_CANCELLED;
             {
                 std::lock_guard lock(gate_);if(stopped_)return ERROR_CANCELLED;
                 state=std::make_shared<State>();
@@ -152,7 +159,9 @@ public:
                     if(!powerLink||power->cancelled())return ERROR_CANCELLED;
                 }
                 state_=state;limits.delay=0;
-                thread_=std::thread([state,executable,limits,selected]{run(state,executable,GetTickCount64(),limits,true,selected);});
+                thread_=std::thread([state,executable,limits,selected,startCurrent=std::move(startCurrent)]{
+                    run(state,executable,GetTickCount64(),limits,true,selected,startCurrent);
+                });
             }
             if(WaitForSingleObject(state->done.value,INFINITE)!=WAIT_OBJECT_0)return 15;
             std::lock_guard lock(gate_);

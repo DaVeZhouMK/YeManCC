@@ -30,13 +30,15 @@ try {
  foreach($name in @('YeManOBS-W-1.ovl','YeManOBS-L-1.ovl','YeManOBS-JJ-1.ovl','Empty.ovl')) {
   Copy-Item -LiteralPath (Join-Path $project ('PowerControl\RTSS-Overlays\'+$name)) -Destination (Join-Path $hostDir ('Plugins\Client\Overlays\'+$name)) -Force
  }
- Set-Content -LiteralPath (Join-Path $hostDir 'Profiles\Global') -Value "[OSD]`r`nEnableBgnd=1`r`nZoomRatio=2`r`n[Framerate]`r`nLimit=120`r`n" -Encoding ascii
+ Set-Content -LiteralPath (Join-Path $hostDir 'Profiles\Global') -Value "[OSD]`r`nEnableBgnd=1`r`nEnableOSD=1`r`nZoomRatio=2`r`n[Framerate]`r`nLimit=120`r`n" -Encoding ascii
  Set-Content -LiteralPath (Join-Path $hostDir 'Plugins\Client\YMCCOverlayBridge.cfg') -Value '' -Encoding ascii
  Set-Content -LiteralPath (Join-Path $hostDir 'Plugins\Client\mock-state.ini') -Value '' -Encoding ascii
  $mock=Start-Process -FilePath (Join-Path $hostDir 'RTSS.exe') -WorkingDirectory $hostDir -WindowStyle Hidden -PassThru
  Start-Sleep -Milliseconds 500
  if($mock.HasExited){throw "Mock RTSS host exited: $($mock.ExitCode)"}
  Set-Location -LiteralPath $hostDir
+ & (Join-Path $out 'client_test.exe') --osd-gates-only $hostDir
+ if($LASTEXITCODE -ne 0){throw "Native RTSS OSD gates selftest failed ($LASTEXITCODE)"}
  & (Join-Path $out 'client_test.exe') $hostDir (Join-Path $project 'PowerControl') *> (Join-Path $out 'cross-process-results.log')
  $code=$LASTEXITCODE
  Get-Content -LiteralPath (Join-Path $out 'cross-process-results.log') -Tail 20

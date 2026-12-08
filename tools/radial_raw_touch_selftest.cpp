@@ -3,7 +3,6 @@
 #include "../native/radial_raw_touch.h"
 #include "../deps/json/json.hpp"
 #include <cstring>
-#include <fstream>
 #include <iostream>
 #include <stdexcept>
 using namespace ymcc::radial::rawtouch;
@@ -36,6 +35,7 @@ struct Harness {
  void tick(uint64_t at){now=at;ObserverTestAccess::timer(observer);}
 };
 int main(int argc,char** argv){
+ if(argc!=1){std::cerr<<"Raw touch selftest accepts no output path\n";return 2;}
  Json result={{"pass",false},{"cases",Json::array()},{"hardwareAccessed",false},{"systemRawInputRegistered",false},{"systemInputInjected",false},{"normalYmccStarted",false},{"scope","Actual production raw-HID decoder, assembly, hold and owned Win32 message consumer; Windows HID/registration boundaries use explicit memory fixtures"}};
  const auto foreground=GetForegroundWindow();POINT cursorBefore{};GetCursorPos(&cursorBefore);
  auto test=[&](const char* name,auto body){try{body();result["cases"].push_back({{"name",name},{"pass",true}});}catch(const std::exception& e){result["cases"].push_back({{"name",name},{"pass",false},{"error",e.what()}});throw;}};
@@ -56,6 +56,12 @@ int main(int argc,char** argv){
   test("foreground power unavailable context and late timers never fire",[]{Context c{1,2,3,4};Hold h;h.frame(1,{{1,.2,.3}},c,0,650);auto newer=c;++newer.power;require(!h.take(650,newer),"power");h.reset();h.frame(1,{{1,.2,.3}},c,0,650);require(!h.take(650,{}),"not ready");h.reset();h.frame(1,{{1,.2,.3}},c,0,650);require(!h.take(1651,c),"late");});
   test("existing other HID classes remain registered",[]{Harness h;h.registered={{1,5,RIDEV_INPUTSINK,reinterpret_cast<HWND>(99)}};require(h.start(),"start");require(h.registered.size()==2&&h.writes[0].usUsagePage==0x0d&&h.writes[0].usUsage==4,"only touchscreen");require(h.writes[0].dwFlags==(RIDEV_INPUTSINK|RIDEV_DEVNOTIFY),"passive flags");h.observer.shutdown();require(h.registered.size()==1&&h.registered[0].usUsagePage==1,"preserve");});
   test("another window's touchscreen registration is not replaced",[]{Harness h;h.registered={{0x0d,4,RIDEV_INPUTSINK,reinterpret_cast<HWND>(99)}};require(!h.start()&&h.registerCalls==0&&h.removeCalls==0,"conflict");});
+  test("revocation before raw registration prevents acquiring the touchscreen class",[]{Harness h;unsigned reads=0;
+    const auto current=[&]{return ++reads<3;};
+    require(!h.observer.configure(true,650,{},[]{},[]{},current)&&h.registerCalls==0&&!ObserverTestAccess::window(h.observer),"stale before registration");});
+  test("revocation during raw registration releases only the acquired touchscreen class",[]{Harness h;
+    const auto current=[&]{return h.registerCalls==0;};
+    require(!h.observer.configure(true,650,{},[]{},[]{},current)&&h.registerCalls==1&&h.removeCalls==1&&!h.observer.installed()&&!ObserverTestAccess::window(h.observer),"stale after registration");});
   test("registration query or registration failure creates no accepted observer",[]{Harness h;h.queryOk=false;require(!h.start()&&!h.observer.installed(),"query");h.queryOk=true;h.registerOk=false;require(!h.start()&&!h.observer.installed()&&!ObserverTestAccess::window(h.observer),"register");});
   test("owned WM_INPUT and WM_TIMER consumers summon without promoted mouse packets",[]{Harness h;require(h.start(),"start");h.frame(report());require(h.contacts==1&&h.observer.contactActive(),"raw contact");h.tick(1649);require(!h.fires,"early");h.tick(1650);h.tick(1800);require(h.fires==1&&h.reads==1&&h.cleanups==1,"once");h.frame(report(false,3,0,0,0));require(!h.observer.contactActive(),"up");});
   test("foreground WM_INPUT cleanup is retained",[]{Harness h;require(h.start(),"start");h.send(packet(reinterpret_cast<HANDLE>(100),{report()}),RIM_INPUT);require(h.cleanups==1,"cleanup");});
@@ -79,6 +85,5 @@ int main(int argc,char** argv){
   // message consumer runs. This harness calls no cursor/input injection API.
   POINT after{};GetCursorPos(&after);result["userForegroundUnchanged"]=GetForegroundWindow()==foreground;result["userCursorUnchanged"]=after.x==cursorBefore.x&&after.y==cursorBefore.y;result["externalDesktopSamplesAreAcceptanceAssertions"]=false;result["pass"]=true;
  }catch(const std::exception& e){result["error"]=e.what();}
- if(argc>1){std::ofstream file(argv[1]);file<<result.dump(2);}
- std::cout<<Json{{"pass",result["pass"]},{"cases",result["cases"].size()},{"error",result.value("error",std::string{})}}.dump()<<std::endl;return result["pass"].get<bool>()?0:2;
+ std::cout<<result.dump()<<std::endl;return result["pass"].get<bool>()?0:2;
 }

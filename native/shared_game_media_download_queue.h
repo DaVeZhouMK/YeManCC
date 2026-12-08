@@ -500,7 +500,10 @@ class Queue {
     entry["time"]=now();history.push_back(std::move(entry));
     while(history.size()>12)history.erase(history.begin());
   }
-  Json storedQueue(bool* readable=nullptr,checkpoint::QueueValidation* proof=nullptr) const {
+  struct StatusReadRetired : std::runtime_error { StatusReadRetired():std::runtime_error("media-power-transition"){} };
+  static void checkStatusRead(const std::function<bool()>& current){if(current&&!current())throw StatusReadRetired();}
+  Json storedQueue(bool* readable=nullptr,checkpoint::QueueValidation* proof=nullptr,const std::function<bool()>& current={}) const {
+    checkStatusRead(current);
     if(readable)*readable=false;
     const auto path=root_/L"config"/L"game-media-downloads.json";
     try{auto state=checkpoint::durableQueue(path,proof);if(readable)*readable=true;return state;}
@@ -509,6 +512,7 @@ class Queue {
       Json safe={{"enabled",false},{"recoveryRequired",true},{"recoveryReason",e.what()},{"phase","deferred"},{"reason","queue-recovery-required"},{"jobs",Json::object()},{"recoveryBlockedKeys",Json::array()}};
       // Recover only independently valid rows. They remain ineligible until a
       // real inventory confirms them; retry counters/deadlines are not reset.
+      checkStatusRead(current);
       try {
         const auto raw=checkpoint::read(path);
         for(auto it=raw.begin();it!=raw.end();++it) {
@@ -526,7 +530,7 @@ class Queue {
       return safe;
     }
   }
-  Json load(bool *invalidatesStatus = nullptr,bool* readable=nullptr) const {return normalizedDocument(storedQueue(readable),invalidatesStatus);}
+  Json load(bool *invalidatesStatus = nullptr,bool* readable=nullptr,const std::function<bool()>& current={}) const {return normalizedDocument(storedQueue(readable,nullptr,current),invalidatesStatus);}
   Json readStatus(checkpoint::QueueValidation* proof=nullptr) const {
     try{return checkpoint::queue(statusPath(),proof);}catch(const checkpoint::UpgradeRequired&){throw;}catch(...){return Json::object();}
   }
@@ -737,14 +741,22 @@ class Queue {
 public:
   explicit Queue(fs::path root) : root_(std::move(root)) {}
   const fs::path &root() const { return root_; }
-  Json snapshot() const {
+  Json snapshot(const std::function<bool()>& current={}) const {
+    checkStatusRead(current);
     try {
       Lock lock(root_);
-      bool invalidated=false,readable=false;const auto durable=load(&invalidated,&readable);
-      auto status=liveStatus(durable,invalidated);status["checkpointReadable"]=readable;return status;
+      bool invalidated=false,readable=false;const auto durable=load(&invalidated,&readable,current);
+      checkStatusRead(current);
+      auto status=liveStatus(durable,invalidated);status["checkpointReadable"]=readable;
+      checkStatusRead(current);
+      return status;
+    } catch (const StatusReadRetired&) {
+      throw;
     } catch (const checkpoint::UpgradeRequired&) {
+      checkStatusRead(current);
       return {{"enabled",false},{"phase","deferred"},{"reason","media-download-checkpoint-upgrade-required"},{"workerPid",0},{"checkpointReadable",false}};
     } catch (...) {
+      checkStatusRead(current);
       return {{"enabled",false},{"phase", "deferred"},
               {"reason", "queue-unreadable"},{"checkpointReadable",false},
               {"workerPid", 0}};

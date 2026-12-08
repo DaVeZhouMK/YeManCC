@@ -3,18 +3,19 @@
 No user process is suspended. In addition to the source contracts, the generated
 C++ harness executes functions extracted verbatim from native/main.cpp (not a
 separately reimplemented state-machine model).
-Run from the repository root with Python; pass --output to retain build evidence.
+Default runs use cleaned workspace scratch. Pass --output to retain build evidence.
 """
 from pathlib import Path
 import argparse
 import re
 import subprocess
+import runpy
 import hashlib
 import json as report_json
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--source', type=Path, default=Path('native/main.cpp'))
-parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/SleepGamePause-20260929'))
+parser.add_argument('--source', type=Path)
+parser.add_argument('--output', help='Retain this run in a fresh workspace directory')
 parser.add_argument('--prepare-only',action='store_true',help='Retain exact generated sources and compile recipe without executing')
 parser.add_argument('--cancel-boundary-only', action='store_true', help='Only complete original cancellation and process-loop boundaries')
 parser.add_argument('--cancel-boundary-case', default=None, help='Optional exact cancellation subset, including kernel-wake-redelivery')
@@ -24,6 +25,14 @@ parser.add_argument('--returned-pause-case',default=None,help='Exact one origina
 parser.add_argument('--ordinary-pause-only',action='store_true',help='Only actual queue and original full suspend path human-wake boundaries')
 parser.add_argument('--ordinary-pause-case',default=None,help='One exact ordinary-pause boundary')
 args = parser.parse_args()
+repo = Path(__file__).resolve().parents[1]
+workspace = repo.parents[2] if (repo.parent.name.lower(), repo.parents[1].name.lower()) == ('yemancc-source', 'mainline') else repo
+scope = runpy.run_path(str(repo/'tools/fixtures/sleep_residency/output_scope.py'))
+if args.prepare_only and args.output is None:
+    parser.error('--prepare-only requires --output to retain generated sources')
+if args.output is None:
+    raise SystemExit(scope['run_ephemeral'](parser, workspace, args, Path(__file__).resolve(),
+                                            'sleep-game-pause-', output_flag='--output'))
 if args.ordinary_pause_case is not None and not args.ordinary_pause_only:parser.error('ordinary-pause-case requires ordinary-pause-only')
 if args.ordinary_pause_only and (args.returned_pause_only or args.returned_pause_bottom_only or args.returned_pause_case is not None or args.cancel_boundary_only):parser.error('exclusive ordinary pause selection')
 if args.ordinary_pause_only:args.returned_pause_bottom_only=True;args.returned_pause_only=True
@@ -31,9 +40,11 @@ if args.returned_pause_bottom_only:args.returned_pause_only=True
 if args.returned_pause_only and args.cancel_boundary_only:parser.error('exclusive consumer selections')
 if args.returned_pause_case is not None and not args.returned_pause_only:parser.error('returned-pause-case requires returned-pause-only')
 if args.cancel_boundary_case is not None and not args.cancel_boundary_only:parser.error('cancel-boundary-case requires cancel-boundary-only')
+args.source = args.source if args.source is not None else repo/'native/main.cpp'
 source = args.source.read_text(encoding='utf-8-sig')
-out = args.output.resolve()
-out.mkdir(parents=True, exist_ok=True)
+out = args.output = scope['reserve_output'](parser, workspace, args.output)
+node = workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+node_executable = str(node) if node.is_file() else 'node'
 
 # Match exactly one whole definition; comments and strings retain byte offsets.
 def mask(text):
@@ -222,6 +233,7 @@ struct SgResumeResult { int count=0; std::string names; std::vector<DWORD> pids;
 struct Task { ULONGLONG generation=7; SgSleepMode mode=SgSleepMode::S3; SgRetryKind retryKind=SgRetryKind::None; unsigned retryAttempt=0; ULONGLONG retryEntryFileTime=0; bool unexpectedWakeConsumed=false; } g_sgTask;
 struct { YmccFamily family=YmccFamily::Handheld; } g_machineIdentity;
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Suspending};
+static std::mutex g_powerResumeReadyMx;
 std::atomic<bool> g_hardwareWriteGate{true};
 std::atomic<unsigned> g_hardwareWriteInFlight{0};
 struct { bool isolated=false; } g_aiFanMockSession;
@@ -254,6 +266,7 @@ ULONGLONG sgNowFileTime(){return 1000000000ULL;}
 std::atomic<bool> g_sgInSuspend{false}, g_sgGameActuallySuspended{false}, g_sgSleepCycleActive{true};
 std::atomic<bool> g_inputReady{true}, g_inputHostPowerAdmissionRevoked{false}, g_wakeHoldPhysicalUnhide{false};
 std::atomic<bool> g_exitRequested{false}, g_sgWakeRecoveryPending{false};
+static thread_local bool g_nativeQuitPosted=false;
 struct RecoveryEntry {std::wstring dir;DWORD pid=0;ULONGLONG created=0,sleepOwnerGeneration=0;std::string markerText;bool done=false;};
 struct { ULONGLONG generation=0;std::vector<RecoveryEntry> entries; } g_sgWakeRecovery;
 bool g_guardEnabled=true, g_sgPauseResume=true, g_sgRepairEligible=true, g_sgRetryInProgress=false;
@@ -403,6 +416,8 @@ bool sgSleepRetryActive(){return g_sgRetryInProgress && g_sgTask.retryKind!=SgRe
 // This harness isolates PID ownership; the button-scoped wake policy has its
 // own extracted-production replay in sleep_non_user_wake_selftest.py.
 bool sgNonUserWakeGuardEnabled(){return false;}
+// The classifier is exercised separately; its feature is disabled in this fixture.
+bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG){assert(!sgNonUserWakeGuardEnabled());return false;}
 bool sgExternalDeviceWakeIntentAge(ULONGLONG& age){age=0;return false;}
 void stopPowerResumeWatchdog(){}
 void armPowerResumeWatchdog(ULONGLONG){}
@@ -1328,11 +1343,10 @@ cpp=out/'sleep_game_pause_native_selftest.cpp'
 cpp.write_text(preamble+'\n'+functions+'\n'+checks,encoding='utf-8')
 vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 assert vs.is_file(), 'MSVC build environment not found'
-repo=Path.cwd()
 cmd=out/'run-native-selftest.cmd'
 exe=out/'sleep_game_pause_native_selftest.exe'
 toolchain_js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
-toolchain_prefix=subprocess.check_output(['node','--input-type=module','-e',toolchain_js,str(vs)],text=True,encoding='utf-8')
+toolchain_prefix=subprocess.check_output([node_executable,'--input-type=module','-e',toolchain_js,str(vs)],cwd=repo,text=True,encoding='utf-8')
 public_compile=''
 public_link=''
 if args.returned_pause_only:
@@ -1341,7 +1355,7 @@ if args.returned_pause_only:
     public_compile=f'cl /nologo /c /std:c++20 /utf-8 /EHsc /MT /W3 "{bridge}" /I"{repo / "deps/json"}" /I"{repo / "native"}" /Fo"{public_object}" /sourceDependencies "{out / "public-dispatch-dependencies.json"}"\r\nif errorlevel 1 exit /b 1\r\n'
     public_link=f' "{public_object}"'
 cmd.write_text(toolchain_prefix+public_compile+f'if errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{cpp}" /I"{repo / "deps/json"}" /I"{repo / "native"}" /Fo"{out / "sleep_game_pause_native_selftest.obj"}" /Fe"{exe}" /sourceDependencies "{out / "dependencies.json"}"{public_link} /link /VERBOSE:LIB\r\nif errorlevel 1 exit /b 1\r\n"{exe}"\r\n',encoding='ascii')
-result=subprocess.run(['cmd.exe','/d','/c',str(cmd)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+result=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 (out/'native-selftest.log').write_bytes(result.stdout)
 print(result.stdout.decode('utf-8',errors='replace'))
 raise SystemExit(result.returncode)

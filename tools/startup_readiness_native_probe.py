@@ -47,6 +47,9 @@ struct DesktopMouseDeckChange { void begin(int&) {} };
 // Isolated owner-session boundary only; real override resolver comes from the header.
 static const std::string& gameInputOwnerSession() { static const std::string fixture; return fixture; }
 static json ymSettingsSection(const char*) { return settings; }
+static std::shared_ptr<const json> ymSettingsSectionView(const char* section) {
+    return std::make_shared<const json>(ymSettingsSection(section));
+}
 static std::string trim_ascii(std::string s) {
     const auto a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? "" : s.substr(a, b-a+1);

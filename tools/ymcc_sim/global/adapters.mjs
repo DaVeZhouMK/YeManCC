@@ -2444,8 +2444,8 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
 
 
     make('performance.tdp-catalog-consumer', 'performance', 'Unified TDP generated data, module public ABI and actual native model/provider consumer', 'powershell',
-      'tools/tdp_capability_catalog_selftest.ps1', ['tools/tdp_capability_catalog_selftest.py','tools/log_frequency_selftest.py','tools/tdp_capability_catalog_generate.mjs','tools/lib/tdp_capability_catalog.mjs','tools/tdp_runtime_manifest_selftest.ps1','tools/lib/tdp-runtime-manifest.ps1','tools/package-release.ps1','tools/deploy-installed.ps1','PowerControl/pawnio/tdp-runtime-manifest.json','PowerControl/pawnio/YeManTdpCtl.py','PowerControl/pawnio/YeManTdpCtl.spec','capabilities/upstream/uxtu-26.3.1/Intel_Management.cs','capabilities/upstream/uxtu-26.3.1/MainWindow.xaml.cs','capabilities/upstream/uxtu-26.3.1/CustomPresets.xaml.cs','capabilities/upstream/uxtu-26.3.1/RyzenAdj_To_UXTU.cs','capabilities/upstream/uxtu-26.3.1/modules/RyzenSMU.bin','capabilities/upstream/uxtu-26.3.1/modules/IntelMSR.bin',
-       'capabilities/uxtu-tdp-policy.json','capabilities/TdpCapabilityCatalog.generated.h','capabilities/hc-device-catalog.json','capabilities/hc-device-catalog.generated.h','capabilities/hc-performance-metadata.json','capabilities/upstream/uxtu-26.3.1/RyzenSmu.cs','capabilities/upstream/uxtu-26.3.1/Family.cs',
+      'tools/tdp_capability_catalog_selftest.ps1', ['tools/tdp_capability_catalog_selftest.py','tools/log_frequency_selftest.py','tools/tdp_capability_catalog_generate.mjs','tools/lib/tdp_capability_catalog.mjs','tools/tdp_runtime_manifest_selftest.ps1','tools/lib/tdp-runtime-manifest.ps1','tools/package-release.ps1','tools/deploy-installed.ps1','PowerControl/pawnio/tdp-runtime-manifest.json','PowerControl/pawnio/YeManTdpCtl.py','PowerControl/pawnio/YeManTdpCtl.spec','capabilities/upstream/uxtu-26.3.1/Intel_Management.cs','capabilities/upstream/uxtu-26.3.2/Intel_Management.cs','capabilities/upstream/uxtu-26.3.2/IntelTuningCommands.cs','capabilities/upstream/uxtu-26.3.2/IntelPawnIO.cs','capabilities/upstream/uxtu-26.3.2/LICENSE','capabilities/upstream/uxtu-26.3.2/IntelRegisterTuning.cs','capabilities/upstream/uxtu-26.3.2/PresetCommandBuilder.cs','capabilities/upstream/uxtu-26.3.2/RyzenAdj_To_UXTU.cs','capabilities/upstream/uxtu-26.3.2/modules/RyzenSMU.bin','capabilities/upstream/uxtu-26.3.2/modules/IntelMSR.bin',
+       'capabilities/uxtu-tdp-policy.json','capabilities/TdpCapabilityCatalog.generated.h','capabilities/hc-device-catalog.json','capabilities/hc-device-catalog.generated.h','capabilities/hc-performance-metadata.json','capabilities/upstream/uxtu-26.3.2/RyzenSmu.cs','capabilities/upstream/uxtu-26.3.2/Family.cs',
        'native/main.cpp','src/bridge/legacyCpuFeaturePolicy.ts','tools/release-assets.lock.json','tools/ymcc_sim/global/tdp-protocol-consumer/toolchain-inputs.json',
        'PowerControl/pawnio/RyzenSMU.bin','PowerControl/pawnio/IntelMSR.bin','PowerControl/pawnio/AMDFamily17.bin','PowerControl/pawnio/_internal/RyzenSMU.bin','PowerControl/pawnio/_internal/IntelMSR.bin','PowerControl/pawnio/_internal/AMDFamily17.bin',"PowerControl/pawnio/PawnIO_setup.exe","PowerControl/pawnio/YeManTdpCtl.exe","PowerControl/pawnio/_internal/COPYING","PowerControl/pawnio/_internal/VCRUNTIME140.dll","PowerControl/pawnio/_internal/_bz2.pyd","PowerControl/pawnio/_internal/_ctypes.pyd","PowerControl/pawnio/_internal/_decimal.pyd","PowerControl/pawnio/_internal/_hashlib.pyd","PowerControl/pawnio/_internal/_lzma.pyd","PowerControl/pawnio/_internal/_socket.pyd","PowerControl/pawnio/_internal/_ssl.pyd","PowerControl/pawnio/_internal/base_library.zip","PowerControl/pawnio/_internal/libcrypto-3.dll","PowerControl/pawnio/_internal/libffi-8.dll","PowerControl/pawnio/_internal/libssl-3.dll","PowerControl/pawnio/_internal/python313.dll","PowerControl/pawnio/_internal/select.pyd","PowerControl/pawnio/_internal/unicodedata.pyd"],
       {args:['-EvidenceDir','{outDir}'],timeoutMs:90000,resultFiles:['tdp-catalog-result.json'],
@@ -2497,7 +2497,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
     make('performance.slider-repeat', 'performance', 'One-step performance/fan edits with linearly shorter repeat intervals', 'node',
 
 
-      'tools/performance_slider_repeat_selftest.mjs', ['package.json', 'src/gamepad/sliderRepeat.ts', 'src/gamepad/engine.ts', 'src/views/FanView.vue', 'src/bridge/fanCurve.ts'],
+      'tools/performance_slider_repeat_selftest.mjs', ['package.json', 'tools/fixtures/performance_entry_evidence.mjs', 'src/gamepad/sliderRepeat.ts', 'src/gamepad/engine.ts', 'src/views/FanView.vue', 'src/bridge/fanCurve.ts'],
 
 
       {args:['{outDir}'],resultFiles:['performance-slider-repeat.json']}),
@@ -2515,7 +2515,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
     make('performance.slider-native-repeat', 'performance', 'Actual native performance/fan interval acceleration, edit ownership and focus recovery', 'node',
 
 
-      'tools/performance_slider_native_repeat_selftest.mjs', ['native/main.cpp', 'deps/json/json.hpp', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'],
+      'tools/performance_slider_native_repeat_selftest.mjs', ['native/main.cpp', 'deps/json/json.hpp', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs', 'native/touch_haptic_dispatch.h', 'native/sleep_power_state.h', 'native/gamepad_ui_gate_evidence.h'],
 
 
       {args:['{outDir}'],resultFiles:['summary.json'],timeoutMs:60000}),

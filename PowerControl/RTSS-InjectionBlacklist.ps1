@@ -52,3 +52,4 @@ foreach ($name in $blockedExecutables) {
     }
 }
 if ($changed) { Write-Output 'RTSS_EXCLUSIONS_CHANGED' }
+else { Write-Output 'RTSS_EXCLUSIONS_VERIFIED' }

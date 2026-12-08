@@ -166,7 +166,7 @@ int wmain(int argc,wchar_t** argv) {
         expect(server.expose(store,first)==originalUrl&&status(originalUrl).starts_with("HTTP/1.1 200")&&status(reducedUrl).starts_with("HTTP/1.1 200"),"late original-only read keeps both URLs active");
         const auto derivativeFile=store.assetPath(variant);
         fs::last_write_time(derivativeFile,fs::file_time_type::clock::now()-std::chrono::hours(25));
-        store.collectOrphans();expect(fs::exists(derivativeFile),"referenced derivative retained during cleanup");
+        store.collectOrphans([]{return true;});expect(fs::exists(derivativeFile),"referenced derivative retained during cleanup");
         fs::resize_file(derivativeFile,1);
         expect(store.playback30Selection(store.resolve(request)).empty(),"truncated derivative falls back");
         auto replacement=request;replacement["bindingRevision"]=current["bindingRevision"];
@@ -176,7 +176,7 @@ int wmain(int argc,wchar_t** argv) {
         expect(!store.publishPlayback30(claim,token,outputCadence.samples,sourceCadence,[]{}),"late old worker cannot replace new source");
         expect(store.playback30Selection(store.resolve(request)).empty(),"replacement initially plays its original");
         fs::last_write_time(derivativeFile,fs::file_time_type::clock::now()-std::chrono::hours(25));
-        store.collectOrphans();expect(!fs::exists(derivativeFile),"unreferenced aged derivative collected");
+        store.collectOrphans([]{return true;});expect(!fs::exists(derivativeFile),"unreferenced aged derivative collected");
         const auto newOriginal=replaced["asset"];
         const Json newClaim={{"key",replaced["key"]},{"id",newOriginal["id"]},{"revision",newOriginal["revision"]}};
         const auto jobToken=randomId();

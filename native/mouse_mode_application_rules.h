@@ -37,21 +37,23 @@ inline bool matchesAutoOverrideName(std::wstring_view name,const std::vector<std
    [](wchar_t a,wchar_t b){return autoOverrideLower(a)==autoOverrideLower(b);});
  });
 }
-inline bool manualMouseGameLibrary(std::wstring_view image){
+inline bool manualMouseGameLibraryName(std::wstring_view name){
  // Manual mode has always compared against literal catalog entries, not patterns.
- const auto name=autoOverrideName(image);
  const auto& platforms=ymcc::gameApplications::gameLibraries();
  return std::any_of(platforms.begin(),platforms.end(),[&](const auto& platform){
   return std::equal(name.begin(),name.end(),platform.begin(),platform.end(),
    [](wchar_t a,wchar_t b){return autoOverrideLower(a)==b;});
  });
 }
-inline Context applyAutoOverrides(Context context,std::wstring_view image,const AutoOverrides& rules){
+inline void applyAutoOverrideName(Context& context,std::wstring_view name,bool imagePresent,const AutoOverrides& rules){
  context.customRulesKnown=rules.valid;context.customRulesEpoch=rules.epoch;
- if(!context.identityKnown||image.empty())return context;
- const auto name=autoOverrideName(image);
+ if(!context.identityKnown||!imagePresent)return;
  context.customRule=matchesAutoOverrideName(name,rules.blacklist)?-1:
   matchesAutoOverrideName(name,rules.whitelist)?1:0;
+}
+inline Context applyAutoOverrides(Context context,std::wstring_view image,const AutoOverrides& rules){
+ const bool usable=context.identityKnown&&!image.empty();
+ applyAutoOverrideName(context,usable?autoOverrideName(image):std::wstring_view{},usable,rules);
  return context;
 }
 struct GameContextRules{
@@ -69,21 +71,14 @@ inline bool matchesGameTarget(const Context& context,std::wstring_view image,con
 struct ApplicationClassification {
  bool applies=false,emulator=false,gameLibrary=false,game=false;
 };
-// Keep observed identity and rule inputs intact until the caller's final check.
-inline ApplicationClassification classifyApplicationFacts(const Context& context,std::wstring_view image,
+inline ApplicationClassification classifyExecutableFacts(const Context& context,std::wstring_view executable,
  const std::vector<std::wstring>& whitelist,const std::vector<std::wstring>& configured,bool targetMatches){
  using namespace ymcc::gameApplications;
- if(!context.identityKnown||image.empty())return {};
- // Copy only the filename, then apply the catalog's normal case and suffix rules.
- auto filename=std::wstring_view(image);
- const auto slash=filename.find_last_of(L"\\/");
- if(slash!=std::wstring_view::npos)filename.remove_prefix(slash+1);
- const auto executable=normalizeExecutableName(std::wstring(filename));
  const auto matchesName=[&](const std::vector<std::wstring>& patterns){
   return std::any_of(patterns.begin(),patterns.end(),[&](const auto& rule){return patternMatches(executable,rule);});
  };
  const bool emulator=matchesName(emulators());
- const bool gameLibrary=!emulator&&matchesName(gameLibraries());
+ const bool gameLibrary=!emulator&&matchesGameLibraryName(executable);
  // Whitelisted executable names are explicit games, including renamed emulators.
  // A game blacklist alone does not exclude ordinary browser/office mouse use.
  const bool game=matchesName(whitelist)||matchesName(configured)||
@@ -91,6 +86,41 @@ inline ApplicationClassification classifyApplicationFacts(const Context& context
   // PID, process birth and full path must still identify the current foreground.
   (context.created!=0&&targetMatches);
  return {true,emulator,gameLibrary,game};
+}
+inline std::wstring_view applicationFilename(std::wstring_view image){
+ const auto slash=image.find_last_of(L"\\/");
+ return slash==std::wstring_view::npos?image:image.substr(slash+1);
+}
+// Strip exactly one suffix from the already folded filename, not the path.
+inline std::wstring_view foldedApplicationExecutable(std::wstring_view filename){
+ if(filename.ends_with(L".exe"))filename.remove_suffix(4);
+ return filename;
+}
+inline std::wstring_view foldedForegroundExecutable(std::wstring_view foldedImage){
+ return foldedApplicationExecutable(applicationFilename(foldedImage));
+}
+// Only a matching PID and birth need the directory fold. Compare the full
+// path, reusing the filename folded by the same foreground observation.
+inline bool matchesGameTargetWithFoldedFilename(const Context& context,std::wstring_view image,
+ std::wstring_view foldedFilename,const GameContextRules& rules){
+ if(context.pid!=rules.targetPid||context.created!=rules.targetCreated||image.size()!=rules.targetPath.size()||
+    foldedFilename.size()>image.size())return false;
+ const auto prefix=image.size()-foldedFilename.size();
+ return std::equal(image.begin(),image.begin()+prefix,rules.targetPath.begin(),
+  [](wchar_t a,wchar_t b){return autoOverrideLower(a)==autoOverrideLower(b);})&&
+  std::equal(foldedFilename.begin(),foldedFilename.end(),rules.targetPath.begin()+prefix,
+   [](wchar_t a,wchar_t b){return a==autoOverrideLower(b);});
+}
+inline ApplicationClassification classifyFoldedApplicationFacts(const Context& context,std::wstring_view foldedImage,
+ const std::vector<std::wstring>& whitelist,const std::vector<std::wstring>& configured,bool targetMatches){
+ if(!context.identityKnown||foldedImage.empty())return {};
+ return classifyExecutableFacts(context,foldedForegroundExecutable(foldedImage),whitelist,configured,targetMatches);
+}
+inline ApplicationClassification classifyApplicationFacts(const Context& context,std::wstring_view image,
+ const std::vector<std::wstring>& whitelist,const std::vector<std::wstring>& configured,bool targetMatches){
+ if(!context.identityKnown||image.empty())return {};
+ const auto executable=ymcc::gameApplications::normalizeExecutableName(std::wstring(applicationFilename(image)));
+ return classifyExecutableFacts(context,executable,whitelist,configured,targetMatches);
 }
 inline void applyApplicationFacts(Context& context,const GameContextRules& rules,const ApplicationClassification& facts){
  context.rulesEpoch=rules.rulesEpoch;context.gameTargetPid=rules.targetPid;context.gameObservation=rules.observation;

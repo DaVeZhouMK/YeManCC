@@ -5,7 +5,8 @@ import {root,task} from './fixtures/decky_task_paths.mjs';import {load,seed} fro
 const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8')),'../../src/bridge/gameSteamContextModel':load(fs.readFileSync(path.join(root,'src/bridge/gameSteamContextModel.ts'),'utf8'))});
 const flush=async()=>{for(let i=0;i<300;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
-const results=[];async function check(name,run){await run();results.push(name);}
+const frameOnly=process.argv.includes('--frame-only');
+const results=[];async function check(name,run){if(frameOnly && !/^(frame\.setField|96 FPS|Stale frame)/.test(name))return;await run();results.push(name);}
 async function fixture(options={}){
  const start=deferred(),apply=deferred(),calls=[],fan={active:false,preset:'balanced'},timers=new Map();let counter=0,now=0,host;
  const runId='f'.repeat(32),peer={connection:'1',runId};
@@ -40,6 +41,46 @@ for(const command of ['performance.setControls','frame.setField','fan.setChoice'
   if(command==='performance.setControls'){assert.equal(f.host.counts.performanceUpdates,1);assert.equal(f.client.snapshot().snapshot.performance.controls.find(c=>c.key==='tdp').value,25);}
   else if(command==='frame.setField'){assert.equal(f.host.counts.frameApplies,1);assert.equal(f.client.snapshot().snapshot.frames.pair.ac.fps,90);}
   else{assert.deepEqual(f.calls,['start']);assert.equal(f.fan.preset,'soft');assert.equal(f.client.snapshot().snapshot.fan.enabled,true);}
+ }finally{f.stop();assert.equal(f.timers.size,0);}
+});
+
+for(const dedicated of [false,true])await check(`96 FPS in custom monitoring: ${dedicated?'dedicated':'global'} Decky edits dispatch through YMCC even if the file already matches`,async()=>{
+ const initial=dedicated?seed():{version:1,entries:{},rtss:{}};
+ if(dedicated)initial.rtss['game.exe']={enabled:true,acFps:96,acCeiling:120,acLastFps:96};
+ let liveFps=144,fail=true;const entered=deferred(),finish=deferred(),dispatches=[];
+ const f=await fixture({initial,withGame:true,readHooks:{frameApply:async request=>{
+  dispatches.push({reloadAfterWake:request.reloadAfterWake,edit:request.edit&&{...request.edit}});
+  if(fail){entered.resolve();await finish.promise;return false;}if(!request.current())return false;
+  if(request.edit)liveFps=request.edit.fps;
+  return true;
+ }}});
+ try{
+  // Matching saved/disk value does not prove a live cap. The host receipt only
+  // describes dispatch; the simulated live cap is separate fixture state.
+  f.host.state.globalFrames.ac={fps:96,ceiling:120,lastFps:96};f.host.emit('test.frameRates',f.host.state.globalFrames);await flush();
+  const before=f.client.snapshot().snapshot;assert.equal(before.frames.pair.ac.fps,96);
+  assert.equal(before.frames.dedicated,dedicated);assert.equal(f.host.state.monitor.output,'ymcc');
+  const args={field:'acFps',value:'96'},first=f.client.mutate('frame.setField',args,before);
+  const observed=first.then(result=>({result}),error=>({error}));await flush();
+  assert.equal(f.host.counts.frameApplies,1,'same saved value still requests one explicit dispatch');
+  await entered.promise;await f.advance(5000);assert.equal(f.client.snapshot().busy,true,'do not abandon the receipt before bounded host work can finish');
+  finish.resolve();await flush();const {result,error}=await observed;assert.ifError(error);
+  assert.equal(result.saved,false);assert.equal(result.applied,false);assert.equal(result.pending,true);assert.match(f.client.snapshot().notice,/尚未确认/);
+  assert.equal(liveFps,144);
+  fail=false;const retry=f.client.mutate('frame.setField',args,f.client.snapshot().snapshot);await flush();
+  const recovered=await retry;assert.equal(recovered.saved,false);assert.equal(recovered.applied,true);assert.equal(recovered.pending,false);
+  assert.equal(liveFps,96);assert.deepEqual(dispatches,[1,2].map(()=>({reloadAfterWake:false,edit:{side:'ac',dedicated,fps:96}})));
+  assert.equal(f.host.counts.globalFrameSaves,0);assert.equal(f.host.counts.saves,0);
+  assert.equal(f.socket.sent.filter(r=>r.command==='frame.setField').length,2,'explicit retry only; no replay');
+ }finally{finish.resolve();f.stop();assert.equal(f.timers.size,0);}
+});
+
+await check('Stale frame target cannot dispatch a saved edit to a new game',async()=>{
+ let f;const hooks={frameCommit:async()=>{f.host.state.game={pid:999,path:'C:/Other.exe',name:'other.exe',processCreated:'new-birth'};f.host.gameChanged();}};
+ f=await fixture({withGame:true,readHooks:hooks});try{
+  const edit=f.client.mutate('frame.setField',{field:'acFps',value:'96'},f.client.snapshot().snapshot);await flush();const result=await edit;
+  assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.pending,true);
+  assert.equal(f.host.counts.globalFrameSaves,1);assert.equal(f.host.counts.frameApplies,0);
  }finally{f.stop();assert.equal(f.timers.size,0);}
 });
 
@@ -351,4 +392,4 @@ await check('actual FxSound TSX reflects ON and remains disabled for unknown or 
  assert.equal(renderFxToggle({connected:false}).audio.props.disabled,true);
  assert.equal(renderFxToggle({busy:true}).audio.props.disabled,true);
 });
-fs.writeFileSync(path.join(task,'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);
+fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);

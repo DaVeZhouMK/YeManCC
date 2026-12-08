@@ -56,7 +56,9 @@ template<class Ops> std::string sensorJournalHealth(Ops&ops){try{
 template<class Ops> std::string sensorJournalBudget(Ops&ops){
     const SensorState disabled{true,0};std::map<std::string,std::optional<std::string>> raw;std::map<std::string,SensorJson> saved;
     std::map<std::wstring,SensorState> before;std::vector<std::wstring> changed;SensorJson record;bool started=false;
-    const auto write=[&](const std::string&kind,const SensorJson&value){const auto text=value.dump();(void)parseSensorReceipt(text,ops.destination,kind);ops.write(kind,text,raw[kind]);raw[kind]=text;};
+    const auto revoked=[&]{if constexpr(requires{ops.interrupted();})return ops.interrupted();else return false;};
+    const auto checkpoint=[&]{if(revoked())throw Error(15,"Original HWiNFO power permit retired before sensor mutation",false,ERROR_CANCELLED);};
+    const auto write=[&](const std::string&kind,const SensorJson&value){const auto text=value.dump();(void)parseSensorReceipt(text,ops.destination,kind);checkpoint();ops.write(kind,text,raw[kind]);raw[kind]=text;};
     const auto phase=[&](const char*value){record["owner"]="YMCC.HWiNFO.SensorBudget";record["iniPath"]=sensorUtf8(ops.destination);record["phase"]=value;write("last",record);};
     try{
         for(const auto*kind:{"original","cstate-original","rtss-original","last"}){raw[kind]=ops.read(kind);if(raw[kind])saved[kind]=parseSensorReceipt(*raw[kind],ops.destination,kind);}
@@ -68,19 +70,33 @@ template<class Ops> std::string sensorJournalBudget(Ops&ops){
         if(saved.count("last")&&sensorDebtPending(saved["last"])){
             record=saved["last"];
             for(auto it=record["values"].begin();it!=record["values"].end();++it){ops.stopped();const auto current=ops.state(sensorWide(it.key())),prior=sensorState(*it);require(current==prior||current==disabled,"Foreign sensor choice; prior debt preserved");}
-            for(auto it=record["values"].begin();it!=record["values"].end();++it){ops.stopped();const auto group=sensorWide(it.key());const auto prior=sensorState(*it),current=ops.state(group);if(current==prior)continue;require(current==disabled,"Concurrent sensor change during restore");ops.set(group,prior);require(ops.state(group)==prior,"Sensor restoration not confirmed");}
+            for(auto it=record["values"].begin();it!=record["values"].end();++it){ops.stopped();const auto group=sensorWide(it.key());const auto prior=sensorState(*it),current=ops.state(group);if(current==prior)continue;require(current==disabled,"Concurrent sensor change during restore");checkpoint();ops.set(group,prior);require(ops.state(group)==prior,"Sensor restoration not confirmed");}
             phase("rolled-back");saved["last"]=record;
         }
         std::vector<std::wstring> pending;for(const auto&group:sensorGroups()){before[group]=ops.state(group);if(!(before[group]==disabled))pending.push_back(group);}
         if(pending.empty()&&!saved.count("last"))return "already-configured";
         auto first=before;if(saved.count("last"))for(auto it=saved["last"]["values"].begin();it!=saved["last"]["values"].end();++it)first[sensorWide(it.key())]=sensorState(*it);
+        const auto prepare=[&]{
+            record=saved.count("last")?saved["last"]:SensorJson{{"schema",1},{"executableSha256",verifiedSensorImage}};
+            auto values=SensorJson::object();
+            for(const auto&[group,value]:before){const auto name=ascii(group);values[name]=record.contains("values")&&record["values"].contains(name)?record["values"][name]:SensorJson::object();values[name]["Exists"]=value.exists;values[name]["Value"]=value.value;}
+            record["values"]=std::move(values);phase("prepared");started=true;
+        };
+        // Without a previous last receipt, publish the complete old state
+        // before any split originals. A mid-series revoke must not strand a
+        // partial first-backup set with no authoritative last receipt.
+        if(!saved.count("last"))prepare();
         for(const auto&pair:{std::pair{"original",L"F0000101_"},std::pair{"cstate-original",L"F0000302_"},std::pair{"rtss-original",L"F00F5000_"}})if(!raw[pair.first])write(pair.first,SensorJson::parse(sensorReceipt(first,pair.second)));
         if(pending.empty())return "already-configured"; // Missing first files were repaired only from the proven last above.
-        record=saved.count("last")?saved["last"]:SensorJson{{"schema",1},{"executableSha256",verifiedSensorImage}};auto values=SensorJson::object();for(const auto&[group,value]:before){const auto name=ascii(group);values[name]=record.contains("values")&&record["values"].contains(name)?record["values"][name]:SensorJson::object();values[name]["Exists"]=value.exists;values[name]["Value"]=value.value;}record["values"]=std::move(values);
-        phase("prepared");started=true;
-        for(const auto&group:pending){ops.stopped();require(ops.state(group)==before[group],"Concurrent sensor preference changed");changed.push_back(group);ops.set(group,disabled);require(ops.state(group)==disabled,"Sensor Enabled verification failed");}
+        if(!started)prepare();
+        for(const auto&group:pending){ops.stopped();require(ops.state(group)==before[group],"Concurrent sensor preference changed");checkpoint();changed.push_back(group);ops.set(group,disabled);require(ops.state(group)==disabled,"Sensor Enabled verification failed");}
         phase("committed");return "configured";
-    }catch(...){bool restored=started;if(started){for(auto it=changed.rbegin();it!=changed.rend();++it)try{ops.stopped();const auto current=ops.state(*it);if(current==before[*it])continue;require(current==disabled,"Foreign sensor state preserved during rollback");ops.set(*it,before[*it]);require(ops.state(*it)==before[*it],"Sensor rollback not confirmed");}catch(...){restored=false;}try{phase(restored?"rolled-back":"rollback-pending");}catch(...){restored=false;}}
+    }catch(...){
+        // The existing durable prepared/last receipt owns any unfinished
+        // changes. A later admitted transaction may reconcile it; this one
+        // must not start a rollback after losing permission.
+        if(revoked())return "unconfirmed-power-retired";
+        bool restored=started;if(started){for(auto it=changed.rbegin();it!=changed.rend();++it)try{ops.stopped();const auto current=ops.state(*it);if(current==before[*it])continue;require(current==disabled,"Foreign sensor state preserved during rollback");checkpoint();ops.set(*it,before[*it]);require(ops.state(*it)==before[*it],"Sensor rollback not confirmed");}catch(...){restored=false;}try{phase(restored?"rolled-back":"rollback-pending");}catch(...){restored=false;}}
         return restored?"unconfirmed-rolled-back":"unconfirmed-rollback-deferred";
     }
 }

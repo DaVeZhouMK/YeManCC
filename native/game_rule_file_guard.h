@@ -31,7 +31,26 @@ public:
         return L"Local\\YMCC.GameRules.Files."+std::to_wstring(hash);
     }
     explicit FilesGuard(const std::wstring& directory,DWORD timeoutMs=2000) {
-        const auto identity=name(directory);handle_=CreateMutexW(nullptr,FALSE,identity.c_str());
+        // A drive-rooted directory does not depend on process/drive CWD.
+        // Reuse only its derived name, never the mutex handle or ownership.
+        struct NameMemo { std::wstring directory, identity; };
+        static thread_local NameMemo memo;
+        const bool memoizable=directory.size()>=3&&directory.size()<MAX_PATH&&
+            ((directory[0]>=L'A'&&directory[0]<=L'Z')||(directory[0]>=L'a'&&directory[0]<=L'z'))&&
+            directory[1]==L':'&&directory[2]==L'\\';
+        if(memoizable&&memo.directory==directory){
+            handle_=CreateMutexW(nullptr,FALSE,memo.identity.c_str());
+        }else{
+            auto identity=name(directory);
+            const wchar_t* mutexName=identity.c_str();
+            if(memoizable)try{
+                std::wstring nextDirectory(directory);
+                memo.directory.swap(nextDirectory);
+                memo.identity.swap(identity);
+                mutexName=memo.identity.c_str();
+            }catch(...){ /* Retain this call's original derived name. */ }
+            handle_=CreateMutexW(nullptr,FALSE,mutexName);
+        }
         if(!handle_)throw std::runtime_error("Cannot open game-rule files coordination");
         const auto waited=WaitForSingleObject(handle_,timeoutMs);
         if(waited!=WAIT_OBJECT_0&&waited!=WAIT_ABANDONED){CloseHandle(handle_);handle_=nullptr;throw std::runtime_error("Game-rule files are busy; retry after the active operation");}

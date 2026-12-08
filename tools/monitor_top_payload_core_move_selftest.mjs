@@ -5,7 +5,7 @@ const toolDir=path.dirname(fileURLToPath(import.meta.url));const oldPath=path.re
 fs.mkdirSync(out,{recursive:true});const current=fs.readFileSync(source+'/native/main.cpp','utf8').replaceAll('\r\n','\n'),old=fs.readFileSync(oldPath,'utf8').replaceAll('\r\n','\n');
 const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j)};
 const structure=cut(current,'struct NativeMonitorHw {','\n};')+'\n};',pub=cut(current,'static std::string nativeMonitorTopPayloadText(','\nstatic ymcc::monitorgpu::StickySelection g_monitorGpuSelection');
-const worker=cut(current,'static void nativeMonitorLoop()','static void nativeMonitorSetMode(');
+const worker=cut(current,'static void nativeMonitorLoop()','static bool nativeMonitorSetMode(');
 assert(worker.includes('cpuUsageValid, static_cast<long long>(nowEpochMs), &coreUsage);'),'ordinary collector transfers its exact local array');
 const cpp=fs.readFileSync(toolDir+'/monitor_top_payload_core_move_selftest.cpp','utf8').replaceAll('__ROOT__',source).replace('__STRUCTURE__',structure).replace('__BEFORE__',old).replace('__AFTER__',pub);
 fs.writeFileSync(out+'/top-payload.cpp',cpp);const bat=out+'/compile-run.bat';fs.writeFileSync(bat,['@echo off','call "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul','if errorlevel 1 exit /b %ERRORLEVEL%',`cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /I"${root}/native" "${out}/top-payload.cpp" /Fo"${out}/top-payload.obj" /Fe"${out}/top-payload.exe"`,'if errorlevel 1 exit /b %ERRORLEVEL%',`"${out}/top-payload.exe" "${out}/RESULT.json"`,'exit /b %ERRORLEVEL%',''].join('\r\n'));

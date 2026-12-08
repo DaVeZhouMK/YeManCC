@@ -68,11 +68,38 @@
             }
         }catch(...){}
     }
-    static bool startupSourceMatches(const StartupLaunchEvidence& launch,const SteamLogSourceView& source,bool* removed=nullptr) {
+    // Cache only the pure parser, not time conversion, ownership or revocation.
+    struct StartupSourceMatches {
+        struct Entry {
+            std::weak_ptr<const StartupLaunchEvidence> launch;
+            std::string earliest,latest;
+            ymcc::sleepsteam::Binding binding;
+        };
+        std::array<Entry,32> entries{};
+        std::size_t size=0;
+        const SteamLogSourceView& source;
+        ymcc::sleepsteam::Binding bind(const std::shared_ptr<const StartupLaunchEvidence>& launch,
+            const SteamLogSourceView& view,std::uint32_t pid,const std::string& path,
+            const std::string& earliest,const std::string& latest) {
+            for(std::size_t i=0;&view==&source&&i<size;++i) {
+                const auto& e=entries[i];
+                if(!e.launch.owner_before(launch)&&!launch.owner_before(e.launch)&&e.earliest==earliest&&e.latest==latest)
+                    return e.binding;
+            }
+            auto result=view.binding(pid,path,earliest,latest,ymcc::sleepsteam::TrackingScope::ProcessLifetime);
+            if(&view==&source&&size<entries.size()&&(result.status=="tracked"||result.status=="removed")) {
+                try { entries[size]={launch,earliest,latest,result}; ++size; } catch(...) {} // No new denial on memo allocation failure.
+            }
+            return result;
+        }
+    };
+    static bool startupSourceMatches(const std::shared_ptr<const StartupLaunchEvidence>& evidence,const SteamLogSourceView& source,
+        bool* removed=nullptr,StartupSourceMatches* matches=nullptr) {
+        const auto& launch=*evidence;
         if(removed)*removed=false;
         if(!source.complete||source.diagnosticOnly||!source.lifetimeInventory.complete||!source.runningInventory.complete||
             source.kind!=SteamLogKind::GameProcess||source.policy!=SteamLogReadPolicy::CompleteOnly||
-            !launch.line_||launch.line_>source.lines.size()||source.lines[launch.line_-1]!=launch.exactLine_)return false;
+            !launch.line_||launch.line_>source.lineCount()||source.lineAt(launch.line_-1)!=launch.exactLine_)return false;
         const auto& object=launch.launcher_->witness();
         unsigned rows=0;
         for(const auto& row:source.lifetimeInventory.rows)if(row.pid==object.pid){
@@ -84,7 +111,8 @@
         if(rows>1)return false;
         const auto earliest=group_detail::localSecond(object.created>20000000ULL?object.created-20000000ULL:0);
         const auto latest=group_detail::localSecond(object.created<=(std::numeric_limits<std::uint64_t>::max)()-30000000ULL?object.created+30000000ULL:object.created);
-        const auto binding=source.binding(object.pid,launch.sourcePath_,earliest,latest,ymcc::sleepsteam::TrackingScope::ProcessLifetime);
+        const auto binding=matches?matches->bind(evidence,source,object.pid,launch.sourcePath_,earliest,latest):
+            source.binding(object.pid,launch.sourcePath_,earliest,latest,ymcc::sleepsteam::TrackingScope::ProcessLifetime);
         if(binding.status=="tracked")return rows==1&&binding.appid==launch.appid_&&binding.line==launch.line_&&binding.at==launch.at_&&binding.exactPath;
         if(binding.status!="removed"||rows)return false;
         if(removed)*removed=true;
@@ -100,7 +128,7 @@ public:
         }catch(...){}
     }
 private:
-    StartupLaunchCapture captureStartupFromSource(const SteamLogSourceIdentity& key,const TrackerOwnerCurrent& admit,const std::shared_ptr<const SteamLogSourceView>& source,std::uint64_t generation) {
+    StartupLaunchCapture captureStartupFromSource(const SteamLogSourceIdentity& key,const TrackerOwnerCurrent& admit,const std::shared_ptr<const SteamLogSourceView>& source,std::uint64_t generation,StartupSourceMatches* matches=nullptr) {
         StartupLaunchCapture result;
         try {
             std::unique_lock capture(startupCaptureMutex_,std::try_to_lock);
@@ -117,7 +145,7 @@ private:
             {std::lock_guard lock(startupMutex_);if(startupReadGeneration_!=generation||!source->observation.sourceRevision||source->observation.sourceRevision<startupSourceFrontier_||startupEpoch_!=epoch||!epoch->load()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}startupSourceFrontier_=source->observation.sourceRevision;previous=startupLaunches_;}
             retainHistoricalParentsFromSource(*source,generation,epoch,current);
             next.reserve(32);
-            for(const auto& old:previous)if(old->sourceEpochRetained()&&startupSourceMatches(*old,*source))next.push_back(old);
+            for(const auto& old:previous)if(old->sourceEpochRetained()&&startupSourceMatches(old,*source,nullptr,matches))next.push_back(old);
             const auto noteRejection=[&](DWORD pid,const char* reason,DWORD error=0){
                 if(result.rejection)return;
                 result.rejectedPid=pid;
@@ -128,7 +156,7 @@ private:
                 ++result.considered;
                 if(!current()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}
                 if(!row.pid||row.pid==steam.pid||row.identityConflict||!row.fullGameIdKnown||!exactGameId(row.appid,row.fullGameId)||
-                    !row.sourceLine||row.sourceLine>source->lines.size()){
+                    !row.sourceLine||row.sourceLine>source->lineCount()){
                     noteRejection(row.pid,"source-row-identity-unqualified");
                     continue;
                 }
@@ -164,8 +192,8 @@ private:
                     continue;
                 }
                 auto launch=std::shared_ptr<const StartupLaunchEvidence>(new StartupLaunchEvidence(steam,epoch,object,
-                    source->observation.sourceRevision,row.appid,row.fullGameId,row.sourceLine,row.at,row.path,source->lines[row.sourceLine-1],historyPinOnly));
-                if(!startupSourceMatches(*launch,*source)){
+                    source->observation.sourceRevision,row.appid,row.fullGameId,row.sourceLine,row.at,row.path,std::string(source->lineAt(row.sourceLine-1)),historyPinOnly));
+                if(!startupSourceMatches(launch,*source,nullptr,matches)){
                     noteRejection(row.pid,"source-binding-mismatch");
                     result.status=StartupLaunchCapture::Status::ContextChanged;
                     return result;
@@ -198,7 +226,7 @@ public:
     }
 private:
     std::shared_ptr<const StartupHandoffEvidence> startupHandoffFromSource(const SteamLogSourceIdentity& key,
-        const std::shared_ptr<ProcessLease>& selected,const TrackerOwnerCurrent& admit,const std::shared_ptr<const SteamLogSourceView>& source,std::uint64_t generation) {
+        const std::shared_ptr<ProcessLease>& selected,const TrackerOwnerCurrent& admit,const std::shared_ptr<const SteamLogSourceView>& source,std::uint64_t generation,StartupSourceMatches* matches=nullptr) {
         try {
             std::unique_lock capture(startupCaptureMutex_,std::try_to_lock);
             if(!capture.owns_lock()||!key||!selected||!MainTrackerFactsAdapter::sourceCurrent(*key))return {};
@@ -220,7 +248,7 @@ private:
             for(const auto& launch:launches){
                 bool removed=false;
                 if(launch->historyPinOnly_||launch->epoch_!=epoch||!launch->sourceEpochRetained()||source->observation.sourceRevision<launch->sourceRevision_)continue;
-                if(!startupSourceMatches(*launch,*source,&removed)){launch->retained_->store(false,std::memory_order_release);continue;}
+                if(!startupSourceMatches(launch,*source,&removed,matches)){launch->retained_->store(false,std::memory_order_release);continue;}
                 const auto relation=processParentEvidenceOwner().relate(child,launch->launcher_);
                 if(!relation)continue;
                 if(result)return {}; // More than one source relation never elects an identity.

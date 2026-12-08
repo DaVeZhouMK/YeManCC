@@ -10,12 +10,21 @@ import subprocess
 import hashlib
 import json
 import sys
+import runpy
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source', type=Path, default=Path('native/main.cpp'))
-parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/SleepNonUserWake'))
+output_selection=parser.add_mutually_exclusive_group()
+output_selection.add_argument('--output', help='Retain evidence in a fresh or empty workspace directory')
+output_selection.add_argument('--ephemeral', action='store_true', help='Use workspace-local scratch and remove this run on exit (the default)')
 selection = parser.add_mutually_exclusive_group()
 selection.add_argument('--interrupted-entry-only', action='store_true', help='Execute only the current interrupted entry, display and human-veto controls')
+selection.add_argument('--retry-budget-only', action='store_true', help='Run the 200-cycle observed retry budget and recovery control')
+selection.add_argument('--retry-entry-authority-only', action='store_true', help='Check original age cannot be reused after an owned EntryFailure retry')
+selection.add_argument('--mixed-retry-budget-only', action='store_true', help='Isolate EntryFailure to UnexpectedWake transition and its budget')
+selection.add_argument('--archived-wake-order-only', action='store_true', help='Audit historical broadcast/507 ordering in memory, without executing Native')
+selection.add_argument('--observed-wake-cancellation-only', action='store_true', help='Replay queued retry cancellation and late original 506 with valid evidence')
+selection.add_argument('--wake-age-boundary-only', action='store_true', help='Run original-time 120-second edge cases with genuine original 506')
 selection.add_argument('--device-wake-evidence-only', action='store_true', help='Test device notifications with and without existing resume evidence')
 selection.add_argument('--classic-capability-only', action='store_true', help='Run only known classic and unknown capability recovery controls')
 selection.add_argument('--suspend-admission-only', action='store_true', help='Compile once and execute only the extracted suspend-admission scenarios')
@@ -36,7 +45,7 @@ parser._option_string_actions['--broadcast-consumer-case'].choices.extend([
     'common-s4-entry-boundary', 'common-s4-queue-revocation', 'common-s4-own-gate-close', 'ordered-delayed-automatic-after-critical', 'ordered-delayed-interactive-after-critical', 'ordered-delayed-wake-new-suspend'])
 parser._option_string_actions['--broadcast-consumer-case'].choices.append('ordered-distinct-wakes-with-window-backlog')
 parser._option_string_actions['--broadcast-consumer-case'].choices.append('classic-fallback-stale-interactive')
-parser._option_string_actions['--broadcast-consumer-case'].choices.append('display-only-no-power-transition')
+parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['display-only-no-power-transition','receipt-time-provenance'])
 broadcast_cases = tuple(parser._option_string_actions['--broadcast-consumer-case'].choices)
 broadcast_families = {
     'gate': [case for case in broadcast_cases if case.startswith('gate-query-')],
@@ -45,7 +54,41 @@ broadcast_families = {
 }
 broadcast_families['standard'] = [case for case in broadcast_cases if not any(case in cases for cases in broadcast_families.values())]
 parser.add_argument('--broadcast-consumer-family', choices=broadcast_families, help=argparse.SUPPRESS)
+def archived_wake_order(root):
+    # Keep original file and delivery order intact. Raw event time is NOT the
+    # time the legacy receiver learned a reason, and code 7 is not a reason-1 507.
+    specs=[('amd_usb4_failure.json',2,[5,5]),('intel_usb4_failure.json',0,[5,5,5]),
+           ('amd_power_button_wake.json',0,[1])]
+    result=[]
+    for name,historical_expected,reasons in specs:
+        path=root/name;raw=path.read_bytes();packet=json.loads(raw);rows=[];current=None;last=None
+        assert packet['expectedWakeCycles']==historical_expected
+        for event in packet['events']:
+            observed=event['atMs'];assert last is None or observed>=last;last=observed
+            if event['kind']=='broadcast' and event['code']==18:
+                assert current is None
+                current={'automaticDeliveryMs':observed}
+            elif event['kind']=='broadcast' and event['code']==7:
+                assert current is not None and 'interactiveDeliveryMs' not in current
+                current['interactiveDeliveryMs']=observed
+            elif event['kind']=='kernel' and event['id']==507:
+                assert current is not None and 'interactiveDeliveryMs' in current
+                assert event['eventAtMs']<current['interactiveDeliveryMs']<observed
+                rows.append({**current,'reason':event['reason'],'eventMs':event['eventAtMs'],
+                    'kernelDeliveryMs':observed,'reasonUnavailableAtInteractive':True})
+                current=None
+        assert current is None and [row['reason'] for row in rows]==reasons
+        result.append({'file':name,'sha256':hashlib.sha256(raw).hexdigest(),
+            'historicalExpectedRequests':historical_expected,'cycles':rows})
+    return {'mode':'archived-wake-order-only','nativeExecuted':False,'coordinatorHoldVerified':False,'archives':result}
+
 args = parser.parse_args()
+if args.archived_wake_order_only:
+    if args.output is not None or args.ephemeral or args.prepare_only:
+        parser.error('--archived-wake-order-only uses memory only')
+    root=Path(__file__).resolve().parent/'fixtures/sleep_non_user_wake'
+    print(json.dumps(archived_wake_order(root),ensure_ascii=False))
+    raise SystemExit(0)
 if args.broadcast_consumer_case is not None and not args.broadcast_consumer_only:
     parser.error('--broadcast-consumer-case requires --broadcast-consumer-only')
 if args.broadcast_consumer_only:
@@ -58,6 +101,21 @@ if args.broadcast_consumer_family:
     # Nonstandard generations bind the fault ports based on the exact selection.
     if family != 'standard':
         args.broadcast_consumer_case = broadcast_families[family][0]
+project=Path(__file__).resolve().parents[1]
+workspace=project.parents[2] if project.parent.name.lower()=='yemancc-source' and project.parents[1].name.lower()=='mainline' else project
+output_api=runpy.run_path(str(project/'tools/fixtures/sleep_residency/output_scope.py'))
+if args.output is None:
+    if args.prepare_only:parser.error('--prepare-only requires explicit --output')
+    raise SystemExit(output_api['run_ephemeral'](parser,workspace,args,Path(__file__).resolve(),
+        'sleep-wake-',output_flag='--output'))
+args.output=output_api['checked_output'](parser,workspace,args.output)
+if args.output.exists():
+    if args.classic_capability_only or any(args.output.iterdir()):
+        parser.error('output directory must be new or empty (classic capability requires new)')
+    # Suite children and external fixture orchestrators may reserve an empty directory.
+    output_api['bind_output_environment'](args.output)
+else:
+    output_api['reserve_output'](parser,workspace,args.output,parents=True)
 if args.broadcast_consumer_all:
     if args.prepare_only:
         parser.error('--broadcast-consumer-all requires execution')
@@ -71,7 +129,7 @@ if args.broadcast_consumer_all:
         for name, expected in broadcast_families.items():
             group = output / name
             group.mkdir()
-            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--source', str(args.source.resolve()),
+            result = subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()), '--source', str(args.source.resolve()),
                                      '--output', str(group), '--broadcast-consumer-only', '--broadcast-consumer-family', name],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             (group / 'suite-child.log').write_bytes(result.stdout)
@@ -108,14 +166,7 @@ dispatch_header_path = args.source.parent / 'sleep_power_dispatch.h'
 dispatch_header_bytes = dispatch_header_path.read_bytes()
 isolation_header_path = args.source.parent / 'msi_native_foreground_isolation_runtime.h'
 isolation_header_bytes = isolation_header_path.read_bytes()
-out = args.output.resolve()
-if args.classic_capability_only:
-    try:
-        out.mkdir(parents=True, exist_ok=False)
-    except FileExistsError:
-        parser.error('--classic-capability-only requires a new output directory')
-else:
-    out.mkdir(parents=True, exist_ok=True)
+out = args.output
 def mask_cpp(text):
     tokens = re.compile(r'//[^\n]*|/\*.*?\*/|(?:u8|u|U|L)?R"(?P<rawtag>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=rawtag)"|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27', re.S)
     return tokens.sub(lambda match: ''.join('\n' if c == '\n' else ' ' for c in match.group()), text)
@@ -227,7 +278,7 @@ names = [
     'sgUserWakeCancelsSleepIntent', 'sgPublishSleepEventTime', 'sgRememberKernelSleepEntry',
     'sgSleepRetryActive', 'sgMarkInternalSleepRequest', 'sgClearInternalSleepRequest',
     'sgInternalSleepRequestMatches506', 'sgModernStandbyRepairCapability', 'sgModernStandbyRepairSupported', 'sgNonUserWakeGuardEnabled',
-    'sgSleepTriggerOrigin', 'sgRefreshSleepTriggerOrigin', 'sgExternalDeviceWakeIntentAgeAt', 'sgExternalDeviceWakeIntentAge', 'sgClearUnexpectedWake', 'sgArmNonUserWakeGuard',
+    'sgSleepTriggerOrigin', 'sgRefreshSleepTriggerOrigin', 'sgConfirmedUnexpectedRetryEntry', 'sgExternalDeviceWakeIntentAgeAt', 'sgExternalDeviceWakeIntentAge', 'sgClearUnexpectedWake', 'sgArmNonUserWakeGuard',
     'sgEvaluateExternalDeviceWake', 'sgObserveNonUserWake',
     'sgNoteExternalDeviceNodeChange', 'sgNoteExternalDeviceAcDcChange',
     'sgNoteExternalDeviceKernel507Reason5', 'sgNoteExternalDeviceKernel507Reason7',
@@ -401,7 +452,7 @@ retry_start = suspend.index('if (suspendAdmission.kind==SgSuspendAdmissionKind::
 retry_open = suspend.index('{', retry_start)
 retry_mask = mask_cpp(suspend)
 retry_end = braced(retry_open, retry_mask)
-handlers += '\nint confirmRetrySuspend() {\nconst WPARAM w=PBT_APMSUSPEND;\nconst ymcc::sleeppower::Dispatch::Receipt powerReceipt{};\n' + consumer_binding + '\nconst auto suspendAdmission=sgAdmitSuspendNotification({});\nif(sgIgnoreLateSuspendNotification(suspendAdmission))return FALSE;\n' + private_suspend_hook + suspend[retry_start:retry_end] + '\nreturn FALSE;\n}\n'
+handlers += '\nint confirmRetrySuspend(bool observe=false) {\nconst WPARAM w=PBT_APMSUSPEND;\nconst auto powerReceipt=observe?g_sleepPowerDispatch.window(w,GetTickCount64(),sgNowFileTime()):ymcc::sleeppower::Dispatch::Receipt{};\nstruct Done{ymcc::sleeppower::Dispatch::Receipt r;~Done(){if(r)g_sleepPowerDispatch.complete(r,GetTickCount64());}} done{powerReceipt};\n' + consumer_binding + '\nconst auto suspendAdmission=sgAdmitSuspendNotification(powerReceipt);\nif(sgIgnoreLateSuspendNotification(suspendAdmission))return FALSE;\n' + private_suspend_hook + suspend[retry_start:retry_end] + '\nreturn FALSE;\n}\n'
 
 preamble = r'''
 #define NOMINMAX
@@ -469,7 +520,7 @@ enum class SgWork : uint8_t {Suspend,WakeAutomatic,WakeSuspend,WakeHibernate};
 /* actual-sg-work-item */
 static std::atomic<uint64_t> g_sharedPowerSuspendSerial{1};
 struct SgSleepTask {unsigned long long generation=0;SgSleepMode mode=SgSleepMode::Unknown;SgRetryKind retryKind=SgRetryKind::None;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;bool unexpectedWakeConsumed=false;} g_sgTask;
-struct Internal {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0;} g_sgInternalSleepRequest;
+/* actual-internal-sleep-request-state */
 struct SgSleepTarget {bool markerOwned=false;unsigned long long powerGeneration=0;};
 struct SgResumeResult {int count=0;};
 struct SgSystemSleepRequestResult {
@@ -515,6 +566,7 @@ static void desktopMouseBoundary() noexcept {}
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 std::atomic<bool> g_sgSleepCycleActive{false},g_sgGameActuallySuspended{false},g_sgInSuspend{false},g_inputReady{true},g_inputHostPowerAdmissionRevoked{false};
 bool g_sgRetrySleepTimeout=false;
+std::atomic<ULONGLONG> g_sgObservedNonUserWakeFileTime{0};
 bool g_guardEnabled=true,g_sgResleepEnabled=true,g_sgRetryEntryFailure=true,g_sgRepairEligible=false,g_sgRetryInProgress=false,g_sgNonUserWakeObserved=false,g_sgSleepIntentArmed=false,g_sgModernStandbyActive=false,g_sgModernWakeClassified=false;
 bool g_sgSleepQueryGateClosed=false,g_sgSleepQueryOwnsGeneration=false;
 unsigned long long g_sgSleepQueryGeneration=0;
@@ -625,11 +677,14 @@ static bool sgSleepTimeoutCurrent(){return false;}
 static bool sgSleepTimeoutReentryPending(){return false;}
 static void sgSleepTimeoutStageReentry(ULONGLONG,const ymcc::sleeppower::Dispatch::Receipt&){}
 static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
+// This replay has no independent classic-completion producer.
+[[maybe_unused]] static std::atomic<ULONGLONG> g_sgKernelSystemWake{0};
 static void sgSleepTimeoutStop(const char*) noexcept {}
 static void sgSleepTimeoutArm(int,ULONGLONG){assert(!g_sgRetrySleepTimeout);}
 static bool sgSleepTimeoutDispatchPermitted(){return false;}
 static void sgSleepTimeoutObserveSuspend(){}
 static bool sgSleepTimeoutDeferClassification(){return false;}
+static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG){return false;}
 static bool sgSleepTimeoutObservationHeld(unsigned long long){return false;}
 static bool sgSleepTimeoutSettleClassification(unsigned long long){return false;}
 static bool sgSleepTimeoutJoinEntry(int,ULONGLONG){return false;}
@@ -647,7 +702,7 @@ static void sgAbnormalOwnedRetryResult(ULONGLONG human,ULONGLONG request,bool){a
 
 static void sleepRecoveryAutoArm(unsigned long long){} // automatic owner separately tested; this fixture keeps opt-in off
 bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);return true;}
-SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::Sleep,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr,std::uint64_t=0,std::uint64_t=0){
+SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::Sleep,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr,std::uint64_t=0,std::uint64_t=0,ULONGLONG=0,const std::function<bool()>& =nullptr){
  ++requestCount;if(requestAccepted)timerDue=0;
  SgSystemSleepRequestResult result{requestAccepted,true,0,requestAccepted?0UL:5UL};
  result.apiCalls[static_cast<unsigned>(result.target)]={true,requestAccepted,static_cast<std::uint64_t>(requestCount),generation,g_sleepPowerDispatch.observedSequence()};
@@ -698,12 +753,18 @@ if 'static bool sgContinuedWakeAge(' in timeout_native:
     if 'sgUnclassifiedKernelExitSupersedes(' in source:
         ports += ('static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG,ULONGLONG) noexcept;\n'
             if uses_timeout_owner else function('sgUnclassifiedKernelExitSupersedes',kernel_cycle_native,noexcept=True)+'\n')
+    if 'sgKnownIdleDisplayExit(' in source:
+        ports += ('static bool sgKnownIdleDisplayExit(ULONGLONG) noexcept;\n'
+            if uses_timeout_owner else function('sgKnownIdleDisplayExit',kernel_cycle_native,noexcept=True)+'\n')
     assert preamble.count(anchor)==1
     preamble=preamble.replace(anchor,ports+anchor)
 preamble = preamble.replace('/* actual-isolation-ready-deferred-binding */', ready_work_ports)
 item_at=masked.index('struct SgWorkItem {')
 work_item=source[item_at:braced(masked.index('{',item_at))]+';'
 preamble=preamble.replace('/* actual-sg-work-item */',work_item)
+marker = re.search(r'^struct SgInternalSleepRequestState \{.*?^static SgInternalSleepRequestState g_sgInternalSleepRequest;$', source, re.M | re.S)
+assert marker is not None
+preamble=preamble.replace('/* actual-internal-sleep-request-state */',marker[0])
 
 if has_retry_timer_scope:
     at=source.index('struct SgSleepRetryFailureScope {');opening=source.index('{',at);masked_scope=mask_cpp(source);end=opening+1;depth=1
@@ -733,7 +794,7 @@ void reset(bool pause=false){
  g_sgLatestUserSleepEntryFileTime=0;g_sgLatestSleepEntryFileTime=0;g_sgClosedSleepIntentFileTime=0;g_sgOriginalPowerButtonWakeFileTime=0;g_sgAcceptedS4WakeFileTime=0;
  g_guardEnabled=true;g_sgResleepEnabled=true;g_sgRetryEntryFailure=true;g_sgRetrySleepTimeout=false;g_sgRepairEligible=false;
  g_sgLastKernel506EventFileTime=0;g_sgLastKernel507EventFileTime=0;g_sensorSuspendCallbackActive=false;
- g_sgRetryInProgress=false;g_sgNonUserWakeObserved=false;g_sgIgnoredEarlyWakeFileTime=0;g_sgSleepIntentArmed=false;
+ g_sgRetryInProgress=false;g_sgNonUserWakeObserved=false;g_sgObservedNonUserWakeFileTime=0;g_sgIgnoredEarlyWakeFileTime=0;g_sgSleepIntentArmed=false;
  g_sgModernStandbyActive=false;g_sgModernWakeClassified=false;g_sgModernWakeClassifiedTick=0;
  g_sgSleepCycleActive=false;g_sgGameActuallySuspended=false;g_sgInSuspend=false;
  g_powerLifecycle=PowerLifecycle::Ready;g_sgRetryDueTick=0;g_sgSleepTriggerTick=0;
@@ -755,36 +816,9 @@ void advance(ULONGLONG tick){
 }
 void replay(const char* path){
  std::ifstream f(path);json fixture;f>>fixture;reset();
- if(fixture.value("kind",std::string{})=="archived-delayed-entry"){
-  const auto original=std::stoull(fixture["entryFileTime"].get<std::string>());
-  const auto normalized=epoch+10000*10000ULL;
-  const auto eventTime=[&](const json& value){return normalized+std::stoull(value.get<std::string>())-original;};
-  for(const auto& e:fixture["events"]){
-   nowFile=eventTime(e["observedFileTime"]);nowTick=(nowFile-epoch)/10000ULL;
-   const auto kind=e["kind"].get<std::string>();
-   if(kind=="kernel-callback"){
-    const int id=e["id"],reason=e["reason"];const auto stamp=eventTime(e["eventFileTime"]);
-    if(id==506){sgRememberKernelSleepEntry(reason,stamp);g_sgLastKernel506Reason=reason;g_sgLastKernel506EventFileTime=stamp;}
-    else{g_sgLastKernel507EventFileTime=stamp;if(reason==1){g_sgLastPowerButtonWakeEventFileTime=stamp;sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,stamp);}}
-   }else if(kind=="suspend")sleepIntent();
-   else if(kind=="resume-auto")resumeAutomatic();
-   else if(kind=="resume-interactive")resumeInteractive();
-   else if(kind=="kernel-gui"){
-    const int id=e["id"],reason=e["reason"];const auto stamp=eventTime(e["eventFileTime"]);
-    if(id==506)handle506(reason,stamp);else handle507(reason==1?1:2,reason);
-   }else assert(false&&"unknown archived event kind");
-  }
-  ULONGLONG originalAgeMs=0;
-  assert(sgExternalDeviceWakeIntentAge(originalAgeMs));
-  assert(originalAgeMs==(g_sgLastKernel507EventFileTime.load()-normalized)/10000ULL);
-  if(timerDue)dispatch();
-  assert(requestCount==fixture["expectedWakeCyclesAfterFix"].get<int>());
-  assert(resumeCount==0);
-  std::cout<<"PASS fixture "<<path<<": original delayed506 age is retained; "<<requestCount<<" guarded wake request (mocked)\n";++passed;return;
- }
  if(fixture.value("kind",std::string{})=="archived-entry-interruption"){
   for(const auto& e:fixture["events"]){
-   reset();g_sgResleepEnabled=false;g_sgLastKernel506Reason=1;
+   reset();g_sgResleepEnabled=false;g_sgLastKernel506Reason=1;g_sgLastKernel506EventFileTime=nowFile;
    sgRememberKernelSleepEntry(1,nowFile);handle506(1,nowFile);
    const auto intent=nowFile,delta=e["exitDelta100ns"].get<ULONGLONG>();
    at(10000+(delta+9999)/10000);
@@ -794,22 +828,7 @@ void replay(const char* path){
   }
   std::cout<<"PASS fixture "<<path<<": "<<fixture["events"].size()<<" archived Win5 mouse interruptions, isolated per-record counterfactuals (mocked)\n";++passed;return;
  }
- for(const auto& e:fixture["events"]){
-  advance(e["atMs"].get<ULONGLONG>());std::string kind=e["kind"];
-  if(kind=="broadcast"){
-   int code=e["code"];
-   if(code==4){if(!confirmRetrySuspend())sleepIntent();}
-   else if(code==18)resumeAutomatic();else if(code==7)resumeInteractive();
-  }else if(kind=="kernel"){
-   int id=e["id"],reason=e["reason"];
-   if(id==506){const auto stamp=epoch+e["eventAtMs"].get<ULONGLONG>()*10000;sgRememberKernelSleepEntry(reason,stamp);g_sgLastKernel506Reason=reason;handle506(reason,stamp);}
-   else{const auto stamp=epoch+e["eventAtMs"].get<ULONGLONG>()*10000;g_sgLastKernel507EventFileTime=stamp;if(reason==1){g_sgLastPowerButtonWakeEventFileTime=stamp;sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,stamp);}handle507(reason==1?1:2,reason);}
-  }else if(kind=="device")sgNoteExternalDeviceNodeChange();else sgNoteExternalDeviceAcDcChange();
- }
- advance(nowTick+10000);
- assert(requestCount==fixture["expectedWakeCycles"].get<int>());
- assert(resumeCount==0);
- std::cout<<"PASS fixture "<<path<<": "<<requestCount<<" guarded USB4 wake cycles submit SetSuspendState (mocked)\n";++passed;
+ assert(false&&"field orders belong to the actual coordinator/sender runner");
 }
 
 void verifyActualFanRetryBoundary(){
@@ -1355,8 +1374,11 @@ void verifyInterruptedEntry(){
 }
 
 void verifyDeviceWakeEvidence(){
+ reset();sleepIntent();at(140000);handle507(2,5);sgNoteExternalDeviceNodeChange();
+ assert(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests());
+ pass("suspend receipt with original 507 and enumeration cannot replace original button 506");
  for(auto phase:{PowerLifecycle::Ready,PowerLifecycle::Resuming}){
-  reset();sleepIntent();at(140000);g_powerLifecycle=phase;
+  reset();sleepIntent();genuineButtonIntent();at(140000);g_powerLifecycle=phase;
   assert(g_sgLastPowerButtonSleepIntentFileTime.load()!=0&&!g_sgNonUserWakeObserved);
   sgNoteExternalDeviceNodeChange();
   assert(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!timerDue&&!requestCount);
@@ -1364,19 +1386,152 @@ void verifyDeviceWakeEvidence(){
   assert(g_sgNonUserWakeObserved&&sgSleepRetryActive());dispatch();assert(requestCount==1);
  }
  pass("device-only Ready or Resuming cannot arm retry; later 507 still can");
- reset(true);sleepIntent();at(140000);resumeAutomatic();sgNoteExternalDeviceNodeChange();
+ reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();sgNoteExternalDeviceNodeChange();
  assert(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!timerDue&&!requestCount);
  handle507(2,5);sgNoteExternalDeviceNodeChange();
  assert(sgSleepRetryActive()&&!requestCount);dispatch();assert(requestCount==1);
  pass("automatic resume and device enumeration require a later original 507 to arm retry");
- reset(true);sleepIntent();at(140000);handle507(2,5);at(141000);powerButton();
+ reset(true);sleepIntent();genuineButtonIntent();at(140000);handle507(2,5);at(141000);powerButton();
  sgNoteExternalDeviceNodeChange();advance(150000);
  assert(!sgSleepRetryActive()&&!requestCount&&resumeCount==1);
  pass("physical button retires the active retry even with device enumeration");
 }
 
+void deliverOriginalExit(int reason=5){
+ g_sgLastKernel507EventFileTime=nowFile;handle507Native(reason,nowFile);
+}
+void confirmObservedRetryEntry(){
+ const auto dispatchAt=g_sgInternalSleepRequest.dispatchFileTime;
+ assert(dispatchAt);at(nowTick+1);assert(confirmRetrySuspend(true));
+ const auto suspend=g_sleepPowerDispatch.latestSleepBoundary();
+ assert(suspend&&suspend.type==PBT_APMSUSPEND&&suspend.fileTime100ns>=dispatchAt&&!g_sleepPowerDispatch.pendingSuspend());
+ at(nowTick+1);g_sgLastKernel506EventFileTime=nowFile;g_sgLastKernel506Reason=3;handle506(3,nowFile);
+ assert(sgInternalSleepRequestMatches506(3,nowFile));
+}
+void verifyEntryFailureRetryAuthority(){
+ for(bool withInternal506:{false,true}){
+  g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+  reset();sleepIntent();genuineButtonIntent();
+  const auto origin=g_sgLastPowerButtonSleepIntentFileTime.load();
+  sgStartSleepRetry(SgRetryKind::EntryFailure,"entry-authority");assert(timerDue);dispatch();
+  if(withInternal506)confirmObservedRetryEntry();
+  else {at(nowTick+1);assert(confirmRetrySuspend(true));}
+  assert(g_sgLastPowerButtonSleepIntentFileTime.load()==origin&&requestCount==1);
+  at(nowTick+130000);resumeAutomatic();deliverOriginalExit();
+  if(timerDue)
+   std::cerr<<"ENTRY_RETRY_BORROW with506="<<withInternal506<<" requests="<<requestCount<<" budget="<<g_sgAutomaticSleepBudget.requests()<<" timer="<<timerDue<<"\n";
+  assert(!timerDue&&requestCount==1&&g_sgAutomaticSleepBudget.requests()==1);
+  pass(withInternal506 ? "EntryFailure's reason3 entry does not authorize an UnexpectedWake retry"
+                       : "missing EntryFailure 506 cannot authorize UnexpectedWake using the old human age");
+ }
+}
+void verifyMixedRetryBudget(){
+ g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+ reset();sleepIntent();genuineButtonIntent();
+ requestAccepted=false;sgStartSleepRetry(SgRetryKind::EntryFailure,"mixed-entry");dispatch();
+ assert(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1);
+ requestAccepted=true;dispatch();confirmObservedRetryEntry();
+ assert(requestCount==2&&g_sgAutomaticSleepBudget.requests()==2);
+ const auto oldOrigin=g_sgLastPowerButtonSleepIntentFileTime.load();
+ at(140000);resumeAutomatic();assert(!timerDue);deliverOriginalExit();
+ // That old test borrowed elapsed time from a retired physical 506. Keep
+ // the mixed budget test, but only request the third slot on a new 506.
+ assert(requestCount==2&&!timerDue&&g_sgAutomaticSleepBudget.requests()==2);
+ at(nowTick+10);sleepIntent();genuineButtonIntent();
+ assert(g_sgLastPowerButtonSleepIntentFileTime.load()>oldOrigin&&g_sgAutomaticSleepBudget.requests()==2);
+ at(nowTick+130000);resumeAutomatic();assert(!timerDue);deliverOriginalExit();
+ if(!timerDue){
+  const auto first=facts.size()>16?facts.end()-16:facts.begin();
+  std::cerr<<"MIXED_BUDGET "<<json(std::vector<std::pair<std::string,json>>(first,facts.end())).dump()<<"\n";
+ }
+ assert(timerDue&&g_sgTask.retryKind==SgRetryKind::UnexpectedWake);dispatch();confirmObservedRetryEntry();
+ at(nowTick+130000);resumeAutomatic();deliverOriginalExit();
+ assert(requestCount==3&&!timerDue&&g_sgAutomaticSleepBudget.requests()==3);
+ pass("entry failure and independently authorized unexpected wake share one cumulative request budget");
+}
+void verifyObservedRetryBudget(){
+ // Each arm owns its Dispatch stream; no previous scenario may seed a boundary.
+ const auto begin=[](){
+  g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+  reset(true);sleepIntent();genuineButtonIntent();at(140000);
+ };
+ begin();resumeAutomatic();g_sgLastKernel507EventFileTime=nowFile;handle507Native(5,nowFile);
+ assert(timerDue);dispatch();at(nowTick+1);assert(confirmRetrySuspend(true));
+ at(nowTick+130000);resumeAutomatic();g_sgLastKernel507EventFileTime=nowFile;handle507Native(5,nowFile);
+ assert(requestCount==1&&!timerDue&&g_sgAutomaticSleepBudget.requests()==1);
+ pass("confirmed retry Suspend without its own 506 cannot reuse the original user's age");
+ begin();
+ const auto originalHumanIntent=g_sgLastPowerButtonSleepIntentFileTime.load();
+ for(int i=0;i<200;++i){
+  resumeAutomatic();g_sgLastKernel507EventFileTime=nowFile;handle507Native(5,nowFile);
+  if(timerDue){
+   const auto before=requestCount;dispatch();assert(requestCount==before+1);
+   confirmObservedRetryEntry();
+   assert(g_sgLastPowerButtonSleepIntentFileTime.load()==originalHumanIntent);
+  }
+  assert(requestCount<=3&&g_sgAutomaticSleepBudget.requests()<=3);at(nowTick+130000);
+ }
+ if(requestCount!=3||timerDue||frozen||resumeCount!=1)
+  std::cerr<<"BUDGET_TERMINAL requests="<<requestCount<<" used="<<g_sgAutomaticSleepBudget.requests()
+   <<" pending="<<timerDue<<" frozen="<<frozen<<" resumes="<<resumeCount<<"\n";
+ assert(requestCount==3&&!timerDue&&!frozen&&resumeCount==1);
+ pass("200 observed sleep/wake cycles stop after 3 automatic requests and recover the game");
+}
+
+void verifyObservedWakeCancellation(){
+ g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+ reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();deliverOriginalExit();
+ assert(timerDue&&sgSleepRetryActive()&&frozen);at(141000);powerButton();advance(150000);
+ assert(!requestCount&&resumeCount==1&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests());sgNoteExternalDeviceNodeChange();assert(!timerDue);
+ pass("physical button cancels pending USB4 retry and recovers exact lease");
+ reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();deliverOriginalExit();
+ assert(timerDue&&sgSleepRetryActive()&&frozen);at(nowTick+1);sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,nowFile);
+ sgPublishSleepEventTime(g_sgLastPowerButtonWakeEventFileTime,nowFile);dispatch();
+ assert(!requestCount&&!sgSleepRetryActive()&&resumeCount==1&&!g_sgAutomaticSleepBudget.requests());
+ handle507Native(1,nowFile);assert(resumeCount==1&&!timerDue&&!requestCount);
+ pass("callback-side button evidence wins even before UI message dispatch");
+ reset();sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();deliverOriginalExit();assert(timerDue);int beganLong=beginCount;
+ handle506(1,epoch+9000*10000ULL);assert(beginCount==beganLong&&sgSleepRetryActive());dispatch();assert(requestCount==1);
+ pass("delayed old 506 cannot rebuild generation or erase eligible scheduled retry");
+ reset();sleepIntent();genuineButtonIntent();at(140000);powerButton();int b=beginCount;handle506(1,epoch+10000*10000ULL);
+ assert(!g_sgLastPowerButtonSleepIntentFileTime.load()&&beginCount==b);sgNoteExternalDeviceNodeChange();assert(!timerDue);
+ pass("stale 506 after button wake cannot re-arm sleep guard");
+}
+
+void verifyWakeAgeBoundary(){
+ const auto begin=[](bool pause){
+  g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+  reset(pause);sleepIntent();genuineButtonIntent();
+ };
+ for(ULONGLONG age:{0ULL,6000ULL,14000ULL,119999ULL}){
+  begin(false);at(10000+age);resumeAutomatic();deliverOriginalExit();
+  sgNoteExternalDeviceNodeChange();assert(!timerDue&&!requestCount&&!sgSleepRetryActive());
+ }
+ pass("USB4 wakes before 120 seconds never submit or defer re-sleep");
+ for(bool pause:{false,true}){
+  begin(pause);at(130000);resumeAutomatic();deliverOriginalExit();
+  for(int i=0;i<100;++i)sgNoteExternalDeviceNodeChange();
+  assert(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::UnexpectedWake&&requestCount==0&&resumeCount==0);
+  assert(timerDue==132000);dispatch();assert(requestCount==1&&resumeCount==0);
+  pass(pause?"USB4 at 120 seconds repairs with game lease held":"USB4 at 120 seconds repairs without a game");
+ }
+ begin(false);at(130001);resumeAutomatic();assert(!timerDue&&!requestCount);
+ deliverOriginalExit();dispatch();assert(requestCount==1);
+ pass("USB4 after 120 seconds repairs normally");
+ begin(false);at(129999);
+ const auto originalExit=nowFile;g_sgLastKernel507EventFileTime=originalExit;
+ at(130000);resumeAutomatic();handle507Native(5,originalExit);
+ assert(!timerDue&&!requestCount&&!sgSleepRetryActive());
+ pass("late delivery cannot turn original 119999-ms exit into 120-second permission");
+}
+
 int main(int argc,char** argv){
  std::cout<<std::unitbuf;
+ if(argc==2&&strcmp(argv[1],"--retry-budget-only")==0){verifyObservedRetryBudget();return 0;}
+ if(argc==2&&strcmp(argv[1],"--retry-entry-authority-only")==0){verifyEntryFailureRetryAuthority();return 0;}
+ if(argc==2&&strcmp(argv[1],"--mixed-retry-budget-only")==0){verifyMixedRetryBudget();return 0;}
+ if(argc==2&&strcmp(argv[1],"--observed-wake-cancellation-only")==0){verifyObservedWakeCancellation();return 0;}
+ if(argc==2&&strcmp(argv[1],"--wake-age-boundary-only")==0){verifyWakeAgeBoundary();return 0;}
  if(argc==2&&strcmp(argv[1],"--device-wake-evidence-only")==0){verifyDeviceWakeEvidence();return 0;}
  if(argc==2&&strcmp(argv[1],"--interrupted-entry-only")==0){verifyInterruptedEntry();std::cout<<"INTERRUPTED_ENTRY_COMPLETE "<<passed<<"\n";return 0;}
  if(argc==2&&strcmp(argv[1],"--suspend-admission-only")==0){verifySuspendAdmission();verifySharedPowerDispatch();verifySharedPowerReady();return 0;}
@@ -1448,13 +1603,13 @@ int main(int argc,char** argv){
  assert(g_sgAutomaticSleepBudget.requests()==1);
  powerButton();assert(!g_sgAutomaticSleepBudget.requests()&&!timerDue&&!requestCount);
  pass("duplicate original 507 cannot refill budget, but a newer physical wake can");
- // Accepted requests used to reset the counter at each confirmed suspend.
+ // An interactive resume retires this open intent before the same-time 507
+ // is delivered; it cannot become a non-user re-sleep authorization.
  reset(true);sleepIntent();at(140000);
- for(int i=0;i<200;++i){resumeAutomatic();resumeInteractive();handle507(2,5);
-  if(timerDue)dispatch();if(sgSleepRetryActive())confirmRetrySuspend();
-  assert(requestCount<=3);at(nowTick+130000);}
- assert(requestCount==3&&!timerDue&&!frozen&&resumeCount==1);
- pass("200 accepted sleep/wake cycles stop after 3 automatic requests and recover the game");
+ resumeAutomatic();resumeInteractive();handle507(2,5);
+ assert(!requestCount&&!timerDue&&!frozen&&resumeCount==1&&!g_sgAutomaticSleepBudget.requests());
+ pass("interactive resume followed by stale 507 cannot spend the automatic budget");
+ verifyObservedRetryBudget();
  for(int i=0;i<100;++i){++generation;sleepIntent();sgStartSleepRetry(SgRetryKind::EntryFailure,"late-failure");
   if(timerDue)dispatch();handle506(3,nowFile);handle507(2,7);sgObserveUnattributedSleepRetryFailure("duplicate-failure");
   assert(requestCount==3&&!timerDue);}
@@ -1465,32 +1620,21 @@ int main(int argc,char** argv){
   std::cerr<<"fresh-button budget not reset: "<<json(std::vector<std::pair<std::string,json>>(first,facts.end())).dump()<<"\n";
  }
  assert(g_sgAutomaticSleepBudget.requests()==0);
- at(nowTick+10);sleepIntent();at(nowTick+130000);resumeAutomatic();dispatch();assert(requestCount==4);
+ at(nowTick+10);sleepIntent();genuineButtonIntent();at(nowTick+130000);resumeAutomatic();
+ assert(!timerDue&&requestCount==3); // Broadcast alone is not a non-user exit.
+ g_sgLastKernel507EventFileTime=nowFile;handle507Native(5,nowFile);dispatch();assert(requestCount==4);
  pass("confirmed S0 power-button wake permits a new bounded chain");
  reset();sleepIntent();
  for(int i=0;i<3;++i){sgStartSleepRetry(SgRetryKind::EntryFailure,"entry-failure-cycle");dispatch();assert(confirmRetrySuspend());}
  assert(g_sgTask.retryAttempt==0&&g_sgAutomaticSleepBudget.requests()==3);
  sgStartSleepRetry(SgRetryKind::EntryFailure,"fourth-entry-failure");assert(requestCount==3&&!timerDue);
  pass("successful EntryFailure sleeps do not reset the chain budget");
- reset();sleepIntent();requestAccepted=false;sgStartSleepRetry(SgRetryKind::EntryFailure,"mixed-entry");dispatch();
- requestAccepted=true;dispatch();assert(confirmRetrySuspend());at(140000);resumeAutomatic();dispatch();assert(confirmRetrySuspend());
- at(270000);resumeAutomatic();assert(requestCount==3&&!timerDue);
- pass("entry failure and unexpected wake share one cumulative request budget");
- for(ULONGLONG age:{0ULL,6000ULL,14000ULL,119999ULL}){
-  reset();sleepIntent();at(10000+age);resumeAutomatic();resumeInteractive();handle507(2,5);
-  sgNoteExternalDeviceNodeChange();assert(!timerDue&&!requestCount&&!sgSleepRetryActive());
- }
- pass("USB4 wakes before 120 seconds never submit or defer re-sleep");
- for(bool pause:{false,true}){
-  reset(pause);sleepIntent();at(130000);resumeAutomatic();resumeInteractive();handle507(2,5);
-  for(int i=0;i<100;++i)sgNoteExternalDeviceNodeChange();
-  assert(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::UnexpectedWake&&requestCount==0&&resumeCount==0);
-  assert(timerDue==132000);dispatch();assert(requestCount==1&&resumeCount==0);
-  pass(pause?"USB4 at 120 seconds repairs with game lease held":"USB4 at 120 seconds repairs without a game");
- }
- reset();sleepIntent();at(130001);resumeAutomatic();dispatch();assert(requestCount==1);
- pass("USB4 after 120 seconds repairs normally");
- reset();sleepIntent();at(16000);resumeAutomatic();int began=beginCount;
+ verifyEntryFailureRetryAuthority();
+ verifyMixedRetryBudget();
+ verifyWakeAgeBoundary();
+ reset();sleepIntent();at(16000);resumeAutomatic();
+ assert(!timerDue&&!requestCount);handle507(2,5);
+ assert(g_sgIgnoredEarlyWakeFileTime==nowFile&&!timerDue);int began=beginCount;
  handle506(1,epoch+9000*10000ULL);assert(beginCount==began&&!timerDue);
  at(150000);handle507(2,5);sgNoteExternalDeviceNodeChange();assert(!timerDue&&!requestCount);
  pass("early wake and its delayed 506 cannot trigger a late retry after 120 seconds");
@@ -1499,36 +1643,37 @@ int main(int argc,char** argv){
  reset();sleepIntent();at(140000);sgNoteExternalDeviceAcDcChange();sgNoteExternalDeviceNodeChange();assert(!timerDue);
  pass("sleep-entry enumeration and charger changes alone are not a wake");
  verifyDeviceWakeEvidence();
- for(int reason:{5,7,8,25,28,55,16777220,-1}){
-  reset();sleepIntent();at(140000);handle507(2,reason);assert(sgSleepRetryActive());dispatch();assert(requestCount==1);
+ for(int reason:{5,7,8,25,28,55,16777220}){
+  reset();sleepIntent();genuineButtonIntent();at(140000);deliverOriginalExit(reason);assert(sgSleepRetryActive());dispatch();assert(requestCount==1);
  }
- pass("all non-power-button reasons repair after 120 seconds, not an AMD-only whitelist");
- reset(true);sleepIntent();at(140000);resumeAutomatic();resumeInteractive();at(141000);powerButton();advance(150000);
- assert(!requestCount&&resumeCount==1&&!sgSleepRetryActive());sgNoteExternalDeviceNodeChange();assert(!timerDue);
- pass("physical button cancels pending USB4 retry and recovers exact lease");
- reset(true);sleepIntent();at(140000);resumeAutomatic();g_sgLastPowerButtonWakeEventFileTime=nowFile+10000;dispatch();
- assert(!requestCount&&!sgSleepRetryActive()&&resumeCount==1);
- pass("callback-side button evidence wins even before UI message dispatch");
- reset();sleepIntent();at(140000);resumeAutomatic();int beganLong=beginCount;
- handle506(1,epoch+9000*10000ULL);assert(beginCount==beganLong&&sgSleepRetryActive());dispatch();assert(requestCount==1);
- pass("delayed old 506 cannot rebuild generation or erase eligible scheduled retry");
- reset();sleepIntent();at(140000);powerButton();int b=beginCount;handle506(1,epoch+10000*10000ULL);
- assert(!g_sgLastPowerButtonSleepIntentFileTime.load()&&beginCount==b);sgNoteExternalDeviceNodeChange();assert(!timerDue);
- pass("stale 506 after button wake cannot re-arm sleep guard");
- reset();sleepIntent();at(140000);resumeAutomatic();handle507(2,5);dispatch();assert(requestCount==1);assert(confirmRetrySuspend());
- at(143000);handle506(3,g_sgInternalSleepRequest.dispatchFileTime);assert(beginCount==0);
- at(170000);resumeAutomatic();dispatch();assert(requestCount==2);
- pass("successful re-sleep retains original eligible intent; internal 506 stays internal");
- reset();sleepIntent();g_sgTask={};g_sgRepairEligible=false;g_powerLifecycle=PowerLifecycle::Ready;
- at(140000);resumeAutomatic();dispatch();assert(requestCount==1&&g_sgTask.generation==generation);
- pass("UI/PID lifecycle already Ready does not lose eligible protected sleep intent");
+ pass("reported non-power-button reasons repair after 120 seconds, not an AMD-only whitelist");
+ reset();sleepIntent();genuineButtonIntent();at(140000);deliverOriginalExit(-1);
+ assert(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests());
+ pass("missing original wake reason cannot authorize re-sleep");
+ verifyObservedWakeCancellation();
+ reset();sleepIntent();genuineButtonIntent();const auto chainIntent=g_sgLastPowerButtonSleepIntentFileTime.load();
+ at(140000);resumeAutomatic();deliverOriginalExit();dispatch();assert(requestCount==1);
+ const auto firstRetryStamp=g_sgInternalSleepRequest.dispatchFileTime;assert(firstRetryStamp>chainIntent);
+ at(nowTick+1);assert(confirmRetrySuspend(true));const auto originalInternalEntry=nowFile;const auto beforeInternal=beginCount;
+ at(143000);g_sgLastKernel506EventFileTime=originalInternalEntry;g_sgLastKernel506Reason=3;handle506(3,originalInternalEntry);
+ assert(beginCount==beforeInternal&&g_sgLastPowerButtonSleepIntentFileTime.load()==chainIntent);
+ at(270000);resumeAutomatic();assert(!timerDue&&requestCount==1);
+ deliverOriginalExit();assert(timerDue);dispatch();assert(requestCount==2&&g_sgAutomaticSleepBudget.requests()==2);
+ pass("successful re-sleep retains original eligible intent; internal 506 stays internal and broadcast alone cannot repeat");
+ g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+ reset();sleepIntent();genuineButtonIntent();g_sgTask={};g_sgRepairEligible=false;g_powerLifecycle=PowerLifecycle::Ready;
+ at(140000);resumeAutomatic();assert(!timerDue&&!requestCount);
+ deliverOriginalExit();assert(timerDue);dispatch();assert(requestCount==1&&g_sgTask.generation==generation);
+ pass("UI/PID lifecycle already Ready does not lose eligible protected sleep intent when original 507 arrives");
  reset(true);sleepIntent();g_sgResleepEnabled=false;at(140000);resumeInteractive();assert(!timerDue&&resumeCount==1);
  pass("disabled button leaves normal interactive wake unchanged");
- reset(true);sleepIntent();at(140000);resumeAutomatic();g_sgResleepEnabled=false;dispatch();assert(!requestCount&&resumeCount==1);
- pass("disabling during classification cancels without sleeping");
+ reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();assert(!timerDue&&!requestCount);
+ deliverOriginalExit();assert(timerDue&&sgSleepRetryActive()&&frozen);
+ g_sgResleepEnabled=false;dispatch();assert(!requestCount&&!timerDue&&resumeCount==1);
+ pass("disabling after classified non-user exit cancels scheduled retry without sleeping");
  reset();g_sgTask.mode=SgSleepMode::S4;sgArmNonUserWakeGuard("s4");resumeAutomatic();assert(!timerDue&&!requestCount);
  pass("hibernate is excluded");
- reset(true);sleepIntent();at(140000);resumeAutomatic();handle507(2,5);requestAccepted=false;dispatch();dispatch();dispatch();
+ reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();deliverOriginalExit();requestAccepted=false;dispatch();dispatch();dispatch();
  assert(requestCount==3&&!timerDue&&!sgSleepRetryActive()&&resumeCount==1&&!g_sgLastPowerButtonSleepIntentFileTime.load());
  sgNoteExternalDeviceNodeChange();assert(!timerDue);pass("three rejected API requests stop and recover, no endless retry");
  reset();sleepIntent();nowFile=epoch;ULONGLONG age=1;assert(!sgExternalDeviceWakeIntentAge(age)&&age==0);
@@ -1538,9 +1683,9 @@ int main(int argc,char** argv){
  reset();handle506(1,epoch+10000*10000ULL);g_sgLastKernel506Reason=1;g_sgRetryEntryFailure=false;at(11000);handle507(2,7);
  assert(!timerDue&&!requestCount);
  pass("non-user toggle cannot bypass 120 seconds when entry-failure retry is disabled");
- reset();g_sgRetryEntryFailure=false;sleepIntent();at(140000);handle507(2,5);dispatch();assert(requestCount==1);
+ reset();g_sgRetryEntryFailure=false;sleepIntent();genuineButtonIntent();at(140000);deliverOriginalExit();dispatch();assert(requestCount==1);
  pass("eligible non-user wake repair is independent of entry-failure toggle");
- reset();handle506(1,epoch+10000*10000ULL);g_sgLastKernel506Reason=1;at(11000);handle507(2,7);
+ reset();genuineButtonIntent();at(11000);handle507(2,7);
  assert(g_sgTask.retryKind==SgRetryKind::EntryFailure);pass("separate rapid S0 entry-failure feature remains unchanged");
  for(auto target:{ymcc::sleeprequest::Mode::Sleep,ymcc::sleeprequest::Mode::Hibernate}){
   reset(true);sleepIntent();assert(g_sgAutomaticSleepBudget.consume());g_sgAutomaticSleepTarget=target;at(140000);resumeAutomatic();
@@ -1630,13 +1775,16 @@ int main(int argc,char** argv){
  assert(!g_sgLatestUserSleepEntryFileTime.load());
  pass("non-user reasons, missing original time and future events never create a callback origin");
  reset();const auto callbackFirst=nowFile;sgRememberKernelSleepEntry(1,callbackFirst);at(nowTick+1);const auto callbackSecond=nowFile;
- sgRememberKernelSleepEntry(3,callbackSecond);sgRememberKernelSleepEntry(1,callbackFirst);sgRememberKernelSleepEntry(28,nowFile);
+ sgRememberKernelSleepEntry(3,callbackSecond);sgRememberKernelSleepEntry(28,nowFile);
+ assert(g_sgLatestUserSleepEntryFileTime.load()==callbackFirst);
+ sgRememberKernelSleepEntry(1,callbackSecond);sgRememberKernelSleepEntry(1,callbackFirst);
  assert(g_sgLatestUserSleepEntryFileTime.load()==callbackSecond);
  sgNoteExternalDeviceNodeChange();sgNoteExternalDeviceAcDcChange();assert(!g_sgLastPowerButtonSleepIntentFileTime.load()&&!requestCount&&!timerDue);
  pass("callback watermark is monotonic event data only; awake USB activity cannot arm sleep");
  reset();const auto lateOriginal=nowFile;sgRememberKernelSleepEntry(1,lateOriginal);at(nowTick+658615);sleepIntent();
  assert(g_sgLastPowerButtonSleepIntentFileTime.load()==lateOriginal);
- at(nowTick+182);resumeAutomatic();dispatch();assert(requestCount==1);
+ at(nowTick+182);resumeAutomatic();assert(!timerDue&&!requestCount);
+ handle507(2,5);assert(timerDue);dispatch();assert(requestCount==1);
  pass("delayed suspend GUI handling inherits original506 age instead of182ms");
  reset();const auto closedEntry=nowFile;sgRememberKernelSleepEntry(1,closedEntry);at(nowTick+1);sgClearUnexpectedWake("closed-cycle",true);
  at(nowTick+1000);sleepIntent();assert(g_sgLastPowerButtonSleepIntentFileTime.load()==nowFile&&g_sgLastPowerButtonSleepIntentFileTime.load()!=closedEntry);
@@ -1672,37 +1820,42 @@ int main(int argc,char** argv){
 
  reset();const auto callbackAfterGui=nowFile;at(nowTick+658615);sleepIntent();
  assert(g_sgLastPowerButtonSleepIntentFileTime.load()==nowFile);sgRememberKernelSleepEntry(1,callbackAfterGui);
- at(nowTick+182);resumeAutomatic();dispatch();assert(requestCount==1);
+ at(nowTick+182);resumeAutomatic();assert(!timerDue&&!requestCount);
+ handle507(2,5);assert(timerDue);dispatch();assert(requestCount==1);
  pass("a506callback after suspend GUI handling is reconciled before the120-second wake decision");
 
- reset();sleepIntent();const auto frozenTick=nowTick;const auto frozenOrigin=nowFile;
+ reset();sleepIntent();genuineButtonIntent();const auto frozenTick=nowTick;const auto frozenOrigin=nowFile;
  nowFile+=658419ULL*10000;g_sgLastKernel507EventFileTime=nowFile;ULONGLONG absoluteAgeMs=0;
  assert(sgExternalDeviceWakeIntentAge(absoluteAgeMs)&&absoluteAgeMs==658419&&nowTick==frozenTick&&!timerDue&&!requestCount);
  assert(g_sgLastPowerButtonSleepIntentFileTime.load()==frozenOrigin);
  pass("sleep duration follows absolute event times without any timer callback during sleep");
- reset();sleepIntent();const auto shortOrigin=nowFile;at(nowTick+200000);
+ reset();sleepIntent();genuineButtonIntent();const auto shortOrigin=nowFile;at(nowTick+200000);
  g_sgLastKernel507EventFileTime=shortOrigin+99000ULL*10000;ULONGLONG shortAgeMs=0;
  assert(!sgExternalDeviceWakeIntentAge(shortAgeMs)&&shortAgeMs==99000);resumeAutomatic();
+ assert(!requestCount&&!timerDue);handle507(2,5);
  assert(!requestCount&&!timerDue&&!g_sgLastPowerButtonSleepIntentFileTime.load());
  pass("a99-second sleep stays short when its wake callback arrives after200seconds");
- reset();sleepIntent();const auto lateWakeOrigin=nowFile;at(nowTick+140000);resumeAutomatic();assert(timerDue);
- g_sgLastKernel507EventFileTime=lateWakeOrigin+99000ULL*10000;dispatch();
- assert(!requestCount&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests());
- pass("late original507time cancels a tentative retry before any request or budget charge");
- reset();sleepIntent();g_sgLastKernel507EventFileTime=nowFile-1;at(nowTick+130000);ULONGLONG oldWakeAgeMs=0;
+ reset();sleepIntent();genuineButtonIntent();const auto lateWakeOrigin=nowFile;at(nowTick+140000);resumeAutomatic();
+ assert(!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests());
+ g_sgLastKernel507EventFileTime=lateWakeOrigin+99000ULL*10000;handle507(2,5);
+ assert(!timerDue&&!requestCount&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests());
+ pass("unclassified broadcast does not schedule retry; late short 507 spends no budget");
+ reset();sleepIntent();genuineButtonIntent();g_sgLastKernel507EventFileTime=nowFile-1;at(nowTick+130000);ULONGLONG oldWakeAgeMs=0;
  assert(sgExternalDeviceWakeIntentAge(oldWakeAgeMs)&&oldWakeAgeMs==130000);
  pass("a507from before the current sleep intent cannot shorten the current standby age");
- reset();sleepIntent();at(nowTick+130000);g_sgLastKernel507EventFileTime=nowFile+1;ULONGLONG futureWakeAgeMs=0;
- assert(sgExternalDeviceWakeIntentAge(futureWakeAgeMs)&&futureWakeAgeMs==130000);
+ reset();sleepIntent();genuineButtonIntent();at(nowTick+130000);g_sgLastKernel507EventFileTime=nowFile+1;ULONGLONG futureWakeAgeMs=0;
+ assert(!sgExternalDeviceWakeIntentAge(futureWakeAgeMs)&&futureWakeAgeMs==0);
+ resumeAutomatic();handle507(2,5);assert(!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests());
  pass("a future507timestamp is not accepted as this cycle's wake endpoint");
  for(const auto elapsed:{119999ULL,120000ULL}){
-  reset();sleepIntent();const auto origin=nowFile;at(nowTick+300000);
+  reset();sleepIntent();genuineButtonIntent();const auto origin=nowFile;at(nowTick+300000);
   g_sgLastKernel507EventFileTime=origin+elapsed*10000;ULONGLONG boundaryAgeMs=0;
   assert(sgExternalDeviceWakeIntentAge(boundaryAgeMs)==(elapsed==120000)&&boundaryAgeMs==elapsed);
  }
  pass("the120-second policy boundary uses original wake time even with delayed collection");
 
- reset();sleepIntent();at(nowTick+130000);resumeAutomatic();assert(timerDue);
+ reset();sleepIntent();genuineButtonIntent();at(nowTick+130000);resumeAutomatic();assert(!timerDue&&!requestCount);
+ deliverOriginalExit();assert(timerDue);
  at(timerDue+2000);const auto delayedDispatchTick=nowTick;const auto delayedDispatchFileTime=nowFile;dispatch();
  assert(requestCount==1&&nowTick==delayedDispatchTick&&nowFile==delayedDispatchFileTime);
  pass("a delayed timer message never rewinds the current time to its scheduled deadline");
@@ -1825,7 +1978,7 @@ assert vs.is_file(), 'MSVC environment not found'
 exe = out / 'sleep_non_user_wake_native_selftest.exe'
 obj = out / 'sleep_non_user_wake_native_selftest.obj'
 fixtures = [repo / 'tools/fixtures/sleep_non_user_wake' / name for name in
-            ['amd_usb4_failure.json', 'intel_usb4_failure.json', 'amd_power_button_wake.json', 'g3e_usb4_delayed_entry.json','win5_mouse_entry_failure.json']]
+            ['win5_mouse_entry_failure.json']]
 cmd = out / 'run-native-selftest.cmd'
 toolchain_js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
 toolchain=subprocess.run(['node','--input-type=module','-e',toolchain_js,str(vs)],cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',check=True).stdout
@@ -1836,13 +1989,23 @@ cmd_text = (toolchain + f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 /D_CRT_SECU
                f'"{exe}" ' + ' '.join(f'"{p}"' for p in fixtures) + '\r\n')
 if args.classic_capability_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --s3\r\nif not "%errorlevel%"=="0" exit /b %errorlevel%\r\n"{exe}" --caps-unknown\r\n'
+elif args.retry_entry_authority_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --retry-entry-authority-only\r\n'
+elif args.mixed_retry_budget_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --mixed-retry-budget-only\r\n'
+elif args.observed_wake_cancellation_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --observed-wake-cancellation-only\r\n'
+elif args.wake_age_boundary_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --wake-age-boundary-only\r\n'
+elif args.retry_budget_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --retry-budget-only\r\n'
 elif args.device_wake_evidence_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --device-wake-evidence-only\r\n'
 elif args.broadcast_consumer_only:
     cases = [args.broadcast_consumer_case] if args.broadcast_consumer_case else ["normal","journal","capture","device-log","focus","radial","steam-close","steam-interactive","focus-observation","msi-observation","msi-completion","failure-log","suspend-prepare","argument-allocation","common-normal","common-entry-allocation","common-entry-log","common-keep-journal-allocation","common-input-release","common-input-reset","common-input-rescan","common-handheld","common-resuming","common-notification-allocation","common-msi-observation","common-diagnostic-double","common-retry-automatic","common-duplicate-automatic","common-duplicate-interactive","common-native-queue-normal","common-native-queue-entry-allocation","common-native-queue-keep-allocation","common-native-queue-allocation-fails", "ordered-delayed-automatic-after-critical", "ordered-delayed-interactive-after-critical", "ordered-delayed-wake-new-suspend"]
     if not args.broadcast_consumer_case:
         cases.append('ordered-distinct-wakes-with-window-backlog')
-        cases.append('classic-fallback-stale-interactive')
+        cases.extend(['classic-fallback-stale-interactive','receipt-time-provenance'])
     if args.broadcast_consumer_family:
         cases = broadcast_families[args.broadcast_consumer_family]
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + ''.join(f'"{exe}" {case}\r\nif not "%errorlevel%"=="0" exit /b %errorlevel%\r\n' for case in cases)
@@ -1861,7 +2024,16 @@ elif args.interrupted_entry_only:
 elif args.suspend_admission_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --suspend-admission-only\r\n'
 cmd.write_text(cmd_text, encoding='ascii')
-result = subprocess.run(['cmd.exe', '/d', '/c', str(cmd)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+if args.resume_classification_only:
+    # The standalone classifier reads these relative paths; default field
+    # acceptance instead embeds the same inputs in its joined sender run.
+    for name in ('amd_usb4_failure.json','intel_usb4_failure.json','amd_power_button_wake.json'):
+        relative=Path('tools/fixtures/sleep_non_user_wake')/name
+        staged=out/relative
+        staged.parent.mkdir(parents=True,exist_ok=True)
+        with staged.open('xb') as stream:
+            stream.write((repo/relative).read_bytes())
+result = subprocess.run(['cmd.exe', '/d', '/c', str(cmd)], cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 (out / 'native-selftest.log').write_bytes(result.stdout)
 print(result.stdout.decode('utf-8', errors='replace'))
 if args.classic_capability_only and result.returncode == 0:
@@ -1871,4 +2043,12 @@ if args.classic_capability_only and result.returncode == 0:
         binary.unlink()
         removed.append({'name': binary.name, 'bytes': size})
     print(json.dumps({'removedBuildFiles': removed}))
+if not any(getattr(args,option.dest) for option in selection._group_actions):
+    # The four field-order archives need the actual held coordinator and sender.
+    # Keep both test legs in this run's scope, including explicitly retained runs.
+    joined=subprocess.run([sys.executable,'-B',str(Path(__file__).resolve()),'--source',str(args.source.resolve()),
+        '--output',str(out/'field-orders'),'--resume-classification-sender-only','--resume-sender-case','archived-field-orders'],
+        cwd=repo)
+    print(json.dumps({'legacyDirectedExit':result.returncode,'joinedFieldExit':joined.returncode}),flush=True)
+    raise SystemExit(result.returncode or joined.returncode)
 raise SystemExit(result.returncode)

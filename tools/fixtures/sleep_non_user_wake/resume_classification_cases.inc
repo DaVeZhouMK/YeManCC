@@ -2,7 +2,7 @@ std::vector<std::string> resumeCases;
 void check(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 void passed(const std::string& name){resumeCases.push_back(name);std::cout<<"PASS "<<name<<"\n";}
 void drainActualWake(){unsigned count=0;while(!actualWakeQueue.empty()){check(++count<20,"bounded actual queue");auto item=actualWakeQueue.front();actualWakeQueue.erase(actualWakeQueue.begin());consumeActualWake(item);}}
-void baseCycle(bool pid,bool nonUser){
+void baseCycle(bool pid,bool nonUser,bool admitSuspend=true){
  reset(pid);sgResetKernelPowerIntervalObservations();actualWakeQueue.clear();classificationTimerDue=timeoutTimerDue=0;
  g_lastSuspendNotifyTick=g_lastSuspendReceiptTick=0;
  g_sgLastModernStandbyIntentTick=0;g_sgSleepQueryGateClosed=g_sgSleepQueryOwnsGeneration=false;g_sgSleepQueryGeneration=0;
@@ -27,11 +27,68 @@ void baseCycle(bool pid,bool nonUser){
  g_sgResumeClassification.origin=g_sgResumeClassification.attemptTick=g_sgResumeClassification.firstReceiptTick=g_sgResumeClassification.deadlineTick=g_sgResumeClassification.interactiveReceiptTick=0;
 #endif
  sgObserveEntryFailureDisplay(0,"field-session-off");
- handleSuspendAdmission();g_sgPauseWorkCompletedGeneration=generation;
+ if(admitSuspend){handleSuspendAdmission();g_sgPauseWorkCompletedGeneration=generation;}
  g_sgInSuspend=frozen;g_sgGameActuallySuspended=frozen;
 }
 void originalEntry(ULONGLONG original){
  sgRememberKernelSleepEntry(1,original);g_sgLastKernel506Reason=1;g_sgLastKernel506EventFileTime=original;
+}
+void inputWithoutPhysicalButtonCannotSupplyRetryOrigin(){
+ baseCycle(false,true,false);g_sgRetryEntryFailure=false;g_sgRetrySleepTimeout=false;
+ const auto entry=nowFile;
+ sgRememberKernelSleepEntry(3,entry);
+ g_sgLastKernel506Reason=3;g_sgLastKernel506EventFileTime=entry;g_sgLatestSleepEntryFileTime=entry;
+ handle506(3,entry);
+ at(nowTick+130000);
+ ULONGLONG age=0;
+ check(g_sgLastPowerButtonSleepIntentFileTime.load()!=entry && sgSleepTriggerOrigin(nowFile)!=entry &&
+       !sgExternalDeviceWakeIntentAgeAt(age,nowFile),"unconfirmed 506 reason 3 supplied physical button retry authority");
+ check(!requestCount&&!g_sgAutomaticSleepBudget.requests(),"unconfirmed 506 spent sleep budget");
+ baseCycle(false,true,false);g_sgRetryEntryFailure=false;g_sgRetrySleepTimeout=false;
+ const auto button=nowFile;
+ originalEntry(button);g_sgLatestSleepEntryFileTime=button;handle506(1,button);
+ at(nowTick+1000);const auto other=nowFile;
+ sgRememberKernelSleepEntry(3,other);
+ g_sgLastKernel506Reason=3;g_sgLastKernel506EventFileTime=other;g_sgLatestSleepEntryFileTime=other;
+ handle506(3,other);at(nowTick+130000);
+ check(g_sgLatestUserSleepEntryFileTime.load()==button && !sgExternalDeviceWakeIntentAgeAt(age,nowFile),
+       "new nonbutton 506 borrowed the preceding physical intent age");
+ passed("506-reason3-cannot-create-physical-button-retry");
+}
+void suspendOnlyCannotQualifyNonUserRetry(){
+ baseCycle(false,true);g_sgRetryEntryFailure=false;g_sgRetrySleepTimeout=false;
+ const auto provisional=g_sgLastPowerButtonSleepIntentFileTime.load();
+ check(provisional && !g_sgLatestUserSleepEntryFileTime.load(),"fixture did not establish a provisional Suspend origin");
+ at(nowTick+130000);const auto exit=nowFile;
+ g_sgLastKernel507EventFileTime=exit;
+ ULONGLONG age=0;
+ check(!sgExternalDeviceWakeIntentAgeAt(age,exit),"standalone 507 used a Suspend receipt as a physical-button origin");
+ handle507Native(5,exit);resumeAutomatic();resumeInteractive();drainActualWake();
+ check(!g_sgAutomaticSleepBudget.requests()&&!requestCount,"Suspend-only non-user wake requested automatic sleep");
+ // Reason 3 after a generic Suspend is still not physical input, even
+ // for the separate short EntryFailure retry path with a genuine 507.
+ for(const int reason:{7,8})for(const int source:{0,1,2}){
+  baseCycle(false,false);g_sgRetryEntryFailure=true;g_sgRetrySleepTimeout=false;
+  const auto provisional=g_sgLastPowerButtonSleepIntentFileTime.load();
+  check(provisional!=0&&!g_sgLatestUserSleepEntryFileTime.load(),
+        "short failure fixture lost its provisional origin");
+  if(source){originalEntry(provisional);g_sgLatestSleepEntryFileTime=provisional;handle506(1,provisional);}
+  at(nowTick+1000);
+  if(source!=2){
+   g_sgLastKernel506Reason=3;g_sgLastKernel506EventFileTime=nowFile;g_sgLatestSleepEntryFileTime=nowFile;
+   handle506(3,nowFile);
+   sgObserveEntryFailureDisplay(1,"short-failure-nonbutton-display-relit");
+  }
+  at(nowTick+1000);handle507Native(reason,nowFile);drainActualWake();
+  if(source==2){
+   check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure&&timerDue,
+         "matching original 506 no longer authorizes short EntryFailure");
+  }else{
+   check(!sgSleepRetryActive()&&!g_monitorEntryFailureTimerArmed&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+         "unowned 506 Reason 3 borrowed a provisional or displaced physical origin for EntryFailure");
+  }
+ }
+ passed("standalone-507-cannot-borrow-suspend-origin");
 }
 void queued506AcrossS4Ingress(){
  reset();
@@ -72,6 +129,179 @@ void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0){
  check(requestCount==0&&timerDue,"classification must use original scheduled retry");
  dispatch();check(requestCount==1,"actual retry dispatch missing");
  passed(std::string("field-pbt-late506-507/nonUser=")+(nonUser?"on":"off")+"/pid="+(pid?"yes":"no")+"/order="+std::to_string(order)+(durationUs?"/durationUs="+std::to_string(durationUs):""));
+}
+// Model the AMD USB4 receipt order in the actual coordinator, rather than
+// asking the legacy extraction (hardwired to no hold) to stand in for it.
+// The long and short durations exercise policy, not physical residency.
+void usb4InteractiveBeforeOriginalExit(bool shortSleep,bool buttonDuringGrace){
+ baseCycle(true,true);const auto gen=generation,origin=nowFile;
+ originalEntry(origin);handle506(1,origin);
+ at(nowTick+(shortSleep?119999:120000));const auto exit=nowFile;
+ resumeAutomatic();drainActualWake();at(nowTick+37);resumeInteractive();drainActualWake();
+ sgNoteExternalDeviceNodeChange();sgNoteExternalDeviceAcDcChange();
+ check(generation==gen&&frozen&&sgResumeClassificationHeld(gen)&&!requestCount&&!timerDue&&
+       g_sgLastPowerButtonSleepIntentFileTime.load()==origin,
+       "USB4 broadcasts must retain the original lease/intent without scheduling a request");
+ at(nowTick+1280);g_sgLastKernel507EventFileTime=exit;handle507Native(5,exit);
+ if(shortSleep){
+  check(!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+        "USB4 short original exit was promoted by delivery time");
+  const auto deadline=classificationTimerDue;check(deadline>=nowTick,"short USB4 missing terminal deadline");
+  at(deadline);sgResumeClassificationTick();drainActualWake();
+  check(!frozen&&resumeCount==1&&!requestCount,"short USB4 did not return original lease without retry");
+ }else{
+  check(timerDue>nowTick&&sgSleepRetryActive()&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+        "USB4 long original exit failed to defer its one eligible request");
+  if(buttonDuringGrace){
+   at(nowTick+1);g_sgLastPowerButtonWakeEventFileTime=nowFile;
+   sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,nowFile);
+  }
+  dispatch();drainActualWake();
+  if(buttonDuringGrace){
+   check(!requestCount&&!g_sgAutomaticSleepBudget.requests()&&!sgSleepRetryActive()&&!frozen&&resumeCount==1,
+         "USB4 callback-side button did not veto the pending request and return the lease");
+  }else{
+   check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1&&frozen,
+         "USB4 classified exit did not submit exactly one request with its original lease");
+  }
+ }
+ passed(shortSleep?"usb4-interactive-before-507/short":
+        buttonDuringGrace?"usb4-interactive-before-507/button-in-grace":"usb4-interactive-before-507/long");
+}
+// Keep recorded delivery times separate from the (second-resolution) original
+// event stamps. These archives have no timeout-success or physical PID evidence;
+// replay only the non-user-wake feature, with the independent 240s option off.
+void archivedUsb4Timeline(const char* name,bool shortenSecondSleep=false,bool wakeBeforeBroadcast=false,bool missingSecondEntry=false,bool missingSecondSuspend=false,bool internalReason3=false){
+ const auto path=std::string("tools/fixtures/sleep_non_user_wake/")+name+".json";
+ std::ifstream file(path);check(bool(file),"archived USB4 fixture could not be opened");
+ json fixture;file>>fixture;
+ const auto expected=fixture.at("expectedWakeCycles").get<int>()-((shortenSecondSleep||missingSecondEntry||missingSecondSuspend)?1:0);
+ baseCycle(false,true,false);g_sgRetryEntryFailure=false;g_sgRetrySleepTimeout=false;
+ const auto advanceReplay=[&](ULONGLONG until){
+  unsigned steps=0;
+  while(true){
+   ULONGLONG due=0;
+   for(const auto timer:{timerDue,classificationTimerDue,monitorTimerDue})
+    if(timer&&timer<until&&(!due||timer<due))due=timer;
+   if(!due)break;
+   check(++steps<=32,"archived USB4 replay timer did not settle");
+   at((std::max)(nowTick,due));
+   if(due==classificationTimerDue)sgResumeClassificationTick();
+   else if(due==monitorTimerDue)sgMonitorEntryFailureTick();
+   else dispatch();
+   drainActualWake();
+  }
+  at(until);
+ };
+ unsigned events=0,exits=0,suspends=0;int allowed=0;
+ ULONGLONG lastEntry=0;
+ auto timeline=fixture.at("events");
+ if(missingSecondEntry){
+  const auto end=std::remove_if(timeline.begin(),timeline.end(),[](const auto& row){
+   return row.value("id",0)==506&&row.value("eventAtMs",0)==4060000;
+  });
+  check(end!=timeline.end(),"fixture is missing the expected second entry to remove");
+  timeline.erase(end,timeline.end());
+ }
+ if(missingSecondSuspend){
+  const auto end=std::remove_if(timeline.begin(),timeline.end(),[](const auto& row){
+   return row.value("code",0)==PBT_APMSUSPEND&&row.value("atMs",0)==4060195;
+  });
+  check(end!=timeline.end(),"fixture is missing the expected second Suspend to remove");
+  timeline.erase(end,timeline.end());
+ }
+ if(wakeBeforeBroadcast){
+  for(auto& row:timeline)
+   if(row.value("id",0)==507&&row.value("eventAtMs",0)==4701000)row["atMs"]=4701801;
+   else if(row.value("kind",std::string{})=="broadcast"&&row.at("atMs").get<ULONGLONG>()>=4701801)
+    row["atMs"]=row.at("atMs").get<ULONGLONG>()+100;
+  std::stable_sort(timeline.begin(),timeline.end(),[](const auto& a,const auto& b){return a.at("atMs")<b.at("atMs");});
+ }
+ for(const auto& row:timeline){
+  auto delivery=row.at("atMs").get<ULONGLONG>();
+  // Boundary counterfactuals shorten the second interval, not the gap
+  // between the real timestamps and the delivery except for changed order.
+  if((shortenSecondSleep||wakeBeforeBroadcast)&&delivery>=4701801)delivery-=521801;
+  check(delivery>=nowTick,"archived USB4 deliveries are not monotonic");
+  advanceReplay(delivery);
+  check(requestCount<=allowed,"archived USB4 requested sleep before eligible original evidence");
+  const auto kind=row.at("kind").get<std::string>();
+  if(kind=="broadcast"){
+   const auto code=row.at("code").get<int>();
+   if(code==PBT_APMSUSPEND){handleSuspendAdmission();g_sgPauseWorkCompletedGeneration=generation;++suspends;}
+   else if(code==PBT_APMRESUMEAUTOMATIC)resumeAutomatic();
+   else if(code==PBT_APMRESUMESUSPEND)resumeInteractive();
+   else check(false,"unrecognized archived USB4 broadcast");
+  }else if(kind=="kernel"){
+   const auto id=row.at("id").get<int>();auto reason=row.at("reason").get<int>();
+   auto eventMs=row.at("eventAtMs").get<ULONGLONG>();
+   if((shortenSecondSleep||wakeBeforeBroadcast)&&eventMs==4701000)
+    eventMs=shortenSecondSleep?4179999:4180000;
+   check(eventMs<=delivery,"archived original USB4 event is in the future");
+   const auto stamp=epoch+eventMs*10000ULL;
+   if(id==506){
+    check(reason==1,"archived entry is not a power-button observation");
+    if(internalReason3&&eventMs==4060000)reason=3;
+    lastEntry=stamp;g_sgLatestSleepEntryFileTime=stamp;
+    sgRememberKernelSleepEntry(reason,stamp);g_sgLastKernel506Reason=reason;g_sgLastKernel506EventFileTime=stamp;
+    handle506(reason,stamp);
+    if(reason==3)check(g_sgLatestUserSleepEntryFileTime.load()!=stamp &&
+                      g_sgLastPowerButtonSleepIntentFileTime.load()==epoch+9000*10000ULL,
+                      "owned reason3 changed the original physical button anchor");
+   }else{
+    check(id==507&&lastEntry&&stamp>=lastEntry&&(reason==5||reason==1),"invalid archived USB4 exit");
+    ++exits;
+    g_sgLastKernel507EventFileTime=stamp;
+    if(reason==1){
+     g_sgLastPowerButtonWakeEventFileTime=stamp;
+     sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,stamp);
+    }else if(!((missingSecondEntry||missingSecondSuspend)&&exits==2)&&(stamp-lastEntry)/10000ULL>=120000){++allowed;}
+    if(missingSecondSuspend&&exits==2){
+     ULONGLONG age=0;
+     check(g_sgInternalSleepRequest.kind==SgRetryKind::UnexpectedWake,"missing-Suspend control must still own its internal request");
+     check(!sgExternalDeviceWakeIntentAgeAt(age,stamp),"internal exit borrowed old physical-intent age without its own Suspend");
+    }
+    handle507Native(reason,stamp);
+   }
+  }else if(kind=="device")sgNoteExternalDeviceNodeChange();
+  else if(kind=="acdc")sgNoteExternalDeviceAcDcChange();
+  else check(false,"unrecognized archived USB4 event");
+  ++events;drainActualWake();
+ }
+ advanceReplay(nowTick+10000);
+ check(!timeoutTimerDue,"independent timeout unexpectedly entered non-user replay");
+ std::cout<<"ARCHIVED_USB4 "<<json({{"fixture",name},{"rows",events},{"suspends",suspends},{"exits",exits},
+     {"eligibleOriginalExits",allowed},{"expectedRequests",expected},{"modeledRequests",requestCount},
+     {"resumeClassHeld",sgResumeClassificationHeld(generation)},{"shortenSecondSleep",shortenSecondSleep},{"wakeBeforeBroadcast",wakeBeforeBroadcast},{"missingSecondEntry",missingSecondEntry},{"missingSecondSuspend",missingSecondSuspend},{"internalReason3",internalReason3},{"osSleep",false}}).dump()<<"\n";
+ if(requestCount!=expected){
+  const auto first=facts.size()>25?facts.end()-25:facts.begin();
+  std::cerr<<"ARCHIVED_USB4_TAIL "<<json(std::vector<std::pair<std::string,json>>(first,facts.end())).dump()<<"\n";
+ }
+ check(requestCount==expected&&allowed==expected,"archived USB4 request count differs from original contract");
+ passed(std::string("archived-usb4/")+name+(internalReason3?(wakeBeforeBroadcast?"/internal-reason3-507-first":"/internal-reason3-broadcast-first"):missingSecondSuspend?"/missing-second-suspend":missingSecondEntry?"/missing-second-506":
+        wakeBeforeBroadcast?(shortenSecondSleep?"/short-second-507-first":"/boundary-second-507-first"):
+        shortenSecondSleep?"/short-second-cycle":""));
+}
+void standaloneNonUserWakeExpiry(bool original,bool replaceEntry){
+ baseCycle(true,true);g_sgRetryEntryFailure=false;g_sgRetrySleepTimeout=false;
+ const auto origin=nowFile,gen=generation;
+ if(original){originalEntry(origin);handle506(1,origin);}
+ at(nowTick+130000);resumeAutomatic();drainActualWake();
+ const auto deadline=classificationTimerDue;
+ check((deadline!=0)==original,"standalone non-user observation used missing entry or lost original entry");
+ at(nowTick+1);
+ if(replaceEntry){g_sgLatestSleepEntryFileTime=nowFile;originalEntry(nowFile);}
+ resumeInteractive();drainActualWake();
+ if(original&&!replaceEntry){
+  check(classificationTimerDue==deadline&&frozen&&sgResumeClassificationHeld(gen),
+        "duplicate standalone broadcast extended its original classification deadline");
+  at(deadline);sgResumeClassificationTick();drainActualWake();
+ }
+ check(!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests()&&!classificationTimerDue&&
+       !monitorTimerDue&&!sgResumeEntryObservationPresent(gen)&&!frozen&&resumeCount==1,
+       "standalone classification did not return the lease without retry when evidence absent or superseded");
+ passed(!original?"standalone-non-user-rejects-fallback-origin":
+        replaceEntry?"standalone-non-user-newer-entry-veto":"standalone-non-user-no-507-expires-on-first-deadline");
 }
 // CURRENT_COORDINATOR_CONTROLS
 void noEvidence(bool interactive){
@@ -837,6 +1067,16 @@ int main(int argc,char** argv){try{
   passed(argv[1]);
  }else{
   for(bool nonUser:{false,true})for(bool pid:{false,true})for(int order:{0,1,2})fieldScenario(nonUser,pid,order);
+  usb4InteractiveBeforeOriginalExit(false,false);usb4InteractiveBeforeOriginalExit(false,true);usb4InteractiveBeforeOriginalExit(true,false);
+  for(const char* archive:{"amd_usb4_failure","intel_usb4_failure","amd_power_button_wake"})archivedUsb4Timeline(archive);
+  archivedUsb4Timeline("amd_usb4_failure",true);archivedUsb4Timeline("amd_usb4_failure",true,true);
+  archivedUsb4Timeline("amd_usb4_failure",false,true);archivedUsb4Timeline("amd_usb4_failure",false,false,true);
+  archivedUsb4Timeline("amd_usb4_failure",false,true,false,true);
+  inputWithoutPhysicalButtonCannotSupplyRetryOrigin();
+  suspendOnlyCannotQualifyNonUserRetry();
+  archivedUsb4Timeline("amd_usb4_failure",false,false,false,false,true);
+  archivedUsb4Timeline("amd_usb4_failure",false,true,false,false,true);
+  standaloneNonUserWakeExpiry(false,false);standaloneNonUserWakeExpiry(true,false);standaloneNonUserWakeExpiry(true,true);
   noEvidence(false);noEvidence(true);displayEvidence();manualBeforeGui();manualDuringPending();
   for(int mode:{0,1,2})windowsHandoff(mode);
   for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);

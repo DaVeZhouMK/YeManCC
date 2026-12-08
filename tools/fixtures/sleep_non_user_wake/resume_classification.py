@@ -218,7 +218,8 @@ def prepare(c):
       'struct SuspendGenerationPort {ULONGLONG load(std::memory_order)const{return generation;}ULONGLONG fetch_add(ULONGLONG value,std::memory_order){const auto old=generation;generation+=value;return old;}} g_powerGeneration;')
     p=p.replace('static bool sgSleepTimeoutSuccessAfter(ULONGLONG intent){return intent&&successfulExit>=intent;}','static bool sgSleepTimeoutSuccessAfter(ULONGLONG);')
     a=p.index('struct {bool active() const {return false;}} g_sgSleepTimeoutWindow;');b=p.index('static void sgAbnormalArm',a)
-    p=p[:a]+'''static bool sgSleepTimeoutCurrent();
+    p=p[:a]+'''static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG);
+static bool sgSleepTimeoutCurrent();
 static void sgSleepTimeoutStop(const char*) noexcept;
 static void sgSleepTimeoutArm(int,ULONGLONG);
 static bool sgSleepTimeoutDispatchPermitted();
@@ -314,8 +315,11 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
         cancel=source[at:source.index('            const bool queryGateWasClosed',at)]
         at=source.index('            if (sgSleepRetryActive()) {',at);o=mask(source).index('{',at)
         retry=source[at:braced(o,mask(source))]
-        f+='\nstatic bool timeoutQueryFailureActiveBranch(){'+cancel+retry+'\nreturn FALSE;}\n'
-        c['timeoutQueryFailureBinding']={'actualCancel':cancel,'actualActiveRetry':retry,'remainingResourceReturnExecuted':False}
+        f+='\nstatic bool timeoutQueryFailureActiveBranch(const ymcc::sleeppower::Dispatch::Receipt& powerReceipt={}){'+cancel+retry+'\nreturn FALSE;}\n'
+        full_open=source.index(anchor)+len(anchor)-1
+        full=source[full_open+1:braced(full_open,mask(source))-1]
+        f+='\nstatic bool timeoutQueryFailureFullBranch(const ymcc::sleeppower::Dispatch::Receipt& powerReceipt){'+full+'\nreturn TRUE;}\n'
+        c['timeoutQueryFailureBinding']={'actualCancel':cancel,'actualActiveRetry':retry,'actualCompleteBranch':full,'remainingResourceReturnExecuted':'explicit full-branch controls only'}
 
     # Execute exact original worker arms; continue retains its loop semantics.
     worker=[]

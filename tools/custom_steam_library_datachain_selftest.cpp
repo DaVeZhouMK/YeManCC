@@ -1378,7 +1378,8 @@ int wmain(int argc,wchar_t** argv) {
                 constexpr uint32_t id = 0xc0000001u;
                 constexpr uint32_t otherId = 0xc0000002u;
                 constexpr uint64_t gameId = (uint64_t{id} << 32) | 0x02000000ull;
-                for (const std::string_view mode : {"commit-and-inverse", "steam-reopened", "completion-fault", "stale-preimage", "launcher-replaced-while-staged"}) {
+                for (const std::string_view mode : {"commit-and-inverse", "steam-reopened", "completion-fault", "stale-preimage", "launcher-replaced-while-staged",
+                    "apply-power-stale", "apply-power-retry", "apply-power-committed", "restore-power-retry", "restore-power-committed"}) {
                     Fixture f(p/toWide(std::string(mode)));
                     const auto originalExe = f.root/L"Game"/L"Game.exe";
                     const auto launcherExe = f.root/L"Runner"/L"Launcher.exe";
@@ -1401,6 +1402,34 @@ int wmain(int argc,wchar_t** argv) {
                         wrapped.exe==quotedSteamPath(launcherExe) && wrapped.startIn==ordinary.startIn,
                         "Launch plan did not bind the original card and launcher");
                     const auto commit = [&]{return commitSteamShortcutLaunchText(f.data,plan,true,ShortcutLifetimeEdit::Apply,plan.beforeSha256);};
+                    if(mode.find("-power-")!=std::string_view::npos){
+                        const bool restore=mode.starts_with("restore"), stale=mode.ends_with("stale"), committed=mode.ends_with("committed");
+                        if(restore)(void)commit();
+                        const auto preimage=readBinaryFile(f.target.path);
+                        WorkerPowerFixture power;power.attach();
+                        bindWorkspaceWritePower(power.permit->publicationKey(),power.image.parent_path());
+                        if(stale)power.owner.revoke();
+                        unsigned moves=0;
+                        selftestMoveFault=[&](const auto&,const auto& to)->DWORD{
+                            if(!to.ends_with(L"shortcuts.vdf"))return ERROR_SUCCESS;
+                            ++moves;power.owner.revoke();
+                            return committed?ERROR_SUCCESS:ERROR_SHARING_VIOLATION;
+                        };
+                        json result;
+                        bool refused=false;
+                        try{result=commitSteamShortcutLaunchText(f.data,plan,true,
+                            restore?ShortcutLifetimeEdit::Restore:ShortcutLifetimeEdit::Apply,sha256(preimage));}
+                        catch(const WorkspaceWritePowerRevoked&){refused=true;}
+                        const auto final=readBinaryFile(f.target.path);
+                        check(moves==(stale?0u:1u)&&!power.permit->current(),"Shortcut transaction missed the revocation boundary");
+                        if(committed)check(!refused&&result.at("committed")==true&&result.at("afterSha256")==sha256(final)&&
+                            final!=preimage&&(!restore||final==before)&&fs::is_regular_file(fs::path(toWide(result.at("receipt").get<std::string>()))),
+                            "Activation lost its durable completion on revocation");
+                        else check(refused&&final==preimage,"Revoked shortcut activation changed the target or retried");
+                        check(pendingJournals(f.root).empty()&&!hasStages(f.root),"Shortcut transaction left intermediate debt");
+                        std::cout<<"PASS launch-text-"<<mode<<"\n";
+                        continue;
+                    }
                     const bool success = mode=="commit-and-inverse";
                     const bool stale = mode=="stale-preimage";
                     bool reached = false;

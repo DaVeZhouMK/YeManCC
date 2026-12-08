@@ -1,0 +1,97 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <string_view>
+static bool retireAtIndexMove=false;
+static unsigned retiredCommits=0;
+static void revoke();
+static BOOL WINAPI fixtureMoveFileExW(LPCWSTR from,LPCWSTR to,DWORD flags){
+    const auto ok=::MoveFileExW(from,to,flags);
+    if(ok&&retireAtIndexMove&&std::wstring_view(to).ends_with(L"\\game-media.json")){
+        retireAtIndexMove=false;++retiredCommits;revoke();
+    }
+    return ok;
+}
+#define MoveFileExW fixtureMoveFileExW
+#include "shared_game_media.h"
+#undef MoveFileExW
+#include "sleep_power_revocation.h"
+#include <iostream>
+using json=ymcc::media::Json;
+namespace fs=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static std::unique_ptr<ymcc::media::Store> store;
+static unsigned storeCalls=0,descriptions=0,checks=0;
+static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;*out=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++storeCalls;return *store;}
+static json describeSharedGameMedia(json entry){++descriptions;entry["url"]="old-publication-port";return entry;}
+static unsigned diagnostics=0; static void deckySidebarDiagnostic(const char*,const json&){++diagnostics;}
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto fail=/* FAIL */;
+static auto begin=/* BEGIN */;
+static auto finish=/* FINISH */;
+static auto claim=/* CLAIM */;
+static auto cancel=/* CANCEL */;
+static json wire(){return json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence});}
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static bool rejected(const auto& work,std::string_view reason){try{work();return false;}catch(const std::exception& e){return e.what()==reason;}}
+static json exact(const json& e){return {{"key",e.at("key")},{"taskId",e.at("taskId")},{"bindingRevision",e.at("bindingRevision").get<uint64_t>()}};}
+static json request(const std::string& cmd,json a){a["powerScope"]=wire();return ingress(cmd,std::move(a));}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)return 2;
+    const fs::path root=argv[1],index=root/L"config"/L"game-media.json";
+    if(fs::exists(root))throw std::runtime_error("fresh root required");
+    store=std::make_unique<ymcc::media::Store>(root);
+    fact.generation=4;fact.suspendSerial=2;fact.observedNotificationSequence=5;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
+    const auto beginArgs=[](unsigned id,char letter){return json{{"appId",id},{"rendererLeaseId",std::string(36,letter)},{"rendererLeaseDeadline",ymcc::media::now()+11000}};};
+    const auto offer=[&](unsigned id,char letter){return begin(request("gameMedia.begin",beginArgs(id,letter)));};
+    const auto claimArgs=[](const json& receipt,char letter){auto a=exact(receipt);a["rendererLeaseId"]=std::string(36,letter);return a;};
+    const auto take=[&](unsigned id,char letter){auto e=offer(id,letter);check(claim(request("gameMedia.claim",claimArgs(e,letter)))==true,"valid grant not claimed");return e;};
+    const auto deniedBeforeStore=[&](const auto& f,const char* reason){const auto reads=storeCalls;const auto before=ymcc::media::read(index);++fact.publicationRevision;
+        const bool refused=rejected(f,"media-power-transition");const auto after=ymcc::media::read(index);
+        if(!refused)std::cerr<<"old ingress reached Store="<<(storeCalls!=reads)<<" durable index changed="<<(before!=after)<<'\n';
+        check(refused&&reads==storeCalls&&before==after,reason);};
+    auto queued=request("gameMedia.begin",beginArgs(555,'a'));
+    deniedBeforeStore([&]{begin(queued);},"old begin lent fresh publication");
+    auto one=offer(555,'b');queued=request("gameMedia.claim",claimArgs(one,'b'));
+    deniedBeforeStore([&]{claim(queued);},"old claim lent fresh publication");
+    const auto same=store->resolve(one);check(!same.value("rendererLeaseClaimed",false),"denied claim promoted grant");
+    auto stolen=request("gameMedia.claim",claimArgs(one,'b'));
+    fact.flags|=power::kNotificationPending;
+    check(rejected([&]{claim(ingress("gameMedia.claim",stolen));},"media-power-transition"),"forged proof survives Native check");
+    cancel(exact(one));check(store->resolve(one).value("leaseUntil",-1ll)==0,"notification pending blocked exact return");
+    fact.flags&=~power::kNotificationPending;
+    const auto stable=take(556,'c');auto settlement=exact(stable);settlement["videoUnavailable"]=true;
+    queued=request("gameMedia.finish",settlement);deniedBeforeStore([&]{finish(queued);},"old finish lent fresh publication");
+    queued=request("gameMedia.fail",exact(stable));deniedBeforeStore([&]{fail(queued);},"old fail lent fresh publication");
+    const auto before=diagnostics;retireAtIndexMove=true;
+    const auto finished=finish(request("gameMedia.finish",settlement));
+    const auto f=store->resolve(stable);
+    check(retiredCommits==1&&finished.value("preparationRetired",false)&&f.contains("videoUnavailableUntil")&&f.value("leaseUntil",-1ll)==0&&before==diagnostics,
+        "durable finish lost receipt or emitted retired diagnostic");
+    cancel(exact(stable));check(store->resolve(stable)==f,"exact cleanup changed durable finish");
+    const auto failLease=take(557,'d');const auto beforeFail=diagnostics;retireAtIndexMove=true;
+    auto failed=fail(request("gameMedia.fail",exact(failLease)));const auto saved=store->resolve(failLease);
+    check(retiredCommits==2&&failed.value("preparationRetired",false)&&saved.value("retryAt",0ll)>0&&saved.value("leaseUntil",-1ll)==0&&diagnostics==beforeFail,
+        "durable fail lost receipt, cooldown state or suppressed diagnostic");
+    cancel(exact(failLease));check(store->resolve(failLease)==saved,"cleanup rewrote committed cooldown");
+    const auto claimLease=offer(558,'e');retireAtIndexMove=true;
+    check(rejected([&]{claim(request("gameMedia.claim",claimArgs(claimLease,'e')));},"media-power-transition")&&retiredCommits==3&&store->resolve(claimLease).value("leaseUntil",-1ll)==0,
+        "claim granted after retirement or compensation left lease");
+    retireAtIndexMove=true;
+    check(rejected([&]{offer(559,'f');},"media-power-superseded")&&retiredCommits==4&&store->resolve({{"appId",559}}).value("leaseUntil",-1ll)==0,
+        "retired begin left an offered lease");
+    const auto fresh=take(559,'g');
+    check(!finish(request("gameMedia.finish",exact(fresh))).contains("preparationRetired")&&store->resolve(fresh).value("leaseUntil",-1ll)==0,"fresh lease could not settle");
+    std::cout<<"PASS "<<checks<<" checks\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

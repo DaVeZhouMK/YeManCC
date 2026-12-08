@@ -40,7 +40,7 @@ export async function verifyMouseStatusHint(root) {
  accept({on:false,scene:'external',sequence:23});need(tasks.size===0&&shown===null,'disposed-consumer-cannot-resurrect');
  const initialPending=createMouseStatusHint({emit:s=>shown=s,setTimer:()=>0,clearTimer:()=>{}});
  initialPending.accept({...base,pending:true});initialPending.accept({...base,sequence:2});need(shown===null,'initial-pending-settlement-is-quiet');initialPending.dispose();
- const prefs=normalizeMonitorOutput({mouseStatusEnabled:false});need(prefs.mouseStatusEnabled===false,'mouse-status-preference-normalizes-false');need(normalizeMonitorOutput({}).mouseStatusEnabled===true,'mouse-status-preference-defaults-enabled');
+ const prefs=normalizeMonitorOutput({mouseStatusEnabled:true});need(!Object.hasOwn(prefs,'mouseStatusEnabled'),'retired-mouse-preference-is-removed');need(prefs.gamepadStatusEnabled===false,'legacy-setting-does-not-enable-gamepad-overlay');
  let publishFeedback, stopped=0;
  const notices=[];
  const channel=createShortcutFeedbackChannel(listener=>{publishFeedback=listener;return ()=>{publishFeedback=undefined;stopped++;};},()=>1000);
@@ -99,8 +99,8 @@ export async function verifyMouseStatusHint(root) {
  skipped.accept({...mouseModeState.value,pending:true});need(skippedVisible===null,'skipped-ymcc-frame-return-pending-silent');
  const packet={type:'desktop-hud',protocol:1,hudId:1,nonce:'fixture',seq:1,expiresAt:6000,show:true,preferences:normalizeMonitorOutput({output:'ymcc'}),mouseMode:mouseModeState.value,data:{source:'ymcc-uniform',stale:false,values:{},coreUsage:[],coreClocks:[],frameTimes:[]}};
  const wire=context.consumer.admitDesktopHudFrame(JSON.parse(JSON.stringify(packet)),1,'fixture',0,0);
- need(wire?.mouseMode?.ymccVisitRevision===revision,'ymcc-visit-marker-survives-real-hud-wire-admission');
- skipped.accept(wire.mouseMode);need(skippedVisible===null,'skipped-ymcc-frame-return-settlement-silent');
+ need(wire&&!Object.hasOwn(wire,'mouseMode'),'old-hud-packet-no-longer-admits-mouse-mode');
+ skipped.accept(mouseModeState.value);need(skippedVisible===null,'notice-observer-keeps-ymcc-return-settlement-silent');
  acceptMouseModeState({...base,sequence:105});skipped.accept(mouseModeState.value);need(skippedVisible?.on===true,'next-real-desktop-transition-after-skipped-ymcc-shows');
  acceptMouseModeState({...base,on:false,scene:'ymcc',sequence:103});need(mouseModeState.value.sequence===105,'stale-ymcc-event-cannot-create-visit');skipped.dispose();
  // The navigation consumer observes the same admitted state, not raw events.

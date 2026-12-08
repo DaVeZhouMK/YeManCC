@@ -22,6 +22,8 @@
 
 运行入口：`tools/sleep_residency_evidence_selftest.py --output-dir <独立证据目录>`；可选 `--mutation hardware-zero-confirmed` 或 `--mutation missing-as-zero`。复用既有校准工具链，不启动YMCC、ETW、睡眠或设备。
 
+若需要仅用工作区内的 MSVC/Windows SDK，可在同一入口传入 `--workspace-msvc <工作区内的工具链根>` 与 `--workspace-sdk-version <四段 SDK 版本>`。根目录包含 `vc/` 与 `sdk/`。例如对晚到消息进行当前源码复编，在原命令后附 `--component-scope late-wake --workspace-msvc G:/YeManCC-Work/Temp/SleepSdk6 --workspace-sdk-version 10.0.26100.0`。输出目录仍须新建且位于工作区，实际编译命令与工具哈希随证据保存；不改变静态调度专项入口。
+
 新采集项在退出待机后的507结算到达时产生；120秒为诊断观察长度、80%为质量提示阈值，均不授予自动再次睡眠。`SleepEntered=false`、软件DRIPS、硬件DRIPS分别保留；硬件字段为0但无有效性依据时，必须输出未知，不能宣布硬件从未进入低功耗。
 
 本轮报告：`G:/YeManCC-Work/Build/Tasks/GyroSleep-20261021/SleepEntryAnalysis/LowPowerResidency-20261022/REPORT.md`。

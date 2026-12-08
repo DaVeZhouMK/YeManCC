@@ -39,10 +39,13 @@ export function createMonitorControlFeed(port: ControlFeedPorts) {
     if (old) send('monitor.controlFeed.set', { nonce: old.nonce, enabled: false });
   }
   function register(own: Lease) {
+    const state=port.current();
+    if(own.key!==sharedPowerOperationKey(state))return;
+    const powerPublicationRevision=state?.publicationRevision;
     own.registering = true;
     own.registrationRetryAt = port.monotonicNow() + own.registrationDelay;
     own.registrationDelay = Math.min(own.registrationDelay * 2, CONTROL_FEED_MAX_REGISTRATION_RETRY_MS);
-    void confirm('monitor.controlFeed.set', { nonce: own.nonce, enabled: true, scope: own.scope },
+    void confirm('monitor.controlFeed.set', { nonce: own.nonce, enabled: true, scope: own.scope, powerPublicationRevision },
       () => currentLease(own) && !own.registered).then(ok => {
       if (!currentLease(own)) return;
       own.registering = false;

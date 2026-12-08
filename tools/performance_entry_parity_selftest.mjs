@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createRequire} from 'node:module';
-import {createPerformanceMemoryFixture,evaluatePerformanceModule as evaluate,models} from './fixtures/performance_memory_fixture.mjs';
+import {createPerformanceMemoryFixture,evaluatePerformanceModule as evaluate,models,frames} from './fixtures/performance_memory_fixture.mjs';
 import {preparePerformanceEvidence} from './fixtures/performance_entry_evidence.mjs';
 const index=process.argv.indexOf('--out-dir');
 const output=index>=0?process.argv[index+1]:undefined;
@@ -28,20 +28,20 @@ function descendants(node){if(!node)return[];if(Array.isArray(node))return node.
 function vueEditor(f,scope) {
  const script=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(read('src/components/ContinuousPerformancePanel.vue'))[1];
  const ast=ts.createSourceFile('panel.ts',script,ts.ScriptTarget.Latest,true);
- const methods=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['merge','change','commit','flushRefresh','finishSave','sameEditContext','commitChoice','tdpCeiling'].includes(n.name?.text)).map(n=>n.getText(ast)).join('\n');
+ const methods=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['merge','change','commit','flushRefresh','finishSave','sameEditContext','commitChoice','tdpCeiling','saveFrame'].includes(n.name?.text)).map(n=>n.getText(ast)).join('\n');
  let lastNotice='';
  async function run(invoke){
   const snapshot={value:await f.schedule.getContinuousPerformanceSnapshot(scope)},note={value:''};
-  const module=evaluate('let pending=null,draftRevision=0,writingScheme,readEpoch=0,refreshPending=false;const alive=true,epoch=0,contextInvalidated=false,editingInput=null;\n'+methods+'\nexport {commit,tdpCeiling};',{}, {
+  const module=evaluate('let pending=null,draftRevision=0,writingScheme,readEpoch=0,refreshPending=false;const alive=true,epoch=0,contextInvalidated=false,editingInput=null;\n'+methods+'\nexport {commit,tdpCeiling,saveFrame};',{}, {
    props:{readonlyPreview:false},snapshot,powerScheme:{get value(){return snapshot.value?.powerScheme??'yeman'}},cpuManaged:{get value(){return snapshot.value.bank.mode!=='manual'||snapshot.value.powerScheme==='yeman'}},draft:{value:clone(snapshot.value.bank)},saving:{value:false},removalBusy:{value:false},note,
    savingChoice:{value:false},frames:{value:clone(snapshot.value.frameRates)},frame:{value:clone(snapshot.value.frameRates[snapshot.value.side])},
-   patchContinuousBank:models.patchContinuousBank,continuousPerformanceSaveNotice:models.continuousPerformanceSaveNotice,updateContinuousPerformanceControls:f.schedule.updateContinuousPerformanceControls,
+   frameRateSetting:frames.frameRateSetting,patchContinuousBank:models.patchContinuousBank,continuousPerformanceSaveNotice:models.continuousPerformanceSaveNotice,updateContinuousPerformanceControls:f.schedule.updateContinuousPerformanceControls,
    ceilingOptions:{value:[{value:30}]},emit(){},load:async()=>{},
   });
-  await invoke(module);lastNotice=note.value;assert(note.value.startsWith('设置已保存'),'actual save must retain its persistence notice');return snapshot.value;
+  await invoke(module);lastNotice=note.value;assert(note.value.startsWith(snapshot.value.frameRateSaved === false ? '帧率设置未变' : '设置已保存'),'actual notice must distinguish a settings change from resubmission');return snapshot.value;
  }
  return {get notice(){return lastNotice;},commit:patch=>run(module=>module.commit(patch)),
-  chooseTdpCeiling:(value,accepted)=>run(module=>module.tdpCeiling(value,accepted))};
+  saveFrame:value=>run(module=>module.saveFrame(value)),chooseTdpCeiling:(value,accepted)=>run(module=>module.tdpCeiling(value,accepted))};
 }
 function deckyEditor(f,beforeUpdate,sharedLock) {
  let live=true,phase='ready';const lock=sharedLock??lockModule();
@@ -73,6 +73,52 @@ await check('TDP consistency: actual Vue failed30W save distinguishes durable ta
  assert.match(editor.notice,/本次 TDP 写入未确认/);assert.doesNotMatch(editor.notice,/已生效|已确认写入/);
  assert.equal(f.settings.performanceSchedule.controls.ac.tdp,30);assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').length,0);
  ports.beforeTdpWrite=undefined;assert.equal(await f.reconcileResidentTdp(),true);assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').at(-1)?.watts,30);
+});
+await check('TDP RAPL: actual Vue and Decky expose the refusal, preserve the saved target and accept a correction',async()=>{
+ const reason='Intel RAPL 无法表示 127W 的 PL1/PL2 组合，本次未写入。可改选 126W 或更低后立即重试。';
+ for(const entry of ['vue','decky']){
+  const f=createPerformanceMemoryFixture({mode:'manual',ports:{beforeTdpWrite:(_side,watts,opts)=>{
+   if(watts===127){opts.onRaplRejection?.(reason);throw Error(reason);}
+  }}});
+  f.settings.performanceSchedule.controls.ac.tdpCeiling=150;
+  const vue=vueEditor(f,'global'),decky=deckyEditor(f);
+  if(entry==='vue'){
+   const refused=await vue.commit({tdp:127});assert.equal(refused.bank.tdp,127);assert.equal(refused.tdpWriteReceipt.ok,false);
+   assert.equal(refused.tdpWriteReceipt.noWriteReason,reason);assert.match(vue.notice,/设置已保存.*本次未写入.*126W/);
+   const corrected=await vue.commit({tdp:126});assert.equal(corrected.tdpWriteReceipt.accepted,126);assert.equal(corrected.tdpWriteReceipt.noWriteReason,undefined);
+  }else{
+   const refused=await decky.send({tdp:127});assert.equal(refused.saved,true);assert.equal(refused.applied,false);
+   assert.match(refused.notice,/已保存.*本次未写入.*126W/);
+   const corrected=await decky.send({tdp:126});assert.equal(corrected.applied,true);assert.match(corrected.notice,/已确认写入 126 W/);
+  }
+  assert.equal(f.settings.performanceSchedule.controls.ac.tdp,126);
+  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='tdp').map(w=>w.watts),[126]);
+  assert(f.hardwareWrites.some(w=>w.kind==='cpu' || w.kind==='core'),'CPU stays independent after TDP refusal');
+ }
+});
+await check('Production slider queues dispatch after saving, with the edited bank and owner',async()=>{
+ for(const dedicated of [false,true]){
+  const calls=[];const f=createPerformanceMemoryFixture({dedicated,ports:{frameRateService:({repository,loadGameCustomConfig})=>({
+   ...frames, ensureGlobalFrameRates:async()=>(await repository.readSettingsSection('rtss')).frameRates,
+   async applyIndependentFrameRates(current,wake,edit){
+    assert.equal(current(),true);assert.equal(wake,false);
+    assert.deepEqual(clone(edit),{side:'ac',dedicated,fps:85});calls.push('queued');
+    const saved=dedicated?(await loadGameCustomConfig()).rtss['game.exe'].acFps:(await repository.readSettingsSection('rtss')).frameRates.ac.fps;
+    assert.equal(saved,85,'dispatch cannot begin before the new setting is saved');
+    calls.push('receipt');return dedicated;
+   },publishFrameRatesChanged(){calls.push('publish');},
+  })}});
+  const editor=vueEditor(f,'effective');
+  const result=await editor.saveFrame(85);
+  assert.equal(result.frameRates.ac.fps,85);assert.equal(result.frameRateApplied,dedicated);
+  assert.deepEqual(calls,['queued','publish','receipt']);
+  if(!dedicated)assert.match(editor.notice,/已保存.*RTSS 帧率下发未确认/);
+  else assert.match(editor.notice,/已向 RTSS 下发/);
+  calls.length=0;
+  const retry=await editor.saveFrame(85);
+  assert.equal(retry.frameRateApplied,dedicated);assert.equal(retry.frameRateSaved,false);
+  assert.deepEqual(calls,['queued','receipt'],'same-value retry dispatches without a settings publication');
+ }
 });
 await check('TDP consistency: invalid CPU in exported automatic bank is visibly paused while TDP30 remains independent',()=>{
  const controls=models.normalizeContinuousControls(undefined);controls.ac.tdp=30;controls.ac.tdpCeiling=30;controls.ac.cpuValid=false;

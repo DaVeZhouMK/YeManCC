@@ -134,16 +134,19 @@ namespace YeMan.Setup {
   }
 
   internal static bool OwnsTaskAction(string name,string image,string arguments) {
-   if (OwnsStartupImage(image)) return true;
+   bool desktop=name=="桌面模式-开机设置为桌面模式", memory=name=="内存-开机自动内存清理并关闭";
+   if (!desktop && !memory && OwnsStartupImage(image)) return true;
    if (String.IsNullOrWhiteSpace(image)) return false;
    string path;
    try { path=SafeFiles.Full(image.Trim().Trim('"')); }
    catch (ArgumentException) { return false; }
    catch (IOException) { return false; }
    catch (NotSupportedException) { return false; }
-   if (name=="桌面模式-开机设置为桌面模式") return String.IsNullOrWhiteSpace(arguments) &&
+   if ((desktop || memory) && String.Equals(path,Path.Combine(Root,MaintenanceRegistration.MainImage),StringComparison.OrdinalIgnoreCase))
+    return String.Equals(arguments,desktop?"--system-logon-desktop":"--system-logon-memory",StringComparison.Ordinal);
+   if (desktop) return String.IsNullOrWhiteSpace(arguments) &&
     String.Equals(path,Path.Combine(Root,@"PowerControl\还原成非平板模式.vbs"),StringComparison.OrdinalIgnoreCase);
-   if (name=="内存-开机自动内存清理并关闭") return String.IsNullOrWhiteSpace(arguments) &&
+   if (memory) return String.IsNullOrWhiteSpace(arguments) &&
     String.Equals(path,Path.Combine(Root,@"PowerControl\MG-AUTO\清理内存.bat"),StringComparison.OrdinalIgnoreCase);
    if (name!="Xbox大屏游戏模式") return false;
    var windowsPowershell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),@"WindowsPowerShell\v1.0\powershell.exe");

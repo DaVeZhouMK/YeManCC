@@ -20,6 +20,7 @@ let fanControlSwitchProtectionDeadline = 0;
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackControlChange, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { DEFAULT_FAN_PRESET_CURVES } from '@/bridge/fanPresetDefaults';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
+import { EDIT_LARGE_STEP, heldEditSteps } from '@/gamepad/sliderRepeat';
 import { isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 // [AI:USER:FAN] 开启→按当前曲线请求风扇控制；关闭→结束自定义控制并交还，未完成须显示未恢复及原因。
 // 切页/隐藏→不代表关闭；重新进页不代表一次新的开启。睡眠/唤醒沿当前有效意图恢复，旧请求不能推翻用户关闭。
@@ -592,15 +593,14 @@ function onGraphSpatialEdit(index: number, event: Event): void {
   if (!ownsCurveInput(draft.target)) { cancelGraphNodeEditFor(event); return; }
   if (!ownsCurveDraft(draft)) { stopGraphNodeEditing(); return; }
   selectNode(index);
-  const detail = (event as CustomEvent<{ dx?: number; dy?: number }>).detail ?? {};
+  const detail = (event as CustomEvent<{ dx?: number; dy?: number; heldMs?: number }>).detail ?? {};
   const dx = Number(detail.dx) || 0;
   const dy = Number(detail.dy) || 0;
   if (dx === 0 && dy === 0) return;
   const current = nodes.value[index];
-  // Gamepad editing intentionally uses a 1°C / 1% step. The shared engine
-  // repeats only while this node is armed, so ordinary page navigation keeps
-  // its existing cadence.
-  const withTemp = normalizeEditedNodes(index, 'tempC', current.tempC + (index === 0 ? 0 : dx));
+  // Only horizontal temperature edits accelerate; fan duty stays at 1%.
+  const tempStep = heldEditSteps(detail.heldMs ?? 0, EDIT_LARGE_STEP);
+  const withTemp = normalizeEditedNodes(index, 'tempC', current.tempC + (index === 0 ? 0 : dx * tempStep));
   const next = normalizeEditedNodes(index, 'dutyPercent', current.dutyPercent - dy, withTemp);
   replaceCurveDraft(draft, next);
   event.preventDefault();

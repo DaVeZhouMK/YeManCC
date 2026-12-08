@@ -2,7 +2,7 @@
 // 启用控件可到达、可返回，滚动后焦点完整可见；隐藏/禁用项不抢焦点，下拉/滑块/弹窗沿既有确认与返回动作。
 // 这里是实际导航实现；用户行为说明只提醒检查目标，不替代寻路算法。相关现有夹具见 tools/ymcc_sim/global/ui-navigation/。
 import { performancePanelTarget } from './performanceNavigation';
-import { EDIT_REPEAT_BASE_MS, editRepeatInterval } from './sliderRepeat';
+import { EDIT_REPEAT_BASE_MS, editRepeatInterval, editRepeatRate, heldEditSteps } from './sliderRepeat';
 import { emitNativeEvent } from '@/bridge/ipc';
 import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
@@ -938,7 +938,7 @@ function playDirectionalFocusChange(previous: Element | null): void {
   if (target instanceof HTMLElement && target.matches(FOCUSABLE)) feedbackOnGamepadFocusMove(previous, target);
 }
 
-function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fanEditor = keepFanNodeEditorIn(modal)) {
+function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fanEditor = keepFanNodeEditorIn(modal), fanEditHeldMs = 0) {
   const before = document.activeElement;
   if ((!modal || modal.contains(before)) &&
       offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) {
@@ -995,7 +995,8 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     const editEvent = new CustomEvent('gp:spatial-edit', {
       bubbles: true,
       cancelable: true,
-      detail: { dx: dx > 0 ? 1 : dx < 0 ? -1 : 0, dy: dy > 0 ? 1 : dy < 0 ? -1 : 0 },
+      detail: { dx: dx > 0 ? 1 : dx < 0 ? -1 : 0, dy: dy > 0 ? 1 : dy < 0 ? -1 : 0,
+        ...(inlineEditor === fanEditor ? { heldMs: fanEditHeldMs } : {}) },
     });
     if (!inlineEditor.dispatchEvent(editEvent)) {
       playDirectionalFocusChange(before);
@@ -1438,7 +1439,7 @@ function syncNativeSliderEdit(event: Event): void {
       !(Number(input.dataset.gpRepeatIntervalMs) > 0) || nativeSliderEditInput === input) return;
   stopNativeSliderEdit(); resetSliderCadence();
   nativeSliderEditInput = input;
-  emitNativeEvent('gamepad.slider-edit', { active: true });
+  emitNativeEvent('gamepad.slider-edit', { active: true, repeatRatePercent: editRepeatRate(Number(input.dataset.gpRepeatRatePercent)) });
 }
 function endNativeSliderEdit(event: Event): void {
   const ownsEdit = event.target === sliderEditMode;
@@ -1489,7 +1490,7 @@ function keepSliderEditIn(modal: HTMLElement | null, hasDropdown: boolean): HTML
   return null;
 }
 
-// Performance edits keep a fixed grid step and shorten only the held repeat interval.
+// Opted-in sliders repeat on their own cadence; only explicit large-step controls change step size.
 // 仅当焦点在滑块（engine 调用前已判定）时由调用方传入左右/LT/RT 状态。
 function microAdjustSlider(now: number, heldL: boolean, heldR: boolean, lt: boolean, rt: boolean) {
   if (!(heldL || heldR || lt || rt)) { resetSliderCadence(); return; }
@@ -1502,9 +1503,12 @@ function microAdjustSlider(now: number, heldL: boolean, heldR: boolean, lt: bool
       sliderRepeatInput = input; sliderRepeatDirection = dir;
       sliderAccelStart = sliderLastApply = now;
       adjustSlider(dir); // first/reversed press is immediate and exactly one step
-    } else if (now - sliderLastApply >= editRepeatInterval(now - sliderAccelStart, configured, accelerated)) {
-      adjustSlider(dir);
-      sliderLastApply = now; // no catch-up burst after a stalled frame
+    } else {
+      const heldMs = now - sliderAccelStart;
+      if (now - sliderLastApply >= editRepeatInterval(heldMs, configured, accelerated, Number(input.dataset.gpRepeatRatePercent))) {
+        adjustSlider(dir * heldEditSteps(heldMs, Number(input.dataset.gpRepeatLargeStep)));
+        sliderLastApply = now; // no catch-up burst after a stalled frame
+      }
     }
     return;
   }
@@ -1599,11 +1603,13 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     if (hasDropdown || (modal && !modal.contains(document.activeElement))) return;
     if (offerPageCommand(action)) return;
     if (editing && editing === sliderEditMode && editing === document.activeElement) {
-      adjustSlider(action === 'slider-increase' ? 1 : -1);
+      const dir = action === 'slider-increase' ? 1 : -1;
+      adjustSlider(dir * heldEditSteps(repeat?.repeat ? repeat.heldMs : 0, Number(editing.dataset.gpRepeatLargeStep)));
     }
     return;
   }
 
+  const heldMs = repeat?.repeat ? repeat.heldMs : 0;
   const dx = action === 'nav-right' ? 1 : action === 'nav-left' ? -1 : 0;
   const dy = action === 'nav-down' ? 1 : action === 'nav-up' ? -1 : 0;
   if (dx === 0 && dy === 0) return;
@@ -1618,12 +1624,13 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     fanNodeEditor.dispatchEvent(new CustomEvent('gp:spatial-edit', {
       bubbles: true,
       cancelable: true,
-      detail: { dx, dy },
+      detail: { dx, dy, heldMs },
     }));
     return;
   }
-  if (keepSliderEditIn(modal, !!ddTrigger)) {
-    if (dx !== 0) adjustSlider(dx);
+  const editing = keepSliderEditIn(modal, !!ddTrigger);
+  if (editing) {
+    if (dx !== 0) adjustSlider(dx * heldEditSteps(heldMs, Number(editing.dataset.gpRepeatLargeStep)));
     else if (dy !== 0) cancelPerformanceSliderEdit();
     return;
   }
@@ -1802,7 +1809,8 @@ function tick(opts: GamepadEngineOptions) {
         const editDirectionKey = inlineEditActive
           ? (dirX !== 0 ? `x:${dirX}` : dirY !== 0 ? `y:${dirY}` : '')
           : '';
-        const editDirectionChanged = inlineEditActive && editDirectionKey !== inlineEditDirectionKey;
+        const editDirectionChanged = inlineEditActive &&
+          (inlineEditActive !== inlineEditElement || editDirectionKey !== inlineEditDirectionKey);
         const repeatInterval = inlineEditActive
           ? fanNodeEditRepeatInterval(inlineEditActive, now, editDirectionKey)
           : NAV_REPEAT_BASE;
@@ -1821,6 +1829,14 @@ function tick(opts: GamepadEngineOptions) {
               );
             }
             // dirX：菜单打开时忽略左右（保持与鼠标点击菜单一致的选择体验）
+          } else if (inlineEditActive) {
+            const heldMs = now - inlineEditStartedAt;
+            enqueueGamepadTaskDetached(() => {
+              const modal = topGamepadModal(document);
+              if (keepFanNodeEditorIn(modal) === inlineEditActive) {
+                moveFocus(dirX, dirX !== 0 ? 0 : dirY, modal, inlineEditActive, heldMs);
+              }
+            });
           } else if (dirX !== 0 && dirY === 0) enqueueGamepadTaskDetached(() => moveFocus(dirX, 0));
           else if (dirY !== 0 && dirX === 0) enqueueGamepadTaskDetached(() => moveFocus(0, dirY));
           else if (dirX !== 0 && dirY !== 0) {

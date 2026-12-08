@@ -4,25 +4,50 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { lockBundledNodeTools, verifyBundledToolScope } from './ymcc_sim/global/bundled-node-tool-authority.mjs';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
-
-const root = process.cwd();
-assert(process.argv[2], 'provide a fresh evidence directory');
-const out = path.resolve(process.argv[2]);
-fs.mkdirSync(out, { recursive: false });
+const root = process.cwd(), workspace = path.resolve('G:/YeManCC-Work');
+assert(process.argv.length <= 3, 'Usage: node monitor_control_feed_selftest.mjs [fresh report directory]');
+const requested = process.argv[2] === undefined ? null : path.resolve(process.argv[2]);
+const scratchParent = path.join(workspace, 'Temp');
+function plain(target, directory) {
+  const rel = path.relative(workspace, target);
+  assert(!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep), 'Path must stay inside G:/YeManCC-Work');
+  for (let current = target; ; current = path.dirname(current)) {
+    const stat = fs.lstatSync(current);
+    assert((directory ? stat.isDirectory() : stat.isFile()) && !stat.isSymbolicLink() &&
+      !path.relative(current, fs.realpathSync.native(current)), 'Redirected path or unexpected file type');
+    if (!path.relative(workspace, current)) break;
+    directory = true;
+  }
+}
+function verifyReportDir() {
+  if (!requested) return;
+  plain(path.dirname(requested), true);
+  assert(!fs.lstatSync(requested, {throwIfNoEntry:false}), 'Report directory must be new');
+}
+plain(root, true);
+plain(scratchParent, true);
+verifyReportDir();
+const vc = path.resolve(process.env.YMCC_CONTROL_TEST_CL || path.join(scratchParent, 'SleepSdk6/vc/bin/Hostx64/x64/cl.exe'));
+plain(vc, false);
+const vcBin = path.dirname(vc), sdk = path.join(scratchParent, 'SleepSdk6/sdk');
+plain(path.join(vcBin, 'link.exe'), false);
+const include = (process.env.INCLUDE || [path.join(vcBin, '../../../include'), ...['ucrt','shared','um','winrt'].map(part => path.join(sdk, 'Include/10.0.26100.0', part))].join(';')).split(';').filter(Boolean).map(dir => path.resolve(dir));
+const libraries = (process.env.LIB || [path.join(vcBin, '../../../lib/x64'), ...['ucrt','um'].map(part => path.join(sdk, 'Lib/10.0.26100.0', part, 'x64'))].join(';')).split(';').filter(Boolean).map(dir => path.resolve(dir));
+for (const dir of [...include, ...libraries]) plain(dir, true);
 const tools = lockBundledNodeTools(root);
 const { build, stop } = createRequire(import.meta.url)(tools.compilerEntry);
+let bundle;
 try {
-  await build({ stdin: { contents: `export { createMonitorControlFeed } from './src/bridge/monitorControlFeed.ts'`, resolveDir: root },
-    bundle: true, platform: 'node', format: 'esm', outfile: path.join(out, 'feed.mjs') });
+  bundle = await build({ stdin: { contents: `export { createMonitorControlFeed } from './src/bridge/monitorControlFeed.ts'`, resolveDir: root },
+    bundle: true, platform: 'node', format: 'esm', write: false });
 } finally { await stop(); }
 verifyBundledToolScope(tools, root);
-const { createMonitorControlFeed } = await import(pathToFileURL(path.join(out, 'feed.mjs')).href);
+const { createMonitorControlFeed } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 const calls = [], deliveries = [];
 let onDisable;
 let now = 20000, nonce = 0, packet, power, recheck, rejectAck = false, refusedSets = 0, refusedAcks = 0;
 let state = { known: true, phase: 'ready', hardwareWritesAllowed: true, generation: 1,
-  suspendSerial: 2, observedNotificationSequence: 3, admissionRevision: 0 };
+  suspendSerial: 2, observedNotificationSequence: 3, admissionRevision: 0, publicationRevision: 17 };
 const sample = { topActive: true, top: { cpuPowerValid: true, tdpW: 44 } };
 const { subscribe, beginReadback } = createMonitorControlFeed({ current: () => state,
   watchPower: (fn, ready) => { power = fn; recheck = ready; fn(state); return () => { power = recheck = undefined; }; },
@@ -41,6 +66,7 @@ assert.equal(calls.length, 0);
 const release1 = subscribe(value => { deliveries.push(value.top.tdpW); value.top.tdpW = 999; });
 const release2 = subscribe(value => deliveries.push(value.top.tdpW));
 assert.deepEqual(calls[0][1].scope, [1, 2, 3]);
+assert.equal(calls[0][1].powerPublicationRevision, 17);
 emit(1, now - 1000); // A pre-subscription sample still releases the native slot.
 assert.deepEqual(calls.at(-1), ['monitor.controlFeed.ack', { nonce: '1', observedAt: now - 1000 }]);
 assert.equal(deliveries.length, 0);
@@ -209,18 +235,22 @@ const extract = (first, last) => {
   assert(start >= 0 && end > start);
   return source.slice(start, end);
 };
-const cpp = path.join(out, 'feed.cpp');
-fs.writeFileSync(cpp, String.raw`
+const fixture = String.raw`
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <mutex>
 #include <iostream>
 #include "json.hpp"
-#include "sleep_power_state.h"
+#include "sleep_power_revocation.h"
 using json = nlohmann::json;
 using ymcc::sleeppower::SharedPowerV1;
 static SharedPowerV1 active;
+static ymcc::sleeppower::RevocationMirrors mirrors;
+static int __cdecl readPower(SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(active))return 0;*out=active;return 1;}
+static auto observeSharedPowerRevocation(const SharedPowerV1& old){return mirrors.observe(readPower,old);}
 static bool captureSharedPowerLifecycle(SharedPowerV1& out) { out=active;return ymcc::sleeppower::powerAdmitted(out); }
 static bool sharedPowerLifecycleCurrent(const SharedPowerV1& captured) { return ymcc::sleeppower::samePowerRevocation(captured,active); }
 static bool monitorProducerTimeRepresentable(unsigned long long t){return t>0&&t<9007199254740ULL;}
@@ -229,23 +259,27 @@ static bool acceptWindow=true,acceptBrowser=true;
 static std::atomic<unsigned long long> g_webviewGeneration{1};
 static unsigned long long g_webviewNavigationId=1;
 static constexpr unsigned kMonitorControlFeedMessage=1;
-static bool PostMessageW(int,unsigned,int,int){++posts;return acceptWindow;}
+static bool fixturePost(int,unsigned,int,int){++posts;return acceptWindow;}
+#define PostMessageW fixturePost
 static double sgNowEpoch(){return 23;}
-using ULONGLONG = unsigned long long;
 static ULONGLONG monotonicNow=0;
-static ULONGLONG GetTickCount64(){return monotonicNow;}
+static ULONGLONG fixtureTick(){return monotonicNow;}
+#define GetTickCount64 fixtureTick
 static json cached,lastDelivery;
-static json monitorSnapshotServeFn(){return cached;}
+static bool revokeDuringRead=false;
+static json monitorSnapshotServeFn(){if(revokeDuringRead){++active.publicationRevision;mirrors.revoke();}return cached;}
 static bool ipc_post_json(int id,const json& msg){assert(id==0);++deliveries;lastDelivery=msg;return acceptBrowser;}
 namespace ymcc::desktophud { static bool tokenValid(const std::string& s){return s.size()>=16;} }
-` + extract('struct MonitorControlWitness {', 'static std::string nativeMonitorTopPayloadText(') +
+` + extract('struct PowerWriteAdmissionRejected :', 'struct HardwareWriteLease {') +
+  extract('class PowerPolicyWriteScope {', 'static bool isPowerRegistryPath(') +
+  extract('struct MonitorControlWitness {', 'static std::string nativeMonitorTopPayloadText(') +
   extract('struct MonitorControlLease {', 'static std::string g_monitorHudPulseNonce;') + String.raw`
 int main(){
   const std::string old="1234567890123456", next="2345678901234567";
-  active.generation=1;active.suspendSerial=2;active.observedNotificationSequence=3;
+  active.generation=1;active.suspendSerial=2;active.observedNotificationSequence=3;active.publicationRevision=17;
   active.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
   auto arm=[&](const std::string& nonce){return monitorControlSet({{"nonce",nonce},{"enabled",true},
-    {"scope",json::array({active.generation,active.suspendSerial,active.observedNotificationSequence})}});};
+    {"scope",json::array({active.generation,active.suspendSerial,active.observedNotificationSequence})},{"powerPublicationRevision",active.publicationRevision}});};
   auto collect=[&](unsigned long long at){cached={{"available",true},{"topActive",true},{"top","{}"},
     {"generation",5ULL},{"hwinfoOkAt",static_cast<long long>(at*1000)}};monitorControlCollected(active,5,at*1000,at);};
   auto ack=[&](const std::string& nonce,unsigned long long at){return monitorControlAck({{"nonce",nonce},{"observedAt",at*1000}});};
@@ -260,12 +294,12 @@ int main(){
   assert(!ack(next,20)&&!ack(old,21)&&ack(old,20));
   assert(ack(old,20)); // ACK reached Native but its original IPC response was lost.
   collect(20);monitorControlDeliver();assert(deliveries==3);
-  collect(21);++active.observedNotificationSequence;monitorControlDeliver();assert(deliveries==3&&!g_monitorControlWanted);
+  collect(21);++active.observedNotificationSequence;monitorControlDeliver();assert(deliveries==3&&!g_monitorControlWanted.load());
   assert(arm(next));assert(!monitorControlSet({{"nonce",old},{"enabled",false}}));
   monitorControlDeliver();assert(deliveries==3); // Captured sample belongs to prior power scope.
   collect(22);cached["generation"]=6;monitorControlDeliver();assert(deliveries==3);
   collect(22);monitorControlDeliver();assert(deliveries==4&&ack(next,22));
-  collect(23);++g_webviewNavigationId;monitorControlDeliver();assert(deliveries==4&&!g_monitorControlWanted);
+  collect(23);++g_webviewNavigationId;monitorControlDeliver();assert(deliveries==4&&!g_monitorControlWanted.load());
   assert(arm(next)); // New document, with no reply to either sample or prompt.
   collect(20);monitorControlDeliver();assert(deliveries==5);
   monotonicNow+=6000;acceptBrowser=false;collect(21);monitorControlDeliver();
@@ -278,13 +312,59 @@ int main(){
   assert(deliveries==8&&lastDelivery["data"]["snapshot"].is_null()); // No unlimited unacknowledged samples.
   collect(23);monitorControlDeliver();assert(deliveries==8);
   assert(ack(next,22));collect(23);monitorControlDeliver();assert(deliveries==9&&ack(next,23));
+  const auto oldPosts=posts;
+  ++active.publicationRevision;mirrors.revoke(); // Real sticky loss even if the public scope counters coalesce.
+  collect(23);assert(posts==oldPosts);
+  assert(!monitorControlSet({{"nonce",old},{"enabled",true},{"scope",json::array({1,2,4})},{"powerPublicationRevision",17}}));
+  assert(!arm(next)); // A repeat registration cannot rebind a retired nonce.
+  assert(!ack(next,23)&&!g_monitorControlWanted.load());
+  assert(arm(old));monitorControlDeliver();assert(deliveries==9); // Prior witness cannot leak into a different lease.
+  ++active.publicationRevision; // Metadata-only change keeps healthy current owner admitted.
+  assert(arm(old));collect(23);monitorControlDeliver();assert(deliveries==10&&ack(old,23));
+  ++active.observedNotificationSequence;mirrors.revoke();
+  assert(monitorControlSet({{"nonce",old},{"enabled",false}})&&!g_monitorControlWanted.load());
+  assert(arm(next));collect(23);revokeDuringRead=true;monitorControlDeliver();revokeDuringRead=false;
+  assert(deliveries==10&&!g_monitorControlLease.pending);
+  assert(!ack(next,23)&&!g_monitorControlWanted.load());
   std::cout<<"Control feed native: PASS\n";
 }
-`);
-const vcvars = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
-const script = path.join(out, 'build.cmd');
-fs.writeFileSync(script, `@echo off\r\ncall "${vcvars}" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${cpp}" /I"${root}/deps/json" /I"${root}/native" /Fe:"${out}/feed.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/feed.exe"\r\nexit /b %errorlevel%\r\n`);
-const result = spawnSync('cmd.exe', ['/d', '/c', script], { cwd: out, encoding: 'utf8', timeout: 45000, windowsHide: true });
-fs.writeFileSync(path.join(out, 'NATIVE.log'), (result.stdout ?? '') + (result.stderr ?? ''));
-assert.equal(result.status, 0, result.error?.message ?? result.stdout);
-console.log(result.stdout.trim());
+`;
+const work = fs.mkdtempSync(path.join(scratchParent, 'control-feed-'));
+plain(work, true);
+let buildLog, nativeLog;
+try {
+  const cpp = path.join(work, 'feed.cpp'), exe = path.join(work, 'feed.exe');
+  fs.writeFileSync(cpp, fixture, {flag:'wx'});
+  const blocked = new Set(['cl','_cl_','link','_link_','libpath','temp','tmp','tmpdir','path','include','lib']);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !blocked.has(key.toLowerCase())));
+  const system = path.join(process.env.SystemRoot || 'C:/Windows', 'System32');
+  Object.assign(env, { TEMP:work, TMP:work, TMPDIR:work, PATH:[vcBin,system].join(';'), INCLUDE:include.join(';'), LIB:libraries.join(';') });
+  const opts = { cwd:work, env, encoding:'utf8', windowsHide:true };
+  const result = spawnSync(vc, ['/nologo','/std:c++20','/utf-8','/EHsc','/MT',cpp,`/I${root}/deps/json`,`/I${root}/native`,
+    `/Fo:${path.join(work,'feed.obj')}`,`/Fe:${exe}`], {...opts,timeout:45000});
+  buildLog = (result.stdout ?? '') + (result.stderr ?? '');
+  assert.equal(result.status, 0, result.error?.message ?? buildLog);
+  const run = spawnSync(exe, [], {...opts,timeout:10000});
+  nativeLog = (run.stdout ?? '') + (run.stderr ?? '');
+  assert.equal(run.status, 0, run.error?.message ?? nativeLog);
+  console.log(nativeLog.trim());
+} finally {
+  plain(work, true);
+  let count=0, bytes=0;
+  for (const name of fs.readdirSync(work)) {
+    const file=path.join(work,name);
+    assert(/^feed\.(?:cpp|obj|exe|pdb|ilk)$/i.test(name),'Unexpected scratch entry: '+name);
+    plain(file,false);
+    bytes+=fs.statSync(file).size;++count;
+    fs.unlinkSync(file);
+  }
+  fs.rmdirSync(work);
+  console.log(`Reclaimed ${count} temporary files / ${bytes} bytes; residual=${fs.existsSync(work)}`);
+}
+if (requested) {
+  verifyReportDir();
+  fs.mkdirSync(requested);
+  plain(requested,true);
+  fs.writeFileSync(path.join(requested,'BUILD.log'),buildLog,{flag:'wx'});
+  fs.writeFileSync(path.join(requested,'NATIVE.log'),nativeLog,{flag:'wx'});
+}

@@ -32,6 +32,11 @@ internal static class MaintenancePolicyTest {
   if (!action("anything",app,"--minimized") || !action("桌面模式-开机设置为桌面模式",desktop,"") ||
       action("other",desktop,"") || action("桌面模式-开机设置为桌面模式",desktop,"other") ||
       action("监控-开机启动监控锁帧软件RTSS",@"C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe","")) throw new Exception("Task ownership changed");
+  const string desktopName="桌面模式-开机设置为桌面模式", memoryName="内存-开机自动内存清理并关闭";
+  if (!action(desktopName,app,"--system-logon-desktop") || !action(memoryName,app,"--system-logon-memory") ||
+      action(desktopName,app,"--system-logon-memory") || action(memoryName,app,"--system-logon-desktop") ||
+      action(memoryName,app,"--system-logon-memory extra") || action(desktopName,app,"--minimized"))
+   throw new Exception("SYSTEM task worker ownership changed");
   var valueType=assembly.GetType("YeMan.Setup.MaintenanceValue",true);
   var value=Activator.CreateInstance(valueType);
   valueType.GetField("type").SetValue(value,"dword");
@@ -58,7 +63,7 @@ internal static class MaintenancePolicyTest {
        !Rejected(verify,bad,signature,payload,anchor) ||
        !Rejected(verify,bad,key.SignData(bad,"SHA256"),payload,anchor)) throw new Exception("Invalid fixture accepted");
   }
-  Console.WriteLine("PASS: {0} program paths, 5 task ownership cases, 2 DWORD cases, signed payload accepted, 4 tamper cases rejected; installation not run",files.Length);
+  Console.WriteLine("PASS: {0} program paths, 11 task ownership cases, 2 DWORD cases, signed payload accepted, 4 tamper cases rejected; installation not run",files.Length);
   return 0;
  }
 

@@ -36,7 +36,8 @@ const hcPath=path.join(runtimeRoot,'HandheldCompanion.dll'),hcHash=sha(fs.readFi
 if(hcHash!==manifest.files.find(f=>f.path==='HandheldCompanion.dll')?.sha256.toLowerCase())throw Error('UPSTREAM_HC_BINARY_CHANGED');
 const targets=path.join(scratch,'exclude-original-build.targets');
 fs.writeFileSync(targets,'<Project><Target Name="ExcludeOriginalWorkspaceOutputs" BeforeTargets="CoreCompile"><ItemGroup><Compile Remove="$(MSBuildProjectDirectory)/bin/**/*.cs"/><Compile Remove="$(MSBuildProjectDirectory)/obj/**/*.cs"/></ItemGroup></Target></Project>');
-function run(argv){const r=spawnSync('dotnet',argv,{cwd:repo,encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:4*1024*1024});if(r.status!==0)throw Error('CATALOG_EXTRACTOR_FAILED: '+(r.stdout??'')+(r.stderr??'')+(r.error??''));return r.stdout;}
+const dotnet=process.env.DOTNET_ROOT?path.resolve(process.env.DOTNET_ROOT,process.platform==='win32'?'dotnet.exe':'dotnet'):'dotnet';
+function run(argv){const r=spawnSync(dotnet,argv,{cwd:repo,encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:4*1024*1024});if(r.status!==0)throw Error('CATALOG_EXTRACTOR_FAILED: '+(r.stdout??'')+(r.stderr??'')+(r.error??''));return r.stdout;}
 run(['build','tools/PcCapabilityAudit/PcCapabilityAudit.csproj','--artifacts-path',path.join(scratch,'build'),'-p:CustomAfterMicrosoftCommonTargets='+targets,'--nologo','-v:q']);
 const dll=path.join(scratch,'build/bin/PcCapabilityAudit/debug/PcCapabilityAudit.dll'),inventoryPath=path.join(scratch,'inventory.json');
 run([dll,path.join(baseDir,'source/Devices'),inventoryPath,hcPath]);

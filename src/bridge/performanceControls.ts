@@ -46,10 +46,11 @@ export interface ContinuousPerformanceIdentity {
 export interface ContinuousPerformanceSnapshot {
   /** Global remembered choice for the edited power side; never EXE-owned. */
   powerScheme: ManualPowerScheme;
-  /** Present only for a frame-rate edit; actual original RTSS apply receipt. */
+  /** Present only for a frame-rate edit; SDK dispatch receipt, not measured FPS. */
   frameRateApplied?: boolean;
+  frameRateSaved?: boolean;
   /** Receipt from this invocation of the original TDP writer; never inferred from saved watts. */
-  tdpWriteReceipt?: { requested: number; accepted: number | null; ok: boolean; proof: 'write-ack' | 'unconfirmed' };
+  tdpWriteReceipt?: { requested: number; accepted: number | null; ok: boolean; proof: 'write-ack' | 'unconfirmed'; noWriteReason?: string };
   gameName?: string;
   frameRates: FrameRatePair;
   identity: ContinuousPerformanceIdentity; actualSide?: ControlSide | null; coreGroups?: { label: string; physical: number; logical: number }[]; controls: ContinuousControls; side: ControlSide | null;
@@ -57,9 +58,15 @@ export interface ContinuousPerformanceSnapshot {
   hybrid: boolean; smtAvailable: boolean; hyperThreadMode: 'default' | 'on' | 'off'; configured: boolean;
 }
 /** Display only existing intent/receipts; never turn saved numbers into hardware proof. */
-export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'tdpWriteReceipt'>): string {
+export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'tdpWriteReceipt' | 'frameRateApplied' | 'frameRateSaved'>): string {
   const receipt = snapshot.tdpWriteReceipt;
-  if (!receipt) return '设置已保存';
+  if (!receipt) {
+    const saved = snapshot.frameRateSaved === false ? '帧率设置未变' : '设置已保存';
+    if (snapshot.frameRateApplied === true) return `${saved}；已向 RTSS 下发帧率`;
+    if (snapshot.frameRateApplied === false) return `${saved}；当前 RTSS 帧率下发未确认`;
+    return saved;
+  }
+  if (!receipt.ok && receipt.noWriteReason) return `设置已保存；${receipt.noWriteReason}`;
   const accepted = receipt.accepted;
   return receipt.ok && receipt.proof === 'write-ack' && typeof accepted === 'number' && Number.isFinite(accepted) && accepted >= 2 && accepted <= receipt.requested
     ? `设置已保存；本次 TDP 写入回执 ${accepted} W`

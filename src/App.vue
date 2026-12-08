@@ -1765,7 +1765,7 @@ async function applyGamepadTdp(delta: number, feedbackId: string, origin: Shared
         detail: { side: result.side },
       }));
     } else {
-      await complete({state:'failed',title:'TDP',message:result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。',silent:result.blocked==='cooldown'});
+      await complete({state:'failed',title:'TDP',message:result.noWriteReason ?? (result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。'),silent:result.blocked==='cooldown'});
     }
   } catch (e) {
     if (signal.aborted || e instanceof SkipApplyError) return;

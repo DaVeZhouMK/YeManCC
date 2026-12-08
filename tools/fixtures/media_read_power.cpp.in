@@ -1,0 +1,175 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media_shortcut.h"
+#include "sleep_power_revocation.h"
+#include <chrono>
+#include <future>
+#include <iostream>
+using json=ymcc::media::Json;
+namespace fspath=std::filesystem;
+namespace power=ymcc::sleeppower;
+namespace fs=std::filesystem;
+static power::SharedPowerV1 snapshot;
+static power::RevocationMirrors mirrors;
+static fs::path data;
+static std::unique_ptr<ymcc::media::Store> store;
+static unsigned calls=0,reads=0,failRead=0,successLogs=0,revokedLogs=0,policyCalls=0;
+static bool mirrorOnly=false;
+static void revoke(){++snapshot.generation;++snapshot.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){
+    if(size!=sizeof(snapshot))return 0;
+    if(++reads==failRead){if(mirrorOnly)mirrors.revoke();else revoke();}
+    *out=snapshot;return 1;
+}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++calls;return *store;}
+namespace ymcc::media::fixturePolicy {static std::string reason(){++policyCalls;return {};}}
+namespace ymcc::fixtureSource {static BOOL read(SYSTEM_POWER_STATUS& out){out.ACLineStatus=1;return TRUE;}}
+enum class PowerLifecycle { Ready };
+static std::atomic g_powerLifecycle{PowerLifecycle::Ready};
+static auto gameMediaSteamSession(){++calls;ymcc::steamsession::Session result;result.account=17;result.root=data.wstring();return result;}
+static void deckySidebarDiagnostic(const char*,const json& fields){
+    if(fields.at("ok")==true)++successLogs;
+    else if(fields.at("reason")=="media-power-transition")++revokedLogs;
+}
+/* POWER_SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+#define powerPolicy fixturePolicy
+#define powerSource fixtureSource
+static auto handlers=[] {
+/* HELPERS */
+    auto inventory=/* INVENTORY */;
+    auto prep=/* PREP */;
+    auto mediaSnapshot=/* SNAPSHOT */;
+    auto shortcut=/* SHORTCUT */;
+    return std::tuple{inventory,prep,mediaSnapshot,shortcut};
+}();
+#undef powerPolicy
+#undef powerSource
+static auto& inventory=std::get<0>(handlers);
+static auto& prep=std::get<1>(handlers);
+static auto& mediaSnapshot=std::get<2>(handlers);
+static auto& shortcut=std::get<3>(handlers);
+static unsigned checks=0;
+static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
+static bool rejected(const auto& work){try{work();return false;}catch(const PowerWriteAdmissionRejected&){return true;}}
+static void bytes(const fs::path& path,std::string_view value){fs::create_directories(path.parent_path());std::ofstream out(path,std::ios::binary);out<<value;if(!out)throw std::runtime_error("fixture write");}
+// A queued read may finish waiting for the existing named mutex after
+// retirement, but must refuse before inspecting the index in that case.
+static void checkSnapshotLock(bool refresh){
+    using namespace std::chrono_literals;
+    struct Retired{};
+    const auto file=data/L"config"/L"game-media.json";
+    const std::string malformed="not a media index";
+    const std::string valid=R"({"schemaVersion":1,"entries":{"fixture":{"key":"fixture","status":"ready"}},"aliases":{"old":"fixture"}})";
+    const auto readBytes=[&]{std::ifstream in(file,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+    const auto project=[&](const std::function<void()>& checkpoint){
+        return refresh?store->refreshSnapshot(checkpoint):store->snapshot(false,checkpoint);
+    };
+    bytes(file,malformed);
+    bool malformedRejected=false;
+    try{project({});}catch(const std::exception&){malformedRejected=true;}
+    check(malformedRejected,"malformed index control unexpectedly projected");
+    std::atomic<unsigned> checkpoints=0;
+    std::atomic<bool> retired=false;
+    std::promise<void> entered;auto firstCheckpoint=entered.get_future();
+    std::future<bool> result;
+    bool waiting=false;
+    {
+        ymcc::media::Lock held(data);
+        result=std::async(std::launch::async,[&]{
+            try{project([&]{if(++checkpoints==1)entered.set_value();if(retired.load())throw Retired{};});}
+            catch(const Retired&){return true;}
+            return false;
+        });
+        waiting=firstCheckpoint.wait_for(2s)==std::future_status::ready&&
+            result.wait_for(50ms)==std::future_status::timeout&&checkpoints==1;
+        retired=true;
+    }
+    const bool refused=result.get();
+    check(waiting&&refused&&checkpoints==2&&readBytes()==malformed,"retired snapshot did not refuse at the post-lock checkpoint");
+    bytes(file,valid);
+    const auto fresh=project([]{});
+    check(fresh.at("entries").size()==1&&fresh.at("entries").at("fixture").at("key")=="fixture"&&
+        fresh.at("aliases").at("old")=="fixture"&&readBytes()==valid,"fresh snapshot lost entry/alias or changed its input");
+}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)throw std::runtime_error("Expected private new fixture root");
+    data=fs::absolute(argv[1]);if(fs::exists(data))throw std::runtime_error("Fixture root already exists");
+    store=std::make_unique<ymcc::media::Store>(data);
+    snapshot.generation=7;snapshot.publicationRevision=19;snapshot.flags=power::kKnown|power::kHardwareAllowed;
+    const auto inv="gameMedia.inventory",pol="gameMedia.preparationPolicy";
+    auto oldInventory=ingress(inv,nullptr),oldCapacity=ingress(pol,nullptr);revoke();
+    check(rejected([&]{inventory(oldInventory);})&&calls==0,"old queued inventory entered old work in new Ready");
+    check(rejected([&]{prep(oldCapacity);})&&calls==0,"old queued capacity entered old work in new Ready");
+    check(!ingress(inv,{{"powerScope",json::array({7,0,0})},{"_nativeMediaReadPower",oldInventory["_nativeMediaReadPower"]}}).contains("_nativeMediaReadPower"),"stale renderer scope or forged Native proof was re-stamped");
+    snapshot.flags|=power::kNotificationPending;
+    check(!ingress(pol,{{"_nativeMediaReadPower",oldCapacity["_nativeMediaReadPower"]}}).contains("_nativeMediaReadPower"),"pending power retained a forged stamp");
+    check(rejected([&]{prep(ingress(pol,nullptr));})&&calls==0,"pending notification permitted capacity scans");
+    snapshot.flags&=~power::kNotificationPending;revoke();
+    json games=json::array();for(unsigned i=0;i<300;++i)games.push_back({{"primaryExecutable",ymcc::media::utf8((data/(L"game"+std::to_wstring(i)+L".exe")).wstring())},{"primaryProductName","Fixture"}});
+    const auto scan=data/L"state"/L"library-scan.json";bytes(scan,json{{"games",games}}.dump());
+    auto admitted=ingress(inv,{{"originMask",4}});failRead=reads+25;
+    check(rejected([&]{inventory(admitted);})&&revokedLogs==1&&successLogs==0,"inventory emitted partial success after revocation");
+    check(rejected([&]{inventory(admitted);}),"recovered Ready revived the same inventory");
+    check(inventory(ingress(inv,nullptr)).size()==300&&successLogs==1,"new inventory lost confirmed local rows");
+    bytes(data/L"artwork"/L"video"/L"00000000000000000000000000000001.mp4","fixture");
+    auto capacity=ingress(pol,nullptr);failRead=reads+7;
+    check(rejected([&]{prep(capacity);})&&policyCalls==0,"retired capacity reached policy notification output");
+    check(prep(ingress(pol,nullptr)).at("powerKnown")==true&&policyCalls==1,"new capacity result did not settle");
+    unsigned saxChecks=0;
+    check(rejected([&]{ymcc::media::scanProjection::parse(json{{"games",games}}.dump(),[&]{++saxChecks;throw PowerWriteAdmissionRejected("sax retired");});})&&saxChecks==1,"small scan parser did not checkpoint inside parse");
+    std::string vdf;auto str=[&](std::string_view v){vdf+=v;vdf.push_back(0);};
+    vdf.push_back(0);str("shortcuts");vdf.push_back(0);str("0");
+    for(unsigned i=0;i<500;++i){vdf.push_back(1);str("field"+std::to_string(i));str("value");}vdf.append(3,char(8));
+    auto path=data/L"shortcuts.vdf";bytes(path,vdf);unsigned vdfChecks=0;
+    check(rejected([&]{ymcc::media::observeShortcutInventory(path,17,[]{return 17u;},data,[&]{if(++vdfChecks>=4)throw PowerWriteAdmissionRejected("vdf retired");});})&&vdfChecks>=4,"VDF classified power retirement as a source failure");
+    constexpr auto snap="gameMedia.snapshot",shortRead="gameMedia.shortcut";
+    const json refresh={{"view","refresh-v1"},{"wallpaperPlayback",true}},target={{"gameId","2147483649"}};
+    json rows=json::object();for(unsigned i=0;i<144;++i){auto key="fixture-"+std::to_string(i);rows[key]={{"key",key},{"status","ready"}};}
+    const auto index=data/L"config"/L"game-media.json";const auto manifest=json{{"schemaVersion",1},{"entries",rows}}.dump();bytes(index,manifest);
+    vdf.clear();vdf.push_back(0);str("shortcuts");vdf.push_back(0);str("0");
+    vdf.push_back(2);str("appid");vdf.append("\1\0\0\200",4);vdf.push_back(1);str("exe");str(ymcc::media::utf8((data/L"game.exe").wstring()));
+    for(unsigned i=0;i<400;++i){vdf.push_back(1);str("tag"+std::to_string(i));str("fixture");}vdf.append(3,char(8));
+    const auto accountFile=data/L"userdata"/L"17"/L"config"/L"shortcuts.vdf";bytes(accountFile,vdf);
+    const auto oldSnapshot=ingress(snap,refresh),oldShortcut=ingress(shortRead,target);revoke();
+    const auto previousCalls=calls;
+    const bool staleSnapshotRefused=rejected([&]{mediaSnapshot(oldSnapshot);});
+    const bool staleShortcutRefused=rejected([&]{shortcut(oldShortcut);});
+    std::cout<<json{{"staleSnapshotRefused",staleSnapshotRefused},{"staleShortcutRefused",staleShortcutRefused},{"ownerCalls",calls-previousCalls}}.dump()<<'\n';
+    check(staleSnapshotRefused&&staleShortcutRefused&&calls==previousCalls,"old queued snapshot and shortcut must refuse before store/account access");
+    snapshot.flags|=power::kNotificationPending;
+    check(!ingress(shortRead,{{"gameId","2147483649"},{"_nativeMediaReadPower",oldShortcut.at("_nativeMediaReadPower")}}).contains("_nativeMediaReadPower"),"forged proof retained under pending notification");
+    auto pendingSnapshot=ingress(snap,refresh);snapshot.flags&=~power::kNotificationPending;
+    check(rejected([&]{mediaSnapshot(pendingSnapshot);}),"pending snapshot borrowed next publication");
+    const auto agedScope=json::array({snapshot.generation-1,snapshot.suspendSerial,snapshot.observedNotificationSequence});
+    check(!ingress(snap,{{"view","refresh-v1"},{"powerScope",agedScope}}).contains("_nativeMediaReadPower"),"stale renderer hint was relabelled");
+    auto sameGeneration=ingress(shortRead,target);
+    ++snapshot.observedNotificationSequence;++snapshot.publicationRevision;mirrors.revoke();
+    check(rejected([&]{shortcut(sameGeneration);}),"new notification within same generation cannot authorize old VDF work");
+    auto oldScan=ingress(snap,refresh);failRead=reads+35;
+    check(rejected([&]{mediaSnapshot(oldScan);})&&reads>=failRead,"revocation during cold index parse/normalization returned a snapshot");
+    check(rejected([&]{mediaSnapshot(oldScan);}),"retired index read revived after Ready");
+    auto latest=mediaSnapshot(ingress(snap,refresh));
+    check(latest.at("entries").size()==144,"fresh refresh lost rows");
+    check(mediaSnapshot(ingress(snap,{{"wallpaperPlayback",false}})).at("entries").size()==144,"ordinary full snapshot stopped working");
+    auto oldVdf=ingress(shortRead,target);failRead=reads+27;
+    check(rejected([&]{shortcut(oldVdf);})&&reads>=failRead,"revoked VDF/identity scan appeared complete");
+    check(rejected([&]{shortcut(oldVdf);}),"retired VDF read revived after Ready");
+    auto sticky=ingress(shortRead,target);const auto stickyGeneration=snapshot.generation,stickyPublication=snapshot.publicationRevision;
+    mirrorOnly=true;failRead=reads+34;
+    const bool stickyRejected=rejected([&]{shortcut(sticky);});mirrorOnly=false;
+    check(stickyRejected&&reads>=failRead&&snapshot.generation==stickyGeneration&&snapshot.publicationRevision==stickyPublication,
+        "active alias/identity check did not propagate sticky revocation with matching published facts");
+    const auto latestShortcut=shortcut(ingress(shortRead,target));
+    check(latestShortcut.at("shortcutAppId")=="2147483649"&&latestShortcut.at("accountId")=="17","fresh VDF lost confirmed row or active-account binding");
+    const auto readBytes=[](const fs::path& path){std::ifstream file(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(file),{});};
+    check(readBytes(index)==manifest&&readBytes(accountFile)==vdf,"read paths changed source bytes");
+    checkSnapshotLock(false);
+    checkSnapshotLock(true);
+    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

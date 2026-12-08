@@ -10,12 +10,13 @@ param(
     [Parameter(ParameterSetName = 'Field')] [ValidateCount(2, 2)] [string[]] $OnVirtualLocalWindow,
     [Parameter(ParameterSetName = 'Field')] [ValidateCount(2, 2)] [string[]] $OffActionWindow,
     [Parameter(ParameterSetName = 'Field')] [ValidateCount(2, 2)] [string[]] $OnActionWindow,
+    [scriptblock] $PythonCommand,
     [Parameter(Mandatory)] [string] $OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$python = if ($PythonCommand) { $PythonCommand } else { (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }
 $field = $PSCmdlet.ParameterSetName -eq 'Field'
 $virtualWindowArgs = @()
 if ($PSBoundParameters.ContainsKey('OffVirtualLocalWindow') -xor $PSBoundParameters.ContainsKey('OnVirtualLocalWindow')) {

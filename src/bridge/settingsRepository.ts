@@ -1192,6 +1192,7 @@ async function writeSettings(
     const content = JSON.stringify(next, null, 2);
     const request = confirmMonitorEditor ? settingsStore.writeMonitorEditor(path, content, {
       baseline, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }), ...(guardBootMode ? { guardBootMode: true } : {}),
+      ...(powerScope ? { powerScope, powerPublicationRevision } : {}),
     }) : confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline)
       : controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
       : fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
@@ -1367,7 +1368,7 @@ async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,
   confirmMonitorEditor?: (document: UnifiedSettings) => boolean, scoped?: Omit<ScopedSettingsWrite, 'confirm'>):Promise<UnifiedSettings> {
   if(!options.bootContext){
     const write=(revision?:number)=>confirmMonitorEditor
-      ? writeSettings(next,current,generation,path,false,revision,undefined,revision!==undefined,undefined,true,false,undefined,undefined,undefined,confirmMonitorEditor)
+      ? writeSettings(next,current,generation,path,false,revision,undefined,revision!==undefined,undefined,true,false,undefined,undefined,undefined,confirmMonitorEditor,scoped?.powerScope,scoped?.powerPublicationRevision)
       : writeSettings(next,current,generation,path,false,revision,scoped?.check,revision!==undefined,
         undefined,true,false,undefined,undefined,undefined,undefined,scoped?.powerScope,scoped?.powerPublicationRevision);
     if(!guardFirstBootPreferenceWrite(current,next,options))return write();
@@ -1884,8 +1885,10 @@ class MonitorEditorWriteConflict extends Error {
 }
 
 export async function updateMonitorEditorWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
-  select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean): Promise<T> {
-  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, undefined, settings => confirm(select(settings)))));
+  select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean,
+  power?: ScopedSettingsPublication & {check:()=>void}): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, undefined, settings => confirm(select(settings)),
+    power ? {...power,confirm:async()=>power.check()} : undefined)));
 }
 
 export async function updateMonitorUnderlayWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,

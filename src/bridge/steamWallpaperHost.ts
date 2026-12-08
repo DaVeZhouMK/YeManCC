@@ -1,7 +1,7 @@
 import {wallpaperPowerBlocked} from './wallpaperPowerPolicy';
 import {invoke,on,IpcPostError,IpcTimeoutError} from './ipc';
 import {subscribeGameMediaResume} from './gameMediaPreparationPolicy';
-import {onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,type SharedPowerLifecycleSnapshot} from './powerLifecycleState';
+import {onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,getSharedPowerLifecycle,sharedPowerWriteScope,type SharedPowerWriteScope,type SharedPowerLifecycleSnapshot} from './powerLifecycleState';
 import {SteamWallpaperDelivery} from './steamWallpaperDelivery';
 import {registerDeckyMirrorExtension} from './deckyMirrorExtensions';
 import type {MirrorPeer} from './deckyMirrorRelay';
@@ -11,11 +11,12 @@ import {getBackgroundOpacity,getBackgroundBlur} from './background';
 
 // A shortcut must come from the current account's VDF. Unknown EXEs enter the
 // shared owner's identification queue, rather than identifying on the render path.
-export async function resolveWallpaperTarget(id:string,name:string,call=invoke):Promise<WallpaperTarget|null>{
+export async function resolveWallpaperTarget(id:string,name:string,call=invoke,
+  scope:SharedPowerWriteScope|null=sharedPowerWriteScope(getSharedPowerLifecycle())):Promise<WallpaperTarget|null>{
   if(!/^\d{1,20}$/.test(id))return null;
   const numeric=BigInt(id);if(numeric<=0n||numeric>18446744073709551615n)return null;
   if(numeric<=2147483647n)return {appId:Number(numeric),name,verified:true};
-  const local=await call<{executable?:string;name?:string;appId?:number;verified?:boolean;shortcutAppId?:string;steamAccount?:string;accountId?:string}>('gameMedia.shortcut',{gameId:id},{timeoutMs:5000});
+  const local=await call<{executable?:string;name?:string;appId?:number;verified?:boolean;shortcutAppId?:string;steamAccount?:string;accountId?:string}>('gameMedia.shortcut',{gameId:id,...(scope?{powerScope:scope}:{})},{timeoutMs:5000});
   if(!local.executable)return null;
   return {appId:local.verified&&Number.isSafeInteger(local.appId)&&Number(local.appId)>0&&Number(local.appId)<=0x7fffffff?local.appId!:0,name:local.name||name,executable:local.executable,verified:local.verified===true,sourceTier:2,catalogSource:'steam-shortcut',shortcutAppId:local.shortcutAppId,steamAccount:local.steamAccount||local.accountId};
 }
@@ -52,7 +53,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   // consumes the public current facts, including same-generation revocation.
   const legacyResume=!!overrides.onResume&&!overrides.onPower;
   let powerAdmitted=legacyResume,powerSeen=false,powerGeneration=0,powerSuspendSerial=0,powerNotificationSequence=-1;
-  let powerAdmissionRevision=0;
+  let powerAdmissionRevision=0;let shortcutReadScope:SharedPowerWriteScope|null=null;
   const playbackEnabled=()=>powerAdmitted&&port.enabled();
   // Scopes local ordering only; peer/runId continue to own transport identity.
   const stateOwner=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
@@ -310,7 +311,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
       let shortcutFailure:'shortcut-read-timeout'|'shortcut-read-unavailable'|undefined;
       if(!current.target){
         cancelSelectionRetry();
-        const pending:Promise<WallpaperTarget|null>=resolveWallpaperTarget(current.appId,current.name,port.invoke).then(target=>{
+        const pending:Promise<WallpaperTarget|null>=resolveWallpaperTarget(current.appId,current.name,port.invoke,shortcutReadScope).then(target=>{
           // A missing shortcut is an observation, not a permanent cache entry.
           // The next existing media notification may carry a repaired mapping.
           // Keep successful targets cached; do not add polling or title guesses.
@@ -532,6 +533,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     const previousAdmissionRevision=powerAdmissionRevision;
     if(admissionRevoked)powerAdmissionRevision=admissionRevision;
     powerNotificationSequence=sequence;
+    shortcutReadScope=state.scopeReadbackPending===true?null:sharedPowerWriteScope(state);
     if(powerSeen&&powerAdmitted===admitted&&powerGeneration===generation&&powerSuspendSerial===suspendSerial&&!restartPending&&!admissionRevoked){
       if(recheckExhausted&&peer){exhaustedHiddenRead=null;recheckForegroundAfterRebind(peer,true);}
       return;

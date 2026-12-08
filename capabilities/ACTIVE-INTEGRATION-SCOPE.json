@@ -76,7 +76,7 @@
       ],
       "scope": "Existing TDP engine and CPU-based policy binding; manual CCD affinity and static CPU offset have separate explicit Settings admissions below; automatic voltage scheduling and legacy startup restoration remain off.",
       "authorityDecision": "performance.tdp-local-uxtu-library",
-      "libraryAcceptance": "PENDING_CURRENT_UPGRADE_EVIDENCE"
+      "libraryAcceptance": "UXTU_26_3_2_OFFLINE_VERIFIED_HARDWARE_PENDING"
     },
     {
       "id": "performance.ccd-affinity",

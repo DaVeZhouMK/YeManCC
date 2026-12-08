@@ -68,9 +68,8 @@ function normalizeBackgroundBlur(value: number): number {
 }
 
 export const backgroundGet = () => invoke<BackgroundState>('background.get');
-export const backgroundReadSelection = () => invoke<BackgroundState>('background.get', { withSelector: true });
-
 export type BackgroundSelectionPower = { powerScope: SharedPowerWriteScope; powerPublicationRevision: number };
+export const backgroundReadSelection = (power: BackgroundSelectionPower) => invoke<BackgroundState>('background.get', { withSelector: true, ...power });
 export const backgroundInstall = (source: string, expectedSelector: string, power: BackgroundSelectionPower) =>
   invoke<BackgroundState>('background.install', { source, expectedSelector, ...power }, { timeoutMs: 30000 });
 

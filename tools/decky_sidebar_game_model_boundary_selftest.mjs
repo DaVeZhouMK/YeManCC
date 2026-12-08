@@ -1,51 +1,110 @@
-import { task } from './fixtures/decky_task_paths.mjs';
-// Original EXE model characterization. User chose preservation, not a SteamID resolver.
-// Pure original functions only: no native bridge, business files or hardware.
+// Offline characterization of the production EXE store and Decky owner boundary.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import {createRequire} from 'node:module';
-const root=path.resolve(import.meta.dirname,'..');
-const require=createRequire(path.join(root,'package.json'));
-const {transformSync}=require('esbuild');
-const ts=require('typescript');
-const source=fs.readFileSync(path.join(root,'src/bridge/performanceSchedule.ts'),'utf8');
-function between(start,end){const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert.ok(a>=0&&b>a);return source.slice(a,b);}
-function load(text,globals={}){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,...globals,require:()=>{throw new Error('No real dependency/IO allowed');}});return module.exports;}
-const a=source.indexOf('const AUTO_MODES:'),end=source.indexOf('];',a)+2;assert.ok(a>=0&&end>a);
-const pure=source.slice(a,end)+'\n'+between('function isMode(','function normalizeConfig(')+'\n'+between('function normalizeCustomProfile(','function normalizeGameCustom(')+'\n'+between('export function resolveGameCustomProfiles(','export function getCustomRtssFor(');
-const {normalizeCustomProfile,resolveGameCustomProfiles}=load(pure+'\nmodule.exports.normalizeCustomProfile=normalizeCustomProfile;');
-const {gamePolicyKey}=load(fs.readFileSync(path.join(root,'src/bridge/gamePolicyHysteresis.ts'),'utf8'));
-const panel=fs.readFileSync(path.join(root,'src/components/GameCustomProfilePanel.vue'),'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
-const tree=ts.createSourceFile('GameCustomProfilePanel.ts',panel,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
-const needed=['cloneProfile','isCorePolicyMode','isHyperThreadMode','isPadPersonaOverride','isGyroOverride','makeEntry'];
-const optionNames=['PAD_PERSONA_OPTIONS','GYRO_OVERRIDE_OPTIONS','GYRO_LEGACY_OPTIONS'];
-const nodes=tree.statements.filter(node=>ts.isFunctionDeclaration(node)&&needed.includes(node.name?.text)||ts.isVariableStatement(node)&&node.declarationList.declarations.some(declaration=>optionNames.includes(declaration.name.getText(tree))));
-assert.equal(nodes.length,needed.length+optionNames.length);
-const {makeEntry}=load(nodes.map(node=>node.getText(tree)).join('\n')+'\nmodule.exports.makeEntry=makeEntry;',{gameName:{value:'Fixture game'}});
-const results=[];const check=(name,action)=>{action();results.push(name);};
-const base={cpuPreset:'balanced',coreMode:'big',tdpMax:20,fpsTarget:60,cpuTarget:'none',tdpStrategy:'none'};
-const schedule={active:{ac:'balanced',dc:'eco'},profiles:{ac:{performance:{...base,tdpMax:35},balanced:{...base,tdpMax:28}},dc:{eco:{...base,tdpMax:8},balanced:{...base,tdpMax:22}}}};
-check('Steam and non-Steam observations use the same original EXE key',()=>{const g={path:'C:/Games/MyGame.EXE',pid:1};assert.equal(gamePolicyKey(g),'mygame.exe');assert.equal(gamePolicyKey({...g,steamAppId:'480'}),gamePolicyKey(g));});
-check('Steam AppID changes cannot create a second configuration key',()=>{assert.equal(gamePolicyKey({path:'C:/Games/Game.exe',steamAppId:'480'}),gamePolicyKey({path:'C:/Games/Game.exe',steamAppId:'570'}));});
-check('same EXE basenames share the original key even across paths and Steam identities',()=>{assert.equal(gamePolicyKey({path:'C:/A/Game.exe',pid:1,steamAppId:'480'}),gamePolicyKey({path:'D:/B/Game.exe',pid:2,steamAppId:'570'}));});
-check('path beats display title; missing path uses original name fallback',()=>{assert.equal(gamePolicyKey({path:'C:/Games/actual.exe',name:'Store title'}),'actual.exe');assert.equal(gamePolicyKey({name:'Portable'}),'portable.exe');});
-check('unavailable game does not invent an AppID or executable key',()=>assert.equal(gamePolicyKey(null),''));
-const entry=normalizeCustomProfile({displayName:'sample',ac:{...base,tdpMax:25},dc:{...base,tdpMax:15},steamAppId:'480',inheritDc:true},base);
-check('original normalizer does not expose new SteamID or inheritance fields',()=>{assert.ok(!Object.hasOwn(entry,'steamAppId'));assert.ok(!Object.hasOwn(entry,'inheritDc'));});
-check('legacy missing enabled flag remains active; explicit false stays inactive',()=>{assert.equal(entry.enabled,true);assert.equal(normalizeCustomProfile({...entry,enabled:false},base).enabled,false);});
-check('unset legacy AC/DC modes keep original saved snapshots',()=>{const value=resolveGameCustomProfiles(entry,schedule);assert.equal(value.ac.tdpMax,25);assert.equal(value.dc.tdpMax,15);});
-check('an explicit AC mode uses original preset; untouched legacy DC is not dynamic inheritance',()=>{entry.acMode='performance';schedule.active.dc='balanced';const value=resolveGameCustomProfiles(entry,schedule);assert.equal(value.ac.tdpMax,35);assert.equal(value.dc.tdpMax,15);});
-check('changing referenced preset affects mode-based entries through the original resolver',()=>{schedule.profiles.ac.performance.tdpMax=37;assert.equal(resolveGameCustomProfiles(entry,schedule).ac.tdpMax,37);});
-check('follow is a display sentinel, not a new persisted AC/DC mode',()=>{const normalized=normalizeCustomProfile({ac:base,dc:base,acMode:'follow'},base);assert.equal(normalized.acMode,undefined);assert.equal(resolveGameCustomProfiles(normalized,schedule).ac.tdpMax,20);});
-const created=makeEntry(undefined,schedule,{...schedule.active});
-check('original panel creation remembers both current preset names and snapshots',()=>{assert.equal(created.acMode,'balanced');assert.equal(created.dcMode,'balanced');assert.equal(created.ac.tdpMax,28);assert.equal(created.dc.tdpMax,22);assert.notEqual(created.ac,schedule.profiles.ac.balanced);});
-check('original creation saves disabled; first dropdown is not already a hardware activation',()=>{assert.equal(created.enabled,false);});
-check('original creation carries the existing big-small core default; activation must not hide it',()=>{assert.equal(created.corePolicyMode,'big-small');assert.equal(created.corePolicyEnabled,true);assert.equal(created.hyperThreadPolicyEnabled,false);});
-check('original edit preserves existing enable and input-policy values',()=>{const previous={...created,enabled:true,corePolicyMode:'only-small',hyperThreadPolicy:'off',padPersona:'elite',gyroOverride:'racing'};const edited=makeEntry(previous,schedule,{ac:'performance',dc:'eco'});assert.equal(edited.enabled,true);assert.equal(edited.corePolicyMode,'only-small');assert.equal(edited.hyperThreadPolicy,'off');assert.equal(edited.padPersona,'elite');assert.equal(edited.gyroOverride,'racing');});
-const host=fs.readFileSync(path.join(root,'src/bridge/deckyMirrorHost.ts'),'utf8');
-check('production uses original EXE key and resolver, with thin game binding and no raw hardware API',()=>{assert.ok(host.includes('entries[gamePolicyKey(game)]'));assert.ok(host.includes('resolveGameCustomProfiles(entry,schedule!)'));assert.ok(host.includes('gameActions.execute(command,args,context)'));assert.ok(host.includes('save: saveGameCustomConfig'));assert.ok(!host.includes('applyGameCustomProfiles('));});
-const record={project:'YMCC Decky 侧边栏',stage:process.argv.includes('--stage14')?'Implementation14':process.argv.includes('--stage13')?'Implementation13':process.argv.includes('--stage12')?'Implementation12':process.argv.includes('--stage11')?'Implementation11':process.argv.includes('--stage10')?'Implementation10':'Implementation08',dateHongKong:'2026-10-09',cases:results.length,results,originalFunctionsExecuted:true,originalModelEdited:true,configurationIO:false,hardwareIO:false,compatibilityExtensionRequired:true,extension:'optional remembered gyroPreset in original EXE record, no second store',latestHumanDecision:'Preserve EXE keys, matching, remembering and original AC/DC resolution; supplemental SteamID remains volatile',steamIdPrimaryKey:false,secondBusinessStore:false,gameWritesEnabled:true,activationRoutePreparationRemaining:false};
-fs.writeFileSync(path.resolve(task,process.argv.includes('--stage14')?'validation/GAME-MODEL-BOUNDARY-IMPLEMENTATION14.json':process.argv.includes('--stage13')?'validation/GAME-MODEL-BOUNDARY-IMPLEMENTATION13.json':process.argv.includes('--stage12')?'validation/GAME-MODEL-BOUNDARY-IMPLEMENTATION12.json':process.argv.includes('--stage11')?'validation/GAME-MODEL-BOUNDARY-IMPLEMENTATION11.json':process.argv.includes('--stage10')?'validation/GAME-MODEL-BOUNDARY-IMPLEMENTATION10.json':'validation/GAME-MODEL-BOUNDARY-IMPLEMENTATION08.json'),JSON.stringify(record,null,2));
-console.log(`EXE-preserving original game model characterized: ${results.length}`);
+import { createRequire } from 'node:module';
+const root = path.resolve(import.meta.dirname, '..');
+const require = createRequire(path.join(root, 'package.json'));
+const { transformSync } = require('esbuild'), ts = require('typescript');
+const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+assert.equal(process.argv.length, 2, 'This fixture emits only stdout; historical staging flags are not supported');
+function load(text, globals = {}, imports = {}) {
+  const module = { exports: {} };
+  vm.runInNewContext(transformSync(text, {loader:'ts', format:'cjs'}).code, {
+    module, exports: module.exports, structuredClone, ...globals, require: name => {
+      if (Object.hasOwn(imports,name)) return imports[name];
+      throw Error(`Unexpected dependency: ${name}`);
+    },
+  });
+  return module.exports;
+}
+function extract(file, names) {
+  const tree = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  return names.map(name => {
+    const hits = tree.statements.filter(node => ts.isFunctionDeclaration(node) && node.body && node.name?.text === name);
+    assert.equal(hits.length, 1, `${file}: ${name}`);
+    return hits[0].getText(tree);
+  }).join('\n');
+}
+const policy = load(read('src/bridge/gamePolicyHysteresis.ts'));
+const { gamePolicyKey } = policy;
+const { createGameMirrorActions } = load(read('src/bridge/deckyGameActions.ts'), {}, {'./gamePolicyHysteresis':policy});
+const snapshot = load(read('src/bridge/settingsSnapshot.ts'), {}, {vue:require('vue')});
+const merge = load(extract('src/bridge/settingsRepository.ts', ['isObject','mergeSettings','mergeSettingsSnapshots']), snapshot);
+const controls = load(read('src/bridge/performanceControls.ts'));
+const persona = load(read('src/bridge/controllerPersona.ts'));
+const frames = load(read('src/bridge/frameRateModel.ts'));
+const base = { cpuPreset:'balanced', coreMode:'big', tdpMax:20, fpsTarget:60, cpuTarget:'none', tdpStrategy:'none' };
+const schedule = { active:{ac:'balanced',dc:'eco'}, profiles:{ac:{performance:{...base},balanced:{...base,tdpMax:28}},dc:{eco:{...base,tdpMax:8}}} };
+const { normalizeGameCustom, normalizeCustomProfile, resolveGameCustomProfiles } = load(extract('src/bridge/performanceSchedule.ts', [
+  'normalizeProfile','customObject','repairCustomTypes','malformedCustomTypes','savedCustomInputOverrides',
+  'normalizeCustomControls','normalizeCustomSide','normalizeCustomProfile','normalizeGameCustom','resolveGameCustomProfiles',
+]) + '\nmodule.exports={normalizeGameCustom,normalizeCustomProfile,resolveGameCustomProfiles};', {
+  ...snapshot, ...merge, ...controls, ...persona, ...frames, defaultPerformanceScheduleConfig:()=>schedule,
+  gameCustomCacheGeneration:0, getSettingsGeneration:()=>1,
+});
+const results = [];
+async function check(name, action) { await action(); results.push(name); }
+await check('Steam and non-Steam observations share the EXE key despite different AppIDs and paths', () => {
+  for (const steamAppId of [undefined,'480','570'])
+    assert.equal(gamePolicyKey({path:'C:/Games/MyGame.EXE',pid:1,steamAppId}), 'mygame.exe');
+  assert.equal(gamePolicyKey({path:'D:/Other/MyGame.exe',pid:2,steamAppId:'480'}), 'mygame.exe');
+});
+await check('path wins over display title; name-only fallback remains; missing game has no key', () => {
+  assert.equal(gamePolicyKey({path:'C:/Games/actual.exe',name:'Store title'}), 'actual.exe');
+  assert.equal(gamePolicyKey({name:'Portable'}), 'portable.exe');
+  assert.equal(gamePolicyKey(null), '');
+});
+const ac = {...base,tdpMax:25,fpsTarget:90}, dc = {...base,tdpMax:15,fpsTarget:45};
+const legacy = {displayName:'First',ac,dc,acMode:'balanced',dcMode:'eco',steamAppId:'480',inheritDc:true,
+  padPersona:'elite',gyroOverride:'racing',future:{keep:true}};
+const file = {version:1,entries:{'MyGame.EXE':legacy,'mygame.exe':{...legacy,displayName:'Duplicate',enabled:false}}};
+const stored = normalizeGameCustom(file), entry = stored.entries['mygame.exe'];
+await check('lowercase EXE map keeps the first case-collision record; metadata does not become a lookup key', () => {
+  assert.deepEqual(Object.keys(stored.entries), ['mygame.exe']);
+  assert.equal(entry.displayName,'First'); assert.equal(entry.steamAppId,'480'); assert.equal(entry.inheritDc,true);
+  entry.future.keep=false; assert.equal(legacy.future.keep,true);
+});
+await check('legacy missing enabled remains active; explicit false and malformed enables do not activate', () => {
+  assert.equal(entry.enabled,true);
+  for (const enabled of [false,null,'true']) assert.equal(normalizeCustomProfile({...legacy,enabled},base).enabled,false);
+});
+await check('retained AC/DC mode metadata does not make saved banks follow changing presets', () => {
+  assert.deepEqual([entry.acMode,entry.dcMode], ['balanced','eco']);
+  for(const active of ['balanced','performance']) {
+    schedule.active.ac=active; schedule.profiles.dc.eco.tdpMax++;
+    const value=resolveGameCustomProfiles(entry,schedule);
+    assert.deepEqual([value.ac.tdpMax,value.dc.tdpMax],[25,15]);
+    assert.notEqual(value.ac,entry.ac);
+  }
+});
+await check('continuous AC/DC controls remain independent and detached from legacy performance snapshots', () => {
+  const seed = {version:1,ac:controls.defaultContinuousBank('ac'),dc:controls.defaultContinuousBank('dc')};
+  seed.ac.tdp=28; seed.dc.tdp=16;
+  const normalized=normalizeCustomProfile({...legacy,controls:seed},base), resolved=resolveGameCustomProfiles(normalized,schedule);
+  assert.deepEqual([resolved.ac.controls.tdp,resolved.dc.controls.tdp],[28,16]);
+  resolved.ac.controls.tdp=10;
+  assert.equal(normalized.controls.ac.tdp,28); assert.equal(seed.ac.tdp,28);
+});
+await check('legacy FPS splits into a separate EXE record without changing enable state or replacing explicit zero', () => {
+  assert.deepEqual([stored.rtss['mygame.exe'].acFps,stored.rtss['mygame.exe'].dcFps],[90,45]);
+  const separate=normalizeGameCustom({...file,rtss:{'MYGAME.exe':{enabled:true,acFps:0,dcFps:60}}});
+  assert.deepEqual([separate.rtss['mygame.exe'].acFps,separate.rtss['mygame.exe'].dcFps],[0,60]);
+  assert.equal(separate.entries['mygame.exe'].enabled,true);
+});
+await check('legacy game-input adapter refuses supported-looking writes without consulting any storage or hardware dependency', async () => {
+  for(const args of [{field:'padPersona',value:'elite'},{field:'gyroPreset',value:'fps'}]) {
+    const deps=new Proxy({}, {get(){throw Error('Unexpected legacy dependency');}});
+    await assert.rejects(createGameMirrorActions(deps).execute('game.setField',args,{}), /GAME_MIRROR_INPUT_GLOBAL/);
+  }
+  assert.equal(entry.padPersona,'elite'); assert.equal(entry.gyroOverride,'racing');
+});
+await check('host statically routes profile creation to the shared owner and controller edits to global actions', () => {
+  const host=read('src/bridge/deckyMirrorHost.ts');
+  assert.match(host,/profileConfig\.entries\[gamePolicyKey\(game\)\]/);
+  assert.match(host,/createProfileMirrorActions\(\{[^\n]*import:\s*importGameCustomProfile/);
+  assert.match(host,/args\.field === 'profile'\)return profileActions\.execute\(args,context\)/);
+  assert.match(host,/\['padPersona','gyroEnabled','gyroPreset'\]\.includes\(String\(args\.field\)\)\)return globalActions\.execute\(args,context\)/);
+});
+console.log(JSON.stringify({pass:true,count:results.length,cases:results,configurationIO:false,hardwareIO:false}));

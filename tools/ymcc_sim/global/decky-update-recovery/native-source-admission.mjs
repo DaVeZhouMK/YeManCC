@@ -446,8 +446,14 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  }else if(tagged)throw Error('Projection fixture must bind the actual posted window receipt');
  parts.FOCUS_TICKET=focusIsolation[0];
  if(template.includes('@@RADIAL_PUBLIC_POWER@@'))parts.RADIAL_PUBLIC_POWER=main.includes('static bool radialOverlaySharedPowerChanged(')?
-  [fn('radialPowerPeriod','static bool radialOverlaySamePowerPeriod('),fn('radialPublicPower','static bool radialOverlaySharedPowerChanged('),
-   fn('radialPowerCreate','static json radialCreateForPower(')].join('\n'):'';
+  [fn('radialObserveRevocation','[[maybe_unused]] static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation('),
+   fn('radialAdmissionError','struct PowerWriteAdmissionRejected :')+';',fn('radialWriteScope','class PowerPolicyWriteScope {')+';',
+   fn('radialPowerPeriod','static bool radialOverlaySamePowerPeriod('),fn('radialPublicPower','static bool radialOverlaySharedPowerChanged('),
+   fn('radialRetireDocument','static void radialRetireDocument() {'),
+   fn('radialPowerCreate','static json radialCreateForPower('),
+   fn('radialTrySummon','static bool radialTrySummonRequest(const char* source'),
+   fn('radialSummonDelivery','static bool radialSummonDeliveryCurrent('),
+   fn('radialRequest','static json radialRequestForPower(')].join('\n'):'';
  parts.FOCUS_ISOLATION=focusIsolation.slice(1).join('\n');
  parts.FOCUS_RETURN_TIMER=fn('focusSessionPowerAllowsAction','static bool focusSessionPowerAllowsAction(')+'\nstatic LRESULT productionFocusReturnTimer(WPARAM w){\n'+focusReturnTimer+'\nreturn 0;\n}';
  if(template.includes('@@POWER_SOURCE_RECOVERY@@')){

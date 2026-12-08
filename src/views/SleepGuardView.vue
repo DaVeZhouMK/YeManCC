@@ -69,7 +69,10 @@ const acBtnIdx = ref<PowerBtnIdx | null>(null);
 const dcBtnIdx = ref<PowerBtnIdx | null>(null);
 let powerButtonReadRevision = 0;
 let powerButtonWriting = false;
-const powerButtonReadbackPending = ref(false);
+const powerButtonReadbackPending = ref(true);
+let powerButtonReadKey: string | undefined;
+const acPowerButtonMenu = ref<{ closeMenu: () => void } | null>(null);
+const dcPowerButtonMenu = ref<{ closeMenu: () => void } | null>(null);
 let powerButtonReadbackInFlight = false;
 const sleepPowerPlanOptimizationEnabled = ref<boolean | null>(null);
 let sleepPlanRevision = 0;
@@ -99,7 +102,12 @@ function reconcileSleepPowerReceipts(power: SharedPowerLifecycleSnapshot): void 
     void refreshStaticWakeStatus(powerKey);
   }
   void reconcileSleepTimeouts();
+  observePowerButtonScope(powerKey);
   void reconcilePowerButtons();
+  if (powerKey !== hibStatePowerKey) {
+    hibStatePowerKey = powerKey;
+    invalidateHibernateState();
+  }
   void reconcileHibernateState();
   void reconcileHibernateSize();
   void reconcileSleepGuardConfig();
@@ -227,17 +235,38 @@ function toggleTimeoutExpanded(event?: MouseEvent): void {
 // 系统休眠
 const hibernateOn = ref<boolean | null>(null); // null=未检测（不强制设默认值）
 const fullS4Available = ref<boolean | null>(null);
-const sleepCapabilities = ref<{ modern: boolean; classic: boolean } | null>(null);
+const sleepCapabilities = ref<{ modern: boolean | null; classic: boolean | null } | null>(null);
+// Both native consumers need original S0 entry evidence. Saving an off
+// preference remains allowed if current support is unavailable or unknown.
+const canEnableS0Repairs = computed(() => !hibReadbackPending.value && sleepCapabilities.value?.modern === true);
+const s0RepairCapabilityHint = computed(() => {
+  if (hibReadbackPending.value) return '睡眠能力待确认，暂不能开启此项。';
+  return sleepCapabilities.value?.modern === false
+    ? '此设备未报告支持 S0；此项不适用于 S3 睡眠或 S4 休眠。'
+    : '尚未确认 S0 现代待机支持，暂不能开启此项。';
+});
+// The timeout preference can be saved independently of capability. Native
+// admits the retry only from the original Windows S0 power-button evidence.
+const sleepTimeoutCapabilityHint = computed(() => {
+  if (hibReadbackPending.value) return '睡眠能力待确认；此项仅适用于 S0 现代待机。';
+  if (sleepCapabilities.value?.modern === true) return '适用于 S0 现代待机，不适用于 S3 睡眠或 S4 休眠。';
+  if (sleepCapabilities.value?.modern === false) return '系统未报告支持 S0；不适用于 S3 睡眠或 S4 休眠。';
+  return '尚未确认 S0 现代待机支持；没有对应的 Windows 入睡事件时不会重试。';
+});
 const sleepCapabilityLabel = computed(() => {
   if (hibLoading.value || hibReadbackPending.value) return '待确认';
   const caps = sleepCapabilities.value;
-  if (!caps) return '未知';
+  if (!caps || (caps.modern === null && caps.classic === null)) return '未知';
+  if (caps.modern === null) return `${caps.classic ? 'S3 传统睡眠' : '未报告支持 S3'}；S0 支持情况未知`;
+  if (caps.classic === null) return `${caps.modern ? 'S0 现代待机' : '未报告支持 S0'}；S3 支持情况未知`;
   if (caps.modern && caps.classic) return 'S0 现代待机、S3 传统睡眠';
   if (caps.modern) return 'S0 现代待机';
   if (caps.classic) return 'S3 传统睡眠';
   return '未报告支持 S0 或 S3';
 });
-const canUseHibernate = computed(() => hibernateOn.value === true && fullS4Available.value === true && !hibReadbackPending.value);
+// File presence and the registry switch cannot replace a positive S4 capability receipt.
+const canUseHibernate = computed(() => hibernateSupported.value === true &&
+  hibernateOn.value === true && fullS4Available.value === true && !hibReadbackPending.value);
 const clearOnlyHibernateTimeoutOptions = timeoutOptions.map(option => ({ ...option, disabled: option.value !== 0 }));
 function hibernateTimeoutUnavailable(side: 'ac' | 'dc') {
   return !canUseHibernate.value && timeoutValue('hibernate', side) <= 0;
@@ -246,6 +275,7 @@ const hibernateSupported = ref<boolean | null>(null); // null=能力未知；未
 const hibLoading = ref(true); // 独立加载；失败时结束 loading 并保留“未知但可安全开启”状态
 const hibReadbackPending = ref(false);
 let hibStateRevision = 0;
+let hibStatePowerKey: string | undefined;
 let hibStateWriting = false;
 let hibReadbackInFlight = false;
 const hibSize = ref<number | null>(null);
@@ -351,8 +381,10 @@ async function refreshHibernateState(ownsRead = () => true) {
     hibernateSupported.value = state.supportedKnown ? state.supported : null;
     hibernateOn.value = state.enabledKnown ? state.enabled : null;
     fullS4Available.value = typeof state.fullS4Available === 'boolean' ? state.fullS4Available : null;
-    sleepCapabilities.value = typeof state.modernStandbySupported === 'boolean' && typeof state.traditionalS3Supported === 'boolean'
-      ? { modern: state.modernStandbySupported, classic: state.traditionalS3Supported } : null;
+    sleepCapabilities.value = {
+      modern: typeof state.modernStandbySupported === 'boolean' ? state.modernStandbySupported : null,
+      classic: typeof state.traditionalS3Supported === 'boolean' ? state.traditionalS3Supported : null,
+    };
   } catch {
     if (!current()) return null;
     hibernateSupported.value = null;
@@ -374,11 +406,18 @@ function beginHibernateStateWrite() {
 function finishHibernateStateWrite(ownsReceipt: () => boolean) {
   hibStateWriting = false;
   if (!staticWakeViewActive || ownsReceipt()) return;
+  invalidateHibernateState();
+  void reconcileHibernateState();
+}
+
+function invalidateHibernateState() {
+  ++hibStateRevision;
+  hibLoading.value = false;
+  hibernateSupported.value = null;
   hibernateOn.value = null;
   fullS4Available.value = null;
   sleepCapabilities.value = null;
   hibReadbackPending.value = true;
-  void reconcileHibernateState();
 }
 
 async function reconcileHibernateState() {
@@ -599,36 +638,34 @@ async function reconcileSleepGuardConfig() {
 
 async function refresh() {
   // 与整页其他检测解耦：AC/DC、电源方案或内存 IPC 异常不能拖死系统休眠开关。
-  const hibernateRefresh = hibReadbackPending.value ? reconcileHibernateState() :
-    hibStateWriting ? undefined : refreshHibernateState();
+  const powerKey = staticWakeReadbackKey(getSharedPowerLifecycle());
+  if (!hibStateWriting && powerKey !== hibStatePowerKey) {
+    hibStatePowerKey = powerKey;
+    invalidateHibernateState();
+  }
+  if (!powerKey && !hibStateWriting) hibReadbackPending.value = true;
+  const hibernateRefresh = hibStateWriting ? undefined : hibReadbackPending.value ? reconcileHibernateState() :
+    refreshHibernateState(() => !!powerKey && staticWakeReadbackKey(getSharedPowerLifecycle()) === powerKey);
   void refreshStaticWakeStatus();
   void refreshStaticWakePreference();
   void refreshSleepPlanPreference();
   await (sleepGuardReadbackPending ? reconcileSleepGuardConfig() : refreshSleepGuardConfig());
-  // 并行加载电源按钮、系统休眠状态
-  const buttonsRevision = ++powerButtonReadRevision;
-  const readButtons = !powerButtonReadbackPending.value;
+  // 电源键和当前方案共用协调层回执，不能使用跨挂起的旧读取结果。
+  observePowerButtonScope(staticWakeReadbackKey(getSharedPowerLifecycle()));
+  if (!powerButtonWriting) powerButtonReadbackPending.value = true;
+  const powerButtonsRefresh = reconcilePowerButtons();
   const sizeRevision = ++hibSizeRevision;
   const readSize = !hibSizeReadbackPending.value;
-  const [schemeRes, acBtnRes, dcBtnRes, hibSizeRes, memRes, timeoutRes] = await Promise.allSettled([
-    getActiveScheme(),
-    readButtons ? getPowerBtnIdx(true) : Promise.resolve(null),
-    readButtons ? getPowerBtnIdx(false) : Promise.resolve(null),
+  const [hibSizeRes, memRes, timeoutRes] = await Promise.allSettled([
     readSize ? readHibernateSize() : Promise.resolve(null),
     readTotalMemoryGB(),
     timeoutReadbackPending.value ? reconcileSleepTimeouts() : refreshSleepTimeouts(),
   ]);
-  if (schemeRes.status === 'fulfilled') activeSchemeGuid.value = schemeRes.value.toLowerCase();
-  if (readButtons && !powerButtonWriting && buttonsRevision === powerButtonReadRevision) {
-    acBtnIdx.value = acBtnRes.status === 'fulfilled' ? acBtnRes.value : null;
-    dcBtnIdx.value = dcBtnRes.status === 'fulfilled' ? dcBtnRes.value : null;
-  }
   if (readSize && sizeRevision === hibSizeRevision && hibSizePending.value === null && !hibSizeReadbackPending.value)
     hibSize.value = hibSizeRes.status === 'fulfilled' ? hibSizeRes.value : null;
   if (memRes.status === 'fulfilled') memGB.value = memRes.value;
   if (timeoutRes.status === 'rejected') timeoutLoading.value = false;
-  if (!readButtons) void reconcilePowerButtons();
-  await hibernateRefresh;
+  await Promise.all([hibernateRefresh, powerButtonsRefresh]);
 }
 
 async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boolean, value: string | number, accepted?: () => void) {
@@ -691,6 +728,7 @@ function ownsSleepProtectionFeedback(epoch: number) {
 
 async function setSleepGuardOption(option: SleepGuardOption, value: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
+  if (value && (option === 'retryOnEntryFailure' || option === 'retryOnNonUserWake') && !canEnableS0Repairs.value) return;
   const epoch = staticWakeFeedbackEpoch;
   const key = staticWakeReadbackKey(getSharedPowerLifecycle());
   const ownsPower = () => !!key && staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
@@ -849,15 +887,28 @@ async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
 }
 
 // ── 电源按钮按下操作 ──
+function observePowerButtonScope(key: string | undefined) {
+  if (key === powerButtonReadKey) return;
+  powerButtonReadKey = key;
+  ++powerButtonReadRevision;
+  powerButtonReadbackPending.value = true;
+  activeSchemeGuid.value = '';
+  acPowerButtonMenu.value?.closeMenu();
+  dcPowerButtonMenu.value?.closeMenu();
+}
+
 async function reconcilePowerButtons() {
   if (!staticWakeViewActive || !powerButtonReadbackPending.value || powerButtonReadbackInFlight || powerButtonWriting) return;
   const key = staticWakeReadbackKey(getSharedPowerLifecycle());
-  if (!key) return;
+  if (!key || key !== powerButtonReadKey) return;
+  const revision = powerButtonReadRevision;
   powerButtonReadbackInFlight = true;
-  const ownsRead = () => staticWakeViewActive && staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
+  const ownsRead = () => staticWakeViewActive && revision === powerButtonReadRevision &&
+    staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
   try {
-    const [ac, dc] = await Promise.allSettled([getPowerBtnIdx(true), getPowerBtnIdx(false)]);
+    const [scheme, ac, dc] = await Promise.allSettled([getActiveScheme(), getPowerBtnIdx(true), getPowerBtnIdx(false)]);
     if (!ownsRead()) return;
+    activeSchemeGuid.value = scheme.status === 'fulfilled' ? scheme.value.toLowerCase() : '';
     acBtnIdx.value = ac.status === 'fulfilled' ? ac.value : null;
     dcBtnIdx.value = dc.status === 'fulfilled' ? dc.value : null;
     powerButtonReadbackPending.value = false;
@@ -948,8 +999,8 @@ async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => vo
     if (staticWakeViewActive && dispatched && !settled) {
       target.value = null;
       powerButtonReadbackPending.value = true;
-      void reconcilePowerButtons();
     }
+    if (powerButtonReadbackPending.value) void reconcilePowerButtons();
   }
   accepted?.();
 }
@@ -1185,6 +1236,17 @@ async function onHibSize(v: number) {
   }
 }
 
+const s4AvailabilityLabel = computed(() => {
+  if (hibLoading.value || hibReadbackPending.value) return '待确认';
+  if (hibernateSupported.value === false) return '此设备不支持 S4 休眠';
+  if (hibernateSupported.value === null) return 'S4 支持情况未知';
+  if (hibernateOn.value === null) return '系统休眠开关状态未知';
+  if (!hibernateOn.value) return '系统休眠已关闭';
+  if (fullS4Available.value === null) return '完整休眠文件状态未知';
+  if (!fullS4Available.value) return '当前没有可用的完整休眠文件';
+  return '完整 S4 休眠可用';
+});
+
 const hibDesc = computed(() => {
   if (hibReadbackPending.value) return '状态待确认';
   if (hibLoading.value) return '检测中…';
@@ -1226,26 +1288,30 @@ refresh();
        <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" data-key-feedback-own-cue @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
        <p id="sleep-static-wake-status" role="status" aria-label="静态唤醒屏蔽状态" :title="staticWakeSummary">{{staticWakeSummary}}</p>
       </div>
-      <Toggle :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="明确入睡失败时重试，电源键唤醒优先" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
-      <Toggle :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="电源键睡眠满240秒仍在运行时重试，唤醒优先" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
-      <Toggle :model-value="cfg.retryOnNonUserWake" label="供电变动唤醒重睡" description="电源变动唤醒后重睡，电源键唤醒优先" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
+      <Toggle class="sleep-action-help" :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="仅适用于 S0 现代待机：物理电源键发起睡眠且确认入睡失败时重试，人工唤醒优先。" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnEntryFailure)" :aria-describedby="canEnableS0Repairs ? undefined : 'sleep-entry-failure-capability'" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
+      <p v-if="!canEnableS0Repairs" id="sleep-entry-failure-capability" class="sleep-warning" role="status" aria-label="入睡失败重试适用性">{{s0RepairCapabilityHint}}{{cfg.retryOnEntryFailure ? ' 已保存的开关仍可关闭。' : ''}}</p>
+      <Toggle class="sleep-action-help" :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="满 240 秒仍未确认入睡且符合条件时重试，人工唤醒优先。" :disabled="busy||!sleepGuardReady" aria-describedby="sleep-timeout-capability" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
+      <p id="sleep-timeout-capability" class="sleep-capability" role="status" aria-label="睡眠超时适用性">{{sleepTimeoutCapabilityHint}} 当前供电下的电源键操作须为「睡眠」，且 Windows 须提供本轮由物理电源键发起睡眠的证据；仅暗屏不触发重试。</p>
+      <Toggle class="sleep-action-help" :model-value="cfg.retryOnNonUserWake" label="非手动唤醒重睡" description="仅适用于 S0 现代待机：电源键发起睡眠后，仅在 Windows 报告非手动唤醒且符合条件时重试；插拔电源本身不会触发重睡。" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnNonUserWake)" :aria-describedby="canEnableS0Repairs ? undefined : 'sleep-non-user-resleep-capability'" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
+      <p v-if="!canEnableS0Repairs" id="sleep-non-user-resleep-capability" class="sleep-warning" role="status" aria-label="非手动唤醒重睡适用性">{{s0RepairCapabilityHint}}{{cfg.retryOnNonUserWake ? ' 已保存的开关仍可关闭。' : ''}}</p>
      </div>
     </template>
     <template #power>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="power"/>电源键操作</h3><span>插电与电池分别设置</span></div>
       <div class="sleep-power-grid">
-       <label><span class="supply-label ac"><InlineIcon name="plug"/>插电 · AC</span><Dropdown :model-value="acBtnIdx ?? ''" :placeholder="powerButtonReadbackPending?'待确认':'未读取，可选择操作'" :options="powerButtonOptions" width="100%" aria-label="插电时电源按钮操作" :disabled="busy||powerButtonReadbackPending||!isYemanScheme" :commit="(v, accepted)=>onPwrBtn(true,v,accepted)"/></label>
-       <label><span class="supply-label dc"><InlineIcon name="battery"/>电池 · DC</span><Dropdown :model-value="dcBtnIdx ?? ''" :placeholder="powerButtonReadbackPending?'待确认':'未读取，可选择操作'" :options="powerButtonOptions" width="100%" color="dc" aria-label="电池时电源按钮操作" :disabled="busy||powerButtonReadbackPending||!isYemanScheme" :commit="(v, accepted)=>onPwrBtn(false,v,accepted)"/></label>
+       <label><span class="supply-label ac"><InlineIcon name="plug"/>插电 · AC</span><Dropdown ref="acPowerButtonMenu" :model-value="powerButtonReadbackPending ? '' : (acBtnIdx ?? '')" :placeholder="powerButtonReadbackPending?'待确认':'未读取，可选择操作'" :options="powerButtonOptions" width="100%" aria-label="插电时电源按钮操作" :disabled="busy||powerButtonReadbackPending||!isYemanScheme" :commit="(v, accepted)=>onPwrBtn(true,v,accepted)"/></label>
+       <label><span class="supply-label dc"><InlineIcon name="battery"/>电池 · DC</span><Dropdown ref="dcPowerButtonMenu" :model-value="powerButtonReadbackPending ? '' : (dcBtnIdx ?? '')" :placeholder="powerButtonReadbackPending?'待确认':'未读取，可选择操作'" :options="powerButtonOptions" width="100%" color="dc" aria-label="电池时电源按钮操作" :disabled="busy||powerButtonReadbackPending||!isYemanScheme" :commit="(v, accepted)=>onPwrBtn(false,v,accepted)"/></label>
       </div>
       <p class="sleep-capability" role="status" aria-label="系统报告的睡眠能力">系统报告的睡眠能力：{{sleepCapabilityLabel}}</p>
       <p v-if="powerButtonApplyUnconfirmed" class="sleep-warning" role="status">电源键设置已保存，尚未确认当前方案已应用。</p>
-      <p v-if="!isYemanScheme" class="sleep-warning">使用野蛮电源计划后可修改按键</p>
-      <p v-if="acBtnIdx===0||dcBtnIdx===0" class="sleep-warning">USB4 电源变动可能触发唤醒</p>
+      <p v-if="!powerButtonReadbackPending && !isYemanScheme" class="sleep-warning">{{activeSchemeGuid ? '使用野蛮电源计划后可修改按键' : '当前电源计划待确认，暂不能修改按键。'}}</p>
+      <p v-if="!powerButtonReadbackPending && (acBtnIdx===0||dcBtnIdx===0)" class="sleep-warning">USB4 电源变动可能触发唤醒</p>
      </div>
      <div ref="hibernateControls" class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统休眠</h3><span>保存会话到硬盘</span></div>
       <Toggle :model-value="hibernateOn===true" label="系统休眠开关" :description="hibDesc" :disabled="busy||hibLoading||hibReadbackPending||hibernateSupported===false" :commit="onHibernate"/>
+      <p class="sleep-capability" role="status" aria-label="完整 S4 休眠状态">完整 S4 休眠状态：{{s4AvailabilityLabel}}</p>
       <div v-if="hibernateNeedsFullRepair" class="sleep-static-action">
        <button type="button" :disabled="!canRepairFullHibernate" @click="onFullHibernateRepairClick">恢复完整休眠</button>
       </div>
@@ -1261,6 +1327,7 @@ refresh();
     </template>
     <template #timeouts>
      <div class="sleep-group-head"><h3><InlineIcon name="monitor"/>空闲超时</h3></div>
+     <p class="sleep-capability">由 Windows 按空闲时间执行，不会替代电源键发起的睡眠补救。</p>
      <div class="sleep-time-table" role="group" aria-label="插电与电池空闲超时">
       <div class="sleep-time-head"><span>设置项目</span><span class="ac"><InlineIcon name="plug"/>插电</span><span class="dc"><InlineIcon name="battery"/>电池</span></div>
       <div v-for="row in timeoutRows" :key="row.key" class="sleep-time-row">
@@ -1295,6 +1362,7 @@ refresh();
 .sleep-console :deep(.toggle-row){min-height:63px;padding:10px 0;gap:12px;border-radius:5px}
 .sleep-console :deep(.toggle-label){font-size:15.5px;line-height:1.45;font-weight:550}
 .sleep-console :deep(.toggle-desc){font-size:12.5px;line-height:1.5;margin-top:3px}
+.sleep-console .sleep-action-help :deep(.toggle-desc){white-space:normal;overflow-wrap:anywhere}
 .sleep-console :deep(.sleep-recovery-auto){border-top:1px solid var(--console-line)}
 .sleep-console :deep(.toggle-row+.toggle-row){border-top:1px solid var(--console-line)}
 .sleep-console :deep(.dd-trigger){font-size:15px;min-height:40px;padding:8px 10px;border-color:var(--console-line);background:var(--console-surface-alt)}

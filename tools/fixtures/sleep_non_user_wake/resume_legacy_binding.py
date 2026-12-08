@@ -43,6 +43,12 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
 }
 '''
     native=inc.read_text(encoding='utf-8-sig')
+    # The classifier include now owns this function. Keep the inert port
+    # only for an older source without the exact Native definition.
+    if re.search(r'^static bool sgClassifyAgedNonUserWake\([^;{}]*\)\s*\{',native,re.M):
+        stub='static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG){return false;}'
+        assert p.count(stub)==1, 'legacy aged-wake stub anchor changed'
+        p=p.replace(stub,'static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG);',1)
     f+='\n'+native
     if 'static void sgReportSleepDisplayRelight() noexcept;' in native:
         f+='\n'+c['function']('sgReportSleepDisplayRelight',noexcept=True)

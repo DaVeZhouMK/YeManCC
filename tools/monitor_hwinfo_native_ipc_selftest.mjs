@@ -1,6 +1,49 @@
-// Compile the actual native IPC handler and async decision with inert management.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-native-owner-20261016').replaceAll('\\','/'),main=fs.readFileSync(root+'/native/main.cpp','utf8').replaceAll('\r\n','\n');
-const start=main.indexOf('    ipc_on("monitor.hwinfo.manage",'),end=main.indexOf('    ipc_on("monitor.start",',start),asyncStart=main.indexOf('static bool ipc_cmd_async('),asyncEnd=main.indexOf('\n}\n',asyncStart);assert(start>=0&&end>start&&asyncStart>=0&&asyncEnd>asyncStart);const registration=main.slice(start,end),asyncFn=main.slice(asyncStart,asyncEnd+3);
-const code=`#include <atomic>\n#include <functional>\n#include <fstream>\n#include <unordered_set>\n#include "${root}/native/monitor_hwinfo_manager.h"\nusing json=nlohmann::json;\nstatic int g_asyncMode=0;static std::atomic<bool> g_monitorHWiNFOManagementPending{false};\nstatic unsigned calls=0;static bool fail=false;static ymcc::hwinfo::Request seen;\nstatic std::wstring U2W(const std::string&s){return std::wstring(s.begin(),s.end());}\nstatic ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request r){++calls;seen=r;if(fail)throw std::runtime_error("fixture");return {};}\nstatic std::function<json(const json&)> handler;template<class F>void ipc_on(const char*,F f){handler=f;}\n${asyncFn}\nint main(int argc,char**argv){if(argc!=2)return 2;\n${registration}\njson checks=json::array();bool ok=true;const auto check=[&](const char*n,bool passed){checks.push_back({{"name",n},{"ok",passed}});ok=ok&&passed;};\nfor(const int mode:{0,1,2}){g_asyncMode=mode;check("management stays off UI for every async mode",ipc_cmd_async("monitor.hwinfo.manage"));}\nauto r=handler(json::object());check("default request uses native start with retained period",r["ok"]==true&&calls==1&&!seen.restart&&seen.period==0&&!g_monitorHWiNFOManagementPending);\nr=handler({{"mode","restart"},{"periodMs",1500},{"executable","C:/portable/HWiNFO64.exe"}});check("explicit request reaches native transaction exactly",r["ok"]==true&&calls==2&&seen.restart&&seen.period==1500&&seen.executable==L"C:/portable/HWiNFO64.exe"&&!g_monitorHWiNFOManagementPending);\ng_monitorHWiNFOManagementPending=true;r=handler(json::object());check("overlapping request returns busy without starting another transaction",r["code"]==11&&calls==2&&g_monitorHWiNFOManagementPending);g_monitorHWiNFOManagementPending=false;\nfor(const auto&p:json::array({json{{"mode","bad"}},json{{"periodMs",999}},json{{"periodMs",3001}},json{{"periodMs",-1}},json{{"periodMs",1500.1}},json{{"periodMs","1500"}},json{{"periodMs",true}},json{{"executable",42}}})){bool rejected=false;try{handler(p);}catch(...){rejected=true;}check("malformed request is rejected before management",rejected&&!g_monitorHWiNFOManagementPending&&calls==2);}\nfail=true;bool thrown=false;try{handler(json::object());}catch(...){thrown=true;}check("transaction exception releases the application guard",thrown&&!g_monitorHWiNFOManagementPending);\nstd::ofstream(argv[1])<<json({{"ok",ok},{"checks",checks},{"scope","Exact production IPC registration and async predicate, inert native operation; no UI, device or settings writes."}}).dump(2);return ok?0:1;}\n`;
-fs.writeFileSync(task+'/tests/ipc.cpp',code);const batch=task+'/tests/ipc-compile.bat';fs.writeFileSync(batch,`@echo off\r\ncall "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 /DUNICODE /D_UNICODE "${task}/tests/ipc.cpp" /Fo"${task}/tests/ipc.obj" /Fe"${task}/tests/ipc.exe" /link advapi32.lib shell32.lib\r\nexit /b %ERRORLEVEL%\r\n`);const c=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',timeout:60000,maxBuffer:3e6});fs.writeFileSync(task+'/tests/IPC-COMPILE.log',(c.stdout||'')+(c.stderr||''));assert.equal(c.status,0,c.stdout+c.stderr);const r=spawnSync(task+'/tests/ipc.exe',[task+'/NATIVE-IPC-RESULT.json'],{windowsHide:true,encoding:'utf8',timeout:10000});const result=JSON.parse(fs.readFileSync(task+'/NATIVE-IPC-RESULT.json'));console.log(JSON.stringify(result));assert.equal(r.status,0);
+// Project the production IPC binding, registration and manager into inert ports.
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+
+const args=process.argv.slice(2);
+const options=new Map();
+for(let i=0;i<args.length;i+=2){
+  assert(['--out','--sdk-root','--baseline-main'].includes(args[i])&&args[i+1]&&!options.has(args[i]));
+  options.set(args[i],path.resolve(args[i+1]));
+}
+const out=options.get('--out'),sdk=options.get('--sdk-root');
+assert(out&&sdk,'Pass --out and --sdk-root explicitly');
+const baseline=options.get('--baseline-main');
+const data=fs.readFileSync(baseline??'native/main.cpp');
+const main=data.toString('utf8').replaceAll('\r\n','\n');
+const part=(start,end)=>{const a=main.indexOf(start),b=main.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return main.slice(a,b);};
+const registration=part('    ipc_on("monitor.hwinfo.manage",','    const auto monitorRequestPower=');
+const asyncFn=part('static bool ipc_cmd_async(','\n}\n')+'\n}';
+const captured=baseline?'':part('struct HWiNFOQueuedPower {','static ymcc::hwinfo::Result nativeHWiNFOManage(');
+const manager=part('static ymcc::hwinfo::Result nativeHWiNFOManage(','static bool monitorLaunchHWiNFORecovery()');
+const binding=baseline?'':part('static json monitorHWiNFOManageRequest(','static IpcFn bindMonitorHWiNFOManageRequest(')+
+  part('static IpcFn bindMonitorHWiNFOManageRequest(','\n}\n')+'\n}';
+const selection=main.match(/^ +IpcFn fn = (?:cmd=="monitor\.hwinfo\.manage" \? bindMonitorHWiNFOManageRequest\(\) : )?it->second;$/m)?.[0];
+assert(selection&&(baseline?!selection.includes('bindMonitor'):selection.includes('bindMonitor')));
+const fixture=fs.readFileSync('tools/fixtures/monitor_hwinfo_native_ipc.cpp.in','utf8');
+const source=fixture.replace('// MANAGER_SCOPE',captured).replace('// MANAGER_BODY',manager)
+  .replace('// REQUEST_BINDING',binding).replace('// ASYNC_PREDICATE',asyncFn)
+  .replace('// REGISTER',registration).replace('// SELECT',selection);
+fs.mkdirSync(out,{recursive:true});
+fs.writeFileSync(path.join(out,'ipc.cpp'),source);
+fs.writeFileSync(path.join(out,'INPUT.json'),JSON.stringify({baseline:!!baseline,mainSha256:createHash('sha256').update(data).digest('hex')},null,2));
+const bin=path.join(sdk,'vc/bin/Hostx64/x64'),version='10.0.26100.0';
+const buildEnv={...process.env,TEMP:out,TMP:out,Path:bin+';'+path.join(process.env.SystemRoot,'System32'),
+  INCLUDE:path.join(sdk,'vc/include')+';'+['ucrt','shared','um','winrt','cppwinrt'].map(s=>path.join(sdk,'sdk/Include',version,s)).join(';'),
+  LIB:['vc/lib/x64','sdk/Lib/'+version+'/ucrt/x64','sdk/Lib/'+version+'/um/x64'].map(s=>path.join(sdk,s)).join(';')};
+const built=spawnSync(path.join(bin,'cl.exe'),['/nologo','/std:c++20','/EHsc','/utf-8','/MT','/O2','/I'+path.resolve('native'),'/I'+path.resolve('deps/json'),path.join(out,'ipc.cpp'),'/Fo'+path.join(out,'ipc.obj'),'/Fe'+path.join(out,'ipc.exe'),'/sourceDependencies',path.join(out,'dependencies.json'),'/link','advapi32.lib','shell32.lib','ole32.lib'],{env:buildEnv,cwd:out,windowsHide:true,encoding:'utf8',timeout:60000});
+fs.writeFileSync(path.join(out,'compile.log'),(built.stdout??'')+(built.stderr??'')+String(built.error??''));
+assert.equal(built.status,0,built.stdout+built.stderr+String(built.error??''));
+const origin=path.join(out,'RESULT.json');
+const run=spawnSync(path.join(out,'ipc.exe'),[origin],{env:buildEnv,cwd:out,windowsHide:true,encoding:'utf8',timeout:10000});
+fs.writeFileSync(path.join(out,'run.log'),(run.stdout??'')+(run.stderr??'')+String(run.error??''));
+const result=JSON.parse(fs.readFileSync(origin,'utf8'));
+const failed=result.checks.filter(c=>!c.ok).map(c=>c.name);
+assert.equal(run.status,baseline?1:0);
+assert.deepEqual(failed,baseline?['new Ready cannot grant an old request','closed ingress cannot borrow later Ready','sticky revoke with identical public fields','direct registry invocation grants no permit','registered permit stays revoked during producer work']:[]);
+console.log(JSON.stringify({out,baseline:!!baseline,checks:result.checks.length,failed}));

@@ -12,6 +12,7 @@
     <Compile Include="external_controller_port_cycle_selftest.cs" />
     <Compile Include="../InputHost/ExternalControllerPortCycle.cs" Link="ExternalControllerPortCycle.cs" />
     <Compile Include="../InputHost/ParentProcessLifetime.cs" Link="ParentProcessLifetime.cs" />
+    <Compile Include="../native/SharedSleepPower/RemotePowerContracts.cs" Link="SharedSleepPower/RemotePowerContracts.cs" />
     <Reference Include="Nefarius.Utilities.DeviceManagement">
       <HintPath>../deps/ymcc-shared-runtime/bin/Nefarius.Utilities.DeviceManagement.dll</HintPath>
       <Private>true</Private>

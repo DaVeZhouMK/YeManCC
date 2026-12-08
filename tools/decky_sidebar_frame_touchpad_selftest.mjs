@@ -134,7 +134,8 @@ await check('unlimited ceiling preserves remembered FPS, and enable ceiling foll
     const current=await f.read();
     assert.deepEqual(current.frames.pair[side],{fps:ceiling,ceiling,lastFps:expectedLast},scope+' '+side+' selected ceiling becomes actual target');
     assert.deepEqual(current.frames.pair[opposite],other);
-    assert.equal(f.counts.frameApplies,applies+Number(changed),'Changed ceiling uses the original limiter exactly once');
+    assert.equal(reply.result.saved,changed);assert.equal(reply.result.applied,true);
+    assert.equal(f.counts.frameApplies,applies+1,'Every admitted ceiling request dispatches; only changes save');
     assert.equal(f.counts.globalFrameSaves,globalSaves+Number(changed&&scope==='global'));
     assert.equal(f.counts.saves,saves+Number(changed&&scope==='dedicated'));
    }
@@ -196,6 +197,8 @@ await check('pending power still protects global touchpad saves without adding t
 });
 let screenOriginalModule;const screenOriginal=()=>screenOriginalModule??=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpads.ts'),'utf8'),{
   './ipc':{isNativeRuntime:false},
+  './powerLifecycleState':{getSharedPowerLifecycle:()=>{throw Error('Use the explicit mirror touchpad fixture port');}},
+  './screenTouchpadDefaults':load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpadDefaults.ts'),'utf8')),
   './bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('Unexpected boot preference write');}},
 });
 await check('an in-flight touchpad save never takes or releases the YMCC cross-view quick-action lock',async()=>{

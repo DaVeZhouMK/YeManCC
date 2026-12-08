@@ -1,4 +1,5 @@
 function Read-ForegroundQualification($identity, $window, [string]$folder) {
+    if ($window.Contains('foregroundTrajectory')) { throw 'Alternating focus requires the separate Auto workload gate; it is not a single-foreground replay.' }
     if (!$identity.Contains('foregroundAdmission') -and !$identity.Contains('expectedForegroundBirthFileTime') -and !$window.Contains('foreground')) { return }
     $scene = $window.foreground
     $begin = $identity.foregroundAdmission

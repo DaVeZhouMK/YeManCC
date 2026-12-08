@@ -135,7 +135,7 @@ const focusVerdict=extract(main,'desktopMouseObserveFocusVerdict').code;
 const gamePublisher=['mousePolicyWakeConfirmedGame','nativeValveStoreObservation'].map(name=>extract(main,name).code).join('\n');
 assert.match(observe,/const bool async=enabled&&/);
 assert.match(observe,/!automatic&&async&&context\.identityKnown&&!context\.ymcc&&desktopMouseFocusCurrent\(context\)/);
-assert.match(observe,/context\.gameLibrary=manualMouseGameLibrary\(image\)/);
+assert.match(observe,/const auto executable=autoOverrideName\(image\);\s*context\.gameLibrary=manualMouseGameLibraryName\(executable\);\s*if\(context\.gameLibrary\)context\.applicationCategory="game-library";\s*if\(desktopOnly\)applyAutoOverrideName\(context,executable,!image\.empty\(\),g_mouseAutoRules\.load\(std::memory_order_acquire\)->overrides\);/);
 assert.doesNotMatch(extract(main,'desktopMouseAuthorityCurrent').code,/GameProof|desktopInventory|identityKnown/);
 const mousePump=extract(main,'desktopMousePump').code;
 assert.match(mousePump,/if\(desktopMouseRetireUnselectedLease\(\)\)return;\s*if\(!g_desktopMouseFeeding\.load/);

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import {preparePerformanceEvidence} from './fixtures/performance_entry_evidence.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild');
@@ -29,13 +30,12 @@ const mockYeman = `
  ${launchSource}
 `;
 const configStorm=process.argv.includes('--config-storm');
-const evidence=process.env.YMCC_OPTI_CONFIG_OUT?path.resolve(process.env.YMCC_OPTI_CONFIG_OUT):null;
-assert.ok(!configStorm||evidence,'--config-storm needs an owned evidence directory');
+const writeEvidence=preparePerformanceEvidence(process.env.YMCC_OPTI_CONFIG_OUT,'RESULT.json',{allowExisting:true,createParents:true});
 assert.ok(configStorm||!process.env.YMCC_OPTI_CONFIG_SOURCE,'private source requires --config-storm');
 const sourcePath=path.resolve(process.env.YMCC_OPTI_CONFIG_SOURCE||path.join(root,'src/bridge/optiscalerClientSync.ts'));
 const pin=p=>{const b=fs.readFileSync(p);return {path:path.resolve(p),bytes:b.length,sha256:crypto.createHash('sha256').update(b).digest('hex')}};
 const esbuildEntry=require.resolve('esbuild');
-const inputs=evidence?[sourcePath,path.join(root,'tools/optiscaler_client_sync_selftest.mjs'),path.join(root,'src/bridge/api.ts'),path.join(root,'src/bridge/yeman.ts'),esbuildEntry,createRequire(esbuildEntry).resolve('@esbuild/win32-x64/esbuild.exe'),process.execPath].map(pin):[];
+const inputs=[sourcePath,path.join(root,'tools/optiscaler_client_sync_selftest.mjs'),path.join(root,'src/bridge/api.ts'),path.join(root,'src/bridge/yeman.ts'),esbuildEntry,createRequire(esbuildEntry).resolve('@esbuild/win32-x64/esbuild.exe'),process.execPath].map(pin);
 let stormRunning=false;const receipts=[],originalNames=[],compiledInputs=[];
 
 const mockApi = `
@@ -79,7 +79,7 @@ const appData='C:\\Fixture\\Roaming';
 const paths=m.optiClientPaths(appData);
 const game='D:\\Games\\Example\\Game.exe';
 const ready={phase:'ready',known:true,hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8,admissionRevision:1};
-let passed=0;const fixtureInstances=[];
+let passed=0,caseFixtures=null;
 function fixture(extra={}){
  globalThis.__optiFixture={files:{},directories:[],writes:[],processNames:[],runs:[],executions:[],io:[],running:false,appData,power:ready,result:{ok:true,version:'0.9.5-pre4/FSR_4.1.1b',backend:'fsr',analysis:{anti_cheat:false}},...extra};
  const current=globalThis.__optiFixture;
@@ -128,15 +128,16 @@ function fixture(extra={}){
    current.files[p]=args.content;e.ok=true;if(current.afterWrite)current.afterWrite(p,args.content);return true;
   }catch(error){e.ok=false;e.error=String(error);throw error;}
  };
- fixtureInstances.push(current);
+ caseFixtures?.push(current);
  return globalThis.__optiFixture;
 }
 async function test(name,fn){
  if(configStorm&&!stormRunning)return;
  if(configStorm&&process.env.YMCC_OPTI_CONFIG_CASE&&name!==process.env.YMCC_OPTI_CONFIG_CASE)return;
  if(!configStorm){await fn();passed++;originalNames.push(name);console.log('PASS '+name);return;}
- const start=fixtureInstances.length;let error='';try{await fn();}catch(failure){error=String(failure);}
- const pass=!error;receipts.push({name,pass,error,fixtures:fixtureInstances.slice(start).map(f=>({io:f.io,writes:f.writes,directories:f.directories,processNames:f.processNames,runs:f.runs,executions:f.executions,files:Object.entries(f.files).map(([p,s])=>({path:p,bytes:Buffer.byteLength(s),sha256:crypto.createHash('sha256').update(s).digest('hex')}))}))});
+ const detail=writeEvidence?[]:null;caseFixtures=detail;
+ let error='';try{await fn();}catch(failure){error=String(failure);}finally{caseFixtures=null;}
+ const pass=!error;receipts.push({name,pass,error,fixtures:detail?.map(f=>({io:f.io,writes:f.writes,directories:f.directories,processNames:f.processNames,runs:f.runs,executions:f.executions,files:Object.entries(f.files).map(([p,s])=>({path:p,bytes:Buffer.byteLength(s),sha256:crypto.createHash('sha256').update(s).digest('hex')}))}))});
  if(pass)passed++;console.log((pass?'PASS ':'FAIL ')+name+(error?' : '+error:''));
 }
 const catalog=()=>JSON.parse(globalThis.__optiFixture.files[paths.games]);
@@ -451,9 +452,9 @@ await test('anti-cheat imports never offer launch; normal imports still can',()=
 });
 console.log(`${configStorm?"Opti config storm":"Opti warning/client sync"}: ${passed} tests passed; all native calls mocked.`);
 
-if(evidence){
+{
  const after=inputs.map(p=>pin(p.path));const changedInputs=after.filter((p,i)=>p.sha256!==inputs[i].sha256);const failures=receipts.filter(r=>!r.pass).length;
  const compiledAfter=compiledInputs.map(p=>pin(p.path));const changedCompiledInputs=compiledAfter.filter((p,i)=>p.sha256!==compiledInputs[i].sha256);
  const result={pass:failures===0&&(configStorm?receipts.length:originalNames.length)>0&&changedInputs.length===0&&changedCompiledInputs.length===0,selection:configStorm?'original optiscaler-client consumer --config-storm':'original optiscaler-client default consumer',cases:configStorm?receipts.length:originalNames.length,failures,receipts,originalNames,source:pin(sourcePath),inputsBefore:inputs,inputsAfter:after,changedInputs,compiledInputsBefore:compiledInputs,compiledInputsAfter:compiledAfter,changedCompiledInputs,actualBundleInputs:output.metafile.inputs,realFilesystemConfigAccess:0,realRegistryAccess:0,realProcessActions:0,realGameActions:0,scope:'actual owner/API receipt decoders under inert fs/registry/process/app/IPC only'};
- fs.mkdirSync(evidence,{recursive:true});fs.writeFileSync(path.join(evidence,'RESULT.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({pass:result.pass,cases:result.cases,failures,changedInputs}));process.exitCode=result.pass?0:1;
+ writeEvidence?.(result);console.log(JSON.stringify({pass:result.pass,cases:result.cases,failures,changedInputs,changedCompiledInputs}));process.exitCode=result.pass?0:1;
 }

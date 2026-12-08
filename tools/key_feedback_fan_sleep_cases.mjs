@@ -238,7 +238,7 @@ export async function fanCurveFeedback(page, input, expected) {
 }
 
 export async function sleepControlFeedback(page, input, expected) {
-  const names = ['睡眠暂停游戏', '唤醒需要密码', '睡眠电源修复', '自动扫描并屏蔽', '入睡失败重试', '睡眠超时', '供电变动唤醒重睡'];
+  const names = ['睡眠暂停游戏', '唤醒需要密码', '睡眠电源修复', '自动扫描并屏蔽', '入睡失败重试', '睡眠超时', '非手动唤醒重睡'];
   const options = ['pauseGameOnSleep', null, null, null, 'retryOnEntryFailure', 'retryOnSleepTimeout', 'retryOnNonUserWake'];
   const control = name => page.getByRole('switch', { name, exact: true });
   const writes = () => page.evaluate(() => window.__sleepWrites?.slice() ?? []);

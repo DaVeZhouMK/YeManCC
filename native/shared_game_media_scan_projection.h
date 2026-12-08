@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <string_view>
 #include <vector>
 #include "json.hpp"
@@ -14,9 +15,13 @@ class Sax {
     Json result;
     nlohmann::detail::json_sax_dom_parser<Json> dom{result};
     std::vector<Frame> frames;
+    const std::function<void()>& check_;
+    size_t tokens_=0;
+    void checkpoint(){if(check_&&!(++tokens_&255))check_();}
     View next() const {return frames.empty()?View::Root:frames.back().next;}
-    bool keepScalar() const {return next()!=View::Skip;}
+    bool keepScalar() {checkpoint();return next()!=View::Skip;}
     bool start(bool object, size_t size) {
+        checkpoint();
         auto view=next();
         if((view==View::Root||view==View::Game)&&!object)view=View::Keep;
         if(view==View::Games&&object)view=View::Keep;
@@ -28,6 +33,7 @@ class Sax {
         return view==View::Skip||(object?dom.end_object():dom.end_array());
     }
 public:
+    explicit Sax(const std::function<void()>& check):check_(check){}
     bool null(){return !keepScalar()||dom.null();}
     bool boolean(bool v){return !keepScalar()||dom.boolean(v);}
     bool number_integer(Json::number_integer_t v){return !keepScalar()||dom.number_integer(v);}
@@ -40,6 +46,7 @@ public:
     bool end_object(){return end(true);}
     bool end_array(){return end(false);}
     bool key(Json::string_t& k){
+        checkpoint();
         auto& frame=frames.back();
         if(frame.view==View::Root)frame.next=k=="games"?View::Games:View::Skip;
         else if(frame.view==View::Game){
@@ -60,8 +67,8 @@ public:
     Json take(){return std::move(result);}
 };
 
-inline Json parse(const std::string& bytes) {
-    Sax sax;
+inline Json parse(const std::string& bytes,const std::function<void()>& check={}) {
+    Sax sax(check);
     if(!Json::sax_parse(bytes.begin(),bytes.end(),&sax))throw std::runtime_error("media-index-invalid");
     auto doc=sax.take();
     if(!doc.is_object())throw std::runtime_error("media-index-invalid");

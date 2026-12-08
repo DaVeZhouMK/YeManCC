@@ -1,14 +1,20 @@
 // Included by main.cpp after the existing process/path/file helpers.
-#include "rtss/protocol.h"
+#include "rtss/overlay_power_wire.h"
+#include "rtss/overlay_native_anchor.h"
+#include "rtss/profile_power.h"
+#include "sleep_power_revocation.h"
 #include "rtss_profile_text.h"
 #include <functional>
+#include <tlhelp32.h>
 #include <stdexcept>
 static std::mutex g_rtssBridgeMx;
 static void nativeRtssRequireCurrent(const std::function<bool()>& current) {
     if(current&&!current())throw std::runtime_error("BOOT_RTSS_REQUEST_EXPIRED");
 }
 
-static json nativeRtssReloadProfiles(const std::wstring& dllPath, const std::function<bool()>& current = {}) {
+static json nativeRtssReloadProfiles(const std::wstring& dllPath, const std::function<bool()>& current = {},
+        bool refreshFrameLimitUi = false, bool requireFrameLimitUi = false,
+        const ymcc::sleeppower::RevocationMirrors::Registration* original = nullptr) {
     nativeRtssRequireCurrent(current);
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
     nativeRtssRequireCurrent(current);
@@ -22,10 +28,18 @@ static json nativeRtssReloadProfiles(const std::wstring& dllPath, const std::fun
     if (!file_exists(helper))
         return json{{"ok", false}, {"error", "RTSS 安全配置助手缺失，请使用完整的新版本程序"}};
     nativeRtssRequireCurrent(current);
-    if (!sgRunExeSync(helper, L"\"" + dllPath + L"\"", 4000,current))
-        return json{{"ok", false}, {"error", "RTSS 配置助手失败或超时（已隔离，不会重启 YMCC/RTSS）"}};
-    nativeRtssRequireCurrent(current);
-    return json{{"ok", true}};
+    auto arguments = L"\"" + dllPath + L"\"";
+    if (refreshFrameLimitUi) arguments += requireFrameLimitUi ? L" --require-frame-limit-ui" : L" --refresh-frame-limit-ui";
+    DWORD code = ERROR_SUCCESS;
+    if (!sgRunExeSync(helper, arguments, 4000, current, &code, original)) {
+        if (code==ymcc::rtss::kProfileDispatchedUiRetired) {
+            if (!requireFrameLimitUi) return json{{"ok",true},{"profileDispatchCompleted",true},{"frameLimitUiRefreshed",false}};
+            return json{{"ok",false},{"profileDispatchCompleted",true},{"frameLimitUiRefreshed",false},
+                {"error","RTSS 配置重载已下发；休眠撤权后未刷新 RTSS 主窗口"},{"win32Error",ERROR_CANCELLED}};
+        }
+        return json{{"ok", false}, {"error", "RTSS 配置助手失败或超时（已隔离，不会重启 YMCC/RTSS）"},{"win32Error",code}};
+    }
+    return json{{"ok", true},{"profileDispatchCompleted",true}};
 }
 struct RtssBridgeSearch { std::wstring dir; HWND window = nullptr; };
 static BOOL CALLBACK nativeRtssFindBridge(HWND window, LPARAM value) {
@@ -40,18 +54,61 @@ static BOOL CALLBACK nativeRtssFindBridge(HWND window, LPARAM value) {
     }
     return TRUE;
 }
-static bool nativeRtssBridgeMessage(HWND window, ymcc::rtss::Packet& packet, DWORD_PTR& reply) {
+static bool nativeRtssBridgeMessage(HWND window, ymcc::rtss::Packet& packet, DWORD_PTR& reply, UINT timeoutMs = 200) {
     COPYDATASTRUCT data{};
     data.dwData = ymcc::rtss::kCopyDataTag;
     data.cbData = sizeof(packet);
     data.lpData = &packet;
     SetLastError(ERROR_SUCCESS);
     if (SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &reply)) return true;
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &reply)) return true;
     // SendMessageTimeout may fail without setting last-error. Never report a
     // stale file error as the reason a live bridge failed to respond.
     if (!GetLastError()) SetLastError(ERROR_GEN_FAILURE);
     return false;
+}
+struct NativeRtssOverlayPower {
+    ymcc::sleeppower::remote::NativeRemoteTransport* transport=nullptr;
+    ymcc::sleeppower::SharedPowerV1 original;
+    std::shared_ptr<const ymcc::sleeppower::RevocationMirrors::Registration> ingress;
+    std::function<bool()> owner;
+};
+struct NativeRtssHeldBridge {
+    HWND window=nullptr;
+    ymcc::sleeppower::remote::KernelHandle process;
+    ymcc::sleeppower::remote::ProcessIdentityV1 identity;
+    bool current() const noexcept {
+        DWORD pid=0;ymcc::sleeppower::remote::ProcessIdentityV1 p;
+        return window&&GetWindowThreadProcessId(window,&pid)&&pid==identity.pid&&process&&
+            ymcc::sleeppower::remote::processIdentity(process.get(),p)&&ymcc::sleeppower::remote::sameProcess(identity,p);
+    }
+    bool bind(HWND hwnd,const std::wstring& dir) {
+        window=hwnd;DWORD pid=0;if(!GetWindowThreadProcessId(hwnd,&pid)||!pid)return false;
+        process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid));
+        if(!process||!ymcc::sleeppower::remote::processIdentity(process.get(),identity)||!current())return false;
+        wchar_t image[ymcc::rtss::kNativeAnchorMaxChars]{};DWORD n=static_cast<DWORD>(std::size(image));
+        return QueryFullProcessImageNameW(process.get(),0,image,&n)&&sameFinalPath(std::wstring(image,n),dir+L"\\RTSS.exe")&&current();
+    }
+};
+static json nativeRtssScopedBridgeRequired(DWORD_PTR reply) {
+    return {{"ok",false},{"error","运行中的 RTSS 模板桥不支持睡眠撤权；请在退出游戏后正常退出 RTSS，再由 YMCC 更新。未使用旧协议下发操作"},
+        {"errorCode","RTSS_SCOPED_BRIDGE_UPDATE_REQUIRED"},{"bridgeCode",reply}};
+}
+static bool nativeRtssScopedHandshake(HWND hwnd,DWORD_PTR& reply) {
+    ymcc::rtss::Packet diagnostic;diagnostic.command=ymcc::rtss::Command::ScopedCapabilities;
+    return nativeRtssBridgeMessage(hwnd,diagnostic,reply);
+}
+static bool nativeRtssInstallAnchor(const std::wstring& dir,const std::function<bool()>& current) {
+    using namespace ymcc::rtss;
+    wchar_t path[kNativeAnchorMaxChars]{};
+    const DWORD n=GetModuleFileNameW(nullptr,path,static_cast<DWORD>(std::size(path)));
+    if(!n||n>=std::size(path)){SetLastError(ERROR_BAD_PATHNAME);return false;}
+    const std::wstring me(path,n),file=(fspath::path(dir)/L"Plugins/Client"/kNativeAnchorLeaf).wstring();
+    if(!validOverlayNativeAnchorPath(me)){SetLastError(ERROR_BAD_PATHNAME);return false;}
+    std::wstring saved;
+    if(readOverlayNativeAnchor(file.c_str(),saved)&&overlayNativeImageMatches(GetCurrentProcess(),saved))return true;
+    nativeRtssRequireCurrent(current);
+    return sgWriteFileAtomicFlags(file,std::string(reinterpret_cast<const char*>(me.data()),me.size()*sizeof(wchar_t)),true,nullptr,current);
 }
 static bool rtssCopyAssetAtomic(const std::wstring& from, const std::wstring& to, const std::function<bool()>& current = {}) {
     nativeRtssRequireCurrent(current);
@@ -77,11 +134,79 @@ static json nativeRtssBridgeTransportFailure(DWORD error) {
     return json{{"ok",false},{"error","RTSS 模板桥暂未响应，调节结果未确认；未替换插件或重启任何进程"},
         {"errorCode","RTSS_BRIDGE_UNRESPONSIVE"},{"win32Error",error}};
 }
+struct NativeRtssStartupCensus {bool known=false;ymcc::sleeppower::remote::ProcessIdentityV1 matched;};
+static NativeRtssStartupCensus nativeRtssStartupCensus(const std::wstring& image,DWORD exclude=0){
+    using namespace ymcc::sleeppower::remote;
+    DWORD session=MAXDWORD;
+    if(!ProcessIdToSessionId(GetCurrentProcessId(),&session))return {};
+    KernelHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
+    if(!snapshot)return {};
+    PROCESSENTRY32W entry{sizeof entry};if(!Process32FirstW(snapshot.get(),&entry))return {};
+    ProcessIdentityV1 match;
+    do{
+        if(entry.th32ProcessID==exclude||_wcsicmp(entry.szExeFile,L"RTSS.exe"))continue;
+        DWORD peerSession=MAXDWORD;
+        if(!ProcessIdToSessionId(entry.th32ProcessID,&peerSession))return {};
+        if(peerSession!=session)continue;
+        KernelHandle held(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,entry.th32ProcessID));
+        wchar_t path[ymcc::rtss::kNativeAnchorMaxChars]{};DWORD size=static_cast<DWORD>(std::size(path));
+        ProcessIdentityV1 id;
+        if(!held||!processIdentity(held.get(),id)||id.session!=session||
+           !QueryFullProcessImageNameW(held.get(),0,path,&size)||!sameFinalPath(std::wstring(path,size),image)||
+           WaitForSingleObject(held.get(),0)!=WAIT_TIMEOUT||match.pid)return {};
+        match=id;
+    }while(Process32NextW(snapshot.get(),&entry));
+    if(GetLastError()!=ERROR_NO_MORE_FILES)return {};
+    return {true,match};
+}
+// Called under g_rtssBridgeMx, with no selected host running. The retained
+// release DLL is authoritative, including after an interrupted/rolled-back
+// upgrade. Publish it atomically before allowing the next RTSS to run.
+static json nativeRtssProvisionBridgeLocked(const fspath::path& root,
+        const std::function<bool()>& current, bool scoped) {
+    const auto dir=root.wstring();
+    const auto source=exe_dir()+L"\\YMCCOverlayBridge.dll";
+    if (!file_exists(source))
+        return json{{"ok",false},{"error","YMCC 程序目录缺少 YMCCOverlayBridge.dll，请使用完整的发布包"},
+            {"errorCode","RTSS_BRIDGE_SOURCE_MISSING"},{"path",W2U(source)}};
+    std::error_code ec;
+    fspath::create_directories(root / L"Profiles", ec);
+    if (ec) return json{{"ok", false}, {"error", "无法创建 RTSS 配置目录"}, {"win32Error", ec.value()}};
+    const auto plugin = (root / L"Plugins/Client/YMCCOverlayBridge.dll").wstring();
+    const auto expected=sha256File(source);
+    nativeRtssRequireCurrent(current);
+    if (expected.empty() || !rtssCopyAssetAtomic(source, plugin,current)) {
+        const DWORD error = GetLastError();
+        return json{{"ok", false}, {"error", "安装或更新 RTSS 模板桥失败，请检查目录权限、文件占用及安全软件；不会强制卸载插件"},
+            {"errorCode", "RTSS_BRIDGE_INSTALL_FAILED"}, {"win32Error", error}, {"path", W2U(plugin)}};
+    }
+    nativeRtssRequireCurrent(current);
+    if (sha256File(plugin)!=expected)
+        return json{{"ok",false},{"errorCode","RTSS_BRIDGE_COPY_UNCONFIRMED"},{"path",W2U(plugin)}};
+    if(scoped&&!nativeRtssInstallAnchor(dir,current))return {{"ok",false},{"error","无法在 RTSS 插件目录建立可信 YMCC 位置"},
+        {"errorCode","RTSS_NATIVE_ANCHOR_WRITE_FAILED"},{"win32Error",GetLastError()}};
+    // Set only plugin enable keys. Never touch Global, layouts or other plugins.
+    const auto config = (root / L"Profiles/Config").wstring();
+    nativeRtssRequireCurrent(current);
+    const bool editorEnabled=WritePrivateProfileStringW(L"Plugins", L"OverlayEditor.dll", L"1", config.c_str())!=FALSE;
+    nativeRtssRequireCurrent(current);
+    if (!editorEnabled || !WritePrivateProfileStringW(L"Plugins", L"YMCCOverlayBridge.dll", L"1", config.c_str())) {
+        const DWORD error = GetLastError();
+        return json{{"ok", false}, {"error", "启用 RTSS 模板桥配置失败"},
+            {"win32Error", error}, {"path", W2U(config)}};
+    }
+    nativeRtssRequireCurrent(current);
+    if (GetPrivateProfileIntW(L"Plugins", L"OverlayEditor.dll", 0, config.c_str()) != 1 ||
+        GetPrivateProfileIntW(L"Plugins", L"YMCCOverlayBridge.dll", 0, config.c_str()) != 1)
+        return json{{"ok",false},{"errorCode","RTSS_BRIDGE_ENABLE_UNCONFIRMED"},{"path",W2U(config)}};
+    return json{{"ok", true}, {"bridgeState", "installed"}};
+}
 // Installation/update is maintenance, not a prerequisite for a compatible
 // RTSS-owned bridge that is already running. Do not hash/replace a loaded DLL
 // or rewrite its enable flags on every layout click (locked/read-only installs
 // can still have a fully usable bridge). Always verify the host path and wire ABI.
-static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring& powerControlDir, const std::function<bool()>& current = {}) {
+static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring& powerControlDir,
+        const std::function<bool()>& current = {},bool scoped=false) {
     nativeRtssRequireCurrent(current);
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
     nativeRtssRequireCurrent(current);
@@ -108,12 +233,18 @@ static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring
             return json{{"ok", false}, {"error", "已加载的 RTSS 模板桥协议不兼容，请在退出游戏后正常退出 RTSS，再由 YMCC 启动 RTSS 完成更新"},
                 {"errorCode", "RTSS_BRIDGE_INCOMPATIBLE"}, {"bridgeCode", reply}};
     }
-    // Keep the source beside YMCC.exe permanently. A missing distribution
-    // source remains an installation error, but must not disable a live bridge.
-    const auto source = exe_dir() + L"\\YMCCOverlayBridge.dll";
-    if (!live && !file_exists(source))
-        return json{{"ok", false}, {"error", "YMCC 程序目录缺少 YMCCOverlayBridge.dll，请使用完整的发布包"},
-            {"errorCode", "RTSS_BRIDGE_SOURCE_MISSING"}, {"path", W2U(source)}};
+    if(live&&scoped){
+        DWORD_PTR reply=0;
+        if(!nativeRtssScopedHandshake(search.window,reply))return nativeRtssBridgeTransportFailure(GetLastError());
+        if(reply!=static_cast<DWORD_PTR>(ymcc::rtss::Reply::ScopedSupported))return nativeRtssScopedBridgeRequired(reply);
+    }
+    // A missing IPC window is not proof of a stopped RTSS (startup, failed
+    // previous update, or an old DLL with no endpoint). Never hot-replace it.
+    if(!live){
+        const auto host=nativeRtssStartupCensus((root/L"RTSS.exe").wstring());
+        if(!host.known)return json{{"ok",false},{"errorCode","RTSS_START_HOST_UNCONFIRMED"}};
+        if(host.matched.pid)return json{{"ok",true},{"bridgeState","awaiting_restart"},{"bridgeMaintenanceDeferred",true}};
+    }
     std::error_code ec;
     nativeRtssRequireCurrent(current);
     fspath::create_directories(root / L"Plugins/Client/Overlays", ec);
@@ -129,28 +260,15 @@ static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring
         }
     }
     nativeRtssRequireCurrent(current);
-    if (live)
+    if(live){
+        if(scoped&&!nativeRtssInstallAnchor(dir,current))return {{"ok",false},{"error","无法在 RTSS 插件目录建立可信 YMCC 位置"},
+            {"errorCode","RTSS_NATIVE_ANCHOR_WRITE_FAILED"},{"win32Error",GetLastError()}};
         return json{{"ok", true}, {"bridgeState", "loaded_compatible"}, {"bridgeMaintenanceDeferred", true}};
-    fspath::create_directories(root / L"Profiles", ec);
-    if (ec) return json{{"ok", false}, {"error", "无法创建 RTSS 配置目录"}, {"win32Error", ec.value()}};
-    const auto plugin = (root / L"Plugins/Client/YMCCOverlayBridge.dll").wstring();
-    if (!rtssCopyAssetAtomic(source, plugin,current)) {
-        const DWORD error = GetLastError();
-        return json{{"ok", false}, {"error", "安装或更新 RTSS 模板桥失败，请检查目录权限、文件占用及安全软件；不会强制卸载插件"},
-            {"errorCode", "RTSS_BRIDGE_INSTALL_FAILED"}, {"win32Error", error}, {"path", W2U(plugin)}};
     }
-    // Enable at the next normal RTSS start. Never restart a running hooked game.
-    const auto config = (root / L"Profiles/Config").wstring();
-    nativeRtssRequireCurrent(current);
-    const bool editorEnabled=WritePrivateProfileStringW(L"Plugins", L"OverlayEditor.dll", L"1", config.c_str())!=FALSE;
-    nativeRtssRequireCurrent(current);
-    if (!editorEnabled || !WritePrivateProfileStringW(L"Plugins", L"YMCCOverlayBridge.dll", L"1", config.c_str())) {
-        const DWORD error = GetLastError();
-        return json{{"ok", false}, {"error", "启用 RTSS 模板桥配置失败"},
-            {"win32Error", error}, {"path", W2U(config)}};
-    }
-    nativeRtssRequireCurrent(current);
-    return json{{"ok", true}, {"bridgeState", "installed"}};
+    const auto host=nativeRtssStartupCensus((root/L"RTSS.exe").wstring());
+    if(!host.known)return json{{"ok",false},{"errorCode","RTSS_START_HOST_UNCONFIRMED"}};
+    if(host.matched.pid)return json{{"ok",true},{"bridgeState","awaiting_restart"},{"bridgeMaintenanceDeferred",true}};
+    return nativeRtssProvisionBridgeLocked(root,current,scoped);
 }
 // Deployment/enabling on disk is not proof that a running RTSS has called
 // the plugin's Start(). Diagnose those separately; never force a reload.
@@ -174,29 +292,280 @@ static json nativeRtssMissingBridge(const std::wstring& dir) {
     return json{{"ok", false}, {"error", detail}, {"errorCode", "RTSS_BRIDGE_UNAVAILABLE"},
         {"bridgeState", state}, {"bridgeInstalled", installed}, {"bridgeEnabled", enabled}};
 }
-static json nativeRtssSetOsdVisible(const std::wstring& dir, bool visible, const std::function<bool()>& current = {}) {
+// Apply only the two RTSS executable profiles. The OS INI API preserves the
+// existing profile encoding; its writes stay in an owned temporary file until
+// the original sleep/Boot owner authorizes each independent publish.
+static json nativeRtssPrepareExclusions(const std::wstring& dir,const std::function<bool()>& current){
+    using ymcc::sleeppower::remote::KernelHandle;
+    const auto allowed=[&]() noexcept {try{return current&&current();}catch(...){return false;}};
+    unsigned committed=0,verified=0;
+    bool createdProfiles=false;
+    const auto reply=[&](const char* code,DWORD error=0){return json{{"ok",!*code},{"errorCode",code},
+        {"win32Error",error},{"exclusionCommittedMask",committed},{"exclusionVerifiedMask",verified},{"exclusionDirectoryCreated",createdProfiles}};};
+    const auto expired=[&]{return reply("RTSS_OVERLAY_POWER_EXPIRED");};
+    const auto disabled=[](const std::wstring& path){
+        wchar_t value[16]{};
+        return GetPrivateProfileStringW(L"Hooking",L"EnableHooking",L"",value,static_cast<DWORD>(std::size(value)),path.c_str())==1&&value[0]==L'0';
+    };
+    if(!allowed())return expired();
+    std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
+    if(!allowed())return expired();
+    if(dir.empty()||dir.find(L'\0')!=dir.npos||!fspath::path(dir).is_absolute()||
+       !file_exists((fspath::path(dir)/L"RTSS.exe").wstring()))return reply("RTSS_EXCLUSION_INVALID_PATH");
+    const auto profiles=(fspath::path(dir)/L"Profiles").wstring();
+    DWORD attrs=GetFileAttributesW(profiles.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES){
+        const DWORD error=GetLastError();
+        if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)return reply("RTSS_EXCLUSION_DIRECTORY_FAILED",error);
+        if(!allowed())return expired();
+        if(CreateDirectoryW(profiles.c_str(),nullptr))createdProfiles=true;
+        else if(const DWORD failed=GetLastError();failed!=ERROR_ALREADY_EXISTS)return reply("RTSS_EXCLUSION_DIRECTORY_FAILED",failed);
+        attrs=GetFileAttributesW(profiles.c_str());
+    }
+    if(attrs==INVALID_FILE_ATTRIBUTES||!(attrs&FILE_ATTRIBUTE_DIRECTORY)||(attrs&FILE_ATTRIBUTE_REPARSE_POINT))
+        return reply("RTSS_EXCLUSION_INVALID_PATH");
+    static constexpr const wchar_t* names[]={L"NieRAutomata.exe.cfg",L"NieRAutomataCompat.exe.cfg"};
+    static std::uint64_t sequence=0; // serialized by g_rtssBridgeMx
+    for(unsigned i=0;i<std::size(names);++i){
+        if(!allowed())return expired();
+        const auto path=(fspath::path(profiles)/names[i]).wstring();
+        WIN32_FILE_ATTRIBUTE_DATA before{};
+        const bool existed=GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&before)!=FALSE;
+        if(!existed){const DWORD e=GetLastError();if(e!=ERROR_FILE_NOT_FOUND)return reply("RTSS_EXCLUSION_PROFILE_FAILED",e);}
+        if(existed&&(before.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return reply("RTSS_EXCLUSION_INVALID_PATH");
+        if(existed&&disabled(path)){verified|=1u<<i;continue;}
+        if(existed&&(before.nFileSizeHigh||before.nFileSizeLow>(1u<<20)))return reply("RTSS_EXCLUSION_PROFILE_TOO_LARGE");
+        const auto temporary=path+L".ymcc-"+std::to_wstring(GetCurrentProcessId())+L"-"+
+            std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++sequence)+L".tmp";
+        if(!allowed())return expired();
+        KernelHandle reserve(CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+        if(!reserve)return reply("RTSS_EXCLUSION_TEMP_FAILED",GetLastError());
+        struct TempCleanup {const std::wstring& path;bool owns=true;~TempCleanup(){if(owns)DeleteFileW(path.c_str());}} cleanup{temporary};
+        reserve.reset();
+        if(existed&&!CopyFileW(path.c_str(),temporary.c_str(),FALSE))return reply("RTSS_EXCLUSION_TEMP_FAILED",GetLastError());
+        if(!WritePrivateProfileStringW(L"Hooking",L"EnableHooking",L"0",temporary.c_str())||!disabled(temporary))
+            return reply("RTSS_EXCLUSION_PREPARE_FAILED",GetLastError());
+        if(existed){
+            WIN32_FILE_ATTRIBUTE_DATA latest{};
+            if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&latest)||latest.dwFileAttributes!=before.dwFileAttributes||
+               latest.nFileSizeHigh!=before.nFileSizeHigh||latest.nFileSizeLow!=before.nFileSizeLow||
+               CompareFileTime(&latest.ftCreationTime,&before.ftCreationTime)||CompareFileTime(&latest.ftLastWriteTime,&before.ftLastWriteTime))
+                return reply("RTSS_EXCLUSION_PROFILE_CHANGED");
+        }
+        // Keep this as the final admission check, not just a check before
+        // preparing the temp file. A successful rename is historical fact.
+        if(!allowed())return expired();
+        if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH|(existed?MOVEFILE_REPLACE_EXISTING:0)))
+            return reply("RTSS_EXCLUSION_COMMIT_FAILED",GetLastError());
+        cleanup.owns=false;
+        committed|=1u<<i;
+        if(!disabled(path))return reply("RTSS_EXCLUSION_VERIFY_FAILED");
+        verified|=1u<<i;
+    }
+    return allowed()?reply(""):expired();
+}
+// Startup never invokes the compatibility script: the held suspended child
+// is the only object retired on a lost grant. Existing RTSS is not stopped.
+static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>& current,
+    const std::function<bool()>& beforeLogonDispatch={}){
+    using ymcc::sleeppower::remote::KernelHandle;
+    const auto allowed=[&]() noexcept {try{return current&&current();}catch(...){return false;}};
+    const auto denied=[](const char* error){return json{{"ok",false},{"errorCode",error}};};
+    if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
+    std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
+    if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
+    static KernelHandle pendingStartupCleanup;
+    const auto retire=[](HANDLE process) noexcept {
+        if(WaitForSingleObject(process,0)==WAIT_OBJECT_0)return true;
+        (void)TerminateProcess(process,ERROR_CANCELLED);
+        return WaitForSingleObject(process,1000)==WAIT_OBJECT_0;
+    };
+    if(pendingStartupCleanup){
+        if(!retire(pendingStartupCleanup.get()))return denied("RTSS_START_CLEANUP_PENDING");
+        pendingStartupCleanup.reset();
+    }
+    if(dir.empty()||dir.find(L'\0')!=dir.npos||!fspath::path(dir).is_absolute())return denied("RTSS_START_INVALID_PATH");
+    const auto image=(fspath::path(dir)/L"RTSS.exe").wstring();
+    if(!file_exists(image)||!file_exists((fspath::path(dir)/L"RTSSHooks64.dll").wstring())||
+       !file_exists((fspath::path(dir)/L"Plugins/Client/OverlayEditor.dll").wstring()))return denied("RTSS_START_INVALID_PATH");
+    const auto before=nativeRtssStartupCensus(image);
+    if(!before.known)return denied("RTSS_START_HOST_UNCONFIRMED");
+    if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
+    if(before.matched.pid)return {{"ok",true},{"alreadyRunning",true},{"pid",before.matched.pid},{"processCreated",std::to_string(before.matched.birth100ns)}};
+    // The logon owner can start RTSS before the WebView has ever prepared it.
+    // Both startup paths must provision the same release bridge here. A
+    // refused or incomplete update must not silently start the old plugin.
+    if(beforeLogonDispatch){
+        bool enabled=false;
+        try {enabled=beforeLogonDispatch();}catch(...){}
+        if(!enabled)return denied("RTSS_LOGON_TASK_RETIRED");
+    }
+    const auto bridge=nativeRtssProvisionBridgeLocked(fspath::path(dir),current,true);
+    if(!bridge.value("ok",false))return bridge;
+    if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
+    STARTUPINFOW startup{sizeof startup};startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;
+    PROCESS_INFORMATION child{};
+    if(!CreateProcessW(image.c_str(),nullptr,nullptr,nullptr,FALSE,CREATE_SUSPENDED,nullptr,dir.c_str(),&startup,&child))
+        return {{"ok",false},{"errorCode","RTSS_START_CREATE_FAILED"},{"win32Error",GetLastError()}};
+    KernelHandle thread(child.hThread);
+    // Take ownership immediately, also across exceptions during the second
+    // census. Only this still-suspended child can be cleaned up by this path.
+    pendingStartupCleanup.reset(child.hProcess);
+    const auto abort=[&](const char* reason,DWORD error=0){
+        const bool stopped=retire(pendingStartupCleanup.get());if(stopped)pendingStartupCleanup.reset();
+        return json{{"ok",false},{"errorCode",reason},{"win32Error",error},{"startupCleanupPending",!stopped}};
+    };
+    if(!allowed())return abort("RTSS_OVERLAY_POWER_EXPIRED");
+    NativeRtssStartupCensus successor;
+    try{successor=nativeRtssStartupCensus(image,child.dwProcessId);}catch(...){return abort("RTSS_START_HOST_UNCONFIRMED");}
+    if(!successor.known)return abort("RTSS_START_HOST_UNCONFIRMED");
+    if(successor.matched.pid){
+        auto result=abort("RTSS_START_RACE");
+        if(!result.value("startupCleanupPending",true)&&allowed())return {{"ok",true},{"alreadyRunning",true},{"pid",successor.matched.pid},{"processCreated",std::to_string(successor.matched.birth100ns)}};
+        return result;
+    }
+    if(!allowed())return abort("RTSS_OVERLAY_POWER_EXPIRED");
+    ymcc::sleeppower::remote::ProcessIdentityV1 created;
+    if(!ymcc::sleeppower::remote::processIdentity(pendingStartupCleanup.get(),created)||created.pid!=child.dwProcessId)
+        return abort("RTSS_START_CHILD_UNCONFIRMED");
+    if(beforeLogonDispatch){
+        bool enabled=false;
+        try {enabled=beforeLogonDispatch();}catch(...){}
+        if(!enabled)return abort("RTSS_LOGON_TASK_RETIRED");
+    }
+    if(!allowed())return abort("RTSS_OVERLAY_POWER_EXPIRED");
+    const DWORD previous=ResumeThread(thread.get());
+    if(previous==DWORD(-1)||previous>1)return abort("RTSS_START_RESUME_FAILED",previous==DWORD(-1)?GetLastError():ERROR_INVALID_STATE);
+    // Once runnable, the original owner can no longer call this an aborted
+    // start. Report the dispatch even if a concurrent sleep retires the reply.
+    pendingStartupCleanup.reset();
+    const bool stillCurrent=allowed();
+    return {{"ok",stillCurrent&&previous==1},{"launchDispatched",true},{"pid",created.pid},{"processCreated",std::to_string(created.birth100ns)},
+        {"errorCode",!stillCurrent?"RTSS_OVERLAY_POWER_EXPIRED":previous?"":"RTSS_START_RESUME_UNCONFIRMED"}};
+}
+static bool nativeRtssSendScoped(const NativeRtssHeldBridge& host,ULONG_PTR tag,ymcc::rtss::OverlayPowerPacket& packet,DWORD_PTR& reply){
+    if(!host.current()){SetLastError(ERROR_INVALID_WINDOW_HANDLE);return false;}
+    COPYDATASTRUCT data{tag,sizeof(packet),&packet};SetLastError(ERROR_SUCCESS);
+    if(SendMessageTimeoutW(host.window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG|SMTO_BLOCK,200,&reply)&&host.current())return true;
+    if(!GetLastError())SetLastError(ERROR_GEN_FAILURE);
+    return false;
+}
+struct NativeRtssScopedResult {
+    ymcc::rtss::Reply reply=ymcc::rtss::Reply::Invalid;
+    DWORD transportError=0;
+    DWORD_PTR loadFacts=0;
+    bool sent=false,retired=false;
+};
+static NativeRtssScopedResult nativeRtssRunScoped(const NativeRtssHeldBridge& host,ymcc::rtss::Packet command,
+        const NativeRtssOverlayPower& power,const std::function<bool()>& current){
+    using namespace ymcc::rtss;
+    using namespace ymcc::sleeppower::remote;
+    NativeRtssScopedResult result;
+    if(!power.transport||!host.current()||(current&&!current())){result.retired=true;return result;}
+    static std::atomic<std::uint32_t> next{static_cast<std::uint32_t>(GetTickCount())|1u};
+    command.requestId=++next;if(!command.requestId)command.requestId=++next;
+    Key128 key{};key.high=overlayCommandKey(command);
+    if(!key.high||BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(&key.low),sizeof key.low,BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0||!key.low){
+        result.reply=Reply::QueueFailed;return result;
+    }
+    RemoteOfferV1 offer;
+    auto scope=power.transport->captureRtssOverlayCommand(host.process.get(),key,power.original,power.ingress,power.owner,offer);
+    if(!scope){result.retired=true;return result;}
+    struct Retire {
+        NativeRemoteTransport& transport;const std::shared_ptr<NativeScope>& scope;
+        bool done=false;
+        void now() noexcept {if(!done){done=true;transport.retireRtssOverlayCommand(scope);}}
+        ~Retire(){now();}
+    } retire{*power.transport,scope};
+    OverlayPowerPacket wire;
+    if(!encodeOverlayPowerPacket(command,offer,wire)){result.reply=Reply::Invalid;return result;}
+    if(current&&!current()){result.retired=true;return result;}
+    DWORD_PTR reply=0;result.sent=true;
+    if(!nativeRtssSendScoped(host,kOverlayPowerCopyDataTag,wire,reply))result.transportError=GetLastError();
+    else result.reply=static_cast<Reply>(reply);
+    const ULONGLONG deadline=GetTickCount64()+4000;
+    while(!result.transportError&&result.reply==Reply::Accepted&&GetTickCount64()<deadline&&host.current()){
+        if(current&&!current())break;
+        Sleep(20);
+        if(current&&!current())break;
+        if(nativeRtssSendScoped(host,kOverlayPowerStatusTag,wire,reply))result.reply=static_cast<Reply>(reply);
+        else if(GetLastError()==ERROR_ACCESS_DENIED){result.transportError=ERROR_ACCESS_DENIED;break;}
+        // Timeout may leave the sent request in flight. Query only; never resend.
+    }
+    result.retired=current&&!current();
+    // Stop authorization before collecting historical facts, including timeout.
+    retire.now();
+    // A synchronous SDK may finish while our worker retires. Ask once for
+    // the exact request's final status after retirement, without a new grant.
+    if(result.reply==Reply::Accepted||result.transportError){
+        DWORD_PTR historical=0;
+        if(nativeRtssSendScoped(host,kOverlayPowerStatusTag,wire,historical)&&
+           historical!=static_cast<DWORD_PTR>(Reply::UnknownRequest)&&historical!=static_cast<DWORD_PTR>(Reply::Accepted))
+            result.reply=static_cast<Reply>(historical);
+    }
+    if(command.command==Command::Load&&result.reply!=Reply::Complete){
+        DWORD_PTR facts=0;
+        if(nativeRtssSendScoped(host,kOverlayPowerFactsTag,wire,facts)&&
+           (facts&~DWORD_PTR{kLoadExportReturned|kLoadConfigWritten|kLoadTerminal})==kLoadFactsMarker)result.loadFacts=facts;
+    }else if(command.command==Command::Load&&result.reply==Reply::Complete)
+        result.loadFacts=kLoadFactsMarker|kLoadExportReturned|kLoadConfigWritten|kLoadTerminal;
+    return result;
+}
+static json nativeRtssScopedFailure(const NativeRtssScopedResult& result,const std::string& detail){
+    using namespace ymcc::rtss;
+    auto out=result.transportError?nativeRtssBridgeTransportFailure(result.transportError):
+        json{{"ok",false},{"error",detail},{"bridgeCode",static_cast<std::uint32_t>(result.reply)}};
+    if(result.reply==Reply::NativeUntrusted){out["errorCode"]="RTSS_NATIVE_UNTRUSTED";out["error"]="RTSS 模板桥无法验证 YMCC 安装身份；未执行";}
+    if(result.retired||result.reply==Reply::PowerRetired||result.reply==Reply::OsdAppliedRetired){
+        out["errorCode"]="RTSS_OVERLAY_POWER_EXPIRED";out["error"]="RTSS 原操作许可已结束，未重发请求";
+    }
+    if(result.sent)out["bridgeRequestSent"]=true;
+    if(result.loadFacts&kLoadExportReturned)out["overlaySdkReturned"]=true;
+    if(result.loadFacts&kLoadConfigWritten)out["bridgeConfigurationWritten"]=true;
+    if(result.reply==Reply::OsdAppliedRetired)out["osdFlagsApplied"]=true;
+    return out;
+}
+static json nativeRtssSetOsdVisible(const std::wstring& dir,bool visible,const std::function<bool()>& current={},
+        const NativeRtssOverlayPower* power=nullptr) {
     using namespace ymcc::rtss;
     nativeRtssRequireCurrent(current);
-    std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
-    nativeRtssRequireCurrent(current);
-    if (!fspath::path(dir).is_absolute() || !file_exists((fspath::path(dir) / L"RTSS.exe").wstring()))
-        return json{{"ok", false}, {"error", "RTSS 安装路径无效"}};
-    RtssBridgeSearch search{dir};
-    EnumWindows(nativeRtssFindBridge, reinterpret_cast<LPARAM>(&search));
-    if (!search.window) return nativeRtssMissingBridge(dir);
-    Packet packet{};
-    packet.command = visible ? Command::ShowOsd : Command::HideOsd;
-    DWORD_PTR reply = 0;
-    nativeRtssRequireCurrent(current);
-    if (!nativeRtssBridgeMessage(search.window, packet, reply))
-        return nativeRtssBridgeTransportFailure(GetLastError());
-    nativeRtssRequireCurrent(current);
-    if (reply == static_cast<DWORD_PTR>(Reply::Complete)) return json{{"ok", true}};
-    if (reply == static_cast<DWORD_PTR>(Reply::Invalid))
-        return json{{"ok", false}, {"error", "运行中的 RTSS 插件版本过旧；退出游戏后请通过 YMCC 关闭并重新启动 RTSS，以更新插件"}, {"errorCode", "RTSS_OSD_BRIDGE_UPDATE_REQUIRED"}};
-    return json{{"ok", false}, {"error", "RTSS 实时 OSD 显示开关未确认"}, {"bridgeCode", reply}};
+    std::lock_guard<std::mutex> lock(g_rtssBridgeMx);nativeRtssRequireCurrent(current);
+    if(!fspath::path(dir).is_absolute()||!file_exists((fspath::path(dir)/L"RTSS.exe").wstring()))
+        return {{"ok",false},{"error","RTSS 安装路径无效"}};
+    RtssBridgeSearch search{dir};EnumWindows(nativeRtssFindBridge,reinterpret_cast<LPARAM>(&search));
+    if(!search.window)return nativeRtssMissingBridge(dir);
+    NativeRtssHeldBridge host;DWORD_PTR reply=0;
+    if(!power)return nativeRtssScopedBridgeRequired(reply);
+    if(!host.bind(search.window,dir)||!nativeRtssScopedHandshake(host.window,reply)||!host.current())return nativeRtssBridgeTransportFailure(GetLastError());
+    if(reply!=static_cast<DWORD_PTR>(Reply::ScopedSupported))return nativeRtssScopedBridgeRequired(reply);
+    Packet packet;NativeRtssScopedResult support;
+    support.reply=Reply::Complete;
+    if(visible){
+        packet.command=Command::ApplyOsdSupport;
+        support=nativeRtssRunScoped(host,packet,*power,current);
+        if(support.retired||support.transportError||support.reply==Reply::PowerRetired||support.reply==Reply::NativeUntrusted){
+            auto out=nativeRtssScopedFailure(support,"RTSS OSD 支持未确认");
+            if(support.reply==Reply::Complete)out["osdSupportApplied"]=true;
+            return out;
+        }
+        // An explicit SDK support refusal may leave visibility useful, but do
+        // not start a second action after transport uncertainty or Busy.
+        if(support.reply!=Reply::Complete&&support.reply!=Reply::OsdSupportUnconfirmed&&support.reply!=Reply::ProfileUnavailable)
+            return nativeRtssScopedFailure(support,"RTSS OSD 支持未确认");
+    }
+    packet.command=visible?Command::ShowOsd:Command::HideOsd;
+    const auto applied=nativeRtssRunScoped(host,packet,*power,current);
+    if(applied.reply!=Reply::Complete||applied.retired){
+        auto out=nativeRtssScopedFailure(applied,"RTSS 实时 OSD 显示开关未确认");
+        if(applied.reply==Reply::Complete)out["osdFlagsApplied"]=true;
+        return out;
+    }
+    if(support.reply!=Reply::Complete)return {{"ok",false},{"error","RTSS 显示 OSD 已开启，但 OSD 支持实时应用未确认"},
+        {"errorCode","RTSS_OSD_SUPPORT_UNCONFIRMED"},{"bridgeCode",static_cast<std::uint32_t>(support.reply)},{"osdFlagsApplied",true}};
+    return {{"ok",true},{"osdFlagsApplied",true}};
 }
-static json nativeRtssLoadOverlay(const std::wstring& dir, const std::string& layout, const std::function<bool()>& current = {}) {
+static json nativeRtssLoadOverlay(const std::wstring& dir,const std::string& layout,const std::function<bool()>& current={},
+        const NativeRtssOverlayPower* power=nullptr) {
     nativeRtssRequireCurrent(current);
     using namespace ymcc::rtss;
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
@@ -233,50 +602,36 @@ static json nativeRtssLoadOverlay(const std::wstring& dir, const std::string& la
             }
         } else return missing;
     }
+    NativeRtssHeldBridge host;DWORD_PTR capability=0;
+    if(!power)return nativeRtssScopedBridgeRequired(capability);
+    if(!host.bind(search.window,dir)||!nativeRtssScopedHandshake(host.window,capability)||!host.current())return nativeRtssBridgeTransportFailure(GetLastError());
+    if(capability!=static_cast<DWORD_PTR>(Reply::ScopedSupported))return nativeRtssScopedBridgeRequired(capability);
     const auto config=(fspath::path(dir)/L"Plugins/Client/OverlayEditor.cfg").wstring();
     nativeRtssRequireCurrent(current);
     const auto prepared=ymcc::rtssprofiletext::normalize(config,[&](const std::wstring&path,const std::string&bytes){return sgWriteFileAtomicFlags(path,bytes,true,nullptr,current);},current);
     if(!prepared.ok)return json{{"ok",false},{"error","RTSS 模板配置准备失败，未加载新模板"},{"errorCode",prepared.code},{"win32Error",prepared.error},{"path",W2U(config)}};
-    static std::atomic<std::uint32_t> next{static_cast<std::uint32_t>(GetTickCount()) | 1u};
-    packet.requestId = ++next;
-    if (!packet.requestId) packet.requestId = ++next;
-    packet.command = Command::Load;
-    DWORD_PTR reply = 0;
-    nativeRtssRequireCurrent(current);
-    if (!nativeRtssBridgeMessage(search.window, packet, reply))
-        return nativeRtssBridgeTransportFailure(GetLastError());
-    const ULONGLONG deadline = GetTickCount64() + 4000;
-    while (reply == static_cast<DWORD_PTR>(Reply::Accepted) && GetTickCount64() < deadline) {
-        nativeRtssRequireCurrent(current);
-        Sleep(20);
-        nativeRtssRequireCurrent(current);
-        packet.command = Command::Status;
-        if (!nativeRtssBridgeMessage(search.window, packet, reply)) {
-            if (GetLastError() == ERROR_ACCESS_DENIED) return nativeRtssBridgeTransportFailure(ERROR_ACCESS_DENIED);
-            // Sensor polling/full hypertext rebuild may occupy RTSS's UI thread
-            // longer than a single 200ms message bound. Retry STATUS, never LOAD.
-            reply = static_cast<DWORD_PTR>(Reply::Accepted);
-            if (!IsWindow(search.window)) break;
+    packet.command=Command::Load;
+    const auto result=nativeRtssRunScoped(host,packet,*power,current);
+    if(result.reply!=Reply::Complete||result.retired){
+        std::string message="RTSS 模板结果未确认；未重发请求";
+        switch(result.reply){
+        case Reply::Busy:message="RTSS 正在执行另一操作";break;
+        case Reply::EditorUnavailable:message="RTSS OverlayEditor 插件未就绪";break;
+        case Reply::TemplateMissing:message="RTSS 模板缺失或不完整";break;
+        case Reply::PersistFailed:message="RTSS 模板配置写入失败";break;
+        case Reply::ProfileUnavailable:message="RTSS 配置 SDK 未就绪";break;
+        case Reply::SdkException:message="RTSS SDK 调用异常";break;
+        default:break;
         }
+        return nativeRtssScopedFailure(result,message);
     }
-    nativeRtssRequireCurrent(current);
-    if (reply != static_cast<DWORD_PTR>(Reply::Complete)) {
-        std::string detail;
-        switch (static_cast<Reply>(reply)) {
-        case Reply::Accepted: detail = "RTSS 模板加载超时，结果未知；未自动重启任何进程"; break;
-        case Reply::Invalid: detail = "RTSS 模板桥协议不兼容，需在 RTSS 下次正常启动前更新插件"; break;
-        case Reply::Busy: detail = "RTSS 正在加载另一份模板，请稍后再试"; break;
-        case Reply::EditorUnavailable: detail = "RTSS OverlayEditor 插件未就绪，请在 RTSS 插件页启用它"; break;
-        case Reply::TemplateMissing: detail = "RTSS 模板缺失或不完整，保留原模板"; break;
-        case Reply::PersistFailed: detail = "模板设置保存失败，请检查 RTSS 目录写入权限"; break;
-        case Reply::ProfileUnavailable: detail = "RTSS 配置 SDK 未就绪，保留原模板"; break;
-        case Reply::SdkException: detail = "RTSS SDK 调用异常，YMCC 未加载该第三方 DLL"; break;
-        default: detail = "RTSS 未完成模板完整加载（错误码 " + std::to_string(reply) + "）"; break;
-        }
-        return json{{"ok", false}, {"error", detail}, {"bridgeCode", reply}};
+    if(current&&!current()){
+        auto retired=result;retired.retired=true;return nativeRtssScopedFailure(retired,"RTSS 模板许可已结束");
     }
     const auto persisted=ymcc::rtssprofiletext::verifyLayout(config,layout);
     if(!persisted.ok)return json{{"ok",false},{"error","RTSS 模板请求已完成，但配置读回未确认；当前显示状态未知"},{"errorCode",persisted.code},{"win32Error",persisted.error},{"path",W2U(config)}};
-    nativeRtssRequireCurrent(current);
-    return json{{"ok", true}, {"layout", layout},{"configurationConfirmed",true},{"configurationEncodingNormalized",prepared.changed},{"encodingBackupCreated",prepared.backupCreated}};
+    if(current&&!current()){
+        auto retired=result;retired.retired=true;return nativeRtssScopedFailure(retired,"RTSS 模板许可已结束");
+    }
+    return json{{"ok", true}, {"layout", layout},{"overlaySdkReturned",true},{"bridgeConfigurationWritten",true},{"configurationConfirmed",true},{"configurationEncodingNormalized",prepared.changed},{"encodingBackupCreated",prepared.backupCreated}};
 }

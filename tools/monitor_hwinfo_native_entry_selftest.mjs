@@ -1,9 +1,75 @@
-// Compile a harmless capture fixture in an isolated layout. No product launch.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-native-owner-20261016').replaceAll('\\','/'),sandbox=task+'/tests/SOFT & test! (entry)',power=sandbox+'/PowerControl',app=sandbox+'/YeManCC';fs.mkdirSync(power,{recursive:true});fs.mkdirSync(app,{recursive:true});fs.copyFileSync(root+'/PowerControl/YeManHWiNFO.bat',power+'/YeManHWiNFO.bat');
-const batch=task+'/tests/bat-compile.bat';fs.writeFileSync(batch,`@echo off\r\ncall "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 /DUNICODE /D_UNICODE "${root}/tools/monitor_hwinfo_native_bat_fixture.cpp" /Fo"${task}/tests/bat.obj" /Fe"${app}/YeManCC.exe"\r\nexit /b %ERRORLEVEL%\r\n`);const c=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',timeout:60000,maxBuffer:3e6});fs.writeFileSync(task+'/tests/BAT-COMPILE.log',(c.stdout||'')+(c.stderr||''));assert.equal(c.status,0,c.stdout+c.stderr);
-const results=[];let serial=0;
-function run(args){const log=task+'/tests/bat-argv-'+(++serial)+'.json',command='""'+power+'/YeManHWiNFO.bat" '+args.map(a=>'"'+a+'"').join(' ')+'"';const r=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c',command],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',env:{...process.env,YMCC_HWINFO_BAT_FIXTURE:log},timeout:10000,maxBuffer:1e6});return {args,code:r.status,argv:fs.existsSync(log)?JSON.parse(fs.readFileSync(log,'utf8')):null,output:(r.stdout||'')+(r.stderr||'')};}
-for(const mode of ['start','restart','ReStArT','unexpected'])for(const period of [null,'0','1000','1500','2000','3000']){const r=run([mode,...(period===null?[]:[period])]);assert.equal(r.code,23,r.output);assert.deepEqual(r.argv,['--hwinfo-manage',mode.toLowerCase()==='restart'?'restart':'start','--period',period??'0','--power-control',power.replaceAll('/','\\')+'\\.']);results.push(r);}
-for(const period of ['999','3001','60000','bad','1500 & echo fake','-1']){const r=run(['restart',period]);assert.equal(r.code,8,r.output);assert.equal(r.argv,null);results.push(r);}
-const source=fs.readFileSync(root+'/PowerControl/YeManHWiNFO.bat','utf8');assert(!/powershell|\.ps1/i.test(source));const result={ok:true,cases:results.length,results,scope:'Actual compatibility BAT calling a harmless test-only argv capture image, located in a path containing spaces and shell punctuation. No HWiNFO, production app, registry or configuration changes.'};fs.writeFileSync(task+'/NATIVE-BAT-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify({ok:true,cases:results.length}));
+// Run the current compatibility BAT against a disposable argv-capture image.
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+
+withHwinfoFixtureOutput(undefined, 'native-entry', (out, childEnv) => {
+    const root = process.cwd();
+    const source = path.join(root, 'PowerControl', 'YeManHWiNFO.bat');
+    const sourceBytes = fs.readFileSync(source);
+    assert.ok(!/powershell|\.ps1/i.test(sourceBytes.toString('utf8')));
+    const sandbox = path.join(out, 'SOFT & test! (entry)');
+    const power = path.join(sandbox, 'PowerControl');
+    const app = path.join(sandbox, 'YeManCC');
+    fs.mkdirSync(power, { recursive: true });
+    fs.mkdirSync(app);
+    const wrapper = path.join(power, 'YeManHWiNFO.bat');
+    fs.writeFileSync(wrapper, sourceBytes);
+    const cmd = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+    function invoke(command, env, timeout) {
+        const child = spawnSync(cmd, ['/d', '/v:off', '/s', '/c', command], {
+            cwd: sandbox, env, windowsHide: true, windowsVerbatimArguments: true,
+            encoding: 'utf8', timeout, maxBuffer: 3e6,
+        });
+        if (child.error) throw child.error;
+        assert.equal(child.signal, null);
+        return child;
+    }
+    const nested = path.join(app, 'YeManCC.exe');
+    const flat = path.join(sandbox, 'YeManCC.exe');
+    const build = path.join(out, 'compile.bat');
+    fs.writeFileSync(build, [
+        '@echo off',
+        'call "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul',
+        'if errorlevel 1 exit /b %ERRORLEVEL%',
+        `cl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 /DUNICODE /D_UNICODE "${path.join(root, 'tools', 'monitor_hwinfo_native_bat_fixture.cpp')}" /Fo"${path.join(out, 'capture.obj')}" /Fe"${nested}"`,
+        'exit /b %ERRORLEVEL%', '',
+    ].join('\r\n'));
+    const compilation = invoke(`""${build}""`, childEnv, 60000);
+    assert.equal(compilation.status, 0, compilation.stdout + compilation.stderr);
+
+    const cases = [];
+    function test(name, args, exit, expectedArgv, helperExit = 23) {
+        const log = path.join(out, 'argv.json');
+        assert.ok(!fs.existsSync(log));
+        const command = `""${wrapper}"${args.map(arg => ` "${arg}"`).join('')}"`;
+        const r = invoke(command, { ...childEnv, YMCC_HWINFO_BAT_FIXTURE: log, YMCC_HWINFO_BAT_FIXTURE_RC: String(helperExit) }, 10000);
+        assert.equal(r.status, exit, `${name}: ${r.stdout}${r.stderr}`);
+        assert.deepEqual(fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : null, expectedArgv, name);
+        if (expectedArgv) fs.unlinkSync(log);
+        cases.push(name);
+    }
+    const argv = (mode, period) => ['--hwinfo-manage', mode, '--period', period, '--power-control', power + '\\.'];
+    for (const mode of ['start', 'restart', 'ReStArT', 'unexpected']) {
+        for (const period of [null, '0', '1000', '1500', '2000', '3000']) {
+            const args = period === null ? [mode] : [mode, period];
+            test(`${mode} / ${period ?? 'default'}`, args, 23, argv(mode.toLowerCase() === 'restart' ? 'restart' : 'start', period ?? '0'));
+        }
+    }
+    test('no arguments default to start', [], 23, argv('start', '0'));
+    for (const period of ['500', '999', '3001', '5000', '60000', '-1', 'bad', '1000.0', '1001', ' 1000', '1000 ', '1500 & echo fake']) {
+        test(`reject period ${JSON.stringify(period)}`, ['restart', period], 8, null);
+    }
+    for (const rc of [0, 6, 7, 8, 11, 12, 13, 14, 16]) {
+        test(`propagate helper exit ${rc}`, ['restart', '2000'], rc, argv('restart', '2000'), rc);
+    }
+    fs.renameSync(nested, flat);
+    test('flat compatibility layout', ['restart', '1500'], 23, argv('restart', '1500'));
+    fs.unlinkSync(flat);
+    test('no helper image in either layout', ['restart', '1500'], 2, null);
+    assert.deepEqual(fs.readFileSync(source), sourceBytes, 'BAT changed during test');
+    console.log(JSON.stringify({ ok: true, checks: cases.length, sourceSha256: crypto.createHash('sha256').update(sourceBytes).digest('hex'), realProductInvoked: false }));
+});

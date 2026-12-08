@@ -701,6 +701,11 @@ static int shortcutFixtureWorker(int argc,wchar_t** argv) {
     const std::wstring_view command=argv[1];
     const bool restore=command==L"--restore-steam-shortcut-lifetime"||command==L"--plan-restore-steam-shortcut-lifetime";
     const bool commit=command==L"--apply-steam-shortcut-lifetime"||command==L"--restore-steam-shortcut-lifetime";
+    if(commit){
+        if(argc<7||std::wstring_view(argv[argc-2])!=L"--workspace-plan-power"||
+            std::wstring_view(argv[argc-1])!=L"original-fixture-publication")return 9;
+        argc-=2;
+    }
     if(argc<7||std::wstring_view(argv[argc-2])!=L"--expected-shortcuts-vdf"||!fs::path(argv[argc-1]).is_absolute())return 8;
     auto vdf=fs::path(argv[argc-1]);
     argc-=2;
@@ -1195,12 +1200,25 @@ int wmain(int argc,wchar_t** argv){
                 {"originalExecutable",toUtf8((root/L"A game.exe").native())},{"transactionId","1-2-3"},
                 {"currentSha256",std::string(64,'b')},{"steamClosedConfirmed",true},
                 {"shortcutsVdf",toUtf8((root/L"Steam"/L"userdata"/L"19627"/L"config"/L"shortcuts.vdf").native())}};
+            const auto invoke=[&](const char* cmd,const json& args){
+                return executeWorkspaceCommand(cmd,args,nullptr,nullptr,{},[]{return true;},"original-fixture-publication",[]{return true;});
+            };
             const auto mustReject=[&](const char* cmd,const json& args,std::string_view message){
-                try{executeWorkspaceCommand(cmd,args);}catch(const std::exception& e){require(e.what()==message,"Unexpected denial");return;}
+                try{invoke(cmd,args);}catch(const std::exception& e){require(e.what()==message,"Unexpected denial");return;}
                 throw std::runtime_error("Unexpectedly accepted request");
             };
             for(const auto* command:{"planSteamShortcutLifetime","applySteamShortcutLifetime","planRestoreSteamShortcutLifetime","restoreSteamShortcutLifetime"})
-                test(command,[&]{require(executeWorkspaceCommand(command,request).at("committed")==shortcutLifetimeWrite(command),"Wrong receipt");});
+                test(command,[&]{require(invoke(command,request).at("committed")==shortcutLifetimeWrite(command),"Wrong receipt");});
+            test("shortcut-power-admission",[&]{
+                for(const auto* command:{"applySteamShortcutLifetime","restoreSteamShortcutLifetime"}){
+                    require(workspaceMediaNeedsAdmission(command)&&workspaceMediaCapturesPower(command),"Write did not capture power at enqueue");
+                    bool refused=false;
+                    try{executeWorkspaceCommand(command,request,nullptr,nullptr,{},[]{return false;},"original-fixture-publication",[]{return true;});}
+                    catch(const std::exception& e){refused=std::string_view(e.what())=="media-power-superseded";}
+                    require(refused,"A live worker predicate revived a revoked command");
+                }
+                require(!workspaceMediaCapturesPower("planSteamShortcutLifetime")&&!workspaceMediaCapturesPower("planRestoreSteamShortcutLifetime"),"Preview acquired write power");
+            });
             test("reject-foreign-worker-receipt",[&]{auto args=request;args["transactionId"]="2-2-2";mustReject("planRestoreSteamShortcutLifetime",args,"Steam shortcut result could not be verified; refresh before retrying");});
             test("reject-foreign-shortcut-file-receipt",[&]{auto args=request;args["transactionId"]="3-3-3";mustReject("planRestoreSteamShortcutLifetime",args,"Steam shortcut result could not be verified; refresh before retrying");});
             test("reject-missing-shortcut-file",[&]{auto args=request;args.erase("shortcutsVdf");mustReject("applySteamShortcutLifetime",args,"An exact Steam shortcut file is required");});

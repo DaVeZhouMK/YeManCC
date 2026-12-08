@@ -18,6 +18,9 @@ struct PowerPolicyWriteScope{
     bool current()const{return ready&&original==scope;}
 };
 
+static PowerPolicyWriteScope requireMediaReadPermit(const json& args){
+    try{return PowerPolicyWriteScope(args);}catch(const PowerWriteAdmissionRejected&){throw PowerWriteAdmissionRejected("media-power-transition");}
+}
 static Store& sharedGameMediaStore(){return *store;}
 static json describeSharedGameMedia(json entry){return entry;}
 static void deckySidebarDiagnostic(const char*,const json&){}
@@ -62,8 +65,8 @@ int wmain(int argc,wchar_t** argv){try{
     check(local.resolve(successor).at("taskId")==successorOffer.at("taskId"),"old cancel changed replacement");
     auto finish=successorClaim;finish["videoUnavailable"]=true;
     auto wrong=finish;wrong["powerScope"]=old.at("powerScope");
-    rejects([&]{finishLease(wrong);},"power policy write scope expired");
-    rejects([&]{failLease(wrong);},"power policy write scope expired");
+    rejects([&]{finishLease(wrong);},"media-power-transition");
+    rejects([&]{failLease(wrong);},"media-power-transition");
     check(finishLease(finish).contains("videoUnavailableUntil"),"live finish did not persist");
     cancelLease(blind(successor));
     check(local.resolve(successor).contains("videoUnavailableUntil"),"cancel rewrote committed settlement");

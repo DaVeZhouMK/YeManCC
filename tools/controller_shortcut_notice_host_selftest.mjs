@@ -15,6 +15,7 @@ const {outputFiles,metafile}=await require('esbuild').build({
   export {startMonitorNoticeHost} from './src/bridge/monitorNoticeHost';
   export {SHORTCUT_FEEDBACK_EVENT} from './src/bridge/shortcutActionFeedback';
   export {setLogSink} from './src/bridge/ipc';
+  export {acceptMouseModeState} from './src/bridge/mouseModeState';
   export {getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';
   export {CONTROLLER_SHORTCUT_ACTIONS,NATIVE_DEFAULT_SHORTCUTS} from './src/bridge/controllerShortcutRules';`},
  absWorkingDir:root,bundle:true,write:false,platform:'browser',format:'iife',globalName:'NoticeLifecycleActual',target:'es2022',metafile:true,
@@ -29,6 +30,27 @@ assert(actionIds.includes('keyboard.sequence')&&actionIds.includes('mouse.toggle
 const checks=[];
 try {
  await h.ready();
+ const mouseFrames=()=>frames().filter(e=>e.args.frame.feedback.actionId==='monitor.mouseMode');
+ const mode={ok:true,mode:'auto',provider:'ymcc',stateKnown:true,controlAllowed:true,pending:false};
+ const observe=async (state,sequence)=>{h.api.acceptMouseModeState({...mode,...state,sequence});await h.clock.flush();};
+ await observe({on:true,scene:'desktop'},1);
+ assert.equal(mouseFrames().length,0,'startup mouse state is silent');
+ await observe({on:false,scene:'external'},2);
+ assert.equal(mouseFrames().length,1);
+ const mouse=mouseFrames()[0].args.frame.feedback;
+ assert.equal(mouse.title,'手柄模式');assert.equal(mouse.value.text,'gamepad');
+ assert.equal(mouse.expiresAtUnixMs-mouse.occurredAtUnixMs,2500);
+ await observe({on:false,scene:'external'},3);
+ assert.equal(mouseFrames().length,1,'repeated state never sends or renews the notification');
+ await h.clock.advance(2501);
+ assert.equal(h.host.inspect().state.current,null);
+ await observe({on:false,scene:'ymcc'},4);await observe({on:true,scene:'desktop'},5);
+ assert.equal(mouseFrames().length,1,'YMCC visit and restore stay silent');
+ await observe({on:false,scene:'external'},6);
+ await h.clock.advance(2501);
+ await observe({on:true,scene:'desktop'},7);
+ assert.equal(mouseFrames().length,3);assert.equal(mouseFrames().at(-1).args.frame.feedback.title,'鼠标模式');
+ await h.clock.advance(2501);
  for(const actionId of actionIds)for(const state of ['applied','pending','failed']){
   const value=h.feedback({actionId,state,value:undefined});await h.clock.flush();
   const posts=frames(value.id);assert.equal(posts.length,1,`${actionId}/${state}`);
@@ -41,6 +63,7 @@ try {
  const before=frames().length;
  h.host.update({...h.preferences,popupEnabled:false});await h.clock.flush();
  h.feedback({actionId:'window.summon'});await h.clock.flush();
+ await observe({on:false,scene:'external'},8);
  assert.equal(frames().length,before,'disabled popup setting must be respected');
 }finally{
  h.stop();await h.lateReplies();await h.clock.advance(12000);

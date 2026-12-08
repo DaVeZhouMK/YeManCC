@@ -419,6 +419,12 @@ static int videoSleep(const fs::path& root){
  auto entry=store.publish(store.begin({{"appId",38801},{"name","Stream sleep fixture"}}),input,true);store.finish(entry);
  const auto url=server.expose(store,entry);
  check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"Ready allows a cached video request");
+ // Revoking a read under the publish lock must not reconcile its newer-looking projection.
+ auto withdrawn=entry;withdrawn["deleted"]=true;withdrawn["bindingRevision"]=entry.value("bindingRevision",uint64_t{0})+1;
+ unsigned checkpoints=0;bool publishRejected=false;
+ try{server.expose(store,withdrawn,nullptr,nullptr,[&]{if(++checkpoints==3)throw std::runtime_error("fixture-retired");});}
+ catch(const std::exception& error){publishRejected=std::string_view(error.what())=="fixture-retired";}
+ check(publishRejected&&checkpoints==3&&httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"revoked read cannot alter HTTP bindings");
  const auto slash=url.find('/',17);const auto port=std::stoi(url.substr(17,slash-17));
  auto hold=[&]{
   struct Peer{SOCKET socket=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);~Peer(){if(socket!=INVALID_SOCKET)closesocket(socket);}};
@@ -591,7 +597,7 @@ int main(int argc,char** argv){try{
  }
  playbackRedownloadProbe(fixtureRoot/L"playback-redownload",mp4,jpg,check);
  // Cleanup excludes referenced media and original library artwork.
- const auto orphan=fixtureRoot/L"artwork"/L"video"/L"00000000000000000000000000000001.mp4";fs::copy_file(mp4,orphan);fs::last_write_time(orphan,fs::file_time_type::clock::now()-std::chrono::hours(48));const auto cleaned=store.collectOrphans();check(cleaned.value("removed",0)==1&&!fs::exists(orphan),"old owned orphan cleaned");check(fs::exists(store.assetPath(merged["assets"]["dynamic"]))&&fs::exists(existing),"cleanup retains live media and library original");
+ const auto orphan=fixtureRoot/L"artwork"/L"video"/L"00000000000000000000000000000001.mp4";fs::copy_file(mp4,orphan);fs::last_write_time(orphan,fs::file_time_type::clock::now()-std::chrono::hours(48));const auto cleaned=store.collectOrphans([]{return true;});check(cleaned.value("removed",0)==1&&!fs::exists(orphan),"old owned orphan cleaned");check(fs::exists(store.assetPath(merged["assets"]["dynamic"]))&&fs::exists(existing),"cleanup retains live media and library original");
  check(shortcutAppId("4294967295")==UINT32_MAX,"full unsigned shortcut appid preserved");check(shortcutAppId(std::to_string((uint64_t{0xffffffff}<<32)|0x02000000ull))==UINT32_MAX,"full 64-bit GameID preserved");bool badId=false;try{shortcutAppId("18446744073709551615");}catch(...){badId=true;}check(badId,"unconfirmed GameID type rejected");
  response=httpGet(url,"OPTIONS","Origin: https://steamloopback.host\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Private-Network: true\r\n");check(response.starts_with("HTTP/1.1 204")&&response.find("Access-Control-Allow-Private-Network: true")!=std::string::npos,"allowlisted CEF private-network preflight");check(httpGet(url,"OPTIONS","Origin: https://untrusted.invalid\r\nAccess-Control-Request-Method: GET\r\n").starts_with("HTTP/1.1 403"),"foreign preflight rejected");
  std::string vdf;const auto text=[&](const std::string& value){vdf+=value;vdf.push_back(0);};vdf.push_back(0);text("shortcuts");vdf.push_back(0);text("0");vdf.push_back(2);text("appid");for(int i=0;i<4;i++)vdf.push_back(char(0xff));vdf.push_back(1);text("appname");text("exact fixture");vdf.push_back(1);text("exe");text("\"G:\\FixtureGames\\Alias\\game.exe\"");vdf.push_back(8);vdf.push_back(8);vdf.push_back(8);
@@ -660,9 +666,9 @@ int main(int argc,char** argv){try{
  const auto oldPart=jobs/L"0123456789abcdef0123456789abcdef.part",oldFragment=jobs/L"1123456789abcdef0123456789abcdef.part.segment",recentPart=jobs/L"2123456789abcdef0123456789abcdef.part",foreignPart=jobs/L"user-video.part";
  for(const auto& file:{oldPart,oldFragment,recentPart,foreignPart}){std::ofstream(file)<<"fixture";}
  for(const auto& file:{oldPart,oldFragment,foreignPart})fs::last_write_time(file,fs::file_time_type::clock::now()-std::chrono::hours(25));
- const auto tempRemoved=capacity::collectTemporary(fixtureRoot);check(tempRemoved==2&&!fs::exists(oldPart)&&!fs::exists(oldFragment),"abandoned own download fragments are reclaimed after a day");
+ const auto tempRemoved=capacity::collectTemporary(fixtureRoot,[]{return true;});check(tempRemoved==2&&!fs::exists(oldPart)&&!fs::exists(oldFragment),"abandoned own download fragments are reclaimed after a day");
  check(fs::exists(recentPart)&&fs::exists(foreignPart),"active download and foreign file are preserved");
- check(capacity::collectTemporary(fixtureRoot)==0,"temporary cleanup is idempotent");
+ check(capacity::collectTemporary(fixtureRoot,[]{return true;})==0,"temporary cleanup is idempotent");
 
  const auto identityArgs=identityWorkerArguments("G:\\Fixture Game\\game.exe",fs::absolute(fixtureRoot/L"identity worker output"));
  check(identityArgs.size()==3&&identityArgs[0]=="G:\\Fixture Game\\game.exe"&&identityArgs[1]=="--steam-identity-only"&&identityArgs[2]==utf8(fs::absolute(fixtureRoot/L"identity worker output").wstring()),"identity worker uses positional output exactly as its real CLI parser expects");

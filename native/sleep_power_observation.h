@@ -5,10 +5,14 @@ namespace ymcc::sleeppower {
 inline constexpr bool powerObservationKnown(const SharedPowerV1& value)noexcept{
     return value.size==sizeof(value)&&value.version==1&&value.generation&&value.phase<=3&&(value.flags&kKnown);
 }
+// Compare the revocation boundary without ordering the publication revisions.
+inline constexpr bool samePowerObservationBoundary(const SharedPowerV1& a,const SharedPowerV1& b)noexcept{
+    return powerObservationKnown(a)&&b.size==sizeof(b)&&b.version==1&&a.generation==b.generation&&
+        a.suspendSerial==b.suspendSerial&&a.observedNotificationSequence==b.observedNotificationSequence&&
+        a.phase==b.phase&&a.flags==b.flags;
+}
 inline constexpr bool samePowerObservation(const SharedPowerV1& captured,const SharedPowerV1& current)noexcept{
-    return powerObservationKnown(captured)&&powerObservationKnown(current)&&captured.generation==current.generation&&
-        captured.suspendSerial==current.suspendSerial&&captured.observedNotificationSequence==current.observedNotificationSequence&&
-        captured.phase==current.phase&&captured.flags==current.flags&&current.publicationRevision>=captured.publicationRevision;
+    return samePowerObservationBoundary(captured,current)&&current.publicationRevision>=captured.publicationRevision;
 }
 inline bool capturePowerObservation(Reader read,SharedPowerV1& output)noexcept{
     output=SharedPowerV1{};if(!read)return false;

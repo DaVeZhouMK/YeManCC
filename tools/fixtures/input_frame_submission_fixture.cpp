@@ -129,17 +129,29 @@ static std::function<void()> connectHook,afterAssemblyHook;
 static json wire=json::object(),pendingFrame,controlObservation;
 static json issuedCommands=json::array();static bool exportIssued=false;
 static std::string caseName,caseSource="xinput";
+@@HAS_POWER_OFFER_SUFFIX@@
+#ifdef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC
+@@DIAGNOSTIC_SUFFIX_LEAF@@
+#endif
 static bool request(const char* command,const json& payload,json* responseOut,
- const std::string* preparedText=nullptr,const std::string* preparedRequestId=nullptr,const unsigned long long* preparedSequence=nullptr){
+ std::string* preparedText=nullptr,const std::string* preparedRequestId=nullptr,const unsigned long long* preparedSequence=nullptr,
+ bool compactRequest=false,std::string* issuedText=nullptr,
+ [[maybe_unused]] const std::string* publicPowerOfferHeader=nullptr,[[maybe_unused]] const json* diagnosticMetadata=nullptr){
  const InputHostRequestPowerScope sharedRequest(t_inputFrameSubmission?t_inputFrameSubmission->powerScope:
   g_inputHostInputPowerCache.acquire(&readSharedSystemPower,g_sharedPowerRevocations,sgShouldKeepInputDuringStandby()));
 @@PRE_ENVELOPE@@
- std::string requestText,requestIdValue;unsigned long long sequenceValue=0;
- if(preparedText){
 @@PREPARED_ENVELOPE@@
  }else{
 @@LEGACY_ENVELOPE@@
  }
+@@REQUEST_ID_BINDING@@
+@@POWER_OFFER_SUFFIX@@
+#if defined(YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC) && defined(YMCC_FIXTURE_HAS_DIAGNOSTIC_SUFFIX)
+ // Authorization and the metadata producer are controlled inputs here; only the append leaf is real.
+ if(diagnosticMetadata&&!inputHostMsiReportDiagnosticAppendOptional(requestText,"msiReportChainSource",*diagnosticMetadata))
+  throw std::logic_error("fixture diagnostic metadata failed to append");
+#endif
+@@COMPACT_REPLY_SUFFIX@@
  if(requestIdValue.empty()||!sequenceValue)throw std::runtime_error("invalid tuple");
  if(connectHook){auto hook=std::move(connectHook);connectHook={};hook();}
  const bool connected=!connectFails;
@@ -147,12 +159,13 @@ static bool request(const char* command,const json& payload,json* responseOut,
  if(!inputHostFrameSubmissionMayIssue(t_inputFrameSubmission))return false;
  if(connectFails){++failuresFromHost;return false;}
  const auto issued=json::parse(requestText);
+ if(issuedText)*issuedText=requestText;
  for(const auto& item:controlObservation.items())if(issued.at(item.key())!=item.value())throw std::runtime_error("issued controls differ from actual frame");
  ++pipeWrites;++commandSequence;g_inputHostSequence=sequenceValue;wire=controlObservation;
  if(exportIssued)issuedCommands.push_back({{"case",caseName},{"source",t_commonFrameSource?t_commonFrameSource->inputSource:"none"},{"command",issued}});
  return true;
 }
-static bool inputHostRequestPreparedLocked(const char* command,const json& frame,const char*,int,json* responseOut,const std::string* text,const std::string* id,const unsigned long long* sequence,InputHostFastReceipt*,bool advanceSequence=true,inputHostSelfTestRules::ReceiptObservation* observation=nullptr,bool compactRequest=false,InputFrameSubmission* =nullptr){if(!advanceSequence||observation||compactRequest)throw std::logic_error("unselected compact/diagnostic request terminal");pendingFrame=frame;return request(command,frame,responseOut,text,id,sequence);}
+static bool inputHostRequestPreparedLocked(const char* command,const json& frame,const char*,int,json* responseOut,std::string* text,const std::string* id,const unsigned long long* sequence,InputHostFastReceipt*,bool advanceSequence=true,inputHostSelfTestRules::ReceiptObservation* observation=nullptr,bool compactRequest=false,InputFrameSubmission* =nullptr){if(!advanceSequence||observation||compactRequest)throw std::logic_error("unselected compact/diagnostic request terminal");pendingFrame=frame;return request(command,frame,responseOut,text,id,sequence);}
 [[maybe_unused]] static bool inputHostRequestLocked(const char* command,const json& frame,const char*,int,json* responseOut){pendingFrame=frame;return request(command,frame,responseOut);}
 struct Result{bool accepted=false,neutral=false,rejected=false,fault=false;json receipt;};
 static unsigned long long nativeSignalWireSample=0,nativeSignalWireTick=0;
@@ -193,7 +206,7 @@ static Result submit(const InputCaptureGamepadSnapshot* sample,bool semanticNeut
   const bool effUseMotion=useMotion&&!semanticNeutral;
   const bool frameTextReady=fast;const std::string frameRequestId=inputHostNewId();
   const unsigned long long frameSequence=g_inputHostSequence+1;
-  const std::string frameRequestText=focusIsolationBuildTypedSubmitText(effectiveContent,frameRequestId,frameSequence,++g_inputHostSampleSequence,GetTickCount64(),inputHostCanonicalFrameHash(effButtons,effLx,effLy,effRx,effRy,effLt,effRt),inputCaptureMotionProofId(effUseMotion));
+  std::string frameRequestText=focusIsolationBuildTypedSubmitText(effectiveContent,frameRequestId,frameSequence,++g_inputHostSampleSequence,GetTickCount64(),inputHostCanonicalFrameHash(effButtons,effLx,effLy,effRx,effRy,effLt,effRt),inputCaptureMotionProofId(effUseMotion));
   InputHostFastReceipt fastReceipt;
 @@LEGACY_PAYLOAD@@
 @@DISPATCH@@
@@ -222,6 +235,56 @@ template<class F>static void run(const std::string& name,F fn){
  reset();caseName=name;const auto before=failures.size();const auto checks=assertions;fn();require(t_inputFrameSubmission==nullptr&&t_commonFrameSource==nullptr,"thread-local scopes unwind after every path");cases.push_back({{"name",name},{"passed",before==failures.size()},{"assertions",assertions-checks},{"pipeWrites",pipeWrites},{"commandSequence",commandSequence}});}
 @@UNIFIED_CONTROLLER_INPUT@@
 int main(){
+ for(const std::string kind:{"accepted","connect-rejected","unwind","compact-unbound"})run("prepared-envelope/"+kind,[&]{
+   const std::string id="test-request",token(64,'a');const unsigned long long sequence=1;
+   const std::string original=R"({"controls":{"neutral":false},"note":"preserve } here"})";
+   auto text=original;std::string issued;json receipt;
+   if(kind!="compact-unbound")g_inputHostFrameReplyBinding=token;
+   if(kind=="connect-rejected")connectFails=true;
+   struct DeliberateUnwind{};
+   bool arrivedAtConnect=false,threw=false,accepted=false;
+   connectHook=[&]{arrivedAtConnect=true;if(kind=="unwind")throw DeliberateUnwind{};};
+   try{accepted=request("SUBMIT_FRAME",json::object(),&receipt,&text,&id,&sequence,kind=="compact-unbound",&issued);}
+   catch(const DeliberateUnwind&){threw=true;}
+   require(text==original,"original prepared bytes are restored for the first witness");
+   require(arrivedAtConnect==(kind!="compact-unbound"),"unbound compact frame does not reach connect");
+   require(threw==(kind=="unwind"),"post-envelope unwind reaches the caller");
+   require(accepted==(kind=="accepted"),"only the admitted prepared envelope completes");
+   const std::string expected=original.substr(0,original.size()-1)+",\"frameReplyBinding\":\""+token+"\"}";
+   require(issued==(accepted?expected:std::string{}),"whole emitted bytes match the original plus exactly one token suffix");
+   require(pipeWrites==(accepted?1U:0U),"refused and unwound requests do not consume an inert write");
+ });
+#ifdef YMCC_FIXTURE_HAS_POWER_OFFER_SUFFIX
+ for(const std::string kind:{"stacked","stacked-unwind","exact-offer-limit","offer-over-budget"})run("prepared-envelope/"+kind,[&]{
+   const std::string id="test-offer",token(64,'b');const unsigned long long sequence=1;
+   const std::string original=R"({"controls":{"neutral":true},"note":"preserve } here"})";
+   const bool stack=kind=="stacked"||kind=="stacked-unwind",over=kind=="offer-over-budget",unwind=kind=="stacked-unwind";
+   const std::string key=",\"sharedPowerBinding\":";
+   const std::string offer=stack?"fixture\"offer":std::string(16384-original.size()-key.size()-2+(over?1:0),'x');
+   const json metadata={{"origin","fixture"}};
+   auto text=original;std::string issued;json receipt;
+   if(stack)g_inputHostFrameReplyBinding=token;
+   struct DeliberateUnwind{};
+   bool arrivedAtConnect=false,threw=false,accepted=false;
+   connectHook=[&]{arrivedAtConnect=true;if(unwind)throw DeliberateUnwind{};};
+   try{accepted=request("SUBMIT_FRAME",json::object(),&receipt,&text,&id,&sequence,false,&issued,&offer,stack?&metadata:nullptr);}
+   catch(const DeliberateUnwind&){threw=true;}
+   require(text==original,"metadata stack preserves original prepared bytes after return or unwind");
+   require(arrivedAtConnect==!over&&threw==unwind,"oversized offer refuses before connect; stacked unwind reaches caller");
+   require(accepted==(!over&&!unwind),"only complete, in-budget envelopes are issued");
+   std::string expected=original.substr(0,original.size()-1)+key+json(offer).dump();
+#if defined(YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC) && defined(YMCC_FIXTURE_HAS_DIAGNOSTIC_SUFFIX)
+   if(stack)expected+=",\"msiReportChainSource\":"+metadata.dump();
+#endif
+   if(stack)expected+=",\"frameReplyBinding\":\""+token+"\"";
+   expected+='}';
+   require(stack||expected.size()==16384+(over?1U:0U),"budget control reaches the exact boundary and one byte over");
+   require(issued==(accepted?expected:std::string{}),"pipe receives the exact original plus ordered enabled suffixes");
+   require(pipeWrites==(accepted?1U:0U),"oversized and unwound requests consume no inert write");
+   if(over)require(receipt.is_object()&&receipt.value("detail","")==std::string("Host-power-offer-message-budget")&&
+              !receipt.value("deviceWriteAttempted",true),"budget refusal retains its explicit no-write receipt");
+ });
+#endif
  unifiedControllerInputCases();
  run("snapshot/Guide-press-is-captured",[]{g_xinputSpecialButton=true;captureReadSnapshot();require(g_inputCaptureGamepadSnapshot.specialXbox,"producer captures Guide together with physical snapshot");});
  run("snapshot/Guide-release-replaces-press",[]{g_inputCaptureGamepadSnapshot.specialXbox=true;g_xinputSpecialButton=false;captureReadSnapshot();require(!g_inputCaptureGamepadSnapshot.specialXbox,"producer clears Guide on a later complete snapshot");});

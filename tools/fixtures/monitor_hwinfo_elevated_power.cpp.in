@@ -1,0 +1,172 @@
+#define NOMINMAX
+#include "monitor_hwinfo_manager.h"
+#include <fstream>
+#include <iostream>
+
+namespace test {
+namespace sleeppower=ymcc::sleeppower;
+using namespace ymcc::hwinfo;
+using namespace ymcc::sleeppower;
+using ymcc::hwinfo::elevated::ParentGrant;
+using ymcc::hwinfo::elevated::ChildGrant;
+static constexpr const wchar_t* pathStub=L"G:\\ymcc-fixture-inert";
+static RevocationMirrors registry;
+static SharedPowerV1 ready;
+static int __cdecl read(SharedPowerV1* p,std::uint32_t n){if(n!=sizeof(*p))return 0;*p=ready;return 1;}
+static Handle spawn(const std::wstring& parameters){
+    const auto image=selfPath();auto line=quoteArgument(image)+L" "+parameters;
+    STARTUPINFOW startup{sizeof(startup)};PROCESS_INFORMATION process{};
+    if(!CreateProcessW(image.c_str(),line.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process))return {};
+    Handle thread(process.hThread);return Handle(process.hProcess);
+}
+static int join(HANDLE process){
+    DWORD code=0;
+    return process&&WaitForSingleObject(process,7000)==WAIT_OBJECT_0&&GetExitCodeProcess(process,&code)?static_cast<int>(code):-1;
+}
+static std::wstring childArgs(const std::wstring& ticket,unsigned period=0){
+    return L"--hwinfo-manage restart --elevated --period "+std::to_wstring(period)+L" --ymcc-power-handoff "+quoteArgument(ticket);
+}
+static void signalOptionalEnvironment(const wchar_t* name){
+    const auto text=env(name);if(text.empty())return;
+    Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE,FALSE,text.c_str()));
+    if(readyEvent)SetEvent(readyEvent.h);
+}
+static Result inertChildRun(Request request,std::function<bool()> cancelled={},bool allowElevation=true){
+    if(!cancelled)return {73,false,0,"standalone inert path",{}};
+    if(cancelled()||allowElevation||!request.elevated||!request.restart)return {15,false,0,"not admitted",{}};
+    if(request.period){
+        signalOptionalEnvironment(L"YMCC_ELEVATED_FIXTURE_READY");
+        const auto until=GetTickCount64()+5000;
+        while(GetTickCount64()<until){
+            if(cancelled()){
+                signalOptionalEnvironment(L"YMCC_ELEVATED_FIXTURE_REVOKED");
+                return {37,false,0,"inert admitted then revoked",{}};
+            }
+            Sleep(10);
+        }
+        return {64,false,0,"inert cancellation timeout",{}};
+    }
+    return {};
+}
+#define run inertChildRun
+// ACTUAL_CHILD_PARSER
+#undef run
+
+// Project the actual runas wrapper while replacing only the OS launch and the
+// producer transaction. Child is this exact image, no UAC or HWiNFO operation.
+struct Operations {
+    std::function<bool()> cancel;unsigned reads=0;
+    Operations(std::wstring,std::function<bool()> cb):cancel(std::move(cb)){}
+    bool interrupted(){return cancel&&cancel();}
+    std::optional<Proof> proof(unsigned){Proof p;p.poll=++reads;return p;}
+    bool wait(unsigned){return !interrupted();}
+};
+static Result transaction(Operations&,const Request&){return {5,true,ERROR_ACCESS_DENIED,"inert access denied",{}};}
+static Handle wrapperChild;
+static bool revokeDuringShell=false,scopedArgs=false,wasRunAs=false;
+static BOOL fakeShell(SHELLEXECUTEINFOW* info){
+    wasRunAs=wcscmp(info->lpVerb,L"runas")==0;
+    scopedArgs=std::wstring_view(info->lpParameters).find(L" --ymcc-power-handoff ")!=std::wstring_view::npos;
+    wrapperChild=spawn(info->lpParameters);if(!wrapperChild)return FALSE;
+    if(!DuplicateHandle(GetCurrentProcess(),wrapperChild.h,GetCurrentProcess(),&info->hProcess,0,FALSE,DUPLICATE_SAME_ACCESS))return FALSE;
+    if(revokeDuringShell)registry.revoke();
+    return TRUE;
+}
+#define ShellExecuteExW fakeShell
+// ACTUAL_PARENT_WRAPPER
+#undef ShellExecuteExW
+
+static Result invokeWrapper(Request request,const RevocationMirrors::Registration& original){
+#if FIXTURE_SCOPED
+    return runScopedWrapper(std::move(request),[&]{return original.cancelled();},true,&original);
+#else
+    return runScopedWrapper(std::move(request),[&]{return original.cancelled();},true);
+#endif
+}
+static int exitWithoutGrantDestructor(){
+    auto initial=registry.observe(read,ready);ParentGrant grant;
+    if(!grant.prepare(initial))return 40;
+    auto child=spawn(childArgs(grant.ticket(),2000));
+    if(!grant.grant(child.h,{}))return 41;
+    const auto name=env(L"YMCC_ELEVATED_FIXTURE_READY");
+    Handle entering(OpenEventW(SYNCHRONIZE,FALSE,name.c_str()));
+    if(!entering||WaitForSingleObject(entering.h,3000)!=WAIT_OBJECT_0)return 42;
+    ExitProcess(0); // Deliberately no scope destructor. Kernel parent exit is the signal.
+}
+}
+
+int wmain(int argc,wchar_t** argv){
+    using namespace test;
+    ready.generation=1;ready.publicationRevision=1;ready.flags=kKnown|kHardwareAllowed;
+    int exitCode=0;
+    if(tryScopedCommandLine(GetCommandLineW(),pathStub,exitCode))return exitCode;
+    if(argc==2&&std::wstring_view(argv[1])==L"--test-parent-exit")return exitWithoutGrantDestructor();
+    if(argc!=2)return 25;
+    Json rows=Json::array();bool ok=true;
+    const auto check=[&](const char* name,bool pass){rows.push_back({{"name",name},{"ok",pass}});ok&=pass;};
+    const auto observe=[](){return registry.observe(read,ready);};
+    {
+        auto original=observe();Request request;request.powerControl=pathStub;
+        const auto out=invokeWrapper(request,original);
+        check("actual parent wrapper carries scoped arguments and confirms its exact child",out.code==0&&out.elevationAttempted&&out.dataReady&&wasRunAs&&scopedArgs&&join(wrapperChild.h)==0);
+    }
+    {
+        auto original=observe();Request request;request.powerControl=pathStub;revokeDuringShell=true;
+        const auto out=invokeWrapper(request,original);
+        const auto child=join(wrapperChild.h);
+        check("revocation during runas cannot grant a late child",out.code==15&&out.elevationAttempted&&child==15);
+        rows.back()["childExit"]=child;
+        revokeDuringShell=false;
+    }
+#if FIXTURE_SCOPED
+    {
+        auto original=observe();ParentGrant grant;const bool made=grant.prepare(original);
+        auto child=spawn(childArgs(grant.ticket()));
+        Handle signalHandle(made?OpenEventW(EVENT_MODIFY_STATE,FALSE,elevated::cancelName(grant.ticket()).c_str()):nullptr);
+        check("cancel object cannot be opened by consumer with signal rights",made&&!signalHandle);
+        check("metadata-only publication does not revoke the original permit",made&&(++ready.publicationRevision)&&grant.grant(child.h,{})&&join(child.h)==0);
+        check("same channel cannot authorize an additional process",!grant.grant(GetCurrentProcess(),{}));
+    }
+    {
+        auto original=observe();Handle child;
+        bool denied=false;
+        Handle wrongProcess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,GetCurrentProcessId()));
+        {ParentGrant grant;if(grant.prepare(original)){child=spawn(childArgs(grant.ticket()));denied=child&&wrongProcess&&!grant.grant(wrongProcess.h,{});}}
+        check("pipe client cannot substitute for the exact process returned by launch",denied&&join(child.h)==15);
+    }
+    {
+        auto original=observe();std::wstring stale;
+        {ParentGrant grant;if(grant.prepare(original))stale=grant.ticket();}
+        auto child=spawn(childArgs(stale));check("closed original channel is not standalone fallback",!stale.empty()&&join(child.h)==15);
+        auto wrongMode=spawn(L"--hwinfo-manage restart --ymcc-power-handoff "+quoteArgument(stale));
+        auto malformed=spawn(childArgs(L"broken"));
+        auto standalone=spawn(L"--hwinfo-manage restart --elevated");
+        check("malformed handoff and missing elevated flag fail closed",join(wrongMode.h)==8&&join(malformed.h)==8);
+        check("legacy standalone command remains separate",join(standalone.h)==73);
+    }
+    {
+        auto original=observe();ParentGrant grant;const auto since=GetTickCount64();
+        const bool made=grant.prepare(original);auto child=spawn(childArgs(grant.ticket()));
+        const auto code=join(child.h), elapsed=static_cast<int>(GetTickCount64()-since);
+        check("a live parent without a grant cannot hold or authorize the child indefinitely",made&&code==15&&elapsed>=static_cast<int>(elevated::grantWindowMs)&&elapsed<7000);
+        rows.back()["elapsedMs"]=elapsed;
+    }
+    const auto eventPrefix=L"Local\\YeManCC.HWiNFO.Test."+std::to_wstring(GetCurrentProcessId());
+    const auto enteringName=eventPrefix+L".Entering",retiredName=eventPrefix+L".Retired";
+    Handle entering(CreateEventW(nullptr,TRUE,FALSE,enteringName.c_str())),retired(CreateEventW(nullptr,TRUE,FALSE,retiredName.c_str()));
+    const bool signals=entering&&retired&&SetEnvironmentVariableW(L"YMCC_ELEVATED_FIXTURE_READY",enteringName.c_str())&&SetEnvironmentVariableW(L"YMCC_ELEVATED_FIXTURE_REVOKED",retiredName.c_str());
+    {
+        auto original=observe();ParentGrant grant;const bool made=grant.prepare(original);
+        auto child=spawn(childArgs(grant.ticket(),2000));
+        const bool before=signals&&made&&grant.grant(child.h,{})&&WaitForSingleObject(entering.h,3000)==WAIT_OBJECT_0;
+        registry.revoke();
+        check("already admitted child sees sticky revoke with unchanged public fields",before&&join(child.h)==37&&WaitForSingleObject(retired.h,0)==WAIT_OBJECT_0);
+    }
+    if(signals){ResetEvent(entering.h);ResetEvent(retired.h);}
+    auto owner=spawn(L"--test-parent-exit");
+    check("kernel parent death revokes an admitted child without destructor",signals&&join(owner.h)==0&&WaitForSingleObject(retired.h,3000)==WAIT_OBJECT_0);
+    SetEnvironmentVariableW(L"YMCC_ELEVATED_FIXTURE_READY",nullptr);SetEnvironmentVariableW(L"YMCC_ELEVATED_FIXTURE_REVOKED",nullptr);
+#endif
+    std::ofstream(std::filesystem::path(argv[1]))<<Json({{"ok",ok},{"checks",rows},{"scope","Actual Win32 same-image parent/child handoff; UAC and HWiNFO operations replaced."}}).dump(2);
+    return ok?0:1;
+}

@@ -3,16 +3,24 @@ Never enumerate/resume live software or trigger system sleep. Real OS probing is
 covered by the independently owned-process companion smoke test.
 """
 from pathlib import Path
-import argparse, subprocess, re
+import argparse, subprocess, re, runpy
 parser = argparse.ArgumentParser()
-parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/SleepResumeRetry-20261003'))
+parser.add_argument('--output', help='Keep receipts in a fresh workspace directory; default cleans owned scratch')
 parser.add_argument('--p0-case', choices=['multi-target', 'per-nt', 'readiness', 'readiness-retirement', 'public-dispatch', 'wake-admission-replay'], default=None,
                     help='Run exactly one P0 control group instead of all original groups.')
-a = parser.parse_args(); out = a.output.resolve(); out.mkdir(parents=True, exist_ok=True)
-r = Path.cwd(); source = (r/'native/main.cpp').read_text('utf-8-sig')
+a = parser.parse_args()
+r = Path(__file__).resolve().parents[1]
+workspace = r.parents[2] if (r.parent.name.lower(), r.parents[1].name.lower()) == ('yemancc-source', 'mainline') else r
+scope = runpy.run_path(str(r/'tools/fixtures/sleep_residency/output_scope.py'))
+if a.output is None:
+    raise SystemExit(scope['run_ephemeral'](parser, workspace, a, Path(__file__).resolve(),
+                                            'sleep-resume-', output_flag='--output'))
+out = scope['reserve_output'](parser, workspace, a.output)
+source = (r/'native/main.cpp').read_text('utf-8-sig')
 h = (r/'native/wake_game_recovery.h').read_text('utf-8')
 assert 'sgBeginWakeGameRecovery(expectedGeneration,delivery);' in source
-wake = source[source.index('static void sgRealWake('):source.index('static SgSleepMode sgPowerButtonSleepMode()')]
+wake_begin = source.index('static void sgRealWake(')
+wake = source[wake_begin:source.index('static SgSleepMode sgPowerButtonSleepMode() {', wake_begin)]
 user = wake[wake.index('if (strcmp(src, "resume_suspend") == 0)'):wake.index('if (!hadSleepCycle)')]
 assert 'sgResumeSleepTarget(' not in user and 'sgBeginWakeGameRecovery' in user
 assert not re.search(r'\bSleep\s*\(', h) and 'wait_for' not in h
@@ -982,7 +990,7 @@ int fixtureRunWakeAdmissionReplay(){
  return 0;
 }
 
-int wmain(int argc,wchar_t** argv){assert(argc==2||argc==3);SG_DIR=argv[1];assert(fspath::path(SG_DIR).is_absolute());assert(SG_DIR.find(L"SleepResumeRetry-20261003")!=std::wstring::npos);SG_SLEEP_LEASE_DIR=SG_DIR+L"\\sleep";SG_MANUAL_DIR=SG_DIR+L"\\manual";sgEnsureMarkerDir(SG_SLEEP_LEASE_DIR);sgEnsureMarkerDir(SG_MANUAL_DIR);
+int wmain(int argc,wchar_t** argv){assert(argc==2||argc==3);SG_DIR=argv[1];assert(fspath::path(SG_DIR).is_absolute());assert(fspath::path(SG_DIR).filename()==L"owned-fixture-state"&&!fspath::exists(SG_DIR));SG_SLEEP_LEASE_DIR=SG_DIR+L"\\sleep";SG_MANUAL_DIR=SG_DIR+L"\\manual";sgEnsureMarkerDir(SG_SLEEP_LEASE_DIR);sgEnsureMarkerDir(SG_MANUAL_DIR);
  if(argc==3){
   const std::wstring selected=argv[2];if(selected==L"wake-admission-replay")return fixtureRunWakeAdmissionReplay();assert(selected==L"multi-target"||selected==L"per-nt"||selected==L"readiness"||selected==L"readiness-retirement"||selected==L"public-dispatch");
   const std::string name(selected.begin(),selected.end());if(name=="public-dispatch")return fixtureRunPublicDispatchControls();if(name=="readiness"||name=="readiness-retirement")fixtureRunPostReadReadyControls(name);else fixtureRunCancellationControls(name);
@@ -1617,12 +1625,14 @@ cpp_path=out/'sleep_wake_resume_native_selftest.cpp'; cpp_path.write_text(cpp,'u
 vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 exe=out/'sleep_wake_resume_native_selftest.exe'; cmd=out/'run-wake-recovery-selftest.cmd'
 toolchain_js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
-toolchain_prefix=subprocess.check_output(['node','--input-type=module','-e',toolchain_js,str(vs)],text=True,encoding='utf-8')
+node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+toolchain_prefix=subprocess.check_output([str(node) if node.is_file() else 'node','--input-type=module',
+                                         '-e',toolchain_js,str(vs)],cwd=r,text=True,encoding='utf-8')
 toolchain_prefix+=f'where cl.exe > "{out / "resolved-cl.txt"}"\r\nif errorlevel 1 exit /b 1\r\n'
 p0_argument = (' "'+a.p0_case+'"') if a.p0_case else ''
 source_options = ('/sourceDependencies "'+str(out/'dependencies.json')+'" ') if a.p0_case in ('public-dispatch', 'wake-admission-replay') else ''
 link_options = '/VERBOSE:LIB ' if a.p0_case in ('public-dispatch', 'wake-admission-replay') else ''
 journal_lib=' crypt32.lib' if '#include "sleep_legacy_resume_journal.h"' in cpp else ''
 cmd.write_text(toolchain_prefix+f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 {source_options}"{cpp_path}" /I"{r / "native"}" /I"{r / "deps/json"}" /Fo"{out / "sleep_wake_resume_selftest.obj"}" /Fe"{exe}" /link {link_options}advapi32.lib{journal_lib}\r\nif errorlevel 1 exit /b 1\r\n"{exe}" "{out / "owned-fixture-state"}"{p0_argument}\r\n',encoding='ascii')
-res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 (out/'wake-recovery-selftest.log').write_bytes(res.stdout);print(res.stdout.decode('utf-8',errors='replace'));raise SystemExit(res.returncode)

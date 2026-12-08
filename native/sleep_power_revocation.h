@@ -42,6 +42,7 @@ private:
         Node* first=nullptr;
         // Registration race watermark only; never a second power generation.
         std::atomic<std::uint64_t> revision{0};
+        std::atomic<std::uint64_t> lastRevocationTick{0};
         std::atomic<bool> closed{false};
     };
     const std::shared_ptr<State> state_;
@@ -201,9 +202,17 @@ public:
         if(!powerObservationCurrent(read,captured)||result.cancelled()){result.reset();return {};}
         return result;
     }
+    // Reject delayed work that was submitted before an existing revocation.
+    std::uint64_t lastRevocationTick() const noexcept {
+        return state_ ? state_->lastRevocationTick.load(std::memory_order_acquire) : 0;
+    }
     void revoke() noexcept {
         const auto state=state_;
         if(!state)return;
+        const auto now=GetTickCount64();
+        auto previous=state->lastRevocationTick.load(std::memory_order_relaxed);
+        while(previous<now&&!state->lastRevocationTick.compare_exchange_weak(
+            previous,now,std::memory_order_release,std::memory_order_relaxed)) {}
         state->revision.fetch_add(1,std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lock(state->mutex);
         // Nodes and events stay owned through this short traversal. No Reader,

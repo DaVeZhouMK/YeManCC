@@ -1,0 +1,96 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shared_game_media.h"
+#include "sleep_power_native_task.h"
+#include <iostream>
+#include <deque>
+#include <map>
+using json=ymcc::media::Json;
+namespace fs=std::filesystem;
+namespace power=ymcc::sleeppower;
+static power::SharedPowerV1 fact;
+static power::RevocationMirrors mirrors;
+static std::unique_ptr<ymcc::media::Store> store;
+static unsigned calls=0,descriptions=0,checks=0,reads=0,failRead=0;
+static bool revokeDuringDescription=false;
+static unsigned long long testTick=1000;
+static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
+static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;if(++reads==failRead)revoke();*out=fact;return 1;}
+static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
+static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
+static auto& sharedGameMediaStore(){++calls;return *store;}
+static json describeSharedWallpaperPlayback(json entry,const json&,const std::function<bool()>& current={}){
+    ++descriptions;if(revokeDuringDescription){revokeDuringDescription=false;revoke();}
+    if(current&&!current())throw std::runtime_error("fixture-description-revoked");return entry;
+}
+/* SCOPE */
+static json ingress(const std::string& cmd,json args){
+/* INGRESS */
+return args;}
+static auto resolve=[] {
+/* HELPERS */
+    return /* RESOLVE */;
+}();
+namespace ymcc::media {
+namespace sleeppower = ymcc::sleeppower;
+class TestPlaybackOwner {
+public:
+/* TYPES */
+    unsigned launches=0,wakes=0,vetoProbes=0;bool revokeInRun=false;
+    static constexpr uint64_t retryMs=30000;
+    std::shared_ptr<std::atomic<uint64_t>> playbackPolicy_=std::make_shared<std::atomic<uint64_t>>(60);
+    struct Resources {std::function<void(const std::string&,int,const char*,DWORD,uint64_t,bool,const char*,unsigned,bool)> playbackAttempt;} resources_;
+    using Json=ymcc::media::Json;
+    auto playbackResourceVeto(uint64_t,uint64_t,int64_t*){++vetoProbes;return nullptr;}
+    void wake(){++wakes;}
+    PlaybackAttempt runPlayback30(const Json&,uint64_t,const std::shared_ptr<sleeppower::task::Scope>& permit){
+        if(!permit||!permit->current())throw std::runtime_error("bad scope reached launch");++launches;
+        if(revokeInRun){revoke();return {17,"cancelled"};}return {0,"simulated terminal"};
+    }
+#define GetTickCount64() testTick
+/* SERVICE */
+/* REQUEST */
+#undef GetTickCount64
+};
+}
+static void check(bool ok,const char* reason){++checks;if(!ok)throw std::runtime_error(reason);}
+static bool rejected(const auto& action){try{action();return false;}catch(const PowerWriteAdmissionRejected&){return true;}}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)throw std::runtime_error("private output required");const auto data=fs::absolute(argv[1]);
+    if(fs::exists(data))throw std::runtime_error("fixture root already exists");
+    const auto dir=data/L"config";fs::create_directories(dir);
+    std::ofstream file(dir/L"game-media.json",std::ios::binary);
+    json entries=json::object();for(unsigned i=1;i<=300;++i){auto key="steam-"+std::to_string(i);entries[key]={{"key",key},{"appId",i},{"bindingRevision",7}};}
+    file<<json{{"schemaVersion",1},{"entries",entries}}.dump();file.close();
+    store=std::make_unique<ymcc::media::Store>(data);
+    fact.generation=7;fact.publicationRevision=19;fact.flags=power::kKnown|power::kHardwareAllowed;
+    static const power::task::Access access{readSharedSystemPower,&mirrors,[]()noexcept->power::remote::NativeRemoteTransport*{return nullptr;}};
+    check(power::task::bind(access),"fixture task access unavailable");
+    auto warm=ingress("gameMedia.resolve",{{"prewarm",true}});
+    const auto obs=reads;check(!warm.contains("_nativeMediaReadPower")&&resolve(warm).at("queued")==0&&reads==obs&&calls==0,"disabled prewarm acquired a permit or I/O");
+    const auto read=[] {return ingress("gameMedia.resolve",{{"appId",12}});};
+    auto stale=read();revoke();const bool refused=rejected([&]{resolve(stale);});
+    std::cout<<json{{"staleRefused",refused},{"storeCalls",calls},{"descriptions",descriptions}}.dump()<<'\n';
+    check(refused&&calls==0&&descriptions==0,"stale resolve borrowed newer Ready");
+    fact.flags|=power::kNotificationPending;auto blocked=read();fact.flags&=~power::kNotificationPending;
+    check(rejected([&]{resolve(blocked);})&&calls==0,"pending resolve borrowed Ready");
+    auto scanning=read();failRead=reads+31;
+    check(rejected([&]{resolve(scanning);})&&reads>=failRead&&calls==1&&descriptions==0,"retired store parse reached playback description");
+    check(resolve(read()).at("bindingRevision")==7&&descriptions==1,"fresh resolve cannot read current binding");
+    revokeDuringDescription=true;
+    check(rejected([&]{resolve(read());})&&descriptions==2,"retired description returned an ordinary playback result");
+    ymcc::media::TestPlaybackOwner owner;
+    const json claim={{"key","steam-12"},{"id","variant"},{"revision","one"},{"bindingRevision",7}};
+    owner.requestPlayback30(claim,[]{return false;});check(owner.wakes==0,"denied caller queued preparation");
+    unsigned callerChecks=0;owner.requestPlayback30(claim,[&]{return ++callerChecks==1;});
+    check(callerChecks==2&&owner.wakes==0,"late caller retirement survived the queue lock");
+    owner.requestPlayback30(claim);check(owner.wakes==1,"current playback read does not enqueue optimization");
+    revoke();testTick+=4000;
+    check(owner.servicePlayback30()==-1&&owner.launches==0&&owner.vetoProbes==0,"old playback task reached resource work or launched in new Ready");
+    owner.requestPlayback30(claim);testTick+=4000;owner.revokeInRun=true;owner.servicePlayback30();
+    check(owner.launches==1&&owner.servicePlayback30()==-1,"running task was requeued after sticky retirement");
+    owner.requestPlayback30(claim);testTick+=4000;owner.revokeInRun=false;owner.servicePlayback30();
+    check(owner.launches==2,"retired task poisoned a fresh playback request for the same source");
+    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

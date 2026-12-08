@@ -10,23 +10,26 @@
 // 规范化（取文件名、去 .exe、小写）与产品 sgBaseName 同体：产品侧 sgBaseName
 // 转发到本函数，保证只有一份实现。
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <cwctype>
 
 static inline std::wstring nativeIdentityNormalizeName(const std::wstring& path) {
-    std::wstring f = path;
-    auto p = f.find_last_of(L"\\/");
-    if (p != std::wstring::npos) f = f.substr(p + 1);
+    std::wstring_view filename = path;
+    const auto slash = filename.find_last_of(L"\\/");
+    if (slash != std::wstring_view::npos) filename.remove_prefix(slash + 1);
     // A9：扩展名判定必须大小写不敏感——旧实现只认 ".exe"/".EXE"，于是
     // "C:\x\game.Exe" 会保留扩展名，而 Toolhelp 名字（多写作 "game.exe"）已去掉，
     // 两侧不一致会被误判为 Mismatch（把"大小写/扩展名规范"当成 PID 复用）。
-    if (f.size() > 4) {
-        std::wstring ext = f.substr(f.size() - 4);
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-        if (ext == L".exe") f = f.substr(0, f.size() - 4);
+    if (filename.size() > 4) {
+        const auto suffix = filename.substr(filename.size() - 4);
+        wchar_t ext[4];
+        std::transform(suffix.begin(), suffix.end(), ext, ::towlower);
+        if (std::wstring_view(ext, 4) == L".exe") filename.remove_suffix(4);
     }
-    std::transform(f.begin(), f.end(), f.begin(), ::towlower);
-    return f;
+    std::wstring name(filename);
+    std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+    return name;
 }
 
 // 判定三态：

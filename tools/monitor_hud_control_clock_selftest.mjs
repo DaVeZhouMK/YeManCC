@@ -10,10 +10,11 @@ const check=(name,f)=>{f();cases.push(name)},flush=async()=>{for(let i=0;i<40;i+
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject};};
 function clockHarness(options={}) {
  let now=10000,nextNonce=0,nextTimer=0,pulses=0;const timers=new Map(),calls=[],failures=[];
- const clock=m.createHudClock({now:()=>now,nonce:()=> 'native-control-clock-'+String(++nextNonce).padStart(8,'0'),
+ const clock=m.createHudClock({now:()=>now,publicationRevision:()=>1,nonce:()=> 'native-control-clock-'+String(++nextNonce).padStart(8,'0'),
   setTimer:(fn,ms)=>{timers.set(++nextTimer,{fn,ms});return nextTimer},clearTimer:id=>timers.delete(id),
   invoke:async(command,args)=>{calls.push([command,{...args}]);if(command==='monitor.hudPulse.set'&&args.enabled){if(options.start)return options.start.promise;return options.failStart!==true;}if(command==='monitor.hudPulse.ack'){if(options.ack)return options.ack.promise;return options.failAck!==true;}return true;},
   pulse:snapshot=>{pulses++;options.pulse?.(snapshot)},failed:reason=>{failures.push(reason);options.failed?.(reason)}});
+ if(!options.held)clock.setPower([1,0,1],'initial');
  return {clock,calls,timers,failures,setAckFailure:value=>options.failAck=value,now:()=>now,pulses:()=>pulses,setNow:n=>now=n,
   async tick(ms=1000){now+=ms;const nonce=clock.inspect().nonce;const accepted=clock.accept({nonce,snapshot:null});await flush();return accepted;}};
 }
@@ -55,6 +56,20 @@ function clockHarness(options={}) {
  h.clock.accept({nonce,snapshot:null,expired:true});check('Repeated terminal receipt cannot multiply failure callbacks',()=>assert.equal(h.failures.length,1));release();
  const replacement=h.clock.acquire();await flush();check('Old expiry cannot revoke a new lease generation',()=>{assert.equal(h.clock.accept({nonce,snapshot:null,expired:true}),false);assert(h.clock.inspect().enabled);assert(!h.clock.inspect().failed)});replacement();h.clock.dispose();
 }
+{
+ const h=clockHarness({held:true}),drop=h.clock.acquire();await flush();
+ check('Parked logical owners do not arm Native before first Ready',()=>{assert.equal(h.calls.length,0);assert.equal(h.clock.inspect().users,1);});
+ h.clock.setPower([1,0,1],'first');await flush();const old=h.clock.inspect().nonce;
+ h.clock.setPower([1,0,2],'notice-advanced');await flush();
+ check('Merged Ready and a notice advance replace old transport without losing logical owners',()=>{
+  assert.notEqual(h.clock.inspect().nonce,old);assert.equal(h.clock.inspect().users,1);
+  assert(!h.clock.accept({nonce:old,snapshot:null,expired:true}));assert.equal(h.failures.length,0);
+ });
+ h.clock.setPower(null,null);drop();const starts=h.calls.filter(([c,a])=>a.enabled===true).length;
+ h.clock.setPower([2,1,3],'wake');await flush();
+ check('Last logical release during sleep prevents wake from rearming',()=>{assert.equal(h.clock.inspect().users,0);assert.equal(h.timers.size,0);assert.equal(h.calls.filter(([c,a])=>a.enabled===true).length,starts);});
+}
+if(!process.argv.includes('--pulse-only')){
 const game={appId:1091500,gameId:'1091500',browserGameId:'1091500',overlayTitle:'SP Overlay: 77/88/3',overlayPid:77,overlayBrowserId:88,ownerBrowserId:99,overlayBrowserType:3,overlayNativeAppId:1091500};
 const peer={connection:'1',runId:'a'.repeat(32),connected:true};
 function relayHarness(options={}) {
@@ -145,20 +160,22 @@ function desktopHarness(options={}) {
  h.setAckFailure(true);await h.tick();
  check('Native clock renewal failure revokes steady desktop data and reclaims its exact window',()=>{assert.equal(h.demands(),0);assert.equal(h.clock.inspect().users,0);assert.equal(h.timers.size,0);assert.equal(h.owner.state(),'hidden');assert(h.nativeCalls.some(([c,a])=>c==='desktopHud.close'&&a.hudId===7))});await h.owner.dispose();
 }
+}
 const host=fs.readFileSync('src/bridge/monitorHudHost.ts','utf8');
 check('Host separates hardware demand from shared clock and retains late desktop IPC replies',()=>{assert(host.includes('acquireClock:clock.acquire'));assert(host.includes('source.users()>0'));assert(!host.includes('clockNonce'));assert(!/invoke:\(cmd,args\)=>invoke\(cmd,args as Record<string,unknown>,\{timeoutMs:5000\}\)/.test(host))});
 let wakeIpc;
 {
  const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:"export {createHudClock} from './src/bridge/monitorHudClock.ts';export {invoke,setLogSink} from './src/bridge/ipc.ts'"},bundle:true,format:'esm',platform:'node',write:false});
  const wireFile=path.join(out,'wake-ipc-under-test.mjs');fs.writeFileSync(wireFile,bundle.outputFiles[0].text);
- const sent=[],log=[],timers=new Map(),failures=[];let receive,t=10000,id=0;
+ const sent=[],log=[],timers=new Map(),failures=[];let receive,t=10000,id=0,wireNonce=0;
  const originalWindow=globalThis.window;
  globalThis.window={chrome:{webview:{postMessage:msg=>sent.push(msg),addEventListener:(type,fn)=>{assert.equal(type,'message');receive=fn;}}}};
  try{
   const wire=await import('file:///'+wireFile.replaceAll('\\','/'));
   wire.setLogSink(entry=>log.push(entry));
-  const clock=wire.createHudClock({now:()=>t,nonce:()=> 'native-ipc-clock-000001',invoke:(cmd,args,signal)=>wire.invoke(cmd,args,signal?{signal}:undefined),
+  const clock=wire.createHudClock({now:()=>t,publicationRevision:()=>3,nonce:()=> 'native-ipc-clock-'+String(++wireNonce).padStart(6,'0'),invoke:(cmd,args,signal)=>wire.invoke(cmd,args,signal?{signal}:undefined),
    setTimer:(fn,ms)=>{timers.set(++id,{fn,ms});return id;},clearTimer:key=>timers.delete(key),pulse:()=>{},failed:reason=>failures.push(reason)});
+  clock.setPower([1,0,1],'initial');
   const release=clock.acquire();
   const respond=(msg,result)=>receive({data:{id:msg.id,result}});
   respond(sent.at(-1),true);await flush();
@@ -171,21 +188,29 @@ let wakeIpc;
   }
   const healthy=ackMessages().length;
   assert.equal(healthy,60,'normal 200 ms pulses still acknowledge only once a second');
-  for(let i=0;i<48;i++){clock.reconcileAfterWake();await flush();assert.equal(timers.size,1);}
-  assert.equal(ackMessages().length,healthy+48);
-  const obsolete=ackMessages().slice(healthy,-1);
+  const obsolete=[];
+  for(let i=0;i<48;i++){
+   const old=clock.inspect().nonce;t+=1000;clock.accept({nonce:old,snapshot:null});obsolete.push(sent.at(-1));
+   assert.equal(obsolete.at(-1).cmd,'monitor.hudPulse.ack');
+   clock.setPower(null,null);assert.equal(clock.inspect().users,1);assert.equal(timers.size,0);
+   assert(!clock.accept({nonce:old,snapshot:null}));
+   const scope=[2+i,1,i+2];clock.setPower(scope,'ready-'+i);
+   const start=sent.at(-1);assert.notEqual(start.args.nonce,old);assert.deepEqual(start.args.powerScope,scope);assert.equal(start.args.powerPublicationRevision,3);
+   clock.setPower(scope,'ready-'+i);assert.equal(sent.at(-1),start);
+   respond(start,true);await flush();assert.equal(timers.size,0);
+  }
   const canceled=()=>log.filter(x=>x.cmd==='monitor.hudPulse.ack'&&!x.ok&&x.error==='IPC request retired').length;
-  assert.equal(canceled(),47,'production IPC must retire each replaced request before its reply');
+  assert.equal(canceled(),48,'production IPC must retire each replaced request before its reply');
   const entries=log.length;
   for(const msg of obsolete.reverse())respond(msg,false);
   await flush();assert.equal(log.length,entries,'late old IDs have been removed from the production bridge');assert.equal(failures.length,0);
-  respond(sent.at(-1),true);await flush();assert.equal(timers.size,0);
-  clock.reconcileAfterWake();const inFlight=sent.at(-1);release();await flush();
-  assert.equal(canceled(),48);assert.equal(timers.size,0);assert.equal(clock.inspect().users,0);
+  t+=1000;clock.accept({nonce:clock.inspect().nonce,snapshot:null});const inFlight=sent.at(-1);release();await flush();
+  assert.equal(canceled(),49);assert.equal(timers.size,0);assert.equal(clock.inspect().users,0);
   const stoppedEntries=log.length;respond(inFlight,true);await flush();assert.equal(log.length,stoppedEntries);assert.equal(failures.length,0);
+  for(const msg of sent.filter(x=>x.cmd==='monitor.hudPulse.set'&&!x.args.enabled))respond(msg,true);
   wakeIpc={healthyPulses:300,healthyAcks:healthy,wakeStorm:48,canceledAcks:canceled(),lateRepliesIgnored:obsolete.length+1,timersAfterStop:timers.size};
-  check('Actual IPC drops retired ACK IDs and keeps only the current deadline through a Ready storm',()=>{});
+  check('Actual IPC rotates the transport at each power boundary and drops retired ACK IDs',()=>{});
  }finally{if(originalWindow===undefined)delete globalThis.window;else globalThis.window=originalWindow;}
 }
-const report={passed:cases.length,cases,wakeIpc,browserTimerCallbacksExecuted:0,cpuMeasured:false,hardwareTouched:false,actualNativeWindow:false,gameValidation:false,scope:'Production refcount clock, relay/desktop/router/sample and separate real IPC receiver on an inert WebView port. Does not prove real minimized main-WebView, game mouse passthrough, or installation.'};
+const report={passed:cases.length,cases,wakeIpc,browserTimerCallbacksExecuted:0,cpuMeasured:false,hardwareTouched:false,actualNativeWindow:false,gameValidation:false,scope:process.argv.includes('--pulse-only')?'Production refcount clock and real IPC receiver on an inert WebView port; no carriers or hardware.':'Production refcount clock, relay/desktop/router/sample and separate real IPC receiver on an inert WebView port. Does not prove real minimized main-WebView, game mouse passthrough, or installation.'};
 fs.writeFileSync(path.join(out,'CONTROL-CLOCK-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));

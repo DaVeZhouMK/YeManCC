@@ -13,6 +13,7 @@
 
   Forward/reverse checks written per gap (G1 long-sleep 3s grace, G3 joystick
   wake re-sleep, sensor chain across wake, controller-wake classification).
+  Use -SleepKind short or long with -Probe all to select the applicable G1 check.
   Exit 0 = all evidence found; exit 1 = at least one check failed/missing.
 #>
 [CmdletBinding()]
@@ -20,7 +21,8 @@ param(
   [Parameter(Mandatory = $false)][string]$LocalAppData = (Join-Path $env:LOCALAPPDATA 'YeManCC'),
   [Parameter(Mandatory = $false)][string]$SleepDir = 'C:\SOFT\YeMan\PowerControl\Sleep',
   [Parameter(Mandatory = $true)][ValidateSet('sleep-short', 'sleep-long', 'controller-wake',
-      'sensor-chain', 'all')][string]$Probe
+      'sensor-chain', 'all')][string]$Probe,
+  [ValidateSet('short', 'long')][string]$SleepKind
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,71 +30,97 @@ $InputCapture = Join-Path $LocalAppData 'input-capture.jsonl'
 $FactsLog = Join-Path $SleepDir 'sleep-facts.log'
 $LifecycleLog = Join-Path $LocalAppData 'native-lifecycle.log'
 
-$files = @{ InputCapture = $InputCapture; FactsLog = $FactsLog; LifecycleLog = $LifecycleLog }
-foreach ($entry in $files.GetEnumerator()) {
-  if (!(Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
-    Write-Warning "Missing evidence file: $($entry.Key) -> $($entry.Value)"
-  }
-}
-
 $results = [System.Collections.Generic.List[string]]::new()
 function Record([string]$check, [bool]$ok, [string]$detail) {
   $results.Add(($(if ($ok) { 'PASS' } else { 'FAIL' }) + " | $check | $detail"))
   if (!$ok) { Write-Warning "FAIL: $check | $detail" }
 }
 
-# ── G1 reverse guard: short sleep must NOT show long-sleep grace ──────────
-if ($Probe -in @('sleep-short', 'all') -and (Test-Path -LiteralPath $FactsLog)) {
-  $facts = Get-Content -LiteralPath $FactsLog -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-  $grace = ([regex]::Matches($facts, '"event"\s*:\s*"long-sleep-resume-grace"')).Count
-  Record 'G1 short-sleep no-grace' ($grace -eq 0) "long-sleep-resume-grace occurrences left over: $grace (should be 0 for a short sleep)"
+# Current Native facts carry fields in details. Older logs used flat records.
+function Get-FactDetails($fact) {
+  if ($null -ne $fact.details) { return $fact.details }
+  return $fact
 }
 
-# ── G1 forward: long sleep (>=30min) MUST produce one grace receipt ───────
-if ($Probe -in @('sleep-long', 'all') -and (Test-Path -LiteralPath $FactsLog)) {
-  $facts = Get-Content -LiteralPath $FactsLog -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-  $m = [regex]::Match($facts, '"event"\s*:\s*"long-sleep-resume-grace"[^}]*"generation"\s*:\s*(\d+)')
-  Record 'G1 long-sleep grace receipt' $m.Success 'expected one long-sleep-resume-grace fact with generation'
-  if ($m.Success) {
-    $gen = $m.Groups[1].Value
-    $graceMs = [regex]::Match($facts, '"event"\s*:\s*"long-sleep-resume-grace"[^}]*"delayMs"\s*:\s*(\d+)')
-    Record 'G1 delay 3000ms' ($graceMs.Success -and $graceMs.Groups[1].Value -eq '3000') "delayMs matched: $($graceMs.Groups[1].Value)"
-    Record 'G1 once-per-generation' (([regex]::Matches($facts, '"event"\s*:\s*"long-sleep-resume-grace"[^}]*"generation"\s*:\s*' + $gen)).Count -eq 1) "grace per generation $gen"
+if ($Probe -eq 'all' -and !$SleepKind) {
+  Record 'G1 sleep kind' $false 'Specify -SleepKind short or long for this recording'
+}
+
+if ($Probe -ne 'sensor-chain') {
+  $facts = [Collections.Generic.List[object]]::new()
+  $lineNumber = 0
+  $invalidLine = 0
+  if (Test-Path -LiteralPath $FactsLog -PathType Leaf) {
+    foreach ($line in Get-Content -LiteralPath $FactsLog -Encoding UTF8) {
+      $lineNumber++
+      if ([string]::IsNullOrWhiteSpace($line)) { continue }
+      try { $fact = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+      catch { $invalidLine = $lineNumber; break }
+      if ($fact.event -isnot [string] -or !$fact.event) { $invalidLine = $lineNumber; break }
+      $facts.Add($fact)
+    }
+  }
+  $validFacts = $facts.Count -gt 0 -and !$invalidLine
+  Record 'sleep-facts evidence' $validFacts "readable records=$($facts.Count), first invalid line=$invalidLine"
+  if ($validFacts) {
+    if ($Probe -in @('sleep-short', 'sleep-long') -or ($Probe -eq 'all' -and $SleepKind)) {
+      $grace = @($facts | Where-Object { $_.event -eq 'long-sleep-resume-grace' } |
+        ForEach-Object { Get-FactDetails $_ })
+      if ($Probe -eq 'sleep-short' -or ($Probe -eq 'all' -and $SleepKind -eq 'short')) {
+        Record 'G1 short-sleep no-grace' ($grace.Count -eq 0) "long-sleep-resume-grace occurrences: $($grace.Count)"
+      } else {
+        $hasGeneration = $grace.Count -gt 0 -and @($grace | Where-Object {
+          ($_.generation -isnot [int] -and $_.generation -isnot [long]) -or $_.generation -lt 0
+        }).Count -eq 0
+        Record 'G1 long-sleep grace receipt' $hasGeneration 'expected a long-sleep-resume-grace fact with generation'
+        if ($hasGeneration) {
+          $badDelay = @($grace | Where-Object { 3000 -ne $_.delayMs })
+          Record 'G1 delay 3000ms' ($badDelay.Count -eq 0) "grace records with incorrect delay: $($badDelay.Count)"
+          $duplicates = @($grace | Group-Object -Property generation | Where-Object { $_.Count -gt 1 })
+          Record 'G1 once-per-generation' ($duplicates.Count -eq 0) "generations with duplicate grace: $($duplicates.Count)"
+        }
+      }
+    }
+
+    if ($Probe -in @('controller-wake', 'all')) {
+      $wake = $facts | Where-Object { $_.event -eq 's0-wake-message' } | Select-Object -First 1
+      Record 'G3 s0-wake-message present' ($null -ne $wake.reason -or $null -ne $wake.details.reason) 's0-wake-message fact with reason'
+      if ($wake) {
+        $details = Get-FactDetails $wake
+        $entryFailure = $true -eq $details.entryFailure -or $true -eq $details.reason7EntryFailure
+        Record 'G3 reason=7 joystick' (7 -eq $details.reason -and !$entryFailure) "s0 wake reason recorded: $($details.reason), entry failure: $entryFailure"
+      }
+      $evaluation = $facts | Where-Object { $_.event -eq 'external-device-wake-evaluated' } |
+        ForEach-Object { Get-FactDetails $_ } | Where-Object { $_.resleepEnabled -is [bool] } |
+        Select-Object -First 1
+      Record 'G3 resleep evaluation occurred' ($null -ne $evaluation) 'external-device-wake-evaluated fact'
+    }
   }
 }
 
-# ── G3 controller-wake classification: 507 Reason=7 must be recorded ──────
-if ($Probe -in @('controller-wake', 'all') -and (Test-Path -LiteralPath $FactsLog)) {
-  $facts = Get-Content -LiteralPath $FactsLog -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-  $s0 = [regex]::Match($facts, '"event"\s*:\s*"s0-wake-message"[^}]*"reason"\s*:\s*(\d+)')
-  Record 'G3 s0-wake-message present' $s0.Success 's0-wake-message fact with reason'
-  if ($s0.Success) {
-    $reason = $s0.Groups[1].Value
-    Record 'G3 reason=7 joystick' ($reason -eq '7') "s0 wake reason recorded: $reason (expected 7 for controller wake)"
+if ($Probe -in @('sensor-chain', 'all')) {
+  if (!(Test-Path -LiteralPath $InputCapture -PathType Leaf)) {
+    Record 'sensor evidence' $false 'input-capture.jsonl missing'
+  } else {
+    $recs = @(Get-Content -LiteralPath $InputCapture -Encoding UTF8 |
+      ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch { $null } })
+    $sus = @($recs | Where-Object { $_.kind -eq 'sensor-suspend' -and $null -ne $_.t })
+    $res = @($recs | Where-Object { $_.kind -eq 'sensor-resume' -and $null -ne $_.t })
+    $samples = @($recs | Where-Object { $_.kind -eq 'sample' -and $null -ne $_.t })
+    Record 'sensor-suspend seen' ($sus.Count -gt 0) "count=$($sus.Count)"
+    Record 'sensor-resume seen' ($res.Count -gt 0) "count=$($res.Count)"
+    $recent = @()
+    if ($sus.Count -gt 0 -and $res.Count -gt 0) {
+      $firstResume = $res[0].t
+      $lastSuspend = $sus[-1].t
+      Record 'suspend precedes resume' ($lastSuspend -le $firstResume) "lastSuspend=$lastSuspend firstResume=$firstResume"
+      $recent = @($samples | Where-Object { $_.t -gt $firstResume })
+    }
+    Record 'samples after resume' ($recent.Count -gt 0) "count=$($recent.Count) (gyro data linkage resumed)"
   }
-  $joystick = [regex]::Match($facts, '"event"\s*:\s*"external-device-wake-evaluated"[^}]*"resleepEnabled"\s*:\s*(true|false)')
-  Record 'G3 resleep evaluation occurred' $joystick.Success 'external-device-wake-evaluated fact'
 }
 
-# ── Sensor chain across wake: suspend before resume, samples after resume ──
-if ($Probe -in @('sensor-chain', 'all') -and (Test-Path -LiteralPath $InputCapture)) {
-  $recs = Get-Content -LiteralPath $InputCapture -Encoding UTF8 -ErrorAction SilentlyContinue |
-    ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } }
-  $sus = @($recs | Where-Object { $_.kind -eq 'sensor-suspend' })
-  $res = @($recs | Where-Object { $_.kind -eq 'sensor-resume' })
-  $samples = @($recs | Where-Object { $_.kind -eq 'sample' })
-  Record 'sensor-suspend seen' ($sus.Count -gt 0) "count=$($sus.Count)"
-  Record 'sensor-resume seen' ($res.Count -gt 0) "count=$($res.Count)"
-  if ($sus.Count -gt 0 -and $res.Count -gt 0) {
-    $firstResume = $res[0].t
-    $lastSuspend = $sus[-1].t
-    Record 'suspend precedes resume' ($lastSuspend -le $firstResume) "lastSuspend=$lastSuspend firstResume=$firstResume"
-  }
-  $recent = @($samples | Where-Object { $_.t -gt $firstResume })
-  Record 'samples after resume' ($recent.Count -gt 0) "count=$($recent.Count) (gyro data linkage resumed)"
-}
-
-# ── Lifecycle: resume-ready + power.resumed receipts ──────────────────────
+# Lifecycle receipts are required by the combined check.
 if ($Probe -eq 'all') {
   $lc = Get-Content -LiteralPath $LifecycleLog -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
   if ($lc) {

@@ -29,7 +29,10 @@ class PromotedTouchObserver {
  std::function<void(int,int)> summon;std::function<bool(POINT)> permits;
  static LRESULT CALLBACK observe(int code,WPARAM message,LPARAM data){
   auto* self=owner;if(code>=0&&self&&data){const auto& packet=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
-   if(!self->permits||self->permits(packet.pt)){
+   if(!PromotedTouchHold::touch(packet.dwExtraInfo)){
+    // Ordinary mouse input only cancels an existing touch hold; never read power on mouse motion.
+    if(message!=WM_MOUSEMOVE&&self->hold.active())self->cancelContact();
+   }else if(!self->permits||self->permits(packet.pt)){
     self->hold.observe(message,packet.dwExtraInfo,packet.pt,GetTickCount64(),self->duration);
     if(self->hold.active()&&message==WM_LBUTTONDOWN){self->foreground=GetForegroundWindow();SetTimer(self->anchor,timerId,self->duration,timer);}
     if(!self->hold.active())KillTimer(self->anchor,timerId);
@@ -38,14 +41,23 @@ class PromotedTouchObserver {
   // Never consume, synthesize or replay another application's touch/mouse input.
   return CallNextHookEx(self?self->hook:nullptr,code,message,data);
  }
- static void CALLBACK timer(HWND,UINT,UINT_PTR,DWORD){auto* self=owner;if(!self)return;KillTimer(self->anchor,timerId);const auto p=self->hold.point();
+ static void CALLBACK timer(HWND window,UINT,UINT_PTR,DWORD){
+  auto* self=owner;if(!self||window!=self->anchor)return;
+  // A posted timer from the previous registration may run after a new contact began.
+  if(self->hold.active()&&GetTickCount64()<self->hold.deadline())return;
+  KillTimer(self->anchor,timerId);const auto p=self->hold.point();
   if(self->foreground!=GetForegroundWindow()||(self->permits&&!self->permits(p))){self->hold.cancel();return;}
   if(self->hold.take(GetTickCount64())&&self->summon)self->summon(p.x,p.y);
  }
 public:
- bool configure(HWND window,bool enabled,unsigned ms,std::function<void(int,int)> action,std::function<bool(POINT)> allowed){
+ bool configure(HWND window,bool enabled,unsigned ms,std::function<void(int,int)> action,std::function<bool(POINT)> allowed,
+                const std::function<bool()>& current={}){
   shutdown();anchor=window;duration=std::clamp(ms,400u,1500u);summon=std::move(action);permits=std::move(allowed);
-  if(!enabled)return true;owner=this;hook=SetWindowsHookExW(WH_MOUSE_LL,observe,GetModuleHandleW(nullptr),0);if(!hook)owner=nullptr;return hook!=nullptr;
+  if(!enabled)return true;
+  if(current&&!current())return false;
+  owner=this;hook=SetWindowsHookExW(WH_MOUSE_LL,observe,GetModuleHandleW(nullptr),0);if(!hook)owner=nullptr;
+  if(hook&&current&&!current()){shutdown();return false;}
+  return hook!=nullptr;
  }
  bool installed()const{return hook!=nullptr;}
  void cancelContact(){hold.cancel();if(anchor)KillTimer(anchor,timerId);foreground=nullptr;}

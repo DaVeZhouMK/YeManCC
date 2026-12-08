@@ -1,7 +1,5 @@
 // Shared production Vue renderer: content-sized panel, optional full-viewport crosshair.
 // Both output carriers consume the same already-admitted YMCC values.
-import MouseModeWatermark from '../components/MouseModeWatermark.vue';
-import type {MouseModePresentation} from './mouseModePresentation';
 import type { HudDragPlacement } from './monitorHudDrag';
 import { createApp, h, nextTick, shallowRef } from 'vue';
 import { ageHudData, createHudAgeLease } from './monitorHudFreshness';
@@ -10,12 +8,10 @@ import MonitorCrosshair from '../components/MonitorCrosshair.vue';
 import { hudPlacement } from './monitorHudProtocol';
 import { validHudViewport, type HudViewport } from './monitorHudViewport';
 import { boundedHudData, hudFromUniformSnapshot, normalizeHudDisplayPreferences, sameHudAppearance, sameHudLayoutAppearance, sameHudDisplayInput, sameHudData, type HudData, type HudDisplayPreferences } from './monitorHudModel';
-export function mountMonitorHud(container:HTMLElement, options:{preferences:HudDisplayPreferences;data?:HudData;viewport?:HudViewport;mouseMode?:MouseModePresentation|null;onSize?:(width:number,height:number)=>void;onError?:(error:unknown)=>void}) {
+export function mountMonitorHud(container:HTMLElement, options:{preferences:HudDisplayPreferences;data?:HudData;viewport?:HudViewport;onSize?:(width:number,height:number)=>void;onError?:(error:unknown)=>void}) {
   const initialPreferences=normalizeHudDisplayPreferences(options.preferences);
   const initialData=boundedHudData(options.data??hudFromUniformSnapshot(null,Date.now(),null,initialPreferences.ymcc.fields.clock === true));
   const preferences=shallowRef(initialPreferences),data=shallowRef(ageHudData(initialData,Date.now()));
-  const mouseMode=shallowRef(options.mouseMode??null);
-  const mouseStatusEnabled=shallowRef(initialPreferences.mouseStatusEnabled);
   const viewport=shallowRef<HudViewport|null>(validHudViewport(options.viewport)?options.viewport:null),boardSize=shallowRef({width:1,height:1});
   const win=container.ownerDocument.defaultView;
   const ageLease=createHudAgeLease({now:()=>Date.now(),emit:sample=>{if(!sameHudData(data.value,sample,preferences.value.ymcc.fields))data.value=sample;},
@@ -43,7 +39,6 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
     return h('div',{'data-monitor-scene':'',style:{position:'relative',width:v.width+'px',height:v.height+'px',pointerEvents:'none'}},[
       h('div',{'data-monitor-panel':'',style:{position:'absolute',left:(a.left+Math.min(p.left,Math.max(0,a.width-boardSize.value.width)))+'px',top:(a.top+Math.min(p.top,Math.max(0,a.height-boardSize.value.height)))+'px',width:a.width+'px',pointerEvents:'none'}},[panel()]),
       h(MonitorCrosshair,{kind:appearance.crosshair}),
-      mouseMode.value?h('div',{style:{position:'absolute',left:a.left+'px',top:a.top+'px',width:a.width+'px',height:a.height+'px',pointerEvents:'none'}},[h(MouseModeWatermark,{state:mouseMode.value,enabled:mouseStatusEnabled.value})]):null,
     ]);
   }});
   const css=(MonitorHudTemplate as unknown as {__ymccHudCss?:string}).__ymccHudCss;
@@ -56,7 +51,6 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
   return {
     update(next:HudDisplayPreferences,value:HudData){
       if(disposed)return;
-      mouseStatusEnabled.value=next.mouseStatusEnabled!==false;
       // Packets are independently admitted at the client boundary. Repeated
       // display inputs need no second reconstruction of the saved preset banks.
       const appearance=sameHudDisplayInput(preferences.value.ymcc,next?.ymcc)?preferences.value:normalizeHudDisplayPreferences(next);
@@ -72,7 +66,6 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
       }
       ageLease.accept(sample);
     },
-    setMouseMode(value:MouseModePresentation|null){if(!disposed)mouseMode.value=value;},
     setPlacement(p:HudDragPlacement){
       if(disposed)return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
     },

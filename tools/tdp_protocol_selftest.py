@@ -462,6 +462,67 @@ def check_intel_encoding(module):
     assert (pl1, pl2, unit) == (40, 41, 0.125)
 
 
+def check_intel_rapl_representability(module):
+    class Backend:
+        cpu_capability = {"identityVerified": True, "rapl_supported": True}
+        msr = object()
+
+        def __init__(self, exponent):
+            self.exponent = exponent
+            self._tx_depth = 0
+            self.value = 0x002A1234007F5678
+            self.calls = []
+
+        def _enter_tx(self):
+            self.calls.append("enter")
+            self._tx_depth += 1
+            return True
+
+        def _leave_tx(self):
+            self.calls.append("leave")
+            self._tx_depth -= 1
+
+        def read_msr_raw(self, msr):
+            assert self._tx_depth == 1
+            self.calls.append(msr)
+            return self.exponent if msr == 0x606 else self.value
+
+        def write_msr_raw(self, msr, value):
+            assert self._tx_depth == 1 and msr == 0x610
+            self.calls.append("write")
+            self.value = value
+            return True
+
+    # Old masking made 128 W at exponent 8 look like a successful 0 W PL2.
+    # Check a safe neighbor, a PL2-only overflow, and both requested limits.
+    for exponent, pl1, pl2, ok in ((8, 126, 127, True), (8, 127, 128, False),
+                                  (8, 128, 129, False), (7, 200, 201, True),
+                                  (15, 2, 3, False)):
+        port = Backend(exponent)
+        original = port.value
+        assert module.intel_set_pawn(port, pl1, pl2) == (0 if ok else 6)
+        assert port._tx_depth == 0
+        record = module._TDP_OBSERVATION_LAST
+        assert record["unitExponent"] == exponent and record["physicalPowerVerified"] is False
+        if ok:
+            assert port.calls == ["enter", 0x610, 0x606, "write", 0x610, "leave"]
+            assert (port.value & 0x7fff, (port.value >> 32) & 0x7fff) == (pl1 << exponent, pl2 << exponent)
+            mask = 0xffff | (0xffff << 32)
+            assert (port.value & ~mask) == (original & ~mask) and record["readbackMatched"] is True
+        else:
+            assert port.calls == ["enter", 0x610, 0x606, "leave"] and port.value == original
+            assert record["stage"] == "unrepresentable" and record["hardwareCommandReturned"] is False
+            assert record["intendedRaw"] == record["afterRaw"] == record["readbackMatched"] == "not-observed"
+
+    port = Backend(8)
+    request = {"version": 1, "requestId": "rapl-overflow", "op": "set", "args": {"watts": 127}}
+    reply, stopping = module._daemon_dispatch_request("intel", {"intel": port}, request)
+    assert not stopping and not reply["ok"] and reply["rc"] == 6 and reply["error"] == "hardware_operation_failed"
+    observation = reply["result"]["msrObservation"]
+    assert observation["requestId"] == request["requestId"] and observation["stage"] == "unrepresentable"
+    assert port.calls == ["enter", 0x610, 0x606, "leave"]
+
+
 def check_intel_single_targets(module):
     """Single-target CLI/daemon share PL1=W, PL2=W+1 without hardware calls."""
     calls = []
@@ -1200,6 +1261,7 @@ def main():
     check_families(module)
     check_amd_routes(module)
     check_intel_encoding(module)
+    check_intel_rapl_representability(module)
     check_intel_single_targets(module)
     check_uv_receipts(module)
     check_daemon_client_allowlist(module)

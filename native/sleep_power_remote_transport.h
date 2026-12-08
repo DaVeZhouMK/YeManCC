@@ -270,9 +270,11 @@ public:
         }catch(...){return false;}
     }
     std::wstring pipeName() const {std::lock_guard<std::mutex> lock(lifecycle_);return stem_;}
-    std::shared_ptr<NativeScope> capture(HANDLE authenticatedConsumer,Key128 request,Purpose purpose,
+private:
+    std::shared_ptr<NativeScope> captureOffer(HANDLE authenticatedConsumer,Key128 request,Purpose purpose,
                                         PurposeAdmission admission,RemoteOfferV1& output,
-                                        std::function<std::shared_ptr<void>(HANDLE)> originalCancellation={}) noexcept {
+                                        std::function<std::shared_ptr<void>(HANDLE)> originalCancellation,
+                                        const SharedPowerV1* rtssOriginal=nullptr) noexcept {
         output=RemoteOfferV1{};
         if(!start())return {};
         try{std::wstring stem;std::shared_ptr<LocalSecurity> security;
@@ -282,7 +284,7 @@ public:
                 const HANDLE event=CreateEventW(&attributes,TRUE,FALSE,cancellationEventName(stem,binding).c_str());
                 const auto error=GetLastError();if(event&&error==ERROR_ALREADY_EXISTS){CloseHandle(event);return nullptr;}return event;
             };
-            auto scope=provider_.captureImpl(authenticatedConsumer,request,purpose,std::move(admission),false,eventFactory);
+            auto scope=provider_.captureImpl(authenticatedConsumer,request,purpose,std::move(admission),false,eventFactory,nullptr,nullptr,rtssOriginal);
             if(!scope)return {};
             if(originalCancellation){
                 scope->inheritedCancellation_=originalCancellation(scope->cancellationEvent());
@@ -296,6 +298,29 @@ public:
             }
             return scope;
         }catch(...){return {};}
+    }
+public:
+    std::shared_ptr<NativeScope> capture(HANDLE authenticatedConsumer,Key128 request,Purpose purpose,
+                                        PurposeAdmission admission,RemoteOfferV1& output,
+                                        std::function<std::shared_ptr<void>(HANDLE)> originalCancellation={}) noexcept {
+        return captureOffer(authenticatedConsumer,request,purpose,std::move(admission),output,std::move(originalCancellation));
+    }
+    // Native caller must hold the exact current RTSS peer and the original
+    // ingress registration. Neither a renderer stamp nor remote Bind can mint.
+    std::shared_ptr<NativeScope> captureRtssOverlayCommand(HANDLE heldRtss,Key128 command,
+            const SharedPowerV1& original,std::shared_ptr<const RevocationMirrors::Registration> ingress,
+            std::function<bool()> owner,RemoteOfferV1& output) noexcept {
+        output=RemoteOfferV1{};
+        if(!ingress||!*ingress||ingress->cancelled()||!powerAdmitted(original))return {};
+        try{
+            return captureOffer(heldRtss,command,Purpose::RtssOverlayCommand,
+                [ingress,owner=std::move(owner)](Purpose p){return p==Purpose::RtssOverlayCommand&&
+                    !ingress->cancelled()&&(!owner||owner())&&!ingress->cancelled();},output,
+                [ingress](HANDLE event)->std::shared_ptr<void>{return ingress->linkEvent(event);},&original);
+        }catch(...){return {};}
+    }
+    bool retireRtssOverlayCommand(const std::shared_ptr<NativeScope>& scope) noexcept {
+        return provider_.retireRtssOverlayCommand(scope);
     }
     std::shared_ptr<NativeScope> handoffToFanWrite(Key128 parent,HANDLE authenticatedConsumer,
                                                 PurposeAdmission admission,RemoteOfferV1& output) noexcept {

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$scratch = [IO.Directory]::CreateTempSubdirectory('ymcc-battery-field-').FullName
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
 $scan = Join-Path $PSScriptRoot 'battery-field-coverage-audit.ps1'
 
 function Write-SyntheticArchive([string]$name, [string[]]$lines, [string[]]$rotated = @(),
@@ -20,7 +20,8 @@ function Write-SyntheticArchive([string]$name, [string[]]$lines, [string[]]$rota
     } finally { $zip.Dispose() }
 }
 
-try {
+Invoke-YmccWorkspaceFixture -Prefix 'ymcc-battery-field' -ToolsDirectory $PSScriptRoot -Action {
+    param($scratch)
     $a = '{"event":"identity","pid":1,"detail":{"manufacturer":"MICRO-STAR INTERNATIONAL CO., LTD.","boardProduct":"MS-1T52"}}'
     $b = '{"event":"identity","pid":1,"detail":{"manufacturer":"LENOVO","systemProduct":"83E1"}}'
     $start = '{"event":"host-start","pid":1,"detail":{}}'
@@ -223,14 +224,4 @@ try {
         throw 'logged rule/catalog claims merged, dropped, substituted, or promoted without a complete linked pair'
     }
     Write-Output 'Battery field audit: counted-line provenance, duplicates, PID reset, raw packet, stop boundary, rotation, malformed evidence and logged attribution cases passed.'
-} finally {
-    foreach ($file in @('YeManCC-logs-a.zip', 'YeManCC-logs-b.zip', 'YeManCC-logs-c-stop.zip', 'YeManCC-logs-d-stop-copy.zip',
-        'YeManCC-logs-e-conflict.zip', 'YeManCC-logs-f-conflict.zip', 'YeManCC-logs-g-conflict-copy.zip',
-        'YeManCC-logs-h-rotation.zip', 'YeManCC-logs-i-rotation-copy.zip', 'YeManCC-logs-invalid.zip',
-        'YeManCC-logs-dup-active.zip', 'YeManCC-logs-dup-rotated.zip', 'YeManCC-logs-distinct-paths.zip',
-        'YeManCC-logs-identity-types.zip', 'YeManCC-logs-identity-types-copy.zip', 'YeManCC-logs-rule-claims.zip', 'field.json',
-        'YeManCC-logs-01-contributor.zip', 'YeManCC-logs-02-contributor.zip', 'YeManCC-logs-03-contributor-copy.zip')) {
-        [IO.File]::Delete((Join-Path $scratch $file))
-    }
-    [IO.Directory]::Delete($scratch)
 }

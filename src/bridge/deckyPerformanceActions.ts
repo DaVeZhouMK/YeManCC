@@ -66,7 +66,7 @@ export function createPerformanceMirrorActions(deps:{allowed:()=>boolean;read:()
     const confirmed=proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===patch.tdp&&proof.accepted===patch.tdp;
     const acknowledged=proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===patch.tdp&&typeof proof.accepted==='number'&&Number.isFinite(proof.accepted);
     tdpSettlement={generation:context.generation,requestedW:patch.tdp,outcome:confirmed?'write-ack':'saved-unconfirmed'};
-    return {saved:true,applied:confirmed,pending:!confirmed,notice:confirmed?`TDP 已确认写入 ${patch.tdp} W`:acknowledged?`TDP 目标 ${patch.tdp} W 已保存；本次写入回执为 ${proof!.accepted} W`:'TDP 目标已保存；本次硬件写入尚未确认'};
+    return {saved:true,applied:confirmed,pending:!confirmed,notice:confirmed?`TDP 已确认写入 ${patch.tdp} W`:acknowledged?`TDP 目标 ${patch.tdp} W 已保存；本次写入回执为 ${proof!.accepted} W`:proof?.noWriteReason ? `TDP 目标已保存；${proof.noWriteReason}` : 'TDP 目标已保存；本次硬件写入尚未确认'};
    }
    return {saved:true,applied:true,notice:'性能调度已记忆并提交 YMCC'};
   }finally{

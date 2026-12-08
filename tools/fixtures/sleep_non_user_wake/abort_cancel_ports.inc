@@ -240,8 +240,13 @@ static void ipc_emit(const char* event,const json& value){
 static void publishSharedPowerLifecycle(const char* reason){if(std::string_view(reason)!="sleep-intent-canceled")return;++sharedReadyCalls;ymcc::sleeppower::SharedPowerV1 power;if(ymcc::sleeppower::capturePower(&readSharedSystemPower,power))sharedReadyGeneration=power.generation;}
 struct EventInput{int eventId,reason,targetState;ULONGLONG originalTime;bool continuing=false;};
 static thread_local EventInput incoming{506,0,0,400};
+static std::string fixtureKernelEventData(const EventInput& event){
+    if(event.eventId==107)return "<EventData><Data Name='TargetState'>"+std::to_string(event.targetState)+
+        "</Data><Data Name='EffectiveState'>"+std::to_string(event.targetState)+"</Data></EventData>";
+    return event.continuing?"<EventData><Data Name=\"IsCsSessionInProgressOnExit\">true</Data></EventData>":"inert-sdk-event-leaf";
+}
 static bool sgRenderKernelPowerEvent(EVT_HANDLE,std::string& xml){
-    xml=incoming.continuing?"<EventData><Data Name=\"IsCsSessionInProgressOnExit\">true</Data></EventData>":"inert-sdk-event-leaf";
+    xml=fixtureKernelEventData(incoming);
     return true;
 }
 static int sgKernelPowerEventId(const std::string&){return incoming.eventId;}
@@ -612,7 +617,7 @@ int main(int argc,char** argv){try{
                 const auto recover=[](EventInput value){
                     incoming=value;
                     SgOriginalWakeDelivery original{currentPowerGeneration(),200,0,0,g_sharedPowerSuspendSerial.load(),
-                        {400,value.eventId,value.reason,value.targetState,true},"query-original"};
+                        {400,value.eventId,value.reason,value.targetState,true},fixtureKernelEventData(value)};
                     sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&original,nullptr);
                 };
                 const EventInput s0{507,1,0,400},s4{107,0,5,400};
@@ -636,7 +641,7 @@ int main(int argc,char** argv){try{
             const bool deliver=selectedEvent=="only507"||s4||readbackFirst;
             incoming={s4?107:507,s4?0:1,s4?5:0,400};
             SgOriginalWakeDelivery original{currentPowerGeneration(),200,0,0,g_sharedPowerSuspendSerial.load(),
-                {400,incoming.eventId,incoming.reason,incoming.targetState,true},"query-original"};
+                {400,incoming.eventId,incoming.reason,incoming.targetState,true},fixtureKernelEventData(incoming)};
             if(liveFirst)sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
             if(selectedEvent=="new506-before")g_sgLatestSleepEntryFileTime=500;
             sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&original,nullptr);

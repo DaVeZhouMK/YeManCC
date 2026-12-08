@@ -1,3 +1,24 @@
+## 2026-12-08：原能力总库升级 UXTU 26.3.2
+
+唯一主线原位升级：`uxtu-tdp-policy.json` → `tdp_capability_catalog_generate.mjs` → 原 `hc-device-catalog.json#/domains/tdp`、Native `TdpCapabilityCatalog.generated.h`、原 `YeManTdpCtl.py` 生成区。没有另建能力库、调度器、IPC 或 UI；机型别名仍只作诊断，原 MSI OEM 分支及 Strix Halo 388/395 补充保留。
+
+归档：`G:/YeManCC-Work/Archives/Universal-x86-Tuning-Utility/Universal-x86-Tuning-Utility-26.3.2`。官方 tag `26.3.2` = `c6fa1825d0c621099f94be1ae04ce65c3fa4cc86`，前版 `26.3.1` = `f0782658fe732acf9ee65722c8222c78421f3d1c`。293 个新 tag 文件按 Git blob 校验；库内 11 个来源快照绑定原 blob 的字节数和 SHA256，保留 26.3.1 原档及原证据。
+
+| 范围 | 与 YMCC 实装的差别 | 处理 |
+| --- | --- | --- |
+| Intel TDP | `IntelRegisterTuning.SetPackageLimits` 同样按 `0x606` 动态功耗单位、检查 `0x610` 锁、保留非目标位并校验读回。新版本明确拒绝写入超过 15 位字段的值；YMCC 原先按位掩码会截断。 | 原 helper CLI／常驻路径同用 `intel_set_pawn`，在写前分别校验 PL1、PL2；失配返回原失败码，观测阶段为 `unrepresentable`，不写、不重试。保留原 PL2=PL1+1、可提交瓦数范围、事务互斥与写后读回，不移植 UXTU 的独立 PL1/PL2 用户命令或跳过同值写入语义。 |
+| AMD TDP、全核 CO | `Family.cs` 的 AMD 30 条识别、已用 SMU 地址／操作、同值 CO 候选和有符号 u20／HSMP u16 编码与 YMCC 原路径等价。改动涉及手动 OC 指令及自适应上下文的 `PREREQ` 目标拒绝缓存。 | 来源重绑并校验，保留 14 个配方、Strix Halo 补充、10 个全核 CO 配方及原有 typed FE/FF 推进规则；不新增跨请求禁止或自动应用。 |
+| Intel 静态偏移 | 26.3.2 的 `SetDomainOffset` 使用 GET→保留非偏移位的 SET→完成码→GET 校验；还新增 V/F 曲线、频率／温度／电流字段等，并不等价于 YMCC 当前直写回执。 | 新来源及模块仅审查入库；继续使用原显式 core/cache 和试用／回退链，不启用新的固定电压、V/F、GPU/SA、正偏移、开机恢复或自动电压调度。新写入路线需目标固件与回退实机验证，不能把来源支持当成硬件验收。 |
+| PawnIO／其它域 | 新 `IntelMSR.bin` 与现用模块不同；新 RadeonSMU、CLI/MCP、RTSS 和 UI/预设服务重构不属于原 TDP/降压路径。 | 保持现用模块和 PawnIO 安装器，升级源码绑定的 helper EXE 和配套 `base_library.zip`，不引入新驱动、进程或服务。 |
+
+### Intel RAPL 写前拒绝：提示与更正（应用侧）
+
+在原 TDP 生命周期内区分「已证实本次未写入」和「写入失败／结果未知」。仅 `unrepresentable` 的严格关联观察（请求、路由、PL1/PL2、运行时单位、原 MSR 未锁、无写入或回读结果）附带编码提示；CLI 还要求当前 Intel helper 正常返回 `rc=6` 且 stdout 中有唯一完整的结构化观察。仅有错误码、旧 helper 无观察、锁定、超时、错/迟到回执及回读不符不放宽。保存意图不等于写入回执，CPU 调度独立继续。
+
+已证实拒绝时保留原健康常驻会话、不排会话恢复、不自动重放。用原串行门内单条、同电源及会话的 5 秒记录拦住重复不可表示目标，不更改正常失败退避、自动浮动节拍、能力库上限或用户保存值；较低可编码值可以立即重新走原准入。示例：模拟编码单位 `1/256 W` 时，`127 W` 会使 PL2=128 W 越界，`126 W` 可编码；此数值不是所有设备的上限，也不是固件接受保证。仅离线证据：`G:/YeManCC-Work/Testing/YMCC/Evidence/UXTU-26.3.2-20261208/rapl-lifecycle/REPORT.zh-CN.md`。
+
+离线证据：`G:/YeManCC-Work/Testing/YMCC/Evidence/UXTU-26.3.2-20261208`。旧冻结 helper 在假 MSR 的 1/256 W 单位下会把 128 W PL2 截成 0 W 且读回自认成功；新旧对照以该反例及相邻可表示值验证。比对生成产物、真实 Native 能力描述切片、helper EXE 内嵌代码、包/部署端侧车夹具及已有功能回归；没有向本机写 CPU 设置，没有安装、部署或发版，不声称真机功耗或稳定性通过。
+
 <!-- AI-NAV: UV-DATA-SOFTWARE-DELIVERY-20261104 -->
 更新 2026-11-04T03:23:11.968154+08:00（香港时间）：本轮“继续补UXTU电压能力到YMCC能力总库”已完成现有AMD全核CO/Intel core-cache数据、实际消费与普通主线入包的软件范围。普通0.0.37包为 `G:/YeManCC-Work/Deliverables/YMCC-Mainline-Quick-TestPackage-20261104-024813/YeManCC.zip`，SHA256 `8f5327474ca499c5267082146131b41604ec421315eb0e7d266a03b63acaf285`；02:49:46+08:00冻结helper源3ec527…/policy22679…/bridge6dba…/Card1b01…，实际EXE c39dfe…与正常包清单一致。前端原48、协议原6组及保留负例、typecheck通过；局部真实组件/engine在720/800共8实例176断言通过，仅软件模拟与诊断范围。库schema38通过，维护总376.3248ms计同90秒账，累计82.678826秒，旧FAIL/NO_RUN与修正前清单保留。
 

@@ -3,7 +3,7 @@ import { isRadialTestingEnabled } from './testingState';
 import { invoke, isNativeRuntime, on } from '@/bridge/ipc';
 import { powerLifecycle, shell, windowApi, type PowerLifecycleState } from '@/bridge/api';
 import { captureKeyFeedbackPower, sendKeyFeedback } from '@/bridge/keyFeedback';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { getSettingsGeneration } from '@/bridge/settingsRepository';
 import { onPowerSourceNotification } from '@/bridge/powerSource';
 import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls } from '@/bridge/performanceSchedule';
@@ -11,6 +11,7 @@ import { getTdpExecutionCapability } from '@/bridge/yeman';
 import type { ContinuousPerformanceSnapshot } from '@/bridge/performanceControls';
 import { emptyTdp, findRadialItem, type RadialSettings, type TdpDraft } from './model';
 import { loadRadialSettings } from './settings';
+import { createRadialTouchDemand } from './touchDemand';
 import { emptyRadialUtilities, isUtilityGroup, type RadialUtilities, type RadialUtilityGroup } from './utilities';
 import { createLocalRadialUtilityActions } from './utilitiesHost';
 import { emptyRadialInput, isRadialInputField, type RadialInputFrame } from './input';
@@ -23,8 +24,8 @@ interface Identity {wheelId:number;nonce:string}
 interface PowerPeriod {powerGeneration:number;powerSuspendSerial:number}
 interface PowerAdmission extends PowerPeriod {admissionRevision:number}
 interface SummonRead extends PowerAdmission {controller:AbortController}
-interface SummonRequest extends Partial<PowerPeriod> {source?:string;x?:number;y?:number;issuedAt?:number;expiresAt?:number}
-interface Session extends Identity, PowerAdmission {summonIssuedAt:number;settings:RadialSettings;generation:number;tdp:TdpDraft;performance:RadialPerformanceFrame;fan:RadialFanFrame;powerRead:AbortController;input:RadialInputFrame;utilities:RadialUtilities;snapshot?:ContinuousPerformanceSnapshot;pending:boolean;seen:Set<string>}
+interface SummonRequest extends Partial<PowerPeriod> {source?:string;x?:number;y?:number;issuedAt?:number;expiresAt?:number;powerNotificationSequence?:number;nativeDocument?:string}
+interface Session extends Identity, PowerAdmission {summonIssuedAt:number;nativeDocument:string;settings:RadialSettings;generation:number;tdp:TdpDraft;performance:RadialPerformanceFrame;fan:RadialFanFrame;powerRead:AbortController;input:RadialInputFrame;utilities:RadialUtilities;snapshot?:ContinuousPerformanceSnapshot;pending:boolean;seen:Set<string>}
 const periodAdmitted=(period:PowerPeriod,power:SharedPowerLifecycleSnapshot)=>isSharedPowerLifecycleAdmitted(power)&&!!power.inputReady&&
   power.generation===period.powerGeneration&&power.suspendSerial===period.powerSuspendSerial;
 const admissionCurrent=(admission:PowerAdmission,power:SharedPowerLifecycleSnapshot)=>periodAdmitted(admission,power)&&
@@ -109,7 +110,8 @@ export function startRadialHost(router:Router){
   function retireOpening(){++epoch;const old=opening;opening=null;old?.controller.abort();}
   function retireSummonProbe(){const old=summonProbe;summonProbe=null;old?.controller.abort();}
   async function close(userInitiated=false){retireOpening();retireSummonProbe();await closeSession(userInitiated);}
-  async function configure(){if(!isNativeRuntime||ended)return;const value=await loadRadialSettings();if(ended)return;await invoke('radial.configure',{enabled:value.enabled,monitorHold:value.monitorHold,holdMs:value.holdMs,fullScreenHold:value.fullScreenHold},{timeoutMs:2500});if(session)await close();}
+  const touchDemand=createRadialTouchDemand({current:getSharedPowerLifecycle,load:loadRadialSettings,
+    send:args=>invoke('radial.configure',args,{timeoutMs:2500}),fault:error=>console.warn('[radial]',error)});
   async function loadTdp(s:Session){
     try{const capability=await getTdpExecutionCapability(true),snapshot=await getContinuousPerformanceSnapshot('effective');if(ended||session!==s)return;
       s.snapshot=snapshot;s.performance=radialPerformanceFrame(snapshot,capability,crypto.randomUUID());const min=Math.max(snapshot.hardwareMinimum,capability.minPL1),max=Math.min(snapshot.hardwareMaximum,capability.maxPL1,snapshot.bank?.tdpCeiling??0);
@@ -119,15 +121,20 @@ export function startRadialHost(router:Router){
   }
   async function summon(data:SummonRequest){
     if(ended||!isNativeRuntime||!Number.isSafeInteger(data.issuedAt)||!Number.isSafeInteger(data.expiresAt)||data.issuedAt!>Date.now()+500||data.expiresAt!<=Date.now()||data.expiresAt!-data.issuedAt!>5000||
-      !Number.isSafeInteger(data.powerGeneration)||data.powerGeneration!<=0||!Number.isSafeInteger(data.powerSuspendSerial)||data.powerSuspendSerial!<0)return;
+      !Number.isSafeInteger(data.powerGeneration)||data.powerGeneration!<=0||!Number.isSafeInteger(data.powerSuspendSerial)||data.powerSuspendSerial!<0||
+      !Number.isSafeInteger(data.powerNotificationSequence)||data.powerNotificationSequence!<0||
+      typeof data.nativeDocument!=='string'||!/^[1-9]\d{0,19}$/.test(data.nativeDocument))return;
     const period={powerGeneration:data.powerGeneration!,powerSuspendSerial:data.powerSuspendSerial!};
+    const issuedSequence=data.powerNotificationSequence;
+    const sameSummon=(power:SharedPowerLifecycleSnapshot|null)=>!!power&&power.observedNotificationSequence===issuedSequence;
     if(session?.powerGeneration===period.powerGeneration&&session.powerSuspendSerial===period.powerSuspendSerial){
       // A queued toggle can predate this wheel even when the power period stayed the same.
-      if(data.issuedAt!<session.summonIssuedAt)return;
+      const snapshot=getSharedPowerLifecycle();
+      if(data.nativeDocument!==session.nativeDocument||data.issuedAt!<session.summonIssuedAt||!snapshot||!sameSummon(snapshot)||!admissionCurrent(session,snapshot))return;
       if(data.source==='shortcut'||data.source==='settings'||!data.source)await close(true);return;
     }
     const admission={...period,admissionRevision:getSharedPowerLifecycle()?.admissionRevision??0};
-    const sharedAdmits=()=>{const shared=getSharedPowerLifecycle();return !!shared&&admissionCurrent(admission,shared);};
+    const sharedAdmits=()=>{const shared=getSharedPowerLifecycle();return !!shared&&sameSummon(shared)&&admissionCurrent(admission,shared);};
     let confirmed:PowerLifecycleState|undefined;
     if(opening||summonProbe){
       if((opening&&!newerPeriod(period,opening))||(summonProbe&&!newerPeriod(period,summonProbe)))return;
@@ -137,7 +144,7 @@ export function startRadialHost(router:Router){
       const accept=beginSharedPowerLifecycleReadback();
       try{
         confirmed=await readPower(probe.controller.signal,signal=>powerLifecycle.get(undefined,signal));
-        if(ended||summonProbe!==probe||data.expiresAt!<=Date.now()||!periodAdmitted(period,confirmed))return;
+        if(ended||summonProbe!==probe||data.expiresAt!<=Date.now()||!periodAdmitted(period,confirmed)||!sameSummon(confirmed))return;
         accept(confirmed);
         if(summonProbe!==probe||opening||!readbackAdmitted(admission,confirmed))return;
       }catch{return;}
@@ -146,14 +153,17 @@ export function startRadialHost(router:Router){
     const work=opening={...admission,controller:new AbortController()};const ticket=++epoch;
     const accept=beginSharedPowerLifecycleReadback();
     try{const [settings,power]=await Promise.all([loadRadialSettings(),confirmed??readPower(work.controller.signal,signal=>powerLifecycle.get(undefined,signal))]);
-      if(ended||ticket!==epoch||!settings.enabled||!periodAdmitted(period,power)||data.expiresAt!<=Date.now())return;
+      if(ended||ticket!==epoch||!settings.enabled||!periodAdmitted(period,power)||!sameSummon(power)||data.expiresAt!<=Date.now())return;
       if(!confirmed)accept(power);
       if(ticket!==epoch||!readbackAdmitted(admission,power))return;
       if(session)await closeSession();
       if(ended||ticket!==epoch||!sharedAdmits()||data.expiresAt!<=Date.now())return;
-      const nonce=crypto.randomUUID(),s:Session={wheelId:0,nonce,summonIssuedAt:data.issuedAt!,settings,generation:getSettingsGeneration(),...admission,tdp:emptyTdp(),performance:emptyRadialPerformance(),fan:emptyRadialFan(),powerRead:new AbortController(),input:emptyRadialInput(),utilities:emptyRadialUtilities(),pending:false,seen:new Set()};
+      const snapshot=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(snapshot);
+      const publication=snapshot?.publicationRevision;
+      if(!scope||!sameSummon(snapshot)||snapshot?.scopeReadbackPending||publication===undefined||!Number.isSafeInteger(publication)||publication<=0)return;
+      const nonce=crypto.randomUUID(),s:Session={wheelId:0,nonce,summonIssuedAt:data.issuedAt!,nativeDocument:data.nativeDocument,settings,generation:getSettingsGeneration(),...admission,tdp:emptyTdp(),performance:emptyRadialPerformance(),fan:emptyRadialFan(),powerRead:new AbortController(),input:emptyRadialInput(),utilities:emptyRadialUtilities(),pending:false,seen:new Set()};
       const source=data.source==='monitor'?'monitor':data.source==='fullscreen'?'fullscreen':data.source==='fullscreen-raw'?'fullscreen-raw':'shortcut';
-      const receipt=await invoke<{id:number;nonce:string}>('radial.create',{nonce,source,...period,x:Number.isFinite(data.x)?Math.round(data.x!):0,y:Number.isFinite(data.y)?Math.round(data.y!):0,frame:frame(s)},{timeoutMs:7000});
+      const receipt=await invoke<{id:number;nonce:string}>('radial.create',{nonce,source,...period,nativeDocument:data.nativeDocument,powerScope:scope,powerPublicationRevision:publication,x:Number.isFinite(data.x)?Math.round(data.x!):0,y:Number.isFinite(data.y)?Math.round(data.y!):0,frame:frame(s)},{timeoutMs:7000});
       if(!Number.isSafeInteger(receipt.id)||receipt.id<1||receipt.nonce!==nonce)throw new Error('轮盘窗口回执无效');s.wheelId=receipt.id;
       if(ended||ticket!==epoch||!sharedAdmits()){await invoke('radial.close',identity(s));return;}session=s;startHeartbeat(s);void loadTdp(s);void refreshFan(s);void refreshInput(s);utilityActions.resetSession();void refreshUtility(s,'monitor.templates');void refreshUtility(s,'steam.controls',true);
     }catch(e){if(!work.controller.signal.aborted)console.warn('[radial] summon',e);}
@@ -259,7 +269,7 @@ export function startRadialHost(router:Router){
         const retained=sameRadialPerformanceOwner(before,receipt)&&receipt.bank?.tdp===v.value;
         const saved=retained&&before.identity.revision!==receipt.identity.revision;
         const confirmed=radialTdpWriteConfirmed(before,receipt,v.value);
-        await result(confirmed,confirmed?`TDP 已确认写入 ${v.value} W`:saved?'目标已保存；本次硬件写入尚未确认。':retained?'TDP 目标未改变。':'TDP 设置回读不匹配。',
+        await result(confirmed,confirmed?`TDP 已确认写入 ${v.value} W`:retained&&receipt.tdpWriteReceipt?.noWriteReason?receipt.tdpWriteReceipt.noWriteReason:saved?'目标已保存；本次硬件写入尚未确认。':retained?'TDP 目标未改变。':'TDP 设置回读不匹配。',
           {tdp:s.tdp,performance:s.performance,saved,applied:confirmed,proof:confirmed?'write-ack':'unconfirmed',
            ...(confirmed&&actionAdmitted()?{feedbackProof:'tdp-write-ack'}:{})});return;
       }
@@ -299,15 +309,16 @@ export function startRadialHost(router:Router){
   const offClosed=on<Identity>('radial.closed',data=>{if(matches(data))retireSession();});
   const offPower=[onSharedPowerLifecycle(snapshot=>{
     if(ended)return;
+    if(isNativeRuntime)touchDemand.reconcile();
     const notificationChanged=observedNotificationSequence!==snapshot.observedNotificationSequence;
     observedNotificationSequence=snapshot.observedNotificationSequence;
     if(summonProbe&&summonProbe.admissionRevision!==(snapshot.admissionRevision??0))retireSummonProbe();
     if(opening&&!admissionCurrent(opening,snapshot))retireOpening();
     if(session&&!admissionCurrent(session,snapshot))void closeSession();
     else if(session&&notificationChanged){const old=session.powerRead;session.powerRead=new AbortController();old.abort();}
-  },{observeSuspendSerial:true,observeNotificationSequence:true}),onPowerSourceNotification('immediate',()=>{void close();})];
+  },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:()=>{if(isNativeRuntime)touchDemand.reconcile();}}),onPowerSourceNotification('immediate',()=>{void close();})];
   const offPad=on<{connected?:boolean}>('gamepad.state',data=>{if(data.connected===false&&session)void close();});
-  const settingsChanged=()=>{void close();void configure().catch(e=>console.warn('[radial]',e));};window.addEventListener('ymcc:radial-settings-changed',settingsChanged);
-  if(isNativeRuntime)void configure().catch(e=>console.warn('[radial]',e));
-  return {stop(){if(ended)return;ended=true;utilityActions.stop();offUtility();inputActions.stop();offInput();fanActions.stop();offFanDisplay();offFanGate();offSummon();offIntent();offClosed();offPower.forEach(off=>off());offPad();stopHeartbeat();window.removeEventListener('ymcc:radial-settings-changed',settingsChanged);void close();}};
+  const settingsChanged=()=>{void close();if(isNativeRuntime)void touchDemand.refresh();};window.addEventListener('ymcc:radial-settings-changed',settingsChanged);
+  if(isNativeRuntime)void touchDemand.refresh();
+  return {stop(){if(ended)return;ended=true;touchDemand.stop();utilityActions.stop();offUtility();inputActions.stop();offInput();fanActions.stop();offFanDisplay();offFanGate();offSummon();offIntent();offClosed();offPower.forEach(off=>off());offPad();stopHeartbeat();window.removeEventListener('ymcc:radial-settings-changed',settingsChanged);void close();}};
 }

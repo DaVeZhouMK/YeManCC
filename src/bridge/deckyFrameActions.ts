@@ -2,6 +2,7 @@
 // original RTSS owner. No performance-combination FPS and no second limiter.
 import { frameRatePair, frameRateSetting, dedicatedFrameRateRecord, FRAME_RATE_CEILINGS, type FrameRatePair, type FrameRateSetting } from './frameRateModel';
 import { gameMirrorIdentity, type GameMirrorGyroDefaults } from './deckyGameActions';
+import type { ExplicitFrameRateEdit } from './frameRateLimits';
 import type { DetectedGame } from './gamedetect';
 import type { PowerLifecycleState } from './api';
 import type { GameCustomConfig, PerformanceScheduleConfig } from './performanceSchedule';
@@ -24,7 +25,7 @@ export function createFrameMirrorActions(deps:{
   acquire:(owner:string)=>(()=>void)|null;read:()=>Promise<FrameMirrorRead>;key:(game:DetectedGame)=>string;
   label:(game:DetectedGame)=>string;gyro:()=>Promise<GameMirrorGyroDefaults>;
   save:(config:GameCustomConfig,verify?:()=>void)=>Promise<void>;saveGlobal:(side:'ac'|'dc',value:FrameRateSetting)=>Promise<unknown>;
-  apply:(current:()=>boolean)=>Promise<boolean>;
+  apply:(current:()=>boolean,reloadAfterWake:false,edit:ExplicitFrameRateEdit)=>Promise<boolean>;
 }) { return { async execute(args:Record<string,unknown>,context:RelayMutationContext) {
   if(Object.keys(args).length!==2 || typeof args.field!=='string' || !/^(ac|dc)(Fps|Ceiling)$/.test(args.field) || typeof args.value!=='string')throw Error('FRAME_MIRROR_INVALID_REQUEST');
   const side=args.field.startsWith('ac')?'ac':'dc',kind=args.field.endsWith('Fps')?'fps':'ceiling';
@@ -41,7 +42,7 @@ export function createFrameMirrorActions(deps:{
     // Recognizing a game is not consent to create its dedicated profile.
     const dedicated=!!read.game && !!entry && entry.enabled!==false;
     const needsMemory=dedicated && (read.config.rtss[key]?.enabled===false || !read.config.rtss[key]);
-    if(!needsMemory && JSON.stringify(next)===JSON.stringify(pair[side]))return {saved:false,applied:false,notice:'独立帧率未改变'};
+    const saveRequired=needsMemory || JSON.stringify(next)!==JSON.stringify(pair[side]);
     pair[side]=next;
     let nextConfig:GameCustomConfig|undefined;
     if(read.game && dedicated){
@@ -49,18 +50,20 @@ export function createFrameMirrorActions(deps:{
       if(!key || !read.schedule)throw Error('FRAME_MIRROR_GAME_SOURCE_REQUIRED');
       // An FPS intent edits RTSS only. Profile creation/import and remembered
       // controller/gyro/performance values belong to their own explicit actions.
-      nextConfig={...read.config,rtss:{...read.config.rtss,[key]:{...read.config.rtss[key],...dedicatedFrameRateRecord(pair)}}};
+      if(saveRequired)nextConfig={...read.config,rtss:{...read.config.rtss,[key]:{...read.config.rtss[key],...dedicatedFrameRateRecord(pair)}}};
     }
     // Re-read the original sources immediately before their original save boundary.
     const final=await deps.read();checkpoint();if(final.source!==source)throw Error('FRAME_MIRROR_SOURCE_CHANGED');
-    await requirePower();
-    if(nextConfig)await deps.save(nextConfig,checkpoint);else await deps.saveGlobal(side,next);
-    const current=()=>deps.allowed() && deps.side()===side && gameMirrorIdentity(deps.game())===identity;
+    if(saveRequired){
+      await requirePower();
+      if(nextConfig)await deps.save(nextConfig,checkpoint);else await deps.saveGlobal(side,next);
+    }
+    const current=()=>{try{checkpoint();return true;}catch{return false;}};
     let applied=false;
-    // The durable setting survives a later lifecycle change, but this old
-    // request may not dispatch into the resumed generation. YMCC's resident
-    // owner decides application of saved settings in its own current context.
-    try{await requirePower();if(current())applied=await deps.apply(current);}catch{/* saved, application pending */}
-    return {saved:true,applied,pending:!applied,notice:applied?'已保存并应用独立帧率；未修改性能档位':'已保存独立帧率，当前应用尚未确认'};
+    // Decky submits an explicit edit (or a same-value retry) to YMCC. A disk
+    // match never acknowledges a live dispatch, and a retired peer cannot send it.
+    try{await requirePower();if(current())applied=await deps.apply(current,false,{side,dedicated,fps:next.fps});}catch{/* application unconfirmed */}
+    const prefix=saveRequired?'已保存独立帧率；':'独立帧率设置未变；';
+    return {saved:saveRequired,applied,pending:!applied,notice:prefix+(applied?'已向 RTSS 下发':'RTSS 下发尚未确认，可重新提交')};
   } finally {release();}
 } }; }

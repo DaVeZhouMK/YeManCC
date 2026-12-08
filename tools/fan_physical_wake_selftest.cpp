@@ -3,6 +3,7 @@
 #include <thread>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 using ymcc::fan_wake::Observation;
 int checks=0,failures=0;
 void check(const char* name,bool ok){++checks;if(!ok)++failures;std::cout<<(ok?"PASS ":"FAIL ")<<name<<"\n";}
@@ -63,7 +64,7 @@ static struct {
  ::ymcc::sleeppower::SharedPowerV1 fanRecovery{};
 } fixtureFanProjection;
 using WPARAM=::std::uintptr_t;
-using LPARAM=::std::intptr_t;
+using LPARAM=::std::intptr_t; using INT_PTR=::std::intptr_t;
 constexpr unsigned ES_CONTINUOUS=1,ES_SYSTEM_REQUIRED=2,WM_FAN_PHYSICAL_WAKE_READY=3;
 int g_hwnd=1,disarms=0,workerStarts=0,readyPosts=0,readyLogs=0,wakeLogs=0,sharedWakeOffers=0;
 bool active=false,failThread=false,sleepRetry=false,throwSuspend=false;
@@ -80,6 +81,7 @@ using DWORD=unsigned long;
 using LRESULT=long;
 constexpr UINT WM_SG_S0_INTENT=13,WM_SG_S0_WAKE=14,WM_SG_S4_WAKE=15,WM_FAN_KERNEL_POWER_FACT=16;
 static bool rejectPublicWakePost=false,clearRetryDuringPolicy=false;
+static ::std::uint64_t entryDuringS0Policy=0;
 static bool fixtureAcceptUserS0=false;
 static constexpr unsigned long long kFanResumeObserveWindowMs=15000;
 static unsigned publicWakePosts=0,publicWakeDispatches=0,publicWakeSignals=0;
@@ -114,7 +116,9 @@ ULONGLONG g_sgAcceptedS4WakeFileTime=0;
 // Port doubles for the coordinator: legacy tests supply admitted entries;
 // the display-only tests expose a newer raw record without changing admission.
 static bool useKernelControlEvidence=false;
-static ymcc::sleeppower::KernelCycleObservations fixtureKernelControlEvidence;
+static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
+static auto& fixtureKernelControlEvidence=g_sgKernelCycles;
+static ::std::atomic<ULONGLONG> g_sgKernelSystemWake{0};
 static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
  return useKernelControlEvidence?fixtureKernelControlEvidence.latestControlSuspendEntryAt():
      g_sgLatestSleepEntryFileTime.load(::std::memory_order_acquire);
@@ -207,6 +211,7 @@ static ::std::uint64_t GetTickCount64(){return fakeTick;}
 static const char* powerLifecycleName(PowerLifecycle p){switch(p){case PowerLifecycle::Ready:return "ready";case PowerLifecycle::Suspended:return "suspended";case PowerLifecycle::Resuming:return "resuming";default:return "suspending";}}
 // Boundary-only commit substitute: observe the shared generation requested by
 // the real manual IPC, without calling the product's unrelated power resources.
+static ::std::mutex g_powerResumeReadyMx;
 #include "fan_physical_wake_native_ready.inc"
 static bool commitPowerResume(unsigned long long g,const char*,uint64_t ticket){
  ++commitCalls;lastCommitGeneration=g;
@@ -292,6 +297,7 @@ static LRESULT SendMessageW(HWND,UINT,WPARAM,LPARAM);
 static LRESULT fixtureSharedS0Policy(WPARAM,LPARAM){
  ++publicWakeDispatches;
  if(clearRetryDuringPolicy)sleepRetry=false;
+ if(entryDuringS0Policy)g_sgKernelCycles.record(506,{entryDuringS0Policy,currentPowerGeneration(),1});
  return 0;
 }
 static bool failThisTrace(const char* format) noexcept {
@@ -391,7 +397,7 @@ static void reset(){
  clearPowerResumeReady();g_inputReady.store(false);g_resumeReadyTick=0;fakeTick=1000;lastCommitGeneration=0;hardwareGate=true;commitCalls=0;
  g_sgAcceptedS4WakeFileTime=0;g_sleepPowerDispatch.boundary={};g_sgLastPowerButtonSleepIntentFileTime=0;
  g_sgLatestUserSleepEntryFileTime=0;g_sgLatestSleepEntryFileTime=0;g_sgInternalSleepRequest={};renewS4=true;s4CommonWake=0;
- useKernelControlEvidence=false;fixtureKernelControlEvidence.reset();
+ useKernelControlEvidence=false;fixtureKernelControlEvidence.reset();g_sgKernelSystemWake=0;entryDuringS0Policy=0;
  s4IngressDuringAbort={};
  g_sgFailedS4Delivery={};g_sgOriginalHibernateIngress={};publicWakePosts=publicWakeDispatches=publicWakeSignals=0;
  rejectPublicWakePost=clearRetryDuringPolicy=false;
@@ -921,6 +927,50 @@ static void testCoordinatorFanEntryDelivery(){
   drain();
   check("Fan entry replay alone never grants readiness or repeats Close",
         !fanHostPowerMayWrite()&&!fanHostPowerMayResume()&&closes.size()==static_cast<unsigned>(enabled)&&resumes.empty());
+ }
+}
+static void testCoordinatorManualS0RequiresOriginalTime(){
+ for(const bool hostActive:{false,true}){
+  reset();active=hostActive;g_powerLifecycle=PowerLifecycle::Suspended;
+  g_sgLatestSleepEntryFileTime=100;fanKernelPowerFact(100);drain();
+  const auto fanGeneration=currentFanPowerGeneration();
+  const auto offers=sharedWakeOffers;
+  const auto closesBefore=closes.size();
+  fixtureAcceptUserS0=true; // If the wrapper permits it, shared policy accepts the manual wake.
+  for(const ULONGLONG at:{0ULL,1001ULL}){
+   (void)fanSharedS0(1,static_cast<LPARAM>(at));
+   check(at?"future manual 507 never reaches shared recovery or Fan":"untimed manual 507 never reaches shared recovery or Fan",
+         publicWakeDispatches==0&&sharedWakeOffers==offers&&resumes.empty()&&closes.size()==closesBefore&&
+         currentFanPowerGeneration()==fanGeneration&&!g_fanPhysicalWake.physical(fanGeneration)&&
+         !sharedPowerLifecycleSnapshot().value("fanStartupWakeGeneration",0ULL));
+  }
+  (void)fanSharedS0(1,110);
+  check("original timed manual 507 still reaches shared policy after untimed and future attempts",
+        publicWakeDispatches==1&&currentFanPowerGeneration()==fanGeneration&&
+        (hostActive?(g_fanPhysicalWake.physical(fanGeneration)&&sharedWakeOffers==offers+1):
+                    sharedPowerLifecycleSnapshot().value("fanStartupWakeGeneration",0ULL)==fanGeneration));
+ }
+}
+static void testCoordinatorS0SuccessorDuringPolicy(){
+ for(const ULONGLONG entry:{0ULL,110ULL,120ULL}){
+  reset();active=true;g_powerLifecycle=PowerLifecycle::Suspended;
+  g_sgLatestSleepEntryFileTime=100;fanKernelPowerFact(100);drain();
+  const auto fanGeneration=currentFanPowerGeneration();
+  const auto offers=sharedWakeOffers;
+  entryDuringS0Policy=entry;
+  (void)fanSharedS0(12,110);
+  check("S0 policy observes staged kernel ingress before Fan forwarding",
+        publicWakeDispatches==1&&g_sgKernelCycles.latest().entry.at==entry&&closes.size()==1);
+  if(entry==120){
+   // Only kernel ingress is newer: the UI watermark and Fan's private Close
+   // remain unchanged. Only the exact post-policy guard can refuse forwarding.
+   check("newer 506 during S0 policy prevents stale Fan forwarding",
+         g_sgLatestSleepEntryFileTime==100&&currentFanPowerGeneration()==fanGeneration&&
+         !g_fanPhysicalWake.physical(fanGeneration)&&sharedWakeOffers==offers&&resumes.empty());
+  }else{
+   check(entry?"equal 506 during S0 policy does not revoke Fan forwarding":"no newer entry keeps normal Fan forwarding",
+         g_fanPhysicalWake.physical(fanGeneration)&&sharedWakeOffers==offers+1);
+  }
  }
 }
 static void testCoordinatorS0FanDelivery(){
@@ -2010,6 +2060,8 @@ int main(int argc,char** argv){
   native_fixture::testCallers();
   native_fixture::testWakeDiagnostics();
   native_fixture::testDisplayOnlyKeepsFanControl();
+  native_fixture::testCoordinatorS0SuccessorDuringPolicy();
+ native_fixture::testCoordinatorManualS0RequiresOriginalTime();
   ::std::cout<<"checks="<<checks<<" failures="<<failures<<" selected_suite=callers-only scope=selected-original-native-callers-no-hardware\n";
   return failures?1:0;
  }
@@ -2114,6 +2166,8 @@ int main(int argc,char** argv){
  native_fixture::testPairedExitCatchesUpPublicEntry();
  native_fixture::testCoordinatorFanEntryDelivery();
  native_fixture::testCoordinatorS0FanDelivery();
+ native_fixture::testCoordinatorS0SuccessorDuringPolicy();
+ native_fixture::testCoordinatorManualS0RequiresOriginalTime();
  native_fixture::testCoordinatorReadbackS4FanDelivery();
  native_fixture::testSharedFanProjectionRedelivery();
  native_fixture::testWakeDiagnostics();

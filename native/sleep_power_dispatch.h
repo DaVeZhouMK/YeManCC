@@ -108,13 +108,18 @@ private:
             timing.claimed=timing.completed=timing.startKnown=timing.endKnown=true;
             return receipt;
         }
+        const bool sleepBoundary=type==PBT_APMSUSPEND||type==PBT_APMQUERYSUSPEND;
+        // Close the lock-free Native gate before making ANY accepted sleep
+        // boundary visible. Readers may run while this receipt still owns the
+        // dispatch mutex and before the delivery sequence or revocation sink.
+        if(sleepBoundary)pendingSuspend_.store(true,std::memory_order_release);
         latest_=receipt;
         if(type==PBT_APMSUSPEND){
             unclaimedSuspend_=latest_;
             retainResume(beforeSuspendResume_,unclaimedResume_);
             unclaimedResume_={};
         }
-        if(type==PBT_APMSUSPEND||type==PBT_APMQUERYSUSPEND){
+        if(sleepBoundary){
             latestSleepBoundary_=latest_;
             observedSleepBoundary_.store(latest_.sequence,std::memory_order_release);
         }
@@ -123,8 +128,6 @@ private:
             latestResumeBoundary_=latest_;
             retainResume(unclaimedResume_,latest_);
         }
-        if(type==PBT_APMSUSPEND||type==PBT_APMQUERYSUSPEND)
-            pendingSuspend_.store(true,std::memory_order_release);
         observed_.store(latest_.sequence,std::memory_order_release);
         if(revocationSink_)revocationSink_(revocationContext_);
         return latest_;

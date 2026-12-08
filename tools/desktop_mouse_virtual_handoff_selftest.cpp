@@ -343,7 +343,7 @@ static unsigned coldForegroundReads=0,coldWindowPidReads=0;
     if(window!=liveColdFocus||!liveColdFocusPid)return 0;
     *pid=liveColdFocusPid;return 1;
 }
-namespace ymcc::mousePolicy { struct ForegroundImageIdentity {}; }
+namespace ymcc::mousePolicy { struct ForegroundImageIdentity { std::wstring decoded; }; }
 #include "desktop_mouse_focus_identity_type.inc"
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};

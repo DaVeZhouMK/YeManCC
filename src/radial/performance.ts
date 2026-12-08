@@ -81,5 +81,6 @@ export async function applyRadialPerformance(snapshot:ContinuousPerformanceSnaps
   return {snapshot:updated,frame:refreshed,saved,ok:intent.key==='tdp'?confirmed:retained,applied:confirmed,feedbackProof,
     proof:confirmed?'write-ack':saved&&intent.key!=='tdp'?'settings-commit':'unconfirmed',
     message:confirmed?`TDP 已确认写入 ${intent.value} W`:!retained?'性能设置回读不匹配，请按当前状态重新选择。':
+      intent.key==='tdp'&&updated.tdpWriteReceipt?.noWriteReason?updated.tdpWriteReceipt.noWriteReason:
       !saved?`${title}未改变。`:intent.key==='tdp'?'TDP 目标已保存；本次硬件写入尚未确认。':`${title}已保存并提交现有调度；实际效果待设备确认。`};
 }

@@ -296,7 +296,8 @@ function Content() {
     const current=client.snapshot();
     if(!current.connected||current.busy||!current.snapshot?.ready||!sameMenuSource(owned.snapshot,current.snapshot,fieldName)){cancelMenu(owned);return;}
     owned.snapshot=current.snapshot;
-    if (fieldName!=='padPersona' && (!fieldName.startsWith('performance.')||fieldName==='performance.powerScheme') && option.data === field.value && !field.inherited) { cancelMenu(); return; }
+    const retryUncapped=(fieldName==='acCeiling'||fieldName==='dcCeiling') && field.value==='0';
+    if (fieldName!=='padPersona' && !retryUncapped && (!fieldName.startsWith('performance.')||fieldName==='performance.powerScheme') && option.data === field.value && !field.inherited) { cancelMenu(); return; }
     if(fanChoice.hasWork()||performanceChoice.hasWork()&&(!fieldName.startsWith('performance.')||fieldName==='performance.powerScheme'))return;
     if(fieldName.startsWith('performance.')){
       const key=fieldName.slice(12);
@@ -411,16 +412,15 @@ function Content() {
       
       {heading('画面与散热')}
       {frameSetting && side && <PanelSectionRow><SliderField className="ymcc-decky-slider" label={<span className="ymcc-performance-label"><span>{frameLabel}</span><span>{frameSetting.fps===0?'不锁帧':`${frameDraft??frameSetting.fps} FPS`}</span></span>}
-        layout="below" bottomSeparator="none" value={frameDraft??frameSetting.fps} min={frameSetting.fps===0?0:15} max={frameSetting.ceiling||15} step={5}
-        validValues="steps" minimumDpadGranularity={5} notchCount={Math.min(5,Math.floor(((frameSetting.ceiling||15)-15)/5)+1)} notchTicksVisible={true} showValue={false} editableValue={false} disabled={frameBlocked||frameSetting.fps===0}
+        layout="below" bottomSeparator="none" value={frameDraft??frameSetting.fps} min={frameSetting.fps===0?0:15} max={frameSetting.ceiling||15} step={1}
+        validValues="steps" minimumDpadGranularity={1} notchCount={Math.min(5,(frameSetting.ceiling||15)-14)} notchTicksVisible={true} showValue={false} editableValue={false} disabled={frameBlocked||frameSetting.fps===0}
         onChangeStart={()=>{if(ownsPerformanceInteraction()&&!frameBlocked&&snapshot)frameStart.current=structuredClone(snapshot);}}
-        onChange={(value:number)=>{const next=normalizeSliderValue(value,15,frameSetting.ceiling,5);if(ownsPerformanceInteraction()&&!frameBlocked&&frameSetting.fps!==0&&next!==null){frameStart.current??=structuredClone(snapshot!);setFrameDraft(next);}}}
+        onChange={(value:number)=>{const next=normalizeSliderValue(value,15,frameSetting.ceiling,1);if(ownsPerformanceInteraction()&&!frameBlocked&&frameSetting.fps!==0&&next!==null){frameStart.current??=structuredClone(snapshot!);setFrameDraft(next);}}}
         onChangeComplete={(value:number)=>{
           if(!ownsPerformanceInteraction())return;
           const current=client.snapshot(),expected=frameStart.current;frameStart.current=null;setFrameDraft(null);
-          const next=normalizeSliderValue(value,15,frameSetting.ceiling,5),latest=current.snapshot;
+          const next=value===frameSetting.fps ? value : normalizeSliderValue(value,15,frameSetting.ceiling,1),latest=current.snapshot;
           if(!ownsPerformanceInteraction()||frameBlocked||current.busy||!current.connected||!latest?.ready||!latest.actions?.frames||!sameFrameSource(expected,latest)||frameSetting.fps===0||next===null)return;
-          if(next===frameSetting.fps&&(!latest.game||latest.frames?.dedicated))return;
           performanceChoice.cancel();fanChoice.cancel();
           void client.mutate('frame.setField',{field:side+'Fps',value:String(next)},latest).catch(()=>{});
         }}/></PanelSectionRow>}

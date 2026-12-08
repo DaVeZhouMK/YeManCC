@@ -6,7 +6,7 @@ for(const file of files){assert.equal(read(file),before(file),'critical behavior
 function cut(source,start,end){const a=source.indexOf(start),b=source.indexOf(end,a);assert(a>=0&&b>a,start);return source.slice(a,b);}
 const old=before('native/main.cpp'),current=read('native/main.cpp');
 for(const [start,end,label] of [
- ['static void nativeMonitorLoop()','static void nativeMonitorSetMode(','sole collection loop, 1Hz active/5s idle cadence, game identity, battery fallback, commit/freshness'],
+ ['static void nativeMonitorLoop()','static bool nativeMonitorSetMode(','sole collection loop, 1Hz active/5s idle cadence, game identity, battery fallback, commit/freshness'],
  ['static std::string nativeMonitorTopPayloadText(','static void nativeMonitorLoop()','top payload values/schema/timestamps'],
  ['static void monitorSnapshotPublish(','static json monitorSnapshotServeFn()','generation-bound publish'],
  ['static json monitorSnapshotServeFn()','static bool nativeMonitorOutputsExist();','snapshot serve and live-demand/relay semantics'],

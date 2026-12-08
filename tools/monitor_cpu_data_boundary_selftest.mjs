@@ -48,7 +48,7 @@ async function hostModes(side){
   '@/bridge/ipc':`export function on(){return()=>{}};export async function invoke(){throw Error('Unexpected host IO')}`,
   '@/bridge/monitorGameLogo':`export function subscribeMonitorGameLogo(){return()=>{}}`,
   '@/bridge/monitorData':`export function subscribeMonitorHudSnapshot(){return()=>{}}export function subscribeMonitorTdpState(){return()=>{}}export function acceptPublishedMonitorSnapshot(){}export async function readMonitorSnapshot(){return null}export function acquireMonitorDemand(){throw Error('Unexpected data demand')}`,
-  '@/bridge/monitorHudClock':`export function createHudClock(){return {setFrameTime(value){globalThis.__monitorBoundaryHost.modes.push(value)},acquire(){throw Error('Unexpected clock lease')},dispose(){},inspect(){return {}}}}`,
+  '@/bridge/monitorHudClock':`export function createHudClock(){return {setPower(){},setFrameTime(value){globalThis.__monitorBoundaryHost.modes.push(value)},acquire(){throw Error('Unexpected clock lease')},dispose(){},inspect(){return {}}}}`,
   '@/bridge/monitorHudSampleSource':`export function createHudSampleSource(){return {sample(){throw Error('Unexpected sample')},acquire(){throw Error('Unexpected sample lease')},setGameLogoEnabled(){},users:()=>0}}`,
   '@/bridge/steamHudRelay':`export function createSteamHudRelay(){return {hello(){},dispose(){},updateAppearance(){},inspect:()=>({}),available:()=>false,visible:()=>false,state:()=> 'hidden',setVisible:async()=>({confirmed:true})}}`,
   '@/bridge/desktopHudOwner':`export function createDesktopHudOwner(){return {dispose:async()=>{},inspect:()=>({opening:false}),updateAppearance(){},available:()=>true,visible:()=>false,state:()=> 'hidden',setVisible:async()=>({confirmed:true})}}`,

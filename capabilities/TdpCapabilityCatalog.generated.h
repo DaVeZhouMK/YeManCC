@@ -3,7 +3,7 @@
 #include "hc-device-catalog.generated.h"
 #include <string_view>
 namespace ymcc::capabilities::tdp {
-inline constexpr std::string_view libraryId="ymcc.uxtu.tdp", version="26.3.1", policySha256="4342190630c4bd570d4123feca7fc01c1edcccc41d471b77ec922b13fae207bf";
+inline constexpr std::string_view libraryId="ymcc.uxtu.tdp", version="26.3.2", policySha256="fb581e1f436976978f7f93ad62d4655b9d4e726c448ea0d65cbe8f4559e06d08";
 inline constexpr std::string_view msiBoard="MS-1T91";
 inline constexpr int intelPl2Offset=1;
 struct RequestDomain {int minimumW,maximumW;};

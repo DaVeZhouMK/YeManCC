@@ -17,13 +17,13 @@ class ShortcutVdf {
     std::string bytes_; size_t at_=0, nodes_=0;
     uint64_t number(size_t count) { if(at_+count>bytes_.size())throw std::runtime_error("media-shortcut-truncated");uint64_t value=0;for(size_t i=0;i<count;i++)value|=uint64_t(static_cast<unsigned char>(bytes_[at_++]))<<(8*i);return value; }
     std::string text(){const auto end=bytes_.find('\0',at_);if(end==std::string::npos||end-at_>32768)throw std::runtime_error("media-shortcut-string");auto value=bytes_.substr(at_,end-at_);at_=end+1;return value;}
-    Json object(int depth){if(depth>16)throw std::runtime_error("media-shortcut-depth");Json value=Json::object();while(at_<bytes_.size()){
-        const auto type=number(1);if(type==8)return value;if(++nodes_>100000)throw std::runtime_error("media-shortcut-size");auto key=text();for(auto& c:key)c=static_cast<char>(tolower(static_cast<unsigned char>(c)));if(value.contains(key))throw std::runtime_error("media-shortcut-duplicate");
-        if(type==0)value[key]=object(depth+1);else if(type==1)value[key]=text();else if(type==2||type==3)value[key]=number(4);else if(type==7)value[key]=number(8);else throw std::runtime_error("media-shortcut-type");
+    Json object(int depth,const std::function<void()>& check){if(depth>16)throw std::runtime_error("media-shortcut-depth");Json value=Json::object();while(at_<bytes_.size()){
+        const auto type=number(1);if(type==8)return value;if(++nodes_>100000)throw std::runtime_error("media-shortcut-size");if(check&&!(nodes_&255))check();auto key=text();for(auto& c:key)c=static_cast<char>(tolower(static_cast<unsigned char>(c)));if(value.contains(key))throw std::runtime_error("media-shortcut-duplicate");
+        if(type==0)value[key]=object(depth+1,check);else if(type==1)value[key]=text();else if(type==2||type==3)value[key]=number(4);else if(type==7)value[key]=number(8);else throw std::runtime_error("media-shortcut-type");
     }throw std::runtime_error("media-shortcut-unterminated");}
 public:
     explicit ShortcutVdf(std::string bytes):bytes_(std::move(bytes)){if(bytes_.size()>16*1024*1024)throw std::runtime_error("media-shortcut-size");}
-    Json parse(){auto value=object(0);if(at_!=bytes_.size())throw std::runtime_error("media-shortcut-tail");return value;}
+    Json parse(const std::function<void()>& check={}){if(check)check();auto value=object(0,check);if(at_!=bytes_.size())throw std::runtime_error("media-shortcut-tail");return value;}
 };
 inline uint32_t shortcutAppId(const std::string& id){
     if(id.empty()||id.size()>20||!std::all_of(id.begin(),id.end(),[](char c){return c>='0'&&c<='9';}))throw std::runtime_error("media-shortcut-id");
@@ -31,11 +31,24 @@ inline uint32_t shortcutAppId(const std::string& id){
     if(value>UINT32_MAX){if((value&0xffffffffull)!=0x02000000ull)throw std::runtime_error("media-shortcut-gameid");app=value>>32;}
     if(app<0x80000000ull||app>UINT32_MAX)throw std::runtime_error("media-shortcut-id");return static_cast<uint32_t>(app);
 }
-inline Json readShortcutItems(const fs::path& file){
+inline Json readShortcutItems(const fs::path& file,const std::function<void()>& check={}){
+    if(check)check();
     std::error_code ec;const auto size=fs::file_size(file,ec);if(ec||size>16*1024*1024)throw std::runtime_error("media-shortcuts-unavailable");
     const auto before=fs::last_write_time(file);std::ifstream stream(file,std::ios::binary);if(!stream)throw std::runtime_error("media-shortcuts-unavailable");
-    std::string bytes((std::istreambuf_iterator<char>(stream)),{});if(bytes.size()!=size||fs::last_write_time(file)!=before)throw std::runtime_error("media-shortcuts-changed");
-    auto root=ShortcutVdf(std::move(bytes)).parse();if(!root.contains("shortcuts")||!root["shortcuts"].is_object())throw std::runtime_error("media-shortcuts-invalid");return root["shortcuts"];
+    std::string bytes;
+    if(!check)bytes.assign(std::istreambuf_iterator<char>(stream),{});
+    else{
+        bytes.resize(static_cast<size_t>(size));
+        constexpr size_t chunkBytes=128*1024;
+        for(size_t offset=0;offset<bytes.size();){
+            check();const auto count=(std::min)(chunkBytes,bytes.size()-offset);
+            if(!stream.read(bytes.data()+offset,static_cast<std::streamsize>(count)))throw std::runtime_error("media-shortcuts-changed");
+            offset+=count;
+        }
+        check();if(stream.peek()!=std::char_traits<char>::eof()||stream.bad())throw std::runtime_error("media-shortcuts-changed");
+    }
+    if(bytes.size()!=size||fs::last_write_time(file)!=before)throw std::runtime_error("media-shortcuts-changed");
+    auto root=ShortcutVdf(std::move(bytes)).parse(check);if(!root.contains("shortcuts")||!root["shortcuts"].is_object())throw std::runtime_error("media-shortcuts-invalid");return root["shortcuts"];
 }
 inline Json describeShortcut(const Json& item,const fs::path& file={},const fs::path& dataRoot={},const std::string& account={}){
     if(!item.is_object()||!item.contains("appid")||!item["appid"].is_number_unsigned())throw std::runtime_error("media-shortcut-id");
@@ -66,28 +79,30 @@ inline Json describeShortcut(const Json& item,const fs::path& file={},const fs::
     }
     return {{"executable",exe},{"name",stringField(item,"appname")},{"shortcutAppId",std::to_string(id)},{"lastPlayed",(std::min)(uint64_t(now()/1000),item.value("lastplaytime",uint64_t{0}))*1000}};
 }
-inline Json shortcutIdentity(const fs::path& file,const std::string& gameId,const fs::path& dataRoot={},const std::string& account={}){
-    const auto wanted=shortcutAppId(gameId);const auto items=readShortcutItems(file);Json found=Json::object();
-    for(const auto& item:items){if(!item.is_object()||!item.contains("appid")||!item["appid"].is_number_unsigned()||item["appid"].get<uint64_t>()!=wanted)continue;
+inline Json shortcutIdentity(const fs::path& file,const std::string& gameId,const fs::path& dataRoot={},const std::string& account={},const std::function<void()>& check={}){
+    if(check)check();const auto wanted=shortcutAppId(gameId);const auto items=readShortcutItems(file,check);Json found=Json::object();
+    for(const auto& item:items){if(check)check();if(!item.is_object()||!item.contains("appid")||!item["appid"].is_number_unsigned()||item["appid"].get<uint64_t>()!=wanted)continue;
         if(!found.empty())throw std::runtime_error("media-shortcut-ambiguous");found=describeShortcut(item,file,dataRoot,account);
-    }return found;
+    }if(check)check();return found;
 }
-inline Json shortcutInventory(const fs::path& file,const fs::path& dataRoot={},const std::string& account={}){
-    const auto items=readShortcutItems(file);std::map<uint32_t,Json> found;std::set<uint32_t> seen,ambiguous;
+inline Json shortcutInventory(const fs::path& file,const fs::path& dataRoot={},const std::string& account={},const std::function<void()>& check={}){
+    const auto items=readShortcutItems(file,check);std::map<uint32_t,Json> found;std::set<uint32_t> seen,ambiguous;
     for(const auto& item:items){
+        if(check)check();
         if(!item.is_object()||!item.contains("appid")||!item["appid"].is_number_unsigned())continue;
         try{const auto id=shortcutAppId(std::to_string(item["appid"].get<uint64_t>()));if(!seen.insert(id).second){ambiguous.insert(id);found.erase(id);continue;}
             if(!ambiguous.count(id))found[id]=describeShortcut(item,file,dataRoot,account);
         }catch(const std::exception&){} // A URL/tool shortcut does not hide other valid EXEs.
     }
-    Json result=Json::array();for(const auto& [id,item]:found)if(!ambiguous.count(id))result.push_back(item);return result;
+    Json result=Json::array();for(const auto& [id,item]:found){if(check)check();if(!ambiguous.count(id))result.push_back(item);}return result;
 }
-inline Json shortcutInventoryForAccount(const fs::path& file,uint32_t account,const std::function<uint32_t()>& activeAccount,const fs::path& dataRoot={}){
-    if(!account||activeAccount()!=account)return Json::array();auto rows=shortcutInventory(file,dataRoot,std::to_string(account));if(activeAccount()!=account)return Json::array();for(auto& row:rows)row["steamAccount"]=std::to_string(account);return rows;
+inline Json shortcutInventoryForAccount(const fs::path& file,uint32_t account,const std::function<uint32_t()>& activeAccount,const fs::path& dataRoot={},const std::function<void()>& check={}){
+    if(!account||activeAccount()!=account)return Json::array();auto rows=shortcutInventory(file,dataRoot,std::to_string(account),check);if(activeAccount()!=account)return Json::array();for(auto& row:rows)row["steamAccount"]=std::to_string(account);return rows;
 }
 // Runtime diagnostics preserve the original admission rule: a failed read never
 // becomes a guessed empty inventory or a successful identity. No Steam writes.
-inline Json observeShortcutInventory(const fs::path& file,uint32_t account,const std::function<uint32_t()>& activeAccount,const fs::path& dataRoot={}) {
+inline Json observeShortcutInventory(const fs::path& file,uint32_t account,const std::function<uint32_t()>& activeAccount,const fs::path& dataRoot={},const std::function<void()>& check={}) {
+    if(check)check();
     Json result={{"available",false},{"reason","waiting-steam-account"},{"rows",Json::array()},
         {"evidence",{{"file",utf8(file.wstring())},{"account",std::to_string(account)},{"sourceReadOnly",true}}}};
     auto& evidence=result["evidence"];
@@ -106,10 +121,11 @@ inline Json observeShortcutInventory(const fs::path& file,uint32_t account,const
     evidence["fileBytes"]=bytes;
     if(bytes>16*1024*1024){result["reason"]="shortcut-file-too-large";changed();return result;}
     try {
-        auto rows=shortcutInventoryForAccount(file,account,activeAccount,dataRoot);
+        auto rows=shortcutInventoryForAccount(file,account,activeAccount,dataRoot,check);
         if(changed())return result;
         result["rows"]=std::move(rows);result["available"]=true;result["reason"]="ready";
     }catch(const std::exception& exception){
+        if(check)check(); // A retired power scope is not a malformed VDF or account change.
         const std::string detail=exception.what();
         const bool tag=detail.size()<=100&&detail.starts_with("media-shortcut")&&std::all_of(detail.begin(),detail.end(),[](unsigned char c){return (c>='a'&&c<='z')||c=='-';});
         evidence["readErrorTag"]=tag?detail:"shortcut-read-exception";

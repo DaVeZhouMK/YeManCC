@@ -47,6 +47,35 @@ int main() {
  const auto idle=mixed.offer(75,ready,116,0,9,7);
  const auto idleState=mixed.snapshot(idle);
  check(idleState&&idleState->writeRevision==7&&idle.request==first.request&&idleState->attempts==1,"idle-handoff-uses-the-same-fresh-permit-rule");
+ // Concurrent consumers of the same current run may reach reservation, but
+ // only one can consume the actual POST slot before the exact receipt arrives.
+ ymcc::fan_resume::RequestOwner posting;
+ const auto postRun=posting.offer(75,s4,100,0,9,4);
+ std::atomic<unsigned> issued{0};
+ std::atomic<bool> startPosting{false};
+ std::vector<ymcc::fan_resume::PostTicket> grants(8);
+ writers.clear();
+ for(unsigned i=0;i<grants.size();++i)writers.emplace_back([&,i]{
+  while(!startPosting.load())std::this_thread::yield();
+  grants[i]=posting.reservePost(postRun,101);
+  if(grants[i])++issued;
+ });
+ startPosting=true;
+ for(auto& t:writers)t.join();
+ ymcc::fan_resume::PostTicket exact{};
+ for(const auto& ticket:grants)if(ticket)exact=ticket;
+ check(issued==1&&exact.attempt==1&&!posting.reservePost(postRun,102),"racing-post-reservations-consume-only-one-slot");
+ check(posting.completePost(exact,true),"exact-retryable-receipt-reopens-one-post-slot");
+ const auto retry=posting.reservePost(postRun,103);
+ check(retry&&retry.attempt==2&&!posting.completePost(exact,true)&&!posting.reservePost(postRun,104),
+       "late-duplicate-receipt-cannot-refund-a-newer-unclassified-post");
+ posting.offer(75,s0,105,0,9,5);
+ const auto postSuccessor=posting.finishRequest(postRun,106,false);
+ const auto postState=posting.snapshot(postSuccessor);
+ check(postSuccessor&&postSuccessor.request==postRun.request&&postSuccessor.run!=postRun.run&&postState&&postState->attempts==2&&postState->posts==2,
+       "post-handoff-preserves-the-original-request-and-cumulative-slots");
+ check(!posting.completePost(retry,true)&&!posting.reservePost(postSuccessor,107),
+       "old-run-receipt-cannot-replay-an-uncertain-post-after-handoff");
  const auto attach=[](auto& owner,const auto& ticket){
   auto binding=std::make_shared<ymcc::fan_resume::RequestAttachment>();
   return std::weak_ptr<ymcc::fan_resume::RequestAttachment>{owner.retainAttachment(ticket,binding)};

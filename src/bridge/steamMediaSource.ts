@@ -6,7 +6,8 @@ import {
 } from './background';
 import type { DetectedGame } from './gamedetect';
 import { getUiSetting } from './uiSettings';
-import { invoke } from './ipc';
+import { invoke, IpcRemoteError } from './ipc';
+import {getSharedPowerLifecycle,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
 
 // V2 is keyed by the normalized performance-schedule title, so stale exe-name matches are ignored.
 const CACHE_KEY = 'yeman.ui.dynamic-background-title-cache-v3';
@@ -292,15 +293,27 @@ function parseVdfValue(text: string, key: string): string {
   return text.match(new RegExp(`"${escaped}"\\s+"([^"]*)"`, 'i'))?.[1]?.replace(/\\\\/g, '\\') || '';
 }
 
-function inventoryReadInterrupted(signal:AbortSignal|undefined,error:unknown){
-  return !!signal&&(signal.aborted||(error as {code?:unknown}|null)?.code==='IPC_TIMEOUT');
+type SteamInventoryRead={options:{powerScope:NonNullable<ReturnType<typeof sharedPowerWriteScope>>;timeoutMs:5000;signal?:AbortSignal};check:()=>void};
+function steamInventoryRead(signal?:AbortSignal):SteamInventoryRead {
+  const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+  const check=()=>{
+    signal?.throwIfAborted();
+    const live=getSharedPowerLifecycle();
+    if(!scope||live?.scopeReadbackPending||sharedPowerOperationKey(live)!==operation)throw Error('media-power-transition');
+  };
+  check();
+  return {options:{powerScope:scope!,timeoutMs:5000,signal},check};
 }
-async function steamLibraryRoots(signal?:AbortSignal): Promise<string[]> {
+function inventoryReadInterrupted(signal:AbortSignal|undefined,error:unknown){
+  return signal?.aborted||(error as {code?:unknown}|null)?.code==='IPC_TIMEOUT'||error instanceof Error&&error.message==='media-power-transition';
+}
+async function steamLibraryRoots(read?:SteamInventoryRead): Promise<string[]> {
   // Installation metadata comes from the common native owner, without the
   // optional Presence mask or any live-account/write permission.
-  const installations=await steamInformation.installationRoots();
-  if(signal?.aborted)return [];
-  if(installations===null){if(signal)throw Error('Steam installation inventory unavailable');return [];}
+  read?.check();
+  const installations=await steamInformation.installationRoots(read?.options);
+  read?.check();
+  if(installations===null){if(read)throw Error('Steam installation inventory unavailable');return [];}
   const unique:string[]=[],seen=new Set<string>();
   const add=(value:string)=>{
     const root=value.trim().replace(/\//g,'\\');
@@ -309,11 +322,12 @@ async function steamLibraryRoots(signal?:AbortSignal): Promise<string[]> {
   };
   for(const root of installations)add(root);
   for(const steamPath of [...unique]){
-    if(signal?.aborted)return [];
+    read?.check();
     try{
-      const text=await fs.readTextFile(`${steamPath}\\steamapps\\libraryfolders.vdf`,2*1024*1024,signal?{signal,timeoutMs:5000}:undefined);
+      const text=await fs.readTextFile(`${steamPath}\\steamapps\\libraryfolders.vdf`,2*1024*1024,read?.options);
+      read?.check();
       for(const match of text.matchAll(/"path"\s+"([^"]+)"/gi))add(match[1].replace(/\\\\/g,'\\'));
-    }catch(error){if(inventoryReadInterrupted(signal,error))throw error;/* Missing optional libraryfolders leaves its installation candidate. */}
+    }catch(error){read?.check();if(inventoryReadInterrupted(read?.options.signal,error))throw error;/* Missing optional libraryfolders leaves its installation candidate. */}
   }
   return unique;
 }
@@ -444,15 +458,32 @@ export function normalizeSteamMediaUrl(raw:string):string|null {
 }
 export interface WallpaperTarget { shortcutAppId?:string; steamAccount?:string; sourceTier?:number; chartRank?:number; catalogSource?:string; lastPlayed?:number; appId:number; name:string; executable?:string; gameDirectory?:string; verified?:boolean; legacyTarget?:{pid:number;processCreated:string}; }
 const identityInFlight=new Map<string,Promise<WallpaperTarget>>();
+function identityPowerRetired(){return new IpcRemoteError('media-power-transition');}
 export async function resolveSteamWallpaperIdentity(game:DetectedGame,signal?:AbortSignal):Promise<WallpaperTarget> {
-  if(signal)return resolveSteamWallpaperIdentityImpl(game,signal);
-  const key=game.path.toLocaleLowerCase();const prior=identityInFlight.get(key);if(prior)return prior;
-  const pending=resolveSteamWallpaperIdentityImpl(game);identityInFlight.set(key,pending);try{return await pending;}finally{if(identityInFlight.get(key)===pending)identityInFlight.delete(key);}
+  signal?.throwIfAborted();
+  const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+  if(power&&!scope)throw identityPowerRetired();
+  const current=()=>{
+    signal?.throwIfAborted();
+    const live=getSharedPowerLifecycle();
+    if((live&&!sharedPowerWriteScope(live))||sharedPowerOperationKey(live)!==operation)throw identityPowerRetired();
+  };
+  if(signal)return resolveSteamWallpaperIdentityImpl(game,scope,current,signal);
+  const key=JSON.stringify([game.path.toLocaleLowerCase(),operation]);
+  const prior=identityInFlight.get(key);if(prior){const result=await prior;current();return result;}
+  const pending=resolveSteamWallpaperIdentityImpl(game,scope,current);identityInFlight.set(key,pending);
+  try{const result=await pending;current();return result;}finally{if(identityInFlight.get(key)===pending)identityInFlight.delete(key);}
 }
-async function resolveSteamWallpaperIdentityImpl(game:DetectedGame,signal?:AbortSignal):Promise<WallpaperTarget> {
+async function resolveSteamWallpaperIdentityImpl(game:DetectedGame,scope:ReturnType<typeof sharedPowerWriteScope>,current:()=>void,signal?:AbortSignal):Promise<WallpaperTarget> {
   // Local identity is enough for a cache hit. New file identification is owned
   // by the shared queue; title candidates never become an EXE binding here.
-  const local=await invoke<{appId?:number;name?:string;verified?:boolean}>('gameMedia.identity',{executable:game.path},{timeoutMs:12000,signal}).catch(()=>null);
+  const local=await invoke<{appId?:number;name?:string;verified?:boolean}>('gameMedia.identity',
+    {executable:game.path,...(scope?{powerScope:scope}:{})},{timeoutMs:12000,signal}).catch(error=>{
+      current();
+      if(error instanceof IpcRemoteError&&error.message==='media-power-transition')throw error;
+      return null;
+    });
+  current();
   if(local?.verified&&Number.isSafeInteger(local.appId)&&Number(local.appId)>0&&Number(local.appId)<=0x7fffffff)return {appId:local.appId!,name:local.name||detectedGameTitle(game),executable:game.path,verified:true};
   return {appId:0,name:detectedGameTitle(game),executable:game.path,verified:false};
 }
@@ -471,13 +502,15 @@ export async function steamWallpaperCandidates(target:WallpaperTarget):Promise<{
 }
 export async function installedSteamWallpaperTargets(signal?:AbortSignal):Promise<WallpaperTarget[]> {
   const targets=new Map<number,WallpaperTarget>();
-  const options=signal?{signal,timeoutMs:5000}:undefined;
-  for(const root of await steamLibraryRoots(signal)){
-    if(signal?.aborted)return [];
-    let entries:Array<{name?:string;isFile?:boolean}>=[];try{entries=await fs.readDir(root+'\\steamapps',options);}catch(error){if(inventoryReadInterrupted(signal,error))throw error;continue;}
-    for(const entry of entries.slice(0,10000)){if(signal?.aborted)return [];if(!entry.isFile||!/^appmanifest_\d+\.acf$/i.test(entry.name||''))continue;
+  const read=steamInventoryRead(signal),{options,check}=read;
+  for(const root of await steamLibraryRoots(read)){
+    check();
+    let entries:Array<{name?:string;isFile?:boolean}>=[];
+    try{entries=await fs.readDir(root+'\\steamapps',options);check();}catch(error){check();if(inventoryReadInterrupted(signal,error))throw error;continue;}
+    for(const entry of entries.slice(0,10000)){check();if(!entry.isFile||!/^appmanifest_\d+\.acf$/i.test(entry.name||''))continue;
       try{
         const text=await fs.readTextFile(root+'\\steamapps\\'+entry.name,256*1024,options);
+        check();
         const rawId=parseVdfValue(text,'appid').trim(),appId=Number(rawId);
         const fileId=Number(/^appmanifest_(\d+)\.acf$/i.exec(entry.name||'')?.[1]);
         const directory=parseVdfValue(text,'installdir').replace(/\\\\/g,'\\').replace(/\//g,'\\');
@@ -486,6 +519,6 @@ export async function installedSteamWallpaperTargets(signal?:AbortSignal):Promis
         const played=Number(parseVdfValue(text,'LastPlayed'));
         const lastPlayed=Number.isFinite(played)&&played>0?Math.min(Date.now(),played*1000):0;
         targets.set(appId,{appId,lastPlayed,name:parseVdfValue(text,'name'),gameDirectory:root+'\\steamapps\\common\\'+directory,verified:true});
-      }catch(error){if(inventoryReadInterrupted(signal,error))throw error;}}
-  }return [...targets.values()];
+      }catch(error){check();if(inventoryReadInterrupted(signal,error))throw error;}}
+  }check();return [...targets.values()];
 }

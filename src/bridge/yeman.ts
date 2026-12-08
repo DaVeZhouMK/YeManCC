@@ -4,7 +4,7 @@ import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { onUiVisibilityChange } from './uiLifecycle';
 import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { registerScheduledTask } from '../scheduler';
-import { TdpRequestSupersededError } from '../robust/repairModel';
+import { TdpRaplUnrepresentableError, TdpRequestSupersededError } from '../robust/repairModel';
 import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } from './pcieLinkSavings';
 // yeman.ts — 语义化后端桥层（强强壳 shell.run / fs 封装）
 //
@@ -12,7 +12,7 @@ import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } fr
 // 前端只调语义化方法：setTdp('ac', 200) / setRtssLimit(60) / toggleTask('任务名', true) / ...
 //
 // 程序控制配置由本桥统一记录，TDP/FPS 的用户值不再依赖 PowerControl 下的 txt。
-// 任务计划只识别状态、不解析内容（schtasks 创建，/Query 判断存在即=开关状态）。
+// 通用任务旧路径仍看是否存在；两个 SYSTEM 登录任务由 Native 核对固定定义。
 import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type RtssReloadResult, type HibernateState, type PowerLifecycleState } from './api';
 import { invoke, on } from './ipc';
 import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from './controllerShortcutRules';
@@ -71,7 +71,9 @@ export function smallestCeiling(val: number): number {
 export const TASK_FOLDER = '野蛮优化整合系统';
 export const BOOT_CONTROL_CENTER_TASK = '野蛮控制中心-开机启动';
 export const DESKTOP_MODE_BOOT_TASK = '桌面模式-开机设置为桌面模式';
+const MEMORY_CLEANUP_BOOT_TASK = '内存-开机自动内存清理并关闭';
 export const BOOT_RTSS_TASK = '监控-开机启动监控锁帧软件RTSS';
+const isRtssBootTaskName = (name: string) => name.toLowerCase() === BOOT_RTSS_TASK.toLowerCase();
 export const BOOT_MIRROR_CHANGED_EVENT = 'boot-mirror:changed';
 export interface TaskDef {
   name: string;
@@ -82,12 +84,12 @@ export interface TaskDef {
 }
 export const TASKS: TaskDef[] = [
   { name: 'Steamcommunity_302', trigger: '开机', asset: 'C:\\SOFT\\steamcommunity\\steamcommunity_302.cli.exe', xml: 'Steamcommunity_302.xml', taskPath: 'Steamcommunity_302' },
-  { name: BOOT_RTSS_TASK, trigger: '开机', asset: 'YeManRTSS.bat', xml: '监控-开机启动监控锁帧软件RTSS.xml' },
+  { name: BOOT_RTSS_TASK, trigger: '开机', asset: '(内置 RTSS 登录协调)', xml: '监控-开机启动监控锁帧软件RTSS.xml' },
   // Legacy task remains query/delete-only; persistent registry settings need no boot task.
   { name: 'Xbox大屏游戏模式', trigger: '旧版兼容', asset: '(旧版任务，仅清理，不再创建)' },
   { name: DESKTOP_MODE_BOOT_TASK, trigger: '开机', asset: '(内置)', xml: '桌面模式-开机设置为桌面模式.xml' },
-  { name: '节能-能源之星', trigger: '开机', asset: 'EnergyStar.vbs', xml: '节能-能源之星.xml' },
-  { name: '内存-开机自动内存清理并关闭', trigger: '开机', asset: 'MG-AUTO\\清理内存.bat', xml: '内存-开机自动内存清理并关闭.xml' },
+  { name: '节能-能源之星', trigger: '开机', asset: 'C:\\SOFT\\energyStar\\EnergyStar.vbs', xml: '节能-能源之星.xml' },
+  { name: MEMORY_CLEANUP_BOOT_TASK, trigger: '开机', asset: 'MG-AUTO\\清理内存.bat', xml: '内存-开机自动内存清理并关闭.xml' },
   { name: BOOT_CONTROL_CENTER_TASK, trigger: '开机', asset: 'YeManCC.exe', xml: '野蛮控制中心-开机启动.xml' },
 ];
 export function getTaskDef(name: string): TaskDef | undefined {
@@ -539,9 +541,31 @@ async function readExactTaskDefinition(path: string, label: string): Promise<boo
   if (response?.exitCode !== 0 || (value !== 'true' && value !== 'false')) throw unknown();
   return value === 'true';
 }
+function systemLogonTaskKind(name: string): 'desktop' | 'memory' | 'energy-star' | undefined {
+  return name === DESKTOP_MODE_BOOT_TASK ? 'desktop' : name === MEMORY_CLEANUP_BOOT_TASK ? 'memory' :
+    name === '节能-能源之星' ? 'energy-star' : undefined;
+}
+type SystemLogonSlot = { definition: 'unknown' | 'missing' | 'foreign' | 'legacy' | 'coordinated'; taskEnabled: boolean; triggerEnabled: boolean };
+async function readOwnedSystemLogonSlots(task: 'desktop' | 'memory' | 'energy-star'): Promise<[boolean, boolean]> {
+  const value = await invoke<{ canonical: SystemLogonSlot; root: SystemLogonSlot }>('bootTask.systemLogonState', { task });
+  const present = (slot: SystemLogonSlot | undefined): boolean => {
+    if (!slot || typeof slot.taskEnabled !== 'boolean' || typeof slot.triggerEnabled !== 'boolean')
+      throw new Error('无法确认登录任务定义');
+    if (slot.definition === 'foreign' || (task === 'energy-star' && slot.definition === 'coordinated'))
+      throw new Error('同名登录任务不属于 YeManCC，未修改');
+    if (slot.definition !== 'missing' && slot.definition !== 'legacy' && slot.definition !== 'coordinated') throw new Error('无法确认登录任务定义');
+    // Preserve existing settings semantics: disabled owned definitions still
+    // exist and can be explicitly removed. Never count foreign as missing.
+    return slot.definition === 'legacy' || slot.definition === 'coordinated';
+  };
+  return [present(value?.canonical), present(value?.root)];
+}
 async function taskDefinedAtPath(path: string): Promise<boolean> {
+  for (const [task, name] of [['desktop', DESKTOP_MODE_BOOT_TASK], ['memory', MEMORY_CLEANUP_BOOT_TASK], ['energy-star', '节能-能源之星']] as const) {
+    const slot = taskPathCandidates(name).indexOf(path);
+    if (slot >= 0) return (await readOwnedSystemLogonSlots(task))[slot];
+  }
   if (taskPathCandidates(BOOT_CONTROL_CENTER_TASK).includes(path)) return readExactTaskDefinition(path, '控制中心');
-  if (taskPathCandidates(DESKTOP_MODE_BOOT_TASK).includes(path)) return readExactTaskDefinition(path, '桌面模式');
   if (taskPathCandidates('Xbox大屏游戏模式').includes(path)) return readExactTaskDefinition(path, '旧版 Xbox ');
   try {
     const r = await shell.run('schtasks', ['/Query', '/TN', path, '/FO', 'CSV', '/V']);
@@ -555,6 +579,8 @@ async function taskExistsAtPath(path: string): Promise<boolean> {
   return taskDefinedAtPath(path);
 }
 export async function taskExists(name: string): Promise<boolean> {
+  const system = systemLogonTaskKind(name);
+  if (system) return (await readOwnedSystemLogonSlots(system)).some(Boolean);
   for (const path of taskPathCandidates(name)) {
     if (await taskExistsAtPath(path)) return true;
   }
@@ -564,6 +590,10 @@ export async function deleteTask(name: string, beforeDelete?: () => Promise<unkn
   power = captureTaskBatchPower(), expectedPowerPublicationRevision?: number,
   verifyDefinition?: (path: string) => Promise<void>): Promise<boolean> {
   power = bindScheduledTaskPower(power, expectedPowerPublicationRevision);
+  if (isRtssBootTaskName(name)) {
+    await queueRtssBootTaskWrite(() => removeOwnedRtssBootTasks(power, beforeDelete, verifyDefinition));
+    return true;
+  }
   const admission = taskShellAdmission(power.powerScope, power.publicationRevision);
   let failed = false;
   for (const path of taskPathCandidates(name)) {
@@ -572,6 +602,9 @@ export async function deleteTask(name: string, beforeDelete?: () => Promise<unkn
     if (beforeDelete) await beforeDelete();
     await power.confirm();
     if (verifyDefinition) await verifyDefinition(path);
+    // Re-read both fixed slots after the caller's async pre-delete work.
+    // A newly foreign task must not reach the generic delete command.
+    if (systemLogonTaskKind(name) && !(await taskDefinedAtPath(path))) continue;
     power.check();
     try {
       const r = await shell.run('schtasks', ['/Delete', '/TN', path, '/F'], 10000, undefined, admission);
@@ -591,6 +624,7 @@ export async function deleteTask(name: string, beforeDelete?: () => Promise<unkn
 }
 export async function createTask(name: string, powerScope: SharedPowerWriteScope,
   options?: { check: () => void; replaceExisting?: boolean; publicationRevision?: number }): Promise<boolean> {
+  if (isRtssBootTaskName(name)) throw new Error('RTSS 任务必须由其专用注册入口创建');
   if (!powerScope) throw new Error('计划任务缺少原电源许可');
   options?.check();
   const def = getTaskDef(name);
@@ -611,7 +645,16 @@ export async function createTask(name: string, powerScope: SharedPowerWriteScope
     }
   }
   const args = ['/Create', '/TN', taskPath(name), '/XML', xml];
-  if (options?.replaceExisting) args.push('/F');
+  const system = systemLogonTaskKind(name);
+  if (system) {
+    const present = (await readOwnedSystemLogonSlots(system)).some(Boolean);
+    options?.check();
+    // No force-overwrite for fixed logon tasks: a read is not an atomic ownership check.
+    // An owned legacy registration already satisfies this presence-based operation.
+    if (present) return true;
+  } else if (options?.replaceExisting) {
+    args.push('/F');
+  }
   options?.check();
   const r = await shell.run('schtasks', args, 10000, undefined, taskShellAdmission(powerScope, options?.publicationRevision));
   options?.check();
@@ -637,6 +680,7 @@ const SCHEME_DEPENDENT_TASKS = new Set<string>();
 // toggle：开→建（有模板），关→删。返回最新状态
 export async function toggleTask(name: string, on: boolean, power = captureTaskBatchPower()): Promise<boolean> {
   power.check();
+  if (isRtssBootTaskName(name)) return toggleBootRtss(on, power);
   if (name === 'Steamcommunity_302') {
     await (await import('./networkAccelerationStartup')).setNetworkAccelerationStartup(on, power);
     return on;
@@ -827,7 +871,7 @@ export function captureTaskBatchPower(signal?: AbortSignal,
 }
 export type TaskPower = ReturnType<typeof captureTaskBatchPower>;
 
-function bindScheduledTaskPower(power: TaskPower, revision = power.publicationRevision): TaskPower {
+export function bindScheduledTaskPower(power: TaskPower, revision = power.publicationRevision): TaskPower {
   const check = () => {
     power.check();
     if (revision === undefined || revision !== power.publicationRevision ||
@@ -882,6 +926,13 @@ export async function deleteAllYemanTasks(): Promise<number> {
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    if (key === BOOT_RTSS_TASK.toLowerCase()) continue; // Includes the old root registration below.
+    if (key === MEMORY_CLEANUP_BOOT_TASK.toLowerCase() || key === '节能-能源之星') continue; // Use the fixed definition gate below.
+    if (key === DESKTOP_MODE_BOOT_TASK.toLowerCase()) {
+      await (await import('./desktopModeStartup')).setDesktopModeStartup(false, power, generation);
+      ++count;
+      continue;
+    }
     if (key === BOOT_CONTROL_CENTER_TASK.toLowerCase()) {
       await commitBootMirrorPreference(false, power, generation);
       ++count;
@@ -894,6 +945,13 @@ export async function deleteAllYemanTasks(): Promise<number> {
     if (result.exitCode !== 0) throw new Error((result.stderr || result.stdout || '删除任务计划失败').trim());
     ++count;
   }
+  power.check();
+  for (const name of [MEMORY_CLEANUP_BOOT_TASK, '节能-能源之星']) {
+    if (!(await taskExists(name))) continue;
+    if (!(await deleteTask(name, undefined, power))) throw new Error(`未确认登录任务删除：${name}`);
+    ++count;
+  }
+  count += await queueRtssBootTaskWrite(() => removeOwnedRtssBootTasks(power));
   // A missing task can still have an ON preference (e.g. external deletion).
   // Do not leave a queued or subsequent startup free to recreate it.
   if (!seen.has(BOOT_CONTROL_CENTER_TASK.toLowerCase())) {
@@ -929,6 +987,12 @@ export async function restoreAllYemanTasks(): Promise<{ imported: number; failed
         await commitBootMirrorPreference(true, power, generation, guarded =>
           createTask(def.name, guarded.powerScope, { check: guarded.check, replaceExisting: true,
             publicationRevision: guarded.publicationRevision }));
+        imported++;
+      } else if (def.name === BOOT_RTSS_TASK) {
+        await toggleBootRtss(true, power);
+        imported++;
+      } else if (def.name === DESKTOP_MODE_BOOT_TASK) {
+        await (await import('./desktopModeStartup')).setDesktopModeStartup(true, power, generation);
         imported++;
       } else if (await createTask(def.name, power.powerScope, { check: power.check, replaceExisting: true,
         publicationRevision: power.publicationRevision })) imported++;
@@ -1448,8 +1512,8 @@ export async function detectCoreArchitecture(signal?: AbortSignal): Promise<Core
 }
 
 // ── TDP 下发（程序记录 + 安全命名管道 daemon / fallback 直连） ──
-// daemon 仅在浮动 TDP 接管期间常驻。前端调用专用 native IPC；native 固定可信 EXE 路径，
-// 再通过双向消息型命名管道与管理员 daemon 通信。每个请求等待真实硬件 rc，失败立即回退一次性 CLI。
+// TDP 写入共用惰性常驻 daemon。Native 固定可信 EXE 并关联管道请求；
+// 只有提交前 daemon 不可用才走一次性 CLI，已提交的失败或未知结果不重放。
 export interface SetTdpOpts {
   power?: { scope: SharedPowerWriteScope; publication: number };
   /** Optional cached controller envelope, checked against the resolved command. */
@@ -1461,6 +1525,7 @@ export interface SetTdpOpts {
   retryMsi?: boolean; // explicit manual retry after a terminal OEM partial/unknown result
   isCurrent?: () => boolean; // existing controller lease, memory only; never an AC/DC probe
   onAccepted?: (watts: number) => void; // operation-local accepted setting; never physical CPU power
+  onRaplRejection?: (reason: string) => void; // operation-local, proven pre-write refusal only
   apply?: boolean;   // 是否实时下发硬件（调 YeManTdpCtl）
   vendor?: Vendor;
   save?: boolean;    // 是否记录程序配置；默认 true。false=只下发不记忆（自动临时值）
@@ -1675,10 +1740,62 @@ export async function ensureTdpDaemon(observation?: TdpObservationContext, origi
   }
 }
 
-async function tdpDaemonSet(watts: number, powerScope: SharedPowerWriteScope, powerPublicationRevision: number, observation?: TdpObservationContext): Promise<Record<string, unknown> | null> {
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+// These are fixed properties of the current Intel single-target helper protocol
+// (PL2 = PL1 + 1) and RAPL field, not device policy or a substitute for encoding
+// in the helper. Unrecognized receipts deliberately follow the old failure path.
+function raplRejectionMaximum(value: unknown, route: 'cli' | 'daemon', watts: number, requestId?: string): number | null {
+  const r = record(value);
+  if (!r || r.schemaVersion !== 1 || r.route !== route || r.rc !== 6 || r.stage !== 'unrepresentable' ||
+      r.verificationScope !== 'MSR_0x610_target_fields_only' || r.dryRun !== false || r.physicalPowerVerified !== false ||
+      r.hardwareCommandReturned !== false || r.readbackMatched !== 'not-observed' || r.intendedRaw !== 'not-observed' ||
+      r.afterRaw !== 'not-observed' || r.transportReportedOk !== undefined || r.runtimeMsrAccessible !== true ||
+      r.beforeLock !== false || typeof r.beforeRaw !== 'string' || !/^0x[0-7][\da-f]{15}$/i.test(r.beforeRaw) ||
+      !Number.isInteger(watts) || watts < 2 || watts > 200 || r.requestedPL1W !== watts || r.targetPL1W !== watts ||
+      r.requestedPL2W !== watts + 1 || r.targetPL2W !== watts + 1 ||
+      typeof r.helperPid !== 'number' || !Number.isSafeInteger(r.helperPid) || r.helperPid <= 0 ||
+      typeof r.requestId !== 'string') return null;
+  if (route === 'daemon' ? r.requestId !== requestId :
+      !/^cli:[1-9]\d*:\d+$/.test(r.requestId) || !r.requestId.startsWith(`cli:${r.helperPid}:`)) return null;
+  const exponent = r.unitExponent;
+  if (typeof exponent !== 'number' || !Number.isInteger(exponent) || exponent < 0 || exponent > 15 ||
+      r.unitW !== 2 ** -exponent || typeof r.unitRaw !== 'string' || !/^0x[\da-f]{16}$/i.test(r.unitRaw) ||
+      Number.parseInt(r.unitRaw.slice(-1), 16) !== exponent) return null;
+  const maximum = Math.floor(0x7fff / 2 ** exponent) - 1;
+  return watts > maximum ? maximum : null;
+}
+
+function daemonRaplRejectionMaximum(response: Awaited<ReturnType<typeof tdpDaemon.request>>, watts: number): number | null {
+  // Native has already checked version and requestId against this pipe call.
+  if (response.version !== 1 || typeof response.requestId !== 'string' || !response.requestId || response.requestId.length > 80 ||
+      response.ok !== false || response.rc !== 6 || response.error !== 'hardware_operation_failed' ||
+      response.result?.vendor !== 'intel' || response.result.watts !== watts) return null;
+  return raplRejectionMaximum(response.result.msrObservation, 'daemon', watts, response.requestId);
+}
+
+function cliRaplRejectionMaximum(exitCode: number, stdout: unknown, watts: number): number | null {
+  // stdout is from the completed, explicitly Intel, leased helper invocation.
+  // Never read an old log or infer proof from rc/stderr/free-form text alone.
+  if (exitCode !== 6 || typeof stdout !== 'string') return null;
+  const lines = stdout.split(/\r?\n/).filter(line => line.includes('YMCC_TDP_OBSERVATION'));
+  if (lines.length !== 1 || lines[0].length > 4096) return null;
+  const match = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} YMCC_TDP_OBSERVATION (\{.*\})$/.exec(lines[0]);
+  if (!match) return null;
+  try { return raplRejectionMaximum(JSON.parse(match[1]), 'cli', watts); }
+  catch { return null; }
+}
+
+async function tdpDaemonSet(watts: number, powerScope: SharedPowerWriteScope, powerPublicationRevision: number, vendorIdentity: unknown, observation?: TdpObservationContext): Promise<Record<string, unknown> | null> {
   const verify = !!observation && observation.source !== 'autofloat';
   const r = await tdpDaemon.request('set', { watts: Math.round(watts), ...(verify ? { verifyTdp: true } : {}) }, 5000, observation, { powerScope, powerPublicationRevision });
-  if (!r.ok || r.rc !== 0) throw new Error(r.error || `TDP daemon rc=${r.rc}`);
+  if (!r.ok || r.rc !== 0) {
+    const maximum = cpuVendorIdentity(vendorIdentity) === 'amd' ? null : daemonRaplRejectionMaximum(r, watts);
+    if (maximum !== null) throw new TdpRaplUnrepresentableError(watts, maximum);
+    throw new Error(r.error || `TDP daemon rc=${r.rc}`);
+  }
   const receipt = r.result?.amdObservation;
   return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt as Record<string, unknown> : null;
 }
@@ -1959,6 +2076,18 @@ function assertTdpCommandWatts(watts: number): void {
     throw new Error('TDP 指令超出 2–200W 请求域，已拒绝发送；不会将错误指令钳成最低瓦数');
 }
 
+// A short value hold, not a capability or firmware limit cache. Bounded to one
+// current power/daemon scope and checked only inside the existing serial writer.
+type TdpRaplScope = { session: number; lifecycleEpoch: number; powerEpoch: number; publication: number };
+let tdpRaplHold: (TdpRaplScope & { route: 'daemon' | 'cli'; maxEncodableWatts: number; until: number }) | undefined;
+
+function rejectUnencodableTdp(error: TdpRaplUnrepresentableError, assertCurrent: () => void,
+    route: 'daemon' | 'cli', scope: TdpRaplScope): never {
+  assertCurrent(); // A late refusal may not change the current scope or publish a warning.
+  tdpRaplHold = { ...scope, route, maxEncodableWatts: error.maxEncodableWatts, until: Date.now() + 5000 };
+  throw error;
+}
+
 async function setTdpObservedCore(
   mode: 'ac' | 'dc',
   watts: number,
@@ -2066,17 +2195,28 @@ async function setTdpObservedCore(
       // All frequent callers reuse the same lazy session: UI, shortcuts, Decky
       // and schedules. No float marker stat, repeated ping or per-write Python boot.
       const powerEpoch = tdpLifecycleEpoch;
+      const hold = tdpRaplHold;
+      const heldMaximum = hold?.session === session && hold.lifecycleEpoch === powerEpoch && hold.powerEpoch === receipt.powerEpoch &&
+        hold.publication === powerPublicationRevision && w > hold.maxEncodableWatts && Date.now() < hold.until
+        ? hold.maxEncodableWatts : null;
+      if (heldMaximum !== null && !tdpDaemonNeedsResume && cpuVendorIdentity(capability.cpuVendorIdentity) === 'intel')
+        throw new TdpRaplUnrepresentableError(w, heldMaximum);
       const daemonReady = await ensureTdpDaemon(trace.context, { ...lifecycle, publicationRevision: powerPublicationRevision });
       if (powerEpoch !== tdpLifecycleEpoch) throw new TdpRequestSupersededError();
       if (daemonReady) {
         trace.emit('tdp.route-selected', { route: 'daemon' });
         assertCurrent();
+        if (heldMaximum !== null && hold?.route === 'daemon' && cpuVendorIdentity(capability.cpuVendorIdentity) !== 'amd')
+          throw new TdpRaplUnrepresentableError(w, heldMaximum);
         try {
-          const diagnostic = await tdpDaemonSet(w, powerScope, powerPublicationRevision, trace.context);
+          const diagnostic = await tdpDaemonSet(w, powerScope, powerPublicationRevision, capability.cpuVendorIdentity, trace.context);
           if (diagnostic) trace.emitLifecycle('daemon-write-receipt', { hardwareCommandReturned: diagnostic.hardwareCommandReturned,
             readbackMatched: diagnostic.readbackMatched, verificationScope: diagnostic.verificationScope });
         } catch (error) {
           if (/\(submitted=false\)/.test(tdpErrorText(error))) throw new TdpRequestSupersededError();
+          if (error instanceof TdpRaplUnrepresentableError)
+            rejectUnencodableTdp(error, assertCurrent, 'daemon', { session, lifecycleEpoch: powerEpoch,
+              powerEpoch: receipt.powerEpoch, publication: powerPublicationRevision });
           // A response timeout may follow a real write. Never replay it through
           // CLI or turn an unknown outcome into a second hardware operation.
           if (/hardware_resume_not_ready|stale_resume_generation|resume_hardware_failed/.test(tdpErrorText(error)))
@@ -2097,13 +2237,20 @@ async function setTdpObservedCore(
         trace.context.vendor = vendor;
         trace.emit('tdp.route-selected', { route: 'cli', fallbackReason: 'daemon-unavailable-before-write' });
         assertCurrent();
+        if (heldMaximum !== null && vendor === 'intel') throw new TdpRaplUnrepresentableError(w, heldMaximum);
         const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = powerScope;
         const direct = await shell.run(TDPCTL_EXE(), ['set', String(w), '--vendor', vendor, ...(vendor === 'amd' && trace.context.source !== 'autofloat' ? ['--verify-tdp'] : [])], 30000, trace.context,
           { expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence, expectedPowerPublicationRevision: powerPublicationRevision }).catch((error: unknown) => {
           if (/^(?:TDP CLI .*\(submitted=false\)|shell\.run original power publication expired)$/.test(tdpErrorText(error))) throw new TdpRequestSupersededError();
           throw error;
         });
-        if (direct.exitCode !== 0) throw new Error(direct.stderr || direct.stdout || 'TDP 直连下发失败');
+        if (direct.exitCode !== 0) {
+          const maximum = vendor === 'intel' ? cliRaplRejectionMaximum(direct.exitCode, direct.stdout, w) : null;
+          if (maximum !== null)
+            rejectUnencodableTdp(new TdpRaplUnrepresentableError(w, maximum), assertCurrent, 'cli', { session, lifecycleEpoch: powerEpoch,
+              powerEpoch: receipt.powerEpoch, publication: powerPublicationRevision });
+          throw new Error(direct.stderr || direct.stdout || 'TDP 直连下发失败');
+        }
       }
     });
     // Keep the diagnostic visible to optional schedule callers. Their wrapper
@@ -2126,6 +2273,18 @@ async function setTdpObservedCore(
     try { opts.onAccepted?.(acceptedW); } catch { /* consumer cannot turn a backend receipt into a failed write */ }
     return true;
   } catch (error) {
+    if (error instanceof TdpRaplUnrepresentableError) {
+      // Between queue exit and delivery, a newer owner may have taken over.
+      let current = false;
+      try { assertCurrent(); current = true; } catch { /* Do not publish a refusal to a retired owner. */ }
+      tdpRuntimeStore.finish(receipt, false);
+      if (!current) {
+        trace.emit('tdp.skipped', { reason: 'superseded-before-rejection-delivery' });
+        return false;
+      }
+      try { opts.onRaplRejection?.(error.message); } catch { /* presentation cannot change outcome */ }
+      throw error;
+    }
     tdpRuntimeStore.finish(receipt, false);
     queueTdpRecovery();
     throw error;
@@ -3317,17 +3476,16 @@ export async function readRtssLimit(isCurrent?: () => boolean): Promise<number> 
   const global = `${dir}\\Profiles\\Global`;
   if (!(await fs.exists(global))) return 0;
   requireRtssReadCurrent(isCurrent);
-  const txt = await fs.readTextFile(global);
+  const txt = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   requireRtssReadCurrent(isCurrent);
-  for (const line of txt.split(/\r?\n/)) {
-    const m = line.match(/^Limit=(\d+)/);
-    if (m) return parseInt(m[1], 10);
-  }
-  return 0;
+  const limit = rtssIniValue(txt,'Framerate','Limit');
+  const denominator = rtssIniValue(txt,'Framerate','LimitDenominator');
+  return limit && /^\d+$/.test(limit) && (!denominator || denominator === '1') ? Number(limit) : -1;
 }
 let rtssConfigWriteQueue: Promise<void> = Promise.resolve();
 let rtssExclusionVerifiedDir: string | undefined;
-let rtssExclusionReloadOwedDir: string | undefined;
+let rtssExclusionAppliedHost: string | undefined;
+const RTSS_EXCLUSION_PROFILES = ['NieRAutomata.exe.cfg', 'NieRAutomataCompat.exe.cfg'] as const;
 type RtssOutputCurrent = (() => Promise<boolean>) & { readonly bootContext?: import('./bootModeGlobalPreferences').BootPreferenceContext };
 const rtssOutputOptions=(current?:RtssOutputCurrent):BootPreferenceWrite=>current?.bootContext?{origin:'boot-mode',bootContext:current.bootContext}:{};
 type RtssOverlayCurrent = RtssOutputCurrent & { readonly power: TaskPower };
@@ -3351,9 +3509,9 @@ async function requireRtssOutputCurrent(current:RtssOutputCurrent):Promise<void>
   if(!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');
 }
 
-async function reloadRtssProfiles(dir: string,current?:RtssOutputCurrent,powerScope?:SharedPowerWriteScope,powerPublicationRevision?:number): Promise<void> {
+async function reloadRtssProfiles(dir: string,current:RtssOutputCurrent|undefined,powerScope:SharedPowerWriteScope,powerPublicationRevision:number, frameLimit?:{requireRunning:boolean}): Promise<void> {
   if(current)await requireRtssOutputCurrent(current);
-  const result = await rtss.reloadProfiles(`${dir}\\RTSSHooks64.dll`,{...rtssOutputOptions(current),powerScope,powerPublicationRevision});
+  const result = await rtss.reloadProfiles(`${dir}\\RTSSHooks64.dll`,{...rtssOutputOptions(current),powerScope,powerPublicationRevision,refreshFrameLimitUi:!!frameLimit,requireFrameLimitUi:frameLimit?.requireRunning});
   if(current)await requireRtssOutputCurrent(current);
   if (!result?.ok) {
     const detail = result?.error || (result?.win32Error ? `Win32 ${result.win32Error}` : '未知错误');
@@ -3361,15 +3519,76 @@ async function reloadRtssProfiles(dir: string,current?:RtssOutputCurrent,powerSc
   }
 }
 
-async function prepareRtssInjectionBlacklist(dir: string, powerScope?: SharedPowerWriteScope, bootContext?: RtssOutputCurrent['bootContext'], expectedPowerPublicationRevision?:number): Promise<void> {
-  const admission = powerScope && {...taskShellAdmission(powerScope),expectedPowerPublicationRevision};
-  const exclusion = await shell.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-    `${PC_DIR}\RTSS-InjectionBlacklist.ps1`, '-RtssDirectory', dir], 10000, undefined, admission, bootContext);
-  if (exclusion.exitCode !== 0) throw Error('RTSS 注入黑名单未写入');
-  if (exclusion.stdout.trim() === 'RTSS_EXCLUSIONS_CHANGED') rtssExclusionReloadOwedDir = dir;
+function hasCanonicalRtssExclusion(text: string | null): boolean {
+  if (text === null || /\0|\r(?!\n)/.test(text)) return false;
+  // Ambiguous/noncanonical INI syntax belongs to the Windows profile API,
+  // not the fast path. In particular, do not trust duplicate sections/keys.
+  return (text.match(/^[ \t]*\[Hooking\][ \t]*\r?$/gim)?.length === 1) &&
+    (text.match(/^[ \t]*EnableHooking[ \t]*=/gim)?.length === 1) &&
+    rtssIniValue(text, 'Hooking', 'EnableHooking') === '0';
 }
 
-export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true, retired?: Promise<undefined>, powerScope?: SharedPowerWriteScope, reuseMatchingLimit = false, powerPublicationRevision?:number): Promise<boolean> {
+async function prepareRtssInjectionBlacklist(dir: string, current: RtssOverlayCurrent): Promise<void> {
+  // Read back both warm profiles; cached verification is not a lifetime grant.
+  if (rtssExclusionVerifiedDir === dir) {
+    const files = await Promise.all(RTSS_EXCLUSION_PROFILES.map(name =>
+      fs.readTextFile(join(dir, 'Profiles', name), 64 << 10, { textEncoding: 'windows-config' }).catch(() => null)));
+    if (files.every(hasCanonicalRtssExclusion)) { await requireRtssOutputCurrent(current); return; }
+  }
+  await requireRtssOutputCurrent(current);
+  // A lost reply or partial commit leaves the exact RTSS host owing a reload.
+  rtssExclusionVerifiedDir = rtssExclusionAppliedHost = undefined;
+  const exclusion = await rtss.prepareExclusions(dir,rtssOverlayOptions(current));
+  await requireRtssOutputCurrent(current);
+  if (!exclusion?.ok || exclusion.exclusionVerifiedMask !== 3) {
+    const detail = exclusion?.error || exclusion?.errorCode || (exclusion?.win32Error ? `Win32 ${exclusion.win32Error}` : '缺少校验回执');
+    throw Error(`RTSS 注入排除规则未确认：${detail}`);
+  }
+  rtssExclusionVerifiedDir = dir;
+}
+
+async function rtssExclusionHost(dir: string, expected?:{pid:number;processCreated:string}): Promise<string | undefined> {
+  const rows = rtssValidatedProcessIdentities(await proc.identities(['RTSS']).catch(() => null), ['RTSS']);
+  const image = join(dir, 'RTSS.exe').toLowerCase();
+  const hosts = rows?.filter(row => row.path.replace(/\//g, '\\').toLowerCase() === image);
+  if (hosts?.length === 1 && (!expected || (hosts[0].pid===expected.pid && hosts[0].processCreated===expected.processCreated))) {
+    const [host] = hosts;
+    return `${image}:${host.pid}:${host.processCreated}`;
+  }
+}
+
+async function ensureRtssExclusions(dir: string, running: boolean, current: RtssOverlayCurrent): Promise<void> {
+  const {powerScope,powerPublicationRevision} = rtssOverlayOptions(current);
+  await prepareRtssInjectionBlacklist(dir,current);
+  if (!running) { rtssExclusionAppliedHost = undefined; return; }
+  const host = await rtssExclusionHost(dir);
+  await requireRtssOutputCurrent(current);
+  if (!host || host !== rtssExclusionAppliedHost) {
+    await reloadRtssProfiles(dir,current,powerScope,powerPublicationRevision);
+    rtssExclusionAppliedHost = host;
+  }
+}
+
+// Capture before any queued or asynchronous operation. An incomplete explicit
+// permit is not an invitation to fill the missing publication from current Ready.
+export function captureRtssLimitPower() {
+  const origin=getSharedPowerLifecycle();
+  const powerScope=sharedPowerWriteScope(origin),powerPublicationRevision=origin?.publicationRevision,key=sharedPowerOperationKey(origin);
+  if(!powerScope||!key||origin?.known!==true||origin.scopeReadbackPending||powerPublicationRevision===undefined)return;
+  const current=()=>{
+    const live=getSharedPowerLifecycle();
+    return live?.known===true&&!live.scopeReadbackPending&&live.publicationRevision===powerPublicationRevision&&sharedPowerOperationKey(live)===key;
+  };
+  return {powerScope,powerPublicationRevision,current};
+}
+export function setRtssLimit(fps: number, callerCurrent: () => boolean = () => true, retired?: Promise<undefined>, submittedScope?: SharedPowerWriteScope, reuseMatchingLimit = false, submittedRevision?:number, requireRunning = false): Promise<boolean> {
+  const origin=captureRtssLimitPower();
+  if(!origin||(submittedScope===undefined)!==(submittedRevision===undefined))return Promise.resolve(false);
+  const powerScope:SharedPowerWriteScope=submittedScope?[...submittedScope]:origin.powerScope;
+  const powerPublicationRevision=submittedRevision??origin.powerPublicationRevision;
+  if(powerPublicationRevision!==origin.powerPublicationRevision||!powerScope.every((key,index)=>key===origin.powerScope[index]))return Promise.resolve(false);
+  const isCurrent=()=>callerCurrent()&&origin.current();
+  if(!isCurrent())return Promise.resolve(false);
   const run = rtssConfigWriteQueue.then(async () => {
     if (!isCurrent()) return false;
     // Retire only read-only preparation; a submitted write keeps the queue until it settles.
@@ -3380,7 +3599,7 @@ export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true,
       const exists = await fs.exists(global);
       if (!isCurrent()) return;
       if (!exists) throw new Error('RTSS Global 配置不存在');
-      return { dir, global, txt: await fs.readTextFile(global) };
+      return { dir, global, txt: await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' }) };
     };
     const reading = prepare();
     const prepared = await (retired ? Promise.race([reading, retired]) : reading).catch(error => {
@@ -3388,40 +3607,39 @@ export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true,
     });
     if (!prepared || !isCurrent()) return false;
     const { dir, global, txt } = prepared;
-  // NaN/Infinity 防护：非法输入写入 0（不锁帧），绝不写坏 RTSS 配置（2026-08-05 修复）
-  const v = Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0;
-  const lines = txt.split(/\r?\n/);
-  let found = false;
-  const outLines = lines.map((line) => {
-    if (/^Limit=\d+/i.test(line)) {
-      found = true;
-      return `Limit=${v}`;
+    // Invalid limits map to 0 (uncapped), as with the previous writer.
+    const v = Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0;
+    const matches = (text:string) => {
+      const denominator = rtssIniValue(text,'Framerate','LimitDenominator');
+      return rtssIniValue(text,'Framerate','Limit') === String(v) && (denominator === null || denominator === '1');
+    };
+    let updated = setRtssIniValue(txt,'Framerate','Limit',String(v));
+    const denominator = rtssIniValue(txt,'Framerate','LimitDenominator');
+    if(denominator!==null&&denominator!=='1') updated=setRtssIniValue(updated,'Framerate','LimitDenominator','1');
+    // Exclusion maintenance belongs to RTSS start and OSD enable. A Global
+    // limiter edit has no authority to repair unrelated per-game profiles.
+    // Configuration and dispatch are separate. A matching saved limit only
+    // skips the write, not an explicitly requested SDK reload.
+    if (!reuseMatchingLimit || !matches(txt) || updated !== txt.replace(/\r?\n/g,'\r\n')) {
+      await fs.writeTextFileAtomic(global, updated, undefined, {expectedContent:txt,powerScope,powerPublicationRevision});
+    } else {
+      // There is no compare-and-swap if no write was needed. In particular,
+      // don't dispatch a different cap if another writer changed Global.
+      const fresh = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
+      if (!isCurrent()) return false;
+      if (!matches(fresh) || setRtssIniValue(fresh,'Framerate','Limit',String(v)) !== fresh.replace(/\r?\n/g,'\r\n'))
+        throw Error('RTSS Global 锁帧值已变化，未下发旧请求。');
     }
-    return line;
-  });
-  if (!found) {
-    // RTSS Global profiles normally contain Limit=. If a damaged/older file
-    // lacks it, insert it at the top rather than silently reporting success.
-    outLines.unshift(`Limit=${v}`);
-  }
-  if (!isCurrent()) return false;
-  if (rtssExclusionVerifiedDir !== dir) {
-    await prepareRtssInjectionBlacklist(dir,powerScope,undefined,powerPublicationRevision);
     if (!isCurrent()) return false;
-  }
-    // Resume an owed reload against the fresh profile read inside this queue.
-    if (!reuseMatchingLimit || !found || outLines.some((line, index) => line !== lines[index]))
-      await fs.writeTextFileAtomic(global, outLines.join('\r\n'), undefined, {powerScope,powerPublicationRevision});
-    if (!isCurrent()) return false;
-  // 重载配置：外部改完文件后只 LoadProfile(重新载入磁盘) + UpdateProfiles(套用到运行中的游戏)。
-  // ⚠ 不要 SaveProfile —— 它会把 RTSS 内存里的旧状态写回磁盘，覆盖刚改的内容甚至写坏（损坏根因）。
-  // ⚠ 不能用 rundll32：RTSS SDK 的 LoadProfile 是 void(LPCSTR)，与 rundll32
-  // 的 DllEntry(HWND,HINSTANCE,LPSTR,int) ABI 不兼容，会把 HWND 当成字符串指针。
-  await reloadRtssProfiles(dir,undefined,powerScope,powerPublicationRevision);
-  if (!isCurrent()) return false;
-  rtssExclusionVerifiedDir = dir;
-  if (rtssExclusionReloadOwedDir === dir) rtssExclusionReloadOwedDir = undefined;
-  return true;
+    // Writing Global is useful offline, but the void SDK calls cannot acknowledge
+    // a live dispatch without RTSS. This check does not start RTSS or depend on OSD.
+    if (requireRunning && (!await rtssRunning() || !isCurrent())) return false;
+    // Preserve the 045 dispatch, then notify the RTSS window separately.
+    // No SaveProfile, OSD or template operation belongs in this path.
+    await reloadRtssProfiles(dir,undefined,powerScope,powerPublicationRevision,{requireRunning});
+    // The helper acknowledged this dispatch even if the caller retired
+    // just after it completed. The caller still checks its own ownership.
+    return true;
   });
   rtssConfigWriteQueue = run.then(() => {}, () => {});
   return run;
@@ -3432,6 +3650,8 @@ export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true,
 // 其余在 FPS_MIN~MAX 间步进。原实现无法从 0 调起、也无法从 FPS_MIN 回到不锁帧
 // （2026-08-05 修复）。
 export async function adjustRtssLimit(delta: number): Promise<number | null> {
+  const submitted=captureRtssLimitPower();
+  if(!submitted)return null;
   const cur = await readRtssLimit();
   let next: number;
   if (cur === 0) {
@@ -3442,7 +3662,7 @@ export async function adjustRtssLimit(delta: number): Promise<number | null> {
     next = Math.max(FPS_MIN, Math.min(FPS_MAX_DEFAULT, cur + delta));
   }
   if (next === cur) return cur;
-  await setRtssLimit(next);
+  if(!await setRtssLimit(next,submitted.current,undefined,submitted.powerScope,false,submitted.powerPublicationRevision))return null;
   return next;
 }
 // RTSS OSD 缩放（HTA 无此功能；RTSS 用 Profiles\Global [OSD] 段的 ZoomRatio 整数控制，每步 ±1）。
@@ -3483,7 +3703,7 @@ async function writeRtssOsdProfile(dir: string, enabled: boolean | undefined, ra
   // on every explicit apply, even when no durable write was needed.
   // Reload only after durable write succeeds. Never use SaveProfile here:
   // it would overwrite the selected disk values with stale in-memory state.
-  if (live) await reloadRtssProfiles(dir,current,current.power.powerScope,current.power.publicationRevision);
+  if (live) await reloadRtssProfiles(dir,current,current.power.powerScope,rtssPowerPublication(current.power));
   const persisted = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   if(current)await requireRtssOutputCurrent(current);
   if (values.some(([key, value]) => rtssIniValue(persisted, 'OSD', key) !== value))
@@ -3510,23 +3730,46 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
     const dir = await resolveRtssDir();
     if(current)await requireRtssOutputCurrent(current);
     await prepareRtssOverlay(dir,overlayCurrent);
-    const arguments_=[
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-      `${PC_DIR}\\RTSS-start.ps1`,
-      '-RtssDirectory', dir,
-    ];
-    if(current?.bootContext){
-      const launched=await shell.run('powershell.exe',arguments_,10000,undefined,{
-        ...taskShellAdmission(overlayCurrent.power.powerScope),expectedPowerPublicationRevision:rtssOverlayOptions(overlayCurrent).powerPublicationRevision,
-      },current.bootContext);
-      if(launched.exitCode!==0)throw Error('RTSS_START_REQUEST_FAILED');
-    }else await shell.hidden('powershell.exe',arguments_,undefined,false,rtssOverlayOptions(overlayCurrent));
+    const alreadyRunning = await rtssRunning();
+    await requireRtssOutputCurrent(overlayCurrent);
+    if (alreadyRunning) {
+      // A process that was already present cannot acknowledge a detached
+      // startup script. Wait for verification and dispatch instead.
+      const run = rtssConfigWriteQueue.then(async () => {
+        await requireRtssOutputCurrent(overlayCurrent);
+        await ensureRtssExclusions(dir,true,overlayCurrent);
+        if (!await rtssRunning()) throw Error('RTSS_START_REQUEST_FAILED');
+        await overlayCurrent.power.confirm();
+        await requireRtssOutputCurrent(overlayCurrent);
+      });
+      rtssConfigWriteQueue = run.catch(() => {});
+      return run;
+    }
+    // Do not spawn a PowerShell script which could independently launch RTSS
+    // or reach the standalone reload helper after this request retires.
+    const run = rtssConfigWriteQueue.then(async () => {
+      await ensureRtssExclusions(dir,false,overlayCurrent);
+      await requireRtssOutputCurrent(overlayCurrent);
+      const launched=await rtss.start(dir,rtssOverlayOptions(overlayCurrent));
+      if(!launched?.ok||(!launched.launchDispatched&&!launched.alreadyRunning)||!launched.pid||!launched.processCreated)
+        throw Error(launched?.errorCode||'RTSS_START_REQUEST_FAILED');
+      await requireRtssOutputCurrent(overlayCurrent);
+      const identity={pid:launched.pid,processCreated:launched.processCreated};
+      if(launched.alreadyRunning){
+        if(!await rtssExclusionHost(dir,identity))throw Error('RTSS_START_HOST_UNCONFIRMED');
+        await ensureRtssExclusions(dir,true,overlayCurrent);
+      }
+      return identity;
+    });
+    rtssConfigWriteQueue=run.then(()=>{},()=>{});
+    const identity=await run;
     await requireRtssOutputCurrent(overlayCurrent);
     for (let i = 0; i < 80; i++) {
-      const running=await rtssRunning(250);await requireRtssOutputCurrent(overlayCurrent);
+      const running=await rtssExclusionHost(dir,identity);await requireRtssOutputCurrent(overlayCurrent);
       if (running) {
-        const confirmed=await rtssRunning();await requireRtssOutputCurrent(overlayCurrent);
-        if (confirmed) { await overlayCurrent.power.confirm(); await requireRtssOutputCurrent(overlayCurrent); return; }
+        await overlayCurrent.power.confirm();await requireRtssOutputCurrent(overlayCurrent);
+        const confirmed=await rtssExclusionHost(dir,identity);await requireRtssOutputCurrent(overlayCurrent);
+        if(confirmed)return;
       }
       await new Promise<void>((r) => setTimeout(r, 100));
       await requireRtssOutputCurrent(overlayCurrent);
@@ -3628,8 +3871,9 @@ async function setRtssOsdVisibility(dir: string, visible: boolean, running: bool
   const encoding = {textEncoding: 'windows-config' as const};
   if(current)await requireRtssOutputCurrent(current);
   if (running) {
-    // RTSS changes and persists the bit through its SDK. Don't replace its
-    // Config from outside while the host owns the live state.
+    // The RTSS host confirms the already-saved Global OSD support on enable,
+    // then applies the separate visibility bit and refreshes the RTSS UI.
+    // Don't replace its Config from outside while it owns the live state.
     const result = await rtss.setOsdVisible(dir, visible, rtssOverlayOptions(current));
     if(current)await requireRtssOutputCurrent(current);
     if (!result?.ok) throw new Error(rtssFailureDetail(result, 'RTSS 实时 OSD 显示开关未确认'));
@@ -3686,15 +3930,11 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
       }
       if (failures.length) throw new Error(failures.join('；'));
     }
-    // An already-running RTSS may not have gone through YMCC's startup script.
-    if (rtssExclusionVerifiedDir !== dir) {
-      await prepareRtssInjectionBlacklist(dir,current.power.powerScope,current.bootContext,rtssOverlayOptions(current).powerPublicationRevision);
-      if(current)await requireRtssOutputCurrent(current);
-      if(running && rtssExclusionReloadOwedDir===dir)await reloadRtssProfiles(dir,current,current.power.powerScope,current.power.publicationRevision);
-      if(current)await requireRtssOutputCurrent(current);
-      if(rtssExclusionReloadOwedDir===dir)rtssExclusionReloadOwedDir=undefined;
-      rtssExclusionVerifiedDir = dir;
-    }
+    // Closing OSD must not depend on being able to create exclusions. For an
+    // enable request, only a live SDK receipt for this specific host can skip
+    // the extra reload before Load; disk verification alone is not that receipt.
+    if (!running) rtssExclusionAppliedHost = undefined;
+    if (layout !== 'off') await ensureRtssExclusions(dir,running,current);
     await prepareRtssOverlay(dir,current);
     if (!running) {
       const exists=await fs.exists(cfg);if(current)await requireRtssOutputCurrent(current);
@@ -3734,54 +3974,6 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
   return run;
 }
 
-// RTSS 进程家族是否还有残留（主程序 RTSS.exe + 钩子加载器 RTSSHooksLoader* + 编码服务 EncoderServer*）。
-// 仅查 RTSS.exe 会漏掉 RTSSHooksLoader64.exe —— 它常独立于主程序存活，造成"看似关了实则旧钩子/旧插件还在"的渲染 bug。
-async function rtssFamilyAlive(): Promise<boolean> {
-  const p = await nativeProcRunning(['RTSS', 'RTSSHooksLoader*', 'EncoderServer*']);
-  if (!p) throw new Error('RTSS 进程家族状态待确认，请稍后重试');
-  return ['RTSS', 'RTSSHooksLoader*', 'EncoderServer*'].some(name => p[name]);
-}
-
-// 直接重启 RTSS：结束并重新拉起**整个进程家族**，不杀 HWiNFO（保留共享内存数据源）。
-// 启动方式必须与手动开关 YeManRTSSone.bat 完全一致：用 `start "" /B` 脱离式启动 + 设 CPU 亲和性 0xA0。
-// 之前用 `Start-Process` 在该宿主进程上下文里无法可靠地把 RTSS 脱离存活（经常被收走 → RTSS 起不来 / 卡死），
-// 而 BAT 用 `start "" /B` 就能稳定拉起。这里复用同一套做法（一次性重启，不带 BAT 的 11.5h 循环，避免叠加）。
-async function restartRtss(): Promise<void> {
-  const dir = await resolveRtssDir();
-  const exe = `${dir}\\RTSS.exe`;
-  // 1. 若家族在跑，先一次性结束整个家族（主程序 + 钩子加载器 64/32 + 编码服务 64/32），避免旧钩子/旧插件残留导致渲染错乱
-  if (await rtssFamilyAlive()) {
-    await shell.run('cmd', [
-      '/c',
-      'taskkill /F /IM RTSS.exe /IM RTSSHooksLoader64.exe /IM RTSSHooksLoader32.exe /IM EncoderServer64.exe /IM EncoderServer.exe',
-    ]);
-    // 轮询直到整个家族真正退出（最多 ~4 秒）
-    for (let i = 0; i < 40; i++) {
-      if (!(await rtssFamilyAlive())) break;
-      await new Promise<void>((r) => setTimeout(r, 100));
-    }
-  }
-  // 2. 脱离式启动主程序（与 BAT 的 `start "" /B` 一致；绝不用 Start-Process，会被宿主进程收走导致 RTSS 起不来）。
-  // 必须拆成多个参数：整行作为单个参数传会被 native 的 quote_windows_arg 转义内部引号，导致 cmd 解析错乱、弹窗“找不到 \\”。
-  // 后台常驻程序必须走 shell.hidden；shell.run 的同步语义会在命令结束后回收整个子进程树。
-  await shell.hidden(exe);
-  // 3. 轮询确认主程序已拉起（最多 ~8 秒）
-  for (let i = 0; i < 80; i++) {
-    if (await rtssRunning(250) && await rtssRunning()) break;
-    await new Promise<void>((r) => setTimeout(r, 100));
-  }
-  // 4. 设 CPU 亲和性 0xA0（核心 5/7），与 BAT 一致，稳定 overlay 渲染
-  try {
-    const names = ['RTSS', 'EncoderServer64', 'RTSSHooksLoader64'];
-    const identities = rtssValidatedProcessIdentities(await proc.identities(names), names);
-    if (identities) {
-      for (const identity of identities) {
-        try { await rtss.setAffinityExact(identity.pid, identity.processCreated, identity.path); }
-        catch { /* Optional affinity failure must not restart an already launched RTSS. */ }
-      }
-    }
-  } catch { /* Unknown identities do not authorize affinity writes or a shell fallback. */ }
-}
 export function monitorOn(layout?: string): Promise<boolean>;
 export function monitorOn(layout: string, distinguishUnknown: true): Promise<boolean | null>;
 export async function monitorOn(layout?: string, distinguishUnknown = false): Promise<boolean | null> {
@@ -4555,7 +4747,7 @@ function commitBootMirrorPreference(on: boolean, power: TaskPower, generation: n
   changeTask = (guarded: TaskPower) => toggleTask(BOOT_CONTROL_CENTER_TASK, on, guarded)): Promise<boolean> {
   return queueBootMirrorWrite(async () => {
     const guarded = guardBootMirrorPower(bindScheduledTaskPower(power), generation);
-    const { check, confirm, powerScope } = guarded;
+    const { check, confirm, powerScope, publicationRevision } = guarded;
     check();
     // The scheduler can change the task before its final confirmation fails.
     // Healing may use the saved preference again only after both sides agree.
@@ -4565,7 +4757,7 @@ function commitBootMirrorPreference(on: boolean, power: TaskPower, generation: n
     if (observed !== on) throw new Error('任务计划未达到请求状态');
     try {
       await updateSettings(settings => { check(); settings.startupDesired.bootControlCenter = observed; }, {},
-        { powerScope, check, confirm });
+        { powerScope, powerPublicationRevision: publicationRevision, check, confirm });
       await confirm();
     } catch (error) {
       throw new Error('任务已更改，但偏好未能保存：' + (error as Error).message);
@@ -4591,17 +4783,98 @@ export function healBootMirror(signal: AbortSignal): Promise<void> {
   }));
 }
 
-export async function readBootRtssState(): Promise<boolean> {
-  return taskExists(BOOT_RTSS_TASK);
-}
-
-export async function toggleBootRtss(on: boolean, power?: TaskPower): Promise<boolean> {
-  if (!on && power) {
-    if (!(await deleteTask(BOOT_RTSS_TASK, undefined, power, rtssPowerPublication(power))))
-      throw new Error('删除任务失败（可能需以管理员身份运行 YeManCC）');
-    return false;
+const rtssTaskDefinitions = ['unknown', 'missing', 'foreign', 'legacy', 'coordinated'] as const;
+type RtssTaskSlot = {definition: (typeof rtssTaskDefinitions)[number]; enabled: boolean};
+const rtssBootSlots = ['canonical', 'root'] as const;
+const rtssBootTaskPath = (slot: (typeof rtssBootSlots)[number]) => slot === 'canonical' ? taskPath(BOOT_RTSS_TASK) : BOOT_RTSS_TASK;
+const rtssTaskOwned = (slot: RtssTaskSlot) => slot.definition === 'legacy' || slot.definition === 'coordinated';
+const rtssTaskStateError = () => Error('无法确认 RTSS 开机任务状态，请刷新后重试');
+async function readRtssBootTasks(): Promise<Record<(typeof rtssBootSlots)[number], RtssTaskSlot>> {
+  const facts = await invoke<Record<(typeof rtssBootSlots)[number], RtssTaskSlot>>('bootTask.rtssState', {}, { timeoutMs: 3000 });
+  for (const key of rtssBootSlots) {
+    const slot = facts?.[key];
+    if (!slot || !rtssTaskDefinitions.includes(slot.definition) || typeof slot.enabled !== 'boolean' ||
+        (slot.enabled && !rtssTaskOwned(slot))) throw rtssTaskStateError();
   }
-  return toggleTask(BOOT_RTSS_TASK, on, power);
+  return facts;
+}
+async function confirmedRtssBootTasks(power: TaskPower) {
+  power.check();
+  const facts = await readRtssBootTasks();
+  power.check();
+  if (rtssBootSlots.some(key => facts[key].definition === 'unknown')) throw rtssTaskStateError();
+  return facts;
+}
+let rtssBootTaskWriteTail: Promise<unknown> = Promise.resolve();
+function queueRtssBootTaskWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const run = rtssBootTaskWriteTail.then(fn);
+  rtssBootTaskWriteTail = run.catch(() => {});
+  return run;
+}
+async function removeOwnedRtssBootTasks(power: TaskPower, beforeDelete?: () => Promise<unknown>,
+  verifyDefinition?: (path:string) => Promise<void>): Promise<number> {
+  const admission = taskShellAdmission(power.powerScope, power.publicationRevision);
+  let removed = 0;
+  for (const key of rtssBootSlots) {
+    if (!rtssTaskOwned((await confirmedRtssBootTasks(power))[key])) continue;
+    const path = rtssBootTaskPath(key);
+    if (beforeDelete) await beforeDelete();
+    if (verifyDefinition) await verifyDefinition(path);
+    await power.confirm();
+    // Re-read ownership after the asynchronous admission readback, rather than
+    // deleting all entries with the right name from the initial enumeration.
+    if (!rtssTaskOwned((await confirmedRtssBootTasks(power))[key])) continue;
+    const result = await shell.run('schtasks', ['/Delete','/TN',path,'/F'], 10000, undefined, admission);
+    if (result.exitCode !== 0) throw Error('删除任务失败（可能需以管理员身份运行 YeManCC）');
+    ++removed;
+    power.check();
+  }
+  const result = await confirmedRtssBootTasks(power);
+  if (rtssBootSlots.some(key => rtssTaskOwned(result[key]))) throw Error('RTSS 旧任务仍存在，请刷新后重试');
+  await power.confirm();
+  return removed;
+}
+export async function readBootRtssState(): Promise<boolean> {
+  const facts = await readRtssBootTasks();
+  if (rtssBootSlots.some(key => facts[key].enabled)) return true;
+  if (rtssBootSlots.some(key => facts[key].definition === 'unknown')) throw rtssTaskStateError();
+  return false;
+}
+export async function toggleBootRtss(on: boolean, submitted = captureTaskBatchPower()): Promise<boolean> {
+  const power = bindScheduledTaskPower(submitted);
+  return queueRtssBootTaskWrite(async () => {
+    if (!on) {
+      await removeOwnedRtssBootTasks(power);
+      return false;
+    }
+    let facts = await confirmedRtssBootTasks(power);
+    if (rtssBootSlots.some(key => facts[key].definition === 'legacy')) {
+      await power.confirm();
+      await invoke('bootTask.rtssMigrate', {powerScope:power.powerScope,powerPublicationRevision:rtssPowerPublication(power)}, {timeoutMs:15000});
+      facts = await confirmedRtssBootTasks(power);
+      if (rtssBootSlots.some(key => facts[key].definition === 'legacy')) throw Error('旧 RTSS 任务未能安全迁移，未启用');
+    }
+    if (!rtssBootSlots.some(key => facts[key].enabled)) {
+      await power.confirm();
+      facts = await confirmedRtssBootTasks(power);
+      if (rtssBootSlots.some(key => facts[key].definition === 'legacy')) throw Error('发现未迁移的旧 RTSS 任务，未启用');
+      const existing = rtssBootSlots.find(key => facts[key].definition === 'coordinated');
+      if (rtssBootSlots.some(key => facts[key].enabled)) {
+        // Another owner already enabled a confirmed coordinated task.
+      } else if (existing) {
+        const reply = await shell.run('schtasks', ['/Change','/TN',rtssBootTaskPath(existing),'/ENABLE'], 10000, undefined,
+          taskShellAdmission(power.powerScope, power.publicationRevision));
+        if (reply.exitCode !== 0) throw Error('启用 RTSS 任务失败');
+      } else if (facts.canonical.definition !== 'missing' || await invoke<boolean>('bootTask.rtssCreate',
+        {powerScope:power.powerScope,powerPublicationRevision:rtssPowerPublication(power)}, {timeoutMs:15000}) !== true)
+        throw Error('创建 RTSS 任务失败，未替换同名任务');
+    }
+    const result = await confirmedRtssBootTasks(power);
+    if (!rtssBootSlots.some(key => result[key].definition === 'coordinated' && result[key].enabled))
+      throw Error('未确认已启用 RTSS 任务，请检查是否禁用了登录触发器');
+    await power.confirm();
+    return true;
+  });
 }
 
 // Joyxoff：HKCU\...\Run

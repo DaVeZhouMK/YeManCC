@@ -169,7 +169,7 @@ export class MirrorClient {
   private wallpaperDeadline: null | {socket:WebSocket;runId:string;seq:number;appId?:string;timer:ReturnType<typeof setTimeout>;probeAtSend?:string;proven:boolean;retried:boolean} = null;
   private wallpaperRetry: ((seq:number)=>void)|null=null;
   private retryingWallpaper=false;
-  private pending: null | { id: string; timer: ReturnType<typeof setTimeout>; resolve: (value: unknown) => void; reject: (error: Error) => void; performanceGeneration?:number; tdp?:PendingTdp } = null;
+  private pending: null | { id: string; timer: ReturnType<typeof setTimeout>; resolve: (value: unknown) => void; reject: (error: Error) => void; performanceGeneration?:number; frameEdit?:{generation:number;identity:string}; tdp?:PendingTdp } = null;
   private probe: null | {id:string;started:number;awaitingNative?:boolean;timer:ReturnType<typeof setTimeout>;resolve:(value:ConnectionTestResult)=>void;reject:(error:Error)=>void} = null;
   private operationError: null | { notice:string;runId:string;generation:number;identity:string } = null;
   private listeners = new Map<(state: ClientState) => void, {when?: () => boolean; skipDisplayRefresh?: boolean}>();
@@ -852,8 +852,10 @@ export class MirrorClient {
         const snapshot=this.state.snapshot;
         // The same socket can already show a new power generation. Retain the
         // actual outcome for the caller, but do not apply its feedback to that view.
-        const current=pending.performanceGeneration===undefined||pending.performanceGeneration===snapshot?.generation;
-        this.operationError=current&&error&&snapshot?{notice:error,runId:boot.runId,generation:snapshot.generation,identity:snapshot.game?.identity??''}:null;
+        const current=(pending.performanceGeneration===undefined||pending.performanceGeneration===snapshot?.generation) &&
+          (!pending.frameEdit || pending.frameEdit.generation===snapshot?.generation && pending.frameEdit.identity===(snapshot.game?.identity??''));
+        const unconfirmed=error??(pending.frameEdit && message.result?.pending===true ? message.notice : null);
+        this.operationError=current&&unconfirmed&&snapshot?{notice:unconfirmed,runId:boot.runId,generation:snapshot.generation,identity:snapshot.game?.identity??''}:null;
         this.publish(current?{busy:false,notice:message.ok?(message.notice??''):error}:{busy:false});
         if (message.ok) pending.resolve(message.result); else pending.reject(new Error(message.error ?? '操作失败'));
         if(pending.tdp){
@@ -917,6 +919,8 @@ export class MirrorClient {
     const request = { command, args: structuredClone(args), id, clientId:this.deps.clientId, sequence, runId: snap.runId, generation: snap.generation,
       revision: snap.revision, identity: command === 'game.setField' ? snap.game!.identity : (command === 'frame.setField'||command === 'performance.setControls') ? snap.game?.identity??'' : command === 'global.setField' ? '' : undefined };
     return new Promise((resolve, reject) => {
+      // A frame edit may need exclusion reconciliation (10 s) followed by the
+      // profile helper (4 s). Do not treat a slow receipt as a retry instruction.
       const timer = this.deps.schedule(() => {
         if (this.pending?.id !== id) return;
         const expired=this.pending,current=this.state.snapshot;
@@ -934,8 +938,8 @@ export class MirrorClient {
         reject(new Error('操作结果未确认'));
         if(expired.tdp)this.noteTdp(expired.tdp,'reply-timeout');
         this.syncSnapshotDemand(true);
-      }, command==='audioOptimization.setEnabled'?40000:speedRequest ? 2000 : (command === 'game.setField' && args.field === 'losslessScaling' || command === 'monitor.setEnabled') ? (command === 'monitor.setEnabled' ? 30000 : 18000) : (command==='performance.setControls'||command==='game.setField'&&args.field==='profile')?15000:4000);
-      const ownedPending:NonNullable<MirrorClient['pending']>={id,timer,resolve,reject,performanceGeneration:command==='performance.setControls'?snap.generation:undefined}; this.pending=ownedPending; this.publish({ busy: true, notice:speedRequest?'游戏变速正在处理，等待执行结果（最多 2 秒）':command==='game.setField'&&args.field==='losslessScaling'?'LosslessScaling 正在处理；等待配置与程序状态确认，最长 15 秒，不自动重复操作':this.state.notice });
+      }, command==='audioOptimization.setEnabled'?40000:speedRequest ? 2000 : (command === 'game.setField' && args.field === 'losslessScaling' || command === 'monitor.setEnabled') ? (command === 'monitor.setEnabled' ? 30000 : 18000) : (command==='performance.setControls'||command==='game.setField'&&args.field==='profile')?15000:command==='frame.setField'?18000:4000);
+      const ownedPending:NonNullable<MirrorClient['pending']>={id,timer,resolve,reject,performanceGeneration:command==='performance.setControls'?snap.generation:undefined,frameEdit:command==='frame.setField'?{generation:snap.generation,identity:snap.game?.identity??''}:undefined}; this.pending=ownedPending; this.publish({ busy: true, notice:speedRequest?'游戏变速正在处理，等待执行结果（最多 2 秒）':command==='game.setField'&&args.field==='losslessScaling'?'LosslessScaling 正在处理；等待配置与程序状态确认，最长 15 秒，不自动重复操作':this.state.notice });
       // Busy listeners may synchronously hide Content or replace the broker.
       // Fence both the first send and later failure/timeout work to this lease.
       if(this.pending!==ownedPending||!ownsTransport()){

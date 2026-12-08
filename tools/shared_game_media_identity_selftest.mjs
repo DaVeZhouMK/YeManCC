@@ -1,10 +1,67 @@
-import fs from'node:fs';import path from'node:path';import{createRequire}from'node:module';import{strict as assert}from'node:assert';
-const project=path.resolve(import.meta.dirname,'..'),out=process.argv[2];if(!out)throw Error('output required');const require=createRequire(project+'/package.json'),{build}=require('esbuild');
-await build({entryPoints:[project+'/src/bridge/steamMediaSource.ts'],bundle:true,platform:'node',format:'esm',outfile:out+'/identity-production-r14.mjs',plugins:[{name:'identity-port-only',setup(build){build.onResolve({filter:/^\.\/ipc$/},args=>args.importer.replaceAll('\\','/').endsWith('/src/bridge/steamMediaSource.ts')?{path:'ipc',namespace:'fixture'}:null);build.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const invoke=(...args)=>globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke(...args);',loader:'js'}));}}]});
-const api=await import('file:///'+(out+'/identity-production-r14.mjs').replaceAll('\\','/'));let checks=0;const same=(a,b,label)=>{checks++;assert.deepEqual(a,b,label);};const game={pid:123,processCreated:'birth',path:'G:/Games/game.exe',title:'Dota 2',name:'Dota 2'};
-let calls=[];globalThis.__MEDIA_IDENTITY_FIXTURE__={invoke:async(command,args)=>{calls.push({command,args});assert.equal(command,'gameMedia.identity','identity preview performs only local lookup');return {appId:570,verified:false};}};
-let target=await api.resolveSteamWallpaperIdentity(game);same(target.appId,0,'an unverified numeric/title hint never grants a canonical ID');same(target.executable,game.path,'exact file remains queued target');same(calls.length,1,'one local read, no external worker/search');
-calls=[];globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke=async(command,args)=>{calls.push({command,args});return {appId:570,name:'Dota 2',verified:true};};target=await api.resolveSteamWallpaperIdentity(game);same(target.appId,570,'verified persistent file identity reused');same(target.verified,true,'confirmed flag preserved');same(calls.map(call=>call.command),['gameMedia.identity'],'no bind/write on local resolution');
-let finish;const pending=new Promise(resolve=>finish=resolve);calls=[];globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke=async(command,args)=>{calls.push({command,args});return pending;};const a=api.resolveSteamWallpaperIdentity(game),b=api.resolveSteamWallpaperIdentity({...game,path:'g:/games/GAME.EXE'});finish({appId:570,name:'Dota 2',verified:true});const [first,second]=await Promise.all([a,b]);same(calls.length,1,'concurrent consumers share local identity read');same(first.appId,second.appId,'one confirmed result');
-globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke=async()=>{throw Error('local cache unavailable');};target=await api.resolveSteamWallpaperIdentity(game);same(target.appId,0,'cache error leaves file unresolved, no title guess');
-const result={ok:true,checks,scope:'unmodified production identity resolver; only local IPC mocked; no title mapping, external worker or persistent bind on this path'};fs.writeFileSync(out+'/identity-resolver-r14-results.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result));
+import path from 'node:path';
+import {createRequire} from 'node:module';
+import {strict as assert} from 'node:assert';
+
+if(process.argv.length!==2)throw Error('This fixture emits its receipt on stdout only');
+const project=path.resolve(import.meta.dirname,'..');
+const {build}=createRequire(project+'/package.json')('esbuild');
+const source=path.join(project,'src/bridge/steamMediaSource.ts');
+const imports=specifier=>specifier.replaceAll('\\','/');
+const {outputFiles}=await build({entryPoints:[source],bundle:true,write:false,platform:'node',format:'esm',
+ alias:{'@':path.join(project,'src')},banner:{js:`import {createRequire as fixtureRequire} from 'node:module';const require=fixtureRequire(${JSON.stringify(project+'/package.json')});`},
+ plugins:[{name:'identity-ports',setup(build){
+  build.onResolve({filter:/^\.\/(ipc|powerLifecycleState)$/},args=>imports(args.importer)===imports(source)?{path:args.path,namespace:'identity-fixture'}:null);
+  build.onLoad({filter:/.*/,namespace:'identity-fixture'},args=>({contents:args.path==='./ipc'
+    ?'export const invoke=(...args)=>globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke(...args);export const IpcRemoteError=globalThis.__MEDIA_IDENTITY_FIXTURE__.IpcRemoteError;'
+    :`export {sharedPowerWriteScope,sharedPowerOperationKey} from ${JSON.stringify(imports(path.join(project,'src/bridge/powerLifecycleState.ts')))};export const getSharedPowerLifecycle=()=>globalThis.__MEDIA_IDENTITY_FIXTURE__.power;`,loader:'js',resolveDir:project}));
+ }}]});
+class IpcRemoteError extends Error{}
+const state=globalThis.__MEDIA_IDENTITY_FIXTURE__={power:null,IpcRemoteError,invoke:undefined};
+const api=await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
+let checks=0;
+const same=(a,b,label)=>{checks++;assert.deepEqual(a,b,label);};
+const rejects=async(promise,matcher)=>{checks++;await assert.rejects(promise,matcher);};
+const game={pid:123,processCreated:'birth',path:'G:/Games/game.exe',title:'Dota 2',name:'Dota 2'};
+const verified={appId:570,name:'Dota 2',verified:true};
+let calls=[];
+state.invoke=async(command,args)=>{calls.push({command,args});return {appId:570,verified:false};};
+let target=await api.resolveSteamWallpaperIdentity(game);
+same(target.appId,0,'an unverified numeric/title hint never grants a canonical ID');
+same(target.executable,game.path,'exact file remains queued target');
+same(calls.map(row=>row.command),['gameMedia.identity'],'one local read');
+calls=[];state.invoke=async(command,args)=>{calls.push({command,args});return verified;};
+target=await api.resolveSteamWallpaperIdentity(game);
+same([target.appId,target.verified],[570,true],'verified persistent file identity reused');
+same(calls.map(row=>row.command),['gameMedia.identity'],'no bind/write on local resolution');
+const held=()=>{let finish;const promise=new Promise(resolve=>finish=resolve);return {finish,promise};};
+const initial=held();calls=[];state.invoke=async(command,args)=>{calls.push({command,args});return initial.promise;};
+const a=api.resolveSteamWallpaperIdentity(game),b=api.resolveSteamWallpaperIdentity({...game,path:'g:/games/GAME.EXE'});
+initial.finish(verified);const [first,second]=await Promise.all([a,b]);
+same(calls.length,1,'concurrent consumers share local identity read');same(first.appId,second.appId,'one confirmed result');
+state.invoke=async()=>{throw Error('local cache unavailable');};
+same((await api.resolveSteamWallpaperIdentity(game)).appId,0,'ordinary cache error still leaves file unresolved');
+const ready={generation:7,suspendSerial:2,observedNotificationSequence:3,admissionRevision:10,phase:'ready',hardwareWritesAllowed:true};
+const options=[];const pending=[];
+state.power=ready;
+state.invoke=(command,args,optionsArg)=>{options.push({command,args,optionsArg});const next=held();pending.push(next);return next.promise;};
+const stale=rejects(api.resolveSteamWallpaperIdentity(game),{name:'Error',message:'media-power-transition'});
+state.power={...ready,admissionRevision:11};
+const fresh=api.resolveSteamWallpaperIdentity(game),joined=api.resolveSteamWallpaperIdentity(game);
+same(pending.length,2,'renderer withdrawal with unchanged wire scope splits flights, successor still coalesces');
+same(options.map(x=>x.args.powerScope),[[7,2,3],[7,2,3]],'both reads carry exact native scope');
+pending[0].finish(verified);await stale;
+const afterStale=api.resolveSteamWallpaperIdentity(game);
+same(pending.length,2,'retired completion cannot erase the current flight');
+pending[1].finish({...verified,appId:571});
+same((await Promise.all([fresh,joined,afterStale])).map(value=>value.appId),[571,571,571],'only fresh identity is published');
+state.power={...ready,phase:'suspending',hardwareWritesAllowed:false};
+await rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});
+same(pending.length,2,'denied public state submits no IPC');
+state.power=ready;
+state.invoke=async()=>{throw new IpcRemoteError('media-power-transition');};
+await rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});
+const controller=new AbortController();const abort=held();state.invoke=()=>abort.promise;
+const cancelled=rejects(api.resolveSteamWallpaperIdentity(game,controller.signal),{name:'AbortError'});
+controller.abort();abort.finish(verified);await cancelled;
+const result={ok:true,checks,scope:'production identity resolver and power-scope helpers; injected IPC and public state; no worker or persistent bind',diskBundles:0};
+console.log(JSON.stringify(result));

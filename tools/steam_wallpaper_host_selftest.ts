@@ -1069,6 +1069,26 @@ await run('a fresh admitted notice can recover an exhausted hidden transport rea
   }finally{f.host.stop();(globalThis as any).window=previous;}
  }
 });
+await run('shortcut wire keeps its original notification sequence across a held read',async()=>{
+ let fact={phase:'ready',generation:9,known:true,hardwareWritesAllowed:true,notificationPending:false,
+  suspendSerial:1,observedNotificationSequence:21,publicationRevision:21};
+ const listeners=new Map<string,(value:unknown)=>void>();
+ const shared=createSharedPowerLifecycleSource({read:async()=>({...fact}),listen(name,fn){listeners.set(name,fn);return()=>{listeners.delete(name);};}});
+ let release!:(row:any)=>void;let reads=0;
+ const fresh={executable:'G:/Games/current.exe',name:'Current shortcut',shortcutAppId:'4131894616',steamAccount:'17'};
+ const f=fixture({nativePower:true,shortcutRead:async()=>++reads===1?new Promise(resolve=>{release=resolve;}):fresh},shared);
+ try{
+  await settle();f.context('4131894616',1,true);await settle();
+  same(f.calls.filter(c=>c.command==='gameMedia.shortcut').map(c=>c.args.powerScope),[[9,1,21]],'first selection supplies its original Ready stamp');
+  fact={...fact,observedNotificationSequence:22,publicationRevision:22};
+  listeners.get('power.lifecycleChanged')?.({...fact});await settle();
+  release({...fresh,executable:'G:/Games/retired.exe'});await settle();
+  same(f.calls.filter(c=>c.command==='lookup').length,0,'retired shortcut reply cannot query playback');
+  f.context('4131894616',2,true);await settle();
+  same(f.calls.filter(c=>c.command==='gameMedia.shortcut').map(c=>c.args.powerScope),[[9,1,21],[9,1,22]],'fresh context stamps its successor notification');
+  same(f.calls.filter(c=>c.command==='lookup').map(c=>c.target.executable),['G:/Games/current.exe'],'only the new account lookup reaches playback');
+ }finally{f.host.stop();}
+});
 await run('same-scope confirmed Ready resumes an exhausted hidden read',async()=>{
  for(const mode of ['recover','off','suspend','veto'] as const){
   let fact={phase:'ready',generation:9,known:true,hardwareWritesAllowed:true,notificationPending:false,

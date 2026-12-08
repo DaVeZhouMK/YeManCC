@@ -10,7 +10,8 @@ function pick(source, from, to) {
   return source.slice(start, end).replace(/^export /gm, '');
 }
 const ui = read('src/bridge/uiSettings.ts'), view = read('src/views/SettingsView.vue'), app = read('src/App.vue');
-const dynamic = read('src/bridge/dynamicBackground.ts');
+const dynamic = process.env.YMCC_DYNAMIC_BACKGROUND_TEST_BEFORE
+  ? fs.readFileSync(process.env.YMCC_DYNAMIC_BACKGROUND_TEST_BEFORE, 'utf8') : read('src/bridge/dynamicBackground.ts');
 const { code } = transformSync([
   pick(ui, 'type DynamicBackgroundWritePower', 'export function setUiWallpaperPosition'),
   pick(view, 'const dynamicToggleBusy', 'const videoBatteryPauseBusy'),
@@ -107,4 +108,47 @@ function fixture(enabled = false) {
   f.result.resolve({ state: { url: 'fixture' } });
   assert.equal((await pending).state.url, 'fixture');
 }
-console.log('DYNAMIC_BACKGROUND_POWER_OK scenarios=7 ports=memory');
+const impl = transformSync(pick(dynamic, 'async function refreshDynamicBackgroundImpl', 'export async function readDynamicBackgroundOriginal'), { loader: 'ts' }).code;
+for (const [reason, shouldIdentify] of [['media-power-transition', false], ['media-lookup-power-revoked', false], ['cache-unavailable', true]]) {
+  const f = fixture(true), game = { pid: 9, processCreated: 'p', path: 'game.exe' };
+  let identifications = 0;
+  Object.assign(f.c, {
+    gameMediaRevisions: { capture: () => 1 }, fallbackWire: () => ({}),
+    sharedGameMedia: {}, resolveSteamWallpaperIdentity: undefined,
+  });
+  // Use a single realm for the production Error checks and the Native-port substitutes.
+  f.c.reason = reason;
+  f.c.recordIdentity = () => { ++identifications; };
+  vm.runInNewContext(impl + '\nsharedGameMedia.lookup = async () => {throw Error(reason);};\nresolveSteamWallpaperIdentity = async () => {recordIdentity(); throw Error("media-power-transition");};', f.c);
+  assert.equal(await f.c.refreshDynamicBackground(game), null);
+  assert.equal(identifications, Number(shouldIdentify));
+}
+for (const mode of ['retired-receipt','native-denied','active-preview','preview-deferred']) {
+  const f = fixture(true), game = {pid:9, processCreated:'p', path:'game.exe'};
+  const actions=[];
+  const video={ready:true,key:'steam-555',appId:555,bindingRevision:2,localUrl:'fixture-preview',staticReady:true,dynamicReady:true,asset:{kind:'video'}};
+  Object.assign(f.c, {
+    mode,video,record:cmd=>actions.push(cmd),gameMediaRevisions:{capture:()=>1},fallbackWire:()=>({}),
+    hasWallpaperBinding:entry=>entry?.ready===true,usableBackgroundEntry:entry=>!!entry?.localUrl,
+    backgroundEntryUrl:entry=>entry.localUrl,backgroundReadAdmitted:()=>true,validateGameTarget:async()=>game,
+    sharedPowerWriteScope:()=>[4,2,12],resolveSteamWallpaperIdentity:async()=>({appId:555,verified:true,executable:'game.exe'}),
+    sharedGameMedia:{lookup:async()=>{actions.push('lookup');return null;},ensure:async()=>actions.push('ensure')},
+  });
+  vm.runInNewContext(impl+`
+    async function invoke(command,args){
+      record(command);
+      if(mode==='native-denied')throw Error('media-power-superseded');
+      if(mode==='retired-receipt')return {...video,preparationRetired:true};
+      if(mode==='preview-deferred')return {...video,localUrl:undefined,mediaPlaybackDeferred:true};
+      return video;
+    }
+  `, f.c);
+  const result=await f.c.refreshDynamicBackground(game);
+  if(mode==='active-preview')assert.equal(result.state.url,'fixture-preview');
+  else assert.equal(result,null,mode);
+  assert.deepEqual(actions.slice(0,2),['lookup','gameMedia.legacy']);
+  if(mode==='retired-receipt'||mode==='native-denied')assert.deepEqual(actions.slice(2),[],mode);
+  if(mode==='preview-deferred')assert(actions.includes('ensure'));
+  assert.equal(f.eventsOf('dynamic-background:loaded').length,Number(mode==='active-preview'));
+}
+console.log('DYNAMIC_BACKGROUND_POWER_OK scenarios=14 ports=memory');

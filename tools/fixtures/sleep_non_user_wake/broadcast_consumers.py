@@ -275,7 +275,59 @@ int main(int argc,char** argv){
  auto check=[&](bool ok,const char* text){++assertions;require(ok,text);};
  try{
   reset(false);platformAoAc=false;faultHit=false;fault.clear();visits.clear();
-  if(selected=="display-only-no-power-transition"){
+  if(selected=="receipt-time-provenance"){
+   const auto checkReceipt=[&](const ymcc::sleeppower::Dispatch::Receipt& received,const char* source){
+    const json* fact=nullptr;
+    for(const auto& [event,data]:facts)
+     if(event=="power-broadcast"&&data.value("receiptSequence",0ULL)==received.sequence){
+      check(!fact,"one fact per consumed power receipt");fact=&data;
+     }
+    check(fact&&fact->value("receiptSource",std::string{})==source&&
+        fact->value("receiptTickMs",0ULL)==received.tick,"power journal lost receipt provenance");
+    check(fact->contains("receiptFileTime100ns")&&fact->at("receiptFileTime100ns").get<ULONGLONG>()==received.fileTime100ns,
+        "power journal lost or fabricated its original receipt FILETIME");
+   };
+   const auto nativeAt=nowFile+997;nowFile=nativeAt;
+   check(suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr)==ERROR_SUCCESS,"original native callback reached");
+   const auto suspend=g_sleepPowerDispatch.latestSleepBoundary();
+   check(suspend&&suspend.callback&&suspend.fileTime100ns==nativeAt,"native dispatch captured exact FILETIME");
+   at(nowTick+1500);
+   broadcast(g_hwnd,kSleepPowerForwardMessage,suspend.type,static_cast<LPARAM>(suspend.sequence));
+   checkReceipt(suspend,"callback");
+   check(fixtureSteamPrepareBoundary==nativeAt&&nativeAt<nowFile&&suspendQueued==1,
+       "Steam witness and journal share one receipt; delayed delivery did not replace it");
+   at(nowTick+1000);const auto windowAt=nowFile;
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
+   const auto latest=g_sleepPowerDispatch.observedSequence();
+   checkReceipt({latest,nowTick,PBT_APMRESUMECRITICAL,false,windowAt},"window");
+
+   at(nowTick+1000);nowFile+=313;
+   const auto refusedAt=nowFile;
+   notificationPostSucceeds=false;
+   check(suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr)==ERROR_SUCCESS,"failed post left an ingress debt");
+   notificationPostSucceeds=true;
+   at(nowTick+1800);
+   const auto pending=g_sleepPowerDispatch.pendingReplay();
+   check(pending&&pending.callback&&pending.fileTime100ns==refusedAt&&pending.sequence>latest,
+       "failed post kept the original receipt available for replay");
+   broadcast(g_hwnd,kSleepPowerForwardMessage,pending.type,static_cast<LPARAM>(pending.sequence));
+   broadcast(g_hwnd,kSleepPowerForwardMessage,pending.type,static_cast<LPARAM>(pending.sequence));
+   checkReceipt(pending,"callback");
+   check(fixtureSteamPrepareBoundary==refusedAt&&g_sleepPowerDispatch.snapshot().value("failedPosts",0U)==1,
+       "redelivery kept one historical receipt and did not recapture Steam preparation time");
+   at(nowTick+1000);
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
+
+   at(nowTick+1000);
+   ymcc::sleeppower::Dispatch::Receipt unknown;
+   check(g_sleepPowerDispatch.callback(PBT_APMSUSPEND,nowTick,[&](const auto& v){unknown=v;return true;},0),
+       "unknown-time control queued an actual Dispatcher receipt");
+   at(nowTick+1000);
+   broadcast(g_hwnd,kSleepPowerForwardMessage,unknown.type,static_cast<LPARAM>(unknown.sequence));
+   checkReceipt(unknown,"callback");
+   check(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend()&&!requestCount,
+       "receipt diagnostics do not create or hold any automatic sleep request");
+  }else if(selected=="display-only-no-power-transition"){
    const auto originalGeneration=currentPowerGeneration();
    const auto originalSerial=g_sharedPowerSuspendSerial.load();
    const auto setting=[&](const GUID& guid,DWORD state){
@@ -720,13 +772,15 @@ int main(int argc,char** argv){
          "the following critical wake keeps the original Steam and shared recovery paths reachable");
    check(fixtureWakeReadbackHints==hints+1,
          "critical-only resume asks the common owner to look for original Kernel-Power records");
-   g_sgRetryEntryFailure=false;
+   g_sgRetryEntryFailure=true;
    at(nowTick+2000);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPEND,0);
    check(g_sgSleepQueryOwnsGeneration&&currentPowerGeneration()==suspendGeneration+1,
          "a later unconfirmed query owns a new generation");
    at(nowTick+10);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPENDFAILED,0);
    check(abortCount==aborts+1&&g_powerLifecycle==PowerLifecycle::Ready&&fixtureQueryTimeoutStops==1,
-         "an owned query still cancels to Ready and retires the unconfirmed timeout observation");
+         "an owned query without a button cancels to Ready even with entry repair enabled");
+   check(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+         "the original broadcast queued automatic sleep without an original button");
   }else throw std::runtime_error("unknown exact scenario");
   std::cout<<json{{"scenario",selected},{"assertions",assertions},{"faultHit",faultHit},{"visits",visits},{"completeActualBroadcast",selected.rfind("common-",0)!=0},{"completeActualCommonEntry",true},{"queueCalls",fixtureWakeQueueCalls},{"queueGeneration",fixtureWakeQueueGeneration},{"queueKind",fixtureWakeQueueKind},{"lifecycle",static_cast<int>(g_powerLifecycle.load())},{"frozen",frozen},{"osSleepDeviceOrUserProcesses",false}}.dump()<<'\n';return 0;
  }catch(const std::exception& e){std::cout<<json{{"scenario",selected},{"assertions",assertions},{"failed",e.what()},{"faultHit",faultHit},{"suspendQueued",suspendQueued},{"sensorCancels",fixtureSensorCancels},{"sensorPosts",fixtureSensorPosts},{"sensorBindings",fixtureSensorBindings},{"sensorResets",fixtureSensorResets},{"recordCalls",fixtureActualRecordCalls},{"monitorArmed",g_monitorEntryFailureTimerArmed},{"classificationGeneration",g_sgResumeClassification.generation.load()},{"queueCalls",fixtureWakeQueueCalls},{"queueGeneration",fixtureWakeQueueGeneration},{"lifecycle",static_cast<int>(g_powerLifecycle.load())},{"frozen",frozen},{"nativeQueueSize",g_sgWorkQ.size()},{"nativeWakeRevision",g_sgWorkWakeRevision},{"explicitWakeGeneration",g_sgLastQueuedGameWake.generation},{"pauseFence",g_sgLastQueuedGameWake.wakeManualPauseFence},{"visits",visits},{"power",g_sleepPowerDispatch.snapshot()}}.dump()<<'\n';return 1;}

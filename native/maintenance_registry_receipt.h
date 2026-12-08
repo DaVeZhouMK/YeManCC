@@ -86,6 +86,16 @@ inline std::wstring installedMaintenanceImage(const wchar_t* name) {
     return ordinaryParents(std::filesystem::path(file)) && updaterecovery::secureDirectory(bin,false,true) && protectedReceipt(file,true) ? file : std::wstring{};
 }
 inline std::wstring installedUninstaller() { return installedMaintenanceImage(L"YeManCC-Uninstall.exe"); }
+// The invoking owner retains the exact coordinator publication. File/ACL
+// checks may block, so recheck immediately before handing off to the shell.
+// A submitted independent maintenance process is not ours to kill or retry.
+template<class Current,class Resolve,class Submit>
+bool submitInstalledUninstall(Current&& current,Resolve&& resolve,Submit&& submit) {
+    if(!current())return false;
+    const auto file=resolve();
+    if(file.empty()||!current())return false;
+    return submit(file);
+}
 inline bool saveReceipt(const std::wstring& path, const Image& old, const Json& receipt) {
     const auto staged = path + L".tmp-" + suffix();
     const auto text = receipt.dump();

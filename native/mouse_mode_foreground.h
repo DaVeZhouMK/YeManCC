@@ -102,7 +102,7 @@ class ForegroundObserver {
   }
   // Window/root/class are not process identity and can change within one lease.
   const HWND root=GetAncestor(h,GA_ROOT);wchar_t cls[128]{};GetClassNameW(root?root:h,cls,128);
-  c.created=image_->created;c.identityKnown=true;c.foregroundImage=image_->utf8;c.foregroundClass=foregroundUtf8(cls);
+  c.created=image_->created;c.identityKnown=true;c.foregroundImage.share({image_,&image_->utf8});c.foregroundClass=foregroundUtf8(cls);
   const auto surface=classifyDesktopSurface(image_->image,windows_);
   c.desktop=surface!=DesktopSurface::Other;
   c.explorer=surface==DesktopSurface::Explorer;

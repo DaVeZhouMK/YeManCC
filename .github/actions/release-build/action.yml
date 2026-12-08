@@ -123,7 +123,7 @@ runs:
       # Only provision the disposable hosted runner. No tracked source is edited.
       $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
       $locations = @(& $locator -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-      if ($LASTEXITCODE -ne 0) { throw "Installed MSVC toolchain discovery failed: $LASTEXITCODE" }
+      if ($LASTEXITCODE -ne 0) { throw 'Installed MSVC toolchain discovery failed.' }
       $installation = $locations | Select-Object -First 1
       if (-not $installation) { throw 'No VS 2022 x86/x64 MSVC toolchain was found.' }
       $actualRoot = Join-Path $installation 'VC\Auxiliary\Build'
@@ -144,7 +144,7 @@ runs:
       }
       $probe = Join-Path $env:RUNNER_TEMP 'probe-yemancc-x86.cmd'
       $entry32 = Join-Path $legacyRoot 'vcvars32.bat'
-      [IO.File]::WriteAllText($probe, "@echo off`r`ncall `"$entry32`"`r`nif errorlevel 1 exit /b 1`r`nif /i not `"%VSCMD_ARG_TGT_ARCH%`"==`"x86`" exit /b 2`r`nwhere cl.exe`r`nexit /b %errorlevel%`r`n", [Text.Encoding]::ASCII)
+      [IO.File]::WriteAllText($probe, "@echo off`r`ncall `"$entry32`" -vcvars_ver=14.44`r`nif errorlevel 1 exit /b 1`r`nif /i not `"%VSCMD_ARG_TGT_ARCH%`"==`"x86`" exit /b 2`r`nif not `"%VCToolsVersion:~0,6%`"==`"14.44.`" exit /b 3`r`nwhere cl.exe`r`nexit /b %errorlevel%`r`n", [Text.Encoding]::ASCII)
       & $env:ComSpec /d /c $probe
       if ($LASTEXITCODE -ne 0) { throw 'Frozen-source x86 MSVC entrypoint probe failed.' }
       git diff --exit-code
@@ -154,139 +154,13 @@ runs:
   - name: Activate x64 compiler and Windows SDK
     shell: pwsh
     run: |
-      $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-      $locations = @(& $locator -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-      if ($LASTEXITCODE -ne 0) { throw 'MSVC x64 discovery failed' }
-      $installation = $locations | Select-Object -First 1
-      if (!$installation) { throw 'MSVC x64 toolchain is missing' }
-      $entry = Join-Path $installation 'VC/Auxiliary/Build/vcvars64.bat'
-      $batch = Join-Path $env:RUNNER_TEMP 'ymcc-x64-environment.cmd'
-      # MSVC 14.52 ICEs on the frozen main.cpp; match the local VS 2022 quick export.
-      [IO.File]::WriteAllText($batch, "@echo off`r`ncall `"$entry`" -vcvars_ver=14.44 >nul`r`nif errorlevel 1 exit /b 1`r`nset`r`n", [Text.Encoding]::ASCII)
-      $rows = & cmd.exe /d /c $batch
-      if ($LASTEXITCODE -ne 0) { throw 'MSVC x64 environment failed' }
-      $toolset = $rows | Where-Object { $_ -match '^VCToolsVersion=14\.44\.[0-9]+$' } | Select-Object -First 1
-      if (!$toolset) { throw 'Release requires MSVC 14.44 as used by the local export.' }
-      Write-Output $toolset
-      foreach ($row in $rows) {
-        $i = $row.IndexOf('=')
-        if ($i -le 0) { continue }
-        $name = $row.Substring(0, $i)
-        if ($name -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VCToolsVersion|WindowsSdkDir|WindowsSDKVersion|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH)$') { $row | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
-      }
-      'Platform=' | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-  - name: Install dependencies
-    if: ${{ inputs.check-only != 'true' }}
-    run: |
-      pnpm install --frozen-lockfile
-      if ($LASTEXITCODE -ne 0) { throw 'Locked dependency restore failed.' }
-    shell: pwsh
-  - name: Generate version sources
+      $msvc = & tools/enter-release-msvc.ps1 -EvidenceDir $env:RUNNER_TEMP -GitHubEnvFile $env:GITHUB_ENV
+      $msvc | ConvertTo-Json | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'release-msvc.json')
+  - name: Restore locked dependencies, generate version, verify Fan and type check
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh
     run: |
-      node scripts/write-version.mjs
-      if ($LASTEXITCODE -ne 0) { throw 'Version source generation failed.' }
-  - name: Verify that the Fan wake and first-click fixes carried forward
-    if: ${{ inputs.check-only != 'true' }}
-    shell: pwsh
-    env:
-      YMCC_FAN_AUTO_APP_SOURCE: ${{ github.workspace }}/src/App.vue
-      YMCC_FAN_AUTO_CASE: FAN-PUBLIC-RETRY
-      YMCC_FAN_NATIVE_WAIT_CASE: pending native state disappears temporarily
-    run: |
-      foreach ($name in @('fan_boot_autostart_sim', 'fan_native_manual_wait_selftest', 'fan_cold_open_admission_selftest', 'fan_resume_continuous_recovery_selftest', 'fan_duplicate_wake_replay_selftest')) {
-        $bundle = Join-Path $env:RUNNER_TEMP "release-$name.mjs"
-        node node_modules/esbuild/bin/esbuild "tools/$name.ts" --bundle --platform=node --format=esm --alias:@=./src "--outfile=$bundle"
-        if ($LASTEXITCODE -ne 0) { throw "Fan release check could not bundle $name" }
-        if ($name -eq 'fan_resume_continuous_recovery_selftest') {
-          node $bundle --committed-wake-only
-          if ($LASTEXITCODE -ne 0) { throw 'Fan release check failed: committed wake ownership' }
-          continue
-        }
-        $lines = @(node $bundle)
-        $exitCode = $LASTEXITCODE
-        $lines | Write-Output
-        if ($exitCode -ne 0) { throw "Fan release check failed: $name" }
-        $result = $lines[-1] | ConvertFrom-Json
-        if ($name -eq 'fan_cold_open_admission_selftest') {
-          if ($result.ok -ne $true -or $result.checks -lt 15 -or $result.hardwareCalls -ne 0) {
-            throw 'Fan release check did not exercise cold Open and Win4 refusal.'
-          }
-          continue
-        }
-        if ($name -eq 'fan_duplicate_wake_replay_selftest') {
-          if ($result.ok -ne $true -or $result.checks -lt 54 -or $result.hardwareCalls -ne 0) {
-            throw 'Fan release check did not exercise the full wake replay matrix.'
-          }
-          continue
-        }
-        if ($result.ok -ne $true -or $result.checks -ne 1 -or $result.hardwareCalls -ne 0 -or @($result.observations).Count -lt 2) {
-          throw "Fan release check did not exercise the expected scenarios: $name"
-        }
-        if ($name -eq 'fan_boot_autostart_sim' -and !($result.observations | Where-Object {
-          $_.variant -ceq 'unconfirmed-newer-hint' -and $_.continued -eq $true
-        })) {
-          throw 'Fan release check did not verify recovery after an unconfirmed newer hint.'
-        }
-      }
-      $wakeIpcEvidence = Join-Path $env:RUNNER_TEMP 'fan-release-wake-ipc'
-      node tools/fan_manual_wake_ipc_selftest.mjs $wakeIpcEvidence '' '' --native-owner-rearm-only
-      if ($LASTEXITCODE -ne 0) { throw 'Fan release check failed: Native wake admission.' }
-      $wakeIpc = Get-Content -LiteralPath (Join-Path $wakeIpcEvidence 'result.json') -Raw | ConvertFrom-Json
-      $missing = @(
-        foreach ($boundary in @('ready', 'off', 'new-sleep', 'unpublished-physical', 'unpublished-without-pair')) {
-          $name = "native-owner real HTTP committed wake retains a curve across delayed native permission: $boundary"
-          if (@($wakeIpc.results | Where-Object { $_.ok -eq $true -and $_.name -ceq $name -and $_.facts.boundary -ceq $boundary }).Count -ne 1) { $name }
-        }
-        foreach ($boundary in @('ready', 'off', 'new-sleep', 'expired')) {
-          $name = "native-owner real HTTP committed wake survives an unavailable Native write fact: $boundary"
-          if (@($wakeIpc.results | Where-Object { $_.ok -eq $true -and $_.name -ceq $name -and $_.facts.boundary -ceq $boundary }).Count -ne 1) { $name }
-        }
-        foreach ($name in @('native-owner real HTTP delayed native permission preserves the newest explicit curve',
-                            'native-owner real HTTP first manual curve waits during native unavailable',
-                            'native-owner real HTTP first manual curve waits during public pending')) {
-          if (@($wakeIpc.results | Where-Object { $_.ok -eq $true -and $_.name -ceq $name }).Count -ne 1) { $name }
-        }
-      )
-      if ($wakeIpc.ok -ne $true -or $wakeIpc.hardwareCalls -ne 0 -or
-          $missing.Count -ne 0) {
-        throw "Fan release check failed Native wake coverage: ok=$($wakeIpc.ok), hardwareCalls=$($wakeIpc.hardwareCalls), missing or invalid cases: $($missing -join '; ')"
-      }
-      $backgroundWakeEvidence = Join-Path $env:RUNNER_TEMP 'fan-release-background-wake-ipc'
-      node tools/fan_manual_wake_ipc_selftest.mjs $backgroundWakeEvidence '' '' --background-ready-only
-      if ($LASTEXITCODE -ne 0) { throw 'Fan release check failed: one-shot background wake admission.' }
-      $backgroundWake = Get-Content -LiteralPath (Join-Path $backgroundWakeEvidence 'result.json') -Raw | ConvertFrom-Json
-      $boundaryFacts = @($backgroundWake.results | Where-Object { $_.ok -eq $true } | ForEach-Object { $_.facts.boundary })
-      $requiredBoundaries = @('recovers', 'off', 'new-sleep', 'sleep-during-read', 'still-unknown', 'wrong-generation',
-        'ipc-recovers', 'ipc-off', 'ipc-still-failing')
-      $backgroundPassedNames = @($backgroundWake.results | Where-Object { $_.ok -eq $true } | ForEach-Object { $_.name })
-      $requiredProjectedWake = @(
-        'background-ready without the private notification: resume',
-        'background-ready without the private notification: read',
-        'background-ready without the private notification: off',
-        'background-ready without the private notification: new-sleep',
-        'background-ready without the private notification: pending',
-        'background-ready without the private notification: stale'
-      )
-      $requiredColdStartup = @(
-        'background-ready public startup with no prior Host: authorized',
-        'background-ready public startup with no prior Host: off-after-claim'
-      )
-      if ($backgroundWake.ok -ne $true -or $backgroundWake.hardwareCalls -ne 0 -or
-          @($requiredBoundaries | Where-Object { $boundaryFacts -cnotcontains $_ }).Count -ne 0 -or
-          @($requiredProjectedWake | Where-Object { $backgroundPassedNames -cnotcontains $_ }).Count -ne 0) {
-        throw 'Fan release check did not cover one-shot wake, coordinator IPC failures and the projection without a private notification.'
-      }
-      if (@($requiredColdStartup | Where-Object { $backgroundPassedNames -cnotcontains $_ }).Count -ne 0) {
-        throw 'Fan release check did not cover startup without a Host and cancellation after the claim.'
-      }
-  - name: Type check
-    if: ${{ inputs.check-only != 'true' }}
-    shell: pwsh
-    run: |
-      pnpm run type-check
-      if ($LASTEXITCODE -ne 0) { throw 'Release type check failed.' }
+      & tools/test-release-frontend.ps1 -EvidenceDir $env:RUNNER_TEMP
   - name: Build and assemble Release
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh

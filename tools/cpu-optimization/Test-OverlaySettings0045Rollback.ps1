@@ -1,20 +1,19 @@
 #requires -Version 7.1
 [CmdletBinding()]
-param()
+param([ValidateSet('0.0.45','0.0.46')][string]$InstalledRelease='0.0.45',[switch]$AutoLibraryIndex0046,[switch]$WriterStandbyGate0046)
 
 $ErrorActionPreference='Stop'
 $install='C:\SOFT\YeMan\YeManCC'
 . (Join-Path $PSScriptRoot 'OverlaySettings0045Slot.ps1')
 $names=Get-OverlaySlotNames
-$expectedOriginal='9C919BEFBEA3650E298535F5615B651E2EDE15DF836847EDE5E2C542CB23945E'
 
 $parent=Get-Item -LiteralPath ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())) -Force
 for($entry=$parent;$entry;$entry=$entry.Parent){
     if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked temporary path'}
 }
 if($parent.Root.FullName -ine 'C:\'){throw 'The rollback drill requires C: temporary storage'}
-$original=Get-Slot $install
-if($original.Image -cne $expectedOriginal){throw 'Installed image is not the frozen 0.0.45 reference'}
+$preflight=& (Join-Path $PSScriptRoot 'Invoke-OverlaySettings0045Slot.ps1') -CheckOnly -InstalledRelease $InstalledRelease -AutoLibraryIndex0046:$AutoLibraryIndex0046 -WriterStandbyGate0046:$WriterStandbyGate0046
+$original=$preflight.Original
 $root=Join-Path $parent.FullName ('YMCC-SlotDrill-'+[guid]::NewGuid().ToString('N'))
 $dirs=@{}
 $ownsRoot=$false

@@ -3,12 +3,6 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-# Windows PowerShell launched by pnpm/pwsh must resolve its own built-in modules first.
-$ownModules = Join-Path $PSHOME 'Modules'
-if (($env:PSModulePath -split ';')[0].TrimEnd('\') -ine $ownModules.TrimEnd('\')) {
-  $env:PSModulePath = $ownModules + ';' + $env:PSModulePath
-}
-
 function Get-Sha256([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
@@ -26,19 +20,6 @@ function Copy-TreeChecked([string]$Source, [string]$Destination) {
     Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $Destination $item.Name) -Recurse -Force
   }
 }
-
-$testRoot = Join-Path ([IO.Path]::GetTempPath()) ('yeman-updater-rollback-' + [guid]::NewGuid().ToString('N'))
-$fixtureTempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-if (-not ([IO.Path]::GetFullPath($testRoot).StartsWith($fixtureTempRoot + '\', [StringComparison]::OrdinalIgnoreCase))) { throw 'Rollback fixture root escapes TEMP' }
-$programSource = Join-Path $testRoot 'package\YeManCC'
-$powerControlSource = Join-Path $testRoot 'package\PowerControl'
-$exeDir = Join-Path $testRoot 'installed\YeManCC'
-$pcDir = Join-Path $testRoot 'installed\PowerControl'
-$supportPath = Join-Path $exeDir 'YeMan-Support.html'
-$rollbackRoot = Join-Path $testRoot 'rollback'
-$rollbackFiles = Join-Path $rollbackRoot 'files'
-$rollbackAddedFiles = New-Object 'System.Collections.Generic.List[string]'
-$ordinaryRollbackPrepared = $false
 
 function Register-FileForRollback([string]$SourceFile, [string]$SourceRoot, [string]$TargetRoot, [string]$Bucket) {
   $relative = $SourceFile.Substring($SourceRoot.Length).TrimStart('\')
@@ -79,7 +60,17 @@ function Restore-OrdinaryFiles {
   if (Test-Path -LiteralPath $supportBackup -PathType Leaf) { Copy-Item -LiteralPath $supportBackup -Destination $supportPath -Force }
 }
 
-try {
+function Invoke-OrdinaryRollbackFixture([string]$testRoot) {
+  $programSource = Join-Path $testRoot 'package\YeManCC'
+  $powerControlSource = Join-Path $testRoot 'package\PowerControl'
+  $exeDir = Join-Path $testRoot 'installed\YeManCC'
+  $pcDir = Join-Path $testRoot 'installed\PowerControl'
+  $supportPath = Join-Path $exeDir 'YeMan-Support.html'
+  $rollbackRoot = Join-Path $testRoot 'rollback'
+  $rollbackFiles = Join-Path $rollbackRoot 'files'
+  $rollbackAddedFiles = New-Object 'System.Collections.Generic.List[string]'
+  $ordinaryRollbackPrepared = $false
+
   New-Item -ItemType Directory -Path $programSource, $powerControlSource, $exeDir, $pcDir, $rollbackFiles -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $programSource 'assets'), (Join-Path $powerControlSource 'Sleep'), (Join-Path $pcDir 'Sleep') -Force | Out-Null
   Set-Content -LiteralPath (Join-Path $programSource 'index.html') -Value 'new-index'
@@ -118,6 +109,33 @@ try {
   if ((Get-Content -LiteralPath (Join-Path $pcDir 'player-owned.json') -Raw).Trim() -ne 'keep-player-file') { throw 'player-owned file was changed' }
 
   Write-Output 'updater ordinary rollback self-test: PASS'
+}
+
+$originalModulePath = $env:PSModulePath
+try {
+  # Windows PowerShell launched by pnpm/pwsh must resolve its own built-in modules first.
+  $ownModules = Join-Path $PSHOME 'Modules'
+  if (($env:PSModulePath -split ';')[0].TrimEnd('\') -ine $ownModules.TrimEnd('\')) {
+    $env:PSModulePath = $ownModules + ';' + $env:PSModulePath
+  }
+
+  if ($PSScriptRoot.StartsWith('G:\YeManCC-Work\', [StringComparison]::OrdinalIgnoreCase)) {
+    . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+    Invoke-YmccWorkspaceFixture -Prefix 'updater-rollback' -ToolsDirectory $PSScriptRoot -Action {
+      param($testRoot)
+      Invoke-OrdinaryRollbackFixture $testRoot
+    }
+  } else {
+    # The hosted release gate runs this entry from its own checkout.
+    $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('yeman-updater-rollback-' + [guid]::NewGuid().ToString('N'))
+    $fixtureTempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    if (-not ([IO.Path]::GetFullPath($testRoot).StartsWith($fixtureTempRoot + '\', [StringComparison]::OrdinalIgnoreCase))) { throw 'Rollback fixture root escapes TEMP' }
+    try {
+      Invoke-OrdinaryRollbackFixture $testRoot
+    } finally {
+      if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+    }
+  }
 } finally {
-  if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+  $env:PSModulePath = $originalModulePath
 }

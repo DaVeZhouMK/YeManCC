@@ -36,8 +36,10 @@ export const fs = {
     invoke<string | null>('fs.getFileIcon', { path }, { timeoutMs: 6000 }),
   // Fan small-file reads opt into a complete, size-bounded native range receipt.
   // Other consumers retain the existing command and default waiting behavior.
-  readTextFile: (path: string, maxBytes = 1 << 20, options?: { timeoutMs?: number; signal?: AbortSignal; bounded?: boolean; textEncoding?: 'windows-config' }): Promise<string> => {
-    if (!options?.bounded) return invoke<string>('fs.readTextFile', { path, maxBytes, ...(options?.textEncoding ? { textEncoding: options.textEncoding } : {}) }, options);
+  readTextFile: (path: string, maxBytes = 1 << 20, options?: { timeoutMs?: number; signal?: AbortSignal; bounded?: boolean; textEncoding?: 'windows-config'; powerScope?: SharedPowerWriteScope }): Promise<string> => {
+    if (!options?.bounded) return invoke<string>('fs.readTextFile', { path, maxBytes,
+      ...(options?.textEncoding ? { textEncoding: options.textEncoding } : {}), ...(options?.powerScope ? {powerScope:options.powerScope}: {}) }, options);
+    if(options.powerScope)return Promise.reject(new Error('SCOPED_RANGE_READ_UNSUPPORTED'));
     if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) return Promise.reject(new Error('FILE_READ_LIMIT_INVALID'));
     return invoke<{ content: string; offset: number; size: number }>('fs.readTextRange',
       { path, offset: 0, maxBytes }, { timeoutMs: options.timeoutMs, signal: options.signal }).then(receipt => {
@@ -82,7 +84,8 @@ export const fs = {
   // FAN-927 §2.2：部署边界只需要对**少量清单文件**取摘要。复用 native 进程内 SHA-256，
   // 不再为每个依赖文件起一次 certutil 子进程；正常开启不遍历依赖目录。
   sha256File: (path: string) => invoke<string>('fs.sha256File', { path }, { timeoutMs: 15000 }),
-  readDir: (path: string, options?: { timeoutMs?: number; signal?: AbortSignal }) => invoke<any[]>('fs.readDir', { path }, options),
+  readDir: (path: string, options?: { timeoutMs?: number; signal?: AbortSignal; powerScope?: SharedPowerWriteScope }) =>
+    invoke<any[]>('fs.readDir', { path, ...(options?.powerScope?{powerScope:options.powerScope}:{}) }, options),
   stat: (path: string) => invoke<any>('fs.stat', { path }),
   mkdir: (path: string, timeoutMs?: number, options: BootPreferenceWrite & {
     powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number;
@@ -114,7 +117,7 @@ export const settingsStore = {
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.controllerLighting.write', { path, content, baseline, scope }),
   writeMonitorUnderlay: (path: string, content: string, baseline: Record<string, any>) =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.monitorUnderlay.write', { path, content, baseline }),
-  writeMonitorEditor: (path: string, content: string, transaction: { baseline: Record<string, any>; expectedInputRevision?: number; guardBootMode?: boolean }) =>
+  writeMonitorEditor: (path: string, content: string, transaction: { baseline: Record<string, any>; expectedInputRevision?: number; guardBootMode?: boolean; powerScope?: readonly [number, number, number]; powerPublicationRevision?: number }) =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.monitorEditor.write', { path, content, ...transaction }),
   writeFanBootPreference: (expected: boolean, enabled: boolean) =>
     invoke<unknown>('settings.fanBoot.write', { expected, enabled }),
@@ -275,17 +278,31 @@ export interface RtssReloadResult {
 // Layout loads run inside RTSS via its client plugin and return a completion ACK.
 type RtssOverlayWrite = BootPreferenceWrite & {powerScope:SharedPowerWriteScope;powerPublicationRevision:number};
 export const rtss = {
+  prepareExclusions: (dir: string, options:RtssOverlayWrite) => {
+    const submitted=captureBootPreferenceWrite(options);
+    return invoke<RtssReloadResult & {exclusionCommittedMask?:number;exclusionVerifiedMask?:number;exclusionDirectoryCreated?:boolean}>('rtss.prepareExclusions', {
+      dir,powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision,
+      ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
+    }, {timeoutMs: 10000});
+  },
+  start: (dir: string, options:RtssOverlayWrite) => {
+    const submitted=captureBootPreferenceWrite(options);
+    return invoke<RtssReloadResult & {alreadyRunning?:boolean;launchDispatched?:boolean;pid?:number;processCreated?:string}>('rtss.start', {
+      dir,powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision,
+      ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
+    }, {timeoutMs: 10000});
+  },
   stopIfNoGame: (powerScope:SharedPowerWriteScope,powerPublicationRevision:number) =>
     invoke<RtssStopIfNoGameResult>('rtss.stopIfNoGame', {powerScope,powerPublicationRevision}, { timeoutMs: 35000 }),
   setAffinityExact: (pid: number, processCreated: string, path: string) => invoke<{
     ok: boolean; matched: boolean; applied: boolean; error: number; reason: string;
   }>('rtss.setAffinityExact', { pid, processCreated, path }, { timeoutMs: 5000 }),
-  reloadProfiles: (dllPath: string, options:BootPreferenceWrite & {powerScope?:SharedPowerWriteScope;powerPublicationRevision?:number}={}) => {
+  reloadProfiles: (dllPath: string, options:RtssOverlayWrite & {refreshFrameLimitUi?:boolean;requireFrameLimitUi?:boolean}) => {
     const submitted=captureBootPreferenceWrite(options);
     return invoke<RtssReloadResult>('rtss.reloadProfiles', { dllPath,
+      ...(options.refreshFrameLimitUi?{refreshFrameLimitUi:true,requireFrameLimitUi:options.requireFrameLimitUi===true}:{}),
       ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
-      ...(options.powerScope?{powerScope:options.powerScope}:{}),
-      ...(options.powerPublicationRevision!==undefined?{powerPublicationRevision:options.powerPublicationRevision}:{}) });
+      powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision });
   },
   prepareOverlay: (dir: string, powerControlDir: string, options:RtssOverlayWrite) => {
     const submitted=captureBootPreferenceWrite(options);

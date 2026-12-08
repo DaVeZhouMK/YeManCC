@@ -1,6 +1,5 @@
 // Native desktop HUD ownership. Consume the same sample source as Steam;
 // native owns foreground/geometry tracking and a renderer-independent deadman.
-import type {MouseModePresentation} from './mouseModePresentation';
 import { admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
 import { monitorEditorContext, normalizeMonitorOutput, type HudTemplateId, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -13,7 +12,6 @@ export interface DesktopHudOwnerDeps {
   scope?:'global'|'game';target():DesktopHudTarget|null;nonce():string;now():number;sample():HudData;acquire():()=>void;
   // Read the resident YMCC policy owner's protected state; never detect here.
   policyGame?():DesktopHudTarget|null;
-  mouseMode?():MouseModePresentation|null;
   visibilityProblem?(reason:'missing'|'hidden',repairs:number):void;
   availabilityRecovered?():void;
   visibilityTerminal?():void;
@@ -160,7 +158,6 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
         expiresAt:deps.now()+6000,show:true,preferences:hudWirePreferences(prefs),data:hudWireData(data,prefs)};
       if(templateReceipt!==undefined){if(deps.visibilityAllowed?.()!==false)frame.templateReceipt=templateReceipt;templateReceipt=undefined;}
       if(templateRejected!==undefined){frame.templateRejected=templateRejected;templateRejected=undefined;}
-      const mouse=deps.mouseMode?.();if(mouse)frame.mouseMode=mouse;
       if(deps.scope==='global'&&prefs.ymcc.visibility!=='always'){
         const game=deps.policyGame?.();
         frame.policyGame=game?{pid:game.pid,processCreated:game.processCreated}:null;

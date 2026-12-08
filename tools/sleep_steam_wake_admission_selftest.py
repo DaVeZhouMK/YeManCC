@@ -2,19 +2,45 @@
 
 from pathlib import Path
 
-import re,argparse
+import re,argparse,os,runpy
 
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--wake-admission-only',action='store_true')
 parser.add_argument('--case',choices=['consumer-rejection-lineage','public-final-wake','public-entry-continuation'])
 parser.add_argument('--source-root',type=Path)
 parser.add_argument('--before-root',type=Path)
-parser.add_argument('--emit-cpp',type=Path)
+parser.add_argument('--emit-cpp',help='Create a new .cpp inside the fixture workspace')
 args=parser.parse_args()
 if not args.case and (args.before_root or args.emit_cpp):
     parser.error('--before-root/--emit-cpp require --case consumer-rejection-lineage')
 
-root=args.source_root or Path(__file__).resolve().parents[1]
+project=Path(__file__).resolve().parents[1]
+root=args.source_root or project
+
+
+def emit_prepared_cpp(content, pairing=None):
+    workspace=project.parents[2] if (project.parent.name.lower(),project.parents[1].name.lower())==('yemancc-source','mainline') else project
+    checked=runpy.run_path(str(project/'tools/fixtures/sleep_residency/output_scope.py'))['checked_output']
+    cpp=checked(parser,workspace,args.emit_cpp,new_file=True)
+    if cpp.suffix.lower()!='.cpp':parser.error('--emit-cpp requires a .cpp filename')
+    outputs=[(cpp,content)]
+    if pairing is not None:
+        outputs.append((checked(parser,workspace,cpp.with_suffix('.pairing.json'),new_file=True),pairing))
+    # Preflight both names before creating either. If the second write fails,
+    # retire only files opened by this invocation, not competing receipts.
+    cpp.parent.mkdir(parents=True,exist_ok=True)
+    created=[]
+    try:
+        for path,text in outputs:
+            with path.open('x',encoding='utf-8',newline='\n') as file:
+                created.append((path,os.fstat(file.fileno())))
+                file.write(text)
+    except OSError:
+        for path,identity in reversed(created):
+            if path.parent.resolve(strict=True)==cpp.parent and os.path.samestat(identity,path.lstat()):
+                path.unlink()
+        raise
+    return cpp
 
 if args.case == 'public-entry-continuation':
     if args.wake_admission_only or args.before_root or not args.emit_cpp:
@@ -45,11 +71,9 @@ if args.case == 'public-entry-continuation':
         content=content.replace(part['token'],value,1)
         paired.append({**part,'sha256':hashlib.sha256(value.encode('utf8')).hexdigest()})
     if '@@FUNCTION_' in content or '@@STRUCT_' in content:raise RuntimeError('unconsumed original source marker')
-    args.emit_cpp.parent.mkdir(parents=True,exist_ok=True)
-    with args.emit_cpp.open('x',encoding='utf8',newline='\n') as output:output.write(content)
     summary={'case':args.case,'status':'PREPARED_NOT_RUN','completeFunctions':sum(part['kind']=='function' for part in parts),'completeTypes':sum(part['kind']=='struct' for part in parts),'livePowerActions':0}
-    with args.emit_cpp.with_suffix('.pairing.json').open('x',encoding='utf8') as output:json_module.dump({**summary,'parts':paired},output,indent=2)
-    print(json_module.dumps({**summary,'cpp':str(args.emit_cpp)}))
+    cpp=emit_prepared_cpp(content,json_module.dumps({**summary,'parts':paired},indent=2))
+    print(json_module.dumps({**summary,'cpp':str(cpp)}))
     raise SystemExit(0)
 
 if args.case == 'public-final-wake':
@@ -57,9 +81,8 @@ if args.case == 'public-final-wake':
         parser.error('public-final-wake requires --emit-cpp and excludes --before-root/--wake-admission-only')
     import json as json_module
     content=(root/'tools/fixtures/sleep_public_final_wake.cpp.inc').read_text('utf-8-sig')
-    args.emit_cpp.parent.mkdir(parents=True,exist_ok=True)
-    with args.emit_cpp.open('x',encoding='utf8',newline='\n') as output:output.write(content)
-    print(json_module.dumps({'case':args.case,'status':'PREPARED_NOT_RUN','cpp':str(args.emit_cpp),'livePowerActions':0}))
+    cpp=emit_prepared_cpp(content)
+    print(json_module.dumps({'case':args.case,'status':'PREPARED_NOT_RUN','cpp':str(cpp),'livePowerActions':0}))
     raise SystemExit(0)
 
 # Explicit selector is isolated from the original/default source-wiring group.
@@ -174,10 +197,8 @@ int main(){
     }
 }
 '''
-    args.emit_cpp.parent.mkdir(parents=True,exist_ok=True)
-    with args.emit_cpp.open('x',encoding='utf-8',newline='\n') as output:
-        output.write(fixture.replace('__EXACT_CONSUMERS__','\n'.join(parts)))
-    print(json_module.dumps({'case':args.case,'status':'PREPARED_NOT_RUN','compileExecuted':False,'oldGroupsExecuted':0,'cpp':str(args.emit_cpp)}))
+    cpp=emit_prepared_cpp(fixture.replace('__EXACT_CONSUMERS__','\n'.join(parts)))
+    print(json_module.dumps({'case':args.case,'status':'PREPARED_NOT_RUN','compileExecuted':False,'oldGroupsExecuted':0,'cpp':str(cpp)}))
     raise SystemExit(0)
 
 main=(root/'native/main.cpp').read_text('utf-8-sig')
@@ -200,10 +221,14 @@ start=main.index('static DWORD WINAPI sgKernelPowerEventCallback(EVT_SUBSCRIBE_N
 end=main.index('// UI hints only request an off-thread read.',start)
 callback=main[start:end]
 
-witness=re.search(r'if\s*\(\(entering \|\| s0Exit \|\| hibernateWake\)\s*&&\s*ymcc::sleeppower::nativeWakeFacts\.kernel\(sourceGeneration,\s*eventId,\s*reason,\s*sgKernelPowerEventDataInt\(xml,\s*"TargetState"\),\s*eventFileTime,\s*observedAt\)\)',callback)
-check('kernel subscriber passes parsed original UTC event time, not fallback collection time',bool(witness) and
+witness=re.search(r'if\s*\(publishWakeFact\s*&&\s*\(!entering\|\|callbackGeneration==currentPowerGeneration\(\)\)\s*&&\s*'
+                  r'ymcc::sleeppower::nativeWakeFacts\.kernel\(callbackGeneration,\s*eventId,reason,targetState,eventFileTime,observedAt\)\)',callback)
+check('kernel subscriber passes parsed original UTC event time and preserves callback generation',bool(witness) and
       callback.index('const ULONGLONG eventFileTime = sgKernelPowerEventFileTime(xml);') < witness.start() and
-      callback.index('const auto sourceGeneration=replay?callbackGeneration:currentPowerGeneration();') < witness.start())
+      callback.index('if(idleDisplayExit)return ERROR_SUCCESS;') < witness.start() and
+      callback.index('const bool publishWakeFact=originalTimeValid&&(entryAuthority||(s0Exit&&reason>=0&&reason!=20)||hibernateWake);') < witness.start() and
+      'const bool entryAuthority=entering&&callbackGeneration==publicationGeneration&&' in callback[:witness.start()] and
+      '!ymcc::sleeppower::isKernelDisplayIdleEntry(reason);' in callback[:witness.start()])
 
 wake_posts=list(re.finditer(r'sgPostKernelWake\([^;]+\bWM_SG_(?:S0|S4)_WAKE\b[^;]+\);',callback))
 retained_posts=[post for post in wake_posts if re.search(r',\s*true,\s*true\);$',post.group())]
@@ -299,9 +324,12 @@ foreground=recovery[recovery.index('static Foreground foreground('):recovery.ind
 check('Steam UI admission uses exact executable leaf rather than the production extension-stripping game stem','normalized.substr(separator+1)' in foreground and 'base=="steamwebhelper.exe"||base=="gameoverlayui.exe"' in foreground and 'W2U(sgBaseName(path))' not in foreground and '||!f.created' in foreground)
 fixture=(root/'tools/sleep_steam_only_selftest.py').read_text('utf-8-sig')
 check('Steam foreground harness consumes the actual shared production name normalizer','#include "monitor_identity.h"' in fixture and 'return nativeIdentityNormalizeName(s);' in fixture and 'return nativeIdentityNormalizeName(path);' in main)
-check('Steam receives entering506 and final S0/S4 notifications after public fact recording',
-      witness.end()<callback.index('if (entering || s0Exit || hibernateWake) observe("steam-wake"')<
-      callback.index('sleepRecoveryAutoRecordKernelWake(')<new_posts[0].start())
+steam_witness=re.search(r'if \(publishWakeFact\) observe\("steam-wake", \[&\] \{\s*'
+                       r'if\(callbackGeneration!=currentPowerGeneration\(\)\)return;\s*'
+                       r'sleepRecoveryAutoRecordKernelWake\(callbackGeneration, eventId, reason,\s*'
+                       r'targetState, eventFileTime\);',callback)
+check('Steam receives only current qualified entry and final S0/S4 notifications after public fact recording',
+      bool(steam_witness) and witness.end()<steam_witness.start()<steam_witness.end()<new_posts[0].start())
 check('final admission refuses expired proof and any exit before newer true entry',all(x in auto for x in ['proofMaximumAgeMs','proofFresh','kernelSleepEntry.eventFileTime','proofNow-kernelWake.eventFileTime<=ymcc::sleepsteam::kWakeObserveLimitMs']))
 check('read worker cannot act on a proof superseded by later actual entry','!proofSupersededLocked()' in auto and 'steam-new-entry-after-action-no-replay' in auto)
 check('entry callback never refunds reservations; tick may surrender only proof-only zero dispatches','!state.listAttempted&&!state.inputAttempted&&state.inputDispatches==0' in auto and 'seenBeforeAdmission' in auto)

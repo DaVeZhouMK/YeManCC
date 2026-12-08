@@ -2,7 +2,7 @@
     "schemaVersion":  2,
     "packageId":  "custom-steam-library",
     "packageType":  "green-child",
-    "packageVersion":  "0.0.45",
+    "packageVersion":  "0.0.46",
     "productName":  "Steam自定义游戏库",
     "productNameEnglish":  "Custom Steam Library",
     "entryPoint":  "CustomSteamLibrary.exe",
@@ -74,10 +74,10 @@
     "legacyPaths":  [
                         "D:\\YeMan\\Steam大屏"
                     ],
-    "generatedAt":  "2026-12-06T20:52:15.9527386+08:00",
+    "generatedAt":  "2026-12-08T03:21:42.9131086+08:00",
     "sourceBuild":  {
                         "host":  "29d65a4f720e601a35d7b6580c481452e90f7c6c818fa719113e86db44be200c",
-                        "worker":  "a5430a177ce8d50702f2475890647eff339d5404ffea2a483cc617fe7b9600dd",
+                        "worker":  "31cd4effab73f63131e0562beb59882020fc3c2031e62f73f1bb7dc6ac2a4ca2",
                         "hostSources":  [
                                             {
                                                 "path":  "CustomSteamLibrary/assets/custom-steam-library.ico",
@@ -415,11 +415,11 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_exclusions.h",
-                                                  "sha256":  "a091dc094de8d932b18f6dee9ae799214ddbfbbcac70d63fae1f9bd6bdb8a439"
+                                                  "sha256":  "fd993bac8e09cb7231676507813b0b0a97c9083a40c6725dfb1b455d21867890"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_identity_cache.h",
-                                                  "sha256":  "9bf5180dbb1666b60f4996fa82a44e782d53eca67a7af7dbb8a0bf26d43f9ad9"
+                                                  "sha256":  "efa254a28abe4f3689af9b3b0a2b7780829c0e461d24d8edc36b388764e3ef8e"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_inventory.h",
@@ -467,7 +467,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/steam_artwork_lab.cpp",
-                                                  "sha256":  "37b2b92ad155b47c1acd826abe606c51095236477dd573edf33920e345ba7cab"
+                                                  "sha256":  "3b71dcb48508aa2343806478fa28ca3d4ca7eb2643db9b23ed1f8a03dc4f36bf"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/steam_artwork_lab.rc",
@@ -478,8 +478,12 @@
                                                   "sha256":  "ce8403f1ab0760aa490f7cc5a558a09c12eb9e3dd17b680d1b35e53fd160e216"
                                               },
                                               {
+                                                  "path":  "native/custom-steam-library/workspace_sleep_power.h",
+                                                  "sha256":  "6c7f76099b131215dac61e4edf7412bb932f98cbf94dd3fb3dacecdbbd4ebb5f"
+                                              },
+                                              {
                                                   "path":  "native/game_application_catalog.h",
-                                                  "sha256":  "4ce3873fb283af610adc6c1b532e222c2124cc270c54d96342f9675030394e17"
+                                                  "sha256":  "8978a0ddcf896b3518f52028d1d171e23017291398e254640ef3e068d1e3263f"
                                               },
                                               {
                                                   "path":  "native/game_detection_blacklist_entries.h",
@@ -511,11 +515,11 @@
                                               },
                                               {
                                                   "path":  "native/shared_game_media.h",
-                                                  "sha256":  "01fec3136428c65660a62a297654e39f1dfc3db8cccecb45564d458a93213854"
+                                                  "sha256":  "4150b834be9d21023f6b2f5ea753504de7f8497df6f5df2da0fbf754cbb89600"
                                               },
                                               {
                                                   "path":  "native/shared_game_media_capacity.h",
-                                                  "sha256":  "b554cd98f73979f1a4c3a9604972f7a11c67e74becf176f0b6f6445f6b079a39"
+                                                  "sha256":  "2213afdfacfa2d676f1c199f9533b08d63093c0d51657374013531fc67982414"
                                               },
                                               {
                                                   "path":  "native/shared_game_media_frame_probe.h",
@@ -585,8 +589,8 @@
                       },
                       {
                           "path":  "SteamArtworkLab.exe",
-                          "bytes":  3900928,
-                          "sha256":  "a5430a177ce8d50702f2475890647eff339d5404ffea2a483cc617fe7b9600dd"
+                          "bytes":  3926528,
+                          "sha256":  "31cd4effab73f63131e0562beb59882020fc3c2031e62f73f1bb7dc6ac2a4ca2"
                       },
                       {
                           "path":  "run-workspace.bat",
@@ -605,8 +609,8 @@
                       },
                       {
                           "path":  "workspace-ui/app.js",
-                          "bytes":  502659,
-                          "sha256":  "d8c9c6b4ea949638898ebc4ccb1f56eb50f57c581731eda27086804f10aeeaa4"
+                          "bytes":  503193,
+                          "sha256":  "b4917af6b1b399a9733d6fa2b0435e3580f36698850026ba7980df47a811222a"
                       },
                       {
                           "path":  "workspace-ui/styles.css",
