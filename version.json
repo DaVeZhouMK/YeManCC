@@ -1,6 +1,12 @@
-{
-  "version": "0.0.47",
-  "notes": "新增透明手柄状态浮层；更新性能监控、帧率限制和触摸径向菜单；优化模拟鼠标自动模式和后台输入处理。",
-  "sha256": "",
-  "publishedAt": ""
+﻿{
+    "version":  "0.0.47",
+    "notes":  "新增透明手柄状态浮层；更新性能监控、帧率限制和触摸径向菜单；优化模拟鼠标自动模式和后台输入处理。",
+    "sha256":  "CF095C156A1E1B0C3744E95582C01E2CDA69C5C6F1174122AE4EEF997EDCCED4",
+    "publishedAt":  "2026-12-08",
+    "buildId":  "12f13bcfb0db16e3eb384b145cf12ec87c9de2e50548192880acd32e52d27bd7",
+    "nativeSha256":  "6e2fd0016e5e98d79e444c2bf677f12cd3d0904473aadd3ee71dc83c0180b892",
+    "pluginSha256":  "a5347d66f95d50d2c439c865ab2f8a43db67f057ec339dbc6a6e2e52af529ddb",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
