@@ -1,65 +1,56 @@
-name: Prepare GitHub release (no publish)
-
+name: Read back official v0.0.48 downloads (no publish)
 on:
-  push:
-    branches:
-      - 'release-preparation/**'
   workflow_dispatch:
     inputs:
       build_packages:
-        description: Also compile and package the complete candidate (no publish; no fixtures)
         type: boolean
         default: false
-
+        description: Must remain false; this job only downloads already-published bytes.
 permissions:
   contents: read
-
-concurrency:
-  group: yemancc-release-preparation-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  prepare:
-    runs-on: windows-2022
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.build_packages && 60 || 10 }}
-    env:
-      pnpm_config_verify_deps_before_run: 'false'
-      YEMAN_WORKSPACE_ROOT: ${{ github.workspace }}/../..
+  public-readback:
+    if: ${{ !inputs.build_packages }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: program
+            asset: YeManCC.zip
+            sha256: 72572aee5faff3183db978928e7668b0774a4d8fbedf7e6f53b6dc337cb4a47e
+            size: 116979973
+          - key: source
+            asset: YeManCC-source-v0.0.48.zip
+            sha256: 1e5e4eb24500f7e91bfa0878b437e782a0a494f91576bfc87d1f5f14bd6b0f83
+            size: 321901941
     steps:
-      - name: Checkout immutable preparation commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download exact published GitHub Release bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+          SIZE: ${{ matrix.size }}
+        run: |
+          set -euo pipefail
+          repo=DaVeZhouMK/YeManCC
+          tag=v0.0.48
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.sha')" = ec943a87431515b06acaa6e4dc9477cc34f8471e
+          gh api "repos/$repo/releases/tags/$tag" | jq -e --arg a "$ASSET" --arg d "sha256:$SHA256" --argjson s "$SIZE" '
+            .tag_name == "v0.0.48" and .draft == false and .prerelease == false and
+            ([.assets[] | select(.name == $a and .state == "uploaded" and .digest == $d and .size == $s)] | length) == 1'
+          out="$RUNNER_TEMP/public-readback"
+          mkdir -p "$out"
+          gh release download "$tag" --repo "$repo" --pattern "$ASSET" --dir "$out"
+          test "$(stat -c %s "$out/$ASSET")" = "$SIZE"
+          printf '%s  %s\n' "$SHA256" "$out/$ASSET" | sha256sum --check --strict
+      - name: Save verified archive without re-encoding
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          fetch-depth: 0
-          ref: ${{ github.sha }}
-
-      - name: Build and check immutable release candidate
-        id: candidate
-        uses: ./.github/actions/release-build
-        with:
-          mode: prepare
-          check-only: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_packages }}
-
-      - name: Save prepared attachments
-        if: ${{ steps.candidate.outputs.packages-built == 'true' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-preparation-${{ steps.candidate.outputs.tag }}-${{ github.run_id }}
-          path: ${{ env.YEMAN_WORKSPACE_ROOT }}/Release/Packages/*
+          name: public-readback-v0.0.48-${{ matrix.key }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/public-readback/${{ matrix.asset }}
+          compression-level: 0
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Save preparation diagnostics
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-preparation-diagnostics-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/release-runner-compatibility.json
-            ${{ runner.temp }}/release-msvc.json
-            ${{ runner.temp }}/release-preflight-*.json
-            ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/ExportIdentity
-            ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/DeckyUpdate/OfficialLoader
-            ${{ env.YEMAN_WORKSPACE_ROOT }}/Release/version.json
-          if-no-files-found: warn
-          retention-days: 14
+          retention-days: 3
