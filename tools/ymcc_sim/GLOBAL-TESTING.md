@@ -325,7 +325,7 @@ pwsh -NoProfile -File tools/ymcc_sim/ymcc_sim.ps1 -Domain global -Mode audit `
 
 
 
-复用普通导出ZIP，可独立执行 `python tools/log_simulation_feedback.py --zip <archive.zip> --output <feedback.json>`。
+复用普通导出 ZIP，优先执行 `python -B tools/log_simulation_feedback.py --zip <archive.zip> --stdout-only`，直接读取一份完整 JSON，不落盘。需要保留报告时，以 `--output <feedback.json>` 替换 `--stdout-only`；只允许在现有工作区目录新建文件，不创建父目录、不覆盖旧报告。
 
 它输出LOG-SIM-01..05的有界字段反馈，不执行模拟器、ZIP命令或硬件操作，也不替代已有现场差异报告。
 

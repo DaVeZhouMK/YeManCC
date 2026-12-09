@@ -244,14 +244,14 @@
       "releasePath": "RTSS-Overlays/YeManOBS-L-1.ovl",
       "assetPath": "Original/RTSS-Overlays/YeManOBS-L-1.ovl",
       "fallbackPath": "PowerControl/RTSS-Overlays/YeManOBS-L-1.ovl",
-      "sha256": "85BBA1D23B02BD5A5A1F7916DC07D0C4F392B7545964D5F29682F7FD2733E855"
+      "sha256": "C2B2A3F7A829A4F2E11C37B2979E5A6B0E4BDE23C5A2A8D6F1D285021A625648"
     },
     {
       "component": "RTSS-Overlays",
       "releasePath": "RTSS-Overlays/YeManOBS-W-1.ovl",
       "assetPath": "Original/RTSS-Overlays/YeManOBS-W-1.ovl",
       "fallbackPath": "PowerControl/RTSS-Overlays/YeManOBS-W-1.ovl",
-      "sha256": "B8558BC179C7F4383512C4CE86C266DF0E9B117F9917311DB85FE98999D88A6F"
+      "sha256": "9DE2286285DA758D4186228F6DED8F066E21122B905A146D9EC1FCDD99C83904"
     }
   ]
 }

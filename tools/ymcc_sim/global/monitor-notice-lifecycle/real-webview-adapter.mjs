@@ -9,6 +9,7 @@ export const ORIGINAL_ENTRIES=Object.freeze([MODULE+'/real-webview-selftest.mjs'
 export const FIXED_NODE='G:/YeManCC-Work/Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe';
 export const WEBVIEW_QUOTE_SOURCES=Object.freeze([
  'deps/json/json.hpp','native/monitor_desktop_hud.h','native/monitor_hud_drag.h',
+ 'native/monitor_hud_composition.h','native/monitor_hud_display_stack.h','native/monitor_hud_template_gesture.h',
  'native/monitor_hud_input_policy.h','native/monitor_hud_panel_input.h',
  'native/monitor_hud_placement.h','native/monitor_hud_recovery.h',
  'native/monitor_hud_serialization.h','native/monitor_hud_visibility.h',

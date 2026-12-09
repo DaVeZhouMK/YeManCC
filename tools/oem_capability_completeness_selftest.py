@@ -1,10 +1,11 @@
 """Independent completeness classification fixtures, no hardware or inspected code."""
-import json,pathlib,subprocess,sys,tempfile,unittest,shutil
+import os,json,pathlib,subprocess,sys,unittest,shutil
+from fixtures.sleep_residency.output_scope import bind_output_environment, fixture_temporary_directory
 TOOL=pathlib.Path(__file__).with_name('oem_capability_completeness_audit.py')
 class CapabilityCompletenessTests(unittest.TestCase):
  @classmethod
  def setUpClass(cls):
-  cls.tmp=tempfile.TemporaryDirectory();root=pathlib.Path(cls.tmp.name);cls.root=root;repo=root/'repo'
+  cls.tmp=fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-completeness-');cls.addClassCleanup(cls.tmp.cleanup);root=pathlib.Path(cls.tmp.name);cls.root=root;repo=root/'repo'
   files={
    'native/main.cpp':'const bool brightnessAvailable = rogLightingFamily; // YMCC renders a static two-zone split.',
    'FanLab/LightSetter/Program.cs':'["preset"] = 128; contract.SetColor.Invoke;',
@@ -22,11 +23,10 @@ class CapabilityCompletenessTests(unittest.TestCase):
    bindings.append({'deviceClass':full,'backendCandidate':backend,'bindingIssues':[],'callbacks':[{'method':'SetLedBrightness','runtimeOwner':'HandheldCompanion.Devices.IDevice','constantBooleanBody':'true'},{'method':'SetLEDPreset','runtimeOwner':'HandheldCompanion.Devices.OneXPlayerX1','constantBooleanBody':None}]})
   paths={}
   for name,data in [('native',{'modelCases':4,'models':native}),('sources',{'classes':sources}),('binding',{'classes':bindings})]:p=root/(name+'.json');p.write_text(json.dumps(data),encoding='utf-8');paths[name]=p
-  result=subprocess.run([sys.executable,str(TOOL),'--native-matrix',str(paths['native']),'--hc-devices',str(hc),'--source-reachability',str(paths['sources']),'--runtime-lighting',str(paths['binding']),'--repo',str(repo),'--output',str(root/'out')],capture_output=True,text=True,encoding='utf-8')
+  env=os.environ.copy();bind_output_environment(root,env)
+  result=subprocess.run([sys.executable,'-B',str(TOOL),'--native-matrix',str(paths['native']),'--hc-devices',str(hc),'--source-reachability',str(paths['sources']),'--runtime-lighting',str(paths['binding']),'--repo',str(repo),'--output',str(root/'out')],env=env,capture_output=True,text=True,encoding='utf-8')
   if result.returncode:raise RuntimeError(result.stdout+result.stderr)
   cls.report=json.loads((root/'out/oem-capability-completeness.json').read_text(encoding='utf-8'))
- @classmethod
- def tearDownClass(cls):cls.tmp.cleanup()
  def test_catalog_binding_without_source_stays_missing(self):self.assertEqual(self.report['summaryByFinding']['catalog-key-no-source']['classes'],['HandheldCompanion.Devices.SteamDeck'])
  def test_named_preset_does_not_pass_for_color_enum(self):self.assertEqual(self.report['summaryByFinding']['lighting-preset-no-call-route']['classes'],['HandheldCompanion.Devices.OneXPlayerX1'])
  def test_native_msi_brightness_is_not_confused_with_helper_base_stub(self):self.assertNotIn('HandheldCompanion.Devices.ClawA1M',self.report['summaryByFinding']['brightness-ui-to-noop']['classes']);self.assertIn('HandheldCompanion.Devices.AynLoki',self.report['summaryByFinding']['brightness-ui-to-noop']['classes'])
@@ -47,7 +47,8 @@ class CapabilityCompletenessTests(unittest.TestCase):
    if item['deviceClass'].endswith('OneXPlayerX1'):
     callback=next(c for c in item['callbacks'] if c['method']=='SetLedBrightness');callback.update(runtimeOwner='HandheldCompanion.Devices.OneXPlayerX1',constantBooleanBody=None)
   (root/'fixed-binding.json').write_text(json.dumps(binding),encoding='utf-8')
-  result=subprocess.run([sys.executable,str(TOOL),'--native-matrix',str(root/'fixed-native.json'),'--hc-devices',str(root/'HC'),'--source-reachability',str(root/'sources.json'),'--runtime-lighting',str(root/'fixed-binding.json'),'--repo',str(repo),'--output',str(root/'fixed-out')],capture_output=True,text=True,encoding='utf-8')
+  env=os.environ.copy();bind_output_environment(root,env)
+  result=subprocess.run([sys.executable,'-B',str(TOOL),'--native-matrix',str(root/'fixed-native.json'),'--hc-devices',str(root/'HC'),'--source-reachability',str(root/'sources.json'),'--runtime-lighting',str(root/'fixed-binding.json'),'--repo',str(repo),'--output',str(root/'fixed-out')],env=env,capture_output=True,text=True,encoding='utf-8')
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   report=json.loads((root/'fixed-out/oem-capability-completeness.json').read_text(encoding='utf-8'))
   self.assertNotIn('lighting-preset-no-call-route',report['summaryByFinding']);self.assertNotIn('brightness-ui-to-noop',report['summaryByFinding'])
@@ -55,13 +56,14 @@ class CapabilityCompletenessTests(unittest.TestCase):
   self.assertFalse(report['goalComplete']);self.assertIn('game-feedback-bridge-missing',report['summaryByFinding'])
  def controller_supplement_run(self, *, verified=True, stale=False):
   import hashlib
-  with tempfile.TemporaryDirectory() as tmp:
+  with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-completeness-') as tmp:
    output=pathlib.Path(tmp);repo=self.root/'repo'
    supplement={'schema':1,'HCCommit':'06c0b9544db2b1f39abf9cd3796225ccfb096103','committedSourcesVerified':verified,'missingCatalogInputCount':4,
     'sourceBindings':[{'role':role,'sha256':('stale' if stale and role=='nativeMain' else hashlib.sha256((repo/path).read_bytes()).hexdigest())} for role,path in [('nativeMain','native/main.cpp'),('inputHost','InputHost/Program.cs')]],
     'findings':[{'deviceClass':'HandheldCompanion.Devices.SteamDeck','id':'hc-controller-rear-keys-absent-from-catalog','status':'missing','referenceInputs':['L4','R4','L5','R5'],'missingInputCount':4}]}
    path=output/'controller-contract.json';path.write_text(json.dumps(supplement),encoding='utf-8')
-   result=subprocess.run([sys.executable,str(TOOL),'--native-matrix',str(self.root/'native.json'),'--hc-devices',str(self.root/'HC'),'--source-reachability',str(self.root/'sources.json'),'--runtime-lighting',str(self.root/'binding.json'),'--repo',str(repo),'--controller-contract',str(path),'--output',str(output/'out')],capture_output=True,text=True,encoding='utf-8')
+   env=os.environ.copy();bind_output_environment(output,env)
+   result=subprocess.run([sys.executable,'-B',str(TOOL),'--native-matrix',str(self.root/'native.json'),'--hc-devices',str(self.root/'HC'),'--source-reachability',str(self.root/'sources.json'),'--runtime-lighting',str(self.root/'binding.json'),'--repo',str(repo),'--controller-contract',str(path),'--output',str(output/'out')],env=env,capture_output=True,text=True,encoding='utf-8')
    reportPath=output/'out/oem-capability-completeness.json'
    return result,json.loads(reportPath.read_text(encoding='utf-8')) if reportPath.exists() else None
  def test_controller_layer_missing_keys_survive_completeness_join(self):

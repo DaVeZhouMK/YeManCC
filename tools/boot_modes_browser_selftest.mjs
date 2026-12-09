@@ -3,9 +3,9 @@ import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {runtimeBundle,outputDirectory,repo,hash,fingerprints,listenBootFixture} from './boot_modes_fixture/harness.mjs';
+import {runtimeBundle,outputDirectory,launchBootBrowser,reserveBootFixtureReport,captureBootFixturePng,writeBootFixtureFile,repo,hash,fingerprints,listenBootFixture} from './boot_modes_fixture/harness.mjs';
 import {buildBrowser} from './boot_modes_fixture/buildBrowser.mjs';
-const out=outputDirectory(process.argv.slice(2),'browser');
+const out=outputDirectory(process.argv.slice(2));
 const sleepGuardOnly=process.argv.includes('--sleep-guard');
 const externalPriorityOnly=process.argv.includes('--external-priority-global');
 const sidebarStatusOnly=process.argv.includes('--sidebar-status');
@@ -16,7 +16,7 @@ const fanCommonEditorOnly=process.argv.includes('--fan-common-editor-only');
 const fanCommonOnly=process.argv.includes('--fan-common')||fanCommonEditorOnly;
 if([sleepGuardOnly,externalPriorityOnly,sidebarStatusOnly,overlayStartupOnly,fanCommonOnly,performanceCeilingsOnly,controlCenterRetryOnly].filter(Boolean).length>1)throw Error('Select one bounded browser scope');
 const report={scope:overlayStartupOnly?'overlay-startup':sidebarStatusOnly?'sidebar-status':externalPriorityOnly?'external-priority-global':sleepGuardOnly?'sleep-guard':'all',wholeSuite:sleepGuardOnly||externalPriorityOnly||sidebarStatusOnly||overlayStartupOnly?'NOT_RUN':'executed',schema:1,suite:'boot-modes-browser',pass:false,isolation:'Startup-only actual PowerView/IntegratedPage with BootModesPanel/Workbench, Dropdown/Toggle/Slider/ScreenTouchpads and original gamepad engine; memory boot bridge and native IO; loopback server only. Browser replay, not installed-app or physical-controller acceptance.',assertions:[],layouts:[],shells:[],initialViewports:[],widthOwnership:[],screenshots:[],sourceHashes:{},pageErrors:[],networkRejected:[]};
-let browser,server;
+let browser,browserRun,server;
 const collectFailures=process.argv.includes('--collect-failures');
 report.collectFailures=collectFailures;report.fullSelectionCompleted=false;
 let resumeInitialViewport=process.argv.includes('--resume-initial-viewport'),resumeWrapperTeardown=process.argv.includes('--resume-wrapper-teardown'),resumeTouchConditional=process.argv.includes('--resume-touch-conditional');assert([resumeInitialViewport,resumeWrapperTeardown,resumeTouchConditional].filter(Boolean).length<=1,'Choose one original browser continuation');report.notRun=[];
@@ -29,7 +29,7 @@ const test=async(name,height,run)=>{if(resumeInitialViewport||resumeWrapperTeard
 const command=async(page,action)=>{await page.evaluate(action=>window.__bootGamepad.command(action),action);await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));};
 const focus=async(page,locator)=>{await locator.evaluate(el=>window.__bootGamepad.focus(el));};
 const passiveEditorCall=({op,value})=>op.startsWith('event.')||op.startsWith('common.read.')||op==='window.editorWidth'||op==='ipc.diagnostics.frontendTrace'||op==='ipc.input.shortcutRuntime.get'||(op==='ipc.power.lifecycle'&&!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===0);
-const shot=async(page,name)=>{const file=path.join(out,name+'.png');await page.screenshot({path:file});report.screenshots.push(file);return file;};
+const shot=async(page,name)=>{const file=await captureBootFixturePng(page,out,name+'.png');report.screenshots.push(file);return file;};
 const assertOverviewQuiet=async(page)=>assert.equal(await page.locator('.boot-panel-content').locator('.boot-status,.boot-boot-notice,.boot-error,[role="status"],[role="alert"],[aria-live]').count(),0,'The four-mode overview must not render status or error notices');
 const assertEditorTopQuiet=async(page)=>{
  const top=page.locator('.boot-workbench-top');
@@ -66,6 +66,8 @@ const auditRows=async(page,height,category,variant='default')=>{
 const selectOption=async(page,trigger,label)=>{
  await focus(page,trigger);await command(page,'confirm');await page.waitForSelector('[role="listbox"]');const position=await page.getByRole('option').evaluateAll((nodes,label)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===label)}),label);assert(position.current>=0,'Dropdown has no focused option');assert(position.target>=0,'Missing option '+label);for(let n=0;n<Math.abs(position.target-position.current);n++)await command(page,position.target>position.current?'nav-down':'nav-up');await command(page,'confirm');await page.waitForSelector('[role="listbox"]',{state:'detached'});assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);
 };
+const reportName='boot-modes-browser.json';
+reserveBootFixtureReport(out,reportName,'Boot Modes browser',{schema:1,suite:report.suite,scope:report.scope},['boot-runtime.mjs','boot-browser.js','boot-browser.css','index.html'],{screenshots:true});
 try{
  const runtime=await runtimeBundle(out),built=await buildBrowser(out,await runtime.boot.captureBootModeSnapshot());report.sourceHashes={...fingerprints(runtime.inputs),...built.sourceHashes};
  const publicRoot=path.join(repo,'public');
@@ -74,7 +76,7 @@ try{
   else {const candidate=path.resolve(publicRoot,file);if(candidate.startsWith(publicRoot+path.sep)&&fs.existsSync(candidate)&&fs.statSync(candidate).isFile()){source=candidate;report.sourceHashes[path.relative(repo,candidate).replaceAll('\\','/')]=hash(candidate);}}
   if(!source){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',source.endsWith('.js')?'application/javascript':source.endsWith('.css')?'text/css':source.endsWith('.svg')?'image/svg+xml':source.endsWith('.png')?'image/png':source.endsWith('.jpg')?'image/jpeg':source.endsWith('.mp4')?'video/mp4':source.endsWith('.gif')?'image/gif':'text/html');res.end(fs.readFileSync(source));});
  await listenBootFixture(server);const origin='http://127.0.0.1:'+server.address().port;
- const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_boot_preview.cjs')('playwright');browser=await chromium.launch({channel:'msedge',headless:true});
+ browserRun=await launchBootBrowser(()=>createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_boot_preview.cjs')('playwright').chromium);browser=browserRun.browser;
  for(const height of [720,800]){
   const page=await browser.newPage({viewport:{width:1280,height},reducedMotion:'no-preference'});page.setDefaultTimeout(4000);page.on('pageerror',error=>report.pageErrors.push({height,error:error.message}));
   await page.addInitScript(()=>{const active=new Set(),events=[];const add=window.addEventListener.bind(window),remove=window.removeEventListener.bind(window);window.addEventListener=(type,listener,options)=>{if(type==='boot-mode:changed'){active.add(listener);events.push('add');}return add(type,listener,options);};window.removeEventListener=(type,listener,options)=>{if(type==='boot-mode:changed'){active.delete(listener);events.push('remove');}return remove(type,listener,options);};window.__bootReceiptProbe={count:()=>active.size,events};});
@@ -85,7 +87,7 @@ try{
      await page.evaluate(()=>{
       window.__bootCommonFixture={taskOn:true,desiredOn:true,failOnce:true,async applyTask(enabled){
        this.taskOn=enabled;
-       if(this.failOnce){this.failOnce=false;throw Error('scheduler confirmation lost');}
+       if(this.failOnce){this.failOnce=false;this.desktopReadFailure=true;throw Error('scheduler confirmation lost');}
        return enabled;
       },async save(section,value){
        if(section!=='startupDesired'||typeof value.bootControlCenter!=='boolean')throw Error('Unexpected preferences');
@@ -109,7 +111,13 @@ try{
      await focus(page,retry);await command(page,'confirm');
      await retry.waitFor({state:'detached'});
      assert.equal(await toggle.getAttribute('aria-checked'),'false');
-     assert.equal(await page.locator('.boot-common-startup .err-bar').count(),0);
+     const notice=page.locator('.boot-common-startup .err-bar');
+     assert.match(await notice.innerText(),/部分通用启动状态未能读取/);
+     await page.evaluate(()=>{
+      window.__bootCommonFixture.desktopReadFailure=false;
+      window.dispatchEvent(new CustomEvent('boot-mirror-changed-fixture'));
+     });
+     await notice.waitFor({state:'detached'});
      const calls=await writes();
      assert.deepEqual(calls.filter(c=>c.op==='common.write.bootMirror').map(c=>c.value),[false,false]);
      assert.deepEqual(calls.filter(c=>c.op!=='common.write.bootMirror').map(c=>c.value),[{section:'startupDesired',value:{bootControlCenter:false}}]);
@@ -705,6 +713,8 @@ try{
  await test('no page errors or non-loopback network requests',null,async()=>{assert.deepEqual(report.pageErrors,[]);assert.deepEqual(report.networkRejected,[]);});
   report.fullSelectionCompleted=true;report.pass=report.assertions.length>0&&report.assertions.every(a=>a.pass);
  }catch(error){if(!error?.bootBrowserCaseFailure)report.assertions.push({name:'build and mount actual components',pass:false,error:error.stack||String(error)});}
-finally{await browser?.close();if(server)await new Promise(resolve=>server.close(resolve));report.counts={passed:report.assertions.filter(a=>a.pass).length,failed:report.assertions.filter(a=>!a.pass).length};fs.writeFileSync(path.join(out,'boot-modes-browser.json'),JSON.stringify(report,null,2));}
+finally{
+ try{await browserRun?.close();}catch(error){report.pass=false;report.assertions.push({name:'close browser and reclaim scratch',pass:false,error:error.stack||String(error)});}
+ if(server)await new Promise(resolve=>server.close(resolve));report.counts={passed:report.assertions.filter(a=>a.pass).length,failed:report.assertions.filter(a=>!a.pass).length};writeBootFixtureFile(out,reportName,JSON.stringify(report,null,2));}
 console.log(JSON.stringify({pass:report.pass,counts:report.counts,report:path.join(out,'boot-modes-browser.json'),failures:report.assertions.filter(a=>!a.pass).map(a=>({height:a.height,name:a.name,error:a.error.split('\n')[0].slice(0,240)}))},null,2));if(!report.pass)process.exitCode=1;
 

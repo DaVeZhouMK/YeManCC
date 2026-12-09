@@ -1,6 +1,10 @@
 """Synthetic PE fixtures only. No DLL or product process is loaded."""
-import importlib.util, struct, tempfile
+import importlib.util, struct, sys
 from pathlib import Path
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 spec=importlib.util.spec_from_file_location('audit',Path(__file__).with_name('hc_native_import_audit.py'))
 audit=importlib.util.module_from_spec(spec);spec.loader.exec_module(audit)
 def fixture(is64):
@@ -27,7 +31,16 @@ bad=bytearray(fixture(True));struct.pack_into('<I',bad,0x98+112+8,0xDEADBEEF)
 try:audit.pe_imports(bad)
 except ValueError:checks+=1
 else:raise AssertionError('unmapped RVA incorrectly treated as no imports')
-with tempfile.TemporaryDirectory(prefix='hc-slim-native-selftest-') as temp:
+for kind, index, size in [('normal', 1, 40), ('delay', 13, 64)]:
+    bad = bytearray(fixture(True)); dirs = 0x98 + 112
+    for entry in (1, 13): struct.pack_into('<II', bad, dirs + entry*8, 0, 0)
+    struct.pack_into('<II', bad, dirs + index*8, 0x1400, size)
+    for tail_bytes in (0, 7):
+        try: audit.pe_imports(bad[:0x600 + tail_bytes])
+        except ValueError as exc:
+            assert str(exc) == f'truncated {kind} import descriptor'; checks += 1
+        else: raise AssertionError(f'incomplete {kind} descriptor accepted as terminator')
+with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='hc-slim-native-selftest-') as temp:
     root=Path(temp);(root/'malformed.exe').write_bytes(b'MZ');(root/'literal-only.bin').write_bytes(b'libVIIPER.dll')
     result=audit.scan(root)
     assert len(result['errors'])==1;checks+=1

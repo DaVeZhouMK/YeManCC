@@ -3,7 +3,7 @@ The only real helper invocation is NO ARGUMENTS (usage rc=2) or a broken
 PyInstaller runtime which cannot enter Python. No TDP/driver command is issued.
 """
 from __future__ import annotations
-import argparse,datetime,hashlib,json,pathlib,shutil,subprocess,zipfile
+import argparse,datetime,hashlib,json,os,pathlib,shutil,subprocess,zipfile
 from log_frequency_selftest import ROOT,extract
 from steam_log_export_selftest import PRELUDE as ARCHIVE_PRELUDE
 PRELUDE=r"""
@@ -32,6 +32,7 @@ PRELUDE=r"""
 #include "buffered_domain_log.h"
 #include "process_efficiency.h"
 #include "sleep_power_state.h"
+#include "sleep_power_revocation.h"
 using json=nlohmann::json;namespace fspath=std::filesystem;
 static std::wstring g_testRoot,kTdpDaemonExe,POWER_CONTROL_DIR;
 static std::wstring yemancc_data_dir(){const auto dir=fspath::path(g_testRoot)/L"data";fspath::create_directories(dir);return dir.wstring();}
@@ -63,6 +64,8 @@ static unsigned pipeCalls=0;static bool pipeThrows=false,pipeStale=false;static 
 static bool sharedResumeReady=true;
 static std::uint64_t sharedSuspendSerial=3,sharedNotificationSequence=20,sharedPublicationRevision=71;
 static unsigned powerReadsUntilAdvance=0,powerReadsUntilPublication=0;
+static ymcc::sleeppower::RevocationMirrors daemonRevocations;
+static unsigned long long currentPowerGeneration(){return g_powerGeneration.load();}
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,std::uint32_t bytes) noexcept {
  if(bytes!=sizeof(*value))return 0;
  if(powerReadsUntilAdvance&&!--powerReadsUntilAdvance)++sharedNotificationSequence;
@@ -74,16 +77,16 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
 }
 [[maybe_unused]] static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out) noexcept {return ymcc::sleeppower::capturePower(readSharedSystemPower,out);}
 [[maybe_unused]] static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power) noexcept {return ymcc::sleeppower::powerCurrent(readSharedSystemPower,power);}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& power){return daemonRevocations.observe(readSharedSystemPower,power);}
 static json lastPipeRequest;
 static void settleTdpDaemonBootstrap(bool = false){}
 """
 DAEMON_MEMORY_PIPE=r"""
-static json tdpDaemonPipeRequest(const json& req,DWORD,ULONGLONG=0,unsigned long long=0,const ymcc::sleeppower::SharedPowerV1* = nullptr){
+static json tdpDaemonPipeRequest(const json& req,DWORD,ULONGLONG=0,unsigned long long=0,const PowerPolicyWriteScope* = nullptr){
  ++pipeCalls;lastPipeRequest=req;if(pipeThrows)throw std::runtime_error("fixture-pipe-first-error Authorization: Bearer fixture-secret");if(pipeStale)++g_powerGeneration;
  json out=mockPipeResult;out["version"]=1;out["requestId"]=req["requestId"];return out;
 }
 """
-DAEMON_FIXTURE=DAEMON_POWER_FIXTURE+DAEMON_MEMORY_PIPE
 RESUME_PIPE_FIXTURE=r"""
 static const wchar_t* kTdpDaemonPipeName=L"fixture-inert-pipe";
 static std::mutex g_tdpPipeSessionMx;
@@ -96,12 +99,14 @@ static BOOL fixtureWaitNamedPipe(LPCWSTR,DWORD){throw std::runtime_error("unexpe
 static BOOL fixtureWriteFile(HANDLE,const void* data,DWORD size,DWORD*,OVERLAPPED*){
  ++pipeCalls;lastPipeRequest=json::parse(std::string(static_cast<const char*>(data),size));fixtureTransfer=size;return TRUE;
 }
+static bool revokeOnReset=false,revokeAfterWrite=false;
 static BOOL fixtureReadFile(HANDLE,void* data,DWORD size,DWORD*,OVERLAPPED*){
+ if(revokeAfterWrite)daemonRevocations.revoke();
  json out=mockPipeResult;out["version"]=1;out["sessionVersion"]=2;out["requestId"]=lastPipeRequest["requestId"];
  const auto text=out.dump();if(text.size()>size)throw std::runtime_error("fixture reply does not fit");
  std::copy(text.begin(),text.end(),static_cast<char*>(data));fixtureTransfer=static_cast<DWORD>(text.size());return TRUE;
 }
-static BOOL fixtureResetEvent(HANDLE){return TRUE;}
+static BOOL fixtureResetEvent(HANDLE){if(revokeOnReset)daemonRevocations.revoke();return TRUE;}
 static DWORD fixtureWait(HANDLE,DWORD){return WAIT_OBJECT_0;}
 static BOOL fixtureResult(HANDLE,OVERLAPPED*,DWORD* size,BOOL){*size=fixtureTransfer;return TRUE;}
 #define WaitNamedPipeW fixtureWaitNamedPipe
@@ -132,7 +137,7 @@ int main(){
  cases["pending-public-power-does-not-resume"]=rejectedResume(scope());
  sharedResumeReady=true;
  for(const auto [name,read]:std::array<std::pair<const char*,unsigned>,3>{{
-    {"ingress-after-handler-admission",3},{"ingress-at-pipe-lock",4},{"ingress-before-transfer",5}}}){
+    {"ingress-after-handler-admission",8},{"ingress-at-pipe-lock",9},{"ingress-before-transfer",10}}}){
    powerReadsUntilAdvance=read;
    cases[name]=rejectedResume(scope())&&!powerReadsUntilAdvance&&pipeCloses==0;
  }
@@ -152,7 +157,7 @@ int main(){
  cases["set-without-publication-cannot-use-current-ready"]=rejectedSet(missingPublication);
  auto oldSet=set(setScope());++sharedPublicationRevision;
  cases["set-from-older-publication-in-same-scope-performs-no-write"]=rejectedSet(oldSet);
- powerReadsUntilPublication=5;
+ powerReadsUntilPublication=10;
  cases["set-publication-retired-immediately-before-transfer"]=rejectedSet(set(setScope()))&&!powerReadsUntilPublication;
  powerReadsUntilPublication=0;
  const auto previousSuspend=setScope();++sharedSuspendSerial;
@@ -163,7 +168,7 @@ int main(){
  cases["pending-public-power-does-not-set"]=rejectedSet(set(setScope()));
  sharedResumeReady=true;
  for(const auto [name,read]:std::array<std::pair<const char*,unsigned>,3>{{
-    {"set-revoked-after-handler-admission",3},{"set-revoked-at-pipe-lock",4},{"set-revoked-before-transfer",5}}}){
+    {"set-revoked-after-handler-admission",8},{"set-revoked-at-pipe-lock",9},{"set-revoked-before-transfer",10}}}){
    powerReadsUntilAdvance=read;
    cases[name]=rejectedSet(set(setScope()))&&!powerReadsUntilAdvance;
    powerReadsUntilAdvance=0;
@@ -172,6 +177,31 @@ int main(){
  daemonHandler(set(setScope()));
  cases["current-set-crosses-healthy-pipe-once-with-original-operation"]=pipeCalls==count+1&&
      lastPipeRequest["args"]==json{{"watts",31}}&&!lastPipeRequest.contains("powerScope")&&pipeCloses==0;
+ for(auto request:{set(setScope()),resume(scope())}){
+   const auto op=request["op"].get<std::string>();
+   const auto beforeWrite=pipeCalls,beforeLease=hardwareLeaseCalls;
+   request["_nativeTdpDeadlineTick"]=0;
+   request["_nativeTdpPowerGeneration"]=0;
+   const auto permit=bindTdpDaemonPower(false,request);
+   cases[op+"-receiver-overwrites-native-fields"]=request["_nativeTdpDeadlineTick"]>GetTickCount64()&&request["_nativeTdpPowerGeneration"]==g_powerGeneration.load();
+   daemonRevocations.revoke(); // Same Ready snapshot throughout: only the original registration can catch this.
+   try{actualDaemonHandler(request,permit.get());cases[op+"-sticky-queue-revocation"]=false;}
+   catch(const std::exception& e){cases[op+"-sticky-queue-revocation"]=pipeCalls==beforeWrite&&hardwareLeaseCalls==beforeLease&&std::string(e.what()).find("submitted=false")!=std::string::npos;}
+   revokeOnReset=true;
+   try{daemonHandler(request);cases[op+"-sticky-revocation-at-transfer"]=false;}
+   catch(const std::exception& e){cases[op+"-sticky-revocation-at-transfer"]=pipeCalls==beforeWrite&&pipeCloses==0&&std::string(e.what()).find("submitted=false")!=std::string::npos;}
+   revokeOnReset=false;
+   revokeAfterWrite=true;
+   cases[op+"-committed-reply-survives-later-revocation"]=daemonHandler(request).value("ok",false)&&pipeCalls==beforeWrite+1;
+   revokeAfterWrite=false;
+ }
+ auto mismatched=scope();mismatched["generation"]=wakeGeneration+1;
+ cases["inner-resume-generation-must-match-captured-proof"]=rejectedResume(mismatched);
+ sharedResumeReady=false;
+ const auto beforeControl=pipeCalls,beforeControlLease=hardwareLeaseCalls;
+ cases["ping-and-quit-do-not-require-hardware-admission"]=daemonHandler({{"op","ping"}}).value("ok",false)&&
+     tdpDaemonPipeRequest({{"op","quit"},{"requestId","cleanup"}},2000).value("ok",false)&&pipeCalls==beforeControl+2&&hardwareLeaseCalls==beforeControlLease;
+ sharedResumeReady=true;
  const bool ok=std::all_of(cases.begin(),cases.end(),[](const json& value){return value==true;});
  std::cout<<json{{"ok",ok},{"cases",cases}}.dump(2)<<'\n';return ok?0:1;
 }
@@ -180,7 +210,7 @@ START_ADMISSION_FIXTURE=r"""
 enum PowerLifecycle{Ready,Suspending,Suspended,Resuming};
 static std::mutex g_tdpDaemonLifecycleMx;
 static unsigned creates=0,resumes=0,kills=0,closed=0,attaches=0,retained=0;
-static bool advanceBeforeCreate=false,advanceAfterCreate=false,advanceAfterAttach=false,reuseExternal=false,advanceOnExternalOpen=false;
+static bool advanceBeforeCreate=false,advanceAfterCreate=false,advanceAfterAttach=false,reuseExternal=false,advanceOnExternalOpen=false,revokeAfterAttach=false;
 static HANDLE fixtureHandle(unsigned id){return reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(id));}
 static HANDLE ensureTdpDaemonJob(){return fixtureHandle(1);}
 static bool tdpDaemonSessionAlive(){return false;}
@@ -207,7 +237,7 @@ static BOOL createProcess(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIB
 static BOOL fixtureWaitNamedPipe(LPCWSTR,DWORD){return reuseExternal;}
 static HANDLE fixtureCreateFile(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE){return fixtureHandle(4);}
 static HANDLE fixtureOpenProcess(DWORD,BOOL,DWORD){if(advanceOnExternalOpen)++sharedNotificationSequence;return fixtureHandle(5);}
-static BOOL fixtureAssign(HANDLE,HANDLE){++attaches;if(advanceAfterAttach)++sharedNotificationSequence;return TRUE;}
+static BOOL fixtureAssign(HANDLE,HANDLE){++attaches;if(advanceAfterAttach)++sharedNotificationSequence;if(revokeAfterAttach)daemonRevocations.revoke();return TRUE;}
 static BOOL fixtureTerminate(HANDLE h,UINT){if(h!=fixtureHandle(2))throw std::runtime_error("fixture refuses external termination");++kills;return TRUE;}
 static DWORD fixtureResume(HANDLE){++resumes;return 1;}
 static DWORD fixtureWait(HANDLE,DWORD){return WAIT_OBJECT_0;}
@@ -251,6 +281,14 @@ int main(){
  advanceAfterAttach=true;
  cases["revoked-after-job-attach-retires-only-suspended-child"]=rejected(scope())&&creates==countCreates+1&&resumes==countResumes&&kills==countKills+1&&attaches==countAttaches+1&&closed==countClosed+2;
  advanceAfterAttach=false;
+ auto queued=scope();const auto permit=bindTdpDaemonPower(true,queued);
+ daemonRevocations.revoke();
+ const auto queuedCreates=creates,queuedResumes=resumes,queuedKills=kills;
+ try{actualStartHandler(queued,permit.get());cases["revoked-queued-start-with-same-publication-is-not-rebound"]=false;}
+ catch(const std::exception&){cases["revoked-queued-start-with-same-publication-is-not-rebound"]=creates==queuedCreates;}
+ revokeAfterAttach=true;
+ cases["same-publication-revoked-before-resume-retires-suspended-child"]=rejected(scope())&&creates==queuedCreates+1&&resumes==queuedResumes&&kills==queuedKills+1;
+ revokeAfterAttach=false;
  countCreates=creates;countAttaches=attaches;countClosed=closed;
  reuseExternal=true;advanceOnExternalOpen=true;
  cases["revoked-while-opening-existing-helper-never-adopts-it"]=rejected(scope())&&creates==countCreates&&attaches==countAttaches&&closed==countClosed+2;
@@ -264,33 +302,42 @@ int main(){
  std::cout<<json{{"ok",ok},{"cases",cases}}.dump(2)<<'\n';return ok?0:1;
 }
 """
+def daemon_power_source(text):
+ types=('struct PowerWriteAdmissionRejected :', 'class PowerPolicyWriteScope {')
+ return '\n'.join(extract(text,anchor)+';' for anchor in types)+'\n'+extract(
+  text,'static std::shared_ptr<const PowerPolicyWriteScope> bindTdpDaemonPower(')+'\n'
+
+def daemon_body(text, startup=False):
+ return extract(text,'ipc_on_queued_power("tdpDaemon.'+('start' if startup else 'request')+'", [](const json& a,').split(' -> json ',1)[1]
+
 def daemon_admission_only(output_dir,startup=False):
  output_dir.mkdir(parents=True,exist_ok=False)
  source=ROOT/'native/main.cpp'
  raw=source.read_bytes();text=raw.decode('utf-8-sig')
- handler=extract(text,'ipc_on("tdpDaemon.'+('start' if startup else 'request')+'", [](const json& a) -> json {')
+ handler=daemon_body(text,startup)
  code=PRELUDE+r'''
 static json tdpParentContext(const json&,const char*){return json::object();}
 static void observeTdpRuntimeIdentity(bool=false){}
 static void appendTdpObservation(const char*,json){}
-'''+DAEMON_POWER_FIXTURE
- code+='\n'+extract(text,'static bool captureTdpPowerScope(const json& scope, ymcc::sleeppower::SharedPowerV1& power) {')
- code+='\n'+extract(text,'static bool captureTdpPowerPublication(')
+'''+DAEMON_POWER_FIXTURE+daemon_power_source(text)
  if startup:
   body=handler[handler.index('{'):].replace('ymcc::processEfficiency::createProcess','fixtureProcess::createProcess').replace('ymcc::tdpdiag::DaemonStartupCapture','ymcc::tdpdiag::FixtureDaemonStartupCapture')
-  code+=START_ADMISSION_FIXTURE+'\nstatic json actualStartHandler(const json& a) '+body+'\n'+START_ADMISSION_TESTS
+  code+=START_ADMISSION_FIXTURE+'\nstatic json actualStartHandler(const json& a,const PowerPolicyWriteScope* startPower) '+body+r'''
+static json actualStartHandler(json a){const auto permit=bindTdpDaemonPower(true,a);return actualStartHandler(a,permit.get());}
+'''+START_ADMISSION_TESTS
  else:
-  code+='\n'+extract(text,'static void requireTdpRequestAdmission(')+'\n'+RESUME_PIPE_FIXTURE+'\n'+extract(text,'static json tdpDaemonPipeRequest(')+ '\nstatic json actualDaemonHandler(const json& a) '+handler[handler.index('{'):]+r'''
+  code+='\n'+extract(text,'static void requireTdpRequestAdmission(')+'\n'+RESUME_PIPE_FIXTURE+'\n'+extract(text,'static json tdpDaemonPipeRequest(')+ '\nstatic json actualDaemonHandler(const json& a,const PowerPolicyWriteScope* admittedPower) '+handler+r'''
 static json daemonHandler(json a){
- a["_nativeTdpDeadlineTick"]=GetTickCount64()+500;
- a["_nativeTdpPowerGeneration"]=g_powerGeneration.load();
- return actualDaemonHandler(a);
+ const auto permit=bindTdpDaemonPower(false,a);
+ return actualDaemonHandler(a,permit.get());
 }
 '''+RESUME_ADMISSION_TESTS
  cpp=output_dir/'harness.cpp';cpp.write_text(code,encoding='utf-8');exe=output_dir/'harness.exe'
  vcvars=pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
  build=output_dir/'build.cmd';build.write_text(f'@echo off\ncall "{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "{cpp}" /I"{ROOT/"deps/json"}" /I"{ROOT/"native"}" /Fo"{output_dir/"harness.obj"}" /Fe"{exe}"\n',encoding='utf-8')
- compiled=subprocess.run(['cmd.exe','/d','/c',str(build)],cwd=output_dir,capture_output=True,timeout=60)
+ offline_cl=os.environ.get('YMCC_OFFLINE_CL')
+ command=[offline_cl,'/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2',str(cpp),f'/I{ROOT/"deps/json"}',f'/I{ROOT/"native"}',f'/Fo{output_dir/"harness.obj"}',f'/Fe{exe}'] if offline_cl else ['cmd.exe','/d','/c',str(build)]
+ compiled=subprocess.run(command,cwd=output_dir,capture_output=True,timeout=60)
  (output_dir/'compile.log').write_bytes(compiled.stdout+compiled.stderr)
  if compiled.returncode:print((compiled.stdout+compiled.stderr).decode(errors='replace'));return compiled.returncode
  tested=subprocess.run([str(exe)],cwd=output_dir,capture_output=True,timeout=30)
@@ -682,9 +729,7 @@ def main():
  storage=[]
  if 'static bool publishTdpRuntimeIdentitySnapshot(' in text:
   storage=[extract(text,s) for s in ['bool sgWriteFileAtomicFlags(', 'static bool sgWriteFileAtomic(', 'static bool startupParseJson(', 'static bool startupReadJsonFile(', 'static bool tdpRuntimeIdentityDocumentValid(', 'static bool publishTdpRuntimeIdentitySnapshot(']]
- funcs=storage+[extract(text,s) for s in signatures];daemon=extract(text,'ipc_on("tdpDaemon.request", [](const json& a) -> json {');observe=extract(text,'ipc_on("tdp.observe",[](const json& a)->json {');handler=extract(text,'ipc_on("shell.run", [](const json& a) -> json {');body=handler[handler.index('{'):];archive=text[text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'):text.index('// 进程内实时检测 SMT',text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'))]; archive=archive.replace('#include "sleep_export_diagnostics_native.inc"','// Unrelated sleep IPC is outside this archive consumer.'); archive_prelude=ARCHIVE_PRELUDE[ARCHIVE_PRELUDE.index('struct RunOut'):ARCHIVE_PRELUDE.index('static json checks=')]; code=PRELUDE+'\n'+archive_prelude+'\n'+'\n'.join(funcs)+'\n'+archive+'\nstatic json shellHandler(const json& a) '+body+'\n'+DAEMON_FIXTURE+'\n'+extract(text,'static void requireTdpRequestAdmission(')+'\nstatic json actualDaemonHandler(const json& a) '+daemon[daemon.index('{'):]+'''\n// The parent fixture replaces IPC/pipe leaves. Model the real receiver's native\n// admission here; actual pool/lock/deadline behavior is tested separately.\nstatic json daemonHandler(json a){\n const auto op=a.value("op",std::string{});\n if(op=="set"||op=="resume"){a["_nativeTdpDeadlineTick"]=GetTickCount64()+std::clamp(a.value("timeoutMs",3000u),100u,10000u);a["_nativeTdpPowerGeneration"]=g_powerGeneration.load();}\n return actualDaemonHandler(a);\n}\n'''+'\nstatic json observeHandler(const json& a) '+observe[observe.index('{'):]+'\n'+TESTS
- handler_anchor='\nstatic json actualDaemonHandler('
- code=code.replace(handler_anchor,'\n'+extract(text,'static bool captureTdpPowerScope(const json& scope, ymcc::sleeppower::SharedPowerV1& power) {')+'\n'+extract(text,'static bool captureTdpPowerPublication(')+handler_anchor,1)
+ funcs=storage+[extract(text,s) for s in signatures];daemon=daemon_body(text);observe=extract(text,'ipc_on("tdp.observe",[](const json& a)->json {');handler=extract(text,'ipc_on("shell.run", [](const json& a) -> json {');body=handler[handler.index('{'):];archive=text[text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'):text.index('// 进程内实时检测 SMT',text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'))]; archive=archive.replace('#include "sleep_export_diagnostics_native.inc"','// Unrelated sleep IPC is outside this archive consumer.'); archive_prelude=ARCHIVE_PRELUDE[ARCHIVE_PRELUDE.index('struct RunOut'):ARCHIVE_PRELUDE.index('static json checks=')]; code=PRELUDE+'\n'+archive_prelude+'\n'+'\n'.join(funcs)+'\n'+archive+'\nstatic json shellHandler(const json& a) '+body+'\n'+DAEMON_POWER_FIXTURE+daemon_power_source(text)+DAEMON_MEMORY_PIPE+'\n'+extract(text,'static void requireTdpRequestAdmission(')+'\nstatic json actualDaemonHandler(const json& a,const PowerPolicyWriteScope* admittedPower) '+daemon+'''\nstatic json daemonHandler(json a){const auto permit=bindTdpDaemonPower(false,a);return actualDaemonHandler(a,permit.get());}\n'''+'\nstatic json observeHandler(const json& a) '+observe[observe.index('{'):]+'\n'+TESTS
  cpp=run/'harness.cpp';cpp.write_text(code,encoding='utf-8');exe=run/'harness.exe';vcvars=pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
  command=f'call "{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "{cpp}" /I"{ROOT/"deps/json"}" /I"{ROOT/"native"}" /Fo"{run/"harness.obj"}" /Fe"{exe}" /link advapi32.lib user32.lib'
  batch=run/'build.cmd';batch.write_text('@echo off\n'+command+'\n',encoding='utf-8');compiled=subprocess.run(['cmd.exe','/d','/c',str(batch)],cwd=run,capture_output=True,text=True,errors='replace');(run/'compile.log').write_text(compiled.stdout+compiled.stderr,encoding='utf-8')

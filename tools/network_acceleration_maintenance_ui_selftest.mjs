@@ -1,0 +1,324 @@
+// Offline fixture: production renderer bridge and shared power source, fake IPC only.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {createRequire} from 'node:module';
+const require=createRequire(new URL('../package.json',import.meta.url));
+const ts=require('typescript');
+const {parse,compileScript}=require('vue/compiler-sfc');
+const read=file=>fs.readFileSync(new URL(`../${file}`,import.meta.url),'utf8');
+function load(file,imports){return evaluate(read(file),imports);}
+function evaluate(source,imports,window){
+    const {outputText}=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}});
+    const exports={};
+    new Function('require','exports','window',outputText)(name=>{
+        assert(Object.hasOwn(imports,name),`unbound fixture import: ${name}`);
+        return imports[name];
+    },exports,window);
+    return exports;
+}
+const view=read('src/views/PowerView.vue');
+const {descriptor,errors}=parse(view,{filename:'PowerView.vue'});
+assert.deepEqual(errors,[]);
+compileScript(descriptor,{id:'network-maintenance-fixture',inlineTemplate:true});
+assert.match(descriptor.template.content,/@click="confirmNetworkMaintenance"/);
+assert.match(descriptor.template.content,/@click="requestNetworkMaintenance\('rollback'\)"/);
+assert.match(descriptor.template.content,/唤醒后和 GamingHome 自动启动网络加速时，只使用已迁移的启用任务/);
+assert.equal((descriptor.scriptSetup.content.match(/await maintainNetworkAccelerationStartup\(/g)||[]).length,1);
+const defer=()=>{let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve};};
+const ready=(generation=4,publicationRevision=11)=>({phase:'ready',generation,suspendSerial:generation+3,
+    observedNotificationSequence:generation+4,publicationRevision,known:true,hardwareWritesAllowed:true,notificationPending:false});
+const cases=[];
+async function scenario(name,test){
+    let fact=ready(), readPort=null, sendPort=null, bootPort=null;
+    const sent=[];
+    const commands=[];
+    const ipc={
+        on:()=>()=>{},
+        async invoke(cmd,args,opts){
+            commands.push(cmd);
+            if(cmd==='power.lifecycle')return readPort?readPort(opts):fact;
+            if(cmd==='updateAccel.bootTask')return bootPort?bootPort(args):{ok:true,enabled:1,present:1,coordinated:0};
+            const operation=cmd==='bootTask.networkAccelerationMigrate'?'migrate':'rollback';
+            assert.equal(cmd,operation==='migrate'?'bootTask.networkAccelerationMigrate':'bootTask.networkAccelerationRollback');
+            sent.push({cmd,args,opts});
+            const receipt={ok:true,status:'complete',operation,slot:args.slot,powerGeneration:args.powerScope[0],powerPublication:args.powerPublicationRevision};
+            return sendPort?sendPort(receipt):receipt;
+        },
+    };
+    // The actual projection uses the same IPC fake for its first shared read.
+    const power=load('src/bridge/powerLifecycleState.ts',{'./ipc':ipc});
+    const started=defer();
+    const release=power.onSharedPowerLifecycle(state=>{if(power.isSharedPowerLifecycleAdmitted(state))started.resolve()});
+    await started.promise;
+    const bridge=load('src/bridge/networkAccelerationStartup.ts',{
+        './powerLifecycleState':power,'./ipc':ipc,'./yeman':{createTask(){assert.fail('must not create an unrelated task');}},
+        './settingsRepository':{getSettingsGeneration:()=>1,assertSettingsGeneration:g=>assert.equal(g,1),
+            loadSettings:async()=>({startupDesired:{networkAccelerationOnBoot:true}}),getSettingsRecoveryState:()=>({status:'ready'}),
+            updateSettings(){assert.fail('maintenance must not persist a toggle setting');}},
+    });
+    const publish=next=>{fact=next;power.beginSharedPowerLifecycleReadback()(fact);};
+    try{await test({bridge,power,commands,sent,publish,setRead:f=>readPort=f,setSend:f=>sendPort=f,setBoot:f=>bootPort=f,current:()=>power.getSharedPowerLifecycle()});cases.push(name);}
+    finally{release();}
+}
+await scenario('fixed slot and exact freshly confirmed wire publication',async({bridge,sent,commands})=>{
+    await bridge.maintainNetworkAccelerationStartup('migrate',0);
+    await bridge.maintainNetworkAccelerationStartup('rollback',1);
+    assert.deepEqual(sent,[{cmd:'bootTask.networkAccelerationMigrate',args:{slot:0,powerScope:[4,7,8],powerPublicationRevision:11},opts:undefined},
+        {cmd:'bootTask.networkAccelerationRollback',args:{slot:1,powerScope:[4,7,8],powerPublicationRevision:11},opts:undefined}]);
+    assert.deepEqual(commands.slice(-4),['power.lifecycle','bootTask.networkAccelerationMigrate','power.lifecycle','bootTask.networkAccelerationRollback']);
+});
+await scenario('arbitrary operation and scheduler slot rejected locally',async({bridge,sent})=>{
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('run',0),/无效/);
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('migrate',2),/无效/);
+    assert.equal(sent.length,0);
+});
+await scenario('suspended and pending denial without submission',async({bridge,sent,publish})=>{
+    publish({...ready(4,12),phase:'suspended',hardwareWritesAllowed:false});
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('migrate',0),/电源状态/);
+    publish({...ready(5,13),notificationPending:true});
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('rollback',0),/电源状态/);
+    assert.equal(sent.length,0);
+});
+await scenario('changed publication while confirming is not a new grant',async({bridge,setRead,sent,publish})=>{
+    const pending=defer(),entered=defer();setRead(()=>{entered.resolve();return pending.promise;});
+    const flight=bridge.maintainNetworkAccelerationStartup('migrate',0);await entered.promise;
+    publish(ready(4,12));pending.resolve(ready(4,12));
+    await assert.rejects(flight,/电源状态/);assert.equal(sent.length,0);
+});
+await scenario('hidden view before submission retires even with a matching readback',async({bridge,setRead,sent})=>{
+    const abort=new AbortController(),pending=defer(),entered=defer();setRead(()=>{entered.resolve();return pending.promise;});
+    const flight=bridge.maintainNetworkAccelerationStartup('rollback',1,abort.signal);await entered.promise;
+    abort.abort();pending.resolve(ready());
+    await assert.rejects(flight,/电源状态/);assert.equal(sent.length,0);
+});
+await scenario('failed preflight reports no maintenance submission and leaves explicit action available',async({bridge,setRead,sent,commands})=>{
+    setRead(()=>{throw Error('power.lifecycle timed out');});
+    const before=commands.length;
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('migrate',0),/无法确认电源状态.*未提交任务维护/);
+    assert.deepEqual(commands.slice(before),['power.lifecycle']);
+    assert.equal(sent.length,0);
+    setRead(()=>ready());
+    assert.equal((await bridge.maintainNetworkAccelerationStartup('rollback',1)).status,'complete');
+    assert.equal(sent.length,1);
+});
+await scenario('retired preflight rejection is not reported as a transport failure',async({bridge,setRead,sent})=>{
+    const abort=new AbortController(),entered=defer();
+    setRead(({signal})=>new Promise((_,reject)=>{
+        signal.addEventListener('abort',()=>reject(Error('IPC request retired')),{once:true});
+        entered.resolve();
+    }));
+    const flight=bridge.maintainNetworkAccelerationStartup('rollback',1,abort.signal);
+    const rejected=assert.rejects(flight,/电源状态已变化/);
+    await entered.promise;
+    abort.abort();
+    await rejected;
+    assert.equal(sent.length,0);
+});
+await scenario('partial terminal result survives revocation; queued write cannot borrow Ready',async({bridge,setSend,sent,publish,current})=>{
+    const pending=defer(),entered=defer(),abort=new AbortController();
+    setSend(receipt=>{entered.resolve(receipt);return pending.promise;});
+    const flight=bridge.maintainNetworkAccelerationStartup('migrate',0,abort.signal);const receipt=await entered.promise;
+    const queued=bridge.maintainNetworkAccelerationStartup('rollback',1);
+    const rejected=assert.rejects(queued,/电源状态/);
+    abort.abort();publish({...ready(4,12),phase:'suspending',hardwareWritesAllowed:false});publish(ready(5,13));
+    assert.equal(current().generation,5);
+    pending.resolve({...receipt,ok:false,status:'companion-created-retired'});
+    assert.equal((await flight).status,'companion-created-retired');await rejected;assert.equal(sent.length,1);
+});
+await scenario('bad and lost terminal replies do not trigger fallback writes',async({bridge,setSend,sent})=>{
+    setSend(receipt=>({...receipt,slot:1}));
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('migrate',0),/回执未确认.*不会自动重试/);
+    setSend(()=>{throw Error('IPC delivery lost');});
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('rollback',0),/结果未确认.*不会自动重试/);
+    assert.equal(sent.length,2);
+});
+await scenario('terminal receipt must use a Native status reachable for its operation',async({bridge,setSend,sent})=>{
+    const native=read('native/network_acceleration_task_migration.h');
+    const labels=[...native.matchAll(/case S::\w+:return "([a-z-]+)";/g)].map(match=>match[1]);
+    assert.equal(labels.length,16);assert.equal(new Set(labels).size,labels.length);
+    const migrateOnly=new Set(['backup-failed','companion-submission-failed','companion-unconfirmed',
+        'companion-created-retired','companion-created-definition-changed']);
+    const rollbackOnly=new Set(['invalid-backup','login-restored-retired','login-restored-definition-changed',
+        'companion-delete-failed','companion-delete-unconfirmed']);
+    for(const operation of ['migrate','rollback']){
+        for(const status of ['unexpected-status','',...labels]){
+            const incompatible=operation==='migrate'?rollbackOnly:migrateOnly;
+            const accepted=labels.includes(status)&&!incompatible.has(status);
+            setSend(receipt=>({...receipt,ok:status==='complete',status}));
+            const before=sent.length,submission=bridge.maintainNetworkAccelerationStartup(operation,0);
+            if(accepted)assert.equal((await submission).status,status);
+            else await assert.rejects(submission,/回执未确认.*不会自动重试/,`${operation} incorrectly accepted status ${JSON.stringify(status)}`);
+            assert.equal(sent.length,before+1,'no fallback write or retry');
+        }
+    }
+});
+await scenario('default startup and presentation read do not submit maintenance',async({bridge,sent})=>{
+    await bridge.ensureNetworkAccelerationStartupDefault(new AbortController().signal);
+    assert.equal(await bridge.readNetworkAccelerationStartup(),true);
+    assert.equal(sent.length,0);
+});
+await scenario('only a valid two-slot task snapshot can supply the switch state',async({bridge,setBoot,commands})=>{
+    for(let present=0;present<4;present++)for(let enabled=0;enabled<4;enabled++)for(let coordinated=0;coordinated<4;coordinated++){
+        setBoot(()=>({ok:true,present,enabled,coordinated}));
+        if(((enabled|coordinated)&~present)===0)assert.equal(await bridge.readNetworkAccelerationStartup(),enabled!==0);
+        else await assert.rejects(bridge.readNetworkAccelerationStartup(),/回执未确认/);
+    }
+    const valid={ok:true,present:3,enabled:1,coordinated:2};
+    for(const reply of [null,undefined,{}, {...valid,ok:1},{...valid,enabled:undefined},{...valid,enabled:'0'},
+        {...valid,enabled:NaN},{...valid,present:4},{...valid,coordinated:-1},{...valid,coordinated:0.5}]){
+        setBoot(()=>reply);
+        await assert.rejects(bridge.readNetworkAccelerationStartup(),/回执未确认/);
+    }
+    setBoot(()=>({ok:false,reason:'network-acceleration-power-expired',rollbackOk:false}));
+    await assert.rejects(bridge.readNetworkAccelerationStartup(),/电源许可已撤销.*回退未确认/);
+    assert.equal(commands.filter(cmd=>cmd==='updateAccel.bootTask').length,75);
+});
+await scenario('late network startup read cannot cross Ready publication or suspend',async({bridge,setBoot,commands,publish})=>{
+    const receipt={ok:true,present:3,enabled:2,coordinated:1};
+    const first=defer();let original;
+    setBoot(args=>{original=args;return first.promise;});
+    const old=bridge.readNetworkAccelerationStartup();
+    publish(ready(4,12));first.resolve(receipt);
+    await assert.rejects(old,/电源状态已变化/);
+    assert.deepEqual(original,{powerScope:[4,7,8],powerPublicationRevision:11});
+    const second=defer();setBoot(()=>second.promise);
+    const oldAgain=bridge.readNetworkAccelerationStartup();
+    publish({...ready(5,13),phase:'suspended',hardwareWritesAllowed:false});second.resolve(receipt);
+    await assert.rejects(oldAgain,/电源状态已变化/);
+    const count=commands.filter(cmd=>cmd==='updateAccel.bootTask').length;
+    await assert.rejects(bridge.readNetworkAccelerationStartup(),/电源状态已变化/);
+    assert.equal(commands.filter(cmd=>cmd==='updateAccel.bootTask').length,count);
+    publish(ready(5,14));setBoot(args=>{
+        assert.deepEqual(args,{powerScope:[5,8,9],powerPublicationRevision:14});
+        return {...receipt,enabled:0};
+    });
+    assert.equal(await bridge.readNetworkAccelerationStartup(),false);
+});
+// Actual Vue setup and template wiring; lifecycle and read ports are in-memory substitutes.
+function createPage(bridge,power,overrides={}){
+    const vue=require('vue');
+    let activate,unmount;
+    const noop=async()=>false;
+    const reads={taskExists:noop,searchState:noop,readBootMirrorState:noop,readBootRtssState:noop,readHardwareGpuSchedule:noop,...overrides};
+    const imports={vue:{...vue,inject:()=>undefined,onMounted:()=>{},onActivated:fn=>{activate=fn;},
+        onDeactivated:()=>{},onUnmounted:fn=>{unmount=fn;}},'@/bridge/yeman':reads,'@/bridge/uiLifecycle':{isUiVisible:()=>true},
+        '@/bridge/networkAccelerationStartup':bridge,'@/bridge/powerLifecycleState':power,'@/bridge/desktopModeStartup':{},'@/bridge/keyFeedback':overrides.keyFeedback??{},
+        '@/bridge/settingsRepository':{readSettingsSection:async()=>({})},'@/bridge/gameBarControllerStartup':{readGameBarControllerEnabled:noop,...overrides.gameBar}};
+    for(const name of ['BootModesPanel','SettingsSections','IntegratedPage','Toggle','InlineIcon'])imports['@/components/'+name+'.vue']={};
+    const compiled=compileScript(parse(view).descriptor,{id:'network-maintenance-setup'}).content;
+    const page=evaluate(compiled,imports,new EventTarget()).default.setup({}, {expose(){}});
+    activate();
+    return {page,unmount};
+}
+await scenario('startup page rejects GPU result waiting behind unrelated reads across publication',async({bridge,power,publish})=>{
+    const slow=defer(),started=defer();
+    let sent=0,writes=0;
+    const {page,unmount}=createPage(bridge,power,{searchState:()=>slow.promise,writeHardwareGpuSchedule:async()=>{++writes;return true;},readHardwareGpuSchedule:async origin=>{
+        assert.equal(origin.current(),true);++sent;started.resolve();return true;
+    }});
+    try{
+        await started.promise;await Promise.resolve();
+        publish(ready(4,13));slow.resolve('full');
+        for(let i=0;i<8;i++)await Promise.resolve();
+        assert.equal(sent,1);assert.equal(page.gpuScheduleKnown.value,false);assert.equal(page.gpuScheduleReadFailed.value,false);
+        assert.equal(page.hardwareGpuSchedule.value,false,'stale positive receipt must not replace displayed value');
+        await page.refresh();assert.equal(page.gpuScheduleKnown.value,true);assert.equal(page.hardwareGpuSchedule.value,true);
+        publish(ready(4,14));
+        await page.startupSwitch.gpu(false,()=>assert.fail('stale state cannot confirm a write'),null);
+        assert.equal(writes,0,'previously shown state may not submit from a retired publication');
+        await page.refresh();
+        await page.startupSwitch.gpu(false,()=>{},null);assert.equal(writes,1);
+    }finally{unmount();}
+});
+await scenario('startup page keeps Game Bar presentation and completion in their original publication',async({bridge,power,publish})=>{
+    const slow=defer(),started=defer();let reads=0,writes=0,accepted=0,change=async()=>{};
+    const {page,unmount}=createPage(bridge,power,{searchState:()=>slow.promise,gameBar:{
+        readGameBarControllerEnabled:async origin=>{assert(origin.current());++reads;started.resolve();return false;},
+        setGameBarControllerEnabled:async()=>{++writes;await change();},
+    }});
+    const toggle=()=>page.startupSwitch.gameBar(true,()=>++accepted,null);
+    try{
+        await started.promise;await toggle();assert.equal(writes,0);
+        publish(ready(4,13));slow.resolve('full');for(let i=0;i<8;i++)await Promise.resolve();
+        assert.equal(page.gameBarControllerKnown.value,false);
+        await page.refresh();assert.equal(page.gameBarControllerKnown.value,true);
+        const before=reads;await toggle();assert.equal(writes,1);assert.equal(accepted,1);assert.equal(reads,before);
+        change=async()=>{publish(ready(4,14));};await toggle();assert.equal(writes,2);assert.equal(accepted,1);
+        await page.refresh();assert.equal(page.gameBarControllerOn.value,false);
+        page.onGameBarControllerChanged({detail:{enabled:true}});
+        assert.equal(page.gameBarControllerKnown.value,false);assert.equal(page.gameBarControllerOn.value,false);
+        await page.refresh();assert.equal(page.gameBarControllerKnown.value,true);
+    }finally{unmount();}
+});
+await scenario('SearchHost state and maintenance action do not borrow a new Ready publication',async({bridge,power,publish})=>{
+    const search=defer(),other=defer(),started=defer();let launch=0,ack=0,reads=0;
+    let read=()=>search.promise;
+    const {page,unmount}=createPage(bridge,power,{searchState:async origin=>{assert(origin.current());++reads;started.resolve();return read();},
+        taskExists:()=>other.promise,keyFeedback:{captureKeyFeedbackControlChange:()=>()=>{++ack;}},
+        openSearchFolder:async isCurrent=>{++launch;assert(isCurrent());return true;}});
+    try{
+        await started.promise;assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,0);
+        search.resolve('full');await Promise.resolve();publish(ready(4,13));other.resolve(false);
+        for(let i=0;i<8;i++)await Promise.resolve();
+        assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,0);assert.equal(reads,1);
+        read=async()=> 'trimmed';await page.refresh();assert.equal(page.searchSt.value,'trimmed');
+        publish(ready(4,14));await page.onSearch({});assert.equal(launch,0);
+        await page.refresh();await page.onSearch({});assert.equal(launch,1);assert.equal(ack,1);
+        read=async()=>{throw Error('filesystem unavailable');};await page.refresh();
+        assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,1);
+        read=async()=> 'hidden';await page.refresh();await page.onSearch({});assert.equal(launch,1);
+        assert.match(descriptor.template.content,/searchSt===null\?'状态未确认'/);
+    }finally{unmount();}
+});
+await scenario('collapse retires pending intent and preflight, not a submitted receipt',async({bridge,power,setRead,setSend,sent})=>{
+    const {page,unmount}=createPage(bridge,power);
+    const binding=descriptor.template.content.match(/<details class="network-task-maintenance"[^>]*@toggle="(\w+)"/);
+    const toggle=open=>{if(binding)page[binding[1]]({currentTarget:{open}});};
+    try{
+        toggle(true);page.requestNetworkMaintenance('migrate');assert(page.networkMaintenancePending.value);
+        toggle(false);toggle(true);
+        assert.equal(page.networkMaintenancePending.value,null,'collapsed panel retains its old confirmation');assert.equal(sent.length,0);
+        const read=defer(),reading=defer();setRead(opts=>{reading.resolve(opts.signal);return read.promise;});
+        page.requestNetworkMaintenance('rollback');const pending=page.confirmNetworkMaintenance();const signal=await reading.promise;
+        toggle(false);assert(signal.aborted);read.resolve(ready());await pending;assert.equal(sent.length,0);
+        setRead(()=>ready());const terminal=defer(),submitted=defer();setSend(receipt=>{submitted.resolve(receipt);return terminal.promise;});
+        toggle(true);page.requestNetworkMaintenance('migrate');const flight=page.confirmNetworkMaintenance();const receipt=await submitted.promise;
+        toggle(false);terminal.resolve(receipt);await flight;
+        assert.equal(sent.length,1);assert.match(page.networkMaintenanceOutcome.value.text,/任务定义已迁移/);
+    }finally{unmount();}
+});
+await scenario('boot toggle cannot submit from a default, failed read, or unconfirmed write',async({bridge,power})=>{
+    const first=defer();let read=()=>first.promise,write=async()=>{},writes=0,accepted=0;
+    const {page,unmount}=createPage({...bridge,readNetworkAccelerationStartup:()=>read(),
+        setNetworkAccelerationStartup:async value=>{++writes;await write(value);}},power);
+    const change=value=>page.startupSwitch.network(value,()=>{++accepted;},null);
+    try{
+        await change(true);assert.equal(writes,0,'initial false is not an observed task state');
+        first.resolve(true);await page.refresh();assert.equal(page.steamCommunityBoot.value,true);
+        read=async()=>{throw Error('boot task query failed');};await page.refresh();
+        await change(false);assert.equal(writes,0,'failed poll cannot authorize inverting the last displayed value');
+        read=async()=>true;await page.refresh();
+        const after=defer();read=()=>after.promise;write=async()=>{throw Error('lost task acknowledgement');};
+        await change(false);assert.equal(writes,1);assert.equal(accepted,0);
+        await change(false);assert.equal(writes,1,'do not submit from an unconfirmed result');
+        after.resolve(false);await page.refresh();assert.equal(page.steamCommunityBoot.value,false);
+        write=async()=>{};await change(true);assert.equal(writes,2);assert.equal(accepted,1);
+        assert.match(descriptor.template.content,/:disabled="busy \|\| !networkBootKnown" :commit="startupSwitch.network"/);
+    }finally{unmount();}
+});
+await scenario('the startup page will not publish a late accelerator read even if IPC completed before aggregate refresh',async({bridge,power,publish})=>{
+    const old=defer(),called=defer();
+    let read=async()=>{called.resolve();return old.promise;};
+    const {page,unmount}=createPage({...bridge,readNetworkAccelerationStartup:()=>read()},power);
+    try{
+        await called.promise;
+        publish(ready(4,12));old.resolve(true);
+        for(let i=0;i<10;++i)await Promise.resolve();
+        assert.equal(page.steamCommunityBoot.value,false);
+        assert.equal(page.networkBootKnown.value,false);
+        read=async()=>true;await page.refresh();
+        assert.equal(page.steamCommunityBoot.value,true);
+        assert.equal(page.networkBootKnown.value,true);
+    }finally{unmount();}
+});
+console.log(JSON.stringify({ok:true,scenarios:cases,nativeSchedulerWrites:0,viewTemplateCompiled:true},null,2));

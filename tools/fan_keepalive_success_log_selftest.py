@@ -1,8 +1,13 @@
 from pathlib import Path
-import argparse,hashlib,json,os,re,stat,subprocess,sys,tempfile
+import argparse,hashlib,json,os,re,stat,subprocess,sys
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fixtures.sleep_residency.output_scope import bind_output_environment, checked_output, fixture_temporary_directory
 
 WORK_ROOT = Path('G:/YeManCC-Work')
-SCRATCH_ROOT = WORK_ROOT / 'Testing/YMCC/Workspace'
 
 def checked_workspace_path(value):
     path = Path(os.path.abspath(value))
@@ -45,11 +50,9 @@ def main():
         if not source.is_file():
             raise ValueError(f'Native source not found: {source}')
         if args.output is not None:
-            out=checked_workspace_path(args.output)
-            if out == WORK_ROOT or out.exists():
+            out=checked_output(parser,WORK_ROOT,args.output)
+            if out.exists():
                 raise ValueError('Output must be a new workspace subdirectory; existing evidence will not be cleared')
-        else:
-            scratch=checked_workspace_path(SCRATCH_ROOT)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
@@ -57,13 +60,14 @@ def main():
         out.mkdir(parents=True)
         return run_fixture(project,source,out,args.mode,retain=True)
 
-    with tempfile.TemporaryDirectory(prefix='fan-keepalive-',dir=scratch) as directory:
+    with fixture_temporary_directory(project,prefix='fan-keepalive-') as directory:
         return run_fixture(project,source,Path(directory),args.mode,retain=False)
 
 def run_fixture(project,source,out,mode,*,retain):
     temp=out/'tmp'
     temp.mkdir()
-    child_env={**os.environ,**dict.fromkeys(('TEMP','TMP','TMPDIR'),str(temp))}
+    child_env=os.environ.copy()
+    bind_output_environment(temp,child_env)
     raw=source.read_bytes();text=raw.decode('utf-8-sig')
     original=extract(text,'static void fanLeaseKeepaliveTick() {')
     disarm=extract_disarm(text)

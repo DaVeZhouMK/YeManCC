@@ -5,11 +5,13 @@
 #include <windows.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <dcomp.h>
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <array>
 #include <string_view>
+#include <vector>
 #include "monitor_gamepad_artwork.generated.h"
 namespace art=ymcc::monitorgamepad::artwork;
 static constexpr int fixtureWidth=180,fixtureHeight=(fixtureWidth*art::height+art::width/2)/art::width;
@@ -73,14 +75,18 @@ static BOOL show(HWND h,int cmd){
     check(h==surface&&cmd==SW_SHOWNOACTIVATE,"overlay must never activate");++shows;visible=true;return TRUE;
 }
 static bool failInputShow=false,failInputResize=false,failInputMove=false;
-static BOOL positionWindow(HWND h,HWND,int x,int y,int w,int height,UINT flags){
+static BOOL positionWindow(HWND h,HWND after,int x,int y,int w,int height,UINT flags){
     if(h==inputSurface){
         if(failInputShow&&(flags&SWP_SHOWWINDOW)){failInputShow=false;return FALSE;}
         if(failInputResize&&!(flags&SWP_NOSIZE)){failInputResize=false;return FALSE;}
         if(failInputMove&&!(flags&SWP_NOMOVE)&&(flags&SWP_NOSIZE)){failInputMove=false;return FALSE;}
     }
-    check((flags&SWP_NOACTIVATE)!=0,"drag activated a window");
+    check((flags&SWP_NOACTIVATE)!=0,"placement activated a window");
     if(!(flags&SWP_NOMOVE))(h==surface?displayPosition:inputPosition)={x,y};
+    if(h==surface&&(flags&SWP_SHOWWINDOW)){
+        check(after==HWND_TOPMOST,"desktop mapping first show must take TOPMOST");
+        ++shows;visible=true;
+    }
     if(h==inputSurface){if(!(flags&SWP_NOSIZE))inputSize={w,height};if(flags&SWP_SHOWWINDOW)inputVisible=true;}
     return TRUE;
 }
@@ -139,6 +145,18 @@ static BOOL layeredAttributes(HWND,COLORREF*,BYTE*,DWORD*){return FALSE;}
 
 using namespace ymcc::monitorgamepad;
 static PowerScope admittedScope{};
+static ymcc::sleeppower::RevocationMirrors dragRevocations;
+static int readDragPower(ymcc::sleeppower::SharedPowerV1* power,std::uint32_t bytes){
+    if(bytes!=sizeof(*power)||!admittedScope[0])return 0;
+    *power={};power->generation=admittedScope[0];power->suspendSerial=admittedScope[1];
+    power->observedNotificationSequence=admittedScope[2];
+    power->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return 1;
+}
+static DragPowerPermit observeDrag(const PowerScope& scope) noexcept {
+    ymcc::sleeppower::SharedPowerV1 power;
+    if(scope!=admittedScope||!ymcc::sleeppower::capturePower(readDragPower,power))return {};
+    return {dragRevocations.observe(readDragPower,power),power.publicationRevision};
+}
 static unsigned powerChecks=0,expireAfter=0;
 static bool current(const PowerScope& scope) noexcept {return scope==admittedScope&&++powerChecks!=expireAfter;}
 static void run(){
@@ -223,13 +241,17 @@ static void runArtPixels(){
 static ymcc::huddrag::Position savedPosition{};
 static unsigned commits=0;
 static std::uint64_t priorRevision=0;
-static void commitPosition(const ymcc::huddrag::Position& p,std::uint64_t prior,const PowerScope& scope){check(scope==admittedScope,"placement did not retain its admitted power scope");savedPosition=p;priorRevision=prior;++commits;}
+static bool commitPosition(const ymcc::huddrag::Position& p,std::uint64_t prior,const PowerScope& scope,
+    const DragPowerPermit& permit){
+    check(scope==admittedScope&&!permit.cancelled(),"placement did not retain its admitted power scope");
+    savedPosition=p;priorRevision=prior;++commits;return true;
+}
 static void mouseMessage(UINT msg,short screenX,short screenY){
     check(inputLive,"mouse delivered to retired input port");
     inputProc(inputSurface,msg,msg==WM_LBUTTONUP?0:MK_LBUTTON,MAKELPARAM(screenX-inputPosition.x,screenY-inputPosition.y));
 }
 static void runDrag(){
-    Overlay overlay;
+    Overlay overlay{observeDrag};
     const PowerScope live{2,4,6};admittedScope=live;
     const ymcc::huddrag::Position initial{.10,.20,true,false,17};
     overlay.configure(fixtureOwner,true,initial,commitPosition,current);
@@ -247,7 +269,15 @@ static void runDrag(){
     check(displayPosition.x==-800&&displayPosition.y==260&&inputPosition.x==displayPosition.x&&inputPosition.y==displayPosition.y&&commits==0,"preview did not move both windows without saving");
     mouseMessage(WM_LBUTTONUP,-790,270);
     check(commits==1&&priorRevision==17&&savedPosition.revision>17&&savedPosition.x==.20&&savedPosition.y==.325&&!capture,"drag release did not commit one versioned placement");
+    // The shared coordinator can cancel work before the window sees its notice.
     mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
+    dragRevocations.revoke();
+    mouseMessage(WM_LBUTTONUP,-690,370);
+    check(commits==1&&!overlay.hasPointerContact()&&displayPosition.x==-800&&displayPosition.y==260,
+        "late release committed a revoked drag with unchanged Ready scope");
+    mouseMessage(WM_LBUTTONDOWN,-790,270);
+    check(overlay.hasPointerContact(),"fresh drag did not reacquire admitted power");
+    mouseMessage(WM_MOUSEMOVE,-690,370);
     inputProc(inputSurface,WM_CANCELMODE,0,0);
     check(commits==1&&!capture&&displayPosition.x==-800&&displayPosition.y==260,"cancel did not roll back both windows and release capture");
     mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
@@ -271,7 +301,7 @@ static void runDrag(){
     overlay.setEnabled(false);
 }
 static void runInputWindowFailures(){
-    Overlay overlay;const PowerScope live{11,12,13};admittedScope=live;
+    Overlay overlay{observeDrag};const PowerScope live{11,12,13};admittedScope=live;
     const auto initialCommits=commits;
     const ymcc::huddrag::Position initial{.10,.20,true,false,81};
     overlay.configure(fixtureOwner,true,initial,commitPosition,current);
@@ -300,7 +330,7 @@ static bool rawRadialBlocked(const Overlay&);
 static bool promotedRadialBlocked(const Overlay&,HWND);
 #endif
 static void runPointerDrag(){
-    Overlay overlay;const PowerScope live{7,8,9};admittedScope=live;
+    Overlay overlay{observeDrag};const PowerScope live{7,8,9};admittedScope=live;
     const auto initialCommits=commits;
     const ymcc::huddrag::Position initial{.10,.20,true,false,27};
     overlay.configure(fixtureOwner,true,initial,commitPosition,current);
@@ -362,7 +392,8 @@ static bool sharedPowerLifecycleCurrent(const SharedPowerV1& power) noexcept {re
 static ymcc::sleeppower::RevocationMirrors revocations;
 static auto observeSharedPowerRevocation(const SharedPowerV1& power) noexcept {return revocations.observe(readFixturePower,power);}
 static std::atomic<bool> g_exitRequested{false};
-static Overlay g_gamepadStatusOverlay;
+static DragPowerPermit observeGamepadStatusDragPower(const PowerScope&) noexcept;
+static Overlay g_gamepadStatusOverlay{observeGamepadStatusDragPower};
 static HWND g_hwnd=fixtureOwner;
 static XINPUT_GAMEPAD g_publishedPad{};
 static bool g_gamepadStatePublished=false,g_publishedPadConnected=false,g_publishedPadGuide=false;
@@ -450,12 +481,17 @@ static void runIpc(){
         "production placement event did not serialize its original power scope");
     const auto wire=placementWire;
     mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
+    revocations.revoke(); // The published tuple and revision have not advanced yet.
+    mouseMessage(WM_LBUTTONUP,-690,370);
+    check(!g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x==-800&&placementWire==wire,
+        "production IPC emitted placement after the original drag was revoked");
+    mouseMessage(WM_LBUTTONDOWN,-790,270);mouseMessage(WM_MOUSEMOVE,-690,370);
     ++livePower.observedNotificationSequence;const auto beforeScopePost=posts;
     g_gamepadStatusOverlay.offer(g_hwnd,project(true,g_publishedPad,false,0),{4,5,8});
     check(posts==beforeScopePost+1,"identical fresh frame did not post old-contact cancellation");
     g_gamepadStatusOverlay.present(g_hwnd,names);
-    check(!capture&&!g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x==-800&&placementWire==wire,
-        "fresh-frame paint failed to roll back old contact without emitting a placement");
+    check(!capture&&!g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x==-900&&placementWire==wire,
+        "fresh-frame paint failed to restore confirmed placement and retire old contact without a write");
     dispatchStatus(g_view.Get(),disable);
 
     auto resize=placed;resize["powerScope"]=json::array({4,5,8});
@@ -476,17 +512,43 @@ static void runIpc(){
     expectedWidth=fixtureWidth*2;
     g_gamepadStatusOverlay.present(g_hwnd,names);
     check(inputSize.cx==expectedWidth,"drag width did not match the scaled surface");
+    resize["appearance"]="legion-go-s";expectedArtHeight=art::legion_go_s::height;
+    check(dispatchStatus(g_view.Get(),resize)==true&&posts==beforeResize+2,"explicit Go S IPC appearance was rejected");
+    g_gamepadStatusOverlay.present(g_hwnd,names);
     auto rollback=resize;rollback.erase("scale");rollback["appearance"]="not-a-template";rollback["rejectedRevision"]=19;rollback.erase("position");
-    check(dispatchStatus(g_view.Get(),rollback)==true&&posts==beforeResize+1&&inputSize.cx==expectedWidth,
+    check(dispatchStatus(g_view.Get(),rollback)==true&&posts==beforeResize+2&&inputSize.cx==expectedWidth,
         "placement rollback reset the scale");
-    check(inputSize.cy==MulDiv(expectedWidth,art::steamdeck::height,art::steamdeck::width),"placement rollback reset the template");
+    check(inputSize.cy==MulDiv(expectedWidth,art::legion_go_s::height,art::legion_go_s::width),"placement rollback reset the Go S template");
     dispatchStatus(g_view.Get(),disable);expectedWidth=fixtureWidth;expectedArtHeight=art::height;
+
+    auto sameScope=placed;sameScope["powerScope"]=json::array({4,5,8});
+    check(dispatchStatus(g_view.Get(),sameScope)==true,"same-scope drag setup failed");
+    g_gamepadStatusOverlay.present(g_hwnd,names);
+    const POINT initial=displayPosition;
+    mouseMessage(WM_LBUTTONDOWN,short(initial.x+10),short(initial.y+10));
+    mouseMessage(WM_MOUSEMOVE,short(initial.x+110),short(initial.y+110));
+    check(g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x!=initial.x,"drag preview did not start");
+    ++livePower.publicationRevision; // Republish without revoking the hardware scope.
+    mouseMessage(WM_LBUTTONUP,short(initial.x+110),short(initial.y+110));
+    const bool discarded=!g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x==initial.x&&displayPosition.y==initial.y&&placementWire==wire;
+    if(!discarded)dispatchStatus(g_view.Get(),disable);
+    check(discarded,
+        "same-scope republish authorized an old gesture or retained its preview");
+    mouseMessage(WM_LBUTTONDOWN,short(initial.x+10),short(initial.y+10));
+    mouseMessage(WM_MOUSEMOVE,short(initial.x+110),short(initial.y+110));
+    mouseMessage(WM_LBUTTONUP,short(initial.x+110),short(initial.y+110));
+    check(placementWire!=wire&&placementWire.at("powerScope")==json::array({4,5,8})&&
+        placementWire.at("powerPublicationRevision")==livePower.publicationRevision,"a fresh gesture did not commit under the new publication");
+    dispatchStatus(g_view.Get(),disable);
 }
 #endif
 static void runAppearance(){
-    check(personaAppearance("disabled",false)==Appearance::Xbox&&personaAppearance("steamdeck",false)==Appearance::Xbox&&
-        personaAppearance("elite",true)==Appearance::Xbox&&personaAppearance("steamdeck",true)==Appearance::SteamDeck&&
-        personaAppearance("dualsense-edge",true)==Appearance::Ps5,"wrong fallback or virtual persona template");
+    check(personaAppearance("disabled",false)==Appearance::LegionGoS,"monitor follow must use Go S when virtual output is explicitly disabled");
+    check(personaAppearance("disabled",true)==Appearance::Xbox&&personaAppearance("unknown",false)==Appearance::Xbox&&
+        personaAppearance("elite",true)==Appearance::Xbox&&personaAppearance("elite",false)==Appearance::Xbox&&
+        personaAppearance("steamdeck",true)==Appearance::SteamDeck&&personaAppearance("steamdeck",false)==Appearance::Xbox&&
+        personaAppearance("dualsense-edge",true)==Appearance::Ps5&&personaAppearance("dualsense-edge",false)==Appearance::Xbox,
+        "monitor follow changed an active virtual appearance or a non-disabled fallback");
     Overlay overlay;const PowerScope live{8,10,12};admittedScope=live;
     const ymcc::huddrag::Position position{.15,.20,true,false,21};
     overlay.configure(fixtureOwner,true,position,nullptr,current);
@@ -499,11 +561,19 @@ static void runAppearance(){
     check(paints==before+1&&displayPosition.x==-850&&displayPosition.y==160&&inputSize.cy==60,"neutral follow did not use Deck geometry or moved placement");
     paint(Appearance::Ps5,art::ps5::height);
     check(paints==before+2&&inputSize.cy==MulDiv(fixtureWidth,art::ps5::height,art::width),"idle persona switch did not update the existing HWND");
+    paint(personaAppearance("disabled",false),art::legion_go_s::height);
+    check(paints==before+3&&inputSize.cy==MulDiv(fixtureWidth,art::legion_go_s::height,art::legion_go_s::width),"idle monitor follow after OFF did not use Go S artwork");
+    paint(personaAppearance("disabled",false),art::legion_go_s::height);
+    check(paints==before+3,"unchanged Go S appearance repainted without new input");
+    paint(personaAppearance("elite",true),art::height);
+    check(paints==before+4,"monitor follow did not return to virtual Xbox without waiting for input");
     const auto choose=[&](Appearance appearance){overlay.configure(fixtureOwner,true,position,nullptr,current,0,100,appearance);};
+    choose(Appearance::LegionGoS);paint(personaAppearance("elite",true),art::legion_go_s::height);
+    check(paints==before+5&&inputSize.cy==MulDiv(fixtureWidth,art::legion_go_s::height,art::legion_go_s::width),"monitor lost the explicit Go S option");
     choose(Appearance::SteamDeck);paint(Appearance::Ps5,art::steamdeck::height);
-    check(paints==before+3&&inputSize.cy==60,"fixed Deck was not applied");
-    paint(Appearance::Xbox,art::steamdeck::height);
-    check(paints==before+3,"virtual change redrew a fixed template");
+    check(paints==before+6&&inputSize.cy==60,"fixed Deck was not applied");
+    paint(personaAppearance("disabled",false),art::steamdeck::height);
+    check(paints==before+6,"virtual OFF redrew a fixed template");
     XINPUT_GAMEPAD pad{};pad.wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_DPAD_RIGHT|XINPUT_GAMEPAD_LEFT_THUMB;
     pad.sThumbLX=32767;pad.bLeftTrigger=255;
     overlay.offer(fixtureOwner,project(true,pad,true,1u<<21),live);
@@ -551,6 +621,171 @@ static void runDeckStickAlpha(){
     pad={};paint();check(transparent(samples(0)),"Deck stick centers did not clear on release");
     overlay.setEnabled(false);expectedArtHeight=art::height;
 }
+static void runLegionGoS(){
+    namespace gos=art::legion_go_s;
+    Overlay overlay;const PowerScope live{8,10,12};admittedScope=live;
+    overlay.configure(fixtureOwner,true,{0,0,false,true,0},nullptr,current,0,100,Appearance::Follow);
+    expectedArtHeight=gos::height;
+    const auto slots=[](std::uint64_t mask,Appearance selected){
+        check(selected==Appearance::LegionGoS,"virtual OFF did not use the Go S slot projection");
+        return static_cast<std::uint8_t>(mask);
+    };
+    const auto render=[&](const XINPUT_GAMEPAD& pad={},bool guide=false,std::uint64_t oem=0,bool connected=true){
+        overlay.offer(fixtureOwner,project(connected,pad,guide,oem),live);
+        overlay.present(fixtureOwner,slots,personaAppearance("disabled",false));
+    };
+    render();const auto idle=lastPixels;
+    check(visible&&at(0,expectedArtHeight/2-1)==0,"Go S did not paint a transparent surface");
+    constexpr std::array<WORD,Count> xinput{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_B,XINPUT_GAMEPAD_X,XINPUT_GAMEPAD_Y,
+        XINPUT_GAMEPAD_LEFT_SHOULDER,XINPUT_GAMEPAD_RIGHT_SHOULDER,0,0,XINPUT_GAMEPAD_BACK,XINPUT_GAMEPAD_START,
+        XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB,XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_DOWN,
+        XINPUT_GAMEPAD_DPAD_LEFT,XINPUT_GAMEPAD_DPAD_RIGHT};
+    std::vector<decltype(lastPixels)> pressedFrames(Count);
+    for(int i=0;i<Count;++i){
+        XINPUT_GAMEPAD pad{};pad.wButtons=xinput[i];
+        if(i==LT)pad.bLeftTrigger=XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+        if(i==RT)pad.bRightTrigger=XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+        render(pad);pressedFrames[i]=lastPixels;
+        check(blueCount(i,0,gos::sprites)>0,"Go S standard input did not light its sprite");
+        for(int j=0;j<i;++j)check(pressedFrames[i]!=pressedFrames[j],"Go S inputs lit indistinguishable frames");
+        render();check(lastPixels==idle,"Go S button release did not restore the neutral frame");
+    }
+    for(unsigned i=0;i<4;++i){
+        const auto slot=art::rear+i;
+        render({},false,1ULL<<i);check(blueCount(slot,0,gos::sprites)>0,"Go S rear slot did not light");
+        for(unsigned j=0;j<4;++j){
+            if(i!=j)check(blueCount(art::rear+j,0,gos::sprites)==0,"Go S rear slot lit its neighbor");
+        }
+        render();check(lastPixels==idle,"Go S OEM release did not clear the highlight");
+    }
+    for(int slot:gos::extra)check(slot<0,"Go S artwork still has an extra OEM indicator");
+    const auto alphaAt=[&](int x,int y){
+        return at(MulDiv(x,fixtureWidth,gos::width),MulDiv(y,fixtureWidth,gos::width))>>24;
+    };
+    check(alphaAt(66,22)==0&&alphaAt(294,22)==0,"Go S still has a front shortcut outline");
+    check(alphaAt(305,101)==0&&alphaAt(305,113)==0,"Go S still has a touchpad outline");
+    for(unsigned i=4;i<8;++i){
+        render({},false,1ULL<<i);check(lastPixels==idle,"Go S displayed a hidden OEM indicator");
+    }
+    render({},true);check(lastPixels==idle,"Go S displayed the hidden Guide indicator");render();
+    XINPUT_GAMEPAD moving{};moving.sThumbLX=32767;moving.sThumbLY=-32767;
+    moving.sThumbRX=-32767;moving.sThumbRY=32767;
+    render(moving);check(lastPixels!=idle&&blueCount(LS,0,gos::sprites)==0&&blueCount(RS,0,gos::sprites)==0,
+        "Go S stick movement did not remain unpressed");
+    moving.wButtons=XINPUT_GAMEPAD_LEFT_THUMB|XINPUT_GAMEPAD_RIGHT_THUMB;
+    render(moving);
+    const auto blueAt=[&](int stick,int dx,int dy){
+        const auto& tile=gos::sprites[stick];
+        const auto pixel=at(MulDiv(tile.x+tile.w/2+dx,fixtureWidth,gos::width),
+            MulDiv(tile.y+tile.h/2+dy,fixtureWidth,gos::width));
+        return (pixel>>24)>160&&(pixel&255)>((pixel>>16)&255)+50;
+    };
+    check(blueAt(LS,7,7)&&blueAt(RS,-7,-7),"Go S pressed sticks did not follow both live axes");
+    render(moving,true,255,false);check(lastPixels==idle,"Go S disconnect retained stale input");
+    overlay.setEnabled(false);expectedArtHeight=art::height;
+}
+static void runEquivalentOffers(){
+    Overlay overlay;const PowerScope live{11,12,13};admittedScope=live;
+    const ymcc::huddrag::Position pos{0,0,false,true,0};
+    overlay.configure(fixtureOwner,true,pos,nullptr,current);
+    const auto slots=[](auto,Appearance){return std::uint8_t{};};
+    const auto offer=[&](const Frame& frame){overlay.offer(fixtureOwner,frame,live);};
+    const auto paint=[&](Appearance appearance,int height){expectedArtHeight=height;overlay.present(fixtureOwner,slots,appearance);};
+    XINPUT_GAMEPAD pad{};pad.wButtons=XINPUT_GAMEPAD_LEFT_SHOULDER;
+    offer(project(true,pad,false,0));paint(Appearance::Xbox,art::height);
+    const auto beforePosts=posts,beforePaints=paints;
+    for(int i=0;i<200;++i){
+        pad.wButtons=(i&1)?0:XINPUT_GAMEPAD_LEFT_SHOULDER;
+        pad.bLeftTrigger=(i&1)?255:0;
+        offer(project(true,pad,false,0));
+    }
+    check(posts==beforePosts&&paints==beforePaints,"equivalent Xbox shoulder input queued a paint");
+    const auto& g=art::legion_go_s::sprites;
+    paint(Appearance::LegionGoS,art::legion_go_s::height);
+    const auto switched=lastPixels;
+    check(blueCount(LT,0,g)>0,"appearance switch lost the latest raw trigger");
+    pad.wButtons=XINPUT_GAMEPAD_LEFT_SHOULDER;pad.bLeftTrigger=0;
+    offer(project(true,pad,false,0));paint(Appearance::LegionGoS,art::legion_go_s::height);
+    check(lastPixels!=switched,"Go S must distinguish trigger and bumper artwork");
+    pad.wButtons=0;pad.bLeftTrigger=255;
+    offer(project(true,pad,false,0));paint(Appearance::LegionGoS,art::legion_go_s::height);
+    check(lastPixels==switched,"appearance switch did not match the direct trigger frame");
+    offer(Frame{});paint(Appearance::LegionGoS,art::legion_go_s::height);
+    check(blueCount(LT,0,g)==0,"disconnect did not clear a visible button");
+    const auto stillPosts=posts,stillPaints=paints;
+    offer(Frame{true});offer(Frame{true,true});
+    check(posts==stillPosts&&paints==stillPaints,"invisible connection or Go S Guide edge queued a paint");
+    paint(Appearance::Xbox,art::height);
+    check(blueCount(art::guide)>0,"switch lost the latest raw Guide input");
+    offer(Frame{});paint(Appearance::Xbox,art::height);
+    check(blueCount(art::guide)==0,"disconnect left the visible Guide input active");
+}
+static void runNeutralFrameReuse(){
+    namespace gos=art::legion_go_s;
+    Overlay overlay;const PowerScope first{21,22,23},next{21,22,24};admittedScope=first;
+    const ymcc::huddrag::Position pos{0,0,false,true,0};
+    const auto show=[&](const Frame& frame,Appearance appearance=Appearance::LegionGoS){
+        expectedArtHeight=artworkFor(appearance).height;
+        overlay.offer(fixtureOwner,frame,admittedScope);
+        overlay.present(fixtureOwner,[](auto mask,Appearance){return static_cast<std::uint8_t>(mask);},appearance);
+    };
+    overlay.configure(fixtureOwner,true,pos,nullptr,current);
+    Frame neutral{};neutral.connected=true;
+    show(neutral);const auto idle=lastPixels;
+    Frame moving=neutral;moving.sticks={9,-9,-9,9};
+    show(moving);const auto moved=lastPixels;
+    check(moved!=idle,"moving stick fixture did not change pixels");
+    Frame held=neutral;held.pressed=(1u<<LT)|(1u<<RS);held.oem=2;
+    show(held);const auto active=lastPixels;
+    check(blueCount(LT,0,gos::sprites)>0&&blueCount(art::rear+1,0,gos::sprites)>0,
+        "cache fixture did not render its button and rear highlights");
+    show(neutral);check(lastPixels==idle,"release did not restore the exact neutral pixels");
+    show(held);check(lastPixels==active,"replayed neutral pixels changed a repeated held frame");
+    show(neutral);
+    show(moving);check(lastPixels==moved,"stick-only movement after neutral replay used a stale digital layer");
+    show({});check(lastPixels==idle,"disconnect from movement did not restore neutral pixels");
+    show(neutral,Appearance::Xbox);
+    check(lastPixels!=idle,"appearance switch reused pixels from the Go S cache");
+    show(neutral);check(lastPixels==idle,"switching back from Xbox changed the neutral Go S pixels");
+    overlay.configure(fixtureOwner,true,pos,nullptr,current,0,50);
+    expectedWidth=fixtureWidth/2;show(neutral);show(held);show(neutral);
+    overlay.configure(fixtureOwner,true,pos,nullptr,current);
+    expectedWidth=fixtureWidth;show(neutral);
+    check(lastPixels==idle,"resizing after a cache hit used a stale pixel buffer");
+    show(held);show(neutral);
+    admittedScope=next;show(moving);
+    check(lastPixels==moved,"first frame of a new power scope reused a stale button layer");
+    show(neutral);check(lastPixels==idle,"new scope did not restore neutral pixels");
+    overlay.setEnabled(false);expectedArtHeight=art::height;
+}
+static void runSingleStickReuse(){
+    Overlay overlay;admittedScope={25,26,27};
+    expectedArtHeight=art::legion_go_s::height;
+    overlay.configure(fixtureOwner,true,{0,0,false,true,0},nullptr,current);
+    const auto paint=[&]{overlay.present(fixtureOwner,[](auto,Appearance){return std::uint8_t{};},Appearance::LegionGoS);};
+    const auto show=[&](const Frame& frame){overlay.offer(fixtureOwner,frame,admittedScope);paint();};
+    const auto compareFull=[&](const char* error){
+        const auto incremental=lastPixels;
+        overlay.displayChanged(fixtureOwner);paint();
+        check(lastPixels==incremental,error);
+    };
+    Frame moving{true};moving.sticks={8,-9,-8,9};moving.pressed=1u<<RS;
+    show(moving);
+    moving.sticks[0]=-8;moving.sticks[1]=9;show(moving);
+    compareFull("left stick reused the wrong pixels or cleared the held right stick");
+    moving.pressed|=1u<<LS;show(moving);
+    moving.sticks[2]=8;moving.sticks[3]=-9;show(moving);
+    compareFull("right stick reused the wrong pixels or cleared the held left stick");
+
+    const Frame neutral{true};
+    show(neutral);
+    Frame held=neutral;held.pressed=1u<<A;held.sticks[0]=9;
+    show(held);const auto active=lastPixels;
+    show(neutral);show(held);
+    check(lastPixels==active,"neutral replay reused a half missing the held button");
+    compareFull("single-stick warm frame differs from a full redraw");
+    overlay.setEnabled(false);expectedArtHeight=art::height;
+}
 int main(){
     ULONG_PTR token=0;Gdiplus::GdiplusStartupInput input;
     if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 2;
@@ -558,7 +793,7 @@ int main(){
 #ifdef YMCC_GAMEPAD_IPC_PROJECTION
     runIpc();
 #endif
-    runAppearance();runDeckStickAlpha();
+    runAppearance();runDeckStickAlpha();runLegionGoS();runEquivalentOffers();runNeutralFrameReuse();runSingleStickReuse();
     std::cout<<"PASS "<<checks<<" checks\n";}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';code=1;}
     Gdiplus::GdiplusShutdown(token);return code;
 }

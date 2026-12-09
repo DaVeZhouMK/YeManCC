@@ -50,8 +50,30 @@ inline json snapshot(const json& cache,const json& machine,const json& settings,
     json prefs=nullptr;
     if(hasPrefs){const auto& raw=settings["rtss"]["monitorOutput"];
         prefs=selectedScalars(raw,{"version","enabled","output","ymccCarrier","rtssScale","rtssTemplate","steamPosition"});
+        // Preserve saved intent without inferring live admission or filling in defaults.
+        const auto enabled=raw.find("gamepadStatusEnabled"),appearance=raw.find("gamepadStatusAppearance"),scale=raw.find("gamepadStatusScale");
+        if(enabled!=raw.end()&&enabled->is_boolean())prefs["gamepadStatusEnabled"]=*enabled;
+        if(appearance!=raw.end()&&appearance->is_string()){
+            const auto& id=appearance->get_ref<const std::string&>();
+            if(id=="follow"||id=="xbox"||id=="steamdeck"||id=="ps5"||id=="legion-go-s")prefs["gamepadStatusAppearance"]=*appearance;
+        }
+        if(scale!=raw.end()&&scale->is_number()){
+            const double value=scale->get<double>();
+            if(value>=50&&value<=200&&std::floor(value)==value)prefs["gamepadStatusScale"]=*scale;
+        }
+        const auto position=raw.find("gamepadStatusPosition");
+        if(position!=raw.end()&&position->is_object()){
+            const auto numeric=[&](const char* key,double fallback){
+                const auto value=position->find(key);
+                return value!=position->end()&&value->is_number()?value->get<double>():fallback;
+            };
+            const double x=numeric("x",-1),y=numeric("y",-1),revision=numeric("revision",0);
+            if(x>=0&&x<=1&&y>=0&&y<=1&&revision>0&&revision<=9007199254740991.0&&std::floor(revision)==revision)
+                prefs["gamepadStatusPosition"]={{"x",x},{"y",y},{"revision",static_cast<unsigned long long>(revision)}};
+        }
         if(raw.contains("ymcc")&&raw["ymcc"].is_object()){const auto& y=raw["ymcc"];
             auto style=selectedScalars(y,{"position","scale","saturation","opacity","layout","radius","gap","hideUnavailable","fpsEmphasis","crosshair","dataPreset","fieldGroup","underlay","underlayPreset","underlayOpacity"});
+            const auto lock=y.find("dragLocked");if(lock!=y.end()&&lock->is_boolean())style["dragLocked"]=*lock;
             if(y.contains("fields")&&y["fields"].is_object()){json fields=json::object();std::size_t count=0,scanned=0;
                 for(auto it=y["fields"].begin();it!=y["fields"].end()&&count<64&&scanned<128;++it,++scanned){const auto& key=it.key();if(key.empty()||key.size()>48)continue;bool ascii=true;
                     for(unsigned char ch:key)if(!((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')||ch=='_'))ascii=false;

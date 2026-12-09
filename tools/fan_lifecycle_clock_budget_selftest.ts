@@ -8,11 +8,22 @@ import * as api from '../src/bridge/api';
 let mono=0,wall=1_800_000_000_000,wallOrigin=wall,mode='stable',readyAt=Infinity,ceiling=40000;
 let probes=0,terminates=0,shutdowns=0,closes=0,delays=0;
 const PID=1063,EXE='C:\\inert\\YeManFanHost.exe',CREATED='133001111111111111';
+const PARENT_PID=1064,PARENT_EXE='C:\\inert\\YeManCC.exe',PARENT_CREATED='133001111111111110';
+const ASSEMBLY_SHA='a'.repeat(64);
+const readyHealth={host:'YeManFanHost',protocolVersion:2,sharedPowerBusiness:{profile:'native-f5-deadline-v1',
+ parentPid:PARENT_PID,parentPath:PARENT_EXE,parentProcessCreated:PARENT_CREATED,
+ hostPid:PID,hostPath:EXE,hostProcessCreated:CREATED,hostAssemblySha256:ASSEMBLY_SHA,
+ hostAssemblyMvid:'01234567-89ab-cdef-0123-456789abcdef'}};
 let purpose='';
 const stopped=():FanState=>({state:'Stopped',powerState:'On',hardwareWrites:false,hardwareWritesEnabled:false,hardwareWritesObserved:false,unknownState:false,openCalled:false,openEventsCalled:false,closeCalled:true,hcCloseCleanupPending:false,hcVirtualCloseReturned:true,hcDeviceManagerStopCompleted:true,oemRestoreConfirmed:true});
 const pending=():FanState=>({...stopped(),state:'AwaitingCloseCleanup',hcCloseCleanupPending:true,hcVirtualCloseReturned:false,hcDeviceManagerStopCompleted:false});
-(api.http as any).request=async(url:string)=>{probes++;if(url.endsWith('/api/close')){closes++;return{status:200,body:JSON.stringify({ok:true,state:stopped()})};}if(url.endsWith('/api/shutdown')){shutdowns++;return{status:200,body:'{}'};}if(url.endsWith('/api/state'))return{status:200,body:JSON.stringify({ok:true,state:mono>=readyAt?stopped():pending()})};if(purpose==='legacy'&&mono>=readyAt)throw new Error('fixture listener exited');return{status:200,body:JSON.stringify(purpose==='ready'&&mono>=readyAt?{host:'YeManFanHost',protocolVersion:2}:{host:'not-ready',protocolVersion:0})};};
-(api.proc as any).identity=async()=>{probes++;return{valid:true,pid:PID,path:EXE,processCreated:(purpose==='exact'||purpose==='legacy')&&mono>=readyAt?'133009999999999999':CREATED};};
+(api.http as any).request=async(url:string)=>{probes++;if(url.endsWith('/api/close')){closes++;return{status:200,body:JSON.stringify({ok:true,state:stopped()})};}if(url.endsWith('/api/shutdown')){shutdowns++;return{status:200,body:'{}'};}if(url.endsWith('/api/state'))return{status:200,body:JSON.stringify({ok:true,state:mono>=readyAt?stopped():pending()})};if(purpose==='legacy'&&mono>=readyAt)throw new Error('fixture listener exited');return{status:200,body:JSON.stringify(purpose==='ready'&&mono>=readyAt?readyHealth:{host:'not-ready',protocolVersion:0})};};
+(api.proc as any).identity=async(pid:number)=>{probes++;if(pid===PARENT_PID)return{valid:true,pid,path:PARENT_EXE,processCreated:PARENT_CREATED};return{valid:true,pid:PID,path:EXE,processCreated:(purpose==='exact'||purpose==='legacy')&&mono>=readyAt?'133009999999999999':CREATED};};
+(api.app as any).pid=async()=>PARENT_PID;
+(api.fs as any).readTextFile=async(file:string)=>{
+ assert(file.endsWith('\\YeManFanHost.payload.json'),'unexpected fixture manifest read');
+ return JSON.stringify({files:[{path:'YeManFanHost.dll',sha256:ASSEMBLY_SHA}]});
+};
 (api.proc as any).terminateExact=async()=>{terminates++;return{ok:false,matched:true,exited:false,reason:'still-running'};};
 (api.proc as any).findExact=async()=>{probes++;return{found:mono<readyAt,pid:PID};};
 (api.shell as any).run=async()=>({exitCode:0,stdout:' TCP 127.0.0.1:8765 0.0.0.0:0 LISTENING '+PID,stderr:''});
@@ -47,7 +58,7 @@ for(const clock of ['stable','backward','forward'])for(const available of [true,
   const host=new NoIoHost();host.getState=async()=>{probes++;if(name==='stale-resident')throw new Error('fixture old listener closed');return mono>=readyAt?stopped():pending();};
   const life:any=new FanHostLifecycle({enabled:true,adapter:host,launcher:{start:async()=>{throw new Error('NO_REAL_LAUNCH');},stop:async()=>{throw new Error('NO_REAL_STOP');}},heartbeatIntervalMs:0});
   let budget=16000,run:()=>Promise<unknown>;
-  if(name==='ready'){purpose='ready';budget=5000;run=()=>launcher.waitForReady(config);}
+  if(name==='ready'){purpose='ready';budget=5000;run=()=>launcher.waitForReady(config,{pid:PID,processCreated:CREATED,executable:EXE});}
   else if(name==='exact'){purpose='exact';budget=4000;run=()=>launcher.confirmExactPreviousHostExit({pid:PID,processCreated:CREATED,path:EXE});}
   else if(name==='legacy'){purpose='legacy';budget=4000;run=()=>launcher.recoverLegacyUnauthenticatedHost(config);}
   else if(name==='remote-cleanup'){run=()=>launcher.waitForRemoteHcCloseCleanup(config);}

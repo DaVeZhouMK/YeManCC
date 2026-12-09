@@ -89,25 +89,29 @@ def captured_transition_order(events):
     # Pair only adjacent captured transition records in the same System log.
     # Other Windows providers and records outside the capture are not covered.
     if any(row['status'] != 'decoded' for row in events):
-        return []
+        return 'event-decode-errors', None
     by_record = {}
     for row in events:
         record = int(row['recordId'])
-        if record in by_record or not row['computer']:
-            return []
+        if record in by_record:
+            return 'duplicate-record-id', None
+        if not row['computer']:
+            return 'missing-computer', None
         by_record[record] = row
     if len({row['computer'] for row in by_record.values()}) > 1:
-        return []
+        return 'mixed-computers', None
     ordered = [by_record[record] for record in sorted(by_record)]
     times = [utc_100ns(row['timeUtc']) for row in ordered]
-    if any(at is None for at in times) or any(a > b for a, b in zip(times, times[1:])):
-        return []
+    if any(at is None for at in times):
+        return 'invalid-record-time', None
+    if any(a > b for a, b in zip(times, times[1:])):
+        return 'record-time-reversal', None
     # 187 is not an entry/exit. It still must belong to this capture scope.
-    return [(row, at) for row, at in zip(ordered, times) if row['eventId'] != 187]
+    timed = [(row, at) for row, at in zip(ordered, times) if row['eventId'] != 187]
+    return ('ordered-captured-transitions' if timed else 'no-captured-transitions'), timed
 
 
-def captured_classic_pairs(events):
-    timed = captured_transition_order(events)
+def captured_classic_pairs(timed):
     pairs = []
     for (start, start_at), (end, end_at) in zip(timed, timed[1:]):
         if (start['eventId'], end['eventId']) != (42, 107) or start_at >= end_at:
@@ -122,8 +126,7 @@ def captured_classic_pairs(events):
     return pairs
 
 
-def captured_modern_pairs(events):
-    timed = captured_transition_order(events)
+def captured_modern_pairs(timed):
     pairs = []
     for (start, start_at), (end, end_at) in zip(timed, timed[1:]):
         if ((start['eventId'], end['eventId']) != (506, 507) or start_at >= end_at or
@@ -226,6 +229,7 @@ def read_archive(path: Path | BinaryIO):
     """Read a ZIP path or seekable binary stream without extracting members."""
     result = {'schemaVersion': 1, 'archive': str(path.resolve()) if isinstance(path, Path) else None, 'member': MEMBER,
               'completeWindowsCoverageProven': False, 'requestAttributionProven': False,
+              'transitionTimeline': {'state': 'not-evaluated', 'orderedTransitions': None},
               'automaticRepairAuthorized': False, 'events': []}
     with ZipFile(path) as archive:
         entries = [entry for entry in archive.infolist() if entry.filename == MEMBER]
@@ -281,10 +285,12 @@ def read_archive(path: Path | BinaryIO):
         for row in result['events'] if 'longScreenOffWithoutSleep' in row
     ]
     result['classicPairScope'] = 'adjacent-captured-windows-records-only;not-button-to-entry-or-residency-time'
-    result['classicSleepPairs'] = captured_classic_pairs(result['events'])
+    timeline, timed = ('query-failed', None) if status == 'query-failed' else captured_transition_order(result['events'])
+    result['transitionTimeline'] = {'state': timeline, 'orderedTransitions': None if timed is None else len(timed)}
+    result['classicSleepPairs'] = captured_classic_pairs(timed or ())
     result['modernPairScope'] = ('adjacent-captured-506/507-with-boot-and-v2-identity;'
                                  'windows-reported-intervals-only;not-button-to-entry-or-physical-residency')
-    result['modernStandbyPairs'] = captured_modern_pairs(result['events'])
+    result['modernStandbyPairs'] = captured_modern_pairs(timed or ())
     result['invalidEvents'] = sum(row['status'] != 'decoded' for row in result['events'])
     status = 'no-raw-events' if not rows else 'event-decode-errors' if result['invalidEvents'] else 'decoded'
     return {**result, 'status': status}

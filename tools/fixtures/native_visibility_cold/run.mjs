@@ -21,7 +21,7 @@ export function runNativeVisibilityCold({repo,workspace,output,execute,selection
     fs.writeFileSync(path.join(snapshot,'candidate_cold.h'),header,{flag:'wx'});
     fs.writeFileSync(path.join(snapshot,'baseline_cold.h'),header.replace(anchor,'    pending=true; // historical false debt before live-context rejection\n'+anchor),{flag:'wx'});
     const pins=['candidate_cold.h','baseline_cold.h','fixture.cpp'].map(relative=>({path:relative,sha256:hash(path.join(snapshot,relative))}));
-    const argumentsList=['/nologo','/std:c++17','/EHsc','/utf-8','/W4','/Od','/MD',
+    const argumentsList=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/Od','/MD',
         '/I'+snapshot,'/I'+path.join(snapshot,'native'),'/I'+path.join(snapshot,'deps/json'),path.join(snapshot,'fixture.cpp'),
         '/Fo'+path.join(directory,'fixture.obj'),'/Fe'+path.join(directory,'Fixture.exe'),
         '/sourceDependencies',path.join(directory,'dependencies.json')];
@@ -37,9 +37,9 @@ export function runNativeVisibilityCold({repo,workspace,output,execute,selection
     const positive=execute('cold-positive',path.join(directory,'Fixture.exe'),['candidate-selected',path.join(directory,'positive')],directory,30000);
     assert.equal(positive.status,0,'Actual cold cases: '+path.join(output,'cold-positive.log'));
     const cases=[...(positive.stdout??'').matchAll(/^CASE (.+)$/gm)].map(match=>match[1].trim());
-    assert.deepEqual(cases,['empty-schema2-host-live','durable-parent-alive','durable-unhide-fail','durable-returned','family-msi-excluded','family-rog-excluded','family-onex-excluded','family-aya-excluded']);
+    assert.deepEqual(cases,['empty-schema2-host-live','durable-parent-alive','durable-unhide-fail','durable-returned','boot-owned-root','boot-root-already-unhidden','boot-unhide-not-proven','boot-virtual-on','manual-off','boot-record-before-enumeration','boot-interrupted-after-root','boot-empty-marked-tail','boot-continuation-same-intent','boot-continuation-new-intent','family-msi-excluded','family-rog-excluded','family-onex-excluded','family-aya-excluded']);
     const summary=/RESULT selectedCases=(\d+) checks=(\d+) failed=0/.exec(positive.stdout??'');
-    assert(summary);assert.equal(Number(summary[1]),cases.length);assert.equal(Number(summary[2]),19);
+    assert(summary);assert.equal(Number(summary[1]),cases.length);assert.equal(Number(summary[2]),36);
     const negative=execute('cold-false-pending-negative',path.join(directory,'Fixture.exe'),['baseline-hostlive',path.join(directory,'negative')],directory,30000);
     assert.equal(negative.status,23,'Original false-pending counterexample must fail semantically');
     assert.deepEqual([...(negative.stdout??'').matchAll(/^FAIL (.+)$/gm)].map(match=>match[1].trim()),['empty-schema2-host-live-must-not-create-pending']);
@@ -76,7 +76,7 @@ function runEmptyTailSelected({repo,workspace,output,execute,selection}){
     const branchStart='    // An empty persisted set has no remaining path or device action to return.\n';
     const branchEnd='    const auto validScope=[&](){\n';
     const context='    const Context context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),';
-    const guard='if(!current(context) || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())';
+    const guard='if(!current(context,recordedStartup) || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())';
     assert.equal(header.split(branchStart).length,2);assert.equal(header.split(branchEnd).length,2);
     assert.equal(header.split(context).length,2);assert.equal(header.split(guard).length,2);
     const begin=header.indexOf(branchStart),end=header.indexOf(branchEnd,begin);
@@ -92,7 +92,7 @@ function runEmptyTailSelected({repo,workspace,output,execute,selection}){
     for(const [name,body] of Object.entries(bodies))fs.writeFileSync(path.join(snapshot,name),body,{flag:'wx'});
     const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
     const sourcePins=[...Object.keys(bodies),'fixture.cpp'].map(name=>({path:path.join(snapshot,name),sha256:hash(path.join(snapshot,name))}));
-    const argumentsList=['/nologo','/std:c++17','/EHsc','/utf-8','/W4','/Od','/MD','/DYMCC_NATIVE_VISIBILITY_EMPTY_TAIL_TEST',
+    const argumentsList=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/Od','/MD','/DYMCC_NATIVE_VISIBILITY_EMPTY_TAIL_TEST',
         '/I'+snapshot,'/I'+path.join(snapshot,'native'),'/I'+path.join(snapshot,'deps/json'),path.join(snapshot,'fixture.cpp'),
         '/Fo'+path.join(directory,'fixture.obj'),'/Fe'+path.join(directory,'Fixture.exe'),'/sourceDependencies',path.join(directory,'dependencies.json')];
     const command=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+

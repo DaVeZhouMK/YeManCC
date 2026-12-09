@@ -1,20 +1,78 @@
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import warnings
 from zipfile import ZipFile
 
 from ai_log_reader import FAN_RUNTIME_ENVELOPE_DEFAULTS
+import measure_log_zip_delta as measurement
+from fixtures.sleep_residency import output_scope
 from measure_log_zip_delta import FAN_IDENTITY_SCOPE, fan_instance_identity_evidence, measure, measure_snapshot
 from verify_log_line_locator import verify_line
 
 
 class LogZipDeltaTests(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory()
+        temp = output_scope.fixture_temporary_directory(Path(__file__).absolute().parents[1],
+                                                        prefix='ymcc-log-delta-')
         self.addCleanup(temp.cleanup)
         self.a, self.b = (Path(temp.name) / f'{name}.zip' for name in ('a', 'b'))
+
+    def test_fixture_scratch_rejects_non_leaf_prefix_before_allocating(self):
+        project = Path(__file__).absolute().parents[1]
+        workspace = output_scope.project_workspace(project)
+
+        class Boundary:
+            @staticmethod
+            def error(message):
+                raise ValueError(message)
+
+        for prefix in ('../outside-', r'..\outside-', r'C:\outside-', 'C:outside-', ''):
+            with self.subTest(prefix=prefix), patch.object(output_scope.tempfile, 'TemporaryDirectory') as directory, \
+                    patch.object(output_scope.tempfile, 'mkdtemp') as mkdtemp:
+                mkdtemp.side_effect = AssertionError('attempted allocation before validating prefix')
+                with self.assertRaisesRegex(ValueError, 'scratch prefix'):
+                    output_scope.fixture_temporary_directory(project, prefix=prefix)
+                with self.assertRaisesRegex(ValueError, 'scratch prefix'):
+                    output_scope.run_ephemeral(Boundary, workspace, SimpleNamespace(), Path(__file__), prefix)
+                directory.assert_not_called()
+                mkdtemp.assert_not_called()
+
+    def test_fixture_scratch_is_retired_on_failure(self):
+        project = Path(__file__).absolute().parents[1]
+        workspace = output_scope.project_workspace(project)
+        with self.assertRaisesRegex(RuntimeError, 'fixture failed'):
+            with output_scope.fixture_temporary_directory(project, prefix='ymcc-log-delta-retire-') as temp:
+                allocated = Path(temp)
+                self.assertTrue(allocated.is_relative_to(workspace))
+                self.archive(allocated / 'fixture.zip', 12, 1, [('native-detail.log', b'{}\n')])
+                raise RuntimeError('fixture failed')
+        self.assertFalse(allocated.exists())
+
+    def test_ephemeral_runner_retires_owned_child_output_on_nonzero_exit(self):
+        project = Path(__file__).absolute().parents[1]
+        workspace = output_scope.project_workspace(project)
+        allocated = None
+
+        def child(command, *, env):
+            nonlocal allocated
+            allocated = Path(command[-1]).parent
+            self.assertTrue(allocated.is_relative_to(workspace))
+            for key in ('TEMP', 'TMP', 'TMPDIR', 'ESBUILD_TEMP_DIR'):
+                self.assertEqual(Path(env[key]), allocated)
+            Path(command[-1]).mkdir()
+            (Path(command[-1]) / 'fixture.txt').write_bytes(b'owned child output')
+            return 7
+
+        with patch.object(output_scope.subprocess, 'call', side_effect=child):
+            result = output_scope.run_ephemeral(self, workspace, SimpleNamespace(), Path(__file__), 'ymcc-log-child-')
+        self.assertEqual(result, 7)
+        self.assertIsNotNone(allocated)
+        self.assertFalse(allocated.exists())
 
     def archive(self, path, tick, ordinal, members, birth='92'):
         operation = dict(id=f'37-{tick}-{ordinal}', schema=1, writerPid=37,
@@ -24,6 +82,104 @@ class LogZipDeltaTests(unittest.TestCase):
             archive.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(operation)}\n')
             for name, value in members:
                 archive.writestr(name, value)
+
+    def test_rejects_same_size_restored_mtime_drift(self):
+        name = 'native-detail.log'
+        for mode in ('snapshot', 'delta'):
+            with self.subTest(mode=mode):
+                self.archive(self.a, 12, 1, [(name, b'{}\n')])
+                self.archive(self.b, 21, 2, [(name, b'{}\n{}\n')])
+                before = self.b.stat()
+                changed = False
+
+                def mutate_after_read(archive, *args, **kwargs):
+                    nonlocal changed
+                    view = original_read(archive, *args, **kwargs)
+                    entry = args[0] if args else kwargs.get('name')
+                    if not changed and getattr(entry, 'filename', entry) == name and archive.fp.name == str(self.b):
+                        with self.b.open('r+b') as stream:
+                            stream.seek(-1, os.SEEK_END)
+                            last = stream.read(1)
+                            stream.seek(-1, os.SEEK_END)
+                            stream.write(bytes([last[0] ^ 1]))
+                        os.utime(self.b, ns=(before.st_atime_ns, before.st_mtime_ns))
+                        changed = True
+                    return view
+
+                original_read = ZipFile.read
+                with patch.object(ZipFile, 'read', mutate_after_read):
+                    try:
+                        with self.assertRaisesRegex(measurement.VerifiedZipChanged, 'ZIP changed during inspection'):
+                            if mode == 'snapshot':
+                                measure_snapshot(self.b, [name])
+                            else:
+                                measure(self.a, self.b, [name])
+                    finally:
+                        self.assertTrue(changed)
+                        after = self.b.stat()
+                        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+
+    def test_rejects_path_rebound_after_open(self):
+        name = 'native-detail.log'
+        self.archive(self.a, 12, 1, [(name, b'{}\n')])
+        self.archive(self.b, 21, 2, [(name, b'{}\n{}\n')])
+        other = self.b.with_name('other.zip')
+        other.write_bytes(self.b.read_bytes())
+        before = self.b.stat()
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        original_stat = Path.stat
+        original_segment = measurement._segment
+
+        for mode in ('snapshot', 'delta'):
+            with self.subTest(mode=mode):
+                rebound = False
+
+                def stat(path, *args, **kwargs):
+                    # Windows may forbid renaming an open file; simulate its path lookup only.
+                    return original_stat(other if rebound and path == self.b else path, *args, **kwargs)
+
+                def segment(*args, **kwargs):
+                    nonlocal rebound
+                    result = original_segment(*args, **kwargs)
+                    rebound = True
+                    return result
+
+                with patch.object(Path, 'stat', stat), patch.object(measurement, '_segment', segment):
+                    try:
+                        with self.assertRaisesRegex(measurement.VerifiedZipChanged, 'ZIP changed during inspection'):
+                            if mode == 'snapshot':
+                                measure_snapshot(self.b, [name])
+                            else:
+                                measure(self.a, self.b, [name])
+                    finally:
+                        self.assertTrue(rebound)
+
+    def test_locator_rejects_archive_changed_after_row_read(self):
+        name, row = 'native-detail.log', b'{}\n'
+        self.archive(self.a, 12, 1, [(name, row)])
+        path = self.a
+        initial = path.stat()
+        args = (path, sha256(path.read_bytes()).hexdigest(), name, 0, 1, 0, len(row), sha256(row).hexdigest())
+        self.assertEqual(verify_line(*args)['state'], 'verified-line-bytes')
+
+        class ChangeAfterRowRead(ZipFile):
+            def __exit__(self, *exc):
+                super().__exit__(*exc)
+                with path.open('r+b') as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    last = stream.read(1)
+                    stream.seek(-1, os.SEEK_END)
+                    stream.write(bytes([last[0] ^ 1]))
+                os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+
+        with patch('verify_log_line_locator.zipfile.ZipFile', ChangeAfterRowRead):
+            try:
+                with self.assertRaisesRegex(ValueError, 'ZIP changed during inspection'):
+                    verify_line(*args)
+            finally:
+                after = path.stat()
+                self.assertEqual((after.st_size, after.st_mtime_ns), (initial.st_size, initial.st_mtime_ns))
+                self.assertNotEqual(sha256(path.read_bytes()).hexdigest(), args[1])
 
     def test_exact_bytes_history_attribution_and_witness(self):
         n = 'native-detail.log'
@@ -359,6 +515,52 @@ class LogZipDeltaTests(unittest.TestCase):
         member, = measure_snapshot(self.a, [name])['members']
         group, = member['recoveryTargetVolumeV1']
         self.assertEqual(group['targetIdentity'], 'export-writer-unresolved')
+
+    def test_recovery_decision_phases_show_without_inheriting_service_identity(self):
+        import hashlib
+        name = 'recovery-service.log'
+        rows = [dict(event='unresponsive-confirmed', pid=37),
+                dict(event='recovery-observation', pid=37, targetPid=37, processStartKey=0),
+                dict(event='restart-skipped-intentional-exit', pid=37),
+                dict(event='restart-result', pid=37, targetPid=37, targetProcessCreation100ns='92'),
+                dict(event='recovery-probe-sample', pid=37, targetPid=37, targetProcessCreation100ns='92')]
+        raw_lines = [(json.dumps(r)+'\n').encode() for r in rows]
+        self.archive(self.b, 21, 2, [(name, b''.join(raw_lines))])
+        member, = measure_snapshot(self.b, [name])['members']
+        groups = {x['event']: x for x in member['recoveryTargetVolumeV1']}
+        self.assertEqual({k:v['targetIdentity'] for k,v in groups.items()}, {
+            'unresponsive-confirmed':'target-not-reported', 'recovery-observation':'target-identity-invalid',
+            'restart-skipped-intentional-exit':'target-not-reported', 'restart-result':'target-is-export-writer'})
+        for i, r in enumerate(rows[:4], 1):
+            self.assertEqual(groups[r['event']]['example']['rawLineSha256'], hashlib.sha256(raw_lines[i-1]).hexdigest())
+
+    def test_recovery_window_retains_late_target_boundary_and_distinct_intent_probes(self):
+        from datetime import datetime
+        import hashlib
+        name = 'recovery-service.log'
+        t = '2026-12-06T16:08:'
+        def row(event, sec, **extra):
+            return (json.dumps(dict(event=event, time=t+sec, pid=37, **extra))+'\n').encode()
+        noise = row('confirmation-start','55.999') * 20
+        intent = row('exit-intent-probe','56.000',open=True,signalled=True)
+        data = (noise + intent + row('exit-intent-probe','56.001',open=True,signalled=False) +
+                row('restart-skipped-intentional-exit','56.001',targetPid=37,targetProcessCreation100ns=None) +
+                row('service-exited','56.002') + row('restart-result','57.000',targetPid=37,targetProcessCreation100ns='92') +
+                row('restart-result','bad-raw-label') + row('recovery-probe-sample','56.002'))
+        self.archive(self.b, 21, 2, [(name,data)])
+        member, = measure_snapshot(self.b,[name], recovery_local_window=tuple(
+            datetime.fromisoformat(t+s) for s in ('56.000','57.000')))['members']
+        groups = member['recoveryLocalWindowV1']['groups']
+        rows = {(g['event'],g['windowRelation'],g.get('exitIntentProbeState')):g for g in groups}
+        hit = rows['exit-intent-probe','in-window','signalled']
+        self.assertEqual(hit['targetIdentity'],'target-not-reported')
+        self.assertEqual(hit['examples'][0]['byteOffset'],len(noise))
+        self.assertEqual(hit['examples'][0]['rawLineSha256'],hashlib.sha256(intent).hexdigest())
+        self.assertIn(('exit-intent-probe','in-window','not-signalled'),rows)
+        self.assertEqual(rows['restart-skipped-intentional-exit','in-window',None]['targetIdentity'], 'target-birth-unavailable')
+        self.assertEqual(rows['restart-result','at-or-after-window',None]['targetIdentity'],'target-is-export-writer')
+        self.assertIn(('restart-result','local-time-unqualified',None),rows)
+        self.assertNotIn('recovery-probe-sample',{g['event'] for g in groups})
 
     def test_snapshot_large_event_catalog_cannot_hide_cold_return_stage(self):
         name = 'native-lifecycle.log'

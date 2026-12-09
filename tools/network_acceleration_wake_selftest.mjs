@@ -37,6 +37,21 @@ const accepted = (generation, suspendSerial = 0, notificationSequence = 0) =>
 {
   const { schedule, requests, timers, fire, confirmations } = fixture();
   schedule(10, 3, 7); fire();
+  const advanced = { ...defer(10, 3, 7), reason: 'publication-advanced-before-launch' };
+  requests[0].resolve(advanced); await Promise.resolve();
+  assert.equal(confirmations.length, 1, 'a superseded publication needs one fresh shared Ready read');
+  schedule(10, 3, 7);
+  assert.equal(timers.size, 0, 'cached Ready cannot grant this retry');
+  confirmations[0].accept(10, 3, 7); fire();
+  assert(confirmations[0].stopped);
+  requests[1].resolve(advanced); await Promise.resolve();
+  assert.equal(confirmations.length, 1);
+  assert.equal(timers.size, 0, 'another publication race cannot refund the bounded attempt');
+}
+
+{
+  const { schedule, requests, timers, fire, confirmations } = fixture();
+  schedule(10, 3, 7); fire();
   requests[0].resolve(defer(10, 3, 7)); await Promise.resolve();
   schedule(10, 3, 7);
   assert.equal(timers.size, 0, 'an unconfirmed cached Ready must not spend the only prelaunch continuation');
@@ -91,6 +106,7 @@ for (const readyFirst of [false, true]) {
 }
 for (const reply of [accepted(10), defer(9), { ...defer(10), submitted: true },
   { ...defer(10), reason: 'launch-request-failed' },
+  { ...defer(10), reason: 'startup-migration-required' },
   { ...defer(9), reason: 'startup-state-unavailable' },
   { ...defer(10), reason: 'process-state-unavailable', submitted: true }, undefined]) {
   const { scheduler, schedule, requests, timers, fire } = fixture();
@@ -210,7 +226,7 @@ for (const change of ['before-reply', 'after-reply', 'after-denial', 'next-suspe
   schedule(10, requests[1].suspendSerial, 9);
   assert.equal(timers.size, 0, 'a later sequence must not refund an accepted launch');
 }
-for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 'reentrant-readmission', 'late-submitted', 'late-deferred']) {
+for (const scenario of ['same-scope-confirmation', 'advanced-publication-confirmation', 'new-scope-confirmation', 'reentrant-readmission', 'late-submitted', 'late-deferred', 'queued-stale-publication']) {
   const newerScopeWhileConfirming = scenario === 'new-scope-confirmation';
   const reentrantReadmission = scenario === 'reentrant-readmission';
   const sourceBytes = fs.readFileSync(new URL('../src/bridge/powerLifecycleState.ts', import.meta.url), 'utf8');
@@ -230,7 +246,7 @@ for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 're
   assert.equal(app.split(begin).length, 2);
   const constructor = app.slice(app.indexOf(begin) + begin.length, app.indexOf(end));
   const build = new Function('createNetworkAccelerationWakeRecovery', 'invoke', 'requestSharedPowerLifecycleReconcile',
-    'requestSharedPowerLifecycleReadyConfirmation', 'return ' + constructor);
+    'requestSharedPowerLifecycleReadyConfirmation', 'getSharedPowerLifecycle', 'isSharedPowerLifecycleAdmitted', 'return ' + constructor);
   const routeStart = 'const key = `${state.generation}:${state.phase}:${state.known}:${state.notificationPending}`;';
   const routeEnd = '    // The local revision exposes revocation';
   assert.equal(app.split(routeStart).length, 2);
@@ -246,9 +262,11 @@ for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 're
     (send, _clock, reconcile, confirm) => create(send, clock, reconcile, confirm),
     (name, scope, opts) => {
       assert.equal(name, 'updateAccel.resume'); assert.equal(opts.timeoutMs, 8000);
+      assert.equal(scope.publicationRevision, power.getSharedPowerLifecycle().publicationRevision);
       return recheck(scope.generation, scope.suspendSerial, scope.notificationSequence);
     },
     power.requestSharedPowerLifecycleReconcile, power.requestSharedPowerLifecycleReadyConfirmation,
+    power.getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted,
   ));
   const routePower = dispatch(scheduler);
   const confirmedF5 = s => s && !s.scopeReadbackPending && s.known === true && s.notificationPending !== true && s.resumeReady === true;
@@ -290,6 +308,19 @@ for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 're
       assert.equal(timers.size, 0, 'readmission must not replay an accepted request in the same scope');
       continue;
     }
+    if (scenario === 'queued-stale-publication') {
+      publish({ ...ready, publicationRevision: 2 });
+      assert.equal(timers.size, 1, 'metadata-only republication retains the original five-second timer');
+      fire(); // IPC carries the getter's revision even without a scheduler callback.
+      publish({ ...ready, publicationRevision: 3, notificationPending: true, hardwareWritesAllowed: false });
+      publish({ ...ready, publicationRevision: 4 });
+      requests[0].resolve({ ...defer(10, 3, 7), publicationRevision: 2, reason: 'stale-power-publication' });
+      await settle();
+      assert.equal(requests.length, 1);
+      assert.equal(timers.size, 0, 'a rejected stale IPC cannot borrow readmission for a retry');
+      assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 0);
+      continue;
+    }
     fire();
     if (scenario === 'late-submitted' || scenario === 'late-deferred') {
       publish({ ...ready, publicationRevision: 2, notificationPending: true, hardwareWritesAllowed: false });
@@ -314,7 +345,10 @@ for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 're
       continue;
     }
     power.requestSharedPowerLifecycleReconcile('older-read'); await settle(); assert.equal(reads.length, 2);
-    requests[0].resolve(defer(10, 3, 7)); await settle();
+    const publicationAdvanced = scenario === 'advanced-publication-confirmation';
+    requests[0].resolve(publicationAdvanced
+      ? { ...defer(10, 3, 7), reason: 'publication-advanced-before-launch' }
+      : defer(10, 3, 7)); await settle();
     assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 1);
     reads[1].resolve(ready); await settle();
     assert.equal(reads.length, 3, 'the old read never satisfies the post-denial confirmation');
@@ -332,7 +366,7 @@ for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 're
       assert.deepEqual(requests.map(r => [r.generation, r.suspendSerial, r.notificationSequence]), [[10, 3, 7], [10, 4, 8]]);
       requests[1].resolve(accepted(10, 4, 8)); await settle();
     } else {
-      reads[2].resolve(ready); await settle(); fire();
+      reads[2].resolve(publicationAdvanced ? { ...ready, publicationRevision: 2 } : ready); await settle(); fire();
       requests[1].resolve(accepted(10, 3, 7)); await settle();
     }
     assert.equal(requests.length, 2); assert.equal(timers.size, 0);
@@ -341,4 +375,4 @@ for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 're
     scheduler.dispose(); stop(); stopEarly(); assert.equal(listeners.size, 0);
   }
 }
-console.log('network acceleration wake scheduler: 31 cases passed');
+console.log('network acceleration wake scheduler and shared-power integration: passed');

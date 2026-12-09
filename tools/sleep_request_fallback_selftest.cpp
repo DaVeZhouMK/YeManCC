@@ -7,6 +7,7 @@
 #include "sleep_request_fallback.h"
 #include "sleep_power_observation.h"
 #include "sleep_kernel_cycle.h"
+static ULONGLONG currentPowerGeneration();
 #include "production_kernel_veto.inc"
 #include <algorithm>
 #include <atomic>
@@ -49,10 +50,18 @@ static void sgArmNonUserWakeGuard(const char*){++guardArms;}
 static bool g_guardEnabled=true,g_sgRetryInProgress=true,g_sgRetryEntryFailure=true,g_sgResleepEnabled=true;
 static bool g_sgRetrySleepTimeout=false,timeoutDispatchPermitted=true;
 static std::uint64_t testNotificationSequence=0;
+// Keep the direct final veto on the same mock receipt as the projection.
+// The joined sender fixture exercises the actual ordered dispatcher.
+static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0};
+static struct {
+    std::uint64_t observedSequence() const noexcept {return testNotificationSequence;}
+    bool pendingSuspend() const noexcept {return false;}
+} g_sleepPowerDispatch;
 static bool notifyDuringFinalTimeoutPermission=false;
 static unsigned timeoutPermissionQueries=0;
 static ULONGLONG timeoutOriginalIntent=980000;
 static ULONGLONG sgSleepTimeoutOriginalIntent(){return timeoutOriginalIntent;}
+static bool sgSleepTimeoutDispatchWindowCurrent(ULONGLONG){return timeoutDispatchPermitted;}
 // Mock only the timeout policy boundary. The production timeout-policy fixture
 // owns its 240-second observation and shared-budget implementation.
 static bool sgSleepTimeoutDispatchPermitted(){
@@ -166,9 +175,12 @@ static BOOLEAN fakeSetSuspendState(BOOLEAN hibernate,BOOLEAN critical,BOOLEAN di
 #define IsWindow fakeIsWindow
 #define SendMessageTimeoutW fakeSendMessageTimeoutW
 #define SetSuspendState fakeSetSuspendState
+#include "production_entry_fence.inc"
 #include "production_request.inc"
 static bool productionRetrySuspendConfirmation(){
     const struct { SgSuspendAdmissionKind kind; } suspendAdmission{SgSuspendAdmissionKind::Retry};
+unsigned steamPrepareRequests=0;
+const auto prepareSteamSuspend=[&]{++steamPrepareRequests;}; // Inert adjacent consumer; this fixture owns only the retry confirmation.
 #include "production_suspend_confirmation.inc"
     return false;
 }
@@ -226,7 +238,9 @@ static void run(const std::string& label,const std::vector<Mode>& expected,bool 
         if(key=="sleep-request-route"){
             check(value.at("hibernateAllowed")==false,"hardware S4 availability never authorizes Hibernate");
             if(testCapsKnown)check(value.at("hibernateAvailable")==json(capability.SystemS4!=FALSE && capability.HiberFilePresent!=FALSE),"hardware S4 availability is diagnostic only");
-            check(value.at("order")==json::array({"modern-standby","sleep"}),"automatic route excludes Hibernate");
+            const auto expectedOrder=first==Mode::ModernStandby && last==Mode::ModernStandby
+                ? json::array({"modern-standby"}) : json::array({"modern-standby","sleep"});
+            check(value.at("order")==expectedOrder,"automatic route reflects the S0-only bound and excludes Hibernate");
         }
         if(key=="sleep-request-route" || key=="sleep-request-dispatch"){
             check(value.at("api")=="SetSuspendState" && value.at("arguments")==json::array({false,false,false}),"request facts preserve the actual three FALSE arguments");

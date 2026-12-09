@@ -19,10 +19,18 @@ public:
         bool callback=false;
         Sequence fileTime100ns=0;
         bool queryObserveOnly=false;
+        // Frozen at ingress, including wakes still awaiting delivery. Zero
+        // means no earlier resume was observed by this process.
+        Sequence precedingResumeSequence=0;
         explicit operator bool() const noexcept {return sequence!=0;}
     };
     enum class QueryDisposition { Candidate, ObserveOnly };
     enum class SuspendDisposition { Accepted, Ignored };
+    // UI-owned, stack-only checkpoints. They enter the existing diagnostic
+    // ring on completion, never the ingress/admission path. Zero is unknown.
+    struct SuspendStages {
+        Sequence beforePrivate=0, beforeShared=0, beforeFan=0, afterFan=0, afterJournal=0;
+    };
 private:
     // Fixed process-lifetime Native sink; it may only revoke owned events.
     using RevocationSink=void(*)(void*) noexcept;
@@ -55,6 +63,7 @@ private:
         Receipt receipt;
         Sequence startedTick=0,completedTick=0;
         bool claimed=false,completed=false,startKnown=false,endKnown=false;
+        SuspendStages suspendStages;
     };
     static constexpr std::size_t timingLimit_=8;
     std::array<Timing,timingLimit_> timing_{};
@@ -98,7 +107,7 @@ private:
         // No wraparound can turn an old receipt into a new delivery.
         if(!transition(type)||issued_==~Sequence{0})return {};
         const bool queryObserveOnly=!callback&&type==PBT_APMQUERYSUSPEND&&query==QueryDisposition::ObserveOnly;
-        const Receipt receipt{++issued_,tick,type,callback,fileTime100ns,queryObserveOnly};
+        const Receipt receipt{++issued_,tick,type,callback,fileTime100ns,queryObserveOnly,latestResumeBoundary_.sequence};
         auto& timing=timingFor(receipt.sequence);
         if(timing.receipt)++timingEvictions_;
         timing=Timing{};timing.receipt=receipt;
@@ -273,12 +282,14 @@ public:
         return receipt;
     }
     void complete(const Receipt& receipt,Sequence completedTick=0,
-        SuspendDisposition suspendDisposition=SuspendDisposition::Accepted) {
+        SuspendDisposition suspendDisposition=SuspendDisposition::Accepted,const SuspendStages* stages=nullptr) {
         if(!receipt||receipt.queryObserveOnly)return;
         std::lock_guard lock(mutex_);
         auto& timing=timingFor(receipt.sequence);
         if(timing.receipt.sequence==receipt.sequence&&!timing.completed){
             timing.completed=true;timing.completedTick=completedTick;timing.endKnown=completedTick!=0;
+            if(stages&&receipt.sequence==active_.sequence&&active_.type==PBT_APMSUSPEND&&
+                suspendDisposition==SuspendDisposition::Accepted)timing.suspendStages=*stages;
         }
         if(receipt.sequence>completed_)completed_=receipt.sequence;
         if(receipt.sequence==active_.sequence){
@@ -346,6 +357,14 @@ public:
                 {"handlerElapsedMs",executionKnown?nlohmann::json(timing.completedTick-timing.startedTick):nlohmann::json(nullptr)},
                 {"status",timing.completed?"completed":timing.claimed?"claimed":"received"},
                 {"queryObserveOnly",timing.receipt.queryObserveOnly}});
+            const auto& stage=timing.suspendStages;
+            if(stage.beforePrivate){
+                const auto tick=[](Sequence value){return value?nlohmann::json(value):nlohmann::json(nullptr);};
+                recent.back()["suspendStageTicksMs"]={{"beforePrivateConsumers",tick(stage.beforePrivate)},
+                    {"beforeSharedSuspendBranch",tick(stage.beforeShared)},
+                    {"beforeFanSuspendCall",tick(stage.beforeFan)},{"afterFanSuspendCall",tick(stage.afterFan)},
+                    {"afterSuspendDiagnostics",tick(stage.afterJournal)}};
+            }
         }
         return {{"schemaVersion",1},{"issued",issued_},{"claimed",claimed_},
             {"completed",completed_},{"staleForwardedIgnored",stale_},

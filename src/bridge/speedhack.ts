@@ -1207,6 +1207,7 @@ async function clearGameSpeedInternal(
     if(!name)return {ok:false,reason:'unconfirmed',msgs:['原变速目标路径缺失，未清理']};
     const readIdentity=(signal?:AbortSignal)=>proc.identities([name],signal).catch(()=>null);
     const observation = await (wake ? readCleanupWake(wake,readIdentity) : readIdentity());
+    if(wake&&observation?.powerRetired===true)throw retiredCleanupWake;
     if(!observation?.known){
       // No DISABLE was submitted. A later suspend can retry the read once.
       if(wake)throw unknownCleanupInventory;
@@ -1219,6 +1220,7 @@ async function clearGameSpeedInternal(
       const readExit=(signal?:AbortSignal)=>proc.identity(pid,5000,birth,signal).catch(()=>null);
       const exit=birth==='0'?null:await (wake?readCleanupWake(wake,readExit):readExit());
       if(!stillOwned())return {ok:false,reason:'unconfirmed',msgs:['变速清理归属已变化']};
+      if(wake&&exit?.powerRetired===true)throw retiredCleanupWake;
       if(exit?.pid!==pid||exit.exitOf!==birth||exit.exitConfirmed!==true){
         if(wake)throw unknownCleanupInventory;
         return {ok:false,reason:'unconfirmed',msgs:['原变速进程退出尚未确认，保留清理归属']};

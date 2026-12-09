@@ -93,11 +93,14 @@ static std::atomic<bool> g_inputHostLifecycleWorkRequested{false};
 static std::deque<InputHostLifecycleWork> g_inputHostLifecycleWorkQueue;
 @@QUEUE_FUNCTIONS@@
 @@POWER_QUEUE@@
+static void appendNativeLifecycleLog(const char*,const json&){} // no diagnostic sink in this fixture
 @@POWER_UI@@
 @@POWER_EVENT@@
 @@POWER_RELEASE@@
 @@POWER_READY@@
 static unsigned actionTerminals=0;
+// The power-order fixture has no historical OFF duty or device writer.
+static void inputHostRetryColdOffOnNativeForeground(const MsiNativeForegroundReadyWork*){}
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready){
     if(msiNativeForegroundReadyWorkAdmitted(ready))++actionTerminals;
 }

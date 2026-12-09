@@ -7,6 +7,7 @@ export const NATIVE_ID='lifecycle.monitor-notice-native-lease';
 // Angle-included SDK/WebView2 headers and libraries belong to toolDeclaration.
 export const NATIVE_QUOTE_SOURCES=Object.freeze([
  'deps/json/json.hpp','native/monitor_notice_log.h','native/monitor_desktop_hud.h','native/monitor_hud_drag.h',
+ 'native/monitor_hud_composition.h','native/monitor_hud_display_stack.h',
  'native/monitor_hud_input_policy.h','native/monitor_hud_panel_input.h',
  'native/monitor_hud_placement.h','native/monitor_hud_recovery.h','native/monitor_hud_template_gesture.h',
  'native/monitor_hud_serialization.h','native/monitor_hud_visibility.h',

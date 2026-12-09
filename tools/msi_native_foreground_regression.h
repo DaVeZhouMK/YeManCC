@@ -2104,15 +2104,81 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             g_msiNativeForegroundTestIo.durableHide={};
             g_machineIdentity.deviceClass=deviceClass;
         }
+        for(const std::string family:{"ROG","ROG-Xbox","Win5"})
+        for(const std::string scenario:{"stable","moved-after-reservation","missing-after-reservation",
+            "expired-before-location","expired-during-location","suspend-during-location","ordinary-first-attempt"}){
+            configureFamily(family!="Win5");
+            const auto oldClass=g_machineIdentity.deviceClass;
+            if(family=="Win5")g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            if(family=="ROG-Xbox"){
+                g_machineIdentity.product="RC73XA";familyProduct=0x1b4c;
+                familyRoot="USB\\VID_0B05&PID_1B4C\\8&PHYSICAL&0&4";
+                familyHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\PHYSICAL";
+                familyXusb=familyHid;
+                xusbInventory.interfaces.front().instanceId=familyXusb;
+                xusbInventory.interfaces.front().ancestorRoot=familyRoot;
+            }
+            const std::string label=family+" pre-hide recheck: "+scenario+": ";
+            const bool first=scenario=="ordinary-first-attempt";
+            const std::vector<std::wstring> inherited{L"HID\\FOREIGN-NATIVE-OFF"};
+            hidden=inherited;cloak=false;currentInventoryComplete=first;
+            unsigned reservations=0,positionAfterReservation=0;
+            const auto locations=g_msiForegroundTestIo.locations;
+            g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+                auto observed=locations(candidate);
+                if(!reservations || !writes.empty() || cloakWrites || candidate!=familyRoot)return observed;
+                ++positionAfterReservation;
+                if(scenario=="moved-after-reservation")return std::vector<std::wstring>{location+L"#OTHER-PORT"};
+                if(scenario=="missing-after-reservation")return std::vector<std::wstring>{};
+                if(scenario=="expired-during-location")retryTick=2950;
+                if(scenario=="suspend-during-location")++g_sharedPowerSuspendSerial;
+                return observed;
+            };
+            g_msiNativeForegroundTestIo.durableHide=[&](const auto&,const auto&,const auto&){
+                ++reservations;
+                if(scenario=="expired-before-location")retryTick=2950;
+                return true;
+            };
+            const auto untouched=[&]{return hidden==inherited && !cloak && !cloakWrites && writes.empty() && cycles.empty() &&
+                gameRefreshes.empty() && xusbRefreshes.empty() && !g_msiNativeForegroundLease.active;};
+            enter();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            if(!first){
+                check((label+"incomplete admission does not reserve or write").c_str(),discoveries==1 && !reservations && untouched());
+                currentInventoryComplete=true;
+                retryTick=1450;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+            }
+            if(scenario=="stable" || first){
+                check((label+"admits the unchanged device and preserves the original edge").c_str(),
+                    discoveries==(first?1U:2U) && reservations==1 && g_msiNativeForegroundLease.active &&
+                    g_msiNativeForegroundEdge==edge && hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb));
+                check((label+"position revalidation is limited to the timed same-root retry").c_str(),positionAfterReservation==(first?0U:1U));
+                leave();
+                check((label+"returns only isolation-owned paths").c_str(),hidden==inherited && !cloak && !g_msiNativeForegroundLease.active);
+            }else{
+                check((label+"invalid position, deadline or owner prevents every device mutation").c_str(),
+                    discoveries==2 && reservations==1 && untouched());
+                check((label+"reads the position once unless the proof already expired").c_str(),
+                    positionAfterReservation==(scenario=="expired-before-location"?0U:1U));
+                retryTick=5000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                check((label+"rejecting the retired proof does not start another retry").c_str(),discoveries==2 && untouched());
+            }
+            g_msiForegroundTestIo.locations=locations;
+            g_msiNativeForegroundTestIo.durableHide={};
+            g_machineIdentity.deviceClass=oldClass;
+        }
         for(const std::string family:{"ROG","ROG-Xbox","GPD"})
         for(const std::string scenario:{"settled","incomplete-xusb","unverified","missing","dismissed","isolation-off","moved",
-            "virtual-priority","new-power","too-late-to-schedule","expired","late-readback"}){
+            "virtual-priority","new-power","too-late-to-schedule","expired","late-readback",
+            "active-late-settled","active-late-expired","active-late-dismissed"}){
             const bool rog=family!="GPD";
+            const bool activeLate=scenario.starts_with("active-late-");
             configureFamily(rog);
             if(family=="ROG-Xbox"){
                 g_machineIdentity.product="RC73XA";familyProduct=0x1b4c;
                 familyRoot="USB\\VID_0B05&PID_1B4C\\8&PHYSICAL&0&4";
                 familyHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\PHYSICAL";
+                familyLateHid="HID\\VID_0B05&PID_1B4C&MI_05&IG_03\\RETURNED";
                 familyXusb=familyHid;
                 xusbInventory.interfaces.front().instanceId=familyXusb;
                 xusbInventory.interfaces.front().ancestorRoot=familyRoot;
@@ -2150,12 +2216,48 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             }
             retryTick=scenario=="too-late-to-schedule"?2800:scenario=="expired"?2950:1900;
             msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
-            if(scenario=="settled" || scenario=="incomplete-xusb"){
+            if(scenario=="settled" || scenario=="incomplete-xusb" || activeLate){
                 check((label+"isolates after proof of the original HID and XUSB on the same edge").c_str(),discoveries==3 &&
                     xusbInventories>=2 && g_msiNativeForegroundEdge==edge && g_msiNativeForegroundLease.active &&
                     hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyXusb) &&
                     (rog?cycles==std::vector<bool>{false}:gameRefreshes==std::vector<std::string>{familyHid} &&
                         xusbRefreshes==std::vector<std::string>{familyXusb}));
+                if(activeLate){
+                    // The initial chain's deadline (2950) has passed. This
+                    // newly observed interface owns one separate bounded retry.
+                    retryTick=3400;
+                    const auto initialWrites=writes.size();
+                    const auto initialInventories=inventories;
+                    const auto initialDiscoveries=discoveries;
+                    const auto initialHidden=hidden;
+                    auto late=familySource();late.deviceInstanceId=familyLateHid;
+                    familyLatePresent=true;currentInventoryComplete=false;
+                    msiNativeForegroundObserveSource(late,992);msiNativeForegroundHandleWork();
+                    check((label+"new observation schedules once without changing configured paths").c_str(),
+                        g_msiNativeForegroundLease.active && g_msiNativeForegroundSourceSettleDue==3850 &&
+                        inventories==initialInventories+1 && writes.size()==initialWrites && hidden==initialHidden);
+                    currentInventoryComplete=true;
+                    retryTick=3849;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                    check((label+"no recheck or write before the late interface is due").c_str(),
+                        inventories==initialInventories+1 && writes.size()==initialWrites && hidden==initialHidden);
+                    if(scenario=="active-late-dismissed"){ui=false;msiNativeForegroundUiEvent();}
+                    retryTick=scenario=="active-late-expired"?5350:3850;
+                    msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                    if(scenario=="active-late-settled"){
+                        check((label+"late retry has its own deadline after chained admission").c_str(),
+                            g_msiNativeForegroundLease.active && g_msiNativeForegroundEdge==edge &&
+                            inventories==initialInventories+2 && writes.size()==initialWrites+1 &&
+                            hidHideContainsPath(hidden,familyLateHid) && writes.back()==std::pair{U2W(familyLateHid),true});
+                    }else{
+                        retryTick=6000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                        // Closing can rebuild the GPD return plan, but cannot rediscover and hide a late source.
+                        check((label+"expired or dismissed late retry adds no hide").c_str(),
+                            discoveries==initialDiscoveries+1 &&
+                            (scenario=="active-late-dismissed" || inventories==initialInventories+1) &&
+                            !hidHideContainsPath(hidden,familyLateHid) &&
+                            std::none_of(writes.begin()+initialWrites,writes.end(),[](const auto& write){return write.second;}));
+                    }
+                }
                 leave();
                 check((label+"returns only owned entries").c_str(),hidden==inherited && !g_msiNativeForegroundLease.active);
             }else{
@@ -3837,13 +3939,20 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             return value; // Source has no control-value/packet-change requirement.
         };
         g_msiNativeForegroundTestIo.postHideRootStarted=[&](const std::string& candidate){return rootPresent&&candidate==familyRoot;};
-        auto postSetup=[&](){
+        using PostHidePower=ymcc::inputHost::sharedPower::Scope;
+        ymcc::sleeppower::RevocationMirrors postHidePowerMirrors;
+        std::shared_ptr<PostHidePower> postHideRequestPower;
+        auto postSetup=[&](const char* persona="elite"){
             configureFamily(false);g_hardwareWriteGate=true;g_inputCaptureStop=false;g_inputHostPowerAdmissionRevoked=false;
             g_inputHostPrepared=g_inputHostPrepareMayHaveReachedHost=g_inputHostActive=false;
             g_inputHostStartBlocked=false;g_inputHostFaultHoldsStart=false;
             g_inputHostEpoch=51;g_inputHostRunId="offline-post-hide-original-R3";g_inputHostSwitchRecoveryStartDeadline=0;
             postSequence=sourceReads=readmitCalls=0;sourceFault=10;familyXusbResult=1;readmitResult=0;
-            const auto ticket=admitHandoff();g_inputHostStartProtectionBoundTicket=ticket;
+            g_realStickTest.virtualTargetEnabled=true;g_realStickTest.virtualTargetPersona=persona;
+            const auto ticket=g_virtualStartProtection.admit(persona,inputHostStartProtectionNow()).requestId;
+            g_inputHostStartProtectionBoundTicket=ticket;
+            postHideRequestPower=PostHidePower::create(&readSharedSystemPower,postHidePowerMirrors,false,
+                ymcc::inputHost::sharedPower::Use::Lifecycle);
             auto& journal=g_hidHideVisibilityJournal;journal=HidHideVisibilityJournal{};
             journal.active=true;journal.transactionId="offline-already-applied-post-hide";
             journal.physical=familySource();journal.physicalSources={journal.physical};
@@ -3854,7 +3963,11 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             return ticket;
         };
         auto postStep=[&](uint64_t ticket){std::lock_guard hostLock(g_inputHostMx);return msiPostHideCycleStep(ticket);};
-        auto postAwait=[&](uint64_t ticket,bool* cycleCompleted=nullptr){std::unique_lock<InputHostMutex> hostLock(g_inputHostMx);return ymStartAwaitGpdPostHideCycle(ticket,hostLock,cycleCompleted);};
+        auto postAwait=[&](uint64_t ticket,bool* cycleCompleted=nullptr){
+            const InputHostRequestPowerScope request(postHideRequestPower);
+            std::unique_lock<InputHostMutex> hostLock(g_inputHostMx);
+            return ymStartAwaitGpdPostHideCycle(ticket,hostLock,cycleCompleted);
+        };
         auto postReadmit=[&](uint64_t ticket){std::lock_guard hostLock(g_inputHostMx);return ymStartReadmitGpdPostHideSource(ticket);};
         auto postRetire=[&](){std::lock_guard hostLock(g_inputHostMx);return msiPostHideCancelForStop("offline-post-hide-retire");};
         auto noPostTarget=[&](){return !g_inputHostProcess&&!g_inputHostPrepared&&!g_inputHostPrepareMayHaveReachedHost&&!g_inputHostActive;};
@@ -3979,18 +4092,22 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
                 "GPD post-hide requires both journal-owned and current readback HID",
                 ownershipRejected&&postStep(ticket)==2&&xusbRefreshes.empty()&&!g_msiNativeForegroundLease.active&&writes.size()==2&&noPostTarget());
         }
-        const char* familyLabels[]={"ROG post-hide stage adds no device action","MSI post-hide stage adds no device action",
-            "OneX post-hide stage adds no device action","AYA post-hide stage adds no device action"};
-        for(unsigned family=0;family<4;++family){
+        const char* familyLabels[]={"ROG rejects a direct GPD await without device action","Xbox ROG rejects a direct GPD await without device action",
+            "MSI rejects a direct GPD await without device action","OneX rejects a direct GPD await without device action",
+            "AYA rejects a direct GPD await without device action"};
+        for(unsigned family=0;family<5;++family){
             ticket=postSetup();
-            if(family==0){g_machineIdentity.family=YmccFamily::AsusRogAllyX;g_machineIdentity.manufacturer="ASUSTEK COMPUTER INC.";g_machineIdentity.product="RC72LA";}
-            if(family==1){g_machineIdentity.family=YmccFamily::MsiClaw;g_machineIdentity.manufacturer="MICRO-STAR INTERNATIONAL CO., LTD.";g_machineIdentity.product="MS-1T91";}
-            if(family==2)g_machineIdentity.family=YmccFamily::OneXPlayer;
-            if(family==3)g_machineIdentity.family=YmccFamily::Ayanero;
-            const auto expected=family==0?Profile::Rog:family==1?Profile::Msi:Profile::Unsupported;
+            if(family<2){g_machineIdentity.family=YmccFamily::AsusRogAllyX;g_machineIdentity.manufacturer="ASUSTEK COMPUTER INC.";g_machineIdentity.product=family==0?"RC72LA":"RC73XA";}
+            if(family==2){g_machineIdentity.family=YmccFamily::MsiClaw;g_machineIdentity.manufacturer="MICRO-STAR INTERNATIONAL CO., LTD.";g_machineIdentity.product="MS-1T91";}
+            if(family==3)g_machineIdentity.family=YmccFamily::OneXPlayer;
+            if(family==4)g_machineIdentity.family=YmccFamily::Ayanero;
+            const auto expected=family<2?Profile::Rog:family==2?Profile::Msi:Profile::Unsupported;
+            const bool powerCurrent=postHideRequestPower&&postHideRequestPower->current();
             bool familyCycleCompleted=true;const bool familyAwait=postAwait(ticket,&familyCycleCompleted);
-            check(familyLabels[family],nativeForegroundProfile()==expected&&postStep(ticket)==0&&familyAwait&&!familyCycleCompleted&&
-                xusbRefreshes.empty()&&gameRefreshes.empty()&&cycles.empty()&&writes.size()==2&&!g_msiNativeForegroundLease.active&&noPostTarget());
+            check(familyLabels[family],powerCurrent&&nativeForegroundProfile()==expected&&postStep(ticket)==0&&!familyAwait&&!familyCycleCompleted&&
+                refreshCount()==0&&sourceReads==0&&readmitCalls==0&&writes.size()==2&&noUnhide()&&
+                g_hidHideVisibilityJournal.active&&g_hidHideVisibilityJournal.hiddenByUs==owned&&
+                !g_msiNativeForegroundLease.active&&noPostTarget());
         }
         // Empty readmit callback: consume the real pre-admission rejection path
         // only. Never reach admission's OpenXInput resolver/optional device API.
@@ -4061,6 +4178,32 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         g_xinputAdmittedMask=admittedBefore;g_xinputLoggedAdmittedMask=loggedAdmittedBefore;
         g_xinputConnectedMask=connectedBefore;g_xinputVirtualEndpointMask=virtualBefore;g_xinputSlotUnknownMask=unknownBefore;
         g_xinputPhysicalSourceMask=sourceMaskBefore;g_xinputPhysicalSourceLocked=lockedBefore;
+        for(const char* persona:{"steamdeck","dualsense-edge","elite"}){
+            ticket=postSetup(persona);
+            const bool current=postHideRequestPower&&postHideRequestPower->current();
+            const int started=postStep(ticket);pollResult=0;
+            const int terminal=postStep(ticket),admitted=postReadmit(ticket);
+            bool completed=false;const bool accepted=postAwait(ticket,&completed);
+            const std::string currentLabel=std::string("GPD current post-hide request continues only its original persona: ")+persona;
+            check(currentLabel.c_str(),
+                current&&started==1&&terminal==1&&admitted==0&&accepted&&completed&&
+                g_virtualStartProtection.canContinueExecution(ticket,persona,inputHostStartProtectionNow())&&
+                !g_msiNativeForegroundLease.active&&xusbRefreshes.size()==1&&writes.size()==2&&noUnhide()&&noPostTarget());
+            ticket=postSetup(persona);
+            const bool captured=postHideRequestPower&&postHideRequestPower->current();
+            if(postHideRequestPower)postHideRequestPower->cancel();
+            completed=true;const bool cancelledAccepted=postAwait(ticket,&completed);
+            const std::string cancelledLabel=std::string("GPD cancelled post-hide request cannot issue a refresh: ")+persona;
+            check(cancelledLabel.c_str(),
+                captured&&!cancelledAccepted&&!completed&&!g_msiNativeForegroundLease.active&&
+                refreshCount()==0&&readmitCalls==0&&sourceReads==0&&writes.size()==2&&noUnhide()&&noPostTarget());
+        }
+        ticket=postSetup();postHideRequestPower.reset();
+        bool missingPowerCompleted=true;
+        const bool missingPowerAccepted=postAwait(ticket,&missingPowerCompleted);
+        check("GPD unbound post-hide request cannot issue a refresh",
+            !missingPowerAccepted&&!missingPowerCompleted&&!g_msiNativeForegroundLease.active&&
+            refreshCount()==0&&readmitCalls==0&&sourceReads==0&&writes.size()==2&&noUnhide()&&noPostTarget());
         // Bound cleanup is a pre-target return duty, not a later target's Stop.
         ticket=postSetup();const auto validCleanup=msiPostHideCleanupWork(g_inputHostEpoch,g_inputHostRunId);
         bool sameTuple=false,expiredTuple=false;

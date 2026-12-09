@@ -1,8 +1,12 @@
 // Admission/geometry only. Sampling is owned by YMCC's existing native worker.
 export const FRAME_TIME_SOURCE = 'hwinfo-presented-avg' as const;
-export type FrameTimeSource = typeof FRAME_TIME_SOURCE | 'rtss-current-frame';
+export type FrameTimeSource = typeof FRAME_TIME_SOURCE;
 export const MONITOR_MISSING_GRACE_MS = 5000;
 export const MONITOR_CURVE_DISPLAY_MS = 200;
+export type HwinfoFpsSource = 'hwinfo-presented' | 'hwinfo-displayed' | 'hwinfo-lossless-presented';
+export function isHwinfoFpsSource(source: unknown): source is HwinfoFpsSource {
+  return source === 'hwinfo-presented' || source === 'hwinfo-displayed' || source === 'hwinfo-lossless-presented';
+}
 // Feature detection only: presence of modern publisher metadata is not a
 // validity, hardware freshness or GPU identity proof. Keep parser and consumer
 // compatibility classification aligned without allocations or source reads.
@@ -15,35 +19,40 @@ export function monitorProducerLifetimeMs(period: unknown): number | null {
   return typeof period==='number' && Number.isSafeInteger(period) && period>=0 && period<=60000
     ? Math.max(MONITOR_MISSING_GRACE_MS,Math.min(6000,period+3000)) : null;
 }
-function observationDeadline(at: number, end: unknown, period: unknown, rtss: boolean): number {
-  const lifetime=rtss ? period===0 ? MONITOR_MISSING_GRACE_MS : null : monitorProducerLifetimeMs(period);
+function observationDeadline(at: number, end: unknown, period: unknown): number {
+  const lifetime=monitorProducerLifetimeMs(period);
   if(lifetime===null || typeof end!=='number' || !Number.isSafeInteger(end))return 0;
   if(end===at+lifetime)return end;
   // Older installed publishers used period+2s. Admit their original shorter
   // deadline without extending it locally or treating a reread as a sample.
-  const oldLifetime=!rtss && typeof period==='number'
+  const oldLifetime=typeof period==='number'
     ? Math.max(MONITOR_MISSING_GRACE_MS,Math.min(6000,period+2000)) : null;
   return oldLifetime!==null && end===at+oldLifetime ? end : 0;
 }
 // New publishers supply a real observation proof. Older publishers retain the
 // old bounded compatibility window; display grace never changes control health.
-export function fpsDisplayFresh(packet: { ts?: unknown; fps?: unknown; pid?: unknown; fpsSource?: unknown; fpsObservedAt?: unknown; fpsValidUntil?: unknown; fpsPollPeriodMs?: unknown } | null | undefined, now: number, hwDown: boolean): boolean {
+type FpsDisplayPacket = { ts?: unknown; fps?: unknown; pid?: unknown; fpsSource?: unknown; fpsObservedAt?: unknown; fpsValidUntil?: unknown; fpsPollPeriodMs?: unknown };
+export function fpsDisplayFresh(packet: FpsDisplayPacket | null | undefined, now: number, hwDown: boolean): boolean {
   if (!packet || typeof packet.ts !== 'number' || !Number.isSafeInteger(packet.ts) || packet.ts <= 0 || packet.ts > now ||
       typeof packet.fps !== 'number' || !Number.isFinite(packet.fps) || packet.fps < 0 || packet.fps > 1000000 ||
       typeof packet.pid !== 'number' || !Number.isSafeInteger(packet.pid) || packet.pid <= 0) return false;
   if (packet.fpsSource !== undefined || packet.fpsObservedAt !== undefined || packet.fpsValidUntil !== undefined || packet.fpsPollPeriodMs !== undefined) {
     const ts = packet.fpsObservedAt;
-    if ((packet.fpsSource !== 'rtss' && packet.fpsSource !== 'hwinfo-presented' && packet.fpsSource !== 'hwinfo-displayed') || typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts<=0 || ts>packet.ts || ts>now) return false;
+    if (!isHwinfoFpsSource(packet.fpsSource) || typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts<=0 || ts>packet.ts || ts>now) return false;
     if (packet.fpsValidUntil !== undefined || packet.fpsPollPeriodMs !== undefined)
-      return now<observationDeadline(ts,packet.fpsValidUntil,packet.fpsPollPeriodMs,packet.fpsSource==='rtss');
+      return now<observationDeadline(ts,packet.fpsValidUntil,packet.fpsPollPeriodMs);
     return now-ts < MONITOR_MISSING_GRACE_MS;
   }
   return !hwDown && now-packet.ts < 6000;
 }
+// Untagged legacy packets can serve their compatibility consumers, but
+// cannot prove which producer measured FPS for a custom HUD.
+export function hudFpsDisplayFresh(packet: FpsDisplayPacket | null | undefined, now: number, hwDown: boolean): boolean {
+  return isHwinfoFpsSource(packet?.fpsSource) && fpsDisplayFresh(packet, now, hwDown);
+}
 // Exact HWiNFO statistic with its own bounded producer proof. Missing values
 // retain their last genuine proof only to its deadline; repeated delivery never renews it.
-// A newer hardware LOW may follow the last RTSS frame. Its upper bound is the
-// coherent cache collection time; three-argument callers keep the packet bound.
+// When given, the coherent cache collection time bounds independent LOW data.
 export function fps1DisplayFresh(packet: (FpsMetadataPacket & { ts?: unknown; fps1?: unknown; fps1Source?: unknown; fps1ObservedAt?: unknown; fps1ValidUntil?: unknown; fps1PollPeriodMs?: unknown }) | null | undefined, now: number, hwDown: boolean, snapshotAt?: number): boolean {
   if (!packet || typeof packet.fps1 !== 'number' || !Number.isFinite(packet.fps1) || packet.fps1 < 0 || packet.fps1 > 1000000) return false;
   // Modern frame receipts do not prove the age/source of a latched LOW. Only
@@ -56,7 +65,7 @@ export function fps1DisplayFresh(packet: (FpsMetadataPacket & { ts?: unknown; fp
   if (!(typeof at==='number' && Number.isSafeInteger(at) && at>0 && at<=now &&
     typeof packet.ts==='number' && typeof upper==='number' && at<=upper &&
     typeof end==='number' && Number.isSafeInteger(end) && now<end)) return false;
-  return observationDeadline(at,end,packet.fps1PollPeriodMs,false)>now;
+  return observationDeadline(at,end,packet.fps1PollPeriodMs)>now;
 }
 export function validFrameTime(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 10000;
@@ -89,11 +98,11 @@ export function boundedFrameTimeValues(input: unknown): Array<number | null> {
 }
 export function presentedFrameTime(packet: { fps?: unknown; pid?: unknown; frametime?: unknown; frameTimeSource?: unknown; frameTimeTs?: unknown; frameTimeValidUntil?: unknown; frameTimePollPeriodMs?: unknown; frameTimes?: unknown } | null | undefined, freezeSamples = false) {
   const ts = packet?.frameTimeTs;
-  if ((packet?.frameTimeSource !== FRAME_TIME_SOURCE && packet?.frameTimeSource !== 'rtss-current-frame') || typeof packet.fps !== 'number' || !Number.isFinite(packet.fps) || packet.fps <= 0 || packet.fps > 1000000 ||
+  if (packet?.frameTimeSource !== FRAME_TIME_SOURCE || typeof packet.fps !== 'number' || !Number.isFinite(packet.fps) || packet.fps <= 0 || packet.fps > 1000000 ||
       typeof packet.pid !== 'number' || !Number.isSafeInteger(packet.pid) || packet.pid <= 0 ||
       typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts <= 0 || !validFrameTime(packet.frametime)) return null;
   const extended=packet.frameTimeValidUntil!==undefined || packet.frameTimePollPeriodMs!==undefined;
-  const end=extended ? observationDeadline(ts,packet.frameTimeValidUntil,packet.frameTimePollPeriodMs,packet.frameTimeSource==='rtss-current-frame') : ts+MONITOR_MISSING_GRACE_MS;
+  const end=extended ? observationDeadline(ts,packet.frameTimeValidUntil,packet.frameTimePollPeriodMs) : ts+MONITOR_MISSING_GRACE_MS;
   if (!end) return null;
   const samples = Array.isArray(packet.frameTimes) && ownedFrameTimes.has(packet.frameTimes)
     ? packet.frameTimes as Array<number | null>
@@ -101,7 +110,7 @@ export function presentedFrameTime(packet: { fps?: unknown; pid?: unknown; frame
     : Array.isArray(packet.frameTimes) ? packet.frameTimes.slice(-120).map(v => validFrameTime(v) ? v : null) : [];
   // A mismatched latest point must not draw an old application's history.
   const frameTimes = samples.length && samples[samples.length - 1] === packet.frametime ? samples : [];
-  return { frametime: packet.frametime, frameTimeSource: packet.frameTimeSource as FrameTimeSource, frameTimeTs: ts, frameTimes, ...(extended ? {frameTimeValidUntil:end,frameTimePollPeriodMs:packet.frameTimePollPeriodMs as number} : {}) };
+  return { frametime: packet.frametime, frameTimeSource: packet.frameTimeSource, frameTimeTs: ts, frameTimes, ...(extended ? {frameTimeValidUntil:end,frameTimePollPeriodMs:packet.frameTimePollPeriodMs as number} : {}) };
 }
 // Availability needs two adjacent valid points, not a generated SVG path.
 export function hasFrameTimeCurve(times: Array<number | null>): boolean {

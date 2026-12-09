@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {transformSync} from 'esbuild';
 const js = fs.readFileSync('native/steam_live.js', 'utf8').trimEnd();
 // MSVC limits an individual literal to ~16 KiB. Preserve exact script bytes
 // with adjacent raw literals; never split a UTF-8 code point or add JS whitespace.
@@ -16,7 +17,15 @@ const modeStart=js.indexOf('    // UI mode is process-wide');
 const modeEnd=js.indexOf('    // Steam sleep captures',modeStart);
 const footerStart=js.lastIndexOf('  } catch (error) {');
 if(!(prefixEnd>0&&modeStart>prefixEnd&&modeEnd>modeStart&&footerStart>modeEnd))throw Error('Steam mode source boundaries changed');
-const mode=js.slice(0,prefixEnd)+js.slice(modeStart,modeEnd)+js.slice(footerStart);
+const modeSource=js.slice(0,prefixEnd)+js.slice(modeStart,modeEnd)+js.slice(footerStart);
+// Keep the expression live during transformation and emit only its value.
+const modeAssignment='globalThis.__ymccModeExpression=';
+const transformed=transformSync(modeAssignment+modeSource,{
+  loader:'js',charset:'utf8',legalComments:'none',minifyWhitespace:true,minifyIdentifiers:true,
+}).code.trimEnd();
+if(!transformed.startsWith(modeAssignment)||!transformed.endsWith(';'))throw Error('Unexpected Steam mode transform output');
+const mode='('+transformed.slice(modeAssignment.length,-1)+')';
+if(mode.includes(')YMSTEAM"'))throw Error('Steam mode script collides with raw-literal delimiter');
 const modePacket=JSON.stringify({id:1,method:'Runtime.evaluate',params:{awaitPromise:true,
   expression:mode+'('+JSON.stringify({operation:'ui.mode.get'})+')',returnByValue:true}});
 const modePacketPrefix=modePacket.slice(0,-2)+',"timeout":';

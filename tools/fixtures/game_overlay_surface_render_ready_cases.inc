@@ -20,6 +20,13 @@ static void recordHealthyWebViewGpuBoot(){}
 static bool focusLightMayRefocus(ULONGLONG){return true;}
 static bool focusSummonRefocus(bool){return true;}
 static void showWindowAnimated(HWND window,int cmd,bool){++regularReveals;ShowWindow(window,cmd);g_ctrl->put_IsVisible(TRUE);}
+static constexpr bool g_webviewRecoveryInProgress=false;
+static unsigned long long g_webviewExplicitHideRevision=0;
+static bool runtimeWebViewDocumentCurrent(unsigned long long,UINT64){throw std::logic_error("runtime document owned by dedicated fixture");}
+struct RuntimeWebViewReveal {unsigned long long generation, navigationId, hideRevision;};
+static std::shared_ptr<RuntimeWebViewReveal> g_runtimeWebViewReveal;
+static void reconcileRuntimeWebViewReveal(){throw std::logic_error("runtime reveal owned by dedicated fixture");}
+static void scheduleWebViewPostShowNudge(UINT interval){SetTimer(g_hwnd,WEBVIEW_POST_SHOW_NUDGE_TIMER_ID,interval,nullptr);}
 #include "finalize-consumer.inc"
 
 static void prepareRecovery(bool firstShow,int showCmd=SW_SHOWNORMAL){

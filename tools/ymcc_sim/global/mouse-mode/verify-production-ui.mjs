@@ -42,13 +42,13 @@ try{
   need(await appearance.evaluate(el=>el===document.activeElement),'mapping-row-can-navigate-right-to-appearance',height);
   await page.evaluate(()=>window.__gamepadAudit.command('confirm'));
   const list=page.getByRole('listbox');await list.waitFor();
-  need((await list.getByRole('option').allTextContents()).map(text=>text.trim()).join('|')==='跟随虚拟手柄|Xbox|Steam Deck|PS5','only-existing-appearance-templates',height);
-  await list.getByRole('option',{name:'PS5'}).click();
-  await page.waitForFunction(()=>window.__monitorPreview.preferences.gamepadStatusAppearance==='ps5');
+  need((await list.getByRole('option').allTextContents()).map(text=>text.trim()).join('|')==='跟随虚拟手柄|Xbox|Steam Deck|PS5|Legion Go S','fixed-appearance-options-include-legion-go-s',height);
+  await list.getByRole('option',{name:'Legion Go S'}).click();
+  await page.waitForFunction(()=>window.__monitorPreview.preferences.gamepadStatusAppearance==='legion-go-s');
   await setting.click();await size.waitFor({state:'detached'});
   need(await setting.getAttribute('aria-checked')==='false'&&await appearance.count()===0,'toggle-off-removes-size-and-appearance',height);
   await setting.click();await size.waitFor();
-  need(await size.inputValue()==='170'&&(await appearance.textContent()).includes('PS5'),'re-enabling-mapping-restores-saved-size-and-appearance',height);
+  need(await size.inputValue()==='170'&&(await appearance.textContent()).includes('Legion Go S'),'re-enabling-mapping-restores-saved-size-and-appearance',height);
   const hud=page.locator('#mouse-acceptance-hud');
   await page.evaluate(()=>window.__mouseProduction.hud());await hud.waitFor();
   for(const on of [true,false,true])await page.evaluate(v=>window.__mouseProduction.accept(v),{...base,on,scene:on?'desktop':'external',sequence:sequence++});

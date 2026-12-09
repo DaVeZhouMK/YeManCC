@@ -37,4 +37,16 @@ await test('an overlapping second conflict remains a rejection, not a new editin
  }),/被其他操作更改/);
  assert.equal(writes,2);assert.equal(start.input.revision,1);
 });
+await test('a rebase uses the exact originating permit and cannot write after its revocation',async()=>{
+ for(const retire of [false,true]){
+  let live=true;const seen:unknown[]=[];
+  const permit={wire:{powerScope:[3,2,10] as [number,number,number],powerPublicationRevision:10},current:()=>live};
+  const run=saveGyroEditorPatch(editor(),{},()=>true,{
+   read:async()=>{live=!retire;return editor(2);},
+   save:async(_e,_p,_current,submitted)=>{seen.push(submitted);return seen.length===1?conflict(2):ok(3);}
+  },permit);
+  if(retire)await assert.rejects(run,/编辑对象已变化/);else assert.equal((await run).result.ok,true);
+  assert.equal(seen.length,retire?1:2);assert.ok(seen.every(item=>item===permit));
+ }
+});
 console.log(`Gyro preset save selftest: ${checks}/${checks} passed`);

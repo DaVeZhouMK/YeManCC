@@ -6,7 +6,7 @@ import controller_ps5 from '../assets/input-status/controller-ps5.png';
 import mouse_solid from '../assets/input-status/mouse-solid.svg';
 import gyro_on from '../assets/input-status/gyro-on.svg';
 import gyro_off from '../assets/input-status/gyro-off.svg';
-import touch_steam from '../assets/input-status/touch-steam-574.svg';
+import touch_steam from '../assets/input-status/touch-steam-159.svg';
 import calibration_steam from '../assets/input-status/calibration-steam-517.svg';
 import return_desktop from '../assets/input-status/return-desktop-steam-69.svg';
 import custom_touch from '../assets/custom-touch/custom.svg';

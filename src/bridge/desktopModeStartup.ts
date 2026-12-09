@@ -23,7 +23,7 @@ async function readConfirmedSettings(generation: number, power: TaskPower) {
 async function commit(enabled: boolean, generation: number, power: TaskPower): Promise<void> {
     const check = () => { assertSettingsGeneration(generation); power.check(); };
     check();
-    const before = await taskExists(DESKTOP_MODE_BOOT_TASK);
+    const before = await taskExists(DESKTOP_MODE_BOOT_TASK, power);
     check();
     const changed = before !== enabled;
     let confirmedTaskChange = false;
@@ -45,7 +45,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
         if (confirmedTaskChange && !settingsMayHaveCommitted && getSettingsGeneration() === generation) {
             try {
                 await power.confirm(); check();
-                if (await taskExists(DESKTOP_MODE_BOOT_TASK) !== enabled || await toggleTask(DESKTOP_MODE_BOOT_TASK, before, power) !== before)
+                if (await taskExists(DESKTOP_MODE_BOOT_TASK, power) !== enabled || await toggleTask(DESKTOP_MODE_BOOT_TASK, before, power) !== before)
                     throw new Error('任务状态已变化');
             }
             catch { throw new Error('桌面模式开机设置未保存，任务回退未确认，请检查开关状态。'); }

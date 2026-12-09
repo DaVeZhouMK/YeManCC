@@ -178,8 +178,7 @@ static bool nativeDefaultSummonTry(const FocusTargetSnapshot&){++legacyCounts[0]
 static void focusBeginReturnToPreviousWindow(ULONGLONG){++legacyCounts[1];}
 static void nativeAdjustTdp(int){++legacyCounts[2];}
 static void nativeAdjustBrightness(int){++legacyCounts[3];}
-static json nativeCaptureGameCloseTarget(){return json::object();}
-static void runKillBat(const json&){++legacyCounts[4];}
+static std::function<void()> nativeCaptureGameCloseShortcut(){return []{++legacyCounts[4];};}
 static void openTouchKeyboard(){++legacyCounts[5];}
 static void returnToDesktop(){++legacyCounts[6];}
 static void toggleMouseMode(const std::string&){++legacyCounts[7];}

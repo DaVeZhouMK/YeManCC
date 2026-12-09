@@ -88,18 +88,19 @@ inline std::optional<Record> load(const std::filesystem::path& root,bool histori
         return decode(readProtected(root/fileName(historical,task)),historical,task);
     } catch (...) {return {};}
 }
-inline bool save(const std::filesystem::path& root,bool historical,SystemLogonTask task,
-        const SystemLogonMigrationBackupView& view) noexcept {
+// Shared by fixed-purpose migration journals. The filename must be a single
+// caller-owned basename, not a setting, relative subtree or external path.
+inline bool saveProtectedBytes(const std::filesystem::path& root,std::wstring_view name,const std::string& bytes) noexcept {
     try {
-        if(!root.is_absolute())return false;
+        if(!root.is_absolute()||name.empty()||name.size()>80||bytes.empty()||bytes.size()>fileLimit||
+           !std::all_of(name.begin(),name.end(),[](wchar_t c){return (c>=L'a'&&c<=L'z')||
+                  (c>=L'0'&&c<=L'9')||c==L'.'||c==L'-';})||name.front()==L'.'||name.back()==L'.')return false;
         const auto dir=openRoot(root);
         if(!dir||!protectedObject(dir.value,true))return false;
-        const auto bytes=encode(view,historical,task);
-        if(bytes.empty())return false;
-        const auto target=root/fileName(historical,task);
+        const auto target=root/name;
         const auto existing=readProtected(target);
         if(!existing.empty())return existing==bytes;
-        const auto temp=root/(std::wstring(fileName(historical,task))+L".tmp-"+ymcc::updateconfig::suffix());
+        const auto temp=root/(std::wstring(name)+L".tmp-"+ymcc::updateconfig::suffix());
         struct Cleanup { const std::filesystem::path& path; bool created=false;
             ~Cleanup(){if(created)DeleteFileW(path.c_str());} } cleanup{temp};
         const auto sd=ymcc::updaterecovery::descriptor();
@@ -119,5 +120,10 @@ inline bool save(const std::filesystem::path& root,bool historical,SystemLogonTa
         if(MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH))cleanup.created=false;
         return readProtected(target)==bytes;
     } catch (...) {return false;}
+}
+inline bool save(const std::filesystem::path& root,bool historical,SystemLogonTask task,
+        const SystemLogonMigrationBackupView& view) noexcept {
+    try {return saveProtectedBytes(root,fileName(historical,task),encode(view,historical,task));}
+    catch (...) {return false;}
 }
 }

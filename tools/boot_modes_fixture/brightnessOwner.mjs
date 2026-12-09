@@ -1,12 +1,15 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createHash} from 'node:crypto';import {pathToFileURL} from 'node:url';
-import {require} from './harness.mjs';
+import {bootFixtureChildEnvironment,require} from './harness.mjs';
 import {spawnSync} from 'node:child_process';
 import {extract} from '../fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from '../fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 export async function runShellOwnerNative(out,args=[]){
  const root=process.cwd(),gamePower=args.includes('--game-detect-public-power'),power=args.includes('--shell-public-power')||gamePower,powerIndex=args.indexOf('--shell-power-case'),powerCase=powerIndex<0?'all':args[powerIndex+1];
- const powerNames=gamePower?["zero-sequence","current","deny-start","stale-generation","stale-sequence","scan-auto","scan-preferred","rules-failure","same-fact","publication-only","legacy-current","malformed","repeat-unavailable","stale-suspend-serial"]:["current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create"];assert(!power||powerCase==='all'||powerCase==='invalid'||powerNames.includes(powerCase),'SHELL_PUBLIC_POWER_UNKNOWN_CASE');
+ const powerNames=gamePower?["zero-sequence","current","deny-start","stale-generation","stale-sequence","scan-auto","scan-preferred","rules-failure","same-fact","publication-only","legacy-current","malformed","repeat-unavailable","stale-suspend-serial","queued-revoked-auto","queued-revoked-manual"]:["current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create"];
+ if(gamePower)powerNames.push('summon-current','summon-old-generation','summon-reused-at-scan','summon-revoked-at-scan');
+ else powerNames.push('queue-revoked','pipe-revoked');
+ assert(!power||powerCase==='all'||powerCase==='invalid'||powerNames.includes(powerCase),'SHELL_PUBLIC_POWER_UNKNOWN_CASE');
  const reuseIndex=args.indexOf('--shell-power-reuse'),reuse=reuseIndex<0?null:path.resolve(args[reuseIndex+1]);assert(!reuse||power,'SHELL_PUBLIC_POWER_REUSE_REQUIRES_SCOPE');
  const dir=path.join(out,'native-shell');fs.mkdirSync(dir);
  const selection=power?'power:'+powerCase:args.includes('--shell-owner-before')?'before':'all',hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -17,18 +20,25 @@ export async function runShellOwnerNative(out,args=[]){
  const leaseBegin=main.indexOf('struct HardwareWriteLease {'),leaseEnd=main.indexOf('\n};',leaseBegin)+3;assert(leaseBegin>=0&&leaseEnd>leaseBegin);const lease=main.slice(leaseBegin,leaseEnd);
  const publicCode=powerFunctions.filter(row=>!['beginHardwareWriteLease','endHardwareWriteLease'].some(n=>row.code.includes(' '+n+'('))).map(row=>row.code).join('\n');
  const leaseCode=powerFunctions.filter(row=>['beginHardwareWriteLease','endHardwareWriteLease'].some(n=>row.code.includes(' '+n+'('))).map(row=>row.code).join('\n')+'\n'+lease;
- const start=main.indexOf('    ipc_on("shell.run",'),ending=/\r?\n\}\);(?=\r?\n\})/.exec(main.slice(start));assert(start>0&&ending);
- const registration=main.slice(start,start+ending.index+ending[0].length);
+ let registration='';
+ if(!gamePower){
+  const start=main.indexOf('    const auto runShell ='),last=main.indexOf('    ipc_on("optiClient.mutate",',start),end=main.indexOf('\n',last);
+  assert(start>0&&last>start&&end>last,'Current shell handler and registrations required');
+  registration=main.slice(start,end);
+ }
+ const binderStart=main.indexOf('static IpcFn bindSharedReadyIpc('),binderEnd=main.indexOf('static void ipc_on(',binderStart);
+ assert(gamePower||(binderStart>0&&binderEnd>binderStart),'Current shell ingress binder required');
  const lowerHeader=fs.readFileSync(root+'/native/steam_launch_path.h','utf8'),lowerRows=lowerHeader.split(/\r?\n/).filter(line=>line.startsWith('inline std::wstring lower('));assert.equal(lowerRows.length,1);const lowerSource='namespace ymcc::steamlaunch {\n'+lowerRows[0]+'\n}';
  const gameSource=gamePower?(await import('./gameDetectionPower.mjs')).gameDetectionPowerSource(root,publicCode):null;
  const source=gameSource?gameSource.source:fs.readFileSync(root+'/tools/boot_modes_fixture/shellOwner.cpp.in','utf8')
-  .replace('// ORIGINAL_STEAM_PATH_LOWER',lowerSource).replace('// ORIGINAL_SHARED_POWER_FUNCTIONS',publicCode).replace('// ORIGINAL_HARDWARE_WRITE_LEASE',leaseCode).replace('// ORIGINAL_OWNER',fragments.map(row=>row.code).join('\n')).replace('// ORIGINAL_SHELL_HANDLER',registration);
+  .replace('// ORIGINAL_STEAM_PATH_LOWER',lowerSource).replace('// ORIGINAL_SHARED_POWER_FUNCTIONS',publicCode).replace('// ORIGINAL_HARDWARE_WRITE_LEASE',leaseCode).replace('// ORIGINAL_OWNER',fragments.map(row=>row.code).join('\n')).replace('// ORIGINAL_SHELL_INGRESS',()=>main.slice(binderStart,binderEnd)).replace('// ORIGINAL_SHELL_HANDLER',()=>registration);
  const cpp=path.join(dir,'probe.cpp'),exe=path.join(dir,'probe.exe');fs.writeFileSync(cpp,source,{flag:'wx'});
  const inputs=['native/main.cpp','native/settings_baseline.h','native/steam_native_launch.h','native/steam_launch_path.h','native/sleep_power_dispatch.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','native/sleep_cancel_ready.h','native/shell_cleanup_completion.h','deps/json/json.hpp','PowerControl/settings-defaults-v1.json','tools/boot_modes_fixture/brightnessOwner.mjs','tools/boot_modes_fixture/shellOwner.cpp.in','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs',...(gamePower?['native/monitor_identity.h','native/game_rule_literal.h','tools/fixtures/steam_original_recovery_valve_guard/concurrency-cases.cpp.in','tools/boot_modes_fixture/gameDetectionPower.mjs','tools/boot_modes_fixture/gameDetectionPower.cpp.in']:[])].map(file=>pin(path.join(root,file)));
- const command=path.join(dir,'compile.cmd'),preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
+ for(const file of ['native/opti_shell_route.h','native/shell_job_finish.h','native/process_handle_inheritance.h']) inputs.push(pin(path.join(root,file)));
+ const command=path.join(dir,'compile.cmd'),preamble=process.env.YMCC_OFFLINE_CL?'':calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
  fs.writeFileSync(command,preamble+'set "CL="\r\nset "_CL_="\r\nset "LINK="\r\nset "_LINK_="\r\ncl.exe /nologo /std:c++20 /EHsc /utf-8 /W4 /permissive- /O2 /DNDEBUG /MD /I"'+root+'/native" /I"'+root+'/deps/json" "'+cpp+'" /Fo"'+dir+'/probe.obj" /Fe"'+exe+'" /sourceDependencies "'+dir+'/dependencies.json" /link user32.lib ole32.lib\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
  const execute=(label,program,argv,timeout)=>{
-  const begin=performance.now(),p=spawnSync(program,argv,{cwd:dir,env:process.env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:16*1024*1024});
+  const begin=performance.now(),p=spawnSync(program,argv,{cwd:dir,env:bootFixtureChildEnvironment(dir),windowsHide:true,encoding:'utf8',timeout,maxBuffer:16*1024*1024});
   for(const stream of ['stdout','stderr'])fs.writeFileSync(path.join(dir,label+'.'+stream+'.raw'),p[stream]??'',{flag:'wx'});
   write(label+'.process.json',{program,args:argv,cwd:dir,exitCode:p.status,signal:p.signal,error:p.error?.message??null,elapsedMs:performance.now()-begin});
   assert(!p.error&&!p.signal,'Owned shell consumer did not finish');return p;

@@ -8,7 +8,7 @@ import type { VirtualStartProtectionState } from './virtualOutputStatus';
 import type { TdpObservationContext } from './tdpStaticDiagnostics';
 import { captureBootPreferenceWrite, type BootPreferenceWrite, type BootPreferenceContext } from './bootModeGlobalPreferences';
 import type { MouseBootContext } from './gameproc';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
 
 // Optional correlation metadata for the top game menu's one-shot handover.
 // It is diagnostic provenance, not authorization or a human-gesture receipt.
@@ -22,6 +22,12 @@ export interface WindowActionEvidence {
   diagnosticClickDetail?: number;
   diagnosticInputRoute?: 'direct' | 'system-touch';
 }
+type TaskViewHandoverEvidence = WindowActionEvidence | {
+  diagnosticAction: 'controller-shortcut-switch-program';
+  diagnosticActionId: string;
+  requestedAtUnixMs: number;
+  powerScope: SharedPowerWriteScope;
+};
 
 export interface RunResult {
   exitCode: number;
@@ -66,6 +72,7 @@ export const fs = {
   losslessSettingsWriteCurrent: (powerScope: SharedPowerWriteScope, timeoutMs: number, signal?: AbortSignal) => invoke<{ticket: number; state: string; remainingMs: number}>('fs.losslessSettingsWriteCurrent', { powerScope }, { timeoutMs, signal }),
   writeTextFileAtomic: async (path: string, content: string, timeoutMs?: number, options?: {
     expectedContent?: string | null; fanDeploymentRecord?: boolean; powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number;
+    requireExactPowerPublication?: boolean;
     gameCustomWriteTicket?: number; losslessSettingsWriteTicket?: number; signal?: AbortSignal;
   } & BootPreferenceWrite): Promise<void> => {
     const submitted=captureBootPreferenceWrite(options??{});
@@ -76,6 +83,7 @@ export const fs = {
       ...(options?.fanDeploymentRecord?{fanDeploymentRecord:true}:{}),
       ...(options?.powerScope?{powerScope:options.powerScope}:{}),
       ...(options?.powerPublicationRevision!==undefined?{powerPublicationRevision:options.powerPublicationRevision}:{}),
+      ...(options?.requireExactPowerPublication?{requireExactPowerPublication:true}:{}),
       ...(options?.gameCustomWriteTicket!==undefined?{gameCustomWriteTicket:options.gameCustomWriteTicket}:{}),
       ...(options?.losslessSettingsWriteTicket!==undefined?{losslessSettingsWriteTicket:options.losslessSettingsWriteTicket}:{}) }, { timeoutMs, signal:options?.signal });
     if (!ok) throw new Error(`原子写入失败: ${path}`);
@@ -109,14 +117,14 @@ export const settingsStore = {
   read: (path: string, stamp: string | null) => invoke<{ stamp: string; unchanged: boolean; content?: string; readFault?: string }>('settings.read', { path, stamp }),
   write: (path: string, content: string, transaction?: { baseline: Record<string, any>; initialize?: boolean; expectedInputRevision?: number; guardBootMode?: boolean; inputRuntimePower?: InputRuntimePower; readPreimage?: { main: string; backup?: string }; powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number }) =>
     invoke<boolean | { ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.write', { path, content, ...transaction }),
-  writeQuickApps: (path: string, content: string, baseline: Record<string, any>) =>
-    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.quickApps.write', { path, content, baseline }),
+  writeQuickApps: (path: string, content: string, baseline: Record<string, any>, power: { powerScope: SharedPowerWriteScope; powerPublicationRevision: number }) =>
+    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.quickApps.write', { path, content, baseline, ...power }),
   writeFanPreset: (path: string, content: string, baseline: Record<string, any>, scope: 'select' | 'edit') =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.fanPreset.write', { path, content, baseline, scope }),
   writeControllerLighting: (path: string, content: string, baseline: Record<string, any>, scope: 'brightness' | 'speed') =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.controllerLighting.write', { path, content, baseline, scope }),
-  writeMonitorUnderlay: (path: string, content: string, baseline: Record<string, any>) =>
-    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.monitorUnderlay.write', { path, content, baseline }),
+  writeMonitorUnderlay: (path: string, content: string, baseline: Record<string, any>, power?: { powerScope: SharedPowerWriteScope; powerPublicationRevision?: number }) =>
+    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.monitorUnderlay.write', { path, content, baseline, ...power }),
   writeMonitorEditor: (path: string, content: string, transaction: { baseline: Record<string, any>; expectedInputRevision?: number; guardBootMode?: boolean; powerScope?: readonly [number, number, number]; powerPublicationRevision?: number }) =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.monitorEditor.write', { path, content, ...transaction }),
   writeFanBootPreference: (expected: boolean, enabled: boolean) =>
@@ -233,14 +241,19 @@ export const shell = {
   },
   readCleanupCompletion: (receipt: ShellCleanupReceipt, signal?:AbortSignal) => invoke<{completed:boolean;disposition:ShellCleanupDisposition}>('shell.readCleanupCompletion', receipt, {timeoutMs:3000,signal}),
   pendingCleanupCompletions: (signal?:AbortSignal) => invoke<PendingShellCleanup[]>('shell.pendingCleanupCompletions', {}, {timeoutMs:3000,signal}),
-  open: (url: string) => invoke<boolean>('shell.open', { url }),
-  execute: (program: string, args: string[] = [], bootContext?: MouseBootContext) =>
-    invoke<boolean>('shell.execute', { program, args, ...(bootContext === undefined ? {} : { bootContext }) }),
+  open: (url: string, permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, options?: { timeoutMs: number }) =>
+    permit.current() ? invoke<boolean>('shell.open', { url, ...permit.wire }, options) : Promise.resolve(false),
+  execute: (program: string, args: string[] = [], bootContext?: MouseBootContext,
+    permit?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
+    bootContext === undefined ? invoke<boolean>('shell.execute', { program, args }) :
+      permit?.current() ? invoke<boolean>('shell.execute', { program, args, bootContext, ...permit.wire }) : Promise.resolve(false),
   // 复用原生返回桌面动作，回执只表示 Win+D 输入已被接受。
   returnDesktop: () => invoke<boolean>('shell.returnDesktop', {}, { timeoutMs: 6000 }),
   // Windows 程序切换：native 在受超时监管的独立进程中调用系统 Shell API。
-  taskView: () => invoke<boolean>('shell.taskView', { requestedAtUnixMs: Date.now() }, { timeoutMs: 6000 }),
-  taskViewWithEvidence: (evidence: WindowActionEvidence) => invoke<boolean>('shell.taskView', evidence, { timeoutMs: 6000 }),
+  taskView: (powerScope?: SharedPowerWriteScope, signal?: AbortSignal) => invoke<boolean>('shell.taskView',
+    { requestedAtUnixMs: Date.now(), ...(powerScope ? { powerScope } : {}) }, { timeoutMs: 6000, signal }),
+  taskViewWithEvidence: (evidence: TaskViewHandoverEvidence, signal?: AbortSignal) =>
+    invoke<boolean>('shell.taskView', evidence, { timeoutMs: 6000, signal }),
   hidden: (program: string, args: string[] = [], timeoutMs?: number, creationReceipt = false,
     options: BootPreferenceWrite & { powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number; mutationTicket?: number } = {}) => {
     const submitted = captureBootPreferenceWrite(options);
@@ -498,7 +511,8 @@ export interface VibrateResult {
 }
 
 export const gamepadFeedback = {
-  capabilities: () => invoke<LedFeedbackCapabilities>('gamepad.feedbackCapabilities', {}, { timeoutMs: 2000 }).then(value => {
+  capabilities: (permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
+    invoke<LedFeedbackCapabilities>('gamepad.feedbackCapabilities', { ...permit.wire, requestSource: 'feedback-card' }, { timeoutMs: 2000 }).then(value => {
     if (BUG_REPORTING_AVAILABLE && (!value || typeof value.ledAvailable !== 'boolean' || typeof value.vibrationAvailable !== 'boolean' || !Array.isArray(value.ledEffects))) captureBug('capability.input-contract-invalid');
     return value;
   }),
@@ -539,6 +553,17 @@ export const app = {
   aiCpuIsolatedSession: () => invoke<unknown>('app.aiCpuIsolatedSession'),
   aiFanMockAcceptRequest: (request: object) => invoke<boolean>('app.aiFanMockAcceptRequest', request, { timeoutMs: 5000 }),
   fanStateDir: () => invoke<string>('app.fanStateDir', {}, { timeoutMs: 5000 }),
+  prepareFormalFanSession: (token: string | undefined, options: BootPreferenceWrite & {
+    powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number;
+  } = {}) => {
+    const submitted = captureBootPreferenceWrite(options);
+    return invoke<string>('app.prepareFormalFanSession', {
+      ...(token !== undefined ? { token } : {}),
+      ...(submitted.bootContext ? { origin: submitted.origin, bootContext: submitted.bootContext } : {}),
+      ...(options.powerScope ? { powerScope: options.powerScope } : {}),
+      ...(options.powerPublicationRevision !== undefined ? { powerPublicationRevision: options.powerPublicationRevision } : {}),
+    }, { timeoutMs: 5000 });
+  },
   // FAN-927 §5：native 侧的当前 run 责任 / Fan 活动记录只读快照。渲染器重建后本地
   // JS 状态为空，只有 native 仍知道"本次运行是否已确认活动控制意图"以及崩溃前仍有效的记录。
   fanActivity: () => invoke<FanActivitySnapshot>('app.fanActivity', {}, { timeoutMs: 5000 }),
@@ -548,7 +573,11 @@ export const app = {
   // Frontend modules must use that exact value for unified settings writes.
   powerControlDir: (timeoutMs?: number) => invoke<string>('app.powerControlDir', {}, { timeoutMs }),
   // 导出 native 输入捕获日志到桌面（2026-09-09）。
-  exportInputCaptureLog: () => invoke<DomainLogResult>('logs.exportInputCapture', {}, { timeoutMs: 8000 }),
+  exportInputCaptureLog: (permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
+    invoke<DomainLogResult>('logs.exportInputCapture', permit.wire, { timeoutMs: 8000 }),
+  clearInputCaptureLog: (permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
+    invoke<DomainLogResult & { files?: { name: string; state: string; error: string }[] }>(
+      'logs.clearInputCapture', permit.wire, { timeoutMs: 8000 }),
 };
 
 export const paths = {
@@ -561,6 +590,7 @@ export interface DomainLogResult {
   ok: boolean;
   reason?: string;
   path?: string;
+  deleted?: number;
 }
 export type DomainLogDomain = 'gyro' | 'virtual';
 export interface DomainLogEnabledState {
@@ -568,10 +598,22 @@ export interface DomainLogEnabledState {
   virtual: boolean;
 }
 export const domainLogs = {
-  clear: (domain: DomainLogDomain) => invoke<DomainLogResult>('logs.domainClear', { domain }),
-  export: (domain: DomainLogDomain) => invoke<DomainLogResult>('logs.domainExport', { domain }),
+  clear: (domain: DomainLogDomain, permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
+    invoke<DomainLogResult>('logs.domainClear', { domain, ...permit.wire }, { timeoutMs: 8000 }),
+  export: (domain: DomainLogDomain, permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
+    invoke<DomainLogResult>('logs.domainExport', { domain, ...permit.wire }, { timeoutMs: 8000 }),
   getEnabled: () => invoke<DomainLogEnabledState>('logs.domainGetEnabled'),
-  setEnabled: (domain: DomainLogDomain, enabled: boolean) => invoke<DomainLogEnabledState>('logs.domainSetEnabled', { domain, enabled }),
+  async setEnabled(domain: DomainLogDomain, enabled: boolean): Promise<DomainLogEnabledState> {
+    const permit = captureSharedPowerPublicationPermit();
+    const expired = '电源状态已变化，请在唤醒后重试';
+    if (!permit?.current()) throw new Error(expired);
+    const state = await invoke<Partial<DomainLogEnabledState> & { ok?: boolean; reason?: string }>('logs.domainSetEnabled', { domain, enabled, ...permit.wire });
+    if (state.reason === 'power-transition') throw new Error(expired);
+    if (state.ok !== true || typeof state.gyro !== 'boolean' || typeof state.virtual !== 'boolean') {
+      throw new Error(state.reason || '日志设置未能确认保存');
+    }
+    return { gyro: state.gyro, virtual: state.virtual };
+  },
 };
 
 export const os = {
@@ -603,13 +645,14 @@ export interface MusicState {
   mode: 'sequential' | 'random';
 }
 
+export type MusicWritePower = { powerScope: SharedPowerWriteScope; powerPublicationRevision: number };
 export const music = {
-  get: (signal?: AbortSignal) => invoke<MusicState>('music.get', {}, { timeoutMs: 5000, signal }),
-  setFolder: (folder: string, signal?: AbortSignal) => invoke<MusicState>('music.setFolder', { folder }, { timeoutMs: 5000, signal }),
-  clearFolder: () => invoke<MusicState>('music.clearFolder'),
+  get: (power?: MusicWritePower, signal?: AbortSignal) => invoke<MusicState>('music.get', power ?? {}, { timeoutMs: 5000, signal }),
+  setFolder: (folder: string, power: MusicWritePower, signal?: AbortSignal) => invoke<MusicState>('music.setFolder', { folder, ...power }, { timeoutMs: 5000, signal }),
+  clearFolder: (power: MusicWritePower) => invoke<MusicState>('music.clearFolder', power),
   // 音量独立落盘到 native 配置（与 folder 同文件），部署清 WebView2 缓存不丢
-  setVolume: (volume: number) => invoke<{ volume: number }>('music.setVolume', { volume }),
-  setMode: (mode: 'sequential' | 'random') => invoke<{ mode: 'sequential' | 'random' }>('music.setMode', { mode }),
+  setVolume: (volume: number, power: MusicWritePower) => invoke<{ volume: number }>('music.setVolume', { volume, ...power }),
+  setMode: (mode: 'sequential' | 'random', power: MusicWritePower) => invoke<{ mode: 'sequential' | 'random' }>('music.setMode', { mode, ...power }),
 };
 
 export const windowApi = {
@@ -621,17 +664,37 @@ export const windowApi = {
     invoke<{ downAccepted: boolean; upAccepted: boolean; reason: string; win32Error?: number }>('window.touchTaskViewButton', request, { timeoutMs: 1500 }),
   losslessReturnTarget: (target: {pid:number;processCreated:string;path:string}, enabled: boolean) =>
     invoke<{ok:boolean;reason?:string}>('game.losslessReturnTarget', { ...target, enabled }, { timeoutMs: 1500 }),
-  controllerEditorWidth: (owner: string, enabled: boolean, scale = 2) =>
-    invoke<{ ok: boolean; active?: boolean; edge?: 'left' | 'right'; width?: number; baseWidth?: number; maxWidth?: number }>(
-      'window.controllerEditorWidth', { owner, enabled, scale }, { timeoutMs: 3000 }),
+  async controllerEditorWidth(owner: string, enabled: boolean, scale = 2,
+    original?: ReturnType<typeof captureSharedPowerPublicationPermit>) {
+    type Receipt = { ok: boolean; active?: boolean; edge?: 'left' | 'right'; width?: number; baseWidth?: number; maxWidth?: number };
+    const send = (enable: boolean, power?: NonNullable<typeof original>['wire']) => invoke<Receipt>(
+      'window.controllerEditorWidth', { owner, enabled: enable, scale, ...power }, { timeoutMs: 3000 });
+    if (!enabled) return send(false);
+    const permit = original === undefined ? captureSharedPowerPublicationPermit() : original;
+    if (!permit?.current()) return { ok: false } as Receipt;
+    try {
+      const receipt = await send(true, permit.wire);
+      if (permit.current()) return receipt;
+      if (receipt.ok) await send(false).catch(() => undefined);
+      return { ok: false } as Receipt;
+    } catch (error) {
+      // No reply does not prove that the Native layout never committed.
+      await send(false).catch(() => undefined);
+      throw error;
+    }
+  },
   startDrag: () => invoke<boolean>('window.startDrag'),
   startResize: (edge: string) => invoke<boolean>('window.startResize', { edge }),
-  minimize: () => invoke<boolean>('window.minimize'),
-  minimizeWithEvidence: (evidence: WindowActionEvidence) => invoke<boolean>('window.minimize', evidence, { timeoutMs: 1500 }),
+  minimize: (power?: { powerScope: SharedPowerWriteScope; powerPublicationRevision: number }) =>
+    invoke<boolean>('window.minimize', power),
+  minimizeWithEvidence: (evidence: TaskViewHandoverEvidence, signal?: AbortSignal) =>
+    invoke<boolean>('window.minimize', evidence, { timeoutMs: 1500, signal }),
   maximize: () => invoke<boolean>('window.maximize'),
-  show: () => invoke<boolean>('window.show'),
-  showForPageHandoff: () => invoke<boolean | { accepted: boolean; stableOrdinaryEpoch: string | null }>(
-    'window.show', { reportOrdinaryPresentation: true }),
+  show: (power?: { powerScope: SharedPowerWriteScope; powerPublicationRevision: number }) =>
+    invoke<boolean>('window.show', power),
+  showForPageHandoff: (power: { powerScope: SharedPowerWriteScope; powerPublicationRevision: number }) =>
+    invoke<boolean | { accepted: boolean; stableOrdinaryEpoch: string | null }>(
+      'window.show', { reportOrdinaryPresentation: true, ...power }),
   getState: (signal?: AbortSignal) => invoke<{ visible: boolean; minimized: boolean; foreground?: boolean; softwareRendering?: boolean }>('window.getState', {}, { signal }),
   /** 主窗口左上角屏幕坐标（GetWindowRect.left/top）。 */
   position: () => invoke<{ x: number; y: number }>('window.position'),
@@ -640,7 +703,11 @@ export const windowApi = {
   /** 将主窗口在当前显示器工作区内居中。 */
   center: () => invoke<boolean>('window.center'),
   /** 将主窗口对齐到当前显示器工作区左侧/右侧（垂直居中，native 物理像素计算，与 center 同源）。 */
-  place: (side: 'left' | 'right') => invoke<boolean>('window.place', { side }),
+  async place(side: 'left' | 'right', permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) {
+    if (!permit.current()) return false;
+    const placed = await invoke<boolean>('window.place', { side, ...permit.wire });
+    return permit.current() && placed;
+  },
   setTitle: (title: string) => invoke<boolean>('window.setTitle', { title }),
   /** Create a real top-level child window owned by the YMCC shell. */
   createChild: (options: { title: string; width: number; height: number; url: string }) =>
@@ -687,13 +754,36 @@ function captureDisplayWrite() {
 }
 
 export const display = {
-  getModes: () => invoke<{ current: string; modes: DisplayMode[]; known?: boolean }>('display.getModes'),
-  setMode: async (mode: DisplayMode, options: BootPreferenceWrite & { fields?: readonly DisplayPreferenceField[]; keepResolution?: boolean } = {}) => {
+  getModes: async () => {
+    const origin = getSharedPowerLifecycle();
+    const key = sharedPowerOperationKey(origin), powerScope = sharedPowerWriteScope(origin);
+    const powerPublicationRevision = origin?.publicationRevision;
+    const powerCurrent = () => {
+      const live = getSharedPowerLifecycle();
+      return !!key && live?.known === true && !live.scopeReadbackPending &&
+        sharedPowerOperationKey(live) === key && live.publicationRevision === powerPublicationRevision;
+    };
+    const expired = () => new Error('电源状态已变化，未确认显示模式列表');
+    if (!powerScope || powerPublicationRevision === undefined || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0 || !powerCurrent()) throw expired();
+    const result = await invoke<{ current: string; modes: DisplayMode[]; known?: boolean }>(
+      'display.getModes', { powerScope, powerPublicationRevision });
+    if (!powerCurrent()) throw expired();
+    const accept = beginSharedPowerLifecycleReadback({ confirmReady: true });
+    const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000 });
+    accept(fact);
+    if (!powerCurrent() || fact?.known !== true || !isSharedPowerLifecycleAdmitted(fact) ||
+        fact.generation !== powerScope[0] || fact.suspendSerial !== powerScope[1] ||
+        fact.observedNotificationSequence !== powerScope[2] || fact.publicationRevision !== powerPublicationRevision) throw expired();
+    return { ...result, powerCurrent, powerPublicationRevision };
+  },
+  setMode: async (mode: DisplayMode, options: BootPreferenceWrite & { fields?: readonly DisplayPreferenceField[]; keepResolution?: boolean; modesPublicationRevision?: number } = {}) => {
     const submitted = captureBootPreferenceWrite(options);
     const write = captureDisplayWrite();
+    if (options.modesPublicationRevision !== undefined && options.modesPublicationRevision !== write.publicationRevision) throw write.expired();
     const reply = await invoke<DisplayModeResult>('display.setMode', {
       ...mode, ...(submitted.origin ? { origin: submitted.origin } : {}), ...(options.fields ? { preferenceFields: [...options.fields] } : {}),
       ...(options.keepResolution ? { keepResolution: true } : {}),
+      ...(options.modesPublicationRevision === undefined ? {} : { powerPublicationRevision: options.modesPublicationRevision }),
       ...(submitted.bootContext === undefined ? {} : { bootContext: submitted.bootContext }),
       powerScope: write.powerScope,
     });
@@ -750,6 +840,7 @@ export interface NativeProcessObservation {
   error?: number;
   generation?: string;
   observedAt?: string;
+  powerRetired?: true;
 }
 export const proc = {
   identities: (names: string[], signal?: AbortSignal) => invoke<NativeProcessObservation>('proc.identities', { names }, { timeoutMs: 5000, signal }),
@@ -769,6 +860,7 @@ export const proc = {
     path?: string;
     exitOf?: string;
     exitConfirmed?: boolean;
+    powerRetired?: true;
   }>('process.identity', exitOf ? { pid, exitOf } : { pid }, { timeoutMs, signal }),
 };
 
@@ -783,17 +875,17 @@ export interface HttpResponse {
 export const http = {
   request: (
     url: string,
-    options: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {},
+    options: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number; powerScope?: SharedPowerWriteScope; signal?: AbortSignal } = {},
   ) => {
     // Fan Host calls use explicit short deadlines so a dead loopback listener
     // cannot occupy the IPC queue during exit; other callers retain 30s.
     const requested = options.timeoutMs ?? 30000;
     const timeoutMs = Number.isFinite(requested) ? Math.max(250, Math.min(120000, Math.round(requested))) : 30000;
-    const { timeoutMs: _ignored, ...requestOptions } = options;
+    const { timeoutMs: _ignored, signal, ...requestOptions } = options;
     return invoke<HttpResponse>(
       'http.request',
       { url, ...requestOptions, timeoutMs },
-      { timeoutMs: timeoutMs + 1000 },
+      { timeoutMs: timeoutMs + 1000, signal },
     );
   },
 };
@@ -808,6 +900,8 @@ export const registry = {
     invoke<any>('registry.read', { root, path, name }),
   write: (root: string, path: string, name: string, value: any) =>
     invoke<boolean>('registry.write', { root, path, name, value }),
+  readGameBarController: (powerScope: SharedPowerWriteScope, powerPublicationRevision: number) =>
+    invoke<unknown>('registry.gameBarController.read', { powerScope, powerPublicationRevision }),
   writeGameBarController: (enabled: boolean, powerScope: SharedPowerWriteScope, powerPublicationRevision: number) =>
     invoke<boolean>('registry.gameBarController.write', { enabled, powerScope, powerPublicationRevision }),
   writePowerBatch: (

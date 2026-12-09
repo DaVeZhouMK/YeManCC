@@ -112,16 +112,20 @@ static LRESULT CALLBACK gameOverlaySurfaceProc(HWND h,UINT m,WPARAM w,LPARAM l){
 static bool gameOverlayMainPresented(HWND window){return IsWindowVisible(window)&&!IsIconic(window);}
 static HWND g_keyFeedbackPresentedOverlay=nullptr; // UI thread only.
 
-static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameoverlay::Binding binding,bool observation,std::function<void()> ended={},bool maximize=false){
+static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameoverlay::Binding binding,bool observation,std::function<void()> ended={},bool maximize=false,
+    const std::function<bool()>* presentationCurrent=nullptr){
   try{
     const HWND foregroundAtEntry=GetAncestor(GetForegroundWindow(),GA_ROOT);
     if(g_gameOverlay.active()||(g_focusSession.active&&!binding.originalUiInput)||gameOverlayMainPresented(g_hwnd)||!g_webviewReady||!g_ctrl||!g_view||!g_mainWebViewComposition.active())return false;
     if(radialHasInputOwner()||customSteamLibraryInputSuppressed()||g_shortcutRecordingActive.load())return false;
     if(!ymcc::presentationpower::capture(&readSharedSystemPower,binding.sharedPower)||
        binding.power!=binding.sharedPower.generation)return false;
+    const std::function<bool()> setupCurrent=[&]{return (!presentationCurrent||(*presentationCurrent)())&&
+        ymcc::presentationpower::current(&readSharedSystemPower,binding.sharedPower);};
+    if(!setupCurrent())return false;
     // A failed return retains its hidden HWND. One new explicit summon may
     // retry that return before borrowing the same controller again; never poll.
-    if(!gameOverlaySurfacePrepareMainShow())return false;
+    if(!gameOverlaySurfacePrepareMainShow()||!setupCurrent())return false;
     binding.detachedPointer=true;
     const auto returnBinding=std::make_shared<const ymcc::gameoverlay::Binding>(binding);
     WNDCLASSEXW cls{sizeof(cls)};cls.lpfnWndProc=gameOverlaySurfaceProc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"YMCC_IndependentOverlaySurface";
@@ -134,16 +138,19 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         if(!GetWindowPlacement(g_hwnd,&saved))return false;
         base=saved.rcNormalPosition; // GetWindowRect on an iconic HWND is not its restore size.
     }else if(!GetWindowRect(g_hwnd,&base))return false;
-    if(base.right<=base.left||base.bottom<=base.top)return false;
+    if(base.right<=base.left||base.bottom<=base.top||!setupCurrent())return false;
     HWND display=CreateWindowExW(static_cast<DWORD>(ymcc::hudinput::requiredExStyle)|WS_EX_TOPMOST|WS_EX_NOREDIRECTIONBITMAP,cls.lpszClassName,L"YeManCC Overlay",WS_POPUP|WS_DISABLED,base.left,base.top,base.right-base.left,base.bottom-base.top,nullptr,nullptr,cls.hInstance,nullptr);
     if(!display)return false;
-    if(!ymcc::hudinput::ensure(display)||!ymcc::hudinput::registerTouchPassthrough(display)){DestroyWindow(display);return false;}
+    if(!ymcc::hudinput::ensure(display)||!ymcc::hudinput::registerTouchPassthrough(display)||!setupCurrent()){DestroyWindow(display);return false;}
     g_gameOverlaySurface=display;
     g_gameOverlayDisplayTree.begin(display);
     const HRESULT moved=g_mainWebViewComposition.retarget(display);
     if(FAILED(moved)){g_gameOverlayDisplayTree.restore();DestroyWindow(display);g_gameOverlaySurface=nullptr;gameOverlaySurfaceRecord("surface-move-failed",{{"hresult",static_cast<std::int64_t>(moved)}});return false;}
-    g_gameOverlaySurfaceAttached=true;g_mainWebViewComposition.setBackgroundInput(true);
-    if(!g_gameOverlayDisplayTree.protect()||!g_gameOverlayPanel.attach(display,g_mainWebViewComposition)){gameOverlaySurfaceRestore();return false;}
+    g_gameOverlaySurfaceAttached=true;
+    if(!setupCurrent()){gameOverlaySurfaceRestore();return false;}
+    g_mainWebViewComposition.setBackgroundInput(true);
+    if(!setupCurrent()||!g_gameOverlayDisplayTree.protect()||!setupCurrent()||
+       !g_gameOverlayPanel.attach(display,g_mainWebViewComposition)||!setupCurrent()){gameOverlaySurfaceRestore();return false;}
     g_gameOverlayReturn.invalidate();g_gameOverlayReturning.store({});
     const bool begun=g_gameOverlay.begin(display,binding,{
         [target,display](const auto& current){return current.power==currentPowerGeneration()&&
@@ -214,7 +221,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         []{return g_gameOverlayPanel.synchronize();},
         []{return gameOverlaySurfacePeerOccluded();},
         true // The independent surface never becomes an ordinary window.
-    });
+    },&setupCurrent);
     if(begun && !observation && IsWindowVisible(display)) {
         if(returnBinding->originalUiInput)desktopMousePresentationChanged();
         g_keyFeedbackPresentedOverlay=display;

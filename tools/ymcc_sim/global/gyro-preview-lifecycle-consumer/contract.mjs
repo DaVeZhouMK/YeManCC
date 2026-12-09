@@ -12,7 +12,7 @@ export function specAt(root){
  const baselineFile=sourcePath(root,MODULE+'/spec.json'),baseline=JSON.parse(fs.readFileSync(baselineFile,'utf8')),currentFile=sourcePath(root,MODULE+'/current-source-contract.json');
  const current=JSON.parse(fs.readFileSync(currentFile,'utf8'));
  need(current.schemaVersion===1&&current.kind==='reviewed-current-gyro-preview-source-contract'&&current.baselineSpecSha256===hash(baselineFile),'CURRENT_REVIEW_BASELINE_MISMATCH');
- return {...baseline,caseOrder:[...baseline.caseOrder,'same-scope-late-pulse'],sources:current.sources,authoritySources:current.authoritySources,moduleFiles:current.moduleFiles,sourceReview:{path:MODULE+'/current-source-contract.json',sha256:hash(currentFile),baselineSpecSha256:current.baselineSpecSha256,removedHistoricalSource:current.removedHistoricalSource,replacement:current.replacement,lifecycleReview:current.lifecycleReview}};
+ return {...baseline,caseOrder:[...baseline.caseOrder,'same-scope-late-pulse','ready-scope-replaces-live-play'],sources:current.sources,authoritySources:current.authoritySources,moduleFiles:current.moduleFiles,sourceReview:{path:MODULE+'/current-source-contract.json',sha256:hash(currentFile),baselineSpecSha256:current.baselineSpecSha256,removedHistoricalSource:current.removedHistoricalSource,replacement:current.replacement,lifecycleReview:current.lifecycleReview}};
 }
 export function sourcePins(root){
  const target=fs.realpathSync(root),baseline=specAt(target),manifestFile=path.join(target,'.ymcc-source-snapshot/manifest.json');

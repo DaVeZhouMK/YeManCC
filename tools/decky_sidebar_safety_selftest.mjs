@@ -11,7 +11,17 @@ const option=name=>{
 };
 const bridgeOption=option('--bridge-source'),selected=option('--case');
 const bridgeSource=bridgeOption===null?path.join(root,'src/bridge/deckySidebar.ts'):path.resolve(bridgeOption);
-const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(bridgeSource,'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,Error,structuredClone,require:name=>{assert.equal(name,'./ipc');return {invoke:(...v)=>{calls.push(v);return Promise.resolve(true);},on:(event,fn)=>{assert.equal(event,'deckySidebar.updated');listeners.add(fn);return()=>listeners.delete(fn);}};}});
+const ready={phase:'ready',known:true,hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:9,publicationRevision:11,admissionRevision:1};
+const stamp={powerScope:[4,7,9],powerPublicationRevision:11};
+let live={...ready},nativeFact={...ready},onRequest;
+const powers={exports:{}};
+const sourcePower=fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8');
+const fnSlice=sourcePower.slice(sourcePower.indexOf('export function isSharedPowerLifecycleAdmitted('),sourcePower.indexOf('type Listener='));
+vm.runInNewContext(transformSync(fnSlice,{loader:'ts',format:'cjs'}).code,{module:powers,exports:powers.exports});
+const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(bridgeSource,'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,Error,structuredClone,require:name=>{
+ if(name==='./powerLifecycleState')return {...powers.exports,getSharedPowerLifecycle:()=>live,beginSharedPowerLifecycleReadback:({confirmReady})=>{assert.equal(confirmReady,true);return ()=>{};}};
+ assert.equal(name,'./ipc');return {invoke:async (...v)=>{calls.push(v);const result=await onRequest?.(...v);return v[0]==='power.lifecycle'?nativeFact:result??true;},on:(event,fn)=>{assert.equal(event,'deckySidebar.updated');listeners.add(fn);return()=>listeners.delete(fn);}};
+}});
 const preferences={exports:{}};vm.runInNewContext(buildSync({entryPoints:[path.join(root,'src/bridge/bootModeGlobalPreferences.ts')],bundle:true,write:false,platform:'browser',format:'cjs'}).outputFiles[0].text,{module:preferences,exports:preferences.exports,structuredClone,TextEncoder,TextDecoder});
 const registered=[];
 const api=module.exports,check=(name,fn)=>registered.push({name,fn});
@@ -26,7 +36,7 @@ check('repeated process crashes advise inspecting plugins as well as updating YM
 check('explicit off without fault keeps normal opt-in description',()=>assert.match(api.deckySidebarDescription({enabled:false}),/^开启后/));
 check('ordinary and startup bridge writes retain provenance and legacy ordinary arguments',async()=>{
  const start=calls.length;
- api.deckySidebar.setEnabled(false);api.deckySidebar.setEnabled(true,{origin:'boot-mode'});
+ await api.deckySidebar.setEnabled(false);await api.deckySidebar.setEnabled(true,{origin:'boot-mode'});
  const wake={exports:{}};
  const facts={exports:{}};
  vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/steamInstallationFacts.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:facts,exports:facts.exports});
@@ -45,7 +55,8 @@ check('ordinary and startup bridge writes retain provenance and legacy ordinary 
  await recovery.exports.setAutomaticSleepRecovery(true);await recovery.exports.setAutomaticSleepRecovery(false,{origin:'boot-mode'});
  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(start).map(([method,args])=>({method,args})))),[
   {method:'deckySidebar.setEnabled',args:{enabled:false}},
-  {method:'deckySidebar.setEnabled',args:{enabled:true,origin:'boot-mode'}},
+  {method:'deckySidebar.setEnabled',args:{enabled:true,origin:'boot-mode',...stamp}},
+  {method:'power.lifecycle',args:{}},
   {method:'power.wakePassword.set',args:{enabled:true,...powerAdmission}},
   {method:'power.wakePassword.set',args:{enabled:false,origin:'boot-mode',...powerAdmission}},
   {method:'sleepRecovery.autoSet',args:{enabled:true}},
@@ -53,8 +64,56 @@ check('ordinary and startup bridge writes retain provenance and legacy ordinary 
  ]);
  const context={input:{revision:8,outputTarget:{persona:'elite'}},extensions:{bootModes:{schema:1,revision:3,current:'steam'}}};
  const original=structuredClone(context),options={origin:'boot-mode',bootContext:context};
- api.deckySidebar.setEnabled(true,options);context.input.revision=99;context.extensions.bootModes.current='global';options.origin='ordinary';
- assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1)[1])),{enabled:true,origin:'boot-mode',bootContext:original},'actual Decky bridge must carry an immutable boot owner to native');
+ const request=api.deckySidebar.setEnabled(true,options);context.input.revision=99;context.extensions.bootModes.current='global';options.origin='ordinary';
+ assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1)[1])),{enabled:true,origin:'boot-mode',bootContext:original,...stamp},'actual Decky bridge must carry an immutable boot owner to native');
+ await request;
+});
+const isolatedPowerCase=(name,run)=>check(name,async()=>{const start=calls.length;try{await run(start);}finally{live={...ready};nativeFact={...ready};onRequest=undefined;}});
+isolatedPowerCase('Decky ON does not dispatch while suspended; OFF needs no permit',async start=>{
+ live={...ready,phase:'suspended',hardwareWritesAllowed:false};await assert.rejects(api.deckySidebar.setEnabled(true),/DECKY_ENABLE_POWER_EXPIRED/);
+ assert.equal(calls.length,start);await api.deckySidebar.setEnabled(false);assert.deepEqual(JSON.parse(JSON.stringify(calls[start].slice(0,2))),['deckySidebar.setEnabled',{enabled:false}]);assert.equal(calls.length,start+1);
+});
+isolatedPowerCase('old ON receipt cannot borrow next Ready',async start=>{
+ onRequest=op=>{if(op==='deckySidebar.setEnabled')live={...ready,publicationRevision:12};};
+ await assert.rejects(api.deckySidebar.setEnabled(true),/DECKY_ENABLE_POWER_EXPIRED/);assert.equal(calls.length,start+1);
+});
+isolatedPowerCase('late renderer notification cannot mask Native denial',async start=>{
+ nativeFact={...ready,phase:'suspended',hardwareWritesAllowed:false};
+ await assert.rejects(api.deckySidebar.setEnabled(true),/DECKY_ENABLE_POWER_EXPIRED/);assert.equal(calls.length,start+2);
+});
+isolatedPowerCase('late remote error does not launch successor diagnostics',async start=>{
+ onRequest=()=>{live={...ready,publicationRevision:12};throw new Error('old environment error');};
+ await assert.rejects(api.deckySidebar.setEnabled(true),/DECKY_ENABLE_POWER_EXPIRED/);assert.equal(calls.length,start+1);
+});
+isolatedPowerCase('environment bridge retains same scoped lifecycle confirmation after helper sharing',async start=>{
+ await api.deckySidebar.environment();assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(start).map(row=>row.slice(0,2)))),[['deckySidebar.environment',stamp],['power.lifecycle',{}]]);
+});
+const repair=()=>api.deckySidebar.repairConnection(123,'456',3);
+const acceptedRepair={ok:true,mutated:true,requestDispatched:true};
+isolatedPowerCase('manual repair wire pins explicit identity and exact Ready',async start=>{
+ onRequest=op=>op==='deckySidebar.repairConnection'?acceptedRepair:undefined;
+ assert.equal(await repair(),acceptedRepair);assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(start).map(x=>x.slice(0,2)))),
+  [['deckySidebar.repairConnection',{userInitiated:true,pid:123,birth:'456',revision:3,...stamp}],['power.lifecycle',{}]]);
+});
+isolatedPowerCase('manual repair while suspended is a local no-op',async start=>{
+ live={...ready,phase:'suspended',hardwareWritesAllowed:false};const result=await repair();
+ assert.equal(calls.length,start);assert.equal(result.requestDispatched,false);assert.equal(result.reason,'decky-repair-power-expired');
+});
+isolatedPowerCase('Native refusal preserves a documented no-op with no additional work',async start=>{
+ onRequest=()=>({ok:false,mutated:false,requestDispatched:false,reason:'decky-repair-power-expired'});
+ assert.equal((await repair()).mutated,false);assert.equal(calls.length,start+1);
+});
+isolatedPowerCase('old positive manual repair receipt is uncertain, not successful or retried',async start=>{
+ nativeFact={...ready,publicationRevision:12};onRequest=op=>op==='deckySidebar.repairConnection'?acceptedRepair:undefined;
+ const r=await repair();assert.equal(r.ok,false);assert.equal(r.uncertain,true);assert.equal(r.mutated,true);assert.equal(calls.length,start+2);
+});
+isolatedPowerCase('unproven no-op after transition is uncertain',async start=>{
+ onRequest=()=>{live={...ready,admissionRevision:2};return {ok:false,mutated:false};};
+ const r=await repair();assert.equal(r.uncertain,true);assert.equal(calls.length,start+1);
+});
+isolatedPowerCase('IPC loss is not retried under successor Ready',async start=>{
+ onRequest=()=>{live={...ready,publicationRevision:12};throw Error('transport lost');};
+ await assert.rejects(repair(),/transport lost/);assert.equal(calls.length,start+1);
 });
 const chosen=selected===null?registered:registered.filter(row=>row.name===selected);
 assert(chosen.length>0,'Unknown or empty exact Decky safety selection');

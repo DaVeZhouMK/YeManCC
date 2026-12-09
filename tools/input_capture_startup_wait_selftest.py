@@ -3,7 +3,7 @@
 
 Run with local portablePython. Only private fixture processes/threads are run;
 no product main, producer, device, Host, service, install, or system sleep.
-Builds and receipts default to G:/YeManCC-Work/Build/CSW23.
+Builds are temporary unless --output-root selects a workspace directory.
 """
 from __future__ import annotations
 
@@ -16,11 +16,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 # Importing the existing compiler helper must not write __pycache__ in the repo.
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUT = Path('G:/YeManCC-Work/Build/CSW23')
+sys.path.insert(0, str(ROOT / 'tools'))
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
 HEADER = 'native/input_capture_startup_wait.h'
 FIXTURE = 'tools/input_capture_startup_wait_selftest.cpp'
 RUNNER = 'tools/input_capture_startup_wait_selftest.py'
@@ -126,10 +129,17 @@ def run_fixture(exe, selected, directory, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-root', type=Path, default=DEFAULT_OUT)
+    parser.add_argument('--output-root', help='Retain receipts in this workspace directory')
     args = parser.parse_args()
-    output = args.output_root.resolve()
+    if args.output_root is None:
+        with fixture_temporary_directory(ROOT, prefix='ymcc-startup-wait-') as folder:
+            return run_checks(Path(folder), retain=False)
+    output = checked_output(parser, project_workspace(ROOT), args.output_root)
     output.mkdir(parents=True, exist_ok=True)
+    return run_checks(output, retain=True)
+
+
+def run_checks(output, *, retain):
     run = output / ('r' + dt.datetime.now().strftime('%m%d-%H%M%S') + '-' + str(os.getpid()))
     run.mkdir()
     receipt = {
@@ -167,7 +177,12 @@ def main():
         need(spec is not None and spec.loader is not None, 'Cannot load compiler helper')
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
-        compiler, env = helper.compiler_environment(run)
+        scratch = run / 'tmp'
+        scratch.mkdir()
+        child_env = os.environ.copy()
+        bind_output_environment(scratch, child_env)
+        child_env['VSCMD_SKIP_SENDTELEMETRY'] = '1'
+        compiler, env = helper.compiler_environment(run, parent_env=child_env)
         receipt['compiler'] = {
             'path': str(compiler), 'sha256': sha(compiler.read_bytes()),
             'vcToolsVersion': env.get('VCToolsVersion'),
@@ -218,9 +233,18 @@ def main():
         receipt['status'] = 'FAIL'
         receipt['error'] = str(error)
     save(run / 'result.json', receipt)
-    save(output / 'result.json', receipt)
+    published = None
+    if retain:
+        published = output / 'result.json'
+        fd, name = tempfile.mkstemp(prefix='receipt-', suffix='.tmp', dir=run)
+        try:
+            with os.fdopen(fd, 'wb') as pending:
+                pending.write((run / 'result.json').read_bytes())
+            os.replace(name, published)
+        finally:
+            Path(name).unlink(missing_ok=True)
     print(json.dumps({'pass': receipt['pass'], 'status': receipt['status'],
-                      'result': str(output / 'result.json'), 'runDirectory': str(run),
+                      'result': str(published) if retain else None, 'runDirectory': str(run) if retain else None,
                       **({'error': receipt['error']} if 'error' in receipt else {})}, ensure_ascii=False))
     return 0 if receipt['pass'] else 1
 

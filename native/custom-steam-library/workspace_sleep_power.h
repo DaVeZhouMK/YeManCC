@@ -47,6 +47,14 @@ public:
     CommandPermit(const CommandPermit&)=delete;
     CommandPermit& operator=(const CommandPermit&)=delete;
     const std::string& publicationKey() const noexcept {return publicationKey_;}
+    bool matchesLaunchScope(std::string_view expected) const {
+        const auto& power=projection_.power;
+        return expected==std::to_string(power.generation)+":"+std::to_string(power.suspendSerial)+":"+
+            std::to_string(power.observedNotificationSequence)&&current();
+    }
+    bool matches(const SharedPowerV1& requested,std::uint64_t boundary) const noexcept {
+        return boundary&&boundary==ticket_.serial&&sameRecoveryPowerObservation(projection_.power,requested)&&current();
+    }
     // A running worker can sample the live words during an ordinary heartbeat.
     bool workerCurrent() const noexcept {
         return view_&&alive()&&recoveryCommandPublicationCurrent(projection_,ticket_,&view_->publication);

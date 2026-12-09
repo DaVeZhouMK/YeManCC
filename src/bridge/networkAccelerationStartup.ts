@@ -6,22 +6,39 @@ import { createTask, type TaskPower } from './yeman';
 import { invoke } from './ipc';
 import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted,
     onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope,
-    type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+    type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 export const NETWORK_ACCELERATION_BOOT_TASK = 'Steamcommunity_302';
 export const NETWORK_ACCELERATION_BOOT_CHANGED_EVENT = 'network-acceleration-startup:changed';
-type BootTasks = { ok: boolean; present: number; enabled: number; win32Error?: number; rollbackOk?: boolean; reason?: string };
-async function bootTasks(args: Record<string, boolean | number | SharedPowerWriteScope> = {}): Promise<BootTasks> {
-    const state = await invoke<BootTasks>('updateAccel.bootTask', args);
-    if (!state.ok) {
+type BootTasks = { ok: boolean; present: number; enabled: number; coordinated: number; win32Error?: number; rollbackOk?: boolean; reason?: string };
+class BootTaskReceiptUnconfirmed extends Error {}
+// Native represents exactly two known task slots. A set bit must refer to a present definition.
+const isBootTaskMask = (value: number) => Number.isInteger(value) && value >= 0 && value <= 3;
+async function bootTasks(power: BootReadPower, args: Record<string, boolean | number> = {}): Promise<BootTasks> {
+    const {powerScope,publicationRevision}=power;
+    const check=()=>{
+        power.check();
+        const live=getSharedPowerLifecycle();
+        if (publicationRevision===undefined || live?.known!==true || live.scopeReadbackPending ||
+            live.publicationRevision!==publicationRevision || !sharedPowerWriteScope(live)?.every((value,index)=>value===powerScope[index])) throw retired();
+    };
+    check();
+    const state = await invoke<BootTasks>('updateAccel.bootTask', { ...args, powerScope, powerPublicationRevision: publicationRevision });
+    if (state?.ok === false) {
         const rollback = state.rollbackOk === false ? '，任务回退未确认' : '';
         const reason = state.reason === 'network-acceleration-power-expired' ? '电源许可已撤销' : state.win32Error ?? '未知错误';
         throw new Error(`网络加速开机任务校验失败（${reason}${rollback}）`);
     }
+    check();
+    if (state?.ok !== true || !isBootTaskMask(state.present) || !isBootTaskMask(state.enabled) ||
+        !isBootTaskMask(state.coordinated) || ((state.enabled | state.coordinated) & ~state.present) !== 0)
+        throw new BootTaskReceiptUnconfirmed('网络加速开机任务回执未确认，请先读取任务状态。');
     return state;
 }
-export async function readNetworkAccelerationStartup(): Promise<boolean> {
-    return (await bootTasks()).enabled !== 0;
+export async function readNetworkAccelerationStartup(submitted?: BootReadPower): Promise<boolean> {
+    const power = submitted ?? captureBootTaskPower(getSharedPowerLifecycle());
+    if (!power) throw retired();
+    return (await bootTasks(power)).enabled !== 0;
 }
 let pending: Promise<unknown> = Promise.resolve();
 function serialized<T>(run: () => Promise<T>): Promise<T> {
@@ -29,7 +46,8 @@ function serialized<T>(run: () => Promise<T>): Promise<T> {
     pending = next.catch(() => undefined);
     return next;
 }
-const retired = () => new Error('电源状态已变化，请重新读取开机任务状态');
+class BootTaskPowerRetired extends Error {}
+const retired = () => new BootTaskPowerRetired('电源状态已变化，请重新读取开机任务状态');
 function captureBootTaskPower(origin: SharedPowerLifecycleSnapshot | null, signal?: AbortSignal) {
     const powerScope = sharedPowerWriteScope(origin), key = sharedPowerOperationKey(origin);
     const publicationRevision = origin?.publicationRevision;
@@ -52,6 +70,63 @@ function captureBootTaskPower(origin: SharedPowerLifecycleSnapshot | null, signa
     return { powerScope, publicationRevision, check, confirm };
 }
 type BootPower = NonNullable<ReturnType<typeof captureBootTaskPower>>;
+type BootReadPower = Pick<TaskPower,'powerScope'|'publicationRevision'|'check'>;
+export type NetworkMaintenanceSlot = 0 | 1;
+export type NetworkMaintenanceOperation = 'migrate' | 'rollback';
+// Native PairMigration terminal labels. Unknown or opposite-operation labels
+// are unconfirmed transport results, never authority to retry or roll back.
+const maintenanceStatuses = {
+    common: ['unavailable', 'retired', 'definition-changed', 'login-submission-failed', 'login-unconfirmed', 'complete'],
+    migrate: ['backup-failed', 'companion-submission-failed', 'companion-unconfirmed',
+        'companion-created-retired', 'companion-created-definition-changed'],
+    rollback: ['invalid-backup', 'login-restored-retired', 'login-restored-definition-changed',
+        'companion-delete-failed', 'companion-delete-unconfirmed'],
+} as const;
+type NetworkMaintenanceStatus = (typeof maintenanceStatuses)[keyof typeof maintenanceStatuses][number];
+const maintenanceStatusByOperation: Record<NetworkMaintenanceOperation, ReadonlySet<string>> = {
+    migrate: new Set([...maintenanceStatuses.common, ...maintenanceStatuses.migrate]),
+    rollback: new Set([...maintenanceStatuses.common, ...maintenanceStatuses.rollback]),
+};
+type NetworkMaintenanceReceipt = {
+    ok: boolean; slot: NetworkMaintenanceSlot; operation: NetworkMaintenanceOperation; status: NetworkMaintenanceStatus;
+    powerGeneration: number; powerPublication: number;
+};
+
+/** Explicit maintenance only. Never called from startup defaults, readback or Ready. */
+export async function maintainNetworkAccelerationStartup(operation: NetworkMaintenanceOperation, slot: NetworkMaintenanceSlot, signal?: AbortSignal): Promise<NetworkMaintenanceReceipt> {
+    if ((operation !== 'migrate' && operation !== 'rollback') || (slot !== 0 && slot !== 1))
+        throw new Error('网络加速维护操作或任务无效');
+    const power = captureBootTaskPower(getSharedPowerLifecycle(), signal);
+    if (!power) throw retired();
+    return serialized(async () => {
+        try {
+            await power.confirm();
+        } catch (error) {
+            // The read-only preflight cannot have submitted the maintenance IPC.
+            power.check(); // Prefer revocation when abort wins the readback race.
+            if (error instanceof BootTaskPowerRetired) throw error;
+            throw new Error('无法确认电源状态，未提交任务维护。请重新读取开机任务状态。');
+        }
+        power.check();
+        const cmd = operation === 'migrate' ? 'bootTask.networkAccelerationMigrate' : 'bootTask.networkAccelerationRollback';
+        try {
+            const receipt = await invoke<NetworkMaintenanceReceipt>(cmd, {
+                slot, powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision,
+            });
+            // Once submitted, the exact Native receipt is terminal information,
+            // even when power changed or Native stopped after a partial write.
+            if (!receipt || receipt.slot !== slot || receipt.operation !== operation ||
+                receipt.powerGeneration !== power.powerScope[0] || receipt.powerPublication !== power.publicationRevision ||
+                !maintenanceStatusByOperation[operation].has(receipt.status) || receipt.ok !== (receipt.status === 'complete'))
+                throw new Error('本机维护回执未确认');
+            return receipt;
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            if (reason === 'NETWORK_ACCELERATION_MAINTENANCE_POWER_EXPIRED') throw retired();
+            throw new Error(`本机维护结果未确认（${reason}）。请先检查任务状态，不会自动重试。`);
+        }
+    });
+}
 async function commit(enabled: boolean, generation: number, power: TaskPower): Promise<void> {
     const { powerScope, publicationRevision } = power;
     if (publicationRevision === undefined) throw retired();
@@ -63,7 +138,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
     };
     const confirm = async () => { check(); await power.confirm(); check(); };
     check();
-    const before = await bootTasks();
+    const before = await bootTasks(power);
     check();
     let applied: BootTasks | undefined;
     let created = false;
@@ -76,7 +151,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
             created = true;
             check();
         }
-        applied = await bootTasks({ enabled, ...admission });
+        applied = await bootTasks(power, { enabled });
         check();
         if ((applied.enabled !== 0) !== enabled)
             throw new Error('网络加速开机任务状态未确认，请重试。');
@@ -93,11 +168,13 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
         } });
         await confirm();
     } catch (error) {
+        // A malformed success reply does not prove what was written, even after creating a task.
+        if (error instanceof BootTaskReceiptUnconfirmed) throw error;
         if (!settingsMayHaveCommitted && (created || (applied && applied.enabled !== before.enabled)) && getSettingsGeneration() === generation) {
             try {
                 await confirm();
-                if (applied) await bootTasks({ restore: before.enabled, expectedPresent: applied.present, expectedEnabled: applied.enabled, ...admission });
-                else await bootTasks({ restore: 0, expectedPresent: 2, expectedEnabled: 2, ...admission });
+                if (applied) await bootTasks(power, { restore: before.enabled, expectedPresent: applied.present, expectedEnabled: applied.enabled, expectedCoordinated: applied.coordinated });
+                else await bootTasks(power, { restore: 0, expectedPresent: 2, expectedEnabled: 2, expectedCoordinated: 0 });
                 check();
             }
             catch { throw new Error('网络加速开机设置未保存，任务回退未确认，请检查开关状态。'); }
@@ -137,7 +214,7 @@ export async function ensureNetworkAccelerationStartupDefault(signal: AbortSigna
             if (getSettingsRecoveryState().status !== 'ready') return;
             const saved = settings.startupDesired.networkAccelerationOnBoot;
             if (typeof saved === 'boolean') {
-                const current = await bootTasks();
+                const current = await bootTasks(power);
                 assertSettingsGeneration(generation);
                 power.check();
                 // An upgrade can register V15 after opt-out or enable both tasks.

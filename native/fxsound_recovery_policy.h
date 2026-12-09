@@ -63,14 +63,14 @@ class Recovery {
 public:
     static constexpr std::uint64_t confirmationMs = 3000, maxSampleGapMs = 1500;
     bool finished = false;
-    template<class Port> std::vector<Attempt> step(Port& port, std::uint64_t now, bool enabled) {
+    template<class Port, class Current> std::vector<Attempt> step(Port& port, std::uint64_t now, Current&& currentPower) {
         std::vector<Attempt> results;
         // This consumer is a single startup transaction. Every terminal result,
         // including cancellation or failure, permanently consumes that launch.
         if (finished) return results;
-        if (!enabled) { finished = true; return results; }
+        if (!currentPower()) { finished = true; return results; }
         const auto s = port.read();
-        if (!s.valid || s.process != ProcessState::stopped || !s.hasFxDefault()) {
+        if (!currentPower() || !s.valid || s.process != ProcessState::stopped || !s.hasFxDefault()) {
             finished = true; return results;
         }
         if (!started_) {
@@ -87,16 +87,21 @@ public:
         if (now - since_ < confirmationMs) return results;
         finished = true;
         for (unsigned role = 0; role < 3; ++role) {
+            if (!currentPower()) break;
             if (!affected_[role]) continue;
             const auto current = port.read();
-            if (!current.valid || current.process != ProcessState::stopped) break;
+            if (!currentPower() || !current.valid || current.process != ProcessState::stopped) break;
             if (!current.isFx(role) || current.defaults[role] != startupDefaults_[role]) continue;
             const auto output = target(current);
             if (output.empty()) { results.push_back({role, startupDefaults_[role], L"", false, 1168}); continue; }
+            if (!currentPower()) break;
             const auto result = port.setDefault(role, startupDefaults_[role], output);
             results.push_back({role, startupDefaults_[role], output, result.ok, result.error});
         }
         return results;
+    }
+    template<class Port> std::vector<Attempt> step(Port& port, std::uint64_t now, bool enabled) {
+        return step(port, now, [enabled]{return enabled;});
     }
 };
 }

@@ -130,13 +130,16 @@ int wmain(int argc,wchar_t** argv){try{
     check(rejected([&]{ymcc::media::observeShortcutInventory(path,17,[]{return 17u;},data,[&]{if(++vdfChecks>=4)throw PowerWriteAdmissionRejected("vdf retired");});})&&vdfChecks>=4,"VDF classified power retirement as a source failure");
     constexpr auto snap="gameMedia.snapshot",shortRead="gameMedia.shortcut";
     const json refresh={{"view","refresh-v1"},{"wallpaperPlayback",true}},target={{"gameId","2147483649"}};
+    const auto scopedTarget=[&]{auto args=target;args["powerScope"]=json::array({snapshot.generation,snapshot.suspendSerial,snapshot.observedNotificationSequence});return args;};
     json rows=json::object();for(unsigned i=0;i<144;++i){auto key="fixture-"+std::to_string(i);rows[key]={{"key",key},{"status","ready"}};}
     const auto index=data/L"config"/L"game-media.json";const auto manifest=json{{"schemaVersion",1},{"entries",rows}}.dump();bytes(index,manifest);
     vdf.clear();vdf.push_back(0);str("shortcuts");vdf.push_back(0);str("0");
     vdf.push_back(2);str("appid");vdf.append("\1\0\0\200",4);vdf.push_back(1);str("exe");str(ymcc::media::utf8((data/L"game.exe").wstring()));
     for(unsigned i=0;i<400;++i){vdf.push_back(1);str("tag"+std::to_string(i));str("fixture");}vdf.append(3,char(8));
     const auto accountFile=data/L"userdata"/L"17"/L"config"/L"shortcuts.vdf";bytes(accountFile,vdf);
-    const auto oldSnapshot=ingress(snap,refresh),oldShortcut=ingress(shortRead,target);revoke();
+    const auto beforeUnscoped=calls;
+    check(rejected([&]{shortcut(ingress(shortRead,target));})&&calls==beforeUnscoped,"unscoped shortcut borrowed Ready at ingress");
+    const auto oldSnapshot=ingress(snap,refresh),oldShortcut=ingress(shortRead,scopedTarget());revoke();
     const auto previousCalls=calls;
     const bool staleSnapshotRefused=rejected([&]{mediaSnapshot(oldSnapshot);});
     const bool staleShortcutRefused=rejected([&]{shortcut(oldShortcut);});
@@ -148,7 +151,7 @@ int wmain(int argc,wchar_t** argv){try{
     check(rejected([&]{mediaSnapshot(pendingSnapshot);}),"pending snapshot borrowed next publication");
     const auto agedScope=json::array({snapshot.generation-1,snapshot.suspendSerial,snapshot.observedNotificationSequence});
     check(!ingress(snap,{{"view","refresh-v1"},{"powerScope",agedScope}}).contains("_nativeMediaReadPower"),"stale renderer hint was relabelled");
-    auto sameGeneration=ingress(shortRead,target);
+    auto sameGeneration=ingress(shortRead,scopedTarget());
     ++snapshot.observedNotificationSequence;++snapshot.publicationRevision;mirrors.revoke();
     check(rejected([&]{shortcut(sameGeneration);}),"new notification within same generation cannot authorize old VDF work");
     auto oldScan=ingress(snap,refresh);failRead=reads+35;
@@ -157,15 +160,15 @@ int wmain(int argc,wchar_t** argv){try{
     auto latest=mediaSnapshot(ingress(snap,refresh));
     check(latest.at("entries").size()==144,"fresh refresh lost rows");
     check(mediaSnapshot(ingress(snap,{{"wallpaperPlayback",false}})).at("entries").size()==144,"ordinary full snapshot stopped working");
-    auto oldVdf=ingress(shortRead,target);failRead=reads+27;
+    auto oldVdf=ingress(shortRead,scopedTarget());failRead=reads+27;
     check(rejected([&]{shortcut(oldVdf);})&&reads>=failRead,"revoked VDF/identity scan appeared complete");
     check(rejected([&]{shortcut(oldVdf);}),"retired VDF read revived after Ready");
-    auto sticky=ingress(shortRead,target);const auto stickyGeneration=snapshot.generation,stickyPublication=snapshot.publicationRevision;
+    auto sticky=ingress(shortRead,scopedTarget());const auto stickyGeneration=snapshot.generation,stickyPublication=snapshot.publicationRevision;
     mirrorOnly=true;failRead=reads+34;
     const bool stickyRejected=rejected([&]{shortcut(sticky);});mirrorOnly=false;
     check(stickyRejected&&reads>=failRead&&snapshot.generation==stickyGeneration&&snapshot.publicationRevision==stickyPublication,
         "active alias/identity check did not propagate sticky revocation with matching published facts");
-    const auto latestShortcut=shortcut(ingress(shortRead,target));
+    const auto latestShortcut=shortcut(ingress(shortRead,scopedTarget()));
     check(latestShortcut.at("shortcutAppId")=="2147483649"&&latestShortcut.at("accountId")=="17","fresh VDF lost confirmed row or active-account binding");
     const auto readBytes=[](const fs::path& path){std::ifstream file(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(file),{});};
     check(readBytes(index)==manifest&&readBytes(accountFile)==vdf,"read paths changed source bytes");

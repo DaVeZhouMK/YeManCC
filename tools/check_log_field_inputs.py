@@ -5,14 +5,21 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import zipfile
 
-from ai_log_reader import EXPORT_MANIFEST_NAME, ZIP_READ_ERRORS, _reader_manifest_export_operation, evidence_json_loads
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ai_log_reader import (EXPORT_MANIFEST_NAME, ZIP_READ_ERRORS, _reader_manifest_export_operation,
+                           evidence_json_loads, export_operation_record)
 from compare_display_field_snapshots import capture_time, compare as compare_display_snapshots, read_snapshot
+from log_lane_audit import NATIVE_DETAIL_ROOT_MEMBER, NATIVE_LOW_ROOT_MEMBER
 from measure_log_zip_delta import (FIELD_NATIVE_EVENTS, FOREGROUND_EVENTS, HOST_COST_EVENTS, STEAM_SLEEP_FACT_MEMBERS,
                                    TDP_RESUME_MEMBERS,
-                                   VIRTUAL_LOCAL_STAMP, VIRTUAL_PERIODIC_EVENTS,
-                                   fan_instance_identity_evidence, measure, measure_snapshot)
+                                   VIRTUAL_LOCAL_STAMP, VIRTUAL_PERIODIC_EVENTS, VerifiedZipChanged,
+                                   fan_instance_identity_evidence, measure, measure_snapshot, verified_zip_stream)
 
 SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 MANIFEST_LIMIT = 8 * 1024 * 1024
@@ -30,6 +37,8 @@ FIELD_LANE_MEMBERS = ('native-lifecycle.log', 'native-lifecycle.log.1', 'virtual
 FIELD_LIFECYCLE_MEMBERS = ('native-lifecycle.log', 'native-lifecycle.log.1',
                            'native-lifecycle.log.prev', 'native-lifecycle.log.previous')
 FIELD_DETAIL_MEMBERS = tuple('native-detail.log' + suffix for suffix in ('', '.1', '.prev', '.previous'))
+EXTRA_NATIVE_RECEIPT_MEMBER_LIMIT = 4
+FIELD_RECOVERY_MEMBERS = tuple('recovery-service.log' + suffix for suffix in ('', '.1', '.prev', '.previous'))
 TOPOLOGY_REQUEST_MODES = ('internal', 'external', 'clone', 'extend')
 FIELD_LEGACY_ROTATIONS = FIELD_LIFECYCLE_MEMBERS[2:] + tuple(
     base + suffix for base in ('virtual-gamepad.log', 'virtual-gamepad-samples.log')
@@ -89,29 +98,48 @@ def compare_reported_models(off, on):
 def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identity=False, cost_capture_window=None,
                            fan_receipt_window=None, virtual_local_window=None, topology_local_window=None,
                            rtss_local_window=None, include_tdp_resume=False, tdp_local_window=None,
-                           foreground_local_window=None):
+                           foreground_local_window=None, recovery_local_window=None):
     volumes = []
     rotation_selection = inventory_sources = None
     selections = [(FIELD_LANE_MEMBERS, False), (FIELD_RUNTIME_MEMBERS, True), (FIELD_LEGACY_ROTATIONS, False),
                   (FIELD_FAN_LIFECYCLE_MEMBERS + STEAM_SLEEP_FACT_MEMBERS, False)]
     if include_cold_return_identity:
-        selections.append((('virtual-adaptation.log',), False))
+        selections.append((('virtual-adaptation.log',) + FIELD_RECOVERY_MEMBERS[1:], False))
     if include_tdp_resume:
         selections.append((TDP_RESUME_MEMBERS, False))
     if any(window is not None for window in (foreground_local_window, topology_local_window, rtss_local_window)):
         selections.append((FIELD_DETAIL_MEMBERS[2:], False))
-    for selection, with_rotations in selections:
+    native_receipt_inventory = None
+    recovery_receipt_inventory = None
+    receipt_windows = topology_local_window is not None or rtss_local_window is not None
+    for index, (selection, with_rotations) in enumerate(selections):
         snapshot = measure_snapshot(path, selection, include_fan_runtime_rotations=with_rotations,
+                                    include_native_receipt_inventory=receipt_windows and index == 0,
+                                    include_recovery_receipt_inventory=recovery_local_window is not None and index == 0,
                                     include_field_inventory=True, cost_capture_window=cost_capture_window,
                                     fan_receipt_window=fan_receipt_window, virtual_local_window=virtual_local_window,
                                     topology_local_window=topology_local_window, rtss_local_window=rtss_local_window,
-                                    tdp_local_window=tdp_local_window, foreground_local_window=foreground_local_window)
+                                    tdp_local_window=tdp_local_window, foreground_local_window=foreground_local_window,
+                                    recovery_local_window=recovery_local_window)
         if snapshot['archiveSha256'] != expected_sha256:
             raise ValueError('field ZIP changed between identity and retained lane reads')
         volumes.extend(snapshot['members'])
         if inventory_sources is not None and inventory_sources != snapshot['exportMemberInventorySourcesV1']:
             raise ValueError('inconsistent inventory sources for the same field ZIP')
         inventory_sources = snapshot['exportMemberInventorySourcesV1']
+        if 'nativeReceiptMemberNamesV1' in snapshot:
+            extras = [name for name in snapshot['nativeReceiptMemberNamesV1']
+                      if name not in FIELD_LIFECYCLE_MEMBERS and name not in FIELD_DETAIL_MEMBERS]
+            selected = [name for name in extras if len(name) <= 120][:EXTRA_NATIVE_RECEIPT_MEMBER_LIMIT]
+            native_receipt_inventory = dict(selectedExtraMembers=selected, omittedExtraMemberCount=len(extras)-len(selected))
+            if selected:
+                selections.append((tuple(selected), False))
+        if 'recoveryReceiptMemberNamesV1' in snapshot:
+            extras = [name for name in snapshot['recoveryReceiptMemberNamesV1'] if name not in FIELD_RECOVERY_MEMBERS]
+            selected = [name for name in extras if len(name) <= 120][:EXTRA_NATIVE_RECEIPT_MEMBER_LIMIT]
+            recovery_receipt_inventory = dict(selectedExtraMembers=selected, omittedExtraMemberCount=len(extras)-len(selected))
+            if selected:
+                selections.append((tuple(selected), False))
         if with_rotations:
             rotation_selection = snapshot['fanRuntimeRotationSelectionV1']
     members = []
@@ -120,7 +148,7 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
                     'memberSha256', 'completeLines',
                     'unterminatedTailBytes', 'rowsByParseState', 'virtualGamepadFrequencyV1',
                     'virtualWriterEnvelopeRowsByStateV1', 'virtualSampleWrongLaneV1',
-                    'recoveryTargetVolumeV1', 'fanFaultEnvelopeVolumeV1', 'fanPowerBoundaryVolumeV1',
+                    'recoveryTargetVolumeV1', 'recoveryLocalWindowV1', 'fanFaultEnvelopeVolumeV1', 'fanPowerBoundaryVolumeV1',
                     'foregroundRefreshAttemptVolumeV1', 'foregroundLocalWindowV1', 'exportMemberPresenceV1', 'fanHeartbeatVolumeV1',
                     'fanTimeoutEvidenceVolumeV1', 'gpdMouseReturnReceiptVolumeV1', 'msiCostBudgetEvidence',
                     'inputHostCostCaptureWindowV1', 'fanHostReceiptWindowV1', 'virtualPeriodicLocalWindowV1',
@@ -168,7 +196,9 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
             instance['reportedMvidGuidBytesHex'] = evidence['reportedMvidGuidBytesHex'] if evidence else None
     return dict(zipSha256=expected_sha256, members=members,
                 fanHostInstanceIdentityV1=fan_identity,
-                fanRuntimeRotationSelectionV1=rotation_selection, exportMemberInventorySourcesV1=inventory_sources)
+                fanRuntimeRotationSelectionV1=rotation_selection, exportMemberInventorySourcesV1=inventory_sources,
+                **({'nativeReceiptMemberCoverageV1': native_receipt_inventory} if receipt_windows else {}),
+                **({'recoveryReceiptMemberCoverageV1': recovery_receipt_inventory} if recovery_receipt_inventory is not None else {}))
 
 
 def annotate_fan_startup_package_reference(lanes, receipt):
@@ -194,11 +224,30 @@ def annotate_fan_startup_package_reference(lanes, receipt):
                  'matches-receipt-reference' if observed.casefold() == expected.casefold() else
                  'differs-from-receipt-reference')
         group['packageReceiptMvidCheck'] = state
-        by_instance[(group['processId'], group['hostInstanceId'])] = state
+        # The detailed identity can confirm the tuple without showing that the
+        # always-on fault ledger preserved the new startup marker.
+        low_startup = [row for member in group['members']
+                       if re.fullmatch(r'fan-host-fault\.log(?:\.(?:[0-9]+|prev|previous))?', member['member'])
+                       for row in member['identityExamples'] if row['event'] == 'host.instance-started']
+        mvids = {row['reportedMvidGuidBytesHex'] for row in low_startup}
+        valid = mvids - {None}
+        low_state = ('not-observed-in-selected-fault-ledger' if not low_startup else
+                     'conflicting-low-frequency-startup-mvids' if len(valid) > 1 else
+                     'low-frequency-startup-marker-unqualified' if None in mvids else
+                     'unqualified-receipt-reference' if not qualified else
+                     'matches-receipt-reference' if next(iter(valid)).casefold() == expected.casefold() else
+                     'differs-from-receipt-reference')
+        group['lowFrequencyStartupMvidV1'] = dict(
+            state=low_state, examples=low_startup,
+            scope='host.instance-started in selected fault-ledger volumes for this exact reported Host instance. '
+                  'No detail-lane substitution, action-window occurrence, or field acceptance proof.')
+        by_instance[(group['processId'], group['hostInstanceId'])] = (state, low_state)
     for member in lanes['members']:
         for instance in member.get('fanHostReceiptWindowV1', {}).get('inWindowByInstance', []):
-            instance['packageReceiptMvidCheck'] = by_instance.get(
-                (instance['processId'], instance['hostInstanceId']), 'startup-identity-not-comparable')
+            state, low_state = by_instance.get((instance['processId'], instance['hostInstanceId']),
+                                               ('startup-identity-not-comparable', 'instance-not-in-identity-view'))
+            instance['packageReceiptMvidCheck'] = state
+            instance['lowFrequencyStartupMvidCheckV1'] = low_state
 
 
 def export_virtual_detail(lines):
@@ -357,17 +406,16 @@ def package_identity(package, receipt, *, require_recovery=False, native_markers
     expected_zip, expected_exe = receipt.get('zipSha256'), receipt.get('nativeSha256')
     if any(not isinstance(value, str) or not SHA256.fullmatch(value) for value in (expected_zip, expected_exe)):
         raise ValueError('invalid package receipt digest')
-    with package.open('rb') as stream:
-        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    observed_markers = dict.fromkeys(native_markers or (), False)
+    with verified_zip_stream(package) as (stream, digest):
         if digest != expected_zip.lower():
             raise ValueError('package ZIP does not match receipt')
-        stream.seek(0)
         with zipfile.ZipFile(stream) as archive:
             members = [m for m in archive.infolist() if m.filename.replace('\\', '/').casefold() == 'yemancc/yemancc.exe']
             if len(members) != 1 or members[0].is_dir():
                 raise ValueError('package EXE missing or ambiguous')
             with archive.open(members[0]) as exe:
-                native = native_digest_and_markers(exe, native_markers)
+                native = native_digest_and_markers(exe, observed_markers)
             for _, receipt_key, filename in FAN_PAYLOAD_IDENTITY:
                 if receipt_key not in receipt:
                     continue
@@ -398,7 +446,72 @@ def package_identity(package, receipt, *, require_recovery=False, native_markers
                     raise ValueError('package Recovery EXE lacks target identity field marker')
         if native != expected_exe.lower():
             raise ValueError('package EXE does not match receipt')
+    if native_markers is not None:
+        native_markers.update(observed_markers)
     return digest, native
+
+
+def packaged_marker_reference(package, receipt, verified_identity):
+    """Legacy receipt fallback, only for the exact registered ZIP and its embedded EXE."""
+    name = 'yemancc/native-build-identity.json'
+    try:
+        with verified_zip_stream(package) as (stream, digest):
+            if digest != verified_identity[0]:
+                return dict(state='packaged-marker-zip-changed')
+            with zipfile.ZipFile(stream) as z:
+                entries = [i for i in z.infolist() if i.filename.replace('\\', '/').casefold() == name]
+                if not entries:
+                    return dict(state='packaged-marker-sidecar-missing')
+                if len(entries) != 1 or entries[0].is_dir() or not 0 < entries[0].file_size <= 16_384:
+                    return dict(state='packaged-marker-sidecar-ambiguous-or-over-budget')
+                member = entries[0]
+                raw = z.read(member)
+        row = evidence_json_loads(raw.decode('utf-8-sig'))
+    except VerifiedZipChanged:
+        return dict(state='packaged-marker-zip-changed')
+    except (ValueError, RecursionError, NotImplementedError, *ZIP_READ_ERRORS):
+        return dict(state='packaged-marker-sidecar-unreadable')
+    source = dict(member=member.filename, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    if not isinstance(row, dict) or row.get('schema') != 'ymcc.native-build-identity.v1':
+        return dict(state='packaged-marker-sidecar-schema-invalid', source=source)
+    build, native = row.get('nativeBuildId'), row.get('nativeSha256')
+    if (not isinstance(build, str) or not SHA256.fullmatch(build) or
+            not isinstance(native, str) or not SHA256.fullmatch(native) or native.lower() != verified_identity[1]):
+        return dict(state='packaged-marker-sidecar-identity-unqualified', source=source)
+    marker = NATIVE_BUILD_MARKER + build.lower()
+    hits = {marker: False}
+    if package_identity(package, receipt, native_markers=hits) != verified_identity or not hits[marker]:
+        return dict(state='packaged-marker-not-verified-in-exe', source=source)
+    return dict(state='verified-package-sidecar-and-embedded-exe', source=source, marker=marker)
+
+
+def checked_high_frequency_package(package, receipt, require_running_build, *, extra_markers=None, require_recovery=False):
+    """The package's running reference is independent of the high-frequency arm label."""
+    markers = dict(extra_markers or {})
+    reference = None
+    if require_running_build and 'nativeBuildId' in receipt:
+        build = receipt['nativeBuildId']
+        if not isinstance(build, str) or not SHA256.fullmatch(build):
+            raise ValueError('invalid declared Native build marker')
+        marker = NATIVE_BUILD_MARKER + build.lower()
+        markers[marker] = False
+    else:
+        marker = None
+    package_sha, native = package_identity(package, receipt, native_markers=markers, require_recovery=require_recovery)
+    if marker is not None:
+        if not markers[marker]:
+            raise ValueError('declared Native build marker is not present in the package EXE')
+        reference = dict(state='verified-receipt-and-embedded-exe', marker=marker)
+    elif require_running_build:
+        reference = packaged_marker_reference(package, receipt, (package_sha, native))
+        marker = reference.get('marker')
+        if marker is None:
+            raise ValueError('no verifiable running marker for the registered package: ' + reference['state'])
+    return package_sha, native, marker, reference, {name: markers[name] for name in (extra_markers or {})}
+
+
+def running_marker_gate(export):
+    return export.get('runningNativeBuildV1', {}).get('state') == 'matching-same-writer-executing-marker'
 
 
 def export_local_clock(lines):
@@ -425,8 +538,10 @@ def export_local_window_check(export, window):
                  'window-end-beyond-export-stamp-second'
                  if window[1] - datetime.fromisoformat(clock['timeLocal']) > timedelta(seconds=1)
                  else 'no-late-end-warning')
-    return dict(state=state, exportClock=clock, startLocal=window[0].isoformat(timespec='milliseconds'),
-                endLocalExclusive=window[1].isoformat(timespec='milliseconds'), endState=end_state,
+    def stamp(value):
+        return value.isoformat(timespec='microseconds' if value.microsecond % 1000 else 'milliseconds')
+    return dict(state=state, exportClock=clock, startLocal=stamp(window[0]),
+                endLocalExclusive=stamp(window[1]), endState=end_state,
                 scope='Device-local manifest stamp, seconds precision. Advisory only; not ZIP completion or coverage.')
 
 
@@ -439,12 +554,55 @@ def read_native_digest(lines):
     return dict(state='native-digest-reported', reportedNativeSha256=fields[0].lower())
 
 
-def log_identity(path, expected):
+RUNNING_NATIVE_AVAILABILITY = 'log-export-availability.json'
+RUNNING_NATIVE_SCOPE = 'executing-main-compiled-marker-at-export;not-disk-identity-or-historical-writers'
+NATIVE_BUILD_MARKER = 'YMCC-NATIVE-BUILD:v1:'
+
+
+def running_native_observation(archive, operation, expected_marker):
+    """Match the producer's executing-marker claim, never OS image or input behavior."""
+    result = dict(state='availability-missing', wholeLoadedImageProven=False, fieldBehaviorProven=False)
+    entries = [m for m in archive.infolist() if m.filename.casefold() == RUNNING_NATIVE_AVAILABILITY]
+    if not entries:
+        return result
+    if len(entries) != 1 or entries[0].filename != RUNNING_NATIVE_AVAILABILITY:
+        return dict(result, state='availability-member-ambiguous-or-noncanonical')
+    member = entries[0]
+    if not 0 < member.file_size <= MANIFEST_LIMIT:
+        return dict(result, state='availability-byte-budget-or-empty')
+    try:
+        raw = archive.read(member)
+        data = evidence_json_loads(raw.decode('utf-8-sig'))
+    except (ValueError, RecursionError, NotImplementedError, *ZIP_READ_ERRORS):
+        return dict(result, state='availability-unreadable')
+    result['source'] = dict(member=member.filename, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    avail_op = export_operation_record(data)
+    if avail_op['state'] != 'reported-process-operation' or avail_op['reported'] != operation:
+        return dict(result, state='availability-export-operation-unqualified-or-conflict')
+    report = data.get('runningNativeBuild')
+    if not isinstance(report, dict):
+        return dict(result, state='running-build-report-missing-or-invalid')
+    if type(report.get('schemaVersion')) is not int or report['schemaVersion'] != 1 or (
+            report.get('evidenceScope') != RUNNING_NATIVE_SCOPE):
+        return dict(result, state='running-build-report-unsupported')
+    if type(report.get('writerPid')) is not int or any(report.get(k) != operation[k] for k in (
+            'writerPid', 'writerProcessCreation100ns')):
+        return dict(result, state='running-build-writer-conflict')
+    if report.get('markerKnown') is not True:
+        return dict(result, state='running-marker-unknown')
+    marker = report.get('compiledMarker')
+    if not isinstance(marker, str) or not re.fullmatch(re.escape(NATIVE_BUILD_MARKER) + '[0-9a-f]{64}', marker):
+        return dict(result, state='running-marker-invalid')
+    state = ('same-writer-executing-marker-reported' if expected_marker is None else
+             'matching-same-writer-executing-marker' if marker == expected_marker else 'running-marker-mismatch')
+    return dict(result, state=state, reportedCompiledMarker=marker)
+
+
+def log_identity(path, expected, *, expected_running_marker=None, inspect_disk_mismatch=False):
     result = dict(state='unreadable')
     try:
-        with path.open('rb') as stream:
-            result['zipSha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
-            stream.seek(0)
+        with verified_zip_stream(path) as (stream, sha):
+            result['zipSha256'] = sha
             with zipfile.ZipFile(stream) as archive:
                 members = [m for m in archive.infolist() if m.filename == EXPORT_MANIFEST_NAME]
                 if len(members) != 1:
@@ -465,19 +623,33 @@ def log_identity(path, expected):
                 if native['state'] != 'native-digest-reported':
                     return dict(result, **native)
                 result['reportedNativeSha256'] = native['reportedNativeSha256']
-                if result['reportedNativeSha256'] != expected:
-                    return dict(result, state='native-digest-mismatch')
                 index_entry = {'bytes': result['manifestBytes'], 'sha256': result['manifestSha256']}
+                if result['reportedNativeSha256'] != expected:
+                    if inspect_disk_mismatch and expected_running_marker is not None:
+                        state, operation = _reader_manifest_export_operation(archive, index_entry, require_index_entry=True)
+                        running = (running_native_observation(archive, operation, expected_running_marker)
+                                   if operation is not None else dict(state='writer-unqualified'))
+                        result['diskMismatchRunningContextV1'] = dict(writerState=state, observation=running,
+                            qualifyingBuildProven=False)
+                    return dict(result, state='native-digest-mismatch')
                 state, operation = _reader_manifest_export_operation(archive, index_entry, require_index_entry=True)
                 result['writerState'] = state
                 if operation is None:
                     return dict(result, state='matching-digest-writer-unqualified')
+                if expected_running_marker is not None:
+                    result['runningNativeBuildV1'] = running_native_observation(
+                        archive, operation, expected_running_marker)
                 return dict(result, state='matching-export-time-disk-exe',
                             writerPid=operation['writerPid'],
                             writerProcessCreation100ns=operation['writerProcessCreation100ns'],
                             exportOperationId=operation['id'], exportOrdinal=operation['ordinal'],
                             exportStartedTickMs=operation['startedTickMs'])
+    except VerifiedZipChanged:
+        return dict(state='archive-changed-during-identity', zipSha256=None,
+                    initialZipSha256=result.get('zipSha256'))
     except (UnicodeError, NotImplementedError) + ZIP_READ_ERRORS:
+        result.pop('runningNativeBuildV1', None)
+        result.pop('diskMismatchRunningContextV1', None)
         return result
 
 
@@ -643,11 +815,14 @@ def action_window_comparison(off, on):
 
 def virtual_gate_window_evidence(export, window, label, admitted):
     timeline = export.get('exportGateTimelineV1', {})
-    lower, upper = (bound.isoformat(timespec='milliseconds') for bound in window)
+    start, end = window
+    lower, upper = (bound.isoformat(timespec='microseconds' if bound.microsecond % 1000 else 'milliseconds')
+                    for bound in window)
     rows = timeline.get('observations', [])
-    ordered = all(a['timeLocal'] < b['timeLocal'] for a, b in zip(rows, rows[1:]))
-    baseline = next((row for row in reversed(rows) if row['timeLocal'] < lower), None) if ordered else None
-    inside = [row for row in rows if lower <= row['timeLocal'] < upper]
+    stamped = [(datetime.fromisoformat(row['timeLocal']), row) for row in rows]
+    ordered = all(a[0] < b[0] for a, b in zip(stamped, stamped[1:]))
+    baseline = next((row for stamp, row in reversed(stamped) if stamp < start), None) if ordered else None
+    inside = [row for stamp, row in stamped if start <= stamp < end]
     clock = export.get('exportLocalClockV1', {})
     after_stamp = [row for row in rows if row['timeLocal'][:19] > clock['timeLocal']
                    ] if clock.get('state') == 'reported' else []
@@ -725,11 +900,11 @@ def inventory_coverage_warnings(inventory):
 
 
 def receipt_window_evidence(lanes, archive_sha, window, admitted, view_key, scope, *, export_clock_check=None):
-    members = [m for m in lanes['members'] if m['member'] in FIELD_LIFECYCLE_MEMBERS]
+    members = [m for m in lanes['members'] if NATIVE_LOW_ROOT_MEMBER.fullmatch(m['member'])]
     coverage = [dict(**receipt_member_coverage(m), receiptRowsByState=m.get(view_key, {}).get('rowsByState', {}))
                 for m in members]
     detail = [dict(**receipt_member_coverage(m), receiptRowsByState=m.get(view_key, {}).get('rowsByState', {}))
-              for m in lanes['members'] if m['member'] in FIELD_DETAIL_MEMBERS]
+              for m in lanes['members'] if NATIVE_DETAIL_ROOT_MEMBER.fullmatch(m['member'])]
     possible_detail_states = ('in-window-qualified', 'in-window-unqualified', 'local-time-unqualified',
                               'unresolved-writer-possible-window')
     candidates = sum(m['receiptRowsByState'].get('in-window-qualified', 0) for m in coverage)
@@ -743,6 +918,9 @@ def receipt_window_evidence(lanes, archive_sha, window, admitted, view_key, scop
     inventory = lanes['exportMemberInventorySourcesV1']
     inventory_warnings = inventory_coverage_warnings(inventory)
     blockers = []
+    extra = lanes.get('nativeReceiptMemberCoverageV1') or {}
+    if extra.get('omittedExtraMemberCount'):
+        blockers.append(dict(kind='native-receipt-member-budget-exceeded', members=extra['omittedExtraMemberCount']))
     if not admitted:
         blockers.append(dict(kind='field-export-not-admitted'))
     if export_clock_check is not None:
@@ -884,12 +1062,29 @@ def rtss_snapshot_evidence(files, window, action_window=None):
             right[0].replace(tzinfo=None), right[1]) < (window[1], 0):
         warnings.append('snapshots-do-not-bracket-window')
     first = last = None
+    selection = 'before-or-timing-unqualified'
     if not warnings and len(before) == 1 and before[0]['identityState'] == 'reported':
         chosen = before[0]
         first = (chosen['pid'], chosen['processCreated'])
-        if len(after) == 1 and after[0]['identityState'] == 'reported' and after[0]['sessionId'] == chosen['sessionId']:
+        exact = sum(row == chosen for row in after)
+        same_pid = [row for row in after if row['pid'] == chosen['pid']]
+        if exact > 1:
+            selection = 'duplicate-before-identity-rows'
+        elif len(same_pid) > 1:
+            selection = 'conflicting-before-pid-rows'
+        elif exact == 1:
+            # Other named processes do not invalidate a positive match of the original.
+            last = first
+            selection = 'same-before-identity-observed'
+        elif any(row['identityState'] == 'creation-time-unavailable' for row in same_pid):
+            selection = 'same-pid-birth-unavailable'
+        elif len(after) == 1 and after[0]['identityState'] == 'reported' and after[0]['sessionId'] == chosen['sessionId']:
             last = (after[0]['pid'], after[0]['processCreated'])
-    evidence.update(warnings=warnings, selectedBefore=first is not None, selectedAfter=last is not None, scope=scope)
+            selection = 'single-other-reported-identity'
+        else:
+            selection = 'no-comparable-after-identity'
+    evidence.update(warnings=warnings, selectedBefore=first is not None, selectedAfter=last is not None,
+                    afterIdentitySelectionV1=selection, scope=scope)
     return evidence, first, last
 
 
@@ -935,6 +1130,39 @@ def rtss_window_evidence(lanes, archive_sha, window, admitted, observed_target=N
     else:
         comparison['state'] = 'not-in-returned-targets'
     return result
+
+
+def rtss_collection_decision(view, snapshots=None):
+    """Choose the missing low-frequency evidence, not an exit/restart verdict."""
+    result = dict(highFrequency='keep-off', processExitProven=False, restartProven=False, pageOutcomeProven=False,
+                  scope='Retained handler receipt and independent target observations are separate; no repeat action is requested.')
+    selected = view['selectedRetainedReceipt']
+    match = view.get('operatorTargetComparisonV1', {}).get('state', 'operator-target-unreported')
+    observed = view.get('operatorBeforeAfterIdentityV1', {}).get('state', 'after-identity-unqualified-or-unreported')
+    if selected is None:
+        state = ('collect-qualified-rtss-build' if view['state'] == 'diagnostic-only-not-admitted'
+                 else 'review-low-frequency-receipt-selection')
+    else:
+        stage = selected['stage']
+        result.update(receiptStage=stage, receiptLocation=selected['location'],
+                      operatorTargetComparisonState=match, operatorAfterIdentityState=observed)
+        if view.get('operatorExitConsistencyV1'):
+            state = 'review-same-instance-conflict-before-any-repeat'
+        elif stage.startswith('handler-not-confirmed-'):
+            state = 'review-existing-low-frequency-handler-failure-and-page-result'
+        elif stage == 'handler-confirmed-already-stopped':
+            state = 'review-already-stopped-and-independent-page-result'
+        elif match == 'no-match-in-truncated-targets':
+            state = 'review-truncated-target-receipt-without-excluding-original'
+        elif match != 'matches-retained-target':
+            state = 'resolve-receipt-target-identity-without-detail'
+        elif observed in ('same-pid-different-birth-reported','different-pid-reported'):
+            state = 'review-different-observed-identity-without-assuming-restart'
+        else:
+            state = 'collect-independent-after-process-and-page-observation'
+    if snapshots is not None:
+        result['snapshotAfterSelectionV1'] = snapshots.get('afterIdentitySelectionV1', 'not-qualified')
+    return dict(result, state=state)
 
 
 def virtual_low_frequency_placement(members):
@@ -1140,14 +1368,76 @@ def topology_snapshot_evidence(files, window, action_window):
     return dict(result, state=state, warnings=warnings, comparison=comparison)
 
 
+def topology_receipt_snapshot_boundary(receipt, snapshots):
+    """Route review, without claiming these are the same request or a readback."""
+    selected = receipt['selectedRetainedReceipt']
+    comparison = snapshots.get('comparison', {})
+    views = {name: comparison.get(name, {}).get('state', 'not-reported') for name in ('desktop', 'activePaths')}
+    mode_state = receipt.get('operatorModeComparisonV1', {}).get('state', 'operator-mode-not-reported')
+    result = dict(receiptSelectionState=receipt['state'], snapshotState=snapshots['state'],
+                  operatorModeState=mode_state, independentViewStates=views, physicalTopologyProven=False,
+                  sameRequestProven=False,
+                  scope='Receipt and independent snapshot comparison only; no attribution or named readback.')
+    if selected is None:
+        return dict(result, state='review-retained-receipt-selection')
+    stage = selected['stage']
+    result.update(receiptStage=stage, receiptLocation=selected['location'], osResult=selected['osResult'])
+    if mode_state == 'receipt-mode-conflict':
+        state = 'review-operator-and-receipt-mode-conflict'
+    elif stage != 'os-accepted-no-readback':
+        state = {'invalid-request': 'review-invalid-request',
+                 'power-refused-before-submit': 'review-power-refusal-before-os',
+                 'receipt-retired-after-submit': 'review-retired-receipt-with-os-call',
+                 'os-rejected': 'review-os-rejection'}[stage]
+    elif snapshots['state'] != 'comparable-snapshots-bracket-reported-window':
+        state = 'os-accepted-independent-snapshots-not-qualified'
+    elif mode_state != 'matches-operator-mode':
+        state = 'os-accepted-operator-mode-not-matched'
+    elif 'changed-reported-observation' in views.values():
+        state = 'os-accepted-independent-change-reported'
+    else:
+        state = 'os-accepted-no-independent-change-observed'
+    return dict(result, state=state)
+
+
+def topology_collection_decision(view, boundary):
+    selected = view['selectedRetainedReceipt']
+    result = dict(highFrequency='keep-off', physicalTopologyProven=False, pageOutcomeProven=False)
+    if selected is None:
+        state = ('collect-qualified-topology-build' if view['state'] == 'diagnostic-only-not-admitted'
+                 else 'review-low-frequency-receipt-selection')
+    else:
+        stage = selected['stage']
+        result.update(receiptStage=stage, receiptLocation=selected['location'])
+        mode = view.get('operatorModeComparisonV1', {}).get('state')
+        if mode == 'receipt-mode-conflict':
+            state = 'review-operator-and-receipt-mode-conflict'
+        elif stage != 'os-accepted-no-readback':
+            state = 'review-existing-low-frequency-topology-terminal'
+        elif mode != 'matches-operator-mode':
+            state = 'collect-reported-requested-topology-mode'
+        elif boundary and boundary['state'] in ('os-accepted-independent-change-reported',
+                                                'os-accepted-no-independent-change-observed'):
+            state = 'review-independent-screen-and-page-result'
+        else:
+            state = 'collect-independent-screen-and-page-observations'
+    return dict(result, state=state)
+
+
 def check_win5_single(package, receipt, field_zip, label, *, include_retained_lanes=False, cost_capture_window=None,
                       fan_receipt_window=None, virtual_local_window=None, topology_local_window=None,
                       rtss_local_window=None, topology_expected_mode=None, rtss_observed_target=None,
                       rtss_observed_after=None, rtss_snapshots=None, rtss_action_window=None, topology_snapshots=None,
                       topology_action_window=None, include_tdp_resume=False, tdp_local_window=None,
-                      foreground_local_window=None):
-    if label not in ('off', 'on'):
+                      foreground_local_window=None, require_running_build=False):
+    low_only = label is None
+    if not low_only and label not in ('off', 'on'):
         raise ValueError('invalid Win5 field label')
+    if low_only and (not include_retained_lanes or
+                     sum(w is not None for w in (topology_local_window, rtss_local_window)) != 1 or
+                     any(w is not None for w in (cost_capture_window, fan_receipt_window, virtual_local_window,
+                                                 tdp_local_window, foreground_local_window)) or include_tdp_resume):
+        raise ValueError('low-frequency single review requires one topology or RTSS window, and no special lanes')
     if foreground_local_window is not None and not include_retained_lanes:
         raise ValueError('--foreground-local-window requires --retained-lane-evidence')
     if include_tdp_resume and not include_retained_lanes:
@@ -1184,17 +1474,45 @@ def check_win5_single(package, receipt, field_zip, label, *, include_retained_la
     receipt_markers = {name: False for name, window in (
         ('display-topology-request-result', topology_local_window), ('rtss-stop-request-result', rtss_local_window))
         if window is not None}
-    package_sha, native = package_identity(package, receipt, native_markers=receipt_markers)
-    export = log_identity(field_zip, native)
-    timeline_compatible = qualify_win5_arm(export, label)
-    admitted = (export['state'] == 'matching-export-time-disk-exe' and timeline_compatible and
-                export['exportVirtualDetailLabelCheck'] == 'matches-label')
+    expected_marker = None
+    if low_only:
+        build_id = receipt.get('nativeBuildId')
+        if not isinstance(build_id, str) or not SHA256.fullmatch(build_id):
+            raise ValueError('low-frequency single review requires a declared Native build marker')
+        expected_marker = NATIVE_BUILD_MARKER + build_id.lower()
+    if low_only:
+        package_markers = dict(receipt_markers, **{expected_marker: False})
+        package_sha, native = package_identity(package, receipt, native_markers=package_markers)
+        receipt_markers = {name: package_markers[name] for name in receipt_markers}
+        if not all(package_markers.values()):
+            raise ValueError('low-frequency review requires the build and selected receipt markers in the package EXE')
+        marker_reference = None
+    else:
+        package_sha, native, expected_marker, marker_reference, receipt_markers = checked_high_frequency_package(
+            package, receipt, require_running_build, extra_markers=receipt_markers)
+    export = log_identity(field_zip, native, expected_running_marker=expected_marker)
+    if low_only:
+        timeline_compatible = None
+        admitted = (export['state'] == 'matching-export-time-disk-exe' and
+                    running_marker_gate(export))
+    else:
+        timeline_compatible = qualify_win5_arm(export, label)
+        admitted = (export['state'] == 'matching-export-time-disk-exe' and timeline_compatible and
+                    export['exportVirtualDetailLabelCheck'] == 'matches-label' and
+                    (not require_running_build or running_marker_gate(export)))
     result = dict(schemaVersion=1, state='candidate-win5-single-export' if admitted else 'not-admitted',
                   packageSha256=package_sha, expectedNativeSha256=native, labeledHigh=label,
                   fieldExport=export, timelineCompatibleWithAdmission=timeline_compatible,
                   fanPayloadDiskComparisonV1=compare_fan_payload_identity(export, receipt),
                   scope='One operator-labeled export only. Disk digests and export-time readings are not loaded-code '
                         'or interval evidence. No pair, delta, field acceptance, live frequency or savings inference.')
+    if marker_reference is not None:
+        result['runningBuildGateV1'] = dict(packageReference=marker_reference, sameWriterMarkerMatches=running_marker_gate(export))
+    if low_only:
+        result.update(state='candidate-win5-low-frequency-export' if admitted else 'not-admitted',
+                      scope='Single low-frequency receipt review requires matching disk EXE and same-writer running marker; '
+                            'independent of detailed logging, not physical effect or field acceptance.',
+                      highFrequencyLabelRequired=False)
     if virtual_local_window is not None:
         result['virtualGateLocalWindowV1'] = virtual_gate_window_evidence(export, virtual_local_window, label, admitted)
     local_windows = dict(virtual=virtual_local_window, topology=topology_local_window, rtss=rtss_local_window,
@@ -1226,6 +1544,8 @@ def check_win5_single(package, receipt, field_zip, label, *, include_retained_la
                 result['retainedLaneEvidenceV1'], export['zipSha256'], rtss_local_window, admitted,
                 rtss_observed_target, rtss_observed_after,
                 export_clock_check=result['exportLocalWindowChecksV1']['rtss'])
+            view = result['rtssStopLocalWindowV1']
+            view['nextEvidenceDecisionV1'] = rtss_collection_decision(view, snapshot_review)
     if receipt_markers:
         result['packageNativeReceiptMarkersV1'] = dict(
             nativeSha256=native,
@@ -1237,6 +1557,13 @@ def check_win5_single(package, receipt, field_zip, label, *, include_retained_la
     if topology_snapshots is not None:
         result['displayTopologySnapshotEvidenceV1'] = topology_snapshot_evidence(
             topology_snapshots, topology_local_window, topology_action_window)
+        if 'displayTopologyLocalWindowV1' in result:
+            result['displayTopologyReceiptSnapshotBoundaryV1'] = topology_receipt_snapshot_boundary(
+                result['displayTopologyLocalWindowV1'], result['displayTopologySnapshotEvidenceV1'])
+    if 'displayTopologyLocalWindowV1' in result:
+        view = result['displayTopologyLocalWindowV1']
+        view['nextEvidenceDecisionV1'] = topology_collection_decision(
+            view, result.get('displayTopologyReceiptSnapshotBoundaryV1'))
     return result
 
 
@@ -1247,10 +1574,21 @@ def virtual_pair_optimization_review(report):
     observations = report.get('virtualPairPeriodicObservationsV1')
     if report['state'] != 'candidate-pair':
         blockers.append('package-or-export-pair-not-admitted')
+    running_gate = report.get('runningBuildGateV1')
+    if running_gate is None:
+        blockers.append('running-build-verification-not-requested')
+    else:
+        for label in ('off', 'on'):
+            if running_gate.get(f'{label}SameWriterMarkerMatches') is not True:
+                blockers.append(f'{label}:running-build-not-verified')
     if checks is None:
         blockers.append('virtual-local-windows-not-supplied')
     else:
         blockers.extend(checks['warnings'])
+    # UTC action windows feed the InputHost/Fan scans and can warn even if
+    # the local virtual-wall windows look equal and non-overlapping.
+    action_comparison = report.get('retainedPairActionWindowsV1', {}).get('comparison', {})
+    blockers.extend(action_comparison.get('warnings', ()))
     if observations is not None:
         blockers.extend(observations['warnings'])
         event_names = {}
@@ -1295,14 +1633,80 @@ def virtual_pair_optimization_review(report):
                 lowFrequencyEventLaneComparisonV1=low_frequency_comparison,
                 manualReview=['same-device-and-comparable-workload', 'independent-low-frequency-action-results',
                               'retention-pressure-and-savings-measurement'],
-                scope='Virtual lanes only. Export copy and buffer observations are not attributed to the action window. '
+                scope='Virtual lanes only. Both arms require the package marker from their export writer to clear '
+                      'this review; unverified pairs may still have diagnostic comparisons. '
+                      'Export copy and buffer observations are not attributed to the action window. '
                       'A clear checklist does not establish complete history, '
                       'justify a sampling or encoding change, or substitute for field acceptance.')
 
 
+def fan_startup_pair_evidence(report):
+    """Keep the Fan startup/low-lane checks separate from generic pair admission."""
+    blockers, arms = [], {}
+    if report['state'] != 'candidate-pair':
+        blockers.append('package-or-export-pair-not-admitted')
+    windows = report.get('retainedPairActionWindowsV1')
+    if windows is None:
+        blockers.append('fan-operator-action-windows-not-reviewed')
+    else:
+        blockers.extend(windows['comparison']['warnings'])
+    running_gate = report.get('runningBuildGateV1') or {}
+    lanes = report.get('retainedLaneEvidenceV1') or {}
+    for label in ('off', 'on'):
+        if running_gate.get(f'{label}SameWriterMarkerMatches') is not True:
+            blockers.append(f'{label}:native-running-build-not-verified')
+        native = report['fanExportReadingsV1'][label]['state']
+        flag = report['fanHostFlagExportReadingsV1'][label]['state']
+        # Export-time observations only: neither of these reads the Host's live gate.
+        flag_label = {'missing': 'off', 'empty': 'off', 'legacy-one': 'on', 'enabled-token': 'on'}.get(flag)
+        if native != label:
+            blockers.append(f'{label}:native-fan-export-reading-not-matched')
+        if flag_label != label:
+            blockers.append(f'{label}:fan-host-flag-export-reading-not-matched')
+        disk = {name: row['state'] for name, row in report['fanPayloadDiskComparisonV1'][label].items()}
+        for name, state in disk.items():
+            if state != 'matches':
+                blockers.append(f'{label}:{name}:disk-payload-{state}')
+        clock = (windows or {}).get(label, {}).get('deviceLocalExportClockV1')
+        if clock is not None and (clock['state'] == 'window-start-after-export-stamp' or
+                                  clock['endState'] == 'window-end-beyond-export-stamp-second'):
+            blockers.append(f'{label}:fan-action-window-conflicts-with-export-stamp')
+        lane = lanes.get(label, {})
+        identities = lane.get('fanHostInstanceIdentityV1', {})
+        if identities.get('packageReceiptReferenceV1', {}).get('state') != 'receipt-reference':
+            blockers.append(f'{label}:host-startup-reference-not-qualified')
+        lookup = {(x['processId'], x['hostInstanceId']): x for x in identities.get('groups', ())}
+        observed = set()
+        for member in lane.get('members', ()):
+            view = member.get('fanHostReceiptWindowV1', {})
+            observed.update((x['processId'], x['hostInstanceId']) for x in view.get('inWindowByInstance', ()))
+            if view.get('inWindowRowsBeyondInstanceLimit'):
+                blockers.append(f"{label}:in-window-instance-limit:{member['member']}")
+        if not observed:
+            blockers.append(f'{label}:no-qualified-host-instance-observed-in-window')
+        summaries = []
+        for pid, instance in sorted(observed):
+            group = lookup.get((pid, instance), {})
+            all_lanes = group.get('packageReceiptMvidCheck', 'instance-not-in-identity-view')
+            low = group.get('lowFrequencyStartupMvidV1', {}).get('state', 'instance-not-in-identity-view')
+            summaries.append(dict(processId=pid, hostInstanceId=instance, retainedStartupState=all_lanes,
+                                  faultLedgerStartupState=low))
+        if any(x['retainedStartupState'] != 'matches-receipt-reference' for x in summaries):
+            blockers.append(f'{label}:observed-host-startup-identity-not-matched')
+        if any(x['faultLedgerStartupState'] != 'matches-receipt-reference' for x in summaries):
+            blockers.append(f'{label}:observed-host-fault-ledger-startup-not-matched')
+        arms[label] = dict(nativeFanExportReading=native, flagFileExportReading=flag,
+                           diskPayloadStates=disk, deviceLocalExportClockV1=clock,
+                           retainedInstancesObservedInWindow=summaries)
+    return dict(state='fan-startup-review-required' if blockers else 'retained-fan-startup-checklist-clear',
+                blockers=blockers, arms=arms, optimizationJustified=False, continuousGateProven=False,
+                scope='Separate arm checks only. The Host instance occurs in the operator window; its startup row need not. '
+                      'No workload equivalence, continuous gate, complete retention, field acceptance, or cost inference.')
+
+
 def check_pair(package, receipt, high_off, high_on, *, include_retained_lanes=False,
                off_action_window=None, on_action_window=None, off_virtual_local_window=None, on_virtual_local_window=None,
-               action_windows_with_offsets=None):
+               action_windows_with_offsets=None, require_running_build=False):
     has_windows = off_action_window is not None or on_action_window is not None
     if has_windows and (not include_retained_lanes or off_action_window is None or on_action_window is None):
         raise ValueError('pair action windows require both arm windows and --retained-lane-evidence')
@@ -1313,8 +1717,9 @@ def check_pair(package, receipt, high_off, high_on, *, include_retained_lanes=Fa
     if ((off_virtual_local_window is not None or on_virtual_local_window is not None) and
             (not include_retained_lanes or off_virtual_local_window is None or on_virtual_local_window is None)):
         raise ValueError('pair virtual local windows require both arm windows and --retained-lane-evidence')
-    package_sha, native = package_identity(package, receipt)
-    off, on = (log_identity(path, native) for path in (high_off, high_on))
+    package_sha, native, marker, marker_reference, _ = checked_high_frequency_package(
+        package, receipt, require_running_build)
+    off, on = (log_identity(path, native, expected_running_marker=marker) for path in (high_off, high_on))
     matching = all(row['state'] == 'matching-export-time-disk-exe' for row in (off, on))
     duplicate = bool(off.get('zipSha256')) and off.get('zipSha256') == on.get('zipSha256')
     key = ('writerPid', 'writerProcessCreation100ns', 'exportOperationId')
@@ -1324,7 +1729,8 @@ def check_pair(package, receipt, high_off, high_on, *, include_retained_lanes=Fa
     timeline_consistent = all(timeline_compatible)
     model_comparison = compare_reported_models(off, on)
     admitted = (matching and settings_match and timeline_consistent and not (duplicate or repeated_operation) and
-                model_comparison['state'] != 'reported-model-conflict')
+                model_comparison['state'] != 'reported-model-conflict' and
+                (not require_running_build or all(map(running_marker_gate, (off, on)))))
     result = dict(schemaVersion=3, state='candidate-pair' if admitted else 'not-admitted',
                 packageSha256=package_sha, expectedNativeSha256=native, sameZipBytes=duplicate,
                 sameReportedExportOperation=repeated_operation, timelineCompatibleWithAdmission=timeline_consistent,
@@ -1338,6 +1744,10 @@ def check_pair(package, receipt, high_off, high_on, *, include_retained_lanes=Fa
                                                 on=compare_fan_payload_identity(on, receipt),
                                                 scope='Package bytes versus export-time disk observations only; no loaded-module, interval or Fan lane acceptance proof.'),
                 scope='Binds reported writer, export-time disk digest and virtual-detail readings to operator labels. Timeline order is recorded order, not absolute time; readings and timeline are non-atomic, and retained history may be incomplete. No proof of loaded code, interval-wide switch state, distinct sessions, or lane acceptance.')
+    if marker_reference is not None:
+        result['runningBuildGateV1'] = dict(packageReference=marker_reference,
+                                            offSameWriterMarkerMatches=running_marker_gate(off),
+                                            onSameWriterMarkerMatches=running_marker_gate(on))
     if off_virtual_local_window is not None:
         gate = result['virtualGateLocalWindowV1'] = dict(
             off=virtual_gate_window_evidence(off, off_virtual_local_window, 'off', admitted),
@@ -1411,8 +1821,16 @@ def check_pair(package, receipt, high_off, high_on, *, include_retained_lanes=Fa
                 scope='Operator-supplied per-arm bounds applied separately to InputHost capture points and Fan receipt times. '
                       'No clock calibration, matching scenario, continuous coverage, event rate or savings inferred. '
                       'Top-level member comparisons and deltas are still whole-retention views.')
+            if action_windows_with_offsets is not None:
+                for label, export, bounds in zip(('off','on'), (off,on), action_windows_with_offsets, strict=True):
+                    stamps = tuple(datetime.fromisoformat(bound) for bound in bounds)
+                    if stamps[0].utcoffset() == stamps[1].utcoffset():
+                        result['retainedPairActionWindowsV1'][label]['deviceLocalExportClockV1'] = export_local_window_check(
+                            export, tuple(stamp.replace(tzinfo=None) for stamp in stamps))
     if include_retained_lanes:
         result['virtualPairOptimizationReviewV1'] = virtual_pair_optimization_review(result)
+        if 'expectedFanHostMvidGuidBytesHexV1' in receipt:
+            result['fanStartupPairEvidenceV1'] = fan_startup_pair_evidence(result)
     return result
 
 
@@ -1437,10 +1855,81 @@ def cold_return_adaptation_matches(members):
                       'completeness, physical return, or game input proven. Recovery service is not joined to a request.')
 
 
-def check_recovery_field(package, receipt, field_zip, *, include_retained_lanes=False):
-    package_sha, native = package_identity(package, receipt, require_recovery=True)
-    export = log_identity(field_zip, native)
-    eligible = export['state'] == 'matching-export-time-disk-exe'
+def recovery_collection_decision(review, *, running_build_checked=True):
+    """Route the retained service window without joining separate recovery episodes."""
+    decisions = {'restart-skipped-intentional-exit','restart-attempt','restart-result',
+                 'recovery-blocked-state-unavailable','recovery-cancelled-lifecycle-settled',
+                 'recovery-termination-deferred','recovery-restart-blocked-owner',
+                 'recovery-restart-blocked-process-alive','recovery-restart-owner-timeout'}
+    authorization = {'recovery-ui-stall-confirmed','recovery-restart-allowed'}
+    started = 'recovery-restart-started'
+    deferred = 'recovery-deferred-lifecycle'
+    events, probe_states, by_target = {}, {}, {}
+    unresolved = 0
+    members = review.get('serviceMembersV1')
+    indexes = ((m['indexedReceipts'] for m in members) if members is not None else (review.get('indexedReceipts'),))
+    for group in (g for index in indexes if index for g in index['groups']):
+        event = group['event']
+        if event not in decisions | authorization and event not in (started, deferred, 'exit-intent-probe'):
+            continue
+        if group['windowRelation'] == 'local-time-unqualified':
+            unresolved += group['rows']
+        if group['windowRelation'] != 'in-window':
+            continue
+        key = group.get('exitIntentProbeState', 'unreported') if event == 'exit-intent-probe' else event
+        counts = probe_states if event == 'exit-intent-probe' else events
+        counts[key] = counts.get(key, 0) + group['rows']
+        target = group.get('targetIdentity', 'target-not-reported')
+        bucket = by_target.setdefault(target, dict(decisionRows={}, exitIntentProbeRows={}))
+        counts = bucket['exitIntentProbeRows' if event == 'exit-intent-probe' else 'decisionRows']
+        counts[key] = counts.get(key, 0) + group['rows']
+    foreign_targets = {'target-other-pid', 'target-same-pid-other-birth'}
+    exact_events = by_target.get('target-is-export-writer', {}).get('decisionRows', {})
+    # Use unqualified rows only as independent diagnostic leads when no exact-target decision is retained.
+    relevant_events = set(exact_events) or {event for target, bucket in by_target.items() if target not in foreign_targets
+                                          for event in bucket['decisionRows']}
+    base = dict(highFrequency='keep-off', restartOutcomeProven=False, inWindowDecisionRowsV1=events,
+                inWindowExitIntentProbeRowsV1=probe_states, decisionOrProbeRowsWithUnqualifiedTimeV1=unresolved,
+                inWindowReceiptsByTargetIdentityV1=by_target,
+                scope='Counts of retained rows across selected service members, including possible rotation copies; '
+                      'not distinct events, a paired probe/skip/attempt/result, or a target instance verdict.')
+    coverages = [m['coverage'] for m in members] if members is not None else [review['serviceCoverage']]
+    clock = review['exportClock']
+    if review['qualification'] != 'candidate-only' or not running_build_checked:
+        state = 'collect-qualified-recovery-build'
+    elif (review.get('recoveryReceiptMemberCoverageV1', {}).get('omittedExtraMemberCount') or
+          not any(c['state'] == 'measured-retained-member' for c in coverages) or
+          any(c['coverageWarnings'] for c in coverages) or
+          clock['state'] == 'window-start-after-export-stamp' or clock['endState'] == 'window-end-beyond-export-stamp-second'):
+        state = 'resolve-low-frequency-service-window-coverage'
+    elif unresolved:
+        state = 'resolve-low-frequency-recovery-receipt-timestamps'
+    elif not relevant_events and any(by_target.get(target, {}).get('decisionRows') for target in foreign_targets):
+        state = 'review-other-target-recovery-receipts-without-export-writer-decision'
+    elif 'restart-skipped-intentional-exit' in relevant_events:
+        state = ('review-separate-low-frequency-skip-and-restart-receipts' if
+                 {'restart-attempt','restart-result',started} & relevant_events
+                 else 'review-existing-low-frequency-intentional-skip')
+    elif (decisions | {started}) & relevant_events:
+        state = 'review-existing-low-frequency-restart-chain'
+    elif authorization & relevant_events:
+        state = 'review-low-frequency-recovery-authorization-without-attempt-or-start'
+    elif deferred in relevant_events:
+        state = 'review-low-frequency-recovery-lifecycle-deferral'
+    else:
+        state = 'collect-missing-low-frequency-recovery-decision-and-target'
+    return dict(base, state=state)
+
+
+def check_recovery_field(package, receipt, field_zip, *, include_retained_lanes=False, require_running_build=False,
+                         recovery_local_window=None):
+    if recovery_local_window is not None and not include_retained_lanes:
+        raise ValueError('recovery local window requires retained lane evidence')
+    package_sha, native, marker, reference, _ = checked_high_frequency_package(
+        package, receipt, require_running_build, require_recovery=True)
+    export = log_identity(field_zip, native, expected_running_marker=marker)
+    eligible = (export['state'] == 'matching-export-time-disk-exe' and
+                (not require_running_build or running_marker_gate(export)))
     model = export.get('exportModelV1', {})
     if model.get('state') == 'reported-model' and model['fields']['deviceClass'].casefold() != 'handheldcompanion.devices.gpdwin4':
         eligible = False
@@ -1452,16 +1941,41 @@ def check_recovery_field(package, receipt, field_zip, *, include_retained_lanes=
                   scope='Package Recovery digest and field marker verified; the export reports the disk Native digest. '
                         'This does not identify the loaded service or prove request completion or physical return. '
                         'Target buckets compare to the export writer only; another target is not automatically the prior YMCC instance.')
+    if require_running_build:
+        result['runningNativePackageReferenceV1'] = reference
+        result['runningNativeRequiredV1'] = True
+        result['scope'] += ' Strict mode also requires the same export writer running Native marker.'
     if eligible or (include_retained_lanes and 'manifestSha256' in export and export['state'] != 'unreadable'):
-        lanes = retained_lane_evidence(field_zip, export['zipSha256'], include_cold_return_identity=True)
+        lanes = retained_lane_evidence(field_zip, export['zipSha256'], include_cold_return_identity=True,
+                                       recovery_local_window=recovery_local_window)
+        if recovery_local_window is not None:
+            rotation_coverage = lanes['recoveryReceiptMemberCoverageV1']
+            service_names = (*FIELD_RECOVERY_MEMBERS, *rotation_coverage['selectedExtraMembers'])
+            service_members = {member['member']: member for member in lanes['members']
+                               if member['member'] in service_names}
+            indexed = [dict(member=name, coverage=receipt_member_coverage(service_members[name]),
+                            indexedReceipts=service_members[name].get('recoveryLocalWindowV1'))
+                       for name in service_names]
+            result['recoveryWindowReviewV1'] = dict(
+                qualification='candidate-only' if eligible else 'diagnostic-only-not-admitted',
+                exportClock=export_local_window_check(export,recovery_local_window),
+                serviceCoverage=indexed[0]['coverage'], indexedReceipts=indexed[0]['indexedReceipts'],
+                serviceMembersV1=indexed,
+                recoveryReceiptMemberCoverageV1=rotation_coverage,
+                scope='Independent low-frequency boundary observations only, not linked operator actions or restart proof.')
+            result['recoveryWindowReviewV1']['nextEvidenceDecisionV1'] = recovery_collection_decision(
+                result['recoveryWindowReviewV1'], running_build_checked=require_running_build)
         result['retainedLaneEvidenceV1'] = lanes
         result['retainedLaneQualification'] = 'candidate-only' if eligible else 'diagnostic-only-not-admitted'
         result['reportedColdReturnAdaptationMatchesV1'] = cold_return_adaptation_matches(lanes['members'])
         native_identities, target_identities = {}, {}
+        measured_service_names = (*FIELD_RECOVERY_MEMBERS,
+                                  *lanes.get('recoveryReceiptMemberCoverageV1', {}).get('selectedExtraMembers', ()))
         for member in lanes['members']:
-            if not member['member'].startswith('native-lifecycle.log') and member['member'] != 'recovery-service.log':
+            is_service = member['member'] in measured_service_names
+            if not member['member'].startswith('native-lifecycle.log') and not is_service:
                 continue
-            bank = target_identities if member['member'] == 'recovery-service.log' else native_identities
+            bank = target_identities if is_service else native_identities
             for group in member.get('coldReturnProcessIdentityEvidenceV1', {}).get('groups', []):
                 bank.setdefault((group['pid'], group['creation100ns']), []).append(group['example'])
         result['exactRecoveryTargetToNativeWriterV1'] = dict(
@@ -1479,6 +1993,12 @@ def main():
     for name in ('high-off', 'high-on', 'win4-recovery'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--win5-single', action='store_true', help='preflight one Win5 export without pair admission')
+    parser.add_argument('--require-running-build', action='store_true',
+                        help='also require the exact running Native reference on labeled Win5 and Win4 Recovery exports')
+    parser.add_argument('--win5-low-frequency', type=Path, metavar='FIELD_ZIP',
+                        help='one topology or RTSS receipt window, no high label, require exact running marker')
+    parser.add_argument('--recovery-local-window', nargs=2, metavar=('FROM', 'TO'),
+                        help='Win4 only: half-open local millisecond window for retained Recovery service decisions')
     parser.add_argument('--retained-lane-evidence', action='store_true',
                         help='project selected retained logs of an admitted pair or inspectable single export')
     parser.add_argument('--tdp-resume-evidence', action='store_true',
@@ -1517,9 +2037,15 @@ def main():
                         help='operator-recorded RTSS action bounds with UTC offsets, alongside snapshot files')
     args = parser.parse_args()
     arms = sum(p is not None for p in (args.high_off, args.high_on))
-    if (args.win4_recovery is not None and (arms or args.win5_single) or
-            args.win4_recovery is None and arms != (1 if args.win5_single else 2)):
-        parser.error('use --win4-recovery alone, both --high-off and --high-on, or --win5-single with exactly one arm')
+    low_only = args.win5_low_frequency is not None
+    if args.require_running_build and low_only:
+        parser.error('--win5-low-frequency already requires the running build')
+    if low_only:
+        if args.win4_recovery is not None or arms or args.win5_single:
+            parser.error('--win5-low-frequency is separate from pair/single arms and Win4 recovery')
+    elif (args.win4_recovery is not None and (arms or args.win5_single) or
+          args.win4_recovery is None and arms != (1 if args.win5_single else 2)):
+        parser.error('use --win4-recovery alone, both --high-off and --high-on, --win5-single with one arm, or --win5-low-frequency')
     try:
         def optional_window(start, end):
             if start is None and end is None:
@@ -1528,6 +2054,11 @@ def main():
                 raise ValueError('both time bounds require --win5-single and --retained-lane-evidence')
             return parse_cost_capture_window(start, end)
 
+        recovery_local_window = None
+        if args.recovery_local_window is not None:
+            if args.win4_recovery is None or not args.retained_lane_evidence:
+                raise ValueError('--recovery-local-window requires --win4-recovery and --retained-lane-evidence')
+            recovery_local_window = parse_device_local_window(*args.recovery_local_window)
         cost_capture_window = optional_window(args.cost_capture_from, args.cost_capture_to)
         fan_receipt_window = optional_window(args.fan_receipt_from, args.fan_receipt_to)
         off_action_window = on_action_window = None
@@ -1550,8 +2081,8 @@ def main():
         def optional_local_receipt_window(bounds, option):
             if bounds is None:
                 return None
-            if not (args.win5_single and args.retained_lane_evidence):
-                raise ValueError(f'{option} requires --win5-single and --retained-lane-evidence')
+            if not ((args.win5_single or low_only) and args.retained_lane_evidence):
+                raise ValueError(f'{option} requires a single export and --retained-lane-evidence')
             return parse_device_local_window(*bounds)
 
         topology_local_window = optional_local_receipt_window(args.topology_local_window, '--topology-local-window')
@@ -1581,10 +2112,12 @@ def main():
             raise ValueError('receipt must be an object')
         if args.win4_recovery is not None:
             report = check_recovery_field(args.package, receipt, args.win4_recovery,
-                                          include_retained_lanes=args.retained_lane_evidence)
-        elif args.win5_single:
-            report = check_win5_single(args.package, receipt, args.high_off or args.high_on,
-                                       'off' if args.high_off is not None else 'on',
+                                          include_retained_lanes=args.retained_lane_evidence,
+                                          require_running_build=args.require_running_build,
+                                          recovery_local_window=recovery_local_window)
+        elif args.win5_single or low_only:
+            report = check_win5_single(args.package, receipt, args.win5_low_frequency or args.high_off or args.high_on,
+                                       None if low_only else 'off' if args.high_off is not None else 'on',
                                        include_retained_lanes=args.retained_lane_evidence,
                                        cost_capture_window=cost_capture_window, fan_receipt_window=fan_receipt_window,
                                        virtual_local_window=virtual_local_window,
@@ -1597,14 +2130,16 @@ def main():
                                        foreground_local_window=foreground_local_window,
                                        rtss_observed_target=args.rtss_observed_target,
                                        rtss_observed_after=args.rtss_observed_after, rtss_snapshots=args.rtss_snapshots,
-                                       rtss_action_window=args.rtss_action_window)
+                                       rtss_action_window=args.rtss_action_window,
+                                       require_running_build=args.require_running_build)
         else:
             report = check_pair(args.package, receipt, args.high_off, args.high_on,
                                 include_retained_lanes=args.retained_lane_evidence,
                                 off_action_window=off_action_window, on_action_window=on_action_window,
                                 action_windows_with_offsets=(args.off_action_window, args.on_action_window)
                                 if off_action_window is not None else None,
-                                off_virtual_local_window=off_virtual_local_window, on_virtual_local_window=on_virtual_local_window)
+                                off_virtual_local_window=off_virtual_local_window, on_virtual_local_window=on_virtual_local_window,
+                                require_running_build=args.require_running_build)
     except (ValueError, NotImplementedError) + ZIP_READ_ERRORS as exc:
         parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=True, indent=2))

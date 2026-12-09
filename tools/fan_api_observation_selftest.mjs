@@ -5,28 +5,21 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
+import {checkedFanFixtureOutput} from './fixtures/fan_bridge_clock_runner.mjs';
 const repo=path.resolve(import.meta.dirname,'..');
 const args=process.argv.slice(2);let out,apiSource,fieldState;
 for(let i=0;i<args.length;i+=2){
   const [flag,value]=args.slice(i,i+2);
   if(!value||value.startsWith('--'))throw Error('Usage: [--out directory] [--api-source path] [--field-state path]');
-  if(flag==='--out')out=path.resolve(value);
+  if(flag==='--out'){
+    if(out!==undefined)throw Error('Duplicate --out option');
+    out=value;
+  }
   else if(flag==='--api-source')apiSource=path.resolve(value);
   else if(flag==='--field-state')fieldState=path.resolve(value);
   else throw Error('Unknown option: '+flag);
 }
-if(out){
-  const workspace=path.resolve('G:/YeManCC-Work'),relative=path.relative(workspace,out);
-  assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),
-    '--out must stay inside G:/YeManCC-Work');
-  assert.equal(fs.lstatSync(out,{throwIfNoEntry:false}),undefined,'--out must be new');
-  for(let parent=path.dirname(out);;parent=path.dirname(parent)){
-    const stat=fs.lstatSync(parent,{throwIfNoEntry:false});
-    if(stat)assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(parent,fs.realpathSync.native(parent))==='',
-      '--out must not traverse a redirected path');
-    if(parent===workspace||path.relative(workspace,parent)==='')break;
-  }
-}
+const evidence=out===undefined?null:checkedFanFixtureOutput(out);
 const require=createRequire(path.join(repo,'package.json')),ts=require('typescript'),vue=require('vue');
 const files={fanApi:apiSource??path.join(repo,'src/bridge/fanApi.ts'),fanDiagnostics:path.join(repo,'src/bridge/fanDiagnostics.ts')};
 const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
@@ -229,10 +222,9 @@ if(fieldState){
 }
 for(const [name,p] of Object.entries(files))assert.equal(digest(fs.readFileSync(p)),bindings[name].sha256,'source drift '+name);
 const report={status:failures.length?'FAIL':'PASS',checks,passed:checks.filter(c=>c.pass).length,failures,sourceBindings:bindings,scope:'actual TS API/diagnostics; fake HTTP/IPC; no product process, real network, setting or hardware'};
-if(out){
-  fs.mkdirSync(path.dirname(out),{recursive:true});
-  fs.mkdirSync(out);
-  const write=(name,value)=>fs.writeFileSync(path.join(out,name),JSON.stringify(value,null,2)+'\n',{flag:'wx'});
+if(evidence){
+  fs.mkdirSync(checkedFanFixtureOutput(out));
+  const write=(name,value)=>fs.writeFileSync(path.join(evidence,name),JSON.stringify(value,null,2)+'\n',{flag:'wx'});
   if(fieldReport)write('field-projection.json',fieldReport);
   write('synthetic-fan-api-rows.json',{scope:'synthetic memory HTTP/IPC; not a field log',rows:syntheticRows});
   write('result.json',report);

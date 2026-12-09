@@ -1,6 +1,7 @@
 #pragma once
 // Mode switching is an explicit user action. Startup restores configuration only.
 #include <windows.h>
+#include <optional>
 #include "json.hpp"
 namespace ymcc::bootmode {
 struct PlatformState { bool known=false, supported=false, active=false, activeKnown=false; DWORD error=0; const char* reason="api-unavailable"; };
@@ -21,6 +22,18 @@ inline PlatformState readPlatform() {
     auto state=platformObservation(supported!=nullptr,active!=nullptr,supported && supported()!=FALSE,activeValue);
     FreeLibrary(module);
     return state;
+}
+// The mouse observer only needs fresh active status, not the support hint.
+// Resolve the optional OS entry once, on its first qualified foreground read.
+inline std::optional<bool> readActive() noexcept {
+    static const struct ActiveExport {
+        using Flag=BOOL(WINAPI*)();
+        HMODULE module=LoadLibraryExW(L"api-ms-win-gaming-experience-l1-1-0.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        Flag call=module?reinterpret_cast<Flag>(GetProcAddress(module,"IsGamingFullScreenExperienceActive")):nullptr;
+        ~ActiveExport(){if(module)FreeLibrary(module);}
+    } api;
+    if(!api.call)return std::nullopt;
+    return api.call()!=FALSE;
 }
 inline nlohmann::json platformJson(const PlatformState& state) {
     return {{"known",state.known},{"supported",state.supported},{"active",state.active},{"activeKnown",state.activeKnown},{"reason",state.reason},{"win32Error",state.error}};

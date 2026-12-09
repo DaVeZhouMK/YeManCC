@@ -73,24 +73,30 @@ inline fs::path configuredDataRoot() {
 // Probe only when choosing a fresh root. Existing data is never silently
 // abandoned after a permission/storage fault; its normal health/retry path owns
 // recovery. The file is uniquely created and deleted by its owning handle.
-inline bool canCreateDataRoot(const fs::path& root) {
+struct UnscopedDataRootAccess { void operator()() const noexcept {} };
+template<class Check = UnscopedDataRootAccess>
+inline bool canCreateDataRoot(const fs::path& root, const Check& check = {}) {
     if(root.empty()) return false;
     std::error_code error; auto existing = root;
     for(size_t n = 0; n < 64 && !existing.empty(); ++n) {
+        check();
         if(fs::exists(existing,error)) break;
         if(error) return false;
         const auto parent = existing.parent_path();
         if(parent == existing) break;
         existing = parent;
     }
+    check();
     if(existing.empty() || !fs::is_directory(existing,error) || error) return false;
     static std::atomic<unsigned long> sequence{0};
     const auto file = existing / (L".ymcc-data-health-" + std::to_wstring(GetCurrentProcessId()) +
         L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++sequence) + L".tmp");
+    check();
     const auto handle = CreateFileW(ioPath(file).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if(handle == INVALID_HANDLE_VALUE) return false;
     const char value = 0; DWORD written = 0;
+    try { check(); } catch (...) { CloseHandle(handle); throw; }
     const bool ok = WriteFile(handle,&value,1,&written,nullptr) && written == 1;
     CloseHandle(handle); return ok;
 }
@@ -105,8 +111,10 @@ inline fs::path userLibraryDataRoot() {
 }
 // Explicit locations make single-volume/absent/blocked-drive policy testable
 // without changing any actual drive or publishing a runtime test option.
+template<class Check = UnscopedDataRootAccess>
 inline fs::path selectDefaultDataRoot(const fs::path& appRoot, const fs::path& durableVolume,
-    const fs::path& dLibraryRoot, const fs::path& dLegacyRoot, const fs::path& userDataRoot) {
+    const fs::path& dLibraryRoot, const fs::path& dLegacyRoot, const fs::path& userDataRoot, const Check& check = {}) {
+    check();
     std::error_code error;
     const bool dDriveExists = fs::exists(durableVolume, error);
     error.clear();
@@ -147,20 +155,22 @@ inline fs::path selectDefaultDataRoot(const fs::path& appRoot, const fs::path& d
     if(dDriveExists && (dDataExists || dLegacyExists || !localDataExists)) {
         if(dDataExists) return dLibraryRoot / L"data";
         if(!localDataExists && !userDataRoot.empty() && fs::is_directory(userDataRoot,error)) return userDataRoot;
-        if(canCreateDataRoot(dLibraryRoot / L"data")) return dLibraryRoot / L"data";
+        if(canCreateDataRoot(dLibraryRoot / L"data",check)) return dLibraryRoot / L"data";
     }
     if(localDataExists) return localDataRoot;
     error.clear();
     if(!userDataRoot.empty() && fs::is_directory(userDataRoot,error)) return userDataRoot;
-    if(canCreateDataRoot(localDataRoot)) return localDataRoot;
-    if(canCreateDataRoot(userDataRoot)) return userDataRoot;
+    if(canCreateDataRoot(localDataRoot,check)) return localDataRoot;
+    if(canCreateDataRoot(userDataRoot,check)) return userDataRoot;
     throw std::runtime_error("library-data-root-unwritable");
 }
-inline fs::path defaultDataRoot(const fs::path& appRoot) {
+template<class Check = UnscopedDataRootAccess>
+inline fs::path defaultDataRoot(const fs::path& appRoot, const Check& check = {}) {
+    check();
     const auto configured = configuredDataRoot();
     if(!configured.empty()) return configured;
     return selectDefaultDataRoot(appRoot,L"D:\\",L"D:\\YeMan\\CustomSteamLibrary",
-        L"D:\\YeMan\\Steam大屏",userLibraryDataRoot());
+        L"D:\\YeMan\\Steam大屏",userLibraryDataRoot(),check);
 }
 
 inline std::vector<fs::path> legacyDataRoots(const fs::path& appRoot) {

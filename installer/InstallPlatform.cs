@@ -140,7 +140,10 @@ namespace YeMan.Setup {
    if(!Directory.Exists(root))return;
    SafeFiles.NoLinks(root);
    const string hint="请先退出游戏，再从系统托盘退出 RTSS；不要仅关闭 RTSS 窗口";
-   foreach(string name in new[]{"RTSS","RTSSHooksLoader64","RTSSHooksLoader32","EncoderServer64","EncoderServer"}) {
+   // The shipped x86 hook loader has no numeric suffix. Desktop overlay hosts
+   // may also outlive the UI while holding files from this RTSS installation.
+   foreach(string name in new[]{"RTSS","RTSSHooksLoader","RTSSHooksLoader64","RTSSHooksLoader32",
+       "DesktopOverlayHost","DesktopOverlayHost64","DesktopOverlayHostLoader","EncoderServer64","EncoderServer"}) {
     var processes=Process.GetProcessesByName(name);
     try {
      foreach(var process in processes) {

@@ -237,6 +237,20 @@ struct Native {
     OverrideChangeWatch softwareWatch;
     SoftwareSnapshotCircuit softwareCircuit; // reset ONLY at independent operation boundary
     ObservationCache<DeviceObservation> deviceObservation;
+    struct WorkTiming {
+        std::uint64_t calls=0,elapsedMs=0;
+        Json evidence() const {return {{"calls",calls},{"elapsedMs",elapsedMs}};}
+    };
+    struct WorkSample {
+        WorkTiming& total;
+        const std::uint64_t started=GetTickCount64();
+        ~WorkSample() {++total.calls;total.elapsedMs+=GetTickCount64()-started;}
+    };
+    WorkTiming snapshotWork,writeWork,journalWork;
+    Json operationWorkTiming() const {
+        return {{"scope","disjoint-call-uptime;may-include-suspension;not-CPU-time"},
+            {"softwareSnapshot",snapshotWork.evidence()},{"write",writeWork.evidence()},{"journalPersist",journalWork.evidence()}};
+    }
     void invalidateObservations() {softwareWatch.reset();softwareObservation.invalidate();deviceObservation.invalidate();}
     CollectionReadPace collectionReadPace;
     bool pacingCollection=false;
@@ -336,6 +350,7 @@ struct Native {
         RegCloseKey(root);return ok;
     }
     bool overrides(std::map<std::string,Json>& map,std::string& e) {
+        const WorkSample sample{snapshotWork};
         std::map<std::string,std::string> callers;std::string text;
         return overrideCallerNames(callers,e)&&command({L"/requestsoverride"},text,e)&&parseOverrides(text,map,e,&callers);
     }
@@ -570,6 +585,7 @@ struct Native {
         return sample(item,value,e,true);
     }
     bool write(const Json& item,const Json& value,std::string& e) {
+        const WorkSample sample{writeWork};
         // Every attempt invalidates observations, including a failed lease or a
         // command that fails after changing a setting. Write/readback stay fresh.
         invalidateObservations();
@@ -626,13 +642,17 @@ struct Native {
         const DWORD code=GetNamedSecurityInfoW(const_cast<LPWSTR>(directory.c_str()),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&acl,nullptr,&sd);
         const bool ok=code==ERROR_SUCCESS&&trustedJournalSecurity(sd);
         if(sd)LocalFree(sd);
-        if(!ok)e="journal-directory-owner-or-ACL-untrusted";return ok;
+        if(code!=ERROR_SUCCESS)e="journal-directory-security-read:"+std::to_string(code);
+        else if(!ok)e="journal-directory-security-rejected";
+        return ok;
     }
     bool fileSecurity(HANDLE file,std::string& e) const {
         PSECURITY_DESCRIPTOR sd=nullptr;
         const auto code=GetSecurityInfo(file,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,nullptr,nullptr,nullptr,nullptr,&sd);
         const bool ok=code==ERROR_SUCCESS&&trustedJournalSecurity(sd);if(sd)LocalFree(sd);
-        if(!ok)e="journal-file-owner-or-ACL-untrusted";return ok;
+        if(code!=ERROR_SUCCESS)e="journal-file-security-read:"+std::to_string(code);
+        else if(!ok)e="journal-file-security-rejected";
+        return ok;
     }
     bool load(Json& value,std::string& e) {
         if(!time(e))return false;
@@ -651,6 +671,7 @@ struct Native {
         value=Json::parse(bytes,nullptr,false);if(value.is_discarded()){e="journal-JSON-invalid";return false;}return true;
     }
     bool persist(const Json& value,std::string& e) {
+        const WorkSample sample{journalWork};
         if(!time(e)||!secureDirectory(true,e))return false;
         // REQUIRED per-item write-ahead evidence. Atomic replace + disk flush is
         // intentionally independent of all high-frequency logging preferences.
@@ -663,10 +684,23 @@ struct Native {
         const auto openError=file==INVALID_HANDLE_VALUE?GetLastError():ERROR_SUCCESS;LocalFree(sd);
         if(file==INVALID_HANDLE_VALUE){e="journal-temp-create:"+std::to_string(openError);return false;}
         if(!fileSecurity(file,e)){CloseHandle(file);DeleteFileW(temp.c_str());return false;}
-        DWORD wrote=0;bool ok=WriteFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&wrote,nullptr)&&wrote==bytes.size()&&FlushFileBuffers(file);
-        const auto code=ok?ERROR_SUCCESS:GetLastError();CloseHandle(file);
-        if(ok)ok=MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;
-        if(!ok){e="journal-commit:"+std::to_string(code?code:GetLastError());DeleteFileW(temp.c_str());}return ok;
+        DWORD wrote=0,code=ERROR_SUCCESS;
+        const char* failure=nullptr;
+        if(!WriteFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&wrote,nullptr)) {
+            code=GetLastError();failure="journal-write";
+        }else if(wrote!=bytes.size()) {
+            failure="journal-short-write";
+        }else if(!FlushFileBuffers(file)) {
+            code=GetLastError();failure="journal-flush";
+        }
+        CloseHandle(file);
+        if(!failure&&!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            code=GetLastError();failure="journal-replace";
+        }
+        if(!failure)return true;
+        DeleteFileW(temp.c_str());
+        e=failure;if(code!=ERROR_SUCCESS)e+=":"+std::to_string(code);
+        return false;
     }
     Ports ports() {
         Ports p;
@@ -703,6 +737,7 @@ inline Json run(bool restore,std::function<bool()> canceled) {
             {"elapsedMs",GetTickCount64()-started},
             {"elapsedScope","operation-uptime;may-include-suspension;not-CPU-time"},
             {"softwareSnapshot",native.softwareCircuit.evidence()},
+            {"workTimingV1",native.operationWorkTiming()},
             {"collectionReadPacing",{{"minimumGapMs",ymcc::staticwake::CollectionReadPace::gapMs},
                 {"admittedReads",native.collectionReadPace.admitted},{"requestedWaitMs",native.collectionReadPace.requestedWaitMs},
                 {"scope","discovery-collection-and-between-observations-only;snapshot-loads-unpaced;not-CPU-time;strict-readback-and-restore-unpaced"}}},

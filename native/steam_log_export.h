@@ -160,9 +160,18 @@ inline bool disappearedRotatedSnapshot(const std::wstring& source,
 inline bool snapshotSharedLog(const fs::path& source, const fs::path& destination, DWORD& error,
         unsigned long long maxBytes = 0, SnapshotCopyEvidence* evidence = nullptr,
         const SnapshotSourceSync* writerSync = nullptr,
-        const char* writerBoundaryField = "monitorWriterBoundary") {
+        const char* writerBoundaryField = "monitorWriterBoundary",
+        const std::function<bool()>& canceled = {}) {
     if (evidence) *evidence = {};
     error = ERROR_SUCCESS;
+    const auto retired = [&]() noexcept {
+        if (!canceled) return false;
+        try { if (!canceled()) return false; } catch (...) {}
+        error = ERROR_CANCELLED;
+        if (evidence) evidence->stage = "canceled";
+        return true;
+    };
+    if (retired()) return false;
     struct SourceHandle {
         HANDLE value = INVALID_HANDLE_VALUE;
         void close() { if (value != INVALID_HANDLE_VALUE) CloseHandle(std::exchange(value, INVALID_HANDLE_VALUE)); }
@@ -198,7 +207,7 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
     } else {
         capture();
     }
-    if (sourceHandle.value == INVALID_HANDLE_VALUE || error) return false;
+    if (retired() || sourceHandle.value == INVALID_HANDLE_VALUE || error) return false;
     const HANDLE input = sourceHandle.value;
     if (maxBytes && static_cast<unsigned long long>(size.QuadPart) > maxBytes) {
         if (evidence) evidence->stage = "size-limit";
@@ -231,6 +240,7 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
     LONGLONG remaining = size.QuadPart;
     bool ok = true;
     while (remaining > 0) {
+        if (retired()) { ok = false; break; }
         DWORD read = 0;
         const DWORD requested = static_cast<DWORD>((std::min)(remaining, static_cast<LONGLONG>(buffer.size())));
         if (evidence) { evidence->stage = "source-read"; ++evidence->readCalls; }
@@ -240,6 +250,7 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
             error = readOk ? ERROR_HANDLE_EOF : GetLastError();
             if (!error) error = ERROR_HANDLE_EOF; ok = false; break;
         }
+        if (retired()) { ok = false; break; }
         if (hashing && BCryptHashData(digest.hash, reinterpret_cast<PUCHAR>(buffer.data()), read, 0) < 0)
             hashing = false;
         DWORD written = 0;
@@ -255,6 +266,7 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
     if (evidence && ok) evidence->stage = "destination-close";
     if (!CloseHandle(output) && ok) { error = GetLastError(); ok = false; }
     sourceHandle.close();
+    if (ok && retired()) ok = false;
     if (!ok) DeleteFileW(winPath(destination).c_str()); // only this CREATE_NEW fixture/staging file
     if (evidence && ok) {
         evidence->stage = "copied"; evidence->copyComplete = true;

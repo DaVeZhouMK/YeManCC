@@ -1,13 +1,18 @@
 // Actual manual vibration IPC and LED receipt closures; all writers are memory.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {fileURLToPath} from 'node:url';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');if(!process.argv[2])throw Error('Output directory required');const out=path.resolve(process.argv[2]);fs.mkdirSync(out,{recursive:true});const sourceFile=path.resolve(process.env.YMCC_MANUAL_FEEDBACK_MAIN_SOURCE||path.join(repo,'native/main.cpp'));const main=fs.readFileSync(sourceFile,'utf8');const ordinaryLog=process.argv[3]==='--ordinary-log',apiProvenance=process.argv[3]==='--xinput-provenance',targetProbe=process.argv[3]==='--xinput-target',writeAudit=process.argv[3]==='--xinput-write-audit';if(process.argv.length>4||process.argv[3]&&!ordinaryLog&&!apiProvenance&&!targetProbe&&!writeAudit)throw Error('Unsupported manual feedback selection');
-const start=main.indexOf('    ipc_on("gamepad.vibrate",');const end=main.indexOf('\n    });',start)+8;if(start<0||end<start)throw Error('Missing manual vibration handler');const handler=main.slice(start,end);
+const blockEnd=String.fromCharCode(10)+'}';
+const sliceFunction=anchor=>{const start=main.indexOf(anchor),end=main.indexOf(blockEnd,start);if(start<0||end<start)throw Error('Missing vibration consumer: '+anchor);return main.slice(start,end+2);};
+const handler=sliceFunction('static json runGamepadVibration(const json& a,');
+const binder=sliceFunction('static IpcFn bindGamepadVibration(');
 const ledStart=main.indexOf('    ipc_on("gamepad.setLed",'),ls=main.indexOf('        const auto receipt =',ledStart),le=main.indexOf('\n        };',ls)+11;if(ls<0||le<ls)throw Error('Missing LED receipt');const led=main.slice(ls,le);
 let cpp='#include '+JSON.stringify(path.join(repo,'native/oem_lighting_operations.h').replaceAll('\\','/'))+'\n'+String.raw`#include <string>
 #include <vector>
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
+#include <memory>
+#include <functional>
 #include "json.hpp"
 using json=nlohmann::json;
 struct {std::string deviceClass;int family=0;}g_machineIdentity;
@@ -17,15 +22,19 @@ static std::string ymccFamilyName(int family){return family==1?"msi-claw":family
 static std::vector<json> logs;static json pulseResponse;static int pulseCalls=0,seenStrength=0,seenDuration=0;
 static void appendNativeLifecycleLog(const char* name,const json& body){logs.push_back(json{{"event",name},{"body",body}});}
 struct PowerWriteAdmissionRejected : std::runtime_error {using std::runtime_error::runtime_error;};
+static unsigned powerEpoch=0,registrations=0;
 struct PowerPolicyWriteScope {
  bool valid;
- explicit PowerPolicyWriteScope(const json& a) : valid(a.value("powerPublicationRevision",0)==7 && a.value("powerScope",json())==json::array({3,2,10})) {}
- bool publicationCurrent() const {return valid;}
+ unsigned epoch=powerEpoch;
+ explicit PowerPolicyWriteScope(const json& a) : valid(a.value("powerPublicationRevision",0)==7 && a.value("powerScope",json())==json::array({3,2,10})) {if(!valid)throw PowerWriteAdmissionRejected("stale");++registrations;}
+ bool publicationCurrent() const {return valid&&epoch==powerEpoch;}
 };
 static json nativeGamepadFeedbackPulse(int strength,int duration,bool,const char*,const PowerPolicyWriteScope* power=nullptr){if(power&&!power->publicationCurrent())throw std::logic_error("expired ticket reached backend");++pulseCalls;seenStrength=strength;seenDuration=duration;return pulseResponse;}
-static json invokeVibrate(const json& a){auto ipc_on=[](const char*,auto callback){return callback;};auto callback=
+using IpcFn=std::function<json(const json&)>;
+static json runGamepadVibration(const json&,const PowerPolicyWriteScope*);
+`+binder+String.raw`
 `+handler+String.raw`
-;return callback(a);}
+static json invokeVibrate(const json& a){return bindGamepadVibration(a)(a);}
 static json invokeLedReceipt(const json& a,const json& body){
  const std::string capabilityId="hc.device.fixture";
  const bool restoreOem=false;const std::string ownership="ymcc";const bool enabled=a.value("enabled",true);const std::string mode=a.value("mode",std::string{"solid"}),presetId=a.value("presetId",std::string{});int speed=65,brightness=100;
@@ -77,6 +86,14 @@ int main(){json modelReceipts=json::object();unsigned checks=0;auto check=[&](bo
  check(invokeVibrate(preview).value("reason",std::string{})=="invalid-preview-pulse"&&pulseCalls==beforeManual+1,"oversized preview reached backend");
  preview["durationMs"]=60;
  check(invokeVibrate(preview)==pulseResponse&&pulseCalls==beforeManual+2&&seenDuration==60,"fresh scoped preview did not reach backend");
+ for(const auto& args:{manual,preview}){
+  const auto before=pulseCalls;const auto logCount=logs.size();const auto old=bindGamepadVibration(args);const auto bindings=registrations;
+  ++powerEpoch;
+  check(old(args).at("reason")=="power-transition"&&pulseCalls==before&&registrations==bindings,"revoked queued vibration must not re-register against the same public snapshot");
+  check(logs.size()==logCount+1&&logs.back().at("body").at("attempted")==false,"revoked queued vibration retains one rejection receipt");
+  check(runGamepadVibration(args,nullptr).at("reason")=="power-transition"&&pulseCalls==before,"unbound explicit vibration fails closed");
+  check(invokeVibrate(args)==pulseResponse&&pulseCalls==before+1&&registrations==bindings+1,"new vibration registers once and succeeds");
+ }
  for(bool enabled:{false,true})for(const auto& result:std::vector<json>{{{"ok",false},{"reason","power-transition"}},{{"ok",false},{"reason","invalid-color"}},{{"ok",true},{"effectApplied",true},{"brightnessApplied",true},{"backend","msi-hid"}}}){
   const json a={{"enabled",enabled},{"mode","ambilight"},{"color","#ff0000"},{"color2","#0000ff"}};const auto n=logs.size();const auto returned=invokeLedReceipt(a,result);auto expected=result;expected["capabilityId"]=result.value("capabilityId",std::string{"hc.device.fixture"});expected["requestedCapabilityId"]="hc.device.fixture";expected["capabilityCatalogSha256"]=ymcc::lighting::kCatalogSha256;expected["physicalEffectVerified"]=false;check(returned==expected,"LED response retains outcome and adds unified identity/proof metadata");check(logs.size()==n+1,"one LED receipt including early failure");const auto& b=logs.back().at("body");check(b.at("requestedColor")=="#ff0000"&&b.at("requestedColor2")=="#0000ff","both requested colors are available for physical side evidence");check(b.at("physicalEffectVerified")==false,"LED software write does not claim physical effect");check(b.at("schema")==2&&b.at("deviceClass")==g_machineIdentity.deviceClass,"LED receipt version and family identity");
  }
@@ -99,6 +116,7 @@ if(ordinaryLog){
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -131,13 +149,17 @@ static std::vector<json> fileRows(const std::wstring& leaf){std::ifstream input(
  if(cpp.split(memoryAppend).length!==2)throw Error('Actual receipt fixture append seam changed');
  const preparedSignature='static void appendNativeLifecyclePrepared(const char* event,const json& detail,bool baseEvent,const std::string* encoded) {';
  const prepared=main.includes(preparedSignature)?block(preparedSignature)+'\n':'';
- const logger=inert+'\n'+block('static bool nativeLifecycleEventIsBase(const char* event) {')+'\n'+block('static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {')+'\n'+prepared+block('static void appendNativeLifecycleLog(const char* event, const json& observed) {');
- cpp=preamble+cpp.replace('constexpr int INVALID_HANDLE_VALUE=-1;','').replace('struct {int auraControl=-1;','struct {HANDLE auraControl=INVALID_HANDLE_VALUE;').replace(memoryAppend,logger);
- cpp=cpp.replace(';return callback(a);}', ';auto request=a;request["feedbackSource"]="manual-test";return callback(request);}');
+ const logger=[inert,'using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;',block('static bool nativeCalibrationWaitIsStreaming('),
+  block('static bool nativeLateHideOffIsStreaming('),block('static bool nativeLifecycleEventIsBase(const char* event) {'),
+  block('static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {'),prepared,
+  block('static void appendNativeLifecycleLog(const char* event, const json& observed) {')].join(String.fromCharCode(10));
+ const loggerHeaders=['hidhide_snapshot_target_log.h','screen_touchpad_log_scope.h','oem_key_catalog_log.h','gamepad_driver_setup.h'];
+ cpp=preamble+loggerHeaders.map(name=>include('native/'+name)).join('')+cpp.replace('constexpr int INVALID_HANDLE_VALUE=-1;','').replace('struct {int auraControl=-1;','struct {HANDLE auraControl=INVALID_HANDLE_VALUE;').replace(memoryAppend,logger);
+ cpp=cpp.replace('const json args=defaults?','json args=defaults?').replace('const auto result=invokeVibrate(args);','args["feedbackSource"]="manual-test";args["powerScope"]=json::array({3,2,10});args["powerPublicationRevision"]=7;const auto result=invokeVibrate(args);');
  cpp=cpp.replace('int main(){json modelReceipts=',String.raw`int main(int argc,char**argv){if(argc!=2)throw std::runtime_error("explicit fresh log root required");logRoot=fspath::path(argv[1]).wstring();if(fspath::exists(logRoot)||!fspath::create_directory(logRoot))throw std::runtime_error("fresh owned log root required");json modelReceipts=`);
  const checks=String.raw`
  g_nativeLifecycleLog.flush();
- std::vector<json> expected;for(const auto& row:logs)if(row.at("event")=="gamepad-vibrate-request")expected.push_back(row.at("body"));
+ std::vector<json> expected;for(const auto& row:logs)if(row.at("event")=="gamepad-vibrate-request"&&row.at("body").at("requestSource")=="manual-test")expected.push_back(row.at("body"));
  std::vector<json> recorded;for(const auto& row:fileRows(L"native-lifecycle.log"))if(row.value("event","")=="gamepad-vibrate-request")recorded.push_back(row);
  check(!expected.empty()&&recorded.size()==expected.size(),"ordinary log must retain every explicit vibration result with detailed logs OFF");
  std::vector<std::string> failedReasons;
@@ -147,7 +169,7 @@ static std::vector<json> fileRows(const std::wstring& leaf){std::ifstream input(
  for(const char* source:{"unclassified","gyro-simulation","","manual-test-extra"})appendNativeLifecycleLog("gamepad-vibrate-request",json{{"requestSource",source},{"ok",true},{"physicalEffectVerified",false}});
  g_nativeLifecycleLog.flush();check(fileRows(L"native-lifecycle.log").size()==classifiedBefore,"unclassified/simulation requests must retain detailed lane");
  const auto ordinaryBefore=fileRows(L"native-lifecycle.log").size();appendNativeLifecycleLog("input-native-signal-window",json{{"fixture",true}});g_nativeLifecycleLog.flush();check(fileRows(L"native-lifecycle.log").size()==ordinaryBefore,"raw/periodic input must not become ordinary evidence");check(!fspath::exists(fspath::path(logRoot)/L"native-detail.log"),"detail OFF must not create the detailed file");
- g_domainLogEnabled[1]=true;const auto callsBefore=pulseCalls;const auto detailCount=fileRows(L"native-detail.log").size();invokeVibrate(json::object());g_nativeLifecycleLog.flush();check(pulseCalls==callsBefore+1&&fileRows(L"native-lifecycle.log").size()==ordinaryBefore+1,"detail ON does not move manual request out of ordinary ledger");check(fileRows(L"native-detail.log").size()==detailCount,"manual request is not duplicated into detail");
+ g_domainLogEnabled[1]=true;const auto callsBefore=pulseCalls;const auto detailCount=fileRows(L"native-detail.log").size();invokeVibrate(manual);g_nativeLifecycleLog.flush();check(pulseCalls==callsBefore+1&&fileRows(L"native-lifecycle.log").size()==ordinaryBefore+1,"detail ON does not move manual request out of ordinary ledger");check(fileRows(L"native-detail.log").size()==detailCount,"manual request is not duplicated into detail");
  g_domainLogEnabled[1]=false;
  const auto capsBefore=fileRows(L"native-lifecycle.log").size();
  const json capsDeclaration={{"schema",3},{"deviceClass","HandheldCompanion.Devices.AYANEOSlide"},

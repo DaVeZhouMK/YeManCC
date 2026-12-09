@@ -152,6 +152,65 @@ inline void validateBootModeInputStartup(const nlohmann::json& modes) {
             !modes.contains("boot") || preparation.value("mode", json(nullptr)) != modes.at("boot") ||
             preparation.value("enabled", json(nullptr)) != modes.value("bootEnabled", json(true)) ||
             checkedRevision(preparation.value("revision", json(nullptr))) > revision) reject();
+        // Keep receipt admission aligned with the renderer before applying boot input.
+        const auto status = preparation.value("status", json(nullptr));
+        if (status != "preparing" && status != "prepared" && status != "partial") reject();
+        if (!preparation.contains("observedBoot")) reject();
+        const auto& boot = preparation.at("observedBoot");
+        if (!boot.is_null()) {
+            if (!boot.is_string()) reject();
+            const auto& text = boot.get_ref<const std::string&>();
+            size_t utf16Length = 0;
+            for (unsigned char byte : text) {
+                if ((byte & 0xc0) != 0x80) ++utf16Length;
+                if ((byte & 0xf8) == 0xf0) ++utf16Length;
+            }
+            if (utf16Length == 0 || utf16Length > 500) reject();
+        }
+        const auto steps = objectAt(preparation, "steps");
+        if (steps.size() != 5) reject();
+        const bool global = modes.at("boot") == "global";
+        const bool enabled = preparation.at("enabled") == true;
+        for (const auto* step : {"legacyMouse", "windows", "steam", "audioStartup", "frameStartup"}) {
+            const auto row = objectAt(steps, step);
+            const auto state = row.value("state", json(nullptr));
+            const std::string name(step);
+            if (state != "waiting" && state != "requested" && state != "confirmed" && state != "failed" && state != "skipped") reject();
+            if ((row.contains("detail") && !row.at("detail").is_string()) ||
+                (row.contains("observed") && !row.at("observed").is_object()) ||
+                (state == "skipped" && (!global || name == "steam")) ||
+                (status == "prepared" && state != "confirmed" && state != "skipped")) reject();
+            if (state != "confirmed") continue;
+            const auto observed = objectAt(row, "observed");
+            if (observed.empty()) reject();
+            if (name == "legacyMouse") {
+                const auto state = observed.value("legacyJoyxoff", json(nullptr));
+                if (state != "removed" && state != "not-present-or-unrelated-preserved") reject();
+            } else if (name == "windows") {
+                const bool xbox = enabled && (modes.at("boot") == "xbox" || modes.at("boot") == "xbox-steam");
+                if (global || observed.value("startupValue", json(nullptr)) != (xbox ? 1 : 0) ||
+                    observed.value("homeApp", json(nullptr)) != (xbox ? "Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App" : "") ||
+                    !observed.contains("deviceForm")) reject();
+                const auto& deviceForm = observed.at("deviceForm");
+                if ((!deviceForm.is_null() && checkedRevision(deviceForm) > 0xffffffffu) || (enabled && deviceForm != 46)) reject();
+            } else if (name == "steam") {
+                const bool on = enabled && (modes.at("boot") == "steam" || modes.at("boot") == "xbox-steam");
+                const auto service = objectAt(observed, "service");
+                const auto file = objectAt(observed, "file");
+                if (observed.value("known", json(nullptr)) != true || observed.value("enabled", json(nullptr)) != on ||
+                    observed.value("conflict", json(nullptr)) != false ||
+                    observed.value("command", json(nullptr)) != (on ? "recognized" : "empty-or-absent") ||
+                    file.value("known", json(nullptr)) != true || file.value("exists", json(nullptr)) != on ||
+                    file.value("canonical", json(nullptr)) != on ||
+                    ((checkedRevision(file.value("bytes", json(nullptr))) != 0) != on) ||
+                    (on && file.value("encoding", json(nullptr)) != "utf-8")) reject();
+                for (const auto* flag : {"known", "installed", "automatic", "running"}) {
+                    const auto value = service.value(flag, json(nullptr));
+                    if (!value.is_boolean() || (on && value != true)) reject();
+                }
+            } else if (observed.value("enabled", json(nullptr)) != false ||
+                observed.value("verification", json(nullptr)) != (name == "audioStartup" ? "startup-shortcut-readback" : "startup-file-readback")) reject();
+        }
     }
     const auto validate = [&](const json& snapshot) {
         const auto input = objectAt(snapshot, "input");

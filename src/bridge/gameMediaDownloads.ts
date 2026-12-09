@@ -275,10 +275,16 @@ export class MediaDownloads {
   }
   recheck():Promise<void>{
     if(!this.active||this.suspended||!this.port.ready()||!this.port.workAllowed()||!this.port.enabled()&&!(Number(this.state.manualUntil||0)>Date.now()))return Promise.resolve();
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    if(!scope||!operation||power?.scopeReadbackPending)return Promise.resolve();
     if(this.checking)return this.checking;
     const epoch=this.epoch,generation=this.commandGeneration,observation=this.acceptedNativeStates;
-    const isCurrent=()=>this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration;
-    const pending=this.port.invoke<MediaDownloadState>('gameMedia.background',{recheck:true},{timeoutMs:5000}).then(state=>{
+    const isCurrent=()=>{
+      const live=getSharedPowerLifecycle();
+      return this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration&&
+        !live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
+    };
+    const pending=this.port.invoke<MediaDownloadState>('gameMedia.background',{recheck:true,powerScope:scope},{timeoutMs:5000}).then(state=>{
       if(!isCurrent())return;
       this.accept(state,observation);
       if(!isCurrent()||!this.port.workAllowed())return;

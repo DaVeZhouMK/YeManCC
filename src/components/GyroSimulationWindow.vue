@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { windowApi } from '@/bridge/api';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-import { isNativeRuntime, on as onIpc, getLastGamepadState } from '@/bridge/ipc';
+import { isNativeRuntime, on as onIpc } from '@/bridge/ipc';
+import { isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { createMotorcycle, createRange, updateMotorcycle, updateRange, triggerSnapshot, clamp, type SimulationScene } from '@/gyroSimulation/model';
@@ -24,6 +25,8 @@ const opener=document.activeElement as HTMLElement|null;
 const widthOwner=`gyro-simulation-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 let alive=true,widthOwned=false,frame:number|null=null,renderGeneration=0,last=0,lastHud=0,range=createRange(),motorcycle=createMotorcycle();
 let nativePad=triggerSnapshot(null),stopPad:(()=>void)|undefined,stopVisibility:(()=>void)|undefined,triggerArmed=true,restartHeld=false;
+let stopPower:(()=>void)|undefined,previewPower:string|undefined;
+const canPlay=()=>isUiVisible()&&(!isNativeRuntime||previewPower!==undefined);
 let pointerLT=false,pointerRT=false,dragging=false,mouseX=0,mouseY=0;
 let feedbackPad:HapticPad|null=null,feedbackRunning=false;const haptics=createGameHaptics(()=>feedbackPad);
 const keys=new Set<string>();
@@ -43,9 +46,9 @@ function stopPlay(restore=true,power:KeyFeedbackScope|null=null){
  });
 }
 function enterPlay(power:KeyFeedbackScope|null=null){
- if(!ownsBack())return;
+ if(!ownsBack()||!canPlay())return;
  if(scene.value==='motorcycle'&&motorcycle.health<=0)restart();
- demo.value=false;clearInput();triggerArmed=!nativePad.lt&&!nativePad.rt;playing.value=true;
+ demo.value=false;clearInput();triggerArmed=(!isNativeRuntime||nativePad.connected)&&!nativePad.lt&&!nativePad.rt;restartHeld=nativePad.restart;playing.value=true;
  if(power)sendKeyFeedback('DefaultOk',playButton.value,power);
  void nextTick(()=>focusGamepadElement(canvas.value));
 }
@@ -84,7 +87,7 @@ function keydown(event:KeyboardEvent){
  if(['Space','ShiftLeft','ShiftRight','KeyW','KeyA','KeyS','KeyD','KeyI','KeyJ','KeyK','KeyL','KeyF','KeyR'].includes(event.code)){event.preventDefault();if(event.code==='KeyR'){if(!event.repeat)restart();}else keys.add(event.code);}
 }
 function keyup(event:KeyboardEvent){keys.delete(event.code);}
-function neutralize(){stopPlay(false);nativePad=triggerSnapshot(null);demo.value=false;last=0;}
+function neutralize(){stopPlay(false);nativePad=triggerSnapshot(null);restartHeld=false;demo.value=false;last=0;}
 // Presentation follows the same native/document/power visibility as the
 // rest of YMCC. Hidden WebView documents can still report DOM visible.
 function pauseRendering(){renderGeneration++;if(frame!==null)cancelAnimationFrame(frame);frame=null;last=0;}
@@ -104,16 +107,22 @@ function visibility(){if(document.hidden){neutralize();pauseRendering();}else sc
 // report a transient DOM blur while that owner remains active in full-screen
 // shells; only the native blur/visibility boundary ends a native test session.
 function browserBlur(){if(isNativeRuntime)clearInput();else neutralize();}
-function acceptPad(raw:unknown){nativePad=triggerSnapshot(raw);if(!nativePad.connected){triggerArmed=true;if(isNativeRuntime){haptics.stop();feedbackRunning=false;}}}
+function acceptPad(raw:unknown){
+ if(!canPlay())return;
+ const connected=nativePad.connected;
+ nativePad=triggerSnapshot(raw);
+ if(!nativePad.connected){triggerArmed=!isNativeRuntime;if(isNativeRuntime){haptics.stop();feedbackRunning=false;}}
+ else if(!connected){triggerArmed=!nativePad.lt&&!nativePad.rt;restartHeld=nativePad.restart;}
+}
 function hold(event:PointerEvent,side:'lt'|'rt'){
  if(!ownsBack())return;event.preventDefault();
- if(!playing.value)enterPlay();
+ if(!playing.value)enterPlay();if(!playing.value)return;
  if(side==='lt')pointerLT=true;else pointerRT=true;
  (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
 }
-function togglePedal(event:MouseEvent,side:'lt'|'rt'){if(event.detail!==0)return;if(!playing.value)enterPlay();if(side==='lt')pointerLT=!pointerLT;else pointerRT=!pointerRT;}
+function togglePedal(event:MouseEvent,side:'lt'|'rt'){if(event.detail!==0)return;if(!playing.value)enterPlay();if(!playing.value)return;if(side==='lt')pointerLT=!pointerLT;else pointerRT=!pointerRT;}
 function release(event:PointerEvent,side:'lt'|'rt'){if(side==='lt')pointerLT=false;else pointerRT=false;const el=event.currentTarget as HTMLElement;if(el.hasPointerCapture?.(event.pointerId))el.releasePointerCapture(event.pointerId);}
-function startDrag(event:PointerEvent){if(event.button!==0)return;if(!playing.value)enterPlay();dragging=true;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);}
+function startDrag(event:PointerEvent){if(event.button!==0)return;if(!playing.value)enterPlay();if(!playing.value)return;dragging=true;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);}
 function movePointer(event:PointerEvent){
  if(!playing.value||!dragging)return;
  if(scene.value==='fps'){range.yaw=Math.atan2(Math.sin(range.yaw+event.movementX*.0022),Math.cos(range.yaw+event.movementX*.0022));range.pitch=clamp(range.pitch+event.movementY*.0018,-.3,.3);}
@@ -132,8 +141,8 @@ function draw(now:number){
  let lt=nativePad.lt,rt=nativePad.rt,axes=[...nativePad.axes],restartPressed=nativePad.restart;
  // The browser fallback only exists in H5, never alongside the native input owner.
  if(!isNativeRuntime){const pad=Array.from(navigator.getGamepads?.()||[]).find(p=>p?.connected&&p.mapping==='standard');feedbackPad=(pad as unknown as HapticPad)||null;if(pad){lt=Math.max(lt,pad.buttons[6]?.value||0);rt=Math.max(rt,pad.buttons[7]?.value||0);axes=[pad.axes[0]||0,-(pad.axes[1]||0),pad.axes[2]||0,-(pad.axes[3]||0)];restartPressed=!!pad.buttons[2]?.pressed;}}
- if(!triggerArmed){if(!lt&&!rt)triggerArmed=true;else{lt=0;rt=0;}}
- const active=playing.value&&ownsBack()&&isUiVisible()&&(isNativeRuntime||document.hasFocus());
+ if(!triggerArmed){if((!isNativeRuntime||nativePad.connected)&&!lt&&!rt)triggerArmed=true;else{lt=0;rt=0;}}
+ const active=playing.value&&ownsBack()&&canPlay()&&(isNativeRuntime||document.hasFocus());
  inputActive.value=active;
  const feedbackAllowed=active&&(!isNativeRuntime||nativePad.connected);if(feedbackAllowed&&!feedbackRunning){feedbackRunning=true;void haptics.start();}else if(!feedbackAllowed&&feedbackRunning){haptics.stop();feedbackRunning=false;}
  const gyro=active&&props.connected&&props.enabled&&props.admitted;
@@ -161,7 +170,13 @@ function draw(now:number){
 async function widen(){if(!isNativeRuntime||/[?&]__ymccChild=\d+/.test(location.hash))return;try{const result=await windowApi.controllerEditorWidth(widthOwner,true,2);if(!alive){if(result.ok)await windowApi.controllerEditorWidth(widthOwner,false);return;}widthOwned=result.ok;}catch{/* Keep the local overlay usable. */}}
 onMounted(async()=>{
  void loadRange3D().then(renderer=>{if(!alive){renderer.dispose();return;}range3d=renderer;modelStatus.value='ready';}).catch(()=>{if(alive)modelStatus.value='fallback';});
- void widen();acceptPad(getLastGamepadState());stopPad=onIpc('gamepad.state',acceptPad);
+ if(isNativeRuntime)stopPower=onSharedPowerLifecycle(power=>{
+  const next=power.known===true&&isUiPowerReady(power)?sharedPowerOperationKey(power):undefined;
+  if(next===previewPower)return;
+  previewPower=next;
+  neutralize();
+ },{observeSuspendSerial:true,observeNotificationSequence:true});
+ void widen();stopPad=onIpc('gamepad.state',acceptPad);
  stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible){neutralize();pauseRendering();}else scheduleFrame();});
  window.addEventListener('ipc:window.blur',neutralize);
  window.addEventListener('ipc:gamepad-back',back);window.addEventListener('gp:page-command',pageCommand);
@@ -170,7 +185,7 @@ onMounted(async()=>{
  if(alive){popupFeedback.show(modal.value,props.feedbackOrigin);focusGamepadElement(closeButton.value);}
 });
 onBeforeUnmount(()=>{
- alive=false;haptics.dispose();range3d?.dispose();range3d=null;clearInput();stopPad?.();stopVisibility?.();pauseRendering();emit('settings-host',null);
+ alive=false;haptics.dispose();range3d?.dispose();range3d=null;clearInput();stopPower?.();stopPad?.();stopVisibility?.();pauseRendering();emit('settings-host',null);
  window.removeEventListener('ipc:window.blur',neutralize);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',browserBlur);document.removeEventListener('visibilitychange',visibility);
  if(widthOwned)void windowApi.controllerEditorWidth(widthOwner,false).catch(()=>undefined);if(opener?.isConnected)opener.focus({preventScroll:true});
 });

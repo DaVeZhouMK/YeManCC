@@ -102,6 +102,8 @@
     "native/msi_frontkey_observation_runtime.h",
     "deps/json/json.hpp",
     "tools/fixtures/hc_reviewed_calibration/toolchain.mjs",
+    "tools/fixtures/performance_entry_evidence.mjs",
+    "tools/ymcc_sim/global/fan-api-log-consumer/evidence-dir.mjs",
     "tools/ymcc_sim/global/signal-adapters.mjs",
     "tools/ymcc_sim/global/signal-regressions.mjs",
     "tools/ymcc_sim/global/signal-replay.mjs",

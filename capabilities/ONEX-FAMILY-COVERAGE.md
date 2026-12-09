@@ -1,3 +1,37 @@
+## ONEXPLAYER APEX AIR 现场适配（2026-12-09）
+
+**当前主线：** HC 固定工厂选择器没有 AIR 类。YMCC 已加入独立类 `YeManCC.SourceDevices.OneXPlayerApexAir`，只接受现场确认的 `ONE-NETBOOK / ONEXPLAYER APEX AIR` 板号，不把同 OEM 分支的 Apex i 一并放开。
+
+- **专用键：** 固定 OneXConsole 0.10.4-fix3 的 AIR 分支沿用 `initMatchKeys(U,F)`。默认 Turbo = Ctrl+Win+Alt、Keyboard = Ctrl+Win+O，与 HC `OneXPlayerX1.cs` 两个组合一致。第二包证明两组组合键到达 Windows 的通道不同，主线按下面的家族信号契约接入，仍只公布这两个键；韩语布局备用和弦、CommonHid 专用报告、Orange 和背键未接入。
+- **风扇：** 厂商 AIR 分支设 `ecAccessType=2`（OxpWMI），通用风扇初始化参数为 `common, 1098, 0, 1, 1099, 184`。两个地址值与 HC OneXPlayer3/X2 的 `0x044A/0x044B`、184 量程一致。未从原厂静态资料确认与 HC 的端点、解锁、写入和自动归还整个过程等价，现场包也没有风扇控制回执，因此不注册 EC writer。
+- **其余能力：** 不改变原 Intel TDP 和通用虚拟手柄路径。运动仍选 `DefaultDevice`，沿用现有同源配对与时效判断，不换成旧 Apex 专属矩阵，也不开旧款灯光或充电路由。
+- **验证范围：** 第二包固定快照的 OEM 定向测试 Release/Checked 各 26 项通过，四种故障在两配置均按预期拒绝；全量 OEM 同快照各 44,766 项、3,366 种选择通过，六种故障在两配置均按预期拒绝。全量夹具分别核对返回的原始别名和其余字段的规范语义，未改变产品别名契约。首包 Windows 运动回归夹具共 79 项通过。未做完整 Native 构建、出包或新构建的真机测试。
+
+### 原始现场回执
+
+`0.0.47.0` 日志（香港时间 16:35:49）确认 DMI 为 `ONE-NETBOOK / ONEXPLAYER APEX AIR`，板号与系统型号一致，CPU 报 `INTEL(R) ARC(TM) G3`。`model-adaptation-session.jsonl:2-4` 显示当时 `family=unknown`、`resolved=false`、机型类与 OEM 绑定为空。旧款 Apex 的 `ONEXPLAYER APEX` 和 `ONEXPLAYERAPEX` 两个标签仍只对应原 HC AMD 类。AIR 的未接入能力仍跟踪在 `ONEX-SRC-006` 下；新增的 YMCC 类不更改 HC 工厂计数。
+
+| 能力 | 这份日志证明什么 | 适配决定 |
+| --- | --- | --- |
+| TDP | 既有 Intel helper 有 24 条 daemon MSR 目标字段回读匹配；另有 1 条 CLI 报匹配但无同等详细 MSR 回执。`tdp.log:146` 回读 PL1 从 30 到 55 W、PL2 为 56 W，`:166` 回到 PL1 30 / PL2 31 W。早期 4 次 daemon 启动退出码 3；16:20 仍有恢复失败，之后 `:248` 同进程又有回读。 | 沿用 Intel 路径；不把寄存器设定值当实际功耗、机型上限或稳定唤醒结论。 |
+| 虚拟手柄 | 通用 Elite 有 HidHide 回读、虚拟 XInput slot 1、SDK 实时提交、本地链验证成功（`virtual-adaptation-session.jsonl:9-32`）；当前导出仍有 `target-return.json` 义务。 | 不需要借用旧款机型规则来开启；不把 `045E:028E` 当作内置手柄识别，也不把本地成功当作 Steam 或游戏已消费、关闭后原手柄已归还。 |
+| 陀螺仪 | Windows 陀螺仪与加速度计配对，均为 `ACPI#10EC5280#1`；走 `DefaultDevice` 通用变换（`input-capture.jsonl:2-3`）。 | 保留通用路径；按实体方向验证前不采用旧 Apex 轴矩阵。 |
+| 专用键、风扇、灯光、充电 | 当前专用键观察没有样本；风扇没有主动控制意图；灯光能力未匹配；充电查询明确 `no-charge-route`、未打开 provider。 | 不复用旧款的 HID、EC 或 WMI 写入。 |
+
+### 第二包：OneX 家族公共键盘信号
+
+`YeManCC-logs-20261209-165848-8284-9956265-2-APEX-AIR.zip` 的同 PID/进程创建时间 `focus-trace.log` 中，截至导出 drain 69：
+
+| 信号 | 回执 | 适配 |
+| --- | --- | --- |
+| Turbo | 19 组完整 `Ctrl+Alt+左 Win` 按下和松开，只保留在 Raw Input（首组 `focus-trace.log:10`）。对应句柄的导出时接口名为 `1A86:FE00 / MI_00` 的键盘类接口，`keyboard-device-origins.json` 另有该接口的设备树记录。 | 家族 `OneXCommonKeyboard` profile 复用 X1 和弦，只从精确键盘接口读取 Turbo；使用现有 `WM_INPUT` 和快捷键队列，不开 HID 读写句柄。 |
+| Keyboard | `focus-trace.log:65,117` 各有完整 `Ctrl+左 Win+O` 的低级钩子边沿；对应 Raw Input 缺 `O` 按下。 | 保持低级钩子单独解释 Keyboard；不把两个来源的键态拼接，不把 `O` 松开合成为按下。 |
+| G 候选 | 有 8 组 `Win 按下、Win 松开、G 松开`；没有配对的 `G` 按下及实体键标签。 | 保留线索，不新映射 G 键。 |
+| 风扇 | 当前 PID 的 `fan-api.log:1-3` 只有诊断开关；`fan-lifecycle.log` 当前进程仍为 `no-active-control-intent`。 | 原厂 `OxpWMI` 和 HC 地址一致仍只算来源证据。先只读核对 `root\WMI:SuRwECRegInterface` 实例和读方法，再取得原厂转速与返回自动模式的回执。 |
+| 灯光 | `native-lifecycle.log:1389,1577` 查询均为 `ledAvailable=false / machine-unsupported`，未发出写入；键盘 `MI_00` 不是 HC 灯光 vendor collection 的证据。 | 先采 `FF00:0001` vendor collection 的方向、报告长度及原厂切换前后的报告；不得只按 `1A86:FE00` 借用 OneXPlayer 3 writer。 |
+
+准入按信号，不按营销名称或家族通配：`usesCommonKeyboardSignal` 独立于机型 DMI 和 HID/风扇/灯光协议。AIR 是当前首个成员；其他机型确认同一键盘接口、两组完整边沿及来源后接入同一实现，旧 Apex、X1、X2、OneXPlayer 3 的既有路径不变。旧日志上看见 Windows 边沿不等于新构建的快捷键已在真机执行。现场下一步用新构建录两枚键的按下和松开；风扇和灯光应另取原厂操作和硬件回执，而不是重导同一类日志。ZIP 校验与证据索引见同目录 `ONEX-FAMILY-COVERAGE.json`。
+
 <!-- HC100-INTEL-OP3-LIFECYCLE:BEGIN -->
 ## Intel OP3 当前停止链与身份证据（2026-11-07）
 

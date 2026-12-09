@@ -23,11 +23,13 @@ const CONFIRMED_CONTROL_LABELS: ReadonlySet<string> = new Set([
 export function compactFanStatus(detail: string): string {
   const message = detail.trim();
   if (Object.prototype.hasOwnProperty.call(LONG_STATUS_LABELS, message)) return LONG_STATUS_LABELS[message];
-  if (/FAN_DEVICE_GATE_DENIED|设备门拒绝|设备类型.*不在/i.test(message)) return '机型暂未适配';
+  if (/会话令牌\s*ACL/i.test(message)) return '风扇会话权限异常';
+  if (/设备类型.*不在/i.test(message)) return '机型暂未适配';
   if (/FAN_UNSUPPORTED|风扇不支持/i.test(message)) return '机型暂不支持';
   if (/REAL_WRITE_AUTH_REQUIRED|写入.*未.*验证|能力待确认|写入.*恢复验证尚未完成/i.test(message)) return '控制能力待确认';
   if (/依赖校验失败|环境不可用|Fan Host 不存在|runtimeconfig|Windows Desktop Runtime|程序集|FileNotFoundException|DllNotFoundException/i.test(message)) return '风扇环境不可用';
   if (/AUTH_REQUIRED|AUTH_REJECTED|UNAUTHORIZED|FORBIDDEN|凭据|授权失败/i.test(message)) return '风扇授权失败';
+  if (/FAN_DEVICE_GATE_DENIED|设备门拒绝/i.test(message)) return '风扇握手未通过';
   if (/FAN_ROUTE_CONFLICT|HC_OPENLIB_CONFLICT|EXTERNAL_FAN_OWNER|其他风扇控制程序/i.test(message)) return '其他程序正在控制';
   if (/LEASE_INVALID|LEASE_REQUIRED|租约.*失效|lease/i.test(message)) return '控制已失效，请重试';
   if (/POWER_SUSPENDING|睡眠中/i.test(message)) return '睡眠中';

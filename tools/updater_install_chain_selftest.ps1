@@ -259,6 +259,10 @@ function New-OldInstall(
   Copy-TreeChecked (Join-Path $PackageRoot 'YeManCC\CustomSteamLibrary') $CustomDir
   Set-Content -LiteralPath (Join-Path $ExeDir 'version.json') -Value '{"version":"0.0.10","notes":"old"}' -Encoding UTF8
   Set-Content -LiteralPath (Join-Path $ExeDir 'index.html') -Value 'old-index' -Encoding UTF8
+  $oldBridge = Join-Path $ExeDir 'YMCCOverlayBridge.dll'
+  if (Test-Path -LiteralPath $oldBridge -PathType Leaf) {
+    [IO.File]::WriteAllText($oldBridge, 'prior installed bridge fixture')
+  }
   Set-Content -LiteralPath (Join-Path $ExeDir 'YeMan-Support.html') -Value 'old-support' -Encoding UTF8
   Set-Content -LiteralPath (Join-Path $PcDir 'Sleep\system-blacklist.txt') -Value 'old-system-rule' -Encoding UTF8
   Set-Content -LiteralPath (Join-Path $PcDir 'Sleep\player-blacklist.txt') -Value 'player-owned-rule' -Encoding UTF8
@@ -586,6 +590,11 @@ function Invoke-InstallChainFixture([string]$testRoot) {
   if (!$successResult.Committed) { throw "success round did not commit: $($successResult.FailureMessage)" }
   Assert-Equal ((Get-Content -LiteralPath (Join-Path $successResult.ExeDir 'version.json') -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json).version ([string]$manifest.version) 'success installed version'
   Assert-FileMatch (Join-Path $packageRoot 'YeManCC\index.html') (Join-Path $successResult.ExeDir 'index.html') 'success program files'
+  $releaseBridge = Join-Path $packageRoot 'YeManCC\YMCCOverlayBridge.dll'
+  if (Test-Path -LiteralPath $releaseBridge -PathType Leaf) {
+    Assert-FileMatch $releaseBridge (Join-Path $successResult.ExeDir 'YMCCOverlayBridge.dll') 'success RTSS bridge provision source'
+    Assert-FileMatch (Join-Path $packageRoot 'PowerControl\RTSS-start.ps1') (Join-Path $successResult.PcDir 'RTSS-start.ps1') 'success RTSS compatibility startup'
+  }
   Assert-FileMatch (Join-Path $packageRoot 'YeManCC\YeMan-Support.html') (Join-Path $successResult.ExeDir 'YeMan-Support.html') 'success support page'
   Assert-FileMatch (Join-Path $packageRoot 'PowerControl\Sleep\system-blacklist.txt') (Join-Path $successResult.PcDir 'Sleep\system-blacklist.txt') 'success system blacklist'
   Assert-FileMatch (Join-Path $packageRoot 'PowerControl\redist\HidHide_1.5.230_x64.exe') (Join-Path $successResult.PcDir 'redist\HidHide_1.5.230_x64.exe') 'success HidHide installer deployment'
@@ -619,6 +628,10 @@ function Invoke-InstallChainFixture([string]$testRoot) {
   if (!$failureResult.RollbackSucceeded) { throw "failure round did not complete rollback: $($failureResult.FailureMessage)" }
   Assert-Equal ((Get-Content -LiteralPath (Join-Path $failureResult.ExeDir 'version.json') -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json).version '0.0.10' 'rollback installed version'
   Assert-Equal (Get-Content -LiteralPath (Join-Path $failureResult.ExeDir 'index.html') -Raw).Trim() 'old-index' 'rollback program file'
+  if (Test-Path -LiteralPath $releaseBridge -PathType Leaf) {
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $failureResult.ExeDir 'YMCCOverlayBridge.dll'))) 'prior installed bridge fixture' 'rollback restores the previous RTSS bridge provision source'
+    Write-Output 'RTSS bridge handoff: committed package bytes match; rollback restores the old source'
+  }
   Assert-Equal (Get-Content -LiteralPath (Join-Path $failureResult.ExeDir 'YeMan-Support.html') -Raw).Trim() 'old-support' 'rollback support page'
   Assert-Equal (Get-Content -LiteralPath (Join-Path $failureResult.PcDir 'Sleep\system-blacklist.txt') -Raw).Trim() 'old-system-rule' 'rollback system blacklist'
   Assert-Equal (Get-Content -LiteralPath (Join-Path $failureResult.PcDir 'Sleep\player-blacklist.txt') -Raw).Trim() 'player-owned-rule' 'rollback player blacklist'

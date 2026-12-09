@@ -3,13 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createRequire} from 'node:module';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 
-const root=path.resolve(import.meta.dirname,'..');
-assert(process.argv[2], 'Supply a fresh evidence directory');
-const out=path.resolve(process.argv[2]);
-fs.mkdirSync(out);
-const {build}=createRequire(path.join(root,'package.json'))('esbuild');
-const fixturePath='C:\\YMCC-HudChoiceFixture\\yeman-settings.json';
+const root=path.resolve(import.meta.dirname,'..'),workspace='G:/YeManCC-Work';
+assert(process.argv.length===2,'Evidence directory is retired; this fixture writes its result to stdout');
+assert(!process.env.ESBUILD_BINARY_PATH,'Unset ESBUILD_BINARY_PATH for this fixture');
+function workspaceFile(file){const physical=fs.realpathSync.native(file),relative=path.relative(workspace,physical);assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&fs.statSync(physical).isFile());return physical;}
+await withHwinfoFixtureOutput(null,'hud-choice-receipt',async out=>{
+const require=createRequire(path.join(root,'package.json')),esbuild=workspaceFile(require.resolve('esbuild'));
+const scoped={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:workspaceFile(createRequire(esbuild).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`))};
+const previous=Object.fromEntries(Object.keys(scoped).map(key=>[key,process.env[key]]));Object.assign(process.env,scoped);let stop;
+try{
+const {build,stop:stopBuild}=require(esbuild);stop=stopBuild;
+const fixturePath=path.win32.join(out,'yeman-settings.json');
 const ports={
   './api':`
     const state=()=>globalThis.hudChoiceFixture;
@@ -17,15 +23,18 @@ const ports={
     export const fs={exists:async()=>{throw Error('unexpected legacy read');}};
     export const settingsStore={
       async read(file){verify(file);return {content:JSON.stringify(state().document),stamp:'1:1:1'};},
-      async write(file,content){
-        verify(file);
+      async writeMonitorEditor(file,content,{baseline}){
+        verify(file);if(!baseline?.rtss)throw Error('missing monitor editor preimage');
         const s=state(),next=JSON.parse(content),behavior=s.behavior;
         s.writes.push(next);
+        if(s.writeBarrier){s.writeBarrier.enter();await s.writeBarrier.wait;}
         if(behavior==='reject')throw Error('storage rejected');
         if(behavior==='wrong-preset-fields') {
           const hud=next.rtss.monitorOutput.ymcc;
           hud.fields.cpuTemp=!hud.fields.cpuTemp;
           s.document=next;
+        } else if(behavior==='wrong-editor-field') {
+          next.rtss.monitorOutput.ymcc.font='system';s.document=next;
         } else if(behavior!=='mismatch')s.document=next;
         return {ok:true,content:JSON.stringify(s.document)};
       }
@@ -37,8 +46,8 @@ const ports={
 };
 const bundle=await build({absWorkingDir:root,bundle:true,write:false,platform:'node',format:'esm',stdin:{resolveDir:root,loader:'ts',contents:`
   export {normalizeSettings, setSettingsDirectory} from './src/bridge/settingsRepository';
-  export {readMonitorOutputPreferences, saveMonitorHudChoice, onMonitorOutputPreferencesChanged} from './src/bridge/monitorOutput';
-  export {normalizeMonitorOutput, monitorHudChoiceContext, switchMonitorHudTemplate, resetMonitorHudTemplate} from './src/bridge/monitorHudModel';
+  export {readMonitorOutputPreferences, saveMonitorHudChoice, saveMonitorEditorChanges, onMonitorOutputPreferencesChanged} from './src/bridge/monitorOutput';
+  export {normalizeMonitorOutput, monitorHudChoiceContext, monitorEditorContext, switchMonitorHudTemplate, resetMonitorHudTemplate} from './src/bridge/monitorHudModel';
 `},plugins:[{name:'memory-storage-and-inert-output',setup(b){
   b.onResolve({filter:/^\.\//},({path:request,importer})=>Object.hasOwn(ports,request)&&
     /[/\\](settingsRepository|monitorOutput)\.ts$/.test(importer)?{path:request,namespace:'fixture'}:undefined);
@@ -116,6 +125,46 @@ await assert.rejects(m.saveMonitorHudChoice(presetScope,{key:'dataPreset',from:'
 assert.equal(f.document.rtss.monitorOutput.ymcc.dataPreset,preset.from);
 assert.equal(published.length,2);
 cases.push('Matching the preset ID alone cannot confirm a mismatched field receipt');
+f.behavior='ok';
+{
+  const context=m.monitorHudChoiceContext(await m.readMonitorOutputPreferences());
+  const intent={key:'crosshair',value:'cross'};
+  const queued=m.saveMonitorHudChoice(context,intent);intent.value='none';
+  const committed=await queued;
+  assert.equal(committed.ymcc.crosshair,'cross','queued choice followed a mutated caller object');
+  cases.push('Queued discrete choice keeps the submitted value');
+}
+{
+  const context=m.monitorEditorContext(await m.readMonitorOutputPreferences());
+  const change={context,update:p=>{p.ymcc.textScale=1.2},matches:p=>p.ymcc.textScale===1.2};
+  const batch=new Map([['textScale',change]]),writes=f.writes.length;
+  const queued=m.saveMonitorEditorChanges(batch);
+  change.update=p=>{p.ymcc.textScale=1.6};batch.clear();
+  const {saved,changed}=await queued;
+  assert.equal(saved.ymcc.textScale,1.2,'queued editor batch lost its submitted change');
+  assert.deepEqual([...changed],['textScale']);assert.equal(f.writes.length,writes+1);
+  cases.push('Queued editor batch owns its entries and callbacks');
+}
+{
+  const context=m.monitorEditorContext(await m.readMonitorOutputPreferences());
+  const change={context,update:p=>{p.ymcc.textScale=1.5},matches:p=>p.ymcc.textScale===1.5&&p.ymcc.font==='mono'};
+  const batch=new Map([['textScale',change]]),publications=published.length;
+  let enter,release;const entered=new Promise(resolve=>{enter=resolve}),wait=new Promise(resolve=>{release=resolve});
+  f.behavior='wrong-editor-field';f.writeBarrier={enter,wait};
+  const queued=m.saveMonitorEditorChanges(batch);
+  const observation=queued.then(()=>{throw Error('write did not reach fixture barrier')},error=>{throw error});
+  try{
+    await Promise.race([entered,observation]);change.matches=()=>true;batch.clear();release();
+    await assert.rejects(queued,/回执未确认|保存回读不一致/);
+    assert.equal(published.length,publications);
+  }finally{release();f.writeBarrier=null;f.behavior='ok';}
+  cases.push('Changing original editor batch during receipt cannot make a mismatched write pass');
+}
 off();
-fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,storageWrites:f.writes.length,published:published.length},null,2)+'\n');
+console.log('YMCC_HUD_CHOICE_RECEIPT_RESULT '+JSON.stringify({cases,storageWrites:f.writes.length,published:published.length}));
 console.log(`PASS ${cases.length} monitor HUD choice receipt cases`);
+
+}finally{
+ try{stop?.();}finally{for(const [key,value] of Object.entries(previous))value===undefined?delete process.env[key]:process.env[key]=value;}
+}
+});

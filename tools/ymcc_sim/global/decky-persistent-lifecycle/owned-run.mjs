@@ -90,12 +90,12 @@ export function originalOfflineConsumer(source){
  const admissionClose='\n        };',admissionTerminator=main.indexOf(admissionClose,admissionStart.index);
  assert(admissionTerminator>admissionStart.index,'ORIGINAL_OFFLINE_CONSUMER_ADMISSION_END');
  const admissionEnd=admissionTerminator+admissionClose.length;
- const healthBegin=main.indexOf('    config.connectionHealth='),healthTerminator=main.indexOf('\n    };',healthBegin);
+ const healthBegin=main.indexOf('    config.scopedConnectionHealth='),healthTerminator=main.indexOf('\n    };',healthBegin);
  assert(healthBegin>=0&&healthTerminator>healthBegin,'ORIGINAL_OFFLINE_CONSUMER_HEALTH_BOUNDARIES');
  const healthEnd=healthTerminator+7;
  const plan=main.slice(begin,diagnostic).trim(),log=main.slice(diagnostic,diagnosticEnd).trim();
  const admission=main.slice(admissionStart.index,admissionEnd).trim().replace(/^config.launchAdmission=/,'return ');
- const health=main.slice(healthBegin,healthEnd).trim().replace(/^config.connectionHealth=/,'return ');
+ const health=main.slice(healthBegin,healthEnd).trim().replace(/^config[.]scopedConnectionHealth=/,'return adaptFixtureHealth(').replace(/;$/,');');
  const changedBegin=uniqueAnchor(main,'    config.changed=','offline runtime changed'),demandBegin=main.indexOf('            g_steamModeObserver.setDemand(',changedBegin);
  const guard=main.match(/            if \(state.phase != "starting"[^\r\n]+g_deckyMirrorBroker.stop\(\); \}/)?.[0];
  assert(guard&&demandBegin>changedBegin,'ORIGINAL_OFFLINE_CHANGED_PREFIX');

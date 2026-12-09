@@ -1,4 +1,4 @@
-// Control consumes only Displayed. HUD Presented/RTSS fallback never becomes a control receipt.
+// Control consumes only its own Displayed receipt, not the HUD FPS packet.
 import type { MonitorSnapshotView } from './monitorData';
 export interface DisplayedFramerate {
   readonly source: 'hwinfo-displayed';

@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <climits>
+#include <cstdint>
 #include <string_view>
 #include "monitor_hw_text.h"
 // HWiNFO already publishes its selected PresentMon process in the sensor's
@@ -50,4 +51,7 @@ inline TargetMatch match(std::string_view caption,std::wstring_view game,UINT an
     return order==CSTR_EQUAL?TargetMatch::Exact:order&&utf8?TargetMatch::Foreign:TargetMatch::Unknown;
 }
 inline bool targetMatches(std::string_view caption,std::wstring_view game) noexcept {return match(caption,game)!=TargetMatch::Foreign;}
+inline bool losslessPresented(std::uint32_t group,std::string_view caption) noexcept {
+    return group==0xF0000FF0u && match(caption,L"LosslessScaling.exe")==TargetMatch::Exact;
+}
 }

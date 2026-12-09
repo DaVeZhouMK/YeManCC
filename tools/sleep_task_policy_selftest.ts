@@ -136,8 +136,12 @@ rejectNative('retry-confirm-timeout');
 
 // Physical path 1: original 506 or an owned retry, bounded to 30 seconds.
 requireNative('SG_S0_ENTRY_FAILURE_WINDOW_MS = 30000ULL');
+const entryFence = section('static bool sgKernelPowerWakePredatesLatestEntry(', 'static bool sgSleepTimeoutDeferReentryPublication(', readSource('native/sleep_timeout_native.inc'));
+assert.match(entryFence, /g_sgLatestSleepEntryFileTime\.load\(std::memory_order_acquire\)/);
+assert.match(entryFence, /g_sgKernelCycles\.latest\(\)\.entry/);
+assert.match(entryFence, /if\(at>=latest\)return false;/);
 const entryWindow = section('static bool sgEntryFailureWindowEligible(ULONGLONG nowTick) {', 'static void sgArmMonitorEntryFailureTimer(');
-assert.match(entryWindow, /!ownedRetry &&[\s\S]*?g_sgLatestUserSleepEntryFileTime\.load\(std::memory_order_acquire\)!=intent \|\|\s*g_sgLastKernel506EventFileTime\.load\(std::memory_order_acquire\)!=intent \|\|\s*g_sgLastKernel506Reason\.load\(std::memory_order_acquire\)!=1 \|\|\s*g_sgLatestSleepEntryFileTime\.load\(std::memory_order_acquire\)>intent/,
+assert.match(entryWindow, /!ownedRetry &&[\s\S]*?g_sgLatestUserSleepEntryFileTime\.load\(std::memory_order_acquire\)!=intent \|\|\s*g_sgLastKernel506EventFileTime\.load\(std::memory_order_acquire\)!=intent \|\|\s*g_sgLastKernel506Reason\.load\(std::memory_order_acquire\)!=1 \|\|\s*(?:\/\/[^\n]*\n\s*)?sgKernelPowerWakePredatesLatestEntry\(0,intent,nullptr\)/,
   'unowned entry-failure repair must match the current physical 506, not a provisional or superseded origin');
 assert.match(entryWindow, /\(now-request\)\/10000ULL <= SG_S0_ENTRY_FAILURE_WINDOW_MS/);
 assert.match(entryWindow, /wakeReason >= 0 && wakeReason != 1 && wakeReason != 20 &&\s*sgEntryFailureWindowEligible\(nowTick\)/);
@@ -208,7 +212,10 @@ requireNative('sleep automatic wake held for explicit user resume');
 requireNative('handlePowerResumeNotification(SgWork::WakeSuspend, "resume_suspend")');
 requireNative('sgAbortSleepIntent("s0-user-power-button-wake", eventFileTime)');
 assert.match(section('case WM_SG_S4_WAKE:', 'case WM_POWERBROADCAST:'), /originalWake=static_cast<ULONGLONG>\(l\)[\s\S]*?sgAbortSleepIntent\("kernel-s4-wake", originalWake\)/);
-requireNative('sgAbortSleepIntent("query-canceled", powerReceipt.fileTime100ns)');
+const queryRejected = section('else if (w == PBT_APMQUERYSUSPENDFAILED || w == PBT_APMQUERYSTANDBYFAILED) {', 'else if (w == PBT_APMRESUMEAUTOMATIC) {');
+assert.match(queryRejected, /const auto rejectedAt=powerReceipt\.fileTime100ns;/);
+assert.match(queryRejected, /!sgKernelPowerWakePredatesLatestEntry\(0,rejectedAt,nullptr\)/);
+assert.match(queryRejected, /sgClearUnexpectedWake\("query-canceled", true, rejectedAt\);\s*if \(!queryFailureCurrent\(\)\) return TRUE;\s*sgAbortSleepIntent\("query-canceled", rejectedAt\);/);
 const failureRecovery = section('static void sgFinishSleepRetryFailure(const char* reason,', 'static bool sgArmSleepRetryTimer(');
 assert.match(failureRecovery, /if \(staleCleanup\(\)\) return;[\s\S]*?compare_exchange_strong\(\s*expectedIntent,0,[\s\S]*?sgQueueWork\(SgWork::WakeSuspend, generation\);/);
 

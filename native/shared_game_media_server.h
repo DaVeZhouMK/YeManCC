@@ -27,10 +27,11 @@ inline ByteRange parseRange(const std::string& text,uint64_t size) {
 }
 class Server {
     struct Asset {fs::path path;std::string mime,key,fallback;powerPolicy::Ticket power;};
+    struct Connection {SOCKET socket; sleeppower::SharedPowerV1 sleep;};
     const sleeppower::Reader sleepPower_;
     SOCKET listener_=INVALID_SOCKET;unsigned short port_=0;std::string token_=randomId()+randomId();
     std::atomic<bool> stopping_{false};std::thread acceptor_;std::vector<std::thread> workers_;
-    std::mutex mutex_;std::condition_variable ready_;std::deque<SOCKET> queue_;std::set<SOCKET> active_;std::map<SOCKET,sleeppower::SharedPowerV1> activeVideos_;std::map<std::string,Asset> assets_;
+    std::mutex mutex_;std::condition_variable ready_;std::deque<Connection> queue_;std::set<SOCKET> active_;std::map<SOCKET,sleeppower::SharedPowerV1> activeVideos_;std::map<std::string,Asset> assets_;
     std::map<std::string,uint64_t> bindingRevisions_;
     bool reconcileLocked(const Json& entry,const std::string& key){
         // A resolve worker may finish after a newer edit has revoked its URLs.
@@ -63,7 +64,8 @@ class Server {
     }
     static bool sendAll(SOCKET s,const char* p,size_t n){while(n){int sent=send(s,p,static_cast<int>(std::min<size_t>(n,65536)),0);if(sent<=0)return false;p+=sent;n-=sent;}return true;}
     static void error(SOCKET s,int code,const std::string& reason,const std::string& extra={}){auto text="HTTP/1.1 "+std::to_string(code)+" "+reason+"\r\nContent-Length: 0\r\nConnection: close\r\n"+extra+"\r\n";sendAll(s,text.data(),text.size());}
-    void serve(SOCKET s){
+    void serve(const Connection& connection){
+        const auto s=connection.socket;
         DWORD timeout=5000;setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);
         std::string h;char buffer[8192];while(h.find("\r\n\r\n")==std::string::npos){auto n=recv(s,buffer,sizeof buffer,0);if(n<=0)return;h.append(buffer,n);if(h.size()>8192){error(s,431,"Headers Too Large");return;}}
         auto e=h.find("\r\n");auto line=h.substr(0,e);auto sp=line.find(' '),last=line.rfind(' ');if(sp==std::string::npos||last==sp){error(s,400,"Bad Request");return;}
@@ -80,10 +82,9 @@ class Server {
             error(s,204,"No Content","Access-Control-Allow-Origin: "+origin+"\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n");return;
         }
         const bool video=asset.mime.rfind("video/",0)==0;
-        sleeppower::SharedPowerV1 sleep;
+        const auto& sleep=connection.sleep;
         if(video){
-            // Bind the connection, not the cached URL, to the current sleep cycle.
-            if(sleepPower_&&!sleeppower::capturePower(sleepPower_,sleep)){error(s,403,"Wallpaper Paused");return;}
+            if(sleepPower_&&!sleeppower::powerAdmitted(sleep)){error(s,403,"Wallpaper Paused");return;}
             std::lock_guard lock(mutex_);activeVideos_.emplace(s,sleep);
         }
         const auto admitted=[&]{return !video||(powerPolicy::current(asset.power)&&
@@ -115,10 +116,25 @@ class Server {
     }
 public:
     explicit Server(sleeppower::Reader sleepPower=nullptr):sleepPower_(sleepPower){WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w))throw std::runtime_error("media-winsock-failed");listener_=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(listener_==INVALID_SOCKET){WSACleanup();throw std::runtime_error("media-socket-failed");}BOOL exclusive=TRUE;setsockopt(listener_,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof exclusive);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);if(bind(listener_,reinterpret_cast<sockaddr*>(&a),sizeof a)||listen(listener_,8)){closesocket(listener_);WSACleanup();throw std::runtime_error("media-listen-failed");}int n=sizeof a;getsockname(listener_,reinterpret_cast<sockaddr*>(&a),&n);port_=ntohs(a.sin_port);
-        for(int i=0;i<2;i++)workers_.emplace_back([this]{for(;;){SOCKET s;{std::unique_lock lock(mutex_);ready_.wait(lock,[this]{return stopping_||!queue_.empty();});if(stopping_)return;s=queue_.front();queue_.pop_front();active_.insert(s);}try{serve(s);}catch(...){error(s,500,"Media Error");}{std::lock_guard lock(mutex_);active_.erase(s);activeVideos_.erase(s);}shutdown(s,SD_BOTH);closesocket(s);}});
-        acceptor_=std::thread([this]{while(!stopping_){auto s=accept(listener_,nullptr,nullptr);if(s==INVALID_SOCKET)break;bool accepted=false;{std::lock_guard lock(mutex_);if(!stopping_&&queue_.size()<4){queue_.push_back(s);accepted=true;}}if(accepted)ready_.notify_one();else closesocket(s);}});
+        for(int i=0;i<2;i++)workers_.emplace_back([this]{for(;;){
+            Connection connection{};
+            {std::unique_lock lock(mutex_);ready_.wait(lock,[this]{return stopping_||!queue_.empty();});if(stopping_)return;
+             connection=queue_.front();queue_.pop_front();active_.insert(connection.socket);}
+            const auto s=connection.socket;
+            try{serve(connection);}catch(...){error(s,500,"Media Error");}
+            {std::lock_guard lock(mutex_);active_.erase(s);activeVideos_.erase(s);}shutdown(s,SD_BOTH);closesocket(s);
+        }});
+        acceptor_=std::thread([this]{while(!stopping_){
+            const auto s=accept(listener_,nullptr,nullptr);if(s==INVALID_SOCKET)break;
+            Connection connection{s,{}};
+            // HTTP headers and a worker can both be late. Video may only use
+            // this original socket's scope; static assets ignore the receipt.
+            if(sleepPower_) (void)sleeppower::capturePower(sleepPower_,connection.sleep);
+            bool accepted=false;{std::lock_guard lock(mutex_);if(!stopping_&&queue_.size()<4){queue_.push_back(connection);accepted=true;}}
+            if(accepted)ready_.notify_one();else closesocket(s);
+        }});
     }
-    ~Server(){stopping_=true;shutdown(listener_,SD_BOTH);closesocket(listener_);{std::lock_guard lock(mutex_);for(auto s:active_)shutdown(s,SD_BOTH);for(auto s:queue_)closesocket(s);queue_.clear();}ready_.notify_all();if(acceptor_.joinable())acceptor_.join();for(auto& t:workers_)if(t.joinable())t.join();WSACleanup();}
+    ~Server(){stopping_=true;shutdown(listener_,SD_BOTH);closesocket(listener_);{std::lock_guard lock(mutex_);for(auto s:active_)shutdown(s,SD_BOTH);for(const auto& connection:queue_)closesocket(connection.socket);queue_.clear();}ready_.notify_all();if(acceptor_.joinable())acceptor_.join();for(auto& t:workers_)if(t.joinable())t.join();WSACleanup();}
     void powerChanged(){if(!powerPolicy::blocked())return;std::lock_guard lock(mutex_);for(const auto& video:activeVideos_)shutdown(video.first,SD_BOTH);}
     void sleepChanged(){
         if(!sleepPower_)return;

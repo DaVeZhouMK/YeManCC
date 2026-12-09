@@ -28,12 +28,42 @@ const inside=(base,p)=>{const rel=path.relative(base,p);return rel!==''&&!rel.st
 const allowed=allowedRoots.find(base=>inside(base,out));
 assert(allowed,'Output must be a fresh child of an existing compact protocol evidence family');
 assert(!/["%\r\n]/.test(out),'Unsupported shell path');
+const driveRoot=path.resolve('G:/YeManCC-Work');
+assert(process.platform==='win32'&&inside(driveRoot,out),'Compact fixture output must stay inside G:/YeManCC-Work');
+// Reject redirected ancestors before mkdir can create anything through them.
+let ancestor=driveRoot;
+for(const part of ['',...path.relative(driveRoot,path.dirname(out)).split(path.sep)]){
+ if(part)ancestor=path.join(ancestor,part);
+ const entry=fs.lstatSync(ancestor,{throwIfNoEntry:false});
+ if(!entry)break;
+ assert(entry.isDirectory()&&!entry.isSymbolicLink()&&!path.relative(ancestor,fs.realpathSync.native(ancestor)),'Compact fixture output must use ordinary directories');
+}
 fs.mkdirSync(allowed,{recursive:true});
-assert(inside(fs.realpathSync.native(allowed),path.join(fs.realpathSync.native(path.dirname(out)),path.basename(out))),'Output parent must exist within the evidence root');
+assert(inside(allowed,path.join(fs.realpathSync.native(path.dirname(out)),path.basename(out))),'Output parent must exist within the evidence root');
 fs.mkdirSync(out); // Exclusive claim: an existing directory is never reused.
+const ownedOut=fs.lstatSync(out,{bigint:true});
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const hash=f=>sha(fs.readFileSync(f));
 const save=(name,value)=>fs.writeFileSync(path.join(out,name),JSON.stringify(value,null,2)+'\n',{flag:'wx'});
+const buildArtifacts=[];
+function binaryArtifact(mode,leaf){
+ const file=path.join(out,mode,leaf),entry=fs.lstatSync(file);
+ assert(inside(out,file)&&entry.isFile()&&entry.nlink===1&&!path.relative(file,fs.realpathSync.native(file)),'Unexpected compact build artifact: '+file);
+ return {path:file,bytes:entry.size,sha256:hash(file)};
+}
+function reclaimPassedBinaries(){
+ const current=fs.lstatSync(out,{bigint:true});
+ assert(current.dev===ownedOut.dev&&current.ino===ownedOut.ino&&current.birthtimeNs===ownedOut.birthtimeNs,'Compact evidence root replaced');
+ assert(buildArtifacts.length===4,'Expected both compiler artifact pairs');
+ // Check the complete set before unlinking anything. Fingerprints already live
+ // in the per-profile include traces, including if a later unlink fails.
+ for(const row of buildArtifacts){
+  const [mode,leaf]=path.relative(out,row.path).split(path.sep);
+  const fresh=binaryArtifact(mode,leaf);
+  assert(fresh.path===row.path&&fresh.bytes===row.bytes&&fresh.sha256===row.sha256,'Compact artifact changed: '+row.path);
+ }
+ for(const row of buildArtifacts){fs.unlinkSync(row.path);row.removed=true;}
+}
 const remaining=()=>{const n=Math.floor(deadline-performance.now());assert(n>0,'120 second total budget exhausted');return n;};
 const result={schemaVersion:1,status:'INCOMPLETE',startedAt,budgetMs:120000,out,configurations:[],performanceMeasured:false,productStarted:false,sdkOrDeviceStarted:false,newDefaultIds:0,caseGroup,priorChargedMs};
 const originals=new Map(), generated=[], fragments=[];
@@ -118,7 +148,9 @@ function runStage(name,exe,args,cwd,allowSemanticFailure=false){
  const quote=s=>"'"+s.replaceAll("'","''")+"'";
  const script=put(name+'/owned-stage.ps1',"$ErrorActionPreference='Stop'\nAdd-Type -TypeDefinition @'\n"+jobSource+"\n'@\nexit [CompactOwnedStage]::Run("+[exe,args,cwd,stdout,stderr,receipt].map(quote).join(',')+','+Math.max(1,remaining()-2500)+')\n');
  const stageStarted=performance.now(),timeout=remaining();
- const p=spawnSync(path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script],{cwd,windowsHide:true,encoding:'utf8',timeout,maxBuffer:2*1024*1024});
+ const redirected=new Set(['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR','VSCMD_SKIP_SENDTELEMETRY','_LINK_']);
+ const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>!redirected.has(key.toUpperCase()))),TEMP:dir,TMP:dir,TMPDIR:dir,ESBUILD_TEMP_DIR:dir,VSCMD_SKIP_SENDTELEMETRY:'1'};
+ const p=spawnSync(path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script],{cwd,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:2*1024*1024});
  fs.writeFileSync(path.join(dir,'supervisor.stdout.log'),p.stdout||'');fs.writeFileSync(path.join(dir,'supervisor.stderr.log'),p.stderr||'');
  const row={name,command:{exe,args,cwd},effectiveTimeoutMs:timeout,elapsedMs:performance.now()-stageStarted,exitCode:p.status,signal:p.signal,spawnError:p.error?{code:p.error.code,message:p.error.message}:null,stdout,stderr};
  if(fs.existsSync(receipt))row.owned=JSON.parse(fs.readFileSync(receipt,'utf8'));result.configurations.push(row);save(name.replaceAll('/','-')+'-progress.json',result);
@@ -130,7 +162,7 @@ if(options['--sdk-first-response'])Object.assign(directedPlan,Object.fromEntries
  'logging-sdk-bad-request','logging-sdk-bad-power','logging-sdk-stale-binding','logging-sdk-private-pipe'].map(name=>[name,1])));
 const requestBudgetPlan={"request-budget-normal-no-diagnostic":1,"request-budget-diagnostic-small":1,"request-budget-diagnostic-exact-limit":1,"request-budget-diagnostic-one-byte-short":1,"request-budget-diagnostic-full-limit":1,"request-budget-diagnostic-over-limit":1,"request-budget-utf8-exact-limit":1,"request-budget-non-frame":1,"request-budget-unbound":1,"request-budget-invalid-token":1,"request-budget-empty":1,"request-budget-missing-terminal-brace":1,"request-budget-negative-old-order":1,"request-budget-no-diagnostic-exact-limit":1};
 try {
-  const sourceFiles=['native/main.cpp','native/msi_virtual_report_diagnostic_runtime.h','native/input_host_compact_frame_reply.h','native/game_feedback_receipt.h','deps/json/json.hpp','tools/virtual_ack_parser_contract_selftest.cpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/inputhost_compact_reply/native.mjs','tools/fixtures/inputhost_compact_reply/native_cases.cpp'];
+  const sourceFiles=['native/main.cpp','native/msi_virtual_report_diagnostic_runtime.h','native/input_host_compact_frame_reply.h','native/game_feedback_receipt.h','native/touch_haptic_dispatch.h','deps/json/json.hpp','tools/virtual_ack_parser_contract_selftest.cpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/inputhost_compact_reply/native.mjs','tools/fixtures/inputhost_compact_reply/native_cases.cpp'];
  for(const f of sourceFiles){remaining();const text=freeze(f);if(f==='native/main.cpp')main=text;if(f==='native/msi_virtual_report_diagnostic_runtime.h')diagnosticSource=text;}
  const nativeSnapshot=path.join(out,'inputs/native/main.cpp').replaceAll('\\','/');
  const declareCode=['InputHostGameMotorDomKeys','InputHostFastReceipt'].map(x=>declaration(x,true)).join('\n')+'\n'+['inputHostGameMotorFromDom','inputHostExpandCompactFrameReplyLocked'].map(x=>declaration(x)).join('\n');
@@ -162,7 +194,7 @@ static void inputHostMsiReportDiagnosticExtendRequest(const char* command,std::s
   fixtureDiagnosticAppend=inputHostMsiReportDiagnosticAppendOptional(text,"msiReportChainSource",fixtureDiagnosticMetadata);
 }
 `;
-  put('generated/request_contract.hpp',appendDiagnostic+'\n'+diagnosticPort+'\n#define YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC\nstatic void actualRevoke(const char* command){\n'+revokeLine[0]+'\n}\nstatic void actualClearBindingOnly(){\n'+clearLine[0]+'\n}\nstatic bool actualAttach(const char* command,std::string& requestText,bool compactRequest=false){\n'+attach+'\nreturn requestedReplyBinding!=nullptr;}\nstatic bool oldOrderAttachNegativeControl(const char* command,std::string& requestText,bool compactRequest=false){\n'+oldOrderAttach+'\nreturn requestedReplyBinding!=nullptr;}\n#undef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC\nstatic void actualPublish(const json& response,const InputHostGameMotorDomKeys& gameMotorDomKeys){\n'+publish);
+  put('generated/request_contract.hpp',appendDiagnostic+'\n'+diagnosticPort+'\n#define YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC\nstatic void actualRevoke(const char* command){\nconst bool recreateWrite = false; // ordinary call; no deferred recreate write\n'+revokeLine[0]+'\n}\nstatic void actualClearBindingOnly(){\n'+clearLine[0]+'\n}\nstatic bool actualAttach(const char* command,std::string& requestText,bool compactRequest=false){\n'+attach+'\nreturn requestedReplyBinding!=nullptr;}\nstatic bool oldOrderAttachNegativeControl(const char* command,std::string& requestText,bool compactRequest=false){\n'+oldOrderAttach+'\nreturn requestedReplyBinding!=nullptr;}\n#undef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC\nstatic void actualPublish(const json& response,const InputHostGameMotorDomKeys& gameMotorDomKeys){\n'+publish);
  save('source-bindings.json',{method:'verbatim current source slices; environment globals are inert fixed tuple inputs',sources:[...originals.values()],fragments,excluded:'verifyAgainstDom diagnostic, actual diagnostic metadata producer/lifecycle, product process/SDK/device, performance timing',diagnosticPort:'inert controlled metadata; actual diagnostic AppendOptional and source call ordering compiled',negativeControl:'exact current attachment block moved before exact diagnostic glue to reproduce pre-fix order',domAdapter:'source tuple, identity, PnP and success predicates; ordinary exception-to-rejection adapter',frozenSource:nativeSnapshot,offsetUnit:'JavaScript UTF-16 code units; exact fragment UTF-8 SHA256 also recorded'});
  const vcvars=process.env.YMCC_VCVARS64||'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
  assert(path.isAbsolute(vcvars),'Absolute toolchain required');
@@ -182,7 +214,9 @@ static void inputHostMsiReportDiagnosticExtendRequest(const char* command,std::s
   const selected=fs.readFileSync(path.join(compile,'selected-tools.txt'),'utf8').split(/\r?\n/).filter(Boolean).filter(f=>fs.existsSync(f));assert(selected.length>=2,'Missing actual compiler/linker paths');
   const closure=[...new Set([...observed,...libraries,...selected,process.execPath,path.join(process.env.SystemRoot||'C:/Windows','System32/cmd.exe'),path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),...['c1xx.dll','c2.dll','mspdbcore.dll'].map(n=>path.join(path.dirname(selected.find(f=>path.basename(f).toLowerCase()==='cl.exe')),n)).filter(f=>fs.existsSync(f))])].map(f=>({path:f,bytes:fs.statSync(f).size,sha256:hash(f)}));
   for(const x of closure){const prev=includesByPath.get(x.path);assert(!prev||prev.sha256===x.sha256,'Compiled input drift '+x.path);includesByPath.set(x.path,x);}
-  save(mode+'/include-trace.json',{rawStdoutSha256:hash(c.stdout),rawStderrSha256:hash(c.stderr),includes:observed,libraries,selectedTools:selected,closure});
+  const artifacts=['native_cases.exe','native_cases.obj'].map(leaf=>binaryArtifact(mode,leaf));
+  buildArtifacts.push(...artifacts);
+  save(mode+'/include-trace.json',{rawStdoutSha256:hash(c.stdout),rawStderrSha256:hash(c.stderr),includes:observed,libraries,selectedTools:selected,closure,artifacts});
   remaining();const test=runStage(mode+'/run',path.join(dir,'native_cases.exe'),'"'+path.join(dir,'run')+'"'+(caseGroup==='all'?'':' --case-group '+caseGroup),dir,true);
   const summary=JSON.parse(fs.readFileSync(path.join(dir,'run/summary.json'),'utf8'));test.raw=summary;
   const rows=fs.readFileSync(path.join(dir,'run/cases.tsv'),'utf8').trimEnd().split('\n').slice(1),counts={};
@@ -191,7 +225,8 @@ static void inputHostMsiReportDiagnosticExtendRequest(const char* command,std::s
   assert(rows.length===summary.cases&&canonical(counts)===canonical(summary.groups),'Raw case count/group mismatch');
   if(caseGroup!=='all')assert(canonical(counts)===canonical(caseGroup==='request-budget-negative'?{'request-budget-negative-old-order':1}:caseGroup==='request-budget'?requestBudgetPlan:directedPlan),'Directed selected set mismatch; unselected groups must not execute');
   test.rawAudit={rows:rows.length,groups:counts,exactSelectedSet:caseGroup!=='all',casesSha256:hash(path.join(dir,'run/cases.tsv')),failuresSha256:hash(path.join(dir,'run/failures.jsonl')),summarySha256:hash(path.join(dir,'run/summary.json')),pipeSha256:hash(path.join(dir,'run/pipe.jsonl')),executableSha256:hash(path.join(dir,'native_cases.exe'))};
-  semanticFailures+=summary.failures+(summary.complete?0:1);save(mode+'-progress.json',result);
+  assert(test.rawAudit.executableSha256===artifacts[0].sha256,'Compact executable changed after compile');
+  semanticFailures+=summary.failures+(summary.complete&&summary.status==='PASS'&&test.exitCode===0&&test.owned.exitCode===0?0:1);save(mode+'-progress.json',result);
  }
  for(const x of includesByPath.values()){remaining();assert(hash(x.path)===x.sha256,'Include/tool/library changed: '+x.path);}
  result.compiledClosure=[...includesByPath.values()];result.status=semanticFailures?'FAIL':'PASS';result.semanticFailures=semanticFailures;
@@ -199,6 +234,11 @@ static void inputHostMsiReportDiagnosticExtendRequest(const char* command,std::s
 finally {
  result.sourceStability=[...originals.values()].map(x=>({original:x.original,before:x.sha256,after:fs.existsSync(x.original)?hash(x.original):null}));
  if(result.sourceStability.some(x=>x.before!==x.after)){result.status='FAIL';result.sourceDrift=true;}
+ result.binaryArtifacts=buildArtifacts;
+ if(result.status==='PASS'){
+  try{reclaimPassedBinaries();result.binaryCleanup='REMOVED';}
+  catch(error){result.status='FAIL';result.binaryCleanup='FAILED';result.error=error.stack||String(error);}
+ }else result.binaryCleanup='RETAINED_ON_FAILURE';
  result.generated=generated;result.actualInvocationElapsedMs=performance.now()-invocationStart;result.elapsedMs=performance.now()-started;result.finishedAt=new Date().toISOString();
  result.bindingSha256=sha(JSON.stringify({sources:[...originals.values()],generated,closure:result.compiledClosure||[],stability:result.sourceStability}));
  save('result.json',result);console.log(JSON.stringify({status:result.status,out,elapsedMs:result.elapsedMs,error:result.error||null}));

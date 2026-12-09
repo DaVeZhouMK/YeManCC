@@ -24,7 +24,7 @@ interface Identity {wheelId:number;nonce:string}
 interface PowerPeriod {powerGeneration:number;powerSuspendSerial:number}
 interface PowerAdmission extends PowerPeriod {admissionRevision:number}
 interface SummonRead extends PowerAdmission {controller:AbortController}
-interface SummonRequest extends Partial<PowerPeriod> {source?:string;x?:number;y?:number;issuedAt?:number;expiresAt?:number;powerNotificationSequence?:number;nativeDocument?:string}
+interface SummonRequest extends Partial<PowerPeriod> {source?:string;x?:number;y?:number;issuedAt?:number;expiresAt?:number;powerNotificationSequence?:number;powerPublicationRevision?:number;nativeDocument?:string}
 interface Session extends Identity, PowerAdmission {summonIssuedAt:number;nativeDocument:string;settings:RadialSettings;generation:number;tdp:TdpDraft;performance:RadialPerformanceFrame;fan:RadialFanFrame;powerRead:AbortController;input:RadialInputFrame;utilities:RadialUtilities;snapshot?:ContinuousPerformanceSnapshot;pending:boolean;seen:Set<string>}
 const periodAdmitted=(period:PowerPeriod,power:SharedPowerLifecycleSnapshot)=>isSharedPowerLifecycleAdmitted(power)&&!!power.inputReady&&
   power.generation===period.powerGeneration&&power.suspendSerial===period.powerSuspendSerial;
@@ -120,21 +120,31 @@ export function startRadialHost(router:Router){
     if(session===s)await invoke('radial.frame',{...identity(s),frame:frame(s)},{timeoutMs:2500}).catch(()=>{if(session===s)void close();});
   }
   async function summon(data:SummonRequest){
+    const exact=data.source==='settings',issuedPublication=data.powerPublicationRevision;
     if(ended||!isNativeRuntime||!Number.isSafeInteger(data.issuedAt)||!Number.isSafeInteger(data.expiresAt)||data.issuedAt!>Date.now()+500||data.expiresAt!<=Date.now()||data.expiresAt!-data.issuedAt!>5000||
       !Number.isSafeInteger(data.powerGeneration)||data.powerGeneration!<=0||!Number.isSafeInteger(data.powerSuspendSerial)||data.powerSuspendSerial!<0||
       !Number.isSafeInteger(data.powerNotificationSequence)||data.powerNotificationSequence!<0||
+      (exact&&(!Number.isSafeInteger(issuedPublication)||issuedPublication!<=0))||
       typeof data.nativeDocument!=='string'||!/^[1-9]\d{0,19}$/.test(data.nativeDocument))return;
     const period={powerGeneration:data.powerGeneration!,powerSuspendSerial:data.powerSuspendSerial!};
     const issuedSequence=data.powerNotificationSequence;
-    const sameSummon=(power:SharedPowerLifecycleSnapshot|null)=>!!power&&power.observedNotificationSequence===issuedSequence;
+    const sameSequence=(power:SharedPowerLifecycleSnapshot)=>power.observedNotificationSequence===issuedSequence;
+    const sameSummon=(power:SharedPowerLifecycleSnapshot|null)=>!!power&&sameSequence(power)&&(!exact||power.publicationRevision===issuedPublication);
     if(session?.powerGeneration===period.powerGeneration&&session.powerSuspendSerial===period.powerSuspendSerial){
       // A queued toggle can predate this wheel even when the power period stayed the same.
       const snapshot=getSharedPowerLifecycle();
       if(data.nativeDocument!==session.nativeDocument||data.issuedAt!<session.summonIssuedAt||!snapshot||!sameSummon(snapshot)||!admissionCurrent(session,snapshot))return;
-      if(data.source==='shortcut'||data.source==='settings'||!data.source)await close(true);return;
+      if(exact){
+        const owner=session,scope=sharedPowerWriteScope(snapshot);
+        if(!scope||snapshot.scopeReadbackPending)return;
+        const closed=await invoke<boolean>('radial.close',{...identity(owner),userInitiated:true,nativeDocument:data.nativeDocument,
+          powerScope:scope,powerPublicationRevision:issuedPublication,expiresAt:data.expiresAt},{timeoutMs:2500}).catch(()=>false);
+        if(closed===true&&session===owner){retireOpening();retireSummonProbe();retireSession();}
+      }else if(data.source==='shortcut'||!data.source)await close(true);
+      return;
     }
     const admission={...period,admissionRevision:getSharedPowerLifecycle()?.admissionRevision??0};
-    const sharedAdmits=()=>{const shared=getSharedPowerLifecycle();return !!shared&&sameSummon(shared)&&admissionCurrent(admission,shared);};
+    const sharedAdmits=(committed=false)=>{const shared=getSharedPowerLifecycle();return !!shared&&(committed?sameSequence(shared):sameSummon(shared))&&admissionCurrent(admission,shared);};
     let confirmed:PowerLifecycleState|undefined;
     if(opening||summonProbe){
       if((opening&&!newerPeriod(period,opening))||(summonProbe&&!newerPeriod(period,summonProbe)))return;
@@ -165,7 +175,7 @@ export function startRadialHost(router:Router){
       const source=data.source==='monitor'?'monitor':data.source==='fullscreen'?'fullscreen':data.source==='fullscreen-raw'?'fullscreen-raw':'shortcut';
       const receipt=await invoke<{id:number;nonce:string}>('radial.create',{nonce,source,...period,nativeDocument:data.nativeDocument,powerScope:scope,powerPublicationRevision:publication,x:Number.isFinite(data.x)?Math.round(data.x!):0,y:Number.isFinite(data.y)?Math.round(data.y!):0,frame:frame(s)},{timeoutMs:7000});
       if(!Number.isSafeInteger(receipt.id)||receipt.id<1||receipt.nonce!==nonce)throw new Error('轮盘窗口回执无效');s.wheelId=receipt.id;
-      if(ended||ticket!==epoch||!sharedAdmits()){await invoke('radial.close',identity(s));return;}session=s;startHeartbeat(s);void loadTdp(s);void refreshFan(s);void refreshInput(s);utilityActions.resetSession();void refreshUtility(s,'monitor.templates');void refreshUtility(s,'steam.controls',true);
+      if(ended||ticket!==epoch||!sharedAdmits(true)){await invoke('radial.close',identity(s));return;}session=s;startHeartbeat(s);void loadTdp(s);void refreshFan(s);void refreshInput(s);utilityActions.resetSession();void refreshUtility(s,'monitor.templates');void refreshUtility(s,'steam.controls',true);
     }catch(e){if(!work.controller.signal.aborted)console.warn('[radial] summon',e);}
     finally{if(opening===work)opening=null;work.controller.abort();}
   }
@@ -178,10 +188,11 @@ export function startRadialHost(router:Router){
     return power;
   }
   async function checkpoint(s:Session,signal:AbortSignal){if(ended||session!==s||s.generation!==getSettingsGeneration())throw new Error('会话或设置已变化，请重新呼出。');
-    await readActionPower(s,signal,signal=>powerLifecycle.get(undefined,signal));
+    const power=await readActionPower(s,signal,signal=>powerLifecycle.get(undefined,signal));
     if(session!==s)throw new Error('菜单已经关闭。');
     const current=await readPower(signal,loadRadialSettings);
     if(ended||session!==s||s.generation!==getSettingsGeneration()||current.revision!==s.settings.revision||!current.enabled)throw new Error('菜单设置已变化，请重新呼出。');
+    return power;
   }
   async function execute(data:Identity&{intent:unknown}){
     if(!matches(data))return;const s=session!,v=data.intent as Record<string,unknown>;
@@ -202,21 +213,27 @@ export function startRadialHost(router:Router){
       const actionAdmitted=()=>session===s&&!signal.aborted&&scopeAdmitted();
       const checkAdmission=()=>{if(!actionAdmitted())throw powerChanged();};
       const actionPower=(load:(signal:AbortSignal)=>Promise<PowerLifecycleState>)=>readActionPower(s,signal,load);
-      await checkpoint(s,signal);checkAdmission();
+      const checkedPower=await checkpoint(s,signal);checkAdmission();
       if(isUtilityGroup(item.action)){
         if(typeof v.utilityChoice!=='string'||typeof v.utilityRevision!=='string')throw Error('菜单选项请求无效');
         const group=item.action,observe=<T>(load:(signal?:AbortSignal)=>Promise<T>)=>readPower(signal,load);
-        const onSteamDispatched=group==='steam.controls'?()=>{
+        const steam=group==='steam.controls';
+        const powerScope=sharedPowerWriteScope(getSharedPowerLifecycle());
+        const powerPublicationRevision=checkedPower.publicationRevision;
+        if(!powerScope||(!steam&&powerPublicationRevision===undefined))throw powerChanged();
+        const monitorPower=!steam&&powerPublicationRevision!==undefined?{powerScope,powerPublicationRevision,check:checkAdmission}:undefined;
+        const onSteamDispatched=steam?()=>{
           if(actionAdmitted())void result(true,'',{feedbackOnly:true,proof:'steam-shell-dispatch',feedbackProof:'steam-command-dispatched',utilityChoice:v.utilityChoice}).catch(()=>undefined);
         }:undefined;
         refreshRetiredAction=()=>{if(signal.aborted)void refreshUtility(s,group);};
-        try{const outcome=await utilityActions.apply(group,{choice:v.utilityChoice,sourceRevision:v.utilityRevision},{generation:s.powerGeneration,checkpoint:()=>utilityCheckpoint(s,expiresAt),readPower:actionPower,checkAdmission,observe,onSteamDispatched});
+        try{const outcome=await utilityActions.apply(group,{choice:v.utilityChoice,sourceRevision:v.utilityRevision},{generation:s.powerGeneration,checkpoint:()=>utilityCheckpoint(s,expiresAt),readPower:actionPower,checkAdmission,observe,onSteamDispatched,steamPowerScope:steam?powerScope:undefined,monitorPower});
+          checkAdmission();
           if(session!==s)return;s.utilities[group]=outcome.frame;
           const monitorFeedback=group==='monitor.templates'&&outcome.feedbackProof==='monitor-template-saved'&&actionAdmitted()
             ?{feedbackProof:outcome.feedbackProof,itemId:item.id,utilityChoice:v.utilityChoice,utilityRevision:v.utilityRevision}:{};
           await result(true,outcome.notice,{utilities:s.utilities,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending,proof:outcome.proof,...monitorFeedback});return;
-        }catch(error){if(session===s&&!signal.aborted){const next=await utilityActions.read(group,()=>utilityCheckpoint(s),false,observe).catch(()=>({...emptyRadialUtilities()[group],notice:(error as Error).message}));
-          if(session===s&&!signal.aborted)s.utilities[group]=next;}throw error;}
+        }catch(error){checkAdmission();if(session===s&&!signal.aborted){const next=await utilityActions.read(group,checkAdmission,false,observe).catch(()=>({...emptyRadialUtilities()[group],notice:(error as Error).message}));
+          checkAdmission();if(session===s&&!signal.aborted)s.utilities[group]=next;}throw error;}
       }
       if(item.action==='input.pad'||item.action==='input.gyro'){
         if(!isRadialInputField(v.inputField)||typeof v.inputValue!=='string'||typeof v.inputRevision!=='string')throw Error('输入选项请求无效');
@@ -250,7 +267,7 @@ export function startRadialHost(router:Router){
         if(!s.snapshot||typeof v.control!=='string'||typeof v.controlRevision!=='string'||!['string','number','boolean'].includes(typeof v.value))throw Error('性能控件请求无效');
         const intent:RadialPerformanceIntent={key:v.control,value:v.value as RadialPerformanceIntent['value'],sourceRevision:v.controlRevision};
         const outcome=await applyRadialPerformance(s.snapshot,s.performance,intent,{
-          read:()=>readPower(signal,()=>getContinuousPerformanceSnapshot('effective')),capability:()=>readPower(signal,()=>getTdpExecutionCapability(true)),checkpoint:()=>checkpoint(s,signal),
+          read:()=>readPower(signal,()=>getContinuousPerformanceSnapshot('effective')),capability:()=>readPower(signal,()=>getTdpExecutionCapability(true)),checkpoint:async()=>{await checkpoint(s,signal);},
           admit:actionAdmitted,
           update:updateContinuousPerformanceControls,nextRevision:()=>crypto.randomUUID(),
         });
@@ -274,12 +291,16 @@ export function startRadialHost(router:Router){
            ...(confirmed&&actionAdmitted()?{feedbackProof:'tdp-write-ack'}:{})});return;
       }
       if(item.action==='ymcc.show'||targetRoute){
+        const powerScope=sharedPowerWriteScope(getSharedPowerLifecycle());
+        const powerPublicationRevision=checkedPower.publicationRevision;
+        if(!powerScope||powerPublicationRevision===undefined)throw powerChanged();
+        const presentationPower={powerScope,powerPublicationRevision};
         if(await result(true,'正在打开 YMCC')!==true||!actionAdmitted())return;
         const closing=close(),handoff=epoch;
-        const handoffCurrent=()=>handoff===epoch&&scopeAdmitted();
+        const handoffCurrent=()=>handoff===epoch&&scopeAdmitted()&&getSharedPowerLifecycle()?.publicationRevision===powerPublicationRevision;
         await closing;if(!handoffCurrent())return;
-        if(!targetRoute){if(!await windowApi.show())throw new Error('YMCC 窗口未确认显示');return;}
-        const shown=await windowApi.showForPageHandoff();
+        if(!targetRoute){if(!await windowApi.show(presentationPower))throw new Error('YMCC 窗口未确认显示');return;}
+        const shown=await windowApi.showForPageHandoff(presentationPower);
         if(shown!==true&&(!shown||shown.accepted!==true))throw new Error('YMCC 窗口未确认显示');
         if(!handoffCurrent()||router.currentRoute.value!==initialRoute)return;
         const navigation=await router.push(targetRoute);
@@ -290,9 +311,12 @@ export function startRadialHost(router:Router){
         return;
       }
       let ok=false;
-      if(item.action==='windows.thisPc')ok=await shell.execute('explorer.exe',['shell:MyComputerFolder']);
-      else if(item.action==='windows.browser')ok=await shell.open('https://www.bing.com/');
-      else if(item.action==='windows.taskView')ok=await shell.taskView();
+      if(item.action==='windows.thisPc'||item.action==='windows.browser'){
+        ok=await invoke<boolean>('radial.openWindowsTarget',{target:item.action,
+          powerScope:[s.powerGeneration,s.powerSuspendSerial,sequence],powerPublicationRevision:checkedPower.publicationRevision},
+          {timeoutMs:6000,signal});
+      }
+      else if(item.action==='windows.taskView')ok=await shell.taskView([s.powerGeneration,s.powerSuspendSerial,sequence],signal);
       if(ok!==true)throw new Error('Windows 未确认接受操作。');
       // Shell may finish after B, reconfiguration or a power notification.
       if(!actionAdmitted())throw powerChanged();

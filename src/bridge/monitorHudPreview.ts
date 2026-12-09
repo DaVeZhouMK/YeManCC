@@ -73,7 +73,7 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
     owned.logoOff?.(); owned.logoOff = null;
     deps.clearTimer(owned.deadline); deps.clearTimer(owned.readyTimer);
     for (const cleanup of [owned.off, owned.tdpOff, owned.closedOff, owned.dataOff, () => owned.feed.dispose(), owned.release, () => owned.channel.close()]) { try { cleanup(); } catch { /* finish own-resource cleanup */ } }
-    if (!owned.ready) owned.reject(Error('真实预览窗口未完成握手，或已关闭。'));
+    owned.reject(Error('真实预览窗口未完成握手，或已关闭。'));
     if (close && owned.id !== null) void deps.closeChild(owned.id).catch(() => {});
   }
   return {
@@ -110,8 +110,13 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
           sample = { ...sample, gameLogo: '', logoRevision: (sample.logoRevision ?? 0) + 1 }; feed.push(sample); }
       };
       current = owned;
-      const acknowledge = () => { if (current !== owned || owned.ready || owned.id === null) return; owned.ready = true; deps.clearTimer(owned.readyTimer); publishAppearance(); owned.dataOff = feed.subscribe(publishData); owned.resolve(owned.id); };
+      let initialReadDone = false;
+      const finishOpening = () => {
+        if (current === owned && owned.ready && initialReadDone && owned.id !== null) owned.resolve(owned.id);
+      };
+      const acknowledge = () => { if (current !== owned || owned.ready || owned.id === null) return; owned.ready = true; deps.clearTimer(owned.readyTimer); publishAppearance(); owned.dataOff = feed.subscribe(publishData); finishOpening(); };
       let childReady = false;
+      const closedBeforeId = new Set<number>();
       channel.onmessage = event => {
         const data = event.data; if (current !== owned || data?.token !== token || data?.kind !== 'ymcc-hud-preview-ready') return;
         childReady = true; acknowledge();
@@ -119,7 +124,11 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
       try {
       owned.off = deps.subscribe(value => { if (current === owned) acceptSnapshot(value); });
       owned.tdpOff = deps.subscribeTdpState?.(value => { if (current === owned) { sample = { ...sample, tdpState: value, invalidate: value.status !== 'applied' && sample.tdpState?.status === 'applied' }; feed.push(sample); } }) ?? (() => {});
-      owned.closedOff = deps.childClosed(id => { if (current === owned && owned.id === id) release(owned, false); });
+      owned.closedOff = deps.childClosed(id => {
+        if (current !== owned) return;
+        if (owned.id === null) closedBeforeId.add(id);
+        else if (owned.id === id) release(owned, false);
+      });
       const wanted = hudNativeDemand(prefs.ymcc.fields);
       owned.release = deps.acquire(wanted); owned.demand = wanted;
       owned.deadline = deps.setTimer(() => { if (current === owned) release(owned, true); }, HUD_PREVIEW_MAX_MS);
@@ -127,12 +136,22 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
         const url = deps.baseUrl().split('#')[0] + '#' + HUD_PREVIEW_ROUTE + '?channel=' + encodeURIComponent(token);
         const id = await deps.createChild({ title: 'YMCC 真实数据 · 桌面预览（非 Steam 叠加层）', width: 660, height: 680, url });
         if (!Number.isSafeInteger(id) || id <= 0) throw Error('Native preview returned invalid child ID');
+        if (closedBeforeId.has(id)) throw Error('真实预览窗口已关闭。');
+        closedBeforeId.clear();
         owned.id = id;
         if (current !== owned || disposed) { await deps.closeChild(id); throw Error('Preview owner closed during creation'); }
         if (childReady) acknowledge();
         const readRevision = snapshotRevision;
-        const first = await deps.readOnce(); if (current === owned && snapshotRevision === readRevision) acceptSnapshot(first);
-        return await ready;
+        // Closing settles the opening even when the shared snapshot read is still in flight.
+        void deps.readOnce().then(first => {
+          if (current !== owned) return;
+          if (snapshotRevision === readRevision) acceptSnapshot(first);
+          initialReadDone = true;
+          finishOpening();
+        }).catch(owned.reject);
+        const openedId = await ready;
+        if (current !== owned) throw Error('真实预览窗口已关闭。');
+        return openedId;
       } catch (error) { if (current === owned) release(owned, true); throw error; }
     },
     update: updatePreferences,

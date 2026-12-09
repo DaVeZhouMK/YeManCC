@@ -2,6 +2,7 @@
 """Offline actual main.cpp callback/anomaly/atomic regression; stdlib + MSVC only.
 
 Runs private fixtures, never a real timer, input device, Steam, or the product.
+Omit --output-root for a temporary run that is cleaned on exit.
 """
 from __future__ import annotations
 import argparse
@@ -13,9 +14,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUT = ROOT.parents[2] / 'Build/Validation/VC-TIMER-EVIDENCE-20261022/adapter'
 VCVARS = Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')
 COUNTERS = ('g_inputCaptureBusBusySkips', 'g_tickCostBusySkipCount')
 GLOBALS = ('g_domainLogEnabled', 'g_inputCaptureStop', 'g_inputCaptureBusTickMx',
@@ -594,10 +595,12 @@ def execute(argv, directory, env, log, timeout=120):
     return result
 
 
-def compiler_environment(run):
+def compiler_environment(run, *, parent_env=None):
     need(VCVARS.is_file(), 'Missing vcvars64: '+str(VCVARS))
-    windows = Path(os.environ.get('SystemRoot','C:/Windows'))
-    env = {k:v for k,v in os.environ.items() if k.upper() not in ('PATH','CL','_CL_','LINK','_LINK_')}
+    if parent_env is None:
+        parent_env = os.environ
+    windows = Path(parent_env.get('SystemRoot','C:/Windows'))
+    env = {k:v for k,v in parent_env.items() if k.upper() not in ('PATH','CL','_CL_','LINK','_LINK_')}
     env['PATH'] = str(windows/'System32')+os.pathsep+str(windows)
     env['VSLANG'] = '1033'
     script = run/'compiler-environment.cmd'
@@ -617,21 +620,44 @@ def compiler_environment(run):
 
 
 def main():
+    # Other fixtures import a source snapshot of this file as a compiler helper.
+    sys.path.insert(0, str(ROOT / 'tools'))
+    from fixtures.sleep_residency.output_scope import (checked_output, fixture_temporary_directory,
+                                                       project_workspace)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-root',type=Path,default=DEFAULT_OUT)
+    parser.add_argument('--output-root',help='Retain receipts in this workspace directory')
     parser.add_argument('--extract-only',action='store_true',help='Freeze/validate sources without compiling; not a passing receipt')
     args = parser.parse_args()
-    output = args.output_root.resolve()
+    if args.output_root is None:
+        with fixture_temporary_directory(ROOT,prefix='ymcc-timer-adapter-') as folder:
+            return run_checks(Path(folder),extract_only=args.extract_only,retain=False)
+    output = checked_output(parser,project_workspace(ROOT),args.output_root)
+    return run_checks(output,extract_only=args.extract_only,retain=True)
+
+
+def run_checks(output, *, extract_only, retain):
+    from fixtures.sleep_residency.output_scope import bind_output_environment
     run = output/('run-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid()))
     run.mkdir(parents=True)
     receipt = {'pass':False,'status':'RUNNING','run':str(run),'repo':str(ROOT),
                'scope':'offline actual callback/wrapper/anomaly bank plus persona getter/refresh and extracted one-second window+owner gate; real Recorder/persona mapping; fake Win32/full BUS/role/cost',
                'unknown':['late token across owners','actual timer kill/retirement/drain','waitable/sleep fallback callbacks','real input/Steam consumption'],
                'profiles':[]}
+    published = output/'RESULT.json' if retain else None
     def publish():
+        if published is None:
+            return
         receipt['artifacts'] = {str(p.relative_to(run)):sha(p.read_bytes()) for p in run.rglob('*') if p.is_file() and p.name!='RESULT.json'}
-        save(run/'RESULT.json',receipt)
-        save(output/'RESULT.json',receipt)
+        result = run/'RESULT.json'
+        save(result,receipt)
+        fd,name = tempfile.mkstemp(prefix='receipt-',suffix='.tmp',dir=run)
+        try:
+            with os.fdopen(fd,'wb') as pending:
+                pending.write(result.read_bytes())
+            os.replace(name,published)
+        finally:
+            Path(name).unlink(missing_ok=True)
+    result_path = str(published) if published is not None else None
     try:
         sources = {name:(ROOT/name).read_bytes() for name in
                    ('native/main.cpp','native/input_timer_evidence.h','native/controller_persona.h','native/startup_readiness.h','deps/json/json.hpp','tools/input_timer_evidence_adapter_selftest.py')}
@@ -652,12 +678,17 @@ def main():
         fixture,probes = render(parts)
         (run/'fixture.cpp').write_text(fixture,encoding='utf-8')
         (run/'counter-positive.cpp').write_text(probes,encoding='utf-8')
-        if args.extract_only:
+        if extract_only:
             receipt['status'] = 'EXTRACTED_ONLY'
             publish()
-            print(json.dumps({'pass':False,'status':receipt['status'],'result':str(output/'RESULT.json')},ensure_ascii=False))
+            print(json.dumps({'pass':False,'status':receipt['status'],'result':result_path},ensure_ascii=False))
             return 0
-        compiler,env = compiler_environment(run)
+        scratch = run/'tmp'
+        scratch.mkdir()
+        child_env = os.environ.copy()
+        bind_output_environment(scratch,child_env)
+        child_env['VSCMD_SKIP_SENDTELEMETRY'] = '1'
+        compiler,env = compiler_environment(run,parent_env=child_env)
         receipt['compiler'] = {'path':str(compiler),'sha256':sha(compiler.read_bytes()),
                                'vcvarsPath':str(VCVARS),'vcvarsSha256':sha(VCVARS.read_bytes()),
                                'vcToolsVersion':env.get('VCToolsVersion'),'sdkVersion':env.get('WindowsSDKVersion'),
@@ -730,13 +761,13 @@ def main():
         receipt['pass'] = True
         receipt['status'] = 'PASS'
         publish()
-        print(json.dumps({'pass':True,'checks':receipt['checks'],'result':str(output/'RESULT.json')},ensure_ascii=False))
+        print(json.dumps({'pass':True,'checks':receipt['checks'],'result':result_path},ensure_ascii=False))
         return 0
     except Exception as error:
         receipt['status'] = 'FAIL'
         receipt['error'] = str(error)
         publish()
-        print(json.dumps({'pass':False,'error':str(error),'result':str(output/'RESULT.json')},ensure_ascii=False),file=sys.stderr)
+        print(json.dumps({'pass':False,'error':str(error),'result':result_path},ensure_ascii=False),file=sys.stderr)
         return 1
 
 

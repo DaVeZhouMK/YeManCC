@@ -31,7 +31,7 @@ import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
-import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
 let simulationFeedbackOrigin: KeyFeedbackScope | null = null;
@@ -286,6 +286,7 @@ function beginGyroRange(field: GyroRange, event: Event): void {
   const { target: input, currentTarget: panel } = event;
   const editor = inputEditor.value;
   if (!loaded.value || !editor || controlsLocked.value || !(input instanceof HTMLInputElement) ||
+      (isNativeRuntime && !editorPower?.current()) ||
       !(panel instanceof HTMLElement) || !ownsGyroRange(input)) return;
   if (gyroRangeEdit.value?.input === input) return;
   retireGyroRange();
@@ -319,6 +320,7 @@ function gyroRangeBindings(field: GyroRange) {
       cancelGyroRange();
       if (value !== edit.value || value === edit.from || gyroRanges[field].value !== edit.from ||
           edit.editor !== inputEditor.value || edit.preset !== activePreset.value || edit.power !== virtualOperation ||
+          (isNativeRuntime && !editorPower?.current()) ||
           controlsLocked.value || !ownsGyroRange(edit.input)) return;
       // The existing preset-scoped save and debounce observe the committed ref only.
       gyroRanges[field].value = value;
@@ -396,27 +398,62 @@ function clearCalibTimeout(): void {
   if (calibTimeout) { window.clearTimeout(calibTimeout); calibTimeout = null; }
 }
 
-type CalibResultDetail = { ok?: boolean; saved?: boolean; source?: string; provider?: string; requestId?: number | string; confidence?: number; weight?: number; offset?: { x?: number; y?: number; z?: number } };
-type CalibStatusDetail = { status?: string; trusted?: boolean; provider?: string; requestId?: number | string };
+type CalibPowerReceipt = { powerScope?: unknown; powerPublicationRevision?: number };
+type CalibResultDetail = CalibPowerReceipt & { ok?: boolean; saved?: boolean; source?: string; provider?: string; requestId?: number | string; confidence?: number; weight?: number; offset?: { x?: number; y?: number; z?: number } };
+type CalibStatusDetail = CalibPowerReceipt & { status?: string; trusted?: boolean; provider?: string; requestId?: number | string };
+let calibrationAdmission: { permit: GyroPowerPermit } | null = null;
+let calibrationStatusRead = 0;
+function retireCalibrationPresentation(): void {
+  ++calibrationStatusRead;
+  calibrationAdmission = null;
+  controllerCalibRequest = null;
+  clearCalibTimeout();
+  calibrationStarting.value = calibrating.value = false;
+  calibUiStatus.value = 'uncalibrated';
+  calibResult.value = null;
+  calibError.value = '';
+}
+function controllerCalibrationReceiptCurrent(detail: CalibPowerReceipt): boolean {
+  if (!isNativeRuntime) return true;
+  const permit = captureSharedPowerPublicationPermit();
+  const scope = detail.powerScope;
+  return !!permit && detail.powerPublicationRevision === permit.wire.powerPublicationRevision &&
+    Array.isArray(scope) && scope.length === 3 && permit.wire.powerScope.every((value, index) => value === scope[index]);
+}
+function readCalibrationStatus(): void {
+  const permit = captureSharedPowerPublicationPermit();
+  if (isNativeRuntime && !permit) return;
+  const read = ++calibrationStatusRead;
+  void invoke<CalibStatusDetail>('gyro.calibrate.status', {}).then(detail => {
+    if (!gyroPageActive || read !== calibrationStatusRead || (permit && !permit.current()) || calibrationAdmission) return;
+    handleCalibStatus(detail, true);
+  }).catch(() => {});
+}
 // Correlate Controller events after ACK; early events cannot identify this invocation.
 let controllerCalibRequest: {
-  requestId: string | null; awaitingAck: boolean; completed: boolean; receivedResult: boolean; earlyEvents: Array<() => void>;
+  requestId: string | null; provider: string | null; awaitingAck: boolean; completed: boolean; receivedResult: boolean; earlyEvents: Array<() => void>;
 } | null = null;
+function isScopedCalibrationProvider(provider?: string): boolean {
+  return provider === 'controller' || provider === 'windows';
+}
 function controllerCalibRequestId(value: unknown): string | null {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
   if (typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n) return value;
   return null;
 }
-function handleCalibStatus(detail: CalibStatusDetail): boolean {
-  if (detail?.provider === 'controller') {
+function handleCalibStatus(detail: CalibStatusDetail, readback = false): boolean {
+  if (isScopedCalibrationProvider(detail?.provider)) {
+    if (!readback && !controllerCalibrationReceiptCurrent(detail)) return false;
     const request = controllerCalibRequest;
     const id = controllerCalibRequestId(detail.requestId);
     if (detail.requestId !== undefined && !id) return false;
+    if (id && !request) return false;
     if (request?.awaitingAck) {
       if (id) request.earlyEvents.push(() => { handleCalibStatus(detail); });
       return false;
     }
     if (request) {
+      if (id && detail.provider !== request.provider) return false;
       if (!request.completed && (!id || id !== request.requestId)) return false;
       if (id && id !== request.requestId) return false;
       if (request.completed && detail.status === 'calibrating') return false;
@@ -425,12 +462,13 @@ function handleCalibStatus(detail: CalibStatusDetail): boolean {
         clearCalibTimeout();
       }
     }
-  }
+  } else if (!readback && controllerCalibRequest && !controllerCalibRequest.completed) return false;
   applyCalibStatus(detail?.status);
   return true;
 }
 function handleCalibResult(detail: CalibResultDetail): void {
-  if (detail?.provider === 'controller') {
+  if (isScopedCalibrationProvider(detail?.provider)) {
+    if (!controllerCalibrationReceiptCurrent(detail)) return;
     const request = controllerCalibRequest;
     const id = controllerCalibRequestId(detail.requestId);
     if (!request || !id) return;
@@ -438,9 +476,9 @@ function handleCalibResult(detail: CalibResultDetail): void {
       request.earlyEvents.push(() => { handleCalibResult(detail); });
       return;
     }
-    if (id !== request.requestId || request.receivedResult) return;
+    if (id !== request.requestId || detail.provider !== request.provider || request.receivedResult) return;
     request.completed = request.receivedResult = true;
-  }
+  } else if (isNativeRuntime && (detail?.source !== 'auto' || (controllerCalibRequest && !controllerCalibRequest.completed))) return;
 
   // Y-1 诊断埋点（LegB）：result 事件到达时刻。
   console.log('[gyro.calibrate] result', detail, new Date().toISOString());
@@ -467,22 +505,30 @@ function handleCalibResult(detail: CalibResultDetail): void {
 }
 async function startCalibration(event: MouseEvent): Promise<void> {
   if (!loaded.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (isNativeRuntime && !permit) return;
+  ++calibrationStatusRead;
+  const admission = { permit };
+  calibrationAdmission = admission;
+  const current = () => calibrationAdmission === admission && (permit?.current() ?? !isNativeRuntime);
   const accepted = captureGyroConfirmation(event);
   calibrationStarting.value = true;
   calibError.value = '';
   calibResult.value = null;
-  const request = { requestId: null as string | null, awaitingAck: true, completed: false, receivedResult: false, earlyEvents: [] as Array<() => void> };
+  const request = { requestId: null as string | null, provider: null as string | null, awaitingAck: true, completed: false, receivedResult: false, earlyEvents: [] as Array<() => void> };
   controllerCalibRequest = request;
   try {
-    const resp = await invoke<{ ok: boolean; reason?: string; pollWindowMs?: number; provider?: string; requestId?: number | string }>('gyro.calibrate', {});
+    const resp = await invoke<{ ok: boolean; reason?: string; pollWindowMs?: number; provider?: string; requestId?: number | string }>('gyro.calibrate', permit?.wire ?? {});
+    if (!current()) return;
     // Y-1 诊断埋点（LegB 取证）：native ack/拒绝、UI 超时、result 到达三处
     // 都写 console + diagnostics.frontendError（进 native 导出日志），下次
     // 录制一次即可定位 result 事件断点位置。
     console.log('[gyro.calibrate] native-ack', resp, new Date().toISOString());
     void invoke('diagnostics.frontendError', { where: 'gyro-motion', message: resp?.ok ? 'calibration-request-ack-ok' : 'calibration-request-ack-nack:' + (resp?.reason ?? '') }).catch(() => {});
-    if (resp?.provider === 'controller') {
+    if (isScopedCalibrationProvider(resp?.provider)) {
       if (controllerCalibRequest !== request) return;
       request.awaitingAck = false;
+      request.provider = resp.provider ?? null;
       request.requestId = controllerCalibRequestId(resp.requestId);
       if (!request.requestId) {
         controllerCalibRequest = null;
@@ -507,8 +553,9 @@ async function startCalibration(event: MouseEvent): Promise<void> {
     const pollWindowMs = Number.isFinite(resp.pollWindowMs) ? Math.max(5000, Math.min(15000, resp.pollWindowMs!)) : 5000;
     clearCalibTimeout();
     calibTimeout = window.setTimeout(() => {
-      if (resp.provider === 'controller' && controllerCalibRequest !== request) return;
-      if (resp.provider === 'controller') request.completed = true;
+      if (!current()) return;
+      if (isScopedCalibrationProvider(resp.provider) && controllerCalibRequest !== request) return;
+      if (isScopedCalibrationProvider(resp.provider)) request.completed = true;
       calibrating.value = false;
       calibTimeout = null;
       calibError.value = '校准超时，请重试';
@@ -516,13 +563,14 @@ async function startCalibration(event: MouseEvent): Promise<void> {
       void invoke('diagnostics.frontendError', { where: 'gyro-motion', message: 'calibration-timeout-observed' }).catch(() => {});
     }, pollWindowMs + 5000);
   } catch (e) {
+    if (!current()) return;
     if (controllerCalibRequest !== request && controllerCalibRequest?.requestId) return;
     if (controllerCalibRequest === request) controllerCalibRequest = null;
     calibError.value = String(e);
     console.error('[gyro.calibrate] invoke-failed', e, new Date().toISOString());
     void invoke('diagnostics.frontendError', { where: 'gyro-motion', message: 'calibration-invoke-failed:' + String(e) }).catch(() => {});
   } finally {
-    calibrationStarting.value = false;
+    if (current()) calibrationStarting.value = false;
   }
 }
 
@@ -980,11 +1028,14 @@ let loadGeneration = 0;
 // Keep preset tuning, but never use this session's power/preset as next boot intent.
 // Native initializes power and selected preset from startupDesired once per process.
 async function load(): Promise<void> {
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !permit) return;
   const generation = ++loadGeneration;
+  editorPower = permit;
   saveFeedback.clear();
   loaded.value = false;
   const editor = await readGameInputEditor();
-  if (generation !== loadGeneration) return;
+  if (generation !== loadGeneration || (permit && !permit.current())) return;
   inputEditor.value = editor;
   const settings = { input: editor.input };
   const motion = settings.input.gyroMotion || {};
@@ -1088,11 +1139,20 @@ async function load(): Promise<void> {
   status.value = '配置已载入。';
   // Programmatic base reload must not enqueue an autosave.
   await nextTick();
-  if (generation === loadGeneration) loaded.value = true;
+  if (generation === loadGeneration && (!permit || permit.current())) loaded.value = true;
 }
+type GyroPowerPermit = ReturnType<typeof captureSharedPowerPublicationPermit>;
+let editorPower: GyroPowerPermit = null;
+let gyroPageActive = true;
 let saveTimer: ReturnType<typeof window.setTimeout> | null = null;
-let saveRequested = false;
+let pendingSave: { permit: GyroPowerPermit; generation: number } | null = null;
 let saveImmediate = false;
+function retireQueuedSave(): void {
+  if (saveTimer !== null) window.clearTimeout(saveTimer);
+  saveTimer = null;
+  pendingSave = null;
+  saveImmediate = false;
+}
 // 用户裁决（2026-09-14）：重置此预设——把当前激活预设重置为该预设自身默认
 // （fps/赛车/steam/custom 各不同，与 applyPreset 无记忆分支同口径），随后走
 // 正常保存链。off 时 activePreset 仍是上次激活预设，同样重置它。
@@ -1176,7 +1236,12 @@ function resetGyroDefaults(event: MouseEvent): void {
 }
 function queueSave(immediate = false): void {
   if (gameLocked.value || !loaded.value) return;
-  saveRequested = true;
+  const permit = editorPower;
+  if (isNativeRuntime && !permit?.current()) return;
+  pendingSave = { permit, generation: loadGeneration };
+  armQueuedSave(immediate);
+}
+function armQueuedSave(immediate: boolean): void {
   saveImmediate ||= immediate;
   if (saveTimer) window.clearTimeout(saveTimer);
   // 用户裁决（2026-09-14）：滑块输入 3 秒防抖（期间有新输入自动顺延），
@@ -1189,8 +1254,13 @@ function queueSave(immediate = false): void {
   }, saveImmediate ? 0 : 3000);
 }
 async function saveNow(): Promise<void> {
-  if (gameLocked.value || !snapshot.value || busy.value) return;
-  saveRequested = false;
+  const request = pendingSave;
+  if (!request || busy.value) return;
+  pendingSave = null;
+  const { permit, generation: saveGeneration } = request;
+  const current = () => saveGeneration === loadGeneration && (permit?.current() ?? !isNativeRuntime);
+  const saveOwner = inputEditor.value;
+  if (!current() || gameLocked.value || !snapshot.value || !saveOwner) return;
   busy.value = true;
   const submittedFeedback = Array.from(saveFeedback);
   try {
@@ -1213,8 +1283,6 @@ async function saveNow(): Promise<void> {
       presetsOut[key] = key === 'steam' ? gyroMotionParamsForPreset('steam', { steam: cloned }) : cloned;
     }
     const outputTarget = { gyroEnabled: enabled.value };
-    const saveOwner = inputEditor.value!;
-    const saveGeneration = loadGeneration;
     const saved = await saveGyroEditorPatch(saveOwner, {
       outputTarget,
       gyroMotion: {
@@ -1266,22 +1334,22 @@ async function saveNow(): Promise<void> {
         activePreset: activePreset.value,
         presets: presetsOut,
       },
-    }, () => saveGeneration === loadGeneration && inputEditor.value === saveOwner);
+    }, () => current() && inputEditor.value === saveOwner, undefined, permit ?? undefined);
     const {result} = saved;
-    if (saveGeneration !== loadGeneration || inputEditor.value !== saveOwner) return;
+    if (!current() || inputEditor.value !== saveOwner) return;
     inputEditor.value = saved.editor;
     // 抖动根因 B（2026-09-14）：保存失败不再整页 load() 回填（拖动中的
     // 滑块会被快照回跳造成"页面刷新"观感）；仅提示，保留当前编辑值。
     if (!result.ok) { status.value = '配置保存失败，请核对当前设置后重试。'; return; }
     // Only an explicit page save ends the temporary shortcut; hydration never saves.
     const committedEditor = inputEditor.value;
-    await invoke('input.shortcutRuntime.clear', {}, {timeoutMs:1500}).catch(() => undefined);
-    if (saveGeneration !== loadGeneration || inputEditor.value !== committedEditor) return;
-    shortcutGyroEnabled.value = null;
+    const cleared = await invoke<boolean | { ok?: boolean }>('input.shortcutRuntime.clear', permit?.wire ?? {}, {timeoutMs:1500}).catch(() => undefined);
+    if (!current() || inputEditor.value !== committedEditor) return;
+    if (cleared === true || (cleared && typeof cleared === 'object' && cleared.ok === true)) shortcutGyroEnabled.value = null;
     // The save helper already returns the exact confirmed editor/revision.
     // Another game-detect/read here could block the next queued preset.
     snapshot.value = result.value;
-    if (!saveRequested) applyVirtualPad(result.value.outputTarget);
+    if (!pendingSave) applyVirtualPad(result.value.outputTarget);
     status.value = editingGame.value ? `已保存 ${editingGame.value} 专属陀螺仪设置` : `已记录（修订 ${result.revision}），等待 InputHost 确认。`;
     // Dropdown checks its updated disabled prop before sending the receipt cue.
     busy.value = false;
@@ -1289,7 +1357,7 @@ async function saveNow(): Promise<void> {
       if (saveFeedback.get(key) === feedback && feedback.matches(result.value) && !feedback.matches(saveOwner.input)) feedback.accepted();
     }
   } catch (error) {
-    status.value = `保存失败：${(error as Error).message}`;
+    if (current()) status.value = `保存失败：${(error as Error).message}`;
   } finally {
     for (const [key, feedback] of submittedFeedback) {
       if (saveFeedback.get(key) === feedback) saveFeedback.delete(key);
@@ -1297,14 +1365,19 @@ async function saveNow(): Promise<void> {
     busy.value = false;
     if (editorRefreshPending) {
       editorRefreshPending = false;
-      const next = await readGameInputEditor().catch(() => null);
-      const current = inputEditor.value;
-      if (!next || !current || next.target.exe !== current.target.exe || next.target.pid !== current.target.pid || next.target.processCreated !== current.target.processCreated || !!next.profile !== !!current.profile) {
-        saveRequested = false; inputEditor.value = null;
-        await load().catch(() => undefined);
+      if (current()) {
+        const next = await readGameInputEditor().catch(() => null);
+        const owner = inputEditor.value;
+        if (current() && (!next || !owner || next.target.exe !== owner.target.exe || next.target.pid !== owner.target.pid || next.target.processCreated !== owner.target.processCreated || !!next.profile !== !!owner.profile)) {
+          retireQueuedSave(); inputEditor.value = null;
+          await load().catch(() => undefined);
+        }
+      } else if (gyroPageActive && !pendingSave) {
+        // A late durable commit can arrive after the first Ready read.
+        void load().catch(() => undefined);
       }
     }
-    if (saveRequested) queueSave(true);
+    if (pendingSave && saveTimer === null) armQueuedSave(true);
   }
 }
 watch([
@@ -1325,6 +1398,18 @@ function applyVirtualReceipt(output: VirtualOutputRuntimeState | null): void {
   virtualOutputRuntime.value = accepted;
 }
 function observeVirtualPower(power: SharedPowerLifecycleSnapshot): void {
+  if (isNativeRuntime && !editorPower?.current()) {
+    retireCalibrationPresentation();
+    retireGyroRange();
+    retireQueuedSave();
+    saveFeedback.clear();
+    loaded.value = false;
+    editorPower = null;
+    if (gyroPageActive) {
+      readCalibrationStatus();
+      void load().catch(() => undefined);
+    }
+  }
   virtualPower = power;
   virtualScope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
   if (virtualScope) lastReadyVirtualScope = virtualScope;
@@ -1369,7 +1454,7 @@ function observeVirtualOutput(state: { virtualOutput?: VirtualOutputRuntimeState
   }
 }
 onMounted(() => {
-  offVirtualPower = onSharedPowerLifecycle(observeVirtualPower, { observeSuspendSerial: true, observeNotificationSequence: true });
+  offVirtualPower = onSharedPowerLifecycle(observeVirtualPower, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
   offVirtualOutput = on('gamepad.state', observeVirtualOutput);
   gyroPresentation.setVisible(isUiVisible());
   gyroPresentation.setActive(true);
@@ -1380,8 +1465,7 @@ onMounted(() => {
   stopOverride = onGameInputEditorChanged(() => {
     if (busy.value) { editorRefreshPending = true; return; }
     inputEditor.value = null;
-    if (saveTimer) window.clearTimeout(saveTimer);
-    saveTimer = null; saveRequested = false; saveImmediate = false;
+    retireQueuedSave();
     void load().catch(() => undefined);
   });
   window.addEventListener('input:motion-telemetry', telemetry);
@@ -1390,20 +1474,21 @@ onMounted(() => {
   window.addEventListener('pointerdown', onGyroPreviewPointerDown, { capture: true });
   window.addEventListener('pointerup', onGyroPreviewPointerUp, { capture: true });
   offCalibResult = on('gyro.calibrate.result', handleCalibResult);
-  offCalibStatus = on('gyro.calibrate.status', handleCalibStatus);
-  void invoke<CalibStatusDetail>('gyro.calibrate.status', {}).then((s) => {
-    if (!handleCalibStatus(s)) return;
-    if (s?.trusted) calibUiStatus.value = 'already-calibrated';
-  }).catch(() => {});
+  offCalibStatus = on('gyro.calibrate.status', detail => handleCalibStatus(detail as CalibStatusDetail));
+  readCalibrationStatus();
   void load().catch((error) => { status.value = `读取失败：${(error as Error).message}`; });
 });
 onActivated(() => {
+  gyroPageActive = true;
+  if (!calibrationAdmission) readCalibrationStatus();
   setGyroTelemetryInterest(telemetry, true);
   gyroPresentation.setActive(true);
-  if (busy.value || saveRequested || saveTimer) return;
+  if ((busy.value || pendingSave || saveTimer) && (!isNativeRuntime || editorPower?.current())) return;
   void load().catch(() => undefined);
 });
 onDeactivated(() => {
+  gyroPageActive = false;
+  retireCalibrationPresentation();
   retireGyroRange();
   ++operationFeedbackEpoch;
   saveFeedback.clear();
@@ -1415,6 +1500,9 @@ onDeactivated(() => {
   gyroPresentation.setActive(false);
 });
 onBeforeUnmount(() => {
+  gyroPageActive = false;
+  retireCalibrationPresentation();
+  ++loadGeneration;
   retireGyroRange();
   ++operationFeedbackEpoch;
   saveFeedback.clear();
@@ -1424,7 +1512,7 @@ onBeforeUnmount(() => {
   stopGyroVisibility?.();
   stopGyroVisibility = null;
   stopOverride?.();
-  if (saveTimer) window.clearTimeout(saveTimer);
+  retireQueuedSave();
   if (gyroConnectedTimer) window.clearTimeout(gyroConnectedTimer);
   clearCalibTimeout();
   controllerCalibRequest = null;

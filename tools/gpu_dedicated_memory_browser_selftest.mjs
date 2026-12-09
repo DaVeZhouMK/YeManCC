@@ -60,7 +60,7 @@ const app=createApp({setup(){const shown=ref(true),settings=ref(false),settingsG
 const ipcMock = `export const on=()=>()=>{};export const emitNativeEvent=(cmd,args)=>{window.__fixture.feedback??=[];window.__fixture.feedback.push({cmd,args});};export async function invoke(cmd,args){const f=window.__fixture;
 if(cmd==='power.lifecycle')return {known:true,phase:'ready',generation:3,suspendSerial:1,observedNotificationSequence:5,publicationRevision:7,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};
 f.calls.push({cmd,args});
-if(cmd==='gpu.dedicatedMemory.get'){if(f.fail)throw Error('fixture read failure');if(f.defer)return new Promise(resolve=>f.pending.push(resolve));return structuredClone(f.state)}
+if(cmd==='gpu.dedicatedMemory.get'){if(JSON.stringify(args)!==JSON.stringify({powerScope:[3,1,5],powerPublicationRevision:7}))throw Error('missing original read publication');if(f.fail)throw Error('fixture read failure');if(f.defer)return new Promise(resolve=>f.pending.push(resolve));return structuredClone(f.state)}
 if(cmd==='gpu.dedicatedMemory.set'){if(f.failSave)throw Error('fixture write failure');if(f.deferSave)return new Promise(resolve=>f.pendingSaves.push(resolve));const reply=f.nativeSave?structuredClone(f.nativeSave):{...f.state,selected:args.option,fence:f.state.fence+'-saved',verification:'pending_restart',pendingOption:args.option};f.state=f.nativeReadAfterSave?structuredClone(f.nativeReadAfterSave):reply;return structuredClone(reply)}
 throw Error('unexpected command '+cmd)}`;
 const output = await build({stdin:{contents:fixture,resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',define:{'process.env.NODE_ENV':'"production"'},plugins:[{

@@ -1,5 +1,5 @@
 // Public Decky global mount for the native Home before the normal route patch mounts.
-export function installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass,Surface,isDisposed,trace,watchHomeMount}:any):()=>void {
+export function installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass,Surface,isDisposed,trace,watchHomeMount,watchForegroundHint}:any):()=>void {
   const name='YMCCSteamWallpaperRouteFallback',route='[data-ymcc-wallpaper-route]';
   const cleanups=new Set<(clear?:boolean)=>void>();let stopped=false;
   const disposed=()=>stopped||isDisposed();
@@ -16,7 +16,8 @@ export function installWallpaperRouteFallback({host,react:React,reactDom,ui,rout
       if(!doc||!view||disposed())return;
       const Observer=view.MutationObserver||host?.MutationObserver;
       if(typeof Observer!=='function')return;
-      let dead=false,wide=false,firstRoot=false,unknownDiscovered=false,unlisten:any,unwatchHomeMount:(()=>void)|undefined,scopes:any[]=[];
+      let dead=false,wide=false,firstRoot=false,unknownDiscovered=false,historyOwner:any,unlisten:(()=>void)|undefined;
+      let unwatchHomeMount:(()=>void)|undefined,unwatchForegroundHint:(()=>void)|undefined,scopes:any[]=[];
       let hiddenStyles:MutationObserver|null=null;
       let hiddenStyleScopes=new Set<Element>();
       let cachedRoots:Element[]=[];
@@ -88,18 +89,26 @@ export function installWallpaperRouteFallback({host,react:React,reactDom,ui,rout
         if(dead)return;dead=true;observer.disconnect();scopes=[];cachedRoots=[];
         watchHiddenStyles(undefined);
         unwatchHomeMount?.();unwatchHomeMount=undefined;
-        try{unlisten?.();}catch{}unlisten=undefined;
+        unwatchForegroundHint?.();unwatchForegroundHint=undefined;
+        bindHistory(undefined);
         doc.removeEventListener('focusin',check,true);doc.removeEventListener('visibilitychange',check);
         view.removeEventListener('focus',check);view.removeEventListener('pageshow',check);view.removeEventListener('pagehide',retire);
         cleanups.delete(clear);if(clearPortal)publish(null);
       }
       // The global may still be waiting for Home when its document is replaced.
       function retire(event:PageTransitionEvent){if(event.isTrusted&&event.persisted===false)clear(false);}
-      function check(){
+      function bindHistory(history:any){
+        if(history===historyOwner)return;
+        try{unlisten?.();}catch{}unlisten=undefined;historyOwner=history;
+        try{const off=history?.listen?.(check);if(typeof off==='function')unlisten=off;}catch{}
+      }
+      function scan(fromHint=false){
         if(dead)return;if(disposed()){clear();return;}
-        let pathname:any;
-        try{pathname=ui.Router?.WindowStore?.GamepadUIMainWindowInstance?.m_locationPathname;}catch{}
+        let pathname:any,history:any;
+        try{const main=ui.Router?.WindowStore?.GamepadUIMainWindowInstance;pathname=main?.m_locationPathname;history=main?.m_history;}catch{}
         const home=pathname==='/library/home';
+        if(fromHint&&(!home||doc.visibilityState==='hidden'))return;
+        bindHistory(history);
         if(typeof pathname==='string'&&pathname.length>0&&!home){publish(null);bind([],false);return;}
         // The surface handles playback visibility. Rediscover the current Home
         // on visibilitychange instead of scanning its hidden document.
@@ -124,17 +133,15 @@ export function installWallpaperRouteFallback({host,react:React,reactDom,ui,rout
         const overlap=routes.length>0&&homes.some(root=>!root.closest(route));
         bind(visible.length?visible:normal.slice(0,1),waiting,waiting||overlap?[...homes,...routes]:undefined);
       }
+      function check(){scan();}
       cleanups.add(clear);
       // The normal patch may mount inside a sibling subtree outside our narrow observer.
       unwatchHomeMount=watchHomeMount?.((mountedDoc:Document)=>{if(mountedDoc===doc)check();});
+      // The shared foreground hint can arrive after Steam silently publishes a
+      // cached Home. Do not add a DOM observer on unknown/off-route pages.
+      unwatchForegroundHint=watchForegroundHint?.(()=>{if(!selected.current)scan(true);});
       doc.addEventListener('focusin',check,true);doc.addEventListener('visibilitychange',check);
       view.addEventListener('focus',check);view.addEventListener('pageshow',check);view.addEventListener('pagehide',retire);
-      try{
-        const history=ui.Router?.WindowStore?.GamepadUIMainWindowInstance?.m_history;
-        if(typeof history?.listen==='function'){
-          const off=history.listen(check);if(typeof off==='function')unlisten=off;
-        }
-      }catch{}
       check();return()=>clear(false);
     },[]);
     return React.createElement('span',{ref:anchor,style:{display:'contents'}},portal);

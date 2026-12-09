@@ -1,14 +1,14 @@
 import {wallpaperPowerBlocked,wallpaperPowerReason,subscribeWallpaperPowerChanged,captureWallpaperPower,wallpaperPowerCurrent} from './wallpaperPowerPolicy';
 import {gameMediaDownloads,backgroundDownloadEnabled} from './gameMediaDownloads';
-import {invoke,on,IpcRemoteError} from './ipc';
+import {invoke,on,IpcRemoteError,isNativeRuntime} from './ipc';
 import {steamUi,type SteamUiState} from './steamUi';
 import {STEAM_AUTOMATIC_READ_GAP_MS} from './steamReadBudget';
 import {getPolicyGame,isPolicyGameCurrent,subscribePolicyGameReadiness,subscribePolicyGameStatus,refreshPolicyGameStrict} from './gamePolicyTarget';
 import {GameMediaPreparationPolicy} from './gameMediaPreparationPolicy';
-import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
+import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
 import {onPowerSourceNotification} from './powerSource';
 import {getUiSetting,setUiSettings,uiSettingsLoaded} from './uiSettings';
-import {requestSteamHttp} from './steamHttp';
+import {requestSteamHttp,type SteamRequestPower} from './steamHttp';
 import {parseHlsAsset} from './steamMediaPlaylist';
 import {installedSteamWallpaperTargets,steamWallpaperCandidates,normalizeSteamMediaUrl,resolveSteamWallpaperIdentity,type WallpaperTarget} from './steamMediaSource';
 export interface GameMediaAsset {id:string;revision:string;kind:'video'|'image';mime:string;extension:string;bytes:number;qualityPolicy?:number;targetHeight?:number;selectedHeight?:number;reducedPlayback?:true;}
@@ -81,11 +81,10 @@ export class SharedGameMedia {
     const signal=this.lookupPower.signal;
     if(demand&&!steamMediaDemandCurrent(demand))return Promise.reject(Error('steam-demand-withdrawn'));
     const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),scopeKey=sharedPowerOperationKey(power);
-    if(power?.scopeReadbackPending||power&&!scope)return Promise.reject(Error('media-lookup-power-revoked'));
+    if(power?.scopeReadbackPending||(!scope&&(isNativeRuntime===true||power)))return Promise.reject(Error('media-lookup-power-revoked'));
     const powerCurrent=()=>{
       const live=getSharedPowerLifecycle();
-      // A cold read can return before the first publication, not after a known denial.
-      return live===null?scopeKey===undefined:!!scopeKey&&!live.scopeReadbackPending&&sharedPowerOperationKey(live)===scopeKey;
+      return live===null?isNativeRuntime!==true&&scopeKey===undefined:!!scopeKey&&!live.scopeReadbackPending&&sharedPowerOperationKey(live)===scopeKey;
     };
     const args={...target,...steamMediaDemandFields(demand),...(scope?{powerScope:scope}:{})};
     const signature=JSON.stringify([scopeKey,Object.fromEntries(Object.keys(args).sort().map(key=>[key,args[key as keyof typeof args]]))]);
@@ -225,11 +224,11 @@ export class SharedGameMedia {
   }
   retryWhen(at:number){if(Number.isFinite(at)&&at>this.port.now())this.armRetry(at);}
   private armRetry(at:number){if(!this.workAllowed()||this.stopped)return;if(this.nextRetry!==null&&this.retryAt<=at)return;if(this.nextRetry!==null)this.port.cancel(this.nextRetry);this.retryAt=at;const epoch=this.workEpoch;const timer=this.port.schedule(()=>{if(this.nextRetry!==timer)return;this.nextRetry=null;this.retryAt=0;if(this.workCurrent(epoch))this.changed('retry');},Math.max(1000,Math.min(3600000,at-this.port.now())));this.nextRetry=timer;}
-  private async plan(url:string,workEpoch=this.workEpoch):Promise<{source:string;segments?:string[]}>{
-    if(!this.workCurrent(workEpoch))throw Error('wallpaper-power-paused');
+  private async plan(url:string,checkPower:()=>void,network:SteamRequestPower):Promise<{source:string;segments?:string[]}>{
+    checkPower();
     if(!normalizeSteamMediaUrl(url))throw Error('媒体来源无效');
     if(!/\.m3u8(?:\?|$)/i.test(url))return {source:url};
-    let current=url;for(let depth=0;depth<4;depth++){if(!this.workCurrent(workEpoch))throw Error('wallpaper-power-paused');const response=await this.port.request(current);if(!this.workCurrent(workEpoch))throw Error('wallpaper-power-paused');const parsed=parseHlsAsset(response.body,current);if(parsed.segments){if(parsed.segments.some(segment=>!normalizeSteamMediaUrl(segment)))throw Error('媒体分片来源无效');return {source:url,segments:parsed.segments.map(segment=>normalizeSteamMediaUrl(segment)!)};}if(!parsed.variant)break;if(!normalizeSteamMediaUrl(parsed.variant))throw Error('媒体清单来源无效');current=normalizeSteamMediaUrl(parsed.variant)!;}
+    let current=url;for(let depth=0;depth<4;depth++){checkPower();const response=await this.port.request(current,network);checkPower();const parsed=parseHlsAsset(response.body,current);if(parsed.segments){if(parsed.segments.some(segment=>!normalizeSteamMediaUrl(segment)))throw Error('媒体分片来源无效');return {source:url,segments:parsed.segments.map(segment=>normalizeSteamMediaUrl(segment)!)};}if(!parsed.variant)break;if(!normalizeSteamMediaUrl(parsed.variant))throw Error('媒体清单来源无效');current=normalizeSteamMediaUrl(parsed.variant)!;}
     throw Error('媒体播放列表层级无效');
   }
   private async prepare(job:Job):Promise<GameMediaEntry>{
@@ -237,6 +236,7 @@ export class SharedGameMedia {
     const workEpoch=this.workEpoch;
     const {powerScope,powerKey}=job;
     const {signal}=this.powerWork;
+    const network={powerScope:powerScope??undefined,signal};
     if(job.consumer==='steam'&&!steamMediaDemandCurrent(job.demand))throw Error('steam-demand-withdrawn');
     const current=()=>{
       const live=getSharedPowerLifecycle();
@@ -314,7 +314,7 @@ export class SharedGameMedia {
         checkPower();if(migrated?.dynamicReady){this.changed('asset',lease.key);if(!lease.taskSlots?.length){await finish({...lease,...steamMediaDemandFields(job.demand)});checkPower();return this.lookup(job.target,job.demand);}}
       }
       checkPower();
-      const media=await this.port.candidates(job.target);
+      const media=await this.port.candidates(job.target,network);
       checkPower();
       if(job.consumer==='steam'&&!this.port.enabled()){await finish({...lease,...steamMediaDemandFields(job.demand)});return this.lookup(job.target,job.demand);}const needed=lease.taskSlots||['dynamic'];let last:unknown;const failures:unknown[]=[];
       const install=async (args:Record<string,unknown>)=>{
@@ -327,7 +327,7 @@ export class SharedGameMedia {
       const video=media.urls.filter(url=>/\.(?:webm|mp4|m3u8)(?:\?|$)/i.test(url));
       let published=!needed.includes('dynamic');
       if(needed.includes('dynamic')&&(job.consumer!=='steam'||this.port.enabled()))for(const source of video.slice(0,4))try{
-        checkPower();const plan=await this.plan(source,workEpoch);await install({...plan,videoQualityPolicy:3});published=true;this.changed('asset',lease.key);break;
+        checkPower();const plan=await this.plan(source,checkPower,network);await install({...plan,videoQualityPolicy:3});published=true;this.changed('asset',lease.key);break;
       }catch(error){last=error;if(error===lostReceipt||retired(error)||/stale|conflict/.test(String(error)))throw error;}
       if(!published&&video.length&&(job.consumer!=='steam'||this.port.enabled()))failures.push(last||Error('动态素材准备失败'));
       if(failures.length)throw failures[0];
@@ -481,6 +481,24 @@ export function startSharedGameMedia(){
   let watchStarted=false,watchConfirmed=false,watchAttempts=0,watchRepairPending=false,watchRepairUsed=false;
   const watchAttemptLimit=2;
   let watchRequest:AbortController|null=null,watchRetry:ReturnType<typeof setTimeout>|null=null;
+  let watchTicket:string|undefined,watchMaintenance:AbortController|null=null,maintenanceDone=false,maintenanceAttempt='';
+  const retireWatchMaintenance=(cancel=abortMediaWork)=>{const old=watchMaintenance;watchMaintenance=null;if(old)cancel(old);};
+  const reconcileWatchMaintenance=()=>{
+    if(disposed||admissionSuspended||!watchTicket||maintenanceDone||watchMaintenance)return;
+    const permit=captureSharedPowerPublicationPermit();
+    if(!permit)return;
+    const key=[...permit.wire.powerScope,permit.wire.powerPublicationRevision,getSharedPowerLifecycle()?.admissionRevision??0].join(':');
+    // One attempt per publication; a missed reply cannot spin the IO pool.
+    if(key===maintenanceAttempt)return;
+    maintenanceAttempt=key;
+    const request=watchMaintenance=new AbortController();
+    void invoke<boolean>('gameMedia.watch',{maintenanceWatchTicket:watchTicket,...permit.wire},{timeoutMs:3000,signal:request.signal}).then(done=>{
+      if(watchMaintenance===request&&done===true)maintenanceDone=true;
+    }).catch(()=>{}).finally(()=>{
+      if(watchMaintenance!==request)return;
+      watchMaintenance=null;reconcileWatchMaintenance();
+    });
+  };
   const retireWatchRead=(cancel=abortMediaWork)=>{const old=watchRequest;watchRequest=null;if(old)cancel(old);};
   const cancelWatchRetry=()=>{if(watchRetry!==null)clearTimeout(watchRetry);watchRetry=null;};
   const needWatch=()=>watchStarted&&!disposed&&!admissionSuspended&&!watchConfirmed&&!watchRequest&&(watchAttempts<watchAttemptLimit||watchRepairPending);
@@ -488,9 +506,11 @@ export function startSharedGameMedia(){
     if(!needWatch())return;
     const request=watchRequest=new AbortController();
     if(watchRepairPending)watchRepairPending=false;else ++watchAttempts;
-    void invoke<boolean>('gameMedia.watch',{enabled:true},{timeoutMs:3000,signal:request.signal}).then(ack=>{
+    void invoke<boolean|{watchTicket:string}>('gameMedia.watch',{enabled:true,reportWatchTicket:true},{timeoutMs:3000,signal:request.signal}).then(ack=>{
       // An acknowledged passive watcher stays owned across sleep.
-      if(!disposed&&watchRequest===request&&ack===true){watchConfirmed=true;watchRepairPending=false;}
+      if(disposed||watchRequest!==request)return;
+      if(ack&&typeof ack==='object'&&typeof ack.watchTicket==='string'&&/^[1-9]\d*$/.test(ack.watchTicket))watchTicket=ack.watchTicket;
+      if(ack===true||watchTicket){watchConfirmed=true;watchRepairPending=false;reconcileWatchMaintenance();}
     }).catch(()=>{}).finally(()=>{
       if(watchRequest!==request)return;
       watchRequest=null;reconcileWatch();
@@ -741,6 +761,7 @@ export function startSharedGameMedia(){
         lastAdmittedNotice=notice;
       }
       if(!admissionChanged&&powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&serial===powerSuspendSerial){
+        if(admitted)reconcileWatchMaintenance();
         // A notification can retire in-flight observations without changing Ready.
         if(admitted&&noticeChanged){
           sharedGameMedia.retirePowerLookups(cancel);
@@ -769,13 +790,13 @@ export function startSharedGameMedia(){
       hasAdmittedPower ||= admitted;
       powerPhase=state.phase;powerGeneration=state.generation;powerSuspendSerial=serial;powerKnown=state.known;powerAdmitted=admitted;
       admissionSuspended=!admitted;
-      if(!admitted||scopeChanged){watchRepairPending=false;cancelWatchRetry();}
+      if(!admitted||scopeChanged){watchRepairPending=false;cancelWatchRetry();retireWatchMaintenance(cancel);}
       if(scopeChanged){
         // The Native owner checks ingress order, so the new boundary need not
         // wait for the reply to a registration posted before it.
         retireWatchRead(cancel);watchAttempts=0;watchRepairUsed=false;
       }
-      if(admitted)reconcileWatch();
+      if(admitted){reconcileWatch();reconcileWatchMaintenance();}
       if(!admitted||scopeChanged){
         retireSteamInventory(cancel);retireRefresh(cancel);scans.retirePending(cancel);
         inventoryRequest='';
@@ -792,7 +813,7 @@ export function startSharedGameMedia(){
     }finally{
       for(const work of retired)work.abort();
     }
-  },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:state=>{
+  },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true,onReadyRecheck:state=>{
     if(disposed||admissionSuspended||!isSharedPowerLifecycleAdmitted(state)||state.generation!==powerGeneration||
       (state.suspendSerial??powerSuspendSerial)!==powerSuspendSerial||state.observedNotificationSequence!==powerNotificationSequence||
       (state.admissionRevision??0)!==powerAdmissionRevision)return;
@@ -807,6 +828,7 @@ export function startSharedGameMedia(){
     policy.readyRechecked();
     queueWatchRepair();
     reconcileWatch();
+    reconcileWatchMaintenance();
   }});
   const demandPolicy=sharedGameMedia.subscribe(reason=>{if(reason==='demand')policy.demand();else if(reason==='retry')policy.request();});
   const completionPolicy=gameMediaDownloads.watchCompleted(()=>{void refresh();});
@@ -898,7 +920,7 @@ export function startSharedGameMedia(){
   const retry=sharedGameMedia.subscribe(reason=>{if(reason==='retry')void refresh();else if(reason==='inventory')scan(InventoryOrigin.PageHint,false,true);});
   watchStarted=true;reconcileWatch();settings();
   return()=>{
-    if(disposed)return;disposed=true;admissionRefresh=null;gameReadiness();cancelWatchRetry();retireWatchRead();
+    if(disposed)return;disposed=true;admissionRefresh=null;gameReadiness();cancelWatchRetry();retireWatchRead();retireWatchMaintenance();
     retireAdmissionRead();retireSteamInventory();retireRefresh();powerChanged();if(inventoryBootTimer!==null)clearTimeout(inventoryBootTimer);stopDownloads();policy.stop();gamePolicy();powerPolicy();saverPolicy();lifecyclePolicy();demandPolicy();downloadPolicy();completionPolicy();rescanRequest();scans.stop();off();inventory();steam();retry();window.removeEventListener('ui-settings:changed',settings);window.removeEventListener('ui-settings:loaded',settings);void invoke('gameMedia.watch',{enabled:false},{timeoutMs:3000}).catch(()=>{});sharedGameMedia.stop();
   };
 }

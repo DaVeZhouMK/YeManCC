@@ -5,12 +5,18 @@ export async function controllerOwnershipFeedback(page,input,expected,mode){
   const priority=page.getByRole('switch',{name:'外置优先',exact:true});
   const isolateKey='frontendIsolationEnabled', priorityKey='externalControllerPriority';
   const hold=()=>page.evaluate(()=>{
-    window.__fixture.controllerOwnershipFeedback={attempts:[],commits:0,hold:true};
+    window.__fixture.controllerOwnershipFeedback={attempts:[],permits:[],commits:0,hold:true};
     window.__sectionFeedback.sounds.length=0;
   });
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
   const held=()=>page.waitForFunction(()=>typeof window.__fixture.controllerOwnershipFeedback.release==='function');
   const release=reply=>page.evaluate(reply=>window.__fixture.controllerOwnershipFeedback.release(reply),reply);
+  const permits=()=>page.evaluate(()=>window.__fixture.controllerOwnershipFeedback.permits);
+  const power=ready=>page.evaluate(ready=>{
+    const state={...window.__uiPowerFixture.state,phase:ready?'ready':'suspended',generation:4,suspendSerial:3,
+      observedNotificationSequence:ready?12:11,publicationRevision:ready?12:11,hardwareWritesAllowed:ready,inputReady:ready};
+    window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+  },ready);
   const trace=()=>page.evaluate(()=>{
     const {attempts,commits,document}=window.__fixture.controllerOwnershipFeedback;
     return document ? {attempts,commits,ownership:document.input.ownership} : {attempts,commits};
@@ -27,6 +33,21 @@ export async function controllerOwnershipFeedback(page,input,expected,mode){
   await isolate.and(page.locator(':enabled')).waitFor();
   assert.equal(await isolate.getAttribute('aria-checked'),'true');
   assert.equal(await priority.getAttribute('aria-checked'),'false');
+  if(mode==='ownership-late-success'){
+    await hold();await priority.tap();await held();
+    assert.deepEqual(await permits(),[[[3,2,10],10]]);
+    await page.evaluate(()=>window.__fixture.controllerOwnershipFeedback.commitBeforeReceipt());
+    await power(false);
+    await page.waitForFunction(()=>window.__sectionFeedback.scope()===null);
+    await release(null);await finish();
+    assert.equal((await trace()).commits,1);
+    assert.equal(await priority.getAttribute('aria-checked'),'false','Old success must not publish while asleep');
+    await power(true);
+    await priority.and(page.locator('[aria-checked="true"]')).waitFor();
+    assert.equal((await trace()).attempts.length,1);
+    assert.deepEqual(await sounds(),[]);
+    return;
+  }
   if(mode==='ownership-conflict'){
     await hold();await isolate.tap();await held();await cover();
     await release({peer:{[priorityKey]:true}});await finish();
@@ -46,6 +67,7 @@ export async function controllerOwnershipFeedback(page,input,expected,mode){
     await release({peer:{[priorityKey]:false}});await finish();
     const retry=await trace();
     assert.deepEqual(retry.attempts,[[isolateKey],[isolateKey]]);
+    assert.deepEqual(await permits(),[[[3,2,10],10],[[3,2,10],10]],'Retry retains the exact original wire permit');
     assert.equal(retry.commits,1);
     assert.equal(retry.ownership[priorityKey],false,'Retry preserves the other writer');
     assert.deepEqual(await sounds(),expected('ToggleOn'));

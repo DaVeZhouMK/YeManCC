@@ -55,13 +55,15 @@ inline std::wstring directoryForImage(std::wstring image) {
     return image.substr(0, separator == 2 ? 3 : separator);
 }
 
-inline Result readUninstall(HKEY hive, const wchar_t* path, REGSAM view) {
+inline Result readUninstall(HKEY hive, const wchar_t* path, REGSAM view, const auto& current) {
+    if (!current()) return {{}, false};
     Key root;
     const auto opened = RegOpenKeyExW(hive, path, 0, KEY_ENUMERATE_SUB_KEYS | view, &root.value);
     if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return {};
     if (opened != ERROR_SUCCESS) return {{}, false};
     bool complete = true;
     for (DWORD index = 0; index < 8192; ++index) {
+        if (!current()) return {{}, false};
         wchar_t name[256]{};
         DWORD count = static_cast<DWORD>(std::size(name));
         const auto enumerated = RegEnumKeyExW(root.value, index, name, &count, nullptr, nullptr, nullptr, nullptr);
@@ -70,6 +72,7 @@ inline Result readUninstall(HKEY hive, const wchar_t* path, REGSAM view) {
         Key entry;
         const auto child = RegOpenKeyExW(root.value, name, 0, KEY_QUERY_VALUE | view, &entry.value);
         if (child != ERROR_SUCCESS) { complete = false; continue; }
+        if (!current()) return {{}, false};
         if (!displayNameMatches(text(entry.value, L"DisplayName"))) continue;
 
         auto image = text(entry.value, L"InstallLocation");
@@ -83,17 +86,20 @@ inline Result readUninstall(HKEY hive, const wchar_t* path, REGSAM view) {
             if (first == std::wstring::npos) continue;
             image = image.substr(first, image.find_last_not_of(L'"') - first + 1);
         }
+        if (!current()) return {{}, false};
         auto directory = directoryForImage(std::move(image));
+        if (!current()) return {{}, false};
         if (!directory.empty()) return {std::move(directory), true};
     }
     return {{}, false};
 }
 
-inline Result read() {
+inline Result read(const auto& current) {
     bool complete = true;
     for (const auto& source : std::array<std::pair<HKEY, REGSAM>, 3>{{
              {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY}, {HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY}, {HKEY_CURRENT_USER, KEY_WOW64_64KEY}}}) {
-        auto result = readUninstall(source.first, uninstall, source.second);
+        if (!current()) return {{}, false};
+        auto result = readUninstall(source.first, uninstall, source.second, current);
         if (!result.directory.empty()) return result;
         complete = complete && result.known;
     }

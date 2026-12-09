@@ -79,7 +79,20 @@ export function setLogSink(fn: ((e: LogInput) => void) | null): void {
 // debug consumer) must never change IPC resolve/reject semantics.
 function emitLog(entry: LogInput): void {
   try {
-    logSink?.(entry);
+    if (!logSink) return;
+    const args = entry.args as { path?: unknown; program?: unknown; headers?: unknown; token?: unknown } | undefined;
+    const tokenFile = typeof args?.path === 'string' && /(?:^|[\\/])YeManFanHost\.session$/i.test(args.path);
+    const fanProgram = typeof args?.program === 'string' && /(?:^|[\\/])YeManFanHost\.exe$/i.test(args.program);
+    const fanHeader = args?.headers && typeof args.headers === 'object' &&
+      Object.keys(args.headers).some(name => name.toLowerCase() === 'x-yeman-fan-session');
+    if ((entry.cmd === 'app.prepareFormalFanSession' && args?.token !== undefined) ||
+        (entry.cmd.startsWith('fs.') && tokenFile) ||
+        (entry.cmd === 'shell.hidden' && fanProgram) || (entry.cmd === 'http.request' && fanHeader)) {
+      logSink({ cmd: entry.cmd, ok: entry.ok, args: '[fan session credential redacted]',
+        ...(entry.error ? { error: entry.error.replace(/[0-9a-f]{64}/gi, '[redacted]') } : {}) });
+      return;
+    }
+    logSink(entry);
   } catch {
     // ignore diagnostic sink failures
   }

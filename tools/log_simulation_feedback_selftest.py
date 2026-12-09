@@ -1,10 +1,46 @@
 """Synthetic ordinary ZIP coverage: no hardware, settings, product or commands."""
 from pathlib import Path
-import hashlib,json,tempfile,unittest,zipfile
-from log_simulation_feedback import audit_archive,MAX_LINE
+import hashlib,io,json,os,sys,unittest,zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+if __name__ == '__main__':  # The bundled isolated Python does not add the script directory.
+ sys.path.insert(0,str(Path(__file__).absolute().parent))
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory,project_workspace
+from log_simulation_feedback import audit_archive,bounded_archive_digest,main,MAX_LINE,MAX_JSON_DEPTH
 class FeedbackTests(unittest.TestCase):
- def setUp(self):self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
- def tearDown(self):self.temp.cleanup()
+ def setUp(self):
+  temp=self.enterContext(fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-log-feedback-'))
+  self.root=Path(temp)
+ def test_stdout_report_matches_explicit_new_file_and_creates_nothing(self):
+  archive=self.pack({'YeManCC-export-manifest.txt':self.manifest()});before=set(self.root.iterdir())
+  with redirect_stdout(io.StringIO()) as stdout:main(['--zip',str(archive),'--stdout-only'])
+  self.assertEqual(set(self.root.iterdir()),before)
+  result=json.loads(stdout.getvalue());output=self.root/'feedback.json'
+  with redirect_stdout(io.StringIO()) as stdout:main(['--zip',str(archive),'--output',str(output)])
+  self.assertEqual(json.loads(output.read_text(encoding='utf-8')),result)
+  self.assertEqual(json.loads(stdout.getvalue())['status'],result['status'])
+ def test_refuse_existing_or_outside_path_before_reading_archive(self):
+  sentinel=self.root/'old.json';sentinel.write_bytes(b'original')
+  outside=project_workspace(Path(__file__).absolute().parents[1]).parent/'not-a-feedback-output.json'
+  for output in (str(sentinel),str(outside),str(self.root/'..'/'not-a-feedback-output.json'),str(self.root/'missing'/'feedback.json')):
+   with patch('log_simulation_feedback.audit_archive',side_effect=AssertionError('archive should not be read')), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+    main(['--zip','never-opened.zip','--output',output])
+   self.assertEqual(stopped.exception.code,2)
+  self.assertEqual(sentinel.read_bytes(),b'original')
+  self.assertFalse((self.root/'missing').exists())
+ def test_concurrent_create_does_not_overwrite_report(self):
+  archive=self.pack({'YeManCC-export-manifest.txt':self.manifest()});output=self.root/'feedback.json'
+  real_open=Path.open
+  def competing_open(path,mode='r',*args,**kwargs):
+   if path==output and mode=='x':
+    with real_open(path,'xb') as stream:stream.write(b'other writer')
+   return real_open(path,mode,*args,**kwargs)
+  with patch.object(Path,'open',competing_open), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+   main(['--zip',str(archive),'--output',str(output)])
+  self.assertEqual(stopped.exception.code,1)
+  self.assertEqual(output.read_bytes(),b'other writer')
  def pack(self,members):
   p=self.root/'sample.zip'
   with zipfile.ZipFile(p,'w',compression=zipfile.ZIP_STORED) as z:
@@ -15,6 +51,36 @@ class FeedbackTests(unittest.TestCase):
  def test_all_five_nodes_remain_evidence_not_acceptance(self):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':self.lines({'event':'machine-identity','manufacturer':'GPD','product':'G1618-05','deviceClass':'HandheldCompanion.Devices.GPDWin5','time':'2026-10-19T11:00:00'},{'event':'wake-input-chain-first-frame','powerGeneration':2,'time':'2026-10-19T11:01:00'},{'event':'gamepad-setLed','physicalEffectVerified':False,'time':'2026-10-19T11:01:01'})})
   r=audit_archive(p);self.assertEqual(len(r['nodes']),5);self.assertFalse(r['physicalAcceptance']);self.assertEqual(r['commandsExecuted'],0);self.assertEqual(r['timeZoneOffset'],'+08:00');self.assertTrue(r['archiveStable']);self.assertNotIn('CONFIRMED_PRODUCT_DEFECT',[n['classification'] for n in r['nodes']])
+ def test_nonscalar_route_isolated_from_later_fan_evidence(self):
+  for route in ([],{},42):
+   with self.subTest(route=route):
+    rows=self.lines({'event':'api.response','details':{'path':route,'status':200}},
+                    {'event':'api.response','details':{'path':'/api/enable','status':200}})
+    r=audit_archive(self.pack({'YeManCC-export-manifest.txt':self.manifest(),'fan-api.log':rows}))
+    self.assertEqual(r['diagnostics'],[{'code':'UNQUALIFIED_API_ROUTE','member':'fan-api.log','line':1}])
+    self.assertEqual([x['line'] for x in r['nodes'][1]['observedSequence']],[2])
+ def test_deep_json_row_isolated_from_later_lighting_evidence(self):
+  depth=sys.getrecursionlimit()+5
+  rows='{"details":'+('['*depth)+'0'+(']'*depth)+'}\n'+self.lines({'event':'gamepad-setLed'})
+  self.assertLess(len(rows),MAX_LINE)
+  r=audit_archive(self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':rows}))
+  self.assertEqual(r['diagnostics'],[{'code':'PARTIAL_OR_INVALID_RECORD','member':'native-lifecycle.log','line':1}])
+  self.assertEqual([x['line'] for x in r['nodes'][3]['observedSequence']],[2])
+ def test_json_depth_bound_ignores_quoted_delimiters_and_flat_siblings(self):
+  quoted=self.lines({'event':'gamepad-setLed','ignored':('text"{['+chr(92))*80})
+  flat=self.lines({'event':'gamepad-setLed','ignored':[[] for _ in range(80)]})
+  depth=MAX_JSON_DEPTH-1
+  at_limit='{"event":"gamepad-setLed","ignored":'+('['*depth)+'0'+(']'*depth)+'}\n'
+  r=audit_archive(self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':quoted+flat+at_limit}))
+  self.assertEqual(r['diagnostics'],[])
+  self.assertEqual([x['line'] for x in r['nodes'][3]['observedSequence']],[1,2,3])
+ def test_nonrepresentable_cpu_value_cannot_be_known(self):
+  rows='{"windowMs":1000,"procCpuMsPerSec":1e1000}\n{"windowMs":1e1000,"procCpuMsPerSec":10}\n'
+  r=audit_archive(self.pack({'YeManCC-export-manifest.txt':self.manifest(),'input-host-cost.log':rows}))
+  self.assertEqual([x['processCpuRateKnown'] for x in r['nodes'][4]['observedSequence']],[False,False])
+ def test_dot_member_cannot_alias_a_root_evidence_file(self):
+  p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'./native-lifecycle.log':self.lines({'event':'gamepad-setLed'})})
+  with self.assertRaisesRegex(ValueError,'UNSAFE_MEMBER'):audit_archive(p)
  def test_absent_backend_is_field_gap_never_filled_from_host(self):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(False),'native-lifecycle.log':self.lines({'event':'machine-identity','manufacturer':'GPD'})});r=audit_archive(p);self.assertEqual(r['versionTuple']['backendSha256OrUnknown'],'unknown');self.assertIn('backendSha256OrUnknown',r['nodes'][0]['difference']['missingOrUnproven']);self.assertEqual(r['nodes'][0]['classification'],'LOG_FIELD_GAP')
  def test_empty_archive_does_not_pass_any_unobserved_domain(self):
@@ -27,11 +93,63 @@ class FeedbackTests(unittest.TestCase):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'fan-api.log':self.lines({'event':'api.response','details':{'path':'/api/handshake','response':{'supported':'false'}}})});r=audit_archive(p);self.assertFalse(any('supported' in v for n in r['nodes'] for e in n['observedSequence'] for v in e['fields'].values()))
  def test_owner_is_hashed_and_never_transferred_to_another_row(self):
   owner='private-owner-key';p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'yeman-fan-host-runtime.log':self.lines({'eventName':'hc.fan-dispatch.begin','hostInstanceId':owner},{'eventName':'hc.fan-dispatch.callback-returned'})});r=audit_archive(p);seq=r['nodes'][1]['observedSequence'];self.assertIn('ownerCorrelationSha256',seq[0]);self.assertNotIn('ownerCorrelationSha256',seq[1]);self.assertNotIn(owner,json.dumps(r))
+ def test_shared_owner_requires_the_same_field_on_both_event_domains(self):
+  token='fixture-private-token'
+  def run(fan,lighting):
+   archive=self.pack({'YeManCC-export-manifest.txt':self.manifest(),
+     'fan-lifecycle.log':self.lines({'event':'hc.fan-dispatch.begin',**fan}),
+     'native-lifecycle.log':self.lines({'event':'gamepad-setLed',**lighting})})
+   report=audit_archive(archive);self.assertFalse(report['physicalAcceptance']);self.assertNotIn(token,json.dumps(report))
+   return report['nodes'][3]
+  for fan,light in (({'hostInstanceId':token},{}),({'hostInstanceId':token},{'hostInstanceId':'other'}),
+                    ({'hostInstanceId':token},{'scopeId':token}),({'hostInstanceId':'  '},{'hostInstanceId':'  '})):
+   with self.subTest(fan=fan,light=light):
+    node=run(fan,light)
+    self.assertIn('shared-device-owner-correlation',node['difference']['missingOrUnproven'])
+    self.assertEqual(node['ownerFieldPairV1']['state'],'no-matching-field-observed')
+  node=run({'hostInstanceId':token,'scopeId':'extra'},{'details':{'hostInstanceId':token}})
+  self.assertNotIn('shared-device-owner-correlation',node['difference']['missingOrUnproven'])
+  self.assertEqual(node['ownerFieldPairV1']['state'],'matching-field-value-observed')
+  self.assertEqual(node['classification'],'PHYSICAL_OBSERVATION_REQUIRED')
+ def test_share_join_budget_never_turns_a_missed_pair_into_absence(self):
+  rows=[{'event':'gamepad-setLed','hostInstanceId':f'fixture-{i}'} for i in range(260)]
+  archive=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':self.lines(*rows),
+      'fan-lifecycle.log':self.lines({'event':'hc.fan-dispatch.begin','hostInstanceId':'fixture-259'})})
+  report=audit_archive(archive);node=report['nodes'][3];pair=node['ownerFieldPairV1']
+  self.assertEqual(pair['state'],'not-observed-within-token-budget')
+  self.assertTrue(pair['truncated'])
+  self.assertEqual(pair['tokenLimitPerDomain'],256)
+  self.assertIn('shared-device-owner-correlation',node['difference']['missingOrUnproven'])
+  self.assertFalse(report['physicalAcceptance'])
  def test_backend_version_mismatch_is_not_product_defect(self):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest()});r=audit_archive(p,{'backendSha256OrUnknown':'e'*64});self.assertTrue(all(n['classification']=='VERSION_MISMATCH' for n in r['nodes']))
  def test_unsafe_zip_path_rejected_before_read(self):
   p=self.pack({'../fan-api.log':'{}'})
   with self.assertRaisesRegex(ValueError,'UNSAFE_MEMBER'):audit_archive(p)
+ def test_last_member_row_limit_distinguishes_exact_eof_from_omitted_tail(self):
+  manifest=self.manifest()
+  line=self.lines({'event':'gamepad-setLed'})
+  for overflow in (True,False):
+   with self.subTest(overflow=overflow),patch('log_simulation_feedback.MAX_ROWS',2):
+    log=line*(3 if overflow else 2)
+    archive=self.pack({'YeManCC-export-manifest.txt':manifest,'native-lifecycle.log':log})
+    report=audit_archive(archive);diagnostics=report['diagnostics']
+    self.assertEqual(report['nodes'][3]['recordCount'],2)
+    self.assertEqual(report['status'],'INCOMPLETE_EVIDENCE_COVERAGE' if overflow else 'EVIDENCE_COVERAGE_ONLY')
+    self.assertEqual(diagnostics,[{'code':'TOTAL_ROW_LIMIT','member':'native-lifecycle.log','line':3}] if overflow else [])
+    self.assertEqual(report['sourceBytesRead'],len(manifest.encode())+2*len(line.encode())+int(overflow))
+    self.assertEqual(report['sourceBytesAdmitted'],len(manifest.encode())+len(log.encode()))
+ def test_oversize_manifest_line_uses_bounded_reads_and_preserves_following_fields(self):
+  manifest=('ignored='+'x'*(2*MAX_LINE)+'nativeSha256='+'b'*64+'\n'+self.manifest()).encode()
+  archive=self.pack({'YeManCC-export-manifest.txt':manifest})
+  read_line=zipfile.ZipExtFile.readline
+  def bounded(stream,size=-1):
+   self.assertTrue(0<size<=MAX_LINE+1,'manifest must not materialize an unbounded line')
+   return read_line(stream,size)
+  with patch.object(zipfile.ZipExtFile,'readline',bounded):report=audit_archive(archive)
+  self.assertEqual(report['versionTuple']['appVersionOrHash'],'a'*64)
+  self.assertEqual(report['diagnostics'],[{'code':'MANIFEST_LINE_LIMIT','member':'YeManCC-export-manifest.txt'}])
+  self.assertEqual(report['sourceBytesRead'],len(manifest))
  def test_oversize_row_is_reported_not_silently_complete(self):
   p=self.pack({'fan-api.log':'x'*(MAX_LINE+1)});r=audit_archive(p);self.assertIn('LINE_SIZE_LIMIT',[d['code'] for d in r['diagnostics']]);self.assertEqual(r['status'],'INCOMPLETE_EVIDENCE_COVERAGE')
  def test_first_frame_after_first32_rows_does_not_become_missing(self):
@@ -50,6 +168,42 @@ class FeedbackTests(unittest.TestCase):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'yeman-fan-host-runtime.log':self.lines({'eventName':'hc.fan-dispatch.begin','hostInstanceId':'not-observed','details':{'ScopeId':'unknown'}})});n=audit_archive(p)['nodes'][1];self.assertNotIn('ownerCorrelationSha256',n['observedSequence'][0]);self.assertIn('control-owner-correlation',n['difference']['missingOrUnproven'])
  def test_handshake_and_polling_are_not_control_lifecycle(self):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'fan-api.log':self.lines({'event':'api.response','details':{'path':'/api/handshake','response':{'supported':False}}},{'event':'api.response','details':{'path':'/api/state','response':{'state':'Ready'}}})});r=audit_archive(p);self.assertEqual(r['nodes'][0]['recordCount'],1);self.assertEqual(r['nodes'][1]['classification'],'NOT_OBSERVED')
+ def test_members_are_read_from_the_same_handle_as_the_hash(self):
+  genuine=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':self.lines({'event':'gamepad-setLed'})})
+  other=self.root/'replacement.zip'
+  with zipfile.ZipFile(other,'w') as z:
+   z.writestr('YeManCC-export-manifest.txt',self.manifest())
+   z.writestr('native-lifecycle.log',self.lines({'event':'gamepad-controller-wake'}))
+  constructor=zipfile.ZipFile
+  def swapped(file,*args,**kwargs):
+   return constructor(other if isinstance(file,Path) else file,*args,**kwargs)
+  with patch.object(zipfile,'ZipFile',side_effect=swapped):r=audit_archive(genuine)
+  self.assertTrue(r['archiveStable'])
+  self.assertEqual(r['logArchiveSha256'],hashlib.sha256(genuine.read_bytes()).hexdigest())
+  self.assertEqual(r['nodes'][3]['recordCount'],1)
+  self.assertEqual(r['nodes'][4]['recordCount'],0)
+ def test_archive_digest_caps_growth_to_one_lookahead_byte(self):
+  digest=io.BytesIO(b'x'*9);growing=io.BytesIO(b'x'*4096)
+  with patch('log_simulation_feedback.MAX_ARCHIVE',9):
+   self.assertEqual(bounded_archive_digest(digest),(hashlib.sha256(b'x'*9).hexdigest(),9))
+   with self.assertRaisesRegex(ValueError,'ARCHIVE_SIZE_LIMIT'):bounded_archive_digest(growing)
+  self.assertEqual(growing.tell(),10)
+ def test_unchanged_mtime_in_place_mutation_never_publishes_a_report(self):
+  p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':self.lines({'event':'gamepad-setLed'})})
+  before=p.stat();output=self.root/'feedback.json'
+  class ChangedAfterRead(zipfile.ZipFile):
+   def __exit__(self,*args):
+    super().__exit__(*args)
+    with p.open('r+b') as stream:
+     stream.seek(-1,os.SEEK_END);original=stream.read(1)
+     stream.seek(-1,os.SEEK_END);stream.write(bytes([original[0]^1]))
+    os.utime(p,ns=(before.st_atime_ns,before.st_mtime_ns))
+  with patch.object(zipfile,'ZipFile',ChangedAfterRead), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+   with self.assertRaises(SystemExit) as stopped:main(['--zip',str(p),'--output',str(output)])
+  self.assertEqual(stopped.exception.code,2)
+  self.assertIn('ARCHIVE_CHANGED_DURING_INSPECTION',err.getvalue())
+  self.assertEqual(out.getvalue(),'');self.assertFalse(output.exists())
+  self.assertEqual((p.stat().st_size,p.stat().st_mtime_ns),(before.st_size,before.st_mtime_ns))
  def test_existing_bytes_and_unqualified_time_preserved(self):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':self.lines({'event':'gamepad-controller-wake','time':'2026-10-19T11:02:03.004'})});before=p.read_bytes();r=audit_archive(p);self.assertEqual(p.read_bytes(),before);self.assertEqual(r['logArchiveSha256'],hashlib.sha256(before).hexdigest());self.assertEqual(r['nodes'][4]['timeRangeWithTimezone']['perMember']['native-lifecycle.log']['first'],'2026-10-19T11:02:03.004')
 if __name__=='__main__':unittest.main()

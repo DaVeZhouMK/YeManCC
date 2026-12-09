@@ -4,7 +4,9 @@ export interface MonitorEditConfirmation<P> {
   afterOutput?: boolean;
   accepted(preferences: P): void;
 }
-export interface MonitorLiveEditIntent<P, E> {
+export interface MonitorEditOwner { key: string; current(): boolean; }
+export interface MonitorLiveEditIntent<P, E, O extends MonitorEditOwner = MonitorEditOwner> {
+  owner?: O;
   preferences?: boolean;
   output?: boolean;
   steam?: Record<string, number>;
@@ -13,46 +15,53 @@ export interface MonitorLiveEditIntent<P, E> {
   confirmation?: MonitorEditConfirmation<P>;
   change?: { key: string; value: E };
 }
-export interface MonitorLiveEditDeps<P, E> {
+export interface MonitorLiveEditDeps<P, E, O extends MonitorEditOwner = MonitorEditOwner> {
   snapshot(): P;
-  save(preferences: P, changes: ReadonlyMap<string, E>): Promise<{ saved: P; changed?: ReadonlySet<string> } | void>;
+  save(preferences: P, changes: ReadonlyMap<string, E>, owner?: O): Promise<{ saved: P; changed?: ReadonlySet<string> } | void>;
   settled?(saved: P): void;
-  apply(preferences: P): Promise<void>;
-  steam(patch: Record<string, number>, preferences: P): Promise<void>;
-  rtss(preferences: P): Promise<void>;
+  apply(preferences: P, owner?: O): Promise<void>;
+  steam(patch: Record<string, number>, preferences: P, owner?: O): Promise<void>;
+  rtss(preferences: P, owner?: O): Promise<void>;
   busy(value: boolean): void;
   failure(error: unknown): void;
   timer(callback: () => void, delay: number): unknown;
   clearTimer(handle: unknown): void;
 }
-export function createMonitorLiveEdits<P, E = never>(deps: MonitorLiveEditDeps<P, E>) {
+export function createMonitorLiveEdits<P, E = never, O extends MonitorEditOwner = MonitorEditOwner>(deps: MonitorLiveEditDeps<P, E, O>) {
   type Pending = { snapshot: P; preferences: boolean; output: boolean; steam: Record<string, number>; rtss: boolean;
-    changes: Map<string, E>; confirmations?: Map<string, MonitorEditConfirmation<P>> };
+    changes: Map<string, E>; confirmations?: Map<string, MonitorEditConfirmation<P>>; owner?: O };
   let pending: Pending | null = null, timer: unknown = null, running: Promise<void> | null = null, disposed = false;
   function clear() { if (timer !== null) { deps.clearTimer(timer); timer = null; } }
+  // UI adoption/feedback observes a committed edit. It cannot veto the
+  // remaining output work or another control's confirmation.
+  function observe(callback: () => void) { try { callback(); } catch { /* Observer isolation. */ } }
   function confirm(edit: Pending, saved: P, afterOutput: boolean, changed?: ReadonlySet<string>) {
     if (!edit.confirmations) return;
     for (const [key, confirmation] of edit.confirmations) {
+      if (edit.owner?.current() === false) break;
       if (!!confirmation.afterOutput === afterOutput && (!changed || changed.has(key)) &&
-          !pending?.changes.has(key) && !pending?.confirmations?.has(key)) confirmation.accepted(saved);
+          !pending?.changes.has(key) && !pending?.confirmations?.has(key)) observe(() => confirmation.accepted(saved));
     }
   }
   async function drain() {
     while (pending) {
       clear(); const edit = pending; pending = null;
+      const current = () => edit.owner?.current() !== false;
+      if (!current()) continue;
       deps.busy(edit.output || edit.rtss || Object.keys(edit.steam).length > 0);
       try {
-        const result = edit.preferences ? await deps.save(edit.snapshot, edit.changes) : undefined;
+        const result = edit.preferences ? await deps.save(edit.snapshot, edit.changes, edit.owner) : undefined;
+        if (!current()) continue;
         const saved = result ? result.saved : edit.snapshot;
-        if (result && !pending) deps.settled?.(saved);
+        if (result && !pending) observe(() => deps.settled?.(saved));
         if (edit.preferences) confirm(edit, saved, false, result ? result.changed : undefined);
-        if (edit.output) {
-          await deps.apply(saved);
+        if (edit.output && current()) {
+          await deps.apply(saved, edit.owner);
           if (edit.preferences) confirm(edit, saved, true, result ? result.changed : undefined);
         }
-        if (Object.keys(edit.steam).length) await deps.steam(edit.steam, saved);
-        if (edit.rtss) await deps.rtss(saved);
-      } catch (error) { deps.failure(error); }
+        if (current() && Object.keys(edit.steam).length) await deps.steam(edit.steam, saved, edit.owner);
+        if (current() && edit.rtss) await deps.rtss(saved, edit.owner);
+      } catch (error) { if (current()) deps.failure(error); }
       finally { deps.busy(false); }
     }
   }
@@ -64,8 +73,9 @@ export function createMonitorLiveEdits<P, E = never>(deps: MonitorLiveEditDeps<P
     running = Promise.resolve().then(drain).finally(() => { running = null; if (pending) return flush(); });
     return running;
   }
-  function request(intent: MonitorLiveEditIntent<P, E> = {}) {
-    if (disposed) return;
+  function request(intent: MonitorLiveEditIntent<P, E, O> = {}) {
+    if (disposed || intent.owner?.current() === false) return;
+    if (pending && (pending.owner?.key !== intent.owner?.key || pending.owner?.current() === false)) pending = null;
     const snapshot = deps.snapshot();
     let confirmations = pending?.confirmations;
     const changes = pending?.changes ?? new Map<string, E>();
@@ -79,7 +89,7 @@ export function createMonitorLiveEdits<P, E = never>(deps: MonitorLiveEditDeps<P
     }
     pending = { snapshot, preferences: !!intent.preferences || !!pending?.preferences,
       output: !!intent.output || !!pending?.output, steam: { ...pending?.steam, ...intent.steam }, rtss: !!intent.rtss || !!pending?.rtss,
-      changes, confirmations };
+      changes, confirmations, owner: intent.owner };
     clear();
     if (intent.immediate) { void flush(); return; }
     timer = deps.timer(() => { timer = null; void flush(); }, 150);

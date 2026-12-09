@@ -113,13 +113,13 @@ internal static class Program
         }
     }
     // Keep the existing battery operation bodies shared with the exact-source simulator.
-    internal static Snapshot DispatchBattery(Controller controller,JsonElement root)
+    internal static Snapshot DispatchBattery(Controller controller,JsonElement root,Action? requireOperationAdmission=null)
     {
         string op=root.GetProperty("op").GetString()??"";
         Snapshot result=op switch
         {
-            "get"=>controller.ReadForGet(),"refresh"=>controller.Acknowledge(),"release"=>controller.Release(),
-            "set"=>controller.Apply(root.GetProperty("fence").GetString()??"",root.GetProperty("target").GetInt32()),
+            "get"=>controller.ReadForGet(requireOperationAdmission),"refresh"=>controller.Acknowledge(requireOperationAdmission),"release"=>controller.Release(requireOperationAdmission),
+            "set"=>controller.Apply(root.GetProperty("fence").GetString()??"",root.GetProperty("target").GetInt32(),requireOperationAdmission),
             "restore"=>Restore(controller),_=>throw new IOException("未知电池操作")
         };
         return result;

@@ -3,9 +3,12 @@
 from pathlib import Path
 import argparse, datetime, hashlib, json, os, re, stat, subprocess, sys, tempfile
 sys.dont_write_bytecode = True
-from virtual_sample_tree_perf_selftest import match_brace
 REPO = Path(__file__).resolve().parents[1]
-WORKSPACE = REPO.parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+from virtual_sample_tree_perf_selftest import match_brace
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
+WORKSPACE = project_workspace(REPO)
 FIXTURES = REPO / "tools/fixtures/msi_signal_sustained_20261022"
 VC = Path("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat")
 def function(text, name):
@@ -27,7 +30,7 @@ def workspace_path(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, help="Keep artifacts in this workspace directory; default: clean up and emit JSON only")
+    parser.add_argument("--out", help="Keep artifacts in this workspace directory; default: clean up and emit JSON only")
     parser.add_argument("--negative-control-dir", type=Path,
                         help="Saved original observer, serializer and actual.inc; require the real post-cap replay to fail")
     args = parser.parse_args()
@@ -36,13 +39,11 @@ def main():
             args.negative_control_dir = workspace_path(args.negative_control_dir)
             for name in ("msi_dinput_trigger_evidence.h", "msi_dinput_signal_evidence_json.h", "actual.inc"):
                 workspace_path(args.negative_control_dir/name)
-        out = workspace_path(args.out) if args.out is not None else None
-        if out == WORKSPACE:
-            raise ValueError("--out must be a subdirectory, not the workspace root")
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    out = checked_output(parser, WORKSPACE, args.out) if args.out is not None else None
     if out is None:
-        with tempfile.TemporaryDirectory(prefix="msi-signal-", dir=workspace_path(WORKSPACE)) as owned:
+        with fixture_temporary_directory(REPO, prefix="msi-signal-") as owned:
             result = run_fixture(Path(owned), args.negative_control_dir, retain=False)
         result["scratchCleaned"] = not Path(owned).exists()
         result["pass"] = result["pass"] and result["scratchCleaned"]
@@ -56,7 +57,9 @@ def run_fixture(out, negative_control_dir, retain):
     run.mkdir(parents=True)
     temp = run/"tmp"
     temp.mkdir()
-    child_env = {**os.environ, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temp))}
+    child_env = os.environ.copy()
+    bind_output_environment(temp, child_env)
+    child_env["VSCMD_SKIP_SENDTELEMETRY"] = "1"
     result = {"pass": False, "run": str(run) if retain else None, "artifactsRetained": retain, "actualInput": False, "profiles": [], "negativeControls": [], "mainWiringApplied": False, "mainEditedByThisTask": False,
               "lifecycleScope": "Persistent pump-owned value observer; owns no thread, device, timer, callback or heap resource"}
     try:
@@ -420,7 +423,15 @@ int main(){try{
         if retain:
             print(message, file=sys.stderr)
     if retain:
-        (run/"result.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")
-        workspace_path(out/"latest.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")
+        data = json.dumps(result, indent=2) + "\n"
+        (run/"result.json").write_text(data, encoding="utf-8")
+        latest = workspace_path(out/"latest.json")
+        fd, pending = tempfile.mkstemp(prefix="receipt-", suffix=".tmp", dir=run)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(data)
+            os.replace(pending, latest)
+        finally:
+            Path(pending).unlink(missing_ok=True)
     return result
 if __name__=="__main__":sys.exit(main())

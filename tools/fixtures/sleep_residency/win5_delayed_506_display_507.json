@@ -1,0 +1,26 @@
+{
+  "archive": "YeManCC-logs-20261208-193738-16036-24036125-1",
+  "archiveSha256": "0f864b85442da0a0e4808254efb87769e7e2fc98eeb3a34ae8a59cec81ebf42c",
+  "member": "sleep-facts.log",
+  "memberSha256": "880f7e206a644a54bc93a72ad6bbadcb73d2e6285c1b049c5bc68fd7f1619347",
+  "timeBasis": "Relative milliseconds from the formatted original 506 time, 2026-12-08T14:44:22.399+08:00; fact receipt is record creation, not kernel event time.",
+  "realSleep": {
+    "lines": [101, 103, 106, 107, 109, 113, 115, 119, 120, 122, 124],
+    "entryEventMs": 0, "entryReceiptMs": 14857663, "inferredOriginMs": 12,
+    "refineMs": 14857724, "observationMs": 14857732, "joinMs": 14857743,
+    "exitEventMs": 14857830, "exitReceiptMs": 14858216,
+    "fields": {"DurationInUs": 14857830873, "SleepEntered": true, "IsCsSessionInProgressOnExit": false, "SleepDurationInUs": 14857810169, "ScreenOffDurationInUs": 20152, "DripsResidencyInUs": 14788978895, "HwDripsResidencyInUs": 14784398676, "BootId": 1, "ScenarioInstanceIdV2": 12}
+  },
+  "displayOnly": [
+    {
+      "lines": [129, 133, 134], "entryEventMs": 15210781, "entryReceiptMs": 15211788,
+      "exitEventMs": 16393774, "exitReceiptMs": 16394792,
+      "fields": {"DurationInUs": 1182995302, "SleepEntered": false, "IsCsSessionInProgressOnExit": false, "SleepDurationInUs": 0, "ScreenOffDurationInUs": 1182990238, "DripsResidencyInUs": 0, "HwDripsResidencyInUs": 0, "BootId": 1, "ScenarioInstanceIdV2": 15}
+    },
+    {
+      "lines": [138, 142, 143], "entryEventMs": 16697921, "entryReceiptMs": 16698934,
+      "exitEventMs": 16761411, "exitReceiptMs": 16762417,
+      "fields": {"DurationInUs": 63491787, "SleepEntered": false, "IsCsSessionInProgressOnExit": false, "SleepDurationInUs": 0, "ScreenOffDurationInUs": 63491627, "DripsResidencyInUs": 0, "HwDripsResidencyInUs": 0, "BootId": 1, "ScenarioInstanceIdV2": 18}
+    }
+  ]
+}

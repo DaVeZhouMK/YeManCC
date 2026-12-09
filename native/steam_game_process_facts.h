@@ -31,7 +31,10 @@ struct ProcessWitness {
     std::wstring image;
 };
 
-inline bool samePath(std::wstring a, std::wstring b) {
+inline bool samePath(const std::wstring& left, const std::wstring& right) {
+    if (left.empty()) return false;
+    if (left == right) return true;
+    auto a = left, b = right;
     for (auto& c : a) if (c == L'/') c = L'\\';
     for (auto& c : b) if (c == L'/') c = L'\\';
     return !a.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;

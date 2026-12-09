@@ -9,7 +9,20 @@ export async function prepareRtssProcessNative({repoRoot,ownedRoot,outputDir,hea
  else {const a=main.indexOf('    ipc_on("proc.identities"'),z=main.indexOf('    // Exact executable lookup used by Fan Host startup recovery.',a);check(a>=0&&z>a,'ACTUAL_RPC_BLOCK_REQUIRED');newBlock=main.slice(a,z);}
  const a=main.indexOf('static std::string W2U('),z=main.indexOf('// 控制台子进程',a);check(a>=0&&z>a,'ACTUAL_UTF_HELPERS_REQUIRED');const helpers=main.slice(a,z);
  const nativeRoot=path.dirname(path.dirname(headerFile));check(headerFile===path.join(nativeRoot,'native/rtss_process_runtime.h'),'EXPECTED_HEADER_RELATIVE_LAYOUT');
- const template=path.join(here,'rtss_process_native.cpp'),fixture=fs.readFileSync(template),handlers=helpers+'\nstatic void registerHandlers(){\n'+newBlock+'\n}\n';
+ let queue='';
+ if(!plan){
+  const slice=(start,end,from=0)=>{const a=main.indexOf(start,from),b=main.indexOf(end,a+1);check(a>=0&&b>a,'RTSS_QUEUE_SOURCE_REQUIRED '+start);return main.slice(a,b);};
+  const branch=slice('            if(cmd=="rtss.setAffinityExact"||cmd=="rtss.findRegisteredInstall"){','            if(cmd=="fxsound.getState"');
+  queue='#define YMCC_RTSS_QUEUE_FIXTURE 1\n'+slice('struct PowerWriteAdmissionRejected','struct HardwareWriteLease')+
+   slice('static ULONGLONG nativeProcessCreatedFromHandle(HANDLE process) {','static std::wstring nativeCustomExeStem')+
+   slice('class PowerPolicyWriteScope','static PowerPolicyWriteScope requireMediaReadPermit')+
+   slice('static IpcFn bindRtssInstallDiscovery','static void ipc_on(')+
+   '\nstatic IpcFn receiveRtss(const std::string& cmd,const json& args){\n  IpcFn fn; json resp; int targetChildId=0;\n'+
+   '  const auto ipc_post_json=[](int,const json& result){throw std::runtime_error(result.at("error").get<std::string>());};\n'+
+   slice('        const bool exitIdentity=','        if (exitIdentity||scopedShell||ipc_cmd_async(cmd))')+
+   '  [&]{\n'+branch+'  }();\n  return fn;\n}\n';
+ }
+ const template=path.join(here,'rtss_process_native.cpp'),fixture=fs.readFileSync(template),handlers=helpers+queue+'\nstatic void registerHandlers(){\n'+newBlock+'\n}\n';
  const {calibrationToolchainPreamble}=await import(pathToFileURL(path.join(repoRoot,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')));
  const batch=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+`set "VSLANG=1033"\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /Od /showIncludes /I"${nativeRoot}" /I"${repoRoot}" /I"${path.join(repoRoot,'native')}" fixture.cpp /Fofixture.obj /Fefixture.exe\r\nexit /b %errorlevel%\r\n`;
  fs.mkdirSync(out);fs.writeFileSync(path.join(out,'fixture.cpp'),fixture);fs.writeFileSync(path.join(out,'handlers.inc'),handlers);fs.writeFileSync(path.join(out,'compile.cmd'),batch);

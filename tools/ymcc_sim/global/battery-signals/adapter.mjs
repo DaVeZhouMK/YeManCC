@@ -37,7 +37,7 @@ export function getBatterySignalAdapters(){
    'src/assets/input-status/gyro-on.svg',
    'src/assets/input-status/mouse-solid.svg',
    'src/assets/input-status/return-desktop-steam-69.svg',
-   'src/assets/input-status/touch-steam-574.svg',
+   'src/assets/input-status/touch-steam-159.svg',
    'src/bridge/bootModeGlobalPreferences.ts',
    'src/bridge/inputConfigHash.ts',
    'src/bridge/powerLifecycleState.ts',

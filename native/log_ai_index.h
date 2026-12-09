@@ -275,6 +275,10 @@ inline EvidenceJson aiReadingGuide() {
             {"markerPath","presentation.windowCopiesV1"},{"bits",{{"display",1},{"foreground",2}}},
             {"copyFrom","presentation.main"},{"readerField","commonEvidence.controllerBoundaryWindowCopies"},
             {"read","Integer mask 1..3. If all marked destinations are absent and main has a window receipt, copy the main object to those destinations. Keep conflicts explicit; old rows without the marker are unchanged. Equal values in one row do not mean atomic capture, pixel visibility or input delivery."}}},
+        {"nativeForegroundAdmission",{{"event","native-foreground-admission"},{"schema",1},
+            {"lane","Native lifecycle, independent of detail; worker records first decision or reason changes per power/suspend/edge, not steady polls."},
+            {"join","Join overlay-edge to game-overlay-input-admission by writer PID/birth, summonGeneration and power; join worker-decision only by writer PID/birth, edge and isolationPower. A superseded or missing worker edge stays unresolved; physical row order is not a join key."},
+            {"limits","Cached facts only. An overlay-edge is a request, not queue delivery; initial-predicate-passed is not a visibility write. No proof of game input or physical return; retain native-foreground-isolation and msi-native-foreground-isolation receipts separately."}}},
         {"gamepadFallbackConnection",{{"event","gamepad-fallback-tick"},{"referencePath","connectionEdgeReference"},
             {"lane","duplicateConnectionEdge=true is detail. Known connectionObservation reasons with a boolean connected state and no conflicting or invalid reference are resident. Unmarked old rows do not establish a lane. Audit checks both directions in root Native members, including rotation."},
             {"join","schema1 sequence joins connectionEdgeSequence on gamepad-controller-wake/sleep with the same writer PID and birth; check edge state and edge power generation/phase. Missing or ambiguous references stay unresolved."},
@@ -1768,10 +1772,13 @@ public:
 template<class Digest>
 inline bool writeAiLogIndex(const std::filesystem::path& outputDir,
     const std::vector<std::pair<std::wstring,std::wstring>>& stagedEntries, Digest digest, IndexWorkEvidence* work=nullptr,
-    const ArchiveRootInspections* rootInspections=nullptr,ArchiveSteamAliasDigests* steamAliasDigests=nullptr) noexcept {
+    const ArchiveRootInspections* rootInspections=nullptr,ArchiveSteamAliasDigests* steamAliasDigests=nullptr,
+    const std::function<bool()>& canceled={}) noexcept {
     if(work){*work={};work->entered=true;work->rootInspectionReuseObserved=rootInspections!=nullptr;
         work->steamAliasDigestReuseObserved=steamAliasDigests!=nullptr;}
     try {
+        const auto requireCurrent=[&]{if(canceled&&canceled())throw std::runtime_error("AI index retired");};
+        requireCurrent();
         std::filesystem::create_directories(outputDir);
         std::ofstream guide(outputDir/L"AI-READING-GUIDE.json",std::ios::binary|std::ios::trunc);
         guide<<aiReadingGuide().dump(2)<<'\n';guide.close();if(!guide){if(work)work->returned=true;return false;}
@@ -1781,6 +1788,7 @@ inline bool writeAiLogIndex(const std::filesystem::path& outputDir,
         std::map<std::string,unsigned long long> occurrences;
         unsigned long long count=0;
         const auto append=[&](const std::filesystem::path& path,const std::filesystem::path& entry,bool rootMember){
+            requireCurrent();
             const auto u8=entry.generic_u8string();const std::string name(u8.begin(),u8.end());
             const auto base8=path.filename().u8string();const std::string base(base8.begin(),base8.end());
             const bool external=name.compare(0,11,"steam/logs/")==0;
@@ -1789,8 +1797,10 @@ inline bool writeAiLogIndex(const std::filesystem::path& outputDir,
                 if(work)++work->reusedRootInspections;
             }else {
                 IndexCallWorkSpan inspectionSpan(work?&work->inspection:nullptr,count);
-                evidence=stagedFileEvidence(path,external?name:base);inspectionSpan.returned();
+                evidence=stagedFileEvidence(path,external?name:base,canceled);inspectionSpan.returned();
             }
+            requireCurrent();
+            if(evidence.is_null())throw std::runtime_error("AI index inspection retired");
             if(evidence.value("status","").find("error")!=std::string::npos)throw std::runtime_error("AI index staged read failed");
             const auto bytes=evidence.value("bytes",0ULL);
             const auto* sha=external&&!rootMember&&steamAliasDigests?steamAliasDigests->reuse(path.native(),name,bytes):nullptr;
@@ -1800,6 +1810,7 @@ inline bool writeAiLogIndex(const std::filesystem::path& outputDir,
                 IndexCallWorkSpan digestSpan(work?&work->digest:nullptr,count);
                 freshSha=digest(path.wstring());digestSpan.returned();sha=&freshSha;
             }
+            requireCurrent();
             if(sha->size()!=64)throw std::runtime_error("AI index hash unavailable");
             const auto fileId="f"+std::to_string(count++);const auto occurrence=occurrences[name]++;
             std::string format=external?"text-or-opaque":jsonLinesEvidenceName(base)?"json-lines":jsonDocumentEvidenceName(base)?"json-document":
@@ -1816,15 +1827,20 @@ inline bool writeAiLogIndex(const std::filesystem::path& outputDir,
             out<<evidence.dump()<<'\n';
         };
         for(const auto& item:stagedEntries){
+            requireCurrent();
             const auto path=std::filesystem::path(item.first)/item.second;
             if(std::filesystem::is_directory(path)){
                 // Stable lexical order within folders; not a claim about event time.
                 std::vector<std::filesystem::path> children;
-                for(const auto& child:std::filesystem::recursive_directory_iterator(path))if(child.is_regular_file())children.push_back(child.path());
+                for(const auto& child:std::filesystem::recursive_directory_iterator(path)){
+                    requireCurrent();
+                    if(child.is_regular_file())children.push_back(child.path());
+                }
                 std::sort(children.begin(),children.end());
                 for(const auto& child:children)append(child,std::filesystem::path(item.second)/child.lexically_relative(path),false);
             }else append(path,item.second,true);
         }
+        requireCurrent();
         out<<EvidenceJson({{"record","bundle_end"},{"schema","ymcc-ai-log-index/1"},{"indexedFiles",count},
             {"indexComplete",true},{"liveFilesAtomic",false},{"processSessionComplete",nullptr}}).dump()<<'\n';
         out.close();const bool ok=bool(out);if(work){work->returned=true;work->ok=ok;}return ok;
@@ -1834,6 +1850,10 @@ inline bool writeAiLogIndex(const std::filesystem::path& outputDir,
 class ArchiveIndexSha256 {
     HCRYPTPROV provider_ = 0;
     ArchiveSteamAliasDigests* aliasDigests_;
+    const std::function<bool()>* canceled_;
+    bool retired() const noexcept {
+        try { return canceled_ && *canceled_ && (*canceled_)(); } catch (...) { return true; }
+    }
     struct File {
         HANDLE handle=INVALID_HANDLE_VALUE;
         static HANDLE open(const std::wstring& path) {return CreateFileW(path.c_str(),GENERIC_READ,
@@ -1846,6 +1866,7 @@ class ArchiveIndexSha256 {
     };
     template<class Feed>
     std::string digest(Feed feed) {
+        if(retired())return {};
         if (!provider_) {
             HCRYPTPROV provider = 0;
             if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return {};
@@ -1854,7 +1875,7 @@ class ArchiveIndexSha256 {
         HCRYPTHASH value = 0;
         if (!CryptCreateHash(provider_, CALG_SHA_256, 0, 0, &value)) return {};
         const struct Hash { HCRYPTHASH handle; ~Hash() { CryptDestroyHash(handle); } } hash{value};
-        if (!feed(hash.handle)) return {};
+        if (!feed(hash.handle)||retired()) return {};
         BYTE digest[32];
         DWORD count = sizeof(digest);
         if (!CryptGetHashParam(hash.handle, HP_HASHVAL, digest, &count, 0) || count != sizeof(digest)) return {};
@@ -1867,7 +1888,8 @@ class ArchiveIndexSha256 {
         return std::string(output, sizeof(output));
     }
 public:
-    explicit ArchiveIndexSha256(ArchiveSteamAliasDigests* aliasDigests=nullptr):aliasDigests_(aliasDigests){}
+    explicit ArchiveIndexSha256(ArchiveSteamAliasDigests* aliasDigests=nullptr,const std::function<bool()>* canceled=nullptr)
+        :aliasDigests_(aliasDigests),canceled_(canceled){}
     ArchiveIndexSha256(const ArchiveIndexSha256&) = delete;
     ArchiveIndexSha256& operator=(const ArchiveIndexSha256&) = delete;
     ~ArchiveIndexSha256() { if (provider_) CryptReleaseContext(provider_, 0); }
@@ -1878,10 +1900,11 @@ public:
             if (!input.opened()) return false;
             BYTE buffer[65536];
             for (;;) {
+                if(retired())return false;
                 DWORD received = 0;
                 if (!ReadFile(input.handle, buffer, sizeof(buffer), &received, nullptr)) return false;
                 if (!received) return true;
-                if (!CryptHashData(hash, buffer, received, 0)) return false;
+                if (retired()||!CryptHashData(hash, buffer, received, 0)) return false;
             }
         });
     }
@@ -1898,11 +1921,12 @@ public:
             }
             BYTE first[16384], second[16384];
             while (remaining) {
+                if(retired())return false;
                 const auto count=static_cast<DWORD>((std::min)(remaining, static_cast<unsigned long long>(sizeof(first))));
                 DWORD readLeft=0, readRight=0;
                 if (!ReadFile(left.handle, first, count, &readLeft, nullptr) || readLeft!=count ||
                     !ReadFile(right.handle, second, count, &readRight, nullptr) || readRight!=count ||
-                    !std::equal(first, first+count, second) || !CryptHashData(hash, second, count, 0)) return false;
+                    retired() || !std::equal(first, first+count, second) || !CryptHashData(hash, second, count, 0)) return false;
                 remaining-=count;
             }
             DWORD readLeft=0, readRight=0;
@@ -1916,8 +1940,9 @@ public:
 
 inline bool writeArchiveAiLogIndex(const std::filesystem::path& outputDir,
     const std::vector<std::pair<std::wstring,std::wstring>>& stagedEntries, IndexWorkEvidence* work,
-    const ArchiveRootInspections* rootInspections=nullptr,ArchiveSteamAliasDigests* steamAliasDigests=nullptr) noexcept {
-    ArchiveIndexSha256 digest;
-    return writeAiLogIndex(outputDir, stagedEntries, [&digest](const std::wstring& path) { return digest(path); }, work,rootInspections,steamAliasDigests);
+    const ArchiveRootInspections* rootInspections=nullptr,ArchiveSteamAliasDigests* steamAliasDigests=nullptr,
+    const std::function<bool()>& canceled={}) noexcept {
+    ArchiveIndexSha256 digest(nullptr,&canceled);
+    return writeAiLogIndex(outputDir, stagedEntries, [&digest](const std::wstring& path) { return digest(path); }, work,rootInspections,steamAliasDigests,canceled);
 }
 } // namespace ymcc::logexport

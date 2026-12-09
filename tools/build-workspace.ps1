@@ -372,6 +372,7 @@ $required = @(
   (Join-Path $NativeBuild 'YeManCC.exe'),
   (Join-Path $NativeBuild 'native-build-identity.json'),
   (Join-Path $NativeBuild 'YeManRecoveryService.exe'),
+  (Join-Path $NativeBuild 'YMCCNetworkLogonWorker.exe'),
   (Join-Path $NativeBuild 'YeManControllerVisibilityProbe.exe'),
   (Join-Path $NativeBuild 'YMCCRtssProfileHelper.exe'),
   (Join-Path $NativeBuild 'YMCCOverlayBridge.dll'),

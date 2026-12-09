@@ -452,8 +452,8 @@ internal static class SuperXChargeTransportFixture
     {
         private readonly Dictionary<string, object> values = [];
         public override T? Load<T>(string name) where T : default => values.TryGetValue(name, out var value) ? (T)value : default;
-        public override void Save<T>(string name, T value) => values[name] = value!;
-        public override void Clear(string name) => values.Remove(name);
+        public override void Save<T>(string name, T value, Action? requireCommit=null) {requireCommit?.Invoke();values[name]=value!;}
+        public override void Clear(string name,Action? requireCommit=null) {requireCommit?.Invoke();values.Remove(name);}
     }
 
     private static void ControllerReadback(Checks checks)

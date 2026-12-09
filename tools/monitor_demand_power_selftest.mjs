@@ -57,7 +57,7 @@ check('Unknown does not start or arm retries',()=>{assert.equal(of('monitor.star
 setPower({...ready(1,1),publicationRevision:undefined});await flush();
 check('Ready tuple without a publication cannot start',()=>{assert.equal(of('monitor.start').length,0);assert.equal(timers.size,0);});
 setPower({...ready(1,1),scopeReadbackPending:true});await hub.read();await flush();
-check('Scoped readback pending holds both takeover and start',()=>{assert.equal(of('monitor.start').length,0);assert.equal(of('monitor.takeover').length,0);});
+check('Scoped readback pending holds snapshot, takeover and start',()=>{assert.equal(of('monitor.snapshot').length,0);assert.equal(of('monitor.start').length,0);assert.equal(of('monitor.takeover').length,0);});
 blockStart=true;setPower(ready(1,1));await flush();
 check('First Ready sends parked demand bound to original publication',()=>{assert.deepEqual(of('monitor.start').at(-1)[1].powerScope,[1,0,1]);assert.equal(of('monitor.start').at(-1)[1].powerPublicationRevision,1);});
 setPower(null);blockStart=false;resolveStart({ok:false,reason:'monitor-power-transition'});await flush();
@@ -74,6 +74,34 @@ setPower(ready(3,7));blockTake=false;await hub.read();await flush();
 check('Fresh read can complete takeover with new scope',()=>{assert.equal(hub.takeover(),'done');assert.deepEqual(of('monitor.takeover').at(-1)[1].powerScope,[3,2,7]);assert.equal(of('monitor.start').length,2);});
 setPower(null);off();await flush();
 check('Stop still runs during hold without borrowing power',()=>{assert.deepEqual(of('monitor.stop').at(-1)[1],{top:true,fps:false});assert.equal(timers.size,0);assert.equal(notify,undefined);});
+{
+ let power=ready(1,1), fileReads=0;
+ const replies=[];
+ const reader=createMonitorDataHub({now:()=>now,readTextFile:async()=>{fileReads++;return null;},
+  mutationPower:{current:()=>power,watch:()=>()=>{}},invoke:(cmd)=>{
+   assert.equal(cmd,'monitor.snapshot');return new Promise((resolve,reject)=>replies.push({resolve,reject}));
+  }});
+ const view=(session,seq)=>({schema:1,available:true,session,relayEpoch:0,generation:1,seq,collectedAt:now,
+  topActive:false,fpsActive:false,top:JSON.stringify({ts:now,tdpW:30})});
+ const unsupported=reader.read();power=null;replies.shift().reject(Error('unknown: monitor.snapshot'));
+ assert.equal(await unsupported,null);
+ check('retired snapshot rejection cannot launch fallback reads',()=>assert.equal(fileReads,0));
+ power=ready(1,1);
+ const old=reader.read(),oldJoin=reader.read();
+ power=ready(2,2); // Getter advances before any consumer notification.
+ const newJoin=reader.read();
+ assert.equal(replies.length,1);
+ replies[0].resolve(view(71,1));
+ const retired=await Promise.all([old,oldJoin,newJoin]);
+ check('a coalesced Ready boundary retires the old snapshot for all waiters without accepting its session',()=>{
+  assert.deepEqual(retired,[null,null,null]);assert.equal(reader.session(),null);
+ });
+ const fresh=reader.read();power={...power,publicationRevision:3};replies[1].resolve(view(72,1));
+ const freshValue=await fresh;
+ check('same-scope publication changes do not retire a fresh shared snapshot',()=>{
+  assert.equal(freshValue?.session,72);assert.equal(reader.session(),72);
+ });
+}
 // The production hub must not issue a second demand write while one is pending.
 {
  let current=ready(1,1),watch,active=false,inFlight=0,maximum=0;

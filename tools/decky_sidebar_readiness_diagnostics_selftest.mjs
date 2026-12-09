@@ -761,27 +761,31 @@ await check(speedCompletionCase,async()=>{
 
  // Global audio intent has no game identity, but its native transaction must
  // still retain the generation admitted before an asynchronous state read.
- for(const change of ['generation','native-dispatch-generation','gate','peer','source']){
+ for(const change of ['generation','native-dispatch-generation','native-dispatch-publication','gate','peer','source']){
   const gate=defer();let hold=false,entered=false;const calls=[];let applications=0;
   const f=await createMirrorHostFixture({readHooks:{fxSound:async()=>{if(hold){entered=true;await gate.promise;}}}});
   const A={...peer,connectionRevision:1};
   try{
+   f.state.power={...f.state.power,known:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1};
    f.ready();f.emit('deckySidebar.mirrorRequest',{...A,request:{command:'snapshot',runId}});await flush();
    const original=f.replies.filter(row=>row.message.type==='snapshot').at(-1).message.snapshot;assert(original.actions.audioOptimization);
    // This is the existing native setter port. Its expected/current contract is
    // also compiled from the actual main.cpp validation prefix in native evidence.
-   f.state.fxSoundSetHook=async(enabled,expectedGeneration)=>{
+   f.state.fxSoundSetHook=async(enabled,expectedGeneration,args)=>{
     if(change==='native-dispatch-generation')f.state.power={...f.state.power,generation:f.state.power.generation+1};
+    if(change==='native-dispatch-publication')f.state.power={...f.state.power,publicationRevision:f.state.power.publicationRevision+1};
     const current=f.state.power;calls.push({enabled,expectedGeneration,nativeGeneration:current.generation});
     if(expectedGeneration!==undefined&&expectedGeneration!==current.generation)throw Error('FXSOUND_POWER_NOT_READY');
+    assert.deepEqual(structuredClone(args.powerScope),[current.generation,current.suspendSerial,current.observedNotificationSequence]);
+    if(args.powerPublicationRevision!==current.publicationRevision)throw Error('FXSOUND_POWER_NOT_READY');
     const allowed=current.phase==='ready'&&current.hardwareWritesAllowed===true;
     if(allowed){applications++;f.state.fxSound={...f.state.fxSound,enabled,running:enabled};}
     return {ok:allowed,state:structuredClone(f.state.fxSound),copied:false,reused:false,repaired:false,reason:allowed?'Inert native transaction accepted':'Native power gate closed'};
    };
    const intent={...A,request:{command:'audioOptimization.setEnabled',runId,id:'audio-generation:1',clientId:'audio-generation',sequence:1,generation:original.generation,revision:original.revision,args:{enabled:!original.audioOptimization.enabled}}};
    hold=true;f.emit('deckySidebar.mirrorRequest',intent);await flush();assert(entered);assert.equal(calls.length,0);
-   if(change==='generation'){f.state.power={...f.state.power,generation:original.generation+1};f.powerChanged();}
-   if(change==='gate'){f.state.power={...f.state.power,phase:'resuming',hardwareWritesAllowed:false};f.powerChanged(true);}
+   if(change==='generation'){f.state.power={...f.state.power,generation:original.generation+1,observedNotificationSequence:1,publicationRevision:2};f.powerChanged();}
+   if(change==='gate'){f.state.power={...f.state.power,phase:'resuming',hardwareWritesAllowed:false,observedNotificationSequence:1,publicationRevision:2};f.powerChanged(true);}
    if(change==='peer')f.emit('deckySidebar.mirrorPeer',{...A,connection:'2',connectionRevision:3});
    if(change==='source')f.state.fxSound={...f.state.fxSound,output:'A newer output selected outside Decky'};
    await flush();hold=false;gate.resolve();await flush();
@@ -789,6 +793,8 @@ await check(speedCompletionCase,async()=>{
    const reply=f.replies.find(row=>row.message.id==='audio-generation:1')?.message;
     if(change==='native-dispatch-generation'){
     assert.equal(calls.length,1);assert.equal(calls[0].expectedGeneration,original.generation);assert.equal(calls[0].nativeGeneration,original.generation+1);assert.equal(reply?.ok,false);
+    }else if(change==='native-dispatch-publication'){
+     assert.equal(calls.length,1);assert.equal(calls[0].nativeGeneration,original.generation);assert.equal(reply?.ok,false);
     }else if(change==='generation'||change==='gate'){
      assert.equal(calls.length,0,'A delivered power change retires the old intent before Native dispatch');assert.equal(reply?.ok,false);
     }else assert.equal(calls.length,0,'Revoked peer/source cannot reach the native transaction');
@@ -799,7 +805,9 @@ await check(speedCompletionCase,async()=>{
     const current=f.replies.filter(row=>row.message.type==='snapshot').at(-1).message.snapshot;
     assert.equal(current.generation,original.generation+1);assert.equal(current.ready,true);
     const fresh={...A,request:{...intent.request,id:'audio-generation:2',sequence:2,generation:current.generation,revision:current.revision}};
-    f.emit('deckySidebar.mirrorRequest',fresh);await flush();assert.equal(f.replies.find(row=>row.message.id==='audio-generation:2')?.message.result.applied,true);
+    f.emit('deckySidebar.mirrorRequest',fresh);await flush();
+    const applied=f.replies.find(row=>row.message.id==='audio-generation:2')?.message;
+    assert.equal(applied?.result?.applied,true,JSON.stringify({applied,calls,power:f.state.power,shared:f.getSharedPower()}));
     assert.equal(applications,1);assert.equal(calls.at(-1).expectedGeneration,current.generation);
     f.emit('deckySidebar.mirrorRequest',fresh);await flush();assert.equal(applications,1,'Only the new explicit intent applies once');
    }
@@ -810,8 +818,11 @@ await check(speedCompletionCase,async()=>{
  {
   const sent=[];const state={known:true,installed:true,running:true,enabled:true,selected:true,preset:'inert',output:'inert',reason:''};
   const owner=load(src('src/bridge/fxSound.ts'),{'./ipc':{invoke:async(command,args)=>{sent.push({command,args});return {ok:true,state,copied:false,reused:false,repaired:false,reason:'Legacy normal YMCC owner'};}}},{clearTimeout:()=>{throw Error('Unexpected legacy owner timer');}});
-  const result=await owner.fxSound.setEnabled(true);assert.equal(result.ok,true);assert.deepEqual(structuredClone(sent),[{command:'fxsound.setEnabled',args:{enabled:true}}],'Normal YMCC one-field calls keep their original native API');
-  audioGenerationMeasurements.push({boundary:'legacy-normal-owner',optionalGenerationAbsent:true,nativeRequests:1});
+  await assert.rejects(owner.fxSound.setEnabled(true),/FXSOUND_POWER_NOT_READY/);
+  const wire={powerScope:[1,0,0],powerPublicationRevision:1};
+  await assert.rejects(owner.fxSound.setEnabled(true,undefined,undefined,{wire,current:()=>false}),/FXSOUND_POWER_NOT_READY/);
+  const result=await owner.fxSound.setEnabled(true,undefined,undefined,{wire,current:()=>true});assert.equal(result.ok,true);assert.deepEqual(structuredClone(sent),[{command:'fxsound.setEnabled',args:{enabled:true,...wire}}]);
+  audioGenerationMeasurements.push({boundary:'publication-bound-owner',optionalGenerationAbsent:true,nativeRequests:1});
  }
  }
  await speedCompletionBoundaries();

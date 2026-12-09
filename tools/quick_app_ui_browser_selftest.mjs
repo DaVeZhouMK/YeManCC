@@ -74,10 +74,10 @@ const mocks = {
   `,
   '@/bridge/music': `
     import {ref} from 'vue';export const folder=ref(''),baseUrl=ref(''),tracks=ref([]),index=ref(0),playing=ref(false),mode=ref('order'),modeSaving=ref(false),error=ref(''),currentName=ref(''),hasFolder=ref(false),volume=ref(1),muted=ref(false);
-    export const chooseFolder=async()=>{},scanFolder=async()=>{},togglePlay=()=>{},playNext=()=>{},playPrev=()=>{},setMode=v=>mode.value=v,setVolume=v=>volume.value=v,persistVolume=()=>{},toggleMute=()=>muted.value=!muted.value;
+    export const chooseFolder=async()=>{},scanFolder=async()=>{},togglePlay=()=>{},playNext=()=>{},playPrev=()=>{},setMode=v=>mode.value=v,setVolume=v=>volume.value=v,persistVolume=()=>{},toggleMute=()=>muted.value=!muted.value,captureMusicWritePower=()=>null;
   `,
   '@/bridge/performanceSchedule': 'export async function loadPerformanceSchedule(){return {quickMode:false}};',
-  '@/bridge/yeman': `import {shell} from '@/bridge/api';const captureTaskBatchPower=()=>({powerScope:[4,6,9],publicationRevision:3,check(){},async confirm(){}});const invoke=async(cmd,args)=>{if(cmd==='shell.executeScoped'&&args.powerScope.join(':')==='4:6:9'&&args.powerPublicationRevision===3)return shell.execute(args.program,args.args);throw Error('Steam native dispatch is outside this generic UI fixture');};${launchBridgeSlice}
+  '@/bridge/yeman': `import {shell} from '@/bridge/api';export const captureTaskBatchPower=()=>({powerScope:[4,6,9],publicationRevision:3,check(){},async confirm(){}});const invoke=async(cmd,args)=>{if(cmd==='shell.executeScoped'&&args.powerScope.join(':')==='4:6:9'&&args.powerPublicationRevision===3)return shell.execute(args.program,args.args);throw Error('Steam native dispatch is outside this generic UI fixture');};${launchBridgeSlice}
 export async function summonGet(){return {enabled:true}};`,
   '@/robust/frontendDiagnostics': 'export function reportFrontendTrace(){} export function observeGamepadOverlaySessionEntry(){}',
   '@/router': "export const ROUTES=[{path:'/quickapp'}];",

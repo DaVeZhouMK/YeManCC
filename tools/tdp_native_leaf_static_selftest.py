@@ -9,14 +9,16 @@ def reviewed_replace(text,before,after=''):
 
 def before_power_admission(setter):
  # Reverse only the reviewed admission edits before comparing the old controller.
+ setter=reviewed_replace(setter,'static json msiG3eTdpSet(const json& a,const PowerPolicyWriteScope* permit)',
+  'static json msiG3eTdpSet(const json& a)')
  for block in (
   '    struct PowerRetired : std::runtime_error { using std::runtime_error::runtime_error; };\n',
-  '''        ymcc::sleeppower::SharedPowerV1 power;
-        if (!captureTdpPowerPublication(a, power) || power.generation != generation)
+  '''        const auto* power=permit?permit->captured():nullptr;
+        if (!power || power->generation != generation || !permit->publicationCurrent())
             throw PowerRetired("MSI TDP requires current original power publication");
 ''',
   '''        const auto requirePower = [&] {
-            if (!ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower, power) || !hardwareWriteAllowed())
+            if (!permit->publicationCurrent() || !hardwareWriteAllowed())
                 throw PowerRetired("MSI TDP power scope retired; no subsequent step");
         };
         requirePower();
@@ -55,7 +57,7 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--output-dir',type=pathlib.Path,required=True);a=p.parse_args();run=a.output_dir/('run-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S'));run.mkdir(parents=True)
  source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig');wrapper=extract(source,'    Microsoft::WRL::ComPtr<IWbemClassObject> call(const wchar_t* name, unsigned char block, unsigned char value) {')
  baseline=a.output_dir.parent/'native-observation-baseline';core=extract(source,'    Microsoft::WRL::ComPtr<IWbemClassObject> callObservedCore(const wchar_t* name, unsigned char block, unsigned char value) {');old=(baseline/'call-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');assert reviewed_replace(reviewed_replace(core,'        if (beforeMethod) beforeMethod(name, block);\n'),' callObservedCore(',' call(')==old
- setter=extract(source,'static json msiG3eTdpSet(const json& a) {');oldSetter=(baseline/'setter-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');assert before_power_admission(setter)==oldSetter
+ setter=extract(source,'static json msiG3eTdpSet(const json& a,const PowerPolicyWriteScope* permit) {');oldSetter=(baseline/'setter-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');assert before_power_admission(setter)==oldSetter
  signatures=['static std::string W2U(const wchar_t* w, int len = -1) {','static std::string W2U(const std::wstring& w) {','static void rotateOneLogFile(const std::wstring& path, unsigned long long maxBytes) {','static std::string tdpObservationRunId() {','static void appendTdpObservation(const char* event, json detail, bool raw = false) noexcept {']
  scope='static thread_local const json* g_tdpNativeObservation = nullptr;\n'+extract(source,'struct TdpNativeObservationScope {')+';'
  fake=r'''

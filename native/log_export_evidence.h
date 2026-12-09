@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <memory>
@@ -735,7 +736,12 @@ inline void addStagedDigest(EvidenceJson& row,const char* field,std::string_view
     }catch(...){/* Optional digest must not erase the staged boundary receipt. */}
 }
 
-inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const std::string& entry) noexcept {
+inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const std::string& entry,
+        const std::function<bool()>& canceled = {}) noexcept {
+    const auto retired=[&]() noexcept {
+        try { return canceled && canceled(); } catch (...) { return true; }
+    };
+    if(retired())return nullptr;
     try {
         EvidenceJson row={{"entry",entry},{"evidenceScope","actual-staged-bytes-not-live-source"},{"originalBytesRetained",true}};
         std::ifstream in(staged,std::ios::binary);if(!in){row["status"]="staged-read-error";return row;}
@@ -747,6 +753,7 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
             if(size){
                 // Keep the original size observation even if the file grows.
                 in.seekg(static_cast<std::streamoff>(size-1));in.get(last);
+                if(retired())return nullptr;
                 if(!in){row["status"]="staged-read-error";return row;}
             }
             row["earlierBytesNotInspected"]=size?size-1:0;
@@ -756,11 +763,13 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
         }
 
         constexpr unsigned long long limit=8ULL*1024*1024;
+        if(retired())return nullptr;
         const auto offset=size>limit?size-limit:0ULL;
         const auto length=static_cast<size_t>(size-offset);
         auto storage=length?std::make_unique_for_overwrite<char[]>(length):nullptr;
         in.seekg(static_cast<std::streamoff>(offset));
         if(length)in.read(storage.get(),static_cast<std::streamsize>(length));
+        if(retired())return nullptr;
         if(!in){row["status"]="staged-read-error";return row;}
         // Never expose an unfilled buffer to the JSONL parser.
         const auto text=length?std::string_view(storage.get(),length):std::string_view{};
@@ -771,7 +780,9 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
         unsigned long long valid=0,invalid=0,oversize=0;std::string firstTime,lastTime,firstTimeField,lastTimeField;
         bool partialTail=false,oversizeTail=false;
         StagedJsonTimeSax timeStorage;
+        size_t rows=0;
         while(cursor<text.size()){
+            if(canceled && rows++%64==0 && retired())return nullptr;
             const auto newline=text.find('\n',cursor);const bool terminal=newline==std::string::npos;
             const size_t count=terminal?text.size()-cursor:newline-cursor;
             if(count>65536){++oversize;if(terminal)oversizeTail=true;}
@@ -784,6 +795,7 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
             }
             if(terminal)break;cursor=newline+1;
         }
+        if(retired())return nullptr;
         row["validJsonRows"]=valid;row["invalidJsonRows"]=invalid;row["oversizeRowsNotParsed"]=oversize;
         row["firstTime"]=firstTime.empty()?"not-observed":firstTime;row["lastTime"]=lastTime.empty()?"not-observed":lastTime;
         row["firstTimeField"]=firstTimeField.empty()?EvidenceJson(nullptr):EvidenceJson(firstTimeField);
@@ -798,7 +810,7 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
         if(entry=="tdp-detail.log"&&!offset&&invalid&&!oversize)
             addStagedDigest(row,"stagedMalformedFileSha256",text);
         row["interpretation"]="file-snapshot-not-atomic-transaction; partial-tail-is-not-proof-of-source-corruption";
-        return row;
+        return retired()?EvidenceJson(nullptr):std::move(row);
     }catch(const std::bad_alloc&){return stagedInspectionFailure(entry,"allocation-exception");}
     catch(const std::exception&){return stagedInspectionFailure(entry,"standard-exception");}
     catch(...){return stagedInspectionFailure(entry,"unknown-exception");}

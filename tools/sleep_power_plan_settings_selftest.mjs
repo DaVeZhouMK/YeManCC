@@ -20,8 +20,8 @@ const compiled = await build({
     builder.onLoad({ filter: /[\\/]src[\\/]bridge[\\/]yeman\.ts$/ }, ({ path }) => {
       const source = readFileSync(path, 'utf8');
       const guard = 'if (!cachedSleepPowerPlanOptimizationEnabled())';
-      assert.equal(source.split(guard).length, 2);
-      return { contents: source.replace(guard, 'if (false)'), loader: 'ts' };
+      assert.equal(source.split(guard).length, 3);
+      return { contents: source.replaceAll(guard, 'if (false)'), loader: 'ts' };
     });
   } }] : [],
 });
@@ -56,7 +56,7 @@ async function fixture() {
         await fx.ackGate?.hold();
         if (fx.commit === 'success') fx.encoded = args.content;
         return { ok: fx.commit !== 'reject', content: fx.encoded };
-      case 'power.activeScheme': return scheme;
+      case 'power.activeScheme': return fx.activeScheme === undefined ? scheme : fx.activeScheme;
       case 'registry.read': return fx.plan.get(`${args.path}|${args.name}`) ?? null;
       case 'shell.run': {
         assert.equal(args.program, 'powercfg');
@@ -64,6 +64,7 @@ async function fixture() {
           await fx.listGate?.hold();
           return { exitCode: 0, stdout: scheme, stderr: '' };
         }
+        if (args.args[0] === '/getactivescheme') return { exitCode: 1, stdout: '', stderr: '' };
         const [verb, target, sub, setting, value] = args.args;
         assert.ok(['/setacvalueindex', '/setdcvalueindex'].includes(verb));
         assert.equal(target, scheme);
@@ -73,7 +74,8 @@ async function fixture() {
         assert.equal(args.requireSleepPowerPlanEnabled, true);
         fx.writes.push(args);
         const name = verb === '/setacvalueindex' ? 'ACSettingIndex' : 'DCSettingIndex';
-        fx.plan.set(`SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\${scheme}\\${sub}\\${setting}|${name}`, Number(value));
+        if (!fx.ignoreFirstWrite || fx.writes.length !== 1)
+          fx.plan.set(`SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\${scheme}\\${sub}\\${setting}|${name}`, Number(value));
         if (fx.writes.length === 1) await fx.firstWriteGate?.hold();
         return { exitCode: 0, stdout: '', stderr: '' };
       }
@@ -182,6 +184,26 @@ await check('Separate persisted preferences do not overwrite or read back a sibl
   assert.equal(writes(),2);
 });
 
+for (const [name, activeAfter, writes] of [
+  ['before first write', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c', 0],
+  ['during batch', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c', 1],
+  ['unknown before first write', '', 0],
+]) await check(`Activity change stops the old repair batch: ${name}`, async ({fx,optimize}) => {
+  const gate = holdOnce();
+  if (writes) fx.firstWriteGate = gate;
+  else fx.listGate = gate;
+  const batch = optimize();
+  await gate.entered;
+  fx.activeScheme = activeAfter;
+  gate.release();
+  const result = await batch;
+  assert.equal(result.stopped, 'active-scheme-changed-or-unknown');
+  assert.equal(result.activePreserved, false);
+  assert.equal(result.ok, false);
+  assert.equal(fx.writes.length, writes);
+  assert.equal(fx.calls.some(({cmd,args}) => cmd === 'shell.run' && args.args[0] === '/setactive'), false);
+});
+
 await check('A fallback value cannot enable either preference editor', async ({api,fx}) => {
   fx.readUnavailable=true;
   const writes=()=>fx.calls.filter(({cmd})=>cmd==='settings.write').length;
@@ -189,6 +211,49 @@ await check('A fallback value cannot enable either preference editor', async ({a
   await assert.rejects(api.getSleepPowerPlanOptimizationEnabled(true), /睡眠电源修复设置未确认/);
   assert.equal(await api.getSleepPowerPlanOptimizationEnabled(), true, 'The existing background reader still returns the trusted cached preference');
   assert.equal(writes(),0);
+});
+
+const wakeTimer = 'bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d';
+const wakeTimerAcPolicy = `SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings\\${wakeTimer}|ACSettingIndex`;
+const wakeTimerAcIndex = `SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\${scheme}\\238c9fa8-0aad-41ed-83f4-97be242c8f20\\${wakeTimer}|ACSettingIndex`;
+const wroteWakeTimerAc = fx => fx.writes.some(({args}) => args[0] === '/setacvalueindex' && args[3] === wakeTimer);
+
+await check('Conflicting AC policy is not hidden by a matching stored index', async ({fx,optimize}) => {
+  fx.plan.set(wakeTimerAcPolicy, 1);
+  fx.plan.set(wakeTimerAcIndex, 0);
+  const result = await optimize();
+  assert.equal(result.ok, false);
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0].detail, /系统策略设为 1/);
+  assert.equal(wroteWakeTimerAc(fx), false);
+  assert.equal(fx.writes.length, 11);
+});
+
+await check('Matching AC policy leaves a different stored index untouched', async ({fx,optimize}) => {
+  fx.plan.set(wakeTimerAcPolicy, 0);
+  fx.plan.set(wakeTimerAcIndex, 1);
+  const result = await optimize();
+  assert.equal(result.ok, true);
+  assert.match(result.skipped[0].reason, /系统策略/);
+  assert.equal(wroteWakeTimerAc(fx), false);
+  assert.equal(fx.plan.get(wakeTimerAcIndex), 1);
+});
+
+for (const [policy, ignoreFirstWrite, error] of [
+  [1, false, /系统策略设为 1/],
+  [0, true, /计划回读 无法读取/],
+]) await check(`Policy ${policy} arriving during dispatch does not mask an unverified write`, async ({fx,optimize}) => {
+  fx.ignoreFirstWrite = ignoreFirstWrite;
+  fx.firstWriteGate = holdOnce();
+  const batch = optimize();
+  await fx.firstWriteGate.entered;
+  fx.plan.set(wakeTimerAcPolicy, policy);
+  fx.firstWriteGate.release();
+  const result = await batch;
+  assert.equal(wroteWakeTimerAc(fx), true);
+  assert.equal(result.ok, false);
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0].detail, error);
 });
 
 const report = { passed: cases.every(c => c.passed), withoutGuard, cases,

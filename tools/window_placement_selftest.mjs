@@ -43,6 +43,7 @@ function block(source,anchor){
 }
 async function fixture(initial='right'){
  let disk={windowPlacement:initial,theme:'blue-black',unknownUiField:{keep:1}},failWrite=false,placementResult=true;
+ let revision=1, ready=true;
  const target=new EventTarget(),placements=[],errors=[];
  const ui=evaluate(uiSource,{window:target,localStorage:{getItem(){return null;},removeItem(){}}},{
   './backgroundPosition':evaluate(read('src/bridge/backgroundPosition.ts')),
@@ -51,18 +52,34 @@ async function fixture(initial='right'){
   './settingsRepository':{getSettingsGeneration:()=>1,assertSettingsGeneration:()=>{},readSettingsSection:async()=>structuredClone(disk),saveSettingsSection:async(_,patch)=>{if(failWrite)throw Error('simulated storage failure');disk={...disk,...structuredClone(patch)};}}
  });
  await ui.loadUiSettings();
- const start=app.indexOf('const windowPlacement = ref<'),end=app.indexOf('onMounted(async () => {',start);
+ const start=app.indexOf('const windowPlacement = ref<'),end=app.indexOf('const startupTaskLifetime',start);
  assert(start>=0&&end>start);
- const exports=evaluate(app.slice(start,end)+'\nexport { windowPlacement, applyWindowPlacement, onWindowPlacementSettingsChanged, onWindowPlacementSummoned };',{
-  ref:value=>({value}),getUiSetting:ui.getUiSetting,windowApi:{place:async side=>{placements.push(side);if(placementResult instanceof Error)throw placementResult;return placementResult;}},console:{warn(...args){errors.push(args);}}
+ const exports=evaluate(app.slice(start,end)+'\nexport { windowPlacement, applyWindowPlacement, reconcileWindowPlacement, onWindowPlacementSettingsChanged, onWindowPlacementSummoned };',{
+  ref:value=>({value}),getUiSetting:ui.getUiSetting,captureSharedPowerPublicationPermit:()=>{
+   const original=revision;return ready?{current:()=>ready&&revision===original}:null;
+  },windowApi:{place:async side=>{placements.push(side);if(placementResult instanceof Error)throw placementResult;return placementResult;}},console:{warn(...args){errors.push(args);}}
  });
  const registration=[...app.matchAll(/window\.addEventListener\('[^']+', onWindowPlacement(?:SettingsChanged|Summoned)\);/g)].map(m=>m[0]);
  const removal=[...app.matchAll(/window\.removeEventListener\('[^']+', onWindowPlacement(?:SettingsChanged|Summoned)\);/g)].map(m=>m[0]);
  assert.equal(registration.length,3);assert.equal(removal.length,3);
  evaluate(registration.join('\n'),{window:target,...exports});
  const settle=()=>new Promise(resolve=>setImmediate(resolve));
- return {ui,...exports,target,placements,errors,settle,get disk(){return disk;},set failWrite(value){failWrite=value;},set placementResult(value){placementResult=value;},setDisk(value){disk={...disk,...value};},dispose(){evaluate(removal.join('\n'),{window:target,...exports});}};
+ return {ui,...exports,target,placements,errors,settle,setReady(value){ready=value;++revision;},get disk(){return disk;},set failWrite(value){failWrite=value;},set placementResult(value){placementResult=value;},setDisk(value){disk={...disk,...value};},dispose(){evaluate(removal.join('\n'),{window:target,...exports});}};
 }
+await check('only latest desired placement reconciles at new Ready; late old receipt has no authority',async()=>{
+ const f=await fixture('left');
+ let finishOld;
+ f.placementResult=new Promise(resolve=>{finishOld=resolve;});
+ const old=f.applyWindowPlacement();
+ f.setReady(false);
+ f.windowPlacement.value='right';await f.applyWindowPlacement();
+ f.windowPlacement.value='left';await f.applyWindowPlacement();
+ assert.deepEqual(f.placements,['left']);
+ f.setReady(true);f.placementResult=true;await f.reconcileWindowPlacement();
+ finishOld(false);await old;await f.reconcileWindowPlacement();
+ assert.deepEqual(f.placements,['left','left']);
+ assert.equal(f.errors.length,0);f.dispose();
+});
 await check('startup waits for saved placement and does not place the default first',async()=>{
  assert(!app.slice(app.indexOf('onMounted(async'),app.indexOf('await loadUiSettings();')).includes('applyWindowPlacement()'));
  assert.match(app,/await loadUiSettings\(\);[\s\S]*?windowPlacement\.value = getUiSetting\('windowPlacement'\);[\s\S]*?await applyWindowPlacement\(\)\.catch\(reportWindowPlacementError\);/);
@@ -86,20 +103,27 @@ await check('missing/invalid placement normalizes to right',async()=>{
 await check('native false/rejection is surfaced to the diagnostic handler',async()=>{
  const f=await fixture();f.placementResult=false;await f.ui.setUiSettings({windowPlacement:'left'});await f.settle();assert.equal(f.errors.length,1);f.placementResult=Error('simulated IPC failure');f.target.dispatchEvent(new CustomEvent('ipc:window.summoned'));await f.settle();assert.equal(f.errors.length,2);f.dispose();
 });
+function placementSettingsHandler(f){
+ const errMsg={value:''},windowPlacement={value:'right'},windowPlacementBusy={value:false};
+ const handler=evaluate(block(read('src/views/SettingsView.vue'),'async function onWindowPlacementChange(')+'\nexport {onWindowPlacementChange};',{
+  getUiSetting:f.ui.getUiSetting,setUiSettings:f.ui.setUiSettings,errMsg,windowPlacement,windowPlacementBusy,
+  settingsFeedbackEpoch:1,feedbackOnChange:async(_event,_cue,_value,_read,commit)=>commit(),
+ });
+ return {errMsg,windowPlacement,change:value=>handler.onWindowPlacementChange({},value)};
+}
 await check('failed settings save keeps the saved side and shows a visible error',async()=>{
- const f=await fixture();const errMsg={value:''},windowPlacement={value:'right'};
- const handler=evaluate(block(read('src/views/SettingsView.vue'),'async function onWindowPlacementChange(')+'\nexport {onWindowPlacementChange};',{getUiSetting:f.ui.getUiSetting,setUiSettings:f.ui.setUiSettings,errMsg,windowPlacement});
- f.failWrite=true;await handler.onWindowPlacementChange('left');assert.equal(windowPlacement.value,'right');assert.equal(f.disk.windowPlacement,'right');assert.match(errMsg.value,/窗口位置保存失败.*simulated storage failure/);assert.equal(f.placements.length,0);f.failWrite=false;await handler.onWindowPlacementChange('left');await f.settle();assert.equal(windowPlacement.value,'left');assert.equal(errMsg.value,'');f.dispose();
+ const f=await fixture();const {errMsg,windowPlacement,change}=placementSettingsHandler(f);
+ f.failWrite=true;await change('left');assert.equal(windowPlacement.value,'right');assert.equal(f.disk.windowPlacement,'right');assert.match(errMsg.value,/窗口位置保存失败.*simulated storage failure/);assert.equal(f.placements.length,0);f.failWrite=false;await change('left');await f.settle();assert.equal(windowPlacement.value,'left');assert.equal(errMsg.value,'');f.dispose();
 });
-await check('settings handler rejects invalid choices and rapid writes retain their order',async()=>{
- const f=await fixture();const errMsg={value:''},windowPlacement={value:'right'};
- const handler=evaluate(block(read('src/views/SettingsView.vue'),'async function onWindowPlacementChange(')+'\nexport {onWindowPlacementChange};',{getUiSetting:f.ui.getUiSetting,setUiSettings:f.ui.setUiSettings,errMsg,windowPlacement});
- await handler.onWindowPlacementChange('center');assert.equal(f.placements.length,0);await Promise.all([handler.onWindowPlacementChange('left'),handler.onWindowPlacementChange('right')]);await f.settle();assert.equal(windowPlacement.value,'right');assert.equal(f.disk.windowPlacement,'right');assert.deepEqual(f.placements,['left','right']);f.dispose();
+await check('settings handler ignores duplicate clicks while saving and then accepts the next side',async()=>{
+ const f=await fixture();const {windowPlacement,change}=placementSettingsHandler(f);
+ await Promise.all([change('left'),change('right')]);await f.settle();assert.equal(windowPlacement.value,'left');assert.equal(f.disk.windowPlacement,'left');assert.deepEqual(f.placements,['left']);await change('right');await f.settle();assert.deepEqual(f.placements,['left','right']);f.dispose();
 });
 await check('native lifecycle reflows all share the saved-side default policy',()=>{
  assert.match(native,/static bool applyFullHeightLayout\(HMONITOR preferredMonitor = nullptr, bool dockLeft = windowPlacementIsLeft\(\)\)/);
  for(const anchor of ['static void focusReflowMainWindow()', '\n    case WM_DPICHANGED:']){
-  const begin=native.indexOf(anchor);assert(begin>=0);assert.match(native.slice(begin,begin+650),/applyFullHeightLayout\(focusCurrentTargetMonitor\(\)\)/);
+  const body=anchor.startsWith('static')?block(native,'static void focusReflowMainWindow('):native.slice(native.indexOf(anchor),native.indexOf(anchor)+650);
+  assert.match(body,/applyFullHeightLayout\(focusCurrentTargetMonitor\(\)\)/);
  }
  assert.match(native,/if \(g_fullHeight\) \{\s*applyFullHeightLayout\(\);/);
  assert.match(app,/'app-body--nav-right': windowPlacement === 'left'/);
@@ -181,7 +205,7 @@ await check('native summon/maximize paths resample and cancel bounded taskbar ch
  assert(show.indexOf('focusReflowMainWindow();', showing) > showing, 'missing post-show sample');
  assert(show.includes('scheduleTaskbarLayoutRecheck();'));
  assert(block(native, 'static void bringToFront(HWND hwnd, bool maximizeWindow = false,').includes('showWindowAnimated(hwnd,'));
- assert(block(native, 'static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent) {').includes('stopTaskbarLayoutObserver();'));
+ assert(block(native, 'static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent, const char* overlayEntrypoint) {').includes('stopTaskbarLayoutObserver();'));
  const wnd = block(native, 'static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {');
  assert(wnd.includes('if (w == TASKBAR_LAYOUT_RECHECK_TIMER_ID)'));
  assert(wnd.includes('case WM_SYSCOMMAND:') && wnd.includes('scheduleTaskbarLayoutRecheck();'));
@@ -200,7 +224,8 @@ assert(!path.relative(output,run).startsWith('..'));fs.mkdirSync(run,{recursive:
 let nativeCases=0;
 if(process.argv.includes('--native')){
  assert.equal(process.platform,'win32','Native regression requires Windows/MSVC');
- const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';assert(fs.existsSync(vcvars),'MSVC x64 tools missing');
+ const offline=process.env.YMCC_OFFLINE_CL;
+ const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';assert(offline||fs.existsSync(vcvars),'MSVC x64 tools missing');
  const helper=block(native,'static bool windowPlacementIsLeft() {');
  const layoutWindow=block(native,'static HWND gameOverlayLayoutWindow(){');
  const scaledWidth=block(native,'static int controllerEditorScaledWidth(');
@@ -210,12 +235,15 @@ if(process.argv.includes('--native')){
  const covers=block(native,'static bool focusWindowCoversMonitor(HWND hwnd, RECT monitorRect) {');
  const looksFullscreen=block(native,'static bool focusWindowLooksFullscreen(HWND hwnd, RECT monitorRect) {');
  const ipc=block(native,'ipc_on("window.place",')+');';
- const reflow=block(native,'static void focusReflowMainWindow() {');
+ const reflow=block(native,'static void focusReflowMainWindow(');
  const cancel=block(native,'static void cancelTaskbarLayoutRecheck() {');
  const schedule=block(native,'static void scheduleTaskbarLayoutRecheck() {');
  const tick=block(native,'static void taskbarLayoutRecheckTick() {');
  const observed=block(native,'static void taskbarLayoutObserved() {');
  const stopObserver=block(native,'static void stopTaskbarLayoutObserver() {');
+ const admitPower=block(native,'static bool admitTaskbarLayoutPower() {');
+ const runReflow=block(native,'static void runTaskbarLayoutReflow() {');
+ const reconcilePower=block(native,'static void reconcileTaskbarLayoutPower() {');
  const displayTick=block(native,'static void taskbarDisplayReflowTick() {');
  const displaySchedule=block(native,'static void focusScheduleDisplayReflow() {');
  const cpp=`#include <algorithm>
@@ -290,13 +318,23 @@ LONG_PTR GetWindowLongPtrW(HWND,int){return gameStyle;}
 HWND GetForegroundWindow(){return g_foregroundWindow;}
 HMONITOR focusResolveMonitor(const FocusTargetSnapshot&){return targetMonitor;}
 HMONITOR MonitorFromWindow(HWND h,int){return h==reinterpret_cast<HWND>(2)?trayMonitor:h==reinterpret_cast<HWND>(5)?secondaryMonitor:currentMonitor;}HMONITOR focusCurrentTargetMonitor(){return targetMonitor;}
-BOOL GetMonitorInfoW(HMONITOR mon,MONITORINFO* mi){queriedMonitor=mon;mi->rcWork=work;mi->rcMonitor=monitor;return monitorOk;}
+unsigned publication=7;bool revokeOnGeometry=false;
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+ unsigned original;
+ explicit PowerPolicyWriteScope(const json& a):original(a.at("powerPublicationRevision").get<unsigned>()){
+  if(!publicationCurrent())throw PowerWriteAdmissionRejected{};
+ }
+ bool publicationCurrent()const{return publication==original;}
+};
+BOOL GetMonitorInfoW(HMONITOR mon,MONITORINFO* mi){if(revokeOnGeometry)++publication;queriedMonitor=mon;mi->rcWork=work;mi->rcMonitor=monitor;return monitorOk;}
 BOOL GetWindowRect(HWND hwnd,RECT* rect){if(hwnd==reinterpret_cast<HWND>(2)){*rect=trayRect;return trayGeometryOk;}if(hwnd==reinterpret_cast<HWND>(5)){*rect=secondaryRect;return true;}if(hwnd!=g_hwnd){*rect=gameRect;return gameRectOk;}*rect=windowRect;return rectOk;}
 BOOL SetWindowPos(HWND,void*,int x,int y,int w,int h,int flags){++moves;lastFlags=flags;if(!posOk)return FALSE;int width=windowRect.right-windowRect.left,height=windowRect.bottom-windowRect.top;if(!(flags&SWP_NOSIZE)){width=w;height=h;}windowRect={x,y,x+width,y+height};return 1;}
 namespace ymcc::screenpads { std::atomic_bool summonWindowOnLeft{false}; constexpr UINT kRefreshMessage=0x8000; }
 BOOL PostMessageW(HWND,UINT,UINT_PTR,LPARAM){return TRUE;}
-std::function<json(const json&)> place;
-template<class F> void ipc_on(const char*,F fn){place=fn;}
+std::function<json(const json&)> placeIpc;
+template<class F> void ipc_on(const char*,F fn){placeIpc=fn;}
+json place(json a){a["powerScope"]={1,0,1};a["powerPublicationRevision"]=publication;return placeIpc(a);}
 ${helper}
 ${editorWidth}
 ymcc::editorwidth::Session g_controllerEditorWidth;
@@ -304,6 +342,18 @@ ymcc::editorwidth::Session g_controllerEditorWidth;
 constexpr UINT_PTR TASKBAR_LAYOUT_RECHECK_TIMER_ID=0x5A36,FOCUS_DISPLAY_TIMER_ID=0x5A34;
 ymcc::windowlayout::TaskbarRecheck g_taskbarLayoutRecheck;
 ymcc::windowlayout::TaskbarEvents g_taskbarLayoutEvents;
+#include "${path.join(root,'native/sleep_power_state.h').replaceAll('\\','/')}"
+std::optional<ymcc::sleeppower::SharedPowerV1> g_taskbarLayoutPower;
+using ULONGLONG=unsigned long long;
+ULONGLONG g_taskbarRecheckDue=0,g_taskbarDisplayDue=0,clockTick=10000;
+bool g_taskbarLayoutNeedsRefresh=false,powerReady=true;
+ULONGLONG GetTickCount64(){return clockTick;}
+int readTestPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t){
+ *out={};out->generation=publication;out->publicationRevision=publication;
+ out->flags=powerReady?ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed:0;return 1;
+}
+bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& power){return ymcc::sleeppower::capturePower(readTestPower,power);}
+bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){return ymcc::sleeppower::powerCurrent(readTestPower,power);}
 bool timerOk=true;int timerArms=0,timerKills=0;UINT timerInterval=0;
 UINT_PTR SetTimer(HWND,UINT_PTR id,UINT delay,void*){++timerArms;timerInterval=delay;return timerOk?id:0;}
 BOOL KillTimer(HWND,UINT_PTR){++timerKills;return TRUE;}
@@ -313,20 +363,25 @@ ${layoutWindow}
 ${scaledWidth}
 ${layoutOn}
 ${layout}
-static bool applyControllerEditorWidth(HMONITOR){throw std::logic_error("unexpected editor ownership in window placement fixture");}
+static bool applyControllerEditorWidth(HMONITOR,const RECT*,UINT,const std::function<bool()>*){throw std::logic_error("unexpected editor ownership in window placement fixture");}
 ${reflow}
 ${cancel}
 static void focusScheduleDisplayReflow();
 ${observed}
 ${stopObserver}
+${admitPower}
+${runReflow}
 ${schedule}
 ${tick}
 ${displayTick}
 ${displaySchedule}
+${reconcilePower}
+void passTaskbarTimer(){clockTick+=200;taskbarLayoutRecheckTick();}
+void passDisplayTimer(){clockTick+=250;taskbarDisplayReflowTick();}
 void registerPlace(){${ipc}}
 void expect(bool condition,const char* name){if(!condition)throw std::runtime_error(name);}
 int main(){try{registerPlace();int tests=0;
- auto run=[&](const char* name,auto fn){g_taskbarLayoutEvents.stop();hooksOk=false;failLocationHook=false;trayExists=false;trayVisible=true;trayGeometryOk=true;enumOk=true;secondaryExists=false;secondaryVisible=true;secondaryRect={0,1040,1920,1080};secondaryAutoHide=false;appbarState=0;autoHideEdge=ABE_BOTTOM;trayMonitor=currentMonitor;trayRect={0,1040,1920,1080};fn();++tests;std::cout<<"PASS "<<name<<"\\n";};
+ auto run=[&](const char* name,auto fn){stopTaskbarLayoutObserver();hooksOk=false;failLocationHook=false;trayExists=false;trayVisible=true;trayGeometryOk=true;enumOk=true;secondaryExists=false;secondaryVisible=true;secondaryRect={0,1040,1920,1080};secondaryAutoHide=false;appbarState=0;autoHideEdge=ABE_BOTTOM;trayMonitor=currentMonitor;trayRect={0,1040,1920,1080};fn();++tests;std::cout<<"PASS "<<name<<"\\n";};
  run("default right startup",[&]{expect(applyFullHeightLayout(),"layout result");expect(windowRect.left==1117,"default right coordinate");});
  run("saved left startup",[&]{settings["windowPlacement"]="left";expect(applyFullHeightLayout(),"left layout");expect(windowRect.left==0,"left coordinate");});
  run("repeated DPI/display/wake reflow retains left",[&]{for(int i=0;i<5;++i)expect(applyFullHeightLayout(targetMonitor),"reflow");expect(windowRect.left==0,"left reflow");});
@@ -383,23 +438,47 @@ int main(){try{registerPlace();int tests=0;
  run("unknown taskbar and enumeration failure keep conservative work area",[&]{work={0,0,1920,1040};expect(applyFullHeightLayout(),"missing bar");expect(windowRect.bottom==1040,"missing bar fallback");trayExists=true;trayVisible=false;enumOk=false;expect(applyFullHeightLayout(),"failed enum");expect(windowRect.bottom==1040,"failed enum fallback");});
  run("failed taskbar geometry does not reclaim reserved space",[&]{trayExists=true;trayGeometryOk=false;work={0,0,1920,1040};expect(applyFullHeightLayout(),"failed rect");expect(windowRect.bottom==1040,"failed rect fallback");});
  run("rechecking unchanged bounds does not generate resize storms",[&]{work=monitor;expect(applyFullHeightLayout(),"initial layout");int before=moves;for(int i=0;i<6;++i)expect(applyFullHeightLayout(),"no-op layout");expect(moves==before,"unchanged layout resized");});
- run("bounded post-summon recheck catches a taskbar that appears later",[&]{trayExists=true;trayVisible=false;work={0,0,1920,1040};mainVisible=true;g_fullHeight=true;scheduleTaskbarLayoutRecheck();taskbarLayoutRecheckTick();expect(windowRect.bottom==1080,"initial hidden");trayVisible=true;taskbarLayoutRecheckTick();expect(windowRect.bottom==1040,"late visible correction");for(int i=0;i<4;++i)taskbarLayoutRecheckTick();expect(!g_taskbarLayoutRecheck.active(),"recheck ends after six passes");expect(timerInterval==200,"bounded interval");int before=moves;taskbarLayoutRecheckTick();expect(moves==before,"stale timer moved window");});
- run("hide/minimize/restore cancel stale taskbar corrections",[&]{for(int kind=0;kind<3;++kind){mainVisible=true;iconic=false;g_fullHeight=true;scheduleTaskbarLayoutRecheck();if(kind==0)mainVisible=false;if(kind==1)iconic=true;if(kind==2){g_fullHeight=false;zoomed=false;}int before=moves;taskbarLayoutRecheckTick();expect(!g_taskbarLayoutRecheck.active()&&moves==before,"inactive window corrected");}mainVisible=true;iconic=false;g_fullHeight=true;});
- run("ordinary frameless maximize also corrects live taskbar bounds",[&]{trayExists=true;work=monitor;mainVisible=true;g_fullHeight=false;zoomed=true;scheduleTaskbarLayoutRecheck();taskbarLayoutRecheckTick();expect(windowRect.left==0&&windowRect.right==1920&&windowRect.bottom==1040,"maximized work area");cancelTaskbarLayoutRecheck();zoomed=false;g_fullHeight=true;});
- run("a new summon resets the finite recheck budget",[&]{scheduleTaskbarLayoutRecheck();taskbarLayoutRecheckTick();expect(g_taskbarLayoutRecheck.remaining==5,"first pass");scheduleTaskbarLayoutRecheck();expect(g_taskbarLayoutRecheck.remaining==6,"new summon restart");cancelTaskbarLayoutRecheck();});
+ run("bounded post-summon recheck catches a taskbar that appears later",[&]{trayExists=true;trayVisible=false;work={0,0,1920,1040};mainVisible=true;g_fullHeight=true;scheduleTaskbarLayoutRecheck();passTaskbarTimer();expect(windowRect.bottom==1080,"initial hidden");trayVisible=true;passTaskbarTimer();expect(windowRect.bottom==1040,"late visible correction");for(int i=0;i<4;++i)passTaskbarTimer();expect(!g_taskbarLayoutRecheck.active(),"recheck ends after six passes");expect(timerInterval==200,"bounded interval");int before=moves;passTaskbarTimer();expect(moves==before,"stale timer moved window");});
+ run("hide/minimize/restore cancel stale taskbar corrections",[&]{for(int kind=0;kind<3;++kind){mainVisible=true;iconic=false;g_fullHeight=true;scheduleTaskbarLayoutRecheck();if(kind==0)mainVisible=false;if(kind==1)iconic=true;if(kind==2){g_fullHeight=false;zoomed=false;}int before=moves;passTaskbarTimer();expect(!g_taskbarLayoutRecheck.active()&&moves==before,"inactive window corrected");}mainVisible=true;iconic=false;g_fullHeight=true;});
+ run("ordinary frameless maximize also corrects live taskbar bounds",[&]{trayExists=true;work=monitor;mainVisible=true;g_fullHeight=false;zoomed=true;scheduleTaskbarLayoutRecheck();passTaskbarTimer();expect(windowRect.left==0&&windowRect.right==1920&&windowRect.bottom==1040,"maximized work area");cancelTaskbarLayoutRecheck();zoomed=false;g_fullHeight=true;});
+ run("a new summon resets the finite recheck budget",[&]{scheduleTaskbarLayoutRecheck();passTaskbarTimer();expect(g_taskbarLayoutRecheck.remaining==5,"first pass");scheduleTaskbarLayoutRecheck();expect(g_taskbarLayoutRecheck.remaining==6,"new summon restart");cancelTaskbarLayoutRecheck();});
  run("timer creation failure does not leave a pending recheck",[&]{timerOk=false;scheduleTaskbarLayoutRecheck();expect(!g_taskbarLayoutRecheck.active(),"failed timer pending");timerOk=true;});
- run("visible observer replaces repeated sampling with one post-show fallback",[&]{trayExists=true;hooksOk=true;scheduleTaskbarLayoutRecheck();expect(g_taskbarLayoutRecheck.remaining==1,"observer still polls six times");taskbarLayoutRecheckTick();expect(!g_taskbarLayoutRecheck.active(),"fallback did not stop");});
- run("tablet expansion events defer layout until final work area and resize once",[&]{trayExists=true;hooksOk=true;work={0,0,1920,1040};expect(applyFullHeightLayout(),"tablet start");scheduleTaskbarLayoutRecheck();int before=moves;for(int bottom:{1035,1025,1015,1000,984}){work.bottom=bottom;trayRect.top=bottom;ymcc::windowlayout::TaskbarEvents::observed(g_taskbarLayoutEvents.location,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(2),OBJID_WINDOW,CHILDID_SELF,0,0);expect(moves==before,"tablet animation resized early");expect(timerInterval==250,"tablet event not coalesced");}taskbarDisplayReflowTick();expect(windowRect.bottom==984&&moves==before+1,"tablet did not apply final work area once");taskbarDisplayReflowTick();expect(moves==before+1,"stable tablet moved repeatedly");work=monitor;});
- run("tablet collapse and posture settings use one-shot event reflow",[&]{trayExists=true;hooksOk=true;work={0,0,1920,984};expect(applyFullHeightLayout(),"expanded tablet");work.bottom=1040;trayRect.top=1040;int before=moves;focusScheduleDisplayReflow();expect(moves==before,"posture event resized synchronously");taskbarDisplayReflowTick();expect(windowRect.bottom==1040&&moves==before+1,"collapsed tablet target");work=monitor;});
+ run("visible observer replaces repeated sampling with one post-show fallback",[&]{trayExists=true;hooksOk=true;scheduleTaskbarLayoutRecheck();expect(g_taskbarLayoutRecheck.remaining==1,"observer still polls six times");passTaskbarTimer();expect(!g_taskbarLayoutRecheck.active(),"fallback did not stop");});
+ run("tablet expansion events defer layout until final work area and resize once",[&]{trayExists=true;hooksOk=true;work={0,0,1920,1040};expect(applyFullHeightLayout(),"tablet start");scheduleTaskbarLayoutRecheck();int before=moves;for(int bottom:{1035,1025,1015,1000,984}){work.bottom=bottom;trayRect.top=bottom;ymcc::windowlayout::TaskbarEvents::observed(g_taskbarLayoutEvents.location,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(2),OBJID_WINDOW,CHILDID_SELF,0,0);expect(moves==before,"tablet animation resized early");expect(timerInterval==250,"tablet event not coalesced");}passDisplayTimer();expect(windowRect.bottom==984&&moves==before+1,"tablet did not apply final work area once");passDisplayTimer();expect(moves==before+1,"stable tablet moved repeatedly");work=monitor;});
+ run("tablet collapse and posture settings use one-shot event reflow",[&]{trayExists=true;hooksOk=true;work={0,0,1920,984};expect(applyFullHeightLayout(),"expanded tablet");work.bottom=1040;trayRect.top=1040;int before=moves;focusScheduleDisplayReflow();expect(moves==before,"posture event resized synchronously");passDisplayTimer();expect(windowRect.bottom==1040&&moves==before+1,"collapsed tablet target");work=monitor;});
  run("observer filters non-taskbar and child events and retires old callbacks",[&]{trayExists=true;hooksOk=true;scheduleTaskbarLayoutRecheck();const auto hook=g_taskbarLayoutEvents.location;int arms=timerArms;ymcc::windowlayout::TaskbarEvents::observed(hook,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(9),OBJID_WINDOW,CHILDID_SELF,0,0);ymcc::windowlayout::TaskbarEvents::observed(hook,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(2),1,CHILDID_SELF,0,0);expect(timerArms==arms,"foreign event armed timer");stopTaskbarLayoutObserver();expect(!g_taskbarLayoutRecheck.active()&&!g_taskbarLayoutEvents.owner,"stop retained owner");ymcc::windowlayout::TaskbarEvents::observed(hook,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(2),OBJID_WINDOW,CHILDID_SELF,0,0);expect(timerArms==arms,"old callback rearmed timer");});
  run("partial observer failure removes the first hook and preserves bounded fallback",[&]{trayExists=true;hooksOk=true;failLocationHook=true;int stopped=hookStops;scheduleTaskbarLayoutRecheck();expect(g_taskbarLayoutRecheck.remaining==6,"observer failure has no fallback");expect(!g_taskbarLayoutEvents.owner&&hookStops==stopped+1,"partial hook leaked");cancelTaskbarLayoutRecheck();});
  run("restarted Explorer registration rejects callbacks from the previous hook",[&]{trayExists=true;hooksOk=true;scheduleTaskbarLayoutRecheck();const auto old=g_taskbarLayoutEvents.location;stopTaskbarLayoutObserver();scheduleTaskbarLayoutRecheck();int before=timerArms;ymcc::windowlayout::TaskbarEvents::observed(old,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(2),OBJID_WINDOW,CHILDID_SELF,0,0);expect(timerArms==before,"old Explorer hook changed new owner");});
- run("hidden window does not reflow from a queued display timer",[&]{trayExists=true;work={0,0,1920,1040};mainVisible=false;int before=moves;taskbarDisplayReflowTick();expect(moves==before,"hidden window reflow");mainVisible=true;work=monitor;});
+ run("hidden window does not reflow from a queued display timer",[&]{trayExists=true;work={0,0,1920,1040};mainVisible=false;int before=moves;passDisplayTimer();expect(moves==before,"hidden window reflow");mainVisible=true;work=monitor;});
  run("explicit IPC right uses full-height layout",[&]{work={0,0,1920,1080};settings["windowPlacement"]="right";expect(place({{"side","right"}})==true,"IPC result");expect(windowRect.left==1117&&windowRect.bottom==1080,"IPC full height");});
+ run("sleep retires pending display work and a stale timer cannot consume the fresh deadline",[&]{
+  work={0,0,1920,1080};expect(applyFullHeightLayout(),"baseline");hooksOk=true;trayExists=true;scheduleTaskbarLayoutRecheck();
+  const auto oldHook=g_taskbarLayoutEvents.location;work.bottom=1040;focusScheduleDisplayReflow();const int before=moves;
+  powerReady=false;passDisplayTimer();expect(moves==before,"revoked timer moved before notice");
+  reconcileTaskbarLayoutPower();expect(!g_taskbarLayoutPower&&!g_taskbarLayoutEvents.owner&&!g_taskbarDisplayDue,"sleep did not retire");
+  const int arms=timerArms;ymcc::windowlayout::TaskbarEvents::observed(oldHook,EVENT_OBJECT_LOCATIONCHANGE,reinterpret_cast<HWND>(2),OBJID_WINDOW,CHILDID_SELF,0,0);
+  expect(timerArms==arms,"old observer restarted work");
+  powerReady=true;++publication;work.bottom=990;trayRect.top=990;reconcileTaskbarLayoutPower();
+  const auto newDue=g_taskbarRecheckDue;taskbarLayoutRecheckTick();taskbarDisplayReflowTick();
+  expect(newDue&&g_taskbarRecheckDue==newDue&&moves==before,"old WM_TIMER consumed new work");
+  passTaskbarTimer();expect(windowRect.bottom==990&&moves==before+1,"current work area not applied");
+ });
+ run("late shared notice does not cancel an already current display timer",[&]{
+  ++publication;focusScheduleDisplayReflow();const auto due=g_taskbarDisplayDue;const int arms=timerArms;
+  reconcileTaskbarLayoutPower();expect(due&&g_taskbarDisplayDue==due&&timerArms==arms,"current timer replaced");
+  work={0,0,1920,1030};passDisplayTimer();expect(windowRect.bottom==1030&&!g_taskbarDisplayDue,"current timer failed");
+ });
+ run("geometry revocation suppresses the timer's deferred native move",[&]{
+  work={0,0,1920,1080};expect(applyFullHeightLayout(),"baseline");
+  work.bottom=1020;focusScheduleDisplayReflow();int before=moves;revokeOnGeometry=true;passDisplayTimer();revokeOnGeometry=false;
+  expect(moves==before,"stale geometry moved the window");
+ });
  run("invalid IPC side rejected",[&]{bool rejected=false;try{place({{"side","center"}});}catch(...){rejected=true;}expect(rejected,"invalid side");});
  run("maximized/minimized window is not moved",[&]{int before=moves;zoomed=true;expect(place({{"side","left"}})==true,"max result");zoomed=false;iconic=true;expect(place({{"side","left"}})==true,"min result");iconic=false;expect(moves==before,"max/min moved");});
  run("normal left positioning uses work-area physical coordinates",[&]{g_fullHeight=false;work={-1600,40,0,1040};windowRect={0,0,500,700};expect(place({{"side","left"}})==true,"normal left");expect(windowRect.left==-1600&&windowRect.top==190&&windowRect.right==-1100,"normal left coordinates");});
  run("normal right positioning does not activate",[&]{expect(place({{"side","right"}})==true,"normal right");expect(windowRect.left==-500,"normal right coordinate");expect((lastFlags&SWP_NOACTIVATE)!=0,"activation changed");});
+ run("unscoped or stale placement cannot move or publish",[&]{int before=moves;const bool side=ymcc::screenpads::summonWindowOnLeft.load();expect(placeIpc({{"side","left"}})==false,"missing proof");expect(placeIpc({{"side","left"},{"powerScope",{1,0,1}},{"powerPublicationRevision",publication-1}})==false,"stale proof");expect(moves==before&&ymcc::screenpads::summonWindowOnLeft==side,"unexpected side effect");});
+ run("revocation during geometry blocks both placement branches",[&]{int before=moves;const bool side=ymcc::screenpads::summonWindowOnLeft.load();revokeOnGeometry=true;expect(place({{"side","left"}})==false,"normal revocation");g_fullHeight=true;expect(place({{"side","left"}})==false,"full height revocation");g_fullHeight=false;revokeOnGeometry=false;expect(moves==before&&ymcc::screenpads::summonWindowOnLeft==side,"unexpected side effect");});
  run("Win32 failures return false",[&]{monitorOk=false;expect(place({{"side","left"}})==false,"monitor failure");monitorOk=true;rectOk=false;expect(place({{"side","left"}})==false,"rect failure");rectOk=true;posOk=false;expect(place({{"side","left"}})==false,"position failure");g_fullHeight=true;expect(place({{"side","left"}})==false,"layout failure");posOk=true;});
  run("broken/invalid settings default right without throwing",[&]{settingsOk=false;expect(!windowPlacementIsLeft(),"settings failure");settingsOk=true;settings["windowPlacement"]=42;expect(!windowPlacementIsLeft(),"invalid saved side");});
  run("invalid work area and zero design dimensions rejected",[&]{work={0,0,0,0};expect(!applyFullHeightLayout(),"empty area");work={0,0,1920,1080};g_baseH=0;expect(!applyFullHeightLayout(),"zero design");});
@@ -410,8 +489,8 @@ int main(){try{registerPlace();int tests=0;
  fs.writeFileSync(cmd,`@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /W4 /I"${path.join(root,'deps/json')}" "${cppPath}" /Fo"${path.join(run,'selftest.obj')}" /Fe"${exe}"\r\nif errorlevel 1 exit /b 1\r\n"${exe}"\r\n`);
  const msvcBase='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC',sdk='C:/Program Files (x86)/Windows Kits/10';
  const newest=directory=>fs.readdirSync(directory).filter(name=>/^\d+\./.test(name)).sort((a,b)=>b.localeCompare(a,undefined,{numeric:true}))[0];
- const msvc=path.join(msvcBase,newest(msvcBase)),sdkVersion=newest(path.join(sdk,'Include')),compiler=path.join(msvc,'bin/Hostx64/x64/cl.exe');
- const env={...process.env,INCLUDE:[path.join(msvc,'include'),...['um','shared','ucrt'].map(name=>path.join(sdk,'Include',sdkVersion,name))].join(';'),LIB:[path.join(msvc,'lib/x64'),...['um','ucrt'].map(name=>path.join(sdk,'Lib',sdkVersion,name,'x64'))].join(';'),PATH:[path.join(msvc,'bin/Hostx64/x64'),process.env.PATH].join(';')};
+ const msvc=offline?null:path.join(msvcBase,newest(msvcBase)),sdkVersion=offline?'inherited':newest(path.join(sdk,'Include')),compiler=offline||path.join(msvc,'bin/Hostx64/x64/cl.exe');
+ const env=offline?process.env:{...process.env,INCLUDE:[path.join(msvc,'include'),...['um','shared','ucrt'].map(name=>path.join(sdk,'Include',sdkVersion,name))].join(';'),LIB:[path.join(msvc,'lib/x64'),...['um','ucrt'].map(name=>path.join(sdk,'Lib',sdkVersion,name,'x64'))].join(';'),PATH:[path.join(msvc,'bin/Hostx64/x64'),process.env.PATH].join(';')};
  const build=spawnSync(compiler,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W4','/I'+path.join(root,'deps/json'),cppPath,'/Fo'+path.join(run,'selftest.obj'),'/Fe'+exe],{cwd:run,env,encoding:'utf8',maxBuffer:8*1024*1024,timeout:45000,windowsHide:true});
  const compiled=build.status===0?spawnSync(exe,[],{cwd:run,encoding:'utf8',maxBuffer:8*1024*1024,timeout:10000,windowsHide:true}):build;
  fs.writeFileSync(path.join(run,'compiler.json'),JSON.stringify({compiler,sdkVersion,buildExit:build.status,compileLog:build.stdout+build.stderr},null,2));

@@ -6,13 +6,14 @@ const fanReadbackNames=['fan-readback-sequence','fan-readback-coalesced','fan-re
 const inputReadNames=['held-input-preparation','held-input-global-read','held-input-saved-read','held-input-saved-read-same-wheel','settling-input-cas'];
 const settingsActionReadNames=['held-action-settings','held-tdp-final-settings','held-action-shared-settings'];
 const utilityAndPerfReadNames=['held-monitor-preflight','held-monitor-after-save','held-steam-preflight','held-steam-after-submit','held-performance-capability','held-performance-snapshot','held-tdp-capability'];
-const sleepArgs=process.argv.slice(3),allowedBoundaryNames=['same-scope-readmission','pending-active','pending-summon','incomplete-ready','held-power','held-settings','summon-readback-first','summon-readback-held-power','held-checkpoint','held-create','missing-ready','duplicate-ready','held-fan-power',...fanReadbackNames,'held-action-power','action-readback-first','held-input-power','held-utility-power','settling-performance',...inputReadNames,...settingsActionReadNames,...utilityAndPerfReadNames];
+const sleepArgs=process.argv.slice(3),allowedBoundaryNames=['same-scope-readmission','settings-summon-publication','pending-active','pending-summon','incomplete-ready','held-power','held-settings','summon-readback-first','summon-readback-held-power','held-checkpoint','held-create','missing-ready','duplicate-ready','held-fan-power',...fanReadbackNames,'held-action-power','action-readback-first','held-input-power','held-utility-power','settling-performance',...inputReadNames,...settingsActionReadNames,...utilityAndPerfReadNames];
 if(sleepArgs.some(arg=>arg!=='--exercise-development'&&arg!=='--sleep-lifecycle-only'&&!arg.startsWith('--sleep-boundary='))||sleepArgs.filter(arg=>arg==='--sleep-lifecycle-only').length>1||sleepArgs.filter(arg=>arg.startsWith('--sleep-boundary=')).length>1||sleepArgs.some(arg=>arg.startsWith('--sleep-boundary=')&&(!sleepArgs.includes('--sleep-lifecycle-only')||!allowedBoundaryNames.includes(arg.slice('--sleep-boundary='.length)))))throw Error('Unknown or unsupported exact radial sleep selection');
 let toolScope;try{toolScope=beginRadialHostTools(root,process.argv[2]);}catch(error){const report={pass:false,status:'BLOCKED',reason:'RADIAL_HOST_TOOL_AUTHORITY_UNAVAILABLE',error:error.message,checks:0,hardwareWrites:0,installedApplicationMutated:false};if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));console.error(JSON.stringify(report));process.exit(7);}
 const {build}=require(toolScope.authority.compilerEntry);
 const development=process.argv.includes('--exercise-development');
 const sleepOnly=process.argv.includes('--sleep-lifecycle-only'),sleepBoundary=process.argv.find(value=>value.startsWith('--sleep-boundary='))?.slice('--sleep-boundary='.length)||'';
 const state={handlers:new Map(),calls:[],revision:0,generation:1,power:1,suspendSerial:0,ready:true,hardwareWritesAllowed:true,notificationPending:false,known:true,publicationRevision:1,capable:true,ack:false,writes:[],results:[],feedbackReceipts:[],created:[],closed:[],windows:[],model:null,delay:null};
+state.windowPower=[];
 globalThis.__radialHostFixture=state;globalThis.window=new EventTarget();
 globalThis.document=Object.assign(new EventTarget(),{visibilityState:'hidden',createElement:()=>({})});
 // Keep original production host/actions. Only its interval clock is virtual;
@@ -47,7 +48,7 @@ const modules={
   updateActive:()=>{},updateDuty:()=>{},power:async signal=>{const held=f.powerRead;if(held){f.powerRead=null;held.entered=true;held.signal=signal;await held.promise;}return s.nativePower()},featureAllowed:alive,uiBusy:()=>false,currentDisplay:()=>f.display,display:value=>f.display=value,nextRevision:()=>String(++f.revision)});`,
  '@/bridge/deckyFanDisplay':`export const onFanMirrorDisplay=()=>()=>{};export const onFanMirrorUiGate=()=>()=>{};`,
  '@/bridge/ipc':`const s=globalThis.__radialHostFixture;export const isNativeRuntime=true;export function on(k,cb){if(!s.handlers.has(k))s.handlers.set(k,new Set());s.handlers.get(k).add(cb);return()=>s.handlers.get(k).delete(cb)}export const invoke=(cmd,a={},options={})=>s.invoke(cmd,a,options);export const emitNativeEvent=(event,data)=>s.feedback.push({event,data});`,
- '@/bridge/api':`const s=globalThis.__radialHostFixture;export const powerLifecycle={get:async(_timeout,signal)=>{const held=s.powerRead;if(held&&!(held.skip>0&&held.skip--)){s.powerRead=null;held.entered=true;held.signal=signal;return held.promise;}return s.nativePower();}};const shellResult=async action=>{s.windows.push(action);const reply=s.nextShellReply;s.nextShellReply=undefined;return reply===undefined?true:reply;};export const shell={execute:async(...a)=>shellResult(a),open:async(...a)=>shellResult(a),taskView:async()=>shellResult('taskView')};export const windowApi={show:async()=>{s.windows.push('ymcc');return true},showForPageHandoff:async()=>{s.windows.push('ymcc');s.pageShows++;const reply=s.nextPageShow;s.nextPageShow=undefined;return reply===undefined?true:reply}};`,
+ '@/bridge/api':`const s=globalThis.__radialHostFixture;export const powerLifecycle={get:async(_timeout,signal)=>{const held=s.powerRead;if(held&&!(held.skip>0&&held.skip--)){s.powerRead=null;held.entered=true;held.signal=signal;return held.promise;}return s.nativePower();}};const shellResult=async action=>{s.windows.push(action);const reply=s.nextShellReply;s.nextShellReply=undefined;return reply===undefined?true:reply;};export const shell={execute:async(...a)=>shellResult(a),open:async(...a)=>shellResult(a),taskView:async()=>shellResult('taskView')};export const windowApi={show:async(power)=>{s.windowPower.push(power);s.windows.push('ymcc');return true},showForPageHandoff:async(power)=>{s.windowPower.push(power);s.windows.push('ymcc');s.pageShows++;const reply=s.nextPageShow;s.nextPageShow=undefined;return reply===undefined?true:reply}};`,
  'radial-preference-repository':`const s=globalThis.__radialHostFixture;export const getSettingsGeneration=()=>s.generation;export const readPersistedDynamicBackgroundEnabled=async()=>s.sections.ui?.dynamicBackgroundEnabled===true;export const saveWallpaperPosition=async()=>{throw Error("wallpaper position outside radial fixture")};export const saveWallpaperTuning=async()=>{throw Error("wallpaper tuning outside radial fixture")};export const assertSettingsGeneration=value=>{if(value!==s.generation)throw Error('settings generation changed')};export const readSettingsSection=async key=>structuredClone(s.sections[key]);export const saveSettingsSection=async(key,patch,generation=s.generation)=>{assertSettingsGeneration(generation);s.sections[key]={...s.sections[key],...structuredClone(patch)}};`,
  '@/bridge/settingsRepository':`export const getSettingsGeneration=()=>globalThis.__radialHostFixture.generation;`,
  '@/bridge/yeman':`const s=globalThis.__radialHostFixture;export const getTdpExecutionCapability=async()=>{const value={ready:s.capable,minPL1:5,maxPL1:30},held=s.capabilityRead;if(held){s.capabilityRead=null;held.entered=true;await held.promise;}return value};`,
@@ -69,16 +70,26 @@ state.model.pages[0].items[6]={id:'tdp',label:'TDP',action:'tdp',enabled:true};s
 state.model.pages[0].items[4]={id:'settings',label:'设置',action:'page.settings',enabled:true};
 const inputPage=defaultRadialSettings().pages[0];inputPage.id='input-test';inputPage.items.forEach(item=>{if(!item.action.startsWith('input.'))item.id='input-fixture-'+item.id;item.children?.forEach(child=>child.id='input-fixture-'+child.id)});state.model.pages.push(inputPage);state.model.pages[0].items[2]={id:'monitor',label:'监控',action:'page.monitor',enabled:true};
 const utilityPage=defaultRadialSettings().pages[0];utilityPage.id='utility-test';utilityPage.items.forEach(item=>{item.id='utility-'+item.id;item.children?.forEach(child=>child.id='utility-'+child.id)});state.model.pages.push(utilityPage);
-state.nativePower=()=>({phase:state.ready?'ready':'suspending',generation:state.power,suspendSerial:state.suspendSerial,inputReady:state.ready,hardwareWritesAllowed:state.hardwareWritesAllowed,notificationPending:state.notificationPending,known:state.known,publicationRevision:state.publicationRevision,observedNotificationSequence:state.publicationRevision});
+state.nativePower=()=>({phase:state.ready?'ready':'suspending',generation:state.power,suspendSerial:state.suspendSerial,inputReady:state.ready,hardwareWritesAllowed:state.hardwareWritesAllowed,notificationPending:state.notificationPending,known:state.known,publicationRevision:state.publicationRevision,observedNotificationSequence:state.notificationSequenceOverride??state.publicationRevision});
 state.invoke=async(cmd,args)=>{if(cmd==='power.lifecycle')return state.nativePower();if(cmd==='radial.testing.configure'){state.testingRequests.push(structuredClone(args));const failedDisable=!args.enabled&&state.rejectNextDisable;if(failedDisable)state.rejectNextDisable=false;return {ok:!failedDisable&&(!args.enabled||state.testingAck),enabled:!!args.enabled&&state.testingAck,reason:'fixture native admission refused'};}state.calls.push({cmd,args});if(cmd==='radial.create'){const receipt={id:state.created.length+1,nonce:args.nonce};state.created.push({receipt,args});if(state.delay)await state.delay.promise;return receipt;}if(cmd==='radial.result'){state.results.push(args);return true;}if(cmd==='radial.close'){state.closed.push(args);return true;}return true;};
 const nativePowerTransition=ready=>{state.ready=ready;state.hardwareWritesAllowed=ready;state.notificationPending=false;state.publicationRevision++;emit('power.lifecycleChanged',state.nativePower());};
 const invokeOrdinary=state.invoke;
 state.invoke=(cmd,args,options)=>{
  if(cmd==='radial.result'&&args.result.feedbackOnly){state.feedbackReceipts.push(args);return Promise.resolve(true);}
+ if(cmd==='radial.openWindowsTarget'){
+   const power=state.nativePower();
+   assert.deepEqual(args.powerScope,[power.generation,power.suspendSerial,power.observedNotificationSequence]);
+   assert.equal(args.powerPublicationRevision,power.publicationRevision);
+   assert(options.signal&&!options.signal.aborted);
+   assert(['windows.thisPc','windows.browser'].includes(args.target));
+   state.windows.push(args.target==='windows.thisPc'?['explorer.exe',['shell:MyComputerFolder']]:['https://www.bing.com/']);
+   const reply=state.nextShellReply;state.nextShellReply=undefined;
+   return Promise.resolve(reply===undefined?true:reply);
+ }
  return invokeOrdinary(cmd,args,options);
 };
 const cueFor=id=>state.feedbackReceipts.filter(row=>row.result.requestId===id);
-const emit=(event,data)=>{if(event==='radial.summon-request')data={issuedAt:Date.now(),expiresAt:Date.now()+4000,powerGeneration:state.power,powerSuspendSerial:state.suspendSerial,powerNotificationSequence:state.nativePower().observedNotificationSequence,nativeDocument:'1',...data};for(const cb of state.handlers.get(event)||[])cb(data);};
+const emit=(event,data)=>{if(event==='radial.summon-request')data={issuedAt:Date.now(),expiresAt:Date.now()+4000,powerGeneration:state.power,powerSuspendSerial:state.suspendSerial,powerNotificationSequence:state.nativePower().observedNotificationSequence,nativeDocument:'1',...(data.source==='settings'?{powerPublicationRevision:state.publicationRevision}:{}),...data};for(const cb of state.handlers.get(event)||[])cb(data);};
 async function until(fn){for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,2));}throw Error('Radial owner did not settle');}
 state.feedback=[];state.pageShows=0;
 const router={currentRoute:{value:{path:'/schedule'}},async push(path){state.windows.push(path);const reply=state.nextRoute;state.nextRoute=null;if(reply)return reply(path);router.currentRoute.value={path};}};
@@ -189,7 +200,42 @@ async function exerciseSleepBoundaries(){
    let current=await summon();assert.equal(heartbeatTimers.size,1);
    const createdBefore=state.created.length,writesBefore=state.writes.length,windowsBefore=state.windows.length;
    let delayedSummon;
-   if(name==='same-scope-readmission'){
+   if(name==='settings-summon-publication'){
+    const old=state.nativePower(),oldRequest={source:'settings',powerPublicationRevision:old.publicationRevision};
+    const next=publish({notificationSequenceOverride:old.observedNotificationSequence});
+    assert.equal(getSharedPowerLifecycle().publicationRevision,next.publicationRevision);
+    emit('radial.summon-request',oldRequest);await sleepFlush();
+    assert.equal(isClosed(current),false,'stale settings publication must not toggle the active wheel');
+    const dispatch=deferred();
+    state.invoke=async(cmd,args,options)=>{
+     if(cmd==='radial.close'&&args.userInitiated){
+      assert.equal(args.powerPublicationRevision,next.publicationRevision);
+      assert.deepEqual(args.powerScope,[next.generation,next.suspendSerial,next.observedNotificationSequence]);
+      assert.deepEqual([args.wheelId,args.nonce,args.nativeDocument],[current.wheelId,current.nonce,'1']);
+      dispatch.entered=true;await dispatch.promise;
+      if(args.powerPublicationRevision!==state.nativePower().publicationRevision)return false;
+     }
+     return invoke(cmd,args,options);
+    };
+    try{
+     emit('radial.summon-request',{source:'settings'});await until(()=>dispatch.entered);
+     publish({},false);dispatch.resolve();await sleepFlush();
+     assert.equal(isClosed(current),false,'Native refusal must not retire the live wheel');
+     assert.equal(heartbeatTimers.size,1);
+     emit('power.lifecycleChanged',state.nativePower());
+    }finally{dispatch.resolve();state.invoke=invoke;}
+    emit('radial.summon-request',{source:'settings'});await until(()=>isClosed(current));
+    emit('radial.summon-request',oldRequest);
+    emit('radial.summon-request',{source:'settings',powerPublicationRevision:undefined});await sleepFlush();
+    assert.equal(state.created.length,createdBefore,'stale or missing publication must not open a wheel');
+    held=deferred();state.settingsRead=held;
+    emit('radial.summon-request',{source:'settings'});await until(()=>held.entered);
+    const latest=publish();held.resolve();await sleepFlush();
+    assert.equal(state.created.length,createdBefore,'settings readback must not adopt a newer publication');
+    current=await summon('settings');
+    assert.equal(state.created.at(-1).args.powerPublicationRevision,latest.publicationRevision);
+    await closeCurrent(current);
+   }else if(name==='same-scope-readmission'){
     const old=state.nativePower(),before=getSharedPowerLifecycle();
     const issuedAt=Date.now()-50;
     delayedSummon={source:'shortcut',powerGeneration:old.generation,powerSuspendSerial:old.suspendSerial,powerNotificationSequence:old.observedNotificationSequence,issuedAt,expiresAt:issuedAt+4000};
@@ -510,7 +556,7 @@ async function exerciseSleepBoundaries(){
    state.invoke=invoke;refuseFrame?.(Error('fixture returned old frame'));
    state.input.readHold=state.input.casHold=null;
    state.utility.monitorRead=state.utility.steamRead=state.capabilityRead=state.performanceRead=null;
-   held?.resolve(state.nativePower());state.powerRead=state.settingsRead=state.delay=state.fan.powerRead=state.performanceAck=null;host.stop();stopEarlier?.();await sleepFlush();
+   held?.resolve(state.nativePower());state.notificationSequenceOverride=undefined;state.powerRead=state.settingsRead=state.delay=state.fan.powerRead=state.performanceAck=null;host.stop();stopEarlier?.();await sleepFlush();
    assert.equal(heartbeatTimers.size,0);assert.equal(powerRetryTimers.size,0);assert.equal(getSharedPowerLifecycleDiagnostics().subscriberCount,0);
   }
  }
@@ -559,6 +605,7 @@ try{
  }
  result=await intent('ymcc');check(result.outcome.ok&&!result.outcome.feedbackProof);await until(()=>state.windows.includes('ymcc'));
  owner=await summon();result=await intent('settings');check(result.outcome.ok&&!result.outcome.feedbackProof);await until(()=>state.windows.includes('/settings'));
+ assert.deepEqual(state.windowPower.slice(-2),Array.from({length:2},()=>({powerScope:[state.power,state.suspendSerial,state.nativePower().observedNotificationSequence],powerPublicationRevision:state.publicationRevision})));checks++;
  phase='page-handoff-feedback';
  const policy={sound:true,volume:100,vibration:false,intensity:1};
  const {bindKeyFeedbackDocument,publishKeyFeedbackSettings}=module.exports;

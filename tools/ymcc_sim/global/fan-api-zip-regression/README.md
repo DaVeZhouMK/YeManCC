@@ -6,7 +6,7 @@
 node tools/ymcc_sim/global/fan-api-zip-regression/run.mjs --evidence-dir <新的绝对路径> --python <现有Python绝对路径>
 ```
 
-`runFanApiZipRegression({evidenceDir, repoRoot, pythonPath})` 导出同一执行器。evidenceDir 必须不存在；默认仓库必须是本模块所在仓库。输出 `fan-api-zip-regression-result.json`，成功最终标记 `FAN_API_ZIP_REGRESSION PASS`，工具缺失为 BLOCKED/10，断言或来源失败为 FAIL/2。
+`runFanApiZipRegression({evidenceDir, repoRoot, pythonPath})` 导出同一执行器。`evidenceDir` 必须是 `G:\YeManCC-Work` 内尚不存在的绝对路径，父目录必须已存在且不能重定向；子进程临时目录绑定到本次证据目录。默认仓库必须是本模块所在仓库。输出 `fan-api-zip-regression-result.json`，成功最终标记 `FAN_API_ZIP_REGRESSION PASS`，工具缺失为 BLOCKED/10，断言或来源失败为 FAIL/2。
 
 运行现有 `generateFanApiFixture`，其 NoIO 边界执行未修改的 fanApi/fanDiagnostics。给这些软件产生的投影加固定合成 native envelope，再由 Python 标准 zipfile 生成自己的普通 ZIP。原 `cli.mjs --mode signal-check --domain fan` 执行原 Python ZIP 读取器、冻结 schema2 归一化器和原 FanHostLifecycle / HttpFanApiAdapter 消费者。没有复制这些生产判定逻辑，没有使用用户 ZIP，没有启动 Host。
 

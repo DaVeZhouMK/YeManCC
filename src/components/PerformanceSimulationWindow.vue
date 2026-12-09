@@ -12,6 +12,7 @@ import {coreModel} from '@/performance/ts/calibration';
 import {windowApi} from '@/bridge/api';
 import {isNativeRuntime} from '@/bridge/ipc';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
+import {onSharedPowerLifecycle} from '@/bridge/powerLifecycleState';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {gamepadTargetInCurrentLayer,isControlAvailable,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
 import {captureKeyFeedbackActivationPower,captureKeyFeedbackControlChange,captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,createPopupKeyFeedback,feedbackOnChange,type KeyFeedbackScope} from '@/bridge/keyFeedback';
@@ -51,7 +52,17 @@ const scaleObserver=new MutationObserver(resize);
 const opener=document.activeElement as HTMLElement|null,widthOwner=`ts-preview-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 function stopSweep(){if(timer!==undefined)clearInterval(timer);timer=undefined;playing.value=false;}
 function selectWatts(value:number){stopSweep();if(Number.isFinite(value))viewWatts.value=Math.max(entry.value.minWatts,Math.min(entry.value.maxWatts,Math.round(value)));}
-function toggleSweep(){if(playing.value){stopSweep();return;}if(viewWatts.value>=maxWatts.value)viewWatts.value=entry.value.minWatts;playing.value=true;timer=setInterval(()=>{viewWatts.value=Math.min(maxWatts.value,viewWatts.value+1);if(viewWatts.value>=maxWatts.value)stopSweep();},400);}
+function toggleSweep(){
+ if(playing.value){stopSweep();return;}
+ const key=session.powerKey();
+ if(!isUiVisible()||isNativeRuntime&&!key)return;
+ if(viewWatts.value>=maxWatts.value)viewWatts.value=entry.value.minWatts;
+ playing.value=true;const owner=setInterval(()=>{
+  if(timer!==owner)return;
+  if(!playing.value||!isUiVisible()||isNativeRuntime&&session.powerKey()!==key){stopSweep();return;}
+  viewWatts.value=Math.min(maxWatts.value,viewWatts.value+1);if(viewWatts.value>=maxWatts.value)stopSweep();
+ },400);timer=owner;
+}
 function toggleSweepWithFeedback(event:MouseEvent){return feedbackOnChange(event,'switch',!playing.value,()=>playing.value,toggleSweep);}
 function selectCheckpoint(event:MouseEvent,watts:number){
  const confirm=captureKeyFeedbackControlChange(event);
@@ -102,11 +113,13 @@ async function restore(event:MouseEvent){
 async function confirmAction(event:MouseEvent){
  const action=confirmation.value,panel=confirmationPanel.value;
  if(busy.value||!action||!ownsDialog(panel))return;
+ const origin=session.powerKey();
+ if(isNativeRuntime&&!origin)return;
  const confirm=captureKeyFeedbackControlChange(event);
  if(!confirm)return;
  busy.value=true;error.value='';
  try{
-  const value=await (action==='save'?session.save():session.reset());if(!alive)return;
+  const value=await (action==='save'?session.save():session.reset());if(!alive||isNativeRuntime&&session.powerKey()!==origin)return;
   acceptSource(value);saved.value=action==='save';
   const returnFocus=ownsDialog(panel)&&canReturnFocus(panel);
   confirm('DefaultOk');
@@ -116,6 +129,7 @@ async function confirmAction(event:MouseEvent){
 }
 function ask(event:MouseEvent,action:'save'|'reset'|'details'){
  if(busy.value||confirmation.value||details.value||!ownsDialog(root.value)||!ownsControl(event.currentTarget))return;
+ if(action!=='details'&&isNativeRuntime&&!session.powerKey())return;
  const power=captureKeyFeedbackPopupActivation(event);
  if(action==='details')details.value=true;
  else{stopSweep();confirmation.value=action;}
@@ -159,12 +173,21 @@ onMounted(async()=>{
  window.addEventListener('resize',resize);scaleObserver.observe(document.documentElement,{attributes:true,attributeFilter:['style']});resize();window.addEventListener('gp:page-command',pageCommand);window.addEventListener('keydown',key);document.addEventListener('visibilitychange',visibility);
  workbenchFeedback.show(root.value,props.feedbackOrigin);
  if(isNativeRuntime&&!/[?&]__ymccChild=\d+/.test(location.hash))try{const result=await windowApi.controllerEditorWidth(widthOwner,true,2);if(!alive){if(result.ok)void windowApi.controllerEditorWidth(widthOwner,false);}else widthOwned=result.ok;}catch{}
- try{const ticket=++sourceTicket,value=await session.read();if(alive&&ticket===sourceTicket){acceptSource(value);await nextTick();focusFirstEditor();}}catch(e){if(alive)error.value=(e as Error).message;}
+ const ticket=++sourceTicket;
+ try{const value=await session.read();if(alive&&ticket===sourceTicket){acceptSource(value);await nextTick();if(alive&&ticket===sourceTicket)focusFirstEditor();}}catch(e){if(alive&&ticket===sourceTicket)error.value=(e as Error).message;}
 });
 const focusObserver=new MutationObserver(()=>{if(editor.value?.querySelector('[data-gp-initial-focus="true"]')){focusFirstEditor();focusObserver.disconnect();}});
 watch(editor,value=>{if(value){if(value.querySelector('[data-gp-initial-focus="true"]'))focusFirstEditor();else focusObserver.observe(value,{childList:true,subtree:true});}},{flush:'post'});
 function sourceChanged(){if(alive&&!busy.value&&source.value){saved.value=false;error.value='正式供电、游戏或设置已变化，请恢复当前设置后再保存';}}
 const contextStops=[watch(powerSourceMode,sourceChanged),subscribePolicyGameStatus(sourceChanged),onPerformanceScheduleChanged(sourceChanged),onGameCustomConfigChanged(sourceChanged),onFrameRatesChanged(sourceChanged)];
+let observedPowerKey=session.powerKey();
+if(isNativeRuntime)contextStops.push(onSharedPowerLifecycle(()=>{
+ const key=session.powerKey();if(key===observedPowerKey)return;
+ observedPowerKey=key;++sourceTicket;stopSweep();
+ saved.value=false;
+ if(confirmation.value){nestedFeedback.close(false);confirmation.value=null;}
+ if(source.value)error.value='电源状态已变化，请恢复当前正式设置后再保存';
+},{observeNotificationSequence:true,observeSuspendSerial:true}));
 const stopVisibility=onUiVisibilityChange(visibility);
 onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();window.removeEventListener('resize',resize);alive=false;sourceTicket++;stopSweep();session.dispose();stopVisibility();for(const stop of contextStops)stop();window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',key);document.removeEventListener('visibilitychange',visibility);if(widthOwned)void windowApi.controllerEditorWidth(widthOwner,false).catch(()=>undefined);});
 </script>

@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { preparePerformanceEvidence } from './fixtures/performance_entry_evidence.mjs';
+import { launchBootBrowser } from './boot_modes_fixture/harness.mjs';
 
 const root = process.cwd();
 const require = createRequire(path.join(root, 'package.json'));
@@ -37,7 +38,7 @@ const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-b
 const hibernateBoundaryModes = ['synthetic','covered','late','scope-changed'];
 if (hibernateBoundary !== undefined) assert(hibernateBoundary === 'all' || hibernateBoundaryModes.includes(hibernateBoundary));
 const hibernateSizeCase = process.argv.find(arg => arg.startsWith('--hibernate-size='))?.slice('--hibernate-size='.length);
-const hibernateSizeModes = ['cancel','unchanged','save','failed','touch','stale','refresh','reduced','read-retired','write-retired'];
+const hibernateSizeModes = ['cancel','unchanged','save','failed','touch','stale','refresh','refresh-overtaken','reduced','read-retired','write-retired'];
 if (hibernateSizeCase !== undefined) assert(hibernateSizeCase === 'all' || hibernateSizeModes.includes(hibernateSizeCase));
 function verifyHibernateSizeCases(selection, cases) {
   if (selection === undefined) return;
@@ -172,6 +173,7 @@ const mocks = {
     export const requestSharedPowerLifecycleReadyConfirmation=()=>()=>{};`,
   'sleep-settings': `import {invoke} from 'sleep-ipc';
     import {captureBootPreferenceWrite} from '@/bridge/bootModeGlobalPreferences';
+    import {sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
     const f=()=>window.fixture;
     const getSharedPowerLifecycle=()=>({...f().power,generation:f().power.gen,observedNotificationSequence:f().power.sequence});
     const isSharedPowerLifecycleAdmitted=state=>state.ready;
@@ -179,7 +181,7 @@ const mocks = {
     export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({powerAdmission:captureStaticWakeAdmission()});
     ${sleepGuardBridge}
     export const getPowerBtnIdx=async ac=>{f().buttonReads.push([ac,f().power.sequence]);const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
-    export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)return {saved:false};f().sleepButtons[ac?'ac':'dc']=value;if(f().lostButtonAck)throw Error('fixture timeout after commit');return {saved:true,applied:false};}
+    export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)throw Error('fixture button write rejected');f().sleepButtons[ac?'ac':'dc']=value;if(f().lostButtonAck)throw Error('fixture timeout after commit');return {saved:true,applied:false};}
     export const getActiveScheme=async()=>f().activeSleepScheme??PW.YEMAN,reactivateCurrentScheme=async()=>{
       const fail=f().failActivation;
       f().schemeActivations++;
@@ -229,7 +231,7 @@ const mocks = {
     export const setSleepPowerPlanOptimizationEnabled=enabled=>savePreference('sleep-plan','sleepPlan',enabled);
     export const getStaticWakeAutoScanEnabled=async()=>readPreference('staticWakeAutoScan');
     export const setStaticWakeAutoScanEnabled=enabled=>savePreference('scan-preference','staticWakeAutoScan',enabled);`,
-  'sleep-api': `export const wakePassword={async set(enabled,options){window.fixture.wakePasswordWrites.push({enabled,...options?.powerAdmission});await window.fixture.effect('wake-password');return {ok:true,known:true,enabled,ac:Number(enabled),dc:Number(enabled)};}};`,
+  'sleep-api': `export const wakePassword={async set(enabled,options){window.fixture.wakePasswordWrites.push({enabled,...options?.powerAdmission});await window.fixture.effect('wake-password');return {ok:true,known:true,enabled,mixed:false,ac:Number(enabled),dc:Number(enabled),win32Error:0};}};`,
   'sleep-ipc': `export const isNativeRuntime=true;
     export const on=(event,fn)=>window.fixture.listen('ipc:'+event,e=>fn(e.detail));
     export async function invoke(cmd,args){const f=window.fixture;
@@ -254,7 +256,9 @@ const mocks = {
         if(!requestId)return {...f.staticWakeStatus};
         f.staticWakeReadId=requestId;
         const operation=f.staticWakeOperation?.requestId===requestId?f.staticWakeOperation:{requestId,action:'',state:'unknown'};
-        return {...f.staticWakeStatus,operation};
+        const snapshot={...f.staticWakeStatus,operation};
+        if(f.holdStaticWakeRead) await new Promise(resolve=>f.releaseStaticWakeRead=resolve);
+        return snapshot;
       }
       if(cmd==='sleep.staticWake.restore'){
         f.staticWakeWrites.push(args);
@@ -317,7 +321,7 @@ const mocks = {
     }`,
   '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')}};`,
   '@/bridge/desktopModeStartup': `export const DESKTOP_MODE_BOOT_TASK='desktop',DESKTOP_MODE_BOOT_CHANGED_EVENT='fixture:desktop';export const setDesktopModeStartup=async()=>{};`,
-  '@/bridge/networkAccelerationStartup': `export const NETWORK_ACCELERATION_BOOT_CHANGED_EVENT='fixture:network';export const readNetworkAccelerationStartup=async()=>false;export const setNetworkAccelerationStartup=async()=>{};`,
+  '@/bridge/networkAccelerationStartup': `export const NETWORK_ACCELERATION_BOOT_CHANGED_EVENT='fixture:network';export const readNetworkAccelerationStartup=async()=>false;export const setNetworkAccelerationStartup=async()=>{};export const maintainNetworkAccelerationStartup=async()=>{throw Error('unexpected network maintenance')};`,
   '@/bridge/gameBarControllerStartup': `export const GAME_BAR_CONTROLLER_CHANGED_EVENT='fixture:gamebar';export const readGameBarControllerEnabled=async()=>false;export const setGameBarControllerEnabled=async()=>{};`,
   '@/bridge/yeman': `const f=()=>window.fixture;
     export const summonGet=async()=>({});
@@ -559,10 +563,10 @@ const server = createServer((request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const cases = [], errors = [];
 let activeCase = null, failure = null;
-let browser;
+let browserRun;
 try {
-  browser = await chromium.launch({ headless:true, executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
-  const page = await browser.newPage({ hasTouch: true });
+  browserRun = await launchBootBrowser(() => chromium, { executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+  const page = await browserRun.browser.newPage({ hasTouch: true });
   page.setDefaultTimeout(5000);
   page.on('pageerror', error => errors.push(error.message));
   const button = name => page.getByRole('switch', { name, exact:true });
@@ -595,7 +599,9 @@ try {
     assert.deepEqual(errors, []);
     cases.push(name);
     activeCase = null;
-    console.log('PASS ' + name);
+    // Keep stdout machine-readable in the no-report-file mode.
+    if (writeEvidence) console.log('PASS ' + name);
+    else console.error('PASS ' + name);
   }
   async function set(fields) { await page.evaluate(v => Object.assign(window.fixture, v), fields); }
   for (const [mode,label] of [['s0','S0 现代待机'],['s3','S3 传统睡眠'],['both','S0 现代待机、S3 传统睡眠'],
@@ -610,6 +616,135 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
     });
   }
+  for (const [mode,text] of [
+    ['s0','系统报告支持 S0 现代待机，未报告支持 S3。'],
+    ['s3','系统报告支持 S3 传统睡眠，未报告支持 S0。'],
+    ['both','系统报告支持 S0 和 S3；仅凭按键设置不能确定使用哪一种。'],
+    ['s0-only','系统报告支持 S0 现代待机，S3 支持情况未知。'],
+    ['s3-only','系统报告支持 S3 传统睡眠，S0 支持情况未知。'],
+    ['unknown','系统未确认 S0 或 S3 支持，不能判断按键将使用哪种睡眠。'],
+    ['none','系统未报告支持 S0 或 S3，不能将此设置视为可用的睡眠。'],
+  ]) {
+    await check('Power button sleep mode is a capability hint: '+mode,'sleep-guard&sleepCapabilities='+mode,async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const hint=page.getByRole('status',{name:'电源键睡眠说明'});
+      const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.equal(await hint.count(),0); // neither setting requests Sleep
+      await page.evaluate(()=>{const f=window.fixture;f.sleepPower(false,8,11);f.sleepButtons={ac:0,dc:1};f.sleepPower(true,9,12);});
+      await hint.waitFor({timeout:2500});
+      assert.equal(await hint.textContent(),`插电（AC）配置为「睡眠」，由 Windows 决定。${text}这不是本次已入睡的证明。`);
+      await page.evaluate(()=>window.fixture.sleepPower(false,10,13));
+      await hint.waitFor({state:'detached',timeout:2500});
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
+  }
+  for (const [mode,capability] of [
+    ['available','完整 S4 休眠可用'],['reduced','当前没有可用的完整休眠文件'],
+    ['off','系统休眠已关闭'],['unsupported','此设备不支持 S4 休眠'],
+    ['unknown-file','完整休眠文件状态未知'],['unknown-support','S4 支持情况未知'],
+  ]) {
+    await check('Power button hibernate is scoped to its configured supply: '+mode,
+      'sleep-guard&s4Display='+mode+'&sleepCapabilities=s3',async()=>{
+        await page.locator('[data-settings-section="power"]').click();
+        const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+        const sleep=page.getByRole('status',{name:'电源键睡眠说明'});
+        const hibernate=page.getByRole('status',{name:'电源键休眠说明'});
+        await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+        assert.equal(await hibernate.count(),0);
+        await page.getByRole('status',{name:'完整 S4 休眠状态'}).filter({hasText:capability}).waitFor();
+        for (const supply of [ac, page.getByRole('button',{name:'电池时电源按钮操作',exact:true})]) {
+          await supply.click();
+          const option = page.getByRole('option',{name:'休眠',exact:true});
+          await option.waitFor();
+          assert.equal(await option.isDisabled(), mode==='unsupported');
+          assert.equal(await page.getByRole('option',{name:'睡眠',exact:true}).isEnabled(),true);
+          await supply.press('Escape');
+          await option.waitFor({state:'hidden'});
+        }
+        await page.evaluate(()=>{const f=window.fixture;f.sleepPower(false,8,11);f.sleepButtons={ac:1,dc:0};f.sleepPower(true,9,12);});
+        await hibernate.waitFor({timeout:2500});
+        assert.equal(await hibernate.textContent(),`插电（AC）配置为「休眠」。${capability}；这不是本次已进入 S4 的证明。`);
+        await sleep.waitFor({timeout:2500});
+        assert.match(await sleep.textContent(),/^电池（DC）配置为「睡眠」.*系统报告支持 S3/);
+        await page.evaluate(()=>window.fixture.sleepPower(false,10,13));
+        await hibernate.waitFor({state:'detached',timeout:2500});
+        assert.equal(await sleep.count(),0);
+        await page.evaluate(()=>{const f=window.fixture;f.sleepButtons={ac:1,dc:1};f.sleepPower(true,11,14);});
+        await hibernate.filter({hasText:'插电（AC）和电池（DC）配置为「休眠」'}).waitFor({timeout:2500});
+        assert.equal(await sleep.count(),0);
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      });
+  }
+  for (const [mode,acAction,dcAction,screenOff,noAction] of [
+    ['s0',3,0,'插电（AC）',''],
+    ['s3',1,3,'电池（DC）',''],
+    ['unknown',3,3,'插电（AC）和电池（DC）',''],
+    ['both',2,3,'电池（DC）','插电（AC）'],
+    ['none',2,2,'','插电（AC）和电池（DC）'],
+  ]) {
+    await check(`Power button screen-off and no-op are not sleep: ${mode}/${acAction}/${dcAction}`,
+      'sleep-guard&sleepCapabilities='+mode,async()=>{
+        await page.locator('[data-settings-section="power"]').click();
+        const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+        const screen=page.getByRole('status',{name:'电源键关屏说明'});
+        const none=page.getByRole('status',{name:'电源键不操作说明'});
+        await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+        await page.evaluate(([ac,dc])=>{const f=window.fixture;f.sleepPower(false,8,11);f.sleepButtons={ac,dc};f.sleepPower(true,9,12);},[acAction,dcAction]);
+        if(screenOff){
+          await screen.waitFor({timeout:2500});
+          assert.equal(await screen.textContent(),`${screenOff}配置为「关闭屏幕」。这不是睡眠或休眠设置；实际表现以系统为准。`);
+        }else assert.equal(await screen.count(),0);
+        if(noAction){
+          await none.waitFor({timeout:2500});
+          assert.equal(await none.textContent(),`${noAction}配置为「不操作」。此项不配置按键发起睡眠或休眠。`);
+        }else assert.equal(await none.count(),0);
+        const sleep=page.getByRole('status',{name:'电源键睡眠说明'});
+        const s4=page.getByRole('status',{name:'电源键休眠说明'});
+        if(dcAction===0) await sleep.filter({hasText:'电池（DC）配置为「睡眠」'}).waitFor();
+        else assert.equal(await sleep.count(),0);
+        if(acAction===1) await s4.filter({hasText:'插电（AC）配置为「休眠」'}).waitFor();
+        else assert.equal(await s4.count(),0);
+        await page.evaluate(()=>window.fixture.sleepPower(false,10,13));
+        await screen.waitFor({state:'detached',timeout:2500});
+        await none.waitFor({state:'detached',timeout:2500});
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      });
+  }
+  await check('S0 repair plan eligibility separates AC/DC and retires stale plan readback',
+    'sleep-guard&sleepCapabilities=s0',async()=>{
+      const note=page.getByRole('status',{name:'S0 自动补救的电源键条件',exact:true});
+      const apply=async(ac,dc,scheme,gen,seq)=>page.evaluate(([ac,dc,scheme,gen,seq])=>{
+        const f=window.fixture;
+        f.sleepPower(false,gen,seq);if(scheme)f.activeSleepScheme=scheme;
+        f.sleepButtons={ac,dc};f.sleepPower(true,gen+1,seq+1);
+      },[ac,dc,scheme,gen,seq]);
+      await note.filter({hasText:'插电（AC）：不操作，不触发补救。'}).waitFor();
+      await apply(0,1,null,8,11);
+      await note.filter({hasText:'插电（AC）：睡眠，满足按键设置条件。'}).waitFor();
+      assert.match(await note.textContent(),/电池（DC）：休眠，不触发补救。/);
+      assert.match(await note.textContent(),/仍以 Windows 本轮证据为准/);
+      for(const label of ['入睡失败重试','睡眠超时','非手动唤醒重睡'])
+        assert.match(await button(label).getAttribute('aria-describedby'),/\bsleep-repair-button-scope\b/);
+      await page.evaluate(()=>window.fixture.sleepPower(false,10,13));
+      await note.waitFor({state:'detached'}); // S0 capability itself is unconfirmed during suspend.
+      await page.evaluate(()=>{
+        const f=window.fixture;f.buttonReadHold=true;f.sleepButtons={ac:3,dc:null};
+        f.sleepPower(true,11,14);
+      });
+      await page.waitForFunction(()=>window.fixture.buttonReadReady.length===2);
+      await note.filter({hasText:'电源键设置待确认'}).waitFor();
+      assert.doesNotMatch(await note.textContent(),/满足按键设置条件/);
+      await page.evaluate(()=>{
+        const f=window.fixture;f.buttonReadHold=false;f.buttonReadReady.splice(0).forEach(release=>release());
+      });
+      await note.filter({hasText:'插电（AC）：关闭屏幕，不触发补救。'}).waitFor();
+      assert.match(await note.textContent(),/电池（DC）：动作待确认/);
+      await apply(0,0,'external-plan',12,15);
+      await note.filter({hasText:'不能用野蛮电源计划的保存值判断当前电源键'}).waitFor();
+      assert.doesNotMatch(await note.textContent(),/满足按键设置条件/);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
   for (const [mode,initiallyOn,canEnable] of [['s0',false,true],['s0-only',false,true],
     ['s3',false,false],['unknown',false,false],['legacy',false,false],['s3',true,false],['unknown',true,false]]) {
     await check(`Non-user re-sleep: ${mode} / ${initiallyOn?'stored-on':'off'}`,
@@ -676,7 +811,8 @@ try {
       const note=page.getByRole('status',{name:'睡眠超时适用性'});
       await enabled(control);
       await note.filter({hasText:scope}).waitFor();
-      assert.equal(await control.getAttribute('aria-describedby'),'sleep-timeout-capability');
+      assert.equal(await control.getAttribute('aria-describedby'),
+                   mode==='s0'?'sleep-timeout-capability sleep-repair-button-scope':'sleep-timeout-capability');
       assert.match(await note.textContent(),/电源键操作须为「睡眠」.*物理电源键/);
       assert.match(await note.textContent(),/仅暗屏不触发/);
       assert.equal(await control.getAttribute('aria-checked'),'true');
@@ -727,7 +863,7 @@ try {
   for (const [mode,label] of [['full','完整 S4 休眠可用'],['off','系统休眠已关闭'],
     ['unsupported','此设备不支持 S4 休眠'],['reduced','当前没有可用的完整休眠文件'],
     ['unknown-file','完整休眠文件状态未知'],['unknown-support','S4 支持情况未知'],
-    ['unknown-enabled','系统休眠开关状态未知']]) {
+    ['unknown-enabled','待确认']]) {
     await check('S4 availability display: '+mode,'sleep-guard&s4Display='+mode,async()=>{
       await page.locator('[data-settings-section="power"]').click();
       const status=page.getByRole('status',{name:'完整 S4 休眠状态'});
@@ -736,14 +872,18 @@ try {
       const state=await page.evaluate(()=>({calls:window.fixture.calls,reads:window.fixture.hibernateReads}));
       assert.deepEqual(state.calls,[]);
       assert.equal(state.reads.length,1);
+      // A completed read with an unknown switch does not settle scoped recovery.
+      if (mode==='unknown-enabled') {
+        assert.equal(await page.getByRole('switch',{name:'系统休眠开关'}).isDisabled(),true);
+      }
     });
   }
   async function waitHeld() { await page.waitForFunction(() => typeof window.fixture.release === 'function'); }
   async function release() { await page.evaluate(() => window.fixture.release()); }
   async function enabled(control) { await page.waitForFunction(name => [...document.querySelectorAll('[role=switch]')].some(e => e.getAttribute('aria-label') === name && !e.disabled), await control.getAttribute('aria-label')); }
-  async function expected(cue, overlay) {
+  async function expected(cue, overlay, power=[7,2,10]) {
     await page.waitForFunction(() => window.fixture.sounds.length > 0);
-    assert.deepEqual(await sounds(), [{cue,document:'switch-commit-fixture',power:[7,2,10],...(overlay ? {overlay} : {})}]);
+    assert.deepEqual(await sounds(), [{cue,document:'switch-commit-fixture',power,...(overlay ? {overlay} : {})}]);
   }
   const sleepPort='sleepRecovery.autoSet';
   const sleepSwitch=()=>button('睡眠唤醒 Steam 自动修复');
@@ -1093,6 +1233,21 @@ try {
       assert.equal((await page.evaluate(()=>window.fixture.calls)).filter(call=>call==='hibernate').length,1);
     });
   }
+  await check('Hibernate enable does not restore size from an old power scope',
+    'sleep-guard&hibernateReconcile=stale-size&hibernateInitiallyOff=1',async()=>{
+      await page.locator('[data-settings-section="power"]').tap();
+      const toggle=button('系统休眠开关');await enabled(toggle);
+      await page.waitForFunction(()=>window.fixture.hibernateSizeReads===1);
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepPower(false,8,11);f.hibernateSize=65;f.sleepPower(true,8,12);
+      });
+      await enabled(toggle);
+      await clearCues();await toggle.tap();
+      await page.waitForFunction(()=>document.querySelector('[aria-label="系统休眠开关"]')?.getAttribute('aria-checked')==='true');
+      assert.deepEqual(await page.evaluate(()=>[window.fixture.calls,window.fixture.hibernateSize,
+        window.fixture.hibernateSizeReads,window.fixture.hibernateSizeWrites]),[['hibernate'],65,2,[]]);
+      await expected('ToggleOn',undefined,[8,2,12]);
+    });
   for(const mode of ['enable-lost','disable-late','disable-no-effect']) {
     const enabling=mode==='enable-lost';
     await check('Retired hibernate receipt: '+mode,'sleep-guard&hibernateReconcile='+mode+(enabling?'&hibernateInitiallyOff=1':''),async()=>{
@@ -1146,12 +1301,15 @@ try {
       await clearCues();
       if(kind==='scope-changed'){
         await toggle.tap();await expected('ShowModal');
+        await clearCues();
         await page.evaluate(()=>{
           const f=window.fixture;
           f.sleepPower(false,8,11);
-          f.sleepPower(true,8,12);
         });
-        await clearCues();await confirm.tap();await dialog.waitFor({state:'detached'});
+        await dialog.waitFor({state:'detached',timeout:3000});
+        assert.deepEqual(await sounds(),[],'Retiring the old confirmation is silent');
+        await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+        await enabled(toggle);
         assert.deepEqual(await calls(),[],'An old confirmation must not borrow the new power scope');
         assert.equal(await toggle.getAttribute('aria-checked'),'true');
         assert.deepEqual(await sounds(),[]);
@@ -1208,6 +1366,20 @@ try {
       }else await range.focus();
       await page.waitForFunction(()=>window.fixture.hibernateSizeReads===1);
       const initial={value:50,reads:1,writes:[]};
+      if(kind==='refresh-overtaken'){
+        await expected('InnerTabs');await clearCues();
+        await page.evaluate(()=>{const f=window.fixture;f.holdNextHibernateSizeRead=true;f.refreshPage();});
+        await page.waitForFunction(()=>typeof window.fixture.releaseHibernateSizeRead==='function');
+        await page.evaluate(()=>{
+          const f=window.fixture;f.sleepPower(false,8,11);f.hibernateSize=65;f.sleepPower(true,8,12);
+          f.releaseHibernateSizeRead();
+        });
+        await page.waitForFunction(()=>!document.querySelector('.sleep-hibernate-size input').disabled);
+        assert.equal(await range.inputValue(),'65');
+        assert.deepEqual(await state(),{value:65,reads:3,writes:[]});
+        assert.deepEqual(await sounds(),[]);
+        return;
+      }
       if(kind==='touch'){
         await clearCues();
         const bounds=await range.boundingBox();
@@ -1230,12 +1402,16 @@ try {
       }else if(kind==='unchanged'){
         await pad('confirm');await expected('DefaultOk');assert.deepEqual(await state(),initial);
       }else if(kind==='stale'){
+        await clearCues();
         await page.evaluate(()=>window.fixture.sleepPower(true,8,11));
-        await pad('confirm');
         await page.waitForFunction(()=>!document.querySelector('.sleep-hibernate-size input').disabled);
         assert.equal(await range.inputValue(),'50');
         const current=await state();assert.equal(current.value,50);assert.deepEqual(current.writes,[]);
-        assert.deepEqual(await sounds(),[{cue:'DefaultOk',document:'switch-commit-fixture',power:[8,2,11]}]);
+        assert.deepEqual(await sounds(),[]);
+        await range.focus();await pad('confirm');await expected('DefaultOk',undefined,[8,2,11]);
+        await pad('nav-right');await expected('SliderUp',undefined,[8,2,11]);assert.equal(await range.inputValue(),'55');
+        await pad('back');assert.equal(await range.inputValue(),'50');
+        assert.deepEqual(await state(),initial);
       }else if(kind==='reduced'||kind==='read-retired'){
         await set({hibernateReduced:kind==='reduced',holdNextHibernateRead:kind==='read-retired'});
         await pad('confirm');
@@ -1254,7 +1430,7 @@ try {
         }
         assert.equal(await range.inputValue(),'50');
         assert.deepEqual(await state(),initial);
-        assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10,10]);
+        assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),kind==='read-retired'?[10,10,12]:[10,10]);
       }else{
         await set({hold:'hibernate-size',...(kind==='failed'?{fail:'hibernate-size'}:{})});
         await pad('confirm');await waitHeld();await expected('DefaultOk');
@@ -1390,6 +1566,46 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-guard','sleep-plan','sleep-guard']);
     });
   }
+  await check('Sleep protection refuses a write when the shared power scope is pending', 'sleep-guard&protectionFeedback=1', async () => {
+    const control=button('睡眠超时');
+    await enabled(control);
+    const before=await control.getAttribute('aria-checked');
+    const reads=await page.evaluate(()=>window.fixture.guardReads);
+    await page.evaluate(()=>window.fixture.sleepPower(false,8,11));
+    await clearCues();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await control.isDisabled(),true);
+    assert.equal(await page.evaluate(()=>window.fixture.guardReads),reads);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[]);
+    assert.deepEqual(await sounds(),[]);
+    await page.evaluate(()=>window.fixture.sleepPower(true,9,12));
+    await enabled(control);
+    assert.equal(await page.evaluate(()=>window.fixture.guardReads),reads+1);
+    await control.tap();
+    await page.waitForFunction(()=>window.fixture.sounds.length>0);
+    assert.deepEqual(await sounds(),[{cue:before==='true'?'ToggleOff':'ToggleOn',document:'switch-commit-fixture',power:[9,2,12]}]);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[{mode:'custom',retryOnSleepTimeout:before!=='true'}]);
+  });
+  await check('Sleep protection cannot write from a prior Ready receipt', 'sleep-guard&protectionFeedback=1', async () => {
+    const control=button('睡眠超时');
+    await enabled(control);
+    assert.equal(await control.getAttribute('aria-checked'),'true');
+    await page.evaluate(()=>{
+      const f=window.fixture;
+      f.guardState.retryOnSleepTimeout=false;
+      f.holdGuardRead=true;
+      f.sleepPower(true,9,12);
+    });
+    await clearCues();
+    assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[]);
+    await page.waitForFunction(()=>typeof window.fixture.releaseGuardRead==='function');
+    assert.equal(await control.isDisabled(),true);
+    await page.evaluate(()=>window.fixture.releaseGuardRead());
+    await enabled(control);
+    assert.equal(await control.getAttribute('aria-checked'),'false');
+    assert.deepEqual(await sounds(),[]);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[]);
+  });
   await check('Late automatic re-sleep setting acknowledgement only reads the new power scope', 'sleep-guard&protectionFeedback=1', async () => {
     const toggle=button('非手动唤醒重睡');await enabled(toggle);
     assert.equal(await toggle.getAttribute('aria-checked'),'false');
@@ -1408,6 +1624,31 @@ try {
     assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[{mode:'custom',retryOnNonUserWake:true}]);
     assert.deepEqual(await sounds(),[]);
   });
+  for (const boundary of ['before-dispatch','before-reply']) {
+    await check('Wake password cannot borrow a pending Ready receipt: '+boundary, 'sleep-guard&protectionFeedback=1', async () => {
+      const control=button('唤醒需要密码');
+      await enabled(control);
+      const pending=()=>page.evaluate(()=>{
+        const f=window.fixture;
+        f.power={...f.power,scopeReadbackPending:true};
+        window.dispatchEvent(new Event('fixture:power'));
+      });
+      if(boundary==='before-reply') {
+        await set({hold:'wake-password',release:null});
+        await control.tap();
+        await waitHeld();
+        await pending();
+        await release();
+      } else {
+        await pending();
+        await control.tap();
+      }
+      await enabled(control);
+      assert.equal(await control.getAttribute('aria-checked'),'false');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),boundary==='before-reply'?['wake-password']:[]);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
   await check('A malformed recovery snapshot does not enable guard toggles with guessed defaults', 'sleep-guard&protectionFeedback=1', async () => {
     const control=button('睡眠暂停游戏');await enabled(control);
     await set({guardReply:'committed-timeout',invalidGuardRead:true});
@@ -1429,6 +1670,7 @@ try {
       const openTab=async id=>{await tab(id).focus();await pad('confirm');await expected('InnerTabs');};
       const open=async opener=>{
         await page.getByRole('listbox').waitFor({state:'detached'});
+        await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
         await opener.focus();await pad('confirm');await expected('DefaultOk');
       };
       const select=async (opener,name,port,opts={})=>{
@@ -1451,9 +1693,14 @@ try {
       await ac.focus();await pad('nav-right');await expected('BasicNav');assert.equal(await active(dc),true);
       await page.evaluate(()=>{const f=window.fixture;f.buttonReadHold=true;f.refreshPage();});
       await page.waitForFunction(()=>window.fixture.buttonReadReady.length===2);
+      for(const opener of [ac,dc]){
+        assert.equal(await opener.isDisabled(),true);
+        await opener.getByText('待确认',{exact:true}).waitFor();
+      }
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      await page.evaluate(()=>{const f=window.fixture;f.buttonReadHold=false;f.buttonReadReady.splice(0).forEach(resolve=>resolve());});
       await select(ac,'关闭屏幕','power-button',{direction:'nav-down'});
-      await page.evaluate(async()=>{const f=window.fixture;f.buttonReadHold=false;f.buttonReadReady.splice(0).forEach(resolve=>resolve());await new Promise(requestAnimationFrame);});
-      assert.match(await ac.textContent(),/关闭屏幕/,'An older AC read must not overwrite the acknowledged value');
+      assert.match(await ac.textContent(),/关闭屏幕/);
       await select(dc,'关闭屏幕','power-button');
       assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),{ac:3,dc:3});
       await select(ac,'睡眠','power-button',{mismatch:true});
@@ -1500,6 +1747,31 @@ try {
                        [[true,10],[false,10],[true,10],[false,10],[true,12],[false,12]]);
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
     });
+  await check('In-flight button read cannot publish after active scheme changes in the same power scope',
+    'sleep-guard&buttonReconcile=scheme-switch-during-read&sleepCapabilities=s0',async()=>{
+      const powerTab=page.locator('[data-settings-section="power"]');
+      const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      const hint=page.getByRole('status',{name:'电源键睡眠说明'});
+      await powerTab.click();
+      await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepButtons={ac:0,dc:1};f.buttonReadHold=true;f.refreshPage();
+      });
+      await page.waitForFunction(()=>window.fixture.buttonReadReady.length===2);
+      await page.evaluate(async()=>{
+        const f=window.fixture;f.activeSleepScheme='external-plan';f.buttonReadHold=false;
+        f.buttonReadReady.splice(0).forEach(release=>release());await new Promise(requestAnimationFrame);
+      });
+      assert.equal(await ac.isDisabled(),true);
+      assert.equal(await hint.count(),0);
+      assert.doesNotMatch(await ac.textContent(),/睡眠/);
+      // Only a subsequent existing refresh may publish the new scheme.
+      await page.evaluate(()=>window.fixture.refreshPage());
+      await page.getByText('使用野蛮电源计划后可修改按键',{exact:true}).waitFor();
+      assert.equal(await ac.isDisabled(),true);
+      assert.equal(await hint.count(),0);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
   await check('Power buttons never reuse the previous active scheme after resume',
     'sleep-guard&buttonReconcile=read-new-plan',async()=>{
       await page.locator('[data-settings-section="power"]').click();
@@ -1510,12 +1782,54 @@ try {
         const f=window.fixture;f.sleepPower(false,8,11);f.activeSleepScheme='external-plan';
         f.sleepButtons={ac:1,dc:3};f.sleepPower(true,9,12);
       });
-      await ac.getByText('休眠',{exact:true}).waitFor();
-      await dc.getByText('关闭屏幕',{exact:true}).waitFor();
+      await ac.getByText('不可用',{exact:true}).waitFor();
+      await dc.getByText('不可用',{exact:true}).waitFor();
       await page.getByText('使用野蛮电源计划后可修改按键',{exact:true}).waitFor();
       assert.equal(await ac.isDisabled(),true);
       assert.equal(await dc.isDisabled(),true);
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
+  for(const lostAck of [false,true]) {
+    await check('Retire button write feedback when the active plan changes: '+(lostAck?'lost-ack':'saved'),
+      'sleep-guard&buttonReconcile=plan-switched-in-write',async()=>{
+        await page.locator('[data-settings-section="power"]').click();
+        const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+        await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+        await ac.click();
+        await clearCues();
+        await set({hold:'power-button',lostButtonAck:lostAck});
+        await page.getByRole('option',{name:'睡眠',exact:true}).click();
+        await waitHeld();
+        await set({activeSleepScheme:'external-plan'});
+        await release();
+        await page.waitForFunction(()=>window.fixture.schemeActivations>0||
+          document.body.textContent.includes('使用野蛮电源计划后可修改按键'));
+        assert.equal(await ac.isDisabled(),true);
+        assert.deepEqual(await sounds(),[]);
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+        assert.equal(await page.evaluate(()=>window.fixture.sleepButtons.ac),0);
+        assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+      });
+  }
+  await check('Failed button activation re-reads the active plan without reapplying it',
+    'sleep-guard&buttonReconcile=scheme-switched-in-activation',async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      const retry=page.getByRole('button',{name:'重新应用电源键设置',exact:true});
+      await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+      await set({holdActivation:true,failActivation:true});
+      await ac.click();
+      await page.getByRole('option',{name:'睡眠',exact:true}).click();
+      await page.waitForFunction(()=>typeof window.fixture.releaseActivation==='function');
+      await page.evaluate(()=>{const f=window.fixture;f.activeSleepScheme='external-plan';f.releaseActivation();});
+      await page.waitForFunction(()=>document.body.textContent.includes('使用野蛮电源计划后可修改按键')||
+        [...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='重新应用电源键设置'&&!b.disabled));
+      assert.equal(await ac.isDisabled(),true);
+      assert.equal(await retry.isDisabled(),true);
+      assert.doesNotMatch(await ac.textContent(),/睡眠/);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),1);
+      assert.equal(await page.evaluate(()=>window.fixture.sleepButtons.ac),0);
     });
   for(const mode of ['lost-ack','ready-first','not-saved','read-overtaken']) {
     await check('Retired power button receipt: '+mode,'sleep-guard&buttonReconcile='+mode,async()=>{
@@ -1559,6 +1873,18 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
       assert.deepEqual(await sounds(),[]);
       assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+      const retry=page.getByRole('button',{name:'重新应用电源键设置',exact:true});
+      if(mode==='not-saved'||mode==='read-overtaken') {
+        assert.equal(await retry.count(),0);
+      } else {
+        await retry.and(page.locator('button:enabled')).waitFor();
+        if(mode==='lost-ack') {
+          await retry.click();
+          await retry.waitFor({state:'detached'});
+          assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),1);
+          assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+        }
+      }
     });
   }
   for (const [ac, label, expectedIndex] of [[true, '睡眠', 0], [false, '关闭屏幕', 3]]) {
@@ -1592,11 +1918,46 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),{...original,[ac?'ac':'dc']:expectedIndex});
     });
   }
+  await check('Sleep and hibernate hints wait for scheme activation across suspend',
+    'sleep-guard&buttonReconcile=activation-supply-hints&sleepCapabilities=s0&s4Display=full',async()=>{
+      await page.locator('[data-settings-section="power"]').click();
+      const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+      const sleep=page.getByRole('status',{name:'电源键睡眠说明'});
+      const hibernate=page.getByRole('status',{name:'电源键休眠说明'});
+      const retry=page.getByRole('button',{name:'重新应用电源键设置',exact:true});
+      const usb4=page.getByText('S0 现代待机：USB4 电源变动可能触发唤醒',{exact:true});
+      await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+      await page.evaluate(()=>{const f=window.fixture;f.sleepPower(false,8,11);f.sleepButtons={ac:2,dc:1};f.sleepPower(true,9,12);});
+      await hibernate.filter({hasText:'电池（DC）配置为「休眠」'}).waitFor({timeout:2500});
+      await set({failActivation:true});
+      await ac.click();
+      await page.getByRole('option',{name:'睡眠',exact:true}).click();
+      await retry.and(page.locator('button:enabled')).waitFor({timeout:4000});
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),1);
+      assert.equal(await sleep.count(),0);
+      assert.equal(await hibernate.count(),0);
+      assert.equal(await usb4.count(),0);
+      await page.evaluate(()=>window.fixture.sleepPower(false,10,13));
+      await ac.getByText('待确认',{exact:true}).waitFor();
+      await page.evaluate(()=>window.fixture.sleepPower(true,11,14));
+      await retry.and(page.locator('button:enabled')).waitFor({timeout:2500});
+      assert.equal(await sleep.count(),0);
+      assert.equal(await hibernate.count(),0);
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),1);
+      await set({failActivation:false});
+      await retry.click();
+      await retry.waitFor({state:'detached',timeout:2500});
+      await sleep.filter({hasText:'插电（AC）配置为「睡眠」'}).waitFor();
+      await hibernate.filter({hasText:'电池（DC）配置为「休眠」'}).waitFor();
+      await usb4.waitFor();
+      assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),2);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
+    });
   for(const mode of ['success','failure','scope-before-dispatch','scope-before-receipt']) {
     await check('Power button scheme activation: '+mode,'sleep-guard&buttonReconcile=activation-'+mode,async()=>{
       await page.locator('[data-settings-section="power"]').click();
       const opener=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
-      const warning=page.getByText('电源键设置已保存，尚未确认当前方案已应用。',{exact:true});
+      const warning=page.getByText('电源键设置已读回，尚未确认当前方案已应用。',{exact:true});
       const power=(ready,seq)=>page.evaluate(args=>window.fixture.sleepPower(...args),[ready,8,seq]);
       await set({failActivation:mode!=='success',holdActivation:mode==='scope-before-receipt'});
       await opener.click();
@@ -1623,7 +1984,7 @@ try {
       await page.locator('[data-settings-section="power"]').click();
       const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
       const dc=page.getByRole('button',{name:'电池时电源按钮操作',exact:true});
-      const warning=page.getByText('电源键设置已保存，尚未确认当前方案已应用。',{exact:true});
+      const warning=page.getByText('电源键设置已读回，尚未确认当前方案已应用。',{exact:true});
       const save=async(opener,label)=>{
         await opener.click();
         const menu=await opener.getAttribute('aria-controls');
@@ -1683,6 +2044,131 @@ try {
       assert.deepEqual(await sounds(),[]);
     });
   }
+  await check('Ordinary timeout refresh cannot publish across a coordinator boundary',
+    'sleep-guard&timeoutReconcile=refresh-overtaken',async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      await expected('InnerTabs');await clearCues();
+      const opener=page.getByRole('button',{name:'已接通电源：进入睡眠超时',exact:true});
+      await opener.getByText('从不',{exact:true}).waitFor();
+      await page.evaluate(()=>{
+        const f=window.fixture;f.holdNextTimeoutRead=true;f.refreshPage();
+      });
+      await page.waitForFunction(()=>typeof window.fixture.releaseTimeoutRead==='function');
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepPower(false,8,11);f.sleepTimeouts.acSleep=2;f.sleepPower(true,8,12);
+        f.releaseTimeoutRead();
+      });
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.match(await opener.textContent(),/2 分钟/);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10,10,12]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.deepEqual(await sounds(),[]);
+    });
+  await check('A page refresh waiting on protection settings cannot retire the current timeout scope',
+    'sleep-guard&timeoutReconcile=protection-refresh-overtaken',async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      const opener=page.getByRole('button',{name:'已接通电源：进入睡眠超时',exact:true});
+      const ready=opener.and(page.locator('.dd-trigger:enabled'));
+      await ready.getByText('从不',{exact:true}).waitFor();
+      await page.evaluate(()=>{const f=window.fixture;f.holdGuardRead=true;f.refreshPage();});
+      await page.waitForFunction(()=>typeof window.fixture.releaseGuardRead==='function');
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepPower(false,8,11);f.sleepTimeouts.acSleep=2;f.sleepPower(true,9,12);
+      });
+      await ready.getByText('2 分钟',{exact:true}).waitFor();
+      await page.evaluate(async()=>{
+        window.fixture.releaseGuardRead();
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      });
+      await ready.getByText('2 分钟',{exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10,12,12]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      await opener.click();
+      await page.getByRole('option',{name:'1 分钟',exact:true}).click();
+      await ready.getByText('1 分钟',{exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-timeout']);
+    });
+  await check('Settled idle timeouts are read again on the next Ready receipt',
+    'sleep-guard&timeoutReconcile=settled-before-suspend',async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      const opener=page.getByRole('button',{name:'已接通电源：进入睡眠超时',exact:true});
+      await opener.and(page.locator('.dd-trigger:enabled')).getByText('从不',{exact:true}).waitFor();
+      await page.evaluate(()=>{
+        const f=window.fixture;
+        f.sleepPower(false,8,11);
+        f.sleepTimeouts.acSleep=2;
+        f.holdNextTimeoutRead=true;
+        f.sleepPower(true,8,12);
+      });
+      await page.waitForFunction(()=>typeof window.fixture.releaseTimeoutRead==='function',undefined,{timeout:3000});
+      assert.equal(await opener.isDisabled(),true);
+      assert.doesNotMatch(await opener.textContent(),/从不/);
+      await page.evaluate(()=>window.fixture.releaseTimeoutRead());
+      await opener.and(page.locator('.dd-trigger:enabled')).getByText('2 分钟',{exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10,12]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
+  await check('Idle timeout values belong only to the confirmed YMCC power plan',
+    'sleep-guard&timeoutReconcile=external-plan',async()=>{
+      await page.locator('[data-settings-section="timeouts"]').click();
+      const controls=page.getByRole('group',{name:'插电与电池空闲超时'}).locator('.dd-trigger');
+      const labels=controls.locator('.dd-selected-label');
+      await controls.last().getByText('从不',{exact:true}).waitFor();
+      assert.deepEqual(await labels.allTextContents(),Array(6).fill('从不'));
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepPower(false,8,11);f.activeSleepScheme='external-plan';f.sleepPower(true,8,12);
+      });
+      await page.getByText('使用野蛮电源计划后可修改超时',{exact:true}).waitFor();
+      assert.equal(await controls.and(page.locator(':disabled')).count(),6);
+      assert.deepEqual(await labels.allTextContents(),Array(6).fill('不可用'));
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepPower(false,9,13);f.activeSleepScheme='';f.sleepPower(true,9,14);
+      });
+      await page.getByText('当前电源计划待确认，暂不能修改超时。',{exact:true}).waitFor();
+      assert.equal(await controls.and(page.locator(':disabled')).count(),6);
+      assert.deepEqual(await labels.allTextContents(),Array(6).fill('待确认'));
+      await page.evaluate(()=>{
+        const f=window.fixture;f.sleepPower(false,10,15);delete f.activeSleepScheme;f.sleepPower(true,10,16);
+      });
+      await controls.and(page.locator(':enabled')).last().waitFor();
+      assert.deepEqual(await labels.allTextContents(),Array(6).fill('从不'));
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
+  for (const phase of ['menu','s4-read','write-receipt']) {
+    await check('Retire idle timeout when the active plan changes: '+phase,
+      'sleep-guard&timeoutReconcile=plan-change-'+phase,async()=>{
+        await page.locator('[data-settings-section="timeouts"]').click();
+        const s4=phase==='s4-read';
+        const opener=page.getByRole('button',{name:`已接通电源：进入${s4?'休眠':'睡眠'}超时`,exact:true});
+        await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+        await opener.click();
+        await clearCues();
+        if (phase==='menu') await set({activeSleepScheme:'external-plan'});
+        if (s4) await set({holdNextHibernateRead:true});
+        if (phase==='write-receipt') await set({hold:'sleep-timeout'});
+        await page.getByRole('option',{name:'1 分钟',exact:true}).click();
+        if (s4) {
+          await page.waitForFunction(()=>typeof window.fixture.releaseHibernateRead==='function');
+          await page.evaluate(()=>{
+            const f=window.fixture;f.activeSleepScheme='external-plan';f.releaseHibernateRead();
+          });
+        }
+        if (phase==='write-receipt') {
+          await waitHeld();
+          await set({activeSleepScheme:'external-plan'});
+          await release();
+        }
+        await page.waitForFunction(()=>document.body.textContent.includes('使用野蛮电源计划后可修改超时')||
+          [...document.querySelectorAll('.dd-trigger')].some(el=>el.textContent.includes('1 分钟')));
+        const persisted=phase==='write-receipt';
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),persisted?['sleep-timeout']:[]);
+        assert.equal(await page.evaluate(key=>window.fixture.sleepTimeouts[key],s4?'acHibernate':'acSleep'),persisted?1:0);
+        assert.equal(await opener.isDisabled(),true);
+        assert.match(await opener.textContent(),/不可用/);
+        assert.deepEqual(await sounds(),[]);
+        assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
+      });
+  }
   const timeoutFields = [['关闭屏幕','Screen'], ['进入睡眠','Sleep'], ['进入休眠','Hibernate']];
   for (const [supply,prefix] of [['已接通电源','ac'], ['使用电池','dc']]) for (const [label,field] of timeoutFields) {
     const caseLabel = prefix === 'ac' ? label : supply+'：'+label;
@@ -1691,18 +2177,15 @@ try {
       const opener=page.getByRole('button',{name:supply+'：'+label+'超时',exact:true});
       const original=await page.evaluate(()=>window.fixture.sleepTimeouts);
       await opener.and(page.locator('.dd-trigger:enabled')).click();
+      const oldOption=await page.getByRole('option',{name:'1 分钟',exact:true}).elementHandle();
+      assert.ok(oldOption);
+      await clearCues();
       await page.evaluate(()=>{
         const f=window.fixture;
         f.power={...f.power,scopeReadbackPending:true};
         window.dispatchEvent(new Event('fixture:power'));
       });
-      await clearCues();
-      const oneMinute=page.getByRole('option',{name:'1 分钟',exact:true});
-      if(field==='Hibernate') {
-        assert.equal(await oneMinute.isDisabled(),true);
-        await oneMinute.evaluate(el=>el.click());
-        await page.keyboard.press('Escape');
-      } else await oneMinute.click();
+      await page.getByRole('listbox').waitFor({state:'detached',timeout:3000});
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
       assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),[10]);
@@ -1710,8 +2193,11 @@ try {
       assert.deepEqual(await sounds(),[]);
       await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
       if(field==='Hibernate') await page.getByText('完整 S4 休眠未确认，休眠超时仅可关闭',{exact:true}).waitFor({state:'detached'});
-      if(await opener.getAttribute('aria-expanded')!=='true') await opener.and(page.locator('.dd-trigger:enabled')).click();
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.equal(await opener.getAttribute('aria-expanded'),'false');
+      await oldOption.evaluate(el=>el.click());
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      await opener.click();
       await page.getByRole('option',{name:'1 分钟',exact:true}).click();
       await opener.getByText('1 分钟',{exact:true}).waitFor();
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-timeout']);
@@ -1762,11 +2248,54 @@ try {
       else await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
       assert.deepEqual(await page.evaluate(()=>window.fixture.hibernateReads),mode==='scope-retired'?[10,10,12]:[10,10]);
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),mode==='full'?['sleep-timeout']:[]);
-      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),[10]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeoutReads),mode==='scope-retired'?[10,12]:[10]);
       assert.equal(await page.evaluate(()=>window.fixture.sleepTimeouts.acHibernate),mode==='full'?1:0);
     });
   }
-  for(const mode of ['reduced','file-unknown','enable-fails','readback-off','unknown','capability-unknown','unsupported','retired','enabled','enable-first','reduced-during-resize','scope-retired-during-resize','unknown-during-resize']) {
+  for(const kind of ['sleep','s4']) {
+    await check('Power button commit rechecks active scheme: '+kind,
+      'sleep-guard&s4Button=scheme-switched-'+kind+'&hibernateInitiallyOff',async()=>{
+        await page.locator('[data-settings-section="power"]').click();
+        const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+        await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+        await ac.click();
+        if(kind==='s4') await set({holdNextHibernateRead:true});
+        else await set({activeSleepScheme:'external-plan'});
+        await page.getByRole('option',{name:kind==='s4'?'休眠':'睡眠',exact:true}).click();
+        if(kind==='s4'){
+          await page.waitForFunction(()=>!!window.fixture.releaseHibernateRead);
+          await page.evaluate(()=>{
+            const f=window.fixture;f.activeSleepScheme='external-plan';f.releaseHibernateRead();
+          });
+        }
+        await page.waitForFunction(()=>window.fixture.calls.length>0||
+          document.body.textContent.includes('使用野蛮电源计划后可修改按键'));
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+        assert.equal(await page.evaluate(()=>window.fixture.hibernateEnabled),false);
+        assert.equal(await ac.isDisabled(),true);
+      });
+  }
+  for(const step of ['hibernate','hibernate-size']) {
+    await check('S4 button commit stops after active scheme changes during '+step,
+      'sleep-guard&s4Button=scheme-switched-during-'+step+'&hibernateInitiallyOff',async()=>{
+        await page.locator('[data-settings-section="power"]').click();
+        const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
+        await ac.and(page.locator('.dd-trigger:enabled')).waitFor();
+        await set({hold:step});
+        await ac.click();
+        await page.getByRole('option',{name:'休眠',exact:true}).click();
+        await waitHeld();
+        await set({activeSleepScheme:'external-plan'});
+        await release();
+        const calls=step==='hibernate'?['hibernate']:['hibernate','hibernate-size'];
+        await page.waitForFunction(expected=>window.fixture.calls.length>expected||
+          document.body.textContent.includes('使用野蛮电源计划后可修改按键'),calls.length);
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),calls);
+        assert.equal(await page.evaluate(()=>window.fixture.sleepButtons.ac),2);
+        assert.equal(await ac.isDisabled(),true);
+      });
+  }
+  for(const mode of ['reduced','file-unknown','enable-fails','readback-off','unknown','capability-unknown','unsupported','retired','enabled','enable-first','enable-after-scope-change','reduced-during-resize','scope-retired-during-resize','unknown-during-resize']) {
     await check('S4 power button: '+mode,'sleep-guard&s4Button='+mode,async()=>{
       const tab=page.locator('[data-settings-section="power"]');
       await page.evaluate(()=>window.fixture.startGamepad());
@@ -1774,12 +2303,20 @@ try {
       const opener=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
       const ready=()=>opener.and(page.locator('.dd-trigger:enabled')).waitFor();
       await ready();
+      if(mode==='enable-after-scope-change'){
+        await page.waitForFunction(()=>window.fixture.hibernateSizeReads===1);
+        await page.evaluate(()=>{
+          const f=window.fixture;f.sleepPower(false,8,11);f.hibernateSize=65;f.sleepPower(true,8,12);
+        });
+        await ready();
+      }
       const resizeHeld=mode.endsWith('-during-resize');
       await set({hibernateEnabled:['enabled','capability-unknown','reduced','file-unknown'].includes(mode),hibernateUnknown:mode==='unknown',
         hibernateReduced:mode==='reduced',hibernateFileUnknown:mode==='file-unknown',
         hibernateCapabilityUnknown:mode==='capability-unknown',hibernateUnsupported:mode==='unsupported',
         hibernateNoEffect:mode==='readback-off',fail:mode==='enable-fails'?'hibernate':null,hold:mode==='retired'?'hibernate':resizeHeld?'hibernate-size':null});
-      await opener.focus();await pad('confirm');await expected('DefaultOk');
+      const cuePower=mode==='enable-after-scope-change'?[8,2,12]:undefined;
+      await opener.focus();await pad('confirm');await expected('DefaultOk',undefined,cuePower);
       await clearCues();
       await page.getByRole('option',{name:'休眠',exact:true}).tap();
       if(mode==='retired'){
@@ -1804,11 +2341,14 @@ try {
       }
       await ready();
       const {calls,ac,dc}=await page.evaluate(()=>({calls:window.fixture.calls,...window.fixture.sleepButtons}));
-      const good=mode==='enabled'||mode==='enable-first';
+      const good=['enabled','enable-first','enable-after-scope-change'].includes(mode);
       assert.deepEqual([ac,dc],[good?1:2,2],'Do not save an unavailable S4 action');
       assert.deepEqual(calls,mode==='enabled'?['power-button']:mode==='enable-first'?['hibernate','hibernate-size','power-button']:
+        mode==='enable-after-scope-change'?['hibernate','power-button']:
         resizeHeld?['hibernate','hibernate-size']:['unknown','capability-unknown','unsupported','reduced','file-unknown'].includes(mode)?[]:['hibernate']);
-      if(good)await expected('DefaultOk');
+      if(mode==='enable-after-scope-change')
+        assert.deepEqual(await page.evaluate(()=>[window.fixture.hibernateSize,window.fixture.hibernateSizeReads,window.fixture.hibernateSizeWrites]),[65,2,[]]);
+      if(good)await expected('DefaultOk',undefined,cuePower);
       else assert.deepEqual(await sounds(),[]);
       if(resizeHeld){
         const warning=page.getByText(/完整 S4 休眠文件未确认，未修改电源按钮/);
@@ -1844,7 +2384,7 @@ try {
     assert.equal(writes.length,1);
     const {requestId}=writes[0];
     assert.match(requestId,/^[A-Za-z0-9_-]{1,96}$/);
-    assert.deepEqual(writes[0],{requestId,expectedPowerGeneration:7,expectedPowerNotificationSequence:10});
+    assert.deepEqual(writes[0],{requestId,expectedPowerGeneration:7,expectedPowerSuspendSerial:2,expectedPowerNotificationSequence:10});
     return requestId;
   }
   async function beginManualRestore(input='gamepad', outcome='accepted', autoEnabled=false) {
@@ -1891,6 +2431,35 @@ try {
     await expected('DefaultOk');
     await assertOneStaticRestore();
   });
+  await check('Static-wake partial scan is distinct from a blocked restore','sleep-guard&staticWake=on-pending',async()=>{
+    await staticWakeSummary().filter({hasText:'恢复待完成'}).waitFor();
+    await retryRestore().waitFor();
+    await page.evaluate(()=>{
+      const f=window.fixture;
+      f.staticWakeStatus={...f.staticWakeStatus,enabled:true,phase:'partial',restorePending:1};
+      window.dispatchEvent(new Event('ipc:sleep.staticWake.updated'));
+    });
+    await retryRestore().waitFor({state:'detached'});
+    const status=await staticWakeSummary().textContent();
+    assert.match(status,/^部分完成.*未确认 1/);
+    assert.doesNotMatch(status,/恢复待完成|待恢复/);
+    assert.equal(await autoScan().getAttribute('aria-checked'),'true');
+    assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+  });
+  await check('Confirmed static-wake restore remains available with an unreadable scan preference',
+    'sleep-guard&staticWake=on-pending&unknownProtection',async()=>{
+      await staticWakeSummary().filter({hasText:'恢复待完成'}).waitFor();
+      await page.waitForFunction(()=>window.fixture.preferenceReads.includes('staticWakeAutoScan'));
+      assert.equal(await autoScan().isDisabled(),true);
+      const retry=retryRestore().and(page.locator('button:enabled'));
+      await retry.waitFor();
+      await retry.click();
+      await staticWakeSummary().filter({hasText:'自动扫描设置未知'}).waitFor();
+      await retryRestore().waitFor({state:'detached'});
+      assert.equal(await autoScan().isDisabled(),true);
+      assert.equal(await page.evaluate(()=>window.fixture.staticWakeAutoScan),true);
+      await assertOneStaticRestore();
+    });
   for (const input of ['gamepad','touch']) {
     await check('Manual static-wake '+input+' confirms only after the exact direct restore reply','sleep-guard&staticWake=off',async()=>{
       await beginManualRestore(input);
@@ -1926,7 +2495,7 @@ try {
   for (const boundary of ['power','presentation','section','page']) {
     await check('Exact manual static-wake restore after leaving '+boundary+' scope stays silent','sleep-guard&staticWake=off',async()=>{
       const requestId=await beginManualRestore();
-      if(boundary==='power') await page.evaluate(()=>window.fixture.sleepPower(true,8,11));
+      if(boundary==='power') await page.evaluate(()=>window.fixture.sleepPower(false,8,11));
       if(boundary==='presentation') await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'8'}})));
       if(boundary==='section'){
         const tab=page.locator('[data-settings-section="power"]');
@@ -1939,6 +2508,14 @@ try {
         await page.locator('.sleep-console').waitFor({state:'detached'});
       }
       await release();
+      if(boundary==='power'){
+        await page.waitForFunction(()=>window.fixture.staticWakeOperation?.state==='completed');
+        await settledStaticSounds();
+        assert.equal(await autoScan().isDisabled(),true,'old direct receipt must not clear pending restore before Ready');
+        assert.equal(await page.evaluate(()=>window.fixture.staticWakeReadId),undefined,'do not read the journal before Ready');
+        await page.evaluate(()=>window.fixture.sleepPower(true,8,12));
+        await page.waitForFunction(id=>window.fixture.staticWakeReadId===id,requestId);
+      }
       if(boundary==='section') await page.locator('#sleep-static-wake-status').filter({hasText:'本功能修改项已恢复'}).waitFor({state:'attached'});
       else if(boundary!=='page') await waitStaticRestored();
       assert.deepEqual(await page.evaluate(()=>window.fixture.staticWakeOperation),{requestId,action:'restore',state:'completed',ok:true});
@@ -1946,6 +2523,26 @@ try {
       await assertOneStaticRestore();
     });
   }
+  await check('A restore journal reply cannot settle across a second suspend','sleep-guard&staticWake=off',async()=>{
+    const requestId=await beginManualRestore();
+    await page.evaluate(()=>{
+      window.fixture.holdStaticWakeRead=true;
+      window.fixture.sleepPower(true,8,11);
+    });
+    await release();
+    await page.waitForFunction(id=>window.fixture.staticWakeReadId===id && !!window.fixture.releaseStaticWakeRead,requestId);
+    await page.evaluate(()=>{
+      window.fixture.sleepPower(false,9,12);
+      window.fixture.holdStaticWakeRead=false;
+      window.fixture.releaseStaticWakeRead();
+    });
+    await settledStaticSounds();
+    assert.equal(await autoScan().isDisabled(),true,'old journal reply must not release the restore');
+    await page.evaluate(()=>window.fixture.sleepPower(true,9,13));
+    await waitStaticRestored();
+    assert.deepEqual(await settledStaticSounds(),[]);
+    await assertOneStaticRestore();
+  });
   await check('Autoscan OFF emits only ToggleOff even when its restore succeeds','sleep-guard&staticWake=on',async()=>{
     const auto=autoScan();
     await enabled(auto);
@@ -3081,12 +3678,22 @@ try {
   failure = { case:activeCase, message:String(error.stack ?? error) };
   process.exitCode = 1;
 } finally {
+  const cleanupErrors = [];
   try {
-    if (browser) await browser.close();
-  } finally {
-    await new Promise(resolve => server.close(resolve));
+    if (browserRun) await browserRun.close();
+  } catch (error) {
+    cleanupErrors.push({ stage:'browser', message:String(error.stack ?? error) });
   }
-  const report = { cases, errors, failure, scope:'Real Vue controls, memory-only service ports, distinct simulated presentation/power epochs; no audio output or hardware writes.' };
+  try {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  } catch (error) {
+    cleanupErrors.push({ stage:'server', message:String(error.stack ?? error) });
+  }
+  if (cleanupErrors.length) {
+    process.exitCode = 1;
+    failure ??= { case:null, message:'Browser fixture cleanup failed; see cleanupErrors.' };
+  }
+  const report = { cases, errors, failure, ...(cleanupErrors.length ? { cleanupErrors } : {}), scope:'Real Vue controls, memory-only service ports, distinct simulated presentation/power epochs; no audio output or hardware writes.' };
   writeEvidence?.(report);
   if (!writeEvidence || failure) console.log(JSON.stringify(report));
 }

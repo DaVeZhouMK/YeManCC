@@ -1,6 +1,6 @@
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
-const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,Error,require:name=>{assert.equal(name,'./ipc');return {invoke(){throw Error('no actual native call');},on(){throw Error('no actual native subscription');}};}});
+const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,Error,require:name=>{if(name==='./powerLifecycleState')return {};assert.equal(name,'./ipc');return {invoke(){throw Error('no actual native call');},on(){throw Error('no actual native subscription');}};}});
 if(process.argv.includes('--repair-reply-only')){
  const out=process.env.YMCC_DECKY_ARTIFACT_ROOT;if(!out)throw Error('An isolated YMCC_DECKY_ARTIFACT_ROOT is required');
  const {parse,compileScript}=require('vue/compiler-sfc'),{ref,computed}=require('vue');
@@ -10,7 +10,7 @@ if(process.argv.includes('--repair-reply-only')){
  const detail=descriptor.template.content.match(/class="decky-connection-detail">\{\{([^}]+)\}\}/)?.[1];
  assert.ok(start>=0&&end>start&&detail,'production Decky state/repair/view binding must exist');
  const actual=transformSync(
-  '(ports=>{const {ref,computed,steamUiState,deckySidebar,deckySidebarCanRepair,deckyConnectionSummary,deckySidebarDescription,showNotice}=ports;'+source.slice(start,end)+
+  '(ports=>{const {ref,computed,steamUiState,deckySidebar,deckySidebarCanRepair,deckyConnectionSummary,deckySidebarDescription,showNotice}=ports;'+'const captureKeyFeedbackPopupActivation=()=>null;let steamSectionFeedbackEpoch=0;'+source.slice(start,end)+
   ';return {acceptDeckyState,repairDeckyConnection,detail:()=>('+detail.replace(/\b(decky[A-Z][A-Za-z]+)\b(?!\.value)/g,'$1.value')+'),busy:()=>deckyBusy.value};})',
   {loader:'ts'}).code;
  // Vue template refs unwrap identifiers, not properties. Preserve the direct
@@ -21,7 +21,7 @@ if(process.argv.includes('--repair-reply-only')){
   recovery:{phase:'manual-required',attempted:true,reason:'official-backend-unavailable'}};
  const identity={known:true,running:true,mode:'bigpicture',pid:124,birth:'456'};
  const cases=[];
- for(const edge of ['stable-success','stable-rejection','new-connected','same-native-wire-connected','launch-blocked','new-repairable','new-power-state','steam-identity-changed','steam-mode-changed','old-state-rejected',
+ for(const edge of ['stable-success','stable-rejection','stable-power-refusal','stable-power-uncertain','new-connected','same-native-wire-connected','launch-blocked','new-repairable','new-power-state','steam-identity-changed','steam-mode-changed','old-state-rejected',
   'retained-official-accepted','retained-official-refused','retained-official-cleared','retained-official-new-revision','retained-official-power-lost']){
   let release,reject;const calls=[],notices=[],steamUiState=ref({...identity});
   const api=mount({ref,computed,...module.exports,steamUiState,showNotice:msg=>notices.push(msg),deckySidebar:{repairConnection(...args){calls.push(args);return new Promise((yes,no)=>{release=yes;reject=no;});}}});
@@ -44,12 +44,15 @@ if(process.argv.includes('--repair-reply-only')){
    if(edge==='steam-mode-changed')steamUiState.value={...identity,mode:'desktop'};
    const pending=api.detail();
    if(edge==='stable-rejection'||edge==='same-native-wire-connected')reject(Error('simulated timeout'));
-   else release({ok:edge==='stable-success'||edge==='old-state-rejected'||edge==='launch-blocked'||edge.startsWith('retained-official-')&&edge!=='retained-official-refused',mutated:false});
+   else if(edge==='stable-power-refusal')release({ok:false,mutated:false,requestDispatched:false,reason:'decky-repair-power-expired'});
+   else if(edge==='stable-power-uncertain')release({ok:false,mutated:true,uncertain:true,reason:'decky-repair-result-unconfirmed'});
+   else release({ok:edge==='stable-success'||edge==='old-state-rejected'||edge==='launch-blocked'||edge.startsWith('retained-official-')&&edge!=='retained-official-refused',mutated:false,requestDispatched:true});
    await request;
    assert.equal(api.busy(),false);assert.equal(calls.length,1);
    const after=api.detail();
    assert.match(initialDetail,/正在修复连接/);
-   if(edge==='stable-rejection')assert.match(after,/正在确认恢复结果/);
+   if(edge==='stable-rejection'||edge==='stable-power-uncertain')assert.match(after,/正在确认恢复结果/);
+   else if(edge==='stable-power-refusal')assert.match(after,/本次未发送修复请求/);
    else if(edge==='stable-success'||edge==='old-state-rejected')assert.match(after,/已请求恢复，等待连接/);
    else if(edge==='retained-official-accepted')assert.match(after,/已请求恢复，等待连接/);
    else if(edge==='retained-official-refused')assert.match(after,/暂时无法修复/);

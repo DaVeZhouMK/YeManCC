@@ -59,6 +59,19 @@ export function sharedPowerOperationKey(power: SharedPowerLifecycleSnapshot | nu
   return scope ? [...scope, power?.admissionRevision ?? 0].join(':') : undefined;
 }
 
+export function captureSharedPowerPublicationPermit(read = getSharedPowerLifecycle) {
+  const power = read();
+  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerPublicationRevision = power?.publicationRevision;
+  if (!powerScope || !key || power?.known !== true || power.scopeReadbackPending ||
+      typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  return { wire: { powerScope, powerPublicationRevision }, current: () => {
+    const live = read();
+    return live?.known === true && !live.scopeReadbackPending && live.publicationRevision === powerPublicationRevision &&
+      sharedPowerOperationKey(live) === key;
+  } };
+}
+
 type Listener=(state:SharedPowerLifecycleSnapshot)=>void;
 type FanSuspendNotice={generation:number;scope:'fan-only';resumeCatchup:boolean};
 type FanSuspendListener=(notice:FanSuspendNotice)=>void;
@@ -81,6 +94,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   };
   const listeners=new Set<Listener>();
   const notificationListeners=new Set<Listener>();
+  const publicationRevisionListeners=new Set<Listener>();
   const gameWakeRecoveryListeners=new Set<Listener>();
   const fanWakeListeners=new Set<Listener>();
   const fanSuspendListeners=new Map<Listener,FanSuspendListener>();
@@ -221,6 +235,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     if(value.known!==false&&value.phase==='ready')committedGeneration=Math.max(committedGeneration,value.generation);
     const changed=!same(previous,value);
     const scopeChanged=!!snapshot&&snapshot.observedNotificationSequence!==value.observedNotificationSequence;
+    const revisionChanged=previous?.publicationRevision!==value.publicationRevision;
     const fanWakeChanged=!sameFanEvidence(previous,value);
     if(fanWakeChanged)++fanEvidenceSerial;
     const suspendChanged=snapshot?.suspendSerial!==value.suspendSerial;
@@ -241,7 +256,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     // A merged suspend can advance without changing the ordinary Ready fact.
     // Compatibility hints from the previous suspend scope cannot deduplicate it.
     if(changed||suspendChanged)hints.clear();
-    if(!changed&&(!scopeChanged||!notificationListeners.size)&&(!fanWakeChanged||!fanWakeListeners.size)&&
+    if(!changed&&(!scopeChanged||!notificationListeners.size)&&(!revisionChanged||!publicationRevisionListeners.size)&&(!fanWakeChanged||!fanWakeListeners.size)&&
       (!suspendChanged||!suspendListeners.size)&&(!gameWakeChanged||!gameWakeRecoveryListeners.size)&&!fanWakeRepublished)return;
     if(changed)count('published');
     // A consumer can synchronously deliver a newer native fact or restart the
@@ -252,13 +267,13 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const recipients=[...listeners];
     if(fanWakeRepublished)fanRepublishInFlight={value,owner,delivery,evidence:fanEvidence};
     try{
-      if(changed||scopeChanged||fanWakeChanged||suspendChanged||gameWakeChanged){
+      if(changed||scopeChanged||revisionChanged||fanWakeChanged||suspendChanged||gameWakeChanged){
         for(const listener of recipients){
           if(owner!==epoch||delivery!==deliverySerial||!active())break;
           const scopeListener=notificationListeners.has(listener),fanWakeListener=fanWakeListeners.has(listener);
           const suspendListener=suspendListeners.has(listener);
           if(!listeners.has(listener))continue;
-          if(!changed&&!(scopeChanged&&scopeListener)&&!(fanWakeChanged&&fanWakeListener)&&!(suspendChanged&&suspendListener)&&
+          if(!changed&&!(scopeChanged&&scopeListener)&&!(revisionChanged&&publicationRevisionListeners.has(listener))&&!(fanWakeChanged&&fanWakeListener)&&!(suspendChanged&&suspendListener)&&
             !(gameWakeChanged&&gameWakeRecoveryListeners.has(listener)))continue;
           // Reentrant delivery may already have notified this observer.
           if(suspendListener&&value.suspendSerial!==snapshot?.suspendSerial)continue;
@@ -1136,11 +1151,12 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     for(const release of releases){try{release();}catch{/* Release every listener. */}}
     retired?.abort();
   }
-  function onSharedPowerLifecycle(listener:Listener,options:{observeNotificationSequence?:boolean;onReadyRecheck?:Listener;observeFanWakeGeneration?:boolean;observeSuspendSerial?:boolean;onFanWakeRepublished?:Listener;onFanSuspending?:FanSuspendListener;observeGameWakeRecovery?:boolean}={}):()=>void {
+  function onSharedPowerLifecycle(listener:Listener,options:{observeNotificationSequence?:boolean;observePublicationRevision?:boolean;onReadyRecheck?:Listener;observeFanWakeGeneration?:boolean;observeSuspendSerial?:boolean;onFanWakeRepublished?:Listener;onFanSuspending?:FanSuspendListener;observeGameWakeRecovery?:boolean}={}):()=>void {
     const subscription:Listener=state=>listener(state);
     // Optional scope cancellation shares this same source lifetime and read.
     // Ordinary business subscribers retain publication-metadata deduplication.
     if(options.observeNotificationSequence===true)notificationListeners.add(subscription);
+    if(options.observePublicationRevision===true)publicationRevisionListeners.add(subscription);
     if(options.observeGameWakeRecovery===true)gameWakeRecoveryListeners.add(subscription);
     if(options.observeFanWakeGeneration===true)fanWakeListeners.add(subscription);
     if(options.onFanWakeRepublished)fanWakeRepublishListeners.set(subscription,options.onFanWakeRepublished);
@@ -1150,7 +1166,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     listeners.add(subscription);
     if(snapshot)notify(subscription,snapshot);
     let ended=false;
-    const release=()=>{if(ended)return;ended=true;gameWakeRecoveryListeners.delete(subscription);fanWakeListeners.delete(subscription);fanWakeRepublishListeners.delete(subscription);fanSuspendListeners.delete(subscription);suspendListeners.delete(subscription);readyRecheckListeners.delete(subscription);notificationListeners.delete(subscription);listeners.delete(subscription);if(!listeners.size)stop();};
+    const release=()=>{if(ended)return;ended=true;gameWakeRecoveryListeners.delete(subscription);fanWakeListeners.delete(subscription);fanWakeRepublishListeners.delete(subscription);fanSuspendListeners.delete(subscription);suspendListeners.delete(subscription);readyRecheckListeners.delete(subscription);notificationListeners.delete(subscription);publicationRevisionListeners.delete(subscription);listeners.delete(subscription);if(!listeners.size)stop();};
     if(!started){
       try{start();}catch(error){release();throw error;}
     }

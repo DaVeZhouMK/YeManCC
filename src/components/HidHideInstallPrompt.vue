@@ -2,6 +2,8 @@
 import { nextTick, onMounted, onUnmounted, ref } from 'vue';
 import AppIcon from '@/components/AppIcon.vue';
 import { invoke, on } from '@/bridge/ipc';
+import { shell } from '@/bridge/api';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import {
   captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sendKeyFeedback,
   type KeyFeedbackScope,
@@ -27,6 +29,12 @@ let previousFocus: HTMLElement | null = null;
 let stopState: (() => void) | undefined;
 let stopSetup: (() => void) | undefined;
 let stopVisibility: (() => void) | undefined;
+let stopPower: (() => void) | undefined;
+type PromptPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+let statusRead: { controller: AbortController; permit: PromptPermit } | undefined;
+let lastReadPublication: string | undefined;
+let readArmed = false;
+let readSettled = false;
 
 function hasStartupReceipt(): boolean {
   const receipt = (window as Window & {
@@ -37,19 +45,48 @@ function hasStartupReceipt(): boolean {
 function ownsTopModal(): boolean {
   return panel.value !== null && topGamepadModal(document) === panel.value;
 }
-function focusConfirm(): void {
+function focusConfirm(permit = captureSharedPowerPublicationPermit()): void {
+  if (!permit) return;
   void nextTick(() => {
-    if (mounted && prompt.value && isUiVisible() && !openingFolder.value && ownsTopModal())
+    if (mounted && permit.current() && prompt.value && isUiVisible() && !openingFolder.value && ownsTopModal())
       focusGamepadElement(confirmButton.value);
   });
 }
 function showWhenReady(): void {
   ready ||= hasStartupReceipt(); // Supports remounts and the existing degraded startup receipt.
-  const next = gate.take(ready, isUiVisible());
-  if (!next) return;
+  if (!mounted || !ready || !isUiVisible() || prompt.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const next = gate.take(true, true);
+  if (!next) { readCachedStatus(permit); return; }
+  readSettled = true;
+  retireStatusRead();
   previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   prompt.value = next;
-  focusConfirm();
+  focusConfirm(permit);
+}
+function retireStatusRead(): void {
+  const read = statusRead;
+  statusRead = undefined;
+  read?.controller.abort();
+}
+function readCachedStatus(permit: PromptPermit): void {
+  if (!readArmed || readSettled || statusRead) return;
+  const publication = `${sharedPowerOperationKey(getSharedPowerLifecycle())}:${permit.wire.powerPublicationRevision}`;
+  if (lastReadPublication === publication) return;
+  lastReadPublication = publication;
+  const revision = stateRevision;
+  const read = statusRead = { controller: new AbortController(), permit };
+  // This is a presentation fallback. The Native setup owner already observes installer progress.
+  void invoke<HidHideSetupSnapshot>('gamepad.driverSetup.get', { cachedUsbip: true }, {
+    signal: read.controller.signal, timeoutMs: 1500,
+  }).then(state => {
+    if (statusRead !== read || !permit.current() || !isUiVisible()) return;
+    readSettled = true;
+    if (revision === stateRevision) acceptState(state);
+  }).catch(() => { /* Native state events remain authoritative after a read failure. */ }).finally(() => {
+    if (statusRead === read) statusRead = undefined;
+  });
 }
 function acceptState(state: HidHideSetupSnapshot): void {
   ++stateRevision;
@@ -75,23 +112,24 @@ function onBack(event: Event): void {
 }
 async function openDirectory(event: MouseEvent): Promise<void> {
   if (!prompt.value || openingFolder.value || !isUiVisible() || !ownsTopModal()) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const directory = prompt.value.directory;
   const confirmFeedback = captureKeyFeedbackAction(event);
   openingFolder.value = true;
   error.value = '';
   try {
-    // Only this folder action has the bounded wait; other shell.open callers are unchanged.
-    const opened = await invoke<boolean>('shell.open', { url: directory }, { timeoutMs: 10000 });
-    if (!mounted) return;
+    const opened = await shell.open(directory, permit, { timeoutMs: 10000 });
+    if (!mounted || !permit.current()) return;
     if (opened !== true) throw new Error('open failed');
     if (isUiVisible()) confirmFeedback?.();
     openingFolder.value = false;
     close();
   } catch {
-    if (mounted) error.value = '无法打开安装目录，请在资源管理器中手动打开下方路径。';
+    if (mounted && permit.current()) error.value = '无法打开安装目录，请在资源管理器中手动打开下方路径。';
   } finally {
     openingFolder.value = false;
-    if (mounted && prompt.value) focusConfirm();
+    if (mounted && prompt.value && permit.current()) focusConfirm();
   }
 }
 onMounted(() => {
@@ -101,21 +139,28 @@ onMounted(() => {
   stopState = on<HidHideSetupSnapshot>('gamepad.state', acceptState);
   stopSetup = on<HidHideSetupSnapshot>('gamepad.driverSetup', acceptState);
   stopVisibility = onUiVisibilityChange(({ visible }) => {
+    if (!visible && statusRead) {
+      lastReadPublication = undefined;
+      retireStatusRead();
+    }
     showWhenReady();
     if (visible && prompt.value) focusConfirm();
   });
+  stopPower = onSharedPowerLifecycle(() => {
+    if (statusRead && !statusRead.permit.current()) retireStatusRead();
+    showWhenReady();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
   // The cached replay queued by on() establishes the baseline BEFORE the one current-state read.
   queueMicrotask(() => {
     if (!mounted) return;
-    const revision = stateRevision;
-    void invoke<HidHideSetupSnapshot>('gamepad.driverSetup.get', {}, { timeoutMs: 1500 }).then(state => {
-      if (mounted && revision === stateRevision) acceptState(state);
-    }).catch(() => { /* Native state events remain the authoritative fallback. */ });
+    readArmed = true;
+    showWhenReady();
   });
 });
 onUnmounted(() => {
   mounted = false;
-  stopState?.(); stopSetup?.(); stopVisibility?.();
+  retireStatusRead();
+  stopState?.(); stopSetup?.(); stopVisibility?.(); stopPower?.();
   window.removeEventListener('app-startup-ready', onStartupReady);
   window.removeEventListener('ipc:gamepad-back', onBack);
 });

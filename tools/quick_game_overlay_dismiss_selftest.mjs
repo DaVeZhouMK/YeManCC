@@ -35,23 +35,35 @@ const take = (source, name, kind) => {
     return code;
 };
 const identities = ['identityArguments', 'resumedIdentity'].map(name => take(processControl, name));
+const stickyHandoff = main.includes('g_quickGameHandoff = QuickGameHandoff{pid, birth, presentation, power, resume, std::move(admission)}');
 const consumers = ['gameOverlayStop', 'focusClearSession', 'sgManualResumePowerStamp', 'sgQuickGamePresentationCurrent',
     'sgHideQuickGameUi', 'sgQueueQuickGameHandoff'].map(name => take(main, name));
-const close = [...surface.matchAll(/(?<=\}\s*else\{\r?\n)[ \t]*const auto cause = std::string_view\(reason \? reason : ""\);[\s\S]*?(?=\r?\n[ \t]*\}\r?\n[ \t]*\/\/ Publish semantic ownership)/g)];
+if (stickyHandoff) consumers.push(...['sgQueueQuickPauseLanding', 'sgQuickGameMinimizeWorker',
+    'sgQuickGameMinimizeStillRunning', 'sgQuickGameWindowTick'].map(name => take(main, name)));
+const close = [...surface.matchAll(/(?<=\}\s*else\{\r?\n)(?:[ \t]*\/\/[^\r\n]*\r?\n)*(?:[ \t]*g_gameOverlayPanel\.hide\(\);\r?\n)?[ \t]*const auto cause = std::string_view\(reason \? reason : ""\);[\s\S]*?(?=\r?\n[ \t]*\}\r?\n[ \t]*\/\/ Publish semantic ownership)/g)];
 assert.equal(close.length, 1, 'Expected the independent surface close branch');
 blocks.surfaceClose = {sha256: sha(close[0][0]), startLine: surface.slice(0, close[0].index).split('\n').length};
 fs.writeFileSync(path.join(out, 'production.inc'), [
+    ...(close[0][0].includes('g_gameOverlayPanel.hide();') ? ['#define FIXTURE_CLOSE_HIDES_PANEL 1'] : []),
+    ...(stickyHandoff ? ['#define FIXTURE_STICKY_HANDOFF 1'] : []),
     take(main, 'QuickGameHandoff', 'struct'), 'static std::optional<QuickGameHandoff> g_quickGameHandoff;',
+    ...(stickyHandoff ? [take(main, 'QuickGameMinimizeJob', 'struct'),
+        'static HANDLE g_quickGameMinimizeThread;', 'static HWND g_quickGameWindow;',
+        'static ULONGLONG g_quickGameWindowDeadline, g_quickGameWindowRetryAt;',
+        'static std::optional<QuickGameHandoff> g_quickGameWindowPending;'] : []),
     'namespace GameProcessControl {', ...identities, '}', take(surface, 'gameOverlayMainPresented'),
     'static void surfaceClose(HWND display, const Binding* returnBinding, const char* reason) {', close[0][0], '}',
     ...consumers,
 ].join('\n'));
 for (const file of ['native/presentation_power_scope.h', 'native/sleep_power_observation.h', 'native/sleep_power_state.h',
     'deps/json/json.hpp', 'tools/fixtures/quick_game_overlay_dismiss.cpp']) read(file, path.basename(file));
+if (stickyHandoff) read('native/quick_pause_landing.h', 'quick_pause_landing.h');
 fs.writeFileSync(path.join(out, 'inputs.json'), JSON.stringify({ revision: revision || 'working tree', inputs, blocks }, null, 2));
 const vcvars = path.join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
-fs.writeFileSync(path.join(out, 'compile.cmd'), calibrationToolchainPreamble(vcvars) +
-    'cl /nologo /std:c++20 /EHsc /W4 /WX /utf-8 /MT quick_game_overlay_dismiss.cpp /Fe:fixture.exe /sourceDependencies dependencies.json\r\nexit /b %errorlevel%\r\n');
+const compilerArgs = ['/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/utf-8', '/MT', 'quick_game_overlay_dismiss.cpp', '/Fe:fixture.exe', '/sourceDependencies', 'dependencies.json'];
+const offlineCl = process.env.YMCC_OFFLINE_CL;
+if (!offlineCl) fs.writeFileSync(path.join(out, 'compile.cmd'), calibrationToolchainPreamble(vcvars) +
+    'cl ' + compilerArgs.join(' ') + '\r\nexit /b %errorlevel%\r\n');
 const run = (command, args, log) => {
     const result = spawnSync(command, args, { cwd: out, encoding: 'utf8', windowsHide: true, timeout: 90000 });
     const text = (result.stdout || '') + (result.stderr || '');
@@ -60,5 +72,6 @@ const run = (command, args, log) => {
     if (result.error) throw result.error;
     return result.status ?? 1;
 };
-const build = run(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'compile.cmd'], 'compile.log');
+const build = offlineCl ? run(offlineCl, compilerArgs, 'compile.log') : run(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'compile.cmd'], 'compile.log');
 process.exitCode = build || run(path.join(out, 'fixture.exe'), [], 'run.log');
+if (process.exitCode === 0) fs.unlinkSync(path.join(out, 'quick_game_overlay_dismiss.obj'));

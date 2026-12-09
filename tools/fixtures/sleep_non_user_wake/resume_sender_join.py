@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -28,13 +29,40 @@ def verify_behavior_completion(text, choices, selected):
         raise RuntimeError('joined behavior completion receipt does not match the requested selection')
     return summary
 
+def retire_joined_build(out, retain, result):
+    # A fresh run owns only these two build leaves. Preserve source, dependency
+    # graph, raw terminal evidence and the exact image/object identities.
+    names = ('joined.exe', 'joined.obj')
+    artifacts = []
+    for name in names:
+        file = out/name
+        info = file.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or
+                file.resolve(strict=True) != file):
+            raise RuntimeError('unexpected joined build artifact: '+str(file))
+        with file.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        fingerprint = {'name':name, 'bytes':info.st_size, 'sha256':digest, 'retired':False}
+        artifacts.append((file, info, fingerprint))
+    result['buildArtifacts'] = [fingerprint for _, _, fingerprint in artifacts]
+    if not retain:
+        for file, info, fingerprint in artifacts:
+            current = file.lstat()
+            if (file.resolve(strict=True) != file or not os.path.samestat(info, current) or
+                    current.st_nlink != 1 or current.st_mtime_ns != info.st_mtime_ns or current.st_size != info.st_size):
+                raise RuntimeError('joined build artifact changed before cleanup: '+str(file))
+            file.unlink()
+            fingerprint['retired'] = True
+
+
 def run(c, prepared):
     started = time.perf_counter()
     p, f, h, checks, binding = prepared
     args, source, function = c['args'], c['source'], c['function']
     selected = args.resume_sender_case
     choices = re.findall(r'^\s*run\("([a-z0-9-]+)",', Path(__file__).with_suffix('.inc').read_text(encoding='utf-8'), re.M)
-    if len(choices)!=149 or len(set(choices))!=149:raise RuntimeError('joined case catalog changed')
+    if len(choices)!=166 or len(set(choices))!=166:raise RuntimeError('joined case catalog changed')
     archives=[('archived-amd-usb4-order','amd_usb4_failure.json',50,2,'joinArchivedAmdOrder'),
               ('archived-amd-button-order','amd_power_button_wake.json',24,0,'joinArchivedButtonOrder'),
               ('archived-g3e-delayed-entry','g3e_usb4_delayed_entry.json',7,1,'joinArchivedG3E'),
@@ -66,6 +94,12 @@ def run(c, prepared):
     raw_end = c['braced'](c['masked'].index('{', raw_start))
     result_type = source[raw_start:raw_end]+';'
     p = p[:a]+result_type+p[end:]
+    p = replace_once(p, 'void sgApplyLongSleepResumeGrace(ULONGLONG){}',
+        'static std::function<void()> joinS4GraceHook;\nvoid sgApplyLongSleepResumeGrace(ULONGLONG){auto h=std::exchange(joinS4GraceHook,{});if(h)h();}')
+    p = replace_once(p, ' if(current&&!current())return {};\n return sgResumeSleepTarget(expectedGen,false);',
+        ' auto h=std::exchange(joinS4GameAdmissionHook,{});if(h)h();\n if(current&&!current())return {};\n return sgResumeSleepTarget(expectedGen,false);')
+    p = replace_once(p, 'SgResumeResult sgResumeHibernateSleepTarget(ULONGLONG expectedGen',
+        'static std::function<void()> joinS4GameAdmissionHook;\nSgResumeResult sgResumeHibernateSleepTarget(ULONGLONG expectedGen')
     # The actual old worker stops its timer after its final locked check.
     # Gate that OS leaf with a real other thread; no product predicate is replaced.
     kill='BOOL fakeKillTimer(HWND,UINT_PTR id){'
@@ -136,7 +170,12 @@ void sgRecordFact(const char* e,const json& d=json::object()){
     ports = '''
 namespace ymcc::powerSource {
 struct Snapshot { bool readable=true, known=true; int ac=1; std::uint64_t revision=1; };
-static Snapshot snapshot(){return {};}
+static unsigned joinSourceSnapshotsUntilHook=0;
+static JoinEndpointHook joinFinalSourceSnapshotHook=nullptr;
+static Snapshot snapshot(){
+ if(joinSourceSnapshotsUntilHook && --joinSourceSnapshotsUntilHook==0)joinRunHook(joinFinalSourceSnapshotHook);
+ return {};
+}
 }
 std::atomic<uint64_t> g_sharedPowerPublicationRevision{1};
 static bool hardwareWriteAllowed();
@@ -145,14 +184,26 @@ static bool sgUserWakeCancelsSleepIntent(ULONGLONG,ULONGLONG);
 static bool sgAbnormalPermitted(){return false;}
 static bool sgAbnormalDispatchReady(){return false;}
 static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& result){result.privilegeRequired=true;result.shutdownPrivilegeEnabled=true;joinRunHook(joinPrivilegeHook);return true;}
-static BOOLEAN WINAPI joinCapabilities(PSYSTEM_POWER_CAPABILITIES value){*value={};value->AoAc=platformAoAc;value->SystemS3=!platformAoAc;return platformCapsKnown;}
+static int joinSenderCapsOverride=-1;
+static DWORD joinSuspendError=ERROR_ACCESS_DENIED;
+static BOOLEAN WINAPI joinCapabilities(PSYSTEM_POWER_CAPABILITIES value){
+ *value={};
+ if(joinSenderCapsOverride>=0){value->AoAc=joinSenderCapsOverride==0;value->SystemS3=true;return joinSenderCapsOverride!=2;}
+ value->AoAc=platformAoAc;value->SystemS3=!platformAoAc;return platformCapsKnown;
+}
 static BOOLEAN WINAPI joinSuspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disableWake){
  if(hibernate||force||disableWake)throw std::runtime_error("original suspend args changed");
- ++requestCount;joinRunHook(joinAfterCallHook);if(requestAccepted){timerDue=0;return TRUE;}SetLastError(ERROR_ACCESS_DENIED);return FALSE;
+ ++requestCount;joinRunHook(joinAfterCallHook);if(requestAccepted){timerDue=0;return TRUE;}SetLastError(joinSuspendError);return FALSE;
 }
 static JoinEndpointHook joinRetryBeforePreparationHook=nullptr;
 void revokeSharedPowerMirrors(){joinRunHook(joinRetryBeforePreparationHook);} // Registry effects are covered elsewhere.
-void publishSharedPowerLifecycle(const char*){++softwareReadyNotices;}
+static std::function<void()> joinKernelDuringSharedPublication;
+void publishSharedPowerLifecycle(const char* source){
+ ++softwareReadyNotices;
+ if(std::string_view(source)=="native-kernel-wake-fact"){
+  auto hook=std::exchange(joinKernelDuringSharedPublication,{});if(hook)hook();
+ }
+}
 '''
     # softwareReadyNotices is already defined at the end of the original
     # classification preamble. Move only that declaration before these ports.
@@ -313,7 +364,7 @@ static json joinKernelMakeEvidence(const std::string& xml){
 }
 }
 static std::string joinKernelXml;
-static std::function<void()> joinKernelBeforeJournal;
+static std::function<void()> joinKernelBeforeJournal,joinKernelDuringAbnormal;
 static unsigned joinKernelJournalPoints=0,joinKernelPosts=0,joinKernelOtherConsumers=0;
 static std::vector<json> joinKernelHandoffRejections;
 static unsigned joinKernelSteamNotifications=0;
@@ -329,8 +380,14 @@ static bool sgRenderKernelPowerEvent(EVT_HANDLE event,std::string& xml){
 }
 static unsigned joinKernelStaticScanCancellations=0;
 static void sgStaticScanCancel(const char*){++joinKernelOtherConsumers;++joinKernelStaticScanCancellations;}
-static void sgAbnormalPostCompleted(const std::string&,ULONGLONG){++joinKernelOtherConsumers;}
-static void sleepRecoveryAutoRecordKernelWake(ULONGLONG,int,int,int,ULONGLONG){++joinKernelOtherConsumers;++joinKernelSteamNotifications;}
+static void sgAbnormalPostCompleted(const std::string&,ULONGLONG){
+ ++joinKernelOtherConsumers;auto hook=std::exchange(joinKernelDuringAbnormal,{});if(hook)hook();
+}
+static std::function<void()> joinKernelDuringSteamNotification;
+static void sleepRecoveryAutoRecordKernelWake(ULONGLONG,int,int,int,ULONGLONG){
+ ++joinKernelOtherConsumers;++joinKernelSteamNotifications;
+ auto hook=std::exchange(joinKernelDuringSteamNotification,{});if(hook)hook();
+}
 static void joinKernelRecordFact(const char* event,const json& details){
  if(std::string(event)=="sleep-hibernate-handoff-ignored")joinKernelHandoffRejections.push_back(details);
  if(std::string(event)=="kernel-power"){
@@ -483,7 +540,19 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
                     [by_name[label] for label in result['native']['selectors']] or
                     any(row['requests']!=row['historicalExpected'] or row['realSleep'] is not False for row in rows)):
                     raise RuntimeError('joined archive receipt disagrees with original fixture and selector')
+            if reuse is None:
+                retire_joined_build(out, args.retain_joined_build, result)
             result['pass']=True
+        elif archived and reuse is None and native.returncode == 2 and any(
+                native.stderr.startswith(prefix) or b'\n'+prefix in native.stderr
+                for prefix in (f'ARCHIVE_ASSERTION {label}: '.encode('ascii') for label in archive_names)):
+            # The generated archive runner caught a field assertion. Its raw terminal
+            # streams are already on disk. Keep the failure and build identities, not
+            # redundant build bytes, unless this invocation explicitly retains them.
+            try:
+                retire_joined_build(out, args.retain_joined_build, result)
+            except (OSError, RuntimeError) as error:
+                result['buildArtifactCleanupError']=str(error)
     except Exception as error:result['error']=str(error)
     result['elapsedMs']=(time.perf_counter()-started)*1000
     write_owned('JOIN-RESULT.json',(json.dumps(result,indent=2)+'\n').encode('utf-8'))

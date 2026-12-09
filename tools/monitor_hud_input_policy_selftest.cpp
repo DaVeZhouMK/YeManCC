@@ -1,6 +1,7 @@
 // Native hit testing on an isolated, never-displayed desktop with a different
 // target process. Does not move the user's mouse, focus games, or synthesize input.
-#include "../native/monitor_hud_input_policy.h"
+#define YMCC_MONITOR_NOTICE_NATIVE_TEST
+#include "../native/monitor_desktop_hud.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -38,7 +39,83 @@ static ULONG_PTR message(HWND hwnd,UINT msg,WPARAM w=0,LPARAM l=0) {
     check(SendMessageTimeoutW(hwnd,msg,w,l,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&result)!=0,"bounded native cross-process message");
     return result;
 }
+namespace ymcc::desktophud {
+struct CarrierTestAccess {
+    static bool crosshairHitTests(HWND target,const RECT& screen) {
+        bool passed=true;
+        const auto expect=[&](bool ok,const char* label){
+            ++checks;
+            if(!ok){passed=false;std::fprintf(stderr,"FAIL: %s\n",label);}
+        };
+        screeninput::Runtime unusedRuntime; // Gate only; no independent input apartment.
+        bool hold=true;
+        Carrier carrier;
+        Config cfg;cfg.inputRuntime=&unusedRuntime;cfg.radialHoldEnabled=[&]{return hold;};cfg.radialSummon=[](int,int){};
+        carrier.initialize(nullptr,std::move(cfg));
+        auto s=std::make_shared<Carrier::State>();s->owner=&carrier;s->id=1;s->nonce="input-policy-test";
+        s->global=true;s->ready=true;s->width=160;s->height=48;s->monitor=MonitorFromWindow(target,MONITOR_DEFAULTTOPRIMARY);
+        carrier.current=s;
+        s->hwnd=create(L"YMCC_HudInputTestCarrier",Carrier::proc,static_cast<DWORD>(hudinput::requiredExStyle)|WS_EX_TOPMOST,
+                       WS_POPUP|WS_DISABLED,screen.left,screen.top,s->width,s->height);
+        expect(s->hwnd!=nullptr,"native carrier display HWND created");
+        if(!s->hwnd)return false;
+        SetWindowLongPtrW(s->hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(s.get()));
+        expect(hudinput::registerTouchPassthrough(s->hwnd),"actual carrier registers touch passthrough");
+        const POINT center{screen.left+(screen.right-screen.left)/2,screen.top+(screen.bottom-screen.top)/2};
+        const POINT away{center.x,screen.top+(screen.bottom-screen.top)*3/4};
+        const auto apply=[&](bool crosshair,bool locked){
+            const auto version=s->seq+1;
+            Json appearance={{"crosshair",crosshair?"dot":"none"},{"dragLocked",locked},{"dragRevision",version}};
+            Json frame={{"hudId",s->id},{"nonce",s->nonce},{"show",true},{"seq",version},{"expiresAt",wallNow()+7000},
+                        {"data",{{"source","ymcc-uniform"}}},{"preferences",{{"ymcc",appearance}}}};
+            expect(carrier.frame(s->id,s->nonce,frame),"native HUD accepts settings frame");
+            s->layout=true; // Substitute only the WebView layout receipt; use the real native refresh.
+            carrier.refresh(s);
+        };
+        const auto verify=[&](bool crosshair,bool locked,bool interactive){
+            const POINT panel{s->panel.left+12,s->panel.top+12};
+            const auto state=carrier.status();
+            expect(s->crosshair==crosshair&&s->drag.position.locked==locked&&state.value("visible",false)&&
+                   state.value("inputTransparent",false),"accepted lock/crosshair state keeps native display visible and inert");
+            if(crosshair){
+                HRGN region=CreateRectRgn(0,0,0,0);
+                expect(region&&GetWindowRgn(s->hwnd,region)!=ERROR&&PtInRegion(region,center.x-screen.left,center.y-screen.top)&&
+                       !PtInRegion(region,away.x-screen.left,away.y-screen.top),"crosshair center is inside the display region, unrelated point is outside");
+                if(region)DeleteObject(region);
+            }
+            expect(WindowFromPoint(center)==target&&WindowFromPoint(away)==target,"crosshair center and unrelated point hit the separate target process");
+            expect(state.value("dragInputVisible",false)==interactive,"interaction window visibility matches lock/crosshair/hold policy");
+            expect(!s->inputWindow||bool(IsWindowEnabled(s->inputWindow))==interactive,"interaction window enablement matches policy");
+            expect(WindowFromPoint(panel)==(interactive?s->inputWindow:target),interactive?
+                   "interactive panel remains the mouse hit target":"display-only panel passes the mouse hit to the separate target process");
+        };
+        for(const bool radialHold:{false,true})for(const bool crosshair:{false,true})for(const bool locked:{false,true}){
+            hold=radialHold;
+            std::printf("carrier case: crosshair=%d locked=%d monitorHold=%d\n",crosshair,locked,hold);
+            apply(crosshair,locked);verify(crosshair,locked,!locked||(!crosshair&&hold));
+        }
+        // Lock a live drag; a queued release must not resurrect the panel or finish the drag.
+        apply(true,false);
+        const HWND input=s->inputWindow;
+        if(input){
+            SendMessageW(input,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(12,12));
+            SendMessageW(input,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(32,12));
+            expect(s->drag.dragging(),"unlocked crosshair panel starts a real native mouse drag");
+            apply(true,true);
+            SendMessageW(input,WM_LBUTTONUP,0,MAKELPARAM(12,12));
+            expect(!s->drag.contact()&&!s->mouseContact&&!s->radialContact&&GetCapture()!=input,"lock withdraws drag and late release cannot revive it");
+            verify(true,true,false);
+        }else expect(false,"unlocked panel HWND for the in-flight drag case");
+        apply(false,true);verify(false,true,true);
+        apply(true,true);verify(true,true,false);
+        apply(true,false);verify(true,false,true);
+        carrier.shutdown();
+        return passed;
+    }
+};
+}
 int wmain(int argc,wchar_t** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(argc==3&&std::wstring(argv[1])==L"--target") {
         HWND target=create(L"YMCC_HudInputTestTarget",targetProc,0,WS_POPUP,40,40,320,220);
         if(!target)return 2;ShowWindow(target,SW_SHOWNOACTIVATE);
@@ -94,9 +171,17 @@ int wmain(int argc,wchar_t** argv) {
         const auto expected=PackTouchHitTestingProximityEvaluation(&input,&rejected);
         check(hudProc(hud,WM_TOUCHHITTESTING,0,reinterpret_cast<LPARAM>(&input))==expected,"interior and edge touch hit tests explicitly reject proximity targeting");
     }
-    DestroyWindow(hud);PostMessageW(target,WM_CLOSE,0,0);
+    DestroyWindow(hud);
+    MONITORINFO monitor{sizeof(monitor)};
+    check(GetMonitorInfoW(MonitorFromWindow(target,MONITOR_DEFAULTTOPRIMARY),&monitor)!=FALSE,"target monitor bounds");
+    const auto& screen=monitor.rcMonitor;
+    check(SetWindowPos(target,nullptr,screen.left,screen.top,screen.right-screen.left,screen.bottom-screen.top,
+                       SWP_NOACTIVATE|SWP_NOZORDER)!=FALSE,"cover the test panel and crosshair with an owned target");
+    const bool carrierPassed=ymcc::desktophud::CarrierTestAccess::crosshairHitTests(target,screen);
+    PostMessageW(target,WM_CLOSE,0,0);
     check(WaitForSingleObject(pi.hProcess,5000)==WAIT_OBJECT_0,"own helper exited cleanly");CloseHandle(pi.hProcess);
     check(SetThreadDesktop(original)!=FALSE,"restore only test thread desktop");CloseDesktop(desktop);
-    std::printf("monitor input policy: %d assertions PASS; hidden desktop, 64 cross-process hit tests; no physical input or game acceptance\n",checks);
-    return 0;
+    std::printf("monitor input policy: %d assertions %s; hidden desktop, cross-process hit tests; no physical input or game acceptance\n",
+                checks,carrierPassed?"PASS":"FAIL");
+    return carrierPassed?0:1;
 }

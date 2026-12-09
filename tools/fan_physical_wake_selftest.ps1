@@ -131,9 +131,22 @@ $sharedSnapshot='static bool fanStartupWakeCurrent(const ymcc::sleeppower::Share
     (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$fanRevocation+$fanPublicationPrefix+$sharedSnapshot
 $s0Case=[regex]::Match($native,'(?ms)^    case WM_SG_S0_WAKE: \{(?<before>.*?)        const auto applySharedWakePolicy=\[&\]\(\) -> LRESULT \{.*?^        \};\r?\n(?<after>.*?)^    \}\r?$')
 if(!$s0Case.Success){throw 'production coordinator S0 dispatch wrapper missing'}
-if($s0Case.Groups['before'].Value.Contains('sgKernelPowerWakePredatesLatestEntry(') -or $s0Case.Groups['after'].Value.Contains('sgKernelPowerWakePredatesLatestEntry(')){
-    $timeoutSource=[IO.File]::ReadAllText((Join-Path $ProjectRoot 'native/sleep_timeout_native.inc'))
+$readyStart=$native.IndexOf('static bool powerLifecycleMatches(', [StringComparison]::Ordinal)
+$readyEnd=$native.IndexOf('static bool commitPowerResumeGate(', [StringComparison]::Ordinal)
+if($readyStart -lt 0 -or $readyEnd -le $readyStart){throw 'production Ready receipt helpers missing'}
+$ready=$native.Substring($readyStart,$readyEnd-$readyStart)
+$latestEntryCall='sgKernelPowerWakePredatesLatestEntry('
+if($ready.Contains($latestEntryCall) -or $s0Case.Groups['before'].Value.Contains($latestEntryCall) -or $s0Case.Groups['after'].Value.Contains($latestEntryCall)){
+    $timeoutPath=Join-Path $ProjectRoot 'native/sleep_timeout_native.inc'
+    $timeoutPeer=Join-Path (Split-Path -Parent $nativePath) 'sleep_timeout_native.inc'
+    # A frozen main.cpp can share the mainline fixture only when its paired helper is byte-identical.
+    if((Test-Path -LiteralPath $timeoutPeer -PathType Leaf) -and (Get-FileHash -LiteralPath $timeoutPeer -Algorithm SHA256).Hash -ne ($sharedHeaders | Where-Object path -EQ $timeoutPath).sha256){throw 'Native source and Shared power helper are from different snapshots'}
+    $timeoutSource=[IO.File]::ReadAllText($timeoutPath)
     $publish+="`n"+(Get-ProductionFunction 'static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG at,ULONGLONG* laterEntry) {' $timeoutSource)+"`n"
+    if($ready.Contains($latestEntryCall)){
+        # This generated include precedes the publisher include, which owns the single real body.
+        $ready='static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*);'+"`n"+$ready
+    }
 }
 $publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
 $readyDispatch=[regex]::Match($native,'(?ms)^    case WM_POWER_RESUME_READY: \{(?<body>.*?)^    \}\r?$')
@@ -198,10 +211,6 @@ $gatesPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_gates.inc'
 $lifecyclePath=Join-Path $EvidenceRoot 'fan_physical_wake_native_lifecycle.inc'
 $manualPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_manual.inc'
 $readyPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_ready.inc'
-$readyStart=$native.IndexOf('static bool powerLifecycleMatches(', [StringComparison]::Ordinal)
-$readyEnd=$native.IndexOf('static bool commitPowerResumeGate(', [StringComparison]::Ordinal)
-if($readyStart -lt 0 -or $readyEnd -le $readyStart){throw 'production Ready receipt helpers missing'}
-$ready=$native.Substring($readyStart,$readyEnd-$readyStart)
 [IO.File]::WriteAllText($readyPath,$ready,$utf8)
 $snapshotPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_shared_snapshot.inc'
 $jointDefines=@()

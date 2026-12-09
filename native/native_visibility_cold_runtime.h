@@ -3,13 +3,15 @@
 
 // VC-GPD-NATIVE-VISIBILITY-20261111. Included after the shared target-return
 // runtime. Caller owns host AND native-lease mutexes on the existing lifecycle
-// worker. No new thread, timer, device cycle, global cloak or broad unhide.
+// worker. No new thread, global cloak or broad unhide. A verified startup
+// return may pass its exact physical root to the existing refresh owner.
 namespace ymcc::inputHost::nativeVisibilityReturn {
 using namespace ymcc::nativeRefreshWriter;
 static bool legacyExamined=false; // schema1 migration is a single bounded scan
 static std::optional<Visibility> legacyCandidate;
 static bool legacyRejected=false;
 static bool pending=false; // original g_inputHostMx; not a device/admission claim
+static bool startupRefreshDeferred=false; // scheduling hint only; authority stays on disk
 static void note(const char* phase,const char* reason,const Visibility* v=nullptr,
         const std::string& path={},bool migrated=false) noexcept {
     try{appendNativeLifecycleLog("native-foreground-isolation",{
@@ -22,16 +24,25 @@ static void note(const char* phase,const char* reason,const Visibility* v=nullpt
 struct Context {
     std::uint64_t power=0,intent=0,request=0;
     std::string persona;
+    std::optional<std::uint64_t> suspend;
 };
-static bool current(const Context& context){
+static std::optional<Context> startupContext;
+static std::uint64_t startupUntil=0;
+static bool startupCurrent(const Context& context){
+    return startupContext && startupContext->persona=="disabled" && context.persona=="disabled" &&
+        startupContext->power==context.power && startupContext->intent==context.intent &&
+        inputHostStartProtectionNow()<startupUntil;
+}
+static bool current(const Context& context,bool configurationOnly=false){
     const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
-    return g_inputHostMx.ownedByCurrentThread() && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd &&
+    return g_inputHostMx.ownedByCurrentThread() && !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
         g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)==context.intent &&
         inputHostConfiguredPersona()==context.persona && view.requestId==context.request &&
         (!g_inputHostSwitchRecoveryStartDeadline || inputHostStartProtectionNow()<g_inputHostSwitchRecoveryStartDeadline) &&
         currentPowerGeneration()==context.power && g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready &&
+        (!context.suspend || g_sharedPowerSuspendSerial.load(std::memory_order_acquire)==*context.suspend) &&
         !g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) && !g_shortcutRecordingActive.load(std::memory_order_acquire) &&
-        g_inputReady.load(std::memory_order_acquire) && !g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) &&
+        (configurationOnly || g_inputReady.load(std::memory_order_acquire)) && !g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) &&
         !inputHostExitFenceRaised() && !g_exitRequested.load(std::memory_order_acquire) &&
         !g_inputCaptureStop.load(std::memory_order_acquire) && !g_inputHostPowerAdmissionRevoked.load(std::memory_order_acquire) &&
         !g_inputHostProcess && !g_inputHostHello && !g_inputHostPrepared && !g_inputHostPrepareMayHaveReachedHost &&
@@ -88,8 +99,8 @@ static bool prepareLegacy(const HidHideVisibilitySnapshot& snapshot){
     if(result.status==ymcc::legacyNativeVisibility::Status::Candidate)legacyCandidate=result.visibility;
     return true;
 }
-}
-static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
+static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool continueStartup,
+        uint64_t settledStartupOffTicket,const Context* bootContext){
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     // Original offline coordinator uses explicit inert leaves; it must never
     // accidentally open the user's store or device configuration in a test.
@@ -101,9 +112,16 @@ static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
     // Other families have no native-UI writer on this route. Their existing
     // common virtual/priority ledgers and hardware policies stay authoritative.
     if(nativeForegroundProfile()!=ymcc::nativeForeground::Profile::Gpd)return true;
-    const Context context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),
+    const Context context=bootContext?*bootContext:Context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),
         g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId,inputHostConfiguredPersona()};
-    if(!current(context))return false;
+    const bool bootConfigOnly=bootContext!=nullptr;
+    if(allowStartupRefresh && !startupContext){
+        startupContext=context;startupUntil=inputHostStartProtectionNow()+4000;
+    }
+    const bool startupOff=bootConfigOnly || ((allowStartupRefresh||continueStartup)&&startupCurrent(context));
+    const auto currentScope=[&](bool configurationOnly){return current(context,configurationOnly) &&
+        (!bootConfigOnly || sgVirtualWriterAllowedNow());};
+    if(!currentScope(startupOff))return false;
     const auto machine=inputHostTargetReturnMachineBinding();
     // Cleanup authority requires the strong local-machine binding, never model
     // name, current PID alone or the weak optional discovery fallback.
@@ -112,11 +130,15 @@ static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
     // A live ordinary Host or an unavailable observation is not evidence of
     // historical visibility duty. Preserve known debt; only the actual record
     // or authenticated legacy delta below can establish new pending duty.
-    if(session->record()->nativeVisibility)pending=true;
+    if(session->record()->nativeVisibility)pending=!startupRefreshOnly(*session->record());
     DWORD writerError=0;std::string writerReason;
     if(!LaunchScope::reconcilePrevious(*session,writerError,writerReason)){
         note("cold-return-deferred",writerReason.c_str());return false;
     }
+    // The pre-warmup pass trusts write-ahead records only. Do not inspect
+    // HidHide or infer ownership from legacy logs on a boot without a record.
+    if(bootConfigOnly && !session->record()->nativeVisibility)return true;
+    if(bootConfigOnly && session->record()->nativeVisibility->transactionId.rfind("nv-",0)!=0)return true;
     HidHideVisibilitySnapshot snapshot;
     if(session->record()->schemaVersion==kVisibilitySchemaVersion || session->openedFrom()!=LoadState::Valid)legacyExamined=true;
     if(!session->record()->nativeVisibility && !legacyExamined){
@@ -125,26 +147,77 @@ static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
     }
     const bool migration=!session->record()->nativeVisibility && legacyCandidate.has_value();
     const auto candidate=session->record()->nativeVisibility?session->record()->nativeVisibility:legacyCandidate;
-    if(!candidate){pending=false;return true;}
-    pending=true; // exact durable duty or authenticated legacy delta only
+    if(!candidate){pending=false;startupRefreshDeferred=false;return true;}
+    const bool refreshOnly=!migration && startupRefreshOnly(*session->record());
+    pending=!refreshOnly; // refresh-only evidence owes no configuration
     if(machine.rfind("windows-machine-guid:",0)!=0){note("cold-return-deferred","strong-machine-binding-unavailable");return false;}
-    const auto duty=*candidate;
-    // An empty persisted set has no remaining path or device action to return.
-    // Keep the original machine/session, exact dead owner and shared writer
-    // fences; a removed/re-enumerated device cannot block metadata settlement.
-    if(!migration && duty.paths.empty()){
-        if(ymcc::targetReturn::process::probeRecordedOwner(duty.parent).state!=State::Dead){
-            note("cold-return-deferred","empty-native-owner-live-or-unknown",&duty);return false;
+    auto duty=*candidate;
+    // A real write-ahead transaction (nv-), not a reconstructed legacy log,
+    // owns exact configuration keys even when enumeration has not caught up.
+    const bool recordedStartup=startupOff && !migration && duty.transactionId.rfind("nv-",0)==0;
+    const auto completeConfig=[&](bool emptyTail){
+        const auto& persisted=*session->record()->nativeVisibility;
+        const bool refreshOnly=startupRefreshOnly(*session->record());
+        if(bootConfigOnly && persisted.startupRootObservedHidden){
+            pending=!refreshOnly;
+            note("cold-config-returned","boot-config-before-warmup;durable-root-refresh-pending",&persisted);
+            return true;
         }
-        if(!current(context) || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent()){
-            note("cold-return-deferred","empty-native-context-or-writer-not-retired",&duty);return false;
+        bool coveredByTargetReturn=false;
+        if(recordedStartup && persisted.startupRootObservedHidden && startupCurrent(context) && current(context,true)){
+            pending=false;
+            if(!inputHostTargetReturnHistorySettledLocked()){
+                // The target helper can need this same store and native lease.
+                // Leave the marked empty tail on disk, not in a lease.
+                if(!startupRefreshDeferred)
+                    note("cold-config-returned","startup-root-refresh-waits-for-target-return",&persisted);
+                startupRefreshDeferred=true;
+                return true;
+            }
+            const auto returnedOffTicket=startupRefreshDeferred && settledStartupOffTicket==context.request?
+                settledStartupOffTicket:0;
+            coveredByTargetReturn=inputHostTargetReturnStartupRootRefreshedLocked(
+                persisted.physicalRoot,returnedOffTicket,context.power,context.intent);
+            if(!coveredByTargetReturn){
+                note("cold-config-returned","startup-root-refresh-handoff",&persisted);
+                if(msiNativeForegroundAdoptStartupReturnLocked(persisted,session,context.power,context.intent,returnedOffTicket)){
+                    startupRefreshDeferred=false;
+                    return true;
+                }
+            }
+            pending=!refreshOnly;
+        }
+        if(refreshOnly && !coveredByTargetReturn){
+            // Keep evidence for a future startup without blocking OFF or a
+            // subsequent explicit isolation after all paths were returned.
+            pending=false;
+            startupRefreshDeferred=false;
+            return true;
         }
         if(!session->completeVisibility(session->record()->revision,duty.transactionId)){
             note("cold-return-deferred",session->error().reason.c_str(),&duty);return false;
         }
-        pending=false;note("cold-empty-record-completed","empty-owned-path-set;no-device-action",&duty);return true;
+        pending=false;
+        startupRefreshDeferred=false;
+        note(emptyTail?"cold-empty-record-completed":"cold-config-returned",
+            coveredByTargetReturn?"startup-root-refresh-completed-by-target-return":
+            emptyTail?"empty-owned-path-set;no-device-action":reason,&duty,{},migration);
+        return true;
+    };
+    // Refresh-only evidence is not a configuration gate. A startup refresh
+    // still requires the old owner and current writer fences below.
+    if(refreshOnly && (!recordedStartup || (!bootConfigOnly && !startupCurrent(context))))return completeConfig(true);
+    if(!migration && duty.paths.empty()){
+        if(ymcc::targetReturn::process::probeRecordedOwner(duty.parent).state!=State::Dead){
+            note("cold-return-deferred","empty-native-owner-live-or-unknown",&duty);return refreshOnly;
+        }
+        if(!currentScope(recordedStartup) || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent()){
+            note("cold-return-deferred","empty-native-context-or-writer-not-retired",&duty);return refreshOnly;
+        }
+        return completeConfig(true);
     }
     const auto validScope=[&](){
+        if(recordedStartup)return currentScope(true);
         std::vector<std::wstring> locations;for(const auto& p:duty.locationPaths)locations.push_back(U2W(p));
         return current(context) && ymcc::msi::samePhysicalLocation(locations,msiForegroundIsolationLocations(duty.physicalRoot));
     };
@@ -154,19 +227,26 @@ static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
     if(!ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent()){
         note("cold-return-deferred","shared-physical-writer-not-retired",&duty);return false;
     }
-    const auto absence=inputHostTargetReturnColdAbsence({});
-    if(!absence.absent() || !validScope()){
-        note("cold-return-deferred","virtual-target-absence-unproven",&duty);return false;
-    }
-    // Establish exact ancestry BEFORE persisting legacy debt. No path is
-    // authorized by VID/PID grammar or a matching hidden-list key alone.
-    for(const auto& path:duty.paths){
+    const auto pathProven=[&](const VisibilityPath& path){
         const auto proof=inputHostTargetReturnVerifyPhysicalPath(duty.physicalRoot,path.instanceId);
         const bool missing=proof.reason==ymcc::targetReturn::physicalPath::Reason::TargetLocateFailed &&
             proof.configurationReturn==CR_NO_SUCH_DEVNODE && inputHostTargetReturnColdAbsence({path.instanceId}).absent();
-        if((!proof.proven()&&!missing) || !validScope()){
+        return (proof.proven()||missing) && validScope();
+    };
+    if(!recordedStartup){
+        if(!inputHostTargetReturnColdAbsence({}).absent() || !validScope()){
+            note("cold-return-deferred","virtual-target-absence-unproven",&duty);return false;
+        }
+        // Legacy authority still requires exact current ancestry before adoption.
+        for(const auto& path:duty.paths)if(!pathProven(path)){
             note("cold-return-deferred","exact-current-physical-path-unproven",&duty,path.instanceId);return false;
         }
+    }else{
+        note("cold-config-authority","local-write-ahead-exact-keys;no-device-reset-authority",&duty);
+        const auto root=ymcc::targetReturn::detail::fold(duty.physicalRoot);
+        std::stable_partition(duty.paths.begin(),duty.paths.end(),[&](const auto& path){
+            return ymcc::targetReturn::detail::fold(path.instanceId)==root;
+        });
     }
     if(migration){
         // One atomic commit records the WHOLE already-issued legacy set. A
@@ -174,24 +254,42 @@ static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
         if(!session->migrateLegacyVisibility(session->record()->revision,duty))return false;
         legacyCandidate.reset();note("legacy-responsibility-persisted","owned-before-after-snapshot-delta;hide-api-receipt-unavailable",&duty,{},true);
     }
+    // Exact boot configuration return needs only the strict device list.
+    // Application, cloak and inverse state remain part of later refresh proof.
+    std::vector<std::string> bootHidden;
+    bool bootListKnown=false;
+    const auto readHidden=[&]{
+        if(!bootConfigOnly)return msiNativeForegroundSnapshot(snapshot) && snapshot.valid;
+        bootListKnown=inputHostTargetReturnColdHidden(bootHidden);
+        return bootListKnown;
+    };
+    const auto stillHidden=[&](const std::string& key){
+        return bootConfigOnly?ymcc::targetReturn::coldExecution::containsPath(bootHidden,key):hidHideContainsPath(snapshot.hidden,key);
+    };
     for(const auto& path:duty.paths){
         if(!validScope() || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())return false;
         if(path.phase==VisibilityPathPhase::MayHaveIssued){
-            if(!msiNativeForegroundSnapshot(snapshot)||!snapshot.valid)return false;
-            if(hidHideContainsPath(snapshot.hidden,path.instanceId)){
-                // Persistence and an earlier observation are not permission to
-                // write a newly rebound leaf. Recheck the exact path at dispatch.
-                const auto proof=inputHostTargetReturnVerifyPhysicalPath(duty.physicalRoot,path.instanceId);
-                const bool missing=proof.reason==ymcc::targetReturn::physicalPath::Reason::TargetLocateFailed &&
-                    proof.configurationReturn==CR_NO_SUCH_DEVNODE && inputHostTargetReturnColdAbsence({path.instanceId}).absent();
-                if(!validScope() || (!proof.proven()&&!missing))return false;
+            if(!bootListKnown && !readHidden())return false;
+            if(!validScope())return false;
+            const bool wasHidden=stillHidden(path.instanceId);
+            if(wasHidden){
+                if((!recordedStartup && !pathProven(path)) || !validScope())return false;
+                if(recordedStartup && !duty.startupRootObservedHidden &&
+                    ymcc::targetReturn::detail::fold(path.instanceId)==ymcc::targetReturn::detail::fold(duty.physicalRoot)){
+                    if(session->markStartupRootObservedHidden(session->record()->revision,duty.transactionId))
+                        note("cold-startup-root-observed","exact-issued-root-hidden;persisted-before-unhide",&duty,path.instanceId);
+                    else {
+                        note("cold-startup-root-observation-not-persisted",session->error().reason.c_str(),&duty,path.instanceId);
+                        if(bootConfigOnly)return false; // the normal owner can retry; do not lose the observed root
+                    }
+                }
+                if(!validScope() || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())return false;
                 // A lost CLI ACK is handled by the actual readback, never by
                 // repeating a device cycle or asserting external visibility.
                 (void)msiNativeForegroundVisibility(U2W(path.instanceId),false);
             }
             if(!validScope() || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent() ||
-                !msiNativeForegroundSnapshot(snapshot)||!snapshot.valid ||
-                hidHideContainsPath(snapshot.hidden,path.instanceId)){
+                ((!bootConfigOnly || wasHidden) && !readHidden()) || stillHidden(path.instanceId)){
                 note("cold-return-deferred","owned-path-readback-not-returned",&duty,path.instanceId,migration);return false;
             }
         }
@@ -199,9 +297,116 @@ static bool inputHostNativeVisibilityColdReturnLocked(const char* reason){
             !session->settleVisibilityPath(session->record()->revision,duty.transactionId,path.instanceId))return false;
         note("cold-path-returned",reason,&duty,path.instanceId,migration);
     }
-    if(!session->completeVisibility(session->record()->revision,duty.transactionId))return false;
-    pending=false;note("cold-config-returned",reason,&duty,{},migration);return true;
+    return completeConfig(false);
+}
+}
+static bool inputHostNativeVisibilityColdReturnLocked(const char* reason,bool allowStartupRefresh,bool continueStartup,
+        uint64_t settledStartupOffTicket){
+    return ymcc::inputHost::nativeVisibilityReturn::returnColdLocked(reason,allowStartupRefresh,continueStartup,
+        settledStartupOffTicket,nullptr);
 }
 static bool inputHostNativeVisibilityHistoryPending(){
     return ymcc::inputHost::nativeVisibilityReturn::pending;
+}
+
+struct InputHostBootConfigAttempt {
+    std::uint64_t intent,power,suspend,until;
+    bool warmupTried=false;
+};
+// Both passes belong to the same capture lifecycle worker.
+static thread_local std::optional<InputHostBootConfigAttempt> g_inputHostBootConfigRetry;
+
+// A null result means there is no work eligible for another configuration-only pass.
+static const char* inputHostTryReturnBootConfiguration(const InputHostBootConfigAttempt& attempt,const char* phase){
+    namespace visibility=ymcc::inputHost::nativeVisibilityReturn;
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    const auto sameBootScope=[&]{return currentPowerGeneration()==attempt.power &&
+        g_sharedPowerSuspendSerial.load(std::memory_order_acquire)==attempt.suspend &&
+        g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)==attempt.intent &&
+        inputHostStartProtectionNow()<attempt.until;};
+    if(!sameBootScope())return nullptr;
+    std::unique_lock<InputHostMutex> host(g_inputHostMx,std::try_to_lock);
+    if(!host.owns_lock())return "host-owner-busy";
+    std::unique_lock lease(g_msiNativeForegroundMx,std::try_to_lock);
+    if(!lease.owns_lock())return "native-owner-busy";
+    const visibility::Context context{attempt.power,attempt.intent,
+        g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId,"disabled",attempt.suspend};
+    const auto current=[&]{return sameBootScope() && !g_realStickTest.virtualTargetEnabled &&
+        visibility::current(context,true) && sgVirtualWriterAllowedNow();};
+    if(!current())return nullptr;
+    auto& deadline=g_inputHostSwitchRecoveryStartDeadline;
+    if(deadline)return "another-return-deadline"; // never replace it
+    struct ResetDeadline { std::uint64_t& value; ~ResetDeadline(){value=0;} } reset{deadline};
+    deadline=(std::min)(inputHostStartProtectionNow()+1500,attempt.until);
+    if(!visibility::returnColdLocked(phase,false,false,0,&context))return "native-config-not-verified";
+    if(!current())return "configuration-scope-deferred";
+    if(!open())return "hosted-record-unavailable";
+    const auto* loaded=state.session->record();
+    if(!loaded || loaded->machineBinding.rfind("windows-machine-guid:",0)!=0)return nullptr;
+    const auto obligations=loaded->obligations; // marking an observed root replaces the Session record
+    ColdEnvironment evidence{};
+    for(const auto& group:obligations){
+        if(group.origin.cliWriterProtocol!=1 || group.targetMayExist || group.origin.physicalRoot.empty())continue;
+        if(std::none_of(group.paths.begin(),group.paths.end(),[](const auto& path){
+            return path.stage==duty::DispatchStage::HideMayHaveIssued;
+        }))continue;
+        const auto writerCurrent=[&]{return current() && evidence.writersQuiet() && current();};
+        if(!writerCurrent())return "physical-writer-busy";
+        if(!evidence.nativeDead(group.origin.parent) || !evidence.hostDead(group.origin.host))continue;
+        std::vector<std::string> hidden;
+        if(!writerCurrent() || !inputHostTargetReturnColdHidden(hidden))return "visibility-read-deferred";
+        for(const auto& path:group.paths){
+            if(path.stage!=duty::DispatchStage::HideMayHaveIssued || !duty::coldExecution::containsPath(hidden,path.instanceId))continue;
+            if(!writerCurrent())return "physical-writer-busy";
+            if(nativeForegroundRootCandidate(group.origin.physicalRoot) &&
+                duty::detail::fold(path.instanceId)==duty::detail::fold(group.origin.physicalRoot) &&
+                !state.session->markMayHaveIssued(state.session->record()->revision,group.origin,path.instanceId)){
+                visibility::note("cold-startup-root-observation-not-persisted",state.session->error().reason.c_str(),nullptr,path.instanceId);
+                continue;
+            }
+            if(!writerCurrent())return "physical-writer-busy";
+            (void)msiNativeForegroundVisibility(U2W(path.instanceId),false);
+            const bool readback=current() && inputHostTargetReturnColdHidden(hidden);
+            const bool returned=readback&&!duty::coldExecution::containsPath(hidden,path.instanceId);
+            try{appendNativeLifecycleLog("input-host-boot-config-return",{
+                {"transactionId",group.origin.transactionId},{"sourceRoot",group.origin.physicalRoot},
+                {"pathInstanceId",path.instanceId},{"authority","local-write-ahead-hide"},{"phase",phase},
+                {"readbackSucceeded",readback},{"ownedKeyReturned",returned},{"powerGeneration",attempt.power},
+                {"configurationOnly",true},{"externalInputVerified",false}});}catch(...){}
+            if(!returned)return "owned-key-return-unverified";
+        }
+    }
+    return nullptr;
+}
+
+static void inputHostReturnBootConfiguration(std::uint64_t savedIntent){
+    g_inputHostBootConfigRetry.reset();
+    const InputHostBootConfigAttempt attempt{savedIntent,currentPowerGeneration(),
+        g_sharedPowerSuspendSerial.load(std::memory_order_acquire),inputHostStartProtectionNow()+8000};
+    const auto* deferred=inputHostTryReturnBootConfiguration(attempt,"boot-config-before-warmup");
+    if(!deferred)return;
+    g_inputHostBootConfigRetry=attempt;
+    try{appendNativeLifecycleLog("input-host-boot-config-return",{{"phase","boot-config-deferred"},
+        {"reason",deferred},{"powerGeneration",attempt.power},{"configurationOnly",true},
+        {"externalInputVerified",false}});}catch(...){}
+}
+
+static bool inputHostBootConfigurationRetryPending(){
+    return g_inputHostBootConfigRetry && !g_inputHostBootConfigRetry->warmupTried;
+}
+static void inputHostRetryBootConfiguration(bool duringWarmup){
+    if(duringWarmup && !inputHostBootConfigurationRetryPending())return;
+    auto attempt=g_inputHostBootConfigRetry;
+    g_inputHostBootConfigRetry.reset();
+    if(!attempt)return;
+    const auto* phase=duringWarmup?"boot-config-warmup-retry":"boot-config-lifecycle-retry";
+    const auto* deferred=inputHostTryReturnBootConfiguration(*attempt,phase);
+    if(!deferred)return;
+    if(duringWarmup && inputHostStartProtectionNow()<attempt->until){
+        attempt->warmupTried=true;
+        g_inputHostBootConfigRetry=*attempt; // existing startup work gets the last try
+    }
+    try{appendNativeLifecycleLog("input-host-boot-config-return",{{"phase",phase},{"reason",deferred},
+        {"retryPending",g_inputHostBootConfigRetry.has_value()},{"powerGeneration",attempt->power},
+        {"configurationOnly",true},{"externalInputVerified",false}});}catch(...){}
 }

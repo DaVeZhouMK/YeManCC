@@ -1,9 +1,16 @@
 """Compare the four extracted-directory consumers on physical and aliased tails."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
-import tempfile
+import sys
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fixtures.sleep_residency.output_scope import bind_output_environment, fixture_temporary_directory
 
 
 def main():
@@ -26,8 +33,10 @@ def main():
                    dict(selectedMain=True, interfacePath='sample', vendorId=3504, productId=6402, hidUsagePage=1, hidUsage=5)]),
                dict(event='hidhide.msi-source-shadow', interfacePath='sample', recordUsbInstance='fixture'),
                dict(event='hidhide.visibility-snapshot', targetInventory=[dict(interfacePath='sample', vid=3504, pid=6402, usagePage=1, usage=5)])]
-    with tempfile.TemporaryDirectory() as tmp:
+    with fixture_temporary_directory(repo, prefix='ymcc-steam-tail-fallback-') as tmp:
         top = Path(tmp)
+        env = os.environ.copy()
+        bind_output_environment(top, env)
         root = top / 'input'
         (root / 'steam/logs').mkdir(parents=True)
         (root / claim['canonical']).write_bytes(canonical)
@@ -41,7 +50,7 @@ def main():
         physical.write_bytes(tail)
 
         def run(args):
-            return subprocess.check_output(['node', *args], cwd=repo)
+            return subprocess.check_output(['node', *args], cwd=repo, env=env)
 
         def reports():
             result = []
@@ -63,7 +72,7 @@ def main():
         assert 'steam-controller.log' in json.dumps(before[3])
         receipt.write_text(json.dumps({'steamControllerTailSuffix': dict(claim, sha256='0'*64)}))
         helper = "require('./tools/steam_controller_tail_fallback.cjs').readControllerTailFallback(process.argv[1])"
-        failure = subprocess.run(['node', '-e', helper, str(root)], cwd=repo, capture_output=True)
+        failure = subprocess.run(['node', '-e', helper, str(root)], cwd=repo, env=env, capture_output=True)
         assert failure.returncode != 0 and b'does not match the retained bytes' in failure.stderr
         receipt.write_text('{}')
         run(['-e', "if (("+helper+") !== null) process.exit(1)", str(root)])

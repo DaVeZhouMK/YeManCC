@@ -102,6 +102,7 @@ static json steamLiveRequest(DWORD account,json request,const std::function<bool
  ++liveMutations;applySetOwner=bool(currentOwner);if(applyLivePersist)disk[file]=ymcc::steamdeck::replaceSensitivity(disk[file],request.at("percent").get<int>());applySetReturned=true;return {{"ok",true},{"percent",request.at("percent")},{"saved",true}};
 }
 //__PRODUCTION_RUNTIME__
+static json steamDeckMouseSet(const json& args){return steamDeckMouseSet(args,sdmCaptureRequestPower(args));}
 static const std::wstring path=L"S:\\Steam\\steamapps\\common\\Steam Controller Configs\\42\\config\\413080\\controller_neptune.vdf";
 static const std::wstring selection=L"S:\\Steam\\steamapps\\common\\Steam Controller Configs\\42\\config\\configset_controller_neptune.vdf";
 static const std::string fixture=R"VDF("controller_mappings" { "controller_type" "controller_neptune" "group" { "id" "77" "mode" "joystick_mouse" "settings" { "sensitivity" "145" } } "preset" { "id" "0" "name" "Default" "group_source_bindings" { "77" "right_joystick active" } } })VDF";

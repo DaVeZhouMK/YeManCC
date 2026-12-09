@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -28,6 +29,9 @@ static HWND fixtureCarrierForeground(){return fakeCarrierForeground?summonForegr
 #include "sleep_power_observation.h"
 #include "touch_haptic_dispatch.h"
 #include "fan_physical_wake.h"
+#include "game_overlay_route.h"
+#include "monitor_identity.h"
+#include "native_foreground_source_policy.h"
 #undef RemoveWindowSubclass
 using json=nlohmann::json;
 static ymcc::gameoverlay::Carrier g_gameOverlay;
@@ -65,10 +69,21 @@ static ymcc::editorwidth::Session g_controllerEditorWidth;
 static int g_baseW=580,g_baseH=780;
 static bool windowPlacementIsLeft(){return false;}
 #include "editor-width-consumers.inc"
-struct ReturnPort{void invalidate(){}void begin(std::uint64_t,ULONGLONG){}void end(std::uint64_t,ULONGLONG){}};static ReturnPort g_gameOverlayReturn;
+static ymcc::radial::ReleaseGate g_gameOverlayReturn;
 static std::atomic<std::shared_ptr<const ymcc::gameoverlay::Binding>> g_gameOverlayReturning;
-struct FocusTargetSnapshot{HWND hwnd=nullptr;DWORD pid=0;bool valid=false;};
+struct FocusTargetSnapshot{
+ HWND hwnd=nullptr;DWORD pid=0;bool valid=false;
+ ULONGLONG processCreated=0;std::wstring path,className;bool fullscreen=false;
+};
 static ULONGLONG summonTick=100;
+static std::uint64_t g_summonGeneration=0;
+static std::atomic<std::uint64_t> g_summonRegistrationGeneration=0;
+static std::atomic<bool> g_inputReady{false};
+static std::atomic<bool> g_controllerFrontendIsolationEnabled{true},g_inputCaptureStop{false},
+ g_inputHostPowerAdmissionRevoked{false},g_inputHostFaultHoldsStart{false};
+static std::atomic<std::uint64_t> g_msiMainSourceRevision{1},g_xinputTopologyEpoch{1};
+static std::uint64_t inputHostEpochToken(){return 1;}
+static bool useProductionOverlayRoute=false;
 static long long g_nativeKeyboardShortcutRevision=1;
 static bool g_mainWindowWasMaximized=false;
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out);
@@ -79,12 +94,21 @@ static void appendNativeLifecycleLog(const char* event,const json& data){
  if(std::string_view(event)=="game-overlay-surface"&&data.value("phase","")=="hide-request"&&!g_gameOverlay.active()&&!g_gameOverlayPanel.ready())dismissReceipt=data;
 }
 static bool radialHasInputOwner(){return false;}static bool customSteamLibraryInputSuppressed(){return false;}
-static bool focusTargetIdentityMatches(const FocusTargetSnapshot&,DWORD){return true;}
-static std::uint64_t currentPowerGeneration(){return 1;}
-static bool gameOverlayBindingCurrent(const ymcc::gameoverlay::Binding& b){return ymcc::presentationpower::current(&readSharedSystemPower,b.sharedPower,b.originalUiInput&&g_gameOverlay.inputReady());}
+static ULONGLONG fixtureBirth=10;
+static bool focusQueryProcessIdentity(DWORD pid,std::wstring*,ULONGLONG* birth){
+ if(pid!=GetCurrentProcessId()||!birth)return false;*birth=fixtureBirth;return true;
+}
+static bool focusTargetIdentityMatches(const FocusTargetSnapshot& target,DWORD pid){
+ if(!useProductionOverlayRoute)return true;
+ ULONGLONG birth=0;return focusQueryProcessIdentity(pid,nullptr,&birth)&&birth==target.processCreated;
+}
+static std::uint64_t currentPowerGeneration(){return sharedPower.generation;}
+static bool focusMainWindowIsForeground();
 static void desktopMousePresentationChanged() noexcept {} // Desktop mouse policy is outside this fixture.
 static std::mutex g_virtualOutputObservationMx;
 static struct {std::uint64_t hostEpoch=0;int verdict=0;} g_virtualOutputSuppression;
+struct FocusPlan{const char* virtualUiPersona="";bool steamDeckTarget=false,ps5Target=false,msiTarget=false;};
+static struct {bool enabled=true,virtualTargetEnabled=false;} g_realStickTest;
 #define GetForegroundWindow() summonForeground
 #include "overlay-input-consumer.inc"
 #undef GetForegroundWindow
@@ -133,14 +157,17 @@ static void keyFeedbackPresentation(bool visible,const ymcc::sleeppower::SharedP
 #include "surface-consumers.inc"
 #undef DestroyWindow
 enum class GameOverlayAttempt{Ordinary,Begun,Refused};
-static std::uint64_t g_summonGeneration=0;static std::atomic<std::uint64_t> g_summonRegistrationGeneration=0;
 static std::atomic<std::uint64_t> g_quickGamePresentation=1;
 static std::uint64_t quickPresentationAtIsolation=0;
 static std::atomic<bool> g_focusIsolationGameOpen=false;static FocusTargetSnapshot g_pendingSummonTarget;
 static unsigned registrationCalls=0,ordinaryShows=0;static bool refuseRoute=false,ordinaryRoute=false;
 static DWORD pausedFixturePid=0;
 static bool focusTargetHasPauseMarker(DWORD pid){return pausedFixturePid&&pid==pausedFixturePid;}
-static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize){if(ordinaryRoute||(pausedFixturePid&&!target.valid))return GameOverlayAttempt::Ordinary;return !refuseRoute&&gameOverlaySurfaceShow(target,[]{ymcc::gameoverlay::Binding b;b.globalProbe=true;b.originalUiInput=true;b.power=1;return b;}(),false,{},maximize)?GameOverlayAttempt::Begun:GameOverlayAttempt::Refused;}
+static ymcc::gameoverlay::Binding binding(){
+ ymcc::gameoverlay::Binding b;b.globalProbe=true;b.originalUiInput=true;b.power=currentPowerGeneration();
+ if(!g_summonRegistrationGeneration.load())g_summonRegistrationGeneration=++g_summonGeneration;
+ b.originalUiToken=g_summonRegistrationGeneration.load();return b;
+}
 static void focusShortcutInputEvidence(const char*,std::uint64_t,bool){}
 static std::atomic<bool> g_focusIsolationPrepared=false;
 static std::atomic<ULONGLONG> g_focusLightProofNotBefore=0;
@@ -149,7 +176,7 @@ static std::pair<std::uint64_t,std::uint64_t> g_focusSessionPowerPeriod;
 static unsigned focusPowerReturns=0;
 static void focusPrepareIsolationBeforeShow(){quickPresentationAtIsolation=g_quickGamePresentation.load();g_focusIsolationPrepared=true;g_focusIsolationPowerPeriod={sharedPower.generation,sharedPower.suspendSerial};}
 static void focusEndIsolationOnUi(){g_focusIsolationPrepared=false;}
-static void focusClearSession(){++focusPowerReturns;g_focusSession={};g_focusSessionPowerPeriod={};g_gameOverlay.end("controller-focus-return");}
+static void focusClearSession(){++focusPowerReturns;g_focusSession={};g_focusSessionPowerPeriod={};g_gameOverlay.end("controller-focus-return");if(useProductionOverlayRoute)g_summonRegistrationGeneration=0;}
 static bool focusLosslessSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool taskViewSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static std::uint64_t g_focusSessionSequence=0;
@@ -177,9 +204,41 @@ static LRESULT dispatchOverlaySysCommand(HWND h,WPARAM w){
     return 1;
 }
 static bool focusLightNoGameQualified(ULONGLONG){return false;}static bool focusLightIsolationCurrent(){return true;}
-static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,std::uint64_t generation){return{{"generation",generation}};}
-static void queueSummonGameRegistration(const FocusTargetSnapshot&,std::uint64_t){++registrationCalls;}
-static void bringToFront(HWND h,bool maximize){++ordinaryShows;ShowWindow(h,maximize?SW_MAXIMIZE:SW_SHOWNOACTIVATE);g_ctrl->put_IsVisible(TRUE);}
+static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,std::uint64_t generation,const ymcc::sleeppower::SharedPowerV1&){return{{"generation",generation}};}
+static void queueSummonGameRegistration(const FocusTargetSnapshot&,std::uint64_t,const ymcc::sleeppower::SharedPowerV1&){++registrationCalls;}
+static void bringToFront(HWND h,bool maximize,bool outsideSteamFse,const std::function<bool()>* current=nullptr,bool* committed=nullptr){if(current&&!(*current)())return;if(outsideSteamFse)throw std::logic_error("unselected ROG FSE show");if(committed)*committed=true;++ordinaryShows;ShowWindow(h,maximize?SW_MAXIMIZE:SW_SHOWNOACTIVATE);g_ctrl->put_IsVisible(TRUE);}
+static bool gameOverlayEnabled(){return true;}
+static std::string fixtureManufacturer,fixtureBoard;
+static auto nativeForegroundProfile(){return ymcc::nativeForeground::machineProfile(fixtureManufacturer,fixtureBoard);}
+namespace ymcc::bootmode {
+static struct {bool activeKnown=false,active=false;} fixturePlatform;
+static auto readPlatform(){return fixturePlatform;}
+}
+static HRESULT fixtureQueryUserNotificationState(QUERY_USER_NOTIFICATION_STATE* state){*state=QUNS_ACCEPTS_NOTIFICATIONS;return S_OK;}
+static bool fixtureSteamLightExcluded=false;
+static bool focusPrepareSummonSession(std::uint64_t* ticket,bool excludeSteamLight){
+ if(!ymcc::presentationpower::ready(sharedPower))return false;
+ fixtureSteamLightExcluded=excludeSteamLight;*ticket=1;g_focusSession.active=true;return true;
+}
+static unsigned fixtureNativeEdges=0;
+static bool fixtureLastIsolationRequest=false;
+static void msiNativeForegroundUiEvent(bool,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr,
+ std::uint64_t=0,std::uint64_t=0){++fixtureNativeEdges;fixtureLastIsolationRequest=gamepadUiOutputIsolationEligible();}
+static void desktopMouseSummonHidden(std::uint64_t,HWND){}
+static void steamLightGamepadUiChanged(){}
+#define SHQueryUserNotificationState fixtureQueryUserNotificationState
+#define GetForegroundWindow() summonForeground
+#define gameOverlayTryBegin productionGameOverlayTryBegin
+#include "overlay-route-consumers.inc"
+#undef gameOverlayTryBegin
+#undef GetForegroundWindow
+#undef SHQueryUserNotificationState
+static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize,bool& rogFse,const std::function<bool()>* current=nullptr){
+ if(useProductionOverlayRoute)return productionGameOverlayTryBegin(target,maximize,rogFse,current);
+ rogFse=false;
+ if(ordinaryRoute||(pausedFixturePid&&!target.valid))return GameOverlayAttempt::Ordinary;
+ return !refuseRoute&&gameOverlaySurfaceShow(target,binding(),false,{},maximize,current)?GameOverlayAttempt::Begun:GameOverlayAttempt::Refused;
+}
 #define GetForegroundWindow() summonForeground
 #define GetTickCount64() summonTick
 #include "summon-consumer.inc"
@@ -192,7 +251,6 @@ static const char* powerLifecycleName(PowerLifecycle value){
     switch(value){case PowerLifecycle::Ready:return "Ready";case PowerLifecycle::Suspending:return "Suspending";
     case PowerLifecycle::Suspended:return "Suspended";default:return "Resuming";}
 }
-static std::atomic<bool> g_inputReady{false};
 static std::atomic<bool> g_sharedPowerProjectionPending=false,g_sensorSuspendCallbackActive=false;
 static std::atomic<bool> g_ayaLightingProjectionRecheck=false;
 static std::atomic<bool> g_sleepPowerRedeliveryArmed=false;
@@ -206,6 +264,27 @@ static void sharedPowerProjectionConsumerFailed(const char*,const ymcc::sleeppow
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value){value=sharedPower;return ymcc::sleeppower::powerAdmitted(value);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& value){return ymcc::sleeppower::powerAdmitted(sharedPower)&&ymcc::sleeppower::samePowerRevocation(value,sharedPower);}
 struct MonitorPort{unsigned deliveries=0;void sharedPowerChanged(){++deliveries;}};static MonitorPort g_desktopMonitorHud,g_monitorNoticeCarrier;
+// The private desktop owns neither the monitor HUD control nor radial touch observers.
+struct InactivePowerPort{bool current()const{return false;}};
+static const InactivePowerPort* g_monitorHudPulsePower=nullptr;
+static struct {std::string nonce;} g_monitorControlLease;
+static void monitorHudPulseRetire(){throw std::logic_error("unselected HUD pulse retirement");}
+static bool monitorControlCurrent(){throw std::logic_error("unselected monitor control lease");}
+static void monitorControlClose(){throw std::logic_error("unselected monitor control close");}
+namespace ymcc::monitorgamepad {struct PowerScope{std::uint64_t generation=0,suspend=0,notification=0;};}
+static struct {
+ bool enabled()const{return false;}
+ void reconcilePower(HWND,ymcc::monitorgamepad::PowerScope,void(*)(),std::uint64_t){throw std::logic_error("unselected gamepad status reconcile");}
+ void sharedPowerChanged(const ymcc::monitorgamepad::PowerScope&){throw std::logic_error("unselected gamepad status overlay");}
+} g_gamepadStatusOverlay;
+static void seedGamepadStatusFrame(){throw std::logic_error("unselected gamepad status seed");}
+static void retireRevokedPendingChildWindows(){}
+static const InactivePowerPort* g_radialTouchObserverPower=nullptr;
+static bool radialTouchObserversCurrent(){throw std::logic_error("unselected radial touch observer");}
+static bool radialRetireTouchObservers(){throw std::logic_error("unselected radial touch retirement");}
+static json radialTouchSourceStatus(){throw std::logic_error("unselected radial touch status");}
+static std::atomic<std::uint64_t> g_radialReadyDocument{0};
+static std::uint64_t g_radialDocumentSerial=0;
 static std::mutex g_nativeMonitorMx;struct MonitorCvPort{unsigned notifications=0;void notify_all(){++notifications;}};static MonitorCvPort g_nativeMonitorCv;
 static std::atomic<bool> g_nativeMonitorPowerWaiting{false};
 static void monitorSnapshotInvalidate(){++monitorInvalidations;}
@@ -232,7 +311,7 @@ static bool fanHostPhysicalWakeCurrent(){return false;}
 static FanReadyDelivery fanHostPublishPhysicalWake(std::uint64_t,bool){return FanReadyDelivery::Idle;}
 // This fixture owns no Fan Host and never admits a physical wake.
 static ymcc::fan_wake::Observation g_fanPhysicalWake;
-static std::atomic<unsigned long long> g_sgLatestSleepEntryFileTime{0};
+static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept{return 0;}
 static ymcc::sleeppower::Dispatch g_sleepPowerDispatch;
 static bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,unsigned long long,unsigned long long){return false;}
 static bool fanManualActivityRevision(std::uint64_t&){return false;}
@@ -259,11 +338,10 @@ static json sharedPowerLifecycleSnapshot(){
 #include "public-power-consumers.inc"
 static void publishPowerToActualProjector(){sharedPower.publicationRevision=++g_sharedPowerPublicationRevision;g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(g_hwnd);}
 static void need(bool value,const char* why){if(!value)throw std::runtime_error(why);}
-static ymcc::gameoverlay::Binding binding(){ymcc::gameoverlay::Binding b;b.globalProbe=true;b.originalUiInput=true;b.power=1;return b;}
 static void cleanup(){sharedPower={};sharedPower.generation=1;sharedPower.flags=ymcc::sleeppower::kKnown;removeFailures=destroyFailures=0;g_gameOverlay.end("fixture-cleanup");returnFailures=attachFailures=submitFailures=0;gameOverlaySurfaceRestore();if(g_controllerEditorWidth.active())endControllerEditorWidth(g_controllerEditorWidth.owner);if(failedDestroy&&IsWindow(failedDestroy))DestroyWindow(failedDestroy);failedDestroy=nullptr;g_mainWebViewComposition.enabled=true;g_ctrl=&controller;g_view=&view;}
 #include "game_overlay_surface_render_ready_cases.inc"
 int wmain(int argc,wchar_t** argv){
- if(argc!=2)return 2;json result={{"scope","actual surface and render-ready callback; real owned private-desktop HWNDs, Carrier and DisplayTreeLease; declared COM/panel attachment fault ports; no full renderer or physical input"}};json cases=json::array();bool ok=true;
+ if(argc!=2)return 2;json result={{"scope","actual surface, original overlay route, shared input/output and virtual neutral decisions; real private-desktop HWNDs; controlled OS/power/settings/Host and COM/panel ports; observes native edge requests, not isolation worker execution, renderer or device input"}};json cases=json::array();bool ok=true;
  const auto original=GetThreadDesktop(GetCurrentThreadId());auto name=L"YMCC_SurfaceStorm_"+std::to_wstring(GetCurrentProcessId());auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,DESKTOP_CREATEWINDOW|DESKTOP_READOBJECTS|DESKTOP_WRITEOBJECTS,nullptr);if(!desktop||!SetThreadDesktop(desktop))return 3;
  WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpfnWndProc=DefWindowProcW;cls.lpszClassName=L"YMCC_SurfaceStorm_Original";RegisterClassW(&cls);
  g_hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,cls.lpszClassName,L"",WS_POPUP,0,0,500,600,nullptr,nullptr,cls.hInstance,nullptr);
@@ -283,6 +361,18 @@ int wmain(int argc,wchar_t** argv){
  });
  test("first-unknown-monitor-projection-is-delivered-once",[]{sharedPower.flags=0;const auto monitor=g_desktopMonitorHud.deliveries,notice=g_monitorNoticeCarrier.deliveries;monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"initial UNKNOWN still reaches existing owners");monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"unchanged UNKNOWN is not replayed");});
  test("96-setup-show-hide-return-cycles",[]{for(unsigned i=0;i<96;++i){need(gameOverlaySurfaceShow({},binding(),false),"show");need(g_gameOverlay.active()&&GetParent(child)==g_gameOverlaySurface,"same controller child borrowed");g_gameOverlay.end("normal-close");need(!g_gameOverlaySurface&&!g_gameOverlaySurfaceAttached&&GetParent(child)==g_hwnd&&IsWindowEnabled(child),"full return");}});
+ test("setup-revoke-after-retarget-restores-without-showing",[]{
+  bool revoked=false,shown=false;
+  const std::function<bool()> current=[&]{if(g_gameOverlaySurfaceAttached&&!revoked){shown=IsWindowVisible(g_gameOverlaySurface)!=FALSE;sharedPower.flags|=ymcc::sleeppower::kNotificationPending;revoked=true;}return true;};
+  need(!gameOverlaySurfaceShow({},binding(),false,{},false,&current)&&revoked&&!shown,"revocation after retarget must stop before showing");
+  need(!g_gameOverlay.active()&&!g_gameOverlaySurface&&GetParent(child)==g_hwnd,"borrowed child restored");
+ });
+ test("carrier-revoke-before-show-releases-once",[]{
+  bool revoked=false,shown=false;unsigned releases=0;
+  const std::function<bool()> current=[&]{if(g_gameOverlay.active()&&!revoked){shown=IsWindowVisible(g_gameOverlaySurface)!=FALSE;sharedPower.flags|=ymcc::sleeppower::kNotificationPending;revoked=true;}return true;};
+  need(!gameOverlaySurfaceShow({},binding(),false,[&]{++releases;},false,&current)&&revoked&&!shown,"published setup must still reject before show");
+  need(releases==1&&!g_gameOverlay.active()&&!g_gameOverlaySurface&&GetParent(child)==g_hwnd,"retire partial ownership once");
+ });
  test("foreground-veto-rechecks-the-bound-session",[]{
   struct ForegroundReset{~ForegroundReset(){fakeCarrierForeground=false;summonForeground=nullptr;}} reset;
   fakeCarrierForeground=true;summonForeground=g_hwnd;
@@ -555,6 +645,72 @@ int wmain(int argc,wchar_t** argv){
   need(!g_gameOverlay.active()&&!g_gameOverlaySurface,"ordinary window close still returns presentation");
  });
  runReadinessCases(test);
+ using Profile=ymcc::nativeForeground::Profile;
+ struct Model{const char* name;const char* manufacturer;const char* board;Profile profile;};
+ const Model models[]={
+  {"Win5","GPD","G1618-05",Profile::Gpd},
+  {"ROG-Ally-X","ASUSTEK COMPUTER INC.","RC72LA",Profile::Rog},
+  {"Xbox-ROG-Ally-X","ASUSTEK COMPUTER INC.","RC73XA",Profile::Rog},
+  {"OneXPlayer","ONE-NETBOOK TECHNOLOGY CO., LTD.","ONEXPLAYER X2",Profile::Unsupported},
+ };
+ for(const auto& model:models)for(const bool fse:{false,true})for(const char* persona:{"disabled","steamdeck","dualsense-edge","elite"}){
+  const auto name=std::string("production-overlay/")+model.name+(fse?"/Xbox-FSE/":"/ordinary/")+persona;
+  test(name.c_str(),[&]{
+   struct Reset {
+    ~Reset(){g_gameOverlay.end("matrix-cleanup");fakeCarrierForeground=false;summonForeground=nullptr;
+     useProductionOverlayRoute=false;g_realStickTest.virtualTargetEnabled=false;g_controllerFrontendIsolationEnabled=true;}
+   } reset;
+   useProductionOverlayRoute=true;fakeCarrierForeground=true;
+   fixtureManufacturer=model.manufacturer;fixtureBoard=model.board;
+   ymcc::bootmode::fixturePlatform={true,fse};
+   need(nativeForegroundProfile()==model.profile,"fixture board reaches the expected production profile");
+   const auto targetWindow=CreateWindowExW(WS_EX_NOACTIVATE,cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,
+     10,10,320,240,nullptr,nullptr,cls.hInstance,nullptr);
+   struct Window{HWND window;~Window(){if(window)DestroyWindow(window);}} owned{targetWindow};
+   need(targetWindow!=nullptr,"create owned game root on the private desktop");
+   summonForeground=targetWindow;
+   const FocusTargetSnapshot target{targetWindow,GetCurrentProcessId(),true,fixtureBirth,L"C:\\Fixture\\Game.exe",L"FixtureGame",false};
+   const bool virtualOn=std::string_view(persona)!="disabled";
+   const FocusPlan plan{virtualOn?persona:"",std::string_view(persona)=="steamdeck",std::string_view(persona)=="dualsense-edge",false};
+   g_realStickTest.virtualTargetEnabled=virtualOn;
+   need(!gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan),"hidden UI never requests isolation before the summon");
+   const auto edges=fixtureNativeEdges;
+   need(nativeYmccShortcutSummon(target),"accepted production summon");
+   const auto session=g_gameOverlay.snapshot();
+   need(session&&session->originalUiInput&&session->globalProbe!=fse&&session->target==targetWindow&&
+    session->originalUiToken==g_summonGeneration&&session->originalUiToken!=0,"ordinary and FSE route binding must retain its exact session and target");
+   need(fixtureSteamLightExcluded==(fse&&model.profile==Profile::Rog),"only the exact non-Steam ROG FSE target excludes Steam light preparation");
+   need(fixtureNativeEdges==edges+1&&fixtureLastIsolationRequest,"show publishes the current ordinary isolation request once");
+   need(gamepadUiInputEligible()&&gamepadUiOutputIsolationEligible()&&selectedVirtualUiNeutral(plan)==virtualOn,
+    "current UI owns navigation; only the selected virtual output requests neutrality");
+   g_controllerFrontendIsolationEnabled=false;
+   need(gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan),
+    "disabling ordinary isolation must leave navigation working without output takeover");
+   g_controllerFrontendIsolationEnabled=true;
+   if(fse){
+    summonForeground=nullptr;
+    need(!gamepadUiInputEligible()&&g_gameOverlay.snapshot()==session,"unknown foreground denies navigation without inline retirement");
+    summonForeground=child;
+    need(!gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan),"wrong foreground cannot receive navigation or retain output isolation");
+    summonForeground=targetWindow;
+    SendMessageW(session->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(session->session),0);
+    need(g_gameOverlay.snapshot()==session&&gamepadUiOutputIsolationEligible(),"queued recheck cannot retire a recovered current target");
+   }
+   need(nativeYmccShortcutSummon(target)&&fixtureNativeEdges==edges+2&&!fixtureLastIsolationRequest,
+    "same shortcut close must publish one return request for the retired presentation");
+   need(!g_gameOverlay.active()&&!g_focusSession.active&&!g_focusIsolationPrepared.load()&&GetParent(child)==g_hwnd&&
+    !gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan),"close restores the browser and drops its input and output claims");
+   auto stale=target;--stale.processCreated;
+   need(!nativeYmccShortcutSummon(stale)&&!g_gameOverlay.active()&&fixtureNativeEdges==edges+2,
+    "stale captured process identity cannot present or send an isolation request");
+   need(nativeYmccShortcutSummon(target)&&g_gameOverlay.active(),"current target can reopen after stale refusal");
+   ++sharedPower.suspendSerial;
+   need(!gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan),
+    "old presentation loses all isolation claims after a coalesced suspend in the same generation");
+   g_gameOverlay.sharedPowerChanged(sharedPower);
+   need(!g_gameOverlay.active()&&GetParent(child)==g_hwnd,"current power consumer retires rather than replaying the invalidated presentation");
+  });
+ }
  test("controller-close-releases-retained-hidden-owner",[]{need(gameOverlaySurfaceShow({},binding(),false),"show");returnFailures=2;g_gameOverlay.end("close-fault");const auto old=g_gameOverlaySurface;g_mainWebViewComposition.enabled=false;g_ctrl=nullptr;g_view=nullptr;gameOverlaySurfaceControllerClosed();need(!g_gameOverlaySurface&&!g_gameOverlaySurfaceAttached&&!IsWindow(old),"closed controller permits final hidden owner destruction");child=nullptr;});
  cleanup();if(g_gameOverlaySurface&&IsWindow(g_gameOverlaySurface))DestroyWindow(g_gameOverlaySurface);g_gameOverlaySurface=nullptr;if(g_hwnd)DestroyWindow(g_hwnd);g_hwnd=nullptr;
  result["cases"]=cases;result["hooksAfterClose"]=g_gameOverlay.ownedHookCount();const bool restored=SetThreadDesktop(original)!=FALSE,closed=CloseDesktop(desktop)!=FALSE;result["privateDesktopClosed"]=closed;result["pass"]=ok&&restored&&closed&&!g_gameOverlay.ownedHookCount();

@@ -28,6 +28,10 @@ import time
 import argparse
 import shutil
 
+sys.path.insert(0, str(ROOT / "tools"))
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
+
 LEDGER_MODE = "--ledger-storm" in sys.argv
 LEDGER_PINS = []
 LEDGER_CASES = []
@@ -194,8 +198,15 @@ def ledger_extract(source, out, ports):
 
 
 if LEDGER_MODE:
-    LEDGER_OUT = Path(os.environ["YMCC_OPTI_LEDGER_OUT"]).resolve()
-    LEDGER_OUT.mkdir(parents=True, exist_ok=False)
+    parser = argparse.ArgumentParser()
+    raw_output = os.environ.get("YMCC_OPTI_LEDGER_OUT")
+    if not raw_output:
+        parser.error("--ledger-storm requires YMCC_OPTI_LEDGER_OUT")
+    LEDGER_OUT = checked_output(parser, project_workspace(ROOT), raw_output)
+    try:
+        LEDGER_OUT.mkdir(parents=True, exist_ok=False)
+    except OSError as error:
+        parser.error(f"cannot reserve new ledger output directory: {error}")
     (LEDGER_OUT / "owned").mkdir()
     LEDGER_PORT = LedgerPorts(LEDGER_OUT / "owned")
     LEDGER_SOURCE = Path(os.environ.get("YMCC_OPTI_LEDGER_SOURCE", ROOT / "PowerControl/pawnio/YeManTdpCtl.py")).resolve()
@@ -242,7 +253,7 @@ class OptiScalerTests(unittest.TestCase):
         if LEDGER_MODE:
             case = LEDGER_OUT / "owned" / ("case-" + str(len(LEDGER_CASES) + 1))
             case.mkdir()
-            self.temp = types.SimpleNamespace(name=str(case), cleanup=lambda: None)
+            self.root = case
             LEDGER_PORT.case = case
             LEDGER_PORT.events = []
             LEDGER_PORT.deny_read = LEDGER_PORT.fail_replace = LEDGER_PORT.silent_replace = LEDGER_PORT.fail_remove = None
@@ -250,8 +261,9 @@ class OptiScalerTests(unittest.TestCase):
             LEDGER_PORT.after_replace = LEDGER_PORT.before_replace = LEDGER_PORT.after_fsync = None
             LEDGER_PORT.environ.update(APPDATA=str(case / "Roaming"), LOCALAPPDATA=str(case / "Local"))
         else:
-            self.temp = tempfile.TemporaryDirectory(prefix="YMCC-opti-test-")
-        self.root = Path(self.temp.name)
+            temp = fixture_temporary_directory(ROOT, prefix="YMCC-opti-test-")
+            self.addCleanup(temp.cleanup)
+            self.root = Path(temp.name)
         self.cache = self.root / "Cache"
         self.backup = self.root / "Backups"
         self.game = self.root / "Game"
@@ -263,6 +275,7 @@ class OptiScalerTests(unittest.TestCase):
                         patch.object(ctl, "OPTI_FSR_412_DX12_SHA256", "")]
         for p in self.patches:
             p.start()
+            self.addCleanup(p.stop)
         self.base = package(self.cache, "0.9.5-pre4")
         # Synthetic DLLs in source-only tests have known bytes, independent of
         # the real release. The compiled fixture uses the production pin.
@@ -272,11 +285,6 @@ class OptiScalerTests(unittest.TestCase):
         self.extra = dll(self.cache / "Extras/FSR_4.1.1b/amd_fidelityfx_upscaler_dx12.dll", b"new-INT8")
         dll(self.cache / "Extras/FSR_4.1.1/amd_fidelityfx_upscaler_dx12.dll", b"old-INT8")
         dll(self.cache / "OptiPatcher/0.41/OptiPatcher.asi")
-
-    def tearDown(self):
-        for p in reversed(self.patches):
-            p.stop()
-        self.temp.cleanup()
 
     def cfg(self):
         return ctl._optiscaler_cfg()
@@ -648,10 +656,12 @@ raise SystemExit(optiscaler_cmd(["install", "unused", "--ymcc-power-event=" + sy
                 own = _winapi.GetCurrentProcess()
                 inherited.append(_winapi.DuplicateHandle(own, handle, own, access, True, 0))
             startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": inherited})
-            proc = subprocess.Popen([sys.executable, "-B", "-c", child,
+            env = os.environ.copy()
+            bind_output_environment(self.root, env)
+            proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", child,
                                      str(ROOT / "PowerControl/pawnio/YeManTdpCtl.py"), *map(str, inherited)],
                                     startupinfo=startup, close_fds=True, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, text=True)
+                                    stderr=subprocess.PIPE, text=True, env=env, cwd=self.root)
             self.assertEqual(_winapi.WaitForSingleObject(ready, 5000), 0)
             _winapi.SetEvent(event)
             out, err = proc.communicate(timeout=7)
@@ -1410,7 +1420,8 @@ ctl._opti_retire_backup(str(active), str(active.parent), lambda: True)
                 marker = self.root / (phase + "-rename.ready")
                 env = dict(os.environ, YMCC_OPTI_LEDGER_OUT=str(self.root / (phase + "-child")),
                            YMCC_OPTI_LEDGER_SOURCE=str(LEDGER_SOURCE))
-                with subprocess.Popen([sys.executable, "-B", "-c", child, str(Path(__file__).resolve()),
+                bind_output_environment(self.root, env)
+                with subprocess.Popen([sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve()),
                                        str(self.root), str(active), phase], cwd=self.root, env=env,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                     deadline = time.monotonic() + 15

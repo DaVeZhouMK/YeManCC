@@ -26,7 +26,12 @@ struct Origin {
     // Immutable producer provenance only; zero is legacy/unknown, never cleanup authority.
     unsigned cliWriterProtocol=0;
 };
-enum class DispatchStage { Reserved, MayHaveIssued };
+// HideMayHaveIssued proves exact write-ahead ownership, not that the root
+// was seen hidden. Keep the original MayHaveIssued refresh semantics on disk.
+enum class DispatchStage { Reserved, HideMayHaveIssued, MayHaveIssued };
+inline bool hasPathDispatchEvidence(DispatchStage stage){
+    return stage==DispatchStage::HideMayHaveIssued || stage==DispatchStage::MayHaveIssued;
+}
 enum class RecordRole { ReturnLedger, PsWitness, PsLegacyFence, EliteWitness };
 enum class EliteReclaimState { None, MayHaveIssued, AcceptedNoRestart };
 struct PathDebt { std::string instanceId; DispatchStage stage=DispatchStage::Reserved; };
@@ -235,12 +240,15 @@ inline bool validRecord(const Record&r,std::string*error=nullptr,RecordRole role
         if(o.eliteCreateProof.has_value()!=eliteOnly||
            (eliteOnly&&(!eliteWitness::targetGroup(o)||!eliteWitness::valid(*o.eliteCreateProof))))
             return detail::fail(error,"elite-witness-record-role-or-binding-invalid");
-        for(const auto&p:o.paths){if(!detail::instance(p.instanceId)||(p.stage!=DispatchStage::Reserved&&p.stage!=DispatchStage::MayHaveIssued)||!paths.insert(detail::fold(p.instanceId)).second||++count>maxPaths)return detail::fail(error,"path-invalid-or-conflicting");}
+        for(const auto&p:o.paths){if(!detail::instance(p.instanceId)||(p.stage!=DispatchStage::Reserved&&!hasPathDispatchEvidence(p.stage))||
+            (p.stage==DispatchStage::HideMayHaveIssued&&(o.origin.cliWriterProtocol!=1||r.machineBinding.rfind("windows-machine-guid:",0)!=0))||
+            !paths.insert(detail::fold(p.instanceId)).second||++count>maxPaths)return detail::fail(error,"path-invalid-or-conflicting");}
     }return true;
 }
 inline bool encode(const Record&r,std::string&out,std::string*error=nullptr,RecordRole role=RecordRole::ReturnLedger){
     try{if(!validRecord(r,error,role))return false;using J=nlohmann::json;J groups=J::array();
-        for(const auto&g:r.obligations){const auto&o=g.origin;J paths=J::array();for(const auto&p:g.paths)paths.push_back({{"instanceId",p.instanceId},{"stage",p.stage==DispatchStage::Reserved?"pre-dispatch-reservation":"may-have-issued"}});
+        for(const auto&g:r.obligations){const auto&o=g.origin;J paths=J::array();for(const auto&p:g.paths)paths.push_back({{"instanceId",p.instanceId},
+            {"stage",p.stage==DispatchStage::Reserved?"pre-dispatch-reservation":p.stage==DispatchStage::HideMayHaveIssued?"hide-may-have-issued":"may-have-issued"}});
             J pin=nullptr;if(g.acceptedPsPin){const auto&p=*g.acceptedPsPin;pin={{"sdkRootInstanceId",p.sdkRootInstanceId},{"hidInstanceIds",p.hidInstanceIds},{"bindingGeneration",p.bindingGeneration}};
                 if(p.installWitness){const auto&w=*p.installWitness;pin["installWitness"]={{"rootFirst",w.rootFirst},{"rootLast",w.rootLast},
                     {"childFirst",w.childFirst},{"childLast",w.childLast},{"rootDriver",w.rootDriver},{"rootInf",w.rootInf},{"childDriver",w.childDriver},{"childInf",w.childInf}};}}
@@ -297,7 +305,9 @@ inline bool decode(std::string_view bytes,Record&out,std::string*error=nullptr,R
             g.origin.transactionId=o.at("transactionId");g.origin.hostInstanceId=o.at("hostInstanceId");g.origin.runId=o.at("runId");g.origin.targetId=o.at("targetId");g.origin.persona=o.at("persona");g.origin.physicalRoot=o.at("physicalRoot");
             if(!detail::uintValue(o.at("epoch"),(std::numeric_limits<std::uint64_t>::max)(),g.origin.epoch)||!v.at("paths").is_array()||v.at("paths").size()>maxPathsPerOrigin)return detail::fail(error,"paths-or-epoch-invalid");
             for(const auto&p:v.at("paths")){if(!detail::keys(p,{"instanceId","stage"})||!p.at("instanceId").is_string()||!p.at("stage").is_string())return detail::fail(error,"path-shape-invalid");const auto stage=p.at("stage").get<std::string>();
-                if(stage!="pre-dispatch-reservation"&&stage!="may-have-issued")return detail::fail(error,"path-stage-invalid");g.paths.push_back({p.at("instanceId"),stage=="may-have-issued"?DispatchStage::MayHaveIssued:DispatchStage::Reserved});}
+                if(stage!="pre-dispatch-reservation"&&stage!="may-have-issued"&&stage!="hide-may-have-issued")return detail::fail(error,"path-stage-invalid");
+                g.paths.push_back({p.at("instanceId"),stage=="may-have-issued"?DispatchStage::MayHaveIssued:
+                    stage=="hide-may-have-issued"?DispatchStage::HideMayHaveIssued:DispatchStage::Reserved});}
             if(v.contains("acceptedPsPin")&&!v.at("acceptedPsPin").is_null()){const auto&p=v.at("acceptedPsPin");if(!detail::keys(p,{"sdkRootInstanceId","hidInstanceIds","bindingGeneration"},{"installWitness"})||!p.at("sdkRootInstanceId").is_string()||!p.at("hidInstanceIds").is_array()||p.at("hidInstanceIds").size()>maxHids)return detail::fail(error,"ps-pin-shape-invalid");
                 AcceptedPsPin pin;pin.sdkRootInstanceId=p.at("sdkRootInstanceId");if(!detail::uintValue(p.at("bindingGeneration"),(std::numeric_limits<std::uint64_t>::max)(),pin.bindingGeneration))return detail::fail(error,"ps-pin-generation-invalid");for(const auto&id:p.at("hidInstanceIds")){if(!id.is_string())return detail::fail(error,"ps-pin-hid-type-invalid");pin.hidInstanceIds.push_back(id);}
                 if(p.contains("installWitness")){const auto&w=p.at("installWitness");
@@ -390,14 +400,20 @@ inline bool reserveTargetCreation(const Record&current,std::uint64_t expected,co
     }
     next.obligations.push_back({origin,{},{},true});if(!detail::bump(next,error)||!validRecord(next,error))return false;candidate=std::move(next);return true;
 }
-struct ReservationProof { bool dispatchBoundaryReached=false, exactPhysicalAncestry=false, absentFromPriorHiddenSet=false; };
+struct ReservationProof {
+    bool dispatchBoundaryReached=false, exactPhysicalAncestry=false, absentFromPriorHiddenSet=false;
+    bool nextOperationIsHide=false;
+};
 // One path only at the actual dispatch boundary, never a preclaimed batch tail.
 inline bool reservePath(const Record&current,std::uint64_t expected,const Origin&origin,const std::string&path,ReservationProof proof,Record&candidate,std::string*error=nullptr){
     if(!revisionMatches(current,expected,error)||!detail::origin(origin)||!detail::instance(path)||!proof.dispatchBoundaryReached||!proof.exactPhysicalAncestry||!proof.absentFromPriorHiddenSet)return detail::fail(error,"reservation-authority-or-revision-invalid");
     Record next=current;Obligation*group=nullptr;
     for(auto&g:next.obligations){if(g.origin.transactionId==origin.transactionId){if(!sameOrigin(g.origin,origin))return detail::fail(error,"origin-rewrite-rejected");group=&g;}
         for(const auto&p:g.paths)if(detail::fold(p.instanceId)==detail::fold(path)){if(!sameOrigin(g.origin,origin))return detail::fail(error,"cross-origin-path-conflict");candidate=current;return true;}}
-    if(!group){next.obligations.push_back({origin,{},{}});group=&next.obligations.back();}group->paths.push_back({path,DispatchStage::Reserved});
+    if(!group){next.obligations.push_back({origin,{},{}});group=&next.obligations.back();}
+    const auto stage=proof.nextOperationIsHide&&origin.cliWriterProtocol==1&&current.machineBinding.rfind("windows-machine-guid:",0)==0
+        ?DispatchStage::HideMayHaveIssued:DispatchStage::Reserved;
+    group->paths.push_back({path,stage});
     if(!detail::bump(next,error)||!validRecord(next,error))return false;candidate=std::move(next);return true;
 }
 // Existing native-owned hidden responsibility is saved as one set before a
@@ -477,7 +493,9 @@ inline bool mergeForCarry(const Record&current,std::uint64_t expected,const Reco
         if(g==next.obligations.end()){next.obligations.push_back(old);changed=true;continue;}
         if(old.targetMayExist&&!g->targetMayExist){g->targetMayExist=true;changed=true;}
         if(old.acceptedPsPin){if(g->acceptedPsPin&&!detail::samePin(*g->acceptedPsPin,*old.acceptedPsPin))return detail::fail(error,"pin-rewrite-rejected");if(!g->acceptedPsPin){g->acceptedPsPin=old.acceptedPsPin;changed=true;}}
-        for(const auto&p:old.paths){auto v=std::find_if(g->paths.begin(),g->paths.end(),[&](const auto&x){return detail::fold(x.instanceId)==detail::fold(p.instanceId);});if(v==g->paths.end()){g->paths.push_back(p);changed=true;}else if(v->stage==DispatchStage::Reserved&&p.stage==DispatchStage::MayHaveIssued){v->stage=p.stage;changed=true;}}
+        for(const auto&p:old.paths){auto v=std::find_if(g->paths.begin(),g->paths.end(),[&](const auto&x){return detail::fold(x.instanceId)==detail::fold(p.instanceId);});
+            if(v==g->paths.end()){g->paths.push_back(p);changed=true;}
+            else if(p.stage>v->stage){v->stage=p.stage;changed=true;}}
     }if(changed&&!detail::bump(next,error))return false;if(!validRecord(next,error))return false;candidate=std::move(next);return true;
 }
 } // namespace ymcc::targetReturn

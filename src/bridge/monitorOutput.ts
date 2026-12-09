@@ -71,7 +71,9 @@ export interface MonitorEditorChange {
   admit?(value: MonitorOutputPreferences): boolean;
 }
 /** Apply only the controls that were edited, after acquiring the settings queue. */
-export async function saveMonitorEditorChanges(changes: ReadonlyMap<string, MonitorEditorChange>) {
+export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, MonitorEditorChange>, power?: MonitorTemplatePower) {
+  // The same submitted controls must govern the queued write and the receipt.
+  const changes = new Map([...submitted].map(([key, change]) => [key, { ...change }] as const));
   let context: string | undefined;
   const changed = new Set<string>();
   class Unchanged extends Error { constructor(readonly saved: MonitorOutputPreferences) { super(); } }
@@ -96,11 +98,12 @@ export async function saveMonitorEditorChanges(changes: ReadonlyMap<string, Moni
       const requested = normalizeMonitorOutput(current);
       context = monitorEditorContext(requested);
       settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
-    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms);
+    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms, power);
   } catch (error) {
     if (error instanceof Unchanged) return { saved: error.saved, changed };
     throw error;
   }
+  power?.check();
   for (const listener of preferenceListeners) { try { listener(saved, { origin: 'ordinary' }); } catch {} }
   return { saved, changed };
 }
@@ -139,7 +142,7 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
   return normalized;
 }
 export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDragPlacement,
-  admit:(saved:MonitorOutputPreferences)=>boolean):Promise<void>{
+  admit:(saved:MonitorOutputPreferences)=>boolean, power?:MonitorTemplatePower):Promise<void>{
   const p=admitHudDragPlacement(raw);
   if(!p||p.dragLocked||p.dragX===undefined||p.dragRevision<=prior.dragRevision||sameHudDragCoordinates(p,prior))return;
   let context:string|undefined, anchor:number|undefined;
@@ -151,7 +154,8 @@ export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDra
     context=monitorEditorContext(saved);anchor=saved.ymcc.position;
     const updated=normalizeMonitorOutput({...saved,ymcc:{...saved.ymcc,...p}});
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,updated);
-  },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p));
+  },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p),power);
+  power?.check();
   for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
 export async function saveMonitorGamepadStatusPlacement(raw:unknown,priorRevision:number,admit:()=>boolean,power:{powerScope:import("./powerLifecycleState").SharedPowerWriteScope;powerPublicationRevision:number}):Promise<void>{
@@ -172,8 +176,9 @@ export async function saveMonitorGamepadStatusPlacement(raw:unknown,priorRevisio
   for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
 // A discrete edit may only update its own fields in the current template.
-export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice,
-  admit?: () => boolean): Promise<MonitorOutputPreferences> {
+export async function saveMonitorHudChoice(context: string, submitted: MonitorHudChoice,
+  admit?: () => boolean, power?: MonitorTemplatePower): Promise<MonitorOutputPreferences> {
+  const choice = { ...submitted };
   let requested: MonitorOutputPreferences | undefined;
   let committed: MonitorOutputPreferences;
   const mutate = (settings: UnifiedSettings) => {
@@ -185,8 +190,8 @@ export async function saveMonitorHudChoice(context: string, choice: MonitorHudCh
   const selected = (settings: UnifiedSettings) => selectableMonitorOutput(settings.rtss.monitorOutput);
   const confirms = (preferences: MonitorOutputPreferences) => matchesMonitorHudChoice(preferences, context, choice, requested);
   try {
-    committed = choice.key === 'underlayImage' ? await updateMonitorUnderlayWithReceipt(mutate, selected, confirms)
-      : await updateMonitorEditorWithReceipt(mutate, selected, confirms);
+    committed = choice.key === 'underlayImage' ? await updateMonitorUnderlayWithReceipt(mutate, selected, confirms, power)
+      : await updateMonitorEditorWithReceipt(mutate, selected, confirms, power);
   } catch (error) {
     if (error instanceof MonitorUnderlayWriteConflict) {
       const current = selectableMonitorOutput(error.monitorOutput);
@@ -196,11 +201,13 @@ export async function saveMonitorHudChoice(context: string, choice: MonitorHudCh
     throw error;
   }
   if (!confirms(committed)) throw Error('监控设置保存回读不一致');
+  power?.check();
   for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
   return committed;
 }
+export type MonitorTemplatePower = NonNullable<Parameters<typeof updateMonitorEditorWithReceipt>[3]>;
 export async function saveMonitorHudTemplate(template: HudTemplateId, revision: number,
-  admit?: (current: MonitorOutputPreferences) => boolean): Promise<MonitorOutputPreferences | undefined> {
+  admit?: (current: MonitorOutputPreferences) => boolean, power?: MonitorTemplatePower): Promise<MonitorOutputPreferences | undefined> {
   if ((template !== 'A' && template !== 'B') || !Number.isSafeInteger(revision) || revision < 1) return;
   let requested: MonitorOutputPreferences | undefined;
   const select = (settings: UnifiedSettings) => normalizeMonitorOutput(settings.rtss.monitorOutput);
@@ -220,7 +227,7 @@ export async function saveMonitorHudTemplate(template: HudTemplateId, revision: 
   if (admit) {
     try {
       receipt = await updateMonitorEditorWithReceipt(mutate, select,
-        (saved) => !!requested && equalSettingsDocuments(saved, requested));
+        (saved) => !!requested && equalSettingsDocuments(saved, requested), power);
     } catch (error) {
       if (error instanceof Unchanged) return;
       throw error;
@@ -230,26 +237,39 @@ export async function saveMonitorHudTemplate(template: HudTemplateId, revision: 
   if (published) for (const listener of preferenceListeners) { try { listener(published, { origin: 'ordinary' }); } catch {} }
   return receipt ? selectableMonitorOutput(receipt) : undefined;
 }
-export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean; ymccAvailable: boolean; rtssScale: number; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
+export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean | null; ymccAvailable: boolean; rtssScale: number | null; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();
-  const globalScope=prefs.output==='ymcc'&&(adapter?.globalFor?await adapter.globalFor(prefs):adapter?.global===true);
-  const usesSteam=prefs.output!=='rtss'&&!globalScope;
+  const owner=adapter;
+  const globalScope=prefs.output==='ymcc'&&(
+    (prefs.ymccCarrier==='desktop'&&(!owner||owner.global===true))||
+    (owner?.globalFor?await owner.globalFor(prefs):owner?.global===true));
+  const readVisibility=async()=>owner?.state?await owner.state():owner&&await owner.visible()?'shown':'hidden';
+  const unavailableSteam=(reason:string):SteamMonitorState=>({ok:false,available:false,pending:false,liveConfirmed:false,reason,position:0,detail:1,scale:1,saturation:1,opacity:1});
+  if(globalScope){
+    // Status of a standalone window cannot depend on another backend's
+    // installation or editor config. Null means those fields were not read.
+    const [available,visibility]=await Promise.all([owner?.available(prefs)??false,readVisibility()]);
+    const current=owner!==null&&owner===adapter;
+    return {applied:!current||visibility==='unknown'?'unknown':visibility==='shown'||visibility==='armed'?'ymcc':'off',
+      backend:null,ymccAvailable:current&&available,rtssScale:null,rtssTemplate:null,steam:unavailableSteam('global-desktop-scope')};
+  }
+  const usesSteam=prefs.output!=='rtss';
   const [steam, layout, backend, zoom, ymccAvailable] = await Promise.all([
-    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve({ok:false,available:false,pending:false,liveConfirmed:false,reason:globalScope?'global-desktop-scope':'rtss-output-scope',position:0,detail:1,scale:1,saturation:1,opacity:1} as SteamMonitorState), readOverlayLayout(), rtssRunning(), readRtssZoom(), prefs.output==='rtss'?false:adapter?.available(prefs) ?? false,
+    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve(unavailableSteam('rtss-output-scope')), readOverlayLayout(), rtssRunning(), readRtssZoom(), prefs.output==='rtss'?false:owner?.available(prefs) ?? false,
   ]);
-  const visibility=adapter?.state?await adapter.state():adapter&&await adapter.visible()?'shown':'hidden';
+  const visibility=await readVisibility();
   const visible=visibility==='shown';
   const rtssTemplate: RtssMonitorTemplate | null = layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
   const outputs: AppliedMonitorOutput[] = [];
   const session=usesSteam?await deckySidebar.get().catch(()=>null):null;
   const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
-  if (visibility==='unknown'||usesSteam&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  if (owner!==adapter||visibility==='unknown'||usesSteam&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
   if (usesSteam&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
   // Empty.ovl is an explicit no-output layout. Missing or foreign config
   // on a running RTSS is not proof that its managed output is off.
   if (prefs.output==='rtss' && backend && !rtssTemplate && layout!=='Empty.ovl')
     return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-  if (!globalScope && backend && rtssTemplate) {
+  if (backend && rtssTemplate) {
     const visible = await monitorOn(layout, true).catch(() => null);
     if (visible === null) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
     if (visible) outputs.push('rtss');
@@ -282,7 +302,9 @@ const outputCoordinator = createMonitorOutputCoordinator({
   },
   async setRtss(show, prefs,current) {
     if(current)await requireMonitorCurrent(current);
-    const layout = show ? prefs.rtssTemplate : 'off'; const state = await setOverlayLayout(layout, show ? Math.round(prefs.rtssScale / 20) : undefined,current);
+    const layout = show ? prefs.rtssTemplate : 'off';
+    const state = await setOverlayLayout(layout, show ? Math.round(prefs.rtssScale / 20) : undefined, current, undefined,
+      !show && prefs.output === 'ymcc' ? { visibilityOnly: true } : undefined);
     if(current)await requireMonitorCurrent(current);
     const target = show ? ({ W: 'YeManOBS-W-1.ovl', L: 'YeManOBS-L-1.ovl', J: 'YeManOBS-JJ-1.ovl' })[prefs.rtssTemplate] : 'Empty.ovl';
     // A stopped RTSS cannot draw; its OFF setting was saved and checked for

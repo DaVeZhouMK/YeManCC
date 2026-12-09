@@ -44,6 +44,19 @@ static MachineIdentity g_machineIdentity;
 static std::atomic<uint64_t> g_ayaOemKeyboardEvidenceBinding{0};
 static std::atomic<uint32_t> g_desktopFunctionCaptureMask{0};
 static std::atomic<bool> g_desktopChordWanted{false},g_oemRawPathWanted{false};
+enum class PowerLifecycle { Ready, Suspended };
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static std::atomic<bool> g_exitRequested{false},g_keyboardModifierRawSubscribed{true};
+static HANDLE g_oemOneXCommonRawOwner=nullptr;
+static bool g_oemRawAdmitOk=false;
+static std::wstring testOneXKeyboardPath=LR"(\\?\HID#VID_1A86&PID_FE00&MI_00#7&19325c29&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd})";
+static std::wstring rawInputDeviceInterfacePath(HANDLE device){
+ return device==reinterpret_cast<HANDLE>(6227573) ? testOneXKeyboardPath : L"";
+}
+static std::vector<uint64_t> testRawSemanticEdges;
+static bool oemShortcutPostPhysicalEdge(uint64_t before,uint32_t,uint32_t){
+ const auto after=g_oemKeyMask.load();if(before!=after)testRawSemanticEdges.push_back(after);return true;
+}
 static void modelAdaptationChord(int,uint32_t,uint64_t,bool,int) noexcept {}
 static void oemVirtualPublishKeyboard(uint64_t,int,int,uint32_t) noexcept {}
 struct {bool hasControl=false,hasStableInput=false;std::wstring controlPath,inputPath;} g_rog;
@@ -60,7 +73,9 @@ static bool domainLogEnabled(const char*){return testLogs;}
 // Terminal hook installation is an in-memory boundary; no Windows hook is installed.
 static void oemBackMappingSetEnabled(bool enable){++testHookBoundaryCalls;g_oemHooksWanted.store(enable);g_oemRawPathActive.store(g_oemRawPathWanted.load());}
 `);
- definitions.push(fn('ymccIsRogFamily'),fn('oemBackHookRecompute'),fn('oemRawPathReset'),fn('oemBackMappingRefreshGate'),fn('ymccFamilyName'),fn('gamepadOemPressedKeys'));
+ definitions.push(fn('ymccIsRogFamily'),fn('oemBackHookRecompute'),fn('oemRawPathReset'),fn('oemBackMappingRefreshGate'),fn('ymccFamilyName'),fn('oemOneXCommonObserveRawTurbo'));
+ if(source.includes('static void forEachGamepadOemPressedKey('))definitions.push('template<class Pressed>\n'+fn('forEachGamepadOemPressedKey'));
+ definitions.push(fn('gamepadOemPressedKeys'));
  const ipc=source.indexOf('ipc_on("oem.keys.get",'),start=source.indexOf('[]',ipc),open=source.indexOf('{',start),end=closeBrace(source,open)+1;
  if(ipc<0||start<ipc)throw Error('ACTUAL_OEM_QUERY_MISSING');
  const query=source.slice(start,end);fragments.push({marker:'oem.keys.get:lambda',start,sha256:sha(query)});

@@ -1,0 +1,61 @@
+#include "diagnostic_log_maintenance.h"
+#include "json.hpp"
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+
+using json = nlohmann::json;
+namespace fspath = std::filesystem;
+static fspath::path fixtureDirectory;
+static std::mutex g_inputCaptureMx;
+static std::ofstream g_inputCaptureLog;
+static unsigned g_inputCaptureBytes, g_inputCaptureSampleWrites;
+static unsigned checks, retireAt;
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json&) {}
+    bool publicationCurrent() const { return ++checks < retireAt; }
+};
+static std::wstring app_data_dir() { return fixtureDirectory.wstring(); }
+static const auto run = @HANDLER@;
+
+int main() {
+    fixtureDirectory = fspath::current_path() / L"isolated-capture-files";
+    if (!fspath::create_directory(fixtureDirectory)) throw std::runtime_error("fixture directory not fresh");
+    const auto active = fixtureDirectory / L"input-capture.jsonl";
+    const auto previous = fixtureDirectory / L"input-capture.jsonl.prev";
+    const json proof{{"powerScope", {1, 2, 3}}, {"powerPublicationRevision", 4}};
+    const auto expect = [](bool condition, const char* label) {
+        if (!condition) throw std::runtime_error(label);
+        std::cout << "PASS " << label << std::endl;
+    };
+    g_inputCaptureLog.open(active);
+    g_inputCaptureLog << "current\n";
+    std::ofstream(previous) << "previous\n";
+    g_inputCaptureBytes = 8;
+    g_inputCaptureSampleWrites = 1;
+    expect(run(json::object()).at("reason") == "power-transition" && g_inputCaptureLog.is_open(), "missing-proof");
+    checks = 0; retireAt = 1;
+    expect(run(proof).at("reason") == "power-transition" && g_inputCaptureLog.is_open(), "stale-at-capture-lock");
+    checks = 0; retireAt = 4;
+    const auto revoked = run(proof);
+    expect(revoked.at("files").at(0).at("state") == "skipped" && fspath::exists(active) &&
+           fspath::exists(previous) && !g_inputCaptureLog.is_open() && g_inputCaptureBytes == 8, "revoked-after-file-open");
+    checks = 0; retireAt = 5;
+    const auto partial = run(proof);
+    expect(!partial.at("ok").get<bool>() && partial.at("files").at(0).at("state") == "deleted" &&
+           partial.at("files").at(1).at("state") == "skipped" && !fspath::exists(active) &&
+           fspath::exists(previous) && g_inputCaptureBytes == 0 && g_inputCaptureSampleWrites == 0, "partial-receipt-retains-previous");
+    checks = 0; retireAt = 100;
+    const auto locked = CreateFileW(previous.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (locked == INVALID_HANDLE_VALUE) throw std::runtime_error("fixture lock failed");
+    const auto busy = run(proof);
+    CloseHandle(locked);
+    expect(!busy.at("ok").get<bool>() && busy.at("reason") == "capture-clear-failed" &&
+           busy.at("files").at(1).at("state") == "error" && fspath::exists(previous), "sharing-failure-is-not-success");
+    const auto committed = run(proof);
+    expect(committed.at("ok").get<bool>() && committed.at("files").at(0).at("state") == "missing" &&
+           committed.at("files").at(1).at("state") == "deleted" && !fspath::exists(previous), "missing-and-deleted-confirmed");
+    fspath::remove(fixtureDirectory);
+}

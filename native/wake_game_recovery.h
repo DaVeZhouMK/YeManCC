@@ -177,8 +177,7 @@ static bool sgCanceledSleepRecoveryBoundaryCurrent(const SgWakeRecoveryEntry& e)
     if (e.strictConfirmation &&
         (e.confirmationSleepSequence != g_sleepPowerDispatch.observedSleepBoundarySequence() ||
          e.confirmationSuspendSerial != g_sharedPowerSuspendSerial.load(std::memory_order_acquire) ||
-         (e.confirmationOriginalWakeFileTime &&
-          g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)>e.confirmationOriginalWakeFileTime))) return false;
+         sgKernelPowerWakePredatesLatestEntry(0,e.confirmationOriginalWakeFileTime,nullptr))) return false;
     return !e.canceledLease || (e.canceledThrough &&
         g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)<=e.canceledThrough &&
         g_sleepPowerDispatch.observedSleepBoundarySequence()==e.canceledBoundarySequence);

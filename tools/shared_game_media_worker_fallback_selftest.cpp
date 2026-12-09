@@ -55,8 +55,8 @@ namespace ymcc::media {
 class ObservedFixtureStore : public Store {
 public:
  using Store::Store;
- Json publish(const Json& args,const fs::path& source,bool manual){
-  auto result=Store::publish(args,source,manual);
+ Json publish(const Json& args,const fs::path& source,bool manual,const std::function<bool()>& current={}){
+  auto result=Store::publish(args,source,manual,current);
   if(!manual&&afterPublication)afterPublication();
   return result;
  }

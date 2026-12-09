@@ -1,6 +1,7 @@
 from pathlib import Path
-import copy,json,sys,tempfile,unittest,zipfile
+import copy,json,sys,unittest,zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parent));import log_lane_audit as a
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 class ExecGuardTests(unittest.TestCase):
  def row(self,guard='missing'):
   t={'stage':'exec-drop','epochMatch':True,'loopAllowed':True,'childOwned':False}
@@ -37,7 +38,7 @@ class ExecGuardTests(unittest.TestCase):
   g=self.guard();g['nativeAccepted']=True;g['session']='private';r=a.frontend_exec_guard_record(self.row(g));self.assertFalse(r['nativeAdmissionProven']);self.assertNotIn('session',r['guard'])
  def test_actual_archive_rotated_lane_wiring(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
-  with tempfile.TemporaryDirectory(prefix='ymcc-exec-guard-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-exec-guard-') as d:
    p=Path(d)/'x.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('frontend-trace.log.1',json.dumps(self.row(self.guard()))+'\n')
    r=a.audit_zip(p,a.source_policy(source))

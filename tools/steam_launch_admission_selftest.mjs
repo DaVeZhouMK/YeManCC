@@ -25,7 +25,9 @@ function fixture() {
         f.shells.push(args.program);if(f.retireOnDispatch)f.powerReady=false;return f.shellResult;
       }
       assert.equal(cmd, 'steam.ui.launch'); assert.equal(args.userInitiated, true);
-      assert.deepEqual(Object.keys(args), args.selectedExecutable === undefined ? ['userInitiated'] : ['userInitiated','selectedExecutable']); assert.equal(options.timeoutMs, 10000);
+      assert.deepEqual(Object.keys(args), ['userInitiated', ...(args.selectedExecutable===undefined?[]:['selectedExecutable']), ...(args.powerScope===undefined?[]:['powerScope'])]);
+      if(args.powerScope!==undefined){assert.equal(args.powerScope.length,3);assert(args.powerScope.every(value=>Number.isSafeInteger(value)&&value>=0));}
+      assert.equal(options.timeoutMs, 10000);
       f.launches++; f.arguments.push({ cmd, args, options });
       if (f.hold) await f.hold;
       if (f.failInvoke) throw Error('ack timeout');
@@ -109,7 +111,7 @@ const functions = new Set(['steamReadVisible', 'detectSteamState', 'acceptSteamS
   'steamObservationDelay', 'resumeQueuedSteamObservation', 'refreshSteamState', 'queueSteamStateRefresh',
   'queueSteamResumeRefresh', 'stopSteamConfirmation', 'finishSteamPower',
   'retireSteamObservation', 'cancelSteamPowerWait', 'confirmSteamState', 'launch', 'showNotice',
-  'switchSteamMode', 'toggleSteamPower', 'steamActionText', 'captureSteamButtonFeedback']);
+  'switchSteamMode', 'onSteamStateClick', 'toggleSteamPower', 'steamActionText', 'captureSteamButtonFeedback']);
 const variables = new Set(['running', 'steamUiState', 'steamPendingTarget', 'steamReadEpoch', 'steamEventTimer',
   'steamObservationEpoch', 'steamStateReadBusy', 'steamObservationCancellation', 'steamObservationBlocked',
   'steamStateRefreshQueued', 'steamReadBudget', 'steamLastStatusRead', 'steamForceObservation', 'busy', 'errMsg',
@@ -132,7 +134,7 @@ for (const node of ast.statements) {
 }
 assert.deepEqual([...missingFunctions, ...missingVariables], [], 'all exercised bindings must be extracted from the real component');
 return transformSync(selected.join('\n') + `
-export {launch, toggleSteamPower, refreshSteamState, queueSteamStateRefresh, queueSteamResumeRefresh, cancelSteamPowerWait};
+export {launch, switchSteamMode, onSteamStateClick, toggleSteamPower, refreshSteamState, queueSteamStateRefresh, queueSteamResumeRefresh, cancelSteamPowerWait};
 export function activate(){steamActive=true;}
 export function snapshot(){return {busy:busy.value, checking:steamChecking.value, pending:steamPowerPending,
  target:steamPendingTarget.value, running:running.value, known:steamRunKnown.value, state:steamUiState.value,
@@ -143,9 +145,15 @@ const budgetSource = fs.readFileSync('src/bridge/steamReadBudget.ts', 'utf8');
 const budgetModule = { exports: {} };
 vm.runInNewContext(transformSync(budgetSource, { loader: 'ts', format: 'cjs' }).code,
   { module: budgetModule, exports: budgetModule.exports });
+const lifecycleSource = fs.readFileSync('src/bridge/powerLifecycleState.ts', 'utf8');
+const lifecycleModule = { exports: {} };
+vm.runInNewContext(transformSync(lifecycleSource, { loader: 'ts', format: 'cjs' }).code,
+  { module: lifecycleModule, exports: lifecycleModule.exports, require: () => ({}) });
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 function viewFixture() {
   const f = { now: 0, visible: true, launches: 0, reads: [], holdRead: null, failLaunch: false,
+    power: { known: true, phase: 'ready', hardwareWritesAllowed: true, generation: 9,
+      suspendSerial: 3, observedNotificationSequence: 4, publicationRevision: 10 },
     state: { known: true, running: false, mode: 'stopped', pid: 0, birth: '0', reason: '' } };
   let nextId = 1; const timers = new Map();
   const schedule = (fn, delay, interval = false) => {
@@ -172,17 +180,31 @@ function viewFixture() {
     setTimeout: (fn, delay) => schedule(fn, delay), clearTimeout: id => timers.delete(id),
     setInterval: (fn, delay) => schedule(fn, delay, true), clearInterval: id => timers.delete(id),
     isUiVisible: () => f.visible,
-    // This admission fixture has no DOM gesture or feedback output.
-    captureKeyFeedbackAction: () => undefined,
+    getSharedPowerLifecycle: () => f.power,
+    sharedPowerWriteScope: lifecycleModule.exports.sharedPowerWriteScope,
+    sharedPowerOperationKey: lifecycleModule.exports.sharedPowerOperationKey,
+    // No device output; observe only action feedback admission.
+    steamSectionFeedbackEpoch: 1,
+    captureKeyFeedbackAction: () => f.feedbackForClick,
     captureKeyFeedbackPopupActivation: () => undefined,
     getUiVisibilityState: () => ({ documentVisible: f.visible, nativeWindowVisible: f.visible }),
     steamUi: {
       read: async () => { f.reads.push(f.now); const state = { ...f.state }; if (f.holdRead) await f.holdRead; return state; },
-      switchMode: async () => { throw Error('cold launch must not switch modes'); },
+      switchMode: async (state, target, intent) => {
+        assert(f.submitAction, 'cold launch must not switch modes');
+        await f.submitAction('switch', state, target, intent);
+      },
+      showBigPicture: async (state, intent) => {
+        assert(f.submitAction, 'unexpected show action');
+        await f.submitAction('show', state, 'bigpicture', intent);
+      },
     },
     launchSteam: async options => {
       assert.equal(options.userInitiated, true); assert.equal(options.isCurrent(), true);
       f.launches++; if (f.failLaunch) throw Error('fixture-refused');
+      f.launchOptions = options;
+      if (f.holdLaunch) await f.holdLaunch;
+      return true;
     }, Error, Math,
   });
   f.view = module.exports; f.view.activate();
@@ -196,6 +218,82 @@ await check('actual view cold launch has no preflight read and leaves the retry 
   assert.equal(s.action, '再次启动 Steam');
   assert.match(view, /class="steam-power-button"[\s\S]*?:disabled="busy"/);
 });
+await check('actual view cold launch binds the clicked scope before IPC and tolerates publication-only refresh', async () => {
+  const f = viewFixture(); let release; let feedback = 0;
+  f.holdLaunch = new Promise(resolve => release = resolve);
+  const pending = f.view.launch(() => feedback++);
+  assert.deepEqual(Array.from(f.launchOptions.powerScope), [9, 3, 4]);
+  f.power = {...f.power, publicationRevision: 11};
+  assert.equal(f.launchOptions.isCurrent(), true);
+  release(); await pending;
+  assert.equal(feedback, 1); assert.equal(f.view.snapshot().checking, true); assert.deepEqual(f.reads, []);
+});
+for (const [boundary, change] of Object.entries({generation: {generation: 10}, serial: {suspendSerial: 4},
+  notice: {observedNotificationSequence: 5}, rendererReadback: {admissionRevision: 1}})) {
+  await check('actual view ignores late cold-launch acceptance across ' + boundary, async () => {
+    const f = viewFixture(); let release; let feedback = 0;
+    f.holdLaunch = new Promise(resolve => release = resolve);
+    const pending = f.view.launch(() => feedback++);
+    f.power = {...f.power, ...change, publicationRevision: 11};
+    assert.equal(f.launchOptions.isCurrent(), false);
+    release(); await pending; await f.advance(60000);
+    assert.equal(feedback, 0); assert.equal(f.view.snapshot().checking, false);
+    assert.equal(f.view.snapshot().busy, false); assert.equal(f.view.snapshot().pending, false);
+    assert.deepEqual(f.reads, []); assert.equal(f.launches, 1);
+  });
+}
+await check('actual view refuses a pending power notification before cold-launch IPC', async () => {
+  const f = viewFixture(); f.power.notificationPending = true;
+  await f.view.launch();
+  assert.equal(f.launches, 0); assert.deepEqual(f.reads, []);
+  assert.equal(f.view.snapshot().busy, false); assert.match(f.view.snapshot().notice, /尚未就绪/);
+});
+for (const action of ['switch', 'show']) {
+  async function prepareAction() {
+    const f = viewFixture(); f.ready();
+    if (action === 'switch') f.state.mode = 'desktop';
+    await f.view.refreshSteamState();
+    let feedback = 0;
+    const acknowledge = () => feedback++;
+    f.feedbackForClick = acknowledge;
+    return { f, feedback: () => feedback, start: () => action === 'switch'
+      ? f.view.switchSteamMode(acknowledge) : f.view.onSteamStateClick({}) };
+  }
+  await check('actual view ' + action + ' retires a read overtaken by a same-generation notice', async () => {
+    const {f, feedback, start} = await prepareAction(); let release; let submitted = 0;
+    f.holdRead = new Promise(resolve => release = resolve);
+    f.submitAction = async () => { submitted++; };
+    const pending = start();
+    f.power = {...f.power, observedNotificationSequence: 5, publicationRevision: 11};
+    release(); await pending;
+    assert.equal(submitted, 0); assert.equal(feedback(), 0); assert.equal(f.view.snapshot().busy, false);
+  });
+  for (const outcome of ['publication-only', 'late-success', 'late-error']) {
+    await check('actual view ' + action + ' handles ' + outcome + ' without rebinding the original scope', async () => {
+      const {f, feedback, start} = await prepareAction(); let release; let submitted = 0;
+      const held = new Promise(resolve => release = resolve);
+      f.submitAction = async (cmd, state, target, intent) => {
+        submitted++; assert.equal(cmd, action); assert.equal(state.pid, 123);
+        assert.equal(target, 'bigpicture'); assert.deepEqual(Array.from(intent.powerScope), [9, 3, 4]);
+        await held;
+        if (outcome === 'late-error') throw Error('old action failed');
+        intent.onSubmitted();
+      };
+      const pending = start(); await flush();
+      assert.equal(submitted, 1);
+      f.power = {...f.power, publicationRevision: 11, ...(outcome === 'publication-only' ? {} : {observedNotificationSequence: 5})};
+      release(); await pending;
+      assert.equal(feedback(), outcome === 'publication-only' ? 1 : 0);
+      assert.equal(f.view.snapshot().checking, outcome === 'publication-only' && action === 'switch');
+      assert.equal(f.view.snapshot().busy, false); assert.equal(f.view.snapshot().notice, '');
+      if (outcome !== 'publication-only') {
+        const reads = f.reads.length;
+        await f.advance(60000);
+        assert.equal(f.reads.length, reads); assert.equal(submitted, 1);
+      }
+    });
+  }
+}
 await check('first launch read occurs at 5000ms, never immediately or at 4999ms', async () => {
   const f = viewFixture(); f.ready(); await f.view.launch(); await f.advance(4999);
   assert.deepEqual(f.reads, []); await f.advance(1); assert.deepEqual(f.reads, [5000]);
@@ -354,7 +452,7 @@ if(shortcutOnly){
   vm.runInNewContext(runtimeCode,{module,exports:module.exports,Error,Promise,Date:Clock,
    createControllerShortcutActions:a.exports.createControllerShortcutActions,readShortcutActionRequest:a.exports.readShortcutActionRequest,
    SHORTCUT_ACTION_CAPACITY:a.exports.SHORTCUT_ACTION_CAPACITY,launchSteamAddon:f.addon,
-   shell:{...shell,taskView:async()=>{h.taskViews++;return true;}},windowApi:{getState:async signal=>{h.windowReads++;h.windowSignal=signal;if(h.holdWindow)await h.holdWindow;return {visible:true,minimized:false};},minimize:async()=>{h.minimizes++;return true;}},powerLifecycle:{get:async(_timeout,signal)=>{h.powerReads++;h.powerSignals.push(signal);const result={...h.power,...h.nativePower?.(h.powerReads)};if(h.holdPower&&h.powerReads===h.holdPowerAt)await h.holdPower;return result;}},
+   shell:{...shell,taskViewWithEvidence:async evidence=>{h.taskViews++;h.handover=evidence;return true;}},windowApi:{getState:async signal=>{h.windowReads++;h.windowSignal=signal;if(h.holdWindow)await h.holdWindow;return {visible:true,minimized:false};},minimizeWithEvidence:async evidence=>{assert.deepEqual(evidence,h.handover);assert.equal(evidence.diagnosticAction,'controller-shortcut-switch-program');h.minimizes++;return true;}},powerLifecycle:{get:async(_timeout,signal)=>{h.powerReads++;h.powerSignals.push(signal);const result={...h.power,...h.nativePower?.(h.powerReads)};if(h.holdPower&&h.powerReads===h.holdPowerAt)await h.holdPower;return result;}},
    on:(name,fn)=>{h.events.set(name,fn);return()=>h.events.delete(name);},onSharedPowerLifecycle:shared?.onSharedPowerLifecycle??((fn,options)=>{fn(h.power);h.publishPower=patch=>{const prior=h.power;h.power={...prior,...patch};if(Object.keys(patch).some(key=>prior[key]!==h.power[key]&&key!=='publicationRevision'&&(key!=='suspendSerial'||options?.observeSuspendSerial)&&(key!=='observedNotificationSequence'||options?.observeNotificationSequence)))fn(h.power);};return()=>{};}),
    beginSharedPowerLifecycleReadback:shared?.beginSharedPowerLifecycleReadback??(()=>()=>{}),getSharedPowerLifecycle:h.getSharedPower,
    requestSharedPowerLifecycleReconcile:shared?.requestSharedPowerLifecycleReconcile??(()=>{}),
@@ -362,6 +460,7 @@ if(shortcutOnly){
    setTimeout:(run,delay)=>{const token={run,delay};(h.retryTimers??=new Set()).add(token);return token;},
    clearTimeout:token=>h.retryTimers?.delete(token),
    isSharedPowerLifecycleAdmitted:powerModule.exports.isSharedPowerLifecycleAdmitted,
+   sharedPowerWriteScope:powerModule.exports.sharedPowerWriteScope,
    invoke:async(cmd,args,options)=>{if(cmd==='input.shortcutAction.claim'){h.claims++;return h.onClaim?.(args.id,options,h.claims)??{ok:true};}assert.equal(cmd,'input.shortcutAction.complete');h.complete.push(args.outcome);return h.onComplete?.(args.id,options)??{ok:true};},
    readSettingsSection:async name=>{assert(['quickApps','fan'].includes(name));h.settingsReads++;if(h.holdSettings)await h.holdSettings;return name==='fan'?{preset:'soft'}:{apps:h.apps};},
    tryAcquireQuickAction:()=>{h.holds++;return()=>h.releases++;},
@@ -921,7 +1020,7 @@ if(shortcutOnly){
 
 const sha256 = text => crypto.createHash('sha256').update(text).digest('hex');
 const result = { ok: failures.length === 0, executed: cases.length + failures.length, passed: cases.length, cases, failed: failures.length, failures,
-  sourceHashes: { 'src/bridge/yeman.ts': sha256(source), 'src/views/SteamView.vue': sha256(view), 'src/bridge/steamReadBudget.ts': sha256(budgetSource), ...(quickSource ? {'src/views/QuickAppView.vue':sha256(quickSource)} : {}), ...(shortcutSources?Object.fromEntries(Object.entries(shortcutSources).map(([rel,text])=>[rel,sha256(text)])):{}) },
+  sourceHashes: { 'src/bridge/yeman.ts': sha256(source), 'src/views/SteamView.vue': sha256(view), 'src/bridge/steamReadBudget.ts': sha256(budgetSource), 'src/bridge/powerLifecycleState.ts': sha256(lifecycleSource), ...(quickSource ? {'src/views/QuickAppView.vue':sha256(quickSource)} : {}), ...(shortcutSources?Object.fromEntries(Object.entries(shortcutSources).map(([rel,text])=>[rel,sha256(text)])):{}) },
   scope: 'actual bridge and AST-extracted original Vue functions; deterministic timers; native admission checked separately',
   actualSteamActions: 0, actualBATChanges: 0 };
 const output=process.argv.slice(2).find(v=>!v.startsWith('--'));

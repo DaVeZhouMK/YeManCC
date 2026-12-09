@@ -27,19 +27,138 @@ static void timeoutObservationManual475(){
  check(!requestCount&&!frozen&&resumeCount==1&&!timeoutTimerDue,"475-second manual wake was re-slept or retained game lease");
  passed("timeout-field475s-manual-wake-stops-original-observation");
 }
+static void timeoutObservationDispatchHorizon(){
+ for(const unsigned variant:{0U,1U,2U,3U,4U,5U}){
+  const ULONGLONG age=variant==1?270000:269999;
+  baseCycle(false,false);const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin)};
+  at(nowTick+age);
+  if(variant==3)joinPowerReadHook=[]{at(nowTick+1);};
+  sgSleepTimeoutTick();
+  check(!requestCount&&timeoutSourceQueries==0,"provisional timer cannot become a physical repair permit");
+  if(age==270000||variant==3){
+   check(!joinPowerReadHook,"original-source admission read was not reached");
+   check(timeoutSourceWork.empty()&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting,
+         "expired provisional deadline must not queue an original-source read");
+  }else{
+   check(timeoutSourceWork.size()==1&&g_sgSleepTimeoutObservation.waiting,"last admissible millisecond keeps its original source read");
+   const auto job=g_sgSleepTimeoutObservation.job;
+   check(job&&job->completionDueTick==nowTick+1&&timeoutTimerDue==job->completionDueTick,
+         "original-source wait must fit within the remaining dispatch horizon");
+   bool renderedAgain=false;
+   if(variant==4){
+    timeoutSourceEvents.push_back(timeoutXml(506,1,origin-10000ULL));
+    timeoutSourceAfterRender=[&]{
+     at(nowTick+1);timeoutSourceAfterRender=[&]{renderedAgain=true;};
+    };
+   }
+   if(variant==5)timeoutSourceAfterQuery=[]{at(nowTick+1);};
+   if(variant==2)at(nowTick+1);
+   drainTimeoutSource();
+   timeoutSourceAfterRender=nullptr;
+   if(variant==4)check(!renderedAgain&&!timeoutSourcePosts&&job->error==ERROR_TIMEOUT&&!job->entry,
+                       "in-flight source read crossed the exclusive dispatch deadline");
+   check(timeoutSourceQueries==(variant==2?0U:1U),"a worker that starts after expiry must not query Windows");
+   if(variant==5)check(!timeoutSourceAfterQuery&&timeoutSourceHandles.empty()&&!timeoutSourcePosts&&
+                       job->error==ERROR_TIMEOUT&&!job->entry,"query-open expiry must discard the source receipt");
+   check(timeoutSourceNextCalls==(variant==2||variant==5?0U:1U),
+         "source batch must only be fetched if still current after opening the query");
+   if(variant==0)check(timeoutSourcePosts==1&&!job->error&&job->entry==origin,
+                       "current query must still return and notify the original entry");
+   if(variant==0)at(nowTick+1);
+   sgSleepTimeoutTick();
+   check(!requestCount&&!g_sgAutomaticSleepBudget.requests()&&!sgSleepRetryActive()&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting,
+         "source receipt at the exclusive deadline cannot rearm or send");
+  }
+  std::cout<<"TIMEOUT_SOURCE_EXPIRY "<<json{{"variant",variant},{"ageMs",age},{"sourceReads",timeoutSourceQueries},
+    {"nextCalls",timeoutSourceNextCalls},{"requests",requestCount},{"observationPending",g_sgSleepTimeoutObservation.waiting}}.dump()<<"\n";
+ }
+ passed("timeout-unconfirmed-original-source-dispatch-horizon");
+}
 static void timeoutObservationVeto(const std::string& boundary){
+ for(const bool retireBeforeWorker:{false,true}){
+ if(retireBeforeWorker&&boundary=="new-pbt")continue; // An overlapping receipt alone does not retire the owner.
  baseCycle(false,false);const auto origin=nowFile,deadline=timeoutTimerDue;
  timeoutSourceEvents={timeoutXml(506,1,origin)};
  at(deadline);sgSleepTimeoutTick();check(timeoutSourceWork.size()==1,"missing one pending query");
+ const auto job=g_sgSleepTimeoutObservation.job;
  if(boundary=="manual")g_sgLastPowerButtonWakeEventFileTime=nowFile;
  else if(boundary=="success")sgSleepTimeoutRecordSystemSuccess(nowFile);
  else if(boundary=="off")g_sgRetrySleepTimeout=false;
  else if(boundary=="exit")g_exitRequested=true;
  else if(boundary=="generation")++generation;
  else if(boundary=="new-pbt")suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr);
+ if(retireBeforeWorker){
+  sgSleepTimeoutTick();
+  check(job&&nowTick<job->completionDueTick&&g_sgSleepTimeoutObservation.job!=job,
+        ("queued cancellation case did not retire a still-timely job: "+boundary).c_str());
+  drainTimeoutSource();
+  check(!timeoutSourceQueries&&!timeoutSourcePosts,"retired source job queried Windows or posted a completion");
+ }
  drainTimeoutSource();sgSleepTimeoutTick();
- check(!requestCount&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting,"pending timeout survived original cancellation");
+ check(!requestCount&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&!g_sgAutomaticSleepBudget.requests(),
+       "pending timeout survived original cancellation");
+ }
+ if(boundary=="manual"){
+  for(const bool inFlight:{false,true}){
+   baseCycle(false,false);const auto observed=nowFile,intent=observed-20000ULL;
+   g_sgLastPowerButtonSleepIntentFileTime=intent;
+   timeoutSourceEvents={timeoutXml(506,1,intent),timeoutXml(506,1,intent-10000ULL)};
+   at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+   check(job&&timeoutSourceWork.size()==1,"manual ingress case did not queue a read");
+   bool renderedAgain=false;
+   const auto publishWake=[&]{g_sgLastPowerButtonWakeEventFileTime=intent+1;};
+   if(inFlight)timeoutSourceAfterRender=[&]{
+    publishWake();timeoutSourceAfterRender=[&]{renderedAgain=true;};
+   };
+   else publishWake();
+   drainTimeoutSource();timeoutSourceAfterRender=nullptr;
+   check(g_sgSleepTimeoutObservation.job==job&&job->error==ERROR_CANCELLED&&!job->entry&&
+         timeoutSourceQueries==(inFlight?1U:0U)&&!renderedAgain&&!timeoutSourcePosts,
+         "manual wake ingress did not fence worker before UI retirement");
+   sgSleepTimeoutTick();
+   check(!timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+         "manual wake ingress left a retry or charged an action");
+  }
+  baseCycle(false,false);const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin),timeoutXml(506,1,origin-10000ULL)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+  check(job&&timeoutSourceWork.size()==1,"in-flight cancellation case did not queue a read");
+  bool retiredDuringRead=false,renderedAgain=false;
+  timeoutSourceAfterRender=[&]{
+   g_sgLastPowerButtonWakeEventFileTime=nowFile;sgSleepTimeoutTick();
+   retiredDuringRead=!g_sgSleepTimeoutObservation.job;
+   timeoutSourceAfterRender=[&]{renderedAgain=true;};
+  };
+  drainTimeoutSource();timeoutSourceAfterRender=nullptr;
+  check(retiredDuringRead&&timeoutSourceQueries==1,"manual cancellation did not retire an in-flight query");
+  check(!renderedAgain&&job->error==ERROR_CANCELLED&&!job->entry&&!timeoutSourcePosts,
+        "in-flight retired source continued reading or returned a stale result");
+  check(!timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+        "in-flight retired source retained a timeout or charged an action");
+ }
  passed("timeout-pending-source-canceled-"+boundary);
+}
+static void originalWakeReadBudget(){
+ for(const int variant:{0,1,2,3}){
+  baseCycle(false,false);const auto origin=nowFile;
+  at(nowTick+100);
+  const auto wake=nowFile;
+  timeoutSourceEvents={timeoutXml(507,1,wake),timeoutXml(506,1,origin)};
+  bool current=true;
+  const auto advance=[&]{at(nowTick+(variant==0?1000:1001));if(variant==3)current=false;};
+  if(variant==2)timeoutSourceAfterRender=advance;
+  else timeoutSourceAfterQuery=advance;
+  const auto read=sgReadOriginalKernelWake(origin,0,[&]{return current;});
+  check(timeoutSourceQueries==1&&timeoutSourceNextCalls==(variant==0||variant==2?1U:0U)&&
+        timeoutSourceHandles.empty()&&!requestCount,"wake reader exceeded its batch budget or retained handles");
+  if(variant==0)check(!read.error&&read.fact.at==wake&&!read.xml.empty(),"wake reader lost evidence at the allowed time limit");
+  else{
+   check(read.error==(variant==3?ERROR_CANCELLED:ERROR_TIMEOUT),"wake reader must distinguish read-budget timeout from revoked ownership");
+   check(!read.fact.at&&read.xml.empty(),"wake reader exposed partial or revoked history");
+  }
+ }
+ passed("original-wake-read-budget-distinguishes-timeout-from-cancel");
 }
 static void timeoutObservationSource(const std::string& kind){
  baseCycle(false,false);const auto origin=nowFile,deadline=timeoutTimerDue;
@@ -94,6 +213,113 @@ static void timeoutObservationDuplicate(){
  passed("timeout-pending-duplicate-early-and-retired-original");
 }
 static void timeoutObservationUnclassifiedWake(){
+ const auto savedHibernateIngress=g_sgOriginalHibernateIngress;
+ const auto savedLiveExit=g_sgLastLiveKernelExit;
+ const auto savedRecoveredExit=g_sgLastRecoveredKernelExit;
+ for(const int state:{0,4,5})for(const bool inFlight:{false,true}){
+  baseCycle(false,false);const auto origin=nowFile;
+  g_sgOriginalHibernateIngress={};g_sgLastLiveKernelExit=g_sgLastRecoveredKernelExit=0;
+  timeoutSourceEvents={timeoutXml(506,1,origin),timeoutXml(506,1,origin-10000ULL)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+  check(job&&timeoutSourceWork.size()==1,"classic resume case did not queue old read");
+  const auto publish=[&]{
+   joinKernelXml=timeoutXml(107,0,nowFile);
+   if(state){const auto code=std::to_string(state);
+    joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>"+code+"</Data><Data Name='EffectiveState'>"+code+"</Data>");}
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  bool renderedAgain=false;
+  if(inFlight)timeoutSourceAfterRender=[&]{publish();timeoutSourceAfterRender=[&]{renderedAgain=true;};};
+  else publish();
+  drainTimeoutSource();timeoutSourceAfterRender=nullptr;
+  check(g_sgSleepTimeoutObservation.job==job&&job->error==ERROR_CANCELLED&&!job->entry&&
+        timeoutSourceQueries==(inFlight?1U:0U)&&!renderedAgain&&!timeoutSourcePosts,
+        "classic resume evidence did not fence S0 source worker before UI retirement");
+  sgSleepTimeoutTick();
+  check(!timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),"classic resume left an S0 request alive");
+ }
+ for(const int variant:{0,1,2,3,4}){
+  baseCycle(false,false);const auto origin=nowFile;
+  g_sgLastLiveKernelExit=g_sgLastRecoveredKernelExit=0;
+  at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+  check(job&&timeoutSourceWork.size()==1,"unclassified history control did not queue timeout read");
+  const auto wake=nowFile;
+  const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
+  const auto serial=g_sharedPowerSuspendSerial.load();
+  auto xml107=timeoutXml(107,0,variant==3?origin:wake);
+  if(variant==4)xml107.insert(xml107.find("</EventData>"),
+    "<Data Name='TargetState'>4</Data><Data Name='EffectiveState'>5</Data>");
+  timeoutSourceEvents={xml107};
+  if(variant!=2)timeoutSourceEvents.push_back(timeoutXml(506,1,origin));
+  const auto beforeSuccess=sgSleepTimeoutSuccessfulExitTime();
+  const auto beforeButton=g_sgOriginalPowerButtonWakeFileTime.load();
+  const auto beforePosts=joinKernelPosts;
+  const auto beforeConsumers=joinKernelOtherConsumers;
+  const auto beforeRevision=ymcc::sleeppower::nativeWakeFacts.snapshot().revision;
+  auto read=sgReadOriginalKernelWake(origin,boundary.fileTime100ns,[]{return true;});
+  if(variant==2||variant==3)check(!read.error&&!read.fact.at&&read.xml.empty(),
+    "unclassified history without a matched entry or strictly later original timestamp must not be paired");
+  else{
+   check(!read.error&&read.fact.id==107&&read.fact.target==-1&&read.fact.at==wake&&read.xml==xml107,
+     "unclassified original 107 history must survive only as cancellation evidence");
+   g_sgLatestSleepEntryFileTime.store(origin);
+   SgOriginalWakeDelivery delivery{currentPowerGeneration(),origin,boundary.sequence,boundary.fileTime100ns,
+       serial,read.fact,std::move(read.xml)};
+   if(variant==1)++g_sharedPowerSuspendSerial;
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&delivery,nullptr);
+   g_sharedPowerSuspendSerial=serial;
+   using Admission=SgOriginalWakeDelivery::Admission;
+   check(delivery.admission==(variant==1?Admission::Rejected:Admission::ClassicEvidenceOnly),
+     "unclassified history must respect the original delivery receipt");
+  }
+  const bool veto=variant==0||variant==4;
+  check(g_sgKernelCycles.unclassifiedClassicResumeAfter(origin,generation)==veto&&
+        sgSleepTimeoutSuccessfulExitTime()==beforeSuccess&&g_sgOriginalPowerButtonWakeFileTime.load()==beforeButton&&
+        joinKernelPosts==beforePosts&&joinKernelOtherConsumers==beforeConsumers&&
+        ymcc::sleeppower::nativeWakeFacts.snapshot().revision==beforeRevision,
+        "unclassified readback changed wake ownership or success evidence");
+  if(veto){
+   timeoutSourceEvents={timeoutXml(506,1,origin)};
+   const auto beforeQueries=timeoutSourceQueries;
+   drainTimeoutSource();sgSleepTimeoutTick();
+   check(job->error==ERROR_CANCELLED&&timeoutSourceQueries==beforeQueries&&!timeoutSourcePosts&&
+         !timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+         "unclassified history did not retire the old S0 timeout worker");
+  }else{sgSleepTimeoutStop("fixture-retire");drainTimeoutSource();}
+ }
+ g_sgOriginalHibernateIngress=savedHibernateIngress;
+ g_sgLastLiveKernelExit=savedLiveExit;g_sgLastRecoveredKernelExit=savedRecoveredExit;
+ for(const int order:{0,1,2}){
+  baseCycle(false,false);const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin)};
+  at(timeoutTimerDue);
+  if(order){sgSleepTimeoutTick();check(timeoutSourceWork.size()==1,"superseded observation had no queued read");}
+  sgSleepTimeoutRecordKernel(506,3,origin+1,generation);
+  check(g_sgLatestSleepEntryFileTime.load()<origin+1,"superseded observation must exercise journal-only ingress");
+  if(order==2){
+   drainTimeoutSource();
+   check(!timeoutSourceQueries&&!timeoutSourcePosts&&g_sgSleepTimeoutObservation.waiting,
+         "superseded worker queried or posted before the UI consumed the newer entry");
+  }
+  sgSleepTimeoutTick();drainTimeoutSource();
+  check(!timeoutSourceQueries&&!timeoutSourcePosts&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&
+        !requestCount&&!g_sgAutomaticSleepBudget.requests(),"newer journal-only entry did not retire the original observation");
+ }
+ {
+  baseCycle(false,false);const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin),timeoutXml(506,1,origin-10000ULL)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+  bool renderedAgain=false;
+  timeoutSourceAfterRender=[&]{
+   sgSleepTimeoutRecordKernel(506,3,origin+1,generation);
+   timeoutSourceAfterRender=[&]{renderedAgain=true;};
+  };
+  drainTimeoutSource();timeoutSourceAfterRender=nullptr;
+  check(job&&job->error==ERROR_CANCELLED&&!job->entry&&timeoutSourceQueries==1&&!renderedAgain&&!timeoutSourcePosts,
+        "in-flight read continued after a newer journal-only entry");
+  sgSleepTimeoutTick();
+  check(!timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),"superseded in-flight read kept the old action alive");
+ }
  for(const bool stale:{false,true})for(const bool entryFirst:{false,true})for(const int eventId:{507,107}){
   baseCycle(false,false);
   const auto entry=nowFile-200000ULL;
@@ -155,6 +381,24 @@ static void timeoutObservationUnclassifiedWake(){
  dispatch();
  check(!requestCount&&!g_sgAutomaticSleepBudget.requests()&&!sgSleepRetryActive(),
        "live unknown exit after readback still allowed timeout request");
+ for(const int control:{0,1,2}){
+  baseCycle(false,false);const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  check(sgSleepRetryActive()&&timerDue,"live classic test did not arm the timeout sender");
+  const auto posts=joinKernelPosts,consumers=joinKernelOtherConsumers;
+  const auto button=g_sgOriginalPowerButtonWakeFileTime.load();
+  const auto confirmed=sgSleepTimeoutSuccessfulExitTime();
+  joinKernelXml=timeoutXml(107,0,control==1?origin-1:control==2?nowFile+1:nowFile);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>4</Data><Data Name='EffectiveState'>5</Data>");
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  check(joinKernelPosts==posts&&joinKernelOtherConsumers==consumers&&
+        g_sgOriginalPowerButtonWakeFileTime.load()==button&&sgSleepTimeoutSuccessfulExitTime()==confirmed,
+        "unclassified classic event was promoted to a wake or confirmed state");
+  dispatch();
+  check(requestCount==(control?1U:0U)&&g_sgAutomaticSleepBudget.requests()==requestCount,
+        "live unclassified classic boundary must veto only the current timeout send");
+ }
  passed("timeout-current-unclassified-exit-veto");
 }
 static void timeoutObservationAction(int action){
@@ -164,12 +408,22 @@ static void timeoutObservationAction(int action){
  passed("timeout-initial-nonSleep-action-"+std::to_string(action));
 }
 static void timeoutObservationLateCompletion(){
- baseCycle(false,false);const auto origin=nowFile;timeoutSourceEvents={timeoutXml(506,1,origin)};
- at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
- at(nowTick+2001);sgSleepTimeoutTick();
- check(!g_sgSleepTimeoutObservation.waiting&&!timeoutTimerDue&&!requestCount,"source completion deadline was extended");
- drainTimeoutSource();sgSleepTimeoutTick();
- check(job->complete.load()&&!timeoutTimerDue&&!requestCount&&timeoutSourceQueries==1,"late worker resurrected retired request or repeated query");
+ for(const int offset:{-1,0,1}){
+  baseCycle(false,false);const auto origin=nowFile;timeoutSourceEvents={timeoutXml(506,1,origin)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+  check(bool(job),"source completion did not queue original read");
+  at(job->completionDueTick-1+static_cast<unsigned>(offset+1));
+  if(offset>0)sgSleepTimeoutTick();
+  drainTimeoutSource();
+  check(job->complete.load()&&timeoutSourceQueries==(offset<0?1U:0U)&&
+        (offset<0?job->entry==origin:job->error==ERROR_TIMEOUT&&!job->entry),
+        "worker starting at or after its deadline must not query Windows");
+  sgSleepTimeoutTick();
+  if(offset<0){check(sgSleepRetryActive()&&timerDue,"timely worker lost retry");dispatch();}
+  else check(!g_sgSleepTimeoutObservation.waiting&&!timeoutTimerDue&&!sgSleepRetryActive()&&
+        !g_sgAutomaticSleepBudget.requests(),"late worker resurrected the retired request");
+  check(requestCount==(offset<0?1:0),"wrong sleep request count around worker deadline");
+ }
  passed("timeout-source-expiry-and-late-completion-return");
 }
 static void timeoutObservationFinalManual(){
@@ -214,6 +468,29 @@ static void timeoutObservationCompletionDeadline(bool workerLate){
  check(!requestCount&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting,"expired completed result authorized or retained timeout");
  passed(workerLate?"timeout-worker-completed-after-deadline-before-UI":"timeout-timely-worker-result-expired-before-UI");
 }
+static void timeoutObservationCompletionDuringValidation(){
+ for(const bool expired:{false,true}){
+  baseCycle(false,false);const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();const auto job=g_sgSleepTimeoutObservation.job;
+  check(bool(job),"validation deadline: original read not queued");
+  drainTimeoutSource();
+  check(job->complete.load()&&job->entry==origin&&nowTick<job->completionDueTick,
+        "validation deadline: expected timely original result");
+  at(job->completionDueTick-2);
+  joinPowerReadHook=expired?+[]{at(nowTick+2);}: +[]{at(nowTick+1);};
+  sgSleepTimeoutTick();
+  check(!joinPowerReadHook,"validation deadline: reader hook was not reached");
+  if(expired)check(!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&!timeoutTimerDue&&
+        !g_sgSleepTimeoutObservation.waiting&&!g_sgLatestUserSleepEntryFileTime.load()&&!requestCount&&
+        !g_sgAutomaticSleepBudget.requests(),"expired source receipt refined the original intent during validation");
+  else {
+   check(sgSleepRetryActive()&&timerDue,"validation before cutoff lost the original timeout");
+   dispatch();check(requestCount==1,"valid source no longer reaches the existing sender");
+  }
+ }
+ passed("timeout-source-expiry-during-coordinator-validation");
+}
 static void receiptFresh();
 static ymcc::sleeppower::Dispatch::Receipt receiptAdmit(bool query,ULONGLONG delay);
 static void timeoutObservationQueryFailure(bool active){
@@ -232,7 +509,7 @@ static void timeoutObservationQueryFailure(bool active){
          "query-failure test did not establish the intended public boundary and active observation");
    const auto failure=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,nowTick,nowFile);
    check(bool(failure),"query failure did not enter actual ordered delivery");
-   timeoutQueryFailureActiveBranch();
+   timeoutQueryFailureActiveBranch(failure);
    g_sleepPowerDispatch.complete(failure,nowTick);
    if(!confirmed)
     check(!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutWindow.active()&&!requestCount,"query failure retained an unconfirmed observation");
@@ -399,7 +676,11 @@ static void receiptSettledCancel(){
   else if(std::string(kind)=="exit")g_exitRequested=true;
   else if(std::string(kind)=="generation")++generation;
   else if(std::string(kind)=="new-pbt")suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr);
-  else timeoutQueryFailureActiveBranch();
+  else{
+   const auto failure=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,nowTick,nowFile);
+   check(bool(failure),"settled cancellation control requires its real receipt");
+   timeoutQueryFailureActiveBranch(failure);g_sleepPowerDispatch.complete(failure,nowTick);
+  }
   timeoutSourceEvents={timeoutXml(506,1,original.fileTime100ns)};
   at(due);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
   check(!requestCount&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutWindow.active(),"settled observation survived real veto");
@@ -474,7 +755,11 @@ static void receiptSettledRetiredOriginal(){
    continue;
   }
   if(std::string(kind)=="off"){g_sgRetrySleepTimeout=false;sgSleepTimeoutStop("feature-off");}
-  else if(std::string(kind)=="query-failed")timeoutQueryFailureActiveBranch();
+  else if(std::string(kind)=="query-failed"){
+   const auto failure=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,nowTick,nowFile);
+   check(bool(failure),"retirement cancellation control requires its real receipt");
+   timeoutQueryFailureActiveBranch(failure);g_sleepPowerDispatch.complete(failure,nowTick);
+  }
   else{at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();}
   originalEntry(original.fileTime100ns);handle506(1,original.fileTime100ns);
   check(generation==gen&&g_sgTask.generation==0&&!g_sgSleepTimeoutWindow.active()&&!requestCount,"retired observation accepted its old queued original as a new cycle");

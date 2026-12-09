@@ -1,6 +1,6 @@
 // Measurement freshness, separate from transport/HWND leases. Pure consumption.
 import type { HudData, HudScalarId } from './monitorHudModel';
-import { fpsDisplayFresh } from './monitorFrameTime';
+import { hudFpsDisplayFresh } from './monitorFrameTime';
 export const HUD_FRESH_FAMILIES = ['hardware','cpuUsage','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'] as const;
 export type HudFreshFamily = typeof HUD_FRESH_FAMILIES[number];
 export type HudFreshUntil = Partial<Record<HudFreshFamily, number>>;
@@ -109,7 +109,7 @@ function computeMonitorSnapshotHasFreshData(view: import('./monitorData').Monito
   if (!view) return false;
   const fresh = (ts: unknown) => typeof ts === 'number' && Number.isFinite(ts) && ts > 0 && ts <= now && now - ts < 6000;
   const top = view.top;
-  if ((!view.hwDown && !top?.hwDown && fresh(top?.ts)) || fpsDisplayFresh(view.fps, now, view.hwDown)) return true;
+  if ((!view.hwDown && !top?.hwDown && fresh(top?.ts)) || hudFpsDisplayFresh(view.fps, now, view.hwDown)) return true;
   if (top?.cpuUsageValid === true && typeof top.cpuUsage === 'number' && Number.isFinite(top.cpuUsage) && top.cpuUsage >= 0 && top.cpuUsage <= 100 && fresh(top.cpuUsageTs)) return true;
   if (fresh(top?.coreUsageTs) && Array.isArray(top?.coreUsage)) {
     for (let i=0; i<Math.min(16,top.coreUsage.length); ++i) if (typeof top.coreUsage[i] === 'number' && Number.isFinite(top.coreUsage[i]) && top.coreUsage[i]! >= 0 && top.coreUsage[i]! <= 100) return true;

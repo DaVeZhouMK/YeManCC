@@ -21,7 +21,7 @@ enum class RouteFact : std::uint8_t {
 };
 
 class RouteFacts {
-    struct MoveStart {std::uint64_t request=0,refreshed=0,armed=0;};
+    struct MoveStart {std::uint64_t request=0,refreshed=0,armed=0,power=0;};
     struct MoveSubmission {MoveStart start;std::uint64_t frame=0,submitted=0;RouteFact api=RouteFact::PositionSubmitted;};
     static constexpr unsigned FirstMoveCapacity=16;
     MoveStart pendingMove_; // Policy worker only, as with the dispatch counters.
@@ -54,15 +54,16 @@ public:
         if(pointing)increment(RouteFact::ProducerQueuedPointerFrames);
     }
     void record(RouteFact fact) noexcept {increment(fact);}
-    void armFirstMove(std::uint64_t request,std::uint64_t refreshed,std::uint64_t armed) noexcept {
+    void armFirstMove(std::uint64_t request,std::uint64_t refreshed,std::uint64_t armed,std::uint64_t power) noexcept {
         pendingMove_={};
-        if(request && request<=refreshed && refreshed<=armed && firstMoveCount_.load(std::memory_order_relaxed)<FirstMoveCapacity)
-            pendingMove_={request,refreshed,armed};
+        if(power && request && request<=refreshed && refreshed<=armed && firstMoveCount_.load(std::memory_order_relaxed)<FirstMoveCapacity)
+            pendingMove_={request,refreshed,armed,power};
     }
     void cancelFirstMove() noexcept {pendingMove_={};}
-    template<class Clock> void recordMove(RouteFact api,bool detail,bool differentPoint,std::uint64_t frame,Clock clock) noexcept {
+    template<class Clock> void recordMove(RouteFact api,bool detail,bool differentPoint,std::uint64_t frame,
+                                          std::uint64_t framePower,Clock clock) noexcept {
         if(detail)increment(api);
-        if(!pendingMove_.armed || !differentPoint || frame<pendingMove_.armed)return;
+        if(!pendingMove_.armed || !differentPoint || frame<pendingMove_.armed || framePower!=pendingMove_.power)return;
         const auto start=pendingMove_;
         pendingMove_={}; // Do not relabel later motion if detail was disabled at first submission.
         if(!detail)return;
@@ -81,6 +82,7 @@ public:
             const auto& move=firstMoves_[i];
             if(move.submitted>tick)break;
             rows.push_back({{"requestTickMs",move.start.request},{"refreshProvedTickMs",move.start.refreshed},
+                {"requestPowerGeneration",move.start.power},
                 {"feedArmedTickMs",move.start.armed},{"frameTickMs",move.frame},{"submittedTickMs",move.submitted},
                 {"api",move.api==RouteFact::WakeSubmitted?"SendInput":"SetCursorPos"}});
         }

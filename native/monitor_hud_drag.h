@@ -34,6 +34,7 @@ public:
  bool changedBy(const Position& p)const{return p.revision<=maxSafeRevision&&p.revision>=source().revision&&
     (p.revision!=source().revision||!samePlacement(p,source()));}
  void cancel(){if(unsettled())position=before_;down_=moving_=tapped_=preview_=false;}
+ void forgetTap(){tapped_=false;}
  bool adopt(Position p){if(p.revision>maxSafeRevision||p.revision<source().revision||down_)return false;position=p;preview_=false;return true;}
  bool begin(unsigned id,bool touch,double x,double y,int left,int top,std::uint64_t at){
   if(position.locked||down_||preview_)return false;

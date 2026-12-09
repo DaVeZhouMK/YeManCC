@@ -4,9 +4,23 @@ import fs from'node:fs';import path from'node:path';import{pathToFileURL}from'no
 import{root,hash,readJson,assertionCalls,retained,current}from'./common.mjs';
 import{OLD_LABEL_ASSERT,NEW_LABEL_ASSERT}from'./preset-contract.mjs';
 import{resolveTemplateArtifact,copyTemplateArtifact,verifyTemplateCopy}from'./template-artifact.mjs';
+export function bindRetainedClockOutput(text,dir){
+ // The standalone runner auto-cleans scratch; the retained run already owns this evidence directory.
+ const standalone="import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';";
+ if(text.split(standalone).length!==2)throw Error('CONTROL_OUTPUT_ANCHOR_CHANGED');
+ return text.replace(standalone,`const withHwinfoFixtureOutput=(_explicit,_prefix,run)=>run(${JSON.stringify(dir)});`);
+}
+export function parseRetainedClockResult(stdout){
+ const marker='YMCC_HUD_CONTROL_CLOCK_RESULT ';
+ const lines=(stdout??'').split(/\r?\n/).filter(line=>line.startsWith(marker));
+ if(lines.length!==1)throw Error('CONTROL_CLOCK_RESULT_MISSING_OR_DUPLICATE');
+ const report=JSON.parse(lines[0].slice(marker.length));
+ if(!Array.isArray(report.cases)||report.passed!==report.cases.length||report.passed<1||report.browserTimerCallbacksExecuted!==0)throw Error('CONTROL_CLOCK_RESULT_INVALID');
+ return report;
+}
 export function runRetained(out,{ids=['control-clock'],templateMode='original',templateArtifact,toolAuthority}={}){const results=[];const tools=toolAuthority??lockMonitorToolScope(root,{templateArtifact});verifyMonitorToolScope(tools);
  for(const spec of retained.filter(item=>ids.includes(item.id))){const dir=path.join(out,spec.id);fs.mkdirSync(dir,{recursive:true});const file=path.join(root,spec.source),original=fs.readFileSync(file,'utf8');let text=original;
- if(spec.id==='control-clock'){const old="path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/desktop-output-20261011/control-clock')";if(text.split(old).length!==2)throw Error('CONTROL_OUTPUT_ANCHOR_CHANGED');text=text.replace(old,JSON.stringify(dir));}
+ if(spec.id==='control-clock')text=bindRetainedClockOutput(text,dir);
  let templateCopy=null,artifactRedirection=null;
  if(spec.id==='templates'){
   templateCopy=copyTemplateArtifact(templateArtifact??resolveTemplateArtifact(root),dir);
@@ -42,6 +56,7 @@ export function runRetained(out,{ids=['control-clock'],templateMode='original',t
  if(templateCopy){try{templateCopy=verifyTemplateCopy(templateCopy);}catch(error){fs.writeFileSync(path.join(dir,'template-artifact.json'),JSON.stringify({templateCopy,artifactRedirection,status:'FAIL',error:error.message},null,2));throw error;}fs.writeFileSync(path.join(dir,'template-artifact.json'),JSON.stringify({templateCopy,artifactRedirection},null,2));}
  verifyMonitorToolScope(tools);
  const receiptFile=path.join(dir,spec.receipt);
+ if(spec.id==='control-clock'&&run.status===0)fs.writeFileSync(receiptFile,JSON.stringify(parseRetainedClockResult(run.stdout),null,2),{flag:'wx'});
  const receipt=fs.existsSync(receiptFile)?readJson(receiptFile):null,loads=fs.existsSync(path.join(dir,'loads.json'))?readJson(path.join(dir,'loads.json')):null;
  if(loads?.toolAuthority&&JSON.stringify(loads.toolAuthority)!==JSON.stringify(tools))throw Error('MONITOR_TOOL_RETAINED_AUTHORITY_MISMATCH');
  const status=run.status===0&&receipt&&loads?.toolScopeVerified===true&&receipt.status!=='FAIL'?'PASS':'FAIL';

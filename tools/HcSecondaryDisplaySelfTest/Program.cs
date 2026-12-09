@@ -14,8 +14,8 @@ internal sealed class MemoryStore():Store("never-used-by-fixture")
         Loads.Add(name);if(RejectBattery&&name.StartsWith("battery-"))throw new Exception("display read battery state");
         return Data.TryGetValue(name,out var text)?JsonSerializer.Deserialize<T>(text,Policy.Json):default;
     }
-    public override void Save<T>(string name,T value){if(FailSave==name)throw new IOException("save fault");Data[name]=JsonSerializer.Serialize(value,Policy.Json);AfterSave?.Invoke();}
-    public override void Clear(string name)=>Data.Remove(name);
+    public override void Save<T>(string name,T value,Action? requireCommit=null){if(FailSave==name)throw new IOException("save fault");requireCommit?.Invoke();Data[name]=JsonSerializer.Serialize(value,Policy.Json);AfterSave?.Invoke();}
+    public override void Clear(string name,Action? requireCommit=null){requireCommit?.Invoke();Data.Remove(name);}
 }
 internal sealed class MemoryEc
 {

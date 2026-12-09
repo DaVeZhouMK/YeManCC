@@ -179,14 +179,21 @@ const policyScope=(main.includes('struct PowerWriteAdmissionRejected :')
  slice('class PowerPolicyWriteScope {','\n};')+'\n};';
 if(ioBodies.includes(bodies[6]) && bodies[6].includes('std::optional<PowerPolicyWriteScope> permit;'))
  ioBodies.splice(ioBodies.indexOf(bodies[6]),0,policyScope);
-const chargeRegistration=sectionCacheOnly?'':slice('static void reg_battery_charge() {','static void reg_secondary_display() {');
+const monitorUnderlayOnly=process.argv.includes('--monitor-underlay');
+const upgradeBoundariesOnly=process.argv.includes('--upgrade-boundaries');
+const omitChargeRegistration=monitorUnderlayOnly||upgradeBoundariesOnly;
+const chargeRegistration=sectionCacheOnly?'':omitChargeRegistration?'static void reg_battery_charge() { throw std::logic_error("Unselected battery charge fixture"); }':slice('static void reg_battery_charge() {','static void reg_secondary_display() {');
 const displayMembers=sectionCacheOnly?'':slice('struct DisplayModeInfo {','// Resolution choices must follow')+
  slice('static std::string displayModeId(','static std::vector<DisplayModeInfo> enumerateCurrentDisplayModes(');
-const displayRegistration=sectionCacheOnly?'':slice('static void reg_display() {','static void reg_gyro() {');
+const displayBody=sectionCacheOnly?'':slice('static void reg_display() {','static void reg_gyro() {');
+const displayRegistration=!displayBody.includes('ipc_on_queued_power(')?displayBody:
+  'namespace displayQueueFixture { using IpcFn=std::function<json(const json&)>;\n'+policyScope+'\n'+
+  slice('using QueuedPowerRequest =','static void ipc_on(const')+
+  slice('static void ipc_on_queued_power(','using ManualSteamIpcFn=')+displayBody+'\n}\nusing displayQueueFixture::reg_display;\n';
 const displayOwnerCheck=!sectionCacheOnly&&displayRegistration.includes('mouseModeBootOwnerCheck(')?extractMainMember(main,'mouseModeBootOwnerCheck').code:'';
 const displayRemember=sectionCacheOnly||!main.includes('static bool nativeRememberDisplayPreference(')?'':
  slice('static bool nativeRememberDisplayPreference(','static const GUID YM_GUID_YEMAN_SCHEME');
-const displayPowerScope=displayRegistration.includes('DISPLAY_POWER_EXPIRED')?extractMainMember(main,'captureTdpPowerScope').code+'\n':'';
+const displayPowerScope=displayRegistration.includes('DISPLAY_POWER_EXPIRED')?extractMainMember(main,'captureTdpPowerScope').code+'\n'+extractMainMember(main,'captureTdpPowerPublication').code+'\n':'';
 const brightnessGuids=sectionCacheOnly?'':slice('static const GUID YM_GUID_YEMAN_SCHEME','static void nativeApplyBrightness(int dir, bool enabled, int step) {');
 const brightnessBody=sectionCacheOnly?'':slice('static void nativeApplyBrightness(int dir, bool enabled, int step) {','// RTSS 锁帧：');
 let chargeValidation='';
@@ -320,8 +327,9 @@ if(publishedSpent)segments.cleanupUpgradePort.spentShortcut={
 };
 if(!sectionCacheOnly){
  segments.additionalProductionReaders=1;segments.total+=1;
- segments.charge={actualRegistration:true,operations:['get','refresh','set','release'],registeredHandlers:4,extractedFragments:3,externalDeviceOwner:'memory-only',registrationSha256:hash(chargeRegistration),validationSha256:hash(chargeValidation)};
- segments.ipcHandlers+=4;segments.total+=3;
+ if(!omitChargeRegistration){ segments.charge={actualRegistration:true,operations:['get','refresh','set','release'],registeredHandlers:4,extractedFragments:3,externalDeviceOwner:'memory-only',registrationSha256:hash(chargeRegistration),validationSha256:hash(chargeValidation)};
+ segments.ipcHandlers+=4;segments.total+=3; }
+ if(upgradeBoundariesOnly)segments.unselectedBatteryRegistration='THROWS_IF_CALLED';
  segments.display={actualRegistration:true,operations:['display.getModes','display.setMode','display.setTopology'],registeredHandlers:3,extractedFragments:displayRemember?6:5,displaySha256:hash(displayRegistration),brightnessSha256:hash(brightnessBody),rememberSha256:displayRemember?hash(displayRemember):null,feedbackHeader:'native/shortcut_feedback_native.h',deviceAndPowerApis:'explicit memory ports only'};
  segments.ipcHandlers+=2;segments.total+=segments.display.extractedFragments;
  if(displayOwnerCheck){segments.display.ownerGuardSha256=hash(displayOwnerCheck);segments.display.extractedFragments++;segments.total++;}

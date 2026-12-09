@@ -1,20 +1,31 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import vue from '@vitejs/plugin-vue';
 import { createSSRApp } from 'vue';
 import { renderToString } from 'vue/server-renderer';
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(?:([A-Z]):)/i, '$1:')), '..');
-const output = path.resolve(root, '../../Build/Validation/ScreenTouchpads');
-const server = await createServer({ root, server: { middlewareMode: true }, appType: 'custom' });
+import { createBootFileScratch } from './boot_modes_fixture/harness.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const scratch = createBootFileScratch();
+let server;
+const renders=[];
 try {
+  // No project config bundling, dependency pre-bundling or file watcher;
+  // keep any SSR cache contained in this owned G: directory.
+  server = await createServer({ root, configFile: false, envFile: false, publicDir: false,
+    cacheDir: scratch.root, plugins: [vue()], resolve: {alias: {'@': path.join(root,'src')}},
+    optimizeDeps: {noDiscovery: true, include: []},
+    server: {middlewareMode: true, watch: null, hmr: false}, appType: 'custom' });
   const { default: Component } = await server.ssrLoadModule('/src/components/ScreenTouchpadsSettings.vue');
   const originalSetup = Component.setup;
   for (const [name, config, expected] of [
     ['disabled', { enabled: false }, ['屏幕触摸板']],
     ['standalone-steam-error', { enabled:false, standaloneSpecialMode:'steamdeck', standaloneSpecialStatus:'steam-menu-unavailable' }, ['Steam 菜单不可用']],
     ['standalone-microphone-error', { enabled:false, standaloneSpecialMode:'ps5', standaloneSpecialStatus:'microphone-mute-failed' }, ['默认麦克风静音失败']],
-    ['legacy-xbox-buttons', { enabled: false, specialMask: 3, specialEnabled: true }, ['都开启']],
+    ['legacy-xbox-buttons', { enabled: false, specialMask: 3, specialEnabled: true, standaloneSpecialMode: 'off' }, ['开启Xbox按键']],
     ['legacy-rear-buttons', { enabled: false, rearMask: 2, rearEnabled: true }, ['选择组合']],
     ['steamdeck', { enabled: true, leftMode: 'steamdeck', rightMode: 'steamdeck' }, ['左侧映射', '右侧映射', 'SteamDeck 左触摸板 (Steam内设置)', 'SteamDeck 右触摸板 (Steam内设置)', '触摸板缩放', '触摸板显示透明度']],
     ['dual-ps5', { enabled: true, layout: 'dual', leftMode: 'dualsense', rightMode: 'dualsense' }, ['PS5 左触摸板 (Steam内设置)', 'PS5 右触摸板 (Steam内设置)']],
@@ -37,6 +48,10 @@ try {
       bindings.state.value = { ...bindings.state.value, layout: config.enabled ? 'dual' : 'off', ...config, available: true, steamDeckAvailable: true, ps5Available: true, visible: config.enabled };
       bindings.loading.value = false;
       expectedOverlays = bindings.overlaysEnabled.value;
+      if (name === 'legacy-xbox-buttons') {
+        assert.equal(bindings.specialSelection.value,1,'Legacy mask 3 must select Xbox Guide only');
+        assert.deepEqual(bindings.specialOptions.value.map(option=>option.value),[0,'steamdeck',1]);
+      }
       if (props.persona === 'steamdeck' || props.persona === 'dualsense-edge') {
         assert.equal(bindings.rearOptions.value.length, 4, 'Rear menu exposes exactly four choices');
         assert.deepEqual(bindings.rearOptions.value.map(option => option.label), props.persona === 'steamdeck'
@@ -72,8 +87,12 @@ try {
     for (const removed of ['模拟触摸自测', '键盘模式按区域中心判断方向', '左右区域已显示', 'screen-touchpad-test']) {
       assert.ok(!html.includes(removed), `${name}: removed UI still present: ${removed}`);
     }
-    await fs.mkdir(output, { recursive: true });
-    await fs.writeFile(path.join(output, `ui-${name}.html`), html, 'utf8');
+    renders.push({case:name,bytes:Buffer.byteLength(html),sha256:createHash('sha256').update(html).digest('hex')});
   }
-  console.log('SCREEN_TOUCHPADS_UI_RENDER_OK: actual Vue SFC renders disabled/native/WASD+mouse/arrows+mouse states');
-} finally { await server.close(); }
+} finally {
+  // A failed close still reports failure; do not erase a live server's cache.
+  await server?.close();
+  scratch.remove();
+}
+console.log('SCREEN_TOUCHPADS_UI_RENDER_OK: actual Vue SFC renders disabled/native/WASD+mouse/arrows+mouse states');
+console.log(JSON.stringify({ok:true,cases:renders.length,renders,noHtmlWritten:true}));

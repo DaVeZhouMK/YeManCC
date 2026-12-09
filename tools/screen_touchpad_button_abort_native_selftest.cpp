@@ -115,6 +115,33 @@ static void publicWakeDeliveryCases(HWND host){
  ++fixturePower.suspendSerial;deliver(205,true);
  check("wake-coalesced-ready-after-local-expiry-starts-only-new-boundary",ownerResumeRecovery.pending&&
      ownerResumeRecovery.powerGeneration==205&&ownerResumeRecovery.checks==0&&ownerResumeRecovery.repairs==0);
+
+ // The publisher has reopened by the time the old Ready reaches this consumer.
+ // A Boolean "currently awake" cannot make that old receipt authoritative.
+ ++fixturePower.suspendSerial;deliver(206,false);
+ const auto withdrawn=ownerLifecycleEpoch;
+ auto staleReady=fixturePower;staleReady.flags|=ymcc::sleeppower::kHardwareAllowed;
+ ++fixturePower.observedNotificationSequence;fixturePower.flags=staleReady.flags;
+ ownerSharedPowerChanged(staleReady);
+ check("wake-stale-ready-cannot-consume-withdrawal-or-start-verifier",ownerPowerWithdrawn&&
+     ownerLifecycleEpoch==withdrawn&&!ownerResumeRecovery.observed&&!ownerResumeRecovery.pending&&!ownerResumeRecovery.timer);
+ ownerSharedPowerChanged(fixturePower);
+ check("wake-current-ready-alone-starts-verifier-after-stale-receipt",!ownerPowerWithdrawn&&
+     ownerResumeRecovery.pending&&ownerResumeRecovery.timer&&
+     ymcc::sleeppower::samePowerRevocation(ownerResumeRecovery.powerScope,fixturePower));
+
+ // Advance again between owner validation and the verifier's recapture.
+ ++fixturePower.suspendSerial;deliver(207,false);
+ fixturePower.flags=staleReady.flags;const auto delivered=fixturePower;
+ ownerPowerCapture=[](ymcc::sleeppower::SharedPowerV1& out){
+  ++fixturePower.observedNotificationSequence;return ymcc::sleeppower::capturePower(fixturePowerRead,out);
+ };
+ ownerSharedPowerChanged(delivered);fixturePowerCallbacks();
+ check("wake-verifier-recapture-must-not-borrow-a-later-ready",!ownerResumeRecovery.pending&&!ownerResumeRecovery.timer&&
+     ownerResumeRecovery.powerGeneration==206&&fixturePower.observedNotificationSequence>delivered.observedNotificationSequence);
+ ownerSharedPowerChanged(fixturePower);
+ check("wake-verifier-recovers-on-the-actual-new-delivery",ownerResumeRecovery.pending&&ownerResumeRecovery.timer&&
+     ymcc::sleeppower::samePowerRevocation(ownerResumeRecovery.powerScope,fixturePower));
  cancelOwnerResumeRecovery("fixture-complete");initialized=false;owner=nullptr;nativeInputCandidateRequested=false;
 }
 static void wakeTimerCases(HWND host){

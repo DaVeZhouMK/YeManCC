@@ -7,8 +7,9 @@ internal sealed class MemoryStore() : Store("unused-by-mock")
     public string? FailSave;
     public bool FailClear;
     public override T? Load<T>(string name) where T:default => Data.TryGetValue(name,out var value)?JsonSerializer.Deserialize<T>(value,Policy.Json):default;
-    public override void Save<T>(string name,T value){if(FailSave==name)throw new IOException("mock disk full");Data[name]=JsonSerializer.Serialize(value,Policy.Json);}
-    public override void Clear(string name){if(FailClear)throw new IOException("mock clear failed");Data.Remove(name);}
+    public Action<string>? BeforeCommit;
+    public override void Save<T>(string name,T value,Action? requireCommit=null){if(FailSave==name)throw new IOException("mock disk full");BeforeCommit?.Invoke(name);requireCommit?.Invoke();Data[name]=JsonSerializer.Serialize(value,Policy.Json);}
+    public override void Clear(string name,Action? requireCommit=null){if(FailClear)throw new IOException("mock clear failed");BeforeCommit?.Invoke(name);requireCommit?.Invoke();Data.Remove(name);}
 }
 internal sealed class Fake(Route route) : IChargeProvider
 {
@@ -613,6 +614,7 @@ internal static class Program
             {Console.Error.WriteLine("FAIL unknown software policy starvation scenario; executed=0");Environment.ExitCode=2;return;}
             SoftwarePolicyStarvationFixture.Run(args[1],args[2]);return;
         }
+        if(args.Length==1&&args[0]=="--operation-admission"){InProcessFixture.RunOperationAdmission();return;}
         if(args.Length==1&&args[0]=="--in-process"){InProcessFixture.Run();return;}
         if(args.Length!=0)
         {

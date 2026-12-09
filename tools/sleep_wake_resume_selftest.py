@@ -251,7 +251,7 @@ void reset(){
  procs.clear();enumeration.clear();blacklist.clear();facts.clear();focusCalls=emitCalls=0;
  assert(fixtureOpenHandles==0);fixtureNtDispatches.clear();markerWritesAllowed=true;onThreadQuery={};onIdentityQuery={};onProcessOpen={};onNtResume={};onHandleIdentity={};onFileReadComplete={};
  inventoryReads=legacyEnumerationCalls=0;markerDirectoryUnknown=false;ymcc::processInventory::inventoryStatus=ymcc::processInventory::Status::Complete;
- generation=7;tick=0;error=0;retry=false;owner={};g_sgWakeRecovery={};g_sgWakeAcceptedMarkers.clear();g_sgLastGameWakeGeneration=0;
+ g_sgKernelCycles.reset();generation=7;tick=0;error=0;retry=false;owner={};g_sgWakeRecovery={};g_sgWakeAcceptedMarkers.clear();g_sgLastGameWakeGeneration=0;
  g_sgZeroDispatchWakeBoundary.reset();
  g_sgWakeRecoveryPending=false;g_sgWakeRecoveryParked=false;g_exitRequested=false;g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_sgInSuspend=true;g_sgGameActuallySuspended=true;g_manualPausedPid=0;g_guardEnabled=true;g_sgPauseResume=true;
 }
@@ -1208,7 +1208,7 @@ bool sgResumeClassificationObserved(unsigned long long){return fixtureClassifica
     while intent_depth:intent_depth+=(masked[intent_end]=='{')-(masked[intent_end]=='}');intent_end+=1
     wake_boundaries+='\n'+source[intent_match.start():intent_end]+'\n'
     cpp=cpp.replace('int passed=0;',wake_boundaries+'\n#undef CloseHandle\n'+marker_dispatch+'\n#define CloseHandle fakeClose\n'+hibernate_dispatch+'\n'+wake_dispatch+'\nint passed=0;')
-    cpp=cpp.replace(' generation=7;tick=0;', ' g_sleepRecoveryAutoEnabled=false;g_sleepRecoveryAutoPending=false;g_sleepRecoveryAutoConfigEpoch=1;g_sgTask={};g_sgRepairEligible=true;g_sgRetryInProgress=false;g_sgSleepCycleActive=true;inlineResumeCalls=0;generation=7;tick=0;')
+    cpp=cpp.replace(' g_sgKernelCycles.reset();generation=7;tick=0;', ' g_sgKernelCycles.reset();g_sleepRecoveryAutoEnabled=false;g_sleepRecoveryAutoPending=false;g_sleepRecoveryAutoConfigEpoch=1;g_sgTask={};g_sgRepairEligible=true;g_sgRetryInProgress=false;g_sgSleepCycleActive=true;inlineResumeCalls=0;generation=7;tick=0;')
     if a.p0_case == 'wake-admission-replay':
         replay_anchor=' if(rejections)return 23;'
         assert cpp.count(replay_anchor)==1
@@ -1446,6 +1446,34 @@ int passed=0;''')
      assert(inlineResumeCalls==1&&g_sgWakeRecoveryPending&&g_sgWakeRecovery.entries.front().done&&exists(100));
      at(10000);assert(procs[100].calls==0&&exists(100));
      pass("S4 does not delegate to a done entry in the actual current recovery batch");
+     for(const bool successor:{true,false}){
+       reset();marker(100);g_powerLifecycle=PowerLifecycle::Resuming;
+       const auto before=g_sgLatestSleepEntryFileTime.load();
+       const ULONGLONG original=before+1000;
+       SgWorkItem receipt{SgWork::WakeHibernate,generation};
+       receipt.wakeOriginal107=original;
+       receipt.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+       receipt.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();
+       if(successor)g_sgKernelCycles.record(506,{original+1,generation,1});
+       sgRealWake("resume_hibernate",generation,&receipt);
+       assert(g_sgLatestSleepEntryFileTime.load()==before&&inlineResumeCalls==!successor&&exists(100)&&owner.markerOwned);
+     }
+     pass("S4 real dispatch rejects prior queued receipt when the next kernel entry is only journaled");
+     for(const bool successor:{true,false}){
+       reset();marker(100);procs[100].depth=0;g_powerLifecycle=PowerLifecycle::Ready;
+       const auto text=sgReadFile(SG_SLEEP_LEASE_DIR+L"\\100.txt");
+       g_sgWakeAcceptedMarkers[{SG_SLEEP_LEASE_DIR,100}]={procs[100].created,text};
+       const auto published=g_sgLatestSleepEntryFileTime.load();const auto original=published+1000;
+       const auto seq=g_sleepPowerDispatch.observedSleepBoundarySequence();const auto serial=g_sharedPowerSuspendSerial.load();
+       sgQueueStrictWakeConfirmationUnlocked(owner,generation,seq,serial,text,original);
+       assert(g_sgWakeRecoveryPending&&g_sgWakeRecovery.entries.size()==1&&g_sgWakeRecovery.entries.front().strictConfirmation);
+       if(successor)g_sgKernelCycles.record(506,{original+1,generation,1});
+       at(0);
+       assert(g_sgLatestSleepEntryFileTime.load()==published&&g_sleepPowerDispatch.observedSleepBoundarySequence()==seq&&
+              g_sharedPowerSuspendSerial.load()==serial&&procs[100].ntCalls==0);
+       assert(exists(100)==successor&&owner.markerOwned==successor&&"strict S4 confirmation retired a lease across a journal-only successor");
+     }
+     pass("strict S4 confirmation leaves newer-cycle lease intact without repeating a resume call");
      std::cout<<"sleep wake recovery production-header selftest:""")
 
     def production_function(name):
@@ -1566,8 +1594,11 @@ for marker_name in ['sgReadResumeMarkerChecked','nativeValveValidateOwnedSuspend
         original_body=original_marker_function(marker_name)
         if marker_name=='sgReadResumeMarkerChecked':cpp+='\n#undef CloseHandle\n'+original_body+'\n#define CloseHandle fakeClose\n'
         else:cpp+='\n'+original_body+'\n'
-current_headers=[]
-current_wake_ports=[]
+timeout_native=(r/'native/sleep_timeout_native.inc').read_text('utf-8-sig')
+entry_check=re.search(r'^static bool sgKernelPowerWakePredatesLatestEntry\([^;{}]*\) \{.*?^\}',timeout_native,re.M|re.S)
+assert entry_check, 'production kernel entry guard missing'
+current_headers=['#include "sleep_kernel_cycle.h"']
+current_wake_ports=['static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;',entry_check[0]]
 if 'sgAcquireResumeFiles(' in h:
     start='template<class Current>\nstatic ymcc::sleepLegacyResume::ResumeLease sgAcquireResumeFiles('
     assert source.count(start)==1

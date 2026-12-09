@@ -1,9 +1,22 @@
 // Actual preview owner logic with memory-only child-window/channel APIs. This does
 // NOT create a HWND and must not be reported as native-window pixel acceptance.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild');
-const out=path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/templates-tdp-content-20261010');fs.mkdirSync(out,{recursive:true});
-const mocks={ './api':'export const windowApi={}', './ipc':'export const isNativeRuntime=false;export function on(){return ()=>{}}', './monitorData':'export function subscribeMonitorTdpState(){return ()=>{}}export function acquireMonitorDemand(){return ()=>{}}export async function readMonitorSnapshot(){return null}export function subscribeMonitorSnapshot(){return ()=>{}}' };
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd(),workspace='G:/YeManCC-Work';
+assert(!process.env.ESBUILD_BINARY_PATH,'Unset ESBUILD_BINARY_PATH for this fixture');
+function workspaceFile(file){
+ const physical=fs.realpathSync.native(file),relative=path.relative(workspace,physical);
+ assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&fs.statSync(physical).isFile(),'Dependency must resolve inside the workspace');
+ return physical;
+}
+await withHwinfoFixtureOutput(null,'native-hud-preview',async(out)=>{
+const req=createRequire(path.join(root,'package.json')),esbuild=workspaceFile(req.resolve('esbuild'));
+const scoped={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:workspaceFile(createRequire(esbuild).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`))};
+const previous=Object.fromEntries(Object.keys(scoped).map(k=>[k,process.env[k]]));
+Object.assign(process.env,scoped);let stop;
+try {
+const {build,stop:stopBuild}=req(esbuild);stop=stopBuild;
+const mocks={ './monitorGameLogo':'export function subscribeMonitorGameLogo(){throw Error("Unexpected game-logo subscription")}', './api':'export const windowApi={}', './ipc':'export const isNativeRuntime=false;export function on(){return ()=>{}}', './monitorData':'export function subscribeMonitorTdpState(){return ()=>{}}export function acquireMonitorDemand(){return ()=>{}}export async function readMonitorSnapshot(){return null}export function subscribeMonitorSnapshot(){return ()=>{}}' };
 const bundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export {createHudPreviewOwner,HUD_PREVIEW_MAX_MS} from './src/bridge/monitorHudPreview.ts';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'memory-only-native',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]&&a.importer.endsWith('monitorHudPreview.ts')?{path:a.path,namespace:'fake'}:null);b.onLoad({filter:/.*/,namespace:'fake'},a=>({contents:mocks[a.path],loader:'ts'}))}}]});
 const file=path.join(out,'native-preview-owner-under-test.mjs');fs.writeFileSync(file,bundle.outputFiles[0].text);const m=await import('file:///'+file.replaceAll('\\','/')+'?'+Date.now());const cases=[];
 const check=(name,fn)=>{fn();cases.push(name)};
@@ -18,11 +31,48 @@ function harness(options={}){
   subscribe(cb){listener=cb;subscriptions++;cb(snapshot);return()=>{listener=null;subscriptions--}},
   subscribeTdpState(cb){tdpListener=cb;tdpUsers++;cb({mode:null,status:'unknown',watts:null,proof:null,revision:0,confirmedAt:null});return()=>{tdpListener=null;tdpUsers--}},
   acquire(){if(options.throwAcquire)throw Error('acquire-failed');acquired++;return()=>{acquired--}},
-  async readOnce(){calls.push(['read-once']);if(options.throwRead)throw Error('read-failed');return snapshot},
+  async readOnce(){calls.push(['read-once']);if(options.throwRead)throw Error('read-failed');return options.read ? options.read() : snapshot},
   childClosed(cb){closed=cb;events++;return()=>{closed=null;events--}},
   setTimer(fn,ms){const id=nextTimer++;timers.set(id,{fn,ms});return id},clearTimer(id){timers.delete(id)},baseUrl:()=> 'https://app.localhost/index.html#/rtss',
  };
  const owner=m.createHudPreviewOwner(deps);return{owner,calls,channels,timers,snapshot,send(value){listener?.(value)},sendTdp(value){tdpListener?.(value)},tdpUsers:()=>tdpUsers,closed(id){closed?.(id)},counts:()=>({acquired,subscriptions,events}),fire(ms){const timer=[...timers].find(([,t])=>t.ms===ms);assert(timer);timers.delete(timer[0]);timer[1].fn()},setNow(v){now=v}};
+}
+// An event-loop checkpoint drains all resulting Promise jobs without using a wall-clock timeout.
+for (const end of ['close','dispose','childClosed','handshake timeout','owner deadline']) {
+ let finishRead; const heldRead=new Promise(resolve=>{finishRead=resolve});
+ const h=harness({ack:end!=='handshake timeout',read:()=>heldRead});
+ let outcome='pending';
+ const settled=h.owner.open(m.normalizeMonitorOutput()).then(id=>{outcome=`opened ${id}`},()=>{outcome='closed'});
+ await new Promise(setImmediate);
+ assert.equal(h.calls.filter(c=>c[0]==='read-once').length,1);
+ assert.equal(h.owner.isOpen(),end!=='handshake timeout');
+ assert.equal(outcome,'pending','an active open still waits for the initial read');
+ if(end==='childClosed')h.closed(23);
+ else if(end==='handshake timeout')h.fire(15000);
+ else if(end==='owner deadline')h.fire(m.HUD_PREVIEW_MAX_MS);
+ else h.owner[end]();
+ await new Promise(setImmediate);
+ const atClose=outcome,packetCount=h.channels[0].packets.length;
+ finishRead(h.snapshot);await settled;
+ check(`${end} rejects open independently of the suspended read and the late read cannot revive it`,()=>{
+  assert.deepEqual([atClose,outcome],['closed','closed']);assert.equal(h.owner.isOpen(),false);
+  assert.equal(h.channels[0].packets.length,packetCount);assert(h.channels[0].closed);
+  assert.deepEqual(h.counts(),{acquired:0,subscriptions:0,events:0});assert.equal(h.tdpUsers(),0);assert.equal(h.timers.size,0);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='close'),end==='childClosed'?[]:[['close',23]]);
+ });
+}
+{
+ let finishRead; const heldRead=new Promise(resolve=>{finishRead=resolve});
+ const h=harness({read:()=>heldRead}),prefs=m.normalizeMonitorOutput();
+ const opening=h.owner.open(prefs);await new Promise(setImmediate);
+ h.setNow(101000);h.send({...h.snapshot,seq:2,fps:{...h.snapshot.fps,fps:71}});
+ finishRead(h.snapshot);
+ const id=await opening;
+ check('An owned deferred read completes opening without overwriting newer passive data',()=>{
+  assert.equal(id,23);assert.equal(h.channels[0].packets.at(-1).data.values.fps,71);
+  assert.equal(h.calls.filter(c=>c[0]==='read-once').length,1);
+ });
+ h.owner.dispose();
 }
 {
  const h=harness({available:false});await assert.rejects(h.owner.open(m.normalizeMonitorOutput()),/没有 YMCC 原生窗口接口/);
@@ -57,6 +107,29 @@ for(const fail of ['throwCreate','throwAcquire','throwRead']){
 {
  let resolve;const deferred=new Promise(r=>resolve=r),h=harness({deferCreate:deferred});const pending=h.owner.open(m.normalizeMonitorOutput());h.owner.dispose();resolve(27);await assert.rejects(pending);
  check('Delayed native create after owner disposal closes exact late child, without orphan or takeover',()=>{assert.deepEqual(h.calls.filter(c=>c[0]==='close'),[['close',27]]);assert.equal(h.counts().acquired,0)});
+}
+for(const closedId of [27, 99]){
+ let resolve;const deferred=new Promise(r=>resolve=r),h=harness({deferCreate:deferred});
+ const pending=h.owner.open(m.normalizeMonitorOutput());
+ await new Promise(setImmediate);
+ assert.equal(h.calls.filter(c=>c[0]==='create').length,1);
+ h.closed(closedId);
+ resolve(27);
+ if(closedId===27){
+  await assert.rejects(pending,/真实预览窗口已关闭/);
+  check('Owned child retirement before the create reply rejects immediately without a duplicate close',()=>{
+   assert.equal(h.owner.isOpen(),false);assert.deepEqual(h.counts(),{acquired:0,subscriptions:0,events:0});
+   assert.equal(h.tdpUsers(),0);assert.equal(h.timers.size,0);assert(h.channels[0].closed);
+   assert.deepEqual(h.calls.filter(c=>c[0]==='close'),[]);
+  });
+ }else{
+  await new Promise(setImmediate);
+  h.channels[0].onmessage({data:{kind:'ymcc-hud-preview-ready',token:'preview-owned-token-000001'}});
+  assert.equal(await pending,27);
+  check('An unrelated child retirement before the create reply does not cancel the owned preview',()=>assert(h.owner.isOpen()));
+  h.owner.dispose();
+  assert.deepEqual(h.calls.filter(c=>c[0]==='close'),[['close',27]]);
+ }
 }
 {
  const h=harness();await h.owner.open(m.normalizeMonitorOutput());h.setNow(106000);h.send({...h.snapshot,seq:2});
@@ -93,7 +166,7 @@ check('Preview route skips main shell hardware, gamepad and autostart startup',(
 check('Child source has no collector, snapshot polling, main-window close or fixture fallback',()=>{assert(!child.includes('makeHudFixture'));assert(!child.includes('readMonitorSnapshot'));assert(!child.includes('acquireMonitorDemand'));assert(!child.includes("'window.close'"));assert(child.includes('windowApi.closeChild(childId)'));assert(child.includes("raw.data?.source !== 'ymcc-uniform'"))});
 // Exercise passive subscription through the actual singleton wrapper as well.
 globalThis.__previewHubTest={calls:[],now:Date.now(),available:true};
-const hubBundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export {subscribeMonitorSnapshot,readMonitorSnapshot} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'mock-hub-ipc',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'hub-fake'}:null);b.onLoad({filter:/.*/,namespace:'hub-fake'},a=>({loader:'ts',contents:a.path==='./api'?`export const fs={async readTextFile(){throw Error('No legacy-file read in preview subscription test')}}`:`export async function invoke(cmd){const f=globalThis.__previewHubTest;f.calls.push(cmd);if(cmd==='monitor.snapshot')return {schema:1,session:1,relayEpoch:1,generation:1,seq:1,collectedAt:f.now,available:f.available,topActive:false,fpsActive:false,hwDown:false,top:JSON.stringify({ts:f.now,tdpW:21,tempC:58}),fps:JSON.stringify({ts:f.now,fps:77})};if(cmd==='monitor.takeover')return {ok:true,cleaned:true};return {ok:true}}`}))}}]});
+const hubBundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export {subscribeMonitorSnapshot,readMonitorSnapshot} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'mock-hub-ipc',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'hub-fake'}:null);b.onLoad({filter:/.*/,namespace:'hub-fake'},a=>({loader:'ts',contents:a.path==='./api'?`export const fs={async readTextFile(){throw Error('No legacy-file read in preview subscription test')}}`:`export function on(){return ()=>{}} export async function invoke(cmd){const f=globalThis.__previewHubTest;f.calls.push(cmd);if(cmd==='monitor.snapshot')return {schema:1,session:1,relayEpoch:1,generation:1,seq:1,collectedAt:f.now,available:f.available,topActive:false,fpsActive:false,hwDown:false,top:JSON.stringify({ts:f.now,tdpW:21,tempC:58}),fps:JSON.stringify({ts:f.now,fps:77})};if(cmd==='monitor.takeover')return {ok:true,cleaned:true};return {ok:true}}`}))}}]});
 const hubFile=path.join(out,'passive-snapshot-under-test.mjs');fs.writeFileSync(hubFile,hubBundle.outputFiles[0].text);const hub=await import('file:///'+hubFile.replaceAll('\\','/')+'?'+Date.now());let observations=[];
 const off=hub.subscribeMonitorSnapshot(value=>observations.push(value)),bad=hub.subscribeMonitorSnapshot(()=>{throw Error('isolated display error')});
 check('Passive subscription itself issues no native calls or polling',()=>assert.equal(globalThis.__previewHubTest.calls.length,0));
@@ -101,4 +174,11 @@ await Promise.all([hub.readMonitorSnapshot(),hub.readMonitorSnapshot()]);
 check('Subscribers share one in-flight singleton read and duplicate replies publish once',()=>{assert.equal(globalThis.__previewHubTest.calls.filter(x=>x==='monitor.snapshot').length,1);assert.equal(observations.length,2);assert.equal(observations[1].fps.fps,77)});
 const later=[];const laterOff=hub.subscribeMonitorSnapshot(v=>later.push(v));check('Late subscriber receives existing snapshot without another native read',()=>{assert.equal(later.length,1);assert.equal(later[0].fps.fps,77)});
 globalThis.__previewHubTest.available=false;await hub.readMonitorSnapshot();check('Unavailable snapshot publishes null instead of preserving old data',()=>assert.equal(observations.at(-1),null));off();bad();laterOff();check('Unsubscription does not stop another consumer/collector',()=>assert.equal(globalThis.__previewHubTest.calls.filter(x=>x==='monitor.start'||x==='monitor.stop').length,0));delete globalThis.__previewHubTest;
-const report={suite:'YMCC native desktop preview ownership',passed:cases.length,cases,actualNativeWindowCreated:false,actualPixelAcceptance:false,scope:'Production owner with inert HWND/channel/demand APIs and static child admission checks; no installed app or desktop control'};fs.writeFileSync(path.join(out,'NATIVE-PREVIEW-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const report={suite:'YMCC native desktop preview ownership',passed:cases.length,cases,actualNativeWindowCreated:false,actualPixelAcceptance:false,scope:'Production owner with inert HWND/channel/demand APIs and static child admission checks; no installed app or desktop control'};console.log(JSON.stringify(report,null,2));
+
+} finally {
+ try { stop?.(); } finally {
+  for(const [key,value] of Object.entries(previous))value===undefined?delete process.env[key]:process.env[key]=value;
+ }
+}
+});

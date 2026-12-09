@@ -319,10 +319,11 @@ inline void ownerResumeContinueOnWindowMessage(HWND window,UINT message) {
     if(message!=WM_NULL&&message!=WM_PAINT&&message!=WM_INPUT&&message!=WM_MOUSEMOVE&&message!=WM_SETCURSOR)return;
     if(GetTickCount64()>=r.retryOnMessageAt)runOwnerResumeCheck(r.serial);
 }
-inline bool ownerResumeReady(unsigned long long powerGeneration) {
+inline bool ownerResumeReady(unsigned long long powerGeneration,const ymcc::sleeppower::SharedPowerV1* delivered=nullptr) {
     auto& r=ownerResumeRecovery;const auto window=owner.load();
     if(!powerGeneration||!r.observed||!initialized||inputTeardown||!nativeInputCandidateRequested||!onOwnerThread(window))return false;
     ymcc::sleeppower::SharedPowerV1 power;
+    const auto powerCurrent=[&]{return (!delivered||ymcc::sleeppower::samePowerRevocation(*delivered,power))&&ownerPowerCurrent(power);};
     if(r.consumedEpoch==ownerLifecycleEpoch){
         // A coalesced power notification may revoke the exact Ready scope
         // without a new suspend. Continue only the original live budget.
@@ -330,12 +331,12 @@ inline bool ownerResumeReady(unsigned long long powerGeneration) {
             !ownerPowerCapture||!ownerPowerCurrent)return r.pending;
         if(r.pending&&ownerPowerCurrent(r.powerScope))return true;
         if(!ownerPowerCapture(power)||power.generation!=r.powerGeneration||power.suspendSerial!=r.powerScope.suspendSerial||
-            !ownerPowerCurrent(power))return r.pending;
+            !powerCurrent())return r.pending;
         if(GetTickCount64()>=r.deadline){finishOwnerResumeRecovery("expired");return false;}
         stopOwnerResumeTimer();r.powerScope=power;r.awaitingPower=false;r.clean=0;r.status="checking";r.pending=true;
         armOwnerResumeCheck(250);return r.pending;
     }
-    if(!ownerPowerCapture||!ownerPowerCurrent||!ownerPowerCapture(power)||power.generation!=powerGeneration)return false;
+    if(!ownerPowerCapture||!ownerPowerCurrent||!ownerPowerCapture(power)||power.generation!=powerGeneration||!powerCurrent())return false;
     // A notification/query can close and reopen admission without a new sleep.
     // It may withdraw resources, but cannot refund this episode's repair limit.
     if(r.powerGeneration==power.generation&&r.powerScope.suspendSerial==power.suspendSerial)return r.pending;

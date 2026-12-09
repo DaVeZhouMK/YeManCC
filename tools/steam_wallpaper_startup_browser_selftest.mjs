@@ -40,11 +40,11 @@ if(hudTeardownVariant&&(hudOnlyVariant!=='already-defined'||onlyScenario!=='cold
 if(hudStartupVariant&&(hudOnlyVariant!=='already-defined'||onlyScenario!=='cold-connected-later'||bindingWaitVariant!=='normal'||teardownVariant||hudTeardownVariant||!selectedArgs.includes('--single-viewport')))throw Error('HUD_STARTUP_VARIANT_SCOPE');
 const overrideIndex=selectedArgs.indexOf('--wallpaper-source'),wallpaperSourceOverride=overrideIndex<0?null:path.resolve(selectedArgs[overrideIndex+1]||'');
 if(teardownVariant&&(onlyScenario!=='late-home-no-route-remount'||bindingWaitVariant||bootstrapConsumers||!selectedArgs.includes('--single-viewport')))throw Error('WALLPAPER_TEARDOWN_VARIANT_SCOPE');
-if(wallpaperSourceOverride&&!bindingWaitVariant&&!teardownVariant&&!(onlyScenario==='normal-home-delayed-holder'&&selectedArgs.includes('--single-viewport')))throw Error('Wallpaper source fault selection requires an explicit original scenario variant');
+if(wallpaperSourceOverride&&!bindingWaitVariant&&!teardownVariant&&!(['normal-home-delayed-holder','late-home-silent-router'].includes(onlyScenario)&&selectedArgs.includes('--single-viewport')))throw Error('Wallpaper source fault selection requires an explicit original scenario variant');
 if(bindingWaitVariant&&(!['normal','hidden','dispose','off','invalid','revoked'].includes(bindingWaitVariant)||onlyScenario!=='cold-connected-later'))throw Error('Native binding wait requires the original cold-connected-later scenario and one known variant');
 const viewports=bindingWaitVariant||selectedArgs.includes('--single-viewport')?[{width:1280,height:800}]:[{width:1280,height:800},{width:1920,height:1200},{width:1920,height:1080},{width:3840,height:2160}];
 if(!out)throw Error('validation directory required (react.js and react-dom.js)');
-const scenarios=['shared-connected','cold-connected-later','legacy-cold-no-ready','send-once-fails','hidden-then-visible','remount-on-shared-socket','dispose-while-mounted','late-home-no-route-remount','late-home-native-selection','late-home-delayed-native-root','late-nonhome-idle','normal-home-delayed-holder','detail-ignores-home-holder','pending-ready-dedupe','screensaver-obscures-visible-main','screensaver-keeps-main-focus','home-qam-same-foreground'];
+const scenarios=['shared-connected','cold-connected-later','legacy-cold-no-ready','send-once-fails','hidden-then-visible','remount-on-shared-socket','dispose-while-mounted','late-home-no-route-remount','late-home-native-selection','late-home-delayed-native-root','late-home-silent-router','late-nonhome-idle','normal-home-delayed-holder','detail-ignores-home-holder','pending-ready-dedupe','screensaver-obscures-visible-main','screensaver-keeps-main-focus','home-qam-same-foreground'];
 const wakeScenario='win5-wake-no-dom-focus';
 if(onlyScenario&&!scenarios.includes(onlyScenario)&&onlyScenario!==wakeScenario)throw Error('Unknown wallpaper scenario: '+onlyScenario);
 const wakeFlags=selectedArgs.filter(arg=>arg==='--wake-variant'||arg.startsWith('--wake-variant='));
@@ -171,8 +171,10 @@ try{
     if(normalHome)ReactDOM.flushSync(()=>globalRoot.render(React.createElement('div',{'data-outside-home':true,className:'native-home'},React.createElement(NativeImages,{appid:'945360',previousAppid:'570',preloadAppid:'999'}))));
     // Steam has already rendered this cached page. addPatch below registers a
     // patch but deliberately never asks this existing page root to render again.
-    if((globalCarrier||realSiblingStartup)&&scenario!=='late-home-delayed-native-root')ReactDOM.flushSync(()=>reactRoot.render(React.createElement(Original)));
-    const nativeWindow={m_BrowserWindow:window,m_locationPathname:homePage?'/library/home':lateNonhome?'/library/collections':'/library/app/730',m_history:{listen(listener){historyListeners.add(listener);return()=>historyListeners.delete(listener)}}};
+    const silentRouter=scenario==='late-home-silent-router';
+    if((globalCarrier||realSiblingStartup)&&scenario!=='late-home-delayed-native-root'&&!silentRouter)ReactDOM.flushSync(()=>reactRoot.render(React.createElement(Original)));
+    const nativeHistory={listen(listener){historyListeners.add(listener);return()=>historyListeners.delete(listener)}};
+    const nativeWindow={m_BrowserWindow:window,m_locationPathname:silentRouter?undefined:homePage?'/library/home':lateNonhome?'/library/collections':'/library/app/730',m_history:silentRouter?undefined:nativeHistory};
     const patches=new Map(),logs=[];const host={get __YMCC_DECKY_MIRROR__(){return bindingWaitVariant?window.__YMCC_DECKY_MIRROR__:bootstrap},addEventListener:(...args)=>window.addEventListener(...args),removeEventListener:(...args)=>window.removeEventListener(...args),console:{info:value=>logs.push(value)},...(bootstrapConsumers?{setTimeout:window.setTimeout.bind(window),clearTimeout:window.clearTimeout.bind(window)}:{})};
     // Explicit module teardown control uses the same production discovery and
     // real React root, with inert Full-mode exports and no native game/popup.
@@ -224,6 +226,7 @@ try{
     if(scenario==='hidden-then-visible')Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});
     const mount=(appId='730')=>{const props=homePage||appId===null?{}:{match:{params:{appid:appId}}};const route=patches.get(homePage?'/library/home':'/library/app/:appid')({children:React.createElement(Original,props)});reactRoot.render(route.children);};
     if(!globalCarrier&&!hudOnlyVariant)mount(detailScope?null:'730');window.startup={hudControl:{host,installHud,disposeHud,get diagnostic(){return host.__YMCC_STEAM_MONITOR_HUD__}},remountGlobals(){ReactDOM.flushSync(()=>globalRoot.render(null));renderedGlobals=[];ReactDOM.flushSync(renderGlobals);},client,scheduled,scheduleTrace,updater,socketHistory,dismount,stopReconcile,hudStatus(){return host.__YMCC_STEAM_MONITOR_HUD__?.inspect()??null},get bootstrapEvents(){return bootstrapEvents},get placementsDisposed(){return placementsDisposed},provideBinding(kind='normal'){window.__YMCC_DECKY_MIRROR__=kind==='off'?{...bootstrap,wallpaperProtocol:undefined,...(hudOnlyVariant?{hudProtocol:undefined}:{})}:kind==='invalid'?{...bootstrap,endpoint:'ws://example.com:18181/mirror'}:kind==='revoked'?{...bootstrap,revoked:true}:bootstrap;},get socket(){return socket},logs,timers,patches,resources,globalComponents,navigate(path){nativeWindow.m_locationPathname=path;for(const listener of historyListeners)listener({pathname:path},'PUSH')},mountNative(){reactRoot.render(React.createElement(Original))},changeNativeSelection(appId,replace){nativeAppId=appId;if(replace)nativeGeneration++;rerenderNative()},showNativeHolder(){nativeHolderReady=true;rerenderNative()},disposeGlobals(){if(bootstrapConsumers)window.removeEventListener('ymcc-decky-bootstrap',countBootstrap);if(bootstrapHandler)window.removeEventListener('ymcc-decky-bootstrap',bootstrapHandler);globalRoot.unmount();globalElement.remove()},get sockets(){return sockets},mount,dispose,unmount(){reactRoot.unmount();reactRoot=ReactDOM.createRoot(document.getElementById('root'))}};
+    if(silentRouter)startup.publishRouteSilently=path=>{nativeWindow.m_locationPathname=path;nativeWindow.m_history=nativeHistory;};
    },{scenario,bindingWaitVariant,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement});
    if(scenario===wakeScenario){
     const {wakeForegroundCase}=await import('./steam_wallpaper_wake_browser_case.mjs');
@@ -578,6 +581,31 @@ try{
     check(idle.scans===0,'unrelated non-home subtree mutations cause zero wallpaper whole-document scans');
     await page.evaluate(()=>{startup.dispose();startup.unmount();startup.disposeGlobals();startup.client.dispose()});
     results.push({viewport,scenario,idle});await page.close();continue;
+   }
+   if(scenario==='late-home-silent-router'){
+    await page.waitForFunction(()=>startup.client.snapshot().connected&&document.querySelector('#decky-globals span'));
+    await page.evaluate(()=>{startup.mountNative();startup.hint=revision=>startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision:revision})});});
+    await page.locator('.native-home-root').waitFor();
+    await page.evaluate(()=>startup.hint(1));
+    check(await page.locator('[data-ymcc-wallpaper-fallback-route]').count()===0,'foreground hint with an unknown route cannot adopt cached Home');
+    await page.evaluate(()=>{startup.publishRouteSilently('/library/collections');startup.hint(2);});
+    check(await page.locator('[data-ymcc-wallpaper-fallback-route]').count()===0,'foreground hint outside Home cannot adopt cached Home');
+    await page.evaluate(()=>startup.publishRouteSilently('/library/home'));
+    check(await page.locator('[data-ymcc-wallpaper-fallback-route]').count()===0,'Steam did not notify the plugin or remount the cached Home');
+    await page.evaluate(()=>startup.hint(3));
+    try{await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-fallback-route]')&&document.querySelector('.native-home [data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});}
+    catch(error){
+      const state=await page.evaluate(()=>({logs:startup.logs,contexts:startup.socket.sent.filter(m=>m.command==='wallpaper.context'),resources:startup.resources(),focus:document.hasFocus(),visible:document.visibilityState}));
+      fs.writeFileSync(path.join(out,`SILENT-HOME-FAIL-${viewport.width}x${viewport.height}.json`),JSON.stringify(state,null,2));throw error;
+    }
+    const repeated=await page.evaluate(async()=>{
+      const read=document.getElementsByClassName;let scans=0;const initial=startup.socket.sent.length;
+      document.getElementsByClassName=function(name){if(name==='native-home-root')scans++;return read.call(this,name);};
+      try{for(let i=0;i<20;i++)startup.hint(i+4);await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));}
+      finally{document.getElementsByClassName=read;}
+      return {scans,extraContexts:startup.socket.sent.slice(initial).filter(m=>m.command==='wallpaper.context').length,history:startup.resources().historyListeners};
+    });
+    check(repeated.scans===0&&repeated.extraContexts===0&&repeated.history===1,'mounted Home uses one history listener and performs no extra scans or requests on foreground hints');
    }
    if(!scenario.startsWith('late-home-'))await page.locator('[data-ymcc-wallpaper-route]').waitFor();
    if(scenario==='pending-ready-dedupe'){

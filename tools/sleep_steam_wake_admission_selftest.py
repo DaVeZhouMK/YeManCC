@@ -289,9 +289,21 @@ check('a joined admission relays the original runtime Wake and guards duplicate 
 
 s0=main[main.index('case WM_SG_S0_WAKE:'):main.index('case WM_SG_S4_WAKE:')]
 
-check('confirmed S0 wake arms Steam even if shared duplicate classification returns early',bool(re.search(r'sgHandleModernStandbyWake\(true\);\s*sleepRecoveryAutoArm\(currentPowerGeneration\(\)\);',s0)))
-
-check('confirmed retry-abort wake preserves Steam entry after owned recovery queued',bool(re.search(r'sgAbortSleepIntent\("s0-user-power-button-wake",\s*eventFileTime\);\s*sleepRecoveryAutoArm\(currentPowerGeneration\(\)\);',s0)))
+manual_s0=s0[s0.index('const auto buttonSleepSequence='):s0.index('if (entryFailure) {',s0.index('const auto buttonSleepSequence='))]
+delivery_guard=manual_s0[:manual_s0.index('if (sgKernelPowerWakePredatesLatestEntry(')]
+check('manual S0 delivery revalidates the original generation, suspend ingress and qualified kernel entry',
+      all(field in delivery_guard for field in ['fanDeliveryGeneration==currentPowerGeneration()',
+          'buttonSleepSequence==observedSequence','buttonSuspendSerial==g_sharedPowerSuspendSerial.load(',
+          'latestControlSuspendEntryAt()','laterEntry<=eventFileTime','!g_exitRequested.load(']) and
+      manual_s0.index('!sgRenewCancellationReady(eventFileTime)')<manual_s0.index('if (!deliverButtonWake("before-wake-recovery")) return 0;'))
+for stage,call in [
+    ('modern-wake','sgHandleModernStandbyWake(true,eventFileTime,fanDeliveryGeneration,buttonSleepSequence,buttonSuspendSerial);'),
+    ('classification','sgFinishResumeClassification("power-button-wake",eventFileTime);'),
+    ('retry-abort','sgAbortSleepIntent("s0-user-power-button-wake", eventFileTime);'),
+]:
+    check('confirmed S0 '+stage+' rechecks the original permit before arming Steam',
+          bool(re.search(re.escape(call)+r'\s*if\s*\(deliverButtonWake\("after-'+stage+r'"\)\)\s*sleepRecoveryAutoArm\(fanDeliveryGeneration\);',manual_s0)))
+check('all manual S0 Steam arms use the guarded original generation',manual_s0.count('sleepRecoveryAutoArm(')==3)
 
 s4=main[main.index('case WM_SG_S4_WAKE:'):main.index('case WM_SG_RESUME_GAME_FOCUS:')]
 

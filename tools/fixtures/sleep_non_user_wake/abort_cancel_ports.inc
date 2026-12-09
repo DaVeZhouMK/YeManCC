@@ -144,7 +144,7 @@ static std::string sgFormatFactFileTime(ULONGLONG){return "original-time";}
 #include "sgPublishSleepEventTime.inc"
 #include "sgRememberKernelSleepEntry.inc"
 static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
-static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long){throw std::runtime_error("unexpected key feedback return");}
+static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long generation){if(generation)throw std::runtime_error("unexpected nonzero key feedback return");}
 #include "openHardwareWriteGate.inc"
 static void sgStopResumeClassificationWait(const char*){barrier("classification-stop");}
 static void sgSleepTimeoutStop(const char*){barrier("timeout-stop");}
@@ -256,6 +256,7 @@ static ULONGLONG sgKernelPowerEventFileTime(const std::string&){return incoming.
 namespace ymcc::abnormalsleep {static void publishConfirmedWake(std::atomic<ULONGLONG>& marker,ULONGLONG at){sgPublishSleepEventTime(marker,at);}}
 #include "sleep_residency_evidence.h"
 #include "sleep_kernel_cycle.h"
+#include "sleep_static_wake_schedule.h"
 static void sgSleepTimeoutRecordSystemSuccess(ULONGLONG){}
 static void sgSleepTimeoutRecordKernel(int id,int reason,ULONGLONG at,ULONGLONG generation,bool continuing=false,bool ended=false,
         ymcc::sleeppower::KernelCycleIdentity identity={}) {
@@ -335,6 +336,13 @@ static void publishSelected(){
     else if(selectedEvent=="new-suspend")g_sleepPowerDispatch.callback(PBT_APMSUSPEND,400,[](const auto&){return true;},400);
     else if(selectedEvent=="new-query")g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,400,[](const auto&){return true;},400);
     else if(selectedEvent=="resume-only")g_sleepPowerDispatch.callback(PBT_APMRESUMEAUTOMATIC,400,[](const auto&){return true;},400);
+    else if(selectedEvent.starts_with("journal-")){
+        const ULONGLONG stamp=selectedEvent=="journal-older506"?250: selectedEvent=="journal-equal506"?300:400;
+        const int reason=selectedEvent=="journal-display506"?12:selectedEvent=="journal-unknown506"?-1:1;
+        sgSleepTimeoutRecordKernel(506,reason,stamp,currentPowerGeneration());
+        if(selectedEvent=="journal-new506-then-display")
+            for(ULONGLONG at=410;at<510;++at)sgSleepTimeoutRecordKernel(506,12,at,currentPowerGeneration());
+    }
     else {
         incoming={506,selectedEvent=="new506-user"?1:0,0,selectedEvent=="late506-old"?250ULL:400ULL};
         if(selectedEvent=="missing506")incoming.originalTime=0;
@@ -761,6 +769,22 @@ int main(int argc,char** argv){try{
     if(selectedStage=="lifetime"){
         g_sgCancellationReady.bind(currentPowerGeneration(),300,0);
         g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;
+        if(selectedEvent.starts_with("journal-")){
+            publishSelected();
+            const auto entry=g_sgKernelCycles.latest().entry.at;
+            const bool current=selectedEvent=="journal-equal506"||selectedEvent=="journal-older506"||selectedEvent=="journal-display506";
+            const auto expectedEntry=selectedEvent=="journal-equal506"?300ULL:selectedEvent=="journal-older506"?250ULL:
+                selectedEvent=="journal-new506-then-display"?509ULL:400ULL;
+            const bool allowedWithoutRenew=sgRenewCancellationReady(300,false);
+            const bool renewed=sgRenewCancellationReady(300);
+            const bool ok=entry==expectedEntry&&
+                g_sgLatestSleepEntryFileTime.load()==200&&currentPowerGeneration()==11&&!g_sleepPowerDispatch.observedSequence()&&
+                allowedWithoutRenew==current&&renewed==current;
+            std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",true},
+                {"safe",ok},{"normal",ok},{"journalEntry",entry},{"allowedWithoutRenew",allowedWithoutRenew},
+                {"renewAccepted",renewed},{"physicalCalls",0}}).dump()<<'\n';
+            return ok?0:2;
+        }
         if(selectedEvent=="display-idle"){
             incoming={506,12,0,400};
             sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
@@ -771,7 +795,7 @@ int main(int argc,char** argv){try{
             const bool afterSuspend=fixtureNativePowerAdmitted();
             const bool ok=afterDisplay&&rawDisplay==400&&!afterSuspend;
             std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"safe",ok},{"normal",ok},
-                {"afterDisplayAllowed",afterDisplay},{"rawDisplayEntry",rawDisplay},{"afterSuspendAllowed",afterSuspend},{"physicalCalls",0}}).dump()<<'\n';
+                {"callbackPublished",rawDisplay==400&&g_sgLatestSleepEntryFileTime.load()==450},{"afterDisplayAllowed",afterDisplay},{"rawDisplayEntry",rawDisplay},{"afterSuspendAllowed",afterSuspend},{"physicalCalls",0}}).dump()<<'\n';
             return ok?0:2;
         }
         if(selectedEvent.starts_with("query"))g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,400,[](const auto&){return true;},400);
@@ -815,7 +839,7 @@ int main(int argc,char** argv){try{
     sgAbortSleepIntent(queryCancel?"query-canceled":"inert-fixture-cancel",selectedEvent=="late506-before-cancel"?500:0);
     if(publisher.joinable())publisher.join();
     const auto phase=g_powerLifecycle.load();
-    const bool superseding=selectedEvent=="new506-user"||selectedEvent=="new506-nonuser"||selectedEvent=="partial-running-confirmation"||selectedEvent=="unknown-running-confirmation"||selectedEvent=="new-suspend"||selectedEvent=="new-query"||selectedEvent=="exit";
+    const bool superseding=selectedEvent=="journal-new506"||selectedEvent=="new506-user"||selectedEvent=="new506-nonuser"||selectedEvent=="partial-running-confirmation"||selectedEvent=="unknown-running-confirmation"||selectedEvent=="new-suspend"||selectedEvent=="new-query"||selectedEvent=="exit";
     const bool early=selectedStage!="nt-return"&&selectedStage!="trace-log"&&selectedStage!="episode-close"&&selectedStage!="gate-open-log";
     const bool safe=!fanResumeCalls&&(!superseding||(!fixtureNativePowerAdmitted()&&!rearmCalls&&!readyNotices&&!sharedReadyCalls&&(selectedStage=="gate-open-log"||phase!=PowerLifecycle::Ready)&&(!early||resumeCalls==0)));
     const bool mediaScopeMatches=mediaReadyNotice==json{{"generation",currentPowerGeneration()},{"source","sleep-intent-canceled"},
@@ -823,11 +847,16 @@ int main(int argc,char** argv){try{
     const bool normal=superseding||(resumeCalls==(keepResumeFailure?0U:1U)&&rearmCalls==1&&readyNotices==1&&mediaScopeMatches&&sharedReadyCalls==1&&sharedReadyGeneration==g_powerGeneration&&phase==PowerLifecycle::Ready&&fixtureNativePowerAdmitted());
     const bool steamCancelExpected=queryCancel&&!superseding;
     const bool steamCancelMatches=steamCancelCalls==(steamCancelExpected?1u:0u)&&steamCancelAtReady==steamCancelExpected;
-    const bool delivered=!raced||eventPublished;
+    const bool journalOnly=selectedEvent.starts_with("journal-");
+    const auto journalEntry=journalOnly?g_sgKernelCycles.latest().entry.at:0;
+    const auto expectedJournalEntry=selectedEvent=="journal-older506"?250: selectedEvent=="journal-equal506"?300:400;
+    const bool originalJournalBoundary=!journalOnly||(journalEntry==expectedJournalEntry&&g_sgLatestSleepEntryFileTime.load()==200&&
+        g_sgOriginalPowerButtonWakeFileTime.load()==300&&currentPowerGeneration()==11&&!g_sleepPowerDispatch.observedSequence());
+    const bool delivered=(!raced||eventPublished)&&originalJournalBoundary;
     const bool leaseDirectoriesReturned=files.finish();
     std::cout<<json({{"ntCallsWithBothLeases",ntCallsWithBothLeases},{"leaseDirectoriesReturned",leaseDirectoriesReturned},
         {"steamCancelCalls",steamCancelCalls},{"steamCancelAtReady",steamCancelAtReady},{"steamCancelMatches",steamCancelMatches},
         {"mediaReadyNotice",mediaReadyNotice},{"mediaScopeMatches",mediaScopeMatches},
-        {"settlementQueries",WakeGameResume::queryCalls},{"rawHardwareAllowed",hardwareWriteAllowed()},{"effectiveHardwareAllowed",fixtureNativePowerAdmitted()},{"ntCalls",ntCalls},{"focusCalls",focusCalls},{"markerRemovals",markerRemovals},{"suspendCount",suspendCount},{"operationHeldAtPublication",operationHeld},{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",delivered},{"resumeCalls",resumeCalls},{"rearmCalls",rearmCalls},{"readyNotices",readyNotices},{"gateOpenCalls",gateOpenCalls},{"phase",static_cast<int>(phase)},{"safe",safe},{"normal",normal},{"originalEntry",g_sgLatestSleepEntryFileTime.load()},{"originalWake",g_sgOriginalPowerButtonWakeFileTime.load()},{"taskGeneration",g_sgTask.generation},{"markerOwned",ownedTarget.markerOwned},{"pendingSuspend",g_sleepPowerDispatch.pendingSuspend()},{"physicalCalls",0}}).dump()<<'\n';
+        {"settlementQueries",WakeGameResume::queryCalls},{"rawHardwareAllowed",hardwareWriteAllowed()},{"effectiveHardwareAllowed",fixtureNativePowerAdmitted()},{"ntCalls",ntCalls},{"focusCalls",focusCalls},{"markerRemovals",markerRemovals},{"suspendCount",suspendCount},{"operationHeldAtPublication",operationHeld},{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",delivered},{"journalEntry",journalEntry},{"originalJournalBoundary",originalJournalBoundary},{"resumeCalls",resumeCalls},{"rearmCalls",rearmCalls},{"readyNotices",readyNotices},{"gateOpenCalls",gateOpenCalls},{"phase",static_cast<int>(phase)},{"safe",safe},{"normal",normal},{"originalEntry",g_sgLatestSleepEntryFileTime.load()},{"originalWake",g_sgOriginalPowerButtonWakeFileTime.load()},{"taskGeneration",g_sgTask.generation},{"markerOwned",ownedTarget.markerOwned},{"pendingSuspend",g_sleepPowerDispatch.pendingSuspend()},{"physicalCalls",0}}).dump()<<'\n';
     return delivered&&safe&&normal&&steamCancelMatches&&leaseDirectoriesReturned&&ntCallsWithBothLeases==ntCalls&&!(suspendCount>0&&!markerFile)&&!(selectedEvent=="unknown-running-confirmation"&&!ownedTarget.markerOwned)?0:2;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 3;}}

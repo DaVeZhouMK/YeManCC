@@ -1,6 +1,6 @@
 import { registry } from './api';
 import { loadSettings, updateSettings, getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState } from './settingsRepository';
-import { captureTaskBatchPower, withFirstTaskPower, type TaskPower } from './yeman';
+import { bindScheduledTaskPower, captureTaskBatchPower, withFirstTaskPower, type TaskPower } from './yeman';
 
 // Only the current user's controller launch shortcut. Game Bar/Win+G remain available.
 export const GAME_BAR_CONTROLLER_PATH = 'Software\\Microsoft\\GameBar';
@@ -19,24 +19,28 @@ function serialized<T>(run: () => Promise<T>): Promise<T> {
 function notify(enabled: boolean): void {
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(GAME_BAR_CONTROLLER_CHANGED_EVENT, { detail: { enabled } }));
 }
-async function rawState(): Promise<0 | 1 | null> {
-    const value: unknown = await registry.read('HKCU', GAME_BAR_CONTROLLER_PATH, GAME_BAR_CONTROLLER_VALUE);
+type ReadPower = Pick<TaskPower, 'powerScope' | 'publicationRevision' | 'check'>;
+async function rawState(power: ReadPower): Promise<0 | 1 | null> {
+    power.check();
+    const value: unknown = await registry.readGameBarController(power.powerScope, publication(power));
+    power.check();
     if (value === 0 || value === 1) return value;
     if (value === null) return null;
     throw new Error('Game Bar 手柄入口的 Windows 设置无效。');
 }
 /** Read only. An absent value uses Windows' controller-shortcut default. */
-export async function readGameBarControllerEnabled(): Promise<boolean> {
-    return (await rawState()) !== 0;
+export async function readGameBarControllerEnabled(origin?: ReadPower): Promise<boolean> {
+    const power = origin ?? bindScheduledTaskPower(captureTaskBatchPower());
+    return (await rawState(power)) !== 0;
 }
-function publication(power: TaskPower): number {
+function publication(power: ReadPower): number {
     if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交 Game Bar 手柄入口设置。');
     return power.publicationRevision;
 }
 async function apply(enabled: boolean, power: TaskPower, current: () => void): Promise<void> {
     current();
     const desired = enabled ? 1 : 0;
-    const before = await rawState();
+    const before = await rawState(power);
     current();
     await power.confirm();
     current();
@@ -44,7 +48,7 @@ async function apply(enabled: boolean, power: TaskPower, current: () => void): P
     const written = await registry.writeGameBarController(enabled, power.powerScope, publication(power));
     current();
     if (written !== true) throw new Error('Windows 未确认 Game Bar 手柄入口设置写入。');
-    const after = await rawState();
+    const after = await rawState(power);
     await power.confirm();
     current();
     if (after !== desired) throw new Error('Game Bar 手柄入口设置回读不一致，请检查 Windows 设置。');
@@ -61,7 +65,8 @@ export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<vo
     const abort = () => lifetime.abort();
     if (signal?.aborted) abort();
     signal?.addEventListener('abort', abort, { once: true });
-    startupFlight = withFirstTaskPower(lifetime.signal, power => serialized(async () => {
+    startupFlight = withFirstTaskPower(lifetime.signal, admitted => serialized(async () => {
+        const power = bindScheduledTaskPower(admitted);
         const current = () => {
             assertSettingsGeneration(generation);
             if (revision !== manualRevision) throw new Error('Game Bar 启动设置已由用户操作接管。');
@@ -86,7 +91,7 @@ export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<vo
 export async function setGameBarControllerEnabled(enabled: boolean): Promise<void> {
     if (typeof enabled !== 'boolean') throw new Error('Game Bar 手柄入口必须为开启或关闭。');
     const generation = getSettingsGeneration();
-    const power = captureTaskBatchPower();
+    const power = bindScheduledTaskPower(captureTaskBatchPower());
     const powerPublicationRevision = publication(power);
     ++manualRevision; // Revoke an older startup read before the explicit operation is queued.
     startupLifetime?.abort();

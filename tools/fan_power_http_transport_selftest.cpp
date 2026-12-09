@@ -104,8 +104,11 @@ bool fanHostPowerMayResume(){return fanHostPowerMayWrite();}
 bool fanActivityIntentPresent(){return fixtureIntent.load();}
 #include "FanResumeScheduleResult.inc"
 static FanResumeScheduleResult fanHostScheduleFanResume(unsigned long long,bool=false,unsigned long long=0);
-void fanLeaseKeepaliveArm(const std::string&,const char*,ULONGLONG=0){++leaseArms;}
-struct FixtureDisplay{ULONGLONG epoch(){return 1;}} g_monitorFanDisplay;
+static std::string fixtureCurrentLease;
+static ULONGLONG fixtureDisplayEpoch=1;
+static unsigned fixtureLeaseResponseStage=0;
+void fanLeaseKeepaliveArm(const std::string& lease,const char*,ULONGLONG=0){++leaseArms;fixtureCurrentLease=lease;}
+struct FixtureDisplay{ULONGLONG epoch(){return fixtureDisplayEpoch;}} g_monitorFanDisplay;
 int availabilityQueries=0;
 BOOL countedDataAvailable(HINTERNET h,LPDWORD count){++availabilityQueries;return WinHttpQueryDataAvailable(h,count);}
 static BOOL fixtureQueryHeaders(HINTERNET request,DWORD info,LPCWSTR name,LPVOID buffer,LPDWORD bytes,LPDWORD index){
@@ -117,6 +120,15 @@ static BOOL fixtureQueryHeaders(HINTERNET request,DWORD info,LPCWSTR name,LPVOID
   if(fixtureProvider->claimRemoteImport(offer.scope,fixtureChosenHost.load(),offer.purpose))++fixtureBusinessClaims;
  }
  if((info&~WINHTTP_QUERY_FLAG_NUMBER)==WINHTTP_QUERY_STATUS_CODE)++fixtureStatusCalls;
+ if(result&&(info&~WINHTTP_QUERY_FLAG_NUMBER)==WINHTTP_QUERY_STATUS_CODE&&fixtureCase.starts_with("resume-lease-")){
+  ++fixtureLeaseResponseStage;
+  if((fixtureLeaseResponseStage==1&&fixtureCase=="resume-lease-power-race")||
+     (fixtureLeaseResponseStage==2&&fixtureCase=="resume-lease-get-power-race"))++fixtureFanGeneration;
+  if(fixtureLeaseResponseStage==2&&fixtureCase=="resume-lease-manual-race"){
+   ++fixtureDisplayEpoch;
+   fixtureCurrentLease="new-manual-lease-0002";
+  }
+ }
  if((info&~WINHTTP_QUERY_FLAG_NUMBER)==WINHTTP_QUERY_STATUS_CODE&&fixtureRevokeAtStatus.exchange(false)){
   std::lock_guard<std::mutex> lock(g_fanActivityMx);
   fixtureIntent=false;++g_fanActivity.revision;fixtureIntent=true;++g_fanActivity.revision;
@@ -141,6 +153,9 @@ static BOOL fixtureAddHeaders(HINTERNET request,LPCWSTR text,DWORD length,DWORD 
 static bool fanHostPhysicalWakeCurrent(){return g_fanPhysicalWake.physical(currentFanPowerGeneration());}
 static std::atomic<unsigned> fixtureObservationSleeps{0};
 static void fixtureSleep(DWORD delay){
+ if(fixtureLeaseResponseStage>=2&&fixtureCase=="resume-lease-bad-ok"){
+  ++fixtureObservationSleeps;fixtureClockAdvance=16000;return;
+ }
  if(fixtureStatusCalls.load()>=2 &&
    (fixtureCase=="business-unknown"||fixtureCase=="business-other-request"||fixtureCase=="business-running-global-ready"||fixtureCase=="business-duplicate-key"||fixtureCase=="business-phase-conflict")){
   ++fixtureObservationSleeps;fixtureClockAdvance=16000;return;
@@ -212,7 +227,7 @@ int legacyMain(int argc,char** argv){
  }
  else ok=fanHostEmergencyPost(mode=="post-safe"?L"/api/close":L"/api/resume","fixture",2,mode=="post-safe",&status,1,"native.power",&body);
  if(sharedCancel.joinable())sharedCancel.join();
- std::cout<<json{{"ok",ok},{"status",status},{"bodyBytes",body.size()},{"bodyParsed",!body.empty()&&!json::parse(body,nullptr,false).is_discarded()},{"elapsedMs",GetTickCount64()-started},{"availabilityQueries",availabilityQueries},{"authRejected",authRejected},{"headerFailed",headerFailed},{"leaseArms",leaseArms},{"fixtureClaims",fixtureBusinessClaims},{"lifecycle",lifecycle},{"requestViews",requestViews},{"reopened",reopened},{"unexpectedDrains",unexpectedDrains}}.dump()<<"\n";return 0;
+ std::cout<<json{{"ok",ok},{"status",status},{"bodyBytes",body.size()},{"bodyParsed",!body.empty()&&!json::parse(body,nullptr,false).is_discarded()},{"elapsedMs",GetTickCount64()-started},{"availabilityQueries",availabilityQueries},{"authRejected",authRejected},{"headerFailed",headerFailed},{"leaseArms",leaseArms},{"armedLease",leaseArms?fixtureCurrentLease:std::string{}},{"currentLease",fixtureCurrentLease},{"leaseResponseStage",fixtureLeaseResponseStage},{"fanGeneration",currentFanPowerGeneration()},{"displayEpoch",fixtureDisplayEpoch},{"clockAdvancedAfterObservationSleeps",fixtureObservationSleeps.load()},{"fixtureClaims",fixtureBusinessClaims},{"lifecycle",lifecycle},{"requestViews",requestViews},{"reopened",reopened},{"unexpectedDrains",unexpectedDrains}}.dump()<<"\n";return 0;
 }
 
 static int businessMain(int argc,char** argv) try {

@@ -2,8 +2,15 @@
  * The diagnostic record omits real response binding/fence. Any admitted
  * presentation uses explicit inert fixture labels and remains INCOMPLETE.
  * No archived value selects code, a path, a command or a setting operation. */
-import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import crypto from 'node:crypto';import {createRequire} from 'node:module';import {fileURLToPath} from 'node:url';import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {createRequire} from 'node:module';import {fileURLToPath} from 'node:url';import {spawnSync} from 'node:child_process';
+import {freshFanEvidenceDir} from '../fan-api-log-consumer/evidence-dir.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url)),defaultRepo=path.resolve(here,'../../../..'),sha=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const tempRoot=path.resolve('G:/YeManCC-Work/Temp');
+function freshGpuWorkDir(raw,repoRoot){
+ const dir=freshFanEvidenceDir(raw),relative=path.relative(repoRoot,dir);
+ if(!relative||(!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative)))throw Error('WORK_MUST_BE_OUTSIDE_REPOSITORY');
+ return dir;
+}
 const providers=new Set(['intel-gmm','rog-apu','rog-vram']),verification=new Set(['none','pending_restart','verified','default_read','unconfirmed','driver_changed','not_effective']),optionId=v=>typeof v==='string'&&/^(?:auto|mib:[1-9][0-9]{0,6})$/.test(v),uint=v=>Number.isSafeInteger(v)&&v>=0&&v<=0xffffffff;
 function sanitize(event,index){
  if(!event||event.domain!=='performance'||event.event!=='machine-capability'||event.capability!=='gpu.dedicatedMemory')throw Error('UNSUPPORTED_GPU_SIGNAL');
@@ -19,28 +26,37 @@ export async function replayGpuMemorySignals({repoRoot=defaultRepo,events=[],sou
  const result={schemaVersion:1,kind:'gpu-memory-log-signal-consumption',status:'BLOCKED',sourceArchive:sourceArchive&&/^[a-f0-9]{64}$/i.test(sourceArchive.sha256??'')?{sha256:sourceArchive.sha256,stable:sourceArchive.stable===true}:null,evidence:[],sourceHashes:[],sourceChanges:[],diagnostics:[],remainingGaps:['Capability logs do not contain original response binding/fence. Presentation uses explicit inert fields; no hardware binding, save operation, native dispatch or physical effect is accepted.'],claims:{hardwareValidated:false,operatingSystemSleepPerformed:false,installedApplicationMutated:false,fullProductAcceptance:false,exactEventTimelineReplayed:false},summary:{}};
  let dir,ownedCreated=false;try{
   if(!Array.isArray(events)||!events.length||events.length>20000)throw Error('BOUNDED_GPU_EVENTS_REQUIRED');const filtered=events.map(sanitize);
-  const root=fs.realpathSync(repoRoot);if(!workDir)throw Error('FRESH_WORK_DIRECTORY_REQUIRED');dir=path.resolve(workDir);const relative=path.relative(root,dir);if(!relative||(!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative)))throw Error('WORK_MUST_BE_OUTSIDE_REPOSITORY');fs.mkdirSync(path.dirname(dir),{recursive:true});fs.mkdirSync(dir,{recursive:false});ownedCreated=true;
+  const root=fs.realpathSync(repoRoot);
+  if(workDir!==undefined){dir=freshGpuWorkDir(workDir,root);fs.mkdirSync(dir);ownedCreated=true;}
+  const temp=dir??tempRoot;
+  if(!fs.lstatSync(temp).isDirectory()||path.relative(temp,fs.realpathSync.native(temp)))throw Error('PLAIN_GPU_TEMP_REQUIRED');
   const req=createRequire(path.join(root,'package.json')),esbuild=req('esbuild'),actual=new Map();
-  const entry=path.join(root,'tools/ymcc_sim/global/gpu-memory-signals/log-fixture.ts'),bundle=path.join(dir,'consumer.mjs');
+  const entry=path.join(root,'tools/ymcc_sim/global/gpu-memory-signals/log-fixture.ts'),bundle=dir&&path.join(dir,'consumer.mjs');
   const plugin={name:'exact-source-read-hashes',setup(build){build.onLoad({filter:/\.(?:[cm]?js|tsx?|json)$/},args=>{const bytes=fs.readFileSync(args.path),rel=path.relative(root,args.path).split(path.sep).join('/'),digest=crypto.createHash('sha256').update(bytes).digest('hex');if(actual.has(rel)&&actual.get(rel)!==digest)throw Error('SOURCE_CHANGED_DURING_COMPILE');actual.set(rel,digest);return{contents:bytes,loader:path.extname(args.path)==='.ts'?'ts':path.extname(args.path)==='.json'?'json':'js'};});}};
-  const compiled=await esbuild.build({absWorkingDir:root,entryPoints:[entry],outfile:bundle,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',metafile:true,plugins:[plugin]});
+  const compiled=await esbuild.build({absWorkingDir:root,entryPoints:[entry],outfile:bundle,write:false,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',metafile:true,plugins:[plugin]});
   for(const required of ['src/bridge/gpuDedicatedMemory.ts','src/bridge/ipc.ts'])if(!actual.has(required))throw Error('REAL_PRODUCT_MODULE_NOT_COMPILED');
-  const inputFile=path.join(dir,'filtered-events.json'),outputFile=path.join(dir,'consumer-result.json');fs.writeFileSync(inputFile,JSON.stringify({events:filtered}));fs.writeFileSync(path.join(dir,'metafile.json'),JSON.stringify(compiled.metafile,null,2));
+  const input=JSON.stringify({events:filtered}),code=compiled.outputFiles[0].text;
+  const inputFile=dir&&path.join(dir,'filtered-events.json'),outputFile=dir&&path.join(dir,'consumer-result.json');
+  if(dir){fs.writeFileSync(bundle,code,{flag:'wx'});fs.writeFileSync(inputFile,input,{flag:'wx'});fs.writeFileSync(path.join(dir,'metafile.json'),JSON.stringify(compiled.metafile,null,2),{flag:'wx'});}
   result.sourceHashes=[...actual].map(([path,sha256])=>({path,sha256}));result.sourceHashes.push({path:'tools/ymcc_sim/global/gpu-memory-signals/log-consumer.mjs',sha256:sha(path.join(root,'tools/ymcc_sim/global/gpu-memory-signals/log-consumer.mjs'))});
-  const run=spawnSync(process.execPath,[bundle,inputFile,outputFile],{cwd:dir,windowsHide:true,encoding:'utf8',timeout:15000,maxBuffer:1024*1024,env:{...Object.fromEntries(['SystemRoot','WINDIR','PATH','PATHEXT','USERPROFILE'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),TEMP:dir,TMP:dir}});fs.writeFileSync(path.join(dir,'consumer.stdout.log'),run.stdout??'');fs.writeFileSync(path.join(dir,'consumer.stderr.log'),run.stderr??'');result.process={exitCode:run.status,timedOut:run.error?.code==='ETIMEDOUT',error:run.error?.code??null};
-  if(run.status!==0||run.error)throw Error('GPU_LOG_CONSUMER_FAILED');const worker=JSON.parse(fs.readFileSync(outputFile));if(worker.status!=='PASS'||worker.rows.length!==filtered.length)throw Error('GPU_LOG_RECEIPT_INVALID');
+  const args=dir?[bundle,inputFile,outputFile]:['--input-type=module','-'];
+  const run=spawnSync(process.execPath,args,{cwd:temp,input:dir?undefined:`globalThis.__ymccGpuFixtureInput=${JSON.stringify(input)};\n${code}`,windowsHide:true,encoding:'utf8',timeout:15000,maxBuffer:1024*1024,env:{...Object.fromEntries(['SystemRoot','WINDIR','PATH','PATHEXT','USERPROFILE'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),TEMP:temp,TMP:temp,TMPDIR:temp,NODE_DISABLE_COMPILE_CACHE:'1'}});
+  if(dir){fs.writeFileSync(path.join(dir,'consumer.stdout.log'),run.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(dir,'consumer.stderr.log'),run.stderr??'',{flag:'wx'});}
+  result.process={exitCode:run.status,timedOut:run.error?.code==='ETIMEDOUT',error:run.error?.code??null};
+  if(run.status!==0||run.error)throw Error('GPU_LOG_CONSUMER_FAILED');const worker=JSON.parse(dir?fs.readFileSync(outputFile,'utf8'):run.stdout);if(worker.status!=='PASS'||worker.rows.length!==filtered.length)throw Error('GPU_LOG_RECEIPT_INVALID');
   result.evidence=worker.rows.map(row=>({eventId:row.eventId,input:row.input,consumer:row.consumer,state:row.state,feedback:row.feedback}));result.executedProductModules=worker.executedProductModules;result.ioAttempts=worker.attempts;result.sourceChanges=result.sourceHashes.filter(row=>sha(path.join(root,row.path))!==row.sha256);if(result.sourceChanges.length)throw Error('SOURCE_CHANGED_DURING_RUN');
   result.status='INCOMPLETE';result.diagnostics.push({code:'ARCHIVE_BINDING_NOT_PRESENT',stage:'binding',status:'INCOMPLETE'});result.summary={events:filtered.length,actualMemoryReads:worker.requests.length,parsedPresentation:worker.rows.filter(r=>r.state.parsed).length,rejectedPresentation:worker.rows.filter(r=>!r.state.parsed).length,physicalReceipts:0};
  }catch(error){result.status=error.message==='GPU_LOG_CONSUMER_FAILED'||error.message==='SOURCE_CHANGED_DURING_RUN'?'FAIL':'BLOCKED';result.diagnostics.push({code:/^[A-Z_]{1,80}$/.test(error.message)?error.message:'GPU_LOG_SOURCE_OR_EXECUTION_UNAVAILABLE',stage:'execution',status:result.status});}
- if(ownedCreated&&dir&&fs.existsSync(dir))fs.writeFileSync(path.join(dir,'result.json'),JSON.stringify(result,null,2));return result;
+ if(ownedCreated&&dir&&fs.existsSync(dir))fs.writeFileSync(path.join(dir,'result.json'),JSON.stringify(result,null,2),{flag:'wx'});return result;
 }
 export async function runGpuLogRegressions({repoRoot=defaultRepo,workDir}={}){
- const root=workDir??path.join(os.tmpdir(),'ymcc-gpu-log-'+crypto.randomUUID());fs.mkdirSync(root,{recursive:true});
+ const root=workDir===undefined?null:freshGpuWorkDir(workDir,fs.realpathSync(repoRoot));
+ if(root)fs.mkdirSync(root);
  const base={id:'fixture-0',domain:'performance',event:'machine-capability',capability:'gpu.dedicatedMemory',ok:true,available:true,provider:'rog-apu',verification:'verified',capacityRead:true,dedicatedBytes:4*1024**3,selected:'mib:4096',options:[{id:'auto',raw:0,capacityMiB:null,removeOverride:false},{id:'mib:4096',raw:260,capacityMiB:4096,removeOverride:false}]};
  const events=[base,{...base,id:'fixture-1',verification:'pending_restart'},{...base,id:'fixture-2',verification:'none',dedicatedBytes:2*1024**3},{id:'fixture-3',domain:'performance',event:'machine-capability',capability:'gpu.dedicatedMemory',ok:false,available:false},{...base,id:'fixture-4',provider:'intel-gmm'}];
- const replay=await replayGpuMemorySignals({repoRoot,events,workDir:path.join(root,'formal-consumer')});const cases=[];const check=(id,ok)=>cases.push({id,status:ok?'PASS':'FAIL'});
+ const replay=await replayGpuMemorySignals({repoRoot,events,workDir:root?path.join(root,'formal-consumer'):undefined});const cases=[];const check=(id,ok)=>cases.push({id,status:ok?'PASS':'FAIL'});
  check('actual source/IPC reads all five observations',replay.summary.actualMemoryReads===5);check('explicit inert binding cannot become full acceptance',replay.status==='INCOMPLETE'&&replay.evidence.every(r=>r.feedback.bindingVerified===false));
  check('verified label from actual presentation',replay.evidence[0]?.state.status==='已生效');check('pending restart label',replay.evidence[1]?.state.status==='请重启');check('capacity mismatch remains unconfirmed',replay.evidence[2]?.state.status==='未确认');check('unavailable cannot be parsed as a supported route',replay.evidence[3]?.state.parsed===false);check('Intel unsupported product route remains rejected',replay.evidence[4]?.state.parsed===false);check('no hardware/control/storage/network attempt',replay.ioAttempts&&Object.values(replay.ioAttempts).every(n=>n===0));
- for(const[name,event]of [['array-provider',{...base,provider:['rog-apu']}],['string-capacity',{...base,dedicatedBytes:'4'}],['duplicate-options',{...base,options:[base.options[0],base.options[0]]}],['unreviewed-capability',{...base,capability:'arbitrary-command'}]]){const r=await replayGpuMemorySignals({repoRoot,events:[event],workDir:path.join(root,name)});check(name+' rejected before consumer execution',r.status==='BLOCKED'&&!r.process);}
- const result={schemaVersion:1,status:cases.every(c=>c.status==='PASS')?'PASS':'FAIL',cases,sourceHashes:replay.sourceHashes,sourceChanges:replay.sourceChanges,inputConsumerStateFeedback:replay.evidence,claims:replay.claims,archiveReplayStatus:replay.status};fs.writeFileSync(path.join(root,'regression-result.json'),JSON.stringify(result,null,2));return result;
+ for(const[name,event]of [['array-provider',{...base,provider:['rog-apu']}],['string-capacity',{...base,dedicatedBytes:'4'}],['duplicate-options',{...base,options:[base.options[0],base.options[0]]}],['unreviewed-capability',{...base,capability:'arbitrary-command'}]]){const r=await replayGpuMemorySignals({repoRoot,events:[event],workDir:root?path.join(root,name):undefined});check(name+' rejected before consumer execution',r.status==='BLOCKED'&&!r.process);}
+ const result={schemaVersion:1,status:cases.every(c=>c.status==='PASS')?'PASS':'FAIL',cases,sourceHashes:replay.sourceHashes,sourceChanges:replay.sourceChanges,inputConsumerStateFeedback:replay.evidence,claims:replay.claims,archiveReplayStatus:replay.status};if(root)fs.writeFileSync(path.join(root,'regression-result.json'),JSON.stringify(result,null,2),{flag:'wx'});return result;
 }

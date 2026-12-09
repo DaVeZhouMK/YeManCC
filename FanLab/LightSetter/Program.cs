@@ -60,6 +60,7 @@ internal static class Program
     // LEDLevel（[Flags]）：None=0, SolidColor=1, Breathing=2, Rainbow=4,
     // Wave=8, Wheel=16, Gradient=32, Ambilight=64, LEDPreset=128。
     private const string Oxp3DeviceClass = "HandheldCompanion.Devices.OneXPlayer3";
+    private const string LegionGoTabletDeviceClass = "HandheldCompanion.Devices.Lenovo.LegionGoTablet";
     // Source identity only; this predicate never grants catalog availability.
     internal static bool IsSuperJoySourceModel(string? modelClass) =>
         modelClass is "HandheldCompanion.Devices.AYANEO3" or "HandheldCompanion.Devices.AYANEONEXT2";
@@ -237,7 +238,13 @@ internal static class Program
         Invoke(device, "Initialize", false, false);
         var ready = WaitReady(device, timeoutMs);
         using var oneXLighting = OneXLightingSession.Prepare(device);
-        if (!OpenLightingDevice(device))
+        if (UsesLegionGoTabletRgb(device.GetType(), action!))
+        {
+            // IsReady binds HC's filtered HID interface. The checked HID write
+            // opens it on demand; general Open would initialize SapientiaUSB.
+            if (!ready) throw new InvalidOperationException("legion-go-hid-unavailable");
+        }
+        else if (!OpenLightingDevice(device))
             throw new InvalidOperationException("HC device Open returned false");
 
         // ---- 灯光调用（IDevice.cs:1036-1041）----
@@ -268,7 +275,9 @@ internal static class Program
             ["queuedWriteTasks"] = transaction.WriteTasks,
             ["queuedWriteFailures"] = transaction.FailedTasks,
             ["colorSequencePolicy"] = UsesAokzoeBrightnessFirst(deviceRuntimeType, action, brightness)
-                ? "brightness-settle-color" : "existing",
+                ? "brightness-settle-color"
+                : UsesLegionGoTabletRgb(deviceRuntimeType, action!) && action == "color" && Clamp(brightness ?? 50) > 0
+                    ? "profile-load-enable" : "existing",
             ["colorSequenceDelayMs"] = UsesAokzoeBrightnessFirst(deviceRuntimeType, action, brightness)
                 ? AokzoeColorSettleMs : 0,
             ["physicalEffectVerified"] = false,
@@ -508,6 +517,8 @@ internal static class Program
         string? statusArg, int? r, int? g, int? b, int? r2, int? g2, int? b2, int? brightness, int? speed, string? presetId)
     {
         var action = operation.Action;
+        if (UsesLegionGoTabletRgb(actualType, action))
+            return ExecuteLegionGoTabletRgb(device, actualType, action, operation.Level, r, g, b, brightness, speed);
         if (action == "off")
         {
             OneXQueuedLighting.PrepareRequestCache(device, action, brightness, statusArg);
@@ -515,6 +526,65 @@ internal static class Program
         }
         return action == "preset" ? ExecuteLedPreset(device, actualType, presetId, brightness)
             : ExecuteLedAction(device, actualType, action, operation.Level, statusArg, r, g, b, r2, g2, b2, brightness, speed);
+    }
+
+    // Exact original tablet only: Go 2 inherits these methods, but is not part of
+    // this fix. Catalog admission and both HC assembly pins are still required.
+    private static bool UsesLegionGoTabletRgb(Type type, string action) =>
+        type.FullName == LegionGoTabletDeviceClass && (action is "color" or "off");
+
+    private static string ExecuteLegionGoTabletRgb(object device, Type type, string action,
+        string? level, int? r, int? g, int? b, int? brightness, int? speed)
+    {
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var legion = type.BaseType;
+        var owner = legion?.BaseType;
+        if (legion?.FullName != "HandheldCompanion.Devices.Lenovo.LegionGo" ||
+            owner?.FullName != "HandheldCompanion.Devices.IDevice" ||
+            legion.Assembly != type.Assembly || owner.Assembly != type.Assembly ||
+            legion.GetField("INPUT_HID_ID", fields | BindingFlags.Static)?.GetRawConstantValue() is not byte key ||
+            owner.GetField("hidDevices", fields | BindingFlags.Instance)?.GetValue(device) is not System.Collections.IDictionary bindings)
+            throw new InvalidOperationException("HC Legion Go lighting HID contract changed");
+
+        var hid = bindings[(int)key];
+        if (hid is null || hid.GetType().GetProperty("IsConnected")?.GetValue(hid) is not true)
+            return "legion-go-hid-unavailable";
+        var write = hid.GetType().GetMethod("Write", BindingFlags.Instance | BindingFlags.Public, [typeof(byte[])]);
+        if (write?.ReturnType != typeof(bool))
+            throw new InvalidOperationException("HC Legion Go lighting HID write contract changed");
+
+        var intensity = Clamp(brightness ?? 50);
+        object? reports;
+        const BindingFlags methods = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        if (action == "off" || intensity == 0)
+        {
+            // Disable without storing a black/zero profile. A later helper can
+            // re-enable either side without inheriting this process's state.
+            reports = type.GetMethod("RgbMultiEnable", methods, [typeof(bool)])?.Invoke(device, [false]);
+        }
+        else
+        {
+            var mode = level switch
+            {
+                null or "solid" => 1, "breathing" => 2, "rainbow" => 3, "wheel" => 4,
+                _ => throw new NotSupportedException("unsupported Legion Go lighting effect"),
+            };
+            var modeType = legion.GetNestedType("RgbMode", BindingFlags.Public);
+            if (modeType is null || !modeType.IsEnum || Enum.GetUnderlyingType(modeType) != typeof(byte))
+                throw new InvalidOperationException("HC Legion Go lighting mode contract changed");
+            // Reuse HC's own report builder. init:true programs slot 3 on both
+            // controllers, loads it on both and explicitly enables both. The
+            // original public color/brightness methods used init:false.
+            reports = type.GetMethod("RgbMultiLoadSettings", methods,
+                [modeType, typeof(byte), typeof(byte), typeof(byte), typeof(byte), typeof(double), typeof(double), typeof(bool)])?
+                .Invoke(device, [Enum.ToObject(modeType, mode), (byte)3, (byte)Clamp(r ?? 255),
+                    (byte)Clamp(g ?? 0), (byte)Clamp(b ?? 0), (double)intensity, (double)(100 - Clamp(speed ?? 100)), true]);
+        }
+        if (reports is not IEnumerable<byte[]> packets)
+            throw new InvalidOperationException("HC Legion Go lighting report contract changed");
+        foreach (var packet in packets)
+            if (write.Invoke(hid, [packet]) is not true) return "legion-go-hid-write-failed";
+        return "ok";
     }
 
     private static string ExecuteLightingOff(object device, Type type, bool statusWriter, bool brightnessWriter)

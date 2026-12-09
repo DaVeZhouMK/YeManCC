@@ -7,12 +7,17 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-const root=path.resolve('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC');
+import {captureBootFixturePng,displayOwnerDirectory,launchBootBrowser,reserveBootFixtureReport,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_screen-touchpads-polish.cjs'))('playwright');
-const out=process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION?path.resolve(process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION):path.resolve(root,'../../Build/Validation/ScreenTouchpads-Polish');fs.mkdirSync(out,{recursive:true});
+const loadChromium=()=>createRequire(path.join(runtime,'_screen-touchpads-polish.cjs'))('playwright').chromium;
+const requestedOut=process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION;
+const reportName='browser-verification.json';
+let out=null,receipt;
+const record=result=>{assert.equal(receipt,undefined,'Duplicate screen browser receipt');receipt=result;};
+const capture=(page,name,options)=>out?captureBootFixturePng(page,out,name,options):undefined;
 const selected=process.argv.includes('--auto-hide-relative-only'),steamAllOnly=process.argv.includes('--steam-all-only'),presetOnly=process.argv.includes('--preset-defaults-only');
 const choicesOnly=process.argv.includes('--choice-feedback-only');
 const slidersOnly=process.argv.includes('--slider-feedback-only');
@@ -21,6 +26,12 @@ const wakeOnly=process.argv.includes('--wake-readback-only');
 const feedbackOnly=choicesOnly||slidersOnly||masterOnly;
 if([selected,steamAllOnly,presetOnly,choicesOnly,slidersOnly,masterOnly,wakeOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
 if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only','--slider-feedback-only','--wake-readback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
+if(requestedOut!==undefined){
+ out=displayOwnerDirectory(requestedOut);
+ fs.mkdirSync(out,{recursive:true});
+ reserveBootFixtureReport(out,reportName,'Screen touchpad browser',{suite:'screen-touchpads-browser'},[],{screenshots:true});
+}
+if(process.env.SELENIUM_REMOTE_URL)throw Error('Screen touchpad browser fixture requires a local browser');
 const css=[fs.readFileSync(path.join(root,'src/styles/tokens.css'),'utf8')],cases=[],errors=[];
 const mocks={
  'feedback-power':`export const getSharedPowerLifecycle=()=>window.__fixture.padPower;
@@ -87,8 +98,8 @@ bindKeyFeedbackDocument('pad-master',readKeyFeedback(undefined));` : ''}
 createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if((args.path==='@/bridge/powerLifecycleState'&&/[/\\](ScreenTouchpadsSettings|SteamDeckMouseSensitivity)\.vue$/.test(args.importer))||(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts')))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>${css.join('\n')}body{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}section{max-width:520px}button.focused,input.focused{outline:2px solid var(--accent)}</style><div id="app"></div><script src="/fixture.js"></script></html>`;
 const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(r.url==='/fixture.js'?bundle.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
-let browser;
-try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:680,height:820},hasTouch:true});page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}`);
+let browserRun;
+try{browserRun=await launchBootBrowser(loadChromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});const page=await browserRun.browser.newPage({viewport:{width:680,height:820},hasTouch:true});page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}`);
  const steam=page.locator('input[aria-label="SteamDeck鼠标灵敏度"]');await steam.waitFor();await page.waitForFunction(()=>!document.querySelector('input[aria-label="SteamDeck鼠标灵敏度"]').disabled);
  async function switchPersona(persona,on=true){await page.evaluate(([p,on])=>window.__setPersona(p,on),[persona,on]);await page.waitForTimeout(70);await page.evaluate(()=>{const f=window.__fixture,p=['dualsense','dualshock4'].includes(f.currentPersona)?'dualsense-edge':f.currentPersona;window.dispatchEvent(new CustomEvent('ipc:screenTouchpads.updated',{detail:{...f.padProfiles[p],persona:p,ok:true,available:true,visible:f.padProfiles[p].enabled,steamDeckAvailable:p==='steamdeck'&&f.targetEnabled,ps5Available:['dualsense-edge','dualsense'].includes(f.currentPersona)&&f.targetEnabled,ps4Available:f.currentPersona==='dualshock4'&&f.targetEnabled}}))});assert.equal(await page.locator('.screen-touchpads-bubble').count(),1)}
  async function controlValue(label){return page.locator(`button[aria-label="${label}"]`).innerText()}
@@ -232,7 +243,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
   await page.waitForFunction(()=>!document.querySelector('[aria-label="触控板总开关"]').disabled);
   assert.deepEqual(await page.evaluate(()=>[window.__fixture.padReads,window.__fixture.savedPads.length]),[saveReads+4,3]);
   assert.deepEqual(errors,[]);
-  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,cases:['public Ready repairs a failed live read once with zero writes','a newer Ready cancels a held old read and rejects its stale reply','same-scope Ready recheck survives an in-flight read failure','Ready during a submitted save queues one read after settlement','new suspend cancels failed-save readback and the next Ready recovers without replaying the save','save failure delivered during suspend waits for Ready before readback'],errors}));
+  record({ok:true,selection:'wake-readback-only',cases:['public Ready repairs a failed live read once with zero writes','a newer Ready cancels a held old read and rejects its stale reply','same-scope Ready recheck survives an in-flight read failure','Ready during a submitted save queues one read after settlement','new suspend cancels failed-save readback and the next Ready recovers without replaying the save','save failure delivered during suspend waits for Ready before readback'],errors});
  }else if(slidersOnly){
   page.setDefaultTimeout(6000);
   const writes=()=>page.evaluate(()=>structuredClone(window.__fixture.savedPads));
@@ -365,8 +376,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
    cases.push({name:'profile switch discards an active slider draft at 1280x'+height,ok:true});
   }
   assert.deepEqual(errors,[]);
-  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'slider-feedback-only',cases,errors,realGamepadEngine:true,realVueComponents:true,realDeviceWrites:false},null,2));
-  console.log(`SCREEN_SLIDER_FEEDBACK_OK ${cases.length}`);
+  record({ok:true,selection:'slider-feedback-only',cases,errors,realGamepadEngine:true,realVueComponents:true,realDeviceWrites:false});
  }else if(choicesOnly){
   const reads=()=>page.evaluate(()=>window.__fixture.padReads);
   const writes=()=>page.evaluate(()=>structuredClone(window.__fixture.savedPads));
@@ -471,8 +481,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
    cases.push({name:'each live dropdown owns one confirmed cue, with rejected and retired controls at 1280x'+height,ok:true,directionalReachability:{dual,single}});
   }
   assert.deepEqual(errors,[]);
-  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'choice-feedback-only',cases,errors,realGamepadEngine:true,realVueComponents:true,realDeviceWrites:false},null,2));
-  console.log(`SCREEN_CHOICE_FEEDBACK_OK ${cases.length}`);
+  record({ok:true,selection:'choice-feedback-only',cases,errors,realGamepadEngine:true,realVueComponents:true,realDeviceWrites:false});
  }else if(feedbackOnly){
   const master=page.getByRole('switch',{name:'触控板总开关',exact:true});
   const sounds=()=>page.evaluate(()=>window.__fixture.sounds);
@@ -497,8 +506,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
   assert.equal(await master.getAttribute('aria-checked'),'true');assert.deepEqual(await sounds(),[]);
   cases.push({name:'late receipt from the removed persona stays silent',ok:true});
   assert.deepEqual(errors,[]);
-  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'master-feedback-only',cases,errors},null,2));
-  console.log(`SCREEN_MASTER_FEEDBACK_OK ${cases.length}`);
+  record({ok:true,selection:'master-feedback-only',cases,errors});
  }else if(presetOnly){
   for(const height of [720,800]){
    await page.setViewportSize({width:1280,height});await page.addStyleTag({content:'section{margin-left:auto;width:520px}'});
@@ -521,10 +529,10 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
     const key=page.getByRole('button',{name:'专用按键组合',exact:true});await key.focus();await action('confirm');await page.getByRole('listbox').waitFor();await action('back');await page.waitForFunction(()=>document.querySelectorAll('.dd-menu').length===0);assert.equal(await key.evaluate(el=>el===document.activeElement),true);
     assert.equal(await page.evaluate(()=>window.__fixture.presetUpdates.length),before+1);cases.push({name:persona+'-partial-edit-and-B-preserve-intent-1280x'+height,ok:true});
    }
-   await page.screenshot({path:path.join(out,'partial-presets-'+height+'.png')});
+   await capture(page,'partial-presets-'+height+'.png');
   }
   assert.equal(await page.evaluate(()=>window.__fixture.savedPads.length),0);assert.deepEqual(errors,[]);
-  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'preset-defaults-only',cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false},null,2));console.log(`SCREEN_PRESET_DEFAULTS_OK ${cases.length}`);
+  record({ok:true,selection:'preset-defaults-only',cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false});
  }else if(steamAllOnly){
   for(const height of [700,720,800]){
    await page.setViewportSize({width:1280,height});await page.addStyleTag({content:'section{margin-left:auto;width:520px}'});
@@ -550,9 +558,9 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
     await chooseControl('专用按键组合','开启Steam全部');assert.equal(await page.evaluate(p=>window.__fixture.padProfiles[p].standaloneSpecialMode,persona),'steamdeck');
     cases.push({name:persona+'-native-choice-preserved-and-return-to-Steam-1280x'+height,ok:true});
    }
-   await page.screenshot({path:path.join(out,'steam-all-profiles-'+height+'.png')});
+   await capture(page,'steam-all-profiles-'+height+'.png');
   }
-  assert.deepEqual(errors,[]);fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'steam-all-only',cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false},null,2));console.log(`STEAM_ALL_PROFILES_OK ${cases.length}`);
+  assert.deepEqual(errors,[]);record({ok:true,selection:'steam-all-only',cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false});
  }else if(selected){
   await runAutoHideRelative();
   for(const height of [720,800]){
@@ -566,23 +574,22 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
    const summon=page.locator('button[aria-label="呼出YeManCC控制中心位置"]');await summon.focus();await action('confirm');
    assert.equal(await page.locator('.dd-menu:visible').count(),1);await action('back');await page.locator('.dd-menu').waitFor({state:'hidden'});assert.equal(await page.locator('.dd-menu:visible').count(),0);
    cases.push({name:'production-gamepad-dropdown-save-and-cancel-1280x'+height,ok:true});
-   await page.screenshot({path:path.join(out,'touch-controls-'+height+'.png')});
+   await capture(page,'touch-controls-'+height+'.png');
   }
   assert.deepEqual(errors,[]);
-  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'auto-hide-relative-only',cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false},null,2));
-  console.log(`SCREEN_TOUCHPADS_AUTO_HIDE_RELATIVE_OK: ${cases.length} selected cases`);
+  record({ok:true,selection:'auto-hide-relative-only',cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false});
  }else{
  assert.equal(await page.locator('.screen-touchpad-layout button').innerText(),'双触摸板');
  assert.equal(await page.locator('.screen-touchpad-mode').count(),2);
  assert.ok((await page.locator('.screen-touchpad-mode').nth(0).innerText()).replace(/\s+/g,'').includes('SteamDeck左触摸板Steam内设置'));
  assert.ok((await page.locator('.screen-touchpad-mode').nth(1).innerText()).replace(/\s+/g,'').includes('SteamDeck右触摸板Steam内设置'));
  cases.push({name:'new-SteamDeck-profile-defaults-to-dual-native-mappings',ok:true});
- await page.screenshot({path:path.join(out,'preset-steamdeck-settings.png')});
+ await capture(page,'preset-steamdeck-settings.png');
  await switchPersona('dualsense-edge');assert.equal(await page.locator('.screen-touchpad-layout button').innerText(),'单触摸板');
  assert.equal(await page.locator('.screen-touchpad-mode').count(),0);assert.equal(await page.locator('.screen-touchpad-single-mode').count(),1);
  assert.ok((await page.locator('.screen-touchpad-single-mode').innerText()).replace(/\s+/g,'').includes('PS5触摸板Steam内设置'));
  cases.push({name:'new-PS5-profile-defaults-to-single-native-mapping',ok:true});
- await page.screenshot({path:path.join(out,'preset-ps5-settings.png')});
+ await capture(page,'preset-ps5-settings.png');
  for(const persona of ['disabled','elite']){await switchPersona(persona);assert.equal(await page.locator('.screen-touchpad-layout button').innerText(),'关闭');assert.equal(await page.locator('.screen-touchpad-mode,.screen-touchpad-single-mode').count(),0);cases.push({name:persona+'-new-profile-remains-off',ok:true});}
  assert.equal((await page.evaluate(()=>window.__fixture.savedPads)).length,0);cases.push({name:'loading-presets-does-not-overwrite-saved-settings',ok:true});
  for(const [persona,mask] of [['steamdeck',3],['dualsense-edge',3],['elite',1],['dualshock4',3]]){
@@ -670,7 +677,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
  }
  await switchPersona('dualsense-edge',true);await setLayout('单触摸板');await page.locator('.screen-touchpad-single-mode button').click();await page.locator('.dd-menu:visible').last().getByRole('option',{name:'PS5触摸板 (Steam内设置)',exact:true}).click();await page.waitForTimeout(80);
  assert.equal((await page.evaluate(()=>window.__fixture.padProfiles))['dualsense-edge'].singleMode,'dualsense');cases.push({name:'PS5-single-native-mapping-saved-to-PS5-profile',ok:true});
- await page.screenshot({path:path.join(out,'single-ps5-settings.png')});
+ await capture(page,'single-ps5-settings.png');
  await switchPersona('dualsense-edge',false);assert.ok((await page.locator('.screen-touchpad-single-mode').innerText()).replace(/\s+/g,'').includes('PS5触摸板Steam内设置'));
  await page.locator('.screen-touchpad-single-mode button').click();const inactivePs=page.locator('.dd-menu:visible').last().getByRole('option',{name:'PS5触摸板 (Steam内设置)',exact:true});
  assert.equal(await inactivePs.count(),1);assert.ok((await inactivePs.getAttribute('class')).includes('dd-opt-disabled'));
@@ -691,7 +698,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
   const cfg=await page.evaluate(()=>window.__fixture.padProfiles['dualsense-edge']);assert.equal(cfg.layout,'dual');assert.equal(cfg.leftMode,'dualsense');assert.equal(cfg.rightMode,'dualsense');
   assert.equal(await page.locator('input[aria-label="触摸板鼠标灵敏度"]').count(),0);
   cases.push({name:persona+'-dual-native-left-and-right-dropdowns-enabled-and-saved',ok:true});
-  await page.waitForTimeout(200);await page.screenshot({path:path.join(out,persona+'-dual-native-settings.png'),animations:'disabled'});
+  await page.waitForTimeout(200);await capture(page,persona+'-dual-native-settings.png',{animations:'disabled'});
   if(persona==='dualshock4'){
    assert.equal(await page.locator('button[aria-label="背部按键组合"]').isDisabled(),true);
    await page.locator('button[aria-label="专用按键组合"]').click();assert.equal(await page.locator('.dd-menu:visible').last().getByRole('option',{name:'只开启静音',exact:true}).count(),0);
@@ -720,7 +727,7 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
  await switchPersona('steamdeck',true);await setLayout('关闭');
  for(const [option,mask] of [['关闭',0],['只开启 Steam',1],['只开启三点',2],['都开启',3]]){await chooseControl('专用按键组合',option);const cfg=await page.evaluate(()=>window.__fixture.padProfiles.steamdeck);assert.equal(cfg.specialMask,mask);assert.equal(cfg.specialEnabled,mask!==0);cases.push({name:'steam-special-dropdown-'+mask,ok:true})}
  for(const [option,mask] of [['L5+R5',10],['L4+R4',5],['全开启',15],['全关闭',0]]){await chooseControl('背部按键组合',option);const cfg=await page.evaluate(()=>window.__fixture.padProfiles.steamdeck);assert.equal(cfg.rearMask,mask);assert.equal(cfg.rearEnabled,mask!==0);assert.equal(await controlValue('背部按键组合'),option);cases.push({name:'steam-rear-dropdown-'+mask,ok:true})}
- async function verifyRearMenu(labels,file,name){await page.locator('button[aria-label="背部按键组合"]').click();const menu=page.locator('.dd-menu:visible').last();assert.equal(await menu.getByRole('option').count(),4);assert.deepEqual((await menu.getByRole('option').allTextContents()).map(label=>label.trim()),labels);await page.waitForFunction(()=>{const menu=document.querySelector('.dd-menu');return menu&&Number(getComputedStyle(menu).opacity)===1});await page.screenshot({path:path.join(out,file),animations:'disabled'});await page.keyboard.press('Escape');cases.push({name,ok:true})}
+ async function verifyRearMenu(labels,file,name){await page.locator('button[aria-label="背部按键组合"]').click();const menu=page.locator('.dd-menu:visible').last();assert.equal(await menu.getByRole('option').count(),4);assert.deepEqual((await menu.getByRole('option').allTextContents()).map(label=>label.trim()),labels);await page.waitForFunction(()=>{const menu=document.querySelector('.dd-menu');return menu&&Number(getComputedStyle(menu).opacity)===1});await capture(page,file,{animations:'disabled'});await page.keyboard.press('Escape');cases.push({name,ok:true})}
  await verifyRearMenu(['L5+R5','L4+R4','全开启','全关闭'],'sd-rear-combinations-dropdown.png','SD-rear-menu-has-only-four-real-name-choices');
  await page.evaluate(()=>{window.__fixture.padProfiles.steamdeck.rearMask=2;window.__fixture.padProfiles.steamdeck.rearEnabled=true});await switchPersona('elite',true);await switchPersona('steamdeck',true);assert.equal(await controlValue('背部按键组合'),'选择组合');assert.equal(await page.evaluate(()=>window.__fixture.padProfiles.steamdeck.rearMask),2);await chooseControl('背部按键组合','L5+R5');assert.equal(await page.evaluate(()=>window.__fixture.padProfiles.steamdeck.rearMask),10);cases.push({name:'legacy-single-key-mask-preserved-until-a-four-choice-pair-is-selected',ok:true});
  for(const [option,expected] of [['关闭','关闭'],['对侧【左侧】呼出','对侧【左侧】呼出'],['同侧【右侧】呼出','同侧【右侧】呼出']]){await chooseControl('呼出YeManCC控制中心位置',option);const cfg=await page.evaluate(()=>window.__fixture.padProfiles.steamdeck);assert.equal(cfg.summonPosition,option==='对侧【左侧】呼出'?'opposite':option==='同侧【右侧】呼出'?'same':'off');assert.equal(cfg.summonEnabled,option!=='关闭');assert.equal(await controlValue('呼出YeManCC控制中心位置'),expected);cases.push({name:'summon-position-dropdown-'+option,ok:true})}
@@ -753,15 +760,20 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
  await chooseControl('专用按键组合','开启Steam全部');await switchPersona('elite',true);await switchPersona('disabled',false);
  assert.equal(await controlValue('专用按键组合'),'开启Steam全部');cases.push({name:'disabled-special-preset-restores-after-persona-switch',ok:true});
  await page.locator('button[aria-label="专用按键组合"]').click();await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('.dd-menu')).opacity)===1);
- await page.screenshot({path:path.join(out,'disabled-special-three-options.png'),animations:'disabled'});await page.keyboard.press('Escape');
+ await capture(page,'disabled-special-three-options.png',{animations:'disabled'});await page.keyboard.press('Escape');
  await chooseControl('专用按键组合','关闭');
  await switchPersona('steamdeck',true);await page.locator('button[aria-label="专用按键组合"]').focus();await action('confirm');assert.equal(await page.locator('.dd-menu:visible').last().getByRole('option',{name:'只开启 Steam',exact:true}).count(),1);await page.keyboard.press('Escape');cases.push({name:'gamepad-opens-special-dropdown',ok:true});
  await page.locator('button[aria-label="背部按键组合"]').focus();await action('confirm');assert.equal(await page.locator('.dd-menu:visible').last().getByRole('option',{name:'L5+R5',exact:true}).count(),1);await page.keyboard.press('Escape');cases.push({name:'gamepad-opens-rear-dropdown',ok:true});
  await setLayout('关闭');await chooseControl('呼出YeManCC控制中心位置','关闭');await chooseControl('专用按键组合','关闭');await chooseControl('背部按键组合','全关闭');assert.equal(await scale.count(),0);assert.equal(await page.locator('input[aria-label="触摸板显示透明度"]').count(),0);cases.push({name:'all-dropdown-overlays-off-hide-shared-sliders',ok:true});
  await chooseControl('呼出YeManCC控制中心位置','同侧【右侧】呼出');assert.equal(await scale.count(),1);assert.equal(await page.locator('input[aria-label="触摸板显示透明度"]').count(),1);cases.push({name:'summon-only-mode-retains-shared-sliders',ok:true});
-await page.screenshot({path:path.join(out,'touchpad-off-independent-buttons.png')});
+await capture(page,'touchpad-off-independent-buttons.png');
  const body=await page.locator('body').innerText();assert.ok(!body.includes('屏幕双触摸板'));for(const removed of ['模拟触摸自测','键盘模式按区域中心判断方向','左右区域已显示','底部点击条'])assert.ok(!body.includes(removed),removed);assert.equal(await page.locator('.screen-touchpad-test').count(),0);cases.push({name:'removed-explanations-and-public-selftest',ok:true});
- await page.screenshot({path:path.join(out,'controller-settings.png')});await page.evaluate(()=>window.__disableSteam(true));assert.equal(await steam.isDisabled(),true);cases.push({name:'disabled-slider-stays-disabled',ok:true});assert.deepEqual(errors,[]);
- fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false},null,2));console.log(`SCREEN_TOUCHPADS_POLISH_BROWSER_OK: ${cases.length} cases; production engine and Vue controls; no real Steam writes`);
+ await capture(page,'controller-settings.png');await page.evaluate(()=>window.__disableSteam(true));assert.equal(await steam.isDisabled(),true);cases.push({name:'disabled-slider-stays-disabled',ok:true});assert.deepEqual(errors,[]);
+ record({ok:true,cases,errors,realGamepadEngine:true,realVueComponents:true,steamModified:false});
  }
-}finally{await browser?.close();await new Promise(r=>server.close(r))}
+}finally{
+ try{await browserRun?.close();}finally{await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
+}
+assert(receipt?.ok===true,'Missing successful screen browser receipt');
+if(out)writeBootFixtureFile(out,reportName,JSON.stringify(receipt,null,2));
+console.log('SCREEN_TOUCHPADS_BROWSER_RECEIPT '+JSON.stringify(receipt));

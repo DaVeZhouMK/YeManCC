@@ -69,7 +69,10 @@ int wmain(int argc,wchar_t** argv){try{
     check(power::task::bind(access),"fixture task access unavailable");
     auto warm=ingress("gameMedia.resolve",{{"prewarm",true}});
     const auto obs=reads;check(!warm.contains("_nativeMediaReadPower")&&resolve(warm).at("queued")==0&&reads==obs&&calls==0,"disabled prewarm acquired a permit or I/O");
-    const auto read=[] {return ingress("gameMedia.resolve",{{"appId",12}});};
+    check(rejected([&]{resolve(ingress("gameMedia.resolve",{{"appId",12}}));})&&calls==0&&descriptions==0,
+        "unscoped resolve borrowed Ready at ingress");
+    const auto read=[] {return ingress("gameMedia.resolve",{{"appId",12},
+        {"powerScope",json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence})}});};
     auto stale=read();revoke();const bool refused=rejected([&]{resolve(stale);});
     std::cout<<json{{"staleRefused",refused},{"storeCalls",calls},{"descriptions",descriptions}}.dump()<<'\n';
     check(refused&&calls==0&&descriptions==0,"stale resolve borrowed newer Ready");

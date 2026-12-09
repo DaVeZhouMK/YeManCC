@@ -51,7 +51,7 @@ if (Test-Path $STOPFLAG) { Remove-Item $STOPFLAG -Force }
 # Reading 元素(460B): szLabelOrig@+12(128 ANSI) / szUnit@+268(16 ANSI) / double Value@+284 / double ValueAvg@+308
 # 扩展传感器：
 #   频率    : 标签含 Clocks 且属 CPU/核（排除 Uncore/Bus/Mesh/Ref/Ratio/Boost/DRAM），单位 MHz → 多核取最大值
-#   温度    : 标签含 (Tctl|Tdie) 优先（AMD），回退 CPU Package 温度（Intel），单位 °C
+#   温度    : CPU (Tctl/Tdie) 优先，Intel 使用 CPU Package，Core Temperatures 可兜底
 #   Charge  : 标签含 Charge Rate|Battery Power（排除 Level/Capacity/Remaining），单位 mW→/1000 转 W / W 原值 / mA 不可换算置 0
 function Read-HwinfoAll {
     $res = @{ tdpW = 0.0; freqMhz = 0; tempC = 0.0; chargeW = 0.0; remainMin = -1; cpuUsage = 0.0; gpuPowerW = 0.0; gpuClockMhz = 0.0; ok = $false; err = '' }
@@ -74,8 +74,10 @@ function Read-HwinfoAll {
         $endReading = [uint64]$offReading + ([uint64]$szReading * [uint64]$numReading)
         if ($offReading -ge [uint64]$acc.Capacity -or $endReading -gt [uint64]$acc.Capacity) { $res.err = 'reading section outside mapping'; return $res }
         $enc = [System.Text.Encoding]::ASCII
+        $unitEncoding = [System.Text.Encoding]::GetEncoding(28591)
         $buf = New-Object byte[] 128
         $bufU = New-Object byte[] 16
+        $temperaturePriority = 0
         for ($i = 0; $i -lt $numReading; $i++) {
             $base = [long]($offReading + $i * $szReading)
             $acc.ReadArray([long]($base + 12), $buf, 0, 128) | Out-Null   # szLabelOrig (ANSI)
@@ -84,7 +86,7 @@ function Read-HwinfoAll {
             if ($lab -match '(?i)CPU.*(Package|Pkg).*Power|Package Power.*CPU' -and $lab -notmatch '(?i)Core|CCD|SoC|GPU') {
                 $acc.ReadArray([long]($base + 268), $bufU, 0, 16) | Out-Null
                 $unit = $enc.GetString($bufU).TrimEnd([char]0)
-                if ($unit -match '(?i)^W$|Watts?') {
+                if ($unit -match '^(W|Watts?)$' -and $acc.ReadUInt32($base) -ne 1) {
                     $pv = $acc.ReadDouble([long]($base + 284))
                     if ($pv -gt 0) { $res.tdpW = $pv }
                 }
@@ -102,13 +104,24 @@ function Read-HwinfoAll {
                 }
                 continue
             }
-            # ── CPU 温度：Tctl/Tdie 优先（AMD），CPU Package 温度兜底（Intel）──
-            # ⚠ 单位 °C 的 ° 是 ANSI 0xB0 字节，ASCII 解码后成 U+FFFD（显示 ??）无法匹配，
-            #    故温度不再校验单位——温度标签与功率(W)/电压(V)/转速(RPM) 传感器天然不重名。
-            if ($lab -match '(?i)CPU.*(Tctl|Tdie)' -or $lab -match '(?i)^CPU Package$') {
-                if ($lab -notmatch '(?i)Power|Voltage|RPM|Current') {
-                    $tv = $acc.ReadDouble([long]($base + 284))
-                    if ($tv -gt 0) { $res.tempC = $tv }
+            $priority = if ($lab -eq 'CPU (Tctl/Tdie)') { 5 }
+                        elseif ($lab -match 'CPU.*(Tctl|Tdie)' -and $lab -notmatch 'Power|Voltage|RPM|Current|CCD|Core') { 4 }
+                        elseif ($lab -eq 'CPU Package') { 3 }
+                        elseif ($lab -eq 'CPU Die (average)') { 2 }
+                        elseif ($lab -eq 'Core Temperatures') { 1 }
+                        else { 0 }
+            if ($priority) {
+                $kind = $acc.ReadUInt32($base)
+                if ($kind -ne 0 -and $kind -ne 1) { continue }
+                $acc.ReadArray([long]($base + 268), $bufU, 0, 16) | Out-Null
+                $unit = $unitEncoding.GetString($bufU).TrimEnd([char]0).Trim()
+                if ($unit -match '^([mk]?W|(milli|kilo)?Watts?)$') { continue }
+                $tv = $acc.ReadDouble([long]($base + 284))
+                if ($unit -match '^(?:\xB0|\xC2\xB0)?F$') { $tv = ($tv - 32) * (5.0 / 9.0) }
+                elseif ($kind -eq 0 -and $unit -notmatch '^(?:\xB0|\xC2\xB0)?C$') { continue }
+                if ($tv -ge 0 -and $tv -le 150 -and ($priority -gt $temperaturePriority -or ($priority -eq $temperaturePriority -and $tv -gt $res.tempC))) {
+                    $res.tempC = $tv
+                    $temperaturePriority = $priority
                 }
                 continue
             }
