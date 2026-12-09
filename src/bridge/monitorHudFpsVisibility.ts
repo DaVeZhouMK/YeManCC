@@ -1,18 +1,19 @@
 // Display admission only. Consume genuine YMCC proofs; never sample or renew them.
 import type { HudData } from './monitorHudModel';
+import { isHwinfoFpsSource } from './monitorFrameTime';
 export const HUD_FPS_ENTRY_MS = 3000;
-export const HUD_FPS_FAMILY = ['fps', 'fpsLimit', 'fps1', 'frametime', 'frametimeGraph'] as const;
+export const HUD_FPS_FAMILY = ['fps', 'fps1', 'frametime', 'frametimeGraph'] as const;
 export function createHudFpsVisibilityGate(deps: {
   now(): number; emit(ready: boolean): void;
   setTimer(fn: () => void, ms: number): unknown; clearTimer(id: unknown): void;
 }) {
   let latest: HudData | null = null, ready = false, qualified = false, target = '', startedAt = 0, revision = 0;
   let firstObservation = 0, lastObservation = 0, lastDeadline = 0;
-  let hardwareObservation = 0, displayedObservation = 0, rtssObservation = 0;
+  let hardwareObservation = 0, displayedObservation = 0, losslessObservation = 0;
   let timer: unknown = null, timerAt = 0, token = 0, disposed = false;
   const cancel = () => { ++token; if (timer !== null) deps.clearTimer(timer); timer = null; timerAt = 0; };
   const publish = (next: boolean) => { if (next !== ready) { ready = next; deps.emit(next); } };
-  const clearTracking = () => { cancel(); qualified = false; target = ''; startedAt = firstObservation = lastObservation = lastDeadline = hardwareObservation = displayedObservation = rtssObservation = 0; };
+  const clearTracking = () => { cancel(); qualified = false; target = ''; startedAt = firstObservation = lastObservation = lastDeadline = hardwareObservation = displayedObservation = losslessObservation = 0; };
   const reset = () => { clearTracking(); publish(false); };
   const withdraw = () => { cancel(); publish(false); };
   function refresh() {
@@ -32,6 +33,8 @@ export function createHudFpsVisibilityGate(deps: {
     }
     // Offline style fixtures have no game lifetime and keep immediate previews.
     if (latest.source === 'fixture') { clearTracking(); publish(true); return; }
+    const provider = latest.fpsSource;
+    if (!isHwinfoFpsSource(provider)) { reset(); return; }
     const at = latest.fpsObservedAt, end = latest.freshUntil?.fps, nextTarget = latest.fpsTarget;
     if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0 || at > now ||
         typeof end !== 'number' || !Number.isSafeInteger(end) || end > now + 6000 || end <= at || end > at + 6000 ||
@@ -46,12 +49,7 @@ export function createHudFpsVisibilityGate(deps: {
     // Delivery time is not a producer gap. A newer genuine observation whose
     // interval overlaps the previous proof keeps qualification, even if a
     // background renderer delivers it after the earlier deadline.
-    // HW timestamps are whole seconds; RTSS observations use milliseconds.
-    // Switching back to fresh HW can legitimately move behind the last RTSS
-    // time. Compare each known source with its own previous observation.
-    // Legacy/unknown sources retain the conservative global-order check.
-    const provider = latest.fpsSource;
-    const previousObservation = provider === 'hwinfo-presented' ? hardwareObservation : provider === 'hwinfo-displayed' ? displayedObservation : provider === 'rtss' ? rtssObservation : lastObservation;
+    const previousObservation = provider === 'hwinfo-presented' ? hardwareObservation : provider === 'hwinfo-lossless-presented' ? losslessObservation : displayedObservation;
     if (target !== nextTarget || at < previousObservation || now < startedAt ||
         (lastDeadline > 0 && now >= lastDeadline && at > lastDeadline)) {
       reset();
@@ -62,8 +60,8 @@ export function createHudFpsVisibilityGate(deps: {
     }
     lastObservation = at; lastDeadline = end;
     if (provider === 'hwinfo-presented') hardwareObservation = at;
-    else if (provider === 'hwinfo-displayed') displayedObservation = at;
-    else if (provider === 'rtss') rtssObservation = at;
+    else if (provider === 'hwinfo-lossless-presented') losslessObservation = at;
+    else displayedObservation = at;
     // A timer/transport repeat of one cached success cannot satisfy entrance.
     qualified = qualified || (now - startedAt >= HUD_FPS_ENTRY_MS && at - firstObservation >= HUD_FPS_ENTRY_MS);
     publish(qualified);

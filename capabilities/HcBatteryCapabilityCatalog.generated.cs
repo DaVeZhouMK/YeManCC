@@ -3,7 +3,7 @@ namespace YeManFanBackend.Capabilities;
 public static partial class HcBatteryCapabilityCatalog
 {
     public const string RuleDocumentSha256 = "a94b922143e00db1a9ec598a54e8b4d4bd2d0e62342a5d4b7b85474716df7219";
-    public const string CatalogSha256 = "ef7ab6fde1442ff8c316200242e9ce29a534bb59809f7b822b9b8c81e141318e";
+    public const string CatalogSha256 = "c091d249a756e94a8e6b2165465669e65ac5b8c69f3983ce5fa07f2b7f2e120e";
     internal static readonly BatteryCapabilityDescriptor[] GeneratedRules = {
         new("battery.rule.asus-ally-acpi.ROGAlly", "hc.device.ROGAlly", "ROGAlly", "frozen-HC-identity", "asus-ally-acpi", "boardProduct", new[] { "ASUSTEK COMPUTER INC." }, new[] { "RC71L" }, null, true),
         new("battery.rule.asus-ally-acpi.ROGAllyX", "hc.device.ROGAllyX", "ROGAllyX", "frozen-HC-identity", "asus-ally-acpi", "boardProduct", new[] { "ASUSTEK COMPUTER INC." }, new[] { "RC72LA" }, null, true),

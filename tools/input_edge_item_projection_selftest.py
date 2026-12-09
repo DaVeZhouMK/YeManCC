@@ -1,13 +1,16 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
 from zipfile import ZipFile
+
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 
 from ai_log_reader import (input_activity_proof_projection, input_edge_foreground_projection, input_edge_item_projection, input_key_state_ledger_projection,
                            iter_summary_records, payload_records)
 from verify_log_line_locator import verify_line
 from hashlib import sha256
+
+PROJECT = Path(__file__).absolute().parents[1]
 
 
 ROW = dict(event='input-edge-window', schemaVersion=1, edgeScopeSchema=1, edgeItemScopeSchema=1,
@@ -25,7 +28,7 @@ class InputEdgeItemProjectionTest(unittest.TestCase):
         del legacy['edgeItemScopeSchema']
         v2 = dict(sample, edgeItemScopeSchema=2, events=[dict(sample['events'][0], flags=1024)])
         data = line(ROW) + line(sample) + line(conflicting) + line(legacy) + line(v2)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-input-edge-') as folder:
             archive = Path(folder) / 'fixture.zip'
             with ZipFile(archive, 'w') as z:
                 z.writestr('focus-trace.log.1', data)
@@ -127,7 +130,7 @@ class InputEdgeForegroundProjectionTest(unittest.TestCase):
         legacy = row.copy()
         del legacy['injectedGamepadForegroundDefaultsV1']
         self.assertIsNone(input_edge_foreground_projection(legacy))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-input-edge-') as folder:
             archive = Path(folder) / 'fixture.zip'
             with ZipFile(archive, 'w') as z:
                 z.writestr('focus-trace.log.1', line(dict(row, padding='x' * 68000)))

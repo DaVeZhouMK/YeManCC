@@ -483,8 +483,10 @@ export async function runStartupClaimSparseStorage(out,{native,seed,model}){
  const {createDiskRuntime}=await import('./diskSettings.mjs');
  const defaults=JSON.parse(fs.readFileSync(path.join(repo,'PowerControl/settings-defaults-v1.json'),'utf8'));
  const boot='fixture-windows-boot-1', rows=[];
- const cases=['missing','legacy-global','healthy-backup','future-schema',...model.BOOT_MODE_IDS.map(mode=>'disabled-'+mode)];
- for(const kind of cases){
+ const cases=['missing','legacy-global','healthy-backup','future-schema',...model.BOOT_MODE_IDS.flatMap(mode=>
+  ['default','saved-off','saved-auto'].map(preference=>({name:`disabled-${mode}${preference==='default'?'':`-${preference}`}`,mode,preference})))];
+ for(const entry of cases){
+  const {name:kind,mode,preference}=typeof entry==='string'?{name:entry}:entry;
   const claims=[];
   const port={...native,async invoke(file,request){
    const result=await native.invoke(file,request);
@@ -496,14 +498,15 @@ export async function runStartupClaimSparseStorage(out,{native,seed,model}){
    return result;
   }};
   const disk=await createDiskRuntime(path.join(out,kind),port,{moduleDirectory:path.join(out,'claim-sparse-runtime')});
-  const mode=kind.startsWith('disabled-')?kind.slice('disabled-'.length):undefined;
   const legacy={schemaVersion:1,ui:{backgroundOpacity:.48},startupDesired:{virtualGamepadPersona:'elite',gyroPreset:'off',fanControl:false},extensions:{peer:{keep:true}}};
   let preparedScene;
   if(mode){
+   if(preference!=='default')legacy.gamepad={mouseMode:preference==='saved-off'?'off':'auto',mouseBackend:'joyxoff'};
    preparedScene=model.createBootModeDocument(seed);preparedScene.boot=mode;preparedScene.bootEnabled=false;preparedScene.current='xbox';
    preparedScene.global.background.ui.backgroundOpacity=.48;
    preparedScene.global.input={...preparedScene.global.input,persona:'elite',mouse:'off',outputTarget:{persona:'elite',buttonMappingEnabled:true,gyroEnabled:false}};
    if(mode!=='global')preparedScene.scenes[mode].overrides.input={...preparedScene.global.input,persona:'steamdeck',outputTarget:{...preparedScene.global.input.outputTarget,persona:'steamdeck'}};
+   preparedScene.activeSnapshot.input={...preparedScene.global.input,mouse:'ymcc',mousePolicy:'on',mouseBackend:'ymcc',desktopMousePreset:1};
    legacy.extensions.bootModes=preparedScene;
   }
   if(kind==='healthy-backup'){
@@ -520,27 +523,41 @@ export async function runStartupClaimSparseStorage(out,{native,seed,model}){
   const before=fs.readFileSync(disk.file,'utf8');
   const settings=await renderer.repository.loadSettings();Object.assign(renderer.ports.settings,settings);
   renderer.ports.state.steam=true;renderer.ports.state.earlyCommand='"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.bat"';
+  if(mode)Object.assign(renderer.ports.state.mouse,{backend:'ymcc',mode:'on',on:true,desktopMousePreset:1});
   const error=await renderer.boot.restoreSelectedBootMode().then(()=>null,error=>String(error));
   const after=disk.read(),final=after.extensions?.bootModes;
-  const row={kind,error,claims,advancedWrites:renderer.ports.calls.filter(c=>c.op==='startup.steam').map(c=>c.value),
+  const row={kind,selectedMode:mode,preference,error,claims,advancedWrites:renderer.ports.calls.filter(c=>c.op==='startup.steam').map(c=>c.value),
    active:after.extensions?.bootModesActiveBoot===boot,current:final?.current,boot:final?.boot,enabled:final?.bootEnabled,
    modePreserved:!preparedScene||req('node:util').isDeepStrictEqual(final?.scenes,preparedScene.scenes),
-   persona:after.input?.outputTarget?.persona,opacity:final?.activeSnapshot?.background?.ui?.backgroundOpacity,
+   persona:after.input?.outputTarget?.persona,legacyPersona:after.startupDesired?.virtualGamepadPersona,
+   mouse:mode?{runtimeMode:renderer.ports.state.mouse.mode,runtimeBackend:renderer.ports.state.mouse.backend,
+    runtimePreset:renderer.ports.state.mouse.desktopMousePreset??null,savedMode:after.gamepad?.mouseMode,savedBackend:after.gamepad?.mouseBackend,
+    activeMouse:final?.activeSnapshot?.input?.mouse,activePreset:final?.activeSnapshot?.input?.desktopMousePreset??null}:undefined,
+   opacity:final?.activeSnapshot?.background?.ui?.backgroundOpacity,
    preservedFuture:kind==='future-schema'&&fs.readFileSync(disk.file,'utf8')===before};
   if(kind!=='missing')assert.deepEqual(after.extensions?.peer,{keep:true},kind);
   rows.push(row);disk.flush();
  }
  fs.writeFileSync(path.join(out,'sparse-claim-raw.json'),JSON.stringify(rows,null,2)+'\n',{flag:'wx'});
- assert.equal(rows.length,8);
+ assert.equal(rows.length,16);
  for(const row of rows){
   if(row.kind==='future-schema'){
    assert(row.error&&row.preservedFuture&&!row.active,row.kind);assert.equal(row.claims.length,0);assert.deepEqual(row.advancedWrites,[]);
   }else{
    assert.equal(row.error,null,row.kind);assert(row.active&&row.current==='global'&&row.enabled===false&&row.modePreserved,row.kind);
-   assert.equal(row.boot,row.kind.startsWith('disabled-')?row.kind.slice('disabled-'.length):'global');
+   assert.equal(row.boot,row.selectedMode??'global');
    assert.deepEqual(row.advancedWrites,[false],row.kind);
    assert.equal(row.claims.length,1,row.kind);assert(row.claims[0].ok&&row.claims[0].guarded&&Number.isSafeInteger(row.claims[0].revision),row.kind);
-   if(row.kind!=='missing'){assert.equal(row.persona,'elite',row.kind);assert.equal(row.opacity,.48,row.kind);}
+   const explicitGlobal = !!row.selectedMode;
+   assert.equal(row.persona,explicitGlobal?'elite':'disabled',row.kind);
+   if(explicitGlobal){
+    const policy=row.preference==='saved-off'?'off':'auto',backend=row.preference==='default'?'ymcc':'joyxoff';
+    const {runtimeBackend,...mouse}=row.mouse;
+    assert.deepEqual(mouse,{runtimeMode:policy,runtimePreset:null,savedMode:policy,savedBackend:backend,activeMouse:policy,activePreset:null},row.kind);
+    if(policy==='auto')assert.equal(runtimeBackend,backend,row.kind);
+   }
+   if(row.kind==='legacy-global'||row.kind==='healthy-backup')assert.equal(row.legacyPersona,'elite',row.kind);
+   if(row.kind!=='missing')assert.equal(row.opacity,.48,row.kind);
   }
  }
  return rows;

@@ -1,4 +1,46 @@
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-config-retry-20261017').replaceAll('\\','/'),out=task+'/tests';fs.mkdirSync(out,{recursive:true});
-const header=fs.readFileSync(root+'/native/monitor_hwinfo_manager.h','utf8'),start=header.indexOf('    void configure(const std::wstring&,const Request&request){'),end=header.indexOf('    std::string sensorBudget(',start);assert(start>=0&&end>start);const body=header.slice(start,end),test=fs.readFileSync(root+'/tools/monitor_hwinfo_config_retry_selftest.cpp','utf8').replace('"../native/monitor_hwinfo_manager.h"','"'+root+'/native/monitor_hwinfo_manager.h"').replace(' // YMCC_CONFIGURE_BODY',body);assert(test.includes('commitConfiguration(previous,plan'));
-fs.writeFileSync(out+'/after.cpp',test);fs.writeFileSync(out+'/CONFIGURE-BODY.cpp',body);const batch=out+'/after.bat';fs.writeFileSync(batch,`@echo off\r\ncall "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 /DUNICODE /D_UNICODE "${out}/after.cpp" /Fo"${out}/after.obj" /Fe"${out}/after.exe" /link advapi32.lib shell32.lib\r\nexit /b %ERRORLEVEL%\r\n`);const c=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',timeout:60000,maxBuffer:3e6});fs.writeFileSync(out+'/AFTER-COMPILE.log',(c.stdout||'')+(c.stderr||''));assert.equal(c.status,0,c.stdout+c.stderr);const scratch=out+'/after-files-'+Date.now(),r=spawnSync(out+'/after.exe',[scratch,task+'/AFTER-RETRY-RESULT.json'],{windowsHide:true,encoding:'utf8',timeout:15000,maxBuffer:2e6});fs.writeFileSync(out+'/AFTER-RUN.log',(r.stdout||'')+(r.stderr||''));assert.equal(r.status,0,r.stdout+r.stderr);const result=JSON.parse(fs.readFileSync(task+'/AFTER-RETRY-RESULT.json'));assert(result.ok);console.log(JSON.stringify({ok:true,cases:result.cases.length,scope:result.scope}));
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+
+assert.equal(process.argv.length, 2, 'HWiNFO retry fixture takes no arguments');
+withHwinfoFixtureOutput(undefined, 'config-retry', (out, env) => {
+    const root = process.cwd().replaceAll('\\', '/');
+    const headerPath = path.join(root, 'native/monitor_hwinfo_manager.h');
+    const commitPath = path.join(root, 'native/monitor_hwinfo_config_commit.h');
+    const fixturePath = path.join(root, 'tools/monitor_hwinfo_config_retry_selftest.cpp');
+    const inputs = [headerPath, commitPath, fixturePath].map(file => [file, fs.readFileSync(file)]);
+    const header = inputs[0][1].toString('utf8');
+    const start = header.indexOf('    void configure(const std::wstring&,const Request&request){');
+    const end = header.indexOf('    std::string sensorBudget(', start);
+    assert(start >= 0 && end > start, 'production configure boundaries changed');
+    const body = header.slice(start, end);
+    const fixture = inputs[2][1].toString('utf8');
+    assert(body.includes('commitConfiguration(previous,plan') && fixture.split(' // YMCC_CONFIGURE_BODY').length === 2);
+    fs.writeFileSync(`${out}/after.cpp`, fixture
+        .replace('"../native/monitor_hwinfo_manager.h"', '"monitor_hwinfo_manager.h"')
+        .replace(' // YMCC_CONFIGURE_BODY', body));
+
+    const batch = `${out}/after.bat`;
+    fs.writeFileSync(batch, `@echo off\r\ncall "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 /DUNICODE /D_UNICODE /I"${root}/native" "${out}/after.cpp" /Fo"${out}/after.obj" /Fe"${out}/after.exe" /link advapi32.lib shell32.lib\r\nexit /b %ERRORLEVEL%\r\n`);
+    for (const key of Object.keys(env)) {
+        if (/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(key)) delete env[key];
+    }
+    const options = { cwd: out, env, windowsHide: true, encoding: 'utf8', maxBuffer: 3e6 };
+    const check = (result, stage) => {
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, `${stage}\n${result.stdout ?? ''}${result.stderr ?? ''}`);
+    };
+    check(spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${batch}""`],
+        { ...options, windowsVerbatimArguments: true, timeout: 60000 }), 'compile');
+    const resultFile = `${out}/result.json`;
+    check(spawnSync(`${out}/after.exe`, [`${out}/fixture-files`, resultFile],
+        { ...options, timeout: 15000 }), 'run');
+    const result = JSON.parse(fs.readFileSync(resultFile));
+    assert(result.ok === true && result.cases.length && result.cases.every(test => test.ok === true));
+    for (const [file, bytes] of inputs) assert(fs.readFileSync(file).equals(bytes), `fixture source changed: ${file}`);
+    console.log(JSON.stringify({ ok: true, cases: result.cases.length, scope: result.scope,
+        configureBodySha256: createHash('sha256').update(body).digest('hex') }));
+});

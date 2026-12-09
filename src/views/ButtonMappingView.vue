@@ -26,8 +26,8 @@ import ControllerFeedbackCapabilitiesCard from '@/components/ControllerFeedbackC
 import ControllerCalibrationCard from '@/components/ControllerCalibrationCard.vue';
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtectionActive, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
-import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { invoke, isNativeRuntime, on, setGyroTelemetryInterest } from '@/bridge/ipc';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
 import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
@@ -398,9 +398,16 @@ function applyInputSnapshot(input: InputSettingsSnapshot): void {
   persona.value = migrateControllerPersona(value);   // 批112
 }
 async function loadTarget(): Promise<void> {
+  const permit = captureSharedPowerPublicationPermit();
+  const current = () => controllerActive && (permit?.current() ?? !isNativeRuntime);
+  if (!current()) return;
   const generation = ++loadGeneration;
   const editor = await readGameInputEditor();
-  if (generation !== loadGeneration) return;
+  if (generation !== loadGeneration || !current()) return;
+  publishInputEditor(editor);
+}
+function publishInputEditor(editor: GameInputEditor): void {
+  if (snapshot.value && editor.input.revision < snapshot.value.revision) return;
   inputEditor.value = editor;
   applyInputSnapshot(editor.input);
 }
@@ -415,13 +422,17 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
   const presentation = personaPresentation;
   const power = getSharedPowerLifecycle();
   const powerKey = sharedPowerOperationKey(power);
+  const powerPublication = captureSharedPowerPublicationPermit();
   let presentationRetired = false;
-  const current = () => {
+  const powerCurrent = () => {
+    if (powerPublication) return powerPublication.current();
+    if (isNativeRuntime) return false;
     const live = getSharedPowerLifecycle();
-    return !presentationRetired && isUiVisible() && controllerActive && presentation === personaPresentation && controllerPage.value === 'controller' &&
-      !editorOpen.value && !profileRemoval.value && !!row && isControlAvailable(row) && gamepadTargetInCurrentLayer(row) &&
-      (powerKey ? sharedPowerOperationKey(live) === powerKey && isUiPowerReady(live) : live === power && (!live || isUiPowerReady(live)));
+    return powerKey ? sharedPowerOperationKey(live) === powerKey && isUiPowerReady(live) : live === power && (!live || isUiPowerReady(live));
   };
+  const readbackCurrent = () => powerCurrent() && controllerActive && presentation === personaPresentation;
+  const current = () => readbackCurrent() && !presentationRetired && isUiVisible() && controllerPage.value === 'controller' &&
+    !editorOpen.value && !profileRemoval.value && !!row && isControlAvailable(row) && gamepadTargetInCurrentLayer(row);
   if (!current()) return;
   const busy = isolation ? frontendIsolationBusy : externalPriorityBusy;
   const error = isolation ? frontendIsolationError : externalPriorityError;
@@ -434,12 +445,13 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = await compareAndSwapInputSettings(snapshot.value.revision, { ownership: { [field]: requested } },
-        latest => current() && (!isolation || !startProtectionLocked.value) && (!latest || read(latest.input) === baseline));
+        latest => current() && (!isolation || !startProtectionLocked.value) && (!latest || read(latest.input) === baseline),
+        { powerPublication: powerPublication ?? undefined });
+      // A successful commit may outlive this interaction. A new scope reads its own state.
+      if (!readbackCurrent()) return;
       const committed = await readGameInputEditor();
-      if (committed.input.revision >= snapshot.value.revision) {
-        inputEditor.value = committed;
-        applyInputSnapshot(committed.input);
-      }
+      if (!readbackCurrent()) return;
+      publishInputEditor(committed);
       if (!current()) return;
       const actual = read(snapshot.value);
       if (result.ok === true) {
@@ -469,8 +481,12 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
   if (gameLocked.value || !snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   if (targetBusy.value || startProtectionLocked.value) return;
   if (controllerTargetSelectionError(nextPersona, nextEnabled)) return;
-  const editorAtRequest = inputEditor.value!;
+  const permit = captureSharedPowerPublicationPermit();
+  const powerCurrent = () => permit?.current() ?? !isNativeRuntime;
+  if (!powerCurrent() || !inputEditor.value) return;
+  const editorAtRequest = inputEditor.value;
   const epoch = ++targetSaveEpoch;
+  const current = () => powerCurrent() && targetRequestCurrent(epoch);
   targetProtectionNotice.value = '';
   targetBusy.value = true;
   targetOperationEpoch = epoch;
@@ -479,6 +495,8 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
   targetOperationDeadline = performance.now() + VIRTUAL_START_MAX_WAIT_MS;
   refreshTargetWait();
   try {
+    // Steam owns mouse mapping for a SteamDeck target.
+    if (nextPersona === 'steamdeck') void closeJoyxoffIfRunning(permit ?? undefined).catch(() => undefined);
     const patch: Record<string, unknown> = {
       outputTarget: { buttonMappingEnabled: nextEnabled, persona: nextPersona },
     };
@@ -496,12 +514,12 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     // Read the committed revision once when returning to the physical source.
     // All player switches, including OFF, share the same bounded admission.
     const editor = nextPersona === 'disabled' ? await readGameInputEditor() : editorAtRequest;
-    if (!targetRequestCurrent(epoch) || editor.ownerEpoch !== editorAtRequest.ownerEpoch ||
+    if (!current() || editor.ownerEpoch !== editorAtRequest.ownerEpoch ||
       editor.target.generation !== editorAtRequest.target.generation) return;
-    const result = await saveGameInputEditor(editor, patch, () => targetRequestCurrent(epoch) &&
+    const result = await saveGameInputEditor(editor, patch, () => current() &&
       !startProtectionLocked.value &&
-      !controllerTargetSelectionError(nextPersona, nextEnabled));
-    if (!targetRequestCurrent(epoch)) return;
+      !controllerTargetSelectionError(nextPersona, nextEnabled), permit ?? undefined);
+    if (!current()) return;
     if (result.ok === false) {
       if (result.reason === 'virtual-start-protection-active') {
         acceptStartProtection(result.startProtection);
@@ -512,18 +530,17 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     }
     applyInputSnapshot(result.value);
     const committedEditor = await readGameInputEditor();
-    if (!targetRequestCurrent(epoch)) return;
-    inputEditor.value = committedEditor;
+    if (!current()) return;
+    publishInputEditor(committedEditor);
     const matchesSelection = (input: InputSettingsSnapshot) => input.outputTarget?.persona === nextPersona &&
       (input.outputTarget?.buttonMappingEnabled === true) === nextEnabled;
     if (!matchesSelection(result.value) || !matchesSelection(committedEditor.input) ||
         persona.value !== nextPersona || targetEnabled.value !== nextEnabled) {
-      applyInputSnapshot(committedEditor.input);
       return;
     }
     // A manual selection wins over a runtime-only shortcut, even if reselecting the saved persona.
-    const cleared = await invoke<{ ok?: boolean; reason?: string; startProtection?: VirtualStartProtectionState }>('input.shortcutRuntime.clear', { observeProtection: true });
-    if (!targetRequestCurrent(epoch)) return;
+    const cleared = await invoke<{ ok?: boolean; reason?: string; startProtection?: VirtualStartProtectionState }>('input.shortcutRuntime.clear', { observeProtection: true, ...permit?.wire });
+    if (!current()) return;
     // Both successful and refused ACKs carry the producer's original deadline.
     // This observes admission only; it cannot declare target creation complete.
     if (cleared?.startProtection) acceptStartProtection(cleared.startProtection);
@@ -534,7 +551,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     // 存活、身份不变、物理手柄持续隐藏）；仅切回「本机手柄」才真正拆除解隐。
     // 2026-09-27 用户裁决：状态行整行移除，保存结果不再回显文案。
   } catch (error) {
-    if (targetRequestCurrent(epoch) && error instanceof VirtualStartProtectionActive) acceptStartProtection(error.startProtection);
+    if (current() && error instanceof VirtualStartProtectionActive) acceptStartProtection(error.startProtection);
     /* 保存失败时保留已确认的选择。 */
   } finally { finishTargetWait(epoch); }
 }
@@ -556,9 +573,6 @@ function onPersona(value: string | number, event: MouseEvent): void {
   const changed = next !== displayPersona.value || enabled !== displayTargetEnabled.value;
   const origin = changed ? captureKeyFeedbackPopupActivation(event) : null;
   const presentation = personaPresentation;
-  // 2026-09-30 用户裁决：切到 SteamDeck 虚拟手柄时鼠标交给 Steam，JoyXoff 若在跑
-  // 强行关掉（存在才关）；顶部专属菜单里切同一人格时走同一处理。
-  if (next === 'steamdeck') void closeJoyxoffIfRunning().catch(() => undefined);
   void saveTarget(enabled, next, origin ? () => {
     if (!controllerActive || presentation !== personaPresentation || controllerPage.value !== 'controller' ||
       editorOpen.value || profileRemoval.value || !controllerRoot.value?.contains(button) ||
@@ -609,7 +623,9 @@ onMounted(() => {
       if (repairChannel) channelRepairSpent = true;
       void readPhysicalChannelCapabilities();
     }
-  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: state => {
+    if (isNativeRuntime && controllerActive && channelPowerReady && (!wasReady || newPeriod || newObservation ||
+        previous?.publicationRevision !== state.publicationRevision)) void loadTarget().catch(() => undefined);
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck: state => {
     if (!channelStatusMounted || !controllerActive || !channelPowerReady || channelRepairSpent) return;
     const scope = sharedPowerOperationKey(state);
     if (!scope || scope !== sharedPowerOperationKey(channelPower) || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) return;
@@ -684,7 +700,7 @@ onBeforeUnmount(() => {
 onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTelemetryInterest(physicalGyroSupported, true); refreshTargetWait(); void loadTarget().catch(() => undefined); if (channelWasInactive) { channelWasInactive=false; void readPhysicalChannelCapabilities(); } });
 // The controller page is cached by KeepAlive. Do not leave a Teleport-ed
 // modal visible after navigating to another page.
-onDeactivated(() => { controllerActive=false; ++personaPresentation; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
+onDeactivated(() => { controllerActive=false; ++personaPresentation; ++loadGeneration; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
 let shortcutEditorOrigin: KeyFeedbackScope | null = null;
 let shortcutEditorEntry: { button: HTMLButtonElement; presentation: number } | null = null;
 function openShortcutEditor(event: MouseEvent): void {

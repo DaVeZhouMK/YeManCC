@@ -118,6 +118,11 @@ cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DNDEBUG /DUNICODE /D_UNICODE recover
 if errorlevel 1 goto :fail
 if not errorlevel 0 goto :fail
 
+REM Interactive network task worker retains the scheduler's original token.
+cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DNDEBUG /DUNICODE /D_UNICODE network_acceleration_logon_worker.cpp /I"..\deps\json" /Fo"%OUTDIR%\network_acceleration_logon_worker.obj" /Fe"%OUTDIR%\YMCCNetworkLogonWorker.exe" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker' uiAccess='false'"
+if errorlevel 1 goto :fail
+if not errorlevel 0 goto :fail
+
 REM Mainline external visibility evidence; runtime owns the MSI/logging gates
 REM and launches this console helper hidden. No controller mode-query defines.
 cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DNDEBUG /DUNICODE /D_UNICODE "..\tools\controller_visibility_probe.cpp" /I"..\deps\json" /I"%CPPWINRT_INCLUDE%" /Fo"%OUTDIR%\controller_visibility_probe.obj" /Fe"%OUTDIR%\YeManControllerVisibilityProbe.exe" /link /SUBSYSTEM:CONSOLE /MACHINE:x64 "%WINDOWSAPPLIB%" user32.lib ole32.lib dinput8.lib dxguid.lib hid.lib setupapi.lib cfgmgr32.lib

@@ -1146,9 +1146,12 @@ if(['serial-power-action','serial-config-action'].includes(selectedCase)){
  if(source.includes('static bool gamepadSerialExitOwnershipReleased() noexcept'))inert='#define YMCC_FIXTURE_SERIAL_EXIT_PROOF 1\n'+inert;
  if(source.includes('unsigned long long actionRevision=0;'))inert='#define YMCC_FIXTURE_ACTION_CONFIGURATION 1\n'+inert;
  if(source.includes('static bool gamepadSerialSubmitCurrentPower('))inert='#define YMCC_FIXTURE_CURRENT_POWER_ACTION 1\n'+inert;
- const shell=extract(inert,'runKillBat').code;
- inert=replaceUniqueSourceText(inert,shell,'static void runKillBat() { ++fixtureSerialKillCommands; }','owned shell launch leaf is a counter only');
- substitutions.push({symbol:'runKillBat',scope:'Only shell/process external endpoint replaced; actual enqueue/worker/current-power guard remain production',originalSha256:sha(shell)});
+ const newClose=inert.includes('static std::function<void()> nativeCaptureGameCloseShortcut() {');
+ const symbol=newClose?'nativeCaptureGameCloseShortcut':'runKillBat';
+ const shell=extract(inert,symbol).code;
+ const replacement=newClose?'static std::function<void()> nativeCaptureGameCloseShortcut() { return [] { ++fixtureSerialKillCommands; }; }':'static void runKillBat() { ++fixtureSerialKillCommands; }';
+ inert=replaceUniqueSourceText(inert,shell,replacement,'owned process endpoint is a counter only');
+ substitutions.push({symbol,scope:'Only shell/process external endpoint replaced; actual enqueue/worker/current-power guard remain production',originalSha256:sha(shell)});
 }
 if(selectedCase==='serial-entry-diagnostic'){
  const endpoint='throwLogEvent=nullptr;throw std::runtime_error("offline-final-log-exception");';
@@ -1473,9 +1476,11 @@ if(failedStartSelected){
 }
 if(['serial-power-action','serial-config-action'].includes(selectedCase)){
  const legacy=source.match(/^\s*gamepadSerialSubmit(?:CurrentPower)?\(\[\] \{ runKillBat\(\); \}\);\s*$/m);
- if(!legacy)throw Error('EXACT_LEGACY_USER_ACTION_ENQUEUE_MISSING');
- fixture=replaceUniqueSourceText(fixture,'/*ACTUAL_LEGACY_KILL_QUEUE*/',legacy[0].trim(),'exact actual legacy action enqueue');
- substitutions.push({symbol:'actual-legacy-kill-enqueue',scope:'Full original single queue statement, no replacement guard',originalSha256:sha(legacy[0].trim()),statement:legacy[0].trim()});
+ const close=source.match(/^\s*if\(!(gamepadSerialSubmitCurrentPower\(nativeCaptureGameCloseShortcut\(\)\))\)/m);
+ const statement=legacy?.[0].trim()??(close&&`${close[1]};`);
+ if(!statement)throw Error('EXACT_LEGACY_USER_ACTION_ENQUEUE_MISSING');
+ fixture=replaceUniqueSourceText(fixture,'/*ACTUAL_LEGACY_KILL_QUEUE*/',statement,'exact actual legacy action enqueue expression');
+ substitutions.push({symbol:'actual-legacy-kill-enqueue',scope:'Original enqueue expression, no replacement admission guard',originalSha256:sha(statement),statement});
 }if(gpdPreHideSelected)fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/pre_hide_cases.inc'),path.join(out,'pre_hide_cases.inc'),fs.constants.COPYFILE_EXCL);
 fs.writeFileSync(path.join(out,'fixture.cpp'),fixture);fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/target_return_cases.inc'),path.join(out,'target_return_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/cold_archive_cases.inc'),path.join(out,'cold_archive_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/cold_msi_archive_cases.inc'),path.join(out,'cold_msi_archive_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/recovery_cost_cases.inc'),path.join(out,'recovery_cost_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/worker_cost_cases.inc'),path.join(out,'worker_cost_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/persona_lifecycle_cases.inc'),path.join(out,'persona_lifecycle_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc'),path.join(out,'pipe_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/off_lifecycle_cases.inc'),path.join(out,'off_lifecycle_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/prepare_ack_cases.inc'),path.join(out,'prepare_ack_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/ps_return_cases.inc'),path.join(out,'ps_return_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/tuple_recovery_cases.inc'),path.join(out,'tuple_recovery_cases.inc'));fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/ps_wake_cases.inc'),path.join(out,'ps_wake_cases.inc'));fs.writeFileSync(path.join(out,'source-manifest.json'),JSON.stringify({...(sourceWakeSelected?{nativeOnly:sourceReconfirmSelected,managed:wakeKeptSourceSelected}:{}),records,fixedProductEpoch,sourceExpansion,core,structCore,compilerHeaderBindings,productBeforeBinding,productCandidateBinding,sourceWakeSelection,candidateCoreAudit,gpdPersonaMutexObservation,executingConsumer,substitutions,fragments,settingsMutexIsolation},null,2));
 fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/focus_recovery_cases.inc'),path.join(out,'focus_recovery_cases.inc'));

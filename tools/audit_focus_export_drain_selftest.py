@@ -1,12 +1,15 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
 from zipfile import ZipFile
+
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 
 from audit_focus_export_drain import SIDECAR, audit
 from ai_log_reader import KEY_STATE_LEDGER_COPY_FIELDS, KEY_STATE_LEDGER_FLAGS
 from verify_log_line_locator import verify_line
+
+PROJECT = Path(__file__).absolute().parents[1]
 
 
 OP = dict(schema=1, id='42-100-2', writerPid=42, writerProcessCreation100ns='800',
@@ -21,7 +24,7 @@ ROW = dict(event='input-edge-window', schemaVersion=1, writerEnvelopeSchema=1,
 
 class FocusDrainTests(unittest.TestCase):
     def setUp(self):
-        folder = self.enterContext(tempfile.TemporaryDirectory())
+        folder = self.enterContext(fixture_temporary_directory(PROJECT, prefix='ymcc-focus-drain-'))
         self.path = Path(folder) / 'export.zip'
 
     def read(self, *, members=None, legacy=False, op=OP, receipt=RECEIPT, include_activity_lanes=False):

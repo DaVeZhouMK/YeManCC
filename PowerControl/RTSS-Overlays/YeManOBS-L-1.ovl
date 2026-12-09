@@ -1036,7 +1036,16 @@ SensorInst=0
 ReadingType=6
 ReadingName=Zen5c Core 7 Clock (perf #3)
 [Source118]
-Name=FPS2
+Name=HWFrameTime
+Units=ms
+Format=
+Formula=
+Provider=HwInfo
+SensorInst=0
+ReadingType=8
+ReadingName=Frame Time Presented (avg)
+[Source119]
+Name=FPS
 Units=FPS
 Format=
 Formula=
@@ -1044,15 +1053,6 @@ Provider=HwInfo
 SensorInst=0
 ReadingType=8
 ReadingName=Framerate Presented (avg)
-[Source119]
-Name=FPS
-Units=FPS
-Format=
-Formula=max("Framerate", "FPS2")
-Provider=HwInfo
-SensorInst=0
-ReadingType=8
-ReadingName=FPS
 [Layer0]
 Name=
 Text=
@@ -1204,7 +1204,7 @@ TextColor=00FF5050
 RefreshPeriod=1000
 [Layer14]
 Name=CPU Pkg Power
-Text=<G=Frametime,0,0,0,0,100,0>
+Text=<G=HWFrameTime,0,0,0,0,100,0>
 PositionX=-1
 PositionY=-13
 ExtentX=-12
@@ -1215,7 +1215,7 @@ TextColor=0050E650
 RefreshPeriod=1000
 [Layer15]
 Name=Battery %
-Text=%Frametime%Ms
+Text=%HWFrameTime%Ms
 PositionX=-13
 PositionY=-14
 ExtentX=-2

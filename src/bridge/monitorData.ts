@@ -44,7 +44,7 @@ import { createLatestDisplayFeed, monitorSnapshotDisplayKey } from './monitorDis
 import { monitorSnapshotHasFreshData } from './monitorHudFreshness';
 import { fs } from './api';
 import type { TopMonData } from './topmon';
-import { presentedFrameTime, hasExplicitFpsMetadata, MONITOR_CURVE_DISPLAY_MS } from './monitorFrameTime';
+import { presentedFrameTime, hasExplicitFpsMetadata, isHwinfoFpsSource, MONITOR_CURVE_DISPLAY_MS, type HwinfoFpsSource } from './monitorFrameTime';
 
 export interface MonitorFpsPayload {
   ts: number;
@@ -60,8 +60,8 @@ export interface MonitorFpsPayload {
   hardwareValidUntil?: number;
   hardwarePollPeriodMs?: number;
   frametime?: number;
-  frameTimeSource?: 'hwinfo-presented-avg' | 'rtss-current-frame';
-  fpsSource?: 'hwinfo-presented' | 'hwinfo-displayed' | 'rtss';
+  frameTimeSource?: 'hwinfo-presented-avg';
+  fpsSource?: HwinfoFpsSource;
   fpsObservedAt?: number;
   fpsValidUntil?: number;
   fpsPollPeriodMs?: number;
@@ -255,14 +255,23 @@ function parseTopPayload(raw: string): TopMonData | null {
   }
 }
 
-// 与 fps-status.json 历史字段默认值一致。
-function parseFpsPayload(raw: string): MonitorFpsPayload | null {
+// Distinguish a deliberately ignored legacy source from a corrupt payload:
+// only corruption should reject the whole unified snapshot.
+const ignoredRtssFps = Object.freeze({ fpsSource: 'rtss' as const });
+type DecodedFpsPayload = MonitorFpsPayload | typeof ignoredRtssFps;
+function parseFpsPayload(raw: string): DecodedFpsPayload | null {
   try {
-    const r = JSON.parse(raw) as Partial<MonitorFpsPayload>;
+    const r = JSON.parse(raw) as Partial<Omit<MonitorFpsPayload, 'fpsSource'> & { fpsSource: DecodedFpsPayload['fpsSource'] }>;
     if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+    // Ignore the entire obsolete RTSS family, even if its measurements are
+    // malformed. It must not veto fresh top (temperature/power) data.
+    if (r.fpsSource === 'rtss') return ignoredRtssFps;
     // An absent/invalid main reading is not a measured zero. Do not admit it
     // to either display or control consumers as a fabricated active packet.
     if (typeof r.fps !== 'number' || !Number.isFinite(r.fps) || r.fps<0 || r.fps>1000000) return null;
+    // Old native caches may still contain RTSS FPS. Do not downgrade an
+    // explicitly non-HWiNFO source to the untagged legacy HWiNFO format.
+    if (r.fpsSource !== undefined && !isHwinfoFpsSource(r.fpsSource)) return null;
     // Modern observations bind to one real Windows process lifetime. Do not
     // silently drop a malformed birth token or coerce a string PID and then
     // present the reading under a weaker identity. Legacy packets without
@@ -274,7 +283,7 @@ function parseFpsPayload(raw: string): MonitorFpsPayload | null {
     return {
       ...(presentedFrameTime(r, true) ?? {}),
       ...(r.fpsSource === undefined && r.fpsObservedAt === undefined ? {} : {
-        fpsSource: r.fpsSource === 'rtss' ? 'rtss' as const : r.fpsSource === 'hwinfo-presented' ? 'hwinfo-presented' as const : r.fpsSource === 'hwinfo-displayed' ? 'hwinfo-displayed' as const : undefined,
+        fpsSource: r.fpsSource,
         fpsObservedAt: typeof r.fpsObservedAt === 'number' && Number.isSafeInteger(r.fpsObservedAt) ? r.fpsObservedAt : 0,
       }),
       ...(r.fpsValidUntil === undefined && r.fpsPollPeriodMs === undefined ? {} : {fpsValidUntil:r.fpsValidUntil, fpsPollPeriodMs:r.fpsPollPeriodMs}),
@@ -306,6 +315,7 @@ function isUnknownCommand(err: unknown): boolean {
 export interface MonitorDataHub {
   admitDisplayPublication: (raw:unknown, recordTakeover?: boolean) => MonitorSnapshotView | null | undefined;
   read: () => Promise<MonitorSnapshotView | null>;
+  readScope: () => string | undefined;
   retireReads: () => void;
   acquire: (owner: string, need: MonitorDemandNeed) => () => void;
   transport: () => MonitorTransportMode;
@@ -355,12 +365,13 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
 
   let transport: MonitorTransportMode = 'unknown';
   let inflight: Promise<MonitorSnapshotView | null> | null = null;
+  let inflightScope: string | undefined;
   let readOwner: AbortController | null = null;
   let readRevision = 0;
   let pendingReadCount = 0;
   const snapshotBudget = createMonitorSnapshotBudget();
-  // RTSS curve packets often repeat the 1Hz top payload byte-for-byte. Parse
-  // once per change. Each repeated packet still gets a fresh outer object for
+  // Repeated cache deliveries often repeat the top payload byte-for-byte.
+  // Parse once per change. Each repeated packet still gets a fresh outer object for
   // stop-floor/lifecycle edits, while bounded arrays are frozen and shared
   // because all consumers read them only. This removes 128-core/120-frame
   // array copies without sharing mutable scalar state.
@@ -373,12 +384,12 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   // their original JSON only for this parsed object's lifetime. Normal packets
   // add no entry and keep the existing immutable-array fast path.
   const nestedLegacyFps = new WeakMap<object, string>();
-  const decodeFps = createMonitorPayloadDecoder<MonitorFpsPayload>({parse: raw => {
+  const decodeFps = createMonitorPayloadDecoder<DecodedFpsPayload>({parse: raw => {
     const value = parseFpsPayload(raw);
-    if (value && looseFpsMetadata.some(key => value[key] !== null && typeof value[key] === 'object')) nestedLegacyFps.set(value, raw);
+    if (value && value.fpsSource !== 'rtss' && looseFpsMetadata.some(key => value[key] !== null && typeof value[key] === 'object')) nestedLegacyFps.set(value, raw);
     return value;
   }, cacheInvalid: true,
-    copy: value => ({ ...value, ...(value.frameTimes === undefined ? {} : {frameTimes: readonlyArray(value.frameTimes)}) }),
+    copy: value => value.fpsSource === 'rtss' ? ignoredRtssFps : ({ ...value, ...(value.frameTimes === undefined ? {} : {frameTimes: readonlyArray(value.frameTimes)}) }),
     cacheable: value => !nestedLegacyFps.has(value) });
 
   // 需求登记：同 owner 每次登记独立 token（旧 disposer 只释放自己的登记）。
@@ -798,8 +809,9 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     // admission. Oversized packets cannot consume a seq/session or renew data.
     if (!snapshotBudget(r.top, r.fps)) return null;
     const top = typeof r.top === 'string' ? decodeTop(r.top) : null;
-    const fps = typeof r.fps === 'string' ? decodeFps(r.fps) : null;
-    if ((r.top != null && !top) || (r.fps != null && !fps)) return null;
+    const decodedFps = typeof r.fps === 'string' ? decodeFps(r.fps) : null;
+    if ((r.top != null && !top) || (r.fps != null && !decodedFps)) return null;
+    const fps = decodedFps?.fpsSource === 'rtss' ? null : decodedFps;
     const lifecycle = acceptLifecycle(r);
     if (lifecycle === 'stale') return null; // Reject before updating data, after validating envelope.
     const heartbeat = monitorProofTimestamp(r.heartbeatAt, observedAt);
@@ -874,10 +886,10 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     return view;
   }
 
-  async function readViaSnapshot(doneEpoch: number, signal: AbortSignal): Promise<MonitorSnapshotView | null> {
+  async function readViaSnapshot(doneEpoch: number, signal: AbortSignal, current: () => boolean): Promise<MonitorSnapshotView | null> {
     const sessionAtRead = expectedSession;
     const res = await deps.invoke('monitor.snapshot', {}, { timeoutMs: 2000, signal });
-    if (signal.aborted) return null;
+    if (!current()) return null;
     if (!res || typeof res !== 'object' || Array.isArray(res)) return null;
     const raw = res as Record<string, unknown>;
     if (Number(raw.schema) !== SNAPSHOT_SCHEMA) return null;
@@ -891,14 +903,15 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     }
     // Validate the complete available envelope before advancing lifecycle.
     const view = normalizeSnapshot(raw);
-    if (!view) return null;
+    if (!view || !current()) return null;
     reconcileFromView(observed, doneEpoch); // Missing flags are not a false read receipt.
+    if (!current()) return null;
     maybeTakeover();
     return applyStaleFloor(view, true);
   }
 
   // 兼容通路：旧 native 无快照命令时按原四文件读取，字段语义不变。
-  async function readViaFiles(signal: AbortSignal): Promise<MonitorSnapshotView | null> {
+  async function readViaFiles(current: () => boolean): Promise<MonitorSnapshotView | null> {
     const readSafe = async (path: string, maxBytes: number): Promise<string | null> => {
       try {
         return await deps.readTextFile(path, maxBytes);
@@ -911,9 +924,10 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
       readSafe(pcDir + '\\topmon.json', 8192), readSafe(pcDir + '\\fps-status.json', 8192),
       readSafe(pcDir + '\\fps-monitor.hb', 512), readSafe(pcDir + '\\hwinfo-ok', 64),
     ]);
-    if (signal.aborted) return null;
+    if (!current()) return null;
     const top = topRaw ? decodeTop(topRaw) : null;
-    const fps = fpsRaw ? decodeFps(fpsRaw) : null;
+    const decodedFps = fpsRaw ? decodeFps(fpsRaw) : null;
+    const fps = decodedFps?.fpsSource === 'rtss' ? null : decodedFps;
     const proofNow = deps.now();
     let heartbeatAt: number | null = null;
     if (hbRaw) {
@@ -1008,37 +1022,46 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   }
   function retireReads(): void {
     const owner = readOwner;
-    ++readRevision; readOwner = null; inflight = null;
+    ++readRevision; readOwner = null; inflight = null; inflightScope = undefined;
     owner?.abort();
   }
+  const powerReadKey = () => deps.mutationPower ? currentMutationKey() : '';
+  function readScope(): string | undefined {
+    const key = powerReadKey();
+    return !inflight || inflightScope === key ? key : undefined;
+  }
   async function read(): Promise<MonitorSnapshotView | null> {
+    const key = readScope();
+    if (key === undefined) return null;
     const revision = readRevision;
+    const valid = () => revision === readRevision && powerReadKey() === key;
     if (inflight) {
       const result = await inflight;
-      return revision === readRevision ? cloneReadResult(result) : null;
+      return valid() ? cloneReadResult(result) : null;
     }
     // 199：先捕获"读取版本"再让 pump 可能同步发出命令——本读回只校准版本不晚于它的命令。
     const doneEpoch = intentEpoch;
     // 读取=仅按退避推进未决工作（不绕退避耗预算）；真正的新意图由 acquire/release 立即推进。
     void pump('poll');
-    if (revision !== readRevision) return null;
+    if (!valid()) return null;
     const owner = new AbortController();
     readOwner = owner;
     const { signal } = owner;
+    const current = () => !signal.aborted && valid();
     pendingReadCount += 1;
     const task = (async () => {
       try {
-        if (transport === 'files') return await readViaFiles(signal);
+        if (transport === 'files') return await readViaFiles(current);
         try {
-          const view = await readViaSnapshot(doneEpoch, signal);
-          if (signal.aborted) return null;
+          const view = await readViaSnapshot(doneEpoch, signal, current);
+          if (!current()) return null;
           if (transport === 'unknown') transport = 'snapshot';
           return view;
         } catch (err) {
-          if (signal.aborted) return null;
+          if (!current()) return null;
           if (transport === 'unknown' && isUnknownCommand(err)) {
             transport = 'files';
-            return await readViaFiles(signal);
+            return await readViaFiles(current);
           }
           // 已确认支持快照但超时/失效（或未知 schema）⇒ 返回不可用，不偷偷回读残留文件。
           return null;
@@ -1047,12 +1070,12 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
         return null;
       } finally {
         pendingReadCount -= 1;
-        if (readOwner === owner) { readOwner = null; inflight = null; }
+        if (readOwner === owner) { readOwner = null; inflight = null; inflightScope = undefined; }
       }
     })();
-    if (readOwner === owner) inflight = task;
+    if (readOwner === owner) { inflight = task; inflightScope = key; }
     const result = await task;
-    return revision === readRevision ? cloneReadResult(result) : null;
+    return valid() ? cloneReadResult(result) : null;
   }
 
   // 需求登记：同 owner 每次登记独立 token；旧 disposer 只释放自己的登记。
@@ -1149,6 +1172,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   return {
     admitDisplayPublication,
     read,
+    readScope,
     acquire,
     transport: () => transport,
     applied: () => ({ ...confirmed }),
@@ -1245,37 +1269,45 @@ const controlFeed = createMonitorControlFeed({
 });
 export const subscribeMonitorControlSnapshot = controlFeed.subscribe;
 let publicationVersion=0;
-function publishDisplaySnapshot(view: MonitorSnapshotView | null, version: number): void {
+function publishDisplaySnapshot(view: MonitorSnapshotView | null, version: number, current: () => boolean): void {
+  const owns = () => publicationVersion === version && current();
+  if (!owns()) return;
   if (!view) { lastDisplayKeyView = lastDisplayFreshView = null; lastDisplayKey = ''; lastDisplayFreshAt = Number.NaN; }
   const floor = productionDisplayFloor;
   let floorRevision = floor?.revision(), owned = ownDisplaySnapshot(view);
   displayFeed.push(owned);
-  if (publicationVersion !== version) return;
+  if (!owns()) return;
   // Callbacks can stop a family after the first lane received this snapshot.
   // Recheck only the fixed revision; full filtering/copying is a rare stop edge.
   if (floor && floor.revision() !== floorRevision) {
     owned = ownDisplaySnapshot(floor.refresh(owned)); floorRevision = floor.revision();
     displayFeed.push(owned);
-    if (publicationVersion !== version) return;
+    if (!owns()) return;
   }
   hudDisplayFeed.push(owned);
-  if (publicationVersion !== version) return;
+  if (!owns()) return;
   if (floor && floor.revision() !== floorRevision) {
     owned = ownDisplaySnapshot(floor.refresh(owned));
     displayFeed.push(owned);
-    if (publicationVersion === version) hudDisplayFeed.push(owned);
+    if (owns()) hudDisplayFeed.push(owned);
   }
 }
-export function acceptPublishedMonitorSnapshot(raw:unknown):void {
+export function acceptPublishedMonitorSnapshot(raw:unknown,current:()=>boolean=()=>true):void {
+  if(!current())return;
   const view=productionHub.admitDisplayPublication(raw);
   if(view!==undefined){
-    ++publicationVersion;publishDisplaySnapshot(view,publicationVersion);
-    if (view) productionDisplayTakeover?.();
+    ++publicationVersion;publishDisplaySnapshot(view,publicationVersion,current);
+    if (view && current()) productionDisplayTakeover?.();
   }
-  displayFeed.advance();hudDisplayFeed.advance();advanceMonitorTdpDisplay();
+  if(current())displayFeed.advance();
+  if(current())hudDisplayFeed.advance();
+  if(current())advanceMonitorTdpDisplay();
 }
 export const readMonitorSnapshot = async (powerSignal?: AbortSignal): Promise<MonitorSnapshotView | null> => {
   if (powerSignal?.aborted) return null;
+  const scope = productionHub.readScope();
+  if (scope === undefined) return null;
+  const current = () => !powerSignal?.aborted && productionHub.readScope() === scope;
   const controlReadback = controlFeed.beginReadback();
   const retire = () => { ++publicationVersion; productionHub.retireReads(); };
   const version=publicationVersion;
@@ -1287,18 +1319,19 @@ export const readMonitorSnapshot = async (powerSignal?: AbortSignal): Promise<Mo
   // sequence-only cache match. Drop the receipt even if a newer push won.
   const receipt = snapshot ? readDisplaySources.get(snapshot) : undefined;
   if (snapshot) readDisplaySources.delete(snapshot);
-  if (powerSignal?.aborted) return null;
+  if (!current()) return null;
   const display = version === publicationVersion;
   // Finish even if a newer publication won: the control copy must also respect
   // a stop issued during the final promise handoff. Receipt cleanup stays first.
   const source = snapshot && receipt ? receipt.finish(snapshot, receipt, display) : undefined;
   if (source === null) return null; // A newer session owns publication; never overwrite it here.
   if (snapshot && !receipt) productionDisplayFloor?.refresh(snapshot);
-  if (display) publishDisplaySnapshot(snapshot ? source ?? structuredClone(snapshot) : null, version);
+  if (display) publishDisplaySnapshot(snapshot ? source ?? structuredClone(snapshot) : null, version,current);
   if (snapshot && receipt && productionDisplayFloor && receipt.floorRevision !== productionDisplayFloor.revision()) {
     if (receipt.finish(snapshot, receipt, false) === null) return null;
   } else if (snapshot && !receipt) productionDisplayFloor?.refresh(snapshot);
-  if (!powerSignal?.aborted) controlReadback?.(snapshot);
+  if (!current()) return null;
+  controlReadback?.(snapshot);
   return snapshot; // Policy/control clients are not throttled by display publication.
 };
 export const acquireMonitorDemand = (owner: string, need: MonitorDemandNeed): (() => void) =>

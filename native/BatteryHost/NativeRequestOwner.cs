@@ -20,10 +20,10 @@ internal sealed class NativeRequestOwner
         if(!valid||value==0||value>(ulong)nint.MaxValue)throw new IOException("nativeRequestOwner 必须包含有效的进程内指针");
         return (nuint)value;
     }
-    internal static NativeRequestOwner? Capture(JsonElement envelope)
+    internal static NativeRequestOwner? Capture(JsonElement envelope,string fieldName="nativeRequestOwner")
     {
         JsonElement? supplied=null;
-        foreach(var property in envelope.EnumerateObject())if(property.NameEquals("nativeRequestOwner"))
+        foreach(var property in envelope.EnumerateObject())if(property.NameEquals(fieldName))
         {if(supplied is not null)throw new IOException("nativeRequestOwner 不允许重复字段");supplied=property.Value;}
         if(supplied is null)return null;
         if(supplied.Value.ValueKind!=JsonValueKind.Object)throw new IOException("nativeRequestOwner 必须是对象");

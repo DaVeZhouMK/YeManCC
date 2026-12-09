@@ -401,7 +401,42 @@ static int writeDeadlineTests(bool burstOnly){
     return 0;
 }
 
+static int wallpaperPowerReplyTests(){
+    std::atomic<bool> hold{false},entered{false},release{false};
+    std::atomic<unsigned> scope{1};
+    Broker broker;
+    const Config config{[&](const std::string&,const Json&){
+        if(hold.exchange(false)){entered.store(true);(void)waitUntil([&]{return release.load();},3000);}
+    },{}};
+    check(broker.start(config),"start isolated wallpaper broker");
+    const auto boot=broker.bootstrap();
+    LoopbackSocket peer(boot);
+    check(waitUntil([&]{return broker.status().value("connected",false);},1000),"authenticated peer attached");
+    const auto connection=broker.status().at("connection").get<std::string>();
+    const auto ready=[&](bool enabled){return Json{{"type","wallpaper-ready"},{"runId",boot.at("runId")},{"enabled",enabled}};};
+    const auto old=[&]{return scope.load()==1;};
+    const auto current=[&]{return scope.load()==2;};
+    check(!broker.reply(connection,ready(true)),"positive Ready without a Native owner is refused");
+    check(!broker.reply(connection,{{"type","snapshot"},{"runId",boot.at("runId")}},old),"generic snapshot cannot borrow wallpaper ownership");
+    hold.store(true);peer.sendFrame(Json{{"command","hud.status"},{"runId",boot.at("runId")}}.dump());
+    check(waitUntil([&]{return entered.load();},1000),"worker held before it can drain");
+    check(broker.reply(connection,ready(true),old),"admitted old Ready enters queue");
+    for(const auto* type:{"wallpaper","wallpaper-foreground-hint"})
+        check(broker.reply(connection,{{"type",type},{"runId",boot.at("runId")},{"enabled",true}},old),"old positive work enters queue");
+    scope.store(2);
+    check(!broker.reply(connection,ready(true),old),"retired owner cannot requeue");
+    check(broker.reply(connection,ready(false)),"withdrawal remains sendable without a power owner");
+    check(broker.reply(connection,ready(true),current),"fresh Ready is queued behind withdrawal");
+    release.store(true);
+    check(Json::parse(peer.readFrame())==ready(false),"withdrawal arrives first, with no stale Ready/frame/hint before it");
+    check(Json::parse(peer.readFrame())==ready(true),"fresh Ready arrives without scope metadata on the wire");
+    broker.stop();
+    std::cout<<Json{{"ok",true},{"mode","wallpaper-power-reply"},{"checks",checks},{"actualWinsock",true}}.dump()<<std::endl;
+    return 0;
+}
+
 int main(int argc,char** argv){
+    if(argc==2&&std::string(argv[1])=="--wallpaper-power-reply")try{return wallpaperPowerReplyTests();}catch(const std::exception& error){std::cerr<<"FAIL wallpaper-power-reply: "<<error.what()<<std::endl;return 1;}
     if(argc>1&&std::string(argv[1])=="--peer-admission"){const bool stampCost=argc==3&&std::string(argv[2])=="--stamp-cost";if(argc!=2&&!stampCost)return 2;try{return peerAdmissionTests(stampCost);}catch(const std::exception& error){std::cerr<<"FAIL peer-admission: "<<error.what()<<std::endl;return 1;}}
     if(argc>1&&std::string(argv[1])=="--write-deadline"){const bool burstOnly=argc==3&&std::string(argv[2])=="--output-burst";if(argc!=2&&!burstOnly)return 2;try{return writeDeadlineTests(burstOnly);}catch(const std::exception& error){std::cerr<<"FAIL write-deadline: "<<error.what()<<std::endl;return 1;}}
     if(argc<2)return protocolTests();

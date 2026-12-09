@@ -22,7 +22,7 @@
 
 - 已登记全局模拟器：controller.usbip-version-upgrade 与 controller.usbip-upgrade-observation。
 - node tools/usbip_upgrade_selftest.mjs <全新证据目录>：真实 C# consumer、原维护门、批准 SDK 元数据、只读 OS 启动身份及自有子进程等待；指定删除较新版保护的负例必须失败。
-- node tools/usbip_upgrade_robustness_native_selftest.mjs <全新证据目录>：原 native 观察、缓存读取、合并请求和停止门；指定删除退出后最终读取的负例必须失败。
+- node tools/usbip_upgrade_robustness_native_selftest.mjs <全新证据目录>：原 native 观察、缓存读取、合并请求和停止门；指定删除退出后最终读取的负例必须失败。证据目录须为工作区内、主线之外的空目录；通过后自动为四个 EXE/OBJ 记录 SHA-256 和字节数并回收，留报告、编译与运行日志。
 - node tools/usbip_upgrade_status_selftest.mjs --out <全新证据目录>。
 - node tools/usbip_upgrade_status_browser_selftest.mjs --out <全新证据目录>：真实组件/IPC、720/800 片段及 200 次启停资源核对。
 - 既有 HidHide 回归、Vue 类型检查、完整 native 翻译单元和 InputHost/helper 编译；真实组件与正式 engine 的全页 720/800 UI 门分别记录。

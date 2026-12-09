@@ -307,8 +307,8 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    return {earlyProofRetained:true,rendererRestartReplays:0};
   }finally{stop();}
  });
- await test('input receipt proof survives another renderer and later startup app publication',async()=>{
-  const a=await runtimeBundle(out),q=a.ports;await start(a,'steam',{delay:1});const other=await runtimeBundle(out);
+ await test('input receipt proof survives another renderer and later startup app publication',async ready=>{
+  const a=await runtimeBundle(out),q=a.ports;await ready(a);await start(a,'steam',{delay:1});const other=await runtimeBundle(out);
   Object.assign(other.ports.settings,structuredClone(q.settings));const stop=other.boot.observeBootModeRuntimeReceipts();
   try{
    await emit(other);assert.equal(result(other.ports).modules.gyro.state,'active');

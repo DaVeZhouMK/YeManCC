@@ -203,6 +203,9 @@ def prepare(c):
     assert timeout.count('#include "sleep_kernel_cycle_native.inc"')==1
     timeout=timeout.replace('#include "sleep_kernel_cycle_native.inc"',kernel)
     p=p.replace('static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;\n','')
+    standby_stub='void sgMarkUserStandby(const char*,int,ULONGLONG){}'
+    assert p.count(standby_stub)==1, 'expected one standby diagnostic stub'
+    p=p.replace(standby_stub,c['function']('sgMarkUserStandby'))
     p,f,entry_support=bind_entry_observation_support(c,p,f,native)
     # Exact source declarations, including the production timer value.
     declarations=[]
@@ -223,6 +226,8 @@ static bool sgSleepTimeoutCurrent();
 static void sgSleepTimeoutStop(const char*) noexcept;
 static void sgSleepTimeoutArm(int,ULONGLONG);
 static bool sgSleepTimeoutDispatchPermitted();
+static bool sgSleepTimeoutDispatchWindowCurrent(ULONGLONG at);
+static bool sgSleepTimeoutSupersededByKernelEntry();
 static void sgSleepTimeoutTick();
 static ULONGLONG sgSleepTimeoutOriginalIntent();
 static ULONGLONG sgSleepTimeoutOwnedOriginalIntent();
@@ -255,9 +260,8 @@ static bool sgSleepTimeoutJoinEntry(int,ULONGLONG);
  }return item;
 }
 std::vector<SgWorkItem> actualWakeQueue;
-void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const SgWorkItem* proof=nullptr){if(w==SgWork::Suspend){++suspendQueued;return;}actualWakeQueue.push_back(proof?*proof:fixtureWorkReceipt(w,g));}''')
+void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const SgWorkItem* proof=nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr){if(w==SgWork::Suspend){++suspendQueued;return;}actualWakeQueue.push_back(proof?*proof:fixtureWorkReceipt(w,g));}''')
     p+='''
-static bool sgPowerButtonSleepConfigured(){return sgPowerButtonSleepMode()!=SgSleepMode::Unknown;}
 void sgClearSleepTarget(){frozen=false;}
 void inputCaptureSuspendSensorsForPower(){}
 void xinputSlotsMarkDiscoveryDirty(){}

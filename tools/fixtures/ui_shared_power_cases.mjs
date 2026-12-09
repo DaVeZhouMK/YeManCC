@@ -3376,6 +3376,20 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
   if(selection==='lifecycle')return {source:input,sha256:before,actualFactory:true,selection,cases:11,legacyCasesExecuted:0};
  }
  if(selection==='diagnostics'){
+  await test('diagnostics: revision-only publication reaches only exact revision subscribers',async()=>{
+   const f=await boot(fact(3,'ready',4));
+   const ordinary=[],exact=[];
+   const stopOrdinary=f.source.onSharedPowerLifecycle(value=>ordinary.push(value.publicationRevision));
+   const stopExact=f.source.onSharedPowerLifecycle(value=>exact.push(value.publicationRevision),{observePublicationRevision:true});
+   try{
+    f.emit('power.lifecycleChanged',fact(3,'ready',5));
+    f.emit('power.lifecycleChanged',fact(3,'ready',5));
+    assert.deepEqual(ordinary,[4]);assert.deepEqual(exact,[4,5]);
+    stopExact();f.emit('power.lifecycleChanged',fact(3,'ready',6));
+    assert.deepEqual(ordinary,[4]);assert.deepEqual(exact,[4,5]);
+    assert.equal(f.source.getSharedPowerLifecycle().publicationRevision,6);
+   }finally{stopExact();stopOrdinary();f.stop();}
+  });
   await test('diagnostics: inactive singleton and source stay inert; cached outcomes and stop remain honest',async()=>{
    const idle=module.exports.getSharedPowerLifecycleDiagnostics();assert.equal(idle.active,false);assert.equal(idle.counters.readStarted,0);
    let reads=0,listens=0,timers=0;
@@ -3409,7 +3423,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
   });
   await test('diagnostics: actual Settings export passes cached schema through its one existing invoke',async()=>{
    const settings=fs.readFileSync(path.join(root,'src/views/SettingsView.vue'),'utf8');
-   assert.match(settings,/import \{ getSharedPowerLifecycleDiagnostics \} from '@\/bridge\/powerLifecycleState'/);
+   assert.match(settings,/import \{ captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics \} from '@\/bridge\/powerLifecycleState'/);
    const body=settings.match(/^async function exportAllLogs\(event: MouseEvent\): Promise<void> \{[\s\S]*?^\}/m)?.[0];assert(body,'actual Settings export function');
    const compiled=await build({stdin:{contents:body+'\nexport {exportAllLogs};',loader:'ts'},write:false,platform:'node',format:'cjs'});
    const calls=[],replies=[],feedback=[],m={exports:{}},reply={ok:true,path:'R:/inert.zip',count:1};
@@ -3420,14 +3434,16 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     tdpDiagnosticDeliveryFailures:()=>0,frontendDiagnosticDeliveryFailures:()=>0,
     tdpDiagnosticDeliveryEvidence:()=>null,frontendDiagnosticDeliveryEvidence:()=>null,takeOrdinaryExportReplyEvidence:()=>null,
     rememberOrdinaryExportReply:(...args)=>replies.push(args),
+    captureSharedPowerPublicationPermit:()=>({wire:{powerScope:[1,2,3],powerPublicationRevision:4}}),
     getSharedPowerLifecycleDiagnostics:module.exports.getSharedPowerLifecycleDiagnostics,invoke:async(...args)=>{calls.push(args);assert.equal(args[0],'logs.exportAll');return reply;}};
    vm.runInNewContext(compiled.outputFiles[0].text,context);await m.exports.exportAllLogs(event);
    assert.equal(calls.length,1,context.detailLogStatus.value);
+   assert.deepEqual(calls[0][1].powerScope,[1,2,3]);assert.equal(calls[0][1].powerPublicationRevision,4);
    assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.schemaVersion,1);assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.active,false);assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.counters.readStarted,0);
    assert.deepEqual(replies,[[reply,0]]);assert.deepEqual(feedback,[['DefaultOk',target,origin]]);
    assert(context.detailLogStatus.value.includes(reply.path));assert.equal(context.detailLogBusy.value,false);
   });
-  return {source:input,sha256:before,actualFactory:true,selection,cases:2,oldCasesExecuted:0};
+  return {source:input,sha256:before,actualFactory:true,selection,cases:3,oldCasesExecuted:0};
  }
  if(selection==='ready-admission'){
   await test('ready admission: diagnostic Ready waits for both public gates and accepts inputReady=false',async()=>{

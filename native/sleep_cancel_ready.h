@@ -48,7 +48,10 @@ public:
         return generation!=boundGeneration||(entry<=through&&boundary==boundBoundary);
     }
     bool allowsCurrent(std::uint64_t generation,std::uint64_t boundary) const noexcept {
-        return allows(generation,revokingEntry_.load(std::memory_order_acquire),boundary);
+        return allows(generation,latestRevokingKernelEntryAt(),boundary);
+    }
+    std::uint64_t latestRevokingKernelEntryAt() const noexcept {
+        return revokingEntry_.load(std::memory_order_acquire);
     }
 };
 }

@@ -100,9 +100,14 @@ export function instrument(scope,monitor){
  const originalMonitor=read('native/monitor_desktop_hud.h');let carrier=replaceOne(originalMonitor,'#include "screen_touchpad_input_surface.h"','#include "screen-under-test.h"');
  const changes=[['GetForegroundWindow()','ymcc::radialfixture::foreground()'],['MonitorFromWindow(','ymcc::radialfixture::monitorFromWindow('],['GetMonitorInfoW(','ymcc::radialfixture::monitorInfo('],['OpenProcess(','ymcc::radialfixture::denyForeignProcess('],['ProcessIdToSessionId(','ymcc::radialfixture::memorySession('],['EnumWindows(','ymcc::radialfixture::ownedWindows(']];
  for(const [a,b]of changes)carrier=carrier.replaceAll(a,b);
- carrier=replaceOne(carrier,'observed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS','observed,GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT');
+ const originalStack=read('native/monitor_hud_display_stack.h');
+ const globalHook='observed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS',privateHook='observed,GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT';
+ const foreground='GetForegroundWindow()',testForeground='ymcc::radialfixture::foreground()';
+ const stack=replaceOne(replaceOne(originalStack,globalHook,privateHook),foreground,testForeground);
+ emit('monitor-stack-under-test.h',originalStack,stack,text=>text.replace(privateHook,globalHook).replace(testForeground,foreground));
+ carrier=replaceOne(carrier,'#include "monitor_hud_display_stack.h"','#include "monitor-stack-under-test.h"');
  const friend='\n friend struct MonitorJoinTestAccess; // isolated test access only\n';if(monitor)carrier=replaceOne(carrier,'class Carrier {','class Carrier {'+friend);
- emit('monitor-under-test.h',originalMonitor,carrier,s=>{if(monitor)s=s.replace('class Carrier {'+friend,'class Carrier {');s=s.replace('observed,GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT','observed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS');for(const [a,b]of changes)s=s.replaceAll(b,a);return s.replace('#include "screen-under-test.h"','#include "screen_touchpad_input_surface.h"');});
+ emit('monitor-under-test.h',originalMonitor,carrier,s=>{if(monitor)s=s.replace('class Carrier {'+friend,'class Carrier {');for(const [a,b]of changes)s=s.replaceAll(b,a);return s.replace('#include "screen-under-test.h"','#include "screen_touchpad_input_surface.h"').replace('#include "monitor-stack-under-test.h"','#include "monitor_hud_display_stack.h"');});
  const overlay=read('native/radial_overlay.h');let shadow=replaceOne(overlay,'#include "monitor_desktop_hud.h"','#include "monitor-under-test.h"');
  const overlayChanges=[['MonitorFromPoint(','ymcc::radialfixture::monitorFromPoint('],['MonitorFromWindow(','ymcc::radialfixture::monitorFromWindow('],['GetMonitorInfoW(','ymcc::radialfixture::monitorInfo(']];for(const [a,b]of overlayChanges)shadow=shadow.replaceAll(a,b);
  emit('overlay-under-test.h',overlay,shadow,s=>{for(const [a,b]of overlayChanges)s=s.replaceAll(b,a);return s.replace('#include "monitor-under-test.h"','#include "monitor_desktop_hud.h"');});

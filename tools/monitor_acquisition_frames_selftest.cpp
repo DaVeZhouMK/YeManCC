@@ -54,6 +54,37 @@ int main(int argc,char**argv){
 #endif
  Output zero;zero.bind(2077,99,now-10000);zero.hardware(now/1000,0,0,70,30,"fixture",now,0,3000);zero.observeRtss({true,8.3,120,now+100});
  check("below-one hardware FPS still permits genuine RTSS rescue",zero.packet(now+101)["fps"]==120);
+#ifndef YMCC_BEFORE_PRIORITY
+ Output correction;correction.bind(2077,99,now-10000);
+ correction.hardware(now/1000,180,101,70,30,"fixture",now,5.5,2000);
+ const auto initial=correction.packet(now+1);
+ const auto fpsEnd=initial["fpsValidUntil"].get<std::uint64_t>();
+ correction.hardware(now/1000,190,102,71,31,"fixture",now+100,5.6,60000);
+ auto corrected=correction.packet(now+101);
+ check("same poll FPS correction does not extend its original period or deadline",corrected["fps"]==190&&corrected["fpsObservedAt"]==now&&corrected["fpsValidUntil"]==fpsEnd&&corrected["fpsPollPeriodMs"]==2000);
+ check("LOW and frame-time retain their own same-poll proof",corrected["fps1"]==102&&corrected["fps1ValidUntil"]==initial["fps1ValidUntil"]&&corrected["frameTimeValidUntil"]==initial["frameTimeValidUntil"]);
+ correction.hardware(now/1000,195,103,72,32,"fixture",now+200,5.7,500);
+ corrected=correction.packet(now+201);
+ check("same poll with shorter interval still keeps original FPS proof",corrected["fps"]==195&&corrected["fpsValidUntil"]==fpsEnd&&corrected["fpsPollPeriodMs"]==2000);
+ correction.hardware(now/1000,195,103,72,32,"fixture",fpsEnd+1,5.7,60000);
+ correction.observeRtss({true,11.3,88,fpsEnd+2});
+ corrected=correction.packet(fpsEnd+3);
+ check("late reread of expired hardware poll cannot block RTSS rescue",corrected["fps"]==88&&corrected["fpsSource"]=="rtss");
+ const auto fresh=((fpsEnd+2000)/1000)*1000;
+ correction.hardware(fresh/1000,200,110,70,30,"fixture",fresh,5,60000);
+ corrected=correction.packet(fresh+1);
+ check("next real poll can begin a new FPS deadline with its own period",corrected["fps"]==200&&corrected["fpsObservedAt"]==fresh&&corrected["fpsValidUntil"].get<std::uint64_t>()>fpsEnd&&corrected["fpsPollPeriodMs"]==60000);
+ Output rollback;rollback.bind(2077,99,now-10000);
+ rollback.hardware(now/1000+2,150,95,70,30,"fixture",now+2000,5,60000);
+ rollback.hardware(now/1000+1,160,96,70,30,"fixture",now+1250,5,500);
+ const auto resetProof=rollback.packet(now+1251);
+ check("accepted producer clock rollback starts an independent FPS proof",resetProof["fps"]==160&&resetProof["fpsObservedAt"]==now+1000&&resetProof["fpsPollPeriodMs"]==500);
+ Output metricsFirst;metricsFirst.bind(2077,99,now-10000);
+ metricsFirst.hardwareMetrics(now/1000,70,30,"fixture",now,500);
+ metricsFirst.hardware(now/1000,150,95,70,30,"fixture",now+1,5,60000);
+ const auto firstFps=metricsFirst.packet(now+2);
+ check("same-timestamp metrics do not preempt the first FPS proof",firstFps["fps"]==150&&firstFps["fpsPollPeriodMs"]==60000&&firstFps["hardwarePollPeriodMs"]==500);
+#endif
  bool ok=true;for(const auto&c:cases)ok=ok&&c["ok"].get<bool>();
  std::ofstream(argv[1])<<json({{"ok",ok},{"checks",cases.size()},{"cases",cases},{"packets",packets},{"realSensorSampling",false}}).dump(2);return ok?0:1;
 }

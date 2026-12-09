@@ -18,7 +18,7 @@ cpp_name='tools/sleep_request_fallback_selftest.cpp'
 reader_name='tools/sleep_non_user_wake_selftest.py'
 header_name='native/sleep_request_fallback.h'
 compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h']
-source_names=['native/main.cpp','native/sleep_kernel_cycle_native.inc',header_name,cpp_name,reader_name,fixture_name,
+source_names=['native/main.cpp','native/sleep_kernel_cycle_native.inc','native/sleep_timeout_native.inc',header_name,cpp_name,reader_name,fixture_name,
     'tools/sleep_request_fallback_selftest.py','tools/fixtures/sleep_residency/output_scope.py',
     'tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs',
     'tools/lib/hc_controller_motion_fixture.mjs',*compile_headers]
@@ -48,11 +48,15 @@ const kernel=fs.readFileSync('native/sleep_kernel_cycle_native.inc','utf8');
 const owners=kernel.match(/^static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;$/gm);
 if(owners?.length!==1)throw Error('kernel observation owner changed');
 const veto=extract(kernel,'sgUnclassifiedKernelExitSupersedes');
-const entries=[extract(source,'SgSystemSleepRequestResult','struct'),...['sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPrepareSleepPrivilege','sgRequestSystemSleep','sgInternalSleepRequestMatches506','sgSleepRetryActive','sgRetryKindName'].map(n=>extract(source,n))];process.stdout.write(JSON.stringify({entries,kernelOwner:owners[0],veto,kernelSha256:crypto.createHash('sha256').update(kernel).digest('hex'),sourceSha256:crypto.createHash('sha256').update(source).digest('hex')}));'''
+const timeout=fs.readFileSync('native/sleep_timeout_native.inc','utf8');
+const entryFence=extract(timeout,'sgKernelPowerWakePredatesLatestEntry');
+const entries=[extract(source,'SgSystemSleepRequestResult','struct'),...['sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPrepareSleepPrivilege','sgRequestSystemSleep','sgInternalSleepRequestMatches506','sgSleepRetryActive','sgRetryKindName'].map(n=>extract(source,n))];process.stdout.write(JSON.stringify({entries,kernelOwner:owners[0],veto,entryFence,timeoutSha256:crypto.createHash('sha256').update(timeout).digest('hex'),kernelSha256:crypto.createHash('sha256').update(kernel).digest('hex'),sourceSha256:crypto.createHash('sha256').update(source).digest('hex')}));'''
 extracted=subprocess.run(['node','--input-type=module','-e',js],cwd=r,capture_output=True,text=True,encoding='utf-8',check=True)
 snapshot=json.loads(extracted.stdout);entries=snapshot['entries']
 assert source_hashes['native/sleep_kernel_cycle_native.inc']==snapshot['kernelSha256'],'kernel cycle owner changed during extraction'
 (out/'production_kernel_veto.inc').write_text(snapshot['kernelOwner']+'\n'+snapshot['veto']['code'].replace('\r\n','\n')+'\n',encoding='utf-8')
+assert source_hashes['native/sleep_timeout_native.inc']==snapshot['timeoutSha256'],'entry fence changed during extraction'
+(out/'production_entry_fence.inc').write_text(snapshot['entryFence']['code'].replace('\r\n','\n')+'\n',encoding='utf-8')
 # Reuse the original wake replay's brace-aware reader for the actual PBT branch.
 source_bytes=source_bytes_by_name['native/main.cpp'];assert source_hashes['native/main.cpp']==snapshot['sourceSha256'],'source changed during extraction'
 reader=r/reader_name;tree=ast.parse(source_bytes_by_name[reader_name].decode('utf-8-sig'))
@@ -111,7 +115,10 @@ drift=source_drift()
 ok=ok and not drift
 receipt={'status':'passed' if ok else 'failed','mutation':args.mutation,'caseFilter':args.case_filter,'compileExit':c.returncode,'runExit':t.returncode,'expectedFaultCaught':expected is not None and ok,'expectedFailure':expected,'output':t.stdout.strip(),'productionHeaderSha256':hashlib.sha256(header_bytes).hexdigest(),'functions':[{k:x[k] for k in ['symbol','sha256','startLine','endLine']} for x in entries+[confirmation_entry]],'kernelCycleVeto':{k:snapshot['veto'][k] for k in ['symbol','sha256','startLine','endLine']},'archivedFixture':{'path':fixture_name,'sha256':source_hashes[fixture_name]},'sourceInputs':source_inputs,'sourceIdentityStable':not drift,'sourceDrift':drift,'realSleepTriggered':False,'physicalSleepConfirmed':False,'osPowerApisMocked':True,'timeoutPolicyPort':'mocked; actual 240-second/shared-budget policy not executed','selectedCases':selected,'scenarios':result['scenarios'],'checks':result['checks'],'mockSuspendCalls':result['mockSuspendCalls'],'monitorCalls':result['monitorCalls'],'windowQueries':result['windowQueries'],'selectionVerified':selection_ok,'executedThisRun':True,'startedUtc':started_utc,'finishedUtc':datetime.now(timezone.utc).isoformat(),'compileSeconds':compile_seconds,'runSeconds':run_seconds,'wallSeconds':time.perf_counter()-started}
 if ok:
-    binaries=[exe,out/'selftest.obj']
-    receipt['removedBuildFiles']=[{'name':file.name,'bytes':file.stat().st_size,'sha256':hashlib.sha256(file.read_bytes()).hexdigest()} for file in binaries]
-    for file in binaries:file.unlink()
+    try:
+        artifacts=output_api['retire_native_wake_build'](p,workspace,out,stem='selftest')
+    except (OSError,RuntimeError) as error:
+        receipt.update(status='failed',phase='build-cleanup',buildCleanupError=str(error))
+        emit(receipt,1)
+    receipt['removedBuildFiles']=[{key:artifact[key] for key in ('name','bytes','sha256')} for artifact in artifacts]
 emit(receipt,0 if ok else 1)

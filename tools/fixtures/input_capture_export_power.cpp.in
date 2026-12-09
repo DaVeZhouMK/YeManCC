@@ -1,0 +1,109 @@
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include "json.hpp"
+
+using json = nlohmann::json;
+enum class Edge { none, lock, flush, desktop, desktopFailure, copy, missing, readError };
+static Edge edge;
+static std::atomic<bool> live{true};
+static unsigned flushes, copies, desksFreed;
+static std::promise<void> entered;
+static std::mutex g_inputCaptureMx;
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json&) {
+        if (!live) throw PowerWriteAdmissionRejected("stale");
+    }
+    bool publicationCurrent() const {
+        if (edge == Edge::lock && !notified) {
+            notified = true;
+            entered.set_value();
+            return true;
+        }
+        return live;
+    }
+    mutable bool notified = false;
+};
+static bool inputCaptureFlushLockedForExport() {
+    ++flushes;
+    if (edge == Edge::flush) live = false;
+    return true;
+}
+@FLUSH@
+
+namespace fspath {
+unsigned file_size(const std::wstring&, std::error_code& ec) {
+    if (edge == Edge::readError) ec = std::make_error_code(std::errc::permission_denied);
+    if (edge == Edge::missing) ec = std::make_error_code(std::errc::no_such_file_or_directory);
+    return 42;
+}
+}
+using PWSTR = wchar_t*;
+using HRESULT = long;
+constexpr int FOLDERID_Desktop = 0;
+constexpr bool FALSE = false;
+static std::wstring app_data_dir() { return L"test-data"; }
+static long GetTickCount64() { return 42; }
+static bool FAILED(HRESULT hr) { return hr < 0; }
+static HRESULT SHGetKnownFolderPath(int, int, void*, PWSTR* desk) {
+    if (edge == Edge::desktop || edge == Edge::desktopFailure) live = false;
+    if (edge == Edge::desktopFailure) return -1;
+    static wchar_t path[] = L"isolated-desktop";
+    *desk = path;
+    return 0;
+}
+static void CoTaskMemFree(PWSTR desk) { if (desk) ++desksFreed; }
+static bool CopyFileW(const wchar_t*, const wchar_t*, bool) {
+    ++copies;
+    if (edge == Edge::copy) live = false;
+    return true;
+}
+static std::string W2U(const std::wstring& s) {
+    std::string result;
+    for (const auto ch : s) result.push_back(static_cast<char>(ch));
+    return result;
+}
+static const auto run = @EXPORT@;
+
+int main() {
+    const json authorized{{"powerScope", {1, 2, 3}}, {"powerPublicationRevision", 4}};
+    const auto check = [&](const char* label, const json& reply, const char* reason,
+                           unsigned wantFlush, unsigned wantCopy, unsigned wantFree) {
+        const bool receipt = reason ? !reply.value("ok", true) && reply.value("reason", "") == std::string(reason)
+                                    : reply.value("ok", false) && reply.value("path", "") == std::string("isolated-desktop\\YeManCC-input-capture.42.jsonl");
+        if (!receipt || flushes != wantFlush || copies != wantCopy || desksFreed != wantFree)
+            throw std::runtime_error(std::string(label) + ": " + reply.dump());
+        std::cout << "PASS " << label << '\n';
+    };
+    const auto reset = [](Edge next) { edge = next; live = true; flushes = copies = desksFreed = 0; };
+    reset(Edge::none);
+    check("missing-proof", run(json::object()), "power-transition", 0, 0, 0);
+    live = false;
+    check("stale-at-dispatch", run(authorized), "power-transition", 0, 0, 0);
+    reset(Edge::lock);
+    std::unique_lock gate(g_inputCaptureMx);
+    auto request = std::async(std::launch::async, [&] { return run(authorized); });
+    entered.get_future().get();
+    live = false;
+    gate.unlock();
+    check("retired-waiting-for-capture-lock", request.get(), "power-transition", 0, 0, 0);
+    reset(Edge::flush);
+    check("retired-during-flush", run(authorized), "power-transition", 1, 0, 0);
+    reset(Edge::desktop);
+    check("retired-during-desktop-lookup", run(authorized), "power-transition", 1, 0, 1);
+    reset(Edge::desktopFailure);
+    check("retired-during-failed-desktop-lookup", run(authorized), "power-transition", 1, 0, 0);
+    reset(Edge::missing);
+    check("missing-not-a-write-failure", run(authorized), "empty-or-missing", 1, 0, 0);
+    reset(Edge::readError);
+    check("read-error-not-missing", run(authorized), "capture-read-failed", 1, 0, 0);
+    reset(Edge::copy);
+    check("committed-copy-keeps-receipt", run(authorized), nullptr, 1, 1, 1);
+}

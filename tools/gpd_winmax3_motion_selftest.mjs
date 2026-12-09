@@ -26,9 +26,14 @@ const struct = name => extract(main, name, 'struct').code;
 const families = main.match(/^enum class YmccFamily : int \{[\s\S]*?^\};/m)?.[0];
 assert(families);
 assert.match(fn('inputCaptureWindowsProcessingAdopt'), /if\(\(max3\|\|inputCaptureGenericHcMotionRecipe\(g_machineIdentity\)\)&&\s*!inputCaptureWindowsStrictPairCurrent\(view,max3,GetTickCount64\(\)\)\)return unavailable\(\);/);
+const onGamepad = fn('inputCaptureOnGamepad');
+const pitchGate = onGamepad.match(/^    const bool reverseMax3LocalPitch = [^;]+;/m)?.[0];
+const projection = onGamepad.match(/^    MotionSensorFrame motionSensor;[\s\S]+?    const MotionContribution motionContribution = inputCaptureProcessMotionContribution\([^;]+;/m)?.[0];
+assert(pitchGate && projection, 'Compile the production MAX 3 direction decision and contribution call');
 
 const cpp = `#define NOMINMAX
 #include <windows.h>
+#include <Xinput.h>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -48,10 +53,15 @@ ${families}
 ${struct('MachineIdentity')}
 ${struct('HcMotionSelectorReceipt')}
 ${struct('InputCaptureSensorMeta')}
+${struct('RealStickTestConfig')}
+${struct('MotionSensorFrame')}
+${struct('MotionContribution')}
 using WindowsSensorView=ymcc::sensors::view::Snapshot<InputCaptureSensorMeta>;
 static MachineIdentity g_machineIdentity;
 static HcMotionSelectorReceipt g_hcMotionSelector;
+static RealStickTestConfig g_realStickTest;
 static std::string sgRegSZ(HKEY,const wchar_t*,const wchar_t*) { std::abort(); }
+static bool inputCaptureMotionTriggerPressed(const std::string&,const XINPUT_GAMEPAD&) { std::abort(); }
 ${['trim_ascii','normalizeHcDmi','ymccResolveFamily','inputCaptureSensorProviderKey',
     'inputCaptureGenericHcMotionRecipe','inputCaptureResolveGenericHcMotionSelector','inputCaptureGenericHcMotionSelectorBound',
     'inputCaptureDefaultHcMotionIdentity','inputCaptureResolveDefaultHcMotionSelector','inputCaptureDefaultHcMotionSelectorBound',
@@ -59,7 +69,18 @@ ${['trim_ascii','normalizeHcDmi','ymccResolveFamily','inputCaptureSensorProvider
     'inputCaptureResolveLegacyHcMotionSelector','inputCaptureLegacyHcMotionSelectorBound',
     'inputCaptureResolveMsiMotionSelector','inputCapturePrivateHcMotionSelectorRecipe','inputCaptureMotionSelectorBound',
     'inputCaptureResolveHcMotionSelector','inputCaptureHcWindowsLegacyNeeded','ymccApplyNamedImuMatrix',
-    'inputCaptureWindowsStrictPairCurrent'].map(fn).join('\n')}
+    'inputCaptureWindowsStrictPairCurrent','inputHostClampShort','inputCaptureHcSteering',
+    'inputCaptureHcSteeringAxisResolvesYaw','inputCaptureApplyCustomSensitivity','inputCaptureProcessMotionContribution'].map(fn).join('\n')}
+static MotionContribution project(double cgx,double cgy,double cgz,bool controllerMotionRoute=false,
+                                  bool gyroSubmitAllowed=true,bool frameSteeringYaw=false) {
+    const XINPUT_GAMEPAD pad{};
+    const double motionDeltaSeconds=1.0/60.0;
+    const bool motionTriggered=true,motionProcessorReady=true;
+    const float psx=9,psy=7,wsx=-8,wsy=-10,gravityX=0.25f,gravityY=0,gravityZ=-1,frameAccelMultiplier=1;
+${pitchGate}
+${projection}
+    return motionContribution;
+}
 static int checks=0;
 static void check(bool ok, const char* message) {
     if(!ok){std::cerr<<message<<'\\n';std::exit(1);} ++checks;
@@ -101,6 +122,36 @@ int main(){
     double ax,ay,az;
     check(ymccApplyNamedImuMatrix(g_hcMotionSelector.accelMatrixId,0.00103759765625,-0.093017578125,-0.972900390625,ax,ay,az)&&
         ax==-0.093017578125&&ay==-0.00103759765625&&az==-0.972900390625,"rest gravity stays on body Z");
+    // Second field capture, gyro sequences 7631 and 7766. The report supplies
+    // the direction judgment; the signed WinRT samples exercise both halves.
+    g_realStickTest.motionActionEnabled=g_realStickTest.targetGyroEnabled=true;
+    g_realStickTest.motionSensitivityX=g_realStickTest.motionSensitivityY=0.25;
+    for(const auto& s : {Recorded{0.732421875,-130.92041015625,0.6103515625,false},
+                        Recorded{-3.35693359375,129.7607421875,-3.23486328125,false}}){
+        double x,y,z;
+        check(ymccApplyNamedImuMatrix(g_hcMotionSelector.gyroMatrixId,s.gx,s.gy,s.gz,x,y,z),"second field capture transform");
+        for(bool yaw:{false,true}){
+            const auto fixed=project(x,y,z,false,true,yaw);
+            const auto controller=project(x,y,z,true,true,yaw);
+            check(fixed.mapped&&controller.mapped&&fixed.shortX==controller.shortX&&fixed.shortX!=0,"left/right unchanged");
+            check(fixed.shortY==-controller.shortY&&fixed.shortY*s.gy<0,"MAX3 vertical output reverses raw Y in both directions");
+            g_realStickTest.invertVertical=true;
+            const auto manual=project(x,y,z,false,true,yaw);
+            check(manual.shortX==fixed.shortX&&manual.shortY==controller.shortY,"manual reversal remains relative to MAX3 default");
+            g_realStickTest.invertVertical=false;
+        }
+    }
+    for(const char* mode:{"player-space","world-space","joystick-steering"}){
+        g_realStickTest.motionInput=mode;
+        const auto fixed=project(30,-35,50),control=project(30,-35,50,true);
+        check(fixed.mapped&&fixed.shortX==control.shortX&&fixed.shortY==control.shortY,"other motion modes remain unchanged");
+    }
+    g_realStickTest.motionInput="local-space";
+    const auto unavailable=project(30,-35,50,false,false);
+    check(!unavailable.mapped&&unavailable.shortX==0&&unavailable.shortY==0,"missing source still produces no motion contribution");
+    g_realStickTest.steamControlled=true;
+    check(!project(30,-35,50).mapped,"Steam raw motion does not enable the YMCC local-space mapper");
+    g_realStickTest.steamControlled=false;
     namespace selection = ymcc::sensors::selection;
     const std::string oldHash="c5c539950e9bc737bff519b4bfd6879669f5e3d952e4dd2fdc7ee9f78528ccd7";
     const selection::ModelRecipe oldModel{g_hcMotionSelector.deviceClass,"hc-a250b19a:generic-DefaultDevice:gyro:x-z-y",
@@ -114,7 +165,20 @@ int main(){
     g_hcMotionSelector.matrixSourceSha256="wrong";
     check(!inputCaptureMotionSelectorBound(),"reject stale or foreign receipt");
     row=select("GPD","G1618-05");check(row&&row->deviceId=="hc.device.GPDWin5"&&inputCaptureMotionSelectorBound(),"Win5 unchanged");
+    const auto win5=project(30,-35,50),win5Control=project(30,-35,50,true);
+    check(win5.shortY>0&&win5.shortX==win5Control.shortX&&win5.shortY==win5Control.shortY,"Win5 output signs remain unchanged");
     row=select("GPD","G1618-03");check(row&&row->deviceId=="hc.device.GPDWin3"&&inputCaptureMotionSelectorBound(),"Win3 default unchanged");
+    row=select("ONE-NETBOOK","ONEXPLAYER APEX AIR");
+    check(g_machineIdentity.resolved&&row&&row->primaryKind==Kind::Generic&&
+          g_hcMotionSelector.selectorId=="hc-a250b19a:generic:DefaultDevice"&&inputCaptureMotionSelectorBound(),
+          "Apex Air keeps the same generic Windows motion selector after exact recognition");
+    check(!inputCaptureHcWindowsLegacyNeeded(g_machineIdentity,true,true),"Apex Air complete WinRT pair remains primary");
+    auto spoofed=g_machineIdentity;spoofed.product="ONEXPLAYER APEX I";
+    check(!inputCaptureGenericHcMotionRecipe(spoofed),"Apex Air class alone cannot authorize generic motion");
+    spoofed=g_machineIdentity;spoofed.gyroMatrixId="foreign";
+    check(!inputCaptureGenericHcMotionRecipe(spoofed),"Apex Air rejects copied model axes");
+    g_hcMotionSelector.dmiProduct="ONEXPLAYER APEX I";
+    check(!inputCaptureMotionSelectorBound(),"Apex Air requires the current matching selector receipt");
     for(const auto& [vendor,board]:{std::pair{"GPD","G1638-01-PRO"},std::pair{"OTHER","G1638-01"},std::pair{"GPD","OTHER"}}){
         row=select(vendor,board);check(!row||row->deviceId!="ymcc.device.GPDWinMax3","reject board, vendor or CPU alias");
     }

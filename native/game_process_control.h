@@ -31,9 +31,21 @@ static bool actionPowerMatches(const json& args,const ymcc::sleeppower::SharedPo
         s[0]==power.generation&&s[1]==power.suspendSerial&&s[2]==power.observedNotificationSequence&&
         *revision==power.publicationRevision;
 }
-static json close(const json& args) {
-    auto result=[](bool ok,bool attempted,bool exited,const char* reason,DWORD error=0){
-        return json{{"ok",ok},{"attempted",attempted},{"exited",exited},{"reason",reason},{"win32Error",error}};
+struct ActionPower {
+    ymcc::sleeppower::SharedPowerV1 power{};
+    decltype(observeSharedPowerRevocation(power)) cancellation;
+    explicit ActionPower(const json& args) {
+        if(captureSharedPowerLifecycle(power)&&actionPowerMatches(args,power))
+            cancellation=observeSharedPowerRevocation(power);
+    }
+    bool current() const {
+        return cancellation.event()&&!g_exitRequested.load(std::memory_order_acquire)&&
+            ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,power)&&!cancellation.cancelled();
+    }
+};
+static json close(const json& args,const ActionPower* admission) {
+    auto result=[](bool ok,bool attempted,bool exited,const char* reason,DWORD error=0,bool submitted=false){
+        return json{{"ok",ok},{"attempted",attempted},{"submitted",submitted},{"exited",exited},{"reason",reason},{"win32Error",error}};
     };
     DWORD pid=0;ULONGLONG birth=0;
     if(!identityArguments(args,pid,birth)||!args.contains("path")||!args["path"].is_string()||
@@ -42,16 +54,13 @@ static json close(const json& args) {
     const auto path=U2W(args["path"].get<std::string>());
     if(path.empty()||path.size()>32767||path.find(L'\0')!=path.npos)return result(false,false,false,"invalid-identity");
     NativeGameSelectionReceipt selected;
-    ymcc::sleeppower::SharedPowerV1 power;
-    if(!captureSharedPowerLifecycle(power)||!actionPowerMatches(args,power))return result(false,false,false,"power-not-current");
+    const auto current=[&]{return admission&&admission->current();};
+    if(!current())return result(false,false,false,"power-not-current");
     if(!nativeValveReadCachedSelection(&selected))return result(false,false,false,"game-not-current");
     const auto& game=selected.target.game;
     if(game.pid!=pid||game.processCreated!=birth||_wcsicmp(game.path.c_str(),path.c_str())!=0||
         selected.target.identityGeneration!=args["identityGeneration"].get<unsigned long long>())return result(false,false,false,"game-changed");
-    auto cancellation=observeSharedPowerRevocation(power);
-    const auto current=[&]{return !cancellation.cancelled()&&!g_exitRequested.load(std::memory_order_acquire)&&
-        ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,power);};
-    if(!cancellation.event()||!current())return result(false,false,false,"power-not-current");
+    if(!current())return result(false,false,false,"power-not-current");
     Handle process;process.value=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE|SYNCHRONIZE,FALSE,pid);
     if(!process.value)return result(false,false,false,"open-failed",GetLastError());
     DWORD ownSession=0,targetSession=0;
@@ -63,13 +72,13 @@ static json close(const json& args) {
         attempted=true;const bool ok=TerminateProcess(process.value,ERROR_CANCELLED)!=FALSE;
         if(!ok)error=GetLastError();return ok;
     });
-    if(!requested)return result(false,attempted,false,attempted?"terminate-failed":"game-changed",error);
-    const HANDLE waits[]={process.value,cancellation.event()};
+    if(!requested)return result(false,attempted,false,attempted?"terminate-failed":!current()?"power-not-current":"game-changed",error);
+    const HANDLE waits[]={process.value,admission->cancellation.event()};
     const bool exited=WaitForMultipleObjects(2,waits,FALSE,5000)==WAIT_OBJECT_0;
-    if(!current())return result(false,true,false,"power-not-current");
-    return result(exited,true,exited,exited?"exited":"exit-pending");
+    if(!current())return result(false,true,false,"power-not-current",0,true);
+    return result(exited,true,exited,exited?"exited":"exit-pending",0,true);
 }
-static json waitExit(const json& args) {
+static json waitExit(const json& args,const ActionPower* admission) {
     auto result=[](bool known,bool exited,const char* reason){return json{{"known",known},{"exited",exited},{"reason",reason}};};
     DWORD pid=0;ULONGLONG birth=0;
     if(!identityArguments(args,pid,birth))return result(false,false,"invalid-identity");
@@ -78,20 +87,17 @@ static json waitExit(const json& args) {
         if(!args["timeoutMs"].is_number_integer())return result(false,false,"invalid-timeout");
         const auto raw=args["timeoutMs"].get<long long>();if(raw<0||raw>10000)return result(false,false,"invalid-timeout");timeout=static_cast<DWORD>(raw);
     }
-    ymcc::sleeppower::SharedPowerV1 power;
-    if(!captureSharedPowerLifecycle(power)||!actionPowerMatches(args,power))return result(false,false,"power-not-current");
-    auto cancellation=observeSharedPowerRevocation(power);
-    const auto current=[&]{return !cancellation.cancelled()&&!g_exitRequested.load(std::memory_order_acquire)&&
-        ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,power);};
-    if(!cancellation.event()||!current())return result(false,false,"power-not-current");
-    Handle process;process.value=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+    const auto current=[&]{return admission&&admission->current();};
     if(!current())return result(false,false,"power-not-current");
-    if(!process.value)return GetLastError()==ERROR_INVALID_PARAMETER?result(true,true,"not-found"):result(false,false,"open-failed");
+    Handle process;process.value=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+    const DWORD openError=process.value?ERROR_SUCCESS:GetLastError();
+    if(!current())return result(false,false,"power-not-current");
+    if(!process.value)return openError==ERROR_INVALID_PARAMETER?result(true,true,"not-found"):result(false,false,"open-failed");
     const auto created=nativeProcessCreatedFromHandle(process.value);
     if(!current())return result(false,false,"power-not-current");
     if(!created)return result(false,false,"identity-unknown");
     if(created!=birth)return result(true,true,"original-instance-exited");
-    const HANDLE waits[]={process.value,cancellation.event()};
+    const HANDLE waits[]={process.value,admission->cancellation.event()};
     const DWORD observed=WaitForMultipleObjects(2,waits,FALSE,timeout);
     if(!current())return result(false,false,"power-not-current");
     if(observed==WAIT_OBJECT_0)return result(true,true,"exited");
@@ -114,7 +120,7 @@ static bool resumedIdentity(const json& requested,const json& result,DWORD& matc
     // cannot authorize focus by taking a new birth from a reused PID.
     return matches==1;
 }
-static void focusResumed(const json& requested,const json& result,const ymcc::sleeppower::SharedPowerV1& power) {
+[[maybe_unused]] static void focusResumed(const json& requested,const json& result,const ymcc::sleeppower::SharedPowerV1& power) {
     DWORD pid=0;ULONGLONG birth=0;
     if(sharedPowerLifecycleCurrent(power)&&resumedIdentity(requested,result,pid,birth))
         focusSingleResumedGame(std::vector<DWORD>{pid},birth,power);

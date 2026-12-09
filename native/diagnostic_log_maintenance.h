@@ -2,6 +2,7 @@
 #include <array>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -38,14 +39,15 @@ struct DiagnosticLogMaintenanceResult {
 // external-host flag, timer, device stop or restart belongs in this transaction.
 class DiagnosticLogMaintenance {
 public:
-    template<class Capture, class Stop, class Acknowledge, class Clear, class Restore, class... Writers>
-    DiagnosticLogMaintenanceResult run(std::mutex& gateMx, Capture capture,
+    template<class Current, class Capture, class Stop, class Acknowledge, class Clear, class Restore, class... Writers>
+    DiagnosticLogMaintenanceResult run(std::mutex& gateMx, Current current, Capture capture,
             Stop stop, Acknowledge acknowledge, Clear clear, Restore restore, Writers&... writerMutexes) {
         DiagnosticLogMaintenanceResult result;
         std::unique_lock<std::mutex> operation(operationMx_, std::try_to_lock);
         if (!operation.owns_lock()) { result.busy = true; return result; }
         std::lock_guard<std::mutex> gateOwners(gateMx);
         std::scoped_lock writers(writerMutexes...);
+        if (!current()) { result.pauseError = "LOG_MAINTENANCE_POWER_EXPIRED"; return result; }
         try { result.original = capture(); result.captured = true; }
         catch (const std::exception& e) { result.pauseError = e.what(); return result; }
         catch (...) { result.pauseError = "capture-failed"; return result; }
@@ -54,8 +56,12 @@ public:
             if (!stop() || !acknowledge()) result.pauseError = "stop-not-acknowledged";
             else {
                 result.pauseAcknowledged = true;
-                result.deleteAttempted = true;
-                result.files = clear();
+                if (!current()) result.deleteError = "LOG_MAINTENANCE_POWER_EXPIRED";
+                else {
+                    // Once deletion starts, finish the admitted batch and restore the gates.
+                    result.deleteAttempted = true;
+                    result.files = clear();
+                }
                 for (const auto& file : result.files) {
                     if (file.state != "deleted" && file.state != "missing") {
                         if (!result.deleteError.empty()) result.deleteError += "; ";
@@ -101,7 +107,8 @@ struct DiagnosticLogDirectories { std::filesystem::path data, app, sleep, webvie
 // Only fixed current filenames. Never enumerate, recurse, truncate an export or
 // remove a directory. Refuse redirected parents and open the final file itself
 // exclusively, so a still-open writer/export handle causes a reported failure.
-inline CurrentLogFileResult deleteCurrentDiagnosticLogFile(const std::filesystem::path& directory, const char* name) {
+inline CurrentLogFileResult deleteCurrentDiagnosticLogFile(const std::filesystem::path& directory, const char* name,
+        const std::function<bool()>& current = {}) {
     std::string parentError;
     if (!directory.is_absolute()) parentError = "absolute-log-directory-required";
     for (auto parent = directory; parentError.empty() && !parent.empty();) {
@@ -119,6 +126,7 @@ inline CurrentLogFileResult deleteCurrentDiagnosticLogFile(const std::filesystem
     }
     CurrentLogFileResult row{name, "error", parentError};
     if (!parentError.empty()) return row;
+    if (current && !current()) return {name, "skipped", "power-transition"};
     const auto path = directory / name;
     HANDLE file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, 0,
         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -131,6 +139,7 @@ inline CurrentLogFileResult deleteCurrentDiagnosticLogFile(const std::filesystem
         if (!GetFileInformationByHandle(file, &info)) row.error = "inspect-failed:" + std::to_string(GetLastError());
         else if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
             row.error = "regular-current-log-required";
+        else if (current && !current()) { row.state = "skipped"; row.error = "power-transition"; }
         else {
             FILE_DISPOSITION_INFO disposition{TRUE};
             if (SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) row.state = "deleted";

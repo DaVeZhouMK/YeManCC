@@ -10,7 +10,7 @@
 
 import { shell } from './api';
 import { invoke } from './ipc';
-import type { SharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, type SharedPowerWriteScope } from './powerLifecycleState';
 import { CCD_MANUAL_CONTROL_ACTIVE, CPU_VOLTAGE_OFFSET_ACTIVE } from './cpuCapabilityPolicy.generated';
 
 async function tdpCtlExe(): Promise<string> {
@@ -133,7 +133,10 @@ function validCcdLease(value: unknown): CcdLease | null {
 export async function probeCcd(): Promise<CcdProbe> {
   if (!CCD_MANUAL_CONTROL_ACTIVE) return ccdUnavailable('feature_inactive');
   try {
-    const r = await invoke<any>('cpu.topology', {});
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) return ccdUnavailable('power-transition');
+    const r = await invoke<any>('cpu.topology', permit.wire);
+    if (!permit.current()) return ccdUnavailable('power-transition');
     // Native owns runtime representability and availability. Valid-looking
     // masks must never override an explicit native refusal.
     if (r?.supported !== true || r?.available !== true || r?.singleGroupRepresentable === false)

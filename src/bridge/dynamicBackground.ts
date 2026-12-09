@@ -9,6 +9,7 @@ import type { DynamicBackgroundState } from './background';
 export { cleanGameTitle, normalizeGameTitle, scoreSteamTitle, stripLaunchModeSuffix, getDynamicBackgroundConfig } from './steamMediaSource';
 export type {DynamicBackgroundConfig,DynamicBackgroundResult} from './steamMediaSource';
 export interface DynamicBackgroundFallback {key:string;assetId:string;bindingRevision:number;pid:number;processCreated:string;}
+export type DynamicBackgroundLoadedDetail=DynamicBackgroundState&{backgroundPowerScope:SharedPowerLifecycleSnapshot};
 function fallbackWire(fallback?:DynamicBackgroundFallback){
   return fallback?{wallpaperPlaybackFallback:{assetId:fallback.assetId,bindingRevision:fallback.bindingRevision}}:{};
 }
@@ -32,7 +33,7 @@ function backgroundReadAdmitted(state:DynamicBackgroundState):boolean {
   return getDynamicBackgroundConfig().enabled && !wallpaperPowerBlocked() && !gameMediaRevisions.outdated(state);
 }
 const backgroundInFlight=new Map<string,{pending:Promise<DynamicBackgroundResult|null>;signal:AbortSignal}>();
-function sameBackgroundSleep(captured:SharedPowerLifecycleSnapshot,state:SharedPowerLifecycleSnapshot|null):boolean {
+export function sameBackgroundSleep(captured:SharedPowerLifecycleSnapshot,state:SharedPowerLifecycleSnapshot|null):boolean {
   return !!state&&!state.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(state)&&captured.generation===state.generation&&
     captured.suspendSerial===state.suspendSerial&&captured.observedNotificationSequence===state.observedNotificationSequence&&
     (captured.admissionRevision??0)===(state.admissionRevision??0);
@@ -130,7 +131,9 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   if(!current||current.pid!==game.pid||current.processCreated!==game.processCreated)return null;
   const state:DynamicBackgroundState={enabled:true,mediaReadEpoch,kind:entry.asset?.kind||'video',url:backgroundEntryUrl(entry),appId:entry.appId||target.appId,gameName:entry.name||target.name,source:'shared-cache',pid:game.pid,processCreated:game.processCreated,mediaKey:entry.key,mediaAssetId:entry.asset?.id,mediaBindingRevision:entry.bindingRevision,mediaReducedPlayback:entry.asset?.reducedPlayback,playback:entry.playback};
   if(!admitted()||!backgroundReadAdmitted(state))return null;
-  window.dispatchEvent(new CustomEvent('dynamic-background:loaded',{detail:state}));
+  window.dispatchEvent(new CustomEvent<DynamicBackgroundLoadedDetail>('dynamic-background:loaded',{
+    detail:{...state,backgroundPowerScope:{...sleep}},
+  }));
   return {state,appId:entry.appId||target.appId,gameName:entry.name||target.name,source:state.kind==='video'?'video':'background',detectedTitle:target.name,matchedBy:'cache'};
 }
 // Resolve only the original of the already selected binding. This path must

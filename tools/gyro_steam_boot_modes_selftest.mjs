@@ -4,7 +4,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { runtimeBundle, outputDirectory, repo, require, fingerprints } from './boot_modes_fixture/harness.mjs';
 
-const out = outputDirectory(process.argv.slice(2), 'gyro-steam-boot');
+const out = outputDirectory(process.argv.slice(2));
 const vue = require('vue');
 const { parse, compileScript, compileTemplate } = require('@vue/compiler-sfc');
 const { transformSync } = require('esbuild');

@@ -17,8 +17,10 @@ let seenResumeBytes = 0;
 const cachedReadyCase = process.argv.includes('--settings-cached-ready');
 const earlyConfirmation = process.argv.includes('--early-confirmation');
 const initialConfirmation = process.argv.includes('--initial-confirmation');
-const accelWakeCase = process.argv.includes('--settings-accel-wake');
-const settingsCase = cachedReadyCase || accelWakeCase || process.argv.includes('--settings-wake');
+const accelGetCase = process.argv.includes('--accel-get-power');
+const accelRevisionCase = process.argv.includes('--settings-accel-revision');
+const accelWakeCase = accelRevisionCase || process.argv.includes('--settings-accel-wake');
+const settingsCase = accelGetCase || cachedReadyCase || accelWakeCase || process.argv.includes('--settings-wake');
 const heldReads: number[] = [];
 const accelReads: number[] = [];
 const fact = (phase: string, generation: number, sequence: number) => ({
@@ -40,7 +42,7 @@ win.chrome = {webview:{
     calls.push(request);
     queueMicrotask(() => {
       if(request.cmd === 'power.lifecycle') listener({data:{id:request.id,result:powerFact}});
-      else if(accelWakeCase && request.cmd === 'updateAccel.get') accelReads.push(request.id);
+      else if((accelGetCase || accelWakeCase) && request.cmd === 'updateAccel.get') accelReads.push(request.id);
       else if(settingsCase && request.cmd === 'app.updateState') heldReads.push(request.id);
       else if(request.cmd === 'app.updateState') listener({data:{id:request.id,result:{
         phase:'downloading',stage:'download',operationId:'old-operation',version:fixtureUpdateVersion,sha256:sha,
@@ -81,6 +83,57 @@ if (settingsCase) {
   const stop = power.onSharedPowerLifecycle(() => {});
   await flush();
   assert.equal(power.getSharedPowerLifecycle()?.phase,'ready');
+  if (accelGetCase) {
+    const { updateAccelGet } = await import('../src/bridge/yeman');
+    const unknown = {exists:false,running:false,known:false};
+    const yes = {exists:true,running:true,known:true};
+    const send = async () => {
+      const result = updateAccelGet();
+      await flush();
+      const id = accelReads.at(-1)!;
+      return {result, id, request:calls.find(call=>call.id===id)!};
+    };
+    const old = await send();
+    await publish({...powerFact, publicationRevision:2});
+    listener({data:{id:old.id,result:yes}});
+    const stale = await old.result;
+    check('same-scope newer publication rejects old success',()=>assert.deepEqual(stale,unknown));
+    check('request binds original publication',()=>assert.deepEqual(old.request.args,{powerScope:[1,0,1],powerPublicationRevision:1}));
+    const next = await send();
+    listener({data:{id:next.id,result:yes}});
+    const ready = await next.result;
+    check('current publication exposes status',()=>{
+      assert.deepEqual(next.request.args,{powerScope:[1,0,1],powerPublicationRevision:2});
+      assert.deepEqual(ready,yes);
+    });
+    const crossed = await send();
+    await publish(fact('suspended',2,3));
+    listener({data:{id:crossed.id,result:yes}});
+    const late = await crossed.result;
+    const denied = await updateAccelGet();
+    check('suspend rejects late result and sends no unadmitted query',()=>{
+      assert.deepEqual(late,unknown);
+      assert.deepEqual(denied,unknown);
+      assert.equal(accelReads.length,3);
+    });
+    await publish(fact('ready',2,4));
+    const aborted = new AbortController(); aborted.abort();
+    const cancelled = await updateAccelGet(aborted.signal);
+    check('already cancelled caller sends nothing',()=>{
+      assert.deepEqual(cancelled,unknown);
+      assert.equal(accelReads.length,3);
+    });
+    const fresh = await send();
+    listener({data:{id:fresh.id,result:{exists:true,running:false,known:true}}});
+    const inactive = await fresh.result;
+    check('new Ready distinguishes a stopped process from unknown',()=>{
+      assert.deepEqual(fresh.request.args,{powerScope:[2,1,4],powerPublicationRevision:4});
+      assert.deepEqual(inactive,{exists:true,running:false,known:true});
+    });
+    stop();
+    console.log(`UPDATE_ACCEL_GET_POWER_SELFTEST_OK checks=${checks}`);
+    process.exit(0);
+  }
   if (accelWakeCase) {
     const { updateAccelGet } = await import('../src/bridge/yeman');
     const settingsSection = ref('updates'), uaBusy = ref(false), uaReading = ref(false);
@@ -95,6 +148,29 @@ if (settingsCase) {
     settingsActive.value = true;
     await flush();
     assert.equal(accelReads.length,1);
+    if (accelRevisionCase) {
+      const yes = {exists:true,running:true,known:true};
+      await publish({...powerFact,publicationRevision:2});
+      assert.equal(accelReads.length,1,'metadata change must not overlap the original read');
+      listener({data:{id:accelReads[0],result:yes}});
+      await flush();
+      check('metadata-only supersession retries the Settings read once',()=>{
+        assert.equal(updateAccel.value.known,false);
+        assert.equal(accelReads.length,2);
+        assert.equal(calls.find(call=>call.id===accelReads[1])?.args.powerPublicationRevision,2);
+      });
+      await publish({...powerFact,publicationRevision:3});
+      listener({data:{id:accelReads[1],result:yes}});
+      await flush();
+      check('a second supersession cannot turn Settings into a polling loop',()=>{
+        assert.equal(updateAccel.value.known,false);
+        assert.equal(uaReading.value,false);
+        assert.equal(accelReads.length,2);
+      });
+      stop();
+      console.log('UPDATE_ACCEL_SETTINGS_REVISION_SELFTEST_OK checks='+checks);
+      process.exit(0);
+    }
     await publish(fact('suspended',2,2));
     check('suspend retires the accelerator read',()=>assert.equal(uaReading.value,false));
     listener({data:{id:accelReads[0],result:{exists:true,running:true,known:true}}});

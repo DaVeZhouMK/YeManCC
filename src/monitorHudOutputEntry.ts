@@ -24,12 +24,17 @@ function acceptViewport(value:unknown){if(!validHudViewport(value))return;screen
 const offViewport=on<HudViewport & {id:number}>('desktopHud.viewport',value=>{if(trusted&&!disposed&&value.id===hudId)acceptViewport(value);});
 const identity={hudId,nonce};
 function clearInteractionFeedback(){delete document.documentElement.dataset.hudDragging;container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');}
-const close=()=>{clearInteractionFeedback();if(trusted)void invoke('desktopHud.close',identity,{timeoutMs:2000}).catch(()=>{});};
-const expiryLease=createHudTransportLease({now:Date.now,expire:()=>{container.style.visibility='hidden';close();},
+const close=()=>{
+  if(disposed)return;
+  // Terminal locally even if Native has not received or acknowledged close yet.
+  container.style.visibility='hidden';
+  try{dispose();}finally{if(trusted)void invoke('desktopHud.close',identity,{timeoutMs:2000}).catch(()=>{});}
+};
+const expiryLease=createHudTransportLease({now:Date.now,expire:close,
   setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>)});
 const layoutLane=createHudLayoutLane({sequence:()=>seq,
   send:layout=>invoke<boolean>('desktopHud.layout',{...identity,...layout},{timeoutMs:2000}),
-  failure:()=>{container.style.visibility='hidden';close();},
+  failure:close,
 });
 const offInteraction=on<{id:number;nonce:string;seq:number;dragging:boolean;automatic?:boolean;placement:unknown}>('desktopHud.interaction',event=>{
  if(!trusted||disposed||event.id!==hudId||event.nonce!==nonce||!seq||event.seq!==seq||typeof event.dragging!=='boolean')return;
@@ -59,14 +64,14 @@ const off=on<unknown>('desktopHud.frame',raw=>{
   document.documentElement.style.setProperty('--hud-drag-opacity',String(frame.preferences.ymcc.opacity));
   seq=frame.seq;position=frame.preferences.ymcc.position;crosshairEnabled=!!frame.preferences.ymcc.crosshair&&frame.preferences.ymcc.crosshair!=='none';syncContainerWidth();
   // Identity/sequence/data admission already succeeded; renew transport only.
-  if(!expiryLease.accept(frame.expiresAt)){container.style.visibility='hidden';close();return;}
+  if(!expiryLease.accept(frame.expiresAt)){close();return;}
   if(!frame.show){clearInteractionFeedback();container.style.visibility='hidden';return;}
   if(frame.preferences.ymcc.dragLocked)clearInteractionFeedback();
   container.style.visibility='visible';
   if(!renderer)renderer=mountMonitorHud(container,{preferences:frame.preferences,data:frame.data,viewport:screenViewport,onSize:(width,height)=>{
     if(!seq||disposed)return;
     layoutLane.request({width,height,position});
-  },onError:()=>{container.style.visibility='hidden';close();}});
+  },onError:close});
   else renderer.update(frame.preferences,frame.data);
   const presentedAppearance=frame.preferences.ymcc;
   // Position changes can leave dimensions unchanged. Compare owned normalized

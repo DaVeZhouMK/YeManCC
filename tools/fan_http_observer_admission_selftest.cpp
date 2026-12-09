@@ -1,7 +1,9 @@
 // Actual native Fan HTTP response stage and observer; no network/Host/HC/device.
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 #include "fan_response_contract.h"
@@ -24,7 +26,16 @@ std::string fanErrorCodeFromBody(const std::string& body){const auto v=json::par
 std::string fanRequestId(const char*){return "fixture-native-id";}
 void fanHostNoteAuthRejected(const char*,const std::string& method,const std::string& path,DWORD status,const std::string& credential,bool present,const char*,const std::string& requestId,const std::string& error,const std::string&,const std::string&,bool added){trace.push_back(json{{"event","auth"},{"method",method},{"path",path},{"status",status},{"present",present},{"credentialEmpty",credential.empty()},{"fixtureCredential",credential},{"requestId",requestId},{"error",error},{"added",added}});}
 #include "LeaseParserExtract.inc"
-void fanLeaseKeepaliveArm(const std::string& lease,const char* source,ULONGLONG epoch){trace.push_back(json{{"event","arm"},{"lease",lease},{"source",source},{"epoch",epoch}});}
+struct FixturePowerScope { bool canceled=false; void cancel(){canceled=true;} };
+struct FanWritePowerOffer { FixturePowerScope* scope; bool commitAllowed; };
+unsigned grantCommits=0;
+bool fanWritePowerCommitLease(const std::shared_ptr<FanWritePowerOffer>& grant,const std::string&,bool){
+ ++grantCommits;return grant&&grant->commitAllowed&&!grant->scope->canceled;
+}
+void fanLeaseKeepaliveArm(const std::string& lease,const char* source,ULONGLONG epoch,const std::function<bool()>& commit={}){
+ if(commit&&!commit())return;
+ trace.push_back(json{{"event","arm"},{"lease",lease},{"source",source},{"epoch",epoch}});
+}
 void fanLeaseKeepaliveDisarm(const char* source){trace.push_back(json{{"event","disarm"},{"source",source}});}
 void fanActivityObserve(const std::string& path,const std::string& request,DWORD status,const std::string& body,const json* supplied,ULONGLONG epoch){const auto value=supplied?*supplied:json::parse(body,nullptr,false);trace.push_back(json{{"event","activity"},{"path",path},{"status",status},{"supplied",supplied!=nullptr},{"accepted",ymcc::fan_response::accepted(path,status,value,parseFanLeaseIdText(request))},{"epoch",epoch}});}
 json FixtureDirectParse(const std::string& body){++directParses;return json::parse(body,nullptr,false);}
@@ -33,7 +44,10 @@ json FixtureFallbackParse(const std::string& body){++fallbackParses;return json:
 template<class...Args>void FixtureObserve(Args&&...args){++observerCalls;fanLeaseKeepaliveObserveHttp(std::forward<Args>(args)...);}
 const std::string lease="fixture-lease-0001";
 struct Input{const wchar_t* host=L"127.0.0.1";unsigned short port=8765;std::string method="POST";std::wstring path=L"/api/heartbeat";std::string body=json{{"leaseId",lease}}.dump();DWORD status=200;bool complete=true;ULONGLONG epoch=1;json headers={{"Content-Type","application/json"},{"X-Test","fixture"},{"X-YeMan-Fan-Session",std::string(64,'f')}};std::string rawHeaders="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-YeMan-Fan-Request-Id: 0123456789ABCDEF0123456789ABCDEF\r\n\r\n";std::string response=json{{"ok",true},{"lease",{{"leaseId",lease},{"generation",1}}}}.dump();};
+FixturePowerScope powerScope;
+bool commitAllowed=true;
 json run(const Input& in){const auto host=in.host;struct Url{unsigned short nPort;}uc{in.port};const auto& method=in.method;const auto& objectPath=in.path;const auto& body=in.body;const auto& hdrs=in.headers;const auto statusCode=in.status;const auto& rawResponseHeaders=in.rawHeaders;const auto& respBody=in.response;const bool fanBodyComplete=in.complete;const auto monitorFanEpoch=in.epoch;
+[[maybe_unused]] const auto fanWriteGrant=std::make_shared<FanWritePowerOffer>(FanWritePowerOffer{&powerScope,commitAllowed});
 #include "TargetExtract.inc"
 #include "ResponseStageExtract.inc"
 }
@@ -85,7 +99,14 @@ try{
   }
   if(scenario=="fan-long-headers")in.rawHeaders="HTTP/1.1 200 OK\r\nX-Long: "+std::string(8192,'a')+"\r\nX-YeMan-Fan-Request-Id: 0123456789ABCDEF0123456789ABCDEF\r\n\r\n";
   if(scenario=="fan-success-burst")requestCount=100;
+  if(scenario=="fan-grant-denied")commitAllowed=false;
+  if(scenario=="fan-grant-finalized"){
+   in.path=L"/api/acquire-control";in.status=409;
+   in.response=R"({"ok":false,"error":{"code":"FAN_PUBLIC_POWER_SUPERSEDED","details":{"offerFinalized":true}}})";
+  }
   for(unsigned i=0;i<requestCount;++i)result=run(in);expect(observerCalls==requestCount&&headerIdCalls==requestCount,"Fan receipt/provenance work was skipped");expect(result.contains("bodyComplete")&&result["bodyComplete"]==in.complete,"Fan completeness marker changed");
+  if(scenario=="fan-grant-denied")expect(grantCommits==1&&events("arm")==0,"denied grant committed a lease");
+  if(scenario=="fan-grant-finalized")expect(powerScope.canceled&&grantCommits==0&&events("arm")==0,"finalized offer was not canceled or attempted a commit");
   const bool denied=in.status==401||in.status==403;expect(events("auth")==static_cast<unsigned>(denied),"Fan authentication denial accounting changed");
   if(denied){const auto auth=std::find_if(trace.begin(),trace.end(),[](const json& x){return x["event"]=="auth";});expect(auth!=trace.end()&&(*auth)["requestId"]==expectedId,"Fan request ID was lost");expect(events("arm")==0,"denied receipt armed renewal");}
   if(scenario=="fan-incomplete"){expect(events("arm")==0&&events("display")==0,"incomplete body became successful receipt");expect(directParses==0&&fallbackParses==0,"incomplete receipt reparsed downstream");}

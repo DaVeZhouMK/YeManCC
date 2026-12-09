@@ -1,0 +1,94 @@
+#include <shlobj.h>
+#include "buffered_domain_log.h"
+#include "diagnostic_log_maintenance.h"
+#include "json.hpp"
+#include <atomic>
+#include <iostream>
+#include <memory>
+#include <optional>
+
+using json = nlohmann::json;
+namespace fspath = std::filesystem;
+static fspath::path root, desktopPath;
+static std::mutex g_domainLogMx;
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
+enum class Edge { none, desktop, copy, promotion };
+static Edge edge;
+static bool live = true;
+static unsigned checks, retireAt = 100;
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json&) {}
+    bool publicationCurrent() const { return live && ++checks < retireAt; }
+};
+static std::wstring yemancc_data_dir() { return root.wstring(); }
+@PATHS@
+static HRESULT fakeDesktop(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR* p) {
+    const auto& name = desktopPath.native();
+    *p = static_cast<PWSTR>(CoTaskMemAlloc((name.size() + 1) * sizeof(wchar_t)));
+    if (!*p) return E_OUTOFMEMORY;
+    std::copy_n(name.c_str(), name.size() + 1, *p);
+    if (edge == Edge::desktop) live = false;
+    return S_OK;
+}
+static BOOL fakeCopy(LPCWSTR from, LPCWSTR to, BOOL fail) {
+    const auto result = CopyFileW(from, to, fail);
+    if (edge == Edge::copy) live = false;
+    return result;
+}
+static BOOL fakeMove(LPCWSTR from, LPCWSTR to, DWORD flags) {
+    const auto result = MoveFileExW(from, to, flags);
+    if (edge == Edge::promotion) live = false;
+    return result;
+}
+static std::string W2U(const std::wstring& s) { return fspath::path(s).string(); }
+#define SHGetKnownFolderPath fakeDesktop
+#define CopyFileW fakeCopy
+#define MoveFileExW fakeMove
+static const auto clearLog = @CLEAR@;
+static const auto exportLog = @EXPORT@;
+#undef SHGetKnownFolderPath
+#undef CopyFileW
+#undef MoveFileExW
+
+int main() {
+    root = fspath::current_path() / L"synthetic-domain-files";
+    desktopPath = root / L"out";
+    if (!fspath::create_directory(root) || !fspath::create_directory(desktopPath)) return 2;
+    const json proof{{"domain", "gyro"}, {"powerScope", {1, 2, 3}}, {"powerPublicationRevision", 4}};
+    const fspath::path events = domainLogPath("gyro"), samples = domainLogPath("gyro-sampling");
+    const fspath::path rotated = events.wstring() + L".1";
+    const auto expect = [](bool ok, const char* name) {
+        if (!ok) throw std::runtime_error(name);
+        std::cout << "PASS " << name << std::endl;
+    };
+    std::ofstream(events, std::ios::binary) << "event";
+    std::ofstream(samples, std::ios::binary) << "sample\n";
+    std::ofstream(rotated) << "old";
+    expect(clearLog({{"domain", "gyro"}}).at("reason") == "power-transition" &&
+           exportLog({{"domain", "gyro"}}).at("reason") == "power-transition", "both-require-original-publication");
+    edge = Edge::desktop;
+    expect(exportLog(proof).at("reason") == "power-transition" && fspath::is_empty(desktopPath), "retired-during-desktop-lookup");
+    edge = Edge::copy; live = true;
+    expect(exportLog(proof).at("reason") == "power-transition" && fspath::is_empty(desktopPath), "retired-after-stage-removes-only-temporary");
+    edge = Edge::promotion; live = true;
+    const auto published = exportLog(proof);
+    const fspath::path output = published.at("path").get<std::string>();
+    std::ifstream in(output, std::ios::binary);
+    const std::string content{std::istreambuf_iterator<char>(in), {}};
+    in.close();
+    expect(published.at("ok").get<bool>() && !live && content == "event\nsample\n", "merged-commit-keeps-real-receipt");
+    fspath::remove(output);
+    edge = Edge::none; live = true; checks = 0; retireAt = 1;
+    expect(clearLog(proof).at("reason") == "power-transition" && fspath::exists(events), "clear-stale-under-writer-lock");
+    checks = 0; retireAt = 6;
+    const auto partial = clearLog(proof);
+    expect(partial.at("reason") == "power-transition" && partial.at("deleted") == 1 &&
+           !fspath::exists(events) && fspath::exists(rotated) && fspath::exists(samples), "partial-clear-preserves-later-files");
+    checks = 0; retireAt = 100;
+    const auto done = clearLog(proof);
+    expect(done.at("ok").get<bool>() && done.at("deleted") == 2 && !fspath::exists(samples), "ready-clear-finishes-both-streams");
+    expect(exportLog(proof).at("reason") == "empty-or-missing" && fspath::is_empty(desktopPath), "empty-export-does-not-publish");
+    fspath::remove(desktopPath);
+    fspath::remove(root);
+}

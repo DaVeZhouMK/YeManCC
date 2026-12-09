@@ -8,6 +8,15 @@ export async function controllerPersonaFeedback(page,input,expected,mode){
   const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
   const calls=()=>page.evaluate(()=>window.__virtualStartFixture.replies.map(r=>r.cmd));
+  const wire=()=>page.evaluate(()=>window.__virtualStartFixture.replies.map(r=>[r.request.powerScope,r.request.powerPublicationRevision]));
+  const suspend=async()=>{
+    await page.evaluate(()=>{
+      const state={...window.__uiPowerFixture.state,phase:'suspended',generation:4,suspendSerial:3,
+        observedNotificationSequence:11,publicationRevision:11,hardwareWritesAllowed:false,inputReady:false};
+      window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+    });
+    await page.waitForFunction(()=>window.__sectionFeedback.scope()===null);
+  };
   const flush=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const cover=()=>page.evaluate(()=>{
     const dialog=document.createElement('section');dialog.id='persona-feedback-cover';dialog.dataset.gpModal='';
@@ -24,6 +33,29 @@ export async function controllerPersonaFeedback(page,input,expected,mode){
   };
   await steam.and(page.locator('.active')).waitFor();
   await page.evaluate(()=>{window.__virtualStartFixture.armed=true;window.__virtualStartFixture.sameTargetClearSucceeds=true;});
+  if(mode==='persona-late-write'){
+    await page.evaluate(()=>{window.__virtualStartFixture.holdNextStart=true;});
+    await clear();await xbox.tap();
+    await page.waitForFunction(()=>window.__virtualStartFixture.replies.some(r=>r.cmd==='settings.write'&&r.status==='held'));
+    assert.deepEqual(await wire(),[[[3,2,10],10]]);
+    await suspend();
+    await page.evaluate(()=>window.__virtualStartFixture.releaseWrite());
+    await page.waitForFunction(()=>window.__virtualStartFixture.replies.every(r=>r.status==='fulfilled'));
+    await flush();
+    assert.deepEqual(await calls(),['settings.write'],'Late durable success must not send a runtime clear');
+    assert.equal(await active(),'SteamDeck');
+    assert.equal(await page.evaluate(()=>window.__virtualStartFixture.read().input.outputTarget.persona),'elite');
+    assert.deepEqual(await sounds(),[]);
+    return;
+  }
+  if(mode==='persona-late-clear'){
+    await holdClear();await clear();await xbox.tap();await held();
+    assert.deepEqual(await wire(),[[[3,2,10],10],[[3,2,10],10]],'Clear carries the original save permit');
+    await suspend();await release();
+    assert.deepEqual(await calls(),['settings.write','input.shortcutRuntime.clear']);
+    assert.deepEqual(await sounds(),[]);
+    return;
+  }
   if(mode==='persona-layer'){
     await xbox.focus();await cover();await clear();
     await xbox.dispatchEvent('click');await flush();

@@ -243,6 +243,31 @@ class KernelHistoryReaderTests(unittest.TestCase):
         intent_setting = xml(187, 2, time='2026-11-19T02:08:01Z')
         self.assertEqual(len(self.run_zip([entry, intent_setting, resume])['classicSleepPairs']), 1)
 
+    def test_transition_timeline_explains_when_pairs_cannot_be_assessed(self):
+        fields = [('TargetState', '4'), ('EffectiveState', '4')]
+        entry = xml(42, 1, fields, time='2026-11-19T02:08:00Z')
+        cases = [
+            ([entry], 'ordered-captured-transitions', 1),
+            ([xml(187, 2)], 'no-captured-transitions', 0),
+            ([entry, entry], 'duplicate-record-id', None),
+            ([entry, '<not-xml'], 'event-decode-errors', None),
+            ([entry, xml(107, 2, fields, time='2026-11-19T02:07:59Z')], 'record-time-reversal', None),
+            ([entry, xml(107, 2, fields, time='2026-11-19T02:08:01Z', computer='OTHER')], 'mixed-computers', None),
+        ]
+        for rows, state, count in cases:
+            with self.subTest(state=state):
+                result = self.run_zip(rows)
+                self.assertEqual(result['transitionTimeline'], {'state': state, 'orderedTransitions': count})
+                self.assertEqual(result['classicSleepPairs'], [])
+                self.assertEqual(result['modernStandbyPairs'], [])
+                self.assertFalse(result['completeWindowsCoverageProven'])
+
+    def test_failed_capture_is_not_an_empty_ordered_timeline(self):
+        failed = self.run_zip([], capture_status='query-failed', exhausted=False)
+        empty = self.run_zip([], capture_status='no-matching-records', exhausted=True)
+        self.assertEqual(failed['transitionTimeline'], {'state': 'query-failed', 'orderedTransitions': None})
+        self.assertEqual(empty['transitionTimeline'], {'state': 'no-captured-transitions', 'orderedTransitions': 0})
+
 
 if __name__ == '__main__':
     unittest.main()

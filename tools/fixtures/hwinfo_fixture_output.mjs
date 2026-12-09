@@ -34,12 +34,17 @@ function checkContents(dir) {
     }
 }
 
-export function resolveHwinfoBaseline(source, expectedSha256) {
+export function resolveHwinfoInput(source) {
     const baseline = path.resolve(source);
     if (!isChild(workspace, baseline)) throw new Error('Historical HWiNFO input must be inside the workspace');
     if (!fs.existsSync(baseline)) throw new Error(`Historical HWiNFO input is missing: ${baseline}`);
     checkDirectory(path.dirname(baseline));
     checkEntry(baseline, false);
+    return baseline;
+}
+
+export function resolveHwinfoBaseline(source, expectedSha256) {
+    const baseline = resolveHwinfoInput(source);
     const actualSha256 = crypto.createHash('sha256').update(fs.readFileSync(baseline)).digest('hex');
     if (actualSha256 !== expectedSha256) {
         throw new Error(`Historical HWiNFO SHA-256 mismatch: ${baseline} (expected ${expectedSha256}, got ${actualSha256})`);
@@ -70,9 +75,7 @@ export function withHwinfoFixtureOutput(explicit, prefix, run) {
     }
     const created = fs.statSync(output);
     const childEnv = { ...process.env, TEMP: output, TMP: output, TMPDIR: output };
-    try {
-        return run(output.replaceAll('\\', '/'), childEnv);
-    } finally {
+    const cleanup = () => {
         if (!explicit) {
             checkDirectory(output);
             const current = fs.statSync(output);
@@ -84,5 +87,15 @@ export function withHwinfoFixtureOutput(explicit, prefix, run) {
             if (fs.existsSync(output)) throw new Error(`HWiNFO fixture scratch remains: ${output}`);
             console.log(`YMCC_FIXTURE_CLEANUP_OK: ${output}`);
         }
+    };
+    let result;
+    try {
+        result = run(output.split(path.sep).join('/'), childEnv);
+    } catch (error) {
+        cleanup();
+        throw error;
     }
+    if (result && typeof result.then === 'function') return Promise.resolve(result).finally(cleanup);
+    cleanup();
+    return result;
 }

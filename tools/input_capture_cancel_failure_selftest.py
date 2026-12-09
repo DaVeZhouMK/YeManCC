@@ -6,6 +6,7 @@ noncontract/unknown-error adversary; 11 is a documented error-code-shaped input.
 A pending callback for either error is a conservative assumption, not documented
 WinMM behavior or a confirmed product root cause. Completed conditional evidence
 returns 2 and leaves production unaccepted. Reuses the existing full fixture.
+Omit --output-root for a temporary run that is cleaned on exit.
 """
 from __future__ import annotations
 
@@ -19,12 +20,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 # Importing the existing consumers must not create files beside their sources.
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
 HISTORICAL_MAIN_SHA256 = '7dbc2cc39aa087f37cc7644156c06aaa71b7d1005cb10dcf0a47ac68159412a6'
-DEFAULT_OUT = Path('G:/YeManCC-Work/Build/VC-CANCEL22')
 BASE = 'tools/fixtures/input_capture_timer_retirement/actual_worker_fixture.cpp.in'
 PORT = 'tools/fixtures/input_capture_timer_retirement/cancel_failure_port.cpp.in'
 REUSE = 'tools/input_capture_worker_retirement_selftest.py'
@@ -212,13 +216,20 @@ def validate_runtime(value, result_code, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-root', type=Path, default=DEFAULT_OUT)
+    parser.add_argument('--output-root', help='Retain receipts in this workspace directory')
     args = parser.parse_args()
-    output = args.output_root.resolve()
+    if args.output_root is None:
+        with fixture_temporary_directory(ROOT, prefix='ymcc-cancel-failure-') as folder:
+            return run_checks(Path(folder), retain=False)
+    output = checked_output(parser, project_workspace(ROOT), args.output_root)
+    return run_checks(output, retain=True)
+
+
+def run_checks(output, *, retain):
     run = output / ('r-' + dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-' + str(os.getpid()))
     run.mkdir(parents=True)
     previous_path = output / 'RESULT.json'
-    previous_receipt = previous_path.read_bytes() if previous_path.is_file() else None
+    previous_receipt = previous_path.read_bytes() if retain and previous_path.is_file() else None
     receipt = {
         'schemaVersion': 2, 'pass': False, 'productionAccepted': False,
         'productionRetirementAccepted': False, 'evidenceComplete': False,
@@ -276,8 +287,17 @@ def main():
     }
 
     def publish():
-        write_json(run / 'RESULT.json', receipt)
-        write_json(output / 'RESULT.json', receipt)
+        if not retain:
+            return
+        result = run / 'RESULT.json'
+        write_json(result, receipt)
+        fd, pending = tempfile.mkstemp(prefix='receipt-', suffix='.tmp', dir=run)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(result.read_bytes())
+            os.replace(pending, previous_path)
+        finally:
+            Path(pending).unlink(missing_ok=True)
 
     publish()
     try:
@@ -289,10 +309,11 @@ def main():
         write_json(run / 'document-contract.json', DOCUMENT_CONTRACT)
         sources = {name: (ROOT / name).read_bytes() for name in SOURCES}
         receipt['sourceHashes'] = {name: sha(data) for name, data in sources.items()}
-        for name, data in sources.items():
-            target = run / 'source' / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+        if retain:
+            for name, data in sources.items():
+                target = run / 'source' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
         receipt['matchesHistoricalMainReference'] = receipt['sourceHashes']['native/main.cpp'] == HISTORICAL_MAIN_SHA256
         spec = importlib.util.spec_from_file_location('cancel_failure_actual_worker_reuse', ROOT / REUSE)
         reuse = importlib.util.module_from_spec(spec)
@@ -315,10 +336,15 @@ def main():
         receipt['productionFunctionsCompiledVerbatim'] = True
         receipt['templateChanges'] = ['Replace existing fake timeKillEvent leaf with observed success/failure port',
                                       'Replace the test driver with paired forensic schedules and cleanup guard']
-        git = helper.execute(['git', 'rev-parse', 'HEAD'], ROOT, os.environ.copy(), run / 'git-head.log', 10)
+        scratch = run / 'tmp'
+        scratch.mkdir()
+        child_env = os.environ.copy()
+        bind_output_environment(scratch, child_env)
+        child_env['VSCMD_SKIP_SENDTELEMETRY'] = '1'
+        git = helper.execute(['git', 'rev-parse', 'HEAD'], ROOT, child_env, run / 'git-head.log', 10)
         need(git.returncode == 0, 'Cannot record repository HEAD')
         receipt['gitHead'] = git.stdout.strip()
-        compiler, env = helper.compiler_environment(run)
+        compiler, env = helper.compiler_environment(run, parent_env=child_env)
         receipt['compiler'] = {'path': str(compiler), 'sha256': sha(compiler.read_bytes()),
                                'vcvarsPath': str(helper.VCVARS), 'vcvarsSha256': sha(helper.VCVARS.read_bytes()),
                                'vcToolsVersion': env.get('VCToolsVersion'), 'sdkVersion': env.get('WindowsSDKVersion')}
@@ -420,7 +446,7 @@ def main():
                 'schedulesExecuted': group['schedulesExecuted'], 'classification': MODE_SCENARIOS[mode]['classification']}
         receipt['exitCode'] = 2
         publish()
-        print(receipt['status'] + ' RESULT=' + str(output / 'RESULT.json'), flush=True)
+        print(receipt['status'] + (f' RESULT={previous_path}' if retain else ' (temporary run)'), flush=True)
         return 2
     except UnknownSourceShape as error:
         receipt['evidenceComplete'] = False

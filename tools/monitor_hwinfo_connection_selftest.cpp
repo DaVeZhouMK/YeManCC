@@ -36,6 +36,8 @@ inline void reset(){slots={};opens=closes=views=unmaps=sleeps=0;}
 #include "monitor_text_fold.h"
 #include "monitor_low_slots.h"
 #include "monitor_parse_reuse.h"
+#include "monitor_presented_target.h"
+#include "monitor_hw_text.h"
 using json=nlohmann::json;
 static void monitorTestBarrierPause(int){}
 static bool domainLogEnabled(const char*){return false;}

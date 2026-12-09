@@ -14,8 +14,16 @@ export function createPerformanceSimulationSession(){
  const documents=new Map<ControlSide,{base:ContinuousPerformanceSnapshot;draft:ContinuousPerformanceSnapshot;version:number;powerKey?:string}>();
  const listeners=new Set<()=>void>();let side:ControlSide|null=null,alive=true,saving=false;
  const lifetime=new AbortController();
- const stopPower=isNativeRuntime?onSharedPowerLifecycle(()=>{}, {observeNotificationSequence:true,observeSuspendSerial:true}):()=>{};
- const powerKey=()=>sharedPowerOperationKey(getSharedPowerLifecycle());
+ const powerKey=()=>{
+  const power=getSharedPowerLifecycle();
+  return power?.known===true&&!power.scopeReadbackPending?sharedPowerOperationKey(power):undefined;
+ };
+ let observedPowerKey=powerKey(),readEpoch=0;
+ const stopPower=isNativeRuntime?onSharedPowerLifecycle(()=>{
+  const key=powerKey();if(key===observedPowerKey)return;
+  observedPowerKey=key;++readEpoch;
+  if(key&&!side)publish();
+ }, {observeNotificationSequence:true,observeSuspendSerial:true}):()=>{};
  const sourceRead=(selected?:ControlSide)=>getContinuousPerformanceSnapshot('effective',selected,undefined,isNativeRuntime?'read-only':'ensure');
  const check=(admit:()=>boolean)=>{if(!admit())throw Error('电源状态或模拟草稿已变化，请恢复当前正式设置后重新调节');};
  async function confirmPower(admit:()=>boolean){
@@ -29,22 +37,24 @@ export function createPerformanceSimulationSession(){
    fact.observedNotificationSequence===shared.observedNotificationSequence&&
    fact.publicationRevision!==undefined&&fact.publicationRevision===shared.publicationRevision);
  }
- const publish=()=>{for(const listener of listeners)listener();};
+ function publish(){for(const listener of listeners)listener();}
  function document(){const value=side?documents.get(side):null;if(!value)throw Error('正式参数尚未载入');return value;}
  function snapshot(){const value=document(),result=copy(value.draft);result.identity={...result.identity,revision:value.base.identity.revision+'/ts-draft/'+value.version};return result;}
  async function read(requested?:ControlSide){
   if(!alive)throw Error('模拟窗口已关闭');
   if(!side||requested&&!documents.has(requested)){
-   const origin=isNativeRuntime?powerKey():undefined;
+   const origin=isNativeRuntime?powerKey():undefined,epoch=readEpoch;
    const source=await sourceRead(requested);
    if(!alive||!source.side||!source.bank)throw Error('正在确认供电状态，请稍后重试');
-   if(!documents.has(source.side))documents.set(source.side,{base:copy(source),draft:copy(source),version:0,powerKey:origin===powerKey()?origin:undefined});
+   check(()=>!isNativeRuntime||epoch===readEpoch&&origin===powerKey());
+   if(!documents.has(source.side))documents.set(source.side,{base:copy(source),draft:copy(source),version:0,powerKey:origin});
    side=source.side;
   }else if(requested)side=requested;
   return snapshot();
  }
  return {
   read,
+  powerKey,
   subscribe(listener:()=>void){listeners.add(listener);return()=>listeners.delete(listener);},
   current(){return side&&documents.has(side)?snapshot():null;},
   dirty(){return side&&documents.has(side)?ownedValue(document().base)!==ownedValue(document().draft):false;},
@@ -66,8 +76,9 @@ export function createPerformanceSimulationSession(){
    side=source.side;documents.set(side,{base:copy(source),draft:copy(source),version:(documents.get(side)?.version??0)+1,powerKey:origin});publish();return snapshot();
   },
   async reset(){
-   const value=document(),selected=side!,version=value.version,origin=isNativeRuntime?powerKey():undefined,template=await detectPerformanceTemplate();
-   check(()=>alive&&side===selected&&documents.get(selected)===value&&value.version===version&&(!isNativeRuntime||origin===powerKey()));
+   const value=document(),selected=side!,version=value.version,origin=isNativeRuntime?powerKey():undefined;
+   const admit=()=>alive&&side===selected&&documents.get(selected)===value&&value.version===version&&(!isNativeRuntime||!!origin&&origin===powerKey());
+   check(admit);const template=await detectPerformanceTemplate();check(admit);
    const bank=defaultContinuousBank(selected,template);bank.tdpCeiling=Math.min(bank.tdpCeiling,value.draft.hardwareMaximum);bank.tdp=Math.max(value.draft.hardwareMinimum,Math.min(bank.tdp,bank.tdpCeiling));
    value.draft.controls[selected]=bank;value.draft.bank=copy(bank);value.draft.hyperThreadMode='default';value.draft.frameRates[selected]=frameRateSetting(selected==='dc'?60:template==='desktop'?200:120);value.version++;publish();return snapshot();
   },

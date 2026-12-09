@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <cstdint>
@@ -192,12 +193,14 @@ private:
 
 // Retain ownership only of successfully submitted downs, including a partial pulse.
 class Mapper {
+    enum class Arm : std::uint8_t { Waiting, PointerOnly, Full };
     struct ArrowHold {std::uint64_t since=0;unsigned delay=0;};
     struct RepeatTiming {unsigned initial,interval;};
     static constexpr std::array<RepeatTiming,4> repeatTimings_{{{0,0},{450,150},{330,90},{250,55}}};
     std::bitset<ActionCount> held_,previous_;
     Source source_{};
-    bool armed_=false,haveSource_=false,failed_=false,pointerProven_=false,awaitDigitalNeutral_=false;
+    Arm arm_=Arm::Waiting;
+    bool haveSource_=false,failed_=false,pointerProven_=false,awaitDigitalNeutral_=false;
     std::array<bool,2> awaitStickNeutral_{};
     std::uint64_t tick_=0,sourceSerial_=0;
     std::optional<std::uint64_t> handoffStartedAt_;
@@ -213,27 +216,27 @@ class Mapper {
 public:
     struct PointerContinuation {Source source;std::uint64_t serial;std::optional<std::uint64_t> handoffStartedAt;};
     std::optional<PointerContinuation> pointerContinuation() const noexcept {
-        if(!armed_||!pointerProven_||failed_||!haveSource_)return {};
+        if(arm_!=Arm::Full||!pointerProven_||failed_||!haveSource_)return {};
         return PointerContinuation{source_,sourceSerial_,handoffStartedAt_};
     }
     // Only motion survives a qualified interruption. Held actions wait for
     // a fresh neutral observation before they can act again.
     void resumePointer(const PointerContinuation& continuation,std::uint64_t handoffStartedAt) noexcept {
         source_=continuation.source;sourceSerial_=continuation.serial;
-        armed_=haveSource_=awaitDigitalNeutral_=true;failed_=false;
+        arm_=Arm::Full;haveSource_=awaitDigitalNeutral_=true;failed_=false;
         pointerProven_=true;handoffStartedAt_=handoffStartedAt;
         awaitStickNeutral_.fill(true);
     }
     bool hasHeldInputs() const noexcept {return held_.any();}
     bool pointerButtonHeld() const noexcept {return pointerButtons(held_);}
     template<class Send> bool reset(Send&& send){
-        armed_=haveSource_=pointerProven_=awaitDigitalNeutral_=false;
+        arm_=Arm::Waiting;haveSource_=pointerProven_=awaitDigitalNeutral_=false;
         awaitStickNeutral_={};previous_.reset();handoffStartedAt_.reset();tick_=0;remainder_={};
         arrowHolds_={};arrowRepeat_=0;alternate_=false;
         for(int a=1;a<ActionCount;++a)if(held_[a]&&send({Event::Up,a})!=0)held_.reset(a);
         return held_.none();
     }
-    template<class Send> bool frame(const Frame& f,const Profile& p,bool pointerOnly,Send&& send){
+    template<class Send> bool frame(const Frame& f,const Profile& p,bool pointerOnly,Send&& send,bool allowPointerArm=false){
         if(!f.live)return reset(send);
         if(!haveSource_||f.source!=source_||f.sourceSerial!=sourceSerial_||failed_){
             if(!reset(send))return false;
@@ -241,23 +244,52 @@ public:
         }
         const auto raw=digital(f.pad);
         if(!raw)awaitDigitalNeutral_=false;
-        const auto d=awaitDigitalNeutral_?0:raw;
+        auto d=awaitDigitalNeutral_?0:raw;
         const auto time=f.motionTime();
-        if(!armed_){armed_=d==0&&!stickInterest(p).activeMask(f.pad);tick_=time;return true;}
+        const bool pointerArm=arm_!=Arm::Full;
+        if(pointerArm){
+            if(!allowPointerArm){
+                if(!d&&!stickInterest(p).activeMask(f.pad))arm_=Arm::Full;
+                tick_=time;return true;
+            }
+            const auto interest=stickInterest(p);
+            const auto active=interest.activeMask(f.pad);
+            if(!d&&!active){arm_=Arm::Full;tick_=time;remainder_={};pointerProven_=false;return true;}
+            // Only a fresh neutral of every pointer stick can open this path.
+            // Other actions and focus continuation still require full neutral.
+            if(!interest.pointing(active)){
+                if(interest.modes>>2)arm_=Arm::PointerOnly;
+                tick_=time;remainder_={};return true;
+            }
+            if(arm_==Arm::Waiting){tick_=time;return true;}
+            d=0;
+        }
         const auto dt=static_cast<double>(std::min<std::uint64_t>(tick_&&time>tick_?time-tick_:0,32000))*.001;tick_=time;
         std::bitset<ActionCount> desired;
-        auto pressed=[&](unsigned k){return (d&buttonBit(k))!=0;};
         bool alternate=false;
-        for(unsigned k=0;k<ButtonCount;++k)if(p.buttons[k]==Layer&&pressed(k))alternate=true;
-        for(unsigned k=0;k<ButtonCount;++k){
-            const int a=alternate?p.alternate[k]:p.buttons[k];
-            if(p.buttons[k]!=Layer&&a>None&&a<Layer&&pressed(k)&&(!pointerOnly||pointerAction(a)))desired.set(a);
+        if(d){
+            static constexpr auto buttonForBit=[] {
+                std::array<unsigned,18> indexes{};
+                for(unsigned k=0;k<ButtonCount;++k)indexes[std::countr_zero(buttonBit(k))]=k;
+                return indexes;
+            }();
+            auto layer=d;
+            while(layer){
+                const auto k=buttonForBit[std::countr_zero(layer)];
+                if(p.buttons[k]==Layer){alternate=true;break;}
+                layer&=layer-1;
+            }
+            for(auto bits=d;bits;bits&=bits-1){
+                const auto k=buttonForBit[std::countr_zero(bits)];
+                const int a=alternate?p.alternate[k]:p.buttons[k];
+                if(p.buttons[k]!=Layer&&a>None&&a<Layer&&(!pointerOnly||pointerAction(a)))desired.set(a);
+            }
         }
         double dx=0,dy=0,wheel=0;
         bool pointing=false;
         auto stick=[&](unsigned i,int mode,SHORT x,SHORT y){
             if(!outside(x,y,p.deadzone)){awaitStickNeutral_[i]=false;return;}
-            if(mode==Disabled||(mode!=Pointer&&awaitStickNeutral_[i]))return;
+            if(mode==Disabled||(mode!=Pointer&&(pointerArm||awaitStickNeutral_[i])))return;
             const double radius=std::hypot(static_cast<double>(x),static_cast<double>(y));
             const double dz=p.deadzone*.01;
             const double strength=std::clamp((radius/32767.0-dz)/(1-dz),0.0,1.0);
@@ -271,7 +303,11 @@ public:
         // frame must stay position-only even if Windows has not reported capture.
         const bool clickMotion=pointerButtons(held_|previous_|desired);
         auto emit=[&](const Event& e,int expected){const int n=send(e);if(n!=expected)failed_=true;return n;};
-        for(int a=1;a<ActionCount;++a)if(held_[a]&&!desired[a]&&emit({Event::Up,a},1)==1)held_.reset(a);
+        static_assert(ActionCount<=32);
+        for(auto up=(held_&~desired).to_ulong()&~1ul;up;up&=up-1){
+            const int a=std::countr_zero(up);
+            if(emit({Event::Up,a},1)==1)held_.reset(a);
+        }
         if(failed_)return false;
         if(dx==0&&dy==0){remainder_[0]=0;remainder_[1]=0;}
         if(wheel==0)remainder_[2]=0;
@@ -291,7 +327,8 @@ public:
         const int repeat=p.arrowRepeat>0&&p.arrowRepeat<=3?p.arrowRepeat:0;
         const auto timing=repeatTimings_[repeat];
         const bool restartRepeat=alternate!=alternate_||repeat!=arrowRepeat_;
-        for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
+        for(auto down=desired.to_ulong()&~1ul;down&&!failed_;down&=down-1){
+            const int a=std::countr_zero(down);
             if(a>=LeftClick&&a<=MiddleClick){
                 // A denied click must not latch the stick or replay a down on
                 // a different hit target while the physical button is held.

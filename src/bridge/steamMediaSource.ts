@@ -1,12 +1,12 @@
 import { fs, steamInformation, type HttpResponse } from './api';
-import { requestSteamHttp, requestSteamJson } from './steamHttp';
+import { requestSteamHttp, requestSteamJson, type SteamRequestPower } from './steamHttp';
 import {
   type DynamicBackgroundTarget,
   type DynamicBackgroundState,
 } from './background';
 import type { DetectedGame } from './gamedetect';
 import { getUiSetting } from './uiSettings';
-import { invoke, IpcRemoteError } from './ipc';
+import { invoke, IpcRemoteError, isNativeRuntime } from './ipc';
 import {getSharedPowerLifecycle,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
 
 // V2 is keyed by the normalized performance-schedule title, so stale exe-name matches are ignored.
@@ -276,11 +276,11 @@ function findStorePageMedia(html: string, appId: number): StorePageMedia {
   return { hls, webm, mp4, hlss, webms, mp4s, image };
 }
 
-async function requestStorePageMedia(appId: number): Promise<StorePageMedia> {
+async function requestStorePageMedia(appId: number, power?: SteamRequestPower): Promise<StorePageMedia> {
   const url = `https://store.steampowered.com/app/${appId}/?l=english&cc=us`;
   let response: HttpResponse;
   try {
-    response = await requestSteamHttp(url, { headers: { Accept: 'text/html,application/xhtml+xml' } });
+    response = await requestSteamHttp(url, { ...power, headers: { Accept: 'text/html,application/xhtml+xml' } });
   } catch (error) {
     throw new Error(`Steam 商店页访问失败：${(error as Error).message}`);
   }
@@ -462,11 +462,11 @@ function identityPowerRetired(){return new IpcRemoteError('media-power-transitio
 export async function resolveSteamWallpaperIdentity(game:DetectedGame,signal?:AbortSignal):Promise<WallpaperTarget> {
   signal?.throwIfAborted();
   const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
-  if(power&&!scope)throw identityPowerRetired();
+  if(power?.scopeReadbackPending||(!scope&&(isNativeRuntime===true||power)))throw identityPowerRetired();
   const current=()=>{
     signal?.throwIfAborted();
     const live=getSharedPowerLifecycle();
-    if((live&&!sharedPowerWriteScope(live))||sharedPowerOperationKey(live)!==operation)throw identityPowerRetired();
+    if(live?.scopeReadbackPending||((isNativeRuntime===true||live)&&!sharedPowerWriteScope(live))||sharedPowerOperationKey(live)!==operation)throw identityPowerRetired();
   };
   if(signal)return resolveSteamWallpaperIdentityImpl(game,scope,current,signal);
   const key=JSON.stringify([game.path.toLocaleLowerCase(),operation]);
@@ -487,15 +487,20 @@ async function resolveSteamWallpaperIdentityImpl(game:DetectedGame,scope:ReturnT
   if(local?.verified&&Number.isSafeInteger(local.appId)&&Number(local.appId)>0&&Number(local.appId)<=0x7fffffff)return {appId:local.appId!,name:local.name||detectedGameTitle(game),executable:game.path,verified:true};
   return {appId:0,name:detectedGameTitle(game),executable:game.path,verified:false};
 }
-export async function steamWallpaperCandidates(target:WallpaperTarget):Promise<{name:string;urls:string[];poster?:string}> {
+export async function steamWallpaperCandidates(target:WallpaperTarget,power?:SteamRequestPower):Promise<{name:string;urls:string[];poster?:string}> {
   if(!Number.isSafeInteger(target.appId)||target.appId<=0||target.appId>0x7fffffff)throw Error('Steam 游戏身份无效');
-  const result=await requestJson<Record<string,{success?:boolean;data?:StoreDetails}>>(
-    'https://store.steampowered.com/api/appdetails?appids='+target.appId+'&l=english&cc=us');
+  const result=await requestSteamJson<Record<string,{success?:boolean;data?:StoreDetails}>>(
+    'https://store.steampowered.com/api/appdetails?appids='+target.appId+'&l=english&cc=us',power);
   const app=result[String(target.appId)];
   if(!app?.success||!app.data||Number(app.data.steam_appid)!==target.appId||app.data.type!=='game')throw Error('Steam 游戏本体核验失败');
   if(!target.verified&&scoreSteamTitle(target.name,app.data.name||'')<0.82)throw Error('Steam 游戏名称核验失败');
   const hasOfficialVideo=(app.data.movies||[]).some(movie=>movie.hls_h264||Object.keys(movie.webm||{}).length||Object.keys(movie.mp4||{}).length);
-  const page=hasOfficialVideo?{} as StorePageMedia:await requestStorePageMedia(target.appId).catch(()=>({} as StorePageMedia));
+  power?.signal?.throwIfAborted();
+  const page=hasOfficialVideo?{} as StorePageMedia:await requestStorePageMedia(target.appId,power).catch(error=>{
+    if(power?.signal?.aborted||/media-power-transition/.test(String(error)))throw error;
+    return {} as StorePageMedia;
+  });
+  power?.signal?.throwIfAborted();
   const chosen=chooseMedia(app.data,page);
   const urls=[...new Set([...chosen.urls,...(page.webms||[]),...(page.mp4s||[])].map(normalizeSteamMediaUrl).filter((url):url is string=>Boolean(url)))];
   return {name:app.data.name||target.name,urls,poster:normalizeSteamMediaUrl(app.data.background_raw||app.data.background||app.data.screenshots?.[0]?.path_full||'')||undefined};

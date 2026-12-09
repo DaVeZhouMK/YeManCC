@@ -92,7 +92,7 @@ static Session session() {
     while(!s.root.empty()&&(s.root.back()==L'\\'||s.root.back()==L'/'))s.root.pop_back();
     // The shared publication supplies candidates only. Keep the original
     // independent OS validation and ambiguous-instance refusal at this consumer.
-    const bool rootMatches=!s.root.empty()&&pathKey(W2U(s.root))==pathKey(W2U(observed.root));
+    const bool rootMatches=!s.root.empty()&&(s.root==observed.root||pathKey(W2U(s.root))==pathKey(W2U(observed.root)));
     ULONGLONG registeredBirth=0,observedBirth=0;
     const bool registeredValid=verifiedClientProcess(s.registeredPid,s.root,registeredBirth);
     const bool reuseRegistered=registeredValid&&rootMatches&&observed.pid==s.registeredPid&&observed.created==registeredBirth;
@@ -122,7 +122,7 @@ static Session session() {
     const auto current=g_steamSettingsObserver.identitySnapshot();
     const bool samePublishedProcess=current&&current->processEpoch==identity->processEpoch&&
         current->session.pid==observed.pid&&current->session.created==observed.created&&
-        pathKey(W2U(current->session.root))==pathKey(W2U(observed.root))&&current->presence==identity->presence;
+        (current->session.root==observed.root||pathKey(W2U(current->session.root))==pathKey(W2U(observed.root)))&&current->presence==identity->presence;
     if(!samePublishedProcess){
         s.account=0;s.pid=0;s.created=0;s.accountPinned=false;s.liveAccountPinned=false;
         s.source="unverified";s.accountSource="unverified";s.reason="steam-session-changed";return s;
@@ -687,13 +687,13 @@ static void cancelCaptureRequestLocked(){
         if(captureRequest->activeAction)captureRequest->activeAction->cancel();}
     captureRequest.reset();capturePreparing=false;
 }
-static std::shared_ptr<CaptureRequest> beginCaptureRequestLocked(unsigned long long epoch){
+static std::shared_ptr<CaptureRequest> beginCaptureRequestLocked(unsigned long long epoch,unsigned long long boundaryGeneration){
     cancelCaptureRequestLocked();
     if(captureRequestSerial==ULLONG_MAX)return {};
     const auto signal=ymcc::steamgamefacts::RequestCancellation::create();if(!signal)return {};
     captureRequest=std::make_shared<CaptureRequest>(++captureRequestSerial,epoch,
         g_gameRulesEpoch.load(std::memory_order_acquire),signal);
-    captureRequest->boundaryGeneration=currentPowerGeneration();
+    captureRequest->boundaryGeneration=boundaryGeneration;
     return captureRequest;
 }
 static bool captureRequestCurrentLocked(const std::shared_ptr<CaptureRequest>& request){
@@ -1130,23 +1130,27 @@ static json inspect(unsigned long long generation, const char* diagnosticPurpose
 // run after wake. Only an unbound fallback account permits a fixed bounded
 // read from the verified Steam process; this never suspends or touches devices.
 static void captureSuspend(unsigned long long generation,const std::shared_ptr<CaptureRequest>& expected={},ULONGLONG originalBoundary=0);
-static void prepareSuspend(ULONGLONG originalBoundary=0) {
+static void prepareSuspend(ULONGLONG originalBoundary=0,ULONGLONG gen=currentPowerGeneration(),
+    PowerLifecycle originLifecycle=g_powerLifecycle.load(std::memory_order_acquire)) {
     if(!g_sleepRecoveryAutoEnabled.load()||g_exitRequested.load())return;
     const auto now=sgNowFileTime();
     if(originalBoundary>now)return;
-    const auto gen=currentPowerGeneration(),epoch=g_sleepRecoveryAutoConfigEpoch.load();
+    const auto admittedGeneration=currentPowerGeneration();
+    if(gen!=admittedGeneration&&(gen==ULLONG_MAX||gen+1!=admittedGeneration||
+        g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Suspending))return;
+    const auto epoch=g_sleepRecoveryAutoConfigEpoch.load();
     std::shared_ptr<CaptureRequest> request;
     {std::lock_guard<std::mutex> lock(captureMx);
         repeatedSuspendGeneration=0;repeatedSuspendEpoch=0;
         if((capturePreparing&&captureRequestCurrentLocked(captureRequest)&&
             (captureRequest->boundaryGeneration==gen||(captureRequest->boundaryGeneration!=ULLONG_MAX&&captureRequest->boundaryGeneration+1==gen)))||
             (preparedPending&&prepared.generation==gen&&prepared.configEpoch==epoch&&captureRequestCurrentLocked(prepared.request)))return;
-        const auto lifecycle=g_powerLifecycle.load();
+        const auto lifecycle=originLifecycle;
         if(captured.generation==gen&&captured.configEpoch==epoch&&lifecycle!=PowerLifecycle::Ready&&captureRequestCurrentLocked(captured.request)){
             if(lifecycle==PowerLifecycle::Suspending||lifecycle==PowerLifecycle::Suspended){repeatedSuspendGeneration=gen;repeatedSuspendEpoch=epoch;}
             return;
         }
-        request=beginCaptureRequestLocked(epoch);if(!request)return;capturePreparing=true;
+        request=beginCaptureRequestLocked(epoch,gen);if(!request)return;capturePreparing=true;
     }
     // Finish only our own in-flight preparation, including exceptional exits.
     const auto finish=[&]{std::lock_guard<std::mutex> lock(captureMx);
@@ -1221,7 +1225,7 @@ static void captureSuspend(unsigned long long generation,const std::shared_ptr<C
             (!originalBoundary||captured.powerBoundaryFileTime<=originalBoundary)&&
             repeatedSuspendGeneration!=ULLONG_MAX&&repeatedSuspendGeneration+1==generation){
             value=captured;value.generation=generation;early=true;repeatedOriginal=true;
-        }else{value.request=beginCaptureRequestLocked(epoch);if(!value.request)return;capturePreparing=true;}
+        }else{value.request=beginCaptureRequestLocked(epoch,generation);if(!value.request)return;capturePreparing=true;}
         preparedPending=false;prepared={};repeatedSuspendGeneration=0;repeatedSuspendEpoch=0;
     }
     const auto request=value.request;

@@ -138,7 +138,9 @@ class Policy {
     Ports p_;
     Json j_=emptyJournal();
     std::string error_;
-    bool loaded_=false,storageFault_=false;
+    enum class JournalStop { None, CanceledOrDeadline, PersistFailed };
+    bool loaded_=false;
+    JournalStop journalStop_=JournalStop::None;
     std::uint64_t deadline_=0;
     std::vector<std::string> softwarePlanned_;
     std::size_t softwareVisited_=0;
@@ -165,10 +167,21 @@ class Policy {
         return true;
     }
     bool time() const {return (!p_.canceled||!p_.canceled())&&p_.monotonicMs()<deadline_;}
+    bool requireJournalTime() {
+        if(time())return true;
+        error_="operation-canceled-or-deadline";journalStop_=JournalStop::CanceledOrDeadline;return false;
+    }
     bool persist(const Json& next) {
-        if(!time()){error_="operation-canceled-or-deadline";storageFault_=true;return false;}
+        if(!requireJournalTime())return false;
         std::string e;
-        if(!p_.persist(next,e)){error_="journal-persist: "+e;storageFault_=true;return false;}
+        if(!p_.persist(next,e)){
+            if(e=="operation-canceled"||e=="operation-deadline-180s"){
+                error_=std::move(e);journalStop_=JournalStop::CanceledOrDeadline;
+            }else{
+                error_="journal-persist: "+e;journalStop_=JournalStop::PersistFailed;
+            }
+            return false;
+        }
         return true;
     }
     bool save(Json next) {
@@ -217,10 +230,7 @@ class Policy {
     bool entry(std::size_t i,Json record) {
         // Re-scan unchanged items without another whole-journal disk flush.
         // A changed baseline/intent/result still must be durable before progress.
-        if(j_["entries"][i]==record) {
-            if(!time()){error_="operation-canceled-or-deadline";storageFault_=true;return false;}
-            return true;
-        }
+        if(j_["entries"][i]==record)return requireJournalTime();
         JournalFieldEdit edit(j_["entries"][i],std::move(record));
         if(!persist(j_))return false;
         edit.commit();return true;
@@ -242,7 +252,7 @@ class Policy {
     // results must still get a fresh read, without treating absence as success
     // or as authority for another write. Preserve baseline/ownership for OFF.
     bool reconcileAbsentOwnedDevices(const Json& candidates) {
-        if(storageFault_)return false;
+        if(journalStop_!=JournalStop::None)return false;
         if(!j_.value("enabled",false))return true;
         std::set<std::string> listed;
         bool indexed=false;
@@ -385,7 +395,7 @@ public:
             retainedEntries.emplace(retainedSource[i]["key"].get_ref<const std::string&>(),i);
         std::set<std::string> seen;
         for(const auto& item:items) {
-            if(storageFault_)break;
+            if(journalStop_!=JournalStop::None)break;
             if(!time()){scanError("scan-canceled-or-deadline");break;}
             if(!itemValid(item)){scanError("invalid-or-duplicate-candidate");continue;}
             const auto& key=item["key"].get_ref<const std::string&>();
@@ -421,7 +431,7 @@ public:
                 const auto settled=retainedRecord["owned"].get<bool>()?"applied":"preexisting";
                 if(stage==settled&&retainedRecord["error"].get_ref<const std::string&>().empty()) {
                     // Preserve the same deadline check as entry()'s unchanged path.
-                    if(!time()){error_="operation-canceled-or-deadline";storageFault_=true;break;}
+                    if(!requireJournalTime())break;
                     continue;
                 }
                 auto r=retainedRecord;
@@ -460,55 +470,80 @@ public:
             }
             r["stage"]="applied";r["error"]="";if(!entry(i,std::move(r)))break;
         }
-        if(!storageFault_&&time())(void)finishScan();
+        if(journalStop_==JournalStop::None&&time())(void)finishScan();
         return result(details);
     }
     Json restore(std::uint64_t budgetMs=180000,bool details=true) {
+        // Count observations from this invocation, not retained journal entries.
+        std::size_t observeRead=0,prewriteRead=0,write=0,readback=0,mismatch=0,softwareSkipped=0;
+        const char* stop="none";
+        const auto completed=[&] {
+            auto out=result(details);
+            out["restoreFailureStages"]={{"observeRead",observeRead},{"prewriteRead",prewriteRead},
+                {"write",write},{"readback",readback},{"readbackMismatch",mismatch},
+                {"softwareSkippedAfterSnapshotFailure",softwareSkipped},
+                {"stop",journalStop_==JournalStop::PersistFailed?"journal-update-stopped":
+                    journalStop_==JournalStop::CanceledOrDeadline?"canceled-or-deadline":stop}};
+            return out;
+        };
         deadline_=p_.monotonicMs()+budgetMs;
-        if(!loaded_)return result(details);
-        if(!time()){error_="restore-canceled-or-deadline";return result(details);}
+        if(!loaded_){stop="journal-unavailable";return completed();}
+        if(!time()){stop="canceled-or-deadline";error_="restore-canceled-or-deadline";return completed();}
         if(p_.beginOperation)p_.beginOperation();
         auto next=j_;next["enabled"]=false;next["scanInProgress"]=false;next["scanErrors"]=Json::array();
-        if(!save(std::move(next)))return result(details);
+        // Retired diagnostics need no per-target recovery commit.
+        for(auto& r:next["entries"])if(!r.value("owned",false)&&!r["error"].get_ref<const std::string&>().empty())r["error"]="";
+        if(!save(std::move(next)))return completed();
         planSoftware(j_["entries"],true);
         for(std::size_t i=0;i<j_["entries"].size();++i) {
-            if(storageFault_)break;
+            if(journalStop_!=JournalStop::None)break;
             auto r=j_["entries"][i];
-            if(!r.value("owned",false)) {
-                if(!r.value("error",std::string{}).empty()){r["error"]="";if(!entry(i,std::move(r)))break;}
-                continue;
+            if(!r.value("owned",false))continue;
+            if(!time()){stop="canceled-or-deadline";error_="restore-canceled-or-deadline";break;}
+            const bool software=r["kind"]=="software";
+            std::string e;
+            if(software) {
+                if(softwareStopped_){++softwareSkipped;continue;}++softwareVisited_;
+            }else{
+                Json current;
+                if(!p_.read(r,current,e)) {
+                    ++observeRead;fail(i,"restore-read: "+e);continue;
+                }
+                if(current!=r["expected"]) {
+                    r["owned"]=false;r["stage"]=current==r["baseline"]?"restored":"external-change";
+                    r["error"]="";if(!entry(i,std::move(r)))break;continue;
+                }
             }
-            if(!time()){error_="restore-canceled-or-deadline";break;}
-            if(r["kind"]=="software") {if(softwareStopped_)continue;++softwareVisited_;}
-            Json current;std::string e;
-            if(!p_.read(r,current,e)) {
-                if(!globalSoftwareFailure(r,"restore-observe"))fail(i,"restore-read: "+e);
-                continue;
-            }
-            if(current!=r["expected"]) {
-                r["owned"]=false;r["stage"]=current==r["baseline"]?"restored":"external-change";
-                r["error"]="";if(!entry(i,std::move(r)))break;continue;
-            }
+            // Software already has a durable baseline and ownership. Prepare
+            // before its single fresh full-list comparison, not between two.
+            if(software&&r["stage"]=="applied")r["everApplied"]=true;
             r["stage"]="restore-prepared";r["error"]="";
             if(!entry(i,r))break;
             Json before;
-            if(!time()){error_="restore-canceled-or-deadline";break;}
+            if(!time()){stop="canceled-or-deadline";error_="restore-canceled-or-deadline";break;}
             if(!p_.read(r,before,e)) {
+                ++prewriteRead;
                 if(!globalSoftwareFailure(r,"restore-prewrite"))fail(i,"restore-prewrite-read: "+e);
                 continue;
             }
             if(before!=r["expected"]) {
-                r["owned"]=false;r["stage"]="external-change";if(!entry(i,std::move(r)))break;continue;
+                r["owned"]=false;r["stage"]=software&&before==r["baseline"]?"restored":"external-change";
+                if(!entry(i,std::move(r)))break;continue;
             }
-            if(!time()){fail(i,"restore-canceled-or-deadline");break;}
+            if(!time()){stop="canceled-or-deadline";fail(i,"restore-canceled-or-deadline");break;}
             const bool wrote=p_.write(r,r["baseline"],e);const auto writeError=e;
-            if(!time()){error_="restore-canceled-or-deadline";break;}
+            if(!wrote)++write;
+            if(!time()){stop="canceled-or-deadline";error_="restore-canceled-or-deadline";break;}
             Json after;const bool read=p_.read(r,after,e);
+            if(!read)++readback;
             if(!read&&globalSoftwareFailure(r,"restore-readback",wrote?std::string{}:"restore-write: "+writeError))continue;
-            if(!wrote||!read||after!=r["baseline"]) {fail(i,!wrote?"restore-write: "+writeError:(!read?"restore-readback: "+e:"restore-readback-mismatch"));continue;}
+            if(!wrote||!read||after!=r["baseline"]) {
+                if(wrote&&read)++mismatch;
+                fail(i,!wrote?"restore-write: "+writeError:(!read?"restore-readback: "+e:"restore-readback-mismatch"));continue;
+            }
             r["owned"]=false;r["stage"]="restored";r["error"]="";if(!entry(i,std::move(r)))break;
         }
-        return result(details);
+        return completed();
     }
 };
 }} // namespace ymcc::staticwake

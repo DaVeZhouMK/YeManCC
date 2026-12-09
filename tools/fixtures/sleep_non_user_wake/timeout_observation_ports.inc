@@ -9,14 +9,14 @@
 static std::vector<std::string> timeoutSourceEvents;
 static std::vector<std::function<void()>> timeoutSourceWork;
 static std::set<EVT_HANDLE> timeoutSourceHandles;
-static unsigned timeoutSourceQueries=0,timeoutSourcePosts=0;
+static unsigned timeoutSourceQueries=0,timeoutSourceNextCalls=0,timeoutSourcePosts=0;
 static bool timeoutSourceQueryAllowed=true,timeoutSourcePoolAllowed=true,timeoutSourceRenderAllowed=true;
-static std::function<void()> timeoutSourceAfterRender;
+static std::function<void()> timeoutSourceAfterQuery,timeoutSourceAfterRender;
 static void resetTimeoutSourcePorts(){
  if(!timeoutSourceHandles.empty()||!timeoutSourceWork.empty())throw std::runtime_error("previous timeout source not returned");
- timeoutSourceEvents.clear();timeoutSourceQueries=timeoutSourcePosts=0;
+ timeoutSourceEvents.clear();timeoutSourceQueries=timeoutSourceNextCalls=timeoutSourcePosts=0;
  timeoutSourceQueryAllowed=timeoutSourcePoolAllowed=timeoutSourceRenderAllowed=true;
- timeoutSourceAfterRender=nullptr;
+ timeoutSourceAfterQuery=timeoutSourceAfterRender=nullptr;
 }
 static bool poolTrySubmitExisting(std::function<void()> work) noexcept {
  if(!timeoutSourcePoolAllowed)return false;timeoutSourceWork.push_back(std::move(work));return true;
@@ -25,10 +25,12 @@ static EVT_HANDLE WINAPI timeoutSourceQuery(EVT_HANDLE session,LPCWSTR path,LPCW
  if(session||std::wstring(path)!=L"System"||std::wstring(query)!=L"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=506 or EventID=507 or EventID=107)]]"||
     flags!=(EvtQueryChannelPath|EvtQueryReverseDirection))throw std::runtime_error("unadmitted timeout query");
  ++timeoutSourceQueries;if(!timeoutSourceQueryAllowed){SetLastError(ERROR_ACCESS_DENIED);return nullptr;}
- const auto handle=reinterpret_cast<EVT_HANDLE>(101);timeoutSourceHandles.insert(handle);return handle;
+ const auto handle=reinterpret_cast<EVT_HANDLE>(101);timeoutSourceHandles.insert(handle);
+ const auto hook=std::move(timeoutSourceAfterQuery);timeoutSourceAfterQuery=nullptr;if(hook)hook();return handle;
 }
 static BOOL WINAPI timeoutSourceNext(EVT_HANDLE query,DWORD maximum,PEVT_HANDLE events,DWORD wait,DWORD flags,PDWORD count){
  if(!timeoutSourceHandles.count(query)||maximum!=8||wait||flags)throw std::runtime_error("unadmitted timeout event batch");
+ ++timeoutSourceNextCalls;
  *count=static_cast<DWORD>((std::min)(size_t{8},timeoutSourceEvents.size()));
  for(DWORD i=0;i<*count;++i){events[i]=reinterpret_cast<EVT_HANDLE>(102+static_cast<uintptr_t>(i));timeoutSourceHandles.insert(events[i]);}
  if(!*count){SetLastError(ERROR_NO_MORE_ITEMS);return FALSE;}return TRUE;

@@ -8,9 +8,19 @@ import hashlib
 import json
 import os
 import re
+import sys
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
+
+# The bundled isolated Python does not put the script directory on sys.path.
+# Keep the standalone archive reader read-only even when invoked without -B.
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).absolute().parent))
+
+from sleep_kernel_history_reader import read_archive as read_kernel_history, utc_100ns
 
 AVAILABILITY = "log-export-availability.json"
 NATIVE_BUILD_PREFIX = "YMCC-NATIVE-BUILD:v1:"
@@ -33,6 +43,21 @@ MAX_ADMISSION_VETOES = 32
 HIBERNATE_HANDOFF_REJECTED = "sleep-hibernate-handoff-ignored"
 MAX_HANDOFF_REJECTIONS = 32
 MAX_IDLE_DISPLAY_EXITS = 32
+MAX_S0_WINDOW_VETOES = 32
+MAX_RESUME_BOUNDARY_STOPS = 32
+MANUAL_WAKE_DELIVERY_STOP = "s0-user-wake-delivery-superseded"
+MANUAL_WAKE_STOP_STAGES = ("before-manual-commit", "before-intent-retirement", "before-wake-recovery", "before-retry-abort",
+                           "after-retry-abort", "after-classification", "after-modern-wake")
+RESUME_STOP_STAGES = {
+    "resume-classification-consumer-superseded": (
+        "after-classification-stop", "before-steam-close", "after-steam-close",
+        "after-steam-interactive", "before-common-recovery", "before-shared-publication"),
+    "power-resume-consumer-superseded": (
+        "before-steam-close", "after-steam-close", "after-interactive-receipt",
+        "after-power-journal", "before-resume-switch"),
+}
+INVALID_MANUAL_507_REASON = "missing-or-future-original-event-time"
+STALE_S0_WINDOW_EXIT = "kernel-power-wake-before-latest-entry"
 LATE_IDLE_DISPLAY_REASONS = {"late-idle-display-506": "before-callback-publication",
                              "idle-display-506-before-window-delivery": "before-window-work",
                              "idle-display-506-during-window-delivery": "before-window-wake-delivery"}
@@ -157,6 +182,14 @@ def archive_source(source):
     return nullcontext(source)
 
 
+def verify_archive_unchanged(file, expected_size, expected_hash, label):
+    # Bind the parsed evidence to the same bytes as the reported fingerprint.
+    file.seek(0)
+    size, digest, _ = bounded_hash(file, MAX_ZIP_BYTES)
+    if (size, digest) != (expected_size, expected_hash):
+        raise ValueError(f"{label} ZIP changed during audit")
+
+
 def candidate_native(path):
     """Check actual candidate ZIP bytes and the two relevant export identities.
 
@@ -165,7 +198,7 @@ def candidate_native(path):
     """
     with archive_source(path) as file:
         file.seek(0)
-        _, archive_hash, _ = bounded_hash(file, MAX_ZIP_BYTES)
+        archive_size, archive_hash, _ = bounded_hash(file, MAX_ZIP_BYTES)
         file.seek(0)
         with ZipFile(file) as archive:
             native_path = "YeManCC/YeManCC.exe"
@@ -195,8 +228,30 @@ def candidate_native(path):
                 if (len(matches) != 1 or u64(matches[0].get("bytes")) != expected_size or
                         sha256(matches[0].get("sha256")) != expected_hash):
                     raise ValueError(f"candidate export identity contradicts {name}")
-    return {"zipSha256": archive_hash, "nativeSha256": digest, "nativeBuildId": build_id,
+        verify_archive_unchanged(file, archive_size, archive_hash, "candidate")
+    return {"zipBytes": archive_size, "zipSha256": archive_hash, "nativeSha256": digest, "nativeBuildId": build_id,
+            "sourceTreeSha256": sha256(export.get("sourceTreeSha256")),
             "exportBuildId": sha256(export["buildId"]), "compiledMarkerInPackagedExe": has_marker}
+
+
+def bind_candidate_receipt(candidate, receipt_path):
+    with archive_source(receipt_path) as receipt:
+        receipt.seek(0)
+        raw = receipt.read(64 * 1024 + 1)
+    if len(raw) > 64 * 1024:
+        raise ValueError("candidate receipt exceeds audit size limit")
+    verified = load_json(raw.decode("utf-8-sig"))
+    if (not isinstance(verified, dict) or verified.get("status") != "LOCAL_TESTEXPORT_VERIFIED" or
+            not u64(verified.get("candidate")) or verified.get("formalRelease") is not False):
+        raise ValueError("invalid local candidate verification receipt")
+    hashes = (("zipSha256", "zipSha256"), ("nativeExeSha256", "nativeSha256"),
+              ("nativeBuildId", "nativeBuildId"), ("exportBuildId", "exportBuildId"),
+              ("sourceTreeSha256", "sourceTreeSha256"))
+    if (not candidate["compiledMarkerInPackagedExe"] or u64(verified.get("zipBytes")) != candidate["zipBytes"] or
+            any(not sha256(verified.get(pin)) or sha256(verified[pin]) != candidate[field] for pin, field in hashes)):
+        raise ValueError("candidate package does not match verification receipt")
+    return {"state": "VERIFIED_LOCAL_PACKAGE_MATCH", "candidate": verified["candidate"],
+            "receiptSha256": hashlib.sha256(raw).hexdigest()}
 
 
 def build_comparison(fields, disputed, candidate):
@@ -225,6 +280,64 @@ def read_running_receipt(archive):
     return (None, payload) if isinstance(payload, dict) else ("INVALID_RECEIPT", None)
 
 
+def export_operation_bound(payload, operation, pid):
+    started = u64(operation.get("startedTickMs"), string=True)
+    ordinal = u64(operation.get("ordinal"), string=True)
+    return (u64(operation.get("schema")) == 1 and operation.get("scope") == EXPORT_OPERATION_SCOPE and
+            started is not None and bool(ordinal) and operation.get("id") == f"{pid}-{started}-{ordinal}" and
+            json.dumps(payload.get("exportOperation"), sort_keys=True) == json.dumps(operation, sort_keys=True))
+
+
+def suspend_dispatch_timing(receipt, operation, pid):
+    """Partition only closed, internally consistent boot-tick intervals."""
+    state, payload = receipt
+    result = {"scope": "export-bound-dispatcher-boot-tick;may-include-suspension;not-CPU-time",
+              "physicalButtonToSleepLatencyProven": False, "recent": []}
+    if state:
+        return dict(result, state=state)
+    if not export_operation_bound(payload, operation, pid):
+        return dict(result, state="EXPORT_OPERATION_NOT_BOUND")
+    if "sleepPowerDispatch" not in payload:
+        return dict(result, state="NO_DISPATCH_SNAPSHOT")
+    snapshot = payload["sleepPowerDispatch"]
+    if (not isinstance(snapshot, dict) or u64(snapshot.get("schemaVersion")) != 1 or
+            u64(snapshot.get("retainedDeliveryLimit")) != 8 or snapshot.get("diagnosticHistoryOwnsAuthority") is not False or
+            snapshot.get("clockScope") != "process-receipt-order-not-original-Windows-event-time" or
+            snapshot.get("elapsedScope") != "caller-boot-tick;may-include-suspension;not-CPU-time-or-physical-sleep-proof"):
+        return dict(result, state="INVALID_DISPATCH_SNAPSHOT")
+    rows, issued = snapshot.get("recentDeliveries"), u64(snapshot.get("issued"))
+    if not isinstance(rows, list) or len(rows) > 8 or issued is None:
+        return dict(result, state="INVALID_DISPATCH_SNAPSHOT")
+    # An invalid sequence envelope would allow one delivery to count twice.
+    sequences = [u64(row.get("receiptSequence")) if isinstance(row, dict) else None for row in rows]
+    if (any(seq is None or not max(1, issued - 7) <= seq <= issued for seq in sequences) or
+            any(before >= after for before, after in zip(sequences, sequences[1:]))):
+        return dict(result, state="INVALID_DISPATCH_SNAPSHOT")
+    keys = ("beforePrivateConsumers", "beforeSharedSuspendBranch", "beforeFanSuspendCall",
+            "afterFanSuspendCall", "afterSuspendDiagnostics")
+    labels = ("beforePrivateMs", "privateToSharedMs", "sharedToFanMs", "fanCallMs",
+              "postFanDiagnosticsMs", "afterDiagnosticsMs")
+    for seq, row in zip(sequences, rows):
+        if (u64(row.get("type")) != 4 or row.get("status") != "completed" or row.get("queryObserveOnly") is not False or
+                row.get("source") not in ("callback", "window")):
+            continue
+        received, started, ended, wait, elapsed = (u64(row.get(key)) for key in
+            ("receiptTickMs", "dispatchStartedTickMs", "completedTickMs", "dispatchWaitMs", "handlerElapsedMs"))
+        if not (received and started and ended and received <= started <= ended and
+                wait == started - received and elapsed == ended - started):
+            continue
+        stages = row.get("suspendStageTicksMs")
+        points = [started, *(u64(stages.get(key)) for key in keys), ended] if isinstance(stages, dict) else []
+        # Partial or contradictory stages do not affect the separately checked
+        # handler/queue spans, but must never be turned into zero or inferred.
+        checkpoints = None
+        if points and all(points) and all(before <= after for before, after in zip(points, points[1:])):
+            checkpoints = dict(zip(labels, (after - before for before, after in zip(points, points[1:]))))
+        result["recent"].append({"receiptSequence": seq, "source": row["source"], "dispatchWaitMs": wait,
+                                 "handlerElapsedMs": elapsed, "checkpointElapsedMs": checkpoints})
+    return dict(result, state="REPORTED" if result["recent"] else "NO_COMPLETED_SUSPEND_TIMING")
+
+
 def running_comparison(receipt, operation, pid, birth, candidate):
     error, payload = receipt
     if error:
@@ -233,11 +346,7 @@ def running_comparison(receipt, operation, pid, birth, candidate):
         return {"state": "NO_RUNNING_MARKER_REPORT"}
     # Bind the same export, not merely any receipt from this process. Mirror the
     # exporter operation id and retain the exact JSON types on both sides.
-    started = u64(operation.get("startedTickMs"), string=True)
-    ordinal = u64(operation.get("ordinal"), string=True)
-    if (u64(operation.get("schema")) != 1 or operation.get("scope") != EXPORT_OPERATION_SCOPE or
-            started is None or not ordinal or operation.get("id") != f"{pid}-{started}-{ordinal}" or
-            json.dumps(payload.get("exportOperation"), sort_keys=True) != json.dumps(operation, sort_keys=True)):
+    if not export_operation_bound(payload, operation, pid):
         return {"state": "EXPORT_OPERATION_NOT_BOUND"}
     value = payload["runningNativeBuild"]
     if (not isinstance(value, dict) or u64(value.get("schemaVersion")) != 1 or
@@ -331,7 +440,10 @@ def hibernate_handoff_diagnostic(detail, ref):
                 "newer-original-kernel-sleep-entry" if when < latest else None)
     if expected is None or detail.get("reason") != expected:
         return None
-    return {"fact": ref, "reason": expected, "eventFileTime100ns": str(when),
+    stage = detail.get("stage", "legacy-stage-unrecorded")
+    if "stage" in detail and stage not in ("before-commit", "before-consumer-delivery", "before-window-post"):
+        return None
+    return {"fact": ref, "reason": expected, "stage": stage, "eventFileTime100ns": str(when),
             "latestEntryFileTime100ns": str(latest), "callbackGeneration": ingress, "generation": current}
 
 
@@ -376,10 +488,222 @@ def late_idle_display_diagnostic(detail, ref):
     return item
 
 
-def audit(path, *, candidate_path=None):
+def s0_window_veto_kind(event, detail):
+    if event == STALE_S0_WINDOW_EXIT:
+        return "superseded-by-kernel-entry"
+    if event == "s0-user-wake-ignored" and isinstance(detail, dict) and (
+            "manualVetoOnly" in detail or detail.get("reason") == INVALID_MANUAL_507_REASON):
+        return "manual-veto-only"
+    return None
+
+
+def s0_window_veto_diagnostic(kind, detail, ref):
+    if not isinstance(detail, dict) or detail.get("actionPermitted") is not False:
+        return None
+    when = u64(detail.get("eventFileTime100ns"))
+    if when is None or when == MAX_U64:
+        return None
+    item = {"fact": ref, "kind": kind, "eventFileTime100ns": str(when), "actionPermitted": False}
+    if kind == "manual-veto-only":
+        if detail.get("reason") != INVALID_MANUAL_507_REASON or detail.get("manualVetoOnly") is not True:
+            return None
+        # The window's original validity decision is authoritative for this row.
+        # Its clock is not exported here; do not infer how far in the future.
+        item["timestampEvidence"] = "rejected-nonzero" if when else "missing"
+    else:
+        later = u64(detail.get("laterEntryFileTime100ns"))
+        generation = u64(detail.get("generation"))
+        if (not when or later is None or not when < later < MAX_U64 or not generation or generation == MAX_U64 or
+                detail.get("successorWake") is not False):
+            return None
+        item.update(laterEntryFileTime100ns=str(later), generation=generation)
+    # Never use either diagnostic as a wake, sender outcome or Windows event.
+    return item
+
+
+def resume_boundary_stop_kind(event, detail):
+    if event == "s0-intent-ignored":
+        if isinstance(detail, dict) and detail.get("reason") == "superseded-by-wake":
+            return "s0-entry-delivery"
+    elif event == "power-resume-ignored":
+        if isinstance(detail, dict) and detail.get("reason") == "receipt-before-kernel-entry":
+            return "broadcast-admission"
+    elif event == "resume-classification-superseded":
+        return "held-classification"
+    elif event == "resume-classification-consumer-superseded":
+        return "classification-delivery"
+    elif event == "power-resume-consumer-superseded":
+        return "broadcast-delivery"
+    elif event == MANUAL_WAKE_DELIVERY_STOP:
+        return "manual-s0-delivery"
+    return None
+
+
+def manual_wake_delivery_stop(detail, ref):
+    if (not isinstance(detail, dict) or detail.get("mandatoryEvidence") is not True or
+            detail.get("automaticReplay") is not False or detail.get("stage") not in MANUAL_WAKE_STOP_STAGES):
+        return None
+    generation, wake, entry, original, observed = (u64(detail.get(key)) for key in (
+        "generation", "eventFileTime100ns", "latestControlEntryFileTime100ns",
+        "originalSleepSequence", "observedSleepSequence"))
+    if (any(value is None or value == MAX_U64 for value in (generation, wake, entry, original, observed)) or
+            not generation or not wake or observed < original):
+        return None
+    # Other native vetoes (generation, suspend serial or shutdown) may not be
+    # identifiable in this marker. Zero entry/sequence is not a missing row.
+    return {"fact": ref, "kind": "manual-s0-delivery", "stage": detail["stage"], "generation": generation,
+            "eventFileTime100ns": str(wake), "latestControlEntryFileTime100ns": str(entry),
+            "originalSleepSequence": original, "observedSleepSequence": observed,
+            "laterControlEntryObserved": entry > wake, "nativeSleepSequenceAdvanced": observed > original}
+
+
+def resume_boundary_stop(event, kind, detail, ref):
+    if event == MANUAL_WAKE_DELIVERY_STOP:
+        return manual_wake_delivery_stop(detail, ref)
+    if kind == "s0-entry-delivery":
+        stage = detail.get("stage")
+        original = u64(detail.get("eventFileTime100ns"))
+        if stage not in ("before-original-intent", "before-lifecycle", "before-publication", "before-pause",
+                         "before-follow-up") or not original or original == MAX_U64:
+            return None
+        # Before-pause can occur after publication. Do not infer rollback or classify the wake.
+        return {"fact": ref, "kind": kind, "stage": stage, "eventFileTime100ns": str(original)}
+    if (not isinstance(detail, dict) or detail.get("mandatoryEvidence") is not True or
+            detail.get("detailLogsRequired") is not False):
+        return None
+    generation = u64(detail.get("generation"))
+    receipt = u64(detail.get("receiptFileTime100ns"))
+    entry = u64(detail.get("laterKernelEntryFileTime100ns"))
+    if not generation or generation == MAX_U64 or not receipt or entry is None or not receipt < entry < MAX_U64:
+        return None
+    item = {"fact": ref, "kind": kind, "generation": generation,
+            "receiptFileTime100ns": str(receipt), "laterKernelEntryFileTime100ns": str(entry)}
+    if kind in ("broadcast-admission", "broadcast-delivery"):
+        sequence = u64(detail.get("receiptSequence"))
+        if not sequence or sequence == MAX_U64:
+            return None
+        item["receiptSequence"] = sequence
+    if event in RESUME_STOP_STAGES:
+        stage = detail.get("stage")
+        if stage not in RESUME_STOP_STAGES[event] or detail.get("automaticReplay") is not False:
+            return None
+        item["stage"] = stage
+    # The marker proves only this stop decision in the journal. Earlier
+    # consumers, physical button intent, residency and sender are independent.
+    return item
+
+
+def pair_creation_relation(pair, birth):
+    start = utc_100ns(pair['entry']['timeUtc'])
+    end = utc_100ns(pair.get('exit', pair.get('resume'))['timeUtc'])
+    if end < birth:
+        return 'ends-before-creation'
+    if start < birth:
+        return 'crosses-creation'
+    return 'starts-at-or-after-creation'
+
+
+def windows_pair_creation_summary(history, birth):
+    counts = {mode: Counter() for mode in ('S0', 'S3', 'S4')}
+    s0_stages = {'entered': Counter(), 'not-entered': Counter()}
+    for pair in history.get('modernStandbyPairs', ()):
+        relation = pair_creation_relation(pair, birth)
+        counts['S0'][relation] += 1
+        s0_stages[pair['windowsSleepStage']][relation] += 1
+    for pair in history.get('classicSleepPairs', ()):
+        counts[pair['reportedMode']][pair_creation_relation(pair, birth)] += 1
+    return {'scope': 'captured-pairs-compared-to-reported-process-creation-wall-time-only',
+            'rawHistoryStatus': history['status'], 'rawCaptureStatus': history.get('captureStatus'),
+            'transitionTimeline': history.get('transitionTimeline'),
+            # Export and capture timers are monotonic; event XML uses UTC.
+            'exportWindowRelation': 'not-established',
+            'countsByMode': {mode: dict(bucket) for mode, bucket in counts.items()},
+            's0CountsByReportedSleepStage': {stage: dict(bucket) for stage, bucket in s0_stages.items()},
+            'versionAttributionProven': False, 'physicalButtonToSleepLatencyProven': False}
+
+
+def candidate_episode_screening(build, summary):
+    package = build.get('candidatePackageBinding', {})
+    running = build['runningMarker']['state']
+    disk = build['state']
+    timeline = (summary['transitionTimeline'] or {}).get('state')
+    counts = {mode: bucket.get('starts-at-or-after-creation', 0)
+              for mode, bucket in summary['countsByMode'].items()}
+    s0 = summary['s0CountsByReportedSleepStage']
+    relation = 'starts-at-or-after-creation'
+    entered = counts | {'S0': s0['entered'].get(relation, 0)}
+    if package.get('state') != 'VERIFIED_LOCAL_PACKAGE_MATCH':
+        state = 'NO_VERIFIED_CANDIDATE_PACKAGE'
+    elif running == 'RUNNING_MARKER_MISMATCH' or disk == 'EXPORT_DISK_MISMATCH':
+        state = 'EXPORT_BUILD_MISMATCH'
+    elif running != 'RUNNING_MARKER_MATCH' or disk != 'EXPORT_DISK_MATCH':
+        state = 'EXPORT_BUILD_UNCONFIRMED'
+    elif timeline != 'ordered-captured-transitions':
+        state = 'NO_ORDERED_WINDOWS_TIMELINE'
+    elif not any(counts.values()):
+        state = 'NO_PAIR_STARTING_AT_OR_AFTER_EXPORTER_CREATION'
+    elif not any(entered.values()):
+        state = 'ONLY_S0_NOT_ENTERED_PAIRS_AFTER_EXPORTER_CREATION'
+    else:
+        state = 'MANUAL_EPISODE_REVIEW_REQUIRED'
+    return {'state': state, 'candidate': package.get('candidate'),
+            'pairsStartingAtOrAfterCreationByMode': counts,
+            'sleepEvidencePairsStartingAtOrAfterCreationByMode': entered,
+            's0ReportedNotEnteredPairsStartingAtOrAfterCreation': s0['not-entered'].get(relation, 0),
+            'exportWindowRelation': summary['exportWindowRelation'],
+            'scope': 'offline-triage;wall-time-comparison-only',
+            'fieldAcceptanceProven': False}
+
+
+def screen_off_windows_correlation(history, journal, birth):
+    # 507 counters alone have no entry reason. Use only the existing proven
+    # captured pair, and only exact timestamps, reasons and accounting for the join.
+    # Neither side identifies an operator or proves which power action was sent.
+    def key(entry, exit, entry_reason, exit_reason, screen_off, duration):
+        return (entry, exit, entry_reason, exit_reason, screen_off, duration)
+
+    facts = defaultdict(list)
+    for session, row in journal:
+        detail = row["details"]
+        facts[key(int(session["entry100ns"]), int(session["exit100ns"]), detail["entryReason"],
+                  detail["exitReason"], session["screenOffUs"], session["sessionUs"])].append(session["fact"])
+    long_exits = {row["recordId"]: row for row in history.get("longScreenOffWithoutSleepExits", ())}
+    stages = defaultdict(Counter)
+    pairs = []
+    for pair in history.get("modernStandbyPairs", ()):
+        entry, exit = pair["entry"], pair["exit"]
+        stage = pair["windowsSleepStage"]
+        stages[stage][str(entry["reason"]) if entry["reason"] is not None else "unknown"] += 1
+        raw_exit = long_exits.get(exit["recordId"])
+        if stage != "not-entered" or raw_exit is None:
+            continue
+        screen_off, duration = raw_exit["screenOffDurationUs"], raw_exit["sessionDurationUs"]
+        match_key = key(utc_100ns(entry["timeUtc"]), utc_100ns(exit["timeUtc"]),
+                        entry["reason"], exit["reason"], screen_off, duration)
+        relation = pair_creation_relation(pair, birth)
+        # A matching journal row written after startup can describe old events.
+        matches = facts.get(match_key, ()) if relation == 'starts-at-or-after-creation' else ()
+        pairs.append({"entry": entry, "exit": exit, "screenOffUs": screen_off, "sessionUs": duration,
+                      "exporterCreationRelation": relation,
+                      "journalMatch": ("EXACT" if len(matches) == 1 else
+                                       "AMBIGUOUS" if matches else "NOT_ESTABLISHED"),
+                      "journalFact": matches[0] if len(matches) == 1 else None})
+    return {"scope": "captured-closed-s0-windows-pairs-and-export-writer;not-button-intent-residency-latency-or-absence-of-calls",
+            "rawHistoryStatus": history["status"], "rawCaptureStatus": history.get("captureStatus"),
+            "entryReasonsByStage": {stage: dict(reasons) for stage, reasons in stages.items()},
+            "rawLongExitCount": len(long_exits), "pairedLongExitCount": len(pairs),
+            "verifiedJournalSessionCount": len(journal),
+            "exactMatches": sum(pair["journalMatch"] == "EXACT" for pair in pairs), "pairs": pairs}
+
+
+def audit(path, *, candidate_path=None, candidate_receipt_path=None):
+    if candidate_receipt_path is not None and candidate_path is None:
+        raise ValueError("candidate receipt requires a candidate package")
+    candidate = candidate_native(candidate_path) if candidate_path is not None else None
+    receipt_binding = bind_candidate_receipt(candidate, candidate_receipt_path) if candidate_receipt_path is not None else None
     with archive_source(path) as file:
         file.seek(0)
-        _, archive_hash, _ = bounded_hash(file, MAX_ZIP_BYTES)
+        archive_size, archive_hash, _ = bounded_hash(file, MAX_ZIP_BYTES)
         file.seek(0)
         with ZipFile(file) as archive:
             manifest = member(archive, "YeManCC-export-manifest.txt").decode("utf-8-sig")
@@ -387,6 +711,8 @@ def audit(path, *, candidate_path=None):
                     for name in ("sleep-facts.log.previous", "sleep-facts.log")]
             auxiliary_report, selected_evidence = report_receipt(archive)
             running_receipt = read_running_receipt(archive)
+        kernel_history = read_kernel_history(file)
+        verify_archive_unchanged(file, archive_size, archive_hash, "source")
     fields, disputed_native_fields = {}, set()
     for line in manifest.splitlines():
         key, sep, value = line.partition("=")
@@ -399,8 +725,9 @@ def audit(path, *, candidate_path=None):
                 disputed_native_fields.add(key)
             else:
                 fields[key] = value
-    candidate = candidate_native(candidate_path) if candidate_path is not None else None
     build = build_comparison(fields, disputed_native_fields, candidate)
+    if receipt_binding is not None:
+        build["candidatePackageBinding"] = receipt_binding
     operation = load_json(fields.get("exportOperation", "{}"))
     if not isinstance(operation, dict):
         raise ValueError("export operation is not an object")
@@ -413,6 +740,9 @@ def audit(path, *, candidate_path=None):
                   invalidRows=0, untimedWakes=0, dispatchOnlyRows=0, routeRows=0,
                   calls=0, callsWithoutIntentAnchor=0, stagedCalls=0, longScreenOffSequenceConflicts=0)
     wakes, calls, seen = {}, {}, {}
+    retry_summaries = {}
+    timeout_due_rows = {}
+    retry_summary_unsequenced = 0
     ambiguous_serials = set()
     long_sessions, journal_sequences, sequence_conflicts = {}, {}, set()
     broadcasts, receipt_vetoes, admission_vetoes = {}, {}, {}
@@ -421,6 +751,8 @@ def audit(path, *, candidate_path=None):
     ac_segments, ac_unsequenced, ac_other_writer = {}, 0, 0
     idle_exits, idle_unsequenced, idle_other_writer = {}, 0, 0
     late_idle_exits, late_idle_unsequenced, late_idle_other_writer = {}, 0, 0
+    window_vetoes, window_veto_unsequenced, window_veto_other_writer = {}, 0, 0
+    resume_stops, resume_stop_unsequenced, resume_stop_other_writer = {}, 0, 0
     events = {"s0-user-wake-accepted", "sleep-request-dispatch", "sleep-request-route-result", LONG_SCREEN_OFF}
     for name, data in logs:
         for number, line in enumerate(data.splitlines(), 1):
@@ -434,6 +766,8 @@ def audit(path, *, candidate_path=None):
                 counts["malformedRows"] += 1
                 continue
             event, detail = row.get("event"), row.get("details")
+            window_veto_kind = s0_window_veto_kind(event, detail)
+            resume_stop_kind = resume_boundary_stop_kind(event, detail)
             idle_marker = has_idle_display_marker(event, detail)
             late_reason = detail.get("reason") if event == "s0-wake-ignored" and isinstance(detail, dict) else None
             late_idle_marker = isinstance(late_reason, str) and late_reason in LATE_IDLE_DISPLAY_REASONS
@@ -447,12 +781,41 @@ def audit(path, *, candidate_path=None):
                     idle_other_writer += 1
                 elif late_idle_marker:
                     late_idle_other_writer += 1
+                if window_veto_kind:
+                    window_veto_other_writer += 1
+                if resume_stop_kind:
+                    resume_stop_other_writer += 1
                 continue
             counts["writerRows"] += 1
             seq = u64(row.get("writerSequence"))
             if seq and journal_sequences.setdefault(seq, line) != line:
                 sequence_conflicts.add(seq)
             ref = {"member": name, "line": number, "writerSequence": seq}
+            if event == "sleep-timeout-due" and seq and seq != MAX_U64 and isinstance(detail, dict):
+                generation = u64(detail.get("generation"))
+                origin = u64(detail.get("originalHumanIntent100ns"))
+                observed = u64(detail.get("observedAt100ns"))
+                elapsed = u64(detail.get("elapsedMs"))
+                if (generation and origin and observed and observed > origin and
+                        elapsed == (observed - origin) // 10000 and 240000 <= elapsed < 270000 and
+                        detail.get("physicalPowerAssessment") == "UNKNOWN"):
+                    timeout_due_rows.setdefault(seq, (generation, origin, observed, ref))
+            if (event == "sleep-retry-request" and isinstance(detail, dict) and
+                    ("windowsCallOutcome" in detail or "windowsCallSerial" in detail)):
+                if seq and seq != MAX_U64:
+                    retry_summaries.setdefault(seq, (detail, ref))
+                else:
+                    retry_summary_unsequenced += 1
+            if window_veto_kind:
+                if seq and seq != MAX_U64:
+                    window_vetoes.setdefault(seq, (window_veto_kind, detail, ref))
+                else:
+                    window_veto_unsequenced += 1
+            if resume_stop_kind:
+                if seq and seq != MAX_U64:
+                    resume_stops.setdefault(seq, (event, resume_stop_kind, detail, ref))
+                else:
+                    resume_stop_unsequenced += 1
             if idle_marker:
                 if seq and seq != MAX_U64:
                     idle_exits.setdefault(seq, (detail, ref))
@@ -547,13 +910,14 @@ def audit(path, *, candidate_path=None):
                         counts["stagedCalls"] += 1
                     elif staged is not False or not intent:
                         counts["callsWithoutIntentAnchor"] += 1
-                    calls[serial] = (generation, intent if staged is False else None, pre, returned, ref)
+                    calls[serial] = (generation, intent if staged is False else None, pre, returned, ref,
+                                     call["accepted"], staged)
     # Rotation may repeat identical rows, but neither side of a disputed
     # writer sequence (or a multiply claimed call serial) can anchor a finding.
     counts["retryJournalSequenceConflicts"] = len(sequence_conflicts.intersection(seen))
     counts["ambiguousCallSerials"] = len(ambiguous_serials)
     findings, late_journal = [], []
-    for serial, (generation, intent, pre, returned, ref) in sorted(calls.items()):
+    for serial, (generation, intent, pre, returned, ref, _, _) in sorted(calls.items()):
         if serial in ambiguous_serials or ref["writerSequence"] in sequence_conflicts or not intent or not intent < pre <= returned:
             continue
         late_match = None
@@ -574,13 +938,57 @@ def audit(path, *, candidate_path=None):
         else:
             if late_match is not None:
                 late_journal.append(late_match)
-    verified_long_sessions = []
+    retry_outcomes = dict.fromkeys(("not-called", "accepted-pending-confirmation", "rejected"), 0)
+    timeout_due_by_intent = defaultdict(list)
+    for generation, origin, observed, ref in timeout_due_rows.values():
+        timeout_due_by_intent[generation, origin].append((observed, ref))
+    retry_invalid, retry_unverified, retry_conflicts = retry_summary_unsequenced, 0, 0
+    recent_retry_summaries = []
+    for seq, (detail, ref) in sorted(retry_summaries.items(), reverse=True):
+        if seq in sequence_conflicts:
+            retry_conflicts += 1
+            continue
+        outcome = detail.get("windowsCallOutcome")
+        serial = u64(detail.get("windowsCallSerial"))
+        if (not isinstance(outcome, str) or outcome not in retry_outcomes or
+                (outcome == "not-called" and ("windowsCallSerial" not in detail or
+                                             detail["windowsCallSerial"] is not None)) or
+                (outcome != "not-called" and (not serial or serial == MAX_U64))):
+            retry_invalid += 1
+            continue
+        route_ref = None
+        timing = None
+        if outcome != "not-called":
+            call = calls.get(serial)
+            if call is None or serial in ambiguous_serials:
+                retry_unverified += 1
+                continue
+            generation, intent, pre, returned, route_ref, accepted, staged = call
+            route_seq = route_ref["writerSequence"]
+            if (route_seq in sequence_conflicts or route_seq >= seq or pre > returned or staged is not False or
+                    accepted != (outcome == "accepted-pending-confirmation")):
+                retry_unverified += 1
+                continue
+            if detail.get("kind") == "sleep-timeout":
+                due = timeout_due_by_intent.get((generation, intent), ())
+                if len(due) == 1:
+                    observed, due_ref = due[0]
+                    due_seq = due_ref["writerSequence"]
+                    if due_seq not in sequence_conflicts and due_seq < route_seq and observed <= pre:
+                        timing = {"due": due_ref, "dueObserved100ns": str(observed),
+                                  "preflight100ns": str(pre), "dueToPreflightMs": (pre - observed) // 10000}
+        retry_outcomes[outcome] += 1
+        if len(recent_retry_summaries) < 32:
+            recent_retry_summaries.append({"outcome": outcome, "callSerial": serial,
+                                           "summary": ref, "route": route_ref, "timeoutDueToPreflight": timing})
+    verified_long_sessions, long_session_rows = [], []
     selected_row = json.dumps(selected_evidence, sort_keys=True) if isinstance(selected_evidence, dict) else None
     for seq, (session, row) in sorted(long_sessions.items()):
         if seq in sequence_conflicts:
             counts["longScreenOffSequenceConflicts"] += 1
             continue
         verified_long_sessions.append(session)
+        long_session_rows.append((session, row))
         # The receipt embeds a journal row, not the Windows event or its report
         # coverage. Compare the whole row with type-preserving JSON serialization.
         if selected_row is not None and json.dumps(row, sort_keys=True) == selected_row:
@@ -601,6 +1009,56 @@ def audit(path, *, candidate_path=None):
             admission_count += 1
             if len(recent_admissions) < MAX_ADMISSION_VETOES:
                 recent_admissions.append(item)
+    window_veto_count = window_veto_conflicts = 0
+    window_veto_invalid = window_veto_unsequenced
+    recent_window_vetoes = []
+    for seq, (kind, detail, ref) in sorted(window_vetoes.items(), reverse=True):
+        if seq in sequence_conflicts:
+            window_veto_conflicts += 1
+            continue
+        item = s0_window_veto_diagnostic(kind, detail, ref)
+        if item is None:
+            window_veto_invalid += 1
+            continue
+        window_veto_count += 1
+        if len(recent_window_vetoes) < MAX_S0_WINDOW_VETOES:
+            recent_window_vetoes.append(item)
+    resume_stop_count = resume_stop_conflicts = 0
+    resume_stop_invalid = resume_stop_unsequenced
+    recent_resume_stops = []
+    for seq, (event, kind, detail, ref) in sorted(resume_stops.items(), reverse=True):
+        if seq in sequence_conflicts:
+            resume_stop_conflicts += 1
+            continue
+        item = resume_boundary_stop(event, kind, detail, ref)
+        if item is None:
+            resume_stop_invalid += 1
+            continue
+        resume_stop_count += 1
+        if len(recent_resume_stops) < MAX_RESUME_BOUNDARY_STOPS:
+            recent_resume_stops.append(item)
+    # Match retained acceptance records by the original FILETIME and generation,
+    # never by log adjacency. Retain at most two earlier witnesses per identity
+    # (uniqueness is already disproven at two), without scanning per stop.
+    manual_items = [item for item in recent_resume_stops if item["kind"] == "manual-s0-delivery"]
+    if manual_items:
+        manual_keys = set((item["generation"], int(item["eventFileTime100ns"])) for item in manual_items)
+        accepted = defaultdict(list)
+        for generation in {key[0] for key in manual_keys}:
+            for when, ref in wakes.get(generation, ()):
+                key = (generation, when)
+                seq = ref["writerSequence"]
+                if key in manual_keys and seq not in sequence_conflicts and seq != MAX_U64:
+                    earliest = accepted[key]
+                    earliest[:] = sorted((*earliest, ref), key=lambda r: r["writerSequence"])[:2]
+        for item in manual_items:
+            matches = [ref for ref in accepted[(item["generation"], int(item["eventFileTime100ns"]))]
+                       if ref["writerSequence"] < item["fact"]["writerSequence"]]
+            item["earlierAcceptedWake"] = ("NOT_APPLICABLE_BEFORE_COMMIT" if item["stage"] in ("before-manual-commit", "before-intent-retirement") else
+                                           "EXACT_RETAINED" if len(matches) == 1 else
+                                           "AMBIGUOUS" if matches else "NOT_ESTABLISHED")
+            if item["earlierAcceptedWake"] == "EXACT_RETAINED":
+                item["acceptedWakeFact"] = matches[0]
     handoff_count = handoff_conflicts = 0
     handoff_invalid = handoff_unsequenced
     recent_handoffs = []
@@ -663,6 +1121,7 @@ def audit(path, *, candidate_path=None):
         late_idle_count += 1
         if len(recent_late_idle) < MAX_IDLE_DISPLAY_EXITS:
             recent_late_idle.append(item)
+    pair_summary = windows_pair_creation_summary(kernel_history, birth)
     return {"schema": 1, "zipSha256": archive_hash, "exporterVersion": fields.get("appVersion"),
             "retryAdmissionDiagnostics": {
                 "scope": "same-writer-journal;ticket-local-veto-not-sender-or-Windows-evidence",
@@ -676,6 +1135,16 @@ def audit(path, *, candidate_path=None):
                 "scope": "same-writer-journal;stage-local-denial-not-publication-rollback-or-physical-sleep-evidence",
                 "recorded": late_idle_count, "invalidRows": late_idle_invalid, "otherWriterRows": late_idle_other_writer,
                 "conflictingSequences": late_idle_conflicts, "recent": recent_late_idle[::-1]},
+            "s0WindowVetoDiagnostics": {
+                "scope": "same-writer-journal;window-denial-not-original-wake-or-sender-proof",
+                "recorded": window_veto_count, "invalidRows": window_veto_invalid,
+                "otherWriterRows": window_veto_other_writer, "conflictingSequences": window_veto_conflicts,
+                "recent": recent_window_vetoes[::-1]},
+            "resumeBoundaryStopDiagnostics": {
+                "scope": "same-writer-journal;stage-local-entry-or-resume-stop-not-rollback-wake-residency-or-sender-proof",
+                "recorded": resume_stop_count, "invalidRows": resume_stop_invalid,
+                "otherWriterRows": resume_stop_other_writer, "conflictingSequences": resume_stop_conflicts,
+                "recent": recent_resume_stops[::-1]},
             "hibernateHandoffDiagnostics": {
                 "scope": "same-writer-journal;rejected-callback-only-not-s4-completion-or-sender-evidence",
                 "recorded": handoff_count, "invalidRows": handoff_invalid, "otherWriterRows": handoff_other_writer,
@@ -686,11 +1155,19 @@ def audit(path, *, candidate_path=None):
                 "conflictingSequences": ac_conflicts, "recent": recent_ac_segments[::-1]},
             "sleepReceiptDiagnostics": {"scope": "same-writer-journal;process-receipt-not-original-Windows-event",
                                         "vetoRows": len(receipt_vetoes), "recent": receipt_matches},
+            "suspendDispatchTiming": suspend_dispatch_timing(running_receipt, operation, pid),
+            "retryWindowsCallDiagnostics": {
+                "scope": "same-writer-retry-summary;not-called-is-reported-only;no-sleep-confirmation",
+                "outcomes": retry_outcomes, "invalidRows": retry_invalid, "unverifiedRows": retry_unverified,
+                "conflictingSequences": retry_conflicts, "recent": recent_retry_summaries[::-1]},
             "buildComparison": build,
             "writer": {"pid": pid, "creation100ns": str(birth)}, "counts": counts,
             "timedWakeRows": sum(map(len, wakes.values())), "findings": findings,
             "lateJournalCorrelations": late_journal,
             "longScreenOffSessions": verified_long_sessions, "auxiliaryPowerReport": auxiliary_report,
+            "windowsPairCreationSummary": pair_summary,
+            "candidateEpisodeScreening": candidate_episode_screening(build, pair_summary),
+            "longScreenOffWindowsCorrelation": screen_off_windows_correlation(kernel_history, long_session_rows, birth),
             "status": ("CANDIDATE_CONFLICT" if findings else
                        "LATE_JOURNAL_CORRELATION" if late_journal else "NO_CONFLICT_ESTABLISHED"),
             "claims": {"installedBuildProven": False, "windowsEventCorroborated": False,
@@ -701,9 +1178,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip", type=Path, help="original YMCC diagnostic log ZIP")
     parser.add_argument("--candidate-package", type=Path, help="compare export disk hash and running marker with this packaged EXE")
+    parser.add_argument("--candidate-receipt", type=Path, help="require the package to match the supplied local TestExport verification receipt")
     args = parser.parse_args()
     try:
-        print(json.dumps(audit(args.zip, candidate_path=args.candidate_package), indent=2))
+        print(json.dumps(audit(args.zip, candidate_path=args.candidate_package, candidate_receipt_path=args.candidate_receipt), indent=2))
     except (OSError, BadZipFile, ValueError, RuntimeError, RecursionError) as error:
         parser.exit(2, f"sleep field audit: {error}\n")
 

@@ -538,7 +538,11 @@ int main(int argc, char** argv) {
             auto document = globalDocument(id, enabled, "elite", "racing");
             auto& modes = document["extensions"]["bootModes"];
             modes["revision"] = 9;
-            modes["preparation"] = {{"schema",1},{"mode",id},{"enabled",enabled},{"revision",7},{"observedBoot",nullptr}};
+            json steps = json::object();
+            for (const auto* step : {"legacyMouse", "windows", "steam", "audioStartup", "frameStartup"})
+                steps[step] = {{"state", std::string_view(id) == "global" && std::string_view(step) != "steam" ? "skipped" : "waiting"}};
+            modes["preparation"] = {{"schema",1},{"mode",id},{"enabled",enabled},{"revision",7},{"observedBoot",nullptr},
+                {"status","preparing"},{"steps",steps}};
             const auto prepared = ymcc::initializeBootModeInputStartup(document, "valid-preparation", "windows-boot-2");
             expect(prepared["extensions"]["bootModes"] == modes);
             for (const auto& wrong : std::vector<json>{nullptr, json{{"schema",1}},

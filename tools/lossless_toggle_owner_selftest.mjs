@@ -39,20 +39,28 @@ try{
  }
  const native=path.join(out,'native');fs.mkdirSync(native,{recursive:true});
  const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
- // Consume exactly the six real registrations, preserving adjacent parallel IPC modules.
+ const {cppBlock}=await import('./ymcc_sim/global/decky-update-recovery/native-source-admission.mjs');
+ // Consume the six registrations and their actual queue-time owners.
  const entries=['detect','watch','ensureRunning','getState','ensureScaling','resetFailed'].map(name=>{
    const begin=main.indexOf('    ipc_on("lossless.'+name+'",');
-   const end=main.indexOf('\n    });',begin);
-   assert(begin>=0&&end>begin,'Native Lossless registration required: '+name);
-   return main.slice(begin,end+8);
+   assert(begin>=0,'Native Lossless registration required: '+name);
+   const end=cppBlock(main,main.indexOf('{',begin),name).end;
+   assert.equal(main.slice(end,end+2),');');
+   return main.slice(begin,end+2);
  });
  const entry=entries.join('\n');
- const {cppBlock}=await import('./ymcc_sim/global/decky-update-recovery/native-source-admission.mjs');
- const admissionHelpers=['static void captureLosslessControlAdmission(', 'static bool admitLosslessControl('].map(anchor=>{
-   const begin=main.indexOf(anchor);if(begin<0)return '';
+ const admissionHelpers=['static json runLosslessLaunch(', 'static json runLosslessReset(', 'static json runLosslessScale(',
+  'static IpcFn bindLosslessControl(const std::string& cmd) {','static IpcFn bindLosslessRuntimeRead(bool detect) {'].map(anchor=>{
+   const begin=main.indexOf(anchor);assert(begin>=0,anchor);
    return main.slice(begin,cppBlock(main,main.indexOf('{',begin),anchor).end);
  }).join('\n');
- const receiver=main.split(/\r?\n/).find(line=>line.trim()==='captureLosslessControlAdmission(cmd,args);')??'';
+ const bindLine='fn=ipc_withIsolationGuard(cmd,bindLosslessControl(cmd));';
+ const resetArm=main.indexOf('if(cmd=="lossless.resetFailed"){');
+ const resetBind=main.indexOf(bindLine,resetArm),resetQueue=main.indexOf('QueueUserWorkItem(callback,work,WT_EXECUTEDEFAULT)',resetArm);
+ const poolArm=main.indexOf('if(cmd=="lossless.ensureRunning"||cmd=="lossless.ensureScaling"){');
+ const poolBind=main.indexOf(bindLine,poolArm),workCapture=main.indexOf('fn = std::move(fn)',poolArm);
+ assert(resetArm>=0&&resetBind>resetArm&&resetBind<resetQueue&&main.slice(resetBind,resetQueue).includes('std::move(fn)'));
+ assert(poolArm>=0&&poolBind>poolArm&&poolBind<workCapture&&workCapture<main.indexOf('poolSubmit(std::move(work))',workCapture));
  assert(main.includes('#include "lossless_launch.h"'));
  assert(main.includes('if (cmd == "lossless.watch") return false;'));
  assert(main.includes('if (cmd == "lossless.ensureRunning" || cmd == "lossless.getState" || cmd == "lossless.ensureScaling" || cmd == "lossless.detect" || cmd == "lossless.resetFailed") return true;'));
@@ -68,6 +76,7 @@ try{
 #include "json/json.hpp"
 #include "decky_sidebar_diagnostics.h"
 using json=nlohmann::json;
+using IpcFn=std::function<json(const json&)>;
 static std::atomic<bool> g_exitRequested{false};
 static ymcc::sleeppower::SharedPowerV1 nativePower{};
 [[maybe_unused]] static unsigned long long currentPowerGeneration(){return nativePower.generation;}
@@ -83,16 +92,16 @@ static void ipc_emit(const char*,const json&){}
 static std::vector<std::pair<std::string,json>> diagnostics;
 static void deckySidebarDiagnostic(const char* event,const json& detail,bool){diagnostics.emplace_back(event,ymcc::deckydiag::record(event,detail));}
 `+admissionHelpers+`
-static json received([[maybe_unused]] const std::string& cmd,json args){
-`+receiver+`
- return args;
-}
-static std::map<std::string,std::function<json(const json&)>> handlers,workers;
-template<class F>static void ipc_on(const char* name,F f){workers[name]=f;handlers[name]=[name,f](const json& args){return f(received(name,args));};}
+static std::map<std::string,IpcFn> handlers;
+template<class F>static void ipc_on(const char* name,F f){handlers[name]=f;}
 static void install(){
 `+entry+`}
 int main(){
  install();if(handlers.size()!=6)return 1;
+ for(const auto* name:{"lossless.ensureRunning","lossless.ensureScaling","lossless.resetFailed"})
+  handlers[name]=[name](const json& args){return bindLosslessControl(name)(args);};
+ for(const auto* name:{"lossless.detect","lossless.getState"})
+  handlers[name]=[name](const json& args){return bindLosslessRuntimeRead(std::string_view(name)=="lossless.detect")(args);};
  const auto telemetry=ymcc::deckydiag::frontendRecord(json{{"event","lossless-action-finished"},{"completed",true},{"applied",false},{"pending",true},{"ok",false},{"stage","partial"},{"rawStatus","private"}});
  const auto retained=ymcc::deckydiag::record("lossless-action-finished",telemetry);
  if(retained.at("completed")!=true||retained.at("applied")!=false||retained.at("pending")!=true||retained.contains("rawStatus"))return 11;
@@ -134,15 +143,17 @@ int main(){
   for(unsigned edge=0;edge<4;++edge){
    nativePower.generation=40;nativePower.flags=3;nativePower.suspendSerial=7;nativePower.observedNotificationSequence=9;nativePower.publicationRevision=20;
    if(edge==3)nativePower.flags=7;
-   auto posted=received(commands[i],safeArgs[i]);
+   const auto queued=bindLosslessControl(commands[i]);
    if(edge==0)++nativePower.generation;
    if(edge==1)++nativePower.suspendSerial;
    if(edge==2)++nativePower.observedNotificationSequence;
    nativePower.flags=3;++nativePower.publicationRevision;
-   check(edge==0?"generation":edge==1?"suspend-serial":edge==2?"notification-sequence":"pending-at-receipt",workers.at(commands[i])(posted),denied[i]);
+   check(edge==0?"generation":edge==1?"suspend-serial":edge==2?"notification-sequence":"pending-at-receipt",queued(safeArgs[i]),denied[i]);
   }
-  auto fresh=received(commands[i],safeArgs[i]);++nativePower.publicationRevision;
-  check("fresh-with-metadata-update",workers.at(commands[i])(fresh),entered[i]);
+  const auto revoked=bindLosslessControl(commands[i]);g_sharedPowerRevocations.revoke();
+  check("same-snapshot-revocation",revoked(safeArgs[i]),denied[i]);
+  const auto fresh=bindLosslessControl(commands[i]);++nativePower.publicationRevision;
+  check("fresh-with-metadata-update",fresh(safeArgs[i]),entered[i]);
  }
  nativePower={};
  if(!powerPassed)return 30;
@@ -172,10 +183,12 @@ int main(){
 }
 `);
  const q=value=>'"'+value.replaceAll('/','\\')+'"';
- const build=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+
+ const offline=process.env.YMCC_OFFLINE_CL;
+ if(offline)assert(path.isAbsolute(offline)&&fs.existsSync(offline),'Invalid explicit offline compiler');
+ const build=(offline?'@echo off\r\n':calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat'))+
   'cl /nologo /std:c++17 /EHsc /utf-8 /O1 /I'+q(path.join(root,'native'))+' '+q(path.join(root,'tools/lossless_launch_selftest.cpp'))+' /Fe'+q(path.join(native,'contract.exe'))+' /Fo'+q(path.join(native,'contract.obj'))+' /link user32.lib\r\nif errorlevel 1 exit /b 1\r\n'+
   'cl /nologo /std:c++20 /EHsc /utf-8 /O1 /I'+q(path.join(root,'native'))+' /I'+q(path.join(root,'deps'))+' /I'+q(path.join(root,'deps/json'))+' '+q(consumer)+' /Fe'+q(path.join(native,'entry.exe'))+' /Fo'+q(path.join(native,'entry.obj'))+' /link user32.lib shell32.lib advapi32.lib\r\nif errorlevel 1 exit /b 1\r\n';
- fs.writeFileSync(path.join(native,'build.cmd'),build);
+ fs.writeFileSync(path.join(native,'build.cmd'),offline?build.replace(/^cl /gm,q(offline)+' '):build);
  const compile=spawnSync('cmd.exe',['/d','/c',path.join(native,'build.cmd')],{cwd:native,encoding:'utf8',windowsHide:true,timeout:20000});
  fs.writeFileSync(path.join(native,'build.log'),(compile.stdout||'')+(compile.stderr||''));assert.equal(compile.status,0,'Native consumer compile failed');
  const inert=path.join(native,'inert/LosslessScaling.exe');fs.mkdirSync(path.dirname(inert),{recursive:true});fs.writeFileSync(inert,'Inert file for injected creator; never executed.');

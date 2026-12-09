@@ -19,7 +19,11 @@ export function createHudLayoutLane(deps: {
         // A newer frame in flight therefore needs ONE latest-sequence resubmission.
         if (seq !== deps.sequence() || sentRevision !== revision) { confirmed = ''; pending ??= shape; }
         else confirmed = key(shape);
-      } catch (error) { disposed = true; pending = null; deps.failure(error); }
+      } catch (error) {
+        // In-flight rejection may arrive after pagehide/owner disposal.
+        if (disposed) return;
+        disposed = true; pending = null; deps.failure(error);
+      }
     }
   }
   function flush(): Promise<void> {

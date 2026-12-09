@@ -62,7 +62,7 @@ MUTATIONS=[
  ('ticket-source','ticket->source == g_msiMainSourceRevision.load(std::memory_order_acquire)','true','changed source retained ticket'),
  ('refocus-user-choice','if (g_focusSession.lightForegroundAcquired) return focusMainWindowIsForeground();','if (g_focusSession.lightForegroundAcquired) return true;','acquired focus stole user choice'),
  ('return-identity','created != target.processCreated','false','reused process received return focus'),
- ('light-wrapper','if (!lightNoGame) queueSummonGameRegistration(target, generation);','queueSummonGameRegistration(target, generation);','light summon queued registration'),
+ ('light-wrapper','if (!lightNoGame) queueSummonGameRegistration(target, generation, recognitionPower);','queueSummonGameRegistration(target, generation, recognitionPower);','light summon queued registration'),
  ('late-ready',('&& focusLightMayRefocus(GetTickCount64()) &&','if (!focusLightMayRefocus(GetTickCount64())) return false;'),('&& true &&','if (false) return false;'),'late Ready stole user choice'),
  ('stale-registration','if (g_summonRegistrationGeneration.load(std::memory_order_acquire) != summonGeneration ||\n                g_exitRequested.load(std::memory_order_acquire)) return result;',
   'if (g_exitRequested.load(std::memory_order_acquire)) return result;','stale worker wrote whitelist'),

@@ -6,8 +6,10 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 const ruleEditOnly=process.argv.includes('--game-rule-edit-only');
-const rulesOnly=ruleEditOnly||process.argv.includes('--game-rules-only');
+const summonOnly=process.argv.includes('--summon-registration-power');
+const rulesOnly=ruleEditOnly||summonOnly||process.argv.includes('--game-rules-only');
 const startupOnly=process.argv.includes('--startup-config-only');
 if(rulesOnly&&startupOnly)throw Error('Choose only one native configuration scope');
 if(process.env.YMCC_GAME_RULES_SOURCE&&!rulesOnly)throw Error('YMCC_GAME_RULES_SOURCE requires --game-rules-only');
@@ -841,6 +843,22 @@ if(coreMode&&!startupOnly){
 }
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const pin=file=>({path:fs.realpathSync(file),bytes:fs.statSync(file).size,sha256:digest(fs.readFileSync(file))});
+if(summonOnly){
+ const testSource=fs.readFileSync(path.join(root,'tools/fixtures/summon_registration_power.cpp.in'),'utf8');
+ const actual=['FocusTargetSnapshot','SummonRegistrationReceipt'].map(name=>extract(source,name,'struct').code);
+ for(const name of ['nativeSummonPowerScope','summonRegistrationCurrent','nativeAutoRegisterSummonGame','queueSummonGameRegistration'])actual.push(extract(source,name).code);
+ const start=source.indexOf('    case WM_GAMEPAD_SUMMON_REGISTER: {');
+ const end=source.indexOf('    case WM_GAMEPAD_SERIAL_EVENT: {',start);
+ if(start<0||end<=start)throw Error('Missing summon result dispatch');
+ actual.push('static LRESULT dispatchSummon(LPARAM l) { switch (WM_GAMEPAD_SUMMON_REGISTER) {\n'+source.slice(start,end)+'} return 0; }');
+ const replace=(text,from,to)=>{if(text.split(from).length!==2)throw Error('Non-unique summon fixture anchor: '+from);return text.replace(from,()=>to);};
+ cpp=replace(cpp,'#include <windows.h>','#include <windows.h>\n#include "sleep_power_revocation.h"\n#include <psapi.h>');
+ cpp=replace(cpp,'static void ipc_emit(const char*,const json&){++ruleEvents;}','static std::vector<std::pair<std::string,json>> summonEvents;\nstatic void ipc_emit(const char* name,const json& value){++ruleEvents;summonEvents.emplace_back(name,value);}');
+ const ownerStart=cpp.indexOf('int main(int argc,char** argv)');
+ if(ownerStart<0)throw Error('Missing game-rule fixture entry');
+ cpp=cpp.slice(0,ownerStart)+replace(testSource,'// ACTUAL_SUMMON_REGISTRATION',actual.join('\n'));
+ writeArtifact('summon-closure.json',JSON.stringify({production:actual.map(code=>digest(code)),fixture:digest(testSource),revocation:pin(path.join(root,'native/sleep_power_revocation.h'))},null,2));
+}
 const file=path.join(out,'native-settings-current.cpp');writeArtifact('native-settings-current.cpp',cpp);
 const rulesClosure=rulesOnly?[
  ['W2U overloads',utf8Functions],['U2W',pathWire],['name matching helpers',ruleNames],['game-rule globals',rulesPrefix],

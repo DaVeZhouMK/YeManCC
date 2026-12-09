@@ -40,7 +40,7 @@ if(selectedCase==='recording-start-feedback'){
    await entry.waitFor();await ensureUiRecording(false);
    await page.evaluate(outcome=>{
     const p=window.__editorPreview;p.recordingCues=[];p.recordingRequests=[];
-    p.recordingPort=async active=>{
+    p.recordingPort=async (active,session)=>{
      p.recordingRequests.push(active);
      if(active){
       await new Promise(resolve=>p.releaseRecording=resolve);
@@ -48,7 +48,7 @@ if(selectedCase==='recording-start-feedback'){
       if(outcome==='refused')return {ok:false,active:false,reason:'fixture recorder busy'};
      }
      p.recording=active;
-     return {ok:true,active,reason:'fixture accepted',suppression:{requested:false,pending:false,applied:false,failed:true}};
+     return {ok:true,active,session,reason:'fixture accepted',suppression:{requested:false,pending:false,applied:false,failed:true}};
     };
    },outcome);
    await entry.evaluate(el=>el.addEventListener('click',event=>{window.__editorPreview.startClickTrusted=event.isTrusted;},{once:true}));

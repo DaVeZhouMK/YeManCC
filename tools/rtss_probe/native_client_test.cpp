@@ -69,7 +69,28 @@ static bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& 
     return false;
 }
 #endif
+// Fixture-only snapshot boundary: run alongside the user's real RTSS. Keep
+// all owned instances (including a different fixture path) visible to the
+// production census, but never use the installed RTSS as a mutation target.
+static bool privateRtssInventory=false;
+static BOOL probeProcessNext(HANDLE snapshot,LPPROCESSENTRY32W entry){
+    while(Process32NextW(snapshot,entry)){
+        if(!privateRtssInventory||_wcsicmp(entry->szExeFile,L"RTSS.exe")||
+           sameFinalPath(fspath::path(processImagePath(entry->th32ProcessID)).parent_path().parent_path().wstring(),exe_dir()))return TRUE;
+    }
+    return FALSE;
+}
+static BOOL probeProcessFirst(HANDLE snapshot,LPPROCESSENTRY32W entry){
+    if(!Process32FirstW(snapshot,entry))return FALSE;
+    if(!privateRtssInventory||_wcsicmp(entry->szExeFile,L"RTSS.exe")||
+       sameFinalPath(fspath::path(processImagePath(entry->th32ProcessID)).parent_path().parent_path().wstring(),exe_dir()))return TRUE;
+    return probeProcessNext(snapshot,entry);
+}
+#define Process32FirstW probeProcessFirst
+#define Process32NextW probeProcessNext
 #include "../../native/rtss_client.h"
+#undef Process32FirstW
+#undef Process32NextW
 static bool ownedProbeHost(const std::wstring& dir){return sameFinalPath(dir,(fspath::path(exe_dir())/L"host").wstring());}
 struct ProbePowerOwner {
     ymcc::sleeppower::SharedPowerV1 value;
@@ -123,6 +144,140 @@ static void verifyProfileReload(const std::wstring& root){
 }
 int wmain(int argc,wchar_t**argv){
  try {
+    if(argc==4&&!std::wcscmp(argv[1],L"--prepare-only")){
+        const std::wstring root=argv[2], assets=argv[3];
+        require(ownedProbeHost(root),"offline preparation uses only its private fixture");
+        privateRtssInventory=true;
+    // A clean RTSS install has no YMCC plugin, overlays or even Profiles.
+    // Validate the production preparation function on a private fixture only.
+    const auto fresh = fspath::path(root).parent_path() /
+        (L"fresh-install-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    fspath::create_directories(fresh / L"Plugins/Client");
+    write(fresh / L"RTSS.exe", "installation marker, never launched");
+    write(fresh / L"Plugins/Client/OverlayEditor.dll", "official plugin marker, never loaded");
+    const auto retainedSource = exe_dir() + L"\\YMCCOverlayBridge.dll";
+    const auto retainedHash = sha256File(retainedSource);
+    const auto deployed = fresh / L"Plugins/Client/YMCCOverlayBridge.dll";
+    require(!file_exists(deployed.wstring()) && !fspath::exists(fresh / L"Profiles"), "fresh install initially has no bridge or profiles");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"], "first startup installs missing bridge and config");
+    require(file_exists(deployed.wstring()) && sha256File(deployed.wstring()) == retainedHash, "installed bridge equals retained YMCC source");
+    require(sha256File(retainedSource) == retainedHash, "automatic installation keeps source DLL beside YMCC");
+    const auto freshConfig = fresh / L"Profiles/Config";
+    require(GetPrivateProfileIntW(L"Plugins", L"YMCCOverlayBridge.dll", 0, freshConfig.c_str()) == 1 &&
+        GetPrivateProfileIntW(L"Plugins", L"OverlayEditor.dll", 0, freshConfig.c_str()) == 1, "first startup enables both RTSS plugins");
+    for(const auto* name : {L"YeManOBS-W-1.ovl", L"YeManOBS-L-1.ovl", L"YeManOBS-JJ-1.ovl", L"Empty.ovl"}) {
+        require(sha256File((fresh / L"Plugins/Client/Overlays" / name).wstring()) ==
+            sha256File((fspath::path(assets) / L"RTSS-Overlays" / name).wstring()), "first startup supplies complete shipped template");
+    }
+    const auto custom = fresh / L"Plugins/Client/Overlays/YeManOBS-W-1.ovl";
+    write(custom, "[General]\r\nLayers=1\r\n[Layer0]\r\nText=user-customized\r\n");
+    write(fresh / L"Plugins/Client/OverlayEditor.cfg", "[Settings]\r\nLayout=user-custom.ovl\r\nSMART=0\r\n");
+    write(fresh / L"Profiles/Global", "[Framerate]\r\nLimit=144\r\n[OSD]\r\nZoomRatio=3\r\n");
+    WritePrivateProfileStringW(L"Plugins", L"HotkeyHandler.dll", L"0", freshConfig.c_str());
+    WritePrivateProfileStringW(L"Other", L"Keep", L"7", freshConfig.c_str());
+    const auto customHash = sha256File(custom.wstring());
+    const auto layoutHash = sha256File((fresh / L"Plugins/Client/OverlayEditor.cfg").wstring());
+    const auto globalHash = sha256File((fresh / L"Profiles/Global").wstring());
+    const auto dllTime = fspath::last_write_time(deployed);
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"], "repeat startup preparation is safe");
+    require(fspath::last_write_time(deployed) == dllTime, "identical plugin is not replaced on repeat startup");
+    require(sha256File(custom.wstring()) == customHash, "automatic installation preserves customized template");
+    require(sha256File((fresh / L"Plugins/Client/OverlayEditor.cfg").wstring()) == layoutHash &&
+        sha256File((fresh / L"Profiles/Global").wstring()) == globalHash, "startup preserves Layout FPS zoom and editor settings");
+    require(GetPrivateProfileIntW(L"Plugins", L"HotkeyHandler.dll", -1, freshConfig.c_str()) == 0 &&
+        GetPrivateProfileIntW(L"Other", L"Keep", 0, freshConfig.c_str()) == 7, "plugin enabling preserves unrelated configuration");
+    require(fspath::remove(deployed), "simulate deleted plugin only in private fixture");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"] && file_exists(deployed.wstring()), "subsequent YMCC startup repairs deleted bridge");
+    const auto sourceBackup=retainedSource+L".probe-backup";
+    fspath::rename(retainedSource,sourceBackup);
+    const auto noSourceInstall=probePrepareOverlay(fresh.wstring(),assets);
+    fspath::rename(sourceBackup,retainedSource);
+    require(!noSourceInstall["ok"] && noSourceInstall["errorCode"] == "RTSS_BRIDGE_SOURCE_MISSING", "missing source still fails real installation");
+    write(deployed, "old offline bridge contents");
+    require(probePrepareOverlay(fresh.wstring(), assets)["ok"] && sha256File(deployed.wstring()) == retainedHash, "offline preparation updates a different bridge from retained source");
+    HANDLE lockedPlugin = CreateFileW(deployed.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(lockedPlugin != INVALID_HANDLE_VALUE, "private offline DLL lock established");
+    write(retainedSource, retainedHash + "locked-install-trailer");
+    const auto lockedInstall = probePrepareOverlay(fresh.wstring(), assets);
+    CloseHandle(lockedPlugin);
+    write(retainedSource, retainedHash);
+    require(!lockedInstall["ok"] && lockedInstall["errorCode"] == "RTSS_BRIDGE_INSTALL_FAILED" && lockedInstall.contains("path") && lockedInstall.value("win32Error", 0) != 0, "unavailable bridge keeps actual installation error code and target path");
+        return 0;
+    }
+    if(argc==4&&!std::wcscmp(argv[1],L"--upgrade-only")){
+        using ymcc::sleeppower::remote::KernelHandle;
+        const std::wstring root=argv[2], assets=argv[3];
+        require(ownedProbeHost(root),"upgrade probe operates on its private RTSS only");
+        privateRtssInventory=true;
+        const auto dir=fspath::path(root), image=dir/L"RTSS.exe";
+        const auto source=fspath::path(exe_dir())/L"YMCCOverlayBridge.dll";
+        const auto client=dir/L"Plugins/Client";
+        const auto destination=client/L"YMCCOverlayBridge.dll";
+        const auto config=dir/L"Profiles/Config", global=dir/L"Profiles/Global", layout=client/L"OverlayEditor.cfg";
+        const auto bytes=sha256File(source.wstring());
+        require(!bytes.empty(),"release bridge source available");
+        write(destination,"old DLL after interrupted upgrade");
+        const auto old=sha256File(destination.wstring());
+        write(global,"[Framerate]\r\nLimit=89\r\n[OSD]\r\nEnableOSD=1\r\n");
+        write(layout,"[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n");
+        write(config,"[Shared]\r\nFlags=00000001\r\n[Plugins]\r\nYMCCOverlayBridge.dll=0\r\n");
+        const auto unchanged=[&]{return sha256File(global.wstring())=="[Framerate]\r\nLimit=89\r\n[OSD]\r\nEnableOSD=1\r\n"&&
+            sha256File(layout.wstring())=="[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n"&&GetPrivateProfileIntW(L"Shared",L"Flags",0,config.c_str())==1;};
+        const auto current=[]{return true;};
+        struct Owned {
+            KernelHandle process;
+            bool authorized=false;
+            ~Owned(){if(authorized&&process&&WaitForSingleObject(process.get(),0)==WAIT_TIMEOUT){TerminateProcess(process.get(),ERROR_CANCELLED);WaitForSingleObject(process.get(),1000);}}
+        } owned;
+        const auto other=dir.parent_path()/L"other-host";
+        fspath::create_directory(other);
+        fspath::copy_file(image,other/L"RTSS.exe",fspath::copy_options::overwrite_existing);
+        for(const bool foreign:{true,false}){
+            const auto path=foreign?other/L"RTSS.exe":image;
+            STARTUPINFOW startup{sizeof startup}; PROCESS_INFORMATION child{};
+            require(CreateProcessW(path.c_str(),nullptr,nullptr,nullptr,FALSE,CREATE_SUSPENDED,nullptr,path.parent_path().c_str(),&startup,&child)!=FALSE,
+                "owned process exists without a bridge endpoint");
+            owned.process.reset(child.hProcess);owned.authorized=true;
+            KernelHandle mainThread(child.hThread);
+            const auto reply=probePrepareOverlay(root,assets);
+            if(foreign)require(!reply.value("ok",true)&&reply.value("errorCode","")==std::string("RTSS_START_HOST_UNCONFIRMED"),"unrelated owned fixture install is not adopted");
+            else {
+                require(reply.value("bridgeMaintenanceDeferred",false)&&reply.value("bridgeState","")==std::string("awaiting_restart"),"matching process with no endpoint defers upgrade");
+                const auto already=nativeRtssStart(root,current);
+                require(already.value("alreadyRunning",false)&&!already.value("launchDispatched",false),"already running is not a new upgraded launch");
+            }
+            require(sha256File(destination.wstring())==old&&WaitForSingleObject(owned.process.get(),0)==WAIT_TIMEOUT&&unchanged(),"no live mutation or termination in either case");
+            require(TerminateProcess(owned.process.get(),0)&&WaitForSingleObject(owned.process.get(),1000)==WAIT_OBJECT_0,"release the probe's own never-resumed child");
+            owned.process.reset();
+        }
+        const auto retired=nativeRtssStart(root,current,[]{return false;});
+        require(retired.value("errorCode","")==std::string("RTSS_LOGON_TASK_RETIRED")&&sha256File(destination.wstring())==old,"disabled logon owner never updates or starts RTSS");
+        KernelHandle pinned(CreateFileW(destination.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+        require(!!pinned,"hold a real OS handle blocking plugin replacement");
+        const auto locked=nativeRtssStart(root,current);
+        require(!locked.value("ok",true)&&locked.value("errorCode","")==std::string("RTSS_BRIDGE_INSTALL_FAILED")&&
+            !locked.value("launchDispatched",false)&&sha256File(destination.wstring())==old&&unchanged(),"cold launch refuses a failed replacement and preserves the previous file");
+        pinned.reset();
+        const auto started=nativeRtssStart(root,current,current);
+        require(started.value("ok",false)&&started.value("launchDispatched",false),"logon path retries the same Native provisioning and starts a fresh host");
+        const auto pid=started.at("pid").get<DWORD>();
+        owned.authorized=false;
+        owned.process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE|PROCESS_TERMINATE,FALSE,pid));
+        ymcc::sleeppower::remote::ProcessIdentityV1 identity;
+        wchar_t path[1024]{};DWORD length=static_cast<DWORD>(std::size(path));
+        require(owned.process&&ymcc::sleeppower::remote::processIdentity(owned.process.get(),identity)&&identity.pid==pid&&
+            started.at("processCreated")==std::to_string(identity.birth100ns)&&QueryFullProcessImageNameW(owned.process.get(),0,path,&length)&&
+            sameFinalPath(std::wstring(path,length),image.wstring()),"hold exact fixture startup instance");
+        owned.authorized=true;
+        require(sha256File(destination.wstring())==bytes&&GetPrivateProfileIntW(L"Plugins",L"YMCCOverlayBridge.dll",0,config.c_str())==1&&
+            GetPrivateProfileIntW(L"Plugins",L"OverlayEditor.dll",0,config.c_str())==1&&unchanged(),"only bridge files and two plugin switches change during cold upgrade");
+        wchar_t eventName[80]{};swprintf_s(eventName,L"Local\\YMCC.RtssProbe.%lu",pid);
+        KernelHandle stop;
+        for(int i=0;i<150&&!stop;++i){stop.reset(OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName));if(!stop)Sleep(20);}
+        require(!!stop,"new private host loaded and started the replacement DLL");
+        require(SetEvent(stop.get())&&WaitForSingleObject(owned.process.get(),3000)==WAIT_OBJECT_0,"new private host exits normally");
+        std::cout<<"RTSS_NATIVE_BRIDGE_UPGRADE_OK\n";return 0;
+    }
     if(argc==3&&!std::wcscmp(argv[1],L"--osd-gates-only")){
         const std::wstring root=argv[2];
         require(sameFinalPath(fspath::path(root).parent_path().wstring(),exe_dir()),"OSD gates probe requires its own fixture beside the client");
@@ -231,6 +386,8 @@ int wmain(int argc,wchar_t**argv){
     }
     if(argc!=3)return 2;
     const std::wstring root=argv[1],assets=argv[2];
+    require(ownedProbeHost(root),"cross-process probe operates on its private RTSS only");
+    privateRtssInventory=true;
     // Exercise the real "deployed after RTSS started" failure without touching
     // the installed RTSS or restarting any process. Disk configuration must
     // never count as a successful live load or persist the requested Layout.
@@ -255,47 +412,9 @@ int wmain(int argc,wchar_t**argv){
     require(!missing["ok"] && missing["bridgeState"] == "enabled_not_loaded" && missing["bridgeInstalled"] && missing["bridgeEnabled"], "enabled on disk is not loaded in running RTSS");
     require(missing["errorCode"] == "RTSS_BRIDGE_UNAVAILABLE", "structured bridge readiness error");
     require(sha256File(unloadedLayout.wstring()) == beforeUnavailable, "unavailable bridge does not persist requested layout");
-    // A clean RTSS install has no YMCC plugin, overlays or even Profiles.
-    // Validate the production preparation function on a private fixture only.
-    const auto fresh = fspath::path(root).parent_path() /
-        (L"fresh-install-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-    fspath::create_directories(fresh / L"Plugins/Client");
-    write(fresh / L"RTSS.exe", "installation marker, never launched");
-    write(fresh / L"Plugins/Client/OverlayEditor.dll", "official plugin marker, never loaded");
-    const auto retainedSource = exe_dir() + L"\\YMCCOverlayBridge.dll";
-    const auto retainedHash = sha256File(retainedSource);
-    const auto deployed = fresh / L"Plugins/Client/YMCCOverlayBridge.dll";
-    require(!file_exists(deployed.wstring()) && !fspath::exists(fresh / L"Profiles"), "fresh install initially has no bridge or profiles");
-    require(probePrepareOverlay(fresh.wstring(), assets)["ok"], "first startup installs missing bridge and config");
-    require(file_exists(deployed.wstring()) && sha256File(deployed.wstring()) == retainedHash, "installed bridge equals retained YMCC source");
-    require(sha256File(retainedSource) == retainedHash, "automatic installation keeps source DLL beside YMCC");
-    const auto freshConfig = fresh / L"Profiles/Config";
-    require(GetPrivateProfileIntW(L"Plugins", L"YMCCOverlayBridge.dll", 0, freshConfig.c_str()) == 1 &&
-        GetPrivateProfileIntW(L"Plugins", L"OverlayEditor.dll", 0, freshConfig.c_str()) == 1, "first startup enables both RTSS plugins");
-    for(const auto* name : {L"YeManOBS-W-1.ovl", L"YeManOBS-L-1.ovl", L"YeManOBS-JJ-1.ovl", L"Empty.ovl"}) {
-        require(sha256File((fresh / L"Plugins/Client/Overlays" / name).wstring()) ==
-            sha256File((fspath::path(assets) / L"RTSS-Overlays" / name).wstring()), "first startup supplies complete shipped template");
-    }
-    const auto custom = fresh / L"Plugins/Client/Overlays/YeManOBS-W-1.ovl";
-    write(custom, "[General]\r\nLayers=1\r\n[Layer0]\r\nText=user-customized\r\n");
-    write(fresh / L"Plugins/Client/OverlayEditor.cfg", "[Settings]\r\nLayout=user-custom.ovl\r\nSMART=0\r\n");
-    write(fresh / L"Profiles/Global", "[Framerate]\r\nLimit=144\r\n[OSD]\r\nZoomRatio=3\r\n");
-    WritePrivateProfileStringW(L"Plugins", L"HotkeyHandler.dll", L"0", freshConfig.c_str());
-    WritePrivateProfileStringW(L"Other", L"Keep", L"7", freshConfig.c_str());
-    const auto customHash = sha256File(custom.wstring());
-    const auto layoutHash = sha256File((fresh / L"Plugins/Client/OverlayEditor.cfg").wstring());
-    const auto globalHash = sha256File((fresh / L"Profiles/Global").wstring());
-    const auto dllTime = fspath::last_write_time(deployed);
-    require(probePrepareOverlay(fresh.wstring(), assets)["ok"], "repeat startup preparation is safe");
-    require(fspath::last_write_time(deployed) == dllTime, "identical plugin is not replaced on repeat startup");
-    require(sha256File(custom.wstring()) == customHash, "automatic installation preserves customized template");
-    require(sha256File((fresh / L"Plugins/Client/OverlayEditor.cfg").wstring()) == layoutHash &&
-        sha256File((fresh / L"Profiles/Global").wstring()) == globalHash, "startup preserves Layout FPS zoom and editor settings");
-    require(GetPrivateProfileIntW(L"Plugins", L"HotkeyHandler.dll", -1, freshConfig.c_str()) == 0 &&
-        GetPrivateProfileIntW(L"Other", L"Keep", 0, freshConfig.c_str()) == 7, "plugin enabling preserves unrelated configuration");
-    require(fspath::remove(deployed), "simulate deleted plugin only in private fixture");
-    require(probePrepareOverlay(fresh.wstring(), assets)["ok"] && file_exists(deployed.wstring()), "subsequent YMCC startup repairs deleted bridge");
-    require(probePrepareOverlay(root,assets)["ok"],"prepare plugin and four missing templates");
+    const auto retainedSource=(fspath::path(exe_dir())/L"YMCCOverlayBridge.dll").wstring();
+    const auto retainedHash=sha256File(retainedSource);
+    require(probePrepareOverlay(root,assets)["ok"],"compatible running host is ready for templates");
     // Regression: file equality is NOT wire compatibility. Append a harmless
     // trailer to the retained source while the unmodified deployed DLL remains
     // loaded by our private mock RTSS. The old replacement path must fail, but
@@ -319,11 +438,9 @@ int wmain(int argc,wchar_t**argv){
     const auto sourceBackup = retainedSource + L".probe-backup";
     fspath::rename(retainedSource, sourceBackup);
     livePrepare = probePrepareOverlay(root, assets);
-    const auto noSourceInstall = probePrepareOverlay(fresh.wstring(), assets);
     fspath::rename(sourceBackup, retainedSource);
     write(retainedSource, retainedHash);
     require(livePrepare["ok"], "missing maintenance source does not disable a compatible loaded bridge");
-    require(!noSourceInstall["ok"] && noSourceInstall["errorCode"] == "RTSS_BRIDGE_SOURCE_MISSING", "missing source still fails real installation");
     const auto incompatibleMarker = fspath::path(root) / L"mock-incompatible-bridge";
     write(incompatibleMarker, "1");
     livePrepare = probePrepareOverlay(root, assets);
@@ -338,15 +455,6 @@ int wmain(int argc,wchar_t**argv){
     require(!livePrepare["ok"] && livePrepare["errorCode"] == "RTSS_BRIDGE_UNRESPONSIVE" && pingElapsed < 1500, "unresponsive handshake returns promptly instead of blocking switch");
     Sleep(1000);
     require(probePrepareOverlay(root, assets)["ok"] && probeLoadOverlay(root, "Empty.ovl")["ok"], "switch recovers after handshake timeout without restarting RTSS");
-    write(deployed, "old offline bridge contents");
-    require(probePrepareOverlay(fresh.wstring(), assets)["ok"] && sha256File(deployed.wstring()) == retainedHash, "offline preparation updates a different bridge from retained source");
-    HANDLE lockedPlugin = CreateFileW(deployed.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    require(lockedPlugin != INVALID_HANDLE_VALUE, "private offline DLL lock established");
-    write(retainedSource, retainedHash + "locked-install-trailer");
-    const auto lockedInstall = probePrepareOverlay(fresh.wstring(), assets);
-    CloseHandle(lockedPlugin);
-    write(retainedSource, retainedHash);
-    require(!lockedInstall["ok"] && lockedInstall["errorCode"] == "RTSS_BRIDGE_INSTALL_FAILED" && lockedInstall.contains("path") && lockedInstall.value("win32Error", 0) != 0, "unavailable bridge keeps actual installation error code and target path");
     require(!probeLoadOverlay(root,"../../evil.ovl")["ok"],"reject arbitrary paths");
     for(int i=0;i<25;++i)for(const auto*layout:{"YeManOBS-W-1.ovl","YeManOBS-L-1.ovl","YeManOBS-JJ-1.ovl","Empty.ovl"}){
         const auto r=probeLoadOverlay(root,layout);require(r["ok"],layout);

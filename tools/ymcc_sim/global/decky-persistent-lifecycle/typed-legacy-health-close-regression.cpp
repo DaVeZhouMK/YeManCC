@@ -231,6 +231,9 @@ inline std::mutex changedMutex;inline std::condition_variable changed;
 inline std::string W2U(const std::wstring& text){const auto size=WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);need(size>=0,"owned-root-utf8");std::string result(static_cast<size_t>(size),'\0');WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),result.data(),size,nullptr,nullptr);return result;}
 struct OwnedSessionInput {
     mutable std::unique_ptr<ymcc::steamsession::Observer> publisher;
+    bool sameIdentityEpoch(const std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>& expected)const{
+        return publisher&&publisher->sameIdentityEpoch(expected);
+    }
     ymcc::steamsession::Session sessionSnapshot()const{ymcc::steamsession::Session result;result.root=ymcc::steamlive::normalizedPath(std::filesystem::path(detail::executable()).parent_path().wstring());result.pid=GetCurrentProcessId();detail::Handle observed{ymcc::steamsession::verifiedProcess(result.pid,result.root,&result.created)};need(observed.value!=nullptr,"owned-session-input");result.account=12345678;return result;}
     std::shared_ptr<const ymcc::steamsession::IdentitySnapshot> identitySnapshot()const{
         if(!publisher)publisher=std::make_unique<ymcc::steamsession::Observer>();
@@ -270,7 +273,7 @@ struct OwnedModeInput {
     Json tryMediaNoticeState(const ymcc::steamsession::Session&,const ymcc::sleeppower::SharedPowerV1&)const{return {};}
     bool requestRefresh(const ymcc::steamsession::Session&){++requests;return false;}
     // Unexercised external QAM read stays explicitly refused, like requestRefresh.
-    bool requestConnectionRefresh(const ymcc::steamsession::Session&,std::source_location=std::source_location::current(),ymcc::steamui::ConnectionRefreshQueue* =nullptr,bool =false){++requests;return false;}
+    bool requestConnectionRefresh(const ymcc::steamsession::Session&,std::source_location=std::source_location::current(),ymcc::steamui::ConnectionRefreshQueue* =nullptr,bool =false,bool =false,const ymcc::sleeppower::SharedPowerV1* =nullptr){++requests;return false;}
 };
 inline OwnedModeInput g_steamModeObserver;
 
@@ -314,6 +317,7 @@ inline void initialize(bool retained=false){settingsPath=fixtureScope/L"private-
     Config config;config.executable=detail::executable();config.home=(fixtureScope/L"home").wstring();config.preflight=[] {return std::string{};};
     config.changed=[](const State& state){if(state.phase!="starting"&&state.phase!="loader-started"&&state.phase!="reconnecting"&&state.phase!="frontend-attached")g_deckyMirrorBroker.stop();if(state.phase=="loader-started")++launched;changed.notify_all();};
     if(retained)config.launchAdmission=[] {return LaunchAdmission{true,"retained-exact-fixture",false,"",true};};
+    config.healthPowerReader=&readFixturePower;
     config.ownedBinding=client;config.bindingPlan=[](BindingMode mode,std::uint64_t generation,const auto& current){++plans;return deckySidebarOwnedBindingPlan(mode,generation,current);};config.bindingDiagnosticBorrowed=deckySidebarOwnedBindingDiagnostic;
     g_deckySidebarRuntime.initialize(std::move(config));
 }

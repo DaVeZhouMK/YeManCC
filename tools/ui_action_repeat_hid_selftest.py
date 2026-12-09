@@ -1,16 +1,74 @@
 import json
+from datetime import datetime
 from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 import warnings
 from zipfile import ZipFile
 
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
+
 from log_lane_audit import UiActionLinkEvidence, audit_zip
 from verify_log_line_locator import verify_line
 
+PROJECT = Path(__file__).absolute().parents[1]
+
 
 class UiActionRepeatHidTest(unittest.TestCase):
+    def test_window_drop_receipts_are_writer_scoped_even_when_join_index_is_full(self):
+        def row(seq, stamp, birth='10'):
+            return dict(event='frontend-trace', where='gamepad-admission', writerEnvelopeSchema=1,
+                        writerPid=7, writerProcessCreation100ns=birth, time=stamp,
+                        trace=dict(stage='entry-drop', action='nav-up', entryGate='test-mode',
+                                   uiActionLink=dict(schema=1, session='7:10', sequence=seq)))
+
+        audit = UiActionLinkEvidence()
+        t = '2026-12-08T12:00:'
+        window = tuple(datetime.fromisoformat(t + s) for s in ('00.000', '01.000'))
+        op = dict(writerPid=7, writerProcessCreation100ns='10')
+        common = dict(drop_window=window, export_operation=op)
+        meta = dict(containerOnly=False, archiveEntryOccurrence=0)
+        records = [row(1,t+'00.000'),row(2,t+'01.000'),row(3,t+'00.500','11'),row(4,'unknown')]
+        raw = b''.join(json.dumps(r).encode()+b'\r\n' for r in records)
+        with patch.object(UiActionLinkEvidence,'MAX_KEYS',0):
+            audit.observe('frontend-trace.log.1', enumerate(records,1), meta, raw_member=raw, **common)
+            audit.observe('frontend-trace-detail.log', [(1,records[0])], meta, raw_member=raw, **common)
+            audit.observe('nested/frontend-trace.log', [(1,records[0])], meta, raw_member=raw, **common)
+        groups = audit.window_drop_groups
+        self.assertEqual({key:group['rows'] for key,group in groups.items()}, {
+            ('frontend-trace.log','entry-drop','in-window'):1,
+            ('frontend-trace.log','entry-drop','unqualified-time'):1,
+            ('frontend-trace-detail.log','entry-drop','in-window'):1})
+        example, = groups[('frontend-trace.log','entry-drop','in-window')]['examples']
+        self.assertEqual((example['byteOffset'],example['byteLength'],example['reportedDropReason']),
+                         (0,len(raw.splitlines(keepends=True)[0]),'test-mode'))
+        self.assertEqual(audit.actions,{})
+        audit = UiActionLinkEvidence()
+        audit.observe('frontend-trace.log.1', [(1,records[0])], meta, raw_member=raw, **common)
+        self.assertEqual(audit.evidence()['keysByState'], {'frontend-only':1})
+        self.assertEqual(len(audit.window_drop_groups),1)
+        clock = tuple((key,datetime.fromisoformat(t+stamp)) for key,stamp in (
+            ('overlayOpen','00.100'),('overlayPress','00.300'),('overlayClose','00.700')))
+        records = [row(seq,t+stamp) for seq,stamp in enumerate(
+            ('00.000','00.200','00.300','00.600','00.700','00.800'),1)]
+        raw = b''.join(json.dumps(r).encode()+b'\n' for r in records)
+        audit = UiActionLinkEvidence()
+        audit.observe('frontend-trace.log',enumerate(records,1),meta,raw_member=raw,
+                      drop_operator_clock=clock,**common)
+        self.assertEqual([g['operatorClockRelation'] for g in audit.window_drop_groups.values()], [
+            'before-overlayOpen','between-overlayOpen-and-overlayPress','same-local-label-as-overlayPress',
+            'between-overlayPress-and-overlayClose','same-local-label-as-overlayClose','after-overlayClose'])
+        records = [dict(row(i,t+'00.200'),powerGeneration=p) for i,p in enumerate((3,4,True,5,3),1)]
+        raw = b''.join(json.dumps(r).encode()+b'\n' for r in records)
+        audit = UiActionLinkEvidence()
+        with patch.object(UiActionLinkEvidence,'MAX_DROP_POWER_GROUPS',2):
+            audit.observe('frontend-trace.log',enumerate(records,1),meta,raw_member=raw,
+                          drop_operator_clock=clock,**common)
+        group, = audit.window_drop_groups.values()
+        self.assertEqual(group['rowsByReportedPowerGeneration'], {'3':2,'4':1})
+        self.assertEqual((group['rowsWithoutQualifiedPower'],group['rowsBeyondPowerGroupLimit']), (1,1))
+
+
     def test_native_route_counts_keep_unknown_and_exclude_nested_carriers(self):
         emitted = dict(event='gamepad-ui-input-emitted', target='yemancc', action='nav-up')
         child = dict(emitted, target='custom-steam-library')
@@ -18,7 +76,7 @@ class UiActionRepeatHidTest(unittest.TestCase):
         rows = [emitted, dict(emitted, repeat=False), dict(child, repeat=True),
                 dict(child, repeat=1), dict(blocked, repeat=True), blocked]
         lines = [json.dumps(row).encode() + b'\r\n' for row in rows[:-1]] + [json.dumps(rows[-1]).encode()]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-action-repeat-') as folder:
             path = Path(folder) / 'routes.zip'
             with ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log.1', b''.join(lines))
@@ -48,7 +106,7 @@ class UiActionRepeatHidTest(unittest.TestCase):
         frontend = dict(event='frontend-trace', where='gamepad-admission', writerEnvelopeSchema=1,
                         writerPid=7, writerProcessCreation100ns='10',
                         trace=dict(stage='exec-run', action='nav-up', uiActionLink=link))
-        with tempfile.TemporaryDirectory() as folder, warnings.catch_warnings():
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-action-repeat-') as folder, warnings.catch_warnings():
             warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
             path = Path(folder) / 'fixture.zip'
             with ZipFile(path, 'w') as z:

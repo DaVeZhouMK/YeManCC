@@ -12,7 +12,7 @@ internal static class MachineWideInstallTest {
   internal bool Elevated=true, RegistrationDenied, ProgramsUnavailable;
   internal int RecoveryReads, RegistryWrites, VersionReads, RuntimeCalls;
   internal bool CoreBusy, FinalCoreBusy, RestartBeforeRollback, UseRealShortcutGate;
-  internal bool ShortcutBundle;
+  internal bool ShortcutBundle, RtssBundle, RtssStillRunning;
   internal Action RuntimeHook;
   internal string InputBundle;
   internal bool TerminateAfterArchiveIntent;
@@ -34,6 +34,7 @@ internal static class MachineWideInstallTest {
   internal override void ClosePrograms(string path,Action<string> log) {
    if(UseRealShortcutGate&&path==Root)base.ClosePrograms(path,log);
    if(FinalCoreBusy&&path==Root)throw new InstallTargetBusyException("fixture main process restarted");
+   if(RtssStillRunning&&path==Rtss)throw new InstallTargetBusyException("RTSS component is still running");
   }
   internal override void Space(string path,long bytes) { }
   internal override void AssertDirectory(string path) { RecoveryReads++; SafeFiles.NoLinks(path); }
@@ -71,6 +72,7 @@ internal static class MachineWideInstallTest {
     {"PowerControl/settings-baseline.json","{\"formatVersion\":1,\"document\":{\"path\":\"yeman-settings.json\"}}"},
     {"PowerControl/settings-defaults-v1.json","managed factory defaults"}
    };
+   if(RtssBundle)files.Add("YeManCC/YMCCOverlayBridge.dll","new bridge from program.zip");
    if(OmitSettingsManifest)files.Remove("PowerControl/settings-baseline.json");
    if(IncludeFactorySettingsBackup) {
     files.Add("PowerControl/yeman-settings.json.bak","factory backup");
@@ -78,6 +80,9 @@ internal static class MachineWideInstallTest {
     files.Add("PowerControl/game-custom.json.bak","incoming per-game backup");
     files.Add("PowerControl/boot_config.json","incoming boot choice");
     files.Add("PowerControl/ui-background/dynamic.json.before-upgrade-1","incoming recovery archive");
+    files.Add("YeManCC/PowerControl/yeman-settings.json","incoming legacy primary");
+    files.Add("YeManCC/PowerControl/yeman-settings.json.bak","incoming legacy backup");
+    files.Add("YeManCC/PowerControl/managed-resource.dat","managed legacy sibling");
    }
    if(ShortcutBundle)files.Add(MaintenanceRegistration.SteamShortcutImage.Replace('\\','/'),"new isolated shortcut launcher bytes");
    if(InputBundle=="old")files.Add("PowerControl/redist/ymcc-input-payload.zip","supported by this old package");
@@ -94,7 +99,11 @@ internal static class MachineWideInstallTest {
    if(ProgramArchive==null)Zip(Path.Combine(path,"program.zip"),files);
    else File.Copy(ProgramArchive,Path.Combine(path,"program.zip"));
    Zip(Path.Combine(path,"hw.zip"),new Dictionary<string,string>{{"HWiNFO64.exe","mock HW"}});
-   Zip(Path.Combine(path,"rtss.zip"),new Dictionary<string,string>{{"RTSS.exe","mock RTSS"}});
+   var rtss=new Dictionary<string,string>{{"RTSS.exe","mock RTSS"},
+    {"Plugins/Client/YMCCOverlayBridge.dll","stale bridge from dependencies"},
+    {"Plugins/Client/YMCCOverlayBridge.native","foreign machine anchor"},
+    {"Profiles/Global","factory fps"}, {"Plugins/Client/Overlays/YeManOBS-W-1.ovl","factory layout"}};
+   Zip(Path.Combine(path,"rtss.zip"),rtss);
    Write(Path.Combine(path,"launcher.exe"),"mock launcher");
    return new Bundle { Version=BuildInfo.ProgramVersion, CoreVersion=BuildInfo.CoreVersion };
   }
@@ -304,11 +313,14 @@ internal static class MachineWideInstallTest {
   foreach(bool backupOnly in new[]{true,false}) {
    var b=new Boundary(Path.Combine(dir,backupOnly?"backup-only":"clean")){OmitSettingsManifest=backupOnly,IncludeFactorySettingsBackup=true};
    string power=Path.Combine(b.Root,"PowerControl"), settings=Path.Combine(power,"yeman-settings.json"), game=Path.Combine(power,"game-custom.json");
+   string legacy=Path.Combine(b.Root,@"YeManCC\PowerControl\yeman-settings.json");
+   if(backupOnly)Write(legacy+".bak","existing legacy backup");
    if(backupOnly){Write(Image(b),"old core");Write(settings+".bak","user settings backup");Write(game+".bak","user game backup");}
    Run(b,false);
    Check(File.ReadAllText(Image(b))=="new core"&&File.ReadAllText(Path.Combine(power,"settings-defaults-v1.json"))=="managed factory defaults","managed files install");
    Check(!File.Exists(settings)&&!File.Exists(game)&&!File.Exists(Path.Combine(power,"boot_config.json"))&&!File.Exists(Path.Combine(power,@"ui-background\dynamic.json.before-upgrade-1")),"installer never populates absent user-owned paths");
    Check(backupOnly ? File.ReadAllText(settings+".bak")=="user settings backup"&&File.ReadAllText(game+".bak")=="user game backup" : !File.Exists(settings+".bak")&&!File.Exists(game+".bak"),"installed backup ownership is preserved");
+   Check(!File.Exists(legacy)&&(backupOnly?File.ReadAllText(legacy+".bak")=="existing legacy backup":!File.Exists(legacy+".bak"))&&File.ReadAllText(Path.Combine(Path.GetDirectoryName(legacy),"managed-resource.dat"))=="managed legacy sibling","legacy user configuration is neither seeded nor replaced and managed sibling still installs");
   }
   var oldInventory=new HashSet<string>(StringComparer.OrdinalIgnoreCase){@"POWERCONTROL\YEMAN-SETTINGS.JSON",@"PowerControl\yeman-settings.json.bak",@"PowerControl\game-custom.json.bak",@"PowerControl\boot_config.json",@"PowerControl\ui-background\dynamic.json.before-upgrade-1",@"PowerControl\Sleep",@"PowerControl\settings-defaults-v1.json",MaintenanceRegistration.MainImage};
   Config.ExcludeUserSettingsPaths(oldInventory);
@@ -317,15 +329,66 @@ internal static class MachineWideInstallTest {
   var interrupted=new Boundary(Path.Combine(dir,"interrupted"));
   string work=interrupted.Work(), storage=Path.Combine(work,"backup"), source=Path.Combine(work,"candidate"), receipt=Path.Combine(work,"result.json");
   string boot=Path.Combine(interrupted.Root,@"PowerControl\boot_config.json"), gameSettings=Path.Combine(interrupted.Root,@"PowerControl\game-custom.json"), defaults=Path.Combine(interrupted.Root,@"PowerControl\settings-defaults-v1.json");
+  string legacyBackup=Path.Combine(interrupted.Root,@"YeManCC\PowerControl\yeman-settings.json.bak");
   Write(boot,"old boot");Write(defaults,"old template");Write(source,"old installer publication");
   var tx=new FileTransaction(storage,work);
-  tx.Put(source,boot);tx.Put(source,gameSettings);tx.Put(source,defaults);
+  tx.Put(source,boot);tx.Put(source,gameSettings);tx.Put(source,defaults);tx.Put(source,legacyBackup);
   Json.Save(receipt,new Receipt{Root=interrupted.Root,Phase="applying"});
   bool refused=false;
   try{new Engine(interrupted,s=>{}).RecoverInterrupted();}catch(IOException error){refused=error.Message.Contains("boot_config.json")&&error.Message.Contains("game-custom.json");}
   Check(refused&&Json.Read<Receipt>(File.ReadAllText(receipt)).Phase=="repair-required","old protected journal rows remain explicitly unresolved");
   Check(File.Exists(Path.Combine(storage,"file-journal.json"))&&File.ReadAllText(boot)=="old installer publication"&&File.ReadAllText(gameSettings)=="old installer publication","old recovery neither overwrites nor deletes user-owned files, even on matching candidate bytes");
   Check(File.ReadAllText(defaults)=="old template","old recovery still rolls back the managed template");
+  Check(File.Exists(legacyBackup)&&File.ReadAllText(legacyBackup)=="old installer publication","old journal does not consume a legacy user backup");
+ }
+ static void TestRtssUpgrade(string dir) {
+  var b=new Boundary(dir){RtssBundle=true,RtssStillRunning=true};
+  string bridge=Path.Combine(b.Rtss,@"Plugins\Client\YMCCOverlayBridge.dll"), native=Path.ChangeExtension(bridge,"native"),
+   profile=Path.Combine(b.Rtss,@"Profiles\Global"), layout=Path.Combine(b.Rtss,@"Plugins\Client\Overlays\YeManOBS-W-1.ovl"),
+   source=Path.Combine(b.Root,@"YeManCC\YMCCOverlayBridge.dll");
+  Write(bridge,"previous interrupted upgrade");Write(native,"current machine anchor");
+  Write(profile,"Limit=89");Write(layout,"edited layout");
+  var r=Run(b,false);
+  Check(HasWarning(r,"从系统托盘退出 RTSS")&&File.ReadAllText(source)=="new bridge from program.zip"&&
+   File.ReadAllText(bridge)=="previous interrupted upgrade","busy RTSS defers only its component; core retains the new bridge source");
+  b.RtssStillRunning=false;
+  r=Run(b,false);
+  Check(!HasWarning(r,"RTSS 未更新")&&SafeFiles.Hash(bridge)==SafeFiles.Hash(source)&&
+   File.ReadAllText(native)=="current machine anchor"&&File.ReadAllText(profile)=="Limit=89"&&File.ReadAllText(layout)=="edited layout",
+   "offline retry repairs the old bridge from the exact release and preserves settings and templates");
+  b.RtssBundle=false;
+  r=Run(b,false);
+  Check(File.ReadAllText(bridge)=="new bridge from program.zip"&&File.ReadAllText(native)=="current machine anchor",
+   "historical package without a release bridge never reinstalls one from the bundled dependency tree");
+  string work=b.Work(),backup=Path.Combine(work,"backup"),staged=Path.Combine(work,"old-rtss");
+  Write(staged,"uncommitted bridge");new FileTransaction(backup,work).Put(staged,bridge);
+  Json.Save(Path.Combine(work,"result.json"),new Receipt{Root=b.Root,Phase="applying"});
+  b.RtssStillRunning=true;
+  bool deferred=false;try{new Engine(b,s=>{}).RecoverInterrupted();}catch(IOException){deferred=true;}
+  Check(deferred&&File.ReadAllText(bridge)=="uncommitted bridge","recovery will not roll back the RTSS component while the host is running");
+  b.RtssStillRunning=false;
+  Check(new Engine(b,s=>{}).RecoverInterrupted()==1&&File.ReadAllText(bridge)=="new bridge from program.zip","recovery restores the RTSS component after confirmed exit");
+  string heldRoot=Path.Combine(dir,"held-rtss"), foreignRoot=Path.Combine(dir,"foreign-rtss");
+  Directory.CreateDirectory(heldRoot);Directory.CreateDirectory(foreignRoot);
+  string fixture=typeof(MachineWideInstallTest).Assembly.Location;
+  foreach(string leaf in new[]{"RTSS.exe","RTSSHooksLoader.exe","DesktopOverlayHost.exe","DesktopOverlayHost64.exe","DesktopOverlayHostLoader.exe"}) {
+   string owned=Path.Combine(heldRoot,leaf), foreign=Path.Combine(foreignRoot,leaf);
+   File.Copy(fixture,owned);File.Copy(fixture,foreign);
+   using(var sameName=StartShortcut(foreign)){
+    try{
+     using(var child=StartShortcut(owned)){
+      try{
+       bool refused=false;
+       try{InstalledProcesses.ConfirmRtssStopped(heldRoot);}catch(InstallTargetBusyException){refused=true;}
+       Check(refused&&!child.HasExited,"RTSS maintenance refuses a live owned "+leaf+" without closing it");
+      }finally{ReleaseShortcut(child);}
+      Check(child.ExitCode==0,"owned "+leaf+" exits normally before maintenance proceeds");
+     }
+     InstalledProcesses.ConfirmRtssStopped(heldRoot);
+     Check(!sameName.HasExited,"RTSS maintenance permits a foreign "+leaf+" after the owned process exits");
+    }finally{ReleaseShortcut(sameName);}
+   }
+  }
  }
  [STAThread] static int Main(string[] args) {
   try {
@@ -333,6 +396,7 @@ internal static class MachineWideInstallTest {
    AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling",false);
    AppContext.SetSwitch("Switch.System.IO.BlockLongPaths",false);
    if(args.Length==2&&args[0]=="--settings-ownership"){TestUserSettingsOwnership(args[1]);return 0;}
+   if(args.Length==2&&args[0]=="--rtss-upgrade"){TestRtssUpgrade(args[1]);return 0;}
    if(args.Length==6&&args[0]=="--configuration-upgrade"){
     TestConfigurationUpgrade(args[1],args[2],args[3],args[4],args[5]);return 0;
    }
@@ -428,6 +492,7 @@ internal static class MachineWideInstallTest {
    if(args.Length==2)TestOwnedProcessGate(Path.Combine(dir,"real-process"),Path.GetFullPath(args[1]));
    TestSteamShortcutMaintenance(Path.Combine(dir,"steam-shortcut"));
    TestLegacyInputArchive(Path.Combine(dir,"legacy-archive"));
+   TestRtssUpgrade(Path.Combine(dir,"rtss-upgrade"));
    return 0;
   } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
  }

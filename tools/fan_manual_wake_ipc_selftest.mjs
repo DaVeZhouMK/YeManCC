@@ -6,8 +6,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { webcrypto, createHash } from 'node:crypto';
 import { build } from 'esbuild';
-const project=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);
-fs.mkdirSync(out,{recursive:true});
+import { bindFanFixtureTemp, checkedFanFixtureOutput } from './fixtures/fan_bridge_clock_runner.mjs';
+const project=path.resolve(import.meta.dirname,'..'),destination=process.argv[2];
+const out=destination===undefined?null:checkedFanFixtureOutput(destination);
+bindFanFixtureTemp();
 const nativeStartupReplayPath=process.env.YMCC_FAN_STARTUP_REPLAY?path.resolve(process.env.YMCC_FAN_STARTUP_REPLAY):null;
 const nativeStartupReplayBytes=nativeStartupReplayPath?fs.readFileSync(nativeStartupReplayPath):null;
 const nativeStartupReplay=nativeStartupReplayBytes?JSON.parse(nativeStartupReplayBytes):null;
@@ -2819,4 +2821,8 @@ if(nativeRawReplayBytes)report.nativeRawReceiptReplay={path:nativeRawReplayPath,
 if(nativeStartupOffBytes)report.nativeStartupOffReplay={path:nativeStartupOffPath,sha256:createHash('sha256').update(nativeStartupOffBytes).digest('hex'),scope:'recorded Native candidate and OFF status replies; claims and Host transport are inert'};
 if(nativeCloseWireBytes)report.nativeCloseReplay={path:path.resolve(nativeCloseWirePath),sha256:createHash('sha256').update(nativeCloseWireBytes).digest('hex'),scope:'recorded public state after Close; Fan IPC and Host are inert'};
 if(nativeS4Bytes)report.nativeS4Replay={path:nativeS4Path,sha256:createHash('sha256').update(nativeS4Bytes).digest('hex'),scope:'actual Native Fan notification and power readbacks after controlled S4 input and common worker receipt; Host and device operations are inert'};
-fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({ok:report.ok,checks:report.checks,failed:report.failed,scope:report.scope}));process.exitCode=report.ok?0:1;
+if(out){
+ fs.mkdirSync(checkedFanFixtureOutput(destination));
+ fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2),{flag:'wx'});
+}
+console.log(JSON.stringify({ok:report.ok,checks:report.checks,failed:report.failed,scope:report.scope}));process.exitCode=report.ok?0:1;

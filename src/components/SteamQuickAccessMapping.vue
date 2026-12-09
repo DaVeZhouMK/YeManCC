@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
-import { on } from '@/bridge/ipc';
+import { isNativeRuntime, on } from '@/bridge/ipc';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { getSettingsRecoveryState, onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
@@ -19,13 +20,18 @@ let editorOrigin: KeyFeedbackScope | null = null;
 let editorEntry: HTMLButtonElement | null = null;
 function openEditor(event: MouseEvent) {
   const target = event.currentTarget;
-  if (!active || !isUiVisible() || editorOpen.value || !(target instanceof HTMLButtonElement) ||
+  if (!mappingReady() || !isUiVisible() || editorOpen.value || !(target instanceof HTMLButtonElement) ||
       !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
   editorEntry = target;
   editorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
 let active = false, epoch = 0, dirty = false;
+const powerScope = ref<string>();
+const mappingScope = (power: SharedPowerLifecycleSnapshot | null) => !isNativeRuntime ? 'browser' :
+  power && isUiPowerReady(power) ? [power.generation, power.suspendSerial, power.observedNotificationSequence, power.admissionRevision].join(':') : undefined;
+const mappingReady = () => active && powerScope.value !== undefined && powerScope.value === mappingScope(getSharedPowerLifecycle());
+let unsubscribePower: (() => void) | undefined;
 let unsubscribeInput: (() => void) | null = null;
 let unsubscribeReceipt: (() => void) | null = null;
 const mappedRules = computed(() => rules.value.filter(rule => rule.enabled && rule.inputs.length > 0));
@@ -44,23 +50,23 @@ const mappingText = computed(() => {
 function refreshMapping() {
   if (!active) return;
   dirty = true;
-  if (!reading.value) void readMapping();
+  if (mappingReady() && !reading.value) void readMapping();
 }
 function retryMapping(event: MouseEvent) {
-  if (!active || !isUiVisible() || reading.value || state.value !== 'failed' || editorOpen.value) return;
+  if (!mappingReady() || !isUiVisible() || reading.value || state.value !== 'failed' || editorOpen.value) return;
   const confirm = captureKeyFeedbackControlChange(event);
   if (!confirm) return;
   dirty = true;
   void readMapping(() => confirm('DefaultOk'));
 }
 async function readMapping(confirm?: () => void) {
-  if (!active || reading.value || !dirty) return;
+  if (!mappingReady() || reading.value || !dirty) return;
   const generation = epoch;
   reading.value = true;
   dirty = false;
   try {
     const input = await readSettingsSection<InputSettingsSnapshot>('input');
-    if (!active || generation !== epoch) return;
+    if (!mappingReady() || generation !== epoch) return;
     const recovery = getSettingsRecoveryState();
     if (recovery.status !== 'ready' || !recovery.persisted) {
       state.value = 'failed';
@@ -72,16 +78,19 @@ async function readMapping(confirm?: () => void) {
     if (!dirty && !editorOpen.value) confirm?.();
     state.value = 'ready';
   } catch {
-    if (active && generation === epoch) state.value = 'failed';
+    if (mappingReady() && generation === epoch) state.value = 'failed';
   } finally {
     reading.value = false;
-    if (active && dirty) void readMapping();
+    if (mappingReady() && dirty) void readMapping();
   }
 }
 function acceptReceipt(raw: unknown) {
-  if (!active || !raw || typeof raw !== 'object') return;
-  const value = raw as { button?: unknown; ok?: unknown; reason?: unknown };
+  if (!mappingReady() || !raw || typeof raw !== 'object') return;
+  const value = raw as { button?: unknown; ok?: unknown; reason?: unknown; powerScope?: unknown };
   if (value.button !== 5 || typeof value.ok !== 'boolean') return;
+  const scope = sharedPowerWriteScope(getSharedPowerLifecycle());
+  if (!scope || !Array.isArray(value.powerScope) || value.powerScope.length !== scope.length ||
+      !scope.every((part, index) => part === (value.powerScope as unknown[])[index])) return;
   const reasons: Record<string, string> = {
     'input-power-gate': '输入尚未就绪，请稍后重试',
     'steam-menu-unavailable': 'Steam 菜单通道暂不可用，请检查 Steam 状态',
@@ -100,7 +109,7 @@ function closeEditor(restoreFocus: boolean) {
   editorOpen.value = false;
   refreshMapping();
   if (restoreFocus && entry) void nextTick(() => {
-    if (active && epoch === generation && isUiVisible() && !editorOpen.value && document.activeElement === document.body &&
+    if (mappingReady() && epoch === generation && isUiVisible() && !editorOpen.value && document.activeElement === document.body &&
         isControlAvailable(entry) && gamepadTargetInCurrentLayer(entry)) focusGamepadElement(entry);
   });
 }
@@ -112,7 +121,17 @@ function start() {
   unsubscribeReceipt = on<unknown>('input.frontendButton', acceptReceipt);
   window.addEventListener('ipc:controller-shortcuts.updated', refreshMapping);
   window.addEventListener('global:refresh', refreshMapping);
-  refreshMapping();
+  const updatePower = (power: SharedPowerLifecycleSnapshot | null) => {
+    const next = mappingScope(power);
+    if (next === powerScope.value) return;
+    powerScope.value = next;
+    ++epoch;
+    receipt.value = '';
+    state.value = 'loading';
+    refreshMapping();
+  };
+  if (isNativeRuntime) unsubscribePower = onSharedPowerLifecycle(updatePower, { observeSuspendSerial: true, observeNotificationSequence: true });
+  else updatePower(null);
 }
 function stop() {
   active = false;
@@ -121,6 +140,8 @@ function stop() {
   editorOpen.value = false;
   editorEntry = editorOrigin = null;
   receipt.value = '';
+  powerScope.value = undefined;
+  unsubscribePower?.(); unsubscribePower = undefined;
   unsubscribeInput?.(); unsubscribeInput = null;
   unsubscribeReceipt?.(); unsubscribeReceipt = null;
   window.removeEventListener('ipc:controller-shortcuts.updated', refreshMapping);
@@ -137,8 +158,8 @@ onBeforeUnmount(stop);
     <div class="mapping-row">
       <span class="mapping-label">Steam 三点键</span>
       <span class="mapping-value" :class="{ mapped: state === 'ready' && mappedRules.length > 0 }" role="status" aria-live="polite">{{ mappingText }}</span>
-      <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" :disabled="reading" data-key-feedback-own-cue @click="retryMapping">重试</button>
-      <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" data-key-feedback-own-cue @click="openEditor">设置映射</button>
+      <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" :disabled="reading || !mappingReady()" data-key-feedback-own-cue @click="retryMapping">重试</button>
+      <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" :disabled="!mappingReady()" data-key-feedback-own-cue @click="openEditor">设置映射</button>
     </div>
     <p class="mapping-hint">在“前端呼出按钮”中选择“Steam 三点键”，用于呼出大屏快捷菜单和插件入口。{{ props.enabled ? '' : '插件商店已关闭，按键映射仍保留。' }}</p>
     <p v-if="receipt" class="mapping-receipt" role="status" aria-live="polite">{{ receipt }}</p>

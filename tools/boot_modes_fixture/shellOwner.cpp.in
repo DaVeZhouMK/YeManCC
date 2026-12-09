@@ -23,6 +23,14 @@
 #include "sleep_power_dispatch.h"
 #include "sleep_cancel_ready.h"
 #include "shell_cleanup_completion.h"
+#include "opti_shell_route.h"
+#include "shell_job_finish.h"
+#include "process_handle_inheritance.h"
+namespace ymcc::optishell {
+static bool createSuspendedHelper(const wchar_t*,wchar_t*,STARTUPINFOEXW&,HANDLE,PROCESS_INFORMATION&){
+ throw std::logic_error("Opti launch is outside this fixture");
+}
+}
 static std::mutex powerHandlesMx;
 static std::set<HANDLE> powerHandles;
 static unsigned powerOpens=0,powerCloses=0;
@@ -130,7 +138,7 @@ static BOOL createProcess(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES pa,LPSECURITY_ATT
 }
 }
 static HANDLE WINAPI ownedJob(LPSECURITY_ATTRIBUTES security,LPCWSTR name){if(name)throw std::runtime_error("expected private unnamed Job");trackedJob=::CreateJobObjectW(security,name);rememberHandle(trackedJob);return trackedJob;}
-static BOOL WINAPI ownedPipe(PHANDLE read,PHANDLE write,LPSECURITY_ATTRIBUTES security,DWORD size){const auto ok=::CreatePipe(read,write,security,size);if(ok){rememberHandle(*read);rememberHandle(*write);}return ok;}
+static BOOL WINAPI ownedPipe(PHANDLE read,PHANDLE write,LPSECURITY_ATTRIBUTES security,DWORD size){const auto ok=::CreatePipe(read,write,security,size);if(ok){rememberHandle(*read);rememberHandle(*write);if(stage=="pipe")mutate();}return ok;}
 static BOOL WINAPI ownedClose(HANDLE handle){
  std::lock_guard lock(handlesMx);
  if(handle==trackedJob&&trackedJob){JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
@@ -139,19 +147,32 @@ static BOOL WINAPI ownedClose(HANDLE handle){
  }
  const auto ok=::CloseHandle(handle);if(ok&&explicitHandles.erase(handle))++handlesClosed;return ok;
 }
-static DWORD WINAPI ownedResume(HANDLE thread){++resumed;const auto result=::ResumeThread(thread);if(stage=="resume")mutate();return result;}
+static DWORD WINAPI ownedResume(HANDLE thread){++resumed;return ::ResumeThread(thread);}
+static DWORD WINAPI ownedWait(HANDLE handle,DWORD timeout){
+ // The boot owner holds its settings lock inside ResumeThread.
+ if(stage=="resume"&&resumed&&timeout)mutate();
+ return ::WaitForSingleObject(handle,timeout);
+}
 static BOOL WINAPI ownedExitCode(HANDLE process,LPDWORD exit){const auto result=::GetExitCodeProcess(process,exit);if(stage=="exit")mutate();return result;}
 // ORIGINAL_OWNER
 static std::map<std::string,std::function<json(const json&)>> handlers;
+using IpcFn=std::function<json(const json&)>;
+// ORIGINAL_SHELL_INGRESS
+static json invokeShell(const json& args){
+ if(!args.contains("expectedPowerGeneration"))return handlers.at("shell.run")(args);
+ return bindSharedReadyIpc(runQueuedScopedShell)(args);
+}
 template<class F>static void ipc_on(const std::string& name,F action){handlers[name]=action;}
 static void registerShell(){
 #define CreateJobObjectW ownedJob
 #define CreatePipe ownedPipe
 #define CloseHandle ownedClose
 #define ResumeThread ownedResume
+#define WaitForSingleObject ownedWait
 #define GetExitCodeProcess ownedExitCode
 // ORIGINAL_SHELL_HANDLER
 #undef GetExitCodeProcess
+#undef WaitForSingleObject
 #undef ResumeThread
 #undef CloseHandle
 #undef CreateJobObjectW
@@ -163,14 +184,14 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
  std::ofstream raw(rawFile,std::ios::app|std::ios::binary);json rows=json::array();std::string error;powerSelection=true;
  try{
   json defaults;std::ifstream(defaultsFile)>>defaults;fixtureDocument=defaults;registerShell();
-  const std::vector<std::string> names={"current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create"};
+  const std::vector<std::string> names={"current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create","queue-revoked","pipe-revoked"};
   need(selected=="all"||selected=="invalid"||std::find(names.begin(),names.end(),selected)!=names.end(),"unknown public power selector");
   if(selected=="invalid"){
    json checks=json::array();const std::vector<json> bad={nullptr,true,"1",-1,0.5,9007199254740992ull};
-   for(const auto& value:bad){created=0;resumed=0;bool rejected=false;try{handlers.at("shell.run")({{"program","powercfg"},{"args",{"/setacvalueindex","owned","owned","owned","0"}},{"expectedPowerGeneration",4},{"expectedPowerNotificationSequence",value}});}catch(...){rejected=true;}
+   for(const auto& value:bad){created=0;resumed=0;bool rejected=false;try{invokeShell({{"program","powercfg"},{"args",{"/setacvalueindex","owned","owned","owned","0"}},{"expectedPowerGeneration",4},{"expectedPowerNotificationSequence",value}});}catch(...){rejected=true;}
     checks.push_back({{"value",value},{"rejected",rejected},{"created",created}});need(rejected&&created==0&&explicitHandles.empty()&&powerHandles.empty(),"malformed Native notification ticket dispatched a child");}
-   created=0;bool rejected=false;try{handlers.at("shell.run")({{"program","powercfg"},{"expectedPowerNotificationSequence",0}});}catch(...){rejected=true;}need(rejected&&created==0,"sequence without generation was accepted");checks.push_back({{"missingGenerationRejected",true}});
-   stage="none";created=0;resumed=0;heldProcess=nullptr;const auto valid=handlers.at("shell.run")({{"program","powercfg"},{"args",{"/setacvalueindex","owned","owned","owned","0"}},{"expectedPowerGeneration",4},{"expectedPowerNotificationSequence",0}});
+   created=0;bool rejected=false;try{invokeShell({{"program","powercfg"},{"expectedPowerNotificationSequence",0}});}catch(...){rejected=true;}need(rejected&&created==0,"sequence without generation was accepted");checks.push_back({{"missingGenerationRejected",true}});
+   stage="none";created=0;resumed=0;heldProcess=nullptr;const auto valid=invokeShell({{"program","powercfg"},{"args",{"/setacvalueindex","owned","owned","owned","0"}},{"expectedPowerGeneration",4},{"expectedPowerNotificationSequence",0}});
    if(heldProcess){need(::WaitForSingleObject(heldProcess,0)==WAIT_OBJECT_0,"zero ticket child retained");ownedClose(heldProcess);heldProcess=nullptr;}
    need(valid.value("exitCode",-1)==0&&created==1&&resumed==1&&jobZeroBeforeClose&&explicitHandles.empty()&&powerHandles.empty()&&powerOpens==powerCloses&&g_hardwareWriteInFlight.load()==0,"valid zero notification ticket or cleanup rejected");
    rows.push_back({{"name","invalid"},{"checks",checks},{"invalidChecks",checks.size()},{"zeroTicketAccepted",true},{"explicitHandlesAtReturn",explicitHandles.size()},{"publicEventAtReturn",powerHandles.size()},{"publicEventCreated",powerOpens},{"publicEventClosed",powerCloses},{"jobZeroBeforeClose",jobZeroBeforeClose}});
@@ -190,6 +211,7 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
    stage=name=="resume"?"resume":name=="exit"?"exit":name=="current"||name=="stale-dispatch"||name=="deny-start"||planCurrent?"none":"create";
    change=name=="publication-create"?"publication":name=="same-fact-create"?"same-fact":"ingress";
    if(strict){stage=name=="strict-revoke-create"?"create":"none";change="same-fact";}
+   if(name=="queue-revoked"||name=="pipe-revoked"){stage=name=="pipe-revoked"?"pipe":"none";change="same-fact";}
    if(name=="plan-disabled-create"||name=="manual-plan-disabled-create")change="plan-off";
    if(name=="plan-invalid-setting-create")change="plan-invalid";
    if(name=="plan-unknown-create")change="plan-unknown";
@@ -206,7 +228,10 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
    if(planOperation){request["requireSleepPowerPlanEnabled"]=true;request["expectedPowerSuspendSerial"]=g_sharedPowerSuspendSerial.load();}
    if(name=="stale-dispatch")powerMutate();if(name=="deny-start")g_hardwareWriteGate.store(false);
    json reply;std::string failure;const auto begin=GetTickCount64();
-   try{reply=handlers.at("shell.run")(request);}catch(const std::exception& e){failure=e.what();}
+   try{
+    if(name=="queue-revoked"){auto queued=bindSharedReadyIpc(runQueuedScopedShell);mutate();reply=queued(request);}
+    else reply=invokeShell(request);
+   }catch(const std::exception& e){failure=e.what();}
    const auto elapsed=GetTickCount64()-begin;bool childExited=true;
    if(heldProcess){childExited=::WaitForSingleObject(heldProcess,0)==WAIT_OBJECT_0;ownedClose(heldProcess);heldProcess=nullptr;}
    const json row={{"name",name},{"allowed",allowed},{"created",created},{"resumed",resumed},{"changed",changed},{"deniedObserved",powerDeniedObserved},{"restoredObserved",powerRestoredObserved},
@@ -216,6 +241,7 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
    raw<<row.dump()<<"\n"<<std::flush;rows.push_back(row);
    need(childExited&&jobZeroBeforeClose&&imageMatched&&explicitHandles.empty()&&handlesCreated==handlesClosed,"actual owned child/Job/handle cleanup failed");
    need(powerHandles.empty()&&powerOpens==powerCloses&&g_hardwareWriteInFlight.load()==0,"public power event or original hardware lease retained");
+   if(name=="queue-revoked"||name=="pipe-revoked")need(created==0&&resumed==0&&!failure.empty(),"retired scoped shell crossed child creation");
    if(name!="current"&&name!="deny-start"&&!planCurrent&&(!strict||name=="strict-revoke-create"))need(changed,"selected original shell boundary not reached");
    if(strict&&!allowed)need(resumed==0&&created==(name=="strict-revoke-create"?1u:0u),"strict shell resumed or crossed its declared boundary");
    if(planOperation&&!allowed)need(created==1&&resumed==0&&!failure.empty(),"revoked public shell child resumed after plan preference or public authorization changed");
@@ -248,7 +274,7 @@ int main(int argc,char** argv){
     stage=boundary;change=kind;created=0;resumed=0;settingsReads=0;changed=false;jobZeroBeforeClose=true;imageMatched=true;heldProcess=nullptr;trackedJob=nullptr;handlesCreated=0;handlesClosed=0;
     DWORD beforeHandles=0,afterHandles=0;need(GetProcessHandleCount(GetCurrentProcess(),&beforeHandles)!=FALSE,"initial owned handle count failed");
     if(stage=="dispatch")mutate();json reply;std::string failure;
-    try{reply=handlers.at("shell.run")({{"program","owned-worker.exe"},{"args",{"owned"}},{"timeoutMs",1000},{"bootContext",expected}});}catch(const std::exception& e){failure=e.what();}
+    try{reply=invokeShell({{"program","owned-worker.exe"},{"args",{"owned"}},{"timeoutMs",1000},{"bootContext",expected}});}catch(const std::exception& e){failure=e.what();}
     bool childExited=true;
     if(heldProcess){childExited=::WaitForSingleObject(heldProcess,0)==WAIT_OBJECT_0;ownedClose(heldProcess);heldProcess=nullptr;}
     need(GetProcessHandleCount(GetCurrentProcess(),&afterHandles)!=FALSE,"final owned handle count failed");
@@ -265,12 +291,12 @@ int main(int argc,char** argv){
    }
   if(selection=="all"){
    stage="ordinary";change="current";settingsReads=0;created=0;resumed=0;
-   const auto normal=handlers.at("shell.run")({{"program","owned-worker.exe"},{"args",json::array()},{"timeoutMs",1000}});
+   const auto normal=invokeShell({{"program","owned-worker.exe"},{"args",json::array()},{"timeoutMs",1000}});
    need(normal.value("exitCode",-1)==0&&resumed==1&&settingsReads==0,"ordinary shell acquired a boot constraint");
    if(heldProcess){need(::WaitForSingleObject(heldProcess,0)==WAIT_OBJECT_0,"ordinary worker retained");ownedClose(heldProcess);heldProcess=nullptr;}
    need(explicitHandles.empty()&&jobZeroBeforeClose,"ordinary shell retained owned resources");++controls;
    for(const auto value:{0,5}){
-    created=0;bool rejected=false;try{handlers.at("shell.run")({{"program","owned-worker.exe"},{"expectedPowerGeneration",value},{"timeoutMs",1000}});}catch(...){rejected=true;}
+    created=0;bool rejected=false;try{invokeShell({{"program","owned-worker.exe"},{"expectedPowerGeneration",value},{"timeoutMs",1000}});}catch(...){rejected=true;}
     need(rejected&&created==0,"existing power-generation admission was weakened");
     ++controls;
    }

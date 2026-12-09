@@ -57,6 +57,7 @@ struct State {
     std::wstring version=L"32.0.offline";
     unsigned writes=0,registryHandles=0,kmtHandles=0,deviceSets=0,modules=0,comObjects=0;
     unsigned integratedQueries=0,d3dCreates=0,probeCalls=0,changeOnProbe=0,fileOpens=0,denyFileOpenAt=0,tempFileOpens=0,denyTempOpenAt=0;
+    unsigned archiveMoves=0,journalSourceReads=0,archiveReads=0;
     bool denyJournalTemp=false,denyJournalRead=false,failRead=false,shortRead=false,failWrite=false,shortWrite=false,failFlush=false,failArchive=false,failPublish=false,corruptPublished=false;
     std::string changeSourceOnFlush;
     enum class Change {none,config,driver,capacity,readFailure};Change change=Change::none;
@@ -202,7 +203,11 @@ BOOL WINAPI closeFile(HANDLE handle){
     if(handle==reinterpret_cast<HANDLE>(std::uintptr_t(0x4001))){--state.asusHandles;return TRUE;}
     journalFiles.erase(handle);return ::CloseHandle(handle);}
 BOOL WINAPI readFile(HANDLE handle,LPVOID out,DWORD count,LPDWORD read,LPOVERLAPPED overlapped){
-    if(!journalFiles.contains(handle))throw std::runtime_error("unexpected file read handle");
+    const auto owned=journalFiles.find(handle);
+    if(owned==journalFiles.end())throw std::runtime_error("unexpected file read handle");
+    const auto leaf=owned->second.filename().wstring();
+    if(leaf==L"gpu-dedicated-memory.json")++state.journalSourceReads;
+    if(leaf.starts_with(L"gpu-dedicated-memory.json.invalid-"))++state.archiveReads;
     if(state.failRead){SetLastError(ERROR_READ_FAULT);return FALSE;}
     return ::ReadFile(handle,out,state.shortRead&&count?count-1:count,read,overlapped);}
 BOOL WINAPI writeFile(HANDLE handle,LPCVOID data,DWORD count,LPDWORD written,LPOVERLAPPED overlapped){
@@ -219,6 +224,7 @@ BOOL WINAPI moveFile(LPCWSTR from,LPCWSTR to,DWORD flags){
     const bool archive=target.filename().wstring().starts_with(L"gpu-dedicated-memory.json.invalid-");
     if((archive&&state.failArchive)||(!archive&&state.failPublish)){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}
     const auto result=::MoveFileExW(from,to,flags);
+    if (archive && result) ++state.archiveMoves;
     if(result&&!archive&&state.corruptPublished){std::ofstream out(target,std::ios::binary|std::ios::trunc);out<<"{external-corruption";}
     return result;}
 BOOL WINAPI control(HANDLE handle,DWORD code,LPVOID input,DWORD inputBytes,LPVOID output,DWORD outputBytes,LPDWORD returned,LPOVERLAPPED){
@@ -271,6 +277,7 @@ BOOL WINAPI control(HANDLE handle,DWORD code,LPVOID input,DWORD inputBytes,LPVOI
 #define MoveFileExW transport::moveFile
 #include "../native/gpu_dedicated_memory_runtime.h"
 using namespace ymcc::dedicatedmemory;
+static Json readAsReady(const std::wstring& root,const std::string& kind){return runtimeRead(root,kind,[]{return true;});}
 int main(int argc,char** argv){try{
     using namespace transport;
     if(argc!=3&&argc!=4)throw std::runtime_error("pass an isolated output directory and captured topology fixture, optional --journal-storm");
@@ -288,6 +295,19 @@ int main(int argc,char** argv){try{
         const auto noTemporary=[&](){for(const auto& f:std::filesystem::directory_iterator(root))check(!f.path().filename().wstring().starts_with(L"gpu-dedicated-memory.json.tmp-"),"owned failed temporary leaked");};
 
         Json result=Json::array();const auto test=[&](const std::string& name,const std::function<void()>& run){try{run();result.push_back({{"name",name},{"ok",true}});}catch(const std::exception& error){result.push_back({{"name",name},{"ok",false},{"error",error.what()}});}};
+        test("expired display read never probes or opens its journal",[&]{reset();put("{broken");const auto response=runtimeRead(root.wstring(),deviceClass,[]{return false;});
+            check(response==readPowerRetired()&&state.probeCalls==0&&state.fileOpens==0&&bytes()=="{broken","retired read reached hardware or journal");balanced();});
+        test("retirement during graphics probe stops before journal",[&]{reset();put("{broken");const auto response=runtimeRead(root.wstring(),deviceClass,[]{return state.probeCalls==0;});
+            check(response==readPowerRetired()&&state.probeCalls==1&&state.fileOpens==0&&bytes()=="{broken","retired probe reached journal");balanced();});
+        test("retirement during journal intake preserves damaged bytes and skips archive",[&]{reset();put("{broken");const auto archives=archiveSet();
+            const auto response=runtimeRead(root.wstring(),deviceClass,[]{return state.fileOpens==0;});
+            check(response==readPowerRetired()&&state.probeCalls==1&&state.archiveMoves==0&&archiveSet()==archives&&bytes()=="{broken","retired journal recovered or published");balanced();});
+        test("retirement during archive preflight cannot move the original",[&]{reset();put("{broken");const auto archives=archiveSet();
+            const auto response=runtimeRead(root.wstring(),deviceClass,[]{return state.journalSourceReads<2;});
+            check(response==readPowerRetired()&&state.probeCalls==2&&state.journalSourceReads==2&&state.archiveMoves==0&&archiveSet()==archives&&bytes()=="{broken","archive preflight lost original bytes");balanced();});
+        test("archive submitted before retirement completes preservation but does not publish",[&]{reset();put("{broken");const auto archives=archiveSet();
+            const auto response=runtimeRead(root.wstring(),deviceClass,[]{return state.archiveMoves==0;});
+            check(response==readPowerRetired()&&state.archiveMoves==1&&state.archiveReads==1&&!std::filesystem::exists(file)&&state.asusWrites==0&&state.writes==0,"submitted archive was lost or published");exactArchive(archives,"{broken");balanced();});
         test("healthy journal roundtrip and unknown annotations survive",[&]{auto document=valid;document["futureNotes"]={{"keep",true}};document["target"]["extension"]="keep";put(document.dump());auto current=ops.journal();check(current.ok&&current.value.has_value(),"valid journal read rejected");current.value->stage="saved";check(ops.save(*current.value),"valid journal save rejected");const auto written=Json::parse(bytes());check(written.contains("futureNotes")&&written.at("futureNotes").value("keep",false)&&written.at("target").contains("extension")&&written.at("target").at("extension")=="keep","GPU save erased unknown annotations");});
         for(const auto& wrong:std::vector<Json>{true,1.0,"1",2,nullptr})test("invalid schema "+wrong.dump(),[&]{auto document=valid;document["schema"]=wrong;put(document.dump());const auto current=ops.journal();check(!current.ok&&!current.value,"wrong schema acquired an owned journal");});
         for(const auto* field:{"originalRaw","beforeBytes"})for(const auto& wrong:std::vector<Json>{-1,-1.0,4096.5,"4096",true,18446744073709551615ULL}){
@@ -326,9 +346,9 @@ int main(int argc,char** argv){try{
         test("source changed during temporary preparation refuses commit",[&]{reset();put(valid.dump());auto current=ops.journal();auto changed=valid;changed["otherWriter"]="retained";state.changeSourceOnFlush=changed.dump();check(!ops.save(*current.value)&&Json::parse(bytes()).at("otherWriter")=="retained","last source check missed concurrent writer");noTemporary();auto fresh=ops.journal();check(ops.save(*fresh.value),"explicit retry after concurrent writer failed");balanced();});
         test("independent post-publication corruption is not success",[&]{reset();put(valid.dump());auto current=ops.journal();state.corruptPublished=true;check(!ops.save(*current.value),"unverified publication reported saved");check(bytes()=="{external-corruption","external postpublication original unexpectedly replaced");state.corruptPublished=false;const auto archives=archiveSet();auto after=read(ops);check(after.ok&&after.journalRecovered&&!after.journal,"corrupt published record cannot recover safely");exactArchive(archives,"{external-corruption");noTemporary();balanced();});
         test("two independent WindowsOps readers reject stale second writer",[&]{reset();put(valid.dump());WindowsOps second(root.wstring(),deviceClass);auto first=ops.journal();auto stale=second.journal();auto next=*first.value;next.stage="saved";check(ops.save(next),"first writer failed");check(!second.save(*stale.value)&&Json::parse(bytes()).at("stage")=="saved","second stale writer reverted stage");check(second.journal().ok&&second.save(next),"second writer cannot reload and retry");balanced();});
-        test("ROG public damaged read defaults to actual capacity without a write",[&]{reset();pnp=LR"(PCI\VEN_1002&DEV_OFFLINE\ROG)";state.adapters[0].vendor=0x1002;state.adapters[0].bytes=2048*mib;put("{broken");const auto archives=archiveSet();const auto before=runtimeRead(root.wstring(),"HandheldCompanion.Devices.ROGAllyX");check(before.at("ok")&&before.at("available")&&before.at("journalRecovered")&&before.at("verification")=="none"&&before.at("dedicatedBytes")==2048*mib&&state.asusWrites==0&&state.writes==0,"public recovery invented capacity or mutated firmware");exactArchive(archives,"{broken");const auto pending=runtimeApply(root.wstring(),"HandheldCompanion.Devices.ROGAllyX",Json{{"fence",before.at("fence")},{"option","mib:4096"},{"confirmed",true}});check(pending.at("ok")&&pending.at("verification")=="pending_restart"&&pending.at("dedicatedBytes")==2048*mib&&state.asusWrites==1&&state.writes==0,"public recovery cannot use original confirmed write and readback path");balanced();});
-        test("ROG same current target after recovery stays a no-op",[&]{reset();pnp=LR"(PCI\VEN_1002&DEV_OFFLINE\ROG)";state.adapters[0].vendor=0x1002;state.adapters[0].bytes=2048*mib;put("{broken");const auto before=runtimeRead(root.wstring(),"HandheldCompanion.Devices.ROGAllyX");const auto after=runtimeApply(root.wstring(),"HandheldCompanion.Devices.ROGAllyX",Json{{"fence",before.at("fence")},{"option",before.at("selected")},{"confirmed",true}});check(after.at("ok")&&after.at("verification")=="none"&&state.asusWrites==0&&!std::filesystem::exists(file),"recovery retriggered current target or invented pending proof");balanced();});
-        test("public Intel support gate survives metadata recovery",[&]{reset();put("{broken");const auto before=runtimeRead(root.wstring(),deviceClass);check(before.at("ok")&&!before.at("available").get<bool>()&&before.at("settingRoute")=="read-only"&&before.at("journalRecovered"),"recovery bypassed public Intel support policy");const auto after=runtimeApply(root.wstring(),deviceClass,Json{{"fence",before.at("fence")},{"option","mib:8192"},{"confirmed",true}});check(!after.at("ok").get<bool>()&&state.writes==0&&state.asusWrites==0,"unsupported Intel setter became writable");balanced();});
+        test("ROG public damaged read defaults to actual capacity without a write",[&]{reset();pnp=LR"(PCI\VEN_1002&DEV_OFFLINE\ROG)";state.adapters[0].vendor=0x1002;state.adapters[0].bytes=2048*mib;put("{broken");const auto archives=archiveSet();const auto before=readAsReady(root.wstring(),"HandheldCompanion.Devices.ROGAllyX");check(before.at("ok")&&before.at("available")&&before.at("journalRecovered")&&before.at("verification")=="none"&&before.at("dedicatedBytes")==2048*mib&&state.asusWrites==0&&state.writes==0,"public recovery invented capacity or mutated firmware");exactArchive(archives,"{broken");const auto pending=runtimeApply(root.wstring(),"HandheldCompanion.Devices.ROGAllyX",Json{{"fence",before.at("fence")},{"option","mib:4096"},{"confirmed",true}});check(pending.at("ok")&&pending.at("verification")=="pending_restart"&&pending.at("dedicatedBytes")==2048*mib&&state.asusWrites==1&&state.writes==0,"public recovery cannot use original confirmed write and readback path");balanced();});
+        test("ROG same current target after recovery stays a no-op",[&]{reset();pnp=LR"(PCI\VEN_1002&DEV_OFFLINE\ROG)";state.adapters[0].vendor=0x1002;state.adapters[0].bytes=2048*mib;put("{broken");const auto before=readAsReady(root.wstring(),"HandheldCompanion.Devices.ROGAllyX");const auto after=runtimeApply(root.wstring(),"HandheldCompanion.Devices.ROGAllyX",Json{{"fence",before.at("fence")},{"option",before.at("selected")},{"confirmed",true}});check(after.at("ok")&&after.at("verification")=="none"&&state.asusWrites==0&&!std::filesystem::exists(file),"recovery retriggered current target or invented pending proof");balanced();});
+        test("public Intel support gate survives metadata recovery",[&]{reset();put("{broken");const auto before=readAsReady(root.wstring(),deviceClass);check(before.at("ok")&&!before.at("available").get<bool>()&&before.at("settingRoute")=="read-only"&&before.at("journalRecovered"),"recovery bypassed public Intel support policy");const auto after=runtimeApply(root.wstring(),deviceClass,Json{{"fence",before.at("fence")},{"option","mib:8192"},{"confirmed",true}});check(!after.at("ok").get<bool>()&&state.writes==0&&state.asusWrites==0,"unsupported Intel setter became writable");balanced();});
         unsigned failed=0;for(const auto& item:result)if(!item.at("ok").get<bool>())++failed;
         const Json report={{"status",failed?"FAIL":"PASS"},{"caseCount",result.size()},{"failed",failed},{"cases",result},{"hardwareIo",false},{"actualJournalReadAndSave",true}};
         std::ofstream(root.parent_path()/L"journal-storm.json")<<report.dump(2);std::cout<<report.dump()<<'\n';return failed?1:0;
@@ -339,12 +359,12 @@ int main(int argc,char** argv){try{
     const auto hidden=[&](const char* stage,const char* label){const auto r=readNow();check(!r.at("ok").get<bool>()&&!r.at("available").get<bool>()&&r.at("reason").get<std::string>().find(stage)!=std::string::npos,label);responses[label]=r;};
     const auto applyNow=[&](const Json& before,const char* option,bool confirmed=true){Json dispatch;WindowsOps ops(root.wstring(),deviceClass,nullptr,&dispatch);const auto applied=apply(ops,before.at("fence").get<std::string>(),option,confirmed);auto r=writeResultJson(applied,ops,std::move(dispatch));balanced();return r;};
     reset();state.raw=8192;state.adapters[0].bytes=128*mib;
-    const auto publicIntel=runtimeRead(root.wstring(),deviceClass);balanced();
+    const auto publicIntel=readAsReady(root.wstring(),deviceClass);balanced();
     check(publicIntel.at("ok")&&!publicIntel.at("available").get<bool>()&&publicIntel.at("settingRoute")=="read-only"&&publicIntel.at("dedicatedBytes")==128*mib&&publicIntel.at("selected")=="mib:8192","public G3E read retains actual capacity and configuration diagnostics but hides unconfirmed setter");responses["public-g3e-read-only"]=publicIntel;
     check(publicIntel["readDiagnostics"]["settingRoute"]["allowed"]==false&&state.writes==0,"machine capability records unsupported Intel route without mutation");
     const auto publicIntelWrite=runtimeApply(root.wstring(),deviceClass,Json{{"fence",publicIntel.at("fence")},{"option","mib:8192"},{"confirmed",true}});balanced();
     check(!publicIntelWrite.at("ok").get<bool>()&&!publicIntelWrite.at("available").get<bool>()&&state.writes==0&&state.asusWrites==0&&!std::filesystem::exists(root/L"gpu-dedicated-memory.json"),"direct public IPC cannot bypass Intel support gate or persist a write intent");responses["public-g3e-write-blocked"]=publicIntelWrite;
-    reset();const auto renamedIntel=runtimeRead(root.wstring(),"HandheldCompanion.Devices.ROGAllyX");
+    reset();const auto renamedIntel=readAsReady(root.wstring(),"HandheldCompanion.Devices.ROGAllyX");
     check(!renamedIntel.at("available").get<bool>()&&renamedIntel.at("provider")=="intel-gmm"&&state.asusReads==0,"known ROG class cannot grant Intel registry setter support");responses["public-intel-rog-class-blocked"]=renamedIntel;
     reset();const auto initial=readNow();check(initial.at("ok")&&initial.at("available")&&initial.at("dedicatedBytes")==4096*mib&&initial.at("selected")=="mib:4096","G3E candidate reader retains exact current capacity below the public setting policy");responses["initial"]=initial;
     check(initial.at("pnpId")==utf8(pnp)&&initial.at("bindingSource")=="kernel-pnp"&&state.writes==0,"reader uses bound driver 0003 and never mutates registry");
@@ -596,7 +616,7 @@ int main(int argc,char** argv){try{
 
     const auto prepareRog=[](){reset();pnp=LR"(PCI\VEN_1002&DEV_OFFLINE\ROG)";state.adapters[0].vendor=0x1002;state.adapters[0].name=L"AMD Radeon (offline ASUS transport)";state.adapters[0].bytes=2048*mib;};
     constexpr auto rogDeviceClass="HandheldCompanion.Devices.ROGAllyX";
-    const auto readRogNow=[&](){auto j=runtimeRead(root.wstring(),rogDeviceClass);balanced();return j;};
+    const auto readRogNow=[&](){auto j=readAsReady(root.wstring(),rogDeviceClass);balanced();return j;};
     const auto applyRogNow=[&](const Json& snap){auto j=runtimeApply(root.wstring(),rogDeviceClass,Json{{"fence",snap.at("fence")},{"option","mib:4096"},{"confirmed",true}});balanced();return j;};
     const auto powerApply=[&](const Json& snap,const std::function<bool()>& current){
         auto j=runtimeApply(root.wstring(),rogDeviceClass,Json{{"fence",snap.at("fence")},{"option","mib:4096"},{"confirmed",true}},current);balanced();return j;
@@ -622,12 +642,12 @@ int main(int argc,char** argv){try{
         responses[std::string("power-")+phase]=result;
     }
     for(const auto* model:{"HandheldCompanion.Devices.ROGAlly","HandheldCompanion.Devices.ROGAllyX","HandheldCompanion.Devices.XboxROGAlly","HandheldCompanion.Devices.XboxROGAllyX"}) {
-        prepareRog();const auto supported=runtimeRead(root.wstring(),model);balanced();
+        prepareRog();const auto supported=readAsReady(root.wstring(),model);balanced();
         check(supported.at("available")&&supported.at("settingRoute")=="known-model"&&supported.at("dedicatedBytes")==2048*mib&&supported["readDiagnostics"]["settingRoute"]["allowed"]==true,"each known ROG model needs complete firmware and capacity reads before opening the UI");responses[std::string("known-model-")+model]=supported;
         const auto written=runtimeApply(root.wstring(),model,Json{{"fence",supported.at("fence")},{"option","mib:4096"},{"confirmed",true}});balanced();
         check(written.at("ok")&&written.at("verification")=="pending_restart"&&state.asusWrites==1&&state.writes==0,"each known ROG model executes only its bound firmware setter");
     }
-    prepareRog();const auto noCapacity=runtimeRead(root.wstring(),rogDeviceClass);state.adapters[0].bytes=0;
+    prepareRog();const auto noCapacity=readAsReady(root.wstring(),rogDeviceClass);state.adapters[0].bytes=0;
     const auto vanished=runtimeApply(root.wstring(),rogDeviceClass,Json{{"fence",noCapacity.at("fence")},{"option","mib:4096"},{"confirmed",true}});balanced();
     check(!vanished.at("available").get<bool>()&&state.asusWrites==0&&!std::filesystem::exists(root/L"gpu-dedicated-memory.json"),"failed capacity reread blocks even a previously valid known model");responses["known-model-capacity-lost"]=vanished;
     prepareRog();auto rogInitial=readRogNow();
@@ -652,7 +672,7 @@ int main(int argc,char** argv){try{
     prepareRog();state.asusRaw=8;auto externalRog=readRogNow();
     check(externalRog.at("selected")=="mib:4096"&&externalRog.at("dedicatedBytes")==2048*mib&&externalRog.at("verification")=="unconfirmed"&&!externalRog.contains("pendingOption"),"existing external ROG 4 GiB configuration with actual 2 GiB is unconfirmed without a saved journal");responses["rog-configured-mismatch"]=externalRog;
     auto externalNoop=applyRogNow(externalRog);check(externalNoop.at("ok")&&externalNoop.at("verification")=="unconfirmed"&&state.asusWrites==0,"same external ROG configuration is read-only until another firmware option is explicitly selected");
-    prepareRog();auto unsupportedAmd=runtimeRead(root.wstring(),deviceClass);
+    prepareRog();auto unsupportedAmd=readAsReady(root.wstring(),deviceClass);
     check(!unsupportedAmd.at("available").get<bool>()&&state.asusReads==0&&state.asusWrites==0,"AMD vendor alone never admits the ASUS provider or probes an MSI machine");responses["amd-unsupported-model"]=unsupportedAmd;
     balanced();std::filesystem::remove(root/L"gpu-dedicated-memory.json");
     Json publicResponses=Json::object(),candidateResponses=Json::object();

@@ -35,7 +35,7 @@ From the repository, provide a task-owned scratch directory:
 
 ```text
 node tools/ymcc_sim/global/input-signals/input-signal-consumer.mjs --work-dir <work-directory> --output <regressions.json>
-node tools/ymcc_sim/global/input-signals/input-signal-consumer.mjs --events <log-replay-plan.json> --output <archive-result.json>
+node tools/ymcc_sim/global/input-signals/input-signal-consumer.mjs --events <log-replay-plan.json> --work-dir <work-directory> --output <archive-result.json>
 node --test tools/ymcc_sim/global/input-signals/input-signal-consumer.test.mjs
 ```
 

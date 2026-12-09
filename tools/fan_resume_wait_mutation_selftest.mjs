@@ -1,28 +1,17 @@
 /**
  * FAN-926R 唤醒边沿 —— 最小回归变异反控（执行单 §7）。
  *
- * 做法：对 `src/bridge/fanHost.ts` 施加**最小文本变异**，生成临时变异模块
- * `src/bridge/fanHost.__mutant.ts`，再用同一组定向行为断言（`src/bridge/__mutant_scenario.ts`）
- * 跑一遍：
+ * 对 `src/bridge/fanHost.ts` 的内存副本施加最小文本变异，再运行同一组定向断言：
  *   - 原始（未变异）⇒ 全部断言通过（正控）；
  *   - 每个变异 ⇒ 对应断言必须失败（行为门变红）。
  *
- * 五类变异中前四类在这里；第五类（日志免门分支移回开关之后）属 native E1b，见
- * `native/test/fan_log_dispatch_integration.cpp` 的变异反控。
- *
- * 只读产品源码、只写临时文件到 Build/Validation/Mutations 与 src/bridge 下的 __mutant 文件，
- * 结束后清理；不启动 Host、不产生硬件写入。
+ * 不写临时源码或 bundle，不启动 Host、不产生硬件写入。
  */
-import { execSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { runFanMutationScenario } from './fixtures/fan_bridge_clock_runner.mjs';
 
-const ROOT = process.cwd();
-const HOST_SOURCE = join(ROOT, 'src/bridge/fanHost.ts');
-const MUTANT = join(ROOT, 'src/bridge/fanHost.__mutant.ts');
-const SCENARIO = join(ROOT, 'src/bridge/__mutant_scenario.ts');
-const OUT_DIR = join(ROOT, '..', '..', 'Build', 'Validation', 'Mutations');
-const OUT_FILE = join(OUT_DIR, '__mutant_scenario.mjs');
+const HOST_SOURCE = resolve(import.meta.dirname, '../src/bridge/fanHost.ts');
 // 统一到 LF：仓库里该文件的换行风格不影响锚点匹配（编译产物不受影响）。
 const ORIGINAL = readFileSync(HOST_SOURCE, 'utf8').replace(/\r\n/g, '\n');
 
@@ -30,7 +19,7 @@ const ORIGINAL = readFileSync(HOST_SOURCE, 'utf8').replace(/\r\n/g, '\n');
  * 定向行为断言集合。逐项对应一条"必须仍然成立"的规则；被变异破坏时对应项抛错。
  * 每一项都用**生产方法/生产电源入口**，不使用替代的 suspend() 测试方法。
  */
-const SCENARIO_SOURCE = `import { FanHostLifecycle, type FanHostLauncher, type FanHostProcess } from './fanHost.__mutant';
+const SCENARIO_SOURCE = `import { FanHostLifecycle, type FanHostLauncher, type FanHostProcess } from './fanHost';
 import type { FanApiAdapter, FanHandshake, FanLease, FanNode, FanState } from './fanApi';
 
 const CURVE: FanNode[] = [
@@ -188,71 +177,31 @@ void main();
 const MUTATIONS = [
   {
     id: 'real-power-entry-cancel-removed',
-    caughtBy: '2) 同代 suspending 入口取消 / 3) 睡眠边界心跳作废',
+    expected: 'in-flight GET superseded by the real same-generation suspending entry must terminate',
     find: "    if (event !== 'suspending' && event !== 'shutdown') return;\n    if (this.supersededPowerGeneration === generation) return;",
     replace: "    if (event !== 'suspending' && event !== 'shutdown') return;\n    return;",
   },
   {
     id: 'late-heartbeat-epoch-check-removed',
-    caughtBy: '3) 迟到心跳不得替换 lease',
+    expected: 'late heartbeat success must not replace the lease',
     find: "  private isHeartbeatResultCurrent(attempt: FanHeartbeatAttempt): boolean {\n    return this.isHeartbeatIntentCurrent(attempt) && this.lease?.leaseId === attempt.leaseId;\n  }",
     replace: "  private isHeartbeatResultCurrent(_attempt: FanHeartbeatAttempt): boolean { return true; }",
   },
 ];
 
-function bundleAndRun() {
-  mkdirSync(OUT_DIR, { recursive: true });
-  execSync(
-    `npx esbuild "${SCENARIO}" --bundle --platform=node --format=esm --outfile="${OUT_FILE}" --alias:@=./src`,
-    { cwd: ROOT, stdio: 'pipe' },
-  );
-  try {
-    execSync(`"${process.execPath}" "${OUT_FILE}"`, { cwd: ROOT, stdio: 'pipe' });
-    return { code: 0, detail: '' };
-  } catch (error) {
-    const stderr = error.stderr ? error.stderr.toString() : '';
-    const stdout = error.stdout ? error.stdout.toString() : '';
-    const detail = (stderr + stdout).split('\n').filter((line) => line.trim().length > 0).slice(-4).join(' | ');
-    return { code: typeof error.status === 'number' && error.status !== 0 ? error.status : 1, detail };
-  }
-}
+const bundleAndRun=source=>runFanMutationScenario(source, SCENARIO_SOURCE, 'fan-resume-wait-mutation.ts');
 
-let failed = 0;
-try {
-  // 正控：原始源码必须全绿。
-  writeFileSync(MUTANT, ORIGINAL);
-  writeFileSync(SCENARIO, SCENARIO_SOURCE);
-  const control = bundleAndRun();
-  if (control.code !== 0) {
-    console.log(`fan resume wait mutation control: FAIL (原始源码未通过定向断言：${control.detail})`);
-    failed += 1;
-  } else {
-    console.log('fan resume wait mutation control: PASS (原始源码全绿)');
-  }
-  for (const mutation of MUTATIONS) {
-    if (!ORIGINAL.includes(mutation.find)) {
-      console.log(`fan resume wait mutation[${mutation.id}]: FAIL (锚点缺失，无法施加变异)`);
-      failed += 1;
-      continue;
-    }
-    writeFileSync(MUTANT, ORIGINAL.replace(mutation.find, mutation.replace));
-    writeFileSync(SCENARIO, SCENARIO_SOURCE);
-    const mutated = bundleAndRun();
-    if (mutated.code === 0) {
-      console.log(`fan resume wait mutation[${mutation.id}]: FAIL (变异未被抓到；期望由「${mutation.caughtBy}」检出)`);
-      failed += 1;
-    } else {
-      console.log(`fan resume wait mutation[${mutation.id}]: PASS (已变红，由「${mutation.caughtBy}」检出：${mutated.detail})`);
-    }
-  }
-} finally {
-  for (const path of [MUTANT, SCENARIO]) {
-    try { rmSync(path, { force: true }); } catch { /* best effort */ }
-  }
+const control=await bundleAndRun(ORIGINAL);
+if(control.status!==0||!control.stdout.split(/\r?\n/).includes('mutant scenario: ALL CHECKS PASS')){
+  throw Error('Unmodified control failed:\n'+control.stdout+control.stderr);
 }
-
-if (failed > 0) {
-  console.log(`fan resume wait mutation selftest: FAIL (${failed} 项)`);
-  process.exit(1);
+console.log('fan resume wait mutation control: PASS');
+for(const mutation of MUTATIONS){
+  const at=ORIGINAL.indexOf(mutation.find);
+  if(at<0||at!==ORIGINAL.lastIndexOf(mutation.find))throw Error('Missing or ambiguous mutation anchor: '+mutation.id);
+  const mutated=await bundleAndRun(ORIGINAL.replace(mutation.find,mutation.replace));
+  const failure=mutated.stderr.split(/\r?\n/).find(line=>line.startsWith('Error: '+mutation.expected));
+  if(mutated.status!==1||!failure)throw Error('Expected behavior failure for '+mutation.id+':\n'+mutated.stdout+mutated.stderr);
+  console.log(`fan resume wait mutation[${mutation.id}]: PASS (${failure})`);
 }
 console.log('fan resume wait mutation selftest: PASS (control green; 2/2 current mutations caught)');

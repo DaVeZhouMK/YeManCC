@@ -11764,7 +11764,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/consumer/fan-signal-fixture.mjs",
-      "sha256": "cdeaf5d5755db4532f4f7a57473a48694f28c2c34bcc2c059f6a6bea79236ea1",
+      "sha256": "c0d9370a9b264fbc8f75b232b5c6fd1f9dc58ffdb8e71f59c78f36a11dcb6daf",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -13319,12 +13319,12 @@
     },
     {
       "path": "tools/ymcc_sim/global/fan-api-zip-regression/README.md",
-      "sha256": "13e3333d8155cd36db6ee749b30b87d9376f2035f2442611fe92e349f07b2688",
+      "sha256": "089a1d296034cf972fa28dc5bec78d89374337c35595815cc6ea531b6bc5f058",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/fan-api-zip-regression/adapter.mjs",
-      "sha256": "a11831580545428fadb2906fd5c1c6f8f4b9b0d134615b7b871b919535007048",
+      "sha256": "b2e6cccc9c0dee0bd68064077a072a6828090b5939b668891a752cc5cfbb3fe5",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -13642,7 +13642,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/fan-log-regression.mjs",
-      "sha256": "50806eb994374ae1d194b35afc032df9fec235ffa76f1aebe4f2512afc1fb7bf",
+      "sha256": "db78ef9830ca7f6975bb50eed902e357cb99fec9ce455808629a2192d52694db",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14031,7 +14031,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/gpu-memory-signals/adapter.mjs",
-      "sha256": "606c331b37c2c960d26f0cb141ca22363b16c743c27c32250bb1296693692c02",
+      "sha256": "b04b1938ed8b2227b809a5994812f9b53be29025f857e4b5104ffd0f1f4ddecc",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14061,12 +14061,12 @@
     },
     {
       "path": "tools/ymcc_sim/global/gpu-memory-signals/log-consumer.mjs",
-      "sha256": "c231e7005219d186c3f30e1f1aa643c2bdaba4e46075a41be8841365420a631a",
+      "sha256": "e9812ac44e35096fdcbd4fbc4ab0d1f9fe3b0da316c697771453a49cf045c806",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/gpu-memory-signals/log-fixture.ts",
-      "sha256": "b2079efe1f572b69fd277c9edada8c1792c63e771015d2ff2aab005108ca93d7",
+      "sha256": "b412fedc3ca30fa18e139761959e56d47ffa151559c60f859145a37657fe0813",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14213,7 +14213,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/input-signals/README.md",
-      "sha256": "01d8468e71ca6da4440c33bf9e9c9fe060e999bd3575dd88b386090de142e3d2",
+      "sha256": "2b11bcb9090241e474c0b7f4ac03666f9e849d847bb398c6e339cb47f771a5e9",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14248,7 +14248,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/input-signals/input-signal-consumer.mjs",
-      "sha256": "9908e0e41ac6946855683b961eb9a1a1d34931ecd27675af2a9266d0fd849320",
+      "sha256": "0d6f0e158d3b8d3a0fa1a47b47b2a11b55b10bb547e1b6b438b9519d1feaceea",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14308,7 +14308,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/input-signals/source-inputs.json",
-      "sha256": "f0bd603562c1d1dbd2a173c364475b864c4195de59bb8c91c56cf98cfe2a8fc9",
+      "sha256": "1378717b42d0dbbb66fe472f5b191e0caefbe6c15618fcedf4bcb3ddf586c1db",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -15999,17 +15999,17 @@
     },
     {
       "path": "tools/ymcc_sim/global/signal-adapters.mjs",
-      "sha256": "e487618bfcf9eec659eab15bd37ca1b2819d3c62fe94d68990e694266d2844c1",
+      "sha256": "af6bd7a0c2d8a3aa8f5c7ccbf45c4fbb9834e67d383979db67a62813ae91355d",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/signal-regressions.mjs",
-      "sha256": "3c7c7887420d38970697e5022a424bfaaa91f513da93e474b67c3cabbedd4be1",
+      "sha256": "e71b14a63734db275d540d727b2a330f43e076de7cb8095a452a9c8fc6acdb9a",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/signal-replay.mjs",
-      "sha256": "d753baa3725219d3ba57cd0c82c108ec515eccf22a1180b5aa75651cfaeed222",
+      "sha256": "16598c1634b229d7e609ed4fedc41bb735ff093dfb5e53469e7ef2e437cd9895",
       "contentNormalization": "utf8-lf"
     },
     {

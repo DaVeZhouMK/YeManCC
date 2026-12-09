@@ -9,8 +9,20 @@
 // All writes remain on g_inputHostMx and the original R3 absolute deadline.
 // The continuation lives in virtual_switch_execution_return_runtime.h.
 static bool inputHostNativeVisibilityHistoryPending();
+static void inputHostNativeVisibilityResumeStartupRefreshLocked(uint64_t ticket);
 static bool inputHostTargetReturnHistorySettledLocked() {
     return !ymcc::inputHost::targetReturnRuntime::state.coldHistoryPending && !inputHostNativeVisibilityHistoryPending();
+}
+static bool inputHostTargetReturnStartupRootRefreshedLocked(const std::string& root,
+        uint64_t ticket,uint64_t power,uint64_t intent) {
+    const auto& receipt=g_msiNativeForegroundLease.coldReturnReceipt;
+    return ticket && receipt.ticket==ticket && receipt.power==power && receipt.intent==intent &&
+        receipt.spent && receipt.accepted && ascii_lower(receipt.root)==ascii_lower(root);
+}
+// Only the isolation worker asks for the two cached causes separately.
+static void inputHostTargetReturnHistoryDiagnosticLocked(bool& targetPending,bool& visibilityPending) noexcept {
+    targetPending=ymcc::inputHost::targetReturnRuntime::state.coldHistoryPending;
+    visibilityPending=inputHostNativeVisibilityHistoryPending();
 }
 static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnColdAbsence(
         const std::vector<std::string>& knownIds) {
@@ -184,6 +196,12 @@ struct ColdEnvironment {
     bool linkedPhysicalPathProven(const std::string& root,const std::string& path){
         return current() && inputHostTargetReturnVerifyPhysicalPath(root,path).proven();
     }
+    bool startupOff() const {
+        return ticket && ticket==state.coldStartupOffTicket && power==state.coldStartupOffPower &&
+            intent==state.coldStartupOffIntent && persona=="disabled" &&
+            !g_realStickTest.virtualTargetEnabled && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd;
+    }
+    bool startupRecordedPathProof=false;
     // Diagnostic copy of the reads the return consumer already performs.
     // No new device query, refresh authority or condition of completion.
     bool visibilityObserved=false,lastVisibilityReadbackSucceeded=false,lastHiddenCaptured=false;
@@ -202,6 +220,21 @@ struct ColdEnvironment {
         return ok;
     }
     bool pathProven(const std::string& root,const std::string& path){
+        // Only the exact issued key can bypass fresh ancestry. The cold
+        // caller still checks target absence, retired writers and readback.
+        if(startupOff() && nativeForegroundRootCandidate(root) && current()){
+            const auto* stored=record();
+            if(stored && stored->machineBinding.rfind("windows-machine-guid:",0)==0){
+                const auto rootKey=duty::detail::fold(root),pathKey=duty::detail::fold(path);
+                for(const auto& group:stored->obligations){
+                    if(group.origin.cliWriterProtocol!=1 || duty::detail::fold(group.origin.physicalRoot)!=rootKey)continue;
+                    for(const auto& debt:group.paths)
+                        if(duty::hasPathDispatchEvidence(debt.stage) && duty::detail::fold(debt.instanceId)==pathKey){
+                            startupRecordedPathProof=true;return true;
+                        }
+                }
+            }
+        }
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
         if(g_msiNativeForegroundTestIo.coldPathProven)return g_msiNativeForegroundTestIo.coldPathProven(root,path);
 #endif
@@ -266,6 +299,8 @@ struct ColdEnvironment {
         DWORD code=1;return hidHideRun(L"--dev-unhide \""+U2W(path)+L"\"",nullptr,&code)&&code==ERROR_SUCCESS;
     }
     bool refreshWaiting=false,refreshAttempted=false,rootProofCommitFailed=false;
+    const char* preDispatchReadinessWait=nullptr;
+    std::string offRootAbsentBeforeRefresh;
     bool rememberObservedColdRoot(const std::string& root){
         const auto* live=record();
         if(!current() || !live || !state.session || !state.session->ready() ||
@@ -320,10 +355,8 @@ struct ColdEnvironment {
             refreshUnreturned=receipt.spent && !receipt.accepted &&
                 duty::detail::fold(receipt.root)==duty::detail::fold(origin.physicalRoot);
         }
-        // Real producers reserve paths without marking MayHaveIssued. The
-        // exact-root hidden observation captured by unhide is a same-ticket
-        // in-memory duty; retain historical MayHaveIssued support as well.
-        // Neither source changes the generic Record protocol.
+        // A write-ahead hide alone is not a root refresh obligation. Require
+        // the exact hidden-root observation (or its legacy durable encoding).
         std::string selected;bool durableRootDuty=false;
         for(const auto& group:live->obligations)for(const auto& debt:group.paths)
             if(debt.stage==duty::DispatchStage::MayHaveIssued &&
@@ -360,12 +393,14 @@ struct ColdEnvironment {
         // A different already-resolved selected source only opts OUT of this
         // optional refresh. It grants neither cleanup authority nor a new root.
         // Unknown cache state never counts as absence or successful refresh.
-        {
+        const auto selectionDiffers=[&](){
             std::lock_guard identity(g_hidHidePhysicalIdentityMx);
             const auto& selectedNow=g_hidHidePhysicalIdentity;
-            if(selectedNow.resolved && !selectedNow.baseContainerDeviceInstanceId.empty() &&
-                duty::detail::fold(selectedNow.baseContainerDeviceInstanceId)!=duty::detail::fold(selected))return !refreshUnreturned;
-        }
+            return selectedNow.resolved && !selectedNow.baseContainerDeviceInstanceId.empty() &&
+                duty::detail::fold(selectedNow.baseContainerDeviceInstanceId)!=duty::detail::fold(selected);
+        };
+        const bool bootReturn=!blockedPsIds && startupOff();
+        if(!bootReturn && selectionDiffers())return !refreshUnreturned;
         const auto groups=live->obligations;
         const auto targetStatePermitsPhysicalRefresh=[&](){
             if(!blockedPsIds)return targetAbsent(initialHistoricalTargetIds);
@@ -377,6 +412,21 @@ struct ColdEnvironment {
             if(!current() || group.origin.cliWriterProtocol!=1 ||
                 !nativeDead(group.origin.parent) || !hostDead(group.origin.host) || !writersQuiet() || !targetStatePermitsPhysicalRefresh())return false;
         }
+        // A delayed refresh must not strand other provable configuration keys.
+        const auto returnSameRootConfig=[&](std::vector<std::string>& hidden){
+            if(!visibility(hidden))return false;
+            for(const auto& group:groups)if(duty::detail::fold(group.origin.physicalRoot)==duty::detail::fold(selected))
+                for(const auto& debt:group.paths)if(ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId)){
+                    if(blockedPsIds || !current() || !pathProven(selected,debt.instanceId))return false;
+                    if(!current() || !targetStatePermitsPhysicalRefresh() || !writersQuiet() || !current())return false;
+                    (void)unhide(debt.instanceId);
+                    if(!current() || !visibility(hidden) || ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId))return false;
+                }
+            return true;
+        };
+        std::vector<std::string> hidden;
+        if(bootReturn && !returnSameRootConfig(hidden))return false;
+        if(bootReturn && selectionDiffers())return !refreshUnreturned;
         if(blockedPsIds){
             // With PS still visible, only a live exact physical root can be refreshed.
             if(!linkedPhysicalPathProven(selected,selected) || !current())return false;
@@ -388,34 +438,32 @@ struct ColdEnvironment {
                 std::lock_guard lease(g_msiNativeForegroundMx);const auto& receipt=g_msiNativeForegroundLease.coldReturnReceipt;
                 if((durableRootDuty && !currentRefreshAccepted) ||
                     (receipt.spent && !receipt.accepted && duty::detail::fold(receipt.root)==duty::detail::fold(selected))){
-                    // In-flight refresh may briefly remove the root. Do not use that as proof of return.
+                    // Absence is not a return receipt, even before a helper was issued.
+                    // Only that pre-dispatch Win5 OFF wait may offer a later foreground retry.
+                    if(durableRootDuty && !receipt.spent){
+                        if(nativeForegroundIsExactWin5())offRootAbsentBeforeRefresh=selected;
+                        if(bootReturn)preDispatchReadinessWait="same-root-not-enumerated";
+                    }
                     refreshAttempted=receipt.spent;refreshWaiting=durableRootDuty || (receipt.preMutationRejected && receipt.preMutationResumes<1);
                     return false;
                 }
                 return true; // exact absent key only, external access unknown
             }
             if(rootPresence.state!=ymcc::targetReturn::pnpAbsence::State::Present ||
-                rootPresence.reason!=ymcc::targetReturn::pnpAbsence::Reason::ExactIdPresent)return false;
-        }
-        // Generic run is path-at-a-time. Its first consume reaches this throat
-        // before other origins' paths are returned; finish ONLY this same-root
-        // batch first. Re-read hidden state and issue only still-hidden keys.
-        std::vector<std::string> hidden;if(!visibility(hidden))return false;
-        for(const auto& group:groups)if(duty::detail::fold(group.origin.physicalRoot)==duty::detail::fold(selected))
-            for(const auto& debt:group.paths)if(ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId)){
-                if(blockedPsIds || !current() || !pathProven(selected,debt.instanceId))return false;
-                // Ancestry IO may outlive the earlier target census. Keep the
-                // original exact pins and recheck before each sibling write.
-                if(!current() || !targetStatePermitsPhysicalRefresh() || !writersQuiet() || !current())return false;
-                (void)unhide(debt.instanceId);
-                if(!current() || !visibility(hidden) || ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId))return false;
+                rootPresence.reason!=ymcc::targetReturn::pnpAbsence::Reason::ExactIdPresent){
+                if(bootReturn && rootPresence.state==ymcc::targetReturn::pnpAbsence::State::Unknown)
+                    preDispatchReadinessWait="same-root-census-not-ready";
+                return false;
             }
+        }
+        if(!bootReturn && !returnSameRootConfig(hidden))return false;
         if(!current() || !writersQuiet() || !targetStatePermitsPhysicalRefresh() || !visibility(hidden) || (blockedPsIds && !current()))return false;
         for(const auto& group:groups)if(duty::detail::fold(group.origin.physicalRoot)==duty::detail::fold(selected))
             for(const auto& debt:group.paths)if(ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId))return false;
+        if(bootReturn && selectionDiffers())return false;
         std::lock_guard lease(g_msiNativeForegroundMx);
         const int result=msiColdReturnCycleStepLocked(ticket,power,
-            intent,g_inputHostSwitchRecoveryStartDeadline,selected,selectedPsReturn);
+            intent,g_inputHostSwitchRecoveryStartDeadline,selected,selectedPsReturn,bootReturn?&preDispatchReadinessWait:nullptr);
         refreshWaiting=result==1;refreshAttempted=g_msiNativeForegroundLease.coldReturnReceipt.spent;
         return result==0;
     }
@@ -878,11 +926,13 @@ static ymcc::targetReturn::coldExecution::Result inputHostTargetReturnColdPassLo
     if(!open())return {ymcc::targetReturn::coldExecution::State::Deferred,Reason::StoreUnavailable};
     if(inputHostNativeVisibilityHistoryPending()){
         std::lock_guard leaseLock(g_msiNativeForegroundMx);
-        if(!inputHostNativeVisibilityColdReturnLocked("original-cold-return-continuation"))
+        if(!inputHostNativeVisibilityColdReturnLocked("original-cold-return-continuation",false,true))
             return {ymcc::targetReturn::coldExecution::State::Deferred,Reason::VisibilityUnproven};
     }
-    if(!state.coldHistoryPending)
+    if(!state.coldHistoryPending){
+        if(persona=="disabled")inputHostNativeVisibilityResumeStartupRefreshLocked(ticket);
         return {ymcc::targetReturn::coldExecution::State::Clean,Reason::Complete};
+    }
     const auto clock=inputHostStartProtectionNow();
     const auto view=g_virtualStartProtection.view(clock);
     const auto oldDeadline=g_inputHostSwitchRecoveryStartDeadline;
@@ -909,11 +959,20 @@ static ymcc::targetReturn::coldExecution::Result inputHostTargetReturnColdPassLo
     auto result=ownRefresh?Result{ymcc::targetReturn::coldExecution::State::Deferred,
         ownRefresh==1?Reason::ContextRetired:Reason::PathCommitFailed}:run(environment);
     // Waiting on the same helper is not another failed cold observation.
-    if(environment.refreshWaiting)result.reason=Reason::ContextRetired;
+    if(environment.refreshWaiting || environment.preDispatchReadinessWait)result.reason=Reason::ContextRetired;
     const auto boundedPaths=[](const std::vector<std::string>& paths){
         json out=json::array();for(size_t i=0;i<paths.size() && i<16;++i)out.push_back(paths[i]);return out;
     };
     if(result.clean())state.coldHistoryPending=false;
+    if(result.clean() || (environment.refreshAttempted && state.coldOffAbsentRootTicket==ticket)){
+        state.coldOffAbsentRootTicket=0;
+        state.coldOffAbsentRoot.clear();
+    }
+    const bool rootAbsentBeforeRefresh=!environment.offRootAbsentBeforeRefresh.empty();
+    if(rootAbsentBeforeRefresh && !result.clean() && ticket!=state.coldOffForegroundSuccessor){
+        state.coldOffAbsentRoot=std::move(environment.offRootAbsentBeforeRefresh);
+        state.coldOffAbsentRootTicket=ticket;
+    }
     const auto writerProof=[](bool observed,const duty::process::Probe& probe)->json {
         if(!observed)return {{"observed",false}};
         return {{"observed",true},{"state",duty::process::stateName(probe.state)},
@@ -957,18 +1016,30 @@ static ymcc::targetReturn::coldExecution::Result inputHostTargetReturnColdPassLo
             {"hiddenPathsTruncated",environment.lastHiddenCount>16},
             {"ownedRootsBeforeReturn",boundedPaths(diagnosticOwnedRoots)},
             {"ownedRootsCaptureComplete",diagnosticRootsComplete},
-            {"deviceRefreshAttemptedByColdPass",environment.refreshAttempted},{"sameRefreshHelperPending",environment.refreshWaiting},{"externalControllerReopened",nullptr}}},
+            {"deviceRefreshAttemptedByColdPass",environment.refreshAttempted},
+            {"startupRecordedPathProof",environment.startupRecordedPathProof},
+            {"startupPreDispatchReadiness",environment.preDispatchReadinessWait?json(environment.preDispatchReadinessWait):json(nullptr)},
+            {"sameRefreshHelperPending",environment.refreshWaiting&&environment.refreshAttempted&&!rootAbsentBeforeRefresh},
+            {"ownedRootAbsentBeforeRefresh",rootAbsentBeforeRefresh},{"externalControllerReopened",nullptr}}},
         {"settledPaths",result.settledPaths},{"settledOrigins",result.settledOrigins},
         {"originsRemaining",state.session&&state.session->record()?state.session->record()->obligations.size():0},
         {"gameInputVerified",false},{"fallbackAttempt",false},{"deadlineRenewed",false}});}catch(...){}
     // Old history must return before native foreground can borrow the source.
     // Replay the existing UI intent only on the clean edge and still-current
     // original OFF. This queues existing work; no new owner/timer/device IO.
-    if(result.clean() && persona=="disabled" && environment.current())
-        msiNativeForegroundUiEvent(true);
+    if(result.clean() && persona=="disabled"){
+        if(environment.current())msiNativeForegroundUiEvent(true);
+        inputHostNativeVisibilityResumeStartupRefreshLocked(ticket);
+    }
     return result;
 }
 #include "native_visibility_cold_runtime.h"
+
+static void inputHostNativeVisibilityResumeStartupRefreshLocked(uint64_t ticket){
+    if(!ymcc::inputHost::nativeVisibilityReturn::startupRefreshDeferred)return;
+    std::lock_guard lease(g_msiNativeForegroundMx);
+    (void)inputHostNativeVisibilityColdReturnLocked("startup-target-return-settled",false,true,ticket);
+}
 
 // Bootstrap loads provenance before the input BUS can attempt a target. It
 // enqueues only; the existing lifecycle worker owns any later device operation.
@@ -976,6 +1047,6 @@ static void inputHostTargetReturnQueueColdStartup() {
     using namespace ymcc::inputHost::targetReturnRuntime;
     std::lock_guard<InputHostMutex> lock(g_inputHostMx);
     (void)open();
-    if(state.coldHistoryPending || nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd)
+    if(g_inputHostBootConfigRetry || state.coldHistoryPending || nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd)
         inputHostQueueLifecycleWork("startup-owned-return");
 }

@@ -16,7 +16,7 @@
                 r.value("powerNotificationSequence",0ULL)==nativePowerFact.observedNotificationSequence&&
                 r.contains("powerSuspendSerial")&&r.value("powerSuspendSerial",0ULL)==nativePowerFact.suspendSerial,
                 "detect-positive-reply-carries-original-shared-power-scope");
-            bool rejected=false;try{readEntries.at(command)(json{{"unexpected",true}});}catch(const std::runtime_error&){rejected=true;}
+            bool rejected=false;try{bindRead(command)(json{{"unexpected",true}});}catch(const std::runtime_error&){rejected=true;}
             expect(rejected,"read-preserves-original-invalid-schema-rejection");
             for(unsigned stateIndex=0;stateIndex!=4;++stateIndex){reset();beginRead();{std::lock_guard<std::mutex> lock(powerMutex);if(stateIndex==0)powerFactKnown=false;else if(stateIndex==1)nativePowerFact.phase=1;else if(stateIndex==2)nativePowerFact.flags=1;else g_exitRequested=true;}
                 expect(unavailableRead(command,callRead(command)),"unknown-nonready-closed-or-exit-refuses-read");expect(ymcc::losslessUiaFixture::factoryCalls==0&&ymcc::losslessUiaFixture::processOpened==0,"refused-read-performs-no-new-process-or-uia-work");expectReadResources();}
@@ -44,5 +44,16 @@
             expect(ymcc::losslessUiaFixture::propertyNameCalls==0,"canceled-find-does-not-start-property-get");
             expect(duplicate&&WaitForSingleObject(duplicate,0)==WAIT_OBJECT_0,"borrowed-public-event-remains-signaled-after-read-resource-return");if(duplicate)CloseHandle(duplicate);expectReadResources();
             transition(0,3,true);ymcc::losslessUiaFixture::callHook={};expect(readableRead(command,callRead(command)),"fresh-request-on-current-ready-self-heals-without-old-result-replay");expectReadResources();
+        }
+      }}
+      ,{"runtime-read-queued-revoked",[]{
+        for(const auto* command: {"lossless.detect","lossless.getState"}){
+            reset();beginRead();
+            const auto queued=bindRead(command);
+            revocations.revoke(); // The public snapshot remains Ready and identical.
+            expect(unavailableRead(command,queued(readArgs(command))),"queue-revocation-cannot-reacquire-ready-at-worker");
+            expect(readDiscoveries==0&&ymcc::losslessUiaFixture::processOpened==0&&ymcc::losslessUiaFixture::factoryCalls==0,
+                "revoked-queued-read-does-no-discovery-process-or-uia-work");expectReadResources();
+            expect(readableRead(command,callRead(command)),"new-read-binds-fresh-grant-on-same-ready");expectReadResources();
         }
       }}

@@ -25,7 +25,7 @@ import { VirtualStartProtectionView } from './virtualStartProtectionView';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState, type ExternalPriorityRuntimeState } from './virtualOutputStatus';
 import { invoke, on, getLastGamepadState } from './ipc';
 import { powerLifecycle, type PowerLifecycleState } from './api';
-import { beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { powerSourceMode, refreshPowerSourceSnapshot } from './powerSource';
 import { readLosslessScaling, losslessField, setLosslessFromMirror, onLosslessScalingChanged, type LsDocument } from './losslessScaling';
 import {retainLosslessObservation,readLosslessProgram} from './losslessRuntimeState';
@@ -727,13 +727,18 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       if(command === 'audioOptimization.setEnabled')return (async()=>{
         if(Object.keys(args).length!==1||typeof args.enabled!=='boolean')throw Error('FXSOUND_INVALID_REQUEST');
         context.checkpoint();if(!hostReady||ended)throw Error('FXSOUND_NOT_READY');
+        const permit=captureSharedPowerPublicationPermit();
+        if(!permit)throw Error('FXSOUND_POWER_NOT_READY');
         const power=await readMutationPower(context);context.checkpoint();
-        if(power.phase!=='ready'||!power.hardwareWritesAllowed||power.generation!==context.generation)throw Error('FXSOUND_POWER_NOT_READY');
+        const [generation,serial,sequence]=permit.wire.powerScope;
+        if(!permit.current()||power.generation!==context.generation||power.generation!==generation||
+          power.suspendSerial!==serial||power.observedNotificationSequence!==sequence||
+          power.publicationRevision!==permit.wire.powerPublicationRevision)throw Error('FXSOUND_POWER_NOT_READY');
         const current=await fxSound.read();context.checkpoint();
         if(JSON.stringify(current)!==context.controlAdmission?.audioOptimization)throw Error('FXSOUND_SOURCE_CHANGED');
         // Bind this user intent to its admitted generation inside the original
         // native transaction; a read/IPC wait cannot move it across a wake.
-        const result=await fxSound.setEnabled(args.enabled,context.generation);
+        const result=await fxSound.setEnabled(args.enabled,context.generation,undefined,permit);context.checkpoint();
         return {saved:result.ok,applied:result.ok,pending:!result.ok,notice:result.reason};
       })();
       if(command === 'monitor.setEnabled')return monitorActions.execute(args,context);

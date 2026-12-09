@@ -7,6 +7,135 @@
   "objective": "对onexplayer全家族的能力继续正反推导排查补完能力总库",
   "goalComplete": false,
   "allFamilySoftwareCoverageComplete": false,
+  "oneXCommonKeyboardSignal20261209": {
+    "runtimeProfile": "OneXCommonKeyboard",
+    "scope": "Reusable OneX family signal; opt in independently of model identification and other hardware transports",
+    "qualifiedClasses": ["YeManCC.SourceDevices.OneXPlayerApexAir"],
+    "archive": {
+      "name": "YeManCC-logs-20261209-165848-8284-9956265-2-APEX-AIR.zip",
+      "bytes": 2631680,
+      "sha256": "13434a62da2612ffa7140fd1e8c2eae7f482df7d01e11309588d057674a2759e",
+      "exportPid": 8284,
+      "processCreation100ns": "134412790217041209",
+      "lastIncludedDrain": 69
+    },
+    "turbo": {
+      "route": "onex-common-raw-keyboard",
+      "keys": "Ctrl+Alt+Left Win",
+      "completeObservedCycles": 19,
+      "interface": "1A86:FE00 MI_00 / GUID_DEVINTERFACE_KEYBOARD",
+      "evidence": ["focus-trace.log:10", "focus-trace.log:135", "keyboard-device-origins.json:356"],
+      "deviceNameObservedAtDrain": true,
+      "nameProvenAtEventTime": false
+    },
+    "keyboard": {
+      "route": "keyboard-vk",
+      "keys": "Ctrl+Left Win+O",
+      "completeObservedLowLevelHookCycles": 2,
+      "evidence": ["focus-trace.log:65", "focus-trace.log:117"],
+      "rawOMakeObserved": false
+    },
+    "unmappedG": {"incompleteWindowsSequences": 8, "physicalKeyLabelVerified": false},
+    "fan": {"hardwareReceiptObserved": false, "writerAdmitted": false, "evidence": ["fan-api.log:1-3", "fan-lifecycle.log"]},
+    "lighting": {"hardwareReceiptObserved": false, "writerAdmitted": false, "evidence": ["native-lifecycle.log:1389", "native-lifecycle.log:1577"]},
+    "softwareVerification": {
+      "focusedResult": "Testing/YMCC/Evidence/OneXCommonSignal-20261209-Frozen-OEM-r1/result.json",
+      "focusedChecksPerConfiguration": [26, 26],
+      "focusedFaultRejections": 8,
+      "fullOemResult": "Testing/YMCC/Evidence/OneXCommonSignal-20261209-Frozen-FullOEM-r1/result.json",
+      "fullChecksPerConfiguration": [44766, 44766],
+      "fullSelectionsPerConfiguration": 3366,
+      "fullFaultRejections": 12,
+      "nativeWholeBuild": false
+    },
+    "newBuildFieldValidated": false
+  },
+  "apexAirFieldIntake20261209": {
+    "status": "YMCC_EXACT_IDENTITY_AND_TWO_KEYBOARD_CHORDS_SOFTWARE_VERIFIED",
+    "sourceGap": "ONEX-SRC-006",
+    "report": "capabilities/ONEX-FAMILY-COVERAGE.md",
+    "archive": {
+      "name": "YeManCC-logs-20261209-163549-16904-8576890-1-APEX-AIR.zip",
+      "bytes": 1454080,
+      "sha256": "2d77ee121e0f341058b2f77d4868948ff07e5bb70413fb4b657ad5269f78926d",
+      "exportedAt": "2026-12-09T16:35:49+08:00",
+      "appVersion": "0.0.47.0",
+      "exportPid": 16904,
+      "processCreation100ns": "134412788901877318"
+    },
+    "observedIdentity": {
+      "manufacturer": "ONE-NETBOOK",
+      "product": "ONEXPLAYER APEX AIR",
+      "systemProduct": "ONEXPLAYER APEX AIR",
+      "systemVersion": "DEFAULT STRING",
+      "processor": "INTEL(R) ARC(TM) G3",
+      "resolved": false,
+      "deviceClass": "",
+      "evidence": "model-adaptation-session.jsonl:2-4"
+    },
+    "tdp": {
+      "status": "EXISTING_INTEL_ROUTE_MSR_TARGET_FIELDS_MATCHED",
+      "wattTargetsObserved": [30, 55],
+      "daemonMsrReadbackMatches": 24,
+      "cliReportedMatchWithoutDetailedMsrObservation": 1,
+      "observedTransitions": [{"line": 146, "pl1BeforeW": 30, "pl1AfterW": 55, "pl2AfterW": 56}, {"line": 166, "pl1BeforeW": 55, "pl1AfterW": 30, "pl2AfterW": 31}],
+      "daemonStartupExit3Lines": [6, 18, 24, 36],
+      "resumeFailureLines": [231, 236, 237, 241],
+      "laterReadbackAfterResumeFailureLine": 248,
+      "evidence": "tdp.log",
+      "physicalPowerVerified": false,
+      "newPowerRangeOrPolicyAdmitted": false
+    },
+    "virtualController": {
+      "status": "GENERIC_ELITE_LOCAL_START_AND_SUBMIT_OBSERVED",
+      "evidence": ["virtual-adaptation-session.jsonl:9-17", "virtual-adaptation-session.jsonl:22-32", "target-return.json"],
+      "gameOrSteamConsumptionVerified": false,
+      "offReturnVerified": false,
+      "builtInControllerIdentityInferredFromVidPid": false
+    },
+    "motion": {
+      "status": "GENERIC_WINDOWS_SAME_PROVIDER_PAIR_ADMITTED",
+      "provider": "ACPI#10EC5280#1",
+      "selector": "hc-a250b19a:generic:DefaultDevice",
+      "evidence": "input-capture.jsonl:2-3",
+      "modelSpecificAxesVerified": false
+    },
+    "pendingOemDomains": {
+      "keys": "Turbo and Keyboard chord routes are implemented; physical key press/release and additional vendor keys remain unverified.",
+      "fan": "OEM source selects OxpWMI and the common fan service with the same control/duty addresses and scale as HC OneXPlayer3/X2. No verified matching firmware handshake, safe return or field fan session; no writer admitted.",
+      "lighting": "No matched runtime capability. Need Windows VID/PID, collection usage and report identity, plus source-qualified protocol.",
+      "battery": "Explicit no-charge-route with provider unopened. Need model-specific Windows read, set and restore contract."
+    },
+    "runtimeClassAdded": true,
+    "runtimeClass": "YeManCC.SourceDevices.OneXPlayerApexAir",
+    "runtimeDeviceId": "ymcc.device.OneXPlayerApexAir",
+    "hcFactoryClassAdded": false,
+    "reviewedOemSource": {
+      "productBranch": ["ONEXPLAYER Apex i", "ONEXPLAYER Apex Air"],
+      "version": "OneXConsole 0.10.4-fix3",
+      "archiveScope": "HC-CODEX-080-ONEX-REQUIREMENTS-CONSUMPTION-AUDIT/oem-official",
+      "backgroundJsSha256": "2eb89e3244f44baeb508ccfaa6d98c73cc1849e4b7bdb08eba71b165aae52726",
+      "keyboardChords": {"turbo": "Ctrl+Win+Alt", "keyboard": "Ctrl+Win+O"},
+      "turboKeyboardLayoutAlternative": "OEM Korean layout uses Alt+Win; not auto-admitted by YMCC",
+      "vendorHidRoute": "CommonHid",
+      "vendorHidAdmitted": false,
+      "fanAccessType": "OxpWMI",
+      "fanInitArgs": ["common", 1098, 0, 1, 1099, 184],
+      "fanWriterAdmitted": false
+    },
+    "softwareVerification": {
+      "oemResult": "Testing/YMCC/Evidence/OneXApexAir-20261209-OEM-r4/result.json",
+      "oemChecksPerConfiguration": [16, 16],
+      "compiledOemFaults": 2,
+      "expectedFaultRejections": 4,
+      "motionResult": "Testing/YMCC/Evidence/OneXApexAir-20261209-Motion-r1/run.log",
+      "motionFixtureTotalChecks": 79,
+      "fullOemFixture": "FAIL: existing alias equivalence assertion before reaching the Apex Air checks (OEM-r2)",
+      "wholeNativeBuild": false
+    },
+    "inheritedApexOrOp3HardwareRoutes": false,
+    "wholeModelHardwareAccepted": false
+  },
   "fixedSourceClassCount": 20,
   "factoryConcreteClassCount": 17,
   "nonFactoryBaseClasses": [

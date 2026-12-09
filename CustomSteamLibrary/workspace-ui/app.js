@@ -674,7 +674,18 @@ function workspaceBridgeResult(command, result) {
   return next;
 }
 
+let workspaceActionPower;
+function bindWorkspaceActionInvoke(power = workspaceActionPower) {
+  return (command, arguments_, timeoutMs) => invokeWithActionPower(power, command, arguments_, timeoutMs);
+}
+function bindWorkspacePickerInvoke(result) {
+  if (typeof result.pickerPower !== 'string' || !result.pickerPower) throw new Error('media-power-superseded');
+  return bindWorkspaceActionInvoke(result.pickerPower);
+}
 function invoke(command, arguments_ = {}, timeoutMs = command === 'steamCommitPreflight' ? 3000 : 0) {
+  return invokeWithActionPower(workspaceActionPower, command, arguments_, timeoutMs);
+}
+function invokeWithActionPower(actionPower, command, arguments_ = {}, timeoutMs = command === 'steamCommitPreflight' ? 3000 : 0) {
   if (command === 'cancelArtwork') retireArtworkSearchReads();
   else if (command === 'downloadArtworkCandidate' || command === 'mediaSearchVideos') retireArtworkSearchReads(arguments_);
   const id = requestId++;
@@ -690,7 +701,9 @@ function invoke(command, arguments_ = {}, timeoutMs = command === 'steamCommitPr
     pending.set(id, { resolve, reject, command, timer, preflightStartedAt, timeoutMs,
       artworkWorkerKey: command === 'searchArtwork' ? artworkWorkerKey(arguments_) : '' });
     try {
-      window.chrome.webview.postMessage({ id, command, arguments: arguments_ });
+      const request = { id, command, arguments: arguments_ };
+      if (actionPower !== undefined) request.actionPower = actionPower;
+      window.chrome.webview.postMessage(request);
     } catch (error) {
       pending.delete(id);
       if(timer) clearTimeout(timer);
@@ -812,14 +825,31 @@ function cancelEditorBackgroundTasks() {
     invoke('cancelArtwork').catch(() => {});
   }
 }
-function presentIdentitySearch(owner){
-  if(!identitySearchOwnerCurrent(owner)||!libraryRenderAllowed()||!owner.presentation)return;
+async function checkIdentitySearchPower(power){
+  if(typeof power!=='string'||!power||(workspaceActionPower&&workspaceActionPower!==power))throw new Error('media-power-superseded');
+  const receipt=await invokeWithActionPower(power,'checkIdentitySearchPower',{},3000);
+  if(receipt?.identitySearchPower!==power)throw new Error('media-power-superseded');
+}
+async function presentIdentitySearch(owner){
+  if(!identitySearchOwnerCurrent(owner)||!libraryRenderAllowed()||artworkSearchFrozen||!owner.presentation||owner.presentationCheck)return;
+  let admitted=true;
+  const pending=owner.presentation;
+  if(pending.kind==='candidates'&&pending.candidates.length){
+    const epoch=artworkSearchViewEpoch;
+    owner.presentationCheck=true;
+    try{await checkIdentitySearchPower(pending.power);}catch{admitted=false;}
+    finally{owner.presentationCheck=false;}
+    if(!identitySearchOwnerCurrent(owner))return;
+    if(owner.presentation!==pending||epoch!==artworkSearchViewEpoch){void presentIdentitySearch(owner);return;}
+    if(!libraryRenderAllowed()||artworkSearchFrozen)return;
+  }
   const next=owner.presentation;owner.presentation=null;
   stopIdentitySearchLoading();
   if(next.kind==='candidates'){
     if(owner.terminal)searchReturnToEdit=false;
-    renderSearchCandidates({...selectedActionGame,directoryName:owner.query,_searchQuery:owner.query},next.candidates,owner.query);
-    if(next.notice)showNotice(next.notice,false,libraryNotice);
+    renderSearchCandidates({...selectedActionGame,directoryName:owner.query,_searchQuery:owner.query},admitted?next.candidates:[],owner.query,admitted?next.power:undefined);
+    if(!admitted)showNotice('搜索结果已失效，请重新搜索。',false,libraryNotice);
+    else if(next.notice)showNotice(next.notice,false,libraryNotice);
   }else if(next.cancelled){
     retireIdentitySearch(false);if(selectedActionGame)openEdit(selectedActionGame);
   }else{
@@ -839,11 +869,13 @@ function consumeIdentitySearchEvent(message){
   if(message.event==='identity-search-started'){
     if(libraryRenderAllowed())showNotice('候选名称正在后台搜索；结果会自动填入下拉菜单。',false,libraryNotice);
   }else if(message.event==='identity-search-complete'){
-    finishIdentitySearch(owner,{kind:'candidates',candidates:Array.isArray(message.candidates)?message.candidates:[]});
+    const power=message.identitySearchPower===owner.power?owner.power:undefined;
+    finishIdentitySearch(owner,{kind:'candidates',power,candidates:Array.isArray(message.candidates)?message.candidates:[]});
   }else finishIdentitySearch(owner,{kind:'failed',cancelled:message.cancelled===true});
 }
 function syncEditorSearchActivity(){
   if(!libraryRenderAllowed()){
+    ++artworkSearchViewEpoch;
     pauseIdentitySearchLoading();cancelIdentitySearchFocus();cancelArtworkSearchFocus();cancelArtworkPreviewWarmups();return;
   }
   const owner=identitySearchOwner;
@@ -851,7 +883,7 @@ function syncEditorSearchActivity(){
     presentIdentitySearch(owner);syncIdentitySearchLoading();
     if(owner.focusTarget)requestIdentitySearchFocus(owner.focusTarget,owner);
   }else pauseIdentitySearchLoading();
-  presentArtworkSearch();const artOwner=artworkSearchPresentationOwner;if(artworkSearchPresentationCurrent(artOwner)&&artOwner.focusTarget)requestArtworkSearchFocus(artOwner.focusTarget,artOwner);
+  presentArtworkSearch();void presentArtworkDownloadReceipt();recheckVisibleArtworkGallery();const artOwner=artworkSearchPresentationOwner;if(artworkSearchPresentationCurrent(artOwner)&&artOwner.focusTarget)requestArtworkSearchFocus(artOwner.focusTarget,artOwner);
   resumeArtworkPreviewWarmups();
 }
 function showNextNotice() {
@@ -2596,7 +2628,9 @@ function handleModalGamepadKey(event) {
     if(event.workspaceAction&&modal.id==='identity-search-modal'&&active.id==='identity-search-confirm'){
       event.preventDefault();event.stopPropagation();
       const feedback=event.acceptFeedback&&workspaceFeedbackTarget(active);
-      event.selectionChanged=selectIdentitySearchCandidate(active)&&feedback;
+      const picked=selectIdentitySearchCandidate(active,feedback);
+      event.workspaceDeferredFeedback=typeof picked?.then==='function';
+      event.selectionChanged=picked===true&&feedback;
       return true;
     }
     if(event.workspaceAction&&modal.id==='edit-modal'&&active.id==='identity-steam-id-clear'){
@@ -3286,9 +3320,9 @@ async function openEditLaunchMenu() {
     }
   }catch(error){owner.busy=false;renderEditLaunchMenu(owner,null,error.message);}
 }
-function libraryInteractionMessage(command,args={}) {
+function libraryInteractionMessage(command,args={},actionPower) {
   if(!libraryInteractionFeedbackAvailable)return false;
-  try{window.chrome.webview.postMessage({id:0,command,arguments:args});return true;}catch{return false;}
+  try{window.chrome.webview.postMessage({id:0,command,arguments:args,...(actionPower?{actionPower}:{})});return true;}catch{return false;}
 }
 function beginLaunchFileFeedback(owner) {
   if(!editLaunchMenuCurrent(owner)||!libraryRenderAllowed()||!owner.script||!libraryInteractionFeedbackAvailable)return;
@@ -3305,6 +3339,7 @@ function finishLaunchFileFeedback(owner,command,result,expectedScript) {
   if(changed)libraryInteractionMessage('libraryLaunchFileFeedback',{sequence,committed:true});
 }
 async function performEditLaunchFile(command,withFeedback=false) {
+  const submit=bindWorkspaceActionInvoke();
   const owner=editLaunchMenu;if(!owner||owner.busy||owner.awaiting||activeWorkspaceModal()!==$('#edit-launch-modal'))return;
   const current=()=>editLaunchMenuCurrent(owner);
   const ensureCurrent=()=>{
@@ -3338,7 +3373,7 @@ async function performEditLaunchFile(command,withFeedback=false) {
   if(creating&&withFeedback)beginLaunchFileFeedback(owner);
   owner.busy=true;renderEditLaunchMenu(owner,null,'正在处理…');
   try{
-    const result=await invoke(command,args);
+    const result=await submit(command,args);
     if(!ensureCurrent())return;
     finishLaunchFileFeedback(owner,command,result,script);
     owner.busy=false;renderEditLaunchMenu(owner,result,result?.updated?'已更新启动文件。旧文件备份：'+result.backup:result?.unchanged?'启动文件已是当前配置。':result?.created?'已生成启动文件。':result?.deleted?'已删除启动文件。':command==='editLaunchFile'?'已交给文本编辑器。':'已沿用已有文件，未覆盖。');
@@ -3625,7 +3660,7 @@ function openEdit(game) {
 function candidateYear(candidate) { const raw = candidate?.year || candidate?.releaseYear || candidate?.releaseDate || candidate?.release_date || ''; const match = String(raw).match(/(19|20)\d{2}/); return match ? Number(match[0]) : 0; }
 function searchCandidatesFor(game) { const list = candidateDataFor(game).filter(candidate => candidate && candidate.name).map(candidate => ({ ...candidate, year: candidateYear(candidate) })); const currentName = gameDisplayName(game); if (currentName && !list.some(candidate => String(candidate.name).toLocaleLowerCase() === String(currentName).toLocaleLowerCase())) list.push({ name: currentName, steamAppId: formalSteamAppId(game) || null, preview: game.steam?.artworkPreview?.tall?.url || null, provider: '当前识别', score: 1, year: candidateYear(game.steam?.releaseDate) }); return list.sort((left, right) => (right.year - left.year) || (Number(right.score || 0) - Number(left.score || 0)) || String(left.name).localeCompare(String(right.name), 'zh-Hans')); }
 const identitySearchChoices=new WeakMap();
-function renderSearchCandidates(game, candidatesOverride = null, queryOverride = null) {
+function renderSearchCandidates(game, candidatesOverride = null, queryOverride = null, power) {
   const list = $('#identity-search-list');
   const incoming = (candidatesOverride || searchCandidatesFor(game)).slice();
   const manual = identitySearchManualCandidate;
@@ -3662,10 +3697,10 @@ function renderSearchCandidates(game, candidatesOverride = null, queryOverride =
   confirm.id = 'identity-search-confirm';
   confirm.textContent = '选择名称和 ID';
   list.append(select, confirm); upgradeWorkspaceSelect(select);
-  identitySearchChoices.set(confirm,{owner:identitySearchOwner,select,candidates});
+  identitySearchChoices.set(confirm,{owner:identitySearchOwner,select,candidates,power});
   confirm.addEventListener('click',event=>{
     const feedback=workspaceTouchFeedback(event,confirm);
-    if(selectIdentitySearchCandidate(confirm)&&feedback)libraryInteractionMessage('librarySelectionFeedback');
+    if(selectIdentitySearchCandidate(confirm,feedback)===true&&feedback)libraryInteractionMessage('librarySelectionFeedback');
   });
   requestIdentitySearchFocus(workspaceDropdownTriggerForSelect(select));
 }
@@ -3717,18 +3752,34 @@ function clearIdentityDraftSteamId(button){
   }
   return changed;
 }
-function selectIdentitySearchCandidate(button){
+function selectIdentitySearchCandidate(button,feedback=false){
   const choice=identitySearchChoices.get(button),modal=$('#identity-search-modal');
-  if(!choice||!identitySearchOwnerCurrent(choice.owner)||!libraryRenderAllowed()||activeWorkspaceModal()!==modal||
-     !workspaceInputTarget(button)||!modal.contains(choice.select)||workspaceDropdownCurrent(openWorkspaceDropdownState))return false;
+  const current=()=>choice&&identitySearchOwnerCurrent(choice.owner)&&libraryRenderAllowed()&&!artworkSearchFrozen&&activeWorkspaceModal()===modal&&
+     workspaceInputTarget(button)&&modal.contains(choice.select)&&!workspaceDropdownCurrent(openWorkspaceDropdownState);
+  if(!current())return false;
   const candidate=choice.candidates[choice.select.selectedIndex];
   if(typeof candidate?.name!=='string'||!candidate.name.trim()||
      candidate.steamAppId&&!validSteamAppIdInput(String(candidate.steamAppId)))return false;
-  const draft=editDraft,before=identityDraftSelectionState(draft.game);
-  identifyCandidate(candidate);
-  if(editDraft!==draft||activeWorkspaceModal()!==$('#edit-modal'))return false;
-  focusWorkspaceElement($('#edit-search-game'),false);
-  return identityDraftSelectionChanged(draft.game,before);
+  const apply=()=>{
+    const draft=editDraft,before=identityDraftSelectionState(draft.game);
+    identifyCandidate(candidate);
+    if(editDraft!==draft||activeWorkspaceModal()!==$('#edit-modal'))return false;
+    focusWorkspaceElement($('#edit-search-game'),false);
+    return identityDraftSelectionChanged(draft.game,before);
+  };
+  if(candidate===identitySearchManualCandidate)return apply();
+  if(choice.selecting)return false;
+  const epoch=artworkSearchViewEpoch;
+  choice.selecting=true;
+  return checkIdentitySearchPower(choice.power).then(()=>{
+    if(!current()||epoch!==artworkSearchViewEpoch||choice.candidates[choice.select.selectedIndex]!==candidate)return false;
+    const changed=apply();
+    if(changed&&feedback)libraryInteractionMessage('librarySelectionFeedback',{},choice.power);
+    return changed;
+  },()=>{
+    if(current()&&epoch===artworkSearchViewEpoch)showNotice('搜索结果已失效，请重新搜索。',false,libraryNotice);
+    return false;
+  }).finally(()=>{choice.selecting=false;});
 }
 function identifyCandidate(candidate) {
   if (!selectedActionGame || !candidate?.name) return;
@@ -3791,7 +3842,7 @@ async function searchGame() {
   try{
     const result=await invoke('searchIdentity',{executable:game.primaryExecutable,query:name},8000);
     if(!identitySearchOwnerCurrent(owner))return;
-    owner.acknowledged=true;owner.jobId=typeof result?.jobId==='string'?result.jobId:'';owner.generation=Number(result?.generation||0);
+    owner.acknowledged=true;owner.jobId=typeof result?.jobId==='string'?result.jobId:'';owner.generation=Number(result?.generation||0);owner.power=result?.identitySearchPower;
     if(result?.pending&&!owner.jobId)throw new Error('搜索任务未返回有效回执，请重新搜索。');
     identitySearchJobId=owner.jobId;
     if(result?.pending)owner.deadline=window.setTimeout(()=>{
@@ -3801,8 +3852,8 @@ async function searchGame() {
     const early=owner.earlyTerminal;owner.earlyTerminal=null;
     if(early&&early.jobId===owner.jobId&&(!early.generation||!owner.generation||Number(early.generation)===owner.generation)){consumeIdentitySearchEvent(early);return;}
     const candidates=Array.isArray(result?.candidates)?result.candidates:[];
-    if(!result?.pending){finishIdentitySearch(owner,{kind:'candidates',candidates});return;}
-    if(candidates.length||identitySearchManualCandidate){owner.presentation={kind:'candidates',candidates,notice:result.cached?'已显示缓存候选，网络结果会继续更新。':'自动识别已在后台搜索，请选择名称和 ID。'};presentIdentitySearch(owner);}
+    if(!result?.pending){finishIdentitySearch(owner,{kind:'candidates',candidates,power:owner.power});return;}
+    if(candidates.length||identitySearchManualCandidate){owner.presentation={kind:'candidates',candidates,power:owner.power,notice:result.cached?'已显示缓存候选，网络结果会继续更新。':'自动识别已在后台搜索，请选择名称和 ID。'};presentIdentitySearch(owner);}
   }catch(error){
     if(!identitySearchOwnerCurrent(owner)||owner.terminal)return;
     const text=error?.message||String(error);finishIdentitySearch(owner,{kind:'failed',cancelled:text.includes('TASK_CANCELLED')||text.includes('ERROR_CANCELLED'),error});
@@ -3879,7 +3930,7 @@ async function downloadIgdbArtworkFallback(target, label, type) {
     if (!fallback) throw new Error('没有可用的 IGDB 备用图片');
     downloadingCandidateUrl = fallback.url;
     const target=requestType==='wallpaper'?null:nativeCoverTarget(game);
-    const downloaded = await invoke('downloadArtworkCandidate', { ...(target||{executable:game.primaryExecutable}), type:requestType, url:fallback.url }, ARTWORK_SEARCH_TIMEOUT_MS);
+    const downloaded = await invokeArtworkSearchBound(result.artworkSearchPower,'downloadArtworkCandidate', { ...(target||{executable:game.primaryExecutable}), type:requestType, url:fallback.url }, ARTWORK_SEARCH_TIMEOUT_MS);
     if(!current())return;
     if(typeof downloaded?.path!=='string'||!downloaded.path.trim())throw new Error('图片下载没有返回有效文件，请重新搜索或指定图片。');
     artworkDraft[type] = { state: 'set', asset: {
@@ -4034,6 +4085,24 @@ function artworkPrefetchEntryFresh(entry) {
 function artworkPreviewWarmupCurrent(key,result){
   return libraryRenderAllowed()&&selectedActionGame&&!$('#edit-modal').classList.contains('hidden')&&artworkPrefetchCache.get(key)?.result===result&&['cover','long','wallpaper'].some(slot=>artworkSearchCacheKey(selectedActionGame,artworkSearchTypeForSlot(slot))===key);
 }
+let artworkSearchViewEpoch=0, artworkSearchFrozen=false;
+function invokeArtworkSearchBound(power,command,args={},timeout=3000){
+  if(typeof power!=='string'||!power||(workspaceActionPower&&workspaceActionPower!==power))return Promise.reject(new Error('media-power-superseded'));
+  return invokeWithActionPower(power,command,args,timeout);
+}
+async function checkArtworkSearchPower(result){
+  const power=result?.artworkSearchPower;
+  const receipt=await invokeArtworkSearchBound(power,'checkArtworkSearchPower');
+  if(receipt?.artworkSearchPower!==power)throw new Error('media-power-superseded');
+}
+async function readArtworkVideoSelectionState(result,key,current){
+  if(!current())return null;
+  const state=await invokeArtworkSearchBound(result.artworkSearchPower,'mediaState',{key,entryOnly:true});
+  if(!current())return null;
+  // The read can finish after Native has retired its power publication.
+  await checkArtworkSearchPower(result);
+  return current()?state:null;
+}
 function cancelArtworkPreviewWarmups(){
   for(const task of artworkPreviewWarmups.values()){
     if(task.idle&&typeof window.cancelIdleCallback==='function')window.cancelIdleCallback(task.handle);else clearTimeout(task.handle);
@@ -4046,10 +4115,17 @@ function warmArtworkPreviewCache(result,key){
   const candidates=Array.isArray(result?.candidates)?result.candidates:[],urls=[...new Set(candidates.slice(0,ARTWORK_PREFETCH_MAX_PRELOADS).map(candidate=>candidate?.previewUrl||candidate?.url).filter(url=>typeof url==='string'&&/^https?:/i.test(url)))];
   if(!urls.length){entry.warmed=true;return;}
   const task={handle:0,idle:typeof window.requestIdleCallback==='function'};
-  const preload=()=>{
-    if(artworkPreviewWarmups.get(key)!==task)return;artworkPreviewWarmups.delete(key);
-    if(!artworkPreviewWarmupCurrent(key,result)||artworkPrefetchCache.get(key)!==entry)return;
-    entry.warmed=true;for(const url of urls){const image=new Image();image.decoding='async';image.loading='eager';image.src=url;}
+  const preload=async()=>{
+    const current=()=>!artworkSearchFrozen&&artworkPreviewWarmups.get(key)===task&&artworkPreviewWarmupCurrent(key,result)&&artworkPrefetchCache.get(key)===entry;
+    const epoch=artworkSearchViewEpoch;
+    try{
+      if(!current())return;
+      await checkArtworkSearchPower(result);
+      if(!current()||epoch!==artworkSearchViewEpoch)return;
+      entry.warmed=true;for(const url of urls){const image=new Image();image.decoding='async';image.loading='eager';image.src=url;}
+    }catch(error){
+      if(current()&&String(error?.message||error)==='media-power-superseded')discardArtworkPrefetchEntry(key);
+    }finally{if(artworkPreviewWarmups.get(key)===task)artworkPreviewWarmups.delete(key);}
   };
   artworkPreviewWarmups.set(key,task);
   task.handle=task.idle?window.requestIdleCallback(preload,{timeout:1200}):window.setTimeout(preload,0);
@@ -4254,20 +4330,73 @@ function artworkSearchContextCurrent(context) {
   return Boolean(modal?.isConnected && context && selectedActionGame && !silentRefreshClosed && context.epoch===silentRefreshEpoch && context.editEpoch===editPresentationEpoch && context.dataRoot===normalizedUiPath(snapshot.dataRoot) && context.directory===keyFor(selectedActionGame) && context.token===artworkTaskToken && normalizedUiPath(context.executable)===normalizedUiPath(selectedActionGame.primaryExecutable||'') &&
     context.slot===artworkSearchSlot && context.type===artworkSearchType && context.searchKey===artworkSearchCacheKey(selectedActionGame,context.type) && !modal.classList.contains('hidden'));
 }
-let artworkSearchPresentationOwner=null,artworkSearchFocusFrame=0;
+let artworkSearchPresentationOwner=null,artworkSearchFocusFrame=0,visibleArtworkGallery=null;
 function cancelArtworkSearchFocus(){if(artworkSearchFocusFrame)cancelAnimationFrame(artworkSearchFocusFrame);artworkSearchFocusFrame=0;}
 function retireArtworkSearchPresentation(hide=false){
   artworkSearchPresentationOwner=null;cancelArtworkSearchFocus();
-  if(hide){artworkCandidates=[];$('#artwork-search-modal')?.classList.add('hidden');}
+  if(hide){visibleArtworkGallery=null;artworkCandidates=[];$('#artwork-search-modal')?.classList.add('hidden');}
 }
 function artworkSearchPresentationCurrent(owner){return Boolean(owner&&owner===artworkSearchPresentationOwner&&!silentRefreshClosed&&owner.epoch===silentRefreshEpoch&&owner.current());}
 function beginArtworkSearchPresentation(current){retireArtworkSearchPresentation();return artworkSearchPresentationOwner={epoch:silentRefreshEpoch,current,render:null,focusTarget:null,onError:null};}
 function presentArtworkSearch(owner=artworkSearchPresentationOwner){
-  if(!artworkSearchPresentationCurrent(owner)||!libraryRenderAllowed()||!owner.render)return;
-  const render=owner.render;owner.render=null;
-  try{render();}catch(error){const fallback=owner.onError;owner.onError=null;if(fallback)fallback(error);else showError(error,libraryNotice);}
+  if(!artworkSearchPresentationCurrent(owner)||!libraryRenderAllowed())return;
+  if(owner.render){
+    const render=owner.render;owner.render=null;
+    try{render();}catch(error){const fallback=owner.onError;owner.onError=null;if(fallback)fallback(error);else showError(error,libraryNotice);}
+  }
+  if(artworkSearchPresentationCurrent(owner)&&!artworkSearchFrozen&&!owner.checkingArtwork&&owner.artworkDeliveries?.length)void presentArtworkDelivery(owner);
 }
 function queueArtworkSearchPresentation(owner,render){if(!artworkSearchPresentationCurrent(owner))return false;owner.render=render;presentArtworkSearch(owner);return true;}
+function rejectArtworkResult(result,key){
+  if(artworkPrefetchCache.get(key)?.result===result)discardArtworkPrefetchEntry(key);
+  const gallery=visibleArtworkGallery;
+  if(gallery&&artworkGalleryCurrent(gallery)&&gallery.result!==result)return;
+  visibleArtworkGallery=null;artworkCandidates=[];artworkUnavailableUrls.clear();cancelArtworkSearchFocus();
+  if(artworkSearchPresentationOwner)artworkSearchPresentationOwner.focusTarget=null;
+  $('#artwork-search-list').innerHTML='<div class="search-loading error">搜索结果已失效</div>';
+  $('#artwork-search-summary').textContent='搜索结果已失效，请重新搜索。';
+  $('#artwork-search-empty').classList.add('hidden');
+}
+async function presentArtworkDelivery(owner){
+  const {result,key,admit}=owner.artworkDeliveries[0];
+  const epoch=artworkSearchViewEpoch;
+  owner.checkingArtwork=true;
+  let failure;
+  try{await checkArtworkSearchPower(result);}catch(error){failure=error;}
+  finally{owner.checkingArtwork=false;}
+  if(!artworkSearchPresentationCurrent(owner))return;
+  if(epoch!==artworkSearchViewEpoch||!libraryRenderAllowed()||artworkSearchFrozen){presentArtworkSearch(owner);return;}
+  owner.artworkDeliveries.shift();
+  try{if(failure)rejectArtworkResult(result,key);else admit();}
+  catch(error){if(owner.onError)owner.onError(error);else showError(error,libraryNotice);}
+  finally{presentArtworkSearch(owner);}
+}
+function queueCheckedArtworkSearch(owner,result,key,admit=()=>renderArtworkCandidates(result,owner),reject){
+  if(key!=null){
+    if(!artworkSearchPresentationCurrent(owner))return false;
+    // Two deliveries of the same result still require two publication checks.
+    (owner.artworkDeliveries??=[]).push({result,key,admit});
+    presentArtworkSearch(owner);
+    return true;
+  }
+  const render=async()=>{
+    if(artworkSearchFrozen){owner.render=render;return;}
+    const epoch=artworkSearchViewEpoch;
+    let failure;
+    try{await checkArtworkSearchPower(result);}catch(error){failure=error;}
+    if(!artworkSearchPresentationCurrent(owner))return;
+    if(epoch!==artworkSearchViewEpoch||!libraryRenderAllowed()||artworkSearchFrozen){
+      owner.render=render;
+      if(!artworkSearchFrozen)presentArtworkSearch(owner);
+      return;
+    }
+    if(!failure){try{admit();}catch(error){if(owner.onError)owner.onError(error);else showError(error,libraryNotice);}return;}
+    if(reject){reject(failure);return;}
+    if(artworkPrefetchCache.get(key)?.result===result)discardArtworkPrefetchEntry(key);
+    $('#artwork-search-list').innerHTML='<div class="search-loading error">搜索结果已失效</div>';
+  };
+  return queueArtworkSearchPresentation(owner,render);
+}
 function queueArtworkCandidatePresentation(context,render){
   if(!artworkSearchContextCurrent(context))return false;
   let owner=artworkSearchPresentationOwner;
@@ -4278,8 +4407,62 @@ function queueArtworkCandidatePresentation(context,render){
 function requestArtworkSearchFocus(target,owner=artworkSearchPresentationOwner,context=artworkSearchContext()){
   if(!target)return;if(owner)owner.focusTarget=target;cancelArtworkSearchFocus();
   const current=()=>owner?artworkSearchPresentationCurrent(owner)&&owner.focusTarget===target:artworkSearchContextCurrent(context);
+  const focusPowerCurrent=()=>!target.matches('.artwork-candidate:not([data-video-candidate])')||
+    (artworkGalleryCurrent(visibleArtworkGallery)&&visibleArtworkGallery.epoch===artworkSearchViewEpoch&&!artworkSearchFrozen);
   if(!current()||!libraryRenderAllowed())return;
-  artworkSearchFocusFrame=requestAnimationFrame(()=>{artworkSearchFocusFrame=0;if(!current()||!libraryRenderAllowed()||activeWorkspaceModal()!==$('#artwork-search-modal')||!target.isConnected)return;if(owner)owner.focusTarget=null;target.focus({preventScroll:true});});
+  artworkSearchFocusFrame=requestAnimationFrame(()=>{artworkSearchFocusFrame=0;if(!current()||!libraryRenderAllowed()||activeWorkspaceModal()!==$('#artwork-search-modal')||!target.isConnected||!focusPowerCurrent())return;if(owner)owner.focusTarget=null;target.focus({preventScroll:true});});
+}
+function artworkGalleryCurrent(gallery){
+  return Boolean(gallery&&gallery===visibleArtworkGallery&&artworkSearchContextCurrent({...gallery.context,token:artworkTaskToken}));
+}
+async function presentArtworkDownloadReceipt(gallery=visibleArtworkGallery){
+  const receipt=gallery?.downloadReceipt;
+  if(!receipt||receipt.checking)return false;
+  const ownsReceipt=()=>artworkGalleryCurrent(gallery)&&gallery.downloadReceipt===receipt&&receipt.current();
+  if(!ownsReceipt()){gallery.downloadReceipt=null;return false;}
+  if(!libraryRenderAllowed()||artworkSearchFrozen)return false;
+  const epoch=artworkSearchViewEpoch;
+  receipt.checking=true;
+  let failure;
+  try{await checkArtworkSearchPower(gallery.result);}catch(error){failure=error;}
+  finally{receipt.checking=false;}
+  if(!ownsReceipt()){
+    if(gallery.downloadReceipt===receipt)gallery.downloadReceipt=null;
+    return false;
+  }
+  if(epoch!==artworkSearchViewEpoch||!libraryRenderAllowed()||artworkSearchFrozen){
+    if(libraryRenderAllowed()&&!artworkSearchFrozen)void presentArtworkDownloadReceipt(gallery);
+    return false;
+  }
+  gallery.downloadReceipt=null;
+  if(failure){
+    if(String(failure?.message||failure)==='media-power-superseded')rejectArtworkResult(gallery.result,gallery.context.searchKey);
+    else showError(failure,libraryNotice);
+    return false;
+  }
+  try{receipt.apply();return true;}
+  catch(error){showError(error,libraryNotice);return false;}
+}
+async function recheckVisibleArtworkGallery(){
+  const gallery=visibleArtworkGallery;
+  if(!gallery||!artworkGalleryCurrent(gallery)||!libraryRenderAllowed()||artworkSearchFrozen||gallery.epoch===artworkSearchViewEpoch||gallery.checking)return;
+  const epoch=artworkSearchViewEpoch;
+  gallery.checking=true;
+  try{
+    await checkArtworkSearchPower(gallery.result);
+  }catch(error){
+    if(artworkGalleryCurrent(gallery)&&epoch===artworkSearchViewEpoch&&libraryRenderAllowed()&&!artworkSearchFrozen)rejectArtworkResult(gallery.result,gallery.context.searchKey);
+    return;
+  }finally{
+    gallery.checking=false;
+    if(epoch!==artworkSearchViewEpoch)void recheckVisibleArtworkGallery();
+  }
+  if(!artworkGalleryCurrent(gallery)||epoch!==artworkSearchViewEpoch||!libraryRenderAllowed()||artworkSearchFrozen)return;
+  gallery.epoch=epoch;
+  const tasks=gallery.previewTasks.splice(0);
+  for(const task of tasks){if(artworkGalleryCurrent(gallery))task();}
+  const owner=artworkSearchPresentationOwner;
+  if(artworkSearchPresentationCurrent(owner)&&owner.focusTarget)requestArtworkSearchFocus(owner.focusTarget,owner);
 }
 async function fallbackArtworkCandidate(candidate, card, reason = 'preview', context = artworkSearchContext()) {
   // Loading a thumbnail is not user consent to download or apply another image.
@@ -4310,6 +4493,14 @@ async function fallbackArtworkCandidate(candidate, card, reason = 'preview', con
 }
 function renderArtworkCandidates(result,owner=artworkSearchPresentationOwner) {
   const context = artworkSearchContext();
+  context.artworkSearchPower=result.artworkSearchPower;
+  const gallery=visibleArtworkGallery={result,context,epoch:artworkSearchViewEpoch,previewTasks:[]};
+  const previewCurrent=()=>artworkGalleryCurrent(gallery)&&gallery.epoch===artworkSearchViewEpoch&&!artworkSearchFrozen;
+  const presentPreview=task=>queueArtworkCandidatePresentation(context,()=>{
+    if(!artworkGalleryCurrent(gallery))return;
+    if(previewCurrent())task();
+    else{gallery.previewTasks.push(task);void recheckVisibleArtworkGallery();}
+  });
   artworkCandidates = Array.isArray(result?.candidates) ? result.candidates.filter(candidate => candidate?.url || candidate?.previewUrl) : [];
   artworkUnavailableUrls.clear();
   $("#artwork-search-title").textContent = `选择${artworkLabel(artworkSearchSlot)}`;
@@ -4336,43 +4527,64 @@ function renderArtworkCandidates(result,owner=artworkSearchPresentationOwner) {
          // fall through to modal-level linear navigation.
          event.preventDefault();
          event.stopPropagation();
-         moveArtworkCandidateFocus(card, event.key);
+         if(previewCurrent()&&libraryRenderAllowed())moveArtworkCandidateFocus(card, event.key);
        }
      });
      const image = card.querySelector("img");
      image?.addEventListener("load", () => {
        // A Steam "_2x" filename is not proof of doubled pixel dimensions.
        if (!artworkSearchContextCurrent(context) || (candidate.previewUrl && candidate.previewUrl !== candidate.url)) return;
-       queueArtworkCandidatePresentation(context,()=>{if(!card.isConnected||!artworkCandidates.includes(candidate))return;const dimensionsLabel=card.querySelector(".artwork-candidate-meta")?.children[1];if(dimensionsLabel&&image.naturalWidth>0&&image.naturalHeight>0)dimensionsLabel.textContent=`${image.naturalWidth}×${image.naturalHeight}`;});
+       presentPreview(()=>{if(!card.isConnected||!artworkCandidates.includes(candidate))return;const dimensionsLabel=card.querySelector(".artwork-candidate-meta")?.children[1];if(dimensionsLabel&&image.naturalWidth>0&&image.naturalHeight>0)dimensionsLabel.textContent=`${image.naturalWidth}×${image.naturalHeight}`;});
      }, { once: true });
-     image?.addEventListener("error", () => { fallbackArtworkCandidate(candidate, card, 'preview', context).catch(error => { if (artworkSearchContextCurrent(context)) showError(error, libraryNotice); }); }, { once: true });
+     image?.addEventListener("error", () => {
+       presentPreview(()=>{
+         fallbackArtworkCandidate(candidate,card,'preview',context).catch(error=>{if(previewCurrent())showError(error,libraryNotice);});
+       });
+     }, { once: true });
     list.appendChild(card);
   }
   requestArtworkSearchFocus(list.querySelector(".artwork-candidate"),owner,context);
 }
 async function applyArtworkCandidate(candidate, card, galleryContext) {
-  if (!selectedActionGame || !candidate?.url || downloadingCandidateUrl || !card?.isConnected ||
-    !artworkCandidates.includes(candidate) || artworkUnavailableUrls.has(artworkCandidateKey(candidate))) return false;
-  // A failed download advances the write token; other cards in this same gallery remain selectable.
-  if (!galleryContext || !artworkSearchContextCurrent({ ...galleryContext, token: artworkTaskToken })) return false;
+  const gallery=visibleArtworkGallery,epoch=artworkSearchViewEpoch;
+  const intentToken=artworkTaskToken,slot=galleryContext?.slot,editor=editDraft,draft=artworkDraft;
+  const previousArtwork=draft[slot],previousDirty=draft.dirty[slot],picker=artworkPathRequests.get(slot);
+  const targetUnchanged=()=>editDraft===editor&&artworkDraft===draft&&draft[slot]===previousArtwork&&draft.dirty[slot]===previousDirty;
+  const selectable=()=>gallery?.context===galleryContext&&artworkGalleryCurrent(gallery)&&epoch===artworkSearchViewEpoch&&
+    artworkTaskToken===intentToken&&targetUnchanged()&&artworkPathRequests.get(slot)===picker&&
+    libraryRenderAllowed()&&!artworkSearchFrozen&&candidate?.url&&!downloadingCandidateUrl&&card?.isConnected&&
+    artworkCandidates.includes(candidate)&&!artworkUnavailableUrls.has(artworkCandidateKey(candidate));
+  if(!selectable())return false;
+  try{await checkArtworkSearchPower(gallery.result);}
+  catch(error){if(selectable())rejectArtworkResult(gallery.result,galleryContext.searchKey);return false;}
+  if(!selectable())return false;
   const context = artworkSearchContext();
   artworkPathRequests.delete(context.slot);
   const token = ++artworkTaskToken;
   context.token = token;
   artworkTaskInFlight = true;
   downloadingCandidateUrl = candidate.url; card?.classList.add("loading"); card?.setAttribute("aria-busy", "true");
+  const canApply=()=>artworkSearchContextCurrent(context)&&targetUnchanged()&&!artworkPathRequests.has(slot);
   let presentResult=null;
   try {
-    const result = await invoke("downloadArtworkCandidate", { ...(nativeCoverTarget(selectedActionGame)||{executable:context.executable}), type:context.type, url:candidate.url }, ARTWORK_SEARCH_TIMEOUT_MS);
-    if (!artworkSearchContextCurrent(context)) return false;
+    const result = await invokeArtworkSearchBound(galleryContext.artworkSearchPower,"downloadArtworkCandidate", { ...(nativeCoverTarget(selectedActionGame)||{executable:context.executable}), type:context.type, url:candidate.url }, ARTWORK_SEARCH_TIMEOUT_MS);
+    if (!canApply()) return false;
     if (typeof result?.path !== 'string' || !result.path.trim()) throw new Error('图片下载没有返回有效文件，请选择其他候选。');
-    artworkDraft[context.slot] = { state: "set", asset: { path: result.path, file: result.path, width: result.width, height: result.height, provider: candidate.provider || "baidu-image", source: "search" } };
-    markArtworkDraftDirty(context.slot);
-    presentResult=()=>{$("#artwork-search-modal").classList.add("hidden");renderArtworkDraft();ownerFocusForCover(context.slot);showNotice(artworkLabel(context.slot)+"已下载，请点击“保存内容”。",false,libraryNotice);};
-    return true;
+    // Hold only the receipt; a resume can recheck it without replaying the download.
+    gallery.downloadReceipt={current:canApply,apply:()=>{
+      artworkDraft[context.slot]={state:"set",asset:{path:result.path,file:result.path,width:result.width,height:result.height,provider:candidate.provider||"baidu-image",source:"search"}};
+      markArtworkDraftDirty(context.slot);
+      visibleArtworkGallery=null;
+      $("#artwork-search-modal").classList.add("hidden");renderArtworkDraft();ownerFocusForCover(context.slot);showNotice(artworkLabel(context.slot)+"已下载，请点击“保存内容”。",false,libraryNotice);
+    }};
+    return await presentArtworkDownloadReceipt(gallery);
   } catch (error) {
-    if (artworkSearchContextCurrent(context) && !String(error?.message || error).includes("CANCELLED")) {
-      presentResult=async()=>{const switched=await fallbackArtworkCandidate(candidate,card,'download',context);if(!switched&&artworkSearchContextCurrent(context))showError(error,libraryNotice);};
+    if (canApply() && !String(error?.message || error).includes("CANCELLED")) {
+      presentResult=async()=>{
+        if(!artworkGalleryCurrent(gallery)||!canApply())return;
+        if(String(error?.message||error)==='media-power-superseded'){rejectArtworkResult(gallery.result,galleryContext.searchKey);return;}
+        const switched=await fallbackArtworkCandidate(candidate,card,'download',context);if(!switched&&artworkSearchContextCurrent(context))showError(error,libraryNotice);
+      };
     }
     return false;
   } finally {
@@ -4390,6 +4602,7 @@ async function searchArtwork(type) {
   $('#artwork-video-title-form').classList.add('hidden');
   if (!selectedActionGame) { showNotice("请先打开一个游戏卡片的编辑页面。", true, libraryNotice); return; }
   const token = ++artworkTaskToken;
+  visibleArtworkGallery=null;
   downloadingCandidateUrl = '';
   artworkTaskInFlight = true;
   artworkSearchSlot = ['cover', 'long', 'wallpaper'].includes(type) ? type : 'cover';
@@ -4403,14 +4616,14 @@ async function searchArtwork(type) {
   $("#artwork-search-modal").classList.remove("hidden");
   const game=selectedActionGame,context=artworkSearchContext(),key=artworkSearchCacheKey(game,artworkSearchType),owner=beginArtworkSearchPresentation(()=>artworkSearchContextCurrent(context)&&artworkSearchCacheKey(selectedActionGame,context.type)===key);
   owner.restoreFocus=()=>ownerFocusForCover(context.slot);
-  try { const result = await ensureArtworkSearch(game, artworkSearchType); queueArtworkSearchPresentation(owner,()=>renderArtworkCandidates(result,owner)); }
+  try { const result = await ensureArtworkSearch(game, artworkSearchType); queueCheckedArtworkSearch(owner,result,key); }
   catch (error) { if (!String(error?.message || error).includes("CANCELLED")) queueArtworkSearchPresentation(owner,()=>{ $("#artwork-search-list").innerHTML = '<div class="search-loading error">搜索失败，可返回后改用“指定图片”</div>'; showError(error, libraryNotice); }); }
   finally { if (token === artworkTaskToken) artworkTaskInFlight = false; }
 }
 function cancelArtworkTask() {
   const owner=artworkSearchPresentationOwner;
   const restoreFocus=artworkSearchPresentationCurrent(owner)?owner.restoreFocus:null;
-  retireArtworkSearchPresentation();artworkTaskToken++;artworkTaskInFlight=false;downloadingCandidateUrl='';
+  retireArtworkSearchPresentation();visibleArtworkGallery=null;artworkTaskToken++;artworkTaskInFlight=false;downloadingCandidateUrl='';
   $('#artwork-search-modal')?.classList.add('hidden');invoke('cancelArtwork').catch(()=>{});
   if(selectedActionGame)renderArtworkDraft();restoreFocus?.();
 }
@@ -4867,7 +5080,7 @@ function presentSteamAdd(result, directories, dataRoot, gameName = '', singleTas
   presentLibraryAction(()=>showSteamAddNotice(message,Boolean(warning||counts.failed||counts.skipped||counts.partial||counts.unknown||!outcomes.size),dataRoot), 'steam-commit-notice-presentation');
   return {outcomes,accountStates};
 }
-async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback, steamCommitFeedback) {
+async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback, steamCommitFeedback, submit = bindWorkspaceActionInvoke()) {
   const context = captureSteamActionContext(), owner = { kind: 'command', context };
   if (steamCommitFeedback && librarySteamCardCommitFeedback === steamCommitFeedback) steamCommitFeedback.busyOwner = owner;
   const artworkReturn = command === 'refreshSteamArtwork' && editorOpen() && activeWorkspaceModal() === $('#edit-modal')
@@ -4886,7 +5099,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
   }
   clearNotice();setBusy(true, title, detail, owner);
   try {
-    let result = await invoke(command, args);
+    let result = await submit(command, args);
     if(scanRootOperation){
       if(!current())return false;
       const receipt=result?.scanRootChange;
@@ -4907,7 +5120,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
       }
       if(cancelInFlight)throw new Error('TASK_CANCELLED');
       setBusy(true,'正在更新游戏库',detail,owner);
-      result=await invoke('rescanChangedRoots');
+      result=await submit('rescanChangedRoots');
       if(current()&&(!matches(result)||result?.readOnly===true))throw new Error('扫描结果不属于当前游戏库。');
       if(current())++silentSteamReconcileRevision;
       onSnapshot=null;
@@ -4928,7 +5141,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
       onSnapshot=null;
       if(cancelInFlight)throw new Error('TASK_CANCELLED');
       setBusy(true,'正在更新游戏库',detail,owner);
-      result=await invoke('rescanManualGame');
+      result=await submit('rescanManualGame');
       if(current()&&(typeof result?.dataRoot!=='string'||!matches(result)||result?.readOnly===true))throw new Error('扫描结果不属于当前游戏库。');
       if(current())++silentSteamReconcileRevision;
     }
@@ -5150,6 +5363,7 @@ async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitl
     const keyFeedback=Boolean(feedback&&owner.context.dataRoot&&libraryInteractionFeedbackAvailable&&libraryRenderAllowed());
     const result = await invoke(command,keyFeedback?{keyFeedback:true}:{});
     if (!current() || result?.cancelled !== false || typeof result.path !== 'string' || !result.path.trim()) return;
+    const submit = bindWorkspacePickerInvoke(result);
     owner.picking = false;
     const pickerFeedbackToken=keyFeedback&&typeof result.pickerFeedbackToken==='string'&&/^[1-9][0-9]{0,19}$/.test(result.pickerFeedbackToken)
       ? result.pickerFeedbackToken : null;
@@ -5160,7 +5374,7 @@ async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitl
          normalizedUiPath(reply.dataRoot)!==owner.context.dataRoot)return;
       if((addCommand==='addRoot'?reply.scanRootChange:reply.manualGameChange)?.changed===true)
         libraryInteractionMessage('libraryPathWriteFeedback',{pickerFeedbackToken});
-    });
+    },undefined,undefined,submit);
   } catch (error) { if (current()) showError(error, libraryNotice); }
   finally { if (libraryPathPickerOwner === owner) libraryPathPickerOwner = null; }
 }
@@ -5269,7 +5483,7 @@ function closeSteamAddNotice() {
 }
 $('#steam-add-notice-close').addEventListener('click', closeSteamAddNotice);
 $('#steam-add-notice-confirm').addEventListener('click', closeSteamAddNotice);
-async function closeSteamOnly(expectedClient, statusFeedback) {
+async function closeSteamOnly(expectedClient, statusFeedback, submit = bindWorkspaceActionInvoke()) {
   const steamClient = captureSteamClient({ steamClient: expectedClient });
   if (!steamClient || !steamClientCurrent(steamClient)) {
     showNotice('Steam 实例或电源状态已变化，请重新确认关闭。', true, libraryNotice);
@@ -5277,7 +5491,7 @@ async function closeSteamOnly(expectedClient, statusFeedback) {
   }
   const context = captureSteamActionContext();
   const submitted = await runBusy('closeSteam', '正在关闭 Steam', '正在请求 Steam 保存数据并温和退出。',
-    { steamClient }, '已提交 Steam 温和退出请求；请以当前运行状态为准。', undefined, undefined, statusFeedback);
+    { steamClient }, '已提交 Steam 温和退出请求；请以当前运行状态为准。', undefined, undefined, statusFeedback, submit);
   if (steamActionContextCurrent(context)) await refreshSteamRuntimeState(true);
   return submitted;
 }
@@ -5329,6 +5543,8 @@ function batchSteamCommitPrimaries(directories) {
   return primaries.size === directories.length ? primaries : null;
 }
 async function requestSteamCommit() {
+  const workspaceActionPowerAtRequest = workspaceActionPower;
+  const submit = bindWorkspaceActionInvoke();
   if (steamActionContextCurrent(steamCommitRequestInFlight)||steamActionContextCurrent(pendingSteamCommitArguments?.context)||steamActionContextCurrent(steamCommitConfirmationPreflight)||!$('#steam-commit-modal').classList.contains('hidden')) return;
   if (!libraryRenderAllowed() || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState) ||
       !workspaceInputTarget($('#commit-button'))) return;
@@ -5347,7 +5563,7 @@ async function requestSteamCommit() {
   if (!count) return showSteamAddNotice('当前页面没有已选中的项目。', true);
   steamCommitRequestInFlight = context;
   try {
-    const preflight = await invoke('steamCommitPreflight');
+    const preflight = await submit('steamCommitPreflight');
     if (!current() || !libraryRenderAllowed() || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState)) return;
     applySteamRuntimeState(preflight);
     if (preflight?.steamRunning === true) {
@@ -5356,11 +5572,12 @@ async function requestSteamCommit() {
       const accepted = await askConfirm('Steam 正在运行',
         'Steam 正在运行，确认后只请求 Steam 温和退出，不会启动游戏；关闭完成后请再次点击加入按钮。',
         '关闭 Steam', { current: () => current() && steamClientCurrent(steamClient) });
-      if (accepted && current()) await closeSteamOnly(steamClient);
+      if (accepted && current()) await closeSteamOnly(steamClient, undefined, submit);
       return;
     }
     if (preflight?.steamRunning !== false) throw new Error('无法确认 Steam 是否已关闭，未写入，请重新检测。');
-    pendingSteamCommitArguments = { target, context, primaries, samePage, current };
+    pendingSteamCommitArguments = { target, context, primaries, samePage, current,
+      submit: workspaceActionPowerAtRequest ? submit : undefined };
     presentPendingSteamCommit();
   } catch (error) { if (steamActionContextCurrent(context)) showSteamAddNotice(error?.message || String(error), true, context.dataRoot); }
   finally { if (steamCommitRequestInFlight === context) steamCommitRequestInFlight = false; }
@@ -5501,6 +5718,7 @@ async function confirmBatchSteamCommit(withFeedback = false) {
   closeSteamCommit();
   if (!request?.target.selectedGameDirectories.length) return;
   const { target, context, primaries, current, samePage } = request;
+  const submit = request.submit ?? bindWorkspaceActionInvoke();
   if (!current()) return showSteamAddNotice('游戏库或页面已变化，请重新选择要加入的游戏。', true);
   let intent;
   if (withFeedback && context.dataRoot) {
@@ -5514,7 +5732,7 @@ async function confirmBatchSteamCommit(withFeedback = false) {
   try {
     let preflight;
     steamCommitConfirmationPreflight=context;
-    try { preflight=await invoke('steamCommitPreflight'); }
+    try { preflight=await submit('steamCommitPreflight'); }
     finally { if(steamCommitConfirmationPreflight===context)steamCommitConfirmationPreflight=null; }
     if (!current() || !libraryRenderAllowed() || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState)) return;
     applySteamRuntimeState(preflight);
@@ -5525,9 +5743,9 @@ async function confirmBatchSteamCommit(withFeedback = false) {
         'Steam 在确认期间重新启动了，当前不能导入。确认后只关闭 Steam，关闭完成后请再次点击加入按钮。',
         '关闭 Steam', { current: () => current() && steamClientCurrent(steamClient) });
       if (!accepted || !current()) return;
-      await closeSteamOnly(steamClient);
+      await closeSteamOnly(steamClient, undefined, submit);
     } else if (preflight?.steamRunning === false) await runBusy('commit', '正在事务写入 Steam',
-      '逐账户备份、暂存、写入并重新解析 shortcuts.vdf。', target, '', undefined, undefined, intent);
+      '逐账户备份、暂存、写入并重新解析 shortcuts.vdf。', target, '', undefined, undefined, intent, submit);
     else throw new Error('无法确认 Steam 是否已关闭，未写入，请重新检测。');
   } catch (error) { if (steamActionContextCurrent(context)) showSteamAddNotice(error?.message || String(error), true, context.dataRoot); }
   finally {
@@ -5561,6 +5779,7 @@ $('#delete-button').addEventListener('click', requestSteamDelete);
 $('#steam-delete-close').addEventListener('click', closeSteamDelete);
 $('#steam-delete-cancel').addEventListener('click', closeSteamDelete);
 async function confirmBatchSteamRemoval(withFeedback=false) {
+  const submit = bindWorkspaceActionInvoke();
   if(activeWorkspaceModal()!==$('#steam-delete-modal')||!workspaceInputTarget($('#steam-delete-confirm')))return;
   const request = pendingSteamDeleteArguments;
   closeSteamDelete();
@@ -5577,7 +5796,7 @@ async function confirmBatchSteamRemoval(withFeedback=false) {
     if(withFeedback)steamRemovalFeedback.accept();
     steamCommitConfirmationPreflight=context;
     let preflight;
-    try { preflight=await invoke('steamCommitPreflight'); }
+    try { preflight=await submit('steamCommitPreflight'); }
     finally { if(steamCommitConfirmationPreflight===context)steamCommitConfirmationPreflight=null; }
     if(!cardsCurrent()||!libraryRenderAllowed())return;
     const running=preflight?.steamRunning,client=captureSteamClient(preflight);
@@ -5593,7 +5812,7 @@ async function confirmBatchSteamRemoval(withFeedback=false) {
     if(!ready())return;
     const target=running?{...request.target,forceCloseSteam:true,steamClient:client}:request.target;
     await runBusy('deleteFromSteam', '正在事务删除 Steam 快捷方式',running?'正在退出 Steam，再逐账户备份、删除并校验。':'逐账户备份、暂存、删除并校验 shortcuts.vdf。',
-      target,'Steam 快捷方式删除已处理，本地游戏库记录已保留。',undefined,steamRemovalFeedback);
+      target,'Steam 快捷方式删除已处理，本地游戏库记录已保留。',undefined,steamRemovalFeedback,undefined,submit);
   } catch(error) { if(owned())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot); }
   finally { steamRemovalFeedback.retire();if(batchSteamRemovalRequest===context)batchSteamRemovalRequest=null;presentQueuedConfirmations(); }
 }
@@ -5648,6 +5867,7 @@ $('#identity-steam-id-clear').addEventListener('click',event=>{
 $('#identity-name').addEventListener('input', () => { syncIdentityDraft('name'); renderEditDraft(selectedActionGame); });
 $('#identity-steam-id').addEventListener('input', () => { syncIdentityDraft('steamId'); renderEditDraft(selectedActionGame); });
 async function saveEditorContent(withFeedback) {
+  const submit = bindWorkspaceActionInvoke();
   if(!editorSaveFeedbackCurrent()||!workspaceInputTarget($('#edit-save-content')))return;
   if(!editDraft||!(selectedActionGame?.primaryExecutable||nativeEditorMissingPrimary(selectedActionGame)))return;
   const epoch=editPresentationEpoch,context=captureSteamActionContext();
@@ -5657,7 +5877,7 @@ async function saveEditorContent(withFeedback) {
     keyFor(selectedActionGame||{})===keyFor(saved)&&normalizedUiPath(selectedActionGame?.primaryExecutable)===normalizedUiPath(saved.primaryExecutable)&&
     canRepairEditorSteamArtwork();
   if(!current())return;
-  await requestEditorSteamArtworkRepair(true);
+  await requestEditorSteamArtworkRepair(true,false,submit);
 }
 $('#edit-save-content').addEventListener('click',event=>{
   void saveEditorContent(event.isTrusted&&workspaceFeedbackTarget(event.currentTarget));
@@ -5665,6 +5885,7 @@ $('#edit-save-content').addEventListener('click',event=>{
 $('#edit-remove-game').addEventListener('click',requestEditorRecordRemoval);
 let editorSteamRemovalRequest=null;
 async function requestEditorSteamRemoval() {
+  const submit = bindWorkspaceActionInvoke();
   const draft=editDraft,game=draft?.original,epoch=editPresentationEpoch,context=captureSteamActionContext();
   const sameEditor=()=>steamActionContextCurrent(context)&&editDraft===draft&&epoch===editPresentationEpoch&&
     !$('#edit-modal').classList.contains('hidden');
@@ -5673,7 +5894,7 @@ async function requestEditorSteamRemoval() {
   const steamRemovalFeedback=createLibraryGameRemovalFeedback(context,sameEditor);
   editorSteamRemovalRequest=context;
   try {
-    const preflight=await invoke('steamCommitPreflight');
+    const preflight=await submit('steamCommitPreflight');
     if(!current())return;
     const running=preflight?.steamRunning,client=captureSteamClient(preflight);
     applySteamRuntimeState(preflight);
@@ -5687,12 +5908,13 @@ async function requestEditorSteamRemoval() {
     const target={...selectedTargetArguments([game.gameDirectory]),expectedPrimaryExecutable:game.primaryExecutable};
     if(running){target.forceCloseSteam=true;target.steamClient=client;}
     await runBusy('deleteFromSteam','正在移出 Steam',running?'正在退出 Steam，并备份、删除和校验这张快捷方式。':'正在备份、删除和校验这张快捷方式。',
-      target,'已移出 Steam，本地游戏库记录已保留。',undefined,steamRemovalFeedback);
+      target,'已移出 Steam，本地游戏库记录已保留。',undefined,steamRemovalFeedback,undefined,submit);
   } catch(error) { if(current())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot); }
   finally { steamRemovalFeedback.retire();editorSteamRemovalRequest=null; }
 }
 $('#edit-remove-from-steam').addEventListener('click',requestEditorSteamRemoval);
 async function requestEditorShortcutLifetime() {
+  const submit = bindWorkspaceActionInvoke();
   const target = editorShortcutLifetimeTarget(), draft = editDraft, epoch = editPresentationEpoch;
   const context = captureSteamActionContext();
   const key = JSON.stringify(target);
@@ -5705,7 +5927,7 @@ async function requestEditorShortcutLifetime() {
   const { restore, ...args } = target;
   const title = restore ? '还原 Steam 启动方式' : '修复 Steam 运行状态';
   const checkOffline = async () => {
-    const facts = await invoke('steamCommitPreflight');
+    const facts = await submit('steamCommitPreflight');
     if (!current() || !canProceed()) return false;
     if (facts?.steamRunning !== false) throw new Error('请先完全退出 Steam，再重新操作。未修改卡片。');
     return true;
@@ -5720,7 +5942,7 @@ async function requestEditorShortcutLifetime() {
   renderEditorShortcutLifetime();
   try {
     if (!await checkOffline() || !current()) return;
-    const preview = await invoke(restore ? 'planRestoreSteamShortcutLifetime' : 'planSteamShortcutLifetime', args);
+    const preview = await submit(restore ? 'planRestoreSteamShortcutLifetime' : 'planSteamShortcutLifetime', args);
     if (!current() || !canProceed()) return;
     const currentSha256 = restore ? preview?.currentSha256 : preview?.beforeSha256;
     if (!receiptMatches(preview, false) || !validHash(currentSha256) || (restore && !validTransaction(preview.transactionId)))
@@ -5731,7 +5953,7 @@ async function requestEditorShortcutLifetime() {
         !current() || !canProceed() || !await checkOffline() || !current() || !canProceed()) return;
     const transaction = restore ? { transactionId: preview.transactionId } : {};
     submitted = true;
-    const result = await invoke(restore ? 'restoreSteamShortcutLifetime' : 'applySteamShortcutLifetime',
+    const result = await submit(restore ? 'restoreSteamShortcutLifetime' : 'applySteamShortcutLifetime',
       { ...args, ...transaction, currentSha256, steamClosedConfirmed: true });
     if (!receiptMatches(result, true) || result.beforeSha256 !== currentSha256 || !validHash(result.afterSha256) ||
         !validTransaction(result.transactionId)) throw new Error('写入回执无法核对。');
@@ -5946,8 +6168,14 @@ function routeWorkspaceAction(action, feedback = false) {
   return before ? workspaceActionResult(actionName, before, directional) : true;
 }
 window.addEventListener('workspace-action', event => {
-  if (event.ymccFeedback === 0) event.ymccFeedback = routeWorkspaceAction(event.detail, true);
-  else routeWorkspaceAction(event.detail);
+  const previous = workspaceActionPower;
+  workspaceActionPower = event.ymccPower ?? previous;
+  try {
+    if (event.ymccFeedback === 0) event.ymccFeedback = routeWorkspaceAction(event.detail, true);
+    else routeWorkspaceAction(event.detail);
+  } finally {
+    workspaceActionPower = previous;
+  }
 });
 window.addEventListener('keydown', routeWorkspaceKey);
 let refreshAfterScrapeTimer = 0;
@@ -6035,6 +6263,8 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
+document.addEventListener('freeze',()=>{artworkSearchFrozen=true;++artworkSearchViewEpoch;cancelArtworkPreviewWarmups();});
+document.addEventListener('resume',()=>{artworkSearchFrozen=false;syncEditorSearchActivity();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){retireLibraryPathPicker();libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;manualRefreshFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 document.addEventListener('focusin',()=>{
   if(libraryGameRemovalFeedback?.owner&&activeWorkspaceModal()!==busy)libraryGameRemovalFeedback=null;
@@ -6080,7 +6310,7 @@ window.addEventListener('pagehide',()=>{
   syncLibraryAnimationActivity();
   if(identitySearchOwner||identitySearchInFlight)retireIdentitySearch();
   cancelArtworkPreviewWarmups();
-  if(artworkSearchPresentationOwner){retireArtworkSearchPresentation();$('#artwork-search-modal')?.classList.add('hidden');}
+  if(artworkSearchPresentationOwner||visibleArtworkGallery)retireArtworkSearchPresentation(true);
   silentRenderPending=false;silentRefreshDeferredRender=false;silentRefreshInFlight=null;
   if(refreshAfterScrapeTimer)clearTimeout(refreshAfterScrapeTimer);
   refreshAfterScrapeTimer=0;
@@ -6369,7 +6599,7 @@ function syncUpdateSteamArtworkButton() {
   updateSteamArtworkButton.innerHTML = `修复Steam素材 <span class="count-label">${formatSelectedCount(count)}</span>`;
 }
 let steamArtworkRequestInFlight = false;
-async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave = false, batchCards = null, withFeedback = false) {
+async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave = false, batchCards = null, withFeedback = false, submit = bindWorkspaceActionInvoke()) {
   if (steamArtworkRequestInFlight && steamActionContextCurrent(steamArtworkRequestInFlight)) return;
   const context = captureSteamActionContext();
   const page=librarySidebarState()?.page,tab=activeTab;
@@ -6393,7 +6623,7 @@ async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave
   };
   try {
     if(withFeedback&&!afterSave)acceptFeedback();
-    const preflight = await invoke('steamCommitPreflight');
+    const preflight = await submit('steamCommitPreflight');
     if (!current()) {
       if(batchCards&&steamActionContextCurrent(context))showNotice('Steam 卡片状态已变化，未同步素材。请刷新后重新选择。',true,libraryNotice);
       return;
@@ -6434,7 +6664,7 @@ async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave
           libraryInteractionMessage('librarySteamCardCommitFeedback',{sequence,committed:true});
         }
         if(editorOwner)applyJoinedEditorArtworkRepair(result,editorOwner);
-      });
+      },undefined,undefined,submit);
   } catch (error) { if (current()) showSteamArtworkNotice(error?.message || String(error), true, context.dataRoot); }
   finally { retire();if (steamArtworkRequestInFlight === context) steamArtworkRequestInFlight = false; }
 }
@@ -6444,14 +6674,14 @@ function requestBatchSteamArtworkRepair(withFeedback=false) {
   return requestSteamArtworkRepair([...cards.keys()],null,false,cards,withFeedback);
 }
 updateSteamArtworkButton.addEventListener('click',event=>requestBatchSteamArtworkRepair(workspaceTouchFeedback(event,event.currentTarget)));
-function requestEditorSteamArtworkRepair(afterSave = false,withFeedback = false) {
+function requestEditorSteamArtworkRepair(afterSave = false,withFeedback = false,submit = bindWorkspaceActionInvoke()) {
   if (!canRepairEditorSteamArtwork()||(!afterSave&&!workspaceInputTarget($('#edit-repair-steam-artwork')))) return;
   const game=selectedActionGame,epoch=editPresentationEpoch;
   const key=keyFor(game),executable=normalizedUiPath(game.primaryExecutable),dataRoot=normalizedUiPath(snapshot.dataRoot);
   const current=()=>epoch===editPresentationEpoch&&dataRoot===normalizedUiPath(snapshot.dataRoot)&&!$('#edit-modal').classList.contains('hidden')&&
     editDraft?.game===selectedActionGame&&keyFor(selectedActionGame||{})===key&&normalizedUiPath(selectedActionGame?.primaryExecutable)===executable&&
     (!afterSave||libraryRenderAllowed());
-  return requestSteamArtworkRepair([game.gameDirectory],{key,executable,current,primaryExecutable:game.primaryExecutable,card:joinedArtworkCardKey(game.steam)},afterSave,null,withFeedback);
+  return requestSteamArtworkRepair([game.gameDirectory],{key,executable,current,primaryExecutable:game.primaryExecutable,card:joinedArtworkCardKey(game.steam)},afterSave,null,withFeedback,submit);
 }
 $('#edit-repair-steam-artwork').addEventListener('click',event=>requestEditorSteamArtworkRepair(false,workspaceTouchFeedback(event,event.currentTarget)));
 
@@ -6563,7 +6793,7 @@ function retainSharedWallpaperPreviews(owner,receipt){
 }
 function captureSharedWallpaperWrite(game=selectedActionGame){
   if(!game)return null;
-  return {key:keyFor(game),executable:normalizedUiPath(game.primaryExecutable||''),dataRoot:normalizedUiPath(snapshot.dataRoot),target:{...sharedWallpaperTarget(game)},entry:game.gameMedia?{...game.gameMedia}:null};
+  return {key:keyFor(game),executable:normalizedUiPath(game.primaryExecutable||''),dataRoot:normalizedUiPath(snapshot.dataRoot),target:{...sharedWallpaperTarget(game)},entry:game.gameMedia?{...game.gameMedia}:null,submit:bindWorkspaceActionInvoke()};
 }
 function pendingSharedWallpaperPlayback(game=selectedActionGame){
   if(!game||!sharedWallpaperActivePlayback&&!sharedWallpaperPendingPlayback.size)return null;
@@ -6770,8 +7000,8 @@ async function updateSharedWallpaper(action,extra={},owner=captureSharedWallpape
   if(sharedWallpaperBusy||!owner)return false;sharedWallpaperBusy=true;
   const epoch=editPresentationEpoch;
   try{
-    const entry=owner.entry||await invoke('mediaCreate',owner.target);
-    const next=await invoke('mediaEdit',{...entry,...extra,action});
+    const entry=owner.entry||await owner.submit('mediaCreate',owner.target);
+    const next=await owner.submit('mediaEdit',{...entry,...extra,action});
     const live=snapshot.gameMedia?.entries?.[entry.key];
     const sameModeRevision=action==='mode'&&live?.bindingRevision===next?.bindingRevision;
     if(action==='mode'&&(!sameWallpaperPlaybackBinding(entry,next)||!Number.isSafeInteger(entry.bindingRevision)||
@@ -6971,14 +7201,15 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null,manualQuery=nu
   lease.onError=searchError;
   try{
     if(detached){
-      const entry=await invoke('mediaCreate',owner.target);if(!current()){staleSearch();return false;}
+      const entry=await owner.submit('mediaCreate',owner.target);if(!current()){staleSearch();return false;}
       if(entry?.key!=='steam-'+searchAppId||Number(entry.appId||0)!==Number(searchAppId)||!entry.identityVerified||!Number.isSafeInteger(Number(entry.bindingRevision))||entry.deleted)throw new Error('动态壁纸没有返回当前 Steam AppID 的有效媒体记录，请重试');
       const known=snapshot.gameMedia?.entries?.[entry.key];
       if(known&&(known.deleted||Number(known.appId||0)!==Number(entry.appId)||Number(known.bindingRevision||0)>Number(entry.bindingRevision))){staleSearch();return false;}
       snapshot.gameMedia={...snapshot.gameMedia,entries:{...snapshot.gameMedia?.entries,[entry.key]:entry}};
       owner.entry=entry;
     }
-    const result=consoleSearch?await invoke('mediaSearchConsoleVideos',{executable:localExecutable,query:searchTitle,useLocalTitleFallback:manualQuery===null}):await invoke('mediaSearchVideos',owner.entry||owner.target);
+    const result=consoleSearch?await owner.submit('mediaSearchConsoleVideos',{executable:localExecutable,query:searchTitle,useLocalTitleFallback:manualQuery===null}):await owner.submit('mediaSearchVideos',owner.entry||owner.target);
+    return queueCheckedArtworkSearch(lease,result,null,()=>{
     if(!current()){staleSearch();return false;}
     if(Number(result?.appId||0)!==Number(searchAppId))throw new Error('动态壁纸搜索返回了其他 Steam AppID，请重新搜索');
     if(consoleSearch&&result?.candidates?.length){
@@ -6995,8 +7226,6 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null,manualQuery=nu
       const known=snapshot.gameMedia?.entries?.[entryKey];
       return owner.dataRoot===normalizedUiPath(snapshot.dataRoot)&&known?.key===entryKey&&!known.deleted&&Number(known.appId||0)===Number((owner.entry||owner.target)?.appId||0)&&Number(known.bindingRevision||0)<=Number(revision||0);
     };
-    return queueArtworkSearchPresentation(lease,()=>{
-    if(!current()){staleSearch();return;}
     const candidates=Array.isArray(result?.candidates)?result.candidates:[];
     document.getElementById('artwork-search-summary').textContent=(result.query||'当前游戏')+' · '+candidates.length+' 个动态壁纸候选 · '+(consoleSearch?'选择后开始下载':'选择后后台下载');
     document.getElementById('artwork-search-empty').textContent=candidates.length?'':consoleSearch?'非 Steam 素材目录暂无匹配，可指定本地视频。':'该游戏暂无可用的官方预告片，可返回后指定本地视频。';document.getElementById('artwork-search-empty').classList.toggle('hidden',candidates.length!==0);
@@ -7006,43 +7235,50 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null,manualQuery=nu
       if(candidate.previewUrl){const img=document.createElement('img');img.src=candidate.previewUrl;img.alt=candidate.title||'动态壁纸';img.loading='lazy';img.addEventListener('error',()=>{preview.textContent=sourceLabel;},{once:true});preview.appendChild(img);}else preview.textContent=sourceLabel;
       const qualityLabel=()=>consoleSearch?sourceLabel+' · '+candidate.quality:qualitySelect.value+'p 优先';
       const title=document.createElement('strong');title.className='artwork-candidate-title';title.textContent=candidate.title||sourceLabel;const meta=document.createElement('span');meta.className='artwork-candidate-meta';meta.textContent=qualityLabel();card.append(preview,title,meta);
-      card.addEventListener('click',async()=>{if(!current()){staleSearch();return;}if(sharedWallpaperBusy)return;sharedWallpaperBusy=true;card.disabled=true;setSharedWallpaperDownloadRequest(owner,{phase:'submitting',token,consoleTransfer:consoleSearch,assetId:owner.entry?.assets?.dynamic?.id});meta.textContent='正在加入下载队列…';
+      card.addEventListener('click',async()=>{if(artworkSearchFrozen||!libraryRenderAllowed())return;if(!current()){staleSearch();return;}if(sharedWallpaperBusy)return;sharedWallpaperBusy=true;card.disabled=true;setSharedWallpaperDownloadRequest(owner,{phase:'submitting',token,consoleTransfer:consoleSearch,assetId:owner.entry?.assets?.dynamic?.id});meta.textContent='正在加入下载队列…';
+        const viewEpoch=artworkSearchViewEpoch;
+        const viewCurrent=()=>viewEpoch===artworkSearchViewEpoch&&!artworkSearchFrozen&&libraryRenderAllowed()&&ownerCurrent()&&token===artworkTaskToken;
+        const canPresentReceipt=async()=>{
+          if(!presenting()||!viewCurrent())return false;
+          try{await checkArtworkSearchPower(result);}catch{return false;}
+          return presenting()&&viewCurrent();
+        };
         try{const target=owner.entry||owner.target;
           if(consoleSearch){
             const progress=document.createElement('progress');progress.setAttribute('aria-label','动态壁纸下载');meta.textContent='正在下载 MP4…';card.appendChild(progress);
             try{
-              const received=await invoke('mediaDownloadConsoleVideo',{executable:localExecutable,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id});
+              const received=await invokeArtworkSearchBound(result.artworkSearchPower,'mediaDownloadConsoleVideo',{executable:localExecutable,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id},0);
               const asset=received?.assets?.dynamic;
               if(received?.deleted||received?.dynamicReady!==true||asset?.kind!=='video'||!asset.id||
                   !Number.isSafeInteger(received.bindingRevision)||received.bindingRevision<=Number(result.bindingRevision)||
                   normalizedUiPath(received.executable||'')!==owner.executable){
                 throw new Error('下载未返回当前游戏的新动态壁纸，请刷新后确认。');
               }
-              const canPresent=current();
               const settled=settleSharedWallpaperWrite(owner,received,target);
               if(settled)renderCardOperationLibrary('console-video-download-presentation');
               const activeAsset=owner.entry?.assets?.dynamic;
-              if(canPresent&&settled&&owner.entry.dynamicReady===true&&activeAsset?.id===asset.id){
+              const matched=settled&&owner.entry.dynamicReady===true&&activeAsset?.id===asset.id;
+              if(matched&&await canPresentReceipt()&&viewCurrent()&&owner.entry?.assets?.dynamic?.id===asset.id){
                 modal.classList.add('hidden');lease.restoreFocus?.();showNotice('动态壁纸已下载。',false,libraryNotice);
-              }else if(presenting()){staleSearch();}
+              }else if(!matched&&presenting()&&viewCurrent()){staleSearch();}
             }finally{progress.remove();}
             return;
           }
-          const received=await invoke('mediaSelectVideo',{...target,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id,preferredHeight:Number(qualitySelect.value)||720});const next=retainSharedWallpaperPreviews(owner,received);
+          const received=await invokeArtworkSearchBound(result.artworkSearchPower,'mediaSelectVideo',{...target,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id,preferredHeight:Number(qualitySelect.value)||720},0);const next=retainSharedWallpaperPreviews(owner,received);
           if(!next?.key||entryKey&&next.key!==entryKey||Number(next.appId||0)!==Number(target.appId||0)||!Number.isFinite(Number(next.bindingRevision))||Number(next.bindingRevision)<Number(result.bindingRevision||0))throw new Error('选择或下载请求未返回有效的游戏回执，请重试');
           // Back retires this gallery, not a submitted native write. Settle only
           // the captured media record; later bindings and removals take precedence.
-          const canPresent=presenting(),attach=ownerCurrent()||(detached&&ownerPresent()&&sharedWallpaperSearchAppId()===searchAppId);
+          const attach=ownerCurrent()||(detached&&ownerPresent()&&sharedWallpaperSearchAppId()===searchAppId);
           if(!selectionCanSettle(next.bindingRevision))return;
           snapshot.gameMedia={...snapshot.gameMedia,entries:{...snapshot.gameMedia?.entries,[next.key]:next}};
           setSharedWallpaperDownloadRequest(owner,{phase:'queued',token,mediaKey:next.key,selectionToken:next.selectedVideo?.selectionToken,revision:Number(next.bindingRevision||0),assetId:owner.entry?.assets?.dynamic?.id});
           if(attach&&detached){selectedActionGame.gameMedia=next;if(editDraft?.game===selectedActionGame)editDraft.wallpaperPreviewAppId=searchAppId;owner.entry=next;presentSharedWallpaperEditor();}
           else if(attach)applySharedWallpaperWrite(owner,next);else owner.entry=next;
-          if(!canPresent){renderCardOperationLibrary('video-selection-background-render');return;}
+          if(!await canPresentReceipt()||!viewCurrent()||!selectionCanSettle(next.bindingRevision)){renderCardOperationLibrary('video-selection-background-render');return;}
           closeWorkspaceDropdown(false);modal.classList.add('hidden');renderCardOperationLibrary('video-selection-presentation');lease.restoreFocus?.();showNotice('已选择“'+candidate.title+'”，已加入下载队列；完成前保留当前壁纸。',false,libraryNotice);
           try{
             const downloadsBefore=snapshot.mediaDownloads;
-            const state=await invoke('mediaState',{key:next.key,entryOnly:true});if(token!==artworkTaskToken||!ownerCurrent())return;
+            const state=await readArtworkVideoSelectionState(result,next.key,viewCurrent);if(!state||!viewCurrent())return;
             const entry=state.gameMedia?.entries?.[next.key];
             // This read can trail a newer full snapshot or a removal. A missing
             // or foreign entry cannot restore the earlier selection receipt.
@@ -7051,13 +7287,13 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null,manualQuery=nu
             if(state.mediaDownloads&&snapshot.mediaDownloads===downloadsBefore)renderMediaDownloads(state.mediaDownloads);
             if(refreshed)applySharedWallpaperWrite(owner,refreshed);renderCardOperationLibrary('video-selection-state-presentation');
           }
-          catch(error){if(token===artworkTaskToken&&ownerCurrent())showNotice('动态壁纸选择请求已完成，下载状态刷新未完成：'+String(error?.message||error)+'；完成前保留当前壁纸。',true,libraryNotice);}
-        }catch(error){if(sharedWallpaperDownloadRequests.get(owner.key)?.token===token&&selectionCanSettle(result.bindingRevision))setSharedWallpaperDownloadRequest(owner,{phase:'error',token,error:String(error?.message||error)});selectionError(error);}finally{sharedWallpaperBusy=false;card.disabled=false;meta.textContent=qualityLabel();if(sharedWallpaperDownloadRequests.get(owner.key)?.phase==='submitting'&&sharedWallpaperDownloadRequests.get(owner.key)?.token===token)sharedWallpaperDownloadRequests.delete(owner.key);if(current()&&libraryRenderAllowed())card.focus();renderSharedWallpaperDownloadStatus();void flushSharedWallpaperPlayback();}
+          catch(error){if(viewCurrent()&&error?.message!=='media-power-superseded')showNotice('动态壁纸选择请求已完成，下载状态刷新未完成：'+String(error?.message||error)+'；完成前保留当前壁纸。',true,libraryNotice);}
+        }catch(error){if(sharedWallpaperDownloadRequests.get(owner.key)?.token===token&&selectionCanSettle(result.bindingRevision))setSharedWallpaperDownloadRequest(owner,{phase:'error',token,error:String(error?.message||error)});if(viewEpoch===artworkSearchViewEpoch&&!artworkSearchFrozen)selectionError(error);}finally{sharedWallpaperBusy=false;card.disabled=false;meta.textContent=qualityLabel();if(sharedWallpaperDownloadRequests.get(owner.key)?.phase==='submitting'&&sharedWallpaperDownloadRequests.get(owner.key)?.token===token)sharedWallpaperDownloadRequests.delete(owner.key);if(presenting()&&viewCurrent())card.focus();renderSharedWallpaperDownloadStatus();void flushSharedWallpaperPlayback();}
       });list.appendChild(card);
     }
     const focusTarget=list.querySelector('button');
     if(!consoleSearch||document.activeElement!==titleInput||titleInput.readOnly)requestArtworkSearchFocus(focusTarget,lease);
-    });
+    },staleSearch);
   }catch(error){searchError(error);return false;}
   finally{if(token===artworkTaskToken)artworkTaskInFlight=false;}
 }
@@ -7068,8 +7304,9 @@ async function actOnSharedWallpaper(action,retryOrigin=null){
   if(action!=='replace'||sharedWallpaperBusy)return false;sharedWallpaperBusy=true;
   try{
     const picked=await invoke(slot==='dynamic'?'pickVideo':'pickArtwork');if(picked?.cancelled||!picked?.path)return true;
-    const entry=owner.entry||await invoke('mediaCreate',owner.target);
-    const imported=await invoke('mediaImport',{...entry,source:picked.path,slot});
+    const submit=bindWorkspacePickerInvoke(picked);
+    const entry=owner.entry||await submit('mediaCreate',owner.target);
+    const imported=await submit('mediaImport',{...entry,source:picked.path,slot});
     // Settle against the current record before advancing queued edits. A
     // full-library read or replay is not part of this accepted publication.
     if(settleSharedWallpaperWrite(owner,imported,entry))renderCardOperationLibrary('shared-wallpaper-import-presentation');return true;

@@ -6,6 +6,7 @@ import { snapshotSettingsData } from './settingsSnapshot';
 import { globalShortcutContainer, prepareGlobalShortcutEdit, retireBootGlobalShortcuts } from './bootModeSharedShortcuts';
 import { SETTINGS_BASELINE, assertSupportedSettingsBaseline, hasCompletedSettingsBaseline, stampSettingsBaseline, equalSettingsDocuments, type ConfigurationBaseline } from './settingsBaseline';
 import { createDefaultQuickApps } from './quickAppDefaults';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type captureSharedPowerPublicationPermit } from './powerLifecycleState';
 import { normalizeInputStartupPreferences } from './inputStartupPolicy';
 import { computeInputConfigHash } from './inputConfigHash';
 import { HC_MIN_GYRO_THRESHOLD_DPS } from './hcInputUtils';
@@ -1193,10 +1194,12 @@ async function writeSettings(
     const request = confirmMonitorEditor ? settingsStore.writeMonitorEditor(path, content, {
       baseline, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }), ...(guardBootMode ? { guardBootMode: true } : {}),
       ...(powerScope ? { powerScope, powerPublicationRevision } : {}),
-    }) : confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline)
+    }) : confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline, powerScope ? { powerScope, powerPublicationRevision } : undefined)
       : controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
       : fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
-      : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
+      : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline, {
+        powerScope: powerScope!, powerPublicationRevision: powerPublicationRevision!,
+      }) : settingsStore.write(path, content, {
       baseline, initialize, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }),
       ...(guardBootMode ? { guardBootMode: true } : {}),
       ...(inputRuntimePower === undefined ? {} : { inputRuntimePower: { ...inputRuntimePower } }),
@@ -1572,24 +1575,46 @@ export class QuickAppListChanged extends Error {
   constructor() { super('应用列表已在别处更新，请重新读取后再修改'); }
 }
 
+export function captureQuickAppListPower() {
+  const origin = getSharedPowerLifecycle(), powerScope = sharedPowerWriteScope(origin), key = sharedPowerOperationKey(origin);
+  const powerPublicationRevision = origin?.publicationRevision;
+  if (!powerScope || !key || origin?.known !== true || origin.scopeReadbackPending ||
+      typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  return { powerScope, powerPublicationRevision, current: () => {
+    const live = getSharedPowerLifecycle();
+    return live?.known === true && !live.scopeReadbackPending && sharedPowerOperationKey(live) === key;
+  } };
+}
+export type QuickAppListPower = NonNullable<ReturnType<typeof captureQuickAppListPower>>;
+
 /** The list is one ordered setting. Never replace a list that changed since it was shown. */
-export async function saveQuickAppList(expected: unknown, apps: unknown[], isCurrent?: () => boolean): Promise<boolean> {
+export async function saveQuickAppList(expected: unknown, apps: unknown[], power: QuickAppListPower, isCurrent?: () => boolean): Promise<boolean> {
   const generation = settingsGeneration;
   const baseline = snapshotSettingsData(expected);
   const update = snapshotSettingsData(apps);
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
-    if (isCurrent && !isCurrent()) return false;
+    if (!power.current() || (isCurrent && !isCurrent())) return false;
     const current = await loadSettings();
     assertSettingsGeneration(generation);
-    if (isCurrent && !isCurrent()) return false;
+    if (!power.current() || (isCurrent && !isCurrent())) return false;
     if (recoveryState.status !== 'ready') throw new Error(recoveryState.message || '尚未读取可写的应用列表');
     if (!equalSettingsDocuments(current.quickApps.apps, baseline)) throw new QuickAppListChanged();
     if (equalSettingsDocuments(baseline, update)) return false;
     const next = normalize(current);
     next.quickApps.apps = update;
-    cache = await writeSettings(next, current, generation, SETTINGS_FILE, false, undefined, undefined, false, undefined, false, true);
-    return true;
+    const checkPower = () => {
+      if (!power.current()) throw new SettingsPowerSuperseded('电源状态已变化，请重新操作');
+    };
+    try {
+      cache = await writeSettings(next, current, generation, SETTINGS_FILE, false, undefined, checkPower, false, undefined,
+        false, true, undefined, undefined, undefined, undefined, power.powerScope, power.powerPublicationRevision);
+      return !isCurrent || isCurrent();
+    } catch (error) {
+      if (!(error instanceof SettingsPowerSuperseded)) throw error;
+      verifiedVersion = null; // A later read must resolve a possibly committed write.
+      return false;
+    }
   });
   writeQueue = run.then(() => {}, () => {});
   return run;
@@ -1600,10 +1625,12 @@ export async function compareAndSwapInputSettings(
   expectedRevision: number,
   value: JsonObject,
   isCurrent?: (settings?: UnifiedSettings) => boolean,
-  options: BootPreferenceWrite & { globalShortcuts?: boolean; inputRuntimePower?: InputRuntimePower } = {},
+  options: BootPreferenceWrite & { globalShortcuts?: boolean; inputRuntimePower?: InputRuntimePower;
+    powerPublication?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>> } = {},
 ): Promise<SettingsCasResult> {
   const submittedOrigin: BootPreferenceWrite = { origin: options.origin };
   const inputRuntimePower = options.inputRuntimePower === undefined ? undefined : { ...options.inputRuntimePower };
+  const powerPublication = options.powerPublication;
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
     throw new Error('Invalid expected input revision');
   }
@@ -1612,6 +1639,7 @@ export async function compareAndSwapInputSettings(
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
+    if (powerPublication && !powerPublication.current()) throw new SettingsPowerSuperseded('电源状态已变化，请重新操作');
     if (!settingsLocationResolved) await loadSettings();
     assertSettingsGeneration(generation);
     const path = SETTINGS_FILE;
@@ -1634,7 +1662,7 @@ export async function compareAndSwapInputSettings(
     if (diskReady) recoveryState = { status: 'ready', reason: null, source: 'main', persisted: true, message: '' };
     const globalPatch = prepareGlobalShortcutEdit(patch);
     // Recheck at the queued commit boundary, after disk I/O, not only in the caller.
-    if (isCurrent && !isCurrent(current)) {
+    if ((powerPublication && !powerPublication.current()) || (isCurrent && !isCurrent(current))) {
       result = { ok: false, reason: 'cancelled', currentRevision: snapshot.revision, value: structuredClone(snapshot) };
       return;
     }
@@ -1662,7 +1690,9 @@ export async function compareAndSwapInputSettings(
       : current;
     try {
       const guardMode = submittedOrigin.origin === 'boot-mode' || guardFirstBootPreferenceWrite(current, next, submittedOrigin);
-      const committed = await writeSettings(next, commitBaseline, generation, path, false, expectedRevision, undefined, guardMode, inputRuntimePower, false);
+      const committed = await writeSettings(next, commitBaseline, generation, path, false, expectedRevision, undefined, guardMode,
+        inputRuntimePower, false, false, undefined, undefined, undefined, undefined,
+        powerPublication?.wire.powerScope, powerPublication?.wire.powerPublicationRevision);
       // A native/legacy reply must prove this input transaction was committed.
       // Never report a stale-input drop as a successful shortcut save.
       if (committed.input.revision !== decision.revision ||
@@ -1671,7 +1701,7 @@ export async function compareAndSwapInputSettings(
       }
       Object.assign(next, committed);
     } catch (error) {
-      if (error instanceof InputRuntimePowerSuperseded) {
+      if (error instanceof InputRuntimePowerSuperseded || error instanceof SettingsPowerSuperseded) {
         result = { ok: false, reason: 'cancelled', currentRevision: snapshot.revision, value: snapshotSettingsData(snapshot) };
       } else if (error instanceof InputSettingsCommitConflict || error instanceof VirtualStartProtectionActive) {
         cache = error.document; verifiedVersion = null;
@@ -1830,6 +1860,18 @@ export async function readPersistedDynamicBackgroundEnabled(): Promise<boolean> 
   return (await loadScopedSettings()).ui.dynamicBackgroundEnabled === true;
 }
 
+/** Read the monitor output without cache, migration, or default-file recovery. */
+export async function readPersistedMonitorOutput(check: () => void): Promise<unknown> {
+  const generation = settingsGeneration;
+  await writeQueue;
+  assertSettingsGeneration(generation);
+  check();
+  const settings = await loadScopedSettings();
+  assertSettingsGeneration(generation);
+  check();
+  return settings.rtss.monitorOutput;
+}
+
 function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite,
   fanPresetWrite?: 'select' | 'edit', confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean,
   confirmMonitorEditor?: (document: UnifiedSettings) => boolean, scoped?: ScopedSettingsWrite): Promise<UnifiedSettings> {
@@ -1845,7 +1887,8 @@ function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, optio
     const next = normalize(current);
     mutator(next);
     if (confirmMonitorUnderlay) {
-      return cache = await writeSettings(next, current, generation, path, false, undefined, undefined, false, undefined, true, false, undefined, undefined, confirmMonitorUnderlay);
+      return cache = await writeSettings(next, current, generation, path, false, undefined, scoped?.check, false, undefined, true, false,
+        undefined, undefined, confirmMonitorUnderlay, undefined, scoped?.powerScope, scoped?.powerPublicationRevision);
     }
     if (fanPresetWrite) {
       return cache = await writeSettings(next, current, generation, path, false, undefined, undefined, false, undefined, true, false, fanPresetWrite);
@@ -1892,8 +1935,10 @@ export async function updateMonitorEditorWithReceipt<T>(mutator: (settings: Unif
 }
 
 export async function updateMonitorUnderlayWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
-  select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean): Promise<T> {
-  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, settings => confirm(select(settings)))));
+  select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean,
+  power?: ScopedSettingsPublication & {check:()=>void}): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, settings => confirm(select(settings)), undefined,
+    power ? {...power,confirm:async()=>power.check()} : undefined)));
 }
 
 export class FanPresetChanged extends Error {

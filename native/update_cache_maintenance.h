@@ -1,15 +1,18 @@
 #pragma once
 #include <windows.h>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 #include <cstdint>
 namespace ymcc::update_download {
-struct CacheClearResult { uint64_t bytes=0; std::vector<std::string> errors; };
+struct CacheClearResult { uint64_t bytes=0; std::vector<std::string> errors; bool interrupted=false; };
 // Fixed leaf names only. Never recurse or consume page-supplied paths; install
 // staging/rollback/journal and user policy are outside this operation.
-inline CacheClearResult clearPackageCache(const std::filesystem::path& root) {
+inline CacheClearResult clearPackageCache(const std::filesystem::path& root,const std::function<bool()>& current={}) {
     CacheClearResult result;
+    const auto expired=[&]{return current&&!current();};
+    if(expired()){result.interrupted=true;return result;}
     const auto attributes=GetFileAttributesW(root.c_str());
     if(attributes==INVALID_FILE_ATTRIBUTES) {
         const auto error=GetLastError();
@@ -29,6 +32,7 @@ inline CacheClearResult clearPackageCache(const std::filesystem::path& root) {
         result.errors.push_back("Refusing changed or linked update cache directory"); return result;
     }
     for(const auto* name:{L"package.zip",L"package.zip.part",L"package.zip.part.json"}) {
+        if(expired()){result.interrupted=true;break;}
         const auto path=root/name; const auto attr=GetFileAttributesW(path.c_str());
         if(attr==INVALID_FILE_ATTRIBUTES) {
             const auto error=GetLastError();
@@ -43,6 +47,9 @@ inline CacheClearResult clearPackageCache(const std::filesystem::path& root) {
         if(!GetFileInformationByHandle(file,&info) || (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))) {
             result.errors.push_back("Refusing linked or non-file cache entry"); CloseHandle(file); continue;
         }
+        // Check the original permit after all IO required to pin/classify this leaf.
+        // Once the OS accepts disposition, close the exact handle and retain the receipt.
+        if(expired()){CloseHandle(file);result.interrupted=true;break;}
         FILE_DISPOSITION_INFO disposition{TRUE};
         if(SetFileInformationByHandle(file,FileDispositionInfo,&disposition,sizeof(disposition)))
             result.bytes+=(static_cast<uint64_t>(info.nFileSizeHigh)<<32)|info.nFileSizeLow;

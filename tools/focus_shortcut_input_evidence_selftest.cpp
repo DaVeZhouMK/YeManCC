@@ -357,9 +357,9 @@ static void focusReleaseOwnedTopmost(){++fake::topmostReleases;}
 static FocusTargetSnapshot focusCaptureTarget(HWND h){FocusTargetSnapshot t;t.hwnd=h;t.valid=true;return t;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){fake::controls.push_back("return-request");fake::foregroundPid=444;fake::error=333;}
 static void bringToFront(HWND,bool,std::optional<bool> outsideSteamFse=std::nullopt){fake::controls.push_back("bringToFront");if(fake::integrated)fake::check(focusPrepareSummonSession(nullptr,outsideSteamFse),"ordinary focus preparation failed");if(fake::onBring)fake::onBring();fake::foregroundPid=9848;fake::error=444;}
-static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot& t,unsigned long long){return {{"valid",t.valid}};}
+template<class... Scope> static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot& t,unsigned long long,const Scope&...){return {{"valid",t.valid}};}
 static void ipc_emit(const char* name,const json& value){fake::controls.push_back("ipc_emit");fake::events.emplace_back(name,value);fake::error=555;}
-static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}
+template<class... Scope> static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long,const Scope&...){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}
 static bool radialHasInputOwner(){return fake::radial;}
 static bool customSteamLibraryInputSuppressed(){return fake::child;}
 static bool gamepadUiInputEligible(){return fake::ui;}
@@ -566,7 +566,7 @@ static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool){r
 static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize,bool& rogFse){rogFse=false;return gameOverlayTryBegin(target,maximize);}
 static bool focusSummonExcludesSteamLight(const FocusTargetSnapshot&,bool){return false;}
 static bool shortcutSummonRenderBusy(){return false;}
-static bool shortcutSummonWaitForRender(const FocusTargetSnapshot&,bool){return false;}
+template<class... Scope> static bool shortcutSummonWaitForRender(const FocusTargetSnapshot&,bool,const Scope&...){return false;}
 static void shortcutSummonClearRenderWait(){}
 static bool gameOverlayInputEligible(){return false;}
 static bool gameOverlayOutputOwns(){return false;}
@@ -675,7 +675,7 @@ static bool poolSubmit(std::function<void()> job){if(fake::throwHandoffQueue)thr
 static void focusBeginReturnToPreviousWindow(ULONGLONG now){fake::controls.push_back("return-request");if(fake::integrated)actualFocusBeginReturnToPreviousWindow(now);fake::foregroundPid=444;fake::error=333;}
 static void bringToFront(HWND hwnd,bool maximize,std::optional<bool> outsideSteamFse=std::nullopt){fake::controls.push_back("bringToFront");if(fake::integrated)actualBringToFront(hwnd,maximize,outsideSteamFse);fake::foregroundPid=9848;fake::error=444;}
 static void ipc_emit(const char* name,const json& value){fake::controls.push_back("ipc_emit");fake::events.emplace_back(name,value);fake::error=555;}
-static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}
+template<class... Scope> static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long,const Scope&...){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}
 static void appendNativeLifecycleLog(const char*,const json& detail){fake::controls.push_back("lifecycle-log");fake::error=999;fake::lifecycleRows.push_back(detail);}
 static void appendDomainLog(const char* domain,const char* event,const json& row){if(std::string(event)!="focus-shortcut-input")throw std::runtime_error("wrong event");fake::error=123;if(fake::throwSink)throw std::runtime_error("fake sink failure");fake::domains.emplace_back(domain);fake::rows.push_back(row);}
 static void controllerIsolationSummonEvidence(const char*,unsigned long long,bool) noexcept {}

@@ -9,8 +9,8 @@ internal sealed class MemoryStore():Store("fixture-only-never-used")
 {
     readonly Dictionary<string,string> data=[];
     public override T? Load<T>(string name) where T:default {if(name.StartsWith("battery-"))throw new Exception("display touched charge journal");return data.TryGetValue(name,out var value)?JsonSerializer.Deserialize<T>(value,Policy.Json):default;}
-    public override void Save<T>(string name,T value)=>data[name]=JsonSerializer.Serialize(value,Policy.Json);
-    public override void Clear(string name)=>data.Remove(name);
+    public override void Save<T>(string name,T value,Action? requireCommit=null){requireCommit?.Invoke();data[name]=JsonSerializer.Serialize(value,Policy.Json);}
+    public override void Clear(string name,Action? requireCommit=null){requireCommit?.Invoke();data.Remove(name);}
 }
 internal sealed class MemoryEc
 {

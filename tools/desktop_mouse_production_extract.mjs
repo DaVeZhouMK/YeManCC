@@ -7,33 +7,59 @@ import { extract } from './fixtures/legion_motion_consumer/extract_main.mjs';
 const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.argv.slice(2);
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
+const gameProof=['desktopMouseGameProofRemaining','desktopMouseGameClear','desktopMouseGameProofRenewed'];
+const gameRefresh=['desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof'];
+const deckProof=['desktopMouseDeckPower','desktopMouseDeckCurrent'];
+const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
+const revoke=extract(inventory,'invalidateIfCurrent');
+const inventoryDefinition={...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`};
+if(process.argv.includes('--game-proof-only')){
+  fs.writeFileSync(out,[inventoryDefinition.code,...[...gameProof,...gameRefresh].map(name=>extract(text,name).code)].join('\n')+'\n',{flag:'wx'});
+  console.log(createHash('sha256').update(text).digest('hex'));
+  process.exit(0);
+}
+if(process.argv.includes('--deck-proof-only')){
+  fs.writeFileSync(out,[...deckProof,'desktopMouseRefreshDeckProof'].map(name=>extract(text,name).code).join('\n')+'\n',{flag:'wx'});
+  console.log(createHash('sha256').update(text).digest('hex'));
+  process.exit(0);
+}
 const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
-  'desktopMouseFocusBoundary','desktopMouseBoundary','desktopMouseVirtualOwnerChanged','desktopMouseUpdateVirtualOwnerLocked',
+  'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact','desktopMouseRecordMoveSubmission',
+  'desktopMouseFocusBoundary','desktopMouseNoteForeground','desktopMouseBoundary','desktopMouseVirtualOwnerChanged','desktopMouseUpdateVirtualOwnerLocked',
   'inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
-  'revokeSharedPowerMirrors','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
-  'desktopMousePauseForFocus','desktopMouseResumePointer',
-  'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
-  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
-  'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMouseWakeCursor','desktopMousePopup','desktopMouseDispatch',
-  'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
+  'revokeSharedPowerMirrors','desktopMouseXboxSampleBinding','nativeDesktopMouseSameRoute','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm','desktopMouseStopAndReturn',
+  ...deckProof,'desktopMouseRefreshDeckProof','desktopMouseFocusCanResume','desktopMouseResumePointer',
+  ...gameProof,'mousePolicyWakeConfirmedGame','nativeValveStoreObservation','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
+  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint',...gameRefresh,
+  'desktopMouseForegroundCurrent','desktopMouseFocusCurrent','desktopMouseYmccPresentation','desktopMouseYmccForeground',
+  'desktopMouseAuthorityCurrent','desktopMouseCurrent','desktopMouseRetainExclusiveFeed','desktopMouseCanBridgeFocus',
+  'desktopMouseObserveFocusVerdict','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
+  'desktopMouseSourceCurrent','desktopMouseNoteDisplayRelit','desktopMouseCursorVisibility','desktopMousePrepareCursorWake',
+  'desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound',
+  'desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor,'Missing production cursor visibility type');
+const launchIntent=text.match(/^enum class DesktopMouseLaunchIntent \{[^\r\n]+\};/m);
+assert.ok(launchIntent,'Missing production launch intent type');
 const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.[0];
-assert.match(launchHandler??'',/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{\s*return isDirectSteamShellTarget\(program\)[\s\S]+?shellExecute\(/);
-const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
-const revoke=extract(inventory,'invalidateIfCurrent');
-definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});
+assert.match(launchHandler??'',/^ipc_on\("shell\.execute",\s*\[executeShellProgram\][\s\S]*?return executeShellProgram\(a,nullptr\);[\s\S]*?return executeShellProgram\(a,&power\);/);
+const shellExecutors=[...text.matchAll(/^    const auto executeShellProgram = \[\]\(const json& a, const PowerPolicyWriteScope\* power\) -> json \{[\s\S]*?\r?\n    \};$/gm)];
+assert.equal(shellExecutors.length,1,'Expected one shared shell executor');
+assert.match(shellExecutors[0][0],/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{[^{}]*?return isDirectSteamShellTarget\(program\)\s*\? dispatchGenericSteamShell\([^;]*?\s*:\s*\(INT_PTR\)ymcc::processEfficiency::shellExecute\([^;]*?\);\s*\},intent\)/);
+definitions.unshift(inventoryDefinition,extract(text,'DesktopCursorObservation','struct'));
 const inputRead=extract(text,'gamepadReadStateUnlocked').code;
-const samplerParts=[...inputRead.matchAll(/^    const auto desktopSession = g_desktopMouseFeeding[^\r\n]+\r?\n        \? g_desktopMouseFeedSession[^\r\n]+;$/gm),
-  ...inputRead.matchAll(/^    if\(desktopSession&&g_desktopMouseFeeding[^\r\n]+\r?\n        desktopMouseOfferInput\([^\r\n]+\r?\n            [^\r\n]+,desktopSession\);$/gm)];
-assert.equal(samplerParts.length,2,'Expected the two production input-read boundaries');
+const samplerSession=[...inputRead.matchAll(/^    const auto desktopSession = g_desktopMouseFeeding[^\r\n]+\r?\n        \? g_desktopMouseFeedSession[^\r\n]+;$/gm)];
+const samplerOffer=[...inputRead.matchAll(/^    if\(desktopSession&&g_desktopMouseFeeding[^\r\n]+\r?\n        desktopMouseOfferInput\([^\r\n]+\r?\n            [^\r\n]+,desktopSession,desktopUnboundXboxSamples\);$/gm)];
+assert.equal(samplerSession.length,1,'Expected one desktop mouse feed session capture');
+assert.equal(samplerOffer.length,1,'Expected one desktop mouse sample offer with the unbound slot mask');
 const sampler=`static void desktopMouseSampleCostBoundary(DWORD admittedMask,bool live,const std::string& inputSource,
     const XINPUT_GAMEPAD& pad,const MsiCanonicalReadProof& msiCanonicalReadProof,ULONGLONG probeNow,
-    bool diagnosticReadPowerKnown,std::uint64_t diagnosticReadPower,unsigned diagnosticReadTopology,unsigned diagnosticReadIdentity) {
-${samplerParts.map(match=>match[0]).join('\n')}
+    bool diagnosticReadPowerKnown,std::uint64_t diagnosticReadPower,unsigned diagnosticReadTopology,unsigned diagnosticReadIdentity,
+    DWORD desktopUnboundXboxSamples=0) {
+${samplerSession[0][0]+'\n'+samplerOffer[0][0]}
 }`;
 definitions.push({symbol:'gamepadReadStateUnlocked:desktop-mouse-boundaries',code:sampler,
   sha256:createHash('sha256').update(sampler).digest('hex')});
-fs.writeFileSync(out,[cursor[0],...definitions.map(fn=>fn.code)].join('\n'),{flag:'wx'});
+fs.writeFileSync(out,[cursor[0],launchIntent[0],...definitions.map(fn=>fn.code)].join('\n'),{flag:'wx'});
 console.log(JSON.stringify(definitions.map(({symbol,sha256})=>({symbol,sha256}))));

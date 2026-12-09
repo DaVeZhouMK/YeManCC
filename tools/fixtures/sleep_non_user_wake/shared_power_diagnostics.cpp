@@ -12,7 +12,44 @@ using Json=nlohmann::json;
 using Dispatch=ymcc::sleeppower::Dispatch;
 static unsigned cases=0;
 static void need(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+static void suspendStageCases(){
+    Dispatch d;Dispatch::Receipt suspend,resume;
+    d.callback(PBT_APMSUSPEND,100,[&](auto r){suspend=r;return true;});
+    auto claimed=d.forwarded(suspend.sequence,suspend.type,101);
+    d.callback(PBT_APMRESUMESUSPEND,4000,[&](auto r){resume=r;return true;});
+    const Dispatch::SuspendStages stages{102,103,4001,4004,4007};
+    d.complete(claimed,4010,Dispatch::SuspendDisposition::Accepted,&stages);
+    const auto wake=d.forwarded(resume.sequence,resume.type,4011);
+    d.complete(wake,4012,Dispatch::SuspendDisposition::Accepted,&stages);
+    const auto rows=d.snapshot()["recentDeliveries"];
+    need(rows[0]["suspendStageTicksMs"]==Json{{"beforePrivateConsumers",102},{"beforeSharedSuspendBranch",103},
+         {"beforeFanSuspendCall",4001},{"afterFanSuspendCall",4004},{"afterSuspendDiagnostics",4007}}&&
+         rows[0]["dispatchWaitMs"]==1&&rows[0]["handlerElapsedMs"]==3909&&
+         rows[1]["dispatchWaitMs"]==11&&!rows[1].contains("suspendStageTicksMs")&&!d.pendingSuspend(),
+         "suspend checkpoints retain exact receipt without affecting wake ordering or clocks");++cases;
+    const Dispatch::SuspendStages partial{4021,0,0,0,0};
+    const auto next=d.window(PBT_APMSUSPEND,4020);
+    d.complete(next,4030,Dispatch::SuspendDisposition::Accepted,&partial);
+    d.complete(next,4040,Dispatch::SuspendDisposition::Accepted,&stages);
+    const auto partialRow=d.snapshot()["recentDeliveries"].back();
+    need(partialRow["suspendStageTicksMs"]["beforePrivateConsumers"]==4021&&
+         partialRow["suspendStageTicksMs"]["afterFanSuspendCall"].is_null()&&partialRow["completedTickMs"]==4030,
+         "missing stage remains unknown and duplicate completion cannot rewrite it");++cases;
+    const auto rejected=d.window(PBT_APMSUSPEND,4050);
+    d.complete(rejected,4060,Dispatch::SuspendDisposition::Ignored,&stages);
+    need(!d.snapshot()["recentDeliveries"].back().contains("suspendStageTicksMs"),
+         "ignored receipt cannot claim measured stages");++cases;
+    const auto evicted=d.window(PBT_APMSUSPEND,4070);
+    for(unsigned i=0;i!=8;++i)d.window(PBT_APMQUERYSUSPEND,4071+i,0,Dispatch::QueryDisposition::ObserveOnly);
+    d.complete(evicted,4090,Dispatch::SuspendDisposition::Accepted,&stages);
+    const auto bounded=d.snapshot()["recentDeliveries"];
+    need(bounded.size()==8&&bounded.front()["receiptSequence"]==evicted.sequence+1&&
+         !bounded.front().contains("suspendStageTicksMs")&&!d.pendingSuspend(),
+         "evicted active receipt clears fence without copying stages to replacement row");++cases;
+}
+
 static void timingCases(){
+    suspendStageCases();
     Dispatch d;Dispatch::Receipt a,b,c;
     d.callback(PBT_APMSUSPEND,18859125,[&](auto r){a=r;return true;});
     const auto first=d.forwarded(a.sequence,a.type,18859126);need(first.tick==18859125,"first receipt time");

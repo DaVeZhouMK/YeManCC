@@ -2,10 +2,12 @@ import { normalizeMonitorOutput, type MonitorOutputPreferences, type HudTemplate
 import type { SteamUiState } from '@/bridge/steamUi';
 import type { MirrorMutationContext } from '@/bridge/deckyFanActions';
 import type { PowerLifecycleState } from '@/bridge/api';
+import type { SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import type { MonitorTemplatePower } from '@/bridge/monitorOutput';
 import { UTILITY_OPTIONS, emptyRadialUtilities, type RadialUtilityGroup, type RadialUtilityState, type RadialUtilityIntent } from './utilities';
 export interface RadialUtilityDeps {
- monitor:{read:()=>Promise<MonitorOutputPreferences>;save:(template:HudTemplateId,revision:number,admit:(current:MonitorOutputPreferences)=>boolean)=>Promise<MonitorOutputPreferences|undefined>;busy:()=>boolean};
- steam:{read:(force:boolean,signal?:AbortSignal)=>Promise<SteamUiState>;launch:(admit:()=>boolean)=>Promise<boolean>;launchPending:()=>boolean;switchMode:(state:SteamUiState)=>Promise<void>;shutdown:(state:SteamUiState)=>Promise<void>};
+ monitor:{read:()=>Promise<MonitorOutputPreferences>;save:(template:HudTemplateId,revision:number,admit:(current:MonitorOutputPreferences)=>boolean,power?:MonitorTemplatePower)=>Promise<MonitorOutputPreferences|undefined>;busy:()=>boolean};
+ steam:{read:(force:boolean,signal?:AbortSignal)=>Promise<SteamUiState>;launch:(admit:()=>boolean,powerScope?:SharedPowerWriteScope)=>Promise<boolean>;launchPending:()=>boolean;switchMode:(state:SteamUiState,powerScope?:SharedPowerWriteScope)=>Promise<void>;shutdown:(state:SteamUiState,powerScope?:SharedPowerWriteScope)=>Promise<void>};
  power:(signal?:AbortSignal)=>Promise<PowerLifecycleState>;alive:()=>boolean;nextRevision:()=>string;now:()=>number;
 }
 type SteamPending={kind:'launch'|'mode'|'shutdown';target:'running'|'bigpicture'|'stopped';pid:number;birth:string};
@@ -44,11 +46,12 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
  return {
   async read(group:RadialUtilityGroup,context?:()=>void,force=false,observe?:ReadUtilityObservation){return (await read(group,context,force,observe)).frame;},
   resetSession(){pending=null;steamNotice='';observedSource='';exitConfirmed=false;},
-  async apply(group:RadialUtilityGroup,intent:RadialUtilityIntent,context:MirrorMutationContext&{checkAdmission?:()=>void;observe?:ReadUtilityObservation;onSteamDispatched?:()=>void}){
+  async apply(group:RadialUtilityGroup,intent:RadialUtilityIntent,context:MirrorMutationContext&{checkAdmission?:()=>void;observe?:ReadUtilityObservation;onSteamDispatched?:()=>void;steamPowerScope?:SharedPowerWriteScope;monitorPower?:MonitorTemplatePower}){
    if(executing)throw Error('菜单操作正在处理中');executing=true;
    try{
     if(!intent||typeof intent.choice!=='string'||typeof intent.sourceRevision!=='string')throw Error('菜单选项请求无效');
-    const current=await read(group,context.checkpoint,group==='steam.controls',context.observe);
+    const actionCheckpoint=()=>{context.checkpoint();context.checkAdmission?.();};
+    const current=await read(group,actionCheckpoint,group==='steam.controls',context.observe);
     if(!current.frame.available||current.frame.busy)throw Error(current.frame.notice);
     if(!intent.sourceRevision||intent.sourceRevision!==current.frame.sourceRevision)throw Error('状态或模板已变化，请重新选择');
     if(!current.frame.choices.some(choice=>choice.value===intent.choice&&choice.enabled))throw Error('当前菜单选项不可用');
@@ -58,9 +61,9 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
      const preferences=current.preferences!,template=intent.choice as HudTemplateId;
      if(preferences.ymccTemplate===template)return {saved:false,applied:false,pending:false,notice:`当前已选择模板 ${template}`,frame:current.frame,proof:'unchanged'};
      const revision=Math.max(deps.now(),(preferences.ymccTemplateRevision??0)+1);if(!Number.isSafeInteger(revision)||revision<1)throw Error('监控模板版本无效');
-     const receipt=await deps.monitor.save(template,revision,saved=>{try{checkpoint(context.checkpoint);context.checkAdmission?.();return !deps.monitor.busy()&&JSON.stringify(normalizeMonitorOutput(saved))===current.source;}catch{return false;}});
-     const refreshed=await read(group,context.checkpoint,false,context.observe);
-     context.checkAdmission?.();
+     const receipt=await deps.monitor.save(template,revision,saved=>{try{checkpoint(actionCheckpoint);return !deps.monitor.busy()&&JSON.stringify(normalizeMonitorOutput(saved))===current.source;}catch{return false;}},context.monitorPower);
+     const refreshed=await read(group,actionCheckpoint,false,context.observe);
+     checkpoint(actionCheckpoint);
      if(!receipt)return {saved:false,applied:false,pending:false,notice:'本次未更改模板',frame:refreshed.frame,proof:'unchanged'};
      const retained=receipt.ymccTemplate===template&&receipt.ymccTemplateRevision===revision&&JSON.stringify(receipt)===refreshed.source;
      return {saved:true,applied:false,pending:false,notice:retained?`模板 ${template} 已保存${refreshed.preferences!.enabled?'':'，监控仍关闭'}`:'模板选择已提交；之后的修改由原监控流程保留',frame:refreshed.frame,proof:retained?'settings-commit':'superseded',
@@ -69,14 +72,15 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
     const state=current.steam!;
     if(intent.choice==='bigpicture'&&state.running&&state.mode==='bigpicture')return {saved:false,applied:true,pending:false,notice:'Steam 当前已为大屏',frame:current.frame,proof:'observed-state'};
     let dispatched=true;
-    if(intent.choice==='stop'){await deps.steam.shutdown(state);checkpoint(context.checkpoint);pending={kind:'shutdown',target:'stopped',pid:state.pid,birth:state.birth};}
-    else if(!state.running){dispatched=await deps.steam.launch(()=>{try{checkpoint(context.checkpoint);context.checkAdmission?.();return true;}catch{return false;}});checkpoint(context.checkpoint);pending={kind:'launch',target:intent.choice==='bigpicture'?'bigpicture':'running',pid:0,birth:'0'};}
-    else {await deps.steam.switchMode(state);checkpoint(context.checkpoint);pending={kind:'mode',target:'bigpicture',pid:state.pid,birth:state.birth};}
-    checkpoint(context.checkpoint);
+    const scope=context.steamPowerScope;
+    if(intent.choice==='stop'){await deps.steam.shutdown(state,scope);checkpoint(actionCheckpoint);pending={kind:'shutdown',target:'stopped',pid:state.pid,birth:state.birth};}
+    else if(!state.running){dispatched=await deps.steam.launch(()=>{try{checkpoint(actionCheckpoint);return true;}catch{return false;}},scope);checkpoint(actionCheckpoint);pending={kind:'launch',target:intent.choice==='bigpicture'?'bigpicture':'running',pid:0,birth:'0'};}
+    else {await deps.steam.switchMode(state,scope);checkpoint(actionCheckpoint);pending={kind:'mode',target:'bigpicture',pid:state.pid,birth:state.birth};}
     // The command receipt acknowledges the press, not the eventual UI state.
     // A slow or unavailable original observation must not delay this cue.
     if(dispatched===true)context.onSteamDispatched?.();
-    let refreshed:RadialUtilityState;try{refreshed=(await read(group,context.checkpoint,false,context.observe)).frame;}catch(error){checkpoint(context.checkpoint);context.checkAdmission?.();refreshed={...current.frame,pending:true,busy:true,notice:'请求已提交；Steam 状态读取尚未确认',choices:current.frame.choices.map(choice=>({...choice,enabled:false}))};}
+    let refreshed:RadialUtilityState;try{refreshed=(await read(group,actionCheckpoint,false,context.observe)).frame;}catch(error){checkpoint(actionCheckpoint);refreshed={...current.frame,pending:true,busy:true,notice:'请求已提交；Steam 状态读取尚未确认',choices:current.frame.choices.map(choice=>({...choice,enabled:false}))};}
+    checkpoint(actionCheckpoint);
     return {saved:false,applied:!refreshed.pending&&((intent.choice==='stop'&&refreshed.selected==='stop')||(intent.choice==='bigpicture'&&refreshed.selected==='bigpicture')||(intent.choice==='start'&&refreshed.selected!==''&&refreshed.selected!=='stop')),pending:refreshed.pending,notice:refreshed.notice,frame:refreshed,proof:refreshed.pending?'submitted':'observed-state'};
    }finally{executing=false;}
   },

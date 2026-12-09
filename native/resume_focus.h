@@ -1,6 +1,8 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include "sleep_power_observation.h"
 
@@ -16,6 +18,7 @@ struct ResumeFocusRequest {
     ULONGLONG deadline = 0;
     std::optional<std::uint64_t> wakeSleepBoundary;
     std::uint64_t quickMenuPresentation = 0;
+    std::shared_ptr<const std::function<bool()>> admission;
 };
 enum class ResumeFocusGate { Ready, Deferred, Invalid, Superseded, StalePower, Exiting, Expired };
 // Only the confirmed thaw handoff may follow a later notice, and only while
@@ -39,6 +42,7 @@ inline ResumeFocusGate resumeFocusGate(const ResumeFocusRequest& r, ULONGLONG no
         return ResumeFocusGate::Invalid;
     if (exiting) return ResumeFocusGate::Exiting;
     if (r.ticket != latestTicket) return ResumeFocusGate::Superseded;
+    if (r.admission && !(*r.admission)()) return ResumeFocusGate::StalePower;
     if (!(followWake ? sameResumeFocusSleep(r.power, power) : sameResumeFocusWake(r.power, power)))
         return ResumeFocusGate::StalePower;
     if (now >= r.deadline) return ResumeFocusGate::Expired;

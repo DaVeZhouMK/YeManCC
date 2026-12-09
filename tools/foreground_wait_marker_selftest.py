@@ -1,11 +1,14 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
 from zipfile import ZipFile
 
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
+
 from log_lane_audit import audit_zip, native_explicit_detail_observation, native_foreground_lane_state
 from verify_log_line_locator import verify_line
+
+PROJECT = Path(__file__).absolute().parents[1]
 
 
 class ForegroundWaitMarkerTest(unittest.TestCase):
@@ -15,7 +18,7 @@ class ForegroundWaitMarkerTest(unittest.TestCase):
         rows = [dict(wait, helperPending=True), dict(wait, helperPending=False),
                 dict(wait, helperPending=0), dict(wait, helperPending=None), wait]
         member = 'native-lifecycle.log'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-') as directory:
             path = Path(directory) / 'fixture.zip'
             with ZipFile(path, 'w') as z:
                 z.writestr(member, ''.join(json.dumps(row) + '\n' for row in rows))
@@ -43,7 +46,7 @@ class ForegroundWaitMarkerTest(unittest.TestCase):
         member = 'native-lifecycle.log.1'
         rows = [(json.dumps(row) + sep).encode() for row, sep in
                 ((complete, '\r\n'), (complete, '\n'), (failed, '\r\n'), (created, '\n'), (invalid, ''))]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-') as directory:
             path = Path(directory) / 'fixture.zip'
             with ZipFile(path, 'w') as z:
                 z.writestr(member, b''.join(rows))
@@ -79,7 +82,7 @@ class ForegroundWaitMarkerTest(unittest.TestCase):
         def wire(*rows):
             return b''.join((json.dumps(row) + '\r\n').encode() for row in rows)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-') as directory:
             path = Path(directory) / 'fixture.zip'
             with ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log', wire(wait))

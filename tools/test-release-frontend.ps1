@@ -19,6 +19,18 @@ try {
         [Environment]::SetEnvironmentVariable($key, $fanEnv[$key], 'Process')
     }
 
+    # The worker publisher reads this template and every indexed child file before the host rebuild.
+    $childRoot = Join-Path $root 'CustomSteamLibrary'
+    $childManifest = Get-Content -LiteralPath (Join-Path $childRoot 'package-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (!@($childManifest.fileIndex).Count) { throw 'Steam child package input manifest is empty.' }
+    foreach ($entry in $childManifest.fileIndex) {
+        $inputPath = [IO.Path]::GetFullPath((Join-Path $childRoot ([string]$entry.path)))
+        if (!$inputPath.StartsWith($childRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+            !(Test-Path -LiteralPath $inputPath -PathType Leaf)) {
+            throw "Steam child package build input is missing or invalid: $($entry.path)"
+        }
+    }
+
     $generated = @('src/version.ts', 'native/version.h')
     foreach ($file in $generated) {
         if (Test-Path -LiteralPath $file) { throw "RELEASE_GENERATED_SOURCE_PRESENT: $file; start from a clean checkout." }

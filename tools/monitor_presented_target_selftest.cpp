@@ -1,4 +1,12 @@
 #include "monitor_gpu_memory_evidence.h"
+#include "monitor_lossless_output.h"
+namespace ymcc::monitorlossless {
+static Output fixtureLossless;
+static bool useLiveLossless=false;
+static Output targetFindOutput(DWORD pid,std::uint64_t birth,std::uint64_t poll){
+ return useLiveLossless?findOutput(pid,birth,poll):pid==2077&&birth==99?fixtureLossless:Output{};
+}
+}
 // Compile the actual parser and ordinary worker's hardware-admission branch.
 struct TargetGame {std::uint64_t pid=2077,processCreated=99;std::wstring name=L"cyberpunk2077";};
 static std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
@@ -6,6 +14,34 @@ static void targetOrdinary(ymcc::monitorframe::Output& frameOutput,const NativeM
  bool hwReadable=true,hwFresh=true;
  const bool hwHealthy=monitorHwHealthyVerdict(hwReadable,hw.sharedOk,hw.producerPollTime,hwFresh);
  // TARGET_WORKER_HARDWARE_BRANCH
+}
+static int liveTarget(DWORD pid){
+ using namespace ymcc::monitorlossless;
+ useLiveLossless=true;
+ HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+ FILETIME c{},e{},k{},u{};
+ if(!proc)return 2;
+ const auto birth=GetProcessTimes(proc,&c,&e,&k,&u)?(std::uint64_t(c.dwHighDateTime)<<32)|c.dwLowDateTime:0;
+ CloseHandle(proc);
+ if(!birth)return 2;
+ TargetGame game{pid,birth,L"ck3"};
+ ymcc::monitorframe::Output output;
+ for(int i=0;i<25;++i){
+  HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Global\\HWiNFO_SENS_SM2");if(!map)return 3;
+  auto view=static_cast<const BYTE*>(MapViewOfFile(map,FILE_MAP_READ,0,0,0));CloseHandle(map);if(!view)return 3;
+  MEMORY_BASIC_INFORMATION info{};VirtualQuery(view,&info,sizeof info);
+  NativeMonitorHw hw;bool unstable=false;
+  const bool parsed=monitorParseHWiNFOView(view,info.RegionSize,hw,unstable,false,nullptr,game.name);
+  UnmapViewOfFile(view);
+  FILETIME nowFt{};GetSystemTimeAsFileTime(&nowFt);
+  const auto now=(((std::uint64_t(nowFt.dwHighDateTime)<<32)|nowFt.dwLowDateTime)-116444736000000000ULL)/10000ULL;
+  if(parsed&&!unstable)targetOrdinary(output,hw,game,now);
+  const auto proof=findOutput(pid,birth,hw.producerPollTime);
+  std::cout<<json{{"now",now},{"parsed",parsed&&!unstable},{"poll",hw.producerPollTime},{"caption",hw.fpsTargetCaption.data()},
+   {"lsOutput",proof},{"fps",output.packet(now)}}.dump()<<std::endl;
+  Sleep(1000);
+ }
+ return 0;
 }
 template<class T>static void targetPut(std::vector<BYTE>& b,size_t at,T value){memcpy(b.data()+at,&value,sizeof(value));}
 static std::vector<BYTE> targetBuffer(const char* caption,unsigned sensorSize=268){
@@ -20,6 +56,7 @@ static std::vector<BYTE> targetBuffer(const char* caption,unsigned sensorSize=26
  return b;
 }
 int main(int argc,char**argv){
+ if(argc==3&&std::string_view(argv[1])=="--live")return liveTarget(std::stoul(argv[2]));
  if(argc!=2)return 2;constexpr std::uint64_t now=1700000000000ULL;TargetGame game;json cases=json::array();
  auto check=[&](const std::string& name,bool ok){cases.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<'\n';};
  auto parse=[&](std::vector<BYTE>&b,ymcc::monitorparse::Reuse<NativeMonitorHw>* reuse=nullptr,std::wstring_view target={}){NativeMonitorHw hw;bool unstable=false;const bool ok=monitorParseHWiNFOView(b.data(),b.size(),hw,unstable,false,reuse,target);if(!ok||unstable)throw std::runtime_error("valid target fixture rejected");return hw;};
@@ -27,11 +64,73 @@ int main(int argc,char**argv){
  check("actual parser retains existing PresentMon process metadata",std::string(hw.fpsTargetCaption.data())=="PresentMon [Cyberpunk2077.exe]");
  ymcc::monitorframe::Output first;first.bind(game.pid,game.processCreated,now-10000);targetOrdinary(first,hw,game,now);
  auto p=first.packet(now);check("correct HW target retains primary FPS and existing PID/birth",p.is_object()&&p["fps"]==120&&p["fpsSource"]=="hwinfo-presented"&&p["pid"]==2077&&p["processCreated"]=="99");
+ {
+  constexpr unsigned sensor=48+10*268, rows=48+12*268, mirror=0xF00F5000u, presentMon=0xF0000FF0u;
+  auto b=targetBuffer("PresentMon [Cyberpunk2077.exe]");
+  targetPut(b,sensor,presentMon);
+  ymcc::monitorparse::Reuse<NativeMonitorHw> mirrorReuse;mirrorReuse.begin(1);mirrorReuse.bindSource(0);
+  auto genuine=parse(b,&mirrorReuse,game.name);
+  check("real PresentMon group keeps FPS, Low and frame time",genuine.fps==120&&genuine.fps1==80&&genuine.frametimeMs==8.3);
+  targetPut(b,sensor,mirror);
+  auto relabelled=parse(b,&mirrorReuse,game.name);
+  ymcc::monitorframe::Output output;output.bind(game.pid,game.processCreated,now-10000);
+  targetOrdinary(output,relabelled,game,now);
+  check("renamed RTSS mirror cannot supply Presented FPS even with a matching caption",output.packet(now).is_null());
+  check("same-poll group identity change invalidates cached frame rows",!relabelled.fpsSensor&&relabelled.fps1<0&&relabelled.frametimeMs<0);
+  targetPut(b,48+9*268,presentMon);
+  targetPut(b,rows+4,9u);
+  auto separate=parse(b,&mirrorReuse,game.name);
+  check("genuine FPS is not contaminated by mirror Low or frame time",separate.fps==120&&separate.fps1<0&&separate.frametimeMs<0);
+  memcpy(b.data()+rows+12,"Framerate Displayed (avg)",sizeof("Framerate Displayed (avg)"));
+  targetPut(b,rows+4,10u);
+  auto displayMirror=parse(b,&mirrorReuse,game.name);
+  ymcc::monitorframe::Output shown;shown.bind(game.pid,game.processCreated,now-10000);
+  targetOrdinary(shown,displayMirror,game,now);
+  check("renamed RTSS mirror cannot supply the HWiNFO Displayed fallback",displayMirror.displayedSensorIndex==UINT32_MAX&&shown.packet(now).is_null());
+  targetPut(b,rows+4,UINT32_MAX);
+  check("out-of-table frame row cannot publish without a sensor identity",parse(b).displayedSensorIndex==UINT32_MAX);
+  targetPut(b,rows+4,10u);
+  targetPut(b,sensor,presentMon);
+  check("restoring the real group recovers Displayed after the same-poll mirror rejection",parse(b,&mirrorReuse,game.name).displayedFps==120);
+ }
+ {
+  using ymcc::monitorlossless::fixtureLossless;
+  constexpr unsigned sensor=48+10*268,rows=48+12*268;
+  auto b=targetBuffer("PresentMon [LosslessScaling.exe]");targetPut(b,sensor,0xF0000FF0u);
+  targetPut(b,rows+284,198.2);targetPut(b,rows+316+284,165.3);targetPut(b,rows+632+284,5.1);
+  ymcc::monitorframe::Output output;output.bind(game.pid,game.processCreated,now-10000);
+  targetOrdinary(output,parse(b,nullptr,game.name),game,now);
+  check("Lossless caption alone is not an active render window",output.packet(now).is_null());
+  targetOrdinary(output,parse(correct,nullptr,game.name),game,now);
+  targetPut(b,12,1700000001ULL);
+  fixtureLossless={42,33,98};
+  targetOrdinary(output,parse(b,nullptr,game.name),game,now+1000);
+  auto ls=output.packet(now+1000);
+  check("verified Lossless render HWND publishes separately labeled HW data on the same game PID/birth",ls.is_object()&&ls["fpsSource"]=="hwinfo-lossless-presented"&&ls["fps"]==198.2&&ls["pid"]==game.pid&&ls["processCreated"]=="99");
+  check("Lossless statistics use their own matching rows and no previous game curve",ls.is_object()&&ls["fps1"]==165.3&&ls["frametime"]==5.1&&ls["frameTimes"].size()==1);
+  auto unchanged=ls;
+  targetOrdinary(output,parse(b,nullptr,game.name),game,now+1500);
+  check("reading the same Lossless poll does not extend its freshness",output.packet(now+1500)["fpsValidUntil"]==unchanged["fpsValidUntil"]);
+  fixtureLossless={};
+  targetOrdinary(output,parse(b,nullptr,game.name),game,now+2000);
+  check("Lossless render window loss immediately withdraws its cached FPS",output.packet(now+2000).is_null());
+  auto original=correct;targetPut(original,12,1700000002ULL);targetPut(original,rows+316+284,-1.);
+  targetOrdinary(output,parse(original,nullptr,game.name),game,now+2000);
+  auto gameAgain=output.packet(now+2000);
+  check("return to game has no retained Lossless low or curve",gameAgain.is_object()&&gameAgain["fpsSource"]=="hwinfo-presented"&&gameAgain["fps1"]==-1&&gameAgain["frameTimes"].size()==1);
+  fixtureLossless={42,33,98};
+  ymcc::monitorframe::Output wrongGame;TargetGame reusedGame=game;reusedGame.processCreated++;
+  targetOrdinary(wrongGame,parse(b,nullptr,game.name),reusedGame,now+2000);
+  check("PID reuse without matching game creation time rejects Lossless",wrongGame.packet(now+2000).is_null());
+  targetPut(b,sensor,0xF00F5000u);
+  ymcc::monitorframe::Output mirror;mirror.bind(game.pid,game.processCreated,now-10000);
+  targetOrdinary(mirror,parse(b,nullptr,game.name),game,now+2000);
+  check("even a running Lossless instance cannot admit the RTSS mirror",mirror.packet(now+2000).is_null());
+  fixtureLossless={};
+ }
  for(const char* other:{"YeManCC.exe","msedgewebview2.exe","steamwebhelper.exe","GameBar.exe","XboxPcApp.exe","dwm.exe","Among Us.exe"}){
   const auto caption=std::string("PresentMon [")+other+"]";auto b=targetBuffer(caption.c_str());auto wrong=parse(b);ymcc::monitorframe::Output o;o.bind(game.pid,game.processCreated,now-10000);targetOrdinary(o,wrong,game,now);
   check(std::string("known foreign process is not relabeled as game: ")+other,o.packet(now).is_null());
-  o.observeRtss({true,8.3,100,now});const auto rescue=o.packet(now);
-  check(std::string("PID-bound RTSS can rescue foreign HW target: ")+other,rescue.is_object()&&rescue["fpsSource"]=="rtss"&&rescue["pid"]==2077);
  }
  for(const char* caption:{"", "PresentMon", "Custom caption", "PresentMon [CYBERPUNK2077.EXE]"}){
   auto b=targetBuffer(caption);auto legacy=parse(b);ymcc::monitorframe::Output o;o.bind(game.pid,game.processCreated,now-10000);targetOrdinary(o,legacy,game,now);auto q=o.packet(now);
@@ -69,7 +168,56 @@ int main(int argc,char**argv){
  auto noPresented=multi;noPresented.fps=0;
  ymcc::monitorframe::Output displayRescue;displayRescue.bind(game.pid,game.processCreated,now-10000);targetOrdinary(displayRescue,noPresented,game,now);
  const auto rescue=displayRescue.packet(now);check("missing Presented uses same-game Displayed with its own LOW and no foreign curve",rescue["fps"]==61&&rescue["fpsSource"]=="hwinfo-displayed"&&rescue["fps1"]==46&&!rescue.contains("frametime"));
+ {
+  const auto averageAt=rowStart+284;
+  add("Framerate (Presented)","FPS",63,10);
+  add("Framerate (Presented)","FPS",299,2);
+  check("usable Presented average beats current Presented from the same group",parse(titleRows,&reuse,game.name).fps==120);
+  targetPut(titleRows,averageAt,0.);
+  const auto current=parse(titleRows,&reuse,game.name);
+  ymcc::monitorframe::Output live;live.bind(game.pid,game.processCreated,now-10000);targetOrdinary(live,current,game,now);
+  const auto packet=live.packet(now);
+  check("matching current Presented replaces an unavailable average without borrowing another process",packet.is_object()&&packet["fps"]==63&&packet["fpsSource"]=="hwinfo-presented"&&packet["fps1"]==80&&packet["frameTimeSource"]=="hwinfo-presented-avg");
+  check("current Presented proof expires at the original producer deadline",!live.packet(now+5999).is_null()&&live.packet(now+6000).is_null());
+  check("current Presented requires affirmative target identity",parse(titleRows,&reuse,L"Unrelated").fps==0);
+  targetPut(titleRows,averageAt,120.);
+ }
  add("CPU Package Power","mW ",52000,0);add("GPU Power","mW",60000,1);add("Core 0 Clock","GHz",4.5,0);add("GPU Clock","GHz",1.8,1);
+ {
+  const auto tempStart=titleRows.size();
+  const auto addTyped=[&](const char* name,const char* unit,double value,unsigned type){
+   const auto at=titleRows.size();add(name,unit,value,0);targetPut(titleRows,at,type);return at;
+  };
+  addTyped("Core 0 Temperature","C",99,1);
+  addTyped("Core Distance to TjMAX","C",32,1);
+  addTyped("CPU Package","W",71,1);
+  addTyped("CPU Package","C",76,5);
+  addTyped("CPU Package Power","C",80,5);
+  addTyped("CPU Package Power","W",81,1);
+  addTyped("Core Temperatures","mW",92,1);
+  const auto conflicted=parse(titleRows);
+  check("contradictory labels, types and units cannot cross-feed package power and temperature",
+      !conflicted.cpuTempValid&&conflicted.cpuPowerValid&&conflicted.packagePower==52);
+  addTyped("Core Temperatures","\xb0" "C",90,1);
+  const auto cores=parse(titleRows);
+  check("exact HWiNFO Core Temperatures works as fallback without changing watts",
+      cores.cpuTempValid&&cores.tempC==90&&cores.cpuPowerValid&&cores.packagePower==52);
+  addTyped("CPU Die (average)","C",70,1);
+  check("existing CPU Die (average) still wins over the new core fallback",parse(titleRows).tempC==70);
+  addTyped("CPU Package","C",74,1);
+  const auto split=titleRows.size();add("CPU (Tctl)","C",83,0);
+  const auto exact=titleRows.size();add("CPU (Tctl/Tdie)","C",65,0);
+  add("CPU (Tdie)","C",87,0);
+  check("exact AMD CPU (Tctl/Tdie) wins over hotter similarly named rows and CPU Package",parse(titleRows,nullptr,game.name).tempC==65);
+  targetPut(titleRows,exact+284,151.);
+  check("out-of-range combined reading does not replace the existing AMD fallback",parse(titleRows).tempC==87);
+  titleRows.resize(split);targetPut(titleRows,40u,static_cast<unsigned>((split-rowStart)/316));
+  const auto intel=parse(titleRows);
+  const auto intelTop=json::parse(nativeMonitorTopPayloadText(intel,true,false,-1,-1,0,now,true,json::array(),0));
+  check("Intel CPU Package and CPU Package Power publish as separate degrees and watts even with a hotter core fallback",
+      intelTop["cpuTempValid"]==true&&intelTop["tempC"]==74&&intelTop["cpuPowerValid"]==true&&intelTop["tdpW"]==52);
+  titleRows.resize(tempStart);targetPut(titleRows,40u,static_cast<unsigned>((tempStart-rowStart)/316));
+ }
  auto converted=parse(titleRows);converted.useGpu(converted.gpuReadings.best());
  check("CPU and GPU normalized W and MHz survive native parsing",converted.cpuPowerValid&&converted.packagePower==52&&converted.cpuClockValid&&converted.freqMhz==4500&&converted.gpuPowerW==60&&converted.gpuClockMhz==1800);
  check("known ASCII foreign caption cannot match a non-ASCII executable",!ymcc::monitorpresented::targetMatches(otherCaption,L"\u6e38\u620f.exe"));

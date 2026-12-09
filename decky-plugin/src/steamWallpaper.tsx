@@ -95,6 +95,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   // Wallpaper frames update only their own surface. The Steam page rerenders
   // naturally from Steam props/state; this separate signal is teardown-only.
   const routeListeners=new Set<()=>void>();
+  const fallbackForegroundHints=new Set<()=>void>();
   const owners=new Map<any,{foreground:WallpaperForeground;visible:()=>boolean;clear:()=>void}>();
   const wallpaperDom=new WeakSet<Node>();
   const rememberWallpaperDom=(node:Node|null)=>{if(node)wallpaperDom.add(node);};
@@ -463,6 +464,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     const cleanup=(release:()=>void)=>{try{release();}catch(error){if(!failed){failed=true;firstError=error;}}};
     const stop=stopBootstrapWait;stopBootstrapWait=null;cleanup(()=>stop?.());
     cleanup(disposeFallback);
+    fallbackForegroundHints.clear();
     // Notify live wrappers before stopping their document-owned effects.
     for(const listener of [...routeListeners])cleanup(listener);routeListeners.clear();
     for(const foreground of activeForegrounds)cleanup(()=>foreground.stop());activeForegrounds.clear();
@@ -514,6 +516,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
         foregroundTraceWindow=started;
         foregroundRecoveryProbes.count=foregroundRecoveryReceipts.count=foregroundVideoReceipts.count=0;
       }
+      if(hintRevision!==undefined&&!owners.size)for(const check of fallbackForegroundHints)check();
       if((currentVisible&&nativeAdmission&&frame?.entry)||!activeForegrounds.size){
         trace('foreground-recovery-skipped',{hintRevision,reason:activeForegrounds.size?'frame-current':'no-document'});return;
       }
@@ -638,7 +641,8 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   };
   bootstrapInstalled=true;host.addEventListener('ymcc-decky-bootstrap',bootstrap);bootstrap();
   const watchHomeMount=(notify:(doc:Document)=>void)=>{normalHomeMounts.add(notify);return()=>normalHomeMounts.delete(notify);};
-  disposeFallback=installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass:classes.homeRoot,Surface,isDisposed:()=>disposed,trace,watchHomeMount});
+  const watchForegroundHint=(check:()=>void)=>{fallbackForegroundHints.add(check);return()=>fallbackForegroundHints.delete(check);};
+  disposeFallback=installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass:classes.homeRoot,Surface,isDisposed:()=>disposed,trace,watchHomeMount,watchForegroundHint});
     return dispose;
   }catch(error){try{dispose();}catch{}throw error;}
 }

@@ -1369,7 +1369,9 @@ $releaseVersion = [ordered]@{
   releaseMode = if ($FastRelease) { 'fast' } elseif ($FullAcceptance) { 'full-acceptance' } else { 'local-export' }
   fixtureValidation = if ($FullAcceptance) { 'EXECUTED_REQUIRED_GATES' } else { 'NOT_RUN' }
 }
-$releaseVersion | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $ReleaseRoot 'version.json') -Encoding UTF8
+# The release attachment is also written verbatim to Git main. Match the LF attributes.
+$releaseManifestText = ($releaseVersion | ConvertTo-Json -Depth 5).Replace("`r`n", "`n").TrimEnd("`n") + "`n"
+[IO.File]::WriteAllText((Join-Path $ReleaseRoot 'version.json'), $releaseManifestText, [Text.UTF8Encoding]::new($false))
 
 $testingLines = @(
   '# YeManCC Release Testing', '',

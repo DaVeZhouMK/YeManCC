@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';import {transformSync} from 'esbuild';
 import {createHash} from 'node:crypto';
+import {bindFanFixtureTemp,checkedFanFixtureOutput} from './fixtures/fan_bridge_clock_runner.mjs';
 
 async function legacyStopCases(control,output) {
  const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -212,13 +213,35 @@ async function presenceFallbackCases(output) {
  const result={pass:failure===null,selection:'presence-fallback-only',cases,failure,lastCommands:observed.map(r=>r.cmd),sourceHashes,realSteamOperations:0};
  if(output)fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result));
 }
+async function manualPowerScopeCase(output) {
+ const mod={exports:{}};
+ const code=transformSync(fs.readFileSync('src/bridge/steamUi.ts','utf8'),{loader:'ts',format:'cjs'}).code;
+ vm.runInNewContext(code,{module:mod,exports:mod.exports,require:()=>({}),Error,Number});
+ const desktop={known:true,running:true,mode:'desktop',pid:123,birth:'456',reason:''};
+ const sent=[];let submitted=0;const powerScope=[2,3,4];
+ const owner=mod.exports.createSteamUi({invoke:async(command,args)=>{sent.push({command,args});return {ok:false,reason:'power-not-current'}},running:async()=>true});
+ const intent={userInitiated:true,powerScope,onSubmitted:()=>submitted++};
+ await assert.rejects(owner.showBigPicture({...desktop,mode:'bigpicture'},intent),/power-not-current/);
+ await assert.rejects(owner.switchMode(desktop,'bigpicture',intent),/power-not-current/);
+ await assert.rejects(owner.shutdown(desktop,intent),/power-not-current/);
+ assert.deepEqual(sent.map(call=>call.command),['steam.ui.showBigPicture','steam.uiMode.set','steam.ui.stop']);
+ for(const call of sent)assert.equal(call.args.powerScope,powerScope);
+ assert.equal(submitted,0);
+ const record={ok:true,passed:sent.length,sent,submitted,realSteamOperations:0};
+ if(output)fs.writeFileSync(output,JSON.stringify(record,null,2),{flag:'wx'});console.log(JSON.stringify(record));
+}
+
 const selectedFlags=process.argv.slice(2).filter(arg=>arg.startsWith('--'));
+const outputs=process.argv.slice(2).filter(arg=>!arg.startsWith('--'));
+if(outputs.length>1)throw Error('Invalid Steam UI service output');
+const output=outputs.length?checkedFanFixtureOutput(outputs[0]):null;
+bindFanFixtureTemp();
 if(selectedFlags.length) {
- if(selectedFlags.length!==1||!['--legacy-stop-only','--legacy-stop-control','--notification-read-only','--presence-fallback-only'].includes(selectedFlags[0]))throw Error('Invalid Steam UI service selection');
- const outputs=process.argv.slice(2).filter(arg=>!arg.startsWith('--'));if(outputs.length>1)throw Error('Invalid Steam UI service output');
- if(selectedFlags[0]==='--presence-fallback-only')await presenceFallbackCases(outputs[0]);
- else if(selectedFlags[0]==='--notification-read-only')await notificationReadCases(outputs[0]);
- else await legacyStopCases(selectedFlags[0]==='--legacy-stop-control',outputs[0]);
+ if(selectedFlags.length!==1||!['--legacy-stop-only','--legacy-stop-control','--notification-read-only','--presence-fallback-only','--manual-power-scope-only'].includes(selectedFlags[0]))throw Error('Invalid Steam UI service selection');
+ if(selectedFlags[0]==='--manual-power-scope-only')await manualPowerScopeCase(output);
+ else if(selectedFlags[0]==='--presence-fallback-only')await presenceFallbackCases(output);
+ else if(selectedFlags[0]==='--notification-read-only')await notificationReadCases(output);
+ else await legacyStopCases(selectedFlags[0]==='--legacy-stop-control',output);
 } else {
 const cases=[];async function check(name,fn){await fn();cases.push(name)};
 const mod={exports:{}};const code=transformSync(fs.readFileSync('src/bridge/steamUi.ts','utf8'),{loader:'ts',format:'cjs'}).code;
@@ -247,14 +270,25 @@ await check('older native argument compatibility retries exactly once',async()=>
 let failedCalls=0;
 const failedApi=createSteamUi({invoke:async()=>{failedCalls++;throw Error('native timeout')},running:async()=>false});
 await check('IO or timeout failure never becomes an empty-argument retry loop',async()=>{await assert.rejects(failedApi.read());assert.equal(failedCalls,1)});
-const embedded=fs.readFileSync('native/steam_live_script.h','utf8').split('inline constexpr const char kUiModeScript[] =')[1];
-assert(embedded,'compact expression must be generated');
-const compact=[...embedded.matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(m=>m[1]).join('');
-// Shared preflight validation can grow independently. Bound the compact shared preflight to 12 KiB in one raw literal,
-// and reject unrelated operation bodies instead of freezing incidental bytes.
-assert(Buffer.byteLength(compact)<=12288,'mode expression must remain within one bounded raw literal');
-assert(!compact.includes("request.operation === 'sleep.inspect'")&&!compact.includes('const checkAccount =')&&!compact.includes('GetControllers()'),'mode transport must not include unrelated settings/sleep bodies');
-for(const [label,script] of Object.entries({full:fs.readFileSync('native/steam_live.js','utf8'),compact})) {
+const header=fs.readFileSync('native/steam_live_script.h','utf8');
+const embedded=header.match(/^inline constexpr const char kUiModeScript\[\] =\s*((?:R"YMSTEAM\([\s\S]*?\)YMSTEAM"\s*)+);/m);
+assert(embedded,'compact expression must be a declaration of adjacent raw literals');
+const chunks=[...embedded[1].matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(m=>m[1]);
+assert(chunks.length&&chunks.every(chunk=>Buffer.byteLength(chunk)>0&&Buffer.byteLength(chunk)<=8192),'mode literal chunks must stay within the embed generator limit');
+const compact=chunks.join('');
+const full=fs.readFileSync('native/steam_live.js','utf8');
+const modeSize={bytes:Buffer.byteLength(compact),limit:12288,chunks:chunks.map(chunk=>Buffer.byteLength(chunk))};
+modeSize.pass=modeSize.bytes<=modeSize.limit;
+assert(Buffer.byteLength(compact)<Buffer.byteLength(full),'mode transport must remain smaller than the full script');
+assert(!/\.operation===["']sleep\.inspect["']|["']steam-account-changed["']|GetControllers\(/.test(compact),'mode transport must not include unrelated settings/sleep bodies');
+await check('parameterless mode packet uses the same expression and preserves the appended Native timeout',()=>{
+ const raw=header.match(/^inline constexpr const char kUiModePacketPrefix\[\] =\s*((?:R"YMSTEAM\([\s\S]*?\)YMSTEAM"\s*)+);/m);
+ assert(raw,'mode packet prefix must be generated');
+ const prefix=[...raw[1].matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(m=>m[1]).join('');
+ const packet=JSON.parse(prefix+'14000}}');
+ assert.deepEqual(packet,{id:1,method:'Runtime.evaluate',params:{awaitPromise:true,expression:compact+'({"operation":"ui.mode.get"})',returnByValue:true,timeout:14000}});
+});
+for(const [label,script] of Object.entries({full,compact})) {
  const checkMode=(name,fn)=>check(label+': '+name,fn);
 async function live(raw,override={}){const window={};return await vm.runInNewContext(script+'({operation:"ui.mode.get"})',{window,globalThis:{SteamClient:{UI:{GetUIMode:async()=>raw}}},SteamClient:{UI:{GetUIMode:async()=>raw}},Date,Math,Promise,Number,setTimeout,clearTimeout,...override})}
 for(const [raw,mode]of [[4,'bigpicture'],[1,'bigpicture'],[7,'desktop'],[0,'desktop'],[2,'unknown'],['4','unknown'],[null,'unknown']])await checkMode('Valve UI mode '+JSON.stringify(raw)+' maps without geometry/account reads',async()=>{const v=await live(raw);assert.equal(v.mode,mode);assert.equal(v.mutated,false)});
@@ -286,7 +320,9 @@ await check('graceful stop refuses legacy unbound running-only state',async()=>{
 for(const intent of [undefined,{}, {userInitiated:false},{userInitiated:'true'}]) await check('show Big Picture requires fresh explicit intent '+JSON.stringify(intent),async()=>{const sent=[];const owner=createSteamUi({invoke:async(...args)=>{sent.push(args);return {ok:true}},running:async()=>true});await assert.rejects(owner.showBigPicture({...desktop,mode:'bigpicture'},intent),/手动点击/);assert.equal(sent.length,0)});
 for(const mode of ['desktop','unknown','stopped']) await check('show Big Picture never changes '+mode+' mode',async()=>{let sent=0;const owner=createSteamUi({invoke:async()=>{sent++;return {ok:true}},running:async()=>true});await assert.rejects(owner.showBigPicture({...desktop,mode},{userInitiated:true}));assert.equal(sent,0)});
 await check('Big Picture status show uses only the fixed current-instance native command',async()=>{const sent=[];const owner=createSteamUi({invoke:async(command,args)=>{sent.push({command,args});return {ok:true}},running:async()=>true});await owner.showBigPicture({...desktop,mode:'bigpicture'},{userInitiated:true});assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{command:'steam.ui.showBigPicture',args:{pid:123,birth:'456',userInitiated:true}}])});
-const output=process.argv[2];
-const record={ok:true,cases,passed:cases.length,realSteamOperations:0};if(output)fs.writeFileSync(output,JSON.stringify(record,null,2));console.log(JSON.stringify(record,null,2));
+const record={ok:modeSize.pass,cases,passed:cases.length,modeSize,realSteamOperations:0};
+if(output)fs.writeFileSync(output,JSON.stringify(record,null,2),{flag:'wx'});
+console.log(JSON.stringify(record,null,2));
+if(!record.ok)process.exitCode=1;
 
 }

@@ -4,6 +4,7 @@ import { normalizeScreenTouchpadSummon, screenTouchpadDefaults } from '../../src
 import { computeInputConfigHash } from '../../src/bridge/inputConfigHash';
 import { equalSettingsDocuments } from '../../src/bridge/settingsBaseline';
 import { captureBootPreferenceWrite, projectBootPreferenceExtensions, type BootPreferenceWrite } from '../../src/bridge/bootModeGlobalPreferences';
+import { onSharedPowerLifecycle as watchRealPower, captureSharedPowerPublicationPermit } from '../../src/bridge/powerLifecycleState';
 /** In-memory native owners. Never imports production IO or writes user settings. */
 export const copy = <T>(value: T): T => structuredClone(value);
 export const calls: Array<{op:string;value?:any;origin?:string;scopedAppearanceRead?:boolean}> = [];
@@ -41,15 +42,24 @@ export function reset() {
 }
 reset();
 export async function loadSettings(){await hooks.settingsRead?.();return copy(settings);}
-export async function saveQuickAppList(expected:any,apps:any[],isCurrent?:()=>boolean){
- if(isCurrent&&!isCurrent())return false;
+export function captureQuickAppListPower(){
+ const origin=getSharedPowerLifecycle(),powerScope=sharedPowerWriteScope(origin),key=sharedPowerOperationKey(origin);
+ if(!powerScope||origin.scopeReadbackPending)return null;
+ return {powerScope,powerPublicationRevision:origin.publicationRevision,current:()=>{
+  const live=getSharedPowerLifecycle();return !live.scopeReadbackPending&&sharedPowerOperationKey(live)===key;
+ }};
+}
+export async function saveQuickAppList(expected:any,apps:any[],power:NonNullable<ReturnType<typeof captureQuickAppListPower>>,isCurrent?:()=>boolean){
+ if(!power.current()||(isCurrent&&!isCurrent()))return false;
  record('settings.quickApps.write');
  await hooks.settingsWrite?.({...copy(settings),quickApps:{...copy(settings.quickApps),apps:copy(apps)}});
+ if(!power.current()||(isCurrent&&!isCurrent()))return false;
  if(JSON.stringify(expected)!==JSON.stringify(settings.quickApps.apps))throw Error('应用列表已在别处更新，请重新读取后再修改');
  settings.quickApps.apps=copy(apps);return true;
 }
 export async function saveSettingsSection(section:string,value:any){return updateSettings(draft=>{draft[section]={...draft[section],...copy(value)};});}
 export async function updateSettings(update:any,_options?:unknown,scope?:{check():void;confirm():Promise<void>}){record('settings.update');scope?.check();const draft=copy(settings);await update(draft);await scope?.confirm();await hooks.settingsWrite?.(copy(draft));if(draft.extensions?.bootModesStartupResult&&faults['startup.result.write']){faults['startup.result.write']--;throw Error('injected:startup.result.write');}settings=JSON.parse(JSON.stringify(draft));await hooks.settingsAfterCommit?.();return copy(settings);}
+export async function updateSettingsWithReceipt<T>(update:any,select:(committed:typeof settings)=>T):Promise<T>{return copy(select(await updateSettings(update)));}
 export async function updateSettingsForInputReceipt(identity:{revision:number;hash:string},update:any,isCurrent:(settings?:any)=>boolean=()=>true,_options:{origin?:string}={}){
  const {revision,hash}=identity,epoch=generation;
  const matches=()=>settings.input.revision===revision&&computeInputConfigHash(settings.input)===hash;
@@ -140,8 +150,8 @@ export async function screenTouchpadsSaveProfiles(profiles:any,expectedProfiles:
  state.touch=staged;return nativeResult??{ok:true,settingsSaved:true,reason:'saved',profiles:copy(staged)};
 }
 export async function setTrayResident(enabled:boolean){record('tray.set',enabled);}
-export const shell={async execute(path:string,args:any,bootContext?:any){record('app.launch',{path,args});await hooks.shellExecute?.(path,copy(bootContext));if(bootMouseExpired(bootContext))return false;(state.softwareEffects??=[]).push({op:'launch',path});return true;},async open(path:string){record('app.open',path);},async run(path:string,args:any[],timeout:any){record('app.run',{path,args,timeout});return {exitCode:state.shellExit??0,stdout:'',stderr:''};}};
-export const display={async getModes(){await hooks.displayRead?.();return copy(state.displayModes??{current:'',modes:[]});},async setMode(mode:any,options:{origin?:string}={}){record('display.set',mode);(state.preferenceOrigins??=[]).push({part:'display',origin:options.origin});if(state.displayModes)state.displayModes.current=mode.id;return hooks.displayResult?hooks.displayResult():{...copy(mode),ok:true};}};
+export const shell={async execute(path:string,args:any,bootContext?:any,permit?:{current:()=>boolean}){if(bootContext&&!permit?.current())return false;record('app.launch',{path,args});await hooks.shellExecute?.(path,copy(bootContext));if(bootMouseExpired(bootContext)||(bootContext&&!permit?.current()))return false;(state.softwareEffects??=[]).push({op:'launch',path});return true;},async open(path:string){record('app.open',path);},async run(path:string,args:any[],timeout:any){record('app.run',{path,args,timeout});return {exitCode:state.shellExit??0,stdout:'',stderr:''};}};
+export const display={async getModes(){await hooks.displayRead?.();return {...copy(state.displayModes??{current:'',modes:[]}),powerCurrent:()=>true};},async setMode(mode:any,options:{origin?:string}={}){record('display.set',mode);(state.preferenceOrigins??=[]).push({part:'display',origin:options.origin});if(state.displayModes)state.displayModes.current=mode.id;return hooks.displayResult?hooks.displayResult():{...copy(mode),ok:true};}};
 export const gamepadFeedback={}; export const wakePassword={async set(enabled:boolean,options:{origin?:string}={}){record('wakePassword.set',enabled);(state.preferenceOrigins??=[]).push({part:'wake-password',origin:options.origin});const preferenceSaved=!faults['wakePassword.save'];if(!preferenceSaved)faults['wakePassword.save']--;return {ok:true,known:true,enabled,preferenceSaved};}};
 export const getPolicyGame=()=>null;
 export { performanceConsumptionSignature } from '../../src/bridge/performanceControls';
@@ -227,6 +237,14 @@ async function retireLegacyStartup(args:any){
 }
 export const defaultReceiptPower={known:true,phase:'ready',generation:2,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,hardwareWritesAllowed:true,notificationPending:false};
 export const getSharedPowerLifecycle=()=>state.powerLifecycle??defaultReceiptPower;
+export async function startAppPowerWatch(){
+ let stop=()=>{};
+ await new Promise<void>((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(Error('fixture Ready not published')),500);
+  stop=watchRealPower(()=>{if(captureSharedPowerPublicationPermit()){clearTimeout(timer);resolve();}});
+ }).catch(error=>{stop();throw error;});
+ return stop;
+}
 export const isSharedPowerLifecycleAdmitted=(power:any)=>power?.known===true&&power.hardwareWritesAllowed===true&&!power.notificationPending;
 export const sharedPowerWriteScope=(power:any)=>isSharedPowerLifecycleAdmitted(power)?[power.generation,power.suspendSerial,power.observedNotificationSequence]:null;
 export const sharedPowerOperationKey=(power:any)=>sharedPowerWriteScope(power)?.concat(power.admissionRevision??0).join(':');
@@ -244,7 +262,7 @@ export async function invoke(op:string,args:any){record('ipc.'+op,args);if(op===
  }
  if(op==='bootMode.legacyStartup.retire')return retireLegacyStartup(args);if(op==='steam.startup.get')return 'nativeStartupReply' in state?copy(state.nativeStartupReply):readBootSteamStartup();if(op==='input.shortcutRuntime.get'){const target=settings.input.outputTarget,motion=settings.input.gyroMotion;const reply=copy(state.shortcutRuntime??{active:false,persona:target.persona,virtualEnabled:target.persona!=='disabled'&&(target.buttonMappingEnabled===true||target.gyroEnabled===true),gyroEnabled:target.gyroEnabled===true&&motion.enabled===true});await hooks.shortcutRead?.();return reply;}if(op==='display.setMode')return {...copy(args),ok:true};if(op==='display.getModes')return copy(state.displayModes??{current:'',modes:[]});if(op==='fxsound.setEnabled'){if(args?.enabled!==true)throw Error('boot must only request FxSound ON');await hooks.fxSet?.(copy(args.bootContext));if(bootMouseExpired(args.bootContext))return {ok:false,reason:'boot_request_expired',state:{known:false}};(state.softwareEffects??=[]).push({op:'fx'});await hooks.fxCompleted?.();return {ok:true,copied:false,reused:true,repaired:false,reason:'静默启动',state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'移动端通用音频优化',output:'fixture FxSound',reason:''}};}if(op==='input.gameOverride.session')return hooks.nativeSession?.() ?? 'fixture-native-session-1';if(op==='bootMode.startup.identity')return hooks.bootIdentity ? hooks.bootIdentity() : 'fixture-windows-boot-1';throw new Error('Unexpected native operation: '+op);}
 export const bootPlatform={async read(){return state.platform?copy(state.platform):{known:true,supported:true,active:state.xbox};},async set(_before:any,active:boolean){record('platform.set',active);state.xbox=active;return {ok:true,known:true,supported:true,active};}};
-export async function readBootDisplay(){return hooks.bootDisplaySnapshot?.() ?? {brightness:50,resolution:'1280x800',hz:'60'};}
+export async function readBootDisplay(){return {...(await hooks.bootDisplaySnapshot?.() ?? {brightness:50,resolution:'1280x800',hz:'60'}),powerCurrent:()=>true};}
 export async function applyBootBrightness(percent:number){record('brightness.set',percent);return hooks.brightnessResult?hooks.brightnessResult():{saved:true,applied:true};}
 export async function savePerformanceSchedule(config:any){record('performance.save',config);settings.performanceSchedule=copy(config);return copy(config);}
 /** Compatibility port: retain the existing three terminal operations and counters. */
@@ -280,6 +298,7 @@ export const deckySidebar={async get(){return await hooks.deckyGet?.()??{enabled
 export const registry={
  async read(hive:string,key:string,name:string){record('registry.read',{hive,key,name});if(hive==='HKCU'&&key==='Software\\Microsoft\\GameBar'&&name==='UseNexusForGameBarEnabled'){await hooks.gameBarRead?.();return 'gameBarControllerWindows' in state?state.gameBarControllerWindows:null;}return name==='Joyxoff'?state.joyStartup:name==='ACSettingIndex'||name==='DCSettingIndex'?state.brightnessRaw??null:null;},
  async write(hive:string,key:string,name:string,value:number){record('registry.write',{hive,key,name,value});if(hive!=='HKCU'||key!=='Software\\Microsoft\\GameBar'||name!=='UseNexusForGameBarEnabled'||![0,1].includes(value))throw Error('Unexpected memory registry write');await hooks.gameBarWrite?.();if(state.gameBarWriteRejected)return false;if(!state.gameBarNoReadback)state.gameBarControllerWindows=value;return true;},
+ async readGameBarController(scope:readonly number[],revision:number){await hooks.gameBarReadWire?.(scope,revision);return registry.read('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled');},
  async writeGameBarController(enabled:boolean,scope:readonly number[],revision:number){await hooks.gameBarWire?.(scope,revision);return registry.write('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled',Number(enabled));}
 };
 export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
@@ -293,10 +312,10 @@ export async function deleteTask(name:string){record('legacy.desktop.remove',nam
 // Actual desktop startup preference code owns task intent; only the OS edge is memory.
 export const DESKTOP_MODE_BOOT_TASK='桌面模式-开机设置为桌面模式';
 export async function taskExists(name:string){record('desktop.task.read',name);return name===DESKTOP_MODE_BOOT_TASK&&state.legacyDesktop===true;}
-export function captureTaskBatchPower(signal?:AbortSignal){const revision=hooks.taskAdmissionRevision?.();const check=()=>{if(signal?.aborted||hooks.taskAdmissionRevision?.()!==revision||hooks.taskPowerReady?.()===false)throw Error('injected:task power retired');};check();return {powerScope:[1,0,0] as const,publicationRevision:revision??1,check,async confirm(){check();}};}
+export function captureTaskBatchPower(signal?:AbortSignal){const revision=hooks.taskAdmissionRevision?.();const check=()=>{if(signal?.aborted||hooks.taskAdmissionRevision?.()!==revision||hooks.taskPowerReady?.()===false)throw Error('injected:task power retired');};check();return {powerScope:[1,0,0] as const,publicationRevision:hooks.taskPublicationRevision?.()??revision??1,check,async confirm(){check();}};}
 export function bindScheduledTaskPower(power:ReturnType<typeof captureTaskBatchPower>){
  const revision=power.publicationRevision;
- const check=()=>{power.check();if((hooks.taskAdmissionRevision?.()??1)!==revision)throw Error('injected:task power retired');};
+ const check=()=>{power.check();if((hooks.taskPublicationRevision?.()??hooks.taskAdmissionRevision?.()??1)!==revision)throw Error('injected:task power retired');};
  return {...power,check,async confirm(){check();await power.confirm();check();}};
 }
 export async function withFirstTaskPower(signal:AbortSignal|undefined,run:(power:ReturnType<typeof captureTaskBatchPower>)=>Promise<void>){await hooks.waitFirstTaskPower?.(signal);if(!signal?.aborted)await run(captureTaskBatchPower(signal));}

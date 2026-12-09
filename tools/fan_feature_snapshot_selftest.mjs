@@ -2,13 +2,33 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 
-const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
-const {build}=req('esbuild');
-const evidence=path.resolve(process.env.YMCC_FAN_FEATURE_EVIDENCE_DIR||path.join(root,'../../../_scratch/fan-feature-snapshot-'+Date.now()));
-fs.mkdirSync(evidence,{recursive:true});
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const sourceTree=path.dirname(root), mainline=path.dirname(sourceTree);
+const workspace=path.basename(sourceTree).toLowerCase()==='yemancc-source'&&path.basename(mainline).toLowerCase()==='mainline'?path.dirname(mainline):root;
+function checkDirectory(directory){
+ const stat=fs.lstatSync(directory);
+ assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(directory,fs.realpathSync.native(directory))==='','Fixture directory is redirected or not a directory');
+}
+function reserveEvidence(raw){
+ const drive=path.parse(raw).root;
+ const parts=raw.slice(drive.length).split(/[\\/]/);
+ assert((!drive||/^[a-z]:[\\/]$/i.test(drive))&&parts.every(part=>part&&!/[. ]$|[<>:"|?*%&^!\x00-\x1f]/.test(part)&&! /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])(?:[ .]|$)/i.test(part)), 'Unsupported evidence path spelling');
+ const target=path.resolve(raw), relative=path.relative(workspace,target);
+ assert(relative&&!path.isAbsolute(relative)&&relative.split(path.sep)[0]!=='..','Evidence directory must be new and inside the workspace');
+ checkDirectory(path.dirname(target));
+ fs.mkdirSync(target);
+ return target;
+}
+const requestedEvidence=process.env.YMCC_FAN_FEATURE_EVIDENCE_DIR;
+const scratch=path.join(workspace,'Temp');
+const toolTemp=fs.existsSync(scratch)?scratch:workspace;
+checkDirectory(toolTemp);
+const evidence=requestedEvidence===undefined?null:reserveEvidence(requestedEvidence);
+for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])process.env[key]=toolTemp;
+const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const featurePath=path.join(root,'src/bridge/fanFeature.ts');
 const override=process.env.YMCC_FAN_FEATURE_SOURCE_OVERRIDE,curveOverride=process.env.YMCC_FAN_CURVE_SOURCE_OVERRIDE;let curveOverrideLoads=0,featureOverrideLoads=0;
 const mocks={
@@ -40,11 +60,12 @@ const result=await build({stdin:{resolveDir:root,contents:"export * from './src/
 }}]});
 if(override&&featureOverrideLoads!==1)throw Error('feature override load '+featureOverrideLoads);
 if(curveOverride&&curveOverrideLoads!==1)throw Error('curve override load '+curveOverrideLoads);
-const bundle=path.join(evidence,'feature-fixture.mjs');fs.writeFileSync(bundle,result.outputFiles[0].text);
+const bundle='data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64');
+if(evidence)fs.writeFileSync(path.join(evidence,'feature-fixture.mjs'),result.outputFiles[0].contents,{flag:'wx'});
 const rows=[],hostCurveCases=[],curveReadWork=[];let generation=0;
 const nodes=d=>[{tempC:0,dutyPercent:d},{tempC:40,dutyPercent:Math.max(d,35)},{tempC:70,dutyPercent:Math.max(d,70)},{tempC:100,dutyPercent:100}];
 const saved=()=>({configured:true,preset:'balanced',motionEnabled:true,deviceIdentity:{model:'fixture-device',nested:{name:'fixture'}},nodes:nodes(10),presetCurves:{soft:nodes(5),balanced:nodes(10),aggressive:nodes(25)}});
-async function fresh(values={}){const f=globalThis.__fanFeatureFixture={saved:saved(),reads:0,logReads:0,saves:[],...values};const module=await import(pathToFileURL(bundle).href+'?generation='+generation++);return {module,f};}
+async function fresh(values={}){const f=globalThis.__fanFeatureFixture={saved:saved(),reads:0,logReads:0,saves:[],...values};const module=await import(bundle+'#generation='+generation++);return {module,f};}
 async function check(name,work){try{const detail=await work();rows.push({name,ok:true,detail});console.log('PASS '+name);}catch(e){rows.push({name,ok:false,error:String(e)});console.log('FAIL '+name+': '+String(e));}}
 
 await check('initialization returns deep plain and structuredClone-safe data',async()=>{const {module:m}=await fresh();const s=await m.initializeFanFeature();assert.equal(m.isReactive(s.nodes),false);assert.equal(m.isReactive(s.presetCurves),false);assert.equal(m.isReactive(s.deviceIdentity),false);assert.deepEqual(structuredClone(s),s);return {proxy:false};});
@@ -222,4 +243,5 @@ await check('valid active table avoids touching unused legacy values and fallbac
 });
 
 const report={ok:rows.length===25&&rows.every(r=>r.ok),checks:rows.length,rows,hostCurveCases,curveReadWork,featureOverrideLoads,curveOverrideLoads,curveSha256:createHash('sha256').update(fs.readFileSync(curveOverride||path.join(root,'src/bridge/fanCurve.ts'))).digest('hex'),sourceSha256:createHash('sha256').update(fs.readFileSync(override||featurePath)).digest('hex'),bundleSha256:createHash('sha256').update(result.outputFiles[0].contents).digest('hex'),hardwareCalls:0,scope:'actual fanFeature and Vue; inert settings/diagnostics/topmon/API; snapshot isolation and operation counts, no CPU performance comparison or device I/O'};
-fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({ok:report.ok,checks:report.checks,failed:rows.filter(r=>!r.ok).map(r=>r.name),hardwareCalls:0,evidence}));if(!report.ok)process.exitCode=1;
+if(evidence)fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify(report,null,2),{flag:'wx'});
+console.log(JSON.stringify({ok:report.ok,checks:report.checks,failed:rows.filter(r=>!r.ok).map(r=>r.name),hardwareCalls:0,evidence}));if(!report.ok)process.exitCode=1;

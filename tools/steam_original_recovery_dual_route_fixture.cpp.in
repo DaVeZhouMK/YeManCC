@@ -674,6 +674,10 @@ namespace ymcc::steamgamefacts {
 class RequestCancellation{bool value_=true;public:static std::shared_ptr<RequestCancellation> create(){return std::make_shared<RequestCancellation>();}bool current()const{return value_;}void cancel(){value_=false;}};
 class ProcessGroupLease {public:struct Graph{size_t count=0;};Graph graph()const{return {};}bool processCurrent()const{return false;}};
 struct TrackerCompletionWitness{explicit operator bool()const{return false;}};struct TrackerCompletionHint{};struct TrackerCompletionSubscription{void cancel(){}};
+#ifdef YMCC_FIXTURE_STARTUP_LOG_GAP
+struct SteamLogSourceView{struct{std::uint64_t sourceRevision=0;} observation;};
+using StartupRemovalWatch=std::function<bool(const SteamLogSourceView&)>;
+#endif
 enum class TrackerGroupCapturePolicy{Capture};
 }
 namespace SleepSteamRecovery {
@@ -690,7 +694,11 @@ namespace SteamGameLink {struct TrackerRead{bool complete=true;std::string gameI
 std::shared_ptr<const ymcc::steamgamefacts::StartupHandoffEvidence> startupHandoff{};
 std::function<bool()> startupHandoffCurrent{};
 std::shared_ptr<const ymcc::steamgamefacts::HistoricalStartupHandoffEvidence> historicalStartupHandoff{};
-std::function<bool()> historicalStartupHandoffCurrent{};};
+std::function<bool()> historicalStartupHandoffCurrent{};
+#ifdef YMCC_FIXTURE_STARTUP_LOG_GAP
+ymcc::steamgamefacts::StartupRemovalWatch startupRemovalWatch;
+#endif
+};
 static TrackerRead trackingOriginal(const SleepSteamRecovery::Session&,const SleepSteamRecovery::Game&,const std::shared_ptr<SleepSteamRecovery::ProcessPort>&,const std::function<bool()>& current){TrackerRead out;if(malformedGameId)out.gameId=std::to_string(std::stoull(out.gameId)+1);out.binding.appid=static_cast<DWORD>(std::stoull(out.gameId)>>32);out.complete=current();return out;}
 template<class...Args>static TrackerRead tracking(const SleepSteamRecovery::Session&,const SleepSteamRecovery::Game&,Args&&...){++nonWakePortCalls;return {};}
 }
@@ -707,6 +715,7 @@ namespace SteamOriginalRecovery {
 using Trigger=ymcc::steamOriginal::Trigger;using RecoveryRoute=ymcc::steamOriginal::RecoveryRoute;using Identity=ymcc::steamOriginal::Identity;using Scope=ymcc::steamOriginal::Scope;
 struct StartupFreshRequest;struct StartupFreshWait;struct StartupCommandWait;struct Control;
 @@PW_R_Pending@@
+@@PW_R_StartupLogGap@@
 @@PW_R_StartupFreshRequest@@
 @@PW_R_StartupFreshPhase@@
 @@PW_R_StartupFreshWait@@
@@ -731,6 +740,7 @@ static void log(const std::shared_ptr<Control>&,const char*,const json&){}
 static void publish(const std::shared_ptr<Control>& c,json value,const Pending* = nullptr,
     RouteStateLog = RouteStateLog::admission){c->snapshot.update(value);published.push_back(std::move(value));}
 @@PW_R_identity@@
+@@PW_R_identityMatches@@
 @@PW_R_asJson@@
 @@PW_R_sameScopeNow@@
 @@PW_R_sameObservationScopeNow@@
@@ -749,6 +759,10 @@ static void armStartupFreshCompletion(const std::shared_ptr<Control>&,const std:
 @@PW_R_enqueue@@
 @@PW_R_startupCommandNotifiedLocked@@
 static bool takeReadyStartupCommand(const std::shared_ptr<Control>&,Pending&){throw std::logic_error("startup command delivery outside this fixture");}
+#ifdef YMCC_FIXTURE_STARTUP_LOG_GAP
+// A real source probe is outside the Wake-parent cases; make any use visible.
+static std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> readStartupRemovalSource(const Scope&){++nonWakePortCalls;return {};}
+#endif
 @@PW_R_takeNext@@
 @@PW_R_startupCommandCurrent@@
 @@PW_R_currentStartupContinuation@@

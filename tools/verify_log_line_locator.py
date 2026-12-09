@@ -4,9 +4,15 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import zipfile
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from ai_log_reader import ZIP_READ_ERRORS
+from measure_log_zip_delta import verified_zip_stream
 
 LOCATOR_ERRORS = (ValueError,) + ZIP_READ_ERRORS
 WARNING_KINDS = ('invalid-utf8-row', 'invalid-json-row', 'partial-or-invalid-tail', 'invalid-json-evidence')
@@ -19,10 +25,9 @@ def verify_line(path, archive_sha, member, occurrence, line, offset, length, lin
             not member or occurrence < 0 or line < 1 or offset < 0 or not 0 < length <= 16 * 1024**2 or
             offset + length > 64 * 1024**2 or (warning_kind is not None and warning_kind not in WARNING_KINDS)):
         raise ValueError('invalid locator or byte budget exceeded')
-    with path.open('rb') as source:
-        if hashlib.file_digest(source, 'sha256').hexdigest() != archive_sha:
+    with verified_zip_stream(path) as (source, digest):
+        if digest != archive_sha:
             raise ValueError('ZIP SHA-256 mismatch')
-        source.seek(0)
         with zipfile.ZipFile(source) as archive:
             if member_name_sha is None:
                 infos = [info for info in archive.infolist() if info.filename == member]

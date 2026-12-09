@@ -38,7 +38,25 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
         catch(error){ymccClose={confirmed:false,reason:String(error instanceof Error?error.message:error)};}
       }
       phase='preflight';
-      const caps = await owned(()=>deps.capabilities(prefs));
+      let caps:Awaited<ReturnType<MonitorOutputDeps['capabilities']>>;
+      if(current)await requireCurrent();
+      try { caps=await deps.capabilities(prefs); }
+      catch(error){
+        if(prefs.enabled)throw error;
+        // OFF does not start or switch backends. A missing capability reply
+        // leaves Steam scope unknown but cannot veto an independent RTSS hide.
+        if(current)await requireCurrent();
+        const failures=['输出能力未确认：'+String(error instanceof Error?error.message:error)];
+        if(ymccClose&&!ymccClose.confirmed)failures.push(ymccClose.reason||'YMCC 关闭未确认');
+        phase='hide-rtss';changed=true;
+        try{
+          const hidden=await owned(()=>deps.setRtss(false,prefs,current));
+          if(!hidden.confirmed)failures.push(hidden.reason||'RTSS 游戏 OSD 关闭未确认');
+        }catch(rtssError){failures.push(String(rtssError instanceof Error?rtssError.message:rtssError));}
+        if(current)await requireCurrent();
+        return {ok:false,applied:'unknown',phase:'preflight',...(ymccClose?.confirmed?{confirmedOff:'ymcc' as const}:{}),reason:failures.join('；')};
+      }
+      if(current)await requireCurrent();
       const globalScope=prefs.output==='ymcc'&&caps.ymccGlobal===true;
       const usesSteam=prefs.output!=='rtss'&&!globalScope;
       if (prefs.enabled && prefs.output === 'ymcc' && !caps.ymcc) return { ok: false, applied: 'unknown', phase,

@@ -15,11 +15,16 @@ const native=fs.readFileSync(nativeFile,'utf8'),begin=native.indexOf('static jso
 const productionFunction=name=>{const start=native.indexOf('static '+(name==='mouseModeBootOwnerCheck'?'std::function<bool()> ':'bool ')+name+'(');if(start<0)throw Error('missing actual owner '+name);const end=native.indexOf('\n}',start);if(end<0)throw Error('missing owner end '+name);return native.slice(start,end+2);};
 const ipcStart=native.indexOf('    ipc_on("deckySidebar.setEnabled"'),ipcEnd=native.indexOf('\n    });',ipcStart);if(ipcStart<0||ipcEnd<0)throw Error('missing actual Decky IPC');
 const ipc=native.slice(ipcStart,ipcEnd+'\n    });'.length);
+const powerStart=native.indexOf('static bool captureTdpPowerScope(const json& scope, ymcc::sleeppower::SharedPowerV1& power) {');
+const powerEnd=native.indexOf('static void requireTdpRequestAdmission(',powerStart);
+if(powerStart<0||powerEnd<0)throw Error('missing actual power permit helpers');
+const powerHelpers=native.slice(powerStart,powerEnd);
 const defaults=fs.readFileSync(path.join(root,'PowerControl/settings-defaults-v1.json'),'utf8');
 const source=String.raw`
 #include "decky_sidebar_health.h"
 #include "boot_mode_preferences.h"
 #include "settings_baseline.h"
+#include "sleep_power_revocation.h"
 #include <atomic>
 #include <memory>
 #include <functional>
@@ -30,10 +35,18 @@ using json=nlohmann::json;
 static std::vector<std::string> trace;
 static std::vector<std::pair<std::wstring,std::wstring>> notices;
 static std::atomic_bool g_exitRequested=false;
+static ymcc::sleeppower::SharedPowerV1 fixturePower;
+static ymcc::sleeppower::RevocationMirrors fixtureRevocations;
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,uint32_t bytes) noexcept {
+ if(!out||bytes!=sizeof(*out)||g_exitRequested)return 0;*out=fixturePower;return 1;
+}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(&readSharedSystemPower,out);}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& out){return fixtureRevocations.observe(&readSharedSystemPower,out);}
+static json stampEnable(json args){args["powerScope"]=json::array({4,7,9});args["powerPublicationRevision"]=std::uint64_t(11);return args;}
 static bool saveOk=true,readThrows=false,saveThrows=false,logThrows=false,environmentReady=true;
 static json written;
 static json settings={{"extensions",{{"unrelatedExtension",42}}}};
-static std::function<void()> beforeWrite,beforeEnvironment,beforeRuntimeIntent;
+static std::function<void()> beforeWrite,beforeEnvironment,beforeRuntimeIntent,beforeReplace,afterReplace,afterRuntimeIntent;
 static int settingsLockDepth=0,resourceWrites=0,runtimePublications=0,ordinaryEnableRefunds=0,recoveryVetoes=0;
 struct SettingsFileGuard {SettingsFileGuard(){if(settingsLockDepth)throw std::runtime_error("recursive settings lock");++settingsLockDepth;}~SettingsFileGuard(){--settingsLockDepth;}};
 static json ymSettingsReadUnlocked(){return settings;}
@@ -42,13 +55,13 @@ static std::string ymSettingsReadRaw(const wchar_t*){return settings.dump();}
 struct {bool isolated=false;}g_aiFanMockSession;
 static std::function<json(const json&)> deckyHandler;
 static void ipc_on(const char*,const std::function<json(const json&)>& handler){deckyHandler=handler;}
-`+productionFunction('ymSettingsBootWriteMatches')+"\n"+productionFunction('mouseModeBootOwnerCheck')+String.raw`
+`+powerHelpers+productionFunction('ymSettingsBootWriteMatches')+"\n"+productionFunction('mouseModeBootOwnerCheck')+String.raw`
 struct RuntimeFixture {
  json state={{"enabled",true},{"phase","loader-started"},{"reason",""},{"revision",7},{"pid",123}};
  json snapshot(){return state;}
  bool acceptsSafetyStop(const json& event,const std::string& run){return ymcc::deckyhealth::matches(event,state,run);}
  void observeSteam(int){trace.push_back("observe");}
- void setEnabled(bool enabled,const std::string& reason={},const std::function<void(const std::function<void()>&)>& withOwner={}){if(beforeRuntimeIntent){auto action=beforeRuntimeIntent;beforeRuntimeIntent={};action();}const auto publish=[&]{++runtimePublications;trace.push_back(enabled?"enable":"close");state["enabled"]=enabled;state["phase"]=enabled?"loader-started":"disabled";state["reason"]=reason;state["pid"]=enabled?123:0;state["revision"]=state["revision"].get<int>()+1;};if(withOwner)withOwner(publish);else publish();if(settingsLockDepth)throw std::runtime_error("settings lock held across Runtime stop/join");}
+ void setEnabled(bool enabled,const std::string& reason={},const std::function<void(const std::function<void()>&)>& withOwner={},const std::function<void()>& requireEnableCurrent={}){if(beforeRuntimeIntent){auto action=beforeRuntimeIntent;beforeRuntimeIntent={};action();}const auto publish=[&]{if(enabled&&requireEnableCurrent)requireEnableCurrent();++runtimePublications;trace.push_back(enabled?"enable":"close");state["enabled"]=enabled;state["phase"]=enabled?"loader-started":"disabled";state["reason"]=reason;state["pid"]=enabled?123:0;state["revision"]=state["revision"].get<int>()+1;};if(withOwner)withOwner(publish);else publish();if(settingsLockDepth)throw std::runtime_error("settings lock held across Runtime stop/join");if(afterRuntimeIntent)afterRuntimeIntent();}
 }g_deckySidebarRuntime;
 struct SteamFixture{int steamPresence(){return 1;} int sessionSnapshot(){return 1;}}g_steamSettingsObserver;
 struct UpdateRecoveryFixture{void veto(){++recoveryVetoes;} void userEnable(int){++ordinaryEnableRefunds;}}g_deckyUpdateRecovery;
@@ -57,18 +70,20 @@ struct ManualBaselineFixture{void clear(){}}g_deckyManualBaseline;
 static void deckySidebarEndManagedModeWait(){}
 struct BrokerFixture{json bootstrap(){return {{"runId",std::string(32,'a')}};}}g_deckyMirrorBroker;
 static json deckySidebarStateJson(const json& value){return value;}
-static json deckySidebarEnvironment(bool,const std::function<bool()>& mayPrepare={}){trace.push_back("environment");if(beforeEnvironment){auto action=beforeEnvironment;beforeEnvironment={};action();}if(mayPrepare&&!mayPrepare())throw std::runtime_error("environment owner expired");if(environmentReady)++resourceWrites;return {{"ready",environmentReady},{"reason","environment-check-failed"}};}
+static json deckySidebarEnvironment(bool,const std::function<bool()>& mayPrepare={}){trace.push_back("environment");if(beforeEnvironment){auto action=beforeEnvironment;beforeEnvironment={};action();}if(mayPrepare&&!mayPrepare())return {{"ready",false},{"reason","preparation-cancelled"}};if(environmentReady)++resourceWrites;return {{"ready",environmentReady},{"reason","environment-check-failed"}};}
 static json ymSettingsSection(const char*){trace.push_back("read");if(readThrows)throw std::runtime_error("damaged settings");return {{"unrelatedExtension",42}};}
-static bool ymSettingsWriteSection(const char* section,const json& value,const std::function<bool(json&,json&)>& prepare=nullptr){
+static bool ymSettingsWriteSection(const char* section,const json& value,const std::function<bool(json&,json&)>& prepare=nullptr,const std::function<bool()>& commitCurrent={}){
  if(beforeWrite){auto action=beforeWrite;beforeWrite={};action();}SettingsFileGuard locked;trace.push_back("read");if(readThrows)throw std::runtime_error("damaged settings");
  auto all=settings;auto draft=value;if(prepare&&!prepare(draft,all))return false;
  trace.push_back("save");if(saveThrows)throw std::runtime_error("disk exception");if(!saveOk)return false;
- written=draft;all[section]=draft;settings=std::move(all);return true;
+ if(beforeReplace)beforeReplace();
+ if(commitCurrent&&!commitCurrent())return false;
+ written=draft;all[section]=draft;settings=std::move(all);if(afterReplace)afterReplace();return true;
 }
 static void deckySidebarDiagnostic(const char*,const json&,bool){trace.push_back("diagnostic");if(logThrows)throw std::runtime_error("logging exception");}
 static bool showNativeNotification(const wchar_t* title,const wchar_t* body) noexcept{notices.emplace_back(title,body);trace.push_back("notification");return true;}
 `+native.slice(begin,end)+"\nstatic const json bootFixtureDefaults=json::parse("+JSON.stringify(defaults)+");\n"+String.raw`
-int main(){unsigned checks=0;const auto check=[&](bool yes,const char* label){if(!yes)throw std::runtime_error(label);++checks;};const auto reset=[](){trace.clear();notices.clear();g_exitRequested=false;g_deckySidebarRuntime=RuntimeFixture{};saveOk=true;readThrows=false;saveThrows=false;logThrows=false;environmentReady=true;written=json();settings={{"extensions",{{"unrelatedExtension",42}}}};beforeWrite={};beforeEnvironment={};beforeRuntimeIntent={};resourceWrites=runtimePublications=ordinaryEnableRefunds=recoveryVetoes=0;};
+int main(){unsigned checks=0;const auto check=[&](bool yes,const char* label){if(!yes)throw std::runtime_error(label);++checks;};const auto reset=[](){trace.clear();notices.clear();g_exitRequested=false;g_deckySidebarRuntime=RuntimeFixture{};saveOk=true;readThrows=false;saveThrows=false;logThrows=false;environmentReady=true;written=json();settings={{"extensions",{{"unrelatedExtension",42}}}};beforeWrite={};beforeEnvironment={};beforeRuntimeIntent={};beforeReplace={};afterReplace={};afterRuntimeIntent={};fixturePower={};fixturePower.generation=4;fixturePower.suspendSerial=7;fixturePower.observedNotificationSequence=9;fixturePower.publicationRevision=11;fixturePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;resourceWrites=runtimePublications=ordinaryEnableRefunds=recoveryVetoes=0;};
 json ownerRows=json::array();
 `+ipc+String.raw`
 try{
@@ -78,7 +93,7 @@ try{
  reset();deckySidebarSetEnabled(false,"decky-render-failed");check(written["unrelatedExtension"]==42,"preserve other extension members");check(written["deckySidebar"]["disabledReason"]=="decky-render-failed","successful save persists disabled reason");
  reset();saveOk=false;bool threw=false;try{deckySidebarSetEnabled(false);}catch(...){threw=true;}check(threw&&g_deckySidebarRuntime.state.value("enabled",false),"manual switch retains old state if save rejected");
  reset();deckySidebarSetEnabled(false);check(trace.front()=="read"&&written["deckySidebar"].size()==1,"normal user off follows existing save-first behavior without false safety reason");
- reset();environmentReady=false;threw=false;try{deckySidebarSetEnabled(true);}catch(...){threw=true;}check(threw&&trace.size()==1&&trace.front()=="environment","bad environment cannot save or start");
+ reset();environmentReady=false;threw=false;try{deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});}catch(...){threw=true;}check(threw&&trace.size()==1&&trace.front()=="environment","bad environment cannot save or start");
  reset();logThrows=true;try{deckySidebarAcceptSafetyStop({{"reason","decky-render-failed"},{"runId",std::string(32,'a')}});}catch(...){}check(!g_deckySidebarRuntime.state.value("enabled",true),"post-close logging exception cannot defeat accepted fault close");
  reset();deckySidebarAcceptSafetyStop({{"reason","decky-render-failed"},{"runId",std::string(32,'b')}});check(trace.empty()&&g_deckySidebarRuntime.state.value("enabled",false),"stale queued run never writes or closes");
  reset();deckySidebarSetEnabled(false,"arbitrary-secret-text");check(!written["deckySidebar"].contains("disabledReason"),"unknown reasons cannot be persisted as faults");
@@ -95,7 +110,7 @@ try{
  reset();g_deckySidebarRuntime.setEnabled(false,"decky-render-failed");check(notices.empty(),"restoring a saved disabled reason does not replay an alert");
  reset();saveThrows=true;logThrows=true;try{deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));}catch(const std::runtime_error&){}
  check(notices.size()==1&&!g_deckySidebarRuntime.state.value("enabled",true),"disk and log failures cannot conceal an accepted fault");
- reset();deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));deckySidebarSetEnabled(true);deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
+ reset();deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
  check(notices.size()==2,"a later accepted fault after re-enable gets its own alert");
  reset();g_exitRequested=true;deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
  check(notices.empty()&&!g_deckySidebarRuntime.state.value("enabled",true),"exit suppresses only presentation and preserves protection");
@@ -107,7 +122,7 @@ try{
   check(written["peerCommittedUnderLock"]=="keep","ordinary switch overwrote concurrent extension member");
   check(written["bootModes"]["global"]["steamDecky"]["enabled"]==false&&written["bootModes"]["revision"]==3,"ordinary switch lost same-transaction global preference");
   check(written["bootModes"]["scenes"]==scenes,"ordinary switch changed independent scenes");
-  deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::BootMode);
+  deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::BootMode,{},nullptr,[]{return true;});
   check(written["deckySidebar"]["enabled"]==true&&written["bootModes"]["global"]["steamDecky"]["enabled"]==false&&written["bootModes"]["revision"]==3,"boot restoration contaminated ordinary global preference");
   settings["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]=true;
   deckySidebarSetEnabled(false,"decky-render-failed");
@@ -142,7 +157,7 @@ try{
     if(std::string(stage)=="settings")beforeWrite=mutate;
     if(std::string(stage)=="intent")beforeRuntimeIntent=mutate;
     bool threw=false;json result;
-    try{result=deckyHandler({{"enabled",desired},{"origin","boot-mode"},{"bootContext",expected}});}catch(const std::exception&){threw=true;}
+    try{json request={{"enabled",desired},{"origin","boot-mode"},{"bootContext",expected}};result=deckyHandler(desired?stampEnable(request):request);}catch(const std::exception&){threw=true;}
     check(current?!threw:threw,"boot context must be accepted only while its real native owner is current");
     check(settingsLockDepth==0,"native owner settings lock leaked");
     if(current){
@@ -163,6 +178,20 @@ try{
  reset();bool missingContext=false;try{deckyHandler({{"enabled",true},{"origin","boot-mode"}});}catch(...){missingContext=true;}
  check(missingContext&&trace.empty(),"boot-origin command without context escaped admission");
  for(const char* origin:{"ordinary","runtime"}){reset();bool badOrigin=false;try{deckyHandler({{"enabled",false},{"origin",origin},{"bootContext",json::object()}});}catch(...){badOrigin=true;}check(badOrigin&&trace.empty(),"foreign origin carried a boot context");}
+ const json enable=stampEnable({{"enabled",true}});
+ const auto expired=[&](const json& request){try{deckyHandler(request);}catch(const std::runtime_error& e){return std::string(e.what())=="DECKY_ENABLE_POWER_EXPIRED";}return false;};
+ reset();check(expired({{"enabled",true}})&&trace.empty(),"unscoped enable touched owner");
+ reset();++fixturePower.publicationRevision;check(expired(enable)&&trace.empty(),"queued older Ready entered prep");
+ reset();fixturePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kNotificationPending;check(expired(enable)&&trace.empty(),"pending ingress entered prep");
+ reset();beforeEnvironment=[](){++fixturePower.generation;};check(expired(enable)&&!resourceWrites&&written.is_null()&&!runtimePublications,"old prep continued into IO or commit");
+ reset();beforeWrite=[](){fixtureRevocations.revoke();};check(expired(enable)&&resourceWrites==1&&written.is_null()&&!runtimePublications,"settings lock admitted revoked registration");
+ reset();beforeReplace=[](){++fixturePower.suspendSerial;};check(expired(enable)&&written.is_null()&&!runtimePublications,"settings commit callback did not fence replace");
+ reset();afterReplace=[](){++fixturePower.publicationRevision;};check(expired(enable)&&!written.is_null()&&!runtimePublications&&!ordinaryEnableRefunds,"committed settings rewound or replayed into Runtime");
+ reset();beforeRuntimeIntent=[](){++fixturePower.observedNotificationSequence;};check(expired(enable)&&!written.is_null()&&!runtimePublications&&!ordinaryEnableRefunds,"late Runtime guard leaked recovery ownership");
+ reset();afterRuntimeIntent=[](){++fixturePower.publicationRevision;};check(expired(enable)&&!written.is_null()&&runtimePublications==1&&ordinaryEnableRefunds==1,"committed intent was undone or stale receipt reported");
+ reset();check(deckyHandler(enable).value("enabled",false)&&runtimePublications==1&&ordinaryEnableRefunds==1,"current enable failed original path");
+ reset();fixturePower.flags=ymcc::sleeppower::kKnown;logThrows=true;check(!deckyHandler({{"enabled",false}}).value("enabled",true)&&runtimePublications==1&&recoveryVetoes==1,"ordinary OFF depended on power or logging");
+ std::cout<<"DECKY_ENABLE_POWER_CASES 11\n";
  std::cout<<"DECKY_BOOT_OWNER_ROWS "<<ownerRows.dump()<<'\n';
 
  std::cout<<"DECKY_SAFETY_OWNER_OK checks="<<checks<<" sourceExtracted=true realSettingsWrites=0 realSteamActions=0\n";return 0;

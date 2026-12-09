@@ -27,10 +27,15 @@ const scope=ref<string>();
 const modeLoaded=ref(false);
 let savedMode:MouseModeState['savedMode'];
 let scopeAbort:AbortController|undefined,stopPower:(()=>void)|undefined;
+let scopePublication:number|undefined;
 let activeRead:{owner:AbortController|undefined;revision:number;confirmed:boolean;canRetry:boolean}|undefined;
 const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle())=>
   isNativeRuntime===true?(state?.scopeReadbackPending?undefined:sharedPowerOperationKey(state)):'browser';
-const ownsPower=(owner:AbortController|undefined)=>alive&&owner!==undefined&&scopeAbort===owner&&scope.value===powerKey();
+const ownsPower=(owner:AbortController|undefined)=>{
+  const power=getSharedPowerLifecycle();
+  return alive&&owner!==undefined&&scopeAbort===owner&&scope.value===powerKey(power)&&
+    (isNativeRuntime!==true||scopePublication===power?.publicationRevision);
+};
 const current=(owner:AbortController|undefined,revision:number)=>ownsPower(owner)&&active&&revision===readRevision;
 const visibleMode=computed(()=>modeLoaded.value?mouseModeState.value:null);
 function hasMouseModeReadback(state:MouseModePresentation|null):boolean {
@@ -226,8 +231,10 @@ function pageCommand(event:Event){if((event as CustomEvent<{action:string}>).det
 function back(event:Event){if(!editor.value||event.defaultPrevented||!ownsRulesPanel())return;event.preventDefault();closeEditor(captureKeyFeedbackGamepadPower());}
 function updatePower(state:SharedPowerLifecycleSnapshot|null){
   const next=powerKey(state);
-  if(next===scope.value)return;
+  const publication=isNativeRuntime===true&&next?state?.publicationRevision:undefined;
+  if(next===scope.value&&publication===scopePublication)return;
   scope.value=next;
+  scopePublication=publication;
   scopeAbort?.abort();scopeAbort=next?new AbortController():undefined;
   busy.value=false;
   refreshForPage();
@@ -235,7 +242,7 @@ function updatePower(state:SharedPowerLifecycleSnapshot|null){
 function activate(){if(!active){active=true;refreshForPage();}}
 onMounted(()=>{
   if(isNativeRuntime===true)stopPower=onSharedPowerLifecycle(updatePower,{
-    observeNotificationSequence:true,observeSuspendSerial:true,
+    observeNotificationSequence:true,observePublicationRevision:true,observeSuspendSerial:true,
     onReadyRecheck:state=>{
       const owner=scopeAbort;
       if(!current(owner,readRevision)||(loaded.value&&modeLoaded.value)||powerKey(state)!==scope.value)return;

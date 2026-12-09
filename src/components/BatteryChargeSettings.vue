@@ -7,7 +7,7 @@ import { onPowerSourceNotification } from '@/bridge/powerSource';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import InlineIcon from './InlineIcon.vue';
-import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
+import { batteryCharge, batteryChargeOptions, batteryChargeStatus, captureBatteryChargePublication, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
 const selected = ref<number | string>('');
 const busy = ref(false), loading = ref(false), dirty = ref(false), error = ref('');
@@ -122,6 +122,9 @@ async function apply(event: MouseEvent) {
   const epoch = generation, target = Number(selected.value);
   const release = mayRunSoftware.value && target === 100;
   const submitted = state.value;
+  const recovering = !release && canRecover.value;
+  const recoveryOrigin = recovering ? captureBatteryChargePublication() : null;
+  if (recovering && !recoveryOrigin) { error.value = '电源状态未确认，请稍后应用'; return; }
   let fence = state.value?.fence ?? '';
   busy.value = true; stopTimer(); error.value = '';
   // Keep recovery available even if navigation hides the page before the write reply.
@@ -129,18 +132,20 @@ async function apply(event: MouseEvent) {
   try {
     // The explicit Apply also acknowledges an uncertain firmware result with
     // a fresh read. Background reads never clear recovery or replay a write.
-    if (!release && canRecover.value) {
+    if (recoveryOrigin) {
       applyPreflightEpoch = epoch;
-      const fresh = await batteryCharge.refresh();
+      const fresh = await batteryCharge.refresh(recoveryOrigin.stamp);
       applyPreflightEpoch = undefined;
-      if (!active || generation !== epoch || !gamepadTargetInCurrentLayer(trigger)) return;
+      const current = captureBatteryChargePublication();
+      if (!active || generation !== epoch || !gamepadTargetInCurrentLayer(trigger) || current?.key !== recoveryOrigin.key ||
+          current.stamp.powerPublicationRevision !== recoveryOrigin.stamp.powerPublicationRevision) return;
       const sameDevice = sameChargeDevice(submitted, fresh);
       if (!sameDevice) dirty.value = false;
       accept(fresh);
       if (!sameDevice || !fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
       fence = fresh.fence;
     }
-    const next = await (release ? batteryCharge.release() : batteryCharge.set(fence, target));
+    const next = await (release ? batteryCharge.release() : batteryCharge.set(fence, target, {}, recoveryOrigin?.stamp));
     if (active && generation === epoch) {
       dirty.value = !next.ok || next.preferenceSaved === false; accept(next);
       if (release && next.ok) mayRunSoftware.value = false;

@@ -30,7 +30,8 @@ static DWORD GetWindowThreadProcessId(HWND window,DWORD* pid){
     *pid=foregroundPid;return 1;
 }
 static ULONGLONG GetTickCount64(){return tick;}
-static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1},g_desktopMouseBoundary{1};
+static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1},g_desktopMouseBoundary{1},g_desktopMouseSafety{1};
+static std::atomic<std::uint64_t> g_desktopMouseFseRetrySpent{0},g_desktopMouseCursorEpoch{0};
 static std::atomic<bool> g_desktopMouseBackendSelected{true},g_desktopMouseFeeding{false};
 struct GameObservation {
     struct {DWORD pid=0;std::uint64_t processCreated=0;std::wstring path;} game;
@@ -93,9 +94,32 @@ static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsS
     ++startMenuChecks;
     return startMenuPointerSurface(image,windowsShell,L"c:\\program files",L"c:\\program files (x86)");
 }
+using ymcc::sleeppower::SharedPowerV1;
+static bool nativeDesktopMouseSupported(){return true;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& power){power.generation=2;return true;}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& power){return power.generation==2;}
+static unsigned fseReads=0,fseReoffers=0,fseExitReceipts=0;
+static std::string fseExitProbe;
+static std::optional<bool> fseActive=false;
+static bool interruptFseRead=false;
+}
+namespace ymcc::bootmode {
+static std::optional<bool> readActive(){
+    ++focusIdentityFixture::fseReads;
+    if(std::exchange(focusIdentityFixture::interruptFseRead,false))++focusIdentityFixture::g_desktopMouseFocusEpoch;
+    return focusIdentityFixture::fseActive;
+}
+}
+namespace focusIdentityFixture {
+static void nativeDesktopMouseReofferAfterReturn(const NativeDesktopMouseRequest*){++fseReoffers;}
+static void appendNativeLifecycleLog(const char* event,const json& detail){
+    if(std::string_view(event)=="desktop-mouse-fse-recovery"&&detail.value("stage",std::string{})=="exit-observed"){
+        ++fseExitReceipts;
+        fseExitProbe=detail.value("probe",std::string{});
+    }
+}
 #include "desktop_mouse_focus_identity_consumer.inc"
 
-using ymcc::sleeppower::SharedPowerV1;
 using ymcc::desktopMouse::DeckState;
 static const auto& g_gameRulesEpoch=::g_gameRulesEpoch;
 static std::mutex g_gameRulesMx;
@@ -103,20 +127,20 @@ static const auto g_gameRulesSnapshot=std::make_shared<const NativeGameRulesSnap
     NativeGameRulesSnapshot{{},{},{},{},true});
 static struct { AutoOverrides overrides; } mouseAutoRules;
 static std::atomic<const decltype(mouseAutoRules)*> g_mouseAutoRules{&mouseAutoRules};
-static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseSummonUntil{0};
+static std::atomic<std::uint64_t> g_desktopMouseSummonUntil{0};
 static int simulatedLeaseState=1;
-static bool nativeDesktopMouseSupported(){return true;}
 static bool mouseModeSteamDeckBlocked(){return false;}
 static bool desktopMousePhysicalDeck(){return false;}
-static bool captureSharedPowerLifecycle(SharedPowerV1& power){power.generation=2;return true;}
 static std::uint64_t desktopMouseDeckPower(const SharedPowerV1& power){return power.generation;}
 static bool desktopMouseYmccPresentation(){return false;}
 static bool desktopMouseYmccForeground(){return false;}
 static bool desktopMouseFocusCurrent(const Context& context){return context.window==reinterpret_cast<std::uintptr_t>(foreground);}
 static auto nativeDesktopMouseState(){return simulatedLeaseState;}
 static std::string inputHostConfiguredPersona(){return "disabled";}
-static const struct { std::uint64_t ticket=10; } source;
-static auto nativeDesktopMouseCandidate(std::uint64_t){return &source;}
+static auto nativeDesktopMouseCandidate(std::uint64_t,const std::wstring* =nullptr,unsigned=0){
+    static const auto source=std::make_shared<const NativeDesktopMouseCandidate>(L"selected",2,1,10,4,3,true,0,0);
+    return source;
+}
 static struct {
     DeckState state(ULONGLONG,std::uint64_t,std::uint64_t* token)const{*token=1;return DeckState::Clear;}
 } g_desktopMouseDeckProof;
@@ -301,6 +325,157 @@ static void testLateGamePublicationWithoutFocusEvent(bool builtIn,bool leaveBefo
     if(builtIn){g_nativeDesktopMouseRequest={};g_desktopMouseFeeding=ymccEmitting=ymccHeld=false;}
 }
 
+static void testFseRevisitOnExistingWorkerWake(Mode mode,bool sameFocus=false,bool stillActive=false){
+    std::mutex stateMx;
+    unsigned observations=0;
+    Runtime runtime;
+    g_mousePolicy={mode,0,0,&runtime};
+    g_desktopMouseBackendSelected=true;
+    g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
+    ++g_desktopMouseSafety;++g_desktopMouseFocusEpoch;
+    g_desktopMouseFseRetrySpent=0;
+    foreground=&windowA;foregroundPid=12;foregroundBirth=100;foregroundImage="C:\\Windows\\explorer.exe";
+    foregroundExplorer=true;readable=true;tick=100;reads=0;simulatedLeaseState=2;
+    fseActive=true;fseReads=fseReoffers=fseExitReceipts=0;
+    const auto hasJob=[&]{std::lock_guard hold(stateMx);return !!g_mouseFocusReads.read;};
+    const auto finish=[&]{
+        std::lock_guard hold(stateMx);
+        need(!!g_mouseFocusReads.read,"existing policy worker queued the expected read");
+        g_mouseFocusReads.finishRead()();
+    };
+    const auto changeFocus=[&](bool active){
+        {
+            std::lock_guard hold(stateMx);
+            ++tick;++g_desktopMouseFocusEpoch;fseActive=active;
+            foreground=foreground==&windowA?&windowB:&windowA;
+            runtime.foregroundChanged();
+        }
+        need(until(hasJob),"a foreground event queues the existing identity work");
+        finish();
+    };
+    Deps deps;
+    deps.observe=[&]{std::lock_guard hold(stateMx);++observations;return mouseModeObserveForeground();};
+    deps.apply=[](bool enable,const auto& current){
+        return Json{{"ok",current()},{"stateKnown",true},{"on",enable},{"controlAllowed",true},
+            {"backend","ymcc"},{"provider","ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    runtime.start(std::move(deps),mode);
+    need(until(hasJob),"initial observation uses the existing policy worker");
+    finish();
+    changeFocus(true);
+    if(!sameFocus)changeFocus(false);
+    const auto lastFocus=g_desktopMouseFocusEpoch.load();
+    {
+        std::lock_guard hold(stateMx);
+        const auto deferred=g_desktopMouseFocusIdentity.load();
+        need(fseReads==2&&reads==(sameFocus?2u:3u)&&fseReoffers==0&&deferred->fseRevisitAt==1101,
+            "desktop focus remains deferred after the fast check still found FSE active");
+        if(sameFocus){
+            need(deferred->fse.sampled(lastFocus,2,0,g_desktopMouseSafety),
+                "the already sampled desktop focus gets one settle check without another event");
+            fseActive=stillActive;
+        }
+        tick=deferred->fseRevisitAt; // No notification: only the worker's original deadline can run next.
+    }
+    need(until(hasJob),"existing worker wait services a due exit even without another event");
+    unsigned beforeIdle=0;
+    {
+        std::lock_guard hold(stateMx);
+        g_mouseFocusReads.finishRead()();
+        need(fseReads==3&&reads==(sameFocus?2u:3u)&&fseReoffers==(stillActive?0u:1u)&&fseExitReceipts==fseReoffers&&
+            g_desktopMouseFocusEpoch==lastFocus&&!g_desktopMouseFocusIdentity.load()->fseRevisitAt,
+            "only one FSE read is needed, without a new foreground or process read");
+        beforeIdle=observations;
+        tick+=5000;
+    }
+    need(until([&]{std::lock_guard hold(stateMx);return observations>=beforeIdle+3;}),
+        "observe the completion wake and at least two more existing idle observations");
+    runtime.stop();g_mousePolicy.runtime=nullptr;
+    need(fseReads==3&&reads==(sameFocus?2u:3u)&&fseReoffers==(stillActive?0u:1u)&&
+        !g_mouseFocusReads.read&&g_desktopMouseFocusEpoch==lastFocus,
+        "existing idle wakes never repeat a settled FSE query or enqueue additional work");
+}
+
+static void testFseLateDesktopIdentity(Mode mode,bool missingEvent,bool unknown,bool stillActive,bool pointerOnly=false,bool direct=false){
+    g_mousePolicy={mode,0,0,nullptr};
+    g_desktopMouseBackendSelected=true;
+    g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
+    ++g_desktopMouseSafety;++g_desktopMouseFocusEpoch;
+    g_desktopMouseFseRetrySpent=0;
+    foreground=&windowA;foregroundPid=12;foregroundBirth=100;
+    foregroundImage="C:\\Xbox\\XboxPcApp.exe";foregroundExplorer=false;readable=true;
+    tick=100;reads=0;simulatedLeaseState=2;
+    fseActive=true;fseReads=fseReoffers=fseExitReceipts=0;fseExitProbe.clear();
+    const auto complete=[&]{
+        (void)mouseModeObserveForeground();
+        need(!!g_mouseFocusReads.read,"qualified foreground queues one async operation");
+        g_mouseFocusReads.finishRead()();
+    };
+    complete();
+    need(fseReads==1&&reads==1&&g_desktopMouseFocusIdentity.load()->fse.wasActive,
+        "the Xbox foreground confirms an active FSE session");
+    if(!missingEvent){
+        ++tick;++g_desktopMouseFocusEpoch;foreground=&windowB;
+        complete();
+        need(fseReads==2&&reads==2&&!g_desktopMouseFocusIdentity.load()->fseRevisitAt,
+            "an intervening non-desktop focus uses the fast edge but does not schedule a settle");
+        ++g_desktopMouseFocusEpoch;
+    }
+    const auto focus=g_desktopMouseFocusEpoch.load();
+    foreground=foreground==&windowA?&windowB:&windowA;
+    foregroundPid=13;foregroundBirth=101;foregroundExplorer=true;
+    foregroundImage=pointerOnly?"C:\\Windows\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\StartMenuExperienceHost.exe":
+        "C:\\Windows\\explorer.exe";
+    ++tick;
+    fseActive=unknown?std::nullopt:std::optional<bool>{!direct};
+    complete();
+    const auto first=g_desktopMouseFocusIdentity.load();
+    need(first->context.identityKnown&&first->context.desktop&&first->context.pointerOnly==pointerOnly,
+        "the replacement foreground is a known desktop or pointer-only menu");
+    if(direct){
+        need(fseReads==2&&reads==2&&fseReoffers==1&&fseExitReceipts==1&&fseExitProbe=="window-change"&&
+            g_desktopMouseFocusEpoch==focus&&!first->fseRevisitAt,
+            "a fresh inactive result recovers directly without scheduling a settle read");
+        return;
+    }
+    if(missingEvent&&pointerOnly){
+        tick+=5000;(void)mouseModeObserveForeground();
+        need(fseReads==1&&reads==2&&!first->fseRevisitAt&&!g_mouseFocusReads.read&&fseReoffers==0,
+            "a pointer-only menu without a focus event does not spend the desktop recovery budget");
+        return;
+    }
+    const auto imageReads=reads;
+    if(!missingEvent){
+        need(fseReads==2&&first->fseRevisitAt==1101,"the late desktop observation shares the existing quiet interval");
+        tick=first->fseRevisitAt;
+        complete();
+    }
+    const auto deferred=g_desktopMouseFocusIdentity.load();
+    need(fseReads==(missingEvent?2u:3u)&&reads==imageReads&&fseReoffers==0&&
+        deferred->fseRevisitAt==tick+ymcc::desktopMouse::FseQuietProbeGapMs,
+        "a desktop observation that cannot yet confirm exit gets one settle check");
+    tick=deferred->fseRevisitAt-1;
+    (void)mouseModeObserveForeground();
+    need(!g_mouseFocusReads.read,"no probe is queued before the quiet deadline");
+    ++tick;fseActive=stillActive;
+    complete();
+    for(unsigned i=0;i<4;++i){
+        tick+=1000;(void)mouseModeObserveForeground();
+        need(!g_mouseFocusReads.read,"later idle wakes never rearm the one-shot FSE recovery");
+    }
+    need(fseReads==(missingEvent?3u:4u)&&reads==imageReads&&fseReoffers==(stillActive?0u:1u)&&
+        fseExitReceipts==fseReoffers&&(stillActive||fseExitProbe=="deferred")&&
+        g_desktopMouseFocusEpoch==focus&&!g_desktopMouseFocusIdentity.load()->fseRevisitAt,
+        "FSE exit recovers once without another focus event, process read, or mode toggle");
+    if(stillActive){
+        ++g_desktopMouseFocusEpoch;foreground=foreground==&windowA?&windowB:&windowA;
+        complete();
+        need(fseReads==5&&reads==imageReads+1&&!g_desktopMouseFocusIdentity.load()->fseRevisitAt&&!fseReoffers,
+            "a later desktop focus does not renew the settle allowance while FSE is still active");
+    }
+}
+
 static void testBackgroundGameRoundTrip(){
     const auto completeIdentity=[] {
         need(g_mouseFocusReads.read!=nullptr,"foreground classification waits for the scheduled identity read");
@@ -441,9 +616,85 @@ static void test(){
     };
     const auto observe=[] {
         std::shared_ptr<const ForegroundImageIdentity> image;
+        SharedPowerV1 power{};captureSharedPowerLifecycle(power);
         return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
-            g_desktopMouseBackendSelected,g_mousePolicy.current(),image);
+            g_desktopMouseBackendSelected,g_mousePolicy.current(),image,power,g_desktopMouseSafety);
     };
+    reset();readable=true;++g_desktopMouseSafety;
+    fseReads=fseReoffers=fseExitReceipts=0;fseActive=false;
+    const auto fseFocus=[&](ULONGLONG advance){
+        tick+=advance;++g_desktopMouseFocusEpoch;
+        need(observe().foregroundPending&&g_mouseFocusReads.read,"changed foreground uses the existing identity queue");
+        g_mouseFocusReads.finishRead()();
+    };
+    fseFocus(0);
+    for(unsigned i=0;i<25;++i)fseFocus(10);
+    need(fseReads==1&&!fseExitReceipts,"ordinary foreground churn coalesces full-screen queries without faking exits");
+    fseActive=true;fseFocus(750);
+    fseActive=false;fseFocus(1);
+    const auto exit=g_desktopMouseFocusIdentity.load()->fse.exitFocus;
+    need(fseReads==3&&fseReoffers==1&&fseExitReceipts==1&&exit==g_desktopMouseFocusEpoch,
+        "a verified exit observes and reoffers immediately inside the quiet window");
+    fseFocus(1);
+    for(unsigned i=0;i<24;++i)fseFocus(10);
+    const auto exitDeferred=g_desktopMouseFocusIdentity.load();
+    need(fseReads==3&&exitDeferred->fseRevisitAt==tick+759&&
+        !exitDeferred->fse.sampled(g_desktopMouseFocusEpoch,2,0,g_desktopMouseSafety),
+        "live unspent exit coalesces 25 new foreground epochs without borrowing proof for the latest focus");
+    const auto oldReads=reads;
+    tick=exitDeferred->fseRevisitAt-1;
+    need(observe().identityKnown&&!g_mouseFocusReads.read,"cached identity remains available before the FSE revisit");
+    ++tick;
+    need(observe().identityKnown&&g_mouseFocusReads.read,"existing policy wake revisits the last foreground with no new event");
+    g_mouseFocusReads.finishRead()();
+    const auto exitConfirmed=g_desktopMouseFocusIdentity.load();
+    need(fseReads==4&&reads==oldReads&&fseReoffers==1&&!exitConfirmed->fseRevisitAt&&
+        exitConfirmed->fse.sampled(g_desktopMouseFocusEpoch,2,0,g_desktopMouseSafety)&&exitConfirmed->fse.exitFocus==exit,
+        "revisit reads only FSE, restores current-focus proof and neither duplicates nor extends the exit");
+    need(observe().identityKnown&&!g_mouseFocusReads.read,"quiet wakes cannot re-arm a completed revisit");
+    fseFocus(1);
+    const auto spentDue=g_desktopMouseFocusIdentity.load()->fseRevisitAt;
+    g_desktopMouseFseRetrySpent=exit;tick=spentDue;
+    need(observe().identityKnown&&!g_mouseFocusReads.read&&fseReads==4&&fseReoffers==1,
+        "spending the exit before the next policy wake cancels its deferred check");
+    ++g_desktopMouseSafety;fseFocus(1);
+    need(fseReads==5&&!g_desktopMouseFocusIdentity.load()->fse.exitFocus,"a new scope does not inherit exit evidence");
+    g_desktopMouseFseRetrySpent=0;
+    reset();readable=true;++g_desktopMouseSafety;
+    fseReads=fseReoffers=fseExitReceipts=0;fseActive=true;
+    fseFocus(0);fseFocus(1);
+    for(unsigned i=0;i<25;++i)fseFocus(10);
+    const auto activeDeferred=g_desktopMouseFocusIdentity.load();
+    need(fseReads==2&&activeDeferred->fseRevisitAt==1101&&fseReoffers==0,
+        "a still-active fast edge spends the fast budget and coalesces subsequent foreground churn");
+    fseActive=false;tick=activeDeferred->fseRevisitAt;
+    need(observe().identityKnown&&g_mouseFocusReads.read,"deferred latest active edge does not require another foreground event");
+    g_mouseFocusReads.finishRead()();
+    need(fseReads==3&&fseExitReceipts==1&&fseReoffers==1,"the lone deferred exit is observed and reoffered once");
+    fseFocus(1);
+    const auto cancelDeferred=g_desktopMouseFocusIdentity.load();
+    tick=cancelDeferred->fseRevisitAt;
+    need(observe().identityKnown&&g_mouseFocusReads.read,"an unspent exit can queue a revisit on the current focus");
+    ++g_desktopMouseSafety;
+    g_mouseFocusReads.finishRead()();
+    need(fseReads==3&&fseExitReceipts==1&&g_desktopMouseFocusIdentity.load()==cancelDeferred&&
+        observe().identityKnown&&!g_mouseFocusReads.read,"a queued revisit cannot read or republish a crossed safety scope");
+    reset();readable=true;++g_desktopMouseSafety;
+    fseReads=fseReoffers=fseExitReceipts=0;fseActive=true;
+    fseFocus(0);
+    const auto beforeInterrupted=g_desktopMouseFocusIdentity.load();
+    fseActive=false;interruptFseRead=true;
+    fseFocus(1);
+    need(fseReads==2&&fseExitReceipts==0&&g_desktopMouseFocusIdentity.load()==beforeInterrupted,
+        "a fast read invalidated during the OS call cannot publish an exit");
+    fseFocus(1);
+    need(fseReads==2&&g_desktopMouseFocusIdentity.load()->fseRevisitAt==1101,
+        "a discarded active-edge read still spends the fast check and coalesces the latest focus");
+    tick=1101;
+    need(observe().identityKnown&&g_mouseFocusReads.read,"the paced wake can replace the discarded active-edge result");
+    g_mouseFocusReads.finishRead()();
+    need(fseReads==3&&fseExitReceipts==1&&fseReoffers==1,"the discarded read cannot lose or duplicate the later settled exit");
+    fseActive=false;++g_desktopMouseSafety;
     reset();readable=true;
     observe();g_mouseFocusReads.finishRead()();
     need(!reuseInputPresent&&g_desktopMouseFocusIdentity.load()->imageIdentity,"first queued observation publishes the image fact");
@@ -584,5 +835,17 @@ static void test(){
     testLateGamePublicationWithoutFocusEvent(false);
     testLateGamePublicationWithoutFocusEvent(true,true);
     testLateGamePublicationWithoutFocusEvent(true);
+    testFseRevisitOnExistingWorkerWake(Mode::Auto);
+    testFseRevisitOnExistingWorkerWake(Mode::On);
+    testFseRevisitOnExistingWorkerWake(Mode::Auto,true);
+    testFseRevisitOnExistingWorkerWake(Mode::On,true);
+    testFseRevisitOnExistingWorkerWake(Mode::Auto,true,true);
+    testFseLateDesktopIdentity(Mode::Auto,true,false,false);
+    testFseLateDesktopIdentity(Mode::On,true,true,false);
+    testFseLateDesktopIdentity(Mode::Auto,false,false,false);
+    testFseLateDesktopIdentity(Mode::On,false,true,false);
+    testFseLateDesktopIdentity(Mode::Auto,false,false,true);
+    testFseLateDesktopIdentity(Mode::Auto,true,false,false,true);
+    testFseLateDesktopIdentity(Mode::Auto,true,false,false,false,true);
 }
 }

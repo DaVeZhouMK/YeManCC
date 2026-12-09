@@ -5,11 +5,29 @@
 #include <iostream>
 
 using namespace ymcc::desktophud;
+namespace screeninput = ymcc::screeninput;
 namespace ymcc::desktophud {
 struct CarrierTestAccess {
  static TemplateGesture& gesture(Carrier& c) { return c.current->templateGesture; }
  static huddrag::Gesture& drag(Carrier& c) { return c.current->drag; }
- static void proposePlacement(Carrier& c) { c.proposePlacement(c.current); }
+ static void finishPlacement(Carrier& c, Json started) {
+  c.current->placementPower=std::move(started);c.finishPlacement(c.current);
+ }
+ static bool samePlacementPower(const Json& started, const Json& released) { return Carrier::samePlacementPower(started,released); }
+ static void mouse(Carrier& c, screeninput::Phase phase, DWORD time) {
+  auto s=c.current;
+  if(!s->inputWindow||!IsWindowVisible(s->inputWindow))throw std::runtime_error("fixture input not visible");
+  Carrier::inputEvent(s->inputWindow,{10,1,PT_MOUSE,phase,10.f,10.f,false,time,true},s.get());
+ }
+ static bool detachedPlacementRollsBack() {
+  Carrier c;
+  auto state=std::make_shared<Carrier::State>();
+  auto& drag=state->drag;
+  if(!drag.begin(1,false,15,15,0,0,100)||!drag.move(1,45,55,0,0,100,100).moved||
+     !drag.end(1,45,55,110,false).commit)return false;
+  c.finishPlacement(state);
+  return !drag.position.placed&&!drag.unsettled();
+ }
 };
 }
 
@@ -30,6 +48,14 @@ static bool waitFor(const std::function<bool()>& condition, DWORD timeout = 5000
 }
 
 static void proofCases() {
+ const Json down={{"powerScope",{8,3,4}},{"powerPublicationRevision",12}};
+ const Json up={{"powerScope",{8,3,4}},{"powerPublicationRevision",13}};
+ check(CarrierTestAccess::samePlacementPower(down,up), "new publication in the same power scope may complete the drag");
+ for (const auto& scope : {Json{9,3,4},Json{8,4,4},Json{8,3,5},Json{8,3},Json(nullptr)}) {
+  check(!CarrierTestAccess::samePlacementPower(down,Json{{"powerScope",scope}}), "different or malformed scope cannot complete the drag");
+ }
+ check(!CarrierTestAccess::samePlacementPower(Json::object(),up)&&!CarrierTestAccess::samePlacementPower(down,Json()), "missing scope is rejected without throwing");
+ check(CarrierTestAccess::detachedPlacementRollsBack(), "refused release immediately rolls back uncommitted placement");
  TemplateGesture g;
  const auto first = g.issue(true, 20, 10, 100);
  g.cue = [] {};
@@ -71,8 +97,17 @@ static void frameCases(const std::filesystem::path& fixture) {
  check(waitFor([&]{return ready != E_PENDING;}, 12000) && SUCCEEDED(ready) && env, "private WebView2 environment available");
  Carrier c;
  bool rendererReady = false;
- std::vector<Json> placements;
+ std::vector<Json> placements, templates;
+ unsigned summons=0;
+ screeninput::Runtime inputRuntime;
  Config config{};
+ config.inputRuntime=&inputRuntime;
+ const Json dragDown={{"powerScope",{8,3,4}},{"powerPublicationRevision",12}};
+ Json dragUp={{"powerScope",{8,3,5}},{"powerPublicationRevision",13}};
+ config.captureInteractionPower=[&]{return dragUp;};
+ config.radialSummon=[&](int,int){++summons;};
+ config.radialHoldEnabled=[] {return true;};
+ config.radialHoldDuration=[] {return 500u;};
  const auto content = fixture / "html";
  config.serve = [&](ICoreWebView2* v) {
   ComPtr<ICoreWebView2_3> mappings;
@@ -81,6 +116,7 @@ static void frameCases(const std::filesystem::path& fixture) {
  config.notify = [&](const std::string& name, const Json& value) {
   if(name == "desktopHud.ready") rendererReady = true;
   if(name == "desktopHud.placement") placements.push_back(value);
+  if(name == "desktopHud.template") templates.push_back(value);
  };
  c.initialize(env.Get(), std::move(config));
  const std::string nonce = "kf-template-native-fixture";
@@ -118,15 +154,40 @@ static void frameCases(const std::filesystem::path& fixture) {
  auto& drag=CarrierTestAccess::drag(c);
  auto move=[&]{return drag.begin(1,false,15,15,0,0,100)&&drag.move(1,45,55,0,0,100,100).moved;};
  check(move()&&drag.end(1,45,55,110,false).commit,"release prepares a placement preview on the real carrier");
- CarrierTestAccess::proposePlacement(c);
+ CarrierTestAccess::finishPlacement(c,dragDown);
+ check(placements.empty()&&!drag.position.placed&&!drag.unsettled(), "late sleep notice withdraws the real carrier preview before the next frame");
+ dragUp["powerScope"]=dragDown["powerScope"];
+ check(move()&&drag.end(1,45,55,110,false).commit,"new release prepares a placement preview");
+ CarrierTestAccess::finishPlacement(c,dragDown);
  check(placements.size()==1&&placements.back()["sourceTemplate"]=="B"&&placements.back()["sourceRevision"]==third&&
-   placements.back()["sourcePlacement"]["dragRevision"]==0&&placements.back()["placement"]["dragX"]==.3,
+   placements.back()["sourcePlacement"]["dragRevision"]==0&&placements.back()["placement"]["dragX"]==.3&&
+   placements.back()["powerScope"]==dragDown["powerScope"]&&placements.back()["powerPublicationRevision"]==13,
    "only the released placement carries the originating template and preimage");
  check(c.frame(id,nonce,frame(true,third))&&!drag.position.placed&&!drag.unsettled(),"no placement receipt rolls back the preview on the next original frame");
  check(move(),"a fresh placement can begin after rejection");
  auto competing=frame(true,third);competing["preferences"]["ymcc"].update(Json{{"dragRevision",0},{"dragLocked",true},{"dragX",.6},{"dragY",.7}});
  check(c.frame(id,nonce,competing)&&!drag.end(1,45,55,120,false).commit&&drag.position.locked&&drag.position.x==.6&&placements.size()==1,
    "same-revision authoritative change cancels in-flight drag without write");
+ auto unlocked=frame(true,third);
+ unlocked["preferences"]["ymcc"]["dragLocked"]=false;
+ check(c.frame(id,nonce,unlocked)&&waitFor(visible),"real carrier reopens the drag input");
+ g.reject(g.pending);
+ const auto base=static_cast<DWORD>(GetTickCount64()-1500);
+ const auto input=[&](screeninput::Phase phase,DWORD offset){CarrierTestAccess::mouse(c,phase,base+offset);};
+ const auto tap=[&](DWORD offset){input(screeninput::Phase::Down,offset);input(screeninput::Phase::Up,offset+20);};
+ tap(100);
+ dragUp["powerScope"]={8,3,6};
+ tap(200);
+ check(templates.empty(),"taps from different power scopes cannot switch template");
+ ++dragUp["powerPublicationRevision"].get_ref<Json::number_integer_t&>();
+ tap(300);
+ check(templates.size()==1&&templates.back()["powerScope"]==dragUp["powerScope"],"fresh taps in the same scope can switch template");
+ input(screeninput::Phase::Down,400);
+ dragUp["powerScope"]={8,3,7};
+ input(screeninput::Phase::Up,950);
+ check(summons==0,"late release cannot summon radial under a new power scope");
+ input(screeninput::Phase::Down,960);input(screeninput::Phase::Up,1490);
+ check(summons==1,"current long press can still summon radial");
  check(c.close(id,nonce), "exact fixture carrier closes");
 }
 

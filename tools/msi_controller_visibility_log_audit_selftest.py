@@ -5,16 +5,20 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 import zipfile
 
 # Do not leave __pycache__ outside the two-file source write scope.
 sys.dont_write_bytecode = True
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT / 'tools'))
 import msi_controller_visibility_log_audit as audit
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
 
 BASE = 1791763200000  # 2026-10-12T00:00:00Z / 08:00 local
 PATH = r"\\?\hid#vid_0db0&pid_1902&mi_00&col01#fixture#{hid}"
@@ -115,17 +119,11 @@ def raw_window(rows=None, begin=1000, end=2000, observer=10, **extra):
 
 
 class OfflineScopeTests(unittest.TestCase):
-    workspace = None
-
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="observer-audit-selftest-", dir=self.workspace)
-        self.root = Path(self.directory.name).resolve()
-        # Verify the automatic recursive cleanup target is inside the designated test workspace.
-        self.assertTrue(self.root.is_relative_to(Path(self.workspace).resolve()))
+        directory = fixture_temporary_directory(PROJECT, prefix='observer-audit-selftest-')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
         self.sequence = 0
-
-    def tearDown(self):
-        self.directory.cleanup()
 
     def zip(self, members, when=BASE + 10000, pid=20, manifest=True):
         self.sequence += 1
@@ -358,15 +356,18 @@ class OfflineScopeTests(unittest.TestCase):
     def test_19_cli_roundtrip_uses_only_this_bundled_python_and_auditor(self):
         z = self.zip({audit.OBSERVER_BASE: [start(), device()]})
         output = self.root / "observer-audit-cli.json"
-        command = [sys.executable, "-B", str(Path(audit.__file__).resolve()), "--zip", str(z), "--output", str(output)]
-        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        command = [sys.executable, "-I", "-B", str(Path(audit.__file__).resolve()), "--zip", str(z), "--output", str(output)]
+        env = os.environ.copy()
+        bind_output_environment(self.root, env)
+        proc = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(result["observerUniqueRows"], 2)
         self.assertTrue(output.with_suffix(".md").is_file())
         self.assertEqual(json.loads(proc.stdout)["sessions"], 1)
         before = audit.file_sha256(z)
-        reject = subprocess.run(command[:-1] + [str(z)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        reject = subprocess.run(command[:-1] + [str(z)], cwd=self.root, env=env,
+                                capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(reject.returncode, 2)
         self.assertEqual(audit.file_sha256(z), before)
 
@@ -993,13 +994,16 @@ class RecordingResult(unittest.TextTestResult):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="selftest JSON; also emits same-stem Markdown")
+    parser.add_argument("--output", help="Retain new JSON and same-stem Markdown in the workspace")
     args = parser.parse_args(argv)
-    output = args.output.resolve()
-    if output.suffix.lower() != ".json":
-        parser.error("--output must end in .json")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    OfflineScopeTests.workspace = str(output.parent)
+    output = markdown = None
+    if args.output is not None:
+        workspace = project_workspace(PROJECT)
+        output = checked_output(parser, workspace, args.output, new_file=True)
+        if output.suffix.lower() != ".json":
+            parser.error("--output must end in .json")
+        markdown = checked_output(parser, workspace, output.with_suffix(".md"), new_file=True)
+        output.parent.mkdir(parents=True, exist_ok=True)
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(OfflineScopeTests)
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=RecordingResult).run(suite)
@@ -1010,13 +1014,17 @@ def main(argv=None):
                                  for p in (Path(audit.__file__), Path(__file__))],
                "failures": len(result.failures), "errors": len(result.errors), "tests": result.records,
                "commandOutput": stream.getvalue()}
-    output.write_text(json.dumps(payload, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
-    md = ["# Observer audit 离线 negative/scope selftests", "",
-          f"Python: `{sys.executable}`", f"Tests: {result.testsRun}; failures: {len(result.failures)}; errors: {len(result.errors)}", ""]
-    md += [f"- **{r['status']}** `{r['test']}`" for r in result.records]
-    output.with_suffix(".md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    if output is not None:
+        md = ["# Observer audit 离线 negative/scope selftests", "",
+              f"Python: `{sys.executable}`", f"Tests: {result.testsRun}; failures: {len(result.failures)}; errors: {len(result.errors)}", ""]
+        md += [f"- **{r['status']}** `{r['test']}`" for r in result.records]
+        with output.open('x', encoding='utf-8') as report:
+            report.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+        with markdown.open('x', encoding='utf-8') as report:
+            report.write("\n".join(md) + "\n")
     print(stream.getvalue(), end="")
-    print(json.dumps({"passed": result.wasSuccessful(), "testsRun": result.testsRun, "json": str(output)}, ensure_ascii=True))
+    print(json.dumps({"passed": result.wasSuccessful(), "testsRun": result.testsRun,
+                      "json": str(output) if output is not None else None}, ensure_ascii=True))
     return 0 if result.wasSuccessful() else 1
 
 

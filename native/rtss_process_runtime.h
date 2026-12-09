@@ -21,8 +21,10 @@ public:
     HANDLE get()const{return value_;}
 };
 inline DWORD failure(DWORD error=GetLastError()){return error?error:ERROR_GEN_FAILURE;}
-inline Observation observe(const std::vector<std::wstring>& names) {
+inline Observation observe(const std::vector<std::wstring>& names, const std::function<bool()>& current = {}) {
     Observation result;
+    const auto retired=[&]{return current&&!current();};
+    const auto cancelled=[] {Observation out;out.error=ERROR_CANCELLED;return out;};
     try {
         std::vector<std::wstring> requested;
         if(names.size()>16){result.error=ERROR_INVALID_PARAMETER;return result;}
@@ -33,17 +35,20 @@ inline Observation observe(const std::vector<std::wstring>& names) {
             if(stem.empty()){result.error=ERROR_INVALID_PARAMETER;return result;}
             requested.push_back(stem);
         }
+        if(retired())return cancelled();
         if(requested.empty()){result.known=true;return result;}
         DWORD session=0;
         if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)){result.error=failure();return result;}
         const auto snapshot=ymcc::processInventory::read(ymcc::processInventory::resolveQuery(),
             ymcc::processInventory::currentTime,0);
+        if(retired())return cancelled();
         result.observedAt=snapshot->observedAt;result.generation=snapshot->generation;
         if(snapshot->status!=ymcc::processInventory::Status::Complete){result.error=failure(snapshot->error);return result;}
         for(const auto& entry:snapshot->rows){
             if(!entry.pid||entry.pid==4||entry.pid==GetCurrentProcessId())continue;
             const auto hint=nativeIdentityNormalizeName(entry.name);
             if(std::find(requested.begin(),requested.end(),hint)==requested.end())continue;
+            if(retired())return cancelled();
             DWORD owner=0;
             if(!ProcessIdToSessionId(entry.pid,&owner)){result.error=failure();result.processes.clear();return result;}
             if(owner!=session)continue;
@@ -64,6 +69,7 @@ inline Observation observe(const std::vector<std::wstring>& names) {
             if(result.processes.size()>=256){result.error=ERROR_MORE_DATA;result.processes.clear();return result;}
             result.processes.push_back({entry.pid,created,image,entry.name});
         }
+        if(retired())return cancelled();
         result.known=true;return result;
     }catch(const std::bad_alloc&){result.known=false;result.error=ERROR_NOT_ENOUGH_MEMORY;result.processes.clear();return result;}
     catch(...){result.known=false;result.error=ERROR_GEN_FAILURE;result.processes.clear();return result;}

@@ -1,4 +1,4 @@
-﻿{
+{
   "schema": 1,
   "component": "YeManBatteryHost",
   "execution": "in-process",
@@ -9,13 +9,13 @@
     "protocol": 2,
     "component": "YeManBatteryHost",
     "implementation": "in-process-60s-msi-cg3em-ap-v1",
-    "sourceId": "04a222fec85e6eaffad20eceae5c0dfa3a1d9a4ee60112579a1d0b1089fff119"
+    "sourceId": "e8cdbcb9801d3ed052c7d03c7e5b5050133c7acac7a304784df89ccc0414592b"
   },
   "files": [
     {
       "path": "YeManBatteryHost.dll",
-      "sha256": "114d08722bf25363197da36301feb19406e14738fe815ebed02515c801508075",
-      "bytes": 301056
+      "sha256": "74f986044dc53a2758656381012a2c12c2fcad85115e1b5256ff0e23f06fef9b",
+      "bytes": 304128
     },
     {
       "path": "YeManBatteryHost.deps.json",

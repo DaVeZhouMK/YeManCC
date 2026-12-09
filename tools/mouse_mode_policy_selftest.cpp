@@ -57,7 +57,9 @@ struct NativeDesktopMouseRequest { std::atomic<int> input{0}; };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
 static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.load();return r?r->input.load():0;}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return false;}
-static auto nativeDesktopMouseCandidate(std::uint64_t){struct Candidate{bool singlePad;std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};}
+static auto nativeDesktopMouseStartCandidate(const std::shared_ptr<const NativeDesktopMouseRequest>&,std::uint64_t){
+ struct Candidate{std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};
+}
 static std::string inputHostConfiguredPersona(){return "disabled";}
 static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Unknown;}} g_desktopMouseDeckProof;
 static std::uint64_t desktopMouseDeckPower(const ymcc::sleeppower::SharedPowerV1& p){return p.generation;}
@@ -99,8 +101,9 @@ static std::mutex g_gamepadSettingsMx;
 static bool mouseRuleWriteFails=false;
 static json persistedMouseRules=json::object();
 static std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
-static bool ymSettingsPatchSection(const char* section,const json& patch,const std::function<bool(const json&)>& admit){
- if(std::string(section)!="gamepad"||!admit(persistedMouseRules)||mouseRuleWriteFails)return false;
+static bool ymSettingsPatchSection(const char* section,const json& patch,const std::function<bool(const json&)>& admit,
+        const std::function<bool()>& current = {}){
+ if(std::string(section)!="gamepad"||!admit(persistedMouseRules)||mouseRuleWriteFails||(current&&!current()))return false;
  persistedMouseRules.update(patch);return true;
 }
 #include "mouse_auto_rules_consumer.inc"
@@ -517,7 +520,9 @@ static void applicationScopeCases(){
 }
 
 namespace requestRegression {
- static Json mouseModeAuthorizeBootIntent(const Json&,const int* = nullptr){throw std::runtime_error("boot ownership is outside ordinary policy-order regression");}
+ static Json mouseModeAuthorizeBootIntent(const Json&,const int* = nullptr,const std::function<bool()>& = {}){throw std::runtime_error("boot ownership is outside ordinary policy-order regression");}
+ static Json mouseConfigPowerExpired(){return {{"ok",false},{"reason","power-transition"},{"error","power expired"}};}
+ static std::function<void()> beforeCommit,afterCommit;
  static std::atomic<int> g_mousePolicyMode{2};static std::mutex g_gamepadSettingsMx,gateMx;static std::condition_variable gateCv;
  static Runtime g_mousePolicy;static bool savePaused=false,saveEntered=false,releaseSave=false,writeFails=false;
  static Json persisted={{"mouseMode","on"},{"unrelated",true}};
@@ -538,6 +543,7 @@ namespace requestRegression {
  static void gamepadSerialPostEvent(const char*,const Json&){}
  enum class SerialJobKind { YmccOwn };
  static unsigned long long g_gamepadSerialActionPower=0, fixturePower=1;
+ static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;
  static unsigned long long currentPowerGeneration(){return fixturePower;}
  static std::uint64_t fixtureSuspendSerial=1, fixtureNoticeSequence=1;
  static bool fixtureSharedPowerAvailable=true;
@@ -587,13 +593,18 @@ namespace requestRegression {
  static int g_pendingSummonTarget=0,g_uiShoulderPending=0,g_uiShoulderPendingTick=0,g_uiSummonShoulderHeld=0,
   g_uiShoulderSuppressUntil=0,g_uiNavX=0,g_uiNavY=0,g_uiNavLastEmitTick=0,g_uiFanNodeEditActive=0,g_uiSliderEditActive=0,
   g_uiSliderTriggerDirection=0,g_uiSliderTriggerLastEmitTick=0,g_uiStartPending=0,g_uiStartUsedAsModifier=0;
+ static unsigned g_uiSliderEditRepeatRatePercent=100;
  static HWND g_hwnd=nullptr;
  static void KillTimer(HWND,unsigned){}
- static bool ymSettingsPatchSection(const char* section,const Json& patch,const std::function<bool(const Json&)>& admit){
+ static bool ymSettingsPatchSection(const char* section,const Json& patch,const std::function<bool(const Json&)>& admit,const std::function<bool()>& commitCurrent={}){
   if(std::string(section)!="gamepad"||patch.size()!=1||!patch.contains("mouseMode"))throw std::runtime_error("mode-save-only-patches-its-own-field");
   if(!admit(persisted)||writeFails)return false;
   if(savePaused&&patch.at("mouseMode")=="off"){std::unique_lock lock(gateMx);saveEntered=true;gateCv.notify_all();gateCv.wait_for(lock,std::chrono::seconds(2),[]{return releaseSave;});}
-  persisted.update(patch);++writes;return true;
+  if(beforeCommit)beforeCommit();
+  if(commitCurrent&&!commitCurrent())return false;
+  persisted.update(patch);++writes;
+  if(afterCommit)afterCommit();
+  return true;
  }
  static void mouseModeReportLegacyHoldReset(std::uint64_t,std::uint64_t,const char*,std::uint64_t,const char*,const char* = nullptr) noexcept;
 #include "mouse_policy_set_consumer.inc"
@@ -629,6 +640,22 @@ namespace requestRegression {
   need(enabled.value("policyChanged",false)&&enabled.at("savedMode")==on&&providerOn,"matching-save-and-output-confirm");
   const auto offConflict=mousePolicySetDirect("off",{},nullptr,&off);
   need(!offConflict.value("ok",true)&&!offConflict.value("policyChanged",true)&&offConflict.at("savedMode")==on&&!providerOn&&persisted["mouseMode"]==on&&writes==2,"off-conflict-releases-without-overwriting-newer-mode");
+  std::atomic<bool> ready{false};
+  auto power=[&]{return ready.load();};
+  const auto queued=mousePolicySetDirect("on",power,nullptr,&on,nullptr,power);
+  need(!queued.value("ok",true)&&writes==2&&g_mousePolicy.current()==Mode::Off&&!providerOn,"retired-queued-control-cannot-write-or-enable");
+  ready=true;beforeCommit=[&]{ready=false;};
+  const auto retired=mousePolicySetDirect("auto",power,nullptr,&on,nullptr,power);
+  need(retired.value("reason","")==std::string("power-transition")&&writes==2&&persisted["mouseMode"]==on&&g_mousePolicy.current()==Mode::Off&&!providerOn,"retired-before-replace-cannot-save-or-enable");
+  beforeCommit={};ready=true;afterCommit=[&]{ready=false;};
+  const auto saved=mousePolicySetDirect("auto",power,nullptr,&on,nullptr,power);
+  need(saved.value("savedMode","")==std::string("auto")&&saved.value("savedModeChanged",false)&&writes==3&&g_mousePolicy.current()==Mode::Auto&&!providerOn,"confirmed-save-survives-revocation-without-enabling");
+  afterCommit={};ready=true;
+  const Json automatic="auto";
+  need(mousePolicySetDirect("on",power,nullptr,&automatic,nullptr,power).value("on",false)&&providerOn,"current-control-can-enable");
+  beforeCommit=[&]{ready=false;};
+  const auto offRetired=mousePolicySetDirect("off",power,nullptr,&on,nullptr,power);
+  need(offRetired.value("reason","")==std::string("power-transition")&&writes==4&&persisted["mouseMode"]==on&&g_mousePolicy.current()==Mode::Off&&!providerOn,"off-release-finishes-after-its-save-permit-retires");
   g_mousePolicy.stop();
  }
  static void run(){

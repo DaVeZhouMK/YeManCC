@@ -26,7 +26,7 @@ function scenario(){
  const api=m.createSteamUi({running:async()=>s.steamState.running,invoke:async(cmd,args)=>{s.rpc.push({cmd,args:structuredClone(args)});if(cmd==='steam.uiState')return structuredClone(s.steamState);if(!s.accept)return {ok:false,reason:'steam-session-changed'};if(cmd==='steam.uiMode.set'){s.switches.push(args);if(s.observeMode)s.steamState.mode=args.mode;return {ok:true}}if(cmd==='steam.ui.stop'){s.shutdowns.push(args);if(s.observeStop)s.steamState={known:true,running:false,mode:'stopped',pid:0,birth:'0',reason:''};return {ok:true}}throw Error('Unexpected command '+cmd)}});
   const actions=m.createRadialUtilityActions({alive:()=>s.alive,power:async()=>{if(s.powerDelay)await s.powerDelay.promise;return {generation:s.generation,phase:s.ready?'ready':'suspending',inputReady:s.ready}},now:()=>s.clock,nextRevision:()=>String(++s.revision),
   monitor:{read:m.readMonitorOutputPreferences,save:m.saveMonitorHudTemplate,busy:()=>s.monitorBusy},
-  steam:{read:force=>api.read(force?undefined:{automatic:true}),launch:admit=>m.launchSteam({userInitiated:true,isCurrent:admit}),launchPending:m.steamLaunchPending,switchMode:state=>api.switchMode(state,'bigpicture',{userInitiated:true}),shutdown:state=>api.shutdown(state,{userInitiated:true})}});
+  steam:{read:force=>api.read(force?undefined:{automatic:true}),launch:admit=>m.launchSteam({userInitiated:true,isCurrent:admit}),launchPending:m.steamLaunchPending,switchMode:(state,powerScope)=>api.switchMode(state,'bigpicture',{userInitiated:true,powerScope}),shutdown:(state,powerScope)=>api.shutdown(state,{userInitiated:true,powerScope})}});
  s.dispatched=0;
  const context={generation:1,checkpoint:()=>{if(!s.live)throw Error('SESSION_ENDED')},onSteamDispatched:()=>{s.dispatched++}};
  const choose=async(group,choice,frame)=>actions.apply(group,{choice,sourceRevision:(frame??await actions.read(group)).sourceRevision},context);
@@ -34,6 +34,37 @@ function scenario(){
 }
 const running=f=>f.s.steamState={known:true,running:true,mode:'desktop',pid:123,birth:'456',reason:''};
 try{
+ await test('retired monitor commit stays saved without starting its stale confirmation read',async()=>{
+  const f=scenario();let current=true,reads=0;
+  f.context.checkAdmission=()=>{if(!current)throw Error('MONITOR_SCOPE_RETIRED');};
+  f.context.observe=async load=>{reads++;return load();};
+  f.s.afterCommit=()=>{current=false;};
+  await assert.rejects(f.choose('monitor.templates','B'),/MONITOR_SCOPE_RETIRED/);
+  assert.equal(f.s.writes,1);assert.equal(f.s.settings.rtss.monitorOutput.ymccTemplate,'B');assert.equal(reads,1);
+  current=true;assert.equal((await f.actions.read('monitor.templates')).selected,'B');
+ });
+ await test('a Steam acknowledgement retired with the wheel still open cannot start confirmation or set pending',async()=>{
+  for(const choice of ['start','bigpicture','stop']){
+   const f=scenario(),hold=deferred();let current=true,entered=false;
+   if(choice!=='start')running(f);
+   const frame=await f.actions.read('steam.controls');
+   if(choice==='start')f.s.launchDelay=hold;
+   else{
+    const method=choice==='stop'?'shutdown':'switchMode',original=f.api[method];
+    f.api[method]=async (...args)=>{await original(...args);entered=true;await hold.promise;};
+   }
+   f.context.checkAdmission=()=>{if(!current)throw Error('SCOPE_RETIRED');};
+   const action=f.choose('steam.controls',choice,frame);await flush();
+   assert.equal(choice==='start'?f.s.launchRequests.length===1:entered,true);
+   const reads=f.s.rpc.filter(call=>call.cmd==='steam.uiState').length;
+   const rejected=assert.rejects(action,/SCOPE_RETIRED/);
+   current=false;hold.resolve();await rejected;
+   assert.equal(f.s.rpc.filter(call=>call.cmd==='steam.uiState').length,reads);
+   assert.equal(f.s.dispatched,0);
+   current=true;assert.equal((await f.actions.read('steam.controls')).pending,false);
+  }
+ });
+ await test('Steam mutations pass the original wheel scope unchanged',async()=>{for(const [choice,command] of [['bigpicture','steam.uiMode.set'],['stop','steam.ui.stop']]){const f=scenario();running(f);f.context.steamPowerScope=[1,2,3];await f.choose('steam.controls',choice);assert.deepEqual(f.s.rpc.filter(call=>call.cmd===command).map(call=>call.args.powerScope),[[1,2,3]]);}});
  await test('construction and monitor read do not write preferences or start any process',async()=>{const f=scenario();await f.actions.read('monitor.templates');assert.equal(f.s.writes,0);assert.equal(f.s.launches.length,0);assert.equal(f.s.rpc.length,0)});
  await test('desktop HUD template save retains its original write-only path',async()=>{const f=scenario();assert.equal(await f.m.saveMonitorHudTemplate('B',1000),undefined);assert.equal(f.s.writes,1);assert.equal(f.s.settings.rtss.monitorOutput.ymccTemplate,'B');assert.equal(f.s.settings.rtss.monitorOutput.enabled,false)});
  await test('monitor A/B uses original mutator and keeps the closed monitor, banks and other sections',async()=>{const f=scenario(),result=await f.choose('monitor.templates','B'),saved=f.s.settings;assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.proof,'settings-commit');assert.equal(saved.rtss.monitorOutput.ymccTemplate,'B');assert.equal(saved.rtss.monitorOutput.enabled,false);assert.equal(saved.rtss.monitorOutput.ymcc.scale,.7);assert.equal(saved.rtss.monitorOutput.ymccTemplates.A.scale,1.3);assert.equal(saved.rtss.monitorOutput.ymcc.dragLocked,true);assert.deepEqual(saved.otherModule,{kept:true});assert.equal(saved.rtss.foreignRtss,12);assert.deepEqual(saved.rtss.monitorOutput.foreignRoot,{kept:1});assert.equal(f.s.launches.length,0)});

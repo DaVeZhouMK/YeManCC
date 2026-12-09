@@ -153,7 +153,8 @@ static bool inputHostNativeVisibilityColdPeriodHeldLocked(){
     const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
     auto& owner=ymcc::inputHost::switchExecutionReturnRuntime::state;
     if(owner.pending && inputHostSwitchExecutionAwaitingLocked(owner.requestId))return true;
-    return owner.cold && owner.requestId==view.requestId &&
+    // A proven return retains its ticket and deadline for diagnostics only.
+    return owner.cold && !owner.returned && owner.requestId==view.requestId &&
         (owner.coldPasses>=3 || (owner.deadline && inputHostStartProtectionNow()>=owner.deadline));
 }
 static bool inputHostNativeVisibilityColdReturnOrQueueLocked(const char* reason){
@@ -165,15 +166,117 @@ static bool inputHostNativeVisibilityColdReturnOrQueueLocked(const char* reason)
         (void)inputHostSwitchExecutionBeginColdLocked(view.requestId,ymcc::targetReturn::coldExecution::Reason::VisibilityUnproven);
     return false;
 }
-static bool inputHostPerformColdStartupReturn() {
+static bool inputHostRunColdOffReturnLocked(const ymcc::VirtualStartProtection::Admission& admission,std::uint64_t power,
+        bool startup=false) {
+    if(!admission.accepted || !g_virtualStartProtection.canContinueExecution(admission.requestId,"disabled",inputHostStartProtectionNow()))return false;
+    if(startup && admission.created){
+        auto& history=ymcc::inputHost::targetReturnRuntime::state;
+        history.coldStartupOffTicket=admission.requestId;history.coldStartupOffPower=power;
+        history.coldStartupOffIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
+    }
+    g_inputHostStartProtectionBoundTicket=admission.requestId;
+    g_inputHostSwitchVerificationPending.store(admission.requestId,std::memory_order_release);
+    const auto result=inputHostTargetReturnColdPassLocked(admission.requestId,power,"disabled");
+    if(currentPowerGeneration()!=power){
+        inputHostStartProtectionFinish(admission.requestId,"failure","cold-return-power-retired");
+        return true;
+    }
+    if(result.clean())inputHostStartProtectionFinish(admission.requestId,"success","cold-owned-return-execution-complete");
+    else if(!inputHostSwitchExecutionBeginColdLocked(admission.requestId,result.reason))
+        inputHostStartProtectionFinish(admission.requestId,"failure","cold-return-continuation-refused");
+    return true;
+}
+// A cached selected root and positive PnP match do not prove that ordinary
+// Native isolation has just one physical candidate. Use the same grouped
+// HID identities as that owner, but require a complete read for this retry.
+static bool inputHostColdOffForegroundRootUnique(const std::string& root) {
+    std::vector<HidHidePhysicalIdentity> sources;
+    bool complete=false;
+#ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
+    if(g_msiNativeForegroundTestIo.coldForegroundSources)
+        complete=g_msiNativeForegroundTestIo.coldForegroundSources(sources);
+    else
+#endif
+        (void)hidHideResolvePhysicalIdentities(sources,&complete);
+    if(!complete)return false;
+    bool matched=false;
+    for(const auto& source:sources){
+        if(!source.resolved || !nativeForegroundGameInputAdmitted(true,
+            hidHideIsVirtualIdentity(source.deviceInstanceId,source.baseContainerDeviceInstanceId),
+            source.vendorId,source.productId,source.usagePage,source.usage))continue;
+        if(matched || ascii_lower(source.baseContainerDeviceInstanceId)!=ascii_lower(root))return false;
+        matched=true;
+    }
+    return matched;
+}
+// An expired startup OFF did not refresh its missing root. Reuse the existing
+// lifecycle owner on a later ordinary foreground edge, not a timer or a new
+// virtual Start. The old ticket stays terminal and this successor is one-shot.
+static void inputHostRetryColdOffOnNativeForeground(const MsiNativeForegroundReadyWork* ready) {
     using namespace ymcc::inputHost::switchExecutionReturnRuntime;
+    auto& history=ymcc::inputHost::targetReturnRuntime::state;
+    if(!nativeForegroundIsExactWin5() || !g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire))return;
+    std::lock_guard<InputHostMutex> host(g_inputHostMx);
+    const auto previous=history.coldOffAbsentRootTicket;
+    if(!previous || !history.coldHistoryPending || state.pending || state.requestId!=previous || !state.cold ||
+        state.persona!="disabled" || inputHostNativeVisibilityHistoryPending())return;
+    const auto& root=history.coldOffAbsentRoot;
+    const auto power=currentPowerGeneration();
+    const auto edge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
+    const auto intent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
+    const auto eligible=[&] {
+        if(!msiNativeForegroundReadyWorkAdmitted(ready) || currentPowerGeneration()!=power ||
+            g_msiNativeForegroundEdge.load(std::memory_order_acquire)!=edge ||
+            g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)!=intent ||
+            !coldPredecessorsReturnedLocked() || pausedLocked() || !hardwareWriteAllowed() ||
+            !g_controllerFrontendIsolationEnabled.load(std::memory_order_acquire) ||
+            !g_msiNativeForegroundObserverActive.load(std::memory_order_acquire) ||
+            inputHostExitFenceRaised() || g_exitRequested || g_inputCaptureStop ||
+            msiForegroundIsolationBorrowBusy() || radialHasInputOwner() || customSteamLibraryInputSuppressed() ||
+            msiNativeForegroundLightOwnsFirstChoice() || !msiNativeForegroundUiEligible())return false;
+        {
+            std::lock_guard lease(g_msiNativeForegroundMx);
+            const auto& owner=g_msiNativeForegroundLease;
+            if(owner.active || owner.cycleProcess || owner.nativeRefreshWriter || owner.nativeVisibilitySession ||
+                owner.restorePending || owner.coldReturnReceipt.spent ||
+                g_msiNativeForegroundCyclePending || g_msiNativeForegroundPowerHold)return false;
+        }
+        if(inputHostConfiguredPersona()!="disabled" || g_realStickTest.virtualTargetEnabled ||
+            g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) ||
+            g_inputHostPrepareMayHaveReachedHost || (g_externalPriorityPolicyEnabled.load(std::memory_order_acquire) &&
+                g_externalPrioritySourceMask.load(std::memory_order_acquire)))return false;
+        std::lock_guard identity(g_hidHidePhysicalIdentityMx);
+        const auto& source=g_hidHidePhysicalIdentity;
+        return source.resolved && nativeForegroundRootCandidate(root) &&
+            ascii_lower(source.baseContainerDeviceInstanceId)==ascii_lower(root);
+    };
+    const auto old=g_virtualStartProtection.view(inputHostStartProtectionNow());
+    if(old.requestId!=previous || old.phase!="expired" || !eligible())return;
+    const auto presence=inputHostTargetReturnColdAbsence({root});
+    namespace pnp=ymcc::targetReturn::pnpAbsence;
+    if(presence.state!=pnp::State::Present || presence.reason!=pnp::Reason::ExactIdPresent || !eligible())return;
+    if(!inputHostColdOffForegroundRootUnique(root) || !eligible())return;
+    const auto admission=g_virtualStartProtection.admitColdOffAfterExpiry(previous,inputHostStartProtectionNow());
+    if(!admission.created)return;
+    inputHostRecordSwitchTimeout(old);
+    history.coldOffForegroundSuccessor=admission.requestId;
+    history.coldOffAbsentRootTicket=0;
+    history.coldOffAbsentRoot.clear();
+    try{appendNativeLifecycleLog("input-host-switch-execution",{{"stage","cold-off-exact-root-returned"},
+        {"reason","original-native-foreground"},{"previousRequestId",previous},{"requestId",admission.requestId},
+        {"persona","disabled"},{"deadlineRenewed",false},{"fallbackAttempt",false}});}catch(...){}
+    (void)inputHostRunColdOffReturnLocked(admission,power);
+}
+static bool inputHostPerformColdStartupReturn(bool allowStartupRefresh=false) {
+    using namespace ymcc::inputHost::switchExecutionReturnRuntime;
+    if(allowStartupRefresh)inputHostRetryBootConfiguration();
     std::lock_guard<InputHostMutex> lock(g_inputHostMx);
     // Native historical responsibility also needs a cold pass when the saved
     // choice is OFF. Existing serial owner only; never create a Host here.
     if(inputHostNativeVisibilityColdPeriodHeldLocked())return true;
     {
         std::lock_guard leaseLock(g_msiNativeForegroundMx);
-        if(!g_msiNativeForegroundLease.active)(void)inputHostNativeVisibilityColdReturnLocked("startup-owned-return");
+        if(!g_msiNativeForegroundLease.active)(void)inputHostNativeVisibilityColdReturnLocked("startup-owned-return",allowStartupRefresh);
     }
     if(inputHostConfiguredPersona()!="disabled" || inputHostTargetReturnHistorySettledLocked())return false;
     // No local Host alone is insufficient: MSI mode return or a retired PS
@@ -182,14 +285,7 @@ static bool inputHostPerformColdStartupReturn() {
     if(state.pending && inputHostSwitchExecutionAwaitingLocked(
             g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId))return true;
     const auto admission=inputHostStartProtectionConsume("disabled");
-    if(!admission.accepted || !g_virtualStartProtection.canContinueExecution(admission.requestId,"disabled",inputHostStartProtectionNow()))return false;
-    g_inputHostStartProtectionBoundTicket=admission.requestId;
-    g_inputHostSwitchVerificationPending.store(admission.requestId,std::memory_order_release);
-    const auto result=inputHostTargetReturnColdPassLocked(admission.requestId,currentPowerGeneration(),"disabled");
-    if(result.clean())inputHostStartProtectionFinish(admission.requestId,"success","cold-owned-return-execution-complete");
-    else if(!inputHostSwitchExecutionBeginColdLocked(admission.requestId,result.reason))
-        inputHostStartProtectionFinish(admission.requestId,"failure","cold-return-continuation-refused");
-    return true;
+    return inputHostRunColdOffReturnLocked(admission,currentPowerGeneration(),allowStartupRefresh);
 }
 static bool inputHostSwitchExecutionBeginReturnLocked(std::uint64_t ticket) {
     using namespace ymcc::inputHost::switchExecutionReturnRuntime;
@@ -332,6 +428,7 @@ static void inputHostPerformSwitchExecutionReturn(std::uint64_t ticket) {
             if(state.persona=="disabled"){
                 retireLocked("cold-owned-return-execution-complete");
                 inputHostStartProtectionFinish(ticket,"success","cold-owned-return-execution-complete");
+                nativeDesktopMouseReofferAfterReturn(nullptr);
                 return;
             }
         }

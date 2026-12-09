@@ -27,6 +27,18 @@ static BOOL WINAPI controlledExit(HANDLE,LPDWORD code){*code=0;return TRUE;}
 #undef GetExitCodeProcess
 #undef WaitForSingleObject
 using json=nlohmann::json;
+#include "sleep_power_revocation.h"
+using namespace ymcc::sleeppower;
+static SharedPowerV1 fixturePower;
+static RevocationMirrors revocation;
+static int __cdecl readPower(SharedPowerV1* p,std::uint32_t bytes) noexcept {if(bytes!=sizeof(fixturePower))return 0;*p=fixturePower;return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& p) noexcept{return capturePower(&readPower,p);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& p) noexcept{return powerCurrent(&readPower,p);}
+static auto observeSharedPowerRevocation(const SharedPowerV1& p) noexcept{return revocation.observe(&readPower,p);}
+#include "usbip_power_permit.inc"
+static const json fixtureStamp={{"powerScope",{3u,1u,5u}},{"powerPublicationRevision",7u}};
+static const auto fixtureCurrent=[] {return true;};
+static void resetPower(){fixturePower={};fixturePower.generation=3;fixturePower.suspendSerial=1;fixturePower.observedNotificationSequence=5;fixturePower.publicationRevision=7;fixturePower.flags=kKnown|kHardwareAllowed;}
 static std::atomic<bool> g_exitRequested{false};
 static ymcc::GamepadDriverSetup* fixtureSetup=nullptr;
 static std::deque<std::function<void()>> jobs;
@@ -43,11 +55,15 @@ static bool gamepadDriverSetupPollAndPublish(){++polls;return fixtureSetup->poll
 
 static std::string W2U(const std::wstring& value){const auto bytes=std::filesystem::path(value).u8string();return std::string(bytes.begin(),bytes.end());}
 static json helperReply;
-static unsigned helperCalls=0,eventCalls=0;
+static unsigned helperCalls=0,helperCanceled=0,eventCalls=0;
+static std::function<void()> duringHelper;
 struct RunOut {std::string out;DWORD exitCode=0;bool ran=true;};
-static RunOut runCapture(const std::wstring& command,DWORD budget){
+static RunOut runCapture(const std::wstring& command,DWORD budget,const std::function<bool()>& canceled={}){
  if(command.find(L"--usbip-observe")==std::wstring::npos||command.find(L"--prepare")!=std::wstring::npos||budget!=5000)throw std::runtime_error("unadmitted helper command");
- ++helperCalls;return {helperReply.dump(),0,true};
+ if(canceled&&canceled()){++helperCanceled;return {{},ERROR_CANCELLED,false};}
+ ++helperCalls;if(duringHelper)duringHelper();
+ if(canceled&&canceled()){++helperCanceled;return {{},ERROR_CANCELLED,true};}
+ return {helperReply.dump(),0,true};
 }
 static void ipc_emit(const char* event,const json&){if(std::string(event)!="gamepad.driverSetup")throw std::runtime_error("unexpected event");++eventCalls;}
 static std::function<json(const json&)> observedHandler;
@@ -80,21 +96,36 @@ int wmain(int argc,wchar_t** argv){try{
 
  {ymcc::GamepadDriverSetup setup;seed(setup,out/L"live-refresh");setup.state_.store(ymcc::GamepadDriverSetup::Failed);setup.usbipUpgrade_["phase"]="failed";setup.usbipUpgrade_["detail"]="Access to the path is denied";setup.publishUsbipLocked();
   int reads=0;auto read=[&](const std::wstring& command){++reads;need("refresh launches observation only with no prepare mode",command.find(L"--usbip-observe")!=std::wstring::npos&&command.find(L"--prepare")==std::wstring::npos);auto bytes=std::filesystem::path(setup.root_).u8string();return json{{"batch","GP-USBIP-OBSERVE-1"},{"ownerPid",GetCurrentProcessId()},{"installRoot",std::string(bytes.begin(),bytes.end())},{"session",setup.sessionToken_},{"usbipUpgrade",{{"schemaVersion",1},{"phase","current"},{"installedVersion","0.9.8.1"},{"targetVersion","0.9.8.1"},{"detail","current verified inventory"},{"sequence",0}}}};};
-  need("completed failed startup accepts current read-only inventory",setup.refreshUsbipObservation(read));need("live inventory clears stale presentation without rewriting installer state",setup.usbipUpgradeSnapshot().value("phase","")=="current"&&setup.usbipUpgradeSnapshot().value("observationOnly",false)&&setup.state()==ymcc::GamepadDriverSetup::Failed);
-  need("startup error preserved separately as history",setup.usbipMaintenanceSnapshot().value("phase","")=="failed"&&setup.usbipMaintenanceSnapshot().value("detail","")=="Access to the path is denied");for(int i=0;i<200;++i)setup.refreshUsbipObservation(read);need("200 repeated status requests share one observation",reads==1);
-  setup.lastObservationAt_=0;need("unchanged current observation produces no repeated event",!setup.refreshUsbipObservation(read)&&reads==2);need("repeat live observation does not replace failure history",setup.usbipMaintenanceSnapshot().value("phase","")=="failed");
-  setup.lastObservationAt_=0;need("invalid session cannot replace current observation",!setup.refreshUsbipObservation([&](const std::wstring& cmd){auto value=read(cmd);value["session"]="old-session";return value;})&&setup.usbipUpgradeSnapshot().value("phase","")=="current");
-  setup.lastObservationAt_=0;setup.usbipUpgrade_["phase"]="reboot-required";setup.publishUsbipLocked();need("live version cannot clear current-session mandatory reboot",!setup.refreshUsbipObservation(read)&&setup.usbipUpgradeSnapshot().value("phase","")=="reboot-required");
-  setup.lastObservationAt_=0;setup.state_.store(ymcc::GamepadDriverSetup::Pending);int before=reads;need("active installer never runs a concurrent status helper",!setup.refreshUsbipObservation(read)&&reads==before);
+  need("completed failed startup accepts current read-only inventory",setup.refreshUsbipObservation(read,fixtureCurrent,fixtureStamp));need("live inventory clears stale presentation without rewriting installer state",setup.usbipUpgradeSnapshot().value("phase","")=="current"&&setup.usbipUpgradeSnapshot().value("observationOnly",false)&&setup.state()==ymcc::GamepadDriverSetup::Failed);
+  need("startup error preserved separately as history",setup.usbipMaintenanceSnapshot().value("phase","")=="failed"&&setup.usbipMaintenanceSnapshot().value("detail","")=="Access to the path is denied");for(int i=0;i<200;++i)setup.refreshUsbipObservation(read,fixtureCurrent,fixtureStamp);need("200 repeated status requests share one observation",reads==1);
+  setup.lastObservationAt_=0;need("unchanged current observation produces no repeated event",!setup.refreshUsbipObservation(read,fixtureCurrent,fixtureStamp)&&reads==2);need("repeat live observation does not replace failure history",setup.usbipMaintenanceSnapshot().value("phase","")=="failed");
+  setup.lastObservationAt_=0;need("invalid session cannot replace current observation",!setup.refreshUsbipObservation([&](const std::wstring& cmd){auto value=read(cmd);value["session"]="old-session";return value;},fixtureCurrent,fixtureStamp)&&setup.usbipUpgradeSnapshot().value("phase","")=="current");
+  setup.lastObservationAt_=0;setup.usbipUpgrade_["phase"]="reboot-required";setup.publishUsbipLocked();need("live version cannot clear current-session mandatory reboot",!setup.refreshUsbipObservation(read,fixtureCurrent,fixtureStamp)&&setup.usbipUpgradeSnapshot().value("phase","")=="reboot-required");
+  setup.lastObservationAt_=0;setup.state_.store(ymcc::GamepadDriverSetup::Pending);int before=reads;need("active installer never runs a concurrent status helper",!setup.refreshUsbipObservation(read,fixtureCurrent,fixtureStamp)&&reads==before);
  }
 
  {ymcc::GamepadDriverSetup setup;seed(setup,out/L"actual-ipc-handler");fixtureSetup=&setup;setup.state_.store(ymcc::GamepadDriverSetup::Failed);setup.usbipUpgrade_["phase"]="failed";setup.publishUsbipLocked();registerObservedHandler();
   auto bytes=std::filesystem::path(setup.root_).u8string();helperReply={{"batch","GP-USBIP-OBSERVE-1"},{"ownerPid",GetCurrentProcessId()},{"installRoot",std::string(bytes.begin(),bytes.end())},{"session",setup.sessionToken_},{"usbipUpgrade",{{"schemaVersion",1},{"phase","current"},{"installedVersion","0.9.8.1"},{"targetVersion","0.9.8.1"},{"detail","actual readonly handler fixture"},{"sequence",0}}}};
-  helperCalls=eventCalls=0;need("actual cached status get never creates a helper",observedHandler(json::object()).at("usbipUpgrade").value("phase","")=="failed"&&helperCalls==0);
-  const auto refreshed=observedHandler({{"refreshUsbip",true}});need("actual refresh IPC consumes live inventory and broadcasts it",refreshed.at("usbipUpgrade").value("phase","")=="current"&&helperCalls==1&&eventCalls==1);
+  helperCalls=helperCanceled=eventCalls=0;need("actual cached status get never creates a helper",observedHandler(json::object()).at("usbipUpgrade").value("phase","")=="failed"&&helperCalls==0);
+  resetPower();auto request=fixtureStamp;request["refreshUsbip"]=true;
+  const auto denied=[&](const json& args){try{observedHandler(args);return false;}catch(const PowerWriteAdmissionRejected&){return true;}};
+  need("missing original proof never starts helper",denied({{"refreshUsbip",true}})&&helperCalls==0);
+  fixturePower.flags|=kNotificationPending;need("notification pending never starts helper",denied(request)&&helperCalls==0);resetPower();
+  duringHelper=[] {++fixturePower.publicationRevision;};
+  need("same-scope retirement discards late helper response",denied(request)&&helperCalls==1&&eventCalls==0&&setup.usbipUpgradeSnapshot().value("phase","")=="failed");
+  need("same-scope retirement cancels in-flight capture",helperCanceled==1);
+  duringHelper=[] {revocation.revoke();};resetPower();setup.lastObservationAt_=0;
+  need("sticky revocation with identical fields cannot mutate published inventory",denied(request)&&helperCalls==2&&eventCalls==0&&setup.usbipMaintenanceSnapshot().is_null());
+  need("sticky revocation cancels in-flight capture",helperCanceled==2);
+  duringHelper=[] {g_exitRequested=true;};resetPower();setup.lastObservationAt_=0;
+  need("shutdown cancels in-flight capture without publishing",denied(request)&&helperCalls==3&&helperCanceled==3&&eventCalls==0);
+  g_exitRequested=false;
+  duringHelper={};resetPower();setup.lastObservationAt_=0;helperCalls=0;
+  const auto refreshed=observedHandler(request);need("actual refresh IPC consumes live inventory and broadcasts it",refreshed.at("usbipUpgrade").value("phase","")=="current"&&helperCalls==1&&eventCalls==1);
   need("actual refresh snapshot preserves startup failure separately",refreshed.at("usbipMaintenanceHistory").value("phase","")=="failed"&&refreshed.at("driverSetup")==ymcc::GamepadDriverSetup::Failed);
-  observedHandler({{"refreshUsbip",true}});need("actual repeated IPC does not repeat helper or broadcast",helperCalls==1&&eventCalls==1);
-  g_exitRequested=true;setup.lastObservationAt_=0;observedHandler({{"refreshUsbip",true}});need("actual IPC exit fence rejects new observation",helperCalls==1&&eventCalls==1);g_exitRequested=false;
+  need("live cache and event carry native admission identity",refreshed.at("usbipUpgrade").at("observationPower")==fixtureStamp);
+  observedHandler(request);need("actual repeated IPC does not repeat helper or broadcast",helperCalls==1&&eventCalls==1);
+  g_exitRequested=true;setup.lastObservationAt_=0;need("actual IPC exit fence rejects new observation",denied(request)&&helperCalls==1&&eventCalls==1);g_exitRequested=false;
  }
  std::ofstream(out/L"usbip-robustness-native.json")<<json({{"status","PASS"},{"checks",checks},{"actualConsumers",{"GamepadDriverSetup.poll","GamepadDriverSetup.usbipUpgradeSnapshot","gamepadDriverSetupRequestRead extracted from current main.cpp"}},{"hardwareIo",false},{"nativeWindowLoopExecuted",false}}).dump(2);std::cout<<"USBIP_ROBUSTNESS_NATIVE_PASS checks="<<checks.size()<<" hardwareIo=false\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

@@ -310,7 +310,17 @@ export function startMonitorNoticeHost(){
    powerGeneration:powerGeneration??0,value:{text:label.icon==='mouse'?'mouse':'gamepad'},presentation:{fullscreen:true,leftMonitor:true}};
   if(state.accept(value)){mouseNoticeId=value.id;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);}
  }});
- const observeMouseMode=()=>mouseHint.accept(mouseModeState.value,ready&&preferences?.popupEnabled===true&&currentPowerAdmitted());
+ let mouseHintPower:string|undefined;
+ const observeMouseMode=()=>{
+  const power=getSharedPowerLifecycle();
+  const admitted=ready&&preferences?.popupEnabled===true&&currentPowerAdmitted();
+  const key=admitted?sharedPowerOperationKey(power):undefined;
+  if(key!==mouseHintPower||!key){mouseHintPower=key;mouseHint.accept(null,false);}
+  if(!key)return;
+  const state=mouseModeState.value,scope=sharedPowerWriteScope(power);
+  if(!state?.noticePowerScope||!scope||!scope.every((value,index)=>value===state.noticePowerScope?.[index]))return;
+  mouseHint.accept(state);
+ };
  const offMouseMode=watchMouseModeState(observeMouseMode);
  const offFeedback=onShortcutActionFeedback(value=>{
   if(!desired()){note('feedback-rejected',own,{reason:ended?'ended':!preferences?.popupEnabled?'off':powerHeld?'power-held':carrierBlocked?'carrier-blocked':'ambiguous'});return;}if(!state.accept(value))return;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);

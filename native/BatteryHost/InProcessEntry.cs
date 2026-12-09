@@ -149,6 +149,7 @@ internal sealed class InProcessRuntime
         response["execution"]="in-process";
         response["pollingIntervalMs"]=(int)PollingInterval.TotalMilliseconds;
         response["processId"]=Environment.ProcessId;
+        response["nativeOperationAdmission"]=1;
         return response;
     }
     static string Root(JsonElement envelope,string name)
@@ -174,6 +175,15 @@ internal sealed class InProcessRuntime
         if(op is not ("get" or "refresh" or "release" or "set" or "restore" or
             "secondaryDisplay.get" or "secondaryDisplay.set" or "secondaryDisplay.toggle" or "secondaryDisplay.release"))throw new IOException("未知进程内操作");
         var admittedOwner=NativeRequestOwner.Capture(envelope);admittedOwner?.RequireCurrent();
+        // Unlike the boot owner, this protects entry and new submissions only.
+        // It is never used to suppress a device receipt after submission.
+        var operationAdmission=NativeRequestOwner.Capture(envelope,"nativeOperationAdmission");
+        if(operationAdmission is not null&&op is not ("get" or "refresh" or "set" or "release"))throw new IOException("充电准入不匹配当前操作");
+        void RequireOperationAdmission()
+        {if(operationAdmission is not null&&!operationAdmission.Current())throw new IOException("CHARGE_POWER_EXPIRED_BEFORE_DISPATCH");}
+        void RequireOperationCommit()
+        {if(operationAdmission is not null&&!operationAdmission.Current())throw new IOException("CHARGE_POWER_EXPIRED_BEFORE_COMMIT");}
+        RequireOperationAdmission();
         string power=Root(envelope,"powerRoot"),state=Root(envelope,"stateRoot");
         lock(stateGate)
         {
@@ -186,7 +196,7 @@ internal sealed class InProcessRuntime
             requestOwner=admittedOwner;
             try
             {
-            RequireRequestOwner();RequireRunning();
+            RequireRequestOwner();RequireRunning();RequireOperationAdmission();
             // WindowsFacts/WMI and all domain locks stay outside stateGate so
             // shutdown can seal immediately even if an operation never returns.
             ReconcileSystemPower();
@@ -198,7 +208,9 @@ internal sealed class InProcessRuntime
             RequireRunning();
             StartMonitoring();
             RequireRunning();
-            var result=domains.Dispatch(request);
+            RequireOperationAdmission();
+            var result=domains.Dispatch(request,operationAdmission is null?null:RequireOperationCommit);
+            if(op=="get")RequireOperationCommit(); // Observation, not a submitted device write receipt.
             RequireRequestOwner();RequireRunning(); // A slow admitted WMI read cannot publish a stopped or expired request.
             if(useSharedSystemPower&&!Ready())throw new IOException("公共睡眠代次已变化，旧请求结果未发布");
             if(result is Snapshot battery)TraceLog.Result(op,battery);

@@ -1,13 +1,18 @@
 import hashlib
 import json
 import unittest
+from unittest.mock import patch
+from datetime import timedelta
 from io import BytesIO
 from zipfile import ZipFile
 
+import sleep_field_retry_audit as field_audit
 from sleep_field_retry_audit import (AVAILABILITY, EXPORT_OPERATION_SCOPE, LONG_SCREEN_OFF,
                                      LONG_SCREEN_OFF_AC_SEGMENT,
                                      NATIVE_BUILD_PREFIX, NATIVE_DISK_SCOPE, NATIVE_RUNNING_SCOPE,
                                      audit, bounded_hash, candidate_native)
+from sleep_kernel_history_reader import PROVIDER, WINDOWS_EPOCH
+from sleep_kernel_history_reader_selftest import xml
 
 
 BASE = 134410836275894937
@@ -89,7 +94,7 @@ def make_candidate(path, *, bytes_to_package=CANDIDATE_EXE, alter_index=None, id
         archive.writestr(EXE, bytes_to_package)
         archive.writestr(IDENTITY, native)
         archive.writestr("YeManCC/export-identity.json", json.dumps(dict(
-            schema=1, packageId="YeManCC", buildId="b" * 64, payload=payload)))
+            schema=1, packageId="YeManCC", buildId="b" * 64, sourceTreeSha256="d" * 64, payload=payload)))
         archive.writestr("YeManCC/version.json", json.dumps(dict(version="0.0.46", nativeSha256="a" * 64)))
 
 
@@ -110,8 +115,37 @@ def availability(*, operation=OPERATION, **marker_overrides):
 
 
 class FieldAudit(unittest.TestCase):
+    def test_log_changed_during_read_is_not_bound_to_old_hash(self):
+        read_history = field_audit.read_kernel_history
+
+        def read_and_append(source):
+            history = read_history(source)
+            source.seek(0, 2)
+            source.write(b"changed after history read")
+            return history
+
+        with patch.object(field_audit, "read_kernel_history", side_effect=read_and_append):
+            with self.assertRaisesRegex(ValueError, "source ZIP changed during audit"):
+                self.run_audit(wake(), route())
+
+    def test_candidate_changed_during_read_is_not_bound_to_old_hash(self):
+        read_member = field_audit.member
+        with BytesIO() as candidate:
+            make_candidate(candidate)
+
+            def read_and_append(archive, name, **kwargs):
+                found = read_member(archive, name, **kwargs)
+                if name == IDENTITY:
+                    candidate.seek(0, 2)
+                    candidate.write(b"changed after identity read")
+                return found
+
+            with patch.object(field_audit, "member", side_effect=read_and_append):
+                with self.assertRaisesRegex(ValueError, "candidate ZIP changed during audit"):
+                    candidate_native(candidate)
+
     def run_audit(self, *rows, previous=(), process="20", malformed_tail=False, receipts=(),
-                  manifest_extra="", with_candidate=False, candidate_build_id="c" * 64):
+                  manifest_extra="", with_candidate=False, candidate_build_id="c" * 64, delivery=None):
         def content(items):
             return "".join(json.dumps(item) + "\n" for item in items)
         with BytesIO() as source, BytesIO() as candidate:
@@ -126,12 +160,38 @@ class FieldAudit(unittest.TestCase):
             if with_candidate:
                 make_candidate(candidate, identity_build_id=candidate_build_id)
             # Both streams start at the end, as left by ZipFile's writer.
-            result = audit(source, candidate_path=candidate if with_candidate else None)
+            result = audit(source, candidate_path=candidate if with_candidate else None,
+                           candidate_receipt_path=delivery(candidate) if delivery else None)
             self.assertEqual(result["zipSha256"], hashlib.sha256(source.getbuffer()).hexdigest())
             if with_candidate:
                 self.assertEqual(result["buildComparison"]["candidate"]["zipSha256"],
                                  hashlib.sha256(candidate.getbuffer()).hexdigest())
             return result
+
+    @staticmethod
+    def candidate_delivery(candidate, **overrides):
+        receipt = dict(status="LOCAL_TESTEXPORT_VERIFIED", candidate=55, formalRelease=False,
+                       zipBytes=len(candidate.getbuffer()), zipSha256=hashlib.sha256(candidate.getbuffer()).hexdigest(),
+                       nativeExeSha256=CANDIDATE_HASH, nativeBuildId="c" * 64, exportBuildId="b" * 64,
+                       sourceTreeSha256="d" * 64)
+        return BytesIO(json.dumps(receipt | overrides).encode())
+
+    def test_candidate_receipt_binds_files_but_not_historical_sleep(self):
+        delivery = self.candidate_delivery
+        result = self.run_audit(with_candidate=True, delivery=delivery,
+                                receipts=[availability(compiledMarker=NATIVE_BUILD_PREFIX + "a" * 64)])
+        build = result["buildComparison"]
+        self.assertEqual(build["candidatePackageBinding"]["state"], "VERIFIED_LOCAL_PACKAGE_MATCH")
+        self.assertEqual(build["candidatePackageBinding"]["candidate"], 55)
+        self.assertEqual(build["runningMarker"]["state"], "RUNNING_MARKER_MISMATCH")
+        self.assertEqual(result['candidateEpisodeScreening']['state'], 'EXPORT_BUILD_MISMATCH')
+        self.assertFalse(any(result["claims"].values()))
+        for key, value in (("zipBytes", 1), ("zipSha256", "a" * 64), ("nativeExeSha256", "a" * 64),
+                           ("nativeBuildId", "a" * 64), ("exportBuildId", "a" * 64), ("sourceTreeSha256", None)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "does not match verification receipt"):
+                self.run_audit(with_candidate=True, delivery=lambda candidate: delivery(candidate, **{key: value}))
+        with self.assertRaisesRegex(ValueError, "requires a candidate package"):
+            self.run_audit(delivery=delivery)
 
     def test_sleep_receipt_exact_identity_rotation_and_unknown_bound(self):
         known = broadcast()
@@ -242,6 +302,20 @@ class FieldAudit(unittest.TestCase):
         self.assertEqual(result["status"], "NO_CONFLICT_ESTABLISHED")
         self.assertFalse(any(result["claims"].values()))
 
+    def test_handoff_stage_distinguishes_commit_from_late_delivery(self):
+        payload = dict(reason="newer-original-kernel-sleep-entry", eventFileTime100ns=BASE,
+                       latestEntryFileTime100ns=BASE + 1, callbackGeneration=8, generation=8)
+        stages = ("before-commit", "before-consumer-delivery", "before-window-post")
+        event = "sleep-hibernate-handoff-ignored"
+        result = self.run_audit(row(1, event, payload),
+                                *(row(seq, event, dict(payload, stage=stage))
+                                  for seq, stage in enumerate(stages, 2)),
+                                row(5, event, dict(payload, stage="completed-s4")))
+        block = result["hibernateHandoffDiagnostics"]
+        self.assertEqual((block["recorded"], block["invalidRows"]), (4, 1))
+        self.assertEqual([r["stage"] for r in block["recent"]], ["legacy-stage-unrecorded", *stages])
+        self.assertFalse(any(result["claims"].values()))
+
     def test_handoff_recent_rows_are_bounded_but_recorded_count_is_not(self):
         result = self.run_audit(*(row(seq, "sleep-hibernate-handoff-ignored",
                                      dict(reason="newer-original-kernel-sleep-entry", eventFileTime100ns=BASE,
@@ -341,6 +415,50 @@ class FieldAudit(unittest.TestCase):
                           block["otherWriterRows"]), (50, 8, 1, 1))
         self.assertEqual([item["fact"]["writerSequence"] for item in block["recent"]], list(range(38, 70)))
 
+    def test_window_veto_diagnostics_never_count_as_wake_or_call_evidence(self):
+        missing = row(3, "s0-user-wake-ignored", dict(reason="missing-or-future-original-event-time",
+                      eventFileTime100ns=0, manualVetoOnly=True, actionPermitted=False))
+        nonzero = row(4, "s0-user-wake-ignored", dict(reason="missing-or-future-original-event-time",
+                      eventFileTime100ns=BASE + 1, manualVetoOnly=True, actionPermitted=False))
+        successor = row(5, "kernel-power-wake-before-latest-entry", dict(eventFileTime100ns=BASE,
+                        laterEntryFileTime100ns=BASE + 1, generation=8, successorWake=False, actionPermitted=False))
+        baseline = self.run_audit(wake(), route())
+        result = self.run_audit(wake(), route(), missing, nonzero, successor, previous=[missing])
+        block = result["s0WindowVetoDiagnostics"]
+        self.assertEqual(block["recorded"], 3)
+        self.assertEqual(block["recent"], [
+            dict(fact=dict(member="sleep-facts.log.previous", line=1, writerSequence=3), kind="manual-veto-only",
+                 eventFileTime100ns="0", timestampEvidence="missing", actionPermitted=False),
+            dict(fact=dict(member="sleep-facts.log", line=4, writerSequence=4), kind="manual-veto-only",
+                 eventFileTime100ns=str(BASE + 1), timestampEvidence="rejected-nonzero", actionPermitted=False),
+            dict(fact=dict(member="sleep-facts.log", line=5, writerSequence=5), kind="superseded-by-kernel-entry",
+                 eventFileTime100ns=str(BASE), laterEntryFileTime100ns=str(BASE + 1), generation=8,
+                 actionPermitted=False)])
+        for key in ("findings", "status", "claims", "timedWakeRows", "lateJournalCorrelations"):
+            self.assertEqual(result[key], baseline[key])
+        self.assertEqual(result["counts"]["calls"], baseline["counts"]["calls"])
+        self.assertEqual(baseline["s0WindowVetoDiagnostics"]["recorded"], 0)
+
+    def test_window_veto_diagnostics_validate_exact_writer_flags_order_and_bound(self):
+        def veto(seq, **overrides):
+            detail = dict(reason="missing-or-future-original-event-time", eventFileTime100ns=0,
+                          manualVetoOnly=True, actionPermitted=False) | overrides
+            return row(seq, "s0-user-wake-ignored", detail)
+        def entry(seq, **overrides):
+            detail = dict(eventFileTime100ns=BASE, laterEntryFileTime100ns=BASE + 1, generation=8,
+                          successorWake=False, actionPermitted=False) | overrides
+            return row(seq, "kernel-power-wake-before-latest-entry", detail)
+        controls = [veto(0), veto(1, manualVetoOnly=1), veto(2, actionPermitted=0),
+                    veto(3, eventFileTime100ns=str(BASE)), veto(4, reason="older-than-current-sleep-intent"),
+                    entry(5, laterEntryFileTime100ns=BASE), entry(6, successorWake=0),
+                    entry(7, generation=True), entry(8, eventFileTime100ns=0), entry(9, actionPermitted=True),
+                    veto(10), row(10, "unrelated", {}), dict(veto(11), writerProcessCreation100ns=str(BASE + 1)),
+                    entry((1 << 64) - 1)]
+        block = self.run_audit(*controls, *(veto(i) for i in range(20, 70)))["s0WindowVetoDiagnostics"]
+        self.assertEqual((block["recorded"], block["invalidRows"], block["conflictingSequences"],
+                          block["otherWriterRows"]), (50, 11, 1, 1))
+        self.assertEqual([x["fact"]["writerSequence"] for x in block["recent"]], list(range(38, 70)))
+
     def test_exact_single_filetime_tick_and_log_rotation(self):
         hit = self.run_audit(route(), previous=[wake()])
         self.assertEqual(hit["status"], "CANDIDATE_CONFLICT")
@@ -427,6 +545,53 @@ class FieldAudit(unittest.TestCase):
         self.assertEqual(result["counts"]["dispatchOnlyRows"], 1)
         self.assertEqual(result["counts"]["malformedRows"], 1)
 
+    def test_retry_windows_summary_links_only_to_unambiguous_sender_receipt(self):
+        def summary(seq, outcome, serial, **writer):
+            return row(seq, "sleep-retry-request", dict(windowsCallOutcome=outcome, windowsCallSerial=serial), **writer)
+        accepted = route(seq=2)
+        rejected = route(seq=3)
+        rejected["details"]["attempts"][0]["apiCall"].update(callSerial=2, accepted=False, win32Error=50)
+        result = self.run_audit(
+            accepted, rejected, summary(4, "not-called", None),
+            summary(5, "accepted-pending-confirmation", 1), summary(6, "rejected", 2),
+            summary(7, "rejected", 1), summary(8, "rejected", 3),
+            summary(9, "not-called", 4), summary(10, "rejected", 2, pid=21),
+            row(11, "sleep-retry-request", dict(accepted=False)),
+            previous=[summary(5, "accepted-pending-confirmation", 1)])
+        report = result["retryWindowsCallDiagnostics"]
+        self.assertEqual(report["outcomes"], {"not-called": 1, "accepted-pending-confirmation": 1, "rejected": 1})
+        self.assertEqual((report["unverifiedRows"], report["invalidRows"]), (2, 1))
+        self.assertEqual([item["summary"]["writerSequence"] for item in report["recent"]], [4, 5, 6])
+        self.assertEqual(report["recent"][2]["route"]["writerSequence"], 3)
+        self.assertEqual(result["counts"]["calls"], 2)
+        self.assertFalse(result["claims"]["absenceOfCallsProven"])
+        disputed = route(seq=12)
+        conflict = self.run_audit(accepted, disputed, summary(13, "accepted-pending-confirmation", 1))
+        self.assertEqual(conflict["retryWindowsCallDiagnostics"]["unverifiedRows"], 1)
+        self.assertEqual(conflict["retryWindowsCallDiagnostics"]["recent"], [])
+
+    def test_timeout_due_to_preflight_requires_same_unambiguous_timing(self):
+        due_time = BASE + 240000 * 10000
+        due = row(2, "sleep-timeout-due", dict(generation=8, originalHumanIntent100ns=BASE,
+                  observedAt100ns=due_time, elapsedMs=240000, physicalPowerAssessment="UNKNOWN"))
+        summary = row(5, "sleep-retry-request", dict(kind="sleep-timeout",
+                      windowsCallOutcome="accepted-pending-confirmation", windowsCallSerial=1))
+        dispatch = route(seq=4, pre=due_time + 170000, intent=BASE)
+        dispatch["details"]["attempts"][0]["apiCall"]["returnedFileTime"] = due_time + 180000
+        def timing(*entries, retry=summary):
+            report = self.run_audit(*entries, dispatch, retry)["retryWindowsCallDiagnostics"]
+            return report["recent"][0]["timeoutDueToPreflight"]
+        result = timing(due)
+        self.assertEqual(result["dueToPreflightMs"], 17)
+        self.assertEqual(result["due"]["writerSequence"], 2)
+        for wrong in (dict(generation=9), dict(elapsedMs=240001), dict(observedAt100ns=None),
+                      dict(observedAt100ns=due_time + 200000, elapsedMs=240020)):
+            self.assertIsNone(timing(dict(due, details=due["details"] | wrong)))
+        self.assertIsNone(timing(due, dict(due, writerSequence=3)))
+        self.assertIsNone(timing(due, row(2, "other-event", {})))
+        self.assertIsNone(timing(dict(due, writerSequence=6)))
+        self.assertIsNone(timing(due, retry=dict(summary, details=summary["details"] | {"kind": "unexpected-wake"})))
+
     def test_invalid_call_receipt_is_not_used(self):
         malformed = route()
         del malformed["details"]["attempts"][0]["apiCall"]["notificationSequence"]
@@ -463,6 +628,154 @@ class FieldAudit(unittest.TestCase):
         self.assertFalse(report["selectedSessionInReportVerified"])
         self.assertFalse(any(result["claims"].values()))
         self.assertEqual(result["findings"], [])
+
+    @staticmethod
+    def event_stamp(value):
+        seconds, fraction = divmod(value, 10_000_000)
+        return (WINDOWS_EPOCH + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S") + f".{fraction:07}Z"
+
+    def test_windows_pairs_remain_separate_from_export_version_attribution(self):
+        payload = availability()[1]
+        payload['windowsKernelPowerHistory'] = dict(schemaVersion=1, channel='System', provider=PROVIDER,
+                                                     status='events-collected', queryExhausted=True, elapsedMs=500,
+                                                     events=[])
+        events = payload['windowsKernelPowerHistory']['events']
+        s0 = [('BootId', '1'), ('ScenarioInstanceIdV2', '2'), ('Reason', '1')]
+        s0_exit = s0 + [('SleepEntered', 'false'), ('IsCsSessionInProgressOnExit', 'false'),
+                        ('SleepDurationInUs', '0'), ('DurationInUs', '1000')]
+        s3 = [('TargetState', '4'), ('EffectiveState', '4')]
+        s4 = [('TargetState', '5'), ('EffectiveState', '5')]
+        for record, (event, time, fields) in enumerate([
+            (506, BASE - 100, s0), (507, BASE - 10, s0_exit),
+            (42, BASE - 1, s3), (107, BASE, s3),
+            (42, BASE + 1, s4), (107, BASE + 2, s4),
+        ], 1):
+            events.append({'xml': xml(event, record, fields, time=self.event_stamp(time))})
+        result = self.run_audit(receipts=[(AVAILABILITY, payload)], with_candidate=True)
+        self.assertEqual(result['buildComparison']['runningMarker']['state'], 'RUNNING_MARKER_MATCH')
+        summary = result['windowsPairCreationSummary']
+        self.assertEqual(summary['transitionTimeline'], {'state': 'ordered-captured-transitions', 'orderedTransitions': 6})
+        self.assertEqual(summary['countsByMode'], {'S0': {'ends-before-creation': 1},
+                         'S3': {'crosses-creation': 1}, 'S4': {'starts-at-or-after-creation': 1}})
+        self.assertEqual(summary['s0CountsByReportedSleepStage'],
+                         {'entered': {}, 'not-entered': {'ends-before-creation': 1}})
+        self.assertEqual(summary['exportWindowRelation'], 'not-established')
+        self.assertEqual(result['candidateEpisodeScreening']['exportWindowRelation'], 'not-established')
+        self.assertFalse(summary['versionAttributionProven'])
+        self.assertFalse(summary['physicalButtonToSleepLatencyProven'])
+
+    def test_episode_screening_never_grants_field_acceptance(self):
+        verified = {'state': 'VERIFIED_LOCAL_PACKAGE_MATCH', 'candidate': 61}
+        build = {'candidatePackageBinding': verified, 'state': 'EXPORT_DISK_MATCH',
+                 'runningMarker': {'state': 'RUNNING_MARKER_MATCH'}}
+        summary = {'transitionTimeline': {'state': 'ordered-captured-transitions'},
+                   'exportWindowRelation': 'not-established',
+                   's0CountsByReportedSleepStage': {'entered': {}, 'not-entered': {'ends-before-creation': 7}},
+                   'countsByMode': {'S0': {'ends-before-creation': 7}, 'S3': {'crosses-creation': 1},
+                                    'S4': {'starts-at-or-after-creation': 1}}}
+        for reviewed_build, reviewed_summary, expected in (
+            (build, summary, 'MANUAL_EPISODE_REVIEW_REQUIRED'),
+            (build | {'candidatePackageBinding': {}}, summary, 'NO_VERIFIED_CANDIDATE_PACKAGE'),
+            (build | {'state': 'EXPORT_DISK_MISMATCH'}, summary, 'EXPORT_BUILD_MISMATCH'),
+            (build | {'state': 'EXPORT_NATIVE_DISK_IDENTITY_UNKNOWN'}, summary, 'EXPORT_BUILD_UNCONFIRMED'),
+            (build | {'runningMarker': {'state': 'RUNNING_MARKER_UNKNOWN'}}, summary, 'EXPORT_BUILD_UNCONFIRMED'),
+            (build, summary | {'transitionTimeline': {'state': 'record-time-reversal'}}, 'NO_ORDERED_WINDOWS_TIMELINE'),
+            (build, summary | {'countsByMode': summary['countsByMode'] | {'S4': {}}},
+             'NO_PAIR_STARTING_AT_OR_AFTER_EXPORTER_CREATION'),
+        ):
+            with self.subTest(expected=expected):
+                screening = field_audit.candidate_episode_screening(reviewed_build, reviewed_summary)
+                self.assertEqual(screening['state'], expected)
+                self.assertFalse(screening['fieldAcceptanceProven'])
+                self.assertEqual(screening['pairsStartingAtOrAfterCreationByMode']['S0'], 0)
+                self.assertEqual(screening['pairsStartingAtOrAfterCreationByMode']['S3'], 0)
+
+    def test_s0_not_entered_does_not_qualify_as_an_entered_episode(self):
+        payload = availability()[1]
+        fields = [('BootId', '1'), ('ScenarioInstanceIdV2', '2'), ('Reason', '1')]
+        for entered in (False, True):
+            with self.subTest(entered=entered):
+                terminal = fields + [('SleepEntered', str(entered).lower()), ('IsCsSessionInProgressOnExit', 'false'),
+                                     ('SleepDurationInUs', '500' if entered else '0'), ('DurationInUs', '1000')]
+                payload['windowsKernelPowerHistory'] = dict(schemaVersion=1, channel='System', provider=PROVIDER,
+                    status='events-collected', queryExhausted=True, events=[
+                        {'xml': xml(506, 1, fields, time=self.event_stamp(BASE + 1))},
+                        {'xml': xml(507, 2, terminal, time=self.event_stamp(BASE + 2))},
+                    ])
+                result = self.run_audit(receipts=[(AVAILABILITY, payload)], with_candidate=True,
+                                        manifest_extra=disk_metadata(), delivery=self.candidate_delivery)
+                screening = result['candidateEpisodeScreening']
+                self.assertEqual(screening['state'], 'MANUAL_EPISODE_REVIEW_REQUIRED' if entered else
+                                 'ONLY_S0_NOT_ENTERED_PAIRS_AFTER_EXPORTER_CREATION')
+                self.assertEqual(screening['pairsStartingAtOrAfterCreationByMode']['S0'], 1)
+                self.assertEqual(screening['sleepEvidencePairsStartingAtOrAfterCreationByMode']['S0'], int(entered))
+                self.assertEqual(screening['s0ReportedNotEnteredPairsStartingAtOrAfterCreation'], int(not entered))
+                self.assertFalse(screening['fieldAcceptanceProven'])
+
+    def test_invalid_transition_order_flows_to_candidate_bound_field_summary(self):
+        payload = availability()[1]
+        fields = [('TargetState', '5'), ('EffectiveState', '5')]
+        payload['windowsKernelPowerHistory'] = dict(schemaVersion=1, channel='System', provider=PROVIDER,
+            status='events-collected', queryExhausted=True, events=[
+                {'xml': xml(42, 1, fields, time=self.event_stamp(BASE + 2))},
+                {'xml': xml(107, 2, fields, time=self.event_stamp(BASE + 1))},
+            ])
+        result = self.run_audit(receipts=[(AVAILABILITY, payload)], with_candidate=True)
+        self.assertEqual(result['buildComparison']['runningMarker']['state'], 'RUNNING_MARKER_MATCH')
+        summary = result['windowsPairCreationSummary']
+        self.assertEqual(summary['transitionTimeline'], {'state': 'record-time-reversal', 'orderedTransitions': None})
+        self.assertEqual(summary['countsByMode'], {'S0': {}, 'S3': {}, 'S4': {}})
+        self.assertFalse(summary['versionAttributionProven'])
+        self.assertFalse(summary['physicalButtonToSleepLatencyProven'])
+
+    def test_long_screen_off_exact_windows_pair_and_writer(self):
+        stamp = self.event_stamp
+
+        fact = long_session()
+        def result_for(*facts, entry_reason=12, exit_reason=1, off=292_999_999,
+                       boot=1, at=BASE, extra=(), include_entry=True):
+            identity = [("BootId", "1"), ("ScenarioInstanceIdV2", "2")]
+            start = xml(506, 40, identity + [("Reason", str(entry_reason))], time=stamp(at))
+            end = xml(507, 42, [("BootId", str(boot)), ("ScenarioInstanceIdV2", "2"),
+                               ("Reason", str(exit_reason)), ("SleepEntered", "false"),
+                               ("IsCsSessionInProgressOnExit", "false"), ("SleepDurationInUs", "0"),
+                               ("DurationInUs", "293000000"), ("ScreenOffDurationInUs", str(off)),
+                               *extra], time=stamp(BASE + 2_930_000_001))
+            availability = {"windowsKernelPowerHistory": {"schemaVersion": 1, "channel": "System",
+                "provider": PROVIDER, "status": "events-collected", "queryExhausted": True,
+                "events": [{"xml": record} for record in ([start, end] if include_entry else [end])]}}
+            return self.run_audit(*facts, receipts=[(AVAILABILITY, availability)])["longScreenOffWindowsCorrelation"]
+
+        hit = result_for(fact)
+        self.assertEqual(hit["entryReasonsByStage"], {"not-entered": {"12": 1}})
+        self.assertEqual(hit["exactMatches"], 1)
+        self.assertEqual(hit["pairs"][0]["exit"]["recordId"], "42")
+        self.assertEqual(hit["pairs"][0]["journalFact"]["writerSequence"], 10)
+        crosses = result_for(long_session(entryFileTime100ns=BASE-1), at=BASE-1)
+        self.assertEqual(crosses['verifiedJournalSessionCount'], 1)
+        self.assertEqual(crosses['exactMatches'], 0)
+        self.assertEqual(crosses['pairs'][0]['exporterCreationRelation'], 'crosses-creation')
+        for changes in ({"entry_reason": 28}, {"exit_reason": 5}, {"off": 292_999_998}, {"at": BASE+1}):
+            with self.subTest(changes=changes):
+                mismatch = result_for(fact, **changes)
+                self.assertEqual(mismatch["rawLongExitCount"], 1)
+                self.assertEqual(mismatch["pairs"][0]["journalMatch"], "NOT_ESTABLISHED")
+        for changes in ({"boot": 2}, {"include_entry": False}, {"exit_reason": 20}):
+            with self.subTest(changes=changes):
+                rejected = result_for(fact, **changes)
+                self.assertEqual(rejected["rawLongExitCount"], 1)
+                self.assertEqual(rejected["pairs"], [])
+        duplicate_counter = result_for(fact, extra=[("ScreenOffDurationInUs", "292999999")])
+        self.assertEqual(duplicate_counter["rawLongExitCount"], 0)
+        self.assertEqual(duplicate_counter["pairs"], [])
+        for rows in ([dict(fact, writerPid=99)], [fact, row(10, "other", {})]):
+            with self.subTest(rows=rows):
+                no_join = result_for(*rows)
+                self.assertEqual(no_join["verifiedJournalSessionCount"], 0)
+                self.assertEqual(no_join["pairs"][0]["journalMatch"], "NOT_ESTABLISHED")
+        ambiguous = result_for(fact, dict(fact, writerSequence=11))
+        self.assertEqual(ambiguous["pairs"][0]["journalMatch"], "AMBIGUOUS")
+        self.assertIsNone(ambiguous["pairs"][0]["journalFact"])
 
     def test_screen_off_requires_writer_generation_and_full_completed_session(self):
         for change in (dict(generation=9), dict(source="Microsoft-Windows-Kernel-Power/507"),
@@ -599,6 +912,46 @@ class FieldAudit(unittest.TestCase):
         self.assertEqual(self.run_audit(manifest_extra=disk_metadata())["buildComparison"]["state"],
                          "NO_CANDIDATE_SPECIFIED")
 
+    def test_suspend_dispatch_timing_separates_queue_handler_and_checkpoints(self):
+        delivery = dict(receiptSequence=1, type=4, source="callback", status="completed", queryObserveOnly=False,
+                        receiptTickMs=100, dispatchStartedTickMs=112, completedTickMs=179,
+                        dispatchWaitMs=12, handlerElapsedMs=67,
+                        suspendStageTicksMs=dict(beforePrivateConsumers=114, beforeSharedSuspendBranch=120,
+                                                 beforeFanSuspendCall=121, afterFanSuspendCall=169,
+                                                 afterSuspendDiagnostics=176))
+
+        def report(rows, *, operation=OPERATION, **snapshot_override):
+            member, payload = availability(operation=operation)
+            payload["sleepPowerDispatch"] = dict(
+                schemaVersion=1, issued=len(rows), retainedDeliveryLimit=8, diagnosticHistoryOwnsAuthority=False,
+                clockScope="process-receipt-order-not-original-Windows-event-time",
+                elapsedScope="caller-boot-tick;may-include-suspension;not-CPU-time-or-physical-sleep-proof",
+                recentDeliveries=rows)
+            payload["sleepPowerDispatch"].update(snapshot_override)
+            return self.run_audit(receipts=[(member, payload)])["suspendDispatchTiming"]
+
+        full = report([delivery])
+        self.assertEqual(full["state"], "REPORTED")
+        self.assertFalse(full["physicalButtonToSleepLatencyProven"])
+        self.assertEqual(full["recent"], [dict(receiptSequence=1, source="callback", dispatchWaitMs=12,
+            handlerElapsedMs=67, checkpointElapsedMs=dict(beforePrivateMs=2, privateToSharedMs=6,
+                sharedToFanMs=1, fanCallMs=48, postFanDiagnosticsMs=7, afterDiagnosticsMs=3))])
+        for stages in ({}, dict(delivery["suspendStageTicksMs"], afterFanSuspendCall=119),
+                       dict(delivery["suspendStageTicksMs"], afterSuspendDiagnostics=None)):
+            with self.subTest(stages=stages):
+                item, = report([dict(delivery, suspendStageTicksMs=stages)])["recent"]
+                self.assertEqual(item["dispatchWaitMs"], 12)
+                self.assertIsNone(item["checkpointElapsedMs"])
+        for row in (dict(delivery, dispatchWaitMs=13), dict(delivery, handlerElapsedMs=True),
+                    dict(delivery, status="claimed"), dict(delivery, type=18)):
+            self.assertEqual(report([row])["recent"], [])
+        self.assertEqual(report([delivery], operation=dict(OPERATION, ordinal="2"))["state"],
+                         "EXPORT_OPERATION_NOT_BOUND")
+        self.assertEqual(report([delivery, delivery])["state"], "INVALID_DISPATCH_SNAPSHOT")
+        self.assertEqual(report([delivery] * 9)["state"], "INVALID_DISPATCH_SNAPSHOT")
+        self.assertEqual(report([delivery], clockScope="unknown")["state"], "INVALID_DISPATCH_SNAPSHOT")
+        self.assertEqual(self.run_audit()["suspendDispatchTiming"]["state"], "NO_RECEIPT")
+
     def test_running_marker_and_disk_are_independent(self):
         for disk, expected_disk, reported, expected_running in (
                 ("a" * 64, "EXPORT_DISK_MISMATCH", CANDIDATE_MARKER, "RUNNING_MARKER_MATCH"),
@@ -661,6 +1014,143 @@ class FieldAudit(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "export identity contradicts"):
                     candidate_native(source)
                 self.assertFalse(source.closed)
+
+
+    def test_resume_boundary_stops_are_separate_from_wakes_and_calls(self):
+        evidence = dict(generation=8, receiptFileTime100ns=BASE + 10,
+                        laterKernelEntryFileTime100ns=BASE + 11,
+                        mandatoryEvidence=True, detailLogsRequired=False)
+        stage = dict(evidence, automaticReplay=False)
+        admission = row(1, "power-resume-ignored", dict(evidence,
+                        reason="receipt-before-kernel-entry", receiptSequence=7))
+        result = self.run_audit(admission,
+            row(2, "resume-classification-superseded", evidence),
+            row(3, "resume-classification-consumer-superseded", dict(stage, stage="before-common-recovery")),
+            row(4, "power-resume-consumer-superseded", dict(stage, stage="after-power-journal", receiptSequence=9)),
+            row(5, "power-resume-ignored", dict(evidence, reason="receipt-before-current-original-entry", receiptSequence=12)),
+            previous=[admission])
+        block = result["resumeBoundaryStopDiagnostics"]
+        self.assertEqual(block["recorded"], 4)
+        self.assertEqual([x["kind"] for x in block["recent"]],
+                         ["broadcast-admission", "held-classification", "classification-delivery", "broadcast-delivery"])
+        self.assertEqual(block["recent"][0]["fact"]["member"], "sleep-facts.log.previous")
+        self.assertEqual(block["recent"][-1]["receiptSequence"], 9)
+        self.assertNotIn("receiptSequence", block["recent"][2])
+        self.assertEqual(block["recent"][-1]["laterKernelEntryFileTime100ns"], str(BASE + 11))
+        self.assertEqual(result["timedWakeRows"], 0)
+        self.assertEqual(result["counts"]["calls"], 0)
+        self.assertEqual(result["status"], "NO_CONFLICT_ESTABLISHED")
+        self.assertEqual(result["findings"], [])
+        self.assertFalse(any(result["claims"].values()))
+
+    def test_late_s0_entry_stops_are_stage_local_and_do_not_prove_any_wake(self):
+        def stopped(seq, stage, **changes):
+            return row(seq, "s0-intent-ignored", dict({"reason": "superseded-by-wake", "stage": stage,
+                       "eventFileTime100ns": BASE + 10}, **changes))
+        early = stopped(1, "before-lifecycle")
+        conflict = stopped(8, "before-pause")
+        result = self.run_audit(early, stopped(2, "before-publication"), stopped(3, "before-pause"),
+            stopped(4, "unrecognized"), stopped(5, "before-pause", eventFileTime100ns=0),
+            stopped(6, "before-pause", reason="guard-disabled"),
+            conflict, stopped(8, "before-pause", eventFileTime100ns=BASE + 11),
+            stopped(9, "before-original-intent"), stopped(10, "before-follow-up"), previous=[early])
+        block = result["resumeBoundaryStopDiagnostics"]
+        self.assertEqual(block["recorded"], 5)
+        self.assertEqual(block["invalidRows"], 2)
+        self.assertEqual(block["conflictingSequences"], 1)
+        self.assertEqual([item["stage"] for item in block["recent"]],
+                         ["before-lifecycle", "before-publication", "before-pause", "before-original-intent", "before-follow-up"])
+        self.assertTrue(all(item["kind"] == "s0-entry-delivery" and
+                            item["eventFileTime100ns"] == str(BASE + 10) for item in block["recent"]))
+        self.assertEqual(result["timedWakeRows"], 0)
+        self.assertEqual(result["counts"]["calls"], 0)
+        self.assertFalse(any(result["claims"].values()))
+
+    def test_resume_boundary_stops_reject_wrong_writer_order_and_stage(self):
+        payload = dict(generation=8, receiptFileTime100ns=BASE + 10, laterKernelEntryFileTime100ns=BASE + 11,
+                       mandatoryEvidence=True, detailLogsRequired=False, stage="after-power-journal",
+                       automaticReplay=False, receiptSequence=7)
+        def stop(seq, **values):
+            return row(seq, "power-resume-consumer-superseded", dict(payload, **values))
+        conflict = stop(10)
+        result = self.run_audit(stop(0), stop(1, laterKernelEntryFileTime100ns=BASE + 10),
+            stop(2, stage="before-shared-publication"), stop(3, automaticReplay=0),
+            stop(4, generation=True), stop(5, receiptSequence=0),
+            stop(6, receiptFileTime100ns=str(BASE + 10)), stop(7, laterKernelEntryFileTime100ns=(1 << 64) - 1),
+            stop(8, mandatoryEvidence=1), stop(9, detailLogsRequired=0), conflict,
+            dict(stop(11), writerProcessCreation100ns=str(BASE + 1)),
+            row(10, "unrelated", {}), previous=[conflict])
+        block = result["resumeBoundaryStopDiagnostics"]
+        self.assertEqual((block["invalidRows"], block["otherWriterRows"], block["conflictingSequences"]), (10, 1, 1))
+        self.assertEqual(block["recorded"], 0)
+
+    def test_manual_s0_stop_stages_distinguish_retained_acceptance_and_raw_boundaries(self):
+        details = dict(generation=8, eventFileTime100ns=BASE+2, latestControlEntryFileTime100ns=BASE+3,
+                       originalSleepSequence=4, observedSleepSequence=4,
+                       automaticReplay=False, mandatoryEvidence=True)
+        stages = ("before-manual-commit", "before-intent-retirement", "before-wake-recovery", "before-retry-abort",
+                  "after-retry-abort", "after-classification", "after-modern-wake")
+        event = "s0-user-wake-delivery-superseded"
+        logged_wake = wake(2)
+        rows = [row(seq, event, dict(details, stage=stage)) for seq, stage in enumerate(stages, 5)]
+        history = self.run_audit(logged_wake, *rows, previous=[logged_wake, rows[0]])
+        block = history["resumeBoundaryStopDiagnostics"]
+        self.assertEqual(block["recorded"], len(stages))
+        self.assertEqual([x["stage"] for x in block["recent"]], list(stages))
+        for item in block["recent"][:2]:
+            self.assertEqual(item["earlierAcceptedWake"], "NOT_APPLICABLE_BEFORE_COMMIT")
+            self.assertNotIn("acceptedWakeFact", item)
+        for item in block["recent"][2:]:
+            self.assertEqual(item["kind"], "manual-s0-delivery")
+            self.assertEqual(item["earlierAcceptedWake"], "EXACT_RETAINED")
+            self.assertEqual(item["acceptedWakeFact"], {"member": "sleep-facts.log.previous", "line": 1, "writerSequence": 2})
+            self.assertTrue(item["laterControlEntryObserved"])
+            self.assertFalse(item["nativeSleepSequenceAdvanced"])
+        for entry, sequence in ((0, 0), (BASE+2, 1)):
+            revised = dict(details, stage="before-wake-recovery", latestControlEntryFileTime100ns=entry,
+                           originalSleepSequence=0, observedSleepSequence=sequence)
+            item, = self.run_audit(row(4, event, revised))["resumeBoundaryStopDiagnostics"]["recent"]
+            self.assertFalse(item["laterControlEntryObserved"])
+            self.assertEqual(item["nativeSleepSequenceAdvanced"], bool(sequence))
+            self.assertEqual(item["earlierAcceptedWake"], "NOT_ESTABLISHED")
+        self.assertEqual(history["timedWakeRows"], 1)
+        self.assertEqual(history["counts"]["calls"], 0)
+        self.assertFalse(any(history["claims"].values()))
+
+    def test_manual_s0_stop_cannot_borrow_wrong_late_or_conflicted_acceptance(self):
+        event = "s0-user-wake-delivery-superseded"
+        details = dict(stage="before-retry-abort", generation=8, eventFileTime100ns=BASE+2,
+                       latestControlEntryFileTime100ns=0, originalSleepSequence=0, observedSleepSequence=0,
+                       automaticReplay=False, mandatoryEvidence=True)
+        stop = row(10, event, details)
+        for unrelated in ([wake(1, generation=9)], [wake(1, when=BASE+1)], [wake(11)],
+                          [wake(1, birth=BASE+1)], [wake(1), row(1, "other", {})]):
+            with self.subTest(unrelated=unrelated):
+                item, = self.run_audit(stop, *unrelated)["resumeBoundaryStopDiagnostics"]["recent"]
+                self.assertEqual(item["earlierAcceptedWake"], "NOT_ESTABLISHED")
+                self.assertNotIn("acceptedWakeFact", item)
+        ambiguous, = self.run_audit(wake(1), wake(2), stop)["resumeBoundaryStopDiagnostics"]["recent"]
+        self.assertEqual(ambiguous["earlierAcceptedWake"], "AMBIGUOUS")
+        for change in ({"stage": "after-shared-publication"}, {"generation": True}, {"eventFileTime100ns": 0},
+                       {"latestControlEntryFileTime100ns": -1}, {"originalSleepSequence": 1},
+                       {"automaticReplay": 0}, {"mandatoryEvidence": False}):
+            with self.subTest(change=change):
+                invalid = self.run_audit(row(10, event, details | change))["resumeBoundaryStopDiagnostics"]
+                self.assertEqual(invalid["invalidRows"], 1)
+        for incoming, counter in (([stop, row(10, "other", {})], "conflictingSequences"),
+                                  ([row(0, event, details)], "invalidRows"),
+                                  ([row(10, event, details, pid=21)], "otherWriterRows")):
+            block = self.run_audit(*incoming)["resumeBoundaryStopDiagnostics"]
+            self.assertEqual(block[counter], 1)
+            self.assertEqual(block["recent"], [])
+
+    def test_resume_boundary_stop_recent_is_bounded(self):
+        details = dict(generation=8, receiptFileTime100ns=BASE + 10, laterKernelEntryFileTime100ns=BASE + 11,
+                       mandatoryEvidence=True, detailLogsRequired=False)
+        result = self.run_audit(*(row(n, "resume-classification-superseded", details) for n in range(1, 50)))
+        block = result["resumeBoundaryStopDiagnostics"]
+        self.assertEqual(block["recorded"], 49)
+        self.assertEqual([x["fact"]["writerSequence"] for x in block["recent"]], list(range(18, 50)))
 
 
 if __name__ == "__main__":

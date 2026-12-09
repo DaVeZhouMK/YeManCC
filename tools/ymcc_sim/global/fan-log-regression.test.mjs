@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createFanLogFixture, LOG_EVIDENCE, main, runFanLogRegression, UNAVAILABLE_HANDSHAKE, VirtualClock } from './fan-log-regression.mjs';
 
@@ -44,7 +43,8 @@ test('post-denial 12029 runs the production transport decoder and preserves cont
 
 test('receipt fingerprints the actual unmodified production modules and distinguishes mock from CLR root cause', async () => {
   const value = await baseline();
-  for (const source of ['src/bridge/fanHost.ts', 'src/bridge/fanApi.ts', 'src/bridge/fanDiagnostics.ts', 'tools/fixtures/fan_no_io_host.ts']) {
+  for (const source of ['src/bridge/fanHost.ts', 'src/bridge/fanApi.ts', 'src/bridge/fanDiagnostics.ts',
+    'src/bridge/powerLifecycleState.ts', 'src/bug-report/availability.ts', 'tools/fixtures/fan_no_io_host.ts']) {
     assert(value.sourceInputs.some(row => row.path === source && /^[a-f0-9]{64}$/.test(row.sha256)));
   }
   assert.equal(value.productSourceExecuted, true);
@@ -85,7 +85,9 @@ test('virtual clock does not change process globals or wait in real time', async
 });
 
 test('node entry writes only an explicit caller output and supplies runner-readable evidence', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ymcc-fan-log-regression-'));
+  const temp = path.resolve('G:/YeManCC-Work/Temp');
+  assert.equal(path.relative(temp, fs.realpathSync.native(temp)), '');
+  const dir = fs.mkdtempSync(path.join(temp, 'ymcc-fan-log-regression-'));
   const output = path.join(dir, 'fan-log-result.json');
   t.after(() => { if (fs.existsSync(output)) fs.unlinkSync(output); fs.rmdirSync(dir); });
   const value = await main(['--output', output]);
@@ -94,5 +96,15 @@ test('node entry writes only an explicit caller output and supplies runner-reada
   assert.equal(written.exitCode, value.exitCode);
   assert(written.cases.every(row => row.passed === true));
   assert.deepEqual(fs.readdirSync(dir), ['fan-log-result.json']);
+  const before = fs.readFileSync(output, 'utf8');
+  await assert.rejects(main(['--output', output]), /evidence report already exists/);
+  assert.equal(fs.readFileSync(output, 'utf8'), before);
   await assert.rejects(main(['--output']), /EXPECTED_OPTIONAL_EXPLICIT_OUTPUT/);
+});
+
+test('node entry rejects out-of-workspace and unprepared output before writing', async t => {
+  const writes = t.mock.method(fs, 'writeFileSync', () => { throw new Error('UNEXPECTED_TEST_WRITE'); });
+  await assert.rejects(main(['--output', 'G:/YeManCC-Work-outside/fan-log-result.json']), /evidence output must stay within the workspace/);
+  await assert.rejects(main(['--output', 'G:/YeManCC-Work/Temp/not-created-fan-log-test/fan-log-result.json']), /output directory must already exist/);
+  assert.equal(writes.mock.callCount(), 0);
 });

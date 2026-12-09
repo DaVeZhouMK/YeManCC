@@ -1,7 +1,8 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
+
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 from zipfile import ZipFile
 
 from log_lane_audit import CrossArchiveExportTerminals, audit_zip, link_windows_deadline_wall, windows_report_wall_assessment
@@ -16,7 +17,7 @@ class WindowsQueryCopyConflictTest(unittest.TestCase):
                      status='UNKNOWN', reason='query-not-completed-successfully', reportAvailable=False,
                      queryAttempts=1, timeoutMs=10000,
                      query=dict(ran=True, completion='deadline', elapsedMs=10015, exitCode=1460, win32Error=0))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-windows-query-') as folder:
             paths = [Path(folder) / f'{elapsed}.zip' for elapsed in (10016, 10015)]
             for path, elapsed in zip(paths, (10016, 10015)):
                 with ZipFile(path, 'w') as bundle:

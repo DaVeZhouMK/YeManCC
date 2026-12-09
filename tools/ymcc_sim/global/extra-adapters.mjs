@@ -262,6 +262,7 @@ export function getExtraFactories(_repoRoot,{selectedIds}={}) {
   profiles:['desktop','full'],scope:'behavioral-mock',resultFiles:['fan-log-result.json'],
 
   evidenceInputs:['src/bridge/fanHost/startupConfiguration.ts','src/bridge/fanHost/deployment.ts','src/bridge/fanHost/capabilityAdmission.ts','src/bridge/fanHost.ts','src/bridge/fanApi.ts','src/bridge/fanDiagnostics.ts','src/bridge/fanSessionEvidence.ts','src/bridge/hardwareCoordinator.ts','src/bridge/aiFanMock.ts','src/bridge/fanHostInstallerRepair.ts','src/bridge/fanHostInstallerAsset.json','tools/fixtures/fan_no_io_host.ts',
+   'src/bridge/powerLifecycleState.ts','src/bug-report/availability.ts','tools/fixtures/performance_entry_evidence.mjs',
    'src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json'],
 
  }],
@@ -310,7 +311,7 @@ export function getExtraFactories(_repoRoot,{selectedIds}={}) {
 
 const extraIndexBytes=fs.readFileSync(new URL('./extra-adapter-index.json',import.meta.url));
 // Refresh this raw-byte pin with the source pins; registration-only plans do not load this module.
-if(createHash('sha256').update(extraIndexBytes).digest('hex')!=='dde16a206b5428ab1f01b183d530d8d630db19dea2d7925bcf47afba1e8ad3b3')throw Error('EXTRA_REGISTRATION_INDEX_IDENTITY_CHANGED');
+if(createHash('sha256').update(extraIndexBytes).digest('hex')!=='2bbf4b173048bfc4adee9c667226db3419bb81cf432fa7d74814b3d7ab1e7f74')throw Error('EXTRA_REGISTRATION_INDEX_IDENTITY_CHANGED');
 const extraIndex=JSON.parse(extraIndexBytes);
 export function getExtraAdapters(repoRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..'),{selectedIds,auditReceiptIds}={}){
  // Explicit selections check the selected factory rows live, without using cache or scanning unrelated sources.

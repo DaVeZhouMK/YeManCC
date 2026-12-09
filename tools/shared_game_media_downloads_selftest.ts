@@ -107,7 +107,10 @@ async function publicMediaPowerCases():Promise<void>{
     if(snapshot.notificationPending)void publish({notificationPending:false,publicationRevision:3});
    });
    stop=owner.start();await flush();assert.equal(downloads,1,'one initial public-admitted status read');
-   if(name==='held-recheck'){await owner.refresh();void owner.recheck();await flush();assert.equal(rechecks,1);}
+   if(name==='held-recheck'){
+    await owner.refresh();void owner.recheck();await flush();assert.equal(rechecks,1);
+    assert.deepEqual(calls.find(x=>x.args.recheck)?.args.powerScope,[100,7,1],'repair must carry its original Ready scope');
+   }
    const startupDue=name==='startup-sequence'?[...timers.values()][0]?.at:null;const before=downloads,writes=calls.filter(x=>x.command==='gameMedia.background'&&!x.args.recheck).length;assert.equal(writes,1,'initial already-confirmed configuration replayed at first Ready');
    if(name==='recheck-observer-suspend'){
     const countWrites=()=>calls.filter(x=>x.command==='gameMedia.background'&&!x.args.recheck).length;

@@ -18,7 +18,7 @@ const observer=fs.readFileSync(new URL('../native/steam_ui_mode_observer.h',impo
 assert.equal((main.match(/^static void deckySidebarInitialize\(\)\s*\{/gm)||[]).length,1,'One Decky initialization definition');
 const deckyRange=extractNativeFunction(main,'deckySidebarInitialize'),decky=deckyRange.text;
 const section=(text,begin,end)=>{const start=text.indexOf(begin),finish=text.indexOf(end,start+begin.length);assert(start>=0&&finish>start&&text.indexOf(begin,start+1)<0&&text.indexOf(end,finish+1)<0,'Unique complete source section '+begin);return text.slice(start,finish);};
-const admission=section(decky,'config.launchAdmission=','config.connectionHealth=');
+const admission=section(decky,'config.launchAdmission=','config.scopedConnectionHealth=');
 const sharedSnapshot='const auto state = g_steamModeObserver.snapshot(session, &modeCacheMiss);';
 const renewal=admission.match(/\bif\s*\(force\s*&&\s*!g_steamModeObserver[.]requestAdmissionRefresh\(session,\s*ymcc::deckysession::admissionReadSatisfied\)\)\s*freshRead[.]reset\(\);/);
 const sharedRenewal=!!renewal&&admission.indexOf(sharedSnapshot)>renewal.index;
@@ -44,7 +44,7 @@ check('Shared reads come from handle waits and only coalesced demand',observer.i
 check('An old session or event during IO invalidates delivery',observer.includes('generation != generation_ || !(session == session_) || !demand()'));
 check('The successful explicit switch requests a read without relying on window events',main.includes('const auto result = ymcc::steamui::set')&&main.includes('g_steamModeObserver.requestRefresh(g_steamSettingsObserver.sessionSnapshot());'));
 check('Only a newly armed deadline signals the worker',observer.includes('if (newlyArmed && wake_) SetEvent(wake_)'));
-const uiRead=main.slice(main.indexOf('    ipc_on("steam.uiState",'),main.indexOf('    ipc_on("steam.uiMode.set",'));
+const uiRead=main.slice(main.indexOf('    ipc_on("steam.uiState",'),main.indexOf('    ipc_on_manual_steam("steam.ui.showBigPicture",'));
 check('Automatic frontend consumes the shared pending/known result before any direct CDP fallback',uiRead.includes('if (!args.value("force", false))')&&uiRead.includes('g_steamModeObserver.passiveSnapshot(g_steamSettingsObserver.sessionSnapshot(), &power)')&&uiRead.indexOf('if (shared.is_object()) return ownerCurrent()?shared:cancelled()')<uiRead.indexOf('return ymcc::steamui::read('));
 check('Manual refresh retains the verified direct reader',uiRead.includes('return ymcc::steamui::read(g_steamSettingsObserver, args.value("force", false),ownerCurrent)')&&uiRead.includes('captureSharedPowerLifecycle(power)')&&uiRead.includes('sharedPowerLifecycleCurrent(power)'));
 const settled=changed.slice(changed.indexOf('modeObserver.settled ='),changed.indexOf('modeObserver.stableBigPicture ='));

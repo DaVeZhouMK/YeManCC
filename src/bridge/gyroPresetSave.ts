@@ -15,14 +15,16 @@ function retainsPatchBase(patch: unknown, before: unknown, now: unknown): boolea
  * identical global owner. Unknown writes, protected starts and per-game edits
  * retain their normal rejection; no retry crosses a game/profile boundary.
  */
-export async function saveGyroEditorPatch(editor:GameInputEditor,patch:Record<string,any>,isCurrent:()=>boolean,port:SavePort={read:readGameInputEditor,save:saveGameInputEditor}):Promise<{editor:GameInputEditor;result:SettingsCasResult}>{
+export async function saveGyroEditorPatch(editor:GameInputEditor,patch:Record<string,any>,isCurrent:()=>boolean,port:SavePort={read:readGameInputEditor,save:saveGameInputEditor},permit?:Parameters<SavePort['save']>[3]):Promise<{editor:GameInputEditor;result:SettingsCasResult}>{
+ const currentScope=()=>isCurrent()&&(!permit||permit.current());
+ if(!currentScope())throw new Error('当前编辑对象已变化，请重新调整');
  let current=editor;
- let result=await port.save(current,patch,isCurrent);
- if(result.ok===false&&result.reason==='revision-conflict'&&!editor.profile&&isCurrent()){
+ let result=await port.save(current,patch,currentScope,permit);
+ if(result.ok===false&&result.reason==='revision-conflict'&&!editor.profile&&currentScope()){
   const next=await port.read();
-  if(!sameOwner(editor,next)||!isCurrent())throw new Error('当前编辑对象已变化，请重新调整');
+  if(!sameOwner(editor,next)||!currentScope())throw new Error('当前编辑对象已变化，请重新调整');
   if (!retainsPatchBase(patch, editor.input, next.input)) throw new Error('陀螺仪配置已被其他操作更改，请重新进入页面后调整');
-  current=next;result=await port.save(current,patch,isCurrent);
+  current=next;result=await port.save(current,patch,currentScope,permit);
  }
  if (result.ok === false && result.reason === 'revision-conflict' && !retainsPatchBase(patch, editor.input, result.value))
   throw new Error('陀螺仪配置已被其他操作更改，请重新进入页面后调整');

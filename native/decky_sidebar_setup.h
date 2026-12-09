@@ -126,7 +126,9 @@ inline std::string migrateLegacyManagedReceipt(const std::filesystem::path& home
     if(!MoveFileExW(legacy.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH))return "resource-receipt-migration-failed";
     return {};
 }
-inline std::string inspectManagedPackage(const std::filesystem::path& home,const Digest& digest,Json& result,const std::filesystem::path& bundledManifest={},bool* managedContractValidated=nullptr,std::optional<Json>* inspectedContract=nullptr) {
+inline std::string inspectManagedPackage(const std::filesystem::path& home,const Digest& digest,Json& result,const std::filesystem::path& bundledManifest={},bool* managedContractValidated=nullptr,std::optional<Json>* inspectedContract=nullptr,
+                                        const std::function<bool()>& readCurrent={}) {
+    if(readCurrent&&!readCurrent())return "environment-power-expired";
     // Disengaged means inspection never reached the contract. An engaged null
     // means it was absent or refused; neither authorizes cache maintenance.
     if(inspectedContract)inspectedContract->emplace();
@@ -136,6 +138,7 @@ inline std::string inspectManagedPackage(const std::filesystem::path& home,const
     const auto& contract=inspectedContract?inspectedContract->emplace(std::move(manifest)):manifest;
     try{
         for(const auto& entry:contract.at("files")){
+            if(readCurrent&&!readCurrent())return "environment-power-expired";
             const auto name=entry.at("path").get<std::string>();
             const auto target=home/ymcc::deckyresources::utf8Path(name);
             if(!safeManagedPath(target))return "resource-unsafe-path";
@@ -149,7 +152,8 @@ inline std::string inspectManagedPackage(const std::filesystem::path& home,const
 inline constexpr std::array<const char*,3> inspectSteps={"loader-digest","plugin-package","steam-debug-marker"};
 struct NoInspectNote { constexpr void operator()(const char*) const noexcept {} };
 template<class Note=NoInspectNote>
-inline Json inspect(const std::filesystem::path& steam, const std::filesystem::path& home, const Digest& digest,const std::filesystem::path& bundledManifest={},const Note& note={},bool* managedContractValidated=nullptr,std::optional<Json>* inspectedContract=nullptr) {
+inline Json inspect(const std::filesystem::path& steam, const std::filesystem::path& home, const Digest& digest,const std::filesystem::path& bundledManifest={},const Note& note={},bool* managedContractValidated=nullptr,std::optional<Json>* inspectedContract=nullptr,
+                    const std::function<bool()>& readCurrent={}) {
     if(managedContractValidated)*managedContractValidated=false;
     if(inspectedContract)inspectedContract->reset();
     Json result={{"ready",false},{"bundled",true},{"pythonRequired",false},{"nodeRequired",false},{"createdSteamDebugMarker",false},{"reason","steam-not-installed"}};
@@ -158,15 +162,22 @@ inline Json inspect(const std::filesystem::path& steam, const std::filesystem::p
     result["resourceDirectory"]=pathText(home);
     result["loaderPath"]=pathText(home/L"PluginLoader_noconsole.exe");
     result["pluginPath"]=pathText(home/L"plugins"/L"ymcc-sidebar");
+    const auto canRead=[&]{if(!readCurrent||readCurrent())return true;result["reason"]="environment-power-expired";return false;};
     try {
+        if(!canRead())return result;
         if(steam.empty() || !std::filesystem::is_regular_file(steam/L"steam.exe"))return result;
         const auto loader=home/L"PluginLoader_noconsole.exe";
-        for(const auto* name:managedFiles)if(!safeManagedPath(home/name)){result["reason"]="resource-unsafe-path";return result;}
+        for(const auto* name:managedFiles){
+            if(!canRead())return result;
+            if(!safeManagedPath(home/name)){result["reason"]="resource-unsafe-path";return result;}
+        }
+        if(!canRead())return result;
         std::error_code ec;
         if(!std::filesystem::is_regular_file(loader,ec)){result["reason"]="resource-missing";result["missingPath"]=pathText(loader);result["error"]=ec.value();return result;}
         // Reuse the existing one-time resource digest. This is the checked file,
         // not a claim that the mapped child image was atomically hashed later.
         note(inspectSteps[0]);
+        if(!canRead())return result;
         const auto observed=digest(loader.wstring());
         result["loaderObservedSha256"]=observed;
         result["loaderHashMatched"]=observed==loaderSha;
@@ -176,12 +187,16 @@ inline Json inspect(const std::filesystem::path& steam, const std::filesystem::p
         result["loaderConsumerContract"]=ymcc::deckyidentity::consumerContract;
         result["loaderModified"]=ymcc::deckyidentity::modified;
         note(inspectSteps[1]);
-        for(const auto& name:{L"plugin.json",L"dist\\index.js"}) if(!std::filesystem::is_regular_file(home/L"plugins"/L"ymcc-sidebar"/name)){
-            result["reason"]="plugin-missing";result["missingPath"]=pathText(home/L"plugins"/L"ymcc-sidebar"/name);return result;
+        for(const auto& name:{L"plugin.json",L"dist\\index.js"}){
+            if(!canRead())return result;
+            if(!std::filesystem::is_regular_file(home/L"plugins"/L"ymcc-sidebar"/name)){
+                result["reason"]="plugin-missing";result["missingPath"]=pathText(home/L"plugins"/L"ymcc-sidebar"/name);return result;
+            }
         }
-        const auto packageReason=inspectManagedPackage(home,digest,result,bundledManifest,managedContractValidated,inspectedContract);
+        const auto packageReason=inspectManagedPackage(home,digest,result,bundledManifest,managedContractValidated,inspectedContract,readCurrent);
         if(!packageReason.empty()){result["reason"]=packageReason;return result;}
         note(inspectSteps[2]);
+        if(!canRead())return result;
         const auto marker=steam/L".cef-enable-remote-debugging";
         const DWORD attributes=GetFileAttributesW(marker.c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES){

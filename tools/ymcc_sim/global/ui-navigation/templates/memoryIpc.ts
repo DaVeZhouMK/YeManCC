@@ -14,7 +14,7 @@ function customTouchRead():CustomTouchState{return {ok:true,scope:'global',confi
 (window as any).__customTouchMemory=customTouchMemory;
 // Opt-in single-owner window-width boundary; all other scenes retain browser mode.
 const nativeWidthSeed=new URLSearchParams(location.search).get('nativeWidth')==='1';
-export const isNativeRuntime=nativeWidthSeed;
+export const isNativeRuntime=nativeWidthSeed || new URLSearchParams(location.search).has('controllerPower');
 const widthHoldSeed=new URLSearchParams(location.search).get('widthHold');
 let heldWidthReply:(()=>void)|undefined;
 const editorWidthFixture={owner:'',events:[] as {owner:string;enabled:boolean;ok:boolean}[],waiting:false,holdConsumed:false,releaseReply(){heldWidthReply?.();heldWidthReply=undefined;}};
@@ -28,7 +28,7 @@ export function setGyroTelemetryInterest(consumer:object,interested:boolean):voi
  const after=gyroTelemetryConsumers.size>0;
  if(before!==after)emitNativeEvent('gyro.telemetry.interest',{interested:after});
 }
-const gyroPresetFixture={armed:false,conflictNext:false,conflictSwitch:null as null|'virtualPadLink',holdNext:false,pending:false,writes:[] as any[],releases:[] as (()=>void)[],last:null as any,release(){this.releases.shift()?.();}};
+const gyroPresetFixture={armed:false,conflictNext:false,conflictSwitch:null as null|'virtualPadLink',holdNext:false,holdAfterCommit:false,pending:false,writes:[] as any[],clears:[] as any[],releases:[] as (()=>void)[],last:null as any,release(){this.releases.shift()?.();}};
 (window as any).__gyroPresetFixture=gyroPresetFixture;
 const gyroCommandFixture={armed:false,holdNext:false,release:null as null|(()=>void),calls:[] as string[],
   responses:{} as Record<string,any>};
@@ -184,7 +184,8 @@ export function on(event:string,cb:Function){
  if(replay){const original=cb;handlers.get(event)!.delete(cb);cb=(data:any)=>{supersede();original(data)};handlers.get(event)!.add(cb);}
  return()=>{active=false;handlers.get(event)?.delete(cb)};
 }
-export function emitNativeEvent(event:string,data:any={}){if(event==='gamepad.state')lastGamepadState=data;if(event==='input.shortcutRuntime'&&virtualStartFixture)virtualStartShortcutRuntime=data;for(const cb of handlers.get(event)||[])cb(data);}
+let shortcutRecordingSession='';
+export function emitNativeEvent(event:string,data:any={}){if(event==='gamepad.state')lastGamepadState=data;if(event==='input.shortcutRuntime'&&virtualStartFixture)virtualStartShortcutRuntime=data;if(event.startsWith('shortcut.recording.'))data={session:shortcutRecordingSession,...data};for(const cb of handlers.get(event)||[])cb(data);}
 export class IpcRemoteError extends Error {}
 export class IpcPostError extends Error {}
 const updateCacheFixture={clears:0,hold:false,release:null as null|(()=>void),next:{ok:true,busy:false,bytesFreed:4096,message:'更新缓存已清理'}};
@@ -780,9 +781,17 @@ export async function invoke(cmd:string,args:any={}){
    const submitted=JSON.parse(args.content), baseline=args.baseline.input.ownership;
    const fields=Object.keys(submitted.input.ownership).filter(key=>submitted.input.ownership[key]!==baseline[key]);
    ownership.attempts.push(fields);
+   ownership.permits?.push([args.powerScope, args.powerPublicationRevision]);
    const reply=ownership.hold?await new Promise<any>(resolve=>{
-    ownership.hold=false;ownership.release=(result:any)=>{delete ownership.release;resolve(result);};
+    ownership.hold=false;
+    ownership.commitBeforeReceipt=()=>{
+     if(JSON.parse(files.get(args.path)!).input.revision!==args.expectedInputRevision)throw new Error('Unexpected fixture conflict');
+     files.set(args.path,args.content);stamp++;ownership.commits++;ownership.document=structuredClone(submitted);
+     ownership.committedBeforeReceipt=true;
+    };
+    ownership.release=(result:any)=>{delete ownership.release;delete ownership.commitBeforeReceipt;resolve(result);};
    }):null;
+   if(ownership.committedBeforeReceipt)return {ok:true,content:JSON.stringify(ownership.document)};
    const current=JSON.parse(files.get(args.path)!);
    if(reply?.peer){
     Object.assign(current.input.ownership,reply.peer);current.input.revision++;
@@ -878,8 +887,11 @@ export async function invoke(cmd:string,args:any={}){
     gyroPresetFixture.writes.push({kind:'conflict',expected:args.expectedInputRevision,actual:current.input.revision});
     return {ok:false,reason:'revision-conflict',content:JSON.stringify(current)};
    }
-   if(gyroPresetFixture.holdNext){gyroPresetFixture.holdNext=false;gyroPresetFixture.pending=true;await new Promise<void>(resolve=>gyroPresetFixture.releases.push(()=>{gyroPresetFixture.pending=false;resolve();}));}
-   files.set(args.path,args.content);stamp++;gyroPresetFixture.last=structuredClone(next);gyroPresetFixture.writes.push({kind:'committed',revision:next.input.revision,preset:next.input.gyroMotion?.preset});return {ok:true,content:args.content};
+   const hold=async()=>{gyroPresetFixture.pending=true;await new Promise<void>(resolve=>gyroPresetFixture.releases.push(()=>{gyroPresetFixture.pending=false;resolve();}));};
+   if(gyroPresetFixture.holdNext){gyroPresetFixture.holdNext=false;await hold();}
+   files.set(args.path,args.content);stamp++;gyroPresetFixture.last=structuredClone(next);gyroPresetFixture.writes.push({kind:'committed',revision:next.input.revision,preset:next.input.gyroMotion?.preset,scope:args.powerScope,publication:args.powerPublicationRevision});
+   if(gyroPresetFixture.holdAfterCommit){gyroPresetFixture.holdAfterCommit=false;await hold();}
+   return {ok:true,content:args.content};
   }
   if(virtualStartFixture?.armed){
    const next=JSON.parse(args.content),current=virtualStartFixture.read();
@@ -934,6 +946,7 @@ export async function invoke(cmd:string,args:any={}){
   if(args.path===shortcutSettingsPath)emitNativeEvent('input.shortcutRuntime',shortcutRuntimeFromMemory());
   return {ok:true,content:args.content};
  }
+ if(cmd==='input.shortcutRuntime.clear'&&gyroPresetFixture.armed){gyroPresetFixture.clears.push(args);return true;}
  if(cmd==='input.shortcutRuntime.clear'&&virtualStartFixture?.armed){
   const reply=virtualStartFixture.beginReply(cmd,args);
   // Capture this reply before holding it, so a late old protection payload can
@@ -1296,7 +1309,15 @@ export async function invoke(cmd:string,args:any={}){
   }
  }
  if(cmd.includes('gamepad.state'))return getLastGamepadState();
- if(cmd==='shortcut.recording.set')return {active:args.active===true,reason:'simulator'};
+ if(cmd==='shortcut.recording.set'){
+  const session=typeof args.session==='string'?args.session:'';
+  const active=args.active===true;
+  if(!session||(active?!!shortcutRecordingSession:session!==shortcutRecordingSession))return {active:false,reason:'recording-session-mismatch'};
+  shortcutRecordingSession=active?session:'';
+  return {active,session,reason:'simulator'};
+ }
+ if(cmd==='shortcut.recording.get')return shortcutRecordingSession&&args.session===shortcutRecordingSession
+  ?{active:true,session:shortcutRecordingSession,reason:'current'}:{active:false,reason:'recording-session-mismatch'};
  // Explicit read-only status port; ordinary scenes keep unknown capability facts.
  if(cmd==='oem.keys.status')return structuredClone(fixture()?.oemInputUsage??null);
  if(cmd==='oem.keys.get'&&new URLSearchParams(location.search).get('radialRecorder')==='1')return {familyId:'simulator',supported:true,keys:[{keyId:'back1',label:'背键 1',backIndex:1,triggerCapability:'full',captureImplemented:true}]};

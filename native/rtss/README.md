@@ -18,13 +18,14 @@ RTSS 实际安装路径由进程路径、标准目录和卸载注册表探测，
 
 1. **启动 YMCC**：主窗口 renderer 在 `app.powerControlDir()` 解析完成后，后台调用 `ensureRtssOverlayInstalled()`。未安装 RTSS 则跳过；实际复制/权限/配置失败写入调试日志 `rtss.startup-install`，不阻塞主界面。
 2. **开启监控或切换模板**：仍调用 `rtss.prepareOverlay`，可修复 YMCC 启动后被删除的文件。与模板、FPS、缩放配置共用串行队列。
-3. **开机脚本启动 RTSS**：`PowerControl\RTSS-start.ps1` 在启动 RTSS **之前**复制缺失的桥、更新不同版本的桥、补齐模板、启用插件；RTSS 已运行时不更新已存在的 DLL，也不重启。原子更新受文件锁/权限阻挡时保留旧文件，更新延后，不强制卸载。
+3. **正常启动与开机启动 RTSS**：YMCC 的常规启动与计划任务 `YeManCC.exe --rtss-logon` 共用 Native 启动器。确认选定的 RTSS 未运行后，以当前 YMCC 程序目录为准更新 DLL，校验复制结果、Native 锚点和两项插件启用配置，再启动 RTSS。兼容入口 `PowerControl\RTSS-start.ps1` 同样先检查宿主、更新并验证插件；`-InstallOnly` 不启动任何 RTSS 实例。
+4. **独立安装器**：以同一个 `YeManCC.zip` 内的桥为准，不从 RTSS 依赖树安装旧 YMCC 桥或其它机器的信任锚点。RTSS 与其辅助进程仍运行或退出无法确认时，保留当前 RTSS 目录，完成 YMCC 更新并提示待处理；不强制结束 RTSS。
 
 实际安装由 `native\rtss_client.h` 的 `nativeRtssPrepareOverlay()` 执行：
 
 - 从 YMCC 程序目录原始 DLL 复制，使用临时文件加原子替换。
 - **已加载且协议兼容的桥优先使用**：对路径匹配的 RTSS 检查 200ms 有界 Ping 和 scoped V2 能力。兼容时不替换 DLL、不重写插件启用项；若同一插件目录缺少正确的 `YMCCOverlayBridge.native`，按部署权限原子补齐 YMCC 实际程序路径。同一锚点不反复写入。旧桥不接受新的实时操作，DLL 维护等到 RTSS 下次正常启动。
-- RTSS 未加载桥时才安装/更新 DLL；相同内容不重复替换，不会强制卸载正在使用的插件。
+- 只有确认 RTSS 进程已退出才安装/更新 DLL；桥窗口未出现不代表 RTSS 已退出。相同内容不重复替换。
 - 真正安装失败返回错误码和目标路径；桥不响应或协议不兼容有独立错误，不会当成文件占用。
 - 为四种布局补齐缺失的 `.ovl`，不覆盖已存在的用户编辑模板。
 - 通过 INI API 写入 `Profiles\Config` 的 `[Plugins]`：
@@ -35,13 +36,15 @@ RTSS 实际安装路径由进程路径、标准目录和卸载注册表探测，
 
 ## 加载与安全边界
 
-复制文件和启用配置 **不等于** 已运行的 RTSS 进程加载了桥。RTSS 已启动后才首次安装的插件，会等待 RTSS 下一次正常启动；不能通过注入 DLL、合成热键或强制重启游戏/RTSS 来绕过。
+复制文件和启用配置 **不等于** 已运行的 RTSS 进程加载了桥。兼容旧桥可继续工作，但不视为已更新；升级前先退出游戏，再从托盘菜单退出 RTSS（关闭主窗口不算退出）。更新后在 YMCC 的 RTSS 页把「RTSS」开关打开即可，使用自定义监控时也不需要切换输出方式。不要先从托盘重新打开旧 RTSS 再点应用。不能通过注入 DLL、合成热键或强制重启游戏/RTSS 来绕过。
+
+上次更新中断或回滚只要留下旧副本，下一次由 YMCC 冷启动 RTSS 时就会重新比较并修复。若目录权限、文件锁或校验仍有问题，保留未被替换的旧文件并拒绝用它发起冷启动；解除问题后重试。不需要重新设置帧率、OSD 或模板。
 
 RTSS 进程存在而模板桥仍未出现时，只在本次显式切换中等待最多约 4 秒，等桥就绪后才发送一次 Load；这用于覆盖 OverlayEditor 启动采集慢于进程出现的时序。单次桥通信最多等待 200ms，完整加载确认另有约 4 秒上限；前端本次 Load IPC 为 10 秒，覆盖准备与加载两个阶段。失败/超时释放 UI busy 状态并恢复串行队列，不自动重发 Load，不增加常驻轮询。超时表示结果未确认，不宣称切换成功。
 
 模板桥仅在自己的隐藏窗口上用 ChangeWindowMessageFilterEx 开放 WM_COPYDATA，使普通权限 YMCC 可以连接管理员 RTSS；消息长度、版本、命令和四个内置模板白名单继续严格校验，其他窗口不受影响。旧桥遇到 Win32 5 时返回 RTSS_BRIDGE_ACCESS_DENIED，明确区分权限阻断和插件未加载。已运行的旧 DLL 不热替换，更新会在 RTSS 下次正常启动后生效。
 
-YMCC 启动 RTSS 时将已经解析的目录通过 -RtssDirectory 传给既有启动脚本，避免多份 RTSS 安装之间的二次发现不一致。
+YMCC Native 直接使用已解析的 RTSS 目录；手工运行兼容脚本时也可用 `-RtssDirectory` 明确指定同一目录。
 
 模板切换通过 RTSS 中的桥调用官方 `PostOverlayMessage("Load", "", layout)`，在插件自身 FIFO 边界后尝试保存 Layout；模板切换本身不重启 YMCC/RTSS。V2 请求由 Native 在原 IPC 入队许可下绑定同会话的目标 RTSS 进程，桥按固定的安装锚点验证实际 Native 进程的同用户、文件身份，并向已有共享电源管道做一次有界导入。此后在阴影、模板、OSD SDK 和配置写入前查同一个不可复活的撤权事件，不再做管道等待。无权的 V1 写操作不会执行。
 

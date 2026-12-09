@@ -227,13 +227,30 @@ struct Dependencies {
     std::function<std::shared_ptr<steamcommand::Reservation>(const steamsession::Session&,Origin)> reserveOperation;
     std::function<bool(const steamsession::Session&)> cleanupAlreadySpent; // Private child; a negative-only shortcut.
 };
+inline Json manualPowerExpired(){
+    return {{"ok",false},{"reason","decky-repair-power-expired"},{"mutated",false},{"requestDispatched",false}};
+}
+inline Json retireManualPowerReceipt(const Json& result){
+    // Absence of dispatch evidence is not evidence of a no-op. No refund or replay.
+    if(result.is_object()&&result.contains("ok")&&result["ok"]==false&&
+        result.contains("mutated")&&result["mutated"]==false&&
+        result.contains("requestDispatched")&&result["requestDispatched"]==false&&
+        (!result.contains("uncertain")||result["uncertain"]==false))return manualPowerExpired();
+    return {{"ok",false},{"reason","decky-repair-result-unconfirmed"},{"mutated",true},{"uncertain",true}};
+}
 class ManualRepair {
     AttemptBudget budget_;
 public:
-    Json request(const Json& args,const Dependencies& deps,Origin origin=Origin::Manual){
+    Json request(const Json& args,const Dependencies& deps,Origin origin=Origin::Manual,
+                 const std::function<bool()>& manualPowerCurrent={}){
+        const auto stillPowered=[&]() noexcept {
+            try{return origin!=Origin::Manual||!manualPowerCurrent||manualPowerCurrent();}
+            catch(...){return false;}
+        };
         bool cleanupNotStarted=true;
         const auto refuse=[&](const std::string& reason){
             Json result={{"ok",false},{"reason",reason},{"mutated",false}};
+            if(origin==Origin::Manual)result["requestDispatched"]=false;
             // Only our exact pre-child/pre-reservation control flow can certify
             // this no-op. A failing reservation may already have persisted data.
             if((origin==Origin::FinalCleanup||origin==Origin::ReopenBigPicture)&&cleanupNotStarted)result["cleanupNotStarted"]=true;
@@ -241,6 +258,7 @@ public:
         };
         bool dispatchEntered=false;
         try{
+            if(!stillPowered())return manualPowerExpired();
             if(deps.isolated||deps.exiting())return refuse("isolated-or-exiting");
             // Rebuilding Steam UI can show Big Picture even without a mode/start command.
             // Automatic recovery must use transport rebinds, never this UI refresh.
@@ -252,6 +270,7 @@ public:
             const auto manualEpoch=origin==Origin::Manual&&deps.manualGeneration?deps.manualGeneration():0;
             if(!requestMatches(args,session,deps.runtime(),origin))return refuse("decky-repair-state-changed");
             const bool cleanup=origin==Origin::FinalCleanup||origin==Origin::ReopenBigPicture;
+            if(!stillPowered())return manualPowerExpired();
             std::shared_ptr<steamcommand::Reservation> operation;
             if(deps.reserveOperation){
                 operation=deps.reserveOperation(session,origin);
@@ -283,11 +302,14 @@ public:
                     result.contains("cleanupNotStarted")&&result["cleanupNotStarted"]==true;
                 return result;
             }
+            if(!stillPowered())return manualPowerExpired();
             const auto installed=deps.installed();
+            if(!stillPowered())return manualPowerExpired();
             if(cleanup&&(!deps.cleanupAllowed||!deps.cleanupAllowed(session)||!deps.reserveCleanup||!deps.freshMode||
                 (origin==Origin::ReopenBigPicture&&!deps.reopenBigPicture)))
                 return refuse("decky-cleanup-not-admitted");
             const auto mode=origin!=Origin::Automatic&&deps.freshMode?deps.freshMode(session):deps.mode(session);
+            if(!stillPowered())return manualPowerExpired();
             // Only this pre-reservation refusal can safely leave final cleanup
             // available. No dispatched/uncertain result carries this authority.
             if(cleanup&&!cleanupAccountConfirmed(session,mode))return Json{{"ok",false},{"mutated",false},
@@ -321,14 +343,17 @@ public:
                     return refuse("decky-cleanup-budget-unavailable");
                 }
             }
-            const auto failure=deps.preflight();if(!failure.empty())return refuse(failure);
+            if(!stillPowered())return manualPowerExpired();
+            const auto failure=deps.preflight();
+            if(!stillPowered())return manualPowerExpired();
+            if(!failure.empty())return refuse(failure);
             if(!budget_.reserve(session,deps.now(),origin))return refuse("decky-repair-wait");
             struct Finish{AttemptBudget& budget;~Finish(){budget.finish();}}finish{budget_};
-            const auto current=[&]{return !deps.exiting()&&(!deps.powerGeneration||deps.powerGeneration()==power)&&
+            const auto current=[&]{return stillPowered()&&!deps.exiting()&&(!deps.powerGeneration||deps.powerGeneration()==power)&&
                     deps.session()==session&&requestMatches(args,session,deps.runtime(),origin);};
             bool admitted=false;
             const auto admit=[&]{
-                if(!current()||deps.installed()!=installed||!deps.preflight().empty())return false;
+                if(!current()||deps.installed()!=installed||!stillPowered()||!deps.preflight().empty()||!stillPowered())return false;
                 if(!deps.consent(session))return false;
                 admitted=current();return admitted; // OFF during consent/IO cannot be admitted from the old revision.
             };
@@ -341,12 +366,14 @@ public:
             }
             // Once transport is entered an exception may follow a real refresh.
             // Keep the reservation spent and report uncertainty, never no-op.
+            if(!stillPowered())return manualPowerExpired();
             dispatchEntered=true;
             Json result;
             if(origin==Origin::ReopenBigPicture){
                 if(!admit())return refuse("decky-cleanup-state-changed");
                 result=deps.reopenBigPicture(current); // Hash/preflight once, not on every bounded mode wait.
             }else result=deps.dispatch(session,action,admit);
+            if(!stillPowered())return retireManualPowerReceipt(result);
             // Report the already validated pre-action read, not later reopen
             // readbacks. This fact does not grant or veto recovery.
             if(cleanup&&admitted&&result.is_object())try{
@@ -357,12 +384,13 @@ public:
             }catch(...){} // Best-effort diagnostics must not change the action receipt.
             if(origin==Origin::Manual&&admitted&&deps.manualDispatched&&result.value("ok",false)&&
                result.value("requestDispatched",false)&&result.value("mutated",false)&&!result.value("uncertain",false)&&
-               !deps.exiting()&&(!deps.powerGeneration||deps.powerGeneration()==power)&&deps.session()==session){
+               !deps.exiting()&&(!deps.powerGeneration||deps.powerGeneration()==power)&&deps.session()==session&&stillPowered()){
                 try{deps.manualDispatched(session,mode,power,manualEpoch);}catch(...){/* Provenance failure cannot alter the actual operation result. */}
             }
-            return result;
+            return stillPowered()?result:retireManualPowerReceipt(result);
         }catch(...){
             if(dispatchEntered)return Json{{"ok",false},{"reason","decky-repair-result-unconfirmed"},{"mutated",true},{"uncertain",true}};
+            if(!stillPowered())return manualPowerExpired();
             return refuse("decky-repair-unavailable");
         }
     }

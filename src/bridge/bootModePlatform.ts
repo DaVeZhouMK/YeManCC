@@ -51,7 +51,8 @@ export async function readBootDisplay() {
         const raw = await registry.read('HKLM', brightnessPath, power === 'ac' ? 'ACSettingIndex' : 'DCSettingIndex').catch(() => null);
         brightness = brightnessValue(raw);
     }
-    return { brightness, resolution: current ? `${current.width}x${current.height}` : 'native', hz: current ? String(current.refresh) : 'native' };
+    if (!modes.powerCurrent()) throw Error('电源状态已变化，未确认开机画面模式');
+    return { brightness, resolution: current ? `${current.width}x${current.height}` : 'native', hz: current ? String(current.refresh) : 'native', powerCurrent: modes.powerCurrent };
 }
 export async function applyBootBrightness(percent: number,options:BootPreferenceWrite={}): Promise<{ saved: boolean; applied: boolean; reason?: string }> {
     if (!Number.isFinite(percent) || percent < 0 || percent > 100)

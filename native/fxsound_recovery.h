@@ -95,14 +95,19 @@ inline std::vector<std::wstring> savedOutputs() {
 class WindowsPort {
     IMMDeviceEnumerator* enumerator_;
     const std::atomic<bool>& enabled_;
+    std::function<bool()> allowed_;
 public:
-    WindowsPort(IMMDeviceEnumerator* enumerator, const std::atomic<bool>& enabled) : enumerator_(enumerator), enabled_(enabled) {}
+    WindowsPort(IMMDeviceEnumerator* enumerator, const std::atomic<bool>& enabled, std::function<bool()> allowed = {})
+        : enumerator_(enumerator), enabled_(enabled), allowed_(std::move(allowed)) {}
     Snapshot read(std::optional<ProcessState> observedProcess = std::nullopt) const {
         Snapshot s;
+        if(allowed_&&!allowed_())return {};
         ComPtr<IMMDeviceCollection> list;
         if (FAILED(enumerator_->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &list))) return s;
+        if(allowed_&&!allowed_())return {};
         UINT count = 0; if (FAILED(list->GetCount(&count))) return s;
         for (UINT i = 0; i < count; ++i) {
+            if(allowed_&&!allowed_())return {};
             ComPtr<IMMDevice> endpoint; ComPtr<IPropertyStore> store;
             if (FAILED(list->Item(i, &endpoint)) || FAILED(endpoint->OpenPropertyStore(STGM_READ, &store))) return s;
             LPWSTR id = nullptr; if (FAILED(endpoint->GetId(&id))) return s;
@@ -122,6 +127,7 @@ public:
             s.devices.push_back(std::move(d));
         }
         for (unsigned role = 0; role < 3; ++role) {
+            if(allowed_&&!allowed_())return {};
             ComPtr<IMMDevice> endpoint;
             const auto hr = enumerator_->GetDefaultAudioEndpoint(eRender, static_cast<ERole>(role), &endpoint);
             if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) continue;
@@ -129,8 +135,11 @@ public:
             LPWSTR id = nullptr; if (FAILED(endpoint->GetId(&id))) return s;
             s.defaults[role] = id; CoTaskMemFree(id);
         }
+        if(allowed_&&!allowed_())return {};
         s.preferred = savedOutputs();
+        if(allowed_&&!allowed_())return {};
         s.process = s.hasFxDefault() ? (observedProcess ? *observedProcess : processState()) : ProcessState::unknown;
+        if(allowed_&&!allowed_())return {};
         s.valid = true; return s;
     }
     SetResult setDefault(unsigned role, const std::wstring& source, const std::wstring& target) const {
@@ -139,8 +148,9 @@ public:
         if (FAILED(hr)) return {false, hr};
         const auto current = read();
         const auto* output = current.find(target);
-        if (!enabled_.load() || !current.valid || current.process != ProcessState::stopped ||
-            !current.isFx(role) || current.defaults[role] != source || !output || !output->usable || output->fx)
+        if (!current.valid || current.process != ProcessState::stopped ||
+            !current.isFx(role) || current.defaults[role] != source || !output || !output->usable || output->fx ||
+            (allowed_ && !allowed_()) || !enabled_.load())
             return {false, HRESULT_FROM_WIN32(ERROR_CANCELLED)};
         const auto result = policy->SetDefaultEndpoint(target.c_str(), static_cast<ERole>(role));
         if (FAILED(result)) return {false, result};
@@ -159,18 +169,21 @@ class Service {
     HANDLE wake_ = nullptr;
     std::thread worker_;
     std::function<void(const Attempt&)> report_;
-    void run() {
+    void run(const std::function<bool()>& powerCurrent, HANDLE revoked) {
+        const auto current = [&]{return enabled_.load() && !stopping_.load() && powerCurrent();};
+        if (!current()) return;
         const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) { report_({0, L"", L"", false, initialized}); return; }
-        {
+        if (current()) {
             ComPtr<IMMDeviceEnumerator> enumerator;
             const auto hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator));
             if (FAILED(hr)) report_({0, L"", L"", false, hr});
             else {
-                WindowsPort port(enumerator.Get(), enabled_); Recovery recovery;
-                while (!stopping_.load() && !recovery.finished) {
-                    for (const auto& result : recovery.step(port, GetTickCount64(), enabled_.load())) report_(result);
-                    if (!recovery.finished) WaitForSingleObject(wake_, 500);
+                WindowsPort port(enumerator.Get(), enabled_, current); Recovery recovery;
+                const HANDLE wakeEvents[]{wake_, revoked};
+                while (current() && !recovery.finished) {
+                    for (const auto& result : recovery.step(port, GetTickCount64(), current)) report_(result);
+                    if (!recovery.finished && WaitForMultipleObjects(2, wakeEvents, FALSE, 500) != WAIT_TIMEOUT) break;
                 }
             }
         }
@@ -181,16 +194,17 @@ public:
     Service(const Service&) = delete;
     Service& operator=(const Service&) = delete;
     ~Service() { shutdown(); }
-    bool start(bool enabled, std::function<void(const Attempt&)> report) {
+    // The callback owns the registration backing the borrowed revocation event.
+    bool start(bool enabled, std::function<void(const Attempt&)> report, std::function<bool()> powerCurrent, HANDLE revoked) {
         if (started_) return true;
         started_ = true;
         // Enabling in Settings only affects the next YMCC launch.
-        if (!enabled) return true;
+        if (!enabled || !revoked || !powerCurrent || !powerCurrent()) return true;
         wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!wake_) return false;
         report_ = std::move(report); enabled_.store(true); stopping_.store(false);
-        try { worker_ = std::thread([this] {
-            try { run(); } catch (...) { try { report_({0,L"",L"",false,E_FAIL}); } catch (...) {} }
+        try { worker_ = std::thread([this, powerCurrent=std::move(powerCurrent), revoked] {
+            try { run(powerCurrent, revoked); } catch (...) { try { report_({0,L"",L"",false,E_FAIL}); } catch (...) {} }
         }); }
         catch (...) { CloseHandle(wake_); wake_ = nullptr; return false; }
         return true;

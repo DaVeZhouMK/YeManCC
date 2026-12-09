@@ -29,6 +29,9 @@ export const readHibernateSize=async()=>state.size;
 export const setHibernateSize=async(value:number)=>{state.size=value;trace('hibernateSize',value)};
 export const readTotalMemoryGB=async()=>32;
 export const readSleepTimeouts=async()=>({...state.timeouts});
+// The isolated fixture models no Windows group-policy overrides.
+export const readSleepTimeoutPolicyConflict=async()=>null;
+export const assertPowerButtonPolicy=async()=>{};
 export const setSleepTimeout=async(field:string,ac:boolean,value:number)=>{const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);state.timeouts[key]=value;trace(key,value);return {saved:true,applied:true}};
 export const getStaticWakeStatus=async()=>{staticWake.calls.push('get');const snapshot={...staticWake.status};if(staticWake.holdRead)await new Promise<void>(resolve=>{staticWake.releaseRead=resolve;staticWake.readReleases.push(resolve)});if(staticWake.throwRead)throw Error('memory status unavailable');return snapshot};
 async function staticWakeAction(action:'scan'|'restore',requestId:string){
@@ -47,6 +50,10 @@ async function staticWakeAction(action:'scan'|'restore',requestId:string){
 }
 export interface StaticWakeAdmission { expectedPowerGeneration:number; expectedPowerNotificationSequence:number; }
 export const captureStaticWakeAdmission=():StaticWakeAdmission=>({expectedPowerGeneration:1,expectedPowerNotificationSequence:0});
+export interface StaticWakeActionAdmission extends StaticWakeAdmission { expectedPowerSuspendSerial:number; }
+export const captureStaticWakeActionAdmission=(power:{generation:number;suspendSerial?:number;observedNotificationSequence?:number;scopeReadbackPending?:boolean}|null):StaticWakeActionAdmission|null=>
+  power && !power.scopeReadbackPending && power.suspendSerial!==undefined && power.observedNotificationSequence!==undefined ?
+    {expectedPowerGeneration:power.generation,expectedPowerSuspendSerial:power.suspendSerial,expectedPowerNotificationSequence:power.observedNotificationSequence} : null;
 export const scanStaticWakeSources=(requestId:string,_admission:StaticWakeAdmission)=>staticWakeAction('scan',requestId);
 export const restoreStaticWakeSources=(requestId:string,_admission:StaticWakeAdmission)=>staticWakeAction('restore',requestId);
 export const getStaticWakeAutoScanEnabled=async()=>{staticWake.preferenceReads++;const snapshot=state.staticWakeAutoScanEnabled;if(staticWake.holdPreferenceRead)await new Promise<void>(resolve=>{staticWake.preferenceReadReleases.push(resolve)});return snapshot};

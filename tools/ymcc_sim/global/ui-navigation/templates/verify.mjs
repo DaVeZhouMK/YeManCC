@@ -305,6 +305,13 @@ async function checkShortcutRetirement(height){
     await press(f,pause);await press(f,entry);await press(f,wake);
   });
   await actionCase('Sleep static wake has no immediate scan, refreshes native completion, and preserves power repair',height,async()=>{
+    await f.evaluate(()=>{
+      const ready={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,
+        publicationRevision:10,notificationPending:false,hardwareWritesAllowed:true,inputReady:true};
+      window.__uiPowerFixture.state=ready;
+      window.__emitNativeEvent('power.lifecycleChanged',ready);
+    });
+    await f.waitForFunction(()=>window.__uiPowerState().powerGeneration===3&&window.__uiPowerState().powerReady);
     const summary=f.getByRole('status',{name:'静态唤醒屏蔽状态',exact:true});
     const repair=f.getByRole('switch',{name:'睡眠电源修复',exact:true});
     const scan=f.getByRole('switch',{name:'自动扫描并屏蔽',exact:true});

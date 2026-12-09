@@ -30,6 +30,8 @@ def run(c):
                'owned-lease-ready-current':[('owned-lease',e) for e in ['same-generation','continued-generation','newer-boundary','older-task-generation']],
                'owned-lease-vetoes':[('owned-lease',e) for e in ['manual-marker','wrong-birth','newer-boundary']],
                'owned-lease':[('owned-lease',e) for e in ['same-generation','continued-generation','manual-marker','wrong-birth','newer-boundary']],
+               'journal-only-cancel':[(s,'journal-new506') for s in ['before-abort','timeout-stop','operation-wait','process-open','opened-birth','episode-close']]+[('before-abort','journal-older506'),('before-abort','journal-equal506')],
+               'journal-only-renew':[('lifetime',e) for e in ['journal-new506','journal-equal506','journal-older506','journal-display506','journal-unknown506','journal-new506-then-display']],
                'gate-current':[('gate-open-log','new506-user'),('gate-open-log','new506-nonuser')],
                'steam-query-cancel':[('none','steam-query-canceled'),('none','steam-query-canceled-fault'),('gate-open-log','new-suspend'),('operation-wait','late506-before-cancel')],
                'deep-current':[('process-open','new506-user'),('opened-birth','new506-nonuser')],
@@ -39,6 +41,11 @@ def run(c):
                'kernel-wake-readback':[('kernel-wake-readback',e) for e in ['only507','only107','live-first','readback-first','equal-live-s4','equal-recovered-s4','equal-recovered-s4-first','continuing-equal','continuing-newer','query-permutation','new506-before','new506-queued','new-generation','new-suspend','exit']]}
         exact['kernel-wake-probe']=[('kernel-wake-probe',e) for e in ['live-after-empty','replay-after-empty','early-hint','new506','new-suspend','empty-followup-budget','hint-during-found','hint-during-empty','hint-during-superseded','new-cycle-hint','new-cycle-hint-expired','timeout-then-hint','hint-during-timeout','denied-then-hint','timeout-followup-budget','duplicate-then-s4','hint-during-duplicate','s3-evidence-then-s4','pool-refused-primary','pool-refused-followup']]
         if selected not in exact:raise RuntimeError('unknown cancellation selection')
+        exact['kernel-wake-probe'].extend(('kernel-wake-probe',e) for e in [
+            'hint-before-worker','queued-primary-expired-fresh-hint','queued-primary-expired-stale-hint',
+            'queued-primary-expired-revoked-hint','active-primary-expired-fresh-hint','active-primary-expired-stale-hint',
+            'active-primary-expired-revoked-hint','active-primary-expired-denied',
+            'classic-completion-scope-retired','classic-completion-scope-retired-queued','classic-completion-scope-current'])
         cases=exact[selected]
     def write(name,data):
         with (out/name).open('xb') as f:f.write(data)
@@ -137,11 +144,17 @@ def run(c):
         dependencies='#include "sleep_kernel_cycle.h"\n#include "sleep_timeout_policy.h"\n#include "sleep_residency_evidence.h"\n'+'\n'.join(declarations)+'\n'
         if 'sgKernelControlSuspendEntryCurrent(' in source:
             dependencies+='#define YMCC_FIXTURE_QUALIFIED_KERNEL_ENTRY 1\n'
-        for name in ('sgKernelEntryIdentity','sgKernelExitIdentity','sgKernelControlSuspendEntryCurrent'):
+        for name in ('sgKernelEntryIdentity','sgKernelExitIdentity','sgKernelControlSuspendEntryCurrent','sgLatestKernelCancellationReadyVetoEntryFileTime'):
             if name+'(' in source:
                 body=function(name,cycle,'native/sleep_kernel_cycle_native.inc')
                 dependencies+=body+'\n'
                 fragments.append(dict(name=name,origin='native/sleep_kernel_cycle_native.inc',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
+        if 'sgKernelPowerWakePredatesLatestEntry(' in ready or 'sgKernelPowerWakePredatesLatestEntry(' in header:
+            timeout_path=root/'native/sleep_timeout_native.inc'
+            name='sgKernelPowerWakePredatesLatestEntry'
+            body=function(name,timeout_path.read_text(encoding='utf-8-sig'),'native/sleep_timeout_native.inc')
+            dependencies+=body+'\n'
+            fragments.append(dict(name=name,origin='native/sleep_timeout_native.inc',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         text('kernel_cycle_journal_state.inc',dependencies)
         fragments.append(dict(name='kernel_cycle_journal_state',origin='native/sleep_kernel_cycle_native.inc',sha256=hashlib.sha256('\n'.join(declarations).encode()).hexdigest(),verbatim=True))
         anchor='#include "hardwareWriteAllowed.inc"'

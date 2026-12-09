@@ -4,12 +4,36 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "sleep_power_state.h"
 
 namespace ymcc {
 using ShortcutActionJson = nlohmann::json;
+inline bool shortcutDeliveryPowerMatches(const ShortcutActionJson& data,sleeppower::Reader reader,
+                                         bool exactPublication) noexcept {
+    const auto scope=data.find("powerScope");
+    if(scope==data.end()||!scope->is_array()||scope->size()!=3)return false;
+    for(const auto& value:*scope)if(!value.is_number_unsigned())return false;
+    sleeppower::SharedPowerV1 live;
+    if(!sleeppower::capturePower(reader,live)||(*scope)[0]!=live.generation||
+        (*scope)[1]!=live.suspendSerial||(*scope)[2]!=live.observedNotificationSequence)return false;
+    if(!exactPublication)return true;
+    const auto revision=data.find("powerPublicationRevision");
+    return revision!=data.end()&&revision->is_number_unsigned()&&*revision==live.publicationRevision;
+}
+// This mailbox can drain after a notification without a generation change.
+inline bool shortcutActionDeliveryCurrent(std::string_view event,const ShortcutActionJson& data,
+                                          sleeppower::Reader reader) noexcept {
+    const bool tdp=event=="gamepad.tdp-delta";
+    const bool feedback=event=="input.shortcutFeedback";
+    const bool exactFeedback=feedback&&data.contains("powerPublicationRevision");
+    if(!tdp&&event!="input.shortcutAction"&&event!="gamepad.brightness"&&
+        !exactFeedback&&!(feedback&&data.contains("powerScope")))return true;
+    return shortcutDeliveryPowerMatches(data,reader,tdp||exactFeedback);
+}
 inline bool shortcutUiAction(const std::string& id) {
     return id=="os.switchProgram" || id=="monitor.toggle" || id=="display.frameRateControl" || id=="fan.switchPreset" || id=="app.launchQuickApp";
 }

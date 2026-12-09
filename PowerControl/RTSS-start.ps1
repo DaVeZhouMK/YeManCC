@@ -52,6 +52,13 @@ function Test-SelectedRtssRunning {
 
 $rtss = Resolve-RTSS
 $wasRunning = Test-SelectedRtssRunning
+# InstallOnly is used for upgrade preparation. A confirmed running RTSS is
+# a deferral, not a reason to rewrite or require access to its exclusions.
+# Explicit startup retains the separate blacklist/dispatch behavior below.
+if ($InstallOnly -and $wasRunning) {
+    Write-Warning 'RTSS is running; bridge maintenance is deferred until it exits.'
+    return
+}
 $null = & (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir
 if ($wasRunning -or (Test-SelectedRtssRunning)) {
     if (-not $InstallOnly) {

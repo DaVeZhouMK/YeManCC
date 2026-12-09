@@ -286,17 +286,21 @@ static std::atomic<bool> backgroundRetirementPending{false};
 static void retireSample() {
     if(lane.hasSample() && !key.wakeSuspend && !key.coldIntent) {
         ymccCommonHid::lane.clear();
+        // A callback may retire this source midway through a decoded Raw packet.
+        ++ymccCommonHid::dispatchGeneration;
         uiRetirementPending.store(true,std::memory_order_release);
         backgroundRetirementPending.store(true,std::memory_order_release);
     }
     lane.clear();
 }
 static std::uint64_t readSleepBoundary=0;
+using OriginalPermit=std::shared_ptr<const ymcc::isolationhid::Permit>;
+static OriginalPermit readOriginalPermit;
 static void withdraw() {
     // Keep servicing cancellation and handle-return debt after the key is gone.
     if(!haveKey && !lane.hasSample() && !reportSequence && !readSleepBoundary && reader.idle())return;
     if(reader.awaitingFresh() && !key.wakeSuspend && !key.coldIntent)ymccCommonHid::lane.clear();
-    retireSample();haveKey=false;key={};reportSequence=0;readSleepBoundary=0;reader.withdraw();
+    retireSample();haveKey=false;key={};reportSequence=0;readSleepBoundary=0;readOriginalPermit.reset();reader.withdraw();
 }
 // The retained virtual target still owns all output. Borrow only physical data
 // from this same source and public wake, using the existing single read port.
@@ -368,8 +372,8 @@ static bool currentColdFse(const Epoch& source,ymcc::isolationhid::Key& next,boo
         U2W(selected.baseContainerDeviceInstanceId),U2W(selected.sourcePath),std::move(slotPath),0,0,0,intent};
     return true;
 }
-static bool current(ymcc::isolationhid::Key& next,bool retainPending=false) {
-    const auto permit=g_controllerIsolationHidPermit.load(std::memory_order_acquire);
+static bool current(ymcc::isolationhid::Key& next,bool retainPending=false,OriginalPermit* admittedPermit=nullptr) {
+    auto permit=g_controllerIsolationHidPermit.load(std::memory_order_acquire);
     if(!permit)return false;
     Epoch epoch;std::wstring slotPath;
     const bool physical=context(epoch,&slotPath);
@@ -392,6 +396,7 @@ static bool current(ymcc::isolationhid::Key& next,bool retainPending=false) {
     if(epoch.power!=scene.power || !ymcc::isolationhid::admitted(*permit,scene))return false;
     next={epoch.power,permit->edge,epoch.topology,epoch.identity,epoch.occupant,epoch.slot,
         permit->root,permit->preferredPath,std::move(slotPath)};
+    if(admittedPermit)*admittedPermit=std::move(permit);
     return true;
 }
 static void pauseReadAtBoundary(std::uint64_t boundary) {
@@ -403,7 +408,8 @@ static void pauseReadAtBoundary(std::uint64_t boundary) {
 static bool pausePending() {
     if(!haveKey || !reader.port().bound() || !g_sleepPowerDispatch.pendingSuspend())return false;
     ymcc::isolationhid::Key next;
-    if(!current(next,true) || !(key==next))return false;
+    OriginalPermit permit;
+    if(!current(next,true,&permit) || !(key==next) || permit!=readOriginalPermit)return false;
     pauseReadAtBoundary(g_sleepPowerDispatch.observedSleepBoundarySequence());
     return true;
 }
@@ -422,21 +428,34 @@ static bool sampleReadAllowed(bool allowed) {
         g_sleepPowerDispatch.observedSequence()==key.wakeNotice &&
         g_win5WakeReaderHost.load(std::memory_order_acquire)==key.edge &&
         inputHostEpochToken()==key.edge && win5WakeDemandReadable(key.wakeIntent);
+    // A published frame can outlive its permit between observe() and selection.
+    // Use ownership facts only here; don't repeat physical source discovery.
+    if(lane.hasSample() && (!readOriginalPermit || currentPowerGeneration()!=key.power ||
+       g_sharedPowerSuspendSerial.load(std::memory_order_acquire)!=readOriginalPermit->suspendSerial ||
+       g_msiNativeForegroundEdge.load(std::memory_order_acquire)!=key.edge ||
+       !g_controllerFrontendIsolationEnabled.load(std::memory_order_acquire) ||
+       g_realStickTest.virtualTargetEnabled || g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) ||
+       g_msiNativeForegroundVirtualYieldPending.load(std::memory_order_acquire) ||
+       g_controllerIsolationHidPermit.load(std::memory_order_acquire)!=readOriginalPermit)){
+        withdraw();return false;
+    }
     return true;
 }
 static void observe(bool ui,const Epoch& source,bool coldPrimarySelected=false) {
     const auto boundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
     ymcc::isolationhid::Key next;
+    OriginalPermit permit;
     bool reuse=false;
     if(!currentWin5Wake(source,next,reuse) &&
-       (coldPrimarySelected || !currentColdFse(source,next,reuse)) && !current(next)){
+       (coldPrimarySelected || !currentColdFse(source,next,reuse)) && !current(next,false,&permit)){
         if(!pausePending()){
             withdraw();if(!reader.port().returned())reader.port().serviceClosing();
         }
         return;
     }
-    if(!reuse && (!haveKey || !(key==next))){
+    if(!reuse && (!haveKey || !(key==next) || permit!=readOriginalPermit)){
         withdraw();key=std::move(next);haveKey=true;readSleepBoundary=boundary;
+        readOriginalPermit=std::move(permit);
     }else if(readSleepBoundary!=boundary)pauseReadAtBoundary(boundary);
     if(!ui || !uiEvaluation)return;
     if(g_sleepPowerDispatch.pendingSuspend() || readSleepBoundary!=g_sleepPowerDispatch.observedSleepBoundarySequence())return;
@@ -457,7 +476,10 @@ static void observe(bool ui,const Epoch& source,bool coldPrimarySelected=false) 
             bool sameKey=false;
             stillCurrent=eligible() && context(currentSource) &&
                 currentColdFse(currentSource,after,sameKey) && sameKey;
-        }else stillCurrent=current(after) && key==after;
+        }else {
+            OriginalPermit afterPermit;
+            stillCurrent=current(after,false,&afterPermit) && key==after && afterPermit==readOriginalPermit;
+        }
         if(!stillCurrent){
             if(!pausePending())withdraw();
             return;

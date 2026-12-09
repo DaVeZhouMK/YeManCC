@@ -1,8 +1,9 @@
 """Explicit offline tests for the input-chain local count reader."""
 from pathlib import Path
-import copy,json,sys,tempfile,unittest,zipfile
+import copy,json,sys,unittest,zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import log_lane_audit as audit
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 
 class InputChainFrameTests(unittest.TestCase):
     def row(self,event='wake-input-chain-first-nonneutral'):
@@ -71,7 +72,7 @@ class InputChainFrameTests(unittest.TestCase):
         r=audit.input_chain_frame_record(unknown);self.assertEqual(r['reportedAckStatus'],'unknown');self.assertIsNone(r['reportedLocalAckTuple'])
     def test_actual_archive_audit_wires_native_rotations(self):
         source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig');policy=audit.source_policy(source)
-        with tempfile.TemporaryDirectory(prefix='ymcc-input-chain-reader-') as d:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-input-chain-reader-') as d:
             p=Path(d)/'test.zip'
             with zipfile.ZipFile(p,'w') as z:
                 z.writestr('native-lifecycle.log.1',json.dumps(self.row())+'\n')

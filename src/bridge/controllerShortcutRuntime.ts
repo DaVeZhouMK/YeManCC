@@ -1,7 +1,7 @@
 import { on, invoke } from './ipc';
 import { launchSteamAddon } from './yeman';
 import { powerLifecycle, shell, windowApi, type PowerLifecycleState } from './api';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
 import { readSettingsSection } from './settingsRepository';
 import { createControllerShortcutActions, readShortcutActionRequest, SHORTCUT_ACTION_CAPACITY, type ShortcutActionOutcome, type ShortcutActionRequest, type ShortcutExecutionContext } from './controllerShortcutActions';
 import { tryAcquireQuickAction } from './quickActionLock';
@@ -74,22 +74,26 @@ export function startControllerShortcutRuntime() {
     return power;
   });
   const ready=async(context:ShortcutExecutionContext)=>{
-    await context.verify();await readActionPower(context,signal=>powerLifecycle.get(undefined,signal));
+    await context.verify();return readActionPower(context,signal=>powerLifecycle.get(undefined,signal));
   };
-  const locked=async(context:ShortcutExecutionContext,run:()=>Promise<ShortcutActionOutcome>)=>{
+  const locked=async(context:ShortcutExecutionContext,run:(power:PowerLifecycleState)=>Promise<ShortcutActionOutcome>)=>{
     const release=tryAcquireQuickAction('controller-shortcut:'+context.request.actionId);
     if(!release)throw Error('SHORTCUT_BUSY');
-    try{await ready(context);return await run()}finally{release()}
+    try{return await run(await ready(context))}finally{release()}
   };
   const actions=createControllerShortcutActions({
     capture,
     claim:async (request,signal)=>(await invoke<{ok:boolean}>('input.shortcutAction.claim',{id:request.id},{signal,timeoutMs:SHORTCUT_RECEIPT_TIMEOUT_MS})).ok===true,
     complete:async(request,outcome,signal)=>{await invoke('input.shortcutAction.complete',{id:request.id,outcome},{signal,timeoutMs:SHORTCUT_RECEIPT_TIMEOUT_MS});},
     execute:{
-      'os.switchProgram':(_params,context)=>locked(context,async()=>{
-        if(!await shell.taskView())throw Error('SHORTCUT_TASK_VIEW_FAILED');
+      'os.switchProgram':(_params,context)=>locked(context,async power=>{
+        const scope=context.request.powerScope??sharedPowerWriteScope(power);
+        if(!scope)throw Error('SHORTCUT_POWER_CHANGED');
+        const handover={diagnosticAction:'controller-shortcut-switch-program' as const,
+          diagnosticActionId:context.request.id,requestedAtUnixMs:Date.now(),powerScope:scope};
+        if(!await context.read(signal=>shell.taskViewWithEvidence(handover,signal)))throw Error('SHORTCUT_TASK_VIEW_FAILED');
         const state=await context.read(signal=>windowApi.getState(signal));
-        if(state.visible&&!state.minimized&&!await windowApi.minimize())return {state:'failed',title:'切换程序',message:'已请求切换程序，但 YMCC 未能隐藏。'};
+        if(state.visible&&!state.minimized&&!await context.read(signal=>windowApi.minimizeWithEvidence(handover,signal)))return {state:'failed',title:'切换程序',message:'已请求切换程序，但 YMCC 未能隐藏。'};
         return {state:'applied',title:'切换程序',message:'已请求打开任务视图。'};
       }),
       'monitor.toggle':(params,context)=>locked(context,async()=>{
@@ -131,7 +135,9 @@ export function startControllerShortcutRuntime() {
         const apps=Array.isArray(saved.apps)?saved.apps:[];
         const app=apps.find(item=>item&&typeof item==='object'&&item.path===params.appPath);
         if(!app)throw Error(apps.length?'SHORTCUT_APP_REMOVED':'SHORTCUT_NO_APPS');
-        await ready(context);if(!await launchSteamAddon(params.appPath,{userInitiated:true,isCurrent:()=>{context.checkpoint();return true}}))throw Error('SHORTCUT_APP_START_FAILED');context.checkpoint();
+        const power=await ready(context), scope=context.request.powerScope??sharedPowerWriteScope(power);
+        if(!scope)throw Error('SHORTCUT_POWER_CHANGED');
+        if(!await launchSteamAddon(params.appPath,{userInitiated:true,powerScope:scope,isCurrent:()=>{context.checkpoint();return true}}))throw Error('SHORTCUT_APP_START_FAILED');context.checkpoint();
         const name=typeof app.name==='string'&&app.name?app.name.slice(0,64):'快捷应用';
         return {state:'applied',title:'快捷应用',message:'已请求启动 '+name+'。',value:{text:name}};
       }),

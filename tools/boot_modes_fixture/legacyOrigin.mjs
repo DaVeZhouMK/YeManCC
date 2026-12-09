@@ -419,8 +419,10 @@ const component=options.workbenchSource??path.join(M,'src/components/BootModeWor
 const text=fs.readFileSync(component,'utf8'),begin=text.indexOf('<script setup'),script=text.slice(text.indexOf('>',begin)+1,text.indexOf('</script>',begin)),ast=ts.createSourceFile(component,script,ts.ScriptTarget.Latest,true);
 const declaration=name=>ast.statements.find(n=>ts.isVariableStatement(n)&&n.declarationList.declarations.some(v=>v.name.getText(ast)===name));
 const watchNode=ast.statements.find(n=>ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression)&&n.expression.expression.getText(ast)==='watch'&&n.expression.arguments[0]?.getText(ast)==='() => props.document');
-const saveNode=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='save');assert(declaration('dirty')&&declaration('saveRequested')&&watchNode&&saveNode);
-const extracted=[declaration('dirty'),declaration('saveRequested'),watchNode,saveNode].map(n=>n.getText(ast)).join('\n');
+const saveNode=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='save');
+const nodes=[declaration('dirty'),declaration('saveRequested'),declaration('saveOrigin'),watchNode,saveNode];
+assert(nodes.every(Boolean));
+const extracted=nodes.map(n=>n.getText(ast)).join('\n');
 const code=ts.transpileModule(extracted+'\nglobalThis.saveDraft=save;',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 const all=['global','xbox','steam','xbox-steam'].flatMap(mode=>['global-content','scene-content','preset-content','unresolved-content','array-order','metadata-only','reverted-content','clean','own-save'].map(kind=>({mode,kind,key:mode+'/'+kind})));
 const choices=args.filter(v=>v.startsWith('--editor-conflict-only=')),groups=args.filter(v=>v.startsWith('--editor-conflict-group='));
@@ -441,6 +443,7 @@ assert.equal(typeof equal,'function');
 const rows=[];
 function editor(doc){let callback;const emitted=[];
  const c={props:{document:structuredClone(doc),saveReceipt:0},draft:{value:structuredClone(doc)},blocked:{value:false},notice:{value:''},cloneBootValue:a.model.cloneBootValue,equalSettingsDocuments:equal,sameBootModeEditableContent:a.model.sameBootModeEditableContent,
+ captureKeyFeedbackPopupActivation:()=>null,root:{value:null},
  computed:fn=>Object.defineProperty({},'value',{get:fn}),watch:(_source,fn)=>{assert(!callback);callback=fn;},emit:(event,value,origin)=>emitted.push({event,value,origin})};vm.createContext(c);vm.runInContext(code,c);
  return {c,emitted,change(next){const previous=c.props.document;c.props.document=structuredClone(next);callback(c.props.document,previous);},save(){c.saveDraft();}};
 }
@@ -501,7 +504,7 @@ try{
  assert(rows.every(row=>row.pass!==false),'Same revision did not retain the competing configuration');
 }finally{
  a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();disk.flush();
- fs.writeFileSync(path.join(out,'EDITOR-CHAIN.json'),JSON.stringify({rows,actualRows:rows.length,selectedNames:selected.map(s=>s.key),complete:rows.length===selected.length,component,componentSha256:crypto.createHash('sha256').update(text).digest('hex'),actualExtractedNodes:4,scope:'Actual workbench watcher/save bodies + original repository/native file lock; isolated refs, not browser navigation'},null,2),{flag:'wx'});
+ fs.writeFileSync(path.join(out,'EDITOR-CHAIN.json'),JSON.stringify({rows,actualRows:rows.length,selectedNames:selected.map(s=>s.key),complete:rows.length===selected.length,component,componentSha256:crypto.createHash('sha256').update(text).digest('hex'),actualExtractedNodes:nodes.length,scope:'Actual workbench watcher/save bodies + original repository/native file lock; isolated refs, not browser navigation'},null,2),{flag:'wx'});
 }
 
 }

@@ -5,6 +5,7 @@ struct SgResumeClassificationState {
     std::atomic<unsigned long long> generation{0},observedGeneration{0};
     std::atomic<ULONGLONG> retrySuspendBoundary{0};
     ULONGLONG origin=0,attemptTick=0,firstReceiptTick=0,deadlineTick=0,interactiveReceiptTick=0,retrySuspendSequence=0;
+    ULONGLONG firstReceiptFileTime=0; // Original PBT receipt; UI-owned, never refreshed by duplicates.
     std::atomic<ULONGLONG> nonUserWakeEntry{0}; // Existing classifier, observation-only entry anchor.
     bool entryObservation=false; // UI-only, original short window after resource recovery
     ULONGLONG entryExitFileTime=0;
@@ -93,6 +94,7 @@ static bool sgRetryAdmissionHeld(SgRetryKind kind,unsigned long long generation,
     return kind!=SgRetryKind::None && pending.kind==kind && pending.generation==generation &&
         pending.origin==origin &&
         g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)<=pending.latestEntry &&
+        !sgKernelPowerWakePredatesLatestEntry(0,pending.entryCutoff,nullptr) &&
         !pending.success.superseded(sgSleepTimeoutSuccessfulExitTime(),sgSleepTimeoutSuccessAfter(origin));
 }
 static void sgDeferRetryAdmission(SgRetryKind kind,ULONGLONG origin,ymcc::sleeprequest::CompletionWitness success,
@@ -103,6 +105,7 @@ static void sgDeferRetryAdmission(SgRetryKind kind,ULONGLONG origin,ymcc::sleepr
        !ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,power) ||
        power.generation!=generation || (power.flags&ymcc::sleeppower::kNotificationPending) ||
        g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)>latestEntry ||
+       sgKernelPowerWakePredatesLatestEntry(0,entryCutoff,nullptr) ||
        success.superseded(sgSleepTimeoutSuccessfulExitTime(),sgSleepTimeoutSuccessAfter(origin)))return;
     bool first=false;
     {
@@ -140,7 +143,12 @@ static void sgResumeRetryAdmission() {
             return "original-intent-retired";
         if(sgUserWakeCancelsSleepIntent(origin,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire)))
             return "physical-wake-veto";
-        if(observedEntry>pending.latestEntry)return "newer-original-entry";
+        // Keep the existing published-entry snapshot check, then check the
+        // journal against the first cutoff. A late original 506 from before
+        // that cutoff is not a successor just because publication was delayed.
+        if(observedEntry>pending.latestEntry ||
+           sgKernelPowerWakePredatesLatestEntry(0,pending.entryCutoff,&observedEntry))
+            return "newer-original-entry";
         if(pending.success.superseded(sgSleepTimeoutSuccessfulExitTime(),sgSleepTimeoutSuccessAfter(origin)))
             return "newer-windows-success";
         return nullptr;
@@ -333,9 +341,29 @@ static void sgObserveSleepSessionDisplay(int previous,DWORD state) noexcept {
     }else display={};
 }
 
+// A revoking 506 can be recorded while the original PBT is already held
+// but before the window admits the new entry. Never let the old timer open
+// the shared wake gate in that gap. Display-idle 506s do not revoke control.
+static bool sgRetireResumeClassificationBeforeKernelEntry(unsigned long long generation) {
+    const auto receipt=g_sgResumeClassification.firstReceiptFileTime;
+    const auto entry=sgLatestKernelControlSuspendEntryFileTime();
+    if(!receipt||entry<=receipt)return false;
+    sgBlockSharedWakeClassification(generation);
+    sgStopResumeClassificationWait("classification-receipt-before-kernel-entry");
+    try{sgRecordFact("resume-classification-superseded",{{"generation",generation},
+        {"receiptFileTime100ns",receipt},{"laterKernelEntryFileTime100ns",entry},
+        {"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
+    return true;
+}
 static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedButtonWake) {
     const auto generation=g_sgResumeClassification.generation.load(std::memory_order_acquire);
     if(!generation){sgRevokeResumeEntryObservation();return;}
+    // An already-admitted original button wake has its own kernel boundary.
+    // It may recover even if the old PBT no longer supplies Steam evidence.
+    const bool acceptedButtonMessage=reason && strcmp(reason,"power-button-wake")==0;
+    if(!acceptedButtonMessage&&generation==currentPowerGeneration()&&
+       sgRetireResumeClassificationBeforeKernelEntry(generation))return;
+    const auto firstReceipt=g_sgResumeClassification.firstReceiptFileTime;
     const auto interactive=g_sgResumeClassification.interactiveReceiptTick;
     const auto origin=g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire);
     const auto buttonWake=g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire);
@@ -344,13 +372,26 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     // Refilling the shared budget requires an original button witness.
     const auto receiptOrigin=g_sgResumeClassification.origin;
     const auto originalButtonWake=g_sgOriginalPowerButtonWakeFileTime.load(std::memory_order_acquire);
-    const bool acceptedButtonMessage=reason && strcmp(reason,"power-button-wake")==0;
     const auto receiptWake=acceptedButtonMessage ? (acceptedButtonWake==originalButtonWake ? acceptedButtonWake : 0) :
         (manual && originalButtonWake==buttonWake ? originalButtonWake : 0);
     const bool confirmedUserWake=receiptWake && receiptWake<=sgNowFileTime() &&
         (!origin || manual) && sgUserWakeCancelsSleepIntent(receiptOrigin,receiptWake);
+    // A validated 507 can finish a newer wake, but it cannot rejuvenate the
+    // old interactive PBT. An untimed veto grants no new recovery boundary.
+    const auto completionReceipt=acceptedButtonMessage&&confirmedUserWake?receiptWake:firstReceipt;
+    const auto completionCurrent=[&](const char* stage) {
+        if(generation!=currentPowerGeneration()||g_exitRequested.load(std::memory_order_acquire))return false;
+        const auto entry=sgLatestKernelControlSuspendEntryFileTime();
+        if(!completionReceipt||entry<=completionReceipt)return true;
+        sgBlockSharedWakeClassification(generation);
+        sgRevokeResumeEntryObservation();
+        try{sgRecordFact("resume-classification-consumer-superseded",{{"generation",generation},
+            {"stage",stage},{"receiptFileTime100ns",completionReceipt},{"laterKernelEntryFileTime100ns",entry},
+            {"automaticReplay",false},{"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
+        return false;
+    };
     sgStopResumeClassificationWait(reason);
-    if(generation!=currentPowerGeneration()||g_exitRequested.load(std::memory_order_acquire))return;
+    if(!completionCurrent("after-classification-stop"))return;
     if(sgSleepRetryActive()){
         if(manual)sgAbortSleepIntent(reason, receiptWake);
         return;
@@ -374,17 +415,22 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     // evidence can supersede the separately admitted re-sleep.
     const bool retryAdmissionRetained=!manual &&
         sgNonUserWakeGuardEnabled() && sgRetryAdmissionHeld(SgRetryKind::UnexpectedWake,generation,origin);
-    if(!retryAdmissionRetained)sgClearUnexpectedWake(reason,!timeoutRetained&&!entryRetained);
+    if(!retryAdmissionRetained)sgClearUnexpectedWake(reason,!timeoutRetained&&!entryRetained,
+        acceptedButtonMessage ? acceptedButtonWake : 0);
     // Classification already retired its timer. An observer cannot strand the
     // original game lease at this point, and an uncertain call is not replayed.
     const auto observe=[&](const char* consumer,auto&& call) noexcept {
         try{call();}catch(...){try{sgRecordFact("resume-classification-consumer-failed",{
             {"generation",generation},{"consumer",consumer},{"automaticReplay",false}});}catch(...){} }
     };
+    if(!completionCurrent("before-steam-close"))return;
     observe("steam-close",[]{sleepRecoveryAutoCloseSuspendEpisode();});
-    // Reuse the actual interactive receipt, if present; observation expiry
-    // never manufactures a power-button witness or refunds an action budget.
-    if(interactive)observe("steam-interactive",[&]{sleepRecoveryAutoInteractiveResume(generation,PBT_APMRESUMESUSPEND,interactive);});
+    if(!completionCurrent("after-steam-close"))return;
+    // Reuse the actual interactive receipt, if present; even a current
+    // button completion cannot forward an interactive PBT from before entry.
+    if(interactive&&(!firstReceipt||sgLatestKernelControlSuspendEntryFileTime()<=firstReceipt))
+        observe("steam-interactive",[&]{sleepRecoveryAutoInteractiveResume(generation,PBT_APMRESUMESUSPEND,interactive);});
+    if(!completionCurrent("after-steam-interactive"))return;
     observe("completion-journal",[&]{sgRecordFact("resume-classification-complete",{{"generation",generation},{"reason",reason?reason:"unknown"},
         {"confirmedUserWake",confirmedUserWake},{"originalHumanIntent100ns",receiptOrigin},
         {"powerButtonWake100ns",receiptWake},{"observedPowerButtonWake100ns",buttonWake},
@@ -392,13 +438,16 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
         {"entryObservationRetained",entryRetained},{"retryAdmissionRetained",retryAdmissionRetained},{"powerActionDispatched",false},
         {"detailLogsRequired",false},{"mandatoryEvidence",true}});});
     // Final resource recovery uses the original common owner and exact lease.
+    if(!completionCurrent("before-common-recovery"))return;
     handlePowerResumeNotification(SgWork::WakeSuspend,reason);
     // Input Ready may already have been de-duplicated. Notify the existing
     // deferred software consumer in this same generation, without a new budget.
-    if(sharedSleepWakeClassified(generation))
+    if(completionCurrent("before-shared-publication")&&sharedSleepWakeClassified(generation))
         publishSharedPowerLifecycle("native-wake-classification-complete");
 }
-static bool sgDeferModernResume(ULONG type,ULONGLONG receiptTick) {
+static bool sgDeferModernResume(const ymcc::sleeppower::Dispatch::Receipt& receipt) {
+    const auto type=receipt.type;
+    const auto receiptTick=receipt.tick;
     if(type!=PBT_APMRESUMEAUTOMATIC&&type!=PBT_APMRESUMESUSPEND)return false;
     if(!sgModernStandbyRepairSupported()||sgAutomaticClassicSleepPending()||
        !g_guardEnabled||g_exitRequested.load(std::memory_order_acquire))return false;
@@ -456,6 +505,7 @@ static bool sgDeferModernResume(ULONG type,ULONGLONG receiptTick) {
     g_sgResumeClassification.nonUserWakeEntry.store(nonUserWakeOnly?nonUserEntry:0,std::memory_order_release);
     g_sgResumeClassification.attemptTick=g_sgSleepTriggerTick;
     g_sgResumeClassification.firstReceiptTick=first;
+    g_sgResumeClassification.firstReceiptFileTime=receipt.fileTime100ns;
     g_sgResumeClassification.deadlineTick=first+SG_NON_USER_WAKE_CLASSIFY_MS;
     g_sgResumeClassification.interactiveReceiptTick=type==PBT_APMRESUMESUSPEND?receiptTick:0;
     g_sgResumeClassification.retrySuspendBoundary.store(retrySuspendBoundary,std::memory_order_release);
@@ -489,9 +539,9 @@ static bool sgJoinResumeEntryObservationOriginal(int reason,ULONGLONG original) 
            !sgSleepRetryActive() && observed && original<=observed &&
            observed-original<=SG_S0_ENTRY_FAILURE_WINDOW_MS*10000ULL &&
            !sgSleepTimeoutObservationHeld(generation)){
-            sgRecordFact("s0-intent-ignored",{{"reason","retired-entry-observation-original"},
+            try{sgRecordFact("s0-intent-ignored",{{"reason","retired-entry-observation-original"},
                 {"generation",generation},{"eventFileTime100ns",original},
-                {"observedOrigin100ns",observed},{"detailLogsRequired",false},{"mandatoryEvidence",true}});
+                {"observedOrigin100ns",observed},{"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
             return true;
         }
         return false;
@@ -538,8 +588,8 @@ static bool sgJoinPendingResumeEntry(int reason,ULONGLONG original) {
         // Original506 GUI may trail its own failed507 and the admitted retry.
         // Join its original identity without replacing kind/attempt or deadline.
         sgSleepTimeoutArm(reason,original);
-        sgRecordFact("s0-intent-joined-classified-retry",{{"generation",generation},
-            {"originalHumanIntent100ns",original},{"detailLogsRequired",false},{"mandatoryEvidence",true}});
+        try{sgRecordFact("s0-intent-joined-classified-retry",{{"generation",generation},
+            {"originalHumanIntent100ns",original},{"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
         return true;
     }
     // Refinement is the same window, so retain its first display deadline.
@@ -547,12 +597,12 @@ static bool sgJoinPendingResumeEntry(int reason,ULONGLONG original) {
         g_monitorEntryFailureIntent=original;
     g_sgModernStandbyActive=true;
     g_sgModernStandbyGeneration=generation;
-    sgMarkUserStandby("kernel-power-506-pending-resume",reason,original);
+    try{sgMarkUserStandby("kernel-power-506-pending-resume",reason,original);}catch(...){}
     sgSleepTimeoutArm(reason,original);
     sgArmMonitorEntryFailureTimer("pending-resume-entry-refined");
-    sgRecordFact("s0-intent-joined-pending-resume",{{"generation",generation},
+    try{sgRecordFact("s0-intent-joined-pending-resume",{{"generation",generation},
         {"originalHumanIntent100ns",original},{"deadlineTickMs",g_sgResumeClassification.deadlineTick},
-        {"detailLogsRequired",false},{"mandatoryEvidence",true}});
+        {"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
     return true;
 }
 static void sgResumeClassificationTick() {
@@ -562,6 +612,7 @@ static void sgResumeClassificationTick() {
     if(generation!=currentPowerGeneration()||g_exitRequested.load(std::memory_order_acquire)){
         sgStopResumeClassificationWait("retired-generation-or-exit");return;
     }
+    if(sgRetireResumeClassificationBeforeKernelEntry(generation))return;
     if(!sgResumeClassificationHeld(generation)){
         sgFinishResumeClassification("classification-veto-or-disabled");return;
     }
@@ -610,15 +661,23 @@ static bool sgIgnorePowerReturnBeforeCurrentIntent(const ymcc::sleeppower::Dispa
     const bool beforeTimeout=timeoutOrigin&&receipt.fileTime100ns&&receipt.fileTime100ns<timeoutOrigin;
     // The timeout sender can still own an attempt after the original guard
     // retires its marker. Compare the callback tick with the attempt's own tick.
-    const bool beforeAttempt=(finalResume ? taskCurrent : queryRejected&&protectsOriginal)&&
+    const bool beforeAttempt=(!queryRejected ? taskCurrent : protectsOriginal)&&
         receipt.tick&&sgSleepRetryActive()&&g_sgInternalSleepRequest.kind==g_sgTask.retryKind&&
         receipt.tick<g_sgInternalSleepRequest.dispatchTick;
     const bool missingForwardTime=protectsOriginal&&receipt.callback&&(!receipt.tick||(queryRejected&&!receipt.fileTime100ns));
-    if(!beforeOriginal&&!beforeTimeout&&!beforeAttempt&&!missingForwardTime)return false;
+    // A 506 can already own the original timeline without having updated the
+    // window's task, generation or power-button cache. A resume predating it
+    // cannot enter the common recovery path or touch the successor's lease.
+    ULONGLONG laterKernelEntry=0;
+    const bool beforeKernelEntry=!queryRejected &&
+        sgKernelPowerWakePredatesLatestEntry(0,receipt.fileTime100ns,&laterKernelEntry);
+    if(!beforeOriginal&&!beforeTimeout&&!beforeAttempt&&!missingForwardTime&&!beforeKernelEntry)return false;
     try{sgRecordFact(queryRejected?"sleep-query-rejection-ignored":"power-resume-ignored",{{"reason",
-        beforeTimeout?"receipt-before-current-timeout-intent":beforeOriginal?"receipt-before-current-original-entry":beforeAttempt?"receipt-before-current-attempt":"forwarded-receipt-time-unknown"},
+        beforeTimeout?"receipt-before-current-timeout-intent":beforeOriginal?"receipt-before-current-original-entry":beforeAttempt?"receipt-before-current-attempt":
+        beforeKernelEntry?"receipt-before-kernel-entry":"forwarded-receipt-time-unknown"},
         {"generation",currentPowerGeneration()},{"receiptSequence",receipt.sequence},
         {"receiptFileTime100ns",receipt.fileTime100ns},{"originalHumanIntent100ns",beforeTimeout?timeoutOrigin:origin},
+        {"laterKernelEntryFileTime100ns",laterKernelEntry},
         {"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
     return true;
 }

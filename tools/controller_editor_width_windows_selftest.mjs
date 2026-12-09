@@ -18,9 +18,11 @@ const generated=`#define UNICODE
 #include <windows.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <string>
 #include <iostream>
+#include <optional>
 #include <functional>
 #include <unordered_map>
 #include "${sourceRoot}/native/controller_editor_width.h"
@@ -29,7 +31,18 @@ const generated=`#define UNICODE
 using json=nlohmann::json;
 static HWND g_hwnd=nullptr,g_gameOverlaySurface=nullptr;
 static bool g_gameOverlaySurfaceAttached=false;
-static struct {void displayChanged(){} bool active() const{return g_gameOverlaySurfaceAttached;}} g_gameOverlay;
+static std::atomic<bool> g_exitRequested{false};
+static unsigned publication=5;
+static bool revokeOnDisplay=false;
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+ unsigned revision;
+ explicit PowerPolicyWriteScope(const json& a):revision(a.at("powerPublicationRevision").get<unsigned>()) {
+  if (revision!=publication || a.at("powerScope")!=json::array({1,0,0}))throw PowerWriteAdmissionRejected{};
+ }
+ bool publicationCurrent() const{return revision==publication;}
+};
+static struct {void displayChanged(){if(revokeOnDisplay){revokeOnDisplay=false;++publication;}} bool active() const{return g_gameOverlaySurfaceAttached;}} g_gameOverlay;
 static bool g_fullHeight=true,g_frameless=true,dockLeft=false;
 static int g_baseW=580,g_baseH=780;
 static ymcc::editorwidth::Session g_controllerEditorWidth;
@@ -49,7 +62,20 @@ int main(){
  g_hwnd=CreateWindowExW(0,cls.lpszClassName,L"YMCC isolated editor width check",WS_POPUP,100,100,580,780,nullptr,nullptr,cls.hInstance,nullptr);
  registerCommands();
  RECT area{};ymcc::windowlayout::safeMonitorArea(MonitorFromWindow(g_hwnd,MONITOR_DEFAULTTONEAREST),area);
- auto request=[&](const char* owner,bool enabled,double scale=2.0){return commands.at("window.controllerEditorWidth")({{"owner",owner},{"enabled",enabled},{"scale",scale}});};
+ auto request=[&](const char* owner,bool enabled,double scale=2.0){
+  json args={{"owner",owner},{"enabled",enabled},{"scale",scale}};
+  if(enabled){args["powerScope"]=json::array({1,0,0});args["powerPublicationRevision"]=publication;}
+  return commands.at("window.controllerEditorWidth")(args);
+ };
+ auto& endpoint=commands.at("window.controllerEditorWidth");
+ check(!endpoint({{"owner","old"},{"enabled",true}}).value("ok",true)&&!g_controllerEditorWidth.active(),"missing proof never acquires geometry");
+ check(!endpoint({{"owner","old"},{"enabled",true},{"powerScope",{1,0,0}},{"powerPublicationRevision",4}}).value("ok",true)&&!g_controllerEditorWidth.active(),"late proof never acquires geometry");
+ g_exitRequested=true;
+ check(!request("old",true).value("ok",true)&&!g_controllerEditorWidth.active(),"exit denies fresh acquisition");
+ g_exitRequested=false;
+ g_gameOverlaySurface=g_hwnd;g_gameOverlaySurfaceAttached=true;revokeOnDisplay=true;
+ check(!request("reentrant",true).value("ok",true)&&!g_controllerEditorWidth.active(),"publication retirement during overlay layout unwinds ownership");
+ g_gameOverlaySurfaceAttached=false;g_gameOverlaySurface=nullptr;
  for(bool left:{false,true}){
   dockLeft=left;check(applyFullHeightLayout(),"normal full-height layout applies");const RECT before=rect();
   POINT edge{left?before.right-1:before.left+1,before.top+20};
@@ -76,7 +102,7 @@ int main(){
   SetWindowPos(g_hwnd,nullptr,proposed.left,proposed.top,width(proposed),proposed.bottom-proposed.top,SWP_NOZORDER|SWP_NOACTIVATE);
   applyFullHeightLayout();check(width(rect())==mid,"display or summon reflow preserves dragged width");
   check(request("editor-a",true,1).value("ok",false)&&width(rect())==width(before),"original-width control resizes real HWND");
-  request("editor-a",true,2);check(request("editor-a",false).value("ok",false),"production IPC ends session");
+  request("editor-a",true,2);++publication;check(request("editor-a",false).value("ok",false),"exact owner can restore geometry after publication retirement");
   check(ymcc::windowlayout::sameRect(before,rect()),"closing restores exact normal docked rectangle");
   check((GetWindowLongPtrW(g_hwnd,GWL_STYLE)&WS_THICKFRAME)==0,"closing removes only temporary resize frame");
  }
@@ -121,7 +147,14 @@ const recipe=[
 ].join('\r\n');
 const recipePath=path.join(out,'run-native-check.cmd');
 fs.writeFileSync(recipePath,recipe);
-const run=spawnSync('cmd.exe',['/d','/c',recipePath],{encoding:'utf8',windowsHide:true});
+const offline=process.env.YMCC_OFFLINE_CL;
+let run;
+if(offline){
+  const compile=spawnSync(offline,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','native-window-fixture.cpp','/Fe:native-window-fixture.exe','/link','user32.lib','shell32.lib'],{cwd:out,encoding:'utf8',windowsHide:true});
+  run=compile.status===0?spawnSync(path.join(out,'native-window-fixture.exe'),[],{cwd:out,encoding:'utf8',windowsHide:true}):compile;
+  if(compile.status===0)fs.writeFileSync(out+'/native-window-results.json',run.stdout||'');
+  fs.writeFileSync(out+'/native-compile.log',(compile.stdout||'')+(compile.stderr||''));
+}else run=spawnSync('cmd.exe',['/d','/c',recipePath],{encoding:'utf8',windowsHide:true});
 fs.writeFileSync(path.join(out,'native-check.log'),(run.stdout||'')+(run.stderr||''));
 if(run.status!==0){console.error(run.stdout,run.stderr);process.exit(run.status||1);}
 const report=JSON.parse(fs.readFileSync(path.join(out,'native-window-results.json'),'utf8'));

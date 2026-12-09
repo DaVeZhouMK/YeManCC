@@ -684,7 +684,7 @@ static json steamDeckMouseGet(){return sdmStateLocked();}
 static void steamSettingsQueue(const char*,bool=false);
 // Default settings tests never request module preparation; fail if the leaf is reached.
 static const char* nativeSteamPrepareSessionModuleProfile() noexcept { std::terminate(); }
-static json steamDeckMouseSet(const json& args){if(!args.contains("percent")||!args["percent"].is_number_integer())return {{"ok",false}};g_sdmEventPending=true;steamSettingsQueue("mouse-user");return sdmStateLocked();}
+static json steamDeckMouseSet(const json& args,const std::function<bool()>& power){if(!power||!power()||!args.contains("percent")||!args["percent"].is_number_integer())return {{"ok",false}};g_sdmEventPending=true;steamSettingsQueue("mouse-user");return sdmStateLocked();}
 //__PRODUCTION_OVERLAY_KICK__
 static unsigned monitorPowerEpoch=1;
 static bool monitorPowerReady=true;
