@@ -14,12 +14,14 @@ const originals={setTimeout,clearTimeout,now:Date.now};
 (globalThis as any).CustomEvent=class extends Event {detail:any;constructor(name:string,init:any){super(name);this.detail=init.detail;}};
 Object.assign(globalThis,{document:Object.assign(new EventTarget(),{visibilityState:'visible',createElement:()=>({content:{}})})});
 const win:any=new EventTarget();
+let power={phase:'ready',generation:1,known:true,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1};
+function nextReady(){power={...power,suspendSerial:power.suspendSerial+1,observedNotificationSequence:power.observedNotificationSequence+2,publicationRevision:power.publicationRevision+1};win.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:power}));}
 win.setTimeout=globalThis.setTimeout;win.clearTimeout=globalThis.clearTimeout;
 win.chrome={webview:{addEventListener(_name:string,cb:any){receive=cb;},postMessage(req:any){
  if(typeof req.id!=='number')return;calls.push(req);queueMicrotask(()=>{
  const reply=(value:any)=>receive({data:{id:req.id,result:value}});
  switch(req.cmd){
- case 'power.lifecycle':reply({phase:'ready',generation:1,known:true,hardwareWritesAllowed:true});break;
+ case 'power.lifecycle':reply({...power});break;
  case 'app.updateState':if(mode==='late-initialize'&&!initializationRequest){initializationRequest=req;break;}reply({...state});break;
  case 'app.checkUpdate':if(mode==='late-check'||holdProbe){manifestRequest=req;break;}reply(info);break;
  case 'app.downloadUpdate':pending=req;if(mode!=='missing-start')state={...req.args,phase:'downloading',stage:'download',downloadActive:true,activeDownloadOperation:req.args.operationId,downloadedBytes:1,attempt:1};break;
@@ -55,6 +57,14 @@ try{
   receive({data:{id:pending.id,result:'fixture-package'}});assert.equal(await downloading,true);
   m.updateSnapshot.phase='installing';assert.equal(await m.clearUpdateCache(),false);
   check('install cannot be interrupted by cache maintenance',()=>assert.equal(calls.some(c=>c.cmd==='app.clearUpdateCache'),false));
+ }else if(mode==='cleanup-power-reply'){
+  holdClear=true;const clear=m.clearUpdateCache();await flush();assert.ok(clearRequest);
+  assert.deepEqual(clearRequest.args.powerScope,[1,0,1]);assert.equal(clearRequest.args.powerPublicationRevision,1);
+  nextReady();await flush();m.updateSnapshot.phase='available';
+  win.dispatchEvent(new CustomEvent('ipc:update.progress',{detail:{operationId:clearRequest.args.operationId,phase:'idle'}}));
+  receive({data:{id:clearRequest.id,result:{ok:false,busy:false,powerInterrupted:true,bytesFreed:13}}});
+  assert.equal(await clear,false);
+  check('partial old deletion receipt preserves bytes without overwriting successor state',()=>{assert.equal(m.updateCacheState.bytesFreed,13);assert.equal(m.updateSnapshot.phase,'available');assert.equal(m.updateCacheState.busy,false);});
  }else if(mode==='cleanup-error'||mode==='cleanup-busy'||mode==='cleanup-idle'){
   clearError=mode==='cleanup-error';clearBusy=mode==='cleanup-busy';
   const ok=await m.clearUpdateCache();
@@ -80,6 +90,14 @@ try{
    check('clear releases successor-wait without waiting for a stuck manifest reply',()=>{assert.equal(m.updateSnapshot.phase,'idle');assert.equal(m.updateCacheState.busy,false);});
    receive({data:{id:manifestRequest.id,result:{...info,version:info.version.split('.').map((x,i)=>i===2?String(Number(x)+1):x).join('.')}}});await probing;
    check('late successor probe cannot write a target or restore cleared readiness',()=>{assert.equal(m.updateInfo.value,null);assert.equal(calls.some(c=>c.cmd==='app.updatePredownloadTarget'),false);});
+  }else if(mode==='cleanup-power-wait'){
+   retireNoProof=true;const clear=m.clearUpdateCache();await flush();assert.ok(retired);
+   nextReady();await flush();retireNoProof=false;await advance(1000);
+   check('old cleanup does not delete after waiting for background retirement across Ready',()=>{assert.equal(calls.some(c=>c.cmd==='app.clearUpdateCache'),false);});
+   assert.equal(await clear,false);receive({data:{id:pending.id,result:'fixture-package'}});await task;
+   check('a fresh explicit clear can run under the new Ready publication',()=>assert.equal(m.updateCacheState.busy,false));
+   assert.equal(await m.clearUpdateCache(),true);
+   assert.deepEqual(calls.find(c=>c.cmd==='app.clearUpdateCache').args.powerScope,[1,1,3]);
   }else if(mode==='cleanup-running'||mode==='cleanup-no-proof'){
    retireNoProof=mode==='cleanup-no-proof';holdClear=mode==='cleanup-running';
    const clear=m.clearUpdateCache();await flush();

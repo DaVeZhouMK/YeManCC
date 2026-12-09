@@ -10,6 +10,7 @@ import {actualGpuBridge} from './gpuScheduleFirstRun.mjs';
 // Only the terminal is simulated. The GPU declarations below this port are
 // extracted from yeman.ts by the same AST helper used by the bridge checks.
 const memoryPortSource=String.raw`
+import {getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
 const gpuInitial=JSON.parse(new URLSearchParams(location.search).get('gpu')||'{}');
 const gpuMemory={value:gpuInitial.missing?undefined:gpuInitial.value??null,ack:true,
  readError:!!gpuInitial.readError,writeError:false,wrongReadback:false,
@@ -24,7 +25,8 @@ async function invoke<T>(op:string,args:unknown):Promise<T>{
   if(typeof request.enabled!=='boolean'||request.powerScope.join(':')!=='4:6:9'||request.powerPublicationRevision!==3)throw Error('Unexpected GPU power permit');
   return await registry.write('HKLM','SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers','HwSchMode',request.enabled?2:1) as T;
  }
- if(op!=='gpuSchedule.getState'||JSON.stringify(args)!=='{}')throw Error('Unexpected GPU memory invoke command or arguments');
+ const current=getSharedPowerLifecycle();
+ if(op!=='gpuSchedule.getState'||JSON.stringify(args)!==JSON.stringify({powerScope:sharedPowerWriteScope(current),powerPublicationRevision:current?.publicationRevision}))throw Error('Unexpected GPU memory invoke command or arguments');
  const call={op,args,enabled:gpuMemory.osEnabled,failed:gpuMemory.osQueryError};gpuMemory.osQueries.push(call);
  if(call.failed)throw Error('fixture GPU state query denied');return {ok:true,enabled:call.enabled} as T;
 }

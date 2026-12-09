@@ -26,6 +26,14 @@
 #pragma comment(lib, "advapi32.lib")
 namespace ymcc::deckymirror {
 using Json = nlohmann::json;
+inline bool wallpaperReplyRequiresPower(const Json& message) {
+    const auto type=message.find("type");
+    if(type==message.end())return false;
+    if(*type=="wallpaper-foreground-hint")return true;
+    if(*type!="wallpaper"&&*type!="wallpaper-ready")return false;
+    const auto enabled=message.find("enabled");
+    return enabled==message.end()||*enabled!=false; // Only explicit OFF is exempt.
+}
 constexpr size_t kMaxPayload = 65536, kMaxHeader = 8192, kMaxQueue = 16;
 constexpr ULONGLONG kWriteProgressTimeoutMs = 10000;
 inline std::string randomHex(size_t count) {
@@ -341,8 +349,10 @@ public:
         return active_&&!connection.empty()&&connection==connection_&&runId==runId_&&connectionRevision==connectionRevision_;
     }
     bool reply(const std::string& connection,const Json& message,std::function<bool()> owner={}) {
+        const bool wallpaperPower=wallpaperReplyRequiresPower(message);
+        if(wallpaperPower&&!owner)return false;
+        if(owner&&((!wallpaperPower&&message.value("type",std::string{})!="hud")||!requestCurrent(owner)))return false;
         const auto text=message.dump();if(text.size()>kMaxPayload)return false;
-        if(owner&&(message.value("type",std::string{})!="hud"||!requestCurrent(owner)))return false;
         std::lock_guard lock(state_);
         if(!active_||connection.empty()||connection!=connection_||replies_.size()>=kMaxQueue||message.value("runId",std::string{})!=runId_)return false;
         if(message.value("type",std::string{})=="snapshot") {
@@ -354,6 +364,12 @@ public:
             revision_=static_cast<unsigned long long>(revision);
         }
         replies_.push_back({connection,encode(text),std::move(owner),0});WSASetEvent(sendEvent_);return true;
+    }
+    bool stopRun(const std::string& runId){
+        if(runId.empty())return false;
+        std::lock_guard lifecycle(life_);
+        {std::lock_guard lock(state_);if(runId_!=runId)return false;}
+        stopLocked();return true;
     }
     void stop(){std::lock_guard lifecycle(life_);stopLocked();}
 };

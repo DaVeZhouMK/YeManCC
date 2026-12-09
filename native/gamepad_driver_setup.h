@@ -65,20 +65,23 @@ public:
     }
     // Called only from the IPC IO pool on explicit page/foreground demand.
     // Cached snapshots remain lock-free while this bounded read-only child runs.
-    bool refreshUsbipObservation(const std::function<nlohmann::json(const std::wstring&)>& read) {
-        if (state()==NotStarted || active()) return false;
+    bool refreshUsbipObservation(const std::function<nlohmann::json(const std::wstring&)>& read,
+                                 const std::function<bool()>& current, const nlohmann::json& observationPower) {
+        if (!current || !current() || state()==NotStarted || active()) return false;
         std::unique_lock<std::mutex> observation(observationMutex_,std::try_to_lock);
         if (!observation.owns_lock()) return false;
         const auto now=GetTickCount64();
         if (observationStarted_ && now-lastObservationAt_<1000) return false;
-        observationStarted_=true;lastObservationAt_=now;
         std::wstring root;std::string session;
-        { std::lock_guard<std::mutex> guard(mutex_);if(active())return false;root=root_;session=sessionToken_; }
+        { std::lock_guard<std::mutex> guard(mutex_);if(!current()||active())return false;root=root_;session=sessionToken_; }
         const std::wstring command=quote(root+L"\\PowerControl\\redist\\HIDMaestroSetup.exe")+
             L" --usbip-observe --install-root "+quote(root)+L" --owner-pid "+std::to_wstring(GetCurrentProcessId())+
             L" --setup-session "+quote(std::wstring(session.begin(),session.end()));
         try {
+            if (!current()) return false;
+            observationStarted_=true;lastObservationAt_=now;
             const auto doc=read(command);
+            if (!current()) return false;
             const auto rootBytes=std::filesystem::path(root).u8string();
             if (!doc.is_object() || doc.value("batch",std::string{})!="GP-USBIP-OBSERVE-1" ||
                 doc.at("ownerPid").get<DWORD>()!=GetCurrentProcessId() || doc.value("session",std::string{})!=session ||
@@ -91,18 +94,19 @@ public:
             if (next.at("installedVersion").get_ref<const std::string&>().size()>128 || next.at("targetVersion").get_ref<const std::string&>().size()>128 || next.at("detail").get_ref<const std::string&>().size()>4096) return false;
             if ((phase=="current" || phase=="newer-preserved") && (next.at("installedVersion")=="" || next.at("targetVersion")=="")) return false;
             std::lock_guard<std::mutex> guard(mutex_);
-            if (active() || sessionToken_!=session) return false;
+            if (!current() || active() || sessionToken_!=session) return false;
             // A page read cannot clear a required reboot within this app session.
             if (usbipUpgrade_.value("phase",std::string{})=="reboot-required" && phase!="reboot-required") return false;
             next["observationOnly"]=true;
+            next["observationPower"]=observationPower;
             next["sequence"]=usbipUpgrade_.value("sequence",0u);
             if (next==usbipUpgrade_) return false;
             // Keep the startup attempt intact as history, separate from current inventory.
-            if (!usbipUpgrade_.value("observationOnly",false)) {
-                auto previous=std::make_shared<const nlohmann::json>(usbipUpgrade_);
-                std::atomic_store_explicit(&usbipMaintenancePublished_,std::move(previous),std::memory_order_release);
-            }
+            std::shared_ptr<const nlohmann::json> previous;
+            if (!usbipUpgrade_.value("observationOnly",false)) previous=std::make_shared<const nlohmann::json>(usbipUpgrade_);
             next["sequence"]=usbipUpgrade_.value("sequence",0u)+1u;
+            if (!current()) return false;
+            if (previous) std::atomic_store_explicit(&usbipMaintenancePublished_,std::move(previous),std::memory_order_release);
             usbipUpgrade_=std::move(next);publishUsbipLocked();return true;
         } catch (...) { return false; }
     }

@@ -435,8 +435,14 @@ static json base() {
         {"steamWrites",0},{"gameLaunches",0},{"focusWrites",0},{"deviceWrites",0},{"sleepWrites",0}};
 }
 static void publish(const std::shared_ptr<Control>& c,json value,bool logChange) {
-    const bool contactConnected=value.contains("contactConnected")&&value["contactConnected"].is_boolean()&&value["contactConnected"].get<bool>();
-    const bool transportConnected=value.contains("transportConnected")&&value["transportConnected"].is_boolean()&&value["transportConnected"].get<bool>();
+    const auto* fields=value.get_ptr<const json::object_t*>();
+    const auto connected=[&](const auto& key){
+        if(!fields)return false;
+        const auto found=fields->find(key);
+        return found!=fields->end()&&found->second.is_boolean()&&found->second.template get<bool>();
+    };
+    const bool contactConnected=connected("contactConnected");
+    const bool transportConnected=connected("transportConnected");
     value.update(base());value["contactConnected"]=contactConnected;value["transportConnected"]=transportConnected;value["observedAtTick"]=GetTickCount64();
     json logged;bool logPrepared=false,captureSelected=false,bindingStageSelected=false,preparationFailed=false;
     {std::lock_guard<std::mutex> lock(c->snapshotMx);
@@ -461,9 +467,11 @@ static void publish(const std::shared_ptr<Control>& c,json value,bool logChange)
         if(!logChange&&!logPrepared&&c->bindingStageExtraReportsRemaining){
             try{
                 const auto stage=[](const json& row)->const json*{
-                    if(!(row.contains("phase")&&row["phase"]=="idle"&&
-                         row.contains("reason")&&row["reason"]=="waiting-unique-original-instance"&&
-                         row.contains("active")&&row["active"]==false&&row.contains("linked")&&row["linked"]==false))return nullptr;
+                    const auto matches=[&](const char* key,const auto& expected){
+                        const auto found=row.find(key);return found!=row.end()&&*found==expected;
+                    };
+                    if(!matches("phase","idle")||!matches("reason","waiting-unique-original-instance")||
+                       !matches("active",false)||!matches("linked",false))return nullptr;
                     const auto binding=row.find("binding");
                     if(binding==row.end()||!binding->is_object())return nullptr;
                     const auto found=binding->find("stageV1");
@@ -729,7 +737,7 @@ static void run(const std::shared_ptr<Control>& c) {
             e.game=identity(gameHandle.value,game.pid,game.created,game.path,session);e.steam=identity(clientHandle.value,client.pid,client.created,client.root+L"\\steam.exe",session);
             json validation,shared,detail=base();e.sharedCandidate=sharedCandidate(game,shared);
             detail["originalGame"]={{"pid",game.pid},{"created",std::to_string(game.created)},{"path",W2U(game.path)},{"windowsSession",session}};
-            detail["steamClient"]=SleepSteamRecovery::clientIdentity(client);detail["appid"]=appid;detail["trackerGameIdExactString"]=gameId;detail["sharedCandidate"]=shared;
+            detail["steamClient"]=SleepSteamRecovery::clientIdentity(client);detail["appid"]=appid;detail["trackerGameIdExactString"]=gameId;detail["sharedCandidate"]=std::move(shared);
             HWND ownWindow=nullptr;
             if(e.game==IdentityStatus::Same){
                 ownWindow=diagnosticWindow.observe(e.tick,capturePower,notified,
@@ -782,8 +790,8 @@ static void run(const std::shared_ptr<Control>& c) {
                 // The primary verdict is consumed above; the snapshot owns both diagnostic trees.
                 detail["tracker"]={{"complete",tracker.complete},{"status",tracker.binding.status},{"appid",tracker.binding.appid},
                     {"gameIdExactString",tracker.gameId},{"log",std::move(tracker.log)},{"nativePrimary",std::move(tracker.primary)}};
-                e.validator=validate(game,validation);detail["ymccPidValidation"]=validation;
-                if(!ymcc::sleepsteam::unsignedDecimal(validation.value("rulesEpoch",std::string()),currentRecordRulesEpoch))currentRecordRulesEpoch=0;
+                e.validator=validate(game,validation);const auto& publishedValidation=(detail["ymccPidValidation"]=std::move(validation));
+                if(!ymcc::sleepsteam::unsignedDecimal(publishedValidation.value("rulesEpoch",std::string()),currentRecordRulesEpoch))currentRecordRulesEpoch=0;
                 if(g_powerLifecycle.load()==PowerLifecycle::Ready){
                     nativeRecordReadGeneration=currentPowerGeneration();
                     // Previous successful UI sample is PRE. Read before this round's
@@ -805,20 +813,28 @@ static void run(const std::shared_ptr<Control>& c) {
                         detail["overlayProviderCacheDiagnostic"]=ymcc::steamoverlayprovidercache::summarize(read,appid,game.pid,gameId);
                     }catch(...){} // Cache membership is never recovery admission.
                     detail["nativeFocusFeedback"]=compareNativeFocus(read,appid,game.pid);
-                    const auto lifetime=compareNativeAppLifetime(read,appid);detail["nativeAppLifetimeFeedback"]=lifetime;
+                    const auto& lifetime=(detail["nativeAppLifetimeFeedback"]=compareNativeAppLifetime(read,appid));
                     const auto lifetimeSequence=number(lifetime,"latestEventSequence");
                     lifetimeChanged=lifetimeSequence>lastLifetimeEventSequence;
                     if(lifetimeSequence>lastLifetimeEventSequence)lastLifetimeEventSequence=lifetimeSequence;
                     const auto readReason=read.value("reason",std::string());
                     if(readReason=="steam-account-changed")e.account=AccountStatus::Changed;
                     else if(readReason=="steam-session-changed"){e.steam=IdentityStatus::Unknown;detail["steamReadFailureInterpretation"]="unavailable-unless-independent-identity-change-proven";}
-                    if(flag(read,"ok")&&read.contains("mutated")&&read["mutated"].is_boolean()&&!flag(read,"mutated")){
-                        e.transportAvailable=true;e.account=AccountStatus::Same;
-                        if(read.contains("overviews")&&read["overviews"].is_array())for(const auto& row:read["overviews"]){
-                            if(number(row,"appid")!=appid||!row.contains("gameidString")||!row["gameidString"].is_string()||row["gameidString"].get<std::string>()!=gameId||!flag(row,"overviewAvailable")||!row.contains("inRunningList")||!row["inRunningList"].is_boolean())continue;
-                            const auto status=number(row,"localDisplayStatus");
-                            if(status==4||status==1)e.ui=flag(row,"inRunningList")?UiStatus::RunningAndListed:UiStatus::RunningMissingList;
-                            else if(status==11)e.ui=UiStatus::NotRunning;
+                    if(flag(read,"ok")){
+                        const auto mutated=read.find("mutated");
+                        if(mutated!=read.end()&&mutated->is_boolean()&&!mutated->get<bool>()){
+                            e.transportAvailable=true;e.account=AccountStatus::Same;
+                            const auto overviews=read.find("overviews");
+                            if(overviews!=read.end()&&overviews->is_array())for(const auto& row:*overviews){
+                                if(number(row,"appid")!=appid)continue;
+                                const auto id=row.find("gameidString");
+                                if(id==row.end()||!id->is_string()||id->get_ref<const std::string&>()!=gameId||!flag(row,"overviewAvailable"))continue;
+                                const auto listed=row.find("inRunningList");
+                                if(listed==row.end()||!listed->is_boolean())continue;
+                                const auto status=number(row,"localDisplayStatus");
+                                if(status==4||status==1)e.ui=listed->get<bool>()?UiStatus::RunningAndListed:UiStatus::RunningMissingList;
+                                else if(status==11)e.ui=UiStatus::NotRunning;
+                            }
                         }
                     }
                     // Raw consumers above are finished. Transfer the same sanitized

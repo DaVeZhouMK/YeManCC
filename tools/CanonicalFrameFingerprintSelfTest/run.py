@@ -1,8 +1,34 @@
 from pathlib import Path
-import argparse,hashlib,json,os,re,subprocess,sys,datetime
-p=argparse.ArgumentParser();p.add_argument('--before',required=True);p.add_argument('--output',required=True);args=p.parse_args()
-HERE=Path(__file__).resolve().parent;PROJECT=HERE.parent.parent;OUT=Path(args.output).resolve();OUT.mkdir(parents=True,exist_ok=True)
-BEFORE=Path(args.before).resolve();beforeBytes=BEFORE.read_bytes();source=beforeBytes.decode('utf-8-sig');helperPath=PROJECT/'InputHost/CanonicalFrameFingerprintMemo.cs';helperBytes=helperPath.read_bytes();helper=helperBytes.decode('utf-8-sig')
+import argparse,hashlib,json,os,re,runpy,stat,subprocess,sys,datetime
+
+HERE=Path(__file__).resolve().parent
+PROJECT=HERE.parent.parent
+WORKSPACE=PROJECT.parents[2]
+p=argparse.ArgumentParser()
+p.add_argument('--before',required=True,help='Saved InputHost Program.cs inside the workspace')
+p.add_argument('--output',help='Retain evidence in a new workspace directory (default: self-cleaning scratch)')
+args=p.parse_args()
+if os.name!='nt' or (WORKSPACE/'Mainline/YeManCC-source/YeManCC')!=PROJECT or WORKSPACE!=Path(r'G:\YeManCC-Work'):
+ p.error('run the fixture from the sole G:/YeManCC-Work mainline')
+scope=runpy.run_path(str(HERE.parent/'fixtures/sleep_residency/output_scope.py'))
+rawBefore=Path(args.before)
+if not rawBefore.name or rawBefore.suffix.lower()!='.cs' or ':' in rawBefore.name or rawBefore.name.endswith(' '):
+ p.error('before input must be an ordinary .cs file')
+BEFORE=scope['checked_output'](p,WORKSPACE,rawBefore.absolute().parent)/rawBefore.name
+try:
+ info=BEFORE.lstat()
+ if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_file_attributes&stat.FILE_ATTRIBUTE_REPARSE_POINT or
+     BEFORE.resolve(strict=True)!=BEFORE or info.st_size>16*1024*1024):
+  p.error('before input must be an ordinary workspace file within the input budget')
+except OSError as error:p.error(f'cannot inspect before input: {error}')
+if args.output is None:
+ args.before=str(BEFORE)
+ os.environ['YMCC_FINGERPRINT_EPHEMERAL']='1'
+ status=scope['run_ephemeral'](p,WORKSPACE,args,Path(__file__).resolve(),'fingerprint-',output_flag='--output')
+ print('FIXTURE_SCRATCH_CLEANED',flush=True)
+ raise SystemExit(status)
+OUT=scope['reserve_output'](p,WORKSPACE,args.output)
+beforeBytes=BEFORE.read_bytes();source=beforeBytes.decode('utf-8-sig');helperPath=PROJECT/'InputHost/CanonicalFrameFingerprintMemo.cs';helperBytes=helperPath.read_bytes();helper=helperBytes.decode('utf-8-sig')
 def extract(name):
  match=re.search(r'^    private static (?:string|void) '+name+r'\([^\n]*\)',source,re.M)
  if not match:raise ValueError('missing exact before function '+name)
@@ -34,17 +60,29 @@ if currentMatch and 'CanonicalFrameFingerprintMemo.GetOrCompute' in currentMatch
 else: manifest['actualIntegratedFunctionMatchesCandidate']=False
 manifest['toolFiles']=[{'path':str(x),'sha256':sha(x.read_bytes())} for x in [HERE/'Program.cs',HERE/'CanonicalFrameFingerprintSelfTest.csproj',Path(__file__)]]
 (OUT/'input-source-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n','utf-8')
-env=os.environ.copy();env.update({'DOTNET_CLI_HOME':str(OUT/'dotnet-home'),'NUGET_PACKAGES':str(OUT/'nuget'),'DOTNET_CLI_TELEMETRY_OPTOUT':'1','DOTNET_SKIP_FIRST_TIME_EXPERIENCE':'1','DOTNET_GENERATE_ASPNET_CERTIFICATE':'false','TEMP':str(OUT/'temp'),'TMP':str(OUT/'temp')})
-(OUT/'temp').mkdir(exist_ok=True)
-cmd=['dotnet','build',str(HERE/'CanonicalFrameFingerprintSelfTest.csproj'),'-c','Release','--nologo','-p:EvidenceRoot='+str(OUT),'-p:BaseIntermediateOutputPath='+str(OUT/'obj')+os.sep,'-p:OutputPath='+str(OUT/'bin')+os.sep,'-p:RestoreIgnoreFailedSources=true','-p:NuGetAudit=false']
+env=os.environ.copy()
+scope['bind_output_environment'](OUT,env)
+env.update({name:str(OUT/leaf) for name,leaf in {'USERPROFILE':'profile','LOCALAPPDATA':'profile/Local',
+ 'APPDATA':'profile/Roaming','DOTNET_CLI_HOME':'dotnet-home','NUGET_PACKAGES':'nuget',
+ 'NUGET_HTTP_CACHE_PATH':'http-cache','NUGET_PLUGINS_CACHE_PATH':'plugins-cache','NUGET_SCRATCH':'nuget-temp'}.items()})
+env.update(DOTNET_CLI_TELEMETRY_OPTOUT='1',DOTNET_NOLOGO='1',DOTNET_GENERATE_ASPNET_CERTIFICATE='false',
+ DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='0',DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE='true',DOTNET_CLI_USE_MSBUILD_SERVER='0',
+ DOTNET_EnableDiagnostics='0',MSBUILDDISABLENODEREUSE='1')
+dotnet=WORKSPACE/'Environment/Toolchains/dotnet-sdk/10.0.400/dotnet.exe'
+if not dotnet.is_file() or not dotnet.resolve(strict=True).is_relative_to(WORKSPACE):p.error('workspace-local .NET SDK is missing')
+config=OUT/'NuGet.Config';config.write_text('<configuration><packageSources><clear /></packageSources></configuration>','utf-8')
+cmd=[str(dotnet),'build',str(HERE/'CanonicalFrameFingerprintSelfTest.csproj'),'-c','Release','--nologo','--disable-build-servers','-p:EvidenceRoot='+str(OUT),'-p:BaseIntermediateOutputPath='+str(OUT/'obj')+os.sep,'-p:OutputPath='+str(OUT/'bin')+os.sep,'-p:RestoreConfigFile='+str(config),'-p:NuGetAudit=false','-p:UseSharedCompilation=false']
 with (OUT/'build.log').open('w',encoding='utf-8') as f:result=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,env=env)
 if result.returncode:
  print((OUT/'build.log').read_text('utf-8'));sys.exit(result.returncode)
 binary=OUT/'bin/CanonicalFrameFingerprintSelfTest.dll'
-with (OUT/'run.log').open('w',encoding='utf-8') as f:result=subprocess.run(['dotnet',str(binary),str(OUT)],stdout=f,stderr=subprocess.STDOUT,env=env)
+with (OUT/'run.log').open('w',encoding='utf-8') as f:result=subprocess.run([str(dotnet),str(binary),str(OUT)],stdout=f,stderr=subprocess.STDOUT,env=env)
 manifest['binarySha256']=sha(binary.read_bytes());manifest['exitCode']=result.returncode;manifest['helperUnchangedDuringRun']=helperBytes==helperPath.read_bytes();manifest['beforeUnchangedDuringRun']=beforeBytes==BEFORE.read_bytes();(OUT/'run-binding.json').write_text(json.dumps(manifest,indent=2)+'\n','utf-8')
 if result.returncode:
  print((OUT/'run.log').read_text('utf-8'));sys.exit(result.returncode)
+if not manifest['helperUnchangedDuringRun'] or not manifest['beforeUnchangedDuringRun']:
+ raise RuntimeError('fixture inputs changed during replay')
 r=json.loads((OUT/'results.json').read_text('utf-8'));print('CORRECTNESS',r['correctness']);print('DYNAMIC_GATE',r['benchmarks']['dynamicGatePassed'])
 for x in r['benchmarks']['cases']:print(x['name'],'old_ns',round(x['oldMedianNs'],2),'new_ns',round(x['newMedianNs'],2),'ratio',round(x['ratio'],3),'old_bytes',x['oldBytesPerCall'],'new_bytes',x['newBytesPerCall'])
-print('EVIDENCE',OUT)
+print('SOURCE_BINDING',json.dumps({key:manifest.get(key) for key in ('beforeProgramSha256','helperSha256','actualIntegratedFunctionMatchesCandidate','binarySha256')}))
+if os.environ.get('YMCC_FINGERPRINT_EPHEMERAL')!='1':print('EVIDENCE',OUT)

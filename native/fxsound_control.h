@@ -201,14 +201,22 @@ inline bool settings(std::wstring& preset,bool& power) {
     std::string bytes;bool exists=false;std::wstring reason;
     return readConfigFile(base/L"FxSound"/L"FxSound.settings",bytes,exists,reason)&&exists&&fxConfigState(bytes,preset,power);
 }
-inline ControlState observe(ULONGLONG maxAge = 0) {
+inline ControlState observe(ULONGLONG maxAge = 0, const std::function<bool()>& allowed = {}) {
+    if(allowed&&!allowed())return {};
     ControlState state;state.installed=!executable().empty();
+    if(allowed&&!allowed())return {};
     const auto process=processState(maxAge);
+    if(allowed&&!allowed())return {};
     std::atomic<bool> enabled{true};ComPtr<IMMDeviceEnumerator> enumerator;
-    if(SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&enumerator)))){WindowsPort port(enumerator.Get(),enabled);state.audio=port.read(process);}
+    if(SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&enumerator)))){
+        if(allowed&&!allowed())return {};
+        WindowsPort port(enumerator.Get(),enabled,allowed);state.audio=port.read(process);
+    }
+    if(allowed&&!allowed())return {};
     state.running=process==ProcessState::running;
     if(process==ProcessState::unknown){state.reason=L"FxSound 进程状态待确认";return state;}
     bool power=false;const bool haveSettings=settings(state.preset,power);state.selected=haveSettings&&state.preset==presetName;
+    if(allowed&&!allowed())return {};
     state.known=!state.running||haveSettings&&state.audio.valid;
     // Disk settings alone cannot prove the audio route. All multimedia playback
     // must currently pass through the FxSound endpoint to display ON.
@@ -216,22 +224,24 @@ inline ControlState observe(ULONGLONG maxAge = 0) {
     if(state.audio.valid){const auto* device=state.audio.find(state.audio.defaults[1]);if(device)state.output=device->name;}
     return state;
 }
-inline bool supplementPreset(const std::filesystem::path& target,const std::vector<std::filesystem::path>& sources,bool& copied,std::wstring& reason) {
+inline bool supplementPreset(const std::filesystem::path& target,const std::vector<std::filesystem::path>& sources,bool& copied,std::wstring& reason,const std::function<bool()>& allowed=[] {return true;}) {
     copied=false;const auto regular=[](DWORD flags){return flags!=INVALID_FILE_ATTRIBUTES&&!(flags&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT));};
     const auto current=GetFileAttributesW(target.c_str());if(regular(current))return true;
     if(current!=INVALID_FILE_ATTRIBUTES){reason=L"预设路径不是普通文件";return false;}
     const auto error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND){reason=L"预设路径无法读取，未修改";return false;}
+    if(!allowed()){reason=L"操作已取消";return false;}
     std::error_code directoryError;std::filesystem::create_directories(target.parent_path(),directoryError);if(directoryError){reason=L"无法创建预设目录";return false;}
     for(const auto& source:sources){if(!regular(GetFileAttributesW(source.c_str())))continue;
+        if(!allowed()){reason=L"操作已取消";return false;}
         if(CopyFileW(source.c_str(),target.c_str(),TRUE)){copied=true;return true;}
         const auto copyError=GetLastError();if(copyError==ERROR_FILE_EXISTS||copyError==ERROR_ALREADY_EXISTS)return regular(GetFileAttributesW(target.c_str()));
         reason=L"补齐预设失败";return false;
     }reason=L"缺少移动端通用音频优化预设备份";return false;
 }
-inline bool ensurePreset(const std::filesystem::path& fallback,bool& copied,std::wstring& reason) {
+inline bool ensurePreset(const std::filesystem::path& fallback,bool& copied,std::wstring& reason,const std::function<bool()>& allowed) {
     const auto base=roaming();if(base.empty()){reason=L"无法定位当前用户配置目录";return false;}
     return supplementPreset(base/L"FxSound"/L"Presets"/presetFile,
-        {std::filesystem::path(LR"(C:\SOFT\FxSound\FxSound\Presets)")/presetFile,std::filesystem::path(LR"(C:\SOFT\FxSound)")/presetFile,fallback/presetFile},copied,reason);
+        {std::filesystem::path(LR"(C:\SOFT\FxSound\FxSound\Presets)")/presetFile,std::filesystem::path(LR"(C:\SOFT\FxSound)")/presetFile,fallback/presetFile},copied,reason,allowed);
 }
 // JUCE 6/7 dispatchNextMessage handles WM_QUIT by invoking the app's
 // systemRequestedQuit(), which in FxSound calls quit() and its normal shutdown.
@@ -247,7 +257,7 @@ inline bool gracefulExit(const FxIdentity& process,const std::function<bool()>& 
     }
     if(!thread||!allowed()||!current(process))return false;
     HANDLE handle=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,process.pid);if(!handle)return false;
-    bool ok=PostThreadMessageW(thread,WM_QUIT,0,0)!=FALSE;
+    bool ok=current(process)&&allowed()&&PostThreadMessageW(thread,WM_QUIT,0,0)!=FALSE;
     if(ok)for(int n=0;n<100&&allowed();++n){if(WaitForSingleObject(handle,100)==WAIT_OBJECT_0)break;}
     ok=ok&&WaitForSingleObject(handle,0)==WAIT_OBJECT_0;CloseHandle(handle);return ok;
 }
@@ -280,7 +290,7 @@ inline bool rewriteConfig(const std::string& before,const std::string& version,s
     for(const auto& target:desired){unsigned count=0;for(const auto& value:verified.children)if(value.key==target.first){++count;if(!value.hasValue||value.value!=target.second){reason=L"FxSound 静默配置回读不一致";return false;}}if(count!=1){reason=L"FxSound 静默配置字段不唯一";return false;}}
     after=std::move(candidate);return true;
 }
-inline bool prepareConfigAt(const std::filesystem::path& path,const std::string& version,const std::function<bool()>& stopped,std::wstring& reason) {
+inline bool prepareConfigAt(const std::filesystem::path& path,const std::string& version,const std::function<bool()>& stopped,std::wstring& reason,const std::function<bool()>& allowed=[] {return true;}) {
     struct Temporary{std::filesystem::path path;bool owned=false;~Temporary(){if(owned)DeleteFileW(path.c_str());}} temporary;
     try{
         if(!path.is_absolute()||!fxConfigVersion(version)){reason=L"FxSound 配置路径或版本无法确认";return false;}
@@ -293,7 +303,9 @@ inline bool prepareConfigAt(const std::filesystem::path& path,const std::string&
         if(!rewriteConfig(recover?std::string():before.bytes,version,after,reason))return false;
         if(!recover&&before.kind==FxConfigImage::Kind::readable&&before.bytes==after)return true;
         if(!stopped()){reason=L"FxSound 被其他入口启动，未写配置";return false;}
+        if(!allowed()){reason=L"操作已取消";return false;}
         std::error_code error;std::filesystem::create_directories(path.parent_path(),error);if(error){reason=L"无法创建 FxSound 配置目录";return false;}
+        if(!allowed()){reason=L"操作已取消";return false;}
         temporary.path=path.wstring()+L".ymcc-"+fxConfigSuffix()+L".tmp";HANDLE file=CreateFileW(temporary.path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file==INVALID_HANDLE_VALUE){reason=L"写入静默配置失败";return false;}temporary.owned=true;
         DWORD written=0;const bool saved=WriteFile(file,after.data(),static_cast<DWORD>(after.size()),&written,nullptr)&&written==after.size()&&FlushFileBuffers(file);CloseHandle(file);
@@ -302,6 +314,7 @@ inline bool prepareConfigAt(const std::filesystem::path& path,const std::string&
         if(!fxConfigSameImage(before,fxConfigImage(path))){reason=L"FxSound 配置已被其他入口更改";return false;}
         std::filesystem::path archive;
         if(recover){archive=path.wstring()+L".ymcc-invalid-"+fxConfigSuffix();
+            if(!allowed()){reason=L"操作已取消";return false;}
             if(!MoveFileExW(path.c_str(),archive.c_str(),MOVEFILE_WRITE_THROUGH)){reason=L"无法保留损坏的 FxSound 配置，未重置";return false;}
             if(!fxConfigSameImage(before,fxConfigImage(archive))||fxConfigImage(path).kind!=FxConfigImage::Kind::missing){reason=L"FxSound 原配置归档尚未确认";return false;}}
         if(!stopped()){
@@ -309,6 +322,12 @@ inline bool prepareConfigAt(const std::filesystem::path& path,const std::string&
             reason=L"FxSound 在保存前重新启动，未写配置";return false;}
         if((!recover&&!fxConfigSameImage(before,fxConfigImage(path)))||(recover&&(fxConfigImage(path).kind!=FxConfigImage::Kind::missing||!fxConfigSameImage(before,fxConfigImage(archive))))){reason=L"FxSound 配置在发布前改变，原记录保留";return false;}
         const DWORD flags=MOVEFILE_WRITE_THROUGH|(!recover&&before.kind==FxConfigImage::Kind::readable?MOVEFILE_REPLACE_EXISTING:0);
+        if(!allowed()){
+            // Only settle this transaction's verified archive, never overwrite a foreign replacement.
+            if(!archive.empty()&&fxConfigImage(path).kind==FxConfigImage::Kind::missing&&fxConfigSameImage(before,fxConfigImage(archive)))
+                MoveFileExW(archive.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH);
+            reason=L"操作已取消";return false;
+        }
         if(!MoveFileExW(temporary.path.c_str(),path.c_str(),flags)){
             // A foreign newly created path is never overwritten by rollback.
             if(!archive.empty()&&fxConfigImage(path).kind==FxConfigImage::Kind::missing)MoveFileExW(archive.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH);
@@ -318,21 +337,21 @@ inline bool prepareConfigAt(const std::filesystem::path& path,const std::string&
         return true;
     }catch(...){reason=L"FxSound 配置处理失败，原记录保留待重试";return false;}
 }
-inline bool prepareConfig(std::wstring& reason) {
+inline bool prepareConfig(std::wstring& reason,const std::function<bool()>& allowed) {
     const auto base=roaming();if(base.empty()){reason=L"无法定位当前用户配置目录";return false;}
-    return prepareConfigAt(base/L"FxSound"/L"FxSound.settings",installedVersion(),[]{return processState()==ProcessState::stopped;},reason);
+    return prepareConfigAt(base/L"FxSound"/L"FxSound.settings",installedVersion(),[]{return processState()==ProcessState::stopped;},reason,allowed);
 }
 inline bool restoreStoppedOutput(ControlResult& result,const std::function<bool()>& allowed) {
     // Run the exact existing Settings repair consumer after graceful exit. A
     // simultaneous startup/manual launch cancels recovery rather than racing it.
     std::atomic<bool> repairEnabled{true};ComPtr<IMMDeviceEnumerator> enumerator;
     if(FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&enumerator)))){result.reason=L"无法读取音频设备";return false;}
-    WindowsPort port(enumerator.Get(),repairEnabled);Recovery repair;
+    WindowsPort port(enumerator.Get(),repairEnabled,allowed);Recovery repair;
     while(!repair.finished&&allowed()){
-        for(const auto& attempt:repair.step(port,GetTickCount64(),true)){if(!attempt.ok){result.reason=L"FxSound 已退出，系统扬声器修复失败";return false;}result.repaired=true;}
+        for(const auto& attempt:repair.step(port,GetTickCount64(),allowed)){if(!attempt.ok){result.reason=L"FxSound 已退出，系统扬声器修复失败";return false;}result.repaired=true;}
         if(!repair.finished)Sleep(250);
     }
-    result.state=observe();
+    result.state=observe(0,allowed);
     if(!allowed()){result.reason=L"操作已取消";return false;}
     if(!result.state.known||result.state.running){result.reason=L"FxSound 已被开机项或其他入口重新启动";return false;}
     if(!result.state.audio.valid||result.state.audio.hasFxDefault()){result.reason=L"FxSound 已退出，扬声器恢复待确认";return false;}
@@ -344,7 +363,7 @@ inline ControlResult setEnabled(bool enabled,const std::filesystem::path& fallba
     static std::mutex transaction;std::unique_lock<std::mutex> lock(transaction,std::try_to_lock);
     ControlResult result;if(!lock.owns_lock()){result.reason=L"音质开关正在处理";return result;}
     auto finish=[&](const std::wstring& reason){
-        result.reason=reason;result.state=observe();
+        result.reason=reason;result.state=observe(0,allowed);
         // A failed ON may have normally closed an older instance. Its virtual
         // default must not be left without a process after a config/start error.
         if(enabled&&!result.state.running&&result.state.audio.valid&&result.state.audio.hasFxDefault()&&allowed()){
@@ -358,18 +377,18 @@ inline ControlResult setEnabled(bool enabled,const std::filesystem::path& fallba
     auto process=identity();result.reused=process.pid!=0;
     if(!allowed())return finish(L"操作已取消");
     if(enabled) {
-        if(!ensurePreset(fallback,result.copied,result.reason))return finish(result.reason);
+        if(!ensurePreset(fallback,result.copied,result.reason,allowed))return finish(result.reason);
         if(executable().empty())return finish(L"未安装 FxSound");
-        const auto existing=observe();if(!allowed())return finish(L"操作已取消");if(existing.enabled){result.ok=true;result.state=existing;result.reason=L"音质优化已开启";return result;}
+        const auto existing=observe(0,allowed);if(!allowed())return finish(L"操作已取消");if(existing.enabled){result.ok=true;result.state=existing;result.reason=L"音质优化已开启";return result;}
         if(processState()==ProcessState::running&&!process.pid)return finish(L"FxSound 实例身份待确认");
         if(process.pid&&!gracefulExit(process,allowed))return finish(L"FxSound 后台正常退出失败");
         if(!allowed())return finish(L"操作已取消");
-        if(!prepareConfig(result.reason))return finish(result.reason);
+        if(!prepareConfig(result.reason,allowed))return finish(result.reason);
         if(processState()!=ProcessState::stopped)return finish(L"FxSound 已被其他入口启动，请重试");
         auto path=executable();auto parameters=std::wstring(L"--preset=\"")+presetName+L"\"";
         SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_FLAG_NO_UI;info.lpVerb=L"open";info.lpFile=path.c_str();info.lpParameters=parameters.c_str();info.nShow=SW_HIDE;
         if(!allowed()||!ShellExecuteExW(&info))return finish(L"系统启动 FxSound 失败");if(info.hProcess)CloseHandle(info.hProcess);
-        for(int verify=0;verify<150&&allowed();++verify){Sleep(100);result.state=observe();if(!allowed())return finish(L"操作已取消");if(result.state.enabled){result.ok=true;result.reason=L"音质优化已开启";return result;}}
+        for(int verify=0;verify<150&&allowed();++verify){Sleep(100);result.state=observe(0,allowed);if(!allowed())return finish(L"操作已取消");if(result.state.enabled){result.ok=true;result.reason=L"音质优化已开启";return result;}}
         return finish(L"FxSound 已收到请求，实际音效或输出尚未确认");
     }
     if(processState()==ProcessState::running&&!process.pid)return finish(L"FxSound 实例身份待确认，未退出或修复");

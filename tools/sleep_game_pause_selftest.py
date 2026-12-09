@@ -271,7 +271,7 @@ struct RecoveryEntry {std::wstring dir;DWORD pid=0;ULONGLONG created=0,sleepOwne
 struct { ULONGLONG generation=0;std::vector<RecoveryEntry> entries; } g_sgWakeRecovery;
 bool g_guardEnabled=true, g_sgPauseResume=true, g_sgRepairEligible=true, g_sgRetryInProgress=false;
 bool g_sgModernStandbyActive=true, g_sgModernWakeClassified=false, g_sgSleepIntentArmed=false;
-bool g_sgSleepQueryGateClosed=false, g_sgSleepQueryOwnsGeneration=false, g_sgPowerButtonSleepConfigured=true;
+bool g_sgSleepQueryGateClosed=false, g_sgSleepQueryOwnsGeneration=false;
 bool g_sgRetryEntryFailure=true, g_sgRetrySleepTimeout=false;
 ULONGLONG g_sgModernWakeClassifiedTick=0, g_sgModernStandbyGeneration=7, g_sgLastModernStandbyIntentTick=0;
 ULONGLONG g_sgSleepQueryGeneration=0, g_sgRetryDueTick=0, g_lastResumeNotifyTick=0, g_sgSleepTriggerTick=0;
@@ -324,13 +324,18 @@ void Sleep(DWORD){if(resumeDelayHook){auto hook=std::exchange(resumeDelayHook,{}
 void KillTimer(int,int){}
 const char* powerLifecycleName(PowerLifecycle){return "test";}
 template<class... T> void traceLog(const char*,T...){}
-void sgRecordFact(const char* event,const json& details=json::object()){facts.emplace_back(event,details);}
+const char* s0FaultFact=nullptr;
+void sgRecordFact(const char* event,const json& details=json::object()){
+ if(s0FaultFact&&strcmp(event,s0FaultFact)==0)throw std::bad_alloc{};
+ facts.emplace_back(event,details);
+}
 void appendNativeLifecycleLog(const char*,const json&){}
 void appendFanLifecycleLog(const char*,const json&){}
 void fanHostScheduleEmergencyResume(ULONGLONG){}
 void deckySidebarResumeAfterIntent(ULONGLONG){} // transport memory port; Decky recovery is separately tested
 std::vector<std::pair<std::string,json>> emittedEvents;
-void ipc_emit(const char* name,const json& details){emittedEvents.emplace_back(name,details);}
+std::function<void()> s0NotificationHook;
+void ipc_emit(const char* name,const json& details){emittedEvents.emplace_back(name,details);if(strcmp(name,"power.suspending")==0&&s0NotificationHook)s0NotificationHook();}
 bool sgPlatformIsAlwaysOnAlwaysConnected(){return aoac;}
 // This PID-only fixture supplies S0 intent explicitly; capability routing is
 // tested with real production handlers in the S3/non-user companion replay.
@@ -341,7 +346,8 @@ bool nativeValveValidateOwnedSuspendedTarget(const std::wstring& dir,DWORD pid,U
  return markerExists && pid==100 && created==markerCreated && created==actualCreated;
 }
 bool sgReadSleepTarget(SgSleepTarget& target){target=g_sgSleepTarget; return target.captured;}
-void sgClearSleepTarget(){g_sgSleepTarget={};}
+std::function<void()> s0ClearPreviousTargetHook;
+void sgClearSleepTarget(){g_sgSleepTarget={};if(s0ClearPreviousTargetHook){auto hook=std::exchange(s0ClearPreviousTargetHook,{});hook();}}
 void sgClearSleepTargetIfMatches(const SgSleepTarget& target){
  if(g_sgSleepTarget.pid==target.pid && g_sgSleepTarget.processCreated==target.processCreated && g_sgSleepTarget.powerGeneration==target.powerGeneration)sgClearSleepTarget();
 }
@@ -434,23 +440,21 @@ void sgHandheldSleepSensorsOnly(const char*){}
 void sgStopMonitorEntryFailureTimer(const char*){}
 void fanHostScheduleEmergencySuspend(const char*,ULONGLONG,ULONGLONG=0){}
 void sleepRecoveryAutoCancelPreparedSuspend(){}
-bool sgPowerButtonSleepConfigured(){return true;}
 bool sgHibernateAvailable(){return true;}
 void sgQueueWork(SgWork work,ULONGLONG gen,ULONGLONG=0,const SgWorkItem* =nullptr){queue.emplace_back(work,gen);}
 void sgMarkSleepTrigger(){g_sgTask.generation=currentPowerGeneration();g_sgRepairEligible=g_guardEnabled&&g_sgSleepIntentArmed;g_sgSleepCycleActive=g_sgRepairEligible;g_sgGameActuallySuspended=false;g_sgSleepIntentArmed=false;}
 void sgClearUserStandby(const char*){++abortCalls;}
 void inputHostRequestPowerRearm(ULONGLONG,const char*){}
 bool sgS0EntryFailureEligible(int reason,ULONGLONG){return reason==7 || reason==8;}
-bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*){return false;}
 void sgObserveUnattributedSleepRetryFailure(const char*,int,ULONGLONG){}
-void sgStartSleepRetry(SgRetryKind kind,const char*){g_sgTask.retryKind=kind;g_sgRetryInProgress=true;}
+void sgStartSleepRetry(SgRetryKind kind,const char*,const ymcc::sleeprequest::CompletionWitness* =nullptr,ULONGLONG=0,ULONGLONG=0){g_sgTask.retryKind=kind;g_sgRetryInProgress=true;}
 '''
 names = ['initialPowerGeneration','hardwareWriteAllowed','beginHardwareWriteLease','endHardwareWriteLease',
          'sgShouldKeepInputDuringStandby','sgVirtualWriterAllowedNow',
          'sgReadResumeMarkerChecked','sgResumeMarkerDefinitelyStale',
          'sgResumeSleepTargetUnlocked','sgResumeSleepTarget','sgRecordManualGameControlReceipt','sgRecordSleepPauseReceipt','sgPauseSleepTarget',
          'sgRealWake','sgAbortSleepIntent','sgCancelEntryFailureRetry','sgHandheldResumeInputOnWake','handlePowerResumeNotification',
-         'sgBeginModernStandbyIntent','sgHandleModernStandbyWake']
+         'sgIgnoreSupersededModernStandbyIntent','sgBeginModernStandbyIntent','sgHandleModernStandbyWake']
 if re.search(r'static SgResumeResult sgResumeHibernateSleepTarget\(', source):
     names.insert(names.index('sgRealWake'), 'sgResumeHibernateSleepTarget')
 import runpy
@@ -595,6 +599,63 @@ int main(){
  sgBeginModernStandbyIntent(sgNowFileTime());assert(currentPowerGeneration()==8&&queue.size()==1);freeze();sgBeginModernStandbyIntent(sgNowFileTime());
  assert(suspendCalls==1&&queue.size()==1&&abortCalls==0);
  pass("506 first and duplicate 506 queue one pause transaction");
+ for(bool alreadySuspending:{false,true})for(unsigned mode:{0U,1U,2U}){
+  reset();g_sgModernStandbyActive=false;
+  g_powerLifecycle=alreadySuspending?PowerLifecycle::Suspending:PowerLifecycle::Ready;
+  const auto original=sgNowFileTime();
+  if(mode==0)g_sgOriginalPowerButtonWakeFileTime=original;
+  else g_sleepPowerDispatch.resume={1,mode==1?original+1:0};
+  sgBeginModernStandbyIntent(original);
+  assert(currentPowerGeneration()==7&&!g_sgModernStandbyActive&&g_hardwareWriteGate&&queue.empty()&&emittedEvents.empty());
+  assert(g_powerLifecycle==(alreadySuspending?PowerLifecycle::Suspending:PowerLifecycle::Ready));
+  assert(facts.back().first=="s0-intent-ignored"&&facts.back().second.at("stage")=="before-lifecycle");
+  g_sleepPowerDispatch.resume={};g_sgOriginalPowerButtonWakeFileTime=0;
+ }
+ pass("506 superseded before delivery neither joins nor opens a sleep transaction");
+ reset();g_sgModernStandbyActive=false;g_powerLifecycle=PowerLifecycle::Ready;
+ g_sgSleepTarget.captured=true;
+ const auto cleanupOriginal=sgNowFileTime();
+ s0ClearPreviousTargetHook=[=]{g_sleepPowerDispatch.resume={1,cleanupOriginal+1};};
+ sgBeginModernStandbyIntent(cleanupOriginal);
+ assert(!g_sgSleepTarget.captured&&currentPowerGeneration()==7&&!g_sgModernStandbyActive&&g_hardwareWriteGate&&queue.empty()&&emittedEvents.empty());
+ assert(g_powerLifecycle==PowerLifecycle::Ready&&facts.back().first=="s0-intent-ignored"&&facts.back().second.at("stage")=="before-publication");
+ g_sleepPowerDispatch.resume={};
+ pass("506 superseded during old target cleanup does not publish a sleep transaction");
+ for(unsigned mode:{0U,1U,2U,3U}){
+  reset();g_sgModernStandbyActive=false;g_powerLifecycle=PowerLifecycle::Ready;
+  g_sleepPowerDispatch.resume={};g_sgOriginalPowerButtonWakeFileTime=0;
+  const auto original=sgNowFileTime();
+  s0NotificationHook=[=]{
+   if(mode==0)g_sgOriginalPowerButtonWakeFileTime=original;
+   else g_sleepPowerDispatch.resume={1,mode==1?original+1:mode==2?0:original-1};
+  };
+  sgBeginModernStandbyIntent(original);
+  assert(currentPowerGeneration()==8&&queue.size()==(mode==3?1u:0u));
+  s0NotificationHook={};g_sleepPowerDispatch.resume={};g_sgOriginalPowerButtonWakeFileTime=0;
+ }
+ pass("506 pause submission rejects a newer button or resume and permits an older resume");
+ for(bool woke:{false,true}){
+  reset();g_sgModernStandbyActive=false;g_powerLifecycle=PowerLifecycle::Ready;
+  const auto original=sgNowFileTime();
+  unsigned notifications=0;
+  s0NotificationHook=[&]{
+   ++notifications;
+   if(woke)g_sleepPowerDispatch.resume={1,original+1};
+   throw std::bad_alloc{};
+  };
+  sgBeginModernStandbyIntent(original);
+  assert(notifications==1&&currentPowerGeneration()==8&&queue.size()==(woke?0u:1u));
+  s0NotificationHook={};g_sleepPowerDispatch.resume={};
+ }
+ pass("506 notification failure neither strands a current pause nor bypasses a later wake");
+ for(const char* event:{"s0-intent-keep-writer","s0-intent-accepted"}){
+  reset();g_sgModernStandbyActive=false;g_powerLifecycle=PowerLifecycle::Ready;
+  s0FaultFact=event;
+  sgBeginModernStandbyIntent(sgNowFileTime());
+  s0FaultFact=nullptr;
+  assert(currentPowerGeneration()==8&&queue.size()==1);
+ }
+ pass("506 diagnostic failure does not strand the native pause or escape its caller");
  reset();manualLease=true;assert(!sgPauseSleepTarget(7).frozen&&suspendCalls==0&&manualLease);
  pass("manual pause lease never double-frozen or stolen");
  reset();targetAvailable=false;assert(!sgPauseSleepTarget(7).frozen&&suspendCalls==0);
@@ -616,9 +677,15 @@ int main(){
  pass("background wake keeps writer and PID lease; user wake 60s later recovers same generation");
  reset();freeze();handlePowerResumeNotification(SgWork::WakeAutomatic,"auto");sgRealWake("resume_auto",7);
  g_powerLifecycle=PowerLifecycle::Ready;g_resumeReadyGeneration=7;
+ const auto deliverS0Wake=[](bool user){
+  const auto originalWake=sgNowFileTime();
+  if(user)sgHandleModernStandbyWake(true,originalWake,currentPowerGeneration(),
+      g_sleepPowerDispatch.observedSleepBoundarySequence(),g_sharedPowerSuspendSerial.load());
+  else sgHandleModernStandbyWake(false,originalWake);
+ };
  for(bool user:{true,false,true}){
   nowTick+=60000;const auto events=emittedEvents.size();const auto rescans=rescanCalls;
-  sgHandleModernStandbyWake(user);
+  deliverS0Wake(user);
   assert(g_powerLifecycle==PowerLifecycle::Ready&&currentPowerGeneration()==7&&g_resumeReadyGeneration==7);
   assert(emittedEvents.size()==events&&rescanCalls==rescans&&powerReleaseCalls==0&&resetCalls==0);
   for(const char* consumer:{"registry.writePowerBatch","power.setActiveScheme","tdpDaemon.set"}){
@@ -633,13 +700,16 @@ int main(){
  // override a closed write gate or an isolated mock session.
  for(auto phase:{PowerLifecycle::Suspending,PowerLifecycle::Suspended}){
   reset();g_powerGeneration=8;g_powerLifecycle=phase;g_hardwareWriteGate=false;
-  sgHandleModernStandbyWake(true);
+  sgHandleModernStandbyWake(true,sgNowFileTime(),7,
+      g_sleepPowerDispatch.observedSleepBoundarySequence(),g_sharedPowerSuspendSerial.load());
+  assert(g_powerLifecycle==phase&&queue.empty()&&!hardwareWriteAllowed());
+  deliverS0Wake(true);
   assert(g_powerLifecycle==PowerLifecycle::Resuming&&currentPowerGeneration()==8&&g_resumeReadyGeneration==0);
   assert(!beginHardwareWriteLease("registry.writePowerBatch")&&!beginHardwareWriteLease("tdpDaemon.set")&&g_hardwareWriteInFlight==0);
-  g_sgInSuspend=true;const auto events=emittedEvents.size();nowTick+=60000;sgHandleModernStandbyWake(true);
+  g_sgInSuspend=true;const auto events=emittedEvents.size();nowTick+=60000;deliverS0Wake(true);
   assert(g_powerLifecycle==PowerLifecycle::Resuming&&emittedEvents.size()==events&&!hardwareWriteAllowed());
  }
- reset();g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=false;sgHandleModernStandbyWake(true);assert(!hardwareWriteAllowed());
+ reset();g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=false;deliverS0Wake(true);assert(!hardwareWriteAllowed());
  g_hardwareWriteGate=true;g_aiFanMockSession.isolated=true;assert(!beginHardwareWriteLease("tdpDaemon.set"));
  // A completed worker may republish after a lost Ready message; old
  // generations and genuine sleep never receive an admission signal.
@@ -1135,7 +1205,9 @@ if args.ordinary_pause_only:
     # Execute the actual queue and Steam fan-out; replace only its three sinks.
     fake='void sgQueueWork(SgWork work,ULONGLONG gen,ULONGLONG=0,const SgWorkItem* =nullptr){queue.emplace_back(work,gen);}'
     assert preamble.count(fake)==1
-    ports=r"""
+    dispatch=(repo/'native/sleep_power_dispatch.h').read_text(encoding='utf-8-sig')
+    receipt=dispatch[dispatch.index('    struct Receipt {'):dispatch.index('    enum class QueryDisposition')]
+    ports='namespace ymcc::sleeppower { struct Dispatch { using Sequence=std::uint64_t; using ULONG=unsigned long;\n'+receipt+'}; }\n'+r"""
 static SgWorkItem g_sgLastQueuedGameWake{};
 static unsigned ordinarySteamCaptures=0,ordinarySteamReadyCalls=0,ordinarySteamOriginalCalls=0,ordinarySteamFault=0;
 static ULONGLONG ordinarySteamBoundary=0;
@@ -1147,7 +1219,7 @@ namespace SleepRecoveryAuto {
 static void captureReady(ULONGLONG){++ordinarySteamReadyCalls;if(ordinarySteamFault==2)throw std::bad_alloc();}
 }
 static void steamOriginalRecoverySuspend(ULONGLONG){++ordinarySteamOriginalCalls;if(ordinarySteamFault==3)throw std::bad_alloc();}
-static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* =nullptr);
+static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr);
 """
     preamble=preamble.replace(fake,ports)
     steam_auto=args.source.parent/'sleep_recovery_auto.h'
@@ -1322,6 +1394,10 @@ int main(){
   }
   const bool effectivePause=expectedPause||(ordinarySteamFault&&scenario!="steam-capture-failure-with-wake");
   assert(suspendCalls==(effectivePause?1:0)&&freezeDepth==(effectivePause?1:0)&&markerExists==effectivePause);
+  if(scenario=="manual-at-metadata"||scenario=="option-at-metadata"||
+     scenario=="manual-before-final-nt"||scenario=="resume-at-final-nt")
+   assert(!g_sgSleepTarget.captured&&"canceled pause must retire its provisional game target");
+  if(effectivePause)assert(g_sgSleepTarget.captured&&g_sgSleepTarget.markerOwned);
  }
  std::cout<<"ORDINARY_PAUSE_MATRIX "<<json({{"status","PASS_ORDINARY_MANUAL_WAKE_BOUNDARIES"},{"count",observations.size()},{"cases",observations},{"physicalCalls",0}}).dump()<<'\n';return 0;
 }

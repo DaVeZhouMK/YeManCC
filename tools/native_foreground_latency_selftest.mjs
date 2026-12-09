@@ -110,7 +110,8 @@ function runPowerOrder(){
     const fromMain=(name,kind='function')=>extract(main,kind,name,inputFiles[8],spans);
     const drain=fromMain('inputHostRunQueuedLifecycleWork');
     const pop=drain.match(/reason = std::move\(g_inputHostLifecycleWorkQueue\.front\(\)\.reason\);[\s\S]*?g_inputHostLifecycleWorkQueue\.pop_front\(\);/)[0];
-    const dispatch=drain.match(/if \(reason == "msi-native-foreground"\) \{\s*msiNativeForegroundHandleWork\(foregroundReady\?&\*foregroundReady:nullptr\);\s*\}/)[0];
+    const dispatch=drain.match(/if \(reason == "msi-native-foreground"\) \{\s*inputHostRetryColdOffOnNativeForeground\(foregroundReady\?&\*foregroundReady:nullptr\);\s*msiNativeForegroundHandleWork\(foregroundReady\?&\*foregroundReady:nullptr\);\s*\}/)?.[0];
+    assert(dispatch,'Current cold-return and native-foreground dispatch branch missing');
     const queueForward=main.match(/^static bool inputHostQueueLifecycleWorkInternal\([^;]+;/m)[0];
     // Keep source offsets while masking the default initializers in the declaration.
     const queueDefinition=extract(main.replace(queueForward,queueForward.replace(/[{}]/g,' ')),

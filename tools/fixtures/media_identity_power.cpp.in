@@ -40,19 +40,22 @@ int wmain(int argc,wchar_t** argv){try{
     store=std::make_unique<ymcc::media::Store>(dir);
     fact.generation=5;fact.suspendSerial=2;fact.observedNotificationSequence=4;fact.publicationRevision=20;fact.flags=power::kKnown|power::kHardwareAllowed;
     const auto admit=[&](const auto& a){return ingress("gameMedia.identity",a);};
-    const json base={{"executable",exe}};
+    const auto scoped=[&](const std::string& executable){return json{{"executable",executable},
+        {"powerScope",json::array({fact.generation,fact.suspendSerial,fact.observedNotificationSequence})}};};
+    check(rejected([&]{identity(admit(json{{"executable",exe}}));})&&calls==0,"unscoped identity borrowed Ready at ingress");
+    const auto base=scoped(exe);
     auto old=admit(base);revoke();
     const bool stale=rejected([&]{identity(old);});
     std::cout<<json{{"staleRefused",stale},{"storeCalls",calls}}.dump()<<'\n';
     check(stale&&calls==0,"stale identity reached Store under newer Ready");
     auto foreign=base;foreign["powerScope"]=json::array({5,2,4});foreign["_nativeMediaReadPower"]=old.at("_nativeMediaReadPower");
     check(rejected([&]{identity(admit(foreign));})&&calls==0,"stale wire scope or forged proof reached Store");
-    fact.flags|=power::kNotificationPending;auto pending=admit(base);fact.flags&=~power::kNotificationPending;
+    fact.flags|=power::kNotificationPending;auto pending=admit(scoped(exe));fact.flags&=~power::kNotificationPending;
     check(rejected([&]{identity(pending);})&&calls==0,"pending ingress borrowed Ready");
     revokeOnStore=true;
-    check(rejected([&]{identity(admit(base));})&&calls==1,"revoked Store result escaped as a hit or miss");
-    check(identity(admit(base)).at("appId")==555&&calls==2,"fresh scope cannot read the original verified cache");
-    check(identity(admit(json{{"executable",exe+".missing"}})).empty(),"ordinary cache miss became an error");
+    check(rejected([&]{identity(admit(scoped(exe)));})&&calls==1,"revoked Store result escaped as a hit or miss");
+    check(identity(admit(scoped(exe))).at("appId")==555&&calls==2,"fresh scope cannot read the original verified cache");
+    check(identity(admit(scoped(exe+".missing"))).empty(),"ordinary cache miss became an error");
     std::ifstream saved(cache,std::ios::binary);const std::string bytes((std::istreambuf_iterator<char>(saved)),{});
     check(bytes==raw,"verified cache changed during read or revocation");
     std::cout<<"PASS "<<checks<<" checks\n";

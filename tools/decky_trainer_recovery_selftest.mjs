@@ -1091,6 +1091,26 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
    assert.equal(f.fx.timers.size,0);assert.equal(f.fx.listeners.size,0);assert([...f.fx.events.values()].every(s=>s.size===0));await f.fx.advance(86400000);assert.equal(f.fx.workers.length,1);
   }finally{f.fx.dispose();}
  });
+ await check('catalog: new Ready reads a durable deadline after a retired refresh',async()=>{
+  const f=await createTrainerRecoveryFixture({separatePowerClock:true});f.fx.game=game();f.fx.seedIndex();f.fx.autoEnabled=true;
+  const script=f.fx.powerDir+'\\YeManTrainerPrepare.ps1',hint=f.fx.dataDir+'\\trainer-cache\\catalog-schedule.json';
+  f.fx.put(script,'inert worker');
+  let finish;
+  f.fx.workerHook=async()=>{await new Promise(resolve=>finish=resolve);return{ok:true};};
+  const stop=f.auto.startGameTrainerAutoPrepare();
+  const publish=async state=>{f.fx.power=state;for(const listener of [...f.fx.events.get('ipc:power.lifecycleChanged')||[]])listener({detail:state});await flush();};
+  try{
+   await flush();await f.fx.advance(30000);assert.equal(f.fx.workers.length,1);assert(finish);
+   await publish({...f.fx.power,generation:2,known:true,phase:'suspending',suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,hardwareWritesAllowed:false,notificationPending:false});
+   const dueAt=f.fx.now+120000;
+   f.fx.put(hint,JSON.stringify({schema:1,script,checkedAt:f.fx.now,dueAt}));
+   await publish({...f.fx.power,phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:3,publicationRevision:3});
+   finish();await flush();await f.fx.advance(0);
+   assert.equal(f.fx.workers.length,1,'durable deadline must prevent another refresh after wake');
+   assert([...f.fx.timers.values()].some(timer=>timer.at===dueAt));
+   assert.equal(f.fx.launches.length,0);
+  }finally{stop();finish?.();await flush();f.fx.dispose();}
+ });
  await check('catalog: first open defers a due refresh and its receipt survives a renderer restart',async()=>{
   const storage=new Map();
   const start=async (storageForInstance=storage)=>{

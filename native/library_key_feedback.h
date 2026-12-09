@@ -11,7 +11,7 @@ inline constexpr wchar_t capability[] = L"YeManCC.LibraryKeyFeedback.V1";
 inline constexpr wchar_t playbackCapability[] = L"YeManCC.LibraryPlaybackFeedback.V1";
 inline constexpr wchar_t editorSaveCapability[] = L"YeManCC.LibraryEditorSaveFeedback.V1";
 inline constexpr wchar_t interactionCapability[] = L"YeManCC.LibraryInteractionFeedback.V1";
-inline constexpr std::uint32_t requestTag=0x594D4641, resultTag=0x594D4652;
+inline constexpr std::uint32_t semanticTag=0x594D4665, resultTag=0x594D4652;
 inline constexpr std::uint32_t playbackBeginTag=0x594D4650, playbackResultTag=0x594D4653;
 inline constexpr std::uint32_t editorSaveBeginTag=0x594D4645, editorSaveResultTag=0x594D4646;
 inline constexpr std::uint32_t launchFileBeginTag=0x594D464C, launchFileResultTag=0x594D464D;
@@ -33,8 +33,11 @@ inline constexpr std::uint64_t receiptLifetime(Action deferred) noexcept {
 }
 enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
 struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
+// A zero feedback ID mutes the receipt, not the power check.
+struct SemanticRequest { Request input; sleeppower::SharedPowerV1 power; std::uint64_t boundary{}; };
 struct Receipt { std::uint64_t id{}; Result result{}; std::uint32_t reserved{}; };
 static_assert(sizeof(Request)==16&&sizeof(Receipt)==16&&std::is_trivially_copyable_v<Request>&&std::is_trivially_copyable_v<Receipt>);
+static_assert(sizeof(SemanticRequest)==72&&std::is_trivially_copyable_v<SemanticRequest>);
 inline constexpr std::array<std::wstring_view,10> names{L"",L"navigate-left",L"navigate-right",L"navigate-up",L"navigate-down",
     L"accept",L"back",L"tab-previous",L"tab-next",L"edit"};
 inline constexpr std::wstring_view name(Action action) noexcept {
@@ -44,6 +47,9 @@ inline constexpr std::wstring_view name(Action action) noexcept {
 inline constexpr Action action(std::wstring_view text) noexcept {
     for(std::size_t i=1;i<names.size();++i)if(text==names[i])return static_cast<Action>(i);
     return Action::None;
+}
+inline constexpr bool validSemanticRequest(const SemanticRequest& request) noexcept {
+    return request.boundary&&!request.input.reserved&&!name(request.input.action).empty()&&sleeppower::powerAdmitted(request.power);
 }
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
     if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit||a==Action::ManualScan||ownsPicker(a)||a==Action::GameRemoval)return result==Result::Confirm?L"DefaultOk":L"";

@@ -164,6 +164,9 @@ struct FakeIo {
     ULONGLONG tick=100;
     OVERLAPPED* pending=nullptr;
     BYTE* buffer=nullptr;
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+    void (*afterCompletion)()=nullptr;
+#endif
     HANDLE deviceHandle=reinterpret_cast<HANDLE>(std::uintptr_t{0x1101});
     HANDLE eventHandle=reinterpret_cast<HANDLE>(std::uintptr_t{0x2201});
     std::vector<std::string> calls;
@@ -249,7 +252,11 @@ static BOOL CancelIoEx(HANDLE device,LPOVERLAPPED pending){
 static BOOL GetOverlappedResult(HANDLE device,LPOVERLAPPED pending,LPDWORD bytes,BOOL wait){
     check(device==io.deviceHandle&&io.device&&pending==io.pending&&!wait,"production reaps only its own fake operation without waiting");
     if(!io.terminal){io.error=ERROR_IO_INCOMPLETE;return FALSE;}
-    *bytes=io.completionBytes;io.pending=nullptr;++io.completions;io.error=io.completionSuccess?ERROR_SUCCESS:ERROR_OPERATION_ABORTED;return io.completionSuccess?TRUE:FALSE;
+    *bytes=io.completionBytes;io.pending=nullptr;++io.completions;io.error=io.completionSuccess?ERROR_SUCCESS:ERROR_OPERATION_ABORTED;
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+    if(auto callback=std::exchange(io.afterCompletion,nullptr))callback();
+#endif
+    return io.completionSuccess?TRUE:FALSE;
 }
 static void complete(bool button,bool success=true,DWORD bytes=15){
     check(io.pending&&!io.terminal,"fake completion requires one live unfinished production read");io.button=button;io.completionSuccess=success;io.completionBytes=bytes;io.terminal=true;io.buffer[0]=0;io.pending->Internal=success?0:ERROR_OPERATION_ABORTED;
@@ -543,6 +550,7 @@ static void checkReenumeration(){
 namespace retirementWiring {
 namespace ymccCommonHid {
 static ::ymcc::commonhid::Lane lane;
+[[maybe_unused]] static std::uint64_t dispatchGeneration=0;
 static std::atomic<bool> uiRetirementPending{false};
 namespace isolationDirect {
 static ::ymcc::commonhid::Lane lane;
@@ -853,7 +861,7 @@ static bool fixtureFse=true,externalPriority=false,returningPhysical=false;
 static std::mutex g_hidHidePhysicalIdentityMx;
 static struct {bool resolved=true;unsigned vendorId=0x045e,productId=0x028e;
     std::string baseContainerDeviceInstanceId="root",sourcePath="preferred";} g_hidHidePhysicalIdentity;
-static struct {bool virtualTargetEnabled=false;} g_realStickTest;
+static struct {bool virtualTargetEnabled=false,enabled=true;} g_realStickTest;
 static ymcc::sleeppower::Dispatch g_sleepPowerDispatch;
 static std::atomic<bool> g_hardwareWriteGate{true};
 static struct {bool isolated=false;} g_aiFanMockSession;
@@ -877,9 +885,29 @@ static bool inputHostExitFenceRaised(){return false;}
 static std::string inputHostConfiguredPersona(){return g_realStickTest.virtualTargetEnabled?"steamdeck":"disabled";}
 static bool hardwareWriteAllowed(){return g_hardwareWriteGate&&g_powerLifecycle==PowerLifecycle::Ready&&
     !g_aiFanMockSession.isolated&&!g_sleepPowerDispatch.pendingSuspend();}
-static bool context(Epoch& epoch,std::wstring* path=nullptr){epoch={power,topology,4,5,0};if(path)*path=L"slot";return true;}
-namespace ymccBackgroundUi {static bool fseActive(){return fixtureFse;}}
+namespace ymccBackgroundUi {
+static bool fseActive(){return fixtureFse;}
+using ::ymccBackgroundUi::lane;
+using ::ymccBackgroundUi::context;
+}
+#if defined(YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE)
+static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
+static bool physicalReleaseWindowActive(){return returningPhysical;}
+#include "common-eligibility.inc"
+#else
+static bool context(Epoch& epoch,std::wstring* path=nullptr){
+    epoch={power,topology,4,5,0};
+    if(path){
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+        *path=::isolationPortTest::key().slotPath;
+#else
+        *path=L"slot";
+#endif
+    }
+    return true;
+}
 static bool eligible(){return fixtureFse && !externalPriority && !returningPhysical;}
+#endif
 static std::uint64_t inputHostEpochToken(){return fixtureHost;}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){
     if(!hardwareWriteAllowed())return false;
@@ -896,17 +924,109 @@ static bool coldFseReaderCurrent(std::uint64_t generation,std::uint64_t& intent,
         generation==coldPower && generation==power && hardwareWriteAllowed() && !g_inputHostVirtualIntentWriters &&
         coldBoundary==g_sleepPowerDispatch.observedSleepBoundarySequence();
 }
-namespace ymccCommonHid {static ymcc::commonhid::Lane lane;}
+namespace ymccCommonHid {
+static ymcc::commonhid::Lane lane;
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+[[maybe_unused]] static std::uint64_t dispatchGeneration=0;
+#endif
+}
 static bool uiEvaluation=true;
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+static Reader<::isolationPortTest::Port> reader;
+static std::atomic<bool> uiRetirementPending{false};
+#else
 static Reader<IsolationFakePort> reader;
+#endif
 static ymcc::commonhid::Lane lane;
 static Key key;
 static bool haveKey=false;
 static std::uint64_t reportSequence=0,sequence=0;
+#if !defined(YMCC_ISOLATION_HID_PERMIT_PORT)
 static unsigned retiredSamples=0;
-static void retireSample(){if(lane.hasSample())++retiredSamples;lane.clear();}
+static void retireSample(){
+    if(lane.hasSample()){
+        ++retiredSamples;
+        if(!key.wakeSuspend && !key.coldIntent)ymccCommonHid::lane.clear();
+    }
+    lane.clear();
+}
+#endif
 #define GetTickCount64 fixtureTick
 #include YMCC_ISOLATION_HID_OBSERVE_INCLUDE
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+#undef GetTickCount64
+#if defined(YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE)
+static Epoch seedActualIsolationSlot(const Key& source){
+    g_axisCalibrationXinputKeys[0]=std::make_shared<const std::string>(W2U(source.slotPath));
+    using namespace ymcc::input::identityRefresh;
+    g_xinputFeedbackIdentity[0].observe({true,true,false,false,source.slotPath,Kind::Physical,3,3,1,1});
+    Epoch slot;
+    check(context(slot),"actual Common and Background context resolve the selected slot");
+    return slot;
+}
+#endif
+static void checkActualPermitPort(){
+    namespace hw=::isolationPortTest;
+    hw::reset();
+    const auto source=hw::key();
+    hw::prepareTopology(source);
+#if defined(YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE)
+    const auto slot=seedActualIsolationSlot(source);
+#else
+    const Epoch slot{power,topology,4,5,0};
+#endif
+    const auto permit=std::make_shared<Permit>(Permit{power,g_msiNativeForegroundEdge.load(),source.root,source.preferredPath,g_sharedPowerSuspendSerial.load()});
+    const auto tick=[&](bool ui=true){hw::io.tick=++clockTick;observe(ui,slot);};
+    ymcc::commonhid::Sample out;
+    const auto select=[&]{return lane.read(slot,sampleReadAllowed(true),{},out,false);};
+    g_controllerIsolationHidPermit.store(permit);
+    fixtureFse=false;tick();
+    check(!select()&&!hw::io.readOpens&&!hw::io.reads,"ordinary foreground cannot open the special reader");
+    fixtureFse=true;tick();
+    check(!select()&&hw::io.pending&&hw::io.readOpens==1,"ordinary FSE permit waits for a report from the exact source");
+    hw::complete(true);tick(false);
+    check(!select()&&!hw::io.parses&&!hw::io.completions,"BUS does not consume a pending Port report");
+    tick();check(select()&&out.pad.wButtons==XINPUT_GAMEPAD_A,"ordinary permitted DOWN comes from the actual decoder");
+    hw::complete(false);tick();check(select()&&!out.pad.wButtons,"unchanged permit delivers real UP");
+    hw::complete(true);tick();check(select()&&out.pad.wButtons==XINPUT_GAMEPAD_A,"second real DOWN establishes the late-selection counterexample");
+    ymccCommonHid::lane.observe(slot,{out.pad,out.sequence,clockTick});
+    const auto stale=hw::io.pending;
+    const auto staleBuffer=hw::io.buffer;
+    const auto staleReads=hw::io.reads,staleParses=hw::io.parses;
+    g_controllerIsolationHidPermit.store(nullptr);
+    check(!select()&&!lane.hasSample()&&!ymccCommonHid::lane.hasSample(),"late ordinary permit withdrawal retires direct and Raw DOWN");
+    check(uiRetirementPending&&backgroundRetirementPending&&hw::io.cancels==1,"real retirement signals the UI and requests one cancellation");
+    g_controllerIsolationHidPermit.store(std::make_shared<Permit>(*permit));
+    clockTick+=1050;tick();tick(false);
+    check(!select()&&hw::io.pending==stale&&hw::io.buffer==staleBuffer&&hw::io.reads==staleReads&&
+        hw::io.readOpens==1&&hw::io.cancels==1&&!hw::io.closes&&reader.port().session.quarantined,
+        "even after a drain notice a new permit cannot close or reuse the still-live I/O");
+    hw::complete(true);tick();
+    check(!select()&&hw::io.readOpens==2&&hw::io.pending&&hw::io.parses==staleParses,
+        "terminal old DOWN is discarded before reopening on the new permit");
+    hw::complete(false);tick();check(select()&&!out.pad.wButtons,"fresh new-permit UP can be adopted immediately");
+
+    hw::complete(true);
+    hw::io.afterCompletion=[] {
+        const auto prior=g_controllerIsolationHidPermit.load();
+        g_controllerIsolationHidPermit.store(std::make_shared<Permit>(*prior));
+    };
+    tick();
+    check(!lane.hasSample()&&!haveKey&&hw::io.pending&&hw::io.cancels==2,
+        "same-key replacement inside GetOverlappedResult prevents publishing the crossing frame");
+    tick();check(!select()&&hw::io.readOpens==2,"the replacement cannot bind over the crossing read's successor");
+    const auto crossingParses=hw::io.parses;
+    hw::complete(true);tick();
+    check(!select()&&hw::io.readOpens==3&&hw::io.parses==crossingParses,"replacement discards successor DOWN, then waits for fresh input");
+    hw::complete(false);tick();check(select()&&!out.pad.wButtons,"replacement's first real UP reaches selection");
+    g_controllerIsolationHidPermit.store(nullptr);tick(false);
+    hw::complete(false,false,0);tick(false);
+    hw::assertReturned(reader.port());
+}
+#if defined(YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE)
+#include YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE
+#endif
+#else
 #if defined(YMCC_ISOLATION_HID_RAW_FENCE_INCLUDE)
 enum class YmccFamily {Other,Gpd};
 static struct {YmccFamily family=YmccFamily::Gpd;std::string_view deviceClass="HandheldCompanion.Devices.GPDWin5";} g_machineIdentity;
@@ -1302,6 +1422,64 @@ static void checkWin5WakeReader(){
     withdraw();port.complete(up);port.serviceClosing();
     check(port.returned(),"the repeated wakes and FSE reentry return every simulated resource");
 }
+static void checkOriginalPermitSelection(){
+    auto& port=reader.port();
+    check(port.returned(),"selection fence starts with no reader debt");
+    fixtureFse=true;g_realStickTest.virtualTargetEnabled=false;
+    g_win5WakeReaderHost=0;coldHost=0;
+    const Epoch slot{power,topology,4,5,0};
+    const auto permit=std::make_shared<Permit>(Permit{power,g_msiNativeForegroundEdge.load(),L"root",L"preferred",g_sharedPowerSuspendSerial.load()});
+    const auto down=isolationFrame(XINPUT_GAMEPAD_A),up=isolationFrame(0);
+    ymcc::commonhid::Sample output;
+    const auto select=[&]{return lane.read(slot,sampleReadAllowed(true),{},output,false);};
+    const auto bindAndDown=[&]{
+        g_controllerIsolationHidPermit.store(permit);
+        ++clockTick;observe(true);
+        check(port.bound()&&port.pending()&&!select(),"an admitted reader waits for a real report");
+        port.complete(down);++clockTick;observe(true);
+        check(select()&&output.pad.wButtons==XINPUT_GAMEPAD_A,"current ordinary permit allows YMCC DOWN");
+        observe(false);check(select(),"same-permit BUS can still use the published frame");
+    };
+    for(unsigned boundary=0;boundary<7;++boundary){
+        bindAndDown();
+        ymccCommonHid::lane.observe(slot,{down.pad,1,clockTick});
+        const auto cancels=port.cancelCalls,binds=port.bindCalls,polls=port.pollCalls;
+        if(boundary==0)g_controllerIsolationHidPermit.store(nullptr);
+        if(boundary==1)++g_msiNativeForegroundEdge;
+        if(boundary==2)g_controllerIsolationHidPermit.store(std::make_shared<Permit>(*permit));
+        if(boundary==3)g_controllerFrontendIsolationEnabled=false;
+        if(boundary==4)++g_inputHostVirtualIntentWriters;
+        if(boundary==5)g_msiNativeForegroundVirtualYieldPending=true;
+        if(boundary==6)g_realStickTest.virtualTargetEnabled=true;
+        check(!select(),"late ordinary permit withdrawal, replacement or owner change must fence cached DOWN");
+        check(!haveKey&&!lane.hasSample()&&!ymccCommonHid::lane.hasSample(),"fenced DOWN retires both direct and prior Raw input");
+        check(port.cancelCalls==cancels+1&&port.pending()&&port.bindCalls==binds&&port.pollCalls==polls,
+            "late fence asks for return once without completing or reopening the read");
+        port.complete(down);g_controllerIsolationHidPermit.store(nullptr);observe(false);
+        check(port.returned()&&!select(),"old terminal DOWN is discarded at ordinary permit return");
+        g_msiNativeForegroundEdge.store(permit->edge);
+        g_controllerFrontendIsolationEnabled=true;g_inputHostVirtualIntentWriters=0;
+        g_msiNativeForegroundVirtualYieldPending=false;g_realStickTest.virtualTargetEnabled=false;
+    }
+    bindAndDown();port.complete(down);
+    const auto priorBinds=port.bindCalls,priorCancels=port.cancelCalls;
+    port.duringPoll=[] {
+        const auto old=g_controllerIsolationHidPermit.load();
+        g_controllerIsolationHidPermit.store(std::make_shared<Permit>(*old));
+    };
+    ++clockTick;observe(true);
+    check(!select()&&!haveKey&&port.pending()&&port.cancelCalls==priorCancels+1,
+        "same-key replacement during completion cannot publish the old report");
+    ++clockTick;observe(true);
+    check(!select()&&port.bindCalls==priorBinds,"current new permit cannot rebind until old cancellation is terminal");
+    port.complete(down);++clockTick;observe(true);
+    check(!select()&&port.pending()&&port.bindCalls==priorBinds+1,"new permit waits for its own first report even after old DOWN completes");
+    port.complete(up);++clockTick;observe(true);
+    check(select()&&!output.pad.wButtons,"unchanged ordinary permit keeps a real UP");
+    g_controllerIsolationHidPermit.store(nullptr);observe(false);
+    port.complete(up);observe(false);
+    check(port.returned(),"ordinary permit fixture returns all simulated reader resources");
+}
 static void checkPendingReader(){
     const auto permit=std::make_shared<Permit>(Permit{power,2,L"root",L"preferred",7});
     g_controllerIsolationHidPermit.store(permit);
@@ -1429,6 +1607,7 @@ static void checkFirstReportReader(){
     withdraw();port.complete(isolationFrame(0));port.serviceClosing();
     check(port.returned(),"fast first read still returns its original resources");
 }
+#endif
 }
 #endif
 static void checkIsolationHidReader(){
@@ -1590,6 +1769,18 @@ int main(int argc,char** argv)try {
         }
 #endif
 #if defined(YMCC_ISOLATION_HID_OBSERVE_INCLUDE)
+#if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
+#if defined(YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE)
+        if(argc==2&&std::string_view(argv[1])=="--isolation-hid-raw-batch"){
+            pendingIsolationReader::checkRawBatchRetirement();
+            std::cout<<json{{"checks",checks},{"scope","production read, Raw batch and release guard with simulated input"},{"physicalInput",false}}.dump()<<'\n';return 0;
+        }
+#endif
+        if(argc==2&&std::string_view(argv[1])=="--isolation-hid-permit-port"){
+            pendingIsolationReader::checkActualPermitPort();
+            std::cout<<json{{"checks",checks},{"scope","production permit, Windows Port, OEM completion and HID decode with fake system APIs"},{"physicalInput",false}}.dump()<<'\n';return 0;
+        }
+#else
         if(argc==2&&(std::string_view(argv[1])=="--isolation-hid-pending-reader" ||
                      std::string_view(argv[1])=="--isolation-hid-coalesced-reader" ||
                      std::string_view(argv[1])=="--isolation-hid-first-report" ||
@@ -1601,11 +1792,13 @@ int main(int argc,char** argv)try {
                 pendingIsolationReader::checkWin5WakeReader();
                 pendingIsolationReader::checkColdFseReader();
                 pendingIsolationReader::checkCachedRawSticks();
+                pendingIsolationReader::checkOriginalPermitSelection();
             }
             json result{{"checks",checks},{"scope","actual isolation reader observation and shared dispatch with fake HID I/O"},{"physicalInput",false}};
             if(std::string_view(argv[1])=="--isolation-hid-win5-kept-wake")result["selectedCase"]=argv[1];
             std::cout<<result.dump()<<'\n';return 0;
         }
+#endif
 #endif
         if(argc!=2||std::string(argv[1])!="--isolation-hid-port")throw std::runtime_error("unknown selftest selection");
 #if defined(YMCC_ISOLATION_HID_PORT_INCLUDE)

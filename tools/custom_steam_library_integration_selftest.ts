@@ -80,8 +80,16 @@ assert(customLibraryHtml.match(/data-artwork-editable="true"/g)?.length === 6, '
 assert(customLibraryCss.includes('grid-template-columns:minmax(133px, .238fr) minmax(0, 1fr);'), 'editor artwork layout must reduce the portrait column and keep wallpaper beside it');
 const horizontalSearchHelper = customLibraryWorker.match(/static bool isHorizontalArtworkSearchType\([^)]*\)\s*\{([^}]*)\}/)?.[1] || '';
 assert(horizontalSearchHelper.includes('type == "wallpaper"') && horizontalSearchHelper.includes('type == "long"'), 'worker must accept long artwork requests from the editor');
-assert(customLibraryWorker.includes('sources[std::to_string(ids.longId)] = manualLong;'), 'existing Steam games must refresh the Big Picture long artwork from the horizontal cover');
-assert(customLibraryWorker.includes('stageOne(manualLong, targetGrid / toWide(longId + extension));'), 'new Steam shortcuts must stage the Big Picture long artwork');
+const refreshArtwork = customLibraryWorker.match(/^static json refreshExistingSteamArtwork\([\s\S]*?^\}/m)?.[0] || '';
+assert(refreshArtwork.includes('for (const auto* slot : {"cover", "long", "wallpaper"})') &&
+  refreshArtwork.includes('appendSteamArtworkCopies(copies, *asset);') &&
+  /if \(slot == "long"\)\s*\{\s*pending\.push_back\(\{source, grid \/ toWide\(std::to_string\(ids\.longId\) \+ extension\), hash, false, \{\}, receipt\}\);/.test(refreshArtwork),
+  'existing Steam games must refresh the Big Picture long artwork from the horizontal cover');
+const addArtwork = customLibraryWorker.match(/^static std::vector<StagedSteamArtwork> stageSteamArtworkForAddPlan\([\s\S]*?^\}/m)?.[0] || '';
+assert(addArtwork.includes('std::array{"long", "", "manualLongPath"}') &&
+  addArtwork.includes('if (stageSlot(suffix, copies)) manualReady.insert(suffix);') &&
+  addArtwork.includes('if (suffix.empty()) stageOne(longId, *copy, false);'),
+  'new Steam shortcuts must stage the Big Picture long artwork');
 for (const action of [
   'navigate-left', 'navigate-right', 'navigate-up', 'navigate-down',
   'accept', 'back', 'tab-previous', 'tab-next', 'edit',
@@ -131,8 +139,8 @@ function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<st
     shell: { hidden: runtime ? (program: string, args: string[], timeoutMs?: number, _creationReceipt?: boolean,
       options?: { powerScope?: readonly number[]; mutationTicket?: number }) =>
       runtime.invoke('shell.hidden', { program, args, ...options }, { timeoutMs }) : unexpected },
-    windowApi: { minimize: runtime ? () => runtime.invoke('window.minimize') : unexpected,
-      show: runtime ? () => runtime.invoke('window.show') : unexpected },
+    windowApi: { minimize: runtime ? (power?: object) => runtime.invoke('window.minimize', power) : unexpected,
+      show: runtime ? (power?: object) => runtime.invoke('window.show', power) : unexpected },
   };
   const module = { exports: {} };
   const context = vm.createContext({
@@ -342,6 +350,7 @@ function sessionFixture() {
       });
       await flush();
     },
+    retireParentPower: () => { stopParentPower?.(); stopParentPower = undefined; },
     status: (value: any) => { status = { ...status, ...value }; }, launchOk: (value: boolean) => { launchOk = value; },
     focus: () => browserWindow.dispatchEvent(new Event('focus')),
     visibility: (state: string) => { browserDocument.visibilityState = state; browserDocument.dispatchEvent(new Event('visibilitychange')); },
@@ -408,9 +417,39 @@ async function checkSessionContracts(): Promise<void> {
     await f.advance(2000);
     f.reply(f.activeStatus()[0]); await f.flush();
     assert(f.snapshot().minimizes === 1, 'the confirmed foreground child completes the handoff');
+    const wire = f.requests('window.minimize')[0].args;
+    assert(wire.powerScope.join(':') === '3:1:2' && wire.powerPublicationRevision === 10,
+      'minimize sends the exact publication and scope of the child status read');
     await f.advance(2000);
     f.reply(f.activeStatus()[0]); await f.flush();
     assert(f.snapshot().minimizes === 1, 'subsequent status reads do not replay the handoff');
+  });
+  await check('window-handoff-does-not-borrow-a-replacement-publication', async () => {
+    f.status({ foreground: true });
+    await f.bridge.launch(); await f.flush();
+    const oldStatus = f.activeStatus()[0];
+    f.power({});
+    f.reply(oldStatus); await f.flush();
+    assert(f.snapshot().minimizes === 0, 'old foreground reply cannot minimize against a replacement publication');
+    await f.advance(2000);
+    f.reply(f.activeStatus()[0]); await f.flush();
+    assert(f.requests('window.minimize')[0]?.args.powerPublicationRevision === 11,
+      'a new foreground read can hand off against its own publication');
+    await f.advance(2000);
+    f.hold.add('power.lifecycle');
+    f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    f.nativePowerOnly({});
+    f.reply(f.outstanding('power.lifecycle')[0]); await f.flush();
+    assert(f.snapshot().shows === 0 && f.snapshot().disables === 0,
+      'a newer Native publication cannot authorize returning the window from an old absence');
+    f.hold.delete('power.lifecycle');
+    for (const commonRead of f.outstanding('power.lifecycle')) f.reply(commonRead);
+    await f.advance(2000);
+    f.retireParentPower();
+    f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    const wire = f.requests('window.show')[0]?.args;
+    assert(wire?.powerScope.join(':') === '3:1:2' && wire.powerPublicationRevision === 12 && f.snapshot().closed === 1,
+      'fresh confirmed absence returns the window even when the session owns the final power subscription');
   });
   await check('healthy-hidden-parent-reduces-reads', async () => {
     f.hold.delete('status'); await f.bridge.launch(); await f.advance(16000);
@@ -661,6 +700,7 @@ async function checkSessionContracts(): Promise<void> {
     f.hold.add('launch'); const fresh = f.bridge.launch(); await f.flush();
     const launch = f.outstanding('launch')[0];
     assert(launch?.args.powerScope?.join(':') === '3:2:4', 'fresh explicit launch carries the new public scope');
+    assert(launch?.args.args?.includes('--workspace-launch-scope=3:2:4'), 'child argv carries the same original scope as shell admission');
     f.hold.delete('launch'); f.reply(launch); await f.flush();
     assert((await fresh).ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 0,
       'settled old enable leaves the current launch path usable');
@@ -1157,15 +1197,25 @@ async function checkCurrentContracts(): Promise<void> {
   assert((await legacyScan.summary()).waiting === 1, 'legacy scan cache derives waiting count from row status instead of returning false zero');
 
   const waiting = { gameDirectory: windowsPath('G:', 'Games', 'NoId'), primaryExecutable: windowsPath('G:', 'Games', 'NoId', 'game.exe'), status: 'ready', steam: { status: 'waiting-steam-verification' } };
-  const planMerge = uiFixture(['normalizedUiPath', 'keyFor', 'planMap', 'manualOverride', 'resolvedIdentity', 'isSteamReady', 'mergedGames'], ['steamReadyStatuses'], {
+  const planMerge = uiFixture([
+    'normalizedUiPath', 'keyFor', 'planMap', 'withLibraryPathLookups', 'libraryPathIndex',
+    'manualOverride', 'overlayNativeCoverOverrides', 'resolvedIdentity', 'isSteamReady',
+    'isNativeSteamGame', 'isWorkspaceRecord', 'formalSteamAppId', 'confirmedMediaAppId',
+    'isBuiltinExcludedSteamTool', 'mergedGames',
+  ], ['steamReadyStatuses', 'libraryPathLookups', 'libraryRenderGames', 'libraryRenderSnapshot'], {
     snapshot: {
       config: {}, dataRoot: windowsPath('G:', 'Fixture', 'data'), manualOverrides: { items: {} }, resolvedIdentities: {},
       library: { games: [{ gameDirectory: windowsPath('G:', 'Games', 'PathCase'), primaryExecutable: windowsPath('G:', 'Games', 'PathCase', 'new.exe'), directoryName: 'PathCase' }] },
-      steamPlan: { items: [{ gameDirectory: 'g:/games/pathcase/', primaryExecutable: 'g:/games/pathcase/old.exe', status: 'ready-to-add' }] },
+      steamPlan: { items: [{ gameDirectory: 'g:/games/pathcase/', primaryExecutable: 'g:/games/pathcase/NEW.exe', status: 'ready-to-add' }] },
     },
   });
   const mergedPathGame = planMerge.mergedGames()[0];
-  assert(mergedPathGame.steam.status === 'ready-to-add', 'plan joins use normalized slash/case paths and retain directory fallback');
+  assert(mergedPathGame.steam.status === 'ready-to-add', 'plan joins use normalized slash/case paths for the same executable');
+  const planRow = planMerge.snapshot.steamPlan.items[0];
+  planMerge.snapshot = { ...planMerge.snapshot, steamPlan: { items: [{ ...planRow, primaryExecutable: '' }] } };
+  assert(planMerge.mergedGames()[0].steam.status === 'ready-to-add', 'legacy plan rows without an executable retain directory fallback');
+  planMerge.snapshot = { ...planMerge.snapshot, steamPlan: { items: [{ ...planRow, primaryExecutable: 'g:/games/pathcase/old.exe' }] } };
+  assert(planMerge.mergedGames()[0].steam.status === undefined, 'a changed executable cannot inherit an old directory plan');
   const nativeGame = { ...waiting, gameDirectory: windowsPath('G:', 'Games', 'Native'), steamNative: true };
   const added = { ...waiting, gameDirectory: windowsPath('G:', 'Games', 'Added'), steam: { status: 'already-in-steam' } };
   const unknown = { ...waiting, gameDirectory: windowsPath('G:', 'Games', 'Unknown'), steam: {} };
@@ -1173,10 +1223,12 @@ async function checkCurrentContracts(): Promise<void> {
   const games = [waiting, nativeGame, added, unknown, excluded];
   const selection = uiFixture([
     'normalizedUiPath', 'keyFor', 'validManualBucket', 'manualBucket', 'isNativeSteamGame', 'isNonGame', 'isSteamReady',
-    'shouldPreserveWaitingCard', 'category', 'isSteamImportReady', 'defaultSelectedDirectories',
+    'libraryPathIndex', 'steamShortcutStatusConflicted', 'shouldPreserveWaitingCard', 'category',
+    'isSteamImportReady', 'librarySidebarState', 'librarySidebarMatches', 'defaultSelectedDirectories',
     'selectedCommitDirectories', 'selectedTargetArguments',
-  ], ['steamReadyStatuses', 'WAITING_KEEP_STATUSES', 'MANUAL_BUCKETS'], {
+  ], ['steamReadyStatuses', 'WAITING_KEEP_STATUSES', 'MANUAL_BUCKETS', 'libraryPathLookups'], {
     mergedGames: () => games, activeTab: 'not-in-steam', selectedGameDirectories: null, selectedCategoryDirectories: {},
+    document: { getElementById: () => null },
   });
   assert(selection.isSteamImportReady(waiting) === true, 'waiting shortcut is importable without SteamID or artwork');
   assert(selection.isSteamReady(waiting) === false, 'waiting importability must not grant verified Steam identity');
@@ -1193,7 +1245,10 @@ async function checkCurrentContracts(): Promise<void> {
   selection.snapshot.config.manualBuckets = { [windowsPath('g:', 'games', 'unknown')]: { bucket: 'typoed-bucket' } };
   assert(selection.category(unknown) === 'unclassified', 'unknown manual bucket values cannot make a card disappear from all tabs');
 
-  const artwork = uiFixture(['normalizedUiPath', 'artworkOverride', 'artworkPreviewUrl', 'artworkEntry', 'artworkDraftFromGame', 'artworkSearchTypeForSlot']);
+  const artwork = uiFixture([
+    'normalizedUiPath', 'artworkOverride', 'artworkPreviewUrl', 'artworkPlanPreview',
+    'recoveredManualArtwork', 'artworkEntry', 'artworkDraftFromGame', 'artworkSearchTypeForSlot',
+  ]);
   const visualGame = { steam: { artworkPreview: {
     tall: { url: 'https://fixture.invalid/portrait.png' },
     long: { url: 'https://fixture.invalid/horizontal.png' },

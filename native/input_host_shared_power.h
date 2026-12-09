@@ -24,6 +24,14 @@ inline bool current(sleeppower::Reader reader,const sleeppower::SharedPowerV1& p
     return inputAdmitted(power,keepTarget)&&sleeppower::powerObservationCurrent(reader,power);
 }
 
+// Pure query only; do not use this to bypass Cache's exact keepTarget key.
+template<class StandbyQuery>
+inline bool currentWithStandbyQuery(sleeppower::Reader reader,const sleeppower::SharedPowerV1& power,
+                                   StandbyQuery&& queryKeepTarget) noexcept(noexcept(queryKeepTarget())) {
+    if(!inputAdmitted(power,false) && (!inputAdmitted(power,true)||!queryKeepTarget()))return false;
+    return sleeppower::powerObservationCurrent(reader,power);
+}
+
 // Immutable public observation plus its original one-way cancellation mirror.
 // The Native process provides the reader and registry. A pending operation
 // retains this exact object; Ready or a newer capture cannot revive it.

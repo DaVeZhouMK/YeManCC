@@ -1,11 +1,12 @@
 """Measure retained root log bytes in one export or growth between same-writer exports."""
 import argparse
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 from zipfile import ZipFile
@@ -66,7 +67,16 @@ VIRTUAL_TRANSITIONS = frozenset(('input-signal-activity', 'focus-shortcut-input'
                                  'input-host-late-hide-decision', 'hidhide.unplugged-unhide'))
 VIRTUAL_WINDOW_EVIDENCE_EVENT_LIMIT = 64
 COMMON_HID_EVENT = 'gamepad-common-hid-observation'
-RECOVERY_TARGET_EVENTS = frozenset(('service-started', 'target-exited'))
+# Discovery, confirmation and consequential outcomes only; not periodic probes.
+RECOVERY_TARGET_EVENTS = frozenset((
+    'service-started', 'target-exited', 'confirmation-start', 'confirmation-passed',
+    'confirmation-deferred-sleep', 'unresponsive-confirmed', 'recovery-observation',
+    'restart-skipped-intentional-exit', 'recovery-blocked-state-unavailable',
+    'recovery-cancelled-lifecycle-settled', 'restart-attempt', 'restart-result',
+    'recovery-termination-deferred', 'recovery-restart-blocked-owner',
+    'recovery-restart-blocked-process-alive', 'recovery-restart-owner-timeout',
+    'recovery-restart-allowed', 'recovery-restart-started', 'recovery-ui-stall-confirmed',
+))
 HOST_COST_EVENTS = frozenset(('host-cost-window', 'usbip-transport-lifecycle', 'cost-window-summary',
                               'cost-window-failed', 'cost-record-omitted', 'log-retention-begin', 'log-retention-end'))
 USBIP_LIFECYCLE_PHASES = ('target-created', 'release-before-neutral', 'controller-dispose-finished')
@@ -114,9 +124,12 @@ def _fan_state_group(row, event, writer_bucket):
     return event, source, writer_bucket
 
 
-def _recovery_target_group(row, writer):
+def _recovery_target_group(row, writer, *, include_window_context=False):
     event = row.get('event')
-    if not isinstance(event, str) or event not in RECOVERY_TARGET_EVENTS:
+    if not isinstance(event, str) or (event not in RECOVERY_TARGET_EVENTS and not (
+            include_window_context and (event in ('exit-intent-probe','service-exited') or
+                                        (event == 'recovery-deferred-lifecycle' and
+                                         row.get('beat') in ('start','window-exceeded'))))):
         return None
     fields = ('targetPid', 'targetProcessCreation100ns')
     pid, birth = (row.get(field) for field in fields)
@@ -401,21 +414,79 @@ def _field_virtual_buffer_evidence(discovery, source, operation):
               'failure observations are not written bytes, lost rows, or window-aligned counts. No file delivery proof.')
 
 
+class VerifiedZipChanged(ValueError):
+    def __init__(self):
+        super().__init__('ZIP changed during inspection')
+
+
+def _zip_identity_sha(stream, expected_size):
+    stream.seek(0)
+    remaining = expected_size
+    digest = hashlib.sha256()
+    while remaining:
+        block = stream.read(min(1024 * 1024, remaining))
+        if not block:
+            raise VerifiedZipChanged()
+        digest.update(block)
+        remaining -= len(block)
+    if stream.read(1):
+        raise VerifiedZipChanged()
+    return digest.hexdigest()
+
+
+@contextmanager
+def verified_zip_stream(path):
+    def same(a, b):
+        return os.path.samestat(a, b) and (a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns)
+
+    before = path.stat()
+    # Rehash from the descriptor, not stale bytes in a buffered reader's cache.
+    with path.open('rb', buffering=0) as stream:
+        opened = os.fstat(stream.fileno())
+        if not same(before, opened):
+            raise VerifiedZipChanged()
+        sha = _zip_identity_sha(stream, opened.st_size)
+        stream.seek(0)
+        try:
+            yield stream, sha
+        finally:
+            try:
+                after_sha = _zip_identity_sha(stream, opened.st_size)
+                finished = os.fstat(stream.fileno())
+                current = path.stat()
+            except OSError as error:
+                raise VerifiedZipChanged() from error
+            # The Windows path and descriptor APIs can differ in ctime.
+            # Compare it only between observations from the same API.
+            if (after_sha != sha or not same(opened, finished) or not same(before, current) or
+                    opened.st_ctime_ns != finished.st_ctime_ns or before.st_ctime_ns != current.st_ctime_ns):
+                raise VerifiedZipChanged()
+
+
 def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, include_field_inventory=False,
+                     include_native_receipt_inventory=False, include_recovery_receipt_inventory=False,
                      cost_capture_window=None, fan_receipt_window=None, virtual_local_window=None,
                      topology_local_window=None, rtss_local_window=None, tdp_local_window=None,
-                     foreground_local_window=None):
+                     foreground_local_window=None, recovery_local_window=None):
     _check_members(members)
     if include_fan_runtime_rotations and len(members) > 8 - FAN_RUNTIME_ROTATION_LIMIT:
         raise ValueError('reserve member budget for Fan Host runtime rotations')
     results = []
     rotations = None
-    with path.open('rb') as source:
-        digest = hashlib.file_digest(source, 'sha256').hexdigest()
-        source.seek(0)
+    native_receipt_names = None
+    recovery_receipt_names = None
+    with verified_zip_stream(path) as (source, digest):
         with ZipFile(source) as archive:
             if len(archive.infolist()) > MAX_MEMBERS:
                 raise ValueError('ZIP member count exceeds budget')
+            if include_native_receipt_inventory:
+                native_receipt_names = sorted({entry.filename for entry in archive.infolist()
+                    if NATIVE_LOW_ROOT_MEMBER.fullmatch(entry.filename) or
+                       NATIVE_DETAIL_ROOT_MEMBER.fullmatch(entry.filename)})
+            if include_recovery_receipt_inventory:
+                recovery_receipt_names = sorted({entry.filename for entry in archive.infolist()
+                    if re.fullmatch(r'recovery-service(?:\.log(?:\.(?:[0-9]+|prev|previous))?|\.(?:[0-9]+|prev|previous)\.log)',
+                                    entry.filename)})
             if include_fan_runtime_rotations:
                 if any(FAN_RUNTIME_ROTATION.fullmatch(name) for name in members):
                     raise ValueError('do not mix automatic and explicit Fan Host runtime rotations')
@@ -447,7 +518,8 @@ def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, incl
                                     cost_capture_window=cost_capture_window, fan_receipt_window=fan_receipt_window,
                                     virtual_local_window=virtual_local_window, topology_local_window=topology_local_window,
                                     rtss_local_window=rtss_local_window, tdp_local_window=tdp_local_window,
-                                    foreground_local_window=foreground_local_window)
+                                    foreground_local_window=foreground_local_window,
+                                    recovery_local_window=recovery_local_window)
                     if COST_BUDGET_MEMBER.fullmatch(name):
                         budget = _retained_cost_budget(data, complete_end, name, digest)
                         if budget is not None:
@@ -478,9 +550,6 @@ def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, incl
                             copy['packedSizeComparison'] = ('same-size' if member['memberBytes'] == copy['successfulWriteBytes']
                                                             else 'different-size')
                         member['exportMemberPresenceV1']['copyObservationV1'] = copy
-        source.seek(0)
-        if hashlib.file_digest(source, 'sha256').hexdigest() != digest:
-            raise ValueError('input ZIP changed while measuring')
     result = dict(schema=1, mode='retained-snapshot', archiveSha256=digest, exportOperationState=state,
                 reportedExport=operation, members=results,
                 scope='Retained member bytes only, not live rates, operation counts or log gate state. Separately '
@@ -488,6 +557,10 @@ def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, incl
                       'Fan Host instance identity does not identify the Native export writer.')
     if rotations is not None:
         result['fanRuntimeRotationSelectionV1'] = rotations
+    if native_receipt_names is not None:
+        result['nativeReceiptMemberNamesV1'] = native_receipt_names
+    if recovery_receipt_names is not None:
+        result['recoveryReceiptMemberNamesV1'] = recovery_receipt_names
     if include_field_inventory:
         result['exportMemberInventorySourcesV1'] = dict(discovery=discovery_state, staged=staged_state,
             virtualBufferSlotsV1=_field_virtual_buffer_evidence(discovery, discovery_state, operation),
@@ -502,18 +575,15 @@ def measure(earlier, later, members, *, recover_first_rotation=False):
     with ExitStack() as stack:
         inputs = []
         for path in (earlier, later):
-            source = stack.enter_context(path.open('rb'))
-            digest = hashlib.file_digest(source, 'sha256').hexdigest()
-            source.seek(0)
+            source, digest = stack.enter_context(verified_zip_stream(path))
             archive = stack.enter_context(ZipFile(source))
             if len(archive.infolist()) > MAX_MEMBERS:
                 raise ValueError('ZIP member count exceeds budget')
             state, operation = _reader_manifest_export_operation(archive, None, require_index_entry=False)
             if operation is None:
                 raise ValueError(state)
-            inputs.append((source, archive, digest, operation))
-        _, a, a_sha, a_op = inputs[0]
-        _, b, b_sha, b_op = inputs[1]
+            inputs.append((archive, digest, operation))
+        (a, a_sha, a_op), (b, b_sha, b_op) = inputs
         writer = (str(b_op['writerPid']), b_op['writerProcessCreation100ns'])
         if writer != (str(a_op['writerPid']), a_op['writerProcessCreation100ns']):
             raise ValueError('reported export writers differ')
@@ -524,10 +594,6 @@ def measure(earlier, later, members, *, recover_first_rotation=False):
                                           for name in members):
             raise ValueError('first rotation recovery requires active member names, not numbered volumes')
         results = [_member(a, b, b_sha, name, writer, recover_first_rotation) for name in members]
-        for source, _, digest, _ in inputs:
-            source.seek(0)
-            if hashlib.file_digest(source, 'sha256').hexdigest() != digest:
-                raise ValueError('input ZIP changed while measuring')
     return dict(schema=1, scope='retained byte deltas only; not a live write rate or proof of logging gate state',
                 earlier=dict(sha256=a_sha, reportedExport=a_op), later=dict(sha256=b_sha, reportedExport=b_op),
                 reportedExportStartDeltaMs=delta, members=results)
@@ -1050,7 +1116,7 @@ def _rtss_stop_stage(row):
 def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snapshot_end=None,
              cost_capture_window=None, fan_receipt_window=None, virtual_local_window=None,
              topology_local_window=None, rtss_local_window=None, tdp_local_window=None,
-             foreground_local_window=None):
+             foreground_local_window=None, recovery_local_window=None):
     counts, sizes, examples = Counter(), Counter(), {}
     writer_rows = Counter()
     fan_state_groups = {}
@@ -1060,6 +1126,7 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
     snapshot_groups = {}
     sample_lane_findings = {}
     recovery_targets = {}
+    recovery_window_groups = {}
     identity_groups = {}
     identity_omitted = 0
     request_groups = {}
@@ -1159,10 +1226,12 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                         isinstance(detail, dict) and 'loadedHostMvidGuidBytesHexV1' in detail):
                     mvid = _fan_reported_mvid(row)
                     identity_examples = group['identityExamples']
-                    reported = {example['reportedMvidGuidBytesHex'] for example in identity_examples}
-                    seen = any(example['event'] == identity_event and example['reportedMvidGuidBytesHex'] == mvid
-                               for example in identity_examples)
-                    if not seen and (mvid in reported or mvid is None or len(reported - {None}) < 2):
+                    # Two distinct values suffice to prove conflict, but keep that
+                    # budget per event: host.identity must not consume the witness
+                    # needed to assess host.instance-started in the fault ledger.
+                    reported = {example['reportedMvidGuidBytesHex'] for example in identity_examples
+                                if example['event'] == identity_event}
+                    if mvid not in reported and (mvid is None or len(reported - {None}) < 2):
                         identity_examples.append(dict(event=identity_event, reportedMvidGuidBytesHex=mvid, example=dict(
                             archiveSha256=b_sha, member=member, archiveEntryOccurrence=0, line=line,
                             byteOffset=offset, byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())))
@@ -1346,7 +1415,8 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
         readback_key = (selection, writer_bucket) if selection is not None else None
         hid_key = (_common_hid_group(row, writer_bucket)
                    if native and isinstance(row, dict) and row.get('event') == COMMON_HID_EVENT else None)
-        target_key = _recovery_target_group(row, writer) if recovery and isinstance(row, dict) else None
+        target_key = (_recovery_target_group(row, writer, include_window_context=recovery_local_window is not None)
+                      if recovery and isinstance(row, dict) else None)
         fan_fault_key = _fan_fault_envelope_group(row) if fan_fault and isinstance(row, dict) else None
         fan_boundary_key = _fan_boundary_group(row, fan_fault) if fan_host and isinstance(row, dict) else None
         if not isinstance(event, str) or not EVENT.fullmatch(event):
@@ -1593,6 +1663,23 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
         if target_key is not None:
             recovery_targets[target_key]['rows'] += 1
             recovery_targets[target_key]['bytes'] += len(raw)
+            if recovery_local_window is not None:
+                relation = _local_time_state(row.get('time'), recovery_local_window)
+                signal = None
+                if target_key[0] == 'exit-intent-probe':
+                    opened, signalled = row.get('open'), row.get('signalled')
+                    signal = ('signalled' if signalled is True else 'not-signalled') if (
+                        opened is True and type(signalled) is bool) else (
+                        'handle-not-open' if opened is False and 'signalled' not in row else 'unqualified')
+                beat = row['beat'] if target_key[0] == 'recovery-deferred-lifecycle' else None
+                group = recovery_window_groups.setdefault((relation, *target_key, signal, beat), dict(rows=0, examples=[]))
+                group['rows'] += 1
+                proof = dict(archiveSha256=b_sha, member=member, archiveEntryOccurrence=0, line=line,
+                             byteOffset=offset, byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())
+                if len(group['examples']) < 2:
+                    group['examples'].append(proof)
+                else:
+                    group['examples'][1] = proof
         if identity_key is not None:
             identity_groups[identity_key]['rows'] += 1
             identity_groups[identity_key]['bytes'] += len(raw)
@@ -1727,6 +1814,16 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
     if recovery:
         result['recoveryTargetVolumeV1'] = [dict(event=event, targetIdentity=state, **entry)
             for (event, state), entry in sorted(recovery_targets.items())]
+        if recovery_local_window is not None:
+            result['recoveryLocalWindowV1'] = dict(
+                startLocal=recovery_local_window[0].isoformat(timespec='milliseconds'),
+                endLocalExclusive=recovery_local_window[1].isoformat(timespec='milliseconds'),
+                groups=[dict(windowRelation=relation,event=event,targetIdentity=state, **entry,
+                             **({'exitIntentProbeState': signal} if signal is not None else {}),
+                             **({'lifecycleDeferralBoundary': beat} if beat is not None else {}))
+                        for (relation,event,state,signal,beat),entry in sorted(recovery_window_groups.items())],
+                scope='Retained service lifecycle/decision receipts by reported local labels and target identity. '
+                      'No service-to-target inheritance, action join, continuous coverage or restart proof.')
     if fan_fault:
         result['fanFaultEnvelopeVolumeV1'] = [dict(event=event, envelopeState=state, **entry)
             for (event, state), entry in sorted(fan_fault_groups.items())]

@@ -122,6 +122,10 @@ def build_cpp(base_text,outer,parts,globals,bundle,helpers,safe):
   include='#include "input_timer_evidence.h"'
   need(prefix.count(include)==1,'Unique timer header include')
   prefix=prefix.replace(include,include+'\n#include "input_capture_startup_wait.h"',1)
+  # This replay has no configuration owner. The whole Native TU exercises
+  # the real pending-repair branch.
+  runtime=('static bool inputHostBootConfigurationRetryPending(){return false;}\n'
+           'static void inputHostRetryBootConfiguration(bool){++startupCurrent->unexpectedCalls;}\n'+runtime)
   runtime+='\nstatic void observedInputCaptureAwaitStartupDelay(){startupMarkDelay();inputCaptureAwaitStartupDelay();}\n'
   prefix=prefix.replace('@WORKER@','#define inputCaptureAwaitStartupDelay observedInputCaptureAwaitStartupDelay\n@WORKER@\n#undef inputCaptureAwaitStartupDelay')
  need(prefix.count('@GLOBALS@')==1,'Unique startup globals boundary')

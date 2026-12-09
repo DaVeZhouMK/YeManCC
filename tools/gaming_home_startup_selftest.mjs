@@ -257,7 +257,7 @@ await check('rollback failure is reported explicitly with the backup retained',a
 });
 function bridgeFixture(registryFixture=fixture(),legacy=false){
   const canonical='野蛮优化整合系统\\Xbox大屏游戏模式',tasks=new Set(legacy?[canonical]:[]),directories=new Set(),files=new Map(),calls=[];
-  let exportFails=false, onTaskRead, taskQueryDenied=false, powerEpoch=0;
+  let exportFails=false, onTaskRead, afterTaskDelete, taskQueryDenied=false, powerEpoch=0;
   let taskXml='<Task>original physpanel definition</Task>';const scopedCalls=[];
   const api={registry:registryFixture.port,fs:{
     async exists(p){const prefix='C:\\Windows\\System32\\Tasks\\';return p.startsWith(prefix)?!taskQueryDenied&&tasks.has(p.slice(prefix.length)):directories.has(p)||files.has(p);},
@@ -277,6 +277,22 @@ function bridgeFixture(registryFixture=fixture(),legacy=false){
     throw Error('Unexpected scheduled task mutation '+args.join(' '));
   }}};
   const imports={'./api':api,'./ipc':{invoke:async(name,a)=>{
+    if(name==='bootTask.legacyXboxRead'||name==='bootTask.legacyXboxDelete'){
+      assert.equal(JSON.stringify(a.powerScope),'[4,7,11]');assert.equal(a.powerPublicationRevision,power.publicationRevision);
+      const task=a.slot==='canonical'?canonical:'Xbox大屏游戏模式';
+      if(name==='bootTask.legacyXboxDelete'){
+        await onTaskRead?.(['/NativeCompare'],task);
+        if(!tasks.has(task))return true;
+        if(taskQueryDenied)return null;
+        if(a.expectedXml!==taskXml)return false;
+        calls.push(['native','/Delete',task]);tasks.delete(task);
+        return afterTaskDelete ? afterTaskDelete(task) : true;
+      }
+      await onTaskRead?.(a.includeXml?['/XML']:[],task);
+      if(taskQueryDenied)return null;
+      if(a.includeXml&&tasks.has(task))return {exists:true,...(!exportFails&&{xml:taskXml})};
+      return {exists:tasks.has(task)};
+    }
     if(/^(?:bootMode\.)?gamingHome\.(?:write|delete)$/.test(name)){
       assert.equal(Boolean(a.bootContext),name.startsWith('bootMode.'));
       assert.equal(JSON.stringify(a.powerScope),'[4,7,11]');assert.equal(a.powerPublicationRevision,8);
@@ -292,7 +308,7 @@ function bridgeFixture(registryFixture=fixture(),legacy=false){
   const invoke=imports['./ipc'].invoke;
   imports['./ipc'].invoke=(name,a)=>name==='power.lifecycle'?power:invoke(name,a);
   const bridge=backupBridge(api, imports['./ipc'].invoke, 'G:\\owned-memory', projection);
-  return{bridge,tasks,files,calls,registryFixture,scopedCalls,revokePower(){++powerEpoch;},set exportFails(v){exportFails=v;},set onTaskRead(v){onTaskRead=v;},set taskQueryDenied(v){taskQueryDenied=v;},set taskXml(v){taskXml=v;}};
+  return{bridge,tasks,files,calls,registryFixture,scopedCalls,revokePower(){++powerEpoch;},republish(){++power.publicationRevision;},set exportFails(v){exportFails=v;},set onTaskRead(v){onTaskRead=v;},set afterTaskDelete(v){afterTaskDelete=v;},set taskQueryDenied(v){taskQueryDenied=v;},set taskXml(v){taskXml=v;}};
 }
 function legacyTaskQueryPath(args){
   const match=/^\$p='(.*?)'; \$n='Xbox大屏游戏模式';/.exec(args.at(-1));
@@ -330,13 +346,76 @@ await check('actual bridge does not confirm Xbox startup when legacy task state 
 });
 await check('actual bridge refuses to delete an Xbox task replaced after the batch validation',async()=>{
   const f=bridgeFixture(fixture({device:46,startup:1}),true);
-  let presenceChecks=0;
-  f.onTaskRead=(args,task)=>{if(!args.includes('/XML')&&f.tasks.has(task)&&++presenceChecks===3)f.taskXml='<Task>external replacement</Task>';};
+  let nativeRechecks=0;
+  f.onTaskRead=(args,task)=>{if(args.includes('/NativeCompare')&&f.tasks.has(task)){++nativeRechecks;f.taskXml='<Task>external replacement</Task>';}};
   await assert.rejects(f.bridge.writeGamingHomeStartup(true),/备份后发生变化/);
-  assert.equal(presenceChecks,3);
+  assert.equal(nativeRechecks,1);
   assert.equal(f.tasks.size,1);
   assert(!f.calls.some(a=>a.includes('/Delete')));
   assert([...f.files].some(([p,xml])=>p.endsWith('.task.xml')&&xml==='<Task>original physpanel definition</Task>'));
+});
+await check('actual bridge keeps both Xbox slots intact when the second definition cannot be read',async()=>{
+  const f=bridgeFixture(fixture({device:46,startup:1}),true),root='Xbox大屏游戏模式';
+  f.tasks.add(root);
+  const reads=[];
+  f.onTaskRead=(args,task)=>{reads.push([args,task]);if(task===root)f.taskQueryDenied=true;};
+  await assert.rejects(f.bridge.writeGamingHomeStartup(true),/无法确认旧版 Xbox 开机任务状态/);
+  assert.equal(reads.length,2);assert(reads.every(([args])=>args.includes('/XML')));
+  assert.equal(reads[1][1],root);assert.equal(f.tasks.size,2);
+  assert(!f.calls.some(a=>a.includes('/Delete')));assert.equal(f.registryFixture.writes.length,0);
+  assert.deepEqual([...f.files].filter(([p])=>p.endsWith('.task.xml')).map(([,xml])=>xml),['<Task>original physpanel definition</Task>']);
+});
+await check('actual bridge retains both Xbox backups and does not sign a partially completed retirement',async()=>{
+  const f=bridgeFixture(fixture({device:46,startup:1}),true),root='Xbox大屏游戏模式';
+  f.tasks.add(root);
+  const canonical=[...f.tasks].find(x=>x!==root),compared=[];
+  f.onTaskRead=(args,task)=>{
+    if(!args.includes('/NativeCompare'))return;
+    compared.push(task);
+    if(task===root)f.taskXml='<Task>replacement after first commit</Task>';
+  };
+  await assert.rejects(f.bridge.writeGamingHomeStartup(true),/备份后发生变化/);
+  assert.deepEqual(compared,[canonical,root]);assert.deepEqual([...f.tasks],[root]);
+  assert.deepEqual(f.calls.filter(a=>a.includes('/Delete')),[['native','/Delete',canonical]]);
+  const backups=[...f.files].filter(([p])=>p.endsWith('.task.xml'));
+  assert.equal(backups.length,2);assert(backups.every(([,xml])=>xml==='<Task>original physpanel definition</Task>'));
+  assert.equal(f.registryFixture.writes.length,0);
+});
+await check('actual bridge backs up UTF-8 XML but compares the original declaration',async()=>{
+  const f=bridgeFixture(fixture({device:46,startup:1}),true);
+  const xml='<?xml version="1.0" encoding="UTF-16"?><Task>原样</Task>';
+  f.taskXml=xml;
+  await f.bridge.writeGamingHomeStartup(true);
+  assert.equal(f.tasks.size,0,'Native comparison must still use original UTF-16 declaration');
+  assert([...f.files].some(([p,data])=>p.endsWith('.task.xml')&&data===xml.replace('UTF-16','UTF-8')));
+});
+await check('actual bridge retries retirement from confirmed absence after losing the delete result',async()=>{
+  for(const result of ['missing','expired']){
+    const f=bridgeFixture(fixture({device:46,startup:1}),true);
+    const [canonical]=f.tasks;
+    f.afterTaskDelete=()=>{
+      if(result==='expired'){f.republish();return true;}
+      return null;
+    };
+    await assert.rejects(f.bridge.writeGamingHomeStartup(true),result==='expired'?/电源状态已变化/:/清理结果未确认/);
+    const backups=[...f.files];
+    assert.equal(backups.length,1);
+    assert(backups[0][0].endsWith('.task.xml'));
+    assert.equal(f.tasks.size,0);
+    f.afterTaskDelete=undefined;
+    assert.equal(await f.bridge.writeGamingHomeStartup(true),true);
+    assert.deepEqual(f.calls.filter(a=>a.includes('/Delete')),[['native','/Delete',canonical]]);
+    assert.deepEqual([...f.files],backups);
+    assert.equal(f.registryFixture.writes.length,0);
+  }
+});
+await check('actual bridge rejects XML that returns after a same-scope Ready revision',async()=>{
+  const f=bridgeFixture(fixture({device:46,startup:1}),true);
+  f.onTaskRead=()=>f.republish();
+  await assert.rejects(f.bridge.writeGamingHomeStartup(true),/电源状态已变化/);
+  assert.equal(f.tasks.size,1);
+  assert(!f.calls.some(a=>a.includes('/Delete')));
+  assert(![...f.files.keys()].some(p=>p.endsWith('.task.xml')));
 });
 await check('actual bridge serializes explicit enable/disable, keeps home and backs up both changes',async()=>{
   const f=bridgeFixture(fixture({device:3,manufacturer:'LENOVO',product:'Legion Go'}));
@@ -352,7 +431,7 @@ await check('actual bridge serializes explicit enable/disable, keeps home and ba
   assert(scoped.scopedCalls.some(row=>row.name==='bootMode.gamingHome.write'&&row.args.name==='GamingHomeApp'&&row.args.value==='Original.Home!App'));
   assert(scoped.scopedCalls.every(row=>JSON.stringify(row.args.bootContext)===JSON.stringify(bootContext)));
   const legacy=bridgeFixture(fixture({device:46,startup:1}),true);let reads=0, expired=false;
-  legacy.onTaskRead=async(args,task)=>{if(!args.includes('/XML')&&legacy.tasks.has(task)&&++reads===3)expired=true;};
+  legacy.onTaskRead=async(args,task)=>{if(args.includes('/XML')&&legacy.tasks.has(task)&&++reads===2)expired=true;};
   await assert.rejects(legacy.bridge.writeGamingHomeStartup(true,true,'xbox',async()=>{if(expired)throw Error('fixture owner expired');return bootContext;}),/owner expired/);
   assert(legacy.tasks.size===1&&!legacy.calls.some(call=>call.includes('/Delete')));
 });
@@ -403,7 +482,7 @@ function backupBridge(api, invoke, ownedRoot, globals = {}) {
   const ts = require('typescript');
   const sourcePath = product('src/bridge/yeman.ts'), source = fs.readFileSync(sourcePath, 'utf8');
   const tree = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const names = new Set(['PC_DIR','join','TASK_FOLDER','BOOT_CONTROL_CENTER_TASK','DESKTOP_MODE_BOOT_TASK','BOOT_RTSS_TASK','TASKS','getTaskDef','TASK_FILE_ROOT','taskPath','taskPathCandidates','taskFilePath','readExactTaskDefinition','taskDefinedAtPath','deleteTask','gamingBackupSequence','gamingBackupPath','gamingHomeRegistry','saveGamingRegistryBackup','readGamingHomeConfiguration','readGamingHomeStartup','retireLegacyGamingTask','gamingHomeWriteTail','writeGamingHomeStartup','restoreAllYemanTasks','captureTaskBatchPower','taskShellAdmission']);
+  const names = new Set(['PC_DIR','join','TASK_FOLDER','BOOT_CONTROL_CENTER_TASK','DESKTOP_MODE_BOOT_TASK','BOOT_RTSS_TASK','MEMORY_CLEANUP_BOOT_TASK','TASKS','getTaskDef','TASK_FILE_ROOT','taskPath','taskPathCandidates','taskFilePath','readScheduledTaskState','bindScheduledTaskPower','legacyXboxSlots','readLegacyXboxTask','taskDefinedAtPath','deleteTask','gamingBackupSequence','gamingBackupPath','gamingHomeRegistry','saveGamingRegistryBackup','readGamingHomeConfiguration','readGamingHomeStartup','retireLegacyGamingTask','gamingHomeWriteTail','writeGamingHomeStartup','restoreAllYemanTasks','captureTaskBatchPower','taskShellAdmission']);
   const actual = [];
   for (const node of tree.statements) {
     const declared = ts.isVariableStatement(node) ? node.declarationList.declarations.map(d => d.name.getText(tree)) : [node.name?.getText(tree)];
@@ -416,8 +495,9 @@ function backupBridge(api, invoke, ownedRoot, globals = {}) {
   const emitted = actual.join('\n') + '\nPC_DIR=__ownedRoot;\nexport { gamingHomeRegistry, retireLegacyGamingTask };';
   if (backupOut) fs.writeFileSync(path.join(backupOut, 'actual-bridge-selection.ts'), emitted);
   const power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8};
-  return evaluate(emitted, {}, {fs:api.fs, shell:api.shell, registry:api.registry, invoke:(name,a)=>name==='power.lifecycle'?power:invoke(name,a),
-    getSharedPowerLifecycle:()=>power,sharedPowerWriteScope:()=>[4,7,11],sharedPowerOperationKey:()=> '4:7:11',
+  const getSharedPowerLifecycle=globals.getSharedPowerLifecycle??(()=>power);
+  return evaluate(emitted, {}, {fs:api.fs, shell:api.shell, registry:api.registry, invoke:(name,a)=>name==='power.lifecycle'?getSharedPowerLifecycle():invoke(name,a),
+    getSharedPowerLifecycle,sharedPowerWriteScope:()=>[4,7,11],sharedPowerOperationKey:()=> '4:7:11',
     beginSharedPowerLifecycleReadback:()=>()=>{},isSharedPowerLifecycleAdmitted:value=>value?.hardwareWritesAllowed===true,
     readGamingHomeState:policy.readGamingHomeState, setGamingHomeStartup:policy.setGamingHomeStartup,
     __ownedRoot:ownedRoot, TextEncoder, getSettingsGeneration:()=>1, ...globals});
@@ -462,6 +542,14 @@ function ownedBackupFixture({legacy=false,device=3,startup=0,fault=null,xml=unde
   }};
   class FixedDate extends Date {constructor(...args){super(...(args.length?args:['2026-11-01T00:00:00.000Z']));}}
   const bridge=backupBridge({fs:filePort,registry,shell},async(n,a)=>{
+    if(n==='bootTask.legacyXboxRead'||n==='bootTask.legacyXboxDelete'){
+      assert.equal(JSON.stringify(a.powerScope),'[4,7,11]');assert.equal(a.powerPublicationRevision,8);
+      const task=a.slot==='canonical'?canonical:'Xbox大屏游戏模式';
+      if(n==='bootTask.legacyXboxRead')return tasks.has(task)?{exists:true,...(a.includeXml?{xml:taskXml}:{})}:{exists:false};
+      if(!tasks.has(task))return true;
+      if(a.expectedXml!==taskXml)return false;
+      events.push({op:'fake-task',args:['/Delete',task]});tasks.delete(task);return true;
+    }
     if(n==='gamingHome.write')return registry.write(a.root,a.path,a.name,a.value);
     assert.equal(n,'gamingHome.delete');state[a.name]=null;return true;
   },ownedRoot,{Date:FixedDate});

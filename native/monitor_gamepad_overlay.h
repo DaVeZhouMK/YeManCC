@@ -4,7 +4,10 @@
 #include "monitor_hud_drag.h"
 #include "monitor_hud_panel_input.h"
 #include "monitor_hud_input_policy.h"
+#include "monitor_hud_display_stack.h"
+#include "monitor_gamepad_composition.h"
 #include "screen_layered_bitmap.h"
+#include "sleep_power_revocation.h"
 #include "resource.h"
 #include <objidl.h>
 #include <gdiplus.h>
@@ -12,17 +15,24 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string_view>
+#include <utility>
 
 namespace ymcc::monitorgamepad {
 inline constexpr UINT kPaintMessage=WM_APP+983;
 inline constexpr int kMinScale=50,kMaxScale=200,kDefaultScale=100;
 using PowerScope=std::array<std::uint64_t,3>;
 
-enum class Appearance { Follow, Xbox, SteamDeck, Ps5 };
+enum class Appearance { Follow, Xbox, SteamDeck, Ps5, LegionGoS };
+enum class DisplayPath { Layered, DesktopComposition };
+enum class DisplayReceipt { Admitted, FirstFrame, CompositionFallback, LayoutFailed, SubmitFailed, ShowFailed, DesktopRetry, Withdrawn };
 constexpr Appearance personaAppearance(std::string_view persona,bool virtualEnabled) noexcept {
+    // Match the controller page only for explicit OFF, not temporarily unavailable output.
+    if(!virtualEnabled&&persona=="disabled")return Appearance::LegionGoS;
     if(virtualEnabled){
         if(persona=="steamdeck")return Appearance::SteamDeck;
         if(persona=="dualsense-edge"||persona=="ps5")return Appearance::Ps5;
@@ -44,28 +54,64 @@ constexpr Artwork artworkFor(Appearance appearance) noexcept {
         namespace ps=artwork::ps5;
         return {IDR_GAMEPAD_STATUS_PS5_ART,ps::width,ps::height,ps::travelX,ps::travelY,ps::sprites,ps::extra};
     }
+    if(appearance==Appearance::LegionGoS){
+        namespace gos=artwork::legion_go_s;
+        return {IDR_GAMEPAD_STATUS_LEGION_GO_S_ART,gos::width,gos::height,gos::travelX,gos::travelY,gos::sprites,gos::extra};
+    }
     return {IDR_GAMEPAD_STATUS_ART,artwork::width,artwork::height,artwork::travelX,artwork::travelY,artwork::sprites,artwork::extra};
 }
 
 // One alpha-only display. While unlocked only, reuse the existing monitor
 // input surface and gesture model on a bounded, separate drag window.
+struct DragPowerPermit {
+    sleeppower::RevocationMirrors::Registration revocation;
+    std::uint64_t publicationRevision=0;
+    bool cancelled() const noexcept{return revocation.cancelled();}
+    bool currentFor(std::uint64_t revision) const noexcept{return revision==publicationRevision&&!cancelled();}
+    void reset() noexcept{revocation.reset();publicationRevision=0;}
+};
 class Overlay {
     static constexpr int nominalWidth=260;
-    using Commit=void (*)(const huddrag::Position&,std::uint64_t,const PowerScope&);
+    using DragPermit=DragPowerPermit;
+    using Commit=bool (*)(const huddrag::Position&,std::uint64_t,const PowerScope&,const DragPermit&);
     using PowerCurrent=bool (*)(const PowerScope&) noexcept;
+    using ObserveDragPower=DragPermit (*)(const PowerScope&) noexcept;
+    using Report=void (*)(DisplayReceipt,const PowerScope&,DisplayPath) noexcept;
     struct StreamRelease {void operator()(IStream* s) const noexcept {s->Release();}};
     std::unique_ptr<IStream,StreamRelease> stream_;
     std::unique_ptr<Gdiplus::Bitmap> atlas_;
     // Static: keep the last composited frame. Dynamic: redraw only changed input;
     // the cached digital layer remains intact on stick-only movement.
     screenpads::OutlineBitmap digital_,frame_;
+    struct DigitalKey {
+        std::uint16_t buttons=0;
+        bool guide=false;
+        std::uint8_t slots=0;
+        bool operator==(const DigitalKey&) const noexcept = default;
+    } digitalKey_{};
+    bool digitalValid_=false,neutralTried_=false,frameSharesDigital_=false;
+    int stickSplit_=0;
+    std::unique_ptr<DWORD[]> neutralPixels_;
     HWND window_=nullptr,inputWindow_=nullptr;
+    HWND owner_=nullptr;
+    hudstack::Watch displayWatch_;
+    CompositionBitmap composition_;
+    const DisplayPath displayPath_;
+    const Report report_;
+    bool layeredFallback_=false,compositionAttached_=false;
+    bool desktopRetryUsed_=false;
+    bool useDesktopStack_=false,stackQueued_=false,stackRaise_=false,stackMonitorPlaced_=false,watchTried_=false;
     hudinput::PanelInput input_;
     huddrag::Gesture drag_;
     RECT area_{};
     POINT destination_{};
     Frame latest_{},shown_{};
-    PowerScope power_{},dragPower_{};
+    PowerScope power_{},shownPower_{},dragPower_{};
+    PowerScope pendingPlacementPower_{};
+    DragPermit pendingPlacementPermit_;
+    huddrag::Position confirmedPlacement_{};
+    ObserveDragPower observeDragPower_=nullptr;
+    DragPermit dragPermit_;
     Commit commit_=nullptr;
     PowerCurrent current_=nullptr;
     UINT pointer_=0;
@@ -100,12 +146,14 @@ class Overlay {
         }
         return DefWindowProcW(h,msg,w,l);
     }
-    static HWND createWindow(HWND owner,const wchar_t* name,WNDPROC proc,POINT p,SIZE size,Overlay* self=nullptr){
+    bool composing() const noexcept {return displayPath_==DisplayPath::DesktopComposition&&!layeredFallback_;}
+    static HWND createWindow(HWND owner,const wchar_t* name,WNDPROC proc,POINT p,SIZE size,Overlay* self=nullptr,bool composition=false){
         const auto instance=reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner,GWLP_HINSTANCE));
         WNDCLASSW cls{};cls.lpfnWndProc=proc;cls.hInstance=instance;cls.lpszClassName=name;
         if(self)cls.hCursor=LoadCursorW(nullptr,IDC_SIZEALL);
         if(!RegisterClassW(&cls)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return nullptr;
-        return CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|(self?0:WS_EX_TRANSPARENT),
+        return CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|(self?0:WS_EX_TRANSPARENT)|
+            (composition?WS_EX_NOREDIRECTIONBITMAP:0),
             name,L"YeManCC Gamepad Status",WS_POPUP|(self?0:WS_DISABLED),p.x,p.y,size.cx,size.cy,nullptr,nullptr,instance,self);
     }
     void place() noexcept {
@@ -122,7 +170,8 @@ class Overlay {
         return !inputWindow_||SetWindowPos(inputWindow_,nullptr,destination_.x,destination_.y,0,0,flags);
     }
     bool cancelDrag() noexcept {
-        const bool moved=drag_.dragging();drag_.cancel();pointer_=0;mouse_=false;dragPower_={};
+        const bool moved=drag_.dragging()||(!drag_.contact()&&drag_.unsettled());
+        drag_.cancel();pointer_=0;mouse_=false;dragPower_={};dragPermit_.reset();
         input_.cancel();return !moved||moveWindows();
     }
     void closeInput() noexcept {
@@ -132,6 +181,15 @@ class Overlay {
         cancelDrag();input_.close();DestroyWindow(retired);
     }
     void cancelContact() noexcept {if(!cancelDrag())closeInput();}
+    bool retirePendingPlacement() noexcept {
+        if(!pendingPlacementPower_[0])return false;
+        // An emitted placement is optimistic until the settings owner echoes it.
+        pendingPlacementPower_={};
+        pendingPlacementPermit_.reset();
+        cancelContact();drag_=huddrag::Gesture{};drag_.adopt(confirmedPlacement_);
+        geometry_=true;
+        return true;
+    }
     void syncInput(HWND owner){
         if(!window_||!IsWindowVisible(window_)||drag_.position.locked){closeInput();return;}
         if(!inputWindow_){
@@ -142,6 +200,40 @@ class Overlay {
             if(!SetWindowPos(inputWindow_,nullptr,destination_.x,destination_.y,frame_.width,frame_.height,SWP_NOZORDER|SWP_NOACTIVATE)||
                 !input_.ensureMousePass())closeInput();
         }
+    }
+    static void displayEvent(void* context,DWORD event,HWND hwnd,HWND foreground,HWND root) noexcept {
+        auto& self=*static_cast<Overlay*>(context);
+        if(!self.window_||!self.owner_)return;
+        const bool own=hwnd==self.owner_||hwnd==self.window_||hwnd==self.inputWindow_;
+        if(!hudplacement::relevant(own,event==EVENT_SYSTEM_FOREGROUND,hwnd==foreground||hwnd==root))return;
+        if(!hudstack::overlappingForeground(self.window_,foreground))return;
+        self.stackQueued_=true;
+        self.stackRaise_=self.stackRaise_||hudstack::raiseEvent(event);
+        self.request(self.owner_);
+    }
+    void repairStack(bool raise,bool monitorPlaced) noexcept {
+        const auto scope=shownPower_;
+        const HWND display=window_,input=inputWindow_;
+        if(!display||!scope[0]||scope!=power_||!current_||!current_(scope)||!IsWindowVisible(display))return;
+        const HWND focused=GetForegroundWindow();
+        if(!hudplacement::needsRaise(true,raise&&hudstack::overlappingForeground(display,focused),
+            !raise&&hudstack::foregroundOccludes(display,focused)))return;
+        const bool raised=hudstack::raise(display,false);
+        if(display!=window_||scope!=shownPower_||scope!=power_)return;
+        if(!current_(scope)){revoke();return;}
+        // A successful raise can be overtaken before it returns. The next
+        // monitor placement may recover once if this display is still covered.
+        if(monitorPlaced&&(!IsWindowVisible(display)||hudstack::foregroundOccludes(display,GetForegroundWindow()))){
+            if(!IsWindow(display))window_=nullptr;
+            failPaint(DisplayReceipt::ShowFailed);
+            return;
+        }
+        if(!input||input!=inputWindow_)return;
+        const bool inputRaised=raised&&input_.ensureMousePass()&&input==inputWindow_&&display==window_&&
+            scope==shownPower_&&scope==power_&&current_(scope)&&hudstack::raise(input,false);
+        if(display!=window_||scope!=shownPower_||scope!=power_)return;
+        if(!current_(scope)){revoke();return;}
+        if(!inputRaised&&input==inputWindow_)closeInput();
     }
     bool hitsInput(HWND h,POINT point) const noexcept {
         RECT bounds{};
@@ -175,12 +267,15 @@ class Overlay {
             }
         }
         if(down&&!mouse){POINTER_INPUT_TYPE type{};if(!GetPointerType(id,&type)||(type!=PT_TOUCH&&type!=PT_PEN))return false;}
-        if(!power_[0]||!current_||!current_(power_)||(drag_.contact()&&dragPower_!=power_)){cancelContact();return true;}
+        if(!power_[0]||!current_||!current_(power_)||
+           (drag_.contact()&&(dragPower_!=power_||dragPermit_.cancelled()))){cancelContact();return true;}
         if(down){
             if(same)cancelContact(); // a fresh matching press retires an UP that never arrived
             if(h!=inputWindow_||!hitsInput(h,point))return true;
+            auto permit=observeDragPower_?observeDragPower_(power_):DragPermit{};
+            if(permit.cancelled())return true;
             if(drag_.begin(id,!mouse,point.x,point.y,destination_.x,destination_.y,GetTickCount64())){
-                pointer_=id;mouse_=mouse;dragPower_=power_;
+                pointer_=id;mouse_=mouse;dragPower_=power_;dragPermit_=std::move(permit);
                 if(mouse){
                     TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,h,0};
                     if(!TrackMouseEvent(&tracking))cancelContact();
@@ -195,12 +290,16 @@ class Overlay {
                 const auto prior=drag_.source().revision;
                 const auto result=drag_.end(id,point.x,point.y,GetTickCount64(),false);
                 if(result.commit){
+                    if(dragPermit_.cancelled()){cancelContact();return true;}
                     auto position=drag_.position;
                     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-                    position.revision=huddrag::nextRevision(prior,now);drag_.adopt(position);
-                    if(commit_)commit_(position,prior,dragPower_);
+                    position.revision=huddrag::nextRevision(prior,now);
+                    if(!commit_||!commit_(position,prior,dragPower_,dragPermit_)){cancelContact();return true;}
+                    drag_.adopt(position);
+                    pendingPlacementPower_=dragPower_;
+                    pendingPlacementPermit_=std::move(dragPermit_);
                 }else if(result.ended&&!moveWindows())closeInput();
-                pointer_=0;mouse_=false;dragPower_={};
+                pointer_=0;mouse_=false;dragPower_={};dragPermit_.reset();
                 if(mouse)input_.cancel();
             }
         }
@@ -220,11 +319,11 @@ class Overlay {
     }
     bool layout(HWND owner){
         MONITORINFO mi{sizeof(mi),{},{},0};
-        const auto monitor=MonitorFromWindow(window_?window_:GetForegroundWindow(),MONITOR_DEFAULTTOPRIMARY);
+        const auto monitor=MonitorFromWindow(window_?window_:(useDesktopStack_?owner:GetForegroundWindow()),MONITOR_DEFAULTTOPRIMARY);
         if(!GetMonitorInfoW(monitor,&mi))return false;
         area_=mi.rcWork;
         if(!window_){
-            window_=createWindow(owner,L"YeManGamepadStatus",displayProc,{area_.left,area_.top},{1,1});
+            window_=createWindow(owner,L"YeManGamepadStatus",displayProc,{area_.left,area_.top},{1,1},nullptr,composing());
             if(!hudinput::registerTouchPassthrough(window_))return false;
         }
         if(!loadAtlas())return false;
@@ -238,6 +337,18 @@ class Overlay {
         if(frame_.width!=w||frame_.height!=h||!digital_.dc){
             if(screenpads::allocateOutlineBitmap(digital_,w,h)||screenpads::allocateOutlineBitmap(frame_,w,h))return false;
         }
+        // Both forms of each stick must stay in their own half, with room for
+        // scaling and pixel rounding at the smallest supported width.
+        stickSplit_=0;
+        if(w>=65){
+            const auto mid=art_.width/2.;
+            const auto margin=std::abs(art_.travelX)+16.;
+            const auto inside=[&](int left,int right){
+                const auto& l=art_.sprites[left];const auto& r=art_.sprites[right];
+                return l.x+l.w+margin<mid&&r.x-margin>mid;
+            };
+            if(inside(LS,RS)&&inside(artwork::neutralStick,artwork::neutralStick+1))stickSplit_=w/2;
+        }
         place();return true;
     }
     void scale(Gdiplus::Graphics& g,const screenpads::OutlineBitmap& target){
@@ -249,6 +360,8 @@ class Overlay {
         g.DrawImage(atlas_.get(),Gdiplus::RectF(s.x+x,s.y+y,float(s.w),float(s.h)),float(s.tx),float(s.ty),float(s.w),float(s.h),Gdiplus::UnitPixel,alpha);
     }
     std::uint16_t artworkButtons(std::uint16_t pressed) const noexcept {
+        // Go S has a distinct shape for each direction, bumper and trigger.
+        if(drawnAppearance_==Appearance::LegionGoS)return pressed;
         // Use the same shared highlights as the original diagrams.
         if(drawnAppearance_==Appearance::SteamDeck){
             constexpr auto dpad=(1u<<Up)|(1u<<Down)|(1u<<Left)|(1u<<Right);
@@ -258,21 +371,132 @@ class Overlay {
         if(pressed&(1u<<RT))pressed|=1u<<RB;
         return pressed&~((1u<<LT)|(1u<<RT));
     }
-    void drawButtons(std::uint16_t pressed,bool guide){
+    bool artworkGuide(bool guide) const noexcept {
+        return guide&&drawnAppearance_!=Appearance::LegionGoS;
+    }
+    bool changesPaint(const Frame& frame) const noexcept {
+        // Compare with the last presentation, not the last offer: a failed
+        // post must retry, and an appearance switch reprojects the raw frame.
+        if(frame==shown_)return false;
+        return frame.sticks!=shown_.sticks||frame.oem!=shown_.oem||
+            artworkGuide(frame.guide)!=artworkGuide(shown_.guide)||
+            artworkButtons(frame.pressed)!=artworkButtons(shown_.pressed);
+    }
+    bool drawButtons(const DigitalKey& key){
         Gdiplus::Bitmap bitmap(digital_.width,digital_.height,digital_.width*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(digital_.pixels));
         Gdiplus::Graphics g(&bitmap);g.Clear(Gdiplus::Color(0,0,0,0));scale(g,digital_);
-        for(int i=0;i<Count;++i)if(i!=LS&&i!=RS&&(pressed&(1u<<i)))sprite(g,i);
-        if(guide)sprite(g,artwork::guide);
+        for(int i=0;i<Count;++i)if(key.buttons&(1u<<i))sprite(g,i);
+        if(key.guide)sprite(g,artwork::guide);
         g.DrawImage(atlas_.get(),Gdiplus::Rect(0,0,art_.width,art_.height),0,0,art_.width,art_.height,Gdiplus::UnitPixel);
-        for(int i=0;i<4;++i)if(oemSlots_&(1u<<i))sprite(g,artwork::rear+i);
-        for(int i=0;i<4;++i)if(art_.extra[i]>=0&&(oemSlots_&(1u<<(4+i))))sprite(g,art_.extra[i]);
+        for(int i=0;i<4;++i)if(key.slots&(1u<<i))sprite(g,artwork::rear+i);
+        for(int i=0;i<4;++i)if(art_.extra[i]>=0&&(key.slots&(1u<<(4+i))))sprite(g,art_.extra[i]);
+        return bitmap.GetLastStatus()==Gdiplus::Ok&&g.GetLastStatus()==Gdiplus::Ok;
+    }
+    void resetPaintCache() noexcept {
+        digitalValid_=false;neutralTried_=false;frameSharesDigital_=false;neutralPixels_.reset();
+    }
+    void compose(const Frame& frame,const DigitalKey& key,bool neutral){
+        const size_t pixels=size_t(frame_.width)*frame_.height,bytes=pixels*sizeof(DWORD);
+        if(neutral&&neutralPixels_){
+            // Only the output frame changes; keep the actual digital key so a
+            // subsequent repeat can reuse its still-resident button layer.
+            frameSharesDigital_=false;
+            std::memcpy(frame_.pixels,neutralPixels_.get(),bytes);return;
+        }
+        const bool sameDigital=digitalValid_&&key==digitalKey_;
+        if(!sameDigital){digitalValid_=drawButtons(key);digitalKey_=key;}
+        unsigned redraw=3;
+        if(frameSharesDigital_&&sameDigital&&stickSplit_){
+            for(int i=0;i<2;++i){
+                if(!((frame.pressed^shown_.pressed)&(1u<<(LS+i)))&&
+                   frame.sticks[i*2]==shown_.sticks[i*2]&&frame.sticks[i*2+1]==shown_.sticks[i*2+1])redraw&=~(1u<<i);
+            }
+        }
+        if(!redraw)return;
+        if(redraw==3)std::memcpy(frame_.pixels,digital_.pixels,bytes);
+        else {
+            const int first=redraw==1?0:stickSplit_;
+            const size_t count=redraw==1?stickSplit_:frame_.width-stickSplit_;
+            for(int y=0;y<frame_.height;++y){
+                const size_t offset=size_t(y)*frame_.width+first;
+                std::memcpy(frame_.pixels+offset,digital_.pixels+offset,count*sizeof(DWORD));
+            }
+        }
+        bool rendered=false;
+        {
+            Gdiplus::Bitmap bitmap(frame_.width,frame_.height,frame_.width*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(frame_.pixels));
+            Gdiplus::Graphics g(&bitmap);scale(g,frame_);
+            for(int i=0;i<2;++i){
+                if(!(redraw&(1u<<i)))continue;
+                const int tile=(frame.pressed&(1u<<(LS+i)))?LS+i:artwork::neutralStick+i;
+                sprite(g,tile,float(frame.sticks[i*2]*art_.travelX/9),float(frame.sticks[i*2+1]*art_.travelY/9));
+            }
+            rendered=bitmap.GetLastStatus()==Gdiplus::Ok&&g.GetLastStatus()==Gdiplus::Ok;
+        }
+        frameSharesDigital_=rendered&&digitalValid_;
+        if(neutral&&!neutralTried_&&frameSharesDigital_){
+            neutralTried_=true;
+            neutralPixels_.reset(new(std::nothrow) DWORD[pixels]);
+            if(neutralPixels_)std::memcpy(neutralPixels_.get(),frame_.pixels,bytes);
+        }
     }
     void closeSurface() noexcept {
-        closeInput();if(window_){DestroyWindow(window_);window_=nullptr;}
-        digital_.reset();frame_.reset();atlas_.reset();stream_.reset();
+        displayWatch_.reset();stackQueued_=false;stackRaise_=false;stackMonitorPlaced_=false;watchTried_=false;
+        closeInput();
+        composition_.reset();
+        compositionAttached_=false;
+        if(window_){DestroyWindow(window_);window_=nullptr;}
+        resetPaintCache();
+        digital_.reset();frame_.reset();atlas_.reset();stream_.reset();shownPower_={};
+    }
+    void retireShownFrame() noexcept {
+        closeSurface();shown_={};oemSlots_=0;geometry_=true;layeredFallback_=false;
     }
     void request(HWND owner) noexcept {if(!posted_)posted_=PostMessageW(owner,kPaintMessage,0,0)!=FALSE;}
+    void report(DisplayReceipt receipt,const PowerScope& scope) const noexcept {
+        if(report_&&scope[0])report_(receipt,scope,composing()?DisplayPath::DesktopComposition:DisplayPath::Layered);
+    }
+    void failPaint(DisplayReceipt receipt) noexcept {
+        paintFailed_=true;closeSurface();report(receipt,power_);
+    }
+    bool submitComposition() noexcept {
+        if(!compositionAttached_){
+            if(!hudinput::ensure(window_)||!composition_.attach(window_))return false;
+            compositionAttached_=true;
+        }
+        if(geometry_&&!SetWindowPos(window_,nullptr,destination_.x,destination_.y,frame_.width,frame_.height,
+            SWP_NOZORDER|SWP_NOACTIVATE))return false;
+        return composition_.submit(frame_.pixels,static_cast<UINT>(frame_.width),static_cast<UINT>(frame_.height));
+    }
 public:
+    explicit Overlay(ObserveDragPower observe=nullptr,DisplayPath path=DisplayPath::Layered,Report report=nullptr) noexcept
+        :displayPath_(path),report_(report),observeDragPower_(observe){}
+    void useDesktopStack() noexcept {useDesktopStack_=true;}
+    bool ownsPresentationWindow(HWND window) const noexcept {return window&&(window==window_||window==inputWindow_);}
+    bool needsDesktopRecovery() const noexcept {return paintFailed_&&!desktopRetryUsed_;}
+    void checkDesktopStack(bool monitorVisible=false) noexcept {
+        if(!useDesktopStack_||!power_[0]||!current_||!current_(power_))return;
+        // A committed HWND can disappear without an input frame or a foreign WinEvent.
+        if(monitorVisible&&!paintFailed_&&window_&&shownPower_==power_&&!IsWindowVisible(window_)){
+            const auto scope=power_;
+            if(!IsWindow(window_))window_=nullptr;
+            failPaint(DisplayReceipt::ShowFailed);
+            if(scope!=power_||!current_(scope))return;
+        }
+        if(paintFailed_){
+            if(!monitorVisible||!needsDesktopRecovery())return;
+            request(owner_);
+            if(!posted_)return;
+            // Reuse the monitor's existing frame cadence, once per admitted scope.
+            desktopRetryUsed_=true;paintFailed_=false;geometry_=true;
+            report(DisplayReceipt::DesktopRetry,power_);
+            return;
+        }
+        if(!window_||shownPower_!=power_){request(owner_);return;}
+        if(!stackQueued_&&!hudstack::foregroundOccludes(window_,GetForegroundWindow()))return;
+        stackMonitorPlaced_=stackMonitorPlaced_||monitorVisible;
+        stackQueued_=true;request(owner_);
+    }
     bool enabled() const noexcept{return enabled_;}
     bool hasPointerContact() const noexcept{return drag_.contact();}
     bool ownsInputWindow(HWND root) const noexcept{return inputWindow_&&root==inputWindow_;}
@@ -280,14 +504,19 @@ public:
     void configure(HWND owner,bool enabled,huddrag::Position position,Commit commit,PowerCurrent current,
         std::uint64_t rejectedRevision=0,int scalePercent=kDefaultScale,Appearance appearance=Appearance::Follow){
         if(rejectedRevision){
-            if(!enabled_||drag_.source().revision!=rejectedRevision||position.revision>=rejectedRevision)return;
+            if(!enabled_||!pendingPlacementPower_[0]||!current_||!current_(pendingPlacementPower_)||
+               drag_.source().revision!=rejectedRevision||position.revision>=rejectedRevision)return;
+            pendingPlacementPower_={};pendingPlacementPermit_.reset();confirmedPlacement_=position;
             cancelContact();drag_=huddrag::Gesture{};drag_.adopt(position);
             if(window_){if(moveWindows())syncInput(owner);else closeInput();}
             return;
         }
-        commit_=commit;current_=current;
+        owner_=owner;commit_=commit;current_=current;
         if(!enabled){setEnabled(false);return;}
         const bool wasEnabled=enabled_;setEnabled(true);
+        if(!wasEnabled||position.revision>=confirmedPlacement_.revision)confirmedPlacement_=position;
+        else confirmedPlacement_.locked=position.locked;
+        if(position.revision>=drag_.source().revision){pendingPlacementPower_={};pendingPlacementPermit_.reset();}
         const bool resized=scalePercent_!=scalePercent;
         const bool moved=!wasEnabled||position.locked!=drag_.position.locked||drag_.changedBy(position);
         if(resized||moved)cancelContact();
@@ -306,25 +535,59 @@ public:
         if(appearanceChanged&&power_[0])request(owner);
     }
     void revoke() noexcept {
-        latest_={};shown_={};power_={};oemSlots_=0;geometry_=true;paintFailed_=false;closeSurface();
+        const auto prior=power_[0]?power_:shownPower_;
+        power_={};
+        latest_={};shown_={};oemSlots_=0;geometry_=true;paintFailed_=false;desktopRetryUsed_=false;closeSurface();
+        retirePendingPlacement();
+        report(DisplayReceipt::Withdrawn,prior);layeredFallback_=false;
+    }
+    // The reader can deliver Ready after a frame for that same scope has
+    // already been painted. Do not discard it (or a current drag) on delivery.
+    void sharedPowerChanged(const PowerScope& scope) noexcept {
+        if(!enabled_)return;
+        if(!scope[0]||scope!=power_||!current_||!current_(scope)){revoke();return;}
+        // offer() can have queued fresh data while the HWND still shows the
+        // old scope. Retire only those pixels; the queued current frame stays.
+        if(window_&&shownPower_!=scope)retireShownFrame();
+        if(drag_.contact()&&dragPermit_.cancelled())cancelContact();
+    }
+    template<class Seed>
+    void reconcilePower(HWND owner,const PowerScope& scope,Seed&& seed,
+                        std::uint64_t publicationRevision=0) noexcept {
+        sharedPowerChanged(scope);
+        if(!enabled_||!scope[0]||!current_||!current_(scope))return;
+        const auto retired=[publicationRevision](const DragPermit& permit){
+            return permit.cancelled()||publicationRevision>permit.publicationRevision;
+        };
+        if(drag_.contact()&&retired(dragPermit_))cancelContact();
+        if(pendingPlacementPower_[0]&&retired(pendingPlacementPermit_)&&retirePendingPlacement())request(owner);
+        if(needsFrame(scope))offer(owner,seed(scope),scope);
+        else if(shownPower_!=scope&&!paintFailed_)request(owner);
     }
     // An admitted scope (not a connected controller) owns the visual surface.
     // The first frame can be neutral; real input updates the same HWND later.
     bool needsFrame(const PowerScope& scope) const noexcept {return enabled_&&power_!=scope;}
     void displayChanged(HWND owner) noexcept {
-        if(enabled_){geometry_=true;paintFailed_=false;if(power_[0])request(owner);}
+        if(enabled_){geometry_=true;paintFailed_=false;stackQueued_=stackRaise_=useDesktopStack_;if(power_[0])request(owner);}
     }
     void offer(HWND owner,const Frame& frame,const PowerScope& scope) noexcept {
         if(!enabled_)return;
+        if(pendingPlacementPower_!=scope)retirePendingPlacement();
+        const bool newScope=scope!=power_;
+        if(newScope){paintFailed_=false;desktopRetryUsed_=false;}
         latest_=frame;power_=scope;
-        if(!paintFailed_&&(scope[0] ? geometry_||!(frame==shown_)||(drag_.contact()&&dragPower_!=scope)
+        if(newScope)report(DisplayReceipt::Admitted,scope);
+        if(!posted_&&!paintFailed_&&(scope[0] ? geometry_||scope!=shownPower_||changesPaint(frame)||(drag_.contact()&&dragPower_!=scope)
                                    : window_!=nullptr))request(owner);
     }
     template<class OemSlots>
     void present(HWND owner,OemSlots&& slots,Appearance automatic=Appearance::Xbox){
         posted_=false;
         if(!enabled_||!power_[0]||!current_||!current_(power_)){revoke();return;}
-        if(drag_.contact()&&dragPower_!=power_)cancelContact();
+        if(window_&&shownPower_!=power_)retireShownFrame();
+        if(drag_.contact()&&(dragPower_!=power_||dragPermit_.cancelled()))cancelContact();
+        const bool refreshStack=std::exchange(stackQueued_,false),raiseStack=std::exchange(stackRaise_,false);
+        const bool monitorPlaced=std::exchange(stackMonitorPlaced_,false);
         const auto appearance=appearance_==Appearance::Follow?automatic:appearance_;
         const bool switched=appearance!=drawnAppearance_;
         if(switched){
@@ -332,9 +595,13 @@ public:
             drawnAppearance_=appearance;art_=artworkFor(appearance);
             atlas_.reset();stream_.reset();geometry_=true;paintFailed_=false;
         }
-        if(!geometry_&&latest_==shown_)return;
+        if(paintFailed_)return;
+        if(!geometry_&&!changesPaint(latest_)){if(refreshStack)repairStack(raiseStack,monitorPlaced);return;}
         const auto frame=latest_;
-        if(geometry_&&!layout(owner)){paintFailed_=true;closeSurface();return;}
+        if(geometry_){
+            resetPaintCache();
+            if(!layout(owner)){failPaint(DisplayReceipt::LayoutFailed);return;}
+        }
         const auto oldSlots=oemSlots_;
         if(switched||frame.oem!=shown_.oem){
             oemSlots_=frame.oem?slots(frame.oem,drawnAppearance_):0;
@@ -342,26 +609,53 @@ public:
         }
         constexpr std::uint16_t stickButtons=(1u<<LS)|(1u<<RS);
         const auto pressed=artworkButtons(frame.pressed),changed=std::uint16_t(pressed^artworkButtons(shown_.pressed));
-        const bool redrawBase=geometry_||(changed&~stickButtons)||frame.guide!=shown_.guide||oemSlots_!=oldSlots;
-        if(!redrawBase&&!changed&&frame.sticks==shown_.sticks){shown_=frame;return;}
-        if(redrawBase)drawButtons(pressed,frame.guide);
-        std::memcpy(frame_.pixels,digital_.pixels,size_t(frame_.width)*frame_.height*sizeof(DWORD));
-        {
-            Gdiplus::Bitmap bitmap(frame_.width,frame_.height,frame_.width*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(frame_.pixels));
-            Gdiplus::Graphics g(&bitmap);scale(g,frame_);
-            for(int i=0;i<2;++i){
-                const int tile=(frame.pressed&(1u<<(LS+i)))?LS+i:artwork::neutralStick+i;
-                sprite(g,tile,float(frame.sticks[i*2]*art_.travelX/9),float(frame.sticks[i*2+1]*art_.travelY/9));
-            }
+        const bool guide=artworkGuide(frame.guide);
+        if(!geometry_&&!changed&&guide==artworkGuide(shown_.guide)&&oemSlots_==oldSlots&&frame.sticks==shown_.sticks){
+            shown_=frame;if(refreshStack)repairStack(raiseStack,monitorPlaced);return;
         }
-        if(!current_(power_)){revoke();return;}
-        POINT source{};SIZE size{frame_.width,frame_.height};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-        if(!UpdateLayeredWindow(window_,nullptr,&destination_,&size,frame_.dc,&source,0,&blend,ULW_ALPHA)){
-            paintFailed_=true;closeSurface();return;
+        const DigitalKey key{std::uint16_t(pressed&~stickButtons),guide,oemSlots_};
+        compose(frame,key,!pressed&&!guide&&!oemSlots_&&frame.sticks==std::array<int,4>{});
+        const auto scope=power_;
+        if(!current_(scope)){revoke();return;}
+        const auto display=window_;
+        const bool comp=composing();
+        const bool submitted=[&]{
+            if(comp)return submitComposition();
+            POINT source{};SIZE size{frame_.width,frame_.height};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+            return UpdateLayeredWindow(display,nullptr,&destination_,&size,frame_.dc,&source,0,&blend,ULW_ALPHA)!=FALSE;
+        }();
+        if(display!=window_||scope!=power_)return;
+        if(!current_(scope)){revoke();return;}
+        if(!submitted){
+            if(comp){
+                // A constant-alpha HWND cannot be reused for UpdateLayeredWindow.
+                // Retire it and retry the same admitted frame once on the old carrier.
+                report(DisplayReceipt::CompositionFallback,scope);
+                retireShownFrame();layeredFallback_=true;request(owner);
+            }else failPaint(DisplayReceipt::SubmitFailed);
+            return;
         }
-        if(!IsWindowVisible(window_))ShowWindow(window_,SW_SHOWNOACTIVATE);
-        if(geometry_)syncInput(owner);
-        shown_=frame;geometry_=false;
+        if(!IsWindowVisible(display)){
+            // The foreground game may have raised itself since the hidden HWND was created.
+            bool placed=true;
+            if(useDesktopStack_)placed=hudstack::raise(display);
+            else ShowWindow(display,SW_SHOWNOACTIVATE);
+            if(display!=window_||scope!=power_)return;
+            if(!current_(scope)){revoke();return;}
+            if(!placed||!IsWindowVisible(display)){failPaint(DisplayReceipt::ShowFailed);return;}
+        }
+        if(geometry_){
+            syncInput(owner);
+            if(display!=window_||scope!=power_)return;
+            if(!current_(scope)){revoke();return;}
+        }
+        const bool first=shownPower_!=scope;
+        shown_=frame;shownPower_=power_;geometry_=false;
+        if(first)report(DisplayReceipt::FirstFrame,scope);
+        if(useDesktopStack_){
+            if(!watchTried_){watchTried_=true;displayWatch_.start(this,displayEvent);}
+            if(refreshStack)repairStack(raiseStack,monitorPlaced);
+        }
     }
 };
 }

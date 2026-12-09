@@ -11,9 +11,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include "json.hpp"
 #include "settings_baseline.h"
+#include "sleep_power_revocation.h"
 using json=nlohmann::json;
 namespace fspath=std::filesystem;
 static json document,expected;
@@ -43,8 +45,19 @@ static std::string W2U(const std::wstring& value){
 }
 static std::wstring quote_windows_arg(const std::wstring& value){if(stage=="shell-args")mutate();return value;}
 static std::atomic<bool> g_exitRequested{false};
-static bool hardwareWriteAllowed(){return true;}
-static unsigned long long currentPowerGeneration(){return 4;}
+using IpcFn=std::function<json(const json&)>;
+static ymcc::sleeppower::SharedPowerV1 live{.generation=4,.publicationRevision=1,.flags=3};
+static ymcc::sleeppower::RevocationMirrors revocations;
+static int __cdecl readPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes){
+ if(!out||bytes<sizeof(*out)||g_exitRequested.load())return 0;
+ *out=live;return 1;
+}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(&readPower,out);}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){return ymcc::sleeppower::powerCurrent(&readPower,power);}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& power){return revocations.observe(&readPower,power);}
+struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
+// ORIGINAL_PERMIT
+static unsigned long long currentPowerGeneration(){return live.generation;}
 static void appendNativeLifecycleLog(const char*,const json&){}
 static HRESULT ownedCoInit(void*,DWORD){return S_OK;}
 static void ownedCoEnd(){}
@@ -61,12 +74,12 @@ struct ControlResult{bool ok=false,copied=false,reused=false,repaired=false;std:
 struct Identity{DWORD pid=0;};
 static const wchar_t* presetName=L"owned-test";
 static Identity identity(){++serviceCalls;if(stage=="fx-identity")mutate();return {};}
-static ControlState observe(){++observations;if(stage=="fx-observe")mutate();ControlState value;value.running=running;value.enabled=running;value.selected=running;return value;}
-static bool ensurePreset(const std::filesystem::path&,bool& copied,std::wstring&){++effects;copied=true;return true;}
+static ControlState observe(ULONGLONG,const std::function<bool()>& allowed){if(!allowed())return {.known=false};++observations;if(stage=="fx-observe")mutate();ControlState value;value.running=running;value.enabled=running;value.selected=running;return value;}
+static bool ensurePreset(const std::filesystem::path&,bool& copied,std::wstring&,const std::function<bool()>& allowed){if(!allowed())return false;++effects;copied=true;return true;}
 static std::wstring executable(){return L"owned-memory/FxSound.exe";}
 static ProcessState processState(){return running?ProcessState::running:ProcessState::stopped;}
 static bool gracefulExit(const Identity&,const std::function<bool()>& allowed){if(!allowed())return false;++effects;running=false;return true;}
-static bool prepareConfig(std::wstring&){++effects;return true;}
+static bool prepareConfig(std::wstring&,const std::function<bool()>& allowed){if(!allowed())return false;++effects;return true;}
 static bool restoreStoppedOutput(ControlResult&,const std::function<bool()>& allowed){if(!allowed())return false;++effects;return true;}
 #define Sleep ownedSleep
 #define ShellExecuteExW ownedShellStart
@@ -76,21 +89,27 @@ static bool restoreStoppedOutput(ControlResult&,const std::function<bool()>& all
 }
 // ORIGINAL_STEAM_CLASSIFICATION
 // The ordinary-program/FxSound group has no Steam creation capability.
-static json bootSelectedSteamLaunch(const json&,const std::wstring&,const std::function<bool()>&){throw std::runtime_error("Steam creation is outside this ordinary software fixture");}
+static json bootSelectedSteamLaunch(const json&,const std::wstring&,const std::function<bool()>&,const PowerPolicyWriteScope&){throw std::runtime_error("Steam creation is outside this ordinary software fixture");}
+enum class DesktopMouseLaunchIntent{GameExecutable,Unspecified};
+static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring&,const std::function<INT_PTR()>& launch,DesktopMouseLaunchIntent){return launch();}
+static bool isDirectSteamShellTarget(const std::string& path){return path.starts_with("steam:")||fspath::path(path).filename()=="steam.exe";}
+static INT_PTR dispatchGenericSteamShell(HWND,LPCWSTR,LPCWSTR,LPCWSTR,LPCWSTR,int,const std::function<bool()>&){throw std::runtime_error("Steam is outside this ordinary software fixture");}
 // ORIGINAL_OWNER_GUARD
 static std::map<std::string,std::function<json(const json&)>> handlers;
 template<class F>static void ipc_on(const std::string& name,F callback){handlers[name]=callback;}
-static void registerHandlers(){
 #define CoInitializeEx ownedCoInit
 #define CoUninitialize ownedCoEnd
-// ORIGINAL_STATE_JSON
-// ORIGINAL_HANDLERS
+// ORIGINAL_FXSOUND_BINDER
 #undef CoUninitialize
 #undef CoInitializeEx
+static void registerHandlers(){
+// ORIGINAL_HANDLERS
+ ipc_on("fxsound.setEnabled",[](const json& args){return bindFxSoundWrite(args)(args);});
 }
+static json scoped(json args){args["powerScope"]=json::array({live.generation,live.suspendSerial,live.observedNotificationSequence});args["powerPublicationRevision"]=live.publicationRevision;return args;}
 static void need(bool value,const std::string& why){if(!value)throw std::runtime_error(why);}
 int main(int argc,char** argv){
- if(argc!=3)return 2;json rows=json::array();std::string error;const std::string selection=argv[2];
+ if(argc!=3)return 2;json rows=json::array(),queue=json::array();std::string error;const std::string selection=argv[2];
  try{
   json baseline;std::ifstream(argv[1])>>baseline;registerHandlers();
   for(const auto* mode:{"global","xbox","steam","xbox-steam"})
@@ -104,20 +123,30 @@ int main(int argc,char** argv){
      expected={{"input",document["input"]},{"extensions",document["extensions"]}};
      stage=action;change=kind;changed=false;readFailure=false;running=false;effects=0;effectsAtChange=0;observations=0;serviceCalls=0;
      if(stage.ends_with("before"))mutate();json reply;std::string failure;
-     try{reply=stage.starts_with("shell")?handlers.at("shell.execute")({{"program","owned.exe"},{"args",{"owned"}},{"bootContext",expected}}):handlers.at("fxsound.setEnabled")({{"enabled",true},{"bootContext",expected}});}catch(const std::exception& e){failure=e.what();}
+     try{if(stage.starts_with("shell")){const auto args=scoped({{"program","owned.exe"},{"args",{"owned"}},{"bootContext",expected}});reply=bindScopedShellExecute(args,true)(args);}else reply=handlers.at("fxsound.setEnabled")(scoped({{"enabled",true},{"bootContext",expected}}));}catch(const std::exception& e){failure=e.what();}
      const bool allowed=change=="ack"||change=="unrelated"||change=="none";
      json row={{"mode",mode},{"stage",stage},{"change",change},{"allowed",allowed},{"effects",effects},{"effectsAfterChange",effects-effectsAtChange},{"settingsReads",settingsReads},{"reply",reply},{"error",failure}};rows.push_back(row);
      need(changed,"original selected boundary not reached");
      if(allowed)need(failure.empty()&&(stage.starts_with("shell")?reply==true:reply.value("ok",false)),"current original startup action incorrectly rejected");
-     else {need(effects==effectsAtChange,"expired native startup action reached an effect");need(!failure.empty()||!reply.value("ok",true),"expired native action reported success");}
+     else {need(effects==effectsAtChange,"expired native startup action reached an effect");need(!failure.empty()||(stage.starts_with("shell")?reply==false:!reply.value("ok",true)),"expired native action reported success");}
     }
   if(selection=="current"){
    for(const auto* action:{"shell.execute","fxsound.setEnabled"}){
     stage="ordinary";change="none";readFailure=false;running=false;effects=0;const auto reads=settingsReads;
-    const auto reply=handlers.at(action)(std::string(action)=="shell.execute"?json{{"program","owned.exe"},{"args",json::array()}}:json{{"enabled",true}});
+    const auto reply=handlers.at(action)(std::string(action)=="shell.execute"?json{{"program","owned.exe"},{"args",json::array()}}:scoped({{"enabled",true}}));
     need(std::string(action)=="shell.execute"?reply==true:reply.value("ok",false),"ordinary action changed");need(reads==settingsReads,"ordinary action acquired a boot settings dependency");
+   }
+   for(bool boot:{false,true}){
+    const auto args=boot?scoped({{"enabled",true},{"bootContext",expected}}):scoped({{"enabled",true}});
+    effects=serviceCalls=observations=0;running=false;
+    const auto reads=settingsReads;
+    const auto queued=bindFxSoundWrite(args);revocations.revoke();
+    bool denied=false;try{queued(args);}catch(const std::runtime_error& e){denied=std::string_view(e.what())=="FXSOUND_POWER_NOT_READY";}
+    need(denied&&effects==0&&serviceCalls==0&&observations==0&&settingsReads==reads,"retired queued FxSound reached an owner or effect");
+    need(bindFxSoundWrite(args)(args).value("ok",false)&&effects==3,"fresh FxSound did not reach its original effect sequence");
+    queue.push_back({{"bootScoped",boot},{"revokedDenied",true},{"freshEffects",effects}});
    }
   }
  }catch(const std::exception& e){error=e.what();}
- std::cout<<json{{"status",error.empty()?"PASS":"FAIL"},{"rows",rows},{"error",error},{"selection",selection},{"realProcessOrDeviceActions",0}}.dump();return error.empty()?0:1;
+ std::cout<<json{{"status",error.empty()?"PASS":"FAIL"},{"rows",rows},{"queue",queue},{"error",error},{"selection",selection},{"realProcessOrDeviceActions",0}}.dump();return error.empty()?0:1;
 }

@@ -24,6 +24,16 @@ test('all sixteen input-driven scenarios exercise production consumers and their
   assert.equal(result.summary.physicalReceipts, 0);
 });
 
+test('only the missing startup OFF document is modeled at the Native power boundary', async () => {
+  const f = createFanSignalFixture({ repoRoot });
+  try {
+    assert.equal(await f.api.powerLifecycle.fanStartupOffDocument(), null);
+    assert.deepEqual(f.violations, []);
+    assert.throws(() => f.api.powerLifecycle.getForFan(), /OFFLINE_BOUNDARY_FORBIDDEN/);
+    assert.deepEqual(f.violations, ['power.getForFan']);
+  } finally { f.dispose(); }
+});
+
 test('input curve values reach the real serialized HTTP mutation rather than selecting a fixed regression', async () => {
   const changed = [{ tempC: 0, dutyPercent: 20 }, { tempC: 35, dutyPercent: 40 }, { tempC: 75, dutyPercent: 80 }, { tempC: 100, dutyPercent: 100 }];
   const result = await replayFanSignals({ repoRoot, events: [handshake, intent('apply', 'apply', { nodes: changed }), intent('close', 'close')] });

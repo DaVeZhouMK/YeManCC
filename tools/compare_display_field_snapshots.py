@@ -5,6 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ai_log_reader import evidence_json_loads
 

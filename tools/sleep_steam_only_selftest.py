@@ -1828,6 +1828,16 @@ int wmain(int argc,wchar_t** argv){std::cout<<std::unitbuf;assert(argc==9);base=
  if(!jobs.empty())job();g_powerLifecycle=PowerLifecycle::Ready;sleepRecoveryAutoArm(7);tick=1500;sleepRecoveryAutoTick();job();assert(SleepRecoveryAuto::get()["phase"]=="blocked"&&inputCalls==0&&scopeCalls==0);
  pass("early suspend notification pins old PID even when delayed queue sees a new game after wake; no replacement launch");
  reset();SleepRecoveryAuto::set({{"enabled",true}});sleepRecoveryAutoPrepareSuspend();generation=8;g_powerLifecycle=PowerLifecycle::Suspending;sleepRecoveryAutoCaptureSuspend(8);assert(SleepSteamRecovery::captured.game.pid==12932&&SleepSteamRecovery::captured.generation==8);
+ // Bare PBT admission owns hardware first but Steam must still transfer the original witness.
+ reset();SleepRecoveryAuto::set({{"enabled",true}});
+ {const auto boundary=sgNowFileTime();generation=8;g_powerLifecycle=PowerLifecycle::Suspending;
+  sleepRecoveryAutoPrepareSuspend(boundary,7,PowerLifecycle::Ready);
+  assert(SleepSteamRecovery::preparedPending&&SleepSteamRecovery::prepared.boundaryGeneration==7&&SleepSteamRecovery::prepared.request->boundaryGeneration==7);
+  sleepRecoveryAutoCaptureSuspend(8);
+  assert(SleepSteamRecovery::captured.game.pid==12932&&SleepSteamRecovery::captured.generation==8&&SleepSteamRecovery::captured.boundaryGeneration==7&&SleepSteamRecovery::captured.powerBoundaryFileTime==boundary);}
+ reset();SleepRecoveryAuto::set({{"enabled",true}});generation=9;g_powerLifecycle=PowerLifecycle::Suspending;
+ sleepRecoveryAutoPrepareSuspend(sgNowFileTime(),7,PowerLifecycle::Ready);
+ assert(!SleepSteamRecovery::preparedPending&&!SleepSteamRecovery::captureRequest);
  pass("early suspend identity transfers only into the same or immediately next power generation");
  reset();SleepRecoveryAuto::set({{"enabled",true}});sleepRecoveryAutoPrepareSuspend();sleepRecoveryAutoCancelPreparedSuspend();g_powerLifecycle=PowerLifecycle::Suspending;sleepRecoveryAutoCaptureSuspend(7);assert(SleepSteamRecovery::captured.boundary=="queued-suspend");
  pass("aborted suspend discards early identity receipt, not a stale original-game authority");

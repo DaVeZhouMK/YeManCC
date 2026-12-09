@@ -1,10 +1,10 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
 import zipfile
 
 from log_lane_audit import UiActionLinkEvidence, audit_zip
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 from ai_log_reader import native_ui_action_link_projection
 
 
@@ -123,7 +123,7 @@ class UiNavigationReaderTests(unittest.TestCase):
         self.assertNotIn('reportedDropReason', by_sequence[5]['exec-drop'])
 
     def test_archive_rotation_retains_failed_stage(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-ui-navigation-') as directory:
             file = Path(directory) / 'navigation.zip'
             with zipfile.ZipFile(file, 'w') as archive:
                 archive.writestr('frontend-trace.log.1', json.dumps(self.row('nav-fail', failureAt='router-push'))+'\n')
@@ -138,7 +138,7 @@ class UiNavigationReaderTests(unittest.TestCase):
                         writerProcessCreation100ns=self.birth, uiActionLink=dict(schema=1, session='314:121',
                         sequence=seq), **fields)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-ui-navigation-') as directory:
             file = Path(directory) / 'repeat.zip'
             rows = [native(1, repeat=True), native(2, repeat=False), native(3), native(4, repeat=1),
                     native(5, repeat=True), native(5, repeat=False)]

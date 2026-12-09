@@ -517,6 +517,38 @@ static void pageAttemptCooldownCase(){
  std::cout<<"PAGE_ATTEMPT_COOLDOWN_CONTROLS 9 PASS\n";
 }
 static void bigPictureRecoveryCases();
+static int bindingIdentityWaitCases(bool oldBindingDecision){
+    using namespace ymcc::deckysidebar;
+    using Action=ConnectionRecoveryWindow::Action;
+    const auto need=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+    const ConnectionHealth missing{true,false,"authenticated-peer-missing",false,"win5-same-session-and-power"};
+    auto pending=missing;pending.paused=true;pending.identity.clear();
+    auto healthy=missing;healthy.connected=true;healthy.transportConnected=true;
+    for(const std::string_view scenario:{"recovered","timeout","transport-failure","retry-revoked","off","identity-changed"}){
+        ConnectionRecoveryWindow window;
+        need(window.observe(1000,missing)==Action::reconnect,"missing peer starts the original rebind");
+        window.started(Action::reconnect,1000);
+        if(scenario=="transport-failure"||scenario=="retry-revoked"){
+            window.bindingFailed(1400,scenario=="transport-failure"?"mirror-bootstrap-ws-closed":"steam-session-unconfirmed",scenario=="transport-failure");
+            need(window.observe(1500,missing)==Action::recycle&&window.trigger()=="confirmed-step-failure","a real failure or a terminal retry does not earn a delay");
+            continue;
+        }
+        for(const ULONGLONG now:{1400,2400,5400}){
+            if(oldBindingDecision)window.failed(Action::reconnect,now);
+            else window.bindingFailed(now,"steam-session-unconfirmed",true);
+            need(window.observe(now,pending)==Action::none&&window.attempts()==1,"temporary account loss spends no automatic step");
+        }
+        need(window.observe(6648,missing)==Action::none&&window.remaining(6648)==1352,"verified account returns before the original deadline without early recycle");
+        if(scenario=="recovered")need(window.observe(7000,healthy)==Action::recovered&&window.attempts()<=1,"healthy rebind wins without a service or page action");
+        if(scenario=="timeout")need(window.observe(8000,missing)==Action::recycle&&window.trigger()=="observation-budget-expired","the original seven-second limit still escalates once");
+        if(scenario=="off")need(window.observe(7000,{})==Action::stopped,"OFF still retires the episode");
+        if(scenario=="identity-changed"){
+            auto changed=missing;changed.identity="different-session-or-power";
+            need(window.observe(7000,changed)==Action::reconnect&&window.episode()==2,"replacement identity cannot inherit the previous observation cap");
+        }
+    }
+    std::cout<<"BINDING_IDENTITY_WAIT 6 PASS\n";return 0;
+}
 static int retainedLoaderHandoffCases(){
     using namespace ymcc::deckysidebar;
     using Action=ConnectionRecoveryWindow::Action;
@@ -568,6 +600,9 @@ static int retainedLoaderHandoffCases(){
     std::cout<<"RETAINED_LOADER_HANDOFF 7 PASS\n";return 0;
 }
 int main(int argc,char** argv){
+if(argc==2&&(std::string_view(argv[1])=="--binding-identity-wait"||std::string_view(argv[1])=="--binding-identity-wait-before")){
+    try{return bindingIdentityWaitCases(std::string_view(argv[1])=="--binding-identity-wait-before");}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}
 if(argc==2&&std::string_view(argv[1])=="--retained-loader-handoff"){try{return retainedLoaderHandoffCases();}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
 if(argc==2&&std::string_view(argv[1])=="--bigpicture-recovery"){bigPictureRecoveryCases();return 0;}
 if(argc==3&&std::string_view(argv[1])=="--health-observation-timer"&&std::string_view(argv[2])=="--control-extra-startup-read"){

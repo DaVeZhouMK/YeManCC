@@ -17,6 +17,16 @@ template<class Current>
 static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current current) {
     struct Result {ymcc::sleeppower::KernelWakeRecord fact;std::string xml;DWORD error=0;};
     ++probeReads;
+    if(selectedEvent.starts_with("active-primary-expired-")&&probeReads==1){
+        if(!current())throw std::runtime_error("primary reader started after deadline");
+        probeTick+=500;
+        sgProbeMissingKernelWake();
+        probeTick+=selectedEvent=="active-primary-expired-stale-hint"?2000:1500;
+        if(selectedEvent=="active-primary-expired-revoked-hint")++g_sharedPowerSuspendSerial;
+        if(selectedEvent=="active-primary-expired-denied")return Result{{},{},ERROR_ACCESS_DENIED};
+        return Result{{350,507,1,0,true},"expired-primary-result",0};
+    }
+    if(selectedEvent=="hint-before-worker"&&probeReads==1)return Result{};
     if(selectedEvent.starts_with("new-cycle-hint")){
         if(probeReads==1&&entry==200&&!boundary&&current()){
             // The only hint for the new cycle arrives before the stale read returns.
@@ -88,6 +98,66 @@ static int runKernelWakeProbe(){
     incoming={507,1,0,400};
     const auto pump=[] {auto job=std::move(probeJob);probeJob=nullptr;if(job)job();};
     const auto liveExit=[] {sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));};
+    if(selectedEvent.starts_with("classic-completion-scope-")){
+        const bool retired=selectedEvent!="classic-completion-scope-current";
+        const bool queued=selectedEvent=="classic-completion-scope-retired-queued";
+        probeHasExit=true;
+        if(queued)sgProbeMissingKernelWake();
+        const auto gen=currentPowerGeneration();
+        const bool recorded=ymcc::sleeppower::nativeWakeFacts.kernel(gen-(retired?1:0),107,0,5,350,400);
+        if(!queued)sgProbeMissingKernelWake();
+        pump();sgRedeliverS4Wake(g_hwnd);
+        const bool ok=recorded&&probeWorkerSubmissions==(retired?1U:0U)&&probeReads==(retired?1U:0U)&&
+            !kernelWakePosts&&kernelWakeReplays==(retired?1U:0U)&&(!retired||(replayMessage==WM_SG_S0_WAKE&&replayOriginal==400));
+        std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakeReplays>0},
+            {"callbackExpected",retired},{"safe",ok},{"normal",ok},{"reads",probeReads},
+            {"workerSubmissions",probeWorkerSubmissions},{"replays",kernelWakeReplays},{"physicalCalls",0}}).dump()<<'\n';
+        return ok?0:2;
+    }
+    if(selectedEvent.starts_with("active-primary-expired-")){
+        const bool fresh=selectedEvent=="active-primary-expired-fresh-hint";
+        probeHasExit=true;
+        sgProbeMissingKernelWake();pump();sgRedeliverS4Wake(g_hwnd);
+        const bool ok=probeWorkerSubmissions==1&&probeReads==(fresh?2U:1U)&&!kernelWakePosts&&
+            kernelWakeReplays==(fresh?1U:0U)&&(!fresh||(replayMessage==WM_SG_S0_WAKE&&replayOriginal==400));
+        std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakeReplays>0},
+            {"callbackExpected",fresh},{"safe",ok},{"normal",ok},{"reads",probeReads},
+            {"workerSubmissions",probeWorkerSubmissions},{"replays",kernelWakeReplays},{"physicalCalls",0}}).dump()<<'\n';
+        return ok?0:2;
+    }
+    if(selectedEvent.starts_with("queued-primary-expired-")){
+        const bool fresh=selectedEvent=="queued-primary-expired-fresh-hint";
+        probeHasExit=true;
+        sgProbeMissingKernelWake();
+        probeTick+=500;
+        sgProbeMissingKernelWake();
+        probeTick+=selectedEvent=="queued-primary-expired-stale-hint"?2000:1500;
+        if(selectedEvent=="queued-primary-expired-revoked-hint")++g_sharedPowerSuspendSerial;
+        pump();sgRedeliverS4Wake(g_hwnd);
+        const bool recoveredWithoutExtraHint=probeReads==1&&kernelWakeReplays==1;
+        if(fresh){sgProbeMissingKernelWake();pump();sgRedeliverS4Wake(g_hwnd);}
+        const bool ok=recoveredWithoutExtraHint==fresh&&probeWorkerSubmissions==1&&probeReads==(fresh?1U:0U)&&!kernelWakePosts&&
+            kernelWakeReplays==(fresh?1U:0U)&&(!fresh||(replayMessage==WM_SG_S0_WAKE&&replayOriginal==400));
+        std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakeReplays>0},
+            {"callbackExpected",fresh},{"safe",ok},{"normal",ok},{"reads",probeReads},{"workerSubmissions",probeWorkerSubmissions},
+            {"replays",kernelWakeReplays},{"physicalCalls",0}}).dump()<<'\n';
+        return ok?0:2;
+    }
+    if(selectedEvent=="hint-before-worker"){
+        probeHasExit=true;
+        sgProbeMissingKernelWake();
+        probeTick+=500;
+        sgProbeMissingKernelWake();sgProbeMissingKernelWake();
+        const bool remainedQueued=probeReads==0&&probeWorkerSubmissions==1;
+        pump();sgRedeliverS4Wake(g_hwnd);
+        sgProbeMissingKernelWake();pump();sgRedeliverS4Wake(g_hwnd);
+        const bool ok=remainedQueued&&probeReads==2&&probeWorkerSubmissions==1&&
+            !kernelWakePosts&&kernelWakeReplays==1&&replayMessage==WM_SG_S0_WAKE&&replayOriginal==400;
+        std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakeReplays>0},
+            {"safe",ok},{"normal",ok},{"reads",probeReads},{"workerSubmissions",probeWorkerSubmissions},
+            {"replays",kernelWakeReplays},{"physicalCalls",0}}).dump()<<'\n';
+        return ok?0:2;
+    }
     if(selectedEvent.starts_with("pool-refused-")){
         const bool followup=selectedEvent=="pool-refused-followup";
         if(followup){sgProbeMissingKernelWake();pump();}

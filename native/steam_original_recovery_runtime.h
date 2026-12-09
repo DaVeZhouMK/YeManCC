@@ -387,6 +387,18 @@ static Identity identity(DWORD pid,ULONGLONG birth,const std::wstring& path){
     std::transform(canonical.begin(),canonical.end(),canonical.begin(),[](wchar_t ch){return std::towlower(ch);});
     return {pid,session,birth,std::move(canonical)};
 }
+// Compare the same canonical characters without building a temporary Identity.
+// Lookup remains fresh even when the expected identity cannot match.
+static bool identityMatches(DWORD pid,ULONGLONG birth,std::wstring_view path,const Identity& expected,
+    std::wstring_view suffix=std::wstring_view()){
+    DWORD session=MAXDWORD;
+    if(!pid||!birth||(path.empty()&&suffix.empty())||!ProcessIdToSessionId(pid,&session))return expected==Identity{};
+    if(pid!=expected.pid||birth!=expected.birth||session!=expected.session||
+        path.size()>expected.path.size()||suffix.size()!=expected.path.size()-path.size())return false;
+    const auto same=[](wchar_t ch,wchar_t canonical){return std::towlower(ch==L'/'?L'\\':ch)==canonical;};
+    return std::equal(path.begin(),path.end(),expected.path.begin(),same)&&
+        std::equal(suffix.begin(),suffix.end(),expected.path.begin()+path.size(),same);
+}
 static json asJson(const Identity& p){return {{"pid",p.pid},{"birth",std::to_string(p.birth)},
     {"birthFileTime",std::to_string(p.birth)},{"path",W2U(p.path)},{"session",p.session}};}
 static ymcc::steamOriginal::WakeProof wakeProof(unsigned long long generation,unsigned long long epoch){
@@ -469,13 +481,13 @@ static bool sameScopeNow(const std::shared_ptr<Control>& c,const Scope& scope,un
     if(recovery&&generation&&!SleepRecoveryAuto::wakeOperationAllows(generation,g_sleepRecoveryAutoConfigEpoch.load()))return false;
     if(original.request){
         if(!SleepSteamRecovery::originalTargetCurrent(original)||
-            !(identity(original.game.pid,original.game.created,original.game.path)==scope.game))return false;
+            !identityMatches(original.game.pid,original.game.created,original.game.path,scope.game))return false;
     }else{
         NativeDetectedGame target;unsigned long long touch=0;
-        if(!nativeValveReadCurrentTarget(&target,&touch)||!(identity(target.pid,target.processCreated,target.path)==scope.game))return false;
+        if(!nativeValveReadCurrentTarget(&target,&touch)||!identityMatches(target.pid,target.processCreated,target.path,scope.game))return false;
     }
     const auto steam=SleepSteamRecovery::session();
-    return identity(steam.pid,steam.created,steam.root+L"\\steam.exe")==scope.steam;
+    return identityMatches(steam.pid,steam.created,steam.root,scope.steam,L"\\steam.exe");
 }
 // This guard serves read-only wake observation. Full disk rules, registry and
 // fresh nativeValveReadCurrentTarget checks remain at every mutation boundary.

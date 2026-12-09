@@ -9,7 +9,7 @@ import {compileManaged} from './compile-managed.mjs';
 import {executor} from './execute.mjs';
 const faultDefinitions=[
  {name:'validation-removed',file:'native/BatteryHost/RuntimeContract.cs',before:'throw new IOException("充电组件与主程序版本不一致，请退出 YMCC 后同时更新 YeManCC 和 PowerControl 文件夹");',after:'return; // private fault: invalid envelope accepted',expected:['reject-wrong-protocol-set','reject-wrong-source-set','reject-missing-protocol-get','invalid-envelope-does-not-create-router-domain']},
- {name:'router-set-bypassed',file:'native/BatteryHost/HostDomainRouter.cs',before:'return Program.DispatchBattery(current,request);',after:'return op=="set" ? current.Read() : Program.DispatchBattery(current,request);',expected:['router-set-reaches-production-dispatch','stale-fence-still-rejected','software-policy-applied','explicit-release-restores-software-owned-byte']},
+ {name:'router-set-bypassed',file:'native/BatteryHost/HostDomainRouter.cs',before:'return Program.DispatchBattery(current,request,requireOperationAdmission);',after:'return op=="set" ? current.Read() : Program.DispatchBattery(current,request,requireOperationAdmission);',expected:['router-set-reaches-production-dispatch','stale-fence-still-rejected','software-policy-applied','explicit-release-restores-software-owned-byte']},
  {name:'dispatch-release-bypassed',file:'native/BatteryHost/Program.cs',before:'"release"=>controller.Release()',after:'"release"=>controller.Read()',expected:['explicit-release-restores-software-owned-byte']},
  {name:'router-shutdown-bypassed',file:'native/BatteryHost/HostDomainRouter.cs',before:'battery?.Shutdown();',after:'/* private fault: router battery shutdown removed */',expected:['shutdown-returns-software-ownership']}
 ];

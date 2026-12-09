@@ -6,6 +6,8 @@
 #include "../native/sleep_power_revocation.h"
 #include "../native/recovery_power_boundary.h"
 #include "../native/ymcc_desktop_mouse.h"
+#include "../native/desktop_mouse_deck_proof.h"
+#include "../native/desktop_mouse_diagnostics.h"
 #include "../native/xinput_identity_refresh_policy.h"
 #include "../native/controller_persona.h"
 #include <bit>
@@ -30,7 +32,7 @@ struct NativeGameValveSnapshot {
     std::uint64_t generation=1,qualificationObservedAt=100,qualificationRulesEpoch=11;
     std::uint64_t qualificationPower=21,qualificationInventory=31,rulesEpoch=0;
     NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
-    struct {DWORD pid=0;} game;
+    struct {DWORD pid=0;std::uint64_t processCreated=0;} game;
     double lastSeenEpoch=50;
 };
 namespace ymcc::gameInventory {
@@ -54,7 +56,8 @@ static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
-    std::uint64_t safety=0,power=0,inventory=0,rules=0,retiredAt=0;
+    std::uint64_t safety=0,inventory=0,rules=0,deckToken=0,retiredAt=0;
+    ymcc::desktopMouse::DeckProof::PowerStamp power;
 };
 static DesktopMouseFocusResume g_desktopMouseFocusResume;
 static std::atomic<int> g_mousePolicyMode{2};
@@ -89,12 +92,15 @@ static ymcc::desktopMouse::Inbox g_desktopMouseInbox;
 static ymcc::desktopMouse::SourceFence g_desktopMouseSourceFence;
 static ymcc::desktopMouse::Mapper g_desktopMouseMapper;
 static const auto g_desktopMouseActiveProfile=ymcc::desktopMouse::defaults();
-static bool g_desktopMouseReleaseOwed=false,g_desktopMouseInputActive=false;
+static std::atomic<bool> g_desktopMouseReleaseOwed{false};
+static bool g_desktopMouseInputActive=false;
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{100};
 static struct Policy {
     unsigned samples=0,wakes=0;
     void desktopSampleReady(){++samples;}
     void wake(){++wakes;}
+    void desktopProviderAvailable(){++wakes;}
+    auto current() const {return static_cast<ymcc::mousePolicy::Mode>(g_mousePolicyMode.load());}
 } g_mousePolicy;
 static bool sleepCurrent=true,steam=false,poolReady=true;
 static std::mutex g_inputHostPersonaMx;
@@ -170,7 +176,11 @@ static BOOL modelGui(DWORD,GUITHREADINFO* info){
     return guiReady&&info->cbSize==sizeof(*info);
 }
 static BOOL modelCursor(POINT* out){*out=cursor;if(advancingCursor&&++cursorReads>1)++out->x;return TRUE;}
-static BOOL modelCursorInfo(CURSORINFO* out){++cursorInfoReads;out->flags=cursorFlags;return out->cbSize==sizeof(*out);}
+static BOOL modelCursorInfo(CURSORINFO* out){
+    ++cursorInfoReads;out->flags=cursorFlags;
+    out->hCursor=(cursorFlags&CURSOR_SHOWING)?reinterpret_cast<HCURSOR>(1):nullptr;
+    return out->cbSize==sizeof(*out);
+}
 static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
 static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
@@ -208,6 +218,147 @@ static Detection& nativeAutomaticGameDetection(){return detection;}
 #define SetCursorPos modelSetCursor
 #define GetSystemMetrics modelMetrics
 #define SendInput modelWake
+#if !defined(YMCC_DESKTOP_GAME_PROOF_ONLY)
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
+static unsigned deckReads=0;
+static bool retireDuringDeckRead=false;
+static ymcc::desktopMouse::DeckState desktopMouseReadDeckState(){
+    ++deckReads;
+    if(retireDuringDeckRead)g_sharedPowerRevocations.revoke();
+    return ymcc::desktopMouse::DeckState::Clear;
+}
+#endif
+#if defined(YMCC_DESKTOP_DECK_PROOF_ONLY)
+#include "desktop_mouse_production.inc"
+
+int main(){
+    using ymcc::desktopMouse::DeckState;
+    using ymcc::desktopMouse::DeckProof;
+    useNativePower=true;
+    publishedPower.generation=21;
+    publishedPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    const auto offer=[] {desktopMouseRefreshDeckProof(publishedPower);};
+    const auto drain=[] {auto work=std::exchange(queued,{});if(work)work();};
+    const auto advance=[] {modeledTick+=1000;};
+    const auto state=[] {return g_desktopMouseDeckProof.state(modeledTick,desktopMouseDeckPower(publishedPower));};
+    unsigned checks=0;
+    const auto verify=[&](bool ok,const char* message){++checks;if(!ok){std::cerr<<message<<'\n';std::exit(1);}};
+    offer();
+    verify(offers==1&&queued,"current native registration admits Deck proof offer");
+    g_sharedPowerRevocations.revoke();
+    verify(sharedPowerLifecycleCurrent(publishedPower),"revocation leaves the public snapshot unchanged");
+    drain();
+    verify(deckReads==0&&state()==DeckState::Unknown&&g_mousePolicy.wakes==0,"revoked queued Deck proof must not read or publish");
+    advance();offer();
+    {DeckProof::Change change(g_desktopMouseDeckProof,true);}
+    drain();
+    verify(deckReads==0&&state()==DeckState::Unknown,"settings ABA retires the queued observation token");
+    offer();++publishedPower.publicationRevision;drain();
+    verify(offers==3&&deckReads==1&&state()==DeckState::Clear&&g_mousePolicy.wakes==1,"fresh offer uses new token and tolerates metadata refresh");
+    offer();verify(offers==3,"same-token retries retain offer cadence");
+    advance();poolReady=false;offer();
+    verify(offers==4&&!queued,"busy pool does not run observation");
+    advance();poolReady=true;offer();retireDuringDeckRead=true;
+    {DeckProof::Change change(g_desktopMouseDeckProof,true);}
+    // Rebind after the owner change, then revoke inside the read itself.
+    drain();offer();drain();
+    verify(offers==6&&deckReads==2&&state()==DeckState::Unknown&&g_mousePolicy.wakes==1,"in-flight revocation cannot publish Clear");
+    std::cout<<"DESKTOP_DECK_PROOF_QUEUE_CHECKS="<<checks<<'\n';
+}
+#elif defined(YMCC_DESKTOP_GAME_PROOF_ONLY)
+static bool nativeDesktopMouseSupported(){return true;}
+#include "desktop_mouse_production.inc"
+
+int main(){
+    useNativePower=true;
+    publishedPower.generation=21;
+    publishedPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    auto context=ymcc::mousePolicy::Context{};
+    context.desktopOnly=context.desktop=context.customRulesKnown=context.powerReady=true;
+    context.customRule=0;
+    context.desktopBoundary=g_desktopMouseBoundary.load();
+    g_desktopMouseGameProofAfterLaunch=10;
+    NativeGameValveSnapshot old;
+    old.qualificationObservedAt=5;
+    g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(old));
+    const auto offer=[&]{desktopMouseRefreshGameProof(context,nullptr,false,publishedPower);};
+    const auto drain=[] {auto work=std::exchange(queued,{});if(work)work();};
+    const auto advance=[] {modeledTick+=ymcc::gameInventory::topologyIntervalMs;};
+    unsigned checks=0;
+    const auto verify=[&](bool ok,const char* message){++checks;if(!ok){std::cerr<<message<<'\n';std::exit(1);}};
+    const auto inventoryBefore=ymcc::gameInventory::invalidation.load();
+    offer();
+    verify(offers==1&&queued,"current native registration admits background offer");
+    advance();offer();
+    verify(offers==1,"queued work excludes a duplicate offer");
+    g_sharedPowerRevocations.revoke();
+    verify(sharedPowerLifecycleCurrent(publishedPower),"revocation leaves the public snapshot unchanged");
+    drain();
+    verify(scans==0&&ymcc::gameInventory::invalidation.load()==inventoryBefore&&ymcc::processInventory::processInvalidations==0,
+        "same-snapshot revocation retires queued game proof before scanning or invalidation");
+    offer();drain();
+    verify(offers==2&&scans==1&&ymcc::gameInventory::invalidation.load()==inventoryBefore+1,
+        "a new offer binds the same Ready snapshot and refreshes the stale proof");
+    offer();
+    verify(offers==2,"cadence remains bounded after a fresh scan");
+    advance();poolReady=false;offer();
+    verify(offers==3&&!queued,"existing pool rejection starts no work");
+    advance();poolReady=true;offer();++g_desktopMouseBoundary;drain();
+    verify(offers==4&&scans==1,"desktop boundary still retires a queued offer");
+    advance();context.desktopBoundary=g_desktopMouseBoundary.load();offer();++publishedPower.publicationRevision;drain();
+    verify(offers==5&&scans==2,"metadata-only publication does not revoke a current offer");
+    g_mousePolicyMode=1;
+    NativeGameValveSnapshot expired,fresh;
+    expired.qualificationInventory=fresh.qualificationInventory=ymcc::gameInventory::invalidation.load();
+    modeledTick=expired.qualificationObservedAt+ymcc::mousePolicy::DesktopGameProofMaxAgeMs;
+    fresh.qualificationObservedAt=modeledTick;
+    verify(desktopMouseGameProofRenewed(fresh,&expired),"fresh empty proof replaces an expired proof in Auto");
+    --modeledTick;
+    --fresh.qualificationObservedAt;
+    verify(!desktopMouseGameProofRenewed(fresh,&expired),"renewal does not wake before expiry");
+    ++modeledTick;
+    ++fresh.qualificationObservedAt;
+    g_desktopMouseGameProofAfterLaunch=modeledTick;
+    verify(!desktopMouseGameProofRenewed(fresh,&expired),"same-tick proof cannot renew across a launch");
+    std::cout<<"DESKTOP_GAME_PROOF_QUEUE_CHECKS="<<checks<<'\n';
+}
+#else
+// Native/provider and platform leaves are modeled; the extracted consumer owns admission and routing.
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::RouteFacts g_desktopMouseRouteFacts;
+static std::atomic<bool> g_domainLogEnabled[2]{};
+static std::atomic<bool> g_desktopMouseCursorDemand{false};
+static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1},g_desktopMouseDisplayRelight{0},g_desktopMouseBootProfileEpoch{0};
+static std::uint64_t g_desktopMouseFeedBootProfileEpoch=0;
+static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
+static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{ymcc::desktopMouse::stickInterest(g_desktopMouseActiveProfile)};
+static std::atomic<ymcc::desktopMouse::RepeatInterest> g_desktopMouseRepeatInterest{};
+static std::mutex g_mouseModeMx;
+struct NativeDesktopMouseRequest {
+    static constexpr int kOutputClaimed=2;
+    std::wstring route,reader;
+    std::uint64_t power=0;
+    mutable std::atomic<int> input{0};
+};
+static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
+static bool nativeDesktopMouseSupported(){return backend=="ymcc";}
+static int nativeDesktopMouseState(){
+    const auto request=g_nativeDesktopMouseRequest.load();
+    return request?request->input.load():0;
+}
+static bool nativeDesktopMouseClaimOutput(){return nativeDesktopMouseState()==0||nativeDesktopMouseState()==2;}
+static unsigned nativeReturns=0;
+static void nativeDesktopMouseReturn(bool=false){++nativeReturns;g_nativeDesktopMouseRefreshed.store({});g_nativeDesktopMouseRequest.store({});}
+static void nativeDesktopMouseInputChanged(){g_mousePolicy.wake();}
+static void desktopMouseScheduleCursorHook() noexcept {}
+static bool captureSharedPowerLifecycle(SharedPowerV1& power){
+    power=useNativePower?publishedPower:g_desktopMousePower;
+    return sharedPowerLifecycleCurrent(power);
+}
+static struct OverlayPort {
+    struct Presentation {bool originalUiInput=false;HWND carrier=nullptr;};
+    const Presentation* snapshot() const noexcept {return nullptr;}
+} g_gameOverlay;
 #include "desktop_mouse_production.inc"
 
 static int sampleCost(){
@@ -226,7 +377,7 @@ static int sampleCost(){
         for(unsigned n=0;n<3;++n){
             const unsigned group=(round+n)%3;
             const DWORD mask=group==2?2u:0u;
-            ++g_desktopMouseFeedSession;
+            g_desktopMouseFeedSession.fetch_add(2);
             g_desktopMouseFeeding=group!=0;
             const auto sample=[&]{desktopMouseSampleCostBoundary(mask,group==2,xinput,{}, {},tick++,true,21,71,81);};
             sample();
@@ -258,7 +409,7 @@ static int sharedPowerBoundaryTest(){
     const auto oldPower=publishedPower;
     auto witness=g_sharedPowerRevocations.observe(readFixturePower,oldPower);
     verify(witness&&WaitForSingleObject(witness.event(),0)==WAIT_TIMEOUT,"old mirror has a real unsignalled event");
-    const auto arm=[] {
+    const auto arm=[&] {
         NativeGameValveSnapshot noGame;
         noGame.qualificationObservedAt=modeledTick;noGame.qualificationPower=publishedPower.generation;
         g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(noGame));
@@ -267,10 +418,16 @@ static int sharedPowerBoundaryTest(){
         g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
         g_desktopMouseContext.desktopInventory=31;g_desktopMouseContext.rulesEpoch=11;
         g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+        g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
+        g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
         g_desktopMousePower=publishedPower;
+        const auto token=g_desktopMouseDeckProof.readToken();
+        verify(g_desktopMouseDeckProof.publish(token,DeckState::Clear,modeledTick,desktopMouseDeckPower(publishedPower)),
+            "a fresh Deck proof binds the selected power publication");
+        g_desktopMouseContext.desktopDeckToken=token;
         g_desktopMousePowerCancellation=observeSharedPowerRevocation(publishedPower);
         g_desktopMouseArmedAt=modeledTick;
-        ++g_desktopMouseFeedSession;g_desktopMouseFeeding=true;
+        g_desktopMouseFeedSession.fetch_add(2);g_desktopMouseFeeding=true;
     };
     const auto sample=[](std::uint64_t session,DWORD buttons) {
         XINPUT_GAMEPAD pad{};pad.wButtons=static_cast<WORD>(buttons);
@@ -326,29 +483,47 @@ int main(int argc,char** argv){
     g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
     g_desktopMouseContext.rulesEpoch=11;
     g_desktopMouseContext.identityKnown=true;g_desktopMouseContext.classificationKnown=true;
-    verify(!desktopMouseCurrent(),"no snapshot denies ordinary output");
+    const auto gameClear=[&]{
+        const auto proof=g_gameValveObservation.load();
+        return desktopMouseGameClear(proof.get(),modeledTick,g_desktopMouseContext.rulesEpoch,
+            g_desktopMousePower.generation,g_desktopMouseContext.desktopInventory);
+    };
+    verify(!gameClear(),"no snapshot cannot qualify an empty game inventory");
     g_desktopMouseContext.desktop=true;g_desktopMouseContext.pointerOnly=true;
-    verify(!desktopMouseCurrent(),"no snapshot denies Start11 output");
+    verify(!desktopMouseCurrent(),"no Deck proof denies even a bound Start menu route");
+    const auto deckToken=g_desktopMouseDeckProof.readToken();
+    const auto deckPower=desktopMouseDeckPower(g_desktopMousePower);
+    verify(g_desktopMouseDeckProof.publish(deckToken,ymcc::desktopMouse::DeckState::Clear,modeledTick,deckPower),
+        "a fresh Deck proof can bind the current desktop context");
+    g_desktopMouseContext.desktopDeckToken=deckToken;
     publish(noGame);
-    verify(desktopMouseCurrent(),"empty proof uses qualification rules, not positive target rules");
-    g_desktopMouseContext.desktop=false;
-    verify(!desktopMouseCurrent(),"stable same-process but unclassified new app denied despite fresh proof");
-    g_desktopMouseContext.desktop=true;
+    verify(gameClear(),"empty proof uses qualification rules, not positive target rules");
+    verify(desktopMouseCurrent(),"fresh Deck proof admits output for the bound context");
+    auto unclassified=g_desktopMouseContext;
+    unclassified.desktop=false;unclassified.classificationKnown=false;unclassified.compatibilityDesktop=true;
+    verify(!ymcc::mousePolicy::decide(ymcc::mousePolicy::Mode::Auto,unclassified).on,
+        "an unclassified new desktop app cannot start Auto despite fresh inventory");
     auto value=noGame;value.discoveryState=NativeGameDiscoveryState::Pending;publish(value);
-    verify(!desktopMouseCurrent(),"pending proof retires active lease");
+    verify(!gameClear(),"pending proof cannot establish an empty inventory");
     value=noGame;value.game.pid=55;publish(value);
-    verify(!desktopMouseCurrent(),"game in background blocks desktop even if other fields match");
-    publish(noGame);observedWindow=11;verify(!desktopMouseCurrent(),"new foreground cannot receive old output");observedWindow=10;
-    observedPid=21;verify(!desktopMouseCurrent(),"reused window with different owner rejects old output");observedPid=20;
+    verify(!gameClear(),"a background game invalidates the empty proof even if other fields match");
+    publish(noGame);observedWindow=11;verify(!desktopMouseFocusCurrent(g_desktopMouseContext),"new foreground cannot use the old bound route");observedWindow=10;
+    observedPid=21;verify(!desktopMouseFocusCurrent(g_desktopMouseContext),"reused window with different owner rejects the old bound route");observedPid=20;
     sleepCurrent=false;verify(!desktopMouseCurrent(),"sleep cancels output");sleepCurrent=true;
-    steam=true;verify(!desktopMouseCurrent(),"Steam Deck transition cancels output");steam=false;
+    {
+        const DesktopMouseDeckChange change(g_desktopMouseDeckProof,true);
+        verify(!desktopMouseCurrent(),"Steam Deck ownership transition cancels output");
+    }
+    g_desktopMouseContext.desktopDeckToken=g_desktopMouseDeckProof.readToken();
+    verify(g_desktopMouseDeckProof.publish(g_desktopMouseContext.desktopDeckToken,ymcc::desktopMouse::DeckState::Clear,modeledTick,deckPower),
+        "a new Deck proof does not reuse the retired token");
     g_desktopMouseSummonUntil=101;verify(!desktopMouseCurrent(),"summon fences output before presentation");g_desktopMouseSummonUntil=0;
     g_desktopMouseBoundary=2;verify(!desktopMouseCurrent(),"obsolete lease cannot emit");g_desktopMouseBoundary=1;
-    ++g_gameRulesEpoch;verify(!desktopMouseCurrent(),"new rules retire old admission");--g_gameRulesEpoch;
+    ++g_desktopMouseContext.rulesEpoch;verify(!gameClear(),"new rules invalidate the old empty proof");--g_desktopMouseContext.rulesEpoch;
     ++ymcc::gameInventory::invalidation;value=noGame;++value.qualificationInventory;publish(value);
-    verify(!desktopMouseCurrent(),"new inventory proof cannot revive an old input session");
+    verify(!gameClear(),"new inventory proof cannot qualify the old inventory epoch");
     --ymcc::gameInventory::invalidation;publish(noGame);
-    modeledTick=30100;verify(!desktopMouseCurrent(),"old observation expires without another read");modeledTick=100;
+    modeledTick=30100;verify(!gameClear(),"old game observation expires without another read");modeledTick=100;
 
     using namespace ymcc::desktopMouse;
     const Source xbox{71,0,Xbox,81,21,1};
@@ -388,19 +563,27 @@ int main(int argc,char** argv){
     verify(!dispatch(key)&&injected.empty(),"Start11 never receives mapped Backspace");
     verify(dispatch(click)==1&&dispatch(scroll)==1&&injected.size()==2,
         "Start11 may still receive intentional click and wheel");
-    verify(cursorInfoReads==1,"pointer visibility is sampled once, not for clicks or wheel");
+    verify(cursorInfoReads==0&&cursorWakePackets==0,"Start11 position, click and wheel do not sample or wake the cursor");
+    g_desktopMouseContext.pointerOnly=false;
     cursorFlags=CURSOR_SHOWING|CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
     hit=hwnd(99);
     verify(!dispatch(move)&&cursorWakePackets==0,"touch suppression cannot route a wake packet to a foreign game window");
     hit=hwnd(30);
-    verify(dispatch(move)&&cursorWakePackets==1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
+    const POINT wakeTarget{cursor.x+move.x,cursor.y+move.y};
+    const auto wokeSuppressed=dispatch(move);
+    if(!wokeSuppressed||cursorWakePackets!=1||cursor.x!=wakeTarget.x||cursor.y!=wakeTarget.y){
+        std::cerr<<"suppressed dispatch="<<wokeSuppressed<<" reads="<<cursorInfoReads<<" wakes="<<cursorWakePackets
+            <<" moves="<<moves<<" cursor="<<cursor.x<<','<<cursor.y<<" target="<<wakeTarget.x<<','<<wakeTarget.y<<'\n';
+    }
+    verify(wokeSuppressed&&cursorWakePackets==1&&cursor.x==wakeTarget.x&&cursor.y==wakeTarget.y,
         "suppressed cursor gets a bounded mouse wake at the exact checked pixel on the left monitor");
-    verify(!dispatch(move)&&!dispatch(move)&&moves==1&&cursorWakePackets==1&&cursorInfoReads==3,
-        "continued suppression neither floods the mouse queue nor reads visibility on every frame");
+    verify(dispatch(move)&&dispatch(move)&&moves==3&&cursorWakePackets==1&&cursorInfoReads==1,
+        "continued suppression allows checked positioning without repeat wake or visibility reads");
     cursorFlags=0;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==2&&cursorWakePackets==1,"known hidden cursor can move and let the desktop reveal its cursor");
+    verify(dispatch(move)&&moves==4&&cursorWakePackets==1,"known hidden cursor can move while wake confirmation is pending");
     cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==3&&cursorInfoReads==5,"show event restores ordinary movement");
+    verify(dispatch(move)&&moves==5&&cursorInfoReads==3,"show event restores ordinary movement");
+    g_desktopMouseContext.pointerOnly=true;
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
@@ -449,8 +632,24 @@ int main(int argc,char** argv){
     verify(g_desktopMouseMapper.pointerButtonHeld()&&!dispatch(move),"owned button down denies a drag across shell chrome");
     verify(g_desktopMouseMapper.reset(fakeSend)&&!g_desktopMouseMapper.pointerButtonHeld(),"releasing the owned button restores unheld movement");
     revokeAtHit=true;verify(!dispatch(move),"approach cannot bypass a changed foreground");revokeAtHit=false;observedWindow=10;
-    value=noGame;value.game.pid=55;publish(value);
-    verify(!dispatch(move),"approach cannot bypass positive game proof");publish(noGame);
+    value=noGame;value.game.pid=55;value.game.processCreated=123;
+    g_mousePolicyMode=1;
+    const auto wakesBeforeGame=g_mousePolicy.wakes;
+    nativeValveStoreObservation(value,&noGame);
+    verify(g_mousePolicy.wakes==wakesBeforeGame+1&&!gameClear(),"confirmed game wakes Auto and invalidates the empty proof");
+    auto gameFocus=g_desktopMouseContext;
+    gameFocus.desktopOnly=true;gameFocus.game=true;gameFocus.desktop=false;
+    verify(ymcc::mousePolicy::hasConfirmedFocusRelease(ymcc::mousePolicy::Mode::Auto,gameFocus)&&
+        !ymcc::mousePolicy::decide(ymcc::mousePolicy::Mode::Auto,gameFocus).on,
+        "the focused game cannot acquire a desktop route");
+    const auto oldFocus=g_desktopMouseFocusEpoch.load();
+    g_desktopMouseContext.desktopFocusEpoch=oldFocus;
+    desktopMouseNoteForeground();
+    verify(!desktopMouseFocusCurrent(g_desktopMouseContext)&&!dispatch(click),
+        "a stale bound desktop route cannot click after foreground changes");
+    g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
+    g_desktopMousePendingFocusSince.reset();
+    g_mousePolicyMode=2;publish(noGame);
     g_desktopMouseContext.pointerOnly=false;verify(!dispatch(move),"ordinary desktop mode does not inherit the menu approach");
     g_desktopMouseContext.explorer=true;hit=hwnd(51);
     verify(dispatch(move)&&dispatch(click)&&!dispatch(scroll),"verified Explorer folder can reach and click the taskbar in another process");
@@ -537,7 +736,7 @@ int main(int argc,char** argv){
     g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
     g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
     g_desktopMouseArmedAt=modeledTick;
-    ++g_desktopMouseFeedSession;
+    g_desktopMouseFeedSession.fetch_add(2);
     g_desktopMouseFeeding=true;
     g_xinputPads[1].wButtons=0;
     const auto wakeAtResume=g_mousePolicy.samples;
@@ -553,11 +752,15 @@ int main(int argc,char** argv){
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
     verify(injected.size()==8&&injected.back().kind==Event::Up,"first fresh release settles the press");
 
+    const auto unboundContext=g_desktopMouseContext;
+    g_desktopMouseContext.pointerOnly=true;
+    g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
     hit=hwnd(99);g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
     verify(injected.size()==8,"blocked target receives no queued click");
     hit=hwnd(30);g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);desktopMousePump();
     verify(injected.size()==9&&injected.back().kind==Event::Down,"neutral later in the rejected batch re-arms the next valid press");
+    g_desktopMouseContext=unboundContext;
     verify(desktopMouseDeadline()!=std::chrono::steady_clock::time_point::max(),"active source supplies a worker deadline");
     modeledTick+=399;desktopMousePump();
     verify(injected.size()==9&&desktopMouseSilenceRemainingMs()==1,"silence cannot release before the deadline");
@@ -575,30 +778,38 @@ int main(int argc,char** argv){
     g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
     g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
     g_desktopMouseArmedAt.store(100);
-    ++g_desktopMouseFeedSession;
+    g_desktopMouseFeedSession.fetch_add(2);
     g_desktopMouseFeeding.store(true);
     g_xinputPads[1]={};read(2);desktopMousePump();
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(2);desktopMousePump();
     verify(injected.size()==11&&injected.back().kind==Event::Down,"held input before pending publication");
     const auto boundary=g_desktopMouseBoundary.load();
     const auto samples=g_mousePolicy.samples;
+    const auto publicationWakes=g_mousePolicy.wakes;
     value=noGame;++value.generation;store(value);
     verify(g_desktopMouseBoundary==boundary&&g_mousePolicy.samples==samples,"empty heartbeat keeps desktop admission");
     value.discoveryState=NativeGameDiscoveryState::Pending;value.qualificationObservedAt=0;store(value);
-    verify(g_desktopMouseBoundary==boundary+1&&g_mousePolicy.samples==samples+1&&!desktopMouseCurrent(),
-        "same-generation pending publication immediately schedules release");
+    verify(g_desktopMouseBoundary==boundary&&g_mousePolicy.samples==samples&&!gameClear(),
+        "same-generation pending cannot qualify empty inventory or impersonate a hard boundary");
     store(value);
-    verify(g_desktopMouseBoundary==boundary+1&&g_mousePolicy.samples==samples+1,"repeat pending does not wake again");
+    verify(g_mousePolicy.wakes==publicationWakes,"repeat pending is not a confirmed-game wake");
+    desktopMouseBoundary();
     desktopMousePump();
-    verify(injected.size()==12&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
-        "first worker sample after lost shared proof releases the held input");
-    publish(noGame);g_desktopMouseFeeding.store(true);
-    value=noGame;value.game.pid=55;store(value);
-    verify(g_desktopMouseBoundary==boundary+2,"positive game publication retires the feed before disk I/O");
+    verify(g_desktopMouseBoundary==boundary+1&&injected.size()==12&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
+        "a real hard boundary with pending inventory releases the held input");
+    publish(noGame);g_mousePolicyMode=1;
+    const auto beforePositive=g_mousePolicy.wakes;
+    value=noGame;value.game.pid=55;value.game.processCreated=123;store(value);
+    verify(g_mousePolicy.wakes==beforePositive+1&&g_desktopMouseBoundary==boundary+1,
+        "confirmed game wakes Auto without publishing a synthetic hard boundary");
+    store(value);
+    verify(g_mousePolicy.wakes==beforePositive+1,"repeated confirmed game identity does not duplicate the wake");
     publish(noGame);value=noGame;++value.qualificationInventory;store(value);
-    verify(g_desktopMouseBoundary==boundary+3,"changed proof inventory retires the feed");
+    verify(!desktopMouseGameClear(&value,modeledTick,11,21,31)&&g_desktopMouseBoundary==boundary+1,
+        "changed inventory cannot qualify the old epoch or impersonate retirement");
     desktopMousePump();publish(noGame);store(value);
-    verify(g_desktopMouseBoundary==boundary+3,"closed feed ignores game publication");
+    verify(!g_desktopMouseFeeding&&g_desktopMouseBoundary==boundary+1,"publication alone cannot reopen a closed feed");
+    g_mousePolicyMode=2;
 
     publish(noGame);
     const auto armFocusCase=[&](bool pointerOnly){
@@ -606,9 +817,10 @@ int main(int argc,char** argv){
         g_desktopMouseContext.pointerOnly=pointerOnly;
         g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
         g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
+        g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
         g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
         g_desktopMouseArmedAt.store(modeledTick);
-        ++g_desktopMouseFeedSession;
+        g_desktopMouseFeedSession.fetch_add(2);
         g_desktopMouseFeeding.store(true);
     };
     for(const bool mouse:{true,false}){
@@ -621,13 +833,22 @@ int main(int argc,char** argv){
         verify(injected.size()==before+1&&injected.back().kind==Event::Down&&injected.back().action==action,
             "desktop owns a mapped mouse or keyboard hold");
         const auto oldBoundary=g_desktopMouseBoundary.load();
-        const auto oldWakes=g_mousePolicy.wakes;
-        // The old empty inventory is still valid and no foreground callback has run.
+        const auto oldReturns=nativeReturns;
         if(mouse)observedWindow=11;else observedPid=21;
-        read(2);desktopMousePump();
-        verify(injected.size()==before+2&&injected.back().kind==Event::Up&&injected.back().action==action&&
-            !g_desktopMouseFeeding&&g_desktopMouseBoundary==oldBoundary+1&&g_mousePolicy.wakes==oldWakes+1,
-            "live foreground handoff releases the hold without waiting for an event or game scan");
+        desktopMouseNoteForeground();
+        auto excluded=g_desktopMouseContext;
+        excluded.window=observedWindow;excluded.pid=observedPid;
+        excluded.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
+        excluded.desktopOnly=true;excluded.desktop=false;excluded.game=true;
+        g_mousePolicyMode=1;
+        desktopMouseObserveFocusVerdict(excluded);
+        verify(ymcc::mousePolicy::hasConfirmedFocusRelease(g_mousePolicy.current(),excluded)&&
+            g_desktopMouseFeeding&&injected.size()==before+1&&nativeReturns==oldReturns,
+            "confirmed game observation leaves release to the provider action");
+        verify(desktopMouseStopAndReturn(true)&&injected.size()==before+2&&injected.back().kind==Event::Up&&
+            injected.back().action==action&&!g_desktopMouseFeeding&&g_desktopMouseBoundary==oldBoundary&&nativeReturns==oldReturns+1,
+            "provider stop settles the held input and returns the lease exactly once");
+        g_mousePolicyMode=2;
         observedWindow=10;observedPid=20;
         armFocusCase(mouse);read(2);desktopMousePump();
         verify(injected.size()==before+2,"a still-held physical input cannot replay after returning to desktop");
@@ -661,16 +882,23 @@ int main(int argc,char** argv){
             g_xinputPads[1].wButtons=button;step();
         }
         const auto beforeFocus=injected.size();
-        observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
-        verify(injected.size()==beforeFocus+1&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
-            "an Explorer foreground change settles the old held click before admitting the new window");
-        const auto resume=g_desktopMouseFocusResume;
-        desktopMouseDisarm();armFocusCase(false);desktopMouseResumePointer(resume,modeledTick);
+        observedWindow=11;hitRoot=hwnd(11);desktopMouseNoteForeground();
+        auto next=g_desktopMouseContext;
+        next.window=observedWindow;next.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
+        const auto session=g_desktopMouseFeedSession.load();
+        using ymcc::mousePolicy::FocusRebind;
+        verify(desktopMouseRebindFocus(next,[]{return false;})==FocusRebind::Rejected&&g_desktopMouseContext.window==10,
+            "retired foreground verdict cannot replace the current route");
+        verify(desktopMouseRebindFocus(next,[]{return true;})==FocusRebind::Rebound&&g_desktopMouseContext.window==11&&
+            g_desktopMouseFeeding&&g_desktopMouseFeedSession==session&&injected.size()==beforeFocus,
+            "allowed Explorer foreground rebind preserves the feed and the held click");
         const auto afterFocus=moves;
         step();step();
-        verify(moves==afterFocus+1&&injected.size()==beforeFocus+1,
-            "fresh Explorer context resumes the pushed stick but never replays the held click");
+        verify(moves>afterFocus&&injected.size()==beforeFocus,
+            "fresh Explorer context continues the pushed stick without replaying the held click");
         g_xinputPads[1].wButtons=0;step();
+        verify(injected.size()==beforeFocus+1&&injected.back().kind==Event::Up&&injected.back().action==action,
+            "physical neutral releases the existing click after a warm rebind");
         g_xinputPads[1].wButtons=button;step();
         verify(injected.size()==beforeFocus+2&&injected.back().kind==Event::Down&&injected.back().action==action,
             "the next intentional click works without re-centering the stick");
@@ -678,16 +906,28 @@ int main(int argc,char** argv){
     }
 
     g_xinputPads[1]={};cursor={-200,30};
-    armFocusCase(false);read(2);desktopMousePump();
+    armFocusCase(true);read(2);desktopMousePump();
     g_xinputPads[1].sThumbLX=32767;modeledTick+=16;read(2);desktopMousePump();
     const auto beforeDenied=injected.size(),beforeDeniedMove=static_cast<std::size_t>(moves);
     hit=hwnd(99);g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;modeledTick+=16;read(2);desktopMousePump();
     hit=hwnd(30);modeledTick+=16;read(2);desktopMousePump();
     verify(injected.size()==beforeDenied&&moves==beforeDeniedMove+1,
         "a denied right-click never retries on a different target or latches a pushed stick");
-    observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
-    const auto deniedResume=g_desktopMouseFocusResume;
-    desktopMouseBoundary();armFocusCase(false);desktopMouseResumePointer(deniedResume,modeledTick);
+    DesktopMouseFocusResume deniedResume;
+    deniedResume.pointer=g_desktopMouseMapper.pointerContinuation();
+    deniedResume.safety=g_desktopMouseContext.desktopSafety;
+    deniedResume.inventory=g_desktopMouseContext.desktopInventory;
+    deniedResume.rules=g_desktopMouseContext.rulesEpoch;
+    deniedResume.deckToken=g_desktopMouseContext.desktopDeckToken;
+    deniedResume.power=desktopMouseDeckPower(g_desktopMousePower);
+    deniedResume.retiredAt=modeledTick;
+    verify(desktopMouseFocusCanResume(deniedResume,g_desktopMouseContext,deniedResume.power,modeledTick),
+        "delivered pointer motion is eligible for continuation before the safety boundary");
+    observedWindow=11;hitRoot=hwnd(11);desktopMouseNoteForeground();
+    desktopMouseBoundary();desktopMousePump();armFocusCase(true);
+    verify(!desktopMouseFocusCanResume(deniedResume,g_desktopMouseContext,deniedResume.power,modeledTick),
+        "a hard boundary rejects the otherwise eligible continuation");
+    desktopMouseResumePointer(deniedResume,modeledTick);
     const auto afterHardBoundary=moves;
     for(int i=0;i<2;++i){modeledTick+=16;read(2);desktopMousePump();}
     verify(moves==afterHardBoundary,"a safety boundary prevents motion continuation even after fresh desktop admission");
@@ -697,6 +937,12 @@ int main(int argc,char** argv){
     const auto expiryTick=noGame.qualificationObservedAt+ymcc::mousePolicy::DesktopGameProofMaxAgeMs;
     modeledTick=expiryTick-1;
     armFocusCase(true);
+    const auto publishDeckClear=[&](ULONGLONG at){
+        const auto token=g_desktopMouseDeckProof.readToken();
+        verify(g_desktopMouseDeckProof.publish(token,DeckState::Clear,at,desktopMouseDeckPower(g_desktopMousePower)),
+            "fixture publishes a current Deck proof");
+    };
+    publishDeckClear(modeledTick);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
     using DeadlineClock=std::chrono::steady_clock;
     verify(desktopMouseDeadline()==DeadlineClock::time_point::max(),"an expiring proof alone adds no neutral or idle deadline");
@@ -704,23 +950,31 @@ int main(int argc,char** argv){
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
     verify(injected.size()==beforeExpiry+1&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
         "right button is admitted just before proof expiry");
-    const auto expiryDeadline=desktopMouseDeadline();
-    verify(expiryDeadline<=DeadlineClock::now()+std::chrono::milliseconds(1),
-        "a held button caps the existing worker wait at no-game proof expiry");
+    verify(desktopMouseDeadline()>DeadlineClock::now()+std::chrono::milliseconds(1),
+        "the worker waits for input silence, not empty game proof expiry");
     const auto expiryWakes=g_mousePolicy.samples;
     ++modeledTick;read(2);
     verify(g_mousePolicy.samples==expiryWakes,"continued physical hold adds no mailbox wake at proof expiry");
     desktopMousePump();
+    verify(!gameClear()&&g_desktopMouseFeeding&&injected.size()==beforeExpiry+1,
+        "empty game proof expiry does not itself revoke output authority");
+    const auto deckExpiry=modeledTick+DeckProof::MaxAgeMs;
+    publishDeckClear(modeledTick);
+    for(;modeledTick<deckExpiry;){
+        modeledTick+=std::min<ULONGLONG>(100,deckExpiry-modeledTick);
+        read(2);desktopMousePump();
+    }
     verify(injected.size()==beforeExpiry+2&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
-        !g_desktopMouseFeeding,"proof expiry releases the right button without a focus change, game event or physical release");
+        !g_desktopMouseFeeding,"Deck output proof expiry releases the held button despite continuous input");
     auto renewed=noGame;renewed.qualificationObservedAt=modeledTick;publish(renewed);
+    publishDeckClear(modeledTick);
     armFocusCase(true);read(2);desktopMousePump();
     verify(injected.size()==beforeExpiry+2,"fresh proof cannot replay a still-held physical button");
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
     verify(injected.size()==beforeExpiry+3&&injected.back().kind==Event::Down,"neutral and a new press restore right click");
     desktopMouseDisarm();
-    modeledTick=beforeExpiryTick;publish(noGame);
+    modeledTick=beforeExpiryTick;publish(noGame);publishDeckClear(modeledTick);
 
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
@@ -733,19 +987,22 @@ int main(int argc,char** argv){
     desktopMouseGameStartupHint(12,true);
     verify(desktopMouseCurrent()&&!ymcc::processInventory::processInvalidations&&g_mousePolicy.wakes==launchWakes,
         "off mode, ordinary windows and retired game rules do not start a new game refresh");
+    const auto startupGameClear=[&]{
+        const auto proof=g_gameValveObservation.load();
+        return desktopMouseGameClear(proof.get(),modeledTick,11,21,ymcc::gameInventory::invalidation.load());
+    };
+    g_mousePolicyMode=1;
     desktopMouseGameStartupHint(11,true);
     desktopMouseGameStartupHint(11,true);
-    verify(!desktopMouseCurrent()&&ymcc::processInventory::processInvalidations==1&&g_mousePolicy.wakes==launchWakes+1,
+    verify(!startupGameClear()&&desktopMouseCurrent()&&ymcc::processInventory::processInvalidations==1&&g_mousePolicy.wakes==launchWakes+1,
         "recognized background launch retires an otherwise valid empty receipt once");
-    desktopMousePump();
+    verify(desktopMouseStopAndReturn(true),"the provider stop settles the launch scenario");
     verify(injected.size()==launchOutputs+1&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
-        !g_desktopMouseFeeding,"known launch releases held right button without a foreground change");
-    armFocusCase(true);
-    verify(!desktopMouseCurrent(),"new desktop session cannot reuse the pre-launch proof");
+        !g_desktopMouseFeeding,"the provider stop releases the held right button");
+    verify(!startupGameClear(),"the pre-launch proof cannot qualify the new inventory");
     auto postLaunch=noGame;++postLaunch.qualificationInventory;
-    g_desktopMouseContext.desktopInventory=postLaunch.qualificationInventory;
     publish(postLaunch);
-    verify(desktopMouseCurrent(),"only a post-launch empty proof can restore desktop eligibility");
+    verify(startupGameClear(),"a post-launch empty proof qualifies the new inventory");
     verify(!ymcc::gameInventory::invalidateIfCurrent(noGame.qualificationInventory)&&
         !ymcc::gameInventory::invalidateIfCurrent((std::numeric_limits<unsigned long long>::max)())&&
         ymcc::processInventory::processInvalidations==1,"stale or exhausted ticket cannot re-invalidate the shared inventory");
@@ -775,10 +1032,9 @@ int main(int argc,char** argv){
     desktopMouseGameStartupHint(11,true);
     desktopMouseGameStartupHint(11,true);
     verify(!g_desktopMouseFeeding&&ymcc::gameInventory::invalidation==pausedInventory+1&&
-        g_mousePolicy.wakes==pausedWakes+1&&g_desktopMouseBoundary==pausedBoundary+1,
+        g_mousePolicy.wakes==pausedWakes+1&&g_desktopMouseBoundary==pausedBoundary,
         "recognized game launched during pause retires the old proof exactly once");
-    armFocusCase(true);
-    verify(!desktopMouseCurrent(),"returning from a pause cannot re-arm using the pre-launch proof");
+    verify(!startupGameClear(),"returning from a pause cannot qualify the old inventory proof");
     desktopMouseDisarm();
     ymcc::gameInventory::invalidation=noGame.qualificationInventory;publish(noGame);
     g_mousePolicyMode=2;
@@ -807,10 +1063,9 @@ int main(int argc,char** argv){
     verify(beforeDirectLaunch&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
         "right button is owned before the shell dispatch");
     verify(desktopMouseWithExecutableLaunch(L"C:\\Games\\Test-Game.Exe",[&]() -> INT_PTR {
-        verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"configured game retires desktop permission before shell dispatch");
+        verify(g_desktopMouseGameLaunches==1&&!startupGameClear(),"configured game blocks empty proof before shell dispatch");
         desktopMousePump();
-        verify(!g_desktopMouseFeeding&&injected.size()==beforeDirectLaunch+1&&injected.back().kind==Event::Up&&
-            injected.back().action==RightClick,"pending shell dispatch releases the held right button");
+        verify(g_desktopMouseFeeding&&injected.size()==beforeDirectLaunch,"launch tracking does not fabricate a provider stop");
         const auto captureOffers=offers;
         auto desktop=g_desktopMouseContext;desktop.desktopOnly=true;desktop.desktop=true;desktop.powerReady=true;
         desktopMouseRefreshGameProof(desktop,&noGame,false,g_desktopMousePower);
@@ -821,18 +1076,20 @@ int main(int argc,char** argv){
         })==33&&g_desktopMouseGameLaunches==1,"inner completion cannot lift the outer launch hold");
         ++modeledTick;return 32;
     })==32&&g_desktopMouseGameLaunches==0,"failed outer dispatch does not leak the gate");
-    armFocusCase(true);
-    verify(!desktopMouseCurrent(),"successful inner dispatch requires proof newer than its return");
-    auto directProof=noGame;directProof.qualificationObservedAt=modeledTick-1;publish(directProof);
-    verify(!desktopMouseCurrent(),"same-tick proof cannot establish post-dispatch absence");
-    directProof.qualificationObservedAt=modeledTick;publish(directProof);
-    verify(desktopMouseCurrent(),"new shared empty proof re-admits the desktop without an arbitrary timeout");
+    const auto cutoff=g_desktopMouseGameProofAfterLaunch.load();
+    verify(cutoff==modeledTick-1+ymcc::gameInventory::topologyIntervalMs&&!startupGameClear(),
+        "successful inner dispatch preserves its whole inventory settling interval");
+    modeledTick=cutoff;
+    auto directProof=noGame;directProof.qualificationObservedAt=cutoff;publish(directProof);
+    verify(!startupGameClear(),"proof at the cutoff cannot establish post-dispatch absence");
+    directProof.qualificationObservedAt=++modeledTick;publish(directProof);
+    verify(startupGameClear(),"only a new empty proof after the cutoff qualifies the inventory");
     try{
         desktopMouseWithExecutableLaunch(L"Test-Game.exe",[]() -> INT_PTR {throw std::runtime_error("fixture dispatch error");});
         verify(false,"dispatch exception must propagate");
     }catch(const std::runtime_error&){
-        armFocusCase(true);
-        verify(!g_desktopMouseGameLaunches&&desktopMouseCurrent(),"throwing dispatch leaves neither an in-flight gate nor a new cutoff");
+        verify(!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==cutoff&&startupGameClear(),
+            "throwing dispatch leaves neither an in-flight gate nor a new cutoff");
     }
     desktopMouseDisarm();
     g_desktopMouseGameProofAfterLaunch=0;
@@ -945,3 +1202,4 @@ int main(int argc,char** argv){
     expectScan("reconnecting preserves the original cadence after cancellation");
     std::cout<<"DESKTOP_MOUSE_PRODUCTION_CHECKS="<<checks<<'\n';
 }
+#endif

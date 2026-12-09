@@ -32,6 +32,57 @@ internal static class LightSetterArtifactProbe
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         { Exception root=ex.InnerException; while(root is TargetInvocationException nested && nested.InnerException is not null) root=nested.InnerException; ExceptionDispatchInfo.Capture(root).Throw(); throw; }
     }
+    private static void ProbeLegionGoGen1(Type program, Action<bool, string> check, Action<Action, string> reject)
+    {
+        string Apply(HandheldCompanion.Devices.Lenovo.LegionGoTablet device, string action,
+            string mode = "rainbow", int? brightness = 63, string? expected = null)
+        {
+            device.IsReady();
+            return (string)Invoke(program, "ExecuteCatalogLedAction", device, device.GetType(),
+                expected ?? device.GetType().FullName, action, mode, null, 255, 122, 89, 157, 124, 255, brightness, 55, null)!;
+        }
+        // Same controller, fresh helper state for each request, as in the field log.
+        var hid = new HandheldCompanion.Devices.FixtureHidDevice();
+        var off = new HandheldCompanion.Devices.Lenovo.LegionGoTablet(hid);
+        var offNote = Apply(off, "off", brightness: null);
+        var offPackets = hid.Packets.Select(p => Convert.ToHexString(p)).ToArray();
+        hid.Packets.Clear();
+        var on = new HandheldCompanion.Devices.Lenovo.LegionGoTablet(hid);
+        var onNote = Apply(on, "color");
+        check(onNote == "ok" && hid.Packets.Select(p => Convert.ToHexString(p)).SequenceEqual(new[] {
+            "050C72010303FF7A59281C0301", "050C72010403FF7A59281C0301",
+            "05067302030301", "05067302040301", "05067002030101", "05067002040101",
+        }), "Legion Go Gen1 off -> fresh rainbow programs, loads and enables both controllers");
+        check(offNote == "ok" && offPackets.SequenceEqual(new[] { "05067002030001", "05067002040001" }),
+            "Legion Go Gen1 off disables both controllers without overwriting the profile with black");
+        foreach (var (mode, code) in new[] { ("solid", 1), ("breathing", 2), ("wheel", 4) })
+        {
+            hid.Packets.Clear();
+            check(Apply(on, "color", mode, 100) == "ok" && hid.Packets.Count == 6 &&
+                hid.Packets.Take(2).All(p => p[5] == code && p[9] == 63), "Legion Go Gen1 preserves mode and full brightness: " + mode);
+        }
+        hid.Packets.Clear();
+        check(Apply(on, "color", brightness: 0) == "ok" &&
+            hid.Packets.Select(p => Convert.ToHexString(p)).SequenceEqual(offPackets), "Legion Go Gen1 zero brightness does not re-enable");
+        hid.Packets.Clear();
+        hid.FailAt = 3;
+        var failure = Apply(on, "color");
+        check(failure != "ok" && (int)Invoke(program, "ExitCodeForNote", failure)! != 0 &&
+            hid.Packets.Count == 3 && hid.Packets[^1][2] == 0x73, "Legion Go Gen1 load failure stops before enable and exits nonzero");
+        hid.Packets.Clear();
+        hid.FailAt = 6;
+        failure = Apply(on, "color");
+        check(failure != "ok" && hid.Packets.Count == 6, "Legion Go Gen1 second controller enable failure is not success");
+        hid.Packets.Clear();
+        hid.IsConnected = false;
+        check(Apply(on, "color") != "ok" && hid.Packets.Count == 0, "Legion Go Gen1 disconnected HID cannot report success");
+        hid.IsConnected = true;
+        reject(() => Apply(on, "color", expected: "HandheldCompanion.Devices.LegionGoTablet2"), "Legion Go HID route respects catalog identity");
+        var gen2 = new HandheldCompanion.Devices.Lenovo.LegionGoTablet2(hid);
+        check(Apply(gen2, "color") == "ok" && gen2.Calls == 2 && hid.Packets.Count == 0,
+            "Legion Go Gen2 retains its existing public setter path despite inheritance");
+    }
+
     private static bool CallsMethod(MethodInfo caller, MethodInfo target)
     {
         var bytes = caller.GetMethodBody()?.GetILAsByteArray() ?? [];
@@ -60,7 +111,7 @@ internal static class LightSetterArtifactProbe
     private static string Hash(string file) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
     public static int Main(string[] args)
     {
-        if (args.Length is not (3 or 4) || (args.Length == 4 && args[3] is not ("--legacy-open-only" or "--legacy-onex-only" or "--legacy-cache-only" or "--legacy-fly-only" or "--legacy-bound-hid-only" or "--legacy-ayaneo-only" or "--ayaneo-brightness-level-only"))) { Console.Error.WriteLine("dll expected-sha256 fresh-result-json required"); return 3; }
+        if (args.Length is not (3 or 4) || (args.Length == 4 && args[3] is not ("--legacy-open-only" or "--legacy-onex-only" or "--legacy-cache-only" or "--legacy-fly-only" or "--legacy-bound-hid-only" or "--legacy-ayaneo-only" or "--ayaneo-brightness-level-only" or "--legion-go-gen1-only"))) { Console.Error.WriteLine("dll expected-sha256 fresh-result-json required"); return 3; }
         var target = Path.GetFullPath(args[0]);
         var destination = Path.GetFullPath(args[2]);
         if (File.Exists(destination)) { Console.Error.WriteLine("Fresh result required"); return 3; }
@@ -92,6 +143,9 @@ internal static class LightSetterArtifactProbe
             { nativeAttempts.Add(name); throw new InvalidOperationException("Native target call denied: " + name); });
             Check(assembly.GetName().Name == "YeManLightSetter", "shipping assembly identity");
             var program = assembly.GetType("Program", throwOnError: true)!;
+            if (args.Length == 3 || args[3] == "--legion-go-gen1-only")
+                ProbeLegionGoGen1(program, Check, Reject<InvalidOperationException>);
+            if (args.Length == 4 && args[3] == "--legion-go-gen1-only") goto WriteReport;
             if(args.Length==4 && args[3]=="--ayaneo-brightness-level-only")
             {
                 foreach(var d in new HandheldCompanion.Devices.AYANEO.AYANEODevice[]{new HandheldCompanion.Devices.AYANEO2(),new HandheldCompanion.Devices.AYANEOAIRPlusAMD()})
@@ -161,7 +215,9 @@ internal static class LightSetterArtifactProbe
                 Check(observedPowerWrites == 0, "lighting request must not enter power-limit writes");
             }
             var ayaneoGuard=program.GetMethod("ValidateAyaneoCeRequest",BindingFlags.NonPublic|BindingFlags.Static)!;
-            Check(ayaneoGuard is not null && CallsMethod(program.GetMethod("Run",BindingFlags.NonPublic|BindingFlags.Static)!,ayaneoGuard),
+            var runtimeRun=program.GetMethod("RunWithSuperJoyPorts",BindingFlags.NonPublic|BindingFlags.Static)!;
+            Check(ayaneoGuard is not null && runtimeRun is not null &&
+                CallsMethod(program.GetMethod("Run",BindingFlags.NonPublic|BindingFlags.Static)!,runtimeRun) && CallsMethod(runtimeRun,ayaneoGuard),
                 "actual Run validates AYANEO request context before device preparation");
             Check(CallsMethod(program.GetMethod("ExecuteLedAction",BindingFlags.NonPublic|BindingFlags.Static)!,ayaneoGuard!),
                 "actual direct action validates the same AYANEO context");
@@ -232,7 +288,7 @@ internal static class LightSetterArtifactProbe
             Check(changedAyaneo.Writes.Count==0,"changed method owner causes no EC write");
             var openBoundary = program.GetMethod("OpenLightingDevice", BindingFlags.NonPublic | BindingFlags.Static)
                 ?? throw new MissingMethodException("OpenLightingDevice");
-            Check(CallsMethod(program.GetMethod("Run", BindingFlags.NonPublic | BindingFlags.Static)!, openBoundary),
+            Check(CallsMethod(runtimeRun!, openBoundary),
                 "actual Run is wired to the lighting-only boundary");
             foreach (var msi in new HandheldCompanion.Devices.ClawA1M[] {
                 new HandheldCompanion.Devices.ClawA1M(), new HandheldCompanion.Devices.ClawA2VM(),
@@ -261,11 +317,10 @@ internal static class LightSetterArtifactProbe
                 "unreviewed OpenLib requirement is refused before opening");
             Check(unsafeMsi.OpenCalls == 0 && unsafeMsi.PowerWrites == 0, "refusal has no Open or TDP side effect");
             var sessionType=assembly.GetType("OneXLightingSession",throwOnError:true)!;
-            var run=program.GetMethod("Run",BindingFlags.NonPublic|BindingFlags.Static)!;
             var prepare=sessionType.GetMethod("Prepare",BindingFlags.NonPublic|BindingFlags.Static)!;
-            Check(CallsMethod(run,prepare),"actual Run prepares the OneX lighting transport session");
-            Check(run.GetMethodBody()!.ExceptionHandlingClauses.Any(c=>c.Flags==ExceptionHandlingClauseOptions.Finally) &&
-                (CallsMethod(run,typeof(IDisposable).GetMethod("Dispose")!) || CallsMethod(run,sessionType.GetMethod("Dispose")!)),
+            Check(CallsMethod(runtimeRun!,prepare),"actual Run prepares the OneX lighting transport session");
+            Check(runtimeRun!.GetMethodBody()!.ExceptionHandlingClauses.Any(c=>c.Flags==ExceptionHandlingClauseOptions.Finally) &&
+                (CallsMethod(runtimeRun!,typeof(IDisposable).GetMethod("Dispose")!) || CallsMethod(runtimeRun!,sessionType.GetMethod("Dispose")!)),
                 "actual Run releases the OneX transport in finally");
             IDisposable? Prepare(object d)=>(IDisposable?)Invoke(sessionType,"Prepare",d);
             foreach(var model in boundHidModels)
@@ -537,6 +592,13 @@ namespace HandheldCompanion.Devices
     {
         public bool IsConnected { get; set; } = true;
         public FixtureHidAttributes Attributes { get; } = new();
+        public List<byte[]> Packets { get; } = new();
+        public int FailAt { get; set; }
+        public bool Write(byte[] packet)
+        {
+            Packets.Add(packet.ToArray());
+            return Packets.Count != FailAt;
+        }
     }
     public sealed class FixtureHidAttributes { public int Version { get; set; } = 0x217; }
 }
@@ -546,6 +608,37 @@ internal sealed class OrdinaryLightingOpenFixture : HandheldCompanion.Devices.ID
     public int TransportOpens;
     public override bool Open() { TransportOpens++; return base.Open(); }
 }
+namespace HandheldCompanion.Devices.Lenovo
+{
+    // Pinned HC method/field shapes; memory-only packet and HID terminals.
+    public class LegionGo : IDevice
+    {
+        protected const byte INPUT_HID_ID = 1;
+        public enum RgbMode : byte { Solid = 1, Pulse, Dynamic, Spiral }
+    }
+    public class LegionGoTablet(FixtureHidDevice hid) : LegionGo
+    {
+        public bool IsReady() { hidDevices[INPUT_HID_ID] = hid; return true; }
+        public override bool SetLedColor(Color a, Color b, FakeLed level, int speed) => base.SetLedColor(a, b, level, speed);
+        public override bool SetLedBrightness(int brightness) => base.SetLedBrightness(brightness);
+        public bool SetLedStatus(bool _) { Calls++; return true; }
+        private IEnumerable<byte[]> RgbMultiEnable(bool enable) => new[] { Enable(3, enable), Enable(4, enable) };
+        private static byte[] Enable(byte side, bool enable) => [5, 6, 0x70, 2, side, (byte)(enable ? 1 : 0), 1];
+        private IEnumerable<byte[]> RgbMultiLoadSettings(RgbMode mode, byte profile, byte r, byte g, byte b,
+            double brightness, double speed, bool init)
+        {
+            foreach (byte side in new byte[] { 3, 4 })
+                yield return [5, 12, 0x72, 1, side, (byte)mode, r, g, b,
+                    (byte)Math.Min(63, (int)(64 * brightness / 100)), (byte)Math.Min(63, (int)(64 * speed / 100)), profile, 1];
+            if (!init) yield break;
+            yield return [5, 6, 0x73, 2, 3, profile, 1];
+            yield return [5, 6, 0x73, 2, 4, profile, 1];
+            foreach (var packet in RgbMultiEnable(true)) yield return packet;
+        }
+    }
+    public sealed class LegionGoTablet2(FixtureHidDevice hid) : LegionGoTablet(hid) { }
+}
+
 namespace HandheldCompanion.Devices.MSI
 {
     public class ClawCG3EM : HandheldCompanion.Devices.ClawA1M

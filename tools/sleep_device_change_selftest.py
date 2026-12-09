@@ -14,7 +14,7 @@ ROOT, extract = _log_helpers["ROOT"], _log_helpers["extract"]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-dir', help='Keep the run in a fresh workspace directory; defaults to cleaned scratch')
+    parser.add_argument('--output-dir', help='Keep logs and extracted source in a fresh workspace directory; defaults to cleaned scratch')
     args = parser.parse_args()
     workspace = (ROOT.parents[2] if (ROOT.parent.name.lower(), ROOT.parents[1].name.lower()) ==
                  ('yemancc-source', 'mainline') else ROOT)
@@ -41,6 +41,8 @@ def main():
     current = source_path.read_text(encoding='utf-8-sig')
     if [extract(current, selector) for selector in selectors] != bound:
         raise RuntimeError('Sleep device-change source changed during the test')
+    artifacts = scope['retire_native_wake_build'](parser, workspace, work, stem='sleep-device-change')
+    print('SLEEP_DEVICE_CHANGE_BUILD_ARTIFACTS: ' + json.dumps(artifacts))
     return 0
 
 

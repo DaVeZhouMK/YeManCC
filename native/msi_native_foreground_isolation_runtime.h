@@ -1,4 +1,5 @@
 #pragma once
+#include "msi_native_foreground_admission_log.h"
 #include <string_view>
 #include <charconv>
 #include "process_efficiency.h"
@@ -62,6 +63,9 @@ struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=f
 // It owns one exact XUSB route, not whichever device the UI would select.
 struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
+    static constexpr unsigned kSourceDisconnected=1,kLeaseReturned=2,kColdTimeout=4;
+    static constexpr unsigned kColdSourceDisconnected=8;
+    static constexpr uint64_t kStartupTimeoutMs=12000;
     std::wstring route,reader;
     uint64_t power=0,suspend=0,started=0,boundary=0,focus=0;
     int mode=0;
@@ -70,6 +74,9 @@ struct NativeDesktopMouseRequest {
     // 0 waiting, kFresh proved, kOutputClaimed may emit, -1 retired,
     // Stopping (failed input) and yielding (normal handoff) both withhold return until stop.
     mutable std::atomic<int> input{0};
+    mutable std::atomic<unsigned> reconnect{0}; // sampler disconnect and terminal lease return, in either order
+    enum class ReturnReconnect : unsigned char { None, Waiting, Offered, Reofferable, Spent };
+    mutable std::atomic<ReturnReconnect> returnReconnect{ReturnReconnect::None};
     mutable std::atomic<bool> topologyDirty{false}; // device notice -> lifecycle owner
     mutable std::atomic<uint64_t> topologyNotice{0},topologyChecked{0};
     bool startupTopologyReady() const noexcept {
@@ -77,8 +84,10 @@ struct NativeDesktopMouseRequest {
         return checked==topologyNotice.load(std::memory_order_acquire);
     }
     mutable uint64_t missingSince=0; // canonical sampler only
+    mutable uint64_t freshMissingReadAt=0,freshMissingLastReadAt=0; // actual XInput reads, not the stop grace
     mutable uint64_t firstMissingNotice=0; // canonical sampler only
     mutable unsigned firstMissingTopology=0,firstMissingIdentity=0;
+    mutable bool missingAllDisconnected=false; // canonical sampler only, within a pre-claim loss window
     mutable bool sourceRetrySpent=false; // native lease lock
     mutable ULONGLONG sourceRetryDue=0; // native lease lock; shared proof wake
 };
@@ -86,8 +95,11 @@ static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDes
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
 static std::atomic<uint64_t> g_nativeDesktopMouseVisibilityEpoch{0}; // odd while built-in visibility may be changed
 static void nativeDesktopMouseInputChanged();
+static bool nativeDesktopMouseReturnReconnectCurrent(const NativeDesktopMouseRequest&,bool waitForFreshRead);
+static void nativeDesktopMouseOfferReturnReconnect() noexcept;
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&) noexcept;
 static bool nativeDesktopMouseCommitVisibility(const NativeDesktopMouseRequest&) noexcept;
+static std::uint64_t nativeDesktopMouseFseRetryEpoch(const NativeDesktopMouseRequest&) noexcept;
 struct MsiColdReturnReceipt {
     uint64_t ticket=0,power=0,intent=0;
     std::string root;
@@ -118,6 +130,13 @@ struct MsiNativeForegroundLease {
     bool active=false,cloakChanged=false,restorePending=false,cycleForRestore=false;
     bool cycleIssued=false,cycleAccepted=false,syntheticCycle=false,unissuedWriterRetirement=false;
     bool configurationReturned=false,refreshFailed=false;
+    // Cold visibility return can hand off one exact XUSB refresh.
+    ULONGLONG startupReturnDeadline=0,startupReturnRetryAt=0;
+    ULONGLONG startupReturnLateUntil=0;
+    uint64_t startupReturnIntent=0,startupReturnedOffTicket=0;
+    uint64_t startupReturnTopology=0;
+    unsigned startupReturnRechecks=0;
+    bool startupReturnWaitingForRoot=false;
     std::optional<ULONGLONG> returnRetryStarted;
     unsigned returnRetryAttempts=0;
     uint64_t returnRetryPower=0,returnRetrySuspendSerial=0;
@@ -178,6 +197,18 @@ struct MsiNativeForegroundLease {
 };
 static std::mutex g_msiNativeForegroundMx;
 static MsiNativeForegroundLease g_msiNativeForegroundLease;
+struct NativeStartupReturnPending {
+    std::string transaction,root;
+    std::vector<std::wstring> locations;
+    ymcc::nativeForeground::Profile profile;
+    uint64_t revision,power,suspend,intent,offTicket;
+    ULONGLONG nextProbe=0;
+};
+static std::optional<NativeStartupReturnPending> g_nativeStartupReturnPending; // native lease mutex
+static std::atomic<ULONGLONG> g_nativeStartupReturnUntil{0};
+static std::atomic<uint64_t> g_nativeStartupReturnTopology{0};
+static std::atomic<ULONGLONG> g_nativeStartupReturnQuietProbeAt{0};
+static constexpr ULONGLONG kNativeStartupReturnQuietProbeMs=1000;
 // The due tick is an idle fast-path hint; changes belong to the lease lock.
 static std::atomic<ULONGLONG> g_nativeForegroundReturnRetryDue{0};
 static std::atomic<ULONGLONG> g_desktopRefreshProofDue{0};
@@ -225,6 +256,7 @@ static std::atomic<bool> g_msiNativeForegroundObserverActive{false};
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
 struct MsiNativeForegroundTestIo {
     std::function<std::vector<HidHidePhysicalIdentity>()> candidates;
+    std::function<bool(std::vector<HidHidePhysicalIdentity>&)> coldForegroundSources;
     std::function<std::vector<HidHideInterfaceRecord>(const HidHidePhysicalIdentity&)> inventory;
     std::function<MsiNativeForegroundXusbInventory(const HidHidePhysicalIdentity&)> xusbInventory;
     std::function<bool(HidHideVisibilitySnapshot&)> snapshot;
@@ -324,7 +356,8 @@ static void msiNativeForegroundScheduleReturnRetryLocked() {
         std::memory_order_release);
 }
 static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
-        std::shared_ptr<const NativeDesktopMouseRequest>* desktop=nullptr);
+        std::shared_ptr<const NativeDesktopMouseRequest>* desktop=nullptr,
+        ymcc::msi::admissionLog::OwnerFacts* admission=nullptr);
 static bool msiNativeForegroundRepairReaderLocked(uint64_t power,uint64_t edge,uint64_t suspendSerial,ULONGLONG deadline=0) {
     const auto current=[&] {
         const auto facts=msiNativeForegroundFacts();
@@ -470,7 +503,9 @@ static bool msiNativeForegroundDurableHide(const HidHidePhysicalIdentity& source
             if(machine.rfind("windows-machine-guid:",0)!=0)return false;
             auto session=std::shared_ptr<Session>(new Session(Session::open(nativeRefreshWriterRecordPath(),machine)));
             DWORD error=0;std::string reason;
-            if(!session->ready() || !LaunchScope::reconcilePrevious(*session,error,reason) || session->record()->nativeVisibility)return false;
+            if(!session->ready() || !LaunchScope::reconcilePrevious(*session,error,reason))return false;
+            const auto superseded=startupRefreshOnly(*session->record())?
+                session->record()->nativeVisibility->transactionId:std::string{};
             const auto parent=ymcc::targetReturn::process::capture(GetCurrentProcess());
             if(!parent)return false;
             static std::atomic<uint64_t> sequence{0};
@@ -480,6 +515,9 @@ static bool msiNativeForegroundDurableHide(const HidHidePhysicalIdentity& source
             for(const auto& location:lease.locations)v.locationPaths.push_back(W2U(location));
             for(const auto& target:own)v.paths.push_back({target,VisibilityPathPhase::Reserved});
             if(!session->reserveVisibility(session->record()->revision,v))return false;
+            if(!superseded.empty())try{appendNativeLifecycleLog("native-foreground-isolation",{
+                {"phase","startup-return-refresh-superseded"},{"transactionId",superseded},
+                {"replacementTransactionId",v.transactionId},{"deviceRefreshIssued",false}});}catch(...){}
             lease.nativeVisibilityTransaction=v.transactionId;lease.nativeVisibilitySession=std::move(session);
             // Even context retirement immediately after persistence must retain
             // this owner, including reservations for which no IO was dispatched.
@@ -609,7 +647,9 @@ static void msiNativeForegroundAppendCycleDetails(json& detail,const MsiNativeFo
     if(defaults)detail["cycleDetailsDefaultsV1"]=defaults;
 }
 
-static void msiNativeForegroundReceipt(const char* phase,const char* reason,const char* admissionBlocker=nullptr) {
+enum class MsiNativeForegroundHelperReceipt { LeaseOwner, NoAttempt };
+static void msiNativeForegroundReceipt(const char* phase,const char* reason,const char* admissionBlocker=nullptr,
+        MsiNativeForegroundHelperReceipt helper=MsiNativeForegroundHelperReceipt::LeaseOwner) {
     if(strcmp(phase,"restore-failed")==0 || strcmp(phase,"deferred")==0)msiNativeForegroundScheduleRetryLocked();
     else if(strcmp(phase,"restored")==0 || strcmp(phase,"config-cycle-accepted")==0)g_msiNativeForegroundRetry.due=0;
     const auto& s=g_msiNativeForegroundLease; // caller owns native lease lock
@@ -657,6 +697,14 @@ static void msiNativeForegroundReceipt(const char* phase,const char* reason,cons
         {"deferredVirtualWork",s.deferredVirtualWork},{"virtualContinuationEnded",s.virtualContinuationEnded},
         {"verificationScope","config-and-cycle-command-only"},{"externalInputBlocked","unverified"}};
     if(admissionBlocker)detail["admissionBlocker"]=admissionBlocker;
+    if(helper==MsiNativeForegroundHelperReceipt::NoAttempt){
+        // The retained helper may still own cleanup, but it did not execute this request.
+        detail["helperAttemptIssuedForReceipt"]=false;
+        for(const char* key:{"helperOperation","helperGameTarget","helperExitCode","helperError","helperFailure",
+                "helperExitQuery","helperDiagnostic","nativeRefreshWriter","helperExePath","helperExeSha256",
+                "helperDllPath","helperDllSha256","helperIdentityScope","cycleAccepted","cycleForRestore","refreshAttemptEdge"})
+            detail.erase(key);
+    }
     if(s.desktopMouse){
         detail["desktopMouse"]=true;
         detail["desktopMouseBackend"]=s.desktopMouse->reader.empty()?"ymcc":"joyxoff";
@@ -665,6 +713,12 @@ static void msiNativeForegroundReceipt(const char* phase,const char* reason,cons
     }else if(s.returnRetryStarted){
         detail["configurationReturnRetryAttempts"]=s.returnRetryAttempts;
         detail["configurationReturnRetryDueTick"]=g_nativeForegroundReturnRetryDue.load(std::memory_order_relaxed);
+    }
+    if(s.startupReturnDeadline){
+        detail["startupReturnTransactionId"]=s.nativeVisibilityTransaction;
+        detail["startupReturnRechecksScheduled"]=s.startupReturnRechecks;
+        detail["startupReturnDeadlineTick"]=s.startupReturnDeadline;
+        detail["startupReturnedOffTicket"]=s.startupReturnedOffTicket;
     }
     msiNativeForegroundAppendCycleDetails(detail,s);
     appendNativeLifecycleLog(s.profile==ymcc::nativeForeground::Profile::Msi?"msi-native-foreground-isolation":"native-foreground-isolation",detail);
@@ -749,14 +803,17 @@ static void nativeDesktopMouseNoteTopologyChange() noexcept {
         request->topologyDirty.store(false,std::memory_order_release);
     }
 }
+static bool nativeDesktopMouseRequestSamePower(const NativeDesktopMouseRequest& request) noexcept {
+    return request.power==currentPowerGeneration() &&
+        request.suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
+}
 static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest& request) noexcept {
     const auto now=GetTickCount64();
     const auto input=request.input.load(std::memory_order_acquire);
-    return request.power==currentPowerGeneration() &&
-        request.suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire) &&
+    return nativeDesktopMouseRequestSamePower(request) &&
         (input==NativeDesktopMouseRequest::kFresh || input==NativeDesktopMouseRequest::kOutputClaimed ||
          ymcc::mousePolicy::exclusiveProviderStopping(input) ||
-         (input==0 && now>=request.started && now-request.started<12000));
+         (input==0 && now>=request.started && now-request.started<NativeDesktopMouseRequest::kStartupTimeoutMs));
 }
 static void msiNativeForegroundIdentityReady() {
     if(!ymcc::msi::kNativeForegroundHidHideBorrowEnabled)return;
@@ -771,7 +828,7 @@ static void msiNativeForegroundIdentityReady() {
     if(!PostMessageW(g_hwnd,kMsiNativeForegroundObserverMessage,0,0))g_msiNativeForegroundObserverRequested=false;
 }
 static void msiNativeForegroundUiEvent(bool force=false,bool sourceReturn=false,
-        const ymcc::sleeppower::SharedPowerV1* ready=nullptr) {
+        const ymcc::sleeppower::SharedPowerV1* ready=nullptr,uint64_t overlaySummon=0,uint64_t overlayPower=0) {
     if(!nativeForegroundFamilyAllowed())return;
     const auto priorEdge=ready?g_msiNativeForegroundEdge.load(std::memory_order_acquire):0;
     msiNativeForegroundIdentityReady();
@@ -792,6 +849,11 @@ static void msiNativeForegroundUiEvent(bool force=false,bool sourceReturn=false,
     if(!force && previous==owned)return; // resize/show duplicates do not cycle an active pad
     if(previous!=owned || (force && !sourceReturn))g_msiNativeForegroundSourceRetryGeneration=0; // UI/config/power boundary, not source-forced retry
     const auto edge=g_msiNativeForegroundEdge.fetch_add(1,std::memory_order_acq_rel)+1;
+    if(overlaySummon && !ready){
+        try{appendNativeLifecycleLog("native-foreground-admission",{{"schema",1},{"phase","overlay-edge"},
+            {"edge",edge},{"isolationPower",overlayPower},{"summonGeneration",overlaySummon},
+            {"uiOutputOwnedAtEdge",owned},{"scope","requested-edge-not-worker-delivery-or-game-input-proof"}});}catch(...){}
+    }
     if(ready){
         // This new edge owns the continuation. A revoked older edge cannot
         // publish its retry after the replacement takes ownership.
@@ -892,7 +954,10 @@ static void msiNativeForegroundObserveSourceOnEdge(const HidHidePhysicalIdentity
         const auto& mouse=*lease.desktopMouse;
         // A settled desktop lease never changes devices on RawInput metadata.
         // Only a parked pre-hide request may re-enter normal discovery, once.
+        // A source notice does not establish that PnP proof has settled.
+        // If a one-shot is armed, let it own the scan at its original deadline.
         if(lease.active || !g_msiNativeForegroundSourceRetryNeeded || mouse.sourceRetrySpent ||
+            mouse.sourceRetryDue ||
             lease.attemptedEdge!=g_msiNativeForegroundEdge.load(std::memory_order_acquire) ||
             g_nativeDesktopMouseRequest.load(std::memory_order_acquire)!=lease.desktopMouse ||
             !nativeDesktopMouseRequestCurrent(mouse) || !nativeDesktopMouseRequestMatches(mouse) ||
@@ -1075,9 +1140,18 @@ static bool msiNativeForegroundTryReleasePowerHold() {
 // Cached historical ownership is read under the same Host mutex. Defined by
 // the existing target-return owner later in this translation unit.
 static bool inputHostTargetReturnHistorySettledLocked();
+static void inputHostTargetReturnHistoryDiagnosticLocked(bool& targetPending,bool& visibilityPending) noexcept;
 static bool msiNativeForegroundVirtualWorkHasPriority() {
     return g_inputHostVirtualIntentWriters.load(std::memory_order_acquire)!=0 ||
         g_virtualStartProtection.view(inputHostStartProtectionNow()).locked;
+}
+static bool msiNativeForegroundStartupVirtualWorkHasPriorityLocked() {
+    if(g_inputHostVirtualIntentWriters.load(std::memory_order_acquire))return true;
+    const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
+    const auto returned=g_msiNativeForegroundLease.startupReturnedOffTicket;
+    // The exact OFF ticket has already settled its ledger. Its UI verification
+    // lock alone is not an active writer and must not outlast the repair window.
+    return view.locked && (!returned || view.requestId!=returned || view.persona!="disabled");
 }
 static bool msiNativeForegroundExternalPriorityReturnPending() {
     std::unique_lock lock(g_msiNativeForegroundMx,std::try_to_lock);
@@ -1087,16 +1161,25 @@ static bool msiNativeForegroundExternalPriorityReturnPending() {
 }
 // caller holds Host mutex: native-only cannot race a target build/teardown.
 static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
-        std::shared_ptr<const NativeDesktopMouseRequest>* desktop) {
+        std::shared_ptr<const NativeDesktopMouseRequest>* desktop,ymcc::msi::admissionLog::OwnerFacts* admission) {
     ymcc::msi::NativeForegroundFacts f;
     f.knownBoard=nativeForegroundFamilyAllowed();
     f.nativeChoice=inputHostConfiguredPersona()=="disabled";
     f.virtualEnabled=g_realStickTest.virtualTargetEnabled;
-    f.hostAbsent=g_inputHostProcess==nullptr && !g_hidHideVisibilityJournal.active && !g_inputHostReleaseQuarantined &&
+    const bool hostPresent=g_inputHostProcess!=nullptr;
+    const bool journalActive=g_hidHideVisibilityJournal.active;
+    const bool quarantined=g_inputHostReleaseQuarantined;
+    f.hostAbsent=!hostPresent && !journalActive && !quarantined &&
         inputHostTargetReturnHistorySettledLocked(); // the historical return owner goes first
+    if(admission){
+        admission->hostPresent=hostPresent;admission->journalActive=journalActive;admission->quarantined=quarantined;
+        inputHostTargetReturnHistoryDiagnosticLocked(admission->coldTargetReturnPending,admission->nativeVisibilityReturnPending);
+    }
     f.powerReady=!g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) &&
         g_inputReady.load(std::memory_order_acquire) && hardwareWriteAllowed();
-    f.uiOwned=g_msiNativeForegroundObserverActive.load(std::memory_order_acquire) && msiNativeForegroundUiEligible();f.exitFence=inputHostExitFenceRaised();
+    const bool observerActive=g_msiNativeForegroundObserverActive.load(std::memory_order_acquire);
+    if(admission)admission->observerActive=observerActive;
+    f.uiOwned=observerActive && msiNativeForegroundUiEligible();f.exitFence=inputHostExitFenceRaised();
     const auto& lease=g_msiNativeForegroundLease;
     const auto mouse=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if((lease.active && lease.desktopMouse) || (!lease.active && !f.uiOwned && mouse)) {
@@ -1308,10 +1391,12 @@ static bool msiPostHideExecutionCurrentLocked();
 static bool msiColdReturnContextCurrentLocked();
 static bool msiColdReturnCleanupLocked(const char* reason);
 static bool msiColdReturnMaintainOwner(const char* reason,bool exiting=false);
+static bool msiNativeForegroundStartupReturnCurrentLocked();
 static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalIdentity* gameSource=nullptr,bool xusbSource=false) {
     auto& s=g_msiNativeForegroundLease;
     if(s.nativeRootPortCycle && gameSource){
-        msiNativeForegroundReceipt("refresh-deferred","root-cycle-owner-cannot-refresh-a-hid-leaf");return 2;
+        msiNativeForegroundReceipt("refresh-deferred","root-cycle-owner-cannot-refresh-a-hid-leaf",nullptr,
+            MsiNativeForegroundHelperReceipt::NoAttempt);return 2;
     }
     // The leaf owns unresolved helper lifetime as well as its callers. A second
     // request must not replace its target, direction, hashes or evidence before
@@ -1323,10 +1408,12 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
     const bool ordinary=!s.coldReturnCycle && !s.postHideCycle;
     const auto boundary=ordinary?g_sleepPowerDispatch.observedSleepBoundarySequence():0;
     const auto powerCurrent=[&] {
-        return !ordinary || (hardwareWriteAllowed() && s.power==currentPowerGeneration() &&
+        return (!s.startupReturnDeadline || (msiNativeForegroundStartupReturnCurrentLocked() &&
+            !msiNativeForegroundStartupVirtualWorkHasPriorityLocked())) &&
+            (!ordinary || (hardwareWriteAllowed() && s.power==currentPowerGeneration() &&
             g_inputReady.load(std::memory_order_acquire) && !g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) &&
             g_sleepPowerDispatch.observedSleepBoundarySequence()==boundary &&
-            g_sharedPowerSuspendSerial.load(std::memory_order_acquire)==s.suspendSerial);
+            g_sharedPowerSuspendSerial.load(std::memory_order_acquire)==s.suspendSerial));
     };
     if(!powerCurrent())return MsiNativeForegroundLease::kPowerDeferred;
     std::string gameTarget=gameSource?gameSource->deviceInstanceId:std::string();
@@ -1334,7 +1421,8 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
     std::string exePath,exeHash,dllPath,dllHash;
     if(gameSource && !ymcc::nativeForeground::gameNodeRefreshMutationAllowed(s.profile,s.root,gameSource->deviceInstanceId)){
         s.helperFailure="rog-hid-game-node-refresh-unvalidated";
-        msiNativeForegroundReceipt("refresh-deferred",s.helperFailure.c_str());return 2;
+        msiNativeForegroundReceipt("refresh-deferred",s.helperFailure.c_str(),nullptr,
+            MsiNativeForegroundHelperReceipt::NoAttempt);return 2;
     }
     if(!gameSource && s.profile!=ymcc::nativeForeground::Profile::Msi &&
         !(s.nativeRootPortCycle && ymcc::nativeForeground::nativeRootPortCycleAllowed(s.profile,s.root))){
@@ -1744,7 +1832,33 @@ static int nativeForegroundRefreshLocked(bool restoring,bool exitOwner=false,con
 }
 // Keep unresolved refresh evidence after exact configuration return. A failed
 // or timed-out refresh is NEVER quietly converted into physical restoration.
-static void msiNativeForegroundClearLeaseLocked() {
+static void nativeDesktopMouseReofferAfterReturn(const NativeDesktopMouseRequest* retired) noexcept {
+    const auto next=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+    if(next && next.get()!=retired && next->input.load(std::memory_order_acquire)==0 &&
+        nativeDesktopMouseRequestMatches(*next) && nativeDesktopMouseRequestCurrent(*next)){
+        try{msiNativeForegroundQueue();}catch(...){ /* original request retains its deadline */ }
+    }
+}
+static void nativeDesktopMouseAcknowledgeColdReturnLocked() {
+    // A timed-out request can have no active lease yet still have a durable reservation or helper.
+    const auto& s=g_msiNativeForegroundLease;
+    if(s.active || s.cloakChanged || !s.owned.empty() || s.nativeVisibilitySession || s.nativeRefreshWriter ||
+       s.coldReturnCycle || s.postHideCycle || s.postHideCancelEvent || s.postHideHostProcess || s.cycleProcess ||
+       g_msiNativeForegroundCyclePending.load(std::memory_order_acquire) ||
+       (g_nativeDesktopMouseVisibilityEpoch.load(std::memory_order_seq_cst)&1))return;
+    const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+    using Request=NativeDesktopMouseRequest;
+    if(!request || request->input.load(std::memory_order_acquire)!=-1 ||
+       (request->reconnect.load(std::memory_order_acquire)&(Request::kColdTimeout|Request::kLeaseReturned))!=Request::kColdTimeout ||
+       request->visibilityStarted.load(std::memory_order_acquire) || !nativeDesktopMouseRequestMatches(*request))return;
+    if(auto due=s.desktopMouse==request?request->sourceRetryDue:0)
+        (void)g_desktopRefreshProofDue.compare_exchange_strong(due,0,std::memory_order_acq_rel);
+    // If the sampler already saw the drop, it may also have published the returning pad.
+    if((request->reconnect.fetch_or(Request::kLeaseReturned,std::memory_order_acq_rel)&Request::kColdSourceDisconnected) ||
+       nativeDesktopMouseFseRetryEpoch(*request))
+        nativeDesktopMouseInputChanged();
+}
+static void msiNativeForegroundClearLeaseLocked(bool retainStartupRecord=false) {
     msiNativeForegroundSetGameSourceWatchLocked(0);
     auto& s=g_msiNativeForegroundLease;
     // Every profile retains its exact root and pending writer responsibility
@@ -1754,7 +1868,7 @@ static void msiNativeForegroundClearLeaseLocked() {
         try{msiNativeForegroundReceipt("clear-deferred","native-refresh-writer-not-retired");}catch(...){}
         return;
     }
-    if(s.nativeVisibilitySession && s.nativeVisibilitySession->record()->nativeVisibility){
+    if(!retainStartupRecord && s.nativeVisibilitySession && s.nativeVisibilitySession->record()->nativeVisibility){
         auto& session=*s.nativeVisibilitySession;
         if(!session.completeVisibility(session.record()->revision,s.nativeVisibilityTransaction)){
             try{msiNativeForegroundReceipt("clear-deferred","native-visibility-responsibility-not-settled");}catch(...){}
@@ -1773,6 +1887,8 @@ static void msiNativeForegroundClearLeaseLocked() {
     g_postHideCycleOwned.store(false,std::memory_order_release);
     g_coldReturnCycleOwned.store(false,std::memory_order_release);
     g_msiNativeForegroundWorkPowerDeferred.store(false,std::memory_order_release);
+    const auto retiredMouse=std::move(s.desktopMouse);
+    const bool returnedWin5=s.active&&s.profile==ymcc::nativeForeground::Profile::Gpd;
     const auto spent=s.attemptedEdge;
     auto coldReceipt=std::move(s.coldReturnReceipt);
     auto deferred=std::move(s.deferredVirtualWork);
@@ -1785,6 +1901,18 @@ static void msiNativeForegroundClearLeaseLocked() {
 #endif
         (void)inputHostQueueLifecycleWork(reason.c_str());
     }
+    // Completion can arrive on maintenance, a helper callback or wake cleanup.
+    // Reoffer a waiting successor only after the old writer and visibility are
+    // both returned. The queued worker still owns all admission checks.
+    if(returnedWin5){
+        if(retiredMouse && retiredMouse->reader.empty() &&
+           (retiredMouse->reconnect.fetch_or(NativeDesktopMouseRequest::kLeaseReturned,std::memory_order_acq_rel)&
+            NativeDesktopMouseRequest::kSourceDisconnected) &&
+           g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==retiredMouse)
+            nativeDesktopMouseInputChanged();
+        nativeDesktopMouseReofferAfterReturn(retiredMouse.get());
+    }
+    nativeDesktopMouseAcknowledgeColdReturnLocked();
 }
 // R3 current-intent facts do not carry the old native donor's ticket. A
 // configuration already read back returned is not a donor transfer. This
@@ -1963,7 +2091,7 @@ static bool msiColdReturnMaintainOwner(const char* reason,bool exiting) {
 // 0: same helper + exact Job durably retired; 1: that helper is pending;
 // 2: unavailable/failed. Only a proven pre-mutation rejection may resume once.
 static int msiColdReturnCycleStepLocked(uint64_t ticket,uint64_t power,uint64_t intent,
-        uint64_t deadline,const std::string& root,bool selectedWin5Ps=false) {
+        uint64_t deadline,const std::string& root,bool selectedWin5Ps=false,const char** readinessWait=nullptr) {
     auto& s=g_msiNativeForegroundLease;
     const auto sameReceipt=[&](){const auto& r=s.coldReturnReceipt;
         // Spend is immutable for the original ticket/power/root. Intent is only
@@ -1997,8 +2125,15 @@ static int msiColdReturnCycleStepLocked(uint64_t ticket,uint64_t power,uint64_t 
     const auto inventory=msiNativeForegroundXusbInventory(anchor);
     unsigned exact=0;for(const auto& item:inventory.interfaces)
         if(nativeForegroundCurrentXusbTargetAdmitted(root,item) && ascii_lower(item.instanceId)==ascii_lower(root))++exact;
-    if(positions.empty() || !inventory.complete || inventory.interfaces.size()!=1 || exact!=1 ||
-        !msiPostHideRootStartedFor(root,positions))return 2;
+    if(!inventory.complete || inventory.interfaces.empty()){
+        if(!resume && readinessWait)*readinessWait="same-root-xusb-inventory-not-ready";
+        return 2;
+    }
+    if(inventory.interfaces.size()!=1 || exact!=1)return 2;
+    if(positions.empty() || !msiPostHideRootStartedFor(root,positions)){
+        if(!resume && readinessWait)*readinessWait="same-root-location-or-start-not-ready";
+        return 2;
+    }
     // Spend before preparation/launch; record commit failure cannot refund it.
     const auto attemptedEdge=s.attemptedEdge;
     auto spentReceipt=std::move(s.coldReturnReceipt);
@@ -2248,6 +2383,186 @@ static void msiNativeForegroundReadOnlyFilterAuditLocked(const ymcc::msi::Native
 }
 
 enum class NativeDesktopReturn { Normal, SourceFailed, OwnerRetired };
+static bool msiNativeForegroundStartupReturnScopeCurrent(ymcc::nativeForeground::Profile profile,
+        uint64_t power,uint64_t suspend,uint64_t intent) {
+    return nativeForegroundProfile()==profile && power==currentPowerGeneration() &&
+        suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire) &&
+        intent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&
+        !g_realStickTest.virtualTargetEnabled && inputHostConfiguredPersona()=="disabled" &&
+        inputHostTargetReturnHistorySettledLocked() &&
+        !g_inputHostProcess && !g_inputHostPrepareMayHaveReachedHost && !g_hidHideVisibilityJournal.active &&
+        !g_inputHostReleaseQuarantined && !g_psEndpointOwnership.retirementRequired() &&
+        !msiForegroundIsolationBorrowBusy() && !g_externalPriorityVirtualSuspended &&
+        !(g_externalPriorityPolicyEnabled && g_externalPrioritySourceMask.load(std::memory_order_acquire)) &&
+        !g_shortcutRecordingActive && !physicalReleaseWindowActive() &&
+        !g_msiNativeForegroundDesiredUi && !g_nativeDesktopMouseRequest.load(std::memory_order_acquire) &&
+        !inputHostExitFenceRaised() && !g_exitRequested && !g_inputCaptureStop &&
+        !g_inputHostPowerAdmissionRevoked && !g_msiNativeForegroundPowerHold && !g_sleepPowerDispatch.pendingSuspend() &&
+        g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready;
+}
+static bool msiNativeForegroundStartupReturnCurrentLocked() {
+    const auto& s=g_msiNativeForegroundLease;
+    return s.startupReturnDeadline && msiNativeForegroundRetryTick()<s.startupReturnDeadline &&
+        msiNativeForegroundStartupReturnScopeCurrent(s.profile,s.power,s.suspendSerial,s.startupReturnIntent);
+}
+static bool msiNativeForegroundParkStartupReturnLocked(const char* reason) {
+    auto& s=g_msiNativeForegroundLease;
+    const auto* record=s.nativeVisibilitySession?s.nativeVisibilitySession->record():nullptr;
+    if(!s.startupReturnWaitingForRoot || s.cycleIssued || !record || !ymcc::nativeRefreshWriter::startupRefreshOnly(*record) ||
+        record->nativeVisibility->transactionId!=s.nativeVisibilityTransaction || record->nativeVisibility->physicalRoot!=s.root ||
+        msiNativeForegroundRetryTick()>=s.startupReturnLateUntil || g_nativeStartupReturnPending ||
+        !msiNativeForegroundStartupReturnScopeCurrent(s.profile,s.power,s.suspendSerial,s.startupReturnIntent))return false;
+    NativeStartupReturnPending pending{s.nativeVisibilityTransaction,s.root,s.locations,s.profile,record->revision,
+        s.power,s.suspendSerial,s.startupReturnIntent,s.startupReturnedOffTicket};
+    const auto until=s.startupReturnLateUntil,topology=s.startupReturnTopology;
+    try{msiNativeForegroundReceipt("startup-return-refresh-parked",reason);}catch(...){}
+    msiNativeForegroundClearLeaseLocked(true);
+    if(s.active)return false;
+    g_nativeStartupReturnPending.emplace(std::move(pending));
+    g_nativeStartupReturnTopology.store(topology,std::memory_order_release);
+    g_nativeStartupReturnQuietProbeAt.store(msiNativeForegroundRetryTick()+kNativeStartupReturnQuietProbeMs,
+        std::memory_order_release);
+    g_nativeStartupReturnUntil.store(until,std::memory_order_release);
+    return true;
+}
+static bool msiNativeForegroundStartupReturnStepLocked(bool exiting=false) {
+    auto& s=g_msiNativeForegroundLease;
+    if(g_msiNativeForegroundCyclePending && msiNativeForegroundPollCycleLocked()<0)return false;
+    if(s.cycleProcess || s.nativeRefreshWriter)return false;
+    const auto finish=[&](const char* result){
+        try{msiNativeForegroundReceipt("startup-return-refresh-ended",result);}catch(...){}
+        const auto* record=s.nativeVisibilitySession?s.nativeVisibilitySession->record():nullptr;
+        const bool retain=!s.cycleIssued && record && ymcc::nativeRefreshWriter::startupRefreshOnly(*record);
+        msiNativeForegroundClearLeaseLocked(retain);return !s.active;
+    };
+    // A terminal writer is never replayed, even if its device result is unknown.
+    if(s.cycleIssued)return finish(s.cycleAccepted?"exact-xusb-helper-completed":"exact-xusb-helper-failed");
+    if(exiting)return finish("startup-repair-context-retired");
+    const auto now=msiNativeForegroundRetryTick();
+    if(now>=s.startupReturnDeadline)return msiNativeForegroundParkStartupReturnLocked("startup-repair-window-expired") ||
+        finish("startup-repair-window-expired");
+    if(!msiNativeForegroundStartupReturnCurrentLocked())return finish("startup-repair-context-retired");
+    if(s.startupReturnRetryAt && now<s.startupReturnRetryAt)return false;
+    // Only read-only readiness is retried; a dispatched helper is always
+    // observed to terminal on its original handle above.
+    s.startupReturnTopology=g_hidResolveCacheGeneration.load(std::memory_order_acquire);
+    const auto recheck=[&](const char* reason,bool waitingForRoot=false){
+        s.startupReturnWaitingForRoot=waitingForRoot;
+        const auto ended=[&]{return msiNativeForegroundParkStartupReturnLocked(reason) || finish(reason);};
+        static constexpr ULONGLONG delays[]{250,500,1000,1000,1000};
+        if(s.startupReturnRechecks<std::size(delays) && msiNativeForegroundStartupReturnCurrentLocked()){
+            const auto due=msiNativeForegroundRetryTick()+delays[s.startupReturnRechecks];
+            if(due>=s.startupReturnDeadline)return ended();
+            s.startupReturnRetryAt=due;++s.startupReturnRechecks;
+            g_nativeForegroundReturnRetryDue.store(s.startupReturnRetryAt,std::memory_order_release);
+            try{appendNativeLifecycleLog("native-foreground-isolation",{
+                {"phase","startup-return-refresh-wait"},{"reason",reason},{"transactionId",s.nativeVisibilityTransaction},
+                {"sourceRoot",s.root},{"powerGeneration",s.power},{"recheck",s.startupReturnRechecks},
+                {"dueTick",due},{"deadlineTick",s.startupReturnDeadline},{"deviceRefreshIssued",false}});}catch(...){}
+            return false;
+        }
+        return ended();
+    };
+    if(msiNativeForegroundStartupVirtualWorkHasPriorityLocked())return recheck("startup-virtual-work-has-priority");
+    if(!g_inputReady || !hardwareWriteAllowed())return recheck("startup-hardware-not-ready");
+    const auto locations=msiForegroundIsolationLocations(s.root);
+    if(locations.empty())return recheck("same-root-location-not-ready",true);
+    if(!ymcc::msi::samePhysicalLocation(s.locations,locations))return finish("recorded-location-changed");
+    std::vector<NativeForegroundRefreshTarget> targets;
+    unsigned xusbCount=0;
+    if(!nativeForegroundBuildLeafPlan(s.root,targets,xusbCount) || !msiPostHideRootStartedFor(s.root,s.locations))
+        return recheck("same-root-inventory-not-ready",true);
+    const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& item){
+        return item.xusb && _stricmp(item.source.deviceInstanceId.c_str(),s.root.c_str())==0;
+    });
+    if(xusbCount!=1 || target==targets.end())return finish("exact-xusb-root-unproven");
+    HidHideVisibilitySnapshot snapshot;
+    if(!msiNativeForegroundSnapshot(snapshot,nullptr,s.startupReturnDeadline) || !snapshot.valid)
+        return recheck("startup-visibility-read-not-ready");
+    if(hidHideInverseApplicationListState(snapshot.inverseRaw)!="off" ||
+        std::any_of(targets.begin(),targets.end(),[&](const auto& item){
+            return hidHideContainsPath(snapshot.hidden,item.source.deviceInstanceId);
+        }))return finish("current-visibility-not-returned");
+    if(!msiNativeForegroundStartupReturnCurrentLocked())return finish("startup-repair-context-retired");
+    if(!msiPostHideRootStartedFor(s.root,s.locations))return recheck("same-root-not-started-after-visibility-read",true);
+    g_nativeForegroundReturnRetryDue.store(0,std::memory_order_release);
+    const int progress=msiNativeForegroundCycleLocked(true,&target->source,true);
+    if(progress==1 || g_msiNativeForegroundCyclePending)return false;
+    return finish(progress==0?"exact-xusb-helper-completed":"exact-xusb-helper-not-completed");
+}
+// Called after exact cold configuration return, with both owner locks held.
+static bool msiNativeForegroundAdoptStartupReturnLocked(const ymcc::nativeRefreshWriter::Visibility& duty,
+        const std::shared_ptr<ymcc::nativeRefreshWriter::Session>& session,uint64_t power,uint64_t intent,
+        uint64_t returnedOffTicket=0,ULONGLONG lateUntil=0) {
+    auto& s=g_msiNativeForegroundLease;
+    if(s.active || s.cycleProcess || s.nativeRefreshWriter || s.nativeVisibilitySession ||
+        g_msiNativeForegroundCyclePending || !nativeForegroundRootCandidate(duty.physicalRoot))return false;
+    std::vector<std::wstring> locations;
+    for(const auto& location:duty.locationPaths)locations.push_back(U2W(location));
+    if(locations.empty())return false;
+    s.root=duty.physicalRoot;s.locations=std::move(locations);
+    s.power=power;s.suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
+    const auto now=msiNativeForegroundRetryTick();
+    s.startupReturnIntent=intent;s.startupReturnDeadline=lateUntil?(std::min)(now+4000,lateUntil):now+4000;
+    s.startupReturnLateUntil=lateUntil?lateUntil:now+30000;
+    s.startupReturnedOffTicket=returnedOffTicket;
+    s.profile=nativeForegroundProfile();s.nativeVisibilitySession=session;
+    s.nativeVisibilityTransaction=duty.transactionId;
+    s.configurationReturned=true;s.restorePending=true;s.active=true;
+    try{(void)msiNativeForegroundStartupReturnStepLocked();}
+    catch(...){msiNativeForegroundClearLeaseLocked(!s.cycleIssued && ymcc::nativeRefreshWriter::startupRefreshOnly(*session->record()));}
+    return true;
+}
+// A topology invalidation is a wake hint, not a readiness receipt. The bounded
+// quiet probe also covers a notice that arrived before PnP or the store was ready.
+// Keep neither the native lease nor the writer file between parked observations.
+static void msiNativeForegroundMaintainParkedStartupReturn() {
+    const auto until=g_nativeStartupReturnUntil.load(std::memory_order_acquire);
+    if(!until)return;
+    const auto now=msiNativeForegroundRetryTick();
+    const auto topology=g_hidResolveCacheGeneration.load(std::memory_order_acquire);
+    const bool topologyChanged=topology!=g_nativeStartupReturnTopology.load(std::memory_order_acquire);
+    if(now<until && !topologyChanged && now<g_nativeStartupReturnQuietProbeAt.load(std::memory_order_acquire))return;
+    std::unique_lock<InputHostMutex> host(g_inputHostMx,std::try_to_lock);
+    if(!host.owns_lock())return;
+    std::unique_lock lease(g_msiNativeForegroundMx,std::try_to_lock);
+    if(!lease.owns_lock() || !g_nativeStartupReturnPending)return;
+    const auto& pending=*g_nativeStartupReturnPending;
+    const auto retire=[&](const char* reason){
+        try{appendNativeLifecycleLog("native-foreground-isolation",{{"phase","startup-return-refresh-park-ended"},
+            {"reason",reason},{"transactionId",pending.transaction},{"sourceRoot",pending.root},
+            {"powerGeneration",pending.power},{"deviceRefreshIssued",false}});}catch(...){}
+        g_nativeStartupReturnPending.reset();
+        g_nativeStartupReturnQuietProbeAt.store(0,std::memory_order_release);
+        g_nativeStartupReturnUntil.store(0,std::memory_order_release);
+    };
+    const auto current=[&]{return msiNativeForegroundStartupReturnScopeCurrent(
+        pending.profile,pending.power,pending.suspend,pending.intent);};
+    if(!current()){retire("parked-startup-context-retired");return;}
+    if(now>=until){retire("parked-startup-window-expired");return;}
+    const auto& s=g_msiNativeForegroundLease;
+    if(s.active || s.cycleProcess || s.nativeRefreshWriter || s.nativeVisibilitySession || g_msiNativeForegroundCyclePending){
+        retire("parked-startup-owner-changed");return;
+    }
+    if(now<pending.nextProbe)return;
+    g_nativeStartupReturnPending->nextProbe=now+250;
+    g_nativeStartupReturnQuietProbeAt.store(now+kNativeStartupReturnQuietProbeMs,std::memory_order_release);
+    g_nativeStartupReturnTopology.store(topology,std::memory_order_release);
+    if(!g_inputReady || !hardwareWriteAllowed() || g_inputHostVirtualIntentWriters)return;
+    if(!msiPostHideRootStartedFor(pending.root,pending.locations) || !current())return;
+    using namespace ymcc::nativeRefreshWriter;
+    auto session=std::shared_ptr<Session>(new Session(Session::open(nativeRefreshWriterRecordPath(),inputHostTargetReturnMachineBinding())));
+    if(!session->ready())return;
+    const auto* record=session->record();
+    if(record->revision!=pending.revision || !startupRefreshOnly(*record) ||
+        record->nativeVisibility->transactionId!=pending.transaction || record->nativeVisibility->physicalRoot!=pending.root){
+        retire("parked-startup-record-changed");return;
+    }
+    if(!current() || msiNativeForegroundRetryTick()>=until)return;
+    const auto power=pending.power,intent=pending.intent,offTicket=pending.offTicket;
+    retire(topologyChanged?"same-recorded-root-started":"same-recorded-root-started-on-quiet-probe");
+    (void)msiNativeForegroundAdoptStartupReturnLocked(*record->nativeVisibility,session,power,intent,offTicket,until);
+}
 static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=false,
         NativeDesktopReturn desktopReturn=NativeDesktopReturn::Normal,
         const ymcc::msi::NativeForegroundFacts* auditFacts=nullptr) {
@@ -2256,6 +2571,7 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
     if(g_msiNativeForegroundLease.postHideCycle)return msiPostHideCleanupLocked(reason);
     auto& s=g_msiNativeForegroundLease;
     if(!s.active)return true;
+    if(s.startupReturnDeadline)return msiNativeForegroundStartupReturnStepLocked(exitOwner);
     s.restorePending=true;
     if(s.desktopMouse){
         using namespace ymcc::mousePolicy;
@@ -2401,7 +2717,30 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
         msiNativeForegroundClearLeaseLocked();return !s.active;
     }
     const auto edge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
-    if(s.profile!=ymcc::nativeForeground::Profile::Msi && s.refreshFailed && s.refreshPlanForRestore && s.refreshPlanAttemptEdge==edge)return false;
+    using ReturnReconnect=NativeDesktopMouseRequest::ReturnReconnect;
+    const bool failedPlan=s.profile!=ymcc::nativeForeground::Profile::Msi && s.refreshFailed && s.refreshPlanForRestore;
+    bool reconnectRetry=false;
+    if(failedPlan && s.refreshPlanAttemptEdge==edge){
+        const auto& request=s.desktopMouse;
+        if(!request)return false;
+        const auto offer=request->returnReconnect.load(std::memory_order_acquire);
+        if((offer!=ReturnReconnect::Offered && offer!=ReturnReconnect::Reofferable) ||
+           exitOwner || inputHostExitFenceRaised() || g_exitRequested || g_sleepPowerDispatch.pendingSuspend() ||
+           !hardwareWriteAllowed() || !g_inputReady || s.nativeRefreshWriter || s.cycleProcess)return false;
+        if(s.cycleForRestore && s.cycleIssued && !s.cycleAccepted && s.refreshAttemptEdge==edge)return false;
+        if(!nativeDesktopMouseReturnReconnectCurrent(*request,false)){
+            if(offer!=ReturnReconnect::Offered)return false;
+            // No inventory attempt was made. Let the next publication wake this
+            // owner, or pick it up here if it raced with rearming the offer.
+            request->returnReconnect.exchange(ReturnReconnect::Reofferable,std::memory_order_acq_rel);
+            if(!nativeDesktopMouseReturnReconnectCurrent(*request,true))return false;
+        }
+        if(msiNativeForegroundVirtualWorkHasPriority() || g_realStickTest.virtualTargetEnabled ||
+           inputHostConfiguredPersona()!="disabled")return false;
+        // A matching reconnect can repair only an unbuilt return plan. The
+        // existing helper and configuration receipts still own completion.
+        reconnectRetry=true;
+    }
     if(s.cycleForRestore && s.cycleIssued && !s.cycleAccepted && s.refreshAttemptEdge==edge){
         s.refreshFailed=true;return false; // no automatic retry on this consumed edge
     }
@@ -2413,9 +2752,26 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
             msiNativeForegroundReceipt("restore-wait","public-power-refresh-not-admitted");
         return false;
     }
-    if(cycle==1){msiNativeForegroundReceipt("restore-wait","port-refresh-pending");return false;}
+    if(reconnectRetry)s.desktopMouse->returnReconnect.store(ReturnReconnect::Spent,std::memory_order_release);
+    if(cycle==1){
+        if(s.desktopMouse && s.cycleForRestore && s.refreshSeriesActive && s.desktopReturnPlanRetryDue)
+            s.desktopMouse->returnReconnect.store(ReturnReconnect::Spent,std::memory_order_release);
+        // The terminal helper wake must continue the new plan, not re-enter
+        // the failed-inventory gate with a spent reconnect offer.
+        if(reconnectRetry && s.cycleForRestore && s.refreshSeriesActive)s.refreshFailed=false;
+        msiNativeForegroundReceipt("restore-wait","port-refresh-pending");return false;
+    }
     if(cycle!=0){
-        s.refreshFailed=true;msiNativeForegroundReceipt("restore-refresh-unverified",reason,planBlocker);return false;
+        s.refreshFailed=true;msiNativeForegroundReceipt("restore-refresh-unverified",reason,planBlocker);
+        if(s.desktopMouse && s.profile==ymcc::nativeForeground::Profile::Gpd && s.desktopMouse->reader.empty() &&
+           s.desktopReturnPlanRetryDue && planBlocker && !exitOwner && !s.nativeRefreshWriter && !s.cycleProcess &&
+           (std::string_view(planBlocker)=="return-inventory-incomplete" || std::string_view(planBlocker)=="return-no-admitted-target") &&
+           (s.desktopMouse->reconnect.load(std::memory_order_acquire)&NativeDesktopMouseRequest::kSourceDisconnected)){
+            auto expected=ReturnReconnect::None;
+            if(s.desktopMouse->returnReconnect.compare_exchange_strong(expected,ReturnReconnect::Waiting,std::memory_order_acq_rel))
+                nativeDesktopMouseOfferReturnReconnect(); // the source may already have republished during the plan read
+        }
+        return false;
     }
     msiNativeForegroundReceipt("restored",reason);msiNativeForegroundClearLeaseLocked();return true;
 }
@@ -2794,6 +3150,7 @@ static bool nativeDesktopMouseQueueLateLeafLocked(const NativeDesktopMouseReques
     auto& lease=g_msiNativeForegroundLease;
     const auto& target=leaf.source.deviceInstanceId;
     const auto current=[&]{return request.input.load(std::memory_order_acquire)==0 &&
+        (!lease.desktopRefreshProofDeadline || GetTickCount64()<lease.desktopRefreshProofDeadline) &&
         nativeDesktopMouseRequestCurrent(request) && nativeDesktopMouseRequestMatches(request) &&
         msiNativeForegroundLeaseCurrent() && !g_sleepPowerDispatch.pendingSuspend() &&
         notice==request.topologyNotice.load(std::memory_order_acquire) &&
@@ -2807,6 +3164,8 @@ static bool nativeDesktopMouseQueueLateLeafLocked(const NativeDesktopMouseReques
     lease.desktopLateLeafSpent=true;
     lease.desktopLateRefreshNotice=notice;
     if(!msiNativeForegroundDurableHide(leaf.source,{target},before) || !current())return false;
+    // Persistence can outlive the original port proof. Revalidate before marking a hide as issued.
+    if(!ymcc::msi::samePhysicalLocation(lease.locations,msiForegroundIsolationLocations(lease.root)) || !current())return false;
     if(!hidHideContainsPath(before.hidden,target)){
         if(!msiNativeForegroundBeforeHideDispatch(target))return false;
         const auto wide=U2W(target);
@@ -2906,13 +3265,21 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
     if(retryTopology && !expired() && lease.desktopRefreshProofRetries<3){
         // The helper is settled. Recheck on the existing lifecycle cadence
         // without replaying its refresh or trusting incomplete proof.
+        constexpr ULONGLONG proofWindowMs=1500,retrySpacingMs=180,finalBuiltinRetryMs=1100;
         const auto now=GetTickCount64();
-        if(!lease.desktopRefreshProofDeadline)lease.desktopRefreshProofDeadline=now+1500;
+        if(!lease.desktopRefreshProofDeadline)lease.desktopRefreshProofDeadline=now+proofWindowMs;
         ++lease.desktopRefreshProofRetries;
         // Keep the last observed generation, not a notice that invalidated it.
         // That notice can spend the existing one-shot early retry.
         lease.desktopRefreshProofNotice=notice;
-        g_desktopRefreshProofDue.store(std::min(lease.desktopRefreshProofDeadline,now+180),std::memory_order_release);
+        auto retryAt=now+retrySpacingMs;
+        // Leave time for a late Win5 re-enumeration without spending another read.
+        if(request->reader.empty() && lease.desktopRefreshProofRetries==3){
+            const auto end=std::min(lease.desktopRefreshProofDeadline,request->started+NativeDesktopMouseRequest::kStartupTimeoutMs);
+            constexpr auto completionMarginMs=proofWindowMs-finalBuiltinRetryMs;
+            if(end>completionMarginMs)retryAt=std::max(retryAt,end-completionMarginMs);
+        }
+        g_desktopRefreshProofDue.store(std::min(lease.desktopRefreshProofDeadline,retryAt),std::memory_order_release);
         if(lease.desktopRefreshProofRetries==1){
             try{msiNativeForegroundReceipt("desktop-refresh-proof-pending",failure);}catch(...){}
         }
@@ -2984,6 +3351,23 @@ static bool nativeDesktopMouseRetryMissingSourceLocked(const NativeDesktopMouseR
     return true;
 }
 
+// Called under the existing isolation worker locks; no device reads or JSON on repeats.
+static void msiNativeForegroundLogAdmission(const ymcc::msi::NativeForegroundFacts& f,
+        const ymcc::msi::admissionLog::OwnerFacts& o,uint64_t suspendSerial,
+        ymcc::msi::admissionLog::Gate gate) noexcept {
+    using namespace ymcc::msi::admissionLog;
+    static Transition transition;
+    if(!transition.observe(f.power,f.edge,suspendSerial,gate))return;
+    try{appendNativeLifecycleLog("native-foreground-admission",{{"schema",1},{"phase","worker-decision"},
+        {"edge",f.edge},{"isolationPower",f.power},{"suspendSerial",suspendSerial},{"reason",name(gate)},
+        {"scope","initial-worker-predicate-not-visibility-write-or-game-input-proof"},
+        {"uiOwned",f.uiOwned},{"observerActive",o.observerActive},{"nativeChoice",f.nativeChoice},
+        {"virtualEnabled",f.virtualEnabled},{"powerReady",f.powerReady},{"exitFence",f.exitFence},
+        {"borrowBusy",f.borrowBusy},{"hostPresent",o.hostPresent},{"journalActive",o.journalActive},
+        {"quarantined",o.quarantined},{"coldTargetReturnPending",o.coldTargetReturnPending},
+        {"nativeVisibilityReturnPending",o.nativeVisibilityReturnPending}});}catch(...){}
+}
+
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready=nullptr) {
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     if(msiColdReturnMaintainOwner("cold-native-work"))return;
@@ -2994,6 +3378,8 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     auto& s=g_msiNativeForegroundLease;
     if(s.coldReturnCycle)return; // only its original request may progress it
+    if(s.startupReturnDeadline){(void)msiNativeForegroundStartupReturnStepLocked();return;}
+    if(!s.active)nativeDesktopMouseAcknowledgeColdReturnLocked();
     if(!s.active && s.desktopMouse){
         // A consumed or withdrawn source fallback must not gate the new
         // visibility proof when both device refresh helpers finish quickly.
@@ -3004,16 +3390,22 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     }
     const auto suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     std::shared_ptr<const NativeDesktopMouseRequest> desktop;
-    auto facts=msiNativeForegroundFacts(&desktop);
-    if(!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision())return;
+    using namespace ymcc::msi::admissionLog;
+    OwnerFacts admission;
+    auto facts=msiNativeForegroundFacts(&desktop,&admission);
+    if(!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()){
+        msiNativeForegroundLogAdmission(facts,admission,suspendSerial,Gate::lightDecision);return;
+    }
     // VC-GPD-LIVE-HOST-NOT-COLD-20261111. Virtual/UI observations must not
     // manufacture native return duty. Do not use hostAbsent/MayEnter here:
     // it includes the very historical duty this cold observer must settle.
     if(!s.active && facts.nativeChoice && !facts.virtualEnabled && facts.uiOwned &&
         facts.powerReady && !facts.exitFence){
-        if(!inputHostNativeVisibilityColdReturnOrQueueLocked("native-ui-before-hide"))return;
+        if(!inputHostNativeVisibilityColdReturnOrQueueLocked("native-ui-before-hide")){
+            msiNativeForegroundLogAdmission(facts,admission,suspendSerial,Gate::coldVisibilityReturn);return;
+        }
         desktop.reset();
-        facts=msiNativeForegroundFacts(&desktop); // cold return may have settled history
+        facts=msiNativeForegroundFacts(&desktop,&admission); // cold return may have settled history
     }
     if(!s.postHideCycle && facts.nativeChoice && !facts.virtualEnabled && facts.uiOwned &&
         facts.powerReady && !facts.exitFence && msiNativeForegroundVirtualWorkHasPriority()){
@@ -3081,7 +3473,16 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         }
         return;
     }
-    if(!ymcc::msi::nativeForegroundMayEnter(facts))return;
+    const auto admissionGate=classify(facts,admission);
+    msiNativeForegroundLogAdmission(facts,admission,suspendSerial,admissionGate);
+    if(!ymcc::msi::nativeForegroundMayEnter(facts)){
+        // Public Ready can precede input recovery. Both ordinary foreground
+        // edges and cold mouse requests can use the unbound queue. Recheck a
+        // power-only refusal through the existing shared Ready continuation.
+        if(!facts.powerReady && ymcc::msi::nativeForegroundScopeCurrent(facts))
+            g_msiNativeForegroundWorkPowerDeferred.store(true,std::memory_order_release);
+        return;
+    }
     const auto sourceRescanUntil=std::exchange(s.sourceRescanUntil,0);
     using SameRootRecheck=MsiNativeForegroundLease::SameRootRecheck;
     const bool sourceRescanSameRoot=s.sourceBoundRecheck!=SameRootRecheck::None;
@@ -3171,7 +3572,12 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         msiNativeForegroundReceipt("deferred","replacement-source-location-changed");return;
     }
     s.locations=std::move(locations);
-    if(s.locations.empty()){g_msiNativeForegroundSourceRetryNeeded=true;msiNativeForegroundReceipt("deferred","physical-location-unresolved");return;}
+    if(s.locations.empty()){
+        g_msiNativeForegroundSourceRetryNeeded=true;
+        // Input can return before the exact USB root exposes its location.
+        if(s.desktopMouse)nativeDesktopMouseScheduleMissingSourceRetryLocked(*s.desktopMouse,GetTickCount64());
+        msiNativeForegroundReceipt("deferred","physical-location-unresolved");return;
+    }
     struct AdmissionGameSourceWatch {
         const MsiNativeForegroundLease& lease;
         bool armed;
@@ -3180,21 +3586,25 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         s.profile==ymcc::nativeForeground::Profile::Gpd)};
     if(gameSourceWatch.armed)msiNativeForegroundSetGameSourceWatchLocked(s.edge,&s.root);
     bool inventoryComplete=false;std::vector<HidHideInterfaceRecord> inventory;
+    const char* inventoryIncompleteStage=nullptr;
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     if(g_msiNativeForegroundTestIo.inventory){
         inventory=g_msiNativeForegroundTestIo.inventory(source);
         inventoryComplete=!g_msiNativeForegroundTestIo.inventoryComplete || g_msiNativeForegroundTestIo.inventoryComplete();
     }else
 #endif
-    inventory=hidHideBuildSourceInterfaceInventory(s.root,source.deviceInstanceId,&inventoryComplete);
+    inventory=hidHideBuildSourceInterfaceInventory(s.root,source.deviceInstanceId,&inventoryComplete,&inventoryIncompleteStage);
     if((s.profile==ymcc::nativeForeground::Profile::Rog || s.profile==ymcc::nativeForeground::Profile::Gpd || s.desktopMouse) && !inventoryComplete){
         g_msiNativeForegroundSourceRetryNeeded=true;
-        if(!s.desktopMouse && (s.nativeRootPortCycle || s.profile==ymcc::nativeForeground::Profile::Gpd) && !s.sourceRescanSpent){
+        // The route can be visible before its HID inventory settles. Share
+        // the empty-source/Raw Input retry budget and rerun all admission checks.
+        if(s.desktopMouse)nativeDesktopMouseScheduleMissingSourceRetryLocked(*s.desktopMouse,GetTickCount64());
+        else if((s.nativeRootPortCycle || s.profile==ymcc::nativeForeground::Profile::Gpd) && !s.sourceRescanSpent){
             s.sourceBoundRecheck=SameRootRecheck::HidInventory;
             g_msiNativeForegroundSourceSettleDue.store(msiNativeForegroundRetryTick()+kNativeForegroundSourceSettleDelayMs,
                 std::memory_order_release);
         }
-        msiNativeForegroundReceipt("deferred","game-interface-inventory-incomplete");return;
+        msiNativeForegroundReceipt("deferred","game-interface-inventory-incomplete",inventoryIncompleteStage);return;
     }
     auto targets=s.profile==ymcc::nativeForeground::Profile::Msi?hidHidePhysicalTargets(source):std::vector<std::string>{source.deviceInstanceId};
     bool mainCurrent=false,otherGameCurrent=false;
@@ -3220,7 +3630,11 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     };
     if(!xusb.complete){
         if(s.desktopMouse)g_msiNativeForegroundSourceRetryNeeded=true;
-        if(msiNativeForegroundXusbInventoryMaySettle(xusb))scheduleXusbRecheck();
+        if(msiNativeForegroundXusbInventoryMaySettle(xusb)){
+            if(!s.desktopMouse)scheduleXusbRecheck();
+            else if(mainCurrent && targets.size()<=16)
+                nativeDesktopMouseScheduleMissingSourceRetryLocked(*s.desktopMouse,GetTickCount64());
+        }
         msiNativeForegroundReceipt("deferred",xusb.reason.c_str());return;
     }
     s.xusbTargets.clear();
@@ -3237,7 +3651,11 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(s.desktopMouse && s.xusbTargets.size()!=1){
         // A missing interface can settle on the existing exact-source retry;
         // an ambiguous complete inventory cannot spend that retry.
-        if(s.xusbTargets.empty())g_msiNativeForegroundSourceRetryNeeded=true;
+        if(s.xusbTargets.empty()){
+            g_msiNativeForegroundSourceRetryNeeded=true;
+            if(xusb.interfaces.empty() && mainCurrent && targets.size()<=16)
+                nativeDesktopMouseScheduleMissingSourceRetryLocked(*s.desktopMouse,GetTickCount64());
+        }
         msiNativeForegroundReceipt("deferred","desktop-xusb-target-not-unique");return;
     }
     // A child-only restart does not take the helper's GPD USB port-cycle path.
@@ -3349,11 +3767,22 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(!msiNativeForegroundDurableHide(source,targets,s.before)){
         msiNativeForegroundReceipt("deferred","durable-native-hide-not-admitted");return;
     }
-    const bool expiredAfterReservation=proofExpired();
-    if(expiredAfterReservation || !msiNativeForegroundLeaseCurrent()){
+    bool expiredAfterReservation=proofExpired();
+    bool ownerCurrent=!expiredAfterReservation && msiNativeForegroundLeaseCurrent();
+    bool locationChanged=false;
+    if(proofDeadline && ownerCurrent){
+        // Reservation may have outlived this location proof. Validate the same
+        // root once more before the first write, then recheck the time and owner.
+        locationChanged=!ymcc::msi::samePhysicalLocation(s.locations,msiForegroundIsolationLocations(s.root));
+        expiredAfterReservation=proofExpired();
+        ownerCurrent=!expiredAfterReservation && msiNativeForegroundLeaseCurrent();
+    }
+    if(!ownerCurrent || locationChanged){
         if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked(expiredAfterReservation?
-            "native-recheck-expired-after-reservation":"native-owner-retired-after-reservation",false,NativeDesktopReturn::OwnerRetired);
-        else if(expiredAfterReservation)msiNativeForegroundReceipt("deferred","visibility-recheck-expired");
+            "native-recheck-expired-after-reservation":locationChanged?"visibility-recheck-location-changed":
+            "native-owner-retired-after-reservation",false,NativeDesktopReturn::OwnerRetired);
+        else if(expiredAfterReservation || locationChanged)msiNativeForegroundReceipt("deferred",
+            expiredAfterReservation?"visibility-recheck-expired":"visibility-recheck-location-changed");
         return;
     }
     if(s.desktopMouse && !nativeDesktopMouseBeginVisibilityLocked(*s.desktopMouse)){
@@ -3529,13 +3958,17 @@ static bool msiNativeForegroundBeforeVirtualWork(const std::string& reason) {
 static void msiNativeForegroundMaintainConfigReturn() {
     const auto nextDue=g_nativeForegroundReturnRetryDue.load(std::memory_order_acquire);
     if(!nextDue || msiNativeForegroundRetryTick()<nextDue)return;
-    if(!msiNativeForegroundConfigReturnPowerAllowsRetry())return;
     std::unique_lock<InputHostMutex> hostLock(g_inputHostMx,std::try_to_lock);
     if(!hostLock.owns_lock())return;
     std::unique_lock leaseLock(g_msiNativeForegroundMx,std::try_to_lock);
-    if(!leaseLock.owns_lock() || !msiNativeForegroundConfigReturnPowerAllowsRetry())return;
+    if(!leaseLock.owns_lock())return;
     auto& s=g_msiNativeForegroundLease;
     const auto due=g_nativeForegroundReturnRetryDue.load(std::memory_order_relaxed);
+    if(s.startupReturnDeadline && due && msiNativeForegroundRetryTick()>=due){
+        g_nativeForegroundReturnRetryDue.store(0,std::memory_order_release);
+        (void)msiNativeForegroundStartupReturnStepLocked();return;
+    }
+    if(!msiNativeForegroundConfigReturnPowerAllowsRetry())return;
     if(!due || !msiNativeForegroundConfigReturnRetryEligible(s) || !s.returnRetryStarted ||
         (!s.desktopMouse && !g_inputReady.load(std::memory_order_acquire)))return;
     const auto now=msiNativeForegroundRetryTick();
@@ -3550,17 +3983,22 @@ static void msiNativeForegroundMaintainConfigReturn() {
         return;
     }
     ++s.returnRetryAttempts;
-    // Only continue the existing return; never dispatch the generic acquire path here.
+    // The successor may already have spent its queue turn waiting on this
+    // return. Bind it before the return's I/O; never adopt a later edge here.
+    MsiNativeForegroundReadyWork successor{};
+    successor.edge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
+    const bool offer=!old && successor.edge!=s.attemptedEdge &&
+        g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire) &&
+        captureSharedPowerLifecycle(successor.power);
     (void)msiNativeForegroundRestoreLocked(old?"desktop-config-return-retry":"configuration-return-retry");
     if(s.active && !s.configurationReturned && s.returnRetryAttempts>=kNativeForegroundReturnRetryMaxAttempts)
         msiNativeForegroundReceipt(exhausted,"configuration-still-unverified");
-    if(old && !s.active){
-        // Reoffer only a distinct request already authorized by the provider.
-        const auto next=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-        if(next && next!=old && next->input.load(std::memory_order_acquire)==0 &&
-            nativeDesktopMouseRequestMatches(*next) && nativeDesktopMouseRequestCurrent(*next))
-            msiNativeForegroundQueue();
-    }
+    if(!offer || s.active || !msiNativeForegroundConfigReturnPowerAllowsRetry() ||
+        !msiNativeForegroundReadyWorkCurrent(successor))return;
+    std::shared_ptr<const NativeDesktopMouseRequest> desktop;
+    const auto facts=msiNativeForegroundFacts(&desktop);
+    if(!desktop && facts.edge==successor.edge && facts.power==successor.power.generation &&
+        ymcc::msi::nativeForegroundMayEnter(facts))msiNativeForegroundQueue(&successor);
 }
 static void nativeDesktopMouseWakeRefreshProof() {
     auto due=g_desktopRefreshProofDue.load(std::memory_order_acquire);
@@ -3607,6 +4045,7 @@ static void msiNativeForegroundMaintenance() {
         if(captureSharedPowerLifecycle(power))msiNativeForegroundContinueDeferredReady(power);
     }
     msiNativeForegroundMaintainConfigReturn();
+    msiNativeForegroundMaintainParkedStartupReturn();
     nativeDesktopMouseWakeRefreshProof();
     const auto sourceSettleDue=g_msiNativeForegroundSourceSettleDue.load(std::memory_order_acquire);
     if(sourceSettleDue && msiNativeForegroundRetryTick()>=sourceSettleDue){
@@ -3614,27 +4053,32 @@ static void msiNativeForegroundMaintenance() {
         if(hostLock.owns_lock()){
             std::unique_lock leaseLock(g_msiNativeForegroundMx,std::try_to_lock);
             if(leaseLock.owns_lock() && g_msiNativeForegroundSourceSettleDue.load(std::memory_order_relaxed)==sourceSettleDue){
-                g_msiNativeForegroundSourceSettleDue.store(0,std::memory_order_release);
                 auto& lease=g_msiNativeForegroundLease;
                 using SameRootRecheck=MsiNativeForegroundLease::SameRootRecheck;
                 const auto settle=lease.sourceBoundRecheck;
                 std::shared_ptr<const NativeDesktopMouseRequest> desktop;
                 const auto facts=msiNativeForegroundFacts(&desktop);
-                const bool chained=settle==SameRootRecheck::XusbAfterHidInventory;
+                // The chained deadline belongs only to admission, not a late interface on the active lease.
+                const bool chained=!lease.active && settle==SameRootRecheck::XusbAfterHidInventory;
                 const auto retryUntil=chained?lease.sourceChainedDeadline:sourceSettleDue+kNativeForegroundSourceRescanWindowMs;
+                const bool retryCurrent=msiNativeForegroundRetryTick()<retryUntil &&
+                    !lease.active && !lease.desktopMouse && !desktop && !lease.nativeVisibilitySession &&
+                    (!lease.sourceRescanSpent || chained) && !g_msiNativeForegroundCyclePending &&
+                    (g_msiNativeForegroundSourceRetryNeeded || settle==SameRootRecheck::VisibilityRead) && g_msiNativeForegroundDesiredUi &&
+                    !g_sleepPowerDispatch.pendingSuspend() && ymcc::msi::nativeForegroundScopeCurrent(facts) &&
+                    lease.profile==nativeForegroundProfile() && lease.attemptedEdge==facts.edge &&
+                    lease.power==facts.power && lease.suspendSerial==g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
+                // A timed, exact-root retry can wait for readiness only inside
+                // its original window. Do not reschedule or renew the attempt.
+                if(!retryCurrent || facts.powerReady || settle==SameRootRecheck::None)
+                    g_msiNativeForegroundSourceSettleDue.store(0,std::memory_order_release);
                 if(lease.active && lease.gameSourceRecheck){
                     if(msiNativeForegroundRetryTick()<retryUntil && !lease.restorePending && !lease.configurationReturned &&
                         !g_sleepPowerDispatch.pendingSuspend() && msiNativeForegroundLeaseCurrent()){
                         lease.gameSourceRecheckUntil=retryUntil;
                         msiNativeForegroundQueue();
                     }else lease.gameSourceRecheck.reset();
-                }else if(msiNativeForegroundRetryTick()<retryUntil &&
-                    !lease.active && !lease.desktopMouse && !desktop && !lease.nativeVisibilitySession &&
-                    (!lease.sourceRescanSpent || chained) && !g_msiNativeForegroundCyclePending &&
-                    (g_msiNativeForegroundSourceRetryNeeded || settle==SameRootRecheck::VisibilityRead) && g_msiNativeForegroundDesiredUi &&
-                    !g_sleepPowerDispatch.pendingSuspend() && ymcc::msi::nativeForegroundMayEnter(facts) &&
-                    lease.profile==nativeForegroundProfile() && lease.attemptedEdge==facts.edge &&
-                    lease.power==facts.power && lease.suspendSerial==g_sharedPowerSuspendSerial.load(std::memory_order_acquire)){
+                }else if(retryCurrent && facts.powerReady){
                     lease.sourceRescanUntil=retryUntil;
                     msiNativeForegroundQueue();
                     if(settle!=SameRootRecheck::None){try{msiNativeForegroundReceipt("source-recheck-queued",

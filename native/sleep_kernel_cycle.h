@@ -113,7 +113,8 @@ public:
     }
     KernelWakeRecord result(std::uint64_t now) const noexcept {
         if(!matched_||cycleAmbiguous_||latestAmbiguous_||!latest_.at||latest_.at>now||now-latest_.at>60000ULL*10000)return {};
-        if(latest_.id==107&&(latest_.target==4||latest_.target==5))return latest_;
+        // A scoped 107 with unknown mode is cancellation evidence only.
+        if(latest_.id==107&&(latest_.target==-1||latest_.target==4||latest_.target==5))return latest_;
         if(latest_.id==507&&latest_.completed&&
            sameKnownKernelId(entryIdentity_.boot,latest_.identity.boot)&&
            sameKnownKernelId(entryIdentity_.scenarioV2,latest_.identity.scenarioV2))return latest_;
@@ -171,7 +172,8 @@ private:
     Samples entries_{},exits_{},completedExits_{},continuingExits_{};
     KernelCycleSample controlSuspendEntry_{};
     std::atomic<std::uint64_t> controlSuspendEntryAt_{0};
-    KernelCycleSample latestExit_{},latestUnclassifiedExit_{};
+    std::uint64_t cancellationReadyVetoEntryAt_=0;
+    KernelCycleSample latestExit_{},latestUnclassifiedExit_{},latestUnclassifiedClassicResume_{};
     ScreenOffExit pendingScreenOffExit_{};
     Samples idleDisplayExits_{},pendingIdleDisplayExits_{}; // Negative evidence only, not a wake lineage.
     std::uint64_t lastLongScreenOffReported_=0,lastBriefSleepScreenOffReported_=0,unknownBoundaryGeneration_=0;
@@ -195,10 +197,23 @@ private:
 public:
     struct Latest { KernelCycleSample entry,exit; };
     Latest latest() const noexcept {std::lock_guard lock(mutex_);return {entries_.front(),latestExit_};}
-    bool unclassifiedExitSupersedes(std::uint64_t origin,std::uint64_t classifiedAt) const noexcept {
+    void recordUnclassifiedClassicResume(KernelCycleSample sample) noexcept {
+        if(!sample.at||!sample.generation)return;
         std::lock_guard lock(mutex_);
-        return origin&&latestUnclassifiedExit_.at>=origin&&
-            latestUnclassifiedExit_.at>=(classifiedAt?classifiedAt:latestExit_.at);
+        if(newer(sample,latestUnclassifiedClassicResume_))latestUnclassifiedClassicResume_=sample;
+    }
+    bool unclassifiedClassicResumeAfter(std::uint64_t origin,std::uint64_t generation) const noexcept {
+        std::lock_guard lock(mutex_);
+        return origin&&generation&&latestUnclassifiedClassicResume_.generation==generation&&
+            latestUnclassifiedClassicResume_.at>origin;
+    }
+    bool unclassifiedExitSupersedes(std::uint64_t origin,std::uint64_t classifiedAt,std::uint64_t generation) const noexcept {
+        std::lock_guard lock(mutex_);
+        if(!origin)return false;
+        const auto cutoff=classifiedAt?classifiedAt:latestExit_.at;
+        return (latestUnclassifiedExit_.at>=origin&&latestUnclassifiedExit_.at>=cutoff)||
+            (generation&&latestUnclassifiedClassicResume_.generation==generation&&
+             latestUnclassifiedClassicResume_.at>origin&&latestUnclassifiedClassicResume_.at>=cutoff);
     }
     bool controlSuspendEntryCurrent(std::uint64_t generation,std::uint64_t originalAt) const noexcept {
         std::lock_guard lock(mutex_);
@@ -207,12 +222,17 @@ public:
     std::uint64_t latestControlSuspendEntryAt() const noexcept {
         return controlSuspendEntryAt_.load(std::memory_order_acquire);
     }
+    std::uint64_t latestCancellationReadyVetoEntryAt() const noexcept {
+        std::lock_guard lock(mutex_);
+        return cancellationReadyVetoEntryAt_;
+    }
     void reset() noexcept {
-        std::lock_guard lock(mutex_);entries_={};exits_={};completedExits_={};continuingExits_={};latestExit_={};latestUnclassifiedExit_={};
+        std::lock_guard lock(mutex_);entries_={};exits_={};completedExits_={};continuingExits_={};latestExit_={};latestUnclassifiedExit_={};latestUnclassifiedClassicResume_={};
         lastLongScreenOffReported_=lastBriefSleepScreenOffReported_=unknownBoundaryGeneration_=0;
         pendingScreenOffExit_={};idleDisplayExits_={};pendingIdleDisplayExits_={};
         controlSuspendEntry_={};
         controlSuspendEntryAt_.store(0,std::memory_order_release);
+        cancellationReadyVetoEntryAt_=0;
     }
     void record(int id,KernelCycleSample sample) noexcept {
         if((id!=506&&id!=507&&id!=107)||!sample.generation)return;
@@ -220,6 +240,9 @@ public:
         if(!sample.at){if(sample.generation>unknownBoundaryGeneration_)unknownBoundaryGeneration_=sample.generation;return;}
         if(id==506){
             insert(entries_,sample);
+            // Unlike Fan admission, unknown reasons also veto Ready renewal.
+            if(!isKernelDisplayIdleEntry(sample.reason)&&sample.at>cancellationReadyVetoEntryAt_)
+                cancellationReadyVetoEntryAt_=sample.at;
             if(kernelEntryMayRevokeControl(sample.reason)&&newer(sample,controlSuspendEntry_)){
                 controlSuspendEntry_=sample;
                 controlSuspendEntryAt_.store(sample.at,std::memory_order_release);
@@ -495,8 +518,16 @@ public:
         std::lock_guard lock(mutex_);
         for(const auto* samples:{&completedExits_,&continuingExits_})for(const auto& exit:*samples){
             if(!exit.sessionUs||exit.generation>generation||generation-exit.generation>1)continue;
+            bool skippedSuccessor=false;
             for(const auto& entry:entries_){
                 if(entry.at>exit.at)continue;
+                // A continuing brief segment can close at the exact instant its successor opens.
+                // Its accounting can veto a retry of the predecessor, never prove the successor.
+                if(!skippedSuccessor&&entry.at==exit.at&&exit.continuing&&
+                   exit.reason==briefSleepSegmentReason&&entry.reason==exit.reason&&entry.generation==exit.generation){
+                    skippedSuccessor=true;
+                    continue;
+                }
                 // Even an entry from another generation is a barrier. Never
                 // search past it for a numerically convenient duration match.
                 if(entry.at==original&&entry.reason>=0&&entry.generation<=exit.generation&&generation-entry.generation<=1&&

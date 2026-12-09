@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Offline actual-source resume/diagnostic bridge regression (Python stdlib only).
 
-Usage: python tools/msi_visibility_resume_generation_selftest.py --output-root DIR
-Writes DIR/RESULT.json and a unique owned run directory. Exit 0 means positive
+Usage: python tools/msi_visibility_resume_generation_selftest.py [--output-root DIR]
+Default runs are temporary. An explicit output root retains DIR/RESULT.json
+and a unique owned run directory. Exit 0 means positive
 checks passed AND deleting only the new production hook failed the designated
 Ready-without-Suspend assertion. Exit 2 means the production hook is not present.
 No installed YMCC, observer, Steam, sleep, controller or fan API is executed.
@@ -22,7 +23,9 @@ import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_OUT = Path(r"G:\YeManCC-Work\Build\Validation\VC-OBSERVER-WAKE-WIRING-20261022\resume-generation")
+sys.path.insert(0, str(REPO / "tools"))
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
 REFERENCE_MAIN_SHA = "e39be3eef7e7e2355482f4ed527dd56abf07f5776ac30d2507467ca190fc46ce"
 TARGET_CHECK = "ready-without-suspend:ready-arms-resolved-generation"
 HOOK = "msiVisibilityObserverNoteResume(generation);"
@@ -108,7 +111,8 @@ def extract_inputs(raw: dict[str, bytes]) -> tuple[dict[str, bytes], dict]:
                   "ipc_emit msiVisibilityObserverNoteResume active call catch clearPowerResumeReady "
                   "consume deliverS4 observedSleepBoundarySequence radialInputIsolationInvalidate readPowerResumeReady "
                   "revokeSharedPowerMirrors s4Current sgCompleteSharedWakeClassification sgResumeClassificationHeld "
-                  "sgSleepTimeoutObservationHeld shutdown wakeBoundaryMatches activeResumeReceiptTick".split())
+                  "sgSleepTimeoutObservationHeld shutdown wakeBoundaryMatches activeResumeReceiptTick "
+                  "sgKernelPowerWakePredatesLatestEntry".split())
     actual_calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", masked))
     if actual_calls - allowed:
         raise RuntimeError("Unreviewed resume dependency: " + repr(sorted(actual_calls - allowed)))
@@ -298,6 +302,13 @@ static void sgQueueWork(SgWork work,ULONGLONG generation,ULONGLONG=0,const SgWor
 static bool sgResumeClassificationHeld(ULONGLONG) { return false; }
 static void sgCompleteSharedWakeClassification(ULONGLONG) {}
 static bool sgSleepTimeoutObservationHeld(ULONGLONG) { return false; }
+// Model the journal port without reading Windows events.
+static ULONGLONG fakeLatestEntry=0;
+static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG at,ULONGLONG* later) {
+    if(!at||at>=fakeLatestEntry)return false;
+    if(later)*later=fakeLatestEntry;
+    return true;
+}
 // The MSI fixture's fake Ready commit owns the receipt, not the observer.
 struct FakeReadyReceipt { ULONGLONG ticket=0; };
 static ULONGLONG fakeReadySerial=0;
@@ -319,7 +330,7 @@ static void gamepadResetNativeState(bool all) { record("gamepad-reset-stub",0,fi
 #include "actual_resume.inc"
 
 static void reset(const char* name,PowerLifecycle phase,ULONGLONG generation,ULONGLONG tick) {
-    scenario=name;fakeNow=tick;queued.clear();effects.clear();noteOrigin="resolved-hook";
+    scenario=name;fakeNow=tick;fakeLatestEntry=0;queued.clear();effects.clear();noteOrigin="resolved-hook";
     g_msiVisibilityWakePolicy.restore(State{});g_msiVisibilityWakePending=0;
     g_powerGeneration=generation;g_resumeReadyGeneration=0;g_powerLifecycle=phase;
     g_sensorSuspendCallbackActive=true;g_inputReady=(phase==PowerLifecycle::Ready);
@@ -463,6 +474,14 @@ static void kernelWithoutPbt(bool startsReady) {
     check(armed.pending&&armed.pendingGeneration==expected&&armed.armedTick==40100&&armed.wakeAttempts==1,"kernel-ready-arms-without-pbt");
     queryWasReleased();
 }
+static void kernelSupersededByEntry() {
+    reset("kernel-s4-superseded-by-entry",PowerLifecycle::Suspended,650,41000);
+    fakeLatestEntry=fakeNow+1;
+    kernelS4Call();
+    check(queued.empty()&&count("note-resume-resolved-hook")==0,"superseded-kernel-wake-does-not-observe-or-queue");
+    check(currentPowerGeneration()==650&&g_powerLifecycle.load()==PowerLifecycle::Suspended,
+        "superseded-kernel-wake-keeps-suspended-generation");
+}
 static void ineligibleDiagnostic() {
     reset("diagnostic-ineligible",PowerLifecycle::Ready,700,50000);fixtureEligible=false;
     earlyReceipt();handlePowerResumeNotification(SgWork::WakeAutomatic,"resume_auto");
@@ -478,7 +497,7 @@ int main(int argc,char** argv) {
     if(!regressionOnly) {
         normalSuspended();duplicateResume();retryRejected(SgWork::WakeAutomatic,true);
         retryRejected(SgWork::WakeHibernate,false);explicitRetryCancellation();
-        kernelWithoutPbt(false);kernelWithoutPbt(true);ineligibleDiagnostic();
+        kernelWithoutPbt(false);kernelWithoutPbt(true);kernelSupersededByEntry();ineligibleDiagnostic();
     }
     std::cout<<"{\"type\":\"summary\",\"checks\":"<<checks<<",\"failures\":"<<failures
         <<",\"observerProcessesCreated\":0,\"realHardwareOperations\":0,\"realSleepOperations\":0}\n";
@@ -496,7 +515,8 @@ def short_environment(run: Path) -> dict[str, str]:
     scratch = run / "owned-temp"
     scratch.mkdir()
     env.update(PATH=os.pathsep.join(map(str, (system / "System32", system))),
-               TEMP=str(scratch), TMP=str(scratch), VSLANG="1033", VSCMD_SKIP_SENDTELEMETRY="1")
+               VSLANG="1033", VSCMD_SKIP_SENDTELEMETRY="1")
+    bind_output_environment(scratch, env)
     return env
 
 
@@ -535,6 +555,7 @@ def toolchain(run: Path, override: Path | None) -> tuple[dict[str, str], dict]:
     libraries = [str(kit / "Lib" / sdk.name / part / "x64") for part in ("ucrt", "um")]
     built_env["INCLUDE"] = ";".join(includes + [built_env.get("INCLUDE", "")])
     built_env["LIB"] = ";".join(libraries + [built_env.get("LIB", "")])
+    bind_output_environment(run / "owned-temp", built_env)
     compiler = shutil.which("cl.exe", path=built_env.get("PATH", ""))
     dumpbin = shutil.which("dumpbin.exe", path=built_env.get("PATH", ""))
     if not compiler or not dumpbin:
@@ -598,13 +619,20 @@ def run_fixture(folder: Path, pieces: dict[str, bytes], env: dict[str, str], tc:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--output-root", help="Retain results in this workspace directory")
     parser.add_argument("--vcvars64", type=Path, help="Optional local vcvars64.bat override")
     args = parser.parse_args()
-    output = args.output_root.resolve()
-    if output == REPO or REPO in output.parents or output == Path(output.anchor):
+    if args.output_root is None:
+        with fixture_temporary_directory(REPO, prefix="ymcc-msi-wake-") as folder:
+            return run_checks(Path(folder), args.vcvars64, retain=False)
+    output = checked_output(parser, project_workspace(REPO), args.output_root)
+    if output.is_relative_to(REPO):
         parser.error("--output-root must be an evidence directory outside the source repository")
     output.mkdir(parents=True, exist_ok=True)
+    return run_checks(output, args.vcvars64, retain=True)
+
+
+def run_checks(output: Path, vcvars64: Path | None, *, retain: bool) -> int:
     run = Path(tempfile.mkdtemp(prefix="run-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=output))
     result = {"schemaVersion": 1, "pass": False, "status": "FAIL", "checks": 0, "outputRoot": str(output),
               "run": str(run), "runner": str(Path(__file__).resolve()),
@@ -647,7 +675,7 @@ def main() -> int:
             if changes:
                 raise RuntimeError("Bound actual source drift at " + stage + ": " + repr(changes))
 
-        env, tc = toolchain(run, args.vcvars64)
+        env, tc = toolchain(run, vcvars64)
         result["toolchain"] = tc
         verify("before-positive-build")
         result["positive"] = run_fixture(run / "positive", pieces, env, tc, False)
@@ -718,7 +746,8 @@ def main() -> int:
         result["finishedAt"] = dt.datetime.now().astimezone().isoformat()
         save_json(run / "RESULT.json", result)
         save_json(output / "RESULT.json", result)
-    print(f"{result['status']} checks={result['checks']} RESULT={output / 'RESULT.json'}")
+    print(f"{result['status']} checks={result['checks']}" +
+          (f" RESULT={output / 'RESULT.json'}" if retain else " (temporary run)"))
     if "error" in result:
         print(result["error"], file=sys.stderr)
     return 0 if result["pass"] else 2 if result["status"] == "WAITING_FOR_PRODUCTION_HOOK" else 1

@@ -2,7 +2,7 @@ import { FRAME_RATE_CEILINGS } from './frameRateModel';
 import { observeTdpCapability } from '../bug-report/client';
 import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { onUiVisibilityChange } from './uiLifecycle';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { registerScheduledTask } from '../scheduler';
 import { TdpRaplUnrepresentableError, TdpRequestSupersededError } from '../robust/repairModel';
 import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } from './pcieLinkSavings';
@@ -14,7 +14,7 @@ import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } fr
 // 程序控制配置由本桥统一记录，TDP/FPS 的用户值不再依赖 PowerControl 下的 txt。
 // 通用任务旧路径仍看是否存在；两个 SYSTEM 登录任务由 Native 核对固定定义。
 import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type RtssReloadResult, type HibernateState, type PowerLifecycleState } from './api';
-import { invoke, on } from './ipc';
+import { invoke, on, isNativeRuntime } from './ipc';
 import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from './controllerShortcutRules';
 import { readRtssSharedFlags, RTSS_OSD_VISIBLE, rtssIniValue, setRtssIniValue } from './rtssOverlay';
 import { getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState, readSettingsSection, saveSettingsSection, setSettingsDirectory, updateSettings, loadSettings, cachedSleepPowerPlanOptimizationEnabled } from './settingsRepository';
@@ -523,31 +523,13 @@ function taskPathCandidates(name: string): string[] {
 function taskFilePath(path: string): string {
   return `${TASK_FILE_ROOT}\\${path}`;
 }
-async function readExactTaskDefinition(path: string, label: string): Promise<boolean> {
-  const qualified = path.startsWith('\\') ? path : `\\${path}`;
-  const lastSlash = qualified.lastIndexOf('\\');
-  const folder = qualified.slice(0, lastSlash + 1).replace(/'/g, "''");
-  const name = qualified.slice(lastSlash + 1).replace(/'/g, "''");
-  const command = `$p='${folder}'; $n='${name}'; ` +
-    `try { $tasks=@(Get-ScheduledTask -TaskPath $p -ErrorAction Stop) } ` +
-    `catch { if($_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskPath,Get-ScheduledTask'){ throw }; $tasks=@() }; ` +
-    `$present=@($tasks | Where-Object {$_.TaskPath -ieq $p -and $_.TaskName -ieq $n}).Count -gt 0; ` +
-    `ConvertTo-Json -Compress -InputObject $present`;
-  const unknown = () => new Error(`无法确认${label}开机任务状态，请刷新后重试`);
-  let response;
-  try { response = await shell.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command]); }
-  catch { throw unknown(); }
-  const value = typeof response?.stdout === 'string' ? response.stdout.trim() : '';
-  if (response?.exitCode !== 0 || (value !== 'true' && value !== 'false')) throw unknown();
-  return value === 'true';
-}
 function systemLogonTaskKind(name: string): 'desktop' | 'memory' | 'energy-star' | undefined {
   return name === DESKTOP_MODE_BOOT_TASK ? 'desktop' : name === MEMORY_CLEANUP_BOOT_TASK ? 'memory' :
     name === '节能-能源之星' ? 'energy-star' : undefined;
 }
 type SystemLogonSlot = { definition: 'unknown' | 'missing' | 'foreign' | 'legacy' | 'coordinated'; taskEnabled: boolean; triggerEnabled: boolean };
-async function readOwnedSystemLogonSlots(task: 'desktop' | 'memory' | 'energy-star'): Promise<[boolean, boolean]> {
-  const value = await invoke<{ canonical: SystemLogonSlot; root: SystemLogonSlot }>('bootTask.systemLogonState', { task });
+async function readOwnedSystemLogonSlots(task: 'desktop' | 'memory' | 'energy-star', power?: TaskReadPower): Promise<[boolean, boolean]> {
+  const value = await readScheduledTaskState<{ canonical: SystemLogonSlot; root: SystemLogonSlot }>('bootTask.systemLogonState', { task }, power);
   const present = (slot: SystemLogonSlot | undefined): boolean => {
     if (!slot || typeof slot.taskEnabled !== 'boolean' || typeof slot.triggerEnabled !== 'boolean')
       throw new Error('无法确认登录任务定义');
@@ -560,13 +542,19 @@ async function readOwnedSystemLogonSlots(task: 'desktop' | 'memory' | 'energy-st
   };
   return [present(value?.canonical), present(value?.root)];
 }
-async function taskDefinedAtPath(path: string): Promise<boolean> {
+async function taskDefinedAtPath(path: string, power?: TaskReadPower): Promise<boolean> {
   for (const [task, name] of [['desktop', DESKTOP_MODE_BOOT_TASK], ['memory', MEMORY_CLEANUP_BOOT_TASK], ['energy-star', '节能-能源之星']] as const) {
     const slot = taskPathCandidates(name).indexOf(path);
-    if (slot >= 0) return (await readOwnedSystemLogonSlots(task))[slot];
+    if (slot >= 0) return (await readOwnedSystemLogonSlots(task, power))[slot];
   }
-  if (taskPathCandidates(BOOT_CONTROL_CENTER_TASK).includes(path)) return readExactTaskDefinition(path, '控制中心');
-  if (taskPathCandidates('Xbox大屏游戏模式').includes(path)) return readExactTaskDefinition(path, '旧版 Xbox ');
+  const controlCenterSlot = taskPathCandidates(BOOT_CONTROL_CENTER_TASK).indexOf(path);
+  if (controlCenterSlot >= 0) {
+    const result = (await readControlCenterSlots(power))[controlCenterSlot];
+    if (result === null) throw unconfirmedControlCenter();
+    return result;
+  }
+  const xboxSlot = taskPathCandidates('Xbox大屏游戏模式').indexOf(path);
+  if (xboxSlot >= 0) return (await readLegacyXboxTask(xboxSlot === 0 ? 'canonical' : 'root', false, power)).exists;
   try {
     const r = await shell.run('schtasks', ['/Query', '/TN', path, '/FO', 'CSV', '/V']);
     if (r.exitCode === 0) return true;
@@ -575,14 +563,15 @@ async function taskDefinedAtPath(path: string): Promise<boolean> {
   }
   try { return await fs.exists(taskFilePath(path)); } catch { return false; }
 }
-async function taskExistsAtPath(path: string): Promise<boolean> {
-  return taskDefinedAtPath(path);
+async function taskExistsAtPath(path: string, power?: TaskReadPower): Promise<boolean> {
+  return taskDefinedAtPath(path, power);
 }
-export async function taskExists(name: string): Promise<boolean> {
+export async function taskExists(name: string, power?: TaskReadPower): Promise<boolean> {
   const system = systemLogonTaskKind(name);
-  if (system) return (await readOwnedSystemLogonSlots(system)).some(Boolean);
+  if (system) return (await readOwnedSystemLogonSlots(system, power)).some(Boolean);
+  if (name === BOOT_CONTROL_CENTER_TASK) return readBootMirrorState(power);
   for (const path of taskPathCandidates(name)) {
-    if (await taskExistsAtPath(path)) return true;
+    if (await taskExistsAtPath(path, power)) return true;
   }
   return false;
 }
@@ -590,6 +579,10 @@ export async function deleteTask(name: string, beforeDelete?: () => Promise<unkn
   power = captureTaskBatchPower(), expectedPowerPublicationRevision?: number,
   verifyDefinition?: (path: string) => Promise<void>): Promise<boolean> {
   power = bindScheduledTaskPower(power, expectedPowerPublicationRevision);
+  if (name === 'Xbox大屏游戏模式') {
+    await retireLegacyGamingTask(beforeDelete, power);
+    return true;
+  }
   if (isRtssBootTaskName(name)) {
     await queueRtssBootTaskWrite(() => removeOwnedRtssBootTasks(power, beforeDelete, verifyDefinition));
     return true;
@@ -598,13 +591,13 @@ export async function deleteTask(name: string, beforeDelete?: () => Promise<unkn
   let failed = false;
   for (const path of taskPathCandidates(name)) {
     power.check();
-    if (!(await taskDefinedAtPath(path))) continue;
+    if (!(await taskDefinedAtPath(path, power))) continue;
     if (beforeDelete) await beforeDelete();
     await power.confirm();
     if (verifyDefinition) await verifyDefinition(path);
     // Re-read both fixed slots after the caller's async pre-delete work.
     // A newly foreign task must not reach the generic delete command.
-    if (systemLogonTaskKind(name) && !(await taskDefinedAtPath(path))) continue;
+    if (systemLogonTaskKind(name) && !(await taskDefinedAtPath(path, power))) continue;
     power.check();
     try {
       const r = await shell.run('schtasks', ['/Delete', '/TN', path, '/F'], 10000, undefined, admission);
@@ -617,7 +610,7 @@ export async function deleteTask(name: string, beforeDelete?: () => Promise<unkn
   await power.confirm();
   if (failed) return false;
   for (const path of taskPathCandidates(name)) {
-    if (await taskDefinedAtPath(path)) return false;
+    if (await taskDefinedAtPath(path, power)) return false;
   }
   await power.confirm();
   return true;
@@ -646,8 +639,12 @@ export async function createTask(name: string, powerScope: SharedPowerWriteScope
   }
   const args = ['/Create', '/TN', taskPath(name), '/XML', xml];
   const system = systemLogonTaskKind(name);
+  const scopedReadback = !!system || name === BOOT_CONTROL_CENTER_TASK;
+  if (scopedReadback && !options?.check) throw new Error('登录任务缺少原电源许可');
+  const readPower = scopedReadback && options ? { powerScope, publicationRevision: options.publicationRevision,
+    check: options.check } : undefined;
   if (system) {
-    const present = (await readOwnedSystemLogonSlots(system)).some(Boolean);
+    const present = (await readOwnedSystemLogonSlots(system, readPower)).some(Boolean);
     options?.check();
     // No force-overwrite for fixed logon tasks: a read is not an atomic ownership check.
     // An owned legacy registration already satisfies this presence-based operation.
@@ -659,7 +656,7 @@ export async function createTask(name: string, powerScope: SharedPowerWriteScope
   const r = await shell.run('schtasks', args, 10000, undefined, taskShellAdmission(powerScope, options?.publicationRevision));
   options?.check();
   if (r.exitCode !== 0) return false;
-  const exists = await taskExistsAtPath(taskPath(name));
+  const exists = await taskExistsAtPath(taskPath(name), readPower);
   options?.check();
   return exists;
 }
@@ -688,7 +685,12 @@ export async function toggleTask(name: string, on: boolean, power = captureTaskB
   power = bindScheduledTaskPower(power);
   power.check();
   if (on) {
-    if (!(await taskExists(name))) {
+    if (!(await taskExists(name, power))) {
+      if (name === BOOT_CONTROL_CENTER_TASK) {
+        const slots = await readControlCenterSlots(power);
+        if (slots.includes(null)) throw unconfirmedControlCenter();
+        if (slots.includes(true)) throw new Error('控制中心任务已注册，但登录触发未启用。请在任务计划程序中启用现有任务及其登录触发器，或移除旧任务后重试。');
+      }
       // 开机/唤醒任务依赖野蛮系统电源方案，若用户删除过该方案则先重新导入 YM.pow
       if (SCHEME_DEPENDENT_TASKS.has(name)) {
         const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = power.powerScope;
@@ -699,7 +701,7 @@ export async function toggleTask(name: string, on: boolean, power = captureTaskB
       const ok = await createTask(name, power.powerScope, { check: power.check, publicationRevision: power.publicationRevision });
       if (!ok) throw new Error('创建任务失败（可能需以管理员身份运行 YeManCC）');
     }
-    if (!(await taskExists(name))) throw new Error('任务已导入但状态读取失败');
+    if (!(await taskExists(name, power))) throw new Error('任务已导入但状态读取失败');
     await power.confirm();
     return true;
   } else {
@@ -713,11 +715,15 @@ export async function toggleTask(name: string, on: boolean, power = captureTaskB
 
 // ── Windows 全屏启动：只在用户操作时应用 DeviceForm=46 / StartupToGamingHome=1 ──
 let gamingBackupSequence = 0;
-async function gamingBackupPath(extension: string): Promise<string> {
+async function gamingBackupPath(extension: string, power?: TaskPower): Promise<string> {
   const directory = join(PC_DIR, 'gaming-home-backups');
-  if (!await fs.exists(directory) && !await fs.mkdir(directory)) {
-    throw new Error('无法创建全屏启动备份目录，停止修改。');
+  power?.check();
+  if (!await fs.exists(directory)) {
+    power?.check();
+    if (!await fs.mkdir(directory, undefined, power ? { powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision } : {}))
+      throw new Error('无法创建全屏启动备份目录，停止修改。');
   }
+  power?.check();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   for (let attempt = 0; attempt < 16; ++attempt) {
     const candidate = join(directory, stamp + '-' + (++gamingBackupSequence) + extension);
@@ -731,7 +737,7 @@ async function saveGamingBackup(extension: string, content: string, power?: Task
   if (typeof content !== 'string' || !content.trim() || new TextEncoder().encode(content).byteLength > limit) {
     throw new Error('全屏启动备份内容无效或超限，停止修改。');
   }
-  const backupPath = await gamingBackupPath(extension);
+  const backupPath = await gamingBackupPath(extension, power);
   // Request the existing create-only source check as well as an independent receipt.
   power?.check();
   await fs.writeTextFileAtomic(backupPath, content, undefined, { expectedContent: null,
@@ -739,6 +745,7 @@ async function saveGamingBackup(extension: string, content: string, power?: Task
   });
   power?.check();
   const saved = await fs.readTextFile(backupPath, limit, { bounded: true });
+  power?.check();
   if (saved !== content) throw new Error('全屏启动备份回读不一致，原配置未获修改授权。');
 }
 const gamingHomeRegistry: GamingHomeRegistryPort = {
@@ -770,38 +777,53 @@ export function readGamingHomeConfiguration(): Promise<GamingHomeState> {
 export async function readGamingHomeStartup(): Promise<boolean> {
   return (await readGamingHomeConfiguration()).startupEnabled;
 }
-async function retireLegacyGamingTask(requireOwner: (() => Promise<unknown>) | undefined, power: TaskPower): Promise<void> {
-  const originals = new Map<string, string>();
-  for (const task of taskPathCandidates('Xbox大屏游戏模式')) {
-    if (!await taskDefinedAtPath(task)) continue;
-    const backup = await shell.run('schtasks', ['/Query', '/TN', task, '/XML']);
-    if (backup.exitCode !== 0 || !backup.stdout.trim()) {
-      throw new Error('新配置已保存，但旧 physpanel 任务备份失败，未删除该任务。');
-    }
-    if (requireOwner) await requireOwner();
-    await saveGamingBackup('.task.xml', backup.stdout, power);
-    originals.set(task, backup.stdout);
+type LegacyXboxSlot = 'canonical' | 'root';
+const legacyXboxSlots = ['canonical', 'root'] as const;
+async function readLegacyXboxTask(slot: LegacyXboxSlot, includeXml: boolean, power?: TaskReadPower) {
+  const result = await readScheduledTaskState<{exists: boolean; xml?: string} | null>('bootTask.legacyXboxRead', {slot,includeXml}, power);
+  if (!result || typeof result.exists !== 'boolean') throw new Error('无法确认旧版 Xbox 开机任务状态，未删除该任务。');
+  if (result.exists && includeXml && (typeof result.xml !== 'string' || !result.xml.trim()))
+    throw new Error('无法备份旧版 Xbox 开机任务，未删除该任务。');
+  return result;
+}
+async function retireLegacyGamingTask(requireOwner: (() => Promise<unknown>) | undefined, submitted: TaskPower): Promise<number> {
+  const power = bindScheduledTaskPower(submitted);
+  const originals = new Map<LegacyXboxSlot, string>();
+  const changed = () => new Error('旧 Xbox 任务在备份后发生变化，已保留备份且未授权删除该定义。');
+  for (const slot of legacyXboxSlots) {
+    const original = await readLegacyXboxTask(slot, true, power);
+    if (!original.exists) continue;
+    await requireOwner?.();
+    // COM returns Unicode text. A new backup file is UTF-8; only its XML declaration may differ.
+    const backupXml = original.xml!.replace(/^(\s*<\?xml\s+[^?]*?\bencoding\s*=\s*)(["'])[^"']+\2/i, '$1$2UTF-8$2');
+    await saveGamingBackup('.task.xml', backupXml, power);
+    originals.set(slot, original.xml!);
   }
-  const verifyDefinition = async (task: string) => {
-    const current = await shell.run('schtasks', ['/Query', '/TN', task, '/XML']);
-    if (current.exitCode !== 0 || !originals.has(task) || current.stdout !== originals.get(task)) {
-      throw new Error('旧任务在备份后发生变化，已保留备份且未授权删除。');
-    }
-  };
-  // Check the batch before deleting anything, then recheck each task at dispatch.
-  for (const task of taskPathCandidates('Xbox大屏游戏模式')) {
-    if (await taskDefinedAtPath(task)) await verifyDefinition(task);
+  // Check both slots before the first deletion, including slots first seen absent.
+  for (const slot of legacyXboxSlots) {
+    const latest = await readLegacyXboxTask(slot, true, power);
+    if (latest.exists && latest.xml !== originals.get(slot)) throw changed();
   }
-  if (!await deleteTask('Xbox大屏游戏模式', requireOwner, power, power.publicationRevision, verifyDefinition)) {
-    throw new Error('新配置已保存，但旧 physpanel 任务清理失败，请检查管理员权限。');
+  for (const [slot,expectedXml] of originals) {
+    await power.confirm();
+    await requireOwner?.();
+    // Native compares the original XML again immediately before dispatch.
+    const removed = await readScheduledTaskState<boolean | null>('bootTask.legacyXboxDelete', {slot,expectedXml}, power);
+    if (removed === false) throw changed();
+    if (removed !== true) throw new Error('旧版 Xbox 开机任务清理结果未确认，已保留备份。');
   }
+  for (const slot of legacyXboxSlots) {
+    if ((await readLegacyXboxTask(slot, false, power)).exists) throw changed();
+  }
+  await power.confirm();
+  return originals.size;
 }
 let gamingHomeWriteTail: Promise<void> = Promise.resolve();
 export async function writeGamingHomeStartup(on: boolean, repairHandheld = on, selection?: GamingHomeSelection,
   requireOwner?: () => Promise<BootPreferenceContext>): Promise<boolean> {
   // Fixed modes commit BOTH the Windows home selection and sign-in flag now.
   // An omitted selection preserves the standalone toggle's existing home app.
-  const taskPower = captureTaskBatchPower();
+  const taskPower = bindScheduledTaskPower(captureTaskBatchPower());
   const { powerScope, publicationRevision: powerPublicationRevision } = taskPower;
   if (powerPublicationRevision === undefined) throw Error('电源状态未确认，未提交全屏启动设置');
   const scopedArgs = { powerScope, powerPublicationRevision };
@@ -870,6 +892,24 @@ export function captureTaskBatchPower(signal?: AbortSignal,
   return { powerScope, publicationRevision:origin.publicationRevision, check, confirm };
 }
 export type TaskPower = ReturnType<typeof captureTaskBatchPower>;
+type TaskReadPower = Pick<TaskPower, 'powerScope' | 'publicationRevision' | 'check'>;
+
+async function readScheduledTaskState<T>(command: 'bootTask.rtssState' | 'bootTask.systemLogonState' | 'bootTask.controlCenterPresent' |
+  'bootTask.legacyXboxRead' | 'bootTask.legacyXboxDelete' | 'startup.searchState', args: object, origin?: TaskReadPower): Promise<T> {
+  const power = origin ?? captureTaskBatchPower();
+  const { powerScope, publicationRevision: powerPublicationRevision } = power;
+  const check = () => {
+    power.check();
+    const state = getSharedPowerLifecycle(), live = sharedPowerWriteScope(state);
+    if (powerPublicationRevision === undefined || state?.known !== true || state.scopeReadbackPending ||
+        state.publicationRevision !== powerPublicationRevision || !live?.every((value, index) => value === powerScope[index]))
+      throw new Error('电源状态已变化，未确认开机任务状态');
+  };
+  check();
+  const result = await invoke<T>(command, { ...args, powerScope, powerPublicationRevision }, { timeoutMs: 3000 });
+  check();
+  return result;
+}
 
 export function bindScheduledTaskPower(power: TaskPower, revision = power.publicationRevision): TaskPower {
   const check = () => {
@@ -912,7 +952,9 @@ export async function deleteAllYemanTasks(): Promise<number> {
     `catch { if($_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskPath,Get-ScheduledTask'){ throw }; $tasks=@() }; ` +
     `$json=ConvertTo-Json -Compress -InputObject @($tasks | Where-Object {$_.TaskPath -ieq $p} | ForEach-Object {[string]$_.TaskName}); ` +
     `[regex]::Replace($json,'[^\x20-\x7e]',{param($m) '\\u{0:x4}' -f [int][char]$m.Value[0]})`;
-  const r = await shell.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command]);
+  const r = await shell.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+    10000, undefined, taskShellAdmission(power.powerScope, power.publicationRevision));
+  power.check();
   if (r.exitCode !== 0) {
     throw new Error((r.stderr || r.stdout || '删除任务计划失败').trim());
   }
@@ -926,7 +968,7 @@ export async function deleteAllYemanTasks(): Promise<number> {
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    if (key === BOOT_RTSS_TASK.toLowerCase()) continue; // Includes the old root registration below.
+    if (key === BOOT_RTSS_TASK.toLowerCase() || key === 'xbox大屏游戏模式') continue; // Use the gated two-slot cleanup below.
     if (key === MEMORY_CLEANUP_BOOT_TASK.toLowerCase() || key === '节能-能源之星') continue; // Use the fixed definition gate below.
     if (key === DESKTOP_MODE_BOOT_TASK.toLowerCase()) {
       await (await import('./desktopModeStartup')).setDesktopModeStartup(false, power, generation);
@@ -947,10 +989,11 @@ export async function deleteAllYemanTasks(): Promise<number> {
   }
   power.check();
   for (const name of [MEMORY_CLEANUP_BOOT_TASK, '节能-能源之星']) {
-    if (!(await taskExists(name))) continue;
+    if (!(await taskExists(name, power))) continue;
     if (!(await deleteTask(name, undefined, power))) throw new Error(`未确认登录任务删除：${name}`);
     ++count;
   }
+  count += await retireLegacyGamingTask(undefined, power);
   count += await queueRtssBootTaskWrite(() => removeOwnedRtssBootTasks(power));
   // A missing task can still have an ON preference (e.g. external deletion).
   // Do not leave a queued or subsequent startup free to recreate it.
@@ -1031,18 +1074,36 @@ const DEFAULT_GAMEPAD_SETTINGS: GamepadSettings = {
   mouseToggle: true,
   mouseBackend: 'ymcc',
 };
-export async function summonGet(): Promise<GamepadSettings> {
+export async function summonGet(permit = captureSharedPowerPublicationPermit()): Promise<GamepadSettings> {
+  const native = isNativeRuntime === true;
+  const retired = () => new Error('电源状态已变化，快捷设置读取已取消');
+  const current = () => !native || permit?.current() === true;
+  if (!current()) throw retired();
   try {
-    const r = await invoke<Partial<GamepadSettings>>('summon.get', {});
+    const r = await invoke<GamepadSettings>('summon.get', {});
+    if (native) {
+      if (!current()) throw retired();
+      if (!r || typeof r.mouseBackend !== 'string' || typeof r.startDoubleF7 !== 'boolean' ||
+          !NATIVE_DEFAULT_SHORTCUTS.every(({ defaultKey }) => typeof r[defaultKey] === 'boolean')) {
+        throw new Error('原生快捷设置回执无效');
+      }
+      return r;
+    }
     return { ...DEFAULT_GAMEPAD_SETTINGS, ...r };
-  } catch {
+  } catch (error) {
+    if (native) throw current() ? error : retired();
     return { ...DEFAULT_GAMEPAD_SETTINGS };
   }
 }
-export async function syncSummonShortcutRules(container: { shortcutRules?: unknown }): Promise<GamepadSettings> {
+export async function syncSummonShortcutRules(container: { shortcutRules?: unknown },
+  permit = captureSharedPowerPublicationPermit()): Promise<GamepadSettings> {
   if (!Array.isArray(container.shortcutRules)) throw new Error('已保存的快捷规则未能读取');
+  const retired = () => new Error('电源状态已变化，请重新同步快捷开关');
+  const current = () => permit ? permit.current() : isNativeRuntime !== true;
+  if (!current()) throw retired();
   const reply = await invoke<{ ok: boolean; reason?: string; settings?: Partial<GamepadSettings> }>(
-    'summon.syncShortcutRules', { expectedRules: container.shortcutRules });
+    'summon.syncShortcutRules', { expectedRules: container.shortcutRules, ...permit?.wire });
+  if (!current() || reply?.reason === 'power-transition') throw retired();
   if (reply?.ok !== true) throw new Error(reply?.reason === 'rule-conflict' ? '快捷规则已变更，请重试' : '原生快捷开关未能同步');
   const settings = reply.settings;
   const effective = readControllerShortcutRules(container);
@@ -1056,6 +1117,7 @@ export async function syncSummonShortcutRules(container: { shortcutRules?: unkno
 export interface ShortcutRecordingState {
   active: boolean;
   reason: string;
+  session?: string;
   suppression?: { requested?: boolean; pending?: boolean; applied?: boolean; failed?: boolean; keyboardCaptureAvailable?: boolean; catalogMask?: string };
 }
 
@@ -1064,12 +1126,13 @@ export interface ShortcutRecordingState {
  * It does not create a browser Gamepad/Raw Input loop and native rejects the
  * request when YMCC is not the active owner.
  */
-export function setShortcutRecording(active: boolean): Promise<ShortcutRecordingState> {
-  return invoke<ShortcutRecordingState>('shortcut.recording.set', { active }, { timeoutMs: 1500 });
+export function setShortcutRecording(active: boolean, session: string, permit?: ReturnType<typeof captureSharedPowerPublicationPermit>): Promise<ShortcutRecordingState> {
+  if (active && !permit?.current()) return Promise.resolve({ active: false, reason: 'power-transition' });
+  return invoke<ShortcutRecordingState>('shortcut.recording.set', { active, session, ...(active ? permit?.wire : {}) }, { timeoutMs: 1500 });
 }
 /** Read only while the editor is recording; suppression is best-effort. */
-export function getShortcutRecordingState(): Promise<ShortcutRecordingState> {
-  return invoke<ShortcutRecordingState>('shortcut.recording.get', {}, { timeoutMs: 1500 });
+export function getShortcutRecordingState(session: string): Promise<ShortcutRecordingState> {
+  return invoke<ShortcutRecordingState>('shortcut.recording.get', { session }, { timeoutMs: 1500 });
 }
 
 // ── 掌机专用键机型库（背部/专用按键清单）──
@@ -1098,10 +1161,15 @@ export async function autocloseGet(): Promise<AutoCloseConfig> {
   }
 }
 export async function autocloseSet(cfg: AutoCloseConfig): Promise<AutoCloseConfig> {
+  const expired = () => new Error('电源状态已变化，请重新确认自动关闭设置');
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit?.current()) throw expired();
   const r = await invoke<{ enabled: boolean; procs: string[] }>('autoclose.set', {
     enabled: cfg.enabled,
     procs: cfg.procs,
+    ...permit.wire,
   });
+  if (!permit.current()) throw expired();
   return { enabled: !!r.enabled, procs: Array.isArray(r.procs) ? r.procs : [] };
 }
 
@@ -1202,15 +1270,22 @@ export interface UpdateAccelState {
   known?: boolean;
 }
 export async function updateAccelGet(signal?: AbortSignal): Promise<UpdateAccelState> {
+  const unknown = { exists: false, running: false, known: false };
+  const origin = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(origin), key = sharedPowerOperationKey(origin);
+  const powerPublicationRevision = origin?.publicationRevision;
+  const current = () => {
+    const shared = getSharedPowerLifecycle();
+    return !signal?.aborted && shared?.known === true && !shared.scopeReadbackPending &&
+      sharedPowerOperationKey(shared) === key && shared.publicationRevision === powerPublicationRevision;
+  };
+  if (!powerScope || !key || powerPublicationRevision === undefined || !current()) return unknown;
   try {
-    const r = await invoke<Partial<UpdateAccelState>>('updateAccel.get', {}, { signal, timeoutMs: 5000 });
-    return {
-      exists: !!r.exists,
-      running: !!r.running,
-      known: r.known !== false && typeof r.running === 'boolean',
-    };
+    const r = await invoke<Partial<UpdateAccelState>>('updateAccel.get', { powerScope, powerPublicationRevision }, { signal, timeoutMs: 5000 });
+    if (!current() || r.known !== true || typeof r.exists !== 'boolean' || typeof r.running !== 'boolean') return unknown;
+    return { exists: r.exists, running: r.running, known: true };
   } catch {
-    return { exists: false, running: false, known: false };
+    return unknown;
   }
 }
 export async function updateAccelToggle(): Promise<UpdateAccelState & { ok: boolean }> {
@@ -1462,22 +1537,6 @@ export async function detectPowerModeStable(): Promise<'ac' | 'dc'> {
   return await readPowerSourceMode() ?? 'ac';
 }
 
-// ── CPU 名称检测（native 注册表 ProcessorNameString；兜底 Win32_Processor.Name） ──
-export async function detectCpuName(): Promise<string> {
-  const si = await nativeSysInfo();
-  if (si && si.cpuName) return si.cpuName;
-  try {
-    const r = await shell.run('powershell', [
-      '-NoProfile',
-      '-Command',
-      '(Get-CimInstance Win32_Processor).Name -join ", "',
-    ]);
-    const s = (r.stdout || '').trim();
-    return s || 'Unknown CPU';
-  } catch {
-    return 'Unknown CPU';
-  }
-}
 
 export interface CoreArchitectureInfo {
   detected: boolean;
@@ -1493,8 +1552,10 @@ export interface CoreArchitectureInfo {
 // multi-socket machines. Unsupported/unknown results stay hidden upstream.
 export async function detectCoreArchitecture(signal?: AbortSignal): Promise<CoreArchitectureInfo | null> {
   try {
-    const result = await invoke<any>('cpu.architecture', {}, { signal });
-    if (!result || typeof result !== 'object') return null;
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit || signal?.aborted) return null;
+    const result = await invoke<any>('cpu.architecture', permit.wire, { signal });
+    if (!permit.current() || signal?.aborted || !result || typeof result !== 'object') return null;
     const classes = Array.isArray(result.efficiencyClasses)
       ? result.efficiencyClasses.map(Number).filter(Number.isFinite)
       : [];
@@ -2511,8 +2572,27 @@ function runSleepPowerCommand(args: string[], timeoutMs: number, submitted: Slee
     binding ? { ...admission, expectedPowerPublicationRevision: binding.revision } : admission, submitted.bootContext);
 }
 // 重新激活"当前活动方案"（电源按钮等修改跟随当前方案生效，不强制切回 YEMAN）
-export async function reactivateCurrentScheme(options: SleepPowerWrite = {}): Promise<void> {
+export async function reactivateCurrentScheme(options: SleepPowerWrite = {}, expectedScheme?: string,
+    isCurrent?: () => boolean, verifyButtonActions?: () => Promise<void>): Promise<void> {
+  const checkRequest = () => {
+    if (isCurrent && !isCurrent()) throw new Error('电源方案刷新请求已失效');
+  };
+  checkRequest();
   const submitted = captureSleepPowerWrite(options, true);
+  const expected = expectedScheme?.toLowerCase();
+  const confirmScheme = async () => {
+    checkRequest();
+    const active = await getActiveScheme();
+    await assertPowerWriteOwner(submitted);
+    if (submitted.publicationBinding && getSharedPowerLifecycle()?.publicationRevision !== submitted.publicationBinding.revision)
+      throw new Error('电源状态已变化，请在唤醒后重试');
+    checkRequest();
+    if (!active || active.toLowerCase() !== expected) throw new Error('活动电源方案已变更或未确认');
+  };
+  if (verifyButtonActions) await verifyButtonActions();
+  if (expected !== undefined) await confirmScheme();
+  // The caller can be superseded while the read-only scheme probe is pending.
+  checkRequest();
   // SCHEME_CURRENT is resolved by Windows at execution time: never restore a
   // captured GUID over a power-plan change made while the request was pending.
   const result = await runSleepPowerCommand(['/setactive', 'SCHEME_CURRENT'], 5000, submitted);
@@ -2520,6 +2600,10 @@ export async function reactivateCurrentScheme(options: SleepPowerWrite = {}): Pr
   if (result.exitCode !== 0) {
     throw new Error(`电源方案刷新失败：${(result.stderr || result.stdout).trim() || `exit ${result.exitCode}`}`);
   }
+  checkRequest();
+  if (verifyButtonActions) await verifyButtonActions();
+  if (expected !== undefined) await confirmScheme();
+  checkRequest();
 }
 export async function importScheme(file: string, submitted = captureSleepPowerWrite(), wake?: WakeSchemeAttempt,
   readScope: Pick<WakeSchemeAttempt, 'read'> | undefined = wake): Promise<void> {
@@ -3255,16 +3339,23 @@ export async function readSmt(): Promise<SmtInfo | null> {
   }
   return null;
 }
-export async function setSmt(on: boolean): Promise<{ ok: boolean; error?: string; info?: unknown }> {
+export async function setSmt(on: boolean): Promise<{
+  ok: boolean; error?: string; info?: unknown; submitted?: boolean; partial?: boolean; outcomeUnknown?: boolean;
+}> {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit?.current()) return { ok: false, error: '电源状态未确认，未提交 SMT 设置', submitted: false, partial: false, outcomeUnknown: false };
   try {
-    const r = (await invoke('smt.set', { on })) as any;
+    const r = (await invoke('smt.set', { on, ...permit.wire })) as any;
     return {
       ok: !!(r && r.ok),
       error: r && r.error ? String(r.error) : undefined,
       info: r?.info,
+      submitted: typeof r?.submitted === 'boolean' ? r.submitted : undefined,
+      partial: typeof r?.partial === 'boolean' ? r.partial : undefined,
+      outcomeUnknown: typeof r?.outcomeUnknown === 'boolean' ? r.outcomeUnknown : undefined,
     };
   } catch (e: any) {
-    return { ok: false, error: e?.message ? String(e.message) : '调用失败' };
+    return { ok: false, error: e?.message ? String(e.message) : '调用失败', outcomeUnknown: true };
   }
 }
 
@@ -3405,7 +3496,11 @@ async function resolveRtssFromFiles(running: readonly RtssProcessIdentity[], isC
   if (roots.some(root => root !== null && (typeof root !== 'string' || !/^[A-Za-z]:[\\/]/.test(root)))) return null;
   return find(roots.flatMap(root => root ? [`${root.replace(/\//g, '\\').replace(/\\+$/, '')}\\RivaTuner Statistics Server\\RTSS.exe`] : []));
 }
-async function resolveRtssDir(isCurrent?: () => boolean): Promise<string> {
+async function resolveRtssDir(ownerCurrent?: () => boolean): Promise<string> {
+  requireRtssReadCurrent(ownerCurrent);
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
+  const isCurrent = () => permit.current() && (!ownerCurrent || ownerCurrent());
   requireRtssReadCurrent(isCurrent);
   const cached = rtssDirCache;
   if (cached && await fs.exists(`${cached}\\RTSS.exe`).catch(() => false)) {
@@ -3420,7 +3515,7 @@ async function resolveRtssDir(isCurrent?: () => boolean): Promise<string> {
   const fromFiles = await resolveRtssFromFiles(running || [], isCurrent);
   requireRtssReadCurrent(isCurrent);
   if (fromFiles) { rtssDirCache = fromFiles; return fromFiles; }
-  const discovery = await invoke<{ known: boolean; directory: string }>('rtss.findRegisteredInstall', {}, { timeoutMs: 5000 }).catch(() => null);
+  const discovery = await invoke<{ known: boolean; directory: string }>('rtss.findRegisteredInstall', permit.wire, { timeoutMs: 5000 }).catch(() => null);
   requireRtssReadCurrent(isCurrent);
   const d = discovery?.known === true && typeof discovery.directory === 'string' && /^[A-Za-z]:\\/.test(discovery.directory) ? discovery.directory : '';
   if (d) { rtssDirCache = d; return d; }
@@ -3470,12 +3565,17 @@ export async function hwiNfoRunning(): Promise<boolean> {
   if (!p) throw new Error('HWiNFO 运行状态待确认，请稍后重试');
   return p['HWiNFO64'];
 }
-export async function readRtssLimit(isCurrent?: () => boolean): Promise<number> {
+export async function readRtssLimit(ownerCurrent?: () => boolean): Promise<number> {
+  requireRtssReadCurrent(ownerCurrent);
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
+  const isCurrent = () => permit.current() && (!ownerCurrent || ownerCurrent());
   const dir = await resolveRtssDir(isCurrent);
   requireRtssReadCurrent(isCurrent);
   const global = `${dir}\\Profiles\\Global`;
-  if (!(await fs.exists(global))) return 0;
+  const exists = await fs.exists(global);
   requireRtssReadCurrent(isCurrent);
+  if (!exists) return 0;
   const txt = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   requireRtssReadCurrent(isCurrent);
   const limit = rtssIniValue(txt,'Framerate','Limit');
@@ -3671,11 +3771,18 @@ export async function adjustRtssLimit(delta: number): Promise<number | null> {
 export const RTSS_ZOOM_MIN = 1; // ≈20%
 export const RTSS_ZOOM_MAX = 12; // ≈240%
 export async function readRtssZoom(): Promise<number> {
-  const dir = await resolveRtssDir().catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
+  const isCurrent = () => permit.current();
+  const dir = await resolveRtssDir(isCurrent).catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
+  requireRtssReadCurrent(isCurrent);
   if (dir === null) return 5;
   const global = `${dir}\\Profiles\\Global`;
-  if (!(await fs.exists(global))) return 5;
+  const exists = await fs.exists(global);
+  requireRtssReadCurrent(isCurrent);
+  if (!exists) return 5;
   const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
+  requireRtssReadCurrent(isCurrent);
   const raw = rtssIniValue(text, 'OSD', 'ZoomRatio');
   return raw !== null && /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : 5;
 }
@@ -3807,7 +3914,7 @@ const OVL_W = 'YeManOBS-W-1.ovl';
 const OVL_L = 'YeManOBS-L-1.ovl';
 const OVL_J = 'YeManOBS-JJ-1.ovl';
 const OVL_EMPTY = 'Empty.ovl';
-export interface OverlaySwitchResult { mode: 'live' | 'saved' | 'absent' }
+export interface OverlaySwitchResult { mode: 'live' | 'saved' | 'absent' | 'hidden' }
 function rtssFailureDetail(result: RtssReloadResult | undefined, fallback: string): string {
   let detail = result?.error || fallback;
   // Keep the native distinction between preparation, persistence/readback and
@@ -3859,12 +3966,21 @@ function installRtssOverlay(power: TaskPower): Promise<boolean> {
   rtssConfigWriteQueue = run.then(() => {}, () => {});
   return run;
 }
-export async function readOverlayLayout(): Promise<string> {
-  const dir = await resolveRtssDir().catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
+export async function readOverlayLayout(ownerCurrent?: () => boolean): Promise<string> {
+  requireRtssReadCurrent(ownerCurrent);
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
+  const isCurrent = () => permit.current() && (!ownerCurrent || ownerCurrent());
+  const dir = await resolveRtssDir(isCurrent).catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
+  requireRtssReadCurrent(isCurrent);
   if (dir === null) return '';
   const cfg = `${dir}\\Plugins\\Client\\OverlayEditor.cfg`;
-  if (!(await fs.exists(cfg))) return '';
-  return rtssIniValue(await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' }), 'Settings', 'Layout') ?? '';
+  const exists = await fs.exists(cfg);
+  requireRtssReadCurrent(isCurrent);
+  if (!exists) return '';
+  const text = await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
+  requireRtssReadCurrent(isCurrent);
+  return rtssIniValue(text, 'Settings', 'Layout') ?? '';
 }
 async function setRtssOsdVisibility(dir: string, visible: boolean, running: boolean, current: RtssOverlayCurrent): Promise<void> {
   const config = `${dir}\\Profiles\\Config`;
@@ -3898,7 +4014,7 @@ async function setRtssOsdVisibility(dir: string, visible: boolean, running: bool
   if (flags === null || Boolean(flags & RTSS_OSD_VISIBLE) !== visible)
     throw new Error('RTSS OSD 显示开关保存读回未确认。');
 }
-export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owner?:RtssOutputCurrent,power=captureRtssOverlayPower()): Promise<OverlaySwitchResult> {
+export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owner?:RtssOutputCurrent,power=captureRtssOverlayPower(),options?:{visibilityOnly?:true}): Promise<OverlaySwitchResult> {
   const current=rtssOverlayCurrent(power,owner);
   const run = rtssConfigWriteQueue.then(async (): Promise<OverlaySwitchResult> => {
     if(current)await requireRtssOutputCurrent(current);
@@ -3929,6 +4045,15 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
         }
       }
       if (failures.length) throw new Error(failures.join('；'));
+      if (options?.visibilityOnly) {
+        // Custom HUDs need proof the OSD is off, not a working OverlayEditor
+        // or a change to its saved layout. A live host still needs both ACKs.
+        if (!running && await rtssRunning()) throw Error('RTSS 在保存 OSD 关闭设置时启动，实时隐藏未确认。');
+        await requireRtssOutputCurrent(current);
+        await current.power.confirm();
+        await requireRtssOutputCurrent(current);
+        return { mode: 'hidden' };
+      }
     }
     // Closing OSD must not depend on being able to create exclusions. For an
     // enable request, only a live SDK receipt for this specific host can skip
@@ -3977,17 +4102,28 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
 export function monitorOn(layout?: string): Promise<boolean>;
 export function monitorOn(layout: string, distinguishUnknown: true): Promise<boolean | null>;
 export async function monitorOn(layout?: string, distinguishUnknown = false): Promise<boolean | null> {
-  const l = layout ?? await readOverlayLayout();
+  if (layout !== undefined && (!layout || layout === OVL_EMPTY)) return false;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
+  const isCurrent = () => permit.current();
+  const l = layout ?? await readOverlayLayout(isCurrent);
+  requireRtssReadCurrent(isCurrent);
   if (!l || l === OVL_EMPTY) return false;
-  const profiles = `${await resolveRtssDir()}\\Profiles`;
+  const profiles = `${await resolveRtssDir(isCurrent)}\\Profiles`;
+  requireRtssReadCurrent(isCurrent);
   const global = `${profiles}\\Global`;
   const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
+  requireRtssReadCurrent(isCurrent);
   const globalOsd = rtssIniValue(text, 'OSD', 'EnableOSD');
   if (globalOsd === '0') return false;
   if (globalOsd !== '1') return distinguishUnknown ? null : false;
   const config = `${profiles}\\Config`;
-  if (!(await fs.exists(config))) return distinguishUnknown ? null : false;
-  const flags = readRtssSharedFlags(await fs.readTextFile(config, 1 << 20, {textEncoding: 'windows-config'}));
+  const exists = await fs.exists(config);
+  requireRtssReadCurrent(isCurrent);
+  if (!exists) return distinguishUnknown ? null : false;
+  const configText = await fs.readTextFile(config, 1 << 20, {textEncoding: 'windows-config'});
+  requireRtssReadCurrent(isCurrent);
+  const flags = readRtssSharedFlags(configText);
   return flags === null ? (distinguishUnknown ? null : false) : Boolean(flags & RTSS_OSD_VISIBLE);
 }
 
@@ -4013,9 +4149,13 @@ type LegacySleepGuardFields = Partial<SleepGuardStatus> & {
   pauseResume?: boolean;
   resleepEnabled?: boolean;
 };
-export async function sleepGuardGet(): Promise<SleepGuardStatus> {
+export async function sleepGuardGet(requireExplicitOptions = false): Promise<SleepGuardStatus> {
   const r = await invoke<LegacySleepGuardFields>('sleepGuard.get');
   if (!r || typeof r.enabled !== 'boolean') throw new Error('睡眠保护状态未确认');
+  // Legacy presentation defaults are not evidence that an uncertain write completed.
+  if (requireExplicitOptions && (typeof r.pauseGameOnSleep !== 'boolean' || typeof r.retryOnEntryFailure !== 'boolean' ||
+      typeof r.retryOnSleepTimeout !== 'boolean' || typeof r.retryOnNonUserWake !== 'boolean'))
+    throw new Error('睡眠保护选项回执未确认');
   return {
     enabled: !!r.enabled,
     mode: r.mode === 'custom' ? 'custom' : 'off',
@@ -4024,7 +4164,7 @@ export async function sleepGuardGet(): Promise<SleepGuardStatus> {
     retryOnEntryFailure: r.retryOnEntryFailure !== false,
     retryOnSleepTimeout: r.retryOnSleepTimeout !== false,
     retryOnNonUserWake: r.retryOnNonUserWake ?? r.resleepEnabled ?? false,
-    wakePasswordEnabled: r.wakePasswordEnabled === true,
+    wakePasswordEnabled: typeof r.wakePasswordEnabled === 'boolean' ? r.wakePasswordEnabled : undefined,
     joyXoffAutoClose: true,
   };
 }
@@ -4061,15 +4201,27 @@ export interface SleepFactStatus {
 export const sleepFactsGet = () => invoke<SleepFactStatus>('sleepFacts.get');
 export const sleepFactsSetEnabled = (enabled: boolean) =>
   invoke<SleepFactStatus>('sleepFacts.setEnabled', { enabled });
-export const sleepFactsOpenLog = () => invoke<boolean>('sleepFacts.openLog');
-export const sleepFactsClearLog = () => invoke<{ ok?: boolean; path?: string }>('sleepFacts.clearLog');
+async function submitSleepFactLogAction<T>(command: 'sleepFacts.openLog' | 'sleepFacts.clearLog' | 'sleepFacts.exportLog'): Promise<T> {
+  const expired = () => new Error('电源状态已变化，请在唤醒后重新操作睡眠日志');
+  const power = captureTaskBatchPower(undefined, expired);
+  const { powerScope, publicationRevision: powerPublicationRevision } = power;
+  if (powerPublicationRevision === undefined) throw expired();
+  try {
+    return await invoke<T>(command, { powerScope, powerPublicationRevision });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('SLEEP_FACT_LOG_POWER_EXPIRED')) throw expired();
+    throw error;
+  }
+}
+export const sleepFactsOpenLog = () => submitSleepFactLogAction<boolean>('sleepFacts.openLog');
+export const sleepFactsClearLog = () => submitSleepFactLogAction<{ ok?: boolean; path?: string }>('sleepFacts.clearLog');
 export interface SleepFactExportResult {
   ok: boolean;
   path?: string;
   files?: string[];
   reason?: string;
 }
-export const sleepFactsExportLog = () => invoke<SleepFactExportResult>('sleepFacts.exportLog');
+export const sleepFactsExportLog = () => submitSleepFactLogAction<SleepFactExportResult>('sleepFacts.exportLog');
 
 // Static wake hardening is independent of the existing power-plan repair preference.
 // Reads never scan; scan/restore are explicit, bounded user actions owned by native.
@@ -4097,6 +4249,9 @@ export interface StaticWakeResult {
   ok: boolean;
   status: StaticWakeStatus;
 }
+function validStaticWakeRequestId(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 96 && !/[^A-Za-z0-9_-]/.test(value);
+}
 function checkedStaticWakeStatus(status: StaticWakeStatus): StaticWakeStatus {
   if (!status || typeof status.enabled !== 'boolean' ||
       !['idle', 'applied', 'partial', 'restore-pending'].includes(status.phase) ||
@@ -4107,16 +4262,21 @@ function checkedStaticWakeStatus(status: StaticWakeStatus): StaticWakeStatus {
     throw new Error('静态屏蔽状态回执无效');
   }
   const operation = status.operation;
-  if (operation && (!/^[A-Za-z0-9_-]{1,96}$/.test(operation.requestId) ||
+  if (operation !== undefined && (!operation || typeof operation !== 'object' || Array.isArray(operation) ||
+      !validStaticWakeRequestId(operation.requestId) ||
       !['unknown', 'running', 'completed'].includes(operation.state) ||
       (operation.state === 'unknown' ? operation.action !== '' : !['scan', 'restore'].includes(operation.action)) ||
-      (operation.state === 'completed' && typeof operation.ok !== 'boolean'))) {
+      (operation.state === 'completed' ? typeof operation.ok !== 'boolean' : 'ok' in operation))) {
     throw new Error('静态屏蔽完成回执无效');
   }
   return status;
 }
 export async function getStaticWakeStatus(requestId?: string, signal?: AbortSignal): Promise<StaticWakeStatus> {
-  return checkedStaticWakeStatus(await invoke<StaticWakeStatus>('sleep.staticWake.get', requestId ? { requestId } : {}, { timeoutMs: 10000, signal }));
+  if (requestId !== undefined && !validStaticWakeRequestId(requestId)) throw new Error('静态屏蔽请求标识无效');
+  const status = checkedStaticWakeStatus(await invoke<StaticWakeStatus>('sleep.staticWake.get', requestId === undefined ? {} : { requestId }, { timeoutMs: 10000, signal }));
+  if (requestId !== undefined && status.operation?.requestId !== requestId)
+    throw new Error('静态屏蔽状态回执未确认请求');
+  return status;
 }
 export interface StaticWakeAdmission {
   expectedPowerGeneration: number;
@@ -4129,8 +4289,17 @@ export function captureStaticWakeAdmission(state = getSharedPowerLifecycle()): S
       typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0) return null;
   return { expectedPowerGeneration: state.generation, expectedPowerNotificationSequence: sequence };
 }
-async function staticWakeAction(command: 'sleep.staticWake.scan' | 'sleep.staticWake.restore', requestId: string, admission: StaticWakeAdmission): Promise<StaticWakeResult> {
-  if (!/^[A-Za-z0-9_-]{1,96}$/.test(requestId)) throw new Error('静态屏蔽请求标识无效');
+export interface StaticWakeActionAdmission extends StaticWakeAdmission {
+  expectedPowerSuspendSerial: number;
+}
+export function captureStaticWakeActionAdmission(state = getSharedPowerLifecycle()): StaticWakeActionAdmission | null {
+  const scope = sharedPowerWriteScope(state);
+  if (!scope || state?.scopeReadbackPending) return null;
+  const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = scope;
+  return { expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence };
+}
+async function staticWakeAction(command: 'sleep.staticWake.scan' | 'sleep.staticWake.restore', requestId: string, admission: StaticWakeActionAdmission): Promise<StaticWakeResult> {
+  if (!validStaticWakeRequestId(requestId)) throw new Error('静态屏蔽请求标识无效');
   const result = await invoke<StaticWakeResult>(command, { ...admission, requestId }, { timeoutMs: 180000 });
   if (typeof result?.ok !== 'boolean') throw new Error('静态屏蔽操作回执无效');
   const status = checkedStaticWakeStatus(result.status), operation = status.operation;
@@ -4139,12 +4308,12 @@ async function staticWakeAction(command: 'sleep.staticWake.scan' | 'sleep.static
     throw new Error('静态屏蔽操作完成尚未确认');
   return { ok: result.ok, status };
 }
-export const scanStaticWakeSources = (requestId: string, admission: StaticWakeAdmission): Promise<StaticWakeResult> => staticWakeAction('sleep.staticWake.scan', requestId, admission);
-export const restoreStaticWakeSources = (requestId: string, admission: StaticWakeAdmission): Promise<StaticWakeResult> => staticWakeAction('sleep.staticWake.restore', requestId, admission);
+export const scanStaticWakeSources = (requestId: string, admission: StaticWakeActionAdmission): Promise<StaticWakeResult> => staticWakeAction('sleep.staticWake.scan', requestId, admission);
+export const restoreStaticWakeSources = (requestId: string, admission: StaticWakeActionAdmission): Promise<StaticWakeResult> => staticWakeAction('sleep.staticWake.restore', requestId, admission);
 
 export interface SleepPowerPlanOptimizationResult {
   ok: boolean;
-  stopped?: 'preference-disabled-or-unknown';
+  stopped?: 'preference-disabled-or-unknown' | 'active-scheme-changed-or-unknown';
   activeGuid: string;
   activePreserved: boolean;
   processed: Array<{ guid: string; name: string }>;
@@ -4224,7 +4393,7 @@ const SLEEP_TIMEOUT_FIELDS: Record<SleepTimeoutField, { subGroup: string; settin
 
 function timeoutSecondsToMinutes(value: number | null): number | null {
   if (value === null || !Number.isFinite(value)) return null;
-  return Math.max(0, Math.round(value / 60));
+  return value / 60;
 }
 
 /** 读取固定野蛮电源方案中的 Windows 11 屏幕/睡眠/休眠超时（单位：分钟）。 */
@@ -4254,15 +4423,19 @@ export interface SleepTimeoutWriteResult {
 }
 
 /** 写入固定野蛮电源方案中的单个 Windows 11 超时（单位：分钟）。 */
-export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, minutes: number, options: SleepPowerWrite = {}): Promise<SleepTimeoutWriteResult> {
+export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, minutes: number,
+    options: SleepPowerWrite & { requireActiveYemanPlan?: boolean } = {}): Promise<SleepTimeoutWriteResult> {
   const origin = options.origin === undefined ? 'ordinary' : options.origin;
+  const requireActiveYemanPlan = options.requireActiveYemanPlan === true;
   if (!['ordinary', 'boot-mode', 'runtime'].includes(origin)) throw new Error('电源超时写入来源无效');
   const spec = SLEEP_TIMEOUT_FIELDS[field];
   if (!spec || typeof ac !== 'boolean' || !Number.isFinite(Number(minutes))) throw new Error('电源超时参数无效');
   const power = captureTaskBatchPower(undefined, () => new Error('电源状态未确认或已变化，请在唤醒后重试'));
   if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交电源超时设置');
   const submitted = captureSleepPowerWrite(options);
-  const admission = { ...taskShellAdmission(power.powerScope), expectedPowerPublicationRevision: power.publicationRevision };
+  const publicationRevision = submitted.publicationBinding?.revision ?? power.publicationRevision;
+  if (publicationRevision !== power.publicationRevision) throw new Error('电源状态已变化，未提交电源超时设置');
+  const admission = { ...taskShellAdmission(power.powerScope), expectedPowerPublicationRevision: publicationRevision };
   const check = async () => {
     power.check();
     await assertPowerWriteOwner(submitted);
@@ -4282,21 +4455,40 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
         state.enabled !== true || state.fullS4Available !== true)
       throw new Error('完整 S4 休眠未确认，未修改休眠超时');
   }
+  let policyConflict = false;
+  const checkPolicy = async () => {
+    const policy = await readPowerPolicyIndex(spec.setting, ac);
+    await check();
+    if (getSharedPowerLifecycle()?.publicationRevision !== publicationRevision)
+      throw new Error('电源状态已变化，请在唤醒后重试');
+    policyConflict = policy !== null && policy !== seconds;
+    if (policyConflict) throw new Error(`系统策略已将此超时设为 ${policy} 秒，无法应用 ${seconds} 秒`);
+  };
+  await checkPolicy();
+  if (requireActiveYemanPlan) {
+    const active = await getActiveScheme();
+    await check();
+    if (active.toLowerCase() !== PW.YEMAN.toLowerCase()) throw new Error('活动电源方案已变更或未确认');
+  }
   const verb = ac ? '/setacvalueindex' : '/setdcvalueindex';
   const result = await write([verb, PW.YEMAN, spec.subGroup, spec.setting, String(seconds)]);
-  await check();
   if (result.exitCode !== 0) {
+    await check();
     throw new Error(`电源超时写入失败：${(result.stderr || result.stdout).trim() || `exit ${result.exitCode}`}`);
-  }
-  const after = await readPlanPowerIndex(PW.YEMAN, spec.subGroup, spec.setting, ac);
-  await check();
-  if (after !== seconds) {
-    throw new Error(`电源超时回读不一致：期望 ${seconds} 秒，实际 ${after === null ? '无法读取' : `${after} 秒`}`);
   }
   // A saved plan index is not the live Windows timeout until the active plan
   // is refreshed. All six AC/DC fields share this user-action-only commit.
+  let saved = false;
   let applied = false;
   try {
+    await check();
+    const after = await readPlanPowerIndex(PW.YEMAN, spec.subGroup, spec.setting, ac);
+    await check();
+    if (after !== seconds) {
+      throw new Error(`电源超时回读不一致：期望 ${seconds} 秒，实际 ${after === null ? '无法读取' : `${after} 秒`}`);
+    }
+    saved = true;
+    await checkPolicy();
     const active = await getActiveScheme();
     await check();
     if (!active) throw new Error('无法确认当前活动电源方案');
@@ -4304,6 +4496,11 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
       const refresh = await write(['/setactive', 'SCHEME_CURRENT']);
       await check();
       if (refresh.exitCode !== 0) throw new Error(`电源方案刷新失败：${(refresh.stderr || refresh.stdout).trim() || `exit ${refresh.exitCode}`}`);
+      const refreshed = await readPlanPowerIndex(PW.YEMAN, spec.subGroup, spec.setting, ac);
+      await check();
+      if (refreshed !== seconds)
+        throw new Error(`刷新后电源超时回读不一致：期望 ${seconds} 秒，实际 ${refreshed === null ? '无法读取' : `${refreshed} 秒`}`);
+      await checkPolicy();
       const current = await getActiveScheme();
       await check();
       if (!current) throw new Error('无法确认刷新后的活动电源方案');
@@ -4312,21 +4509,43 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
     // Inactive YeMan settings are saved for its next activation. Never switch
     // plans, or overwrite the timeout of another similarly named scheme.
   } catch (error) {
-    throw new Error(`电源超时已保存，但生效刷新未完成：${error instanceof Error ? error.message : String(error)}`);
+    const detail = error instanceof Error ? error.message : String(error);
+    if (policyConflict) throw new Error(`电源超时已保存，但未能确认生效：${detail}`);
+    throw Object.assign(new Error(saved ? `电源超时已保存，但生效刷新未完成：${detail}` : detail),
+      { sleepTimeoutApplyUnconfirmed: true as const });
   }
   return { saved: true, applied };
 }
 
-async function readPowerPolicyIndex(setting: string, ac: boolean): Promise<number | null> {
+async function readPowerPolicyIndex(setting: string, ac: boolean, strict = false): Promise<number | null> {
   const path = `SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings\\${setting}`;
   try {
     const value = await registry.read('HKLM', path, ac ? 'ACSettingIndex' : 'DCSettingIndex');
     if (value === null || value === undefined) return null;
     const number = Number(value);
+    if (strict && ((typeof value !== 'number' && !(typeof value === 'string' && value.trim() !== '')) ||
+        !Number.isInteger(number) || number < 0 || number > 0xffffffff)) throw new Error('无法确认空闲超时策略值');
     return Number.isFinite(number) ? number : null;
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return null;
   }
+}
+
+/** Only used for an explicit activation retry, never for page refresh or background work. */
+export async function readSleepTimeoutPolicyConflict(values: SleepTimeoutSettings, current: () => boolean): Promise<string | null> {
+  for (const [field, suffix, label] of [['screen', 'Screen', '屏幕'], ['sleep', 'Sleep', '睡眠'], ['hibernate', 'Hibernate', '休眠']] as const) {
+    for (const [ac, prefix, supply] of [[true, 'ac', '接通电源'], [false, 'dc', '使用电池']] as const) {
+      if (!current()) return null;
+      const minutes = values[`${prefix}${suffix}`];
+      if (minutes === null) throw new Error('无法确认空闲超时设置');
+      const policy = await readPowerPolicyIndex(SLEEP_TIMEOUT_FIELDS[field].setting, ac, true);
+      if (!current()) return null;
+      if (policy !== null && policy !== Math.round(minutes * 60))
+        return `系统策略已将${supply}时的${label}超时设为 ${policy} 秒，尚未确认应用。`;
+    }
+  }
+  return null;
 }
 
 export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
@@ -4392,7 +4611,7 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
     { sub: '238c9fa8-0aad-41ed-83f4-97be242c8f20', setting: '94ac6d29-73ce-41a6-809f-6363ba21b47e', ac: 0, dc: 0, operation: '允许混合睡眠' },
     { sub: '2e601130-5351-4d9d-8e04-252966bad054', setting: '3166bc41-7e98-4e03-b34e-ec0f5f2b218e', ac: 10, dc: 90, operation: '睡眠唤醒策略' },
     { sub: '2e601130-5351-4d9d-8e04-252966bad054', setting: 'c36f0eb4-2988-4a70-8eee-0884fc2c2433', ac: 60000, dc: 60000, operation: '睡眠超时' },
-    { sub: '238c9fa8-0aad-41ed-83f4-97be242c8f20', setting: '7bc4a2f9-d8fc-4469-b07b-33eb785aaca0', ac: 10, dc: 10, operation: '处理器调度积极性' },
+    { sub: '238c9fa8-0aad-41ed-83f4-97be242c8f20', setting: '7bc4a2f9-d8fc-4469-b07b-33eb785aaca0', ac: 10, dc: 10, operation: '无人参与睡眠超时' },
   ];
   for (const target of targets) {
     for (const write of writes) {
@@ -4401,24 +4620,36 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
         const expected = ac ? write.ac : write.dc;
         const policy = await read(() => readPowerPolicyIndex(write.setting, ac));
         assertCurrent();
+        const operation = `${verb} ${write.operation}`;
+        if (policy !== null) {
+          if (policy === expected) {
+            skipped.push({ guid: target.guid, name: target.name, operation, reason: '已由系统策略设为目标值' });
+          } else {
+            failed.push({ guid: target.guid, name: target.name, operation, exitCode: 1,
+              detail: `系统策略设为 ${policy}，目标值为 ${expected}，未写入电源计划` });
+          }
+          continue;
+        }
         const planCurrent = await read(() => readPlanPowerIndex(target.guid, write.sub, write.setting, ac));
         assertCurrent();
-        const current = planCurrent ?? policy;
-        const operation = `${verb} ${write.operation}`;
-        if (current === expected) {
+        if (planCurrent === expected) {
           skipped.push({
             guid: target.guid,
             name: target.name,
             operation,
-            reason: planCurrent === expected ? '当前计划已是目标值' : '已由系统策略设为目标值',
+            reason: '当前计划已是目标值',
           });
           continue;
         }
 
-        if (!cachedSleepPowerPlanOptimizationEnabled()) {
-          return { ok: false, stopped: 'preference-disabled-or-unknown', activeGuid: active, activePreserved: false,
-            processed, skippedOverlay, skipped, failed };
-        }
+        const stop = (stopped: NonNullable<SleepPowerPlanOptimizationResult['stopped']>): SleepPowerPlanOptimizationResult =>
+          ({ ok: false, stopped, activeGuid: active, activePreserved: false, processed, skippedOverlay, skipped, failed });
+        if (!cachedSleepPowerPlanOptimizationEnabled()) return stop('preference-disabled-or-unknown');
+        // Each actual write still belongs to the scheme selected at batch start.
+        const activeBeforeWrite = await read(getActiveScheme).catch(() => '');
+        assertCurrent();
+        if (activeBeforeWrite.toLowerCase() !== active.toLowerCase()) return stop('active-scheme-changed-or-unknown');
+        if (!cachedSleepPowerPlanOptimizationEnabled()) return stop('preference-disabled-or-unknown');
         const r = await submit(() => shell.run('powercfg', [verb, target.guid, write.sub, write.setting, String(expected)], 5000, undefined, submitted));
         assertCurrent();
         if (r.exitCode !== 0) {
@@ -4430,14 +4661,15 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
         assertCurrent();
         const afterPolicy = await read(() => readPowerPolicyIndex(write.setting, ac));
         assertCurrent();
-        const after = afterPlan ?? afterPolicy;
-        if (after !== expected) {
+        const policyConflict = afterPolicy !== null && afterPolicy !== expected;
+        if (policyConflict || afterPlan !== expected) {
           failed.push({
             guid: target.guid,
             name: target.name,
             operation: `${operation} 回读校验`,
             exitCode: 1,
-            detail: `期望 ${expected}，实际 ${after === null ? '无法读取' : after}`,
+            detail: policyConflict ? `系统策略设为 ${afterPolicy}，目标值为 ${expected}` :
+              `期望 ${expected}，计划回读 ${afterPlan === null ? '无法读取' : afterPlan}`,
           });
         }
       }
@@ -4510,7 +4742,15 @@ export async function getPowerBtnIdx(isAC: boolean): Promise<PowerBtnIdx | null>
     return null;
   }
 }
-export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx, options: SleepPowerWrite = {}): Promise<SleepTimeoutWriteResult> {
+export async function assertPowerButtonPolicy(isAC: boolean, idx: PowerBtnIdx, submitted: SleepPowerWrite): Promise<void> {
+  const policy = await readPowerPolicyIndex(PW_BTN_ITEM, isAC);
+  await assertSleepPowerWritePublication(submitted);
+  if (policy !== null && policy !== Number(POWER_BTN_QUEUE[idx].val))
+    throw Object.assign(new Error(`Windows 策略已固定${isAC ? '接通电源' : '使用电池'}时的电源按钮动作（${policy}）`),
+      { name: 'PowerButtonPolicyConflict' });
+}
+export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx,
+    options: SleepPowerWrite & { requireActiveYemanPlan?: boolean } = {}): Promise<SleepTimeoutWriteResult> {
   const origin = options.origin === undefined ? 'ordinary' : options.origin;
   if (!['ordinary', 'boot-mode', 'runtime'].includes(origin)) throw new Error('电源按钮写入来源无效');
   const submitted = captureSleepPowerWrite(options, true);
@@ -4528,10 +4768,16 @@ export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx, options: S
         state.enabled !== true || state.fullS4Available !== true)
       throw new Error('完整 S4 休眠未确认，未修改电源按钮');
   }
+  await assertPowerButtonPolicy(isAC, idx, submitted);
+  if (options.requireActiveYemanPlan === true) {
+    const active = await getActiveScheme();
+    await assertSleepPowerWritePublication(submitted);
+    if (active.toLowerCase() !== PW.YEMAN.toLowerCase()) throw new Error('活动电源方案已变更或未确认');
+  }
   await setPowerValueIndex(isAC, PW_BTN_SUB, PW_BTN_ITEM, POWER_BTN_QUEUE[idx].val, submitted);
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   const confirmed = await getPowerBtnIdx(isAC);
-  await assertPowerWriteOwner(submitted);
+  await assertPowerButtonPolicy(isAC, idx, submitted);
   if (confirmed !== idx) throw new Error('电源按钮回读不一致');
   // 注意：不再此处立即激活——由前端做 2 秒防抖重新激活（与 CPU 调度调节器一致），
   // 避免快速多次切换电源按钮时反复激活导致闪烁/卡顿。
@@ -4554,13 +4800,18 @@ export async function isHibernateOff(): Promise<boolean | null> {
   }
   return null;
 }
+async function assertSleepPowerWritePublication(submitted: SleepPowerWrite): Promise<void> {
+  await assertPowerWriteOwner(submitted);
+  if (!submitted.publicationBinding || getSharedPowerLifecycle()?.publicationRevision !== submitted.publicationBinding.revision)
+    throw new Error('电源状态已变化，请在唤醒后重试');
+}
 export async function setHibernate(on: boolean, options: SleepPowerWrite = {}): Promise<RunResult & SleepTimeoutWriteResult> {
   const origin = options.origin === undefined ? 'ordinary' : options.origin;
   if (!['ordinary', 'boot-mode', 'runtime'].includes(origin)) throw new Error('系统休眠写入来源无效');
   const submitted = captureSleepPowerWrite(options, true);
   if (typeof on !== 'boolean') throw new Error('系统休眠参数无效');
   const r1 = await runSleepPowerCommand(['/hibernate', on ? 'on' : 'off'], 10000, submitted);
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   if (r1.exitCode !== 0) {
     throw new Error(`powercfg /hibernate ${on ? 'on' : 'off'} 失败：${(r1.stderr || r1.stdout).trim() || `exit ${r1.exitCode}`}`);
   }
@@ -4568,14 +4819,14 @@ export async function setHibernate(on: boolean, options: SleepPowerWrite = {}): 
   if (on) {
     // “系统休眠”必须使用完整 S4 休眠文件，不能降级为 reduced 类型。
     const r2 = await runSleepPowerCommand(['/hibernate', '/type', 'full'], 10000, submitted);
-    await assertPowerWriteOwner(submitted);
+    await assertSleepPowerWritePublication(submitted);
     if (r2.exitCode !== 0) {
       throw new Error(`powercfg /hibernate /type full 失败：${(r2.stderr || r2.stdout).trim() || `exit ${r2.exitCode}`}`);
     }
     result = r2;
   }
   const confirmed = await readHibernateState();
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   if (confirmed.enabledKnown !== true || confirmed.enabled !== on) throw new Error('系统休眠回读未确认');
   if (on && confirmed.fullS4Available !== true) throw new Error('系统休眠已开启，但完整 S4 休眠未确认');
   return { ...result, saved: true, applied: true };
@@ -4598,20 +4849,20 @@ export async function setHibernateSize(pct: number, options: SleepPowerWrite = {
   const size = Math.max(30, Math.min(100, Math.round(pct)));
   requireSleepPowerAdmission(submitted);
   const before = await readHibernateState();
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   if (before.enabledKnown !== true || !before.enabled || before.fullS4Available !== true) {
     throw new Error('完整 S4 休眠未确认，未修改休眠文件大小');
   }
   const sizeResult = await runSleepPowerCommand(['/hibernate', '/size', String(size)], 10000, submitted);
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   if (sizeResult.exitCode !== 0) {
     throw new Error(`powercfg /hibernate /size 失败：${(sizeResult.stderr || sizeResult.stdout).trim() || `exit ${sizeResult.exitCode}`}`);
   }
   const confirmed = await readHibernateState();
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   if (confirmed.enabledKnown !== true || !confirmed.enabled || confirmed.fullS4Available !== true || await readHibernateSize() !== size)
     throw new Error('休眠文件大小回读不一致');
-  await assertPowerWriteOwner(submitted);
+  await assertSleepPowerWritePublication(submitted);
   return { saved: true, applied: true };
 }
 
@@ -4690,11 +4941,21 @@ const GPU_SCHED_KEY = 'SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers';
 const GPU_SCHED_VALUE = 'HwSchMode';
 // Read the selected ON/OFF setting. Without an override, read Windows' actual
 // GPU state once; merely showing the page must never create a registry value.
-export async function readHardwareGpuSchedule(): Promise<boolean> {
+export async function readHardwareGpuSchedule(origin?: TaskReadPower): Promise<boolean> {
+  const power = origin ?? captureTaskBatchPower();
+  const { powerScope, publicationRevision: powerPublicationRevision } = power;
+  const check = () => {
+    power.check();
+    if (powerPublicationRevision === undefined || getSharedPowerLifecycle()?.publicationRevision !== powerPublicationRevision)
+      throw new Error('电源状态已变化，未确认 GPU 计划状态');
+  };
+  check();
   const v = await registry.read('HKLM', GPU_SCHED_KEY, GPU_SCHED_VALUE);
+  check();
   if (Number(v) === 2) return true;
   if (Number(v) === 1) return false;
-  const state = await invoke<{ ok?: boolean; enabled?: boolean }>('gpuSchedule.getState', {});
+  const state = await invoke<{ ok?: boolean; enabled?: boolean }>('gpuSchedule.getState', { powerScope, powerPublicationRevision });
+  check();
   if (state?.ok === true && typeof state.enabled === 'boolean') return state.enabled;
   throw new Error('无法确认系统硬件加速GPU计划状态');
 }
@@ -4715,15 +4976,24 @@ export async function writeHardwareGpuSchedule(on: boolean): Promise<boolean> {
 }
 
 // 控制中心与 RTSS 开机启动分别管理，各自读取和切换对应的任务计划。
-export async function bootMirrorExists(): Promise<boolean> {
-  try {
-    if (await invoke<boolean>('bootTask.controlCenterPresent', {}, { timeoutMs: 3000 }) === true) return true;
-  } catch { /* Older native builds and uncertain scheduler reads use the existing lookup. */ }
-  return taskExists(BOOT_CONTROL_CENTER_TASK);
+const unconfirmedControlCenter = () => new Error('无法确认控制中心开机任务状态，请刷新后重试');
+async function readControlCenterSlots(power?: TaskReadPower, logonEnabled = false): Promise<[boolean | null, boolean | null]> {
+  const result = await readScheduledTaskState<{canonical: boolean | null; root: boolean | null;
+    canonicalLogonEnabled: boolean | null; rootLogonEnabled: boolean | null}>(
+    'bootTask.controlCenterPresent', {}, power);
+  const slot = (value: unknown) => typeof value === 'boolean' ? value : null;
+  if (logonEnabled) {
+    const enabled = (presence: unknown, value: unknown) => presence === false ? false : presence === true ? slot(value) : null;
+    return [enabled(result?.canonical, result?.canonicalLogonEnabled), enabled(result?.root, result?.rootLogonEnabled)];
+  }
+  return [slot(result?.canonical), slot(result?.root)];
 }
 
-export async function readBootMirrorState(): Promise<boolean> {
-  return taskExists(BOOT_CONTROL_CENTER_TASK);
+export async function readBootMirrorState(power?: TaskReadPower): Promise<boolean> {
+  const slots = await readControlCenterSlots(power, true);
+  if (slots.includes(true)) return true;
+  if (slots.includes(null)) throw unconfirmedControlCenter();
+  return false;
 }
 
 export async function toggleBootMirror(on: boolean): Promise<boolean> {
@@ -4776,10 +5046,10 @@ export function healBootMirror(signal: AbortSignal): Promise<void> {
   return withFirstTaskPower(signal, power => queueBootMirrorWrite(async () => {
     power.check();
     if (bootMirrorPreferenceUnconfirmed) return;
-    const guarded = guardBootMirrorPower(power, getSettingsGeneration());
+    const guarded = guardBootMirrorPower(bindScheduledTaskPower(power), getSettingsGeneration());
     const startup = await readSettingsSection('startupDesired');
     guarded.check();
-    if (startup.bootControlCenter === true && !(await bootMirrorExists())) await toggleTask(BOOT_CONTROL_CENTER_TASK, true, guarded);
+    if (startup.bootControlCenter === true && !(await readBootMirrorState(guarded))) await toggleTask(BOOT_CONTROL_CENTER_TASK, true, guarded);
   }));
 }
 
@@ -4789,8 +5059,8 @@ const rtssBootSlots = ['canonical', 'root'] as const;
 const rtssBootTaskPath = (slot: (typeof rtssBootSlots)[number]) => slot === 'canonical' ? taskPath(BOOT_RTSS_TASK) : BOOT_RTSS_TASK;
 const rtssTaskOwned = (slot: RtssTaskSlot) => slot.definition === 'legacy' || slot.definition === 'coordinated';
 const rtssTaskStateError = () => Error('无法确认 RTSS 开机任务状态，请刷新后重试');
-async function readRtssBootTasks(): Promise<Record<(typeof rtssBootSlots)[number], RtssTaskSlot>> {
-  const facts = await invoke<Record<(typeof rtssBootSlots)[number], RtssTaskSlot>>('bootTask.rtssState', {}, { timeoutMs: 3000 });
+async function readRtssBootTasks(power?: TaskReadPower): Promise<Record<(typeof rtssBootSlots)[number], RtssTaskSlot>> {
+  const facts = await readScheduledTaskState<Record<(typeof rtssBootSlots)[number], RtssTaskSlot>>('bootTask.rtssState', {}, power);
   for (const key of rtssBootSlots) {
     const slot = facts?.[key];
     if (!slot || !rtssTaskDefinitions.includes(slot.definition) || typeof slot.enabled !== 'boolean' ||
@@ -4800,7 +5070,7 @@ async function readRtssBootTasks(): Promise<Record<(typeof rtssBootSlots)[number
 }
 async function confirmedRtssBootTasks(power: TaskPower) {
   power.check();
-  const facts = await readRtssBootTasks();
+  const facts = await readRtssBootTasks(power);
   power.check();
   if (rtssBootSlots.some(key => facts[key].definition === 'unknown')) throw rtssTaskStateError();
   return facts;
@@ -4834,8 +5104,8 @@ async function removeOwnedRtssBootTasks(power: TaskPower, beforeDelete?: () => P
   await power.confirm();
   return removed;
 }
-export async function readBootRtssState(): Promise<boolean> {
-  const facts = await readRtssBootTasks();
+export async function readBootRtssState(power?: TaskReadPower): Promise<boolean> {
+  const facts = await readRtssBootTasks(power);
   if (rtssBootSlots.some(key => facts[key].enabled)) return true;
   if (rtssBootSlots.some(key => facts[key].definition === 'unknown')) throw rtssTaskStateError();
   return false;
@@ -4907,14 +5177,13 @@ export async function getRotationEnabled(): Promise<boolean | null> {
 }
 
 // Windows 任务栏搜索状态
-export async function searchState(): Promise<'hidden' | 'trimmed' | 'full'> {
-  const sysDir = 'C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy';
-  if (!(await fs.exists(sysDir))) return 'hidden';
-  if (!(await fs.exists(`${sysDir}\\SearchHost.exe`))) return 'trimmed';
-  return 'full';
+export async function searchState(origin?: TaskReadPower): Promise<'hidden' | 'trimmed' | 'full'> {
+  const status = await readScheduledTaskState<unknown>('startup.searchState', {}, origin);
+  if (status === 'hidden' || status === 'trimmed' || status === 'full') return status;
+  throw new Error('无法确认 Windows 搜索状态');
 }
-export function openSearchFolder(): Promise<boolean> {
-  return executePowerScoped('explorer.exe', ['C:\\SOFT\\精简掉的系统文件\\SearchHost']);
+export function openSearchFolder(isCurrent?: () => boolean): Promise<boolean> {
+  return executePowerScoped('explorer.exe', ['C:\\SOFT\\精简掉的系统文件\\SearchHost'], isCurrent);
 }
 
 export function openStartupTaskTool(): Promise<boolean> {
@@ -4995,7 +5264,7 @@ export async function steamStop(state: import('./steamUi').SteamUiState, intent:
 let steamLaunchInFlight = false;
 /** Only an actual in-flight command blocks another explicit launch. No time-based cooldown. */
 export function steamLaunchPending(): boolean { return steamLaunchInFlight; }
-export async function launchSteam(options?: { userInitiated: true; isCurrent?:()=>boolean; selectedExecutable?:string }): Promise<boolean> {
+export async function launchSteam(options?: { userInitiated: true; isCurrent?:()=>boolean; selectedExecutable?:string; powerScope?:SharedPowerWriteScope }): Promise<boolean> {
   if (options?.userInitiated !== true) throw new Error('Steam 只允许手动启动，不恢复上次启动操作');
   const selectedExecutable = options.selectedExecutable;
   if (selectedExecutable !== undefined && (typeof selectedExecutable !== 'string' || !/(?:^|[\\/])steam\.exe$/i.test(selectedExecutable)))
@@ -5008,7 +5277,9 @@ export async function launchSteam(options?: { userInitiated: true; isCurrent?:()
     // Native rechecks presence under the shared transaction lock. A separate
     // frontend process/CDP read only delays the user's explicit cold start.
     checkpoint();
-    const result = await invoke<{ok:boolean;reason?:string;dispatched?:boolean;alreadyRunning?:boolean}>('steam.ui.launch', selectedExecutable === undefined ? { userInitiated: true } : { userInitiated: true, selectedExecutable }, { timeoutMs: 10000 });
+    const result = await invoke<{ok:boolean;reason?:string;dispatched?:boolean;alreadyRunning?:boolean}>('steam.ui.launch', {
+      userInitiated:true, ...(selectedExecutable===undefined?{}:{selectedExecutable}), ...(options.powerScope?{powerScope:options.powerScope}:{}),
+    }, { timeoutMs: 10000 });
     if (result?.ok !== true) throw new Error('Steam 启动未发出：' + (result?.reason || '原生组件未确认，请更新 YMCC'));
     return result.dispatched===true&&result.alreadyRunning===false;
   } finally { steamLaunchInFlight = false; }
@@ -5016,7 +5287,7 @@ export async function launchSteam(options?: { userInitiated: true; isCurrent?:()
 
 /** Explicit linked-program action. Only a literal Steam executable joins the Steam owner. */
 export async function launchSteamAddon(executable:string, options?:{
-  userInitiated:true;isCurrent?:()=>boolean;onDispatched?:()=>void;
+  userInitiated:true;isCurrent?:()=>boolean;onDispatched?:()=>void;powerScope?:SharedPowerWriteScope;
 }):Promise<boolean> {
   if (options?.userInitiated !== true) throw new Error('联动程序只允许手动启动');
   if (options.isCurrent && !options.isCurrent()) throw new Error('启动请求已取消或过期');

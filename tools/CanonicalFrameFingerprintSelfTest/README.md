@@ -2,7 +2,7 @@
 
 Offline .NET 10 / Python 3 comparison of the actual saved CanonicalFrameHash and AppendFrameHashBits functions against the production memo helper. No Host launch, vendor assembly execution, device access, report submission, or upstream code execution occurs.
 
-Run from G:/YeManCC-Work, using a new evidence directory for each run:
+Run from G:/YeManCC-Work. By default the report is printed and workspace scratch is cleaned; use `--output` only to retain a fresh evidence directory:
 
 ```powershell
 python Mainline/YeManCC-source/YeManCC/tools/CanonicalFrameFingerprintSelfTest/run.py `
@@ -10,7 +10,7 @@ python Mainline/YeManCC-source/YeManCC/tools/CanonicalFrameFingerprintSelfTest/r
   --output G:/YeManCC-Work/Build/Validation/VirtualGamepadPerf-20261014/upstream/fingerprint-evidence/new-offline-run
 ```
 
-Both paths are required. The output directory contains generated comparison functions, fault fixture, build/run logs, results, compiler outputs, CLI home, package cache, and temporary files. Keep existing evidence directories unchanged.
+Only `--before` is required. Input and output are restricted to ordinary paths in the G: workspace; existing output directories are never overwritten. The retained output directory contains generated comparison functions, fault fixture, build/run logs, results, compiler outputs, CLI home, package cache, and temporary files. Keep existing evidence directories unchanged.
 
 The runner extracts the two real saved functions, changes only the SHA tail for the measured candidate, and checks that the actual integrated function matches it (including the permitted comment update). The fault fixture is the exact helper source with only its class name and SHA call target replaced; it adds no production hooks.
 

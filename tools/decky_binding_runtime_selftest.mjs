@@ -439,7 +439,7 @@ assert(exitQuery&&!exitQuery[1].includes('requestExitFence'),'A query/cancelled 
 assert(/case WM_ENDSESSION:\s*if \(w\) \{g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Confirmed OS session end must fence before serial cleanup');
 // Admit the exact dialog retirement and input-owner prefix, not arbitrary work before the fence.
 assert(/case WM_DESTROY:\s*(?:\{\s*(?:g_queuedFileDialog[.]reset\(\);\s*retireShowingFileDialog\(h, true\);\s*)?const bool normalExit=g_exitRequested[.]load\(std::memory_order_acquire\);\s*(?:if\(h==g_hwnd\)ymcc::keyfeedback::publishWindowEpoch\(h,0\);\s*)?(?:clearTemporaryNotification\(h\);\s*)?g_wakeGameRecoveryStatusWindow[.]store\(nullptr, std::memory_order_release\);\s*(?:steamControllerCursorShutdown\(\);\s*)?if\(!normalExit\)inputCaptureBeginExitOwner\(0,"window-destroy"\);[^\r\n]*\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);\s*nativeAyaLightingSessionStop/.test(mainText),'Actual main-window destruction must seal Decky');
-assert(/if \(!g_exitRequested[.]compare_exchange_strong\(expected, true\)\) return;\r?\n\s*(?:closeSharedPowerMirrors\(\);\s*)?(?:g_gamepadSerialEventMailbox->retire\(\);\s*)?(?:GameSteamContext::cancelCompletionNotice\(\);\s*g_steamTrackerCompletionDispatcher->retire\(\);\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Only accepted explicit exit may seal Decky');
+assert(/if \(!g_exitRequested[.]compare_exchange_strong\(expected, true\)\) return;\r?\n\s*(?:mousePolicyRequestStopForExit\(\);\s*)?(?:closeSharedPowerMirrors\(\);\s*)?(?:g_gamepadSerialEventMailbox->retire\(\);\s*)?(?:GameSteamContext::cancelCompletionNotice\(\);\s*g_steamTrackerCompletionDispatcher->retire\(\);\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Only accepted explicit exit may seal Decky');
 const ready=extractDeckyReady(mainText);
 const override=process.env.YMCC_DECKY_WAKE_READY_OVERRIDE;
 const intentText=override?fs.readFileSync(override,'utf8'):ready.code;
@@ -503,9 +503,9 @@ fs.writeFileSync(postFile,postSource);consumer.postQueue={origin:'native/main.cp
 const admissionStart=mainText.match(/    config[.]launchAdmission=\s*\[\]\(\) -> ymcc::deckysidebar::LaunchAdmission \{/);const admissionBegin=admissionStart?.index??-1;
 assert(admissionBegin>=0,'Missing actual launch admission');const admissionClose='\n        };';const admissionEnd=mainText.indexOf(admissionClose,admissionBegin)+admissionClose.length;assert(admissionEnd>admissionBegin,'Missing exact admission lambda end');
 const offlineAdmission=mainText.slice(admissionBegin,admissionEnd).trim().replace(/^config.launchAdmission=/,'return ');
-const healthBegin=mainText.indexOf('    config.connectionHealth='),healthEnd=mainText.indexOf('\n    };',healthBegin)+7;
+const healthBegin=mainText.indexOf('    config.scopedConnectionHealth='),healthEnd=mainText.indexOf('\n    };',healthBegin)+7;
 assert(healthBegin>=0&&healthEnd>healthBegin,'Missing exact connection health lambda');
-const offlineHealth=mainText.slice(healthBegin,healthEnd).trim().replace(/^config.connectionHealth=/,'return ');
+const offlineHealth=mainText.slice(healthBegin,healthEnd).trim().replace(/^config[.]scopedConnectionHealth=/,'return adaptFixtureHealth(').replace(/;$/,');');
 const changedGuard=mainText.match(/            if \(state.phase != "starting"[^\r\n]+g_deckyMirrorBroker.stop\(\); \}/)?.[0];
 assert(changedGuard,'Missing actual runtime owner broker cleanup guard');
 const changedStart=mainText.indexOf('    config.changed='),changedDemand=mainText.indexOf('            g_steamModeObserver.setDemand(',changedStart),changedStop=mainText.indexOf(changedGuard,changedDemand);

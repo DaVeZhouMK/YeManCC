@@ -1,0 +1,26 @@
+{
+  "archive": "YeManCC-logs-20261209-143557-10012-3069046-4",
+  "archiveSha256": "ea6d56a76aff4834290afb01a5a14d2d3bf8e8323adae8eab645a486aeb25771",
+  "member": "sleep-facts.log",
+  "memberSha256": "a304bbae109b98e17860a576d05734b1c846863567bd6d57f845aa19edc0998c",
+  "lines": [13, 15, 16, 17, 18, 19],
+  "writerInstanceId": "native:10012:134412686970261220",
+  "generation": 9016,
+  "entryFileTime100ns": 134412707368927020,
+  "exitFileTime100ns": 134412715985514854,
+  "entryReceiptOffsetMs": 1015,
+  "exitReceiptOffsetMs": 862707,
+  "entryReason": 12,
+  "exitReason": 1,
+  "fields": {
+    "DurationInUs": 861660978,
+    "ScreenOffDurationInUs": 861659354,
+    "SleepDurationInUs": 0,
+    "SleepEntered": false,
+    "IsCsSessionInProgressOnExit": false,
+    "DripsResidencyInUs": 0,
+    "HwDripsResidencyInUs": 0,
+    "BootId": 1,
+    "ScenarioInstanceIdV2": 1
+  }
+}

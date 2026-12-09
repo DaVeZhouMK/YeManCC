@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
+#include <optional>
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <fstream>
@@ -28,11 +30,13 @@ static void ipc_on(const std::string& name,std::function<json(const json&)> hand
 using namespace ymcc::sleeppower;
 static SharedPowerV1 fixturePower;
 static RevocationMirrors displayRevocations;
-static int __cdecl readPower(SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(*out))return 0;*out=fixturePower;return 1;}
-static bool captureSharedPowerLifecycle(SharedPowerV1& value){return capturePower(&readPower,value);}
-static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return powerCurrent(&readPower,value);}
-static auto observeSharedPowerRevocation(const SharedPowerV1& value){return displayRevocations.observe(&readPower,value);}
+static int __cdecl readSharedSystemPower(SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(*out))return 0;*out=fixturePower;return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& value){return capturePower(&readSharedSystemPower,value);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return powerCurrent(&readSharedSystemPower,value);}
+static auto observeSharedPowerRevocation(const SharedPowerV1& value){return displayRevocations.observe(&readSharedSystemPower,value);}
 // ORIGINAL_POWER_SCOPE
+using IpcFn=std::function<json(const json&)>;
+// ORIGINAL_DISPLAY_QUEUE
 static bool revokeBeforePreference=false;
 static bool nativeRememberDisplayPreference(const json& patch,const std::function<bool()>& current){if(revokeBeforePreference)displayRevocations.revoke();if(!current())return false;++preferenceWrites;return ymcc::bootPreferences::rememberDisplay(document,patch);}
 static unsigned topologyCalls=0;
@@ -48,6 +52,7 @@ static LONG fixtureSetDisplayConfig(UINT32 pathCount, DISPLAYCONFIG_PATH_INFO* p
 #define SetDisplayConfig fixtureSetDisplayConfig
 #define ChangeDisplaySettingsExW fixtureChangeDisplaySettingsExW
 #define EnumDisplaySettingsExW fixtureEnumDisplaySettingsExW
+static void appendNativeLifecycleLog(const char*,const json&){}
 // ORIGINAL_DISPLAY_REGISTRATION
 #undef EnumDisplaySettingsExW
 #undef ChangeDisplaySettingsExW
@@ -132,14 +137,39 @@ int main(int argc,char** argv){
     need(error=="DISPLAY_POWER_EXPIRED"&&fixtureDisplayApplies==(committed?1u:0u)&&preferenceWrites==0,"Display power boundary failed: "+stage);
     controls.push_back("power-"+stage);
    }
+   for(const std::string boundary:{"list-current","list-stale-dispatch","list-stale-enumerate"}){
+    reset(defaults,wire);auto request=args;request["powerPublicationRevision"]=std::uint64_t(2);
+    if(boundary=="list-stale-dispatch")++fixturePower.publicationRevision;
+    if(boundary=="list-stale-enumerate")fixtureDisplayBoundary=[](const char* at){if(std::string_view(at)=="enumerate")++fixturePower.publicationRevision;};
+    error.clear();json received;try{received=chargeHandlers.at("display.setMode")(request);}catch(const std::exception& e){error=e.what();}
+    if(boundary=="list-current")need(error.empty()&&received.value("ok",false)&&fixtureDisplayApplies==1,"Current mode list could not select mode");
+    else need(error=="DISPLAY_POWER_EXPIRED"&&fixtureDisplayTests==0&&fixtureDisplayApplies==0,"Old display list reached the OS write boundary: "+boundary);
+    controls.push_back(boundary);
+   }
    const std::map<std::string,UINT32> expectedTopologies={{"internal",SDC_TOPOLOGY_INTERNAL},{"external",SDC_TOPOLOGY_EXTERNAL},{"clone",SDC_TOPOLOGY_CLONE},{"extend",SDC_TOPOLOGY_EXTEND}};
+#ifdef YMCC_FIXTURE_DISPLAY_QUEUE
+   const auto applyTopology=[](const json& request){return bindQueuedPowerRequest(g_queuedPowerRequests.at("display.setTopology"),request)(request);};
+#else
    const auto& applyTopology=chargeHandlers.at("display.setTopology");
+#endif
    for(const auto& request:wires.at("topologies")){
     reset(defaults,wire);topologyCalls=0;
     const auto topology=request.at("topology").get<std::string>();
     need(applyTopology(request)==true&&topologyCalls==1&&topologyFlags==(SDC_APPLY|expectedTopologies.at(topology))&&preferenceWrites==0,"Wrong topology dispatch: "+topology);
     controls.push_back("topology-"+topology);
    }
+#ifdef YMCC_FIXTURE_DISPLAY_QUEUE
+   {
+    reset(defaults,wire);topologyCalls=0;
+    const auto& request=wires.at("topologies").at(0);
+    auto old=bindQueuedPowerRequest(g_queuedPowerRequests.at("display.setTopology"),request);
+    displayRevocations.revoke();
+    error.clear();try{old(request);}catch(const std::exception& e){error=e.what();}
+    need(error=="DISPLAY_POWER_EXPIRED"&&topologyCalls==0,"Revoked queued topology reached OS");
+    need(applyTopology(request)==true&&topologyCalls==1,"Fresh topology failed at same publication");
+    controls.push_back("topology-same-publication-queue-revocation");
+   }
+#endif
    for(const std::string boundary:{"missing-scope","missing-publication","stale-notification","same-scope-republished","invalid","os-error","revoked-after-commit"}){
     reset(defaults,wire);topologyCalls=0;topologyResult=ERROR_SUCCESS;revokeAtTopologyCall=false;
     auto request=wires.at("topologies").at(0);

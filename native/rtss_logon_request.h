@@ -22,10 +22,8 @@ inline Clock sample() noexcept {
     if(!QueryUnbiasedInterruptTime(&c.awake100ns))return {};
     return c;
 }
-inline constexpr bool current(const Request& request,Clock now,std::uint64_t lastBoundaryMs) noexcept {
-    const auto start=request.submitted;
-    if(request.version!=1||!request.pid||!start.tickMs||!start.awake100ns||
-       lastBoundaryMs>=start.tickMs||now.tickMs<start.tickMs||now.awake100ns<start.awake100ns)return false;
+inline constexpr bool continuous(Clock start,Clock now) noexcept {
+    if(!start.tickMs||!start.awake100ns||now.tickMs<start.tickMs||now.awake100ns<start.awake100ns)return false;
     const auto elapsed=now.tickMs-start.tickMs;
     if(elapsed>maxAgeMs)return false;
     const auto wall100ns=elapsed*10000;
@@ -34,5 +32,8 @@ inline constexpr bool current(const Request& request,Clock now,std::uint64_t las
     // No power decision comes from these clocks. This only rejects delivery
     // that crossed a sleep interval before the existing owner could bind it.
     return difference<=clockTolerance100ns;
+}
+inline constexpr bool current(const Request& request,Clock now,std::uint64_t lastBoundaryMs) noexcept {
+    return request.version==1&&request.pid&&lastBoundaryMs<request.submitted.tickMs&&continuous(request.submitted,now);
 }
 }

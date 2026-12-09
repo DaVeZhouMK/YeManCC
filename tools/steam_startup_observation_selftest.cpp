@@ -47,7 +47,7 @@ static struct { HANDLE confirmAndIdle(const Session&,bool,bool,std::nullptr_t = 
 static struct {
  std::mutex mutex;json state;
  bool requestRefresh(const Session&,bool=true){return true;}
- bool requestDeckyHealthRefresh(const Session& session){return requestRefresh(session,false);}
+ bool requestDeckyHealthRefresh(const Session& session,const ymcc::sleeppower::SharedPowerV1&){return requestRefresh(session,false);}
  // This fixture supplies no accepted publication ID; reuse is tested with the real observer.
  bool canReuseDeckyHealthPublication(const Session&,std::uint64_t)const{return false;}
  bool requestAdmissionRefresh(const Session& session,bool (*satisfied)(const Session&,const json&,bool)){return satisfied(session,current(),false)||requestRefresh(session);}

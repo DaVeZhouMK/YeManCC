@@ -13,7 +13,7 @@ const unitBundle=await build({stdin:{contents:"export * from './src/bridge/monit
 const model=await import('data:text/javascript;base64,'+Buffer.from(unitBundle.outputFiles[0].text).toString('base64'));
 const start=1700000000000, checks=[];
 function harness(){let now=start,id=0,maxTimers=0;const timers=new Map(),events=[];const gate=model.createHudFpsVisibilityGate({now:()=>now,emit:ready=>events.push({at:now,ready}),setTimer(fn,ms){const next=++id;timers.set(next,{fn,at:now+ms});maxTimers=Math.max(maxTimers,timers.size);return next},clearTimer:id=>timers.delete(id)});return {gate,timers,events,get now(){return now},get maxTimers(){return maxTimers},set(t){now=t},advance(t){now=t;for(const [key,timer] of [...timers])if(timer.at<=now){timers.delete(key);timer.fn()}}};}
-function data(at, patch={}){return {...model.makeHudFixture(),source:'ymcc-uniform',stale:false,fpsObservedAt:at,fpsTarget:'session|generation|2077|created',freshUntil:{fps:at+5000},...patch};}
+function data(at, patch={}){return {...model.makeHudFixture(),source:'ymcc-uniform',stale:false,fpsSource:'hwinfo-presented',fpsObservedAt:at,fpsTarget:'session|generation|2077|created',freshUntil:{fps:at+5000},...patch};}
 const run=(name,body)=>{body();checks.push(name)};
 run('genuine FPS >=1 observes 3s before entry',()=>{const h=harness();for(const dt of [0,1000,2000,2999,3000]){h.set(start+dt);h.gate.accept(data(h.now,{values:{fps:1}}));assert.equal(h.gate.ready(),dt>=3000)}assert.equal(h.events.length,1);assert.equal(h.maxTimers,1);h.gate.dispose();assert.equal(h.timers.size,0)});
 run('one cached success cannot enter after 3s, including repeat deliveries',()=>{const h=harness(),d=data(start);for(const dt of [0,1000,2000,3000,4999]){h.set(start+dt);h.gate.accept(d);assert.equal(h.gate.ready(),false)}h.advance(start+5000);assert.equal(h.gate.ready(),false);assert.equal(h.timers.size,0)});
@@ -22,20 +22,20 @@ run('target changes and proof regression restart entry',()=>{for(const variant o
 run('silent gap between accepts and clock reversal restart entry',()=>{const h=harness();for(let dt=0;dt<=3000;dt+=1000){h.set(start+dt);h.gate.accept(data(h.now))}h.set(start+9000);h.gate.accept(data(h.now));assert(!h.gate.ready());h.set(start+8000);h.gate.accept(data(h.now));assert(!h.gate.ready())});
 run('missing, stale, malformed proofs never show; fixture previews remain immediate',()=>{for(const patch of [{values:{fps:null}},{values:{fps:0}},{values:{fps:.9}},{values:{fps:-1}},{stale:true},{fpsObservedAt:undefined},{fpsTarget:undefined},{fpsObservedAt:start+1},{freshUntil:{fps:start+7000}}]){const h=harness();h.gate.accept(data(start,patch));assert(!h.gate.ready());assert.equal(h.timers.size,0)}const h=harness();h.gate.accept(model.makeHudFixture());assert(h.gate.ready());h.gate.accept({...model.makeHudFixture(),values:{fps:null}});assert(!h.gate.ready())});
 run('dispose clears owned timers and rejects queued callbacks',()=>{const h=harness();h.gate.accept(data(start));const callback=[...h.timers.values()][0].fn;h.gate.dispose();h.set(start+5000);callback();h.gate.accept(data(h.now));assert.equal(h.timers.size,0);assert.deepEqual(h.events,[])});
-run('FPS keeps its selected shell; dependent statistics hide without qualified FPS',()=>{const fields=Object.fromEntries(model.HUD_METRICS.map(m=>[m.id,true]));for(const hide of [false,true]){const d=model.makeHudFixture();d.values.fps=0;for(const visible of [model.hudVisibleFields(fields,d,hide),model.hudVisibleFields(fields,model.makeHudFixture(),hide,false)]){for(const key of model.HUD_FPS_FAMILY)assert.equal(visible[key],key==='fps');assert.equal(visible.cpuPower,true)}const off=model.hudVisibleFields({...fields,fps:false},d,hide);assert.equal(off.fps,false)}assert.equal(model.hudMetricAvailable({...model.makeHudFixture(),values:{fps:null,fpsLimit:120}},'fpsLimit'),false)});
-run('family dependencies update when standalone FPS switch is off; bounded proofs preserved',()=>{const fields=Object.fromEntries(model.HUD_METRICS.map(m=>[m.id,m.id==='fpsLimit']));const a=data(start),b=data(start+1000);assert(!model.sameHudData(a,b,fields));assert(!model.sameHudData(a,{...a,values:{...a.values,fps:null}},fields));const bounded=model.boundedHudData(a);assert.equal(bounded.fpsObservedAt,start);assert.equal(bounded.fpsTarget,a.fpsTarget)});
-run('source handoff preserves qualification across second/millisecond timestamp ordering',()=>{
+run('FPS keeps its selected shell; dependent statistics hide without qualified FPS',()=>{const fields=Object.fromEntries(model.HUD_METRICS.map(m=>[m.id,true]));for(const hide of [false,true]){const d=model.makeHudFixture();d.values.fps=0;for(const visible of [model.hudVisibleFields(fields,d,hide),model.hudVisibleFields(fields,model.makeHudFixture(),hide,false)]){for(const key of model.HUD_FPS_FAMILY)assert.equal(visible[key],key==='fps');assert.equal(visible.cpuPower,true);assert.equal(visible.fpsLimit,true)}const off=model.hudVisibleFields({...fields,fps:false},d,hide);assert.equal(off.fps,false)}});
+run('family dependencies update when standalone FPS switch is off; bounded proofs preserved',()=>{const fields=Object.fromEntries(model.HUD_METRICS.map(m=>[m.id,m.id==='fps1']));const a=data(start),b=data(start+1000);assert(!model.sameHudData(a,b,fields));assert(!model.sameHudData(a,{...a,values:{...a.values,fps:null}},fields));const bounded=model.boundedHudData(a);assert.equal(bounded.fpsObservedAt,start);assert.equal(bounded.fpsTarget,a.fpsTarget)});
+run('the two HWiNFO sources track their own observation order',()=>{
  const h=harness();for(let dt=0;dt<=3000;dt+=1000){h.set(start+dt);h.gate.accept(data(h.now,{fpsSource:'hwinfo-presented'}));}assert(h.gate.ready());
- h.set(start+4100);h.gate.accept(data(h.now,{fpsSource:'rtss'}));assert(h.gate.ready());
+ h.set(start+4100);h.gate.accept(data(h.now,{fpsSource:'hwinfo-displayed'}));assert(h.gate.ready());
  h.set(start+4500);h.gate.accept(data(start+4000,{fpsSource:'hwinfo-presented'}));assert(h.gate.ready(),'return to fresh preferred HW must not restart 3s entry');
  assert.deepEqual(h.events.map(e=>e.ready),[true]);assert.equal(h.maxTimers,1);
  h.set(start+4600);h.gate.accept(data(start+3500,{fpsSource:'hwinfo-presented'}));assert(!h.gate.ready(),'a rollback within the same source still resets');
 });
 run('source proofs survive bounded projection and trigger family updates',()=>{
  const a=data(start,{fpsSource:'hwinfo-presented'}),b={...a,fpsSource:'rtss'};
- assert.equal(model.boundedHudData(a).fpsSource,'hwinfo-presented');assert.equal(model.boundedHudData(b).fpsSource,'rtss');
+ assert.equal(model.boundedHudData(a).fpsSource,'hwinfo-presented');assert.equal(model.boundedHudData(b).values.fps,null);
  assert.equal(model.boundedHudData({...a,fpsSource:'unknown'}).fpsSource,undefined);
- assert(!model.sameHudData(a,b,{fpsLimit:true}));
+ assert(!model.sameHudData(a,b,{fps1:true}));assert(model.sameHudData(a,b,{fpsLimit:true}));
 });
 run('continuous nonzero HW FPS resumes after delayed delivery without a second entrance wait',()=>{
  for(const expiredProjection of [false,true]){
@@ -67,8 +67,8 @@ window.__reset=async(layout,hide,showFPS)=>{renderer?.dispose();app?.unmount();i
  inlineAge=createHudAgeLease({now:()=>Date.now(),emit:v=>inlineData.value=v,setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id)});
  renderer=mountMonitorHud(document.querySelector('#output'),{preferences:prefs,data:current,onSize:()=>++sizes});
  app=createApp({setup:()=>()=>h(MonitorHudTemplate,{appearance:inlinePrefs.value.ymcc,fields:inlinePrefs.value.ymcc.fields,data:inlineData.value})});app.mount('#inline');await nextTick();};
-window.__feed=async(dt,observation=dt,target=2077,fps=120,source='rtss')=>{const at=1700000000000+dt,seen=1700000000000+observation;window.__time=at;
- const packet={ts:at,fps,fpsSource:source,fpsObservedAt:seen,fpsValidUntil:seen+(source==='hwinfo-presented'?6000:5000),fpsPollPeriodMs:source==='hwinfo-presented'?3000:0,pid:target,processCreated:'created',fps1:82,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:seen,fps1ValidUntil:seen+5000,fps1PollPeriodMs:0,game:'game',gpu:50,packagePower:30,frametime:8.3,frameTimeSource:'rtss-current-frame',frameTimeTs:seen,frameTimeValidUntil:seen+5000,frameTimePollPeriodMs:0,frameTimes:[8,8.1,8.3]};
+window.__feed=async(dt,observation=dt,target=2077,fps=120,source='hwinfo-presented')=>{const at=1700000000000+dt,seen=1700000000000+observation;window.__time=at;
+ const packet={ts:at,fps,fpsSource:source,fpsObservedAt:seen,fpsValidUntil:seen+5000,fpsPollPeriodMs:0,pid:target,processCreated:'99',fps1:82,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:seen,fps1ValidUntil:seen+5000,fps1PollPeriodMs:0,game:'game',gpu:50,packagePower:30,frametime:8.3,frameTimeSource:source==='rtss'?'rtss-current-frame':'hwinfo-presented-avg',frameTimeTs:seen,frameTimeValidUntil:seen+5000,frameTimePollPeriodMs:0,frameTimes:[8,8.1,8.3]};
  const top={ts:at,tdpW:30,fpsLimit:120,fpsLimitValid:true,fpsLimitTs:at,fpsLimitSource:'rtss-global'};
  current=hudFromUniformSnapshot({session:1,generation:1,collectedAt:at,hwDown:false,top,fps:fps===null?null:packet},at);
  const frame=JSON.parse(JSON.stringify({type:'desktop-hud',protocol:1,hudId:1,nonce:'fps-entry-test-nonce',seq:1,expiresAt:at+6000,show:true,preferences:prefs,data:current}));
@@ -104,35 +104,38 @@ try{browser=await chromium.launch({headless:true,executablePath:'C:/Program File
  for(const layout of layouts)for(const hide of [true,false])for(const showFPS of [true,false]){
    await page.evaluate(args=>window.__reset(...args),[layout,hide,showFPS]);await page.evaluate(()=>window.__feed(0,0,2077,null));let baseline=await shape();empty(baseline);
    for(const dt of [1000,2000,3000,3999]){await page.evaluate(dt=>window.__feed(dt),dt);const s=await shape();empty(s);for(let i=0;i<s.length;i++){assert(Math.abs(s[i].width-baseline[i].width)<.1);assert(Math.abs(s[i].height-baseline[i].height)<.1,JSON.stringify({layout,hide,showFPS,dt,baseline,actual:s}))}}
-   await page.evaluate(()=>window.__feed(4000));let admitted=await shape();for(const s of admitted){assert(s.family.includes('fpsLimit'));assert(s.family.includes('fps1'));assert(s.family.includes('frametimeGraph'));assert.equal(s.family.includes('fps'),showFPS);assert.equal(s.images,1);if(showFPS){assert(s.curveRect.top>=s.readoutRect.bottom-.5,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.left-s.readoutRect.left)<1,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.width-s.readoutRect.width)<1,JSON.stringify({layout,...s}))}}
+   await page.evaluate(()=>window.__feed(4000));let admitted=await shape();for(const s of admitted){assert(s.family.includes('fps1'));assert(s.family.includes('frametimeGraph'));assert.equal(s.family.includes('fps'),showFPS);assert.equal(s.images,layout==='transparent'?0:1);if(showFPS){if(layout==='singleRow')assert(s.curveRect.left>=s.readoutRect.right-.5,JSON.stringify({layout,...s}));else{assert(s.curveRect.top>=s.readoutRect.bottom-.5,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.left-s.readoutRect.left)<1,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.width-s.readoutRect.width)<1,JSON.stringify({layout,...s}))}}}
    await page.evaluate(()=>window.__feed(7000,4000));const held=await shape();for(let i=0;i<held.length;i++){assert.deepEqual(held[i].family,admitted[i].family);assert(Math.abs(held[i].width-admitted[i].width)<.1)}
    await page.evaluate(()=>window.__feed(9000,4000));empty(await shape());
    for(const dt of [10000,11000,12000]){await page.evaluate(dt=>window.__feed(dt),dt);empty(await shape())}
-   await page.evaluate(()=>window.__feed(13000));for(const s of await shape())assert(s.family.includes('fpsLimit'));
+   await page.evaluate(()=>window.__feed(13000));for(const s of await shape())assert(s.family.includes('fps1'));
    await page.evaluate(()=>window.__feed(14000,14000,2077,0));empty(await shape());
    await page.evaluate(()=>window.__feed(15000,15000,2077,.9));empty(await shape());
    for(const dt of [16000,17000,18000]){await page.evaluate(dt=>window.__feed(dt,dt,2077,1),dt);empty(await shape())}
-   await page.evaluate(()=>window.__feed(19000,19000,2077,1));for(const s of await shape())assert(s.family.includes('fpsLimit'));
+   await page.evaluate(()=>window.__feed(19000,19000,2077,1));for(const s of await shape())assert(s.family.includes('fps1'));
    await page.evaluate(()=>window.__feed(20000,20000,99));empty(await shape());
    scenarios.push({layout,hide,showFPS});
  }
- await page.evaluate(()=>window.__reset('capsule',true,true));for(const dt of [0,1000,2000,3000])await page.evaluate(dt=>window.__feed(dt),dt);for(const s of await shape())assert(s.family.includes('fpsLimit'));
+ await page.evaluate(()=>window.__reset('capsule',true,true));for(const dt of [0,1000,2000,3000])await page.evaluate(dt=>window.__feed(dt),dt);for(const s of await shape())assert(s.family.includes('fps1'));
  await page.evaluate(()=>{window.__time=1700000008000});await page.clock.runFor(5001);empty(await page.evaluate(()=>window.__shape()));checks.push('silent producer deadline removes family in output and inline preview');
  await page.evaluate(()=>window.__reset('capsule',true,true));
  for(const dt of [0,1000,2000,3000])await page.evaluate(dt=>window.__feed(dt,dt,2077,120,'hwinfo-presented'),dt);
- for(const s of await shape())assert(s.family.includes('fpsLimit'));
- for(const [dt,observed,source] of [[4100,4100,'rtss'],[4500,4000,'hwinfo-presented']]){
-  await page.evaluate(args=>window.__feed(args[0],args[1],2077,120,args[2]),[dt,observed,source]);
-  for(const s of await shape()){assert(s.family.includes('fpsLimit'),JSON.stringify({source,...s}));assert.equal(s.fpsText,'120')}
+ for(const s of await shape())assert(s.family.includes('fps1'));
+ await page.evaluate(()=>window.__feed(4100,4100,2077,199,'rtss'));
+ for(const s of await shape()){
+  assert.equal(s.fpsText,'FPS');assert.deepEqual(s.family,['fps']);assert(!s.text.includes('199'));
  }
- checks.push('actual Vue output and inline preview keep real FPS visible across RTSS-to-HW clock ordering');
+ for(const carrier of ['output','inline'])assert.equal(await page.locator('#'+carrier+' [data-hud-metric="fpsLimit"]').count(),1);
+ await page.evaluate(()=>window.__feed(4500,4000));
+ for(const s of await shape()){assert(s.family.includes('fps1'),JSON.stringify(s));assert.equal(s.fpsText,'120')}
+ checks.push('actual Vue output and inline preview withdraw RTSS FPS and curve, preserve cap, and recover on valid HWiNFO');
  await page.evaluate(()=>window.__reset('capsule',true,true));
  for(const dt of [0,1000,2000,3000])await page.evaluate(dt=>window.__feed(dt,dt,2077,120,'hwinfo-presented'),dt);
- for(const s of await shape())assert(s.family.includes('fpsLimit'));
- await page.evaluate(()=>{window.__time=1700000009000});await page.clock.runFor(10000);
+ for(const s of await shape())assert(s.family.includes('fps1'));
+ await page.evaluate(()=>{window.__time=1700000008000});await page.clock.runFor(10000);
  for(const s of await page.evaluate(()=>window.__shape())){assert.deepEqual(s.family,['fps']);assert.equal(s.fpsText,'FPS')}
  await page.evaluate(()=>window.__feed(9200,6000,2077,120,'hwinfo-presented'));
- for(const s of await shape()){assert(s.family.includes('fpsLimit'),JSON.stringify(s));assert.equal(s.fpsText,'120')}
+ for(const s of await shape()){assert(s.family.includes('fps1'),JSON.stringify(s));assert.equal(s.fpsText,'120')}
  checks.push('constant-positive HW stream resumes immediately after a delayed renderer delivery; expired pixels still withdraw');
  await page.evaluate(()=>window.__resetHardware());for(const dt of [0,1000,2000,3000,4000,5000])await page.evaluate(dt=>window.__hardwareFeed(dt,true),dt);
  const beforeHardware=await shape();hardwareGeometry.push({dt:5000,shapes:beforeHardware});await page.locator('#output [data-monitor-hud]').screenshot({path:path.join(out,'hardware-normal.png')});

@@ -165,7 +165,17 @@ $fixture.Image = Join-Path $rtss 'RTSS.exe'
 $oldBridge = 'fixture old bridge after an interrupted upgrade'
 Set-Content -LiteralPath $bridge -Value $oldBridge -Encoding ascii
 $oldBridgeHash = Hash $bridge
-Prepare
+# A pending update cannot fail because a currently running RTSS has a locked
+# exclusion. Use a real sharing violation and an exclusion that would change.
+Set-Content -LiteralPath $nier -Value "[Hooking]`r`nEnableHooking=1`r`nInjectionDelay=200" -Encoding Unicode
+$dirtyRuleHash = Hash $nier
+$heldRule = [IO.File]::Open($nier,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+try {
+    $deferred = @(Prepare 3>&1)
+    Require ([bool](@($deferred | Where-Object {$_ -is [System.Management.Automation.WarningRecord] -and
+       $_.Message -match 'bridge maintenance is deferred'}).Count)) 'busy bridge reports deferred upgrade instead of testing the locked blacklist'
+    Require ((Hash $nier) -eq $dirtyRuleHash) 'busy InstallOnly leaves the locked exclusion byte-for-byte unchanged'
+} finally { $heldRule.Dispose() }
 Require ((Hash $bridge) -eq $oldBridgeHash -and $fixture.Dispatches -eq 2 -and $fixture.Launches -eq 0) 'InstallOnly also defers replacement while RTSS is running'
 & $startup -RtssDirectory $rtss
 Require ((Hash $bridge) -eq $oldBridgeHash -and $fixture.Dispatches -eq 3 -and $fixture.Launches -eq 0) 'running RTSS retains its old bridge without a restart'

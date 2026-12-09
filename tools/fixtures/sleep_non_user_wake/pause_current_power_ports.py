@@ -10,6 +10,7 @@ def bind(c):
     root=args.source.resolve().parent
     classifier=(root/'sleep_resume_classification_native.inc').read_text('utf-8-sig')
     timeout=(root/'sleep_timeout_native.inc').read_text('utf-8-sig')
+    kernel=(root/'sleep_kernel_cycle_native.inc').read_text('utf-8-sig')
     input_source=(root/'input_host_shared_power.h').read_text('utf-8-sig')
     def type_body(text,name):
         masked=c['mask'](text);ms=list(re.finditer(r'\bstruct '+re.escape(name)+r'\s*\{',masked));assert len(ms)==1,(name,len(ms))
@@ -88,6 +89,9 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
     prefix+='namespace ymcc::inputHost::sharedPower {\n'+inline('inputAdmitted')+'\n'+inline('capture')+'\n}\n'
     prefix+=function('sgUserWakeCancelsSleepIntent')+'\n'
     prefix+=function('sgSleepTimeoutSuccessAfter',timeout,'native/sleep_timeout_native.inc')+'\n'
+    prefix+=function('sgSleepTimeoutObservationRecoveryVeto',timeout,'native/sleep_timeout_native.inc')+'\n'
+    prefix+=function('sgKernelPowerWakePredatesLatestEntry',timeout,'native/sleep_timeout_native.inc')+'\n'
+    prefix+=function('sgLatestKernelControlSuspendEntryFileTime',kernel,'native/sleep_kernel_cycle_native.inc')+'\n'
     for name in ['sgResumeClassificationOwned','sgResumeClassificationObserved','sgResumeClassificationHeld','sgResumeEntryObservationPresent','sgResumeEntryObservationHeld','sgCancelRetryAdmission','sgRevokeResumeEntryObservation','sharedSleepWakeClassified','sgCompleteSharedWakeClassification']:
         prefix+=function(name,classifier,'native/sleep_resume_classification_native.inc')+'\n'
     for name in ['sgSleepTimeoutObservationCurrent','sgSleepTimeoutObservationHeld','sgSleepTimeoutClassificationComplete']:

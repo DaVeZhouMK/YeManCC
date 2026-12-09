@@ -39,7 +39,7 @@ const top = read('tools/top_menu_power_group_browser_selftest.mjs');
 const a = top.indexOf('Object.assign(mocks,{'), b = top.indexOf('const entry=', a);
 assert(a >= 0 && b > a);
 vm.runInNewContext(top.slice(a, b), { mocks, focusCode: '', backCode: '' });
-mocks['@/bridge/yeman'] += 'export const getTdpExecutionCapability=async()=>null;export const formatTdpTarget=value=>String(value)+" W";';
+mocks['@/bridge/yeman'] += 'export const getTdpExecutionCapability=async()=>null;export const formatTdpTarget=value=>String(value)+" W";export const captureTaskBatchPower=()=>null;export const executePowerScoped=()=>{throw Error("Unexpected scoped power write")};';
 // These newer menu dependencies are outside the TaskView action under test.
 // Fail if reached; their imports must not prevent this isolated menu from building.
 mocks['@/bridge/gameQuickSession'] += 'export const captureAndLockGameTarget=()=>{throw Error("Unexpected trainer action in TaskView test")};';
@@ -47,7 +47,8 @@ mocks['@/bridge/gameTrainer'] += 'export const openCheatEngine=()=>{throw Error(
 
 // The unchanged sibling features expose memory-only read ports in this suite.
 mocks['@/bridge/settingsRepository']+='export const getSettingsGeneration=()=>1;';
-mocks['@/bridge/performanceSchedule']+='export const onGameCustomConfigChanged=()=>()=>{};export const createGameCustomProfile=()=>{throw Error("Unexpected profile write")};export const removeGameCustomProfile=createGameCustomProfile,restorePerformanceScheduleIfConfigured=createGameCustomProfile,setGameCustomAutoMemory=createGameCustomProfile;';
+mocks['@/bridge/performanceSchedule']+='export const onGameCustomConfigChanged=()=>()=>{};export const isGameCustomAutoMemoryExcluded=()=>false;export const createGameCustomProfile=()=>{throw Error("Unexpected profile write")};export const removeGameCustomProfile=createGameCustomProfile,restorePerformanceScheduleIfConfigured=createGameCustomProfile,setGameCustomAutoMemory=createGameCustomProfile;';
+mocks['@/bridge/gameRules']+='export const editGameRule=()=>{throw Error("Unexpected rule edit")};';
 mocks['@/bridge/quickapp']+='export const removeLosslessGameProfile=()=>{throw Error("Unexpected lossless action")};export const onLosslessScalingChanged=()=>()=>{};';
 mocks['@/bridge/losslessRuntimeState']='export const retainLosslessObservation=()=>()=>{};export const readLosslessProgram=()=>({known:true,running:false,readable:true});';
 const engine = read('src/gamepad/engine.ts');
@@ -80,7 +81,7 @@ Object.assign(mocks, {
     export const windowApi={prepareTaskViewTouch:e=>observe('windowApi.prepareTaskViewTouch',e,()=>realWindow.prepareTaskViewTouch(e)),touchTaskViewButton:e=>observe('windowApi.touchTaskViewButton',e,()=>realWindow.touchTaskViewButton(e)),minimizeWithEvidence:e=>observe('windowApi.minimizeWithEvidence',e,()=>realWindow.minimizeWithEvidence(e))};`,
   '@/bridge/gamedetect': `const f=()=>window.__fixture;
     export const detectedGameName=game=>game?.name||'',detectGame=async()=>f().game;export const getCurrentGame=()=>f().game,isCurrentGameTarget=target=>target===f().game,validateGameTarget=async target=>target===f().game;
-    export const refreshGameStatus=async()=>f().game,refreshGameStatusStrict=async()=>f().game;
+    export const refreshGameStatus=async()=>f().game,refreshGameStatusStrict=async()=>f().game,refreshSummonedGameStatus=async()=>f().game;
     export function subscribeGameStatus(cb){f().gameSubscriptions++;cb(f().game);return()=>{f().gameSubscriptions--}};
     export const isGameStatusCurrent=()=>f().recognitionReady!==false;
     export function subscribeGameTargetReadiness(cb){f().gameSubscriptions++;cb(isGameStatusCurrent());return()=>{f().gameSubscriptions--}};`,
@@ -98,7 +99,8 @@ if(quickGameOnly){
     async readTextFile(path){if(!await this.exists(path))throw Error('Fixture file not found');return window.__fixture.pauseRecord}};`;
   mocks['@/bridge/gamedetect']=mocks['@/bridge/gamedetect'].replace('target===f().game','!!target&&target.pid===f().game?.pid&&target.processCreated===f().game?.processCreated');
   mocks['@/bridge/powerLifecycleState']=`const power={generation:1,suspendSerial:0,observedNotificationSequence:0};
-    export const getSharedPowerLifecycle=()=>power,isSharedPowerLifecycleAdmitted=()=>true,sharedPowerOperationKey=()=>"fixture-power",sharedPowerWriteScope=()=>[1,0],onSharedPowerLifecycle=()=>()=>{};`;
+    export const getSharedPowerLifecycle=()=>power,isSharedPowerLifecycleAdmitted=()=>true,sharedPowerOperationKey=()=>"fixture-power",sharedPowerWriteScope=()=>[1,0,0],onSharedPowerLifecycle=()=>()=>{};
+    export const captureSharedPowerPublicationPermit=()=>({wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>true});`;
 }
 
 // Runs before any product module: no native bridge, OS input or hardware query.

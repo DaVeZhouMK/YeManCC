@@ -1500,7 +1500,7 @@ inline bool snapshotEqual(const SnapshotJson& a, const SnapshotJson& b, Snapshot
     }
     return ai == a.end() && bi == b.end();
 }
-// IPC failures are observed only after an existing delivery failed. Keep first
+// Keep first IPC failure or missing-main-target observations. Keep first
 // exact failure types for this Native lifetime; request/child IDs are witnesses,
 // not type identities. Full repeated payloads still belong to the detail lane.
 struct IpcFailureLogState {
@@ -1508,8 +1508,8 @@ struct IpcFailureLogState {
     struct Decision { bool selected=false;const char* reason="not-ipc-failure";size_t index=Capacity; };
     struct Entry { int event=-1;SnapshotJson value;unsigned long long witnessEpoch=0; };
     std::array<Entry,Capacity> entries{};
-    std::array<bool,3> capacityWitness{},unclassifiedWitness{};
-    std::array<unsigned long long,3> capacityWitnessEpoch{},unclassifiedWitnessEpoch{};
+    std::array<bool,4> capacityWitness{},unclassifiedWitness{};
+    std::array<unsigned long long,4> capacityWitnessEpoch{},unclassifiedWitnessEpoch{};
     unsigned long long reoffered=0,lastObservedRecoveryEpoch=0;
     size_t types=0;
     unsigned long long offered=0,repeated=0,untrackedRows=0,unclassifiedRows=0;
@@ -1519,7 +1519,8 @@ struct IpcFailureLogState {
         const std::string_view name(event);
         if(name=="ipc-response-delivery-failed")return 0;
         if(name=="ipc-response-delivery-exception")return 1;
-        return name=="ipc-response-serialization-failed"?2:-1;
+        if(name=="ipc-response-serialization-failed")return 2;
+        return name=="ipc-response-gamepad-main-target-unavailable"?3:-1;
     }
     static bool integer(const SnapshotJson& value) noexcept {return value.is_number_integer();}
     static bool validUtf8(std::string_view text) noexcept {
@@ -1542,7 +1543,7 @@ struct IpcFailureLogState {
         return true;
     }
     static bool supported(const SnapshotJson& row,int event) {
-        if(!row.is_object()||row.size()!=size_t(event==1?8:9))return false;
+        if(!row.is_object()||row.size()!=size_t(event==1||event==3?8:9))return false;
         for(auto it=row.begin();it!=row.end();++it){
             const std::string_view key=it.key();const auto& value=it.value();
             if(key=="childId"){if(!integer(value))return false;}
@@ -1560,6 +1561,9 @@ struct IpcFailureLogState {
         // Exact producer shape, not a prefix or a permissive future-field rule.
         for(const auto* key:{"childId","command","messageKind","requestId","requestIdPresent","eventName","eventNamePresent","eventNameOmitted"})
             if(!row.contains(key))return false;
+        if(event==3)return row["childId"]==0&&row["command"]==""&&row["messageKind"]=="event"&&
+            row["requestId"].is_null()&&row["requestIdPresent"]==false&&row["eventName"]=="gamepad.ui-input"&&
+            row["eventNamePresent"]==true&&row["eventNameOmitted"]==false;
         return event==1||row.contains(event==0?"hresult":"jsonError");
     }
     static bool sameType(const SnapshotJson& a,const SnapshotJson& b) {
@@ -1575,6 +1579,13 @@ struct IpcFailureLogState {
     Decision observe(const char* event,const SnapshotJson& row,unsigned long long epoch=0) {
         const int kind=eventIndex(event);
         if(kind<0)return {};
+        if (row.is_object() && row.contains("gamepadUiActionFailureV1") &&
+                row.value("eventName", SnapshotJson{}) == "gamepad.ui-input" &&
+                row.value("messageKind", SnapshotJson{}) == "event") {
+            auto typeWitness = row;
+            typeWitness.erase("gamepadUiActionFailureV1");
+            return observe(event, typeWitness, epoch);
+        }
         increment(offered);
         if(epoch<lastObservedRecoveryEpoch)epoch=lastObservedRecoveryEpoch;
         lastObservedRecoveryEpoch=epoch;
@@ -1606,7 +1617,8 @@ struct IpcFailureLogState {
     }
     SnapshotJson snapshot() const {
         SnapshotJson descriptor=SnapshotJson::array();
-        const char* names[]={"ipc-response-delivery-failed","ipc-response-delivery-exception","ipc-response-serialization-failed"};
+        const char* names[]={"ipc-response-delivery-failed","ipc-response-delivery-exception","ipc-response-serialization-failed",
+                             "ipc-response-gamepad-main-target-unavailable"};
         for(size_t i=0;i<types;++i){
             auto value=entries[i].value;value.erase("childId");value.erase("requestId");
             descriptor.push_back({{"typeIndex",i},{"event",names[entries[i].event]},{"descriptor",std::move(value)}});

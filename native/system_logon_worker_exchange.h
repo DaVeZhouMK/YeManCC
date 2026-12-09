@@ -5,6 +5,7 @@
 #include <thread>
 #include "system_logon_worker_grant.h"
 #include "rtss_logon_request.h"
+#include "network_acceleration_wake_handoff.h"
 
 namespace ymcc::systemlogon {
 // One established local message pipe per login invocation. Bootstrap selects
@@ -19,18 +20,26 @@ struct Request {
     std::uint32_t reserved=0;
     ymcc::rtsslogon::Clock submitted{};
 };
+// Only interactive network endpoints use this larger first message. The
+// existing desktop/memory handshake and all later messages keep their ABI.
+struct NetworkBegin {Request request; networklogon::DemandKey demand;};
+static_assert(sizeof(NetworkBegin)==48&&std::is_trivially_copyable_v<NetworkBegin>);
 struct Reply {
     std::uint32_t version=wire::version;
     Command command=Command::Begin;
     std::uint32_t accepted=0;
     wchar_t cancellation[80]{};
 };
+struct NetworkBeginReply {ULONGLONG deadline;Reply reply;};
+static_assert(sizeof(NetworkBeginReply)==184&&std::is_trivially_copyable_v<NetworkBeginReply>);
 static_assert(sizeof(Request)==32&&sizeof(Reply)==172);
 static_assert(std::is_trivially_copyable_v<Request>&&std::is_trivially_copyable_v<Reply>);
 inline std::uint32_t actionCode(Action action) noexcept {
     switch(action){
         case Action::DesktopMode:return 1;
         case Action::MemoryCleanup:return 2;
+        case Action::NetworkV15:return 3;
+        case Action::NetworkLegacy:return 4;
     }
     return 0;
 }
@@ -41,12 +50,14 @@ inline bool usesAction(const Request& request,Action action) noexcept {
 }
 }
 
+inline constexpr ULONGLONG workerBeginBudgetMs=3000;
+
 // Both ticks come from the unique Native owner. Include its startup tick so
 // a worker already waiting when Native starts cannot claim in the new instance.
 inline bool workerSubmissionCurrent(const wire::Request& request, DWORD workerPid,
         ULONGLONG ownerStarted, ULONGLONG powerBoundary, ymcc::rtsslogon::Clock now) noexcept {
     if (!ownerStarted || request.submitted.tickMs > now.tickMs ||
-        now.tickMs - request.submitted.tickMs >= 3000) return false;
+        now.tickMs - request.submitted.tickMs >= workerBeginBudgetMs) return false;
     return ymcc::rtsslogon::current({request.submitted, workerPid}, now,
         (std::max)(ownerStarted, powerBoundary));
 }
@@ -159,37 +170,71 @@ inline bool isSessionZeroSystemWorker(HANDLE process) noexcept {
 
 // Native calls this when accepting a connected pipe. It holds this grant until
 // Finish or transport termination. Neither wire command offers a new grant.
-template<class VerifyWorker,class ReadPowerBoundary>
+struct NoAdditionalActionCheck {bool operator()(Action action) const noexcept {return !isNetworkAction(action);}};
+struct NoDemandHandoff {
+    std::shared_ptr<const networklogon::DemandOriginal> operator()(Action,const networklogon::DemandKey&) const noexcept {return {};}
+};
+struct NoNetworkLoginBirth {bool operator()(std::uint64_t) const noexcept{return false;}};
+template<class VerifyWorker,class ReadPowerBoundary,class CheckAction=NoAdditionalActionCheck,class TakeDemand=NoDemandHandoff,
+    class CheckLoginBirth=NoNetworkLoginBirth>
 bool serveWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,WorkerInvocations& invocations,
     ymcc::sleeppower::Reader reader,ymcc::sleeppower::RevocationMirrors& mirrors,
-    ULONGLONG ownerStarted,ReadPowerBoundary&& readPowerBoundary,VerifyWorker&& verifyWorker) noexcept {
+    ULONGLONG ownerStarted,ReadPowerBoundary&& readPowerBoundary,VerifyWorker&& verifyWorker,
+    CheckAction&& checkAction={},TakeDemand&& takeDemand={},CheckLoginBirth&& checkLoginBirth={}) noexcept {
     using namespace wire;
+    if constexpr(std::is_same_v<std::remove_cvref_t<CheckAction>,NoAdditionalActionCheck>)
+        if(isNetworkAction(action))return false;
     const auto ingress=GetTickCount64();
     ymcc::sleeppower::SharedPowerV1 original;
     const auto ready=ymcc::sleeppower::capturePower(reader,original);
     detail::MemoryHandle peer(holdVerifiedPipePeer(pipe,true,std::forward<VerifyWorker>(verifyWorker)));
     if(!peer.value||!invocations.take(peer.value)||!ready)return false;
-    const auto ingressDeadline=ingress+3000;
+    const auto ingressDeadline=ingress+workerBeginBudgetMs;
     LogonPipeExchange io(pipe,peer.value,stop);
     Request request;
-    if(!io.transfer(false,request,ingressDeadline)||request.command!=Command::Begin)return false;
+    networklogon::DemandKey key{};
+    if(isNetworkAction(action)){
+        NetworkBegin begin{};
+        if(!io.transfer(false,begin,ingressDeadline))return false;
+        request=begin.request;key=begin.demand;
+    }else if(!io.transfer(false,request,ingressDeadline))return false;
+    if(request.command!=Command::Begin||!usesAction(request,action))return false;
+    std::shared_ptr<const networklogon::DemandOriginal> demand;
+    if(networklogon::keyed(key)){
+        try {demand=takeDemand(action,key);}catch(...){return false;}
+        if(!demand||request.submitted.tickMs<demand->started.tickMs||
+           !demand->current(reader,ymcc::rtsslogon::sample()))return false;
+        original=demand->power; // Never substitute a fresh ingress snapshot.
+    }
     static_assert(noexcept(readPowerBoundary()));
     const auto submission=request;
     const auto workerPid=GetProcessId(peer.value);
+    ymcc::sleeppower::remote::ProcessIdentityV1 worker;
+    if(isNetworkAction(action)&&!demand&&!ymcc::sleeppower::remote::processIdentity(peer.value,worker))return false;
+    static_assert(noexcept(checkLoginBirth(worker.birth100ns)));
     const auto submissionCurrent=[&]() noexcept {
-        return workerSubmissionCurrent(submission,workerPid,ownerStarted,
-            (std::max)(readPowerBoundary(),mirrors.lastRevocationTick()),ymcc::rtsslogon::sample());
+        const auto now=ymcc::rtsslogon::sample();
+        // Fresh clocks alone do not prove a keyless worker still belongs to
+        // cold logon. The owner checks the held birth and the cold episode;
+        // a keyed worker instead redeems its originating Native demand.
+        if(isNetworkAction(action)&&!demand&&!checkLoginBirth(worker.birth100ns))return false;
+        return (!demand||demand->current(reader,now))&&workerSubmissionCurrent(submission,workerPid,ownerStarted,
+            (std::max)(readPowerBoundary(),mirrors.lastRevocationTick()),now);
     };
-    if(!usesAction(request,action)||!submissionCurrent())return false;
+    if(!submissionCurrent())return false;
     auto grant=WorkerGrant::offerAuthenticated(action,peer.value,reader,mirrors,original,request.submitted.tickMs);
     if(!grant||!submissionCurrent())return false;
-    const auto deadline=grant->deadlineTick();
+    const auto originalLink=demand?grant->bindNetworkOriginal(demand->registration):nullptr;
+    if(demand&&(!originalLink||!submissionCurrent()))return false;
+    const auto deadline=demand?(std::min)(grant->deadlineTick(),demand->expires):grant->deadlineTick();
     Reply reply;
     reply.accepted=1;
     const auto& name=grant->cancellationName();
     if(name.size()>=std::size(reply.cancellation))return false;
     std::copy(name.begin(),name.end(),reply.cancellation);
-    if(!io.transfer(true,reply,deadline)||!io.transfer(false,request,deadline)||
+    NetworkBeginReply networkReply{deadline,reply};
+    const bool sent=isNetworkAction(action)?io.transfer(true,networkReply,deadline):io.transfer(true,reply,deadline);
+    if(!sent||!io.transfer(false,request,deadline)||
        request.command!=Command::Claim||!usesAction(request,action)||!submissionCurrent()||!grant->claim(peer.value,action))return false;
     reply=Reply{};
     reply.command=Command::Claim;
@@ -204,7 +249,17 @@ bool serveWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,WorkerInvocatio
         if(confirms==3||request.command!=Command::Confirm)return false;
         reply=Reply{};
         reply.command=Command::Confirm;
-        reply.accepted=submissionCurrent()&&grant->current(peer.value,action)?1u:0u;
+        // The network slot definition and process facts may require reads. The
+        // original grant still has to be live when those reads finish.
+        bool accepted=false;
+        if(submissionCurrent()&&grant->current(peer.value,action))try{
+            const bool actionCurrent=[&]{
+                if constexpr(std::is_invocable_r_v<bool,CheckAction&,Action,bool>)return checkAction(action,!!demand);
+                else return checkAction(action);
+            }();
+            accepted=actionCurrent&&submissionCurrent()&&grant->current(peer.value,action);
+        }catch(...){}
+        reply.accepted=accepted?1u:0u;
         if(!reply.accepted)grant->retire();
         if(!io.transfer(true,reply,actionDeadline))return false;
     }
@@ -213,20 +268,27 @@ bool serveWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,WorkerInvocatio
 
 // The worker calls this once and returns the action receipt directly from run.
 template<class VerifyOwner,class Run>
-bool useWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,ymcc::rtsslogon::Clock submitted,VerifyOwner&& verifyOwner,Run&& run) noexcept {
+bool useWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,ymcc::rtsslogon::Clock submitted,
+    VerifyOwner&& verifyOwner,Run&& run,const networklogon::DemandKey& demand={}) noexcept {
     using namespace wire;
     const auto now=GetTickCount64();
-    if(!submitted.tickMs||submitted.tickMs>now||now-submitted.tickMs>=3000)return false;
-    const auto deadline=submitted.tickMs+3000;
+    if(!submitted.tickMs||submitted.tickMs>now||now-submitted.tickMs>=workerBeginBudgetMs)return false;
+    auto deadline=submitted.tickMs+workerBeginBudgetMs;
     detail::MemoryHandle peer(holdVerifiedPipePeer(pipe,false,std::forward<VerifyOwner>(verifyOwner)));
-    if(!peer.value||!actionCode(action))return false;
+    if(!peer.value||!actionCode(action)||(!isNetworkAction(action)&&networklogon::keyed(demand)))return false;
     LogonPipeExchange io(pipe,peer.value,stop);
     auto roundTrip=[&](Command cmd,Reply& reply){
         Request request;
         request.command=cmd;
         request.action=actionCode(action);
         if(cmd==Command::Begin)request.submitted=submitted;
-        return io.transfer(true,request,deadline)&&io.transfer(false,reply,deadline)&&
+        if(cmd==Command::Begin&&isNetworkAction(action)){
+            NetworkBegin begin{request,demand};NetworkBeginReply bound{};
+            if(!io.transfer(true,begin,deadline)||!io.transfer(false,bound,deadline)||
+               bound.deadline>deadline||bound.deadline<=GetTickCount64())return false;
+            deadline=bound.deadline;reply=bound.reply;
+        }else if(!io.transfer(true,request,deadline)||!io.transfer(false,reply,deadline))return false;
+        return
                reply.version==version&&reply.command==cmd&&reply.accepted==1;
     };
     Reply reply;
@@ -234,19 +296,20 @@ bool useWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,ymcc::rtsslogon::
     const auto end=std::find(std::begin(reply.cancellation),std::end(reply.cancellation),L'\0');
     if(end==std::end(reply.cancellation))return false;
     detail::MemoryHandle cancellation(openWorkerGrantCancellation(
-        std::wstring_view(reply.cancellation,static_cast<std::size_t>(end-reply.cancellation))));
+        std::wstring_view(reply.cancellation,static_cast<std::size_t>(end-reply.cancellation)),action));
     if(!cancellation.value||!roundTrip(Command::Claim,reply))return false;
     auto confirm=[&]{Reply current;return roundTrip(Command::Confirm,current);};
-    BorrowedWorkerAction worker(action,cancellation.value,peer.value);
+    BorrowedWorkerAction worker(action,cancellation.value,peer.value,isNetworkAction(action)?deadline:0,submitted);
     try{run(worker,confirm);}catch(...){return false;}
     Request finish{version,Command::Finish,actionCode(action)};
     (void)io.transfer(true,finish,GetTickCount64()+250);
     return true;
 }
-// One local listener per session and fixed action. Only LocalSystem can connect.
-// The protected worker and Native owner still authenticate the held pipe peer.
+// One local listener per session and fixed action. SYSTEM and interactive
+// endpoints have separate names and DACL policies. Authenticate both peers.
 inline std::wstring workerEndpointName(DWORD session,Action action) {
-    return L"\\\\.\\pipe\\YeManCC.SystemLogon.v3." + std::to_wstring(session) + L"." +
+    return (isNetworkAction(action)?L"\\\\.\\pipe\\YeManCC.NetworkLogon.v2.":L"\\\\.\\pipe\\YeManCC.SystemLogon.v3.") +
+        std::to_wstring(session) + L"." +
         std::to_wstring(wire::actionCode(action));
 }
 
@@ -258,8 +321,14 @@ inline HANDLE createWorkerEndpoint(DWORD session,Action action) noexcept {
         const auto name = workerEndpointName(session,action);
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         // Specific data rights avoid granting FILE_CREATE_PIPE_INSTANCE (0x4).
+        std::wstring acl=L"D:P(A;;RC;;;OW)(A;;0x00100183;;;SY)";
+        if(isNetworkAction(action)){
+            std::wstring sid;
+            if(!detail::interactiveTokenSid(GetCurrentProcess(),sid,session))return nullptr;
+            acl+=L"(A;;0x00100183;;;"+sid+L")";
+        }
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:P(A;;RC;;;OW)(A;;0x00100183;;;SY)", SDDL_REVISION_1, &descriptor, nullptr)) return nullptr;
+                acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return nullptr;
         SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
         const HANDLE pipe = CreateNamedPipeW(name.c_str(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
@@ -296,21 +365,23 @@ inline bool acceptWorkerEndpoint(HANDLE pipe, HANDLE stop) noexcept {
 
 // The caller owns the listener, stop event and replay table for its lifetime.
 // Only the existing Native Reader and mirrors can authorize the exchange.
-template<class VerifyWorker, class ReadPowerBoundary>
+template<class VerifyWorker, class ReadPowerBoundary,class CheckAction=NoAdditionalActionCheck,class TakeDemand=NoDemandHandoff,
+    class CheckLoginBirth=NoNetworkLoginBirth>
 void serveWorkerEndpoint(HANDLE pipe, HANDLE stop, Action action, WorkerInvocations& invocations,
         ymcc::sleeppower::Reader reader, ymcc::sleeppower::RevocationMirrors& mirrors,
-        ULONGLONG ownerStarted, ReadPowerBoundary&& readPowerBoundary, VerifyWorker&& verifyWorker) noexcept {
-    const auto verifySystemWorker = [&](HANDLE process, const auto& identity) {
-        return isSessionZeroSystemWorker(process) && verifyWorker(process, identity);
+        ULONGLONG ownerStarted, ReadPowerBoundary&& readPowerBoundary, VerifyWorker&& verifyWorker,
+        CheckAction&& checkAction={},TakeDemand&& takeDemand={},CheckLoginBirth&& checkLoginBirth={}) noexcept {
+    const auto verifyActionWorker = [&](HANDLE process, const auto& identity) {
+        return (isNetworkAction(action)||isSessionZeroSystemWorker(process)) && verifyWorker(process, identity);
     };
     while (acceptWorkerEndpoint(pipe, stop)) {
         (void)serveWorkerInvocation(pipe, stop, action, invocations, reader, mirrors,
-            ownerStarted, readPowerBoundary, verifySystemWorker);
+            ownerStarted, readPowerBoundary, verifyActionWorker,checkAction,takeDemand,checkLoginBirth);
         if (!DisconnectNamedPipe(pipe) && GetLastError() != ERROR_PIPE_NOT_CONNECTED) return;
     }
 }
 
-// Native owns both action endpoints and one replay table for its lifetime. Shutdown
+// Native owns each pair of action endpoints and one replay table for its lifetime. Shutdown
 // signals both listeners; joins are reserved for the exit cleanup worker.
 class WorkerEndpointRuntime final {
     std::mutex lock_;
@@ -322,26 +393,28 @@ class WorkerEndpointRuntime final {
 public:
     ~WorkerEndpointRuntime() { finishStop(); }
 
-    template<class VerifyWorker, class ReadPowerBoundary, class VerifyOwner>
+    template<class VerifyWorker, class ReadPowerBoundary, class VerifyOwner,class CheckAction=NoAdditionalActionCheck,class TakeDemand=NoDemandHandoff,
+        class CheckLoginBirth=NoNetworkLoginBirth>
     bool start(DWORD session, ymcc::sleeppower::Reader reader,
             ymcc::sleeppower::RevocationMirrors& mirrors, ULONGLONG ownerStarted,
-            ReadPowerBoundary readPowerBoundary, VerifyWorker verifyWorker, VerifyOwner verifyOwner) noexcept {
+            ReadPowerBoundary readPowerBoundary, VerifyWorker verifyWorker, VerifyOwner verifyOwner,
+            bool interactiveNetwork=false,CheckAction checkAction={},TakeDemand takeDemand={},CheckLoginBirth checkLoginBirth={}) noexcept {
         std::lock_guard lock(lock_);
         if (closed_ || listeners_.front().joinable() || !reader || !ownerStarted) return false;
         try {
             if (!stop_.value) stop_.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!stop_.value) return false;
             const auto listen = [this, session, reader, &mirrors, ownerStarted, readPowerBoundary, verifyWorker,
-                    verifyOwner, stop = stop_.value](Action action) {
+                    verifyOwner, checkAction, takeDemand, checkLoginBirth, stop = stop_.value](Action action) {
                 if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT || !verifyOwner() ||
                     WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return;
                 detail::MemoryHandle pipe(createWorkerEndpoint(session,action));
                 if (!pipe.value) return;
                 serveWorkerEndpoint(pipe.value, stop, action, invocations_, reader, mirrors,
-                    ownerStarted, readPowerBoundary, verifyWorker);
+                    ownerStarted, readPowerBoundary, verifyWorker,checkAction,takeDemand,checkLoginBirth);
             };
-            listeners_[0] = std::thread(listen, Action::DesktopMode);
-            listeners_[1] = std::thread(listen, Action::MemoryCleanup);
+            listeners_[0] = std::thread(listen, interactiveNetwork?Action::NetworkV15:Action::DesktopMode);
+            listeners_[1] = std::thread(listen, interactiveNetwork?Action::NetworkLegacy:Action::MemoryCleanup);
             return true;
         } catch (...) {
             closed_ = true;
@@ -364,16 +437,45 @@ public:
     }
 };
 
-// The worker selects the sole interactive session before making this one attempt.
+// Only a cold-login network Worker can encounter a listener that this Native
+// is still starting. Reopen only its fixed endpoint before authentication;
+// never replay Begin or renew the submission, and never wait for a keyed or
+// SYSTEM invocation. Native still decides peer, birth, episode and power.
+template<class Open, class Wait, class Sample>
+HANDLE openWorkerPipeForInvocation(Action action, const networklogon::DemandKey& demand,
+        ymcc::rtsslogon::Clock submitted, Open&& open, Wait&& wait, Sample&& sample) noexcept {
+    if(!isNetworkAction(action)||networklogon::keyed(demand))return open();
+    constexpr unsigned attempts=12;
+    constexpr ULONGLONG intervalMs=200;
+    const auto elapsed=[&](ymcc::rtsslogon::Clock now) noexcept {
+        return ymcc::rtsslogon::continuous(submitted,now)?now.tickMs-submitted.tickMs:workerBeginBudgetMs;
+    };
+    for(unsigned i=0;i<attempts;++i){
+        if(elapsed(sample())>=workerBeginBudgetMs)break;
+        const HANDLE pipe=open();
+        if(pipe!=INVALID_HANDLE_VALUE)return pipe;
+        const DWORD error=GetLastError();
+        if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PIPE_BUSY)break;
+        if(i+1==attempts)break;
+        const auto age=elapsed(sample());
+        if(age>=workerBeginBudgetMs||
+           wait(static_cast<DWORD>((std::min)(intervalMs,workerBeginBudgetMs-age)))!=WAIT_TIMEOUT)break;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+// The worker selects one session and action before opening its fixed endpoint.
 template<class VerifyOwner, class Run>
 bool useWorkerEndpoint(DWORD session, HANDLE stop, Action action,
-        ymcc::rtsslogon::Clock submitted, VerifyOwner&& verifyOwner, Run&& run) noexcept {
+        ymcc::rtsslogon::Clock submitted, VerifyOwner&& verifyOwner, Run&& run,const networklogon::DemandKey& demand={}) noexcept {
     if (!session || session == MAXDWORD || !wire::actionCode(action) ||
         WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
     try {
         const auto name = workerEndpointName(session,action);
-        const HANDLE endpoint = CreateFileW(name.c_str(), FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-            0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        const HANDLE endpoint = openWorkerPipeForInvocation(action,demand,submitted,[&]() noexcept {
+            return CreateFileW(name.c_str(), FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        },[stop](DWORD delay) noexcept {return WaitForSingleObject(stop,delay);},[]() noexcept {return ymcc::rtsslogon::sample();});
         if (endpoint == INVALID_HANDLE_VALUE) return false;
         detail::MemoryHandle pipe(endpoint);
         DWORD mode = PIPE_READMODE_MESSAGE;
@@ -382,7 +484,7 @@ bool useWorkerEndpoint(DWORD session, HANDLE stop, Action action,
             return identity.session == session && verifyOwner(process, identity);
         };
         return useWorkerInvocation(pipe.value, stop, action, submitted,
-            verifySessionOwner, std::forward<Run>(run));
+            verifySessionOwner, std::forward<Run>(run),demand);
     } catch (...) {
         return false;
     }

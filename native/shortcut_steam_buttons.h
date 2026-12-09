@@ -3,8 +3,10 @@
 // PS/Xbox still use their original virtual Guide pulse in the caller.
 static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceEpoch,uint64_t wmiGeneration,
     uint64_t wmiSequence,bool keyboardWmiFallback,OemProducerTokens producerTokens) {
-    if(!g_inputReady.load(std::memory_order_acquire)||!sgVirtualWriterAllowedNow()) {
-        nativeFrontendButtonReceipt(button,false,"input-power-gate");return false;
+    ymcc::sleeppower::SharedPowerV1 power;
+    const bool captured=captureSharedPowerLifecycle(power);
+    if(!captured||!g_inputReady.load(std::memory_order_acquire)||!sgVirtualWriterAllowedNow()) {
+        nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),captured?&power:nullptr);return false;
     }
     const auto generation=currentPowerGeneration();
     const auto actionEpoch=sourceEpoch==kOemShortcutUnboundEpoch?g_oemShortcutEdgeEpoch.load(std::memory_order_acquire):sourceEpoch;
@@ -13,17 +15,17 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
     const bool quick=button==ymcc::FrontendButton::SteamQuickAccess;
     const auto origin=quick?nativeSteamQamOrigin():NativeSteamQamOrigin{};
     const auto qamTicket=ymcc::qamfollowup::snapshot();
-    const auto allowed=[generation,actionEpoch,revision,wmiGeneration,keyboardWmiFallback,producerTokens] {
-        return currentPowerGeneration()==generation && GamepadSerialEvent::currentRevision(revision) &&
+    const auto allowed=[power,generation,actionEpoch,revision,wmiGeneration,keyboardWmiFallback,producerTokens] {
+        return sharedPowerLifecycleCurrent(power) && currentPowerGeneration()==generation && GamepadSerialEvent::currentRevision(revision) &&
             actionEpoch==g_oemShortcutEdgeEpoch.load(std::memory_order_acquire) && oemProducerTokensCurrent(producerTokens) &&
             (!wmiGeneration || msiWmiGenerationCurrent(wmiGeneration)) &&
             (!keyboardWmiFallback || !msiWmiShortcutAuthoritative()) &&
             !g_exitRequested.load() && !g_shortcutRecordingActive.load() && !radialHasInputOwner() &&
             g_inputReady.load(std::memory_order_acquire) && sgVirtualWriterAllowedNow();
     };
-    const bool queued=nativeYmccShortcutSubmit([button,allowed,qamTicket,coldDeadline,actionEpoch,generation,revision,quick,origin] {
+    const bool queued=nativeYmccShortcutSubmit([button,power,allowed,qamTicket,coldDeadline,actionEpoch,generation,revision,quick,origin] {
         if(!allowed()) {
-            nativeFrontendButtonReceipt(button,false,"input-power-gate");return;
+            nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),&power);return;
         }
         // A new menu key supersedes an older touch recovery. Abandon only the
         // captured ticket; a later touch must keep its own recovery window.
@@ -35,8 +37,8 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
         }catch(...){} // Diagnostics must not change the original receipt or key.
         const bool ok=result.value("ok",false);
         nativeFrontendButtonReceipt(button,ok,ok?"steam-native-button-sent":
-            result.value("mutated",false)?"steam-menu-result-uncertain":"steam-menu-unavailable",result);
+            result.value("mutated",false)?"steam-menu-result-uncertain":"steam-menu-unavailable",result,&power);
     },SerialJobKind::ExternalInjection,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);
-    if(!queued)nativeFrontendButtonReceipt(button,false,"action-queue-unavailable");
+    if(!queued)nativeFrontendButtonReceipt(button,false,"action-queue-unavailable",json(),&power);
     return queued;
 }

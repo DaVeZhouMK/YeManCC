@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {require,repo,fixture,evidenceInputs,fingerprints} from './harness.mjs';
+import {bootFixtureOutputFile,writeBootFixtureFile,require,repo,fixture,evidenceInputs,fingerprints} from './harness.mjs';
 export async function buildBrowser(out,seed,options={}){
+ for(const name of ['boot-browser.js','boot-browser.css','index.html'])bootFixtureOutputFile(out,name);
  const {parse,compileScript,compileStyle}=require('vue/compiler-sfc');const styles=[];
  const native=new Set(['ipc','api','settingsRepository','performanceSchedule','gameproc','yeman','virtualTargetPolicyState','virtualTargetPolicy','gamePolicyTarget','fanFeature','fanHost','topmon','music','gamedetect']);
  const ts=require('typescript'),routerSource=fs.readFileSync(path.join(repo,'src/router.ts'),'utf8');
@@ -36,8 +37,8 @@ export async function buildBrowser(out,seed,options={}){
  let css=cssFiles.map(p=>fs.readFileSync(path.join(repo,p),'utf8')).join('\n')+'\n'+appStyles+'\n'+styles.join('\n')+`\nhtml,body,#app{margin:0;width:100%;height:100%;overflow:hidden;background:#0b1016;font-family:Arial,sans-serif;color:var(--text,#e9eef4)}*{box-sizing:border-box}`;
  const importedCss=result.outputFiles.filter(file=>file.path.endsWith('.css')).map(file=>file.text).join('\n');
  css+='\n'+importedCss;
- const js=result.outputFiles.find(file=>file.path.endsWith('.js')).text;fs.writeFileSync(path.join(out,'boot-browser.js'),js);fs.writeFileSync(path.join(out,'boot-browser.css'),css);
- const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Boot modes isolated actual UI</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/boot-browser.css"><div id="app"></div><script src="/boot-browser.js"></script></html>';fs.writeFileSync(path.join(out,'index.html'),html);
+ const js=result.outputFiles.find(file=>file.path.endsWith('.js')).text;writeBootFixtureFile(out,'boot-browser.js',js);writeBootFixtureFile(out,'boot-browser.css',css);
+ const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Boot modes isolated actual UI</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/boot-browser.css"><div id="app"></div><script src="/boot-browser.js"></script></html>';writeBootFixtureFile(out,'index.html',html);
  const mediaInputs=[...fs.readFileSync(path.join(repo,'src/bridge/bootModePreview.ts'),'utf8').matchAll(/['"](\/boot-modes\/[^'"]+\.(?:mp4|jpg|svg))['"]/g)].map(match=>'public'+match[1]);
  mediaInputs.push('public/boot-modes/xbox.svg');
  const inputs=[...new Set([...mediaInputs,...evidenceInputs(result.metafile),...cssFiles,'src/App.vue','src/router.ts','tools/boot_modes_fixture/buildBrowser.mjs','tools/boot_modes_fixture/harness.mjs','tools/boot_modes_browser_selftest.mjs'])].sort();

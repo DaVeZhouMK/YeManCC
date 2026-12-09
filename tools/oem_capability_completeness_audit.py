@@ -1,7 +1,10 @@
 """Model capability completeness: source/metadata/selected paths, not physical acceptance.
 Direction verification is deferred by user; never counted as a completeness gate here.
 """
-import argparse,hashlib,json,pathlib,re
+import argparse,hashlib,json,pathlib,re,sys
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from oem_capability_evidence_matrix import parse_hc,effective
 p=argparse.ArgumentParser();p.add_argument('--native-matrix',required=True);p.add_argument('--hc-devices',required=True);p.add_argument('--source-reachability',required=True);p.add_argument('--runtime-lighting',required=True);p.add_argument('--repo',required=True);p.add_argument('--output',required=True);p.add_argument('--controller-contract');a=p.parse_args()
 repo=pathlib.Path(a.repo);out=pathlib.Path(a.output);out.mkdir(parents=True,exist_ok=True)

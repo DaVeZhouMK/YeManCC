@@ -6,20 +6,25 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createHash, webcrypto } from 'node:crypto';
 import { build } from 'esbuild';
+import { bindFanFixtureTemp, checkedFanFixtureOutput } from './fixtures/fan_bridge_clock_runner.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const output = path.resolve(process.argv[2]);
-const diagnosticSource = process.argv[3] ? path.resolve(process.argv[3]) : path.join(root, 'src/bridge/fanDiagnostics.ts');
-fs.mkdirSync(output, { recursive: true });
+const [destination, override, ...extra] = process.argv.slice(2);
+if (extra.length) throw Error('Usage: [fresh output directory [diagnostic source override]]');
+const output = destination === undefined ? null : checkedFanFixtureOutput(destination);
+const diagnosticSource = override ? path.resolve(override) : path.join(root, 'src/bridge/fanDiagnostics.ts');
+bindFanFixtureTemp();
 const digest = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const bindingPaths = [diagnosticSource, ...[
   'src/bridge/fanFeature.ts', 'src/bridge/fanHost.ts', 'src/bridge/ipc.ts',
-  'src/bridge/api.ts', 'tools/fixtures/fan_no_io_host.ts',
+  'src/bridge/api.ts', 'src/bridge/powerLifecycleState.ts', 'tools/fixtures/fan_no_io_host.ts',
 ].map(p => path.join(root, p))];
 const sourceBinding = bindingPaths.map(p => ({ path: p, sha256: digest(p) }));
 const stubs = {
   './topmon': 'export const topMonitorData = {value:{tempC:50}};',
   './settingsRepository': `
+    export class FanPresetChanged extends Error {}
+    export async function updateFanPresetWithReceipt() { throw Error('Unexpected Fan preset write in diagnostic initialization'); }
     export async function updateSettings() { throw Error('Unexpected settings transaction in diagnostic initialization'); }
     export async function readSettingsSection(section) {
       if (section !== 'fan') throw Error('Unexpected settings read');
@@ -35,7 +40,7 @@ const stubs = {
 const compiled = await build({
   stdin: {
     resolveDir: root, sourcefile: 'fan-optional-read-entry.ts',
-    contents: "export * from './src/bridge/fanFeature';export * from './src/bridge/fanDiagnostics';export {FanHostLifecycle} from './src/bridge/fanHost';export {NoIoHost} from './tools/fixtures/fan_no_io_host';export {rejectAllPending} from './src/bridge/ipc';",
+    contents: "export * from './src/bridge/fanFeature';export * from './src/bridge/fanDiagnostics';export {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {FanHostLifecycle} from './src/bridge/fanHost';export {NoIoHost} from './tools/fixtures/fan_no_io_host';export {rejectAllPending} from './src/bridge/ipc';",
   },
   bundle: true, write: false, format: 'iife', globalName: 'FanTest',
   platform: 'browser', target: 'es2022', define: {'import.meta.env': '{}'},
@@ -73,6 +78,10 @@ function fixture(mode = 'missing', savedLogging = true) {
     addEventListener: (_type, fn) => listener = fn,
     postMessage(msg) {
       calls.push(msg);
+      if (msg.cmd === 'power.lifecycle') {
+        queueMicrotask(() => deliver(msg, {phase:'ready', generation:1, suspendSerial:2, observedNotificationSequence:3,
+          publicationRevision:4, known:true, notificationPending:false, hardwareWritesAllowed:true, inputReady:true})); return;
+      }
       if (msg.cmd === 'fanLog.write') { queueMicrotask(() => deliver(msg, {ok:true})); return; }
       if (msg.cmd !== 'fanLog.setEnabled') throw Error('Unexpected IPC: '+msg.cmd);
       if (Object.hasOwn(msg.args ?? {}, 'enabled')) {
@@ -89,7 +98,7 @@ function fixture(mode = 'missing', savedLogging = true) {
       createElement:()=>({style:{},content:{}}),querySelector:()=>null}),
     console, Event, EventTarget, CustomEvent:class extends Event {constructor(type, init){super(type);this.detail=init?.detail;}},
     setTimeout:win.setTimeout, clearTimeout:clear, setInterval:win.setInterval, clearInterval:clear,
-    URL, TextEncoder, TextDecoder, crypto:webcrypto, structuredClone, queueMicrotask,
+    URL, TextEncoder, TextDecoder, AbortController, crypto:webcrypto, structuredClone, queueMicrotask,
     performance:{now:()=>now}, __fanInitFixture:data,
   });
   vm.runInContext(code, context, {timeout:5000});
@@ -201,6 +210,7 @@ await check('older shell rejection preserves saved settings and resolves initial
 });
 await check('late readonly reply cannot undo the later explicit logging choice or revive its observer',async()=>{
   const f=fixture();
+  const release=f.api.onSharedPowerLifecycle(()=>{});
   try {
     const p=f.observe(f.api.initializeFanFeature()); await f.advance(1000);
     assert.equal(p.status,'fulfilled','initialization did not release its diagnostic observer');
@@ -208,13 +218,17 @@ await check('late readonly reply cannot undo the later explicit logging choice o
     f.lateReply(true); await f.flush();
     assert.equal(f.api.fanDiagnosticLoggingEnabled.value,false);
     assert.equal(f.api.getFanFeatureSettings().diagnosticLoggingEnabled,false);
-    assert.equal(f.data.saves.length,1); assert.equal(writeCalls(f).length,1);
+    assert.equal(f.data.saves.length,0); assert.equal(writeCalls(f).length,1);
+    assert.deepEqual(plain(writeCalls(f)[0].args),{enabled:false,powerScope:[1,2,3],powerPublicationRevision:4});
     assert.equal(f.timers.size,0);
-  } finally {await f.done();}
+  } finally {release(); await f.done();}
 });
 for (const b of sourceBinding) assert.equal(digest(b.path),b.sha256,'source changed during verification: '+b.path);
 const report={ok:rows.every(r=>r.ok),checks:rows.length,failed:rows.filter(r=>!r.ok).length,
   hardwareCalls:0,cpuBenchmark:false,scope:'actual Fan feature/diagnostics/IPC/public lifecycle; inert settings, topmon, native, Host and process; no actual HC, device, native process or sleep',sourceBinding,rows};
-fs.writeFileSync(path.join(output,'result.json'),JSON.stringify(report,null,2));
+if (output) {
+  fs.mkdirSync(checkedFanFixtureOutput(destination));
+  fs.writeFileSync(path.join(output,'result.json'),JSON.stringify(report,null,2),{flag:'wx'});
+}
 console.log(JSON.stringify({ok:report.ok,checks:report.checks,failed:report.failed}));
 process.exitCode=report.ok?0:1;

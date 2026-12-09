@@ -26,6 +26,9 @@ let resetSettings: string | undefined;
 let resetTaskPaths: Set<string> | undefined;
 let rtssTaskFixtures: Record<'canonical'|'root',{definition:string;enabled:boolean}>|undefined;
 let onRtssTaskStateRead: (()=>void)|undefined;
+let onSystemTaskStateRead: (()=>void)|undefined;
+let controlCenterState: {canonical:unknown;root:unknown;canonicalLogonEnabled?:unknown;rootLogonEnabled?:unknown}|undefined;
+let onControlCenterRead: (()=>void)|undefined;
 let resetTaskDeleteRefused = false;
 let rtssReloadAdmission: null | ((args:any)=>Promise<boolean>) = null;
 let rtssAtomicAdmission: typeof rtssReloadAdmission = null;
@@ -65,11 +68,22 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
       void (async () => {
         let result: unknown;
         switch (message.cmd) {
+          case 'bootTask.controlCenterPresent': {
+            onControlCenterRead?.();
+            const slots=controlCenterState || {canonical:false,root:false};
+            result={canonicalLogonEnabled:slots.canonical,rootLogonEnabled:slots.root,...slots};
+            break;
+          }
           case 'bootTask.rtssState': {
             onRtssTaskStateRead?.();
             const has = (root:boolean) => [...(resetTaskPaths??[])].some(path => path.includes('\\')!==root);
             const known = (value:boolean) => ({definition:value?'coordinated':'missing',enabled:value});
             result=rtssTaskFixtures ? structuredClone(rtssTaskFixtures): {canonical:known(has(false)),root:known(has(true))};
+            break;
+          }
+          case 'bootTask.systemLogonState': {
+            onSystemTaskStateRead?.();
+            result={canonical:{definition:'legacy',taskEnabled:false,triggerEnabled:true},root:{definition:'missing',taskEnabled:false,triggerEnabled:false}};
             break;
           }
           case 'bootTask.rtssCreate':
@@ -85,6 +99,10 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
           }
           case 'shell.run': {
             const args = message.args;
+            if (controlCenterState && args.program === 'powershell.exe' && args.args.at(-1).includes('野蛮控制中心-开机启动')) {
+              onControlCenterRead?.();
+              result={exitCode:0,stdout:String(controlCenterState.canonical === true),stderr:''};break;
+            }
             if (rtssTaskFixtures && args.program === 'schtasks') {
               assert.equal(args.expectedPowerPublicationRevision,sharedPower.publicationRevision);
               const key=args.args[2].includes('\\')?'canonical':'root';
@@ -419,8 +437,40 @@ async function main() {
   disposeShared=power.onSharedPowerLifecycle(()=>{}, {observeNotificationSequence:true,observeSuspendSerial:true});
   handler?.({data:{event:'power.lifecycleChanged',data:sharedPower}});
   assert.deepEqual(power.sharedPowerWriteScope(power.getSharedPowerLifecycle()),[1,0,0]);
-  const scopes=['--boot-output-owner-only','--bridge-readiness-only','--atomic-reload-cancellation-only','--power-write-preparation-only','--overlay-power-only','--stop-power-only','--reset-publication-only','--boot-task-owner-only','--frame-limit-script-path-only','--frame-limit-publication-only','--enable-from-all-off-only','--exclusion-hardening-only'].filter(flag=>process.argv.includes(flag));
+  const scopes=['--boot-output-owner-only','--bridge-readiness-only','--atomic-reload-cancellation-only','--power-write-preparation-only','--overlay-power-only','--stop-power-only','--reset-publication-only','--boot-task-owner-only','--boot-task-read-power-only','--control-center-power-only','--frame-limit-script-path-only','--frame-limit-publication-only','--enable-from-all-off-only','--exclusion-hardening-only','--custom-hide-only'].filter(flag=>process.argv.includes(flag));
   assert(scopes.length<=1,'Choose one explicit RTSS scope');
+  if(scopes[0]==='--custom-hide-only'){
+    const {setOverlayLayout,setPowerControlDir}=await import('@/bridge/yeman');
+    setPowerControlDir('G:/fixture/PowerControl');
+    const hide=(owner?:()=>Promise<boolean>)=>setOverlayLayout('off',undefined,owner,undefined,{visibilityOnly:true});
+    const noLayout=()=>assert(!calls.some(c=>['rtss.prepareOverlay','rtss.loadOverlay','rtss.start','rtss.prepareExclusions'].includes(c.cmd)));
+    running=false;rtssInstalled=false;
+    assert.deepEqual(await hide(),{mode:'absent'});noLayout();
+    assert(!calls.some(c=>c.cmd==='fs.writeTextFileAtomic'||c.cmd==='rtss.setOsdVisible'));
+    console.log('PASS not installed and not running needs no OSD writes');
+    running=true;
+    await assert.rejects(hide(),/未找到 RTSS/);noLayout();
+    console.log('PASS missing installation alone does not prove no live OSD');
+    for(const live of [false,true]){
+      calls.length=0;rtssInstalled=true;running=live;failPrepare=failLoad=true;
+      text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nEnableOSD=1\r\n';shared=baseShared;
+      assert.deepEqual(await hide(),{mode:'hidden'});noLayout();
+      assert.equal(rtssIniValue(text,'Settings','Layout'),'YeManOBS-W-1.ovl');
+      assert.equal(rtssIniValue(text,'OSD','EnableOSD'),'0');assert.equal(readRtssSharedFlags(shared),0x80000004);
+      assert.equal(calls.some(c=>c.cmd==='rtss.setOsdVisible'),live);
+      console.log('PASS both OFF gates with existing RTSS, no template preparation/load: live='+live);
+    }
+    failVisibility=true;
+    await assert.rejects(hide(),/visibility-unconfirmed/);noLayout();failVisibility=false;
+    failReload=true;
+    await assert.rejects(hide(),/reload-unconfirmed/);noLayout();failReload=false;
+    console.log('PASS no hide receipt if either live gate fails');
+    let current=true;
+    rtssOwnerReplyHook=async cmd=>{if(cmd==='rtss.setOsdVisible')current=false;};
+    await assert.rejects(hide(async()=>current),/RTSS_OUTPUT_REQUEST_EXPIRED/);noLayout();rtssOwnerReplyHook=null;
+    console.log('PASS a retired request cannot publish a stale hide receipt');
+    return;
+  }
   if(scopes[0]==='--frame-limit-publication-only'){
     const {setRtssLimit,adjustRtssLimit,setPowerControlDir}=await import('@/bridge/yeman');
     setPowerControlDir('G:/fixture/PowerControl');rtssInstalled=running=true;
@@ -459,6 +509,83 @@ async function main() {
   }
   if (scopes[0] === '--frame-limit-script-path-only') {
     await verifyFrameLimitScriptPath();
+    return;
+  }
+  if (scopes[0] === '--control-center-power-only') {
+    const {readBootMirrorState, taskExists, captureTaskBatchPower, deleteTask, BOOT_CONTROL_CENTER_TASK}=await import('@/bridge/yeman');
+    const publish=(delta:Partial<typeof sharedPower>)=>{
+      sharedPower={...sharedPower,...delta};
+      handler?.({data:{event:'power.lifecycleChanged',data:sharedPower}});
+    };
+    const stateReads=()=>calls.filter(c=>c.cmd==='bootTask.controlCenterPresent');
+    const shell=()=>calls.filter(c=>c.cmd==='shell.run');
+    controlCenterState={canonical:true,root:false};
+    onControlCenterRead=()=>publish({publicationRevision:2});
+    const old=readBootMirrorState();
+    await assert.rejects(old,/电源状态已变化/);
+    assert.deepEqual(stateReads().at(-1)?.args,{powerScope:[1,0,0],powerPublicationRevision:1});
+    onControlCenterRead=undefined;
+    assert.equal(await readBootMirrorState(),true);
+    controlCenterState={canonical:null,root:true};
+    assert.equal(await taskExists(BOOT_CONTROL_CENTER_TASK),true,'positive legacy remains a confirmed presence');
+    controlCenterState={canonical:null,root:false};
+    await assert.rejects(readBootMirrorState(),/无法确认控制中心/);
+    controlCenterState={canonical:false,root:false};
+    assert.equal(await readBootMirrorState(),false,'both paths actually missing');
+    controlCenterState={canonical:true,root:false,canonicalLogonEnabled:false};
+    assert.equal(await readBootMirrorState(),false,'disabled registration is not an enabled startup');
+    controlCenterState={canonical:true,root:false,canonicalLogonEnabled:null};
+    await assert.rejects(readBootMirrorState(),/无法确认控制中心/);
+    assert.equal(shell().length,0,'unknown must not use a PowerShell read fallback');
+    controlCenterState={canonical:true,root:false};
+    const power=captureTaskBatchPower();
+    onControlCenterRead=()=>publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:1,observedNotificationSequence:1,publicationRevision:3});
+    await assert.rejects(deleteTask(BOOT_CONTROL_CENTER_TASK,undefined,power),/电源状态已变化/);
+    assert.deepEqual(stateReads().at(-1)?.args,{powerScope:[1,0,0],powerPublicationRevision:2});
+    const before=stateReads().length;
+    onControlCenterRead=undefined;
+    await assert.rejects(readBootMirrorState(),/电源状态已变化/);
+    assert.equal(stateReads().length,before);
+    assert.equal(shell().length,0,'no delete or fallback after revocation');
+    publish({phase:'ready',generation:2,hardwareWritesAllowed:true,publicationRevision:4});
+    assert.equal(await readBootMirrorState(),true);
+    assert.deepEqual(stateReads().at(-1)?.args,{powerScope:[2,1,1],powerPublicationRevision:4});
+    console.log('CONTROL_CENTER_POWER_PASS stale read, unknown vs missing, two slots, no fallback, no deletion after revoke, current Ready');
+    return;
+  }
+  if (scopes[0] === '--boot-task-read-power-only') {
+    const {readBootRtssState, taskExists, captureTaskBatchPower, deleteTask}=await import('@/bridge/yeman');
+    const publish=(delta:Partial<typeof sharedPower>)=>{
+      sharedPower={...sharedPower,...delta};
+      handler?.({data:{event:'power.lifecycleChanged',data:sharedPower}});
+    };
+    const stateReads=()=>calls.filter(c=>c.cmd==='bootTask.rtssState'||c.cmd==='bootTask.systemLogonState');
+    rtssTaskFixtures={canonical:{definition:'coordinated',enabled:true},root:{definition:'missing',enabled:false}};
+    onRtssTaskStateRead=()=>publish({publicationRevision:2});
+    await assert.rejects(readBootRtssState(), /电源状态已变化/);
+    assert.deepEqual(stateReads().at(-1)?.args,{powerScope:[1,0,0],powerPublicationRevision:1});
+    onRtssTaskStateRead=undefined;
+    assert.equal(await readBootRtssState(),true);
+    assert.deepEqual(stateReads().at(-1)?.args,{powerScope:[1,0,0],powerPublicationRevision:2});
+    onSystemTaskStateRead=()=>publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:1,observedNotificationSequence:1,publicationRevision:3});
+    await assert.rejects(taskExists('节能-能源之星'),/电源状态已变化/);
+    assert.deepEqual(stateReads().at(-1)?.args,{task:'energy-star',powerScope:[1,0,0],powerPublicationRevision:2});
+    onSystemTaskStateRead=undefined;
+    const before=stateReads().length;
+    await assert.rejects(taskExists('节能-能源之星'),/电源状态已变化/);
+    await assert.rejects(readBootRtssState(),/电源状态已变化/);
+    assert.equal(stateReads().length,before,'no scheduler query without Ready');
+    publish({phase:'ready',generation:2,hardwareWritesAllowed:true,publicationRevision:4});
+    assert.equal(await taskExists('节能-能源之星'),true,'disabled owned definition still exists');
+    assert.deepEqual(stateReads().at(-1)?.args,{task:'energy-star',powerScope:[2,1,1],powerPublicationRevision:4});
+    const power=captureTaskBatchPower();
+    onSystemTaskStateRead=()=>publish({publicationRevision:5});
+    const edits=()=>calls.filter(c=>c.cmd==='shell.run'&&c.args.program==='schtasks').length;
+    const oldEdits=edits();
+    await assert.rejects(deleteTask('节能-能源之星',undefined,power),/电源状态已变化/);
+    assert.equal(edits(),oldEdits,'ownership result retired before delete');
+    assert.deepEqual(stateReads().at(-1)?.args,{task:'energy-star',powerScope:[2,1,1],powerPublicationRevision:4});
+    console.log('SCHEDULED_TASK_READ_POWER_PASS fresh, no Ready, metadata-only, suspend, original delete permit');
     return;
   }
   if (scopes[0] === '--boot-task-owner-only') {

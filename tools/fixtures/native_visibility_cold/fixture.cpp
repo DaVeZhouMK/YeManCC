@@ -37,6 +37,19 @@ static uint64_t currentPowerGeneration(){return powerGeneration;}
 static uint64_t inputHostStartProtectionNow(){return 100;}
 static auto profile=ymcc::nativeForeground::Profile::Gpd;
 static auto nativeForegroundProfile(){return profile;}
+static bool inputHostTargetReturnHistorySettledLocked(){return true;}
+static bool inputHostTargetReturnStartupRootRefreshedLocked(const std::string&,uint64_t,uint64_t,uint64_t){return false;}
+static bool inputHostNativeVisibilityColdReturnLocked(const char*,bool,bool,uint64_t=0);
+static unsigned startupRefreshOffers=0;
+static bool msiNativeForegroundAdoptStartupReturnLocked(const nw::Visibility& duty,
+        const std::shared_ptr<nw::Session>& session,uint64_t power,uint64_t intent,uint64_t){
+ if(!session || !session->ready() || !session->record()->nativeVisibility ||
+    !session->record()->nativeVisibility->startupRootObservedHidden || !session->record()->nativeVisibility->paths.empty() || duty.physicalRoot.empty() ||
+    power!=currentPowerGeneration() || intent!=g_inputHostVirtualIntentRevision.load())throw std::runtime_error("invalid-startup-offer");
+ ++startupRefreshOffers;
+ if(!session->completeVisibility(session->record()->revision,duty.transactionId))throw std::runtime_error("test-terminal-not-persisted");
+ return true;
+}
 static std::wstring recordPath,logDirectory;
 static std::string rootId="USB\\VID_045E&PID_028E\\7&ABC&0&1";
 static std::vector<std::string> locations={"PCIROOT(0)#USBROOT(0)#USB(1)"};
@@ -111,19 +124,21 @@ static void reset(const fspath::path& base,const char* name){
  ++cases;auto d=base/name;fspath::create_directories(d);recordPath=(d/"writer.json").wstring();logDirectory=d.wstring();
  rootId="USB\\VID_045E&PID_028E\\7&ABC&0&1";locations={"PCIROOT(0)#USBROOT(0)#USB(1)"};hidden.clear();events.clear();
  snapshotCalls=unhideCalls=ancestryCalls=absenceCalls=0;failUnhideAt=failSnapshotAt=0;onSnapshot={};onUnhide={};absence=ancestry=writersQuiet=true;
- g_inputHostVirtualIntentRevision=1;g_externalPriorityVirtualSuspended=false;g_shortcutRecordingActive=false;requestId=1;configuredPersona="disabled";powerGeneration=1;g_powerLifecycle=PowerLifecycle::Ready;g_inputHostProcess=nullptr;profile=ymcc::nativeForeground::Profile::Gpd;
+ startupRefreshOffers=0;
+ g_inputHostVirtualIntentRevision=1;g_externalPriorityVirtualSuspended=false;g_shortcutRecordingActive=false;requestId=1;configuredPersona="disabled";powerGeneration=1;g_powerLifecycle=PowerLifecycle::Ready;g_inputReady=true;g_inputHostProcess=nullptr;profile=ymcc::nativeForeground::Profile::Gpd;
+ ymcc::inputHost::nativeVisibilityReturn::startupContext.reset();
  ymcc::inputHost::nativeVisibilityReturn::legacyExamined=false;ymcc::inputHost::nativeVisibilityReturn::legacyRejected=false;ymcc::inputHost::nativeVisibilityReturn::legacyCandidate.reset();
  std::cout<<"CASE "<<name<<"\n";
 }
 static nw::Visibility seed(bool issued,bool alive=false){
- nw::Visibility v;v.transactionId="private-visibility-1";v.parent={GetCurrentProcessId(),"1"};if(alive)v.parent=*ymcc::targetReturn::process::capture(GetCurrentProcess());
+ nw::Visibility v;v.transactionId="nv-private-visibility-1";v.parent={GetCurrentProcessId(),"1"};if(alive)v.parent=*ymcc::targetReturn::process::capture(GetCurrentProcess());
  v.physicalRoot=rootId;v.locationPaths=locations;v.paths={{"HID\\VID_045E&PID_028E&IG_01\\9&DEF&0&0000",nw::VisibilityPathPhase::Reserved},{rootId,nw::VisibilityPathPhase::Reserved}};
  {auto s=nw::Session::open(recordPath,inputHostTargetReturnMachineBinding());if(!s.ready()||!s.reserveVisibility(s.record()->revision,v))throw std::runtime_error("seed-reserve");if(issued)for(auto& p:v.paths){if(!s.markVisibilityMayHaveIssued(s.record()->revision,v.transactionId,p.instanceId))throw std::runtime_error("seed-issued");p.phase=nw::VisibilityPathPhase::MayHaveIssued;}}
  for(const auto& p:v.paths)hidden.push_back(U2W(p.instanceId));return v;
 }
 static void noWrites(const std::string& before,const char* label){check(unhideCalls==0&&bytes(recordPath)==before,label);}
 
-static bool callCold(bool baseline,const char* reason){return baseline?baselineInputHostNativeVisibilityColdReturnLocked(reason):inputHostNativeVisibilityColdReturnLocked(reason);}
+static bool callCold(bool baseline,const char* reason){return baseline?baselineInputHostNativeVisibilityColdReturnLocked(reason,false,false,0):inputHostNativeVisibilityColdReturnLocked(reason,false,false);}
 static bool isPending(bool baseline){return baseline?baselineInputHostNativeVisibilityHistoryPending():inputHostNativeVisibilityHistoryPending();}
 static void clearPending(){ymcc::inputHost::nativeVisibilityReturn::pending=false;ymcc::inputHost::baselineNativeVisibilityReturn::pending=false;}
 static void emptySchema2(){nw::Record r;r.schemaVersion=nw::kVisibilitySchemaVersion;r.machineBinding=inputHostTargetReturnMachineBinding();if(!nw::store(recordPath,r).committed())throw std::runtime_error("empty-schema2-store");}
@@ -194,7 +209,7 @@ static bool selectEmptyTail(const std::string& selection,std::vector<std::string
  selected={name};return true;
 }
 static bool emptyTailCall(int version,const char* reason){
- return version==1?beforeEmptyTailColdReturn(reason):version==2?currentRemovedEmptyTailColdReturn(reason):inputHostNativeVisibilityColdReturnLocked(reason);
+ return version==1?beforeEmptyTailColdReturn(reason,false,false,0):version==2?currentRemovedEmptyTailColdReturn(reason,false,false,0):inputHostNativeVisibilityColdReturnLocked(reason,false,false);
 }
 static nw::Visibility seedEmptyTail(bool alive){
  auto v=seed(false,alive);
@@ -291,6 +306,58 @@ int main(int argc,char** argv){try{
  onUnhide=[](int){check(inputHostNativeVisibilityHistoryPending(),"pending-retained-during-unhide-until-readback-and-persist");};
  check(callCold(false,"durable-returned")&&!isPending(false),"actual-readback-and-persisted-return-clears-pending");
  check(hidden.empty()&&!disk().record->nativeVisibility,"real-disk-complete-and-configuration-returned");
+ reset(work,"boot-owned-root");clearPending();seed(true);
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==1,
+     "boot-root-actually-hidden-and-read-back-offers-once");
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==1,
+     "duplicate-boot-work-does-not-reoffer-cleared-owner");
+ reset(work,"boot-root-already-unhidden");clearPending();seed(true);
+ hidden.erase(std::remove(hidden.begin(),hidden.end(),U2W(rootId)),hidden.end());
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==0,
+     "leaf-only-config-return-does-not-offer-root-refresh");
+ reset(work,"boot-unhide-not-proven");clearPending();seed(true);failUnhideAt=1;
+ check(!inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==0,
+     "failed-root-readback-does-not-offer-refresh");
+ reset(work,"boot-virtual-on");clearPending();seed(true);configuredPersona="steamdeck";
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==0,
+     "boot-virtual-on-returns-config-without-native-refresh");
+ reset(work,"manual-off");clearPending();seed(true);
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",false,false)&&startupRefreshOffers==0,
+     "same-log-label-without-boot-permission-does-not-refresh");
+ reset(work,"boot-record-before-enumeration");clearPending();seed(true);
+ g_inputReady=false;locations.clear();ancestry=absence=false;
+ const auto thirdParty=U2W("HID\\VID_1234&PID_5678\\7&OTHER");hidden.push_back(thirdParty);
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==1,
+     "exact-owned-config-return-does-not-wait-for-device-enumeration-or-input-ready");
+ check(hidden==std::vector<std::wstring>{thirdParty}&&ancestryCalls==0&&absenceCalls==0,
+     "only-journaled-config-keys-returned-and-third-party-key-preserved");
+ reset(work,"boot-interrupted-after-root");clearPending();seed(true);failUnhideAt=2;
+ onUnhide=[](int n){if(n==1)check(disk().record->nativeVisibility->startupRootObservedHidden,"evidence-on-disk-before-root-unhide");};
+ check(!inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==0,
+     "later-leaf-failure-does-not-claim-refresh-or-clear-history");
+ const auto mid=disk().record->nativeVisibility;
+ check(mid&&mid->startupRootObservedHidden&&mid->paths.size()==1&&hidden.size()==1&&hidden.front()!=U2W(rootId),
+     "root-already-unhidden-but-refresh-evidence-survives-on-disk");
+ ymcc::inputHost::nativeVisibilityReturn::startupContext.reset();clearPending();failUnhideAt=0;
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==1&&unhideCalls==3,
+     "fresh-startup-reopens-durable-root-evidence-and-does-not-unhide-root-twice");
+ reset(work,"boot-empty-marked-tail");clearPending();const auto emptyDuty=seed(true);
+ {auto s=nw::Session::open(recordPath,inputHostTargetReturnMachineBinding());
+  if(!s.markStartupRootObservedHidden(s.record()->revision,emptyDuty.transactionId))throw std::runtime_error("seed-startup-observation");
+  for(const auto& p:emptyDuty.paths)if(!s.settleVisibilityPath(s.record()->revision,emptyDuty.transactionId,p.instanceId))throw std::runtime_error("seed-settle");}
+ hidden.clear();
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==1&&unhideCalls==0,
+     "restart-between-config-return-and-refresh-recovers-empty-marked-tail");
+ reset(work,"boot-continuation-same-intent");clearPending();seed(true);failUnhideAt=2;
+ check(!inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==0,
+     "original-startup-retains-refresh-evidence-across-first-pass-failure");
+ check(inputHostNativeVisibilityColdReturnLocked("original-cold-return-continuation",false,true)&&startupRefreshOffers==1,
+     "existing-cold-continuation-can-hand-off-the-same-startup-evidence");
+ reset(work,"boot-continuation-new-intent");clearPending();seed(true);failUnhideAt=2;
+ check(!inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false),"initial-startup-deferred-before-intent-change");
+ ++g_inputHostVirtualIntentRevision;
+ check(inputHostNativeVisibilityColdReturnLocked("original-cold-return-continuation",false,true)&&startupRefreshOffers==0,
+     "new-intent-does-not-inherit-startup-refresh-permission");
  struct Family {const char* name;const char* vendor;const char* model;};
  for(const auto& family:std::vector<Family>{{"family-msi-excluded","MICRO-STAR","MS-1T91"},
      {"family-rog-excluded","ASUSTEK","RC73XA"},{"family-onex-excluded","ONE-NETBOOK","ONEXPLAYER 3"},

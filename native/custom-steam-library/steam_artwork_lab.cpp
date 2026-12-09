@@ -18815,6 +18815,7 @@ int wmain(int argc, wchar_t** argv) {
 
         if (_wcsicmp(argv[1], L"--add-library-game") == 0) {
             std::optional<fs::path> gameDirectory, selectedExecutable;
+            std::optional<std::string> planPower;
             for (int i = 2; i < argc; ++i) {
                 if (_wcsicmp(argv[i], L"--game-dir") == 0) {
                     if (++i >= argc) throw std::runtime_error("--game-dir requires a path");
@@ -18822,6 +18823,9 @@ int wmain(int argc, wchar_t** argv) {
                 } else if (_wcsicmp(argv[i], L"--exe") == 0) {
                     if (++i >= argc) throw std::runtime_error("--exe requires a path");
                     selectedExecutable = fs::weakly_canonical(fs::path(argv[i]));
+                } else if (_wcsicmp(argv[i],L"--workspace-plan-power")==0) {
+                    if(planPower||++i>=argc)throw WorkspaceWritePowerRevoked();
+                    planPower=toUtf8(argv[i]);
                 } else {
                     throw std::runtime_error("Unknown manual game option: " + toUtf8(argv[i]));
                 }
@@ -18833,12 +18837,14 @@ int wmain(int argc, wchar_t** argv) {
             if (selectedExecutable) {
                 validateManualPrimaryAdmission(*gameDirectory, *selectedExecutable);
             }
+            if(planPower)bindWorkspaceWritePower(*planPower,labRoot);
             bool manualGameActivated = false;
             const auto directoryText = toUtf8(gameDirectory->wstring());
             const auto executableText = selectedExecutable ? toUtf8(selectedExecutable->wstring()) : std::string{};
             {
                 // Keep the no-op decision and activation under the shared config lock.
                 DataTransactionMutex transaction;
+                requireWorkspaceWorkerWritePower();
                 const auto configBaseline = loadLibraryConfig(libraryConfigPath);
                 auto config = configBaseline;
                 config["excludedGameDirectories"] = withoutConfiguredDirectory(

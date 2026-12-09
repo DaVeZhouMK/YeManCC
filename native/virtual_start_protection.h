@@ -78,6 +78,14 @@ public:
                 (current.phase!="failure" && current.phase!="expired"))return {};
         return beginLocked(persona,now);
     }
+    // Exact Win5 cold-return successor; never inherit or renew the expired OFF.
+    Admission admitColdOffAfterExpiry(Tick expected, Tick now) {
+        std::lock_guard<std::mutex> guard(mx_);
+        const auto current=viewLocked(now);
+        if(!expected || current.requestId!=expected || current.persona!="disabled" ||
+            current.locked || current.phase!="expired")return {};
+        return beginLocked("disabled",now);
+    }
     Tick pendingTicket(const std::string& persona, Tick now) {
         std::lock_guard<std::mutex> guard(mx_);
         const auto view = viewLocked(now);

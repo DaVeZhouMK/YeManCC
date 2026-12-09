@@ -2,15 +2,15 @@ import fs from 'node:fs';import crypto from 'node:crypto';import path from 'node
 import {uniqueAnchor,cppBlock,extractDeckyReady} from './ymcc_sim/global/decky-update-recovery/native-source-admission.mjs';
 // Follow the current shared native owner; these are source wiring checks, not native execution.
 function admitManualSources(root,io){
- const read=relative=>io.readFileSync(path.join(root,relative),'utf8'),main=read('native/main.cpp'),runtime=read('native/decky_sidebar_runtime.h');
+ const read=relative=>io.readFileSync(path.join(root,relative),'utf8'),main=read('native/main.cpp').replace(/\r\n/g,'\n'),runtime=read('native/decky_sidebar_runtime.h');
  const block=(text,anchor,label)=>{const at=uniqueAnchor(text,anchor,label);return cppBlock(text,text.indexOf('{',at+anchor.length),label).body;};
  const need=(text,parts,label)=>{for(const part of parts)assert(text.includes(part),label+': '+part);};
  const ordered=(text,parts,label)=>{let at=0;for(const part of parts){const next=text.indexOf(part,at);assert(next>=0,label+': '+part);at=next+part.length;}};
  const handler=block(main,'ipc_on("deckySidebar.repairConnection"','manual handler');
  // Include the complete declarator so the default argument's {} is not the body.
- const deps=block(main,'static ymcc::deckyrepair::Dependencies deckySidebarRepairDependencies(const std::function<bool()>& beforeFirstEffect={})','manual dependencies');
- need(handler,['g_deckyConnectionRepair.request(args,deckySidebarRepairDependencies())'],'shared manual owner');
- need(deps,['allowManualRepair(session)','deckySidebarEnvironment(false,{},true)','deckySidebarPortPreflight()','PowerLifecycle::Ready','ymcc::steamui::read(g_steamSettingsObserver,true)'],'manual current context');
+ const deps=block(main,'static ymcc::deckyrepair::Dependencies deckySidebarRepairDependencies(const std::function<bool()>& beforeFirstEffect={},\n                                                                     const std::function<bool()>& manualPower={})','manual dependencies');
+ ordered(handler,['captureTdpPowerPublication(args,power)','observeSharedPowerRevocation(power)','powerPublicationCurrent(&readSharedSystemPower,power)','if(!current())','request.erase("powerScope")','g_deckyConnectionRepair.request(request,deckySidebarRepairDependencies({},current),ymcc::deckyrepair::Origin::Manual,current)','retireManualPowerReceipt(result)'],'shared manual owner and original Ready');
+ need(deps,['allowManualRepair(session)','deckySidebarEnvironment(false,{},true,false,manualPower)','deckySidebarPortPreflight(manualPower)','PowerLifecycle::Ready','ymcc::steamui::read(g_steamSettingsObserver,true,manualPower)','runOwned(g_steamSettingsObserver,session.root,action,admit,0,current,&session,true)'],'manual current context');
  assert(!handler.includes('setEnabled(true)')&&!handler.includes('startOwned')&&!handler.includes('steam.uiMode'));
  const ready=block(main,'static bool deckySidebarResumeAfterIntent(','shared committed Ready');
  const delivery=extractDeckyReady(main);
@@ -71,7 +71,7 @@ function admitManualSources(root,io){
  const worker=read('native/decky_context_cleanup_worker.h');
  need(worker,['return dispatch(steam,fromUi,identity,args,state,current,recoveryMs,kind,std::move(delegation),read,post,beforeFirstEffect);'],'forward retirement callback to child grant');
  ordered(worker,['const auto answer=commandServer.serve(reply,requestCurrent,deadline);','if(beforeFirstEffect&&command.at("phase")=="enter"&&command.at("stage")==0&&answer.at("detail").at("ok")==true)','!beforeFirstEffect()||!requestCurrent()','owner.writeFrame(listenerproxy::wire(answer)'],'retire owned transport before child effect grant');
- const bridge=read('src/bridge/deckySidebar.ts'),page=read('src/views/SteamView.vue');assert(bridge.includes("'deckySidebar.repairConnection', {userInitiated:true,pid,birth,revision}"));assert(page.includes('@click="repairDeckyConnection"'));assert.equal((page.match(/await deckySidebar\.repairConnection\(/g)||[]).length,1,'only the explicit click handler requests repair');
+ const bridge=read('src/bridge/deckySidebar.ts'),page=read('src/views/SteamView.vue');assert(bridge.replace(/\s+/g,'').includes("'deckySidebar.repairConnection',{userInitiated:true,pid,birth,revision,...permit.args}"));assert(page.includes('@click="repairDeckyConnection"'));assert.equal((page.match(/await deckySidebar\.repairConnection\(/g)||[]).length,1,'only the explicit click handler requests repair');
  assert(!read('native/decky_sidebar_bootstrap.h').includes('RestartJSContext()'),'automatic bootstrap does not inherit explicit repair');
 }
 

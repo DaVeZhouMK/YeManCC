@@ -165,6 +165,10 @@ runs:
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh
     run: |
+      foreach ($name in 'battery-charge-contract','module_package_maintenance_embed','decky_package_maintenance_embed','update_install_recovery_embed','updater_hc_runtime_embed','updater_hook_tools_embed') {
+        node "tools/$name.mjs" --check
+        if ($LASTEXITCODE -ne 0) { throw "Native precompile input drift: $name" }
+      }
       # Formal Git releases default to fast mode; complete fixtures run separately on request.
       & tools/publish.ps1 -WorkspaceRoot $env:YEMAN_WORKSPACE_ROOT -FastRelease
       if ($LASTEXITCODE -ne 0) { throw 'Fast release build/package failed.' }

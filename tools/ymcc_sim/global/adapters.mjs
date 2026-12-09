@@ -2716,7 +2716,7 @@ export const ADAPTER_EXCLUSIONS = Object.freeze([
   { path: 'tools/gpu_dedicated_memory_browser_selftest.mjs', reason: 'Requires Playwright/browser execution and local HTTP UI infrastructure; this lane covers GPU curves and injected metric consumers.' },
 
 
-  { path: 'tools/screen_touchpads_ui_selftest.mjs', reason: 'Creates Vite SSR infrastructure and writes its legacy UI artifact location; use the pure touchpad validation suite in this lane.' },
+  { path: 'tools/screen_touchpads_ui_selftest.mjs', reason: 'Starts Vite SSR with an owned temporary cache, unlike the pure touchpad validation suite used in this lane.' },
 
 
   { path: 'tools/steam_installed_menu_keyboard_selftest.mjs', reason: 'Read-only VM test, but requires an installed Valve client outside the repository and absolute Steam/report arguments.' },

@@ -15626,7 +15626,7 @@
             {
               "role": "entry",
               "path": "FanLab/LightSetter/Program.cs",
-              "sha256": "ff6e7a0a51e2899f60ef89ffcf42b14b597aa2983d1300d9582b69f1e4e51359"
+              "sha256": "519fc79b99662da1d5dd55b737c555bcbe5a71ef557264893f3ec3868e30dfaa"
             },
             {
               "role": "owner",
@@ -17601,7 +17601,7 @@
             {
               "role": "entry",
               "path": "FanLab/LightSetter/Program.cs",
-              "sha256": "ff6e7a0a51e2899f60ef89ffcf42b14b597aa2983d1300d9582b69f1e4e51359"
+              "sha256": "519fc79b99662da1d5dd55b737c555bcbe5a71ef557264893f3ec3868e30dfaa"
             },
             {
               "role": "owner",
@@ -17780,7 +17780,7 @@
           "reason": "Retain the reviewed in-process MSI command-interface HID writer; exact model registration replaces family-only dispatch"
         }
       ],
-      "catalogSha256": "b81166ee3bc929ddcbe7e538dbb8fc47b2c793ffbc82df7bc8f30d8a66df010c"
+      "catalogSha256": "4205d85eaa3a253c320fd991dfeb8fcf6a42c55ba1bad36bf4aa1c5c5880cc75"
     },
     "battery": {
       "schemaVersion": 1,
@@ -20204,11 +20204,11 @@
         },
         {
           "file": "native/BatteryHost/Controller.cs",
-          "sha256": "c7a777ce0a84574a8421570906ad2fe9b0124e7068e73545f47536a91c03beb7"
+          "sha256": "6b4085a41b9cf7747f6236ffd281df2111416d5310b3e5d2482deb5de0ae28c1"
         },
         {
           "file": "native/BatteryHost/Providers.cs",
-          "sha256": "f78b8d231605c963499e06ea614d790c448f4dfc4ef13893ec9c36cff59b6b18"
+          "sha256": "6574d8674e3637e2121c025ab18aad0cc17a4f880a81e07a73fba1624118d6ee"
         },
         {
           "file": "native/BatteryHost/MsiWmi.cs",
@@ -20260,15 +20260,15 @@
         },
         {
           "file": "native/BatteryHost/Program.cs",
-          "sha256": "b2e98020c71f24e6dedd48e7948397340b9763c111d5f69b45cfda140fe27c50"
+          "sha256": "886a526699984069222b95f0e30df404c55b41a9ef389d459361e4f501b09300"
         },
         {
           "file": "native/BatteryHost/InProcessEntry.cs",
-          "sha256": "cb2f292545699cc0f94840a51b3fd3990015d6dfa962fed18b7118b358691415"
+          "sha256": "0b8b07bd64235287df2e49f71081d359843229905b396ab03f4f54fdf6946de0"
         },
         {
           "file": "native/BatteryHost/HostDomainRouter.cs",
-          "sha256": "a9a1834d70660dbaeef64503a57a1774d4334b93ed14542d0b8316235f84c81c"
+          "sha256": "0efce7fcba5f9c7910baee65bb22a1dad9d8e69276356b6cda4645a25f9da075"
         },
         {
           "file": "native/BatteryHost/SecondaryDisplayController.cs",
@@ -20283,7 +20283,7 @@
           "sha256": "5c0f9ae26f1b01233d0ffee78dc7831df2bf2447dacbbea7145f8a321617371a"
         }
       ],
-      "catalogSha256": "ef7ab6fde1442ff8c316200242e9ce29a534bb59809f7b822b9b8c81e141318e"
+      "catalogSha256": "c091d249a756e94a8e6b2165465669e65ac5b8c69f3983ce5fa07f2b7f2e120e"
     },
     "motion": {
       "schemaVersion": 1,

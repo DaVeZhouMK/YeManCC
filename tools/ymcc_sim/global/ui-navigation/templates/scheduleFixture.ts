@@ -2,6 +2,10 @@ import { normalizeContinuousControls } from '@/bridge/performanceControls';
 import { patchContinuousBank } from '@/bridge/performanceControls';
 import { frameRateSetting } from '@/bridge/frameRateModel';
 const copy = value => JSON.parse(JSON.stringify(value));
+export function isGameCustomAutoMemoryExcluded(config, exe) {
+  return !!exe && Array.isArray(config.autoMemoryExcluded) &&
+    config.autoMemoryExcluded.some(key => typeof key === 'string' && key.toLowerCase() === exe);
+}
 const fixture = () => window.__fixture;
 export function gameProfileInputRevision(profile) { return JSON.stringify([profile?.padPersona,profile?.gyroOverride,profile?.gyroPreset,profile?.inputOverrides]); }
 const configListeners = new Set();

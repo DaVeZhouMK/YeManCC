@@ -2,14 +2,14 @@
  * Canonical ID settings.boot-modes-file-ui; complements, never substitutes for,
  * the existing browser navigation, native boundaries and runtime negatives. */
 import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-import {outputDirectory,repo,fixture,hash,fingerprints,runtimeBundle,listenBootFixture} from './boot_modes_fixture/harness.mjs';
+import {outputDirectory,createBootFileScratch,launchBootBrowser,reserveBootFixtureReport,captureBootFixturePng,writeBootFixtureFile,repo,fixture,hash,fingerprints,runtimeBundle,listenBootFixture} from './boot_modes_fixture/harness.mjs';
 import {buildBrowser} from './boot_modes_fixture/buildBrowser.mjs';
 import {prepareDiskSettings,createDiskRuntime,nativeInputs} from './boot_modes_fixture/diskSettings.mjs';
 import * as touchProfilePreparation from './boot_modes_fixture/touchProfilesNative.mjs';
 import {productionTouchBridge,runTouchProfilesFileCases} from './boot_modes_fixture/touchProfilesFileCases.mjs';
 import {editSoftwareOwner,verifySoftwareOwner} from './boot_modes_fixture/softwareOwnerUi.mjs';
 import {inspectLegacyOrigin,adoptLegacyOrigin} from './boot_modes_fixture/legacyOriginUi.mjs';
-const out=outputDirectory(process.argv.slice(2),'file-ui');
+const out=outputDirectory(process.argv.slice(2));
 const softwareOwnerOnly=process.argv.includes('--software-owner-only'),legacyOriginOnly=process.argv.includes('--legacy-origin-only'),collectFailures=process.argv.includes('--collect-failures');
 const uiOnly=process.argv.includes('--ui-only');
 const nativeFileOnly=process.argv.includes('--native-file-only');
@@ -34,10 +34,10 @@ if(nativeFileOnly){
  report.selection='native-file-only';report.wholeSuite='NOT_RUN_EXACT_SELECTION';report.notRun=['touch profile group','browser UI cases'];
  report.scope='Production Win32 settings file IO and native startup policy with the real frontend repository; isolated files and no browser, devices or installed application.';
 }
-const started=performance.now(),ids=['global','xbox','steam','xbox-steam'];let browser,server,active,native;
+const started=performance.now(),ids=['global','xbox','steam','xbox-steam'];let browser,browserRun,server,active,native;
 // Keep bounded progress even if the original parent deadline terminates this
 // process before its final summary. This does not change coverage or budgets.
-const progressFile=out+'/file-ui-progress.jsonl';fs.closeSync(fs.openSync(progressFile,'wx'));
+const progressName='file-ui-progress.jsonl',progressFile=path.join(out,progressName);
 const progress=(stage,detail={})=>fs.appendFileSync(progressFile,JSON.stringify({stage,elapsedMs:performance.now()-started,...detail})+'\n');
 const uiCalls=[];const backendTasks=new Set();
 const rangeArgs=process.argv.filter(value=>/^--case-(from|through)=/.test(value));
@@ -96,7 +96,7 @@ async function editorPeek(page,mode,height){
  const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();
  assert.equal(await page.locator('.boot-workbench').evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'editor horizontal overflow');
  await page.waitForFunction(()=>[...document.querySelectorAll('.boot-workbench img')].every(image=>image.complete&&image.naturalWidth>0));
- const file=path.join(out,height+'-'+mode+'-editor.png');await page.screenshot({path:file});report.screenshots.push(file);
+ const file=await captureBootFixturePng(page,out,height+'-'+mode+'-editor.png');report.screenshots.push(file);
  await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));const returned=await edit.evaluate(el=>el===document.activeElement),actual=await page.evaluate(()=>({tag:document.activeElement?.tagName,text:document.activeElement?.textContent?.trim().slice(0,80),className:document.activeElement?.className}));if(!returned)report.navigationFailures.push({height,mode,expected:'edit trigger',actual,rule:'B must restore focus to the reachable opener after asynchronous loading'});return {returned,actual};
 }
 async function editPersonaThroughUi(page,mode,persona,softwareCheck=false){
@@ -157,6 +157,7 @@ for(const target of ids)cases.push({kind:'legacy',source:'global',target});
 for(const target of ids){cases.push({kind:'field-win5',source:'global',target});cases.push({kind:'field-win5',source:'global',target,custom:{global:'elite',xbox:'steamdeck',steam:'disabled','xbox-steam':'elite'}[target]});}
 for(const source of ids)for(const target of ids)cases.push({kind:'transition',source,target});
 for(const target of ids)cases.push({kind:'custom',source:'global',target,custom:{global:'elite',xbox:'disabled',steam:'steamdeck','xbox-steam':'dualsense-edge'}[target]});
+for(const target of ids)cases.push({kind:'preparation-retry',source:'global',target});
 for(const target of ids)cases.push({kind:'fault',source:'global',target,fault:'malformed-module'});
 for(const fault of ['write-failure','corrupt-backup','corrupt-no-backup','future-schema'])cases.push({kind:'fault',source:'global',target:'xbox-steam',fault});
 if(softwareOwnerOnly){const selected=cases.filter(row=>row.kind==='custom');assert.equal(selected.length,4);cases.splice(0,cases.length,...selected);}
@@ -173,7 +174,10 @@ if(rangeArgs.length||listArgs.length){
  }
  report.selectedUiCaseNames=selectedUiNames;report.wholeSuite='NOT_RUN_EXACT_SELECTION';report.notRun.push('original UI cases outside explicit selection');
 }
-let touchBridge;
+let touchBridge,ownedStorage;
+const reportName='boot-modes-file-ui.json';
+reserveBootFixtureReport(out,reportName,'Boot Modes file UI',{schema:1,suite:report.suite,selection:report.selection},[progressName,'boot-runtime.mjs','native','ui'],{screenshots:true});
+fs.closeSync(fs.openSync(progressFile,'wx'));
 try{
  sources.add('tools/boot_modes_fixture/softwareOwnerUi.mjs');sources.add('tools/boot_modes_fixture/legacyOriginUi.mjs');
  for(const p of ['tools/boot_modes_fixture/touchProfilesNative.mjs','tools/boot_modes_fixture/touchProfilesFileCases.mjs'])sources.add(p);
@@ -185,7 +189,7 @@ try{
   report.storageWorkspace=path.resolve(prepared.native.root);native=prepared.native;
   fs.mkdirSync(out+'/native',{recursive:true});fs.copyFileSync(prepared.touchSource,out+'/native/touch-source.json',fs.constants.COPYFILE_EXCL);
  }else{
- for(const p of sources)pin(p);const workspaceParent=path.resolve(repo,'../../..','Testing/YMCC/Workspace/BootModeFileUI');fs.mkdirSync(workspaceParent,{recursive:true});report.storageWorkspace=fs.mkdtempSync(path.join(workspaceParent,'run-'));native=prepareDiskSettings(out+'/native',{storageRoot:report.storageWorkspace,touchProfiles:true,touchProfilePreparation});
+  ownedStorage=createBootFileScratch();report.storageWorkspace=ownedStorage.root;native=prepareDiskSettings(out+'/native',{storageRoot:ownedStorage.root,tempRoot:ownedStorage.root,touchProfiles:true,touchProfilePreparation});
  }
  progress('native-prepare-end');
  for(const row of JSON.parse(fs.readFileSync(out+'/native/touch-source.json','utf8')).headers)pin(row.path);
@@ -219,14 +223,25 @@ try{
  }
  report.assertions.push({name:'native-first v1/v2 migration agrees with renderer and preserves custom/follow-global intent',pass:true,evidence:upgradeRows});
  const invalidInputRows=[];
- for(const mode of ids)for(const fault of ['future-boot-schema','persona-type','motion-type','scene-type','boot-switch-type']){
+ for(const mode of ids)for(const fault of ['future-boot-schema','persona-type','motion-type','scene-type','boot-switch-type','preparation-status','preparation-status-array','preparation-state-array','preparation-missing-step','preparation-incomplete','preparation-observation']){
   const name='native-invalid-'+mode+'-'+fault,disk=await createDiskRuntime(out+'/'+name,native,{storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
   const document=seedRuntime.model.createBootModeDocument(seed);document.boot=mode;document.bootEnabled=true;
   if(fault==='future-boot-schema')document.schema=99;
   else if(fault==='boot-switch-type')document.bootEnabled='yes';
   else if(fault==='scene-type')document.scenes=[];
+  else if(fault.startsWith('preparation-')){
+   const steps=Object.fromEntries(['legacyMouse','windows','steam','audioStartup','frameStartup'].map(step=>[step,{state:mode==='global'&&step!=='steam'?'skipped':'waiting'}]));
+   document.preparation={schema:1,mode,enabled:true,revision:document.revision,observedBoot:null,status:'preparing',steps};
+   if(fault==='preparation-status')document.preparation.status='unknown';
+   if(fault==='preparation-status-array')document.preparation.status=['preparing'];
+   if(fault==='preparation-state-array')steps.steam.state=['waiting'];
+   if(fault==='preparation-missing-step')delete steps.steam;
+   if(fault==='preparation-incomplete')document.preparation.status='prepared';
+   if(fault==='preparation-observation')steps.steam={state:'confirmed',observed:{enabled:true}};
+  }
   else{const snapshot=mode==='global'?document.global:document.scenes[mode].overrides;snapshot[fault==='persona-type'?'input':'gyro']=fault==='persona-type'?{persona:{bad:true}}:{motion:[]};}
   const value=fileRead(repo+'/PowerControl/settings-defaults-v1.json');value.extensions={...value.extensions,bootModes:document};value.startupDesired={...value.startupDesired,virtualGamepadPersona:'steamdeck'};disk.writeRaw(value);const before=fs.readFileSync(disk.file,'utf8');
+  if(fault.startsWith('preparation-'))await assert.rejects(disk.a.boot.loadBootModes({overviewOnly:true}),/开机准备回执无效/);
   await assert.rejects(disk.startup('fixture-next-boot','fixture-new-session'),/boot-mode-startup-data-invalid/);assert.equal(fs.readFileSync(disk.file,'utf8'),before,'native invalid intent changed the source');invalidInputRows.push({mode,fault,sourcePreserved:true,oldCacheNotApplied:true});disk.flush();
  }
  report.assertions.push({name:'native startup rejects malformed/future boot input instead of applying stale startupDesired',pass:true,evidence:invalidInputRows});
@@ -256,7 +271,7 @@ try{
  progress('ui-build-end');
  report.timing.buildMs=performance.now()-started;const publicRoot=path.join(repo,'public');
  server=http.createServer((req,res)=>{const relative=decodeURIComponent((req.url||'/').split('?')[0]).replace(/^\//,'')||'index.html';let file;if(['index.html','boot-browser.js','boot-browser.css'].includes(relative))file=path.join(ui,relative);else{const candidate=path.resolve(publicRoot,relative);if(candidate.startsWith(publicRoot+path.sep)&&fs.existsSync(candidate)&&fs.statSync(candidate).isFile()){file=candidate;pin(path.relative(repo,file).replaceAll('\\','/'));}}if(!file){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':file.endsWith('.mp4')?'video/mp4':file.endsWith('.jpg')?'image/jpeg':'text/html');res.end(fs.readFileSync(file));});await listenBootFixture(server);const origin='http://127.0.0.1:'+server.address().port;
- const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_boot_preview.cjs')('playwright');browser=await chromium.launch({channel:'msedge',headless:true});
+ browserRun=await launchBootBrowser(()=>createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_boot_preview.cjs')('playwright').chromium);browser=browserRun.browser;
  uiResolutionLoop: for(const height of resolutions){
   const page=await browser.newPage({viewport:{width:1280,height}});page.setDefaultTimeout(2500);page.on('pageerror',e=>report.pageErrors.push({height,error:e.message}));
   const warnings=[];page.on('console',msg=>{if(msg.type()==='warning'&&msg.text().startsWith('[开机模式]'))warnings.push(msg.text());});
@@ -273,10 +288,11 @@ try{
      assert(scope.tokens.has(wire.fixtureInitialSource),'Foreign/unissued fixture source token');args[index]=scope.tokens.get(wire.fixtureInitialSource);}
    }
    const request=Promise.resolve(active.a.boot[operation](...args));backendTasks.add(request);
-   try{const value=await request;
+   let outcome='rejected';
+   try{const value=await request;outcome='resolved';
     if(operation==='loadBootModes'&&value.initialSource){const id=++initialSourceSequence;scope.tokens.set(id,value.initialSource);return {...structuredClone(value),initialSource:{fixtureInitialSource:id}};}
     return structuredClone(value);
-   }finally{backendTasks.delete(request);uiCalls.push({operation,elapsedMs:performance.now()-began});}
+   }finally{backendTasks.delete(request);uiCalls.push({operation,outcome,elapsedMs:performance.now()-began});}
   });
   await page.route('**/*',async route=>{if(route.request().url().startsWith(origin+'/')||route.request().url().startsWith('data:'))await route.continue();else{report.networkRejected.push(route.request().url());await route.abort();}});
   for(let index=0;index<cases.length;index++){
@@ -369,7 +385,9 @@ try{
      await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});entry.editorPreservedDefaultOff=true;
     }
     if(c.kind==='custom'||c.kind==='field-win5'&&c.custom){
-     entry.realEdit=await editPersonaThroughUi(page,c.target,c.custom,c.kind==='custom');
+     const stopPower=c.kind==='custom'?await active.a.ports.startAppPowerWatch():undefined;
+     try{entry.realEdit=await editPersonaThroughUi(page,c.target,c.custom,c.kind==='custom');}
+     finally{stopPower?.();}
      if(c.kind==='custom')await active.a.repository.updateSettings(s=>{s.extensions.bootModes.futureMetadata={provider:'fixture-peer',entries:[null,{keep:false}]};});
      const actualSettings=await active.a.repository.loadSettings(),staleContext={input:structuredClone(actualSettings.input),extensions:structuredClone(actualSettings.extensions)};staleContext.input.revision++;
      const mouseBefore=JSON.stringify(active.a.ports.state.mouse),refused=await active.a.ports.setMouseModeEnabled(false,staleContext);
@@ -377,7 +395,24 @@ try{
     }
     entry.editorSavesBeforeSelection=await page.evaluate(()=>window.__bootFileCalls.filter(op=>op==='saveBootModes').length);const requested=await page.evaluate(()=>window.__bootFileDocument);entry.requestedPersona=active.a.model.resolveBootMode(requested,c.target).input.persona;
     if(c.fault==='write-failure')active.faults.failWrite=true;
+    if(c.kind==='preparation-retry')active.a.ports.faults['startup.steam']=1;
     await choose(page,c.target);
+    if(c.kind==='preparation-retry'){
+     const partial=active.read(),document=partial.extensions.bootModes,receipt=document.preparation;
+     assert.equal(document.boot,c.target);assert.equal(document.bootEnabled,true);assert.equal(document.current,c.source);
+     assert.equal(partial.input.outputTarget.persona,currentPersona);
+     assert.equal(receipt.status,'partial');assert.equal(receipt.revision,document.revision);
+     assert.equal(receipt.steps.steam.state,'failed');assert.match(document.bootNotice,/injected:startup\.steam/);
+     assert.deepEqual(await page.evaluate(()=>window.__bootFileDocument.preparation),receipt);
+     assert.deepEqual((await active.a.boot.loadBootModes({overviewOnly:true})).document.preparation,receipt);
+     fs.copyFileSync(active.file,dir+'/partial-preparation-settings.json');
+     await choose(page,c.target);
+     const retried=active.read().extensions.bootModes;
+     assert.equal(retried.revision,document.revision+1);assert.equal(retried.preparation.status,'prepared');
+     assert.equal(retried.preparation.revision,retried.revision);assert.equal(retried.preparation.steps.steam.state,'confirmed');
+     assert.equal(retried.bootNotice,undefined);
+     entry.preparationRetry={partialRevision:document.revision,preparedRevision:retried.revision,failedStep:'steam'};
+    }
     if(c.fault==='write-failure'){
      await assertQuietOverviewFailure(page,warnings,firstWarning,'保存开机模式未完成');assert.equal(active.read().extensions?.bootModes?.bootEnabled??false,before.extensions?.bootModes?.bootEnabled??false,'failed commit changed startup state');assert.equal(await chooseButton(page).isEnabled(),true);
      const beforeLostAck=warnings.length;active.faults.dropWriteAck=true;await choose(page,c.target);await assertQuietOverviewFailure(page,warnings,beforeLostAck,'保存开机模式未完成','acknowledgement lost');assert.equal(active.read().extensions.bootModes.boot,c.target);assert.equal(active.a.ports.calls.some(call=>call.op==='startup.xbox'),false,'unconfirmed commit prepared OS startup');
@@ -448,7 +483,7 @@ try{
     if(entry.sharedShortcutSaved){assert.equal(Object.hasOwn(restored.extensions.bootModes.global,'controller'),false);assert.deepEqual(restored.extensions.bootModeGlobalShortcutsBackup,entry.retiredShortcutBackup,'retired backup was duplicated or replaced');assert(restored.input.buttonMapping.rules.shortcutRules.some(r=>r.id===entry.sharedShortcutSaved));const effective=await native.invoke(active.file,{operation:'shortcutRules'});assert.equal(effective.rules.some(r=>r.id===entry.sharedShortcutSaved),true,'restart lost a shared global shortcut');entry.sharedShortcutSurvivedRestart=true;entry.nativeEffectiveRulesVerified=true;entry.noModeShortcutBackup=true;}
     const revision=restored.extensions.bootModes.revision;await next.boot.restoreSelectedBootMode();assert.equal(active.read().extensions.bootModes.revision,revision,'same boot restored more than once');const reopened=await active.startup('fixture-windows-boot-2','another-process-after-wake');assert.equal(reopened.ok,true);assert.equal(JSON.parse(reopened.content).input.outputTarget.persona,expected);
     fs.copyFileSync(active.file,dir+'/restored-settings.json');
-    if(c.kind==='absent'){const screenshot=out+'/'+height+'-'+c.target+'-overview.png';await page.screenshot({path:screenshot});report.screenshots.push(screenshot);}
+    if(c.kind==='absent'){const screenshot=await captureBootFixturePng(page,out,height+'-'+c.target+'-overview.png');report.screenshots.push(screenshot);}
     if(legacyOriginOnly){
      assert.equal(restored.extensions.bootModes.global.performance.controls,undefined);
      assert(restored.extensions.bootModes.unresolvedGlobal.includes('performance'));
@@ -460,8 +495,8 @@ try{
      report.screenshots.push(...entry.legacyOrigin.screenshots);fs.copyFileSync(active.file,dir+'/adopted-settings.json');
     }
     entry.noExtraEditorSave=true;entry.noHotApply=true;entry.sameBootDoesNotReplay=true;entry.oneRestorePerNewBoot=true;entry.storageAndStartupPass=true;entry.pass=entry.editorReturn?.returned!==false;report.assertions.push(entry);
-   }catch(error){entry.error=error.stack||String(error);report.assertions.push(entry);console.error('FAIL',name,error.message);try{await page.screenshot({path:out+'/'+name+'-failure.png'});}catch{}}
-   finally{entry.elapsedMs=performance.now()-began;entry.uiCalls=uiCalls.slice(firstUiCall);if(c.fault)entry.overviewWarnings=warnings.slice(firstWarning);active?.a.boot.cancelBootModeDeferredMouse?.();next?.boot.cancelBootModeDeferredMouse?.();do{await Promise.allSettled([...backendTasks]);}while(backendTasks.size);active?.flush();progress('ui-case-end',{name,pass:entry.pass,elapsedCaseMs:entry.elapsedMs,uiCalls:entry.uiCalls});}
+   }catch(error){entry.error=error.stack||String(error);entry.uiCallsAtFailure=uiCalls.slice(firstUiCall);entry.pendingUiCallsAtFailure=backendTasks.size;report.assertions.push(entry);console.error('FAIL',name,error.message);try{await captureBootFixturePng(page,out,name+'-failure.png');}catch{}}
+   finally{entry.elapsedMs=performance.now()-began;if(c.fault)entry.overviewWarnings=warnings.slice(firstWarning);active?.a.boot.cancelBootModeDeferredMouse?.();next?.boot.cancelBootModeDeferredMouse?.();do{await Promise.allSettled([...backendTasks]);}while(backendTasks.size);entry.uiCalls=uiCalls.slice(firstUiCall);active?.flush();progress('ui-case-end',{name,pass:entry.pass,elapsedCaseMs:entry.elapsedMs,uiCallsAtFailure:entry.uiCallsAtFailure,pendingUiCallsAtFailure:entry.pendingUiCallsAtFailure,uiCalls:entry.uiCalls});}
    if(!entry.pass&&!collectFailures)break uiResolutionLoop;
   }
   await page.close();
@@ -469,6 +504,16 @@ try{
  }
  report.pass=report.assertions.every(x=>x.pass)&&report.policyFailures.length===0&&report.navigationFailures.length===0&&report.pageErrors.length===0&&report.networkRejected.length===0;
 }catch(error){report.assertions.push({name:'build and initialize four-mode file UI',pass:false,error:error.stack||String(error)});}
-finally{await browser?.close();await native?.close();if(server)await new Promise(resolve=>server.close(resolve));report.inputsUnchanged=[...pinned].every(([p,h])=>fs.existsSync(path.join(repo,p))&&hash(path.join(repo,p))===h);report.sourceHashes=Object.fromEntries(pinned);report.pass=report.pass&&report.inputsUnchanged;report.coverage={resolutions:[{width:1280,height:720},{width:1280,height:800}],modes:ids,configuredCasesPerResolution:cases.length,allSourceTargetTransitionsPerResolution:cases.filter(row=>row.kind==='transition').length,editorSaveRequired:false,physicalReboot:false,deviceEnumeration:false};report.expectedUiCases=[720,800].flatMap(height=>cases.map(c=>height+'-'+c.kind+'-'+c.source+'-to-'+c.target+(c.fault?'-'+c.fault:'')+(c.kind==='field-win5'&&c.custom?'-custom-'+c.custom:'')));report.notRunCases=report.expectedUiCases.filter(name=>!report.assertions.some(row=>row.name===name));report.counts={scenarios:report.assertions.length,passed:report.assertions.filter(x=>x.pass).length,failed:report.assertions.filter(x=>!x.pass).length,policyFailures:report.policyFailures.length,navigationFailures:report.navigationFailures.length,storageAndStartupPassed:report.assertions.filter(x=>x.storageAndStartupPass).length};report.timing.totalMs=performance.now()-started;fs.writeFileSync(out+'/boot-modes-file-ui.json',JSON.stringify(report,null,2));}
+finally{
+ let closed=true;
+ async function closeResource(name,close){try{await close();}catch(error){closed=false;report.pass=false;report.assertions.push({name,pass:false,error:error.stack||String(error)});}}
+ await closeResource('close fixture browser',()=>browserRun?.close());
+ await closeResource('close fixture native helper',()=>native?.close());
+ if(server)await closeResource('close fixture server',()=>new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve())));
+ if(ownedStorage){
+  if(closed){await closeResource('remove owned file UI scratch',()=>ownedStorage.remove());report.storageWorkspaceCleanup=closed?'REMOVED':'REFUSED_OR_FAILED';}
+  else report.storageWorkspaceCleanup='RETAINED_CLOSE_FAILED';
+ }else if(report.storageWorkspace)report.storageWorkspaceCleanup='PROVIDER_OWNED';
+ report.inputsUnchanged=[...pinned].every(([p,h])=>fs.existsSync(path.join(repo,p))&&hash(path.join(repo,p))===h);report.sourceHashes=Object.fromEntries(pinned);report.pass=report.pass&&report.inputsUnchanged;report.coverage={resolutions:[{width:1280,height:720},{width:1280,height:800}],modes:ids,configuredCasesPerResolution:cases.length,allSourceTargetTransitionsPerResolution:cases.filter(row=>row.kind==='transition').length,editorSaveRequired:false,physicalReboot:false,deviceEnumeration:false};report.expectedUiCases=[720,800].flatMap(height=>cases.map(c=>height+'-'+c.kind+'-'+c.source+'-to-'+c.target+(c.fault?'-'+c.fault:'')+(c.kind==='field-win5'&&c.custom?'-custom-'+c.custom:'')));report.notRunCases=report.expectedUiCases.filter(name=>!report.assertions.some(row=>row.name===name));report.counts={scenarios:report.assertions.length,passed:report.assertions.filter(x=>x.pass).length,failed:report.assertions.filter(x=>!x.pass).length,policyFailures:report.policyFailures.length,navigationFailures:report.navigationFailures.length,storageAndStartupPassed:report.assertions.filter(x=>x.storageAndStartupPass).length};report.timing.totalMs=performance.now()-started;writeBootFixtureFile(out,reportName,JSON.stringify(report,null,2));}
 console.log(JSON.stringify({pass:report.pass,counts:report.counts,totalMs:report.timing.totalMs,failures:report.assertions.filter(x=>!x.pass).map(x=>({name:x.name,error:x.error?.split('\n')[0]})),policyFailures:report.policyFailures,navigationFailures:report.navigationFailures},null,2));if(!report.pass)process.exitCode=1;
 }

@@ -37,7 +37,7 @@ async function fixture(native=true){
   invoke(cmd){assert.equal(cmd,'power.lifecycle');return Promise.resolve(clone(this.fact));},
   on(event,cb){handlers.set(event,cb);return()=>handlers.delete(event);},
   publish(fact){this.fact=fact;handlers.get('power.lifecycleChanged')?.(clone(fact));},
-  async read(scope,side,signal,access){this.reads.push(access);return clone(this.persisted);},
+  async read(scope,side,signal,access){this.reads.push(access);const value=clone(this.persisted);if(side){value.side=side;value.identity.side=side;value.bank=value.controls[side];}const hold=this.holdRead;this.holdRead=undefined;this.readEntered?.resolve();await hold?.promise;return value;},
   async write(identity,patch,admit,edit){
    this.writes++;
    this.queued?.resolve();await this.holdBefore?.promise;
@@ -64,6 +64,9 @@ async function edit(f,tdp=22){const source=f.session.current();await f.session.c
 
 const cases=[
  ['same scope saves; reads are read-only',async f=>{await edit(f);assert.equal((await f.session.save()).bank.tdp,22);assert.equal(f.applied,1);assert.ok(f.reads.every(x=>x==='read-only'));assert.equal(f.session.dirty(),false);}],
+ ['late new-side read cannot replace or poison draft cache',async f=>{await edit(f);const hold=f.holdRead=deferred();f.readEntered=deferred();const read=f.session.read('dc');await f.readEntered.promise;f.publish(next);hold.resolve();await assert.rejects(read);assert.equal(f.session.current().side,'ac');assert.equal(f.session.current().bank.tdp,22);f.persisted.controls.dc={...f.persisted.controls.dc,tdp:27};assert.equal((await f.session.read('dc')).bank.tdp,27);assert.equal(f.writes,0);}],
+ ['metadata-only publication preserves an in-flight read',async f=>{const hold=f.holdRead=deferred();f.readEntered=deferred();const read=f.session.read('dc');await f.readEntered.promise;f.publish({...ready,publicationRevision:20});hold.resolve();assert.equal((await read).side,'dc');}],
+ ['denied power cannot reset a draft',async f=>{await edit(f);f.publish(closed);await assert.rejects(f.session.reset());assert.equal(f.session.current().bank.tdp,22);assert.equal(f.writes,0);}],
  ['new Ready cannot renew old draft',async f=>{await edit(f);f.publish(next);await assert.rejects(f.session.save());assert.equal(f.writes,0);assert.equal(f.session.dirty(),true);await f.session.restore();await edit(f,23);assert.equal((await f.session.save()).bank.tdp,23);}],
  ['Native denial before UI notification closes the old draft',async f=>{await edit(f);f.fact=closed;await assert.rejects(f.session.save());assert.equal(f.writes,0);assert.equal(f.shared().hardwareWritesAllowed,false);}],
  ['same Native stamp does not regrant the local draft',async f=>{await edit(f);const old=f.shared().admissionRevision;f.fact=closed;await assert.rejects(f.session.save());f.fact=ready;f.publish(ready);await flush();assert.equal(f.shared().hardwareWritesAllowed,true);assert.notEqual(f.shared().admissionRevision,old);await assert.rejects(f.session.save());assert.equal(f.writes,0);}],

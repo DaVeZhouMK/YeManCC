@@ -4,7 +4,7 @@ import OverflowGameName from './OverflowGameName.vue';
 import AppIcon from '@/components/AppIcon.vue';
 import {
   getCurrentGame,
-  refreshGameStatus,
+  refreshSummonedGameStatus,
   refreshGameStatusStrict,
   subscribeGameStatus,
   detectedGameName,
@@ -15,6 +15,7 @@ import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, crea
 import { topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement, setGamepadFocused, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { getLockedGameTarget, isGameTargetSame, unlockGameTarget } from '@/bridge/gameQuickSession';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 type SummonCandidate = {
   valid?: boolean;
@@ -23,12 +24,13 @@ type SummonCandidate = {
   path?: string;
   pid?: number;
   summonGeneration?: number;
+  processCreated?: string;
+  powerScope?: unknown;
   isolationMode?: string;
   skipGameRegistration?: boolean;
 };
 
 type SummonRegistrationResult = SummonCandidate & {
-  processCreated?: string;
   workingSet?: number;
   autoAdded?: boolean;
 };
@@ -49,10 +51,14 @@ const errMsg = ref('');
 
 let unsubGame: (() => void) | null = null;
 let unsubSummonResult: (() => void) | null = null;
+let unsubSummonPower: (() => void) | null = null;
 let summonIdentifyTimer: ReturnType<typeof setTimeout> | null = null;
 let summonIdentifySequence = 0;
 let activeSummonPid = 0;
 let activeSummonGeneration = 0;
+let lastSummonGeneration = 0;
+let activeSummonPower: string | undefined;
+let activeSummonCreated: string | undefined;
 let blockedSummonPid = 0;
 let refreshAfterIdentification = false;
 let menuResizeObserver: ResizeObserver | null = null;
@@ -232,7 +238,18 @@ function closeQuickMenu(power: KeyFeedbackScope | null = null): void {
   });
 }
 
+function summonEventPower(scope: unknown): string | undefined {
+  const power = getSharedPowerLifecycle();
+  const live = sharedPowerWriteScope(power);
+  if (!live || !Array.isArray(scope) || scope.length !== live.length || !live.every((value, i) => scope[i] === value)) return;
+  return sharedPowerOperationKey(power);
+}
+
 function beginSummonIdentification(detail: SummonCandidate): void {
+  const power = summonEventPower(detail?.powerScope);
+  const generation = detail?.summonGeneration;
+  if (!power || typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= lastSummonGeneration) return;
+  lastSummonGeneration = generation;
   if (detail?.isolationMode === 'light-no-game' || detail?.skipGameRegistration === true) {
     cancelSummonIdentification();
     summonCandidate.value = null;
@@ -241,12 +258,15 @@ function beginSummonIdentification(detail: SummonCandidate): void {
   }
   if (summonIdentifyTimer !== null) clearTimeout(summonIdentifyTimer);
   const sequence = ++summonIdentifySequence;
-  const generation = Number(detail?.summonGeneration);
   const capturedPid = Number(detail?.pid);
-  const validPid = detail?.valid && !detail.blocked && Number.isSafeInteger(capturedPid) && capturedPid > 0;
+  const processCreated = detail?.processCreated;
+  const validPid = detail?.valid && !detail.blocked && Number.isSafeInteger(capturedPid) && capturedPid > 0 &&
+    typeof processCreated === 'string' && /^[1-9][0-9]*$/.test(processCreated);
   const preferredPid = validPid ? capturedPid : 0;
   activeSummonPid = preferredPid;
-  activeSummonGeneration = Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
+  activeSummonGeneration = generation;
+  activeSummonPower = power;
+  activeSummonCreated = processCreated;
   blockedSummonPid = 0;
 
   // A summon without a valid captured PID must stay unrecognized. Never fall
@@ -259,14 +279,19 @@ function beginSummonIdentification(detail: SummonCandidate): void {
   gameRuleMenu.value = null;
   statusMsg.value = '';
   errMsg.value = '';
+  const current = () => sequence === summonIdentifySequence && sharedPowerOperationKey(getSharedPowerLifecycle()) === power;
   summonIdentifyTimer = setTimeout(async () => {
-    if (sequence !== summonIdentifySequence) return;
+    if (!current()) return;
     gameIdentifying.value = false;
     summonIdentifyTimer = null;
     const blocked = preferredPid > 0 && blockedSummonPid === preferredPid;
-    const detected = !blocked && preferredPid > 0 ? await refreshGameStatus(preferredPid) : null;
-    if (sequence !== summonIdentifySequence) return;
-    if (blocked) {
+    let detected: DetectedGame | null = null;
+    if (!blocked && preferredPid > 0 && processCreated) {
+      try { detected = await refreshSummonedGameStatus(preferredPid, {generation, processCreated, current}); }
+      catch { /* An unconfirmed summon is not a cached game recognition. */ }
+    }
+    if (!current()) return;
+    if (blocked || (preferredPid > 0 && blockedSummonPid === preferredPid)) {
       syncGame(null);
           if (refreshAfterIdentification) {
         gameRuleMenu.value = 'quick';
@@ -297,7 +322,8 @@ function onSummonRegistrationResult(raw: SummonRegistrationResult): void {
   const generation = Number(raw?.summonGeneration);
   // Native recognition is asynchronous. Ignore a late result from an older
   // summon, especially when Windows reused the same PID for the next game.
-  if (activeSummonGeneration > 0 && generation !== activeSummonGeneration) return;
+  if (generation !== activeSummonGeneration || !activeSummonPower || summonEventPower(raw.powerScope) !== activeSummonPower ||
+      raw.processCreated !== activeSummonCreated) return;
   if (raw.blocked || !raw.valid) {
     blockedSummonPid = pid;
     summonCandidate.value = null;
@@ -314,8 +340,16 @@ function cancelSummonIdentification(): void {
   summonIdentifyTimer = null;
   activeSummonPid = 0;
   activeSummonGeneration = 0;
+  activeSummonPower = undefined;
+  activeSummonCreated = undefined;
   blockedSummonPid = 0;
+  summonCandidate.value = null;
+  refreshAfterIdentification = false;
   gameIdentifying.value = false;
+}
+
+function onSummonPowerChanged(): void {
+  if (activeSummonPower && activeSummonPower !== sharedPowerOperationKey(getSharedPowerLifecycle())) cancelSummonIdentification();
 }
 
 function onGamepadSummon(e: Event): void {
@@ -382,6 +416,7 @@ onMounted(() => {
   window.addEventListener('resize', updateGameMenuViewport);
   window.visualViewport?.addEventListener('resize', updateGameMenuViewport);
   unsubGame = subscribeGameStatus(syncGame);
+  unsubSummonPower = onSharedPowerLifecycle(onSummonPowerChanged, {observeNotificationSequence: true, observeSuspendSerial: true});
   unsubSummonResult = onIpc<SummonRegistrationResult>('gamepad.summon.result', onSummonRegistrationResult);
   window.addEventListener('ipc:gamepad.summon', onGamepadSummon as EventListener);
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
@@ -394,6 +429,8 @@ onUnmounted(() => {
   menuResizeObserver?.disconnect();
   menuResizeObserver = null;
   cancelSummonIdentification();
+  unsubSummonPower?.();
+  unsubSummonPower = null;
   unsubGame?.();
   unsubGame = null;
   unsubSummonResult?.();

@@ -534,6 +534,8 @@ async function authConfigOnly(): Promise<void> {
   const tokenA = createHash('sha256').update('owned fixture A').digest('hex');
   const tokenB = createHash('sha256').update('owned fixture B').digest('hex');
   const EXE='R:\\fan-auth-owned\\PowerControl\\fan-host\\YeManFanHost.exe', STATE='R:\\fan-auth-owned\\FANSTATE', APPDATA='R:\\fan-auth-owned\\APPDATA';
+  const parent={valid:true,pid:19,path:'R:\\fan-auth-owned\\YeManCC.exe',processCreated:'133001111111111110'};
+  const manifest=EXE.replace(/\.exe$/i,'.payload.json'), assemblySha='a'.repeat(64);
   const STABLE=STATE+'\\YeManFanHost.session', LEGACY=APPDATA+'\\fan-host\\YeManFanHost.session', PID=246801;
   const metrics={physicalCommands:0,fixtures:0,syntheticLaunches:0,syntheticHttp:0};
   function fixture(options: any = {}) {
@@ -550,44 +552,45 @@ async function authConfigOnly(): Promise<void> {
       // Never retain raw IPC arguments: writes, headers and --confirm contain credentials.
       calls.push({cmd,path:args.path,route,at:now}); let result:any;
       if(cmd==='app.aiFanMockSession')result={schemaVersion:1,enabled:false};
-      else if(cmd==='app.fanStateDir')result=STATE;
+      else if(cmd==='app.prepareFormalFanSession'&&args.token===undefined)result=STATE;
       else if(cmd==='app.dataDir')result=APPDATA;
       else if(cmd==='app.pid')result=19;
       else if(cmd==='app.fanActivity'||cmd==='app.fanLifecycleEvidence')result=null;
       else if(cmd==='fs.exists'){
         if(control.existsDenied.has(args.path)){reply(m,undefined,'owned-existence-denied');return;}
-        if(control.unknownExists===args.path)result=null;else result=args.path===EXE||files.has(args.path);
+        if(control.unknownExists===args.path)result=null;else result=args.path===EXE||args.path===manifest||files.has(args.path);
       }
       else if(cmd==='fs.mkdir')result=true;
       else if(cmd==='fs.readTextRange'){
+        if(args.path===manifest){const content=JSON.stringify({files:[{path:'YeManFanHost.dll',sha256:assemblySha}]});reply(m,{content,offset:0,size:Buffer.byteLength(content)});return;}
         reads++;
         if(control.denied.has(args.path)){reply(m,undefined,'owned-read-denied');return;}
         if(!files.has(args.path)){reply(m,undefined,'Cannot open: '+args.path);return;}
         const raw=files.get(args.path)!; result=control.readReceipt??{content:Buffer.from(raw).subarray(0,args.maxBytes).toString('utf8'),offset:0,size:Buffer.byteLength(raw)};
         if(control.drop&&args.path===STABLE){control.held.push({m,result});return;}
       }
-      else if(cmd==='fs.writeTextFileAtomic'){
+      else if(cmd==='app.prepareFormalFanSession'){
         writes++;
         if(control.beforeWrite)control.beforeWrite();
-        if(args.textEncoding==='windows-config'&&args.expectedContent===null&&files.has(args.path)){reply(m,undefined,'CONFIG_TEXT_CHANGED');return;}
+        if(files.has(STABLE)){reply(m,undefined,'FAN_SESSION_TOKEN_ALREADY_EXISTS');return;}
         if(control.write==='reject'){reply(m,undefined,'owned-replace-denied');return;}
         if(control.write==='false'){reply(m,false);return;}
         if(control.write==='lost'){return;}
-        const content=control.write==='case'?String(args.content).toUpperCase():control.write==='replace'?tokenB:args.content;
-        files.set(args.path,content);if(control.denyReadback)control.denied.add(args.path);result=true;
+        const content=control.write==='case'?String(args.token).toUpperCase():control.write==='replace'?tokenB:args.token;
+        files.set(STABLE,content);if(control.denyReadback)control.denied.add(STABLE);result=STATE;
       }
       else if(cmd==='proc.findExact')result={found:control.resident,pid:control.resident?PID:0};
       else if(cmd==='shell.run'){
         assert(args.program==='netstat.exe','Auth fixture refused non-netstat program');
         result={exitCode:0,stdout:control.resident?' TCP 127.0.0.1:8765 0.0.0.0:0 LISTENING '+PID:'',stderr:''};
       }
-      else if(cmd==='process.identity')result={valid:control.resident,pid:PID,path:control.foreign?'R:\\fan-auth-owned\\Other.exe':EXE,processCreated:'133001111111111111'};
+      else if(cmd==='process.identity')result=args.pid===parent.pid?parent:{valid:control.resident,pid:PID,path:control.foreign?'R:\\fan-auth-owned\\Other.exe':EXE,processCreated:'133001111111111111'};
       else if(cmd==='http.request'){
         metrics.syntheticHttp++;
         assert(route==='/api/state'||route==='/health','Auth fixture refused mutating HTTP');
         if(!control.resident){reply(m,undefined,'owned-listener-absent');return;}
         const accepted=args.headers?.['X-YeMan-Fan-Session']===control.remoteToken;
-        result={status:control.httpStatus??(accepted?200:401),body:route==='/api/state'?JSON.stringify({state:{state:'Ready'}}):JSON.stringify({host:'YeManFanHost',protocolVersion:2}),headers:''};
+        result={status:control.httpStatus??(accepted?200:401),body:route==='/api/state'?JSON.stringify({state:{state:'Ready'}}):JSON.stringify({host:'YeManFanHost',protocolVersion:2,sharedPowerBusiness:{profile:'native-f5-deadline-v1',hostPid:PID,hostPath:EXE,hostProcessCreated:'133001111111111111',hostAssemblySha256:assemblySha,hostAssemblyMvid:'00112233-4455-6677-8899-aabbccddeeff',parentPid:parent.pid,parentPath:parent.path,parentProcessCreated:parent.processCreated}}),headers:''};
       }
       else if(cmd==='shell.hidden'){
         assert(args.program===EXE,'Auth fixture refused non-fixture launch');
@@ -651,7 +654,7 @@ async function authConfigOnly(): Promise<void> {
     for(const patch of [{remoteToken:tokenB},{httpStatus:403},{foreign:true}]){const f=fixture({resident:true});Object.assign(f.control,patch);const r=await f.launch();assert(r.status==='rejected','Unknown owner/auth accepted');assert(f.counts().writes===0&&f.counts().launches===0&&f.counts().deployments===0,'Auth refusal mutated or started owner');assert(!f.config.confirmationToken,'Refusal published confirmation');}
   });
   await check('auth-config: lost write acknowledgement remains bounded and explicit retry reads current disk',async()=>{
-    const f=fixture({stable:null});f.control.write='lost';const r=await f.launch();assert(r.status==='rejected'&&f.counts().virtualMs===15000,'Lost write did not settle at one deadline');assert(f.counts().launches===0&&!f.config.sessionToken&&!f.config.confirmationToken,'Unconfirmed write published auth');assert(f.counts().writes===1&&f.timers.size===0,'Lost write retried automatically');f.control.write='ok';assert((await f.launch()).status==='fulfilled','Lost write failed explicit recovery');
+    const f=fixture({stable:null});f.control.write='lost';const r=await f.launch();assert(r.status==='rejected'&&f.counts().virtualMs===5000,'Lost write did not settle at one deadline');assert(f.counts().launches===0&&!f.config.sessionToken&&!f.config.confirmationToken,'Unconfirmed write published auth');assert(f.counts().writes===1&&f.timers.size===0,'Lost write retried automatically');f.control.write='ok';assert((await f.launch()).status==='fulfilled','Lost write failed explicit recovery');
   });
   await check('auth-config: concurrent new sidecar is preserved by observed-absence write guard',async()=>{
     const f=fixture({stable:null});f.control.beforeWrite=()=>{f.files.set(STABLE,tokenB);f.control.beforeWrite=null;};const r=await f.launch();assert(r.status==='rejected','Stale absence overwrote concurrent credential');assert(f.files.get(STABLE)===tokenB&&f.counts().launches===0,'Concurrent original lost or launched');assert(!f.config.sessionToken&&!f.config.confirmationToken,'Concurrent writer failure published auth');assert((await f.launch()).status==='fulfilled'&&f.config.sessionToken===tokenB,'Concurrent replacement failed explicit reread');
@@ -1213,7 +1216,7 @@ async function main(): Promise<void> {
     nativeSource.includes('static std::wstring fan_host_state_dir()') &&
     nativeSource.includes('ipc_on("app.fanStateDir"') &&
     nativeSource.includes('const auto path = fan_host_state_dir() + L"\\\\YeManFanHost.session";') &&
-    bridgeSource.includes('const fanStateDirectory = await app.fanStateDir();') &&
+    bridgeSource.includes('const fanStateDirectory = await app.prepareFormalFanSession(undefined, options);') &&
     bridgeSource.includes("const legacyPath = joinWindowsPath(legacyDataDirectory, 'fan-host\\\\YeManFanHost.session');") &&
     bridgeSource.includes('Fan Host 会话令牌未可靠落盘') &&
     bridgeSource.includes('const persistedToken = (await fs.readTextFile(config.sessionTokenPath, 4096)).trim();'),

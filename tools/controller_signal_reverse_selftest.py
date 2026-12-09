@@ -2,8 +2,9 @@
 import copy
 import json
 import pathlib
-import tempfile
 import unittest
+
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 import zipfile
 from controller_signal_reverse_audit import analyze_records, audit_archive, chain_ack_check, frame_check, signal_analysis, window_check
 
@@ -56,7 +57,7 @@ class ReverseSignalTests(unittest.TestCase):
         self.assertNotIn('readCompletedTick', encoded['source'])
         self.assertNotIn('sampleSequence', encoded['frameProof']['hostReceipt'])
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
             path = pathlib.Path(directory) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log'):
@@ -73,7 +74,7 @@ class ReverseSignalTests(unittest.TestCase):
         row.update(snapshotReason='periodic', frameCopiesV1=2)
         del row['frameProof']['hostReceipt']['sampleSequence']
         wire = json.dumps(row)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
             path = pathlib.Path(directory) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log', wire + '\n' + '{"frameCopiesV1":3,' + wire[1:] + '\n')
@@ -311,7 +312,7 @@ class ReverseSignalTests(unittest.TestCase):
         self.assertEqual(result["rearFrameCandidates"][0]["candidateHostReceipts"], 0)
 
     def test_rear_ack_in_native_rotation_and_duplicate_name_keep_physical_location(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
             path = pathlib.Path(directory) / "export.zip"
             with zipfile.ZipFile(path, "w") as bundle:
                 bundle.writestr("native-lifecycle.1.log", json.dumps(self.rear_ack(pid=20)))
@@ -331,7 +332,7 @@ class ReverseSignalTests(unittest.TestCase):
             self.assertEqual(receipt["line"], 2)
 
     def archive(self, files):
-        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        tmp = fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-'); self.addCleanup(tmp.cleanup)
         path = pathlib.Path(tmp.name) / "export.zip"
         with zipfile.ZipFile(path, "w") as bundle:
             for filename, rows in files.items():
@@ -454,7 +455,7 @@ FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "virtual_signal_evidence
 
 def signal_pair():
     return tuple(json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-                 for name in ["native-detail.log", "input-host-signal.log"])
+                 for name in ["native-detail.json", "input-host-signal.json"])
 
 
 def change_path(row, path, value=None, remove=False):

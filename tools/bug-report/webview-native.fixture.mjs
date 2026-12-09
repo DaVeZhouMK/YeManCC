@@ -10,10 +10,13 @@ const availability = /^static constexpr bool +kBugReportingAvailable = false;[^\
 const latch = /^static bool +g_webviewBugReportFailure = false;\r?$/m.exec(main)?.[0];
 const ordinaryReload = /^static void beginWebViewRecovery\(const char\* kind, const char\* action, size_t attempt\) \{[\s\S]*?^\}/m.exec(main)?.[0];
 const recover = /^static void recoverWebViewProcess\(const WebViewFailureInfo& info\) \{[\s\S]*?^\}/m.exec(main)?.[0];
+const failureQueue = /^struct PendingWebViewProcessFailure \{[\s\S]*?(?=^static void completeWebViewRecovery\(\) \{)/m.exec(main)?.[0];
 const context = /^    ipc_on\("window\.renderContext", (\[\]\(const json&\) -> json \{[\s\S]*?^    \})\);/m.exec(main)?.[1];
 const minimize = /^    ipc_on\("window\.minimize", (\[\]\(const json& args\) -> json \{[\s\S]*?^    \})\);/m.exec(main)?.[1];
 const childContext = /if \(fromChild && cmd == "window\.renderContext"\) \{[\s\S]*?return;\s*\}/.exec(main)?.[0];
-assert.ok(availability && latch && recover && context && minimize && childContext && ordinaryReload, 'The Native product functions must be extractable.');
+assert.ok(availability && latch && recover && failureQueue && context && minimize && childContext && ordinaryReload, 'The Native product functions must be extractable.');
+assert.match(main, /case WM_WEBVIEW_PROCESS_FAILED: \{[^}]*receiveWebViewProcessFailure\(\*info\);/);
+assert.match(main, /case kSharedPowerStateMessage: \{[^}]*reconcileWebViewProcessFailure\(\);/);
 assert.doesNotMatch(ordinaryReload, /g_webviewBugReportFailure/);
 assert.match(childContext, /"child-"/);
 assert.doesNotMatch(childContext, /bugReportWebViewFailure/);
@@ -25,7 +28,10 @@ await writeFile(output, `
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <utility>
+#include "sleep_power_state.h"
 using json = nlohmann::json;
 struct WebViewFailureInfo {
   COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
@@ -40,20 +46,29 @@ enum class WebViewDeferredRecovery { Reload, RecreateController };
 static std::atomic<bool> g_exitRequested{false};
 static std::atomic<unsigned long long> g_webviewGeneration{1};
 static unsigned long long g_webviewNavigationId = 1, g_gyroTelemetryDocument = 1;
+static unsigned long long g_keyFeedbackWindowEpoch = 1;
 static bool g_webviewRecoveryInProgress = false, g_webviewReady = true;
 static WebViewGpuMode g_webviewGpuMode = WebViewGpuMode::Default;
 static struct { void Reset() {} } g_env;
 static size_t attempts = 1;
-static unsigned budgetCharges = 0, recoveries = 0, degraded = 0;
+static unsigned budgetCharges = 0, recoveries = 0, degraded = 0, gpuWrites = 0, markerWrites = 0;
+static unsigned long long g_browserProfileIntent = 0;
+static unsigned g_browserProfileAttemptsLeft = 0;
+static bool g_browserProfileIsolated = false;
+static void reconcileBrowserProfileRecovery() {}
+static ymcc::sleeppower::SharedPowerV1 power;
+static int readPower(ymcc::sleeppower::SharedPowerV1* out, std::uint32_t) { *out = power; return 1; }
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out) { return ymcc::sleeppower::capturePower(readPower, out); }
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& old) { return ymcc::sleeppower::powerCurrent(readPower, old); }
 static json lastDiagnostic;
 static const char* webViewProcessKindName(COREWEBVIEW2_PROCESS_FAILED_KIND) { return "fixture"; }
 static size_t recordWebViewFailureAttempt(COREWEBVIEW2_PROCESS_FAILED_KIND) { ++budgetCharges; return attempts; }
 static void appendWebViewDiagnostic(const json& diagnostic) { lastDiagnostic = diagnostic; }
 static void appendNativeLifecycleLog(const char*, const json&) {}
-static void persistSoftwareWebViewGpuMode(const char*) {}
+static void persistSoftwareWebViewGpuMode(const char*) { ++gpuWrites; }
 static void enterWebViewDegradedState(const char*, size_t, const WebViewFailureInfo&) { ++degraded; }
 static void beginWebViewRecovery(const char*, const char*, size_t) { ++recoveries; ++g_webviewGeneration; }
-static bool writeWebViewFailureMarker(const WebViewFailureInfo&) { return true; }
+static bool writeWebViewFailureMarker(const WebViewFailureInfo&) { ++markerWrites; return true; }
 static void hideMainForWebViewRebuild() {}
 static void closeWebViewControllers() {}
 static void failWebViewRecovery(const char*) {}
@@ -66,11 +81,17 @@ static BOOL fixtureCloseHandle(HANDLE) { return TRUE; }
 ${exerciseReserve ? availability.replace('= false;', '= true;') : availability}
 ${latch}
 ${recover}
+${failureQueue}
 static auto renderContext = ${context};
 static HWND g_hwnd = reinterpret_cast<HWND>(1);
 static struct { bool open = false; bool active() const { return open; } } g_gameOverlay;
 static unsigned invalidates = 0, hides = 0, posts = 0, handovers = 0;
 static bool acceptHandover = false;
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+  explicit PowerPolicyWriteScope(const json&) { throw PowerWriteAdmissionRejected{}; }
+  bool publicationCurrent() const { return false; }
+};
 static void taskViewInvalidateHandover() { ++invalidates; }
 static int taskViewActionEvidenceBegin(const json&,const char*,bool) { return 1; }
 static void taskViewActionEvidenceEnd(const json&,int,const char* outcome,DWORD,bool postKnown=false,bool postAccepted=false) {
@@ -93,11 +114,13 @@ static void reset() {
   g_exitRequested = false; g_webviewGeneration = 7; g_webviewNavigationId = 10;
   g_webviewRecoveryInProgress = false; g_webviewBugReportFailure = false; attempts = 1;
   budgetCharges = recoveries = degraded = 0; lastDiagnostic = nullptr;
+  g_pendingWebViewProcessFailure.reset(); gpuWrites = markerWrites = 0;
+  power = {}; power.generation = 1; power.flags = 3;
 }
 int main() {
   reset();
   const auto clean = renderContext({});
-  assert(clean.size() == 4 && clean.at("generation") == "7" && clean.at("navigationId") == "10");
+  assert(clean.size() == 5 && clean.at("generation") == "7" && clean.at("navigationId") == "10");
   if constexpr (!kBugReportingAvailable) {
     g_webviewBugReportFailure = true;
     assert(!seen());
@@ -113,7 +136,7 @@ int main() {
     recoverWebViewProcess(event);
     ++g_webviewNavigationId;
     const auto replacement = renderContext({});
-    assert(replacement.size() == (kBugReportingAvailable ? 5 : 4) && replacement.at("generation") == "8" && replacement.at("navigationId") == "11");
+    assert(replacement.size() == (kBugReportingAvailable ? 6 : 5) && replacement.at("generation") == "8" && replacement.at("navigationId") == "11");
     assert(g_webviewBugReportFailure == kBugReportingAvailable && seen() == kBugReportingAvailable);
   }
 
@@ -138,6 +161,30 @@ int main() {
   reset(); attempts = 3; recoverWebViewProcess(Info{renderer, crash, 0, 7});
   assert(seen() == kBugReportingAvailable && g_webviewGeneration == 7);
   assert(budgetCharges == 1 && degraded == 1);
+
+  reset(); power.flags = 7;
+  receiveWebViewProcessFailure(Info{renderer, crash, 0, 7});
+  receiveWebViewProcessFailure(Info{browser, crash, 0, 7});
+  receiveWebViewProcessFailure(Info{browser, crash, 0, 7, 9084, true});
+  assert(g_pendingWebViewProcessFailure && budgetCharges == 0 && recoveries == 0 && gpuWrites == 0 && markerWrites == 0);
+  power.flags = 3; ++power.generation;
+  reconcileWebViewProcessFailure(); reconcileWebViewProcessFailure();
+  assert(!g_pendingWebViewProcessFailure && budgetCharges == 1 && recoveries == 1 && gpuWrites == 1 && markerWrites == 1);
+  std::puts("PASS pending notification parks faults; browser supersedes renderer; new Ready consumes once");
+
+  reset(); power.flags = 0; attempts = 3;
+  receiveWebViewProcessFailure(Info{browser, crash, 0, 7});
+  assert(degraded == 0 && budgetCharges == 0 && gpuWrites == 0);
+  ++g_webviewGeneration; power.flags = 3;
+  reconcileWebViewProcessFailure(); receiveWebViewProcessFailure(Info{browser, crash, 0, 7});
+  assert(!g_pendingWebViewProcessFailure && degraded == 0 && budgetCharges == 0);
+  std::puts("PASS unknown power cannot degrade; stale parked and posted receipts cannot charge replacement");
+
+  reset(); power.flags = 0; receiveWebViewProcessFailure(Info{browser, crash, 0, 0});
+  g_exitRequested = true; power.flags = 3;
+  reconcileWebViewProcessFailure();
+  assert(!g_pendingWebViewProcessFailure && budgetCharges == 0);
+  std::puts("PASS exit retires an unstamped parked receipt");
 
   const auto args=json::object();
   const json handover={{"diagnosticAction","game-recognition-switch-program"}};

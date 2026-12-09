@@ -354,19 +354,22 @@ inline std::vector<Endpoint> listeners(const std::wstring& steam, DWORD expected
     // Both address families must be completely observed before any endpoint
     // can be authorized. A failed or truncated sibling table is not absence.
     const auto tableBytes=[](ULONG family, std::size_t header, std::size_t rowSize) {
+        constexpr DWORD probeBuffer=4096;
         listenersource::checkpoint();
-        DWORD size=0;
-        const auto initial=GetExtendedTcpTable(nullptr,&size,FALSE,family,TCP_TABLE_OWNER_PID_LISTENER,0);
+        std::vector<unsigned char> bytes(probeBuffer);
+        DWORD size=probeBuffer;
+        auto filled=GetExtendedTcpTable(bytes.data(),&size,FALSE,family,TCP_TABLE_OWNER_PID_LISTENER,0);
         listenersource::checkpoint();
-        if(initial!=ERROR_INSUFFICIENT_BUFFER || size<header || size>16*1024*1024)
-            throw std::runtime_error("live-debug-unavailable");
-        std::vector<unsigned char> bytes(size);
-        const auto capacity=size;
-        listenersource::checkpoint();
-        const auto filled=GetExtendedTcpTable(bytes.data(),&size,FALSE,family,TCP_TABLE_OWNER_PID_LISTENER,0);
-        listenersource::checkpoint();
-        if(filled!=NO_ERROR ||
-           size<header || size>capacity) throw std::runtime_error("live-debug-unavailable");
+        if(filled==ERROR_INSUFFICIENT_BUFFER){
+            if(size<=probeBuffer || size<header || size>16*1024*1024)
+                throw std::runtime_error("live-debug-unavailable");
+            bytes.assign(size,0);
+            listenersource::checkpoint();
+            filled=GetExtendedTcpTable(bytes.data(),&size,FALSE,family,TCP_TABLE_OWNER_PID_LISTENER,0);
+            listenersource::checkpoint();
+        }
+        const auto capacity=bytes.size();
+        if(filled!=NO_ERROR || size<header || size>capacity) throw std::runtime_error("live-debug-unavailable");
         DWORD count=0;std::memcpy(&count,bytes.data(),sizeof(count));
         if(count>(size-header)/rowSize) throw std::runtime_error("live-debug-unavailable");
         return bytes;

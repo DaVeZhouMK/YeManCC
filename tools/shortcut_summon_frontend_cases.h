@@ -18,6 +18,21 @@ static void shortcutFrontendRecordedKey(const json& keyboard) {
 
 // Original frontend consumer, extended for the common touch/shortcut transport.
 static void shortcutSteamMenuCases() {
+    for(bool afterSend:{false,true}) {
+        resetRoute(json::array());
+        const auto sequence=fixtureNotificationSequence;
+        const auto scope=json::array({fixturePowerGeneration,fixtureSuspendSerial,sequence});
+        check(nativeYmccShortcutEmit("input.frontendButton",5),"QAM captures the original shared scope before queueing");
+        if(afterSend) fixtureSteamAfterSend=[] {++fixtureNotificationSequence;};
+        else ++fixtureNotificationSequence;
+        flushJobs();
+        check(fixtureSteamRequests.size()==(afterSend?1u:0u),"same-generation notification advance blocks only undispatched QAM");
+        check(std::any_of(fixtureLogs.begin(),fixtureLogs.end(),[&](const json& row){
+            return row.value("event","")=="shortcut-frontend-button" && row.value("button",0)==5 &&
+                row.value("powerScope",json())==scope;
+        }),"QAM receipt preserves the original scope across retirement");
+        fixtureNotificationSequence=sequence;
+    }
     for(int button:{1,5})for(const auto* persona:{"disabled","steamdeck","dualsense-edge","elite"})for(bool prepared:{false,true}) {
         auto r=rule("input.frontendButton","");r["params"]={{"button",button==1?"steam":"steamQuickAccess"}};
         resetRoute(json::array({r}),dedicated(baseInput()));fixtureFrontendPersona=persona;g_inputHostBoundPersona="elite";

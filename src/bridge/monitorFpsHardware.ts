@@ -1,5 +1,6 @@
 // Independent proof for the two HWiNFO metrics carried beside FPS. The FPS
 // envelope may be refreshed by RTSS; it is never a hardware observation.
+import { isHwinfoFpsSource } from './monitorFrameTime';
 export interface FpsHardwareProof {
   ts?: unknown;
   fpsSource?: unknown;
@@ -26,7 +27,7 @@ export function fpsHardwareProofFresh(value: FpsHardwareProof, now: number, hwDo
   // older RTSS packet cannot prove when its copied hardware values were read.
   if (value.fpsSource === 'rtss') return false;
   const modern = value.fpsSource !== undefined || value.fpsObservedAt !== undefined;
-  if (modern && value.fpsSource !== 'hwinfo-presented' && value.fpsSource !== 'hwinfo-displayed') return false;
+  if (modern && !isHwinfoFpsSource(value.fpsSource)) return false;
   const at = modern ? value.fpsObservedAt : value.ts, ms = modern ? value.fpsPollPeriodMs ?? 0 : 0;
   return stamp(at) && period(ms) && at > stoppedAt && at <= now && now - at < lifetime(ms);
 }

@@ -1,0 +1,39 @@
+{
+  "archive": "YeManCC-logs-20261209-122540-13476-4148453-1",
+  "archiveSha256": "15d0fb440fcfe502b5dfbe13c939e8e4d2213b6b1cbb160777a0d048b96f3107",
+  "member": "sleep-facts.log",
+  "memberSha256": "bc4349aab837ce1d67a9f532a207d60c40ae2bf7b9d1feb3c1cf5c97c966d3ac",
+  "writerInstanceId": "native:13476:134412615281123519",
+  "cycles": [
+    {
+      "id": "win5-delayed-506-battery-nonmanual-507-retry-disabled",
+      "generation": 1746845,
+      "relativeOriginLocal": "2026-12-09 12:08:45.385 +08:00",
+      "originalEntryFileTime100ns": 134412629253855351,
+      "entryLine": 129, "entryReceiptMs": 518420,
+      "observationLine": 122, "observationMs": 61, "inferredOriginMs": 41,
+      "refineLine": 131, "refineMs": 518420,
+      "joinLines": [139, 140], "joinMs": 518438,
+      "exitLines": [144, 145], "exitEventMs": 518680, "exitReceiptMs": 519496,
+      "wakeMessageLine": 147, "wakeMessageMs": 519498,
+      "classificationLines": [150, 151], "reason": 5,
+      "retryOnNonUserWake": false, "confirmedUserWake": false,
+      "fields": {"DurationInUs": 518681564, "SleepDurationInUs": 518241784, "SleepEntered": true, "IsCsSessionInProgressOnExit": false, "DripsResidencyInUs": 450613615, "HwDripsResidencyInUs": 449736541, "PowerStateAc": false, "BootId": 1, "ScenarioInstanceId": 6, "ScenarioInstanceIdV2": 4}
+    },
+    {
+      "id": "win5-delayed-506-ac-manual-507-retry-disabled",
+      "generation": 1746846,
+      "relativeOriginLocal": "2026-12-09 12:18:19.123 +08:00",
+      "originalEntryFileTime100ns": 134412634991239218,
+      "entryLine": 173, "entryReceiptMs": 408112,
+      "observationLine": 177, "observationMs": 408221, "inferredOriginMs": 46,
+      "refineLine": 179, "refineMs": 408302,
+      "joinLines": [188, 189], "joinMs": 408320,
+      "exitLines": [193, 194], "exitEventMs": 408472, "exitReceiptMs": 409111,
+      "wakeMessageLine": 196, "wakeMessageMs": 409239,
+      "classificationLines": [197, 199], "reason": 1,
+      "retryOnNonUserWake": false, "confirmedUserWake": true,
+      "fields": {"DurationInUs": 408472913, "SleepDurationInUs": 408418393, "SleepEntered": true, "IsCsSessionInProgressOnExit": false, "DripsResidencyInUs": 343197127, "HwDripsResidencyInUs": 342276458, "PowerStateAc": true, "BootId": 1, "ScenarioInstanceId": 9, "ScenarioInstanceIdV2": 7}
+    }
+  ]
+}

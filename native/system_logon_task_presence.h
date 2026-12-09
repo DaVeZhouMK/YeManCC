@@ -148,18 +148,22 @@ inline SystemTaskObservation readSystemLogonTaskAt(ITaskService& service,const w
     return inspectSystemLogonDefinition(*definition.Get(),identity,enabled);
 }
 struct SystemTaskPair {SystemTaskObservation canonical,root;};
-inline SystemTaskPair readFixedLogonTasks(const SystemTaskIdentity& identity) noexcept {
+inline SystemTaskPair readFixedLogonTasks(const SystemTaskIdentity& identity,const auto& current) noexcept {
+    if(!current())return {};
     const auto init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(init)&&init!=RPC_E_CHANGED_MODE)return {};
     struct Apartment {bool owned;~Apartment(){if(owned)CoUninitialize();}} apartment{SUCCEEDED(init)};
     Microsoft::WRL::ComPtr<ITaskService> service;
     VARIANT empty{};
     if(FAILED(CoCreateInstance(CLSID_TaskScheduler,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&service)))||!service||
-       FAILED(service->Connect(empty,empty,empty,empty)))return {};
-    return {readSystemLogonTaskAt(*service.Get(),kRtssTaskFolder,identity),readSystemLogonTaskAt(*service.Get(),L"\\",identity)};
+       !current()||FAILED(service->Connect(empty,empty,empty,empty))||!current())return {};
+    const auto canonical=readSystemLogonTaskAt(*service.Get(),kRtssTaskFolder,identity);
+    if(!current())return {};
+    const auto root=readSystemLogonTaskAt(*service.Get(),L"\\",identity);
+    return current()?SystemTaskPair{canonical,root}:SystemTaskPair{};
 }
-inline SystemTaskPair readSystemLogonTasks(SystemLogonTask task) noexcept {
-    return readFixedLogonTasks(task==SystemLogonTask::Desktop?desktopLogonTask:memoryLogonTask);
+inline SystemTaskPair readSystemLogonTasks(SystemLogonTask task,const auto& current) noexcept {
+    return readFixedLogonTasks(task==SystemLogonTask::Desktop?desktopLogonTask:memoryLogonTask,current);
 }
 } // namespace ymcc::boottask
 

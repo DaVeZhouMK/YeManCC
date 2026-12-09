@@ -150,7 +150,9 @@ function fakeTimers(): {
   };
 }
 
+const focusedFps = process.argv.includes('--hwinfo-fps');
 async function test(name: string, run: () => Promise<void>): Promise<void> {
+  if (focusedFps && !name.startsWith('[HW FPS]')) return;
   await run();
   console.log(`PASS ${name}`);
 }
@@ -874,7 +876,7 @@ async function main(): Promise<void> {
     }
   });
 
-  await test('HUD Presented and backend Displayed remain independent through the uniform decoder', async () => {
+  await test('[HW FPS] HUD Presented and backend Displayed stay independent; old RTSS FPS is rejected', async () => {
     const displayed = { source: 'hwinfo-displayed', fps: 75, fps1: 40, pid: 4242, processCreated: '99', game: 'Hades', observedAt: NOW, validUntil: NOW + 6000, pollPeriodMs: 3000 };
     for (const [source, shown] of [['hwinfo-presented', 160], ['hwinfo-displayed', 75], ['rtss', 200]] as const) {
       const hub = createMonitorDataHub(makeDeps({}));
@@ -883,13 +885,49 @@ async function main(): Promise<void> {
         fps: JSON.stringify({ ts: NOW, fps: shown, fps1: 40, pid: 4242, game: 'Hades', processCreated: '99', fpsSource: source,
           fpsObservedAt: NOW, fpsValidUntil: NOW + (source === 'rtss' ? 5000 : 6000), fpsPollPeriodMs: source === 'rtss' ? 0 : 3000 }) });
       assert.ok(view);
-      assert.equal(hudFromUniformSnapshot(view, NOW).values.fps, shown);
+      assert.equal(hudFromUniformSnapshot(view, NOW).values.fps ?? null, source === 'rtss' ? null : shown);
+      if (source === 'rtss') assert.equal(view.fps, null);
       assert.equal(displayedFramerateForControl(view, NOW)?.fps, 75);
       assert.equal(view.top?.displayedFramerate?.fps1, 40);
       assert.equal(Object.isFrozen(view.top?.displayedFramerate), true);
     }
   });
-  await test('Displayed control never borrows Presented and never renews the original deadline', async () => {
+  await test('[HW FPS] RTSS frametime is stripped without hiding fresh HWiNFO FPS, which can recover after a missing sample', async () => {
+    let now = NOW;
+    const hub = createMonitorDataHub(makeDeps({now: () => now}));
+    const fps = { ts: NOW, fps: 24, fps1: 20, pid: 7176, game: 'inzoi-win64-shipping', processCreated: '134412716079585494',
+      fpsSource: 'hwinfo-presented', fpsObservedAt: NOW, fpsValidUntil: NOW + 6000, fpsPollPeriodMs: 3000,
+      frametime: 42, frameTimeSource: 'rtss-current-frame', frameTimeTs: NOW, frameTimeValidUntil: NOW+5000, frameTimePollPeriodMs: 0, frameTimes: [41,42] };
+    const deliver = (seq: number, collectedAt: number, value: object | null) => {
+      now = collectedAt;
+      const view = hub.admitDisplayPublication({ ...snap(), seq, collectedAt, hwDown: false, fps: value ? JSON.stringify(value) : null });
+      assert.ok(view);
+      return view;
+    };
+    const mixed = hudFromUniformSnapshot(deliver(1, NOW, fps), NOW);
+    assert.equal(mixed.values.fps, 24);
+    assert.equal(mixed.values.frametime ?? null, null);
+    assert.deepEqual(mixed.frameTimes, []);
+    const gap = hudFromUniformSnapshot(deliver(2, NOW+6000, null), NOW+6000);
+    assert.equal(gap.values.fps ?? null, null);
+    const at = NOW+9000;
+    const restored = hudFromUniformSnapshot(deliver(3, at, { ...fps, ts: at, fps: 25, fpsObservedAt: at, fpsValidUntil: at+6000,
+      frameTimeSource: 'hwinfo-presented-avg', frameTimeTs: at, frameTimeValidUntil: at+6000, frameTimePollPeriodMs: 3000 }), at);
+    assert.equal(restored.values.fps, 25);
+    assert.equal(restored.values.frametime, 42);
+    assert.deepEqual(restored.frameTimes, [41,42]);
+  });
+  await test('[HW FPS] old RTSS file payload does not mask independent HW data', async () => {
+    const hub = createMonitorDataHub(makeDeps({files: {
+      'topmon.json': JSON.stringify({ ts: NOW, tempC: 61 }),
+      'fps-status.json': JSON.stringify({ ts: NOW, fps: 200, pid: 4242, fpsSource: 'rtss' }),
+    }}));
+    const view = await hub.read();
+    assert.equal(view?.source, 'files');
+    assert.equal(view?.top?.tempC, 61);
+    assert.equal(view?.fps, null);
+  });
+  await test('[HW FPS] Displayed control never borrows Presented and never renews the original deadline', async () => {
     const receipt = decodeDisplayedFramerate({ source: 'hwinfo-displayed', fps: 0, fps1: null, pid: 4242, processCreated: '99', game: 'Hades', observedAt: NOW, validUntil: NOW + 6000, pollPeriodMs: 3000 });
     assert.ok(receipt);
     assert.equal(receipt.fps, 0, 'real Displayed zero remains a real control measurement');
@@ -904,7 +942,7 @@ async function main(): Promise<void> {
     assert.equal(displayedFramerateForControl({ ...view, top: { ...view.top!, displayedFramerate: null } }, NOW), null);
   });
 
-  console.log('monitor-data selftest: ALL PASS');
+  console.log(focusedFps ? 'monitor-data HWiNFO FPS cases: PASS' : 'monitor-data selftest: ALL PASS');
 }
 
 main().catch((err) => {

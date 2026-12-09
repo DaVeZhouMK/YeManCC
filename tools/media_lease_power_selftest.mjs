@@ -254,5 +254,44 @@ for(const revision of [undefined,20]){
  assert.equal(calls[2].options.signal,work.signal);
  assert.deepEqual(calls[3].args,{key:lease.key,taskId:lease.taskId,bindingRevision:lease.bindingRevision});
 }
-console.log('MEDIA_LEASE_POWER_OK cases=28 ports=memory');
+const planStart=text.indexOf('  private async plan(');
+assert(planStart>=0&&planStart<start);
+const networkCode=transformSync('class Owner {'+text.slice(planStart,end)+'}',{loader:'ts'}).code;
+const makeNetwork=compileFunction(networkCode+'\nreturn new Owner();',['steamMediaDemandCurrent','steamMediaDemandFields','sharedPowerOperationKey','getSharedPowerLifecycle','IpcRemoteError','normalizeSteamMediaUrl','parseHlsAsset']);
+for(const retire of ['metadata','playlist',null]){
+ const calls=[],requests=[],powerWork=new AbortController();
+ let release,key='old';
+ const master='https://video.steamstatic.com/master.m3u8',variant='https://video.steamstatic.com/variant.m3u8';
+ const owner=makeNetwork(()=>true,()=>({}),()=>key,()=>({}),class RemoteError extends Error{},url=>url,
+  (_body,url)=>url===master?{variant}:{segments:['https://video.steamstatic.com/chunk.ts']});
+ Object.assign(owner,{workAllowed:()=>true,workCurrent:()=>true,powerWork,changed:()=>{},lookup:async()=>lease});
+ owner.port={enabled:()=>true,
+  candidates:async(_target,network)=>{
+   requests.push(['metadata',network]);
+   if(retire==='metadata')await new Promise(resolve=>release=resolve);
+   return {name:'Fixture',urls:[master]};
+  },request:async(url,network)=>{
+   requests.push([url,network]);
+   if(retire==='playlist')await new Promise(resolve=>release=resolve);
+   return {body:'fixture'};
+  },invoke:async(command)=>{
+   calls.push(command);
+   if(command==='gameMedia.claim')return true;
+   return lease;
+  }};
+ const pending=owner.prepare({target:{appId:570},consumer:'ymcc',powerScope:[4,5,6],powerKey:'old'});
+ if(retire){
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(typeof release,'function');
+  key='new';powerWork.abort();release();
+  await assert.rejects(pending,/wallpaper-power-paused/);
+  assert.deepEqual(calls,['gameMedia.begin','gameMedia.claim','gameMedia.cancel']);
+ }else{
+  await pending;
+  assert.deepEqual(calls,['gameMedia.begin','gameMedia.claim','gameMedia.install','gameMedia.finish']);
+ }
+ assert.deepEqual(requests.map(([url])=>url),retire==='metadata'?['metadata']:retire==='playlist'?['metadata',master]:['metadata',master,variant]);
+ for(const [,network] of requests){assert.deepEqual(network.powerScope,[4,5,6]);assert.equal(network.signal,powerWork.signal);}
+}
+console.log('MEDIA_LEASE_POWER_OK cases=31 ports=memory');
 }

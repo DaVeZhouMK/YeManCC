@@ -100,6 +100,8 @@ static constexpr UINT WM_WORKSPACE_WRITES_DRAINED = WM_APP + 0x46;
 static constexpr UINT_PTR DIRECTORY_DEBOUNCE_TIMER = 0x51;
 static constexpr UINT_PTR GAMEPAD_TIMER = 0x52;
 static constexpr UINT_PTR UPDATE_HEALTH_EXIT_TIMER = 0x53;
+static constexpr UINT_PTR WORKSPACE_STARTUP_TIMER = 0x54;
+static constexpr UINT WORKSPACE_STARTUP_TIMEOUT_MS = 10000;
 static constexpr UINT WM_WORKSPACE_TITLEBAR_ACTION = WM_APP + 0x44;
 static constexpr int kWorkspaceTitlebarHeight = 46;
 static constexpr UINT_PTR TITLEBAR_ACTION_MINIMIZE = 1;
@@ -109,6 +111,7 @@ static constexpr UINT_PTR TITLEBAR_ACTION_CLOSE = 3;
 // YeManCC to distinguish a standalone host window from a parent-owned child.
 // Keep these names/values in sync with native/main.cpp.
 static constexpr wchar_t kInputOwnerProperty[] = L"YeManSteamLibrary.InputOwner";
+static constexpr wchar_t kStartupPendingProperty[] = L"YeManSteamLibrary.StartupPending";
 static constexpr wchar_t kParentPidProperty[] = L"YeManSteamLibrary.ParentPid";
 static constexpr ULONG_PTR kHostInputOwnerMarker = 1;
 static constexpr ULONG_PTR kParentInputOwnerMarker = 2;
@@ -424,6 +427,7 @@ struct LaunchOptions {
     std::wstring inputOwner = L"host";
     std::wstring integration;
     std::wstring protocol;
+    std::wstring launchPowerScope;
     DWORD parentPid = 0;
     std::wstring updateHealthHandshakePath;
     bool updateHealthIsolated = false;
@@ -448,12 +452,15 @@ static LaunchOptions parseLaunchOptions() {
         constexpr std::wstring_view integrationPrefix = L"--integration=";
         constexpr std::wstring_view protocolPrefix = L"--protocol=";
         constexpr std::wstring_view parentPrefix = L"--parent-pid=";
+        constexpr std::wstring_view launchPowerPrefix = L"--workspace-launch-scope=";
         if (argument.rfind(inputPrefix.data(), 0) == 0) {
             options.inputOwner = argument.substr(inputPrefix.size());
         } else if (argument.rfind(integrationPrefix.data(), 0) == 0) {
             options.integration = argument.substr(integrationPrefix.size());
         } else if (argument.rfind(protocolPrefix.data(), 0) == 0) {
             options.protocol = argument.substr(protocolPrefix.size());
+        } else if (argument.rfind(launchPowerPrefix.data(), 0) == 0) {
+            options.launchPowerScope = argument.substr(launchPowerPrefix.size());
         } else if (argument.rfind(parentPrefix.data(), 0) == 0) {
             try {
                 const auto value = argument.substr(parentPrefix.size());
@@ -501,14 +508,6 @@ static bool windowUsesParentInput(HWND window) {
 
 static DWORD windowParentPid(HWND window) {
     return static_cast<DWORD>(windowPropertyValue(window, kParentPidProperty));
-}
-
-static bool isParentSemanticAction(const std::wstring& action) {
-    static const std::unordered_set<std::wstring> allowed = {
-        L"navigate-left", L"navigate-right", L"navigate-up", L"navigate-down",
-        L"accept", L"back", L"tab-previous", L"tab-next", L"edit",
-    };
-    return allowed.contains(action);
 }
 
 struct ParentWindowLookup {
@@ -1169,7 +1168,8 @@ static json steamActionClient(const ymcc::steaminfo::Facts& facts) {
         {"powerSequence",std::to_string(facts.actionPowerSequence)},{"powerSerial",std::to_string(facts.actionPowerSerial)}};
 }
 static void closeSteamForShortcutCommit(const json& arguments, bool* initialRunning = nullptr,
-        std::string* initialPath = nullptr) {
+        std::string* initialPath = nullptr, const std::function<bool()>& powerCurrent = {}) {
+    if(powerCurrent&&!powerCurrent())throw std::runtime_error("media-power-superseded");
     // One fresh observation both decides whether shutdown is needed and
     // binds the confirmed client. The action owner still revalidates at dispatch.
     const auto facts = ymcc::steaminfo::read(ymcc::steaminfo::Presence);
@@ -1184,7 +1184,7 @@ static void closeSteamForShortcutCommit(const json& arguments, bool* initialRunn
     const auto pid=expected["pid"].get<DWORD>();const auto birth=steamActionNumber(expected,"birth");
     const auto generation=steamActionNumber(expected,"powerGeneration"),sequence=steamActionNumber(expected,"powerSequence",false),serial=steamActionNumber(expected,"powerSerial",false);
     const auto deadline=arguments.value("_nativeSteamDeadlineTick",uint64_t{});
-    const auto current=[&]{return !g_shuttingDown.load()&&!g_cancelRequested.load()&&GetTickCount64()<deadline;};
+    const auto current=[&]{return !g_shuttingDown.load()&&!g_cancelRequested.load()&&GetTickCount64()<deadline&&(!powerCurrent||powerCurrent());};
     if(!current())throw std::runtime_error("Steam 关闭请求已取消或过期，请重新确认");
     if(facts.processPid!=pid||facts.processBirth!=birth||facts.actionPowerGeneration!=generation||
         facts.actionPowerSequence!=sequence||facts.actionPowerSerial!=serial)
@@ -1198,7 +1198,7 @@ static void closeSteamForShortcutCommit(const json& arguments, bool* initialRunn
             "Steam 层拒绝或未能提交温和退出，请检查状态后重新确认；未写入文件");
     // Submission is not an exit receipt. Fresh complete absence remains required.
     const auto until=GetTickCount64()+20000;
-    while(!g_shuttingDown.load()&&!g_cancelRequested.load()&&GetTickCount64()<until){
+    while(!g_shuttingDown.load()&&!g_cancelRequested.load()&&GetTickCount64()<until&&(!powerCurrent||powerCurrent())){
         const auto observed=ymcc::steaminfo::read(ymcc::steaminfo::Presence);
         if(!observed.available||observed.presence<0)throw std::runtime_error("Steam 关闭后的状态未知，未写入文件");
         if(observed.presence==0)return;
@@ -5266,11 +5266,12 @@ static void recordAutomaticIdentityResult(
 static bool startLibraryPipeline(bool allowFirstRunDefaults, ScrapePower power);
 static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower power);
 static bool startManualIdentifyTask(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={},std::string publication={},json selection={});
-static json startIdentitySearchTask(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={});
+static json startIdentitySearchTask(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={},std::string publication={});
 static void startArtworkTask(uint64_t id, std::string command, json arguments,
     std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> mediaPower={});
 static void startNetworkWakeTask(uint64_t id,ScrapePower power);
-static void postPipelineEvent(const std::string& event, json payload = json::object()) noexcept;
+static void postPipelineEvent(const std::string& event, json payload = json::object(),
+    const std::function<bool()>& identitySearchPower = {}) noexcept;
 static void postWorkspaceMediaProgress(const fs::path& root) noexcept;
 static json identitySearchCandidatesFromDirectory(const fs::path& outputDirectory);
 static json identitySearchCachedCandidates(const fs::path& executable, const std::string& query = {});
@@ -5394,7 +5395,7 @@ static bool gameRemovalFeedbackConfirmed(const ProcessResult& worker,const fs::p
     return changed!=receipt.end()&&changed->is_boolean()&&changed->get<bool>();
 }
 
-static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
+static json changeWorkspaceScanRoot(const json& arguments, bool adding, const std::function<bool()>& current = {}) {
     namespace policy=custom_steam_library::config;
     const auto text=jsonStringOr(arguments,"path");
     const fs::path target(toWide(text));
@@ -5403,6 +5404,7 @@ static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
     if(adding&&!fs::is_directory(custom_steam_library::ioPath(target)))
         throw std::runtime_error("扫描根目录不存在");
     HostDataTransaction transaction;
+    requireWorkspaceWritePower(current);
     const auto path=g_dataRoot/L"config"/L"library-config.json";
     requireHostDataRootWrite(path);
     const auto source=policy::read(path);
@@ -5426,7 +5428,7 @@ static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
         }
         config["scanRootsExplicitlyCleared"]=roots.empty();
         bool activated=false;
-        try{writeJsonWithLocalBackup(path,config,true,&activated,&source);}
+        try{writeJsonWithLocalBackup(path,config,true,&activated,&source,current);}
         catch(...){if(!activated)throw;}
     }
     return {{"dataRoot",toUtf8(g_dataRoot.wstring())},{"scanRootChange",{
@@ -5587,7 +5589,7 @@ static json changeWorkspaceEditorBucket(const json& arguments,const std::functio
 // coordinator coalesces repeated requests for the same executable while
 // allowing different executables and the library scrape queue to continue
 // independently.
-static json startIdentitySearchRequest(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={}) {
+static json startIdentitySearchRequest(const json& arguments,std::function<bool()> current={},std::function<bool()> workerCurrent={},std::string publication={}) {
     custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);
     const auto executableText = jsonStringOr(arguments, "executable");
     const auto query = trimHost(jsonStringOr(arguments, "query"));
@@ -5595,7 +5597,7 @@ static json startIdentitySearchRequest(const json& arguments,std::function<bool(
     const fs::path executable = fs::path(toWide(executableText));
     if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
 
-    auto task = startIdentitySearchTask(arguments,std::move(current),std::move(workerCurrent));
+    auto task = startIdentitySearchTask(arguments,std::move(current),std::move(workerCurrent),std::move(publication));
     task["query"] = query;
     task["pending"] = true;
     task["cached"] = false;
@@ -5941,6 +5943,7 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
             startup.dwFlags=STARTF_USESHOWWINDOW;
             startup.wShowWindow=SW_SHOWNORMAL;
             PROCESS_INFORMATION process{};
+            requireWorkspaceWritePower(current);
             if(!ymcc::processEfficiency::createProcess(image.c_str(),line.data(),nullptr,nullptr,FALSE,
                 0,nullptr,directory.c_str(),&startup,&process))return GetLastError();
             CloseHandle(process.hThread);
@@ -6163,6 +6166,8 @@ static bool workspaceEditorLocalWrite(std::string_view command) {
     return command=="saveManualName"||command=="clearManualSteamId"||command=="setBucket"||command=="setPrimary"||workspaceLaunchFileWrite(command);
 }
 static bool workspaceMediaNeedsAdmission(const std::string& command) {
+    if(command=="addRoot"||command=="removeRoot"||command=="addGame")return true;
+    if(command=="editLaunchFile"||command=="openFolder"||command=="openSteamWebsite"||command=="keyboard")return true;
     return shortcutLifetimeWrite(command)||workspaceMediaRequiresPower(command)||workspaceEditorLocalWrite(command)||command=="mediaSearchVideos"||
         command=="mediaSearchConsoleVideos"||command=="mediaDownloadConsoleVideo"||
         command=="searchArtwork"||command=="downloadArtworkCandidate"||command=="searchIdentity"||command=="prepare"||command=="wakeNetwork"||
@@ -6262,7 +6267,7 @@ static json executeWorkspaceCommand(
     if(command=="mediaEdit"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.edit(workspaceLibraryMediaArguments(arguments),mediaPowerCurrent));}
     if(command=="launchFileState"||command=="editLaunchFile"||workspaceLaunchFileWrite(command)){
         const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
-        return workspaceLaunchFileAction(command,arguments,backgroundJob,workspaceLaunchFileWrite(command)?&power:nullptr);
+        return workspaceLaunchFileAction(command,arguments,backgroundJob,command!="launchFileState"?&power:nullptr);
     }
     if(command=="saveEditor"){
         const auto operations=jsonArrayOr(arguments,"operations");
@@ -6399,7 +6404,7 @@ static json executeWorkspaceCommand(
     if (command == "closeSteam") {
         std::string runningPath;
         bool wasRunning = false;
-        closeSteamForShortcutCommit(arguments, &wasRunning, &runningPath);
+        closeSteamForShortcutCommit(arguments, &wasRunning, &runningPath, mediaPowerPublication.empty()?std::function<bool()>{}:mediaPowerCurrent);
         std::wstring remainingPath;
         const bool stillRunning = hostSteamRunning(&remainingPath);
         return json{{"steamRunning", stillRunning}, {"steamPath", stillRunning ? toUtf8(remainingPath) : runningPath},
@@ -6709,7 +6714,7 @@ static json executeWorkspaceCommand(
         return workspaceSnapshot(false);
     }
     if (command == "searchIdentity") {
-        return startIdentitySearchRequest(arguments,mediaPowerCurrent,workerPowerCurrent);
+        return startIdentitySearchRequest(arguments,mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication);
     }
     if (command == "setPrimary") {
         const auto directory=fs::path(toWide(jsonStringOr(arguments,"gameDirectory")));
@@ -6835,7 +6840,7 @@ static json executeWorkspaceCommand(
         }
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",guarded}}:workspaceSnapshot(false);
     }
-    if(command=="addRoot"||command=="removeRoot")return changeWorkspaceScanRoot(arguments,command=="addRoot");
+    if(command=="addRoot"||command=="removeRoot")return changeWorkspaceScanRoot(arguments,command=="addRoot",mediaPowerCurrent);
     if(command=="rescanChangedRoots"||command=="rescanManualGame") {
         // The root transaction has already committed. Do not pass a stale list
         // back to the Worker or use the config-writing --save-roots route.
@@ -6865,7 +6870,8 @@ static json executeWorkspaceCommand(
         std::vector<std::wstring> addArguments{L"--add-library-game", L"--game-dir", directoryToAdd.wstring()};
         const auto executableToAdd=selectedExecutable?fs::absolute(requested):fs::path{};
         if (selectedExecutable) addArguments.insert(addArguments.end(), {L"--exe", executableToAdd.wstring()});
-        const auto manualGameChange=readManualGameChange(runWorker(addArguments),directoryToAdd,executableToAdd);
+        const ScrapePower power{mediaPowerCurrent,workerPowerCurrent,mediaPowerPublication};
+        const auto manualGameChange=readManualGameChange(runSteamTransactionWorker(std::move(addArguments),&power,true),directoryToAdd,executableToAdd);
         return {{"dataRoot",toUtf8(g_dataRoot.wstring())},{"manualGameChange",manualGameChange},{"path",jsonStringOr(arguments,"path")}};
     }
     if (command == "removeGame") {
@@ -7634,16 +7640,19 @@ static json executeWorkspaceCommand(
     if (command == "openFolder") {
         const auto path = toWide(jsonStringOr(arguments, "path"));
         if (path.empty()) throw std::runtime_error("Folder path is empty");
+        requireWorkspaceWritePower(mediaPowerCurrent);
         ymcc::processEfficiency::shellExecute(g_window, L"open", L"explorer.exe", quoteArgument(path).c_str(), nullptr, SW_SHOWNORMAL);
         return json{{"opened", true}};
     }
     if (command == "openSteamWebsite") {
         static constexpr wchar_t kSteamAboutUrl[] = L"https://store.steampowered.com/about/";
+        requireWorkspaceWritePower(mediaPowerCurrent);
         const auto result = ymcc::processEfficiency::shellExecute(g_window, L"open", kSteamAboutUrl, nullptr, nullptr, SW_SHOWNORMAL);
         if (reinterpret_cast<INT_PTR>(result) <= 32) throw std::runtime_error("无法打开 Steam 官方页面");
         return json{{"opened", true}, {"url", "https://store.steampowered.com/about/"}};
     }
     if (command == "activateWorkspace") {
+        if (GetPropW(g_window, kStartupPendingProperty)) return json{{"activated", false}};
         // Controller polling is intentionally limited to the foreground
         // workspace window. Restore/activate it when a WebView modal is
         // opened by mouse input so the next XInput action reaches that modal.
@@ -7658,6 +7667,7 @@ static json executeWorkspaceCommand(
             // touch keyboard. Do not activate TabTip over the workspace:
             // stealing the foreground window here makes the next D-pad/A
             // event appear to be lost until the user clicks back.
+            requireWorkspaceWritePower(mediaPowerCurrent);
             if (fs::is_regular_file(tabTip)) ymcc::processEfficiency::shellExecute(g_window, L"open", tabTip.c_str(), nullptr, nullptr, SW_SHOWNOACTIVATE);
         }
         return json{{"requested", true}};
@@ -7671,7 +7681,37 @@ struct AsyncResult {
     bool refreshWatchers = false;
     ULONGLONG steamPreflightDeadline = 0;
     std::shared_ptr<const ymcc::steaminfo::DeliveryWitness> steamReadWitness;
+    std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> pickerPower;
+    std::function<bool()> identitySearchPower;
+    std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> artworkSearchPower;
 };
+
+static void settleIdentitySearchDelivery(AsyncResult& result) {
+    if(!result.identitySearchPower||result.identitySearchPower())return;
+    const auto& original=result.message;
+    const bool progress=original.at("event")=="identity-search-started";
+    if(progress){result.message=nullptr;return;}
+    result.message={{"kind","event"},{"event","identity-search-failed"},
+        {"executable",original.at("executable")},{"query",original.at("query")},
+        {"jobId",original.at("jobId")},{"generation",original.at("generation")},
+        {"error","media-power-superseded"},{"cancelled",true},{"retryable",false}};
+}
+
+static bool workspaceArtworkSearchReply(std::string_view command) noexcept {
+    return command=="searchArtwork"||command=="mediaSearchVideos"||command=="mediaSearchConsoleVideos";
+}
+
+static void settleArtworkSearchDelivery(AsyncResult& result) {
+    if(!result.artworkSearchPower)return;
+    if(result.artworkSearchPower->current()){
+        if(result.message.value("ok",false))result.message.at("result")["artworkSearchPower"]=result.artworkSearchPower->publicationKey();
+        return;
+    }
+    const auto& original=result.message;
+    result.message={{"kind","response"},{"id",original.at("id")},{"ok",false},
+        {"error","media-power-superseded"},{"cancelled",true},
+        {"jobId",original.at("jobId")},{"generation",original.at("generation")}};
+}
 
 static bool enqueueWorkspaceResult(std::unique_ptr<AsyncResult> result) noexcept {
     if (!result) return false;
@@ -9035,7 +9075,8 @@ static void setScrapeQueueState(
     }
 }
 
-static void postPipelineEvent(const std::string& event, json payload) noexcept {
+static void postPipelineEvent(const std::string& event, json payload,
+    const std::function<bool()>& identitySearchPower) noexcept {
     try {
         if (g_shuttingDown.load()) return;
         payload["kind"] = "event";
@@ -9043,6 +9084,7 @@ static void postPipelineEvent(const std::string& event, json payload) noexcept {
         payload["scrape"] = scrapeStateSnapshot();
         auto result = std::make_unique<AsyncResult>();
         result->message = std::move(payload);
+        result->identitySearchPower = identitySearchPower;
         enqueueWorkspaceResult(std::move(result));
     } catch (...) {
         // Progress is advisory. A WebView notification must not terminate a
@@ -10950,7 +10992,7 @@ static bool startManualIdentifyTask(const json& arguments,std::function<bool()> 
     return true;
 }
 
-static json startIdentitySearchTask(const json& arguments,std::function<bool()> current,std::function<bool()> workerCurrent) {
+static json startIdentitySearchTask(const json& arguments,std::function<bool()> current,std::function<bool()> workerCurrent,std::string publication) {
     requireHostDataRootReady();
     custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);
     if(!current||!workerCurrent||!current())throw std::runtime_error("media-power-superseded");
@@ -10962,9 +11004,9 @@ static json startIdentitySearchTask(const json& arguments,std::function<bool()> 
     postPipelineEvent("identity-search-started", {
         {"executable", executable}, {"query", query},
         {"jobId", job->jobId}, {"generation", job->generation}
-    });
+    },current);
     try {
-    launchHostBackgroundTask([executable,query,job,current=std::move(current),workerCurrent=std::move(workerCurrent)] {
+    launchHostBackgroundTask([executable,query,job,current=std::move(current),workerCurrent=std::move(workerCurrent),publication] {
         try {
             requireHostDataRootReady();
             if(!current())throw std::runtime_error("media-power-superseded");
@@ -10997,9 +11039,10 @@ static json startIdentitySearchTask(const json& arguments,std::function<bool()> 
                     {"executable", executable}, {"query", query},
                     {"jobId", job->jobId}, {"generation", job->generation},
                     {"candidates", candidates}, {"workerExitCode", result.exitCode},
+                    {"identitySearchPower", publication},
                     {"outputDirectory", toUtf8(outputDirectory.wstring())},
                     {"partial", result.exitCode != 0}
-                });
+                },current);
             } else if (jobIsCurrent(g_identitySearchGenerations, job)) {
                 std::string detail = result.output;
                 if (detail.size() > 1600) detail = detail.substr(detail.size() - 1600);
@@ -11007,20 +11050,20 @@ static json startIdentitySearchTask(const json& arguments,std::function<bool()> 
                     {"executable", executable}, {"query", query},
                     {"jobId", job->jobId}, {"generation", job->generation},
                     {"error", detail}, {"retryable", !cancelled}, {"cancelled", cancelled}
-                });
+                },current);
             }
         } catch (const std::exception& error) {
             if (jobIsCurrent(g_identitySearchGenerations, job)) postPipelineEvent("identity-search-failed", {
                 {"executable", executable}, {"query", query},
                 {"jobId", job->jobId}, {"generation", job->generation},
                 {"error", error.what()}, {"retryable", true}
-            });
+            },current);
         } catch (...) {
             if (jobIsCurrent(g_identitySearchGenerations, job)) postPipelineEvent("identity-search-failed", {
                 {"executable", executable}, {"query", query},
                 {"jobId", job->jobId}, {"generation", job->generation},
                 {"error", "候选名称后台搜索发生未知异常"}, {"retryable", true}
-            });
+            },current);
         }
         finishBackgroundJob(g_identitySearchJobs, job);
     });
@@ -11028,7 +11071,7 @@ static json startIdentitySearchTask(const json& arguments,std::function<bool()> 
         finishBackgroundJob(g_identitySearchJobs, job);
         throw;
     }
-    return {{"jobId", job->jobId}, {"generation", job->generation}};
+    return {{"jobId", job->jobId}, {"generation", job->generation}, {"identitySearchPower", publication}};
 }
 static bool startLibraryPipeline(bool allowFirstRunDefaults,ScrapePower power) {
     if(g_shuttingDown.load()||!hostDataRootReadiness().ready||!power.admitted())return false;
@@ -11315,6 +11358,7 @@ static void startArtworkTask(uint64_t id, std::string command, json arguments,
     try {
     launchHostBackgroundTask([id, command = std::move(command), arguments = std::move(arguments), job, mediaPower=std::move(mediaPower)]() mutable {
         auto result = std::make_unique<AsyncResult>();
+        if(workspaceArtworkSearchReply(command))result->artworkSearchPower=mediaPower;
         try {
             result->message = {{"kind", "response"}, {"id", id}, {"ok", true},
                 {"result", executeWorkspaceCommand(command,arguments,job,nullptr,{},
@@ -11367,11 +11411,12 @@ static bool requestTaskCancellation() {
 struct WorkspaceQueuedCommand {
     uint64_t id;std::string command;json arguments;ULONGLONG steamPreflightDeadline=0;
     std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit> mediaPower;
+    bool actionBound=false;
 };
 static std::mutex g_commandQueueMutex;
 static std::queue<WorkspaceQueuedCommand> g_commandQueue;
 static std::map<std::string,std::vector<uint64_t>> g_commitWaiters;
-static std::string steamCommitRequestKey(json arguments){arguments.erase("_nativeSteamDeadlineTick");auto directories=jsonArrayOr(arguments,"selectedGameDirectories");std::sort(directories.begin(),directories.end());arguments["selectedGameDirectories"]=std::move(directories);return arguments.dump();}
+static std::string steamCommitRequestKey(json arguments,const std::string& publication){arguments.erase("_nativeSteamDeadlineTick");auto directories=jsonArrayOr(arguments,"selectedGameDirectories");std::sort(directories.begin(),directories.end());arguments["selectedGameDirectories"]=std::move(directories);return json::array({publication,std::move(arguments)}).dump();}
 static std::atomic<unsigned> g_acceptedWrites{0};
 static std::atomic<bool> g_closeAfterWrites{false};
 static bool retainedWorkspaceWrite(const std::string& command){return shortcutLifetimeWrite(command)||command=="saveEditor"||command=="commit"||command=="deleteFromSteam"||command=="removeGame"||workspaceMediaRequiresPower(command)||workspaceEditorLocalWrite(command)||command=="mediaSelectVideo"||command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile";}
@@ -11379,16 +11424,44 @@ static void steamCommitProgress(const WorkspaceQueuedCommand& item,const char* p
     if(item.command=="commit")postPipelineEvent("steam-commit-progress",{{"directories",jsonArrayOr(item.arguments,"selectedGameDirectories")},{"phase",phase},{"error",error},{"position",position}});
 }
 
-static void beginCommand(uint64_t id, std::string command, json arguments = json::object()) {
-    const auto mediaPower=workspaceMediaCapturesPower(command,arguments)?
-        custom_steam_library::workspacePower::capture(g_launchOptions.parentPid,g_labRoot):nullptr;
+using WorkspacePowerPermit=std::shared_ptr<const custom_steam_library::workspacePower::CommandPermit>;
+
+static bool workspacePowerPicker(std::string_view command) noexcept {
+    return command=="pickDirectory"||command=="pickExecutable"||command=="pickArtwork"||
+        command=="pickVideo"||command=="pickLaunchFile";
+}
+
+// UI thread only. The retained mapping cannot authorize a newer publication.
+static WorkspacePowerPermit workspaceParentActionPermit() {
+    static WorkspacePowerPermit cached;
+    if(!parentInputModeEnabled())return {};
+    if(!cached||!cached->current())
+        cached=custom_steam_library::workspacePower::capture(g_launchOptions.parentPid,g_labRoot);
+    return cached;
+}
+
+static WorkspacePowerPermit workspaceActionPermit() {
+    return parentInputModeEnabled()?workspaceParentActionPermit():
+        custom_steam_library::workspacePower::capture(g_launchOptions.parentPid,g_labRoot);
+}
+
+static void beginCommand(uint64_t id, std::string command, json arguments = json::object(), WorkspacePowerPermit actionPower = {}) {
+    if(command=="checkArtworkSearchPower"||command=="checkIdentitySearchPower"){
+        if(!actionPower||!actionPower->current())
+            postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","media-power-superseded"}});
+        else postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",true},
+            {"result",{{command=="checkIdentitySearchPower"?"identitySearchPower":"artworkSearchPower",actionPower->publicationKey()}}}});
+        return;
+    }
+    const auto mediaPower=actionPower?actionPower:(workspaceMediaCapturesPower(command,arguments)?
+        custom_steam_library::workspacePower::capture(g_launchOptions.parentPid,g_labRoot):nullptr);
     if (command == "startup") acceptWorkspaceRefreshProtocol(arguments);
     try {
         if(auto diagnostic=admitHostDataRootCommand(command)){
             postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",true},{"result",*diagnostic}});return;
         }
     } catch(const std::exception& error){postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});return;}
-    if(workspaceMediaNeedsAdmission(command)&&!mediaPower){
+    if((actionPower&&!actionPower->current())||(workspaceMediaNeedsAdmission(command)&&!mediaPower)){
         postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","media-power-superseded"}});return;
     }
     if (command == "uiError") {
@@ -11432,7 +11505,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
         try {
             postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", true},
                 {"result", startIdentitySearchRequest(arguments,[mediaPower]{return mediaPower&&mediaPower->current();},
-                    [mediaPower]{return mediaPower&&mediaPower->workerCurrent();})}});
+                    [mediaPower]{return mediaPower&&mediaPower->workerCurrent();},mediaPower?mediaPower->publicationKey():std::string{})}});
         } catch (const std::exception& error) {
             postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", false}, {"error", error.what()}});
         } catch (...) {
@@ -11452,8 +11525,8 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
         if(g_closeAfterWrites.load()){
             postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","正在完成已提交的保存和加入任务，请稍后重新打开"}});return;
         }
-        if(command=="commit"){auto [it,inserted]=g_commitWaiters.try_emplace(steamCommitRequestKey(arguments));it->second.push_back(id);if(!inserted)return;}
-        g_commandQueue.push({id,std::move(command),std::move(arguments),preflightDeadline,mediaPower});
+        if(command=="commit"){auto [it,inserted]=g_commitWaiters.try_emplace(steamCommitRequestKey(arguments,mediaPower?mediaPower->publicationKey():std::string{}));it->second.push_back(id);if(!inserted)return;}
+        g_commandQueue.push({id,std::move(command),std::move(arguments),preflightDeadline,mediaPower,bool(actionPower)});
         if(retainedWorkspaceWrite(g_commandQueue.back().command))++g_acceptedWrites;
         steamCommitProgress(g_commandQueue.back(),"queued",{},g_commandQueue.size());
         if(g_taskRunning.exchange(true))return;
@@ -11480,6 +11553,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                 auto result=std::make_unique<AsyncResult>();
                 result->steamPreflightDeadline=item.steamPreflightDeadline;
                 try{
+                    if(item.actionBound&&(!item.mediaPower||!item.mediaPower->workerCurrent()))throw std::runtime_error("media-power-superseded");
                     std::function<void()> gameRemovalCommitted;
                     if((item.command=="removeGame"||item.command=="deleteFromSteam")&&item.id&&item.arguments.contains("feedbackSequence")){
                         gameRemovalCommitted=[&item]{
@@ -11494,6 +11568,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                         item.steamPreflightDeadline ? &result->steamReadWitness : nullptr,gameRemovalCommitted,
                         [power=item.mediaPower]{return power&&power->current();},item.mediaPower?item.mediaPower->publicationKey():std::string{},
                         [power=item.mediaPower]{return power&&power->workerCurrent();})}};
+                    if(item.actionBound&&workspacePowerPicker(item.command))result->pickerPower=item.mediaPower;
                     result->refreshWatchers=item.command=="startup"||item.command=="setEnabled"||
                         ((item.command=="addRoot"||item.command=="removeRoot")&&
                          jsonBoolOr(result->message["result"].at("scanRootChange"),"changed",false));
@@ -11509,7 +11584,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                 }
                 if(item.command=="commit"){
                     std::vector<uint64_t> waiters;
-                    {std::lock_guard<std::mutex> queueLock(g_commandQueueMutex);const auto key=steamCommitRequestKey(item.arguments);waiters=std::move(g_commitWaiters.at(key));g_commitWaiters.erase(key);}
+                    {std::lock_guard<std::mutex> queueLock(g_commandQueueMutex);const auto key=steamCommitRequestKey(item.arguments,item.mediaPower?item.mediaPower->publicationKey():std::string{});waiters=std::move(g_commitWaiters.at(key));g_commitWaiters.erase(key);}
                     for(const auto waiter:waiters)if(waiter!=item.id){auto reply=std::make_unique<AsyncResult>();reply->message=result->message;reply->message["id"]=waiter;enqueueWorkspaceResult(std::move(reply));}
                 }
                 if(retainedWorkspaceWrite(item.command))--g_acceptedWrites;
@@ -11524,7 +11599,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
             if(retainedWorkspaceWrite(item.command))--g_acceptedWrites;
             steamCommitProgress(item,"failed",error.what());
             auto waiters=std::vector<uint64_t>{item.id};
-            if(item.command=="commit"){const auto key=steamCommitRequestKey(item.arguments);waiters=std::move(g_commitWaiters.at(key));g_commitWaiters.erase(key);}
+            if(item.command=="commit"){const auto key=steamCommitRequestKey(item.arguments,item.mediaPower?item.mediaPower->publicationKey():std::string{});waiters=std::move(g_commitWaiters.at(key));g_commitWaiters.erase(key);}
             for(const auto waiter:waiters)postWebMessageNoThrow({{"kind","response"},{"id",waiter},{"ok",false},{"error",error.what()}});g_commandQueue.pop();
         }
         g_taskRunning=false;
@@ -11625,11 +11700,17 @@ static VOID CALLBACK networkChanged(PVOID context, PMIB_IPINTERFACE_ROW row, MIB
     } catch (...) {}
 }
 
-static void dispatchWorkspaceAction(const wchar_t* action) {
+static void dispatchWorkspaceAction(const wchar_t* action, const WorkspacePowerPermit& power = {}) {
     if (!g_webview || !action || !*action) return;
     std::wstring script = L"window.dispatchEvent(new CustomEvent('workspace-action',{detail:'";
     script += action;
     script += L"'}))";
+    if(power){
+        const auto& key=power->publicationKey();
+        script=L"(()=>{const e=new CustomEvent('workspace-action',{detail:'"+std::wstring(action)+
+            L"'});e.ymccPower='"+std::wstring(key.begin(),key.end())+L"';window.dispatchEvent(e);})()";
+        if(!power->current())return;
+    }
     g_webview->ExecuteScript(script.c_str(), nullptr);
 }
 
@@ -11879,23 +11960,27 @@ static bool admitGameRemovalFeedback(const AsyncResult& result) {
     return true;
 }
 
-static void dispatchWorkspaceFeedback(HWND window,HWND parent,const ymcc::libraryfeedback::Request& request) {
+static void dispatchWorkspaceFeedback(HWND window,HWND parent,const ymcc::libraryfeedback::Request& request,
+                                      const WorkspacePowerPermit& power) {
     using namespace ymcc::libraryfeedback;
     const auto actionName=name(request.action);
     const auto document=g_libraryFeedbackDocument;
     if(!g_webview||actionName.empty()||!libraryFeedbackCurrent(window))return;
     if(!document||document!=g_webviewExpectedNavigationId.load()){
-        dispatchWorkspaceAction(actionName.data());
+        dispatchWorkspaceAction(actionName.data(),power);
         return;
     }
     const auto binding=g_webviewBindingEpoch.load(), focus=g_libraryFeedbackFocusEpoch, start=GetTickCount64();
     std::wstring script=L"(()=>{const e=new CustomEvent('workspace-action',{detail:'";
     script+=actionName;
-    script+=L"'});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;})()";
+    const auto& key=power->publicationKey();
+    script+=L"'});e.ymccPower='"+std::wstring(key.begin(),key.end())+
+        L"';e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;})()";
+    if(!power->current())return;
     g_webview->ExecuteScript(script.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
         [=](HRESULT status,LPCWSTR value)->HRESULT {
             if(FAILED(status)||!value||value[0]<L'1'||value[0]>L'5'||value[1]||GetTickCount64()-start>lifetimeMs||
-                binding!=g_webviewBindingEpoch.load()||document!=g_libraryFeedbackDocument||
+                !power->current()||binding!=g_webviewBindingEpoch.load()||document!=g_libraryFeedbackDocument||
                 document!=g_webviewExpectedNavigationId.load()||focus!=g_libraryFeedbackFocusEpoch||!libraryFeedbackCurrent(window))return S_OK;
             const auto result=static_cast<Result>(value[0]-L'0');
             if(cue(request.action,result).empty())return S_OK;
@@ -12495,8 +12580,13 @@ static bool writeUpdateHealthMarker(const char* phase, const std::string& failur
 }
 
 static void reportUpdateHealthFailure(const wchar_t* message, const char* kind = "update-health-failed");
-static void initializeWebView();
+static void initializeWebView(WorkspacePowerPermit startup = {});
 static void navigateWorkspaceDocument();
+static bool workspaceStartupCurrent(const WorkspacePowerPermit& startup) noexcept;
+static HRESULT retireWorkspaceStartup(const char* reason = "workspace-launch-power-superseded");
+static WorkspacePowerPermit g_pendingWorkspaceStartup;
+static ULONGLONG g_workspaceStartupDeadline = 0;
+static bool g_workspaceStartupRetiring = false;
 static void recoverWorkspaceWebView(COREWEBVIEW2_PROCESS_FAILED_KIND kind, int exitCode);
 
 static void setHostExitReason(std::string_view kind, std::string_view detail = {}) noexcept {
@@ -12574,6 +12664,8 @@ static void handleWorkspaceNavigationCompleted(
         CoTaskMemFree(sourceRaw);
     }
     if (!isWorkspaceUiSource(source)) return;
+    const auto startup = g_pendingWorkspaceStartup;
+    if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
 
     if (!success) {
         if (status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return;
@@ -12589,6 +12681,16 @@ static void handleWorkspaceNavigationCompleted(
         return;
     }
 
+    if (startup) {
+        if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
+        ShowWindow(g_window, SW_MAXIMIZE);
+        UpdateWindow(g_window);
+        if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
+        focusWorkspaceWindow();
+        KillTimer(g_window, WORKSPACE_STARTUP_TIMER);
+        RemovePropW(g_window, kStartupPendingProperty);
+        g_pendingWorkspaceStartup.reset();
+    }
     g_webviewMainDocumentReady = true;
     g_libraryFeedbackDocument = navigationId;
     g_libraryPlaybackFeedbackTicket = {};
@@ -12661,16 +12763,31 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
         Callback<ICoreWebView2WebMessageReceivedEventHandler>(
             [binding](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                 if(binding!=g_webviewBindingEpoch.load()||!isWorkspaceWebMessageSource(args))return S_OK;
+                if (!workspaceStartupCurrent(g_pendingWorkspaceStartup)) return retireWorkspaceStartup();
                 LPWSTR raw = nullptr;
                 if (FAILED(args->get_WebMessageAsJson(&raw)) || !raw) return S_OK;
                 const std::wstring text(raw);
                 CoTaskMemFree(raw);
+                if (!workspaceStartupCurrent(g_pendingWorkspaceStartup)) return retireWorkspaceStartup();
                 uint64_t id=0;
                 try {
                     const auto request = json::parse(toUtf8(text));
                     const auto command = request.value("command", std::string{});
                     auto arguments = request.value("arguments", json::object());
                     const auto browserId=request.value("id",uint64_t{0});
+                    WorkspacePowerPermit actionPower;
+                    const auto stamp=request.find("actionPower");
+                    if(stamp!=request.end()||workspacePowerPicker(command)){
+                        actionPower=workspaceActionPermit();
+                        if(!actionPower||!actionPower->current()||
+                           (stamp!=request.end()&&(!stamp->is_string()||*stamp!=actionPower->publicationKey()))){
+                            if(browserId){
+                                id=registerWorkspaceReply(browserId);
+                                postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","media-power-superseded"}});
+                            }
+                            return S_OK;
+                        }
+                    }
                     if(!browserId&&command=="libraryManagementFeedback"){
                         handleLibraryLocalFeedback(binding,ymcc::libraryfeedback::Action::ManagementPage);
                         return S_OK;
@@ -12707,7 +12824,7 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     if(command=="pickLaunchFile")beginLibraryLaunchPicker(id,binding,jsonBoolOr(arguments,"keyFeedback",false));
                     if(command=="addRoot"||command=="addGame")armLibraryPathWrite(id,binding,command=="addRoot",arguments);
                     if(command=="removeGame"||command=="deleteFromSteam")bindGameRemovalFeedback(id,binding,arguments);
-                    beginCommand(id, command, std::move(arguments));
+                    beginCommand(id, command, std::move(arguments), std::move(actionPower));
                 } catch (const std::exception& error) {
                     if(id)postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});
                     else postWebMessageNoThrow({{"kind", "event"}, {"event", "host-error"}, {"error", error.what()}});
@@ -12764,19 +12881,41 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
     return true;
 }
 
-static HRESULT onWorkspaceControllerCreated(HRESULT controllerResult, ICoreWebView2Controller* controller) {
+static bool workspaceStartupCurrent(const WorkspacePowerPermit& startup) noexcept {
+    return !startup || (!g_workspaceStartupRetiring && !g_shuttingDown.load() && g_window &&
+        GetTickCount64() < g_workspaceStartupDeadline && startup->current());
+}
+
+static HRESULT retireWorkspaceStartup(const char* reason) {
+    if (g_workspaceStartupRetiring) return S_OK;
+    g_workspaceStartupRetiring = true;
+    g_webviewInitializeBusy = false;
+    setHostExitReason(reason);
+    if (g_window) PostMessageW(g_window, WM_CLOSE, 0, 0);
+    return S_OK;
+}
+
+static HRESULT onWorkspaceControllerCreated(HRESULT controllerResult, ICoreWebView2Controller* controller,
+                                             const WorkspacePowerPermit& startup) {
+    if (!workspaceStartupCurrent(startup)) {
+        if (controller) controller->Close();
+        return retireWorkspaceStartup();
+    }
     if (FAILED(controllerResult) || !controller) {
         g_webviewInitializeBusy = false;
         reportUpdateHealthFailure(L"WebView2 窗口初始化失败，无法打开 Custom Steam Library。", "webview-controller-failed");
         return controllerResult;
     }
-    if (!bindWorkspaceWebView(controller)) {
+    const bool bound = bindWorkspaceWebView(controller);
+    if (!workspaceStartupCurrent(startup)) return retireWorkspaceStartup();
+    if (!bound) {
         g_webviewInitializeBusy = false;
         reportUpdateHealthFailure(L"WebView2 窗口初始化失败，无法打开 Custom Steam Library。", "webview-controller-failed");
         return E_FAIL;
     }
     g_webviewInitializeBusy = false;
     navigateWorkspaceDocument();
+    if (!workspaceStartupCurrent(startup)) return retireWorkspaceStartup();
     return S_OK;
 }
 
@@ -12790,6 +12929,8 @@ static bool workspaceWebViewFailureNeedsRecovery(COREWEBVIEW2_PROCESS_FAILED_KIN
 
 static void recoverWorkspaceWebView(COREWEBVIEW2_PROCESS_FAILED_KIND kind, int exitCode) {
     if (g_shuttingDown.load() || !g_window || !IsWindow(g_window)) return;
+    const auto startup = g_pendingWorkspaceStartup;
+    if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
     const auto detail = std::string("kind=") + std::to_string(static_cast<int>(kind)) + " exitCode=" + std::to_string(exitCode);
     if (!workspaceWebViewFailureNeedsRecovery(kind)) {
         writeHostWarningRecord("webview-resource-process-warning", static_cast<DWORD>(exitCode), detail);
@@ -12819,7 +12960,7 @@ static void recoverWorkspaceWebView(COREWEBVIEW2_PROCESS_FAILED_KIND kind, int e
     g_webview.Reset();
     if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) g_webviewEnvironment.Reset();
     g_webviewInitializeBusy = false;
-    initializeWebView();
+    initializeWebView(startup);
 }
 
 static void reportUpdateHealthFailure(const wchar_t* message, const char* kind) {
@@ -12832,7 +12973,8 @@ static void reportUpdateHealthFailure(const wchar_t* message, const char* kind) 
     if (g_window && IsWindow(g_window)) PostMessageW(g_window, WM_CLOSE, 0, 0);
 }
 
-static void initializeWebView() {
+static void initializeWebView(WorkspacePowerPermit startup) {
+    if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
     const auto userData = hostBrowserDataRoot(g_dataRoot);
     std::error_code error;
     if (!fs::is_directory(custom_steam_library::workspaceUiPath(g_labRoot), error)) {
@@ -12846,13 +12988,14 @@ static void initializeWebView() {
         return;
     }
     if (g_webviewInitializeBusy.exchange(true)) return;
+    if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
 
     if (g_webviewEnvironment) {
         const HRESULT controllerCreation = g_webviewEnvironment->CreateCoreWebView2Controller(
             g_window,
             Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                [](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
-                    return onWorkspaceControllerCreated(controllerResult, controller);
+                [startup](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
+                    return onWorkspaceControllerCreated(controllerResult, controller, startup);
                 }).Get());
         if (FAILED(controllerCreation)) {
             g_webviewInitializeBusy = false;
@@ -12864,20 +13007,27 @@ static void initializeWebView() {
     const HRESULT environmentCreation = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, userData.c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [](HRESULT environmentResult, ICoreWebView2Environment* environment) -> HRESULT {
+            [startup](HRESULT environmentResult, ICoreWebView2Environment* environment) -> HRESULT {
+                if (!workspaceStartupCurrent(startup)) return retireWorkspaceStartup();
                 if (FAILED(environmentResult) || !environment) {
                     g_webviewInitializeBusy = false;
                     reportUpdateHealthFailure(L"未检测到可用的 WebView2 Runtime，无法打开 Custom Steam Library。", "webview-runtime-missing");
                     return environmentResult;
                 }
                 g_webviewEnvironment = environment;
-                        ymcc::processEfficiency::attachWebViewEfficiency(environment);
-                return environment->CreateCoreWebView2Controller(
+                ymcc::processEfficiency::attachWebViewEfficiency(environment);
+                if (!workspaceStartupCurrent(startup)) return retireWorkspaceStartup();
+                const auto submitted = environment->CreateCoreWebView2Controller(
                     g_window,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
-                            return onWorkspaceControllerCreated(controllerResult, controller);
+                        [startup](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
+                            return onWorkspaceControllerCreated(controllerResult, controller, startup);
                         }).Get());
+                if (FAILED(submitted)) {
+                    g_webviewInitializeBusy = false;
+                    reportUpdateHealthFailure(L"WebView2 窗口初始化失败，无法打开 Custom Steam Library。", "webview-controller-failed");
+                }
+                return submitted;
             }).Get());
     if (FAILED(environmentCreation)) {
         g_webviewInitializeBusy = false;
@@ -12925,23 +13075,15 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             GetWindowThreadProcessId(reinterpret_cast<HWND>(wParam), &senderPid);
             if (senderPid != g_launchOptions.parentPid) return FALSE;
             const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
-            if(data&&data->dwData==ymcc::libraryfeedback::requestTag){
-                ymcc::libraryfeedback::Request request;
-                if(data->cbData!=sizeof(request)||!data->lpData)return FALSE;
-                std::memcpy(&request,data->lpData,sizeof(request));
-                if(!request.id||request.reserved||ymcc::libraryfeedback::name(request.action).empty()||!current())return FALSE;
-                dispatchWorkspaceFeedback(window,reinterpret_cast<HWND>(wParam),request);
-                return TRUE;
-            }
-            if (!data || data->dwData != 0x594D4343 || !data->lpData ||
-                data->cbData < sizeof(wchar_t) || data->cbData % sizeof(wchar_t) != 0) return FALSE;
-            const auto count = data->cbData / sizeof(wchar_t);
-            if (count > 64) return FALSE;
-            const auto* raw = static_cast<const wchar_t*>(data->lpData);
-            if (raw[count - 1] != L'\0') return FALSE;
-            const std::wstring action(raw, count - 1);
-            if (!isParentSemanticAction(action)||!current()) return FALSE;
-            dispatchWorkspaceAction(action.c_str());
+            ymcc::libraryfeedback::SemanticRequest request;
+            if(!data||data->dwData!=ymcc::libraryfeedback::semanticTag||
+               data->cbData!=sizeof(request)||!data->lpData)return FALSE;
+            std::memcpy(&request,data->lpData,sizeof(request));
+            if(!ymcc::libraryfeedback::validSemanticRequest(request))return FALSE;
+            const auto power=workspaceParentActionPermit();
+            if(!power||!current()||!power->matches(request.power,request.boundary))return FALSE;
+            if(request.input.id)dispatchWorkspaceFeedback(window,reinterpret_cast<HWND>(wParam),request.input,power);
+            else dispatchWorkspaceAction(ymcc::libraryfeedback::name(request.input.action).data(),power);
             return TRUE;
         }
         case WM_WORKSPACE_TITLEBAR_ACTION:
@@ -12980,6 +13122,11 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             if (g_controller) g_controller->put_IsVisible(wParam && !IsIconic(window));
             break;
         case WM_TIMER:
+            if (wParam == WORKSPACE_STARTUP_TIMER) {
+                KillTimer(window, WORKSPACE_STARTUP_TIMER);
+                if (g_pendingWorkspaceStartup) retireWorkspaceStartup("workspace-launch-timeout");
+                return 0;
+            }
             if (wParam == DIRECTORY_DEBOUNCE_TIMER) {
                 KillTimer(window, DIRECTORY_DEBOUNCE_TIMER);
                 if (!kAutomaticLibraryMaintenanceEnabled) {
@@ -13017,6 +13164,9 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
                     else if (result->steamReadWitness && !result->steamReadWitness->current())
                         postWebMessageNoThrow({{"kind","response"},{"id",result->message.at("id")},{"ok",false},
                             {"error","电源状态已变化，请重新检测 Steam 状态。"}});
+                    else if(result->pickerPower&&!result->pickerPower->current())
+                        postWebMessageNoThrow({{"kind","response"},{"id",result->message.at("id")},{"ok",false},
+                            {"error","media-power-superseded"}});
                     else {
                         if (result->steamReadWitness && result->message.value("ok", false)) {
                             const auto now = GetTickCount64();
@@ -13028,9 +13178,13 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
                                 result->message["steamPreflightDelivery"] = toUtf8(token);
                             }
                         }
+                        if(result->pickerPower)
+                            result->message.at("result")["pickerPower"]=result->pickerPower->publicationKey();
                         annotateLibraryPathWriteReply(result->message);
                         annotateLibraryLaunchPickerReply(result->message);
-                        postWebMessageNoThrow(result->message);
+                        settleIdentitySearchDelivery(*result);
+                        settleArtworkSearchDelivery(*result);
+                        if(!result->message.is_null())postWebMessageNoThrow(result->message);
                     }
                 }
             } catch (const std::exception& error) {
@@ -13075,14 +13229,14 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
                 ShowWindow(window,SW_HIDE);
                 if(g_controller)g_controller->put_IsVisible(FALSE);
                 ymcc::media::downloads::notifyOwner(g_dataRoot);
-                restoreParentWindow();
+                if (!g_pendingWorkspaceStartup) restoreParentWindow();
                 return 0;
             }
             stopWorkspaceResultPosting(window);
             writeHostExitRecord();
             {std::lock_guard lock(g_networkWakeMutex);g_networkWakePending={};g_networkWakeNotification={};}
             requestTaskCancellation();
-            restoreParentWindow();
+            if (!g_pendingWorkspaceStartup) restoreParentWindow();
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
@@ -13093,6 +13247,9 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             closeWorkerProcessJob();
             RemovePropW(window, kInputOwnerProperty);
             RemovePropW(window, kParentPidProperty);
+            RemovePropW(window, kStartupPendingProperty);
+            g_pendingWorkspaceStartup.reset();
+            KillTimer(window, WORKSPACE_STARTUP_TIMER);
             RemovePropW(window,ymcc::libraryfeedback::capability);
             ymcc::keyfeedback::publishWindowEpoch(window,0);
             KillTimer(window, DIRECTORY_DEBOUNCE_TIMER);
@@ -13133,6 +13290,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         reportUpdateHealthFailure(L"手柄输入所有者参数无效。独立运行请使用 --input-owner=host；YeManCC 接入必须同时提供协议版本和父进程 PID。", "launch-options-invalid");
         return 6;
     }
+    WorkspacePowerPermit startupPower;
+    if (parentInputModeEnabled() && !g_updateHealthOnly) {
+        startupPower = custom_steam_library::workspacePower::capture(g_launchOptions.parentPid, mediaAppRoot);
+        if (!startupPower || !startupPower->matchesLaunchScope(toUtf8(g_launchOptions.launchPowerScope))) {
+            setHostExitReason("workspace-launch-power-superseded", "parent power scope is unavailable or no longer matches");
+            return 9;
+        }
+    }
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, g_updateHealthOnly ? nullptr : L"Local\\YeManSteamLibraryWorkspace");
     if (!singleInstance) {
         reportUpdateHealthFailure(L"无法创建 Custom Steam Library 单实例互斥体。", "single-instance-failed");
@@ -13143,9 +13308,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         const bool compatible = existing && (parentInputModeEnabled()
             ? (windowUsesParentInput(existing) && windowParentPid(existing) == g_launchOptions.parentPid)
             : !windowUsesParentInput(existing));
-        if (compatible && !g_updateHealthOnly) {
+        const bool admitted = !startupPower || startupPower->current();
+        if (admitted && compatible && !g_updateHealthOnly && !GetPropW(existing, kStartupPendingProperty)) {
             ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
-            SetForegroundWindow(existing);
+            if (!startupPower || startupPower->current()) SetForegroundWindow(existing);
         }
         CloseHandle(singleInstance);
         // A second invocation with a different input owner must not activate
@@ -13157,7 +13323,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 : L"Custom Steam Library 已有不兼容的实例正在运行。",
                 "single-instance-conflict");
         }
-        return compatible ? 0 : 7;
+        return !admitted ? 9 : compatible ? 0 : 7;
     }
 
     ymcc::powerSource::channel::Host powerSourceChannel;
@@ -13277,6 +13443,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CoUninitialize();
         return 3;
     }
+    if (startupPower) {
+        g_pendingWorkspaceStartup = startupPower;
+        g_workspaceStartupDeadline = GetTickCount64() + WORKSPACE_STARTUP_TIMEOUT_MS;
+        if (!SetPropW(g_window, kStartupPendingProperty, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1))) ||
+            !SetTimer(g_window, WORKSPACE_STARTUP_TIMER, WORKSPACE_STARTUP_TIMEOUT_MS, nullptr)) {
+            DestroyWindow(g_window);
+            CloseHandle(singleInstance);
+            CoUninitialize();
+            return 9;
+        }
+    }
     SetPropW(g_window, kInputOwnerProperty,
         reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(parentInputModeEnabled()
             ? kParentInputOwnerMarker : kHostInputOwnerMarker)));
@@ -13289,7 +13466,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     registerTitlebarClasses(instance);
     createTitlebar(instance);
     applyWindowChrome();
-    if (!g_updateHealthOnly) {
+    if (!g_updateHealthOnly && !startupPower) {
         Gdiplus::GdiplusStartupInput splashGdiplusInput;
         if (Gdiplus::GdiplusStartup(&g_splashGdiplusToken,
                                     &splashGdiplusInput, nullptr) != Gdiplus::Ok) {
@@ -13297,12 +13474,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         if (g_splashGdiplusToken) showSplash(instance);
     }
-    // Show the real host immediately. The spinner is a non-activating overlay
-    // above it, so a delayed/missed WebView2 event cannot leave an invisible
-    // window or an empty desktop behind the startup animation.
-    ShowWindow(g_window, g_updateHealthOnly ? SW_HIDE : SW_MAXIMIZE);
-    if (!g_updateHealthOnly) UpdateWindow(g_window);
-    if (!g_updateHealthOnly) focusWorkspaceWindow();
+    // Standalone keeps the immediate shell and spinner. Parent-owned launch
+    // stays hidden until the original admission reaches its first document.
+    if (!startupPower) {
+        ShowWindow(g_window, g_updateHealthOnly ? SW_HIDE : SW_MAXIMIZE);
+        if (!g_updateHealthOnly) UpdateWindow(g_window);
+        if (!g_updateHealthOnly) focusWorkspaceWindow();
+    }
     if (g_splash) {
         SetWindowPos(g_splash, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -13311,7 +13489,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // second XInput poller. Standalone mode keeps the existing host-owned path.
     syncWorkspaceGamepadTimer();
     if (kAutomaticLibraryMaintenanceEnabled && !g_updateHealthOnly) NotifyIpInterfaceChange(AF_UNSPEC, networkChanged, g_window, FALSE, &g_networkNotification);
-    initializeWebView();
+    initializeWebView(std::move(startupPower));
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

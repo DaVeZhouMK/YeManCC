@@ -10,7 +10,10 @@ inline constexpr std::uint64_t missingGraceMs = 5000;
 // timestamp, the existing 1Hz collector, and the existing 1Hz HUD transport.
 // A 3s producer therefore has 6s, not 5s. The original observation anchors it;
 // repeated reads never renew it, and even slower producers cannot exceed 6s.
-inline std::uint64_t hardwareLifetimeMs(std::uint64_t period) { return (std::max)(missingGraceMs,(std::min)(6000ULL,(std::min)(period,60000ULL)+3000ULL)); }
+// Serialize the effective period, not an out-of-range raw producer value.
+// The lifetime already uses this 60s ceiling; canonicalizing preserves it.
+inline constexpr std::uint64_t boundedHardwarePeriodMs(std::uint64_t period) { return (std::min)(period,60000ULL); }
+inline std::uint64_t hardwareLifetimeMs(std::uint64_t period) { return (std::max)(missingGraceMs,(std::min)(6000ULL,boundedHardwarePeriodMs(period)+3000ULL)); }
 inline bool valid(double ms) { return std::isfinite(ms) && ms > 0 && ms <= 10000; }
 // Bounded history of genuine observations. Retention never creates a sample or
 // advances its measurement timestamp. A process change is an immediate reset.

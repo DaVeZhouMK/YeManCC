@@ -20,7 +20,17 @@ const functions = [...declarations.map(s => s.getText(source)), ...include.map(n
   return node.getText(source).replace(/^export /, '');
 })].join('\n');
 const folder = '野蛮优化整合系统';
-const js = ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const fixedBindings = ['DESKTOP_MODE_BOOT_TASK', 'MEMORY_CLEANUP_BOOT_TASK', 'BOOT_RTSS_TASK', 'isRtssBootTaskName'];
+const productionBinding = name => source.statements.find(s =>
+  ts.isVariableStatement(s) ? s.declarationList.declarations.some(d => d.name.getText(source) === name) :
+  ts.isFunctionDeclaration(s) && s.name?.text === name);
+const fixedTaskSource = [...fixedBindings, 'systemLogonTaskKind'].map(name => {
+  const node = productionBinding(name);
+  if (!process.env.YMCC_STARTUP_TOOLS_BRIDGE_SOURCE) assert.ok(node, `production binding: ${name}`);
+  return node?.getText(source).replace(/^export /, '') ?? '';
+}).join('\n');
+const taskLiteral = name => productionBinding(name)?.declarationList.declarations.find(d => d.name.getText(source) === name)?.initializer?.text;
+const js = ts.transpileModule(`${fixedTaskSource}\n${functions}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const ready={known:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8,admissionRevision:1};
 const admission={expectedPowerGeneration:4,expectedPowerSuspendSerial:7,expectedPowerNotificationSequence:11};
 const scopedAdmission = revision => ({ ...admission, expectedPowerPublicationRevision: revision });
@@ -30,6 +40,18 @@ let response, calls = [], state=ready, native=ready, deleted=0, created=[], onDe
 let savedBootControlCenter=false, failPreference=false, omitControlCenterTemplate=false;
 let settingsGeneration=1, onTaskLookup, onPowerRead, onPreferenceRead, onToolDispatch;
 const definitions = new Set();
+const memoryTask = taskLiteral('MEMORY_CLEANUP_BOOT_TASK');
+const energyTask = '节能-能源之星';
+const fixedPath = name => `\\${folder}\\${name}`;
+const pathsFor = name => name === controlCenter ? [controlCenterPath] :
+  name === memoryTask || name === energyTask ? [fixedPath(name), name] : ['canonical','legacy'];
+const ownerCalls = [];
+let onDefinitionRead;
+const ownerAbsent = async (owner, power) => {
+  power.check();
+  ownerCalls.push([owner, power.publicationRevision]);
+  return 0; // The dedicated owner reports no matching task; never call the actual scheduler.
+};
 const shell = {
   async run(...args) {
     calls.push(args);
@@ -39,11 +61,16 @@ const shell = {
   async execute(...args) { calls.push(args); return response; },
 };
 const ports={shell,TASK_FOLDER:folder,PC_DIR:'fixture',TASKS:tasks,BOOT_CONTROL_CENTER_TASK:controlCenter,
-  SCHEME_DEPENDENT_TASKS:new Set(),taskPathCandidates:name=>name===controlCenter?[controlCenterPath]:['canonical','legacy'],taskDefinedAtPath:async path=>definitions.has(path),
+  SCHEME_DEPENDENT_TASKS:new Set(),taskPathCandidates:pathsFor,
+  taskDefinedAtPath:async (path, power)=>{ power?.check(); onDefinitionRead?.(path); return definitions.has(path); },
+  retireLegacyGamingTask:(_, power)=>ownerAbsent('legacy-xbox', power),
+  queueRtssBootTaskWrite:async run=>run(), removeOwnedRtssBootTasks:power=>ownerAbsent('rtss', power),
+  toggleBootRtss:async()=>{ throw new Error('unexpected RTSS toggle'); },
+  readBootMirrorState:async power=>{power?.check();return definitions.has(controlCenterPath);},
   getSettingsGeneration:()=>settingsGeneration,assertSettingsGeneration:g=>{if(g!==settingsGeneration)throw Error('settings generation retired');},bootMirrorExists:async()=>definitions.has(controlCenterPath),
   readSettingsSection:async()=>{onPreferenceRead?.();return {bootControlCenter:savedBootControlCenter};},
   updateSettings:async (apply,_,{check})=>{check();if(failPreference)throw Error('fixture preference write rejected');const settings={startupDesired:{}};apply(settings);savedBootControlCenter=settings.startupDesired.bootControlCenter;},
-  taskExists:async()=>{onTaskLookup?.();return definitions.size>0;},
+  taskExists:async(name,power)=>{power?.check();onTaskLookup?.();return pathsFor(name).some(path=>definitions.has(path));},
   fs:{readDir:async()=>[...tasks.filter(t=>!omitControlCenterTemplate||t.name!==controlCenter).map(t=>({isFile:true,name:t.xml})),{isFile:true,name:'unlisted.xml'}]},
   createTask:async(name,scope,options)=>{options.check();assert.deepEqual(scope,[4,7,11]);assert.equal(!!options.replaceExisting,replaceExisting);created.push(name);if(name===controlCenter)definitions.add(controlCenterPath);onCreate?.();return true;},
   getSharedPowerLifecycle:()=>state,isSharedPowerLifecycleAdmitted:s=>s?.known===true,
@@ -195,17 +222,18 @@ const acceptCount = async (stdout, count) => {
 await acceptCount('[]\r\n', 0);
 await acceptCount('["one","中文","ONE"]\r\n', 2);
 const [program, args] = calls[0];
+const listWire = [program, args, 10000, undefined, scopedAdmission(8)];
 assert.equal(program, 'powershell.exe');
 assert.deepEqual(args.slice(0, -1), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command']);
-assert.deepEqual(calls.splice(0), [[program, args], [program, args], ...['one','中文'].map(name=>['schtasks',['/Delete','/TN',`\\${folder}\\${name}`,'/F'],10000,undefined,scopedAdmission(8)])]);
+assert.deepEqual(calls.splice(0), [listWire, listWire, ...['one','中文'].map(name=>['schtasks',['/Delete','/TN',`\\${folder}\\${name}`,'/F'],10000,undefined,scopedAdmission(8)])]);
 for (const stdout of ['', '-1', '2\n3', '["*"]', '["../foo"]', '[""]', '[17]']) {
   response = { exitCode: 0, stdout, stderr: '' };
   await assert.rejects(bridge.deleteAllYemanTasks(), /未确认任务清单/);
-  assert.deepEqual(calls.splice(0), [[program, args]]);
+  assert.deepEqual(calls.splice(0), [listWire]);
 }
 response = { exitCode: 1, stdout: '2', stderr: 'delete-failed' };
 await assert.rejects(bridge.deleteAllYemanTasks(), /delete-failed/);
-assert.deepEqual(calls.splice(0), [[program, args]]);
+assert.deepEqual(calls.splice(0), [listWire]);
 
 response={exitCode:0,stdout:'["one","two"]'};
 native={...ready,known:false};deleted=0;
@@ -232,11 +260,11 @@ abort.abort();await waitingAbort;assert.equal(starts,1);assert.equal(releases,2)
 
 const createSource = source.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'createTask');
 assert.ok(createSource);
-const createJs = ts.transpileModule(createSource.getText(source).replace(/^export /, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const createJs = ts.transpileModule(`${fixedTaskSource}\n${createSource.getText(source).replace(/^export /, '')}`,  { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const createCalls = [];
 let onCreateReadback;
 const createPorts = {
-  PC_DIR: 'fixture', getTaskDef: () => tasks[0], join: (...parts) => parts.join('/'),
+  PC_DIR: 'fixture', BOOT_CONTROL_CENTER_TASK: controlCenter, getTaskDef: () => tasks[0], join: (...parts) => parts.join('/'),
   fs: { async exists() { return true; } }, taskPath: name => `\\${folder}\\${name}`,
   taskShellAdmission: bridge.taskShellAdmission, taskExistsAtPath: async () => { onCreateReadback?.(); return true; },
   shell: { async run(...args) { createCalls.push(args); return { exitCode: 0 }; } },
@@ -262,6 +290,35 @@ onCreateReadback = undefined;
 const newCreate = bridge.bindScheduledTaskPower(bridge.captureTaskBatchPower());
 assert.equal(await createTask('one', newCreate.powerScope, newCreate), true);
 assert.deepEqual(createCalls.at(-1), ['schtasks',wire,10000,undefined,scopedAdmission(9)]);
+if (memoryTask) {
+  state = native = ready;
+  const rtss = taskLiteral('BOOT_RTSS_TASK');
+  const memoryPath = fixedPath(memoryTask), energyPath = fixedPath(energyTask);
+  definitions.add(memoryPath);
+  definitions.add(energyPath);
+  ownerCalls.length = 0;
+  calls.length = 0;
+  const checkedPaths = [];
+  onDefinitionRead = path => checkedPaths.push(path);
+  await acceptCount(JSON.stringify([memoryTask, energyTask, rtss, 'Xbox大屏游戏模式']), 2);
+  assert.deepEqual(calls.splice(0), [listWire, ...[memoryPath, energyPath].map(path =>
+    ['schtasks', ['/Delete','/TN',path,'/F'], 10000, undefined, scopedAdmission(8)])]);
+  assert.deepEqual(ownerCalls, [['legacy-xbox',8],['rtss',8]], 'dedicated targets must not use generic deletion');
+  assert.deepEqual(checkedPaths, [memoryPath,memoryPath,memoryTask,memoryPath,memoryTask,
+    energyPath,energyPath,energyTask,energyPath,energyTask,controlCenterPath,controlCenterPath],
+    'fixed definitions must be rechecked before deletion and read back; boot-mirror OFF also settles');
+  definitions.add(memoryPath);
+  let memoryReads = 0;
+  onDefinitionRead = path => {
+    if (path === memoryPath && ++memoryReads === 2) throw Error('fixture definition changed to foreign');
+  };
+  response = {exitCode:0, stdout:JSON.stringify([memoryTask])};
+  await assert.rejects(bridge.deleteAllYemanTasks(), /fixture definition changed to foreign/);
+  assert.deepEqual(calls.splice(0), [listWire]);
+  assert.equal(definitions.has(memoryPath), true);
+  onDefinitionRead = undefined;
+  console.log('PASS fixed login task port: exact deletion wires, dedicated owner routing, foreign recheck');
+}
 if (process.argv.includes('--bridge-only')) {
   console.log('PASS startup tool bridge: scoped registration, deletion and restore, revocation, first admission and cancellation');
   if (scopedTools) console.log('PASS both scoped launch targets: exact scope and revision, no dispatch without permission, no stale receipt or replay');

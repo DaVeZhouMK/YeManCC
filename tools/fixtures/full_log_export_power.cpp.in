@@ -1,0 +1,49 @@
+#include <windows.h>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+struct Timing {
+    struct { bool attempted = false, accepted = true; } inputClose;
+    struct { DWORD openError = ERROR_SUCCESS; } firstTemporarySharingCheck;
+    DWORD firstPromotionSharingError = ERROR_SUCCESS, secondPromotionSharingError = ERROR_SUCCESS;
+    ULONGLONG promotionSharingWaitMs = 0, secondPromotionSharingWaitMs = 0;
+};
+static unsigned moves, sleeps, retireAtSleep, failMoves;
+static bool live, retireOnCommit;
+static void pause(DWORD) { if (++sleeps == retireAtSleep) live = false; }
+static BOOL moveCandidate(LPCWSTR, LPCWSTR, DWORD flags) {
+    if (flags != MOVEFILE_WRITE_THROUGH) throw std::runtime_error("replace policy changed");
+    if (++moves <= failMoves) { SetLastError(ERROR_SHARING_VIOLATION); return FALSE; }
+    if (retireOnCommit) live = false;
+    return TRUE;
+}
+#define Sleep pause
+#define MoveFileExW moveCandidate
+static DWORD run() {
+    Timing timing;
+    const unsigned attempt = 1;
+    const bool outputReleased = true;
+    const auto retired = [] { return !live; };
+    const std::wstring tempPath = L"unused-temp", finalPath = L"unused-final";
+@PROMOTION@
+    if (promotionAccepted != (promotionError == ERROR_SUCCESS)) throw std::runtime_error("inconsistent promotion receipt");
+    return promotionError;
+}
+#undef MoveFileExW
+#undef Sleep
+
+int main() {
+    const auto check = [](const char* name, bool admitted, unsigned afterSleep, unsigned failures,
+                          bool afterCommit, DWORD error, unsigned expectedMoves) {
+        live = admitted; retireAtSleep = afterSleep; failMoves = failures; retireOnCommit = afterCommit;
+        moves = sleeps = 0;
+        if (run() != error || moves != expectedMoves) throw std::runtime_error(name);
+        std::cout << "PASS " << name << '\n';
+    };
+    check("no-promotion-when-retired", false, 0, 0, false, ERROR_CANCELLED, 0);
+    check("no-first-sharing-retry-after-retirement", true, 1, 1, false, ERROR_CANCELLED, 1);
+    check("no-second-sharing-retry-after-retirement", true, 2, 2, false, ERROR_CANCELLED, 2);
+    check("sharing-retries-still-work-when-current", true, 0, 2, false, ERROR_SUCCESS, 3);
+    check("committed-result-survives-retirement", true, 0, 0, true, ERROR_SUCCESS, 1);
+}

@@ -10,13 +10,15 @@ internal sealed class HostDomainRouter(Func<Controller> createBattery,
     SecondaryDisplayController? display;
     volatile bool suspended,stopped;
     bool Ready()=>!suspended&&!stopped&&(parentReady?.Invoke()??true);
-    Controller Battery()
+    Controller Battery(Action? requireReadAdmission=null)
     {
         if(battery is not null)return battery;
         if(!Ready())throw new IOException("电池会话尚未就绪，未创建或恢复充电控制器");
-        battery=createBattery();battery.RecoverSoftware();return battery;
+        var created=createBattery();
+        requireReadAdmission?.Invoke(); // Lazy identity/store acquisition may cross Ready.
+        battery=created;battery.RecoverSoftware(requireReadAdmission);return battery;
     }
-    public object Dispatch(JsonElement request)
+    public object Dispatch(JsonElement request,Action? requireOperationAdmission=null)
     {
         lock(gate)
         {
@@ -36,8 +38,9 @@ internal sealed class HostDomainRouter(Func<Controller> createBattery,
                 };
             }
             if(op is not ("get" or "refresh" or "release" or "set" or "restore"))throw new IOException("未知电池操作");
-            var current=Battery();
-            return Program.DispatchBattery(current,request);
+            requireOperationAdmission?.Invoke(); // Before lazy domain recovery as well as the actual command.
+            var current=Battery(op=="get"?requireOperationAdmission:null);
+            return Program.DispatchBattery(current,request,requireOperationAdmission);
         }
     }
     public void Tick(){lock(gate){if(!stopped)battery?.Tick();}}

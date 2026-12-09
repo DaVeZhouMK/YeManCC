@@ -15,7 +15,7 @@ export interface SteamHudRelayDeps {
 }
 export function createSteamHudRelay(deps:SteamHudRelayDeps) {
   let peer:MirrorPeer|null=null,status:HudClientStatus|null=null,session='',seq=0,operation=0,operationGame='';
-  let hiddenKnown=false,absent=false;
+  let hiddenKnown=false,absent=false,presenceRevision=0,revokedOperation=0;
   let wanted=false,confirmed=false,uncertain=false,disposed=false,prefs=normalizeMonitorOutput();
   let lastExternalPublish=-Infinity;
   let tick:unknown=null,releaseSample:(()=>void)|null=null;
@@ -34,11 +34,12 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
   function settle(ack:OutputAck){if(!pending)return;const own=pending;pending=null;deps.clearTimer(own.timer);own.releaseClock();own.resolve(ack);}
   function expire(reason='Steam HUD 原生窗口回执超时；没有开启另一输出。') {
     if(!pending)return;
-    uncertain=uncertain||pending.show||confirmed;confirmed=false;
+    revokedOperation=pending.operation;uncertain=!absent&&(uncertain||pending.show||confirmed);confirmed=false;
     settle({confirmed:false,reason});wanted=false;stopSample();
     // Revocation is best effort; never promote it to a confirmed hide.
     void publish().catch(()=>false);notify();
   }
+  function expireIfDue(){if(!pending||deps.now()<pending.deadline)return false;expire();return true;}
   async function publish(cleanup=false) {
     const own=peer;if(!own||disposed)return false;
     const attempt=pending,at=operation,ownSession=session,show=wanted,current=cleanup?undefined:attempt?.current;
@@ -47,10 +48,12 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
       if(disposed||peer!==own||pending!==attempt||operation!==at||session!==ownSession||wanted!==show)return false;
       if(!valid){expire(expired);return false;}
     }
+    if(!cleanup&&expireIfDue())return false;
     const data=wanted?deps.sample():hudFromUniformSnapshot(null,deps.now(),null,false);
     const frame:HudFrame={type:'hud',protocol:HUD_PROTOCOL,runId:own.runId,session,seq:++seq,operation,show:wanted,
       expiresAt:deps.now()+HUD_LEASE_MS,game:status?.game??null,preferences:hudWirePreferences(prefs),data:hudWireData(data,prefs)};
     if(frame.data.source!=='ymcc-uniform')throw Error('Fixture is forbidden in product HUD relay');
+    if(!cleanup&&expireIfDue())return false;
     lastExternalPublish=deps.now();const accepted=await deps.reply(own.connection,frame,current);
     if(current){
       const valid=await currentNow(current);
@@ -62,7 +65,7 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
   function pulse(){
     cancelTick();if(!peer||disposed||!wanted&&!pending)return;
     void publish().catch(()=>false);
-    if(!deps.externalClock)tick=deps.setTimer(pulse,1000); // one lease/transport tick, NEVER a hardware read
+    if(!deps.externalClock&&(wanted||pending))tick=deps.setTimer(pulse,1000); // one lease/transport tick, NEVER a hardware read
   }
   function checkPending(){
     const attempt=pending;if(!attempt?.current||attempt.checking)return;
@@ -91,7 +94,7 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
     },
     advance(){
       checkPending();
-      if(pending&&deps.now()>=pending.deadline)expire();
+      expireIfDue();
       if(deps.externalClock&&deps.now()-lastExternalPublish>=(prefs.ymcc.fields.frametimeGraph?200:1000))pulse();
     },
     clockUnavailable(reason:string){
@@ -101,12 +104,16 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
       void publish().catch(()=>false);notify();
     },
     noteSteamPresence(value:boolean|null){
-      const wasAbsent=absent;absent=value===false;
+      const wasAbsent=absent,presence=++presenceRevision;absent=value===false;
       if(absent){
         hiddenKnown=true;confirmed=false;uncertain=false;wanted=false;stopSample();status=null;
         const attempt=pending;
-        if(attempt?.current){void currentNow(attempt.current).then(valid=>{if(pending===attempt)settle({confirmed:valid&&!attempt.show,reason:!valid?expired:attempt.show?'Steam 已退出，未完成显示。':undefined});});}
-        else settle({confirmed:pending?.show!==true,reason:pending?.show?'Steam 已退出，未完成显示。':undefined});
+        if(attempt?.current){void currentNow(attempt.current).then(valid=>{
+          // Absence from a retired observation cannot prove closure after Steam returns.
+          if(pending!==attempt||presence!==presenceRevision||!absent||expireIfDue())return;
+          settle({confirmed:valid&&!attempt.show,reason:!valid?expired:attempt.show?'Steam 已退出，未完成显示。':undefined});
+        });}
+        else if(!expireIfDue())settle({confirmed:pending?.show!==true,reason:pending?.show?'Steam 已退出，未完成显示。':undefined});
       }
       else if(wasAbsent){hiddenKnown=false;}
       notify();
@@ -136,11 +143,14 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
         if(changed&&wanted){wanted=false;stopSample();settle({confirmed:false,reason:'Steam 当前游戏身份改变；旧输出已撤销。'});}
         notify();return;
       }
+      // Revocation reuses the operation, and ACKs carry no frame sequence. Neither a
+      // duplicate nor an ACK for best-effort cleanup is proof of a completed hide.
+      if(next.operation===revokedOperation)return;
       if(!pending){
         if(next.session!==session||next.operation!==operation||event.request.ok!==true||next.shown!==wanted||wanted&&key(next)!==operationGame||!wanted&&!next.hiddenConfirmed)return;
         status=next;hiddenKnown=!wanted;confirmed=wanted;uncertain=false;notify();return;
       }
-      if(next.operation!==pending.operation||next.session!==pending.session)return;
+      if(next.operation!==pending.operation||next.session!==pending.session||expireIfDue())return;
       status=next;
       const good=event.request.ok===true&&next.shown===pending.show&&(pending.show?key(next)===pending.gameKey:next.hiddenConfirmed);
       hiddenKnown=good&&!next.shown;confirmed=good&&next.shown;uncertain=!good&&!next.hiddenConfirmed;

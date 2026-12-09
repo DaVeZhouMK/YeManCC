@@ -1,5 +1,5 @@
 import { invoke } from './ipc';
-import { getSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerWriteScope } from './powerLifecycleState';
 
 /**
  * Per-process CPU policy.  This is deliberately separate from the global
@@ -48,8 +48,10 @@ export interface AppliedGameCorePolicy {
 
 export async function detectGameCorePolicy(signal?: AbortSignal): Promise<GameCorePolicyCapabilities | null> {
   try {
-    const raw = await invoke<Partial<GameCorePolicyCapabilities>>('game.corePolicy.detect', undefined, { signal });
-    if (!raw || typeof raw !== 'object') return null;
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit || signal?.aborted) return null;
+    const raw = await invoke<Partial<GameCorePolicyCapabilities>>('game.corePolicy.detect', permit.wire, { signal });
+    if (!permit.current() || signal?.aborted || !raw || typeof raw !== 'object') return null;
     const classes = Array.isArray(raw.efficiencyClasses)
       ? raw.efficiencyClasses.map(Number).filter(Number.isFinite)
       : [];

@@ -11,14 +11,16 @@ import { appPowerResumeSource } from '../../../fixtures/power_resume_app_source.
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 const flag = process.argv.indexOf('--output');
-if (flag >= 0) assert(process.argv[flag + 1], 'OUTPUT_FILE_REQUIRED');
+if (flag >= 0) assert(process.argv[flag + 1] && !process.argv[flag + 1].startsWith('--') && flag === process.argv.lastIndexOf('--output'), 'OUTPUT_FILE_REQUIRED');
 const originalSource = fs.readFileSync(path.join(repo, 'tools/power_resume_selftest.ts'), 'utf8');
 const selectedFlag = process.argv.indexOf('--case'), selectedCase = selectedFlag < 0 ? null : process.argv[selectedFlag + 1];
 const declaredNames = [...originalSource.matchAll(/await test\('([^']+)'/g)].map(match => match[1]);
 if (selectedFlag >= 0) assert(declaredNames.includes(selectedCase), 'POWER_RESUME_UNKNOWN_SELECTED_CASE');
 const appSharedSourceOnly=process.argv.includes('--app-shared-source-only');
 if(selectedCase)assert(selectedCase.startsWith('actual App shared source ')===appSharedSourceOnly,'POWER_RESUME_SHARED_CASE_SCOPE_REQUIRES_MATCHING --app-shared-source-only');
-const scope = beginPowerResumeTools(repo, flag >= 0 ? process.argv[flag + 1] : undefined);
+const scope = beginPowerResumeTools(repo, flag >= 0 ? process.argv[flag + 1] : undefined, {
+  retainCompileArtifacts: process.argv.includes('--retain-compile-artifacts'),
+});
 const mainEntry = `main().catch((error) => {
   console.error(error);
   process.exitCode = 1;

@@ -34,7 +34,8 @@ const mocks={
  'src/bridge/monitorData.ts':"const f=()=>globalThis.__hudHostTest;export function acquireMonitorDemand(){f().demand++;let closed=false;return()=>{if(!closed){closed=true;f().demand--}}}export async function readMonitorSnapshot(){f().reads++;return f().snapshot}export function subscribeMonitorSnapshot(fn){fn(f().snapshot);return ()=>{}}export const subscribeMonitorHudSnapshot=subscribeMonitorSnapshot;export function subscribeMonitorTdpState(fn){fn(null);return ()=>{}}export function acceptPublishedMonitorSnapshot(){}export function isOwnedMonitorDisplaySnapshot(){return false}",
  'src/bridge/deckyMirrorExtensions.ts':"export function registerDeckyMirrorExtension(ext){globalThis.__hudHostTest.extension=ext;return()=>{globalThis.__hudHostTest.extension=null}}",
 };
-mocks['src/bridge/settingsRepository.ts']+=`export async function updateSettingsWithReceipt(edit,select){await updateSettings(edit);return structuredClone(select(globalThis.__hudHostTest.settings))}`;
+mocks['src/bridge/settingsRepository.ts']+=`export async function updateSettingsWithReceipt(edit,select){await updateSettings(edit);return structuredClone(select(globalThis.__hudHostTest.settings))}
+ export async function readPersistedMonitorOutput(){throw Error('Unexpected placement readback')}`;
 mocks['src/bridge/settingsRepository.ts']+=`
  export class MonitorUnderlayWriteConflict extends Error {}
  async function writeChecked(edit,select,confirm,Conflict){
@@ -64,7 +65,8 @@ earlyCloseNames.push('create-all-receipts-lost-after-wake','create-settlement-fo
 earlyCloseNames.push('create-retirement-readback-new-hold');
 earlyCloseNames.push('owned-close-reply-and-notice-lost','owned-close-still-present');
 const steamFallbackNames=['steam-fallback-same-binding','steam-fallback-new-power','steam-fallback-new-peer','steam-fallback-explicit','steam-fallback-off'];
-const selectableStartupNames=[...startupNames,...powerScopeNames,...scopedVisibilityNames,...wakeClockNames,...bootReceiptNames,...settingsBoundaryNames,...earlyCloseNames,...steamFallbackNames];
+const mappingAdmissionNames=['mapping-publication-retry','mapping-publication-cap','mapping-publication-off','mapping-remote-error'];
+const selectableStartupNames=[...startupNames,...powerScopeNames,...scopedVisibilityNames,...wakeClockNames,...bootReceiptNames,...settingsBoundaryNames,...earlyCloseNames,...steamFallbackNames,...mappingAdmissionNames];
 if(startupSelection&&(new Set(startupSelection).size!==startupSelection.length||startupSelection.some(name=>!selectableStartupNames.includes(name))))throw Error('Unknown HUD startup case');
 const compiledInputs={};
 const b=await build({metafile:true,stdin:{contents:"export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel.ts';export {monitorOutputCoordinator,saveMonitorOutputPreferences} from './src/bridge/monitorOutput.ts';export {onSharedPowerLifecycle,getSharedPowerLifecycle} from './src/bridge/powerLifecycleState.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-host-io',setup(build){build.onLoad({filter:/\.ts$/},args=>{const key=path.relative(root,args.path).replaceAll('\\','/');const sourcePath=key==='src/bridge/desktopHudOwner.ts'&&process.env.YMCC_HUD_DESKTOP_SOURCE||key==='src/bridge/monitorOutput.ts'&&process.env.YMCC_HUD_OUTPUT_SOURCE||key==='src/bridge/monitorOutputCoordinator.ts'&&process.env.YMCC_HUD_COORDINATOR_SOURCE||key==='src/bridge/monitorHudHost.ts'&&process.env.YMCC_HUD_HOST_SOURCE||key==='src/bridge/monitorHudClock.ts'&&process.env.YMCC_HUD_CLOCK_SOURCE||args.path;const contents=mocks[key]??fs.readFileSync(sourcePath,'utf8');compiledInputs[args.path]={kind:mocks[key]?'synthetic-port':'production',sourcePath:mocks[key]?undefined:sourcePath,sha256:crypto.createHash('sha256').update(contents).digest('hex')};return {contents,loader:'ts',resolveDir:path.dirname(args.path)}})}}]});
@@ -134,7 +136,48 @@ try{
   const originalApply=m.monitorOutputCoordinator.apply;const powerScopeCurrents=[];
   if(powerScopeNames.includes(name))m.monitorOutputCoordinator.apply=(...args)=>{if(args[2])powerScopeCurrents.push(args[2]);return originalApply(...args);};
   try{
-   if(wakeClockNames.includes(name)){
+   if(mappingAdmissionNames.includes(name)){
+    const originalInvoke=f.invoke, requests=[];
+    let disableCount=0, admitted=false, release;
+    const off=name==='mapping-publication-off', cap=name==='mapping-publication-cap', remoteError=name==='mapping-remote-error';
+    f.settings.rtss.monitorOutput={...f.settings.rtss.monitorOutput,gamepadStatusEnabled:true};
+    const publish=async revision=>{
+     f.power={...f.power,publicationRevision:revision};f.emit('power.lifecycleChanged',f.power);await flush(48);
+     assert.equal(m.getSharedPowerLifecycle()?.publicationRevision,revision,'host must see the updated power publication');
+    };
+    f.invoke=async(command,args,options)=>{
+     if(command!=='monitor.gamepadStatus.set')return originalInvoke(command,args,options);
+     if(!args.enabled){++disableCount;admitted=false;return true;}
+     const pending=new Promise(resolve=>{release=resolve});
+     requests.push({scope:args.powerScope,revision:args.powerPublicationRevision});
+     await pending;
+     if(remoteError)throw Error('synthetic unrelated IPC error');
+     if(!off && args.powerPublicationRevision===f.power.publicationRevision){admitted=true;return true;}
+     return false;
+    };
+    try{
+     await start();assert(f.native,'desktop monitor must already be active');
+     assert.deepEqual(requests,[{scope:[1,1,1],revision:1}]);
+     await publish(2);assert.equal(requests.length,1,'an in-flight request must deduplicate a publication-only update');
+     if(off){
+      await m.saveMonitorOutputPreferences({...f.settings.rtss.monitorOutput,gamepadStatusEnabled:false});await flush(48);
+      assert.equal(disableCount,1);
+     }
+     release();await flush(48);
+     if(off||remoteError){assert.equal(requests.length,1);assert.equal(admitted,false);}
+     else{
+      assert.deepEqual(requests,[{scope:[1,1,1],revision:1},{scope:[1,1,1],revision:2}]);
+      if(cap)await publish(3);
+      release();await flush(48);
+      assert.equal(requests.length,2,'one send may use at most one immediate publication retry');
+      assert.equal(admitted,!cap);
+     }
+     assert.equal(creates(),1,'the mapping admission must not recreate the desktop monitor');
+     await advance(4000);assert.equal(timers.size,0,'the mapping must not schedule polling');
+    }finally{
+     release?.();host?.stop();await flush(48);f.invoke=originalInvoke;
+    }
+   }else if(wakeClockNames.includes(name)){
     f.pulseAdmission=true;f.pulseNonce=null;
     const invoke=f.invoke;
     const pending=pendingWakeClockNames.includes(name),stopped=name==='power-wake-clock-pending-stopped';
@@ -236,10 +279,12 @@ try{
      assert.equal(statuses(),base+1,'native terminal failure must also stop visibility probing');assert.equal(creates(),1);assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
     }else if(name==='visibility-stale-frame-after-wake'){
      const invoke=f.invoke;let release;
-     const frames=[];
+     const oldNonce=host.inspect().clock.nonce;assert(oldNonce);
+     const frames=[],framePower=[];
      f.invoke=(command,...args)=>{
       if(command==='desktopHud.frame'){
        frames.push(args[0].frame.seq);
+       framePower.push(args[0].powerScope);
        if(!release)return new Promise(resolve=>{release=resolve});
       }
       return invoke(command,...args);
@@ -248,11 +293,14 @@ try{
       await pulse(1000);assert(release,'an old-scope frame must be in flight');
       const next={...f.power,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2};
       f.power={...next,phase:'suspended',hardwareWritesAllowed:false};f.emit('power.lifecycleChanged',f.power);await flush(24);
-      await pulse(1000);assert.equal(frames.length,1,'no frame may start while admission is closed');
+      assert.equal(host.inspect().clock.nonce,null,'suspend must retire the old clock');
+      await advance(1000);f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:f.snapshot});await flush(48);
+      assert.equal(frames.length,1,'the retired clock cannot start a frame while admission is closed');
       f.power={...next,publicationRevision:3,observedNotificationSequence:3};f.emit('power.lifecycleChanged',f.power);await flush(48);
       await pulse(1000);
       assert.equal(frames.length,2,'current frames must continue before the old reply');
       assert(frames[1]>frames[0]);
+      assert.deepEqual(framePower,[[f.power.generation,1,1],[f.power.generation,2,3]],'each frame retains the scope captured at submission');
       release(false);await flush(80);
       assert.deepEqual(f.native,first,'the stale rejection must not close the surviving HUD');
       assert.equal(creates(),1);assert.equal(f.demand,1);

@@ -26,49 +26,87 @@ foreach($fn in $definitions){
 }
 $script:checks=0
 function Assert($Ok,$Message){$script:checks++;if(-not $Ok){throw $Message}}if($CaseGroup -eq 'network-task') {
-    $legacy=[IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Candidate) 'Steamcommunity_302.xml'))
-    $v15=$legacy.Replace('</Command>','</Command><Arguments>--start-service</Arguments>')
-    $folder=[pscustomobject]@{Tasks=@{}}
-    $folder | Add-Member ScriptMethod GetTask {
-        param($Name)
-        if(-not $this.Tasks.ContainsKey($Name)){throw [Runtime.InteropServices.COMException]::new('Missing',-2147024894)}
-        if($this.Tasks[$Name] -eq 'DENIED'){throw [Runtime.InteropServices.COMException]::new('Denied',-2147024891)}
-        [pscustomobject]@{Xml=$this.Tasks[$Name]}
+    $cases=[Collections.Generic.List[object]]::new()
+    function Check-NetworkCase($Name,[scriptblock]$Run){
+        $before=$script:checks;$errorText=''
+        try{& $Run}catch{$errorText=$_.Exception.Message}
+        $cases.Add([pscustomobject]@{name=$Name;pass= !$errorText;checks=$script:checks-$before;error=$errorText})
     }
-    $old='Steamcommunity_302';$new='Steamcommunity302 V15'
-    Assert (-not (Select-BootNetworkTask $folder).ready) 'absent tasks cannot start anything'
-    $folder.Tasks[$old]=$legacy
-    Assert ((Select-BootNetworkTask $folder).task -ceq "\$old") 'legacy alone with no arguments remains supported'
-    $folder.Tasks[$new]=$v15
-    Assert ((Select-BootNetworkTask $folder).task -ceq "\$new") 'V15 wins when both are enabled'
-    $folder.Tasks[$new]=$v15.Replace('</Settings>','<Enabled>false</Enabled></Settings>').Replace('<Enabled>true</Enabled>','')
-    Assert ((Select-BootNetworkTask $folder).task -ceq "\$old") 'disabled V15 falls back to enabled legacy'
-    $folder.Tasks[$new]='DENIED';$denied=$false
-    try{$null=Select-BootNetworkTask $folder}catch{$denied=$true}
-    Assert $denied 'access denied never falls back to launch a second owner'
-    foreach($bad in @($v15.Replace('--start-service','--unexpected'),$v15.Replace('IgnoreNew','Parallel'),$v15.Replace('>C:\SOFT\steamcommunity</WorkingDirectory>','>C:\Windows</WorkingDirectory>'))) {
-        $folder.Tasks[$new]=$bad
-        Assert (-not (Select-BootNetworkTask $folder).ready) 'malformed V15 definition must not authorize fallback'
+    Check-NetworkCase 'no scheduler or CLI bits retained by BAT' {
+        Assert ($body -notmatch '(?i)schtasks|Schedule\.Service|steamcommunity_302\.cli\.exe') 'BAT must not keep any legacy network task or process terminal'
+        Assert (@($definitions|Where-Object Name -in @('Get-BootNetworkTask','Select-BootNetworkTask','Read-BootNetworkTask','Get-BootNetworkProcess','Invoke-BootNetworkAcceleration')).Count -eq 0) 'obsolete selector, process probe and submission functions are deleted'
     }
-    $folder.Tasks[$old]=$v15;$folder.Tasks.Remove($new)
-    Assert (-not (Select-BootNetworkTask $folder).ready) 'legacy alias still rejects V15-only arguments'
-    $folder.Tasks[$old]=$legacy;$folder.Tasks[$new]=$v15
-    $state=@{Reads=0;Requests=@();Sequence=@('absent','absent');Log=@()}
-    $ports=@{Task={Select-BootNetworkTask $folder};Process={ [pscustomobject]@{state=$state.Sequence[$state.Reads++];pid=42;birth=1} }
-        Request={param($Name)$state.Requests+=@($Name);[pscustomobject]@{Code=0;Text=''}}
-        Log={param($Event,$Detail)$state.Log+=@($Event+' '+$Detail)}}
-    Invoke-BootNetworkAcceleration $ports
-    Assert ($state.Reads -eq 2 -and $state.Requests.Count -eq 1 -and $state.Requests[0] -ceq "\$new") 'selected name reaches the one request after two absence checks'
-    $state.Reads=0;$state.Requests=@();$state.Sequence=@('absent','running')
-    Invoke-BootNetworkAcceleration $ports
-    Assert ($state.Reads -eq 2 -and $state.Requests.Count -eq 0) 'a concurrently started process prevents submission'
-    $raw=[ordered]@{status='PASS';selection=$CaseGroup;checks=$script:checks;realTaskQueries=0;realTaskRuns=0;realProcessScans=0}
-    $json=$raw|ConvertTo-Json
+    $key='1234567890abcdef1234567890abcdef';$prefix='Local\YeManCC.HomeNetwork.v1.'+$key
+    $event=@{Open=@();Wait=@();Signals=0;Request=$null;Done=$null;Retired=$false;Ack=$true;Fault=$false}
+    $fake=@{
+        OpenRequest={param($n)$event.Open+=@($n);$event.Request=[IO.MemoryStream]::new();return $event.Request}
+        OpenDone={param($n)$event.Open+=@($n);if($event.Fault){throw 'missing Done'};$event.Done=[IO.MemoryStream]::new();return $event.Done}
+        Signal={param($h)if($h -ne $event.Request){throw 'wrong handle'};$event.Signals++;return $true}
+        Wait={param($h,$ms)if($h -ne $event.Done){throw 'wrong handle'};$event.Wait+=@($ms);if($ms -eq 0){return $event.Retired};return $event.Ack}
+    }
+    Check-NetworkCase 'valid Home stage and bounded acknowledgement' {
+        Assert ((Invoke-HomeBootNetworkRendezvous $key $fake) -eq 'owner-finished') 'Home stage still succeeds'
+        Assert (($event.Open -join ';') -eq "$prefix.Request;$prefix.Done" -and ($event.Wait -join ',') -eq '0,3000' -and $event.Signals -eq 1) 'exact existing event names, one signal and bounded wait'
+        Assert (!$event.Request.CanRead -and !$event.Done.CanRead) 'both handles released'
+    }
+    Check-NetworkCase 'retired, timeout and missing Done never retry' {
+        $event.Retired=$true
+        Assert ((Invoke-HomeBootNetworkRendezvous $key $fake) -eq 'owner-retired' -and $event.Signals -eq 1) 'retired Native request does not signal'
+        $event.Retired=$false;$event.Ack=$false
+        Assert ((Invoke-HomeBootNetworkRendezvous $key $fake) -eq 'owner-timeout' -and $event.Signals -eq 2) 'timeout after single signal'
+        $event.Fault=$true
+        Assert ((Invoke-HomeBootNetworkRendezvous $key $fake) -eq 'owner-unavailable' -and $event.Signals -eq 2 -and !$event.Request.CanRead) 'missing Done closes Request without signal'
+    }
+    $entry=@($definitions|Where-Object Name -eq 'Start-YeManBoot')
+    if($entry.Count -ne 1){throw 'exact BAT entry required'}
+    $source=$entry[0].Extent.Text
+    foreach($literal in @('Local\YeMan.SteamBoot.SingleBat.v1','([YmBootWindow]::GamingContext())')) {
+        if(($source.Split(@($literal),[StringSplitOptions]::None).Length-1) -ne 1){throw "exact isolated BAT entry terminal: $literal"}
+    }
+    $source=$source.Replace('Local\YeMan.SteamBoot.SingleBat.v1',('Local\YMCC.Test.BootNetworkOwnership.'+$PID)).Replace('([YmBootWindow]::GamingContext())',"'stub-window'")
+    . ([scriptblock]::Create($source))
+    $state=@{Reads=0;Flow=0;Ports=0;Legacy=0;Log=@();StageAtInit=0;DenyInitial=$false;DenyFinal=$false}
+    function Reset-NetworkEntry($Value){$script:homeNetworkRendezvous=$Value;$state.Reads=0;$state.Flow=0;$state.Ports=0;$state.Legacy=0;$state.Log=@();$state.StageAtInit=0;$state.DenyInitial=$false;$state.DenyFinal=$false}
+    function Invoke-BootNetworkAcceleration($ports){$state.Legacy++} # baseline trap; no real Scheduler call
+    function Write-BootLog($name,$value){if($name -eq 'network-startup-owner'){$state.Log+=@($value)}}
+    function Read-BootSteamAdmission([switch]$CaptureRequest,$ExpectedRequest){$state.Reads++
+        return @{Allowed=(!$state.DenyInitial -and ($CaptureRequest -or !$state.DenyFinal));Mode='steam';Reason='fixture';Request=4}}
+    function Find-SteamExe {}
+    function Initialize-WindowApi {$state.StageAtInit=$state.Log.Count}
+    function Initialize-BootProcessApi {}
+    function Invoke-BootFlow($ports){$state.Flow++;if($ports.ContainsKey('NetworkAcceleration')){$state.Ports++;& $ports.NetworkAcceleration};return 0}
+    Check-NetworkCase 'ordinary BAT leaves network to its login owner' {
+        Reset-NetworkEntry $null;$exit=Start-YeManBoot
+        Assert ($exit -eq 0 -and $state.Reads -eq 1 -and $state.Flow -eq 1) 'regular Steam boot still follows original entry'
+        Assert ($state.Ports -eq 0 -and $state.Legacy -eq 0 -and $state.Log.Count -eq 0) 'ordinary cold/standalone boot must not invoke an old network port or signal Home'
+    }
+    Check-NetworkCase 'blocked Home reaches only existing authenticated rendezvous path' {
+        Reset-NetworkEntry 'blocked';$exit=Start-YeManBoot
+        Assert ($exit -eq 0 -and $state.Reads -eq 2 -and $state.Flow -eq 1 -and $state.StageAtInit -eq 1) 'Home re-reads original settings and stages before window initialization'
+        Assert ($state.Log[0] -match 'origin=gaming-home stage=owner-unavailable submitted=unknown' -and $state.Ports -eq 0 -and $state.Legacy -eq 0) 'blocked Home has no fallback or false submitted receipt'
+    }
+    Check-NetworkCase 'settings opt-out denies original Home stage' {
+        Reset-NetworkEntry 'blocked';$state.DenyFinal=$true;$exit=Start-YeManBoot
+        Assert ($exit -eq 0 -and $state.Flow -eq 1 -and $state.Reads -eq 2 -and $state.Log.Count -eq 0 -and $state.Legacy -eq 0) 're-read denial cannot dispatch network'
+        Reset-NetworkEntry 'blocked';$state.DenyInitial=$true;$exit=Start-YeManBoot
+        Assert ($exit -eq 0 -and $state.Flow -eq 0 -and $state.Reads -eq 1 -and $state.Legacy -eq 0) 'disabled mode does not start the boot flow'
+    }
+    Check-NetworkCase 'Home stage cannot be spent twice or carried into standalone boot' {
+        Reset-NetworkEntry $key;$state.Witness=@()
+        function Invoke-HomeBootNetworkRendezvous($Key,$P){$state.Witness+=@($Key);return 'owner-finished'}
+        Signal-HomeBootNetworkReady
+        Signal-HomeBootNetworkReady
+        Assert (($state.Witness -join ';') -ceq $key -and $state.Log.Count -eq 1) 'only one stage can be sent for the Native key'
+        Assert ($null -eq $script:homeNetworkRendezvous -and $state.Legacy -eq 0) 'consumed Home stage never becomes a standalone network request'
+    }
+    $failed=@($cases|Where-Object {-not $_.pass}).Count
+    $raw=[ordered]@{status=$(if($failed){'FAIL'}else{'PASS'});selection=$CaseGroup;checks=$script:checks;cases=$cases;realTaskQueries=0;realTaskRuns=0;realProcessScans=0}
+    $json=$raw|ConvertTo-Json -Depth 5
     $stream=[IO.File]::Open((Join-Path $Evidence 'network-task-result.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
-    try{$bytes=[Text.UTF8Encoding]::new($false).GetBytes($json);$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+    try{$bytes=[Text.UTF8Encoding]::new($false).GetBytes($json);$stream.Write($bytes,0,$bytes.Length);$stream.Flush()}finally{$stream.Dispose()}
     $json
-    return
-}
+    exit [int]($failed -ne 0)
+}
 
 function Reset-Flow {
     $script:sim=[pscustomobject]@{Time=0L;Events=[Collections.Generic.List[string]]::new();Kills=[Collections.Generic.List[long]]::new();SteamAt=1000L;WindowAt=2000L;XboxAt=@(0L,1500L,6500L);AlwaysXbox=$false;Denied=$false;Addons=@('addon-a','addon-b');Affinity=0;Shows=0;Cold=0;InputAt=0L;InputState='local-target-admitted';Focus=0;FocusAt=[Collections.Generic.List[long]]::new();FocusStages=[Collections.Generic.List[string]]::new();FocusRounds=[Collections.Generic.List[int]]::new();CSS=0;YMCC=0;Network=0;Closes=0;Snapshots=0;AdmissionReads=0;AdmissionReader=$null;AdmissionSettings=('{"extensions":{"bootModes":{"schema":1,"boot":"steam","bootEnabled":true}}}'|ConvertFrom-Json)}
@@ -263,7 +301,7 @@ try {
           }
           'flow-preparation-revokes-cold-start'={
             $script:flowTime=0;$script:flowWarm=0;$errorText=''
-            $ports=@{StartupAdmission={Read-BootSteamAdmission -ExpectedRequest $script:bootSteamRequest};Now={$script:flowTime};Wait={$script:flowTime+=500};Log={param($E,$D)};Snapshot={[pscustomobject]@{Xbox=@();SteamRunning=$false;SteamWindow=$false}};CloseXbox={throw 'unexpected Xbox action'};NetworkAcceleration={$script:ownedSettings.extensions.bootModes.preparation.revision=12;Write-OwnedJson $script:ownedSettings};StartSteam={Request-Steam $false};ShowSteam={Request-Steam $true};InputWarmup={$script:flowWarm++};Affinity={throw 'unexpected affinity'}}
+            $ports=@{StartupAdmission={Read-BootSteamAdmission -ExpectedRequest $script:bootSteamRequest};Now={$script:flowTime};Wait={$script:flowTime+=500};Log={param($E,$D)};Snapshot={param([switch]$XboxOnly)if(-not $XboxOnly){$script:ownedSettings.extensions.bootModes.preparation.revision=12;Write-OwnedJson $script:ownedSettings};[pscustomobject]@{Xbox=@();SteamRunning=$false;SteamWindow=$false}};CloseXbox={throw 'unexpected Xbox action'};StartSteam={Request-Steam $false};ShowSteam={Request-Steam $true};InputWarmup={$script:flowWarm++};Affinity={throw 'unexpected affinity'}}
             $n=$script:kernelStarts;try{$null=Invoke-BootFlow $ports}catch{$errorText=$_.Exception.Message}
             Assert ($errorText -ceq 'BOOT_STEAM_REQUEST_EXPIRED' -and $script:kernelStarts -eq $n -and $script:flowTime -eq 0 -and $script:flowWarm -eq 0) 'source revoked during preparation stops cold action before observer/warmup'
           }
@@ -378,7 +416,7 @@ $startDeny=@($startTry[0].Body.Statements|Where-Object {
     $_.Clauses[0].Item2.Statements[0].Pipeline.Extent.Text -eq '0'
 })
 Assert ($startDeny.Count -eq 1 -and $startRead[0].Extent.EndOffset -lt $startDeny[0].Extent.StartOffset) 'Start returns immediately on denied admission before any later startup action'
-foreach($name in @('Find-SteamExe','Initialize-WindowApi','Initialize-BootProcessApi','Close-BootXbox','Start-BootNetworkAcceleration','Request-Steam','Invoke-BootFlow')) {
+foreach($name in @('Find-SteamExe','Initialize-WindowApi','Initialize-BootProcessApi','Close-BootXbox','Signal-HomeBootNetworkReady','Request-Steam','Invoke-BootFlow')) {
     $commands=@($startDefinition.Body.FindAll({
         param($node)
         $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $name
@@ -407,7 +445,7 @@ function Assert-AdmissionFlow([string]$Label,[bool]$Allowed,[bool]$ReadThrows=$f
         Assert (@($script:sim.Events|Where-Object {$_ -eq 'log:boot-mode-admission'}).Count -eq 1) ($Label+': admission is recorded once')
     }
     if($Allowed) {
-        Assert ($script:sim.Cold -eq 1 -and $script:sim.Shows -eq 0 -and $script:sim.Network -eq 1) ($Label+': admitted flow keeps one original cold dispatch and network request')
+        Assert ($script:sim.Cold -eq 1 -and $script:sim.Shows -eq 0 -and $script:sim.Network -eq 0) ($Label+': admitted flow keeps the original cold Steam dispatch and ignores the withdrawn network port')
         Assert ($script:sim.Closes -eq 3 -and $script:sim.Kills.Count -eq 3 -and $script:sim.Focus -eq 1 -and $script:sim.Affinity -eq 1) ($Label+': admitted flow retains original cleanup, focus and affinity')
         Assert ($script:sim.Time -eq 60000 -and $script:sim.Snapshots -gt 0) ($Label+': admitted flow preserves the original bounded observation')
     } else {

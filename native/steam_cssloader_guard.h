@@ -231,6 +231,7 @@ class Runtime {
     unsigned recoveryCount_ = 0; // Worker-owned, copied into public state under stateMutex_.
     Config config_; State state_; ymcc::steamsession::Session desired_;
     HANDLE wake_ = nullptr, stop_ = nullptr; std::thread worker_; bool stopping_ = false, manualRecheck_ = false, uiRecheck_ = false;
+    ymcc::sleeppower::SharedPowerV1 manualPower_;
     bool modePending_ = false, resumeRecheck_ = false, rebindPending_ = false;
     ULONGLONG lastRebindGeneration_ = 0;
     ymcc::steamsession::Session rebindSession_;
@@ -270,6 +271,7 @@ class Runtime {
         ymcc::threadRole::describe(L"YMCC.CssGuard");
         HANDLE directoryEvent = INVALID_HANDLE_VALUE, backend = nullptr, idleHelper = nullptr;
         bool idleRequested = false, modeCycle = false, linkDirty = true;
+        ymcc::sleeppower::SharedPowerV1 manualCyclePower;
         // Keep an exact historical backend receipt for crash admission only.
         // Current DOM readiness is revoked at sleep; that must not erase the
         // fact that THIS same process was previously confirmed in this Steam.
@@ -318,11 +320,12 @@ class Runtime {
             bool manualRecheck = false, uiRecheck = false, hasConfirmedMode = false, resumeRequested = false;
             ymcc::steamsession::Session resumedSession, reboundSession; bool rebindRequested = false;
             ULONGLONG requestedGeneration = 0;
-            ymcc::sleeppower::SharedPowerV1 requestedPower;
+            ymcc::sleeppower::SharedPowerV1 requestedPower, requestedManualPower;
             {
                 std::lock_guard lock(stateMutex_);
                 if (stopping_) break;
                 next = desired_; manualRecheck = manualRecheck_; manualRecheck_ = false; uiRecheck = uiRecheck_;
+                requestedManualPower = manualPower_; manualPower_ = {};
                 hasConfirmedMode = modePending_;
                 if (hasConfirmedMode) {
                     confirmedMode = std::move(pendingMode_); confirmedSession = std::move(pendingModeSession_); modePending_ = false;
@@ -343,6 +346,12 @@ class Runtime {
             // directory notification; revalidate explicitly at action boundaries.
             const auto nextLink = linkDirty ? readLink(config_.linkFile) : link;
             linkDirty = false;
+            if (manualRecheck && requestedManualPower.generation && !ymcc::sleeppower::powerCurrent(config_.powerReader,requestedManualPower))
+                manualRecheck = false;
+            if (manualCyclePower.generation && !ymcc::sleeppower::powerCurrent(config_.powerReader,manualCyclePower)) {
+                manualCyclePower = {};
+                budget.pause(); modeWindow.reset(); modeCycle = waitingForMode = false;
+            }
             if (!initialized || !sameSession(next, session)) confirmedBackend = {};
             if (!initialized || !sameSession(next, session) || manualRecheck) {
                 recovery.reset(); recoveryCount_ = 0; exitParked = recoveringExit = exitAwaitingReady = false;
@@ -427,6 +436,7 @@ class Runtime {
             }
             if (!initialized || manualRecheck || resumeRecheck || !(nextLink == link) || !sameSession(next, session)) {
                 const bool changed = !initialized || !(nextLink == link) || !sameSession(next, session);
+                manualCyclePower = manualRecheck && !resumeRecheck ? requestedManualPower : ymcc::sleeppower::SharedPowerV1{};
                 if (manualRecheck || resumeRecheck) { unconfirmedUse = accountRetryPending = false; readOnlyHandoff = false; handoffModePending = false; idleRequested = false; if (idleHelper) { CloseHandle(idleHelper); idleHelper = nullptr; } }
                 if (changed) { unconfirmedUse = accountRetryPending = false; readOnlyHandoff = false; handoffModePending = false; modeWindow.reset(); waitingForMode = false; modeCycle = false; idleRequested = false; if (idleHelper) { CloseHandle(idleHelper); idleHelper = nullptr; } }
                 if (initialized && !(nextLink == link) && session.pid && config_.invalidateBackend) {
@@ -452,6 +462,7 @@ class Runtime {
             const auto allowed = [&](const ymcc::sleeppower::SharedPowerV1* attempt = nullptr) {
                 std::lock_guard lock(stateMutex_);
                 return !stopping_ && sameSession(desired_, session) && (!config_.mayLaunch || config_.mayLaunch()) &&
+                    (!manualCyclePower.generation || ymcc::sleeppower::powerCurrent(config_.powerReader, manualCyclePower)) &&
                     (!resumePower.generation || ymcc::sleeppower::powerCurrent(config_.powerReader, resumePower)) &&
                     (!attempt || (!resumeRecheck_ && ymcc::sleeppower::powerCurrent(config_.powerReader, *attempt)));
             };
@@ -647,7 +658,7 @@ class Runtime {
                     } catch (...) { idleHelper = nullptr; helperIdentity.reset(); }
                     if (idleHelper) {
                         helperAccount = session.account; unconfirmedUse = accountRetryPending = false;
-                        modeCycle = false;
+                        modeCycle = false; manualCyclePower = {};
                         // A fresh helper owns a bounded use, not another wake
                         // attempt. Wait for its real completion without consuming
                         // retry slots, overlapping work or a zero-timeout loop.
@@ -833,8 +844,10 @@ public:
         if (wake && wake_) SetEvent(wake_);
         return true;
     }
-    void requestManualRecovery() {
+    void requestManualRecovery(const ymcc::sleeppower::SharedPowerV1* power = nullptr) {
         std::lock_guard lock(stateMutex_); if (stopping_ || !desired_.pid) return;
+        if (power && !ymcc::sleeppower::powerCurrent(config_.powerReader,*power)) return;
+        manualPower_ = power ? *power : ymcc::sleeppower::SharedPowerV1{};
         manualRecheck_ = true; if (wake_) SetEvent(wake_);
     }
     State snapshot() { std::lock_guard lock(stateMutex_); return state_; }

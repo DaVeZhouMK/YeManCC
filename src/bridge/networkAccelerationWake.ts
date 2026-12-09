@@ -50,14 +50,16 @@ export function createNetworkAccelerationWakeRecovery(
         inFlight = false;
         const reply = value as { generation?: number; suspendSerial?: number; notificationSequence?: number;
           ok?: boolean; reason?: string; submitted?: boolean } | null;
+        const needsReadyConfirmation = reply?.reason === 'power-deferred-before-launch' ||
+          reply?.reason === 'publication-advanced-before-launch';
         finished = !(reply?.generation === next && reply.suspendSerial === serial && reply.notificationSequence === sequence &&
           reply.ok === false && reply.submitted === false &&
-          (reply.reason === 'power-deferred-before-launch' || reply.reason === 'startup-state-unavailable' ||
+          (needsReadyConfirmation || reply.reason === 'startup-state-unavailable' ||
             reply.reason === 'process-state-unavailable' || reply.reason === 'notification-advanced-before-launch'));
         if (!finished && reply?.reason === 'notification-advanced-before-launch') {
           waitingAfter = sequence;
           if (attempts < 2 && notificationSequence <= waitingAfter) requestCurrentPower();
-        } else if (!finished && attempts < 2 && reply?.reason === 'power-deferred-before-launch') {
+        } else if (!finished && attempts < 2 && needsReadyConfirmation) {
           // Native could not confirm the gate. Cached or repeated Ready cannot
           // substitute for a shared read started after this explicit denial.
           const confirmation: NonNullable<typeof powerConfirmation> = {};

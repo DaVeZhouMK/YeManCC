@@ -66,6 +66,9 @@ public:
 };
 inline MainReadTailPort& mainReadTailPort() noexcept { static MainReadTailPort value; return value; }
 namespace tracker_detail {
+inline bool sameSourceRoot(const std::wstring& held,const std::wstring& expected) {
+    return !held.empty() && (held == expected || samePath(held,expected));
+}
 inline bool ownerCurrent(const TrackerOwnerCurrent& callback) noexcept {
     try { return callback && callback(); } catch (...) { return false; }
 }
@@ -585,7 +588,7 @@ private:
         std::optional<detail::PinnedProcess> pinned;
         if(reuse){
             if(reuse->steamWitness().pid!=view->steam.pid||reuse->steamWitness().created!=view->steam.birth||
-                !samePath(reuse->steamRoot(),view->steam.root)||reuse->windowsSession()!=view->steam.windowsSession||!reuse->current())return refuse(Reason::IdentityUnavailable);
+                !tracker_detail::sameSourceRoot(reuse->steamRoot(),view->steam.root)||reuse->windowsSession()!=view->steam.windowsSession||!reuse->current())return refuse(Reason::IdentityUnavailable);
         }else{
             pinned=detail::pin({view->steam.pid,view->steam.birth,view->steam.root+L"\\steam.exe"});
             if(!pinned||pinned->windowsSession!=view->steam.windowsSession)return refuse(Reason::IdentityUnavailable);
@@ -650,7 +653,7 @@ public:
         if(!current())return out;
         const auto& receipt=key->facts();
         if(selected->steamWitness().pid!=receipt.pid||selected->steamWitness().created!=receipt.birth||
-            !samePath(selected->steamRoot(),receipt.root)||selected->windowsSession()!=receipt.windowsSession)return out;
+            !tracker_detail::sameSourceRoot(selected->steamRoot(),receipt.root)||selected->windowsSession()!=receipt.windowsSession)return out;
         out.gameSource_=readLogSourceImpl(key,SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly,current,selected,&out);
         if(!current()||!out.gameSource_||!out.gameSource_->complete||out.gameSource_->diagnosticOnly){out.parsed_.reset();return out;}
         if(!current()||!out.parsed_)return out;

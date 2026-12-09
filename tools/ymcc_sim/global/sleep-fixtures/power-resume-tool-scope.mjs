@@ -1,10 +1,10 @@
 /** Identity closure for the unchanged legacy power-resume data-URL producer. */
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { sourcePath } from '../runner.mjs';
+import { displayOwnerDirectory } from '../../../boot_modes_fixture/harness.mjs';
 import {
   BUNDLED_AUTHORITY_SOURCES, lockBundledNodeTools, classifyBundledInput,
   verifyBundledToolScope, verifyBundledImplementation,
@@ -14,6 +14,7 @@ const defaultRoot = path.resolve(import.meta.dirname, '../../../..');
 export const POWER_RESUME_TOOL_SOURCES = Object.freeze([
   ...BUNDLED_AUTHORITY_SOURCES, 'tools/ymcc_sim/global/sleep.mjs',
   'tools/fixtures/power_resume_app_source.mjs', 'src/bridge/yeman.ts',
+  'tools/boot_modes_fixture/harness.mjs',
   'tools/ymcc_sim/global/sleep-fixtures/power-resume-tool-scope.mjs',
 ]);
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -41,14 +42,20 @@ export function beginPowerResumeTools(repoRoot, output, options = {}) {
   const repo = fs.realpathSync(repoRoot);
   verifyBundledImplementation(repo);
   const authority = lockBundledNodeTools(repo, options);
-  const outputFile = output ? path.resolve(output)
-    : path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ymcc-power-resume-')), 'power-resume.json');
-  fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-  const outputDir = fs.realpathSync(path.dirname(outputFile));
-  need(key(outputDir) === key(path.dirname(outputFile)), 'EVIDENCE_DIRECTORY_FORWARDING_REJECTED');
-  need(!inside(repo, outputFile) && !inside(repo, outputDir), 'EVIDENCE_MUST_BE_OUTSIDE_PRODUCT_ROOT');
-  need(!fs.existsSync(outputFile), 'FRESH_EVIDENCE_REQUIRED');
-  for (const suffix of Object.keys(OUTPUTS)) need(!fs.existsSync(outputFile + suffix), 'FRESH_COMPILE_ARTIFACT_REQUIRED');
+  const retain = options.retainCompileArtifacts === true;
+  need(!retain || !!output, 'RETAIN_REQUIRES_OUTPUT');
+  let outputFile = null, outputDir = null;
+  if (output) {
+    const leaf = path.basename(output);
+    need(/^[a-z0-9_-][a-z0-9_.-]*\.json$/i.test(leaf) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(leaf), 'INVALID_EVIDENCE_FILENAME');
+    outputDir = displayOwnerDirectory(path.dirname(output));
+    outputFile = path.join(outputDir, leaf);
+    need(!inside(repo, outputDir), 'EVIDENCE_MUST_BE_OUTSIDE_PRODUCT_ROOT');
+    fs.mkdirSync(outputDir, { recursive: true });
+    verifyEvidenceDirectory(outputDir);
+    need(!fs.lstatSync(outputFile, {throwIfNoEntry:false}), 'FRESH_EVIDENCE_REQUIRED');
+    for (const suffix of Object.keys(OUTPUTS)) need(!fs.lstatSync(outputFile + suffix, {throwIfNoEntry:false}), 'FRESH_COMPILE_ARTIFACT_REQUIRED');
+  }
   const sourceHashes = {};
   for (const relative of [...POWER_RESUME_TOOL_SOURCES,
     'tools/ymcc_sim/global/sleep-fixtures/power-resume-entry.mjs', 'tools/power_resume_selftest.ts',
@@ -56,29 +63,41 @@ export function beginPowerResumeTools(repoRoot, output, options = {}) {
     sourceHashes[relative] = hashFile(sourcePath(repo, relative));
   }
   return {
-    repo, outputFile, outputDir, authority, sourceHashes,
+    repo, outputFile, outputDir, retain, authority, sourceHashes, material: new Map(),
     observedSources: new Map(), observedTools: new Map(), assets: [],
     report: { authority, sourceApproval: false, packageClosureComplete: true,
-      toolDependencyInputs: [], compiledArtifacts: [], scopeVerified: false },
+      toolDependencyInputs: [], compiledArtifacts: [], scopeVerified: false,
+      capture: retain ? 'full-file' : 'memory-digests' },
   };
+}
+
+function verifyEvidenceDirectory(dir) {
+  if (dir) need(key(displayOwnerDirectory(dir)) === key(fs.realpathSync(dir)), 'EVIDENCE_DIRECTORY_FORWARDING_REJECTED');
 }
 
 function writeOutput(scope, suffix, bytes) {
   need(Object.hasOwn(OUTPUTS, suffix), 'UNDECLARED_OUTPUT');
-  const file = scope.outputFile + suffix;
-  need(!scope.assets.some(row => key(row.path) === key(file)), 'DUPLICATE_OUTPUT');
-  fs.writeFileSync(file, bytes, { flag: 'wx' });
-  need(key(fs.realpathSync(file)) === key(file), 'OUTPUT_FORWARDING_REJECTED');
-  const row = { path: file, sha256: hashFile(file), role: OUTPUTS[suffix] };
-  scope.assets.push(row);
-  scope.sourceHashes[file] = row.sha256;
-  return row;
+  need(!scope.material.has(suffix), 'DUPLICATE_OUTPUT');
+  const digest = { name: suffix, bytes: bytes.byteLength, sha256: hash(bytes), role: OUTPUTS[suffix] };
+  scope.material.set(suffix, { bytes, digest });
+  if (scope.retain) {
+    verifyEvidenceDirectory(scope.outputDir);
+    const file = scope.outputFile + suffix;
+    fs.writeFileSync(file, bytes, { flag: 'wx' });
+    need(key(fs.realpathSync(file)) === key(file) && hashFile(file) === digest.sha256, 'OUTPUT_FORWARDING_OR_CONTENT_CHANGED');
+    scope.assets.push({ path: file, sha256: digest.sha256, role: digest.role });
+    scope.sourceHashes[file] = digest.sha256;
+  }
+  return digest;
 }
 
 export function verifyPowerResumeTools(scope) {
   const proof = verifyBundledToolScope(scope.authority, scope.repo);
-  need(key(fs.realpathSync(scope.outputDir)) === key(scope.outputDir), 'EVIDENCE_DIRECTORY_FORWARDING_REJECTED');
-  const known = new Set(Object.keys(OUTPUTS).map(suffix => key(scope.outputFile + suffix)));
+  verifyEvidenceDirectory(scope.outputDir);
+  for (const [suffix, {bytes,digest}] of scope.material) {
+    need(Object.hasOwn(OUTPUTS,suffix) && digest.bytes === bytes.byteLength && digest.sha256 === hash(bytes), 'MEMORY_OUTPUT_CHANGED:' + suffix);
+  }
+  const known = new Set(scope.retain ? Object.keys(OUTPUTS).map(suffix => key(scope.outputFile + suffix)) : []);
   const recorded = new Map();
   for (const row of scope.assets) {
     need(known.has(key(row.path)) && !recorded.has(key(row.path)), 'UNDECLARED_OR_DUPLICATE_OUTPUT');
@@ -96,6 +115,7 @@ export function verifyPowerResumeTools(scope) {
   scope.report.scopeVerified = true;
   scope.report.toolDependencyInputs = [...scope.observedTools.values()];
   scope.report.compiledArtifacts = scope.assets;
+  scope.report.compiledContent = [...scope.material.values()].map(row => row.digest);
   return { graphSha256: proof.graphSha256, packageCount: proof.packageCount, fileCount: proof.fileCount,
     completeArtifacts: proof.tools.length, toolAuthorityVerified: true };
 }
@@ -157,15 +177,35 @@ export function originalPowerResumeDataUrl(scope, built) {
   const url = 'data:text/javascript;base64,' + bytes.toString('base64');
   const recorded = writeOutput(scope, '.import-url.txt', Buffer.from(url));
   scope.report.originalImportUrlSha256 = recorded.sha256;
-  scope.report.executionKind = 'original data URL import with exact recorded compiler bytes';
+  scope.report.executionKind = 'original data URL import with exact verified compiler bytes';
   scope.report.beforeExecutionProof = verifyPowerResumeTools(scope);
   return url;
 }
 
 export function finishPowerResumeTools(scope, summary) {
-  need(scope.assets.length === Object.keys(OUTPUTS).length && scope.report.beforeExecutionProof, 'COMPLETE_EXECUTED_OUTPUTS_REQUIRED');
+  const count = Object.keys(OUTPUTS).length;
+  need(scope.material.size === count && scope.assets.length === (scope.retain ? count : 0) && scope.report.beforeExecutionProof, 'COMPLETE_EXECUTED_OUTPUTS_REQUIRED');
   scope.report.afterExecutionProof = verifyPowerResumeTools(scope);
-  fs.writeFileSync(scope.outputFile, JSON.stringify({ ...summary, sourceApproval: false,
-    sourceHashes: scope.sourceHashes, toolScope: scope.report }, null, 2) + '\n', { flag: 'wx' });
+  if (scope.outputFile) {
+    const bind = value => ({bytes:Buffer.byteLength(value),sha256:hash(value)});
+    if (!scope.retain) {
+      const {scope: sharedScope, ...sharedBodies} = summary.sharedSourceBindings;
+      summary.sharedSourceBindings = { scope: sharedScope, digestOnly: true,
+        digests: Object.fromEntries(Object.entries(sharedBodies).map(([name,body])=>[name,bind(body)])) };
+      if (summary.appSourceBindings.sleepPlan) {
+        const {scope: planScope, ...planBodies} = summary.appSourceBindings.sleepPlan;
+        summary.appSourceBindings.sleepPlan = { scope: planScope, digestOnly: true,
+          digests: Object.fromEntries(Object.entries(planBodies).map(([name,body])=>[name,bind(body)])) };
+      }
+    }
+    verifyEvidenceDirectory(scope.outputDir);
+    fs.writeFileSync(scope.outputFile, JSON.stringify({ ...summary, sourceApproval: false,
+      sourceHashes: scope.sourceHashes, toolScope: scope.report }, null, 2) + '\n', { flag: 'wx' });
+  } else {
+    console.log('POWER_RESUME_RECEIPT '+JSON.stringify({status:summary.status,casesExecuted:summary.casesExecuted,
+      selectedCase:summary.selectedCase,capture:scope.report.capture,scopeVerified:scope.report.scopeVerified,
+      graphSha256:scope.authority.graphSha256,compiledContent:scope.report.compiledContent,
+      operatingSystemSleepPerformed:summary.operatingSystemSleepPerformed}));
+  }
   return scope.outputFile;
 }

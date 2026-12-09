@@ -199,8 +199,18 @@ def main() -> int:
     check("per-attempt-staging-root", 'fspath::path(finalPath).parent_path()/stagingName' in compact_helper
           and "remove_all(stagingRoot" in helper)
 
-    copy_call = "snapshotSharedLog(source,staged,copyError,0,&copyObservation,writerSource?&writerSource->lockAndFlush:nullptr,writerSource?writerSource->boundaryField:nullptr)"
+    copy_call = "snapshotSharedLog(source,staged,copyError,0,&copyObservation,sync,writerSource?writerSource->boundaryField:nullptr,retired)"
     check("snapshot-copy-before-tar", copy_call in compact_helper.partition("runCapture(command")[0] and "runCapture(command" in compact_helper)
+    check("steam-snapshot-copy-retires-before-receipt",
+          "snapshotSharedLog(source,target,copyError,0,&copyObservation,nullptr,nullptr,retired)" in compact_helper
+          and "if(copyError==ERROR_CANCELLED||retired()){snapshotReady=false;break;}" in compact_helper)
+    check("root-inspection-retires-in-serial-and-batch",
+          "stagedFileEvidence(stagedFile,entry,retired)" in compact_helper
+          and "stagedFileEvidence(job.path,job.entry,retired)" in compact_helper
+          and "if(job.evidence.is_null()||retired()){snapshotReady=false;break;}" in compact_helper)
+    check("archive-index-and-alias-hash-share-retirement",
+          "ArchiveIndexSha256digest(&steamAliasDigests,&retired);" in compact_helper
+          and "writeArchiveAiLogIndex(aiDir,stagedEntries,&timing.indexWork,&rootInspections,&steamAliasDigests,retired)" in compact_helper)
 
     compact_command = re.sub(r"\s+", "", command_source)
     check("tar-reads-staged-entries",
@@ -229,8 +239,13 @@ def main() -> int:
 
     check("tar-has-exact-handles-wide-cwd-and-five-minute-budget",
           "LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS=300000" in compact_helper
-          and "runCapture(command,LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS,{},archiveInput,archiveOutput,commandPlan.unicodeZip?nullptr:stagingRoot.c_str())" in compact_helper
+          and "runCapture(command,LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS,retired,archiveInput,archiveOutput,commandPlan.unicodeZip?nullptr:stagingRoot.c_str())" in compact_helper
           and "nullptr, workingDirectory, &si, &pi" in capture)
+
+    check("retired-export-does-not-retry-or-promote",
+          "if(retired()){promotionError=ERROR_CANCELLED;return;}" in compact_helper
+          and "constboolpowerRetired=!timing.promotionAccepted&&retired();" in compact_helper
+          and "!finalPathCollision&&!powerRetired;" in compact_helper)
 
     _, capture_call, after_capture = compact_helper.partition("constRunOutrun=runCapture(command")
     before_validation, validation_call, _ = after_capture.partition("archiveOutputReadableAndNonEmpty(tempPath,")
@@ -270,7 +285,9 @@ def main() -> int:
 
     check("atomic-promotion", move in compact_helper and "MOVEFILE_REPLACE_EXISTING" not in compact_helper)
 
-    check("explicit-failure-result", all('"reason", "archive-failed"' in handler and 'archive-failed-after-2-attempts' not in handler for handler in (export_all, fan_export)))
+    check("explicit-failure-result", '"reason", packed.reason == "power-transition" ? "power-transition" : "archive-failed"' in export_all
+          and '"reason", packed.reason == "power-transition" ? "power-transition" : "archive-failed"' in fan_export
+          and all('archive-failed-after-2-attempts' not in handler for handler in (export_all, fan_export)))
 
     check("failure-reports-attempts", '"attempts", packed.attempts' in export_all)
 
@@ -280,7 +297,12 @@ def main() -> int:
 
     check("all-export-terminal-and-IPC-retain-copy-failure-evidence", source.count('{"snapshotCopyFailureEvidence",archiveSnapshotCopyFailureEvidence(packed)}') == 6)
 
-    check("fan-export-uses-same-retry", "createTarArchiveWithRetry(zipPath, files)" in fan_export)
+    compact_fan = re.sub(r"\s+", "", fan_export)
+    check("fan-export-uses-same-retry", "createTarArchiveWithRetry(zipPath,files,{},{},nullptr,nullptr,nullptr,nullptr,ymcc::logexport::ZipCompression::tarDefault,current)" in compact_fan)
+    check("fan-export-requires-original-permit-before-discovery",
+          'if(!exportArgs.contains("powerScope")||!exportArgs.contains("powerPublicationRevision"))returnexpired();' in compact_fan
+          and 'permit->publicationCurrent();' in compact_fan
+          and compact_fan.index('if(!current())returnexpired();') < compact_fan.index('conststd::wstringuiPath='))
 
     check("no-direct-final-tar", 'tar.exe\\\" -a -c -f " + quote(zipPath)' not in export_all)
 

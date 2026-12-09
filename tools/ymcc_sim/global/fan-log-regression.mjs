@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { preparePerformanceEvidence } from '../../fixtures/performance_entry_evidence.mjs';
 
 const defaultRepo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const sha256 = text => crypto.createHash('sha256').update(text).digest('hex');
@@ -40,6 +41,7 @@ const SOURCE_FILES = new Set([
   'src/bridge/bootModeGlobalPreferences.ts', 'src/bridge/inputConfigHash.ts',
   'src/bridge/settingsBaseline.ts', 'PowerControl/settings-baseline.json',
   'src/bridge/fanSessionEvidence.ts', 'src/bridge/hardwareCoordinator.ts',
+  'src/bridge/powerLifecycleState.ts', 'src/bug-report/availability.ts',
   'src/bridge/aiFanMock.ts', 'src/bridge/fanHostInstallerRepair.ts',
   'src/bridge/fanHostInstallerAsset.json', 'tools/fixtures/fan_no_io_host.ts',
 ]);
@@ -115,7 +117,7 @@ export function createFanLogFixture({ repoRoot = defaultRepo, handshake = UNAVAI
   const root = fs.realpathSync(repoRoot), require = createRequire(path.join(root, 'package.json'));
   const ts = require('typescript'), clock = new VirtualClock(), diagnostics = [], violations = [], requests = [];
   const loaded = new Map(), modules = new Map();
-  const deny = label => { violations.push(label); throw new Error('OFFLINE_BOUNDARY_FORBIDDEN'); };
+  const deny = label => { violations.push(label); throw new Error(`OFFLINE_BOUNDARY_FORBIDDEN: ${label}`); };
   const blocked = label => new Proxy({}, { get: (_target, name) => () => deny(`${label}.${String(name)}`) });
   const ipc = {
     isNativeRuntime: true,
@@ -159,7 +161,8 @@ export function createFanLogFixture({ repoRoot = defaultRepo, handshake = UNAVAI
     if (key === 'src/bridge/api.ts') return api;
     if (key === 'src/bridge/ipc.ts') return ipc;
     if (key === 'src/bridge/fanFeature.ts') return { setFanNavigationControl() {} };
-    if (!SOURCE_FILES.has(key)) return deny('unreviewed-product-module');
+    if (key === 'src/bug-report/client.ts') return blocked('bug-report');
+    if (!SOURCE_FILES.has(key)) return deny(`unreviewed-product-module:${key}`);
     if (modules.has(key)) return modules.get(key).exports;
     const absolute = fs.realpathSync(path.join(root, key));
     assert.equal(path.relative(root, absolute).replaceAll('\\', '/'), key, 'SOURCE_PATH_ESCAPED');
@@ -217,7 +220,7 @@ export function createFanLogFixture({ repoRoot = defaultRepo, handshake = UNAVAI
     },
   });
   return {
-    life, host, clock, diagnostics, violations, requests, api,
+    life, host, clock, diagnostics, violations, requests, api, wire,
     errorClass: fanApi.FanApiError,
     diagnosticsModule: load('src/bridge/fanDiagnostics.ts'),
     async explicitAttempt() { explicitRequests++; return clock.outcome(life.apply(CURVE)); },
@@ -319,8 +322,15 @@ export async function runFanLogRegression(options = {}) {
 
 export async function main(args = process.argv.slice(2)) {
   assert(args.length === 0 || (args.length === 2 && args[0] === '--output' && args[1] && !args[1].includes('\0')), 'EXPECTED_OPTIONAL_EXPLICIT_OUTPUT');
+  let save;
+  if (args.length) {
+    assert(!/[\\/]$/.test(args[1]), 'EXPECTED_OPTIONAL_EXPLICIT_OUTPUT');
+    const parent = path.dirname(args[1]);
+    save = preparePerformanceEvidence(parent, path.basename(args[1]), { allowExisting: true });
+    assert(fs.existsSync(parent), 'output directory must already exist');
+  }
   const result = await runFanLogRegression();
-  if (args.length) fs.writeFileSync(path.resolve(args[1]), JSON.stringify(result, null, 2) + '\n');
+  save?.(result);
   return result;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -287,7 +287,7 @@ static json nativeRtssMissingBridge(const std::wstring& dir) {
         detail = "RTSS 模板桥已安装但未启用，请在 RTSS 设置的插件页启用 YMCCOverlayBridge.dll；YMCC 无需重启";
     } else {
         state = "enabled_not_loaded";
-        detail = "RTSS 模板桥已安装并启用，但未连接，实时调节未生效。首次安装后请先退出游戏，再正常重启 RTSS 一次并重新应用监控；YMCC 无需重启。若仍失败，请导出日志检查插件加载";
+        detail = "RTSS 模板桥已安装并启用，但未连接，实时调节未生效。请先退出游戏，从托盘退出 RTSS，再在 YMCC 重新应用监控，由 YMCC 修复插件并启动 RTSS；YMCC 无需重启。若仍失败，请导出日志检查插件加载";
     }
     return json{{"ok", false}, {"error", detail}, {"errorCode", "RTSS_BRIDGE_UNAVAILABLE"},
         {"bridgeState", state}, {"bridgeInstalled", installed}, {"bridgeEnabled", enabled}};
@@ -398,6 +398,7 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     if(beforeLogonDispatch){
         bool enabled=false;
         try {enabled=beforeLogonDispatch();}catch(...){}
+        if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
         if(!enabled)return denied("RTSS_LOGON_TASK_RETIRED");
     }
     const auto bridge=nativeRtssProvisionBridgeLocked(fspath::path(dir),current,true);

@@ -69,6 +69,6 @@ async function main(){
    assert.equal(f.h.applied.length,before+(newOn?1:0),'a staged first ON must replay once, while explicit OFF without another ON stays off');if(newOn){assert.deepEqual(f.h.applied.at(-1),B);assert.equal(f.life.state,'ready');}else assert.equal(f.life.hasControlIntent,false);
   }finally{slot.release();await old;await f.life.close().catch(()=>{});}
  });
- const report={ok:results.every(x=>x.ok),checks:results.length,results,scope:'real FanHostLifecycle queue and cleanup; inert Host adapter/launcher/native facts; no device/CPU comparison'};console.log(JSON.stringify(report));process.exitCode=report.ok?0:1;
+ const report={ok:results.every(x=>x.ok),checks:results.length,results,hardwareCalls:0,scope:'real FanHostLifecycle queue and cleanup; inert Host adapter/launcher/native facts; no device/CPU comparison'};console.log(JSON.stringify(report));process.exitCode=report.ok?0:1;
 }
 void main().catch(e=>{console.error(e);process.exitCode=1;});

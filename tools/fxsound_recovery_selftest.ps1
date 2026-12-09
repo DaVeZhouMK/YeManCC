@@ -4,6 +4,8 @@ param(
     [switch]$Inventory,
     [switch]$NegativeControls,
     [switch]$ConfigStormOnly,
+    [switch]$KeepBuildArtifacts,
+    [switch]$KeepConfigSamples,
     [switch]$ProcessInventoryOnly,
     [string]$ProcessInventoryRepoRoot,
     [string]$OwnedPrivateRoot,
@@ -16,7 +18,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # Optional software-only leaf of this original consumer. Its caller owns the Job/deadline.
 if ($ProcessInventoryOnly) {
-    if ($Inventory -or $NegativeControls -or $ConfigStormOnly) { throw 'ProcessInventoryOnly cannot combine with original selections' }
+    if ($Inventory -or $NegativeControls -or $ConfigStormOnly -or $KeepBuildArtifacts -or $KeepConfigSamples) { throw 'ProcessInventoryOnly cannot combine with original selections' }
     if (-not $OwnedPrivateRoot) { throw 'ProcessInventoryOnly requires an explicit owned private root' }
     $selectedRepo = if ($ProcessInventoryRepoRoot) { [IO.Path]::GetFullPath($ProcessInventoryRepoRoot) } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')) }
     $leafArguments = @((Join-Path $PSScriptRoot 'fxsound_process_inventory_selftest.mjs'),'--repo-root',$selectedRepo,'--owned-private-root',$OwnedPrivateRoot,'--output-dir',$EvidenceDir)
@@ -33,11 +35,24 @@ if ($ProcessInventoryOnly) {
 }
 if ($ProcessInventoryRepoRoot -or $OwnedPrivateRoot -or $SourceOverride -or $MainGetStateHunk -or $ProcessInventoryPrepareOnly -or $ExecutionBudgetContext -or $ExecutionBudgetNonce) { throw 'Process inventory options require ProcessInventoryOnly' }
 if($ConfigStormOnly -and $NegativeControls){throw 'ConfigStormOnly and original recovery NegativeControls are separate selections'}
+if($KeepConfigSamples -and !$ConfigStormOnly){throw 'KeepConfigSamples requires ConfigStormOnly'}
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$evidence = [IO.Path]::GetFullPath($EvidenceDir)
+$workspace = 'G:\YeManCC-Work'
+$evidence = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir))
+if (!$evidence.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Evidence must stay inside G:\YeManCC-Work' }
 if ($evidence.StartsWith($repo.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Evidence must be outside source' }
 if (Test-Path -LiteralPath $evidence) { throw 'Evidence directory must be new' }
+function Assert-FixturePath([string]$Path) {
+    for ($at = $Path; $at -and $at.Length -ge $workspace.Length; $at = [IO.Path]::GetDirectoryName($at)) {
+        $item = Get-Item -LiteralPath $at -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Fixture path is redirected: $at" }
+    }
+}
+Assert-FixturePath $evidence
 New-Item -ItemType Directory -Path $evidence | Out-Null
+$oldTemp, $oldTmp, $oldTmpDir = $env:TEMP, $env:TMP, $env:TMPDIR
+$env:TEMP = $env:TMP = $env:TMPDIR = $evidence
+try {
 $vcRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC'
 $compiler = Get-ChildItem -LiteralPath (Join-Path $vcRoot 'Tools\MSVC') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
@@ -99,5 +114,61 @@ if ($NegativeControls) {
 foreach ($file in $inputs) {
     if ((Get-FileHash -LiteralPath (Join-Path $repo $file) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hashes[$file]) { throw 'Source changed during tests' }
 }
-[ordered]@{pass=$true;configurationOnly=[bool]$ConfigStormOnly;sourceHashes=$hashes;results=$results;inventoryReadOnly=[bool]$Inventory;audioDefaultsWritten=$false;installedApplicationMutated=$false;scope='production recovery/control consumers with memory audio/process ports, isolated real configuration/preset files and optional read-only live audio inventory'} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'result.json') -Encoding utf8
+$buildArtifacts = @(foreach ($run in $results) {
+    foreach ($leaf in 'test.obj','test.exe') {
+        $file = Join-Path (Join-Path $evidence $run.name) $leaf
+        Assert-FixturePath $file
+        $item = Get-Item -LiteralPath $file
+        [ordered]@{path="$($run.name)/$leaf";bytes=$item.Length;sha256=(Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant();retained=$true}
+    }
+})
+$sampleDirs = @()
+$sampleArtifacts = @(if ($ConfigStormOnly) {
+    $sampleRoot = Join-Path $evidence 'production\owned-config'
+    $sampleDir = Join-Path $sampleRoot 'FxSound'
+    $sampleDirs = @($sampleDir, $sampleRoot)
+    foreach ($dir in $sampleDirs) {
+        Assert-FixturePath $dir
+        foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
+            Assert-FixturePath $item.FullName
+            if ($dir -eq $sampleRoot -and $item.PSIsContainer -and $item.Name -ceq 'FxSound') { continue }
+            $expected = if ($dir -eq $sampleRoot) { $item.Name -ceq 'backup.fac' } else { $item.Name -cmatch '^FxSound\.settings(?:\.ymcc-invalid-[0-9]+-[0-9]+-[0-9]+)?$' }
+            if ($item.PSIsContainer -or !$expected) { throw "Unexpected configuration sample, leaving files intact: $($item.FullName)" }
+            [ordered]@{path=$item.FullName.Substring($evidence.Length+1);bytes=$item.Length;sha256=(Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant();retained=$true}
+        }
+    }
+})
+$report = [ordered]@{pass=$false;configurationOnly=[bool]$ConfigStormOnly;sourceHashes=$hashes;results=$results;buildArtifacts=$buildArtifacts;configSampleArtifacts=$sampleArtifacts;inventoryReadOnly=[bool]$Inventory;audioDefaultsWritten=$false;installedApplicationMutated=$false;scope='production recovery/control consumers with memory audio/process ports, isolated real configuration/preset files and optional read-only live audio inventory'}
+$resultPath = Join-Path $evidence 'result.json'
+$report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resultPath -Encoding utf8
+try {
+    if (!$KeepBuildArtifacts) {
+        foreach ($artifact in $buildArtifacts) {
+            $file = Join-Path $evidence $artifact.path
+            Assert-FixturePath $file
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $artifact.sha256) { throw "Build artifact changed before cleanup: $file" }
+            Remove-Item -LiteralPath $file
+            $artifact.retained = $false
+        }
+    }
+    if ($ConfigStormOnly -and !$KeepConfigSamples) {
+        foreach ($artifact in $sampleArtifacts) {
+            $file = Join-Path $evidence $artifact.path
+            Assert-FixturePath $file
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $artifact.sha256) { throw "Configuration sample changed before cleanup: $file" }
+            Remove-Item -LiteralPath $file
+            $artifact.retained = $false
+        }
+        foreach ($dir in $sampleDirs) {
+            Assert-FixturePath $dir
+            [IO.Directory]::Delete($dir, $false)
+        }
+    }
+    $report.pass = $true
+} finally {
+    $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resultPath -Encoding utf8
+}
 if($ConfigStormOnly){Write-Output 'PASS FxSound configuration storm'}else{Write-Output 'PASS FxSound startup recovery'}
+} finally {
+    $env:TEMP, $env:TMP, $env:TMPDIR = $oldTemp, $oldTmp, $oldTmpDir
+}

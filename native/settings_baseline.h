@@ -9,6 +9,21 @@ namespace ymcc::settingsBaseline {
 using Json = nlohmann::json;
 inline constexpr const char* kId = "ymcc-settings";
 inline constexpr long long kRevision = 1;
+// A durable ordinary mouse change takes precedence over an already applied
+// scene on process reopen. Retire only the runtime preset, not the scene draft.
+inline void retireBootMousePresetOnPreferenceChange(const Json& before, Json& after) {
+    using Pointer = Json::json_pointer;
+    static const Pointer preset("/extensions/bootModes/activeSnapshot/input/desktopMousePreset");
+    static const Pointer input("/extensions/bootModes/activeSnapshot/input");
+    static const Pointer mode("/gamepad/mouseMode"), backend("/gamepad/mouseBackend");
+    if (!after.contains(preset)) return;
+    const auto changed = [&](const Pointer& key, const Json& fallback) {
+        const auto& a = before.contains(key) ? before.at(key) : fallback;
+        const auto& b = after.contains(key) ? after.at(key) : fallback;
+        return a != b;
+    };
+    if (changed(mode, "auto") || changed(backend, "ymcc")) after.at(input).erase("desktopMousePreset");
+}
 inline bool integer(const Json& value) {
     if (!value.is_number()) return false;
     const auto number = value.get<double>();

@@ -11,7 +11,7 @@ import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ disabled?: boolean }>();
 const state = shallowRef<DesktopMouseProfileState>();
@@ -57,13 +57,18 @@ const groups = [{name:'左摇杆',stick:'left',glyph:'shared_lstick',buttons:[10
 let alive=true;
 let active=false;
 let scope:string|undefined;
+let scopePublication:number|undefined;
 const powerReadRequest=ref(0);
 let operation:AbortController|undefined;
 let profileRead:{confirmed:boolean;canRetry:boolean}|undefined;
 let stopPower:(()=>void)|undefined;
 const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle())=>
   !isNativeRuntime?'browser':state?.scopeReadbackPending?undefined:sharedPowerOperationKey(state);
-const scopeCurrent=()=>alive&&active&&scope!==undefined&&scope===powerKey();
+const scopeCurrent=()=>{
+  const power=getSharedPowerLifecycle();
+  return alive&&active&&scope!==undefined&&scope===powerKey(power)&&
+    (!isNativeRuntime||scopePublication===power?.publicationRevision);
+};
 const operationCurrent=(task:AbortController)=>operation===task&&scopeCurrent();
 const acquireBackgroundHold = inject(controllerEditorBackgroundHoldKey, null);
 let releaseBackgroundHold: (() => void) | undefined;
@@ -74,6 +79,7 @@ let widthSession = false;
 function reconcileWidth() {
   if (!ownsMainWindow) return;
   const opened = alive ? draft.value : undefined;
+  const permit = opened ? captureSharedPowerPublicationPermit() : null;
   widthRequests = widthRequests.then(async () => {
     if (!opened) {
       if (!widthSession) return;
@@ -81,10 +87,8 @@ function reconcileWidth() {
       await windowApi.controllerEditorWidth(widthOwner, false);
       return;
     }
-    if (!alive || draft.value !== opened || widthSession) return;
-    // Retire even a timed-out request: the original message may already have reached Native.
-    widthSession = true;
-    const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2);
+    if (!alive || draft.value !== opened || widthSession || !permit?.current()) return;
+    const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2, permit);
     widthSession = receipt.ok;
   }).catch(() => undefined);
 }
@@ -278,17 +282,20 @@ function retireScope(){
 }
 function updatePower(state:SharedPowerLifecycleSnapshot|null){
   const next=powerKey(state);
-  if(next===scope)return;
+  const publication=isNativeRuntime&&next?state?.publicationRevision:undefined;
+  if(next===scope&&publication===scopePublication)return;
   scope=next;
+  scopePublication=publication;
   retireScope();
   if(active&&scope)++powerReadRequest.value;
 }
 // The parent may unmount this editor on the same power publication.
 watch(powerReadRequest,()=>void refresh(),{flush:'post'});
-function activate(){if(!active){active=true;scope=powerKey();void refresh();}}
+function activate(){if(!active){const power=getSharedPowerLifecycle();active=true;scope=powerKey(power);
+  scopePublication=isNativeRuntime&&scope?power?.publicationRevision:undefined;void refresh();}}
 onMounted(()=>{
   if(isNativeRuntime)stopPower=onSharedPowerLifecycle(updatePower,{
-    observeNotificationSequence:true,observeSuspendSerial:true,
+    observeNotificationSequence:true,observePublicationRevision:true,observeSuspendSerial:true,
     onReadyRecheck:state=>{
       if(!scopeCurrent()||current.value||powerKey(state)!==scope)return;
       if(!profileRead)++powerReadRequest.value;

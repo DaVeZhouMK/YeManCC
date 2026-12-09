@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Candidate,[Parameter(Mandatory)][string]$Evidence)
+param([Parameter(Mandatory)][string]$Candidate,[Parameter(Mandatory)][string]$Evidence,[switch]$IncludeModeTransitions)
 
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath($Evidence)
@@ -28,6 +28,10 @@ try {
         [IO.File]::WriteAllText($file,$valid)
         $request=(Read-BootSteamAdmission -CaptureRequest).Request
         if($null -eq $request){throw 'Expected initial launch authority'}
+        $explicitNull=$valid.Replace('"revision":7','"revision":7,"preparation":{"schema":1,"mode":"'+$mode+'","enabled":true,"revision":6,"observedBoot":null}')
+        [IO.File]::WriteAllText($file,$explicitNull,$utf8)
+        $explicitNullRequest=(Read-BootSteamAdmission -CaptureRequest).Request
+        if($null -eq $explicitNullRequest){throw 'An explicit null boot identity must remain valid'}
         foreach($case in @(
             @{Name='legacy';Json=$valid;Allowed=$true},
             @{Name='current schema';Json='{"schemaVersion":1,'+$valid.Substring(1);Allowed=$true},
@@ -53,6 +57,7 @@ try {
             @{Name='mis-cased root schema';Json='{"SchemaVersion":1,'+$valid.Substring(1);Allowed=$false},
             @{Name='mis-cased prepare bank';Json=$valid.Replace('"revision":7','"revision":7,"Preparation":{"schema":1,"mode":"'+$mode+'","enabled":true,"revision":6,"observedBoot":null}');Allowed=$false},
             @{Name='mis-cased prepare identity';Json=$valid.Replace('"revision":7','"revision":7,"preparation":{"schema":1,"mode":"'+$mode+'","enabled":true,"Revision":6,"observedBoot":null}');Allowed=$false},
+            @{Name='missing preparation boot identity';Json=$valid.Replace('"revision":7','"revision":7,"preparation":{"schema":1,"mode":"'+$mode+'","enabled":true,"revision":6}');Allowed=$false},
             @{Name='unrelated uppercase key';Json='{"UnrelatedExtension":true,'+$valid.Substring(1);Allowed=$true},
             @{Name='one byte below limit';Json=$valid.PadRight($limit-1);Allowed=$true},
             @{Name='exact byte limit';Json=$valid.PadRight($limit);Allowed=$true},
@@ -67,11 +72,49 @@ try {
             foreach($phase in @('capture','revalidate')) {
                 $allowed=$false;$errorText=''
                 try {
-                    $value=if($phase -eq 'capture'){Read-BootSteamAdmission -CaptureRequest}else{Read-BootSteamAdmission -ExpectedRequest $request}
+                    $expectedRequest=if($case.Name -ceq 'missing preparation boot identity'){$explicitNullRequest}else{$request}
+                    $value=if($phase -eq 'capture'){Read-BootSteamAdmission -CaptureRequest}else{Read-BootSteamAdmission -ExpectedRequest $expectedRequest}
                     $allowed=$value.Allowed -eq $true
                 }catch{$errorText=$_.Exception.Message}
                 $rows.Add([pscustomobject]@{mode=$mode;case=$case.Name;phase=$phase;expected=$case.Allowed;allowed=$allowed;error=$errorText})
                 if((Get-FileHash -LiteralPath $file).Hash -cne $before){throw 'Admission rewrote settings'}
+            }
+        }
+        if ($IncludeModeTransitions) {
+            $other=if ($mode -ceq 'steam') {'xbox-steam'}else{'steam'}
+            $origin=ConvertFrom-Json -InputObject $valid
+            $origin.extensions.bootModes | Add-Member -NotePropertyName preparation -NotePropertyValue ([pscustomobject]@{schema=1;mode=$mode;enabled=$true;revision=7;observedBoot='first-boot'})
+            $serialized=$origin | ConvertTo-Json -Depth 10 -Compress
+            [IO.File]::WriteAllText($file,$serialized,$utf8)
+            $existing=(Read-BootSteamAdmission -CaptureRequest).Request
+            if ($null -eq $existing) {throw 'Expected initial prepared request'}
+            foreach ($transition in @(
+                @{Name='global';Mode='global';Enabled=$true;Capture=$false;Revalidate=$false},
+                @{Name='xbox';Mode='xbox';Enabled=$true;Capture=$false;Revalidate=$false},
+                @{Name='disabled';Mode=$mode;Enabled=$false;Capture=$false;Revalidate=$false},
+                @{Name='other Steam mode';Mode=$other;Enabled=$true;Capture=$true;Revalidate=$false},
+                @{Name='same revision replaced boot identity';Mode=$mode;Enabled=$true;Capture=$true;Revalidate=$false},
+                @{Name='unrelated mouse save';Mode=$mode;Enabled=$true;Capture=$true;Revalidate=$true}
+            )) {
+                $updated=ConvertFrom-Json -InputObject $serialized
+                $bank=$updated.extensions.bootModes
+                $bank.boot=$transition.Mode
+                $bank.bootEnabled=$transition.Enabled
+                if ($transition.Name -ceq 'other Steam mode') {$bank.preparation.mode=$other}
+                if ($transition.Name -ceq 'same revision replaced boot identity') {$bank.preparation.observedBoot='replacement-boot'}
+                if ($transition.Name -ceq 'unrelated mouse save') {
+                    $bank.revision++
+                    $updated | Add-Member -NotePropertyName gamepad -NotePropertyValue @{mouseMode='auto';mouseBackend='ymcc'}
+                }
+                [IO.File]::WriteAllText($file,($updated | ConvertTo-Json -Depth 10 -Compress),$utf8)
+                $before=(Get-FileHash -LiteralPath $file).Hash
+                foreach ($phase in 'capture','revalidate') {
+                    $value=if ($phase -ceq 'capture') {Read-BootSteamAdmission -CaptureRequest}else{Read-BootSteamAdmission -ExpectedRequest $existing}
+                    $expected=if ($phase -ceq 'capture') {$transition.Capture}else{$transition.Revalidate}
+                    $allowed=$value.Allowed -eq $true
+                    $rows.Add([pscustomobject]@{mode=$mode;case=$transition.Name;phase=$phase;expected=$expected;allowed=$allowed;reason=$value.Reason})
+                    if ((Get-FileHash -LiteralPath $file).Hash -cne $before) {throw 'Admission rewrote settings after mode transition'}
+                }
             }
         }
         # Revalidate the same preparation key while only the document revision changes.

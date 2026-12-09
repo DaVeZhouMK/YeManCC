@@ -2,20 +2,55 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, shallowRef } from 'vue';
 import { invoke, on } from '@/bridge/ipc';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { createUsbipUpgradeStatusController, unverifiedUsbipUpgradeStatus, usbipUpgradePresentation, usbipUpgradeHasError,
   USBIP_UPGRADE_READ_TIMEOUT_MS } from '@/bridge/usbipUpgradeStatus';
 
 const props = defineProps<{ errorsOnly?: boolean }>();
 const status = shallowRef(unverifiedUsbipUpgradeStatus());
 const presentation = computed(() => usbipUpgradePresentation(status.value));
+function observationPower() {
+  const current = getSharedPowerLifecycle();
+  const key = sharedPowerOperationKey(current), powerScope = sharedPowerWriteScope(current);
+  const revision = current?.publicationRevision;
+  if (current?.known !== true || current.scopeReadbackPending || !key || !powerScope ||
+      revision === undefined || !Number.isSafeInteger(revision) || revision < 0) return null;
+  return { key, wire:{powerScope, powerPublicationRevision:revision} };
+}
+const retiredObservation = Symbol('retired USBIP observation');
+function currentObservation(value: unknown): boolean {
+  if (value === retiredObservation) return false;
+  const upgrade = (value as {usbipUpgrade?: {observationOnly?: unknown; observationPower?: {powerScope?: unknown; powerPublicationRevision?: unknown}}}|null)?.usbipUpgrade;
+  if (upgrade?.observationOnly !== true) return true;
+  const current = observationPower(), proof = upgrade.observationPower, scope = proof?.powerScope;
+  return !!current && proof?.powerPublicationRevision === current.wire.powerPublicationRevision &&
+    Array.isArray(scope) && scope.length === 3 && current.wire.powerScope.every((part,index) => scope[index] === part);
+}
 const controller = createUsbipUpgradeStatusController({
-  read: signal => invoke('gamepad.driverSetup.get', { refreshUsbip: true }, { signal, timeoutMs: USBIP_UPGRADE_READ_TIMEOUT_MS }),
+  async read(signal) {
+    const power = isUiVisible() ? observationPower() : null;
+    const options = {signal,timeoutMs:USBIP_UPGRADE_READ_TIMEOUT_MS};
+    if (!power) return invoke('gamepad.driverSetup.get', {cachedUsbip:true}, options);
+    const result = await invoke('gamepad.driverSetup.get', {refreshUsbip:true,...power.wire}, options);
+    const live = observationPower();
+    return live?.key === power.key && live.wire.powerPublicationRevision === power.wire.powerPublicationRevision
+      ? result : retiredObservation;
+  },
+  acceptObservation: currentObservation,
   subscribe: handler => on('gamepad.driverSetup', handler),
   isVisible: isUiVisible,
   watchVisibility: handler => onUiVisibilityChange(state => handler(state.visible)),
   watchRefresh: handler => {
     const stops = ['window.restored', 'window.maximized', 'window.summoned', 'window.focus'].map(event => on(event, handler));
     window.addEventListener('focus', handler);
+    let prior = observationPower();
+    stops.push(onSharedPowerLifecycle(() => {
+      const next = observationPower();
+      const newScope = next?.key !== prior?.key;
+      if (!newScope && next?.wire.powerPublicationRevision === prior?.wire.powerPublicationRevision) return;
+      prior = next;
+      controller.powerObservationChanged(newScope, !!next);
+    },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true}));
     return () => { for (const stop of stops) stop(); window.removeEventListener('focus', handler); };
   },
   changed: next => { status.value = next; },

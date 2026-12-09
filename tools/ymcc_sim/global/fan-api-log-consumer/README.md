@@ -34,12 +34,12 @@ const consumed = await consumeFanApiRecords(records, { repoRoot, sourceIdentity,
 ## 自有夹具执行
 
 ```text
-node tools/ymcc_sim/global/fan-api-log-consumer/run.mjs --fixture --evidence-dir <新的绝对证据目录>
+node tools/ymcc_sim/global/fan-api-log-consumer/run.mjs --fixture
 ```
 
 夹具复用 `createFanSignalFixture`，仅调用真实 lifecycle.start 与 getState、既有 NoIO传输失败开关。原生产日志模块真实发出版本2字段，原字节以 JSONL 归档到当前证据目录。无原生Host、外网、设置、硬件或真实睡眠。不会读用户 ZIP。
 
-独立 JSONL 输入需显式 `--input-jsonl <绝对路径.jsonl> --source-sha256 <原字节SHA> --evidence-dir <新目录>`。输入不被原样复制到输出报告，仅自有合成夹具才归档原投影。此入口不代替普通ZIP接线。
+独立 JSONL 输入需显式 `--input-jsonl <绝对路径.jsonl> --source-sha256 <原字节SHA>`。默认只输出摘要；可用 `--evidence-dir` 保留证据，目录须是 `G:\YeManCC-Work` 内的新绝对路径，且父目录已存在、无重定向。输入不被原样复制到输出报告，仅自有合成夹具才归档原投影。此入口不代替普通ZIP接线。
 
 `PASS` 表示这些输入的解析与软件消费者链已执行，并不表示每个观察到的操作成功：正例中握手接受，12029仍为拒绝，写入次数0、物理收据0。源派生重构及来源缺口在 scope 中保留。
 

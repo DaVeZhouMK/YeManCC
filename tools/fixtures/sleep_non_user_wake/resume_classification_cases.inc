@@ -25,6 +25,7 @@ void baseCycle(bool pid,bool nonUser,bool admitSuspend=true){
  g_recoveryPowerBoundary.revocations=g_sharedPowerRevocations.revocations=0;
 #endif
  g_sgResumeClassification.origin=g_sgResumeClassification.attemptTick=g_sgResumeClassification.firstReceiptTick=g_sgResumeClassification.deadlineTick=g_sgResumeClassification.interactiveReceiptTick=0;
+ g_sgResumeClassification.firstReceiptFileTime=0;
 #endif
  sgObserveEntryFailureDisplay(0,"field-session-off");
  if(admitSuspend){handleSuspendAdmission();g_sgPauseWorkCompletedGeneration=generation;}
@@ -91,7 +92,8 @@ void suspendOnlyCannotQualifyNonUserRetry(){
  passed("standalone-507-cannot-borrow-suspend-origin");
 }
 void queued506AcrossS4Ingress(){
- reset();
+ // Isolate this original-107 vector from the previous case's PBT receipts.
+ baseCycle(false,false,false);
  const auto entry=nowFile;
  originalEntry(entry);
  g_sgLatestSleepEntryFileTime=entry;
@@ -109,7 +111,18 @@ void queued506AcrossS4Ingress(){
  g_sgOriginalHibernateIngress={};
  passed("direct-queued-506-respects-original-107-ingress");
 }
-void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0){
+void deliverOriginalEntryWithJournalFault(ULONGLONG origin,const char* fault){
+ if(!fault){handle506(1,origin);return;}
+ static const char* event=nullptr;static unsigned hits=0;
+ event=fault;hits=0;
+ fixtureSleepFactHook=[](const char* name){if(strcmp(name,event)==0){++hits;throw std::runtime_error(event);}};
+ bool escaped=false;
+ try{handle506(1,origin);}catch(...){escaped=true;}
+ fixtureSleepFactHook=nullptr;
+ check(hits==1,"late original 506 missed selected journal fault");
+ if(escaped)throw std::runtime_error(std::string("late original 506 unwound at ")+fault);
+}
+void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0,const char* fault=nullptr){
  baseCycle(pid,nonUser);const auto gen=generation,origin=nowFile;
  // Both field durations preserve original-event time separately from GUI
  // collection. No DRIPS zero or event category alone is a failure assertion.
@@ -120,7 +133,10 @@ void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0){
  check(g_sgTask.generation==gen&&g_sgRepairEligible,"early PBT cleared shared sleep task");
  check(requestCount==0,"broadcast alone dispatched sleep");
  if(order==2)sgNoteExternalDeviceNodeChange();
- if(order!=1)handle506(1,origin);
+ const auto firstDeadline=classificationTimerDue;
+ if(order!=1)deliverOriginalEntryWithJournalFault(origin,fault);
+ if(fault)check(firstDeadline&&classificationTimerDue==firstDeadline&&frozen&&!requestCount,
+                "late original 506 changed the first classification deadline or game lease");
  check(generation==gen,"late original506 allocated another generation");
  check(sgSleepTimeoutOriginalIntent()==origin,"late original506 lost independent timeout arm");
  const auto exit=origin+(durationUs?durationUs:(order==1?2985537ULL:3675033ULL))*10ULL;
@@ -128,7 +144,7 @@ void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0){
  check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure,"late507 failed shared fast admission");
  check(requestCount==0&&timerDue,"classification must use original scheduled retry");
  dispatch();check(requestCount==1,"actual retry dispatch missing");
- passed(std::string("field-pbt-late506-507/nonUser=")+(nonUser?"on":"off")+"/pid="+(pid?"yes":"no")+"/order="+std::to_string(order)+(durationUs?"/durationUs="+std::to_string(durationUs):""));
+ passed(std::string("field-pbt-late506-507/nonUser=")+(nonUser?"on":"off")+"/pid="+(pid?"yes":"no")+"/order="+std::to_string(order)+(durationUs?"/durationUs="+std::to_string(durationUs):"")+(fault?std::string("/fault=")+fault:""));
 }
 // Model the AMD USB4 receipt order in the actual coordinator, rather than
 // asking the legacy extraction (hardwired to no hold) to stand in for it.
@@ -753,14 +769,18 @@ void publicationEndpointAdmission(){
  classificationConsumePublicationPost(classificationPostReceipt);g_sharedPowerProjectionPending=false;
 }
 #endif
-void wakeBeforeEntryGui(bool nonUser){
+void wakeBeforeEntryGui(bool nonUser,const char* fault=nullptr){
  baseCycle(false,nonUser);const auto original=nowFile,gen=generation;
  at(13000);originalEntry(original);resumeAutomatic();resumeInteractive();drainActualWake();
  at(14000);const auto exit=original+3600*10000ULL;g_sgLastKernel507EventFileTime=exit;handle507Native(32,exit);
  const auto due=timerDue;check(sgSleepRetryActive()&&due,"507 before506GUI did not admit retry");
- handle506(1,original);check(generation==gen&&sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure&&timerDue==due,"late506GUI reset admitted retry or generation");
+ deliverOriginalEntryWithJournalFault(original,fault);check(generation==gen&&sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure&&timerDue==due,"late506GUI reset admitted retry or generation");
  check(sgSleepTimeoutOriginalIntent()==original,"late506GUI after retry lost240s identity");
- dispatch();check(requestCount==1,"late506GUI canceled accepted retry");passed(nonUser?"507-before506GUI-nonUser-on":"507-before506GUI-nonUser-off");
+ dispatch();check(requestCount==1,"late506GUI canceled accepted retry");passed(std::string(nonUser?"507-before506GUI-nonUser-on":"507-before506GUI-nonUser-off")+(fault?std::string("/fault=")+fault:""));
+}
+void lateOriginalEntryJournalFaults(){
+ for(const char* event:{"user-standby","s0-intent-joined-pending-resume"})fieldScenario(false,true,0,0,event);
+ wakeBeforeEntryGui(false,"s0-intent-joined-classified-retry");
 }
 void queuedButtonWakeAcrossKernelEntry(int control){
  baseCycle(true,false);const auto original=nowFile,gen=generation;
@@ -860,6 +880,28 @@ void finalResumeBeforeRetryAttempt(bool critical){
  passed(critical?"old-critical-receipt-does-not-end-newer-timeout-attempt":
         "old-classic-interactive-receipt-does-not-end-newer-timeout-attempt");
 }
+void automaticResumeBeforeRetryAttempt(bool hibernate){
+ baseCycle(true,false);const auto origin=nowFile,gen=generation;
+ at(13000);originalEntry(origin);handle506(1,origin);
+ g_sgRetryInProgress=true;g_sgTask.retryKind=SgRetryKind::SleepTimeout;
+ g_sgInternalSleepRequest={SgRetryKind::SleepTimeout,15000,epoch+15000*10000ULL};
+ g_sgLastPowerButtonSleepIntentFileTime=0;
+ g_sgRepairEligible=false;
+ g_sgAutomaticSleepTarget=hibernate?ymcc::sleeprequest::Mode::Hibernate:ymcc::sleeprequest::Mode::Sleep;
+ at(14000);
+ check(sgIgnorePowerReturnBeforeCurrentIntent({1,nowTick,PBT_APMRESUMEAUTOMATIC,true,nowFile}),
+       "automatic resume receipt predating the current attempt entered recovery");
+ at(15000);
+ check(!sgIgnorePowerReturnBeforeCurrentIntent({2,nowTick,PBT_APMRESUMEAUTOMATIC,true,nowFile}),
+       "equal receipt tick was falsely treated as proof of an old automatic resume");
+ resumeAutomatic();drainActualWake();
+ check(frozen&&!resumeCount&&sgSleepRetryActive()&&generation==gen&&!requestCount,
+       "equal-tick automatic resume must keep the classic attempt and game lease until final wake");
+ at(16000);resumeCritical();drainActualWake();
+ check(!frozen&&resumeCount==1&&!sgSleepRetryActive()&&!requestCount,
+       "current final wake did not release the classic attempt exactly once");
+ passed(hibernate?"old-automatic-receipt-before-s4-attempt":"old-automatic-receipt-before-s3-attempt");
+}
 void criticalRenewsCancellationReady(){
  baseCycle(true,false);const auto gen=generation;
  at(13000);
@@ -884,6 +926,18 @@ void missingKernelEvidence(bool pid){
  const auto due=classificationTimerDue;at(due);sgResumeClassificationTick();drainActualWake();
  check(!classificationTimerDue&&!requestCount&&!frozen&&g_sgTask.generation==0,"missing all Kernel evidence failed normal bounded return");
  check(resumeCount==(pid?1:0)&&generation==gen&&sharedSleepWakeClassified(gen),"missing Kernel evidence changed exact owner or generation");
+ if(pid){
+  g_sgRetrySleepTimeout=false;sgSleepTimeoutStop("fixture-independent-timeout-off");
+  const auto original=g_sgResumeClassification.origin;
+  check(original!=0,"retired classification lost its original observation");
+  static unsigned hits=0;hits=0;
+  fixtureSleepFactHook=[](const char* event){if(strcmp(event,"s0-intent-ignored")==0){++hits;throw std::runtime_error("retired entry journal fault");}};
+  const bool ignored=sgJoinResumeEntryObservationOriginal(1,original);
+  fixtureSleepFactHook=nullptr;
+  check(ignored&&hits==1,"late original did not exercise the retired-entry branch");
+  check(generation==gen&&!requestCount&&!frozen&&resumeCount==1&&sharedSleepWakeClassified(gen),"retired original reopened a settled wake");
+  passed("retired-entry-original-remains-ignored-on-journal-failure");
+ }
  passed(pid?"missing506-and507-normal-return/pid=yes":"missing506-and507-normal-return/pid=no");
 }
 static const char* failingClassificationObserver=nullptr;
@@ -922,6 +976,104 @@ void classificationCompletionObserverFaults(){
   if(continued)passed(std::string("classification-completion-observer-fault/")+observer);
  }
  check(allContinue,"classification observer failure stranded the public wake or replayed a consumer");
+}
+void classificationTimerAcrossJournal506(){
+ for(int order:{-1,0,1,2,3,4}){
+  const bool idle=order==2,settings=order==3,manual=order==4;
+  baseCycle(true,false);const auto origin=nowFile,gen=generation;
+  at(13000);originalEntry(origin);resumeAutomatic();resumeInteractive();drainActualWake();
+  const auto receipt=nowFile,due=classificationTimerDue;
+  check(due>nowTick&&frozen&&!resumeCount&&!sharedSleepWakeClassified(gen),"journal 506: old resume did not enter classification");
+  const auto entry=order<0?receipt-1:order>0?receipt+1:receipt;
+  at(due);
+  // Callback journal is visible; do not publish a window entry, intent or generation.
+  g_sgKernelCycles.record(506,{entry,gen,idle?12:1});
+  check(g_sgKernelCycles.latest().entry.at==entry&&g_sgLatestUserSleepEntryFileTime.load()==origin,
+        "journal 506: fixture accidentally published successor intent");
+  for(auto& visits:classificationObserverVisits)visits=0;
+  fixtureClassificationSteamPort=classificationObserverFault;
+  if(settings){
+   g_sgRetryEntryFailure=g_sgRetrySleepTimeout=false;
+   consumeActualSettingsCancellation();
+  }else if(manual){
+   g_sgLastPowerButtonWakeEventFileTime=nowFile;g_sgOriginalPowerButtonWakeFileTime=nowFile;
+   handle507Native(1,nowFile);
+  }else sgResumeClassificationTick();
+  drainActualWake();
+  fixtureClassificationSteamPort=nullptr;
+  std::cout<<"CLASSIFICATION_TIMER_JOURNAL_506 "<<json{{"order",order},{"resumes",resumeCount},
+   {"steamClose",classificationObserverVisits[0]},{"steamInteractive",classificationObserverVisits[1]},
+   {"classified",sharedSleepWakeClassified(gen)},{"frozen",frozen}}.dump()<<std::endl;
+  check(!classificationTimerDue&&!requestCount&&generation==gen,"journal 506: timer changed generation or sent sleep");
+  if(manual){
+   check(!frozen&&resumeCount==1&&sharedSleepWakeClassified(gen)&&!classificationObserverVisits[1],
+         "journal 506: current button wake was suppressed or replayed the old interactive receipt");
+  }else if(order>0&&!idle){
+   check(frozen&&!resumeCount&&!sharedSleepWakeClassified(gen)&&!classificationObserverVisits[0]&&!classificationObserverVisits[1],
+         "journal 506: superseded timer published recovery for the old resume");
+   originalEntry(entry);handle506(1,entry);
+   at(nowTick+100);const auto wake=nowFile;
+   g_sgLastPowerButtonWakeEventFileTime=wake;g_sgOriginalPowerButtonWakeFileTime=wake;
+   handle507Native(1,wake);drainActualWake();
+   check(!frozen&&resumeCount==1&&!requestCount&&sharedSleepWakeClassified(generation),
+         "journal 506: current human wake did not recover once");
+  }else check(!frozen&&resumeCount==1&&sharedSleepWakeClassified(gen)&&classificationObserverVisits[0]==1&&
+              classificationObserverVisits[1]==1,"journal 506: same or older entry blocked normal recovery");
+  passed(std::string("classification-timer-journal-506/")+std::to_string(order));
+ }
+}
+static const std::function<void(const char*)>* classificationConsumerInjection=nullptr;
+static void classificationConsumerInjectionPort(const char* name){(*classificationConsumerInjection)(name);}
+void classificationConsumerAcrossJournal506(){
+ bool allCurrent=true;
+ const char* stages[]={"resume-classification-stopped","steam-close","steam-interactive","resume-classification-complete"};
+ for(int row:{0,1,2,3,4,5,6}){
+  const bool manual=row==6;
+  const int stage=manual?0:row<4?row:1;const bool stale=row<4||manual;
+  baseCycle(true,false);const auto origin=nowFile,gen=generation;at(13000);
+  originalEntry(origin);resumeAutomatic();resumeInteractive();drainActualWake();
+  const auto receipt=nowFile,due=classificationTimerDue;
+  check(due>nowTick&&frozen&&!resumeCount,"consumer journal 506: classification not held");
+  at(due);
+  unsigned inserted=0;unsigned visits[3]={};ULONGLONG entry=0;
+  const std::function<void(const char*)> hook=[&](const char* name){
+   for(int i=0;i<3;++i)if(strcmp(name,stages[i+1])==0)++visits[i];
+   if(strcmp(name,stages[stage])==0){
+    ++inserted;
+    if(manual)at(nowTick+1); // This 506 is newer even than the accepted 507.
+    entry=row==5?receipt:nowFile;
+    g_sgKernelCycles.record(506,{entry,gen,row==4?12:1});
+   }
+  };
+  // The production body crosses log and Steam ports; inject only the existing journal publication.
+  classificationConsumerInjection=&hook;
+  fixtureSleepFactHook=classificationConsumerInjectionPort;fixtureClassificationSteamPort=classificationConsumerInjectionPort;
+  if(manual){
+   g_sgLastPowerButtonWakeEventFileTime=nowFile;g_sgOriginalPowerButtonWakeFileTime=nowFile;
+   handle507Native(1,nowFile);
+  }else sgResumeClassificationTick();
+  drainActualWake();
+  fixtureSleepFactHook=nullptr;fixtureClassificationSteamPort=nullptr;classificationConsumerInjection=nullptr;
+  check(inserted==1&&generation==gen&&!classificationTimerDue&&!requestCount&&
+        (g_sgLatestUserSleepEntryFileTime.load()==origin),"consumer journal 506: invalid fixture order");
+  const bool correct=frozen==stale&&resumeCount==unsigned(!stale)&&sharedSleepWakeClassified(gen)==!stale&&
+    visits[0]==unsigned(!stale||stage>=1)&&visits[1]==unsigned(!stale||stage>=2)&&visits[2]==unsigned(!stale||stage>=3);
+  std::cout<<"CLASSIFICATION_CONSUMER_JOURNAL_506 "<<json{{"row",row},{"correct",correct},{"resumes",resumeCount},
+    {"frozen",frozen},{"classified",sharedSleepWakeClassified(gen)},{"visits",{visits[0],visits[1],visits[2]}}}.dump()<<std::endl;
+  allCurrent&=correct;
+  if(correct){
+   if(stale){
+    originalEntry(entry);handle506(1,entry);
+    at(nowTick+100);const auto wake=nowFile;
+    g_sgLastPowerButtonWakeEventFileTime=wake;g_sgOriginalPowerButtonWakeFileTime=wake;
+    handle507Native(1,wake);drainActualWake();
+    check(!frozen&&resumeCount==1&&!requestCount&&sharedSleepWakeClassified(generation),
+          "consumer journal 506: successor button could not release the retained lease once");
+   }
+   passed(std::string("classification-consumer-journal-506/")+std::to_string(row));
+  }
+ }
+ check(allCurrent,"classification completion sent a stale downstream recovery");
 }
 void actualSettingsCancellation(){
  baseCycle(true,false);const auto original=nowFile,gen=generation;
@@ -1057,8 +1209,8 @@ int main(int argc,char** argv){try{
   publicationEndpointAdmission();
 #endif
  }
- else if(argc==2&&strcmp(argv[1],"--classification-lifetime-only")==0){criticalDuringPending();oldResumeBeforeIndependentTimeout(true);oldResumeBeforeIndependentTimeout(false);oldResumeBeforeIndependentTimeout(true,true);finalResumeBeforeRetryAttempt(true);finalResumeBeforeRetryAttempt(false);criticalRenewsCancellationReady();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();}
- else if(argc==2&&strcmp(argv[1],"--classification-edge-only")==0){wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);for(int mode:{0,1,2})windowsHandoff(mode);for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);queued506AcrossS4Ingress();}
+ else if(argc==2&&strcmp(argv[1],"--classification-lifetime-only")==0){criticalDuringPending();oldResumeBeforeIndependentTimeout(true);oldResumeBeforeIndependentTimeout(false);oldResumeBeforeIndependentTimeout(true,true);finalResumeBeforeRetryAttempt(true);finalResumeBeforeRetryAttempt(false);automaticResumeBeforeRetryAttempt(false);automaticResumeBeforeRetryAttempt(true);criticalRenewsCancellationReady();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();classificationTimerAcrossJournal506();classificationConsumerAcrossJournal506();}
+ else if(argc==2&&strcmp(argv[1],"--classification-edge-only")==0){lateOriginalEntryJournalFaults();wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);for(int mode:{0,1,2})windowsHandoff(mode);for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);queued506AcrossS4Ingress();}
  else
  if(argc==2&&(strcmp(argv[1],"--s3")==0||strcmp(argv[1],"--caps-unknown")==0)){
   platformAoAc=false;platformCapsKnown=strcmp(argv[1],"--caps-unknown")!=0;
@@ -1067,6 +1219,7 @@ int main(int argc,char** argv){try{
   passed(argv[1]);
  }else{
   for(bool nonUser:{false,true})for(bool pid:{false,true})for(int order:{0,1,2})fieldScenario(nonUser,pid,order);
+  lateOriginalEntryJournalFaults();
   usb4InteractiveBeforeOriginalExit(false,false);usb4InteractiveBeforeOriginalExit(false,true);usb4InteractiveBeforeOriginalExit(true,false);
   for(const char* archive:{"amd_usb4_failure","intel_usb4_failure","amd_power_button_wake"})archivedUsb4Timeline(archive);
   archivedUsb4Timeline("amd_usb4_failure",true);archivedUsb4Timeline("amd_usb4_failure",true,true);
@@ -1093,7 +1246,7 @@ int main(int argc,char** argv){try{
   wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);
   for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);
   for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);
-  criticalDuringPending();oldResumeBeforeIndependentTimeout(true);oldResumeBeforeIndependentTimeout(false);oldResumeBeforeIndependentTimeout(true,true);finalResumeBeforeRetryAttempt(true);finalResumeBeforeRetryAttempt(false);criticalRenewsCancellationReady();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();
+  criticalDuringPending();oldResumeBeforeIndependentTimeout(true);oldResumeBeforeIndependentTimeout(false);oldResumeBeforeIndependentTimeout(true,true);finalResumeBeforeRetryAttempt(true);finalResumeBeforeRetryAttempt(false);criticalRenewsCancellationReady();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();classificationTimerAcrossJournal506();classificationConsumerAcrossJournal506();
  }
  std::cout<<"RESUME_CLASSIFICATION "<<json({{"cases",resumeCases},{"count",resumeCases.size()},{"actualCommon",true},{"actualWorkerArms",3},{"osSleep",false}}).dump()<<"\n";
  return 0;

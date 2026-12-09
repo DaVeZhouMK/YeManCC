@@ -16,27 +16,50 @@ static std::mutex mx;
 static Ticket latest;
 static unsigned long long serial=0;
 struct Tail {std::string bytes;json meta;};
-static Tail readTail(const std::wstring& path,DWORD cap=2*1024*1024) {
-    Tail t;t.meta={{"available",false},{"truncated",false},{"limitBytes",cap}};
+enum class TailStatus {Ok, MissingOrNotRegular, ReadDenied, SizeUnavailable, ReadFailed};
+struct TypedTail {
+    std::string bytes;
+    TailStatus status=TailStatus::MissingOrNotRegular;
+    bool truncated=false;
+    LONGLONG originalBytes=0;
+    DWORD copiedBytes=0,limitBytes=0,error=0;
+};
+template<bool Typed>
+static auto readTailCore(const std::wstring& path,DWORD cap=2*1024*1024) {
+    std::conditional_t<Typed,TypedTail,Tail> t;
+    if constexpr(Typed)t.limitBytes=cap;
+    else t.meta={{"available",false},{"truncated",false},{"limitBytes",cap}};
     const DWORD attr=GetFileAttributesW(path.c_str());
     if(attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) {
-        t.meta["reason"]="missing-or-not-regular-file";return t;
+        if constexpr(!Typed)t.meta["reason"]="missing-or-not-regular-file"; return t;
     }
     HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(h==INVALID_HANDLE_VALUE){t.meta["reason"]="read-denied";t.meta["win32Error"]=GetLastError();return t;}
+    if(h==INVALID_HANDLE_VALUE){
+        if constexpr(Typed){t.status=TailStatus::ReadDenied;t.error=GetLastError();}
+        else {t.meta["reason"]="read-denied";t.meta["win32Error"]=GetLastError();}
+        return t;
+    }
     LARGE_INTEGER size{};
-    if(!GetFileSizeEx(h,&size)||size.QuadPart<0){CloseHandle(h);t.meta["reason"]="size-unavailable";return t;}
+    if(!GetFileSizeEx(h,&size)||size.QuadPart<0){CloseHandle(h);if constexpr(Typed)t.status=TailStatus::SizeUnavailable;else t.meta["reason"]="size-unavailable";return t;}
     const auto take=static_cast<DWORD>(std::min<LONGLONG>(size.QuadPart,cap));
     LARGE_INTEGER offset{};offset.QuadPart=size.QuadPart-take;
     DWORD got=0;t.bytes.resize(take);
     const bool ok=SetFilePointerEx(h,offset,nullptr,FILE_BEGIN)&&ReadFile(h,t.bytes.data(),take,&got,nullptr);
     const DWORD error=ok?0:GetLastError();CloseHandle(h);
-    if(!ok){t.bytes.clear();t.meta["reason"]="read-failed";t.meta["win32Error"]=error;return t;}
-    t.bytes.resize(got);t.meta["available"]=true;t.meta["originalBytes"]=size.QuadPart;
-    t.meta["copiedBytes"]=got;t.meta["truncated"]=offset.QuadPart>0;
+    if(!ok){t.bytes.clear();
+        if constexpr(Typed){t.status=TailStatus::ReadFailed;t.error=error;}
+        else {t.meta["reason"]="read-failed";t.meta["win32Error"]=error;}
+        return t;
+    }
+    t.bytes.resize(got);
+    if constexpr(Typed){t.status=TailStatus::Ok;t.originalBytes=size.QuadPart;t.copiedBytes=got;t.truncated=offset.QuadPart>0;}
+    else {t.meta["available"]=true;t.meta["originalBytes"]=size.QuadPart;
+    t.meta["copiedBytes"]=got;t.meta["truncated"]=offset.QuadPart>0;}
     return t;
 }
+
+static Tail readTail(const std::wstring& path,DWORD cap=2*1024*1024){return readTailCore<false>(path,cap);}
 struct Leases {std::vector<SgWakeRecoveryEntry> entries;size_t count=0;bool blocked=false,owner=false;};
 // Requires g_sgOpMtx. Read-only, never modifies the automatic recovery batch.
 static Leases readLeases() {

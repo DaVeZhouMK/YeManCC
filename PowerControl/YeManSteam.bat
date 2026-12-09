@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 set "YEMAN_STARTUP_SOURCE=%~f0"
 set "YEMAN_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-if exist "C:\SOFT\NirCmd\nircmd.exe" (
+if not defined YEMAN_HOME_NETWORK_V1 if exist "C:\SOFT\NirCmd\nircmd.exe" (
     "C:\SOFT\NirCmd\nircmd.exe" exec hide "%YEMAN_PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$s=[IO.File]::ReadAllText($env:YEMAN_STARTUP_SOURCE,[Text.Encoding]::UTF8);$m='### YEMAN_SINGLE_BAT_POWERSHELL ###';& ([scriptblock]::Create($s.Substring($s.LastIndexOf($m)+$m.Length)))" >nul 2>&1
     if not errorlevel 1 exit /b 0
 )
@@ -11,6 +11,8 @@ exit /b %errorlevel%
 ### YEMAN_SINGLE_BAT_POWERSHELL ###
 $ErrorActionPreference='Stop'
 $env:PSModulePath=(Join-Path $PSHOME 'Modules')+';'+$env:PSModulePath
+$script:homeNetworkRendezvous=$env:YEMAN_HOME_NETWORK_V1
+Remove-Item Env:YEMAN_HOME_NETWORK_V1 -ErrorAction SilentlyContinue
 
 # Effects are injectable so this exact startup controller can be tested without
 # starting Steam/CSS/YMCC or ending any real process.
@@ -65,7 +67,6 @@ function Invoke-BootFlow($P) {
     $s=& $P.Snapshot -XboxOnly
     if(@($s.Xbox).Count){& $P.CloseXbox $s.Xbox}
     & $P.Log 'ymcc-launch-skipped' 'owner=standard-startup batLaunch=False'
-    if($P.ContainsKey('NetworkAcceleration')){& $P.NetworkAcceleration}
     $s=& $P.Snapshot
     if(@($s.Xbox).Count){& $P.CloseXbox $s.Xbox}
     $coldSteamLaunch=-not $s.SteamRunning
@@ -136,89 +137,32 @@ function Find-SteamExe {
     foreach($path in $paths){if([IO.File]::Exists($path)){return [IO.Path]::GetFullPath($path)}}
     return ''
 }
-function Get-BootNetworkTask {
-    $service=New-Object -ComObject Schedule.Service
-    $service.Connect()
-    Select-BootNetworkTask ($service.GetFolder('\'))
-}
-function Select-BootNetworkTask($Folder) {
-    # Prefer V15; read failures must not be mistaken for absence.
-    foreach($candidate in @(@{Name='\Steamcommunity302 V15';Arguments='--start-service'},@{Name='\Steamcommunity_302';Arguments=''})){
-        $task=Read-BootNetworkTask $Folder $candidate.Name $candidate.Arguments
-        if($task.ready){return $task}
-        if($task.state -notin @('task-missing','startup-disabled')){return $task}
-    }
-    return [pscustomobject]@{state='startup-disabled-or-unavailable';ready=$false}
-}
-function Read-BootNetworkTask($Folder,[string]$Name,[string]$ExpectedArguments) {
-    try{$registered=$Folder.GetTask($Name.Substring(1))}
-    catch{
-        for($errorValue=$_.Exception;$errorValue;$errorValue=$errorValue.InnerException){
-            if($errorValue.HResult -in @(-2147024894,-2147024893)){return [pscustomobject]@{state='task-missing';ready=$false}}
-        }
-        throw
-    }
-    $xml=$registered.Xml
-    if($xml.Length -gt 131072){return [pscustomobject]@{state='task-xml-too-large';ready=$false}}
-    $document=[Xml.XmlDocument]::new();$document.XmlResolver=$null;$document.LoadXml($xml)
-    if($document.DocumentType){return [pscustomobject]@{state='task-xml-doctype-rejected';ready=$false}}
-    $ns=[Xml.XmlNamespaceManager]::new($document.NameTable);$ns.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
-    $enabled=$document.SelectSingleNode('/t:Task/t:Settings/t:Enabled',$ns)
-    if($enabled -and $enabled.InnerText -ne 'true'){return [pscustomobject]@{state='startup-disabled';ready=$false}}
-    $triggers=$document.SelectNodes('/t:Task/t:Triggers/*',$ns)
-    if($triggers.Count -ne 1 -or $triggers[0].LocalName -ne 'LogonTrigger'){return [pscustomobject]@{state='logon-trigger-unverified';ready=$false}}
-    $logonEnabled=$triggers[0].SelectSingleNode('t:Enabled',$ns)
-    if($logonEnabled -and $logonEnabled.InnerText -ne 'true'){return [pscustomobject]@{state='logon-trigger-disabled';ready=$false}}
-    $instances=$document.SelectSingleNode('/t:Task/t:Settings/t:MultipleInstancesPolicy',$ns)
-    if($instances -and $instances.InnerText -ne 'IgnoreNew'){return [pscustomobject]@{state='duplicate-policy-unverified';ready=$false}}
-    $demand=$document.SelectSingleNode('/t:Task/t:Settings/t:AllowStartOnDemand',$ns)
-    if($demand -and $demand.InnerText -ne 'true'){return [pscustomobject]@{state='task-demand-disabled';ready=$false}}
-    $actions=$document.SelectNodes('/t:Task/t:Actions/*',$ns)
-    if($actions.Count -ne 1 -or $actions[0].LocalName -ne 'Exec'){return [pscustomobject]@{state='task-action-unverified';ready=$false}}
-    $command=$actions[0].SelectSingleNode('t:Command',$ns);$arguments=$actions[0].SelectSingleNode('t:Arguments',$ns)
-    $directory=$actions[0].SelectSingleNode('t:WorkingDirectory',$ns)
-    $argumentText=if($arguments){$arguments.InnerText.Trim()}else{''}
-    $image=if($command){$command.InnerText.Trim() -replace '^"([^"]+)"$','$1'}else{''}
-    if($image -ine 'C:\SOFT\steamcommunity\steamcommunity_302.cli.exe' -or $argumentText -cne $ExpectedArguments -or -not $directory -or $directory.InnerText.Trim() -ine 'C:\SOFT\steamcommunity'){return [pscustomobject]@{state='task-action-unverified';ready=$false}}
-    [pscustomobject]@{state='startup-enabled';ready=$true;task=$Name;singleInstance=$true}
-}
-function Get-BootNetworkProcess {
-    $found=[pscustomobject]@{state='absent';pid=0;birth=0L}
-    $processes=@([Diagnostics.Process]::GetProcessesByName('steamcommunity_302.cli'))
+# The Windows login task owns ordinary startup. A BAT without a Native
+# Home rendezvous does not request or retain a network launch.
+function Invoke-HomeBootNetworkRendezvous([string]$Key,$P) {
+    if($Key -cnotmatch '\A[0-9a-f]{32}\z'){return 'owner-unavailable'}
+    $name='Local\YeManCC.HomeNetwork.v1.'+$Key
+    $request=$null;$done=$null
     try{
-        foreach($process in $processes){
-            try{
-                if($process.Path -ieq 'C:\SOFT\steamcommunity\steamcommunity_302.cli.exe'){
-                    return [pscustomobject]@{state='running';pid=$process.Id;birth=$process.StartTime.ToUniversalTime().ToFileTimeUtc()}
-                }
-                # Unknown or another image with this name never authorizes another launch.
-                $found=[pscustomobject]@{state='process-identity-unverified';pid=$process.Id;birth=0L}
-            }catch{$found=[pscustomobject]@{state='process-identity-unverified';pid=$process.Id;birth=0L}}
-        }
-        return $found
-    }finally{foreach($process in $processes){$process.Dispose()}}
+        $request=& $P.OpenRequest ($name+'.Request')
+        $done=& $P.OpenDone ($name+'.Done')
+        if((& $P.Wait $done 0) -or -not (& $P.Signal $request)){return 'owner-retired'}
+        if(& $P.Wait $done 3000){return 'owner-finished'}
+        return 'owner-timeout'
+    }catch{return 'owner-unavailable'}
+    finally{if($done){$done.Dispose()};if($request){$request.Dispose()}}
 }
-function Invoke-BootNetworkAcceleration($P) {
-    try{
-        $task=& $P.Task
-        if(-not $task.ready){& $P.Log 'network-startup-skip' ('reason='+$task.state);return}
-        $running=& $P.Process
-        if($running.state -ne 'absent'){& $P.Log 'network-startup-skip' ('reason='+$running.state+' pid='+$running.pid+' birth='+$running.birth);return}
-        # Recheck the external launch race. Task Scheduler's verified IgnoreNew
-        # policy arbitrates a concurrent logon trigger of the same registered task.
-        $running=& $P.Process
-        if($running.state -ne 'absent'){& $P.Log 'network-startup-skip' ('reason='+$running.state+' pid='+$running.pid+' birth='+$running.birth);return}
-        $result=& $P.Request $task.task
-        & $P.Log 'network-startup-request' ('task='+$task.task+' stage=ymcc-companion requested=True submitted='+($result.Code -eq 0)+' code='+$result.Code+' waitForAcceleratorReady=False startupConfirmed=False detail='+([string]$result.Text).Substring(0,[Math]::Min(400,([string]$result.Text).Length)))
-    }catch{& $P.Log 'network-startup-failed' $_.Exception.Message}
-}
-function Start-BootNetworkAcceleration {
+function Signal-HomeBootNetworkReady {
+    if($null -eq $script:homeNetworkRendezvous){return}
+    $key=$script:homeNetworkRendezvous
+    $script:homeNetworkRendezvous=$null # consume the one Native stage
     $ports=@{
-        Task={Get-BootNetworkTask};Process={Get-BootNetworkProcess}
-        Request={param($Name)Start-Quiet (Join-Path $env:SystemRoot 'System32\schtasks.exe') ('/Run /TN "'+$Name+'"') -Capture}
-        Log={param($Event,$Detail)Write-BootLog $Event $Detail}
+        OpenRequest={param($Name)[Threading.EventWaitHandle]::OpenExisting($Name,[Security.AccessControl.EventWaitHandleRights]::Modify)}
+        OpenDone={param($Name)[Threading.EventWaitHandle]::OpenExisting($Name,[Security.AccessControl.EventWaitHandleRights]::Synchronize)}
+        Signal={param($Event)$Event.Set()};Wait={param($Event,$Ms)$Event.WaitOne($Ms)}
     }
-    Invoke-BootNetworkAcceleration $ports
+    $result=Invoke-HomeBootNetworkRendezvous $key $ports
+    Write-BootLog 'network-startup-owner' ('origin=gaming-home stage='+$result+' submitted=unknown')
 }
 function Request-Steam([bool]$Existing) {
     if(-not $script:steamExe){Write-BootLog 'steam-missing' 'install-path-not-found';return}
@@ -865,6 +809,8 @@ function Get-BootSteamRequestKey($Settings) {
             throw 'startup-selection-request-invalid'
         }
         Assert-BootSteamConfigKeys $p @('schema','mode','enabled','revision','observedBoot')
+        # Match the other settings readers: explicit null is valid, omission is not.
+        if($null -eq $p.PSObject.Properties['observedBoot']){throw 'startup-selection-request-invalid'}
         # Admission already validated the document revision; legacy absence means 0.
         $documentRevision=[long]$mode.revision
         if($p.schema -isnot [ValueType] -or $p.schema -is [bool] -or $p.schema -ne 1 -or
@@ -923,6 +869,12 @@ function Start-YeManBoot {
         Write-BootLog 'boot-mode-admission' ('mode='+$admission.Mode+' allowed='+$admission.Allowed+' reason='+$admission.Reason)
         if(-not $admission.Allowed){return 0}
         $script:bootSteamRequest=$admission.Request
+        if($null -ne $script:homeNetworkRendezvous){
+            # Admit after the existing boot mutex and settings proof, but before
+            # slow Window API compilation can spend the original Home deadline.
+            $current=Read-BootSteamAdmission -ExpectedRequest $script:bootSteamRequest
+            if($current.Allowed){Signal-HomeBootNetworkReady}
+        }
         $admin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         Write-BootLog 'boot-context' ('administrator='+$admin+' session='+$script:session)
         $script:steamExe=Find-SteamExe
@@ -939,7 +891,7 @@ function Start-YeManBoot {
             StartupAdmission={Read-BootSteamAdmission -ExpectedRequest $script:bootSteamRequest}
             Now={$clock.ElapsedMilliseconds};Wait={Start-Sleep -Milliseconds 500};Log={param($E,$D)Write-BootLog $E $D}
             Snapshot={param([switch]$XboxOnly)Get-BootSnapshot -XboxOnly:$XboxOnly};CloseXbox={param($P)Close-BootXbox $P}
-            NetworkAcceleration={Start-BootNetworkAcceleration};StartSteam={Request-Steam $false};ShowSteam={Request-Steam $true}
+            StartSteam={Request-Steam $false};ShowSteam={Request-Steam $true}
             FocusContext={Get-BootInputContext -RequireCurrentFrame};FocusSteam={param($Round,$Stage)Focus-Steam $Round $Stage};FocusAllowed={Test-BootStartupFocusForeground}
             Affinity={Set-BootAffinity}
             Checkpoint={param($Stage,$Snapshot)Write-BootCheckpoint $Stage $Snapshot}

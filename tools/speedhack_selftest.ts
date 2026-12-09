@@ -404,7 +404,7 @@ async function mainUncertainOwnership(){
  function load(name:string,deps:any={}){const module={exports:{}};nodeVm.runInNewContext(esbuild.transformSync(nodeFs.readFileSync(nodePath.join(process.cwd(),name),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,AbortController,console,TextEncoder,TextDecoder,queueMicrotask,crypto:globalThis.crypto,require:(name:string)=>{nodeAssert(Object.hasOwn(deps,name),'Unexpected dependency '+name);return deps[name];}});return module.exports as any;}
  class FixtureIpcRemoteError extends Error {}
  const unknownExits=new WeakMap<object,boolean>();
- function create(loseSecondApplyReceipt=false,holdFirstCleanupBeforeDispatch=false,holdFirstApplyBeforeDispatch=false,retiredCleanupReceipt:boolean|'lost'|'late'=false,recoveredCompletion:boolean|'not_dispatched'|{done:boolean;reads:number;intake?:{reads:number;failures:number;firstEmpty?:boolean}}=false){
+ function create(loseSecondApplyReceipt=false,holdFirstCleanupBeforeDispatch=false,holdFirstApplyBeforeDispatch=false,retiredCleanupReceipt:boolean|'lost'|'late'=false,recoveredCompletion:boolean|'not_dispatched'|{done:boolean;reads:number;intake?:{reads:number;failures:number;firstEmpty?:boolean}}=false,inventoryRetirement:{next:boolean;exit?:boolean}={next:false}){
   const recoveredKey='00000000-0000-4000-8000-000000000001';
   let completedKey:string|undefined=recoveredCompletion===true?recoveredKey:undefined;
   let pendingCompletion:(()=>void)|undefined;
@@ -421,7 +421,9 @@ async function mainUncertainOwnership(){
   const holdDispatch=()=>{let finish!:(error?:Error)=>void;heldDispatch=new Promise<void>((resolve,reject)=>{finish=error=>error?reject(error):resolve();});return finish;};
   const holdDetection=()=>{let release!:()=>void;heldDetection=new Promise<void>(resolve=>{release=resolve;});return release;};
   const detectGame=async()=>{const hold=heldDetection;heldDetection=undefined;if(hold)await hold;return selected?structuredClone(selected):null;};
+  const sharedModule=load('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:()=>{throw Error('private native read forbidden');},on:()=>{throw Error('private native listener forbidden');}}});
   const api=load('src/bridge/api.ts',{
+   './powerLifecycleState':sharedModule,
    '../bug-report/client':{captureBug:()=>{throw Error('unexpected diagnostic capture');}},
    '../bug-report/availability':{BUG_REPORTING_AVAILABLE:false},
    './steamInstallationFacts':load('src/bridge/steamInstallationFacts.ts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('unused boot preference write forbidden');}},'./ipc':{invoke:async(command:string,args:any,options?:{signal?:AbortSignal})=>{
@@ -437,14 +439,14 @@ async function mainUncertainOwnership(){
    if(command==='fs.readTextFile'){nodeAssert(files.has(args.path));return files.get(args.path);}
    if(command==='fs.writeTextFile'){nodeAssert(args.path.endsWith('speedhack.log'));files.set(args.path,args.content);return true;}
    if(command==='power.lifecycle')return powerReplyOverride??powerValue();
-   if(command==='proc.identities'){inventoryReads++;const hold=heldInventory;heldInventory=undefined;if(hold)await hold;return {known:inventoryKnown,processes:inventoryKnown&&inventoryPresent?[structuredClone(owned)]:[]};}
+   if(command==='proc.identities'){inventoryReads++;const hold=heldInventory;heldInventory=undefined;if(hold)await hold;if(inventoryRetirement.next){inventoryRetirement.next=false;return {known:false,processes:[],powerRetired:true};}return {known:inventoryKnown,processes:inventoryKnown&&inventoryPresent?[structuredClone(owned)]:[]};}
    if(command==='shell.pendingCleanupCompletions'){
     const intake=typeof recoveredCompletion==='object'&&recoveredCompletion.intake;
     if(intake&&++intake.reads<=intake.failures)throw Error('fixture cleanup list read failed');
     if(intake&&intake.firstEmpty&&intake.reads===1)return [];
     return [{key:recoveredKey,pid:222,processCreated:'222007',path:'C:/Fixture/safe-game.exe',disposition:'unconfirmed'}];
    }
-   if(command==='process.identity'){nodeAssert.equal(args.pid,222);nodeAssert.equal(args.exitOf,'222007');return {pid:222,exitOf:args.exitOf,exitConfirmed:!unknownExits.get(owner)&&(!inventoryPresent||owned.processCreated!==args.exitOf)};}
+   if(command==='process.identity'){nodeAssert.equal(args.pid,222);nodeAssert.equal(args.exitOf,'222007');if(inventoryRetirement.exit){inventoryRetirement.exit=false;return {pid:222,exitOf:args.exitOf,exitConfirmed:false,powerRetired:true};}return {pid:222,exitOf:args.exitOf,exitConfirmed:!unknownExits.get(owner)&&(!inventoryPresent||owned.processCreated!==args.exitOf)};}
    if(command==='shell.readCleanupCompletion'){
     nodeAssert.match(args.key,/^[0-9a-f-]{36}$/);
     nodeAssert.deepEqual([args.pid,args.processCreated,args.path],[222,'222007','C:/Fixture/safe-game.exe']);
@@ -464,7 +466,6 @@ async function mainUncertainOwnership(){
    return {exitCode:0,stdout:'RESULT:ok',stderr:''};
   }}});
   const powerEvents=new Map<string,any>(),powerTimers=new Map<number,any>();let timerId=0;
-  const sharedModule=load('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:()=>{throw Error('private native read forbidden');},on:()=>{throw Error('private native listener forbidden');}}});
   const shared=sharedModule.createSharedPowerLifecycleSource({read:()=>api.powerLifecycle.get(),listen:(name:string,fn:any)=>{powerEvents.set(name,fn);return()=>powerEvents.delete(name);},clock:{setTimeout:(fn:any,delay:number)=>{const id=++timerId;powerTimers.set(id,{fn,delay});return id;},clearTimeout:(id:number)=>powerTimers.delete(id)}});
   const sharedPorts={...shared,isSharedPowerLifecycleAdmitted:sharedModule.isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle:(fn:any,options?:any)=>{wakeObservers.add(fn);const stop=shared.onSharedPowerLifecycle(fn,options);return()=>{stop();wakeObservers.delete(fn);};}};
   const owner=load('src/bridge/speedhack.ts',{'./powerLifecycleState':sharedPorts,'./api':api,'./ipc':{IpcRemoteError:FixtureIpcRemoteError,on:(event:string,fn:any)=>{powerEvents.set(event,fn);return()=>powerEvents.delete(event);}},'./gamedetect':{detectGame,getCurrentGame:()=>selected,isGameStatusCurrent:()=>gameCurrent,subscribeGameStatus:(fn:any)=>{gameObservers.add(fn);fn(selected);return()=>gameObservers.delete(fn);},subscribeGameTargetReadiness:(fn:any)=>{readinessObservers.add(fn);fn(gameCurrent);return()=>readinessObservers.delete(fn);}}});
@@ -508,11 +509,11 @@ async function mainUncertainOwnership(){
  if(sleepOnly){
   const selected=process.argv.find(a=>a.startsWith('--sleep-mode='))?.slice('--sleep-mode='.length),all=['pending-ready','unknown-ready','late-old-ready','missed-ready','duplicate-ready','manual-power-boundary','mirror-power-boundary'];
   const confirmed=['confirmed-session-interrupted-inventory','confirmed-session-reselected','confirmed-session-same-generation','confirmed-session-missing-receipt','confirmed-session-inventory-transport-failed'];
-  const continuation=['same-generation-after-zero-dispatch','same-generation-before-zero-dispatch','same-generation-missing-receipt','same-generation-inventory-unknown','same-generation-inventory-rejected','same-generation-inventory-absent','coalesced-ready-retained-lease','coalesced-ready-zero-dispatch','coalesced-ready-missing-receipt','coalesced-ready-inventory-unconfirmed',...confirmed];
+  const continuation=['same-generation-after-zero-dispatch','same-generation-before-zero-dispatch','same-generation-missing-receipt','same-generation-inventory-unknown','same-generation-inventory-rejected','same-generation-inventory-absent','coalesced-ready-retained-lease','coalesced-ready-zero-dispatch','coalesced-ready-missing-receipt','coalesced-ready-inventory-unconfirmed','native-retired-inventory',...confirmed];
   const retiredReads=['held-inventory-releases-before-reply','held-power-releases-before-reply','held-inventory-ignores-abort','held-power-ignores-abort','same-scope-readmission','dispatched-cleanup-retains-receipt','target-change-retained-read','target-change-waits-ready','reentrant-ready-during-read-abort','retained-lease-reentrant-readmission'];
   const directReads=['direct-power-ready-successor','direct-power-fence-recovery'];
   const manualReads=['manual-direct-fence','manual-delayed-ready','manual-same-scope-readmission','manual-incomplete-ready','native-cleanup-denied-before-dispatch','native-apply-denied-before-dispatch'];
-  nodeAssert(!selected||selected==='startup-cleanup-readback'||selected==='settled-cleanup-crosses-suspend'||selected==='lost-cleanup-new-generation'||all.includes(selected)||continuation.includes(selected)||retiredReads.includes(selected)||directReads.includes(selected)||manualReads.includes(selected),'Unknown exact sleep cleanup boundary');
+  nodeAssert(!selected||selected==='startup-cleanup-readback'||selected==='settled-cleanup-crosses-suspend'||selected==='lost-cleanup-new-generation'||selected==='native-retired-exit'||all.includes(selected)||continuation.includes(selected)||retiredReads.includes(selected)||directReads.includes(selected)||manualReads.includes(selected),'Unknown exact sleep cleanup boundary');
   const modes=selected?[selected]:all,measurements:any[]=[];
   for(const mode of modes){
    if(mode==='startup-cleanup-readback'){
@@ -981,6 +982,41 @@ async function mainUncertainOwnership(){
     nodeAssert.equal(f.scripts.length,4);
     nodeAssert.equal(f.hooked,false);
     nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    results.push(mode);continue;
+   }
+   if(mode==='native-retired-exit'){
+    const retirement={next:false,exit:false},f=create(false,false,false,false,false,retirement);
+    await pending(f);await flush();const reads=f.inventoryReads;
+    f.setInventory(true,false);retirement.exit=true;
+    const old=f.emitCoalescedReady();await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1);
+    nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true,'retired exit evidence keeps the lease');
+    f.deliverPower(old);await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1);
+    const next=f.emitPower(true);await flush();
+    nodeAssert.equal(next.generation,old.generation);
+    nodeAssert.equal(next.suspendSerial,old.suspendSerial);
+    nodeAssert.equal(f.inventoryReads,reads+2,'new Ready retries a retired exact exit read');
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);
+    nodeAssert.equal(f.scripts.length,1,'confirmed exact exit settles without dispatching cleanup');
+    results.push(mode);continue;
+   }
+   if(mode==='native-retired-inventory'){
+    const retirement={next:false},f=create(false,false,false,false,false,retirement);
+    await pending(f);await flush();const reads=f.inventoryReads;
+    retirement.next=true;
+    const old=f.emitCoalescedReady();await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1);
+    nodeAssert.equal(f.scripts.length,1,'native-retired inventory must not submit cleanup');
+    nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true);
+    f.deliverPower(old);await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1,'duplicate Ready does not retry retired inventory');
+    const next=f.emitPower(true);await flush();
+    nodeAssert.equal(next.generation,old.generation);
+    nodeAssert.equal(next.suspendSerial,old.suspendSerial);
+    nodeAssert.equal(f.inventoryReads,reads+2,'new sequence may retry a retired read without requiring another suspend');
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,1);
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);
     results.push(mode);continue;
    }
    if(mode==='coalesced-ready-inventory-unconfirmed'){

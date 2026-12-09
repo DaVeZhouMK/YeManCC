@@ -188,7 +188,10 @@ static void driverObservation(const char* leaf,const std::string& path){
  check(loaded.state==duty::LoadState::Valid&&group&&owned,"actual Refresh reserves exact physical path in durable record before any driver call");
  check(group&&group->origin.host.pid==fixtureExpectedDebtHostPid,"driver dispatch preserves expected original Host responsibility");
  check(hidHideContainsPath(g_hidHideVisibilityJournal.hiddenByUs,path),"actual caller keeps local path responsibility before driver dispatch");
- operations.push_back({{"leaf",leaf},{"path",path},{"durableBeforeDriver",group!=nullptr},{"ownedAtDispatch",owned},{"recordRevision",loaded.record?loaded.record->revision:0}});
+ const bool writeAhead=group&&std::any_of(group->paths.begin(),group->paths.end(),[&](const auto& item){
+  return duty::detail::fold(item.instanceId)==duty::detail::fold(path)&&item.stage==duty::DispatchStage::HideMayHaveIssued;});
+ operations.push_back({{"leaf",leaf},{"path",path},{"durableBeforeDriver",group!=nullptr},{"ownedAtDispatch",owned},
+  {"recordRevision",loaded.record?loaded.record->revision:0},{"hideWriteAhead",writeAhead}});
 }
 namespace YmccFamily {static constexpr int LenovoLegionGo=2;}
 enum class YmccInterfacePolicy {Other,MsiClawDinput};struct Machine {int family=0;bool resolved=false;};static Machine g_machineIdentity;
@@ -503,6 +506,9 @@ static HidHidePhysicalIdentity prepareRogPartialRefresh(){
  fixtureRejectedHidePath=source.baseContainerDeviceInstanceId;
  check(!applyNative(),"ROG164155 initial real Apply fails only at the reserved original root driver leaf");
  check(operations.size()==3&&world.count(source.deviceInstanceId)&&!world.count(source.baseContainerDeviceInstanceId),"ROG164155 actual Apply hides child, then root pipe and CLI both fail without applying");
+ check(operations.size()==3&&operations[0]["hideWriteAhead"]==true&&operations[1]["hideWriteAhead"]==true&&
+  operations[2]["hideWriteAhead"]==true&&operations[0]["recordRevision"]==2&&operations[1]["recordRevision"]==3&&
+  operations[2]["recordRevision"]==3,"actual Apply puts dispatch-only evidence on disk before both driver leaves with no extra commit");
  const auto loaded=disk();const auto* child=pathOwner(loaded,source.deviceInstanceId);const auto* root=pathOwner(loaded,source.baseContainerDeviceInstanceId);
  check(pathCount(loaded)==2&&child&&root&&duty::sameOrigin(child->origin,root->origin)&&
   hidHideContainsPath(g_hidHideVisibilityJournal.hiddenByUs,source.deviceInstanceId)&&

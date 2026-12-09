@@ -1,16 +1,22 @@
 // Source wiring guard in addition to native cross-process policy tests.
 import fs from 'node:fs';import assert from 'node:assert/strict';
 const carrier=fs.readFileSync('native/monitor_desktop_hud.h','utf8'),policy=fs.readFileSync('native/monitor_hud_input_policy.h','utf8');const cases=[];
+const stack=fs.readFileSync('native/monitor_hud_display_stack.h','utf8');
+const refresh=carrier.slice(carrier.indexOf(' void refresh('),carrier.indexOf(' void send('));
 function check(name,condition){assert(condition,name);cases.push(name);}
 check('display root starts disabled, not an enabled H5 input surface',carrier.includes('L"YMCC Monitor HUD",WS_POPUP|WS_DISABLED,'));
 check('initial HWND has no mouse activation and real layered transparency',carrier.includes('WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_NOREDIRECTIONBITMAP|WS_EX_TRANSPARENT'));
 check('native invariant uses disabled + transparent/layered/noactivate',policy.includes('WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE')&&policy.includes('EnableWindow(hwnd, FALSE)'));
-check('hit-test style validation precedes any show or raise',carrier.indexOf('if(!hudinput::ensure(s->hwnd))')<carrier.indexOf('const bool eligible=s->ready'));
+const protectDisplay=refresh.indexOf('if(!hudinput::ensureDisplayTree(s->hwnd))');
+check('hit-test style validation precedes any show or raise',protectDisplay>=0&&
+  ['SetWindowPos(s->hwnd,HWND_TOPMOST','hudstack::raise(s->hwnd)'].every(call=>refresh.indexOf(call)>protectDisplay));
 check('style mutations are guarded before committing to the visible HWND',carrier.includes('WM_STYLECHANGING&&hudinput::guardStyle(w,l)')&&policy.includes('change->styleNew |='));
 check('both style and enable events immediately repair invariant',carrier.includes('msg==WM_STYLECHANGED||msg==WM_ENABLE')&&carrier.includes('hudinput::ensure(hwnd)'));
 check('focus/activation cannot be forwarded to H5',carrier.includes('if(msg==WM_SETFOCUS||msg==WM_ACTIVATE)return 0;'));
 check('failure hides display instead of swallowing game clicks',carrier.includes('s->reason="input-transparency-lost";hideOutput(s.get())'));
-check('topmost placement and late-game recovery remain non-activating',carrier.includes('else if(hudplacement::needsRaise(s->global,raise,foregroundOccludes(*s,foreground)))')&&carrier.includes('SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW'));
+check('topmost placement and late-game recovery remain non-activating',
+  refresh.includes('SWP_NOACTIVATE|SWP_SHOWWINDOW')&&refresh.includes('hudplacement::needsRaise(s->global,raise,')&&
+  refresh.includes('hudstack::raise(s->hwnd)')&&stack.includes('SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|(show?SWP_SHOWWINDOW:0)'));
 check('runtime status reports actual native invariant',carrier.includes('{"inputTransparent",hudinput::inert(s->hwnd)}'));
 check('no external mouse replay, foreground activation or input hook added',!/(SendMouseInput|SendPointerInput|SendInput|SetForegroundWindow|SetWindowsHookEx)/.test(carrier+policy));
 check('hold is a one-shot timer cancelled on hide, release and movement',!policy.includes('SetTimer')&&carrier.includes('KillTimer(hwnd,holdTimer)')&&carrier.includes('if(r.started)KillTimer(s->hwnd,holdTimer)'));
@@ -20,7 +26,7 @@ check('interactive surface stays bounded to panel and never enables the display'
 check('hidden or expired display revokes interactive input immediately',carrier.includes('WM_SHOWWINDOW&&!w')&&carrier.includes('s->closed=true;s->ready=false;s->armed=false;s->reason=reason;stopInteraction(s,true)'));
 check('input creation failures cannot retry forever',carrier.includes('!s->inputRecovery.available()')&&carrier.includes('s->inputRecovery.failed()'));
 const panel=fs.readFileSync('native/monitor_hud_panel_input.h','utf8');
-check('locked HUD hides its entire native input surface',carrier.includes('if(s->drag.position.locked&&!(config.radialHoldEnabled&&config.radialHoldEnabled())){stopInteraction(s);return;}')&&carrier.includes('s->input.attach(s->inputWindow)'));
+check('locked crosshair HUD withdraws its native input surface even with radial hold enabled',carrier.includes('if(s->drag.position.locked&&(s->crosshair||!(config.radialHoldEnabled&&config.radialHoldEnabled()))){stopInteraction(s);return;}')&&carrier.includes('s->input.attach(s->inputWindow)'));
 check('monitor never creates an independent input surface',carrier.includes('hudinput::PanelInput input')&&!carrier.includes('screeninput::Surface input')&&!/CoreIndependentInput|CreateForVisual|CreateDesktopWindowTarget/.test(panel));
 check('monitor never explicitly acquires desktop mouse capture',!/\bSetCapture\s*\(/.test(carrier+panel)&&carrier.includes('TME_LEAVE')&&carrier.includes('m==WM_MOUSELEAVE'));
 check('native pointer coordinates follow the moved panel without pumping a dispatcher',!carrier.includes('s->input.sync()')&&carrier.includes('pointer.ptPixelLocation')&&carrier.includes('ScreenToClient(h,&point)'));

@@ -34,7 +34,7 @@ function useBundle(name,bundle){
  return 'data:text/javascript;base64,'+Buffer.from(files[0].contents).toString('base64');
 }
 const{build}=createRequire(project+'/package.json')('esbuild');const powerAdmissionFunction=fs.readFileSync(project+'/src/bridge/powerLifecycleState.ts','utf8').match(/export function isSharedPowerLifecycleAdmitted[\s\S]*?\n}/)?.[0];if(!powerAdmissionFunction)throw Error('Public admission function unavailable');let calls=0;globalThis.__inventoryFixture={entries:[],files:{}};
-const powerHelpers=powerAdmissionFunction+['sharedPowerWriteScope','sharedPowerOperationKey'].map(name=>{
+const powerHelpers=powerAdmissionFunction+['sharedPowerWriteScope','sharedPowerOperationKey','captureSharedPowerPublicationPermit'].map(name=>{
  const body=fs.readFileSync(project+'/src/bridge/powerLifecycleState.ts','utf8').match(new RegExp('export function '+name+'[\\s\\S]*?\\n}'))?.[0];if(!body)throw Error('Missing public power helper: '+name);return body;
 }).join('\n');
 if(installationFlight){const {installationFlightCases}=await import('./fixtures/steam_installation_consumer_flight.mjs');const record=await installationFlightCases(project);exportFile('installation-flight-results.json',JSON.stringify(record,null,2)+'\n');createRequire(project+'/package.json')('esbuild').stop();console.log(JSON.stringify(record));if(!record.pass)process.exitCode=1;}else if(sharedSteam){await sharedSteamInventoryProbe();}else if(admission){await currentGameAdmissionProbe();}else{
@@ -348,7 +348,7 @@ async function sharedSteamInventoryProbe(){
   });
   api.onLoad({filter:/.*/,namespace:'shared-steam-inventory-ports'},args=>{
    const ref=`globalThis.${symbol}`;let contents;
-   if(args.path==='./ipc')contents=`export class IpcRemoteError extends Error {} ${ref}.IpcRemoteError=IpcRemoteError; export const invoke=(...a)=>${ref}.invoke(...a),on=(name,fn,includeDispatch)=>${ref}.on(name,fn,includeDispatch);`;
+   if(args.path==='./ipc')contents=`export class IpcRemoteError extends Error {} ${ref}.IpcRemoteError=IpcRemoteError; export const isNativeRuntime=true,invoke=(...a)=>${ref}.invoke(...a),on=(name,fn,includeDispatch)=>${ref}.on(name,fn,includeDispatch);`;
    else if(args.path==='./gameMediaDownloads')contents=`export const backgroundDownloadEnabled=()=>${ref}.enabled;export const gameMediaDownloads={get state(){return ${ref}.downloadState;},start:()=>()=>{},policy:reason=>${ref}.preparationReasons?.push(reason),subscribe:fn=>{${ref}.downloadListeners.add(fn);return()=>${ref}.downloadListeners.delete(fn);},watchCompleted:()=>()=>{},recheck:async()=>{}};`;
    else if(args.path==='./gamePolicyTarget')contents='export const subscribePolicyGameStatus=()=>()=>{},refreshPolicyGameStrict=async()=>null,isPolicyGameCurrent=()=>false,getPolicyGame=()=>null,subscribePolicyGameReadiness=()=>()=>{};';
    else if(args.path==='./gameMediaPreparationPolicy')contents=`import {GameMediaPreparationPolicy as ActualPolicy} from './src/bridge/gameMediaPreparationPolicy.ts';export class GameMediaPreparationPolicy{constructor(ports){if(${ref}.preparationReads)return new ActualPolicy(ports);}game(){}request(){}demand(){}suspend(){}resume(){}notificationAdvanced(){}readyRechecked(){}stop(){}}`;
@@ -392,7 +392,13 @@ async function sharedSteamInventoryProbe(){
     if(command==='gameMedia.preparationPolicy'&&f.preparationReads)return new Promise((resolve,reject)=>f.preparationReads.push({resolve,reject,signal:options?.signal}));
     if(command==='gameMedia.background'){f.submissions.push(structuredClone(args));return{};}
     if(command==='gameMedia.watch'){
+     if(args.maintenanceWatchTicket){
+      const flight={args:structuredClone(args),signal:options?.signal};f.maintenanceCalls.push(flight);
+      if(f.holdMaintenance)return new Promise(resolve=>{flight.resolve=resolve;});
+      return true;
+     }
      f.watchCalls.push(args.enabled);
+     f.watchArgs.push(structuredClone(args));
      if(args.enabled&&f.watchFailures>0){f.watchFailures--;throw Error('media watch request or reply lost');}
      if(args.enabled&&f.holdWatch)return new Promise((resolve,reject)=>{
       const abort=()=>reject(Error('media watch request retired'));
@@ -400,11 +406,11 @@ async function sharedSteamInventoryProbe(){
       f.watchReply=value=>{options?.signal?.removeEventListener('abort',abort);resolve(value);};
       f.watchRequestOptions=options;
      });
-     return true;
+     return args.enabled?{watchTicket:'23'}:true;
     }
     throw Error('Forbidden native command '+command);
    }};
-  f.watchCalls=[];f.watchFailures=0;setup?.(f);
+  f.watchCalls=[];f.watchArgs=[];f.maintenanceCalls=[];f.watchFailures=0;setup?.(f);
   globalThis[symbol]=f;const module=await import(moduleUrl+'#fixture='+(++fixtureId));
   f.startPowerSource=state=>{f.powerScope=state;f.sourceMode=module.powerSourceMode;return module.startForegroundPowerSourceRefresh(()=>{});};
   f.stop=module.startSharedGameMedia();f.displayHint=()=>module.sharedGameMedia.changed('inventory');f.subscribeMedia=fn=>module.sharedGameMedia.subscribe(fn);f.steamUi=module.steamUi;await flush();beforeBoot?.(f);await advance(30000);await advance(250);return f;
@@ -985,6 +991,34 @@ async function sharedSteamInventoryProbe(){
   }]),
   ['sleep-retires-pending-shared-response',async f=>{const count=f.inventories;f.hold=true;f.emit();const old=f.reads.at(-1);f.lifecycle({phase:'suspending',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true});old.resolve(state({observedAccount:99}));await flush();f.emit();check(f.reads.at(-1)===old,'suspend performs no new shared reads');await advance(1000);check(f.inventories===count,'suspended pending response cannot scan');f.hold=false;f.lifecycle({phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false});await flush();await advance(250);check(f.inventories===count+1,'committed Ready revalidates same Steam identity');const stable=f.inventories;f.hold=true;f.emit();await advance(fallbackGap-250);const waiting=f.reads.at(-1);f.lifecycle({phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:23,known:true,hardwareWritesAllowed:true,notificationPending:true});waiting.resolve(state({observedAccount:99}));await flush();await advance(250);check(f.inventories===stable,'same-generation pending authority rejects old source reply');f.hold=false;f.lifecycle({phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:23,known:true,hardwareWritesAllowed:true,notificationPending:false});await flush();await advance(250);check(f.inventories===stable+1,'same-generation admitted correction restores shared source read');}],
   ['off-and-dc-reject-pending-shared-response',async f=>{const count=f.inventories;f.hold=true;f.emit();const old=f.reads.at(-1);f.enabled=false;window.dispatchEvent(new Event('ui-settings:changed'));old.resolve(state({observedAccount:99}));await flush();const readCount=f.reads.length;for(let n=0;n<20;n++)f.emit();await advance(1000);check(f.reads.length===readCount&&f.inventories===count,'OFF performs no source reads or scans');f.enabled=true;f.blocked=true;f.powerEpoch++;f.powerChanged(true);window.dispatchEvent(new Event('ui-settings:changed'));f.emit();await flush();check(f.reads.length===readCount&&f.inventories===count,'physical DC pause performs no source reads or scans');f.hold=false;f.blocked=false;f.powerEpoch++;f.powerChanged(false);await flush();await advance(250);check(f.reads.length===readCount+1&&f.inventories===count+1,'power recovery reconciles through shared source');}],
+  ['media-watch-maintenance-uses-current-publication-only',async f=>{
+   check(f.watchArgs.length===2,'one initial passive attempt and one retry');
+   assert.deepEqual(f.watchArgs,[{enabled:true,reportWatchTicket:true},{enabled:true,reportWatchTicket:true}]);
+   checks++;assert.deepEqual(f.maintenanceCalls.map(call=>call.args),[{maintenanceWatchTicket:'23',powerScope:[1,0,21],powerPublicationRevision:6}]);
+   f.stop();await flush();
+   assert.deepEqual(f.watchArgs.at(-1),{enabled:false});
+  },f=>f.lifecycle({...f.powerSnapshot,publicationRevision:6}),f=>{f.watchFailures=1;}],
+  ['confirmed-passive-watch-reconciles-maintenance-after-ready',async f=>{
+   check(f.watchCalls.length===1&&f.maintenanceCalls.length===0,'passive receipt without a publication does not clean');
+   const initial={...f.powerSnapshot,publicationRevision:6};
+   f.lifecycle(initial);f.confirmReady(initial);await flush();
+   check(f.watchCalls.length===1&&f.maintenanceCalls.length===1,'Ready starts maintenance without another registration');
+   const old=f.maintenanceCalls[0];
+   f.lifecycle({...initial,phase:'suspending',suspendSerial:1,hardwareWritesAllowed:false,notificationPending:true,admissionRevision:1,publicationRevision:7});
+   check(old.signal.aborted&&f.maintenanceCalls.length===1,'Suspend aborts the old renderer waiter');
+   const resumed={...initial,generation:2,suspendSerial:1,observedNotificationSequence:22,admissionRevision:1,publicationRevision:8};
+   f.lifecycle(resumed);f.confirmReady(resumed);await flush();
+   check(f.maintenanceCalls.length===2&&f.watchCalls.length===1,'resume uses the same passive intent and a new permit');
+   checks++;assert.deepEqual(f.maintenanceCalls[1].args,{maintenanceWatchTicket:'23',powerScope:[2,1,22],powerPublicationRevision:8});
+   old.resolve(true);await flush();f.maintenanceCalls[1].resolve(false);await flush();
+   f.confirmReady(resumed);await flush();
+   check(f.maintenanceCalls.length===2,'old success cannot consume new work; duplicate Ready cannot spin');
+   const advanced={...resumed,publicationRevision:9};f.lifecycle(advanced);await flush();
+   check(f.maintenanceCalls.length===3,'new publication gets one repair after denied maintenance');
+   f.maintenanceCalls[2].resolve(true);await flush();f.lifecycle({...advanced,publicationRevision:10});await flush();
+   check(f.maintenanceCalls.length===3,'completed maintenance is not repeated on publication churn');
+   f.stop();await flush();check(f.watchCalls.join(',')==='true,false','shutdown releases the active watch once');
+  },undefined,f=>{f.holdMaintenance=true;}],
   ['media-watch-recovers-only-after-current-ready',async f=>{
    check(f.watchCalls.join(',')==='true','no replacement registration while suspended');
    const ready={phase:'ready',generation:1,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};

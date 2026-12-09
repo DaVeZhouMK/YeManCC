@@ -96,6 +96,16 @@ if ($UserSettingsOnly) {
     }
     Need (!(Test-YmccUpdaterUserSettingsTarget $root 'install-sibling/game-custom.json')) 'unrelated root claimed'
     Need (!(Test-YmccUpdaterUserSettingsTarget $pcDir 'settings-defaults-v1.json')) 'immutable defaults claimed'
+    $exeDir=Join-Path $root 'YeManCC'
+    $legacyBackup=Put $exeDir 'PowerControl/yeman-settings.json.bak' 'legacy user backup'
+    $legacySource=Put $root 'legacy-settings.payload' 'incoming legacy settings'
+    Copy-YmccManagedFile $legacySource $exeDir 'PowerControl/yeman-settings.json.bak' 'YeManCC' -Core
+    Copy-YmccManagedFile $legacySource $exeDir 'PowerControl/yeman-settings.json' 'YeManCC' -Core
+    Need ([IO.File]::ReadAllText($legacyBackup) -ceq 'legacy user backup' -and
+        ![IO.File]::Exists((Join-Path $exeDir 'PowerControl/yeman-settings.json')) -and !$ordinaryFileLedger.Count) 'Legacy PowerControl copy replaced or seeded user settings'
+    Need (Test-YmccUpdaterUserSettingsTarget $root 'YeManCC/PowerControl/game-custom.json.before-upgrade-1') 'Legacy PowerControl replay does not recognize a protected archive'
+    Need (Test-YmccUpdaterUserSettingsTarget $exeDir 'PowerControl/Sleep' -ProtectContainers) 'Legacy configuration container is not protected'
+    Need (!(Test-YmccUpdaterUserSettingsTarget $exeDir 'PowerControl/settings-defaults-v1.json' -ProtectContainers)) 'Managed legacy child incorrectly protected'
     $ownedBefore=@{}
     foreach ($relative in $owned) {
         $p=Put $target $relative ('user bytes '+$relative)
@@ -151,19 +161,21 @@ if ($UserSettingsOnly) {
             Copy-YmccManagedFile (Join-Path $sourceDir $relative) $legacyPcDir $relative 'PowerControl'
         }
         Copy-YmccManagedFile $parentPayload $legacyPcDir 'ui-background' 'PowerControl'
+        Copy-YmccManagedFile $legacySource $exeDir 'PowerControl/yeman-settings.json' 'YeManCC' -Core
     }
     Need ([IO.File]::ReadAllText($controlMain) -ceq 'must not overwrite main' -and [IO.File]::ReadAllText($controlBackup) -ceq 'must not overwrite backup') 'unprotected control did not reproduce both overwrites'
     Need ([IO.File]::Exists((Join-Path $legacyPcDir 'ui-background'))) 'historical control did not displace the directory'
-    Need (@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count -eq 7) 'unprotected control did not publish seven undo rows'
+    Need (@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count -eq 8) 'unprotected control did not publish eight undo rows'
     $replayPaths=@($configName,$backupName,'game-custom.json','game-custom.json.bak','game-custom.json.bak.corrupt-123') | ForEach-Object { Join-Path $pcDir $_ }
     $replayBefore=(Get-FileHash -LiteralPath $replayPaths).Hash -join ','
     $replay=Recover-YmccOrdinaryUndo $ordinaryUndoRoot
-    Need ($replay.conflicts -eq 5 -and !$replay.blocked.Count -and !$replay.pending.Count) 'legacy user rows did not register as five ownership conflicts'
+    Need ($replay.conflicts -eq 6 -and !$replay.blocked.Count -and !$replay.pending.Count) 'old user rows did not register as six ownership conflicts'
+    Need ([IO.File]::ReadAllText((Join-Path $exeDir 'PowerControl/yeman-settings.json')) -ceq 'incoming legacy settings') 'old replay consumed user bytes in the legacy directory'
     Need (((Get-FileHash -LiteralPath $replayPaths).Hash -join ',') -ceq $replayBefore) 'legacy replay modified or removed user-owned bytes'
     Need ([IO.File]::ReadAllText((Join-Path $pcDir 'settings-defaults-v1.json')) -ceq 'pre-update defaults') 'legacy replay failed to restore managed defaults'
     Need ([IO.File]::ReadAllText($historicalChild) -ceq 'user background before interrupted update') 'legacy replay did not restore the displaced configuration directory'
-    Need (@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count -eq 7) 'legacy replay removed recovery evidence'
-    Write-Output ('PASS: emitted updater preserved '+(2+$owned.Count)+' user paths, three configuration directories and a managed child control; '+($contractPaths.Count*12)+' contract comparisons; five legacy undo rows skipped, managed defaults and historical directory restored')
+    Need (@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count -eq 8) 'legacy replay removed recovery evidence'
+    Write-Output ('PASS: emitted updater preserved '+(2+$owned.Count)+' canonical user paths and legacy primary/backup; '+($contractPaths.Count*12)+' contract comparisons; six old user undo rows skipped, managed defaults and historical directory restored')
     return
 }
 $configPath=Put $target '01-config.json' '{ broken'

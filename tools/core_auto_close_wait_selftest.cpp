@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 #include "auto_close_wait.h"
+#include "sleep_power_revocation.h"
 static void fixtureRealSleep(DWORD ms){::Sleep(ms);}
 struct Scenario {
     std::string mode;
@@ -114,12 +115,25 @@ static int runWaitCost(){
 int main(int argc,char** argv) {
     const bool parkedOnly=argc==3&&std::string(argv[1])=="--case"&&std::string(argv[2])=="parked-stop";
     if(argc==2&&std::string(argv[1])=="--wait-cost")return runWaitCost();
-    if(argc!=1&&!parkedOnly){std::cerr<<"unknown or mixed autoclose selection\n";return 2;}
+    const bool powerOnly=argc==2&&std::string(argv[1])=="--power";
+    if(argc!=1&&!parkedOnly&&!powerOnly){std::cerr<<"unknown or mixed autoclose selection\n";return 2;}
 
     unsigned checks=0;std::vector<std::string> failed;
     const auto expect=[&](bool pass,const std::string& name){++checks;if(!pass)failed.push_back(name);};
     Observation minuteBefore,minuteAfter;
-    if(!parkedOnly){
+    if(powerOnly){
+        using Closes=decltype(Observation::closed);
+        const auto asleep=after::run({"asleep",7500});
+        expect(asleep.scans.empty()&&asleep.closed.empty(),"asleep skips scan and close");
+        const auto during=after::run({"during-scan",7500});
+        expect(during.scans.size()==1&&during.closed.empty(),"same-stamp revocation during enumeration drops the scan");
+        expect(after::run({"during-window-lookup",7500}).closed.empty(),"revocation in PID read drops that window");
+        expect(after::run({"between-windows",7500}).closed==Closes{{5000,42}},"revocation stops remaining windows");
+        const auto fresh=after::run({"ready-next-scan",12500});
+        expect(fresh.scans==std::vector<unsigned>{10000}&&fresh.closed==Closes{{10000,42},{10000,43}},"only fresh Ready scan closes matching non-self windows");
+        const auto a=before::run({"enabled",60000}),b=after::run({"enabled",60000});
+        expect(a.scans==b.scans&&a.closed==b.closed&&a.waits==b.waits&&b.closed.size()==22,"normal scan deadlines and destinations unchanged");
+    }else if(!parkedOnly){
     for(const auto& scenario:std::vector<Scenario>{{"enabled",60000},{"disabled",60000},{"empty",60000},{"mixed",60000},{"enabled",7500},{"enabled",0},{"disabled",100},{"snapshot-failure",15000}}){
         const auto a=before::run(scenario),b=after::run(scenario);
         expect(a.scans==b.scans,scenario.mode+" scan deadlines identical; stop="+std::to_string(scenario.stopAt));
@@ -149,7 +163,7 @@ int main(int argc,char** argv) {
         expect(!result.get(),"concurrent stop rejects scan round "+std::to_string(round));
     }
     }
-    testParkedStop(expect);
+    if(!powerOnly)testParkedStop(expect);
     std::cout<<"{\"pass\":"<<(failed.empty()?"true":"false")<<",\"checks\":"<<checks
       <<",\"minuteBeforeWaits\":"<<minuteBefore.waits<<",\"minuteAfterWaits\":"<<minuteAfter.waits
       <<",\"minuteBeforeScans\":"<<minuteBefore.scans.size()<<",\"minuteAfterScans\":"<<minuteAfter.scans.size()

@@ -35,9 +35,19 @@ def run(context):
     reader = original_reader.replace('readSharedSystemPower(', 'productionReadSharedSystemPower(', 1)
     sender = function('sgRequestSystemSleep')
     button_mode = function('sgPowerButtonSleepMode')
+    timeout_path = args.source.parent / 'sleep_timeout_native.inc'
+    kernel_path = args.source.parent / 'sleep_kernel_cycle_native.inc'
+    timeout_raw, kernel_raw = timeout_path.read_bytes(), kernel_path.read_bytes()
+    timeout = timeout_raw.decode('utf-8-sig').replace('\r\n', '\n')
+    kernel = kernel_raw.decode('utf-8-sig')
+    owner = 'static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;'
+    if kernel.count(owner) != 1:
+        raise RuntimeError('kernel entry owner not unique')
+    entry = '\n'.join((owner,
+                       '[[maybe_unused]] '+function('sgKernelPowerWakePredatesLatestEntry', timeout)))
     parts = {'ENUMS': '\n'.join(enums), 'RESULT': block('struct SgSystemSleepRequestResult {')+';',
              'USER_VETO': function('sgUserWakeCancelsSleepIntent'), 'READER': reader, 'SENDER': sender,
-             'BUTTON_MODE': button_mode}
+             'BUTTON_MODE': button_mode, 'KERNEL_ENTRY': entry}
     cpp = template
     for name, value in parts.items():
         token = '@@'+name+'@@'
@@ -48,7 +58,7 @@ def run(context):
         raise RuntimeError('unknown sender fixture slot')
     (out / 'sender.cpp').write_text(cpp, encoding='utf-8')
     copied = []
-    for name in ['sleep_power_dispatch.h', 'sleep_power_state.h', 'sleep_power_observation.h', 'sleep_request_fallback.h']:
+    for name in ['sleep_power_dispatch.h', 'sleep_power_state.h', 'sleep_power_observation.h', 'sleep_request_fallback.h', 'sleep_kernel_cycle.h']:
         original = args.source.parent / name
         content = original.read_bytes()
         (out / name).write_bytes(content)
@@ -63,6 +73,7 @@ def run(context):
                'senderSha256':hashlib.sha256(sender.encode()).hexdigest(),
                'buttonModeSha256':hashlib.sha256(button_mode.encode()).hexdigest(),
                'readerSha256':hashlib.sha256(original_reader.encode()).hexdigest(),
+               'kernelEntryInputs':{str(p):hashlib.sha256(raw).hexdigest() for p,raw in [(timeout_path,timeout_raw),(kernel_path,kernel_raw)]},
                'readerAdaptations':[{'from':'readSharedSystemPower(','to':'productionReadSharedSystemPower(','count':1}],
                'senderBodyAdaptations':0,'compiledSha256':hashlib.sha256(cpp.encode()).hexdigest(),'copiedHeaders':copied,
                'realSleep':False,'realPrivileges':False,'legacyParentExecuted':False}

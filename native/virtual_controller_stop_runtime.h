@@ -151,6 +151,40 @@ static bool inputHostDisabledCleanupProvenLocked() {
     return !g_realStickTest.virtualTargetEnabled && inputHostOwnedCleanupProvenLocked();
 }
 
+// The startup ticket is spent. Only its retired HELLO's existing configuration
+// cleanup gets a bounded clock; no pipe command, device cycle or PREPARE borrows it.
+static bool inputHostReturnExpiredPreTargetVisibilityLocked(const char* reason,
+        const InputHostRuntimeReturnPower& power,std::uint64_t intent) {
+    auto& deadline=g_inputHostSwitchRecoveryStartDeadline;
+    const auto startupDeadline=deadline;
+    const auto request=g_inputHostSwitchRecoveryStartRequestId;
+    const auto now=inputHostStartProtectionNow();
+    const auto deadlinePower=g_inputHostSwitchRecoveryStartPower;
+    if(!startupDeadline || now<startupDeadline || !request || power.power.generation!=deadlinePower)return false;
+    std::unique_lock nativeOwner(g_msiNativeForegroundMx,std::try_to_lock);
+    if(!nativeOwner.owns_lock())return false;
+    const auto& lease=g_msiNativeForegroundLease;
+    const std::function<bool()> current=[&]{
+        return g_inputHostMx.ownedByCurrentThread() && power.current() && sgVirtualWriterAllowedNow() &&
+            !inputHostExitFenceRaised() && !g_exitRequested.load(std::memory_order_acquire) &&
+            !g_inputCaptureStop.load(std::memory_order_acquire) && !g_wakeHoldPhysicalUnhide.load(std::memory_order_acquire) &&
+            !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
+            g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)==intent &&
+            g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId==request &&
+            !g_inputHostProcess && !g_inputHostPrepared && !g_inputHostPrepareMayHaveReachedHost && !g_inputHostActive &&
+            inputHostPipeRetirementProvenLocked() && !g_inputHostPrimaryThread &&
+            !g_psEndpointOwnership.retirementRequired() && !g_msiSteamDeckReleaseDebt.required() &&
+            inputHostTargetReturnHistorySettledLocked() && !inputHostTargetReturnCurrentProofPendingLocked() &&
+            ymcc::inputHost::targetReturnRuntime::state.targets.empty() &&
+            !lease.active && !lease.restorePending && !lease.cycleProcess &&
+            !g_postHideCycleOwned.load(std::memory_order_acquire) && inputHostStartProtectionNow()<deadline;
+    };
+    struct RestoreDeadline { std::uint64_t value; ~RestoreDeadline(){g_inputHostSwitchRecoveryStartDeadline=value;} } restore{startupDeadline};
+    deadline=now+1500;
+    if(!current())return false;
+    return hidHideRestorePhysicalTransaction(reason,&current);
+}
+
 static void inputHostStopLocked(const char* reason) {
     ymcc::inputHost::diagnostics::Scope criticalDiagnosticScope;
     // A queued partial-Start fault owns its original tuple, never a successor.
@@ -211,6 +245,10 @@ static void inputHostStopLocked(const char* reason) {
     // SUBMIT transport loss clears publish health, not an accepted owned SD pin.
     // Other families/personas retain their existing prepared-flag semantics.
     const bool targetMayExist = hadPreparedTarget || msiSdPinnedOwnership || prepareCreationPossible;
+    const bool helloPreTargetTimeout = hadProcess && g_inputHostHello && !targetMayExist &&
+        reason && std::string_view(reason)=="gpd-pre-hide-source-unproven" &&
+        g_inputHostSwitchRecoveryStartDeadline && inputHostStartProtectionNow()>=g_inputHostSwitchRecoveryStartDeadline;
+    const auto stopIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
     g_psEndpointOwnership.captureRetirement(targetMayExist);
     if(g_psEndpointOwnership.capable())g_psEndpointOwnership.invalidate("target-stopping");
     const bool msiSdReleaseRequired = targetMayExist && g_msiSteamDeckReleaseFence.required();
@@ -543,7 +581,17 @@ static void inputHostStopLocked(const char* reason) {
         });
     } else if (releaseProven || explicitRestoreAfterExit) {
         visibilityDecision = "restore-attempted";
-        visibilityRestored = (!knownRuntimeReturnRequired || runtimeReturnPower.current()) && hidHideRestorePhysicalTransaction(reason);
+        if(helloPreTargetTimeout){
+            const bool retired=hostExitConfirmed && !processHandleClosePending;
+            visibilityRestored=retired && inputHostReturnExpiredPreTargetVisibilityLocked(reason,runtimeReturnPower,stopIntent);
+            try{appendNativeLifecycleLog("input-host-expired-start-config-return",{
+                {"reason",reason},{"requestId",g_inputHostSwitchRecoveryStartRequestId},
+                {"hostExitConfirmed",hostExitConfirmed},{"hostHandleRetired",retired},
+                {"configurationReturned",visibilityRestored},{"externalInputVerified",false}});}catch(...){}
+        }else{
+            visibilityRestored=(!knownRuntimeReturnRequired || runtimeReturnPower.current()) &&
+                hidHideRestorePhysicalTransaction(reason);
+        }
         visibilityDecision = visibilityRestored ? "restored" : "restore-failed";
         const bool knownRuntimeSettled = !knownRuntimeReturnRequired ||
             (visibilityRestored && inputHostTargetReturnAfterRuntimeQuarantineLocked(g_inputHostRunId,g_inputHostEpoch,runtimeReturnPower) &&

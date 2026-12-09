@@ -1,5 +1,5 @@
 import {captureBootPreferenceWrite,type BootPreferenceWrite} from './bootModeGlobalPreferences';
-import { readMonitorCpuName } from './monitorHardwareMetadata';
+import { subscribeMonitorCpuName } from './monitorHardwareMetadata';
 import { startMonitorNoticeHost } from './monitorNoticeHost';
 import { onSharedPowerLifecycle, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, requestSharedPowerLifecycleReconcile, sharedPowerWriteScope, sharedPowerOperationKey } from './powerLifecycleState';
 import { subscribeMonitorGameLogo } from './monitorGameLogo';
@@ -14,12 +14,12 @@ import { createHudSampleSource } from './monitorHudSampleSource';
 import { createHudClock } from './monitorHudClock';
 import { acquireMonitorDemand, readMonitorSnapshot, subscribeMonitorHudSnapshot, subscribeMonitorTdpState, acceptPublishedMonitorSnapshot, isOwnedMonitorDisplaySnapshot } from './monitorData';
 import { hudNativeDemand, normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
-import { readSettingsSection, type UnifiedSettings } from './settingsRepository';
+import { readPersistedMonitorOutput, readSettingsSection, type UnifiedSettings } from './settingsRepository';
 import { monitorOutputCoordinator, publishMonitorHudAvailability, onMonitorOutputPreferencesChanged, onMonitorOutputApplied,
   readMonitorOutputPreferences, saveMonitorGamepadStatusPlacement, saveMonitorHudPlacement, saveMonitorHudTemplate, onMonitorOutputApplying, registerYmccHudOutputAdapter } from './monitorOutput';
 export function startMonitorHudHost() {
   const noticeHost=startMonitorNoticeHost();
-  let cpuName='',cpuNameRequested=false;
+  let cpuName='';
   let ready=false,ended=false,restoring=false,queued=false,version=0,availabilityVersion=0,lastAttemptKey='';
   let activePreferences:MonitorOutputPreferences|null=null;
   let desktopCloseSerial=0,applying=false,applyRevision=0;
@@ -47,8 +47,10 @@ export function startMonitorHudHost() {
   let gamepadStatusPosition:MonitorOutputPreferences['gamepadStatusPosition'];
   let gamepadStatusScale=100;
   let gamepadStatusAppearance:MonitorOutputPreferences['gamepadStatusAppearance']='follow';
-  let gamepadStatusRequestKey='';
-  function gamepadStatusPermit(){
+  let gamepadStatusRequest:{key:string;publication:number;refused:boolean}|null=null;
+  let placementWrites=0,placementVersion=0,placementReading=false;
+  let placementReadback:{attempt?:string}|null=null;
+  function hudPowerPermit(){
     const snapshot=getSharedPowerLifecycle(),powerScope=sharedPowerWriteScope(snapshot);
     const powerPublicationRevision=snapshot?.publicationRevision;
     return !powerHeld&&!snapshot?.scopeReadbackPending&&powerScope&&powerPublicationRevision!==undefined&&
@@ -57,38 +59,79 @@ export function startMonitorHudHost() {
   }
   function reconcileGamepadStatus(){
     if(ended||!gamepadStatusEnabled)return;
-    const permit=gamepadStatusPermit();if(!permit)return;
+    const permit=hudPowerPermit();if(!permit)return;
     const {key,powerScope,powerPublicationRevision}=permit;
     const requestKey=`${key}:${gamepadStatusLocked}:${gamepadStatusRevision}:${gamepadStatusScale}:${gamepadStatusAppearance}`;
-    if(requestKey===gamepadStatusRequestKey)return;
-    gamepadStatusRequestKey=requestKey;
-    const notifyFailure=(stage:string)=>{
-      if(gamepadStatusRequestKey!==requestKey)return;
-      gamepadStatusRequestKey='';note(stage);
+    const previous=gamepadStatusRequest;
+    if(previous?.key===requestKey&&(!previous.refused||powerPublicationRevision<=previous.publication))return;
+    const request:NonNullable<typeof gamepadStatusRequest>={key:requestKey,publication:powerPublicationRevision,refused:false};
+    gamepadStatusRequest=request;
+    const notifyFailure=(stage:string,explicitRejection=false)=>{
+      if(gamepadStatusRequest!==request)return;
+      request.refused=explicitRejection;note(stage);
+      // An explicit refusal can catch up to a newer publication once. A lost
+      // receipt may already have committed, so do not replay it on republish.
+      if(explicitRejection)reconcileGamepadStatus();
     };
     void invoke<boolean>('monitor.gamepadStatus.set',{enabled:true,locked:gamepadStatusLocked,scale:gamepadStatusScale,appearance:gamepadStatusAppearance,
       ...(gamepadStatusPosition?{position:gamepadStatusPosition}:{}),powerScope,powerPublicationRevision})
-      .then(ok=>{if(!ok)notifyFailure('gamepad-status-rejected');},()=>notifyFailure('gamepad-status-unavailable'));
+      .then(ok=>{if(!ok)notifyFailure('gamepad-status-rejected',ok===false);},()=>notifyFailure('gamepad-status-unavailable'));
   }
   function syncGamepadStatus(prefs?:MonitorOutputPreferences){
     const wasEnabled=gamepadStatusEnabled;
     gamepadStatusEnabled=prefs?.gamepadStatusEnabled===true;gamepadStatusLocked=prefs?.ymcc.dragLocked===true;
-    gamepadStatusPosition=prefs?.gamepadStatusPosition;gamepadStatusRevision=gamepadStatusPosition?.revision??0;
+    const next=prefs?.gamepadStatusPosition;
+    if(!sameGamepadPosition(next))++placementVersion;
+    gamepadStatusPosition=next;gamepadStatusRevision=next?.revision??0;
     gamepadStatusScale=prefs?.gamepadStatusScale??100;gamepadStatusAppearance=prefs?.gamepadStatusAppearance??'follow';
     if(gamepadStatusEnabled){reconcileGamepadStatus();return;}
-    gamepadStatusRequestKey='';
+    placementReadback=null;
+    gamepadStatusRequest=null;
     if(wasEnabled)void invoke<boolean>('monitor.gamepadStatus.set',{enabled:false}).catch(()=>note('gamepad-status-unavailable'));
+  }
+  function sameGamepadPosition(position:typeof gamepadStatusPosition){
+    return position?.revision===gamepadStatusPosition?.revision&&
+      position?.x===gamepadStatusPosition?.x&&position?.y===gamepadStatusPosition?.y;
+  }
+  function reconcileGamepadPlacement(){
+    const debt=placementReadback,permit=hudPowerPermit();
+    if(ended||!gamepadStatusEnabled||!debt||placementReading||placementWrites||!permit)return;
+    const scope=settingsPowerRevision,version=placementVersion;
+    const attempt=`${scope}:${permit.key}:${permit.powerPublicationRevision}:${version}`;
+    if(debt.attempt===attempt)return;
+    debt.attempt=attempt;placementReading=true;
+    const current=()=>{
+      const live=hudPowerPermit();
+      return !ended&&gamepadStatusEnabled&&placementReadback===debt&&placementVersion===version&&
+        settingsPowerRevision===scope&&live?.key===permit.key&&live?.powerPublicationRevision===permit.powerPublicationRevision;
+    };
+    void readPersistedMonitorOutput(()=>{if(!current())throw Error('MONITOR_GAMEPAD_READBACK_RETIRED');}).then(output=>{
+      if(!current())return;
+      placementReadback=null;
+      const saved=normalizeMonitorOutput(output),position=saved.gamepadStatusPosition;
+      if(!saved.gamepadStatusEnabled||!position||position.revision<gamepadStatusRevision||sameGamepadPosition(position))return;
+      // Adopt only the persisted position. Do not publish the retired write's preferences.
+      gamepadStatusPosition=position;gamepadStatusRevision=position.revision;
+      if(activePreferences)activePreferences={...activePreferences,gamepadStatusPosition:position};
+      if(preferenceDraft)preferenceDraft={...preferenceDraft,gamepadStatusPosition:position};
+      gamepadStatusRequest=null;
+      reconcileGamepadStatus();
+    }).catch(()=>{if(current())note('gamepad-placement-readback-unavailable');}).finally(()=>{
+      placementReading=false;
+      reconcileGamepadPlacement();
+    });
   }
   const offGamepadPlacement=on<{priorRevision:number;revision:number;powerScope?:unknown;powerPublicationRevision?:unknown}>('monitor.gamepadStatus.placement',event=>{
     if(ended||!gamepadStatusEnabled||!event||!Number.isSafeInteger(event.revision)||event.revision<=0)return;
     const scope=settingsPowerRevision,nativeScope=event.powerScope;
     const currentPermit=()=>{
       if(ended||scope!==settingsPowerRevision||!gamepadStatusEnabled||gamepadStatusLocked)return null;
-      const permit=gamepadStatusPermit();
+      const permit=hudPowerPermit();
       return permit&&permit.powerPublicationRevision===event.powerPublicationRevision&&Array.isArray(nativeScope)&&
         nativeScope.length===permit.powerScope.length&&permit.powerScope.every((value,i)=>nativeScope[i]===value)?permit:null;
     };
     const initial=currentPermit();if(!initial)return;
+    ++placementWrites;++placementVersion;
     void saveMonitorGamepadStatusPlacement(event,event.priorRevision,()=>!!currentPermit(),
       {powerScope:initial.powerScope,powerPublicationRevision:initial.powerPublicationRevision}).catch(()=>{
       note('gamepad-placement-rejected');
@@ -97,6 +140,13 @@ export function startMonitorHudHost() {
       void invoke<boolean>('monitor.gamepadStatus.set',{enabled:true,locked:gamepadStatusLocked,
         position:gamepadStatusPosition,rejectedRevision:event.revision,
         powerScope:permit.powerScope,powerPublicationRevision:permit.powerPublicationRevision}).catch(()=>{});
+    }).finally(()=>{
+      --placementWrites;
+      // A lost or retired receipt does not prove the settings write was rolled back.
+      const live=hudPowerPermit();
+      if(!ended&&gamepadStatusEnabled&&(settingsPowerRevision!==scope||live?.key!==initial.key||
+        live?.powerPublicationRevision!==initial.powerPublicationRevision))placementReadback={};
+      reconcileGamepadPlacement();
     });
   });
   function note(stage:string,phase=''){
@@ -106,10 +156,19 @@ export function startMonitorHudHost() {
       enabled:activePreferences?.enabled??null,output:activePreferences?.output??null})},{timeoutMs:1000}).catch(()=>{});
   }
   const clock=createHudClock({nonce:()=>crypto.randomUUID(),now:Date.now,
+    currentPowerKey:()=>{
+      const power=getSharedPowerLifecycle();
+      return !power?.scopeReadbackPending?sharedPowerOperationKey(power)??null:null;
+    },
     publicationRevision:()=>getSharedPowerLifecycle()?.publicationRevision,
     invoke:(command,args,signal)=>invoke(command,args,signal?{signal}:undefined),
     setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),
-    pulse(snapshot){if(!ended&&source.users()>0)acceptPublishedMonitorSnapshot(snapshot);relay.advance();desktop.advance();advanceRecovery();},
+    pulse(snapshot,current){
+      if(source.users()>0)acceptPublishedMonitorSnapshot(snapshot,current);
+      if(current())relay.advance();
+      if(current())desktop.advance();
+      if(current())advanceRecovery();
+    },
     failed(reason){
       const supervisionOnly=!!visibilityLease&&!desktop.inspect().owned&&!desktop.inspect().opening&&!restoring;
       releaseVisibilityLease();relay.clockUnavailable(reason);desktop.clockUnavailable(reason);
@@ -122,28 +181,36 @@ export function startMonitorHudHost() {
     readOnce:readMonitorSnapshot,acquire(need){
       const releaseClock=clock.acquire();let release:()=>void;
       try{release=acquireMonitorDemand('ymcc-product-hud',need);}catch(error){releaseClock();throw error;}
-      if(!cpuNameRequested){
-        cpuNameRequested=true;
-        void readMonitorCpuName().then(value=>{if(!ended)cpuName=value;});
-      }
-      return()=>{release();releaseClock();};
+      let offCpuName=()=>{};
+      try { if(!cpuName)offCpuName=subscribeMonitorCpuName(value=>{if(!ended)cpuName=value;}); }
+      catch { /* optional display label */ }
+      return()=>{offCpuName();release();releaseClock();};
     },now:Date.now});
   source.setClockEnabled(false);
   const relay=createSteamHudRelay({externalClock:true,acquireClock:clock.acquire,now:Date.now,session:()=>crypto.randomUUID(),sample:source.sample,acquire:source.acquire,
     reply:(connection,message,current)=>invoke<boolean>('deckySidebar.mirrorReply',{connection,message,...(current?.bootContext?{origin:'boot-mode',bootContext:structuredClone(current.bootContext)}:{})},{timeoutMs:3000}),
     setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),statusChanged:()=>invalidate()});
   const desktop=createDesktopHudOwner({externalClock:true,acquireClock:clock.acquire,visibilityTerminal:()=>releaseVisibilityLease(),availabilityRecovered:()=>{restoreAttempts=0;lastAttemptKey='';cancelRetry();note('native-ready-again');invalidate();},visibilityProblem:(reason,repairs)=>note('visibility-repair',reason+':'+repairs),visibilityAllowed:()=>ready&&!ended&&!powerHeld&&!applying&&activePreferences?.enabled===true&&activePreferences.output==='ymcc',scope:'global',target:()=>null,policyGame:getPolicyGame,nonce:()=>crypto.randomUUID(),now:Date.now,
+    captureFramePower(){const snapshot=getSharedPowerLifecycle();return !powerHeld&&!snapshot?.scopeReadbackPending?sharedPowerWriteScope(snapshot):null;},
     sample:source.sample,acquire:source.acquire,invoke:(cmd,args,signal)=>invoke(cmd,args as Record<string,unknown>,signal?{signal}:undefined),
     observe(listener){const stops=['desktopHud.ready','desktopHud.painted','desktopHud.prepared','desktopHud.visibility','desktopHud.closed','desktopHud.unavailable','desktopHud.expired','desktopHud.placement','desktopHud.template'].map(name=>on<DesktopHudEvent>(name,event=>{if(name==='desktopHud.closed')++desktopCloseSerial;listener(name,event);}));return()=>{for(const stop of stops)stop();};},
-    placementChanged:(value,prior,admit)=>{
+    placementChanged:(value,prior,admit,power)=>{
       const at=applyRevision;
       return saveMonitorHudPlacement(value,prior,saved=>
-        at===applyRevision&&!ended&&!powerHeld&&!applying&&router.active()==='desktop'&&admit(saved));
+        at===applyRevision&&!ended&&!powerHeld&&!applying&&router.active()==='desktop'&&admit(saved),power);
     },
-    templateChanged:(template,revision,admit)=>{
+    interactionPower:event=>{
+      const permit=hudPowerPermit(),nativeScope=event.powerScope;
+      if(!permit?.key||event.powerPublicationRevision!==permit.powerPublicationRevision||!Array.isArray(nativeScope)||
+        nativeScope.length!==permit.powerScope.length||!permit.powerScope.every((value,i)=>value===nativeScope[i]))return null;
+      return {powerScope:permit.powerScope,powerPublicationRevision:permit.powerPublicationRevision,check:()=>{
+        if(hudPowerPermit()?.key!==permit.key)throw Error('电源状态已变化，请重新操作');
+      }};
+    },
+    templateChanged:(template,revision,admit,power)=>{
       const at=applyRevision;
       return saveMonitorHudTemplate(template,revision,saved=>
-        at===applyRevision&&!ended&&!powerHeld&&!applying&&router.active()==='desktop'&&admit(saved));
+        at===applyRevision&&!ended&&!powerHeld&&!applying&&router.active()==='desktop'&&admit(saved),power);
     },
     setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),changed:()=>invalidate()});
   const router=createHudCarrierRouter({available:relay.available,visible:relay.visible,state:relay.state,setVisible:relay.setVisible,bindingKey:relay.bindingKey},desktop,'desktop-global');
@@ -193,7 +260,6 @@ export function startMonitorHudHost() {
     if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(prefs.ymcc.fields));
     source.setClockEnabled(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.fields.clock===true);
     source.setGameLogoEnabled(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.underlay==='game-logo');
-    clock.setFrameTime(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.fields.frametimeGraph===true);
   }
   function continueFinalSettingsRead(confirmed=false){
     if(ended||!settingsPending||settingsAttempts!==maxAttempts||finalSettingsReadContinued&&!confirmed)return false;
@@ -291,7 +357,6 @@ export function startMonitorHudHost() {
     if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(prefs.ymcc.fields));
     source.setClockEnabled(prefs.output==='ymcc' && prefs.enabled && prefs.ymcc.fields.clock === true);
     source.setGameLogoEnabled(prefs.output==='ymcc' && prefs.enabled && prefs.ymcc.underlay==='game-logo');
-    clock.setFrameTime(prefs.output==='ymcc' && prefs.enabled && prefs.ymcc.fields.frametimeGraph === true);
     relay.updateAppearance(prefs);desktop.updateAppearance(prefs);
     // Retire obsolete custom recovery while the existing save/apply queue runs.
     // Saving the new target alone still does not start or migrate any output.
@@ -332,12 +397,16 @@ export function startMonitorHudHost() {
     }
   });
   const offPower=onSharedPowerLifecycle(snapshot=>{
-    const held=!isSharedPowerLifecycleAdmitted(snapshot),newGeneration=snapshot.generation!==powerGeneration;
+    const held=!isSharedPowerLifecycleAdmitted(snapshot)||snapshot.scopeReadbackPending===true,newGeneration=snapshot.generation!==powerGeneration;
     const suspendChanged=snapshot.suspendSerial!==powerSuspendSerial;
     const admissionRevision=snapshot.admissionRevision??0;
     const admissionRevoked=powerAdmissionRevision!==undefined&&admissionRevision!==powerAdmissionRevision;
     const scopeChanged=snapshot.observedNotificationSequence!==powerNotificationSequence||suspendChanged||admissionRevision!==powerAdmissionRevision;
-    if(ended||held===powerHeld&&!newGeneration&&!scopeChanged)return;
+    if(ended)return;
+    if(held===powerHeld&&!newGeneration&&!scopeChanged){
+      if(!held){reconcileGamepadStatus();reconcileGamepadPlacement();}
+      return;
+    }
     const readyAfterBoundary=!held&&(powerHeld||newGeneration||suspendChanged||admissionRevoked);
     const newCommittedGeneration=snapshot.generation!==committedPowerGeneration;
     const newCommittedBoundary=!held&&(newCommittedGeneration||(snapshot.suspendSerial!==undefined&&
@@ -359,9 +428,10 @@ export function startMonitorHudHost() {
     clock.setPower(pulseScope,pulseScope?sharedPowerOperationKey(snapshot)??null:null);
     syncVisibilityLease();
     desktop.reconcileVisibilityAfterPowerChange(readyAfterBoundary,held);
-    if(held)gamepadStatusRequestKey='';
+    if(held)gamepadStatusRequest=null;
     if(!held){
       reconcileGamepadStatus();
+      reconcileGamepadPlacement();
       committedPowerGeneration=snapshot.generation;
       if(newCommittedGeneration||snapshot.suspendSerial!==undefined)committedSuspendSerial=snapshot.suspendSerial;
       if(newCommittedBoundary){
@@ -376,7 +446,7 @@ export function startMonitorHudHost() {
         if(!retainedReadyAdvance&&settingsAttempts<maxAttempts)void loadStartupPreferences();
       }else invalidate();
     }
-  },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:()=>{
+  },{observeNotificationSequence:true,observeSuspendSerial:true,observePublicationRevision:true,onReadyRecheck:()=>{
     reconcileGamepadStatus();
     if(ended||powerHeld||!settingsPending||consumedSettingsConfirmation===settingsPowerRevision)return;
     if(settingsReadRevision===null&&retryAt&&settingsAttempts===maxAttempts-1){

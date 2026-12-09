@@ -29,6 +29,13 @@ from ai_log_reader import VIRTUAL_PRODUCER_COPIES_MARKER, virtual_step_producer_
 from ai_log_reader import NATIVE_FILE_PROJECTION_MEMBER, oem_key_catalog_projection, hidhide_target_inventory_projection
 from ai_log_reader import CONNECTION_TRUTH_SCOPE, connection_truth_scope_projection
 from ai_log_reader import summon_selection_defaults_projection
+from controller_lighting_receipt_evidence import (LOW as LIGHTING_LOW, MAX_EXAMPLES as LIGHTING_MAX_EXAMPLES,
+    receipt_position as lighting_receipt_position, same_writer_receipt as lighting_same_writer_receipt,
+    summarize as controller_lighting_receipt_evidence, window_relation as lighting_window_relation)
+from native_foreground_admission_evidence import (ADMISSION_EVENT, CANDIDATES as ADMISSION_CANDIDATES, LEASE_EVENTS,
+                                                   AdmissionEvidence, annotate_surface_export_overlap, member_window_presence,
+                                                   local_stamp as admission_local_stamp, receipt_wall_relation,
+                                                   row_kind as admission_row_kind)
 from ai_log_reader import (STEAM_RECOVERY_ROOT_MEMBER, steam_recovery_terminal_copy_projection,
                            steam_recovery_dual_terminal_copies_projection, steam_recovery_result_copy_projection,
                            steam_recovery_waiting_routes_projection)
@@ -998,7 +1005,7 @@ def native_low_detail_reason(event, row, *, root_native_low):
         return 'known-detail-in-native-low'
     elif event == 'input-host-command-result' and row.get('command') == 'SUBMIT_FRAME' and row.get('ok') is True:
         return 'successful-frame-in-native-low'
-    elif event in ('ipc-response-delivery-failed', 'ipc-response-delivery-exception', 'ipc-response-serialization-failed'):
+    elif event in IPC_FAILURE_EVENTS:
         selection = row.get('failureLogSelection')
         if (isinstance(selection, dict) and type(selection.get('schema')) is int and selection['schema'] == 1 and
                 selection.get('reason') in ('repeat-type', 'capacity-detail', 'unclassified-detail') or
@@ -8539,7 +8546,8 @@ _OVERLAY_PROBE_MEMBER = re.compile(r'native-(?:lifecycle|detail)\.log(?:\.(?:pre
 _OVERLAY_PROBE_EXAMPLES = 16
 
 
-def _overlay_probe_export_raw_locations(data, rows, occurrence, filename, writer, keys):
+def _overlay_probe_export_raw_locations(data, rows, occurrence, filename, writer, keys,
+                                        export_started_tick=None, later_keys=None):
     selected = []
     for line, row in rows:
         phase = row.get('phase')
@@ -8550,13 +8558,20 @@ def _overlay_probe_export_raw_locations(data, rows, occurrence, filename, writer
                 not 0 < session < 1 << 64 or type(tick) is not int or not 0 <= tick < 1 << 64):
             continue
         key = session, tick
-        if key not in keys:
-            if len(keys) >= _OVERLAY_PROBE_EXAMPLES:
-                continue
-            keys[key] = set()
         kind = 'request' if phase == 'renderer-requested' else 'reply'
-        if kind not in keys[key]:
-            keys[key].add(kind)
+        budgets = [keys]
+        if later_keys is not None and export_started_tick is not None and tick >= export_started_tick:
+            budgets.append(later_keys)
+        include = False
+        for budget in budgets:
+            if key not in budget:
+                if len(budget) >= _OVERLAY_PROBE_EXAMPLES:
+                    continue
+                budget[key] = set()
+            if kind not in budget[key]:
+                budget[key].add(kind)
+                include = True
+        if include:
             selected.append((line, row))
     raw = memoryview(data)
     return {(filename, occurrence, line): dict(byteOffset=start, byteLength=end-start,
@@ -8568,6 +8583,9 @@ def overlay_probe_record_projection(row, tick):
     phase, hr = row.get('phase'), row.get('hresult')
     record = {'phase': phase, 'hresult': hr if type(hr) is int and -(1 << 31) <= hr < 1 << 31 else None}
     if phase == 'renderer-requested':
+        power = row.get('powerGeneration')
+        if type(power) is int and 0 < power < 1 << 64:
+            record['observedPowerGeneration'] = power
         return record
     reply_tick, current, parse = (row.get(key) for key in ('replyTick', 'currentSession', 'parse'))
     record['elapsedMs'] = reply_tick - tick if type(reply_tick) is int and tick <= reply_tick < 1 << 64 else None
@@ -8585,7 +8603,8 @@ def overlay_probe_record_projection(row, tick):
     return record
 
 
-def overlay_renderer_probe_evidence(members, export_writer=None, raw_locations=None):
+def overlay_renderer_probe_evidence(members, export_writer=None, raw_locations=None, *,
+                                    export_started_tick=None):
     """Correlate retained probe reports; the script does not test input or pixels."""
     max_keys, max_examples = 4096, _OVERLAY_PROBE_EXAMPLES
     counts = collections.Counter()
@@ -8637,6 +8656,7 @@ def overlay_renderer_probe_evidence(members, export_writer=None, raw_locations=N
     states = collections.Counter()
     export_states = collections.Counter()
     export_examples = []
+    export_tick_counts, export_tick_examples = collections.Counter(), []
     examples, first_by_state = [], {}
     for (pid, birth, session, tick), entry in entries.items():
         request, reply = entry['request'], entry['reply']
@@ -8667,6 +8687,13 @@ def overlay_renderer_probe_evidence(members, export_writer=None, raw_locations=N
             export_states[state] += 1
             if len(export_examples) < max_examples:
                 export_examples.append(example)
+            if export_started_tick is not None:
+                delta = tick - export_started_tick
+                relation = 'before' if delta < 0 else 'after' if delta > 0 else 'same-tick'
+                export_tick_counts[relation] += 1
+                if relation != 'before' and len(export_tick_examples) < max_examples:
+                    export_tick_examples.append(dict(session=session, requestedTick=tick, requestTickMinusExportStartMs=delta,
+                        relation=relation, pairState=state, request=request, reply=reply))
         first_by_state.setdefault(state, example)
         if len(examples) < max_examples:
             examples.append(example)
@@ -8684,6 +8711,13 @@ def overlay_renderer_probe_evidence(members, export_writer=None, raw_locations=N
                 'rowsByReportedPhaseAndCoverage': dict(export_counts), 'keysByState': dict(export_states),
                 'examples': export_examples, 'keysNotListed': sum(export_states.values()) - len(export_examples),
                 'rawLineCoordinateScope': 'Original outer ZIP member bytes, zero-based offset, including LF when present.',
+                'exportStartRelationV1': dict(state='export-start-tick-unavailable' if export_started_tick is None
+                        else 'indexed-retained-probe-key-ticks', clock='GetTickCount64',
+                    exportStartedTickMs=export_started_tick, keysByRelation=dict(export_tick_counts),
+                    sameOrLaterExamples=export_tick_examples,
+                    sameOrLaterExamplesOmitted=export_tick_counts['after']+export_tick_counts['same-tick']-len(export_tick_examples),
+                    scope='Reported probe request tick (including reply-only keys) versus same-writer export admission; '
+                          'not an atomic snapshot cutoff, overlay summon, or physical input timestamp.'),
                 'scope': 'Exact reported export writer PID and process creation time. Invalid or over-budget keys '
                          'are unpaired; a renderer reply does not prove physical input or visible pixels.'}}
 
@@ -9672,7 +9706,8 @@ def native_sensor_retirement_evidence(members,current_pid):
             'subscription flags,provider stop,thread/COM return and physical sensor recovery require their own original evidence']}
 
 
-IPC_FAILURE_EVENTS = ('ipc-response-delivery-failed', 'ipc-response-delivery-exception', 'ipc-response-serialization-failed')
+IPC_FAILURE_EVENTS = ('ipc-response-delivery-failed', 'ipc-response-delivery-exception',
+                      'ipc-response-serialization-failed', 'ipc-response-gamepad-main-target-unavailable')
 IPC_FAILURE_SELECTIONS = ('first-type', 'repeat-type', 'capacity-first-witness', 'capacity-detail', 'unclassified-first-witness', 'unclassified-detail')
 IPC_FAILURE_RECOVERY_SELECTIONS = ('type-recovery-witness', 'capacity-recovery-witness', 'unclassified-recovery-witness')
 IPC_FAILURE_ROOT_MEMBER = re.compile(r'native-(?:lifecycle|detail)(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
@@ -9858,7 +9893,55 @@ def frame_capacity_highest_power_evidence(value):
     return {**result, 'state': 'reported', 'power': power, 'firstOutcomes': witnesses}
 
 
-def common_evidence_summary(availability, members, current_pid, *, export_writer=None, hidhide_failure_locations=None):
+def sleep_dispatch_snapshot_evidence(snapshot):
+    """Copy only bounded dispatcher diagnostics, never arbitrary archive objects."""
+    if not isinstance(snapshot, dict):
+        return {}
+
+    def uint(value):
+        return type(value) is int and 0 <= value < (1 << 64)
+
+    def project(source, keys, valid):
+        return {key: source[key] for key in keys if key in source and valid(source[key])}
+
+    report = project(snapshot, ('issued', 'claimed', 'completed', 'failedPosts', 'diagnosticHistoryEvictions'), uint)
+    report.update(project(snapshot, ('pendingSuspend', 'consumerActive'), lambda v: type(v) is bool))
+    report.update(project(snapshot, ('clockScope', 'elapsedScope'), lambda v: isinstance(v, str) and len(v) <= 128))
+    rows = snapshot.get('recentDeliveries')
+    if not isinstance(rows, list):
+        return report
+    # Producer retains eight chronological entries; independently bound malformed exports.
+    limit = 8
+    kept = []
+    invalid = 0
+    for row in rows[-limit:]:
+        if not isinstance(row, dict) or not uint(row.get('receiptSequence')) or not row['receiptSequence']:
+            invalid += 1
+            continue
+        item = project(row, ('receiptSequence', 'type', 'receiptTickMs', 'receiptFileTime100ns'), uint)
+        item.update(project(row, ('dispatchStartedTickMs', 'completedTickMs', 'dispatchWaitMs', 'handlerElapsedMs'),
+                            lambda v: v is None or uint(v)))
+        item.update(project(row, ('source',), lambda v: v in ('callback', 'window')))
+        item.update(project(row, ('status',), lambda v: v in ('received', 'claimed', 'completed')))
+        item.update(project(row, ('queryObserveOnly',), lambda v: type(v) is bool))
+        stages = row.get('suspendStageTicksMs')
+        if item.get('type') == 4 and item.get('status') == 'completed' and isinstance(stages, dict):
+            stage_ticks = project(stages, ('beforePrivateConsumers', 'beforeSharedSuspendBranch', 'beforeFanSuspendCall',
+                                          'afterFanSuspendCall', 'afterSuspendDiagnostics'),
+                                  lambda v: v is None or uint(v))
+            if stage_ticks:
+                item['suspendStageTicksMs'] = stage_ticks
+        kept.append(item)
+    report['recentDeliveries'] = kept
+    if len(rows) > limit:
+        report['recentDeliveriesOmitted'] = len(rows)-limit
+    if invalid:
+        report['recentDeliveriesInvalid'] = invalid
+    return report
+
+
+def common_evidence_summary(availability, members, current_pid, *, export_writer=None, hidhide_failure_locations=None,
+                            lighting_action_window=None):
     """Offline observations only. Never infer native admission from renderer/Steam."""
     def obj(value):
         return value if isinstance(value, dict) else {}
@@ -9982,8 +10065,7 @@ def common_evidence_summary(availability, members, current_pid, *, export_writer
             'snapshot':project(native,('known','source','generation','publicationRevision','observedNotificationSequence',
                 'phase','suspendSerial','hardwareWritesAllowed','notificationPending')),
             'scope':'one export observation;not admission-at-earlier-action-or-cross-component-atomicity'},
-        'dispatchAtExport':project(availability.get('sleepPowerDispatch'),('issued','claimed','completed','pendingSuspend',
-            'consumerActive','failedPosts','diagnosticHistoryEvictions','recentDeliveries','clockScope','elapsedScope')),
+        'dispatchAtExport':sleep_dispatch_snapshot_evidence(availability.get('sleepPowerDispatch')),
         'dispatchCompletionScope':'dispatcher-handler-return;not-child-Job-provider-SDK-cleanup-or-game-input-success',
         'rendererAuthority':False,'inspectedMembers':inspected,'currentProcessExports':process_exports,'consumerReadinessObservations':observation_rows,
         'nativeEngineReceipts':engine_rows,'reportedSteamFailures':failure_rows,'reportedSteamFailuresSelection':failure_selection,'methodContractFingerprints':fingerprint_rows,
@@ -9999,6 +10081,8 @@ def common_evidence_summary(availability, members, current_pid, *, export_writer
         'controllerLocalVisibilityEvidence':controller_local_visibility_evidence(members,current_pid,export_writer=export_writer),
         'nativeControlWindowEvidence':native_control_window_evidence(members,current_pid),
         'nativeBusRateEvidence':native_bus_rate_evidence(members),
+        'controllerLightingReceiptsV1': controller_lighting_receipt_evidence(members, export_writer,
+                                                                          action_window=lighting_action_window),
         'nativeForegroundHelperEvidence':native_foreground_helper_evidence(members,current_pid),
         'controllerBoundaryWindowCopies':presentation_window_copy_evidence(members, restore_controller_boundary_windows),
         'gameOverlayFrameBoundsCopies':presentation_window_copy_evidence(members, restore_game_overlay_frame_bounds),
@@ -12201,6 +12285,9 @@ def copy_observation_evidence(receipts, selections, *, retained_members=None, re
     tdp_first, tdp_last = {}, {}
     writer_boundaries = {key: {'countsByState': {}, 'firstLocationByState': {}}
                          for key, _ in SNAPSHOT_WRITER_BOUNDARIES}
+    ordinary_native_boundaries = {key: {'countsByState': {}, 'firstLocationByState': {}}
+                                  for key in ('nativeLifecycleWriterBoundary', 'nativeDetailWriterBoundary')}
+    ordinary_native_rotation_gaps = {}
     monitor_active_copy = None
     monitor_active_rows = 0
     rows_seen = 0
@@ -12350,6 +12437,11 @@ def copy_observation_evidence(receipts, selections, *, retained_members=None, re
                     counts[status] = counts.get(status, 0) + 1
                     writer_boundaries[key]['firstLocationByState'].setdefault(status,
                         {'receipt': filename, 'fileRowIndex': index, 'entry': item['entry']})
+                    if filename == 'log-export-snapshot.json' and item['entry'] == carrier and key in ordinary_native_boundaries:
+                        active = ordinary_native_boundaries[key]
+                        active['countsByState'][status] = active['countsByState'].get(status, 0) + 1
+                        active['firstLocationByState'].setdefault(status,
+                            {'receipt': filename, 'fileRowIndex': index, 'entry': carrier})
                     if status == 'flush-failed':
                         outcome = writer_boundaries[key].setdefault('flushFailureCopyOutcomes', {
                             'countsByCopyStage': {}, 'completedCopyBytes': 0})
@@ -12389,6 +12481,12 @@ def copy_observation_evidence(receipts, selections, *, retained_members=None, re
                 descriptor=(filename,gap['reported']['status'],gap['state'])
                 gap_first.setdefault(descriptor,(rows_seen,item));gap_last[descriptor]=(rows_seen,item)
                 if gap['state']=='reported-gap':gap_status_counts[gap['reported']['status']]+=1
+                entry = item['entry'] or ''
+                if (filename == 'log-export-snapshot.json' and gap['state'] == 'reported-gap' and
+                        gap['reported']['status'] == SNAPSHOT_GAP_STATUSES[0] and
+                        (NATIVE_LOW_ROOT_MEMBER.fullmatch(entry) or NATIVE_DETAIL_ROOT_MEMBER.fullmatch(entry))):
+                    affected = ordinary_native_rotation_gaps.setdefault(entry, dict(rows=0, firstFileRowIndex=index))
+                    affected['rows'] += 1
             boundary_counts[boundary['state']] += 1
             if isinstance(row,dict) and row.get('status') in ('staged-read-error','staged-size-error','staged-inspection-error'):
                 failure=boundary.get('inspectionFailure',{})
@@ -12449,6 +12547,8 @@ def copy_observation_evidence(receipts, selections, *, retained_members=None, re
         'sources': sources, 'rowsObserved': rows_seen, 'countsByState': dict(totals),
         'coherentReportedStageCounts': dict(stage_counts), 'rows': [listed[key] for key in sorted(listed)],
         **writer_boundaries,
+        'ordinaryNativeActiveWriterBoundariesV1': ordinary_native_boundaries,
+        'ordinaryNativeRotationGapsV1': ordinary_native_rotation_gaps,
         **({'monitorActiveCopy': monitor_projection} if monitor_projection is not None else {}),
         'maxListedRows': 64, 'rowsNotListed': rows_seen - len(listed),
         'countsByStagedBoundaryState': dict(boundary_counts), 'countsByStagedInspectionFailureKind': dict(inspection_kind_counts),
@@ -15856,6 +15956,120 @@ class FanHostDiagnosticInstanceEvidence:
                 'first/last times follow retained file order;omitted identities/events/claims and other carriers remain separate;never invent lifetimes']}
 
 
+def fan_initialization_failure_evidence(rows, *, failure_window_ms=None, expected_mvid=None):
+    def window_relation(row):
+        text = row.get('timestampUtc')
+        if not isinstance(text, str) or not re.fullmatch(
+                r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|\+00:00)', text):
+            return 'unqualified-time'
+        try:
+            delta = datetime.datetime.fromisoformat(text.replace('Z', '+00:00')) - datetime.datetime(
+                1970, 1, 1, tzinfo=datetime.timezone.utc)
+        except ValueError:
+            return 'unqualified-time'
+        at = (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
+        return 'in-window' if failure_window_ms[0] <= at < failure_window_ms[1] else 'outside-window'
+
+    def writer_key(row):
+        pid = FanHostDiagnosticInstanceEvidence._pid(row.get('processId'))
+        instance = row.get('hostInstanceId')
+        if (pid is not None and isinstance(instance, str) and re.fullmatch(r'[0-9a-f]{32}', instance)
+                and row.get('runId') == f'fan-host:{pid}:{instance}'):
+            return pid, instance
+        return None
+
+    starts, failures = {}, []
+    relations = collections.Counter()
+    for line, row in rows:
+        event = row.get('eventName')
+        if event not in ('host.instance-started', 'hc.initialization.failure'):
+            continue
+        schema_ok = (type(row.get('schemaVersion')) is int and row['schemaVersion'] == 2 and
+                     type(row.get('diagnosticSchemaVersion')) is int and row['diagnosticSchemaVersion'] == 1)
+        key = writer_key(row) if schema_ok else None
+        details = row.get('details')
+        if event == 'hc.initialization.failure':
+            if failure_window_ms is not None:
+                relation = window_relation(row)
+                relations[relation] += 1
+                if relation != 'in-window':
+                    continue
+            failures.append((line, key, details))
+        elif key is not None:
+            starts[key] = None if key in starts else (line, details)
+    if not failures and failure_window_ms is None:
+        return None
+
+    reason_states, identity_states = collections.Counter(), collections.Counter()
+    branches_by_mvid, branches_without_retained_mvid = {}, {}
+    max_distinct_mvids = 16
+    witnesses = collections.deque(maxlen=8)
+    expected_counts = collections.Counter()
+    expected_witnesses = collections.deque(maxlen=8)
+    for line, key, details in failures:
+        if not isinstance(details, dict):
+            reason = 'details-unavailable'
+        elif 'formalSessionAclFailure' not in details:
+            reason = 'not-reported'
+        elif details['formalSessionAclFailure'] is None:
+            reason = 'null'
+        elif details.get('stage') != 'validation' or details['formalSessionAclFailure'] not in (
+                'token-not-visible', 'directory-not-private', 'file-not-private'):
+            reason = 'unqualified-branch'
+        else:
+            reason = details['formalSessionAclFailure'] if key is not None else 'unqualified-branch'
+        item = dict(line=line, aclBranchState=reason)
+        if key is None:
+            identity = 'unqualified-failure-writer'
+        elif key not in starts:
+            identity = 'no-same-member-start'
+        elif starts[key] is None:
+            identity = 'ambiguous-start'
+        else:
+            start_line, start_details = starts[key]
+            if start_line >= line:
+                identity = 'no-prior-start'
+            else:
+                item['startLine'] = start_line
+                field = 'loadedHostMvidGuidBytesHexV1'
+                mvid = start_details.get(field) if isinstance(start_details, dict) else None
+                if isinstance(mvid, str) and re.fullmatch(r'[0-9a-f]{32}', mvid) and mvid != '0' * 32:
+                    identity = 'reported-prior-loaded-mvid'
+                    item[field] = mvid
+                else:
+                    identity = ('invalid-start-mvid' if isinstance(start_details, dict) and field in start_details
+                                else 'no-start-mvid')
+        item['loadedIdentityState'] = identity
+        if expected_mvid is not None and item.get('loadedHostMvidGuidBytesHexV1') == expected_mvid:
+            expected_counts[reason] += 1
+            expected_witnesses.append(item)
+        reason_states[reason] += 1
+        identity_states[identity] += 1
+        if identity == 'reported-prior-loaded-mvid' and (
+                mvid in branches_by_mvid or len(branches_by_mvid) < max_distinct_mvids):
+            branches_by_mvid.setdefault(mvid, collections.Counter())[reason] += 1
+        else:
+            state = ('reported-mvid-beyond-budget' if identity == 'reported-prior-loaded-mvid' else identity)
+            branches_without_retained_mvid.setdefault(state, collections.Counter())[reason] += 1
+        witnesses.append(item)
+    return dict(rows=len(failures), aclBranchStates=dict(reason_states), loadedIdentityStates=dict(identity_states),
+                aclBranchByLoadedIdentityV1=dict(
+                    distinctMvidBudget=max_distinct_mvids,
+                    byReportedPriorMvid={key: dict(counts) for key, counts in branches_by_mvid.items()},
+                    withoutRetainedMvidByState={key: dict(counts) for key, counts in branches_without_retained_mvid.items()}),
+                lastWitnesses=list(witnesses), witnessesOmitted=len(failures) - len(witnesses),
+                **({'expectedHostEvidenceV1': dict(branchCounts=dict(expected_counts),
+                       lastWitnesses=list(expected_witnesses),
+                       witnessesOmitted=expected_counts.total() - len(expected_witnesses))}
+                   if expected_mvid is not None else {}),
+                **({'failureWindowV1': dict(startUtcEpochMs=failure_window_ms[0],
+                                            endUtcEpochMsExclusive=failure_window_ms[1],
+                                            retainedFailureRowsByRelation=dict(relations))}
+                   if failure_window_ms is not None else {}),
+                scope='Same root fault member, reported Host PID and logger instance; prior line order only. '
+                      'No runtime mirror join, disk hash fallback or independent loaded-binary verification.')
+
+
 class FanHostOutcomeEvidence:
     """Per-member counts of selected FanHost observations and exact boundary pairs."""
 
@@ -15872,6 +16086,7 @@ class FanHostOutcomeEvidence:
         'verificationScope': 'Host-invocation-boundary-only-not-leaf-WMI-or-physical-power',
     }
     MAX_BOUNDARY_SCOPES = 4096
+    MAX_RETURN_WITNESSES = 16
     TERMINAL_CONTEXT = 'fan-power-boundary-terminal-v1'
     BOUNDARY_CALL_SITES = {'OpenHcDevice': 'OpenHcDevice', 'CloseHcDevice': 'CloseHcDevice'} | {
         'ApplyPowerProfile/' + source: 'ApplyPowerProfile' for source in (
@@ -16165,6 +16380,34 @@ class FanHostOutcomeEvidence:
                 stats['firstReported'] = witness
             stats['lastReported'] = witness
 
+    @staticmethod
+    def _qualified_return_witness(line, row, details, resources):
+        # Marginal counts are not proof that one receipt carries all axes.
+        if (not isinstance(details, dict) or not isinstance(resources, dict) or
+                details.get('purpose') not in ('Observation', 'FanResume', 'FanWrite') or
+                details.get('outcome') != 'Returned' or details.get('delivery') != 'Acknowledged' or
+                type(details.get('flags')) is not int or details['flags'] != 31 or
+                details.get('replayAllowed') is not False or
+                resources.get('deliveryAttempted') is not True or resources.get('delivery') != 'Acknowledged' or
+                resources.get('finalFlags') != 'AllReturned' or
+                any(type(resources.get(field)) is not int or resources[field] != 0
+                    for field in ('references','workers','calls','sdk','leases'))):
+            return None
+        pid, instance = row.get('processId'), row.get('hostInstanceId')
+        def bounded_int(value, ceiling):
+            return type(value) is int and 0 < value < ceiling
+        def hex_key(value):
+            return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value) is not None
+        provider, consumer, generation = (details.get(key) for key in ('providerPid','consumerPid','sharedGeneration'))
+        if (not bounded_int(pid, 1 << 32) or not hex_key(instance) or
+                row.get('runId') != f'fan-host:{pid}:{instance}' or
+                not bounded_int(provider, 1 << 32) or not bounded_int(consumer, 1 << 32) or consumer != pid or
+                not bounded_int(generation, 1 << 64) or
+                any(not hex_key(details.get(key)) or details[key] == '0' * 32 for key in ('scopeId','nativeRequest'))):
+            return None
+        return dict(line=line, hostInstanceId=instance, **{key: details[key] for key in
+                    ('purpose','providerPid','consumerPid','sharedGeneration','scopeId','nativeRequest')})
+
     def __init__(self, records):
         self.rows = self.unsupported = self.other = 0
         self.write_failures = dict(receiptRows=0, receiptStates=collections.Counter(), sinks={},
@@ -16198,6 +16441,10 @@ class FanHostOutcomeEvidence:
                 if event == self.REMOTE_SETTLEMENT:
                     self.events[event]['resourceEvidence'] = {
                         'shapeCounts': collections.Counter(), 'fields': self._field_slots(self.SETTLEMENT_RESOURCE_FIELDS)}
+                    self.events[event]['qualifiedSoftwareReturns'] = dict(rows=0, lastRetainedRows=[],
+                        maxRetainedRows=self.MAX_RETURN_WITNESSES,
+                        scope='same-row-Host-reported-acknowledged-local-resource-return;not-deduplicated-or-joined-to-Native',
+                        preSuspendCompletionProven=False, physicalOwnershipProven=False)
             item = self.events[event]
             item['rows'] += 1
             item['lastLine'] = line
@@ -16233,6 +16480,17 @@ class FanHostOutcomeEvidence:
                 nested['shapeCounts'][resource_shape] += 1
                 self._observe_fields(nested['fields'], self.SETTLEMENT_RESOURCE_FIELDS,
                                      resources, resource_shape, 'resourceEvidence', line)
+                # An invalid compact marker must not borrow credibility from
+                # inline fields; independent marginal counts remain unchanged.
+                if projection is None or projection['state'] == 'restorable':
+                    witness = self._qualified_return_witness(line, row, details, resources)
+                    if witness is not None:
+                        returns = item['qualifiedSoftwareReturns']
+                        returns['rows'] += 1
+                        recent = returns['lastRetainedRows']
+                        recent.append(witness)
+                        if len(recent) > returns['maxRetainedRows']:
+                            recent.pop(0)
 
     def evidence(self):
         return {
@@ -16296,6 +16554,103 @@ def _native_low_reported_writer(writer):
     return None if writer is None else {'writerPid': int(writer[0]), 'writerProcessCreation100ns': writer[1]}
 
 
+def _observe_gamepad_ipc_window(view, data, rows, metadata, name, archive_sha, writer, window):
+    if writer is None or metadata.get('containerOnly') is not False or not IPC_FAILURE_ROOT_MEMBER.fullmatch(name):
+        return
+    lane = 'low' if canonical_log_name(name) == 'native-lifecycle.log' else 'detail'
+    pending = []
+    for line, row in rows:
+        if (row.get('event') not in IPC_FAILURE_EVENTS or row.get('eventName') != 'gamepad.ui-input' or
+                _native_low_writer_bucket(row, writer) != 'export-writer'):
+            continue
+        wall = admission_local_stamp(row.get('time'))
+        relation = ('unqualified-time' if wall is None else 'in-window' if window[0] <= wall < window[1]
+                    else 'outside-window')
+        main_target_missing = row['event'] == 'ipc-response-gamepad-main-target-unavailable'
+        rejected = None
+        failure = native_ipc_failure_record(row)
+        if failure['message']['state'] != 'reported-event':
+            view['unqualifiedMessageRows'] += 1
+            rejected = 'message-shape'
+        elif main_target_missing and (type(row.get('childId')) is not int or row['childId'] != 0 or
+                row.get('command') != '' or row['requestIdPresent'] is not False or
+                'hresult' in row or 'jsonError' in row):
+            view['unqualifiedMainTargetUnavailableRows'] += 1
+            rejected = 'main-target-shape'
+        elif row['event'] == 'ipc-response-delivery-failed' and (
+                failure['error']['state'] != 'reported' or failure['error']['code'] >= 0):
+            rejected = 'delivery-hresult-shape'
+        elif row['event'] == 'ipc-response-serialization-failed' and failure['error']['state'] != 'reported':
+            rejected = 'serialization-error-shape'
+        if rejected is not None:
+            counts = view['rejectedRowsByLaneAndWindowV1'][lane].setdefault(relation, {})
+            counts[rejected] = counts.get(rejected, 0) + 1
+            if (lane == 'low' and relation != 'outside-window' and
+                    counts[rejected] <= view['maxWitnessesPerLaneAndRelation']):
+                pending.append((dict(member=name, line=line, event=row['event'], lane=lane,
+                                     windowRelation=relation, rejectionReason=rejected),
+                                ['lowRejectedRowSamplesV1']))
+            continue
+        counts = view['retainedRowsByLane'][lane]
+        counts[relation] = counts.get(relation, 0) + 1
+        if main_target_missing:
+            missing = view['mainTargetUnavailableRowsByLane'][lane]
+            missing[relation] = missing.get(relation, 0) + 1
+        link = row.get('gamepadUiActionFailureV1')
+        link_state = 'not-reported' if 'gamepadUiActionFailureV1' not in row else 'invalid'
+        if isinstance(link, list) and len(link) == 3:
+            session, seq, action = link
+            if (isinstance(session, str) and re.fullmatch(r'[1-9][0-9]{0,9}:[1-9][0-9]{0,19}', session)
+                    and session.split(':')[0] == str(writer[0]) and int(session.split(':')[1]) < 1 << 64
+                    and type(seq) is int and 0 < seq < 1 << 53
+                    and isinstance(action, str) and re.fullmatch(r'[a-z][a-z-]{0,31}', action)):
+                link_state = 'reported'
+        by_link = view['rowsByActionLinkState'].setdefault(lane, {}).setdefault(relation, {})
+        by_link[link_state] = by_link.get(link_state, 0) + 1
+        sample = relation != 'outside-window' and counts[relation] <= view['maxWitnessesPerLaneAndRelation']
+        sample_main = (main_target_missing and lane == 'low' and relation != 'outside-window' and
+                       missing[relation] <= view['maxWitnessesPerLaneAndRelation'])
+        if sample or sample_main:
+            item = dict(member=name, line=line, event=row['event'], lane=lane, windowRelation=relation,
+                        actionLinkState=link_state)
+            if link_state == 'reported':
+                item['reportedActionKey'] = dict(session=session, sequence=seq, action=action)
+            destinations = []
+            if sample:
+                destinations.append('witnesses')
+            if sample_main:
+                destinations.append('lowMainTargetUnavailableWitnessesV1')
+            pending.append((item, destinations))
+    if pending:
+        locators = _selected_physical_row_locations(data, (row for row, _ in pending), name,
+                                                   metadata['archiveEntryOccurrence'], archive_sha)
+        for row, destinations in pending:
+            witness = dict(row, rawLineLocationV1=locators.get(row['line']))
+            for destination in destinations:
+                view[destination].append(witness)
+
+
+def _gamepad_failure_action_context(witness, writer, actions):
+    if witness['windowRelation'] != 'in-window' or witness['actionLinkState'] != 'reported' or writer is None:
+        return dict(state='not-qualified')
+    link = witness['reportedActionKey']
+    key = (int(writer[0]), writer[1], link['session'], link['sequence'])
+    observed = actions.window_actions.get(key)
+    if observed is not None and (not observed['agrees'] or observed['action'] != link['action'] or
+            any(count > 1 for count in observed['stages'].values())):
+        return dict(state='ambiguous-or-conflicting-key')
+    if key in actions.undated_window_action_keys:
+        return dict(state='same-key-time-unqualified')
+    if actions.undated_window_action_overflow:
+        return dict(state='undated-key-index-limited')
+    if observed is None:
+        return dict(state='index-limited' if actions.window_action_overflow else 'no-retained-same-window-key')
+    stages = observed['stages']
+    return dict(state='matched-reported-key', stages=sorted(stages),
+                stageLines={stage: dict(zip(('member', 'archiveEntryOccurrence', 'line'), observed['lines'][stage]))
+                            for stage in sorted(stages)})
+
+
 def _ipc_failure_raw_locations(data, rows, metadata, filename, archive_sha, export_writer):
     occurrence = metadata.get('archiveEntryOccurrence')
     if metadata.get('containerOnly') is not False or type(occurrence) is not int or occurrence < 0 or not (
@@ -16306,14 +16661,14 @@ def _ipc_failure_raw_locations(data, rows, metadata, filename, archive_sha, expo
     return _selected_physical_row_locations(data, local, filename, occurrence, archive_sha)
 
 
-def _selected_physical_row_locations(data, local, filename, occurrence, archive_sha):
+def _selected_physical_row_locations(data, local, filename, occurrence, archive_sha, *, max_end=64 * 1024**2):
     refs = sorted((witness['line'], None) for witness in local)
     raw = memoryview(data)
     return {line: dict(archiveSha256=archive_sha, member=filename, archiveEntryOccurrence=occurrence,
                        line=line, byteOffset=start, byteLength=end-start,
                        rawLineSha256=hashlib.sha256(raw[start:end]).hexdigest())
             for line, _, start, end in _native_low_row_spans(data, refs)
-            if 0 < end-start <= 16 * 1024**2 and end <= 64 * 1024**2}
+            if 0 < end-start <= 16 * 1024**2 and end <= max_end}
 
 
 def _native_low_row_spans(data, rows):
@@ -20797,6 +21152,7 @@ def onex_owner_lane_evidence(data, observations, lane):
 class UiActionLinkEvidence:
     MAX_KEYS = 4096
     MAX_EXAMPLES = 16
+    MAX_DROP_POWER_GROUPS = 32
     STAGES = ('entry-pass', 'entry-drop', 'exec-drop', 'exec-dedup', 'exec-run')
     NAVIGATION_STAGES = ('nav-not-started', 'nav-start', 'nav-done', 'nav-rejected', 'nav-fail')
     SHARED_HID_ACTIONS = frozenset(('confirm', 'back', 'edit-game', 'nav-up', 'nav-down', 'nav-left', 'nav-right'))
@@ -20821,6 +21177,37 @@ class UiActionLinkEvidence:
         self.native_repeat_groups = {}
         self.balance_examples = balance_examples
         self.linked_drop_reasons = collections.defaultdict(collections.Counter)
+        self.window_drop_groups = {}
+        self.window_unlinked_drop_groups = {}
+        self.window_actions = {}
+        self.undated_window_action_keys = set()
+        self.undated_window_action_overflow = 0
+        self.window_action_rows = collections.defaultdict(dict)
+        self.window_action_overflow = 0
+
+    def window_action_evidence(self):
+        states = collections.defaultdict(collections.Counter)
+        for key, item in self.window_actions.items():
+            stages = item['stages']
+            native = stages.get('native-before-send', 0)
+            if not item['agrees'] or any(count > 1 for count in stages.values()):
+                states[item['action']]['ambiguous'] += 1
+            elif key in self.undated_window_action_keys:
+                states[item['action']]['same-key-time-unqualified'] += 1
+            elif self.undated_window_action_overflow:
+                states[item['action']]['undated-key-index-limited'] += 1
+            elif native == 1:
+                states[item['action']]['matched-reported-stages' if len(stages) > 1 else 'native-only'] += 1
+            else:
+                states[item['action']]['frontend-only'] += 1
+        return dict(validLinkRowsByLane={lane: {relation: dict(counts) for relation, counts in relations.items()}
+                                        for lane, relations in self.window_action_rows.items()},
+                    indexedKeysByAction={action: dict(counts) for action, counts in states.items()},
+                    maxKeys=self.MAX_KEYS, rowsBeyondKeyLimit=self.window_action_overflow,
+                    undatedRowsBeyondKeyLimit=self.undated_window_action_overflow,
+                    missingStageIsUnknown=True, provesActionDelivery=False,
+                    scope='Same export writer and qualified wall window; exact reported action keys. '
+                          'Native is before send; exec-run is before dispatch. No physical outcome proof.')
 
     @staticmethod
     def repeat_state(detail):
@@ -20828,7 +21215,8 @@ class UiActionLinkEvidence:
         return ('repeat' if repeat is True else 'non-repeat' if repeat is False else
                 'invalid' if 'repeat' in detail else 'unknown')
 
-    def observe(self, name, rows, metadata, *, raw_member=None):
+    def observe(self, name, rows, metadata, *, raw_member=None, drop_window=None, export_operation=None,
+                drop_operator_clock=()):
         base = canonical_log_name(name)
         native = base in ('native-lifecycle.log', 'native-detail.log')
         if not native and base not in ('frontend-trace.log', 'frontend-trace-detail.log'):
@@ -20836,6 +21224,25 @@ class UiActionLinkEvidence:
         member_spans = []
         locate = (raw_member is not None and metadata.get('containerOnly') is False and
                   (_ROOT_LANE_MEMBER.get(base) is not None and _ROOT_LANE_MEMBER[base].fullmatch(name)))
+
+        def retain_unlinked_drop(line, row, stage, link_state):
+            stamp = admission_local_stamp(row.get('time'))
+            if stamp is not None and not drop_window[0] <= stamp < drop_window[1]:
+                return
+            relation = 'unqualified-time' if stamp is None else 'in-window'
+            clock = receipt_wall_relation(stamp, drop_operator_clock) if drop_operator_clock else None
+            key = base, stage, relation, clock, link_state
+            group = self.window_unlinked_drop_groups.setdefault(key, dict(
+                memberLane=base, stage=stage, windowRelation=relation, linkState=link_state,
+                rows=0, examples=[]))
+            if clock is not None:
+                group['operatorClockRelation'] = clock
+            group['rows'] += 1
+            if len(group['examples']) < self.MAX_EXAMPLES:
+                example = dict(file=name, line=line, archiveEntryOccurrence=metadata.get('archiveEntryOccurrence'))
+                group['examples'].append(example)
+                member_spans.append((line, example))
+
         for line, row in rows:
             if native:
                 event, target = row.get('event'), row.get('target')
@@ -20871,6 +21278,12 @@ class UiActionLinkEvidence:
                     self.counts['initialFocus:' + stage + ':' + focus_state] += 1
                 if type(row.get('writerEnvelopeSchema')) is not int or row['writerEnvelopeSchema'] != 1:
                     pid = None
+            birth = row.get('writerProcessCreation100ns')
+            drop_context = (not native and stage in ('entry-drop', 'exec-drop') and locate and
+                            drop_window is not None and export_operation is not None and
+                            type(pid) is int and (pid, birth) ==
+                            (export_operation['writerPid'], export_operation['writerProcessCreation100ns']))
+
             link = detail.get('uiActionLink')
             compact = native_ui_action_link_projection(detail) if native else None
             if compact is not None:
@@ -20879,8 +21292,10 @@ class UiActionLinkEvidence:
             self.counts['nativeRows' if native else 'navigationRows' if navigation else 'frontendRows'] += 1
             if 'uiActionLink' not in detail and compact is None:
                 self.counts['legacyNavigationRowsWithoutLink' if navigation else 'legacyRowsWithoutLink'] += 1
+                if drop_context:
+                    retain_unlinked_drop(line, row, stage, 'missing-link')
                 continue
-            birth, action = row.get('writerProcessCreation100ns'), detail.get('action')
+            action = detail.get('action')
             session = link.get('session') if isinstance(link, dict) else None
             seq = link.get('sequence') if isinstance(link, dict) else None
             if (not isinstance(link, dict) or set(link) != {'schema', 'session', 'sequence'} or
@@ -20893,8 +21308,68 @@ class UiActionLinkEvidence:
                     not isinstance(action, str) or not re.fullmatch(r'[a-z][a-z-]{0,31}', action) or
                     (navigation and action not in ('page-prev', 'page-next'))):
                 self.counts['invalidLinkOrWriterRows'] += 1
+                if drop_context:
+                    retain_unlinked_drop(line, row, stage, 'invalid-link-or-action')
                 continue
             key = pid, birth, session, seq
+            if (locate and drop_window is not None and export_operation is not None and
+                    (pid, birth) == (export_operation['writerPid'], export_operation['writerProcessCreation100ns'])):
+                wall = admission_local_stamp(row.get('time'))
+                if wall is None or drop_window[0] <= wall < drop_window[1]:
+                    relation = 'unqualified-time' if wall is None else 'in-window'
+                    self.window_action_rows[base].setdefault(relation, collections.Counter())[stage] += 1
+                    if wall is None:
+                        if key in self.undated_window_action_keys or len(self.undated_window_action_keys) < self.MAX_KEYS:
+                            self.undated_window_action_keys.add(key)
+                        else:
+                            self.undated_window_action_overflow += 1
+                    else:
+                        if key not in self.window_actions and len(self.window_actions) >= self.MAX_KEYS:
+                            self.window_action_overflow += 1
+                        else:
+                            observed = self.window_actions.setdefault(key, dict(
+                                action=action, agrees=True, stages=collections.Counter(), lines={}))
+                            observed['agrees'] &= observed['action'] == action
+                            observed['stages'][stage] += 1
+                            if observed['stages'][stage] == 1:
+                                observed['lines'][stage] = (name, metadata.get('archiveEntryOccurrence'), line)
+            drop_reason = None
+            dedup_context = (not native and stage == 'exec-dedup' and base == 'frontend-trace.log' and
+                             locate and drop_window is not None and export_operation is not None and
+                             (pid, birth) == (export_operation['writerPid'], export_operation['writerProcessCreation100ns']))
+            if stage in ('entry-drop', 'exec-drop') or dedup_context:
+                drop_reason = frontend_linked_drop_reason(row, stage, detail)
+                if drop_context or dedup_context:
+                    stamp = admission_local_stamp(row.get('time'))
+                    if stamp is None or drop_window[0] <= stamp < drop_window[1]:
+                        relation = 'unqualified-time' if stamp is None else 'in-window'
+                        clock_relation = (receipt_wall_relation(stamp, drop_operator_clock)
+                                          if drop_operator_clock else None)
+                        drop_group_key = (base, stage, relation) + ((clock_relation,) if clock_relation is not None else ())
+                        group = self.window_drop_groups.setdefault(drop_group_key, dict(
+                            memberLane=base, stage=stage, windowRelation=relation, rows=0, examples=[],
+                            rowsByReportedPowerGeneration={}, rowsWithoutQualifiedPower=0,
+                            rowsBeyondPowerGroupLimit=0))
+                        if clock_relation is not None:
+                            group['operatorClockRelation'] = clock_relation
+                        group['rows'] += 1
+                        power = row.get('powerGeneration')
+                        by_power = group['rowsByReportedPowerGeneration']
+                        if type(power) is not int or not 0 < power < 1 << 64:
+                            group['rowsWithoutQualifiedPower'] += 1
+                            power = None
+                        elif str(power) in by_power or len(by_power) < self.MAX_DROP_POWER_GROUPS:
+                            key_power = str(power)
+                            by_power[key_power] = by_power.get(key_power, 0) + 1
+                        else:
+                            group['rowsBeyondPowerGroupLimit'] += 1
+                        if len(group['examples']) < self.MAX_EXAMPLES:
+                            example = dict(file=name, line=line, archiveEntryOccurrence=metadata.get('archiveEntryOccurrence'),
+                                           action=action, session=session, sequence=seq,
+                                           reportedPowerGeneration=str(power) if power is not None else None,
+                                           **({'reportedDropReason':drop_reason or 'unknown'} if not dedup_context else {}))
+                            group['examples'].append(example)
+                            member_spans.append((line, example))
             if key not in self.actions and len(self.actions) == self.MAX_KEYS:
                 self.counts['rowsBeyondKeyLimit'] += 1
                 continue
@@ -20916,10 +21391,8 @@ class UiActionLinkEvidence:
                             item['sharedHidSample'] = sample
             else:
                 item['stages'][stage] += 1
-            drop_reason = None
-            if stage in ('entry-drop', 'exec-drop'):
-                drop_reason = frontend_linked_drop_reason(row, stage, detail)
-                self.linked_drop_reasons[stage][drop_reason or 'unknown'] += 1
+                if stage in ('entry-drop', 'exec-drop'):
+                    self.linked_drop_reasons[stage][drop_reason or 'unknown'] += 1
             if stage not in item['witnesses']:
                 witness = {'file': name[:128], 'line': line,
                            'archiveEntryOccurrence': metadata.get('archiveEntryOccurrence')}
@@ -24552,6 +25025,8 @@ def native_detail_resident_finding_rules():
         (CONTROLLER_ISOLATION_BOUNDARY_EVENT, 'controller-isolation-boundary-in-native-detail',
          lambda row: controller_isolation_boundary_phase(row) != 'unverified'),
         ('summon-light-gamepad', 'steam-light-lease-receipt-in-native-detail', is_resident_steam_light_lease_receipt),
+        (ADMISSION_EVENT, 'native-foreground-admission-in-native-detail',
+         lambda row: admission_row_kind(row) in ('overlay-edge', 'worker-decision')),
         (SUMMON_SELECTION_EVENT, 'summon-isolation-selection-in-native-detail',
          lambda row: summon_selection_receipt_state(row) != 'unverified'),
         (WAKE_RESCAN_EVENT, 'wake-rescan-resident-in-native-detail',
@@ -24570,7 +25045,9 @@ def native_detail_resident_finding_rules():
     )
 
 
-def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foreground_helpers=None, tdp_detail_prefixes=False):
+def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foreground_helpers=None,
+              tdp_detail_prefixes=False, admission_action_window=None, lighting_action_window=None,
+              admission_operator_clock=(), fan_initialization_window_ms=None, fan_initialization_expected_mvid=None):
     ui_action_links = UiActionLinkEvidence()
     foreground_attempt_volume = ForegroundRefreshAttemptVolume()
     native_low_event_keys = collections.Counter()
@@ -24657,9 +25134,21 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         mouse_mode_return_links = MouseModeReturnLinks()
         mouse_shortcut_submit_links = MouseShortcutSubmitLinks()
         foreground_rotation_links = ForegroundReturnRotationLinks()
+        native_low_names = collections.Counter(name for name in names if NATIVE_LOW_ROOT_MEMBER.fullmatch(name))
+        admission_evidence = AdmissionEvidence(duplicate_low_members=any(n>1 for n in native_low_names.values()))
+        admission_window_members = []
         gyro_lane_members = {}
         common_members=[]
         hidhide_failure_locations={}
+        lighting_locator_slots = {}
+        gamepad_ipc_window = dict(reportedExportWriter=_native_low_reported_writer(export_writer),
+                                  retainedRowsByLane={'low': {}, 'detail': {}}, unqualifiedMessageRows=0,
+                                  mainTargetUnavailableRowsByLane={'low': {}, 'detail': {}},
+                                  unqualifiedMainTargetUnavailableRows=0,
+                                  rejectedRowsByLaneAndWindowV1={'low': {}, 'detail': {}},
+                                  lowRejectedRowSamplesV1=[],
+                                  rowsByActionLinkState={},
+                                  maxWitnessesPerLaneAndRelation=4, witnesses=[], lowMainTargetUnavailableWitnessesV1=[])
         switch_source_quality = collections.Counter()
         switch_writer_rows = collections.Counter()
         switch_unattributed_rows = collections.Counter()
@@ -24672,7 +25161,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         switch_cold_copy_index = new_cold_return_copy_index()
         host_exit_members=[]
         ui_presentation_members=[]
-        overlay_probe_witness_keys, overlay_probe_raw_locations = {}, {}
+        overlay_probe_witness_keys, overlay_probe_later_keys, overlay_probe_raw_locations = {}, {}, {}
+        overlay_export_started_tick = int(manifest_operation['startedTickMs']) if manifest_operation else None
         gyro_power_members=[]
         domain_writer_envelopes=DomainWriterEnvelopeEvidence(current_pid)
         input_source_readback=InputSourceReadbackEvidence()
@@ -24894,7 +25384,20 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             if base in ('fan-host-fault.log','yeman-fan-host-runtime.log'):
                 if len(fan_host_instance_members)<FanHostDiagnosticInstanceEvidence.MAX_MEMBERS:
                     hostInstances=FanHostDiagnosticInstanceEvidence();hostInstances.observe(rows)
-                    fan_host_instance_members.append((name,member_metadata,hostInstances,FanHostOutcomeEvidence(rows)))
+                    initialization = (fan_initialization_failure_evidence(rows, failure_window_ms=fan_initialization_window_ms,
+                                          expected_mvid=fan_initialization_expected_mvid if name == 'fan-host-fault.log' else None)
+                                      if FAN_HOST_FAULT_ROOT_MEMBER.fullmatch(name) and not member_metadata['containerOnly']
+                                      else None)
+                    if initialization and 'expectedHostEvidenceV1' in initialization:
+                        expected_witnesses = initialization['expectedHostEvidenceV1']['lastWitnesses']
+                        lines = {w[key] for w in expected_witnesses for key in ('line', 'startLine')}
+                        if lines:
+                            locators = _selected_physical_row_locations(data, ({'line': line} for line in lines), name,
+                                member_metadata['archiveEntryOccurrence'], archive_hash, max_end=len(data))
+                            for witness in expected_witnesses:
+                                witness['failureRawLineLocationV1'] = locators.get(witness['line'])
+                                witness['startRawLineLocationV1'] = locators.get(witness['startLine'])
+                    fan_host_instance_members.append((name,member_metadata,hostInstances,FanHostOutcomeEvidence(rows),initialization))
                 else:fan_host_instance_members_omitted+=1
             virtual_recovery_firsts.observe(name,rows,member_metadata)
             domain_writer_envelopes.observe(name,rows,member_metadata)
@@ -24951,10 +25454,81 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         entry['steamRecoveryResultCopyCounts'] = dict(result_copies)
                 recovery_timing_members.append((name,rows,member_metadata,quality))
             if base in ('sleep-facts.log','steam-original-recovery.jsonl','decky-sidebar.log','native-lifecycle.log','native-detail.log','virtual-adaptation-session.jsonl','model-adaptation-session.jsonl','model-adaptation-signals-session.jsonl'):
+                if admission_action_window is not None and base in ('native-lifecycle.log', 'native-detail.log'):
+                    _observe_gamepad_ipc_window(gamepad_ipc_window, data, rows, member_metadata, name,
+                                                archive_hash, export_writer, admission_action_window)
                 ipc_locations = (_ipc_failure_raw_locations(data, rows, member_metadata, name, archive_hash, export_writer)
                                  if base in ('native-lifecycle.log', 'native-detail.log') else {})
                 common_metadata = {**member_metadata, 'ipcFailureRawLocations': ipc_locations} if ipc_locations else member_metadata
+                if not member_metadata['containerOnly'] and LIGHTING_LOW.fullmatch(name):
+                    occurrence = member_metadata['archiveEntryOccurrence']
+                    candidates = {}
+                    for line, row in reversed(rows):
+                        if lighting_same_writer_receipt(row, export_writer) and (lighting_action_window is None or
+                                lighting_window_relation(row, lighting_action_window) == 'in-window'):
+                            candidates[lighting_receipt_position(name, line, occurrence)] = line
+                            if len(candidates) == LIGHTING_MAX_EXAMPLES:
+                                break
+                    # Store raw locators only for the global top 32. A newer member
+                    # can arrive later in ZIP order and evict earlier candidates.
+                    keep = set(sorted(lighting_locator_slots.keys() | candidates.keys())[:LIGHTING_MAX_EXAMPLES])
+                    for position in lighting_locator_slots.keys() - keep:
+                        owner, line = lighting_locator_slots.pop(position)
+                        owner.pop(line, None)
+                    selected_lighting = {position: line for position, line in candidates.items() if position in keep}
+                    if selected_lighting:
+                        locators = _selected_physical_row_locations(data, [{'line': line} for line in selected_lighting.values()],
+                            name, occurrence, archive_hash)
+                        own_locators = {line: {**loc, 'spanIncludesLf': True} for line, loc in locators.items()
+                                        if data[loc['byteOffset']+loc['byteLength']-1] == 10}
+                        common_metadata = {**common_metadata, 'lightingRawLocations': own_locators}
+                        for position, line in selected_lighting.items():
+                            lighting_locator_slots[position] = own_locators, line
                 common_members.append((name,rows,common_metadata))
+                if not member_metadata['containerOnly'] and (NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or
+                        NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name)):
+                    pending_admission = []
+                    low = NATIVE_LOW_ROOT_MEMBER.fullmatch(name) is not None
+                    if admission_action_window is not None:
+                        presence = member_window_presence(rows, *admission_action_window,
+                                                           lambda row: _native_low_writer_bucket(row, export_writer),
+                                                           operator_clock=admission_operator_clock if not low else (),
+                                                           include_overlay_routes=low)
+                        examples = presence['overlayUiRequestContextV1']['examples'] + [
+                            target['example'] for target in presence.get('overlayRouteDecisionContextV1', {}).get('targets', ())]
+                        if examples:
+                            locations = _selected_physical_row_locations(data, examples, name,
+                                member_metadata['archiveEntryOccurrence'], archive_hash)
+                            for witness in examples:
+                                witness['rawLocation'] = locations.get(witness['line'])
+                        admission_window_members.append(dict(
+                            member=name, archiveEntryOccurrence=member_metadata['archiveEntryOccurrence'],
+                            lane='native-low' if low else 'native-detail', bytes=len(data),
+                            sha256=hashlib.sha256(data).hexdigest(), physicalLines=quality['lineCount'],
+                            validObjectRows=quality['validObjectRows'], endsWithLf=quality['endsWithNewline'], **presence))
+                    for line, row in rows:
+                        if row.get('event') in ADMISSION_CANDIDATES:
+                            admission_row = row
+                            if row.get('event') in LEASE_EVENTS:
+                                expanded, scope_state = restore_foreground_static_scopes(row)
+                                proof = foreground_proof_limits(row)
+                                if scope_state in (None, 'reported-defaults') and (
+                                        proof is None or proof['state'] == 'reported-defaults'):
+                                    admission_row = {**expanded, **proof['restored']} if proof else expanded
+                                else:
+                                    admission_row = {**row, 'verificationScope': None}
+                            selected = admission_evidence.select(admission_row, low=low,
+                                writer_relation=_native_low_writer_bucket(row, export_writer))
+                            if selected is not None:
+                                pending_admission.append((line, selected))
+                    if pending_admission:
+                        occurrence = member_metadata['archiveEntryOccurrence']
+                        locators = _selected_physical_row_locations(data,
+                            [{'line': line} for line, _ in pending_admission], name, occurrence, archive_hash)
+                        for line, selected in pending_admission:
+                            loc = locators.get(line)
+                            if loc and data[loc['byteOffset']+loc['byteLength']-1] == 10:
+                                selected[2] = {**loc, 'spanIncludesLf': True}
                 if base in ('native-lifecycle.log', 'native-detail.log') and not member_metadata['containerOnly']:
                     # Global first/last and first-by-kind witnesses are also selected within their own member.
                     first = hidhide_output_bytes_evidence(((name,rows,member_metadata),),None)['observations']
@@ -24969,7 +25543,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 ui_presentation_members.append((name,rows,member_metadata))
                 if export_writer is not None and not member_metadata['containerOnly'] and _OVERLAY_PROBE_MEMBER.fullmatch(name):
                     overlay_probe_raw_locations.update(_overlay_probe_export_raw_locations(
-                        data, rows, member_metadata['archiveEntryOccurrence'], name, export_writer, overlay_probe_witness_keys))
+                        data, rows, member_metadata['archiveEntryOccurrence'], name, export_writer, overlay_probe_witness_keys,
+                        overlay_export_started_tick, overlay_probe_later_keys))
             if base in ('native-lifecycle.log','native-detail.log','gyro-motion.log'):
                 gyro_power_members.append((name,rows,member_metadata))
             entry.update({'format': 'json-lines', 'quality': quality, **row_stats(rows, current_pid, name)})
@@ -25041,7 +25616,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                                                      'file': name, 'event': 'frontend-trace',
                                                      **row_stats(misplaced, current_pid, name),
                                                      'exampleLines': [line for line, _ in misplaced[:8]]})
-            ui_action_links.observe(name, rows, member_metadata, raw_member=data)
+            ui_action_links.observe(name, rows, member_metadata, raw_member=data,
+                                    drop_window=admission_action_window, export_operation=manifest_operation,
+                                    drop_operator_clock=admission_operator_clock)
             if quality['invalidRows'] or quality['nonObjectLines'] or quality['utf8ReplacementCharacters']:
                 warning = {'file': name, **member_metadata, **quality}
                 result['coverageWarnings'].append(warning)
@@ -26328,7 +26905,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         staged_tail_coverage=link_staged_tail_witnesses(
             staged_tail_candidates, names, copy_receipts.get('log-export-snapshot.json'), result['files'])
         result['commonEvidence']=common_evidence_summary(common_availability,common_members,current_pid,
-            export_writer=export_writer,hidhide_failure_locations=hidhide_failure_locations)
+            export_writer=export_writer,hidhide_failure_locations=hidhide_failure_locations,
+            lighting_action_window=lighting_action_window)
         crash_mirrors = crash_module_mirror_evidence(ui_presentation_members)
         if crash_mirrors is not None:
             result['commonEvidence']['webviewCrashModuleMirrorEvidence'] = crash_mirrors
@@ -26367,6 +26945,26 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         fallback_edges = gamepad_fallback_edge_evidence(common_members, export_writer)
         if fallback_edges is not None:
             result['commonEvidence']['gamepadFallbackEdgeEvidence'] = fallback_edges
+        admission = admission_evidence.summarize(export_writer_known=export_writer is not None,
+                                                 action_window=admission_action_window,
+                                                 operator_clock=admission_operator_clock)
+        if admission is not None:
+            result['commonEvidence']['nativeForegroundAdmission'] = admission
+        if admission_action_window is not None:
+            result['commonEvidence']['gamepadIpcFailureWindowV1'] = dict(
+                gamepad_ipc_window, startLocal=admission_action_window[0].isoformat(),
+                endLocalExclusive=admission_action_window[1].isoformat(),
+                witnessActionContextScope='Capped failure witnesses only; exact writer, local window and action key. '
+                                          'No ordering, target equivalence or delivery proof.',
+                **{key: [dict(witness, sameWindowActionContext=_gamepad_failure_action_context(
+                    witness, export_writer, ui_action_links)) for witness in gamepad_ipc_window[key]]
+                   for key in ('witnesses', 'lowMainTargetUnavailableWitnessesV1')})
+            result['commonEvidence']['isolationWindowLanePresenceV1'] = dict(
+                scope='Root native lifecycle and detail members; exact export-writer retained wall labels only. '
+                      'Counted rows include other events. No continuous coverage, retention, or gate-state proof.',
+                continuousCoverageProven=False, exportWriterKnown=export_writer is not None,
+                startLocal=admission_action_window[0].isoformat(), endLocalExclusive=admission_action_window[1].isoformat(),
+                members=admission_window_members)
         light_tickets = light_isolation_ticket_evidence(common_members, export_writer)
         if light_tickets is not None:
             result['commonEvidence']['lightIsolationTicketEvidence'] = light_tickets
@@ -26386,21 +26984,24 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             'files':[{'file':name[:256],'fileNameTruncated':len(name)>256,
                 **{key:metadata[key] for key in ('archiveEntryOccurrence','containerOnly') if key in metadata},
                 'evidence':collector.evidence(common_availability,selections['log-export-availability.json'],current_pid)}
-                for name,metadata,collector,_ in fan_host_instance_members]}
+                for name,metadata,collector,_,_ in fan_host_instance_members]}
         result['commonEvidence']['fanHostOutcomeEvidence']={
             'scope':'bounded-per-retained-carrier;no-cross-carrier-dedup-or-event-pairing',
             'maxMembers':FanHostDiagnosticInstanceEvidence.MAX_MEMBERS,
             'membersNotInspected':fan_host_instance_members_omitted,
             'files':[{'file':name[:256],'fileNameTruncated':len(name)>256,
                 **{key:metadata[key] for key in ('archiveEntryOccurrence','containerOnly') if key in metadata},
-                'evidence':outcomes.evidence()} for name,metadata,_,outcomes in fan_host_instance_members]}
+                **({'initializationFailureV1': initialization} if initialization is not None else {}),
+                'evidence':outcomes.evidence()} for name,metadata,_,outcomes,initialization in fan_host_instance_members]}
         result['commonEvidence']['inputHostExitEvidence']=input_host_exit_evidence(host_exit_members)
         result['commonEvidence']['uiPresentationEvidence']=ui_presentation_evidence(ui_presentation_members,current_pid)
         post_show_nudge=webview_post_show_nudge_evidence(ui_presentation_members,export_writer)
         if post_show_nudge is not None:
             result['commonEvidence']['webviewPostShowNudgeEvidence']=post_show_nudge
         result['commonEvidence']['overlayRendererProbeEvidence']=overlay_renderer_probe_evidence(
-            ui_presentation_members, export_writer, overlay_probe_raw_locations)
+            ui_presentation_members, export_writer, overlay_probe_raw_locations,
+            export_started_tick=overlay_export_started_tick)
+        annotate_surface_export_overlap(admission, result['commonEvidence']['overlayRendererProbeEvidence'])
         result['commonEvidence']['overlaySurfaceSessionEvidence']=overlay_surface_session_evidence(ui_presentation_members)
         result['commonEvidence']['gyroPowerObservationEvidence']=gyro_power_observation_evidence(gyro_power_members,current_pid)
         if gyro_member_counts:
@@ -26411,6 +27012,20 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         result['commonEvidence']['fanNativeWriterEnvelopeEvidence']=fan_native_writer_envelopes.evidence()
         result['commonEvidence']['gamepadUiGateEvidence']=gamepad_ui_gate_evidence_record(common_availability)
         result['commonEvidence']['uiActionLinkEvidence']=ui_action_links.evidence()
+        if admission_action_window is not None and manifest_operation is not None:
+            result['commonEvidence']['uiActionLinkWindowV1'] = ui_action_links.window_action_evidence()
+            result['commonEvidence']['frontendDropWindowV1'] = dict(
+                archiveSha256=result['zipSha256'],
+                operatorClockCompared=bool(admission_operator_clock),
+                groups=[dict(group, examplesOmitted=group['rows'] - len(group['examples']))
+                        for group in ui_action_links.window_drop_groups.values() if group['stage'] != 'exec-dedup'],
+                lowDedupGroupsV1=[dict(group, examplesOmitted=group['rows'] - len(group['examples']))
+                                  for group in ui_action_links.window_drop_groups.values() if group['stage'] == 'exec-dedup'],
+                unlinkedGroupsV1=[dict(group, examplesOmitted=group['rows'] - len(group['examples']))
+                                  for group in ui_action_links.window_unlinked_drop_groups.values()],
+                scope='Exact export writer and valid UI link; reported local window or unresolved time. '
+                      'Unlinked groups are separate and cannot join actions. '
+                      'Rows are not distinct actions, operator press matches, or proof of Native delivery.')
         result['commonEvidence']['rendererOverlaySessionEntry']=renderer_overlay_session_entry_evidence(common_availability)
         result['commonEvidence']['touchpadRecoveryEvidence']=touchpad_recovery_evidence(common_members,current_pid,touchpad_snapshot,selections[TOUCHPAD_EXPORT_SNAPSHOT])
         timing=common_availability.get('exportPhaseTiming')
@@ -30871,7 +31486,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--zip', type=Path, action='append', required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    output_options = parser.add_mutually_exclusive_group(required=True)
+    output_options.add_argument('--output', type=Path, help='write a full report to a new file')
+    output_options.add_argument('--stdout-summary', action='store_true',
+                                help='print decision summary only, without retaining a full report')
     parser.add_argument('--compact-output', action='store_true',
                         help='omit JSON formatting whitespace in the report and any decision summary')
     parser.add_argument('--workspace-output-root', type=Path,
@@ -30904,6 +31522,8 @@ def main():
     if args.tdp_summary_output is not None and not args.verify_tdp_detail_prefixes:
         parser.error('--tdp-summary-output requires --verify-tdp-detail-prefixes')
     summary_output = args.decision_summary_output or args.tdp_summary_output
+    if args.stdout_summary and summary_output is not None:
+        parser.error('--stdout-summary cannot write a summary sidecar')
     def check_output_scope():
         if args.workspace_output_root is not None:
             try:
@@ -30915,9 +31535,11 @@ def main():
     check_output_scope()
     inputs = [args.source, *args.zip] + ([args.baseline] if args.baseline is not None else [])
     protected = {path.resolve() for path in inputs}
-    if (args.output.resolve() in protected or
-            (args.output.exists() and any(path.exists() and args.output.samefile(path) for path in protected))):
-        parser.error('output must not overwrite an input archive, source or baseline report')
+    if args.output is not None:
+        if args.output.resolve() in protected:
+            parser.error('output must not overwrite an input archive, source or baseline report')
+        if args.output.exists() or args.output.is_symlink():
+            parser.error('full audit output already exists; choose a new file or --stdout-summary')
     if summary_output is not None:
         if summary_output.resolve() in protected | {args.output.resolve()}:
             parser.error('decision summary output must be distinct from all inputs and the full report')
@@ -31005,10 +31627,23 @@ def main():
         report['laneAuditDecisionSummary']['baselineComparison'] = dict(
             strictState=comparison['baselineComparisonState'], warningLocatorComparison=warning_comparison)
     report['laneAuditDecisionSummary']['prefixCheckCoverage'] = _prefix_check_decision_coverage(report)
-    check_output_scope()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
     json_layout = {'separators': (',', ':')} if args.compact_output else {'indent': 2}
-    args.output.write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, **json_layout) + '\n', encoding='utf-8')
+    if args.stdout_summary:
+        summary = dict(schemaVersion=1, mode='stdout-decision-summary', fullReportRetained=False,
+                       source=report['source'], auditInputCounts=report['auditInputCounts'],
+                       laneAuditDecisionSummary=report['laneAuditDecisionSummary'], **comparison)
+        if 'tdpDetailDecisionSummary' in report:
+            summary['tdpDetailDecisionSummary'] = report['tdpDetailDecisionSummary']
+        print(json.dumps(summary, ensure_ascii=False, allow_nan=False, **json_layout))
+        return
+    serialized = json.dumps(report, ensure_ascii=False, allow_nan=False, **json_layout) + '\n'
+    check_output_scope()
+    try:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open('x', encoding='utf-8') as stream:
+            stream.write(serialized)
+    except OSError as exc:
+        parser.error('cannot create full audit output: ' + str(exc))
     extra_outputs = {}
     if summary_output is not None:
         try:

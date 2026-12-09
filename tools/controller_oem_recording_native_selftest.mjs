@@ -36,6 +36,8 @@ const catalog=source.slice(source.indexOf('enum class OemKeyForm'),source.indexO
 const oemGetStart=source.indexOf('    ipc_on("oem.keys.get",'),oemGetEnd=source.indexOf('    // Read-only presentation of the SAME capability-bound OEM catalog.',oemGetStart);
 assert(oemGetStart>0&&oemGetEnd>oemGetStart);const oemGetIpc=source.slice(oemGetStart,oemGetEnd);
 const recordIpc=source.slice(source.indexOf('    ipc_on("shortcut.recording.set",'),source.indexOf('    // 模拟鼠标方案与统一开关。',source.indexOf('    ipc_on("shortcut.recording.set",')));
+const recordingSessions=source.match(/^struct ShortcutRecordingSession \{[\s\S]*?^static std::atomic<std::shared_ptr<const ShortcutRecordingSession>> g_shortcutRecordingSession;/m)?.[0];
+const recordingScope=recordIpc.includes('PowerPolicyWriteScope');
 const recorderStart=source.search(/^static void gamepadEval(?:Impl)?\([^;\r\n]*\)\s*\{/m),focusStart=source.indexOf('    if (g_shortcutRecordingActive.load',recorderStart),focusEnd=source.indexOf('    if (radialHasInputOwner())',focusStart);assert(recorderStart>0&&focusEnd>focusStart);const focus=source.slice(focusStart,focusEnd);
 const models=[['AsusRogAlly','XboxROGAlly'],['AsusRogAllyX','XboxROGAllyX'],['AsusRogAllyClassic','ROGAlly'],['AsusRogAllyXClassic','ROGAllyX'],['MsiClaw','ClawA1M'],['MsiClaw','ClawG3E'],['LenovoLegionGo','LegionGoTablet'],['Gpd','GPDWin5'],['Ayanero','AYANEO2'],['Ayanero','AYANEOKUN'],['Ayanero','AYANEONEXT2'],['Aokzoe','AOKZOEA1'],['Ayn','AynLoki'],['ZotacGamingZone','GamingZone'],['OneXPlayer','OneXPlayerX1'],['OneXPlayer','OneXPlayer2'],['OneXPlayer','OneXPlayerX2'],['OneXPlayer','OneXPlayer3'],['ValveSteamDeck','SteamDeck'],['Unknown','unknown']];
 // Include canonical/aliased factory identities to prove the recording mask uses the same bound catalog as the editor.
@@ -71,6 +73,8 @@ const cpp=String.raw`
 #include <map>
 #include <deque>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include "json.hpp"
 #include "msi_qs_keyboard_mirror.h"
 #include "keyboard_shortcut_sequence.h"
@@ -132,6 +136,20 @@ ${fn('oemKeyboardConsumeEligibleMask')}
 static uint64_t g_shortcutRecordingMask=0;static bool g_shortcutRecordingAwaitNeutral=false;
 static WORD g_curW=0,g_prevW=0;static XINPUT_GAMEPAD g_curPad{},g_prevPad{};static uint64_t displayMask=0;
 static json events=json::array();static void ipc_emit(const std::string&name,const json&data){events.push_back({{"name",name},{"data",data}});}
+${recordingScope?String.raw`
+static unsigned recordingPublication=1;
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+ unsigned publication;
+ explicit PowerPolicyWriteScope(const json& args):publication(args.at("powerPublicationRevision").get<unsigned>()){
+  if (!publicationCurrent()) throw PowerWriteAdmissionRejected{};
+ }
+ bool publicationCurrent() const { return publication==recordingPublication; }
+};
+`:''}
+${recordingSessions||''}
+${recordingSessions?fn('emitShortcutRecordingInput'):''}
+${recordIpc.includes('win5MenuRecordingDiagnostic')?'static void win5MenuRecordingDiagnostic(const char*,const char*) {}':''}
 static uint64_t nativeOemKeyMask(bool){return displayMask;}
 static uint64_t gamepadShortcutRecordingMask(WORD w,const XINPUT_GAMEPAD&){return w;}
 ${fn('gamepadRecordShortcutChord')}
@@ -144,6 +162,7 @@ static bool gamepadUiInputEligible(){return eligible;}static bool customSteamLib
 ${fn('nativeShortcutRecordingCatalogMask')}
 ${fn('nativeShortcutRecordingSnapshot')}
 ${fn('nativeShortcutRecordingStop')}
+${recordingSessions?fn('retireShortcutRecordingPower'):''}
 // Exercise the production queued keyboard consumer, not a direct recorder call.
 static std::atomic<uint32_t>g_gpdBackIfaceGen{1};
 ${fn('oemShortcutEdgeToken')}
@@ -180,6 +199,16 @@ ${fn('nativeKeyboardShortcutHandleOemEdge')}
 #undef GetMessageTime
 
 static std::map<std::string,std::function<json(const json&)>>ipc;
+static json setRecording(bool active) {
+ json request={{"active",active}};
+${recordingScope?' if(active) {request["powerScope"]={1,0,1};request["powerPublicationRevision"]=recordingPublication;}':''}
+${recordingSessions?String.raw`
+ static unsigned serial=0;
+ const auto current=g_shortcutRecordingSession.load();
+ request["session"]=active?"fixture-"+std::to_string(++serial):(current?current->id:"no-session");
+`:''}
+ return ipc["shortcut.recording.set"](request);
+}
 static void ipc_on(const std::string& name,std::function<json(const json&)>handler){ipc[name]=handler;}
 static bool domainLogEnabled(const char*){return false;}
 static void registerIpc(){${recordIpc}
@@ -586,6 +615,7 @@ static std::deque<std::function<void()>>actionJobs;
 static bool fixtureQueueAccepts=true;
 static bool gamepadSerialSubmit(std::function<void()>job,SerialJobKind,std::uint64_t){if(!fixtureQueueAccepts)return false;actionJobs.push_back(std::move(job));return true;}
 static thread_local unsigned long long g_gamepadSerialActionPower=0;
+${source.match(/^static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;$/m)?.[0]??''}
 ${fn('gamepadSerialSubmitCurrentPower')}
 ${fn('nativeYmccShortcutSubmit')}
 static void actionDrain(){while(!actionJobs.empty()){auto job=std::move(actionJobs.front());actionJobs.pop_front();job();}}
@@ -842,4 +872,5 @@ int main(){registerIpc();nativeShortcutActionRegisterIpc();unsigned snapshots=0;
 `;
 }
 
+code=code.replaceAll(/ipc\["shortcut\.recording\.set"\]\(\{\{"active",(true|false)\}\}\)/g,'setRecording($1)');
 const generated=path.join(out,'oem-recording.cpp');fs.writeFileSync(generated,code);if(process.env.YMCC_OEM_RECORDING_PREPARE_ONLY==='1'){fs.writeFileSync(path.join(out,'PREPARED.json'),JSON.stringify({status:'PREPARED_ONLY',selection:recordingCase,sourceInputs,headers:oemHeaders.inputs,generatedSha256:createHash('sha256').update(code).digest('hex')},null,2));process.exit(0);}const exe=path.join(out,'oem-recording.exe'),batch=path.join(out,'build.cmd');fs.writeFileSync(batch,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+'cl /Bv /sourceDependencies "'+out+'/source-dependencies.json" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /I"'+root+'/native" /I"'+root+'/deps/json" "'+generated+'" /Fo"'+out+'/oem-recording.obj" /Fe"'+exe+'"\r\nexit /b %errorlevel%\r\n');const build=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'BUILD.log'),(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,(build.stdout||'')+(build.stderr||''));const run=spawnSync(exe,[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'RUN.log'),(run.stdout||'')+(run.stderr||''));fs.writeFileSync(path.join(out,'SOURCE.json'),JSON.stringify({sourceFile,privateSource:sourceFile!==path.join(root,'native/main.cpp'),mainSha256:createHash('sha256').update(source).digest('hex'),generatedSha256:createHash('sha256').update(code).digest('hex'),inputs:[...sourceInputs,...oemHeaders.inputs]},null,2));assert(oemHeaders.unchanged(),'actual OEM header closure changed during recording test');assert(sourceInputs.every(r=>createHash('sha256').update(fs.readFileSync(r.sourcePath)).digest('hex')===r.sha256),'recording inputs changed during test');console.log(run.stdout+run.stderr);assert.equal(run.status,0,'Production OEM recorder regression');

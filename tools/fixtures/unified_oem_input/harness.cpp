@@ -15,9 +15,12 @@ static void checkAliasConsumers(){
   check(g_oemBackMappingEnabled.load()==(family!=YmccFamily::ValveSteamDeck),"physical Deck mapping exclusion retained");
   const auto selected=oemBoundCatalogForFamily(family,row.alias),original=oemCatalogForFamily(family,canonical);
   check(selected.keys==original.keys&&selected.count==original.count,"original static key table is consumed by reference");
-  const auto actualQuery=actualOemKeysGet();const auto actualPressed=gamepadOemPressedKeys(~uint64_t(0));
+  auto actualQuery=actualOemKeysGet();const auto actualPressed=gamepadOemPressedKeys(~uint64_t(0));
   setIdentity(family,canonical);
-  const auto canonicalQuery=actualOemKeysGet();const auto canonicalPressed=gamepadOemPressedKeys(~uint64_t(0));
+  auto canonicalQuery=actualOemKeysGet();const auto canonicalPressed=gamepadOemPressedKeys(~uint64_t(0));
+  check(actualQuery.at("deviceClass")==row.alias&&canonicalQuery.at("deviceClass")==canonical,
+        "query reports the original requested class even for a canonical alias");
+  actualQuery.erase("deviceClass");canonicalQuery.erase("deviceClass");
   check(actualQuery==canonicalQuery,"query aliases retain complete canonical capture predicates and routes");
   check(actualPressed==canonicalPressed,"pressed enumeration aliases retain canonical key IDs");
   json expectedPressed=json::array();for(int i=0;i<original.count;++i){uint64_t bit=0;if(nativeKeyboardShortcutMaskBit(original.keys[i].keyId,bit)&&bit>=(1ull<<20))expectedPressed.push_back(original.keys[i].keyId);}
@@ -139,8 +142,84 @@ static void checkWinMax3(){
  for(size_t i=0;i<max3.at("keys").size();++i)
   check(win5[i]==max3.at("keys")[i],"MAX3 reuses the five Win5 trial key declarations unchanged");
 }
+static void checkApexAir(){
+ namespace onex=ymcc::capabilities::oem::onex;
+ for(const auto& [vendor,board]:{std::pair{"OTHER","ONEXPLAYER APEX AIR"},
+       std::pair{"ONE-NETBOOK","ONEXPLAYER APEX I"},std::pair{"ONE-NETBOOK","ONEXPLAYER APEX AIR PRO"},
+       std::pair{"ONE-NETBOOK",""},std::pair{" ONE-NETBOOK ","ONEXPLAYER APEX AIR"}}){
+  MachineIdentity other{vendor,board,"ONEXPLAYER APEX AIR","INTEL(R) ARC(TM) G3","DEFAULT STRING"};
+  ymccResolveFamily(other);
+  check(!other.resolved&&other.deviceClass.empty(),"AIR rejects unreviewed DMI even with the same CPU and system product");
+ }
+ MachineIdentity old{"ONE-NETBOOK","ONEXPLAYER APEX","ONEXPLAYER APEX"};ymccResolveFamily(old);
+ check(old.resolved&&old.deviceClass=="HandheldCompanion.Devices.OneXPlayerApex","old Apex keeps its own class");
+ MachineIdentity actual{ymccDmiNormalize("one-netbook"),ymccDmiNormalize("ONEXPLAYER Apex Air"),
+        "ONEXPLAYER APEX AIR","INTEL(R) ARC(TM) G3","DEFAULT STRING"};
+ ymccResolveFamily(actual);g_machineIdentity=actual;
+ check(actual.resolved&&actual.family==YmccFamily::OneXPlayer&&onex::isApexAir(actual.deviceClass)&&
+       actual.gyroMatrixId.empty()&&actual.accelMatrixId.empty()&&actual.inputHidKey.empty(),"AIR uses its own class with no inherited HID or axes");
+ check(!onex::descriptorFor(actual.deviceClass).valid&&!ymcc::capabilities::find(actual.deviceClass),"AIR is not a legacy vendor reader or HC factory entry");
+ oemBackMappingRefreshGate(false,"disabled",false);clearKeys();
+ check(g_oemBackProfileId.load()==int(OemChordProfileId::OneXCommonKeyboard)&&g_oemHooksWanted.load(),"AIR uses shared OneX common keyboard with virtual controller OFF");
+ const auto query=actualOemKeysGet();const auto& keys=query.at("keys");
+ check(query.at("deviceId").get<std::string>()==onex::apexAir.deviceId&&query.at("supported")==true&&keys.size()==2,"AIR query exposes only its two supported keys");
+ for(int i=0;i<2;++i){
+  const auto& key=keys.at(i);const auto* expected=i==0?"turbo":"keyboard";
+  check(key.at("keyId")==expected&&key.at("captureImplemented")==true&&key.at("captureRoute")==
+        (i==0?"onex-common-raw-keyboard":"keyboard-vk")&&
+        key.at("physicalForm")=="keyboard-vk"&&key.at("backIndex")==0,"AIR keys are keyboard only and never rear buttons");
+ }
+ for(const auto cls:{"HandheldCompanion.Devices.OneXPlayerApex","HandheldCompanion.Devices.OneXPlayerX1",
+                     "HandheldCompanion.Devices.OneXPlayerX2","HandheldCompanion.Devices.OneXPlayer3"})
+  check(!onex::usesCommonKeyboardSignal(cls)&&oemChordProfileIdFor(YmccFamily::OneXPlayer,cls)!=int(OemChordProfileId::OneXCommonKeyboard),
+        "unqualified OneX models keep their existing source");
+ const auto internal=reinterpret_cast<HANDLE>(6227573),external=reinterpret_cast<HANDLE>(42);
+ auto raw=[](HANDLE device, USHORT vk, USHORT flags) {
+  RAWKEYBOARD kb{};kb.VKey=vk;kb.Flags=flags;return oemOneXCommonObserveRawTurbo(device,kb);
+ };
+ auto turbo=[&](HANDLE device) {
+  // focus-trace.log:10, sequences 9-14. Keep order, VK and break/E0 flags.
+  raw(device,0x11,0);raw(device,0x12,0);raw(device,0x5b,2);
+  raw(device,0x11,1);raw(device,0x12,1);raw(device,0x5b,3);
+ };
+ check(onex::commonKeyboardInterfaceMatches(testOneXKeyboardPath),"observed Raw Input name matches the shared interface");
+ check(!onex::commonKeyboardInterfaceMatches(LR"(\\?\HID#VID_1A86&PID_FE00&MI_02#7&x#{884b96c3-56ef-11d1-bc8c-00a0c91405dd})")&&
+       !onex::commonKeyboardInterfaceMatches(LR"(\\?\HID#VID_1A86&PID_FE00&MI_00#7&x#{4d1e55b2-f16f-11cf-88cb-001111000030})"),
+       "matching VID/PID alone does not admit a non-keyboard collection");
+ testRawSemanticEdges.clear();turbo(external);turbo(nullptr);
+ g_powerLifecycle.store(PowerLifecycle::Suspended);turbo(internal);g_powerLifecycle.store(PowerLifecycle::Ready);
+ g_keyboardModifierRawSubscribed.store(false);turbo(internal);g_keyboardModifierRawSubscribed.store(true);
+ check(testRawSemanticEdges.empty()&&!g_oemOneXCommonRawOwner,"other source, no device, suspended and unregistered input are rejected");
+ g_oemKbDown=kVkCtrl|kVkWin|kVkAlt;oemBackHookRecompute();
+ check(g_oemKeyMask.load()==0,"LL cannot publish OneX common Turbo");
+ g_oemKbDown=kVkAlt;oemBackHookRecompute();raw(internal,0x11,0);raw(internal,0x5b,2);
+ check(g_oemKeyMask.load()==0&&testRawSemanticEdges.empty(),"two sources cannot complete a chord together");
+ raw(internal,0x11,1);raw(internal,0x5b,3);g_oemKbDown=0;oemBackHookRecompute();
+ turbo(internal);
+ check(testRawSemanticEdges==std::vector<uint64_t>{kOemBitTurbo,0}&&g_oemKeyMask.load()==0,
+       "observed OneX common Turbo reaches shortcuts with one press and one release");
+ ++pressCycles;
+ // focus-trace.log:65, sequences 139-149. The Raw lane lacks O DOWN;
+ // the LL callback contains the complete Keyboard chord including O DOWN/UP.
+ testRawSemanticEdges.clear();g_oemKbDown=kVkCtrl;raw(internal,0x11,0);
+ g_oemKbDown|=kVkWin;raw(internal,0x5b,2);
+ g_oemKbDown|=kVkO;oemBackHookRecompute();
+ check(g_oemKeyMask.load()==kOemBitKeyboard&&gamepadOemPressedKeys(g_oemKeyMask.load())==json::array({"keyboard"}),
+       "complete LL sequence publishes the Keyboard key");
+ g_oemKbDown&=~kVkCtrl;oemBackHookRecompute();raw(internal,0x11,1);
+ g_oemKbDown&=~kVkWin;oemBackHookRecompute();raw(internal,0x5b,3);
+ g_oemKbDown&=~kVkO;oemBackHookRecompute();raw(internal,0x4f,1);
+ check(g_oemKeyMask.load()==0&&testRawSemanticEdges.empty(),"missing Raw O DOWN does not duplicate or stick Keyboard");
+ ++pressCycles;
+ raw(internal,0x11,0);raw(internal,0x12,0);raw(internal,0x5b,2);raw(internal,0x5b,2);raw(external,0x12,1);
+ check(testRawSemanticEdges==std::vector<uint64_t>{kOemBitTurbo}&&g_oemKeyMask.load()==kOemBitTurbo,"repeat and foreign release do not change held Turbo");
+ g_oemKbDown=kVkCtrl|kVkWin|kVkO;oemBackHookRecompute();oemRawPathReset("test-device-change");
+ check(g_oemKeyMask.load()==kOemBitKeyboard,"removing Raw state leaves Keyboard's LL state intact");
+ g_oemRawAdmitDev=g_oemOneXCommonRawOwner=nullptr;clearKeys();
+}
 int main(int argc,char** argv){try{
  if(argc==2&&std::string_view(argv[1])=="--winmax3-only")checkWinMax3();
- else{checkAliasConsumers();checkFreshGatesAndReturn();checkOneXVendorCatalogConsumers();checkWinMax3();}
+ else if(argc==2&&std::string_view(argv[1])=="--apex-air-only")checkApexAir();
+ else{checkAliasConsumers();checkFreshGatesAndReturn();checkOneXVendorCatalogConsumers();checkWinMax3();checkApexAir();}
  std::cout<<json{{"status","PASS"},{"checks",checks},{"selections",selections},{"pressReleaseCycles",pressCycles},{"completeProductionGate",true},{"productionQuery",true},{"productionHook",true},{"hardwareIo",false}}.dump()<<'\n';return 0;
 }catch(const std::exception& error){std::cout<<json{{"status","FAIL"},{"checks",checks},{"error",error.what()}}.dump()<<'\n';return 1;}}

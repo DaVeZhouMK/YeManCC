@@ -7,7 +7,7 @@ import { createGamepadPresenter, EMPTY_GAMEPAD_PRESENTATION } from '@/bridge/gam
 import { createPressFeedback } from '@/bridge/controllerPressFeedback';
 import { createControllerPreviewTrace } from '@/robust/controllerPreviewTrace';
 import ControllerDeviceDiagram from '@/components/ControllerDeviceDiagram.vue';
-import { CONTROLLER_DIAGRAMS, controllerDiagramPersona } from '@/bridge/controllerDeviceDiagram';
+import { CONTROLLER_DIAGRAMS, controllerDiagramPersona, type DiagramPersona } from '@/bridge/controllerDeviceDiagram';
 import { controllerOemDisplayCatalog, controllerOemPhysicalKeys, controllerOemPhysicalPressedKeys } from '@/bridge/controllerOemPresentation';
 import { oemObservationCurrent, oneXOemObservationKeys } from '@/bridge/controllerFeatureStatus';
 
@@ -19,6 +19,7 @@ const props = withDefaults(
   defineProps<{
     settings: GamepadSettings;
     persona?: string;
+    diagramArtwork?: DiagramPersona;
     highlightButtons?: number[];
     oemKeys?: OemKeysSnapshot;
     highlightOemKeys?: string[];
@@ -207,7 +208,7 @@ watch(() => props.persona, () => {
 onMounted(() => {
   try {
     previewTrace = createControllerPreviewTrace({
-      displayPersona: () => controllerDiagramPersona(props.persona),
+      displayPersona: () => diagramPersona.value,
       visible: () => viewActive && props.presentationActive && isUiVisible() && previewIntersects,
     });
     if (typeof IntersectionObserver === 'function' && previewRoot.value) {
@@ -358,7 +359,7 @@ function isAdditionalBackKey(key: OemSpecialKey): boolean {
 }
 const specialKeys = computed(() => controllerOemPhysicalKeys(displayOemKeys.value)
   .filter(key => key.backIndex === null && !isAdditionalBackKey(key)));
-const diagramPersona = computed(() => controllerDiagramPersona(props.persona));
+const diagramPersona = computed(() => props.diagramArtwork ?? controllerDiagramPersona(props.persona));
 // Keep every model at the existing Steam Deck height, with its own aspect ratio.
 const previewFrameStyle = computed(() => {
   const reference = CONTROLLER_DIAGRAMS.steamdeck;

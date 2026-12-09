@@ -123,7 +123,7 @@ export_inputs += [project/'native'/name for name in (
 # Identity is bound in every mutation; only none copies/compiles this independent group.
 activity_inputs=[project/'native/sleep_activity_evidence.h',project/'native/sleep_activity_evidence_native.inc',project/'native/sleep_notification_evidence.h',project/'tools/fixtures/sleep_residency/sleep_activity_native_harness.inc']
 timeout_inputs=[project/'native/sleep_timeout_policy.h',project/'native/sleep_timeout_native.inc',project/'native/sleep_kernel_cycle.h',project/'native/sleep_kernel_cycle_native.inc',project/'tools/fixtures/sleep_residency/sleep_timeout_native_harness.inc',project/'native/sleep_power_state.h',project/'native/sleep_power_observation.h',project/'native/sleep_power_dispatch.h']
-late_inputs=[project/'tools/fixtures/sleep_residency/latewake_cases.inc',project/'tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json',project/'native/sleep_abnormal_resleep.h',project/'native/sleep_cancel_ready.h']
+late_inputs=[project/'tools/fixtures/sleep_residency'/name for name in ['latewake_cases.inc','win5_delayed_506_display_507.json','win5_continuing_507.json','win5_delayed_continuing_20261209.json','win5_delayed_s0_20261209.json','win5_long_display_20261209.json']]+[project/'tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json',project/'native/sleep_abnormal_resleep.h',project/'native/sleep_cancel_ready.h']
 resume_classification_source=project/'native/sleep_resume_classification_native.inc'
 copy_paths=[project/'native'/name for name in ['sleep_abnormal_resleep.h','sleep_abnormal_resleep_native.inc','sleep_abnormal_etw_native.inc','sleep_request_fallback.h','sleep_retry_budget.h']]
 copy_paths += [project/'tools/fixtures/sleep_residency'/name for name in ['abnormal_native_harness.inc','cases.json']]
@@ -269,7 +269,7 @@ def timeout_slices(filename,names,kind,artifacts=None):
                 anchor='    if((hibernateWake || (leaving&&reason==20))&&originalTimeValid)\n        sgSleepTimeoutRecordSystemSuccess(eventFileTime);'
                 assert callback.count(anchor)==1,'S4 original-time success callback hook missing or nonunique'
                 assert 'const bool originalTimeValid = eventFileTime != 0 && eventFileTime <= observedAt;' in callback
-                assert re.search(r'else if \(hibernateWake && originalTimeValid\)\s+sgPostKernelWake\([^;]*WM_SG_S4_WAKE',callback)
+                assert re.search(r'else if \(hibernateWake && originalTimeValid && liveClassicExitCurrent\(\)\)\s+sgPostKernelWake\(g_hwnd,callbackGeneration,eventFileTime,WM_SG_S4_WAKE',callback)
                 local_begin=callback.index(anchor);local_end=local_begin+len(anchor)
                 delivery=callback.index('sgPostKernelWake(g_hwnd,callbackGeneration,originalTimeValid?eventFileTime:0,WM_SG_S0_INTENT') if 'sgPostKernelWake(' in callback else callback.index('PostMessageW(')
                 assert callback.index('const ULONGLONG eventFileTime =')<local_begin<callback.index('sgRecordFact("kernel-power",')<delivery,'S4 success must precede log/UI using original event time'

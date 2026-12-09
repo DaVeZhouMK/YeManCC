@@ -4,11 +4,16 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+import os
 import unittest
 from unittest.mock import patch
 import warnings
 import zipfile
+
+sys.dont_write_bytecode = True
+if __name__ == '__main__':  # Bundled isolated Python omits the script directory.
+    sys.path.insert(0, str(Path(__file__).absolute().parent))
+from fixtures.sleep_residency.output_scope import bind_output_environment, fixture_temporary_directory
 
 from check_log_field_inputs import (EXPORT_MANIFEST_NAME, FAN_PAYLOAD_IDENTITY, GATE_END, GATE_FOOTER, GATE_START,
                                     check_pair, check_win5_single, MODEL_MEMBER, check_recovery_field, export_gate_timeline, log_identity, package_identity,
@@ -24,7 +29,15 @@ def timeline(*rows):
     return ('\r\n'.join((GATE_START, *rows, *GATE_FOOTER, GATE_END)) + '\r\n').encode('ascii')
 
 
+# Run the real CLI entry, also with the bundled isolated Python and bytecode disabled.
+FIELD_CLI = [sys.executable, '-B', str(Path(__file__).absolute().with_name('check_log_field_inputs.py'))]
+
+
 class FieldInputTests(unittest.TestCase):
+    def run_cli(self, command, **kwargs):
+        env = os.environ.copy()
+        bind_output_environment(self.directory, env)
+        return subprocess.run(command, env=env, timeout=30, **kwargs)
     def test_tdp_resume_local_window_partitions_complete_rows_without_joining_pids(self):
         start, end = '2026-12-07T14:15:00.000', '2026-12-07T14:15:01.000'
         row = dict(event='tdp.completed', source='resume', pid=37, readbackMatched='not-observed')
@@ -34,12 +47,12 @@ class FieldInputTests(unittest.TestCase):
         field = self.make_zip('tdp-resume-window', [(EXPORT_MANIFEST_NAME, self.manifest()), ('tdp.log', raw)])
         receipt_file = self.directory / 'tdp-window-delivery.json'
         receipt_file.write_text(json.dumps(self.receipt), encoding='utf-8')
-        command = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        command = [*FIELD_CLI,
                    '--package', str(self.package), '--receipt', str(receipt_file), '--high-off', str(field),
                    '--win5-single', '--retained-lane-evidence', '--tdp-resume-local-window', start, end]
-        rejected = subprocess.run(command, capture_output=True, text=True)
+        rejected = self.run_cli(command, capture_output=True, text=True)
         self.assertEqual(rejected.returncode, 2)
-        run = subprocess.run(command + ['--tdp-resume-evidence'], capture_output=True, text=True)
+        run = self.run_cli(command + ['--tdp-resume-evidence'], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         report = json.loads(run.stdout)
         volume = next(m for m in report['retainedLaneEvidenceV1']['members'] if m['member'] == 'tdp.log')
@@ -64,12 +77,12 @@ class FieldInputTests(unittest.TestCase):
                                  dict(completed, event='tdp.unverified', pid=True)))])
         receipt_path = self.directory / 'tdp-delivery.json'
         receipt_path.write_text(json.dumps(self.receipt), encoding='utf-8')
-        command = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        command = [*FIELD_CLI,
                    '--package', str(self.package), '--receipt', str(receipt_path), '--high-off', str(field),
                    '--win5-single']
-        rejected = subprocess.run(command + ['--tdp-resume-evidence'], capture_output=True, text=True)
+        rejected = self.run_cli(command + ['--tdp-resume-evidence'], capture_output=True, text=True)
         self.assertEqual(rejected.returncode, 2)
-        run = subprocess.run(command + ['--retained-lane-evidence', '--tdp-resume-evidence'],
+        run = self.run_cli(command + ['--retained-lane-evidence', '--tdp-resume-evidence'],
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         report = json.loads(run.stdout)
@@ -352,6 +365,129 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual({g['stage'] for g in groups}, {r[0] for r in cases} | {'unrecognized-stage'})
         self.assertEqual(sum(g['rows'] for g in groups), 6)
 
+    def test_strict_high_pair_requires_both_running_markers_and_keeps_legacy_path(self):
+        from check_log_field_inputs import NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, RUNNING_NATIVE_SCOPE
+        marker = NATIVE_BUILD_MARKER + 'd' * 64
+        exe = marker.encode() + b'\0'
+        self.native = hashlib.sha256(exe).hexdigest()
+        base = [('YeManCC/YeManCC.exe', exe)]
+        sidecar = dict(schema='ymcc.native-build-identity.v1', nativeSha256=self.native, nativeBuildId='d'*64)
+        declared = self.make_zip('strict-declared', base)
+        legacy = self.make_zip('strict-legacy', [*base, ('YeManCC/native-build-identity.json', json.dumps(sidecar))])
+        declared_pin = dict(zipSha256=hashlib.sha256(declared.read_bytes()).hexdigest(), nativeSha256=self.native, nativeBuildId='d'*64)
+        legacy_pin = dict(zipSha256=hashlib.sha256(legacy.read_bytes()).hexdigest(), nativeSha256=self.native)
+
+        def field(name, detail, ordinal, value, *, bad_writer=False, lane_rows=()):
+            manifest = self.manifest(ordinal, detail=detail)
+            op = json.loads(next(line.split(b'=',1)[1] for line in manifest.splitlines() if line.startswith(b'exportOperation=')))
+            entries = [(EXPORT_MANIFEST_NAME,manifest)]
+            if value is not None:
+                entries.append((RUNNING_NATIVE_AVAILABILITY, json.dumps(dict(schemaVersion=1,
+                    evidenceScope='discovery-before-snapshot-not-packed-byte-proof', files=[], exportOperation=op,
+                    runningNativeBuild=dict(schemaVersion=1, writerPid=37, evidenceScope=RUNNING_NATIVE_SCOPE,
+                    markerKnown=True, compiledMarker=value,
+                    writerProcessCreation100ns='1' if bad_writer else op['writerProcessCreation100ns'])))))
+            return self.make_zip(name, [*entries, *lane_rows])
+
+        off = field('strict-off', OFF_FIELDS, '1', marker)
+        on = field('strict-on', ON_FIELDS, '2', marker)
+        no = field('strict-unreported', ON_FIELDS, '2', None)
+        other = field('strict-wrong', ON_FIELDS, '2', NATIVE_BUILD_MARKER+'e'*64)
+        late = field('strict-wrong-birth', ON_FIELDS, '2', marker, bad_writer=True)
+        for package, pin, reference in ((declared, declared_pin, 'verified-receipt-and-embedded-exe'),
+                                        (legacy, legacy_pin, 'verified-package-sidecar-and-embedded-exe')):
+            for arm, expected in ((on,True),(no,False),(other,False),(late,False)):
+                with self.subTest(package=package.name, arm=arm.name):
+                    pair = check_pair(package,pin,off,arm,include_retained_lanes=True,require_running_build=True)
+                    gate = pair['runningBuildGateV1']
+                    self.assertTrue(gate['offSameWriterMarkerMatches'])
+                    self.assertEqual(gate['onSameWriterMarkerMatches'], expected)
+                    self.assertEqual(gate['packageReference']['state'],reference)
+                    self.assertEqual(pair['state'],'candidate-pair' if expected else 'not-admitted')
+                    self.assertEqual('retainedPairDeltaV1' in pair,expected)
+                    blockers = pair['virtualPairOptimizationReviewV1']['blockers']
+                    self.assertNotIn('running-build-verification-not-requested', blockers)
+                    self.assertNotIn('off:running-build-not-verified', blockers)
+                    self.assertEqual('on:running-build-not-verified' in blockers, not expected)
+                    single = check_win5_single(package,pin,arm,'on',require_running_build=True)
+                    self.assertEqual(single['state'],'candidate-win5-single-export' if expected else 'not-admitted')
+            self.assertEqual(check_pair(package,pin,off,no)['state'],'candidate-pair')
+        def observed(event, stamp):
+            return json.dumps(dict(event=event, time=stamp, writerEnvelopeSchema=1, writerPid=37,
+                                   writerProcessCreation100ns='134409080606891189')) + '\n'
+
+        lower, middle, upper = ('2026-12-06T01:49:00.000', '2026-12-06T01:50:00.000', '2026-12-06T01:51:00.000')
+        observed_off = field('strict-observed-off', OFF_FIELDS + timeline('2026-12-06T01:48:59.000 off settings-save pid=37'),
+                             '1', marker, lane_rows=[('virtual-gamepad.log', observed('input-signal-activity', lower))])
+        observed_on = field('strict-observed-on', ON_FIELDS + timeline('2026-12-06T01:49:59.000 on settings-save pid=37'),
+                            '2', marker, lane_rows=[('virtual-gamepad.log', observed('input-signal-activity', middle)),
+                                                   ('virtual-gamepad-samples.log', observed('input-idle-window', middle))])
+        verified = check_pair(declared, declared_pin, observed_off, observed_on, include_retained_lanes=True,
+                              require_running_build=True, off_virtual_local_window=parse_device_local_window(lower, middle),
+                              on_virtual_local_window=parse_device_local_window(middle, upper))
+        review = verified['virtualPairOptimizationReviewV1']
+        self.assertEqual((review['state'], review['blockers']), ('manual-field-review-required', []))
+        with self.assertRaisesRegex(ValueError,'no verifiable running marker'):
+            check_pair(declared,{k:v for k,v in declared_pin.items() if k!='nativeBuildId'},off,on,require_running_build=True)
+        with self.assertRaisesRegex(ValueError,'not present in the package EXE'):
+            check_pair(declared,dict(declared_pin,nativeBuildId='f'*64),off,on,require_running_build=True)
+
+    def test_low_frequency_topology_and_rtss_require_running_identity_not_high_labels(self):
+        from check_log_field_inputs import NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, RUNNING_NATIVE_SCOPE
+        start, end = '2026-12-07T14:15:00.000', '2026-12-07T14:15:01.000'
+        window = parse_device_local_window(start, end)
+        marker = NATIVE_BUILD_MARKER + ('b' * 64)
+        birth = '134409080606891189'
+        common = dict(schemaVersion=1, pid=37, writerProcessCreation100ns=birth, time=start)
+        cases = (
+            ('displayTopologyLocalWindowV1', 'topology_local_window',
+             dict(common, event='display-topology-request-result', stage='invalid-request',
+                  topologyReadbackVerified=False, osSubmitted=False, osResult=None, requestedTopology=None)),
+            ('rtssStopLocalWindowV1', 'rtss_local_window',
+             dict(common, event='rtss-stop-request-result', ok=False, reason='power-changed',
+                  attempted=0, stopped=0, pending=0, error=1223, returnedTargets=0, omittedTargets=0, targets=[])),
+        )
+        for view, param, row in cases:
+            exe = marker.encode()+b'\0'+row['event'].encode()+b'\0'
+            self.native = hashlib.sha256(exe).hexdigest()
+            package = self.make_zip('low-mode-package', [('YeManCC/YeManCC.exe', exe)])
+            pin = dict(zipSha256=hashlib.sha256(package.read_bytes()).hexdigest(), nativeSha256=self.native,
+                       nativeBuildId='b' * 64)
+            body = (json.dumps(row)+'\n').encode()
+            for detail, observed_marker, matching, expected in (
+                (b'', marker, True, 'candidate-win5-low-frequency-export'),
+                (ON_FIELDS, marker, True, 'candidate-win5-low-frequency-export'),
+                (OFF_FIELDS, marker, True, 'candidate-win5-low-frequency-export'),
+                (OFF_FIELDS, NATIVE_BUILD_MARKER + 'c'*64, False, 'not-admitted'),
+                (OFF_FIELDS, None, False, 'not-admitted'),
+            ):
+                with self.subTest(event=row['event'], detail=detail, marker=observed_marker):
+                    manifest = self.manifest(detail=detail)
+                    op = json.loads(next(line.split(b'=',1)[1] for line in manifest.splitlines()
+                                         if line.startswith(b'exportOperation=')))
+                    src = dict(schemaVersion=1, evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                               files=[], exportOperation=op, runningNativeBuild=dict(schemaVersion=1, writerPid=37,
+                               writerProcessCreation100ns=birth, evidenceScope=RUNNING_NATIVE_SCOPE,
+                               markerKnown=True, compiledMarker=observed_marker))
+                    members = [(EXPORT_MANIFEST_NAME,manifest), ('native-lifecycle.log',body)]
+                    if observed_marker is not None:
+                        members.append((RUNNING_NATIVE_AVAILABILITY,json.dumps(src)))
+                    field = self.make_zip('low-mode-field', members)
+                    report = check_win5_single(package,pin,field,None,include_retained_lanes=True,**{param:window})
+                    self.assertEqual(report['state'],expected)
+                    self.assertIsNone(report['labeledHigh'])
+                    self.assertFalse(report['highFrequencyLabelRequired'])
+                    self.assertIsNone(report['timelineCompatibleWithAdmission'])
+                    self.assertNotIn('exportVirtualDetailLabelCheck', report['fieldExport'])
+                    self.assertEqual(report[view]['state'], 'one-retained-candidate' if matching else 'diagnostic-only-not-admitted',
+                                     report[view]['selectionBlockersV1'])
+                    self.assertEqual(report[view]['selectedRetainedReceipt'] is not None,matching)
+            with self.assertRaisesRegex(ValueError,'one topology or RTSS window'):
+                check_win5_single(package,pin,field,None,include_retained_lanes=True,
+                                  topology_local_window=window,rtss_local_window=window)
+            with self.assertRaisesRegex(ValueError,'requires a declared Native build marker'):
+                check_win5_single(package,dict(pin,nativeBuildId=None),field,None,include_retained_lanes=True,**{param:window})
+
     def test_topology_window_preserves_raw_lines_and_separates_rotations(self):
         start, end = '2026-12-07T14:15:00.000', '2026-12-07T14:15:10.000'
         window = parse_device_local_window(start, end)
@@ -395,6 +531,7 @@ class FieldInputTests(unittest.TestCase):
              'one-retained-candidate'),
             ('refused-after-capture', base[:1] + [(active, raw(stage='power-refused-before-submit',
                  osSubmitted=False, osResult=None))], 'one-retained-candidate'),
+            ('os-rejected', base[:1] + [(active, raw(stage='os-rejected', osResult=87))], 'one-retained-candidate'),
             ('retired-after-submit', base[:1] + [(active, raw(stage='receipt-retired-after-submit'))],
              'one-retained-candidate'),
             ('unqualified-clock', base + [(rotated, raw(time=start + '+08:00'))], 'inconclusive-retained-evidence'),
@@ -418,8 +555,32 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual(snapshot['state'], 'comparable-snapshots-bracket-reported-window')
                 self.assertEqual(snapshot['comparison']['activePaths']['added'], [path])
                 self.assertEqual(snapshot['comparison']['before']['sha256'], hashlib.sha256(snapshots[0].read_bytes()).hexdigest())
+                boundary = report['displayTopologyReceiptSnapshotBoundaryV1']
+                expected_boundary = {
+                    'unique': 'os-accepted-independent-change-reported',
+                    'legacy-alias': 'os-accepted-independent-change-reported',
+                    'refused-before-capture': 'review-power-refusal-before-os',
+                    'refused-after-capture': 'review-power-refusal-before-os',
+                    'retired-after-submit': 'review-retired-receipt-with-os-call',
+                    'os-rejected': 'review-os-rejection',
+                }.get(name, 'review-retained-receipt-selection')
+                self.assertEqual(boundary['state'], expected_boundary)
+                self.assertFalse(boundary['physicalTopologyProven'] or boundary['sameRequestProven'])
+                self.assertEqual(boundary['independentViewStates']['activePaths'], 'changed-reported-observation')
                 assessment = report['displayTopologyLocalWindowV1']
                 self.assertEqual(assessment['state'], expected)
+                decision = assessment['nextEvidenceDecisionV1']
+                self.assertEqual(decision['highFrequency'], 'keep-off')
+                self.assertFalse(decision['physicalTopologyProven'] or decision['pageOutcomeProven'])
+                self.assertEqual(decision['state'], {
+                    'unique': 'review-independent-screen-and-page-result',
+                    'legacy-alias': 'review-independent-screen-and-page-result',
+                    'refused-before-capture': 'review-existing-low-frequency-topology-terminal',
+                    'refused-after-capture': 'review-existing-low-frequency-topology-terminal',
+                    'retired-after-submit': 'review-existing-low-frequency-topology-terminal',
+                    'os-rejected': 'review-existing-low-frequency-topology-terminal',
+                    'wrong-build': 'collect-qualified-topology-build',
+                }.get(name, 'review-low-frequency-receipt-selection'))
                 comparison = assessment['operatorModeComparisonV1']
                 self.assertEqual(comparison['state'], 'matches-operator-mode' if expected == 'one-retained-candidate'
                                  else 'not-comparable')
@@ -430,15 +591,38 @@ class FieldInputTests(unittest.TestCase):
                 else:
                     self.assertIsNone(assessment['selectedRetainedReceipt'])
                 if name == 'unique':
+                    for mode, expected_next in (
+                            (None, 'collect-reported-requested-topology-mode'),
+                            ('extend', 'collect-independent-screen-and-page-observations')):
+                        without_snapshots = check_win5_single(self.package, self.receipt, field, 'off',
+                            include_retained_lanes=True, topology_local_window=window, topology_expected_mode=mode)
+                        self.assertNotIn('displayTopologyReceiptSnapshotBoundaryV1', without_snapshots)
+                        self.assertEqual(without_snapshots['displayTopologyLocalWindowV1']['nextEvidenceDecisionV1']['state'],
+                                         expected_next)
+                    # Same OS receipt, but neither independent view changes. This is
+                    # not a failed topology: the requested mode may already be active.
+                    unchanged = self.directory / 'topology-after-unchanged.json'
+                    unchanged.write_text(snapshots[1].read_text(encoding='utf-8').replace(
+                        '"state": "reported-active-paths", "paths": ' + json.dumps([path]),
+                        '"state": "no-active-paths-reported", "paths": []'), encoding='utf-8')
+                    no_change = check_win5_single(self.package, self.receipt, field, 'off', include_retained_lanes=True,
+                        topology_local_window=window, topology_expected_mode='extend',
+                        topology_snapshots=(snapshots[0], unchanged), topology_action_window=action)
+                    self.assertEqual(no_change['displayTopologyReceiptSnapshotBoundaryV1']['state'],
+                                     'os-accepted-no-independent-change-observed')
+                    clock_unqualified = check_win5_single(self.package, self.receipt, field, 'off', include_retained_lanes=True,
+                        topology_local_window=window, topology_expected_mode='extend', topology_snapshots=snapshots)
+                    self.assertEqual(clock_unqualified['displayTopologyReceiptSnapshotBoundaryV1']['state'],
+                                     'os-accepted-independent-snapshots-not-qualified')
                     receipt_file = self.directory / 'topology-mode-delivery.json'
                     receipt_file.write_text(json.dumps(self.receipt), encoding='utf-8')
-                    command = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+                    command = [*FIELD_CLI,
                                '--package', str(self.package), '--receipt', str(receipt_file),
                                '--win5-single', '--high-off', str(field), '--retained-lane-evidence',
                                '--topology-expected-mode', 'clone']
-                    missing_window = subprocess.run(command, capture_output=True, text=True)
+                    missing_window = self.run_cli(command, capture_output=True, text=True)
                     self.assertEqual(missing_window.returncode, 2)
-                    run = subprocess.run(command + ['--topology-local-window', start, end,
+                    run = self.run_cli(command + ['--topology-local-window', start, end,
                                          '--topology-snapshots', *map(str, snapshots),
                                          '--topology-action-window', *action],
                                          capture_output=True, text=True)
@@ -450,6 +634,10 @@ class FieldInputTests(unittest.TestCase):
                     self.assertEqual(conflict['operatorRequestedTopology'], 'clone')
                     self.assertEqual(conflict['receiptRequestedTopology'], 'extend')
                     self.assertEqual(conflict['location'], comparison['location'])
+                    self.assertEqual(cli_report['displayTopologyReceiptSnapshotBoundaryV1']['state'],
+                                     'review-operator-and-receipt-mode-conflict')
+                    self.assertEqual(cli_report['displayTopologyLocalWindowV1']['nextEvidenceDecisionV1']['state'],
+                                     'review-operator-and-receipt-mode-conflict')
                     for action_override, warning in (
                             ((start.replace('.000', '.0000001') + '+08:00', action[1]),
                              'action-wall-bounds-do-not-match-native-window'),
@@ -586,6 +774,12 @@ class FieldInputTests(unittest.TestCase):
                                            rtss_local_window=window, rtss_observed_target=before,
                                            rtss_observed_after=after)
                 view = report['rtssStopLocalWindowV1']
+                next_evidence = view['nextEvidenceDecisionV1']
+                self.assertEqual(next_evidence['state'], ('review-low-frequency-receipt-selection' if path == multiple else
+                    'review-same-instance-conflict-before-any-repeat' if after == before else
+                    'review-different-observed-identity-without-assuming-restart'))
+                self.assertEqual(next_evidence['highFrequency'], 'keep-off')
+                self.assertFalse(next_evidence['processExitProven'] or next_evidence['restartProven'])
                 observed = view['operatorBeforeAfterIdentityV1']
                 self.assertEqual(observed['state'], state)
                 self.assertEqual(observed['after'], dict(pid=int(after[0]), processCreated=after[1]))
@@ -621,6 +815,18 @@ class FieldInputTests(unittest.TestCase):
         for name, left, right, expected in (
                 ('unique', before, after, (True, True)),
                 ('same-exited-target', before, dict(after, targets=[observed]), (True, True)),
+                ('same-exited-target-with-peer', before,
+                 dict(after, targets=[dict(observed, pid=71), observed]), (True, True)),
+                ('same-exited-target-cross-session', before,
+                 dict(after, targets=[dict(observed, sessionId=2), dict(observed, pid=71)]), (True, False)),
+                ('multiple-other-targets', before,
+                 dict(after, targets=[dict(observed, pid=71), dict(observed, pid=72)]), (True, False)),
+                ('duplicate-original-after', before, dict(after, targets=[observed, observed]), (True, False)),
+                ('conflicting-original-after', before,
+                 dict(after, targets=[observed, dict(observed, processCreated='43')]), (True, False)),
+                ('original-birth-unavailable-after', before,
+                 dict(after, targets=[dict(observed, processCreated=None, identityState='creation-time-unavailable'),
+                                      dict(observed, pid=71)]), (True, False)),
                 ('multiple', dict(before, targets=[observed, dict(observed, pid=71)]), after, (False, False)),
                 ('failed-after', before, dict(after, state='enumeration-failed', targets=[]), (True, False)),
                 ('different-session', before, dict(after, targets=[dict(observed, sessionId=2)]), (True, False)),
@@ -637,6 +843,10 @@ class FieldInputTests(unittest.TestCase):
                 review = report['rtssSnapshotEvidenceV1']
                 self.assertEqual((review['selectedBefore'], review['selectedAfter']), expected)
                 self.assertEqual(review['after']['sha256'], hashlib.sha256(raw[1]).hexdigest())
+                if name == 'duplicate-original-after':
+                    self.assertEqual(review['afterIdentitySelectionV1'], 'duplicate-before-identity-rows')
+                if name == 'original-birth-unavailable-after':
+                    self.assertEqual(review['afterIdentitySelectionV1'], 'same-pid-birth-unavailable')
                 if name.startswith('invalid-'):
                     phase = name.removeprefix('invalid-')
                     other = 'after' if phase == 'before' else 'before'
@@ -650,7 +860,8 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual('operatorBeforeAfterIdentityV1' in view, expected[1])
                 if expected[0]:
                     self.assertEqual(view['operatorTargetComparisonV1']['state'], 'matches-retained-target')
-                if name == 'same-exited-target':
+                if name.startswith('same-exited-target') and expected[1]:
+                    self.assertEqual(review['afterIdentitySelectionV1'], 'same-before-identity-observed')
                     self.assertEqual(view['operatorExitConsistencyV1']['state'],
                                      'reported-exit-conflicts-with-same-after-identity')
                 else:
@@ -681,22 +892,22 @@ class FieldInputTests(unittest.TestCase):
 
         receipt_file = self.directory / 'rtss-snapshots-delivery.json'
         receipt_file.write_text(json.dumps(self.receipt), encoding='utf-8')
-        main_args = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        main_args = [*FIELD_CLI,
                      '--package', str(self.package), '--receipt', str(receipt_file),
                      '--win5-single', '--high-off', str(field), '--retained-lane-evidence',
                      '--rtss-local-window', start, end]
-        run = subprocess.run([*main_args, '--rtss-snapshots', *map(str, paths),
+        run = self.run_cli([*main_args, '--rtss-snapshots', *map(str, paths),
                               '--rtss-action-window', start + '+09:00', end + '+09:00'],
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)['rtssSnapshotEvidenceV1']['warnings'],
                          ['snapshot-offset-does-not-match-action-window'])
-        run = subprocess.run([*main_args, '--rtss-action-window', start + '+08:00', end + '+08:00'],
+        run = self.run_cli([*main_args, '--rtss-action-window', start + '+08:00', end + '+08:00'],
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn('--rtss-action-window requires --rtss-snapshots', run.stderr)
         missing = self.directory / 'missing-after.json'
-        run = subprocess.run([sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        run = self.run_cli([*FIELD_CLI,
                               '--package', str(self.package), '--receipt', str(receipt_file),
                               '--win5-single', '--high-off', str(field), '--retained-lane-evidence',
                               '--rtss-local-window', start, end, '--rtss-snapshots', str(paths[0]), str(missing)],
@@ -848,6 +1059,29 @@ class FieldInputTests(unittest.TestCase):
                         self.assertEqual(verify_line(field, e['archiveSha256'], detail, 0, e['line'], e['byteOffset'],
                                                      e['byteLength'], e['rawLineSha256'])['state'], 'verified-line-bytes')
 
+            for label, entries, expected, blocker in (
+                ('extra-low', [('native-lifecycle.log.2', wire())], 'multiple-retained-candidates',
+                 'multiple-qualified-retained-rows'),
+                ('extra-detail', [('native-detail.2.log', wire())], 'inconclusive-retained-evidence',
+                 'possible-window-receipt-in-detail'),
+                ('extra-stale', [('native-lifecycle.log.2', controls)], 'one-retained-candidate', None),
+                ('extra-budget', [(f'native-lifecycle.log.{i}', controls) for i in range(2, 7)],
+                 'inconclusive-retained-evidence', 'native-receipt-member-budget-exceeded'),
+                ('extra-name-limit', [('native-lifecycle.log.' + '2' * 121, wire())],
+                 'inconclusive-retained-evidence', 'native-receipt-member-budget-exceeded'),
+            ):
+                with self.subTest(view=view, name=label):
+                    field = self.make_zip(f'{view}-{label}', base + entries)
+                    report = check_win5_single(self.package, self.receipt, field, 'off', include_retained_lanes=True,
+                                               **{arg: window})
+                    result = report[view]
+                    self.assertEqual(result['state'], expected)
+                    self.assertEqual([b['kind'] for b in result['selectionBlockersV1']], [blocker] if blocker else [])
+                    self.assertEqual(result['selectedRetainedReceipt'] is not None, blocker is None)
+                    inventory = report['retainedLaneEvidenceV1']['nativeReceiptMemberCoverageV1']
+                    self.assertEqual(inventory['omittedExtraMemberCount'],
+                                     int(blocker == 'native-receipt-member-budget-exceeded'))
+
     def test_receipt_windows_expose_export_copy_gaps_without_losing_candidates(self):
         active, rotated = 'native-lifecycle.log', 'native-lifecycle.log.1'
         start, end = '2026-12-07T14:15:00.000', '2026-12-07T14:15:01.000'
@@ -940,7 +1174,7 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(volume['inWindowRowsBeyondLimit'], 2)
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-field-input-')
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.native = hashlib.sha256(b'fixture executable').hexdigest()
@@ -968,6 +1202,25 @@ class FieldInputTests(unittest.TestCase):
             archive.writestr('YeManCC/YeManRecoveryService.exe', recovery)
         return dict(self.receipt, zipSha256=hashlib.sha256(self.package.read_bytes()).hexdigest(),
                     packageMembers={'YeManRecoveryService.exe': {'sha256': hashlib.sha256(recovery).hexdigest()}})
+
+    def test_inbox_router_identifies_wrapper_hints_without_accepting_nested_identity(self):
+        from route_log_field_returns import classify_manifest
+        from check_log_field_inputs import RUNNING_NATIVE_AVAILABILITY
+        manifest = self.manifest()
+        entries = [('nested/' + EXPORT_MANIFEST_NAME, manifest)] * 9 + [
+            (EXPORT_MANIFEST_NAME.upper(), manifest), ('nested\\' + EXPORT_MANIFEST_NAME, manifest),
+            (RUNNING_NATIVE_AVAILABILITY, 'not authoritative without manifest')]
+        field = self.make_zip('wrapped-identity', entries)
+        routed = classify_manifest(field, marker_targets={})
+        self.assertEqual(routed['state'], 'manifest-missing')
+        self.assertNotIn('reportedNativeSha256', routed)
+        self.assertNotIn('runtimeOnlyCandidateV1', routed)
+        self.assertNotIn('runningMarkerScanV1', routed)
+        hint = routed['missingManifestPlacementV1']
+        self.assertEqual(hint['countsByKind'], {'nested-manifest-name':10, 'noncanonical-root-manifest-name':1,
+                                              'root-availability-without-manifest':1})
+        self.assertEqual(hint['examplesOmitted'], 4)
+        self.assertEqual(len(hint['examples']), 8)
 
     def test_inbox_router_does_not_treat_unknown_or_reported_target_as_admitted(self):
         delivery, inbox = (self.directory / name for name in ('delivery', 'inbox'))
@@ -1010,6 +1263,205 @@ class FieldInputTests(unittest.TestCase):
             self.assertEqual(match['paths'], [str(inbox / 'match.zip'), str(copies / 'same-bytes.zip')])
             self.assertEqual(no_writer['identityState'], 'matching-digest-writer-unqualified')
             self.assertEqual(no_writer['paths'], [str(inbox / 'no-writer.zip')])
+
+    def test_running_marker_router_requires_disk_writer_and_availability_operation(self):
+        from check_log_field_inputs import NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, RUNNING_NATIVE_SCOPE
+        delivery, inbox = (self.directory / name for name in ('delivery-marker', 'inbox-marker'))
+        delivery.mkdir()
+        inbox.mkdir()
+        build_id = 'a' * 64
+        marker = NATIVE_BUILD_MARKER + build_id
+        exe = b'fixture\0' + marker.encode() + b'\0'
+        self.native = hashlib.sha256(exe).hexdigest()
+        package = self.make_zip('marker-package', [('YeManCC/YeManCC.exe', exe)])
+        receipt = dict(zipSha256=hashlib.sha256(package.read_bytes()).hexdigest(),
+                       nativeSha256=self.native, nativeBuildId=build_id)
+        package.rename(delivery / 'YeManCC.zip')
+        receipt_file = delivery / 'DELIVERY-VERIFIED.json'
+        receipt_file.write_text(json.dumps(receipt), encoding='utf-8')
+        manifest = self.manifest()
+        op = json.loads(next(s.split(b'=', 1)[1] for s in manifest.splitlines() if s.startswith(b'exportOperation=')))
+        running = dict(schemaVersion=1, evidenceScope=RUNNING_NATIVE_SCOPE, markerKnown=True,
+                       compiledMarker=marker, writerPid=op['writerPid'],
+                       writerProcessCreation100ns=op['writerProcessCreation100ns'])
+
+        def availability(report, operation=op):
+            return json.dumps(dict(exportOperation=operation, runningNativeBuild=report)).encode()
+
+        good = availability(running)
+        cases = {
+            'match': ([good], 'matching-same-writer-executing-marker'),
+            'disk-only': ([], 'availability-missing'),
+            'duplicate': ([good, good], 'availability-member-ambiguous-or-noncanonical'),
+            'swapped-op': ([availability(running, dict(op, id='37-240-2', ordinal='2'))],
+                           'availability-export-operation-unqualified-or-conflict'),
+            'same-pid-old-birth': ([availability(dict(running, writerProcessCreation100ns='123'))],
+                                   'running-build-writer-conflict'),
+            'unknown': ([availability(dict(running, markerKnown=False))], 'running-marker-unknown'),
+            'malformed': ([availability(dict(running, compiledMarker=marker + '0'))], 'running-marker-invalid'),
+            'other-build': ([availability(dict(running, compiledMarker=NATIVE_BUILD_MARKER + 'b' * 64))],
+                            'running-marker-mismatch'),
+            'bad-json': ([b'{"exportOperation":0,"exportOperation":0}'], 'availability-unreadable'),
+        }
+        for name, (values, _) in cases.items():
+            f = self.make_zip(name, [(EXPORT_MANIFEST_NAME, manifest)] +
+                              [(RUNNING_NATIVE_AVAILABILITY, value) for value in values])
+            f.rename(inbox / f.name)
+        f = self.make_zip('wrong-disk', [(EXPORT_MANIFEST_NAME, manifest.replace(self.native.upper().encode(), b'F' * 64)),
+                                        (RUNNING_NATIVE_AVAILABILITY, good)])
+        f.rename(inbox / f.name)
+        targets = [('isolation', delivery)]
+        routed = route_field_returns(inbox, targets, check_running_marker=True)
+        rows = {Path(x['path']).stem: x for x in routed['archives']}
+        for name, (_, expected) in cases.items():
+            identity = rows[name]['fieldIdentity']
+            self.assertEqual(identity['state'], 'matching-export-time-disk-exe')
+            evidence = identity['runningNativeBuildV1']
+            self.assertEqual(evidence['state'], expected, name)
+            self.assertFalse(evidence['wholeLoadedImageProven'])
+            self.assertFalse(evidence['fieldBehaviorProven'])
+        self.assertEqual(rows['match']['fieldIdentity']['runningNativeBuildV1']['source']['sha256'],
+                         hashlib.sha256(good).hexdigest())
+        self.assertNotIn('fieldIdentity', rows['wrong-disk'])
+        self.assertNotIn('runningMarkerScanV1', rows['wrong-disk'])
+        (inbox / 'wrong-disk-copy.zip').write_bytes((inbox / 'wrong-disk.zip').read_bytes())
+        for name, manifest_variant, sidecar in (
+            ('disk-unreported', b'\n'.join(line for line in manifest.splitlines()
+                                          if not line.startswith(b'nativeSha256=')), good),
+            ('wrong-disk-old-birth', manifest.replace(self.native.upper().encode(), b'F' * 64),
+             availability(dict(running, writerProcessCreation100ns='123'))),
+            ('nested-only', b'', good),
+        ):
+            member = 'nested/' + EXPORT_MANIFEST_NAME if name == 'nested-only' else EXPORT_MANIFEST_NAME
+            f = self.make_zip(name, [(member, manifest_variant), (RUNNING_NATIVE_AVAILABILITY, sidecar)])
+            f.rename(inbox / f.name)
+        with self.assertRaisesRegex(ValueError, 'requires running-marker verification'):
+            route_field_returns(inbox, targets, scan_running_only=True)
+        scan = route_field_returns(inbox, targets, check_running_marker=True, scan_running_only=True)
+        self.assertEqual(scan['reviewQueueV1'], routed['reviewQueueV1'])
+        rows = {Path(x['path']).stem: x for x in scan['archives']}
+        self.assertEqual(rows['wrong-disk']['state'], 'other-reported-native')
+        self.assertEqual(rows['disk-unreported']['state'], 'native-digest-unreported')
+        self.assertNotIn('runtimeOnlyCandidateV1', rows['wrong-disk-old-birth'])
+        self.assertNotIn('runningMarkerScanV1', rows['nested-only'])
+        self.assertEqual(rows['wrong-disk']['runningMarkerScanV1']['state'], 'same-writer-executing-marker-reported')
+        self.assertEqual(rows['wrong-disk']['runningMarkerScanV1']['source']['sha256'], hashlib.sha256(good).hexdigest())
+        queue, = scan['runtimeOnlyRoutingV1']['deliveryQueue']
+        self.assertEqual(len(queue['distinctArchives']), 2)
+        distinct = {frozenset(Path(p).stem for p in entry['paths']): entry for entry in queue['distinctArchives']}
+        copies = distinct[frozenset(('wrong-disk', 'wrong-disk-copy'))]
+        self.assertEqual(copies['zipSha256'], hashlib.sha256((inbox / 'wrong-disk.zip').read_bytes()).hexdigest())
+        self.assertFalse(copies['fieldAdmissionProven'])
+        self.assertEqual(copies['reportedDiskDigestState'], 'native-digest-reported')
+        self.assertEqual(distinct[frozenset(('disk-unreported',))]['reportedDiskDigestState'], 'native-digest-unreported')
+        self.assertEqual(sum(x['reportedExecutingMarkerState'] == 'matching-same-writer-executing-marker'
+                             for x in routed['reviewQueueV1'][0]['distinctArchives']), 1)
+        self.assertNotIn('expectedCompiledMarker', route_field_returns(inbox, targets)['deliveries']['isolation'])
+        matched = inbox / 'match.zip'
+        replaced = inbox / 'match-replacement.zip'
+        replaced.write_bytes(matched.read_bytes())
+        with zipfile.ZipFile(replaced, 'a') as archive:
+            archive.comment = b'different ZIP with unchanged manifest and marker'
+
+        def replace_before_identity(path, *args, **kwargs):
+            if path == matched:
+                replaced.replace(matched)
+            return log_identity(path, *args, **kwargs)
+
+        with patch('route_log_field_returns.log_identity', side_effect=replace_before_identity):
+            rechecked = route_field_returns(inbox, targets, check_running_marker=True, scan_running_only=True)
+        row = next(x for x in rechecked['archives'] if Path(x['path']) == matched)
+        self.assertEqual(row['state'], 'match-not-repeatable')
+        self.assertEqual(row['manifestSha256'], row['fieldIdentity']['manifestSha256'])
+        self.assertNotEqual(row['markerScannedZipSha256'], row['fieldIdentity']['zipSha256'])
+        self.assertNotIn(str(matched), [path for entry in rechecked['reviewQueueV1'][0]['distinctArchives']
+                                       for path in entry['paths']])
+        mutable = inbox / 'wrong-disk.zip'
+        before = mutable.stat()
+        original_sha = hashlib.sha256(mutable.read_bytes()).hexdigest()
+
+        class ChangeAfterMarkerScan(zipfile.ZipFile):
+            def __exit__(self, *exc):
+                name = self.fp.name
+                super().__exit__(*exc)
+                if Path(name) == mutable:
+                    with mutable.open('r+b') as stream:
+                        stream.seek(-1, os.SEEK_END)
+                        value = stream.read(1)
+                        stream.seek(-1, os.SEEK_END)
+                        stream.write(bytes([value[0] ^ 1]))
+                    os.utime(mutable, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        with patch('route_log_field_returns.ZipFile', ChangeAfterMarkerScan):
+            drifted = route_field_returns(inbox, targets, check_running_marker=True, scan_running_only=True)
+        after = mutable.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        self.assertNotEqual(hashlib.sha256(mutable.read_bytes()).hexdigest(), original_sha)
+        rejected = next(row for row in drifted['archives'] if Path(row['path']) == mutable)
+        self.assertEqual(rejected, dict(path=str(mutable), state='archive-changed-during-route'))
+        queue, = drifted['runtimeOnlyRoutingV1']['deliveryQueue']
+        self.assertNotIn(str(mutable), [path for entry in queue['distinctArchives'] for path in entry['paths']])
+        self.assertIn(str(inbox / 'wrong-disk-copy.zip'),
+                      [path for entry in queue['distinctArchives'] for path in entry['paths']])
+        receipt_file.write_text(json.dumps(dict(receipt, nativeBuildId='b' * 64)), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'embedded Native marker'):
+            route_field_returns(inbox, targets, check_running_marker=True)
+
+    def test_legacy_package_marker_requires_pinned_sidecar_and_embedded_exe(self):
+        from check_log_field_inputs import NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, RUNNING_NATIVE_SCOPE
+        from route_log_field_returns import packaged_marker_reference
+        inbox = self.package.parent / 'legacy-inbox'
+        inbox.mkdir()
+        delivery = self.package.parent / 'legacy-delivery'
+        delivery.mkdir()
+        build_id = 'a' * 64
+        marker = NATIVE_BUILD_MARKER + build_id
+        exe = b'fixture\0' + marker.encode() + b'\0'
+        self.native = hashlib.sha256(exe).hexdigest()
+        manifest = self.manifest()
+        op = json.loads(next(s.split(b'=', 1)[1] for s in manifest.splitlines() if s.startswith(b'exportOperation=')))
+        report = dict(schemaVersion=1, evidenceScope=RUNNING_NATIVE_SCOPE, markerKnown=True,
+                      compiledMarker=marker, writerPid=op['writerPid'],
+                      writerProcessCreation100ns=op['writerProcessCreation100ns'])
+        field = self.make_zip('legacy-runtime-only', [
+            (EXPORT_MANIFEST_NAME, manifest.replace(self.native.upper().encode(), b'F' * 64)),
+            (RUNNING_NATIVE_AVAILABILITY, json.dumps(dict(exportOperation=op, runningNativeBuild=report)))])
+        field.rename(inbox / field.name)
+        sidecar = dict(schema='ymcc.native-build-identity.v1', nativeBuildId=build_id, nativeSha256=self.native)
+        good = json.dumps(sidecar).encode()
+        name = r'YeManCC\native-build-identity.json'
+        for docs, state in (
+            ([], 'packaged-marker-sidecar-missing'),
+            ([(name, good)], 'verified-package-sidecar-and-embedded-exe'),
+            ([(name, good), (name.replace(chr(92), '/').upper(), good)], 'packaged-marker-sidecar-ambiguous-or-over-budget'),
+            ([(name, b'x' * 16385)], 'packaged-marker-sidecar-ambiguous-or-over-budget'),
+            ([(name, b'{"schema":0,"schema":1}')], 'packaged-marker-sidecar-unreadable'),
+            ([(name, json.dumps(dict(sidecar, nativeSha256='f' * 64)))], 'packaged-marker-sidecar-identity-unqualified'),
+            ([(name, json.dumps(dict(sidecar, nativeBuildId='b' * 64)))], 'packaged-marker-not-verified-in-exe'),
+        ):
+            with self.subTest(state=state):
+                package = self.make_zip('legacy-package', [('YeManCC/YeManCC.exe', exe), *docs])
+                pin = dict(zipSha256=hashlib.sha256(package.read_bytes()).hexdigest(), nativeSha256=self.native)
+                package.replace(delivery / 'YeManCC.zip')
+                (delivery / 'DELIVERY-VERIFIED.json').write_text(json.dumps(pin), encoding='utf-8')
+                targets = [('legacy', delivery)]
+                routed = route_field_returns(inbox, targets, check_running_marker=True, scan_running_only=True)
+                ref = routed['deliveries']['legacy']['packagedMarkerReferenceV1']
+                self.assertEqual(ref['state'], state)
+                queue = routed['runtimeOnlyRoutingV1']
+                if state == 'verified-package-sidecar-and-embedded-exe':
+                    self.assertEqual(ref['source']['sha256'], hashlib.sha256(good).hexdigest())
+                    self.assertEqual(ref['marker'], marker)
+                    self.assertEqual(queue['deliveriesWithoutVerifiedMarker'], [])
+                    self.assertEqual(len(queue['deliveryQueue'][0]['distinctArchives']), 1)
+                    off = route_field_returns(inbox, targets, check_running_marker=True)
+                    self.assertNotIn('expectedCompiledMarker', off['deliveries']['legacy'])
+                    self.assertEqual(packaged_marker_reference(delivery / 'YeManCC.zip', pin, ('0' * 64, self.native))['state'],
+                                     'packaged-marker-zip-changed')
+                else:
+                    self.assertEqual(queue['deliveriesWithoutVerifiedMarker'], ['legacy'])
+                    self.assertEqual(queue['deliveryQueue'][0]['distinctArchives'], [])
+                self.assertEqual(routed['reviewQueueV1'][0]['distinctArchives'], [])
 
     def test_win5_single_routes_available_low_frequency_evidence_without_pair(self):
         row = b'{"eventName":"hc-operation.timeout","operation":"fixture-op","details":{"operation":"fixture-op","timeoutSeconds":15}}\n'
@@ -1411,18 +1863,35 @@ class FieldInputTests(unittest.TestCase):
         instance = '1' * 32
         ledger = 'fan-host-fault.log'
         off = self.make_zip('startup-off', [(EXPORT_MANIFEST_NAME, self.manifest()), (ledger, row(instance, 'a' * 32))])
+        detail_identity = json.loads(row('3' * 32, 'a' * 32))
+        detail_identity.update(eventName='host.identity', details=dict(assemblyMvid='a' * 32,
+            evidenceScope='assemblyMvid=load-time; assemblyFileSha256/payload*=startup-disk'))
+        markerless = json.loads(row('3' * 32, 'a' * 32)); markerless['details'] = {}
         on = self.make_zip('startup-on', [(EXPORT_MANIFEST_NAME, self.manifest(birth='93', detail=ON_FIELDS)),
                                           (ledger, row(instance, 'b' * 32) + row('2' * 32, 'a' * 32) +
-                                           row('2' * 32, 'b' * 32))])
+                                           row('2' * 32, 'b' * 32) + (json.dumps(markerless)+'\n').encode()),
+                                          ('yeman-fan-host-runtime.log', (json.dumps(detail_identity)+'\n').encode() +
+                                           row('4' * 32, 'a' * 32))])
         report = check_pair(self.package, receipt, off, on, include_retained_lanes=True)
         self.assertEqual(report['state'], 'candidate-pair')
+        startup_pair = report['fanStartupPairEvidenceV1']
+        self.assertEqual(startup_pair['state'], 'fan-startup-review-required')
+        self.assertIn('fan-operator-action-windows-not-reviewed', startup_pair['blockers'])
+        self.assertIn('off:no-qualified-host-instance-observed-in-window', startup_pair['blockers'])
         views = report['retainedLaneEvidenceV1']
         lookup = 'fanHostInstanceIdentityV1'
         self.assertEqual(views['off'][lookup]['packageReceiptReferenceV1']['expectedMvidGuidBytesHex'], 'a' * 32)
         self.assertEqual([g['packageReceiptMvidCheck'] for g in views['off'][lookup]['groups']],
                          ['matches-receipt-reference'])
         self.assertEqual([g['packageReceiptMvidCheck'] for g in views['on'][lookup]['groups']],
-                         ['differs-from-receipt-reference', 'startup-identity-not-comparable'])
+                         ['differs-from-receipt-reference', 'startup-identity-not-comparable',
+                          'matches-receipt-reference', 'matches-receipt-reference'])
+        always_on, = [g['lowFrequencyStartupMvidV1'] for g in views['off'][lookup]['groups']]
+        self.assertEqual(always_on['state'], 'matches-receipt-reference')
+        self.assertEqual(always_on['examples'][0]['example']['member'], ledger)
+        self.assertEqual([g['lowFrequencyStartupMvidV1']['state'] for g in views['on'][lookup]['groups']],
+                         ['differs-from-receipt-reference', 'conflicting-low-frequency-startup-mvids',
+                          'not-observed-in-selected-fault-ledger', 'not-observed-in-selected-fault-ledger'])
         window = parse_cost_capture_window('2026-12-05T17:50:00Z', '2026-12-05T17:51:00Z')
         key = 'expectedFanHostMvidGuidBytesHexV1'
         for ref, expected in ((receipt, 'matches-receipt-reference'), (dict(receipt, **{key: '0' * 32}),
@@ -1435,6 +1904,68 @@ class FieldInputTests(unittest.TestCase):
                 member = next(m for m in single['retainedLaneEvidenceV1']['members'] if m['member'] == ledger)
                 group = member['fanHostReceiptWindowV1']['inWindowByInstance'][0]
                 self.assertEqual(group.get('packageReceiptMvidCheck'), expected)
+                self.assertEqual(group.get('lowFrequencyStartupMvidCheckV1'), expected)
+
+    def test_fan_pair_checklist_distinguishes_low_witness_from_other_identity_and_gates(self):
+        import copy
+        from check_log_field_inputs import fan_startup_pair_evidence
+        instance = dict(processId=55, hostInstanceId='1'*32)
+        group = dict(instance, packageReceiptMvidCheck='matches-receipt-reference',
+                     lowFrequencyStartupMvidV1={'state':'matches-receipt-reference'})
+        lane = dict(fanHostInstanceIdentityV1=dict(packageReceiptReferenceV1={'state':'receipt-reference'},groups=[group]),
+                    members=[dict(member='fan-host-fault.log', fanHostReceiptWindowV1=dict(inWindowByInstance=[instance]))])
+        report = dict(state='candidate-pair', runningBuildGateV1=dict(offSameWriterMarkerMatches=True,onSameWriterMarkerMatches=True),
+            fanExportReadingsV1={arm:{'state':arm} for arm in ('off','on')},
+            fanHostFlagExportReadingsV1={'off':{'state':'missing'},'on':{'state':'enabled-token'}},
+            fanPayloadDiskComparisonV1={arm:{'YeManFanHost.dll':{'state':'matches'}} for arm in ('off','on')},
+            retainedLaneEvidenceV1={'off':copy.deepcopy(lane),'on':copy.deepcopy(lane)},
+            retainedPairActionWindowsV1={'comparison':{'warnings':[]}, 'off':{}, 'on':{}})
+        ready = fan_startup_pair_evidence(report)
+        self.assertEqual(ready['state'], 'retained-fan-startup-checklist-clear')
+        self.assertFalse(ready['optimizationJustified'] or ready['continuousGateProven'])
+        report['retainedLaneEvidenceV1']['off']['fanHostInstanceIdentityV1']['groups'][0][
+            'lowFrequencyStartupMvidV1']['state'] = 'not-observed-in-selected-fault-ledger'
+        report['fanHostFlagExportReadingsV1']['on']['state'] = 'unsupported-file'
+        report['fanPayloadDiskComparisonV1']['off']['YeManFanHost.dll']['state'] = 'mismatch'
+        report['retainedPairActionWindowsV1']['on']['deviceLocalExportClockV1'] = dict(
+            state='no-late-start-warning', endState='window-end-beyond-export-stamp-second')
+        review = fan_startup_pair_evidence(report)
+        self.assertEqual(review['state'], 'fan-startup-review-required')
+        self.assertEqual(set(review['blockers']), {'off:YeManFanHost.dll:disk-payload-mismatch',
+            'off:observed-host-fault-ledger-startup-not-matched','on:fan-host-flag-export-reading-not-matched',
+            'on:fan-action-window-conflicts-with-export-stamp'})
+        self.assertEqual(review['arms']['off']['retainedInstancesObservedInWindow'][0]['retainedStartupState'],
+                         'matches-receipt-reference')
+
+    def test_low_startup_conflict_not_hidden_by_another_identity_event(self):
+        payload = b'fan fixture DLL'
+        with zipfile.ZipFile(self.package, 'a') as archive:
+            archive.writestr('PowerControl/fan-host-v2/YeManFanHost.dll', payload)
+        receipt = dict(self.receipt, zipSha256=hashlib.sha256(self.package.read_bytes()).hexdigest(),
+                       fanHostSha256=hashlib.sha256(payload).hexdigest(), expectedFanHostMvidGuidBytesHexV1='a' * 32)
+        common = dict(processId=55, hostInstanceId='1' * 32, runId='fan-host:55:'+'1'*32,
+                      atUtc='2026-12-05T17:50:30Z', timestampUtc='2026-12-05T17:50:30Z')
+        startup = lambda mvid: dict(common, eventName='host.instance-started',
+                                    details={'loadedHostMvidGuidBytesHexV1':mvid})
+        detail_shape = dict(common, eventName='host.identity', details=dict(assemblyMvid='b'*32,
+                            evidenceScope='assemblyMvid=load-time; assemblyFileSha256/payload*=startup-disk'))
+        raw = [(json.dumps(row)+'\n').encode() for row in (startup('a'*32),detail_shape,startup('c'*32),startup('d'*32))]
+        ledger = 'fan-host-fault.log'
+        field = self.make_zip('startup-conflict-with-competing-event', [(EXPORT_MANIFEST_NAME,self.manifest()),
+                              (ledger,b''.join(raw))])
+        window = parse_cost_capture_window('2026-12-05T17:50:00Z', '2026-12-05T17:51:00Z')
+        result = check_win5_single(self.package, receipt, field, 'off', include_retained_lanes=True,
+                                   fan_receipt_window=window)
+        lanes = result['retainedLaneEvidenceV1']
+        instance, = lanes['fanHostInstanceIdentityV1']['groups']
+        self.assertEqual(instance['identityState'], 'conflicting-startup-mvids')
+        low = instance['lowFrequencyStartupMvidV1']
+        self.assertEqual(low['state'], 'conflicting-low-frequency-startup-mvids')
+        self.assertEqual([row['example']['line'] for row in low['examples']], [1,3])
+        self.assertEqual(low['examples'][1]['example']['rawLineSha256'],hashlib.sha256(raw[2]).hexdigest())
+        member = next(m for m in lanes['members'] if m['member'] == ledger)
+        selected, = member['fanHostReceiptWindowV1']['inWindowByInstance']
+        self.assertEqual(selected['lowFrequencyStartupMvidCheckV1'], 'conflicting-low-frequency-startup-mvids')
 
     def test_virtual_local_window_keeps_failures_and_stale_writers_out_of_sample_count(self):
         start, end = '2026-12-06T01:50:00.000', '2026-12-06T01:51:00.000'
@@ -1706,7 +2237,10 @@ class FieldInputTests(unittest.TestCase):
         kwargs = dict(include_retained_lanes=True, off_virtual_local_window=off_window, on_virtual_local_window=on_window)
         accepted = check_pair(self.package, self.receipt, off, on, **kwargs)
         review = accepted['virtualPairOptimizationReviewV1']
-        self.assertEqual((review['state'], review['blockers']), ('manual-field-review-required', []))
+        self.assertEqual(accepted['state'], 'candidate-pair')
+        self.assertIn('retainedPairDeltaV1', accepted)
+        identity_gap = 'running-build-verification-not-requested'
+        self.assertEqual((review['state'], review['blockers']), ('resolve-evidence-gaps', [identity_gap]))
         self.assertIn('independent-low-frequency-action-results', review['manualReview'])
         comparison = review['lowFrequencyEventLaneComparisonV1']
         self.assertEqual(comparison['state'], 'shared-labels-observed')
@@ -1717,7 +2251,7 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(pair['state'], 'candidate-pair')
         assessment = pair['virtualPairOptimizationReviewV1']
         self.assertEqual(assessment['state'], 'resolve-evidence-gaps')
-        self.assertEqual(assessment['blockers'], ['no-shared-named-low-frequency-event-lane-evidence'])
+        self.assertEqual(assessment['blockers'], [identity_gap, 'no-shared-named-low-frequency-event-lane-evidence'])
         comparison = assessment['lowFrequencyEventLaneComparisonV1']
         self.assertEqual(comparison['state'], 'disjoint-observed-labels')
         self.assertEqual(comparison['sharedEventLabels'], [])
@@ -1740,7 +2274,7 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual(pair['state'], 'candidate-pair')
                 assessment = pair['virtualPairOptimizationReviewV1']
                 self.assertEqual(assessment['state'], 'resolve-evidence-gaps')
-                self.assertEqual(assessment['blockers'], [f'{missing}:no-bound-low-frequency-rows'])
+                self.assertEqual(assessment['blockers'], [identity_gap, f'{missing}:no-bound-low-frequency-rows'])
         rejected = check_pair(self.package, self.receipt, on, off, **kwargs)
         self.assertEqual(rejected['state'], 'not-admitted')
         self.assertIn('package-or-export-pair-not-admitted', rejected['virtualPairOptimizationReviewV1']['blockers'])
@@ -1754,7 +2288,7 @@ class FieldInputTests(unittest.TestCase):
             detail=ON_FIELDS + timeline('2026-12-06T01:49:59.000 on settings-save pid=37')))])
         receipt = self.directory / 'alignment-receipt.json'
         receipt.write_text(json.dumps(self.receipt), encoding='utf-8')
-        command = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        command = [*FIELD_CLI,
                    '--package', str(self.package), '--receipt', str(receipt), '--high-off', str(off),
                    '--high-on', str(on), '--retained-lane-evidence', '--off-virtual-local-window', off_start, off_end,
                    '--on-virtual-local-window', on_start, on_end, '--off-action-window', off_start+'+08:00', off_end+'+08:00']
@@ -1764,9 +2298,10 @@ class FieldInputTests(unittest.TestCase):
             ((on_start+'+08:00', on_end+'+08:00'), (True, True), []),
             (('2026-12-06T02:50:00.000+09:00', '2026-12-06T02:51:00.000+09:00'), (False, True), [mismatch]),
             ((on_start+'+08:00', on_end+'+07:00'), (True, False), [drift]),
+            ((on_start+'+08:01', on_end+'+08:01'), (True, True), []),
         ):
             with self.subTest(bounds=bounds):
-                run = subprocess.run(command + ['--on-action-window', *bounds], capture_output=True, text=True)
+                run = self.run_cli(command + ['--on-action-window', *bounds], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 report = json.loads(run.stdout)
                 self.assertEqual(report['state'], 'candidate-pair')
@@ -1776,7 +2311,11 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual(checks['warnings'], warnings)
                 self.assertEqual(checks['actionWindowAlignmentV1']['on'], dict(actionBoundsWithOffsets=list(bounds),
                     sameWallBounds=flags[0], sameOffsetWithinArm=flags[1]))
-                self.assertTrue(set(warnings) <= set(report['virtualPairOptimizationReviewV1']['blockers']))
+                optimization = report['virtualPairOptimizationReviewV1']
+                self.assertTrue(set(warnings) <= set(optimization['blockers']))
+                if bounds[0].endswith('+08:01'):
+                    self.assertEqual(report['retainedPairActionWindowsV1']['comparison']['overlapMs'], 60000)
+                    self.assertIn('overlapping-operator-utc-windows', optimization['blockers'])
 
     def test_export_local_stamp_warns_only_after_reported_second(self):
         stamp = b'exportedAtLocal=2026-12-06T01:50:00\n'
@@ -2020,8 +2559,9 @@ class FieldInputTests(unittest.TestCase):
                                     off_virtual_local_window=off_window, on_virtual_local_window=on_window)
                 self.assertEqual(report['state'], 'candidate-pair')
                 review = report['virtualPairOptimizationReviewV1']
-                self.assertEqual(review['state'], 'resolve-evidence-gaps' if extra else 'manual-field-review-required')
-                self.assertEqual(review['blockers'], ['off:retained-evidence-gap-indicated'] if extra else [])
+                self.assertEqual(review['state'], 'resolve-evidence-gaps')
+                self.assertEqual(review['blockers'], ['running-build-verification-not-requested'] +
+                                 (['off:retained-evidence-gap-indicated'] if extra else []))
                 arm = report['virtualPairPeriodicObservationsV1']['off']
                 selected = next(m for m in arm['members'] if m['member'] == member)
                 self.assertEqual(selected['observedInWindowRows'], 0)
@@ -2135,13 +2675,13 @@ class FieldInputTests(unittest.TestCase):
         on = self.make_zip('action-on', [(EXPORT_MANIFEST_NAME, self.manifest('2', detail=ON_FIELDS)), *logs])
         receipt_path = self.directory / 'delivery.json'
         receipt_path.write_text(json.dumps(self.receipt), encoding='utf-8')
-        cli = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        cli = [*FIELD_CLI,
                '--package', str(self.package), '--receipt', str(receipt_path),
                '--high-off', str(off), '--high-on', str(on), '--retained-lane-evidence']
         windows = ['--off-action-window', off_from, off_to, '--on-action-window', on_from, on_to]
         local = ['--off-virtual-local-window', '2026-12-06T01:50:00.000', '2026-12-06T01:51:00.000',
                  '--on-virtual-local-window', '2026-12-06T01:51:00.000', '2026-12-06T01:52:00.000']
-        run = subprocess.run(cli + windows + local, capture_output=True, text=True)
+        run = self.run_cli(cli + windows + local, capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         result = json.loads(run.stdout)
         self.assertEqual(result['state'], 'candidate-pair')
@@ -2182,17 +2722,21 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(comparison['fan-host-fault.log'], 'same-retained-content')
         overlap_bounds = ['--off-action-window', off_from, off_to, '--on-action-window',
                           '2026-12-05T17:50:30Z', on_to]
-        overlap = subprocess.run(cli + overlap_bounds, capture_output=True, text=True)
+        overlap = self.run_cli(cli + overlap_bounds, capture_output=True, text=True)
         self.assertEqual(overlap.returncode, 0, overlap.stderr)
         overlap_report = json.loads(overlap.stdout)
         self.assertEqual(overlap_report['state'], 'candidate-pair')
         self.assertEqual(overlap_report['retainedPairActionWindowsV1']['comparison'],
                          dict(state='review-required', durationMs=dict(off=60000, on=90000), overlapMs=30000,
                               warnings=['overlapping-operator-utc-windows', 'different-operator-utc-durations']))
+        blockers = overlap_report['virtualPairOptimizationReviewV1']['blockers']
+        self.assertIn('overlapping-operator-utc-windows', blockers)
+        self.assertIn('different-operator-utc-durations', blockers)
+        self.assertNotIn('overlapping-operator-utc-windows', result['virtualPairOptimizationReviewV1']['blockers'])
         for invalid in (cli + windows[:3], cli[:-1] + windows, cli + local[:3]):
-            rejected = subprocess.run(invalid, capture_output=True, text=True)
+            rejected = self.run_cli(invalid, capture_output=True, text=True)
             self.assertEqual(rejected.returncode, 2, rejected.stderr)
-        rejected = subprocess.run(cli[:-3] + ['--high-on', str(off), '--retained-lane-evidence'] + windows,
+        rejected = self.run_cli(cli[:-3] + ['--high-on', str(off), '--retained-lane-evidence'] + windows,
                                   capture_output=True, text=True)
         self.assertEqual(rejected.returncode, 1, rejected.stderr)
         rejected_report = json.loads(rejected.stdout)
@@ -2248,6 +2792,162 @@ class FieldInputTests(unittest.TestCase):
         retained = {m['member']: m for m in report['retainedLaneEvidenceV1']['members']}
         self.assertEqual(retained['recovery-service.log']['recoveryTargetVolumeV1'][0]['targetIdentity'], 'target-other-pid')
 
+    def test_win4_window_keeps_skip_distinct_from_restart_and_requests_low_frequency_evidence(self):
+        from check_log_field_inputs import recovery_collection_decision
+        def group(event, *, relation='in-window', target='target-not-reported', **values):
+            return dict(event=event, windowRelation=relation, targetIdentity=target, rows=1, **values)
+
+        review = dict(qualification='candidate-only',
+                      exportClock=dict(state='no-late-start-warning', endState='no-late-end-warning'),
+                      serviceCoverage=dict(state='measured-retained-member', coverageWarnings=[]),
+                      indexedReceipts=dict(groups=[group('unresponsive-confirmed'),
+                          group('exit-intent-probe', exitIntentProbeState='signalled'),
+                          group('restart-skipped-intentional-exit'),
+                          group('restart-attempt', relation='at-or-after-window'),
+                          group('service-exited')]))
+        result = recovery_collection_decision(review)
+        self.assertEqual(result['state'], 'review-existing-low-frequency-intentional-skip')
+        self.assertEqual(result['inWindowDecisionRowsV1']['restart-skipped-intentional-exit'], 1)
+        self.assertNotIn('restart-attempt', result['inWindowDecisionRowsV1'])
+        self.assertEqual(result['inWindowExitIntentProbeRowsV1'], {'signalled': 1})
+        self.assertEqual(result['highFrequency'], 'keep-off')
+        self.assertFalse(result['restartOutcomeProven'])
+        self.assertEqual(recovery_collection_decision(dict(review, qualification='diagnostic-only-not-admitted'))['state'],
+                         'collect-qualified-recovery-build')
+        self.assertEqual(recovery_collection_decision(dict(review, serviceCoverage={'state':'measured-retained-member',
+                         'coverageWarnings':['unterminated-tail']}))['state'], 'resolve-low-frequency-service-window-coverage')
+        self.assertEqual(recovery_collection_decision(dict(review, exportClock={'state':'no-late-start-warning',
+                         'endState':'window-end-beyond-export-stamp-second'}))['state'], 'resolve-low-frequency-service-window-coverage')
+        for events, expected in (
+                ([group('restart-attempt')], 'review-existing-low-frequency-restart-chain'),
+                ([group('restart-result')], 'review-existing-low-frequency-restart-chain'),
+                ([group('recovery-restart-started')], 'review-existing-low-frequency-restart-chain'),
+                ([group('recovery-restart-allowed'), group('recovery-ui-stall-confirmed')],
+                 'review-low-frequency-recovery-authorization-without-attempt-or-start'),
+                ([group('recovery-deferred-lifecycle')], 'review-low-frequency-recovery-lifecycle-deferral'),
+                ([group('restart-skipped-intentional-exit'), group('restart-attempt')],
+                 'review-separate-low-frequency-skip-and-restart-receipts'),
+                ([group('unresponsive-confirmed')], 'collect-missing-low-frequency-recovery-decision-and-target'),
+                ([group('service-exited')], 'collect-missing-low-frequency-recovery-decision-and-target'),
+                ([group('restart-attempt', relation='local-time-unqualified')],
+                 'resolve-low-frequency-recovery-receipt-timestamps')):
+            with self.subTest(events=events):
+                decision = recovery_collection_decision(dict(review,indexedReceipts=dict(groups=events)))
+                self.assertEqual(decision['state'],expected)
+                self.assertFalse(decision['restartOutcomeProven'])
+
+    def test_win4_strict_recovery_uses_embedded_reference_and_exact_export_writer(self):
+        from check_log_field_inputs import NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, RUNNING_NATIVE_SCOPE
+        marker = NATIVE_BUILD_MARKER + 'a'*64
+        exe = b'fixture executable\0' + marker.encode() + b'\0'
+        self.native = hashlib.sha256(exe).hexdigest()
+        sidecar = dict(schema='ymcc.native-build-identity.v1', nativeBuildId='a'*64, nativeSha256=self.native)
+        self.package = self.make_zip('recovery-package', [('YeManCC/YeManCC.exe', exe),
+            ('YeManCC/native-build-identity.json', json.dumps(sidecar))])
+        receipt = self.recovery_receipt(b'targetProcessCreation100ns marker')
+        receipt['nativeSha256'] = self.native
+        raw = self.manifest()
+        op, = [json.loads(r.split(b'=',1)[1]) for r in raw.splitlines() if r.startswith(b'exportOperation=')]
+        good = dict(schemaVersion=1,evidenceScope=RUNNING_NATIVE_SCOPE,markerKnown=True,compiledMarker=marker,
+                    writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'])
+        for running, expected in ((good,'candidate-recovery-export'), (None,'not-admitted'),
+                (dict(good,compiledMarker=NATIVE_BUILD_MARKER+'b'*64),'not-admitted'),
+                (dict(good,writerProcessCreation100ns='92'),'not-admitted')):
+            entries = [(EXPORT_MANIFEST_NAME, raw)]
+            if running:
+                entries.append((RUNNING_NATIVE_AVAILABILITY,json.dumps(dict(exportOperation=op,runningNativeBuild=running))))
+            field = self.make_zip('win4-runtime',entries)
+            report = check_recovery_field(self.package, receipt, field, require_running_build=True, include_retained_lanes=True)
+            self.assertEqual(report['state'], expected)
+            self.assertEqual(report['runningNativePackageReferenceV1']['state'], 'verified-package-sidecar-and-embedded-exe')
+            self.assertEqual(report['retainedLaneQualification'],
+                             'candidate-only' if expected=='candidate-recovery-export' else 'diagnostic-only-not-admitted')
+        from datetime import datetime
+        window = tuple(datetime.fromisoformat('2026-12-06T16:08:' + s) for s in ('56.000', '57.000'))
+        entries = [(EXPORT_MANIFEST_NAME, raw), (RUNNING_NATIVE_AVAILABILITY,
+                    json.dumps(dict(exportOperation=op,runningNativeBuild=good)))]
+        skip = b'{"event":"restart-skipped-intentional-exit","time":"2026-12-06T16:08:56.125"}\n'
+        untimed = b'{"event":"restart-attempt","time":"invalid"}\n'
+        start = b'{"event":"recovery-deferred-lifecycle","beat":"start","time":"2026-12-06T16:08:56.125"}\n'
+        for service_entries, expected in (
+                ([('recovery-service.log.1',skip)], 'review-existing-low-frequency-intentional-skip'),
+                ([('recovery-service.log.1',skip),('recovery-service.log.prev',untimed)],
+                 'resolve-low-frequency-recovery-receipt-timestamps'),
+                ([('recovery-service.log.1',skip),('recovery-service.log.previous',b'{')],
+                 'resolve-low-frequency-service-window-coverage')):
+            with self.subTest(service_members=[name for name,_ in service_entries]):
+                field = self.make_zip('win4-rotated-recovery', entries + service_entries)
+                report = check_recovery_field(self.package, receipt, field, require_running_build=True,
+                                              include_retained_lanes=True, recovery_local_window=window)
+                self.assertEqual(report['state'], 'candidate-recovery-export')
+                review = report['recoveryWindowReviewV1']
+                self.assertEqual(review['serviceCoverage']['state'], 'missing-member')
+                self.assertEqual(review['nextEvidenceDecisionV1']['state'], expected)
+                self.assertEqual(review['nextEvidenceDecisionV1']['highFrequency'], 'keep-off')
+                self.assertEqual(review['nextEvidenceDecisionV1']['inWindowDecisionRowsV1'],
+                                 {'restart-skipped-intentional-exit':1})
+                groups = review['serviceMembersV1'][1]['indexedReceipts']['groups']
+                self.assertEqual(groups[0]['examples'][0]['member'], 'recovery-service.log.1')
+                self.assertEqual(groups[0]['examples'][0]['rawLineSha256'], hashlib.sha256(skip).hexdigest())
+        attempt = untimed.replace(b'invalid', b'2026-12-06T16:08:56.500')
+        for extras, omitted, state in (
+                ([('recovery-service.log.2', attempt), ('nested/recovery-service.log.2', attempt)], 0,
+                 'review-separate-low-frequency-skip-and-restart-receipts'),
+                ([(f'recovery-service.log.{i}', attempt) for i in range(2, 7)], 1,
+                 'resolve-low-frequency-service-window-coverage')):
+            with self.subTest(extra_service_omitted=omitted):
+                field = self.make_zip('win4-extra-recovery', entries + [('recovery-service.log.1', skip)] + extras)
+                report = check_recovery_field(self.package, receipt, field, require_running_build=True,
+                                              include_retained_lanes=True, recovery_local_window=window)
+                review = report['recoveryWindowReviewV1']
+                coverage = review['recoveryReceiptMemberCoverageV1']
+                self.assertEqual(coverage['omittedExtraMemberCount'], omitted)
+                self.assertEqual(len(coverage['selectedExtraMembers']), 4 if omitted else 1)
+                decision = review['nextEvidenceDecisionV1']
+                self.assertEqual(decision['state'], state)
+                self.assertEqual(decision['highFrequency'], 'keep-off')
+                self.assertFalse(decision['restartOutcomeProven'])
+                self.assertEqual(decision['inWindowDecisionRowsV1'], {
+                    'restart-skipped-intentional-exit': 1, 'restart-attempt': 4 if omitted else 1})
+                example = review['serviceMembersV1'][4]['indexedReceipts']['groups'][0]['examples'][0]
+                self.assertEqual(example['member'], 'recovery-service.log.2')
+                self.assertEqual(example['rawLineSha256'], hashlib.sha256(attempt).hexdigest())
+        current_attempt = dict(event='restart-attempt', time='2026-12-06T16:08:56.500',
+                               targetPid=op['writerPid'], targetProcessCreation100ns=op['writerProcessCreation100ns'])
+        foreign_skip = dict(json.loads(skip), targetPid=op['writerPid'], targetProcessCreation100ns='1')
+        for rows, expected in (
+                ([foreign_skip], 'review-other-target-recovery-receipts-without-export-writer-decision'),
+                ([foreign_skip, current_attempt, json.loads(skip)], 'review-existing-low-frequency-restart-chain')):
+            with self.subTest(target_rows=rows):
+                data = b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+                field = self.make_zip('win4-recovery-target-buckets', entries + [('recovery-service.log', data)])
+                report = check_recovery_field(self.package, receipt, field, require_running_build=True,
+                                              include_retained_lanes=True, recovery_local_window=window)
+                decision = report['recoveryWindowReviewV1']['nextEvidenceDecisionV1']
+                buckets = decision['inWindowReceiptsByTargetIdentityV1']
+                self.assertEqual(buckets['target-same-pid-other-birth']['decisionRows'],
+                                 {'restart-skipped-intentional-exit': 1})
+                if len(rows) > 1:
+                    self.assertEqual(buckets['target-is-export-writer']['decisionRows'], {'restart-attempt': 1})
+                    self.assertEqual(buckets['target-not-reported']['decisionRows'], {'restart-skipped-intentional-exit': 1})
+                self.assertEqual(decision['state'], expected)
+                self.assertEqual(decision['highFrequency'], 'keep-off')
+                self.assertFalse(decision['restartOutcomeProven'])
+        field = self.make_zip('win4-deferred-recovery', entries + [
+            ('recovery-service.log.1', start + start.replace(b'"start"', b'"continue"') +
+             start.replace(b'"start"', b'"window-exceeded"'))])
+        report = check_recovery_field(self.package, receipt, field, require_running_build=True,
+                                      include_retained_lanes=True, recovery_local_window=window)
+        review = report['recoveryWindowReviewV1']
+        decision = review['nextEvidenceDecisionV1']
+        self.assertEqual(decision['state'], 'review-low-frequency-recovery-lifecycle-deferral')
+        self.assertEqual(decision['inWindowDecisionRowsV1'], {'recovery-deferred-lifecycle':2})
+        self.assertEqual([g['lifecycleDeferralBoundary'] for g in review['serviceMembersV1'][1]
+                          ['indexedReceipts']['groups']], ['start','window-exceeded'])
+        receipt['packageMembers']['YeManRecoveryService.exe']['sha256'] = 'd'*64
+        with self.assertRaisesRegex(ValueError, 'Recovery EXE does not match'):
+            check_recovery_field(self.package, receipt, field, require_running_build=True)
+
     def test_win4_single_export_rejects_missing_recovery_marker(self):
         receipt = self.recovery_receipt(b'old recovery service')
         field = self.make_zip('win4-old', [(EXPORT_MANIFEST_NAME, self.manifest())])
@@ -2263,7 +2963,7 @@ class FieldInputTests(unittest.TestCase):
         self.assertNotIn('retainedLaneEvidenceV1', check_recovery_field(self.package, receipt, field))
         receipt_path = self.directory / 'recovery-receipt.json'
         receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
-        run = subprocess.run([sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        run = self.run_cli([*FIELD_CLI,
                               '--package', str(self.package), '--receipt', str(receipt_path), '--win4-recovery',
                               str(field), '--retained-lane-evidence'], capture_output=True, text=True)
         self.assertEqual(run.returncode, 1, run.stderr)
@@ -2532,12 +3232,12 @@ class FieldInputTests(unittest.TestCase):
             (detail, encode(repeat, dict(repeat, refreshFailed=True, time='bad')))])
         receipt_file = self.directory / 'foreground-delivery.json'
         receipt_file.write_text(json.dumps(self.receipt), encoding='utf-8')
-        command = [sys.executable, str(Path(__file__).with_name('check_log_field_inputs.py')),
+        command = [*FIELD_CLI,
                    '--package', str(self.package), '--receipt', str(receipt_file), '--high-off', str(field),
                    '--win5-single', '--foreground-local-window', start, end]
-        refused = subprocess.run(command, capture_output=True, text=True)
+        refused = self.run_cli(command, capture_output=True, text=True)
         self.assertEqual(refused.returncode, 2)
-        run = subprocess.run(command + ['--retained-lane-evidence'], capture_output=True, text=True)
+        run = self.run_cli(command + ['--retained-lane-evidence'], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         report = json.loads(run.stdout)
         by_name = {m['member']: m for m in report['retainedLaneEvidenceV1']['members']}
@@ -2819,6 +3519,31 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual('retainedLaneEvidenceV1' in report, admission == 'candidate-pair')
                 self.assertEqual(report['labeledHighOff']['exportModelV1']['sha256'], hashlib.sha256(payload(machine)).hexdigest())
 
+    def test_field_identity_does_not_admit_a_changed_archive(self):
+        path = self.make_zip('changing-export-identity', [(EXPORT_MANIFEST_NAME, self.manifest())])
+        original = path.stat()
+        stable = log_identity(path, self.native)
+        self.assertEqual(stable['state'], 'matching-export-time-disk-exe')
+
+        class ChangeAfterInspection(zipfile.ZipFile):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                with path.open('r+b') as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    last = stream.read(1)
+                    stream.seek(-1, os.SEEK_END)
+                    stream.write(bytes([last[0] ^ 1]))
+                os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+        with patch.object(zipfile, 'ZipFile', ChangeAfterInspection):
+            changed = log_identity(path, self.native)
+        self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (original.st_size, original.st_mtime_ns))
+        self.assertEqual(changed['state'], 'archive-changed-during-identity')
+        self.assertNotIn('writerPid', changed)
+        self.assertNotIn('manifestSha256', changed)
+        self.assertNotIn('reportedNativeSha256', changed)
+        self.assertNotIn('runningNativeBuildV1', changed)
+
     def test_invalid_ambiguous_and_unqualified_manifest(self):
         raw = self.manifest()
         cases = [
@@ -2869,6 +3594,41 @@ class FieldInputTests(unittest.TestCase):
                     ])
                 if index == 9:
                     self.assertTrue(parsed['historyAtLimit'])
+
+    def test_delivered_zip_drift_withholds_native_markers(self):
+        marker = 'overlay-edge'
+        exe = b'fixture-exe\0overlay-edge\0'
+        path = self.make_zip('mutable-delivery', [('YeManCC/YeManCC.exe', exe)])
+        receipt = dict(zipSha256=hashlib.sha256(path.read_bytes()).hexdigest(), nativeSha256=hashlib.sha256(exe).hexdigest())
+        original = path.stat()
+
+        class ChangeAfterInspection(zipfile.ZipFile):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                with path.open('r+b') as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    last = stream.read(1)
+                    stream.seek(-1, os.SEEK_END)
+                    stream.write(bytes([last[0] ^ 1]))
+                os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+        markers = {marker: False}
+        with patch.object(zipfile, 'ZipFile', ChangeAfterInspection):
+            with self.assertRaisesRegex(ValueError, 'ZIP changed during inspection'):
+                package_identity(path, receipt, native_markers=markers)
+        self.assertEqual(markers, {marker: False})
+        self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (original.st_size, original.st_mtime_ns))
+
+    def test_native_marker_results_belong_only_to_verified_executable(self):
+        observed = {'overlay-edge': True}
+        package_identity(self.package, self.receipt, native_markers=observed)
+        self.assertEqual(observed, {'overlay-edge': False}, 'a prior pin must not fill in a missing marker')
+        exe = b'fixture-exe\0overlay-edge\0'
+        path = self.make_zip('unqualified-delivery', [('YeManCC/YeManCC.exe', exe)])
+        receipt = dict(zipSha256=hashlib.sha256(path.read_bytes()).hexdigest(), nativeSha256=self.native)
+        with self.assertRaisesRegex(ValueError, 'EXE does not match'):
+            package_identity(path, receipt, native_markers=observed)
+        self.assertEqual(observed, {'overlay-edge': False})
 
     def test_reject_inconsistent_package_receipt(self):
         for field in ('zipSha256', 'nativeSha256'):

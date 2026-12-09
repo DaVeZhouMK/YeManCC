@@ -7,8 +7,14 @@ const lifetimeSelection=lifetimeCase?lifetimeCase.split(','):null;
 assert(!lifetimeSelection||requestLifetimeOnly&&lifetimeSelection.length>0&&lifetimeSelection.every(x=>lifetimeCases.includes(x))&&new Set(lifetimeSelection).size===lifetimeSelection.length,'exact F5 request lifetime selector');
 const expectedLifetime=lifetimeSelection?lifetimeCases.filter(x=>lifetimeSelection.includes(x)):lifetimeCases;
 let actualChecks=0;const verify=(condition,message)=>{++actualChecks;assert(condition,message);};
-const sharedPowerOnly=process.argv[3]==='--shared-power-only',sharedOwnerOnly=process.argv[3]==='--shared-owner-only',resumeExistingOnly=process.argv[3]==='--resume-existing-only';if(process.argv.length>5||(process.argv[3]&&!sharedPowerOnly&&!sharedOwnerOnly&&!resumeExistingOnly&&!requestLifetimeOnly)||process.argv.length===5&&!requestLifetimeOnly&&!resumeExistingOnly)throw Error('Invalid explicit native power HTTP selection');
+const resumeLeaseOnly=process.argv[3]==='--resume-lease-only';
+const sharedPowerOnly=process.argv[3]==='--shared-power-only',sharedOwnerOnly=process.argv[3]==='--shared-owner-only',resumeExistingOnly=process.argv[3]==='--resume-existing-only';if(process.argv.length>5||(process.argv[3]&&!sharedPowerOnly&&!sharedOwnerOnly&&!resumeExistingOnly&&!requestLifetimeOnly&&!resumeLeaseOnly)||process.argv.length===5&&!requestLifetimeOnly&&!resumeExistingOnly)throw Error('Invalid explicit native power HTTP selection');
+const runResumeLease=resumeLeaseOnly||!process.argv[3];
 const ready={ok:true,resumeAccepted:true,generation:1,state:{state:'Ready',powerState:'On',resumePhase:'Ready',resumePhaseGeneration:1,powerOperationGeneration:1,powerOperationStatus:'completed',powerOperationOutcome:'restored',openCalled:true,openEventsCalled:true,unknownState:false,hcCloseCleanupPending:false,controlAccepting:true},lease:{leaseId:'fixture-lease-0001'}};
+const resumeLeaseRejected=['explicit-false','false-noop','bad-ok','stale-generation','unknown-state','fault-state','rejected-code'];
+const resumeLeaseRaces=['power-race','get-power-race','manual-race'];
+const resumeLeaseCases=['normal','legacy-ok-absent','legacy-string-lease','lease-in-state','no-lease','pending-post','malformed-state',...resumeLeaseRejected,...resumeLeaseRaces];
+const resumeLeaseWithoutGrant=new Set(['no-lease','pending-post','malformed-state']);
 const safe={ok:true,state:{state:'Stopped',hardwareWritesEnabled:false,hardwareWritesObserved:true,oemRestoreConfirmed:true,unknownState:false,hcCloseCleanupPending:false,openCalled:false,openEventsCalled:false,hcVirtualCloseReturned:true,hcDeviceManagerStopCompleted:true}};
 const server=createServer((req,res)=>{const kind=String(req.headers['x-yeman-fan-session']??'').replace(/^fixture-/,'');const countPath=!kind.startsWith('business-')&&req.url.startsWith('/api/state?')?'/api/state':req.url;requestCounts[countPath]=(requestCounts[countPath]??0)+1;const formalHeader=req.headers["x-ymcc-shared-power"];if(formalHeader)receivedFormalHeaders.push(String(formalHeader));if(kind.startsWith("business-")&&req.method==="GET"){
  const parsed=new URL(req.url,"http://127.0.0.1"),low=parsed.searchParams.get("resumeRequestLow"),high=parsed.searchParams.get("resumeRequestHigh");
@@ -24,6 +30,28 @@ const server=createServer((req,res)=>{const kind=String(req.headers['x-yeman-fan
   const selected=new URL(req.url,'http://localhost');
    const lease=kind==='shared-owner-resume-no-client-lease'?null:response.lease??null;
    wireResponse={ok:response.ok,state:{...response.state,lease},resumeBusiness:{schemaVersion:1,encoding:'native-f5-deadline-v1',requestLow:selected.searchParams.get('resumeRequestLow'),requestHigh:selected.searchParams.get('resumeRequestHigh'),phase:'Terminal',reason:'restored',fanGeneration:'1',nativeGeneration:'1',accepted:true,currentAttempt:{id:'1',status:'completed',outcome:'restored'},grantBudgetUsed:null,hostGrantsObserved:1,grantPending:false}};
+ }
+ if(kind.startsWith('resume-lease-')){
+  const mode=kind.slice('resume-lease-'.length);
+  const body={...wireResponse,state:{...wireResponse.state}};
+  if(mode==='legacy-ok-absent')delete body.ok;
+  if(mode==='legacy-string-lease'){delete body.state.lease;body.lease=ready.lease.leaseId;}
+  if(mode==='lease-in-state'){delete body.lease;body.state.lease=ready.lease;}
+  if(mode==='normal'){delete body.state.lease;body.lease=ready.lease;}
+  if(mode==='no-lease'||req.method==='GET'&&resumeLeaseWithoutGrant.has(mode)){delete body.lease;delete body.state.lease;}
+  if(req.method==='POST'&&(mode==='pending-post'||mode==='get-power-race'))Object.assign(body.state,{state:'Resuming',powerState:'Resuming',powerOperationStatus:'executing'});
+  if(req.method==='POST'&&mode==='malformed-state')body.state.controlAccepting='true';
+  if(mode==='explicit-false'||mode==='false-noop')body.ok=false;
+  if(mode==='false-noop')body.resumeNoop=true;
+  if(mode==='bad-ok')body.ok='true';
+  if(mode==='stale-generation'){
+   body.generation=2;
+   Object.assign(body.state,{resumePhaseGeneration:2,powerOperationGeneration:2});
+  }
+  if(mode==='unknown-state')body.state.unknownState=true;
+  if(mode==='fault-state')body.state.state='FaultLocked';
+  if(mode==='rejected-code'){body.ok=false;body.error={code:'HC_RESUME_SUPERSEDED'};}
+  wireResponse=body;
  }
  const b=JSON.stringify(wireResponse);
  if(req.method==='GET'&&kind!=='f5-original-deadline-get'&&kind!=='get-partial'&&kind!=='partial-denied'&&kind!=='denied'&&kind!=='get-slow'&&kind!=='partial'&&kind!=='partial-chunked'){res.end(b);return;}
@@ -43,6 +71,34 @@ const existingResumeNames=new Set(['resume-truncated-then-valid-observation','re
 assert(!existingResumeCase||existingResumeNames.has(existingResumeCase),'exact existing resume selector');
 let failures=[],lifetimeStopped=false;async function attempt(name,body){if(requestLifetimeOnly&&(lifetimeStopped||!expectedLifetime.includes(name)))return;if(resumeExistingOnly&&(!existingResumeNames.has(name)||(existingResumeCase&&name!==existingResumeCase)))return;try{await body();}catch(e){failures.push(name+': '+e.message);if(requestLifetimeOnly)lifetimeStopped=true;}}
 try{
+ if(runResumeLease){
+  for(const name of resumeLeaseCases)await attempt(name,()=>test('resume-lease-'+name,'resume',r=>{
+   const terminal=r.lifecycle.find(x=>x.event==='fan-host-resume-native-trigger')?.details.terminal;
+   if(resumeLeaseRejected.includes(name)){
+    verify(r.leaseArms===0&&r.currentLease==='','rejected receipt does not arm or retain a lease');
+    verify(terminal!==undefined&&terminal!=='recovered'&&terminal!=='noop','rejected receipt must not recover or finish as a no-op');
+    const observations=name==='false-noop'?0:1;
+    verify(r.requests['/api/resume']===1&&(r.requests['/api/state']??0)===observations,'negative case reached the expected response stage without reposting');
+    if(name==='bad-ok')verify(r.clockAdvancedAfterObservationSleeps===1,'malformed observation consumes the original deadline');
+    return;
+   }
+   if(resumeLeaseRaces.includes(name)){
+    const manual=name==='manual-race';
+    const observations=name==='power-race'?0:1;
+    verify(r.requests['/api/resume']===1&&(r.requests['/api/state']??0)===observations&&r.leaseResponseStage===observations+1,'race ran at the intended response stage');
+    verify(r.leaseArms===0&&r.currentLease===(manual?'new-manual-lease-0002':''),'late response cannot arm a lease or replace a newer manual lease');
+    if(manual)verify(r.displayEpoch===2&&terminal==='recovered','manual lease survives an otherwise valid recovery observation');
+    else verify(r.fanGeneration===2&&terminal!=='recovered'&&r.lifecycle.some(x=>x.event==='fan-host-resume-superseded'),'generation change supersedes the response');
+    return;
+   }
+   const withLease=!resumeLeaseWithoutGrant.has(name);
+   verify(r.ok===true,'exact business reaches recovered');
+   verify(r.leaseArms===Number(withLease),'only the exact business observation may arm a lease');
+   verify(r.armedLease===(withLease?ready.lease.leaseId:''),'lease payload reaches the keepalive arm unchanged');
+   verify(r.requests['/api/resume']===1&&r.requests['/api/state']===1,'one POST and one keyed GET');
+   verify(r.fixtureClaims===1,'peer claimed the original offer');
+  }));
+ }
  if(requestLifetimeOnly){
  const terminal=r=>r.lifecycle.filter(x=>x.event==='fan-host-resume-native-trigger').at(-1)?.details.terminal;
  const sameRequest=r=>{verify(r.requestViews.every(x=>typeof x.keyLow==='string'&&typeof x.keyHigh==='string'&&x.keyLow===((1n<<63n)|BigInt(x.request)).toString()&&x.keyHigh===String(x.deadline)),'full uint64 Request key must survive exact string capture');return r.requestViews.every(x=>x.request===r.requestViews[0].request&&x.deadline===r.requestViews[0].deadline&&x.started===r.requestViews[0].started&&x.keyLow===r.requestViews[0].keyLow&&x.keyHigh===r.requestViews[0].keyHigh);};
@@ -102,7 +158,7 @@ try{
   else {verify(!terminals.includes('recovered')&&r.leaseArms===0&&r.captures.length===1,'missing/mismatched/running/duplicate business cannot borrow global Ready or mint a scope');verify(r.clockAdvancedAfterObservationSleeps===1,'original deadline advanced only after one complete observation decision');}
   verify(r.fixtureClaims===r.captures.length&&r.settlements.length===r.fixtureClaims&&r.settlements.every(x=>x.accepted)&&r.settlements.at(-1).remaining===0,'fixture claims and explicit scope returns remain separate from completion');
  }));
- }else{
+ }else if(!resumeLeaseOnly){
 
  if(!sharedPowerOnly&&!sharedOwnerOnly){
  await attempt('post-normal',()=>test('normal','post-any',r=>{assert.equal(r.ok,true);assert.equal(r.status,200);assert(r.bodyParsed);}));
@@ -150,4 +206,6 @@ try{
  }
 }
 }finally{for(const s of sockets)s.destroy();await new Promise(r=>server.close(r));}
-const result={ok:failures.length===0,selection:requestLifetimeOnly?'request-lifetime-only':sharedPowerOnly?'shared-power-only':sharedOwnerOnly?'shared-owner-only':resumeExistingOnly?'resume-existing-only':'all',checks:rows.length,assertions:actualChecks,expectedCases:requestLifetimeOnly?expectedLifetime:null,actualCases:requestLifetimeOnly?rows.map(x=>x.kind):null,rows,failures,scope:'extracted actual native boundary POST/GET+safe classifier+Suspend+resume owner; actual WinHTTP; fixture identity/credential/log hooks; no FanHost/HC/device/CPU benchmark'};fs.writeFileSync(path.join(root,'results.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({ok:result.ok,checks:result.checks,failures},null,2));process.exitCode=result.ok?0:1;
+const leaseCasesRun=rows.filter(x=>x.kind.startsWith('resume-lease-')).map(x=>x.kind.slice('resume-lease-'.length));
+if(runResumeLease&&(leaseCasesRun.length!==resumeLeaseCases.length||leaseCasesRun.some((name,index)=>name!==resumeLeaseCases[index])))failures.push('Resume lease coverage does not match the case list');
+const result={ok:failures.length===0,selection:resumeLeaseOnly?'resume-lease-only':requestLifetimeOnly?'request-lifetime-only':sharedPowerOnly?'shared-power-only':sharedOwnerOnly?'shared-owner-only':resumeExistingOnly?'resume-existing-only':'all',checks:rows.length,assertions:actualChecks,expectedCases:requestLifetimeOnly?expectedLifetime:null,actualCases:requestLifetimeOnly?rows.map(x=>x.kind):null,resumeLeaseCases:leaseCasesRun,rows,failures,scope:'extracted actual native boundary POST/GET+safe classifier+Suspend+resume owner; actual WinHTTP; fixture identity/credential/log hooks; no FanHost/HC/device/CPU benchmark'};fs.writeFileSync(path.join(root,'results.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({ok:result.ok,checks:result.checks,failures},null,2));process.exitCode=result.ok?0:1;

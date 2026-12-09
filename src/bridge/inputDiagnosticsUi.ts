@@ -4,86 +4,157 @@ import { InputDiagnosticsBus } from './inputDiagnostics';
 import type { InputDiagnosticRecordV1 } from './inputContracts';
 import { compareAndSwapInputSettings, loadSettings } from './settingsRepository';
 import { gyroVirtualCaptureEnabled } from './gyroVirtualFeature';
+import { captureSharedPowerPublicationPermit, isUiPowerReady, onSharedPowerLifecycle } from './powerLifecycleState';
+import { isNativeRuntime } from './ipc';
 
-export const inputDiagnosticsBus = new InputDiagnosticsBus();
+const inputDiagnosticsBus = new InputDiagnosticsBus();
 export const inputDiagnosticsLoggingEnabled = ref(false);
 export const inputDiagnosticsLogCount = ref(0);
 // native 侧真实日志文件（input-capture.jsonl + 旋转旧档）是否存在（驱动「清空/导出」按钮可用性）
 export const inputDiagnosticsLogFiles = ref(false);
 function syncSnapshot(): void { inputDiagnosticsLogCount.value = inputDiagnosticsBus.snapshot().length; }
-async function refreshNativeLogFiles(): Promise<void> {
-  inputDiagnosticsLogFiles.value = await checkInputCaptureFileExists();
-}
+let preferenceRevision = 0;
+let preferenceRead = 0;
 /** 检查 native 输入捕获日志（当前 + 旋转旧档）是否存在。 */
-export async function checkInputCaptureFileExists(): Promise<boolean> {
+async function checkInputCaptureFileExists(current: () => boolean, signal: AbortSignal): Promise<boolean | undefined> {
   try {
     const dir = await app.dataDir();
+    let unknown = false;
     for (const f of ['input-capture.jsonl', 'input-capture.jsonl.prev']) {
-      if (await fs.exists(`${dir}\\${f}`).catch(() => false)) return true;
+      if (!current()) return;
+      const exists = await fs.exists(`${dir}\\${f}`, undefined, signal).catch(() => undefined);
+      if (!current()) return;
+      if (exists === true) return true;
+      if (exists !== false) unknown = true;
     }
+    return unknown ? undefined : false;
   } catch { /* ignore */ }
-  return false;
 }
 
-export async function initializeInputDiagnosticsUi(): Promise<void> {
+export function observeInputDiagnosticsUi() {
+  let scope: string | undefined;
+  let request: AbortController | undefined;
+  let preference: AbortController | undefined;
+  let disposed = false;
+  const refresh = async () => {
+    if (disposed || (isNativeRuntime === true && scope === undefined)) return;
+    request?.abort();
+    const controller = request = new AbortController();
+    const current = () => request === controller && !controller.signal.aborted;
+    try {
+      const exists = await checkInputCaptureFileExists(current, controller.signal);
+      if (current() && exists !== undefined) inputDiagnosticsLogFiles.value = exists;
+    } finally {
+      if (request === controller) request = undefined;
+    }
+  };
+  const refreshReady = () => {
+    void refresh();
+    const controller = preference = new AbortController();
+    void initializeInputDiagnosticsUi(() => !controller.signal.aborted, controller.signal).finally(() => {
+      if (preference === controller) preference = undefined;
+    });
+  };
+  const stop = isNativeRuntime === true ? onSharedPowerLifecycle(power => {
+    const next = isUiPowerReady(power) ? [power.generation, power.suspendSerial,
+      power.observedNotificationSequence, power.admissionRevision].join(':') : undefined;
+    if (next === scope) return;
+    scope = next;
+    request?.abort();
+    preference?.abort();
+    if (scope !== undefined) refreshReady();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true }) : undefined;
+  if (!stop) refreshReady();
+  return { refresh, stop: () => { disposed = true; request?.abort(); preference?.abort(); stop?.(); } };
+}
+
+async function initializeInputDiagnosticsUi(scopeCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
   // 输入日志默认关闭：native 输入采集是否写 input-capture.jsonl 由 feature-assets
   // sidecar 独立门控（诊断管道），UI 开关只反映并控制用户可见的输入诊断总线。
   // 仅在用户显式开启（持久化 inputLoggingEnabled=true）时打开，首次启动不强制开启。
-  inputDiagnosticsBus.setEnabled(false);
-  inputDiagnosticsLoggingEnabled.value = false;
-  syncSnapshot();
-  const capture = await gyroVirtualCaptureEnabled().catch(() => false);
-  if (!capture) return;
+  const read = ++preferenceRead, revision = preferenceRevision;
+  const current = () => scopeCurrent() && read === preferenceRead && revision === preferenceRevision;
   try {
-    const settings = await loadSettings();
-    const userEnabled = settings.input.diagnostics?.inputLoggingEnabled === true;
-    inputDiagnosticsBus.setEnabled(userEnabled);
-    inputDiagnosticsLoggingEnabled.value = userEnabled;
-    syncSnapshot();
-  } catch { /* 读取失败保持默认关闭 */ }
+    const capture = await gyroVirtualCaptureEnabled({ current, signal });
+    if (!current()) return;
+    if (!capture) {
+      inputDiagnosticsLoggingEnabled.value = false;
+      return;
+    }
+    const settings = await loadSettings({ requireReady: isNativeRuntime === true });
+    if (current()) inputDiagnosticsLoggingEnabled.value = settings.input.diagnostics?.inputLoggingEnabled === true;
+  } catch { /* Preserve the last confirmed preference. */ }
 }
-async function saveLoggingEnabled(enabled: boolean): Promise<void> {
+async function saveLoggingEnabled(enabled: boolean, permit: ReturnType<typeof captureSharedPowerPublicationPermit>): Promise<void> {
+  const expired = () => new Error('电源状态已变化，请在唤醒后重新设置输入诊断');
+  const current = () => isNativeRuntime !== true || permit?.current() === true;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const settings = await loadSettings();
-    const result = await compareAndSwapInputSettings(settings.input.revision, { diagnostics: { inputLoggingEnabled: enabled } });
-    if (result.ok) return;
+    if (!current()) throw expired();
+    const settings = await loadSettings({ requireReady: isNativeRuntime === true });
+    if (!current()) throw expired();
+    const result = await compareAndSwapInputSettings(settings.input.revision, { diagnostics: { inputLoggingEnabled: enabled } },
+      current, { powerPublication: isNativeRuntime === true ? permit ?? undefined : undefined });
+    if (result.ok === true) return;
+    if (!current() || result.reason === 'cancelled') throw expired();
+    if (result.reason !== 'revision-conflict') throw new Error('未收到输入日志设置保存确认');
   }
   throw new Error('输入日志设置被并发修改，请重试');
 }
 export async function setInputDiagnosticsLoggingEnabled(enabled: boolean): Promise<void> {
-  await saveLoggingEnabled(enabled);
-  inputDiagnosticsBus.setEnabled(enabled);
+  const permit = captureSharedPowerPublicationPermit();
+  ++preferenceRevision;
+  await saveLoggingEnabled(enabled, permit);
+  ++preferenceRevision;
   inputDiagnosticsLoggingEnabled.value = enabled;
-  syncSnapshot();
+  if (enabled) writeInputDiagnostic(makeUiInputDiagnostic('input-diagnostic-logging-changed', 'set-enabled', 'ok'), permit);
 }
-export async function clearInputDiagnosticLogs(): Promise<void> {
+export async function clearInputDiagnosticLogs(): Promise<boolean> {
+  const permit = captureSharedPowerPublicationPermit();
+  const expired = '电源状态已变化，请在唤醒后重新清理输入诊断';
+  if (!permit) throw new Error(expired);
+  const result = await app.clearInputCaptureLog(permit);
+  if (!result.ok) {
+    if (result.reason === 'power-transition') {
+      const partial = result.files?.some(file => file.state === 'deleted');
+      throw new Error(partial ? `部分文件已删除；${expired}` : expired);
+    }
+    const detail = result.files?.filter(file => file.state === 'error').map(file => `${file.name}: ${file.error}`).join('; ');
+    throw new Error(detail || result.reason || '未收到清理确认');
+  }
+  // A confirmed disk cleanup must not clear the UI records of the next publication.
+  if (!permit.current()) return false;
   inputDiagnosticsBus.clear();
   syncSnapshot();
-  try {
-    const dir = await app.dataDir();
-    for (const f of ['input-capture.jsonl', 'input-capture.jsonl.prev']) {
-      const p = `${dir}\\${f}`;
-      if (await fs.exists(p).catch(() => false)) await fs.remove(p).catch(() => false);
-    }
-  } catch { /* 磁盘清理失败不阻塞 */ }
-  await refreshNativeLogFiles();
+  return true;
 }
 /** 导出 native 真实捕获文件（存在时）；否则退回内存总线快照。 */
 export async function exportInputDiagnosticLogs(): Promise<string> {
+  const permit = captureSharedPowerPublicationPermit();
+  const expired = () => new Error('电源状态已变化，请在唤醒后重新导出输入诊断');
+  if (!permit) throw expired();
+  const result = await app.exportInputCaptureLog(permit);
+  if (result.ok && result.path) return result.path;
+  if (!permit.current() || result.reason === 'power-transition') throw expired();
+  if (result.reason !== 'empty-or-missing') throw new Error('输入捕获文件导出未获确认');
   const root = await paths.desktop();
+  if (!permit.current()) throw expired();
   const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
-  try {
-    const result = await app.exportInputCaptureLog();
-    if (result.ok && result.path) return result.path;
-  } catch { /* fallback below */ }
   const path = `${root}\\input-diagnostics-${stamp}.json`;
-  await fs.writeTextFileAtomic(path, JSON.stringify(inputDiagnosticsBus.exportSnapshot(), null, 2));
+  await fs.writeTextFileAtomic(path, JSON.stringify(inputDiagnosticsBus.exportSnapshot(), null, 2), undefined,
+    { ...permit.wire, requireExactPowerPublication: true });
   return path;
 }
-export function writeInputDiagnostic(record: InputDiagnosticRecordV1): boolean {
-  const accepted = inputDiagnosticsBus.append(record);
-  syncSnapshot();
-  return accepted;
+function writeInputDiagnostic(record: InputDiagnosticRecordV1, permit: ReturnType<typeof captureSharedPowerPublicationPermit>): boolean {
+  // No background producer: check the shared permit at the actual append.
+  if (!inputDiagnosticsLoggingEnabled.value || (isNativeRuntime === true && !permit?.current())) return false;
+  inputDiagnosticsBus.setEnabled(true);
+  try {
+    const accepted = inputDiagnosticsBus.append(record);
+    syncSnapshot();
+    return accepted;
+  } finally {
+    inputDiagnosticsBus.setEnabled(false);
+  }
 }
 export function makeUiInputDiagnostic(
   eventName: string,

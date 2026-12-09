@@ -501,8 +501,21 @@ class Worker {
   uint64_t bytes_ = 0, taskBudget_ = automaticAttemptMs;
   TimeoutStage timeoutStage_ = TimeoutStage::unreported;
   std::string lastPhase_;
-  void check(bool force=false) {
+  void requireSharedPower() const {
     if(!sharedPower_||!sharedPower_->current())throw std::runtime_error(sleeppower::task::paused);
+  }
+  // Keep one original permit through the Store/Queue commit seams; the
+  // canonical pause is not a transfer failure and must not spend retry debt.
+  std::function<bool()> commitPower() const {
+    return [this]{requireSharedPower();return true;};
+  }
+  void recordResult(const std::string& key,bool ok,const std::string& reason={},int64_t retryAt=0,
+      const std::string& identityStamp={},const Json& shortcutObservation=Json{},
+      const Json& identityObservation=Json{},TimeoutStage timeoutStage=TimeoutStage::unreported) {
+    queue_.result(token_,key,ok,reason,retryAt,identityStamp,shortcutObservation,identityObservation,timeoutStage,nullptr,commitPower());
+  }
+  void check(bool force=false) {
+    requireSharedPower();
     if(taskSessionDeadline_&&now()>=taskSessionDeadline_)throw std::runtime_error("media-task-timeout");
     const auto tick=GetTickCount64();
     if(context_->cancelled.load()||WaitForSingleObject(parent_,0)!=WAIT_TIMEOUT) throw std::runtime_error("media-download-cancelled");
@@ -560,7 +573,11 @@ class Worker {
           !WinHttpSetOption(reply->request->value,WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,&responseTimeout,sizeof responseTimeout)) throw std::runtime_error("media-network-timeouts-unavailable");
       if(!WinHttpSetOption(reply->request->value,WINHTTP_OPTION_REDIRECT_POLICY,&redirect,sizeof redirect)) throw std::runtime_error("media-redirect-policy-failed");
       if(!headers.empty()&&!WinHttpAddRequestHeaders(reply->request->value,headers.c_str(),DWORD(-1),WINHTTP_ADDREQ_FLAG_ADD|WINHTTP_ADDREQ_FLAG_REPLACE)) throw std::runtime_error("media-network-headers-failed");
-      if(!WinHttpSendRequest(reply->request->value,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)||!WinHttpReceiveResponse(reply->request->value,nullptr)) throw std::runtime_error("media-network-request-failed-"+std::to_string(GetLastError()));
+      requireSharedPower();
+      if(!WinHttpSendRequest(reply->request->value,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)) throw std::runtime_error("media-network-request-failed-"+std::to_string(GetLastError()));
+      requireSharedPower();
+      if(!WinHttpReceiveResponse(reply->request->value,nullptr)) throw std::runtime_error("media-network-request-failed-"+std::to_string(GetLastError()));
+      requireSharedPower();
       DWORD size=sizeof reply->status;
       if(!WinHttpQueryHeaders(reply->request->value,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&reply->status,&size,WINHTTP_NO_HEADER_INDEX)) throw std::runtime_error("media-http-response-invalid");
       if(reply->status>=300&&reply->status<400) {
@@ -823,13 +840,14 @@ class Worker {
         // Inventory must not observe our new asset revision as a new request
         // before the same owned queue claim records that publication.
         Lock publication(queue_.root());
-        published=Store(queue_.root()).publish(lease,source,false);
+        published=Store(queue_.root()).publish(lease,source,false,commitPower());
+        // This is an exact receipt for a durable Store commit, not new work.
         queue_.advancePublishedBinding(token_,key_,lease,published);
       }
       clearAssembly();for(const auto &part:parts) discard(part);return published;
     } catch(const std::exception &e) {
       const std::string reason=e.what();
-      if(powerPolicy::blocked()||reason=="media-download-power-paused")throw; // Retain parts/assembly for AC recovery.
+      if(powerPolicy::blocked()||reason=="media-download-power-paused"||reason==sleeppower::task::paused)throw; // Retain parts/assembly for AC recovery.
       clearAssembly();
       // A local HLS segment read failure belongs to the shared storage backoff.
       if(reason=="media-write-failed"||reason=="media-publish-failed"||reason=="media-resume-cache-unreadable"||reason=="media-storage-unavailable")throw std::runtime_error("media-storage-unavailable");
@@ -880,7 +898,7 @@ class Worker {
     };
     Json lease;
     stage("checking-owner");
-    {Lock guard(queue_.root());if(!authorize())return false;lease=store.begin(request);}
+    {Lock guard(queue_.root());if(!authorize())return false;lease=store.begin(request,{},commitPower());}
     stage("slot-not-acquired");
     if(!lease.value("acquired",false)){
       const auto leaseUntil=lease.value("leaseUntil",int64_t{0});
@@ -911,18 +929,24 @@ class Worker {
       if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&jobLimits,sizeof jobLimits))
         throw std::runtime_error("media-console-download-launch-failed");
       STARTUPINFOW startup{sizeof startup};PROCESS_INFORMATION child{};
+      requireSharedPower();
       if(!ymcc::processEfficiency::createProcess(helper.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED|IDLE_PRIORITY_CLASS,
           nullptr,helper.parent_path().c_str(),&startup,&child))throw std::runtime_error("media-console-download-launch-failed");
       struct Child { PROCESS_INFORMATION p;
         ~Child(){if(WaitForSingleObject(p.hProcess,0)==WAIT_TIMEOUT){TerminateProcess(p.hProcess,16);WaitForSingleObject(p.hProcess,2000);}CloseHandle(p.hThread);CloseHandle(p.hProcess);}
       } owner{child};
-      if(!AssignProcessToJobObject(job,child.hProcess)||ResumeThread(child.hThread)==DWORD(-1))
-        throw std::runtime_error("media-console-download-launch-failed");
+      if(!AssignProcessToJobObject(job,child.hProcess))throw std::runtime_error("media-console-download-launch-failed");
+      requireSharedPower();
+      if(ResumeThread(child.hThread)==DWORD(-1))throw std::runtime_error("media-console-download-launch-failed");
       timeoutStage_=TimeoutStage::transfer;
       stage("transferring");
       for(;;){
         progress("downloading",0,offer->bytes,true);
-        const auto wait=WaitForSingleObject(child.hProcess,1000);
+        const HANDLE waitOwned[]{sharedPower_->event(),child.hProcess};
+        auto wait=waitOwned[0]?WaitForMultipleObjects(2,waitOwned,FALSE,1000):WaitForSingleObject(child.hProcess,1000);
+        requireSharedPower();
+        if(waitOwned[0]&&wait==WAIT_OBJECT_0)throw std::runtime_error(sleeppower::task::paused);
+        if(waitOwned[0]&&wait==WAIT_OBJECT_0+1)wait=WAIT_OBJECT_0;
         if(wait==WAIT_OBJECT_0)break;
         if(wait!=WAIT_TIMEOUT)throw std::runtime_error("media-console-download-failed");
         if(!local&&identity_.source&&!identity_.source->current())throw std::runtime_error("media-steam-facts-unavailable");
@@ -946,7 +970,7 @@ class Worker {
       if(!authorize()){store.cancel(lease);return false;}
       stage("publishing");
       lease["slot"]="dynamic";lease["consoleAutomatic"]=true;
-      lease=store.publish(lease,staged,false);store.finish(lease);
+      lease=store.publish(lease,staged,false,commitPower());store.finish(lease,commitPower());
       stage("installed");
       return true;
     }catch(...){try{store.cancel(lease);}catch(...){}throw;}
@@ -960,13 +984,13 @@ class Worker {
     const auto manualRequest=queue_.workerManualRequest(token_,stringField(target,"key"));
     Json lease=Json::object();bool acquired=false,staticUnavailable=false,videoUnavailable=false;
     try {
-    lease = store.begin(requestTarget,manualRequest);acquired=lease.value("acquired",false);
+    lease = store.begin(requestTarget,manualRequest,commitPower());acquired=lease.value("acquired",false);
     if (!acquired) {
       const auto resolved = store.resolve(target);
       if (complete(resolved, now()) || resolved.value("deleted", false))
-        queue_.result(token_, target["key"], true);
+        recordResult( target["key"], true);
       else
-        queue_.result(token_, target["key"], false, "cache-owned-or-deferred",
+        recordResult( target["key"], false, "cache-owned-or-deferred",
                       (std::max)(lease.value("retryAt", int64_t{0}),
                                  lease.value("leaseUntil", int64_t{0})));
       return;
@@ -984,19 +1008,19 @@ class Worker {
       auto data = entry.value("data", Json::object());
       if(entry.contains("success")&&entry["success"].is_boolean()&&!entry["success"].get<bool>()){
         if(dynamicNeeded&&pendingMediaRefresh(lease,"dynamic")&&!lease.value("selectedVideo",Json::object()).empty())throw std::runtime_error("media-video-selection-expired");
-        lease["videoUnavailable"]=dynamicNeeded;lease["staticUnavailable"]=staticNeeded;store.finish(lease);queue_.result(token_,target["key"],true,"store-unavailable");return;
+        lease["videoUnavailable"]=dynamicNeeded;lease["staticUnavailable"]=staticNeeded;store.finish(lease,commitPower());recordResult(target["key"],true,"store-unavailable");return;
       }
       if(!entry.value("success",false)||data.value("steam_appid",int64_t{0})!=appId)throw std::runtime_error("media-identity-unconfirmed");
       const auto appType=data.value("type",std::string{});
       if(appType!="game"&&appType!="demo"){
         if(dynamicNeeded&&pendingMediaRefresh(lease,"dynamic")&&!lease.value("selectedVideo",Json::object()).empty())throw std::runtime_error("media-video-selection-expired");
-        lease["videoUnavailable"]=dynamicNeeded;lease["staticUnavailable"]=staticNeeded;store.finish(lease);queue_.result(token_,target["key"],true,"not-game-or-no-video");return;
+        lease["videoUnavailable"]=dynamicNeeded;lease["staticUnavailable"]=staticNeeded;store.finish(lease,commitPower());recordResult(target["key"],true,"not-game-or-no-video");return;
       }
       lease["name"] = data.value("name", target.value("name", std::string{}));
       if(target.value("catalogSource",std::string{})=="popular")queue_.update(token_,[&](Json &j){
         const auto key=target.value("key",std::string{});if(j["jobs"].contains(key))j["jobs"][key]["name"]=lease["name"];
         if(j["active"].contains(key))j["active"][key]["name"]=lease["name"];
-      });
+      },commitPower());
       // A video-only metadata/page failure must not withhold a valid poster.
       // Each slot uses only its requested metadata; publication still carries
       // the original lease and queue transaction before later failures settle.
@@ -1083,11 +1107,15 @@ class Worker {
       if(!staticFailure.empty())throw std::runtime_error(staticFailure);
       lease["videoUnavailable"] = videoUnavailable;
       lease["staticUnavailable"] = staticUnavailable;
-      store.finish(lease);
-      queue_.result(token_, target["key"], true,
+      store.finish(lease,commitPower());
+      recordResult( target["key"], true,
                     dynamicNeeded && videos.empty() ? "no-dynamic-video" : "");
     } catch (const std::exception &e) {
       auto reason = std::string(e.what());
+      if(!sharedPower_||!sharedPower_->current()){
+        if(acquired)store.cancel(lease);
+        throw std::runtime_error(sleeppower::task::paused);
+      }
       if(reason=="media-write-failed"||reason=="media-publish-failed"||reason=="media-index-unreadable")reason="media-storage-unavailable";
       if (reason == "media-download-cancelled" ||
           reason == "media-download-power-paused"||reason=="wallpaper-on-battery"||
@@ -1099,8 +1127,8 @@ class Worker {
       // claimed game. It must enter the original retry budget, not abort all
       // lanes and restart the whole worker with unchanged attempts.
       Json failed=Json::object();
-      if(acquired){lease["videoUnavailable"]=videoUnavailable;lease["staticUnavailable"]=staticUnavailable;lease["reason"]=reason;try{failed=store.fail(lease);}catch(const std::exception& failure){const std::string detail=failure.what();if(detail=="media-write-failed"||detail=="media-publish-failed"||detail=="media-index-unreadable")reason="media-storage-unavailable";else throw;}}
-      queue_.result(token_, target["key"], false, reason,
+      if(acquired){lease["videoUnavailable"]=videoUnavailable;lease["staticUnavailable"]=staticUnavailable;lease["reason"]=reason;try{failed=store.fail(lease,commitPower());}catch(const std::exception& failure){const std::string detail=failure.what();if(detail==sleeppower::task::paused){store.cancel(lease);throw;}if(detail=="media-write-failed"||detail=="media-publish-failed"||detail=="media-index-unreadable")reason="media-storage-unavailable";else throw;}}
+      recordResult( target["key"], false, reason,
                     failed.value("retryAt", int64_t{0}), {}, {}, {}, timeoutStage_);
       if(reason.find("media-disk-")==0||reason.find("media-cache-")==0||
           reason.find("media-staging-")==0||reason=="media-storage-unavailable") {
@@ -1146,7 +1174,7 @@ public:
       queue_.update(token_, [](Json &j) {
         j["workerPid"] = GetCurrentProcessId();
         j["workerBirth"] = processBirthToken(GetCurrentProcessId());
-      });
+      },commitPower());
       const auto admission=queue_.snapshot();
       const bool parallelOwner=admission.value("ownerProtocol",0)>=2&&admission.value("ownerProtocolSession",std::string{})==token_;
       auto parallel=parallelOwner?permittedDownloadLanes(admission,token_):1;
@@ -1157,7 +1185,7 @@ public:
         const auto spare=space.available>capacity::diskReserveBytes?space.available-capacity::diskReserveBytes:0;
         parallel=(std::min)(parallel,int((std::max)(uint64_t{1},spare/(2*capacity::maxAssetBytes))));
       }
-      queue_.update(token_,[&](Json &j){j["parallelSlots"]=parallel;});
+      queue_.update(token_,[&](Json &j){j["parallelSlots"]=parallel;},commitPower());
       std::vector<std::thread> lanes;
       struct JoinLanes {
         std::vector<std::thread> &lanes;std::shared_ptr<WorkerContext> context;
@@ -1172,7 +1200,7 @@ public:
           for (;;) {
             if(GetTickCount64()-lane.started_>=limits_.session) break;
             lane.check();uint64_t observed;{std::lock_guard lock(context_->waitGate);observed=context_->revision;}
-            auto target=queue_.claim(token_);if(target.is_null()){
+            auto target=queue_.claim(token_,lane.commitPower());if(target.is_null()){
               const auto state=queue_.snapshot();if(state.value("activeCount",size_t{0})==0){const auto due=state.value("nextDueAt",int64_t{-1});if(state.value("remaining",size_t{0})>0&&due>=0&&due<=now())continue;break;}
               std::unique_lock lock(context_->waitGate);context_->changed.wait(lock,[&]{return context_->cancelled.load()||context_->revision!=observed;});continue;
             }
@@ -1193,29 +1221,31 @@ public:
                     return true;
                   };
                 }
+                ports.commitCurrent=lane.commitPower();
+                ports.powerRevoked=lane.sharedPower_->event();
                 identifyShortcut(queue_.root(),target,ports,[&]{lane.progress("identifying",0,0,true);},fresh);lane.check();
                 ports.requireCurrent(target,queue_.root());
-                if(!queue_.promoteIdentity(token_,target))throw std::runtime_error("media-identity-unconfirmed");
-              }catch(const ShortcutMembershipRejected& error){queue_.result(token_,lane.key_,false,error.what(),0,identityStamp,error.observation);}
+                if(!queue_.promoteIdentity(token_,target,lane.commitPower()))throw std::runtime_error("media-identity-unconfirmed");
+              }catch(const ShortcutMembershipRejected& error){lane.recordResult(lane.key_,false,error.what(),0,identityStamp,error.observation);}
               catch(const IdentityLookupRejected& error){
                 auto observation=error.observation;
                 try{
                   int64_t deferredUntil=0;
                   const bool installed=lane.prepareConsoleFallback(target,observation,deferredUntil);
-                  queue_.result(token_,lane.key_,installed,installed?"console-video-installed":deferredUntil>now()?"cache-owned-or-deferred":error.what(),deferredUntil,identityStamp,Json{},observation);
-                }catch(const ShortcutMembershipRejected& refused){queue_.result(token_,lane.key_,false,refused.what(),0,identityStamp,refused.observation,observation);}
+                  lane.recordResult(lane.key_,installed,installed?"console-video-installed":deferredUntil>now()?"cache-owned-or-deferred":error.what(),deferredUntil,identityStamp,Json{},observation);
+                }catch(const ShortcutMembershipRejected& refused){lane.recordResult(lane.key_,false,refused.what(),0,identityStamp,refused.observation,observation);}
                 catch(const std::exception& failed){
                   const std::string reason=failed.what();
                   if(reason.find("cancelled")!=std::string::npos||reason.find("power-paused")!=std::string::npos||reason=="wallpaper-on-battery"||reason=="wallpaper-power-unknown"||reason=="media-stale-wallpaper-power"||reason==sleeppower::task::paused)throw;
-                  queue_.result(token_,lane.key_,false,reason,0,identityStamp,Json{},observation,lane.timeoutStage_);
+                  lane.recordResult(lane.key_,false,reason,0,identityStamp,Json{},observation,lane.timeoutStage_);
                 }
               }
               catch(const std::exception& error){const std::string reason=error.what();if(reason.find("cancelled")!=std::string::npos||reason.find("power-paused")!=std::string::npos||reason=="wallpaper-on-battery"||reason=="wallpaper-power-unknown"||reason=="media-stale-wallpaper-power"||reason==sleeppower::task::paused)throw;if(reason=="media-identity-helper-unavailable"||reason=="media-identity-target-unavailable")identityStamp=reason;
-                queue_.result(token_,lane.key_,false,reason,0,identityStamp);}
+                lane.recordResult(lane.key_,false,reason,0,identityStamp);}
             } else {
               try{if(stringField(target,"catalogSource")=="steam-shortcut"&&!queue_.currentManualVideoSelection(token_,target))identity_.requireCurrent(target);lane.prepare(target);}
-              catch(const ShortcutMembershipRejected& error){queue_.result(token_,lane.key_,false,error.what(),0,{},error.observation);}
-              catch(const std::exception& error){const std::string reason=error.what();if(reason!="media-storage-unavailable"&&reason!="media-steam-facts-unavailable")throw;queue_.result(token_,lane.key_,false,reason);}
+              catch(const ShortcutMembershipRejected& error){lane.recordResult(lane.key_,false,error.what(),0,{},error.observation);}
+              catch(const std::exception& error){const std::string reason=error.what();if(reason!="media-storage-unavailable"&&reason!="media-steam-facts-unavailable")throw;lane.recordResult(lane.key_,false,reason);}
             }
             // A continuation can expire before this worker's own session.
             lane.taskStarted_=0;lane.taskSessionDeadline_=deadline;context_->wakeLanes();
@@ -1235,7 +1265,7 @@ public:
       queue_.end(token_,completed?"completed":"deferred",{},false,sharedPower_->event());
       return 0;
     } catch (const std::exception &e) {
-      const auto reason = std::string(e.what());
+      const auto reason = sharedPower_&&!sharedPower_->current()?std::string(sleeppower::task::paused):std::string(e.what());
       const bool sharedPaused=reason==sleeppower::task::paused;
       const bool powerPaused=reason=="media-download-power-paused"||reason=="wallpaper-on-battery"||reason=="wallpaper-power-unknown"||reason=="media-stale-wallpaper-power";
       try{queue_.end(token_, (powerPaused||sharedPaused)?"paused":"deferred",powerPaused?"download-paused":reason,reason=="media-stale-wallpaper-power");}catch(...){return 14;}

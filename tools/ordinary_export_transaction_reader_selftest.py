@@ -1,8 +1,9 @@
 """Offline ordinary-export operation associations;never run the product."""
 from pathlib import Path
-import copy,json,sys,tempfile,unittest,warnings,zipfile
+import copy,json,sys,unittest,warnings,zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import log_lane_audit as a
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 class OrdinaryExportTransactionTests(unittest.TestCase):
  def test_explicit_quick_skip_and_conflicts(self):
   v=self.availability(); q=dict(schema='ymcc.sleep-export-diagnostics.v1',status='NOT_COLLECTED',reason='skipped-by-request',reportAvailable=False,queryAttempts=0)
@@ -131,7 +132,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   row=self.terminal();row.update(terminalStage='body-exception-after-archive',bodyReturned=False,ok=True);r=self.view([row])['terminal']['terminal'];self.assertEqual(r['terminalStageState'],'coherent-reported-stage');self.assertTrue(r['reported']['ok']);self.assertFalse(r['reported']['bodyReturned'])
  def test_real_archive_audit_integration(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
-  with tempfile.TemporaryDirectory(prefix='ymcc-export-operation-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-operation-') as d:
    p=Path(d)/'example.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('log-export-availability.json',json.dumps(self.availability()));z.writestr('native-lifecycle.log.1',json.dumps(self.terminal())+'\n')
    r=a.audit_zip(p,a.source_policy(source))
@@ -140,7 +141,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
   current=self.availability();current['exportOperation'].update(id='7012-10458843-2',ordinal='2',startedTickMs='10458843')
   prior=self.terminal();terminal=dict(prior,exportOperation=current['exportOperation'],ok=False)
-  with tempfile.TemporaryDirectory(prefix='ymcc-export-two-operations-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-two-operations-') as d:
    p=Path(d)/'example.zip'
    with zipfile.ZipFile(p,'w') as z:
     z.writestr('log-export-availability.json',json.dumps(current));z.writestr('native-lifecycle.log.1',json.dumps(prior)+'\n');z.writestr('native-lifecycle.log',json.dumps(terminal)+'\n')
@@ -517,7 +518,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
  def test_duplicate_availability_refused_in_full_archive(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
   carrying,_=self.carrying_availability()
-  with tempfile.TemporaryDirectory(prefix='ymcc-export-duplicate-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-duplicate-') as d:
    p=Path(d)/'example.zip'
    with warnings.catch_warnings():
     warnings.simplefilter('ignore',UserWarning)
@@ -529,7 +530,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
  def cross_view(self, batches, *, capacity=None, manifests=None, basenames=None, snapshots=None):
   collector=a.CrossArchiveExportTerminals()
   if capacity is not None:collector.MAX_OPERATIONS=capacity
-  with tempfile.TemporaryDirectory(prefix='ymcc-export-cross-archive-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-cross-archive-') as d:
    audits=[]
    for i,(availability,rows) in enumerate(batches):
     p=Path(d)/(basenames[i] if basenames else f'{i}.zip')
@@ -621,7 +622,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   current=self.cooldown_availability(); original=self.terminal(); intermediate=copy.deepcopy(original)
   intermediate['exportOperation'].update(id='7012-10286843-2',ordinal='2',startedTickMs='10286843')
   intermediate['phaseElapsedMs']['windowsSystemPowerReport']=0
-  with tempfile.TemporaryDirectory(prefix='ymcc-export-cooldown-origin-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-cooldown-origin-') as d:
    p=Path(d)/'example.zip'
    with zipfile.ZipFile(p,'w') as z:
     z.writestr('log-export-availability.json',json.dumps(current))
@@ -965,12 +966,13 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   result=bound(availability)
   self.assertEqual((result['lowerBoundMs'],result['windowsReportJoin']['elapsedMs'],
                     result['windowsReportJoin']['otherCompletedWallMs']),(11703,9797,1906))
-  result=bound(dict(available,windowsSleepScheduling=dict(scheduling,joinMs=0)))
+  result=bound(dict(available,windowsSleepScheduling=dict(scheduling,reportAdapterMs=203,joinMs=0)))
   self.assertEqual((result['windowsReportJoin']['elapsedMs'],result['windowsReportJoin']['otherCompletedWallMs']),
                    (0,11703))
   legacy,_=self.checkpoint_wall_fixture(legacy=True)
   inline=dict(scheduling,mode='inline-launch-fallback',reportAdapterMs=9000,overlapMs=0,joinMs=2)
   for rejected in (available,dict(available,windowsSleepScheduling=inline),
+                   dict(available,windowsSleepScheduling=dict(scheduling,joinMs=0)),
                    dict(available,windowsSleepScheduling=dict(scheduling,joinMs=10000)),
                    dict(legacy,windowsSleepScheduling=scheduling)):
    result=bound(rejected)

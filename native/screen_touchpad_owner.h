@@ -86,14 +86,27 @@ inline bool consumeOwnerRebind(UINT_PTR epoch) {
     refresh(true);return lifecycleCurrent();
 }
 inline void ownerSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1& power) {
-    if(!initialized||inputTeardown||!onOwnerThread(owner.load()))return;
+    const auto window=owner.load();
+    const auto ownerCurrent=[&]{return initialized&&!inputTeardown&&owner.load()==window;};
+    if(!ownerCurrent()||!onOwnerThread(window))return;
     const bool known=power.size==sizeof(power)&&power.version==1&&power.generation&&(power.flags&ymcc::sleeppower::kKnown);
+    const bool admitted=known&&ymcc::sleeppower::powerAdmitted(power);
+    const auto readyCurrent=[&]{
+        return ownerCurrent()&&ownerPowerCurrent&&ownerPowerCurrent(power)&&
+            (ownerResumeLocallyBlocked()||sharedInputAllowed());
+    };
+    // A later Ready may already be readable when this delivery runs. It
+    // cannot authorize this receipt to retire sources or consume withdrawal.
+    if(admitted&&!readyCurrent())return;
     const bool newer=known&&ownerPowerObserved&&power.suspendSerial>ownerProjectedSuspendSerial;
     if(known){ownerPowerObserved=true;ownerProjectedSuspendSerial=std::max(ownerProjectedSuspendSerial,power.suspendSerial);}
     // The shared publisher may coalesce NonReady and Ready into one delivery.
     // Its suspend serial still proves that our old sources must be retired.
-    if(newer&&!ownerPowerWithdrawn){ownerPowerWithdrawn=true;ownerOnSuspend();}
-    const bool admitted=known&&ymcc::sleeppower::powerAdmitted(power);
+    if(newer&&!ownerPowerWithdrawn){
+        ownerPowerWithdrawn=true;ownerOnSuspend();
+        // Releasing input can dispatch another transition.
+        if(admitted&&!readyCurrent())return;
+    }
     if(!admitted){
         if(!ownerPowerWithdrawn){
             const auto& r=ownerResumeRecovery;
@@ -103,18 +116,15 @@ inline void ownerSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1& power
         return;
     }
     const bool localBlock=ownerResumeLocallyBlocked();
-    // A local lease cannot discard a committed wake. Require the exact power
-    // scope while that lease masks sharedInputAllowed().
-    if(localBlock?(!ownerPowerCurrent||!ownerPowerCurrent(power)):!sharedInputAllowed())return;
     const bool resume=ownerPowerWithdrawn;
     ownerPowerWithdrawn=false;const auto epoch=ownerLifecycleEpoch;
     // The timer can observe closed admission even when NonReady delivery was coalesced.
     if(ownerDisplayReflowInterrupted&&!localBlock){
         queueOwnerDisplayRefresh(true,true);
-        if(epoch!=ownerLifecycleEpoch||ownerPowerWithdrawn||!initialized||inputTeardown)return;
+        if(epoch!=ownerLifecycleEpoch||ownerPowerWithdrawn||!ownerCurrent())return;
         // Synchronous Ready fallback can lose admission before the next
         // projection. Do not consume the wake or start its verifier yet.
-        if(!sharedInputAllowed()&&(!ownerResumeLocallyBlocked()||!ownerPowerCurrent||!ownerPowerCurrent(power))){ownerPowerWithdrawn=resume;return;}
+        if(!readyCurrent()){ownerPowerWithdrawn=resume;return;}
     }
     // The committed verifier takes ownership here; a queued rebind would be
     // stale by the time its private window message reached the owner.
@@ -129,7 +139,7 @@ inline void ownerSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1& power
             if(!ownerResumeBindingCurrent())cancelOwnerResumeRecovery("context-changed");
         }
     }
-    if(ownerResumeRecovery.observed)ownerResumeReady(power.generation);
+    if(ownerResumeRecovery.observed)ownerResumeReady(power.generation,&power);
 }
 inline void quiesceForOwner(){
     retireOwnerExport();

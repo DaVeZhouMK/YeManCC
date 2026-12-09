@@ -4,12 +4,14 @@ sleep event is manipulated. Outputs must stay in Build/Validation.
 """
 from pathlib import Path
 import argparse
+import os
 import re
 import subprocess
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/SleepGameIsolation-20260930'))
 parser.add_argument('--sleep-focus-only', action='store_true', help='Exclude the separate WebView summon lane')
+parser.add_argument('--offline-model-only', action='store_true', help='Run only the deterministic model with YMCC_OFFLINE_CL')
 args = parser.parse_args()
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -63,7 +65,7 @@ static DWORD windowPid=42;
 static bool exited=false, openFails=false, responds=true, manualMarker=false, sleepMarker=false;
 static bool quickMainVisible=false;
 static bool inWorker=false, queueAccepts=true, postsSucceed=true, queueThrows=false, timersSucceed=true, logThrows=false;
-static int probes=0, activations=0, timers=0, closes=0, posts=0;
+static int probes=0, activations=0, raises=0, timers=0, closes=0, posts=0;
 static std::function<void()> onFindWindow, onProbe, onPos;
 static std::deque<std::function<void()>> jobs;
 static std::vector<json> logs;
@@ -81,7 +83,7 @@ static LRESULT fakeProbe(HWND,UINT msg,WPARAM,LPARAM,UINT flags,UINT timeout,PDW
 static BOOL fakeVisible(HWND hwnd){return hwnd!=(HWND)3||quickMainVisible;}
 static BOOL fakeIconic(HWND){return FALSE;}
 static BOOL fakeShow(HWND,int){assert(inWorker);return TRUE;}
-static BOOL fakePos(HWND,HWND,int,int,int,int,UINT flags){assert(inWorker&&(flags&SWP_ASYNCWINDOWPOS));if(onPos)onPos();return TRUE;}
+static BOOL fakePos(HWND,HWND,int,int,int,int,UINT flags){assert(inWorker&&(flags&SWP_ASYNCWINDOWPOS));++raises;if(onPos)onPos();return TRUE;}
 static HWND fakeForegroundWindow=nullptr;
 static BOOL fakeForeground(HWND h){assert(inWorker||h==(HWND)3);++activations;fakeForegroundWindow=h;return TRUE;}
 static HWND fakeGetForeground(){return fakeForegroundWindow;}
@@ -164,6 +166,23 @@ template<class...T>static void traceLog(const char*,T...){}
 #define RESUME_GAME_FOCUS_TIMER_ID 0xA211
 #define WM_SG_RESUME_GAME_FOCUS (WM_USER+18)
 static bool poolSubmit(std::function<void()> job){if(queueThrows)throw std::runtime_error("fixture queue allocation");if(!queueAccepts)return false;jobs.push_back(std::move(job));return true;}
+static bool win5=false, desktopMouseClaimCurrent=true;
+static std::atomic<int> g_mousePolicyMode{1};
+struct NativeDesktopMouseRequest {
+ static constexpr int kOutputClaimed=2;
+ int mode=1;
+ std::uint64_t power=1;
+ std::atomic<int> input{kOutputClaimed};
+};
+static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
+static bool nativeDesktopMouseSupported() noexcept {return win5;}
+static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&) noexcept {return desktopMouseClaimCurrent;}
+static void publishMouseRequest(int input=2,std::uint64_t power=1,int mode=1,bool refreshed=true){
+ auto request=std::make_shared<NativeDesktopMouseRequest>();
+ request->input=input;request->power=power;request->mode=mode;
+ g_nativeDesktopMouseRequest=request;
+ if(refreshed)g_nativeDesktopMouseRefreshed=request;
+}
 """
 begin=source.index('static std::mutex g_resumeFocusMailboxMx;')
 end=source.index('static bool captureResumeFocusPower(',begin)
@@ -171,7 +190,8 @@ globals=source[begin:end]
 names=['focusPidIsManuallyPaused','focusGameControlBlocked','captureResumeFocusPower','focusResumeGate','focusResumeLog',
        'focusTargetHasPauseMarker','focusResumeTargetPaused','focusResumePost','focusResumeBeforeProbe','focusResumeGameWorker',
        'focusResumeRetryOnUiThread','focusResumeFocusTimerTickOnUiThread',
-       'focusResumedGameOnUiThread','focusResumeContinueOnWindowMessage','focusQueueResumedGame','focusSingleResumedGame','wakeFocusNudgeRunOnUiThread']
+       'focusResumedGameOnUiThread','focusResumeContinueOnWindowMessage','focusQueueResumedGame','focusSingleResumedGame',
+       'desktopMouseBlocksWakeFocusNudge','wakeFocusNudgeRunOnUiThread']
 constants='\n'.join(next(line for line in source.splitlines() if line.startswith(prefix)) for prefix in (
     'static constexpr UINT WM_FAN_KERNEL_POWER_FACT ', 'static constexpr UINT kSharedPowerStateMessage='))
 wndproc=function('WndProc')
@@ -180,7 +200,8 @@ assert message_route, 'ordinary WndProc must route deferred focus delivery'
 summon_body=function('nativeYmccShortcutSummon')
 paused_gate=re.search(r'const FocusTargetSnapshot empty\{\};\s*const auto& target = [^;]+;',summon_body)
 assert paused_gate, 'summon must select a safe target before binding'
-assert paused_gate.end() < summon_body.index('g_pendingSummonTarget = target;') < summon_body.index('gameOverlayTryBegin(target,maximizeWindow,rogFse)')
+overlay_call=re.search(r'\bgameOverlayTryBegin\(target,maximizeWindow,rogFse[,)]',summon_body)
+assert overlay_call and paused_gate.end() < summon_body.index('g_pendingSummonTarget = target;') < overlay_call.start()
 assert 'queueSummonGameRegistration(captured,' not in summon_body, 'registration cannot bypass the selected target'
 summon_gate='static FocusTargetSnapshot fixtureSummonTarget(const FocusTargetSnapshot& captured){'+paused_gate.group(0)+'return target;}\n'
 checks=r"""
@@ -188,13 +209,15 @@ static int passed=0;
 static void pass(const char* s){++passed;std::cout<<"PASS "<<s<<"\n";}
 static void reset(){
  now=10000;created=123;windowPid=42;exited=openFails=manualMarker=sleepMarker=inWorker=false;
- responds=queueAccepts=postsSucceed=timersSucceed=true;queueThrows=logThrows=false;probes=activations=timers=closes=posts=0;onFindWindow={};onProbe={};onPos={};jobs.clear();logs.clear();
+ responds=queueAccepts=postsSucceed=timersSucceed=true;queueThrows=logThrows=false;probes=activations=raises=timers=closes=posts=0;onFindWindow={};onProbe={};onPos={};jobs.clear();logs.clear();
  gameWindow=(HWND)2;g_hwnd=(HWND)3;g_webviewReady=selfForeground=true;g_exitRequested=false;g_inputReady=true;g_manualPausedPid=0;
  g_powerLifecycle=PowerLifecycle::Ready;generation=1;g_resumeFocusMailbox={};g_resumeFocusPending={};
  g_resumeFocusPostDeferred=false;g_resumeFocusRetryOnMessageAt=0;
  notification=suspendSerial=sleepBoundary=0;publication=1;notificationPending=false;publicPowerKnown=true;
  g_resumeFocusLatestTicket=0;g_resumeFocusWorkerBusy=false;g_wakeFocusNudgeTarget={};g_wakeFocusNudgePower=powerOrigin();
  g_quickGamePresentation=1;quickMainVisible=false;fakeForegroundWindow=nullptr;
+ win5=false;desktopMouseClaimCurrent=true;g_mousePolicyMode=1;
+ g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
 }
 static void queue(UINT delay=0){assert(focusQueueResumedGame(42,123,powerOrigin(),delay)==ResumeFocusDelivery::Posted);focusResumedGameOnUiThread();}
 static void run(){assert(jobs.size()==1);auto j=std::move(jobs.front());jobs.pop_front();inWorker=true;j();inWorker=false;assert(!g_resumeFocusWorkerBusy);}
@@ -352,6 +375,33 @@ int main(){
  reset();postsSucceed=false;logThrows=true;assert(focusQueueResumedGame(42,123,powerOrigin(),0)==ResumeFocusDelivery::Deferred);
  fixtureWindowMessage(WM_NULL);run();assert(activations==1&&closes==1);pass("diagnostic failures cannot interrupt focus delivery or cleanup");
  reset();g_wakeFocusNudgeTarget={true,42,123};wakeFocusNudgeRunOnUiThread();assert(posts==1);focusResumedGameOnUiThread();run();assert(activations==1);pass("wake timer uses captured identity and shared bounded worker");
+ reset();win5=true;publishMouseRequest();g_wakeFocusNudgeTarget={true,42,123};
+ wakeFocusNudgeRunOnUiThread();
+ assert(posts==0&&jobs.empty()&&probes==0&&raises==0&&activations==0);
+ assert(logs.size()==1&&logs.back().value("reason","")=="desktop-mouse-claimed");
+ pass("Win5 automatic desktop claim prevents the delayed game nudge before it queues");
+ for(int when:{0,1,2,3}){
+  reset();win5=true;g_wakeFocusNudgeTarget={true,42,123};wakeFocusNudgeRunOnUiThread();assert(posts==1);
+  if(when==0)publishMouseRequest();
+  focusResumedGameOnUiThread();
+  if(when==1)publishMouseRequest();
+  if(when==2)onProbe=[]{publishMouseRequest();};
+  if(when==3)onPos=[]{publishMouseRequest();};
+  if(when!=0)run();
+  assert(jobs.empty()&&timers==0&&activations==0&&probes==(when>=2?1:0)&&raises==(when==3?1:0));
+ }pass("a Win5 desktop claim arriving during delivery or probe cancels pending game activation");
+ for(int control:{0,1,2,3,4,5,6,7,8,9}){
+  reset();win5=control!=0;g_wakeFocusNudgeTarget={true,42,123};
+  if(control!=1)publishMouseRequest(control==2?0:control==3?1:control==4?-1:2,
+    control==5?generation+1:generation,control==6?2:1,control!=7);
+  if(control==8)g_mousePolicyMode=0;
+  if(control==9)desktopMouseClaimCurrent=false;
+  wakeFocusNudgeRunOnUiThread();assert(posts==1);focusResumedGameOnUiThread();run();
+  assert(probes==1&&raises==1&&activations==1);
+ }pass("non-Win5, absent, pending, retired, stale, manual and unproved claims preserve game recovery");
+ reset();win5=true;publishMouseRequest();queue();run();
+ assert(probes==1&&raises==1&&activations==1);
+ pass("explicit focus requests do not inherit optional wake nudge arbitration");
  reset();g_wakeFocusNudgeTarget={true,42,123};postsSucceed=false;wakeFocusNudgeRunOnUiThread();
  assert(logs.back().value("action","")=="deferred");fixtureWindowMessage(WM_INPUT);run();assert(activations==1);
  pass("wake nudge distinguishes deferred delivery from a skipped target");
@@ -361,6 +411,17 @@ int main(){
  reset();wakeFocusNudgeRunOnUiThread();assert(posts==0);pass("no captured game means no automatic foreground guessing");
  for(const auto phase:{PowerLifecycle::Suspending,PowerLifecycle::Suspended,PowerLifecycle::Resuming}){reset();g_powerLifecycle=phase;queue();assert(jobs.empty());now+=8000;focusResumeFocusTimerTickOnUiThread();assert(status("deadline-expired"));}pass("all unsafe power phases defer without holding a worker");
  reset();queue();onProbe=[] {throw std::runtime_error("fixture exception");};run();assert(status("worker-exception")&&!g_resumeFocusWorkerBusy);pass("probe exception releases single-flight slot and emits terminal status");
+ for (int when=0;when<3;++when) {
+  reset();bool admitted=true;
+  auto permit=std::make_shared<const std::function<bool()>>([&]{return admitted;});
+  assert(focusQueueResumedGame(42,123,powerOrigin(),0,std::nullopt,0,permit)==ResumeFocusDelivery::Posted);
+  if(when==0)admitted=false;
+  focusResumedGameOnUiThread();
+  if(when==1)admitted=false;
+  if(when==2)onProbe=[&]{admitted=false;};
+  if(when!=0)run();
+  assert(activations==0&&probes==(when==2?1:0));
+ }pass("original manual power can retire the UI mailbox, queued worker or final foreground probe with an unchanged snapshot");
  std::cout<<"resume focus production selftest: "<<passed<<" groups PASS\n";
 }
 """
@@ -371,6 +432,20 @@ cpp.write_text(preamble+'\n'+constants+'\n'+globals+'\n'+summon+'\n'+'\n'.join(m
 quick_start=source.index('struct QuickGameHandoff {')
 quick_end=source.index('static void sgFinishManualResumeFeedback(',quick_start)
 (out/'quick_game_handoff_extracted.h').write_text(source[quick_start:quick_end],'utf-8')
+if args.offline_model_only:
+    exe = out/'resume_game_focus_native_selftest.exe'
+    compile_result = subprocess.run([os.environ['YMCC_OFFLINE_CL'], '/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT', '/W3',
+        str(cpp), f'/I{out}', f'/I{repo / "native"}', f'/I{repo / "deps/json"}',
+        f'/Fo{out / "resume_game_focus_native_selftest.obj"}', f'/Fe{exe}', '/link', 'user32.lib'],
+        cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out/'compile.log').write_bytes(compile_result.stdout)
+    if compile_result.returncode:
+        print(compile_result.stdout.decode('utf-8', errors='replace'))
+        raise SystemExit(compile_result.returncode)
+    result = subprocess.run([str(exe)], cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out/'resume-focus-selftest.log').write_bytes(result.stdout)
+    print(result.stdout.decode('utf-8', errors='replace'))
+    raise SystemExit(result.returncode or (b'Assertion failed:' in result.stdout))
 vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 assert vs.is_file()
 cmd=out/'run-focus-selftest.cmd'

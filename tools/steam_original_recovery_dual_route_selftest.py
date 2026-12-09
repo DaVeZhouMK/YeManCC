@@ -326,6 +326,19 @@ def prepare_public_wake_parent(repo,out,prepare_only,route_terminal_case=None):
             expected=expected[:1]
             cpp='#define YMCC_ROUTE_TERMINAL_FIRST_ONLY 1\n'+cpp
         write_exclusive(out/Path(terminal_path).name,inputs[terminal_path])
+    runtime_path='native/steam_original_recovery_runtime.h'
+    if re.search(rb'^static bool identityMatches\(',inputs[runtime_path],re.M):
+        insertion=next(i for i,row in enumerate(mapping) if row['token']=='R_identity')+1
+        mapping.insert(insertion,dict(token='R_identityMatches',path=runtime_path,name='identityMatches',kind='function'))
+    else:
+        cpp=cpp.replace('@@PW_R_identityMatches@@','')
+    has_startup_log_gap = bool(re.search(rb'^struct StartupLogGap \{',inputs[runtime_path],re.M))
+    if has_startup_log_gap:
+        insertion=next(i for i,row in enumerate(mapping) if row['token']=='R_Pending')+1
+        mapping.insert(insertion,dict(token='R_StartupLogGap',path=runtime_path,name='StartupLogGap',kind='struct'))
+        cpp='#define YMCC_FIXTURE_STARTUP_LOG_GAP 1\n'+cpp
+    else:
+        cpp=cpp.replace('@@PW_R_StartupLogGap@@','')
     fragments=[]
     for row in mapping:
         source=inputs[row['path']].decode('utf-8-sig').replace('\r\n','\n');clean=masked(source);name=re.escape(row['name'])
@@ -348,9 +361,14 @@ def prepare_public_wake_parent(repo,out,prepare_only,route_terminal_case=None):
     cpp=re.sub(r'\bconst auto&(\s+\w+\s*=)',r'[[maybe_unused]] const auto&\1',cpp)
     clean=masked(cpp);starts=[m.start()for m in re.finditer(r'^static\s+[^;{}]*?\b[A-Za-z_]\w*\s*\((?:[^;{}]|\{\})*\)\s*(?:noexcept\s*)?\{',clean,re.M)]
     for pos in reversed(starts):cpp=cpp[:pos]+'[[maybe_unused]] '+cpp[pos:]
+    if has_startup_log_gap:
+        # The unmodified takeNext has an intentional local shadow on this path.
+        shadow='                lock.unlock();const bool ready=takeReadyStartupCommand(c,next);lock.lock();'
+        if cpp.count(shadow)!=1:raise RuntimeError('public parent wake shadow anchor changed')
+        cpp=cpp.replace(shadow,'#pragma warning(suppress: 4456)\n'+shadow)
     write_exclusive(out/'recovery_startup_handoff_unsupported.h',inputs['tools/fixtures/recovery_startup_handoff_unsupported.h'])
     source=out/'Fixture.cpp';write_exclusive(source,cpp)
-    receipt={'schema':1,'status':'PREPARED_NOT_RUN','scope':'public-wake-parent','fragments':fragments,'functionFragments':sum(x['kind']=='function'for x in mapping),'typeFragments':sum(x['kind']!='function'for x in mapping),'inputs':[{'path':rel,'bytes':len(b),'sha256':sha(b)}for rel,b in inputs.items()],'fixtureOnlyAnnotations':'[[maybe_unused]] only; remove to reconstruct complete production definitions','runtimeParentComplete':True,'enginePublicationBoundaryPort':True,'nonWakeStartupNotAccepted':True,'processGroupIOAndReadScopePorts':True,'sceneActions':0,'physicalAcceptance':False}
+    receipt={'schema':1,'status':'PREPARED_NOT_RUN','scope':'public-wake-parent','fragments':fragments,'functionFragments':sum(x['kind']=='function'for x in mapping),'typeFragments':sum(x['kind']!='function'for x in mapping),'inputs':[{'path':rel,'bytes':len(b),'sha256':sha(b)}for rel,b in inputs.items()],'fixtureOnlyAnnotations':'[[maybe_unused]] and single C4456 suppression in takeNext when StartupLogGap is present; remove to reconstruct complete production definitions','runtimeParentComplete':True,'enginePublicationBoundaryPort':True,'nonWakeStartupNotAccepted':True,'processGroupIOAndReadScopePorts':True,'sceneActions':0,'physicalAcceptance':False}
     receipt_name='PUBLIC-WAKE-PARENT.json'
     if expected is not None:
         receipt_name='ROUTE-TERMINAL.json'
@@ -499,6 +517,9 @@ def main():
     for diagnostic in ['retainedRouteTerminal','recordRouteTerminal']:
         if re.search(r'^static\s+[^;{}]*?\b'+diagnostic+r'\s*\(', masked(text), re.M):
             helpers.append(diagnostic)
+    has_identity_match = bool(re.search(r'^static bool identityMatches\(', masked(text), re.M))
+    if has_identity_match:
+        helpers.insert(1,'identityMatches')
     parts['HELPERS'] = '\n'.join(take(name) for name in helpers)
     parts['SHARED_IDENTITY'] = '\n'.join(take(name, r'\bstruct\s+'+name+r'\s*\{', True,
         source='native/steam_session_observer.h') for name in ['Session', 'IdentitySnapshot'])
@@ -606,9 +627,11 @@ def main():
     if args.negative_controls and args.scope is None:
         controls = [
             ('ignore-game-identity',
-             'if(!(identity(target.pid,target.processCreated,target.path)==scope.game))return false;',
-             'if(false)return false;'),
+             '!identityMatches(target.pid,target.processCreated,target.path,scope.game)' if has_identity_match else
+             '!(identity(target.pid,target.processCreated,target.path)==scope.game)',
+             'false'),
             ('ignore-steam-identity',
+             r'return identityMatches(steam.pid,steam.created,steam.root,scope.steam,L"\\steam.exe");' if has_identity_match else
              r'return identity(steam.pid,steam.created,steam.root+L"\\steam.exe")==scope.steam;',
              r'return identity(steam.pid,steam.created,steam.root+L"\\steam.exe").valid();'),
             ('do-not-consume-wake',

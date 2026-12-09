@@ -20,7 +20,8 @@ void operator delete[](void* p) noexcept {std::free(p);}
 void operator delete(void* p,std::size_t) noexcept {std::free(p);}
 void operator delete[](void* p,std::size_t) noexcept {std::free(p);}
 static std::map<std::string,unsigned> visits;
-static void visit(const char* name){++visits[name];if(fault==name&&!faultHit){faultHit=true;throw std::bad_alloc();}}
+static std::function<void(const char*)> fixtureResumeStageHook;
+static void visit(const char* name){++visits[name];if(fixtureResumeStageHook)fixtureResumeStageHook(name);if(fault==name&&!faultHit){faultHit=true;throw std::bad_alloc();}}
 
 #include <filesystem>
 #include <deque>
@@ -38,13 +39,18 @@ static std::string sgFactTimestamp(){if(fixtureRecordWillFail){fixtureRecordWill
 static void sgSleepActivityOnFact(const char*,const json&){}
 static bool fixtureMarkerFormatterReturned=false;
 static std::string fixtureMarkerEpoch(double value){if(fixtureMarkerFault&&!faultHit)failNextAllocation=true;auto exact=std::to_string(value);fixtureMarkerFormatterReturned=true;return exact;}
+static unsigned fixtureFanCount=0;
+static unsigned fixtureFanAtSuspendJournal=MAXDWORD,fixtureFanAtSleepCapture=MAXDWORD,fixtureFanAtSleepLog=MAXDWORD;
 static void fixtureActualSgRecordFact(const char*,const json&);
 static void fixtureRecordBoundary(const char* event,const json& details){
  if(fixtureActualJournal){
   fixtureRecordWillFail=!faultHit&&std::strcmp(event,fixtureRecordTarget)==0;
   ++fixtureActualRecordCalls;fixtureActualSgRecordFact(event,details);
  }
- if(std::strcmp(event,"power-broadcast")==0)visit("journal");
+ if(std::strcmp(event,"power-broadcast")==0){
+  if(details.value("code",0u)==PBT_APMSUSPEND)fixtureFanAtSuspendJournal=fixtureFanCount;
+  visit("journal");
+ }
  facts.emplace_back(event,details);
 
 }
@@ -56,12 +62,17 @@ static void steamWallpaperForegroundSignal(){visit("wallpaper");}
 struct FixtureWallpaperOwner {void revoke(){visit("wallpaper-revoke");}};
 [[maybe_unused]] static FixtureWallpaperOwner& steamWallpaperForegroundOwner(){static FixtureWallpaperOwner owner;return owner;}
 static ULONGLONG fixtureSteamPrepareBoundary=0;
-static void sleepRecoveryAutoPrepareSuspend(ULONGLONG boundary){fixtureSteamPrepareBoundary=boundary;visit("steam-prepare");}
+static ULONGLONG fixtureSteamOriginGeneration=0,fixtureFanBoundary=0,fixtureFanGeneration=0;
+static PowerLifecycle fixtureSteamOriginLifecycle=PowerLifecycle::Ready;
+static unsigned fixtureFanAtSteam=0;
+static void sleepRecoveryAutoPrepareSuspend(ULONGLONG boundary,ULONGLONG generation,PowerLifecycle lifecycle){
+ fixtureSteamPrepareBoundary=boundary;fixtureSteamOriginGeneration=generation;fixtureSteamOriginLifecycle=lifecycle;
+ fixtureFanAtSteam=fixtureFanCount;visit("steam-prepare");
+}
 static void sleepRecoveryAutoCancelPreparedSuspend(){visit("steam-cancel");}
 static void sgAbnormalSuspendBoundary(){}
-static const char* sgSleepModeName(SgSleepMode){return "mock";}
 static unsigned fixtureSensorCaptures=0;
-static void inputCaptureAppend(const json& details){if(details.is_object()&&details.contains("kind")&&details["kind"]=="sensor-suspend")++fixtureSensorCaptures;visit("capture");}
+static void inputCaptureAppend(const json& details){if(details.is_object()&&details.contains("kind")){if(details["kind"]=="sensor-suspend")++fixtureSensorCaptures;if(details["kind"]=="device-sleep")fixtureFanAtSleepCapture=fixtureFanCount;}visit("capture");}
 static void msiVisibilityObserverNoteResume(ULONGLONG){visit("msi-observation");}
 static void focusTraceSample(const char*){visit("focus-observation");}
 static void sgSleepTimeoutPowerBroadcast(ULONG){}
@@ -77,15 +88,19 @@ namespace ymcc::idle{static const GUID sessionDisplay={};}
 static const GUID YM_GUID_ACDC_POWER_SOURCE={1},YM_GUID_ACTIVE_POWERSCHEME={2},YM_GUID_MONITOR_POWER_ON={3};
 static std::atomic<int> g_idleSessionDisplayState{-1},g_idleLegacyMonitorState{-1};static bool g_monitorOn=true;
 static void inputCaptureSessionDisplayPowerChanged(DWORD){}
+static void desktopMouseNoteDisplayRelit(int,DWORD) noexcept {}
 static void sgAbnormalDisplay(DWORD){}
 static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
 '''
     p=p.replace('using json = nlohmann::json;', 'using json = nlohmann::json;\nstatic void fixtureRecordBoundary(const char*,const json&);\nstatic void visit(const char*);\nstatic void armDiagnosticAllocation();\nstatic void armSuspendNotificationAllocation();')
+    lifecycle_port='const char* powerLifecycleName(PowerLifecycle){return "test";}'
+    if p.count(lifecycle_port)!=1:raise RuntimeError('exact lifecycle name port')
+    p=p.replace(lifecycle_port,c['function']('powerLifecycleName'),1)
     p=p.replace('bool sgHibernateAvailable(){++suspendLeafCalls;return false;}','bool sgHibernateAvailable(){++suspendLeafCalls;armSuspendNotificationAllocation();return false;}')
     p=p.replace('void focusClearSession(){++suspendLeafCalls;}','void focusClearSession(){++suspendLeafCalls;visit("focus");}')
     p=p.replace('void radialInputIsolationInvalidate(){++mockRadialInvalidations;}','void radialInputIsolationInvalidate(){++mockRadialInvalidations;visit("radial");}')
     p=p.replace('static void sgSleepTimeoutStop(const char*) noexcept {}',
-      'static unsigned fixtureQueryTimeoutStops=0;static void sgSleepTimeoutStop(const char* reason) noexcept {if(std::strcmp(reason,"query-suspend-failed")==0)++fixtureQueryTimeoutStops;}')
+      'static unsigned fixtureQueryTimeoutStops=0;static void (*fixtureQueryTimeoutHook)()=nullptr;static void sgSleepTimeoutStop(const char* reason) noexcept {if(std::strcmp(reason,"query-suspend-failed")==0){++fixtureQueryTimeoutStops;if(fixtureQueryTimeoutHook)fixtureQueryTimeoutHook();}}')
     p=p.replace('void msiNativeForegroundPowerEvent(WPARAM event){assert(event==PBT_APMSUSPEND);++isolationSuspendCalls;isolationHold=true;isolationResumePending=false;}','void msiNativeForegroundPowerEvent(WPARAM event){if(event==PBT_APMSUSPEND){++isolationSuspendCalls;isolationHold=true;isolationResumePending=false;visit("msi-suspend-queue");}else visit("msi-completion");}')
     record_stub='void sgRecordFact(const char* e,const json& d=json::object()){facts.emplace_back(e,d);if(fixtureSleepFactHook)fixtureSleepFactHook(e);}'
     assert p.count(record_stub)==1,'unique fixture fact recorder with notification hook'
@@ -101,7 +116,12 @@ static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
     import re
     if 'void appendNativeLifecycleLog(' in p:raise RuntimeError('unexpected duplicate log port')
     p+=ports
-    p+='void appendNativeLifecycleLog(const char* event,const json& =json::object()){if(std::string_view(event)=="power-resume-notification"&&fault=="common-s4-entry-boundary"){faultHit=true;const auto sleep=g_sleepPowerDispatch.window(PBT_APMSUSPEND,nowTick,nowFile);g_sleepPowerDispatch.complete(sleep,nowTick);}else if(std::string(event)=="power-broadcast-consumer-failed"){visit("failure-log");if(failFailureLog)throw std::bad_alloc();}else if(std::string(event)=="power-device-wake"||std::string(event)=="power-device-sleep")visit("device-log");}\n'
+    p=p.replace('void sleepRecoveryAutoPrepareSuspend(ULONGLONG,ULONGLONG,PowerLifecycle){}','')
+    fan_port='void fanHostScheduleEmergencySuspend(const char*,ULONGLONG,ULONGLONG=0){++suspendLeafCalls;}'
+    assert p.count(fan_port)==1
+    p=p.replace(fan_port,'')
+    p+='\nvoid fanHostScheduleEmergencySuspend(const char*,ULONGLONG generation,ULONGLONG boundary=0){++suspendLeafCalls;++fixtureFanCount;fixtureFanBoundary=boundary;fixtureFanGeneration=generation;}\n'
+    p+='void appendNativeLifecycleLog(const char* event,const json& =json::object()){if(std::string_view(event)=="power-resume-notification"&&fault=="common-s4-entry-boundary"){faultHit=true;const auto sleep=g_sleepPowerDispatch.window(PBT_APMSUSPEND,nowTick,nowFile);g_sleepPowerDispatch.complete(sleep,nowTick);}else if(std::string(event)=="power-broadcast-consumer-failed"){visit("failure-log");if(failFailureLog)throw std::bad_alloc();}else if(std::string(event)=="power-device-wake"||std::string(event)=="power-device-sleep"){if(std::string_view(event)=="power-device-sleep")fixtureFanAtSleepLog=fixtureFanCount;visit("device-log");}}\n'
     # Consume the complete current shared entry as well as the caller case.
     common=c['function']('handlePowerResumeNotification')
     original='void handlePowerResumeNotification(SgWork w,const char*,SgWorkItem* =nullptr){'
@@ -110,12 +130,14 @@ static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
     p=p[:at]+'static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr);'+p[end:]
     common=common.replace('SgWorkItem* originalS4=nullptr','SgWorkItem* originalS4',1)
     p=p.replace('using json = nlohmann::json;', 'using json = nlohmann::json;\nstatic bool fixtureCommonScope=false;\nstatic unsigned fixtureWakeQueueCalls=0;\nstatic unsigned long long fixtureWakeQueueGeneration=0;\nstatic int fixtureWakeQueueKind=-1;\nstatic void armCommonNotificationAllocation();')
-    p=p.replace('void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0){','void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0){if(fixtureCommonScope){++fixtureWakeQueueCalls;fixtureWakeQueueGeneration=g;fixtureWakeQueueKind=static_cast<int>(w);return;}')
+    queue_port='void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const void* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr){'
+    if p.count(queue_port)!=1:raise RuntimeError('exact original queue port')
+    p=p.replace(queue_port,queue_port+'if(fixtureCommonScope){++fixtureWakeQueueCalls;fixtureWakeQueueGeneration=g;fixtureWakeQueueKind=static_cast<int>(w);return;}')
     p=p.replace('void inputHostRequestPowerRelease(ULONGLONG,const char*){++suspendLeafCalls;}','void inputHostRequestPowerRelease(ULONGLONG,const char*){++suspendLeafCalls;visit("common-input-release");}')
     p=p.replace('void gamepadResetNativeState(bool){++suspendLeafCalls;}','void gamepadResetNativeState(bool){++suspendLeafCalls;visit("common-input-reset");}')
     p=p.replace('void sgHandheldResumeInputOnWake(const char*){}','void sgHandheldResumeInputOnWake(const char*){visit("common-handheld");if(fixtureCommonScope)armDiagnosticAllocation();}')
     p=p.replace('void inputHostRequestWakeRescan(ULONGLONG){}','void inputHostRequestWakeRescan(ULONGLONG){visit("common-input-rescan");}')
-    p=p.replace('void ipc_emit(const char*,const json&){++suspendLeafCalls;}','void ipc_emit(const char* event,const json&){++suspendLeafCalls;if(std::string(event)=="power.resuming")visit("common-resuming");}')
+    p=p.replace('void ipc_emit(const char*,const json&){++suspendLeafCalls;}','void ipc_emit(const char* event,const json&){++suspendLeafCalls;if(std::string(event)=="power.resuming")visit("common-resuming");if(std::strcmp(event,"power.suspending")==0)visit("suspending-public");}')
     p=p.replace('void armPowerResumeWatchdog(ULONGLONG){}','void armPowerResumeWatchdog(ULONGLONG){armCommonNotificationAllocation();}')
     p=p.replace('static void msiVisibilityObserverNoteResume(ULONGLONG){visit("msi-observation");}','static void msiVisibilityObserverNoteResume(ULONGLONG){visit(fixtureCommonScope?"common-msi-observation":"msi-observation");}')
     p=p.replace('std::string(event)=="power-broadcast-consumer-failed"','(std::string(event)=="power-broadcast-consumer-failed"||std::string(event)=="power-resume-entry-consumer-failed")')
@@ -128,10 +150,8 @@ static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
     p=p.replace('target={frozen,generation};return frozen;','target={frozen,generation,frozen?1u:0u,frozen?1ull:0ull};return frozen;')
     # The stronger new selections reach the actual deque owner, not the counted
     # common-entry port used by the earlier cases. No worker thread is started.
-    p=p.replace('static void armCommonNotificationAllocation();','static void armCommonNotificationAllocation();\nstatic bool fixtureUseNativeQueue=false;\nstruct SgWorkItem;\nstatic void fixtureActualQueue(SgWork,unsigned long long,ULONGLONG,const SgWorkItem*);')
-    # SgWork must be declared before that prototype.
-    p=p.replace('static void fixtureActualQueue(SgWork,unsigned long long,ULONGLONG,const SgWorkItem*);','enum class SgWork : uint8_t;\nstatic void fixtureActualQueue(SgWork,unsigned long long,ULONGLONG,const SgWorkItem* =nullptr);')
-    p=p.replace('void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0){','void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG originalWake=0,const SgWorkItem* originalS4=nullptr){if(fixtureUseNativeQueue){fixtureActualQueue(w,g,originalWake,originalS4);return;}')
+    p=p.replace('static void armCommonNotificationAllocation();','static void armCommonNotificationAllocation();\nstatic bool fixtureUseNativeQueue=false;\nenum class SgWork : uint8_t;\nstruct SgWorkItem;\nstatic void fixtureActualQueue(SgWork,unsigned long long,ULONGLONG,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr);')
+    p=p.replace(queue_port,'void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG originalWake=0,const SgWorkItem* originalS4=nullptr,const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr){if(fixtureUseNativeQueue){if(w==SgWork::Suspend)visit("ordinary-queue-entry");fixtureActualQueue(w,g,originalWake,originalS4,receipt);return;}')
     p=p.replace('visit(fixtureCommonScope?"common-msi-observation":"msi-observation");}', 'visit(fixtureCommonScope?"common-msi-observation":"msi-observation");if(fault=="common-native-queue-allocation-fails")failNextAllocation=true;if(fault=="common-s4-queue-revocation"){faultHit=true;++g_sharedPowerSuspendSerial;}}')
     if c['args'].broadcast_consumer_case and c['args'].broadcast_consumer_case.startswith('common-s4-'):
         p=p.replace('void closeHardwareWriteGate(const char*){++suspendLeafCalls;}','void closeHardwareWriteGate(const char*){++suspendLeafCalls;++g_sharedPowerSuspendSerial;}')
@@ -150,9 +170,9 @@ static std::condition_variable g_sgWorkCv;
 static std::deque<SgWorkItem> g_sgWorkQ;
 static bool g_sgWorkStop=false;
 static unsigned long long g_sgWorkWakeRevision=0;
-static bool sgOrdinaryPauseCurrent(const SgWorkItem&){throw std::runtime_error("unexpected ordinary Suspend in wake-only native queue selection");}
+static bool sgOrdinaryPauseCurrent(const SgWorkItem&);
 static bool sgReturnedPauseCurrent(const SgWorkItem&){throw std::runtime_error("unexpected returned-pause entry in wake-only native queue selection");}
-static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){throw std::runtime_error("unexpected real Steam snapshot in wake-only native queue selection");}
+static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit("ordinary-capture");}
 '''
     retained_helpers=''
     if 'struct SgRetainedWorkDelivery {' in source:
@@ -166,7 +186,7 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){throw 
         retained=runpy.run_path(str(Path(__file__).parent/'retained_delivery.py'))
         returned=(c['args'].source.parent/'sleep_returned_pause_native.inc').read_text(encoding='utf-8-sig')
         _,cells,_=retained['parts']({'source':source,'mask':c['mask_cpp'],'function':retained_function},returned)
-        retained_helpers='\n'.join(retained_function(name,returned) for name in retained['NAMES'][:8])
+        retained_helpers='\n'.join(retained_function(name,returned) for name in ['sgOrdinaryPauseCurrent',*retained['NAMES'][:8]])
         p+='\n#include <array>\n'+cells+'\n'
     notify_stub='static void sgNotifyWork(){++fixtureEntryHandoffNotifies;}'
     if p.count(notify_stub)!=1:raise RuntimeError('exact work notification port')
@@ -174,7 +194,7 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){throw 
     f+='\n'+retained_helpers+'\n'+queue+'\n'+c['function']('sgNotifyWork')+'\n'
 
     with (c['out']/'native-queue-bindings.json').open('x',encoding='utf-8') as output:
-        json.dump({'originalQueue':originalQueue,'sha256':hashlib.sha256(originalQueue.encode()).hexdigest(),'onlyDefinitionNameRebound':True,'originalWorkItem':workItem,'actualQueueMutexDequeAndConditionVariable':True,'workerNotStarted':True,'suspendAndReturnedPausePortsReject':True,'retainedDeliveryHelpers':retained_helpers,'retainedDeliveryHelpersSha256':hashlib.sha256(retained_helpers.encode()).hexdigest()},output,indent=2)
+        json.dump({'originalQueue':originalQueue,'sha256':hashlib.sha256(originalQueue.encode()).hexdigest(),'onlyDefinitionNameRebound':True,'originalWorkItem':workItem,'actualQueueMutexDequeAndConditionVariable':True,'workerNotStarted':True,'steamCaptureTerminal':'counted observer','returnedPausePortRejects':True,'retainedDeliveryHelpers':retained_helpers,'retainedDeliveryHelpersSha256':hashlib.sha256(retained_helpers.encode()).hexdigest()},output,indent=2)
 
     actual_record=c['function']('sgRecordFact')
     rebound_record=actual_record.replace('static void sgRecordFact(','static void fixtureActualSgRecordFact(',1)
@@ -287,6 +307,7 @@ int main(int argc,char** argv){
     check(fact->contains("receiptFileTime100ns")&&fact->at("receiptFileTime100ns").get<ULONGLONG>()==received.fileTime100ns,
         "power journal lost or fabricated its original receipt FILETIME");
    };
+   const auto steamOriginGeneration=currentPowerGeneration();
    const auto nativeAt=nowFile+997;nowFile=nativeAt;
    check(suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr)==ERROR_SUCCESS,"original native callback reached");
    const auto suspend=g_sleepPowerDispatch.latestSleepBoundary();
@@ -296,6 +317,12 @@ int main(int argc,char** argv){
    checkReceipt(suspend,"callback");
    check(fixtureSteamPrepareBoundary==nativeAt&&nativeAt<nowFile&&suspendQueued==1,
        "Steam witness and journal share one receipt; delayed delivery did not replace it");
+   check(fixtureFanCount==1&&fixtureFanAtSteam==1&&fixtureFanBoundary==nativeAt&&fixtureFanGeneration==steamOriginGeneration+1,
+       "new confirmed suspend queues Fan on the admitted generation before Steam reads");
+   check(fixtureSteamOriginGeneration==steamOriginGeneration&&fixtureSteamOriginLifecycle==PowerLifecycle::Ready,
+       "delayed Steam read keeps the original pre-admission generation and lifecycle");
+   broadcast(g_hwnd,kSleepPowerForwardMessage,suspend.type,static_cast<LPARAM>(suspend.sequence));
+   check(fixtureFanCount==1&&visits["steam-prepare"]==1,"replayed callback receipt cannot replay Fan or Steam");
    at(nowTick+1000);const auto windowAt=nowFile;
    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
    const auto latest=g_sleepPowerDispatch.observedSequence();
@@ -327,6 +354,52 @@ int main(int argc,char** argv){
    checkReceipt(unknown,"callback");
    check(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend()&&!requestCount,
        "receipt diagnostics do not create or hold any automatic sleep request");
+  }else if(selected=="suspend-confirmed-receipt-gap"||selected=="suspend-confirmed-intervening-wake"||selected=="suspend-confirmed-following-wake"){
+   const bool wakeBetween=selected=="suspend-confirmed-intervening-wake";
+   const bool wakeAfter=selected=="suspend-confirmed-following-wake";
+   ymcc::sleeppower::Dispatch::Receipt followingWake{};
+   const auto originalGeneration=currentPowerGeneration();
+   check(suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr)==ERROR_SUCCESS,"original callback receipt");
+   const auto first=g_sleepPowerDispatch.latestActualSuspend();
+   broadcast(g_hwnd,kSleepPowerForwardMessage,first.type,static_cast<LPARAM>(first.sequence));
+   check(g_powerLifecycle==PowerLifecycle::Suspending&&currentPowerGeneration()==originalGeneration+1&&
+     fixtureFanCount==1&&suspendQueued==1&&visits["steam-prepare"]==1,"first confirmed generation deliberately remains Suspending");
+   const auto stop=fixtureFanBoundary;
+   at(nowTick+1500);
+   if(wakeBetween){
+    check(suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr)==ERROR_SUCCESS,"distinct wake ingress awaits UI delivery");
+    at(nowTick+1);
+   }
+   if(wakeAfter){
+    check(suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr)==ERROR_SUCCESS,"repeat suspend awaits UI delivery");
+    const auto repeat=g_sleepPowerDispatch.latestActualSuspend();
+    at(nowTick+1);
+    check(suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr)==ERROR_SUCCESS,"later wake also awaits UI delivery");
+    followingWake=g_sleepPowerDispatch.latestResumeBoundary();
+    broadcast(g_hwnd,kSleepPowerForwardMessage,repeat.type,static_cast<LPARAM>(repeat.sequence));
+   }else broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+   if(wakeBetween){
+    check(currentPowerGeneration()==originalGeneration+2&&fixtureFanCount==2&&suspendQueued==2&&
+      fixtureFanBoundary!=stop,"pending intervening wake must not merge the next suspend into the first");
+   }else{
+    check(currentPowerGeneration()==originalGeneration+1&&fixtureFanCount==1&&suspendQueued==1&&
+      fixtureFanBoundary==stop&&visits["steam-prepare"]==1&&isolationSuspendCalls==1,
+      "corroborating suspend without an intervening wake cannot replay the in-flight confirmed generation");
+    const auto found=std::find_if(facts.rbegin(),facts.rend(),[](const auto& item){return item.first=="power-suspend-ignored";});
+    check(found!=facts.rend()&&found->second.value("reason",std::string{})=="confirmed-suspending-no-intervening-resume",
+      "coalescing reason must be scoped to the in-flight generation, not a longer timer window");
+    at(nowTick+2000);
+    if(wakeAfter){
+     check(g_sleepPowerDispatch.hasPending(),"ignored suspend keeps following wake delivery debt");
+     broadcast(g_hwnd,kSleepPowerForwardMessage,followingWake.type,static_cast<LPARAM>(followingWake.sequence));
+    }else broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
+    check(g_powerLifecycle==PowerLifecycle::Ready,"later wake completes through the original owner");
+    at(nowTick+1500);
+    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+    check(currentPowerGeneration()==originalGeneration+2&&fixtureFanCount==2&&suspendQueued==2,
+      "new suspend after committed wake owns a fresh generation");
+   }
+   check(!g_sleepPowerDispatch.pendingSuspend()&&!g_sleepPowerDispatch.hasPending(),"no notification debt remains");
   }else if(selected=="display-only-no-power-transition"){
    const auto originalGeneration=currentPowerGeneration();
    const auto originalSerial=g_sharedPowerSuspendSerial.load();
@@ -424,6 +497,30 @@ int main(int argc,char** argv){
    check(requestCount==requestsBefore&&!sgSleepRetryActive(),"diagnostic failure cannot request sleep or spend original retry allowance");
    fixtureRecordTarget="";fixtureMarkerFault=false;fault.clear();broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen,"later original critical wake finishes shared recovery");
+  }else if(selected=="classic-interactive-original-cutoff"||selected=="critical-resume-original-cutoff"||
+           selected=="modern-interactive-original-cutoff"||selected=="handheld-interactive-original-cutoff"){
+   using Receipt=ymcc::sleeppower::Dispatch::Receipt;
+   const bool critical=selected=="critical-resume-original-cutoff";
+   platformAoAc=selected=="modern-interactive-original-cutoff"||selected=="handheld-interactive-original-cutoff";
+   keepInput=selected=="handheld-interactive-original-cutoff";fixtureCommonScope=true;
+   g_sgModernStandbyActive=false;
+   g_powerLifecycle=PowerLifecycle::Suspended;
+   const auto gen=currentPowerGeneration();
+   const auto origin=nowFile;
+   g_sgLastPowerButtonSleepIntentFileTime=origin;
+   g_sgLatestUserSleepEntryFileTime=origin;
+   check(g_sgAutomaticSleepBudget.consume(),"classic cutoff: could not seed one charged retry");
+   at(nowTick+2000);
+   Receipt wake;
+   g_sleepPowerDispatch.callback(critical?PBT_APMRESUMECRITICAL:PBT_APMRESUMESUSPEND,nowTick,[&](Receipt r){wake=r;return true;},nowFile);
+   at(nowTick+1000);const auto successor=nowFile;
+   at(nowTick+1000);
+   broadcast(g_hwnd,kSleepPowerForwardMessage,wake.type,static_cast<LPARAM>(wake.sequence));
+   check(fixtureWakeQueueCalls==1&&fixtureWakeQueueGeneration==gen&&fixtureWakeQueueKind==static_cast<int>(SgWork::WakeSuspend),
+      "classic cutoff: original interactive wake did not enqueue its ordinary recovery");
+   check(!g_sgLastPowerButtonSleepIntentFileTime.load()&&g_sgClosedSleepIntentFileTime.load()==wake.fileTime100ns&&
+      successor>g_sgClosedSleepIntentFileTime.load(),"broadcast cutoff: delayed resume closed newer original intent");
+   check(g_sgAutomaticSleepBudget.requests()==1&&!requestCount,"classic cutoff: interactive broadcast cannot grant a new automatic budget or send");
   }else if(selected=="classic-fallback-stale-interactive"){
    using Mode=ymcc::sleeprequest::Mode;
    using Receipt=ymcc::sleeppower::Dispatch::Receipt;
@@ -450,6 +547,59 @@ int main(int argc,char** argv){
    check(visits["steam-close"]==1&&visits["steam-interactive"]==1,"valid classic interactive receipt lost its Steam notifications");
    check(g_sgAutomaticSleepTarget==Mode::None&&!g_sgModernStandbyActive&&g_sgAutomaticSleepBudget.requests()==1,
          "valid fallback wake did not retire its marker or refilled its physical-button budget");
+  }else if(selected=="resume-dispatch-consumer-journal-506"){
+   static const char* stage=nullptr;static ULONGLONG entry=0;static int reason=0;static unsigned injected=0;
+   unsigned failed=0;
+   for(const auto code:{PBT_APMRESUMEAUTOMATIC,PBT_APMRESUMESUSPEND,PBT_APMRESUMECRITICAL})for(const int row:{0,1,2,3,4}){
+    if(row==1&&code==PBT_APMRESUMEAUTOMATIC)continue;
+    reset(false);g_sgKernelCycles.reset();platformAoAc=false;visits.clear();fixtureCommonScope=true;
+    fixtureWakeQueueCalls=0;fixtureWakeQueueGeneration=0;fixtureWakeQueueKind=-1;keepInput=false;
+    g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;g_inputReady=false;
+    const auto gen=currentPowerGeneration();
+    ymcc::sleeppower::Dispatch::Receipt r;
+    g_sleepPowerDispatch.callback(code,nowTick,[&](const auto& receipt){r=receipt;return true;},nowFile);
+    at(nowTick+1); entry=row==4?r.fileTime100ns:r.fileTime100ns+1;reason=row==3?12:1;injected=0;
+    stage=row==1?"steam-interactive":row==2?"journal":"steam-close";
+    fixtureResumeStageHook=[](const char* name){if(std::strcmp(name,stage)==0){++injected;g_sgKernelCycles.record(506,{entry,currentPowerGeneration(),reason});}};
+    broadcast(g_hwnd,kSleepPowerForwardMessage,code,static_cast<LPARAM>(r.sequence));
+    fixtureResumeStageHook=nullptr;
+    const bool stale=row<3;
+    const unsigned interactive=(code!=PBT_APMRESUMEAUTOMATIC&&row!=0)?1:0;
+    const bool correct=fixtureWakeQueueCalls==unsigned(!stale)&&visits["steam-close"]==1&&visits["steam-interactive"]==interactive&&
+      visits["journal"]==unsigned(row>=2)&&currentPowerGeneration()==gen&&
+      g_powerLifecycle==(stale?PowerLifecycle::Suspended:PowerLifecycle::Resuming);
+    std::cout<<"RESUME_DISPATCH_CONSUMER_506 "<<json{{"code",code},{"row",row},{"correct",correct},{"queue",fixtureWakeQueueCalls},
+     {"steamClose",visits["steam-close"]},{"interactive",visits["steam-interactive"]},{"journal",visits["journal"]}}.dump()<<std::endl;
+    check(injected==1&&!g_sleepPowerDispatch.hasPending()&&g_sgLatestSleepEntryFileTime.load()==0,"resume consumer fixture did not isolate journal ingress");
+    failed+=!correct;
+   }
+   check(!failed,"broadcast continued downstream recovery across a newer revoking kernel entry");
+  }else if(selected=="ordered-resume-journal-506"){
+   for(const auto code:{PBT_APMRESUMEAUTOMATIC,PBT_APMRESUMESUSPEND,PBT_APMRESUMECRITICAL})for(const int order:{-1,0,1}){
+    reset(false);g_sgKernelCycles.reset();platformAoAc=false;visits.clear();fixtureCommonScope=true;
+    fixtureWakeQueueCalls=0;fixtureWakeQueueGeneration=0;fixtureWakeQueueKind=-1;keepInput=false;
+    g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;g_inputReady=false;
+    // No published button intent/entry; the already accepted Windows journal
+    // record is the only newer boundary visible before window delivery.
+    const auto gen=currentPowerGeneration();
+    ymcc::sleeppower::Dispatch::Receipt r;
+    g_sleepPowerDispatch.callback(code,nowTick,[&](const auto& receipt){r=receipt;return true;},nowFile);
+    check(r.sequence&&r.fileTime100ns==nowFile,"journal return: missing original resume receipt");
+    const auto stamp=order<0?r.fileTime100ns-1:order>0?r.fileTime100ns+1:r.fileTime100ns;
+    at(nowTick+1);g_sgKernelCycles.record(506,{stamp,gen,7});
+    broadcast(g_hwnd,kSleepPowerForwardMessage,code,static_cast<LPARAM>(r.sequence));
+    const bool stale=order>0;
+    std::cout<<"RESUME_RETURN_JOURNAL_506 "<<json{{"code",code},{"order",order},{"queue",fixtureWakeQueueCalls},
+     {"steamClose",visits["steam-close"]},{"interactive",visits["steam-interactive"]},
+     {"sensorResume",visits["sensor-resume"]},{"phase",static_cast<int>(g_powerLifecycle.load())}}.dump()<<std::endl;
+    check(!g_sleepPowerDispatch.hasPending()&&g_sgKernelCycles.latest().entry.at==stamp&&g_sgLatestSleepEntryFileTime.load()==0,
+     "journal return: receipt not retired or fixture published the entry");
+    if(stale)check(!fixtureWakeQueueCalls&&g_powerLifecycle==PowerLifecycle::Suspended&&currentPowerGeneration()==gen&&
+      !visits["steam-close"]&&!visits["steam-interactive"]&&!visits["sensor-resume"]&&!g_hardwareWriteGate,
+      "journal return: retired resume crossed successor recovery boundary");
+    else check(fixtureWakeQueueCalls==1&&g_powerLifecycle==PowerLifecycle::Resuming&&visits["steam-close"]==1,
+      "journal return: same/older 506 blocked normal recovery");
+   }
   }else if(selected=="ordered-delayed-automatic-after-critical"||selected=="ordered-delayed-interactive-after-critical"||selected=="ordered-delayed-wake-new-suspend"||selected=="ordered-distinct-wakes-with-window-backlog"){
    using Receipt=ymcc::sleeppower::Dispatch::Receipt;
    const auto enqueue=[&](ULONG type){Receipt r;g_sleepPowerDispatch.callback(type,nowTick,[&](Receipt receipt){r=receipt;return true;},nowFile);return r;};
@@ -684,13 +834,56 @@ int main(int argc,char** argv){
    check(!escaped,"suspending notification argument allocation must not escape original broadcast");
    check(faultHit==inject,"only selected real JSON argument allocation fails");
    check(currentPowerGeneration()==before+1&&suspendQueued==1,"original pause delivery is queued exactly once after the generation is owned");
-   if(query){check(g_sgSleepQueryOwnsGeneration&&g_powerLifecycle==PowerLifecycle::Suspending,"query keeps original cancellable ownership");broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);check(!g_sgSleepQueryOwnsGeneration&&g_powerLifecycle==PowerLifecycle::Suspended,"confirmation closes query ownership");}
+   if(query){
+    check(g_sgSleepQueryOwnsGeneration&&g_powerLifecycle==PowerLifecycle::Suspending,"query keeps original cancellable ownership");
+    check(fixtureFanCount==0&&visits["steam-prepare"]==0,"unconfirmed query cannot enqueue Fan or prepare Steam");
+    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+    check(!g_sgSleepQueryOwnsGeneration&&g_powerLifecycle==PowerLifecycle::Suspended,"confirmation closes query ownership");
+    check(fixtureFanAtSteam==1&&fixtureFanCount==1&&fixtureFanGeneration==before+1&&fixtureFanBoundary==nowFile,
+        "query confirmation schedules Fan before Steam, on the query generation and exact receipt");
+    check(fixtureSteamOriginGeneration==before+1&&fixtureSteamOriginLifecycle==PowerLifecycle::Suspending&&fixtureSteamPrepareBoundary==nowFile,
+        "query confirmation preserves its same-generation Steam boundary");
+   }
+   const auto suspensionRow=g_sleepPowerDispatch.snapshot()["recentDeliveries"].back();
+   const auto expectedStages=json{{"beforePrivateConsumers",nowTick},{"beforeSharedSuspendBranch",nowTick},
+     {"beforeFanSuspendCall",nowTick},{"afterFanSuspendCall",nowTick},{"afterSuspendDiagnostics",nowTick}};
+   check(suspensionRow.value("receiptSequence",0ull)==g_sleepPowerDispatch.latestActualSuspend().sequence&&
+         suspensionRow.value("suspendStageTicksMs",json::object())==expectedStages,
+         "confirmed suspend attaches all five stages to its actual PBT receipt even with isolated diagnostic failure");
+   if(!inject){
+    check(fixtureFanAtSuspendJournal==1&&fixtureFanAtSleepCapture==1&&fixtureFanAtSleepLog==1,
+          "confirmed Fan handoff is queued before all synchronous suspend diagnostics");
+    unsigned records=0;bool originalJournal=false;
+    for(const auto& [name,info]:facts)if(name=="power-broadcast"&&info.value("code",0u)==PBT_APMSUSPEND){
+     ++records;originalJournal=info.value("generation",0ull)==before+(query?1:0)&&
+        info.value("receiptFileTime100ns",0ull)==nowFile&&info.value("lifecycle",std::string{})==(query?"suspending":"ready");
+    }
+    check(records==1&&originalJournal,"deferred journal retains its exact ingress metadata without replay");
+   }
    check(currentPowerGeneration()==before+1&&suspendQueued==1,"confirmation cannot replace or duplicate original queued pause");
    check(g_sleepPowerDispatch.snapshot()["consumerActive"]==false&&!g_sleepPowerDispatch.hasPending(),"all original receipts complete without an active delivery hold");
    check(requestCount==requestsBefore&&!sgSleepRetryActive(),"observer failure cannot request sleep or spend retry allowance");
    fault.clear();broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMESUSPEND,0);
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen,"subsequent original wake can finish through common recovery owner");
    check(currentPowerGeneration()==before+1&&suspendQueued==1,"wake preserves exact pause generation and count");
+  }else if(selected.starts_with("suspend-policy-")||selected.starts_with("suspend-nonsleep-")||selected.starts_with("suspend-unknown-")){
+   const auto before=currentPowerGeneration();
+   const auto requestsBefore=requestCount;
+   suspendConfiguredMode=selected.starts_with("suspend-unknown-") ? SgSleepMode::Unknown :
+       selected.starts_with("suspend-nonsleep-") ? SgSleepMode::ButtonActionNotSleep : SgSleepMode::ButtonPolicyUnconfirmed;
+   if(selected.ends_with("-query")){
+    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPEND,0);
+    check(currentPowerGeneration()==before&&suspendQueued==0&&!g_sgSleepQueryOwnsGeneration&&
+          !g_sgSleepIntentArmed&&!g_sgRepairEligible,"button action veto prevents the query owning a sleep task");
+   }
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+   check(currentPowerGeneration()==before+1&&g_powerLifecycle==PowerLifecycle::Suspended,
+         "button action veto preserves generic suspend lifecycle");
+   check(suspendQueued==0&&!g_sgSleepIntentArmed&&!g_sgRepairEligible&&!g_sgSleepCycleActive.load()&&
+         requestCount==requestsBefore,"bare suspend cannot convert a button action veto into a pause or sleep request");
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
+   check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen&&requestCount==requestsBefore,
+         "generic wake still reaches Ready without a sleep request");
   }else if(selected=="suspend-public-consumer-handoff"){
    const auto before=currentPowerGeneration();
    const auto publication=g_sharedPowerPublicationRevision.load();
@@ -718,6 +911,63 @@ int main(int argc,char** argv){
    check(isolationSuspendCalls==1&&suspendQueued==1,"duplicate suspend cannot replay the failed private observer or pause");
    fault.clear();broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen,"later critical wake reaches the shared Ready owner");
+  }else if(selected=="suspend-queue-original-witness"||selected=="suspend-queue-resume-clock-regressed"){
+   const bool wakeAtQueue=selected=="suspend-queue-resume-clock-regressed";
+   fixtureUseNativeQueue=true;
+   const auto originalTime=nowFile;
+   fixtureResumeStageHook=[&](const char* stage){
+    if(std::strcmp(stage,"ordinary-queue-entry")!=0||!wakeAtQueue)return;
+    at(nowTick+10);
+    nowFile=originalTime-1;
+    const auto result=suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr);
+    nowFile=originalTime+1;
+    check(result==ERROR_SUCCESS,"callback accepted during the queue entry with a regressed wall clock");
+   };
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+   fixtureResumeStageHook=nullptr;
+   const auto suspend=g_sleepPowerDispatch.latestActualSuspend();
+   const auto wake=g_sleepPowerDispatch.latestResumeBoundary();
+   check(suspend&&visits["ordinary-queue-entry"]==1&&visits["steam-prepare"]==1,"the bare suspend entered the real queue path");
+   SgWorkItem item{};
+   if(wakeAtQueue){
+    check(wake.sequence>suspend.sequence&&wake.fileTime100ns<suspend.fileTime100ns,"receipt sequence contradicts the regressed wall clock");
+    check(visits["ordinary-capture"]==0&&!sgTakeWorkDeliveryLocked(item)&&g_sleepPowerDispatch.hasPending(),
+          "newer ingress cannot be borrowed as an original pause witness");
+   }else{
+    check(visits["ordinary-capture"]==1&&sgTakeWorkDeliveryLocked(item)&&item.kind==SgWork::Suspend&&
+          item.pauseResumeSequence==suspend.precedingResumeSequence&&!sgTakeWorkDeliveryLocked(item),
+          "original witness is retained by the only queued pause");
+   }
+  }else if(selected=="suspend-steam-cross-sleep"||selected=="suspend-steam-no-wake"){
+   const bool wakeDuringPrepare=selected=="suspend-steam-cross-sleep";
+   const auto before=currentPowerGeneration();
+   const auto requestsBefore=requestCount;
+   g_sgSleepQueryGateClosed=false;g_sgSleepQueryOwnsGeneration=false;
+   suspendConfiguredMode=SgSleepMode::S3;
+   fixtureResumeStageHook=[&](const char* stage){
+    if(std::strcmp(stage,"steam-prepare")!=0)return;
+    check(g_sgTask.generation==currentPowerGeneration()&&g_sgTask.mode==SgSleepMode::S3&&
+          visits["suspending-public"]==1,"committed task and notification precede synchronous Steam capture");
+    check(fixtureFanCount==1&&suspendQueued==0,"handoff precedes capture and pause waits for the original capture");
+    if(!wakeDuringPrepare)return;
+    at(nowTick+2386125);
+    check(suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr)==ERROR_SUCCESS,
+          "wake entered the same Dispatch while Steam capture held the UI handler");
+   };
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+   fixtureResumeStageHook=nullptr;
+   check(currentPowerGeneration()==before+1&&fixtureFanCount==1&&visits["steam-prepare"]==1&&
+         visits["suspending-public"]==1&&suspendQueued==(wakeDuringPrepare?0u:1u),
+         "only an original suspend without later wake ingress may submit pause");
+   if(wakeDuringPrepare){
+    const auto wake=g_sleepPowerDispatch.latestResumeBoundary();
+    check(g_powerLifecycle==PowerLifecycle::Suspending&&g_sleepPowerDispatch.hasPending(),
+          "wake ingress has not manufactured Ready or consumed pending delivery");
+    broadcast(g_hwnd,kSleepPowerForwardMessage,wake.type,static_cast<LPARAM>(wake.sequence));
+    check(g_powerLifecycle==PowerLifecycle::Ready&&!g_sleepPowerDispatch.hasPending()&&suspendQueued==0,
+          "the existing wake owner processes the original receipt exactly once");
+   }
+   check(requestCount==requestsBefore,"capture return grants no system sleep action");
   }else if(selected=="suspend-prepare"){
    fault="steam-prepare";g_sgSleepQueryGateClosed=false;g_sgSleepQueryOwnsGeneration=false;
    const auto before=currentPowerGeneration();bool escaped=false;try{broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);}catch(...){escaped=true;}
@@ -781,6 +1031,108 @@ int main(int argc,char** argv){
          "an owned query without a button cancels to Ready even with entry repair enabled");
    check(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
          "the original broadcast queued automatic sleep without an original button");
+   for(const auto code:{PBT_APMQUERYSUSPENDFAILED,PBT_APMQUERYSTANDBYFAILED})for(const unsigned stage:{0U,1U,2U,3U}){
+    g_sgKernelCycles.reset();
+    if(g_powerLifecycle!=PowerLifecycle::Ready){at(nowTick+50);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);}
+    // The inert abort leaf does not clear the scalar query latch.
+    g_sgSleepQueryOwnsGeneration=g_sgSleepQueryGateClosed=false;g_sgSleepQueryGeneration=0;
+    at(nowTick+2000);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPEND,0);
+    check(g_sgSleepQueryOwnsGeneration&&g_powerLifecycle==PowerLifecycle::Suspending,"query journal: missing provisional query");
+    const auto gen=currentPowerGeneration();const auto published=g_sgLatestSleepEntryFileTime.load();
+    const auto closed=g_sgClosedSleepIntentFileTime.load();const auto stops=fixtureQueryTimeoutStops;
+    const auto cancels=abortCount;const auto notices=visits["common-resuming"];
+    at(nowTick+10);ymcc::sleeppower::Dispatch::Receipt receipt;
+    g_sleepPowerDispatch.callback(code,nowTick,[&](const auto& row){receipt=row;return true;},nowFile);
+    check(receipt.sequence&&receipt.fileTime100ns==nowFile,"query journal: missing original rejection receipt");
+    at(nowTick+10);const auto stamp=stage==2?receipt.fileTime100ns:nowFile;
+    if(stage==1)fixtureQueryTimeoutHook=[]{g_sgKernelCycles.record(506,{nowFile,currentPowerGeneration(),1});};
+    else if(stage==3){
+     g_sgNonUserWakeObserved=true;
+     fixtureSleepFactHook=[](const char* event){if(std::strcmp(event,"unexpected-wake-cleared")==0)
+      g_sgKernelCycles.record(506,{nowFile,currentPowerGeneration(),1});};
+    }else g_sgKernelCycles.record(506,{stamp,gen,1});
+    broadcast(g_hwnd,kSleepPowerForwardMessage,code,static_cast<LPARAM>(receipt.sequence));
+    fixtureQueryTimeoutHook=nullptr;fixtureSleepFactHook=nullptr;
+    const bool canceled=abortCount!=cancels;const bool notified=visits["common-resuming"]!=notices;
+    std::cout<<"QUERY_JOURNAL_506 "<<json{{"code",code},{"stage",stage},{"timeoutStops",fixtureQueryTimeoutStops-stops},
+     {"canceled",canceled},{"notified",notified},{"intentClosed",g_sgClosedSleepIntentFileTime.load()!=closed}}.dump()<<std::endl;
+    check(currentPowerGeneration()==gen&&g_sgLatestSleepEntryFileTime.load()==published&&g_sgKernelCycles.latest().entry.at==stamp,
+     "query journal: injection was not journal-only");
+    check(g_sgClosedSleepIntentFileTime.load()==(stage>=2?receipt.fileTime100ns:closed),
+      "query journal: cancellation extended its cutoff past the original receipt");
+    if(stage!=2){
+     check(!canceled&&!notified&&g_sgSleepQueryOwnsGeneration&&
+       g_powerLifecycle==PowerLifecycle::Suspending,"query journal: old query rejected the successor or notified Ready");
+     check(fixtureQueryTimeoutStops-stops==(stage!=0?1U:0U),"query journal: already superseded query retired the timeout");
+    }else check(canceled&&notified&&g_powerLifecycle==PowerLifecycle::Ready&&fixtureQueryTimeoutStops==stops+1,
+     "query journal: equal timestamp suppressed the original cancellation");
+    check(!g_sleepPowerDispatch.hasPending()&&!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+      "query journal: receipt did not drain or unexpected automatic power work appeared");
+   }
+   (void)sgModernStandbyRepairCapability(true);
+   for(const unsigned evidence:{0U,1U,3U,4U,5U,2U}){
+    g_sgKernelCycles.reset();
+    if(g_powerLifecycle!=PowerLifecycle::Ready){at(nowTick+50);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);}
+    g_sgSleepQueryOwnsGeneration=g_sgSleepQueryGateClosed=false;g_sgSleepQueryGeneration=0;
+    at(nowTick+2000);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPEND,0);
+    check(g_sgSleepQueryOwnsGeneration&&g_sgRepairEligible,"query proof: missing provisional query");
+    const auto intent=nowFile;
+    g_sgLastPowerButtonSleepIntentFileTime=intent;
+    g_sgLatestUserSleepEntryFileTime=intent;
+    g_sgLastKernel506EventFileTime=evidence==0?intent-1:intent;
+    g_sgLastKernel506Reason=evidence==1?3:1;
+    at(nowTick+10);
+    ymcc::sleeppower::Dispatch::Receipt rejection;
+    check(g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPENDFAILED,nowTick,
+      [&](const auto& row){rejection=row;return true;},nowFile),"query proof: original rejection captured");
+    at(nowTick+80);
+    const auto cancels=abortCount;
+    const auto notices=visits["common-resuming"];
+    if(evidence==4)suspendConfiguredMode=SgSleepMode::ButtonPolicyUnconfirmed;
+    if(evidence==5)suspendConfiguredMode=SgSleepMode::S4;
+    if(evidence==3)fixtureQueryTimeoutHook=[] {
+      if(suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr)!=ERROR_SUCCESS)
+       throw std::runtime_error("query proof: resume callback failed");
+    };
+    broadcast(g_hwnd,kSleepPowerForwardMessage,rejection.type,static_cast<LPARAM>(rejection.sequence));
+    fixtureQueryTimeoutHook=nullptr;
+    suspendConfiguredMode=SgSleepMode::S3;
+    std::cout<<"QUERY_BUTTON_PROOF "<<json{{"evidence",evidence},{"retry",sgSleepRetryActive()},{"timer",bool(timerDue)}}.dump()<<std::endl;
+    if(evidence==3){
+     const auto resume=g_sleepPowerDispatch.latestResumeBoundary();
+     check(resume.sequence>rejection.sequence&&g_sleepPowerDispatch.hasPending()&&
+           !sgSleepRetryActive()&&!timerDue&&!requestCount&&abortCount==cancels&&visits["common-resuming"]==notices&&
+           g_powerLifecycle==PowerLifecycle::Suspending,"query proof: obsolete rejection raced the pending resume");
+     broadcast(g_hwnd,kSleepPowerForwardMessage,resume.type,static_cast<LPARAM>(resume.sequence));
+     check(!g_sleepPowerDispatch.hasPending()&&g_powerLifecycle==PowerLifecycle::Ready,
+           "query proof: only the existing resume owner restores Ready");
+     continue;
+    }
+    check(!g_sleepPowerDispatch.hasPending()&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+          "query proof: receipt leaked or synchronously dispatched sleep");
+    check(sgSleepRetryActive()==(evidence==2)&&bool(timerDue)==(evidence==2),
+          "query proof: retry needs the exact button entry and a still-confirmed sleep action");
+    if(evidence!=2)check(g_powerLifecycle==PowerLifecycle::Ready,"query proof: cancellation did not recover Ready");
+    else check(g_sgTask.retryEntryFileTime==rejection.fileTime100ns&&rejection.fileTime100ns<nowFile,
+          "query proof: delayed rejection must not extend its retry cutoff to dispatch time");
+   }
+   const auto retryDue=timerDue;
+   const auto retryCutoff=g_sgTask.retryEntryFileTime;
+   at(nowTick+1);
+   fixtureSleepFactHook=[](const char* event) {
+    if(std::strcmp(event,"power-broadcast")==0)
+     suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr);
+   };
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPENDFAILED,0);
+   fixtureSleepFactHook=nullptr;
+   const auto pendingResume=g_sleepPowerDispatch.latestResumeBoundary();
+   check(pendingResume.type==PBT_APMRESUMECRITICAL&&g_sleepPowerDispatch.hasPending(),
+         "active retry: critical resume must be pending behind the rejection");
+   check(sgSleepRetryActive()&&timerDue==retryDue&&g_sgTask.retryEntryFileTime==retryCutoff&&!requestCount,
+         "active retry: obsolete rejection canceled or advanced existing retry before resume delivery");
+   broadcast(g_hwnd,kSleepPowerForwardMessage,pendingResume.type,static_cast<LPARAM>(pendingResume.sequence));
+   check(!g_sleepPowerDispatch.hasPending()&&!requestCount,
+         "active retry: original resume must drain without an automatic sleep call");
   }else throw std::runtime_error("unknown exact scenario");
   std::cout<<json{{"scenario",selected},{"assertions",assertions},{"faultHit",faultHit},{"visits",visits},{"completeActualBroadcast",selected.rfind("common-",0)!=0},{"completeActualCommonEntry",true},{"queueCalls",fixtureWakeQueueCalls},{"queueGeneration",fixtureWakeQueueGeneration},{"queueKind",fixtureWakeQueueKind},{"lifecycle",static_cast<int>(g_powerLifecycle.load())},{"frozen",frozen},{"osSleepDeviceOrUserProcesses",false}}.dump()<<'\n';return 0;
  }catch(const std::exception& e){std::cout<<json{{"scenario",selected},{"assertions",assertions},{"failed",e.what()},{"faultHit",faultHit},{"suspendQueued",suspendQueued},{"sensorCancels",fixtureSensorCancels},{"sensorPosts",fixtureSensorPosts},{"sensorBindings",fixtureSensorBindings},{"sensorResets",fixtureSensorResets},{"recordCalls",fixtureActualRecordCalls},{"monitorArmed",g_monitorEntryFailureTimerArmed},{"classificationGeneration",g_sgResumeClassification.generation.load()},{"queueCalls",fixtureWakeQueueCalls},{"queueGeneration",fixtureWakeQueueGeneration},{"lifecycle",static_cast<int>(g_powerLifecycle.load())},{"frozen",frozen},{"nativeQueueSize",g_sgWorkQ.size()},{"nativeWakeRevision",g_sgWorkWakeRevision},{"explicitWakeGeneration",g_sgLastQueuedGameWake.generation},{"pauseFence",g_sgLastQueuedGameWake.wakeManualPauseFence},{"visits",visits},{"power",g_sleepPowerDispatch.snapshot()}}.dump()<<'\n';return 1;}

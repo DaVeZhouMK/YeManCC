@@ -1,7 +1,7 @@
 import { app, fs, shell, windowApi } from '@/bridge/api';
 import { invoke, on, IpcRemoteError } from '@/bridge/ipc';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
 
 /**
  * Preparation gate for the Custom Steam Library integration.
@@ -239,13 +239,16 @@ async function submitSessionMutation<T extends boolean | LaunchReceipt>(kind: Mu
 // shutting-down IPC endpoint must never delay opening/closing the library.
 const WINDOW_HANDOFF_TIMEOUT_MS = 800;
 
-function requestYeManWindowAction(action: 'minimize' | 'show'): void {
+type WindowHandoffPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+
+function requestYeManWindowAction(action: 'minimize' | 'show', permit: WindowHandoffPermit): void {
+  if (!permit.current()) return;
   try {
     // window.show follows the same path as clicking the YMCC taskbar button:
     // SW_RESTORE for a minimized window, otherwise SW_SHOW. Do not use
     // SW_MAXIMIZE here because that changes a normal window's saved size and
     // position instead of restoring the state the user left it in.
-    const request = action === 'minimize' ? windowApi.minimize() : windowApi.show();
+    const request = action === 'minimize' ? windowApi.minimize(permit.wire) : windowApi.show(permit.wire);
     void Promise.race([
       request,
       new Promise<boolean>(resolve => {
@@ -427,12 +430,14 @@ export async function readCustomSteamLibrarySummary(): Promise<CustomSteamLibrar
   return null;
 }
 
-function clearSessionWatch(): void {
+function clearSessionWatch(onRetired?: () => void): void {
   const watch = sessionWatch;
   sessionWatch = null;
   if (!watch) return;
   if (watch.timer !== null) clearTimeout(watch.timer);
   watch.timer = null;
+  // A final handoff keeps the existing power subscription until it has sent.
+  onRetired?.();
   watch.detachHints?.();
   watch.detachHints = null;
   watch.read?.abort(); // Forget only the read's local IPC wait, not native work.
@@ -497,67 +502,63 @@ function beginSessionWatch(generation: number, powerInterrupted = false, handoff
     queueRead(returnDelay());
   };
   const visibilityChanged = () => { if (document.visibilityState === 'visible') hintReturn(); };
-  const close = async (event: 'closed' | 'conflict', detail?: { inputOwner?: string; pid?: number; startupError?: string }) => {
-    if (!current()) return;
+  const close = async (permit: WindowHandoffPermit, event: 'closed' | 'conflict', detail?: { inputOwner?: string; pid?: number; startupError?: string }) => {
+    if (!current() || !permit.current()) return;
     // Retire synchronously. A late disable receipt must never clear a newer
     // watch, and a queued disable must check generation before it is sent.
     recoveredLaunch = undefined;
-    clearSessionWatch();
-    requestYeManWindowAction('show');
+    clearSessionWatch(() => requestYeManWindowAction('show', permit));
     await stopNativeIntegrationSession(generation);
     if (generation !== sessionGeneration) return;
     window.dispatchEvent(new CustomEvent('customSteamLibrary:' + event, { detail }));
   };
   const poll = async () => {
     if (!admitted() || watch.read) return;
+    const permit = captureSharedPowerPublicationPermit();
     returnCheckAt = null;
     readStartedAt = Date.now();
     const read = new AbortController();
     watch.read = read;
     const readCurrent = () => admitted() && watch.read === read;
     const confirmClose = async () => {
-      if (!readCurrent()) return false;
-      const scope = sharedPowerWriteScope(getSharedPowerLifecycle());
+      if (!readCurrent() || !permit?.current()) return false;
       const acceptPower = beginSharedPowerLifecycleReadback({ confirmReady: true });
       const fresh = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, {
         signal: read.signal, timeoutMs: 3000,
       }).catch(() => null);
       if (!fresh || !readCurrent()) return false;
       acceptPower(fresh);
-      const publicState = getSharedPowerLifecycle();
-      const confirmed = sharedPowerWriteScope(publicState);
       const observed = sharedPowerWriteScope(fresh);
-      return readCurrent() && fresh.known === true && fresh.scopeReadbackPending !== true &&
-        publicState?.known === true && publicState.scopeReadbackPending !== true &&
-        fresh.publicationRevision !== undefined && fresh.publicationRevision === publicState.publicationRevision &&
-        !!scope && !!confirmed && !!observed && scope.every((part, i) => part === confirmed[i] && part === observed[i]);
+      return readCurrent() && permit.current() && fresh.known === true && fresh.scopeReadbackPending !== true &&
+        fresh.publicationRevision === permit.wire.powerPublicationRevision && !!observed &&
+        permit.wire.powerScope.every((part, i) => part === observed[i]);
     };
     try {
       const status = await invoke<CustomSteamLibraryStatus>('customSteamLibrary.status', {}, {
         signal: read.signal, timeoutMs: SESSION_STARTUP_GRACE_MS,
       });
-      if (!readCurrent()) return;
+      if (!readCurrent() || !permit?.current()) return;
       if (status.present) {
         watch.observedPresent = true;
         if ((status.compatible === false || status.inputOwner !== 'parent') && await confirmClose() && readCurrent()) {
-          await close('conflict', { inputOwner: status.inputOwner || 'unknown', pid: status.pid });
+          await close(permit, 'conflict', { inputOwner: status.inputOwner || 'unknown', pid: status.pid });
         } else if (handoffPid !== undefined && Date.now() < watch.deadline && readCurrent() &&
           status.compatible === true && status.inputOwner === 'parent' && status.foreground === true && status.pid === handoffPid) {
           handoffPid = undefined;
-          requestYeManWindowAction('minimize');
+          requestYeManWindowAction('minimize', permit);
         }
         return;
       }
       // Preserve the launch grace until a child has actually been observed.
       if (Date.now() < watch.deadline && !watch.observedPresent) return;
       if (await confirmClose() && readCurrent()) {
-        await close('closed', reportStartupFailure('window-not-observed'));
+        await close(permit, 'closed', reportStartupFailure('window-not-observed'));
       }
     } catch {
       // Neither an established child nor a startup interrupted by sleep is
       // proved absent by a transport failure.
-      if (readCurrent() && !watch.observedPresent && !powerInterrupted && Date.now() >= watch.deadline && await confirmClose() && readCurrent()) {
-        await close('closed', reportStartupFailure('window-state-unavailable'));
+      if (permit && readCurrent() && !watch.observedPresent && !powerInterrupted && Date.now() >= watch.deadline && await confirmClose() && readCurrent()) {
+        await close(permit, 'closed', reportStartupFailure('window-state-unavailable'));
       }
     } finally {
       if (current() && watch.read === read) {
@@ -660,6 +661,7 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
       '--protocol=' + CUSTOM_STEAM_LIBRARY_PROTOCOL_VERSION,
       '--parent-pid=' + parentPid,
       '--input-owner=parent',
+      '--workspace-launch-scope=' + powerScope.join(':'),
     ], MUTATION_ACK_MS, false, { powerScope, mutationTicket })) : undefined);
     if (generation !== sessionGeneration) return superseded();
     if (launched?.ok === true) {

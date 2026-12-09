@@ -291,13 +291,21 @@ function Read-YmccOrdinaryUndoRow($File) {
 }
 function Test-YmccUpdaterUserSettingsTarget([string]$Root,[string]$Relative,[switch]$ProtectContainers) {
     if (!$pcDir) { return $false }
-    $base=[IO.Path]::GetFullPath($pcDir).Replace('/','\').TrimEnd('\')
     $target=[IO.Path]::GetFullPath((Join-Path $Root $Relative)).Replace('/','\').TrimEnd('\')
+    $configRoots=@()
+    if ($exeDir) { $configRoots += Join-Path $exeDir 'PowerControl' }
+    $configRoots += $pcDir
     # Ordinary file publication may retire a directory, so protect these
     # exact ancestor names without excluding managed children or old restore rows.
-    if ($ProtectContainers -and $target.Equals($base,[StringComparison]::OrdinalIgnoreCase)) { return $true }
-    if (!$target.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)) { return $false }
-    $path=$target.Substring($base.Length+1)
+    $path=$null
+    foreach ($configRoot in $configRoots) {
+        $base=[IO.Path]::GetFullPath($configRoot).Replace('/','\').TrimEnd('\')
+        if ($ProtectContainers -and $target.Equals($base,[StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if (!$target.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)) { continue }
+        $path=$target.Substring($base.Length+1)
+        break
+    }
+    if ($null -eq $path) { return $false }
     if ($ProtectContainers -and $path -match '\A(?:Sleep|ui-background)\z') { return $true }
     # Mirror PowerControl/settings-baseline.json and the package ownership
     # filter; incoming settings or manifests cannot expand this exclusion.

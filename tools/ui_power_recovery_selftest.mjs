@@ -51,7 +51,7 @@ if(diagnosticsOnly){
   const coverage=await runSharedPowerCases({root,build,test,selection:'diagnostics'});
   const source=fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8');const needle='function getSharedPowerLifecycleDiagnostics() {';assert.equal(source.split(needle).length,2);
   let rejection;try{await runSharedPowerCases({root,build,selection:'diagnostics',powerSource:source.replace(needle,needle+' if(active())deps.read();'),test:async(_name,fn)=>fn()});}catch(error){rejection=error;}
-  assert.equal(rejection?.code,'ERR_ASSERTION','impure getter must be rejected by an actual observation');assert.match(rejection.message,/diagnostics getter must not trigger read/);assert.equal(checks.length,2);
+  assert.equal(rejection?.code,'ERR_ASSERTION','impure getter must be rejected by an actual observation');assert.match(rejection.message,/diagnostics getter must not trigger read/);assert.equal(checks.length,3);
   const result={pass:true,selection:'diagnostics-only',checks,negative:{rejected:true,assertion:rejection.message},coverage,old14Executed:0,old27Executed:0,old6Executed:0,elapsedMs:performance.now()-started};
   if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-diagnostics.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));
  }catch(error){if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-diagnostics-failure.json'),JSON.stringify({pass:false,checks,error:String(error),stack:error.stack,elapsedMs:performance.now()-started},null,2),{flag:'wx'});}throw error;}

@@ -22,6 +22,7 @@ const emit = defineEmits<{
   (event: 'simulate', value: { code: string; buttonIndex?: number; pressed: boolean; axes: readonly number[] }): void;
 }>();
 const persona = computed(() => controllerDiagramPersona(props.persona));
+const diagramLabels = { ps5: 'PS5', steamdeck: 'Steam Deck', xbox: 'Xbox', 'legion-go-s': 'Legion Go S' };
 const model = computed(() => CONTROLLER_DIAGRAMS[persona.value]);
 const displayOemKeys = computed(() => controllerOemDisplayCatalog(persona.value, props.oemKeys));
 const held = ref(new Set<string>());
@@ -124,7 +125,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <figure class="device-diagram" :style="{ '--device-ratio': String(model.width / model.height) }" :data-diagram-persona="persona" :aria-label="`${persona === 'ps5' ? 'PS5' : persona === 'steamdeck' ? 'Steam Deck' : 'Xbox'} 按键与摇杆输入镜像`">
+  <figure class="device-diagram" :style="{ '--device-ratio': String(model.width / model.height) }" :data-diagram-persona="persona" :aria-label="`${diagramLabels[persona]} 按键与摇杆输入镜像`">
     <ControllerVectorArtwork :key="`${persona}-${revision}`" :model="model" :active="paintedControls" :live="liveControls" :available="availableControls" :axes="presentationAxes" />
     <button v-for="control in model.controls" :key="`${persona}-${control.code}`" v-memo="[model, displayOemKeys, interactive, state(control).live, state(control).mapped, state(control).available, moved(control)]" class="device-key" :class="{ live: state(control).live, mapped: state(control).mapped, unavailable: !state(control).available, stick: control.stick != null, displaced: moved(control) }"
       type="button" data-gp-ignore :data-control="control.code" :data-back-index="control.backIndex" :data-oem-key="diagramOemKey(control, displayOemKeys)?.keyId" :data-button-index="control.buttonIndex" :data-axis-index="control.stick != null ? control.stick * 2 : undefined" :style="style(control)" :disabled="!interactive || !state(control).available" :aria-label="control.stick != null ? `${label(control)}；拖动方向，双击按下` : label(control)" :aria-pressed="state(control).live" :data-tooltip="label(control)"

@@ -164,6 +164,37 @@ try {
       if (timeout) m.tick(1500); else m.reads[0].reject(Error('memory bridge unavailable'));
       await flush(); assert.equal(m.state.phase, 'complete'); m.clean(); }
   });
+  await check('Queued foreground refresh uses the fresh publication without replaying retired readback', async () => {
+    const m = memory(); m.controller.start(); m.controller.refresh();
+    m.controller.powerObservationChanged(false, true);
+    m.controller.powerObservationChanged(false, true);
+    await flush();
+    assert.equal(m.reads[0].signal.aborted, true);
+    assert.equal(m.reads.length, 2, 'original foreground demand still owns one read');
+    m.reads[0].resolve(snapshot('complete', 100));
+    m.controller.powerObservationChanged(false, true);
+    assert.equal(m.reads[1].signal.aborted, true);
+    m.reads[1].resolve(snapshot('complete', 101));
+    await flush();
+    assert.equal(m.state.phase, 'unverified');
+    assert.equal(m.reads.length, 2, 'no read loop during publication churn');
+    m.controller.powerObservationChanged(true, true);
+    await flush(); assert.equal(m.reads.length, 3);
+    m.reads[2].resolve(snapshot('current', 2));
+    await flush(); assert.equal(m.state.phase, 'current'); m.clean();
+  });
+  await check('NonReady cancels queued foreground refresh and preserves canonical setup deadline', async () => {
+    const m = memory(); m.controller.start();
+    m.emit(snapshot('installing', 7)); m.tick(1000);
+    m.controller.refresh();
+    m.controller.powerObservationChanged(true, false);
+    await flush(); assert.equal(m.reads.length, 1);
+    assert.equal(m.state.phase, 'installing');
+    m.tick(179000); assert.equal(m.state.phase, 'unverified');
+    assert.match(m.state.detail, /原任务仍在后台/);
+    m.controller.powerObservationChanged(true, true);
+    await flush(); assert.equal(m.reads.length, 2); m.clean();
+  });
   await check('Rejected and synchronously throwing read show unknown, with zero remaining timers', async () => {
     const m = memory(); m.controller.start(); m.reads[0].reject(Error('offline')); await flush();
     assert.equal(m.state.phase, 'unverified'); assert.equal(m.timers.size, 0); m.clean();
@@ -262,6 +293,64 @@ try {
       assert.equal(api.usbipUpgradeHasError(result.status), ['failed', 'admin-required', 'reboot-required'].includes(phase), phase);
     }
     assert.equal(api.usbipUpgradeHasError(api.unverifiedUsbipUpgradeStatus()), false);
+  });
+  await check('Component retires inventory on revision-only power delivery without replaying inventory or installation', async () => {
+    const file = path.join(repo, 'src/components/UsbipUpgradeStatus.vue');
+    const { descriptor } = parse(fs.readFileSync(file, 'utf8'), { filename: file });
+    const built = await build({ stdin: { contents: descriptor.scriptSetup.content + '\nexport { status };',
+      loader: 'ts', resolveDir: repo }, bundle: true, write: false, platform: 'node', format: 'cjs', plugins: [{
+      name: 'usbip-component-ports', setup(b) {
+        b.onResolve({ filter: /^(vue|@\/bridge\/.+)$/ }, ({ path: id }) => ({ path: id, namespace: 'ports' }));
+        b.onLoad({ filter: /.*/, namespace: 'ports' }, ({ path: id }) => ({
+          contents: `module.exports = ports[${JSON.stringify(id)}]`,
+        }));
+      },
+    }] });
+    const ipcReads = [];
+    let mount, unmount, powerListener, subscription, eventHandler;
+    let power = { known: true, generation: 3, suspendSerial: 1, observedNotificationSequence: 5, publicationRevision: 7 };
+    const scope = p => [p.generation, p.suspendSerial, p.observedNotificationSequence];
+    const proof = p => ({ observationOnly: true, observationPower: { powerScope: scope(p), powerPublicationRevision: p.publicationRevision } });
+    const emitPower = (patch, revisionOnly) => {
+      power = { ...power, ...patch };
+      if (!revisionOnly || subscription.observePublicationRevision) powerListener(power);
+    };
+    const ports = {
+      vue: { computed: get => ({ get value() { return get(); } }), shallowRef: value => ({ value }),
+        onMounted: fn => { mount = fn; }, onBeforeUnmount: fn => { unmount = fn; }, onActivated() {}, onDeactivated() {} },
+      '@/bridge/usbipUpgradeStatus': api,
+      '@/bridge/uiLifecycle': { isUiVisible: () => true, onUiVisibilityChange: () => () => {} },
+      '@/bridge/ipc': { on(event, fn) { if (event === 'gamepad.driverSetup') eventHandler = fn; return () => {}; },
+        invoke(_cmd, args, { signal }) { return new Promise(resolve => ipcReads.push({ args, signal, resolve })); } },
+      '@/bridge/powerLifecycleState': { getSharedPowerLifecycle: () => power, sharedPowerOperationKey: p => scope(p).join(':'),
+        sharedPowerWriteScope: scope, onSharedPowerLifecycle(fn, options) { powerListener = fn; subscription = options; return () => {}; } },
+    };
+    const module = { exports: {} };
+    new Function('module', 'ports', 'defineProps', 'window', built.outputFiles[0].text)(module, ports, () => ({}),
+      { addEventListener() {}, removeEventListener() {} });
+    mount();
+    try {
+      const state = () => module.exports.status.value;
+      const oldPower = power;
+      assert.equal(ipcReads[0].args.powerPublicationRevision, 7);
+      eventHandler(snapshot('current', 1, 'A', proof(oldPower)));
+      assert.equal(state().phase, 'current');
+      emitPower({ publicationRevision: 8 }, true);
+      assert.equal(state().phase, 'unverified', 'retire previously displayed inventory at the publication edge');
+      assert.equal(ipcReads[0].signal.aborted, true, 'abort the in-flight inventory receipt on the same edge');
+      ipcReads[0].resolve(snapshot('current', 2, 'A', proof(oldPower)));
+      eventHandler(snapshot('current', 3, 'A', proof(oldPower)));
+      await flush();
+      assert.equal(state().phase, 'unverified', 'late replies and events cannot revive the prior publication');
+      assert.equal(ipcReads.length, 1, 'publication-only delivery does not start another inventory helper');
+      eventHandler(snapshot('installing', 4));
+      emitPower({ publicationRevision: 9 }, true);
+      assert.equal(state().phase, 'installing', 'an actual installation progress event is not retired with inventory');
+      emitPower({ publicationRevision: 10, suspendSerial: 2, observedNotificationSequence: 7 }, false);
+      await flush();
+      assert.equal(ipcReads.length, 2, 'a new admitted scope refreshes the visible page once');
+      assert.deepEqual(ipcReads[1].args, { refreshUsbip: true, powerScope: [3, 2, 7], powerPublicationRevision: 10 });
+    } finally { unmount(); }
   });
   await check('Real component and all three view SFCs compile; details are in active Settings device tab', () => {
     for (const file of files.filter(f => f.endsWith('.vue'))) {

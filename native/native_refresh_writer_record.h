@@ -36,6 +36,7 @@ struct Visibility {
     std::vector<std::string> locationPaths;
     bool beforeCloaking=false; // diagnostic only; never authority to change global cloak
     std::vector<VisibilityPath> paths;
+    bool startupRootObservedHidden=false; // exact issued root observed before cold unhide
 };
 struct Record {
     unsigned schemaVersion=kSchemaVersion;
@@ -45,6 +46,10 @@ struct Record {
     std::optional<Attempt> active;
     std::optional<Visibility> nativeVisibility;
 };
+inline bool startupRefreshOnly(const Record& record) noexcept {
+    return !record.active && record.nativeVisibility && record.nativeVisibility->startupRootObservedHidden &&
+        record.nativeVisibility->paths.empty();
+}
 namespace detail {
 inline bool fail(std::string* error,const char* reason){return targetReturn::detail::fail(error,reason);}
 inline bool text(std::string_view s,std::size_t limit){
@@ -78,7 +83,8 @@ inline bool visibilityInstance(std::string_view value,bool root=false){
 inline bool visibility(const Visibility& v){
     if(v.transactionId.size()>maxAttemptIdBytes||!targetReturn::detail::token(v.transactionId)||
        !targetReturn::detail::process(v.parent)||v.profile!="gpd"||!visibilityInstance(v.physicalRoot,true)||
-       v.locationPaths.empty()||v.locationPaths.size()>maxVisibilityLocations||v.paths.size()>maxVisibilityPaths)return false;
+       v.locationPaths.empty()||v.locationPaths.size()>maxVisibilityLocations||v.paths.size()>maxVisibilityPaths||
+       (v.startupRootObservedHidden&&v.transactionId.rfind("nv-",0)!=0))return false;
     std::set<std::string> locations,paths;
     for(const auto& location:v.locationPaths)if(!text(location,1024)||!locations.insert(targetReturn::detail::fold(location)).second)return false;
     for(const auto& path:v.paths)if(!visibilityInstance(path.instanceId)||
@@ -120,6 +126,7 @@ inline bool encode(const Record& r,std::string& out,std::string* error=nullptr){
                 visibility={{"transactionId",v.transactionId},{"parent",{{"pid",v.parent.pid},{"creationTime",v.parent.creationTime}}},
                     {"profile",v.profile},{"physicalRoot",v.physicalRoot},{"locationPaths",v.locationPaths},
                     {"beforeCloaking",v.beforeCloaking},{"paths",paths}};
+                if(v.startupRootObservedHidden)visibility["startupRootObservedHidden"]=true;
             }
             envelope["nativeVisibility"]=std::move(visibility);
         }
@@ -181,12 +188,17 @@ inline bool decode(std::string_view bytes,Record& out,std::string* error=nullptr
         }
         if(schema==kVisibilitySchemaVersion&&!j.at("nativeVisibility").is_null()){
             const auto& visibilityValue=j.at("nativeVisibility");
-            if(!targetReturn::detail::keys(visibilityValue,{"transactionId","parent","profile","physicalRoot","locationPaths","beforeCloaking","paths"})||
+            const bool startupMarked=visibilityValue.is_object()&&visibilityValue.contains("startupRootObservedHidden");
+            const bool shape=startupMarked
+                ?targetReturn::detail::keys(visibilityValue,{"transactionId","parent","profile","physicalRoot","locationPaths","beforeCloaking","paths","startupRootObservedHidden"})
+                :targetReturn::detail::keys(visibilityValue,{"transactionId","parent","profile","physicalRoot","locationPaths","beforeCloaking","paths"});
+            if(!shape||(startupMarked&&visibilityValue.at("startupRootObservedHidden")!=true)||
                !visibilityValue.at("transactionId").is_string()||!visibilityValue.at("profile").is_string()||!visibilityValue.at("physicalRoot").is_string()||
                !visibilityValue.at("beforeCloaking").is_boolean()||!visibilityValue.at("locationPaths").is_array()||visibilityValue.at("locationPaths").empty()||
                visibilityValue.at("locationPaths").size()>maxVisibilityLocations||!visibilityValue.at("paths").is_array()||visibilityValue.at("paths").size()>maxVisibilityPaths)
                 return detail::fail(error,"visibility-shape-invalid");
             Visibility v;v.transactionId=visibilityValue.at("transactionId").get<std::string>();v.profile=visibilityValue.at("profile").get<std::string>();
+            v.startupRootObservedHidden=startupMarked;
             v.physicalRoot=visibilityValue.at("physicalRoot").get<std::string>();v.beforeCloaking=visibilityValue.at("beforeCloaking").get<bool>();
             if(!process(visibilityValue.at("parent"),v.parent))return detail::fail(error,"visibility-parent-invalid");
             for(const auto& location:visibilityValue.at("locationPaths")){
@@ -246,8 +258,10 @@ inline bool settle(const Record& current,std::uint64_t expectedRevision,const st
 inline bool reserveVisibility(const Record& current,std::uint64_t expectedRevision,const Visibility& allReserved,Record& out,std::string* error=nullptr){
     if(!validRecord(current,error))return false;
     if(expectedRevision!=current.revision)return detail::fail(error,"stale-revision");
-    if(current.nativeVisibility)return detail::fail(error,"visibility-already-active");
-    if(!detail::visibility(allReserved)||allReserved.paths.empty())return detail::fail(error,"visibility-reservation-invalid");
+    // A new explicit isolation can supersede a refresh-only tail atomically.
+    // It must never replace unsettled configuration or a live writer.
+    if(current.nativeVisibility && !startupRefreshOnly(current))return detail::fail(error,"visibility-already-active");
+    if(!detail::visibility(allReserved)||allReserved.paths.empty()||allReserved.startupRootObservedHidden)return detail::fail(error,"visibility-reservation-invalid");
     for(const auto& path:allReserved.paths)if(path.phase!=VisibilityPathPhase::Reserved)return detail::fail(error,"visibility-reservation-must-be-reserved");
     Record candidate=current;candidate.schemaVersion=kVisibilitySchemaVersion;candidate.nativeVisibility=allReserved;
     if(!detail::bump(candidate,error))return false;out=std::move(candidate);return true;
@@ -260,7 +274,7 @@ inline bool migrateLegacyVisibility(const Record& current,std::uint64_t expected
     if(expectedRevision!=current.revision)return detail::fail(error,"stale-revision");
     if(current.schemaVersion!=kSchemaVersion || current.active || current.nativeVisibility)
         return detail::fail(error,"legacy-empty-schema1-required");
-    if(!detail::visibility(issued)||issued.paths.empty())return detail::fail(error,"legacy-visibility-invalid");
+    if(!detail::visibility(issued)||issued.paths.empty()||issued.startupRootObservedHidden)return detail::fail(error,"legacy-visibility-invalid");
     for(const auto& path:issued.paths)if(path.phase!=VisibilityPathPhase::MayHaveIssued)
         return detail::fail(error,"legacy-all-issued-required");
     Record candidate=current;candidate.schemaVersion=kVisibilitySchemaVersion;candidate.nativeVisibility=issued;
@@ -290,6 +304,19 @@ inline bool markVisibilityMayHaveIssued(const Record& current,std::uint64_t expe
         if(!detail::bump(candidate,error))return false;out=std::move(candidate);return true;
     }
     return detail::fail(error,"exact-visibility-path-required");
+}
+// Persist the exact issued root observation separately from path settlement.
+inline bool markStartupRootObservedHidden(const Record& current,std::uint64_t expectedRevision,const std::string& transactionId,Record& out,std::string* error=nullptr){
+    if(!detail::exactVisibility(current,expectedRevision,transactionId,error))return false;
+    const auto& visibility=*current.nativeVisibility;
+    if(current.active||visibility.transactionId.rfind("nv-",0)!=0)return detail::fail(error,"startup-root-owner-unproven");
+    if(visibility.startupRootObservedHidden){out=current;return true;}
+    for(const auto& path:visibility.paths)if(path.phase==VisibilityPathPhase::MayHaveIssued&&
+            targetReturn::detail::fold(path.instanceId)==targetReturn::detail::fold(visibility.physicalRoot)){
+        Record candidate=current;candidate.nativeVisibility->startupRootObservedHidden=true;
+        if(!detail::bump(candidate,error))return false;out=std::move(candidate);return true;
+    }
+    return detail::fail(error,"startup-issued-root-required");
 }
 // Caller has already proved this exact per-path configuration returned. A
 // Reserved entry may be settled without issuing unhide. No proof is inferred.

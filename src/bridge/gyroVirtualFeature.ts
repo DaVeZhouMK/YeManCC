@@ -31,7 +31,10 @@ export function evaluateGyroVirtualFeatureDirectories(
 export function gyroVirtualFeatureEnabled(feature: GyroVirtualFeature): boolean {
   return feature === 'virtual-gamepad' ? virtualGamepadFeatureEnabled.value : gyroMotionFeatureEnabled.value;
 }
-export async function refreshGyroVirtualFeatureAvailability(): Promise<{ virtualGamepad: boolean; gyroMotion: boolean }> {
+type FeatureReadScope = { current: () => boolean; signal?: AbortSignal };
+export async function refreshGyroVirtualFeatureAvailability(scope?: FeatureReadScope): Promise<GyroVirtualFeatureDirectoryState> {
+  const check = () => { if (scope && !scope.current()) throw Error('Feature read retired'); };
+  check();
   const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
   if (isDev) {
     const detail = evaluateGyroVirtualFeatureDirectories({ virtualGamepad: true, gyroMotion: true });
@@ -41,10 +44,13 @@ export async function refreshGyroVirtualFeatureAvailability(): Promise<{ virtual
     window.dispatchEvent(new CustomEvent('gyro-virtual:visibility', { detail }));
     return detail;
   }
-  const [virtualGamepad, gyroMotion] = await Promise.all([
-    fs.exists(`${featureAssetsRoot}\\${VIRTUAL_GAMEPAD_ASSET_FOLDER}`).catch(() => false),
-    fs.exists(`${featureAssetsRoot}\\${GYRO_MOTION_ASSET_FOLDER}`).catch(() => false),
-  ]);
+  const exists = (name: string) => {
+    const request = fs.exists(`${featureAssetsRoot}\\${name}`, undefined, scope?.signal);
+    return scope ? request : request.catch(() => false);
+  };
+  const [virtualGamepad, gyroMotion] = await Promise.all([exists(VIRTUAL_GAMEPAD_ASSET_FOLDER), exists(GYRO_MOTION_ASSET_FOLDER)]);
+  check();
+  if (scope && (typeof virtualGamepad !== 'boolean' || typeof gyroMotion !== 'boolean')) throw Error('Unknown feature directory state');
   const detail = evaluateGyroVirtualFeatureDirectories({ virtualGamepad, gyroMotion });
   virtualGamepadAssetsPresent.value = detail.virtualGamepad;
   gyroMotionAssetsPresent.value = detail.gyroMotion;
@@ -53,8 +59,8 @@ export async function refreshGyroVirtualFeatureAvailability(): Promise<{ virtual
   return detail;
 }
 export function getGyroVirtualFeatureAssetsRoot(): string { return featureAssetsRoot; }
-export async function gyroVirtualCaptureEnabled(): Promise<boolean> {
-  const detail = await refreshGyroVirtualFeatureAvailability();
+export async function gyroVirtualCaptureEnabled(scope?: FeatureReadScope): Promise<boolean> {
+  const detail = await refreshGyroVirtualFeatureAvailability(scope);
   // Native input capture/InputHost use the two feature directories as one
   // atomic test surface. Keep diagnostics/logging readiness on the same gate
   // so a partial package cannot advertise capture that native will refuse.

@@ -235,7 +235,7 @@ public:
         acceptedSession.store(neutralAccepted?session:0,std::memory_order_release);
         if(!neutralAccepted)requestCheck();
     }
-    bool begin(HWND h,Binding b,Ports p) noexcept {
+    bool begin(HWND h,Binding b,Ports p,const std::function<bool()>* setupCurrent=nullptr) noexcept {
       std::shared_ptr<const Binding> admitted;
       try {
         if(ending||active()||owner||!h||!IsWindow(h)||IsIconic(h)||IsWindowVisible(h)||
@@ -246,7 +246,7 @@ public:
         owner=this;
         const auto releaseAdmission=[](Carrier* self){if(owner==self&&!self->active())owner=nullptr;};
         const std::unique_ptr<Carrier,decltype(releaseAdmission)> admission(this,releaseAdmission);
-        if(!p.current(b))return false;
+        if((setupCurrent&&!(*setupCurrent)())||!p.current(b))return false;
         if(!GetWindowRect(h,&original))return false;
         window=h;preparing=true;ports=std::move(p);b.session=++sequence;b.carrier=h;started=GetTickCount64();maintenance=0;
         const LONG_PTR ex=GetWindowLongPtrW(h,GWL_EXSTYLE);
@@ -263,6 +263,14 @@ public:
         owner=this;
         published.store(binding,std::memory_order_release);
         acceptedSession.store(0,std::memory_order_release);
+        const auto stillAdmitted=[&]{
+            if(snapshot()!=binding)return false;
+            const auto checkCurrent=ports.current;
+            const bool current=(!setupCurrent||(*setupCurrent)())&&checkCurrent&&checkCurrent(*binding);
+            if(snapshot()!=binding)return false;
+            if(!current)end("admission-revoked-during-setup");
+            return current;
+        };
         SetLastError(ERROR_SUCCESS);
         const bool styleReady=SetWindowLongPtrW(h,GWL_EXSTYLE,(ex|addedEx)&~removedEx)||GetLastError()==ERROR_SUCCESS;
         if(snapshot()!=binding)return false;
@@ -278,6 +286,7 @@ public:
         if(GetCapture()==h||(GetCapture()&&IsChild(h,GetCapture())))ReleaseCapture();
         if(snapshot()!=binding)return false;
         const auto layout=ports.layout;
+        if(!stillAdmitted())return false;
         const bool laidOut=layout();if(snapshot()!=binding)return false;
         if((directPointer?!IsWindowEnabled(h):IsWindowEnabled(h))||!laidOut){end("layout-or-mouse-gate-failed");return false;}
         constexpr std::array<DWORD,5> events={EVENT_SYSTEM_FOREGROUND,EVENT_OBJECT_REORDER,EVENT_OBJECT_DESTROY,EVENT_OBJECT_SHOW,EVENT_SYSTEM_MINIMIZEEND};
@@ -286,19 +295,21 @@ public:
             if(snapshot()!=binding){if(hook)UnhookWinEvent(hook);return false;}
             hooks[i]=hook;if(!hook){end("event-hook-failed");return false;}
         }
+        if(!stillAdmitted())return false;
         const auto changed=ports.changed;changed(true,"preparing");
-        if(snapshot()!=binding)return false;
+        if(!stillAdmitted())return false;
         if(!SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_FRAMECHANGED)){
             end("show-placement-failed");return false;
         }
-        if(snapshot()!=binding)return false;
+        if(!stillAdmitted())return false;
         ShowWindow(h,SW_SHOWNOACTIVATE);
-        if(snapshot()!=binding)return false;
+        if(!stillAdmitted())return false;
         const auto submit=ports.submit;
         const bool submitted=submit();if(snapshot()!=binding)return false;
         if(!IsWindowVisible(h)||(!b.globalProbe&&root(GetForegroundWindow())!=b.target)||!submitted){
             end("show-or-submit-failed");return false;
         }
+        if(!stillAdmitted())return false;
         if(b.originalUiInput)acceptedSession.store(b.session,std::memory_order_release);
         preparing=false;check(false);if(snapshot()!=binding)return false;
         arm();return snapshot()==binding;

@@ -17,11 +17,12 @@ const settle=()=>new Promise<void>(resolve=>setImmediate(resolve));
 const entry=(id=570,revision=1):GameMediaEntry=>({key:'steam-'+id,appId:id,bindingRevision:revision,status:'ready',ready:true,asset:{id:'asset-'+id,revision:String(revision),kind:'video',extension:'mp4',mime:'video/mp4',bytes:120},url:'http://fixture/'+id,playback:{start:8,end:38,fit:'cover'}});
 const pairedEntry=(id=570,revision=1):GameMediaEntry=>({...entry(id,revision),staticReady:true,dynamicReady:true});
 const nativeProof=(extra:any={})=>({source:'native-steam-bigpicture-foreground',known:true,foreground:true,current:true,mode:'bigpicture',pid:77,birth:'12345',window:'789',ownerEpoch:'focus-1',revision:1,reason:'verified',...extra});
-function fixture(options:{foreground?:unknown;foregroundRead?: (signal?:AbortSignal)=>Promise<unknown>;startReady?:boolean;startAttached?:boolean;lookup?:(target:any)=>Promise<GameMediaEntry>;ensure?:(target:any)=>Promise<GameMediaEntry>;shortcut?:any;shortcutRead?:()=>Promise<any>;nativePower?:boolean;playbackFailed?:(value:any)=>Promise<GameMediaEntry>;reply?:(message:any,options:any)=>Promise<boolean>}={},
+function fixture(options:{foreground?:unknown;foregroundRead?: (signal?:AbortSignal)=>Promise<unknown>;startReady?:boolean;startAttached?:boolean;lookup?:(target:any)=>Promise<GameMediaEntry>;ensure?:(target:any)=>Promise<GameMediaEntry>;shortcut?:any;shortcutRead?:()=>Promise<any>;nativePower?:boolean;readPower?:typeof getSharedPowerLifecycle;playbackFailed?:(value:any)=>Promise<GameMediaEntry>;reply?:(message:any,options:any)=>Promise<boolean>}={},
  shared?:ReturnType<typeof createSharedPowerLifecycleSource>){
- const start=(ports:Parameters<typeof startSteamWallpaperHost>[0])=>startSteamWallpaperHost(shared?{...ports,
+ const start=(ports:Parameters<typeof startSteamWallpaperHost>[0])=>startSteamWallpaperHost({...ports,...(options.readPower?{readPower:options.readPower}:{}),...(shared?{
   onPower:(listener,onReadyRecheck)=>shared.onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck}),
- }:ports);
+  readPower:options.readPower??shared.getSharedPowerLifecycle,
+ }:{})});
  let foregroundChanged:(value:unknown)=>void=()=>{};
  let extension:any,changed:(reason:string,key?:string)=>void=()=>{},resumed:(event:{generation?:number})=>void=()=>{},enabled=true;let opacity=.64;let current=entry();
  let timerId=0,deliveryClock=0;const timers=new Map<number,{fn:()=>void;ms:number;at:number}>();const frames:any[]=[],calls:any[]=[],failures:any[]=[];const peer:MirrorPeer={connection:'1',runId:'a'.repeat(32)};
@@ -580,7 +581,8 @@ await run('playback failure requires the exact delivered revision and selection'
 });
  await run('slow derivative handoff is a single scoped lookup and does not change the next selection',async()=>{
   const original=pairedEntry(),reduced:GameMediaEntry={...original,asset:{...original.asset!,id:'derived-720p30',reducedPlayback:true},url:'http://fixture/derived-720p30'};
-  const f=fixture({lookup:async target=>target.wallpaperPlaybackFallback?original:reduced});
+  const nextProof=deferred();let holdProof=false;
+  const f=fixture({foregroundRead:async()=>holdProof?nextProof.promise:nativeProof(),lookup:async target=>target.wallpaperPlaybackFallback?original:reduced});
   const recovery={contextSeq:1,appId:'570',assetId:reduced.asset!.id,bindingRevision:original.bindingRevision,status:'playback-interrupted'};
   const lookups=()=>f.calls.filter(c=>c.command==='lookup');
   try{
@@ -595,10 +597,42 @@ await run('playback failure requires the exact delivered revision and selection'
    same([f.output().at(-1).contextSeq,f.output().at(-1).entry.assetId],[1,original.asset!.id],'original returns without changing the selection');
    same(f.output().at(-1).fallbackFromAssetId,reduced.asset!.id,'original offer names the exact failed derivative');
    same([f.failures.length,f.calls.filter(c=>c.command==='ensure').length,f.timers.size],[0,0,0],'no cache invalidation, preparation, or new host timer');
-   f.context('570',2,false);await settle();f.context('570',3);await settle();
-   same([f.output().at(-1).contextSeq,f.output().at(-1).entry.assetId],[3,reduced.asset!.id],'reselection after a real withdrawal prefers the verified derivative again');
+   f.context('570',2,false);await settle();
+   same(lookups().length,2,'hidden same-card context does not read media');
+   holdProof=true;
+   f.context('570',3);await settle();
+   same(lookups().length,2,'same-card return cannot read video with the old foreground proof');
+   nextProof.resolve(nativeProof());await settle();
+   same([f.output().at(-1).contextSeq,f.output().at(-1).entry.assetId],[3,original.asset!.id],'same-card return can reuse the original after a fresh proof');
    same(f.output().at(-1).fallbackFromAssetId,undefined,'fresh context does not retain the old fallback receipt');
+   f.context('570',4);await settle();
+   same(f.output().at(-1).entry.assetId,reduced.asset!.id,'reuse is one-shot and does not renew the fallback');
   }finally{f.host.stop();}
+  for(const mode of ['same-card','expired','other-card'] as const){
+   const realNow=Date.now;let now=10000,originalReads=0;Date.now=()=>now;
+   const held=deferred();
+   const sample=fixture({lookup:async target=>{
+    if(target.appId!==570)return pairedEntry(target.appId);
+    if(!target.wallpaperPlaybackFallback)return reduced;
+    if(++originalReads===2)return await held.promise as GameMediaEntry;
+    return original;
+   }});
+   try{
+    sample.context();await settle();sample.status(recovery);await settle();
+    sample.context('570',2,false);await settle();now+=5000;
+    sample.context('570',3);await settle();
+    same(originalReads,2,'visible return started the original lookup: '+mode);
+    now+=mode==='expired'?15000:4;
+    sample.context(mode==='other-card'?'730':'570',4);await settle();
+    const expected=mode==='same-card'?original.asset!.id:mode==='expired'?reduced.asset!.id:pairedEntry(730).asset!.id;
+    same([sample.output().at(-1).contextSeq,sample.output().at(-1).entry.assetId],[4,expected],'only a live same-card reissue inherits the incomplete original lookup hint: '+mode);
+    const count=sample.output().length;held.resolve(original);await settle();
+    same(sample.output().length,count,'retired revisit cannot publish: '+mode);
+    sample.context('570',5);await settle();
+    same(sample.output().at(-1).entry.assetId,reduced.asset!.id,'completed or retired revisit cannot renew the hint: '+mode);
+    same([sample.timers.size,sample.failures.length],[0,0],'reissue adds no timer or writes: '+mode);
+   }finally{sample.host.stop();held.resolve(original);Date.now=realNow;}
+  }
   // A same-card route reissue can beat the original-video lookup. The old
   // publication must not speak for the new context, but its exact hint can.
   for(const mode of ['pending-same-card','pending-new-binding','pending-expired','pending-other-card','pending-hidden','pending-new-peer'] as const){
@@ -702,7 +736,7 @@ await run('playback failure requires the exact delivered revision and selection'
   }
   // Win5 10:11:09-11: Home to Detail reissued the same card within 774 ms.
   // The 01:52:17-19 trace instead has one intervening card before the return.
-  for(const mode of ['same-visible','same-expired','quick','expired','hidden','new-binding','another-card','original-failed','original-unavailable'] as const){
+  for(const mode of ['same-visible','same-expired','quick','field-return','near-expiry','expired','hidden','same-hidden-field','same-hidden-expired','same-hidden-native-denial','new-binding','another-card','original-failed','original-unavailable'] as const){
    const realNow=Date.now;let now=10000,attempt=0;Date.now=()=>now;
    const other=pairedEntry(99),updated=pairedEntry(570,2);
    const sample=fixture({lookup:async target=>{
@@ -719,17 +753,19 @@ await run('playback failure requires the exact delivered revision and selection'
      sample.status({...recovery,assetId:original.asset!.id,status:'playback-failed'});await settle();
     }
     now+=300;
-    if(mode==='hidden'){sample.context('570',2,false);await settle();}
+    if(mode==='hidden'||mode.startsWith('same-hidden')){sample.context('570',2,false);await settle();}
+    if(mode==='same-hidden-native-denial'){sample.foreground(nativeProof({foreground:false,reason:'minimized'}));await settle();}
     if(!mode.startsWith('same-')){sample.context('99',3);await settle();}
     if(mode==='another-card'){sample.context('100',4);await settle();}
-    now+=mode==='expired'||mode==='same-expired'?2700:mode==='same-visible'?474:1700;
+    now+=mode==='expired'||mode==='same-expired'||mode==='same-hidden-expired'?19700:mode==='near-expiry'?19699:mode==='field-return'||mode==='same-hidden-field'?16700:mode==='same-visible'?474:1700;
     ++attempt;
     const readCount=reads().length;
     sample.context('570',5);await settle();
     same(reads().length-readCount,1,'return performs just one lookup: '+mode);
-    const used=mode==='same-visible'||mode==='quick'||mode==='new-binding';
+    const keptOriginal=mode==='same-visible'||mode==='quick'||mode==='field-return'||mode==='near-expiry'||mode==='same-hidden-field';
+    const used=keptOriginal||mode==='new-binding';
     same(reads().at(-1)?.target.wallpaperPlaybackFallback,used?{assetId:reduced.asset!.id,bindingRevision:original.bindingRevision}:undefined,'only exact quick return is eligible: '+mode);
-    same(sample.output().at(-1).entry.assetId,mode==='same-visible'||mode==='quick'?original.asset!.id:reduced.asset!.id,'valid native original result or current derivative: '+mode);
+    same(sample.output().at(-1).entry.assetId,keptOriginal?original.asset!.id:reduced.asset!.id,'valid native original result or current derivative: '+mode);
     same(sample.output().at(-1).fallbackFromAssetId,undefined,'revisit has no new playback-interrupted request: '+mode);
     if(mode==='same-visible'){
      const readCount=reads().length;
@@ -738,7 +774,7 @@ await run('playback failure requires the exact delivered revision and selection'
      sample.context('570',6);await settle();
      same(reads().at(-1)?.target.wallpaperPlaybackFallback,undefined,'one same-card reissue cannot refill the bypass');
      same(sample.output().at(-1).entry.assetId,reduced.asset!.id,'the next independent request still prefers the derivative');
-    }else if(mode==='quick'||mode==='new-binding'){
+    }else if(keptOriginal||mode==='new-binding'){
      sample.context('99',6);await settle();sample.context('570',7);await settle();
      same(reads().at(-1)?.target.wallpaperPlaybackFallback,undefined,'one quick return cannot refill the bypass: '+mode);
     }
@@ -872,6 +908,47 @@ await run('saved OFF survives committed wake without media or enable requests',a
 });
 await run('resume fences pre-sleep asynchronous completion and new connection still requires current context',async()=>{
  let finish!:(entry:GameMediaEntry)=>void;let reads=0;const pending=new Promise<GameMediaEntry>(resolve=>finish=resolve);const f=fixture({lookup:async()=>++reads===1?pending:entry(570,2),ensure:async()=>entry(570,2)});f.context();await settle();f.resume(2);await settle();same(reads,1,'no second read before fresh post-wake visibility');f.context('570',2);await settle();finish(entry(570,1));await settle();same(f.output().at(-1).entry.revision,'2','old pre-sleep revision cannot overwrite wake output');f.connect({...f.peer,connectionRevision:2});const before=f.output().length;f.resume(3);await settle();same(f.output().length,before,'new peer cannot reuse another connection selection');f.context('1091500',1);await settle();same(f.output().at(-1).appId,'1091500','new authenticated peer selection restores playback');f.host.stop();
+});
+
+await run('wallpaper delivery retires an old Ready send before the power callback arrives',async()=>{
+ for(const stage of ['queued','retry','late-receipt','same-scope','sequence-only'] as const){
+  const ready={phase:'ready' as const,generation:19,suspendSerial:1,observedNotificationSequence:21,publicationRevision:21,known:true,hardwareWritesAllowed:true};
+  let current:NonNullable<ReturnType<typeof getSharedPowerLifecycle>>=ready;
+  const listeners=new Map<string,(x:any)=>void>();
+  const shared=createSharedPowerLifecycleSource({read:async()=>({...current}),listen(name,fn){listeners.set(name,fn);return()=>{listeners.delete(name);};}});
+  const publish=()=>listeners.get('power.lifecycleChanged')?.({...current});
+  let finish:((accepted:boolean)=>void)|undefined;
+  const f=fixture({nativePower:true,readPower:()=>current,reply:async message=>{
+   if(message.type!=='wallpaper-ready'||!message.enabled)return true;
+   if(stage==='late-receipt')return new Promise(resolve=>{finish=resolve;});
+   return stage!=='retry'||f.frames.filter(m=>m.type==='wallpaper-ready'&&m.enabled).length>1;
+  }},shared);
+  const positives=()=>f.frames.filter(m=>m.type==='wallpaper-ready'&&m.enabled).length;
+  try{
+   publish();
+   if(stage==='retry'||stage==='late-receipt'){await settle();same(positives(),1,'old transport attempted once while Ready');}
+   current=stage==='same-scope'?{...ready,publicationRevision:22}:stage==='sequence-only'?{...ready,observedNotificationSequence:22,publicationRevision:22}:{...ready,generation:20,suspendSerial:2,observedNotificationSequence:22,publicationRevision:22};
+   if(stage==='retry')await f.fire();
+   if(stage==='late-receipt'){assert.ok(finish);finish(false);}
+   await settle();
+   same(positives(),stage==='queued'||stage==='sequence-only'?0:1,stage+': an old positive write cannot cross the live Ready boundary');
+   same(f.timers.size,0,stage+': no retired retry remains');
+   if(stage==='sequence-only'){
+    publish();await settle();
+    same(f.frames.filter(m=>m.type==='wallpaper-ready'&&m.enabled).map(m=>m.requestContext),[true],'successor Ready requests fresh visibility after retiring the old packet');
+    const wire=f.calls.find(c=>c.command==='deckySidebar.mirrorReply'&&c.args.message.type==='wallpaper-ready'&&c.args.message.enabled).args;
+    same([wire.powerScope,wire.powerPublicationRevision],[[19,1,22],22],'fresh Ready carries its current Native stamp');
+    same('powerScope' in wire.message,false,'power stamp is IPC metadata, not a Steam payload field');
+    same(f.calls.filter(c=>c.command==='lookup').length,0,'no media read before fresh visibility');
+    f.context();await settle();same(f.output().at(-1)?.entry?.assetId,'asset-570','fresh visibility can deliver a current frame');
+   }else if(stage!=='same-scope'){
+    current={...current,phase:'suspending',hardwareWritesAllowed:false,publicationRevision:23};publish();await settle();
+    same(f.frames.filter(m=>m.type==='wallpaper-ready').at(-1)?.enabled,false,'revocation still delivers without Ready');
+    const off=f.calls.filter(c=>c.command==='deckySidebar.mirrorReply'&&c.args.message.type==='wallpaper-ready').at(-1).args;
+    same(Object.keys(off).sort(),['connection','message'],'revocation has no Native power dependency');
+   }
+  }finally{f.host.stop();finish?.(false);}
+ }
 });
 
 await run('same-scope nested Ready retires wallpaper demand over public IPC',async()=>{
@@ -1068,6 +1145,22 @@ await run('a fresh admitted notice can recover an exhausted hidden transport rea
    same(f.timers.size,0,'there is no polling after the read');
   }finally{f.host.stop();(globalThis as any).window=previous;}
  }
+});
+await run('shortcut lookup waits for the live shared scope',async()=>{
+ const fact={phase:'ready' as const,generation:9,known:true,hardwareWritesAllowed:true,
+  notificationPending:false,suspendSerial:1,observedNotificationSequence:21,publicationRevision:21};
+ const shared=createSharedPowerLifecycleSource({read:async()=>({...fact}),listen(){return()=>{};}});
+ let pending=false;
+ const f=fixture({nativePower:true,readPower:()=>{
+  const live=shared.getSharedPowerLifecycle();
+  return pending&&live?{...live,scopeReadbackPending:true}:live;
+ }},shared);
+ try{
+  await settle();pending=true;f.context('4131894616',1,true);await settle();
+  same(f.calls.filter(c=>c.command==='gameMedia.shortcut').length,0,'live readback barrier is checked before account lookup');
+  pending=false;f.context('4131894616',2,true);await settle();
+  same(f.calls.filter(c=>c.command==='gameMedia.shortcut').map(c=>c.args.powerScope),[[9,1,21]],'fresh context reads with its own scope');
+ }finally{f.host.stop();}
 });
 await run('shortcut wire keeps its original notification sequence across a held read',async()=>{
  let fact={phase:'ready',generation:9,known:true,hardwareWritesAllowed:true,notificationPending:false,

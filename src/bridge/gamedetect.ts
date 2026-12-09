@@ -86,7 +86,8 @@ let selectionEpoch = 0;
 let committedSelectionEpoch = 0;
 let invalidationEpoch = 0;
 let cacheDirty = false;
-type ReadOwner = { foreground: boolean; revoked: boolean; power: ReturnType<typeof getSharedPowerLifecycle>; cancellation: AbortController };
+type SummonRead = { generation: number; processCreated: string; current: () => boolean };
+type ReadOwner = { foreground: boolean; revoked: boolean; power: ReturnType<typeof getSharedPowerLifecycle>; cancellation: AbortController; summon?: SummonRead };
 const activeReads = new Set<ReadOwner>();
 const initialPowerWaiters = new Map<ReadOwner, () => void>();
 let stopPower: (() => void) | null = null, startingPower = false;
@@ -121,7 +122,9 @@ function powerMatches(captured: ReturnType<typeof getSharedPowerLifecycle>, now 
   return isSharedPowerLifecycleAdmitted(captured) && isSharedPowerLifecycleAdmitted(now) && samePowerScope(captured, now) &&
     captured?.admissionRevision === now?.admissionRevision;
 }
-function readCurrent(owner: ReadOwner): boolean { return !owner.revoked && (!owner.power || powerMatches(owner.power)); }
+function readCurrent(owner: ReadOwner): boolean {
+  return !owner.revoked && (!owner.power || powerMatches(owner.power)) && (!owner.summon || owner.summon.current());
+}
 // Readiness observers can recover an established target, but do not start cold discovery or polling.
 function hasBackgroundDemand(): boolean { return listeners.size > 0 || (initialized && readinessListeners.size > 0); }
 function retireRead(owner: ReadOwner): void {
@@ -438,6 +441,7 @@ async function observeNative(preferredPid: number, epoch: number, owner: ReadOwn
     const wakeRevisionAtStart = getSharedPowerLifecycle()?.gameWakeRecoveryRevision ?? 0;
     const raw = await invoke<NativeGameSnapshot | null>('game.detect', {
       ...(preferredPid > 0 ? { pid: preferredPid } : {}), automatic,
+      ...(owner.summon ? { summonGeneration: owner.summon.generation, summonProcessCreated: owner.summon.processCreated } : {}),
       expectedPowerGeneration: owner.power!.generation,
       expectedPowerNotificationSequence: owner.power!.observedNotificationSequence,
       ...(owner.power!.suspendSerial === undefined ? {} : { expectedPowerSuspendSerial: owner.power!.suspendSerial }),
@@ -455,6 +459,8 @@ async function observeNative(preferredPid: number, epoch: number, owner: ReadOwn
       throw new Error('Game rules changed while reading');
     }
     const observation = decodeSnapshot(raw, preferredPid);
+    if (owner.summon && observation.game && observation.game.processCreated !== owner.summon.processCreated)
+      throw new Error('Summon process identity changed');
     const wakeRevision = getSharedPowerLifecycle()?.gameWakeRecoveryRevision ?? 0;
     // Discovery started before recovery finished cannot change the target
     // without a fresh read. An explicit PID selection owns its own result.
@@ -500,10 +506,13 @@ async function observeNative(preferredPid: number, epoch: number, owner: ReadOwn
   }
   throw new Error('Game target observation unavailable');
 }
-function readAuthority(preferredPid = 0, background = false): Promise<DetectedGame | null> {
+function readAuthority(preferredPid = 0, background = false, summon?: SummonRead): Promise<DetectedGame | null> {
   ensurePower(); retireReads();
   const pid = Number.isSafeInteger(preferredPid) && preferredPid > 0 ? preferredPid : 0;
-  if (pid && selectionRead?.pid === pid) return selectionRead.promise;
+  const power = getSharedPowerLifecycle();
+  if (summon && (!pid || !summon.current() || !powerMatches(power)))
+    return Promise.reject(new Error('Summon admission expired'));
+  if (pid && selectionRead?.pid === pid && !summon && !selectionRead.owner.summon) return selectionRead.promise;
   if (!pid && selectionRead) return selectionRead.promise;
   if (!pid && normalRead?.epoch === selectionEpoch) {
     // A foreground action can retain a read that began as background discovery.
@@ -511,7 +520,7 @@ function readAuthority(preferredPid = 0, background = false): Promise<DetectedGa
     return normalRead.promise;
   }
   const epoch = pid ? ++selectionEpoch : selectionEpoch;
-  const owner: ReadOwner = { foreground: !background || pid > 0, revoked: false, power: getSharedPowerLifecycle(), cancellation: new AbortController() };
+  const owner: ReadOwner = { foreground: !background || pid > 0, revoked: false, power, cancellation: new AbortController(), summon };
   activeReads.add(owner);
   // Defer native IO until its owner is installed, including reentrant mock/bridge notifications.
   const promise = Promise.resolve().then(() => observeNative(pid, epoch, owner)).catch((error) => {
@@ -568,6 +577,10 @@ export function invalidateExcludeCache(): void { clearGameCache(); }
 export async function refreshGameStatusStrict(preferredPid = 0): Promise<DetectedGame | null> {
   const game = await readAuthority(preferredPid);
   return game ? { ...game } : null;
+}
+export async function refreshSummonedGameStatus(pid: number, summon: SummonRead): Promise<DetectedGame | null> {
+  const game = await readAuthority(pid, false, summon);
+  return summon.current() && game?.pid === pid && game.processCreated === summon.processCreated ? { ...game } : null;
 }
 export async function observeGameStatusStrict(): Promise<void> {
   if (!isGameStatusCurrent()) await readAuthority(0, true);

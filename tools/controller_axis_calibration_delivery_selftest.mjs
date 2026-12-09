@@ -20,7 +20,8 @@ if(serialConfigSupported)for(const name of ['ConfigurationRevision','Configurati
 if(serialConfig)assert(actionHelper,'Config mode must bind the actual existing helper, including raw before');
 if(serialPower)assert([actionPowerField,!!actionTls,!!actionHelper].every(Boolean)||[actionPowerField,!!actionTls,!!actionHelper].every(x=>!x),'Partial action-power source contract; refuse synthetic before helper');
 const currentPower=serialAction?block(main,'static unsigned long long currentPowerGeneration() {'):'',serialJobKind=serialAction?block(main,'enum class SerialJobKind')+';':'';
-const serial=serialType+'\n'+(actionTls?'// Exact production TLS; no synthetic action scope.\n'+actionTls+'\n':'')+mailbox+'\n#define WM_GAMEPAD_SERIAL_EVENT (WM_USER + 16)\n'+posts.join('\n');
+const readyTls=main.match(/^static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;$/m)?.[0]??'';
+const serial=serialType+'\n'+(actionTls?'// Exact production TLS; no synthetic action scope.\n'+actionTls+'\n'+readyTls+'\n':'')+mailbox+'\n#define WM_GAMEPAD_SERIAL_EVENT (WM_USER + 16)\n'+posts.join('\n');
 const uiCase=block(main,'case WM_GAMEPAD_SERIAL_EVENT:'),observe=block(runtime,'static json observe('),tick=block(runtime,'static void tick('),apply=block(runtime,'static json apply('),emit=apply.match(/    (?:gamepadSerialPostOwnedEvent|ipc_emit)\("controller\.axisCalibration\.changed",result\);/g);assert.equal(emit?.length,1);
 const configUiReasons=serialConfigSupported?[...uiCase.matchAll(/\{\s*"reason"\s*,\s*"([^"]+)"\s*\}/g)].map(m=>m[1]):[];
 if(serialConfigSupported)assert.equal(configUiReasons.length,1,'Bind exact actual UI configuration cancellation reason');

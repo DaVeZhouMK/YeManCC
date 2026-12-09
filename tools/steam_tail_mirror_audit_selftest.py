@@ -2,11 +2,11 @@
 import hashlib
 import json
 from pathlib import Path
-import tempfile
 import unittest
 import warnings
 import zipfile
 
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 from log_lane_audit import SteamTailMirrorAudit, audit_zip
 from steam_tail_alias_reader import CONTROLLER_TAIL, RECEIPT, SUFFIX_RECEIPT_KEY, TARGETS, read_steam_tail
 
@@ -22,7 +22,7 @@ class SteamTailMirrorTests(unittest.TestCase):
         return {'schema': 1, 'scope': 'steam', 'maxBytesPerFile': limit, 'files': [self.row]}
 
     def check_archive(self, rows, manifest=None):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-steam-tail-') as root:
             path = Path(root) / 'input.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as archive:
                 warnings.simplefilter('ignore', UserWarning)
@@ -158,7 +158,7 @@ class SteamTailMirrorTests(unittest.TestCase):
                 self.resolve(bad_rows)
 
     def resolve(self, rows):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-steam-tail-') as root:
             path = Path(root) / 'input.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as archive:
                 warnings.simplefilter('ignore', UserWarning)

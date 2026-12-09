@@ -177,6 +177,42 @@ static void tests() {
         const auto result=confirm(r,p);check(result.size()==3&&p.writes.size()==3,"all three orphaned roles repair in one startup transaction");
     }
 }
+static void startupPowerTests() {
+    for(const auto boundary:{2,7,8,9}) {
+        Recovery r; MemoryPort p; bool current=true;
+        p.beforeRead=[&](MemoryPort& m){if(m.reads==boundary)current=false;};
+        const auto allowed=[&]{return current;};
+        for(unsigned t=0;t<=3000;t+=500)r.step(p,t,allowed);
+        check(r.finished&&p.writes.size()==(boundary==9?1u:0u),"permit revoked during read stops unsubmitted roles");
+        current=true;
+        const auto reads=p.reads;
+        check(r.step(p,3500,allowed).empty()&&p.reads==reads,"new Ready cannot rearm a retired startup repair");
+    }
+    Service service;
+    std::atomic<unsigned> calls{0};
+    const auto neverStart=[&]{++calls;return false;};
+    check(service.start(true,{},neverStart,nullptr),"missing revocation event consumes the startup attempt");
+    const auto event=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    check(event!=nullptr,"fixture revocation event");
+    check(service.start(true,{},neverStart,event),"later permit cannot retry the same Service");
+    service.shutdown();
+    check(calls.load()==0,"start without a revocation event never samples COM or starts a worker");
+    Service deferred;
+    std::atomic<unsigned> reports{0};
+    const auto startingThread=GetCurrentThreadId();
+    const auto retiresOnWorker=[&]{
+        ++calls;
+        if(GetCurrentThreadId()==startingThread)return true;
+        SetEvent(event);
+        return false;
+    };
+    const bool started=deferred.start(true,[&](const Attempt&){++reports;},retiresOnWorker,event);
+    const auto workerChecked=WaitForSingleObject(event,2000);
+    deferred.shutdown();
+    CloseHandle(event);
+    check(started&&workerChecked==WAIT_OBJECT_0&&calls.load()==2&&reports.load()==0,
+        "worker rechecks the original permit before its first COM or device operation");
+}
 static void silentControlTests() {
     const std::string before="<?xml version=\"1.0\"?><PROPERTIES>\n<VALUE name=\"preset\" val=\"General\"/>\n<VALUE name=\"power\" val=\"0\"/>\n<VALUE name=\"run_minimized\" val=\"0\"/>\n<VALUE name=\"version\" val=\"1.0.0.0\"/>\n<VALUE name=\"output_device_id\" val=\"player-speaker\"/>\n<VALUE name=\"balance\" val=\"-7.25\"/>\n<VALUE name=\"future_setting\" val=\"opaque&amp;content\"/>\n</PROPERTIES>";
     std::string after;std::wstring reason;
@@ -300,6 +336,8 @@ static int configStorm(const std::filesystem::path& supplied) {
     for(const bool bigEndian:{false,true})test(bigEndian?"UTF16 BE metadata remains exact":"UTF16 LE without BOM remains exact",[&]{const std::wstring text=L"<?xml version='1.0' encoding='UTF-16'?><PROPERTIES><VALUE name='user_note' val='preserved'/></PROPERTIES>";std::string raw;if(bigEndian)raw="\xfe\xff";for(const auto c:text){raw.push_back(static_cast<char>(bigEndian?(c>>8)&255:c&255));raw.push_back(static_cast<char>(bigEndian?c&255:(c>>8)&255));}std::string output;std::wstring reason;check(rewriteConfig(raw,"1.2.6.0",output,reason),"UTF16 rewrite failed");validate(output);check(inspectConfig(output).at(L"user_note").front()==L"preserved","UTF16 unknown field changed");});
 
     for(const bool damaged:{false,true})test(damaged?"process starts after archive, original is restored":"process starts at publication boundary, source is retained",[&]{const auto raw=damaged?std::string("{broken"):standard;put(raw);const auto before=archives();unsigned calls=0;std::wstring reason;check(!prepareConfigAt(file,"1.2.6.0",[&]{return ++calls<3;},reason)&&calls==3&&read()==raw&&archives()==before,"late process startup still publishes or loses original");});
+    test("revoked preset copy leaves no target",[&]{const auto backup=root/L"backup.fac",target=root/L"cancelled.fac";{std::ofstream out(backup);out<<"fixture";}bool copied=false;unsigned checks=0;std::wstring reason;check(!supplementPreset(target,{backup},copied,reason,[&]{return ++checks<2;})&&!copied&&!std::filesystem::exists(target),"revoked copy created a preset");});
+    test("revoked replacement restores only its archived original",[&]{const std::string raw="{broken";put(raw);const auto before=archives();std::wstring reason;unsigned checks=0;check(!prepareConfigAt(file,"1.2.6.0",[]{return true;},reason,[&]{return ++checks<4;})&&checks==4&&read()==raw&&archives()==before,"revoked replacement published or lost original");});
     std::cout<<"FXSOUND_CONFIG_STORM cases="<<count<<" failed="<<failed<<"\n";return failed?1:0;
 }
 int main(int argc,char** argv) {
@@ -319,6 +357,6 @@ int main(int argc,char** argv) {
             }
             CoUninitialize();return 0;
         }
-        CoInitializeEx(nullptr,COINIT_MULTITHREADED);silentControlTests();CoUninitialize();tests();std::cout<<"PASS fxsound recovery + silent control: "<<checks<<" assertions; memory audio/process ports and isolated files only\n";return 0;
+        CoInitializeEx(nullptr,COINIT_MULTITHREADED);silentControlTests();CoUninitialize();tests();startupPowerTests();std::cout<<"PASS fxsound recovery + silent control: "<<checks<<" assertions; memory audio/process ports and isolated files only\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}
 }

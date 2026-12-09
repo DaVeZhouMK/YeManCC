@@ -341,7 +341,59 @@ inline unsigned run() {
         expect(m.disk["entries"][0]["baseline"]==true,"retry retains first baseline");
         m.failWriteCount=1;const auto off=p.restore();expect(off["ok"]==false&&off["status"]["phase"]=="restore-pending","failed OFF retains ownership");
         const auto blocked=p.scan();expect(blocked["ok"]==false&&m.current[device["key"]]==false,"pending OFF cannot start new generation");
+        expect(!blocked.contains("restoreFailureStages"),"blocked scan does not report an attempted restore");
         Policy again(m.ports());expect(again.restore()["ok"]==true&&m.current[device["key"]]==true,"failed OFF retryable after restart");
+    }
+    {
+        Memory m;m.disk=ymcc::staticwake::emptyJournal();
+        auto stale=item("retired", "devices", false);
+        stale.update(Json{{"owned",false},{"stage","external-change"},{"baseline",true},{"error","old-error"}});
+        auto pending=item("pending", "devices", false);
+        pending.update(Json{{"owned",true},{"stage","applied"},{"baseline",true},{"error",""}});
+        m.disk["entries"]={stale,pending};m.current["pending"]=false;
+        m.failSaveAt=1;
+        Policy blocked(m.ports());
+        expect(blocked.restore()["ok"]==false&&m.reads==0&&m.writes==0&&m.disk["entries"][0]["error"]=="old-error",
+               "failed initial restore journal commit touches neither stale diagnostic nor owned target");
+        const auto before=m.saves;
+        Policy retry(m.ports());const auto result=retry.restore();
+        expect(result["ok"]==true&&m.reads==3&&m.writes==1&&m.current["pending"]==true,
+               "retry only observes and restores the still-owned target");
+        expect(m.saves-before==3&&m.disk["entries"][0]["error"]==""&&m.disk["entries"][0]["stage"]=="external-change",
+               "retired diagnostics clear in the initial commit without extra full-journal writes");
+    }
+    {
+        const Json zero={{"observeRead",0},{"prewriteRead",0},{"write",0},{"readback",0},
+            {"readbackMismatch",0},{"softwareSkippedAfterSnapshotFailure",0},{"stop","none"}};
+        for(unsigned mode=0;mode<11;++mode) {
+            Memory m;m.add(device,true);Policy on(m.ports());
+            expect(on.scan()["ok"]==true,"restore stage evidence starts from durable applied state");
+            auto expected=zero;
+            switch(mode) {
+            case 0: m.failReadAt=m.reads+1;expected["observeRead"]=1;break;
+            case 1: m.failReadAt=m.reads+2;expected["prewriteRead"]=1;break;
+            case 2: m.failWriteCount=1;expected["write"]=1;break;
+            case 3: m.failReadAt=m.reads+3;expected["readback"]=1;break;
+            case 4: m.mismatch=true;expected["readbackMismatch"]=1;break;
+            case 5: m.failSaveAt=m.saves+1;expected["stop"]="journal-update-stopped";break;
+            case 6: expected["stop"]="canceled-or-deadline";break;
+            case 7: m.loadFails=true;expected["stop"]="journal-unavailable";break;
+            case 8: m.readStep=90000;m.failReadAt=m.reads+2;expected["prewriteRead"]=1;expected["stop"]="canceled-or-deadline";break;
+            case 9: case 10: expected["stop"]="canceled-or-deadline";break;
+            }
+            auto ports=m.ports();
+            if(mode==9||mode==10)ports.persist=[mode](const Json&,std::string& e){
+                e=mode==9?"operation-deadline-180s":"operation-canceled";return false;
+            };
+            const auto writes=m.writes;
+            Policy off(std::move(ports));const auto r=off.restore(mode==6?0:180000,false);
+            expect(r["ok"]==false&&r.at("restoreFailureStages")==expected,"compact restore result classifies only observed stages");
+            if(mode>=8)expect(m.writes==writes&&m.disk["entries"][0]["owned"]==true&&m.current[device["key"]]==false,
+                "deadline and cancellation issue no write and preserve owned restore debt");
+            m.mismatch=false;m.loadFails=false;m.readStep=0;
+            Policy retry(m.ports());const auto recovered=retry.restore(180000,false);
+            expect(recovered["ok"]==true&&recovered.at("restoreFailureStages")==zero,"successful retry does not carry previous failure counters");
+        }
     }
     {
         Memory m;m.add(ac,2u);m.failWriteCount=1;m.effectOnWriteFailure=true;Policy p(m.ports());
@@ -461,7 +513,8 @@ inline unsigned run() {
         expect(m.snapshotLoads==65&&m.reads==65,"32 writes retain 64 fresh prewrite/readback loads plus first observation");
         const auto loads=m.snapshotLoads;
         expect(p.restore()["ok"]==true&&m.writes==64,"snapshot-enabled ports restore exact baselines");
-        expect(m.snapshotLoads-loads==96,"OFF uses fresh initial/prewrite/readback for all 32 owned items");
+        expect(m.snapshotLoads-loads==(kind=="software"?64u:96u),
+            "OFF uses two fresh reads per software item and retains three per device");
     }
     {
         Memory m;const auto first=item("first","software",software["expected"]),second=item("second","software",software["expected"]);
@@ -604,8 +657,37 @@ inline unsigned run() {
         Policy off(m.snapshotPorts(true));const auto r=off.restore();
         expect(r["ok"]==false&&r["status"]["phase"]=="restore-pending"&&r["status"]["restorePending"]==3,"global OFF read failure never relinquishes owned records");
         expect(m.writes==writes&&m.softwareLoads-loads==1&&m.disk["scanErrors"].size()==1,"OFF global failure is one fresh query and one aggregate, without repeated commands");
+        expect(r.at("restoreFailureStages").at("observeRead")==0&&r.at("restoreFailureStages").at("prewriteRead")==1&&
+            m.disk["scanErrors"][0]["phase"]=="restore-prewrite"&&r.at("restoreFailureStages").at("softwareSkippedAfterSnapshotFailure")==2&&
+            r.at("restoreFailureStages").at("write")==0,"snapshot failure counts one attempted prewrite read, two skipped items and no failed writes");
         m.current["owned1"]=Json::array({"SYSTEM"});m.readStep=0;Policy retry(m.snapshotPorts(true));
         expect(retry.restore()["ok"]==true&&m.current["owned1"]==Json::array({"SYSTEM"})&&m.current["owned0"].empty()&&m.current["owned2"].empty(),"next OFF retries freshly and preserves independent external edit");
+    }
+    {
+        Memory m;
+        for(unsigned i=0;i<70;++i)m.add(item("bulk-off-"+std::to_string(i),"software",software["expected"]),Json::array());
+        Policy on(m.snapshotPorts(true));expect(on.scan()["ok"]==true,"large restore fixture establishes owned changes");
+        const auto loads=m.softwareLoads,writes=m.writes;
+        const auto started=m.tick;
+        m.readStep=1000;
+        Policy off(m.snapshotPorts(true));const auto result=off.restore(180000,false);
+        expect(result["ok"]==true&&result["status"]["restorePending"]==0&&m.softwareLoads-loads==140&&m.writes-writes==70&&
+            m.tick-started==140000,"seventy owned overrides require exactly one live guard and one readback each within the original modeled deadline");
+    }
+    for(const Json& external: {Json::array({"SYSTEM"}),Json::array()}){
+        Memory m;m.add(software,Json::array());Policy on(m.snapshotPorts(true));
+        expect(on.scan()["ok"]==true,"post-prepare edit fixture establishes owned change");
+        auto ports=m.snapshotPorts(true);const auto persist=ports.persist;
+        ports.persist=[&](const Json& next,std::string& e){
+            const bool ok=persist(next,e);
+            if(ok&&next["entries"][0]["stage"]=="restore-prepared")m.current[software["key"]]=external;
+            return ok;
+        };
+        const auto writes=m.writes,loads=m.softwareLoads;
+        Policy off(std::move(ports));const auto result=off.restore();
+        expect(result["ok"]==true&&m.writes==writes&&m.softwareLoads-loads==1&&m.current[software["key"]]==external&&
+            m.disk["entries"][0]["stage"]==(external.empty()?"restored":"external-change"),
+            "fresh compare after preparation preserves external edit and distinguishes external baseline restoration without writing");
     }
     {
         Memory m;const auto a=item("global","software",software["expected"]);m.add(a,Json::array());m.add(ac,2u);m.add(device,true);m.failReadAt=1;m.readStep=2500;
@@ -695,6 +777,7 @@ struct Native {
     std::function<bool()> canceled;
     Native():memory(*operationMemory),softwareCircuit(memory.softwareCircuit),deadline(memory.tick+180000){}
     ymcc::staticwake::Ports ports(){auto p=memory.snapshotPorts(true);p.canceled=canceled;return p;}
+    Json operationWorkTiming() const {return {{"fixture",true}};}
 };
 #define GetTickCount64 runTick
 #include "static_wake_run_binding.inc"
@@ -711,6 +794,7 @@ inline unsigned tests() {
             evidence["elapsedScope"]=="operation-uptime;may-include-suspension;not-CPU-time"&&
             evidence["diagnosticOnly"]==true&&evidence["mandatoryEvidence"]==true&&evidence["detailLogsRequired"]==false,
             "exact native scan returns required uptime-scoped ordinary operation evidence");
+        expect(evidence["workTimingV1"]==Json{{"fixture",true}},"exact native terminal includes the timing port receipt");
         expect(evidence["softwareSnapshot"]["loadAttempts"]==m.softwareLoads&&m.softwareLoads==1&&m.reads==1&&m.observations==2&&m.writes==0,
             "exact native scan reports actual shared snapshot loads rather than candidate or process counts");
         const auto snapshot=m.softwareCircuit.evidence();
@@ -757,7 +841,7 @@ inline unsigned tests() {
         m.current[second["key"]]=Json::array({"SYSTEM"});
         const auto restored=run(true,[](){return false;});const auto evidence=restored["operationEvidence"];
         expect(restored["ok"]==true&&evidence["action"]=="restore"&&evidence["softwareSnapshot"]["loadAttempts"]==m.softwareLoads-priorLoads&&
-            m.softwareLoads>priorLoads&&evidence["softwareSnapshot"]["stoppedOnGlobalFailure"]==false&&
+            m.softwareLoads-priorLoads==3&&evidence["softwareSnapshot"]["stoppedOnGlobalFailure"]==false&&
             !evidence["softwareSnapshot"].contains("firstFailure")&&machineWait==5000&&priorReceipt==applied["operationEvidence"],
             "exact native restore resets per-operation load evidence and cannot leak previous operation error");
         expect(m.writes==priorWrites+1&&m.current[software["key"]].empty()&&m.current[second["key"]]==Json::array({"SYSTEM"})&&

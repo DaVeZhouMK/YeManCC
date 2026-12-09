@@ -207,7 +207,7 @@ async function repairDeckyConnection(event: MouseEvent) {
   try {
     const result=await deckySidebar.repairConnection(steam.pid,steam.birth,state.revision);
     const dispatched=result.ok===true&&result.requestDispatched===true&&result.uncertain!==true;
-    settle(dispatched?'已请求恢复，等待连接':result.ok||result.mutated?'正在确认恢复结果，请稍候':result.reason==='decky-repair-wait'||result.reason==='decky-repair-already-requested'?'已有恢复请求，请稍候':'暂时无法修复，请检查连接状态');
+    settle(dispatched?'已请求恢复，等待连接':result.ok||result.mutated||result.uncertain?'正在确认恢复结果，请稍候':result.reason==='decky-repair-power-expired'?'电源状态已变化，本次未发送修复请求':result.reason==='decky-repair-wait'||result.reason==='decky-repair-already-requested'?'已有恢复请求，请稍候':'暂时无法修复，请检查连接状态');
     if (dispatched && feedback && surface?.isConnected && feedbackEpoch === deckyRepairFeedbackEpoch && sectionEpoch === steamSectionFeedbackEpoch &&
         epoch === deckyViewEpoch && steamActive && isUiVisible() && surface.getClientRects().length &&
         getComputedStyle(surface).visibility === 'visible') sendKeyFeedback('DefaultOk', surface, feedback);
@@ -226,7 +226,10 @@ async function setDeckyEnabled(enabled: boolean, accepted: () => void) {
     }
   }
   catch (error) {
-    const environment=await deckySidebar.environment().catch(()=>null);
+    if (epoch !== deckyViewEpoch) return;
+    const powerExpired=error instanceof Error&&error.message==='DECKY_ENABLE_POWER_EXPIRED';
+    // A revoked enable is not authority for a new disk check after waking.
+    const environment=powerExpired?null:await deckySidebar.environment().catch(()=>null);
     if(epoch===deckyViewEpoch)showNotice(deckySidebarSetupFailure(error,environment));
   }
   finally { if (epoch === deckyViewEpoch) deckyBusy.value = false; }
@@ -733,16 +736,21 @@ function captureSteamButtonFeedback(event: MouseEvent) {
 
 async function launch(accepted?: () => void) {
   if (busy.value) return;
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power);
+  const origin = sharedPowerOperationKey(power);
+  if (!powerScope || !origin) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
   stopSteamConfirmation();
   const intent = ++steamPowerIntent;
+  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() &&
+    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
   ++steamReadEpoch; ++steamObservationEpoch;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamPowerPending = true; busy.value = true; steamPendingTarget.value = 'running';
   try {
-    if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
-    const dispatched = await launchSteam({ userInitiated: true,
-      isCurrent: () => intent === steamPowerIntent && steamActive && isUiVisible() });
-    if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
+    if (!isCurrent()) return;
+    const dispatched = await launchSteam({ userInitiated: true, powerScope, isCurrent });
+    if (!isCurrent()) return;
     if (dispatched) accepted?.();
     // Command return is not proof Steam is running; this is a finite confirmation window.
     // Confirmation only reports the actual mode. Never send another mode command
@@ -753,7 +761,7 @@ async function launch(accepted?: () => void) {
       () => { finishSteamPower(intent); showNotice('Steam 启动后暂未检测到运行进程，请稍后确认。'); },
       () => finishSteamPower(intent));
   } catch (error) {
-    if (intent === steamPowerIntent) showNotice('Steam 启动失败：' + (error as Error).message);
+    if (isCurrent()) showNotice('Steam 启动失败：' + (error as Error).message);
   } finally {
     if (intent === steamPowerIntent && !steamChecking.value) finishSteamPower(intent);
   }
@@ -902,16 +910,22 @@ function removeCustomAddon(event: MouseEvent, addon: SteamLinkedCustomRow) {
 
 async function switchSteamMode(accepted?: () => void) {
   if (busy.value) return;
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power);
+  const origin = sharedPowerOperationKey(power);
+  if (!powerScope || !origin) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
   stopSteamConfirmation();
   const original = steamUiState.value;
   const target = original?.mode === 'desktop' ? 'bigpicture' : original?.mode === 'bigpicture' ? 'desktop' : null;
   const intent = ++steamPowerIntent;
+  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() &&
+    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
   ++steamReadEpoch; ++steamObservationEpoch;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamPowerPending = true; busy.value = true; steamPendingTarget.value = target;
   try {
     const state = await detectSteamState();
-    if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
+    if (!isCurrent()) return;
     acceptSteamState(state);
     if (!state?.known || !state.running) { showNotice('Steam 运行状态已变化，请按当前状态重试。'); return; }
     if (!target || state.mode === 'unknown') { showNotice(state.reason === 'native-ui-mode-unavailable'
@@ -923,16 +937,16 @@ async function switchSteamMode(accepted?: () => void) {
     // Preserve the clicked direction even if Steam changed externally while
     // reading. An already-completed target is a no-op, never an inverse toggle.
     if (state.mode === target) return;
-    await steamUi.switchMode(state, target, { userInitiated: true,
-      onSubmitted: () => { if (intent === steamPowerIntent) accepted?.(); } });
-    if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
+    await steamUi.switchMode(state, target, { userInitiated: true, powerScope,
+      onSubmitted: () => { if (isCurrent()) accepted?.(); } });
+    if (!isCurrent()) return;
     steamPendingTarget.value = target;
     busy.value = false;
     confirmSteamState(target,
       () => { finishSteamPower(intent); showNotice('已提交模式切换，但尚未确认目标界面，请稍后重新检测。'); },
       () => finishSteamPower(intent), state);
   } catch (error) {
-    if (intent === steamPowerIntent) showNotice('Steam 模式切换失败：' + (error as Error).message);
+    if (isCurrent()) showNotice('Steam 模式切换失败：' + (error as Error).message);
   } finally {
     if (intent === steamPowerIntent && !steamChecking.value) finishSteamPower(intent);
   }
@@ -948,21 +962,27 @@ async function onSteamStateClick(event: MouseEvent) {
     if (state?.known && intent === steamPowerIntent) accepted?.();
     return;
   }
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power);
+  const origin = sharedPowerOperationKey(power);
+  if (!powerScope || !origin) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
   const intent = ++steamPowerIntent;
+  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() &&
+    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
   ++steamReadEpoch; ++steamObservationEpoch;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamPowerPending = true; busy.value = true;
   try {
     const state = await refreshSteamState();
-    if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
+    if (!isCurrent()) return;
     if (!state?.known || !state.running || state.pid !== original.pid || state.birth !== original.birth) {
       showNotice('Steam 运行状态或会话已改变，请按当前状态重试。'); return;
     }
     if (state.mode !== 'bigpicture') { showNotice('Steam 已不在大屏模式，已更新当前状态。'); return; }
-    await steamUi.showBigPicture(state, { userInitiated: true,
-      onSubmitted: () => { if (intent === steamPowerIntent) accepted?.(); } });
+    await steamUi.showBigPicture(state, { userInitiated: true, powerScope,
+      onSubmitted: () => { if (isCurrent()) accepted?.(); } });
   } catch (error) {
-    if (intent === steamPowerIntent) showNotice('显示 Steam 大屏失败：' + (error as Error).message);
+    if (isCurrent()) showNotice('显示 Steam 大屏失败：' + (error as Error).message);
   } finally {
     finishSteamPower(intent);
   }

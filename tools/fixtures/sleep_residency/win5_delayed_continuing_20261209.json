@@ -1,0 +1,21 @@
+{
+  "archive": "YeManCC-logs-20261209-182832-10144-291125-1",
+  "archiveSha256": "e42177c2998625dc03e1ccdfdea7b01624eb15c3a1e9f155e6629d48f87205b6",
+  "member": "sleep-facts.log",
+  "memberSha256": "65721970901dae6a8fb2e8d1d4bf85fda92edab853b8cb53db7889daf7d29b8c",
+  "writerInstanceId": "native:10220:134412834419500926",
+  "generation": 8878,
+  "relativeOriginLocal": "2026-12-09 18:06:24.425 +08:00",
+  "offsetBasis": "millisecond local event and journal labels; timeout tick at the observed retirement time is a replay probe, not the recorded reason for retirement",
+  "entry": {"line": 67, "reason": 1, "eventMs": 0, "receiptMs": 997501},
+  "continuing": {
+    "lines": [68, 69], "reason": 16777220, "eventMs": 109, "receiptMs": 997507,
+    "fields": {"DurationInUs": 110285, "SleepEntered": true, "IsCsSessionInProgressOnExit": true, "SleepDurationInUs": 59366, "ScreenOffDurationInUs": 50270, "DripsResidencyInUs": 0, "HwDripsResidencyInUs": 0, "PowerStateAc": true, "BootId": 1, "ScenarioInstanceId": 6, "ScenarioInstanceIdV2": 4}
+  },
+  "successor": {"line": 71, "reason": 16777220, "eventMs": 110, "receiptMs": 997514},
+  "timeoutSettlement": {"line": 79, "receiptMs": 997731},
+  "terminal": {
+    "lines": [84, 85, 87, 89], "reason": 1, "eventMs": 997632, "receiptMs": 998633,
+    "fields": {"DurationInUs": 997522528, "SleepEntered": true, "IsCsSessionInProgressOnExit": false, "SleepDurationInUs": 997364080, "ScreenOffDurationInUs": 157924, "DripsResidencyInUs": 918756051, "HwDripsResidencyInUs": 915768825, "PowerStateAc": true, "BootId": 1, "ScenarioInstanceId": 8, "ScenarioInstanceIdV2": 6}
+  }
+}

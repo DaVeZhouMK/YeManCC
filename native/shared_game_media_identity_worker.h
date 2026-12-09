@@ -211,6 +211,7 @@ inline Json identifyShortcut(const fs::path& root,const Json& target,const Ident
       requireSource();
       if(state==WAIT_OBJECT_0+4)state=WAIT_OBJECT_0;
     }
+    requireCommitCurrent(ports.commitCurrent);
     heartbeat();if(state==WAIT_OBJECT_0||GetTickCount64()-membershipAt>=5000){membershipAt=GetTickCount64();ports.requireCurrent(target,root);}
     if(state==WAIT_OBJECT_0)break;if(state!=WAIT_TIMEOUT)throw std::runtime_error("media-identity-launch-failed");
     if(GetTickCount64()-tick>=ports.timeoutMs)throw std::runtime_error("media-identity-timeout");

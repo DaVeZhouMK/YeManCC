@@ -1,14 +1,65 @@
 import fs from 'node:fs';import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 const file='native/monitor_desktop_hud.h',s=fs.readFileSync(file,'utf8');const cases=[];
+const stack=fs.readFileSync('native/monitor_hud_display_stack.h','utf8');
+const mapping=fs.readFileSync('native/monitor_gamepad_overlay.h','utf8');
+const composition=fs.readFileSync('native/monitor_gamepad_composition.h','utf8');
+const main=fs.readFileSync('native/main.cpp','utf8');
+const controller=fs.readFileSync('src/components/ControllerShortcutsCard.vue','utf8');
 function check(name,test){assert(test,name);cases.push(name)}
 check('global viewport fixed to display, no foreground/client tracking',s.includes('if(s.global){')&&s.includes('r=info.rcWork;')&&!s.includes('foregroundAnchor')&&!s.includes('externalClient'));
 check('global no longer discards all foreground events',!s.includes('if(s->global||!s->hwnd'));
 check('both local-global and game-bound carrier install event hooks',s.includes('try{hook();}')&&!s.includes('try{if(!global)hook();}'));
-check('own HUD feedback events excluded',s.includes('hwnd==s->hwnd||IsChild(s->hwnd,hwnd)')&&s.includes('WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS'));
+check('own HUD feedback events excluded',s.includes('hwnd==s->hwnd||IsChild(s->hwnd,hwnd)')&&stack.includes('WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS'));
 check('event changes coalesced into one window message',s.includes('if(!s->queued){s->queued=true;if(!PostMessageW'));
-check('topmost same-geometry foreground switch stays non-activating',s.includes('SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW'));
-check('same-geometry topmost raise is event or confirmed late global occlusion only',s.includes('else if(hudplacement::needsRaise(s->global,raise,foregroundOccludes(*s,foreground)))')&&s.includes('s->queuedRaise=false;'));
-check('repair checks overlapping topmost foreground and bounded native Z-order, no target binding',s.includes('GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST')&&s.includes('IntersectRect(&intersection,&hud,&game)')&&s.includes('before&&count<128')&&s.includes('GW_HWNDPREV'));
+check('same-geometry foreground switch stays non-activating',stack.includes('SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE')&&s.includes('hudstack::raise(s->hwnd)')&&mapping.includes('hudstack::raise(display,false)'));
+check('same-geometry monitor raise is event or confirmed late global occlusion only',s.includes('hudplacement::needsRaise(s->global,raise,!raise&&s->global&&hudstack::foregroundOccludes(s->hwnd,foreground))')&&s.includes('s->queuedRaise=false;'));
+check('repair checks overlapping topmost foreground and bounded native Z-order, no target binding',stack.includes('GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST')&&stack.includes('IntersectRect(&intersection,&hud,&game)')&&stack.includes('before&&count<128')&&stack.includes('GW_HWNDPREV'));
 check('window geometry never becomes a new telemetry collector',!s.includes('HWiNFO')&&!s.includes('GetSystemTimes')&&!s.includes('PdhCollectQueryData'));
-check('no polling added for foreground follow',(s.match(/SetTimer\(/g)||[]).length===2&&s.includes('static constexpr UINT_PTR leaseTimer'));
-const report={passed:cases.length,cases,actualGameAccepted:false,actualNativeWindowAccepted:false,cpuBenchmark:false};console.log(JSON.stringify(report,null,2));fs.writeFileSync(process.env.YMCC_PLACEMENT_TEST_REPORT||'G:/YeManCC-Work/Build/Tasks/YMCC-Steam-HUD-Probe/global-game-visibility-20261011/NATIVE-SOURCE-SELFTEST.json',JSON.stringify(report,null,2));
+check('native timers are only the existing contact, radial fade and lease timers',
+  (s.match(/SetTimer\(/g)||[]).length===(s.match(/SetTimer\((?:s->hwnd|hwnd),(?:holdTimer|radialFadeTimer|leaseTimer),/g)||[]).length&&!stack.includes('SetTimer('));
+check('mapping shares the watcher and successful desktop-frame cadence, with no own timer',mapping.includes('hudstack::Watch displayWatch_')&&mapping.includes('hudstack::raiseEvent(event)')&&main.includes('if(result&&g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.checkDesktopStack(')&&!mapping.includes('SetTimer('));
+check('desktop and mapping share composition target setup, with one mapping fallback',
+  s.includes('hudcomposition::attachRoot(')&&composition.includes('hudcomposition::attachRoot(')&&
+  composition.includes('DXGI_ALPHA_MODE_PREMULTIPLIED')&&main.includes('ymcc::monitorgamepad::DisplayPath::DesktopComposition')&&
+  mapping.includes('retireShownFrame();layeredFallback_=true;request(owner);')&&mapping.includes('composition_.reset();'));
+check('coordinator seeds only the admitted identity and does not replay old input',main.includes('g_gamepadStatusOverlay.reconcilePower(g_hwnd,admitted')&&main.includes('g_publishedPadPowerScope==scope'));
+check('failed mapping recovery reuses a visible desktop frame once under its current power scope',
+  main.includes('g_gamepadStatusOverlay.needsDesktopRecovery()&&g_desktopMonitorHud.hasVisibleFrame()')&&
+  s.includes('current->armed&&current->layout&&current->hwnd&&IsWindowVisible(current->hwnd)')&&
+  mapping.includes('return paintFailed_&&!desktopRetryUsed_;')&&
+  mapping.includes('if(!useDesktopStack_||!power_[0]||!current_||!current_(power_))return;')&&
+  mapping.includes('if(!monitorVisible||!needsDesktopRecovery())return;')&&
+  mapping.includes('desktopRetryUsed_=true;paintFailed_=false;geometry_=true;'));
+check('transition receipts are retained without logging individual input frames',
+  main.includes('"desktop-hud-event", "monitor-gamepad-display", "screen-touchpads-state"')&&
+  mapping.includes('if(newScope)report(DisplayReceipt::Admitted,scope);')&&
+  mapping.includes('if(first)report(DisplayReceipt::FirstFrame,scope);')&&
+  mapping.includes('report(DisplayReceipt::Withdrawn,prior);'));
+check('disabled controller diagram does not change the mapping follow rule',controller.includes(":diagram-artwork=\"props.persona === 'disabled' ? 'legion-go-s' : undefined\"")&&/constexpr Appearance personaAppearance[^}]*}\s*return Appearance::Xbox;/.test(mapping));
+const report={passed:cases.length,cases,actualGameAccepted:false,actualNativeWindowAccepted:false,cpuBenchmark:false};
+const text=JSON.stringify(report,null,2);
+const output=process.env.YMCC_PLACEMENT_TEST_REPORT;
+if(output){
+  const root=path.resolve(fileURLToPath(new URL('../../../../',import.meta.url)));
+  const target=path.resolve(output);
+  const relative=path.relative(root,target);
+  const parts=relative.split(path.sep);
+  assert.ok(relative&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&!path.isAbsolute(relative),
+    'Report must stay in the workspace');
+  assert.ok(path.extname(target).toLowerCase()==='.json'&&parts.every(part=>
+    !/[:*?<>|"\x00-\x1f]|[. ]$/.test(part)&&
+    !/^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i.test(part)),
+    'Expected an ordinary .json report path');
+  let parent=root;
+  assert.equal(path.relative(parent,fs.realpathSync.native(parent)),'','Workspace is redirected');
+  for(const part of parts.slice(0,-1)){
+    parent=path.join(parent,part);
+    const entry=fs.lstatSync(parent);
+    assert.ok(entry.isDirectory()&&!entry.isSymbolicLink()&&!path.relative(parent,fs.realpathSync.native(parent)),
+      'Report parent is redirected');
+  }
+  fs.writeFileSync(target,text,{flag:'wx'});
+}
+console.log(text);

@@ -310,7 +310,7 @@ const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
 if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_QUICK_APP_LIST_SCOPE_MISMATCH');
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
 if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==14||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
-if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==17||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
+if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==23||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
 if(monitorEditor){
  const requiredCases=['passive gamepad disabled before commit','passive gamepad locked before commit',
   'passive gamepad full position preimage changed','passive gamepad position preserves unrelated appearance'];
@@ -433,7 +433,7 @@ fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n'
 
 // Monitor editor builds are disposable. An explicit output reserves a new
 // directory for the compact receipt only; no source, binary, or settings pair.
-async function runMonitorEditor(){
+async function runMonitorSettingsScope(){
  const workspace=path.resolve('G:/YeManCC-Work'), temp=path.join(workspace,'Temp');
  function plain(target,directory){
   const rel=path.relative(workspace,target);
@@ -459,7 +459,13 @@ async function runMonitorEditor(){
  const libraries=[path.join(tool,'vc/lib/x64'),...['ucrt','um'].map(name=>path.join(sdk,'Lib',version,name,'x64'))];
  for(const dir of [...includes,...libraries])plain(dir,true);
  plain(cl,false);plain(path.join(bin,'link.exe'),false);
- const work=fs.mkdtempSync(path.join(temp,'settings-monitor-editor-'));
+ if(monitorUnderlay&&report){
+  const result=await runBaseline(report,{bin,cl,includes,libraries});
+  fs.writeFileSync(path.join(report,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+  console.log(JSON.stringify(result));
+  return;
+ }
+ const work=fs.mkdtempSync(path.join(temp,monitorUnderlay?'settings-monitor-underlay-':'settings-monitor-editor-'));
  process.env.YMCC_BASELINE_EVIDENCE=work;
  let result, reclaimed;
  try{result=await runBaseline(work,{bin,cl,includes,libraries});}
@@ -490,5 +496,5 @@ async function runMonitorEditor(){
  }
  console.log(JSON.stringify(result));
 }
-if(monitorEditor)await runMonitorEditor();
+if(monitorEditor||monitorUnderlay)await runMonitorSettingsScope();
 else await runBaseline(evidence);

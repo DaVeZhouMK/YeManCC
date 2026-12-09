@@ -47,6 +47,7 @@ export function appPowerResumeSource(app, sleepPlans = null) {
 const calls: any[] = [], retries: any[] = [];
 let observedSharedPower: any = null;
 const getSharedPowerLifecycle=()=>ports.sharedSnapshot?.()??observedSharedPower;
+const isUiPowerReady=(state:any)=>ports.videoReady?.(state)??(!!state&&state.known!==false&&state.phase==="ready"&&state.notificationPending!==true&&state.scopeReadbackPending!==true);
 const onFanPhysicalSuspending=(_notice:any)=>{};
 const isGameStatusCurrent=()=>ports.gameReady?.()??true;
 const subscribeGameTargetReadiness=(callback:any)=>ports.subscribeGameReadiness?.(callback)??(()=>{});
@@ -59,13 +60,18 @@ ${followupDeclaration}
 let resumeRetryTimer:any=null,resumeVideoTimer:any=null;
 ${observationDeclaration}
 ${scopeDeclaration}
+${app.match(/^  let sharedVideoPower: [^\r\n]+;/m)?.[0]??''}
+type SharedPowerLifecycleSnapshot=any;
+const sameBackgroundSleep=(a:any,b:any)=>ports.sameBackgroundSleep?.(a,b)??(!!b&&!b.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(b)&&a.generation===b.generation&&a.suspendSerial===b.suspendSerial&&a.observedNotificationSequence===b.observedNotificationSequence&&(a.admissionRevision??0)===(b.admissionRevision??0));
+const backgroundSource={value:ports.backgroundSource??'fixed'},backgroundKind={value:'video'},dynamicBackgroundActive={value:true},lastFixedBackgroundState=null;
+const applyBackgroundState=(_value:any,source:any)=>{backgroundSource.value=source;ports.backgroundApply?.(source);};
 ${backgroundDeclaration}
 const resumeRetryCounts=new Map<number,number>(),publicResumeQueue=createPowerResumeQueue();
 const resumeQueue=ports.queueOwner?{invalidate(){publicResumeQueue.invalidate();},run(g:any,work:any,continueWork:any){return publicResumeQueue.run(g,(current:any)=>{ports.queueOwner(g,current);return work(current);},continueWork);}}:publicResumeQueue;
 const onAcPower={value:true},documentVisible={value:true},nativeWindowVisible={value:true},backgroundVideoSuspended={value:false};
 const CustomEvent=class {detail:any;constructor(_name:any,options:any){this.detail=options.detail;}};
 const timers=new Map<number,any>();let nextTimer=0;
-const window={setTimeout(fn:any,_ms:any){const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout(id:any){timers.delete(id);}};
+const window={setTimeout(fn:any,_ms:any){const id=++nextTimer;timers.set(id,fn);ports.timer?.(id,_ms,fn);return id;},clearTimeout(id:any){timers.delete(id);}};
 const clearTimeout=(id:any)=>window.clearTimeout(id);
 const networkAccelerationWake={schedule(g:any){calls.push(['network',g]);},observe(){},cancel(){}};
 // PCIe startup has a separate fixture; keep it inert in the resume scheduler.

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { equalSettingsDocuments } from '../bridge/settingsBaseline';
 import BootModePreview from './BootModePreview.vue';
@@ -216,10 +217,12 @@ let widthHeld = false, widthQueue: Promise<void> = Promise.resolve();
 const widthOwner = 'boot-mode-editor-' + Date.now() + '-' + Math.random().toString(36).slice(2);
 function setWidth(expand: boolean) {
   if (!isNativeRuntime || /[?&]__ymccChild=\d+/.test(window.location.hash)) return;
+  const permit = expand ? captureSharedPowerPublicationPermit() : null;
   widthQueue = widthQueue.then(async () => {
     const wanted = expand && !disposed && props.active;
     if (widthHeld === wanted) return;
-    const result = await windowApi.controllerEditorWidth(widthOwner, wanted, 2);
+    if (wanted && !permit?.current()) return;
+    const result = await windowApi.controllerEditorWidth(widthOwner, wanted, 2, permit);
     if (result.ok) widthHeld = wanted;
     else if (wanted) notice.value = '窗口未能加宽，仍可编辑。';
   }).catch(() => { if (!disposed) notice.value = '窗口宽度调整失败，仍可编辑。'; });

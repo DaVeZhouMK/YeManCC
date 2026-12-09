@@ -7,6 +7,8 @@ const notices=[
  {name:'recovering',kind:'recovering',expected:'正在重新接管'},
  {name:'attention',kind:'attention',expected:'风扇自动恢复未完成'},
  {name:'device-gate-long',expected:'机型暂未适配',kind:'device-gate-long',detail:'风扇控制失败：FAN_DEVICE_GATE_DENIED: HC 当前设备未声明 FanControl 能力，设备类型不在允许范围，请确认机型适配后重试'},
+ {name:'device-gate-session-acl',expected:'风扇会话权限异常',kind:'message',detail:'Fan Host 设备门拒绝：System.InvalidOperationException: Fan Host 会话令牌 ACL 不允许私有能力使用'},
+ {name:'device-gate-unclassified',expected:'风扇握手未通过',kind:'message',detail:'Fan Host 设备门拒绝：握手未确认设备支持'},
  {name:'environment',expected:'风扇环境不可用',kind:'message',detail:'风扇 Host 环境不可用：Windows Desktop Runtime 依赖校验失败，无法加载 HandheldCompanion 程序集，请检查安装文件'},
  {name:'timeout',expected:'风扇响应超时',kind:'message',detail:'风扇控制失败：IPC command timed out: http.request，当前风扇请求未响应，请等待现有操作结算后重试'},
  {name:'no-feedback',expected:'正在确认风扇状态',kind:'message',detail:'风扇状态暂不可读，控制意图已保留；正在继续检查…'},
