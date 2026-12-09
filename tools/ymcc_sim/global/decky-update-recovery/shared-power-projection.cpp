@@ -20,6 +20,7 @@
 #include "json.hpp"
 #include "sleep_power_state.h"
 #include "sleep_cancel_ready.h"
+#include "sleep_kernel_cycle.h"
 #include "sleep_wake_admission.h"
 #include "sleep_power_dispatch.h"
 static bool refuseNextRevocationEvent=false;
@@ -80,10 +81,10 @@ static bool deckyFirstRequestThrows=false;
  unsigned connectionChecks=0;
  bool exitFenced()const{return fenced;}
  View snapshot()const{if(deckyFirstAdmission){auto admit=std::exchange(deckyFirstAdmission,{});(void)admit();}return state;}
- bool requestPreparationRefresh(unsigned long long){++deckyFirstOffers;if(deckyFirstRequestThrows)throw std::runtime_error("accepted Decky preparation fault");return true;}
- bool requestBindingRefresh(unsigned long long){++deckyFirstBindings;return true;}
- bool requestLaunchAdmissionRefresh(){++deckyFirstAdmissions;return true;}
- bool requestConnectionCheck(){if(fenced||!state.enabled)return false;++connectionChecks;return true;}
+ bool requestPreparationRefresh(unsigned long long,const ymcc::sleeppower::SharedPowerV1* =nullptr){++deckyFirstOffers;if(deckyFirstRequestThrows)throw std::runtime_error("accepted Decky preparation fault");return true;}
+ bool requestBindingRefresh(unsigned long long,const ymcc::sleeppower::SharedPowerV1* =nullptr){++deckyFirstBindings;return true;}
+ bool requestLaunchAdmissionRefresh(bool=false,std::nullptr_t=nullptr,const ymcc::sleeppower::SharedPowerV1* =nullptr){++deckyFirstAdmissions;return true;}
+ bool requestConnectionCheck(bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr){if(fenced||!state.enabled)return false;++connectionChecks;return true;}
 } g_deckySidebarRuntime;
 [[maybe_unused]] static struct {
  std::vector<ymcc::sleeppower::SharedPowerV1> requests;
@@ -192,6 +193,14 @@ static unsigned count(const char* name){return static_cast<unsigned>(std::count_
 static struct {void sharedPowerChanged(const ymcc::sleeppower::SharedPowerV1& power){stage("ui-presentation",power.generation);}}g_gameOverlay;
 static ymcc::sleeppower::CancellationReady g_sgCancellationReady;
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+static ymcc::sleeppower::KernelCycleObservations fixtureKernelCycles;
+static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG at,ULONGLONG* laterEntry){
+ const auto latest=(std::max)(g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire),
+     static_cast<ULONGLONG>(fixtureKernelCycles.latest().entry.at));
+ if(!at||at>=latest)return false;
+ if(laterEntry)*laterEntry=latest;
+ return true;
+}
 // These projection cases supply only qualified entries. The Fan physical
 // wake fixture separately runs mixed display/sleep records through the owner.
 static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
@@ -412,16 +421,20 @@ static bool radialRetireTouchObservers(){return true;}
 static json radialTouchSourceStatus(){return json::object();}
 struct RadialProjectionPort {
  bool open=false;
+ std::string ownerNonce;
  bool active()const{return open;}
  json create(const std::string& nonce,const json&,const std::string&,int,int){
-  open=true;stage("radial-create",g_powerGeneration.load());return {{"id",1},{"nonce",nonce}};
+  open=true;ownerNonce=nonce;stage("radial-create",g_powerGeneration.load());return {{"id",1},{"nonce",nonce}};
  }
+ bool dismiss(int id,const std::string& nonce,bool){if(!open)return true;if(id!=1||nonce!=ownerNonce)return false;shutdown();return true;}
  void shutdown(){open=false;stage("radial-close",g_powerGeneration.load());}
 };
 static RadialProjectionPort g_radialOverlay;
 [[maybe_unused]] static void radialInputIsolationInvalidate(){g_radialReturning=false;stage("radial-invalidate",g_powerGeneration.load());}
 namespace ymcc::desktophud { static int64_t wallNow(){return 100;} }
-static void nativeShortcutFeedback(const char*,const char*,const char*,const char*){}
+static ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;
+static void nativeShortcutFeedback(const std::string&,const char*,const char*,const std::string&,
+    const json&,unsigned long long,unsigned long long,const json*,const json*,unsigned long long){}
 static bool radialMailboxAccept=true;
 static json radialMailboxData;
 static unsigned radialMailboxAttempts=0;
@@ -440,7 +453,7 @@ static void stampRadialRequest(json& args){
 }
 static void openFixtureWheel(){
  json request=json::object();stampRadialRequest(request);
- g_radialOverlayPermit=std::make_shared<const PowerPolicyWriteScope>(request);g_radialOverlay.open=true;
+ g_radialOverlayPermit=std::make_shared<const PowerPolicyWriteScope>(request);g_radialOverlay.open=true;g_radialOverlay.ownerNonce="wheel";
 }
 static std::atomic<bool> g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false};
 static std::atomic<bool> g_focusIsolationNonSteamFse{false};
@@ -619,6 +632,18 @@ static_assert(cpuFixtureTimerId==CPU_UV_TRIAL_TIMER);
 static void inputCaptureSensorThreadRetryPowerWake(HWND){} // Sensor owner is exercised by the original sensor-power-only selector.
 static void inputCaptureSensorThreadRecoverReturned(HWND){} // Actual STA recovery executes in sleep.gyro-power power-wake.
 [[maybe_unused]] static void retireShowingFileDialog(HWND) noexcept {} // No modal dialog in this projection.
+// Unrelated UI owners are outside this fixture; preserve their actual dispatch order.
+[[maybe_unused]] static void retireShortcutRecordingPower(){}
+[[maybe_unused]] static void reconcileTaskbarLayoutPower(){}
+[[maybe_unused]] static void reconcileWebViewPostShowPower(){}
+[[maybe_unused]] static void reconcileWebViewRecoveryActionPower(){}
+[[maybe_unused]] static bool reconcileWebViewRecoveryWatchdog(bool){return false;}
+[[maybe_unused]] static void reconcileBrowserProfileRecovery(){}
+[[maybe_unused]] static void reconcileRuntimeWebViewRecovery(){}
+[[maybe_unused]] static void reconcileRuntimeWebViewDocument(){}
+[[maybe_unused]] static void reconcileRuntimeWebViewReveal(){}
+[[maybe_unused]] static void reconcileWebViewProcessFailure(){}
+[[maybe_unused]] static void retireRevokedRuntimePresentation(HWND){}
 static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
 static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long){} // Device return executes in the feedback owner.
 @@DELIVERY@@
@@ -631,8 +656,15 @@ static std::atomic<ULONGLONG> g_sgLastPowerButtonSleepIntentFileTime{0},g_sgLast
 static std::atomic<ULONGLONG> g_sgOriginalPowerButtonWakeFileTime{0};
 static ULONGLONG fixtureKernelNow=0;
 [[maybe_unused]] static ULONGLONG sgNowFileTime(){return fixtureKernelNow;}
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept {
+ return fixtureKernelCycles.latestCancellationReadyVetoEntryAt();
+}
 @@CANCELLATION_READY_READBACK@@
+static void fixtureRecordKernelEntry(ULONGLONG at,int reason){
+ fixtureKernelCycles.record(506,{at,currentPowerGeneration(),reason});
+}
 static void fixturePublishRevokingEntry(ULONGLONG at){
+ fixtureRecordKernelEntry(at,1);
  g_sgCancellationReady.observeRevokingKernelEntry(at);
  sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,at);
 }
@@ -649,7 +681,7 @@ static void sgAbortSleepIntent(const char*, ULONGLONG){}
 static struct {void confirmedOriginalUserWake(bool){}} g_sgAutomaticSleepBudget;
 static void sgSleepTimeoutStop(const char*){}
 static void sgClearInternalSleepRequest(const char*){}
-static void sgClearUnexpectedWake(const char*,bool){}
+static void sgClearUnexpectedWake(const char*,bool,ULONGLONG=0){}
 static void sleepRecoveryAutoInteractiveResume(unsigned long long,ULONG,ULONGLONG){++classificationInteractive;}
 static void sgRecordFact(const char*,const json&){++classificationFacts;stage("classification-record",g_powerGeneration.load());}
 static void handlePowerResumeNotification(SgWork,const char*){++classificationHandlerCalls;stage("classification-handler",g_powerGeneration.load());sgCompleteSharedWakeClassification(g_powerGeneration.load());}
@@ -851,6 +883,7 @@ static void reset(){
  // Independent scenarios can rewind their synthetic kernel clock.
  std::destroy_at(&g_sgCancellationReady);
  std::construct_at(&g_sgCancellationReady);
+ fixtureKernelCycles.reset();
  g_powerGeneration.fetch_add(10);g_resumeReadyGeneration=g_powerGeneration.load();g_sharedPowerPublicationRevision.fetch_add(10);g_sharedPowerSuspendSerial.fetch_add(10);
  g_sharedPowerProjectionPending=false;g_sleepPowerRedeliveryArmed=false;g_sensorSuspendCallbackActive=false;g_aiFanMockSession.isolated=false;
  g_msiNativeForegroundPowerHold=true;g_msiNativeForegroundResumePending=true;g_msiNativeForegroundPowerTransitionObserved=true;g_msiNativeForegroundLastResumeGeneration=0;
@@ -1032,7 +1065,11 @@ int main(int argc,char** argv){
             require(commitPowerResume(g_powerGeneration.load(),"fixture-decky-queued-owner"),"original Ready commit succeeds");
             deliverProjection();};
         auto boundary=[&]{++g_sharedPowerSuspendSerial;deliverDeckySuspend();settle();};
-        commit();require(g_steamModeObserver.requests.empty(),"first commit does not use the supplementary port");
+        commit();require(g_steamModeObserver.requests.size()==1&&
+            g_steamModeObserver.requests.front().generation==g_powerGeneration.load()&&
+            g_steamModeObserver.requests.front().suspendSerial==g_sharedPowerSuspendSerial.load(),
+            "first commit offers one mode request under its own Ready scope");
+        g_steamModeObserver.requests.clear(); // Measure subsequent offers independently.
         g_deckySidebarRuntime.connectionChecks=0; // Measure the supplementary scope only.
         if(ordinary){
             fixtureTick.fetch_add(1000);
@@ -1043,12 +1080,14 @@ int main(int argc,char** argv){
             const auto retire=[&]{g_powerLifecycle=PowerLifecycle::Suspending;g_hardwareWriteGate=false;boundary();};
             retire();
             if(control!="ordinary-no-successor"){
-                const auto wave=deckyFirstModeRequests;
+                const auto wave=deckyFirstOffers;
                 g_deckySidebarRuntime.state.enabled=true;
                 g_steamModeObserver.forwardOrdinary=true;
                 ++g_powerGeneration;
                 commit();
-                require(deckyFirstModeRequests==wave+1&&g_steamModeObserver.requests.empty(),"new Ready admits only its original ordinary mode request");
+                require(deckyFirstOffers==wave+1&&g_steamModeObserver.requests.size()==1&&
+                    g_steamModeObserver.requests.front().generation==g_powerGeneration.load(),
+                    "new Ready issues one scoped mode request after the old ordinary read");
                 if(control=="ordinary-retired-ready")retire();
             }
             watchIdle=true;fixtureTick.fetch_add(1000);SetEvent(returnRead.handle);
@@ -1119,7 +1158,9 @@ int main(int argc,char** argv){
                 const bool same=control=="active-health-current",newPower=control=="active-health-new-power";
                 if(newPower)retireScope();
                 else if(!same)++peerRevision;
-                for(unsigned i=0;i<16;++i)require(observer.requestDeckyHealthRefresh(session),"health can join or renew an active wake read");
+                ymcc::sleeppower::SharedPowerV1 healthPower;
+                require(captureSharedPowerLifecycle(healthPower),"health has a current Ready scope");
+                for(unsigned i=0;i<16;++i)require(observer.requestDeckyHealthRefresh(session,healthPower),"health can join or renew an active wake read");
                 require(started==2&&healthWakes==0,"health cannot publish before the active read returns");
                 watchIdle=true;fixtureTick.fetch_add(1000);SetEvent(returnRead.handle);
                 require(WaitForSingleObject(settled.handle,2500)==WAIT_OBJECT_0&&!waitFailed,"active health follow-up resolves to idle");
@@ -1155,7 +1196,9 @@ int main(int argc,char** argv){
             continue;
         }
         if(control=="health-joined-current"||control=="health-joined-retired"){
-            for(unsigned i=0;i<16;++i)require(observer.requestDeckyHealthRefresh(session),"passive Decky health can join its current pending wake");
+            ymcc::sleeppower::SharedPowerV1 healthPower;
+            require(captureSharedPowerLifecycle(healthPower),"health has a current Ready scope");
+            for(unsigned i=0;i<16;++i)require(observer.requestDeckyHealthRefresh(session,healthPower),"passive Decky health can join its current pending wake");
             require(started==1&&healthWakes==0,"coalesced health cannot perform IO or publish early");
         }
         const bool retiredOnly=control=="retired"||control=="health-joined-retired";
@@ -1272,7 +1315,9 @@ int main(int argc,char** argv){
         require(commitPowerResume(generation,"fixture-decky-repeated-ready"),"original Ready commit succeeds");
         deliverProjection();};
     recommit();
-    require(g_steamModeObserver.requests.empty(),"first commit leaves original per-generation Decky wave alone");
+    require(g_steamModeObserver.requests.size()==1&&g_steamModeObserver.requests.front().generation==generation,
+        "first commit offers one current per-generation mode request");
+    g_steamModeObserver.requests.clear();
     recommit();
     require(g_steamModeObserver.requests.empty(),"same revocation recommit does not refresh");
     g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](const auto&){return false;});
@@ -1309,6 +1354,9 @@ int main(int argc,char** argv){
     require(commitPowerResume(generation,"fixture-first-ready"),"first real commit succeeds");
     require(g_steamModeObserver.requests.empty(),"first commit does not issue supplementary mode refresh");
     deliverProjection();
+    require(g_steamModeObserver.requests.size()==1&&g_steamModeObserver.requests.front().generation==generation,
+        "first projected Ready offers one current mode request");
+    g_steamModeObserver.requests.clear();
     // The next Ready is a cancellation;
     // there is no second commit or WM_POWER_RESUME_COMMIT driver for it.
     ++g_sharedPowerSuspendSerial;deliverDeckySuspend();settle();
@@ -1335,7 +1383,7 @@ int main(int argc,char** argv){
     const auto generation=g_powerGeneration.load();
     const auto first=deckyFirstOffers;
     g_steamModeObserver.requests.clear();g_deckySidebarRuntime.state.enabled=true;
-    const auto bindings=deckyFirstBindings,admissions=deckyFirstAdmissions,mode=deckyFirstModeRequests;
+    const auto bindings=deckyFirstBindings,admissions=deckyFirstAdmissions;
     const auto connections=g_deckySidebarRuntime.connectionChecks;
     struct ResetDecky {~ResetDecky(){g_deckySidebarRuntime.state.enabled=false;classificationRetry=false;deckyFirstAdmission={};deckyFirstRequestThrows=false;}} resetDecky;
     g_steamSettingsObserver.value={};g_steamSettingsObserver.value.pid=800;
@@ -1355,9 +1403,13 @@ int main(int argc,char** argv){
     start();
     require(deckyFirstOffers==first&&g_sleepPowerRedeliveryArmed,"known first refusal after notification movement retains delivery");
     drain();
-    require(deckyFirstOffers==first+1&&g_steamModeObserver.requests.empty(),"coalesced first Ready runs the original wave once");
-    require(deckyFirstBindings==bindings+1&&deckyFirstAdmissions==admissions+1&&deckyFirstModeRequests==mode+1&&
-        g_deckySidebarRuntime.connectionChecks==connections+1,"first Ready requests preparation, binding, admission, connection and mode");
+    require(deckyFirstOffers==first+1&&g_steamModeObserver.requests.size()==1&&
+        g_steamModeObserver.requests.front().generation==generation&&
+        g_steamModeObserver.requests.front().observedNotificationSequence==g_sleepPowerDispatch.observedSequence(),
+        "coalesced first Ready offers the original wave once under the latest receipt");
+    require(deckyFirstBindings==bindings+1&&deckyFirstAdmissions==admissions+1&&
+        g_deckySidebarRuntime.connectionChecks==connections,"accepted asynchronous mode defers health until completion");
+    g_steamModeObserver.requests.clear();
     start();require(deckyFirstOffers==first+1&&g_steamModeObserver.requests.empty(),"metadata does not repeat the first wave");
     const auto publication=g_sharedPowerPublicationRevision.load();
     ++g_sharedPowerSuspendSerial;deliverDeckySuspend();settle();
@@ -1367,7 +1419,8 @@ int main(int argc,char** argv){
     g_sharedPowerProjectionPending=true;deliverProjection();
     require(g_steamModeObserver.requests.size()==1,"unchanged Ready does not duplicate the successor shared read");
     ++g_powerGeneration;start();
-    require(deckyFirstOffers==first+2&&g_steamModeObserver.requests.size()==1,"a new generation still receives its original wave");
+    require(deckyFirstOffers==first+2&&g_steamModeObserver.requests.size()==2&&
+        g_steamModeObserver.requests.back().generation==g_powerGeneration.load(),"a new generation still receives its original wave");
     ++g_powerGeneration;deckyFirstRequestThrows=true;start();
     require(deckyFirstOffers==first+3&&diagnostics==std::vector<std::string>{"decky-ready"},"public projection records a failed Decky request after acceptance");
     currentReady();
@@ -1626,6 +1679,11 @@ int main(int argc,char** argv){
   g_sgCancellationReady.bind(generation,base,g_sleepPowerDispatch.observedSleepBoundarySequence());
   fixtureKernelNow=base+100;
   const auto ready=productionSharedPowerLifecycleSnapshot();
+  fixtureRecordKernelEntry(base+7,12);
+  sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,base+7);
+  require(sgRenewCancellationReady(base+5)&&hardwareWriteAllowed(),"display-only 506 does not veto an older Ready renewal");
+  fixtureRecordKernelEntry(base+10,1);
+  require(!sgRenewCancellationReady(base+5)&&hardwareWriteAllowed(),"revoking journal entry vetoes renewal before the live callback updates Ready");
   // Mirror both original 506 watermarks for an entry that revokes control.
   fixturePublishRevokingEntry(base+10);
   const auto denied=productionSharedPowerLifecycleSnapshot();
@@ -2936,6 +2994,25 @@ int main(int argc,char** argv){
       !emitted.back().value("hardwareWritesAllowed",true)&&!projectionQueue&&!g_sleepPowerRedeliveryArmed,
       "after the Native observation settles its original scoped F5 fact reaches WebView exactly once");
  });
+ run("radial-settings-toggle-native-authority",[]{
+  openFixtureWheel();
+  json request={{"wheelId",1},{"nonce","wheel"},{"userInitiated",true},{"expiresAt",4100}};
+  stampRadialRequest(request);
+  ++g_sharedPowerPublicationRevision;
+  require(!radialCloseForPower(request)&&g_radialOverlay.active(),"queued settings close cannot adopt a new publication");
+  stampRadialRequest(request);
+  auto wrongDocument=request;wrongDocument["nativeDocument"]="999";
+  require(!radialCloseForPower(wrongDocument)&&g_radialOverlay.active(),"settings close cannot cross documents");
+  auto expired=request;expired["expiresAt"]=100;
+  require(!radialCloseForPower(expired)&&g_radialOverlay.active(),"expired settings close cannot dismiss");
+  auto incomplete=request;incomplete.erase("powerPublicationRevision");
+  require(!radialCloseForPower(incomplete)&&g_radialOverlay.active(),"partial authority cannot fall through to cleanup");
+  auto wrongWheel=request;wrongWheel["nonce"]="other";
+  require(!radialCloseForPower(wrongWheel)&&g_radialOverlay.active(),"current power cannot dismiss another wheel");
+  require(radialCloseForPower(request)&&!g_radialOverlay.active(),"fresh settings close dismisses its wheel");
+  openFixtureWheel();g_hardwareWriteGate=false;
+  require(radialCloseForPower({{"wheelId",1},{"nonce","wheel"}})&&!g_radialOverlay.active(),"identity-only cleanup still dismisses while not admitted");
+ });
  run("radial-settings-receipt-and-original-delivery",[]{
   radialMailboxAccept=true;radialMailboxAttempts=0;radialMailboxData=nullptr;
   json request=json::object();stampRadialRequest(request);
@@ -2953,12 +3030,20 @@ int main(int argc,char** argv){
   require(oldDocumentRejected&&count("radial-create")==0,"even a late renderer-side create echo cannot claim the replacement document");
   require(radialRequestForPower(request).value("ok",false)&&radialSummonDeliveryCurrent(radialMailboxData),"new documented settings command can enqueue independently");
   const auto current=radialMailboxData;
+  require(current.at("powerPublicationRevision")==request.at("powerPublicationRevision"),"mailbox retains the original settings publication");
+  auto missingPublication=current;missingPublication.erase("powerPublicationRevision");
+  require(!radialSummonDeliveryCurrent(missingPublication),"settings delivery without original publication cannot be admitted");
   auto oldSequence=current;oldSequence["powerNotificationSequence"]=current.at("powerNotificationSequence").get<uint64_t>()+1;
   require(!radialSummonDeliveryCurrent(oldSequence),"document and period equality cannot substitute for the original notification sequence");
   ++g_sharedPowerPublicationRevision;
   require(!radialRequestForPower(request).value("ok",false)&&radialMailboxAttempts==3,"stale exact settings publication cannot enqueue");
+  require(!radialSummonDeliveryCurrent(current),"old queued settings delivery is rejected even while the same scope stays Ready");
+  auto touch=current;touch["source"]="monitor";touch.erase("powerPublicationRevision");
+  require(radialSummonDeliveryCurrent(touch),"scope-only monitor delivery is not retired by publication metadata alone");
+  stampRadialRequest(request);
+  require(radialRequestForPower(request).value("ok",false)&&radialSummonDeliveryCurrent(radialMailboxData),"fresh settings publication can enqueue and deliver");
   g_hardwareWriteGate=false;
-  require(!radialSummonDeliveryCurrent(current),"already-posted request must pass shared power again at dispatch");
+  require(!radialSummonDeliveryCurrent(radialMailboxData),"already-posted request must pass shared power again at dispatch");
   g_hardwareWriteGate=true;
   require(captureSharedPowerLifecycle(g_radialOverlayPower),"retirement control opens in current Ready");openFixtureWheel();
   radialRetireDocument();radialRetireDocument();

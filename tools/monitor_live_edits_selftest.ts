@@ -55,5 +55,46 @@ for(const mode of ['success','failed-first','dispose'] as const){const result=aw
  q.request({preferences:true,output:true,immediate:true});await q.flush().then(()=>firstFinished=true);prefs='future';q.request({preferences:true,output:true,immediate:true});for(let n=0;n<20;n++)await Promise.resolve();
  const before={firstFinished,running:q.inspect().running};release();await q.flush();const ok=before.firstFinished&&before.running&&!q.inspect().running;boundaryCases.push({mode:'future-event-independent',ok,before,after:q.inspect()});if(ok)cases++;
 }
+for(const throwsAt of ['settled','before-output','after-output','apply-failure'] as const){
+ const calls:string[]=[],errors:string[]=[],saved={source:'receipt'};
+ const q=createMonitorLiveEdits<typeof saved,number>({snapshot:()=>({source:'draft'}),
+  async save(){calls.push('save');return {saved,changed:new Set(['bad-before','good-before','bad-after','good-after'])};},
+  settled:p=>{assert.equal(p,saved);calls.push('settled');if(throwsAt==='settled')throw Error('view failed');},
+  apply:async p=>{assert.equal(p,saved);calls.push('apply');if(throwsAt==='apply-failure')throw Error('output failed');},steam:async()=>{calls.push('steam')},rtss:async()=>{calls.push('rtss')},
+  busy:()=>{},failure:error=>errors.push(String(error)),timer:()=>0,clearTimer:()=>{}});
+ for(const key of ['bad-before','good-before','bad-after','good-after']){
+  const afterOutput=key.endsWith('after');
+  q.request({preferences:true,output:true,rtss:true,steam:{scale:.8},change:{key,value:1},confirmation:{key,afterOutput,accepted:p=>{
+   assert.equal(p,saved);calls.push(key);
+   if((key==='bad-before'&&throwsAt==='before-output')||(key==='bad-after'&&throwsAt==='after-output'))throw Error('feedback failed');
+  }}});
+ }
+ await q.flush();
+ const base=['save','settled','bad-before','good-before','apply'];
+ assert.deepEqual(calls,throwsAt==='apply-failure'?base:[...base,'bad-after','good-after','steam','rtss'],throwsAt);
+ assert.deepEqual(errors,throwsAt==='apply-failure'?['Error: output failed']:[]);cases++;
+}
+for (const boundary of ['before-drain', 'during-save', 'during-apply'] as const) {
+ const calls:string[]=[];let scope=1,entered=false;
+ let release!:()=>void;
+ const held=new Promise<void>(resolve=>{release=resolve;});
+ const owner=()=>{const original=scope;return {key:String(original),current:()=>scope===original};};
+ const q=createMonitorLiveEdits<string,number>({snapshot:()=>String(scope),
+  async save(snapshot,changes,permit){calls.push('save:'+snapshot+':'+[...changes.keys()].join(','));assert.equal(permit?.key,snapshot);if(snapshot==='1'&&boundary==='during-save'){entered=true;await held;}return {saved:snapshot};},
+  settled:p=>calls.push('settled:'+p),async apply(p){calls.push('apply:'+p);if(p==='1'&&boundary==='during-apply'){entered=true;await held;}},
+  async steam(_,p){calls.push('steam:'+p);},async rtss(p){calls.push('rtss:'+p);},
+  busy(){},failure(e){throw e;},timer:()=>0,clearTimer(){},
+ });
+ const request=(key:string)=>q.request({owner:owner(),preferences:true,output:true,rtss:true,steam:{scale:1},change:{key,value:1},
+  confirmation:{key,afterOutput:true,accepted:()=>calls.push('confirm:'+key)}});
+ request('old');
+ const draining=boundary==='before-drain'?undefined:q.flush();
+ if(draining){for(let i=0;i<12&&!entered;i++)await Promise.resolve();assert(entered);}
+ ++scope;
+ request('new');release();await (draining??q.flush());
+ const previous=boundary==='before-drain'?[]:boundary==='during-save'?['save:1:old']:['save:1:old','settled:1','apply:1'];
+ assert.deepEqual(calls,[...previous,'save:2:new','settled:2','apply:2','confirm:new','steam:2','rtss:2']);
+ boundaryCases.push({mode:boundary,ok:true,calls});cases++;
+}
 console.log(JSON.stringify({passed:cases,originalCases:9,boundaryCases,scope:'Pure event queue plus actual exclusive output coordinator; all native/Steam/storage ports controlled. No application or process mutation.'},null,2));
 if(boundaryCases.some(c=>!c.ok))process.exitCode=2;

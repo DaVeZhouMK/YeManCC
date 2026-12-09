@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../native/custom-steam-library/workspace_sleep_power.h"
+#include "../native/library_key_feedback.h"
 #include <cstdio>
 
 using namespace custom_steam_library::workspacePower;
@@ -41,6 +42,19 @@ int wmain(int argc,wchar_t** argv){
     }
     auto parent=capture(pid,root),standalone=capture(0,root);
     check("parent binding exact mapped permit",parent&&parent->current());
+    using namespace ymcc::libraryfeedback;
+    const auto originalPower=view->projection.power;
+    const SemanticRequest silent{{0,Action::Accept},originalPower,owner.sample()}, feedback{{42,Action::Next},originalPower,owner.sample()};
+    const auto admits=[](const auto& permit,const SemanticRequest& wire){
+        return validSemanticRequest(wire)&&permit&&permit->matches(wire.power,wire.boundary);
+    };
+    check("muted and tracked actions use the same admission",admits(parent,silent)&&admits(parent,feedback));
+    auto malformed=silent;malformed.input.reserved=1;
+    check("reserved wire field fails closed",!admits(parent,malformed));
+    malformed=silent;malformed.input.action=Action::GameRemoval;
+    check("wire rejects non-navigation action",!admits(parent,malformed));
+    malformed=silent;malformed.power.flags|=kNotificationPending;
+    check("wire rejects pending notification",!admits(parent,malformed));
     check("standalone resolves same package native",standalone&&standalone->current());
     const auto installedChild=root/L"CustomSteamLibrary";
     std::filesystem::create_directory(installedChild);
@@ -79,11 +93,18 @@ int wmain(int argc,wchar_t** argv){
     view->projection.power.publicationRevision=revision.load();
     auto next=capture(pid,root);
     check("new command uses new Ready without reviving queued command",next&&next->current()&&parent&&!parent->current());
+    check("cached and freshly bound readers both reject old semantic delivery",!admits(parent,silent)&&!admits(next,silent)&&!admits(next,feedback));
+    check("old renderer request cannot substitute the new publication key",parent&&next&&parent->publicationKey()!=next->publicationKey());
+    const SemanticRequest renewed{{0,Action::Left},view->projection.power,owner.sample()};
+    check("fresh semantic action admitted after publication advances",admits(next,renewed));
     owner.revoke();
     check("sleep withdrawal before heartbeat rejects final callback",next&&!next->current()&&!capture(pid,root));
     view->boundary.publicationStamp=owner.sample();
     auto resumed=capture(pid,root);
     check("renewed Ready never restores old boundary",resumed&&resumed->current()&&next&&!next->current());
+    check("old semantic delivery denied even with identical projected power",!admits(resumed,renewed));
+    const SemanticRequest afterResume{{42,Action::Left},view->projection.power,owner.sample()};
+    check("fresh action uses renewed boundary",admits(resumed,afterResume));
     view->exiting=1;
     check("exit intent rejects held and new scopes",resumed&&!resumed->current()&&!capture(pid,root));
     view->exiting=0;

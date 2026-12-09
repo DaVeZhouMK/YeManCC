@@ -2110,11 +2110,11 @@ async function gyroCommandFeedback(page,input,expected){
   assert.deepEqual(await input('confirm'),[]);await held();
   assert.equal(await start.isEnabled(),false,'Second start is disabled while its original receipt is pending');
   await start.evaluate(el=>el.click());assert.deepEqual(await calls(),['gyro.calibrate']);
-  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:40}));
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:40,powerScope:[3,2,10],powerPublicationRevision:10}));
   assert.deepEqual(await sounds(),[]);
   await release();await page.getByRole('button',{name:'校准中',exact:true}).waitFor();
   assert.deepEqual(await sounds(),expected('DefaultOk'));
-  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:41,confidence:1}));
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:41,confidence:1,powerScope:[3,2,10],powerPublicationRevision:10}));
   await page.getByRole('button',{name:'开始校准',exact:true}).waitFor();
   assert.deepEqual(await sounds(),expected('DefaultOk'),'A completion event must not replay the start cue');
 
@@ -2150,6 +2150,41 @@ async function gyroCommandFeedback(page,input,expected){
   await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
   await ready(probe);
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the expand command may sound after closing the diagnostic section');
+}
+async function gyroCalibrationPowerFeedback(page){
+  const start=page.locator('.gyro-integrated-page .calib-btn[data-gp-row="16"]');
+  await page.locator('.gyro-integrated-page .advanced-head .expand').tap();
+  await start.and(page.locator(':enabled')).waitFor();
+  await page.evaluate(()=>{
+    Object.assign(window.__gyroCommandFixture,{armed:true,holdNext:true,responses:{'gyro.calibrate':{ok:true,provider:'controller',requestId:41}}});
+    window.__sectionFeedback.sounds.length=0;
+  });
+  await start.tap();
+  await page.waitForFunction(()=>typeof window.__gyroCommandFixture.release==='function');
+  const power=async ready=>{
+    await page.evaluate(ready=>{
+      const sequence=ready?12:11;
+      const state={...window.__uiPowerFixture.state,phase:ready?'ready':'suspended',generation:4,suspendSerial:3,
+        observedNotificationSequence:sequence,publicationRevision:sequence,hardwareWritesAllowed:ready,inputReady:ready};
+      window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+    },ready);
+    await page.waitForFunction(ready=>ready?window.__sectionFeedback.scope()?.[2]===12:window.__sectionFeedback.scope()===null,ready);
+  };
+  await power(false);await power(true);
+  await page.evaluate(()=>{
+    window.__gyroCommandFixture.release();
+    window.__gyroCommandFixture.responses['gyro.calibrate']={ok:true,provider:'windows',requestId:42};
+  });
+  await start.and(page.locator(':enabled')).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
+  await start.tap();
+  await page.getByRole('button',{name:'校准中',exact:true}).waitFor();
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'windows',requestId:42,powerScope:[3,2,10],powerPublicationRevision:10}));
+  assert.equal(await start.isEnabled(),false,'Even a matching ID cannot adopt an older publication');
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:42,powerScope:[4,3,12],powerPublicationRevision:12}));
+  assert.equal(await start.isEnabled(),false,'A result from the wrong provider cannot complete this request');
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'windows',requestId:42,powerScope:[4,3,12],powerPublicationRevision:12,confidence:1}));
+  await start.and(page.locator(':enabled')).waitFor();
 }
 async function gyroAdvancedDisclosureFeedback(page,input,expected){
   const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
@@ -2253,13 +2288,17 @@ async function gyroRangeFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Conflict neither retries the changed field nor plays an accepted-write cue');
 
   const beforePower=await value();
+  assert.notEqual(beforePower,touched,'A rejected write leaves a local draft before the power transition');
   await start();await clear();
   await page.evaluate(()=>{
     const state={...window.__uiPowerFixture.state,generation:4,observedNotificationSequence:11,publicationRevision:11};
     window.__uiPowerFixture.state=state;
     window.__emitNativeEvent('power.lifecycleChanged',state);
   });
-  assert.equal(await value(),beforePower);await delayedInput();assert.equal(await value(),beforePower);
+  await page.waitForFunction(expected=>window.__gyroSettingsAudit.loaded&&
+    Number(document.querySelector('input[type="range"][aria-label="水平"]')?.value)===expected,touched);
+  assert.equal(await value(),touched,'New Ready reloads the confirmed preset rather than the rejected draft');
+  await delayedInput();assert.equal(await value(),touched);
   assert.deepEqual(await sounds(),[]);
   await page.waitForTimeout(3200);
   assert.deepEqual(await writes(),['committed','committed','conflict']);
@@ -2330,6 +2369,45 @@ async function gyroSwitchFeedback(page,input,expected){
   await page.getByText(/被其他操作更改/).waitFor();
   assert.deepEqual(await trace(),[...Array(7).fill('committed'),'conflict']);
   assert.deepEqual(await sounds(),[],'Write conflict must not become a successful retry or play a cue');
+}
+async function gyroSavePowerFeedback(page){
+  const link=page.locator('.gyro-power-btn.link');
+  const horizontal=page.getByRole('switch',{name:'水平反转',exact:true});
+  const trace=()=>page.evaluate(()=>({writes:window.__gyroPresetFixture.writes,clears:window.__gyroPresetFixture.clears,sounds:window.__sectionFeedback.sounds}));
+  const power=async(ready,sequence)=>{
+    await page.evaluate(({ready,sequence})=>{
+      const state={...window.__uiPowerFixture.state,phase:ready?'ready':'suspended',generation:sequence<13?4:5,
+        suspendSerial:sequence<13?3:4,observedNotificationSequence:sequence,publicationRevision:sequence,
+        hardwareWritesAllowed:ready,inputReady:ready};
+      window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+    },{ready,sequence});
+    await page.waitForFunction(({ready,sequence})=>ready?window.__sectionFeedback.scope()?.[2]===sequence:window.__sectionFeedback.scope()===null,{ready,sequence});
+  };
+  await link.and(page.locator(':enabled')).waitFor();
+  await page.locator('.gyro-integrated-page .advanced-head .expand').tap();
+  await horizontal.and(page.locator(':enabled')).waitFor();
+  const baseline=await horizontal.getAttribute('aria-checked');
+  await page.evaluate(()=>{window.__gyroPresetFixture.armed=true;window.__sectionFeedback.sounds.length=0;});
+  await horizontal.tap();assert.notEqual(await horizontal.getAttribute('aria-checked'),baseline);
+  await power(false,11);await power(true,12);
+  await horizontal.and(page.locator(`[aria-checked="${baseline}"]`)).waitFor();
+  await page.waitForTimeout(3150);
+  assert.deepEqual(await trace(),{writes:[],clears:[],sounds:[]},'Retired debounce must not write after Ready');
+
+  await page.evaluate(()=>{window.__gyroPresetFixture.holdAfterCommit=true;});
+  await link.tap();
+  await page.waitForFunction(()=>window.__gyroPresetFixture.pending);
+  assert.deepEqual((await trace()).writes.map(row=>[row.scope,row.publication]),[[[4,3,12],12]]);
+  await power(false,13);await power(true,14);
+  await page.evaluate(()=>window.__gyroPresetFixture.release());
+  await link.and(page.locator(':enabled')).waitFor();
+  assert.deepEqual((await trace()).clears,[]);assert.deepEqual((await trace()).sounds,[]);
+
+  await link.tap();
+  await page.waitForFunction(()=>window.__gyroPresetFixture.clears.length===1);
+  const result=await trace();
+  assert.deepEqual(result.writes.map(row=>[row.scope,row.publication]),[[[4,3,12],12],[[5,4,14],14]]);
+  assert.deepEqual(result.clears,[{powerScope:[5,4,14],powerPublicationRevision:14}]);
 }
 async function performanceChoicesFeedback(page,input,expected){
   const menu=page.locator('[role=listbox]:not([inert])');
@@ -7004,9 +7082,9 @@ try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
   if(modeFilter==='diagnostic-controls')settingsSwitchCases.push(['/settings','diagnostic-controls']);
-  const personaCases=['persona-layer','persona-runtime','persona-conflict','ownership-sound','ownership-conflict','shortcut-editor-entry-layer','shortcut-editor-late-layer'].map(mode=>['/button-mapping',mode]);
+  const personaCases=['persona-layer','persona-runtime','persona-conflict','persona-late-write','persona-late-clear','ownership-sound','ownership-conflict','ownership-late-success','shortcut-editor-entry-layer','shortcut-editor-late-layer'].map(mode=>['/button-mapping',mode]);
   personaCases.push(...['radial-return-entry','radial-return-late'].map(mode=>['/radial',mode]));
-  personaCases.push(['/steam','mapping-return']);
+  personaCases.push(['/steam','mapping-return'], ['/gyro-motion','gyro-save-power'], ['/gyro-motion','gyro-calibration-power']);
   for(const height of [720,800])for(const [route,mode] of [...personaCases,['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','scanner-return'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -7105,6 +7183,8 @@ try{
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode?.startsWith('persona-')||mode?.startsWith('ownership-')){params.set('controllerScope','global');params.set('virtualStartSeed','global');}
+      if(mode?.startsWith('ownership-')||mode?.startsWith('persona-'))params.set('controllerPower','1');
+      if(mode==='gyro-save-power')params.set('controllerPower','1');
       if(mode==='choices-ccd'||mode==='ccd-settings'){
         params.set('device','uniform');
         await page.addInitScript(()=>{
@@ -7200,6 +7280,12 @@ try{
         cases.push(name);
         console.log('PASS '+name);
         continue;
+      }
+      if(mode==='gyro-save-power'||mode==='gyro-calibration-power'){
+        await (mode==='gyro-save-power'?gyroSavePowerFeedback:gyroCalibrationPowerFeedback)(page);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);console.log('PASS '+name);continue;
       }
       if(route==='/gyro-motion'&&mode==='ranges'){
         await gyroRangeFeedback(page,input,expected);

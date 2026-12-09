@@ -9287,6 +9287,8 @@ internal sealed partial class RealHcBackend : IDisposable
         }
     }
 
+    private static readonly object FormalSessionAclFailureKey = new();
+
     // Only allowlisted exception metadata is logged: messages/Data can contain credentials.
     // Keep this boundary software-only so a nested reflection failure can be tested offline.
     internal static void RunHcInitializationStage(string stage, Action initialize, Action<string, object?>? diagnostic)
@@ -9304,6 +9306,13 @@ internal sealed partial class RealHcBackend : IDisposable
                     phase = stage,
                     stage,
                     error = ex.GetType().FullName,
+                    formalSessionAclFailure = ex.Data[FormalSessionAclFailureKey] switch
+                    {
+                        "token-not-visible" => "token-not-visible",
+                        "directory-not-private" => "directory-not-private",
+                        "file-not-private" => "file-not-private",
+                        _ => null,
+                    },
                     dependencyFailures = YeMan.SharedRuntime.RuntimeDependencyContract.DescribeFailure(ex, stage),
                     exceptionChain = Unwrap(ex).Select((current, depth) => new
                     {
@@ -9675,10 +9684,18 @@ internal sealed partial class RealHcBackend : IDisposable
         if (actualDirectory is null ||
             !actualDirectory.Equals(Path.GetFullPath(expectedDirectory), StringComparison.OrdinalIgnoreCase))
             return;
-        if (!File.Exists(actualPath) ||
-            !IsPrivateCapabilityAcl(new DirectoryInfo(actualDirectory).GetAccessControl()) ||
-            !IsPrivateCapabilityAcl(new FileInfo(actualPath).GetAccessControl()))
-            throw new InvalidOperationException("Fan Host 会话令牌 ACL 不允许私有能力使用");
+        if (!File.Exists(actualPath)) throw FormalSessionAclFailure("token-not-visible");
+        if (!IsPrivateCapabilityAcl(new DirectoryInfo(actualDirectory).GetAccessControl()))
+            throw FormalSessionAclFailure("directory-not-private");
+        if (!IsPrivateCapabilityAcl(new FileInfo(actualPath).GetAccessControl()))
+            throw FormalSessionAclFailure("file-not-private");
+    }
+
+    private static InvalidOperationException FormalSessionAclFailure(string reason)
+    {
+        var failure = new InvalidOperationException("Fan Host 会话令牌 ACL 不允许私有能力使用");
+        failure.Data[FormalSessionAclFailureKey] = reason;
+        return failure;
     }
 
     private void ValidatePayloadManifest()

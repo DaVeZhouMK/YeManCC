@@ -6,6 +6,7 @@ import RadialWheel from '@/components/RadialWheel.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 import { isUiVisible } from '@/bridge/uiLifecycle';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
@@ -20,10 +21,10 @@ const dirty=computed(()=>JSON.stringify(draft.value)!==baseline.value),current=c
 const owner=`radial-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;let alive=true,widthOwned=false;
 let widthRequest:Promise<void>|null=null;
 const recorder=ref<{releaseEditorWindowWidth:()=>Promise<void>}|null>(null);
-function widen():Promise<void>{
-  if(!isNativeRuntime)return Promise.resolve();
+function widen(permit=captureSharedPowerPublicationPermit()):Promise<void>{
+  if(!isNativeRuntime||!permit?.current())return Promise.resolve();
   if(widthRequest)return widthRequest;
-  const task=(async()=>{try{const receipt=await windowApi.controllerEditorWidth(owner,true,2);if(!alive||recordOpen.value){if(receipt.ok)await windowApi.controllerEditorWidth(owner,false);return;}widthOwned=receipt.ok;}catch{}})();
+  const task=(async()=>{try{const receipt=await windowApi.controllerEditorWidth(owner,true,2,permit);if(!alive||recordOpen.value){if(receipt.ok)await windowApi.controllerEditorWidth(owner,false);return;}widthOwned=receipt.ok;}catch{}})();
   widthRequest=task;void task.finally(()=>{if(widthRequest===task)widthRequest=null;});return task;
 }
 async function releaseWidth(){await widthRequest;if(widthOwned){widthOwned=false;await windowApi.controllerEditorWidth(owner,false).catch(()=>undefined);}}
@@ -102,12 +103,18 @@ let recorderOrigin: KeyFeedbackScope | null = null;
 async function recording(event: MouseEvent){
   if(!canEdit()||!ownsModal()||!(event.currentTarget instanceof HTMLElement)||!isControlAvailable(event.currentTarget)||!gamepadTargetInCurrentLayer(event.currentTarget))return;
   recorderOrigin=captureKeyFeedbackPopupActivation(event);
+  const permit=captureSharedPowerPublicationPermit();
   recordingTransition=true;
-  try{await releaseWidth();if(alive&&ownsModal())recordOpen.value=true;else if(alive)void widen();}finally{recordingTransition=false;}
+  try{
+    await releaseWidth();
+    if(alive&&ownsModal()&&(!isNativeRuntime||permit?.current()))recordOpen.value=true;
+    else if(alive)void widen(permit);
+  }finally{recordingTransition=false;}
 }
 let recordingClosing=false;
 async function recordingClosed(restoreFocus:boolean){
   if(!recordOpen.value||recordingClosing)return;
+  const permit=captureSharedPowerPublicationPermit();
   recordingClosing=true;
   // Await an accepted but still unacknowledged child acquisition before
   // releasing it. Vue unmount alone cannot order a late native reply.
@@ -117,7 +124,7 @@ async function recordingClosed(restoreFocus:boolean){
   // The recorder releases its native width owner during unmount. Preserve IPC
   // order before the parent reacquires the same single-owner window session.
   await nextTick();if(!alive)return;
-  await widen();if(!alive)return;
+  await widen(permit);if(!alive)return;
   if(restoreFocus&&document.activeElement===document.body)focusOwned('[data-radial-record]');
 }
 function ownsModal(){return !!modal.value&&!recordOpen.value&&topGamepadModal(document)===modal.value;}

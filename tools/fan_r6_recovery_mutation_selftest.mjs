@@ -7,27 +7,19 @@
  *     (b) 把 inputReady 单独加回唤醒放行，应由 **D5** 捕获。
  *   只对变化的承重规则做一次，不启动全库变异。
  *
- * 做法：对 `src/bridge/fanHost.ts` 施加**最小文本变异**生成临时模块
- * `src/bridge/fanHost.__r6mutant.ts`，再用同一组 R6 定向行为断言
- * （`src/bridge/__r6_mutant_scenario.ts`）跑一遍：
+ * 对产品源的内存副本施加最小变异，再运行同一组 R6 定向行为断言：
  *   - 原始（未变异）⇒ 四项全绿（正控）；
  *   - 变异 A（先 settle 再写）⇒ D1/R6-01 必须变红；
  *   - 变异 B（把 inputReady 加回 wake fact 并去掉真实 suspend 门）⇒ D5/R6-03 必须变红；
  *   - 变异 C（恢复旧「固定外层截止」，超过 2 轮即放弃）⇒ D2 必须变红。
  *
- * 只读产品源码；只向 Build/Validation/Mutations 与 src/bridge 下的 __r6mutant 临时文件写入，
- * 结束后清理。不启动真实 Host、不触 EC、不写硬件、不睡眠工作机。
+ * 不写临时源码或 bundle，不启动真实 Host、不写硬件或触发系统睡眠。
  */
-import { execSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { runFanMutationScenario } from './fixtures/fan_bridge_clock_runner.mjs';
 
-const ROOT = process.cwd();
-const HOST_SOURCE = join(ROOT, 'src/bridge/fanHost.ts');
-const MUTANT = join(ROOT, 'src/bridge/fanHost.__r6mutant.ts');
-const SCENARIO = join(ROOT, 'src/bridge/__r6_mutant_scenario.ts');
-const OUT_DIR = join(ROOT, '..', '..', 'Build', 'Validation', 'Mutations');
-const OUT_FILE = join(OUT_DIR, '__r6_mutant_scenario.mjs');
+const HOST_SOURCE = resolve(import.meta.dirname, '../src/bridge/fanHost.ts');
 const ORIGINAL = readFileSync(HOST_SOURCE, 'utf8').replace(/\r\n/g, '\n');
 
 /**
@@ -35,7 +27,7 @@ const ORIGINAL = readFileSync(HOST_SOURCE, 'utf8').replace(/\r\n/g, '\n');
  * observePowerBoundary/stageRecoveryCurve），只替换系统/设备边界。
  * 每项对应一条「必须仍然成立」的 R6 承重规则。
  */
-const SCENARIO_SOURCE = `import { FanHostLifecycle, type FanHostLauncher, type FanHostProcess } from './fanHost.__r6mutant';
+const SCENARIO_SOURCE = `import { FanHostLifecycle, type FanHostLauncher, type FanHostProcess } from './fanHost';
 import { FanApiError, type FanApiAdapter, type FanHandshake, type FanLease, type FanNode, type FanState } from './fanApi';
 import type { PowerLifecycleState } from './api';
 
@@ -260,13 +252,17 @@ async function main(): Promise<void> {
     const life = makeLifecycle(adapter, async () => nativeState(2, 'suspending', true, false));
     try {
       await enterPostSleepStaleSuspended(life, adapter);
-      await life.start();
-      await life.apply(CURVE).then(
-        () => { throw new Error('D5/R6-03: a write must not be admitted while the real suspend is in progress'); },
-        () => undefined,
-      );
-      assert(!adapter.calls.includes('resume') && !adapter.calls.includes('acquire') && !adapter.calls.includes('enable'),
-        'D5/R6-03: inputReady=true must not be treated as wake evidence; got ' + JSON.stringify(adapter.calls));
+      try {
+        await life.start();
+        await life.apply(CURVE).then(
+          () => { throw new Error('D5/R6-03: a write must not be admitted while the real suspend is in progress'); },
+          () => undefined,
+        );
+      } finally {
+        // A later Native write refusal does not undo an early Host action.
+        assert(!adapter.calls.includes('resume') && !adapter.calls.includes('acquire') && !adapter.calls.includes('enable'),
+          'D5/R6-03: inputReady=true must not be treated as wake evidence; got ' + JSON.stringify(adapter.calls));
+      }
     } finally { await life.close(); }
   }
 
@@ -275,7 +271,7 @@ async function main(): Promise<void> {
 
 void main().catch((error: unknown) => {
   const detail = error instanceof Error ? error.message : String(error);
-  console.error(detail);
+  console.error('Error: ' + detail);
   process.exitCode = 1;
 });
 `;
@@ -284,49 +280,34 @@ void main().catch((error: unknown) => {
 const MUTATIONS = [
   {
     id: 'recovery-settled-before-curve-write',
-    caughtBy: 'D1/R6-01（提前 settle ⇒ 1 次尝试 0 成功）',
+    expected: ['D1/R6-01: a transient POWER_RESUMING rejection must not end recovery'],
     find: [
-      '      const intentRevision = this.controlIntentRevisionValue;',
-      '      await this.enqueue(async () => {',
-      '        // An explicit writer, close or newer sleep can finish while this owner',
-      "        // waits for the queue. Recheck at execution, not only before enqueue.",
-      '        if (token !== this.recoveryToken || !this.recoveryIntent',
-      '            || !this.isResumeReplayCurrent(generation, intentRevision)) return false;',
-      '        const latestCurve = this.desiredCurve;',
-      '        if (!latestCurve) return false;',
-      '        const response = await this.applyMutation(cloneFanNodes(latestCurve));',
-      '        if (token === this.recoveryToken && this.recoveryIntent',
-      '            && this.isResumeReplayCurrent(generation, intentRevision)) {',
-      '          this.completedRecoveryWrite = {',
-      '            generation, intentRevision, hostSession: this.coordinatorSession,',
-      '            curve: this.activeCurve, response,',
-      '          };',
-      "          this.settleRecoveryTaskIfAny('curve-written');",
-      '        }',
-      '        return true;',
-      '      });',
+      '        if (assertWakeWriteCurrent) await assertWakeWriteCurrent();',
+      '        const response = await this.applyMutation(cloneFanNodes(latestCurve), intentRevision, context, assertWakeWriteCurrent);',
     ].join('\n'),
     replace: [
-      "      this.settleRecoveryTaskIfAny('curve-written');",
-      '      await this.enqueue(() => this.applyMutation(cloneFanNodes(desired)));',
-      '      if (token !== this.recoveryToken || !this.recoveryIntent) return;',
+      '        if (assertWakeWriteCurrent) await assertWakeWriteCurrent();',
+      "        this.settleRecoveryTaskIfAny('curve-written');",
+      '        const response = await this.applyMutation(cloneFanNodes(latestCurve), intentRevision, context, assertWakeWriteCurrent);',
     ].join('\n'),
   },
   {
     id: 'inputready-readded-as-wake-fact',
-    caughtBy: 'D5/R6-03（真实睡眠 inputReady 放行 ⇒ 非零设备动作）',
+    expected: ['D5/R6-03: a write must not be admitted while the real suspend is in progress', 'D5/R6-03: inputReady=true must not be treated as wake evidence'],
     find: [
       '    const automaticWake = sameGeneration && !suspendInProgress',
-      '      && (phaseReady || fanWakeFact);',
+      '      && (context.requirePublishedWake ? this.hasNativeFanWake(native, context.generation)',
+      '        : (fanWakeFact || (phaseReady && native?.physicalWakeObserved !== true)));',
     ].join('\n'),
     replace: [
-      '    const automaticWake = sameGeneration',
-      '      && (phaseReady || fanWakeFact || native?.inputReady === true);',
+      '    const automaticWake = sameGeneration && (native?.inputReady === true || (!suspendInProgress',
+      '      && (context.requirePublishedWake ? this.hasNativeFanWake(native, context.generation)',
+      '        : (fanWakeFact || (phaseReady && native?.physicalWakeObserved !== true)))));',
     ].join('\n'),
   },
   {
     id: 'fixed-outer-deadline-restores-giveup',
-    caughtBy: 'D2（固定外层截止 ⇒ owner 在单窗口内放弃，0 成功）',
+    expected: ['D2: the owner must keep retrying past the single-window deadline'],
     find: [
       '      // 瞬态失败（含 POWER_RESUMING）保留意图继续退避。',
       "      this.recoveryState = 'queued';",
@@ -341,58 +322,18 @@ const MUTATIONS = [
   },
 ];
 
-function bundleAndRun() {
-  mkdirSync(OUT_DIR, { recursive: true });
-  execSync(
-    `npx esbuild "${SCENARIO}" --bundle --platform=node --format=esm --outfile="${OUT_FILE}" --alias:@=./src`,
-    { cwd: ROOT, stdio: 'pipe' },
-  );
-  try {
-    execSync(`"${process.execPath}" "${OUT_FILE}"`, { cwd: ROOT, stdio: 'pipe' });
-    return { code: 0, detail: '' };
-  } catch (error) {
-    const stderr = error.stderr ? error.stderr.toString() : '';
-    const stdout = error.stdout ? error.stdout.toString() : '';
-    const detail = (stderr + stdout).split('\n').filter((line) => line.trim().length > 0).slice(-4).join(' | ');
-    return { code: typeof error.status === 'number' && error.status !== 0 ? error.status : 1, detail };
-  }
+const bundleAndRun=source=>runFanMutationScenario(source, SCENARIO_SOURCE, 'fan-r6-recovery-mutation.ts');
+const control=await bundleAndRun(ORIGINAL);
+if(control.status!==0||!control.stdout.split(/\r?\n/).includes('r6 mutant scenario: ALL CHECKS PASS')){
+  throw Error('Unmodified control failed:\n'+control.stdout+control.stderr);
 }
-
-let failed = 0;
-try {
-  writeFileSync(MUTANT, ORIGINAL);
-  writeFileSync(SCENARIO, SCENARIO_SOURCE);
-  const control = bundleAndRun();
-  if (control.code !== 0) {
-    console.log(`fan r6 recovery mutation control: FAIL (原始源码未通过定向断言：${control.detail})`);
-    failed += 1;
-  } else {
-    console.log('fan r6 recovery mutation control: PASS (原始源码全绿: D1/R6-01 + D2 + D1/R6-02 + D5/R6-03)');
-  }
-  for (const mutation of MUTATIONS) {
-    if (!ORIGINAL.includes(mutation.find)) {
-      console.log(`fan r6 recovery mutation[${mutation.id}]: FAIL (锚点缺失，无法施加变异)`);
-      failed += 1;
-      continue;
-    }
-    writeFileSync(MUTANT, ORIGINAL.replace(mutation.find, mutation.replace));
-    writeFileSync(SCENARIO, SCENARIO_SOURCE);
-    const mutated = bundleAndRun();
-    if (mutated.code === 0) {
-      console.log(`fan r6 recovery mutation[${mutation.id}]: FAIL (变异未被抓到；期望由「${mutation.caughtBy}」检出)`);
-      failed += 1;
-    } else {
-      console.log(`fan r6 recovery mutation[${mutation.id}]: PASS (已变红，由「${mutation.caughtBy}」检出：${mutated.detail})`);
-    }
-  }
-} finally {
-  for (const path of [MUTANT, SCENARIO]) {
-    try { rmSync(path, { force: true }); } catch { /* best effort */ }
-  }
-}
-
-if (failed > 0) {
-  console.log(`fan r6 recovery mutation selftest: FAIL (${failed} 项)`);
-  process.exit(1);
+console.log('fan r6 recovery mutation control: PASS');
+for(const mutation of MUTATIONS){
+  const at=ORIGINAL.indexOf(mutation.find);
+  if(at<0||at!==ORIGINAL.lastIndexOf(mutation.find))throw Error('Missing or ambiguous mutation anchor: '+mutation.id);
+  const mutated=await bundleAndRun(ORIGINAL.replace(mutation.find,mutation.replace));
+  const failure=mutated.stderr.split(/\r?\n/).find(line=>mutation.expected.some(expected=>line.startsWith('Error: '+expected)));
+  if(mutated.status!==1||!failure)throw Error('Expected behavior failure for '+mutation.id+':\n'+mutated.stdout+mutated.stderr);
+  console.log(`fan r6 recovery mutation[${mutation.id}]: PASS (${failure})`);
 }
 console.log('fan r6 recovery mutation selftest: PASS (control green; 3/3 R6 load-bearing mutations caught)');

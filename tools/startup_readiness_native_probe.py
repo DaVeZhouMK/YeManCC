@@ -39,6 +39,10 @@ static void PostMessageW(int, int, int, int) { ++messages; }
 static std::vector<json> logs;
 static void appendNativeLifecycleLog(const char*, const json& data) { logs.push_back(data); }
 static json settings = json::object();
+static std::atomic<std::uint64_t> g_inputHostVirtualIntentRevision{12};
+static unsigned bootConfigCalls = 0;
+static std::uint64_t bootConfigIntent = 0;
+static void inputHostReturnBootConfiguration(std::uint64_t intent){++bootConfigCalls;bootConfigIntent=intent;}
 static std::mutex g_inputShortcutRuntimeMx;
 static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
 // Desktop mouse proof publication is outside this startup observer fixture.
@@ -108,7 +112,7 @@ static void reset() {
     alive = g_inputHostHello = g_inputHostPrepared = g_inputHostTransportFault = false;
     g_realStickTest = Config{}; g_inputHostAttemptPersona.clear(); settings = json::object();
     g_inputShortcutRuntime.clear();
-    messages = 0; logs.clear(); tick = 100;
+    messages = 0; logs.clear(); tick = 100; bootConfigCalls = 0; bootConfigIntent = 0;
 }
 int main(int argc, char** argv) {
     const bool all=argc==1;
@@ -133,19 +137,19 @@ int main(int argc, char** argv) {
     }
     g_gamepadDriverSetup.setState(ymcc::GamepadDriverSetup::NotStarted);
     reset(); skipDisabledStartupInputGate();
-    check(g_startupInputState == S::Skipped && messages == 1,"default settings skip before worker delay");
+    check(g_startupInputState == S::Skipped && messages == 1 && !bootConfigCalls,"default settings skip before worker delay without boot repair authority");
     initializeStartupInputGate(); recordStartupInputAttempt(false); observeStartupInputGate();
     check(g_startupInputState == S::Skipped && !g_inputHostFaultHoldsStart && messages == 1,"disabled terminal never regates or faults later intents");
     for (const char* persona : {"elite","dualshock4","dualsense-edge","steamdeck","xbox360","dualsense"}) {
         reset(); settings = {{"outputTarget",{{"persona",persona},{"buttonMappingEnabled",true}}}};
-        skipDisabledStartupInputGate(); check(g_startupInputState == S::Initializing,"all requested personas await authoritative initialization");
+        skipDisabledStartupInputGate(); check(g_startupInputState == S::Initializing && !bootConfigCalls,"all requested personas await authoritative initialization, no boot repair");
     }
     reset(); settings = {{"outputTarget",{{"persona"," ELITE "},{"gyroEnabled",true}}}}; skipDisabledStartupInputGate();
     check(g_startupInputState == S::Initializing,"gyro-only output also waits");
     reset(); settings = {{"outputTarget",{{"persona","disabled"},{"gyroEnabled",true}}}}; skipDisabledStartupInputGate();
-    check(g_startupInputState == S::Skipped,"disabled persona ignores retained switches");
+    check(g_startupInputState == S::Skipped && bootConfigCalls==1 && bootConfigIntent==12,"explicit OFF ignores retained switches and hands boot repair the observed intent revision");
     reset(); settings = json::array(); skipDisabledStartupInputGate();
-    check(g_startupInputState == S::Initializing,"unreadable config is not interpreted as disabled");
+    check(g_startupInputState == S::Initializing && !bootConfigCalls,"unreadable config is not interpreted as disabled");
     }
     // Full-screen logon may expose the physical pad after the old 15s observer.
     // Execute the actual observer against the production request authority.

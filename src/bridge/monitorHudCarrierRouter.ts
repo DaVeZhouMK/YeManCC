@@ -28,6 +28,8 @@ export function createHudCarrierRouter(steam:HudCarrierPort&{bindingKey?():strin
     const includeSteam=policy==='steam-first'||steamTouched||destination==='steam';
     if(includeSteam)steamTouched=true;
     const carriers:ReadonlyArray<readonly ['steam'|'desktop',HudCarrierPort]>=includeSteam?[['steam',steam],['desktop',desktop]]:[['desktop',desktop]];
+    const stillHidden=()=>carriers.every(([,carrier])=>portState(carrier)==='hidden');
+    const closureLost={confirmed:false,reason:'旧监控窗口的关闭状态已变化；没有开启新窗口。'};
     if(!show){
       // Closing has no new carrier to enable. Reclaim the known active owner
       // first, then attempt the other touched carrier even if an ACK is lost.
@@ -37,16 +39,16 @@ export function createHudCarrierRouter(steam:HudCarrierPort&{bindingKey?():strin
         try{
           const ack=await owned(()=>carrier.setVisible(false,preferences,current));
           if(!ack.confirmed){failures.push(ack.reason||name+' 旧窗口关闭未确认。');continue;}
-          if(name==='steam')steamTouched=false;
           if(active===name)active=null;
         }catch(error){failures.push(String(error instanceof Error?error.message:error)||name+' 旧窗口关闭异常。');}
       }
-      return failures.length?{confirmed:false,reason:failures.join('；')}:{confirmed:true};
+      if(failures.length)return {confirmed:false,reason:failures.join('；')};
+      if(!stillHidden())return closureLost;
+      steamTouched=false;return {confirmed:true};
     }
     for(const [name,carrier]of carriers){
       const ack=await owned(()=>carrier.setVisible(false,preferences,current));
       if(!ack.confirmed)return {confirmed:false,reason:ack.reason??name+' 旧窗口关闭未确认。'};
-      if(name==='steam')steamTouched=false;
       if(active===name)active=null;
     }
     const currentKind=await owned(()=>kind(preferences));
@@ -55,16 +57,23 @@ export function createHudCarrierRouter(steam:HudCarrierPort&{bindingKey?():strin
     const selected=policy==='desktop-global'&&destination==='steam'&&currentKind==='desktop'?'desktop':destination;
     if(currentKind!==selected)return {confirmed:false,reason:'监控承载在切换中改变；没有开启新窗口。'};
     const attemptedBinding=selected==='steam'?steam.bindingKey?.():null,attemptedRevision=fallbackRevision;
-    if(selected==='steam')steamTouched=true;
-    const ack=await owned(()=>(selected==='steam'?steam:desktop).setVisible(true,preferences,current));
+    let showStarted=false;
+    const ack=await owned(async()=>{
+      // An ACK may become stale during the other carrier's hide or an ownership await.
+      if(!stillHidden())return closureLost;
+      steamTouched=selected==='steam';showStarted=true;
+      return (selected==='steam'?steam:desktop).setVisible(true,preferences,current);
+    });
     if(ack.confirmed){active=selected;return ack;}
-    if(policy!=='desktop-global'||selected!=='steam')return ack;
+    if(!showStarted||policy!=='desktop-global'||selected!=='steam')return ack;
     // A failed create may still have made a real Steam popup. Never forge closure.
     const closed=await owned(()=>steam.setVisible(false,preferences,current));
     if(!closed.confirmed)return {confirmed:false,reason:'Steam HUD 失败且旧窗口关闭未确认；未叠开桌面窗口。'+(closed.reason??'')};
-    steamTouched=false;
     if(!await owned(async()=>await desktop.available()))return {confirmed:false,reason:'Steam HUD 未显示，桌面载体也不可用。'};
-    const fallback=await owned(()=>desktop.setVisible(true,preferences,current));
+    const fallback=await owned(async()=>{
+      if(!stillHidden())return closureLost;
+      steamTouched=false;return desktop.setVisible(true,preferences,current);
+    });
     if(fallback.confirmed){
       // ACK/status churn must not close the confirmed desktop fallback to retry the same Steam binding.
       if(attemptedBinding&&attemptedRevision===fallbackRevision&&attemptedBinding===steam.bindingKey?.())fallbackBinding=attemptedBinding;

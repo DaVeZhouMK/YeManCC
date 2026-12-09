@@ -57,7 +57,9 @@ static void verifyLaunchScriptSync(const fs::path& game,const fs::path& exe,cons
             require(workspaceMediaNeedsAdmission(command)&&workspaceMediaCapturesPower(command)&&workspaceMediaCapturesPower("saveEditor",batch),
                 "Launch writes and launch-only editor batches must capture power");
         }
-        require(!workspaceMediaCapturesPower("launchFileState")&&!workspaceMediaCapturesPower("editLaunchFile"),"Read-only launch operations should not require write power");
+        require(!workspaceMediaCapturesPower("launchFileState"),"Read-only launch state should not require power");
+        for(const auto* command:{"editLaunchFile","openFolder","openSteamWebsite","keyboard"})
+            require(workspaceMediaNeedsAdmission(command)&&workspaceMediaCapturesPower(command),"External launch must capture power");
         unsigned checks=0;
         bool refused=false;
         try { (void)writeWorkspaceLaunchScript(script,"replacement",true,std::nullopt,[&]{return ++checks==1;}); }

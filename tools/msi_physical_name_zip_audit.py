@@ -61,5 +61,8 @@ def main():
  if a.reference:
   ref=json.loads(a.reference.read_text(encoding='utf-8-sig'));refCandidates=ref.get('metadataReceipt',{}).get('candidates',[]);report['historicalComparison']={'referenceFile':str(a.reference),'referenceZipSha256':ref.get('zipSha256'),'referenceArtifactSha256':ref.get('nativeArtifactSha256'),'referenceNamePairs':list({json.dumps([c.get('directInputRawUtf16'),c.get('hidRawUtf16')])for c in refCandidates}),'currentNamePairs':list({json.dumps([c['directInputRawUtf16'],c['hidRawUtf16']])for r in report['metadata']for c in r['candidates']}),'sameExactCompiledArtifact':ref.get('nativeArtifactSha256','').lower()==report.get('nativeArtifactSha256','').lower(),'canAttributeChangeToFirmwareOrUSB':False}
  report['unknownBoundaries']={'USBDescriptorOrStringIndex':'not-observed-no-request-evidence','languageTableOrDriverCacheCause':'not-proven','SteamInternalNameAPI':'not-observed','SDLToMI_COLMapping':'not-observed','selectedMainFreshInputOrSteamDelivery':'not-proven'}
- a.output.parent.mkdir(parents=True,exist_ok=True);a.output.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');print(json.dumps({'metadataReceipts':len(report['metadata']),'steamGroups':[{k:v for k,v in x.items()if k!='records'}for x in report['steam']['groups']],'historicalComparison':report.get('historicalComparison'),'CRC':report['archiveCRCFirstBadEntry']},ensure_ascii=False,indent=2));return 0
+ a.output.parent.mkdir(parents=True,exist_ok=True)
+ a.output.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+ print(json.dumps({'metadataReceipts':len(report['metadata']),'steamGroups':[{k:v for k,v in x.items()if k!='records'}for x in report['steam']['groups']],'historicalComparison':report.get('historicalComparison'),'CRC':report['archiveCRCFirstBadEntry']},ensure_ascii=True,indent=2))
+ return 0
 if __name__=='__main__':raise SystemExit(main())

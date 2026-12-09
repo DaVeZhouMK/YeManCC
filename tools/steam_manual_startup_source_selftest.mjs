@@ -15,7 +15,7 @@ check('normal startup migration binds the current sleep publication and RTSS log
 if(migrationOnly){console.log(cases.join('\n'));process.exit(0);}
 check('startup admission is ephemeral and derives YMCC birth without configuration IO',policy.includes('currentProcessCreated()')&&policy.includes('GetProcessTimes(GetCurrentProcess()')&&!/WriteFile|WriteText|RegSet|CreateProcess|ShellExecute/.test(policy));
 check('saved appearance flags are not an admission source',!policy.replace(/\/\/[^\n]*/g, '').includes('enabled')&&!policy.replace(/\/\/[^\n]*/g, '').includes('linked')&&!policy.includes('config_USER'));
-const mode=main.slice(main.indexOf('ipc_on("steam.uiMode.set"'),main.indexOf('ipc_on("steamAppearance.guardStatus"'));
+const mode=main.slice(main.indexOf('ipc_on_manual_steam("steam.uiMode.set"'),main.indexOf('ipc_on("steamAppearance.guardStatus"'));
 check('only accepted explicit bigpicture mode request grants an existing Steam session',(main.match(/g_steamLinkAdmission\.manual\(/g)||[]).length===1&&mode.includes('args.value("mode", std::string{}) == "bigpicture" && g_steamLinkAdmission.manual(session)')&&mode.includes('args.value("pid", uint64_t{0}) == session.pid')&&mode.includes('args.value("birth", std::string{}) == std::to_string(session.created)'));
 check('desktop request records a veto rather than admitting linked startup',mode.includes('g_steamLinkAdmission.desktop(session)')&&policy.includes('identity(steam, desktop_)'));
 const observer=main.slice(main.indexOf('static void steamSettingsObserverStart()'),main.indexOf('\nstatic ',main.indexOf('static void steamSettingsObserverStart()')+1));
@@ -36,7 +36,7 @@ if(process.argv[3]==='--css-only'){
 const startup=runtime.indexOf('if(enabled && known && steam && !process && config_.launchAdmission)');
 const initialRead=runtime.indexOf('if(!sampledAdmission)readAdmission();'),preparation=runtime.indexOf('if(enabled && known && !process && !context && !retainedFrontend'),launchBranch=runtime.indexOf('if(!beginPending(intent))continue;failure=runLaunchPreflight(intent);');
 check('sidebar admission happens before any preparation or bootstrap injection',startup>0&&startup<initialRead&&initialRead<preparation&&preparation<launchBranch&&runtime.includes('if(preparationRan){readAdmission();if(enabled&&known&&steam&&!process&&!launchAllowed(intent))continue;}'));
-const admissionStart=main.indexOf('    config.launchAdmission='),admissionEnd=main.indexOf('    config.connectionHealth=',admissionStart);
+const admissionStart=main.indexOf('    config.launchAdmission='),admissionEnd=main.indexOf('    config.scopedConnectionHealth=',admissionStart);
 assert(admissionStart>=0&&admissionEnd>admissionStart,'missing Decky launch admission');
 const sidebarAdmission=main.slice(admissionStart,admissionEnd);
 const desktopPark=sidebarAdmission.match(/if\(state\.value\("known",false\)&&state\.value\("running",false\)&&mode=="desktop"\)\{\s*ymcc::deckysidebar::LaunchAdmission refusal\{false,"steam-bigpicture-required",false,"desktop"\};\s*refusal\.modeSteamPid=session\.pid;refusal\.modeSteamBirth=session\.created;refusal\.modePowerGeneration=power;\s*return refusal;\s*\}/);

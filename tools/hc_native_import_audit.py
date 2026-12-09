@@ -30,6 +30,7 @@ def pe_imports(data):
         off=raw(rva)
         for n in range(min(10000,size//step+1)):
             pos=off+n*step;descriptor=data[pos:pos+step]
+            if len(descriptor)!=step:raise ValueError(f'truncated {kind} import descriptor')
             if not any(descriptor):break
             name=u32(pos+(12 if kind=='normal' else 4))
             if kind=='delay' and not u32(pos)&1:name-=image_base

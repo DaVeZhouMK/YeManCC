@@ -1,22 +1,70 @@
-// Production control deadlines, intentionally NEVER executing browser timers.
+// Production control deadlines with the scheduler suppressed; one explicitly
+// invoked obsolete callback checks the power fence.
 // Native calls/events and unified source are inert. No desktop/game/CPU access.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild');
-const out=path.resolve(process.env.YMCC_HUD_CONTROL_CLOCK_OUT||path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/desktop-output-20261011/control-clock'));fs.mkdirSync(out,{recursive:true});
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd(),workspace='G:/YeManCC-Work';
+assert(!process.env.YMCC_HUD_CONTROL_CLOCK_OUT,'YMCC_HUD_CONTROL_CLOCK_OUT is retired; this fixture uses self-cleaning scratch');
+assert(!process.env.ESBUILD_BINARY_PATH,'Unset ESBUILD_BINARY_PATH for this fixture');
+function workspaceFile(file){
+ const physical=fs.realpathSync.native(file),relative=path.relative(workspace,physical);
+ assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&fs.statSync(physical).isFile(),'Dependency must resolve inside the workspace');
+ return physical;
+}
+await withHwinfoFixtureOutput(null,'hud-control-clock',async out=>{
+const req=createRequire(path.join(root,'package.json')),esbuild=workspaceFile(req.resolve('esbuild'));
+const scoped={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:workspaceFile(createRequire(esbuild).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`))};
+const previous=Object.fromEntries(Object.keys(scoped).map(key=>[key,process.env[key]]));
+Object.assign(process.env,scoped);let stop;
+try {
+const {build,stop:stopBuild}=req(esbuild);stop=stopBuild;
+const importBundle=result=>import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 const b=await build({stdin:{resolveDir:root,loader:'ts',contents:"export * from './src/bridge/monitorHudClock.ts';export * from './src/bridge/steamHudRelay.ts';export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudCarrierRouter.ts';export * from './src/bridge/monitorHudSampleSource.ts';export * from './src/bridge/monitorHudModel.ts'"},bundle:true,format:'esm',platform:'node',write:false});
-const file=path.join(out,'control-clock-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);
-const m=await import('file:///'+file.replaceAll('\\','/')+'?'+Date.now());const cases=[];
+const m=await importBundle(b);const cases=[];
 const check=(name,f)=>{f();cases.push(name)},flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject};};
 function clockHarness(options={}) {
- let now=10000,nextNonce=0,nextTimer=0,pulses=0;const timers=new Map(),calls=[],failures=[];
- const clock=m.createHudClock({now:()=>now,publicationRevision:()=>1,nonce:()=> 'native-control-clock-'+String(++nextNonce).padStart(8,'0'),
+ let now=10000,nextNonce=0,nextTimer=0,pulses=0,liveKey=null;const timers=new Map(),calls=[],failures=[];
+ const owner=m.createHudClock({now:()=>now,publicationRevision:()=>1,currentPowerKey:()=>liveKey,nonce:()=> 'native-control-clock-'+String(++nextNonce).padStart(8,'0'),
   setTimer:(fn,ms)=>{timers.set(++nextTimer,{fn,ms});return nextTimer},clearTimer:id=>timers.delete(id),
   invoke:async(command,args)=>{calls.push([command,{...args}]);if(command==='monitor.hudPulse.set'&&args.enabled){if(options.start)return options.start.promise;return options.failStart!==true;}if(command==='monitor.hudPulse.ack'){if(options.ack)return options.ack.promise;return options.failAck!==true;}return true;},
-  pulse:snapshot=>{pulses++;options.pulse?.(snapshot)},failed:reason=>{failures.push(reason);options.failed?.(reason)}});
+  pulse:(snapshot,current)=>{pulses++;options.pulse?.(snapshot,current)},failed:reason=>{failures.push(reason);options.failed?.(reason)}});
+ const clock={...owner,setPower(scope,key){liveKey=key;owner.setPower(scope,key);}};
  if(!options.held)clock.setPower([1,0,1],'initial');
- return {clock,calls,timers,failures,setAckFailure:value=>options.failAck=value,now:()=>now,pulses:()=>pulses,setNow:n=>now=n,
+ return {clock,calls,timers,failures,setLiveKey:key=>liveKey=key,setAckFailure:value=>options.failAck=value,now:()=>now,pulses:()=>pulses,setNow:n=>now=n,
   async tick(ms=1000){now+=ms;const nonce=clock.inspect().nonce;const accepted=clock.accept({nonce,snapshot:null});await flush();return accepted;}};
+}
+{
+ const h=clockHarness(),release=h.clock.acquire();await flush();
+ const old=h.clock.inspect().nonce;
+ h.setLiveKey('next'); // Shared owner moved before this clock's listener runs.
+ assert.equal(h.clock.accept({nonce:old,snapshot:{fps:'old'}}),false);
+ assert.equal(h.clock.accept({nonce:old,snapshot:null,expired:true}),false);
+ check('Old nonce cannot publish, renew or fail after the shared getter retires its scope',()=>{
+  assert.equal(h.pulses(),0);assert.equal(h.failures.length,0);assert(!h.calls.some(([c])=>c==='monitor.hudPulse.ack'));
+ });
+ h.clock.setPower([2,1,2],'next');await flush();
+ check('Successor Ready admits its own nonce after rejecting the retired pulse',()=>{
+  assert.notEqual(h.clock.inspect().nonce,old);assert(h.clock.accept({nonce:h.clock.inspect().nonce,snapshot:null}));
+ });
+ release();
+}
+{
+ const h=clockHarness({pulse(_snapshot,current){assert(current());h.setLiveKey(null);assert(!current());}});
+ const release=h.clock.acquire();await flush();
+ assert(await h.tick());
+ check('Revocation inside pulse delivery suppresses renewal',()=>{
+  assert.equal(h.pulses(),1);assert(!h.calls.some(([c])=>c==='monitor.hudPulse.ack'));
+ });
+ release();
+}
+{
+ const start=deferred(),h=clockHarness({start}),release=h.clock.acquire();
+ const timeout=[...h.timers.values()][0];h.setLiveKey(null);timeout.fn();start.resolve(true);await flush();
+ check('A retired startup timeout cannot fail the new scope and a late enable is revoked',()=>{
+  assert.equal(h.failures.length,0);assert(!h.clock.inspect().enabled);assert(h.calls.some(([,a])=>a.enabled===false));
+ });
+ h.clock.setPower(null,null);assert.equal(h.timers.size,0);release();
 }
 {
  const h=clockHarness(),a=h.clock.acquire(),b=h.clock.acquire();await flush();
@@ -48,6 +96,33 @@ function clockHarness(options={}) {
  ack.resolve(true);await flush();check('Late ACK cannot revive a failed clock',()=>assert(h.clock.inspect().failed));release();
 }
 {
+ // Deliver successful replies first, without running the corresponding timers or another pulse.
+ const observations=[];
+ for(const stage of ['start','renew']){
+  const pending=deferred(),h=clockHarness(stage==='start'?{start:pending}:{ack:pending}),release=h.clock.acquire();
+  await flush();if(stage==='renew') assert(await h.tick());
+  h.setNow(h.now()+3000);pending.resolve(true);await flush();
+  const failed=h.clock.inspect().failed,timers=h.timers.size,disable=h.calls.filter(([c,a])=>c==='monitor.hudPulse.set'&&a.enabled===false).length;
+  const pulses=h.pulses(),accepted=await h.tick(1);
+  observations.push({stage,failed,timers,disable,accepted,extraPulses:h.pulses()-pulses});release();
+ }
+ check('Receipts delivered at the deadline cannot activate or renew the clock with browser timers suspended',()=>{
+  assert.deepEqual(observations,['start','renew'].map(stage=>({stage,failed:true,timers:0,disable:1,accepted:false,extraPulses:0})));
+ });
+}
+{
+ const ack=deferred(),h=clockHarness({ack}),release=h.clock.acquire();await flush();assert(await h.tick());
+ h.setNow(h.now()+2999);ack.resolve(true);await flush();
+ check('A renewal received just before its deadline still permits the next pulse',()=>{assert(!h.clock.inspect().failed);assert.equal(h.timers.size,0)});
+ assert(await h.tick(1));release();
+}
+{
+ const start=deferred(),h=clockHarness({start}),release=h.clock.acquire();await flush();assert(await h.tick(1000));
+ h.setNow(h.now()+2001);start.resolve(true);await flush();
+ check('Late enable receipt does not revoke an already proven timely native pulse',()=>{assert(h.clock.inspect().enabled);assert(!h.clock.inspect().failed)});
+ release();
+}
+{
  const h=clockHarness({failAck:true}),release=h.clock.acquire();await flush();await h.tick();check('Negative renewal reply fails the clock without requiring a browser timer',()=>assert.equal(h.failures.length,1));release();
 }
 {
@@ -73,14 +148,14 @@ if(!process.argv.includes('--pulse-only')){
 const game={appId:1091500,gameId:'1091500',browserGameId:'1091500',overlayTitle:'SP Overlay: 77/88/3',overlayPid:77,overlayBrowserId:88,ownerBrowserId:99,overlayBrowserType:3,overlayNativeAppId:1091500};
 const peer={connection:'1',runId:'a'.repeat(32),connected:true};
 function relayHarness(options={}) {
- let relay,demands=0,reads=0;const frames=[];
+ let relay,demands=0,reads=0,samples=0;const frames=[];
  const h=clockHarness({pulse:()=>relay.advance(),failed:reason=>relay.clockUnavailable(reason),...options});
  const source=m.createHudSampleSource({now:h.now,subscribeSnapshot:()=>()=>{},subscribeTdp:()=>()=>{},readOnce:async()=>{reads++;return null},acquire:()=>{demands++;const release=h.clock.acquire();return()=>{demands--;release()}}});
- relay=m.createSteamHudRelay({externalClock:true,acquireClock:h.clock.acquire,now:h.now,session:()=> 'native-control-steam-000001',sample:source.sample,acquire:source.acquire,
+ relay=m.createSteamHudRelay({externalClock:true,acquireClock:h.clock.acquire,now:h.now,session:()=> 'native-control-steam-000001',sample:()=>{samples++;return source.sample()},acquire:source.acquire,
   reply:async(c,f)=>{if(f.type==='hud')frames.push(f);return true},setTimer:(fn,ms)=>{const id=Symbol();h.timers.set(id,{fn,ms});return id},clearTimer:id=>h.timers.delete(id)});
  relay.connected(peer);relay.request({...peer,request:{command:'hud.status',runId:peer.runId,status:{capable:true,game,shown:options.previouslyShown===true,hiddenConfirmed:options.previouslyShown!==true,session:null,operation:0,reason:''}}});
  const ack=(frame,shown,hiddenConfirmed=!shown)=>relay.request({...peer,request:{command:'hud.ack',runId:peer.runId,ok:true,status:{capable:true,game,shown,hiddenConfirmed,session:frame.session,operation:frame.operation,reason:''}}});
- return {...h,relay,frames,ack,demands:()=>demands,reads:()=>reads};
+ return {...h,relay,frames,ack,demands:()=>demands,reads:()=>reads,samples:()=>samples};
 }
 {
  const h=relayHarness({previouslyShown:true}),p=h.relay.setVisible(false,m.normalizeMonitorOutput());await flush();
@@ -113,6 +188,127 @@ function relayHarness(options={}) {
  const h=relayHarness(),p=h.relay.setVisible(true,m.normalizeMonitorOutput());await flush();h.relay.connected({...peer,connected:false});assert(!(await p).confirmed);
  check('Disconnect frees both pending control and data clock references',()=>{assert.equal(h.clock.inspect().users,0);assert.equal(h.demands(),0);assert.equal(h.timers.size,0)});h.relay.dispose();
 }
+for(const show of [true,false]){
+ for(const elapsed of [11999,12000]){
+  const h=relayHarness({previouslyShown:!show}),start=h.now();
+  const p=h.relay.setVisible(show,m.normalizeMonitorOutput());await flush();const frame=h.frames.at(-1);
+  h.setNow(start+elapsed);h.ack(frame,show);await flush();
+  check(`Steam ${show?'show':'hide'} ACK at ${elapsed} ms respects absolute deadline without a timer`,()=>assert(!h.relay.inspect().pending));
+  check(`Steam ${show?'show':'hide'} result at ${elapsed} ms matches its deadline`,()=>assert.equal(h.relay.state(),elapsed<12000?(show?'shown':'hidden'):'unknown'));
+  assert.equal((await p).confirmed,elapsed<12000);
+  if(elapsed===12000){
+   h.ack(frame,false);h.ack(h.frames.at(-1),false);
+   check(`Expired Steam ${show?'show':'hide'} ACKs cannot prove cleanup; independent status still can`,()=>{
+    assert.equal(h.relay.state(),'unknown');assert.equal(h.demands(),0);assert.equal(h.clock.inspect().users,0);assert.equal(h.timers.size,0);
+    h.relay.request({...peer,request:{command:'hud.status',runId:peer.runId,status:{capable:true,game,shown:false,hiddenConfirmed:true,session:null,operation:0,reason:''}}});
+    assert.equal(h.relay.state(),'hidden');
+   });
+  }
+  h.relay.dispose();
+ }
+}
+{
+ const h=relayHarness({previouslyShown:true}),gate=deferred(),start=h.now();let hold=false;
+ const p=h.relay.setVisible(false,m.normalizeMonitorOutput(),()=>hold?gate.promise:true);await flush();
+ hold=true;h.setNow(start+11999);h.ack(h.frames.at(-1),false);h.setNow(start+12000);gate.resolve(true);await flush();
+ check('Steam hide ACK crossing deadline during async ownership check is rejected',()=>{assert(!h.relay.inspect().pending);assert.equal(h.relay.state(),'unknown')});
+ assert(!(await p).confirmed);h.relay.dispose();
+}
+{
+ const h=relayHarness(),gate=deferred(),start=h.now();let checks=0;
+ const p=h.relay.setVisible(true,m.normalizeMonitorOutput(),()=>++checks===1?true:gate.promise);await flush();
+ assert.equal(h.frames.length,0);h.setNow(start+12000);gate.resolve(true);await flush();
+ check('Steam publish crossing deadline during async ownership check sends only revocation',()=>{
+  assert(!h.relay.inspect().pending);assert.equal(h.demands(),0);assert.equal(h.samples(),0);assert.deepEqual(h.frames.map(f=>f.show),[false]);
+ });
+ assert(!(await p).confirmed);h.relay.dispose();
+}
+{
+ const h=relayHarness({previouslyShown:true}),start=h.now();
+ const first=h.relay.setVisible(false,m.normalizeMonitorOutput());await flush();const old=h.frames.at(-1);
+ h.setNow(start+12000);h.relay.advance();assert(!(await first).confirmed);
+ const retry=h.relay.setVisible(false,m.normalizeMonitorOutput());await flush();const fresh=h.frames.at(-1);
+ h.ack(old,false);assert(h.relay.inspect().pending);h.ack(fresh,false);
+ check('A fresh Steam hide can still confirm after the previous operation expired',()=>{assert.notEqual(old.operation,fresh.operation);assert.equal(h.relay.state(),'hidden')});
+ assert((await retry).confirmed);h.relay.dispose();
+}
+{
+ const h=relayHarness({previouslyShown:true}),start=h.now(),gate=deferred();let hold=false;
+ const p=h.relay.setVisible(false,m.normalizeMonitorOutput(),()=>hold?gate.promise:true);await flush();
+ hold=true;h.setNow(start+11999);h.relay.noteSteamPresence(false);h.setNow(start+12000);gate.resolve(true);await flush();
+ check('Independent Steam absence proves hidden but cannot make a timed-out request succeed',()=>{assert(!h.relay.inspect().pending);assert.equal(h.relay.state(),'hidden');assert.equal(h.clock.inspect().users,0)});
+ assert(!(await p).confirmed);h.relay.dispose();
+}
+for(const revived of [true,null]){
+ const h=relayHarness({previouslyShown:true}),gate=deferred(),start=h.now();let hold=false,desktopShows=0;
+ const desktop={available:()=>true,visible:()=>false,setVisible:async show=>{if(show)desktopShows++;return {confirmed:true}}};
+ // Steam is not eligible as the destination, but its old popup still requires closure.
+ const router=m.createHudCarrierRouter({...h.relay,available:()=>false},desktop);
+ const p=router.setVisible(true,m.normalizeMonitorOutput(),()=>hold?gate.promise:true);await flush();
+ assert(h.relay.inspect().pending);hold=true;h.relay.noteSteamPresence(false);h.relay.noteSteamPresence(revived);gate.resolve(true);await flush();
+ check(`Old absence must not authorize desktop after Steam presence becomes ${revived}`,()=>{
+  assert.equal(desktopShows,0,'retired Steam absence opened the desktop carrier');assert(h.relay.inspect().pending);assert.equal(h.relay.state(),'unknown');
+ });
+ h.setNow(start+12000);h.relay.advance();assert(!(await p).confirmed);assert.equal(desktopShows,0);h.relay.dispose();
+}
+{
+ const h=relayHarness({previouslyShown:true}),old=deferred(),fresh=deferred();const gates=[];
+ const p=h.relay.setVisible(false,m.normalizeMonitorOutput(),()=>gates.shift()??true);await flush();
+ gates.push(old.promise,fresh.promise);h.relay.noteSteamPresence(false);h.relay.noteSteamPresence(true);h.relay.noteSteamPresence(false);
+ old.resolve(false);await flush();
+ check('A first Steam absence result cannot settle a second absence after revival',()=>assert(h.relay.inspect().pending));
+ fresh.resolve(true);await flush();
+ check('The current Steam absence can still prove closure before deadline',()=>{assert.equal(h.relay.state(),'hidden');assert.equal(h.clock.inspect().users,0);assert.equal(h.timers.size,0)});
+ assert((await p).confirmed);h.relay.dispose();
+}
+for(const reopening of [true,false]){
+ const h=relayHarness(),desktopGate=deferred();let holdDesktop=false,desktopShows=0;
+ const desktop={available:()=>true,visible:()=>desktopShows>0,setVisible:async show=>{
+  if(show){desktopShows++;return {confirmed:true}}return holdDesktop?desktopGate.promise:{confirmed:true};
+ }};
+ const router=m.createHudCarrierRouter(h.relay,desktop,'desktop-global');
+ const opening=router.setVisible(true,m.normalizeMonitorOutput({ymccCarrier:'steam-preferred'}));await flush();
+ h.ack(h.frames.at(-1),false);await flush();h.ack(h.frames.at(-1),true);assert((await opening).confirmed);assert.equal(router.active(),'steam');
+ // The desktop hide is still pending after Steam has returned a good hide ACK.
+ holdDesktop=true;
+ const handoff=router.setVisible(true,m.normalizeMonitorOutput());await flush();h.ack(h.frames.at(-1),false);await flush();
+ assert.equal(h.relay.state(),'hidden');
+ if(reopening){h.relay.noteSteamPresence(false);h.relay.noteSteamPresence(true);assert.equal(h.relay.state(),'unknown');}
+ desktopGate.resolve({confirmed:true});const ack=await handoff;
+ check(`Desktop handoff requires Steam closure to remain current (${reopening?'lost':'held'})`,()=>{
+  assert.equal(desktopShows,reopening?0:1);assert.equal(ack.confirmed,!reopening);
+  if(reopening){assert.equal(router.state(),'unknown');assert.equal(router.active(),null);}
+ });
+ h.relay.dispose();
+}
+{
+ const gate=deferred();let steamState='hidden',holdDesktop=false;
+ const steam={available:()=>true,visible:()=>steamState!=='hidden',state:()=>steamState,setVisible:async show=>{steamState=show?'shown':'hidden';return {confirmed:true}}};
+ const desktop={available:()=>true,visible:()=>false,setVisible:async()=>holdDesktop?gate.promise:{confirmed:true}};
+ const router=m.createHudCarrierRouter(steam,desktop,'desktop-global'),prefs=m.normalizeMonitorOutput({ymccCarrier:'steam-preferred'});
+ assert((await router.setVisible(true,prefs)).confirmed);holdDesktop=true;
+ const closed=router.setVisible(false,prefs);await flush();assert.equal(steamState,'hidden');steamState='unknown';gate.resolve({confirmed:true});
+ const ack=await closed;
+ check('Close-all cannot confirm old carrier closure lost while the other hide is pending',()=>{assert(!ack.confirmed);assert.equal(router.state(),'unknown')});
+}
+for(const closureLost of [true,false]){
+ const gate=deferred();let steamState='hidden',availabilityReads=0,desktopShows=0;
+ const steam={available:()=>true,visible:()=>steamState!=='hidden',state:()=>steamState,setVisible:async show=>{steamState=show?'unknown':'hidden';return {confirmed:!show}}};
+ const desktop={available:()=>{availabilityReads++;return gate.promise},visible:()=>false,setVisible:async show=>{if(show)desktopShows++;return {confirmed:true}}};
+ const router=m.createHudCarrierRouter(steam,desktop,'desktop-global');
+ const opened=router.setVisible(true,m.normalizeMonitorOutput({ymccCarrier:'steam-preferred'}));await flush();
+ assert.equal(availabilityReads,1);assert.equal(steamState,'hidden');if(closureLost)steamState='unknown';gate.resolve(true);
+ const ack=await opened;check(`Desktop fallback respects prior closure during availability wait (${closureLost?'lost':'held'})`,()=>{
+  assert.equal(ack.confirmed,!closureLost);assert.equal(desktopShows,closureLost?0:1);
+  if(closureLost)assert.equal(router.state(),'unknown');else assert.equal(router.active(),'desktop');
+ });
+}
+{
+ let steamCalls=0;const steam={available:()=>{steamCalls++;return true},visible:()=>true,state:()=>'unknown',setVisible:async()=>{steamCalls++;return {confirmed:false}}};
+ const desktop={available:()=>true,visible:()=>false,setVisible:async()=>({confirmed:true})};
+ const router=m.createHudCarrierRouter(steam,desktop,'desktop-global');
+ const ack=await router.setVisible(true,m.normalizeMonitorOutput());check('Untouched Steam cannot veto the default desktop carrier',()=>{assert(ack.confirmed);assert.equal(steamCalls,0)});
+}
 function desktopHarness(options={}) {
  let owner,listener,demands=0;const nativeCalls=[];
  const h=clockHarness({pulse:()=>owner.advance(),failed:reason=>owner.clockUnavailable(reason),failStart:options.failStart});
@@ -138,7 +334,9 @@ function desktopHarness(options={}) {
  const p=h.owner.setVisible(false,m.normalizeMonitorOutput());await flush();const framesBeforeClose=h.nativeCalls.filter(([c])=>c==='desktopHud.frame').length;for(let i=0;i<5;i++)await h.tick();assert(!(await p).confirmed);h.send('desktopHud.painted',{seq:1});
  check('A closing desktop cannot renew frames or accept a late painted event',()=>{assert.equal(h.nativeCalls.filter(([c])=>c==='desktopHud.frame').length,framesBeforeClose);assert.equal(h.owner.state(),'unknown')});
  check('Missing desktop close RPC expires without allowing false hidden/other output',()=>{assert.equal(h.owner.state(),'unknown');assert.equal(h.demands(),0);assert.equal(h.clock.inspect().users,0);assert.equal(h.timers.size,0)});
- close.resolve(true);await flush();check('Late exact close proof can safely clear prior uncertainty',()=>assert.equal(h.owner.state(),'hidden'));await h.owner.dispose();
+ close.resolve(true);await flush();check('A retired close RPC cannot clear prior uncertainty',()=>assert.equal(h.owner.state(),'unknown'));
+ h.send('desktopHud.closed',{id:8});assert.equal(h.owner.state(),'unknown');
+ h.send('desktopHud.closed');check('Exact native closed event can safely clear prior uncertainty',()=>assert.equal(h.owner.state(),'hidden'));await h.owner.dispose();
 }
 {
  const status=deferred(),h=desktopHarness({status}),p=h.owner.available();await flush();for(let i=0;i<5;i++)await h.tick();assert.equal(await p,false);
@@ -166,14 +364,14 @@ check('Host separates hardware demand from shared clock and retains late desktop
 let wakeIpc;
 {
  const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:"export {createHudClock} from './src/bridge/monitorHudClock.ts';export {invoke,setLogSink} from './src/bridge/ipc.ts'"},bundle:true,format:'esm',platform:'node',write:false});
- const wireFile=path.join(out,'wake-ipc-under-test.mjs');fs.writeFileSync(wireFile,bundle.outputFiles[0].text);
  const sent=[],log=[],timers=new Map(),failures=[];let receive,t=10000,id=0,wireNonce=0;
  const originalWindow=globalThis.window;
  globalThis.window={chrome:{webview:{postMessage:msg=>sent.push(msg),addEventListener:(type,fn)=>{assert.equal(type,'message');receive=fn;}}}};
  try{
-  const wire=await import('file:///'+wireFile.replaceAll('\\','/'));
+  const wire=await importBundle(bundle);
   wire.setLogSink(entry=>log.push(entry));
-  const clock=wire.createHudClock({now:()=>t,publicationRevision:()=>3,nonce:()=> 'native-ipc-clock-'+String(++wireNonce).padStart(6,'0'),invoke:(cmd,args,signal)=>wire.invoke(cmd,args,signal?{signal}:undefined),
+  let liveKey='initial';
+  const clock=wire.createHudClock({now:()=>t,publicationRevision:()=>3,currentPowerKey:()=>liveKey,nonce:()=> 'native-ipc-clock-'+String(++wireNonce).padStart(6,'0'),invoke:(cmd,args,signal)=>wire.invoke(cmd,args,signal?{signal}:undefined),
    setTimer:(fn,ms)=>{timers.set(++id,{fn,ms});return id;},clearTimer:key=>timers.delete(key),pulse:()=>{},failed:reason=>failures.push(reason)});
   clock.setPower([1,0,1],'initial');
   const release=clock.acquire();
@@ -192,9 +390,9 @@ let wakeIpc;
   for(let i=0;i<48;i++){
    const old=clock.inspect().nonce;t+=1000;clock.accept({nonce:old,snapshot:null});obsolete.push(sent.at(-1));
    assert.equal(obsolete.at(-1).cmd,'monitor.hudPulse.ack');
-   clock.setPower(null,null);assert.equal(clock.inspect().users,1);assert.equal(timers.size,0);
+   liveKey=null;clock.setPower(null,null);assert.equal(clock.inspect().users,1);assert.equal(timers.size,0);
    assert(!clock.accept({nonce:old,snapshot:null}));
-   const scope=[2+i,1,i+2];clock.setPower(scope,'ready-'+i);
+   const scope=[2+i,1,i+2];liveKey='ready-'+i;clock.setPower(scope,liveKey);
    const start=sent.at(-1);assert.notEqual(start.args.nonce,old);assert.deepEqual(start.args.powerScope,scope);assert.equal(start.args.powerPublicationRevision,3);
    clock.setPower(scope,'ready-'+i);assert.equal(sent.at(-1),start);
    respond(start,true);await flush();assert.equal(timers.size,0);
@@ -212,5 +410,11 @@ let wakeIpc;
   check('Actual IPC rotates the transport at each power boundary and drops retired ACK IDs',()=>{});
  }finally{if(originalWindow===undefined)delete globalThis.window;else globalThis.window=originalWindow;}
 }
-const report={passed:cases.length,cases,wakeIpc,browserTimerCallbacksExecuted:0,cpuMeasured:false,hardwareTouched:false,actualNativeWindow:false,gameValidation:false,scope:process.argv.includes('--pulse-only')?'Production refcount clock and real IPC receiver on an inert WebView port; no carriers or hardware.':'Production refcount clock, relay/desktop/router/sample and separate real IPC receiver on an inert WebView port. Does not prove real minimized main-WebView, game mouse passthrough, or installation.'};
-fs.writeFileSync(path.join(out,'CONTROL-CLOCK-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const report={passed:cases.length,cases,wakeIpc,browserTimerCallbacksExecuted:1,cpuMeasured:false,hardwareTouched:false,actualNativeWindow:false,gameValidation:false,scope:process.argv.includes('--pulse-only')?'Production refcount clock and real IPC receiver on an inert WebView port; no carriers or hardware.':'Production refcount clock, relay/desktop/router/sample and separate real IPC receiver on an inert WebView port. Does not prove real minimized main-WebView, game mouse passthrough, or installation.'};
+console.log('YMCC_HUD_CONTROL_CLOCK_RESULT '+JSON.stringify(report));
+} finally {
+ try { stop?.(); } finally {
+  for(const [key,value] of Object.entries(previous))value===undefined?delete process.env[key]:process.env[key]=value;
+ }
+}
+});

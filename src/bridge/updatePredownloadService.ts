@@ -44,6 +44,15 @@ export function startUpdatePredownload(): { stop(): void } {
     if (!permit?.current()) return Promise.reject(new Error('电源状态已变化，后台更新写入未确认'));
     return invoke<T>(command, { ...args, ...permit.wire }, { timeoutMs: 5000 });
   };
+  const readPolicyWithPermit = async (permit: PredownloadWritePermit | null, signal: AbortSignal) => {
+    const check = () => {
+      if (signal.aborted || !permit?.current()) throw new Error('后台更新策略读取已失效');
+    };
+    check();
+    const saved = await invoke<PredownloadPolicy>('app.updatePredownloadRead', permit!.wire, {timeoutMs:5000,signal});
+    check();
+    return saved;
+  };
   const idleEvidence=()=>isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())&&isPolicyGameCurrent()&&!getPolicyGame();
   const canRun=()=>!updateCacheState.busy&&admission&&idleEvidence();
   const canProbeSuccessor=()=>canRun()&&updatePredownloadState.enabled&&navigator.onLine!==false&&
@@ -76,15 +85,14 @@ export function startUpdatePredownload(): { stop(): void } {
   const scheduler = createUpdatePredownloadScheduler({
     now: Date.now, timer: (fn, ms) => setTimeout(fn, ms), clearTimer: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
     online: () => navigator.onLine !== false, canRun,
-    // Preferences are readable while held, but a completed read belongs to
-    // the observation in which it started.
+    // A completed policy read belongs to the observation in which it started.
     capturePolicyScope: () => {
       const revision=powerRevision,admissionRevision=getSharedPowerLifecycle()?.admissionRevision??0;
       return () => !ended&&revision===powerRevision&&admissionRevision===(getSharedPowerLifecycle()?.admissionRevision??0);
     },
     readPolicy: async () => {
       const reader=new AbortController();schedulerPolicyRead=reader;
-      try{return await invoke<PredownloadPolicy>('app.updatePredownloadRead', {}, {timeoutMs:5000,signal:reader.signal});}
+      try{return await readPolicyWithPermit(captureWritePermit(),reader.signal);}
       finally{if(schedulerPolicyRead===reader)schedulerPolicyRead=null;}
     },
     captureWritePermit,
@@ -175,7 +183,8 @@ export function startUpdatePredownload(): { stop(): void } {
           if(!initial)confirmedWhileReading=false;
           const reader=new AbortController();activityPolicyRead=reader;
           const reading=()=>current()&&!reader.signal.aborted;
-          const readPolicy=()=>invoke<PredownloadPolicy>('app.updatePredownloadRead',{}, {timeoutMs:5000,signal:reader.signal});
+          const permit=captureWritePermit();
+          const readPolicy=()=>readPolicyWithPermit(permit,reader.signal);
           let retryAfterRead=false;
           try{
             let saved:PredownloadPolicy;

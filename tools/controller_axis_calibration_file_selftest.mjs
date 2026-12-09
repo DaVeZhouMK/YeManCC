@@ -48,7 +48,7 @@ static HANDLE WINAPI fixtureMutex(LPSECURITY_ATTRIBUTES security,BOOL owned,LPCW
 #define CreateMutexW fixtureMutex
 ` + guardBody + '\n#undef CreateMutexW\n';
  const ioPorts = String.raw`
-static unsigned long long fixtureSequence=11,fixturePublication=19;
+static unsigned long long fixtureSequence=11,fixturePublication=19,fixtureRevocation=1;
 static unsigned fixtureMoves=0,fixtureCommits=0;
 static std::string fixtureRevoke;
 static BOOL WINAPI fixtureMove(LPCWSTR from,LPCWSTR to,DWORD flags){
@@ -78,17 +78,18 @@ static BOOL WINAPI fixtureReplace(LPCWSTR to,LPCWSTR from,LPCWSTR backup,DWORD f
 #undef MoveFileExW
 #undef ReplaceFileW
 namespace ymcc::sleeppower { struct SharedPowerV1 { unsigned long long generation,suspendSerial,observedNotificationSequence,publicationRevision; }; 
-struct RevocationMirrors {struct Registration { unsigned long long sequence; explicit operator bool()const{return sequence!=0;} bool cancelled()const{return sequence!=fixtureSequence;} };};
+struct RevocationMirrors {struct Registration { unsigned long long revocation; explicit operator bool()const{return revocation!=0;} bool cancelled()const{return revocation!=fixtureRevocation;} };};
 static bool samePowerRevocation(const SharedPowerV1& a,const SharedPowerV1& b){
  return a.generation==b.generation&&a.suspendSerial==b.suspendSerial&&a.observedNotificationSequence==b.observedNotificationSequence;
 }
 }
-static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::RevocationMirrors::Registration{p.observedNotificationSequence};}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return ymcc::sleeppower::RevocationMirrors::Registration{fixtureRevocation};}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){p={4,7,fixtureSequence,fixturePublication};return true;}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p) noexcept {
  return p.generation==4&&p.suspendSerial==7&&p.observedNotificationSequence==fixtureSequence;
 }
-` + power + String.raw`
+` + power + '\nusing IpcFn=std::function<json(const json&)>;\n' +
+ slice('using QueuedPowerRequest =','static void ipc_on(const') + String.raw`
 namespace axisCalibrationRuntime {
 using Math=ymcc::axisCalibration::Config;
 inline constexpr const char* protocol="ymcc.axis-calibration.v1";
@@ -100,7 +101,11 @@ static Binding binding(const InputCaptureGamepadSnapshot&,ULONGLONG){return {};}
 static bool same(const Binding&,const Binding&){return false;}
 static bool matches(const json&,const Binding&){return false;}
 static json fixtureInput,fixtureEvents;
-static void refresh(const json& input){fixtureInput=input;}
+static unsigned fixtureReads=0,fixtureRefreshes=0;
+static void refresh(const json& input,const PowerPolicyWriteScope* power=nullptr){
+ if(power&&!power->publicationCurrent())return;
+ ++fixtureRefreshes;fixtureInput=input;
+}
 static json snapshot(bool=false){
  const auto hash=fixtureInput.find("pendingConfigHash");
  return {{"inputRevision",fixtureInput.value("revision",0LL)},
@@ -108,10 +113,28 @@ static json snapshot(bool=false){
 }
 static std::string inputHash(json){return "sha256:fixture-hash-port";}
 static json ymSettingsSection(const char* key){return ymSettingsReadUnlocked().value(key,json::object());}
+static json axisFixtureReadSettings(const char* key){
+ ++fixtureReads;auto result=ymSettingsSection(key);
+ if(fixtureRevoke=="during-read")++fixturePublication;
+ return result;
+}
 static void appendNativeLifecycleLog(const char*,const json&){}
 static void gamepadSerialPostOwnedEvent(const char* name,const json& data){fixtureEvents.push_back({{"name",name},{"data",data}});}
 ` + axisSlice('static json defaults()', '// Match InputConfigHash.v1') +
-  axisSlice('static json failure(', 'static json startCenter(') + String.raw`
+  '#define ymSettingsSectionReadCachedUnlocked axisFixtureReadSettings\n' +
+  axisSlice('static json read(const PowerPolicyWriteScope* power)', 'static json startCenter(') + String.raw`
+#undef ymSettingsSectionReadCachedUnlocked
+}
+static json fixtureRead(const json& request){
+ using namespace axisCalibrationRuntime;
+ fixtureSequence=11;fixturePublication=19;fixtureReads=fixtureRefreshes=0;
+ fixtureRevoke=request.value("revoke",std::string{});
+ json result;bool expired=false;
+ const auto& args=request.at("args");
+ const auto queued=bindQueuedPowerRequest([](const json&,const PowerPolicyWriteScope* power){return read(power);},args);
+ if(fixtureRevoke=="queued-revocation")++fixtureRevocation;
+ try{result=queued(args);}catch(const PowerWriteAdmissionRejected&){expired=true;}
+ return {{"result",result},{"expired",expired},{"reads",fixtureReads},{"refreshes",fixtureRefreshes}};
 }
 static json fixtureApply(const json& request){
  using namespace axisCalibrationRuntime;
@@ -119,11 +142,13 @@ static json fixtureApply(const json& request){
  fixtureRevoke=request.value("revoke",std::string{});
  auto args=request.at("args");args["protocol"]=protocol;
  args["config"]=defaults();args["config"]["sticks"]["left"]["innerDeadzonePct"]=12;
- const auto result=apply(args);
+ const auto queued=bindQueuedPowerRequest(apply,args);
+ if(fixtureRevoke=="queued-revocation")++fixtureRevocation;
+ const auto result=queued(args);
  return {{"result",result},{"moves",fixtureMoves},{"mainCommits",fixtureCommits},{"events",fixtureEvents},{"notificationSequence",fixtureSequence},{"publicationRevision",fixturePublication}};
 }
 `;
- const touchDispatch = 'if(operation=="axisApply")return fixtureApply(request);';
+ const touchDispatch = 'if(operation=="axisApply")return fixtureApply(request); if(operation=="axisRead")return fixtureRead(request);';
  return { guard, ioPorts, touchHeaders, touchHandler, touchDispatch, includeRoot:repo, extraInputs:inputs };
 }
 
@@ -137,11 +162,34 @@ try {
  native = prepareDiskSettings(buildDir, { storageRoot:out, settingsPreparation:prepare });
  report.build = native.evidence;
  for (const scenario of [
+  {name:'read-current',publication:19,reads:1,refreshes:1},
+  {name:'read-missing-publication',reads:0,refreshes:0},
+  {name:'read-old-publication',publication:18,reads:0,refreshes:0},
+  {name:'read-queued-revocation',publication:19,revoke:'queued-revocation',reads:0,refreshes:0},
+  {name:'read-revoked-during-io',publication:19,revoke:'during-read',reads:1,refreshes:0},
+ ]) {
+  const dir=path.join(out,scenario.name),file=path.join(dir,'yeman-settings.json');
+  fs.mkdirSync(dir);
+  const seed=JSON.parse(fs.readFileSync(path.join(repo,defaultsFile),'utf8'));
+  seed.input.revision=4;
+  const before=JSON.stringify(seed);
+  fs.writeFileSync(file,before);
+  const receipt=await native.invoke(file,{operation:'axisRead',revoke:scenario.revoke,
+   args:{powerScope:[4,7,11],powerPublicationRevision:scenario.publication}});
+  report.cases.push({name:scenario.name,receipt});
+  assert.equal(receipt.reads,scenario.reads,scenario.name);
+  assert.equal(receipt.refreshes,scenario.refreshes,scenario.name);
+  assert.equal(receipt.expired,!scenario.refreshes,scenario.name);
+  assert.equal(receipt.result?.inputRevision,scenario.refreshes?4:undefined,scenario.name);
+  assert.equal(fs.readFileSync(file,'utf8'),before,scenario.name);
+ }
+ for (const scenario of [
   {name:'current',scope:[4,7,11],moves:1,commits:1,events:1,ok:true},
   {name:'missing-scope',moves:0,commits:0,events:0,ok:false},
   {name:'missing-publication',scope:[4,7,11],moves:0,commits:0,events:0,ok:false},
   {name:'old-publication',scope:[4,7,11],publication:18,moves:0,commits:0,events:0,ok:false},
   {name:'old-notification',scope:[4,7,10],moves:0,commits:0,events:0,ok:false},
+  {name:'apply-queued-revocation',scope:[4,7,11],revoke:'queued-revocation',moves:0,commits:0,events:0,ok:false},
   {name:'before-replace',scope:[4,7,11],revoke:'before-replace',moves:1,commits:0,events:0,ok:false},
   {name:'after-replace',scope:[4,7,11],revoke:'after-replace',moves:1,commits:1,events:0,ok:false},
   {name:'publication-before-replace',scope:[4,7,11],revoke:'publication-before-replace',moves:1,commits:0,events:0,ok:false},
@@ -164,7 +212,7 @@ try {
   assert.equal(receipt.result.ok,scenario.ok,scenario.name);
   assert.equal(receipt.result.saved,!!scenario.commits,scenario.name);
   assert.equal(receipt.result.requestId,scenario.name);
-  assert.equal(receipt.notificationSequence,scenario.revoke&&!scenario.revoke.startsWith('publication-')?12:11);
+  assert.equal(receipt.notificationSequence,['before-replace','after-replace'].includes(scenario.revoke)?12:11);
   assert.equal(receipt.publicationRevision,scenario.revoke?.startsWith('publication-')?20:19);
   if (!scenario.ok) assert.equal(receipt.result.reason,'calibration-power-expired',scenario.name);
   if (!scenario.commits) assert.equal(after,before,scenario.name);

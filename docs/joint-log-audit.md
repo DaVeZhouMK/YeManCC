@@ -179,7 +179,7 @@ Run `./tools/joint_log_audit_selftest.ps1` from the repository root to exercise 
 
 ## Manual replay
 
-Run from the repository root. Use the same ordered inputs throughout and choose a separate, new output directory.
+Run from the repository root. For read-only triage without retaining a new report, use `log_lane_audit.py --stdout-summary` with the same `--source` and `--zip` arguments. This output is not a verifier sidecar and has no full-report binding. To retain a verifiable pair, use the same ordered inputs throughout and choose a separate, new output directory; the lane audit never overwrites an existing report.
 
 ```powershell
 $zips = @('G:/path/to/first.zip', 'G:/path/to/second.zip')

@@ -114,21 +114,68 @@ static void GpdPreHostPrepareReturnedInputs(){
 static std::pair<unsigned,unsigned> msiHelperDiagnosticAttributionRegression() {
     unsigned cases=0,failures=0;
     auto check=[&](const char* name,bool ok){++cases;if(!ok)++failures;std::cout<<(ok?"PASS ":"FAIL ")<<"helper-facts: "<<name<<"\n";};
-    auto oldIo=g_msiNativeForegroundTestIo;
-    auto seed=[&](){g_msiNativeForegroundLease=MsiNativeForegroundLease{};g_msiNativeForegroundCyclePending=false;
-        auto& lease=g_msiNativeForegroundLease;lease.helperDiagnostic={{"state","record-accepted"},{"reportedFacts",{{"Stage","first"},{"Result",8}}}};
-        lease.helperGameTarget="OLD-TARGET";lease.helperDllSha256="OLD-DLL";g_msiNativeForegroundTestIo={};};
-    seed();g_msiNativeForegroundLease.profile=ymcc::nativeForeground::Profile::Rog;
-    check("policy rejection cannot attach old facts to a new root attempt",msiNativeForegroundCycleLocked(false)==2&&g_msiNativeForegroundLease.helperDiagnostic.is_null()&&g_msiNativeForegroundLease.helperGameTarget.empty());
-    seed();HidHidePhysicalIdentity target;target.deviceInstanceId="NEW-TARGET";
-    check("missing location cannot attach old facts to a new game target",msiNativeForegroundCycleLocked(true,&target)==2&&g_msiNativeForegroundLease.helperDiagnostic.is_null()&&g_msiNativeForegroundLease.helperGameTarget=="NEW-TARGET");
+    using Profile=ymcc::nativeForeground::Profile;
+    const auto oldIo=g_msiNativeForegroundTestIo;
+    auto saved=std::move(g_msiNativeForegroundLease);
+    const bool savedGate=g_hardwareWriteGate,savedReady=g_inputReady,savedHold=g_msiNativeForegroundPowerHold;
+    const bool savedPending=g_msiNativeForegroundCyclePending;
+    const auto savedPhase=g_powerLifecycle.load();
+    g_hardwareWriteGate=true;g_inputReady=true;g_msiNativeForegroundPowerHold=false;g_powerLifecycle=PowerLifecycle::Ready;
+    bool injected=false;int fakeResult=2;
+    const json previous={{"state","record-accepted"},{"reportedFacts",{{"Stage","first"},{"Result",8}}}};
+    auto& lease=g_msiNativeForegroundLease;
+    auto seed=[&](Profile profile=Profile::Gpd){
+        lease=MsiNativeForegroundLease{};g_msiNativeForegroundCyclePending=false;injected=false;fakeResult=2;
+        lease.profile=profile;lease.power=currentPowerGeneration();lease.suspendSerial=g_sharedPowerSuspendSerial.load();
+        lease.helperDiagnostic=previous;lease.helperGameTarget="OLD-TARGET";lease.helperDllSha256="OLD-DLL";
+        g_msiNativeForegroundTestIo={};
+        g_msiNativeForegroundTestIo.gameRefresh=[&](const auto&,const auto&){injected=true;return fakeResult;};
+        g_msiNativeForegroundTestIo.xusbRefresh=g_msiNativeForegroundTestIo.gameRefresh;
+        g_msiNativeForegroundTestIo.cycle=[&](const auto&,const auto&,bool){injected=true;return fakeResult;};
+    };
+    const auto previousRetained=[&]{return lease.helperDiagnostic==previous && lease.helperDllSha256=="OLD-DLL" && lease.helperGameTarget=="OLD-TARGET";};
+    HidHidePhysicalIdentity target;target.deviceInstanceId="HID\\NEW-TARGET";
+    seed(Profile::Rog);
+    check("unadmitted root issues no helper and retains previous attribution",msiNativeForegroundCycleLocked(false)==2&&
+        !injected&&lease.helperFailure=="root-port-cycle-not-admitted"&&previousRetained());
+    seed();
+    check("missing location issues no helper and retains previous attribution",msiNativeForegroundCycleLocked(true,&target)==2&&
+        !injected&&lease.helperFailure=="helper-location-missing"&&previousRetained());
+    seed();g_hardwareWriteGate=false;
+    check("closed power gate does not issue or replace previous attribution",msiNativeForegroundCycleLocked(true,&target)==MsiNativeForegroundLease::kPowerDeferred&&
+        !injected&&previousRetained());
+    g_hardwareWriteGate=true;
+    seed();lease.locations={L"PINNED-PORT"};lease.syntheticCycle=true;g_msiNativeForegroundCyclePending=true;
+    check("pending owner rejects replacement and retains its original facts",msiNativeForegroundCycleLocked(true,&target)==1&&
+        !injected&&lease.syntheticCycle&&g_msiNativeForegroundCyclePending&&previousRetained());
     for(const int result:{0,1,2}){
-        seed();g_msiNativeForegroundLease.locations={L"PINNED-PORT"};g_msiNativeForegroundTestIo.gameRefresh=[&](const auto&,const auto&){return result;};
-        check("new injected game result never borrows prior facts",msiNativeForegroundCycleLocked(false,&target)==result&&g_msiNativeForegroundLease.helperDiagnostic.is_null());
+        seed();lease.locations={L"PINNED-PORT"};fakeResult=result;
+        check("new injected game result never borrows prior facts",msiNativeForegroundCycleLocked(true,&target)==result&&
+            injected&&lease.helperDiagnostic.is_null()&&lease.helperGameTarget==target.deviceInstanceId&&lease.helperDllSha256.empty());
     }
-    seed();g_msiNativeForegroundLease.locations={L"PINNED-PORT"};g_msiNativeForegroundTestIo.xusbRefresh=[](const auto&,const auto&){return 2;};
-    check("new XUSB failure never borrows old HID facts",msiNativeForegroundCycleLocked(true,&target,true)==2&&g_msiNativeForegroundLease.helperDiagnostic.is_null()&&g_msiNativeForegroundLease.helperXusbTarget);
-    g_msiNativeForegroundLease=MsiNativeForegroundLease{};g_msiNativeForegroundCyclePending=false;g_msiNativeForegroundTestIo=oldIo;
+    seed();lease.locations={L"PINNED-PORT"};
+    check("new XUSB failure never borrows old HID facts",msiNativeForegroundCycleLocked(true,&target,true)==2&&
+        injected&&lease.helperDiagnostic.is_null()&&lease.helperGameTarget==target.deviceInstanceId&&lease.helperXusbTarget);
+    for(const bool live:{false,true}){
+        const std::string root=live?"USB\\VID_0B05&PID_1B4C\\FIXTURE-LIVE":"USB\\VID_0B05&PID_1B4C\\FIXTURE-RETIRED";
+        const char* reason=live?"root-cycle-owner-cannot-refresh-a-hid-leaf":"rog-hid-game-node-refresh-unvalidated";
+        seed(Profile::Rog);lease.root=root;lease.locations={L"PINNED-PORT"};
+        lease.nativeRootPortCycle=live;lease.syntheticCycle=live;g_msiNativeForegroundCyclePending=live;
+        check(live?"root owner still denies leaf and retains live attribution":"quarantined ROG leaf still denies mutation and retains previous attribution",
+            msiNativeForegroundCycleLocked(true,&target)==2&&!injected&&previousRetained()&&g_msiNativeForegroundCyclePending==live);
+        json denied=json::object();unsigned rows=0;
+        std::ifstream log(fspath::path(g_yemanccDataDir)/L"native-lifecycle.log");std::string line;
+        while(std::getline(log,line)){
+            const auto row=json::parse(line,nullptr,false);
+            if(row.is_object()&&row.value("sourceRoot",std::string())==root&&row.value("reason",std::string())==reason){denied=row;++rows;}
+        }
+        check(live?"live owner leaf denial receipt does not claim a helper result":"quarantined ROG leaf denial receipt does not claim a helper result",
+            rows==1&&denied.contains("helperAttemptIssuedForReceipt")&&denied.at("helperAttemptIssuedForReceipt")==false&&
+            !denied.contains("helperDiagnostic")&&!denied.contains("helperGameTarget")&&!denied.contains("helperDllSha256")&&
+            !denied.contains("helperExitCode")&&!denied.contains("refreshAttemptEdge")&&denied.value("helperPending",!live)==live);
+    }
+    lease=std::move(saved);g_msiNativeForegroundCyclePending=savedPending;g_msiNativeForegroundTestIo=oldIo;
+    g_hardwareWriteGate=savedGate;g_inputReady=savedReady;g_msiNativeForegroundPowerHold=savedHold;g_powerLifecycle=savedPhase;
     return {cases,failures};
 }
 
@@ -517,13 +564,13 @@ static unsigned desktopMouseLeaseChecks() {
     const std::string other="HID\\VID_045E&PID_028E&IG_04\\FIXTURE";
     const std::wstring inherited=L"HID\\EXTERNAL-HIDDEN";
     auto& lease=g_msiNativeForegroundLease;
-    const auto runOne=[&](bool sharedReadyFirst=false){
+    const auto runOne=[&](bool sharedReadyFirst=false,size_t expectedQueueSize=1){
         std::optional<MsiNativeForegroundReadyWork> ready;
         {
             std::lock_guard lock(g_inputHostLifecycleWorkMx);
             const auto& queue=g_inputHostLifecycleWorkQueue;
-            need(sharedReadyFirst?"shared Ready precedes the due native foreground item":"one native foreground lifecycle item is queued",
-                 queue.size()==(sharedReadyFirst?2:1) && queue.front().reason=="msi-native-foreground" &&
+            need(sharedReadyFirst?"shared Ready owns the next native foreground item":"one native foreground lifecycle item is queued",
+                 queue.size()==expectedQueueSize && queue.front().reason=="msi-native-foreground" &&
                  queue.front().foregroundReady.has_value()==sharedReadyFirst);
             ready=g_inputHostLifecycleWorkQueue.front().foregroundReady;
             g_inputHostLifecycleWorkQueue.pop_front();
@@ -540,24 +587,42 @@ static unsigned desktopMouseLeaseChecks() {
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
     enum class End { ProviderReturn, LifecycleYield, Exit, Uncovered, Suspend, OverlayBeforeProof, OverlayDuringProof,
-                     ReturnRetry, ReturnMissing, ReturnWhileSuspendPending, ReturnAtExit, SourceArrives, SourceWithdrawn };
+                     ReturnRetry, ReturnMissing, ReturnWhileSuspendPending, ReturnAtExit, SourceArrives, SourceWithdrawn,
+                     SourceArrivesBeforeLocation, SourceArrivesStillMissingLocation, SourceArrivesAfterExpiry,
+                     InputReady, InputReadyTooLate, ColdHidSettles, ColdXusbEmpty, ColdXusbSettles, ColdXusbStillIncomplete,
+                     ColdXusbRefused, ColdXusbAmbiguous, ColdXusbChild, ColdRetryExpired,
+                     LateLocationMoves, LateLocationMissing, ColdLocationSettles, ColdLocationStillMissing, ColdLocationChanges };
     for(const auto end:{End::ProviderReturn,End::LifecycleYield,End::Exit,End::Uncovered,
                        End::OverlayBeforeProof,End::OverlayDuringProof,End::ReturnRetry,End::ReturnMissing,
-                       End::ReturnWhileSuspendPending,End::ReturnAtExit,End::SourceArrives,End::SourceWithdrawn,End::Suspend}){
+                       End::ReturnWhileSuspendPending,End::ReturnAtExit,End::SourceArrivesBeforeLocation,
+                       End::SourceArrivesStillMissingLocation,End::SourceArrivesAfterExpiry,End::SourceArrives,End::SourceWithdrawn,
+                       End::InputReady,End::InputReadyTooLate,End::ColdHidSettles,End::ColdXusbEmpty,
+                       End::ColdXusbSettles,End::ColdXusbStillIncomplete,End::ColdXusbRefused,End::ColdXusbAmbiguous,
+                       End::ColdXusbChild,End::ColdRetryExpired,End::LateLocationMoves,End::LateLocationMissing,End::ColdLocationSettles,
+                       End::ColdLocationStillMissing,End::ColdLocationChanges,End::Suspend}){
         const bool recover=end!=End::Uncovered;
         const bool overlayCase=end==End::OverlayBeforeProof || end==End::OverlayDuringProof;
         const bool retryReturn=end==End::ReturnRetry || end==End::ReturnMissing ||
             end==End::ReturnWhileSuspendPending || end==End::ReturnAtExit;
-        const bool sourceRetry=end==End::SourceArrives || end==End::SourceWithdrawn;
+        const bool earlyLocation=end==End::SourceArrivesBeforeLocation || end==End::SourceArrivesStillMissingLocation;
+        const bool sourceRetry=end==End::SourceArrives || end==End::SourceWithdrawn || earlyLocation || end==End::SourceArrivesAfterExpiry;
+        const bool coldInventory=end>=End::ColdHidSettles && end!=End::LateLocationMoves && end!=End::LateLocationMissing;
+        const bool coldLocation=end>=End::ColdLocationSettles;
         g_gpdPreHostFixtureTick+=1000000;
         std::vector<std::wstring> hidden{inherited};
         std::vector<std::string> forward,returned,filterReads;
         bool replacement=false,complete=true,uncovered=false,openInSnapshot=false,overlay=false,emptyInventory=false;
-        unsigned inventories=0,visibilityWrites=0,sourceScans=0;
+        unsigned inventories=0,visibilityWrites=0,sourceScans=0,xusbReads=0,locationReads=0;
+        bool coldInventoryReady=!coldInventory;
         bool sourcePresent=!sourceRetry;
+        bool arrivalLocationReady=!earlyLocation, movedAfterLateReservation=false;
         auto& io=g_msiNativeForegroundTestIo;
         g_msiForegroundTestIo.locations=[&](const std::string& candidate){
-            return candidate==root?std::vector<std::wstring>{L"PCIROOT(0)#USBROOT(0)#USB(1)"}:std::vector<std::wstring>{};
+            if(candidate!=root)return std::vector<std::wstring>{};
+            ++locationReads;
+            if(!arrivalLocationReady || (coldLocation&&!coldInventoryReady))return std::vector<std::wstring>{};
+            return std::vector<std::wstring>{movedAfterLateReservation || (end==End::ColdLocationChanges&&locationReads>=3)?
+                L"PCIROOT(0)#USBROOT(0)#USB(2)":L"PCIROOT(0)#USBROOT(0)#USB(1)"};
         };
         io.coldReturn=[](const char*){return true;};
         if(overlayCase){
@@ -579,11 +644,22 @@ static unsigned desktopMouseLeaseChecks() {
             item.vendorId=0x045e;item.productId=0x028e;item.usagePage=1;item.usage=5;
             std::vector rows{item};if(uncovered){item.instanceId=other;rows.push_back(item);}return rows;
         };
-        io.inventoryComplete=[&]{return complete;};
+        io.inventoryComplete=[&]{return complete && (coldInventoryReady || end!=End::ColdHidSettles);};
         io.xusbInventory=[&](const HidHidePhysicalIdentity&){
+            ++xusbReads;
             ymcc::msi::NativeForegroundXusbInterface endpoint;endpoint.activeInterface=endpoint.ancestorMatched=true;
             endpoint.instanceId=endpoint.ancestorRoot=root;
-            MsiNativeForegroundXusbInventory result;result.complete=true;result.interfaces={endpoint};return result;
+            MsiNativeForegroundXusbInventory result;result.complete=true;
+            if(coldInventoryReady){result.interfaces={endpoint};return result;}
+            if(end==End::ColdXusbEmpty)return result;
+            if(end==End::ColdXusbAmbiguous || end==End::ColdXusbChild){
+                if(end==End::ColdXusbAmbiguous)result.interfaces.push_back(endpoint);
+                endpoint.instanceId="USB\\VID_045E&PID_028E&MI_00\\FIXTURE";
+                result.interfaces.push_back(endpoint);return result;
+            }
+            result.complete=false;
+            result.reason=end==End::ColdXusbRefused?"xusb-same-root-instance-not-admitted":"xusb-detail-unverified";
+            return result;
         };
         io.snapshot=[&](HidHideVisibilitySnapshot& state){
             if(openInSnapshot){openInSnapshot=false;overlay=true;}
@@ -601,7 +677,7 @@ static unsigned desktopMouseLeaseChecks() {
         };
         io.xusbRefresh=[&](const HidHidePhysicalIdentity& source,const std::wstring&){
             (lease.cycleForRestore?returned:forward).push_back(source.deviceInstanceId);
-            return lease.cycleForRestore||sourceRetry?0:1;
+            return lease.cycleForRestore||sourceRetry||coldInventory?0:1;
         };
         io.poll=[] {return 0;};
         io.desktopFilterPresence=[&](const std::string& path){
@@ -642,22 +718,112 @@ static unsigned desktopMouseLeaseChecks() {
             io.durableHide={};
             desktopMouseFixtureWindow=reinterpret_cast<HWND>(std::uintptr_t{1});
         }
+        if(coldInventory){
+            nativeDesktopMouseSetRequest(request);runOne();
+            const bool refused=end==End::ColdXusbRefused || end==End::ColdXusbAmbiguous || end==End::ColdXusbChild;
+            const auto due=g_desktopRefreshProofDue.load();
+            const auto edge=g_msiNativeForegroundEdge.load();
+            need("the cold inventory failure keeps the request unclaimed and never hides on partial proof",
+                lease.desktopMouse==request && !lease.active && request->input==0 && sourceScans==1 &&
+                inventories==(coldLocation?0u:1u) && xusbReads==(coldLocation||end==End::ColdHidSettles?0u:1u) &&
+                locationReads==1 && !visibilityWrites && forward.empty());
+            need(refused?"a rejected or non-unique XUSB identity does not schedule a cold scan":
+                coldLocation?"a cold request with a missing root location schedules one lazy recheck":
+                "a transient cold inventory observation arms the existing one-shot source retry",
+                refused?due==0:due==g_gpdPreHostFixtureTick+450);
+            if(!refused){
+                g_gpdPreHostFixtureTick=due-1;
+                // A readable pad is not evidence that its HID/XUSB inventory has settled.
+                // Leave the inventory incomplete while those same-route observations arrive.
+                for(uint64_t generation=1;generation<=4;++generation)
+                    msiNativeForegroundObserveSource(source,generation,generation==1);
+                if(!g_inputHostLifecycleWorkQueue.empty())runOne();
+                need("same-route input before inventory settle must leave the one-shot retry intact",
+                    sourceScans==1 && locationReads==1 && inventories==(coldLocation?0u:1u) && g_desktopRefreshProofDue==due &&
+                    !request->sourceRetrySpent && !visibilityWrites && forward.empty());
+                msiNativeForegroundMaintenance();
+                need("idle maintenance schedules nothing early",g_inputHostLifecycleWorkQueue.empty());
+                msiNativeForegroundQueue();runOne();
+                need("incidental work does not repeat the cold device inventory",
+                    sourceScans==1 && locationReads==1 && inventories==(coldLocation?0u:1u) && !visibilityWrites);
+                if(end==End::ColdRetryExpired)g_gpdPreHostFixtureTick=request->started+12000;
+                else g_gpdPreHostFixtureTick=due;
+                coldInventoryReady=end!=End::ColdXusbStillIncomplete && end!=End::ColdLocationStillMissing;
+                msiNativeForegroundMaintenance();runOne();
+                need("the settle work keeps the original ownership edge and does not renew its timer",
+                    edge==g_msiNativeForegroundEdge && !g_desktopRefreshProofDue);
+                if(end==End::ColdLocationStillMissing || end==End::ColdLocationChanges){
+                    const bool changed=end==End::ColdLocationChanges;
+                    need("missing or contradictory root location never authorizes hiding or refreshing",
+                        sourceScans==2 && locationReads==(changed?3u:2u) && inventories==(changed?1u:0u) &&
+                        !lease.active && !visibilityWrites && forward.empty() && !nativeDesktopMouseClaimOutput());
+                }else if(end==End::ColdRetryExpired || end==End::ColdXusbStillIncomplete){
+                    const auto expectedScans=end==End::ColdRetryExpired?1u:2u;
+                    need("an expired request or persistent inventory gap never hides anything",
+                        sourceScans==expectedScans && inventories==expectedScans && !lease.active && !visibilityWrites && forward.empty());
+                }else{
+                    need("one same-request recheck completes normal isolation when inventory settles",
+                        sourceScans==2 && lease.active && forward==std::vector<std::string>{original,root} &&
+                        filterReads==forward && g_nativeDesktopMouseRefreshed.load()==request);
+                    need("cold inventory recovery still requires a fresh provider sample",!nativeDesktopMouseClaimOutput());
+                    request->input=NativeDesktopMouseRequest::kFresh;
+                    need("fresh input can claim the recovered lease",nativeDesktopMouseClaimOutput());
+                }
+            }
+            g_gpdPreHostFixtureTick+=1000;
+            msiNativeForegroundMaintenance();msiNativeForegroundMaintenance();
+            need("idle maintenance never adds a second cold retry",g_inputHostLifecycleWorkQueue.empty() && !g_desktopRefreshProofDue);
+            // Make the normal return inventory available before cleanup.
+            coldInventoryReady=true;
+            nativeDesktopMouseReturn();runOne();
+            need("cold retry cleanup preserves inherited filtering",!lease.active && hidden==std::vector<std::wstring>{inherited});
+            desktopMouseFixtureWindow=nullptr;
+            g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+            continue;
+        }
         if(sourceRetry){
             nativeDesktopMouseSetRequest(request);runOne();
             const auto missingDue=g_desktopRefreshProofDue.load();
             need("an empty source scan arms a fallback without writing HidHide",
                 missingDue>g_gpdPreHostFixtureTick && lease.desktopMouse==request && !lease.active &&
                 sourceScans==1 && !visibilityWrites && forward.empty());
-            if(end==End::SourceArrives){
+            if(end!=End::SourceWithdrawn){
+                const bool expired=end==End::SourceArrivesAfterExpiry;
+                const bool stillMissing=end==End::SourceArrivesStillMissingLocation;
+                const auto missingEdge=g_msiNativeForegroundEdge.load();
+                g_gpdPreHostFixtureTick=missingDue-350;
                 sourcePresent=true;
-                msiNativeForegroundObserveSource(source,1);runOne();
-                need("same-route source arrival and fast refresh finish isolation before the old fallback",
-                    g_gpdPreHostFixtureTick<missingDue && lease.active && sourceScans==2 &&
-                    forward==std::vector<std::string>{original,root} && filterReads==forward &&
-                    !g_desktopRefreshProofDue && g_nativeDesktopMouseRefreshed.load()==request);
-                need("source recovery still requires a fresh provider sample",!nativeDesktopMouseClaimOutput());
-                request->input=NativeDesktopMouseRequest::kFresh;
-                need("the first fresh sample claims the recovered source",nativeDesktopMouseClaimOutput());
+                for(uint64_t generation=1;generation<=8;++generation)msiNativeForegroundObserveSource(source,generation);
+                if(!g_inputHostLifecycleWorkQueue.empty())runOne();
+                const auto scansBeforeSettle=sourceScans;
+                const auto locationsBeforeSettle=locationReads;
+                const bool timerRetained=g_desktopRefreshProofDue==missingDue && !request->sourceRetrySpent;
+                const bool remainedParked=!lease.active && !visibilityWrites && forward.empty();
+                g_gpdPreHostFixtureTick=expired?request->started+12000:missingDue;
+                arrivalLocationReady=!stillMissing;
+                msiNativeForegroundMaintenance();
+                if(!g_inputHostLifecycleWorkQueue.empty())runOne();
+                if(!expired && !stillMissing){
+                    // Initial location, post-inventory equality, and one equality check per refresh target.
+                    need(earlyLocation?"source arriving before root location can finish at the original one-shot deadline":
+                        "an already complete source is admitted at the original one-shot deadline",
+                        lease.active && sourceScans==2 && locationReads==4 && forward==std::vector<std::string>{original,root} &&
+                        filterReads==forward && g_nativeDesktopMouseRefreshed.load()==request);
+                    need("source recovery still requires a fresh provider sample",!nativeDesktopMouseClaimOutput());
+                    request->input=NativeDesktopMouseRequest::kFresh;
+                    need("the first fresh sample claims the recovered source",nativeDesktopMouseClaimOutput());
+                }else{
+                    need("a still-missing location or deadline expiry cannot hide devices or produce pointer output",
+                        !lease.active && sourceScans==(expired?1u:2u) && locationReads==(expired?0u:1u) &&
+                        !visibilityWrites && forward.empty() && returned.empty() && !nativeDesktopMouseClaimOutput());
+                }
+                need("repeated source notices do not add scans, move the edge or replace the existing timer",
+                    scansBeforeSettle==1 && locationsBeforeSettle==0 && timerRetained && remainedParked &&
+                    g_msiNativeForegroundEdge==missingEdge && !g_desktopRefreshProofDue);
+                g_gpdPreHostFixtureTick+=1000;
+                msiNativeForegroundMaintenance();msiNativeForegroundMaintenance();
+                need("source arrival never creates a second timed scan",g_inputHostLifecycleWorkQueue.empty() && !g_desktopRefreshProofDue);
+                arrivalLocationReady=true;
                 nativeDesktopMouseReturn();runOne();
             }else{
                 nativeDesktopMouseReturn();runOne();
@@ -672,12 +838,73 @@ static unsigned desktopMouseLeaseChecks() {
             g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
             continue;
         }
-        nativeDesktopMouseSetRequest(request);runOne();
+        if(end==End::InputReady || end==End::InputReadyTooLate){
+            ymcc::sleeppower::SharedPowerV1 power;
+            need("shared power is already Ready before the mouse request",captureSharedPowerLifecycle(power));
+            nativeDesktopMouseSetRequest(request);
+            const auto edge=g_msiNativeForegroundEdge.load();
+            // Raw Input recovery can leave input admission closed even after public Ready.
+            g_inputReady=false;
+            runOne();
+            for(unsigned i=0;i<8;++i)msiNativeForegroundMaintenance();
+            need("cold mouse waits for input readiness without another queue item or device I/O",
+                !lease.active && !request->input && !sourceScans && !inventories && !visibilityWrites &&
+                g_inputHostLifecycleWorkQueue.empty() && g_msiNativeForegroundWorkPowerDeferred);
+            if(end==End::InputReadyTooLate)g_gpdPreHostFixtureTick+=12000;
+            g_inputReady=true;
+            msiNativeForegroundMaintenance();msiNativeForegroundMaintenance();
+            need("existing maintenance reoffers the exact edge once, without new source, focus or power events",
+                g_msiNativeForegroundEdge==edge && sharedPowerLifecycleCurrent(power) &&
+                g_inputHostLifecycleWorkQueue.size()==1 && !g_msiNativeForegroundWorkPowerDeferred && !sourceScans);
+            runOne(true);
+            if(end==End::InputReadyTooLate){
+                need("reoffering shared Ready cannot extend a request's deadline or touch the device",
+                    !lease.active && g_nativeDesktopMouseRequest.load()==request && !nativeDesktopMouseClaimOutput() &&
+                    !sourceScans && !inventories && !visibilityWrites && forward.empty() && returned.empty());
+                nativeDesktopMouseReturn();runOne();
+                desktopMouseFixtureWindow=nullptr;
+                g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+                continue;
+            }
+        }else {nativeDesktopMouseSetRequest(request);runOne();}
         need("one lease hides initial HID and XUSB and waits for its original XUSB helper",
             lease.desktopMouse==request && lease.active && g_msiNativeForegroundCyclePending &&
             forward==std::vector<std::string>{original,root} && returned.empty() && hidden.size()==3);
         desktopMouseFixtureWindow=nullptr;
 
+        if(end==End::LateLocationMoves || end==End::LateLocationMissing){
+            bool reservedLate=false,lateHideAttempt=false;
+            io.durableHide=[&](const auto&,const auto& paths,const auto&){
+                if(paths==std::vector<std::string>{late}){
+                    reservedLate=true;
+                    movedAfterLateReservation=end==End::LateLocationMoves;
+                    arrivalLocationReady=end!=End::LateLocationMissing;
+                }
+                return true;
+            };
+            const auto visible=io.visibility;
+            io.visibility=[&](const std::wstring& path,bool hide){
+                if(hide && path==U2W(late))lateHideAttempt=true;
+                return visible(path,hide);
+            };
+            replacement=true;nativeDesktopMouseNoteTopologyChange();
+            msiNativeForegroundMaintenance();runOne();
+            need("late HID reservation cannot hide on a moved or missing root location",
+                reservedLate && !lateHideAttempt && forward==std::vector<std::string>{original,root} &&
+                !g_nativeDesktopMouseRefreshed.load() && !nativeDesktopMouseClaimOutput());
+            // Restore only the paths the original lease owned. No late path was issued.
+            if(lease.active){
+                movedAfterLateReservation=false;arrivalLocationReady=true;
+                nativeDesktopMouseReturn();runOne();
+            }else if(g_nativeDesktopMouseRequest.load()){
+                nativeDesktopMouseReturn();runOne();
+            }
+            need("late location rejection preserves inherited filtering and returns the original lease",
+                !lease.active && hidden==std::vector<std::wstring>{inherited} &&
+                !(g_nativeDesktopMouseVisibilityEpoch.load()&1));
+            g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+            continue;
+        }
         replacement=true;nativeDesktopMouseNoteTopologyChange();
         msiNativeForegroundMaintenance();runOne();
         need("the replaced HID joins the existing lease without a second root refresh",
@@ -793,7 +1020,7 @@ static unsigned desktopMouseLeaseChecks() {
                     }
                     complete=true;
                     msiNativeForegroundMaintenance();
-                    if(end==End::ReturnWhileSuspendPending)runOne(true);
+                    if(end==End::ReturnWhileSuspendPending)runOne(true,2);
                     runOne();
                     need("the original lifecycle queue retries without a new focus or device event",
                         g_msiNativeForegroundEdge==returnEdge && !g_desktopRefreshProofDue);
@@ -828,6 +1055,102 @@ static unsigned desktopMouseLeaseChecks() {
             std::count(returned.begin(),returned.end(),root)==(end==End::Suspend?0:1));
         g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
     }
+    // Deliver the same canonical disconnect on either side of timeout publication.
+    for(const bool disconnectFirst:{true,false}){
+        const auto request=std::make_shared<NativeDesktopMouseRequest>();
+        using Request=NativeDesktopMouseRequest;
+        g_mousePolicyMode=2;
+        request->mode=2;request->route=L"fixture-xusb-route";
+        request->power=currentPowerGeneration();request->suspend=g_sharedPowerSuspendSerial.load();
+        request->boundary=g_desktopMouseSafety.load();request->started=g_gpdPreHostFixtureTick;
+        g_nativeDesktopMouseRequest.store(request);
+        const auto sample=[&]{
+            const auto at=GetTickCount64();
+            nativeDesktopMouseObserveXinput({{at,at,at,request->power,g_xinputTopologyEpoch.load(),true},
+                0,g_xinputSlotIdentityEpoch.load(),1},0);
+        };
+        const auto publish=[&](const std::wstring& route){
+            g_nativeDesktopMouseCandidate.store(std::make_shared<const NativeDesktopMouseCandidate>(
+                route,request->power,1,1,g_xinputSlotIdentityEpoch.load(),g_xinputTopologyEpoch.load(),true,0,GetTickCount64()));
+        };
+        g_xinputSlotUnknownMask=0;g_xinputVirtualEndpointMask=0;
+        g_gpdPreHostFixtureTick+=Request::kStartupTimeoutMs;
+        publish(request->route);
+        if(disconnectFirst)sample();
+        nativeDesktopMouseFail();
+        if(!disconnectFirst)sample();
+        publish(request->route);
+        need("cold reconnect cannot restart before the lease owner acknowledges return",
+            request->input==-1 && !nativeDesktopMouseStartCandidate(request,request->power));
+        {
+            std::lock_guard lock(g_msiNativeForegroundMx);
+            lease.owned.push_back(L"fixture-return-debt");
+            nativeDesktopMouseAcknowledgeColdReturnLocked();
+            need("outstanding visibility prevents cold return acknowledgement",
+                !(request->reconnect.load()&Request::kLeaseReturned));
+            lease.owned.clear();
+        }
+        runOne();
+        need(disconnectFirst?"cold disconnect before timeout publication permits a new same-route request":
+            "cold disconnect after timeout publication permits a new same-route request",
+            (request->reconnect.load()&Request::kLeaseReturned) && nativeDesktopMouseStartCandidate(request,request->power) &&
+            request->input==-1 && !nativeDesktopMouseClaimOutput() && !lease.active);
+        publish(L"other-xusb-route");
+        need("cold reconnect never selects a different physical route",
+            !nativeDesktopMouseStartCandidate(request,request->power));
+        g_nativeDesktopMouseCandidate.store({});g_nativeDesktopMouseRequest.store({});
+    }
+    {
+        using Request=NativeDesktopMouseRequest;
+        auto request=std::make_shared<Request>();
+        g_mousePolicyMode=2;
+        request->mode=2;request->route=L"fixture-xusb-route";
+        request->power=currentPowerGeneration();request->suspend=g_sharedPowerSuspendSerial.load();
+        request->boundary=g_desktopMouseSafety.load();request->started=g_gpdPreHostFixtureTick;
+        g_nativeDesktopMouseRequest.store(request);
+        g_gpdPreHostFixtureTick+=Request::kStartupTimeoutMs;
+        const auto now=g_gpdPreHostFixtureTick;
+        const auto focus=g_desktopMouseFocusEpoch.fetch_add(8)+8;
+        auto identity=std::make_shared<DesktopMouseFocusIdentity>();
+        identity->epoch=focus;identity->boundary=g_desktopMouseBoundary.load();
+        identity->desktopOnly=true;identity->context.identityKnown=true;
+        auto& fse=identity->fse;
+        const auto observe=[&](auto epoch,bool known,bool active){
+            return fse.observe(epoch,request->power,request->suspend,request->boundary,now,known,active);
+        };
+        need("initial inactive status is not an Xbox FSE exit",!observe(focus-4,true,false)&&!fse.retry(now,15000,0));
+        need("active and unknown observations do not authorize recovery",
+            !observe(focus-3,true,true)&&!observe(focus-2,false,false)&&!fse.retry(now,15000,0));
+        need("confirmed exit survives a second inactive foreground hop without duplication",
+            observe(focus-1,true,false)&&!observe(focus,true,false)&&!observe(focus,true,false)&&fse.retry(now,15000,0)==focus-1);
+        need("same exit cannot be used twice or after its deadline",
+            !fse.retry(now,15000,focus-1)&&!fse.retry(now+15000,15000,0));
+        auto changed=fse;
+        need("a new suspend scope cannot inherit an Xbox FSE exit",
+            !changed.observe(focus+1,request->power,request->suspend+1,request->boundary,now,true,false)&&
+            !changed.retry(now,15000,0));
+        g_desktopMouseFocusIdentity.store(identity);
+        const auto publish=[&](const std::wstring& route){
+            g_nativeDesktopMouseCandidate.store(std::make_shared<const NativeDesktopMouseCandidate>(
+                route,request->power,1,1,g_xinputSlotIdentityEpoch.load(),g_xinputTopologyEpoch.load(),true,0,GetTickCount64()));
+        };
+        publish(request->route);
+        nativeDesktopMouseFail();
+        need("confirmed FSE exit does not bypass return acknowledgement",!nativeDesktopMouseStartCandidate(request,request->power));
+        runOne();
+        std::uint64_t retry=0;
+        need("confirmed FSE exit reoffers the same clean cold timeout with no disconnect",
+            request->reconnect.load()==(Request::kLeaseReturned|Request::kColdTimeout) &&
+            nativeDesktopMouseStartCandidate(request,request->power,&retry)&&retry==focus-1&&!nativeDesktopMouseClaimOutput());
+        publish(L"another-xusb-route");
+        need("FSE recovery cannot switch physical controllers",!nativeDesktopMouseStartCandidate(request,request->power));
+        publish(request->route);
+        g_desktopMouseFseRetrySpent.store(retry);
+        need("FSE recovery cannot repeat after dispatch",!nativeDesktopMouseStartCandidate(request,request->power));
+        g_desktopMouseFseRetrySpent.store(0);
+        g_nativeDesktopMouseCandidate.store({});g_nativeDesktopMouseRequest.store({});
+    }
+    g_mousePolicyMode=1;
     g_desktopMouseFocusIdentity.store({});
     return checks;
 }

@@ -13,14 +13,16 @@ const slice = (first, last) => {
 const source = [slice('let applyTimer:', 'async function copyDiagnostics'),
   slice('let ledApplyRequest', 'async function onOwnership'),
   slice('async function commitLighting<', 'function chooseLighting'),
-  slice('function activateFeedback()', 'function deactivateFeedback()')].join('\n');
+  'let capabilityPermit = null, stopCapabilityPower;',
+  slice('async function refreshCapabilities(', 'async function saveFeedback('),
+  slice('function activateFeedback()', 'onMounted(activateFeedback)')].join('\n');
 const powerModule = {exports:{}};
 const powerSource = buildSync({
   entryPoints:[fileURLToPath(new URL('../src/bridge/powerLifecycleState.ts', import.meta.url))],
   bundle:true, platform:'node', format:'cjs', write:false,
 }).outputFiles[0].text;
 vm.runInNewContext(powerSource, {module:powerModule});
-const {sharedPowerWriteScope, sharedPowerOperationKey} = powerModule.exports;
+const {captureSharedPowerPublicationPermit, sharedPowerWriteScope, sharedPowerOperationKey} = powerModule.exports;
 const ready = {known:true, phase:'ready', hardwareWritesAllowed:true, generation:3, suspendSerial:2,
   observedNotificationSequence:10, publicationRevision:7, admissionRevision:1};
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {promise, resolve}; };
@@ -28,15 +30,16 @@ function setup() {
   const ref = value => ({value}), timers = new Set(), applied = [], saved = [];
   const c = {power:{...ready}, feedbackActive:true, feedbackEpoch:1, ownershipBusy:ref(false), ledAvailable:ref(true),
     oemLightingSelected:ref(false), ayaLightingLoading:ref(false), ayaFeedback:ref(false),
-    feedbackLoaded:ref(true), capsLoading:ref(false), caps:ref({oemRestoreAvailable:true}), status:ref('unchanged'),
+    feedbackLoaded:ref(true), capsLoading:ref(false), capsAdmitted:ref(false), caps:ref({oemRestoreAvailable:true}), status:ref('unchanged'),
     settings:ref({lighting:{enabled:true, mode:'solid'}}), cancelLightingDraft(){},
-    sharedPowerWriteScope, sharedPowerOperationKey,
+    sharedPowerWriteScope, sharedPowerOperationKey, clampLedModeToCaps(){}, clampPresetToCaps(){},
     window:{setTimeout(fn){timers.add(fn);return fn;},clearTimeout(fn){timers.delete(fn);}},
     saveFeedback(patch,permit){const d=deferred();saved.push({patch,permit,...d});return d.promise;},
     gamepadFeedback:{setLed(args,wire){const d=deferred();applied.push({args,wire,...d});return d.promise;}},
   };
   c.currentFeedbackSession = epoch => c.feedbackActive && epoch === c.feedbackEpoch;
   c.getSharedPowerLifecycle = () => c.power;
+  c.captureSharedPowerPublicationPermit = () => captureSharedPowerPublicationPermit(c.getSharedPowerLifecycle);
   vm.runInNewContext(transformSync(source,{loader:'ts'}).code,c);
   return {c,timers,applied,saved};
 }
@@ -93,19 +96,41 @@ for (const blocked of [{phase:'suspended',hardwareWritesAllowed:false},{scopeRea
   applied[0].resolve({ok:true});await new Promise(resolve=>setImmediate(resolve));
   assert.notEqual(c.status.value,'unchanged');
 }
-for (const startup of ['current','changed','unknown']) {
+for (const startup of ['current','changed','unknown','deactivated']) {
   const {c,applied}=setup();
   c.feedbackActive=false;
   c.feedbackLoaded.value=false;
   if(startup==='unknown')c.power=null;
-  const refresh=deferred();let loads=0;
-  c.refreshCapabilities=()=>refresh.promise;
+  const reads=[];let loads=0, changed, releases=0;
+  c.onSharedPowerLifecycle=fn=>{changed=fn;fn();return()=>{releases++;};};
+  c.gamepadFeedback.capabilities=permit=>{const d=deferred();reads.push({permit,...d});return d.promise;};
   c.loadFeedback=async()=>{loads++;c.feedbackLoaded.value=true;};
   c.activateFeedback();
-  if(startup==='unknown')c.power={...ready};
-  if(startup==='changed')c.power.publicationRevision++;
-  refresh.resolve();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads.length,startup==='unknown'?0:1);
+  if(startup==='unknown'){c.power={...ready};changed();}
+  if(startup==='changed'){
+    c.power={...ready,phase:'suspended',hardwareWritesAllowed:false};changed();
+    assert.equal(c.capsAdmitted.value,false);assert.equal(reads.length,1);
+    c.power={...ready,publicationRevision:8};changed();changed();
+    assert.equal(reads.length,2);
+    assert.equal(reads[1].permit.wire.powerPublicationRevision,8);
+  }
+  if(startup==='deactivated'){
+    Object.assign(c,{strengthRow:{value:null},stopLightingObservers(){},cancelStrengthEdit(){},
+      feedbackSavePending:false,feedbackSaveRequest:0,retireVibrationTest:undefined,
+      vibrationTestBusy:{value:false},vibrationTestMessage:{value:''},vibrationTestFailed:{value:false}});
+    c.deactivateFeedback();assert.equal(releases,1);
+  }
+  reads.at(-1).resolve({machineFamily:'current'});await new Promise(resolve=>setImmediate(resolve));
+  if(startup==='deactivated'){
+    assert.equal(loads,0);assert.equal(c.capsAdmitted.value,false);assert.equal(applied.length,0);continue;
+  }
+  if(startup==='changed'){
+    reads[0].resolve({machineFamily:'stale'});await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(c.caps.value.machineFamily,'current');
+  }
   assert.equal(loads,1);
+  assert.equal(c.capsAdmitted.value,true);
   assert.equal(applied.length,startup==='current'?1:0);
 }
 {
@@ -122,4 +147,4 @@ for (const startup of ['current','changed','unknown']) {
   assert.equal(await pending,false);
   assert.equal(c.feedbackSaveIssue.value,'unchanged');
 }
-console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=11 ports=memory');
+console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=12 ports=memory');

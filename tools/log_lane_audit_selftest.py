@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 from ai_log_reader import iter_ai_records, iter_log_members, format_for
 from log_lane_audit import load_rows, power_consumer_boundary_evidence, common_evidence_summary, consumer_proof_evidence, menu_input_trace_evidence, power_projection_failure_evidence, recovery_route_evidence, recovery_timing_evidence, audit_zip, source_policy, pid, process_identity, stamp, repeated_guard_successes, late_hide_episodes, repeated_frame_observations, canonical_log_name, native_process_cost_summary
 from log_lane_audit import repeated_quarantine_observations
@@ -16,7 +17,137 @@ from log_lane_audit import cost_retention_evidence, InputSourceReadbackEvidence
 from log_lane_audit import restore_controller_boundary_windows
 
 
+def fixture_directory(*, prefix='ymcc-lane-audit-'):
+    return fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix=prefix)
+
+
 class ActiveNativeIpcFailureTests(unittest.TestCase):
+    def test_targeted_failure_requires_event_specific_error_evidence(self):
+        from datetime import datetime
+
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        at = '2026-12-08T12:20:22.000'
+        row = dict(event='ipc-response-delivery-failed', pid=37, writerProcessCreation100ns='10',
+                   childId=0, command='', messageKind='event', requestIdPresent=False, requestId=None,
+                   eventNamePresent=True, eventNameOmitted=False, eventName='gamepad.ui-input', time=at)
+        serialization = dict(row, event='ipc-response-serialization-failed')
+        rows = [row, dict(row, hresult=0), dict(row, hresult=-1),
+                dict(serialization, jsonError=False), dict(serialization, jsonError=316),
+                dict(row, event='ipc-response-delivery-exception')]
+        raw = [(json.dumps(item) + '\n').encode() for item in rows]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                z.writestr('native-lifecycle.log', b''.join(raw))
+            window = tuple(map(datetime.fromisoformat, (at, '2026-12-08T12:20:23.000')))
+            view = audit_zip(path, {'baseEvents': []}, admission_action_window=window)[
+                'commonEvidence']['gamepadIpcFailureWindowV1']
+        self.assertEqual(view['retainedRowsByLane']['low'], {'in-window': 3})
+        self.assertEqual([w['line'] for w in view['witnesses']], [3, 5, 6])
+        self.assertEqual(view['rejectedRowsByLaneAndWindowV1']['low'], {
+            'in-window': {'delivery-hresult-shape': 2, 'serialization-error-shape': 1}})
+        samples = view['lowRejectedRowSamplesV1']
+        self.assertEqual([w['line'] for w in samples], [1, 2, 4])
+        for w in samples:
+            self.assertEqual(w['rawLineLocationV1']['rawLineSha256'], hashlib.sha256(raw[w['line']-1]).hexdigest())
+
+    def test_low_main_target_witness_survives_a_full_mixed_witness_budget(self):
+        from datetime import datetime
+
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        at = '2026-12-08T12:20:22.000'
+        main = dict(event='ipc-response-gamepad-main-target-unavailable', pid=37, writerProcessCreation100ns='10',
+                    childId=0, command='', messageKind='event', requestIdPresent=False, requestId=None,
+                    eventNamePresent=True, eventNameOmitted=False, eventName='gamepad.ui-input', time=at)
+        com = dict(main, event='ipc-response-delivery-failed', hresult=-1)
+        rows = [com] * 4 + [main] * 5 + [dict(main, time='2026-12-08T12:20:23.000')]
+        raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(operation)}\n')
+                z.writestr('native-lifecycle.log', b''.join(raw))
+                z.writestr('native-detail.log', raw[4])
+            result = audit_zip(path, {'baseEvents': []}, admission_action_window=(
+                datetime.fromisoformat(at), datetime.fromisoformat('2026-12-08T12:20:23.000')))
+            archive_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        view = result['commonEvidence']['gamepadIpcFailureWindowV1']
+        self.assertEqual(view['mainTargetUnavailableRowsByLane'], {
+            'low': {'in-window': 5, 'outside-window': 1}, 'detail': {'in-window': 1}})
+        self.assertEqual([w['line'] for w in view['witnesses'] if w['lane'] == 'low'], [1, 2, 3, 4])
+        witnesses = view['lowMainTargetUnavailableWitnessesV1']
+        self.assertEqual([w['line'] for w in witnesses], [5, 6, 7, 8])
+        for w in witnesses:
+            i = w['line'] - 1
+            location = w['rawLineLocationV1']
+            self.assertEqual(location['archiveSha256'], archive_sha)
+            self.assertEqual(location['byteOffset'], sum(map(len, raw[:i])))
+            self.assertEqual(location['rawLineSha256'], hashlib.sha256(raw[i]).hexdigest())
+
+    def test_failure_witness_joins_only_unambiguous_same_window_action_keys(self):
+        from datetime import datetime
+
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        at = '2026-12-08T12:20:22.000'
+        outside = '2026-12-08T12:20:23.000'
+        failure = dict(event='ipc-response-delivery-failed', pid=37, writerProcessCreation100ns='10', hresult=-1,
+                       childId=0, command='',
+                       messageKind='event', requestIdPresent=False, requestId=None, eventNamePresent=True,
+                       eventNameOmitted=False, eventName='gamepad.ui-input', time=at)
+        action = dict(event='gamepad-ui-input-emitted', pid=37, writerProcessCreation100ns='10',
+                      time=at, target='yemancc', action='nav-left')
+
+        def linked(seq, **changes):
+            return dict(action, uiActionLink=dict(schema=1, session='37:1', sequence=seq), **changes)
+
+        rows = [dict(failure, gamepadUiActionFailureV1=['37:1', seq, 'nav-left']) for seq in range(1, 5)]
+        rows[0]['event'] = 'ipc-response-gamepad-main-target-unavailable'
+        rows[0].pop('hresult')
+        rows.extend(dict(rows[0], **invalid) for invalid in (
+            dict(childId=7), dict(childId=False), dict(hresult=-1), dict(requestIdPresent=True)))
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                z.writestr('native-lifecycle.log', '\n'.join(map(json.dumps, rows)) + '\n')
+                actions = [linked(1), linked(2, time=outside), linked(3, writerProcessCreation100ns='9'),
+                           linked(4), linked(4), linked(5), linked(5, time=None)]
+                z.writestr('native-detail.log', '\n'.join(map(json.dumps, actions)) + '\n')
+                z.writestr('native-detail.log.1', json.dumps(dict(failure,
+                           gamepadUiActionFailureV1=['37:1', 5, 'nav-left'])) + '\n')
+                entry = dict(event='frontend-trace', where='gamepad-admission', time=at, writerPid=37,
+                             writerEnvelopeSchema=1, writerProcessCreation100ns='10',
+                             trace=dict(stage='exec-run', action='nav-left', uiActionLink=actions[0]['uiActionLink']))
+                z.writestr('frontend-trace-detail.log', '{}\n' + json.dumps(entry) + '\n')
+                dedup = dict(entry, trace=dict(entry['trace'], stage='exec-dedup'))
+                dedup_raw = (json.dumps(dedup) + '\n').encode()
+                z.writestr('frontend-trace.log', dedup_raw + (json.dumps(dict(dedup, time=outside)) + '\n' +
+                           json.dumps(dict(dedup, writerProcessCreation100ns='9')) + '\n').encode())
+            window = tuple(map(datetime.fromisoformat, (at, outside)))
+            common = audit_zip(path, {'baseEvents': []}, admission_action_window=window)['commonEvidence']
+        failure_window = common['gamepadIpcFailureWindowV1']
+        drops = common['frontendDropWindowV1']
+        self.assertEqual(drops['groups'], [])
+        dedup_group, = drops['lowDedupGroupsV1']
+        self.assertEqual((dedup_group['memberLane'], dedup_group['windowRelation'], dedup_group['rows']),
+                         ('frontend-trace.log', 'in-window', 1))
+        self.assertEqual(dedup_group['examples'][0]['rawLineSha256'], hashlib.sha256(dedup_raw).hexdigest())
+        self.assertEqual(failure_window['mainTargetUnavailableRowsByLane'], {'low': {'in-window': 1}, 'detail': {}})
+        self.assertEqual(failure_window['unqualifiedMainTargetUnavailableRows'], 4)
+        self.assertEqual(failure_window['retainedRowsByLane']['low'], {'in-window': 4})
+        self.assertEqual([w['sameWindowActionContext'] for w in failure_window['witnesses']],
+                         [dict(state='matched-reported-key', stages=['exec-dedup', 'exec-run', 'native-before-send'], stageLines={
+                             'exec-dedup': dict(member='frontend-trace.log', archiveEntryOccurrence=0, line=1),
+                             'exec-run': dict(member='frontend-trace-detail.log', archiveEntryOccurrence=0, line=2),
+                             'native-before-send': dict(member='native-detail.log', archiveEntryOccurrence=0, line=1)}),
+                          dict(state='no-retained-same-window-key'), dict(state='no-retained-same-window-key'),
+                          dict(state='ambiguous-or-conflicting-key'),
+                          dict(state='same-key-time-unqualified')])
+
     def test_current_writer_in_active_member_only(self):
         from verify_log_decision_summary import verify_active_native_ipc_failures
 
@@ -27,7 +158,7 @@ class ActiveNativeIpcFailureTests(unittest.TestCase):
                    eventNameOmitted=False, eventName='test.notification')
         line = (json.dumps(row) + '\r\n').encode()
         old = (json.dumps(dict(row, writerProcessCreation100ns='9')) + '\n').encode()
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
@@ -87,7 +218,7 @@ class VirtualSamplingLaneTests(unittest.TestCase):
         bad = encode(dict(event=event, ok=False), b'\r\n')
         edge = encode(dict(event='input-signal-activity'), b'')
         active = normal + bad + encode(dict(event=event, success=False)) + encode(dict(event=event, ok=0)) + edge
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'fixture.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as archive:
                 warnings.filterwarnings('ignore', message='Duplicate name:')
@@ -230,7 +361,7 @@ class LogLineLocatorTests(unittest.TestCase):
 
         rows = (b'\xef\xbb\xbf{}\n', b'{bad}\n', b'\xef\xbb\xbf{}\n', b'\xff\n',
                 b'{"x":1,"x":2}\n', b'{bad}')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'rows.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('rows.log', b''.join(rows))
@@ -259,7 +390,7 @@ class LogLineLocatorTests(unittest.TestCase):
         prefix = '\u65e5' * 160
         target = prefix + 'a.jsonl'
         peer = prefix + 'b.jsonl'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'rows.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(prefix, b'row\n')
@@ -285,7 +416,7 @@ class LogLineLocatorTests(unittest.TestCase):
         def sha(raw):
             return hashlib.sha256(raw).hexdigest()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'rows.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('rows.log', b'abc\nzzz\n')
@@ -352,7 +483,7 @@ class ZipMemberFootprintTests(unittest.TestCase):
         import warnings
 
         event = 'system-xinput-readback'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'duplicate.zip'
             with zipfile.ZipFile(path, 'w') as archive, warnings.catch_warnings():
                 warnings.filterwarnings('ignore', message='Duplicate name:')
@@ -372,7 +503,7 @@ class ResidentContentOverlapTests(unittest.TestCase):
         from log_lane_audit import cross_archive_resident_content
 
         raw = b'{"eventName":"oem.power-boundary"}\r\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i in range(2):
                 path = Path(directory) / f'{i}.zip'
@@ -479,7 +610,7 @@ class NativeLaneCoverageCohortTests(unittest.TestCase):
         from log_lane_audit import native_lane_coverage_cohort
 
         payload = b'{"event":"boot"}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i in range(3):
                 path = Path(directory) / f'capture-{i}.zip'
@@ -554,7 +685,7 @@ class NativeLaneCoverageCohortTests(unittest.TestCase):
 
         readable = b'{"event":"tdp.request"}\n'
         broken = b'{"uniqueCrcFixture":true}\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tdp.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp.prev.log', readable)
@@ -855,7 +986,7 @@ class GamepadRawMaskLaneTests(unittest.TestCase):
         def wire(rows):
             return ''.join(json.dumps(row) + '\n' for row in rows)
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'xinput.zip'
             low = ('native-lifecycle.log.2', 'native-lifecycle.prev.log')
             with zipfile.ZipFile(path, 'w') as archive:
@@ -892,7 +1023,7 @@ class MsiReturnDebtLaneTests(unittest.TestCase):
             return (json.dumps(row) + '\r\n').encode('ascii')
 
         low = ('native-lifecycle.log', 'native-lifecycle.2.log', 'native-lifecycle.log.previous')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'return-debt.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in (*low, 'native-detail.log.1', 'nested/native-lifecycle.log'):
@@ -924,7 +1055,7 @@ class FrontendResidentLaneTests(unittest.TestCase):
 
         low = 'frontend-trace.log'
         detail = 'frontend-trace-detail.2.log'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'frontend-resident.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(low, b''.join(wire(dict(row, lane='event')) for row in qualified))
@@ -970,7 +1101,7 @@ class NativeExitFailureLaneTests(unittest.TestCase):
             return (json.dumps(row) + '\r\n').encode('ascii')
 
         names = ('native-lifecycle.log', 'native-lifecycle.2.log', 'native-lifecycle.log.previous')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'exit-failures.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in (*names, 'native-detail.log.1', 'nested/native-lifecycle.log'):
@@ -993,7 +1124,7 @@ class PlaybackRetryLaneTests(unittest.TestCase):
                    dict(repeat, playbackCpuRetryRepeatV1=1), dict(repeat, win32=1))
         def wire(row):
             return (json.dumps(row)+'\r\n').encode()
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'playback.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('app.log.1', b'\xef\xbb\xbf'+b''.join(header+wire(row) for row in (legacy, repeat, *invalid)))
@@ -1018,7 +1149,7 @@ class RogXboxFaceTextEvidenceTests(unittest.TestCase):
         succeeded = no_call.replace(b'Calls=0', b'Calls=2').replace(b'false', b'true').rstrip()
         invalid = [no_call.replace(b'Calls=0',b'Calls=6'), no_call.replace(b'false',b'true'),
                    no_call.replace(b'[INFO]',b'[WARN]')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'rog-face.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('app.1.log', b'\xef\xbb\xbf'+legacy+no_call+failed+b''.join(invalid)+succeeded)
@@ -1046,7 +1177,7 @@ class SystemXinputDisconnectedSlotEncodingTests(unittest.TestCase):
                      dict(disconnectedSlotZerosV1=1.0), dict(available=False)):
             self.assertEqual(project({**row, **edit}), dict(state='invalid-envelope'))
         raw = (json.dumps(row) + '\r\n').encode()
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'system-xinput-slots.zip'
             with zipfile.ZipFile(path, 'w') as zip_file:
                 zip_file.writestr('native-detail.log', raw)
@@ -1069,7 +1200,7 @@ class XInputSlotTextEvidenceTests(unittest.TestCase):
         fallback = header + b'gamepad.xinput-slots slots=[] primary=0 fallback=native-slot-row-unconfirmed admittedMask=0'
         invalid = [legacy.replace(b'[0,2]',b'[2,0]'), legacy.replace(b'[0,2]',b'[0,0]'),
                    legacy.replace(b'[INFO]',b'[WARN]'), fallback.replace(b'admittedMask=0',b'admittedMask=16')+b'\n']
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'slots.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('app.log.1', b'\xef\xbb\xbf'+legacy+b''.join(invalid)+fallback)
@@ -1089,7 +1220,7 @@ class DriverSetupProgressLaneTests(unittest.TestCase):
         rows = [progress, dict(progress, state=5), dict(progress, state=2),
                 dict(progress, usbipProgressRepeat=1), dict(progress, state=True),
                 dict(progress, phase='result'), dict(progress, usbipProgressRepeat=False)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'usbip.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -1113,7 +1244,7 @@ class CloseRefreshPollLaneTests(unittest.TestCase):
                 dict(witness, slowReadSample=False), dict(failed, event=None, kind=base['event']),
                 dict(poll, cyclePollRepeat=1)]
         lines = [json.dumps(row).encode() + b'\r\n' for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'command.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.log.1', 'native-detail.2.log', 'nested/native-detail.log'):
@@ -1141,7 +1272,7 @@ class CloseRefreshPollLaneTests(unittest.TestCase):
                     dict(repeat, command='HIDHIDE_QUERY')]
         def encode(rows):
             return ''.join(json.dumps(record)+'\n' for record in rows)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'poll.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', encode([*controls, repeat]))
@@ -1162,7 +1293,7 @@ class FocusResumeCompletionEvidenceTests(unittest.TestCase):
         def encode(*rows):
             return b''.join((json.dumps(row)+'\r\n').encode() if isinstance(row, dict) else row for row in rows)
         no_birth = lambda row: {k: v for k, v in row.items() if k != 'writerProcessCreation100ns'}
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'focus.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-lifecycle.log', encode(health, activate, no_birth(health), no_birth(activate),
@@ -1199,7 +1330,7 @@ class DeckyModePublicationEvidenceTests(unittest.TestCase):
         def encode(rows):
             return b''.join(json.dumps(row).encode('ascii') + b'\r\n' for row in rows)
 
-        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+        with fixture_directory() as directory, warnings.catch_warnings():
             warnings.simplefilter('ignore', UserWarning)
             path = Path(directory) / 'mode.zip'
             with zipfile.ZipFile(path, 'w') as archive:
@@ -1252,7 +1383,7 @@ class HidHideTargetInventoryCopiesTests(unittest.TestCase):
             self.assertNotIn('restoredFields', hidhide_target_inventory_projection(dict(packed, targetInventoryCopiesV1=copies)))
         sample = ''.join(json.dumps(row) + '\n' for row in (packed, conflict, duplicate)).encode()
         counts = {'restorable': 1, 'conflicting-inline-fields': 1, 'invalid-index': 1}
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'inventory.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log.1', 'native-detail.1.log', 'virtual-gamepad.log', 'nested/native-lifecycle.log'):
@@ -1293,7 +1424,7 @@ class OemKeyCatalogTests(unittest.TestCase):
             self.assertEqual(oem_key_catalog_projection(dict(packed, oemKeyCatalogV1=[entry])),
                              dict(state='invalid-descriptor'))
         sample = ''.join(json.dumps(row) + '\n' for row in [packed, conflict, broken, legacy]).encode()
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive_path = Path(directory) / 'catalog.zip'
             with zipfile.ZipFile(archive_path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', sample)
@@ -1342,7 +1473,7 @@ class GamepadFallbackEdgeEvidenceTests(unittest.TestCase):
                  dict(rows[0], reason='future'), hold]
         def wire(items):
             return ''.join(json.dumps(item) + '\n' for item in items)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'hold.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log.1', wire([anchor(1), anchor(2), anchor(3), self.anchor(4),
@@ -1376,7 +1507,7 @@ class GamepadFallbackEdgeEvidenceTests(unittest.TestCase):
                     connectionEdgePowerGeneration=73, connectionEdgePowerLifecycle='ready')]
         roots = [anchor(1), anchor(2, writerProcessCreation100ns='222'), anchor(3), anchor(4, event='gamepad-controller-sleep')]
         data = lambda rs: ''.join(json.dumps(r) + '\n' for r in rs)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'fallback-edge.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log.1', data(roots))
@@ -1476,7 +1607,7 @@ class GameOverlayFrameBoundsTests(unittest.TestCase):
         bad = self.row(1); bad['presentation']['main']['frameBounds'] = None
         legacy = self.row(); del legacy['presentation']['frameBoundsCopiesV1']
         renderer = {'event':'game-overlay-surface','phase':'renderer-replied'}
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'surface.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(r)+'\n' for r in [row,bad,legacy,renderer]))
@@ -1538,7 +1669,7 @@ class GameOverlayObservationLimitsTests(unittest.TestCase):
         malformed = self.row(64)
         renderer = {'event': 'game-overlay-surface', 'phase': 'renderer-requested'}
         payload = ''.join(json.dumps(row) + '\n' for row in (self.row(), malformed, renderer))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'surface.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.1.log', payload)
@@ -1563,7 +1694,7 @@ class GameOverlayPhysicalZeroTests(unittest.TestCase):
         self.assertEqual(expanded['physical']['sampleSequence'], 42)
         self.assertIs(expanded['physical']['gameReleaseReceiptProven'], False)
         self.assertIs(expanded['physical']['guide'], False)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'overlay.zip'
             payload = ''.join(json.dumps(row) + '\n' for row in (valid, conflict, malformed))
             with zipfile.ZipFile(path, 'w') as archive:
@@ -1590,7 +1721,7 @@ class GameOverlayPhysicalClocksTests(unittest.TestCase):
         malformed = dict(row, physical=dict(physical, captureBeginTick=True))
         for candidate, failure in ((conflict, 'conflicting-destination'), (malformed, 'invalid-source')):
             self.assertEqual(restore_game_overlay_physical_clocks(candidate), (candidate, failure, ()))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'overlay.zip'
             payload = ''.join(json.dumps(item) + '\n' for item in (row, conflict, malformed))
             with zipfile.ZipFile(path, 'w') as archive:
@@ -1638,7 +1769,7 @@ class ControllerBoundaryWindowCopyTests(unittest.TestCase):
     def test_audit_counts_rows_and_preserves_conflict_location(self):
         legacy = self.row()
         del legacy['presentation']['windowCopiesV1']
-        with tempfile.TemporaryDirectory() as tmp:
+        with fixture_directory() as tmp:
             path = Path(tmp) / 'receipt.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', '\n'.join(map(json.dumps, (legacy, self.row(), self.row(display=None))))+'\n')
@@ -1665,7 +1796,7 @@ class InputSourceReadbackEvidenceTests(unittest.TestCase):
         samples = [self.row(), self.row(readbackWindowOrdinal=2), self.row(writerProcessCreation100ns='134394900000000001'),
                    self.row(writerPid=25), self.row(writerEnvelopeSchema=True), self.row(readbackWindowOrdinal=True),
                    self.row(readbackEvidenceSchema=2), self.row(reason=[]), legacy]
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'source.zip'
             def lines(rows):
                 return '\n'.join(map(json.dumps, rows)) + '\n'
@@ -1717,7 +1848,7 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
         boundary = self.sample(event='input-capture-bus-rate-boundary', previousRateFlags=2, windowMs=2310,
                                windowInterruption='window-too-long', startReadyPowerGeneration=1,
                                endReadyPowerGeneration=1)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'bus.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log.1', b'{bad\n' + sample)
@@ -1748,7 +1879,7 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
         null_reason = dict(changed_long, previousWindowInterruption=None)
         on_sample = self.sample(previousWindowInterruption='window-too-long')
         raw = [(json.dumps(row) + '\r\n').encode() for row in (long_gap, power, changed_long, same_reason, null_reason)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'bus.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', b''.join(raw))
@@ -1788,7 +1919,7 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
         expected_resident = (edge, boundary, managed_failure)
         detail_cases = (self.sample(), managed_success, unmanaged, *malformed, *aliases)
         names = ('native-detail.log', 'native-detail.log.prev', 'native-detail.1.log', 'native-detail.1.log')
-        with tempfile.TemporaryDirectory(prefix='ymcc-bus-feedback-lanes-') as root:
+        with fixture_directory(prefix='ymcc-bus-feedback-lanes-') as root:
             path = Path(root) / 'bus-feedback.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
@@ -1828,7 +1959,7 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
         def wire(rows):
             return ''.join(json.dumps(row) + '\n' for row in rows)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'thread-role.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', wire([known, failed]))
@@ -1855,7 +1986,7 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
         def wire(rows):
             return ''.join(json.dumps(row) + '\n' for row in rows)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'capture-startup.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', wire(resident))
@@ -1917,7 +2048,7 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
     def test_zip_audit_keeps_sample_and_change_carriers_separate(self):
         sample = self.sample()
         edge = self.sample(event='input-capture-bus-rate',previousRateFlags=2,state='recovered')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'bus.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-detail.log.1', json.dumps(sample)+'\n')
@@ -2245,7 +2376,7 @@ class MsiCostBudgetEvidenceTests(unittest.TestCase):
     def test_zip_keeps_budget_views_per_root_member_and_ignores_other_carriers(self):
         ordinary = json.dumps(self.window()) + '\n'
         bulk = json.dumps(self.bulk(2, 18000)) + '\n'
-        with tempfile.TemporaryDirectory() as tmp:
+        with fixture_directory() as tmp:
             path = Path(tmp)/'capsule.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('input-host-cost.log', ordinary)
@@ -2341,7 +2472,7 @@ class HostSignalWriterEvidenceTests(unittest.TestCase):
         signal = self.row(signal={'written':7}, shared={'Dropped':2})
         cost = {'windowMs':1000, 'frames':60, 'writerPid':5, 'hostInstanceId':self.HOST,
                 'signalLogWriter':dict(signal['logWriter'], written=9)}
-        with tempfile.TemporaryDirectory() as tmp:
+        with fixture_directory() as tmp:
             path = Path(tmp)/'capsule.zip'
             with zipfile.ZipFile(path, 'w') as zipped:
                 zipped.writestr('input-host-signal.log', json.dumps(signal)+'\n')
@@ -2390,7 +2521,7 @@ class FrontendOwnerTransitionTests(unittest.TestCase):
         from log_lane_audit import frontend_owner_transition_evidence
         row=self.row();view=frontend_owner_transition_evidence((i,row) for i in range(50000));self.assertEqual(view['counts']['after-call'],50000);self.assertEqual(len(view['witnesses']),16);self.assertEqual(view['omittedWitnesses'],49984);self.assertFalse(view['missingAfterCallIsFailureProof']);self.assertLess(len(json.dumps(view)),12000)
     def test_actual_zip_dispatch_retains_original_bytes_and_phase_counts(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'owner.zip';after=self.row();before=self.row();before['trace'].update(stage='owner-start',phase='before-call');legacy={'where':'gamepad-admission','trace':{'stage':'owner-start','owner':'none','sourceAdmission':False}}
             data=b''.join((json.dumps(row)+'\n').encode() for row in [before,after,legacy])
             with zipfile.ZipFile(p,'w') as z:z.writestr('frontend-trace.log.previous',data)
@@ -2423,7 +2554,7 @@ class GamepadUiGateEvidenceTests(unittest.TestCase):
     def test_private_values_omitted_and_original_input_unchanged(self):
         row=self.row();row['private']='secret'*100000;row['counters']['private']={'payload':'secret'*100000};before=json.dumps(row,sort_keys=True);v=self.view({'gamepadUiGateEvidence':row});self.assertEqual(json.dumps(row,sort_keys=True),before);self.assertNotIn('secret',json.dumps(v));self.assertLess(len(json.dumps(v)),3000)
     def test_actual_zip_common_summary_dispatch_preserves_legacy_and_raw_bytes(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'gate.zip';data=json.dumps({'gamepadUiGateEvidence':self.row()}).encode()
             with zipfile.ZipFile(p,'w') as z:z.writestr('export-manifest.txt','processId=37\n');z.writestr('log-export-availability.json',data)
             v=audit_zip(p,{'baseEvents':[]});self.assertEqual(v['commonEvidence']['gamepadUiGateEvidence']['state'],'reported-counters');self.assertTrue(v['memberReadCoverageComplete'])
@@ -2474,7 +2605,7 @@ class FanNativeWriterEnvelopeTests(unittest.TestCase):
         row=self.row();row['details']['secret']='private'*50000;before=json.dumps(row,sort_keys=True);view=self.view(row);self.assertEqual(json.dumps(row,sort_keys=True),before);self.assertNotIn('private',json.dumps(view))
     def test_actual_audit_keeps_legacy_and_current_rows_and_detail_lane(self):
         legacy={'time':'t','event':'api.response','details':{'pid':37}};current=self.row();coordinator={'time':'t','event':'coordinator.changed','pid':37,'details':{}}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'fan-writers.zip'
             with zipfile.ZipFile(file,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=37\n');z.writestr('fan-api.log',json.dumps(current)+'\n');z.writestr('fan-api.log.1',json.dumps(legacy)+'\n');z.writestr('hardware-coordinator.log',json.dumps(coordinator)+'\n')
@@ -2629,7 +2760,7 @@ class GyroReceiptAgeEvidenceTests(unittest.TestCase):
             self.assertEqual(change['first'].get('sampleTickComparison'), expected)
 
     def test_zip_keeps_rotations_writer_generations_and_non_sample_lanes_separate(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'gyro-ages.zip'
             raw = b'\n' + b''.join(json.dumps(row).encode() + b'\n' for row in
                     (self.row(sampleTickMs=1000), self.row(writerProcessCreation100ns='17', sampleTickMs=2000),
@@ -2666,7 +2797,7 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
     def audit(self, members, manifests=None):
         import warnings
         manifests = [self.manifest()] if manifests is None else manifests
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'gyro.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
                 warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
@@ -2751,7 +2882,7 @@ class SleepSteamInspectionLaneTests(unittest.TestCase):
                        {**sample, 'gamePid': 2596, 'gameCreated': str(int(game_birth) + 1)}]
         low = dict(event=event, pid=4000, writerPid=9884, writerProcessCreation100ns=writer_birth,
                    details={**sample, 'pid': 2596, 'gamePid': 5000, 'snapshotReason': 'state-change'})
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'steam-process-identities.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', '\n'.join(map(json.dumps, detail_rows)))
@@ -2807,7 +2938,7 @@ class SleepSteamInspectionLaneTests(unittest.TestCase):
             value.update(dict(details=detail) if wrapped else detail)
             return json.dumps(value).encode()
 
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'steam-inspections.zip'
             data = b'bad row\r\n' + row(sample, True) + b'\r\n' + b'\n'.join(
                 row({**sample, **invalid}, True) for invalid in (
@@ -2895,7 +3026,7 @@ class CommonHidReadScopeTests(unittest.TestCase):
         self.assertIsNone(project(dict(changed, event='gamepad-common-hid-shared-read-first-selection')))
         self.assertEqual(project(dict(changed, scope=None)), {'state': 'conflicting-inline-fields'})
         self.assertEqual(project(dict(changed, observationKind='anything-else')), {'state': 'invalid-observation-shape'})
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'common-hid.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', raw)
@@ -2935,7 +3066,7 @@ class MonitorInventoryFallbackTests(unittest.TestCase):
                              dict(state='conflicting-inline-fields'))
         legacy = {k: v for k, v in row.items() if k != 'birthFromWriterV1'}
         self.assertIsNone(project(legacy))
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'inventory.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', json.dumps(row) + '\n')
@@ -2959,7 +3090,7 @@ class MonitorInventoryFallbackTests(unittest.TestCase):
         conflict = dict(row, available=False)
         legacy = {k: v for k, v in conflict.items() if k != 'fallbackFlagsV1'}
         raw = ''.join(json.dumps(r) + '\n' for r in (row, conflict, legacy)).encode()
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'inventory-flags.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', raw)
@@ -3005,7 +3136,7 @@ class MonitorInventoryFallbackTests(unittest.TestCase):
         rows = [dict(event=event, firstFailureDefaultsV1=1), dict(event=event, **empty), dict(event=event, **real),
                 dict(event=event, firstFailureDefaultsV1=True), dict(event=event, firstFailureDefaultsV1=1, **real)]
         raw = ''.join(json.dumps(r) + '\n' for r in rows).encode()
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'inventory.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', raw)
@@ -3056,7 +3187,7 @@ class FanKeepaliveLeaseBoundaryTests(unittest.TestCase):
         active = (stopped + armed + row('miss', requestLeaseSequence=7) + row('stopped') +
                   row('armed', leaseSequence=True) + row('armed', leaseSequence=8) +
                   row('miss', requestLeaseSequence=8, writerProcessCreation100ns='134401550065218554'))
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'fan.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('fan-lifecycle.log', active)
@@ -3082,7 +3213,7 @@ class SleepDeviceChangeLaneTests(unittest.TestCase):
 
         first = b'{"event":"sleep-device-tree-sample","idleDetailsV2":1}\r\n'
         conflicting = b'{"event":"sleep-device-tree-sample","idleDetailsV2":1,"details":{}}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'sleep-encoding.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-detail.log', first)
@@ -3138,7 +3269,7 @@ class SleepDeviceChangeLaneTests(unittest.TestCase):
                      row({**sample, 'standbyAgeEligible': None}) + row(None))
         unrelated = row(sample, event='wake-boundary') + row(sample, event=None, kind='device-change')
         name = 'sleep-facts.log'
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'sleep.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
                 warnings.filterwarnings('ignore', message='Duplicate name:')
@@ -3220,7 +3351,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
         lines[-1] = lines[-1].removesuffix(b'\r\n')
         prefix = b'\xef\xbb\xbf{"event":"other"}\r\n\r\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'rog-unknown-writers.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', self.manifest())
@@ -3257,7 +3388,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         replies = [dict(ack, intentLightTicketSerial=n) for n in (71, 72, 73, 74, 0, True)]
         replies[3]['writerProcessCreation100ns'] = '123'
         replies += [ack, dict(ack, intentLightTicketSerial=71, writerProcessCreation100ns=None)]
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'light.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
@@ -3288,7 +3419,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
                  {**base, 'readRepeatRecord': {}}, {**base, 'readRepeatRecord': 'repeat-summary'},
                  {**base, 'assemblyCause': cause}, {**base, 'assemblyCause': 'unknown'}, sample]
         raw = [json.dumps(row).encode('utf-8') + b'\r\n' for row in cases]
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
@@ -3327,7 +3458,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
             return b''.join(json.dumps(row).encode() + b'\r\n' for row in rows)
         low, detail = 'native-lifecycle.log', 'native-detail.1.log'
         resident_bytes = wire(resident)
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
@@ -3372,7 +3503,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         unparsed = b'\r\nnot-json\n[]\r\n'
         payload = exact + missing_bytes + unparsed + old_bytes + unknown_bytes + other_bytes + larger_bytes
         path_name = 'native-lifecycle.log.1'
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'native.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
@@ -3402,7 +3533,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         import warnings
         name = 'native-lifecycle.log'
         row = json.dumps(dict(event='short', pid=37, writerProcessCreation100ns=self.BIRTH)).encode() + b'\n'
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'native.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
                 warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
@@ -3433,7 +3564,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         normal = row(reason='mask-change')
         payload = current + normal + b'not-json\n' + historical + foreign + reused + unknown
         name = 'native-lifecycle.log'
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             import warnings
             path = Path(temp) / 'findings.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
@@ -3474,7 +3605,7 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         value = lambda birth: json.dumps(dict(event='system-xinput-readback', reason='buttons-change',
                                              pid=37, writerProcessCreation100ns=birth)).encode() + b'\n'
         reported, missing = value(self.BIRTH), value(None)
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'YeManCC-logs-20261126-150201-37-123-1.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
@@ -3524,7 +3655,7 @@ class DomainWriterEnvelopeTests(unittest.TestCase):
     def test_actual_zip_entry_dispatch_preserves_duplicate_occurrences_and_other_summary_scope(self):
         from log_lane_audit import audit_zip
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'domain.zip';data=(json.dumps(self.row())+'\n').encode()
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -3554,7 +3685,7 @@ class DomainWriterEnvelopeTests(unittest.TestCase):
         from log_lane_audit import audit_zip
         rows=[{'writerPid':37,'writerProcessCreation100ns':'134393820000419716','pid':99},{'writerPid':37},{'writerPid':37,'writerProcessCreation100ns':None},{'writerPid':37,'writerProcessCreation100ns':False}]
         data=('\n'.join(json.dumps(row) for row in rows)+'\n').encode()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'legacy.zip'
             with zipfile.ZipFile(p,'w') as z:z.writestr('export-manifest.txt','processId=37\n');z.writestr('gyro-motion.log',data)
             out=audit_zip(p,{'baseEvents':[]});v=out['commonEvidence']['domainWriterEnvelopeEvidence'];self.assertEqual(v['rowsObserved'],4);self.assertEqual(v['countsByState'],{'legacy-pid-only':4});self.assertEqual(v['countsByUnversionedBirthState'],{'reported-decimal-string':1,'absent':1,'reported-null':1,'invalid-value':1});self.assertEqual(v['observations'][0]['record']['unversionedBirthObservation']['value'],'134393820000419716');self.assertIsNone(v['observations'][0]['record']['writerProcessCreation100ns']);self.assertTrue(out['memberReadCoverageComplete'])
@@ -4012,7 +4143,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
         packed = {k: v for k, v in receipt.items() if k not in ('scope', 'jobName', 'parentPid', 'parentBirth')}
         packed['writerReceiptDefaultsV2'] = 2
         packed['writerReadSettlementV1'] = 'dev-list'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'writer-links.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in (
@@ -4076,7 +4207,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
                     {**marked, 'reason': 'exact-native-child-and-job-writer-quiescent'}]
         quiescent = {**self.row(), 'reason': 'exact-native-child-and-job-writer-quiescent'}
         deferred = {**self.row(), 'phase': 'deferred', 'reason': 'recorded-CLI-child-alive-or-unknown'}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'lanes.zip'
             def rows(*values):
                 return ''.join(json.dumps(row) + '\n' for row in values).encode()
@@ -4107,7 +4238,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
                    self.row(writerResidentSettlementV1='cleanup', writerReadSettlementV1='dev-list')]
         def lines(rows):
             return ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'resident.zip'
             AuditTests.receipt_selection_write(path, [('native-lifecycle.log', lines(resident + invalid + [self.row()])),
                                                       ('native-detail.log', lines(resident + invalid))])
@@ -4132,7 +4263,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
         lines = [json.dumps(row) + '\n' for row in (
             good_read, good_failure, *conflicting, no_child_read, no_child_normal, cleanup, other_read)]
         payload = ''.join(lines)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'conflict.zip'
             AuditTests.receipt_selection_write(path, [('native-lifecycle.log', payload), ('native-detail.log.1', payload)])
             report = audit_zip(path, {'baseEvents': ['hidhide-cli-writer']})
@@ -4196,7 +4327,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
         different = json.dumps(dict(self.row(), pid=38, writerProcessCreation100ns=birth)).encode()
         retained = old * 97 + same + prior + different
         name = 'native-lifecycle.log.1'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'volume.zip'
             AuditTests.receipt_selection_write(path, [
                 ('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest()),
@@ -4237,7 +4368,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
         prefix = (json.dumps(self.row()) + '\r\n').encode()
         misplaced = json.dumps(self.row(writerReadSettlementV1='dev-list')).encode()
         name = 'native-lifecycle.log.1'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'rotations.zip'
             AuditTests.receipt_selection_write(path, [(name, prefix), (name, prefix + misplaced + b'\r\n' + misplaced)])
             archive = audit_zip(path, {'baseEvents': ['hidhide-cli-writer']})
@@ -4301,7 +4432,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
         self.assertEqual(restore_hidhide_cli_receipt(compact),(old,None))
         self.assertEqual(self.record(compact),self.record(old))
         malformed={**compact,'scope':None}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'writer.zip'
             payload=''.join(json.dumps(row)+'\n' for row in (compact,malformed)).encode()
             AuditTests.receipt_selection_write(path,[('native-lifecycle.log',payload)])
@@ -4385,7 +4516,7 @@ class HidHideWriterObservationTests(unittest.TestCase):
     def test_common_summary_addition_preserves_prior_projection(self):
         members=[('native-lifecycle.log',[(1,self.row())],{})];value=common_evidence_summary({},members,37);self.assertEqual(value['hidHideWriterObservationEvidence']['rowsObserved'],1);self.assertIn('hidHideOutputBytesEvidence',value)
     def test_zip_duplicate_occurrences_and_raw_payload_remain_independent(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'writer.zip';payload=(json.dumps(self.row())+'\n').encode();AuditTests.receipt_selection_write(path,[('native-lifecycle.log',payload)])
             report=audit_zip(path,{'baseEvents':[]});value=report['commonEvidence']['hidHideWriterObservationEvidence'];self.assertEqual(value['rowsObserved'],1);self.assertFalse(value['externalGameInputProven']);self.assertTrue(report['memberReadCoverageComplete'])
             with zipfile.ZipFile(path) as archive:self.assertEqual(archive.read('native-lifecycle.log'),payload)
@@ -4451,7 +4582,7 @@ class InputHostExitObservationTests(unittest.TestCase):
         value=self.evidence([('unrelated.log',[(1,self.row())],{}),('input-host-fatal.log.1',Once(),{'archiveEntryOccurrence':0}),('input-host-fatal.log.1',[(1,self.row())],{'archiveEntryOccurrence':1})]);self.assertEqual(value['rowsObserved'],2);self.assertEqual([q['archiveEntryOccurrence'] for q in value['observations']],[0,1]);self.assertFalse(value['rowsJoined']);self.assertFalse(value['hostComparedWithNativeManifestPid'])
     def test_zip_actual_duplicate_members_keep_raw_bytes_and_do_not_count_crashes(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'exit.zip';payload=(json.dumps(self.row())+'\n'+json.dumps(self.settlement())+'\n').encode();AuditTests.receipt_selection_write(path,[('input-host-fatal.log',payload)])
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -4537,7 +4668,7 @@ class QuarantineObservationTests(unittest.TestCase):
         low, detail = 'native-lifecycle.log.1', 'native-detail.1.log'
         low_error = wire([marked(base, True)])
         detail_error = wire([marked(held, False)])
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('YeManCC-export-manifest.txt', f'processId=37\nwriterProcessCreation100ns={birth}\n')
@@ -4564,7 +4695,7 @@ class QuarantineObservationTests(unittest.TestCase):
         held = self.row('input-host-quarantine-restore-held', reason='pending')
         rows = [base, base, held, held, self.row('input-host-quarantine-cleared'), base]
         payload = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory(prefix='ymcc-quarantine-audit-') as folder:
+        with fixture_directory(prefix='ymcc-quarantine-audit-') as folder:
             path = Path(folder) / 'fixture.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
@@ -4732,7 +4863,7 @@ class MenuCompositionTests(unittest.TestCase):
         import warnings
         value = self.composition();value['cachedComposition']['queue'] = [-2147483648, 4294967295, 769]
         row = self.row(value)
-        with tempfile.TemporaryDirectory(prefix='ymcc-composition-reader-') as folder:
+        with fixture_directory(prefix='ymcc-composition-reader-') as folder:
             path = Path(folder) / 'fixture.zip'
             payload = json.dumps(row) + '\n'
             with warnings.catch_warnings():
@@ -4788,7 +4919,7 @@ class MenuInputTraceTests(unittest.TestCase):
                 + record + b' extra\r\n'
                 + head + b'GameOverlay process connecting to: pid: 4294967296\r\n'
                 + head + warning + b'\r\n')
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root)/'windows-overlay-ui-input.zip'
             with zipfile.ZipFile(path,'w') as bundle:
                 bundle.writestr(name,data)
@@ -4841,7 +4972,7 @@ class MenuInputTraceTests(unittest.TestCase):
                       '[2026-11-28 02:22:14] Loaded Config for Last Resort Path for App ID 4294967296, Controller 0: private/x.vdf\n'
                       '[2026-11-28 02:22:15] Loaded Config for Last Resort Path for App ID 1, Controller 0: \n'
                       '[2026-11-28 02:22:16] Loaded Config for Local Other Path for App ID 1, Controller 0: private/x.vdf\n')
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root)/'windows-menu-input.zip'
             with zipfile.ZipFile(path,'w') as bundle:
                 bundle.writestr('steam/logs/gameoverlay_renderer.txt',render)
@@ -4881,7 +5012,7 @@ class MenuInputTraceTests(unittest.TestCase):
         controller = 'steam/logs/controller_ui.txt'
         report = '[2026-11-28 02:22:04] Loaded Config for Last Resort Path for App ID 769, Controller 0: path.vdf\n'
         changed = '[2026-11-28 02:22:04] OnFocusWindowChanged to game window type: AppID 7\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root)/'duplicate-windows-menu-input.zip'
             with catch_warnings(), zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as bundle:
                 simplefilter('ignore',UserWarning)
@@ -4941,7 +5072,7 @@ class MenuInputTraceTests(unittest.TestCase):
             {'event':'screen-standalone-special','pid':37,'writerProcessCreation100ns':'123',
             'menuTarget':{'inputTrace':good}}]
         payload=''.join(json.dumps(row)+'\n' for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'route-child-invalid.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=37\n')
@@ -5571,7 +5702,7 @@ class MenuInputTraceTests(unittest.TestCase):
         trace=self.trace()
         row={'event':'screen-standalone-special','pid':37,'menuTarget':{'inputTrace':trace}}
         body=(json.dumps(row)+'\n').encode()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'trace.zip'
             with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr('native-lifecycle.log',body)
@@ -5780,7 +5911,7 @@ class MenuInputTraceTests(unittest.TestCase):
         from warnings import catch_warnings, simplefilter
         row = {'event':'shortcut-frontend-button','pid':37,'menuTarget':{'buttonDispatch':'returned'}}
         body = json.dumps(row)+'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root)/'button-dispatch.zip'
             with catch_warnings(), zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
                 simplefilter('ignore',UserWarning)
@@ -5877,7 +6008,7 @@ class CommonFrameLaneTests(unittest.TestCase):
 
         operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
                          ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'frame.zip'
             low, detail = 'native-lifecycle.log.1', 'native-detail.log.1'
             with zipfile.ZipFile(path, 'w') as z:
@@ -5902,7 +6033,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         row = dict(event='focus-foreground-changed', why='1hz', pid=37)
         controls = [dict(row, why=why) for why in ('resume', 'focus', '1Hz', None, True, ['1hz'])]
         controls += [dict(row, event='focus-foreground-change'), dict(type=row['event'], why='1hz')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'focus.zip'
             wire = ''.join(json.dumps(item) + '\n' for item in [row, *controls])
             with zipfile.ZipFile(path, 'w') as archive:
@@ -5918,7 +6049,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         row = dict(event='summon-isolation-preflight', mode='original-game-latched', gameOpen=True,
                    observationGeneration=9, summonPreflightDefaultsV1=1)
         explicit = dict(row, preflightTrigger='game-observed-after-preflight')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'preflight.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', json.dumps(row)+'\n')
@@ -5947,7 +6078,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         excluded = [dict(row, observedAtTick=399, writerProcessCreation100ns='11'),
                     dict(row, observedAtTick=True), dict(row, observedAtTick=399, logProjection='unqualified')]
         manifest = 'processId=37\nexportOperation=' + json.dumps(operation)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'steam-observations.zip'
             for text, unavailable in ((manifest, None), (manifest + '\nprocessId=37\n', 'manifest-fields-ambiguous'),
                                       (manifest.replace('processId=37', 'processId=38'), 'manifest-writer-pid-conflict'),
@@ -6124,7 +6255,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                 dict(row, active=False, bindingStageV1='unrecognised-stage',
                      startupLaunchCapture=dict(capture, retained=True, clientDiscoveryOutcome=outcomes[2],
                                                     firstRejectedRow=dict(rejection, reason='unknown')))]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'waiting.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', ''.join(json.dumps(r) + '\n' for r in rows))
@@ -6163,7 +6294,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         from unittest import mock
         from ai_log_reader import main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'input.zip'
             output = Path(folder) / 'summary.jsonl'
             with zipfile.ZipFile(path, 'w') as bundle:
@@ -6215,7 +6346,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         from unittest import mock
         from ai_log_reader import main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, output = (Path(folder) / name for name in ('input.zip', 'summary.jsonl'))
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', '{}\n')
@@ -6251,7 +6382,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         from unittest import mock
         from ai_log_reader import iter_summary_records, main, verify_compact_summary
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, other, output = (Path(folder) / n for n in ('original.zip', 'other.zip', 'summary.jsonl'))
             for path, row in ((archive, '{}\n'), (other, '{"extra":true}\n')):
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -6290,7 +6421,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         from unittest.mock import patch
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             original, other, damaged, summary = (Path(folder) / n for n in
                                                   ('input.zip', 'other.zip', 'damaged.zip', 'summary.jsonl'))
             with zipfile.ZipFile(original, 'w') as bundle:
@@ -6332,7 +6463,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         from unittest import mock
         from ai_log_reader import iter_summary_records, main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             original = Path(folder) / 'original.zip'
             relocated = Path(folder) / 'renamed.zip'
             summary = Path(folder) / 'summary.jsonl'
@@ -6384,7 +6515,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         member = 'native-lifecycle.log'
         interior = b'{"x":1,"x":2}\r\n'
         tail = b'{"x":'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'invalid.zip'
             summary = Path(folder) / 'summary.jsonl'
             with zipfile.ZipFile(path, 'w') as bundle:
@@ -6424,7 +6555,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                     ('parser-position-at-line-end', len(at_end)),
                     ('parser-position-inside-line', inside.index(b'!')),
                     ('position-unavailable', None), ('unterminated-string-at-member-eof', 5)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'positions.zip'
             summary = Path(folder) / 'summary.jsonl'
             with zipfile.ZipFile(path, 'w') as bundle:
@@ -6468,7 +6599,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         base = dict(identityPolicy='ymcc-original-game-identity-v2', valid=False, pid=0,
                     processCreated='0', observationState='complete', generation=20, identityGeneration=19, rulesEpoch=0)
         raw = json.dumps(base).encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'target.zip'
             summary = Path(folder) / 'summary.jsonl'
             for content, expected in ((None, 'absent-from-zip-directory'), (raw, 'reported'),
@@ -6508,7 +6639,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
             observationState='complete', generation=20, identityGeneration=19, game=dict(pid=0, processCreated='0', rulesEpoch=4))
         rows = [dict(event, snapshotWritten=True)] * 4 + [dict(event, generation=22, snapshotWritten=False),
                  dict(event, generation=19), dict(event, generation=21, snapshotWritten=1)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('target.zip', 'summary.jsonl'))
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -6545,7 +6676,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         wrong_target = dict(event, game=dict(target, processCreated='21'))
         wrong_writer = dict(event, writerProcessCreation100ns='11')
         raw = [(json.dumps(row) + '\n').encode() for row in (wrong_target, wrong_writer, event)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'target-change.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-detail.log.1', b''.join(raw))
@@ -6642,7 +6773,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         reused = encode(dict(row, publicationCauseV1=3, originalGame=dict(pid=91, created='21')))
         no_birth = encode(dict(row, originalGame=dict(pid=91)))
         different_pid = encode(dict(row, originalGame=dict(pid=92, created='20')))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive = Path(folder) / 'receipts.zip'
             summary = Path(folder) / 'summary.jsonl'
             with zipfile.ZipFile(archive, 'w') as bundle:
@@ -6694,7 +6825,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                        schemaVersion=1, pid=37, writerProcessCreation100ns='10', observedAtTick=300,
                        phase='linked', linked=True, reason='exact-original-linked', originalGame=dict(pid=91, created='20'))
         raw = (json.dumps(current) + '\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             one, two, three = [Path(folder) / f'{i}.zip' for i in range(3)]
             for i, path in enumerate((one, two, three)):
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -6748,7 +6879,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         degraded = dict(linked, observedAtTick=400, phase='degraded', linked=False, reason='transport-unavailable')
         exited = dict(linked, observedAtTick=401, phase='closed', linked=False, reason='game-exited')
         reused_pid = dict(linked, observedAtTick=401, originalGame=dict(pid=91, created='21'))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             target_zip, rows_zip, report_path = [Path(folder) / name for name in ('target.zip', 'rows.zip', 'report.json')]
             with zipfile.ZipFile(target_zip, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -6779,7 +6910,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                        evidenceScope='same-original-game-and-steam-running-link', phase='idle',
                        reason='waiting-unique-original-instance', active=False, linked=False, fresh=True,
                        observedAtTick=100, snapshotAtTick=405, binding={'stageV1': 'client-unavailable'})
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('current.zip', 'summary.jsonl')]
 
             def scan(snapshot):
@@ -6821,7 +6952,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         binding = dict(bindingPolicy='ymcc-selected-instance-steam-join-v2', gameIdentitySource='ymcc-unique-game-valve',
             selectionRead='cached-observation', reason='running-link-selected-target-unavailable')
         field = 'steamGameLinkCurrentBindingDiagnosticsV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for extra, expected, checkpoint in (
                     ({}, 'stage-not-reported', 'not-reported'),
@@ -6863,7 +6994,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         untimed = noise + missing * 2 + invalid
         field = 'untimedWriterReceiptsV1'
         parent = 'steamGameLinkCurrentReceiptComparisonV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for timed in (b'', encode(dict(row, observedAtTick=100))):
                 with self.subTest(timed=bool(timed)):
@@ -6916,7 +7047,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         conflict = 'snapshot-publication-disposition-conflicts-with-key'
         parent = 'steamGameLinkCurrentReceiptComparisonV1'
         field = 'snapshotPublicationDispositionV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for disposition, key_fields, classification, verdict in (
                     ('not-admitted', valid, 'key-presence-conflict', conflict),
@@ -6968,7 +7099,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         field = 'receiptSearchCoverageV1'
         search = 'publicationKeySearchV1'
         parent = 'steamGameLinkCurrentReceiptComparisonV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for native, state in ((None, 'no-root-native-members'), (bad, 'native-projection-line-gaps'), (b'{}\n', None)):
                 with self.subTest(state=state):
@@ -7013,7 +7144,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         bad, opaque, long_line = b'{not-json}\r\n', b'\xff\n', b'{"msg":"' + b'a' * (LINE_BYTES * 2) + b'"}\n'
         field = 'receiptSearchCoverageV1'
         parent = 'steamGameLinkCurrentReceiptComparisonV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for native in (None, b'{}\n', bad + opaque + long_line + bad):
                 with self.subTest(native_bytes=None if native is None else len(native)):
@@ -7072,7 +7203,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         encode = lambda value: (json.dumps(value) + '\n').encode()
         wrong = encode(dict(row, reason='another-reason'))
         raw = encode(row) * 7 + wrong + encode(dict(row, reason=None))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -7121,7 +7252,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                 encode(dict(row, bindingStageV1=[])) +
                 encode(dict(row, reason='other', bindingStageV1='selection-unavailable')))
         field = 'sameTickBindingStageCoverageV1'
-        with tempfile.TemporaryDirectory() as folder, patch('ai_log_reader._STEAM_CURRENT_RECEIPT_TICK_LIMIT', 1):
+        with fixture_directory() as folder, patch('ai_log_reader._STEAM_CURRENT_RECEIPT_TICK_LIMIT', 1):
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for stages, classification, counts in (
                     ({'stageV1': 'selection-unavailable'}, 'accepted', {'equal': 7, 'different': 1, 'unavailable': 3}),
@@ -7212,7 +7343,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         row = dict(event='steam-game-link-state', logProjection='steam-original-target-diagnostic-v1',
             schemaVersion=1, pid=37, writerProcessCreation100ns='10', phase='idle', linked=False,
             reason='waiting-unique-original-instance')
-        with tempfile.TemporaryDirectory() as folder, patch('ai_log_reader._STEAM_CURRENT_RECEIPT_TICK_LIMIT', 1):
+        with fixture_directory() as folder, patch('ai_log_reader._STEAM_CURRENT_RECEIPT_TICK_LIMIT', 1):
             path, report = (Path(folder) / name for name in ('snapshot.zip', 'summary.jsonl'))
             for ticks, state, counts in (
                     ((1, 2, 100, 100), 'same-tick-rows-observed', {'equal': 2}),
@@ -7242,7 +7373,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                 selectionRead='cached-observation', reason='running-link-selected-target-unavailable', stageV1='selection-unavailable'))
         target = dict(identityPolicy='ymcc-original-game-identity-v2', generation=1, identityGeneration=1, rulesEpoch=1)
         field = 'steamGameLinkCurrentTargetComparisonV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('snapshots.zip', 'summary.jsonl'))
             for observation, selected, expected in (
                     ('complete', False, 'native-complete-reports-no-selection'),
@@ -7277,7 +7408,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         binding = dict(bindingPolicy='ymcc-selected-instance-steam-join-v2',
                        gameIdentitySource='ymcc-unique-game-valve', selectionRead='cached-observation',
                        selection=dict(pid=91, created='20'), reason=reason)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('current.zip', 'summary.jsonl')]
 
             def scan(stage, **overrides):
@@ -7482,7 +7613,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                      resultScope='local-switch-verification', finalReason='disabled-local-cleanup-unproven')
         encode = lambda value: (json.dumps(value) + '\n').encode()
         alternate = dict(gate, reason='physical-returned-target-still-unproven')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = [Path(folder) / n for n in ('switch.zip', 'summary.jsonl')]
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -7574,7 +7705,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         def encode(rows):
             return ''.join(json.dumps(dict(record, requestId=request)) + '\n' for request, record in rows)
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive = Path(folder) / 'switch.zip'
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -7610,7 +7741,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         def encode(request, *rows):
             return b''.join((json.dumps(dict(row, requestId=request)) + '\n').encode() for row in rows)
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = (Path(folder) / name for name in ('switch.zip', 'summary.jsonl'))
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -7786,7 +7917,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
             (True, b'{}\n{\n\xff\n' + long_row, 'partial-retained-native-scan',
              {'opaque-bytes': 1, 'invalid-json': 1, 'line-budget-exceeded': 1}, 0),
         )
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = (Path(folder) / name for name in ('switch.zip', 'summary.jsonl'))
             for manifest, raw, state, gaps, unterminated in cases:
                 with self.subTest(state=state, gaps=gaps):
@@ -7838,7 +7969,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
         key = 'inputHostFatalScanCoverageV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = [Path(folder) / name for name in ('host.zip', 'summary.jsonl')]
             cases = (
                 (None, 'no-root-member-in-directory', {}),
@@ -7878,7 +8009,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         row = dict(kind='fatal', pid=37)
         encode = lambda value: (json.dumps(value) + '\n').encode()
         recent = encode(dict(row, t=0))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = [Path(folder) / name for name in ('host.zip', 'summary.jsonl')]
             for manifest in (False, True):
                 with zipfile.ZipFile(archive, 'w') as bundle:
@@ -7932,7 +8063,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         del before_x['source']
         after_x = dict(xinput, time='2026-12-03T18:21:58.600')
         same_x = dict(xinput, time=final['time'])
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = [Path(folder) / name for name in ('switch.zip', 'summary.jsonl')]
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -8040,7 +8171,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         snapshot = dict(schemaVersion=1, implementation='steam-running-link-v1', readOnly=True,
             evidenceScope='same-original-game-and-steam-running-link', phase='idle', reason=row['reason'],
             linked=False, active=False, fresh=True, observedAtTick=350, snapshotAtTick=405, binding=binding)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('window.zip', 'summary.jsonl')]
             receipt_doc = ('native-lifecycle.log', json.dumps(row) + '\n')
             snapshot_doc = ('steam-game-link-current.json', json.dumps(snapshot))
@@ -8090,7 +8221,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
             dict(missing_stage_and_tick, writerProcessCreation100ns='11'),
             dict(missing_stage, schemaVersion=2)))
         out_of_order = b''.join(encode(dict(row, observedAtTick=tick)) for tick in (390, 345, 360, 310))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('current.zip', 'summary.jsonl')]
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -8274,7 +8405,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         other = encode(dict(base, bindingStageV1='window-lookup-cloaked', logPublicationV1=dict(key, sequence='2')))
         conflict = encode(dict(base, bindingStageV1='window-lookup-cloaked'))
         missing = encode(base)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('current.zip', 'summary.jsonl')]
             def scan(log_bytes):
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -9084,7 +9215,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
             phase='idle', reason='waiting-unique-original-instance', linked=False, publicationCauseV1=2,
             logPublicationV1=publication_key)
         raw_receipt = (json.dumps(receipt) + '\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('current.zip', 'summary.jsonl')]
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -9180,7 +9311,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         opaque = b'\0\r\n'
         tail = b'\xff'
         payload = b'{}\n' + long_row + opaque + tail
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'undecoded.zip'
             summary = Path(folder) / 'summary.jsonl'
             with zipfile.ZipFile(path, 'w') as bundle:
@@ -9212,7 +9343,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         rejected = b'{"x":1,"x":2}' + padding + b'\n'
         non_object = b'[]' + padding + b'\n'
         too_large = b'{}' + b' ' * LONG_JSON_RECHECK_LINE_BYTES + b'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'long.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', valid + rejected + too_large)
@@ -9236,7 +9367,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
         missing = b'{"event":"input-edge-window"}' + padding + b'\n'
         alias = b'{"type":"input-edge-window","events":[{}]}' + padding + b'\n'
         rejected = b'{"event":"input-edge-window","events":[],"events":[{}]}' + padding + b'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'edges.zip'
             summary = Path(folder) / 'summary.jsonl'
             with zipfile.ZipFile(path, 'w') as bundle:
@@ -9283,7 +9414,7 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                 self.assertEqual(verify_compact_summary(path, summary)['state'], 'verified')
 
     def test_ai_reader_detects_archive_changed_during_summary_scan(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'changed.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', '{}')
@@ -9318,7 +9449,7 @@ class SteamLightLeaseReceiptTests(unittest.TestCase):
                    session=3, serial=7, lightLeaseReceiptV1=1)
         rows = [row, dict(row, acknowledged=False, steamRequestReturned=True),
                 dict(row, steamRequestReturned=False)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'lease.zip'
             wire = ''.join(json.dumps(item) + '\n' for item in rows)
             with zipfile.ZipFile(path, 'w') as archive:
@@ -9350,7 +9481,7 @@ class TargetReturnRecordScopeTests(unittest.TestCase):
         row = dict(event='input-host-target-return-record', phase='physical-path-settled',
                    reason='exact-owned-path-readback-not-hidden', revision=101,
                    historyBindingMatched=False, originKey='fixture-origin', returnRecordScopeV1=1)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'return.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'virtual-gamepad.log.1',
@@ -9380,7 +9511,7 @@ class OemHidReadFlagsTests(unittest.TestCase):
         drain = dict(event='oem-hid-read-lifecycle', status='drain-complete', success=False, error=995,
                      hidReadFlagsV1=1)
         closed = dict(drain, status='closed')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'hid.zip'
             wire = ''.join(json.dumps(row) + '\n' for row in (drain, closed))
             with zipfile.ZipFile(path, 'w') as archive:
@@ -9409,7 +9540,7 @@ class GyroCalibrationStorageTests(unittest.TestCase):
                gyroStorageDefaultsV1=1, reason='processing-source-unavailable', rolledBack=True)
 
     def test_reader_projects_native_and_gyro_roots_without_mutating_wire_evidence(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'gyro.zip'
             roots = ('native-lifecycle.log.1', 'native-detail.prev.log', 'gyro-motion.log')
             members = (*roots, 'gyro-motion-samples.log', 'nested/gyro-motion.log', 'native-lifecycle.log.pending')
@@ -9443,7 +9574,7 @@ class UiOutputScopeTests(unittest.TestCase):
         dsu = {'event': 'dsu-ui-output', 'phase': 'neutral', 'uiOwnsInput': False,
                'submitNeutral': True, 'uiOutputScopeV1': 1}
         raw = ''.join(json.dumps(row) + '\r\n' for row in (passthrough, dsu)).encode()
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.prev.log', raw)
@@ -9473,7 +9604,7 @@ class SummonSelectionDefaultsTests(unittest.TestCase):
         original = dict(event='summon-isolation-selected', session=2, mode='original', lightTicketSerial=0,
                         summonSelectionDefaultsV1=1)
         raw = ''.join(json.dumps(row) + '\r\n' for row in (light, original)).encode()
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'summon.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', raw)
@@ -9562,7 +9693,7 @@ class ScreenMenuOriginTests(unittest.TestCase):
         exception = dict(base, phase='exception', reason='native-action-exception', virtual=False)
         rows = [queued, packed, cancelled, exception, dict(packed, virtual=False), dict(queued, requestId=True),
                 dict(exception, reason='other')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'screen-receipts.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-detail.log.1', 'native-lifecycle.log', 'nested/native-detail.log'):
@@ -9580,7 +9711,7 @@ class ScreenMenuOriginTests(unittest.TestCase):
         packed = dict(event='screen-standalone-special', phase='completed', screenMenuOutputDefaultsV1=1,
                       keyDelivered=False, menuStateVerified=True)
         expanded = {'virtual': False, 'inputSubmitted': 0, 'focusChangedByYmcc': False}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'screen-output.zip'
             raw = (json.dumps(packed) + '\r\n').encode()
             with zipfile.ZipFile(path, 'w') as archive:
@@ -9603,7 +9734,7 @@ class ScreenMenuOriginTests(unittest.TestCase):
                   'producerPowerGeneration': 15, 'powerGeneration': 18}
         expected = {'requestId': '9', 'generation': '18446744073709551615', 'channel': 'screen', 'schema': 1,
                     'powerGeneration': '18446744073709551615', 'powerSource': 'native-before-action-queue'}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'screen-menu.zip'
             raw = (json.dumps(packed) + '\r\n').encode()
             with zipfile.ZipFile(path, 'w') as z:
@@ -9660,7 +9791,7 @@ class PhysicalIdentityLaneTests(unittest.TestCase):
             return json.dumps(row).encode() + b'\r\n'
         payload = b'{bad\r\n' + b''.join(map(wire, [legacy, compact, sample, *unknown]))
         low, detail = 'native-lifecycle.2.log', 'native-detail.log.previous'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'identity.zip'
             operation = dict(schema=1, id='37-8-1', writerPid=37, writerProcessCreation100ns='123', ordinal='1',
                              startedTickMs='8', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
@@ -9686,7 +9817,7 @@ class PhysicalIdentityLaneTests(unittest.TestCase):
                 dict(later, usage=4), dict(later, usage=True),
                 dict(later, snapshotReason='repeat')]
         wires = [json.dumps(row).encode() + b'\r\n' for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'identity.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', b'{bad\r\n' + b''.join(wires))
@@ -9720,7 +9851,7 @@ class PhysicalIdentityLaneTests(unittest.TestCase):
         invalid = [dict(packed, hidPathV1=True), dict(packed, sourcePath=path_value),
                    dict(packed, deviceInstanceId='HID\\unexpected#part')]
         rows = [inline, packed, *invalid]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'identity.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-lifecycle.log'):
@@ -9742,7 +9873,7 @@ class PhysicalIdentityLaneTests(unittest.TestCase):
         rows = [packed, dict(packed, snapshotReason='repeat'), dict(packed, source=None),
                 dict(packed, **{self.marker: 1.0}), dict(packed, **{self.marker: 2}),
                 dict(packed, snapshotReason='future'), dict(packed, event='physical-controller-identities')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'projection.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log.1', 'native-detail.prev.log', 'nested/native-detail.prev.log',
@@ -9763,7 +9894,7 @@ class ConnectionRearReverseLaneTests(unittest.TestCase):
                 ('initial', 'state-change', 'explicit', 'periodic', 'legacy-other')]
         rows.extend((base, dict(base, snapshotReason='explicit', reason=None)))
         raw = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'onex.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log', raw)
@@ -9795,7 +9926,7 @@ class ConnectionRearReverseLaneTests(unittest.TestCase):
                 dict(recovery, diagnosticRecoveryReoffer=False), dict(dsu, phase='passthrough'),
                 dict(request, uiOwnsInput=True), dict(accepted, phase='sample')]
         raw = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'ui-output.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log', raw)
@@ -9810,7 +9941,7 @@ class ConnectionRearReverseLaneTests(unittest.TestCase):
         rows = [{'event': event, 'phase': phase} for phase in
                 ('presented', 'renderer-reply-invalid', 'surface-return-exception', 'future-phase', {'unexpected': True})]
         raw = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'overlay.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log', raw)
@@ -9829,7 +9960,7 @@ class ConnectionRearReverseLaneTests(unittest.TestCase):
                  dict(rows[0], targetCaptured=0), dict(rows[0], phase='future-phase'),
                  dict(rows[0], event=None, kind=event)]
         lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'isolation-boundary.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
@@ -9858,7 +9989,7 @@ class ConnectionRearReverseLaneTests(unittest.TestCase):
                 dict(compact, scope='steam-gamepad-navigation'), dict(legacy, result='acknowledged'),
                 dict(legacy, leaseMs=3000.0), dict(failed, enabled=True), dict(base, serial=True)]
         raw = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'lease.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
@@ -9894,7 +10025,7 @@ class ConnectionRearReverseLaneTests(unittest.TestCase):
         low, detail = 'native-lifecycle.log.2', 'native-detail.prev.log'
         def wire(rows):
             return b''.join((json.dumps(row) + '\n').encode() for row in rows)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'split.zip'
             operation = dict(schema=1, id='7-400-1', writerPid=7, writerProcessCreation100ns=writer['writerProcessCreation100ns'],
                              ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
@@ -9953,7 +10084,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(view['flushCloseBoundary']['saturatedCountFields'],['knownCloseFailures'])
 
     def test_native_flush_close_actual_audit_bounds_scalar_projection_and_keeps_raw(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'close.zip';value=self.native_flush_close_receipt();value['stats']['flushCloseBoundary']['unknownFuturePayload']='secret'*50000
             original=json.dumps({'nativeLogFailureEvidence':value})
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('log-export-availability.json',original)
@@ -9996,7 +10127,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(recovery['preparationFailureState'],'unknown');self.assertNotIn('unrecoveredPreparationFailureObserved',recovery['reported'])
 
     def test_screen_preparation_reader_actual_zip_projection_remains_bounded(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'preparation.zip';value=self.native_screen_preparation_receipt();value['stats']['eventAppendRecovery']['unknown']='secret'*50000
             original=json.dumps({'nativeLogFailureEvidence':value})
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('log-export-availability.json',original)
@@ -10040,7 +10171,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(native_append_failure_evidence({'nativeLogFailureEvidence':value},{'status':'selected'},'37')['eventAppendRecovery']['state'],'reported')
 
     def test_native_screen_recovery_extra_payload_not_copied_and_raw_retained(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'rearm.zip';value=self.native_screen_recovery_receipt();value['stats']['eventAppendRecovery']['unknown']='secret'*50000
             original=json.dumps({'nativeLogFailureEvidence':value})
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('log-export-availability.json',original)
@@ -10060,7 +10191,7 @@ class AuditTests(unittest.TestCase):
             'failureCountsAreUniqueRows':False,'zeroProvesCompleteHistory':False,'deduplicationIsDeliveryProof':False,'buckets':rows}}
 
     def test_native_append_raw_overflow_is_not_duplicated_in_ai_receipt(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'overflow.zip';receipt=self.native_append_receipt();receipt['stats']['buckets']*=500
             original=json.dumps({'nativeLogFailureEvidence':receipt})
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('log-export-availability.json',original)
@@ -10094,7 +10225,7 @@ class AuditTests(unittest.TestCase):
                ('100',event,True,False,'no-matching-first-failure-witness'),
                ('100',event,False,True,'no-matching-first-failure-witness'),
                ('100',event+'-other',False,False,'no-matching-first-failure-witness'))
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'mouse-failure.zip'
             for birth, name, truncated, sanitized, expected in cases:
                 with self.subTest(birth=birth,name=name,truncated=truncated,sanitized=sanitized):
@@ -10144,7 +10275,7 @@ class AuditTests(unittest.TestCase):
 
     def test_native_append_audit_exports_same_receipt_and_duplicate_stays_unavailable(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'native.zip';receipt={'nativeLogFailureEvidence':self.native_append_receipt()}
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('log-export-availability.json',json.dumps(receipt))
             report=audit_zip(path,{'baseEvents':[]});view=report['commonEvidence']['nativeAppendFailureEvidence']
@@ -10233,7 +10364,7 @@ class AuditTests(unittest.TestCase):
     def test_copy_boundary_zip_raw_and_duplicate_receipt_selection_kept(self):
         rows = [self.copy_observation_row() for _ in range(200)];rows[99] = self.copy_boundary_row('middle.jsonl')
         body = json.dumps({'files': rows})
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'boundary.zip';self.receipt_selection_write(path, [('log-export-snapshot.json', body)])
             before = path.read_bytes();report = audit_zip(path, {'baseEvents': []})['commonEvidence']['copyObservationEvidence']
             self.assertTrue(any(q['entry'] == 'middle.jsonl' and q['stagedBoundary']['state'] == 'reported-partial-tail' for q in report['rows']))
@@ -10297,7 +10428,7 @@ class AuditTests(unittest.TestCase):
     def test_signals_rejected_types_zip_keeps_raw_and_signal_store_separate(self):
         source = self.adaptation_store_receipt()
         source['modelAdaptation']['signals']['rejectedTypeEvidence'] = self.signals_rejection_receipt()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'signals.zip';raw = json.dumps(source).encode()
             with zipfile.ZipFile(path, 'w') as z:z.writestr('log-export-availability.json', raw)
             before = path.read_bytes()
@@ -10349,7 +10480,7 @@ class AuditTests(unittest.TestCase):
         unavailable=self.native_cost_range_row(schemaVersion=1,cpuCounterAvailable=False)
         valid=self.native_cost_range_row(schemaVersion=1,cpuCounterAvailable=True,intervalBeginTick=1000,sampleTick=2000)
         payload=b''.join(json.dumps(row).encode()+b'\n' for row in (bad,unavailable,valid))
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'cost-contract.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=7\n')
@@ -10418,7 +10549,7 @@ class AuditTests(unittest.TestCase):
     def test_rejected_offer_descriptors_full_zip_and_legacy_gap_preservation(self):
         source = self.adaptation_store_receipt()
         source['virtualAdaptation']['facts']['rejectedOfferEvidence'] = self.rejected_offer_receipt()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'rejected.zip';raw = json.dumps(source).encode()
             with zipfile.ZipFile(path, 'w') as z:z.writestr('log-export-availability.json', raw)
             original = path.read_bytes();value = audit_zip(path, {'baseEvents': []})['commonEvidence']['adaptationStoreCoverageEvidence']
@@ -10515,7 +10646,7 @@ class AuditTests(unittest.TestCase):
             changed = {**row, 'writerProcessCreation100ns': '101'}
             data = b''.join(json.dumps(v).encode('utf8') + b'\n' for v in (row, changed, dict(changed)))
             names = ('native-lifecycle.log', 'native-lifecycle.log', 'native-lifecycle.log.1', 'native-lifecycle.log.prev')
-            with tempfile.TemporaryDirectory() as root:
+            with fixture_directory() as root:
                 archive = Path(root) / 'snapshot-scope.zip'
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore', UserWarning)
@@ -10584,7 +10715,7 @@ class AuditTests(unittest.TestCase):
 
     def test_hidhide_budget_export_selection_and_log_counts_not_joined(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'budget.zip';receipt={'hidHideFailureReceiptEvidence':self.hidhide_budget_receipt()}
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('log-export-availability.json',json.dumps(receipt))
@@ -10657,7 +10788,7 @@ class AuditTests(unittest.TestCase):
         legacy = dict(batch)
         del legacy['commandTag']
         rows = [batch, legacy, dict(batch, operation='--dev-unhide'), dict(batch, commandTag=True)]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p = Path(root) / 'hidhide-failure.zip'
             with zipfile.ZipFile(p, 'w') as z:
                 z.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -10676,7 +10807,7 @@ class AuditTests(unittest.TestCase):
         import warnings
         from verify_log_line_locator import verify_line
         row=self.hidhide_failure_row();row.pop('writerProcessCreation100ns')
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'raw.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -10786,7 +10917,7 @@ class AuditTests(unittest.TestCase):
     def test_export_operation_reader_availability_selection_duplicates_and_no_pairing(self):
         import warnings
         for repeated in (False,True):
-            with self.subTest(repeated=repeated),tempfile.TemporaryDirectory() as root:
+            with self.subTest(repeated=repeated),fixture_directory() as root:
                 archive=Path(root)/'op.zip';payload=json.dumps({'exportOperation':self.export_operation_sample()})
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore',UserWarning)
@@ -10845,7 +10976,7 @@ class AuditTests(unittest.TestCase):
     def test_projection_selection_duplicate_occurrences_keep_distinct_row_references(self):
         import warnings
         row=self.projection_failure_row();payload=''.join(json.dumps(row)+'\n' for _ in range(500))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'projection-duplicate.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -11039,7 +11170,7 @@ class AuditTests(unittest.TestCase):
         from log_lane_audit import VirtualRecoveryFirstWitnessEvidence
         import warnings
         base=self.recovery_first_row();payload=json.dumps(base)+'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'first.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -11102,7 +11233,7 @@ class AuditTests(unittest.TestCase):
                 ('gpd-back-chord-match','release'),('gpd-back-chord-match','masked'),
                 ('virtual-pad-backbuttons','press'),('virtual-pad-backbuttons','release'),('virtual-pad-backbuttons','masked')]
         rows=[{'event':event,'reason':reason,'pid':37,'sequence':i+1} for i,(event,reason) in enumerate(events)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'chord.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-lifecycle.log',''.join(json.dumps(row)+'\n' for row in rows))
@@ -11118,7 +11249,7 @@ class AuditTests(unittest.TestCase):
                 'effectiveBackButtons': 0, 'frameBackButtons': 0}
         rows = [base, {**base, 'neutralFrameSample': False}, {**base, 'neutralFrameSample': 1},
                 {**base, 'neutralFrameSample': True}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'backkey.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11135,7 +11266,7 @@ class AuditTests(unittest.TestCase):
             dropReason='host-rejected', linked=False, neutralFrameSample=False)
         rows = [base, dict(base, linkPowerGeneration=True), dict(base, neutralFrameSample=0),
                 dict(base, linked=True), {k: v for k, v in base.items() if k != 'neutralFrameSample'}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'backkey.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.previous.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11171,7 +11302,7 @@ class AuditTests(unittest.TestCase):
                  ([], {**neutral, 'effectiveBackButtons': False}, False),
                  ([], {**neutral, 'neutralFrameSample': False}, False),
                  ([], {**neutral, 'linkPowerGeneration': 1}, False)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             for middle, last, expected in cases:
                 with self.subTest(middle=middle, last=last):
                     path = Path(directory)/'backkey.zip'
@@ -11207,7 +11338,7 @@ class AuditTests(unittest.TestCase):
             return (json.dumps(row) + '\r\n').encode()
         low, detail = 'native-lifecycle.prev.log', 'native-detail.log.1'
         field = 'legacyMsiNeutralUnattributedEvidence'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'backkey.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr(low, wire(base) + b'invalid-json\n' + wire(neutral) + b''.join(map(wire, others)))
@@ -11230,7 +11361,7 @@ class AuditTests(unittest.TestCase):
         rows = [base, {**sample, 'legacyRecordSelected': 0}, {**sample, 'legacyRecordSelected': None},
                 {**sample, 'legacyRecordSelected': 'false'},
                 {**sample, 'legacyRecordSelected': True, 'outcomeEdge': True, 'getStateHresult': -1}, sample]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'msi-trigger.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11249,7 +11380,7 @@ class AuditTests(unittest.TestCase):
         rows = [base, {**base, 'readRepeatSample': 1}, {**base, 'readRepeatSample': False},
                 {**base, 'readRepeatRecord': 'episode-start'}, {**base, 'readRepeatRecord': 'repeat-summary'},
                 {**base, 'readRepeatSample': True}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11267,7 +11398,7 @@ class AuditTests(unittest.TestCase):
                 {**base, 'connectionObservation': 'edge-write-unconfirmed'},
                 {**base, 'duplicateConnectionEdge': True, 'connectionEdgeSequence': 7},
                 {**duplicate, 'connectionObservation': 'no-matching-edge'}, duplicate]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'fallback.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11288,7 +11419,7 @@ class AuditTests(unittest.TestCase):
         rows = [base, {**base, 'repeatPhysicalReturnDispatch': 1},
                 {**base, 'repeatPhysicalReturnDispatch': False}, {**repeat, 'action': 'other'}, repeat,
                 resident, dict(repeat, handshake=True), dict(repeat, afterPhysicalReturnWaits=0)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'wake.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11309,7 +11440,7 @@ class AuditTests(unittest.TestCase):
         sample = {**base, 'unhideAttempted': False, 'repeatNoJournalObservation': True}
         rows = [base, {**sample, 'unhideAttempted': True}, {**sample, 'unhideAttempted': 0},
                 {**sample, 'repeatNoJournalObservation': 1}, {**sample, 'state': 'active-journal-missing-base-identity'}, sample]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'disconnect.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11329,7 +11460,7 @@ class AuditTests(unittest.TestCase):
         rows = [attempted, first, active, residual, base, dict(first, repeatNoJournalObservation=True),
                 dict(active, baseIdentityPresent=True), dict(attempted, readback=0)]
         detail = 'native-detail.log.1'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'disconnect.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 payload = ''.join(json.dumps(row)+'\n' for row in rows)
@@ -11350,7 +11481,7 @@ class AuditTests(unittest.TestCase):
         unmarked = {key: base[key] for key in ('event', 'phase', 'readback')}
         rows = [unmarked, {**sample, 'repeatRestoreSnapshot': False}, {**sample, 'repeatRestoreSnapshot': 1},
                 {**sample, 'readback': True}, {**sample, 'restoreSnapshotSequence': True}, sample]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'restore.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11382,7 +11513,7 @@ class AuditTests(unittest.TestCase):
                 dict(sample, foregroundWindow='18446744073709551616'), dict(sample, provider='steam'),
                 {k: v for k, v in sample.items() if k != 'cachedWindowSample'}, sample,
                 {**{k: v for k, v in sample.items() if k != 'event'}, 'kind': sample['event']}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mouse-context.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -11401,7 +11532,7 @@ class AuditTests(unittest.TestCase):
                 dict(restore, repeatQuarantineResult=1), dict(restore, configReadback='not-hidden'),
                 dict(restore, commandResult='cli-fallback-accepted'),
                 {key: value for key, value in restore.items() if key != 'repeatQuarantineResult'}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'quarantine-results.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -11418,7 +11549,7 @@ class AuditTests(unittest.TestCase):
         rows = [base, {**base, 'slowReadReason': 'interval', 'slowReadWindow': {'count': 3}},
                 {**sample, 'slowReadSample': 1}, {**sample, 'ok': 1}, {**sample, 'ok': False},
                 {**sample, 'phase': 'transport'}, {**sample, 'command': 'TUPLE_SUBMIT_STATS'}, sample]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'slow-read.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -11435,7 +11566,7 @@ class AuditTests(unittest.TestCase):
         rows += [{'event': 'input-host-switch-audit', 'beat': 'enqueue'},
                  {'event': 'input-host-switch-audit', 'beat': 'request', 'switchWaitSample': True},
                  {'event': 'input-host-switch-audit', 'beat': 'settled', 'switchWaitSample': True}]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'switch.zip'
             payload = ''.join(json.dumps(row) + '\n' for row in rows)
             with zipfile.ZipFile(path, 'w') as z:
@@ -11457,7 +11588,7 @@ class AuditTests(unittest.TestCase):
         rows += [{**merge, 'outcome': outcome, 'switchWaitSample': True}
                  for outcome in ('accepted', 'refused', 'already-completed')]
         rows += [{**merge, 'coalesced': value, 'switchWaitSample': True} for value in (False, 1, 'true', None)]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'queued-wait.zip'
             payload = ''.join(json.dumps(row) + '\n' for row in rows)
             with zipfile.ZipFile(path, 'w') as z:
@@ -11478,7 +11609,7 @@ class AuditTests(unittest.TestCase):
                          ('dropped', (1, False, 0.0, None))):
             rows += [{**repeat, key: value} for value in bad]
         rows.append({**repeat, 'event': 'gamepad-vibrate'})
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'haptics.zip'
             payload = ''.join(json.dumps(row) + '\n' for row in rows)
             with zipfile.ZipFile(path, 'w') as z:
@@ -11496,7 +11627,7 @@ class AuditTests(unittest.TestCase):
         rows += [{**get, 'screenReadRepeat': value} for value in (False, 1, 'true', None)]
         rows += [{**get, 'callSite': site, 'screenReadRepeat': True}
                  for site in ('screenTouchpads.set', 'screenTouchpads.saveProfiles', 'wake-recovery', None)]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'screen.zip'
             payload = ''.join(json.dumps(row) + '\n' for row in rows)
             with zipfile.ZipFile(path, 'w') as z:
@@ -11541,7 +11672,7 @@ class AuditTests(unittest.TestCase):
             {'state': 'failed'}, {'state': 'pending'}, {'schemaVersion': True},
             {'schemaVersion': 1.0}, {'origin': 'future'}))
         payload = ''.join(json.dumps(row) + '\n' for row, _ in rows)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'explicit-lanes.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', payload)
@@ -11569,7 +11700,7 @@ class AuditTests(unittest.TestCase):
                 {**receipt, 'physicalEffectVerified': 0}, {**receipt, 'physicalEffectVerified': True},
                 {**receipt, 'schema': 2.0}, {**receipt, 'requestSource': 'unclassified'}]
         payload = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'manual-vibration.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', json.dumps(receipt) + '\n')
@@ -11590,7 +11721,7 @@ class AuditTests(unittest.TestCase):
                 {**sample, 'repeatDeviceTreeNoise': False, 'residentRetryReoffer': True},
                 {**sample, 'residentRetryReoffer': True},
                 {**sample, 'repeatDeviceTreeNoise': False, 'residentRetryReoffer': 1}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'rog-noise.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11617,7 +11748,7 @@ class AuditTests(unittest.TestCase):
                 {'event': event, 'residentContextChanges': ['power-phase']},
                 dict(resident, residentRetryReoffer=True, residentContextChanges=['power-phase']),
                 dict(resident, repeatDeviceTreeNoise=True)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'rog-context.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 payload = ''.join(json.dumps(row)+'\n' for row in rows)
@@ -11656,7 +11787,7 @@ class AuditTests(unittest.TestCase):
                 {'kind': event, 'signatureObservation': 'baseline-established', 'terminal': False,
                  'repeatDeviceTreeNoise': False}]
         serialized = [(json.dumps(row)+'\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'rog-noise.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.prev.log', b''.join(serialized))
@@ -11688,7 +11819,7 @@ class AuditTests(unittest.TestCase):
         valid = {**base, 'result': 'main-interface-not-found', 'repeatReprobeSample': True}
         rows = [base, {**valid, 'repeatReprobeSample': 1}, {**valid, 'result': 'unresolved'},
                 {**valid, 'phase': 'input-lost'}, valid]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'dinput.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11703,7 +11834,7 @@ class AuditTests(unittest.TestCase):
                 {**base, 'identicalAbsentRetriesSinceResident': 10},
                 {**base, 'repeatRetrySample': True, 'availability': 'unknown'},
                 {**base, 'repeatRetrySample': True}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'wmi.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -11721,7 +11852,7 @@ class AuditTests(unittest.TestCase):
         rows = [row, dict(marked, calibrationSessionWaitSample=1), dict(marked, loaded=True),
                 dict(marked, restoreContext=None), dict(marked, restoreContext=dict(row['restoreContext'], bindingGeneration=None)),
                 dict(marked, restoreContext=dict(row['restoreContext'], recheckReason='first-recipe')), marked]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'calibration.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.1.log', 'native-detail.log', 'nested/native-lifecycle.log'):
@@ -11742,7 +11873,7 @@ class AuditTests(unittest.TestCase):
                 dict(sample, event='gyro-power-command-queued'), sample,
                 dict(sample, request='resume', reason='resume-scope-not-current')]
         render = lambda records: ''.join(json.dumps(row) + '\n' for row in records)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'refusal.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.1.log', render(rows))
@@ -11760,7 +11891,7 @@ class AuditTests(unittest.TestCase):
         marked = dict(base, publicationFailureRepeatSample=True)
         rows = [base, dict(marked, publicationFailureRepeatSample=1),
                 dict(marked, consumer='overlay'), dict(marked, publicationFailureRepeatSample=False), marked]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'publication.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.1.log', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -11780,7 +11911,7 @@ class AuditTests(unittest.TestCase):
         rows = [legacy, dict(sample, lateHideOffRepeatSample=1), dict(sample, journalActive=True),
                 dict(sample, virtualSessionEnabledAtGate=False), dict(sample, hostGen=False),
                 dict(sample, powerGen=-1), dict(sample, gate='already-queued-this-tuple'), sample]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'late-hide.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -11799,7 +11930,7 @@ class AuditTests(unittest.TestCase):
         rows = [wait, dict(marked, foregroundWaitRepeat=1), dict(marked, foregroundWaitRepeat=False),
                 dict(marked, reason='port-refresh-pending'), dict(marked, phase='refresh-failed'),
                 dict(marked, event='another-event'), marked, deferred]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'foreground.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -11815,7 +11946,7 @@ class AuditTests(unittest.TestCase):
         repeat = dict(event=event, schemaVersion=1, inputSnapshotRepeatSample=True)
         conflict = dict(resident, inputSnapshotRepeatSample=True)
         alias = dict(kind=event, schemaVersion=1, oemKeyUsageResidentV1=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'oem-lanes.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in [('native-detail.1.log', [resident, repeat, conflict, dict(resident, schemaVersion=True), alias]),
@@ -11831,7 +11962,7 @@ class AuditTests(unittest.TestCase):
 
     def test_mouse_fresh_readback_in_detail_requires_unconflicted_boolean(self):
         fresh = dict(event='mouse-mode-context', backendReadbackFresh=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mouse.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in [('native-detail.1.log', [fresh, dict(fresh, backendReadbackFresh=1),
@@ -11976,7 +12107,7 @@ class AuditTests(unittest.TestCase):
                 if extra is not None:
                     archive.writestr('native-detail.log.1', encode(extra))
             return audit_zip(path, {'baseEvents': [cycle['event'], context['event']]})['commonEvidence']['mouseModeReceiptCoverage']
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mouse-coverage.zip'
             missing = report(path, None)
             invalid = report(path, dict(cycle, schemaVersion=99))
@@ -12010,7 +12141,7 @@ class AuditTests(unittest.TestCase):
         old = (json.dumps(dict(waiting, writerProcessCreation100ns='99', linked=True, phase='linked')) + '\n').encode()
         alias = (json.dumps(dict({key: value for key, value in waiting.items() if key != 'event'},
                                 eventName='steam-game-link-state')) + '\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'game-link.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12072,7 +12203,7 @@ class AuditTests(unittest.TestCase):
                          'window-lookup-mixed-filters',
                          'window-invalid-or-self', 'window-owner-not-confirmed', 'window-background-monitor',
                          'window-tool-style', 'window-cloaked', 'window-rect-unavailable-or-empty')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'stages.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12136,7 +12267,7 @@ class AuditTests(unittest.TestCase):
         rows = [dict(linked, observedAtTick=103), unavailable, linked, dict(unavailable, configEpoch='2'),
                 dict(unavailable, writerProcessCreation100ns='11'), dict(unavailable, linkSerial='01')]
         raw = [(json.dumps(row) + '\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'binding.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12262,7 +12393,7 @@ class AuditTests(unittest.TestCase):
         row = dict(kind='sample', inputSource='xinput', connected=True, writerPid=37, buttons=0x8020, t=100, slot=0)
         first = json.dumps(row).encode() + b'\r\n'
         second = json.dumps(dict(row, t=120)).encode() + b'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             target = Path(folder) / 'target.zip'
             peer = Path(folder) / 'peer.zip'
             missing = Path(folder) / 'missing.zip'
@@ -12301,7 +12432,7 @@ class AuditTests(unittest.TestCase):
             ([f'{key}=1\r\n'], 'declared', 0), ([f'{key}=2\n'], 'unrecognized-version', 0),
             ([f'{key}=1\n{key}=2\n'], 'ambiguous-field', 2),
             ([f'{key}=1\n', f'{key}=1\n'], 'manifest-unavailable', 0)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             for suffixes, state, ambiguous in cases:
                 with self.subTest(suffixes=suffixes):
                     path = Path(directory) / 'mouse-capability.zip'
@@ -12343,7 +12474,7 @@ class AuditTests(unittest.TestCase):
         operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='100',
             ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         manifest = 'processId=37\nexportOperation=' + json.dumps(operation)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mouse-failures.zip'
             for birth, sanitized, duplicate, expected in (
                 ('100', False, False, 'matching-first-failure-witness'),
@@ -12392,7 +12523,7 @@ class AuditTests(unittest.TestCase):
                  encode(dict(sample, t=120, slot=1, writerProcessCreation100ns='55')),
                  encode(dict(sample, t=130, buttons=0x8000)), encode(dict(sample, t=140, inputSource='other')),
                  encode(dict(sample, t=150))[:-2]]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'samples.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12468,7 +12599,7 @@ class AuditTests(unittest.TestCase):
             ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         sample = dict(kind='sample', writerPid=37, inputSource='xinput', connected=True, buttons=0x8020, slot=0, t=10)
         name = 'input-capture.jsonl.prev'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'samples-capped.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12542,7 +12673,7 @@ class AuditTests(unittest.TestCase):
                 row['shortcutAttempt']: row for group in groups.values() for row in group['examples']}, {
                 row['shortcutAttempt']: row for row in compact}
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'sample-timing.zip'
             linked, submissions, compact = report(path, True)
             unowned, unowned_submissions, unowned_compact = report(path, False)
@@ -12604,7 +12735,7 @@ class AuditTests(unittest.TestCase):
             return b''.join((json.dumps(row) + '\n').encode() for row in rows)
 
         first = raw(dict(submit, shortcutAttempt=1))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'shortcut.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12695,7 +12826,7 @@ class AuditTests(unittest.TestCase):
         def line(row):
             return (json.dumps(row) + '\r\n').encode()
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'timeline.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12769,7 +12900,7 @@ class AuditTests(unittest.TestCase):
             backendReadbackFresh=True, backendObservedAt=107)
         contexts = [context, dict(context, sequence=12, on=True), dict(context, sequence=13),
                     dict(context, sequence=13), dict(context, sequence=14, writerProcessCreation100ns='55')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'off-returns.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12880,7 +13011,7 @@ class AuditTests(unittest.TestCase):
             return b''.join((json.dumps(row) + '\r\n').encode() for row in rows)
 
         cancellation = raw(dict(cancel, shortcutAttempt=3))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'terminal-only.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -12944,7 +13075,7 @@ class AuditTests(unittest.TestCase):
             return b''.join((json.dumps(row) + '\r\n').encode() for row in rows)
 
         previous_cancel = raw(dict(cancel, writerProcessCreation100ns=previous))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'restarted.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13029,7 +13160,7 @@ class AuditTests(unittest.TestCase):
         detail_prefix = raw(dict(detail_row, schemaVersion=True)) + raw(dict(detail_row, resetTickMs=999))
         alias = raw({**{k: v for k, v in detail_row.items() if k != 'event'}, 'eventName': event})
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'hold.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13079,7 +13210,7 @@ class AuditTests(unittest.TestCase):
                 dict(cycle, cycleReturnTickMs=99), cycle]
         lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
         policy = {'baseEvents': [row['event'] for row in (submit, cancel, cycle)]}
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mouse-receipts.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', b''.join(lines))
@@ -13142,7 +13273,7 @@ class AuditTests(unittest.TestCase):
             ('non-shortcut-source', dict(base, source='mouse-toggle-ipc', shortcutAttempt=7)),
             ('invalid-required-fields', dict(base, admitted=1, shortcutAttempt=7)),
         ]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'cycle-keys.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13166,7 +13297,7 @@ class AuditTests(unittest.TestCase):
         other_birth = dict(invalid, writerProcessCreation100ns='55', queueAccepted=True)
         unknown_writer = dict(invalid, writerProcessCreation100ns=None, queueAccepted=True)
         raw = [(json.dumps(row) + '\r\n').encode() for row in (invalid, other_birth, unknown_writer)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'invalid-submit.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13196,7 +13327,7 @@ class AuditTests(unittest.TestCase):
                 dict(base, ok=True, writerProcessCreation100ns='55'), dict(base, ok=True, pid=38),
                 dict(base, eventName=event, event='unrelated', ok=True)]
         raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'exit.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13234,7 +13365,7 @@ class AuditTests(unittest.TestCase):
                            dict(context, sequence=9, writerProcessCreation100ns='55'), dict(context, sequence=10),
                            dict(context, sequence=11, time='another'), dict(context, sequence=11, on=True),
                            dict(context, sequence=12, time='another')])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'cycle-context.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13289,7 +13420,7 @@ class AuditTests(unittest.TestCase):
             dict(pause, controlAllowed=False), dict(pause, writerProcessCreation100ns='55')]
         physical_rows = [(json.dumps(row) + '\r\n').encode() for row in rows]
         data = b''.join(physical_rows)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mode.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -13327,7 +13458,7 @@ class AuditTests(unittest.TestCase):
         rejected = dict(event=event, beat='reject', phase='open', terminal=True, policy='explicit-rearm-required')
         skipped = dict(event=event, beat='skipped', reason='already-effective', policy='hc-idempotent-short-circuit')
         wait = dict(event=event, beat='enqueue', switchWaitSample=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'switch.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in [('native-detail.1.log', [settled, rejected, skipped, wait,
@@ -13356,7 +13487,7 @@ class AuditTests(unittest.TestCase):
         controls = [dict(stages[0], skipped=1), dict(stages[1], phase='close'), dict(stages[2], physicalHidden=True),
                     dict(stages[3], ms=-1), dict(stages[4], physicalVisible=True), dict(stages[4], physicalPresent=False),
                     dict(stages[4], switchWaitSample=True), dict(stages[4], connectedMask=True)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'switch.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-detail.1.log', 'native-lifecycle.log', 'nested/native-detail.log'):
@@ -13375,7 +13506,7 @@ class AuditTests(unittest.TestCase):
                 dict(row, requestedAtDequeue='b'), None, row, dict(row, beat='settled'), row,
                 dict(row, writerProcessCreation100ns='124'), dict(row, waitedMs=True), row,
                 dict(row, powerGeneration=4), dict(row, futureField=True)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'switch.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log', ''.join((json.dumps(r) if r is not None else '{bad') + '\n' for r in rows))
@@ -13398,7 +13529,7 @@ class AuditTests(unittest.TestCase):
         del packed['reason']
         rows = [inline, packed, dict(packed, reason='other'), dict(packed, initialAdmV1=True),
                 dict(packed, switchWaitSample=False)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'switch.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-detail.log.1', 'native-lifecycle.log', 'nested/native-detail.log'):
@@ -13424,7 +13555,7 @@ class AuditTests(unittest.TestCase):
                 dict(end, callStartedTickMs=101), dict(begin, callStartedTickMs=102), None,
                 dict(end, callStartedTickMs=102), dict(end, callStartedTickMs=103),
                 dict(begin, callStartedTickMs=103), dict(begin, epochBound=False)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'oem.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join((json.dumps(row) if row else '{bad') + '\n' for row in rows))
@@ -13474,7 +13605,7 @@ class AuditTests(unittest.TestCase):
         rows = [dict(begin, ioCallOrdinal=1), dict(end, ioCallOrdinal=1), dict(begin, ioCallOrdinal=2),
                 dict(end, ioCallOrdinal=2, powerGeneration=4), dict(begin, ioCallOrdinal=3),
                 dict(end, ioCallOrdinal=3, call='other'), dict(begin, ioCallOrdinal=True)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'oem.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(r) + '\n' for r in rows))
@@ -13492,7 +13623,7 @@ class AuditTests(unittest.TestCase):
         rejected = dict(event='gyro-power-command-rejected', request='resume', phase='admission',
                         reason='mailbox-admission-refused', submissionAccepted=False, commandCompleted=False,
                         sensorPowerRefusalRepeatSample=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'gyro-power.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in [('native-detail.1.log', [queued, done, dict(done, ticket=True), rejected]),
@@ -13514,7 +13645,7 @@ class AuditTests(unittest.TestCase):
         aliases = [dict(kind=event, sent=1, failed=1, dropped=0),
                    dict(eventName=event, sent=1, failed=0, dropped=0, touchHapticResidentV1=True),
                    dict(type=event, sent=1, failed=0, dropped=0, touchHapticSuccessRepeat=True)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'haptic.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in [('native-detail.1.log', [success, failed, dropped, dict(failed, failed=True),
@@ -13542,7 +13673,7 @@ class AuditTests(unittest.TestCase):
         alias = {'kind': event, 'callSite': 'screenTouchpads.set'}
         birth = NativeLowWriterFootprintTests.BIRTH
         repeat = dict(repeat, pid=37, writerProcessCreation100ns=birth)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'touchpad.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest())
@@ -13574,7 +13705,7 @@ class AuditTests(unittest.TestCase):
         repeat = dict(old, screenReadRepeat=True)
         rows = [old, resident, repeat, dict(resident, screenReadRepeat=True),
                 dict(resident, screenReadResidentV1=1), dict(resident, callSite='screenTouchpads.set')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'touchpad-lanes.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
@@ -13620,7 +13751,7 @@ class AuditTests(unittest.TestCase):
                 retry, dict(retry, requestId=True), slot, dict(slot, inputSnapshotRepeatSample=1),
                 dict(kind=focus['event'], why='1hz')]
         raw = ''.join(json.dumps(row) + '\n' for row in rows).encode()
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'native-periodic.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', raw)
@@ -13725,7 +13856,7 @@ class AuditTests(unittest.TestCase):
         conflict = [dict(good, helperPending=True), dict(good, helperExitCode=False),
                     dict(good, foregroundWaitRepeat=True), dict(good, helperExitQuery=None)]
         wait = dict(event=event, phase='restore-wait', reason='same-cycle-helper-still-live', foregroundWaitRepeat=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'terminal-lanes.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in (
@@ -13756,7 +13887,7 @@ class AuditTests(unittest.TestCase):
                 dict(failure, helperError=True), dict(failure, helperError=0),
                 dict(failure, helperFailure='bounded-cycle-context-ended-before-create'),
                 dict(failure, helperExitQuery=None), dict(failure, foregroundWaitRepeat=True)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'launch-failure.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log.1', 'native-detail.log.1'):
@@ -13783,7 +13914,7 @@ class AuditTests(unittest.TestCase):
         rows[1].update(pid=37, writerProcessCreation100ns='123')
         rows[2].update(pid=38, writerProcessCreation100ns=birth)
         raw = [(json.dumps(row) + ('\r\n' if i == 0 else '\n')).encode() for i, row in enumerate(rows)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'foreground.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest())
@@ -13823,7 +13954,7 @@ class AuditTests(unittest.TestCase):
                 dict(kind='rog.hid-bound', pid=37, inputSnapshotRepeatSample=True), marked_oem, marked_rog,
                 caps, dict(caps, inputSnapshotRepeatSample=1), dict(caps, inputSnapshotRepeatSample=False),
                 dict(kind=caps['event'], inputSnapshotRepeatSample=True), marked_caps]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'input-snapshots.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -13843,7 +13974,7 @@ class AuditTests(unittest.TestCase):
         controls += [dict(event=e, inputSnapshotRepeatSample=v) for e in events for v in (False, 1, 'true', None)]
         wire = b'{bad\r\n' + b''.join(json.dumps(row).encode() + b'\r\n' for row in [*marked, *controls])
         low = 'native-lifecycle.previous.log'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'additional-snapshots.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in (low, 'native-detail.log.1', 'nested/' + low, 'native-lifecycle.log.pending'):
@@ -13858,7 +13989,7 @@ class AuditTests(unittest.TestCase):
         rows = [packed, dict(packed, rogDiscoveryScopeV1=True), dict(packed, rogDiscoveryScopeV1=2),
                 dict(packed, schema=2.0), dict(packed, physicalAbsenceProven=None),
                 dict(packed, event='rog.hid-bound')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'discovery.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log.1', 'native-detail.previous.log', 'nested/native-detail.log', 'native-detail.log.pending'):
@@ -13877,7 +14008,7 @@ class AuditTests(unittest.TestCase):
                 {**base, 'state': 'process-stop-observation', 'wakeGuardQuietRepeat': True},
                 {**base, 'state': 'applied', 'wakeGuardQuietRepeat': True},
                 {**base, 'state': 'task-removed', 'wakeGuardQuietRepeat': True}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'guard.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -13910,7 +14041,7 @@ class AuditTests(unittest.TestCase):
         lines = [(json.dumps(item)+'\r\n').encode() for item in rows]
         operation = {'schema': 1, 'id': '37-8-1', 'writerPid': 37, 'writerProcessCreation100ns': '123',
                      'ordinal': '1', 'startedTickMs': '8', 'scope': 'admitted-ordinary-log-export;diagnostic-correlation-only'}
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'frontend.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(operation)+'\n')
@@ -13970,7 +14101,7 @@ class AuditTests(unittest.TestCase):
                   dict(v2, lane='detail', fingerprintLaneV2=4),
                   *(dict(v2, lane='detail', fingerprintLaneV2=code) for code in (1, 2, 3)),
                   dict(row, fingerprintLaneV2=3), dict(v2, fingerprintLaneV2=5)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'fingerprint.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, rows in [('frontend-trace.log.1', low), ('frontend-trace-detail.log', detail)]:
@@ -14017,7 +14148,7 @@ class AuditTests(unittest.TestCase):
         records += [dict(row, trace=dict(trace, admissionEpoch=value)) for value in (True, -1, 0.0, 1 << 53, None)]
         records += [dict(row, trace=dict(trace, uiActionLink=None)), dict(row, trace=dict(trace, action='confirm')),
                     dict(row, messageTruncated=True), dict(row, traceParseStatus='unknown')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'navigation.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('frontend-trace.1.log', 'frontend-trace.log.2', 'frontend-trace-detail.log', 'nested/frontend-trace.log'):
@@ -14036,7 +14167,7 @@ class AuditTests(unittest.TestCase):
         records = [dict(row, trace=dict(stage='nav-rejected' if i == 1 else 'nav-done', action='page-next',
                         uiActionLink=dict(schema=1, session='37:123', sequence=i + 1), **value))
                    for i, value in enumerate(values)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'navigation-focus.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('frontend-trace.log', ''.join(json.dumps(record) + '\n' for record in records))
@@ -14076,7 +14207,7 @@ class AuditTests(unittest.TestCase):
         detail = (json.dumps({**row, 'lane': 'detail'}) + '\n').encode()
         operation = dict(schema=1, id='37-8-1', writerPid=37, writerProcessCreation100ns='123',
                          ordinal='1', startedTickMs='8', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'preview.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -14109,7 +14240,7 @@ class AuditTests(unittest.TestCase):
         def encode(row):
             return json.dumps(row).encode('ascii') + b'\r\n'
 
-        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+        with fixture_directory() as directory, warnings.catch_warnings():
             warnings.simplefilter('ignore', UserWarning)
             path = Path(directory) / 'decky-mirror.zip'
             with zipfile.ZipFile(path, 'w') as archive:
@@ -14151,7 +14282,7 @@ class AuditTests(unittest.TestCase):
         def encode(row):
             return json.dumps(row).encode('ascii') + b'\r\n'
 
-        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+        with fixture_directory() as directory, warnings.catch_warnings():
             warnings.simplefilter('ignore', UserWarning)
             path = Path(directory) / 'decky-admission.zip'
             with zipfile.ZipFile(path, 'w') as archive:
@@ -14192,7 +14323,7 @@ class AuditTests(unittest.TestCase):
             dict(admissionRepeatBatchCount=64.0), dict(admissionRepeatBatchCount=63), dict(sourceEvent='runtime'),
             dict(runtimeObservation='future'), dict(admissionSteamBirth=None))]
         data = ''.join(json.dumps(row) + '\n' for row in invalid).encode('ascii')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'decky-invalid.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', data)
@@ -14215,7 +14346,7 @@ class AuditTests(unittest.TestCase):
                 dict(row, ok=1, detail='transported'), dict(row, caller='foreign', detail='transported'),
                 dict(row, event='lifecycle.resume-curve-already-applied', detail='transported')]
         data = '{broken\n' + ''.join(json.dumps(item)+'\n' for item in rows + [row]*32)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'fan-wake-receipt.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('fan-lifecycle.log.1', data)
@@ -14241,7 +14372,7 @@ class AuditTests(unittest.TestCase):
         terminal = dict(sample, event='fan-host-resume-result')
         def payload(rows):
             return ''.join(json.dumps(row)+'\n' for row in rows).encode('ascii')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'fan-resume.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('fan-lifecycle.log.1', b'{broken\n'+payload([edge, sample, *unknown, terminal]))
@@ -14267,7 +14398,7 @@ class AuditTests(unittest.TestCase):
         import warnings
         row = {'event':'fan-host-resume-observe', 'snapshotReason':'periodic', 'pid':37, 'writerPid':99}
         line = json.dumps(row)+'\n'
-        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+        with fixture_directory() as directory, warnings.catch_warnings():
             warnings.simplefilter('ignore', UserWarning)
             path = Path(directory)/'duplicate-fan-resume.zip'
             with zipfile.ZipFile(path,'w') as archive:
@@ -14317,7 +14448,7 @@ class AuditTests(unittest.TestCase):
               'ordinal':'1','startedTickMs':'8','scope':'admitted-ordinary-log-export;diagnostic-correlation-only'}
         rows = [row, dict(row, writerProcessCreation100ns='124'), dict(row, writerProcessCreation100ns=None)]
         lines = [json.dumps(item).encode('ascii')+b'\r\n' for item in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'slot-gate.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(op)+'\n')
@@ -14347,7 +14478,7 @@ class AuditTests(unittest.TestCase):
                 dict(base, prevMask=None, prevAdmittedMask=0, slotGateCauseV1=5),
                 dict(base, prevMask=0, prevAdmittedMask=0, slotGateCauseV1=6)]
         lines = [json.dumps(row).encode('ascii') + b'\n' for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'slot-gate.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.log', 'native-detail.1.log', 'nested/native-detail.1.log'):
@@ -14372,7 +14503,7 @@ class AuditTests(unittest.TestCase):
         startup = {'event':'frontend-trace','where':'monitor-hud-startup','origin':'renderer-observation',
                    'trace':{'stage':'restored'},'writerEnvelopeSchema':1,'writerPid':37}
         frontend = [startup, {**startup,'where':'controller-preview'}, {**startup,'event':'frontend-error'}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'hud.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 for name, rows in (
@@ -14394,7 +14525,7 @@ class AuditTests(unittest.TestCase):
         for event in ('gpd-back-chord-state','gpd-back-chord-match','virtual-pad-backbuttons'):
             rows.extend({'event':event,'reason':reason,'pid':37} for reason in (None,{},[],False,1,'future-edge'))
             rows.append({'event':event,'pid':37})
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'gates.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-lifecycle.log',''.join(json.dumps(row)+'\n' for row in rows))
@@ -14405,7 +14536,7 @@ class AuditTests(unittest.TestCase):
         gate = dict(event='gpd-back-chord-state', reason='gate-iface-lost', gpdBound=False, gpdEnabled=True, pid=37)
         other = [dict(gate, gpdBound=True), dict(gate, gpdBound=0), dict(gate, reason='gate-edge'),
                  dict(gate, event='virtual-pad-backbuttons', reason='release')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'gates.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.previous.log', ''.join(json.dumps(row)+'\n' for row in [gate, *other]))
@@ -14458,7 +14589,7 @@ class AuditTests(unittest.TestCase):
     def test_recovery_refusal_zip_occurrences_and_lanes_remain_separate(self):
         import warnings
         base=self.recovery_refusal();payload=json.dumps(base)+'\n'+json.dumps(base)+'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'refusals.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -14489,7 +14620,7 @@ class AuditTests(unittest.TestCase):
         controls = [dict(first, recoveryQueueRefusalRepeatSample=value) for value in (1, 'true', False)]
         controls += [dict(repeat, state='owned-return-proven'), dict(repeat, serial=True),
                      dict(repeat, requestId=0), dict(repeat, serial=1 << 64)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'marked.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 wire = ''.join(json.dumps(row) + '\n' for row in [repeat, repeat, first, *controls])
@@ -14501,7 +14632,7 @@ class AuditTests(unittest.TestCase):
                          [('known-detail-in-native-low', 'native-lifecycle.log.1', [1, 2])])
 
     def test_scheduling_delay_known_detail_lane_and_transport_stays_resident(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'scheduling.zip'
             detail={'event':'input-host-scheduling-delay','pid':37,'sequence':123,'readCompleted':True,'receiptValidated':False}
             failures=[{'event':'input-host-transport-fault','pid':37,'error':1460},
@@ -14520,7 +14651,7 @@ class AuditTests(unittest.TestCase):
                 self.assertIs(json.loads(archive.read('native-detail.log'))['receiptValidated'],False)
 
     def test_oem_back_lane_per_press_resident_leaks_are_reported(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'oem.zip'
             events=['legion-back-buttons','legion-s-back-buttons','gpd-back-buttons']
             with zipfile.ZipFile(path,'w') as archive:
@@ -14532,7 +14663,7 @@ class AuditTests(unittest.TestCase):
             self.assertTrue(all(row['file']=='native-lifecycle.log' for row in observed))
 
     def test_oem_back_lane_bind_and_gate_receipts_remain_resident(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'lifecycle.zip'
             events=['legion-back-bind','legion-back-gate','legion-s-back-bind','legion-s-back-gate','gpd-back-bind','gpd-back-gate']
             with zipfile.ZipFile(path,'w') as archive:
@@ -14631,7 +14762,7 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(has_bytes([collector.prefix,list(collector.tail)]))
 
     def test_cost_compaction_reader_full_zip_keeps_old_cost_policy_and_rotations(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'cost.zip';data=self.cost_compaction_fixture()
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('input-host-cost.log',data);archive.writestr('input-host-cost.log.prev',data)
@@ -14706,7 +14837,7 @@ class AuditTests(unittest.TestCase):
 
     def test_capture_queue_reader_full_zip_duplicate_receipt_and_pid_scope(self):
         for duplicate in (False, True):
-            with tempfile.TemporaryDirectory() as directory:
+            with fixture_directory() as directory:
                 archive = Path(directory) / 'queue.zip'
                 with zipfile.ZipFile(archive, 'w') as z:
                     z.writestr('log-export-availability.json', json.dumps(self.capture_queue_receipt()))
@@ -14874,7 +15005,7 @@ class AuditTests(unittest.TestCase):
 
     def test_capture_failure_reader_full_zip_and_repeated_receipt(self):
         for duplicate in (False, True):
-            with tempfile.TemporaryDirectory() as directory:
+            with fixture_directory() as directory:
                 archive = Path(directory) / 'capture-failure.zip'
                 with zipfile.ZipFile(archive, 'w') as z:
                     payload = json.dumps(self.capture_failure_receipt())
@@ -14987,7 +15118,7 @@ class AuditTests(unittest.TestCase):
                    requestId=2, producerPowerGeneration=90, powerGeneration=91, stage='retired', hostEpoch=2)
         name = 'native-lifecycle.log'
         rotated = name + '.1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'wake.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 import warnings
@@ -15030,7 +15161,7 @@ class AuditTests(unittest.TestCase):
                historical(records[3], {}), historical(records[3], {})]
         encode = lambda rows: ''.join(json.dumps(row) + '\n' for row in rows)
         journal, session = 'virtual-adaptation.log', 'virtual-adaptation-session.jsonl'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'journal-comparison.zip'
             for expected, raw, legacy, duplicate in (
                 ('compared-retained-members', encode(old), False, False),
@@ -15074,7 +15205,7 @@ class AuditTests(unittest.TestCase):
         record.update(category=category, uniqueKey=key, firstSample={**sample, **defaults})
         row = dict(schema='ymcc.model-adaptation/1', event='virtual-adaptation-witness', category=category,
                    uniqueKey=key, firstSample=sample, virtualFrameSampleSchema=1)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'frame-sample.zip'
             for value, state, equal in (
                 (row, 'compared-retained-members', 1),
@@ -15228,7 +15359,7 @@ class AuditTests(unittest.TestCase):
         self.assertIn('absence of a retained member is UNKNOWN;neither missing export nor event absence is inferred', empty['readingRules'])
 
     def test_process_envelope_audit_keeps_raw_reported_claim_separate_from_verification(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive = Path(folder) / 'contradiction.zip'
             records = self.envelope_fixture();records.pop(2)
             with zipfile.ZipFile(archive, 'w') as z:
@@ -15245,7 +15376,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(archive.read_bytes(), original)
 
     def test_model_process_export_files_lanes_and_both_receipts(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive = Path(directory) / 'model.zip'
             availability = {'modelAdaptation': {}}
             names = ('model-adaptation-session.jsonl', 'model-adaptation-signals-session.jsonl')
@@ -15277,7 +15408,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(archive.read_bytes(), original)
 
     def test_model_process_export_busy_missing_footer_and_rotation_stay_separate(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive = Path(directory) / 'partial-model.zip'
             begin = {'schema': 'ymcc.adaptation-process-export/1', 'record': 'process_begin', 'snapshotAvailable': False,
                 'knownFactsAtSnapshot': None, 'busyDropsAtSnapshot': None, 'capacityDropsAtSnapshot': None}
@@ -15297,7 +15428,7 @@ class AuditTests(unittest.TestCase):
         empty = common_evidence_summary({}, [], None)
         self.assertEqual(empty['modelFactsProcessExportReceipt'], {})
         self.assertEqual(empty['modelSignalsProcessExportReceipt'], {})
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive = Path(directory) / 'ambiguous-model.zip'
             receipt = {'modelAdaptation': {'currentProcessFactsExport': {'saved': True, 'knownFactsAtSnapshot': 128}}}
             with zipfile.ZipFile(archive, 'w') as z:
@@ -15422,7 +15553,7 @@ class AuditTests(unittest.TestCase):
         self.assertNotIn('dropScope', facts['reported'])
 
     def test_adaptation_store_reader_full_zip_duplicate_metadata_preserves_raw(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive = Path(folder) / 'adaptation-status.zip'
             raw = json.dumps(self.adaptation_store_receipt()).encode()
             with zipfile.ZipFile(archive, 'w') as z:
@@ -15561,7 +15692,7 @@ class AuditTests(unittest.TestCase):
         availability={'costLogRetention':self.cost_retention_policy(),
             'costArchiveDiscovery':self.cost_retention_discovery([self.cost_retention_archive()])}
         for duplicate in (False,True):
-            with tempfile.TemporaryDirectory() as root:
+            with fixture_directory() as root:
                 archive=Path(root)/'cost-retention.zip'
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore',UserWarning)
@@ -15590,7 +15721,7 @@ class AuditTests(unittest.TestCase):
         rows += [{'event':'ordinary','phase':'failed','nested':{'ok':False}} for _ in range(20)]
         rows += [{'event':'ordinary','pid':37,'ok':None} for _ in range(10)]
         rows += [{'event':'ordinary','pid':37,'ok':value} for value in [0,1,'false','true',[],{},0.0,1.0,'',-1]*2]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'reported-ok.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('native-lifecycle.log',''.join(json.dumps(r)+'\n' for r in rows))
@@ -15609,7 +15740,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(archive.read_bytes(),original)
 
     def test_resident_volume_reported_ok_caps_do_not_expand_event_inventory(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'reported-ok-caps.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 rows=[]
@@ -15632,7 +15763,7 @@ class AuditTests(unittest.TestCase):
         b = b'{"event":"b","body":"' + b'x'*80 + b'"}\n'
         invalid = b'{"event":"a","event":"b"}\n\xff\n \r\n[]\n'
         data = bom + a + b + invalid + (a + b)*98 + a + b[:-1]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root)/'retained-bytes.zip'
             with zipfile.ZipFile(archive, 'w') as z:
                 z.writestr('fan-lifecycle.log', data)
@@ -15649,7 +15780,7 @@ class AuditTests(unittest.TestCase):
 
     def test_resident_volume_reported_ok_duplicate_occurrences_and_pid_scopes(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'reported-ok-occurrences.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -15679,7 +15810,7 @@ class AuditTests(unittest.TestCase):
             'frontend-trace.log','input-host-fatal.log','recovery-service.log','battery-charge-client.log',
             'model-adaptation.log','virtual-adaptation.log','fan-host-fault.log']
         detail=['native-detail.log','fan-api.log','input-host-cost.log','yeman-fan-host-runtime.log','unknown.log']
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'resident-volume.zip'
             data=''.join(json.dumps({'event':'ordinary-review-candidate','pid':37,'n':i})+'\n' for i in range(100))
             with zipfile.ZipFile(archive,'w') as z:
@@ -15697,7 +15828,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(archive.read_bytes(),before)
 
     def test_resident_byte_volume_finds_sparse_large_rows_and_keeps_caps(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'byte-volume.zip'
             small = b'{"event":"many"}\n' * 100
             sparse = json.dumps({'event': 'sparse', 'value': 'x' * 70000}).encode()
@@ -15725,7 +15856,7 @@ class AuditTests(unittest.TestCase):
         other = physical(38, birth, b'\n')
         unresolved = physical(37, None, b'')
         raw = current + recycled + b'{broken}\n' + other + unresolved
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'resident-writer.zip'
             AuditTests.receipt_selection_write(archive, [
                 ('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest()),
@@ -15784,7 +15915,7 @@ class AuditTests(unittest.TestCase):
     def test_resident_volume_duplicate_occurrences_are_separate_and_empty_is_unknown(self):
         from log_lane_audit import resident_event_volume_evidence
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'duplicates.zip';data='{"event":"same","pid":37}\n'*100
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -15802,7 +15933,7 @@ class AuditTests(unittest.TestCase):
 
     def test_native_lane_inventory_explicit_names_and_both_rotation_styles(self):
         expected={}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'declared-lanes.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 for name,lane in self.missing_native_lane_labels().items():
@@ -15817,7 +15948,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(archive.read_bytes(),raw)
 
     def test_native_lane_inventory_lookalikes_and_external_copies_not_borrowed(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'foreign-lanes.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 for name in self.missing_native_lane_labels():
@@ -15834,7 +15965,7 @@ class AuditTests(unittest.TestCase):
         # This event has a known Native-only lane rule. A Host stream's name
         # classification does not grant Native provenance or reuse that rule.
         row={'event':'monitor-data-snapshot','writerPid':37,'writerProcessCreation100ns':'123'}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'lane-authority.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 for name in self.missing_native_lane_labels():z.writestr(name,json.dumps(row)+'\n')
@@ -15850,7 +15981,7 @@ class AuditTests(unittest.TestCase):
             'monitor-detail.log.previous', 'monitor-detail.1.log')
         snapshot = {'event': 'monitor-data-snapshot', 'writerPid': 37, 'lane': 'high-frequency',
             'snapshot': {'seq': 1}, 'evidenceScope': 'existing-uniform-cache-not-new-measurements'}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root)/'monitor-detail.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 for name in names:z.writestr(name,json.dumps(snapshot)+'\n')
@@ -15867,7 +15998,7 @@ class AuditTests(unittest.TestCase):
         snapshot = {'event':'monitor-data-snapshot','pid':37,'snapshot':{'seq':1}}
         low_control = {'event':'monitor-lifecycle','pid':37,'reason':'started'}
         wrong_name = {'event':'monitor-data-snapshot-extra','pid':37}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'monitor-leak.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=37\n')
@@ -15909,7 +16040,7 @@ class AuditTests(unittest.TestCase):
                 dict(record, observedAtMs=True), dict(record, snapshot=[]), dict(record, evidenceScope=None),
                 dict(record, lane=None), dict(record, kind=record['event'], event=None), dict(record, schemaVersion=2)]
         lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'monitor-carrier.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-detail.log.1', 'nested/native-detail.log.1', 'monitor-detail.log'):
@@ -16033,7 +16164,7 @@ class AuditTests(unittest.TestCase):
         receipt = self.buffered_sink_wrapper([self.buffered_sink_slot(name) for name in BUFFERED_NATIVE_SINKS])
         payload = json.dumps({'bufferedNativeLogEvidence': receipt})
         for duplicate in (False, True):
-            with tempfile.TemporaryDirectory() as root:
+            with fixture_directory() as root:
                 archive = Path(root)/'buffered.zip'
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore', UserWarning)
@@ -16225,7 +16356,7 @@ class AuditTests(unittest.TestCase):
         import warnings
         row = self.export_failure_terminal(pid=37, hostPid=999, timestampUtc='2026-11-15T00:00:00Z')
         payload = json.dumps(row) + '\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'export-terminal.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
@@ -16353,7 +16484,7 @@ class AuditTests(unittest.TestCase):
         import warnings
         row = self.module_profile_row(pid=37, timestampUtc='2026-11-15T00:00:00Z')
         payload = json.dumps(row) + '\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'profile.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
@@ -16535,7 +16666,7 @@ class AuditTests(unittest.TestCase):
         row=self.comparable_frame()
         data=b''.join(json.dumps(bad).encode()+b'\n' for _ in range(25))
         data+=json.dumps(row).encode()+b'\n'+json.dumps(row).encode()+b'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'context.zip'
             self.receipt_selection_write(path,[('native-lifecycle.log',data),('native-detail.log',data)])
             report=audit_zip(path,{'baseEvents':[]})
@@ -16612,7 +16743,7 @@ class AuditTests(unittest.TestCase):
         row=self.comparable_frame();reoffer={**row,'diagnosticRecoveryReoffer':True}
         data=b''.join(json.dumps(v).encode()+b'\n' for v in (row,reoffer,row,row))
         detail=json.dumps({**row,'snapshotReason':'periodic','diagnosticRecoveryReoffer':False}).encode()+b'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'recovery.zip';self.receipt_selection_write(path,[('native-lifecycle.log',data),('native-detail.log',detail)])
             report=audit_zip(path,{'baseEvents':[]})
             matches=[v for v in report['violations'] if v['kind']=='unchanged-frame-observation-in-native-low']
@@ -16686,7 +16817,7 @@ class AuditTests(unittest.TestCase):
         for label,_,row,kind in self.continuity_samples():
             encoded=json.dumps(row).encode('utf-8')
             for unknown in malformed:
-                with self.subTest(classifier=label,unknown=unknown),tempfile.TemporaryDirectory() as root:
+                with self.subTest(classifier=label,unknown=unknown),fixture_directory() as root:
                     path=Path(root)/'gap.zip';data=encoded+b'\n'+unknown+b'\n'+encoded+b'\n'+encoded+b'\n'
                     self.receipt_selection_write(path,[('native-lifecycle.log',data)])
                     report=audit_zip(path,{'baseEvents':[]})
@@ -16703,7 +16834,7 @@ class AuditTests(unittest.TestCase):
 
     def test_readable_unrelated_rows_and_blank_lines_keep_sequential_comparisons(self):
         for label,detect,row,kind in self.continuity_samples():
-            with self.subTest(classifier=label),tempfile.TemporaryDirectory() as root:
+            with self.subTest(classifier=label),fixture_directory() as root:
                 rows=[(1,row),(2,{'event':'unrelated','pid':38}),(4,dict(row))]
                 self.assertEqual(self.continuity_repeated_lines(detect(rows)),[4])
                 path=Path(root)/'known.zip';encoded=json.dumps(row).encode('utf-8')
@@ -16716,7 +16847,7 @@ class AuditTests(unittest.TestCase):
         row=self.continuity_samples()[-1][2]
         periodic={**row,'snapshotReason':'periodic'}
         self.assertEqual(self.continuity_repeated_lines(repeated_frame_observations([(3,periodic)],unknown_lines=[2])),[])
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'raw.zip'
             detail={'event':'input-host-command-result','pid':37,'command':'SUBMIT_FRAME','ok':True}
             alias = dict(kind=detail['event'], command='SUBMIT_FRAME', ok=True)
@@ -16735,7 +16866,7 @@ class AuditTests(unittest.TestCase):
         controls=[{**row,'snapshotReason':v} for v in ('Periodic','periodic ',True,None)]
         rows=[row,periodic,row,row,no_identity,bad_context,*controls]
         raw=b''.join(json.dumps(r).encode()+b'\n' for r in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'frame-lane.zip'
             self.receipt_selection_write(path,[('native-lifecycle.log.1',raw),
                 ('native-detail.log',b''.join(json.dumps(r).encode()+b'\n' for r in (no_identity,bad_context,periodic)))])
@@ -16755,7 +16886,7 @@ class AuditTests(unittest.TestCase):
     def test_continuity_unknowns_are_scoped_to_member_occurrence_and_rotation(self):
         row=self.continuity_samples()[0][2];encoded=json.dumps(row).encode()
         data=encoded+b'\nnull\n'+encoded+b'\n'+encoded+b'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'occurrences.zip'
             self.receipt_selection_write(path,[('native-lifecycle.log',data),('native-lifecycle.log',data),
                 ('native-lifecycle.log.1',encoded+b'\n'),('native-detail.log',data)])
@@ -16768,7 +16899,7 @@ class AuditTests(unittest.TestCase):
 
     def test_explicit_transaction_tokens_remain_correlatable_with_quality_gaps(self):
         rows=self.late_hide_rows(pid=37, queueToken=9)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'token.zip'
             data=b'\n'.join([json.dumps(rows[0]).encode(),b'null']+[json.dumps(row).encode() for row in rows[1:]])+b'\n'
             self.receipt_selection_write(path,[('native-lifecycle.log',data)])
@@ -16800,7 +16931,7 @@ class AuditTests(unittest.TestCase):
                     self.assertEqual(quality['tailBoundary']['invalidNonTailRows'],int(bool(newline)))
                     if not newline:self.assertIn('export cut not inferred',quality['tailInterpretation'])
                     self.assertFalse(quality['tailBoundary']['copyCutProven'])
-                    with tempfile.TemporaryDirectory() as root:
+                    with fixture_directory() as root:
                         path=Path(root)/'ambiguous.zip'
                         self.receipt_selection_write(path,[('native-lifecycle.log',raw)])
                         report=audit_zip(path,{'baseEvents':[]})
@@ -16863,7 +16994,7 @@ class AuditTests(unittest.TestCase):
         names=('log-export-snapshot.json','steam/steam-log-export.json','log-export-availability.json')
         for name in names:
             for value in (b'NaN',b'Infinity',b'-Infinity',b'1e999',b'-1e999'):
-                with self.subTest(name=name,value=value),tempfile.TemporaryDirectory() as root:
+                with self.subTest(name=name,value=value),fixture_directory() as root:
                     path=Path(root)/'receipt.zip';raw=b'{"unknownFuture":{"nested":['+value+b']},"copied":1}'
                     self.receipt_selection_write(path,[(name,raw),('native-lifecycle.log',b'{"pid":37}\n')])
                     report=audit_zip(path,{'baseEvents':[]})
@@ -16885,7 +17016,7 @@ class AuditTests(unittest.TestCase):
                  prefix+b'"future":-1e999}',prefix+b'"reason":"bad\xff"}')
         for name in RECOVERY_DOCUMENTS:
             for raw in sources:
-                with self.subTest(name=name,raw=raw),tempfile.TemporaryDirectory() as root:
+                with self.subTest(name=name,raw=raw),fixture_directory() as root:
                     path=Path(root)/'recovery.zip'
                     self.receipt_selection_write(path,[(name,raw)])
                     report=audit_zip(path,{'baseEvents':[]})
@@ -16907,7 +17038,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(quality['nonObjectLines'],list(range(1,7)))
         self.assertEqual(quality['invalidRows'],[])
         self.assertEqual(quality['tailBoundary']['invalidUnterminatedEofRows'],0)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'finite.zip'
             self.receipt_selection_write(path,[('steam/steam-log-export.json',b'{"copied":1,"future":1.25,"text":"Infinity"}')])
             report=audit_zip(path,{'baseEvents':[]})
@@ -17161,7 +17292,7 @@ class AuditTests(unittest.TestCase):
 
     def test_power_boundaries_zip_keeps_duplicate_members_rotations_and_legacy_rows(self):
         row={'event':'gyro-power-sta-recovery','pid':37,'phase':'resume-call-returned','powerGeneration':9}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'boundaries.zip'
             import warnings
             with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
@@ -17324,7 +17455,7 @@ class AuditTests(unittest.TestCase):
                 'exitFileTime':'100000000','proofLimitMs':60000,'authority':False,'diagnosticOnly':True}}
         row={'event':'sleep-steam-wake-readiness','writerPid':37,'writerProcessCreation100ns':'134390108586945715',
             'writerPowerGeneration':7,'details':{'generation':7,'readiness':ready}}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'proof.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('sleep-facts.log',json.dumps(row)+'\n')
@@ -17460,7 +17591,7 @@ class AuditTests(unittest.TestCase):
     def test_recovery_timing_bad_row_and_member_boundaries_preserve_originals(self):
         begin=self.recovery_timing_state(atFileTime='10000');end=self.recovery_timing_state('healthy',atFileTime='20000')
         data=json.dumps(begin)+'\n{bad\n'+json.dumps(end)+'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'timing.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('steam-original-recovery.jsonl',data)
@@ -17661,7 +17792,7 @@ class AuditTests(unittest.TestCase):
 
     def test_route_duplicate_documents_and_references_have_explicit_caps(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'duplicates.zip'
             doc={'schema':'ymcc.steam-original-recovery.v1','eventId':'e1','recoveryRoute':'semi-static'}
             terminal={'event':'engine','engineEvent':'job-finished','eventId':'e1','writerPid':37,
@@ -17686,7 +17817,7 @@ class AuditTests(unittest.TestCase):
 
     def test_route_bad_documents_and_byte_budget_are_explicit_unknown(self):
         from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'bad.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('status.json','{bad')
@@ -17776,7 +17907,7 @@ class AuditTests(unittest.TestCase):
                 self.assertNotIn('firstOutcomes', bad)
 
     def test_current_process_first_witness_stream_index_and_unknown_snapshot(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'retained.zip'
             rows=[{'record':'process_begin','schema':'ymcc.adaptation-process-export/1','writerPid':37,
                 'writerProcessCreation100ns':'134390108586945715','snapshotAvailable':False,'knownFactsAtSnapshot':None},
@@ -17799,7 +17930,7 @@ class AuditTests(unittest.TestCase):
             self.assertTrue(records[-1]['coverageComplete'])
 
     def test_current_process_export_missing_footer_and_budget_omissions_do_not_grant_history(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'partial.zip'
             begin={'record':'process_begin','schema':'ymcc.adaptation-process-export/1','snapshotAvailable':True,'knownFactsAtSnapshot':3}
             with zipfile.ZipFile(archive,'w') as z:
@@ -17813,7 +17944,7 @@ class AuditTests(unittest.TestCase):
 
 
     def test_internal_steam_recovery_is_audited_while_copied_steam_stays_external(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'common.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('steam-original-recovery.jsonl',json.dumps({'event':'engine','result':{'publisherCalls':0,'publisherCallsKnown':True}})+'\n{bad}\n')
@@ -18120,7 +18251,7 @@ class AuditTests(unittest.TestCase):
 
     def test_http_failure_zip_duplicate_occurrences_keep_individual_rows(self):
         import warnings
-        with tempfile.TemporaryDirectory() as d:
+        with fixture_directory() as d:
             archive=Path(d)/'http.zip';row=self.http_failure_row()
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -18235,7 +18366,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual([r['archiveEntryOccurrence'] for r in view['observations']],[0,1,2,3])
         self.assertTrue(all(r['currentPidMatch'] is False and not r['writerLifetimeProven'] for r in view['observations']))
         import warnings
-        with tempfile.TemporaryDirectory() as d:
+        with fixture_directory() as d:
             archive=Path(d)/'sensors.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -18436,7 +18567,7 @@ class AuditTests(unittest.TestCase):
         rare = self.ipc_row(event='ipc-response-serialization-failed', jsonError=316)
         data = raw(repeated) * 18 + raw(rare) + raw(repeated) * 18 + raw(repeated, b'')
         second = raw(self.ipc_row('response'), b'')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', data)
@@ -18540,7 +18671,7 @@ class AuditTests(unittest.TestCase):
 
     def test_foreground_helper_zip_occurrences_and_rotations_are_not_merged(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'foreground-helper.zip';row=json.dumps(self.foreground_helper_row())+'\n'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -18658,7 +18789,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(result['reportedSteamFailures'][0]['context']['steamBirth'],'134390108771442627')
 
     def test_common_decky_and_native_failure_contexts_are_also_inspected(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'failures.zip'
             failure={'domain':'cdp-protocol','codeKnown':True,'code':-32000}
             row={'event':'diagnostic','actionId':'8','recoveryEpisode':2,'steamPid':91,'steamBirth':'134390108771442627',
@@ -18727,7 +18858,7 @@ class AuditTests(unittest.TestCase):
         failure={'domain':'cdp-protocol','sourceStage':'evaluate','codeKnown':True,'code':-32000}
         row={'event':'diagnostic','pid':37,'writerProcessCreation100ns':'123','steamFailure':failure}
         data=json.dumps(row)+'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'failure-members.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -19007,6 +19138,54 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report['virtualJournalCoverage']['writeFailures'],0)
         self.assertEqual(report['virtualFrameCoverage']['frameCapacityDrops'],10110)
 
+    def test_dispatch_snapshot_does_not_copy_unbounded_archive_fields(self):
+        stage = dict(beforePrivateConsumers=120, beforeSharedSuspendBranch=125, beforeFanSuspendCall=130,
+                     afterFanSuspendCall=135, afterSuspendDiagnostics=None)
+        delivery = dict(type=4, source='callback', receiptTickMs=100, receiptFileTime100ns=200,
+                        dispatchStartedTickMs=110, completedTickMs=140, dispatchWaitMs=10,
+                        handlerElapsedMs=30, status='completed', queryObserveOnly=False,
+                        suspendStageTicksMs=stage)
+        extra = 'x' * 8192
+        rows = [dict(delivery, receiptSequence=i, extra=extra) for i in range(1, 81)]
+        rows[-1] = dict(rows[-1], dispatchWaitMs=True, handlerElapsedMs={'nested': extra},
+                        suspendStageTicksMs=dict(stage, beforePrivateConsumers={'nested': extra}, extra=extra))
+        snapshot = dict(issued=80, pendingSuspend=False, elapsedScope=extra, clockScope={'nested': extra},
+                        recentDeliveries=rows)
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('log-export-availability.json', json.dumps({'sleepPowerDispatch': snapshot}))
+            report = audit_zip(path, {'baseEvents': []})['commonEvidence']['dispatchAtExport']
+        self.assertEqual(report['recentDeliveriesOmitted'], 72)
+        self.assertEqual([r['receiptSequence'] for r in report['recentDeliveries']], list(range(73, 81)))
+        self.assertEqual(report['recentDeliveries'][0], dict(delivery, receiptSequence=73))
+        self.assertEqual(report['recentDeliveries'][-1]['suspendStageTicksMs'],
+                         {key: val for key, val in stage.items() if key != 'beforePrivateConsumers'})
+        self.assertNotIn('dispatchWaitMs', report['recentDeliveries'][-1])
+        self.assertNotIn('handlerElapsedMs', report['recentDeliveries'][-1])
+        self.assertNotIn('elapsedScope', report)
+        self.assertNotIn('clockScope', report)
+        self.assertLess(len(json.dumps(report)), 8192)
+
+    def test_dispatch_projection_preserves_producer_envelope_and_unknown_ticks(self):
+        deliveries = [dict(receiptSequence=1, type=18, source='window', status='claimed',
+                           queryObserveOnly=False, receiptTickMs=100, receiptFileTime100ns=1000,
+                           dispatchStartedTickMs=100, completedTickMs=None, dispatchWaitMs=0,
+                           handlerElapsedMs=None)]
+        snapshot = dict(issued=1, claimed=1, completed=0, pendingSuspend=False, consumerActive=True,
+                        failedPosts=0, diagnosticHistoryEvictions=0, recentDeliveries=deliveries,
+                        clockScope='process-receipt-order-not-original-Windows-event-time',
+                        elapsedScope='caller-boot-tick;may-include-suspension;not-CPU-time-or-physical-sleep-proof')
+        def project(value):
+            return common_evidence_summary({'sleepPowerDispatch': value}, [], None)['dispatchAtExport']
+        self.assertEqual(project(snapshot), snapshot)
+        self.assertEqual(project(dict(snapshot, recentDeliveries='invalid')),
+                         {key: val for key, val in snapshot.items() if key != 'recentDeliveries'})
+        sparse = project(dict(snapshot, recentDeliveries=[None, {}, dict(deliveries[0], receiptSequence=True),
+                                                          dict(deliveries[0], suspendStageTicksMs={'beforeFanSuspendCall': 100})]))
+        self.assertEqual(sparse['recentDeliveries'], deliveries)
+        self.assertEqual(sparse['recentDeliveriesInvalid'], 3)
+
     def test_common_duplicate_members_and_rotations_keep_original_references(self):
         row={'event':'state','writerPid':37,'result':{'publisherCallsKnown':False}}
         result=common_evidence_summary({},[('steam-original-recovery.jsonl',[(4,row)],{'archiveEntryOccurrence':0}),
@@ -19036,7 +19215,7 @@ class AuditTests(unittest.TestCase):
                      {**changed, 'event': 'different-event'}, {'event': event, 'reason': 'first'})
         operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
                          ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'system.zip'
             low, detail = 'native-lifecycle.log', 'native-detail.1.log'
             with zipfile.ZipFile(archive, 'w') as z:
@@ -19105,7 +19284,7 @@ class AuditTests(unittest.TestCase):
                 relation: {'rows': 1, 'bytes': 7}, 'row-pid-unavailable': {'rows': 1, 'bytes': 6}})
 
     def test_speedhack_is_external_timestamped_text_including_rotations(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'text.zip'
             with zipfile.ZipFile(archive, 'w') as z:
                 for name in ('speedhack.log', 'speedhack.log.1', 'speedhack.previous.log'):
@@ -19147,7 +19326,7 @@ class AuditTests(unittest.TestCase):
         row={'event':'runtime','processPid':37,'pid':909,'writerProcessCreation100ns':'123','steamPid':606,
             'steamBirth':'456','steamFailure':{'domain':'winhttp','codeKnown':True,'code':12002}}
         without_birth={k:v for k,v in row.items() if k!='writerProcessCreation100ns'}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'decky-writer.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -19221,7 +19400,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(pid({**row,'writerPid':99},name),'99')
 
     def test_frontend_writer_envelope_archive_keeps_unknown_legacy_and_raw_values(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'frontend-roles.zip'
             rows=[{'event':'process-failed','pid':777,'browserProcessId':888},
                 {'event':'process-failed','writerEnvelopeSchema':1,'writerPid':37,'writerProcessCreation100ns':None,'pid':777},
@@ -19250,7 +19429,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(pid(row,'fan-api.log'),'unknown')
         self.assertEqual(process_identity({**row,'writerEnvelopeSchema':1},'fan-api.log'),('999','writerPid'))
         self.assertEqual(json.dumps(row),original)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'fan-writer.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 for name in names:z.writestr(name,json.dumps(row)+'\n')
@@ -19330,7 +19509,7 @@ class AuditTests(unittest.TestCase):
         rows=[{'event':'power-input-step-failed','pid':37,'step':'screenpads','generation':7},
               {'event':'power-resume-consumer-failed','pid':'9'*5000,'consumer':'steam-css','generation':7},
               {'event':'power-input-step-failed','pid':37,'step':'snapshot','generation':7}]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'pid.zip'
             with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr('native-lifecycle.log',''.join(json.dumps(row)+'\n' for row in rows))
@@ -19353,7 +19532,7 @@ class AuditTests(unittest.TestCase):
             'msi-controller-visibility.log':{'event':'wgi-device','observerPid':'00037','pid':6402},
             'input-host-xbox-sdk.log':{'kind':'xbox-sdk-evidence','scopeHostPid':'00037'},
             'input-host-cost.log':{'writerPid':'00037'}}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'padded.zip'
             with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
                 for name,row in payloads.items():archive.writestr(name,json.dumps(row)+'\n')
@@ -19430,7 +19609,7 @@ class AuditTests(unittest.TestCase):
 
     def test_invalid_line_byte_evidence_audit_keeps_occurrences_and_archive_bytes(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'byte-lines.zip';data=b'{"bad":\n{"event":"ok","pid":37}\n'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -19483,7 +19662,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(rows,[(1,source)])
             self.assertEqual(quality['lineCount'],1)
             self.assertEqual(quality['invalidRows'],[])
-            with tempfile.TemporaryDirectory() as root:
+            with fixture_directory() as root:
                 path=Path(root)/'separator.zip'
                 with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:archive.writestr('native-detail.log',raw)
                 report=audit_zip(path,{'baseEvents':[]})
@@ -19501,7 +19680,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(quality['invalidRows'],[{'line':2,'kind':'invalid-json-row'}])
         self.assertEqual(quality['tailBoundary']['invalidNonTailRows'],1)
         self.assertEqual(quality['tailBoundary']['invalidUnterminatedEofRows'],0)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'coordinates.zip'
             with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:archive.writestr('native-detail.log',raw)
             records=[r for r in iter_ai_records(path) if r['record'] in ('json_record','invalid_json_line')]
@@ -19579,7 +19758,7 @@ class AuditTests(unittest.TestCase):
     def test_guard_counter_schema_edges_are_not_lane_violations_and_bytes_remain(self):
         base={'event':'oem-vendor-stack','state':'wake-guard-pass','pid':7,'powerGeneration':1,'ok':True,'requestedEpoch':1,'durationMs':3}
         rows=[base,{**base,'durationMs':None},{**base,'durationMs':4}]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'counter-edges.zip';raw=b''.join(json.dumps(row).encode()+b'\n' for row in rows)
             with zipfile.ZipFile(path,'w') as z:z.writestr('native-lifecycle.log',raw)
             report=audit_zip(path,{'baseEvents':['oem-vendor-stack']})
@@ -19691,7 +19870,7 @@ class AuditTests(unittest.TestCase):
         self.assertIsNone(project(original[1]))
         self.assertIsNone(project(dict(packed[1], event='late-hide-enqueue')))
         self.assertIsNone(project(dict(packed[1], event=[])))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'late-hide.zip'
             encode = lambda rows: ''.join(json.dumps(row) + '\n' for row in rows)
             with zipfile.ZipFile(path, 'w') as archive:
@@ -19732,7 +19911,7 @@ class AuditTests(unittest.TestCase):
 
     def test_late_hide_keeps_log_rotations_and_duplicate_member_occurrences_separate(self):
         rows = self.late_hide_rows()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'member-scope.zip'
             self.receipt_selection_write(path, [(name, ''.join(json.dumps(row) + '\n' for row in content).encode())
                 for name, content in [('native-lifecycle.log', rows[:1]), ('native-lifecycle.log.1', rows[1:]),
@@ -19750,7 +19929,7 @@ class AuditTests(unittest.TestCase):
               {'event':event,'pid':7,'repeatObservation':False},{'event':event,'pid':7},
               *[{'event':event,'pid':7,'repeatObservation':v} for v in (1,0,'true',None,[],{})],
               {'event':event+'-extra','pid':7,'repeatObservation':True}]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'retained.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows))+'\n')
@@ -19768,7 +19947,7 @@ class AuditTests(unittest.TestCase):
         no_writer = {key: value for key, value in row.items() if key != 'pid'}
         names = [f'native-{stream}{rotation}' for stream in ('lifecycle', 'detail')
                  for rotation in ('.log', '.log.1', '.log.prev', '.log.previous', '.1.log', '.prev.log', '.previous.log')]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'rotations.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
@@ -19793,7 +19972,7 @@ class AuditTests(unittest.TestCase):
             'screen-touchpads-state': {'callSite': 'screenTouchpads.get', 'screenReadRepeat': True},
             'gamepad-driver-setup': {'phase': 'usbip-progress', 'usbipProgressRepeat': True, 'state': 1},
         }
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'event-shapes.zip'
             rows = [dict(fields, **{key: event}) for event, fields in samples.items()
                     for key in ('event', 'kind', 'eventName', 'type')]
@@ -19809,7 +19988,7 @@ class AuditTests(unittest.TestCase):
         event = 'onex-back-buttons'
         contents = [(json.dumps({key: event}) + '\r\n').encode()
                     for key in ('event', 'kind', 'eventName', 'type')]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'aliases.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log.1', b''.join(contents))
@@ -19842,7 +20021,7 @@ class AuditTests(unittest.TestCase):
         legacy = {k: v for k, v in external.items() if k not in ('sourceLaneV1', 'intent')}
         wire = lambda *rows: b''.join((json.dumps(row) + '\r\n').encode() for row in rows)
         low, detail = wire(external, admitted), wire(admitted, unproven, legacy, mixed)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'win5-menu-source.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', low)
@@ -19889,7 +20068,7 @@ class AuditTests(unittest.TestCase):
         compact = dict(event=event, schema=1, slotDefaultsV1=1, slots=[dict(slot=i) for i in range(4)])
         alias = dict(kind=event, schema=1)
         wire = lambda *rows: b''.join((json.dumps(row) + '\r\n').encode() for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'win5-guide.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', wire(legacy, alias))
@@ -19945,7 +20124,7 @@ class AuditTests(unittest.TestCase):
             'input-host-command-result': {'command': 'SUBMIT_FRAME', 'ok': True},
             'msi-rear-source-observation': {'snapshotReason': 'raw-input-change'},
         }
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'marker-aliases.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 rows = [dict(fields, **{key: event}) for event, fields in samples.items()
@@ -19978,7 +20157,7 @@ class AuditTests(unittest.TestCase):
     def test_root_lanes_reject_lookalike_member_names(self):
         native = {'event': 'system-xinput-readback', 'reason': 'buttons-change', 'pid': 37}
         frontend = {'event': 'frontend-trace', 'where': 'controller-preview', 'lane': 'detail'}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'lookalikes.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 for base, row in (('native-lifecycle', native), ('frontend-trace', frontend)):
@@ -19995,7 +20174,7 @@ class AuditTests(unittest.TestCase):
         row={'event':'input-host-session-retained','pid':37,'repeatObservation':True}
         low=['native-lifecycle.log','native-lifecycle.log.1','native-lifecycle.log.prev','native-lifecycle.log.previous']
         other=['native-detail.log','native-detail.log.1','input-host-fatal.log','virtual-gamepad.log','steam/logs/native-lifecycle.log']
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'streams.zip'
             with zipfile.ZipFile(path,'w') as z:
                 for name in low+other:z.writestr(name,json.dumps(row)+'\n')
@@ -20007,7 +20186,7 @@ class AuditTests(unittest.TestCase):
     def test_retained_repeat_lane_unknown_line_and_duplicate_members_keep_references(self):
         import warnings
         row={'event':'input-host-session-retained','repeatObservation':True}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'duplicates.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -20026,7 +20205,7 @@ class AuditTests(unittest.TestCase):
 
     def test_retained_repeat_lane_many_rows_still_has_bounded_examples(self):
         row={'event':'input-host-session-retained','pid':7,'repeatObservation':True}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'many.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('native-lifecycle.log',(json.dumps(row)+'\n')*5000)
             report=audit_zip(path,{'baseEvents':[row['event']]})
@@ -20048,7 +20227,7 @@ class AuditTests(unittest.TestCase):
                  {'event':'ipc-response-delivery-failed','pid':7,'failureLogSelection':{'schema':True,'reason':'repeat-type'}},
                  {'event':'ipc-response-delivery-failed','pid':7,'failureLogSelection':{'schema':2,'reason':'repeat-type'}}]
         receipt={'schema':1,'typesRetained':64,'untrackedRows':1000,'firstSelectionMeansFileWrite':False}
-        with tempfile.TemporaryDirectory(prefix='ymcc-ipc-lanes-') as folder:
+        with fixture_directory(prefix='ymcc-ipc-lanes-') as folder:
             path=Path(folder)/'fixture.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=7')
@@ -20219,7 +20398,7 @@ class AuditTests(unittest.TestCase):
         cases = (([b' ' * size], 'size-agrees'), ([b' ' * (size + 1)], 'size-disagrees'),
                  ([], 'not-listed'), ([b' ' * size] * 2, 'duplicate-member'))
         for payloads, expected in cases:
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(expected=expected), fixture_directory() as folder:
                 path = Path(folder) / 'copy.zip'
                 entries = [('log-export-snapshot.json', json.dumps({'files': [row]}))]
                 self.receipt_selection_write(path, entries + [(member, data) for data in payloads])
@@ -20424,7 +20603,7 @@ class AuditTests(unittest.TestCase):
         body=json.dumps({'files':[self.copy_observation_row()]})
         for name in ('log-export-snapshot.json','steam/steam-log-export.json'):
             for payloads in ((body,body),('{broken',),('null',),('{"files":[],"files":[]}',)):
-                with self.subTest(name=name,payloads=payloads),tempfile.TemporaryDirectory() as folder:
+                with self.subTest(name=name,payloads=payloads),fixture_directory() as folder:
                     path=Path(folder)/'fixture.zip';self.receipt_selection_write(path,[(name,p) for p in payloads])
                     report=audit_zip(path,{'baseEvents':[]});evidence=report['commonEvidence']['copyObservationEvidence']
                     self.assertEqual(evidence['rowsObserved'],0)
@@ -20436,7 +20615,7 @@ class AuditTests(unittest.TestCase):
         import collections
         from unittest.mock import patch
         body=json.dumps({'files':[self.copy_observation_row()]})
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'fixture.zip';self.receipt_selection_write(path,[('log-export-snapshot.json',body)])
             original=zipfile.ZipExtFile.read;counts=collections.Counter()
             def counted(stream,*args,**kwargs):
@@ -20462,7 +20641,7 @@ class AuditTests(unittest.TestCase):
         ready={'sharedPowerLifecycle':{'native':{'known':True,'generation':7,'phase':0,'hardwareWritesAllowed':True,'notificationPending':False}}}
         for name in names:
             for payloads in (({},ready),(ready,{}),(ready,ready)):
-                with self.subTest(name=name,payloads=payloads),tempfile.TemporaryDirectory() as folder:
+                with self.subTest(name=name,payloads=payloads),fixture_directory() as folder:
                     path=Path(folder)/'duplicate.zip'
                     entries=[(name,json.dumps(value)) for value in payloads]
                     self.receipt_selection_write(path,entries+[('native-lifecycle.log','{"pid":37,"event":"kept"}'+chr(10))])
@@ -20482,7 +20661,7 @@ class AuditTests(unittest.TestCase):
         for entries in ([('processId=37'+chr(10)),('processId=99'+chr(10))],
                         [('processId=37'+chr(10)+'processId=99'+chr(10)+'appVersion=known'+chr(10))],
                         [('processId=37'+chr(10)+'processId=37'+chr(10))]):
-            with self.subTest(entries=entries),tempfile.TemporaryDirectory() as folder:
+            with self.subTest(entries=entries),fixture_directory() as folder:
                 path=Path(folder)/'manifest.zip'
                 self.receipt_selection_write(path,[(name,data) for data in entries]+[('native-lifecycle.log','{"pid":99,"event":"kept"}'+chr(10))])
                 report=audit_zip(path,{'baseEvents':[]})
@@ -20502,7 +20681,7 @@ class AuditTests(unittest.TestCase):
                 '{"sharedPowerLifecycle":{"native":{"known":true,"generation":7,"phase":0,"hardwareWritesAllowed":false,"hardwareWritesAllowed":true,"notificationPending":false}}}',
                 '{"counter":0,"counter":0}']
         for text in values:
-            with self.subTest(text=text),tempfile.TemporaryDirectory() as folder:
+            with self.subTest(text=text),fixture_directory() as folder:
                 path=Path(folder)/'keys.zip'
                 self.receipt_selection_write(path,[('log-export-availability.json',text)])
                 report=audit_zip(path,{'baseEvents':[]})
@@ -20514,7 +20693,7 @@ class AuditTests(unittest.TestCase):
 
     def test_audit_receipt_reference_limit_keeps_first_last_ordinals(self):
         name='log-export-snapshot.json'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'many.zip'
             entries=[(name,json.dumps({'ordinal':n})) for n in range(20)]
             self.receipt_selection_write(path,entries)
@@ -20529,7 +20708,7 @@ class AuditTests(unittest.TestCase):
     def test_audit_receipt_parse_budget_keeps_raw_read_coverage(self):
         from log_lane_audit import MAX_AUDIT_RECEIPT_BYTES
         for name in ('YeManCC-export-manifest.txt','log-export-availability.json'):
-            with self.subTest(name=name),tempfile.TemporaryDirectory() as folder:
+            with self.subTest(name=name),fixture_directory() as folder:
                 path=Path(folder)/'large.zip'
                 content=(b'processId=37'+bytes([10]) if name.endswith('.txt') else b'{}')+b' '*MAX_AUDIT_RECEIPT_BYTES
                 self.receipt_selection_write(path,[(name,content)])
@@ -20547,7 +20726,7 @@ class AuditTests(unittest.TestCase):
         from unittest.mock import patch
         entries={'YeManCC-export-manifest.txt':b'processId=37'+bytes([10]),'log-export-availability.json':b'{"frontendLogFailureCount":0}',
                  'log-export-snapshot.json':b'{"tailBytesRetained":true}','steam/steam-log-export.json':b'{"copied":1,"skipped":0}'}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'unique.zip'
             self.receipt_selection_write(path,list(entries.items()))
             original=zipfile.ZipExtFile.read
@@ -20610,7 +20789,7 @@ class AuditTests(unittest.TestCase):
             ('valid-row-without-lf', [(member, valid_tail), (metadata, receipt([dict(row, bytes=len(valid_tail))]))]),
         ]
         for label, entries in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(label=label), fixture_directory() as folder:
                 path = Path(folder) / 'tail.zip'
                 self.receipt_selection_write(path, entries)
                 result = audit_zip(path, {'baseEvents': []})
@@ -20699,7 +20878,7 @@ class AuditTests(unittest.TestCase):
             ('legacy', [(rotated, content)], None, None, []),
         )
         for label, entries, separator, state, files in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(label=label), fixture_directory() as folder:
                 path = Path(folder) / 'monitor-tail.zip'
                 availability = {} if separator is None else {'monitorDetail': {'tailSeparatorEvidence': separator}}
                 self.receipt_selection_write(path, entries + [(metadata, json.dumps(availability))])
@@ -20745,7 +20924,7 @@ class AuditTests(unittest.TestCase):
             evidenceScope='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof', sinks=[slot]))
         for duplicate, second, expected in ((False, other, 'one-candidate-match'), (False, valid, 'multiple-candidate-matches'),
                                              (True, other, 'comparison-incomplete')):
-            with self.subTest(duplicate=duplicate, second=second), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(duplicate=duplicate, second=second), fixture_directory() as folder:
                 path = Path(folder) / 'parseable-tail.zip'
                 entries = [(active, valid + b'\n'), (rotated, second + b'\n'), (short, b'{}\n'),
                            ('tdp.log', valid + b'\n'), ('nested/' + active, valid + b'\n')]
@@ -20797,7 +20976,7 @@ class AuditTests(unittest.TestCase):
             ('legacy', [(rotated, content)], None, None, []),
         )
         for label, entries, separator, state, files in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(label=label), fixture_directory() as folder:
                 path = Path(folder) / 'buffered-tail.zip'
                 slot = {'file': active, 'failureObservations': 0, 'counterSaturated': False,
                         'streamOpen': False, 'streamGood': True, 'first': None, 'last': None, 'pendingRows': 0}
@@ -20830,7 +21009,7 @@ class AuditTests(unittest.TestCase):
                       'first':{'stage':'stream-flush','tick':None,'tickKnown':False,'bufferedRowsAtObservation':1},
                       'last':{'stage':'stream-write','tick':0,'tickKnown':True,'bufferedRowsAtObservation':0}}]}
         for value in [receipt,None]:
-            with self.subTest(value=value),tempfile.TemporaryDirectory(prefix='ymcc-buffered-evidence-') as folder:
+            with self.subTest(value=value),fixture_directory(prefix='ymcc-buffered-evidence-') as folder:
                 path=Path(folder)/'fixture.zip'
                 with zipfile.ZipFile(path,'w') as z:
                     z.writestr('log-export-availability.json',json.dumps({'bufferedNativeLogEvidence':value} if value is not None else {}))
@@ -20845,7 +21024,7 @@ class AuditTests(unittest.TestCase):
             'first':{'stage':'stream-flush','tick':None,'tickKnown':False,'errorCode':None,'errorCodeObserved':False},
             'last':{'stage':'stream-flush','tick':0,'tickKnown':True,'errorCode':None,'errorCodeObserved':False}}}
         for value in [receipt,None]:
-            with self.subTest(value=value),tempfile.TemporaryDirectory(prefix='ymcc-monitor-flush-') as folder:
+            with self.subTest(value=value),fixture_directory(prefix='ymcc-monitor-flush-') as folder:
                 path=Path(folder)/'fixture.zip'
                 with zipfile.ZipFile(path,'w') as z:
                     z.writestr('log-export-availability.json',json.dumps({'monitorDetail':value} if value is not None else {}))
@@ -20858,14 +21037,14 @@ class AuditTests(unittest.TestCase):
     def test_tdp_sender_export_keeps_admission_pending_and_unknown_separate(self):
         receipt={'schema':1,'status':'projected','reported':{'offeredRows':100,'ackAcceptedRows':1,'inFlightRequests':32,
                   'capacityRejectedRows':67,'nativeNotOkRows':None},'nativeWriteOutcome':'UNKNOWN','requestRecoveryTriggered':False}
-        with tempfile.TemporaryDirectory(prefix='ymcc-tdp-sender-') as folder:
+        with fixture_directory(prefix='ymcc-tdp-sender-') as folder:
             path=Path(folder)/'fixture.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('log-export-availability.json',json.dumps({'tdpDiagnosticDeliveryEvidence':receipt}))
             report=audit_zip(path,{'baseEvents':[]})
             self.assertEqual(report['availabilityReceipt']['tdpDiagnosticDeliveryEvidence'],receipt)
             self.assertIsNone(report['availabilityReceipt']['rendererDiagnosticDeliveryFailures'])
-        with tempfile.TemporaryDirectory(prefix='ymcc-old-tdp-sender-') as folder:
+        with fixture_directory(prefix='ymcc-old-tdp-sender-') as folder:
             path=Path(folder)/'old.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('log-export-availability.json','{}')
             report=audit_zip(path,{'baseEvents':[]})
@@ -20875,7 +21054,7 @@ class AuditTests(unittest.TestCase):
         for raw in [None,0,4]:
             detail={'schema':1,'frontendDiagnosticDeliveryFailures':{'state':'not-reported' if raw is None else 'reported','known':raw is not None,'value':raw},
                     'tdpDiagnosticDeliveryFailures':{'state':'reported-null','known':False,'value':None}}
-            with self.subTest(raw=raw),tempfile.TemporaryDirectory(prefix='ymcc-export-counters-') as folder:
+            with self.subTest(raw=raw),fixture_directory(prefix='ymcc-export-counters-') as folder:
                 path=Path(folder)/'fixture.zip'
                 with zipfile.ZipFile(path,'w') as z:
                     z.writestr('YeManCC-export-manifest.txt','processId=7\nfrontendLogDeliveryFailures=not-observed\nfrontendLogDeliveryFailuresSource=tdpDiagnosticDeliveryFailures\n')
@@ -20884,7 +21063,7 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(result['availabilityReceipt']['rendererDiagnosticDeliveryFailures'],raw)
                 self.assertEqual(result['availabilityReceipt']['diagnosticDeliveryCounterEvidence'],detail)
                 self.assertEqual(result['manifest']['frontendLogDeliveryFailuresSource'],'tdpDiagnosticDeliveryFailures')
-        with tempfile.TemporaryDirectory(prefix='ymcc-old-export-counters-') as folder:
+        with fixture_directory(prefix='ymcc-old-export-counters-') as folder:
             path=Path(folder)/'old.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('log-export-availability.json','{"rendererDiagnosticDeliveryFailures":0}')
@@ -20893,7 +21072,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(result['availabilityReceipt']['rendererDiagnosticDeliveryFailures'],0)
 
     def test_observer_file_and_guard_rule_integrate(self):
-        with tempfile.TemporaryDirectory(prefix='ymcc-log-roles-') as folder:
+        with fixture_directory(prefix='ymcc-log-roles-') as folder:
             path=Path(folder)/'fixture.zip'
             guard=[{'event':'oem-vendor-stack','state':'wake-guard-pass','ok':True,'pid':7,
                     'powerGeneration':1,'requestedEpoch':i,'durationMs':i} for i in range(10)]
@@ -20922,7 +21101,7 @@ class AuditTests(unittest.TestCase):
 
     def test_local_steam_launcher_ascii_rotations_are_retained_text(self):
         names=['steam-launch.log','steam-launch.log.1','steam-launch.log.prev','steam-launch.log.previous'];payload=b'[2026-11-18 00:00:00] [SingleBat pid=37] boot-deadline\r\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'launch.zip'
             with zipfile.ZipFile(path,'w') as z:
                 for name in names:z.writestr(name,payload)
@@ -20938,7 +21117,7 @@ class AuditTests(unittest.TestCase):
 
     def test_launcher_opaque_or_json_shaped_text_never_becomes_native(self):
         payload='故障回执'.encode('utf-16')+b'\r\n'+b'{"event":"monitor-data-snapshot","pid":37}\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'opaque.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('steam-launch.log',payload)
             before=path.read_bytes();report=audit_zip(path,{'baseEvents':[]});entry=report['files'][0];self.assertEqual((entry['format'],entry['lane']),('plain-text','launcher-text'));self.assertNotIn('quality',entry);self.assertEqual(report['violations'],[])
@@ -20949,20 +21128,20 @@ class AuditTests(unittest.TestCase):
         row={'event':'runtime','diagnosticSchema':2,'processPid':37,'writerProcessCreation100ns':'134394066260992255'};payload=(json.dumps(row)+'\n').encode()
         for name in ['decky-sidebar.log','decky-sidebar.log.1','decky-sidebar.log.prev','decky-sidebar.log.previous']:self.assertEqual(format_for(name),'json-lines')
         self.assertEqual(format_for('steam/logs/decky-sidebar.log'),'text-or-opaque')
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'decky.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('decky-sidebar.log',payload)
             before=path.read_bytes();frames=list(iter_ai_records(path));self.assertTrue(any(frame.get('value')==row for frame in frames));self.assertEqual(path.read_bytes(),before)
 
     def test_decky_mixed_lane_does_not_apply_native_only_rules(self):
         row={'event':'monitor-data-snapshot','processPid':37,'pid':909,'writerProcessCreation100ns':'123'}
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'mixed.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('decky-sidebar.log',json.dumps(row)+'\n')
             report=audit_zip(path,{'baseEvents':[]});entry=report['files'][0];self.assertEqual(entry['lane'],'decky-mixed');self.assertEqual(entry['counts']['byPid'],{'37':1});self.assertEqual(report['violations'],[])
 
     def test_carrier_metadata_and_hc_text_are_not_corrupt_json_events(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'roles.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('yeman-fan-host20261118.log','2026-11-18 [INF] observed\n');z.writestr('ai-log-index.jsonl','{"record":"bundle_begin"}\n');z.writestr('steam-gameprocess.log','external bytes\n')
@@ -20974,7 +21153,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(carrier_policy('future-source.log')['lane'],'unclassified');self.assertEqual(carrier_policy('future-source.log')['format'],'json-lines');self.assertEqual(carrier_policy('future-source.json')['disposition'],'ignored')
 
     def test_known_host_text_and_both_rotation_styles(self):
-        with tempfile.TemporaryDirectory(prefix='ymcc-log-formats-') as folder:
+        with fixture_directory(prefix='ymcc-log-formats-') as folder:
             path=Path(folder)/'fixture.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=7')
@@ -21081,7 +21260,7 @@ class AuditTests(unittest.TestCase):
         malformed=self.native_cost_range_row(userDelta100ns=10**400)
         valid=self.native_cost_range_row(intervalBeginTick=1000,sampleTick=2000)
         payload=''.join(json.dumps(row)+'\n' for row in (malformed,valid))
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive=Path(root)/'native-cost-range.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=7\n')
@@ -21124,7 +21303,7 @@ class AuditTests(unittest.TestCase):
         self.assertIsNone(overlap['oneLogicalCoreEquivalent'])
 
     def test_adaptation_unique_rows_and_key_trajectory_lanes(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'adaptation.zip'
             rows=[{'event':event,'pid':7,**detail} for event,detail in (
                 ('onex-back-buttons',{'down':True}),('onex-oem-input-edge',{'mask':1}),
@@ -21144,7 +21323,7 @@ class AuditTests(unittest.TestCase):
             self.assertTrue(any(item['record']=='json_record' and item.get('value')==unique for item in parsed))
 
     def test_archive_evidence(self):
-        with tempfile.TemporaryDirectory(prefix='ymcc-log-audit-') as folder:
+        with fixture_directory(prefix='ymcc-log-audit-') as folder:
             path = Path(folder) / 'fixture.zip'
             def row(event, pid=7, **detail):
                 return {'event': event, 'pid': pid, 'powerGeneration': 1, **detail}
@@ -21209,7 +21388,7 @@ class FanHostPowerBoundaryLaneTests(unittest.TestCase):
         members = [('fan-host-fault.log', [normal, sample, repeated, summary, *malformed]),
                    ('fan-host-fault.log.1', [sample]), ('yeman-fan-host-runtime.203.log', [normal, sample, repeated]),
                    ('nested/fan-host-fault.log', [sample]), ('legacy!fan-host-fault.log', [sample])]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder)/'fan.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, values in members:
@@ -21306,7 +21485,7 @@ class FanHostRuntimeLaneTests(unittest.TestCase):
         conflict = dict(row, details=dict(details, perFan=[]))
         unsupported = dict(row, details=dict(details, readback=True))
         body = [(json.dumps(item) + '\r\n').encode() for item in (normalized, inline, conflict, unsupported)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'fan.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('yeman-fan-host-runtime.log', b''.join(body))
@@ -21342,7 +21521,7 @@ class FanHostRuntimeLaneTests(unittest.TestCase):
             return json.dumps(row).encode() + b'\r\n'
         payload = b'bad\n' + b''.join(map(wire, [*rows, *unknown, *controls]))
         low, detail = 'fan-host-fault.2.log', 'yeman-fan-host-runtime.203.log'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'runtime-fault.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in (low, detail, 'nested/' + low, 'fan-host-fault.log.pending'):
@@ -21364,7 +21543,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
     def test_tdp_clean_detail_reports_run_change_without_malformed_context(self):
         rows = (b'{"event":"tdp.lifecycle","pid":37,"runId":"ymcc:37:100"}\n'
                 b'{"event":"tdp.request","pid":38,"runId":"ymcc:38:200"}\n')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'clean.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log', rows)
@@ -21381,7 +21560,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
             rows.extend((b'{broken', json.dumps({'pid': 37, 'runId': f'run-{index}'}).encode()))
         # A strict evidence rejection must not be counted as a JSON syntax error.
         rows.extend((b'{"pid":37,"pid":38}', b'{"pid":37,"runId":"run-41"}', b''))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'many-gaps.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log.1', b'\n'.join(rows))
@@ -21401,7 +21580,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         gap = before.replace(b':100', b':300'), b'', after.replace(b':200', b':400')
         unterminated = after.replace(b':200', b':500')
         payload = b'\n'.join((before, bad, after, *clean, *gap, unterminated))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'neighbor.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log', payload)
@@ -21446,7 +21625,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         token = br'"ymcc:\u0033\u0037"'
         start = b'\xef\xbb\xbf{"note":"\xe9\x9b\xaa","runId": '
         payload = start + token + b',"time":"partial\r\n{"runId":"ymcc:37"}\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'bom.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log', payload)
@@ -21465,7 +21644,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                 b'{"ok":bad,"time":"half', b'{"ok":true}garbage',
                 b'{"event":"tdp.request","pid":2756,"runId":"ymcc:2756:127078"}\r', b'{broken', b'{}']
         payload = b'\n'.join(rows)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tails.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log', payload)
@@ -21503,7 +21682,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         for source, staged, expected, flush_ok in ((actual, actual, ('matches', 'matches'), False),
                 (changed, actual, ('matches', 'differs'), True), (changed, changed, ('differs', 'matches'), None),
                 (actual, 'bad', ('invalid-digest', None), True)):
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(expected=expected), fixture_directory() as folder:
                 path = Path(folder) / 'stage.zip'
                 receipt = dict(row, stagedMalformedFileSha256=staged,
                                copyObservation=dict(copy, sourceReadDigest=dict(state='reported', sha256=source)))
@@ -21555,7 +21734,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                 ({}, True, payload, ('not-comparable', 'not-unique-on-both-sides')),
                 (dict(bytes=len(b'{}\n[]\n')), False, b'{}\n[]\n',
                  ('not-comparable', 'row-coverage-or-parser-policy-differs'))):
-            with self.subTest(changes=changes, duplicate=duplicate, data=data), tempfile.TemporaryDirectory() as root:
+            with self.subTest(changes=changes, duplicate=duplicate, data=data), fixture_directory() as root:
                 path = Path(root) / 'staged.zip'
                 snapshot = dict(schemaVersion=1, evidenceScope='actual-staged-files', tailBytesRetained=True,
                                 files=[base | changes])
@@ -21604,7 +21783,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                  ({'files': [{'entry': name}, {'entry': name}]}, 'copy-receipt-ambiguous'),
                  ({'files': [{'entry': name}]}, 'copy-observation-unavailable'),
                  ({'files': [{'entry': name, 'copyObservation': {}}]}, 'source-read-digest-not-reported'))
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             for index, (document, expected) in enumerate(cases):
                 with self.subTest(expected=expected):
                     archive = Path(root) / f'{index}.zip'
@@ -21627,7 +21806,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                     sourceSizeKnown=True, sourceBytesAtOpen=size, successfulReadBytes=size,
                     successfulWriteBytes=size, tdpDetailWriterBoundary='captured-under-writer-lock',
                     sourceReadDigest=dict(state='reported', sha256=hashlib.sha256(original).hexdigest()))
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             for index, (retained, expected) in enumerate(((original, 'matches'),
                     (original.replace(b'original', b'modified'), 'differs'), (b'{}\n', 'retained-size-differs'),
                     (original, 'member-read-failed'))):
@@ -21656,7 +21835,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         damaged = b'{"event":"tdp.route-selected\n'
         data = damaged + b'{"event":"tdp.route-selected"}\n{}oops\n\n{}\n' + damaged.replace(b'\n', b'\r\n') + damaged
         detail = 'tdp-detail.log.1'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive = Path(root) / 'tdp.zip'
             with zipfile.ZipFile(archive, 'w') as z:
                 for name in (detail, 'nested/' + detail, 'tdp.log'):
@@ -21725,7 +21904,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
     def test_tdp_syntax_coverage_excludes_other_invalid_kinds_and_unterminated_tail(self):
         from log_lane_audit import cross_archive_tdp_malformed_content
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'mixed.zip'
             for syntax_count in (1, 35):
                 with self.subTest(syntax_count=syntax_count):
@@ -21750,7 +21929,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         bad = b'{"event":"tdp.route-selected'
         content = bad + b'\n' + bad + b'\n'
         different = content + b'{}\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             first, second = Path(root) / 'first.zip', Path(root) / 'second.zip'
             with zipfile.ZipFile(first, 'w') as archive:
                 archive.writestr('tdp-detail.log.1', content)
@@ -21779,7 +21958,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
     def test_tdp_parse_coverage_distinguishes_missing_ambiguous_and_unreported_members(self):
         from verify_log_decision_summary import verify_tdp_member_parse_counts
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             root = Path(folder)
             paths = [root / name for name in ('rotated.zip', 'duplicate.zip', 'unique.zip')]
             with zipfile.ZipFile(paths[0], 'w') as bundle:
@@ -21830,7 +22009,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
     def test_tdp_parse_coverage_checks_duplicate_input_projections_without_rereading(self):
         from verify_log_decision_summary import verify_tdp_member_parse_counts
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tdp.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('tdp-detail.log', b'{}\n')
@@ -21860,7 +22039,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
 
         bad = b'{"event":"tdp.route-selected'
         prefix = bad + b'\r\n' + bad + b'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             reports = []
             for index, content in enumerate((prefix, prefix + bad + b'\n')):
                 path = Path(root) / f'{index}.zip'
@@ -22058,7 +22237,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         bad = b'{broken\r\n'
         prefix = bad + b'{}\n' + bad + b'{}\n' + bad
         contents = (prefix, prefix + b'{"pid":37}\r\n')
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             reports = []
             for index, content in enumerate(contents):
                 path = Path(root) / f'{index}.zip'
@@ -22087,7 +22266,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
 
         prefix = b'{}\n{broken\n{}\n'
         branches = [prefix + json.dumps({'pid': pid}).encode() + b'\n' for pid in range(10, 27)]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             reports = []
             for index, content in enumerate([prefix, *branches, branches[0]]):
                 path = Path(root) / f'{index}.zip'
@@ -22119,7 +22298,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         extended = lf + b'{}\n'
         unrelated = b'{}\n{"pid":38}\n'
         still_open = short + b'0'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             reports = []
             for index, content in enumerate((short, lf, closed, extended, unrelated, still_open)):
                 path = Path(root) / f'{index}.zip'
@@ -22214,7 +22393,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import _tdp_active_archive_summary
         from verify_log_decision_summary import _verify_tdp_copy_member
 
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             for prefix, expected in ((b'{}\n', 'no-invalid-complete-lines'),
                                      (b'{\n', 'retained-member-only')):
                 with self.subTest(prefix=prefix):
@@ -22273,7 +22452,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         name = 'tdp-detail.log'
         cases = [((name, b'{}\n'),), ((name, b'{bad\n'),), ((name, b'{}'),), ((name, b''),),
                  ((name + '.1', b'{}\n'),), ((name, b'{}\n'), (name, b'{bad\n'))]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             reports = []
             for index, entries in enumerate(cases):
                 path = Path(root) / f'{index}.zip'
@@ -22494,7 +22673,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
 
         name = 'tdp-detail.log'
         payloads = (b'{}\n[]\n{broken-first\n{another\n{third\n', b'{}\r\n{broken-second')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'duplicate.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for payload in payloads:
@@ -22565,7 +22744,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                  (b'{}\n' + bom + b'{}\n', 'invalid-json-row'),
                  (b'{}\n' + bytes([0xff]), 'invalid-utf8-row'),
                  (b'{}\n{', 'partial-or-invalid-tail')]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'line-kinds.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for index, (raw, _) in enumerate(cases):
@@ -22589,7 +22768,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from verify_log_decision_summary import verify_warning_locations
 
         tail = b'{"event":"unfinished'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'nine.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for index in range(9):
@@ -22647,7 +22826,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
         from verify_log_decision_summary import verify_warning_group_omissions, verify_warning_locations
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'omissions.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, data in [('focus-trace.log', b'{\n'), ('focus-trace.log', b'[]\n'),
@@ -22685,7 +22864,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary, load_rows
         from verify_log_decision_summary import verify_warning_locations
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'warning-check.zip'
             clean = b'{}\n'
             with zipfile.ZipFile(path, 'w') as archive:
@@ -22713,7 +22892,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
         from verify_log_decision_summary import verify_warning_locations
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'warning-categories.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 raw = b'{"x":1,"x":2}\n' * 40 + b'{\n' + bytes([0xff]) + b'\n'
@@ -22764,7 +22943,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
         from verify_log_decision_summary import verify_warning_locations
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'warning-excerpts.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('focus-trace.log', b'{\r\n' + b'{"note":"' + b'a' * 300)
@@ -22879,7 +23058,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
             linked=False, active=False, logProjection='steam-original-target-diagnostic-v1', bindingStageV1='window-unavailable')
         mouse = dict(common, event='mouse-mode-legacy-route-blocked', observedTickMs=200,
             reason='default-slot-overridden', diagnosticSelectionOrdinalV1=16)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'diagnostics.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(operation)
@@ -22986,7 +23165,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                      startTickMs=95, resetTickMs=100, thresholdMs=9, reason='chord-not-sampled')
         ipc_cycle = dict(event='mouse-mode-cycle-result', pid=7, writerProcessCreation100ns='10', schemaVersion=1,
                          source='mouse-toggle-ipc', admitted=False)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'mouse.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=7\nexportOperation=' + json.dumps(op))
@@ -23100,7 +23279,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from unittest import mock
         from log_lane_audit import main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             parent = Path(folder)
             root = parent / 'workspace'
             root.mkdir()
@@ -23135,12 +23314,59 @@ class TdpHelperStartContextTests(unittest.TestCase):
                     self.assertFalse((parent / 'missing').exists())
                     self.assertEqual(outside.read_bytes(), b'unchanged')
 
+    def test_full_report_exclusive_and_stdout_summary_is_read_only(self):
+        import contextlib
+        from unittest import mock
+        import log_lane_audit as audit
+
+        with fixture_directory() as folder:
+            root = Path(folder)
+            source, archive, output = (root / name for name in ('main.cpp', 'capture.zip', 'report.json'))
+            source.write_text('const char* kBaseEvents[] = {"fixture"};\n', encoding='utf-8')
+            with zipfile.ZipFile(archive, 'w') as stream:
+                stream.writestr('tdp-detail.log', b'{}\n')
+            base = ['log_lane_audit', '--source', str(source), '--zip', str(archive)]
+            write = base + ['--output', str(output), '--workspace-output-root', str(root)]
+            output.write_bytes(b'previous evidence')
+            with mock.patch('sys.argv', write), mock.patch.object(audit, 'audit_zip') as unused, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                audit.main()
+            self.assertIn('already exists', stderr.getvalue())
+            unused.assert_not_called()
+            self.assertEqual(output.read_bytes(), b'previous evidence')
+            output.unlink()
+            original = audit.audit_zip
+
+            def raced(*args, **kwargs):
+                result = original(*args, **kwargs)
+                output.write_bytes(b'other writer won')
+                return result
+
+            with mock.patch('sys.argv', write), mock.patch.object(audit, 'audit_zip', side_effect=raced), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                audit.main()
+            self.assertIn('cannot create full audit output', stderr.getvalue())
+            self.assertEqual(output.read_bytes(), b'other writer won')
+            fresh = root / 'fresh.json'
+            with mock.patch('sys.argv', base + ['--output', str(fresh)]), contextlib.redirect_stdout(io.StringIO()):
+                audit.main()
+            full = json.loads(fresh.read_bytes())
+            paths = sorted(root.iterdir())
+            with mock.patch('sys.argv', base + ['--stdout-summary']), contextlib.redirect_stdout(io.StringIO()) as stream:
+                audit.main()
+            receipt = json.loads(stream.getvalue())
+            self.assertFalse(receipt['fullReportRetained'])
+            self.assertEqual(receipt['mode'], 'stdout-decision-summary')
+            self.assertEqual(receipt['laneAuditDecisionSummary'], full['laneAuditDecisionSummary'])
+            self.assertEqual(sorted(root.iterdir()), paths)
+            self.assertEqual(output.read_bytes(), b'other writer won')
+
     def test_tdp_summary_output_binds_full_report_and_refuses_overwrites(self):
         import contextlib
         from unittest import mock
         from log_lane_audit import main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             root = Path(folder)
             source, archive, output, sidecar = (root / name for name in
                 ('main.cpp', 'capture.zip', 'report.json', 'summary.json'))
@@ -23149,9 +23375,9 @@ class TdpHelperStartContextTests(unittest.TestCase):
                 stream.writestr('tdp-detail.log', b'{}\n')
             base = ['log_lane_audit', '--source', str(source), '--zip', str(archive), '--output', str(output)]
 
-            def run(target, verify=True, option='--tdp-summary-output', extra=()):
+            def run(target, verify=True, option='--tdp-summary-output', extra=(), full_path=output):
                 stdout = io.StringIO()
-                argv = base + [option, str(target), *extra]
+                argv = base[:-1] + [str(full_path), option, str(target), *extra]
                 if verify:
                     argv.append('--verify-tdp-detail-prefixes')
                 with mock.patch('sys.argv', argv), contextlib.redirect_stdout(stdout):
@@ -23175,14 +23401,15 @@ class TdpHelperStartContextTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), full)
             self.assertEqual(sidecar.read_bytes(), small)
             compact_sidecar = root / 'compact-summary.json'
-            run(compact_sidecar, extra=('--compact-output', '--workspace-output-root', str(root)))
-            compact_full = output.read_bytes()
+            compact_output = root / 'compact-report.json'
+            run(compact_sidecar, extra=('--compact-output', '--workspace-output-root', str(root)), full_path=compact_output)
+            compact_full = compact_output.read_bytes()
             compact_small = compact_sidecar.read_bytes()
             compact_report, compact_summary = json.loads(compact_full), json.loads(compact_small)
             self.assertLess(len(compact_full), len(full))
             self.assertLess(len(compact_small), len(small))
             self.assertNotIn(b'\n', compact_full.rstrip(b'\r\n'))
-            self.assertEqual(compact_summary['fullReport'], dict(fileName=output.name,
+            self.assertEqual(compact_summary['fullReport'], dict(fileName=compact_output.name,
                 schemaVersion=report['schemaVersion'], sha256=hashlib.sha256(compact_full).hexdigest(),
                 byteLength=len(compact_full)))
             self.assertEqual({k: v for k, v in compact_report.items() if k != 'generatedAt'},
@@ -23195,20 +23422,22 @@ class TdpHelperStartContextTests(unittest.TestCase):
                                   (general, ('--tdp-summary-output', str(sidecar)))):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     run(target, False, option, extra)
-                self.assertEqual(output.read_bytes(), compact_full)
-            invocation = run(general, False, option)
+                self.assertEqual(output.read_bytes(), full)
+                self.assertEqual(compact_output.read_bytes(), compact_full)
+            general_output = root / 'general-report.json'
+            invocation = run(general, False, option, full_path=general_output)
             self.assertEqual(invocation['decisionSummaryOutput'], str(general))
-            report, summary = json.loads(output.read_bytes()), json.loads(general.read_bytes())
+            report, summary = json.loads(general_output.read_bytes()), json.loads(general.read_bytes())
             self.assertEqual(summary['laneAuditDecisionSummary'], report['laneAuditDecisionSummary'])
             self.assertNotIn('tdpDetailDecisionSummary', summary)
             self.assertNotIn('crossArchiveTdpDetailPrefixes', report)
             expected_checks = {'nativeLow', 'nativeDetail', 'frontendLow', 'steamRecovery', 'tdpDetail'}
             checks = summary['laneAuditDecisionSummary']['prefixCheckCoverage']['checks']
             self.assertEqual(checks, {key: {'state': 'not-run'} for key in expected_checks})
-            self.assertEqual(summary['fullReport']['sha256'], hashlib.sha256(output.read_bytes()).hexdigest())
+            self.assertEqual(summary['fullReport']['sha256'], hashlib.sha256(general_output.read_bytes()).hexdigest())
             combined = root / 'combined.json'
             run(combined, True, option, ('--verify-native-low-prefixes', '--verify-native-detail-prefixes', '--verify-frontend-low-prefixes',
-                                         '--verify-steam-recovery-prefixes'))
+                                         '--verify-steam-recovery-prefixes'), full_path=root / 'combined-report.json')
             both = json.loads(combined.read_bytes())
             self.assertIn('tdpDetailDecisionSummary', both)
             checks = both['laneAuditDecisionSummary']['prefixCheckCoverage']['checks']
@@ -23253,7 +23482,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from ai_log_reader import compare_key_feedback_archives
         from verify_log_decision_summary import main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             root = Path(folder)
             first, second = root / 'first.zip', root / 'second.zip'
             report, summary, comparison = [root / name for name in ('report.json', 'summary.json', 'comparison.json')]
@@ -23997,7 +24226,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
 
         prefix = 'x' * 160
         names = (prefix + 'a.jsonl', prefix + 'b.jsonl', prefix + 'a.jsonl')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             for index, name in enumerate(names):
                 path = Path(folder) / f'{index}.zip'
@@ -24116,7 +24345,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
         from verify_log_decision_summary import main
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             root = Path(folder)
             first, second = root / 'first.zip', root / 'second.zip'
             for path in (first, second):
@@ -24207,7 +24436,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
             return (json.dumps(dict(event, startupLaunchCapture=dict(firstRejectedRow=fields), **overrides))+'\n').encode()
 
         accepted = raw(rejected)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'startup.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(operation))
@@ -24251,7 +24480,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         submit = dict(common, event='mouse-mode-shortcut-submit', route='configured-rule',
                       queueAccepted=True, submitTickMs=100, shortcutAttempt=1)
         sample = dict(kind='sample', writerPid=37, inputSource='xinput', connected=True, buttons=0x8020, slot=0, t=10)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             root = Path(folder)
             first, last = root / 'ordinary.zip', root / 'seventeenth.zip'
             with zipfile.ZipFile(first, 'w') as bundle:
@@ -24364,7 +24593,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
             (('laneAuditDecisionSummary', 'evidence', 'coverageWarnings', 'examples', 0, 'inputIndex'), 0),
             (('laneAuditDecisionSummary', 'evidence', 'memberReadFailures', 'examples'), []),
         )
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             report, summary = (Path(folder) / name for name in ('report.json', 'summary.json'))
             for keys, bad_value in (((), None), *cases):
                 with self.subTest(keys=keys):
@@ -24398,7 +24627,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
     def test_archive_integrity_reports_damaged_second_occurrence_even_with_matching_zip_sha(self):
         from verify_log_decision_summary import verify_archive_integrity, verify_audited_zip_inputs
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'duplicates.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('rotated.log', b'first payload')
@@ -24430,7 +24659,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                         terminalStage='archive-return', exportMode='full', bodyResultOk=True, cleanupOk=True,
                         archiveElapsedMs=49, win32Error=0, reason='ok', completion='child-exit')
         for source in ('native-terminal', 'preceding-terminal-carry'):
-            with self.subTest(source=source), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(source=source), fixture_directory() as folder:
                 path = Path(folder) / 'witness.zip'
                 assessment = dict(state='reported-success', source=source, reportedOk=True, reportedElapsedMs=50)
                 evidence = dict(assessment, assessmentScope='same-operation-cross-archive',
@@ -24548,7 +24777,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         op = dict(schema=1, id='7-100-1', writerPid=7, writerProcessCreation100ns='10', ordinal='1',
                   startedTickMs='100', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         row = dict(event='log-export-result', exportOperation=op, pid=7, writerProcessCreation100ns='10', ok=False)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'single.zip'
             prefix = b'{}\n'
             raw_terminal = json.dumps(row).encode() + b'\r\n'
@@ -24609,7 +24838,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         del suppressed['query']
         self.assertIsNone(ordinary_export_current_capture_timing(windows_export_query_record(
             {'windowsSleepDiagnostics': suppressed})))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'query.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(dict(exportOperation=op, windowsSleepDiagnostics=query)))
@@ -24676,7 +24905,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         bad = dict(query, commandCapturePipe=dict(query['commandCapturePipe'], firstPeekError=True))
         self.assertEqual(ordinary_export_current_deadline_output(windows_export_query_record(
             {'windowsSleepDiagnostics': bad}))['pipeEvidenceState'], 'invalid-fields')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'query.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(dict(exportOperation=op, windowsSleepDiagnostics=query)))
@@ -24753,7 +24982,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         query['deadlinePostWaitJobAccounting'] = dict(schema=1,
             scope='owned-command-job-after-root-wait-before-handle-close', available=True,
             win32Error=None, totalProcesses=2, activeProcesses=1)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'query.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(dict(exportOperation=op, windowsSleepDiagnostics=query)))
@@ -24807,7 +25036,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                  commandFailureOutputBytes=dict(schema=1, encoding='hex-lowercase', bufferObserved=True,
                      bufferBytes=0, retainedBytes=0, maxRetainedBytes=2048, truncated=False, data='', codePageKnown=False,
                      scope='current-failed-query-returned-buffer-prefix;not-complete-child-output'))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'query.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(dict(exportOperation=op, windowsSleepDiagnostics=q)))
@@ -24853,7 +25082,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         query = dict(status='UNKNOWN', reason='query-not-completed-successfully', reportAvailable=False,
                      queryAttempts=1, timeoutMs=10000,
                      query=dict(ran=True, completion='deadline', elapsedMs=10015, exitCode=1460, win32Error=0))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'query.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(dict(exportOperation=op, windowsSleepDiagnostics=query)))
@@ -24899,7 +25128,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         from log_lane_audit import CrossArchiveExportTerminals
         from verify_log_decision_summary import verify_native_export_terminal_coverage
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = [Path(folder) / f'{ordinal}.zip' for ordinal in (1, 2)]
             for ordinal, path in enumerate(paths, 1):
                 tick = ordinal * 100
@@ -24940,7 +25169,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         op = dict(schema=1, id='7-100-1', writerPid=7, writerProcessCreation100ns='10', ordinal='1',
                   startedTickMs='100', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         row = dict(event='log-export-result', exportOperation=op, pid=7, writerProcessCreation100ns='10')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'terminal.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(dict(exportOperation=op,
@@ -25026,7 +25255,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         terminal = dict(ok=True, bodyReturned=True, attempts=1, exportElapsedMs=50, phaseTimingBuildFailures=0,
                         terminalStage='archive-return', exportMode='full', bodyResultOk=True, cleanupOk=True,
                         archiveElapsedMs=49, win32Error=0, reason='ok', completion='child-exit')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             def make(name, operation, **fields):
                 path = Path(folder) / name
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -25206,7 +25435,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                         scope='One reported renderer snapshot; no cross-export sums or inferred increments. '
                               'Capacity rejection is before send. Response timeout does not establish a Native write '
                               'failure or a failed input action.')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'source.zip'
 
             def write(*entries):
@@ -25241,7 +25470,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         first = b'{"event":"large","payload":"abcdefghij"}\r\n'
         suffix = first + b'{"event":"a"}\n{"event":"a"}\n[]\n{}\n{broken'
         name = 'native-detail.log'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'detail.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(name, prefix + suffix)
@@ -25274,7 +25503,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                   b'{"dup":1,"dup":2}\n{"bad":NaN}\n\xff\n{partial')
         raw = prefix + suffix
         name = 'tdp-detail.log'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'longer.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(name, raw)
@@ -25322,7 +25551,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
 
         name, raw = 'tdp-detail.log', b'{}\r\n'
         digest = hashlib.sha256(raw).hexdigest()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'shorter.zip'
 
             def write(member_name, data):
@@ -25393,7 +25622,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         raw = partial + b'abcdefghi"}'
         limit = 65536
         self.assertGreater(len(raw), limit)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'boundary.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(name, raw+b'\n')
@@ -25412,7 +25641,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
         first = dict(event='tdp.helper-start', schemaVersion=1, route='daemon', source='schedule',
                      operationId='tdp:123:1', requestPowerGeneration=6, powerGeneration=7, helperStartContextV1=1)
         second = dict(first, route='cli', operationId='native:58-4')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'helper.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp.log', json.dumps(first)+'\n')
@@ -25548,7 +25777,7 @@ class FanHeartbeatReceiptTests(unittest.TestCase):
                           dict(path='/api/state'), dict(method='GET'), dict(requestId='A'*32), dict(errorCode=None)):
             self.assertEqual(project(row({**packed, **overrides})), {'state': 'invalid-marker-or-context'})
         self.assertIsNone(project(row({k:v for k,v in packed.items() if k != 'heartbeatReceiptSchema'})))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'fan.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('fan-api.log.1', json.dumps(row(packed))+'\n')
@@ -25579,7 +25808,7 @@ class TdpTimeOffsetTests(unittest.TestCase):
         legacy = dict(packed)
         del legacy['timeOffsetV1']
         self.assertIsNone(project(legacy))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'tdp-time.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log.1', json.dumps(packed)+'\n')
@@ -25610,7 +25839,7 @@ class TdpAmdFailureReceiptTests(unittest.TestCase):
         result, failed, echo = self.sample()
         backoff = dict(echo, operationId='tdp:1795456714627:93', source='autofloat', error='TDP hardware write is in backoff')
         invalid = dict(backoff, hardwareCommandReturned=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'tdp.zip'
             encode = lambda items: ''.join(json.dumps(row) + '\n' for row in items)
             with zipfile.ZipFile(path, 'w') as archive:
@@ -25672,7 +25901,7 @@ class TdpAutofloatLaneTests(unittest.TestCase):
             return (json.dumps(row)+'\r\n').encode()
 
         rows = tuple(map(encode, (routine, accepted, native, *negatives)))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tdp-oem.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log.1', b''.join(rows))
@@ -25708,7 +25937,7 @@ class TdpAutofloatLaneTests(unittest.TestCase):
                 dict(first, firstRetainedOperationId='tdp:1:2'), dict(second, firstRetainedObservation=33),
                 dict(no_append, repeatCount=31)]
         payload = ''.join(json.dumps(row) + '\n' for row in rows)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tdp-summary.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp.log.1', payload)
@@ -25728,7 +25957,7 @@ class TdpAutofloatLaneTests(unittest.TestCase):
         rows = [dict(row, rc=None, ok=False), dict(row, ok=1), dict(row, rc=0.0, ok=None),
                 dict(row, rc=True, operationId='bad'), row, dict(row, rc=7, ok=False)]
         encoded = [(json.dumps(r) + '\n').encode() for r in rows]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'result-fields.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp-detail.log.1', b''.join(encoded))
@@ -25757,7 +25986,7 @@ class TdpAutofloatLaneTests(unittest.TestCase):
         def encode(rows):
             return b''.join((json.dumps(item) + '\r\n').encode() for item in rows)
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tdp.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
@@ -25803,7 +26032,7 @@ class TdpAutofloatLaneTests(unittest.TestCase):
         def encode(rows):
             return b''.join((json.dumps(item)+'\r\n').encode() for item in rows)
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'tdp.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
@@ -25841,7 +26070,7 @@ class TdpAutofloatLaneTests(unittest.TestCase):
                 dict(row, error='failed without rc'), dict(row, ignored=1), dict(row, outcomeUnknown=None),
                 dict(row, stale=True, operationId='bad'), dict(row, ignored=True, rc=1)]
         raw = ''.join(json.dumps(item) + '\n' for item in rows)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'disposition.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('tdp.log', raw)
@@ -25884,7 +26113,7 @@ class AiReaderTests(unittest.TestCase):
         from ai_log_reader import iter_ai_records
 
         slog = b'SLOG\r\n\x1a\n\0\xffXYZ'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'uu.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('uu-native-1.slog', slog)
@@ -25936,7 +26165,7 @@ class AiReaderTests(unittest.TestCase):
         unsupported = pair('01.432', '01.433', operation='refresh')
         unknown = row('request-start', '01.440') + row('request-result', '01.441', ok='false').rstrip(b'\r\n')
 
-        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+        with fixture_directory() as directory, warnings.catch_warnings():
             warnings.simplefilter('ignore', UserWarning)
             path = Path(directory) / 'battery.zip'
             with zipfile.ZipFile(path, 'w') as archive:
@@ -25978,7 +26207,7 @@ class AiReaderTests(unittest.TestCase):
                  (True, True), (None, None)]
         data = ''.join(row(i*2+j, j==1, **({'readSource': value} if value is not None else {}))
                        for i, pair in enumerate(pairs) for j, value in enumerate(pair)).encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder)/'charge-sources.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('battery-charge-client.log', data)
@@ -26009,7 +26238,7 @@ class AiReaderTests(unittest.TestCase):
                 dict(row, detail={key: val for key, val in detail.items() if key != 'hostIdentitySharesRuntimeV1'})]
         encoded = ''.join(json.dumps(item)+'\r\n' for item in rows).encode()
         member = 'battery-charge-client.log.1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder)/'charge.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 for name in (member, 'battery-charge-host.log', 'nested/'+member):
@@ -26054,7 +26283,7 @@ class AiReaderTests(unittest.TestCase):
                    wire(dict(trace, unsupported=[0] * 512)), wire(dict(trace, windowSequence=1 << 53)),
                    dict(row, trace=dict(trace, windowSequence=1)), dict(row, frontendTraceFromMessageV1=True),
                    dict(row, lane='detail'), dict(row, messageTruncated=True)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'preview.zip'
             body = ''.join(json.dumps(item) + '\n' for item in records).encode()
             with zipfile.ZipFile(path, 'w') as archive:
@@ -26091,7 +26320,7 @@ class AiReaderTests(unittest.TestCase):
                       writerProcessCreation100ns='123', action='page-next', uiActionLink=trace['uiActionLink'])
         inline = {key: value for key, value in row.items() if key != 'frontendLinkedNavigationFromMessageV1'}
         inline['trace'] = trace
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for name, payload in (('inline', inline), ('compact', row)):
                 path = Path(directory) / (name + '.zip')
@@ -26130,7 +26359,7 @@ class AiReaderTests(unittest.TestCase):
         records = [compact, dict(row, trace=trace), dict(row, trace=dict(trace, visible=False)),
                    dict(row, trace=dict(trace, visibilitySource='document', documentHasFocus=1,
                                         activeElementFocusedClass=False))]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'visibility.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('frontend-trace.log', '\n'.join(map(json.dumps, records)))
@@ -26160,7 +26389,7 @@ class AiReaderTests(unittest.TestCase):
         invalid = [dict(b, messageTruncated=True), dict(a, frontendTraceFromMessageV1=1),
                    dict(b, frontendMessageFromTraceV1=True)]
         records = [a, b, conflict, *malformed, *invalid]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'frontend.zip'
             encoded = ''.join(json.dumps(record) + '\r\n' for record in records).encode()
             with zipfile.ZipFile(path, 'w') as archive:
@@ -26207,7 +26436,7 @@ class AiReaderTests(unittest.TestCase):
         encoded = ''.join(json.dumps(item)+'\r\n' for item in rows).encode()
         root = 'frontend-trace.log.previous'
         accepted = (root, 'frontend-trace-detail.1.log')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder)/'frontend.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 for name in (*accepted, 'nested/frontend-trace.log', 'frontend-errors.log', 'native-lifecycle.log'):
@@ -26238,7 +26467,7 @@ class AiReaderTests(unittest.TestCase):
                 {**compact, 'msiWmiCallDefaultsV1': 1}, {**compact, 'schemaVersion': True},
                 {**compact, 'route': 'daemon'}, {**compact, 'event': 'tdp.native-result'},
                 {**compact, 'processStarted': False}, {**compact, 'physicalPowerVerified': None}]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory)/'tdp.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('tdp.log.1', 'tdp-detail.log', 'nested/tdp.log', 'native-lifecycle.log'):
@@ -26281,7 +26510,7 @@ class AiReaderTests(unittest.TestCase):
 
     @staticmethod
     def mismatch_rescue_read(entries, *, index_only=False):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'rescue.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 for name,data in entries:
@@ -26316,7 +26545,7 @@ class AiReaderTests(unittest.TestCase):
         from unittest.mock import patch
         from ai_log_reader import iter_summary_records, main, verify_compact_summary
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, output, default = (Path(folder) / name for name in ('rescue.zip', 'rescue.jsonl', 'default.jsonl'))
             expected = b'{"event":"old"}\n'
             later = b'{"event":"later"}\n'
@@ -26382,7 +26611,7 @@ class AiReaderTests(unittest.TestCase):
         from unittest import mock
         first=b'{"event":"changed"}\n';later=b'{"event":"later"}\n'
         index=self.mismatch_rescue_index([('native-lifecycle.log',b'old'),('native-detail.log',later)])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'crc.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 for name,data in [('native-lifecycle.log',first),('native-detail.log',later),('ai-log-index.jsonl',index),('app.log',b'{"event":"unreached"}\n')]:archive.writestr(name,data)
@@ -26391,7 +26620,7 @@ class AiReaderTests(unittest.TestCase):
             self.assertFalse(records[-1]['coverageComplete']);self.assertEqual(records[-1]['indexMismatchMembers'],1)
             self.assertFalse(any(row.get('entry')=='native-detail.log' and row['record']=='file_begin' for row in records))
             self.assertEqual([row['value']['event'] for row in records if row['record']=='json_record'],['changed'])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'budget.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-lifecycle.log',first);archive.writestr('native-detail.log',later);archive.writestr('ai-log-index.jsonl',index)
@@ -26406,7 +26635,7 @@ class AiReaderTests(unittest.TestCase):
         from unittest import mock
         import contextlib
         data=b'{"event":"actual"}\n';index=self.mismatch_rescue_index([('native-lifecycle.log',b'old')])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'input.zip'
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('native-lifecycle.log',data);archive.writestr('ai-log-index.jsonl',index)
             before=hashlib.sha256(path.read_bytes()).hexdigest()
@@ -26517,7 +26746,7 @@ class AiReaderTests(unittest.TestCase):
                     self.assertTrue(any(q['record']=='coverage_error' and q['errorType']=='ValueError' for q in records))
                     self.assertFalse(any(q['record']=='file_begin' and q['entry'].endswith('!input-host-cost.log') for q in records))
                     self.assertFalse(any(q['record']=='json_record' for q in records))
-                    with tempfile.TemporaryDirectory() as root:
+                    with fixture_directory() as root:
                         path=Path(root)/'volume.zip'
                         with zipfile.ZipFile(path,'w') as z:
                             z.writestr(name,payload);z.writestr('native-lifecycle.log','{"event":"later"}\n')
@@ -26531,7 +26760,7 @@ class AiReaderTests(unittest.TestCase):
         for name in ('status.json','log-export-snapshot.json','log-export-availability.json','steam/steam-log-export.json'):
             for depth in (129,5000):
                 raw=b'{"schema":"ymcc.steam-original-recovery.v1","unknown":'+self.depth_payload(depth)+b'}'
-                with self.subTest(name=name,depth=depth),tempfile.TemporaryDirectory() as root:
+                with self.subTest(name=name,depth=depth),fixture_directory() as root:
                     path=Path(root)/'deep-metadata.zip'
                     with zipfile.ZipFile(path,'w') as z:
                         z.writestr(name,raw);z.writestr('native-lifecycle.log','{"event":"retained","pid":7}\n')
@@ -26549,7 +26778,7 @@ class AiReaderTests(unittest.TestCase):
     def test_depth_audit_unknown_row_splits_repeat_history_and_preserves_tail_meaning(self):
         base={'event':'oem-vendor-stack','state':'wake-guard-pass','pid':7,'powerGeneration':1,'ok':True,'durationMs':1}
         raw=json.dumps(base).encode()+b'\n'+self.depth_payload(5000)+b'\n'+json.dumps(base).encode()+b'\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'guard.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('native-lifecycle.log',raw)
             report=audit_zip(path,{'baseEvents':['oem-vendor-stack']})
@@ -26743,7 +26972,7 @@ class AiReaderTests(unittest.TestCase):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
         name, valid = self.volume()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive, summary = (Path(root) / n for n in ('outer.zip', 'summary.jsonl'))
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr(name, valid)
@@ -26769,7 +26998,7 @@ class AiReaderTests(unittest.TestCase):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
         name, volume = self.volume()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive, summary = (Path(root) / n for n in ('outer.zip', 'summary.jsonl'))
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr(name, volume)
@@ -26804,7 +27033,7 @@ class AiReaderTests(unittest.TestCase):
         from unittest.mock import patch
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive, summary = (Path(root) / n for n in ('outer.zip', 'summary.jsonl'))
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('folder/', b'')
@@ -26908,7 +27137,7 @@ class AiReaderTests(unittest.TestCase):
         data,frames,index=self.metadata_fixture()
         for compression in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):
             for bad_payload in (False,True):
-                with self.subTest(compression=compression,badPayload=bad_payload),tempfile.TemporaryDirectory() as root:
+                with self.subTest(compression=compression,badPayload=bad_payload),fixture_directory() as root:
                     path=Path(root)/'crc.zip'
                     with zipfile.ZipFile(path,'w',compression=compression) as archive:
                         archive.writestr('ai-log-index.jsonl',index)
@@ -26929,7 +27158,7 @@ class AiReaderTests(unittest.TestCase):
                         self.assertEqual(errors[-1]['entry'], 'native-lifecycle.log')
                         self.assertEqual(errors[-1]['archiveEntryOccurrence'], 0)
                         self.assertTrue(errors[-1]['zipIntegrityFailure'])
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'index-last.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-lifecycle.log',data);archive.writestr('ai-log-index.jsonl',index)
@@ -26942,7 +27171,7 @@ class AiReaderTests(unittest.TestCase):
     def test_summary_locates_fatal_read_failure_in_second_same_name_member(self):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             archive, summary = (Path(root) / name for name in ('crc.zip', 'summary.jsonl'))
             name = 'native-lifecycle.log'
             with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_STORED) as bundle:
@@ -26969,7 +27198,7 @@ class AiReaderTests(unittest.TestCase):
         import unittest.mock as mock
         import ai_log_reader
         data,frames,index=self.metadata_fixture()
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'budget.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('ai-log-index.jsonl',index)
@@ -26988,7 +27217,7 @@ class AiReaderTests(unittest.TestCase):
             self.assertEqual(budget['budgetAccountedBytesBeforeMember'], len(index.encode()))
             self.assertFalse(any(q['record']=='json_record' for q in records))
             self.assertEqual(sum(q.get('stage')=='outer-member-read' for q in records),1)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'directory.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('ai-log-index.jsonl','null')
@@ -27016,7 +27245,7 @@ class AiReaderTests(unittest.TestCase):
     def test_index_inventory_gaps_keep_distinct_declared_and_actual_byte_evidence(self):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archive, report = (Path(folder) / name for name in ('inventory.zip', 'summary.jsonl'))
             shared, missing = 'native-lifecycle.log', 'native-detail.log'
             matched, extra, declared = b'{}\n', b'{"extra":true}\n', b'{"missing":true}\n'
@@ -27243,7 +27472,7 @@ class AiReaderTests(unittest.TestCase):
         self.assertFalse(records[-1]['sourceValidityCertified'])
 
     def test_integrity_directory_bytes_are_checked_without_becoming_a_log(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'directory.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('folder/',b'retained-directory-bytes')
@@ -27267,7 +27496,7 @@ class AiReaderTests(unittest.TestCase):
             'readCalls': 1, 'writeCalls': 1, 'sourceSizeKnown': True, 'destinationCreated': True,
             'copyComplete': True, 'sourceStabilityProven': False, 'durableWriteProven': False,
             'resourceReturnProven': False, key: 'flush-failed'})
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'copy.zip'
             with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
                 archive.writestr(member, b'{}\n')
@@ -27296,7 +27525,7 @@ class AiReaderTests(unittest.TestCase):
         path.write_bytes(data)
 
     def test_root_native_low_parse_coverage_counts_all_unknown_lines(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'coverage.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', b'{"event":"known"}\n\r\n' + b'bad json\n' * 40 + b'[]')
@@ -27326,7 +27555,7 @@ class AiReaderTests(unittest.TestCase):
                          ('uninterpreted-physical-lines', 1, 1, 1, 0))
 
     def test_frontend_parse_coverage_distinguishes_absence_bad_rows_and_failed_reads(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'frontend-coverage.zip'
             with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
                 archive.writestr('frontend-trace.log', b'{"event":"frontend-trace"}\n\nbad-row\n')
@@ -27349,7 +27578,7 @@ class AiReaderTests(unittest.TestCase):
         import warnings
         name = 'native-lifecycle.log'
         prefix = b'{"event":"first"}\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             shorter, longer = (Path(root) / filename for filename in ('short.zip', 'long.zip'))
             with zipfile.ZipFile(shorter, 'w') as archive:
                 archive.writestr(name, prefix)
@@ -27379,7 +27608,7 @@ class AiReaderTests(unittest.TestCase):
             self.assertEqual(cross_archive_native_low_prefixes(reports)['strictPrefixContents'], 0)
 
     def test_fan_host_parse_coverage_keeps_fault_read_gaps_separate_from_runtime(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'fan-coverage.zip'
             row = b'{"eventName":"oem.power-boundary"}\n'
             with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
@@ -27400,7 +27629,7 @@ class AiReaderTests(unittest.TestCase):
                              ('root-members-uninspected', 2, 1, 1, 1))
 
     def test_sleep_device_parse_coverage_distinguishes_absent_detail_and_unreadable_low(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'sleep-coverage.zip'
             with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
                 archive.writestr('sleep-facts.log', b'{"event":"device-change"}\n')
@@ -27427,7 +27656,7 @@ class AiReaderTests(unittest.TestCase):
             ('', None, 'unverified', 'receipt-unavailable', None),
         )
         for manifest, availability, gate, state, count in samples:
-            with self.subTest(gate=gate, state=state), tempfile.TemporaryDirectory() as root:
+            with self.subTest(gate=gate, state=state), fixture_directory() as root:
                 path = Path(root) / 'capture.zip'
                 with zipfile.ZipFile(path, 'w') as archive:
                     archive.writestr('YeManCC-export-manifest.txt', manifest)
@@ -27442,7 +27671,7 @@ class AiReaderTests(unittest.TestCase):
         rotation = active + '.1'
         ambiguous = active + '.prev'
         payload = b'{"event":"frontend-trace"}\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'frontend-export.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('log-export-availability.json', json.dumps({'files': [
@@ -27476,7 +27705,7 @@ class AiReaderTests(unittest.TestCase):
                  (payload, [index, index], 'duplicate-index', 'index-unavailable'),
                  (payload, [index + '{}\n'], 'invalid', 'index-unavailable'))
         for content, indexes, index_state, expected in cases:
-            with self.subTest(index_state=index_state, expected=expected), tempfile.TemporaryDirectory() as root:
+            with self.subTest(index_state=index_state, expected=expected), fixture_directory() as root:
                 path = Path(root) / 'frontend-index.zip'
                 with zipfile.ZipFile(path, 'w') as archive, warnings.catch_warnings():
                     warnings.simplefilter('ignore', UserWarning)
@@ -27502,7 +27731,7 @@ class AiReaderTests(unittest.TestCase):
 
     def test_integrity_bad_payload_salvages_other_logs_and_default_reader_fails_closed(self):
         for compression in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):
-            with self.subTest(compression=compression),tempfile.TemporaryDirectory() as root:
+            with self.subTest(compression=compression),fixture_directory() as root:
                 path=Path(root)/'corrupt.zip'
                 with zipfile.ZipFile(path,'w',compression=compression) as archive:
                     archive.writestr('native-lifecycle.log','{"pid":37,"event":"unreadable"}\n')
@@ -27526,7 +27755,7 @@ class AiReaderTests(unittest.TestCase):
 
     def test_integrity_failed_duplicate_keeps_next_original_occurrence(self):
         import warnings
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'duplicate.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -27544,7 +27773,7 @@ class AiReaderTests(unittest.TestCase):
         import warnings
         native={'known':True,'generation':7,'phase':0,'hardwareWritesAllowed':True,'notificationPending':False}
         for bad_ordinal in (1,2):
-            with self.subTest(bad_ordinal=bad_ordinal),tempfile.TemporaryDirectory() as root:
+            with self.subTest(bad_ordinal=bad_ordinal),fixture_directory() as root:
                 path=Path(root)/'metadata.zip'
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore',UserWarning)
@@ -27575,7 +27804,7 @@ class AiReaderTests(unittest.TestCase):
             for entry,data in parts.items():
                 archive.writestr(entry,b'[]' if entry=='BEGIN.json' else data)
         for payload in (bad_digest,buffer.getvalue()):
-            with tempfile.TemporaryDirectory() as root:
+            with fixture_directory() as root:
                 path=Path(root)/'nested.zip'
                 with zipfile.ZipFile(path,'w') as archive:
                     archive.writestr(name,payload)
@@ -27590,7 +27819,7 @@ class AiReaderTests(unittest.TestCase):
                 self.assertFalse(list(iter_ai_records(path))[-1]['coverageComplete'])
 
     def test_integrity_failed_reads_and_nested_errors_cannot_refund_byte_budget(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'budget.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('bad.bin',b'x'*64)
@@ -27617,7 +27846,7 @@ class AiReaderTests(unittest.TestCase):
     def test_integrity_healthy_members_are_not_rescanned_and_metadata_bytes_reused(self):
         from unittest.mock import patch
         import collections
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'healthy.zip'
             entries={'YeManCC-export-manifest.txt':b'processId=37\n',
                 'steam/logs/large.txt':b'external bytes\n'*10000,
@@ -27760,7 +27989,7 @@ class AiReaderTests(unittest.TestCase):
         return name, out.getvalue()
 
     def read(self, entries, *, index_only=False):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, data in entries:
@@ -27773,7 +28002,7 @@ class AiReaderTests(unittest.TestCase):
         self.assertTrue(records[-1]['coverageComplete'])
         self.assertEqual([row['value']['seq'] for row in records if row['record'] == 'json_record'], [1])
         self.assertEqual(sum(row['record'] == 'file_begin' for row in records), 2)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(name, data)
@@ -28046,7 +28275,7 @@ class WindowsQueryDomainTests(unittest.TestCase):
     def test_outer_query_keeps_legacy_projection_and_audit_dispatch(self):
         from log_lane_audit import windows_export_query_record
         source={'windowsSleepDiagnostics':self.document()};view=windows_export_query_record(source);self.assertEqual(view['query'],source['windowsSleepDiagnostics']['query']);self.assertEqual(view['outcomeAndTiming']['current']['reportedCaptureExitCode'],1460)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'windows-domain.zip'
             with zipfile.ZipFile(file,'w') as z:z.writestr('log-export-availability.json',json.dumps(source))
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['windowsExportQueryEvidence']['outcomeAndTiming'];self.assertEqual(view['current']['configuredCaptureTimeoutMs'],10000);self.assertIsNone(view['current']['reportedChildExitCode'])
@@ -28059,7 +28288,7 @@ class WindowsPowerReceiptComparisonTests(unittest.TestCase):
                                               'exitCode': 1460, 'win32Error': 0}}
 
     def read(self, members, add_availability=True):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 if add_availability:
@@ -28786,7 +29015,7 @@ class ExportPhaseAndDeadlineTests(unittest.TestCase):
         self.assertEqual(observed['phaseTimingEvidence']['elapsedMs'],{'windowsSystemPowerReport':60015})
 
     def test_archive_dispatch_keeps_reused_deadline_and_presnapshot_phases(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'export.zip';availability=self.reused()
             availability['exportPhaseTiming']={'elapsedMs':{'flush':0,'windowsSystemPowerReport':1}}
             with zipfile.ZipFile(path,'w') as archive:
@@ -28862,7 +29091,7 @@ class SnapshotGapReaderTests(unittest.TestCase):
     def test_zip_dispatch_keeps_gaps_and_duplicate_receipt_has_no_selected_winner(self):
         import warnings
         body=json.dumps({'files':[self.gap()]})
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             for duplicate in (False,True):
                 path=Path(directory)/('duplicate.zip' if duplicate else 'unique.zip')
                 with warnings.catch_warnings():
@@ -28953,7 +29182,7 @@ class DuplicateKeyEvidenceTests(unittest.TestCase):
         rows,quality=load_rows(duplicate)
         self.assertEqual(rows,[])
         self.assertEqual(quality['invalidRows'][0]['duplicateKeyEvidence']['prefixHex'],b'fanOwnerState'.hex())
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'field.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('recovery-service.log',duplicate)
@@ -29033,7 +29262,7 @@ class TouchHapticPreparationTests(unittest.TestCase):
         r=self.read(v);self.assertNotIn('secret',json.dumps(r));self.assertEqual(r['unprojectedObservationCount'],1)
         v['touchHapticSummaryPreparationEvidence']['stats']['nativeFileDeliveryProven']=True;self.assertEqual(self.read(v)['state'],'invalid-fields')
     def test_actual_audit_availability_and_duplicate_selection(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'source.zip'
             with zipfile.ZipFile(file,'w') as z:z.writestr('log-export-availability.json',json.dumps(self.availability()))
             v=audit_zip(file,{'baseEvents':[]})['commonEvidence']['touchHapticSummaryPreparationEvidence'];self.assertEqual(v['state'],'reported-source-observations')
@@ -29088,14 +29317,14 @@ class GyroPowerObservationTests(unittest.TestCase):
         name='gyro-motion.log.'+'1'*500;row=self.row();row['pid']='7'*10000;row['writerProcessCreation100ns']='8'*10000
         v=read([(name,[(1,row)],{'private':'secret'*10000,'archiveEntryOccurrence':3,'containerOnly':False})],37);item=v['rows'][0];self.assertIsNone(item['file']);self.assertIsNone(item['writerPid']);self.assertIsNone(item['writerProcessCreation100ns']);self.assertEqual(item['archiveEntryOccurrence'],3);self.assertNotIn('secret',json.dumps(v));self.assertNotIn(name,json.dumps(v))
     def test_existing_zip_audit_dispatches_four_stage_rows_without_device_actions(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'gyro.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('gyro-motion.log',json.dumps(self.row())+'\n')
             v=audit_zip(path,{'baseEvents':[]})['commonEvidence']['gyroPowerObservationEvidence'];self.assertEqual(v['rowsObserved'],1);self.assertTrue(v['rows'][0]['evidence']['sourcePauseWithReadyEnvelopeObserved'])
 
 
     def test_gyro_domain_is_dedicated_without_broadening_other_common_member_scopes(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'isolated.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('native-lifecycle.log',json.dumps({'event':'unrelated','pid':37})+'\n');z.writestr('gyro-motion.log',json.dumps(self.row())+'\n')
@@ -29140,7 +29369,7 @@ class PowerLeafFailureTests(unittest.TestCase):
         rows=[(i+1,self.row()) for i in range(1000)];v=power_leaf_failure_evidence([('native-lifecycle.log',rows,{})],'37')
         self.assertEqual(v['rowsObserved'],1000);self.assertLessEqual(len(v['rows']),48);self.assertFalse(v['uniqueOperationsInferred']);self.assertFalse(v['rows'][0]['writerLifetimeVerified']);self.assertTrue(v['rows'][0]['currentPidMatch'])
     def test_actual_audit_both_lanes_keep_each_original_evidence_scope(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'power.zip'
             with zipfile.ZipFile(file,'w') as z:
                 z.writestr('native-lifecycle.log',json.dumps(self.row())+'\n');z.writestr('native-detail.log',json.dumps(self.row('power-broadcast-consumer-failed'))+'\n')
@@ -29242,7 +29471,7 @@ class HapticFailureAttemptTests(unittest.TestCase):
         view=read([('native-lifecycle.log',[(1,row),(2,{**row,'event':'other'})],{}),
             ('frontend-trace.log',[(1,row)],{}),('native-detail.log.1',[(1,row)],{'archiveEntryOccurrence':2})],37)
         self.assertEqual(view['rowsObserved'],2);self.assertEqual(view['rows'][1]['archiveEntryOccurrence'],2)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'logs.zip'
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('native-lifecycle.log',json.dumps(row)+'\n')
             view=audit_zip(path,{'baseEvents':[],'baseEventCount':0})['commonEvidence']['touchHapticFailureAttemptEvidence']
@@ -29290,7 +29519,7 @@ class SensorRetirementRecoveryScopeTests(unittest.TestCase):
         self.assertIs(view['reported']['unrecoveredSensorRetirementPreparationFailureObserved'],False);self.assertIs(view['reported']['unrecoveredFailureObserved'],True)
         self.assertFalse(view['currentFileHealthProven'] or view['oldLostRowRestored'] or view['epochIsOperationCount'])
     def test_zip_projection_is_bounded_and_retains_original(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'sensor-rearm.zip';value=self.receipt();value['stats']['eventAppendRecovery']['privatePayload']='secret'*50000
             original=json.dumps({'nativeLogFailureEvidence':value})
             with zipfile.ZipFile(path,'w') as z:z.writestr('log-export-availability.json',original)
@@ -29334,7 +29563,7 @@ class MsiFeedbackRecoveryScopeTests(unittest.TestCase):
         view=self.view(value);self.assertEqual(view['state'],'reported');self.assertIs(view['reported']['unrecoveredMsiFeedbackPreparationFailureObserved'],False)
         self.assertIs(view['reported']['unrecoveredFailureObserved'],True);self.assertFalse(view['currentFileHealthProven'] or view['oldLostRowRestored'] or view['msiFeedbackReofferActuallyWrittenInferred'])
     def test_controlled_zip_keeps_original_and_bounds_unknown_payload(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'msi-rearm.zip';value=self.receipt();value['stats']['eventAppendRecovery']['privatePayload']='secret'*50000;original=json.dumps({'nativeLogFailureEvidence':value})
             with zipfile.ZipFile(p,'w') as z:z.writestr('log-export-availability.json',original)
             report=audit_zip(p,{'baseEvents':[]});view=report['commonEvidence']['nativeAppendFailureEvidence']['eventAppendRecovery']
@@ -29427,7 +29656,7 @@ class SnapshotAttemptContextTests(unittest.TestCase):
     def test_unknown_payload_is_bounded_and_duplicate_receipts_supply_no_context(self):
         value=self.context(private='secret'*50000);view=self.view({'archiveAttemptContext':value});self.assertEqual(view['unprojectedFieldCount'],1)
         self.assertNotIn('secret',json.dumps(view));self.assertLess(len(json.dumps(view)),4000)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             p=Path(root)/'duplicate-context.zip';text=json.dumps({'archiveAttemptContext':self.context(),'files':[]})
             with zipfile.ZipFile(p,'w') as z:z.writestr('log-export-snapshot.json',text);z.writestr('log-export-snapshot.json',text)
             report=audit_zip(p,{'baseEvents':[]});source=report['commonEvidence']['copyObservationEvidence']['sources'][0]
@@ -29558,7 +29787,7 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
         def wire(*rows):
             return b''.join((json.dumps(row)+'\r\n').encode() for row in rows)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'attempts.zip'
             current = wire(a, dict(a, time='later'), b, conflict)
             rotation = wire(a, bad, terminal)
@@ -29613,7 +29842,7 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
             return (json.dumps(dict(event=event, phase=phase, reason='port-refresh-pending')) + '\r\n').encode()
 
         first, second = wire('hide-wait'), wire('restore-wait')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for index, raw in enumerate((first + second, first + b'{}\n' + second, second + first)):
                 path = Path(directory) / f'wait-{index}.zip'
@@ -29641,7 +29870,7 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
                         nativeRefreshWriter=dict(attempt, phase='durably-settled', settled=True))
         rows = [wait, dict(wait, phase='before-return'), dict(terminal, edge=9), terminal,
                 dict(wait, helperPending=False), dict(wait, refreshSeriesActive=True)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'game-source-refresh.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -29664,7 +29893,7 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
                 row, dict(row, reason='same-helper-terminal-receipt'), row,
                 dict(row, writerProcessCreation100ns='134401866149618552'),
                 dict(row, refreshTargetIndex=True), dict(row, refreshTargetIndex=4)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'progress.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', ''.join(json.dumps(r)+'\n' for r in rows))
@@ -29804,7 +30033,7 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
             return b''.join((json.dumps(row) + '\n').encode() for row in rows)
 
         raw_terminal = encode(terminal)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             cross = CrossArchiveForegroundHelperTerminals()
             captures = []
             policy = {'baseEvents': [event]}
@@ -30260,7 +30489,7 @@ class XinputDefaultSlotContextTests(unittest.TestCase):
         rows = [connected, disconnected, dict(connected, xinputDefaultSlotContextV1=1),
                 dict(connected, inputSlotPolicy='single-lowest-connected-slot'),
                 dict(connected, xinputDefaultSlotContextV2=True), dict(disconnected, admittedMask=1)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'xinput-context-v2.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -30282,7 +30511,7 @@ class XinputDefaultSlotContextTests(unittest.TestCase):
                    dict(packed, admittedMask=True), dict(packed, source='none'), dict(absent, connected=0),
                    dict(packed, inputSlotPolicy='hc-single-selected-source'), dict(packed, event='domain-pad-truth')]
         rows = [live, packed, absent, *invalid]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'xinput-context.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log', ''.join(json.dumps(row) + '\n' for row in rows))
@@ -30305,7 +30534,7 @@ class XinputDigitalChangeTests(unittest.TestCase):
         rows = [base, dict(base, digitalChangeMaskV1=1), dict(base, digitalChangeMaskV1=30),
                 *[dict(base, digitalChangeMaskV1=mask) for mask in (0, True, 1.0, 3, 31, 32, -1)],
                 dict(base, event='domain-pad-truth', digitalChangeMaskV1=4)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'xinput-changes.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -30339,7 +30568,7 @@ class OverlayPhysicalCacheEncodingTests(unittest.TestCase):
         no_cache = dict(event=row['event'], phase='renderer-replied')
         self.assertEqual(restore(no_cache), (no_cache, None, ()))
         payload = ''.join(json.dumps(r) + '\n' for r in (row, old, no_cache))
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'overlay-cache.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', payload)
@@ -30366,7 +30595,7 @@ class ForegroundIdleRetryEncodingTests(unittest.TestCase):
         legacy = dict(event=rows[0]['event'], **defaults)
         self.assertIsNone(project(legacy))
         wire = [(json.dumps(row) + '\r\n').encode() for row in (*rows, legacy)]
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'foreground-retry.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', b''.join(wire))
@@ -30437,7 +30666,7 @@ class Win5GuideSlotDefaultsTests(unittest.TestCase):
                               ({'embeddedMenuVerified': False}, 'conflicting-inline-fields'),
                               ({'readWindowMs': 3}, 'conflicting-inline-fields')):
             self.assertEqual(project(dict(row, **fields)), {'state': state})
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'guide-window.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('native-detail.log', json.dumps(row) + '\n')
@@ -30810,7 +31039,7 @@ class ForegroundPhaseSnapshotTests(unittest.TestCase):
         phases=self.evidence([a,b])['nonterminalPhaseEvidence'];self.assertEqual(len(phases['trackedReportedPhases']),2)
         self.assertEqual({p['event'] for p in phases['trackedReportedPhases']},{'native-foreground-isolation','msi-native-foreground-isolation'})
     def test_current_audit_exposes_the_bounded_phase_view(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'phase.zip'
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('native-lifecycle.log',json.dumps(self.snapshot())+'\n')
             view=audit_zip(path,{'baseEvents':[]})['commonEvidence']['nativeForegroundHelperEvidence']
@@ -30977,7 +31206,7 @@ class NativeControlWindowReaderTests(unittest.TestCase):
         legacy={key:value for key,value in compact.items() if key!='nativeControlFieldOrderSchema'}
         rows=(compact, legacy, {**compact,'nativeControlFieldOrderSchema':True})
         wire=b'\n'.join(json.dumps(row).encode() for row in rows)
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'signals.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 archive.writestr('native-detail.log.1',wire)
@@ -31099,7 +31328,7 @@ class NativeControlWindowReaderTests(unittest.TestCase):
         self.assertEqual(self.record(row)['current']['state'],'reported-window')
         row['allObservedControls']['drained']=True;self.assertIn('pendingTailAtExport:contradictory-drain-flag',self.record(row)['current']['fieldIssues'])
     def test_current_audit_exposes_control_evidence_without_replacing_other_views(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'control.zip'
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('native-detail.log',json.dumps(self.sample())+'\n')
             view=audit_zip(path,{'baseEvents':[]})['commonEvidence'];self.assertEqual(view['nativeControlWindowEvidence']['rowsObserved'],1)
@@ -31136,7 +31365,7 @@ class InputHostSubmitStatsEvidenceTests(unittest.TestCase):
 
         rows = [dict(event='input-host-submit-stats', ok=False, phase='release-window-close'),
                 dict(event='unrelated'), dict(event='input-host-submit-stats', ok=True, detail='{}')]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'stats.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
@@ -31292,7 +31521,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         bad = (dict(self.stage_change, bindingStageV1=None), dict(self.stage_change, active=0),
                dict(self.stage_change, bindingStageV1='binding-started'), dict(self.stage_change, schemaVersion=True))
         raw += [(json.dumps({**row, **value}) + '\r\n').encode() for value in bad]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'steam-link.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log', b''.join(raw))
@@ -31381,7 +31610,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         key = 'selectionReadCoverageV1'
         after = 'after-client-discovery'
         stage = 'selection-observation-pending'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for reported in (True, False):
                 with self.subTest(reported=reported):
                     path = Path(folder) / f'checkpoint-{reported}.zip'
@@ -31444,7 +31673,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         def raw(stage, code):
             return (json.dumps(dict(event=event, outputFailureV1=stage, hresult=code))+'\n').encode()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'output-failures.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', raw('stream-start', 0x88890004))
@@ -31468,7 +31697,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
             ('gap', {low: b'[]\n{', detail: b'{}\n'}, 'uninterpreted-physical-lines', 'no-receipts-in-parsed-rows'),
             ('found', {low: asset + b'\xff\n', detail: output}, 'uninterpreted-physical-lines', 'receipts-observed'),
         )
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for name, members, coverage, discovery in cases:
                 with self.subTest(name=name):
                     path = Path(folder) / (name + '.zip')
@@ -31512,7 +31741,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
             return (json.dumps(dict(event=event, outputFailureV1=stage, hresult=code,
                 pid=31, writerProcessCreation100ns=birth, **context))+'\n').encode()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'feedback-output.zip'
             current = raw('stream-start', 0x88890004)
             early = current + raw('stream-start', True) + raw('render-service', 0x88890004) * 7
@@ -31588,7 +31817,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         minimum = row(early)
         operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
             ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, summary = (Path(folder)/name for name in ('audio.zip', 'summary.jsonl'))
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -31650,7 +31879,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         key = 'keyFeedbackReceiptScanV1'
         native = 'native-lifecycle.log'
         audio = b'{"event":"key-feedback-sound-unavailable","file":"deck_ui_ok.wav"}\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, summary = (Path(folder) / name for name in ('mixed.zip', 'summary.jsonl'))
 
             def make_zip(data, **members):
@@ -31720,7 +31949,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         name = 'native-detail.log.1'
         field = 'keyFeedbackFailureReceiptsV1'
         member_field = 'memberCoverageV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             first, second, report = (Path(folder) / n for n in ('first.zip', 'second.zip', 'summary.jsonl'))
             for path, pid in ((first, 37), (second, 38)):
                 operation = dict(schema=1, id=f'{pid}-400-1', writerPid=pid, writerProcessCreation100ns='10',
@@ -31971,7 +32200,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
 
         baseline = b'{"event":"unrelated"}\n'
         receipt = b'{"event":"key-feedback-sound-unavailable"}\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             early, late = (Path(folder) / name for name in ('early.zip', 'late.zip'))
             with zipfile.ZipFile(early, 'w') as bundle:
                 bundle.writestr('native-detail.log', baseline)
@@ -32007,7 +32236,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         short = row('10')
         appended = row('10', assetFailureV1='read-failed')
         large = short + row('11', assetFailureV1='open-failed') + appended
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             early, late, report = (Path(folder) / name for name in ('early.zip', 'late.zip', 'comparison.json'))
 
             def archive(path, tick, birth, data):
@@ -32083,7 +32312,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         short = row + b'\n'
         medium = short + b'{}\n\xef\xbb\xbf{}\n\xff\n' + b'x' * (LINE_BYTES + 1) + b'\n'
         long = medium + row + b'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = [Path(folder) / f'{index}.zip' for index in range(4)]
 
             def pack(path, data):
@@ -32130,7 +32359,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
 
         short = b'{"event":"key-feedback-sound-unavailable"}\n'
         long = short * 2
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = [Path(folder) / f'{index}.zip' for index in range(3)]
 
             def pack(index, data):
@@ -32164,7 +32393,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         import ai_log_reader as reader
 
         line = b'{"event":"key-feedback-sound-unavailable"}\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = [Path(folder) / f'{index}.zip' for index in range(3)]
             report = Path(folder) / 'comparison.json'
             for index, path in enumerate(paths):
@@ -32221,7 +32450,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         from ai_log_reader import compare_key_feedback_archives, verify_key_feedback_comparison
 
         row = b'{"event":"key-feedback-sound-unavailable"}\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             first, second, report = (Path(folder) / name for name in ('first.zip', 'second.zip', 'report.json'))
             for path, data in ((first, row), (second, b'{}\n' + row)):
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -32252,7 +32481,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                 row('key-feedback-output-failure', outputFailureV1='render-stall', hresult=None, receiptObservedTickMsV1='401'),
                 row(receiptObservedTickMsV1='18446744073709551616'), row(receiptObservedTickMsV1=401), row(),
                 row(birth='11', receiptObservedTickMsV1='401')]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('audio.zip', 'summary.jsonl'))
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -32344,7 +32573,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         old = row()
         prefix = submission * 2 + stream
         tail = [old, submission, stream, conflict]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             short, long, report = (Path(folder) / name for name in ('early.zip', 'late.zip', 'compare.json'))
             for path, data in ((short, prefix), (long, prefix + b''.join(tail))):
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -32393,7 +32622,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
     def test_key_feedback_comparison_reports_archive_scan_error_categories(self):
         from ai_log_reader import compare_key_feedback_archives, verify_key_feedback_comparison
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             good, missing, damaged, bad_index, report = (
                 Path(folder) / name for name in ('good.zip', 'missing.zip', 'damaged.zip', 'index.zip', 'report.json'))
             damaged.write_bytes(b'not a zip')
@@ -32446,7 +32675,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         from ai_log_reader import compare_key_feedback_archives, verify_key_feedback_comparison
 
         name, volume = AiReaderTests().volume()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             bad, limited, report = (Path(folder) / n for n in ('bad.zip', 'limited.zip', 'comparison.json'))
             for path, payload in ((bad, b'not a ZIP'), (limited, volume)):
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -32476,7 +32705,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         from unittest.mock import patch
         from ai_log_reader import compare_key_feedback_archives, verify_key_feedback_comparison
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             first, duplicate, report = (Path(folder) / n for n in ('first.zip', 'duplicate.zip', 'report.json'))
             with zipfile.ZipFile(first, 'w') as bundle:
                 bundle.writestr('native-lifecycle.log', b'{}\n')
@@ -32513,7 +32742,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         from unittest.mock import patch
         from ai_log_reader import compare_key_feedback_archives, verify_key_feedback_comparison
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             first, duplicate, report = (Path(folder) / n for n in ('first.zip', 'duplicate.zip', 'report.json'))
             receipt = b'{"event":"key-feedback-sound-unavailable","file":"deck_ui_ok.wav"}\n'
             with zipfile.ZipFile(first, 'w') as bundle:
@@ -32582,7 +32811,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                     byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())
                 offset += len(raw)
             return result
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             first, second, report = (Path(folder) / name for name in ('first.zip', 'second.zip', 'report.json'))
             paths = [first, second]
             for path, pid in zip(paths, (37, 38)):
@@ -32656,7 +32885,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         member = b''.join(json.dumps(dict(event='key-feedback-sound-unavailable', pid=pid,
             writerProcessCreation100ns='10', tickMs=i)).encode() + b'\n'
             for i, pid in enumerate((37, 37, 37, 37, 37, 38)))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = [Path(folder) / f'{pid}.zip' for pid in (37, 38)]
             for path, pid in zip(paths, (37, 38)):
                 operation = dict(schema=1, id=f'{pid}-400-1', writerPid=pid, writerProcessCreation100ns='10',
@@ -32707,7 +32936,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
             return json.dumps(dict(event='key-feedback-sound-unavailable', pid=pid,
                 writerProcessCreation100ns='10')).encode() + b'\n'
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             report = Path(folder) / 'report.json'
             paths = [Path(folder) / f'{i}.zip' for i in range(3)]
             for i, (path, pid) in enumerate(zip(paths, (37, 37, 38))):
@@ -32806,7 +33035,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
     def test_key_feedback_comparison_diagnoses_order_without_accepting_it(self):
         from ai_log_reader import compare_key_feedback_archives, verify_key_feedback_comparison
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             first, second, substitute, report = (Path(folder) / name for name in
                                                   ('first.zip', 'second.zip', 'substitute.zip', 'comparison.json'))
             for path, comment in ((first, b'a'), (second, b'b'), (substitute, b'longer')):
@@ -32853,7 +33082,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         fields = dict(pid=37, writerProcessCreation100ns='10', event='key-feedback-sound-unavailable')
         missing = json.dumps(fields).encode() + b'\n'
         second = nearest_before + row(398) + row(402) + row(401, '11') + row('bad') + missing
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('audio.zip', 'comparison.json'))
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -32936,7 +33165,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         reused = exact.replace(b'"10"', b'"11"')
         unknown = b'{"event":"key-feedback-sound-unavailable","pid":37}\n'
         member = other + exact + reused + unknown
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = (Path(folder) / name for name in ('audio.zip', 'comparison.json'))
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -33072,7 +33301,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
             ('gaps-with-receipt', receipt + b'{bad}\n'),
             ('with-receipt', receipt),
         ]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = []
             for name, data in cases:
                 path = Path(folder) / (name + '.zip')
@@ -33157,7 +33386,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         output_prefix = b''.join(rows) + ''.join(json.dumps(row) + '\n' for row in (wrong_stage, other_writer)).encode()
         asset_read = dict(pid=37, writerProcessCreation100ns='10', event='key-feedback-sound-unavailable',
                           file=later_cue, assetFailureV1='read-failed')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('audio.zip', 'summary.jsonl')]
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -33256,7 +33485,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                         for i in range(16)]
         missing_asset = encode(**writer, event=asset_event, assetFailureV1='open-failed')
         read_failed = encode(**writer, event=asset_event, file='deck_ui_ok.wav', assetFailureV1='read-failed')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, report = [Path(folder) / name for name in ('audio.zip', 'summary.jsonl')]
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
@@ -33354,7 +33583,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         def raw(**changes):
             return (json.dumps({**event, **changes})+'\n').encode()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'feedback.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=31\nexportOperation='+json.dumps(operation))
@@ -33393,7 +33622,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
 
         operation = dict(schema=1, id='31-100-1', writerPid=31, writerProcessCreation100ns='100',
             ordinal='1', startedTickMs='100', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'manifest-only.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=31\nexportOperation='+json.dumps(operation))
@@ -33427,7 +33656,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                      schemaVersion=1, pid=31, writerProcessCreation100ns='100', observedAtTick=90)
         first = (json.dumps(event)+'\n').encode()
         second = (json.dumps(event, separators=(',', ':'))+'\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archives = []
             for ordinal, data in enumerate((first, first + first, second, second + first), 1):
                 path = Path(folder) / f'equal-tick-{ordinal}.zip'
@@ -33458,7 +33687,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
 
         event = dict(event='steam-game-link-state', logProjection='steam-original-target-diagnostic-v1',
                      schemaVersion=1, pid=31)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             def archive(name, birth, ordinal, start, tick):
                 path = Path(folder) / f'{name}.zip'
                 operation = dict(schema=1, id=f'31-{start}-{ordinal}', writerPid=31, writerProcessCreation100ns=birth,
@@ -33498,7 +33727,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
 
         event = dict(event='steam-game-link-state', logProjection='steam-original-target-diagnostic-v1',
                      schemaVersion=1, pid=31, writerProcessCreation100ns='100', observedAtTick=1000)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for start, relation, delta in ((999, 'after-export-start', '1'),
                     (1000, 'same-tick', '0'), (1010, 'before-export-start', '-10'), (None, None, None)):
                 path = Path(folder) / f'export-start-{start}.zip'
@@ -33567,7 +33796,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                      startupLaunchCapture=dict(clientDiscoveryOutcome='skipped-qualified-no-game'))
         key = 'startupNoGameStageRelationV1'
         coverage_key = 'startupNoGameStageCoverageV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path, compact_path = (Path(folder) / name for name in ('startup-no-game.zip', 'summary.jsonl'))
             for fields, expected in (
                     ({}, 'startup-outcome-without-qualified-binding-stage'),
@@ -33619,7 +33848,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                      startupLaunchCapture=dict(clientDiscoveryOutcome='skipped-qualified-no-game'))
         state = 'same-row-binding-stage-reports-other-stage'
         key = 'steamStartupNoGameLineCohortV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             def make_archive(name, ticks, rotation=()):
                 path = Path(folder) / (name + '.zip')
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -33692,7 +33921,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         older = raw(observedAtTick=100, phase='idle', linked=False, active=False, publicationCauseV1=1,
                     reason='waiting-unique-original-instance', bindingStageV1='selection-unavailable',
                     bindingSelectionReadCheckpointV1='before-client-discovery')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for include_tie in (False, True):
                 path = Path(folder) / f'observation-{include_tie}.zip'
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -33787,7 +34016,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         def raw(tick, **changes):
             return (json.dumps(dict(row, observedAtTick=tick, **changes)) + '\n').encode()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for has_before in (True, False):
                 path = Path(folder) / f'partition-{has_before}.zip'
                 earlier = raw(300) if has_before else b''
@@ -33843,7 +34072,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                    schemaVersion=1, pid=31, writerProcessCreation100ns='100', observedAtTick=200,
                    phase='idle', linked=False, publicationCauseV1=1, reason='waiting-unique-original-instance')
         raw = json.dumps(row).encode() + b'\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archives = []
             for ordinal, member, data in ((1, 'native-lifecycle.log', raw),
                     (2, 'native-lifecycle.log.1', b'{}\n' + raw),
@@ -33892,7 +34121,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
                 fields['originalGame']['created'] = '200'
             return (json.dumps(dict(row, observedAtTick=tick, **fields)) + '\n').encode()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archives, paths = [], []
             for ordinal, ticks in enumerate(((10, 20), (10, *range(30, 94))), 1):
                 path = Path(folder) / f'timed-{ordinal}.zip'
@@ -33966,7 +34195,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         event = dict(event='steam-game-link-state', logProjection='steam-original-target-diagnostic-v1',
                      schemaVersion=1, pid=31, writerProcessCreation100ns='100', observedAtTick=300,
                      phase='idle', linked=False, active=False, reason='waiting-unique-original-instance')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             for index, digests in enumerate((['A'*64], ['b'*64], ['c'*64, 'd'*64], ['broken'])):
                 path = Path(folder) / f'build-{index}.zip'
@@ -34064,7 +34293,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         missing_raw = (json.dumps(missing) + '\n').encode()
         missing_distinct = (json.dumps(missing, separators=(',', ':')) + '\n').encode()
         missing_other = (json.dumps(dict(missing, writerProcessCreation100ns='101')) + '\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             for ordinal, birth, raw in ((1, '100', shared + different + shared + later_stage + missing_raw * 2 + missing_distinct),
                                         (2, '100', shared + missing_raw),
@@ -34154,7 +34383,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         del stage_missing['bindingStageV1']
         fixtures = {'stage-missing': stage_missing, 'stage-invalid': dict(event, bindingStageV1='unrecognized-stage'),
                     'stage-non-refusal': dict(event, bindingStageV1='selection-unavailable')}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             archives, paths = [], []
             for state in ('clean', 'unparsed', 'no-writer', *fixtures):
                 path = Path(folder) / f'{state}.zip'
@@ -34205,7 +34434,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
         def raw(slot, **changes):
             return (json.dumps({**event, 'bindingStageReportSlotV1': slot, **changes})+'\n').encode()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'repeated-slots.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=31\nexportOperation='+json.dumps(operation))
@@ -34243,7 +34472,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
             return (json.dumps({**event, **changes})+'\n').encode()
 
         maximum = '18446744073709551615'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'controls.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=31\nexportOperation='+json.dumps(operation))
@@ -34282,7 +34511,7 @@ class SteamGameLinkPublicationTests(unittest.TestCase):
             return (json.dumps({**event, **self.stage_change, **changes})+'\n').encode()
 
         repeated = raw(previousBindingStageV1=previous[0], bindingStageReportSlotV1=16)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'transitions.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=31\nexportOperation='+json.dumps(operation))
@@ -34330,7 +34559,7 @@ class SummonSelectionLaneTests(unittest.TestCase):
                 dict(compact, summonSelectionDefaultsV1=True), dict(compact, lightTicketSerial=0),
                 dict(inline, nativeBorrowExemptionRequested=0), dict(inline, session=False)]
         raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'summon.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
@@ -34359,7 +34588,7 @@ class PreTargetHideLaneTests(unittest.TestCase):
                    dict(base, phase='future'),
                    dict(base, event='other', kind=event, phase='refused-pre-target')]
         raw = [(json.dumps(row) + '\r\n').encode() for row in records]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'pre-target.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
@@ -34385,7 +34614,7 @@ class ConnectionTruthLogRecoveryTests(unittest.TestCase):
         rows = [normal, other_birth, {**normal, 'leftTrigger': 90}, self.row(), legacy,
                 {**normal, 'guide': True, 'buttonMask': 1024}, {**normal, 'connectedMask': True}, normal,
                 {**normal, 'writerProcessCreation100ns': None}, normal]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'selection.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, items in (('native-lifecycle.log', rows), ('native-lifecycle.log.1', [normal]),
@@ -34416,7 +34645,7 @@ class ConnectionTruthLogRecoveryTests(unittest.TestCase):
         rows = [normal, encoded, conflict, legacy, {**encoded, 'buttonMask': 0},
                 {**normal, 'connectedMask': True}, {**encoded, 'connectionTruthScopeV1': 1.0}]
         raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'connection.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log.1', b'bad\n' + b''.join(raw))
@@ -34482,7 +34711,7 @@ class ConnectionTruthLogRecoveryTests(unittest.TestCase):
                          writerProcessCreation100ns=row['writerProcessCreation100ns'],
                          ordinal='1', startedTickMs='8', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         manifest = 'processId=37\nexportOperation=' + json.dumps(operation) + '\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'connection.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
@@ -34684,7 +34913,7 @@ class NativeControlCounterGroupTests(unittest.TestCase):
         a=self.sample();b=self.sample();b['allObservedControls']['maximum'][0]=99
         v=self.evidence([a,b]);self.assertEqual(len(v['coarseCounterGroups']['groups']),1);self.assertFalse(v['coarseCounterGroups']['fullRowEqualityProven']);self.assertEqual(next(q for q in v['fieldRangesAcrossRetainedReportedWindows'] if q['field']=='rawLtByte')['maximum'],99)
     def test_actual_zip_audit_attaches_groups_without_touching_payload(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             p=Path(folder)/'groups.zip';data=json.dumps(self.sample())+'\n'
             with zipfile.ZipFile(p,'w') as z:z.writestr('native-detail.log',data)
             v=audit_zip(p,{'baseEvents':[]})['commonEvidence']['nativeControlWindowEvidence'];self.assertEqual(v['coarseCounterGroups']['groups'][0]['rows'],1)
@@ -34818,7 +35047,7 @@ class IpcRecoveryReofferReaderTests(unittest.TestCase):
     def test_new_lane_audit_flags_only_supported_repeat_markers(self):
         rows=[self.row(r) for r in ('type-recovery-witness','repeat-type','capacity-recovery-witness','capacity-detail','unclassified-recovery-witness','unclassified-detail')]
         bad=self.row('repeat-type');bad['failureLogSelection']['recoveryEpoch']=False;rows.append(bad)
-        with tempfile.TemporaryDirectory(prefix='ymcc-ipc-reoffer-') as root:
+        with fixture_directory(prefix='ymcc-ipc-reoffer-') as root:
             path=Path(root)/'fixture.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows))+'\n')
@@ -34848,7 +35077,7 @@ class IpcRecoveryReofferReaderTests(unittest.TestCase):
 
         names = ('native-detail.log', 'native-detail.log.previous', 'native-detail.2.log', 'native-detail.2.log')
         payload = b'{partial\r\n' + b''.join(map(wire, (*qualified, *detail, *invalid)))
-        with tempfile.TemporaryDirectory(prefix='ymcc-ipc-witness-lanes-') as root:
+        with fixture_directory(prefix='ymcc-ipc-witness-lanes-') as root:
             path = Path(root) / 'ipc-witnesses.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
@@ -35019,7 +35248,7 @@ class CompactQualityErrorViewTests(unittest.TestCase):
         self.assertFalse(value['serializedReportContainsEncodedBoundaryIndex'])
     def test_full_audit_default_uses_bounded_quality_and_preserves_duplicate_member_scopes(self):
         import warnings
-        with tempfile.TemporaryDirectory(prefix='ymcc-compact-quality-') as root:
+        with fixture_directory(prefix='ymcc-compact-quality-') as root:
             path=Path(root)/'fixture.zip'
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore',UserWarning)
@@ -35206,7 +35435,7 @@ class CriticalDiagnosticQueueReaderTests(unittest.TestCase):
         result=self.view(data=data);self.assertEqual(result['state'],'reported');self.assertEqual(result['implementationLine'],2);self.assertEqual(result['manifestSha256'],hashlib.sha256(data).hexdigest())
         self.assertEqual(self.view(data=b' virtualControllerImplementation={}\n')['state'],'missing-implementation-field')
     def test_audit_selects_unique_manifest_and_keeps_new_summary_bounded(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'queue.zip';data=self.manifest(self.implementation());self.write_zip(path,[('YeManCC-export-manifest.txt',data),('native-lifecycle.log','{"event":"kept","pid":37}\n')]);before=path.read_bytes();report=audit_zip(path,{'baseEvents':[]})
             result=report['commonEvidence']['criticalDiagnosticQueueEvidence'];self.assertEqual(result['state'],'reported');self.assertEqual(result['archiveEntryOccurrence'],0)
             self.assertEqual(result['manifestSha256'],hashlib.sha256(data).hexdigest());self.assertEqual(path.read_bytes(),before);self.assertTrue(report['memberReadCoverageComplete'])
@@ -35214,11 +35443,11 @@ class CriticalDiagnosticQueueReaderTests(unittest.TestCase):
     def test_audit_duplicate_zip_member_and_duplicate_own_field_remain_unavailable(self):
         data=self.manifest(self.implementation());field=data.split(b'\n')[1]+b'\n'
         for entries,state in ([('YeManCC-export-manifest.txt',data)]*2,'receipt-unavailable'),([('YeManCC-export-manifest.txt',data+field)],'ambiguous-implementation-field'):
-            with self.subTest(state=state),tempfile.TemporaryDirectory() as folder:
+            with self.subTest(state=state),fixture_directory() as folder:
                 path=Path(folder)/'queue.zip';self.write_zip(path,entries);result=audit_zip(path,{'baseEvents':[]})['commonEvidence']['criticalDiagnosticQueueEvidence'];self.assertEqual(result['state'],state);self.assertEqual(result['reported'],{})
     def test_unrelated_ambiguous_manifest_fields_do_not_replace_own_queue_identity(self):
         data=self.manifest(self.implementation())+b'processId=38\n'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'queue.zip';self.write_zip(path,[('YeManCC-export-manifest.txt',data)]);report=audit_zip(path,{'baseEvents':[]});result=report['commonEvidence']['criticalDiagnosticQueueEvidence']
             self.assertIsNone(report['manifest']['processId']);self.assertEqual(result['state'],'reported');self.assertIsNone(result['currentPidMatch']);self.assertEqual(result['reportedPid'],'37')
 
@@ -35428,7 +35657,7 @@ class DeckySidecarFailureTests(unittest.TestCase):
         self.assertNotIn('secret',json.dumps(self.view(value)))
 
     def test_actual_audit_common_evidence_and_ambiguous_receipt(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'sidecar.zip'
             with zipfile.ZipFile(file,'w') as archive:archive.writestr('log-export-availability.json',json.dumps({'deckyLogFailureEvidence':self.receipt()}))
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['deckyLogFailureEvidence']
@@ -35830,7 +36059,7 @@ class ArchiveAttemptTimingTests(unittest.TestCase):
         value=self.receipt();value.update(attemptsObserved=0,attempts=[])
         self.assertEqual(self.view(value)['state'],'reported-completed-steps');self.assertEqual(self.view(value)['attempts'],[])
     def test_actual_audit_snapshot_and_terminal_each_keep_their_own_view(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'timing.zip';receipt=self.receipt()
             with zipfile.ZipFile(file,'w') as archive:
                 archive.writestr('log-export-snapshot.json',json.dumps({'files':[],'archiveAttemptTiming':receipt}))
@@ -36016,7 +36245,7 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
             completedTickMs='1030', evidenceBuildFailures=0,
             elapsedMs=dict(flush=0, steamDiscovery=0, cachedStateAndFileDiscovery=0,
                            windowsSystemPowerReport=20, remainingStateAndManifest=10)))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'fixture.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('log-export-availability.json', json.dumps(availability))
@@ -36062,7 +36291,7 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
             completedTickMs='1030', evidenceBuildFailures=0, elapsedMs=phases), windowsSleepScheduling=dict(
                 schema=1, scope='export-wall-intervals;may-overlap', mode='inline-launch-fallback',
                 reportAdapterMs=15, remainingStateMs=5, overlapMs=0, joinMs=0))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for i, (terminal_phases, state) in enumerate((
                     (phases, 'compared-with-terminal-wall'),
                     (dict(phases, windowsReportAndRemainingState=21), 'conflicting-evidence'))):
@@ -36106,7 +36335,7 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
                 completedTickMs='1030', evidenceBuildFailures=0,
                 elapsedMs=dict(flush=0, steamDiscovery=0, cachedStateAndFileDiscovery=0,
                                windowsSystemPowerReport=20, remainingStateAndManifest=10)))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             root = Path(folder)
             first, last = root / 'first.zip', root / 'last.zip'
             with zipfile.ZipFile(first, 'w') as bundle:
@@ -36176,7 +36405,7 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         index = CrossArchiveExportTerminals()
         final_name = 'YeManCC-logs-20261116-191115-37-1000-1.zip'
         operation = self.operation()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             def make(name, terminal=False):
                 path = Path(folder) / name
                 with zipfile.ZipFile(path, 'w') as bundle:
@@ -36216,7 +36445,7 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         prefix = b'\xef\xbb\xbf{}\r\n\n'
         line = json.dumps(self.terminal(exportElapsedMs=50)).encode('utf-8') + b'\r\n'
         rotation = 'native-lifecycle.1.log'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             def make(name, availability=False, member=None, damaged=False):
                 path = Path(folder) / (name + '.zip')
                 with zipfile.ZipFile(path, 'w') as z:
@@ -36279,7 +36508,7 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         if availability is None:
             availability = {'exportOperation': self.operation()}
         documents = {'log-export-availability.json': availability, 'log-export-snapshot.json': snapshot}
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'checkpoint.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for name, document in documents.items():
@@ -36591,7 +36820,7 @@ class CrossArchiveNativeLowPrefixTests(unittest.TestCase):
         alias = line(dict({k: v for k, v in sample.items() if k != 'event'}, eventName=event))
         appended = [early, alias, late, conflict, invalid] + [early] * 6
         tail = line(sample)[:-2]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, payload in enumerate((prefix, prefix + b''.join(appended) + tail)):
                 path = Path(directory) / f'{i}.zip'
@@ -36649,7 +36878,7 @@ class CrossArchiveNativeLowPrefixTests(unittest.TestCase):
         alias = line(dict(sample, event='other'))
         detail = line(sample)
         suffix = resident + legacy + invalid + alias + detail
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, payload in enumerate((prefix, prefix + suffix + detail[:-2])):
                 path = Path(directory) / f'{i}.zip'
@@ -36724,7 +36953,7 @@ class CrossArchiveNativeLowPrefixTests(unittest.TestCase):
         prefix = b'{"event":"prefix"}\n'
         row = b'{"event":"sample"}\r\n'
         middle = prefix + row * 16000
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, payload in enumerate((prefix, middle, middle + row * 60000)):
                 path = Path(directory) / f'{i}.zip'
@@ -36747,7 +36976,7 @@ class CrossArchiveNativeLowPrefixTests(unittest.TestCase):
         middle = first + b'{"event":"middle"}\n'
         row = b'{"event":"new"}\r\n'
         suffix = row + b'bad\n{"event":"partial"}'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, payload in enumerate((first, middle, middle + suffix)):
                 path = Path(directory) / f'{i}.zip'
@@ -36769,7 +36998,7 @@ class CrossArchiveNativeLowPrefixTests(unittest.TestCase):
             return {'zipPath': str(path), 'zipSha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'files': [{
                 'file': root, 'bytes': len(payload), 'nativeLowMemberSha256': hashlib.sha256(payload).hexdigest()}]}
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive_reports = []
             for tag, payload in (('a', b'a\n'), ('b', b'a\nb'), ('c', b'a\nb\nc\n'), ('d', b'x\ny\n')):
                 path = Path(directory) / (tag + '.zip')
@@ -36817,7 +37046,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
 
         name = 'frontend-trace.log'
         prefix = b'{"event":"frontend-trace","lane":"event"}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for n, payload in enumerate([prefix, *(prefix + b'\n' * i for i in range(1, 18)),
                                          prefix + b'x' * (256 * 1024 + 1)]):
@@ -36858,7 +37087,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
         detail = b'{"event":"frontend-trace","lane":"detail"}\n'
         # Vary the terminal line so none of these oversized members prefix each other.
         big = [base + b' ' * (256 * 1024 + i) + b'{}\n' for i in range(17)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for n, payload in enumerate([base, *big, big[-1] + detail]):
                 path = Path(directory) / f'{n}.zip'
@@ -36881,7 +37110,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
         name = 'frontend-trace.log'
         prefix = b'{"event":"sample"}'
         larger = prefix + b'\n{"event":"other"}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             paths = [Path(directory) / f'{i}.zip' for i in range(2)]
             for path, data in zip(paths, (prefix, larger)):
                 with zipfile.ZipFile(path, 'w') as archive:
@@ -36909,7 +37138,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
         # More than eight prefix findings force the join to use the last-line witness.
         for prefix, tail, expected_total in ((event, b'', 1), (detail * 10, b'', None),
                                               (event, detail[:-1], None)):
-            with self.subTest(prefix_lines=prefix.count(b'\n'), tail=bool(tail)), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(prefix_lines=prefix.count(b'\n'), tail=bool(tail)), fixture_directory() as directory:
                 reports = []
                 for n, payload in enumerate((prefix, prefix + event * 7000 + detail + tail)):
                     path = Path(directory) / f'{n}.zip'
@@ -36932,7 +37161,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
         name = 'frontend-trace.log'
         prefix = b'{"event":"frontend-trace","lane":"event"}\n'
         suffix = b'{"event":"frontend-trace","lane":"detail"}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             smaller, larger, copy = (Path(directory) / f'{key}.zip' for key in ('small', 'large', 'copy'))
             for path, payload in ((smaller, prefix), (larger, prefix + suffix)):
                 with zipfile.ZipFile(path, 'w') as archive:
@@ -36956,7 +37185,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
         name = 'frontend-trace.log'
         prefix = b'{"event":"frontend-trace","lane":"event"}\n'
         detail = b'{"event":"frontend-trace","lane":"detail"}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, payload in enumerate((prefix, *([prefix + detail] * 4))):
                 path = Path(directory) / f'{i}.zip'
@@ -37032,7 +37261,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
                      dict(hud, trace=dict(hud_trace, phase='\u754c' * 54)), dict(hud, writerEnvelopeSchema=1)]
         encoded = [(json.dumps(row) + '\r\n').encode() for row in fixtures]
         prefix = b'{"event":"other"}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for index, data in enumerate((prefix, prefix + b''.join(encoded))):
                 path = Path(directory) / f'{index}.zip'
@@ -37077,7 +37306,7 @@ class FrontendLowPrefixTests(unittest.TestCase):
                                    messageTruncated=False, message=message, fingerprintLaneV2=3)) + '\r\n').encode()
         wrong_file = b'{"event":"frontend-trace","where":"gamepad-admission","lane":"event","fingerprintLaneV2":4}\n'
         tail = b'{"event":"frontend-trace","lane":"detail"}'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for index, data in enumerate((prefix, prefix + compact + wrong_file + b'bad\n' + tail)):
                 path = Path(directory) / f'{index}.zip'
@@ -37130,7 +37359,7 @@ class SteamRecoveryTerminalCopyTests(unittest.TestCase):
         self.assertEqual(project(conflict), {'state': 'conflicting-inline-field'})
         self.assertEqual(project(dict(row, steamRecoveryResultCopyV1=1)), {'state': 'conflicting-inline-field'})
         payload = ''.join(json.dumps(r) + '\n' for r in (row, conflict, plain))
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'waiting-routes.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('steam-original-recovery.jsonl.1', payload)
@@ -37152,7 +37381,7 @@ class SteamRecoveryTerminalCopyTests(unittest.TestCase):
         unknown = dict(row, **{marker: True})
         missing = dict(row, routeTerminals={})
         payload = ''.join(json.dumps(r) + '\n' for r in (row, conflict, unknown, missing))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'copy.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('steam-original-recovery.jsonl.1', payload)
@@ -37220,7 +37449,7 @@ class SteamRecoveryPrefixTests(unittest.TestCase):
                    dict(dual, writerProcessCreation100ns=birth), dict(state, schema='unrelated')]
         pieces = [(json.dumps(row) + '\r\n').encode() for row in records]
         member = 'steam-original-recovery.jsonl.1'
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'recovery-writer.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt', f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
@@ -37276,7 +37505,7 @@ class SteamRecoveryPrefixTests(unittest.TestCase):
                      terminalEvidence=dict(status='healthy', diagnosticOnly=True, actionAuthority=True))
         summary = dict(event='dual-route-finished', schema='ymcc.steam-original-dual-route.v1')
         suffix = state + line(**summary, routes=[historical, other]) + line(**summary, routes=[historical, historical])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for index, data in enumerate((state, state + suffix)):
                 path = Path(directory) / f'{index}.zip'
@@ -37315,7 +37544,7 @@ class PhysicalSelectionVolumeTests(unittest.TestCase):
         alias = dict(rows[0], kind=base['event'])
         del alias['event']
         raw = [(json.dumps(row) + '\r\n').encode() for row in (*rows, alias)]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'selection-lanes.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 for member in ('native-lifecycle.log', 'nested/native-detail.log'):
@@ -37353,7 +37582,7 @@ class PhysicalSelectionVolumeTests(unittest.TestCase):
         rows = [row, dict(row, time='later'), dict(row, powerGeneration=11),
                 dict(row, writerProcessCreation100ns='134393004648269028'), dict(row, count=True)]
         raw = [(json.dumps(item) + '\r\n').encode() for item in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'selection.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr(entry, b''.join(raw))
@@ -37376,7 +37605,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
         cases = ((row, 'unique-match', 1), (row * 9, 'multiple-matches', 9),
                  (b'\r\n', 'no-match', 0), (row + b'{partial', 'coverage-incomplete', 1))
         for payload, state, count in cases:
-            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(state=state), fixture_directory() as directory:
                 path = Path(directory) / 'monitor-append-match.zip'
                 with zipfile.ZipFile(path, 'w') as archive:
                     archive.writestr('monitor-detail.log.1', b'\r\n' + payload)
@@ -37401,7 +37630,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
                  (dict(key, relayEpoch=5), 'reported', 'different-reported-stream'),
                  (None, 'sample-key-unavailable', None), (dict(key, seq=True), 'invalid-sample-key', None))
         for sample, state, relation in cases:
-            with self.subTest(sample=sample), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(sample=sample), fixture_directory() as directory:
                 path = Path(directory) / 'monitor-append-key.zip'
                 with zipfile.ZipFile(path, 'w') as archive:
                     archive.writestr('monitor-export-state.json', json.dumps(dict(schemaVersion=2, snapshot=key)))
@@ -37427,7 +37656,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
                  ([row, row], data, 'non-unique-active-copy-receipt', None),
                  ([dict(row, entry=active + '.1')], data, None, None))
         for rows, payload, state, size in cases:
-            with self.subTest(state=state, size=size), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(state=state, size=size), fixture_directory() as directory:
                 path = Path(directory) / 'monitor-copy.zip'
                 with zipfile.ZipFile(path, 'w') as archive:
                     archive.writestr(active, payload)
@@ -37447,7 +37676,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
         for receipt, expected in (({}, None), ({'preSummaryFlushOk': True}, 'reported-ok'),
                                   ({'preSummaryFlushOk': False}, 'reported-failed'),
                                   ({'preSummaryFlushOk': 0}, 'invalid')):
-            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(receipt=receipt), fixture_directory() as directory:
                 path = Path(directory) / 'monitor-flush.zip'
                 with zipfile.ZipFile(path, 'w') as archive:
                     archive.writestr('log-export-availability.json', json.dumps({'monitorDetail': receipt}))
@@ -37485,7 +37714,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
             ('coverage-incomplete', [(active, exact), (rotated, exact.replace(b'"lane": "high-frequency", ', b''))], None, 1),
             ('unique-match', [(active, exact), ('monitor-detail.1.log.2', raw(key, 'low-frequency'))], None, 1),
         )
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             for i, (state, members, corrupt, count) in enumerate(cases):
                 with self.subTest(case=i, state=state):
                     path = Path(directory) / f'link-{i}.zip'
@@ -37529,7 +37758,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
             snapshot = {**key, 'seq': seq, 'collectedAt': collected, **stream}
             return json.dumps(dict(event='monitor-data-snapshot', lane='high-frequency', snapshot=snapshot)) + '\n'
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'neighbors.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('monitor-detail.log', raw(850, 8000) + raw(851, 9000) + raw(853, 11000)
@@ -37556,7 +37785,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
         suffixes = ({}, {field: evidence}, {field: dict(evidence, wrongUnit=True)},
                     {field: dict(schemaVersion=1, omitted=True, reason='source-unreadable')})
         lines = [(json.dumps({**row, **suffix}) + '\r\n').encode() for suffix in suffixes]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'monitor.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('monitor-detail.log.1', b''.join(lines))
@@ -37586,7 +37815,7 @@ class MonitorTemperatureExportTests(unittest.TestCase):
                  (with_evidence(dict(evidence, topTimestampState='future', topSampleAgeMs=7000)), 'invalid-temperature-evidence'),
                  (with_evidence(dict(evidence, tempC=35)), 'invalid-temperature-evidence'),
                  (with_evidence({'topState': 'byte-limit'}), 'top-byte-limit'))
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             for i, (summary, expected) in enumerate(cases):
                 with self.subTest(state=expected):
                     path = Path(directory) / f'{i}.zip'
@@ -37625,7 +37854,7 @@ class TdpDetailPrefixTests(unittest.TestCase):
         padding = b' ' * (256 * 1024) + b'{}\n'
         rejected = b'{new-bad}\r'
         larger = prefix + padding + rejected + b'\n{unfinished'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, data in enumerate((prefix, larger, larger)):
                 path = Path(directory) / f'{i}.zip'
@@ -37659,7 +37888,7 @@ class TdpDetailPrefixTests(unittest.TestCase):
         suffix = (row('new', 'tdp.request') + b' ' * (256 * 1024) + row('new', 'tdp.lifecycle', pid=38) +
                   b'{broken\n' + row('later', 'tdp.request') + b'{"event":"tdp.request"}\n' +
                   row('unfinished', 'tdp.request')[:-1])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, data in enumerate((prefix, prefix + suffix)):
                 path = Path(directory) / f'{i}.zip'
@@ -37723,7 +37952,7 @@ class TdpDetailPrefixTests(unittest.TestCase):
         name = 'tdp-detail.log'
         prefix = b'{bad}\n' * 30
         appended = b'{"sample":1}\n' * 23000
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             reports = []
             for i, data in enumerate((prefix, prefix + appended, b'{}\n')):
                 path = Path(directory) / f'{i}.zip'
@@ -37767,7 +37996,7 @@ class CrossArchiveRendererReplyTests(unittest.TestCase):
                 bundle.comment = name.encode('ascii')
             return audit_zip(path, policy, cross_archive_exports=sources)
 
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             receipt = audit(folder, 'first', dict(exportOperation=first))
             archives = [receipt]
             for name, reply, relation in specs:
@@ -37970,7 +38199,7 @@ class FiniteNativeOutcomeTests(unittest.TestCase):
         self.assertEqual(view['rowsObserved'],16);self.assertEqual({q['archiveEntryOccurrence'] for q in view['observations']},{0,1})
         self.assertEqual(rows[1][1]['state'],'pending')
     def test_zip_integration_reports_pending_and_discarded_without_health_claim(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'owned-finite.zip';rows=self.cases();data=''.join(json.dumps(row)+'\n' for row in rows).encode()
             with zipfile.ZipFile(path,'w') as archive:archive.writestr('native-lifecycle.log',data)
             report=audit_zip(path,{'baseEvents':[]})
@@ -38150,7 +38379,7 @@ class TouchpadRecoveryReaderTests(unittest.TestCase):
         view=touchpad_recovery_evidence(members,12936);self.assertEqual(view['rowsObserved'],3)
         self.assertEqual([q.get('archiveEntryOccurrence') for q in view['observations'][:2]],[0,1])
     def test_zip_integration_reads_snapshot_without_overwriting_export_receipt(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'touchpad.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=12936\n')
@@ -38165,7 +38394,7 @@ class TouchpadRecoveryReaderTests(unittest.TestCase):
     def test_duplicate_and_duplicate_keys_do_not_select_snapshot_winner(self):
         import warnings
         for payloads,expected in (([json.dumps(self.sample())]*2,'ambiguous-repeated-entry'),(['{"schemaVersion":1,"schemaVersion":1}'],'parse-failed')):
-            with tempfile.TemporaryDirectory() as root:
+            with fixture_directory() as root:
                 path=Path(root)/'duplicate.zip'
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore',UserWarning)
@@ -38176,7 +38405,7 @@ class TouchpadRecoveryReaderTests(unittest.TestCase):
     def test_oversized_snapshot_keeps_original_byte_budget(self):
         from unittest.mock import patch
         import log_lane_audit as audit
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'large.zip'
             with zipfile.ZipFile(path,'w') as z:z.writestr('screen-touchpads-export-state.json',json.dumps(self.sample()))
             with patch.object(audit,'MAX_AUDIT_RECEIPT_BYTES',16):view=audit.audit_zip(path,{'baseEvents':[]})['commonEvidence']['touchpadRecoveryEvidence']['exportSnapshot']
@@ -38244,6 +38473,30 @@ class UiPresentationReaderTests(unittest.TestCase):
         self.assertEqual(terminal['last']['line'],23)
         self.assertFalse(result['screenOrInputVerified'] or result['completeLifecycleOrOperationCountProven'])
         self.assertNotIn('private',json.dumps(result))
+
+    def test_overlay_probe_export_admission_tick_keeps_late_original_bytes(self):
+        from log_lane_audit import _overlay_probe_export_raw_locations, overlay_renderer_probe_evidence
+        writer = ('37','134411627182416114')
+        def probe(i, tick, **changes):
+            return dict(dict(event='game-overlay-surface', phase='renderer-requested', pid=37,
+                             writerProcessCreation100ns=writer[1], session=i, requestedTick=tick, hresult=0), **changes)
+        data = [probe(i,i) for i in range(1,18)] + [probe(19,500), probe(20,509), probe(19,510,pid=38)]
+        data += [probe(20,509,phase='renderer-replied',replyTick=515,renderer={},currentSession=True,parse='parsed')]
+        rows = list(enumerate(data,1))
+        raw = [(json.dumps(row)+'\n').encode() for row in data]
+        name = 'native-lifecycle.log'
+        refs = _overlay_probe_export_raw_locations(b''.join(raw),rows,0,name,writer,{},500,{})
+        result = overlay_renderer_probe_evidence([(name,rows,{'archiveEntryOccurrence':0})],writer,refs,export_started_tick=500)
+        tick = result['exportWriterEvidenceV1']['exportStartRelationV1']
+        self.assertEqual(tick['keysByRelation'],{'before':17,'same-tick':1,'after':1})
+        same, late = tick['sameOrLaterExamples']
+        self.assertEqual(same['requestTickMinusExportStartMs'],0)
+        self.assertEqual(late['requestTickMinusExportStartMs'],9)
+        self.assertEqual(late['pairState'],'paired-current-renderer-object')
+        for key,index in (('request',18),('reply',20)):
+            w=late[key]['witness']
+            self.assertEqual(w['rawLineSha256'],hashlib.sha256(raw[index]).hexdigest())
+            self.assertEqual(w['byteOffset'],sum(map(len,raw[:index])))
 
     def test_overlay_session_limits_keys_without_dropping_known_phase_counts(self):
         from log_lane_audit import overlay_surface_session_evidence
@@ -38320,7 +38573,7 @@ class UiPresentationReaderTests(unittest.TestCase):
         self.assertFalse(result['absenceProvesNoCrash']);self.assertFalse(result['currentUiOrInputHealthProven'])
 
     def test_zip_integration_registration_is_not_exit_and_raw_preserved(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'ui.zip';surface=json.dumps(self.surface()).encode()+b'\n';handler=json.dumps(self.handler()).encode()+b'\n'
             AuditTests.receipt_selection_write(path,[('native-lifecycle.log',surface),('webview-failures.log',handler)])
             report=audit_zip(path,{'baseEvents':[]});self.assertIn('uiPresentationEvidence',report['commonEvidence'])
@@ -38341,7 +38594,7 @@ class UiPresentationReaderTests(unittest.TestCase):
             self.assertIsNone(value['reportedSignal'])
 
     def test_duplicate_json_and_member_occurrences_use_existing_parser_rules(self):
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path=Path(root)/'duplicates.zip';valid=json.dumps(self.handler()).encode()+b'\n';bad=b'{"event":"browser-process-exited-handler","registered":true,"registered":false,"hresult":0}\n'
             with zipfile.ZipFile(path,'x') as archive:
                 archive.writestr('webview-failures.log',valid+bad)
@@ -38363,7 +38616,7 @@ class RtssConfigExportTests(unittest.TestCase):
                      evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
                      discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
                      activeProcessMatchChecked=False, files=[first, second])
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'rtss.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr(name, json.dumps(value))
@@ -38437,7 +38690,7 @@ class CrashModuleMirrorTests(unittest.TestCase):
         from log_lane_audit import native_lane_coverage_cohort
         payload = b'{"event":"webview-crash-module","module":"fixture.dll"}'
         lf, crlf = payload + b'\n', payload + b'\r\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             first, second = (Path(directory) / name for name in ('first.zip', 'second.zip'))
             with zipfile.ZipFile(first, 'w') as archive:
                 archive.writestr('native-lifecycle.log', lf + lf + crlf)
@@ -38458,7 +38711,7 @@ class CrashModuleMirrorTests(unittest.TestCase):
         def marked(row, ordinal, **changes):
             return dict(row, crashModuleObservationV1=ordinal, **changes)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'crash.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 members = {'webview-failures.log': [marked(web, 1), marked(web, 2), marked(web, 3),
@@ -38512,7 +38765,7 @@ class WebViewPostShowNudgeReaderTests(unittest.TestCase):
         first = (json.dumps(self.row(firstMainReveal=True)) + '\n').encode()
         normal = (json.dumps(self.row(firstMainReveal=False, extra='private-path')) + '\n').encode()
         failure = b'{"event":"process-failed","kind":"browser"}\n'
-        with tempfile.TemporaryDirectory() as root:
+        with fixture_directory() as root:
             path = Path(root) / 'nudge.zip'
             AuditTests.receipt_selection_write(path, [('YeManCC-export-manifest.txt', manifest),
                 ('webview-failures.log', failure + first), ('webview-failures.log', b'\n' + normal),
@@ -38537,7 +38790,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         row = dict(event='input-host-switch-verification', stage='final', resultScope='local-switch-verification',
                    outcome='success', finalReason='local-success', pid=89, writerProcessCreation100ns='100',
                    powerGeneration=3, requestId=2)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             for i in (1, 2, 3, 4, 5):
                 path = Path(folder) / f'switch-copy-{i}.zip'
@@ -38619,7 +38872,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         rejection = dict(event='virtual-start-protection', action='rejected', pid=89, requestId=7,
                          powerGeneration=3, time='2026-12-03T16:36:30.606')
         ordinary = dict(event='other', pid=89, writerProcessCreation100ns='100')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for attributed in (True, False):
                 with self.subTest(attributed=attributed):
                     path = Path(folder) / f'rejection-{attributed}.zip'
@@ -38653,7 +38906,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
                          ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         row = dict(event='virtual-start-protection', action='verification-pending', pid=89, requestId=7,
                    powerGeneration=3, writerProcessCreation100ns='100', candidateOutcome='success', verificationPending=True)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'pending.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -38683,7 +38936,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         row = dict(event='input-host-switch-verification', stage='final', resultScope='local-switch-verification',
                    pid=89, writerProcessCreation100ns='100', requestId=7, powerGeneration=None, elapsedMs=30000,
                    outcome='failure', finalReason='original-admission-deadline-expired')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'deadline.zip'
             first_line = (json.dumps(row) + '\r\n').encode()
             prefix = b'{}\n'
@@ -38755,7 +39008,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
                    finalReason='other-success')
         rows = (row, dict(row, requestId=8, powerGeneration=0), dict(row, requestId='8', powerGeneration=False),
                 dict(row, requestId=8, pid=90), dict(row, stage='inspection'))
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'unkeyed.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -38796,7 +39049,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
             (manifest, clean, [], 0, 0, 0),
         )
         field = 'virtualSwitchRequestCoverageV1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             for i, (manifest_text, native_text, gaps, bad, non_objects, tails) in enumerate(cases):
                 with self.subTest(gaps=gaps):
                     path = Path(folder) / f'switch-coverage-{i}.zip'
@@ -38870,7 +39123,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
                 dict(final, writerProcessCreation100ns='101'), dict(final, requestId=True),
                 dict(inspection, requestId=5), dict(final, requestId=6), dict(final, requestId=6, outcome='success'),
                 dict(inspection, requestId=5, outcome='success')]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'switch.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -39026,7 +39279,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         prefix = b'\xef\xbb\xbf{}\r\n'
         raw = json.dumps(row).encode('ascii') + b'\r\n'
         name = 'native-lifecycle.log.1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'switch-bytes.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -39111,7 +39364,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
                 dict(row, cleanupEvidence=dict(check, checks={'settled': False, 'pipe': None},
                                                blockers=['settled'], unknown=['pipe'])),
                 dict(row, persona='elite', cleanupEvidence=check), dict(row, outcome='unknown', cleanupEvidence=check)]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'cleanup.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -39252,7 +39505,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         rows.extend((dict(cold, pid=90), dict(cold, writerProcessCreation100ns=None),
                      dict(cold, stage={'future': True})))
         raw = [(json.dumps(row) + '\n').encode() for row in rows]
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'cold-return.zip'
             with zipfile.ZipFile(path, 'w') as bundle, warnings.catch_warnings():
                 warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
@@ -39399,7 +39652,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         first = line() * 129 + line(writerProcessCreation100ns=None)
         middle = line(stage=complete, requestId=3)
         tail = line(stage=complete) + middle + line(stage=complete) * 127 + line(stage=complete, pid=None)
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'saturated.zip'
             with zipfile.ZipFile(path, 'w') as bundle, warnings.catch_warnings():
                 warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
@@ -39455,7 +39708,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         repeated = raw(requestId=0)
         distinct = [raw(requestId=i) for i in range(1, 129)]
         name = 'native-lifecycle.log.1'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths = [Path(folder) / name for name in ('left.zip', 'right.zip')]
             with zipfile.ZipFile(paths[0], 'w') as bundle, warnings.catch_warnings():
                 warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
@@ -39497,7 +39750,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         row = dict(event='input-host-cold-return', stage='execution-deferred', pid=89,
                    writerProcessCreation100ns='100')
         raw = (json.dumps(row) + '\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             for i, payload in enumerate((None, b'{}\n', raw + b'not-json\n', raw)):
                 path = Path(folder) / f'coverage-{i}.zip'
@@ -39548,7 +39801,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         raw = [(json.dumps(row) + '\n').encode() for row in rows]
         operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
                          ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'target-gate.zip'
             name = 'native-lifecycle.log.1'
             with zipfile.ZipFile(path, 'w') as bundle, warnings.catch_warnings():
@@ -39661,7 +39914,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         raw = [(json.dumps(row) + '\n').encode() for row in rows]
         operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
                          ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'target-scan.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -39741,7 +39994,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         raw = [(json.dumps(row) + '\n').encode() for row in rows]
         operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
                          ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder) / 'blocker-overlap.zip'
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -39810,7 +40063,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         row = dict(owner, event='input-host-cold-return', stage=stage)
         operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
                          ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             cases = (([owner, dict(row, writerProcessCreation100ns='101')], True, False),
                      ([owner], True, False),
@@ -39861,7 +40114,7 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         row = dict(event='input-host-cold-return', stage='execution-complete', pid=89,
                    writerProcessCreation100ns='100', powerGeneration=3, requestId=2)
         raw = (json.dumps(row) + '\r\n').encode()
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             paths, archives = [], []
             for i, pid in enumerate((89, 90, 91), 1):
                 path = Path(folder) / f'cold-{i}.zip'
@@ -39971,7 +40224,7 @@ class OverlayRendererProbeReaderTests(unittest.TestCase):
         self.assertEqual(view['keysByState'],{'request-only':4096});self.assertEqual(len(view['examples']),16)
 
     def test_real_zip_uses_both_native_carriers(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive=Path(directory)/'overlay.zip'
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('native-lifecycle.log',json.dumps(self.row('renderer-requested'))+'\n')
@@ -39987,7 +40240,7 @@ class OverlayRendererProbeReaderTests(unittest.TestCase):
         request = self.row('renderer-requested')
         foreign = self.reply(writerProcessCreation100ns='9007199254740994')
         unpaired = self.reply(requestedTick=None)
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive = Path(directory) / 'overlay.zip'
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -40013,7 +40266,7 @@ class OverlayRendererProbeReaderTests(unittest.TestCase):
         request = json.dumps(self.row('renderer-requested')).encode() + b'\r\n'
         reply = json.dumps(self.reply()).encode()
         prefix = b'{}\n'
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             archive = Path(directory) / 'overlay.zip'
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
@@ -40127,7 +40380,7 @@ class LifecycleFiniteOutcomeReaderTests(unittest.TestCase):
         import tempfile,zipfile
         from pathlib import Path
         payload=('\n'.join(json.dumps(row) for row in self.rows())+'\n').encode()
-        with tempfile.TemporaryDirectory() as tmp:
+        with fixture_directory() as tmp:
             p=Path(tmp)/'owned.zip'
             with zipfile.ZipFile(p,'x') as z:z.writestr('native-lifecycle.log',payload)
             result=m.audit_zip(p,{'baseEvents':list(m.FINITE_NATIVE_EVENTS)})
@@ -40155,7 +40408,7 @@ class CalibrationRestoreEvidenceTests(unittest.TestCase):
             self.assertEqual(calibration_restore_lane_state(bad), 'unverified-marker')
         self.assertEqual(calibration_restore_lane_state(dict(valid, deviceId='\u00e9'*256)),
                          'reported-resident-fusion-wait')
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'wait.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.log', 'native-detail.log'):
@@ -40182,7 +40435,7 @@ class CalibrationRestoreEvidenceTests(unittest.TestCase):
         rows = [wait, first, capture_owner, sample, contradictory, self.row(), source, restored,
                 {'kind': event}, dict(wait, restoreContext=None)]
         physical = [json.dumps(row).encode() + b'\r\n' for row in rows]
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'calibration.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.log.1', 'native-detail.2.log', 'nested/native-detail.log'):
@@ -40241,7 +40494,7 @@ class CalibrationRestoreEvidenceTests(unittest.TestCase):
         context = {'schema': 1, 'sourceScope': 'capture-owner-observation', 'bindingGeneration': '2',
                    'choiceGeneration': None, 'sessionStartSteadyTicks': '300', 'recheckReason': 'first-recipe'}
         reported = self.row(restoreContext=context)
-        with tempfile.TemporaryDirectory() as temp:
+        with fixture_directory() as temp:
             path = Path(temp) / 'restore.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-lifecycle.log.1', json.dumps(reported) + '\n')
@@ -40302,7 +40555,7 @@ class CalibrationRestoreEvidenceTests(unittest.TestCase):
         from pathlib import Path
         import log_lane_audit as m
         payload=(json.dumps(self.row())+'\n').encode()
-        with tempfile.TemporaryDirectory() as tmp:
+        with fixture_directory() as tmp:
             p=Path(tmp)/'owned.zip'
             with zipfile.ZipFile(p,'x') as z:z.writestr('native-lifecycle.log',payload)
             report=m.audit_zip(p,{'baseEvents':[]});self.assertEqual(report['commonEvidence']['calibrationRestoreEvidence']['rowsObserved'],1)
@@ -40379,7 +40632,7 @@ class FanHostDiagnosticInstanceTests(unittest.TestCase):
         for key,bad in (('schemaVersion',True),('writerPid',True),('writerProcessCreation100ns',134394066260992255),('evidenceScope','future')):
             availability=self.availability();availability['runningNativeBuild'][key]=bad;self.assertEqual(self.view([self.row()],availability)['instances'][0]['parentReferenceState'],'native-reference-unavailable')
     def test_actual_audit_keeps_old_pid_filter_and_new_reported_parent_view_separate(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'host.zip'
             with zipfile.ZipFile(path,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt','processId=7012\n');z.writestr('log-export-availability.json',json.dumps(self.availability()));z.writestr('fan-host-fault.log',json.dumps(self.row())+'\n')
@@ -40387,7 +40640,7 @@ class FanHostDiagnosticInstanceTests(unittest.TestCase):
             with zipfile.ZipFile(path,'a') as z:z.writestr('log-export-availability.json','{}')
             view=audit_zip(path,{'baseEvents':[]})['commonEvidence']['fanHostDiagnosticInstances']['files'][0]['evidence'];self.assertEqual(view['nativeReference']['state'],'availability-unselected')
     def test_member_budget_and_rotations_remain_independent_not_deduplicated(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path=Path(folder)/'many-host.zip'
             with zipfile.ZipFile(path,'w') as z:
                 for i in range(10):z.writestr('yeman-fan-host-runtime.'+str(i+1)+'.log',json.dumps(self.row())+'\n')
@@ -40395,6 +40648,63 @@ class FanHostDiagnosticInstanceTests(unittest.TestCase):
 
 
 class FanHostOutcomeEvidenceTests(unittest.TestCase):
+    def test_initialization_branch_joins_only_prior_unique_start_in_fault_member(self):
+        def row(event, number, **details):
+            instance = f'{number:032x}'
+            return dict(schemaVersion=2, diagnosticSchemaVersion=1, eventName=event,
+                        processId=25, hostInstanceId=instance, runId=f'fan-host:25:{instance}', details=details)
+
+        mvid = 'a' * 32
+        start = lambda n: row('host.instance-started', n, loadedHostMvidGuidBytesHexV1=mvid)
+        def failure(n, **details):
+            return row('hc.initialization.failure', n, stage='validation', **details)
+
+        records = [start(1), failure(1, formalSessionAclFailure='directory-not-private'),
+                   failure(2), start(3), failure(3, formalSessionAclFailure=None), start(3),
+                   row('host.instance-started', 4), failure(4, formalSessionAclFailure='unrecognized'),
+                   failure(5), start(5)]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('fan-host-fault.log', '\n'.join(map(json.dumps, records)) + '\n')
+                z.writestr('yeman-fan-host-runtime.log', json.dumps(start(2)) + '\n')
+            files = audit_zip(path, {'baseEvents': []})['commonEvidence']['fanHostOutcomeEvidence']['files']
+        views = {f['file']: f.get('initializationFailureV1') for f in files}
+        self.assertIsNone(views['yeman-fan-host-runtime.log'])
+        result = views['fan-host-fault.log']
+        self.assertEqual(result['aclBranchStates'], {'directory-not-private': 1, 'null': 1,
+                                                    'not-reported': 2, 'unqualified-branch': 1})
+        matches = result['lastWitnesses']
+        self.assertEqual([item['loadedIdentityState'] for item in matches], [
+            'reported-prior-loaded-mvid', 'no-same-member-start', 'ambiguous-start', 'no-start-mvid', 'no-prior-start'])
+        self.assertEqual(matches[0], dict(line=2, startLine=1, aclBranchState='directory-not-private',
+                                          loadedIdentityState='reported-prior-loaded-mvid', loadedHostMvidGuidBytesHexV1=mvid))
+        self.assertEqual(result['aclBranchByLoadedIdentityV1']['byReportedPriorMvid'],
+                         {mvid: {'directory-not-private': 1}})
+        self.assertEqual(result['aclBranchByLoadedIdentityV1']['withoutRetainedMvidByState'], {
+            'no-same-member-start': {'not-reported': 1}, 'ambiguous-start': {'null': 1},
+            'no-start-mvid': {'unqualified-branch': 1}, 'no-prior-start': {'not-reported': 1}})
+
+    def test_initialization_branch_joint_counts_keep_mixed_builds_and_bound_overflow(self):
+        from log_lane_audit import fan_initialization_failure_evidence
+        def rows_for(n, branch):
+            mvid = f'{n:032x}'
+            writer = dict(schemaVersion=2, diagnosticSchemaVersion=1, processId=25,
+                          hostInstanceId=mvid, runId=f'fan-host:25:{mvid}')
+            return [dict(writer, eventName='host.instance-started', details={'loadedHostMvidGuidBytesHexV1': mvid}),
+                    dict(writer, eventName='hc.initialization.failure',
+                         details={'stage': 'validation', 'formalSessionAclFailure': branch})]
+        records = [row for n in range(1, 19) for row in rows_for(n, 'token-not-visible' if n == 1 else 'file-not-private')]
+        records.append(dict(records[1], details={'stage': 'validation', 'formalSessionAclFailure': None}))
+        result = fan_initialization_failure_evidence(enumerate(records, 1))
+        joint = result['aclBranchByLoadedIdentityV1']
+        self.assertEqual(result['rows'], 19)
+        self.assertEqual(result['witnessesOmitted'], 11)
+        self.assertEqual(len(joint['byReportedPriorMvid']), joint['distinctMvidBudget'])
+        self.assertEqual(joint['byReportedPriorMvid'][f'{1:032x}'], {'token-not-visible': 1, 'null': 1})
+        self.assertEqual(joint['byReportedPriorMvid'][f'{2:032x}'], {'file-not-private': 1})
+        self.assertEqual(joint['withoutRetainedMvidByState'], {'reported-mvid-beyond-budget': {'file-not-private': 2}})
+
     def test_power_scope_marker_only_applies_at_its_declared_location(self):
         from log_lane_audit import FanHostOutcomeEvidence
         cls = FanHostOutcomeEvidence
@@ -40578,7 +40888,7 @@ class FanHostOutcomeEvidenceTests(unittest.TestCase):
 
     def test_boundary_pairing_does_not_join_runtime_with_fault_ledger(self):
         event = 'oem.power-boundary'
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder)/'boundary-members.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('fan-host-fault.log', json.dumps(self.boundary_row(1, 'entered')) + '\n')
@@ -40655,7 +40965,7 @@ class FanHostOutcomeEvidenceTests(unittest.TestCase):
 
     def test_audit_keeps_lane_and_members_independent_with_real_line_numbers(self):
         row = self.row('host.exit-forced', details={'processExitProven': False})
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             path = Path(folder)/'host-outcomes.zip'
             with zipfile.ZipFile(path, 'w') as z:
                 z.writestr('fan-host-fault.log', '!\n' + json.dumps(row) + '\n')
@@ -40682,6 +40992,34 @@ class FanHostRemoteSettlementTests(unittest.TestCase):
     def view(records):
         from log_lane_audit import FanHostOutcomeEvidence
         return FanHostOutcomeEvidence(records).evidence()['events']['power.remote-resource-settlement']
+
+    def test_qualified_returns_require_same_row_and_exact_host_identity(self):
+        host = 'b' * 32
+        common = dict(purpose='FanWrite', outcome='Returned', flags=31, delivery='Acknowledged',
+                      replayAllowed=False, providerPid=10, consumerPid=20, sharedGeneration=7,
+                      scopeId='a' * 32, nativeRequest='d' * 32)
+        ledger = dict(references=0, workers=0, calls=0, sdk=0, leases=0, deliveryAttempted=True,
+                      delivery='Acknowledged', finalFlags='AllReturned')
+        def host_row(**fields):
+            return dict(self.row(**(common | fields)), processId=20, hostInstanceId=host,
+                        runId=f'fan-host:20:{host}')
+        rows = [host_row(resourceEvidence=ledger), host_row(resourceEvidenceAllReturnedV1=1),
+                host_row(resourceEvidence=ledger, delivery='Unknown'), host_row(consumerPid=21, resourceEvidence=ledger),
+                host_row(resourceEvidence=ledger | {'leases': False}),
+                host_row(resourceEvidence=ledger, resourceEvidenceAllReturnedV1=1),
+                dict(host_row(resourceEvidence=ledger), runId='wrong'),
+                host_row(scopeId='0' * 32, resourceEvidence=ledger),
+                host_row(resourceEvidence=ledger, sharedGeneration=True)]
+        view = self.view(enumerate(rows, 1))['qualifiedSoftwareReturns']
+        self.assertEqual(view['rows'], 2)
+        self.assertEqual([row['line'] for row in view['lastRetainedRows']], [1, 2])
+        self.assertEqual(view['lastRetainedRows'][0], dict(line=1, hostInstanceId=host, purpose='FanWrite',
+            providerPid=10, consumerPid=20, sharedGeneration=7, scopeId='a'*32, nativeRequest='d'*32))
+        self.assertFalse(view['preSuspendCompletionProven'])
+        self.assertFalse(view['physicalOwnershipProven'])
+        capped = self.view((i, rows[0]) for i in range(1, 51))['qualifiedSoftwareReturns']
+        self.assertEqual(capped['rows'], 50)  # Rows, not distinct operations.
+        self.assertEqual([row['line'] for row in capped['lastRetainedRows']], list(range(35, 51)))
 
     def test_returned_with_unknown_delivery_keeps_local_ledger_separate(self):
         row = self.row(purpose='FanWrite', outcome='Returned', flags=31, delivery='Unknown', replayAllowed=False,
@@ -40780,7 +41118,7 @@ class CoordinatorCommitReaderTests(unittest.TestCase):
         legacy=CoordinatorFailureReaderTests.receipt();self.assertEqual(coordinator_log_failure_evidence({'coordinatorLogFailureEvidence':legacy},{'status':'selected'},'37')['state'],'reported')
         current=CoordinatorFailureReaderTests.receipt();current['stats']['rewriteBackend']='same-directory-staged-transient';view=coordinator_log_failure_evidence({'coordinatorLogFailureEvidence':current},{'status':'selected'},'37');self.assertTrue(view['separateCommitReceiptRequired']);self.assertFalse(view['completeCommitInferred'])
         current['stats']['rewriteBackend']='future';self.assertEqual(coordinator_log_failure_evidence({'coordinatorLogFailureEvidence':current},{'status':'selected'},'37')['state'],'reported-with-issues')
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'coordinator-commit.zip'
             with zipfile.ZipFile(file,'w') as z:z.writestr('log-export-availability.json',json.dumps({'coordinatorRewriteCommitEvidence':self.receipt()}))
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['coordinatorRewriteCommitEvidence'];self.assertEqual(view['state'],'reported')
@@ -40835,7 +41173,7 @@ class CoordinatorFailureReaderTests(unittest.TestCase):
     def test_private_extras_not_projected_and_source_not_mutated(self):
         v=self.receipt();v['private']='secret'*50000;v['stats']['private']='secret'*50000;v['stats']['buckets'][0]['private']='secret'*50000;original=json.dumps(v,sort_keys=True);view=self.view(v);self.assertEqual(json.dumps(v,sort_keys=True),original);self.assertNotIn('secret',json.dumps(view))
     def test_actual_availability_audit_and_duplicate_selection(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'coordinator.zip'
             with zipfile.ZipFile(file,'w') as z:z.writestr('log-export-availability.json',json.dumps({'coordinatorLogFailureEvidence':self.receipt()}))
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['coordinatorLogFailureEvidence'];self.assertEqual(view['state'],'reported');self.assertEqual(view['buckets'][1]['stage'],'source-open-or-presence-failure')
@@ -40890,7 +41228,7 @@ class FanDetailFailureReaderTests(unittest.TestCase):
         self.assertEqual(json.dumps(value,sort_keys=True),before);self.assertNotIn('secret',json.dumps(view))
         value=self.receipt();value['stats']['buckets']*=1000;view=self.view(value);self.assertEqual(len(view['buckets']),7);self.assertEqual(view['sourceRowsNotInspected'],6993)
     def test_actual_availability_audit_and_ambiguous_selection(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'fan-detail.zip'
             with zipfile.ZipFile(file,'w') as z:z.writestr('log-export-availability.json',json.dumps({'fanDetailLogFailureEvidence':self.receipt()}))
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['fanDetailLogFailureEvidence'];self.assertEqual(view['state'],'reported');self.assertEqual(view['buckets'][5]['state'],'not-observed')
@@ -40940,7 +41278,7 @@ class FanLifecycleFailureReaderTests(unittest.TestCase):
         value=self.receipt();value['private']='secret'*50000;value['stats']['private']='secret'*50000;before=json.dumps(value,sort_keys=True);view=self.view(value)
         self.assertEqual(json.dumps(value,sort_keys=True),before);self.assertNotIn('secret',json.dumps(view));self.assertEqual(value['stats']['scope'],'current-Native-Fan-lifecycle-failure-observations')
     def test_actual_availability_zip_and_ambiguous_receipt(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with fixture_directory() as folder:
             file=Path(folder)/'fan-sidecar.zip'
             with zipfile.ZipFile(file,'w') as z:z.writestr('log-export-availability.json',json.dumps({'fanLifecycleLogFailureEvidence':self.receipt()}))
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['fanLifecycleLogFailureEvidence'];self.assertEqual(view['state'],'reported');self.assertFalse(view['writerLifetimeVerified'])
@@ -41375,7 +41713,7 @@ class MsiBackkeySkippedSnapshotTests(unittest.TestCase):
         availability = dict(exportOperation=operation)
         if snapshot is not None:
             availability[self.key] = snapshot
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path = Path(directory) / 'export.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 manifest_operation = dict(operation, writerProcessCreation100ns=birth)

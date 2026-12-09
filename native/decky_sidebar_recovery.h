@@ -179,6 +179,12 @@ public:
         }
         failed_=true;rebuildIdentityRefusedAt_=0;due_=now;
     }
+    void bindingFailed(ULONGLONG now,const std::string& reason,bool retrying){
+        // A plan rejected before binding because current identity is missing
+        // isn't proof the reconnect failed. Keep the original observation cap.
+        if(retrying&&reason=="steam-session-unconfirmed")return;
+        failed(Action::reconnect,now);
+    }
     bool awaitingRefusedRebuildLoader()const{return active_&&waiting_==Action::rebuild&&rebuildIdentityRefusedAt_!=0;}
     void noOwnedLoader(ULONGLONG now,bool transportMissing){
         if(!active_||waiting_!=Action::recycle)return;

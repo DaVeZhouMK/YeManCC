@@ -7,7 +7,7 @@ import{resolveTemplateArtifact,verifyTemplateArtifact,verifyTemplateCopy}from'./
 export const schema='ymcc.monitor-output-signals.v1';
 export async function runMonitorOutputSignals({evidenceDir}={}){
  if(!evidenceDir)throw Error('evidenceDir is required');const out=path.resolve(evidenceDir);fs.mkdirSync(out,{recursive:true});if(fs.existsSync(path.join(out,'result.json')))throw Error('FRESH_OUTPUT_EVIDENCE_REQUIRED');
- const files=[...MONITOR_TOOL_SOURCES,...productInputs,'src/bridge/monitorHudHost.ts','tools/monitor_hud_control_clock_selftest.mjs','tools/monitor_output_templates_selftest.mjs','src/components/MonitorOutputSettings.vue','docs/monitor-simple-default-preset-20261014.md',...ownInputs.map(f=>'tools/ymcc_sim/global/monitor-output-signals/'+f)],sourceHashes=pins(files);
+ const files=[...MONITOR_TOOL_SOURCES,...productInputs,'src/bridge/monitorHudHost.ts','tools/monitor_hud_control_clock_selftest.mjs','tools/fixtures/hwinfo_fixture_output.mjs','tools/monitor_output_templates_selftest.mjs','src/components/MonitorOutputSettings.vue','docs/monitor-simple-default-preset-20261014.md',...ownInputs.map(f=>'tools/ymcc_sim/global/monitor-output-signals/'+f)],sourceHashes=pins(files);
  const templateArtifact=resolveTemplateArtifact(root);
  const toolAuthority=lockMonitorToolScope(root,{templateArtifact});fs.writeFileSync(path.join(out,'tool-scope-pre.json'),JSON.stringify(toolAuthority,null,2));
  const [{getAdapters},{getExtraAdapters}]=await Promise.all([import('../adapters.mjs'),import('../extra-adapters.mjs')]);const inventory=[...getAdapters(root),...getExtraAdapters()];

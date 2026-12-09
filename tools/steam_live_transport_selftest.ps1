@@ -130,7 +130,7 @@ if($UiIdentityReceiptOnly -or $MainSharedIdentityCase -eq 'source-drain-ui'){
 }
 if($UiIdentityReceiptCase -in @('public-read-owner','public-show-owner')){
  $stateBegin=$mainSource.IndexOf('    ipc_on("steam.uiState", ',[StringComparison]::Ordinal)
- $stateEnd=$mainSource.IndexOf('    ipc_on("steam.ui.showBigPicture",',$stateBegin,[StringComparison]::Ordinal)
+ $stateEnd=$mainSource.IndexOf('    ipc_on_manual_steam("steam.ui.showBigPicture",',$stateBegin,[StringComparison]::Ordinal)
  if($stateBegin -lt 0 -or $stateEnd -le $stateBegin){throw 'Actual public UI-state consumer missing'}
  $state=$mainSource.Substring($stateBegin,$stateEnd-$stateBegin).Trim()
  if(!$state.StartsWith('ipc_on("steam.uiState", ') -or !$state.EndsWith(');')){throw 'Public UI-state wrapper changed'}

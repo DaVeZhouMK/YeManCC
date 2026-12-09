@@ -6,30 +6,85 @@ import {createRequire} from 'node:module';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readVirtualControllerSource,replaceUniqueSourceText} from '../../virtual_controller_runtime_source.mjs';
 import {extract as originalExtract} from '../legion_motion_consumer/extract_main.mjs';
-import {isolateCurrentFixtureSettingsMutex} from '../input_coordinator_lifecycle/settings_mutex_isolation.mjs';
+import {isolateCurrentFixtureSettingsMutex,privateSettingsMutexDefinitionForRuntimeRoot} from '../input_coordinator_lifecycle/settings_mutex_isolation.mjs';
 import {bindLifecycleBusDiscovery} from '../input_coordinator_lifecycle/compiler_inputs.mjs';
 
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const here=path.dirname(fileURLToPath(import.meta.url));
-export const coldSelections=Object.freeze(['original-cold-environment','typed-preio','lock-route','baseline-repro','failed-duty-successor','pending-zero-absence','supplement','off-same-root-late-target','win5-ps-cold-reopen','win5-ps-cold-reopen-absent-first','durable-write-marker','durable-read-marker','durable-write-unhide','durable-read-unhide','durable-write-helper','durable-read-helper']);
+export const coldSelections=Object.freeze(['original-cold-environment','foreground-matrix','typed-preio','lock-route','baseline-repro','failed-duty-successor','pending-zero-absence','supplement','off-same-root-late-target','win5-off-root-return-foreground','win5-ps-cold-reopen','win5-ps-cold-reopen-absent-first','durable-write-marker','durable-read-marker','durable-write-unhide','durable-read-unhide','durable-write-helper','durable-read-helper']);
 export function parseColdArguments(args){
  assert(Array.isArray(args),'named cold fixture arguments required');const o={};
  for(let i=0;i<args.length;i++){
-  const k=args[i];assert(['--out','--toolchain','--prepare-only','--case','--configuration','--shared-record'].includes(k)&&!Object.hasOwn(o,k),'unknown or duplicate cold fixture option');
-  if(k==='--prepare-only')o[k]=true;else{assert(typeof args[i+1]==='string'&&args[i+1]&&!args[i+1].startsWith('--'),'cold fixture option value required');o[k]=args[++i];}
+  const k=args[i];assert(['--out','--toolchain','--prepare-only','--retain-builds','--case','--configuration','--shared-record'].includes(k)&&!Object.hasOwn(o,k),'unknown or duplicate cold fixture option');
+  if(k==='--prepare-only'||k==='--retain-builds')o[k]=true;else{assert(typeof args[i+1]==='string'&&args[i+1]&&!args[i+1].startsWith('--'),'cold fixture option value required');o[k]=args[++i];}
  }
  assert(o['--out']&&path.isAbsolute(o['--out'])&&!/[\0\r\n]/.test(o['--out']),'absolute fresh cold output required');
  if(o['--toolchain']!==undefined)assert(path.isAbsolute(o['--toolchain'])&&!/[\0\r\n]/.test(o['--toolchain']),'absolute captured toolchain required');
  assert(o['--prepare-only']||o['--toolchain'],'actual compile/run requires captured toolchain');
+ assert(!(o['--prepare-only']&&o['--retain-builds']),'--retain-builds requires actual compilation');
  const selection=o['--case']??'original-cold-environment',configuration=o['--configuration']??'Both';
  assert(coldSelections.includes(selection),'unknown exact cold scenario');assert(['Both','Release','Checked'].includes(configuration),'unknown cold configuration');
  if(o['--shared-record']!==undefined)assert(path.isAbsolute(o['--shared-record'])&&!/[\0\r\n]/.test(o['--shared-record'])&&selection.startsWith('durable-'),'explicit owned durable record required');
  if(selection.startsWith('durable-')&&!o['--prepare-only'])assert(o['--shared-record']&&configuration!=='Both','durable execution needs one configuration and explicit shared record');
- return {out:path.resolve(o['--out']),toolchain:o['--toolchain']===undefined?undefined:path.resolve(o['--toolchain']),prepareOnly:o['--prepare-only']===true,selection,explicitSelection:o['--case']!==undefined,configuration,sharedRecord:o['--shared-record']===undefined?undefined:path.resolve(o['--shared-record'])};
+ return {out:path.resolve(o['--out']),toolchain:o['--toolchain']===undefined?undefined:path.resolve(o['--toolchain']),prepareOnly:o['--prepare-only']===true,retainBuilds:o['--retain-builds']===true,selection,explicitSelection:o['--case']!==undefined,configuration,sharedRecord:o['--shared-record']===undefined?undefined:path.resolve(o['--shared-record'])};
 }
 function plain(file){
  assert(typeof file==='string'&&path.isAbsolute(file)&&!/[\0\r\n]/.test(file),'absolute plain cold path required');
  for(let p=path.resolve(file);;p=path.dirname(p)){if(fs.existsSync(p)){assert(!fs.lstatSync(p).isSymbolicLink(),'cold reparse path rejected');assert.equal(fs.realpathSync(p).toLowerCase(),p.toLowerCase(),'cold path redirection rejected');}if(path.dirname(p)===p)break;}
+}
+export function checkedColdOutput(repo,out){
+ repo=path.resolve(repo);
+ const sourceParent=path.dirname(repo),mainline=path.dirname(sourceParent),workspace=path.dirname(mainline);
+ assert(path.basename(repo).toLowerCase()==='yemancc'&&path.basename(sourceParent).toLowerCase()==='yemancc-source'&&
+        path.basename(mainline).toLowerCase()==='mainline','canonical workspace mainline required');
+ assert(typeof out==='string'&&path.isAbsolute(out),'absolute fresh cold output required');
+ out=path.resolve(out);
+ const relative=path.relative(workspace,out),fromRepo=path.relative(repo,out);
+ const inside=rel=>rel!==''&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep);
+ assert(inside(relative)&&fromRepo&&!inside(fromRepo),'cold output must be inside the workspace and outside the source tree');
+ if(process.platform==='win32')assert(relative.split(path.sep).every(part=>
+  !/[<>:"|?*%&^!\x00-\x1f]|[ .]$/.test(part)&&!/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i.test(part)),
+  'unsupported cold output path spelling');
+ // Check the same private runtime owner as preparation, before copying any source.
+ privateSettingsMutexDefinitionForRuntimeRoot(path.join(out,'Release','private-files'));
+ plain(repo);plain(out);
+ assert(!fs.existsSync(out),'fresh cold output required');
+ return out;
+}
+// Fingerprint only the three known leaves of each completed configuration.
+// The caller owns out and has already validated all selected run/source results.
+export function retireColdBuilds(out,results,retain,receipts){
+ plain(out);
+ // Windows path stat may report dev=0 while the open handle reports the volume serial.
+ const same=(a,b,pathToHandle=false)=>(a.dev===b.dev||(pathToHandle&&process.platform==='win32'&&a.dev===0n))&&
+  a.ino===b.ino&&a.size===b.size&&
+  a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs&&b.isFile()&&b.nlink===1n;
+ const buffer=Buffer.alloc(1024*1024),files=[];
+ assert(results.length>0&&new Set(results.map(r=>r.variant)).size===results.length,'unique completed configurations required');
+ for(const result of results){
+  assert(['Release','Checked'].includes(result.variant)&&result.exit===0&&result.status==='PASS','successful cold configuration required');
+  const dir=path.join(out,result.variant);
+  for(const name of ['ColdCoordinatorFixture.exe','fixture.obj','dsu.obj']){
+   const file=path.join(dir,name);plain(file);
+   const before=fs.lstatSync(file,{bigint:true});assert(same(before,before),'exclusive build leaf required');
+   const sha=crypto.createHash('sha256'),fd=fs.openSync(file,'r');
+   try{
+    const opened=fs.fstatSync(fd,{bigint:true});
+    assert(same(before,opened,true),'build leaf identity changed');
+    let n;while((n=fs.readSync(fd,buffer,0,buffer.length,null))!==0)sha.update(buffer.subarray(0,n));
+    assert(same(opened,fs.fstatSync(fd,{bigint:true})),'build leaf changed while hashing');
+   }finally{fs.closeSync(fd);}
+   const receipt={path:file,variant:result.variant,bytes:Number(before.size),sha256:sha.digest('hex'),retired:false};
+   if(name==='ColdCoordinatorFixture.exe')assert(file===result.binary.path&&receipt.bytes===result.binary.bytes&&
+      receipt.sha256===result.binary.sha256,'exe changed after run binding');
+   files.push({file,before,receipt});
+  }
+ }
+ receipts.push(...files.map(f=>f.receipt));
+ if(!retain)for(const {file,before,receipt} of files){
+  plain(file);assert(same(before,fs.lstatSync(file,{bigint:true})),'build leaf changed before retirement');
+  fs.unlinkSync(file);receipt.retired=true;
+ }
 }
 function lexicalVariables(body,parameters,repo){
  const require=createRequire(path.resolve(repo,'../../../Testing/YMCC/Workspace/NodeTools/package.json'));
@@ -58,10 +113,11 @@ const once=(text,before,after)=>{assert.equal(text.split(before).length,2,'uniqu
 // One source preparation implementation is shared by prepare-only and real build.
 // No compiler, child process, device or installed-app call is made here.
 export async function prepareColdSources({repo,out,selection='original-cold-environment',configurations=['Release','Checked']}){
- assert(coldSelections.includes(selection),'unknown exact cold scenario');repo=path.resolve(repo);out=path.resolve(out);plain(repo);plain(out);
+ assert(coldSelections.includes(selection),'unknown exact cold scenario');repo=path.resolve(repo);out=checkedColdOutput(repo,out);
  assert(Array.isArray(configurations)&&configurations.length>0&&new Set(configurations).size===configurations.length&&configurations.every(x=>['Release','Checked'].includes(x)),'exact cold configurations required');
- const relative=path.relative(repo,out);assert(relative&&(path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))&&!fs.existsSync(out),'fresh output outside repository required');
- fs.mkdirSync(out,{recursive:true});const snapshot=path.join(out,'source'),records=[];
+ const parent=path.dirname(out);
+ fs.mkdirSync(parent,{recursive:true});checkedColdOutput(repo,out);
+ fs.mkdirSync(out);const snapshot=path.join(out,'source'),records=[];
  const save=(name,v)=>fs.writeFileSync(path.join(out,name),JSON.stringify(v,null,2)+'\n',{flag:'wx'});
  function copy(file,relative){plain(file);const st=fs.lstatSync(file);assert(!st.isSymbolicLink(),'cold source reparse rejected');if(st.isDirectory()){for(const item of fs.readdirSync(file))copy(path.join(file,item),path.join(relative,item));return;}assert(st.isFile(),'regular cold source required');const dest=path.join(snapshot,relative),bytes=fs.readFileSync(file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,bytes,{flag:'wx'});records.push({relative:relative.replaceAll('\\','/'),original:file,snapshot:dest,sha256:sha(bytes),bytes:bytes.length});}
  const copied=['native','capabilities','deps/json','deps/webview2/build/native/include','deps/webview2/build/native/x64/WebView2LoaderStatic.lib','tools/fixtures/input_coordinator_lifecycle','tools/fixtures/input_coordinator_cold_return','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_controller_motion_fixture.mjs','tools/virtual_controller_runtime_source.mjs','tools/virtual_controller_runtime_source.test.mjs','tools/input_coordinator_lifecycle_selftest.mjs','tools/input_coordinator_cold_return_selftest.mjs','tools/msi_late_hide_pending_regression.h','tools/msi_late_hide_publication_regression.h','tools/msi_late_hide_inflight_regression.h'];
@@ -102,6 +158,15 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
  const coldHeader=path.join(snapshot,'native/virtual_target_return_cold_runtime.h'),coldBytes=fs.readFileSync(coldHeader,'utf8'),coldStruct=extract(coldBytes,'ColdEnvironment','struct').code;
  if(source.includes('struct ColdEnvironment'))assert.equal(extract(inert,'ColdEnvironment','struct').code,coldStruct);
  for(const name of ['inputHostTargetReturnColdPassLocked','inputHostTargetReturnQueueColdStartup'])assert.equal(extract(inert,name).code,extract(source,name).code,'actual cold algorithm body changed');
+ if(selection==='foreground-matrix'){
+  const ui=fs.readFileSync(path.join(snapshot,'native/background_controller_ui_runtime.h'),'utf8'),fse=extract(ui,'fseActive').code;
+  const modeled=once(once(fse,'const auto now=GetTickCount64();','const auto now=fixtureMatrixClock;'),
+    'ymcc::bootmode::readPlatform()','ymcc::bootmode::platformObservation(true,true,true,fixtureMatrixFse)');
+  const adapter=path.join(snapshot,'native/background_controller_ui_runtime.fixture.h');
+  fs.writeFileSync(adapter,once(ui,fse,modeled),{flag:'wx'});
+  inert=once(inert,'#include "background_controller_ui_runtime.h"','#include "background_controller_ui_runtime.fixture.h"');
+  localLeaves.push({symbol:'fseActive',beforeSha256:sha(fse),afterSha256:sha(modeled),adapter,scope:'Only FSE platform and monotonic clock observations replaced; original cache and reader gate execute'});
+ }
  fs.writeFileSync(path.join(snapshot,'native/main.inert.cpp'),inert,{flag:'wx'});
  const baseText=fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/fixture.cpp'),'utf8'),runtimeRoots=configurations.map(name=>path.join(out,name,'private-files')),runtimeRoot=runtimeRoots[0];
  const isolation=isolateCurrentFixtureSettingsMutex(baseText,{runtimeRoot,moduleMaintenance:true});let base=isolation.text;
@@ -109,10 +174,10 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
  fs.writeFileSync(path.join(out,'base.fixture.cpp'),base,{flag:'wx'});save('SETTINGS-BOUNDARY.json',{...isolation,runtimeRoots,generatedSha256:sha(base),exactConfigurationRootsOnly:true,compilerRun:false,businessRun:false});
  for(const name of fs.readdirSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle')).filter(n=>n.endsWith('.inc')))fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle',name),path.join(out,name),fs.constants.COPYFILE_EXCL);
  for(const name of ['msi_late_hide_pending_regression.h','msi_late_hide_publication_regression.h','msi_late_hide_inflight_regression.h'])fs.copyFileSync(path.join(snapshot,'tools',name),path.join(out,name),fs.constants.COPYFILE_EXCL);
- fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_cold_return/fixture.cpp'),path.join(out,'fixture.cpp'),fs.constants.COPYFILE_EXCL);
+ for(const name of ['fixture.cpp','foreground_matrix.inc'])fs.copyFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_cold_return',name),path.join(out,name),fs.constants.COPYFILE_EXCL);
  fs.writeFileSync(path.join(out,'cold-repair-config.h'),'#pragma once\n#define COLD_REPAIR_EXPECT_EXCLUSIVE 1\n#define COLD_REPAIR_DEFAULT_CASE L"'+selection+'"\n',{flag:'wx'});
  const id=f=>{const b=fs.readFileSync(f);return{path:f,bytes:b.length,sha256:sha(b)}};
- const generated=[path.join(snapshot,'native/main.inert.cpp'),ownerFixture,...fs.readdirSync(out).filter(n=>/\.(inc|cpp|h)$/.test(n)).map(n=>path.join(out,n))].map(id);
+ const generated=[path.join(snapshot,'native/main.inert.cpp'),ownerFixture,...localLeaves.filter(leaf=>leaf.adapter).map(leaf=>leaf.adapter),...fs.readdirSync(out).filter(n=>/\.(inc|cpp|h)$/.test(n)).map(n=>path.join(out,n))].map(id);
  const toolInputs=[fileURLToPath(import.meta.url),path.join(repo,'tools/input_coordinator_cold_return_selftest.mjs'),path.join(repo,'tools/input_coordinator_lifecycle_selftest.mjs'),path.join(repo,'tools/virtual_controller_runtime_source.mjs'),path.join(repo,'tools/fixtures/legion_motion_consumer/extract_main.mjs'),path.join(repo,'tools/lib/hc_controller_motion_fixture.mjs'),path.join(repo,'tools/fixtures/input_coordinator_lifecycle/settings_mutex_isolation.mjs'),path.join(repo,'tools/fixtures/input_coordinator_lifecycle/compiler_inputs.mjs'),path.join(repo,'tools/ymcc_sim/global/controller-coordinator-pipe/r3-terminal26-runtime-layout.mjs')].map(id);
  const plan={schemaVersion:1,status:'PREPARED_NOT_COMPILED',sourceToolPolicy:'CURRENT_CANONICAL_SOURCE_BOUND_PREPARATION_V2',selection,configurations,runtimeRoots,defaultOriginalGroupUnchanged:true,compilerRun:false,businessRun:false,fullTUPrepared:true,sourceRepo:repo,output:out,sourceInputs:primary,toolInputs,parserInputs:lexical.parserInputs,generated,records,localLeaves,ownerObservations:observations,ownerAdapter:{original:ownerFile,originalSha256:sha(ownerBefore),generated:ownerFixture,generatedSha256:sha(owner),lockPolicyChanged:false,terminalPort:'Existing test-only helper exit/query observations; no real helper Job or SDK'},coldEnvironment:{path:coldHeader,sha256:sha(coldBytes),bodySha256:sha(coldStruct),bodyUnchanged:true},compilerHeaderBindings:prepared.compilerHeaderBindings,fixtureArguments:[runtimeRoot,'ABS_FRESH_RESULT_JSON',...(selection==='original-cold-environment'?[]:[selection])],scope:'Original cold algorithms with controlled OS/helper input endpoints only; no Start/Host/helper Job/device/Steam claim',wholeProductMainExecuted:false,fullToolClosure:false,currentPrimaryAccepted:false};
  save('PREPARE.json',plan);save('NEXT-COMPILE-INPUTS.json',{entry:path.join(out,'fixture.cpp'),supportSource:path.join(snapshot,'native/dsu_server.cpp'),includeDirectories:[out,path.join(snapshot,'native'),path.join(snapshot,'deps/json'),path.join(snapshot,'deps/webview2/build/native/include')],staticLibrary:path.join(snapshot,'deps/webview2/build/native/x64/WebView2LoaderStatic.lib'),fixtureArguments:plan.fixtureArguments,compilerRun:false,businessRun:false});

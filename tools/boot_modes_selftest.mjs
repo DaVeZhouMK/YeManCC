@@ -4,7 +4,35 @@ import path from 'node:path';
 import vm from 'node:vm';
 import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {runtimeBundle as buildRuntimeBundle,outputDirectory,fingerprints} from './boot_modes_fixture/harness.mjs';
+import {runtimeBundle as buildRuntimeBundle,outputDirectory,bootFixtureChildEnvironment,fingerprints,reserveBootFixtureReport,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+const receiptOnly=process.argv.includes('--runtime-receipt-only');
+const deferredMouseStdout=process.argv.includes('--deferred-mouse-stdout-only');
+const deferredMouseCases=[
+ 'deferred mouse resumes from public Ready',
+ 'deferred mouse resumes from public Ready while old provider read is held',
+ 'deferred mouse resumes from public Ready after the old backend write settles',
+ 'deferred mouse retires a held backend attempt on same-scope Ready republication',
+ 'terminal deferred mouse failure preserves requested input and unknown applied snapshot across reopen, releases listeners and never retries on late events',
+ ...['generation','current-mode','current-persona'].map(fence=>`deferred mouse reconnect rejects stale ${fence} before any native mutation`),
+];
+if(deferredMouseStdout)assert.deepEqual(process.argv.slice(2),['--deferred-mouse-stdout-only']);
+if(receiptOnly){
+ const supported=new Set([
+  'global mouse defaults to automatic YMCC and explicit scene overrides remain independent',
+  'sleep publication retires boot Steam handoff and scene delay without rebinding on Ready',
+  'Steam process existence without a confirmed instance remains pending until connection identity is available',
+ ]);
+ const args=process.argv.slice(2), selected=new Set();
+ let outputs=0, flags=0;
+ for(let i=0;i<args.length;i++){
+  const arg=args[i];
+  if(arg==='--runtime-receipt-only'&&++flags===1)continue;
+  if(arg==='--out-dir'&&++outputs===1&&args[i+1]&&!args[i+1].startsWith('--')){i++;continue;}
+  if(arg==='--case'&&supported.has(args[i+1])&&!selected.has(args[i+1])){selected.add(args[++i]);continue;}
+  throw Error('Runtime receipt-only supports only the designated exact --case values and one --out-dir');
+ }
+ if(!selected.size||outputs!==1)throw Error('Runtime receipt-only supports only the designated exact --case values and one --out-dir');
+}
 const sourceIndex=process.argv.indexOf('--boot-modes-source');
 if(sourceIndex>=0&&!process.argv[sourceIndex+1])throw Error('--boot-modes-source requires an original production source file');
 const startupBridgeSourceIndex=process.argv.indexOf('--startup-bridge-source');
@@ -12,9 +40,16 @@ if(startupBridgeSourceIndex>=0&&!process.argv[startupBridgeSourceIndex+1])throw 
 const startupBridgeSource=path.resolve(startupBridgeSourceIndex<0?'src/bridge/yeman.ts':process.argv[startupBridgeSourceIndex+1]);
 const modelSourceIndex=process.argv.indexOf('--boot-mode-model-source');
 if(modelSourceIndex>=0&&!process.argv[modelSourceIndex+1])throw Error('--boot-mode-model-source requires an original model source file');
-const runtimeBundle=(directory,options={})=>buildRuntimeBundle(directory,{...options,
+const runtimeBundle=(directory,options={})=>buildRuntimeBundle(directory,{...options,inMemory:receiptOnly||deferredMouseStdout,
  ...(sourceIndex<0?{}:{bootModesSource:path.resolve(process.argv[sourceIndex+1])}),
  ...(modelSourceIndex<0?{}:{bootModeModelSource:path.resolve(process.argv[modelSourceIndex+1])})});
+if(process.argv.includes('--static-wake-receipt-validation-only')){
+ assert.deepEqual(process.argv.slice(2),['--static-wake-receipt-validation-only']);
+ const {runStaticWakeReceiptValidation}=await import('./boot_modes_fixture/sleepTimeouts.mjs');
+ const report=await runStaticWakeReceiptValidation();
+ await new Promise(resolve=>process.stdout.write(JSON.stringify(report)+'\n',resolve));
+ process.exit(report.pass?0:1);
+}
 if(process.argv.includes('--sleep-button-apply-status-only')){
  assert.deepEqual(process.argv.slice(2),['--sleep-button-apply-status-only']);
  const {runSleepButtonApplyStatus}=await import('./boot_modes_fixture/sleepTimeouts.mjs');
@@ -45,7 +80,7 @@ if(process.argv.includes('--sleep-timeouts')&&process.argv.includes('--stdout-on
  await new Promise(resolve=>process.stdout.write(JSON.stringify(report)+'\n',resolve));
  process.exit(report.pass?0:1);
 }
-const out=outputDirectory(process.argv.slice(2),'runtime');
+const out=deferredMouseStdout?undefined:outputDirectory(process.argv.slice(2));
 if(process.argv.includes('--shell-public-wire')&&(process.argv.includes('--shell-public-power')||process.argv.includes('--shell-power-case')||process.argv.includes('--shell-power-reuse')))throw Error('SHELL_PUBLIC_SCOPE_CONFLICT');
 if(process.argv.includes('--shell-public-wire')){const {runShellPublicWire}=await import('./boot_modes_fixture/brightnessOwner.mjs');const result=await runShellPublicWire(out);fs.writeFileSync(path.join(out,'boot-modes-runtime.json'),JSON.stringify({pass:true,selection:'shell-public-wire',actual:result,counts:{passed:13,failed:0},originalCanonicalId:'settings.boot-modes-runtime',fullDefaultRun:false},null,2)+'\n',{flag:'wx'});process.exit(process.exitCode||0);}
 if(process.argv.includes('--shell-public-power')||process.argv.includes('--game-detect-public-power')){const {runShellOwnerNative}=await import('./boot_modes_fixture/brightnessOwner.mjs');const result=await runShellOwnerNative(out,process.argv.slice(2));fs.writeFileSync(path.join(out,'boot-modes-runtime.json'),JSON.stringify({pass:true,selection:'shell-public-power',actual:result,counts:{passed:result.actualRows,failed:0},originalCanonicalId:'settings.boot-modes-runtime',fullDefaultRun:false},null,2)+'\n',{flag:'wx'});process.exit(process.exitCode||0);}
@@ -54,7 +89,7 @@ if(process.argv.includes('--gpu-schedule')){const {runGpuScheduleFirstRun}=await
 const filterIndex=process.argv.indexOf('--filter');
 const filter=filterIndex>=0?process.argv[filterIndex+1]:null;
 if(filterIndex>=0&&!filter)throw Error('--filter requires an exact case-name substring');
-const exactCases=[];
+const exactCases=deferredMouseStdout?[...deferredMouseCases]:[];
 for(let index=2;index<process.argv.length;index++)if(process.argv[index]==='--case'){
  const name=process.argv[++index];if(!name||name.startsWith('--')||exactCases.includes(name))throw Error('--case requires unique exact original case names');exactCases.push(name);
 }
@@ -66,15 +101,95 @@ const notRun=[];
 const collectFailures=process.argv.includes('--collect-failures');
 let halted=false;
 const report={selection:exactCases.length?'cases:'+exactCases.join('|'):filter||(caseFrom?'from:'+caseFrom:'all'),notRun,schema:1,suite:'boot-modes-runtime',pass:false,isolation:'Bundled actual bootModeModel.ts and bootModes.ts; every imported native owner is aliased to memory; no installed application.',assertions:[],sourceHashes:{},errors:[]};
+// Reserve the existing report name before bundling or running any cases. A failed
+// setup keeps this ticket so a retry cannot overwrite a partial run's evidence.
+const reportName='boot-modes-runtime.json';
+if(!deferredMouseStdout)reserveBootFixtureReport(out,reportName,'Boot Modes runtime',{schema:1,suite:report.suite,selection:report.selection},['boot-runtime.mjs']);
 const {model:m,boot:b,desktopStartup:desktop,gameBarStartup:gameBar,ports:p,shortcuts,inputs}=await runtimeBundle(out);
 const suppliedControllerInput=process.argv.indexOf('--controller-input');if(suppliedControllerInput>=0){const file=path.resolve(process.argv[suppliedControllerInput+1]);if(!fs.existsSync(file))throw Error('Missing actual editor receipt');inputs.push(path.relative(process.cwd(),file));}
 const nativeContractInputs=['src/bridge/performanceSchedule.ts','PowerControl/settings-defaults-v1.json','tools/fixtures/performance_memory_fixture.mjs','src/bridge/gamePolicyRuntime.ts','src/bridge/settingsSnapshot.ts','src/bridge/powerLifecycleState.ts','src/bridge/frameRateLimits.ts','tools/continuous_performance_selftest.mjs','tools/boot_modes_fixture/performancePreferences.mjs','src/components/BootModeWorkbench.vue','tools/boot_modes_fixture/legacyOrigin.mjs','src/bridge/inputApplicationReceipt.ts','src/bridge/inputConfigHash.ts','native/input_application_receipt.h','tools/boot_modes_fixture/inputReceipts.mjs','src/bridge/bootModeGlobalPreferences.ts','src/bridge/steamAppearance.ts','src/bridge/steamAppearanceDraft.ts','src/views/SleepGuardView.vue','tools/boot_modes_fixture/sleepTimeouts.mjs','native/boot_mode_preferences.h','native/screen_touchpad_profile_store.h','src/App.vue','native/main.cpp','native/boot_mode_shortcuts.h','src/bridge/gameproc.ts','src/bridge/ipc.ts','src/bridge/yeman.ts','src/bridge/steamUi.ts','src/bridge/settingsRepository.ts','tools/fixtures/settings_baseline.mjs'];
 report.sourceHashes=fingerprints([...new Set([...inputs,...nativeContractInputs,'src/bridge/powerResume.ts','tools/boot_modes_selftest.mjs','tools/boot_modes_fixture/harness.mjs'])]);
 if(startupBridgeSourceIndex>=0)report.startupBridgeSource=fingerprints([path.relative(process.cwd(),startupBridgeSource)]);
 if(!globalThis.window)globalThis.window=new EventTarget();
-const test=async(name,run)=>{if(!caseFromReached){if(name===caseFrom)caseFromReached=true;else{notRun.push(name);return;}}if(halted&&!collectFailures||filter&&!name.includes(filter)||exactCases.length&&!exactCases.includes(name)){notRun.push(name);return;}b.cancelBootModeDeferredMouse?.();p.reset();try{const evidence=await run();report.assertions.push({name,pass:true,...(evidence?{evidence:structuredClone(evidence)}:{})});}catch(error){halted=true;report.assertions.push({name,pass:false,error:error.stack||String(error)});}finally{b.cancelBootModeDeferredMouse?.();}};
+const test=async(name,run)=>{if(!caseFromReached){if(name===caseFrom)caseFromReached=true;else{notRun.push(name);return;}}if(halted&&!collectFailures||filter&&!name.includes(filter)||exactCases.length&&!exactCases.includes(name)){notRun.push(name);return;}b.cancelBootModeDeferredMouse?.();p.reset();
+ const powerWatches=[];
+ const ready=async({ports=p,boot=b}={})=>{const stop=await ports.startAppPowerWatch();powerWatches.push(()=>{try{boot.cancelBootModeLaunches();}finally{stop();}});};
+ try{const evidence=await run(ready);report.assertions.push({name,pass:true,...(evidence?{evidence:structuredClone(evidence)}:{})});}catch(error){halted=true;report.assertions.push({name,pass:false,error:error.stack||String(error)});}finally{for(const release of powerWatches.reverse())release();b.cancelBootModeDeferredMouse?.();}};
 const waitSignal=async(signal,label)=>{let timer;try{return await Promise.race([signal,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out waiting for '+label)),1500);})]);}finally{clearTimeout(timer);}};
 const startMode=(id,document)=>b.applyBootMode(id,document,{startup:true});
+await test('masked mouse capture follows saved backend compatibility without recording the temporary owner',async()=>{
+ const fields=input=>[input.mouse,input.mousePolicy,input.mouseBackend];
+ const rows=[
+  ['steam','auto',['off','off','joyxoff']],
+  ['unknown-backend','on',['joyxoff','on','joyxoff']],
+  ['gamebar','on',['ymcc','on','ymcc']],
+  ['ymcc','auto',['auto','auto','ymcc']],
+  ['joyxoff','off',['off','off','joyxoff']],
+ ];
+ for(const state of [{provider:'steam',controlAllowed:true},{provider:'ymcc',controlAllowed:false}]){
+  Object.assign(p.state.mouse,state,{backend:'ymcc',mode:'on',stateKnown:false,desktopMousePreset:3});
+  for(const [mouseBackend,mouseMode,expected] of rows){
+   Object.assign(p.settings.gamepad,{mouseBackend,mouseMode});
+   const before=structuredClone(p.settings), snapshot=await b.captureBootModeSnapshot();
+   assert.deepEqual(fields(snapshot.input),expected,`${state.provider}/${mouseBackend}/${mouseMode}`);
+   assert.equal(snapshot.input.desktopMousePreset,undefined);
+   assert.deepEqual(p.settings,before);
+  }
+ }
+ p.settings.input.outputTarget.persona='steamdeck';
+ assert.equal((await b.captureBootModeSnapshot()).input.mouse,'steamdeck');
+ return {maskedPreferences:rows.length*2,explicitSteamDeckDelegation:true,settingsUnchanged:true};
+});
+if(process.argv.includes('--global-mouse-editor-files'))await test('global mouse editor receipt matches durable same-boot preset retirement',async()=>{
+ const {createDiskRuntime,prepareDiskSettings}=await import('./boot_modes_fixture/diskSettings.mjs');
+ const boot='fixture-windows-boot-1',baseline=await b.captureBootModeSnapshot(),rows=[];
+ const defaults=JSON.parse(fs.readFileSync('PowerControl/settings-defaults-v1.json','utf8'));
+ const native=prepareDiskSettings(path.join(out,'native'),{storageRoot:out});
+ try{
+  for(const [name,mouse,mode,backend,preset,fail] of [
+   ['policy','off','off','ymcc',undefined,false],
+   ['backend','joyxoff','on','joyxoff',undefined,false],
+   ['unchanged','ymcc','on','ymcc',2,false],
+   ['unrelated',null,'auto','ymcc',2,false],
+   ['write-failed','off','auto','ymcc',2,true],
+  ]){
+   const disk=await createDiskRuntime(path.join(out,name),native,{moduleDirectory:path.join(out,'editor-module')});
+   const initial=structuredClone(defaults),doc=m.createBootModeDocument(baseline);
+   doc.current='steam';doc.boot='xbox';doc.bootEnabled=true;
+   doc.scenes.steam.overrides.input={mouse:'ymcc',desktopMousePreset:2};
+   doc.activeSnapshot.input={...doc.activeSnapshot.input,mouse:'ymcc',desktopMousePreset:2};
+   if(name==='backend'||name==='unchanged')initial.gamepad.mouseMode='on';
+   initial.extensions={...initial.extensions,bootModes:doc,bootModesAppliedBoot:boot,untouched:{keep:true}};
+   disk.writeRaw(initial);
+   disk.a.ports.hooks.bootIdentity=()=>boot;
+   const {document,initialSource}=await disk.a.boot.loadBootModes({editorOnly:true}),draft=structuredClone(document);
+   if(mouse)draft.global.input.mouse=mouse;
+   else draft.global.background.ui.backgroundOpacity=.47;
+   const before=fs.readFileSync(disk.file),calls=disk.a.ports.calls.length;
+   disk.faults.failWrite=fail;
+   const save=disk.a.boot.saveBootModes(draft,draft.revision,initialSource,document);
+   let receipt;
+   if(fail){await assert.rejects(save);assert.deepEqual(fs.readFileSync(disk.file),before);assert(!fs.existsSync(disk.file+'.bak'));}
+   else receipt=await save;
+   const saved=disk.read(),reopened=await disk.moduleAt('reopened');
+   const {document:readBack}=await reopened.boot.loadBootModes({editorOnly:true});
+   assert.equal(saved.gamepad.mouseMode,mode,name);
+   assert.equal(saved.gamepad.mouseBackend,backend,name);
+   assert.equal(saved.extensions.bootModes.activeSnapshot.input.desktopMousePreset,preset,name+' persisted');
+   assert.equal(readBack.activeSnapshot.input.desktopMousePreset,preset,name+' reopened');
+   assert.deepEqual(readBack.scenes,document.scenes,name);
+   assert.deepEqual([readBack.current,readBack.boot,readBack.bootEnabled],['steam','xbox',true],name);
+   assert.equal(saved.extensions.bootModesAppliedBoot,boot,name);
+   assert.equal(saved.extensions.bootModesDeferredBoot,fail?undefined:boot,name);
+   assert.deepEqual(saved.extensions.untouched,{keep:true},name);
+   assert(!disk.a.ports.calls.slice(calls).some(c=>['mouse.backend','mouse.enable','mouse.policy'].includes(c.op)),name);
+   disk.flush();
+   if(receipt)assert.equal(receipt.activeSnapshot.input.desktopMousePreset,preset,name+' save receipt');
+   rows.push({name,mode,backend,preset:preset??null});
+  }
+  return rows;
+ }finally{await native.close();}
+});
 await test('global mouse defaults to automatic YMCC and explicit scene overrides remain independent',async()=>{
  const {compileSettingsConsumer,createSettingsFixture}=await import('./fixtures/settings_baseline.mjs');
  const compiled=await compileSettingsConsumer(process.cwd());
@@ -355,6 +470,28 @@ await test('Game Bar controller confirmed startup broadcasts once without a regi
  const notices=[];const listener=event=>notices.push(event.detail);window.addEventListener(gameBar.GAME_BAR_CONTROLLER_CHANGED_EVENT,listener);
  try{p.state.gameBarControllerWindows=1;await gameBar.ensureGameBarControllerStartup();await gameBar.ensureGameBarControllerStartup();assert.deepEqual(notices,[{enabled:false}]);assert.equal(p.calls.filter(c=>c.op==='registry.write').length,1);}finally{window.removeEventListener(gameBar.GAME_BAR_CONTROLLER_CHANGED_EVENT,listener);}
 });
+await test('Game Bar controller before and after reads share the exact write publication',async()=>{
+ const wire=[];p.hooks.taskPublicationRevision=()=>18;p.state.gameBarControllerWindows=0;
+ p.hooks.gameBarReadWire=(scope,revision)=>wire.push(['read',[...scope],revision]);
+ p.hooks.gameBarWire=(scope,revision)=>wire.push(['write',[...scope],revision]);
+ await gameBar.setGameBarControllerEnabled(true);
+ assert.deepEqual(wire,[['read',[1,0,0],18],['write',[1,0,0],18],['read',[1,0,0],18]]);
+});
+await test('Game Bar controller same-scope publication change during read rejects value without mutation',async()=>{
+ let publication=18;p.hooks.taskPublicationRevision=()=>publication;p.state.gameBarControllerWindows=1;
+ p.hooks.gameBarRead=()=>{++publication;};
+ await assert.rejects(gameBar.readGameBarControllerEnabled(),/task power retired/);
+ assert.equal(p.calls.filter(c=>c.op==='registry.read').length,1);assert(!p.calls.some(c=>c.op==='registry.write'));
+});
+await test('Game Bar controller same-scope publication change during final read never broadcasts',async()=>{
+ let publication=18,reads=0;p.hooks.taskPublicationRevision=()=>publication;p.state.gameBarControllerWindows=0;
+ p.hooks.gameBarRead=()=>{if(++reads===2)++publication;};
+ const notices=[];const listener=event=>notices.push(event.detail);window.addEventListener(gameBar.GAME_BAR_CONTROLLER_CHANGED_EVENT,listener);
+ try{await assert.rejects(gameBar.setGameBarControllerEnabled(true),/task power retired/);
+  assert.equal(p.state.gameBarControllerWindows,1);assert.deepEqual(notices,[]);assert.equal(reads,2);
+  assert.equal(p.calls.filter(c=>c.op==='registry.write').length,1);
+ }finally{window.removeEventListener(gameBar.GAME_BAR_CONTROLLER_CHANGED_EVENT,listener);}
+});
 await test('Game Bar controller rejected readback never broadcasts a successful change',async()=>{
  const notices=[];const listener=event=>notices.push(event.detail);window.addEventListener(gameBar.GAME_BAR_CONTROLLER_CHANGED_EVENT,listener);
  try{p.state.gameBarControllerWindows=1;p.state.gameBarNoReadback=true;await assert.rejects(gameBar.ensureGameBarControllerStartup(),/回读不一致/);assert.deepEqual(notices,[]);}finally{window.removeEventListener(gameBar.GAME_BAR_CONTROLLER_CHANGED_EVENT,listener);}
@@ -366,7 +503,7 @@ const {runLegacyOriginCases}=await import('./boot_modes_fixture/legacyOrigin.mjs
 await runLegacyOriginCases({test,out,runtimeBundle});
 await test('ordinary performance and independent frame owners project exact global leaves through actual repository in four modes',async()=>{
  const directory=path.join(out,'performance-preferences-owner');fs.mkdirSync(directory);
-  const started=performance.now(),execution=spawnSync(process.execPath,['tools/continuous_performance_selftest.mjs',directory,'--boot-preferences-only'],{cwd:process.cwd(),windowsHide:true,encoding:'utf8',timeout:30000});
+  const started=performance.now(),execution=spawnSync(process.execPath,['tools/continuous_performance_selftest.mjs',directory,'--boot-preferences-only'],{cwd:process.cwd(),env:bootFixtureChildEnvironment(directory),windowsHide:true,encoding:'utf8',timeout:30000});
  fs.writeFileSync(path.join(directory,'owner.stdout.log'),execution.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(directory,'owner.stderr.log'),execution.stderr??'',{flag:'wx'});
  fs.writeFileSync(path.join(directory,'PROCESS.json'),JSON.stringify({status:execution.status,signal:execution.signal,error:execution.error?.message,elapsedMs:performance.now()-started},null,2),{flag:'wx'});
  assert.equal(execution.status,0,execution.stdout+execution.stderr);
@@ -686,9 +823,9 @@ await test('monitor owner acknowledgement repairs matching startup evidence with
  }
  return rows;
 });
-await test('monitor owner acknowledgement remains confirmed during a later startup publication from another renderer',async()=>{
+await test('monitor owner acknowledgement remains confirmed during a later startup publication from another renderer',async ready=>{
  const rows=[];for(const enabled of [true,false]){
- const a=await runtimeBundle(out),q=a.ports,doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+ const a=await runtimeBundle(out);await ready(a);const q=a.ports,doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
  doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.monitor={preferences:{...doc.global.monitor.preferences,enabled,output:'ymcc',ymccEnabled:enabled,rtssEnabled:false}};
  doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:1};
  q.settings.extensions.bootModes=structuredClone(doc);q.faults['monitor.pending']=1;
@@ -864,9 +1001,9 @@ await test('ordinary sleep power preferences follow global across four modes wit
   for(const write of [()=>owner.api.setPowerBtnIdx(true,9),()=>owner.api.setHibernate(null),()=>owner.api.setHibernateSize(NaN),()=>owner.api.setHibernateSize(Infinity)]){const calls=owner.state.calls.length;await assert.rejects(write);assert.equal(owner.state.calls.length,calls);}
   const options={origin:'boot-mode'};owner.state.afterWrite=()=>{options.origin='ordinary';};await owner.api.setPowerBtnIdx(true,3,options);owner.state.afterWrite=null;assert.deepEqual(f.document().extensions.bootModes,before);
   const ui=createSleepPowerUiFixture(owner);owner.state.buttons.ac=1;owner.state.shellExit=5;await ui.functions.onPwrBtn(true,3);assert.equal(ui.acBtnIdx.value,0,'failed UI write did not reread the actual button');assert.match(ui.msg.value,/电源按钮设置失败/);owner.state.shellExit=0;
-  owner.state.buttons.ac=null;owner.state.buttonMismatch=true;await ui.functions.onPwrBtn(true,3);assert.equal(ui.acBtnIdx.value,null);owner.state.buttonMismatch=false;
+  owner.state.buttons.ac=null;owner.state.buttonMismatch=true;await ui.functions.onPwrBtn(true,3);await new Promise(setImmediate);assert.equal(ui.acBtnIdx.value,null);owner.state.buttonMismatch=false;
   f.state.writeFailure=true;await ui.functions.onPwrBtn(true,2);assert.equal(ui.acBtnIdx.value,2);assert.equal(ui.msg.value,'');f.state.writeFailure=false;
-  owner.state.enabled=false;ui.hibernateOn.value=false;ui.hibSize.value=null;const start=owner.state.calls.length;let acceptedHibernate=0;await ui.functions.onHibernate(true,()=>acceptedHibernate++);assert.equal(acceptedHibernate,1);assert.equal(ui.hibernateOn.value,true);assert.equal(ui.hibSize.value,owner.state.size);assert.equal(owner.state.calls.slice(start).filter(c=>c.kind==='shell'&&c.args[1]==='/size').length,0,'unknown hibernate size became an automatic 50% write');assert.equal(ui.msg.value,'');
+  owner.state.enabled=false;ui.hibernateOn.value=false;ui.hibSize.value=null;const start=owner.state.calls.length;let acceptedHibernate=0;await ui.functions.onHibernate(true,()=>acceptedHibernate++);assert.equal(acceptedHibernate,1);assert.equal(ui.hibernateOn.value,true);await new Promise(setImmediate);assert.equal(ui.hibSize.value,owner.state.size);assert.equal(owner.state.calls.slice(start).filter(c=>c.kind==='shell'&&c.args[1]==='/size').length,0,'unknown hibernate size became an automatic 50% write');assert.equal(ui.msg.value,'');
   await ui.functions.onPwrBtn(true,2);assert.equal(ui.msg.value,'');
   for(const kind of ['future','revision','sleep-null','absent']){
    await f.repo.updateSettings(settings=>{if(kind==='absent')delete settings.extensions.bootModes;else{settings.extensions.bootModes=structuredClone(doc);if(kind==='future')settings.extensions.bootModes.schema=99;if(kind==='revision')settings.extensions.bootModes.revision=Number.MAX_SAFE_INTEGER;if(kind==='sleep-null')settings.extensions.bootModes.global.sleep=null;}});
@@ -1210,10 +1347,12 @@ await test('legacy audio defaults migrate once without overriding explicit choic
  return {oneTimeMigration:true,explicitEditsPreserved:true,followGlobalPreserved:true};
 });
 await test('only Steam scene startup requests audio ON and saving or disabled scene startup never replays or closes it',async()=>{
+ const stop=await p.startAppPowerWatch();try{
  const rows=[];for(const id of m.BOOT_MODE_IDS){p.reset();const doc=await fresh();stored(doc);p.calls.length=0;await startMode(id,doc);
  const writes=p.calls.filter(c=>c.op==='ipc.fxsound.setEnabled');assert.equal(writes.length,id==='steam'||id==='xbox-steam'?1:0);if(writes.length)assert.equal(writes[0].value.enabled,true);
  const count=writes.length;await b.loadBootModes({editorOnly:true});assert.equal(p.calls.filter(c=>c.op==='ipc.fxsound.setEnabled').length,count);rows.push({id,onRequests:count});
  }return {rows,noAudioWritesFromEditor:true,noForcedOffForManualInstances:true};
+ }finally{stop();}
 });
 const oldSteamInput={persona:'steamdeck',mouse:'steamdeck',outputTarget:{persona:'steamdeck',buttonMappingEnabled:true}};
 const oldSteamTouch={profiles:{steamdeck:{masterEnabled:true,summonPosition:'off',standaloneSpecialMode:'off',specialMask:3,rearMask:0,summonEnabled:false,specialEnabled:true,rearEnabled:false,enabled:true,layout:'dual',singleMode:'mouse',leftMode:'steamdeck',rightMode:'steamdeck',transparency:80,mouseSensitivity:100,scale:100,touchFeedback:'medium',autoHideSeconds:60}}};
@@ -1591,6 +1730,18 @@ await test('unanswered essential settings reads show a retryable error and a new
 });
 await test('duplicate global application paths preserve the existing name across Windows case and slash spelling',async()=>{
  const before=structuredClone(p.settings.quickApps);await assert.rejects(b.addBootSharedApplication('Do not rename',String.raw`c:\fixture\APP.exe`,before.apps),/已在全局快捷应用库/);assert.deepEqual(p.settings.quickApps,before);assert(!p.calls.some(c=>c.op==='settings.quickApps.write'||c.op==='app.launch'));return {globalNameUnchanged:true,duplicateEntries:0,launchedApplications:0};
+});
+await test('shared application add cannot cross a power notification',async()=>{
+ const before=structuredClone(p.settings.quickApps.apps);
+ p.hooks.settingsWrite=()=>{p.state.powerLifecycle={...p.defaultReceiptPower,observedNotificationSequence:1,publicationRevision:2};};
+ const add=()=>b.addBootSharedApplication('New',String.raw`G:\fixture\new.exe`,before);
+ assert.equal(await add(),undefined);
+ assert.deepEqual(p.settings.quickApps.apps,before);
+ delete p.hooks.settingsWrite;
+ const saved=await add();
+ assert.equal(saved.length,before.length+1);
+ assert.deepEqual(saved,p.settings.quickApps.apps);
+ return {retiredAttemptPublished:false,newReadySaved:true};
 });
 await test('all sixteen scene transitions preserve the current runtime and follow the latest Xbox/Steam startup matrix',async()=>{
  const evidence=[];
@@ -2031,12 +2182,14 @@ await test('pending monitor acknowledgement is not an applied receipt',async()=>
  const doc=await fresh();doc.scenes.steam.overrides.monitor={preferences:{...doc.global.monitor.preferences,ymccEnabled:true}};stored(doc);p.faults['monitor.pending']=1;const {receipt}=await startMode('steam',doc);assert(receipt.pending.some(s=>s.includes('not confirmed')));assert(!receipt.applied.includes('监控'),'Unconfirmed monitor was incorrectly reported applied');assert.equal(p.state.monitorApplyOptions?.origin,'boot-mode');assert.equal(p.state.monitorApplyOptions?.bootContext?.input?.revision,p.settings.input.revision);assert.equal(p.state.monitorApplyOptions?.bootContext?.extensions?.bootModes?.current,'steam');
 });
 await test('post-commit launches honor the shared library; failed and deleted applications are truthful',async()=>{
+ const stop=await p.startAppPowerWatch();try{
  const doc=await fresh();doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe','C:/deleted/not-owned.exe'],timing:'scene',delay:0};stored(doc);p.faults['app.launch']=1;const {document:next,receipt}=await startMode('steam',doc);assert.equal(next.current,'steam');assert.equal(p.calls.filter(c=>c.op==='app.launch').length,1);assert(receipt.pending.some(s=>s.includes('启动')&&s.includes('injected')));assert(receipt.skipped.some(s=>s.includes('删除')));
+ }finally{b.cancelBootModeLaunches();stop();}
 });
 await test('platform startup write failure persists selected boot mode with notice and never changes current',async()=>{
  const doc=await fresh();doc.current='xbox';stored(doc);p.faults['startup.steam']=1;const next=await b.chooseBootMode('steam',doc,true);assert.equal(next.boot,'steam');assert.equal(next.current,'xbox');assert.equal(next.bootEnabled,true);assert.match(next.bootNotice,/Steam/);assert.equal(p.settings.extensions.bootModes.bootNotice,next.bootNotice);assert(changes().every(startupOnly));
 });
-await test('manual scenes do not launch applications and FxSound/LS selections never write OS startup or game profiles',async()=>{
+await test('manual scenes do not launch applications and FxSound/LS selections never write OS startup or game profiles',async ready=>{
  if(process.argv.includes('--startup-software-cancel')){
   const a=await runtimeBundle(out),q=a.ports,rows=[];
   const only=process.argv.find(v=>v.startsWith('--startup-software-cancel-mode='))?.split('=')[1];assert(!only||a.model.BOOT_MODE_IDS.includes(only));
@@ -2111,6 +2264,7 @@ await test('manual scenes do not launch applications and FxSound/LS selections n
   }
   assert(reached,'Unknown software ownership resume boundary');a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();return rows;
  }
+ await ready();
  const doc=await fresh(),games=gameState();doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'manual',delay:0};doc.scenes.steam.overrides.audioOptimization={enabled:true};doc.scenes.steam.overrides.frameGeneration={enabled:true};stored(doc);await startMode('steam',doc);assert(!p.calls.some(c=>c.op==='app.launch'&&c.value.path==='C:/fixture/app.exe'));assert(!opNames().includes('fx.set'));assert.equal(p.calls.filter(c=>c.op==='ipc.fxsound.setEnabled'&&c.value.enabled===true).length,1);assert(!opNames().includes('addon.set'));assert(!opNames().includes('lossless.set'));assert.equal(gameState(),games);
 });
 await test('failure after input write restores mouse, input intent, and previous committed mode',async()=>{
@@ -2264,10 +2418,10 @@ await test('startup result parsing rejects stale boots, malformed metadata and i
   assert.match(m.bootStartupStatus({...optional,status:'failed',error:'configuration write failed'}),/configuration write failed/);
  }
 });
-await test('startup and a queued next-mode choice complete in order, including unchanged current-mode names',async()=>{
+await test('startup and a queued next-mode choice complete in order, including unchanged current-mode names',async ready=>{
  const evidence=[];
  for(const current of ['global','steam']){
-  const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.current=current;doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.input={...structuredClone(doc.global.input),persona:'disabled',mouse:'off'};a.ports.settings.extensions.bootModes=structuredClone(doc);const games=structuredClone(a.ports.settings.gameProfiles);let enter,release;const entered=new Promise(resolve=>enter=resolve),held=new Promise(resolve=>release=resolve);a.ports.hooks.mouseRead=()=>{enter();return held;};
+  const a=await runtimeBundle(out);await ready(a);const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.current=current;doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.input={...structuredClone(doc.global.input),persona:'disabled',mouse:'off'};a.ports.settings.extensions.bootModes=structuredClone(doc);const games=structuredClone(a.ports.settings.gameProfiles);let enter,release;const entered=new Promise(resolve=>enter=resolve),held=new Promise(resolve=>release=resolve);a.ports.hooks.mouseRead=()=>{enter();return held;};
   const restoring=a.boot.restoreSelectedBootMode();await waitSignal(entered,'startup capture');let choiceDone=false,editorDone=false;const editor=a.boot.loadBootModes().then(value=>{editorDone=true;return value;});const choice=a.boot.chooseBootMode('xbox',structuredClone(doc),true).then(value=>{choiceDone=true;return value;});await new Promise(resolve=>setTimeout(resolve,20));assert.equal(choiceDone,false);assert.equal(editorDone,false);release();delete a.ports.hooks.mouseRead;await waitSignal(restoring,'serialized startup');const viewed=await waitSignal(editor,'serialized editor load'),selected=await waitSignal(choice,'queued next-mode choice');assert.equal(viewed.document.current,'steam');assert.equal(selected.current,'steam');assert.equal(selected.boot,'xbox');assert.equal(selected.revision,2);assert.equal(a.ports.settings.input.outputTarget.persona,'disabled');assert.equal(a.ports.settings.startupDesired.virtualGamepadPersona,doc.global.input.persona);assert.deepEqual(a.ports.settings.gameProfiles,games);await confirmInputReceipt(a);assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'applied');assert.equal(a.ports.settings.extensions.bootModesStartupResult.sourceRevision,0);assert.equal(a.ports.settings.extensions.bootModesStartupResult.revision,1);evidence.push({previousCurrent:current,current:'steam',next:'xbox',revision:2,gameProfilesUnchanged:true});
  }return evidence;
 });
@@ -2401,16 +2555,16 @@ await test('a failed result-file commit still publishes its uncertainty without 
  assert(q.calls.filter(c=>c.op.startsWith('startup.')).every(c=>['startup.steam','startup.commandRepair'].includes(c.op)));
  return {startupAppliedOnce:true,unconfirmedClaimPreserved:true,resultSaveUncertaintyVisible:true,automaticRetries:0};
 });
-await test('an unanswered linked-app file observation cannot hold startup or launch late after its pending result',async()=>{
- const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:0};a.ports.settings.extensions.bootModes=structuredClone(doc);let release;const held=new Promise(resolve=>release=resolve);a.ports.hooks.fileRead=()=>held;
+await test('an unanswered linked-app file observation cannot hold startup or launch late after its pending result',async ready=>{
+ const a=await runtimeBundle(out);await ready(a);const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:0};a.ports.settings.extensions.bootModes=structuredClone(doc);let release;const held=new Promise(resolve=>release=resolve);a.ports.hooks.fileRead=()=>held;
  try{await fastReadClock(async()=>{await waitSignal(a.boot.restoreSelectedBootMode(),'bounded linked application read');const result=a.ports.settings.extensions.bootModesStartupResult;assert.equal(result.status,'partial');assert(result.pending.some(value=>value.includes('应用文件')&&value.includes('读取超时')));assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,0);const chosen=await waitSignal(a.boot.chooseBootMode('xbox',a.ports.settings.extensions.bootModes,true),'queue released after app observation timeout');assert.equal(chosen.current,'steam');assert.equal(chosen.boot,'xbox');release();delete a.ports.hooks.fileRead;await new Promise(resolve=>setImmediate(resolve));assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,0);assert.equal(a.ports.calls.filter(c=>c.op==='file.exists').length,1);assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'partial');});}finally{release();delete a.ports.hooks.fileRead;a.boot.cancelBootModeLaunches();}
  return {startupReturned:true,queueReleased:true,applicationLaunches:0,lateLaunches:0};
 });
-await test('delayed startup applications update the durable pending result once when they complete',async()=>{
- const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:1};a.ports.settings.extensions.bootModes=structuredClone(doc);await a.boot.restoreSelectedBootMode();assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'partial');assert(a.ports.settings.extensions.bootModesStartupResult.pending.some(value=>value.includes('1 秒')));await new Promise(resolve=>setTimeout(resolve,1100));assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,1);await confirmInputReceipt(a);assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'applied');assert.deepEqual(a.ports.settings.extensions.bootModesStartupResult.pending,[]);a.boot.cancelBootModeLaunches();
+await test('delayed startup applications update the durable pending result once when they complete',async ready=>{
+ const a=await runtimeBundle(out);await ready(a);const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:1};a.ports.settings.extensions.bootModes=structuredClone(doc);await a.boot.restoreSelectedBootMode();assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'partial');assert(a.ports.settings.extensions.bootModesStartupResult.pending.some(value=>value.includes('1 秒')));await new Promise(resolve=>setTimeout(resolve,1100));assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,1);await confirmInputReceipt(a);assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'applied');assert.deepEqual(a.ports.settings.extensions.bootModesStartupResult.pending,[]);a.boot.cancelBootModeLaunches();
 });
-await test('all four confirmed startup scenes persist their own outcome once without rewriting platform startup or dedicated games',async()=>{
- const evidence=[];for(const mode of ['global','steam','xbox','xbox-steam']){const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot=mode;doc.bootEnabled=true;a.ports.settings.extensions.bootModes=structuredClone(doc);const games=structuredClone(a.ports.settings.gameProfiles);await a.boot.restoreSelectedBootMode();await a.boot.restoreSelectedBootMode();assert.equal(a.ports.settings.extensions.bootModes.current,mode);assert.equal(a.ports.settings.extensions.bootModes.revision,1);assert.equal(a.ports.settings.extensions.bootModesStartupResult.mode,mode);await confirmInputReceipt(a);const result=a.ports.settings.extensions.bootModesStartupResult;assert.equal(result.status,'applied');assert.equal(a.ports.settings.input.outputTarget.persona,'disabled');if(mode==='steam'||mode==='xbox-steam'){assert.deepEqual(result.pending,[]);assert.deepEqual(a.ports.state.touch.disabled,a.model.resolveBootMode(doc,mode).touch.profiles.disabled);assert.equal(a.ports.state.touch.disabled.standaloneSpecialMode,'steamdeck');}assert.deepEqual(a.ports.settings.gameProfiles,games);assert(!a.ports.calls.some(c=>c.op==='platform.set'||c.op.startsWith('startup.')&&!['startup.steam','startup.commandRepair'].includes(c.op)));assert.equal(a.ports.state.steam,mode==='steam'||mode==='xbox-steam');const reopened=await a.boot.loadBootModes({overviewOnly:true});assert.equal(reopened.startupResult.mode,mode);evidence.push({mode,current:mode,appliedOnce:true,osStartupWrites:a.ports.calls.filter(c=>c.op==='startup.steam').length,windowsStartupWrites:0,gameProfilesUnchanged:true});}return evidence;
+await test('all four confirmed startup scenes persist their own outcome once without rewriting platform startup or dedicated games',async ready=>{
+ const evidence=[];for(const mode of ['global','steam','xbox','xbox-steam']){const a=await runtimeBundle(out);await ready(a);const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot=mode;doc.bootEnabled=true;a.ports.settings.extensions.bootModes=structuredClone(doc);const games=structuredClone(a.ports.settings.gameProfiles);await a.boot.restoreSelectedBootMode();await a.boot.restoreSelectedBootMode();assert.equal(a.ports.settings.extensions.bootModes.current,mode);assert.equal(a.ports.settings.extensions.bootModes.revision,1);assert.equal(a.ports.settings.extensions.bootModesStartupResult.mode,mode);await confirmInputReceipt(a);const result=a.ports.settings.extensions.bootModesStartupResult;assert.equal(result.status,'applied');assert.equal(a.ports.settings.input.outputTarget.persona,'disabled');if(mode==='steam'||mode==='xbox-steam'){assert.deepEqual(result.pending,[]);assert.deepEqual(a.ports.state.touch.disabled,a.model.resolveBootMode(doc,mode).touch.profiles.disabled);assert.equal(a.ports.state.touch.disabled.standaloneSpecialMode,'steamdeck');}assert.deepEqual(a.ports.settings.gameProfiles,games);assert(!a.ports.calls.some(c=>c.op==='platform.set'||c.op.startsWith('startup.')&&!['startup.steam','startup.commandRepair'].includes(c.op)));assert.equal(a.ports.state.steam,mode==='steam'||mode==='xbox-steam');const reopened=await a.boot.loadBootModes({overviewOnly:true});assert.equal(reopened.startupResult.mode,mode);evidence.push({mode,current:mode,appliedOnce:true,osStartupWrites:a.ports.calls.filter(c=>c.op==='startup.steam').length,windowsStartupWrites:0,gameProfilesUnchanged:true});}return evidence;
 });
 await test('enabled startup restoration applies once while repairing only the drifted Steam route',async()=>{
  const isolated=await runtimeBundle(out);const doc=isolated.model.createBootModeDocument(await isolated.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;isolated.ports.settings.extensions.bootModes=structuredClone(doc);await isolated.boot.restoreSelectedBootMode();await isolated.boot.restoreSelectedBootMode();assert.equal(isolated.ports.settings.extensions.bootModes.current,'steam');assert.equal(isolated.ports.settings.extensions.bootModes.revision,1);assert(!isolated.ports.calls.some(c=>c.op==='platform.set'||c.op.startsWith('startup.')&&!['startup.steam','startup.commandRepair'].includes(c.op)||c.op.startsWith('steam.')));assert.equal(isolated.ports.state.steam,true);assert.equal(isolated.ports.calls.filter(c=>c.op==='startup.steam').length,1);
@@ -2477,15 +2631,37 @@ await test('selection before restoration consumes this boot without applying the
 await test('unknown Windows boot identity never falls back to a new process identity or applies a pending scene',async()=>{
  const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='xbox';doc.bootEnabled=true;a.ports.settings.extensions.bootModes=structuredClone(doc);a.ports.hooks.bootIdentity=()=> '';a.ports.hooks.nativeSession=()=> 'known-new-process';const before=structuredClone(a.ports.settings);await assert.rejects(()=>a.boot.restoreSelectedBootMode(),/Windows/);assert.deepEqual(a.ports.settings,before);assert.equal(await a.boot.readBootModeFanIntent('startup'),null);assert(a.ports.calls.every(c=>c.op==='ipc.bootMode.startup.identity'));
 });
-await test('linked application paths use the global library spelling and execute each Windows path only once',async()=>{
+await test('linked application paths use the global library spelling and execute each Windows path only once',async ready=>{
+ await ready();
  const doc=await fresh();doc.scenes.steam.overrides.softwareLaunch={paths:[String.raw`c:\fixture\APP.exe`,'C:/fixture/app.exe','C:/fixture/app.exe'],timing:'scene',delay:0};stored(doc);const result=await startMode('steam',doc);const launches=p.calls.filter(c=>c.op==='app.launch');assert.equal(launches.length,1);assert.equal(launches[0].value.path,'C:/fixture/app.exe');assert(!result.receipt.skipped.some(value=>value.includes('快捷库删除')));return {configuredAliases:3,appLaunches:1,canonicalGlobalLibraryPath:true};
 });
-await test('removing a linked application during a held file check revokes that pending launch before execute',async()=>{
+await test('removing a linked application during a held file check revokes that pending launch before execute',async ready=>{
+ await ready();
  const doc=await fresh();doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:0};stored(doc);let enter,release;const entered=new Promise(resolve=>enter=resolve),held=new Promise(resolve=>release=resolve);p.hooks.fileRead=()=>{enter();return held;};
  try{const applying=startMode('steam',doc);await waitSignal(entered,'held application file check');p.settings.quickApps.apps=[];release();const result=await applying;assert.equal(p.calls.filter(c=>c.op==='app.launch').length,0);assert(result.receipt.skipped.some(value=>value.includes('快捷库删除')));assert.equal(result.document.current,'steam');return {globalLibraryRemovalRevokesLaunch:true,appLaunches:0};}finally{release();delete p.hooks.fileRead;b.cancelBootModeLaunches();}
 });
 const readyLinkedSteam={known:true,running:true,mode:'bigpicture',pid:4321,birth:'12345',reason:'fixture-connected'};
-const linkedSteamFixture=async()=>{const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'steam',delay:0};a.ports.settings.extensions.bootModes=structuredClone(doc);return a;};
+const linkedSteamFixture=async()=>{const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());doc.boot='steam';doc.bootEnabled=true;doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'steam',delay:0};a.ports.settings.extensions.bootModes=structuredClone(doc);const stop=await a.ports.startAppPowerWatch();return {...a,boot:{...a.boot,cancelBootModeLaunches(){a.boot.cancelBootModeLaunches();stop();}}};};
+await test('sleep publication retires boot Steam handoff and scene delay without rebinding on Ready',async()=>{
+ for(const timing of ['steam','scene']){
+  const a=await linkedSteamFixture();
+  try{
+   Object.assign(a.ports.settings.extensions.bootModes.scenes.steam.overrides.softwareLaunch,{timing,delay:timing==='scene'?1:0});
+   await a.boot.restoreSelectedBootMode();
+   assert(a.ports.settings.extensions.bootModesStartupResult.pending.some(value=>value.includes(timing==='scene'?'1 秒':'等待 Steam')));
+   for(const [phase,seq] of [['suspended',1],['ready',2]]){
+    const state={...a.ports.defaultReceiptPower,phase,generation:3,suspendSerial:1,observedNotificationSequence:seq,publicationRevision:seq+1,hardwareWritesAllowed:phase==='ready'};
+    a.ports.state.powerLifecycle=state;
+    await a.ports.emitMemoryIpc('power.lifecycleChanged',state);
+   }
+   assert.equal(a.ports.ipcListenerCount('steam.uiStateChanged'),0);
+   a.ports.state.steamUi=structuredClone(readyLinkedSteam);
+   await a.ports.emitMemoryIpc('steam.uiStateChanged',{});
+   if(timing==='scene')await new Promise(resolve=>setTimeout(resolve,1100));
+   assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,0);
+  }finally{a.boot.cancelBootModeLaunches();}
+ }
+});
 const linkedAppReceipt=a=>{let resolve;const promise=new Promise(done=>resolve=done),receive=event=>{if(event.detail?.mode==='steam'&&a.ports.calls.filter(c=>c.op==='app.launch').length===1)resolve(event.detail);};window.addEventListener('boot-mode:changed',receive);return {promise,stop:()=>window.removeEventListener('boot-mode:changed',receive)};};
 await test('Steam connected during the first stopped snapshot is not lost between observation and subscription',async()=>{
  const a=await linkedSteamFixture(),done=linkedAppReceipt(a);let reads=0;a.ports.steamUi.read=async()=>{const before=structuredClone(a.ports.state.steamUi);if(++reads===1){a.ports.state.steamUi=structuredClone(readyLinkedSteam);await a.ports.emitMemoryIpc('steam.uiStateChanged',{});return before;}return structuredClone(a.ports.state.steamUi);};
@@ -2542,7 +2718,8 @@ await test('Steam read failure leaves a pending receipt and a later real event c
  const a=await linkedSteamFixture(),done=linkedAppReceipt(a);let reads=0;a.ports.steamUi.read=async()=>{if(++reads===1)throw Error('fixture disconnected');return structuredClone(a.ports.state.steamUi);};
  try{await a.boot.restoreSelectedBootMode();assert.equal(reads,1);assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,0);assert.equal(a.ports.settings.extensions.bootModesStartupResult.status,'partial');a.ports.state.steamUi=structuredClone(readyLinkedSteam);await a.ports.emitMemoryIpc('steam.uiStateChanged',{});await waitSignal(done.promise,'Steam retry after a new event');assert.equal(reads,2);assert.equal(a.ports.calls.filter(c=>c.op==='app.launch').length,1);return {automaticRetries:0,newEventRecovered:true,appLaunches:1};}finally{done.stop();a.boot.cancelBootModeLaunches();}
 });
-await test('starting a failed new transaction cancels previously scheduled applications',async()=>{
+await test('starting a failed new transaction cancels previously scheduled applications',async ready=>{
+ await ready();
  const doc=await fresh();doc.scenes.steam.overrides.softwareLaunch={paths:['C:/fixture/app.exe'],timing:'scene',delay:1};stored(doc);const first=await startMode('steam',doc);assert(first.receipt.pending.some(v=>v.includes('1')));const next=first.document;next.scenes.xbox.overrides.input={...structuredClone(next.global.input),persona:'dualsense-edge',mouse:'off'};p.faults['input.stale']=1;await assert.rejects(startMode('xbox',next));await new Promise(resolve=>setTimeout(resolve,1100));assert(!opNames().includes('app.launch'));b.cancelBootModeLaunches();
 });
 await test('first global template save preserves edits on reopen and leaves devices unchanged until reboot',async()=>{
@@ -2688,6 +2865,29 @@ await test('deferred mouse resumes from public Ready after the old backend write
   assert.equal(starts().length,1,'only the admitted attempt may enable the mouse');
  }finally{release();await attempt;delete p.hooks.mouseBackend;}
 });
+await test('deferred mouse retires a held backend attempt on same-scope Ready republication',async()=>{
+ await pendingMicrosoft();removeOverlay();
+ let entered,release;
+ const reached=new Promise(resolve=>entered=resolve),held=new Promise(resolve=>release=resolve);
+ p.hooks.mouseBackend=()=>{delete p.hooks.mouseBackend;entered();return held;};
+ const attempt=p.emitMemoryIpc('mouseMode.changed',readyMouse);
+ const backends=()=>p.calls.filter(row=>row.op==='mouse.backend');
+ const starts=()=>p.calls.filter(row=>row.op==='mouse.enable'&&row.value===true||row.op==='mouse.policy'&&row.value==='on');
+ try{
+  await waitSignal(reached,'old backend write in same scope');
+  const ready={...p.defaultReceiptPower,publicationRevision:p.defaultReceiptPower.publicationRevision+1};
+  p.state.powerLifecycle=ready;await p.emitMemoryIpc('power.lifecycleChanged',ready);
+  assert.equal(backends().length,1,'new write must wait for the old terminal result');
+  assert.equal(starts().length,0);
+  const reads=p.state.mouseReads;
+  release();await attempt;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(backends().length,2,'same-scope Ready must start a fresh attempt');
+  assert(p.state.mouseReads>reads,'fresh attempt must re-read mouse state');
+  assert.equal(starts().length,1,'the retired attempt must not enable');
+  assert.equal(p.settings.extensions.bootModes.activeSnapshot.input.mouse,'ymcc');
+ }finally{release();await attempt;delete p.hooks.mouseBackend;}
+});
 await test('active game-profile SteamDeck delays global Microsoft mouse until native GET confirms the overlay and bound owner are gone, then applies exactly once',async()=>{
  if(process.argv.includes('--deferred-owner-boundary')){
   const observations=path.join(out,'deferred-owner-observations.jsonl');fs.closeSync(fs.openSync(observations,'wx'));const rows=[];
@@ -2818,5 +3018,10 @@ await test('queued disable then enable follows latest mode and does not overlap 
 if(!caseFromReached)report.assertions.push({name:'requested exact --case-from was not registered',pass:false,error:'Unknown exact original case name: '+caseFrom});
 for(const name of exactCases)if(!report.assertions.some(row=>row.name===name))report.assertions.push({name,pass:false,error:notRun.includes(name)?'Selected case not reached after failure':'Unknown exact --case name'});
 report.pass=report.assertions.length>0&&report.assertions.every(a=>a.pass);report.counts={passed:report.assertions.filter(a=>a.pass).length,failed:report.assertions.filter(a=>!a.pass).length};
-fs.writeFileSync(path.join(out,'boot-modes-runtime.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({pass:report.pass,...report.counts,report:path.join(out,'boot-modes-runtime.json'),failed:report.assertions.filter(a=>!a.pass).map(a=>({name:a.name,error:a.error.split('\n')[0]}))},null,2));if(!report.pass)process.exitCode=1;
+if(deferredMouseStdout)console.log(JSON.stringify(report));
+else {
+ writeBootFixtureFile(out,reportName,JSON.stringify(report,null,2));
+ console.log(JSON.stringify({pass:report.pass,...report.counts,report:path.join(out,reportName),failed:report.assertions.filter(a=>!a.pass).map(a=>({name:a.name,error:a.error.split('\n')[0]}))},null,2));
+}
+if(!report.pass)process.exitCode=1;
 

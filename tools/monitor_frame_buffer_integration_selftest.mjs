@@ -5,20 +5,45 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd().replaceAll('\\','/');
-const source=path.resolve(process.env.YMCC_FRAME_BUFFER_SOURCE||root).replaceAll('\\','/');
-const out=path.resolve(process.env.YMCC_FRAME_BUFFER_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/frame-buffer-integration-selftest').replaceAll('\\','/');
-const fixture=path.resolve(process.env.YMCC_FRAME_BUFFER_BEFORE||root+'/tools/fixtures/monitor_frame_buffer_before_20261017.inc');
-fs.mkdirSync(out,{recursive:true});
-const main=fs.readFileSync(source+'/native/main.cpp','utf8').replaceAll('\r\n','\n'),old=fs.readFileSync(fixture,'utf8').replaceAll('\r\n','\n');
+const omitCurrent=process.argv[2]==='--negative-omit-current';
+assert.equal(process.argv.length,omitCurrent?3:2,'Expected --negative-omit-current or no arguments');
+const workspace='G:/YeManCC-Work';
+function admittedInput(input){
+ const real=fs.realpathSync.native(input), rel=path.relative(workspace,real);
+ assert(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith(`..${path.sep}`),`Input outside fixture workspace: ${input}`);
+ return real.split(path.sep).join('/');
+}
+const source=admittedInput(process.env.YMCC_FRAME_BUFFER_SOURCE||root);
+const fixture=admittedInput(process.env.YMCC_FRAME_BUFFER_BEFORE||root+'/tools/fixtures/monitor_frame_buffer_before_20261017.inc');
+const explicit=process.env.YMCC_FRAME_BUFFER_OUT;
+assert(!omitCurrent||!explicit,'Negative control cannot retain a positive receipt');
+const receiptNames=['RESULT.json','SOURCE-PINS.json'];
+function runFixture(evidence){
+ if(evidence)for(const name of receiptNames)assert(!fs.existsSync(path.join(evidence,name)),`Refusing to overwrite existing frame buffer receipt: ${name}`);
+ return withHwinfoFixtureOutput(undefined,'frame-buffer-integration',(out,env)=>{
+ for(const key of Object.keys(env))if(/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(key))delete env[key];
+ const inputs=[source+'/native/main.cpp',source+'/native/monitor_frame_output.h',source+'/native/monitor_snapshot_contract.h',fixture];
+ const bytes=inputs.map(file=>fs.readFileSync(admittedInput(file)));
+ const main=bytes[0].toString('utf8').replaceAll('\r\n','\n'),old=bytes[3].toString('utf8').replaceAll('\r\n','\n');
 function cut(text,a,b){const i=text.indexOf(a),j=text.indexOf(b,i);assert(i>=0&&j>i,a);return text.slice(i,j);}
-function fn(sig){const start=main.indexOf(sig);assert(start>=0,sig);const tail=main.slice(start),masked=tail.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,m=>' '.repeat(m.length));let depth=0;for(let i=masked.indexOf('{');i<masked.length;i++){if(masked[i]==='{')++depth;else if(masked[i]==='}'&&!--depth)return tail.slice(0,i+1);}throw Error(sig);}
+function fn(sig){const start=main.indexOf(sig);assert(start>=0,sig);const tail=main.slice(start),masked=tail.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,m=>' '.repeat(m.length));let params=0,body=-1;
+for(let i=masked.indexOf('(');i<masked.length;i++){
+ if(masked[i]==='(')++params;
+ if(masked[i]===')'&&!--params){body=masked.indexOf('{',i+1);break;}
+}
+assert(body>=0,`Missing body: ${sig}`);
+let depth=0;for(let i=body;i<masked.length;i++){if(masked[i]==='{')++depth;else if(masked[i]==='}'&&!--depth)return tail.slice(0,i+1);}throw Error(sig);}
 const oldPart=name=>cut(old,'// '+name+'_BEGIN','// '+name+'_END').slice(('// '+name+'_BEGIN').length);
 const state=cut(main,'struct MonitorSnapshotState {','\n};')+'\n};';
 const ordinary=cut(main,'            if (game.pid && game.processCreated)\n','            if (!monitorFpsText.empty())');
 const currentUnguarded='            monitorFpsText = frameOutput.packetTextView(nowMs);\n';
-const fast=cut(main,'                monitorSnapshotPublishFramesBorrowed(iterGeneration,static_cast<long long>(frameNow),','\n            }\n            continue;');
-assert(!ordinary.includes('packet(nowMs)')&&!fast.includes('framePacket'));
+const fastInput=cut(main,'                monitorSnapshotPublishFramesBorrowed(iterGeneration,static_cast<long long>(frameNow),','\n            }\n            continue;');
+assert(!ordinary.includes('packet(nowMs)')&&!fastInput.includes('framePacket'));
+const forwarded='frameOutput.packetTextView(frameNow),publishCurrent';
+assert.equal(fastInput.split(forwarded).length,2,'Expected exact current fast publisher permit forwarding');
+const fast=omitCurrent?fastInput.replace(forwarded,'frameOutput.packetTextView(frameNow)'):fastInput;
 const publisher=fn('static void monitorSnapshotPublishFramesBorrowed(')+'\n'+fn('static void monitorSnapshotPublishFrames(');
 const side=(name,ordinary,fast,publisher)=>`namespace ${name} {
 static std::mutex g_monitorSnapshotMx;
@@ -31,7 +56,7 @@ static std::size_t ordinaryTextCalls=0;
 static std::string& observedPacketTextView(Output& output,std::uint64_t now){++ordinaryTextCalls;return output.packetTextView(now);}
 static std::string unguardedOrdinary(Output& frameOutput,std::uint64_t nowMs){std::string monitorFpsText;${currentUnguarded.replace('frameOutput.packetTextView(nowMs)','observedPacketTextView(frameOutput,nowMs)')}return monitorFpsText;}
 static std::string ordinary(Output& frameOutput,std::uint64_t nowMs,TargetIdentity game={2077,99}){std::string monitorFpsText;${ordinary.replace('frameOutput.packetTextView(nowMs)','observedPacketTextView(frameOutput,nowMs)')}\nreturn monitorFpsText;}
-static void fast(Output& frameOutput,std::uint64_t frameNow,unsigned long long iterGeneration){${fast}\n}
+static void fast(Output& frameOutput,std::uint64_t frameNow,unsigned long long iterGeneration,const std::function<bool()>& publishCurrent={}){${fast}\n}
 }`;
 const cpp=String.raw`
 #define NOMINMAX
@@ -129,6 +154,26 @@ int main(int argc,char**argv){check(argc==2,"report path required");json cases=j
  {std::string x="late",y=x;before::monitorSnapshotPublishFrames(7,epoch+100,x);after::monitorSnapshotPublishFramesBorrowed(7,epoch+100,y);check(meta(before::g_monitorSnapshot)==meta(after::g_monitorSnapshot)&&after::g_monitorSnapshot.seq==31,"mode change at existing barrier rejects late borrowed publication");}
  resetCache();after::g_monitorSnapshot.fpsText.reserve(1024*1024);{std::string text="{}";after::monitorSnapshotPublishFramesBorrowed(7,epoch+100,text);check(after::g_monitorSnapshot.fpsText=="{}"&&text.capacity()<=16384,"old corrupt cache reserve cannot escape into recycled serializer buffer");}
  cases.push_back("publisher generation, invalid cache, stop barrier, document caps and recycled capacity are bounded");
+ // Late revocation may occur without a generation change. Test the extracted
+ // fast call and production borrowed commit, not a direct fake publisher.
+ {
+  resetCache();Output revoked;
+  revoked.bind(2077,99,epoch-10000);
+  revoked.hardware(epoch/1000,144,90,70,30,"fixture",epoch,6.9,3000);
+  const auto unchanged=meta(after::g_monitorSnapshot);
+  bool current=true;unsigned calls=0;
+  after::barrier=[&]{current=false;};
+  const auto permit=[&]{++calls;return current;};
+  after::fast(revoked,epoch+100,7,permit);
+  check(meta(after::g_monitorSnapshot)==unchanged&&after::g_monitorSnapshotOversizeDrops==0,"revoked same-generation fast publication mutated the retained snapshot");
+  check(calls==1,"fast publisher rechecks the current permit after the barrier once");
+  after::barrier={};current=true;
+  after::fast(revoked,epoch+200,7,permit);
+  const auto& recorded=after::g_monitorSnapshot;
+  check(calls==2&&recorded.seq==32&&recorded.generation==7&&recorded.collectedAt==epoch+200&&recorded.heartbeatAt==epoch+200&&recorded.hwinfoOkAt==epoch,"live fast publication advances exactly one receipt without renewing health");
+  check(json::parse(recorded.fpsText)["fps"]==144&&recorded.topText==unchanged["top"].get_ref<const std::string&>(),"live current receipt publishes only the accepted FPS family");
+ }
+ cases.push_back("late same-generation permit revocation at fast publication; one fresh affirmative control");
  // Repeated source transitions: real receipt timestamps, no actual collection.
  resetCache();a.reset();b.reset();bind(a,b);
  std::mt19937 rng(0x594d4343U);
@@ -215,8 +260,28 @@ int main(int argc,char**argv){check(argc==2,"report path required");json cases=j
 
 fs.writeFileSync(out+'/frame-buffer.cpp',cpp);
 const batch=out+'/compile-run.bat';fs.writeFileSync(batch,['@echo off','call "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul','if errorlevel 1 exit /b %ERRORLEVEL%',`cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DUNICODE /D_UNICODE "${out}/frame-buffer.cpp" /I"${root}/native" /Fo"${out}/frame-buffer.obj" /Fe"${out}/frame-buffer.exe"`,'if errorlevel 1 exit /b %ERRORLEVEL%',`"${out}/frame-buffer.exe" "${out}/RESULT.json"`,'exit /b %ERRORLEVEL%',''].join('\r\n'));
-const run=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',timeout:60000,maxBuffer:3e6});
-fs.writeFileSync(out+'/COMPILE-RUN.log',(run.stdout||'')+(run.stderr||''));assert.equal(run.status,0,(run.stdout||'')+(run.stderr||''));
+const run=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',timeout:60000,maxBuffer:3e6,cwd:out,env});
+if(run.error)throw run.error;
+const diagnostic=(run.stdout||'')+(run.stderr||'');
+if(omitCurrent){
+ assert.equal(run.status,1,diagnostic);
+ assert.deepEqual(diagnostic.split(/\r?\n/).filter(line=>line.startsWith('FAIL ')),
+  ['FAIL revoked same-generation fast publication mutated the retained snapshot']);
+ assert(!fs.existsSync(out+'/RESULT.json'),'Negative control wrote a positive receipt');
+ console.log('NEGATIVE_CONTROL_CAUGHT: omitted late/current predicate');
+ return;
+}
+assert.equal(run.status,0,diagnostic);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
-fs.writeFileSync(out+'/SOURCE-PINS.json',JSON.stringify({source,before:{ordinary:sha(oldPart('ORDINARY')),fast:sha(oldPart('FAST')),publisher:sha(oldPart('PUBLISH'))},after:{ordinary:sha(ordinary),fast:sha(fast),publisher:sha(publisher)},frameOutput:sha(fs.readFileSync(source+'/native/monitor_frame_output.h')),contract:sha(fs.readFileSync(source+'/native/monitor_snapshot_contract.h')),test:sha(fs.readFileSync(new URL(import.meta.url)))},null,2));
-const result=JSON.parse(fs.readFileSync(out+'/RESULT.json','utf8'));assert(result.ok);console.log(JSON.stringify({ok:result.ok,checks:result.checks,comparisons:result.comparisons,cases:result.cases,operations:result.operations},null,2));
+const pins={source,before:{ordinary:sha(oldPart('ORDINARY')),fast:sha(oldPart('FAST')),publisher:sha(oldPart('PUBLISH'))},after:{ordinary:sha(ordinary),fast:sha(fast),publisher:sha(publisher)},main:sha(bytes[0]),frameOutput:sha(bytes[1]),contract:sha(bytes[2]),baselineFixture:sha(bytes[3]),test:sha(fs.readFileSync(new URL(import.meta.url)))};
+const result=JSON.parse(fs.readFileSync(out+'/RESULT.json','utf8'));assert(result.ok===true);
+for(const [i,file] of inputs.entries())assert(fs.readFileSync(admittedInput(file)).equals(bytes[i]),'Frame buffer input changed: '+file);
+if(evidence){
+ fs.writeFileSync(evidence+'/RESULT.json',JSON.stringify(result,null,2),{flag:'wx'});
+ fs.writeFileSync(evidence+'/SOURCE-PINS.json',JSON.stringify(pins,null,2),{flag:'wx'});
+}
+console.log(JSON.stringify({ok:result.ok,checks:result.checks,comparisons:result.comparisons,cases:result.cases,operations:result.operations},null,2));
+ });
+}
+if(explicit)withHwinfoFixtureOutput(explicit,'frame-buffer-receipt',runFixture);
+else runFixture(null);

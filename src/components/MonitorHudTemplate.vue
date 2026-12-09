@@ -27,6 +27,7 @@ const visibleFields = computed<HudMetricToggles>((previous) => {
   return previous && sameHudFields(previous, next) ? previous : next;
 });
 const fpsValid = computed(() => fpsReady.value && hudMetricAvailable(props.data, 'fps'));
+const fpsLabel = computed(() => fpsValid.value && props.data.fpsSource === 'hwinfo-lossless-presented' ? 'LS FPS' : 'FPS帧数');
 // Keep proof admission above live; only the render-read immutable view may stay stable.
 // Full signatures keep direct reactive previews and all appearance switches live.
 const renderAppearance = computed(() => JSON.stringify(props.appearance));
@@ -373,7 +374,7 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
     <div v-if="honeycomb && summary" class="hud-honeycomb-primary">
       <section v-if="visibleFields.fps" class="hud-honeycomb-fps" data-hud-group="帧率" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'">
         <strong class="hud-honeycomb-fps-value" :class="{'hud-honeycomb-fps-value--missing':!fpsValid}"><template v-if="fpsValid"><span :class="{'hud-honeycomb-accessible-value':honeycombSegments}">{{hudValue(renderData,'fps')}}</span><MonitorHoneycombDigits v-if="honeycombSegments" :value="hudValue(renderData,'fps')" /></template><span v-else class="hud-honeycomb-placeholder">FPS</span></strong>
-        <span class="hud-honeycomb-fps-caption">FPS帧数</span>
+        <span class="hud-honeycomb-fps-caption">{{ fpsLabel }}</span>
       </section>
       <section v-if="duetMetrics.length" class="hud-honeycomb-readouts" data-hud-group="CPU">
         <div v-for="metric in duetMetrics" :key="metric.id" class="hud-honeycomb-reading" :data-hud-metric="metric.id">
@@ -385,7 +386,7 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
     <div v-else-if="duetSummary" class="hud-duet" :class="{'hud-duet--unmeasured':!duetAlignment.fontSize}" :style="duetStyle">
       <section v-if="visibleFields.fps" ref="duetHero" class="hud-duet-hero" data-hud-group="帧率">
         <div class="hud-duet-fps" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'">
-          <span class="hud-fps-label hud-duet-caption">FPS帧数</span>
+          <span class="hud-fps-label hud-duet-caption">{{ fpsLabel }}</span>
           <div ref="duetLine" class="hud-duet-line"><strong ref="duetNumber" :class="{'hud-duet-number--missing': !fpsValid}"><template v-if="fpsValid"><span v-for="(digit,index) in hudValue(renderData,'fps')" :key="index" class="hud-duet-digit">{{digit}}</span></template><span v-else class="hud-duet-placeholder">FPS</span></strong><i class="hud-duet-baseline" aria-hidden="true"></i></div>
         </div>
       </section>
@@ -404,7 +405,7 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
     <div v-for="(column, index) in groupColumns" :key="index" class="hud-column">
     <section v-for="group in column" :key="group.key" class="hud-group" :data-hud-group="group.name" :data-hud-section="group.key" :style="[groupStyle(group), group.name === '帧率' ? fpsShellStyle : undefined]">
       <div v-if="group.name === '帧率' && (visibleFields.fps || graphVisible)" class="hud-fps-stack" :class="{ 'hud-fps-stack--graph-only': !visibleFields.fps }">
-      <div v-if="visibleFields.fps" class="hud-fps" :class="{ 'hud-fps--missing': !fpsValid }" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'"><span class="hud-fps-label">FPS帧数</span><strong :class="{'hud-honeycomb-fps-value':honeycombSegments}"><template v-if="fpsValid"><span :class="{'hud-honeycomb-accessible-value':honeycombSegments}">{{ hudValue(renderData, 'fps') }}</span><MonitorHoneycombDigits v-if="honeycombSegments" :value="hudValue(renderData,'fps')" /></template><span v-else class="hud-fps-placeholder">FPS</span></strong></div>
+      <div v-if="visibleFields.fps" class="hud-fps" :class="{ 'hud-fps--missing': !fpsValid }" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'"><span class="hud-fps-label">{{ fpsLabel }}</span><strong :class="{'hud-honeycomb-fps-value':honeycombSegments}"><template v-if="fpsValid"><span :class="{'hud-honeycomb-accessible-value':honeycombSegments}">{{ hudValue(renderData, 'fps') }}</span><MonitorHoneycombDigits v-if="honeycombSegments" :value="hudValue(renderData,'fps')" /></template><span v-else class="hud-fps-placeholder">FPS</span></strong></div>
         <div v-if="graphVisible" class="hud-chart hud-chart--fps" data-hud-metric="frametimeGraph">
           <svg viewBox="0 0 240 40" preserveAspectRatio="none" role="img" aria-label="帧时间曲线，单位毫秒" data-curve-state="live"><polyline v-for="(path, i) in framePaths" :key="i" :points="path" fill="none" stroke="var(--hud-accent)" stroke-width="1.5" /></svg>
         </div>

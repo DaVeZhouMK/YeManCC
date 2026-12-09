@@ -3,7 +3,7 @@ import { captureKeyFeedbackAction, captureKeyFeedbackControlChange, captureKeyFe
 // [AI:USER:MONITOR] “显示监控”控制显示，“弹出提示”独立；切自定义/RTSS→使用选中的输出，切页不等于关闭监控。
 // 编辑→修改当前模板；返回→回到监控页。缺数据如实显示未知/无数据，不能把预览、期望转速或TDP上限当实测。
 // 输出恢复与失败状态按实际结果呈现；具体协调读 bridge/monitorOutputCoordinator.ts，UI/手柄共性见 [AI:UI:*]。
-import { readMonitorCpuName } from '@/bridge/monitorHardwareMetadata';
+import { subscribeMonitorCpuName } from '@/bridge/monitorHardwareMetadata';
 import SettingsSections from '@/components/SettingsSections.vue';
 import { computed, nextTick, onMounted, onActivated, onDeactivated, onUnmounted, reactive, ref, shallowRef, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
@@ -23,7 +23,7 @@ import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from
 import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
-import { setRtssZoom } from '@/bridge/yeman';
+import { captureRtssOverlayPower, setRtssZoom } from '@/bridge/yeman';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
 import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
 import { createMonitorLiveEdits, type MonitorEditConfirmation } from '@/bridge/monitorLiveEdits';
@@ -35,7 +35,7 @@ const prefs = reactive(normalizeMonitorOutput());
 const loading = ref(true), editBusy = ref(false), outputChoiceBusy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
 const templateSwitching=ref(false);
 const busy = computed(() => editBusy.value || outputChoiceBusy.value || templateSwitching.value);
-const applied = ref<AppliedMonitorOutput>('unknown'), backend = ref(false), ymccAvailable = ref(false);
+const applied = ref<AppliedMonitorOutput>('unknown'), ymccAvailable = ref(false);
 const editorElement=ref<HTMLElement|null>(null),editorHeight=ref(0);
 let editorResize:ResizeObserver|null=null,editorFitFrame:number|null=null;
 function fitEditorViewport(){
@@ -85,11 +85,13 @@ watch(() => [prefs.enabled, prefs.output, prefs.ymcc.underlay] as const, (next, 
   else syncGameLogo();
 });
 let offTdpState: (() => void) | null = null, offSnapshot: (() => void) | null = null;
+let offCpuName: (() => void) | null = null;
 let previewAge: ReturnType<typeof createHudAgeLease> | null = null;
 let projectSnapshot: (() => void) | null = null;
 watch(() => prefs.ymcc.fields.clock, () => { projectSnapshot?.(); });
 function stopSnapshotView() {
   projectSnapshot = null;
+  offCpuName?.(); offCpuName = null;
   previewAge?.dispose(); previewAge = null;
   offGameLogo?.(); offGameLogo = null; previewGameLogo.value = '';
   offTdpState?.(); offTdpState = null; liveTdpState.value = null;
@@ -104,6 +106,8 @@ function startSnapshotView() {
   const project = projectSnapshot = () => age.accept(hudFromUniformSnapshot(liveSnapshot.value, Date.now(), liveTdpState.value, prefs.ymcc.fields.clock === true,cpuName.value));
   offTdpState = subscribeMonitorTdpState(value => { liveTdpState.value = value; project(); });
   offSnapshot = subscribeMonitorSnapshot(snapshot => { liveSnapshot.value = snapshot; project(); });
+  try { if (!cpuName.value) offCpuName = subscribeMonitorCpuName(name => { cpuName.value = name; projectSnapshot?.(); }); }
+  catch { /* optional display label */ }
 }
 const metricSettingsGroup=(metric:typeof HUD_METRICS[number])=>metric.id==='tdpLimit'||metric.id==='cpuPower'?'TDP':metric.group==='附加'?'电池':metric.group;
 const fieldColumns=(_group:string)=>props.editorVariant==='a'?3:2;
@@ -130,7 +134,7 @@ async function refresh() {
     Object.assign(prefs, selectableMonitorOutput(saved));
     const runtime = await readMonitorOutputRuntime(saved);
     if (!active || epoch !== readEpoch) return;
-    applied.value = runtime.applied; backend.value = runtime.backend; ymccAvailable.value = runtime.ymccAvailable;
+    applied.value = runtime.applied; ymccAvailable.value = runtime.ymccAvailable;
     const mismatch = prefs.enabled && prefs.output === 'rtss' &&
       (runtime.applied !== 'rtss' || runtime.rtssTemplate !== prefs.rtssTemplate || runtime.rtssScale !== prefs.rtssScale);
     failed.value = !props.previewOnly && mismatch;
@@ -150,35 +154,55 @@ function adoptSaved(saved: MonitorOutputPreferences) {
     Object.assign(prefs, normalizeMonitorOutput({...saved, ymcc: {...saved.ymcc, dragX, dragY, dragLocked, dragRevision}}));
   } else Object.assign(prefs, saved);
 }
-async function applyMonitorOutput(snapshot: MonitorOutputPreferences) {
-  const result = await monitorOutputCoordinator.apply(snapshot);
+function captureEditorOwner() {
+  if (!isNativeRuntime) return { key: 'browser', current: () => true };
+  try {
+    const key = sharedPowerOperationKey(getSharedPowerLifecycle());
+    const rtssPower = captureRtssOverlayPower();
+    const powerPublicationRevision = rtssPower.publicationRevision;
+    if (!key || typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision)) return null;
+    const current = () => { try { rtssPower.check(); return true; } catch { return false; } };
+    return { key: `${key}:${powerPublicationRevision}`, current, rtssPower,
+      receipt: { powerScope: rtssPower.powerScope, powerPublicationRevision, check: rtssPower.check } };
+  } catch { return null; }
+}
+type EditorOwner = NonNullable<ReturnType<typeof captureEditorOwner>>;
+function monitorSliderScope() {
+  return active ? presetPower() : undefined;
+}
+async function applyMonitorOutput(snapshot: MonitorOutputPreferences, owner?: EditorOwner) {
+  const result = owner && isNativeRuntime ? await monitorOutputCoordinator.applyExplicit(snapshot, owner.current)
+    : await monitorOutputCoordinator.apply(snapshot);
+  if (owner?.current() === false) return;
   if (active && (result.ok || result.phase !== 'preflight')) applied.value = result.applied;
   // Do not surface a secondary RTSS OSD warning when the requested desktop HUD is already off.
   if (!result.ok && (snapshot.enabled || result.confirmedOff !== 'ymcc')) throw Error(result.reason);
-  if (active) { if (result.ok) backend.value = true; failed.value = false; status.value = ''; }
+  if (active) { failed.value = false; status.value = ''; }
 }
-const liveEdits = createMonitorLiveEdits<MonitorOutputPreferences, MonitorEditorChange>({
+const liveEdits = createMonitorLiveEdits<MonitorOutputPreferences, MonitorEditorChange, EditorOwner>({
   snapshot: () => normalizeMonitorOutput(prefs),
-  save: (_, changes) => saveMonitorEditorChanges(changes),
+  save: (_, changes, owner) => saveMonitorEditorChanges(changes, owner?.receipt),
   settled: adoptSaved,
   apply: applyMonitorOutput,
   async steam() { /* Native Steam appearance has no user entry. */ },
-  async rtss(snapshot) { if (snapshot.output === 'rtss') await setRtssZoom(Math.round(snapshot.rtssScale / 20)); },
+  async rtss(snapshot, owner) { if (snapshot.output === 'rtss') await setRtssZoom(Math.round(snapshot.rtssScale / 20), owner?.rtssPower); },
   busy: value => { editBusy.value = value; },
   failure: error => { if (active) { status.value = String(error instanceof Error ? error.message : error); failed.value = true; } },
   timer: (callback, delay) => window.setTimeout(callback, delay), clearTimer: handle => window.clearTimeout(handle as number),
 });
 function liveChange(key: string, change: Omit<MonitorEditorChange, 'context'>,
   flags: {output?: boolean; rtss?: boolean; immediate?: boolean; confirmation?: MonitorEditConfirmation<MonitorOutputPreferences>; preview?: boolean} = {}) {
+  const owner = captureEditorOwner();
+  if (!owner) return;
   const context = monitorEditorContext(prefs);
   const { preview = true, ...intent } = flags;
   if (preview) change.update(prefs);
   ++readEpoch; failed.value = false;
-  liveEdits.request({ preferences: true, ...intent, change: { key, value: { context, ...change } } });
+  liveEdits.request({ preferences: true, ...intent, owner, change: { key, value: { context, ...change } } });
 }
-function saveSelection(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>) {
+function saveSelection(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>, owner: EditorOwner) {
   ++readEpoch;
-  return saveMonitorEditorChanges(new Map([[key, {context, ...change}]]));
+  return saveMonitorEditorChanges(new Map([[key, {context, ...change}]]), owner.receipt);
 }
 let outputChoiceWork: Promise<void> | undefined;
 function commitOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
@@ -194,28 +218,32 @@ function commitOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPre
 }
 async function applyOutputChoice(accepted: () => void, matches: (value: MonitorOutputPreferences) => boolean,
   update: (value: MonitorOutputPreferences) => void) {
+  const owner = captureEditorOwner();
+  if (!owner) return;
   const epoch = feedbackEpoch;
+  const current = () => active && epoch === feedbackEpoch && owner.current();
   const context = monitorEditorContext(prefs);
   outputChoiceBusy.value = true;
   failed.value = false;
   try {
     await liveEdits.flush();
-    if (!active || epoch !== feedbackEpoch) return;
+    if (!current()) return;
     if (failed.value) return;
-    const { saved } = await saveSelection('outputChoice', context, { matches, update });
+    const { saved } = await saveSelection('outputChoice', context, { matches, update }, owner);
+    if (!current()) return;
     if (!matches(saved)) throw Error('监控设置保存回读不一致');
     // A failed apply must keep the acknowledged preference available for retry.
-    if (active && epoch === feedbackEpoch) adoptSaved(saved);
-    await applyMonitorOutput(saved);
+    adoptSaved(saved);
+    await applyMonitorOutput(saved, owner);
   } catch (error) {
-    if (active && epoch === feedbackEpoch) {
+    if (current()) {
       status.value = String(error instanceof Error ? error.message : error);
       failed.value = true;
     }
     return;
   } finally { outputChoiceBusy.value = false; }
   await nextTick();
-  if (active && epoch === feedbackEpoch && matches(prefs)) accepted();
+  if (current() && matches(prefs)) accepted();
 }
 function choose(value: string | number, event: MouseEvent) {
   if (value !== 'rtss' && value !== 'desktop') return;
@@ -229,10 +257,12 @@ function chooseRtssTemplate(value: string | number, event: MouseEvent) {
   return commitOutputChoice(event, p => p.output === 'rtss' && p.rtssTemplate === value, p => { p.rtssTemplate = value; });
 }
 let hudChoiceWork: Promise<boolean> | undefined;
-function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?: () => boolean) {
+function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?: () => boolean, owner = captureEditorOwner()) {
   if (!active || loading.value || busy.value || templateSwitching.value || prefs.output !== 'ymcc') return;
+  if (!owner?.current()) return;
   const context = monitorHudChoiceContext(prefs);
   const epoch = feedbackEpoch;
+  const current = () => active && epoch === feedbackEpoch && owner.current() && (!admit || admit());
   outputChoiceBusy.value = true;
   failed.value = false;
   ++readEpoch;
@@ -241,10 +271,10 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
       // Drain preceding slider edits before the scoped write, but never copy an
       // unacknowledged dropdown value into their editable snapshot.
       await liveEdits.flush();
-      if (!active || epoch !== feedbackEpoch || failed.value || monitorHudChoiceContext(prefs) !== context || (admit && !admit())) return false;
-      const saved = await saveMonitorHudChoice(context, choice, admit);
+      if (!current() || failed.value || monitorHudChoiceContext(prefs) !== context) return false;
+      const saved = await saveMonitorHudChoice(context, choice, current, owner.receipt);
       if (!matchesMonitorHudChoice(saved, context, choice)) throw Error('监控设置保存回读不一致');
-      if (!active || epoch !== feedbackEpoch || monitorHudChoiceContext(prefs) !== context || (admit && !admit())) return false;
+      if (!current() || monitorHudChoiceContext(prefs) !== context) return false;
       // Keep a newer drag already delivered while the write was in flight.
       if ((prefs.ymcc.dragRevision ?? 0) > (saved.ymcc.dragRevision ?? 0)) {
         const {dragX, dragY, dragLocked, dragRevision} = prefs.ymcc;
@@ -253,7 +283,7 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
         Object.assign(prefs, saved);
       }
     } catch (error) {
-      if (active && epoch === feedbackEpoch && (!admit || admit())) {
+      if (current()) {
         if (error instanceof MonitorUnderlayChanged && choice.key === 'underlayImage' && monitorHudChoiceContext(prefs) === context &&
             prefs.ymcc.underlayPreset === 'custom' && (prefs.ymcc.underlayImage ?? '') === choice.from) {
           Object.assign(prefs, normalizeMonitorOutput({...prefs, ymcc: {...prefs.ymcc, underlayImage: error.image}}));
@@ -295,17 +325,20 @@ function chooseTemplate(value:HudTemplateId, event:MouseEvent) {
   },()=>confirm('InnerTabs'));
 }
 function commitTemplate(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>, accepted?: () => void) {
+  const owner = captureEditorOwner();
+  if (!owner) return;
   const epoch=feedbackEpoch;
+  const current = () => active && epoch === feedbackEpoch && owner.current();
   failed.value=false;
   templateSwitching.value=true;
   const work=(async()=>{
     try {
       await liveEdits.flush();
-      if(!active || epoch!==feedbackEpoch || failed.value)return;
-      const {saved,changed}=await saveSelection(key,context,change);
-      if(active && epoch===feedbackEpoch){adoptSaved(saved);if(changed.size && change.matches(prefs))accepted?.();}
+      if(!current() || failed.value)return;
+      const {saved,changed}=await saveSelection(key,context,change,owner);
+      if(current()){adoptSaved(saved);if(changed.size && change.matches(prefs))accepted?.();}
     } catch(error) {
-      if(active && epoch===feedbackEpoch){status.value='保存失败：'+String(error instanceof Error?error.message:error);failed.value=true;}
+      if(current()){status.value='保存失败：'+String(error instanceof Error?error.message:error);failed.value=true;}
     }
   })().finally(()=>{ if(templateWork===work){templateWork=undefined;templateSwitching.value=false;} });
   templateWork=work;
@@ -362,11 +395,11 @@ function fpsEmphasis(value: boolean, accepted: () => void) {
 }
 const underlayInput = ref<HTMLInputElement | null>(null), underlayImporting = ref(false), underlayPicking = ref(false), underlayError = ref('');
 const underlayBusy = computed(() => underlayPicking.value || underlayImporting.value);
-type UnderlayPicker = { context: string; power: string; from: string; controller?: AbortController; modeSaved?: Promise<boolean>; accepted?: () => void };
+type UnderlayPicker = { context: string; power: string; owner: EditorOwner; from: string; controller?: AbortController; modeSaved?: Promise<boolean>; accepted?: () => void };
 let underlayPicker: UnderlayPicker | undefined;
 function ownsUnderlayPicker(request: UnderlayPicker) { return underlayPicker === request; }
 function underlayPickerCurrent(request: UnderlayPicker) {
-  return active && ownsUnderlayPicker(request) && request.power === presetPower() && request.context === monitorHudChoiceContext(prefs);
+  return active && ownsUnderlayPicker(request) && request.owner.current() && request.power === presetPower() && request.context === monitorHudChoiceContext(prefs);
 }
 function finishUnderlayPicker(request = underlayPicker) {
   if (!request || !ownsUnderlayPicker(request)) return;
@@ -377,8 +410,9 @@ function finishUnderlayPicker(request = underlayPicker) {
 }
 function openUnderlayPicker(event: MouseEvent) {
   const power = presetPower();
-  if (!active || !power || loading.value || busy.value || underlayBusy.value) return;
-  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), power,
+  const owner = captureEditorOwner();
+  if (!active || !power || !owner || loading.value || busy.value || underlayBusy.value) return;
+  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), power, owner,
     from: prefs.ymcc.underlayImage ?? '', accepted: captureKeyFeedbackAction(event)});
 }
 async function showUnderlayPicker(request: UnderlayPicker) {
@@ -390,7 +424,7 @@ async function showUnderlayPicker(request: UnderlayPicker) {
   underlayPicking.value = true;
   const controller = request.controller = new AbortController();
   try {
-    const file = await pickNativeHudUnderlayFile(() => underlayPickerCurrent(request), controller.signal);
+    const file = await pickNativeHudUnderlayFile(() => underlayPickerCurrent(request), controller.signal, request.owner.receipt);
     if (file) await importUnderlayFile(file, request);
   } catch (error) { if (underlayPickerCurrent(request)) underlayError.value = error instanceof Error ? error.message : '图片选择失败'; }
   finally { finishUnderlayPicker(request); }
@@ -399,18 +433,19 @@ function chooseUnderlay(value: string | number, accepted: () => void) {
   const preset = HUD_UNDERLAY_PRESETS.find(item => item.value === value)?.value;
   if (!preset || underlayBusy.value) return;
   const power = presetPower();
-  if (!power) return;
+  const owner = captureEditorOwner();
+  if (!power || !owner) return;
   const autoPick = preset === 'custom';
-  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, autoPick ? undefined : accepted, () => power === presetPower());
+  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, autoPick ? undefined : accepted, () => power === presetPower(), owner);
   if (!modeSaved) return;
   underlayError.value = '';
   // Keep the browser's original user activation. The returned file still needs
   // the accepted custom mode, in the same template, before it can be imported.
   if (autoPick) {
-    const picking = showUnderlayPicker({context: monitorHudChoiceContext(prefs), power,
+    const picking = showUnderlayPicker({context: monitorHudChoiceContext(prefs), power, owner,
       from: prefs.ymcc.underlayImage ?? '', modeSaved});
     // The picker temporarily disables the dropdown that owns the mode cue.
-    void Promise.all([modeSaved, picking]).then(([saved]) => { if (saved) accepted(); });
+    void Promise.all([modeSaved, picking]).then(([saved]) => { if (saved && active && owner.current()) accepted(); });
   }
 }
 async function importUnderlay(event: Event) {
@@ -427,10 +462,10 @@ async function importUnderlayFile(file: File, request: UnderlayPicker) {
   try {
     if (request.modeSaved && !await request.modeSaved) return;
     if (!current()) return;
-    const image = await prepareHudUnderlayFile(file);
-    if (image === request.from || !current()) return;
+    const image = await prepareHudUnderlayFile(file, current);
+    if (image === null || image === request.from || !current()) return;
     await hudChoiceWork;
-    if (current()) await commitHudChoice({key: 'underlayImage', from: request.from, value: image}, request.accepted, current);
+    if (current()) await commitHudChoice({key: 'underlayImage', from: request.from, value: image}, request.accepted, current, request.owner);
   }
   catch (error) { if (current()) underlayError.value = error instanceof Error ? error.message : '图片导入失败'; }
   finally { if (ownsUnderlayPicker(request)) underlayImporting.value = false; }
@@ -588,7 +623,7 @@ function activateEditor(event: MouseEvent, action: 'edit' | 'close') {
   if (action === 'edit') emit('edit', captureKeyFeedbackPopupActivation(event));
   else emit('close', captureKeyFeedbackPopupActivation(event));
 }
-onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavigation); observeEditorViewport(); if(!props.previewOnly)void readMonitorCpuName().then(name=>{if(active){cpuName.value=name;projectSnapshot?.();}}); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); startSnapshotView(); void refresh(); });
+onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavigation); observeEditorViewport(); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); startSnapshotView(); void refresh(); });
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
 onUnmounted(() => { window.removeEventListener('gp:page-command',templatePictureNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
@@ -602,7 +637,7 @@ defineExpose({ flushEdits });
   <SegButton class="monitor-overview-output-modes" :model-value="monitorOutputChoice(prefs)" :options="MONITOR_OUTPUTS" color="accent" full :disabled="loading||busy" :gp-row="0" :commit="choose" />
   <div class="monitor-overview-controls"><Toggle :model-value="prefs.enabled" label="显示监控" :disabled="loading||busy" :gp-row="1" :gp-col="0" :commit="enabled"/><Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="loading||busy" :gp-row="1" :gp-col="1" :commit="popupEnabled"/><Toggle :model-value="prefs.gamepadStatusEnabled" label="手柄映射" :disabled="loading||busy" :gp-row="1" :gp-col="2" :commit="gamepadStatusEnabled"/></div>
   <div v-if="prefs.gamepadStatusEnabled" class="monitor-gamepad-scale">
-    <Slider :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
+    <Slider :edit-scope="monitorSliderScope" :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
       :step="GAMEPAD_MAPPING_SCALE.step" :accelerate="false" label="手柄映射大小" unit="%" :disabled="loading || busy"
       :gp-row="2" :gp-col="2" @update:model-value="v => gamepadScaleCommit(v, false)" @commit="gamepadScaleCommit" />
     <label class="monitor-gamepad-appearance"><span>外观</span><Dropdown :model-value="prefs.gamepadStatusAppearance"
@@ -613,7 +648,7 @@ defineExpose({ flushEdits });
    <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="2" :gp-col="0" :commit="chooseVisibility"/></label>
    <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="1" :commit="chooseCrosshair" /></label>
   </div>
-  <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" :commit="chooseRtssTemplate"/><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
+  <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" :commit="chooseRtssTemplate"/><Slider :edit-scope="monitorSliderScope" :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
   <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="4" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
   <p v-if="failed" class="monitor-overview-error" role="alert">{{status}}</p>
  </section>
@@ -663,7 +698,7 @@ defineExpose({ flushEdits });
 
 
       <div v-if="prefs.gamepadStatusEnabled" class="monitor-gamepad-scale">
-        <Slider :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
+        <Slider :edit-scope="monitorSliderScope" :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
           :step="GAMEPAD_MAPPING_SCALE.step" :accelerate="false" label="手柄映射大小" unit="%" :disabled="loading || busy"
           :gp-row="1" :gp-col="2" @update:model-value="v => gamepadScaleCommit(v, false)" @commit="gamepadScaleCommit" />
         <label class="monitor-gamepad-appearance"><span>外观</span><Dropdown :model-value="prefs.gamepadStatusAppearance"
@@ -679,7 +714,7 @@ defineExpose({ flushEdits });
     </section><div v-if="prefs.output==='rtss'"><section class="card rtss-output-card">
       <h3 class="card-title">RTSS 模板与大小</h3>
       <SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading || busy" gp-row="2" :commit="chooseRtssTemplate" />
-      <div class="monitor-slider-stack"><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading || busy" :gp-row="4" @update:model-value="v => rtssCommit(v, false)" @commit="rtssCommit" /></div>
+      <div class="monitor-slider-stack"><Slider :edit-scope="monitorSliderScope" :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading || busy" :gp-row="4" @update:model-value="v => rtssCommit(v, false)" @commit="rtssCommit" /></div>
     </section></div></template><template #appearance><section class="card appearance-card">
           <h3 class="card-title">{{ editingTemplate }}模板 外观</h3>
           <div class="monitor-select-grid">
@@ -693,12 +728,12 @@ defineExpose({ flushEdits });
           </div>
           <div class="monitor-hardware-names"><Toggle :model-value="prefs.ymcc.showCpuName===true" label="CPU 显示设备名称" :disabled="loading || busy" :gp-row="7" :gp-col="0" :commit="(value, accepted) => toggleHardwareName('showCpuName', value, accepted)" /><Toggle :model-value="prefs.ymcc.showGpuName===true" label="GPU 显示设备名称" :disabled="loading || busy" :gp-row="7" :gp-col="1" :commit="(value, accepted) => toggleHardwareName('showGpuName', value, accepted)" /></div>
           <div class="monitor-slider-stack" v-if="prefs.output === 'ymcc'">
-            <Slider :model-value="Math.round((prefs.ymcc.textScale ?? 1.2)*100)" :min="50" :max="HUD_TEXT_SCALE_MAX * 100" :step="5" :accelerate="false" label="监控文字倍率" title="仅改变文字字号；完整可见会缩小预览，原始尺寸可查看实际字号。" unit="%" :gp-row="7.5" :disabled="loading || busy" @update:model-value="v=>appearance('textScale',v/100)" @commit="v=>appearance('textScale',v/100,true)" />
-            <Slider :model-value="Math.round((1 - (prefs.ymcc.underlayOpacity ?? .28)) * 100)" :min="0" :max="100" :step="1" :accelerate="false" label="图片透明度" unit="%" :gp-row="8" :disabled="loading || busy" @update:model-value="v => appearance('underlayOpacity', 1 - v / 100)" @commit="v => appearance('underlayOpacity', 1 - v / 100, true)" />
-            <Slider :model-value="Math.round(prefs.ymcc.scale * 100)" :min="20" :max="200" :step="5" :accelerate="false" label="监控整体大小" unit="%" :gp-row="9" :disabled="loading || busy" @update:model-value="v => appearance('scale', v / 100)" @commit="v => appearance('scale', v / 100, true)" />
-            <Slider :model-value="Math.round(prefs.ymcc.saturation * 100)" :min="0" :max="100" :step="5" :accelerate="false" label="文字对比度/饱和度" unit="%" :gp-row="10" :disabled="loading || busy" @update:model-value="v => appearance('saturation', v / 100)" @commit="v => appearance('saturation', v / 100, true)" />
-            <Slider :model-value="Math.round(prefs.ymcc.opacity * 100)" :min="0" :max="100" :step="1" :accelerate="false" label="背景不透明度" unit="%" :gp-row="11" :disabled="loading || busy" @update:model-value="v => appearance('opacity', v / 100)" @commit="v => appearance('opacity', v / 100, true)" />
-            <component :is="editorVariant==='a'?'section':'details'" class="monitor-refinements" aria-label="细节外观"><h4 v-if="editorVariant==='a'" class="monitor-refinements-title">细节外观</h4><summary v-else tabindex="0" aria-label="细化外观">细化外观</summary><Slider :model-value="prefs.ymcc.radius" :min="0" :max="18" :step="1" label="圆角" unit="px" :gp-row="12" :disabled="loading || busy" @update:model-value="v => appearance('radius', v)" @commit="v => appearance('radius', v, true)" /><Slider :model-value="prefs.ymcc.gap" :min="4" :max="16" :step="1" label="内容间距" unit="px" :gp-row="13" :disabled="loading || busy" @update:model-value="v => appearance('gap', v)" @commit="v => appearance('gap', v, true)" /></component>
+            <Slider :edit-scope="monitorSliderScope" :model-value="Math.round((prefs.ymcc.textScale ?? 1.2)*100)" :min="50" :max="HUD_TEXT_SCALE_MAX * 100" :step="5" :accelerate="false" label="监控文字倍率" title="仅改变文字字号；完整可见会缩小预览，原始尺寸可查看实际字号。" unit="%" :gp-row="7.5" :disabled="loading || busy" @update:model-value="v=>appearance('textScale',v/100)" @commit="v=>appearance('textScale',v/100,true)" />
+            <Slider :edit-scope="monitorSliderScope" :model-value="Math.round((1 - (prefs.ymcc.underlayOpacity ?? .28)) * 100)" :min="0" :max="100" :step="1" :accelerate="false" label="图片透明度" unit="%" :gp-row="8" :disabled="loading || busy" @update:model-value="v => appearance('underlayOpacity', 1 - v / 100)" @commit="v => appearance('underlayOpacity', 1 - v / 100, true)" />
+            <Slider :edit-scope="monitorSliderScope" :model-value="Math.round(prefs.ymcc.scale * 100)" :min="20" :max="200" :step="5" :accelerate="false" label="监控整体大小" unit="%" :gp-row="9" :disabled="loading || busy" @update:model-value="v => appearance('scale', v / 100)" @commit="v => appearance('scale', v / 100, true)" />
+            <Slider :edit-scope="monitorSliderScope" :model-value="Math.round(prefs.ymcc.saturation * 100)" :min="0" :max="100" :step="5" :accelerate="false" label="文字对比度/饱和度" unit="%" :gp-row="10" :disabled="loading || busy" @update:model-value="v => appearance('saturation', v / 100)" @commit="v => appearance('saturation', v / 100, true)" />
+            <Slider :edit-scope="monitorSliderScope" :model-value="Math.round(prefs.ymcc.opacity * 100)" :min="0" :max="100" :step="1" :accelerate="false" label="背景不透明度" unit="%" :gp-row="11" :disabled="loading || busy" @update:model-value="v => appearance('opacity', v / 100)" @commit="v => appearance('opacity', v / 100, true)" />
+            <component :is="editorVariant==='a'?'section':'details'" class="monitor-refinements" aria-label="细节外观"><h4 v-if="editorVariant==='a'" class="monitor-refinements-title">细节外观</h4><summary v-else tabindex="0" aria-label="细化外观">细化外观</summary><Slider :edit-scope="monitorSliderScope" :model-value="prefs.ymcc.radius" :min="0" :max="18" :step="1" label="圆角" unit="px" :gp-row="12" :disabled="loading || busy" @update:model-value="v => appearance('radius', v)" @commit="v => appearance('radius', v, true)" /><Slider :edit-scope="monitorSliderScope" :model-value="prefs.ymcc.gap" :min="4" :max="16" :step="1" label="内容间距" unit="px" :gp-row="13" :disabled="loading || busy" @update:model-value="v => appearance('gap', v)" @commit="v => appearance('gap', v, true)" /></component>
           </div>
         </section></template><template #fields-actions><div class="monitor-field-header-actions">
       <button type="button" class="monitor-fields-reset" :disabled="templateControlsDisabled" data-gp-row="13" data-gp-col="0" data-key-feedback-own-cue :aria-label="'重置模板'+editingTemplate" :title="resetPresetTitle" @click="resetTemplate">{{editorVariant==='a'?'重置模板'+editingTemplate:'重置'}}</button>
@@ -711,7 +746,7 @@ defineExpose({ flushEdits });
         </button>
       </div>
       <div class="monitor-fields-head"><h3 class="card-title">自定义数据</h3><div class="monitor-fields-actions"><div ref="presetPanel" class="monitor-data-preset-slider" data-gp-slider-draft @gp:slider-edit-start="beginPresetEdit" @gp:slider-edit-cancel="cancelPresetEdit">
-        <Slider :model-value="dataPresetStep" require-edit-start :min="0" :max="dataPresetOptions.length - 1" :step="1" :accelerate="false" label="数据预设" :value-text="dataPresetLabel" :disabled="templateControlsDisabled" :gp-row="15" :gp-col="0" @update:model-value="draftPresetStep" @commit="commitPresetStep" />
+        <Slider :edit-scope="monitorSliderScope" :model-value="dataPresetStep" require-edit-start :min="0" :max="dataPresetOptions.length - 1" :step="1" :accelerate="false" label="数据预设" :value-text="dataPresetLabel" :disabled="templateControlsDisabled" :gp-row="15" :gp-col="0" @update:model-value="draftPresetStep" @commit="commitPresetStep" />
         <div class="monitor-preset-ticks" aria-hidden="true"><span v-for="(option,index) in dataPresetOptions" :key="option.value" :class="{active:index===dataPresetStep}" :style="{left:(index / (dataPresetOptions.length - 1) * 100)+'%'}">{{option.label}}</span></div>
       </div></div></div>
       <div class="monitor-fields-workbench">
@@ -722,7 +757,7 @@ defineExpose({ flushEdits });
           <div class="monitor-field-grid" :data-grid-category="group.name" :style="{'--metric-columns':fieldColumns(group.name),'--metric-rows':Math.ceil(group.metrics.length/fieldColumns(group.name))}">
             <div v-for="(metric, mi) in group.metrics" :key="metric.id" :data-field="metric.id" :data-interface-ready="metric.ready" :title="metric.id === 'tdpLimit' ? '当前 AC/DC 下 YMCC 后端确认下发的 TDP 上限（包括浮动临时值）；非保存最大值、非 HWiNFO 功耗，也不是持续硬件回读。切换/失败/未确认显示 —' : (metric.id === 'fanSpeed' || metric.id === 'fanSpeedBar') ? 'YMCC 当前已开启控制下的期望转速百分比，非 RPM；设备不支持或回执未知时无读数。图形和数字共用统一来源。' : metric.ready ? '可映射现有 YMCC 统一接口' : '扩展字段：真实统一接口待扩展'">
               <Toggle :aria-label="group.name + ' · ' + hudMetricControlLabel(metric)" :model-value="prefs.ymcc.fields[metric.id]" :label="hudMetricControlLabel(metric)" compact :disabled="loading || busy" :gp-row="editorVariant==='a'?16+Math.floor(mi/fieldColumns(group.name))*2:15+Math.floor(mi/2)" :gp-col="editorVariant==='a'?mi%fieldColumns(group.name):FIELD_CATEGORY_COLUMNS+mi%2" :commit="(value, accepted) => field(metric.id, value, accepted)" />
-              <div v-if="hasNumericText(metric) && prefs.ymcc.fields[metric.id]" class="monitor-value-scaling"><Slider :model-value="Math.round((prefs.ymcc.valueScales?.[metric.id]??1)*100)" :min="50" :max="300" :step="5" :accelerate="false" label="数值大小" :aria-label="metric.label+' 数值倍率'" unit="%" :disabled="loading || busy" :gp-row="editorVariant==='a'?17+Math.floor(mi/fieldColumns(group.name))*2:15.5+Math.floor(mi/2)" :gp-col="editorVariant==='a'?mi%fieldColumns(group.name):FIELD_CATEGORY_COLUMNS+mi%2" @update:model-value="v=>valueScale(metric.id,v)" @commit="v=>valueScale(metric.id,v,true)" /></div>
+              <div v-if="hasNumericText(metric) && prefs.ymcc.fields[metric.id]" class="monitor-value-scaling"><Slider :edit-scope="monitorSliderScope" :model-value="Math.round((prefs.ymcc.valueScales?.[metric.id]??1)*100)" :min="50" :max="300" :step="5" :accelerate="false" label="数值大小" :aria-label="metric.label+' 数值倍率'" unit="%" :disabled="loading || busy" :gp-row="editorVariant==='a'?17+Math.floor(mi/fieldColumns(group.name))*2:15.5+Math.floor(mi/2)" :gp-col="editorVariant==='a'?mi%fieldColumns(group.name):FIELD_CATEGORY_COLUMNS+mi%2" @update:model-value="v=>valueScale(metric.id,v)" @commit="v=>valueScale(metric.id,v,true)" /></div>
             </div>
           </div>
         </section>

@@ -1,16 +1,18 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 
 from compare_display_field_snapshots import compare
+from fixtures.sleep_residency.output_scope import bind_output_environment, fixture_temporary_directory
 
 
 class DisplaySnapshotTests(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory())
+        directory = self.enterContext(fixture_temporary_directory(Path(__file__).absolute().parents[1],
+                                                                  prefix='ymcc-display-field-'))
         self.before, self.after = (Path(directory) / name for name in ('before.json', 'after.json'))
         self.before.write_text(json.dumps(self.snapshot('before', '04:00:00', '04:00:01.0000001')))
         self.after.write_text(json.dumps(self.snapshot('after', '04:00:04', '04:00:05')))
@@ -53,9 +55,11 @@ class DisplaySnapshotTests(unittest.TestCase):
         self.assertNotIn('added', result['activePaths'])
         self.assertEqual(result['desktop']['added'][0]['deviceName'], 'DISPLAY1')
         self.assertEqual(result['after']['finishedLocal'], after['finishedLocal'])
-        run = subprocess.run([sys.executable, str(Path(__file__).with_name('compare_display_field_snapshots.py')),
-                              str(self.before), str(self.after)], capture_output=True, text=True)
-        self.assertEqual(run.returncode, 2)
+        env = os.environ.copy()
+        bind_output_environment(self.before.parent, env)
+        run = subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('compare_display_field_snapshots.py')),
+                              str(self.before), str(self.after)], capture_output=True, text=True, env=env)
+        self.assertEqual(run.returncode, 2, run.stderr)
         self.assertEqual(json.loads(run.stdout), result)
 
     def test_bad_desktop_keeps_active_path_comparison(self):

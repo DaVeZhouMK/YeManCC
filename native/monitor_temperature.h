@@ -2,18 +2,21 @@
 #include <cmath>
 #include <cstdint>
 #include <string_view>
+#include "monitor_scalar_units.h"
 
 namespace ymcc::monitortemperature {
 // Reading kind in the HWiNFO SM2 header, independent of the display language.
 constexpr std::uint32_t untyped = 0, temperature = 1;
 enum class Unit { Unknown, Celsius, Fahrenheit };
 
-enum class CpuReading { None, Excluded, DieAverage, Package, Control };
+enum class CpuReading { None, Excluded, CoreTemperatures, DieAverage, Package, Control, TctlTdie };
 
 template<class Text>
 inline CpuReading cpuReading(const Text& label) {
+    if(label=="cpu (tctl/tdie)")return CpuReading::TctlTdie;
     if(label=="cpu package")return CpuReading::Package;
     if(label=="cpu die (average)")return CpuReading::DieAverage;
+    if(label=="core temperatures")return CpuReading::CoreTemperatures;
     constexpr auto missing=std::string_view::npos;
     if(label.find("cpu")==missing||(label.find("tctl")==missing&&label.find("tdie")==missing))return CpuReading::None;
     if(label.find("power")!=missing||label.find("voltage")!=missing||label.find("rpm")!=missing||
@@ -45,8 +48,11 @@ inline Unit explicitUnit(std::string_view unit) {
 inline Unit sourceUnit(std::uint32_t type, std::string_view unit) {
     if (type != temperature && type != untyped) return Unit::Unknown;
     if (const auto explicitValue = explicitUnit(unit); explicitValue != Unit::Unknown) return explicitValue;
-    // Only a typed temperature can survive an absent or unrecognized display unit.
-    return type == temperature ? Unit::Celsius : Unit::Unknown;
+    if (type != temperature) return Unit::Unknown;
+    const MonitorFoldedText folded(unit);
+    if (std::isfinite(monitorunits::watts(folded, 1.)) || folded=="mw" || folded=="kw") return Unit::Unknown;
+    // Old layouts may omit temperature units, but an explicit power unit is never Celsius.
+    return Unit::Celsius;
 }
 
 // The v2 UTF-8 unit field must not accept any legacy code-page aliases.

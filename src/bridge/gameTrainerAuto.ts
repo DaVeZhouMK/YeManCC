@@ -39,7 +39,8 @@ export function startGameTrainerAutoPrepare(): () => void {
   let catalogDueAt = catalogNextCheck(Date.now());
   let restoreCatalogDueAt = true;
   let catalogOpenUntil = 0;
-  let catalogAttempt: { hintRead: AbortController | null } | null = null;
+  type CatalogAttempt = { hintRead: AbortController | null; refreshStarted: boolean };
+  let catalogAttempt: CatalogAttempt | null = null;
   const retireCatalogHint = () => {
     const read = catalogAttempt?.hintRead;
     if (!read) return;
@@ -59,7 +60,8 @@ export function startGameTrainerAutoPrepare(): () => void {
       if (Date.now() < Math.max(catalogDueAt, catalogOpenUntil)) { scheduleCatalog(); return; }
       const generation = getSettingsGeneration();
       const catalogObservation = catalogEpoch;
-      const attempt = catalogAttempt = { hintRead: restoreCatalogDueAt ? new AbortController() : null };
+      const attempt: CatalogAttempt = { hintRead: restoreCatalogDueAt ? new AbortController() : null, refreshStarted: false };
+      catalogAttempt = attempt;
       const catalogCurrent = () => catalogAttempt === attempt && !stopped && !paused && catalogObservation === catalogEpoch &&
         getUiSetting('trainerAutoPrepare') && generation === getSettingsGeneration();
       try {
@@ -73,6 +75,7 @@ export function startGameTrainerAutoPrepare(): () => void {
           if (Date.now() < Math.max(catalogDueAt, catalogOpenUntil)) return;
         }
         if (!hasCatalogDemand()) return;
+        attempt.refreshStarted = true;
         const result = await refreshGameTrainerData();
         if (!catalogCurrent()) return;
         if (result.catalog?.updated && game && hasCatalogDemand() && getGameTrainerState(detectedGameName(game), game.path)?.state === 'unavailable') {
@@ -186,6 +189,9 @@ export function startGameTrainerAutoPrepare(): () => void {
     if (timer !== null) clearTimeout(timer);
     if (catalogTimer !== null) clearTimeout(catalogTimer);
     timer = catalogTimer = null;
+    // A retired receipt may have left a newer durable deadline. Read it in
+    // the next Ready scope before scheduling another refresh.
+    if (catalogAttempt?.refreshStarted) restoreCatalogDueAt = true;
     retireCatalogHint();
     retirePreparation();
   }, () => { if (paused) { paused = false; initializePreferences(); schedule(); scheduleCatalog(); } }, () => {

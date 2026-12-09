@@ -2853,18 +2853,45 @@ int wmain(int argc, wchar_t** argv) {
     // REQUIRED default-log contract for sleep repair; no frequent log opt-in.
     reset(root, L"sleep-required-evidence-off");
     unsigned requiredSleepFacts=0;
+    const json restoreStages={{"observeRead",1},{"prewriteRead",0},{"write",0},{"readback",0},
+        {"readbackMismatch",0},{"softwareSkippedAfterSnapshotFailure",2},{"stop","none"}};
     for(const char* event:{"user-initiated-sleep","abnormal-sleep-live-source-start","abnormal-sleep-live-source-gap",
         "abnormal-sleep-armed","abnormal-sleep-evidence-state","abnormal-sleep-deadline","abnormal-sleep-request",
         "abnormal-sleep-request-result","abnormal-sleep-owned-retry-result","abnormal-sleep-finished",
         "s0-low-power-residency","static-wake-delay-armed","static-wake-delay-canceled","static-wake-scan-start",
         "static-wake-scan-result","static-wake-restore-result"}) {
-        sgRecordFact(event,{{"mandatoryEvidence",true},{"detailLogsRequired",false}});++requiredSleepFacts;
+        json details={{"mandatoryEvidence",true},{"detailLogsRequired",false}};
+        if (std::string_view(event)=="static-wake-restore-result") {
+            details["status"]={{"failed",2},{"restorePending",1585}};
+            details["restoreFailureStages"]=restoreStages;
+        }
+        sgRecordFact(event,details);++requiredSleepFacts;
     }
     const auto mandatorySleepRows=readRows(L"sleep-facts.log");
     check("required-sleep-source-decision-action-cancel-facts-survive-default-detail-off",mandatorySleepRows.size()==requiredSleepFacts&&g_sgFacts.size()==requiredSleepFacts);
     check("required-sleep-evidence-preserves-event-and-fields",mandatorySleepRows.front()["event"]=="user-initiated-sleep"&&mandatorySleepRows.back()["event"]=="static-wake-restore-result"&&mandatorySleepRows.back()["details"]["detailLogsRequired"]==false);
     check("required-sleep-evidence-does-not-enable-high-frequency-stream",!fspath::exists(fspath::path(g_testRoot)/L"native-detail.log")&&!g_domainLogEnabled[1]);
     check("static-summary-retained-errors-are-not-labeled-fresh-failures",mandatorySleepRows.back()["payloadSemantics"]["currentItemReadbackVerified"].is_null()&&mandatorySleepRows.back()["payloadSemantics"]["actualWritesThisOperation"].is_null()&&mandatorySleepRows.back()["details"]["mandatoryEvidence"]==true);
+    check("static-restore-stages-remain-separate-from-retained-status-with-detail-off",
+          mandatorySleepRows.back()["details"]["restoreFailureStages"]==restoreStages&&
+          mandatorySleepRows.back()["details"]["status"]["restorePending"]==1585&&
+          !mandatorySleepRows[mandatorySleepRows.size()-2]["details"].contains("restoreFailureStages"));
+
+    reset(root, L"sleep-restore-prerequisite-ordinal-off");
+    const std::uint64_t prerequisiteOrdinal=17;
+    sgRecordFact("static-wake-auto-restore-start", {{"trigger","scan-prerequisite"},
+        {"generation",7},{"restorePending",1430},{"restorePrerequisiteOrdinal",prerequisiteOrdinal}});
+    sgRecordFact("static-wake-restore-result", {{"trigger","automatic-scan-prerequisite"},
+        {"ok",false},{"status",{{"restorePending",1271}}},{"restorePrerequisiteOrdinal",prerequisiteOrdinal}});
+    sgRecordFact("static-wake-auto-skipped", {{"reason","restore-prerequisite-failed"},
+        {"generation",7},{"retry",false},{"restorePrerequisiteOrdinal",prerequisiteOrdinal}});
+    const auto prerequisiteRows=readRows(L"sleep-facts.log");
+    check("static-prerequisite-ordinal-persists-in-all-three-ordinary-receipts-with-detail-off",
+          prerequisiteRows.size()==3&&prerequisiteRows[0]["event"]=="static-wake-auto-restore-start"&&
+          prerequisiteRows[1]["event"]=="static-wake-restore-result"&&prerequisiteRows[2]["event"]=="static-wake-auto-skipped"&&
+          std::all_of(prerequisiteRows.begin(),prerequisiteRows.end(),[&](const json& row){
+              return row["details"]["restorePrerequisiteOrdinal"]==prerequisiteOrdinal;
+          })&&!fspath::exists(fspath::path(g_testRoot)/L"native-detail.log")&&!g_domainLogEnabled[1]);
 
 
     reset(root, L"off");
@@ -3478,7 +3505,7 @@ static void episodeLogProbe(ymcc::VirtualStartProtection& protection,unsigned lo
     sgRecordDeviceChange(7, false, 35, false, true, false, true);
     const auto typedDetail = readRows(L"native-detail.log");
     check("typed-device-compact-and-inline-samples-stay-in-detailed-file", typedDetail.size()==2 &&
-          typedDetail.at(0).at("event")=="sleep-device-tree-sample" && typedDetail.at(0).at("idleDetailsV1")==1 &&
+          typedDetail.at(0).at("event")=="sleep-device-tree-sample" && typedDetail.at(0).value("idleDetailsV2",0)==1 &&
           !typedDetail.at(0).contains("details") && typedDetail.at(1).at("details").at("standbyAgeMs")==35 &&
           readRows(L"native-lifecycle.log").empty() && readRows(L"sleep-facts.log")==typedFacts);
 ''' + marker)
@@ -3708,7 +3735,10 @@ int wmain(int argc,wchar_t**argv){
     })
     static_checks.update({
         "R117-export-index-locates-physical-slot-results": 'physicalSlotGuardEvidenceFile=native-lifecycle.log(changes),native-detail.log(repeats)' in source,
-        "R114-export-includes-rotated-native-lifecycle": 'addRotated(appDir + L"\\\\native-lifecycle.log");' in source,
+        "R114-export-includes-rotated-native-lifecycle": (
+            'const auto nativeLifecycleLogPath = appDir + L"\\\\native-lifecycle.log";\n        addRotated(nativeLifecycleLogPath);' in source
+            and all(call in add_rotated for call in ('addFile(base);', 'addFile(base + L".1");',
+                                                     'addFile(base + L".prev");', 'addFile(base + L".previous");'))),
         "R114-export-index-locates-helper-facts": 'inputHelperAuthorityEvidenceFile=native-lifecycle.log event=input-host.native-helper-diagnostic detailLoggingRequired=0' in source,
         "R114-export-index-locates-owned-game-plan": 'ownedGameReconnectEvidenceFile=native-lifecycle.log event=hidhide.owned-game-reconnect-plan detailLoggingRequired=0' in source,
     })

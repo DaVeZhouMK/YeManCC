@@ -858,8 +858,9 @@ static bool inputHostStart() {
                     inheritedWriterPath,inputHostTargetReturnMachineBinding())));
                 if(!session->ready()){failure=session->error().reason;error=session->error().win32Error;}
                 else if(!ymcc::nativeRefreshWriter::LaunchScope::reconcilePrevious(*session,error,failure)){}
-                else if(nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd &&
-                        session->record()->nativeVisibility && !currentDonor)failure="native-visibility-return-still-owned";
+                else if(nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd && !currentDonor &&
+                        session->record()->nativeVisibility && !ymcc::nativeRefreshWriter::startupRefreshOnly(*session->record()))
+                    failure="native-visibility-return-still-owned";
                 else{
                     const auto readyNow=inputHostStartProtectionNow();const auto readyView=g_virtualStartProtection.view(readyNow);
                     const auto readyRemaining=nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd?

@@ -1,7 +1,7 @@
 import { fs } from './api';
-import { invoke, IpcPostError, IpcRemoteError, on } from './ipc';
+import { invoke, IpcPostError, IpcRemoteError, isNativeRuntime, on } from './ipc';
 import { detectGame, getCurrentGame, isCurrentGameTarget, type GameTargetIdentity } from './gamedetect';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 import type { TaskPower } from './yeman';
 
 export interface GameCtlResult {
@@ -737,8 +737,9 @@ export async function hasSuspendedState(rootPid?: number, processCreated?: strin
 }
 
 /** Release the exact JoyXoff backend through native control; never a shell toggle. */
-export async function closeJoyxoffIfRunning(): Promise<boolean> {
-  const result = await invoke<{ ok: boolean; closed: boolean; stateKnown: boolean; error?: string }>('mouseMode.releaseJoyxoff', {});
+export async function closeJoyxoffIfRunning(permit?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>): Promise<boolean> {
+  if (permit && !permit.current()) return false;
+  const result = await invoke<{ ok: boolean; closed: boolean; stateKnown: boolean; error?: string }>('mouseMode.releaseJoyxoff', permit?.wire ?? {});
   if (!result.ok || !result.stateKnown) throw new Error(result.error || 'JoyXoff 关闭未确认');
   return result.closed === true;
 }
@@ -750,6 +751,7 @@ export interface MouseModeState {
   policyChanged?: boolean;
   desktopMousePreset?: number;
   savedMode?: 'auto' | 'on' | 'off' | null;
+  savedBackend?: MouseBackend;
   scene?: string;
   policyReason?: string;
   pending?: boolean;
@@ -798,21 +800,28 @@ export interface MouseBootContext {
   extensions: Record<string, unknown>;
 }
 
+function mouseControlPower() {
+  if (!isNativeRuntime) return {};
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit?.current()) throw new Error('电源状态已变化，请在唤醒后重试鼠标操作。');
+  return permit.wire;
+}
+
 export async function setMouseBackend(backend: MouseBackend, bootContext?: MouseBootContext, signal?: AbortSignal): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setBackend', { backend, ...(bootContext ? { bootContext } : {}) }, { timeoutMs: 30000, signal });
+  return invoke<MouseModeState>('mouseMode.setBackend', { backend, ...mouseControlPower(), ...(bootContext ? { bootContext } : {}) }, { timeoutMs: 30000, signal });
 }
 
 export async function setMouseModeEnabled(on: boolean, bootContext?: MouseBootContext): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.set', { on, ...(bootContext ? { bootContext } : {}) });
+  return invoke<MouseModeState>('mouseMode.set', { on, ...mouseControlPower(), ...(bootContext ? { bootContext } : {}) });
 }
 
 export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext, signal?: AbortSignal, expectedMode?: MouseModeState['savedMode'], desktopMousePreset?: number): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...(bootContext ? { bootContext } : {}),
+  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...mouseControlPower(), ...(bootContext ? { bootContext } : {}),
     ...(expectedMode === undefined ? {} : { expectedMode }), ...(desktopMousePreset === undefined ? {} : { desktopMousePreset }) }, { signal });
 }
 
 export async function toggleMouseMode(): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.toggle', {});
+  return invoke<MouseModeState>('mouseMode.toggle', mouseControlPower());
 }
 
 export async function getGameInputRedistState(): Promise<GameInputRedistState> {

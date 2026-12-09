@@ -1,13 +1,13 @@
 """Independent capability-audit negative controls; no hardware or real source tree."""
 import json
 import pathlib
-import tempfile
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 import unittest
 from oem_controller_contract_audit import audit, DECK, ZONE, LEGIONS
 
 class ControllerContractTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-controller-contract-')
         self.root = pathlib.Path(self.tmp.name)
         self.hc = self.root / "HC"
         files = {

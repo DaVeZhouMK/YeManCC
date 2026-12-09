@@ -2,7 +2,7 @@
 // Steam process, power and shell are inert ports. Local Windows token queries
 // and token closes are real; foreign identity is injected, not cross-session coverage.
 static void commandNeed(bool value,const char* message){if(!value)throw std::runtime_error(message);}
-static void commandReset(){fixture::reset();g_exitRequested=false;g_aiFanMockSession.isolated=false;fixturePowerGeneration=fixturePowerPublication=1;fixturePowerSerial=fixturePowerSequence=0;fixturePowerReady=fixturePowerKnown=true;fixturePowerPending=fixturePowerThrow=false;}
+static void commandReset(){fixture::reset();g_exitRequested=false;g_aiFanMockSession.isolated=false;fixturePowerGeneration=fixturePowerPublication=1;fixturePowerSerial=fixturePowerSequence=0;fixturePowerReady=fixturePowerKnown=true;fixturePowerPending=fixturePowerThrow=false;actionRefreshes=manualLinks=desktopFences=deckyActions=cssActions=0;afterActionRefresh={};actionPower={};}
 static json commandArgs(bool mode=false){json args={{"pid",uint32_t(123)},{"birth","456"},{"userInitiated",true}};if(mode)args["mode"]="bigpicture";return args;}
 static bool commandRecovery(const std::string& mode,const std::function<bool()>& admit,const std::function<bool()>& owner){
     const ymcc::steamsession::Session session{LR"(X:\InertSteam)",123,42,456};
@@ -323,6 +323,27 @@ static int runCommandOutlet(int argc,char** argv){
             fixture::onShell=[]{++fixturePowerGeneration;};
             const auto result=handlers.at("steam.ui.stop")(commandArgs());
             commandNeed(result.value("ok",false)&&fixture::shells==1&&fixture::closes==1,"late power retirement does not erase an already accepted stop submission");
+            commandNeed(actionRefreshes==0,"a retired stop cannot queue successor observation");
+        }},
+        {"set-followup-power-retired",[]{
+            afterActionRefresh=[]{++fixturePowerSequence;};
+            const auto result=handlers.at("steam.uiMode.set")(commandArgs(true));
+            commandNeed(result.value("ok",false)&&fixture::shells==1&&actionRefreshes==1,"accepted mode receipt survives follow-up retirement");
+            commandNeed(!manualLinks&&!deckyActions&&!cssActions,"next Ready cannot accept the old manual admission");
+        }},
+        {"set-followup-identity-retired",[]{
+            afterActionRefresh=[]{++fixture::accountEpoch;};
+            auto args=commandArgs(true);args["mode"]="desktop";
+            const auto result=handlers.at("steam.uiMode.set")(args);
+            commandNeed(result.value("ok",false)&&fixture::shells==1&&actionRefreshes==1,"accepted desktop receipt survives follow-up retirement");
+            commandNeed(!desktopFences&&!manualLinks,"retired account epoch cannot apply the desktop fence to a successor");
+        }},
+        {"set-followup-current",[]{
+            fixturePowerSequence=8;fixturePowerSerial=3;
+            afterActionRefresh=[]{++fixturePowerPublication;};
+            const auto result=handlers.at("steam.uiMode.set")(commandArgs(true));
+            commandNeed(result.value("ok",false)&&fixture::shells==1&&actionRefreshes==1&&manualLinks==1&&deckyActions==1&&cssActions==1,"same Ready retains the normal explicit follow-up");
+            commandNeed(actionPower.observedNotificationSequence==8&&actionPower.suspendSerial==3&&actionPower.publicationRevision==1,"mode refresh gets the original power ticket");
         }},
         {"show-late-exit",[]{
             fixture::onRead=[]{g_exitRequested=true;};
@@ -515,6 +536,46 @@ static int runCommandOutlet(int argc,char** argv){
             commandNeed(!result.value("ok",true)&&fixture::lookups==0&&fixture::shells==0,"omitted manual owner cannot grant a command");
         }},
 #endif
+        {"manual-ipc-queue-keeps-original-power",[]{
+            for(const std::string cmd:{"steam.ui.showBigPicture","steam.ui.stop","steam.uiMode.set"}){
+                for(int scenario=0;scenario<9;++scenario){
+                    commandReset();
+                    const bool set=cmd=="steam.uiMode.set";
+                    if(set)fixture::state["mode"]="desktop";
+                    auto args=commandArgs(set);
+                    if(scenario==3){args["powerScope"]=json::array({1,0,0});++fixturePowerSequence;}
+                    if(scenario==4){fixturePowerReady=false;args["_nativeSteamActionPower"]=json::array({1,0,0});}
+                    if(scenario==5||scenario==7)args["powerScope"]=json::array({1,0,0});
+                    if(scenario==7)args["_nativeSteamActionPower"]=json::array({9,9,9});
+                    const auto worker=ingressWorkers.at(cmd);
+                    const auto queued=scenario==6?IpcFn([worker](const json& a){return worker(a,{});}):bindManualSteamIpc(worker,args);
+                    if(scenario==0)++fixturePowerGeneration;
+                    if(scenario==1)++fixturePowerSerial;
+                    if(scenario==2)++fixturePowerSequence;
+                    if(scenario==4)fixturePowerReady=true;
+                    if(scenario==5)++fixturePowerPublication;
+                    if(scenario==8)fixtureRevocations.revoke(); // All public fields remain identical.
+                    const auto result=queued(args);
+                    if(scenario==5||scenario==7){
+                        commandNeed(result.value("ok",false)&&fixture::shells==1,"same original scope executes once after ordinary publication / internal field stripped");
+                    }else{
+                        commandNeed(result.value("reason",std::string{})=="power-not-current"&&fixture::snapshots==0&&fixture::reads==0&&fixture::lookups==0&&fixture::shells==0&&actionRefreshes==0&&manualLinks==0&&deckyActions==0&&cssActions==0,"retired or unstamped queued request cannot borrow Ready or run effects");
+                    }
+                    if(scenario==8)commandNeed(handlers.at(cmd)(commandArgs(set)).value("ok",false)&&fixture::shells==1,"new explicit request after revocation uses a new admission");
+                }
+            }
+        }},
+        {"manual-ipc-sticky-revocation-at-last-lookup",[]{
+            fixture::onLookup=[]{fixtureRevocations.revoke();};
+            const auto result=handlers.at("steam.ui.stop")(commandArgs());
+            commandNeed(!result.value("ok",true)&&fixture::lookups==1&&fixture::shells==0,"sticky revocation after lookup prevents shell with current public fields");
+        }},
+        {"manual-ipc-late-receipt-does-not-authorize-followup",[]{
+            fixture::state["mode"]="desktop";
+            afterActionRefresh=[]{fixtureRevocations.revoke();};
+            const auto result=handlers.at("steam.uiMode.set")(commandArgs(true));
+            commandNeed(result.value("ok",false)&&fixture::shells==1&&actionRefreshes==1&&manualLinks==0&&deckyActions==0&&cssActions==0,"already dispatched result remains, retired followup cannot open link admission");
+        }},
         {"manual-malformed-before-lookup",[]{
             auto args=commandArgs(true);args["mode"]="shutdown";bool threw=false;try{handlers.at("steam.uiMode.set")(args);}catch(const std::runtime_error&){threw=true;}
             commandNeed(threw&&fixture::lookups==0&&fixture::shells==0,"manual command allowlist remains before process lookup");

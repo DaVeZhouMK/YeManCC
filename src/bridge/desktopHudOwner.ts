@@ -6,8 +6,10 @@ import { equalSettingsDocuments } from './settingsBaseline';
 import type { DesktopHudFrame } from './desktopHudProtocol';
 import { hudWirePreferences, hudWireData } from './monitorHudWire';
 import type { OutputAck, MonitorOutputCurrent } from './monitorOutputCoordinator';
+import type { MonitorTemplatePower } from './monitorOutput';
+import type { SharedPowerWriteScope } from './powerLifecycleState';
 export interface DesktopHudTarget {pid:number;processCreated:string;}
-export interface DesktopHudEvent {id:number;nonce:string;reason?:string;seq?:number;visible?:boolean;armed?:boolean;visibilityRevision?:number;placement?:unknown;sourcePlacement?:unknown;sourcePosition?:unknown;template?:unknown;revision?:unknown;sourceTemplate?:unknown;sourceRevision?:unknown;}
+export interface DesktopHudEvent {id:number;nonce:string;reason?:string;seq?:number;visible?:boolean;armed?:boolean;visibilityRevision?:number;placement?:unknown;sourcePlacement?:unknown;sourcePosition?:unknown;template?:unknown;revision?:unknown;sourceTemplate?:unknown;sourceRevision?:unknown;powerScope?:unknown;powerPublicationRevision?:unknown;}
 export interface DesktopHudOwnerDeps {
   scope?:'global'|'game';target():DesktopHudTarget|null;nonce():string;now():number;sample():HudData;acquire():()=>void;
   // Read the resident YMCC policy owner's protected state; never detect here.
@@ -16,11 +18,13 @@ export interface DesktopHudOwnerDeps {
   availabilityRecovered?():void;
   visibilityTerminal?():void;
   visibilityAllowed?():boolean; // Existing host intent/shared-power admission; no detector.
+  captureFramePower?():SharedPowerWriteScope|null;
   invoke<T>(command:string,args:unknown,signal?:AbortSignal):Promise<T>;
   observe(listener:(name:string,event:DesktopHudEvent)=>void):()=>void;
   setTimer(fn:()=>void,ms:number):unknown;clearTimer(id:unknown):void;
-  placementChanged?(value:HudDragPlacement, prior:HudDragPlacement, admit:(saved:MonitorOutputPreferences)=>boolean):Promise<void>;
-  templateChanged?(template:HudTemplateId,revision:number,admit:(saved:MonitorOutputPreferences)=>boolean):Promise<MonitorOutputPreferences|undefined>;
+  placementChanged?(value:HudDragPlacement, prior:HudDragPlacement, admit:(saved:MonitorOutputPreferences)=>boolean,power?:MonitorTemplatePower):Promise<void>;
+  interactionPower?(event:DesktopHudEvent):MonitorTemplatePower|null;
+  templateChanged?(template:HudTemplateId,revision:number,admit:(saved:MonitorOutputPreferences)=>boolean,power?:MonitorTemplatePower):Promise<MonitorOutputPreferences|undefined>;
   changed?():void;
   externalClock?:boolean;
   acquireClock?():()=>void;
@@ -31,10 +35,17 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
   let owned:{id:number;nonce:string;target:DesktopHudTarget|null;ready:boolean;painted:boolean;prepared:boolean;actualVisible:boolean;visibilityRevision:number;seq:number;sending:boolean;current?:MonitorOutputCurrent;offSource:(()=>void)|null}|null=null;
   let opening:Opening|null=null,creating:Opening|null=null;
   let createRevision:number|undefined;
+  let availabilitySerial=0,latestAvailability=0;
   const rememberRevision=(value?:number)=>{if(value!==undefined&&Number.isSafeInteger(value)&&value>0&&value>(createRevision??0))createRevision=value;};
   type CreateStatus={available:boolean;id:number;hiddenConfirmed?:boolean;settledCreateNonce?:string;createRevision?:number;createIdle?:boolean;recoveryBlocked?:boolean};
-  const retiredByStatus=(state:CreateStatus|null,expected?:number)=>expected!==undefined&&state?.id===0&&state.hiddenConfirmed===true&&
-    state.createIdle===true&&state.createRevision!==undefined&&Number.isSafeInteger(state.createRevision)&&state.createRevision>expected;
+  const emptyStatus=(state:CreateStatus|null)=>state?.id===0&&(
+    // Legacy status had no create protocol. With the current protocol, a
+    // reentrant read during Create can have id=0 but does not prove quiescence.
+    (state.createIdle===undefined&&state.createRevision===undefined&&(state.hiddenConfirmed===undefined||state.hiddenConfirmed===true))||
+    state.hiddenConfirmed===true&&state.createIdle===true&&state.createRevision!==undefined&&
+    Number.isSafeInteger(state.createRevision)&&state.createRevision>0);
+  const retiredByStatus=(state:CreateStatus|null,expected?:number)=>expected!==undefined&&emptyStatus(state)&&
+    state?.createRevision!==undefined&&state.createRevision>expected;
   let timer:unknown=null,uncertain=true,lastSend=-Infinity;
   let frameScope=new AbortController(),frameHeld=false;
   let templateFirstSeq=1,lastTemplateRequest=0;
@@ -70,8 +81,11 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       const request={deadline:deps.now()+5000,expire:(reason:string)=>{if(finish()){transport?.abort();reject(Error(reason));}}};
       const abort=()=>request.expire(expired);
       function finish(){if(done)return false;done=true;calls.delete(request);scope?.removeEventListener('abort',abort);if(fallback!==null)deps.clearTimer(fallback);releaseClock();return true;}
+      const timeout=()=>request.expire('原生 HUD 请求超时：'+command);
+      // A WebView receipt may run before a due timer or the next Native pulse.
+      const expireIfDue=()=>{if(!done&&deps.now()>=request.deadline)timeout();};
       calls.add(request);
-      fallback=deps.setTimer(()=>request.expire('原生 HUD 请求超时：'+command),5000);
+      fallback=deps.setTimer(timeout,5000);
       scope?.addEventListener('abort',abort,{once:true});
       if(scope?.aborted)abort();
       if(clockError&&command!=='desktopHud.close')request.expire(clockError);
@@ -79,8 +93,8 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       // Dispatch alone cannot establish hidden state.
       if(command==='desktopHud.frame'&&scope?.aborted)return;
       void deps.invoke<T>(command,args,transport?.signal??(command==='desktopHud.create'||command==='desktopHud.frame'?scope:undefined)).then(value=>{
-        rawSettled?.();if(finish())resolve(value);else late?.(value);
-      }).catch(error=>{rawSettled?.();if(finish())reject(error);});
+        expireIfDue();rawSettled?.();if(finish())resolve(value);else late?.(value);
+      }).catch(error=>{expireIfDue();rawSettled?.();if(finish())reject(error);});
     });
   }
   function acknowledgeClose(own:{id:number;nonce:string},closed:boolean){
@@ -93,9 +107,12 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
     uncertain=true;
     void call<boolean>('desktopHud.close',{hudId:result.id,nonce}).then(closed=>acknowledgeClose(result,closed)).catch(()=>{});
   }
-  function expireOpening(reason='独立 HUD 创建/绘制回执超时。'){
+  const openingElapsed=(attempt:Opening|null=opening)=>attempt!==null&&deps.now()>=attempt.deadline;
+  function expireOpening(reason='独立 HUD 创建/绘制回执超时。',reclaimUnadopted?:()=>void){
     if(!opening)return;
-    uncertain=true;settle({confirmed:false,reason});void closeOwn(reason);changed();
+    uncertain=true;settle({confirmed:false,reason});
+    if(reclaimUnadopted)reclaimUnadopted();else void closeOwn(reason);
+    changed();
   }
   function retireClosedCreate(pending:Opening,id:number|null,reason:string){
     pending.closedId=id;
@@ -104,48 +121,53 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
     ++retirementRevision;uncertain=false;pending.transport.abort();changed();
   }
   async function closeOwn(reason:string,current?:MonitorOutputCurrent):Promise<OutputAck>{
-    if(current&&!await currentNow(current))return {confirmed:false,reason:expired};
+    const closeScope=frameScope.signal,entryEpoch=epoch;
+    if(current&&!await currentNow(current)||closeScope.aborted||ended||entryEpoch!==epoch)return {confirmed:false,reason:expired};
     let releaseClock=()=>{};
     // Keep one control lease across sample release, status and native close.
     try{releaseClock=deps.acquireClock?.()??(()=>{});}catch{}
     try{
-    ++epoch;if(owned||creating)uncertain=true;stopTick();settle({confirmed:false,reason});
-    const own=owned;
-    if(!own){
-      if(creating){uncertain=true;return {confirmed:false,reason:'旧独立 HUD 创建请求仍在途，未确认关闭。'};}
-      const state=await call<{available:boolean;id:number;nonce?:string}>('desktopHud.status',{}).catch(()=>null);
-      if(current&&!await currentNow(current))return {confirmed:false,reason:expired};
-      if(state?.id===0){uncertain=false;return {confirmed:true};}
-      // Main-renderer recovery: only the native carrier's own descriptor may be
-      // reclaimed. A JS owner's empty map is never proof of a closed HWND.
-      if(state&&state.id>0&&typeof state.nonce==='string'){
-        const closed=await call<boolean>('desktopHud.close',scopedArgs({hudId:state.id,nonce:state.nonce},current)).catch(()=>false);
-        acknowledgeClose({id:state.id,nonce:state.nonce},closed);
-        if(current&&!await currentNow(current))return {confirmed:false,reason:expired};
-        uncertain=!closed;changed();return {confirmed:closed,reason:closed?undefined:'重载前的独立 HUD 关闭未确认。'};
+      const closeEpoch=++epoch;
+      if(owned||creating)uncertain=true;
+      stopTick();settle({confirmed:false,reason});
+      const own=owned;
+      // A power boundary or replacement operation retires the whole Close,
+      // including recovery that discovers an old descriptor via status.
+      const stillClosing=()=>!ended&&!closeScope.aborted&&epoch===closeEpoch&&!creating&&(!owned||owned===own);
+      if(!own){
+        if(creating){uncertain=true;return {confirmed:false,reason:'旧独立 HUD 创建请求仍在途，未确认关闭。'};}
+        const state=await call<CreateStatus&{nonce?:string}>('desktopHud.status',{},undefined,undefined,closeScope).catch(()=>null);
+        if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
+        if(emptyStatus(state)){uncertain=false;return {confirmed:true};}
+        // Main-renderer recovery: only the native carrier's own descriptor may be
+        // reclaimed. A JS owner's empty map is never proof of a closed HWND.
+        if(state&&state.id>0&&typeof state.nonce==='string'){
+          const closed=await call<boolean>('desktopHud.close',scopedArgs({hudId:state.id,nonce:state.nonce},current),undefined,undefined,closeScope).catch(()=>false);
+          if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
+          if(closed)acknowledgeClose({id:state.id,nonce:state.nonce},true);
+          else{uncertain=true;changed();}
+          return {confirmed:closed,reason:closed?undefined:'重载前的独立 HUD 关闭未确认。'};
+        }
+        uncertain=true;return {confirmed:false,reason:'原生独立 HUD 是否存在无法确认。'};
       }
-      uncertain=true;return {confirmed:false,reason:'原生独立 HUD 是否存在无法确认。'};
-    }
-    const closeEpoch=epoch,closeScope=frameScope.signal;
-    try{
-      if(current&&!await currentNow(current))return {confirmed:false,reason:expired};
-      const closed=await call<boolean>('desktopHud.close',scopedArgs({hudId:own.id,nonce:own.nonce},current));
-      acknowledgeClose(own,closed);
-      if(current&&!await currentNow(current))return {confirmed:false,reason:expired};
-      if(!closed){uncertain=true;return {confirmed:false,reason:'原生 HUD 关闭未确认。'};}
-      if(owned===own)owned=null;uncertain=false;changed();return {confirmed:true};
-    }catch{
-      const stillClosing=()=>!ended&&!closeScope.aborted&&epoch===closeEpoch&&(!owned||owned===own);
-      if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
-      const state=await call<CreateStatus>('desktopHud.status',{},undefined,undefined,closeScope).catch(()=>null);
-      if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
-      if(state?.id===0&&state.hiddenConfirmed===true){acknowledgeClose(own,true);return {confirmed:true};}
-      uncertain=true;changed();return {confirmed:false,reason:'原生 HUD 关闭回执丢失；没有开启另一输出。'};
-    }
+      try{
+        if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
+        const closed=await call<boolean>('desktopHud.close',scopedArgs({hudId:own.id,nonce:own.nonce},current),undefined,undefined,closeScope);
+        if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
+        if(!closed){uncertain=true;return {confirmed:false,reason:'原生 HUD 关闭未确认。'};}
+        acknowledgeClose(own,true);return {confirmed:true};
+      }catch{
+        if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
+        const state=await call<CreateStatus>('desktopHud.status',{},undefined,undefined,closeScope).catch(()=>null);
+        if(!stillClosing()||current&&!await currentNow(current)||!stillClosing())return {confirmed:false,reason:expired};
+        if(emptyStatus(state)&&state?.hiddenConfirmed===true){acknowledgeClose(own,true);return {confirmed:true};}
+        uncertain=true;changed();return {confirmed:false,reason:'原生 HUD 关闭回执丢失；没有开启另一输出。'};
+      }
     }finally{releaseClock();}
   }
   async function tick(){
     if(ended||frameHeld||!owned?.ready||!owned.offSource||owned.sending)return;
+    if(openingElapsed()){expireOpening();return;}
     if(!deps.externalClock)void verifyVisibility();
     const own=owned,at=epoch,scope=frameScope;own.sending=true;
     const currentFrame=()=>!ended&&owned===own&&epoch===at&&frameScope===scope&&!frameHeld;
@@ -153,6 +175,9 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       const current=own.current;
       if(current&&!await currentNow(current)){if(currentFrame()&&own.current===current)await closeOwn(expired);return;}
       if(!currentFrame())return;
+      if(openingElapsed()){expireOpening();return;}
+      const powerScope=deps.captureFramePower?.();
+      if(powerScope===null)return;
       const data=deps.sample();if(data.source!=='ymcc-uniform')throw Error('Fixture is forbidden in desktop product HUD');
       const frame:DesktopHudFrame={type:'desktop-hud',protocol:1,hudId:own.id,nonce:own.nonce,seq:++own.seq,
         expiresAt:deps.now()+6000,show:true,preferences:hudWirePreferences(prefs),data:hudWireData(data,prefs)};
@@ -163,8 +188,10 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
         frame.policyGame=game?{pid:game.pid,processCreated:game.processCreated}:null;
       }
       lastSend=deps.now();
-      const accepted=await call<boolean>('desktopHud.frame',scopedArgs({hudId:own.id,nonce:own.nonce,frame},current),undefined,undefined,scope.signal);
+      const accepted=await call<boolean|'power-changed'>('desktopHud.frame',scopedArgs({hudId:own.id,nonce:own.nonce,frame,...(powerScope?{powerScope}:{})},current),undefined,undefined,scope.signal);
       if(current&&currentFrame()&&own.current===current&&!await currentNow(current)){if(currentFrame()&&own.current===current)await closeOwn(expired);return;}
+      // The next existing pulse can submit a fresh frame; the carrier is still owned.
+      if(accepted==='power-changed')return;
       if(!accepted&&currentFrame()){await closeOwn('独立 HUD 数据/目标身份不再有效。');return;}
     }catch{if(currentFrame())await closeOwn('独立 HUD 数据发送未确认。');}
     finally{if(frameScope===scope)own.sending=false;if(!deps.externalClock&&currentFrame())timer=deps.setTimer(()=>{timer=null;void tick();},1000);}
@@ -223,11 +250,14 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
        (target!=='A'&&target!=='B')||target===before.ymccTemplate||event.sourceTemplate!==before.ymccTemplate||event.sourceRevision!==(before.ymccTemplateRevision??0)||
        typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<=(before.ymccTemplateRevision??0)||revision<=lastTemplateRequest)return;
     if(templateBusy)return;
+    const power=deps.interactionPower?.(event);
+    if(power===null)return;
+    const current=()=>{if(!visible())return false;try{power?.check();return true;}catch{return false;}};
     lastTemplateRequest=revision;
     const request={};templateBusy=request;
-    const reject=()=>{if(visible())templateRejected=revision;};
-    void change(target,revision,saved=>visible()&&before===prefs&&equalSettingsDocuments(saved,before)).then(saved=>{
-      if(!visible())return;
+    const reject=()=>{if(current())templateRejected=revision;};
+    void change(target,revision,saved=>current()&&before===prefs&&equalSettingsDocuments(saved,before),power).then(saved=>{
+      if(!current())return;
       if(!saved||saved.ymccTemplate!==target||saved.ymccTemplateRevision!==revision){reject();return;}
       // The shared preference publication may have installed this exact value already.
       if(prefs!==before&&!equalSettingsDocuments(prefs,saved)){reject();return;}
@@ -243,12 +273,14 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       sameHudDragCoordinates(next,prior)||typeof event.seq!=='number'||!Number.isSafeInteger(event.seq)||event.seq<firstSeq||event.seq>own.seq||
       event.sourceTemplate!==prefs.ymccTemplate||event.sourceRevision!==(prefs.ymccTemplateRevision??0)||event.sourcePosition!==prefs.ymcc.position||
       !matchesHudDragPlacement(prefs.ymcc,prior))return;
+    const power=deps.interactionPower?.(event);
+    if(power===null)return;
     const context=monitorEditorContext(prefs),anchor=prefs.ymcc.position;
     const sameOrigin=(value:MonitorOutputPreferences)=>value.enabled&&monitorEditorContext(value)===context&&value.ymcc.position===anchor&&
       matchesHudDragPlacement(value.ymcc,prior);
     lastPlacementRequest=next.dragRevision;
     void change(next,prior,saved=>!ended&&!frameHeld&&frameScope===scope&&epoch===at&&owned===own&&own.actualVisible&&
-      placementFirstSeq===firstSeq&&deps.visibilityAllowed?.()!==false&&sameOrigin(prefs)&&sameOrigin(saved)).catch(()=>{
+      placementFirstSeq===firstSeq&&deps.visibilityAllowed?.()!==false&&sameOrigin(prefs)&&sameOrigin(saved),power).catch(()=>{
       // Nothing optimistic was published. The original frame clock retires the native preview.
     });
   }
@@ -259,6 +291,13 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if(!pending||pending.nonce!==event.nonce||!Number.isSafeInteger(event.id)||event.id<1||knownId!=null&&knownId!==event.id)return;
       // The carrier emits closed only after destroying this exact window.
       retireClosedCreate(pending,event.id,event.reason??'独立 HUD 已关闭。');return;
+    }
+    const attempt=opening;
+    // Ready/Paint/Prepared can arrive before the due timer or next pulse.
+    if(attempt&&attempt.nonce===event.nonce&&Number.isSafeInteger(event.id)&&event.id>0&&
+      (attempt.id===event.id||attempt.id===null&&name==='desktopHud.ready')&&
+      (name==='desktopHud.ready'||name==='desktopHud.painted'||name==='desktopHud.prepared')&&openingElapsed(attempt)){
+      expireOpening();return;
     }
     if(name==='desktopHud.ready'&&opening?.nonce===event.nonce){
       if(opening.id===null){if(Number.isSafeInteger(event.id)&&event.id>0)opening.earlyReady=event.id;return;}
@@ -330,7 +369,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       checkPending();
       void verifyVisibility();
       for(const request of [...calls])if(deps.now()>=request.deadline)request.expire('原生 HUD 请求回执超时。');
-      if(opening&&deps.now()>=opening.deadline)expireOpening();
+      if(openingElapsed())expireOpening();
       if(deps.externalClock&&deps.now()-lastSend>=(prefs.ymcc.fields.frametimeGraph?200:1000))void tick();
     },
     clockUnavailable(reason:string){
@@ -342,37 +381,44 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if(hadOutput)changed();
     },
     async available(scope?:AbortSignal){
-      if(ended||scope?.aborted)return false;
+      const powerScope=frameScope.signal;
+      const queryScope=scope?AbortSignal.any([powerScope,scope]):powerScope;
+      if(ended||queryScope.aborted)return false;
+      const observedEpoch=epoch,serial=++availabilitySerial;
+      const current=()=>!ended&&!queryScope.aborted&&observedEpoch===epoch&&serial>=latestAvailability;
       const pending=creating;
       const createdId=pending?.earlyReady;
-      const readStatus=()=>call<CreateStatus>('desktopHud.status',{},undefined,undefined,scope).catch(()=>null);
+      const readStatus=()=>call<CreateStatus>('desktopHud.status',{},undefined,undefined,queryScope).catch(()=>null);
       let state=await readStatus();
-      if(ended||scope?.aborted)return false;
+      if(!current())return false;
+      // A previously started probe must not overwrite a newer Native observation.
+      latestAvailability=serial;
       rememberRevision(state?.createRevision);
       // Native can confirm a completed Create even if Ready and its reply were lost.
-      if(pending&&creating===pending&&!pending.retiring&&!opening&&!owned&&state?.id===0&&state.hiddenConfirmed===true){
+      if(pending&&creating===pending&&!pending.retiring&&!opening&&!owned&&emptyStatus(state)&&state?.hiddenConfirmed===true){
         if(createdId!=null||state.settledCreateNonce===pending.nonce||retiredByStatus(state,pending.createRevision))
           retireClosedCreate(pending,createdId??null,'独立 HUD 已关闭。');
         else if(pending.createRevision!==undefined&&state.createIdle===true&&!frameHeld){
           const expected=pending.createRevision;
-          const retireScope=scope??frameScope.signal;
           pending.retiring=true;
-          const receipt=await call<{retired:boolean;createRevision:number}>('desktopHud.retireCreate',{createRevision:expected},undefined,undefined,retireScope).catch(()=>null);
-          if(receipt===null&&!ended&&!retireScope.aborted&&creating===pending&&!opening&&!owned){
-            state=await call<CreateStatus>('desktopHud.status',{},undefined,undefined,retireScope).catch(()=>null);
-            if(!ended&&!retireScope.aborted)rememberRevision(state?.createRevision);
-          }
-          pending.retiring=false;
-          if(ended||retireScope.aborted)return false;
-          const confirmed=receipt?.retired===true&&Number.isSafeInteger(receipt.createRevision)&&receipt.createRevision>expected;
-          if(creating===pending&&!opening&&!owned&&(confirmed||receipt===null&&retiredByStatus(state,expected))){
-            if(confirmed)rememberRevision(receipt.createRevision);
-            retireClosedCreate(pending,null,'独立 HUD 已关闭。');
-          }
+          try{
+            const receipt=await call<{retired:boolean;createRevision:number}>('desktopHud.retireCreate',{createRevision:expected},undefined,undefined,queryScope).catch(()=>null);
+            if(!current())return false;
+            if(receipt===null&&creating===pending&&!opening&&!owned){
+              state=await readStatus();
+              if(!current())return false;
+              rememberRevision(state?.createRevision);
+            }
+            const confirmed=receipt?.retired===true&&Number.isSafeInteger(receipt.createRevision)&&receipt.createRevision>expected;
+            if(creating===pending&&!opening&&!owned&&(confirmed||receipt===null&&retiredByStatus(state,expected))){
+              if(confirmed)rememberRevision(receipt.createRevision);
+              retireClosedCreate(pending,null,'独立 HUD 已关闭。');
+            }
+          }finally{pending.retiring=false;}
         }
-        if(ended||scope?.aborted)return false;
+        if(!current())return false;
       }
-      if(!owned&&!creating)uncertain=state?.id!==0;
+      if(!owned&&!creating)uncertain=!emptyStatus(state);
       recoveryBlocked ||= state?.recoveryBlocked===true;
       nativeAvailable=state?.available===true;return nativeAvailable&&(deps.scope==='global'||!!deps.target());
     },
@@ -404,6 +450,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
             reclaimCreate(result);if(opening===attempt)expireOpening(expired);return;
           }
           if(ended||epoch!==at||opening!==attempt){reclaimCreate(result);return;}
+          if(openingElapsed(attempt)){expireOpening(undefined,()=>reclaimCreate(result));return;}
           nextVisibilityCheck=deps.now()+visibilityInterval;visibilityFailures=0;
           owned={id:result.id,nonce,target,ready:false,painted:false,prepared:false,actualVisible:false,visibilityRevision:0,seq:0,sending:false,current,offSource:null};opening.id=result.id;
           if(opening.earlyReady===result.id){owned.ready=true;owned.offSource=deps.acquire();void tick();}

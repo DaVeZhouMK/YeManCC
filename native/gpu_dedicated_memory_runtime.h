@@ -455,7 +455,10 @@ inline HRESULT intelUmaIdentity(IDXGIAdapter1* adapter, const LUID& expected,
     driverVersion = static_cast<std::uint64_t>(version.QuadPart);
     return driverVersion ? S_OK : E_INVALIDARG;
 }
-inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nullptr) {
+inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nullptr,
+                          const std::function<bool()>& powerCurrent = {}) {
+    const auto retired = [&] { return powerCurrent && !powerCurrent(); };
+    if (retired()) return {};
     if (diagnostics) *diagnostics=Json{{"adapters",Json::array()}};
     const auto fail = [](const std::string& stage, const std::string& detail) {
         Probe p; p.reason = "[" + stage + "] " + detail; return p;
@@ -465,6 +468,7 @@ inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nu
         return fail(stage,"读取失败，HRESULT=0x" + code.str());
     };
     Module dxgi(L"dxgi.dll"), dxcore(L"dxcore.dll");
+    if (retired()) return {};
     if (!dxgi.value || !dxcore.value) return fail("runtime.module",!dxgi.value ? "无法加载系统 DXGI" : "无法加载系统 DXCore");
     using Create = HRESULT (WINAPI*)(REFIID,void**);
     const auto createDxgi = reinterpret_cast<Create>(GetProcAddress(dxgi.value,"CreateDXGIFactory1"));
@@ -473,21 +477,27 @@ inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nu
     ComPtr<IDXGIFactory1> factory; ComPtr<IDXCoreAdapterFactory> core;
     auto hr = createDxgi(IID_PPV_ARGS(&factory));
     if (FAILED(hr)) return failedHr("dxgi.factory",hr);
+    if (retired()) return {};
     hr = createCore(IID_PPV_ARGS(&core));
+    if (retired()) return {};
     if (FAILED(hr)) return failedHr("dxcore.factory",hr);
     ULONGLONG ramKb = 0;
     if (!GetPhysicallyInstalledSystemMemory(&ramKb) || ramKb > UINT64_MAX / 1024) return fail("system.ram","无法确认已安装内存总量");
+    if (retired()) return {};
     const auto boot = bootIdentity();
     if (boot.empty()) return fail("system.boot","无法读取启动身份");
     std::vector<Probe> candidates; bool complete = false;
     std::string rejected = "没有可确认的 Intel 或受支持 ROG 核显";
     for (UINT i = 0; i < 32; ++i) {
+        if (retired()) return {};
         ComPtr<IDXGIAdapter1> adapter;
         hr = factory->EnumAdapters1(i,&adapter);
         if (hr == DXGI_ERROR_NOT_FOUND) { complete = true; break; }
         if (FAILED(hr)) return failedHr("dxgi.enumeration",hr);
         DXGI_ADAPTER_DESC1 d{};
+        if (retired()) return {};
         hr = adapter->GetDesc1(&d);
+        if (retired()) return {};
         if (FAILED(hr)) return failedHr("dxgi.capacity",hr);
         Json* detail=nullptr;
         if (diagnostics) {
@@ -503,6 +513,7 @@ inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nu
         std::uint64_t liveVersion = 0;
         std::string classificationSource = "dxcore";
         hr = core->GetAdapterByLuid(d.AdapterLuid,IID_PPV_ARGS(&ca));
+        if (retired()) return {};
         if (detail) (*detail)["dxcoreLuidHr"]=static_cast<std::uint32_t>(hr);
         if (FAILED(hr)) {
             // E_INVALIDARG specifically means the adapter is unavailable through DXCore.
@@ -539,7 +550,9 @@ inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nu
         p.installedBytes = ramKb * 1024;
         if (p.installedBytes == 0 || p.dedicatedBytes > p.installedBytes || (d.VendorId != 0x8086 && p.dedicatedBytes == 0)) return fail("dxgi.capacity-range",p.adapterName + ": DedicatedVideoMemory=" + std::to_string(p.dedicatedBytes) + ", installedBytes=" + std::to_string(p.installedBytes));
         p.luid = luidText(d.AdapterLuid);
+        if (retired()) return {};
         std::string bindingReason; const auto binding = bindingFor(d.AdapterLuid,&bindingReason,detail);
+        if (retired()) return {};
         if (!binding) return fail("adapter.binding",p.adapterName + ": LUID=" + p.luid + " " + bindingReason);
         p.pnpId = utf8(binding->pnpId); p.registryKey = utf8(binding->registryKey); p.bindingSource = binding->source;
         if (ca) {
@@ -548,6 +561,7 @@ inline Probe probeWindows(const std::string& deviceClass, Json* diagnostics = nu
             if (liveVersion == 0) return failedHr("dxcore.driver-version",E_INVALIDARG);
         }
         p.driverVersion = utf8(binding->driverVersion) + ":" + std::to_string(liveVersion);
+        if (retired()) return {};
         p.identityConfirmed = true;
         if (d.VendorId == 0x8086) {
             p.provider = "intel-gmm"; p.options = intelOptions(p.installedBytes);
@@ -631,6 +645,9 @@ class WindowsOps final : public Ops {
     std::wstring root_; std::string deviceClass_; Json* diagnostics_ = nullptr;
     Json* dispatch_ = nullptr; std::string writeBinding_;
     std::function<bool()> powerCurrent_;
+    // A foreground read may stop early; the write transaction must still settle a submitted effect.
+    bool interruptRead_;
+    bool readRetired() const { return interruptRead_ && powerCurrent_ && !powerCurrent_(); }
     enum class JournalKind { missing, valid, damaged, future, unreadable };
     struct JournalImage {
         JournalKind kind=JournalKind::unreadable;
@@ -694,19 +711,24 @@ class WindowsOps final : public Ops {
     };
 public:
     WindowsOps(std::wstring root,std::string deviceClass,Json* diagnostics = nullptr,Json* dispatch = nullptr,
-               std::function<bool()> powerCurrent = {})
-        : root_(std::move(root)),deviceClass_(std::move(deviceClass)),diagnostics_(diagnostics),dispatch_(dispatch),powerCurrent_(std::move(powerCurrent)) {}
+               std::function<bool()> powerCurrent = {}, bool interruptRead = false)
+        : root_(std::move(root)),deviceClass_(std::move(deviceClass)),diagnostics_(diagnostics),dispatch_(dispatch),
+          powerCurrent_(std::move(powerCurrent)),interruptRead_(interruptRead) {}
     bool matchesWriteBinding(const Probe& p) const { return !writeBinding_.empty() && writeBinding_ == bindingFence(p); }
-    Probe probe() override { return probeWindows(deviceClass_,diagnostics_); }
+    Probe probe() override {
+        return interruptRead_ ? probeWindows(deviceClass_,diagnostics_,powerCurrent_) : probeWindows(deviceClass_,diagnostics_);
+    }
     JournalRead journal() override {
+        if (readRetired()) return {false,std::nullopt,false};
         observed_=loadImage(journalPath());
+        if (readRetired()) return {false,std::nullopt,false};
         return {observed_->kind==JournalKind::missing || observed_->kind==JournalKind::valid,observed_->value,observed_->kind==JournalKind::damaged};
     }
     bool recoverJournal(const Probe& expected) override {
         try {
-            if (!observed_ || observed_->kind!=JournalKind::damaged || !admitted(expected)) return false;
-            const auto now=probe(); if (!admitted(now) || fence(now)!=fence(expected)) return false;
-            const auto path=journalPath(); JournalLock lock(path); if (!lock.held) return false;
+            if (readRetired() || !observed_ || observed_->kind!=JournalKind::damaged || !admitted(expected)) return false;
+            const auto now=probe(); if (readRetired() || !admitted(now) || fence(now)!=fence(expected)) return false;
+            const auto path=journalPath(); JournalLock lock(path); if (!lock.held || readRetired()) return false;
             const auto current=loadImage(path); if (!sameImage(current,*observed_)) return false;
             const auto archive=std::filesystem::path(path.wstring()+L".invalid-"+uniqueSuffix());
             if (powerCurrent_ && !powerCurrent_()) return false;
@@ -806,14 +828,24 @@ inline Json writeResultJson(const Result& result, const WindowsOps& ops, Json di
     }
     return out;
 }
-inline Json runtimeRead(const std::wstring& root,const std::string& deviceClass) {
+inline Json readPowerRetired() {
+    return Json{{"schema",1},{"readerRevision",readerRevision},{"ok",false},{"available",false},
+        {"reason","电源状态已变化，请重新读取"}};
+}
+inline Json runtimeRead(const std::wstring& root,const std::string& deviceClass,
+                        const std::function<bool()>& powerCurrent) {
+    if (!powerCurrent || !powerCurrent()) return readPowerRetired();
     std::lock_guard<std::mutex> guard(runtimeMutex());
+    if (!powerCurrent()) return readPowerRetired();
     Json diagnostics;
-    WindowsOps ops(root,deviceClass,&diagnostics); const auto readResult = read(ops);
+    WindowsOps ops(root,deviceClass,&diagnostics,nullptr,powerCurrent,true);
+    const auto readResult = read(ops);
+    if (!powerCurrent()) return readPowerRetired();
     auto result = knownSettingResult(resultJson(readResult),readResult.snapshot);
     diagnostics["settingRoute"] = Json{{"policy","known-models-v1"},{"allowed",knownSettingRoute(readResult.snapshot)},
         {"deviceClass",deviceClass},{"provider",readResult.snapshot.provider}};
-    result["readDiagnostics"] = std::move(diagnostics); return result;
+    result["readDiagnostics"] = std::move(diagnostics);
+    return powerCurrent() ? result : readPowerRetired();
 }
 inline Json powerRetired(Json dispatch = Json::object()) {
     if (!dispatch.contains("valueWriteAttempted")) dispatch["valueWriteAttempted"]=false;

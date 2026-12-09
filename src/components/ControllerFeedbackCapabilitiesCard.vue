@@ -9,7 +9,7 @@ import Toggle from '@/components/Toggle.vue';
 import { gamepadFeedback, type LedFeedbackCapabilities } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { getSettingsRecoveryState, loadSettings, saveControllerLightingTuning, saveSettingsSection } from '@/bridge/settingsRepository';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
@@ -46,7 +46,9 @@ const caps = ref<LedFeedbackCapabilities>({
 let feedbackActive = false;
 let feedbackEpoch = 0;
 const feedbackLoaded = ref(false);
-let capabilitiesRequest = 0;
+type CapabilityPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+let capabilityPermit: CapabilityPermit | null = null;
+let stopCapabilityPower: (() => void) | undefined;
 const currentFeedbackSession = (epoch: number) => feedbackActive && epoch === feedbackEpoch;
 const capsError = ref('');
 const status = ref('');
@@ -159,8 +161,9 @@ async function triggerVibration(event: MouseEvent): Promise<void> {
 }
 // 能力探测进行中（首帧 capabilites 未返回）：灯光块显示"加载中"，控件禁用。
 const capsLoading = ref(true);
-const ledAvailable = computed(() => caps.value.ledAvailable);
-const vibrationAvailable = computed(() => caps.value.vibrationAvailable);
+const capsAdmitted = ref(false);
+const ledAvailable = computed(() => capsAdmitted.value && caps.value.ledAvailable);
+const vibrationAvailable = computed(() => capsAdmitted.value && caps.value.vibrationAvailable);
 const vibrationStateText = computed(() => {
   if (capsLoading.value) return '加载中';
   if (!vibrationAvailable.value) return '暂不可用';
@@ -255,11 +258,11 @@ function readLighting(lighting?: Partial<LightingSettings>): LightingSettings {
   };
 }
 
-async function loadFeedback(epoch: number): Promise<void> {
+async function loadFeedback(current: () => boolean): Promise<void> {
   feedbackLoadFailed.value = false;
   try {
     const all = await loadSettings();
-    if (!currentFeedbackSession(epoch)) return;
+    if (!current()) return;
     if (ayaFeedback.value && !getSettingsRecoveryState().persisted) {
       feedbackLoadFailed.value = true;
       return;
@@ -270,7 +273,7 @@ async function loadFeedback(epoch: number): Promise<void> {
       lighting: readLighting(raw?.lighting),
     };
   } catch {
-    if (!currentFeedbackSession(epoch)) return;
+    if (!current()) return;
     if (ayaFeedback.value) {
       feedbackLoadFailed.value = true;
       return;
@@ -282,22 +285,32 @@ async function loadFeedback(epoch: number): Promise<void> {
   clampPresetToCaps();
 }
 
-async function refreshCapabilities(showLoading = false, epoch = feedbackEpoch): Promise<void> {
-  const request = ++capabilitiesRequest;
-  if (!currentFeedbackSession(epoch)) return;
-  if (showLoading) capsLoading.value = true;
+async function refreshCapabilities(epoch: number, initialApply: LightingPermit | null): Promise<void> {
+  if (!currentFeedbackSession(epoch) || capabilityPermit?.current()) return;
+  const permit = capabilityPermit = captureSharedPowerPublicationPermit();
+  capsAdmitted.value = false;
+  capsLoading.value = true;
+  if (!permit) return;
+  const current = () => currentFeedbackSession(epoch) && capabilityPermit === permit && permit.current();
   try {
-    const result = await gamepadFeedback.capabilities();
-    if (!currentFeedbackSession(epoch) || request !== capabilitiesRequest) return;
+    const result = await gamepadFeedback.capabilities(permit);
+    if (!current()) return;
     caps.value = result;
   } catch {
-    if (!currentFeedbackSession(epoch) || request !== capabilitiesRequest) return;
-    caps.value = { ledAvailable: false, brightnessAvailable: false, ledEffects: [], vibrationAvailable: false, physicalPrimarySlot: -1 };
-  } finally {
-    if (currentFeedbackSession(epoch) && request === capabilitiesRequest) capsLoading.value = false;
+    if (current()) capsLoading.value = false;
+    return;
   }
+  const initialize = !feedbackLoaded.value;
+  if (initialize) await loadFeedback(current);
+  if (!current()) return;
+  capsLoading.value = false;
+  capsAdmitted.value = true;
   clampLedModeToCaps();
   clampPresetToCaps();
+  if (initialize && oemLightingSelected.value && caps.value.oemRestoreAvailable !== true)
+    status.value = '本机暂无经确认的原厂灯光归还通路，未应用缓存灯效。';
+  if (initialize && initialApply?.current() && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value)
+    void applyLed(initialApply);
 }
 
 async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }, permit?: LightingPermit): Promise<boolean> {
@@ -557,16 +570,12 @@ function activateFeedback(): void {
   if (feedbackActive) return;
   feedbackActive = true;
   const epoch = ++feedbackEpoch;
-  const initialize = !feedbackLoaded.value;
-  const permit = captureLightingPermit();
-  void refreshCapabilities(true, epoch).then(async () => {
-    if (!currentFeedbackSession(epoch)) return;
-    if (initialize) await loadFeedback(epoch);
-    if (!currentFeedbackSession(epoch)) return;
-    if (initialize && oemLightingSelected.value && caps.value.oemRestoreAvailable !== true)
-      status.value = '本机暂无经确认的原厂灯光归还通路，未应用缓存灯效。';
-    if (initialize && permit && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value) void applyLed(permit);
+  const initialApply = captureLightingPermit();
+  const refresh = () => { void refreshCapabilities(epoch, initialApply); };
+  stopCapabilityPower = onSharedPowerLifecycle(refresh, {
+    observeNotificationSequence: true, observePublicationRevision: true, observeSuspendSerial: true, onReadyRecheck: refresh,
   });
+  refresh();
 }
 function deactivateFeedback(): void {
   cancelLightingDraft();
@@ -583,15 +592,17 @@ function deactivateFeedback(): void {
   vibrationTestFailed.value = false;
   ++feedbackEpoch;
   ++ledApplyRequest;
-  ++capabilitiesRequest;
+  capabilityPermit = null;
+  capsAdmitted.value = false;
+  stopCapabilityPower?.();
+  stopCapabilityPower = undefined;
   if (applyTimer !== undefined) {
     window.clearTimeout(applyTimer);
     applyTimer = undefined;
   }
 }
 onMounted(activateFeedback);
-// Refresh once per page activation, never poll hidden controls. Returning to
-// an interrupted initial load starts a fresh flow; old replies cannot write.
+// Refresh on activation and admitted publication changes, without polling.
 onActivated(activateFeedback);
 onDeactivated(deactivateFeedback);
 onBeforeUnmount(deactivateFeedback);
@@ -606,7 +617,7 @@ onBeforeUnmount(deactivateFeedback);
         <p class="card-subtitle">掌机灯光按设备能力执行；震动强度为发送力度。</p>
       </div>
       <span class="state-chip" :class="{ on: ledAvailable || vibrationAvailable }">
-        {{ ledAvailable || vibrationAvailable ? '接口可用' : '设备不可用' }}
+        {{ capsLoading ? '加载中' : ledAvailable || vibrationAvailable ? '接口可用' : '设备不可用' }}
       </span>
     </div>
 

@@ -72,6 +72,7 @@ async function bridgeFixture(run){
     args.push([command,body]);
     const ticket=intercept?.(command,body);if(ticket!==undefined)return await ticket;
     if(command==='power.lifecycle')return copy(native);
+    if(command==='controller.axisCalibration.get')return copy(snapshot);
     if(command==='controller.axisCalibration.apply')return {ok:true,saved:true,requestId:body.requestId,snapshot};
     if(command==='controller.axisCalibration.observe')return {watchId:body.watchId};
     if(command==='controller.axisCalibration.center.start')return {sessionId:body.sessionId};
@@ -88,6 +89,16 @@ async function bridgeFixture(run){
     await run({port,request,start,center,received,args,ready,unsubscribe,setNative:value=>{native=value;},intercept:fn=>{intercept=fn;}});
   }finally{unsubscribe();release();await turn();}
 }
+await check('Production calibration read sends the original power publication',()=>bridgeFixture(async f=>{
+  const result=await f.port.read();assert.equal(result.inputRevision,10);
+  const args=f.args.find(([cmd])=>cmd==='controller.axisCalibration.get')[1];
+  assert.deepEqual(copy(args.powerScope),[9,2,5]);assert.equal(args.powerPublicationRevision,7);
+}));
+await check('Calibration read rejects a late reply when Native has revoked power without a push',()=>bridgeFixture(async f=>{
+  f.setNative({...f.ready,hardwareWritesAllowed:false});
+  await assert.rejects(f.port.read(),/旧校对操作未确认/);
+  assert.equal(getSharedPowerLifecycle()?.hardwareWritesAllowed,false);
+}));
 await check('Production bridge sends original Apply scope and confirms admitted readback',()=>bridgeFixture(async f=>{
   const result=await f.port.apply(f.request);assert.equal(result.ok,true);
   const args=f.args.find(([cmd])=>cmd==='controller.axisCalibration.apply')[1];

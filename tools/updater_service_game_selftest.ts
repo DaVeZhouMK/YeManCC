@@ -50,6 +50,8 @@ win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn
  }
  else if(req.cmd==='app.updatePredownloadSet'){policy.enabled=req.args.enabled;result({...policy});}
  else if(req.cmd==='app.updatePredownloadRead'){
+  assert.equal(Number.isSafeInteger(req.args.powerPublicationRevision),true);
+  assert.equal(req.args.powerScope?.length,3);
   if(failNextActivityPolicy>0){--failNextActivityPolicy;error('fixture policy read failed');}
   else if(holdNextActivityPolicy){holdNextActivityPolicy=false;const saved={...policy};heldActivityPolicy.push(fail=>fail?error('fixture held policy read failed'):result(saved));}
   else if(!holdActivityPolicy)result({...policy});

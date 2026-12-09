@@ -12,12 +12,13 @@ const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compile
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const {chromium}=createRequire(path.join(runtime,'_controller-display-test.cjs'))('playwright');
 const channelPowerOnly=process.argv.includes('--channel-power-only');
-const outputArgs=process.argv.slice(2).filter(arg=>arg!=='--channel-power-only'&&arg!=='--gyro-wake-only');let positionalOut,explicitOut;
+const legionArtworkOnly=process.argv.includes('--legion-artwork-only');
+const outputArgs=process.argv.slice(2).filter(arg=>!['--channel-power-only','--gyro-wake-only','--legion-artwork-only'].includes(arg));let positionalOut,explicitOut;
 let powerPreviewOnly=false,gyroStatusOnly=false;
 const gyroWakeOnly=process.argv.includes('--gyro-wake-only');
 for(let i=0;i<outputArgs.length;i++){const arg=outputArgs[i];if(arg==='--out'||arg==='--output'){assert(outputArgs[i+1],'output directory is required');explicitOut=outputArgs[++i]}else if(arg==='--power-preview-only'){assert(!powerPreviewOnly,'duplicate preview selection');powerPreviewOnly=true}else if(arg==='--gyro-status-only'){assert(!gyroStatusOnly,'duplicate gyro status selection');gyroStatusOnly=true}else{assert(!arg.startsWith('--'),'unknown option: '+arg);assert(!positionalOut,'only one positional output directory is accepted');positionalOut=arg}}
-assert([powerPreviewOnly,gyroStatusOnly,channelPowerOnly].filter(Boolean).length<=1,'select only one isolated scenario');
-assert(!gyroWakeOnly||!(powerPreviewOnly||gyroStatusOnly||channelPowerOnly),'gyro wake is a separate scenario');
+assert([powerPreviewOnly,gyroStatusOnly,channelPowerOnly,legionArtworkOnly].filter(Boolean).length<=1,'select only one isolated scenario');
+assert(!gyroWakeOnly||!(powerPreviewOnly||gyroStatusOnly||channelPowerOnly||legionArtworkOnly),'gyro wake is a separate scenario');
 gyroStatusOnly ||= gyroWakeOnly;
 const out=path.resolve(explicitOut||positionalOut||process.env.YMCC_UI_BROWSER_OUT||path.resolve(root,'../../../Build/Validation/VirtualInput-CapabilityClosure-20261018/Browser','controller-display-'+new Date().toISOString().replace(/[:.]/g,'-')));
 assert(!fs.existsSync(path.join(out,'results.json'))&&!fs.existsSync(path.join(out,'source-bindings.json')),'choose a fresh output directory; prior run evidence is retained');
@@ -49,10 +50,21 @@ const mocks={
   '@/bridge/gameproc':`export async function closeJoyxoffIfRunning(){};export async function getGameInputRedistState(){return {mouseInterfaceAvailable:true}}`,
   '@/gamepad/focus':`export function focusGamepadElement(n){n?.focus()};export function getGamepadPopupPlacement(){return {style:{},above:false}}`,
   '@/components/SteamDeckMouseSensitivity.vue':`export default {render(){return null}}`,
-  '@/components/ControllerShortcutsCard.vue':`export default {render(){return null}}`,
+  ...(!legionArtworkOnly?{'@/components/ControllerShortcutsCard.vue':`export default {render(){return null}}`}:{
+    '@/components/MouseModeSettings.vue':`export default {render(){return null}}`,
+    '@/components/DesktopMouseProfile.vue':`export default {render(){return null}}`,
+    '@/bridge/yeman':`import {invoke} from '@/bridge/ipc';import {normalizeOemKeysSnapshot} from '@/bridge/controllerShortcutRules';
+      export async function oemKeysGet(){return normalizeOemKeysSnapshot(await invoke('oem.keys.get',{}))}
+      export async function summonGet(){throw Error('use in-memory shortcut defaults')}
+      export async function syncSummonShortcutRules(){window.__fixture.apiCalls.push('summon.sync');throw Error('unexpected shortcut write')}`,
+  }),
   '@/components/ControllerFeedbackCapabilitiesCard.vue':`export default {render(){return null}}`,
   '@/views/ControllerShortcutEditorView.vue':`export default {render(){return null}}`,
 };
+if(legionArtworkOnly){
+  mocks['@/bridge/gameproc']+='\nexport async function setMouseBackend(){window.__fixture.apiCalls.push("mouse.backend");throw Error("unexpected mouse backend write")}';
+  mocks['@/bridge/settingsRepository']+='\nexport function getSettingsRecoveryState(){return null}';
+}
 mocks['@/bridge/ipc']+='\nexport class IpcTimeoutError extends Error {}';
 mocks['@/bridge/ipc'] += `
 export function emitNativeEvent(name) {
@@ -99,7 +111,7 @@ window.__fixture={settings:initial,events:{},writes:[],requests:[],ipcCalls:[],a
     }
   });
   b.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));
-  b.onLoad({filter:/\.(?:ts|tsx|json)$/},args=>{if(args.path.startsWith(path.join(root,'src')+path.sep))return {contents:source(args.path).toString('utf8'),loader:path.extname(args.path).slice(1),resolveDir:path.dirname(args.path)}});
+  b.onLoad({filter:/\.(?:ts|tsx|json)$/},args=>{if(args.path.startsWith(path.join(root,'src')+path.sep)||args.path===path.join(root,'native','monitor_gamepad_legion_go_s.json'))return {contents:source(args.path).toString('utf8'),loader:path.extname(args.path).slice(1),resolveDir:path.dirname(args.path)}});
    b.onLoad({filter:/\.svg$/},args=>{if(args.path.startsWith(path.join(root,'src')+path.sep))return {contents:source(args.path),loader:'dataurl'}});
   b.onLoad({filter:/\.vue$/},args=>{
     const {descriptor,errors}=parse(source(args.path).toString('utf8'),{filename:args.path});assert.deepEqual(errors,[]);
@@ -124,7 +136,86 @@ httpPort=server.address().port;
   const origin='http://127.0.0.1:'+httpPort;
   await page.route('**/*',route=>{const url=route.request().url();if(url.startsWith(origin+'/')||url.startsWith('data:'))return route.continue();errors.push('external request blocked: '+url);return route.abort()});
   await page.goto(origin);
-  if(channelPowerOnly){
+  if(legionArtworkOnly){
+    const preview=page.locator('.controller-preview-host .device-diagram');
+    const selected=page.locator('.persona-btn.active');
+    const awaitArtwork=async(artwork)=>{
+      await preview.and(page.locator(`[data-diagram-persona="${artwork}"]`)).waitFor({timeout:5000});
+      assert.equal(await preview.count(),1);
+    };
+    await awaitArtwork('steamdeck');
+    const writes=await page.evaluate(()=>window.__fixture.writes.length);
+    const mountSaved=async(persona,enabled)=>page.evaluate(({persona,enabled})=>{
+      const f=window.__fixture;
+      f.lastGamepadState=null;f.shortcut=null;
+      f.settings=window.__normalize({input:{outputTarget:{persona,buttonMappingEnabled:enabled}}});
+      window.__mount('controller');
+    },{persona,enabled});
+    await mountSaved('disabled',false);
+    await page.getByRole('button',{name:'关闭虚拟手柄',exact:true}).and(selected).waitFor();
+    await awaitArtwork('legion-go-s');
+    const vector=preview.locator('.device-vector');
+    const legion=JSON.parse(source(path.join(root,'native/monitor_gamepad_legion_go_s.json')));
+    assert.equal(await vector.getAttribute('viewBox'),`0 0 ${legion.width} ${legion.height}`);
+    assert.deepEqual(await vector.locator('[data-fill-for]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('data-fill-for'))),legion.nodes.filter(n=>n.fillFor).map(n=>n.fillFor.join(' ')));
+    assert.deepEqual(await preview.locator('.device-key[data-back-index]').evaluateAll(nodes=>nodes.map(n=>n.dataset.backIndex)),['1','2','3','4']);
+    assert.equal(await preview.locator('.device-key[data-control="guide"], .device-key[data-control="touchpad"]').count(),0);
+    cases.push('saved OFF uses the approved Go S contours and four in-screen rear positions only on the controller page');
+    const beforeSubscriptions=await page.evaluate(()=>window.__fixture.events['gamepad.state']?.size??0);
+    const send=async (buttons,axes,oem=[],connected=true)=>page.evaluate(({buttons,axes,oem,connected})=>{
+      const p=window.__fixture.power;
+      window.__emit('gamepad.state',{connected,buttons,axes,oemPressedKeys:oem,inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence]});
+    },{buttons,axes,oem,connected});
+    const nativeRear=preview.locator('.device-key[data-oem-key="m1"]');
+    await nativeRear.waitFor({state:'attached'});
+    const stickTransforms=()=>vector.locator('[data-stick]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('transform')));
+    const neutral=await stickTransforms();
+    await send(Array.from({length:16},()=>true),[.75,.5,-.5,-1],['m1']);
+    await nativeRear.and(page.locator('.live')).waitFor({state:'attached'});
+    const standard=preview.locator('.device-key[data-button-index]');
+    assert.deepEqual((await standard.evaluateAll(nodes=>nodes.filter(n=>n.classList.contains('live')).map(n=>+n.dataset.buttonIndex))).sort((a,b)=>a-b),Array.from({length:16},(_,i)=>i));
+    assert.equal(await vector.locator('[data-fill-live="true"]').count(),17);
+    assert.deepEqual(await stickTransforms(),['translate(24 -16)','translate(-16 32)']);
+    for(const [width,height] of [[1024,600],[1280,800]]){
+      await page.setViewportSize({width,height});
+      const box=await vector.boundingBox();assert(box&&box.width>100&&Math.abs(box.width/box.height-legion.width/legion.height)<.01);
+      const shot=path.join(out,`legion-go-s-controller-${width}x${height}.png`);
+      await page.screenshot({path:shot,animations:'disabled'});screenshots.push(shot);
+    }
+    await send([],[],[],false);
+    await preview.locator('.live').first().waitFor({state:'detached'});
+    assert.deepEqual(await stickTransforms(),neutral);
+    assert.equal(await page.evaluate(()=>window.__fixture.events['gamepad.state']?.size??0),beforeSubscriptions);
+    cases.push('existing input feed paints all 16 standard presses, both axes and observed OEM rear press; disconnect clears everything');
+    const runtime=async (persona,virtualEnabled)=>page.evaluate(({persona,virtualEnabled})=>{
+      const f=window.__fixture;
+      f.shortcut={active:true,persona,virtualEnabled,gyroEnabled:false};
+      window.__emit('input.shortcutRuntime',f.shortcut);
+    },{persona,virtualEnabled});
+    await runtime('elite',true);await awaitArtwork('xbox');
+    await page.getByRole('button',{name:'Xbox',exact:true}).and(selected).waitFor();
+    await runtime('elite',false);await awaitArtwork('xbox');
+    await runtime('disabled',false);await awaitArtwork('legion-go-s');
+    const saved=await page.evaluate(()=>window.__fixture.settings.input.outputTarget);
+    assert.equal(saved.persona,'disabled');assert.equal(saved.buttonMappingEnabled,false);
+    assert.equal(await page.evaluate(()=>window.__fixture.writes.length),writes);
+    await mountSaved('elite',true);await awaitArtwork('xbox');
+    await send([true],[1,0,0,0]);
+    await preview.locator('.device-key[data-control="a"].live').waitFor({state:'attached'});
+    const offButton=page.getByRole('button',{name:'关闭虚拟手柄',exact:true});
+    await offButton.click();
+    await offButton.and(selected).waitFor();
+    await awaitArtwork('legion-go-s');
+    const committed=await page.evaluate(()=>({target:window.__fixture.settings.input.outputTarget,writes:window.__fixture.writes.length}));
+    assert.equal(committed.target.persona,'disabled');
+    assert.equal(committed.target.buttonMappingEnabled,false);
+    assert.equal(committed.writes,writes+1);
+    cases.push('actual Close Virtual Controller click commits only the existing disabled target and selects Go S');
+    await page.evaluate(()=>window.__mount('preview','disabled'));
+    await page.locator('.device-diagram[data-diagram-persona="xbox"]').waitFor();
+    assert.equal(await page.locator('.device-diagram[data-diagram-persona="legion-go-s"]').count(),0);
+    cases.push('Xbox (including temporarily inactive output) and generic disabled previews keep Xbox artwork without writing settings');
+  }else if(channelPowerOnly){
     const back=page.locator('[data-feature="back"]');
     const readCount=()=>page.evaluate(()=>window.__fixture.channelReads.length);
     const waitRead=n=>page.waitForFunction(n=>window.__fixture.channelReads.length===n,n,{timeout:2000});

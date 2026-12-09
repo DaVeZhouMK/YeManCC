@@ -209,7 +209,7 @@ internal static class Wmi
         if(value is not null&&Convert.ToUInt32(value)!=0)throw new IOException("厂商接口拒绝设置");
     }
 }
-internal sealed class AsusProvider : IChargeProvider
+internal sealed class AsusProvider : IChargeProvider,IChargeWriteAdmission
 {
     readonly SafeFileHandle? handle;
     readonly Func<uint,uint,uint>? transport;
@@ -225,10 +225,12 @@ internal sealed class AsusProvider : IChargeProvider
         return BitConverter.ToUInt32(output);
     }
     public Reading Read(){if((Call(0x53545344,0)&0x10000)==0)throw new IOException("固件未提供 ASUS 充电上限接口");return new(null,null);}
-    public void Write(int value,Reading before){if(Call(0x53564544,(uint)value)!=1)throw new IOException("ASUS 固件未接受设置");}
+    public void Write(int value,Reading before)=>Write(value,before,static ()=>{});
+    public void Write(int value,Reading before,Action requireAvailable)
+    {requireAvailable();if(Call(0x53564544,(uint)value)!=1)throw new IOException("ASUS 固件未接受设置");}
     public void Dispose()=>handle?.Dispose();
 }
-internal sealed class LenovoProvider : IChargeProvider
+internal sealed class LenovoProvider : IChargeProvider,IChargeWriteAdmission
 {
     readonly ManagementObject instance=Wmi.First("root\\WMI","LENOVO_OTHER_METHOD");
     public bool CanReadLimit=>true;
@@ -238,7 +240,13 @@ internal sealed class LenovoProvider : IChargeProvider
         var raw=Convert.ToInt32(output["Value"]??throw new IOException("联想接口缺少回读值"));
         if(raw!=0&&raw!=1)throw new IOException("联想养护模式值未知");return new(raw==1?80:100,raw);
     }
-    public void Write(int value,Reading before){if(Read().Raw!=before.Raw)throw new IOException("养护模式已变化，请重新读取");using var output=Wmi.Call(instance,"SetFeatureValue",p=>{p["IDs"]=0x03010001u;p["value"]=value==80?1u:0u;});Wmi.CheckReturn(output);}
+    public void Write(int value,Reading before)=>Write(value,before,static ()=>{});
+    public void Write(int value,Reading before,Action requireAvailable)
+    {
+        if(Read().Raw!=before.Raw)throw new IOException("养护模式已变化，请重新读取");
+        using var output=Wmi.Call(instance,"SetFeatureValue",p=>{p["IDs"]=0x03010001u;p["value"]=value==80?1u:0u;requireAvailable();});
+        Wmi.CheckReturn(output);
+    }
     public void Dispose()=>instance?.Dispose();
 }
 internal sealed class MsiProvider : IChargeProvider,IChargeWriteAdmission
@@ -364,7 +372,7 @@ internal sealed class EcProvider(Route route,Func<bool,IEcAccess>? accessFactory
     }
     public void Dispose(){}
 }
-internal sealed class DeckProvider : IChargeProvider
+internal sealed class DeckProvider : IChargeProvider,IChargeWriteAdmission
 {
     readonly IntPtr module;
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr Map(IntPtr address,uint size,out IntPtr memory);
@@ -393,11 +401,12 @@ internal sealed class DeckProvider : IChargeProvider
         if(!(board==10&&fw==0xb030||board==5&&new[]{0x1010,0x1050,0x1090,0x1100}.Contains(fw)))throw new IOException("此 Steam Deck 板号或固件尚未适配");
     }
     public Reading Read(){CheckFirmware();int raw=ReadByte(0xfe700b9f);if(raw<40||raw>100)throw new IOException("电池固件返回未知上限");return new(raw,raw);}
-    public void Write(int value,Reading before)
+    public void Write(int value,Reading before)=>Write(value,before,static ()=>{});
+    public void Write(int value,Reading before,Action requireAvailable)
     {
         var now=Read();if(now.Raw!=before.Raw)throw new IOException("充电设置已改变，请重新读取");
         var ptr=map(new IntPtr(0xfe700b9f),1,out var handle);if(ptr==IntPtr.Zero)throw new IOException("电池固件写入失败");
-        try{Marshal.WriteByte(ptr,(byte)value);}finally{unmap(handle,ptr);}
+        try{requireAvailable();Marshal.WriteByte(ptr,(byte)value);}finally{unmap(handle,ptr);}
     }
     public void Dispose()=>NativeLibrary.Free(module);
 }

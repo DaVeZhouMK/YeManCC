@@ -16,7 +16,7 @@ export function extractRequest(source){
  need(normalized.split(restore).length===2,'BATTERY_HOST_RESTORE_CHANGED');
  for(const x of['RuntimeContract.Identity()','RuntimeContract.Validate(root)','object result=domains.Dispatch(root)','JsonDocument.Parse(line.ToArray())','catch(OperationCanceledException)','catch(Exception e)'])need(chunk.includes(x),'BATTERY_RECEIVE_MEMBER_MISSING:'+x);
  need(chunk.indexOf('RuntimeContract.Validate(root)')<chunk.indexOf('object result=domains.Dispatch(root)'),'BATTERY_VALIDATION_MUST_PRECEDE_ROUTER');
- const dispatch='internal static Snapshot DispatchBattery(Controller controller,JsonElement root)';
+ const dispatch='internal static Snapshot DispatchBattery(Controller controller,JsonElement root,Action? requireOperationAdmission=null)';
  need(normalized.split(dispatch).length===2,'BATTERY_HOST_DISPATCH_METHOD_CHANGED');
  const dispatchStart=normalized.indexOf(dispatch),dispatchEnd=normalized.indexOf('\n    }',dispatchStart)+6,dispatchMethod=normalized.slice(dispatchStart,dispatchEnd);
  need(dispatchEnd>dispatchStart&&dispatchMethod.includes('Snapshot result=op switch')&&dispatchMethod.includes('return result;'),'BATTERY_HOST_DISPATCH_BODY_CHANGED');

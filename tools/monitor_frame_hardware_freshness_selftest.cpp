@@ -17,7 +17,13 @@ void operator delete[](void* p,std::size_t)noexcept{std::free(p);}
 #include "../native/monitor_frame_output.h"
 #include "../native/monitor_presented_target.h"
 using namespace ymcc::monitorframe;
-struct Hw { std::array<char,128> fpsTargetCaption{}; bool sharedOk=true,fpsSensor=true,cpuPowerValid=true,periodKnown=true; std::uint64_t producerPollTime=0,producerPeriodMs=3000;double fps=120,fps1=90,gpuLoad=97,packagePower=31,frametimeMs=8.3; };
+struct Hw {
+ std::array<char,128> fpsTargetCaption{},displayedTargetCaption{};
+ bool sharedOk=true,fpsSensor=true,cpuPowerValid=true,periodKnown=true,fps1Exact=true;
+ std::uint32_t fpsSensorIndex=0,displayedSensorIndex=UINT32_MAX;
+ std::uint64_t producerPollTime=0,producerPeriodMs=3000;
+ double fps=120,fps1=90,displayedFps=-1,displayedFps1=-1,gpuLoad=97,packagePower=31,frametimeMs=8.3;
+};
 struct Game {std::uint64_t pid=77,processCreated=99;std::wstring name=L"fixture";};
 std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
 static void ordinary(Output& frameOutput,Hw hw,const Game& game,std::uint64_t nowMs,bool hwReadable=true,bool hwFresh=true){
@@ -75,9 +81,25 @@ int main(int argc,char** argv){
  }
  Output clock;clock.bind(77,99,t-10000);clock.hardware(t/1000,120,90,40,20,"fixture",t,8.3,3000);
  check("clock before observation cannot use a packet",clock.packet(t-1).is_null());
+ Output workerFps;workerFps.bind(77,99,t-10000);
+ Hw corrected;corrected.producerPollTime=t/1000;corrected.producerPeriodMs=2000;
+ ordinary(workerFps,corrected,game,t);
+ const auto originalDeadline=workerFps.packet(t)["fpsValidUntil"].get<std::uint64_t>();
+ corrected.producerPeriodMs=60000;corrected.fps=130;
+ ordinary(workerFps,corrected,game,t+100);
+ p=record("worker-same-poll-correction",workerFps,t+101);
+ check("worker admits value correction without renewing FPS proof",p["fps"]==130&&p["fpsValidUntil"]==originalDeadline&&p["fpsPollPeriodMs"]==2000);
+ ordinary(workerFps,corrected,game,originalDeadline+1);
+ workerFps.observeRtss({true,8.3,99,originalDeadline+1});
+ p=record("worker-expired-fps-rescue",workerFps,originalDeadline+2);
+ check("worker reread cannot suppress RTSS at the original deadline",p["fps"]==99&&p["fpsSource"]=="rtss");
+ Output displayed;displayed.bind(77,99,t-10000);
+ Hw display;display.producerPollTime=t/1000;display.fpsSensor=false;display.displayedSensorIndex=1;display.displayedFps=144;display.displayedFps1=92;
+ ordinary(displayed,display,game,t);p=record("worker-displayed-fallback",displayed,t);
+ check("worker allows a valid displayed-only FPS and LOW",p["fps"]==144&&p["fpsSource"]=="hwinfo-displayed"&&p["fps1"]==92&&p["fps1Source"]=="hwinfo-displayed-1percent-low");
  const std::string title="steady";Output budget;budget.bind(77,99,t-10000);budget.hardware(t/1000,120,90,40,20,title,t,8.3,3000);allocations=0;track=true;
  for(std::uint64_t i=1;i<=300;++i){const auto at=t+i*1000;budget.hardwareMetrics(at/1000,40,20,title,at,3000);budget.hardware(at/1000,120,90,40,20,title,at,8.3,3000);}
- track=false;check("300 ordinary receipts with separate metrics require no new heap allocations",allocations==0);
+ track=false;if(allocations)std::cerr<<"steady receipt allocations: "<<allocations<<'\n';check("300 ordinary receipts with separate metrics require no new heap allocations",allocations==0);
  bool ok=true;for(const auto& c:checks)ok=ok&&c["ok"].get<bool>();
  std::ofstream(argv[1])<<json({{"ok",ok},{"checks",checks},{"packets",packets},{"steadyReceipts",300},{"steadyAllocations",allocations},{"realHardwareOrRtssReads",false},{"timingOrCpuPercentageMeasured",false}}).dump(2)<<'\n';return ok?0:1;
 }

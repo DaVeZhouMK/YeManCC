@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#include <functional>
 #include <mutex>
 
 namespace ymcc::touchKeyboard {
@@ -27,31 +28,34 @@ inline HRESULT readVisibility(IFrameworkInputPane& pane, bool& visible) noexcept
 
 // Only called by action workers. Serialize the check/toggle/confirmation so
 // simultaneous requests from the mouse and IPC cannot toggle each other off.
-inline bool show() {
+inline bool show(const std::function<bool()>& current) {
     static std::mutex mutex;
+    if (!current()) return false;
     const std::lock_guard lock(mutex);
+    if (!current()) return false;
     const detail::ComScope com;
-    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE) return false;
+    if ((FAILED(com.result) && com.result != RPC_E_CHANGED_MODE) || !current()) return false;
     Microsoft::WRL::ComPtr<IFrameworkInputPane> pane;
     if (FAILED(CoCreateInstance(CLSID_FrameworkInputPane, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pane))))
         return false;
 
     bool visible = false;
-    if (FAILED(detail::readVisibility(*pane.Get(), visible))) return false;
+    if (!current() || FAILED(detail::readVisibility(*pane.Get(), visible)) || !current()) return false;
     if (visible) return true;
 
     Microsoft::WRL::ComPtr<detail::TipInvocation> invocation;
     if (FAILED(CoCreateInstance(detail::clsid, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&invocation))))
         return false;
     // COM activation can take time; the keyboard may have opened meanwhile.
-    if (FAILED(detail::readVisibility(*pane.Get(), visible))) return false;
+    if (!current() || FAILED(detail::readVisibility(*pane.Get(), visible)) || !current()) return false;
     if (visible) return true;
-    if (FAILED(invocation->Toggle(GetDesktopWindow()))) return false;
+    const auto desktop = GetDesktopWindow();
+    if (!current() || FAILED(invocation->Toggle(desktop))) return false;
 
     // A successful request does not mean the shell has shown the pane yet.
     const auto started = GetTickCount64();
     do {
-        if (FAILED(detail::readVisibility(*pane.Get(), visible))) return false;
+        if (!current() || FAILED(detail::readVisibility(*pane.Get(), visible)) || !current()) return false;
         if (visible) return true;
         Sleep(20);
     } while (GetTickCount64() - started < 500);

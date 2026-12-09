@@ -1,5 +1,6 @@
 import { ref, watch } from 'vue';
 import { invoke, isNativeRuntime } from './ipc';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 /** Fan-only diagnostics. Disabled by default and isolated from app.log. */
 export const fanDiagnosticLoggingEnabled = ref(false);
@@ -29,10 +30,10 @@ export async function getFanDiagnosticLogPath(): Promise<string | null> {
   return fanDiagnosticLogPath.value;
 }
 
-export async function clearFanDiagnosticLogs(): Promise<boolean> {
-  if (!isNativeRuntime) return false;
-  const result = await invoke<{ ok?: boolean }>('fanLog.clear');
-  return result.ok === true;
+export async function clearFanDiagnosticLogs(permit: ReturnType<typeof captureSharedPowerPublicationPermit>): Promise<{ ok: boolean; reason?: string; cleared?: number }> {
+  if (!isNativeRuntime) return { ok: false };
+  if (!permit?.current()) return { ok: false, reason: 'power-transition' };
+  return invoke('fanLog.clear', permit.wire);
 }
 
 export interface FanDiagnosticExportResult {
@@ -47,9 +48,10 @@ export interface FanDiagnosticExportResult {
   cleanupOk?: boolean;
 }
 
-export async function exportFanDiagnosticLogs(): Promise<FanDiagnosticExportResult> {
+export async function exportFanDiagnosticLogs(permit: ReturnType<typeof captureSharedPowerPublicationPermit>): Promise<FanDiagnosticExportResult> {
   if (!isNativeRuntime) return { ok: false, reason: '当前为预览环境' };
-  return invoke<FanDiagnosticExportResult>('fanLog.export');
+  if (!permit?.current()) return { ok: false, reason: 'power-transition' };
+  return invoke<FanDiagnosticExportResult>('fanLog.export', permit.wire);
 }
 
 /**
@@ -105,16 +107,13 @@ export function fanDiagnosticStateKey(state: unknown, receipt: unknown): string 
 
 export async function configureFanDiagnosticLogging(enabled: boolean): Promise<string | null> {
   if (isNativeRuntime) {
-    try {
-      const result = await invoke<{ enabled: boolean; path?: string | null }>('fanLog.setEnabled', { enabled });
-      if (result.enabled !== enabled) throw new Error('风扇诊断日志开关未能应用');
-      fanDiagnosticLogPath.value = result.path ?? null;
-    } catch (error) {
-      // An older native shell may not know the optional diagnostics command.
-      // Keeping logging disabled remains safe and must not hide the Fan page.
-      if (enabled) throw error;
-      fanDiagnosticLogPath.value = null;
-    }
+    const permit = captureSharedPowerPublicationPermit();
+    const expired = '电源状态已变化，请在唤醒后重试';
+    if (!permit?.current()) throw new Error(expired);
+    const result = await invoke<{ enabled?: boolean; path?: string | null; reason?: string }>('fanLog.setEnabled', { enabled, ...permit.wire });
+    if (result.reason === 'power-transition') throw new Error(expired);
+    if (result.enabled !== enabled) throw new Error('风扇诊断日志开关未能应用');
+    fanDiagnosticLogPath.value = result.path ?? null;
   }
   fanDiagnosticLoggingEnabled.value = enabled;
   return fanDiagnosticLogPath.value;

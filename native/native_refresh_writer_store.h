@@ -137,6 +137,9 @@ public:
     bool markVisibilityMayHaveIssued(std::uint64_t expectedRevision,const std::string& transactionId,const std::string& instanceId){
         return update([&](Record& candidate,std::string& error){return nativeRefreshWriter::markVisibilityMayHaveIssued(*record_,expectedRevision,transactionId,instanceId,candidate,&error);});
     }
+    bool markStartupRootObservedHidden(std::uint64_t expectedRevision,const std::string& transactionId){
+        return update([&](Record& candidate,std::string& error){return nativeRefreshWriter::markStartupRootObservedHidden(*record_,expectedRevision,transactionId,candidate,&error);});
+    }
     // Caller has proved exact per-path configuration return before this call.
     bool settleVisibilityPath(std::uint64_t expectedRevision,const std::string& transactionId,const std::string& instanceId){
         return update([&](Record& candidate,std::string& error){return nativeRefreshWriter::settleVisibilityPath(*record_,expectedRevision,transactionId,instanceId,candidate,&error);});

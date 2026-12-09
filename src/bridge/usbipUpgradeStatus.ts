@@ -88,6 +88,8 @@ export function usbipUpgradeHasError(status: UsbipUpgradeStatus): boolean {
 export interface UsbipUpgradeStatusPorts {
   read(signal: AbortSignal): Promise<unknown>;
   subscribe(handler: (value: unknown) => void): () => void;
+  /** Live inventory has a separate admission from canonical setup progress. */
+  acceptObservation?(value: unknown): boolean;
   isVisible(): boolean;
   watchVisibility(handler: (visible: boolean) => void): () => void;
   watchRefresh?(handler: () => void): () => void;
@@ -108,6 +110,7 @@ export function createUsbipUpgradeStatusController(ports: UsbipUpgradeStatusPort
     ? ports.progressTimeoutMs : USBIP_UPGRADE_PROGRESS_TIMEOUT_MS;
   let status = unverifiedUsbipUpgradeStatus();
   let active = false, epoch = 0, eventRevision = 0, reread = false, refreshQueued = false;
+  let refreshTicket = 0;
   let stopEvents: (() => void) | undefined, stopVisibility: (() => void) | undefined, stopRefresh: (() => void) | undefined;
   let session = '', sequence = -1, fingerprint = '', tainted = false;
   const retiredSessions = new Set<string>();
@@ -161,6 +164,7 @@ export function createUsbipUpgradeStatusController(ports: UsbipUpgradeStatusPort
     armProgressTimer();
   }
   function merge(value: unknown, source: 'event' | 'read', authoritative = false): boolean {
+    if (ports.acceptObservation && !ports.acceptObservation(value)) return false;
     const parsed = parseUsbipUpgradeStatus(value), next = parsed.status;
     const incomingSession = next.driverSetupSession, incomingSequence = next.sequence;
     if (incomingSession && retiredSessions.has(incomingSession)) return false;
@@ -240,9 +244,9 @@ export function createUsbipUpgradeStatusController(ports: UsbipUpgradeStatusPort
   function refresh(): void {
     if (!active || refreshQueued) return;
     refreshQueued = true;
-    const requestedEpoch = epoch;
+    const requestedEpoch = epoch, ticket = ++refreshTicket;
     queueMicrotask(() => {
-      if (!active || epoch !== requestedEpoch) return;
+      if (!active || epoch !== requestedEpoch || ticket !== refreshTicket) return;
       refreshQueued = false;
       readOnce();
     });
@@ -279,5 +283,19 @@ export function createUsbipUpgradeStatusController(ports: UsbipUpgradeStatusPort
       request.abort.abort();
     }
   }
-  return { start, stop, refresh, getSnapshot: () => status };
+  function powerObservationChanged(newScope: boolean, admitted: boolean): void {
+    if (!active) return;
+    const visible = admitted && ports.isVisible();
+    reread = false;
+    // A queued read has not captured a publication yet.
+    if (newScope || !visible) { refreshQueued = false; ++refreshTicket; }
+    if (pending) {
+      const request = pending;
+      finishRead(request); request.abort.abort();
+    }
+    // External installation progress remains an authority even while inventory IO is retired.
+    if (status.observationOnly) publish(unverifiedUsbipUpgradeStatus('电源状态已变化，USBIP 当前版本待确认。'));
+    if (newScope && visible) refresh();
+  }
+  return { start, stop, refresh, powerObservationChanged, getSnapshot: () => status };
 }

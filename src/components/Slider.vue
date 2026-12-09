@@ -23,6 +23,8 @@ const props = withDefaults(
     repeatLargeStep?: number;
     /** A scoped draft may not be restarted by a late input or change after cancel. */
     requireEditStart?: boolean;
+    /** Opt in to one coordinator scope per pointer, keyboard or gamepad edit. */
+    editScope?: () => string | undefined;
     /** An owned edit can explicitly resend a hardware setting without changing it. */
     commitUnchanged?: boolean;
     label?: string;
@@ -77,14 +79,24 @@ function inputValue(e: Event): number {
 let editing=false, editStartValue=props.modelValue;
 let editRevision = 0, needsNewEdit = false;
 let pointerCommit: number | null = null;
+let originalEditScope: string | undefined;
+function editScopeCurrent() {
+  return !props.editScope || (originalEditScope !== undefined && props.editScope() === originalEditScope);
+}
 let feedbackEdit: {source: number | 'key'; power: NonNullable<ReturnType<typeof captureKeyFeedbackPower>>} | null = null;
 function ownsRange(target: EventTarget | null): target is HTMLInputElement {
   return target instanceof HTMLInputElement && target.isConnected && isControlAvailable(target) && gamepadTargetInCurrentLayer(target);
 }
 function beginEdit(e: Event, source?: number | 'key') {
   if (!ownsRange(e.target)) { rejectEdit(e); return false; }
-  if(editing)return true;
-  if (source === undefined && needsNewEdit) return false;
+  if(editing) {
+    if (editScopeCurrent()) return true;
+    rejectEdit(e);
+    return false;
+  }
+  if (source === undefined && (needsNewEdit || props.editScope)) return false;
+  originalEditScope = props.editScope?.();
+  if (!editScopeCurrent()) { rejectEdit(e); return false; }
   editing=true; editStartValue=props.modelValue; pointerCommit=null;
   const revision = ++editRevision;
   needsNewEdit = false;
@@ -93,12 +105,14 @@ function beginEdit(e: Event, source?: number | 'key') {
   feedbackEdit = source !== undefined && power ? {source, power} : null;
   e.target.dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}));
   if (revision !== editRevision) return false;
-  if (!ownsRange(e.target)) { rejectEdit(e); return false; }
+  if (!ownsRange(e.target) || !editScopeCurrent()) { rejectEdit(e); return false; }
   return true;
 }
 function beginPointerEdit(e: PointerEvent) { beginEdit(e, e.pointerId); }
 function resumeEdit(e: Event) {
   if (editing || !ownsRange(e.target)) return;
+  originalEditScope = props.editScope?.();
+  if (!editScopeCurrent()) { rejectEdit(e, true); return; }
   ++editRevision;
   needsNewEdit = false;
   editStartValue = props.modelValue;
@@ -107,7 +121,7 @@ function resumeEdit(e: Event) {
 }
 function resetEdit() {
   ++editRevision;
-  needsNewEdit=true;editing=false;feedbackEdit=null;pointerCommit=null;keyAccelStart=0;stopKeyRepeat();
+  needsNewEdit=true;editing=false;originalEditScope=undefined;feedbackEdit=null;pointerCommit=null;keyAccelStart=0;stopKeyRepeat();
 }
 function rejectEdit(e: Event, hadEdit = editing) {
   resetEdit();
@@ -116,13 +130,15 @@ function rejectEdit(e: Event, hadEdit = editing) {
 function cancelEdit(e: Event) { if (editing) rejectEdit(e); }
 function finishEdit(e: Event) {
   if (!ownsRange(e.target)) { rejectEdit(e); return false; }
-  if (!editing) return !needsNewEdit && !props.requireEditStart;
+  if (!editing) return !needsNewEdit && !props.requireEditStart && !props.editScope;
+  if (!editScopeCurrent()) { rejectEdit(e); return false; }
   const revision = editRevision;
   editing=false;feedbackEdit=null;stopKeyRepeat();
   e.target.dispatchEvent(new CustomEvent('gp:slider-edit-end',{bubbles:true}));
   // Parents must see the end before commit, but may retire the edit in that callback.
   if (revision !== editRevision) return false;
-  if (!ownsRange(e.target)) { rejectEdit(e, true); return false; }
+  if (!ownsRange(e.target) || !editScopeCurrent()) { rejectEdit(e, true); return false; }
+  originalEditScope = undefined;
   return true;
 }
 function onInput(e: Event) {
@@ -179,7 +195,7 @@ function repeatKeyStep() {
     if (!keyInput || !keyDirection || props.disabled || document.visibilityState === 'hidden' ||
         document.activeElement !== keyInput || !keyInput.isConnected) { stopKeyRepeat(); return; }
     const input = keyInput;
-    if (!ownsRange(keyInput)) {
+    if (!ownsRange(keyInput) || !editScopeCurrent()) {
       resetEdit();
       input.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', {bubbles:true}));
       return;
@@ -238,7 +254,7 @@ function onKeyup(e: KeyboardEvent) {
 function stopHiddenKeyRepeat() { if (document.visibilityState === 'hidden') stopKeyRepeat(); }
 // No timer remains when the page/slider loses its input session.
 if (props.repeatIntervalMs) document.addEventListener('visibilitychange', stopHiddenKeyRepeat);
-onDeactivated(() => { feedbackEdit=null;stopKeyRepeat(); });
+onDeactivated(() => { if (props.editScope) resetEdit(); else { feedbackEdit=null;stopKeyRepeat(); } });
 onBeforeUnmount(() => {
   stopKeyRepeat();
   document.removeEventListener('visibilitychange', stopHiddenKeyRepeat);

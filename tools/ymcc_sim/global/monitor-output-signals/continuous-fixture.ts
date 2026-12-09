@@ -13,7 +13,7 @@ export function makeContinuousOutput(w:any,fixture:any){
   return original(command,args);
  };
  let owner:any;
- const clock=createHudClock({now:Date.now,publicationRevision:()=>1,nonce:()=> 'continuous-output-clock-000001',invoke:(cmd,args)=>io.invoke(cmd,args),setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),
+ const clock=createHudClock({now:Date.now,publicationRevision:()=>1,currentPowerKey:()=> 'fixture-ready',nonce:()=> 'continuous-output-clock-000001',invoke:(cmd,args)=>io.invoke(cmd,args),setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),
  pulse:()=>owner?.advance(),failed:()=>owner?.clockUnavailable('fixture native clock failed')});
  clock.setPower([1,0,1],'fixture-ready');
  const snapshot=()=>({schema:1,source:'snapshot' as const,session:1,relayEpoch:0,generation:1,seq:1,collectedAt:Date.now(),heartbeatAt:Date.now(),hwinfoOkAt:Date.now(),hwDown:false,topActive:true,fpsActive:false,top:{ts:Date.now(),hwDown:false,tempC:65,tdpW:30},fps:null});

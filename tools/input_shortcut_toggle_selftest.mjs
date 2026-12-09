@@ -222,7 +222,8 @@ const serialRevisionPrelude = hasSerialRevisionFence ? (() => {
   const begin = declaration.indexOf('    static inline std::atomic<unsigned long long> ConfigurationRevision');
   const actionPower = source.match(/^static thread_local unsigned long long g_gamepadSerialActionPower[^\r\n]*/m);
   assert(begin >= 0 && actionPower, 'Missing actual serial revision/power declarations');
-  return 'struct GamepadSerialEvent {\n' + declaration.slice(begin) + '\n' + actionPower[0];
+  const ready = source.match(/^static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;$/m);
+  return 'struct GamepadSerialEvent {\n' + declaration.slice(begin) + '\n' + actionPower[0] + '\n' + (ready?.[0] ?? '');
 })() : '';
 const screenSource = fs.readFileSync(path.join(root, 'native/screen_touchpads.h'), 'utf8');
 const screenBegin = screenSource.indexOf('struct Contact {');
@@ -409,7 +410,7 @@ static ymcc::ShortcutWindowVisibility readShortcutWindowVisibility(HWND h){
 }
 static bool shortcutSummonRenderBusy(){return false;}
 ${hasWindowKeyFeedback?'struct WindowKeyIntent;':''}
-template<class Target>static bool shortcutSummonWaitForRender(const Target&,bool${hasWindowKeyFeedback?',const WindowKeyIntent&':''}){return false;}
+template<class Target,class... Ports>static bool shortcutSummonWaitForRender(const Target&,bool, const Ports&...){return false;}
 static void shortcutSummonClearRenderWait(){}
 ` : ''}
 // Windows/focus/timer edges of actual bringToFront are all inert memory ports.
@@ -490,14 +491,13 @@ static bool focusSummonRefocus(bool allowAltFallback) {
 #define KillTimer fixtureKillTimer
 #define SetTimer fixtureSetTimer
 ${extract('bringToFront')}
-static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&, unsigned long long) { return {}; }
-static void queueSummonGameRegistration(const FocusTargetSnapshot&, unsigned long long) {}
+template<class... Ports> static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&, unsigned long long, const Ports&...) { return {}; }
+template<class... Ports> static void queueSummonGameRegistration(const FocusTargetSnapshot&, unsigned long long, const Ports&...) {}
 static void focusBeginReturnToPreviousWindow(ULONGLONG,bool=false) { fixtureOwnActions.push_back("window.hideToTray"); fixtureWindowVisible=false; fixtureWindowForeground=false; }
 static bool returnToDesktop() { fixtureOwnActions.push_back("os.returnDesktop"); return true; }
 static void runKillBat() { fixtureOwnActions.push_back("game.killCurrent"); }
 // Game close is an unrelated OS-effect boundary for this input fixture.
-static json nativeCaptureGameCloseTarget() { return json::object(); }
-static void runKillBat(const json&) { fixtureOwnActions.push_back("game.killCurrent"); }
+static std::function<void()> nativeCaptureGameCloseShortcut() { return [] { fixtureOwnActions.push_back("game.killCurrent"); }; }
 
 ${source.includes('static std::atomic<uint64_t> g_radialReadyDocument{0};') ? `
 class PowerPolicyWriteScope;
@@ -905,7 +905,8 @@ static struct { bool isolated=false; } g_aiFanMockSession;
 #include "steam_ui_mode_cache_miss.h"
 static struct {
     bool requestConnectionRefresh(const ymcc::steamsession::Session&,std::source_location,ymcc::steamui::ConnectionRefreshQueue* out,
-                                  bool,bool confirmedQamClose) {
+                                  bool,bool confirmedQamClose,const ymcc::sleeppower::SharedPowerV1* power) {
+        if(!power||!sharedPowerLifecycleCurrent(*power))return false;
         if(!fixtureDeckyModeDemand)return false;
         ++fixtureDeckyRefreshes;*out=confirmedQamClose?ymcc::steamui::ConnectionRefreshQueue{0,false,false,true}:
             ymcc::steamui::ConnectionRefreshQueue{600,false,false};return true;
@@ -915,7 +916,7 @@ static struct {
     bool exitFenced() const { return fixtureDeckyFenced; }
     struct State { bool enabled; };
     State snapshot() const { return {fixtureDeckyEnabled}; }
-    bool requestConnectionCheck() { ++fixtureDeckyChecks;return false; } // No attached plugin required.
+    bool requestConnectionCheck(bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr) { ++fixtureDeckyChecks;return false; } // No attached plugin required.
 } g_deckySidebarRuntime;
 static void deckySidebarDiagnostic(const char*,const json& detail,bool) { fixtureDeckyMenuDiagnostic=detail; }
 static bool sofRegDWORD(HKEY,const wchar_t*,const wchar_t*,DWORD* value) {*value=0;return false;}

@@ -28,6 +28,41 @@ inline constexpr bool winMax3HidMatches(unsigned vid, unsigned pid, unsigned pag
 }
 } // namespace gpd
 
+namespace onex {
+// YMCC-owned chassis; not an alias for the HC AMD Apex or a vendor-HID admission.
+inline constexpr Device apexAir{
+    "ymcc.device.OneXPlayerApexAir", "YeManCC.SourceDevices.OneXPlayerApexAir",
+    "YeManCC.SourceDevices.OneXPlayerApexAir", false, 0, 0};
+inline constexpr bool matchesApexAir(std::string_view manufacturer, std::string_view board) noexcept {
+    return manufacturer == "ONE-NETBOOK" && board == "ONEXPLAYER APEX AIR";
+}
+inline constexpr bool isApexAir(std::string_view cls) noexcept {
+    return cls == apexAir.consumerClass;
+}
+// Enroll a chassis only after both the interface and the split keyboard edges
+// are qualified; existing OneX HID/keyboard routes are not aliases for this signal.
+inline constexpr bool usesCommonKeyboardSignal(std::string_view cls) noexcept {
+    return isApexAir(cls);
+}
+inline constexpr bool commonKeyboardInterfaceMatches(std::wstring_view path) noexcept {
+    constexpr std::wstring_view prefix = LR"(\\?\hid#vid_1a86&pid_fe00&mi_00#)";
+    constexpr std::wstring_view suffix = L"#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}";
+    const auto equal = [](std::wstring_view input, std::wstring_view expected) {
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            const auto ch = input[i];
+            if ((ch >= L'A' && ch <= L'Z' ? ch + (L'a' - L'A') : ch) != expected[i]) return false;
+        }
+        return true;
+    };
+    if (path.size() <= prefix.size() + suffix.size() || !equal(path, prefix) ||
+        !equal(path.substr(path.size() - suffix.size()), suffix)) return false;
+    return path.substr(prefix.size(), path.size() - prefix.size() - suffix.size()).find(L'#') == std::wstring_view::npos;
+}
+inline constexpr const char* commonKeyboardCaptureRoute(std::string_view key) noexcept {
+    return key == "turbo" ? "onex-common-raw-keyboard" : "keyboard-vk";
+}
+} // namespace onex
+
 namespace aokzoe {
 // AOKZOEA1.cs OEMChords; A1Pro -> A1, A1X/A2 -> A1Pro.
 // These six operations describe three controls, not six independent buttons.
@@ -116,7 +151,8 @@ public:
         if (initialized_ && family_ == family && deviceClass_ == deviceClass)
             return binding_;
         std::string nextClass(deviceClass);
-        const auto* model = gpd::isWinMax3(deviceClass) ? &gpd::winMax3 : ymcc::capabilities::find(deviceClass);
+        const auto* model = gpd::isWinMax3(deviceClass) ? &gpd::winMax3 :
+            onex::isApexAir(deviceClass) ? &onex::apexAir : ymcc::capabilities::find(deviceClass);
         InputBinding<Catalog> next;
         next.model = model;
         const auto consume = [&](const std::string& canonical) {

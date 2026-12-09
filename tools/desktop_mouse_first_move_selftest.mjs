@@ -10,29 +10,40 @@ const root=path.resolve(import.meta.dirname,'..');
 withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-first-',runFixture);
 
 function runFixture(out){
-const text=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp'),'utf8');
-const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
+const switches=process.argv.slice(3);
+const sources=switches.filter(arg=>!arg.startsWith('--'));
+assert.ok(sources.length<=1,'Expected at most one alternate source file');
+const source=path.resolve(sources[0]??path.join(root,'native/main.cpp'));
+const flags=new Set(switches.filter(arg=>arg.startsWith('--')));
+assert.ok([...flags].every(flag=>flag==='--cursor-only'||flag==='--cadence'),'Unknown fixture option');
+const cursorOnly=flags.has('--cursor-only');
+const fixtureSource=cursorOnly?path.join(root,'native/main.cpp'):source;
+const text=fs.readFileSync(fixtureSource,'utf8');
+const cursorText=cursorOnly?fs.readFileSync(source,'utf8'):text;
+const hookFunctions=['desktopMouseCursorEvent','desktopMouseScheduleCursorHook','desktopMouseSetCursorDemand','desktopMouseReconcileCursorHook'];
+const cursorFunctions=new Set([...hookFunctions,'desktopMouseNoteDisplayRelit','desktopMouseCursorVisibility','desktopMouseDispatchUnbound']);
+const cursor=cursorText.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor);
-const definitions=[extract(text,'DesktopCursorObservation','struct'),
-  ...['desktopMouseRecordMoveSubmission','desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseCursorVisibility',
+const definitions=[extract(cursorText,'DesktopCursorObservation','struct'),
+  ...[...hookFunctions,'desktopMouseRecordMoveSubmission','desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseNoteDisplayRelit','desktopMouseCursorVisibility',
     'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound',
     'desktopMouseSilenceRemainingMs','desktopMouseDeadline']
-    .map(name=>extract(text,name))];
+    .map(name=>extract(cursorFunctions.has(name)?cursorText:text,name))];
 const pump=extract(text,'desktopMousePump').code;
-const routing=pump.match(/const bool routed=[^;]+;\s*if\(!g_desktopMouseMapper\.frame\(frame,p,[\s\S]*?\}\)\)\{/);
+const routing=pump.match(/const bool routed=[^;]+;\s*if\(!g_desktopMouseMapper\.frame\(frame,p,[\s\S]*?\}(?:,c\.exclusiveDesktop&&frame\.source\.kind==Xbox)?\)\)\{/);
 assert.ok(routing,'Expected the production mapper routing inside the pump');
 const routeFixture='static bool mapFrame(const ymcc::desktopMouse::Frame& frame) {\n'+
   'const auto& c=g_desktopMouseContext;const int p=0;\n'+routing[0]+'return false;} return true;\n}';
 fs.writeFileSync(path.join(out,'consumer.inc'),[cursor[0],...definitions.map(x=>x.code),routeFixture].join('\n'));
 const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
 const cmd=path.join(out,'compile.cmd'),exe=path.join(out,'test.exe');
-fs.writeFileSync(cmd,preamble+`cl /nologo /W4 /std:c++20 /utf-8 /EHsc /O2 /I"${out}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_first_move_selftest.cpp" /Fo"${out}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
+fs.writeFileSync(cmd,preamble+`cl /nologo /W4 /std:c++20 /utf-8 /EHsc /O2 /I"${out}" /I"${path.dirname(fixtureSource)}" /I"${root}/deps/json" "${root}/tools/desktop_mouse_first_move_selftest.cpp" /Fo"${out}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
 const options={cwd:out,encoding:'utf8',windowsHide:true,timeout:90000,
   env:desktopMouseFixtureEnv(out)};
 const build=spawnSync('cmd.exe',['/d','/c',cmd],options);
 fs.writeFileSync(path.join(out,'compile.log'),(build.stdout??'')+(build.stderr??''));
 assert.equal(build.status,0,(build.stdout??'')+(build.stderr??''));
-const run=spawnSync(exe,[],options);
+const run=spawnSync(exe,flags.has('--cadence')?['--cadence']:[],options);
 fs.writeFileSync(path.join(out,'run.log'),(run.stdout??'')+(run.stderr??''));
 console.log(run.stdout);
 assert.equal(run.status,0,run.stderr??run.error?.message);

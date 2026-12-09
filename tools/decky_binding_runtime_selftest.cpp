@@ -2435,6 +2435,9 @@ inline bool cachedIdentityPublication=false;
 struct Observer {
  std::unique_ptr<ymcc::steamsession::Observer> publisher;
  Session sessionSnapshot(){return observedSession;}
+ bool sameIdentityEpoch(const std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>& expected)const{
+  return publisher&&publisher->sameIdentityEpoch(expected);
+ }
  std::shared_ptr<const ymcc::steamsession::IdentitySnapshot> identitySnapshot(){
   if(cachedIdentityPublication)return publisher?publisher->identitySnapshot():nullptr;
   if(!publisher||identityVariant==3)publisher=std::make_unique<ymcc::steamsession::Observer>();
@@ -2465,6 +2468,7 @@ struct Observer {
  bool requestIdentityRefresh(){++identityRefreshes;return true;}
 };
 inline BOOL bindingWindowsQuery(DWORD pid,PDWORD value){++bindingWindowsQueries;return ::ProcessIdToSessionId(pid,value);}
+inline int __cdecl readFixturePower(ymcc::sleeppower::SharedPowerV1*,std::uint32_t);
 inline ymcc::steamui::ModeObserver* realModeObserver=nullptr;
 struct Modes {
  template<class M,class Predicate>static bool admissionRefresh(M* observer,const Session& session,Predicate satisfied){
@@ -2475,14 +2479,15 @@ struct Modes {
   if(realModeObserver){++refreshes;return admissionRefresh(realModeObserver,session,satisfied);}
   return satisfied(session,observedMode,false)||requestRefresh(session);
  }
- template<class M>static bool connectionRefresh(M* observer,const Session& session,std::source_location origin,ymcc::steamui::ConnectionRefreshQueue* queue,bool probeWithPeer=false){
-  if constexpr(requires(M& value){value.requestConnectionRefresh(session,origin,queue,probeWithPeer);})return observer->requestConnectionRefresh(session,origin,queue,probeWithPeer);
+ template<class M>static bool connectionRefresh(M* observer,const Session& session,std::source_location origin,ymcc::steamui::ConnectionRefreshQueue* queue,bool probeWithPeer,bool confirmedClose=false,const ymcc::sleeppower::SharedPowerV1* power=nullptr){
+  if constexpr(requires(M& value){value.requestConnectionRefresh(session,origin,queue,probeWithPeer,confirmedClose,power);})return observer->requestConnectionRefresh(session,origin,queue,probeWithPeer,confirmedClose,power);
+  else if constexpr(requires(M& value){value.requestConnectionRefresh(session,origin,queue,probeWithPeer);})return observer->requestConnectionRefresh(session,origin,queue,probeWithPeer);
   else if constexpr(requires(M& value){value.requestConnectionRefresh(session,origin,queue);})return observer->requestConnectionRefresh(session,origin,queue);
   else if constexpr(requires(M& value){value.requestConnectionRefresh(session);})return observer->requestConnectionRefresh(session);
   else return observer->requestRefresh(session); // Compatibility port for the unchanged old-source semantic control only.
  }
- bool requestConnectionRefresh(const Session& session,std::source_location origin=std::source_location::current(),ymcc::steamui::ConnectionRefreshQueue* queue=nullptr,bool probeWithPeer=false){
-  ++refreshes;return realModeObserver?connectionRefresh(realModeObserver,session,origin,queue,probeWithPeer):true;
+ bool requestConnectionRefresh(const Session& session,std::source_location origin=std::source_location::current(),ymcc::steamui::ConnectionRefreshQueue* queue=nullptr,bool probeWithPeer=false,bool confirmedClose=false,const ymcc::sleeppower::SharedPowerV1* power=nullptr){
+  ++refreshes;return realModeObserver?connectionRefresh(realModeObserver,session,origin,queue,probeWithPeer,confirmedClose,power):true;
  }
  template<class M>static Json readSnapshot(M* observer,const Session& session,ymcc::steamui::ModeCacheMiss* miss,std::uint64_t* publication,ULONGLONG* observationTick,unsigned long long* peerRevision=nullptr){
   if(observationTick)*observationTick=0;
@@ -2510,7 +2515,7 @@ struct Modes {
   return realModeObserver?readSnapshot(realModeObserver,session,miss,publication,observationTick,peerRevision):observedMode;
  }
  bool requestRefresh(const Session& session,bool invalidate=true){++refreshes;return realModeObserver?realModeObserver->requestRefresh(session,invalidate):invalidate||!refusePassiveRefresh;}
- bool requestDeckyHealthRefresh(const Session& session){++refreshes;return realModeObserver?realModeObserver->requestDeckyHealthRefresh(session):!refusePassiveRefresh;}
+ bool requestDeckyHealthRefresh(const Session& session,const ymcc::sleeppower::SharedPowerV1& power){++refreshes;return realModeObserver?realModeObserver->requestDeckyHealthRefresh(session,power):!refusePassiveRefresh;}
  bool canReuseDeckyHealthPublication(const Session& session,std::uint64_t publication){return realModeObserver&&realModeObserver->canReuseDeckyHealthPublication(session,publication);}
 };
 inline bool retainedConsent=false;
@@ -2539,6 +2544,8 @@ inline Broker g_deckyMirrorBroker;
 template<class C> void stampModeReader(C& config){
  if constexpr(requires(C& value){value.readDeckyPeerRevision;})
     config.readDeckyPeerRevision=[] {return g_deckyMirrorBroker.authRevision.load();};
+ if constexpr(requires(C& value){value.admissionPowerReader;})
+    config.admissionPowerReader=&readFixturePower;
 }
 // CSS-use scheduling is an explicit memory leaf in this Decky consumer.
 // Observe only publication forwarding; no CSS helper, request or native wake.
@@ -2573,7 +2580,25 @@ inline int __cdecl readFixturePower(ymcc::sleeppower::SharedPowerV1* out,std::ui
     return 1;
 }
 inline bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& output){return ymcc::sleeppower::capturePower(&readFixturePower,output);}
+template<class Read> auto adaptFixtureHealth(Read read){
+    return [read=std::move(read)]() mutable {
+        ymcc::sleeppower::SharedPowerV1 power;
+        captureSharedPowerLifecycle(power);
+        return read(power);
+    };
+}
 inline bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& value){return ymcc::sleeppower::powerCurrent(&readFixturePower,value);}
+inline void scopeFixtureWatch(ymcc::deckysidebar::Config& config){
+    config.healthPowerReader=&readFixturePower;
+    auto plan=std::move(config.bindingPlan);
+    config.bindingPlan=[plan=std::move(plan)](auto mode,auto generation,const auto& current){
+        auto result=plan(mode,generation,current);
+        need(captureSharedPowerLifecycle(result.power),"fixture-watch-original-ready");
+        result.identity=g_steamSettingsObserver.identitySnapshot();
+        need(result.identity!=nullptr,"fixture-watch-original-identity");
+        return result;
+    };
+}
 inline bool metadataAccepted=true;
 inline unsigned metadataPosts=0;
 inline Json lastMetadata;
@@ -2592,7 +2617,8 @@ inline StableCssGuard g_steamCssGuard;
 inline void steamWallpaperForegroundWake(){++stableWallpaperHints;}
 inline void deckySidebarResumeManagedMode(const Session&){++stableManagedHints;}
 inline void deckySidebarAdmissionWakeDiagnostic(ymcc::deckysidebar::AdmissionRefreshReceipt) noexcept {++stableAdmissionWakes;}
-#define g_deckySidebarRuntime (*runtime)
+inline ymcc::deckysidebar::Runtime idleBindingRuntime;
+#define g_deckySidebarRuntime (runtime?*runtime:idleBindingRuntime)
 #define GetTickCount64() clockNow()
 #define ProcessIdToSessionId bindingWindowsQuery
 #define frontendBuildId countFixtureFrontendBuildId
@@ -3170,12 +3196,16 @@ inline Json retiredOfflineFirstProof(const std::filesystem::path& output){
     return result;
 }
 inline Json sharedModeWorkerCounters(const ymcc::steamsession::Session& session,const Json& good){
+    namespace actual=offlineConsumer;
     constexpr unsigned healthCallsPerSlot=32;
     std::atomic<unsigned> entered{0},releaseThrough{0};
     ymcc::steamui::ModeObserver shared;
     ymcc::steamui::ModeObserverConfig cfg;cfg.debounceMs=1;cfg.minimumGapMs=1;
     cfg.read=[&](const auto&){const auto n=++entered;
         (void)waitFor([&]{return releaseThrough>=n;},2000);return good;};
+    cfg.admissionPowerReader=&actual::readFixturePower;
+    ymcc::sleeppower::SharedPowerV1 healthPower;
+    need(actual::captureSharedPowerLifecycle(healthPower),"health-slot-fixture-ready");
     need(shared.initialize(std::move(cfg)),"shared-counter-worker-start");
     shared.setDemand(ymcc::steamui::ModeConsumer::Decky,true);
     shared.observeSteam(session);
@@ -3183,11 +3213,11 @@ inline Json sharedModeWorkerCounters(const ymcc::steamsession::Session& session,
     const auto initial=shared.diagnosticDeckyWorkerCpu();
     need(initial&&initial->readsStarted==1&&initial->deckyHealthSlotsArmed==0,"initial-read-is-not-a-decky-health-slot");
     need(shared.requestRefresh(session,false),"independent-refresh-arms-next-slot");
-    for(unsigned i=0;i<healthCallsPerSlot;++i)need(shared.requestDeckyHealthRefresh(session),"health-can-join-independent-slot");
+    for(unsigned i=0;i<healthCallsPerSlot;++i)need(shared.requestDeckyHealthRefresh(session,healthPower),"health-can-join-independent-slot");
     const auto joined=shared.diagnosticDeckyWorkerCpu();
     need(joined&&joined->readsStarted==1&&joined->deckyHealthSlotsArmed==0,"joining-another-request-does-not-attribute-its-slot-to-health");
     releaseThrough=1;need(waitFor([&]{return entered==2;}),"independent-shared-read-paused");
-    for(unsigned i=0;i<healthCallsPerSlot;++i)need(shared.requestDeckyHealthRefresh(session),"health-arms-and-joins-own-slot");
+    for(unsigned i=0;i<healthCallsPerSlot;++i)need(shared.requestDeckyHealthRefresh(session,healthPower),"health-arms-and-joins-own-slot");
     const auto armed=shared.diagnosticDeckyWorkerCpu();
     need(armed&&armed->readsStarted==2&&armed->deckyHealthSlotsArmed==1,"queued-and-executing-counts-stay-distinct");
     releaseThrough=3;need(waitFor([&]{return entered==3;}),"health-only-schedules-one-additional-read");
@@ -3196,7 +3226,7 @@ inline Json sharedModeWorkerCounters(const ymcc::steamsession::Session& session,
         dispatched->id==initial->id&&dispatched->birth==initial->birth,"dispatch-is-counted-on-the-existing-shared-worker");
     shared.setDemand(ymcc::steamui::ModeConsumer::Css,true);
     shared.setDemand(ymcc::steamui::ModeConsumer::Decky,false);
-    need(!shared.diagnosticDeckyWorkerCpu()&&!shared.requestDeckyHealthRefresh(session),"retired-decky-health-cannot-schedule-css-only-work");
+    need(!shared.diagnosticDeckyWorkerCpu()&&!shared.requestDeckyHealthRefresh(session,healthPower),"retired-decky-health-cannot-schedule-css-only-work");
     need(shared.requestRefresh(session,false),"css-consumer-can-still-queue-a-read");
     releaseThrough=4;need(waitFor([&]{return entered==4;}),"css-only-read-still-executes");
     shared.shutdown();
@@ -3260,7 +3290,7 @@ inline Json retainedFirstProof(const std::filesystem::path& output){
         [&]{++healthReads;if(holdHealth){healthHeld=true;const auto end=GetTickCount64()+1500;while(holdHealth&&GetTickCount64()<end)Sleep(1);healthHeld=false;}
             if(throwHealth.exchange(false)){healthFaultEntered=true;throw std::bad_alloc();}
             std::lock_guard lock(gate);const auto result=health();lastHealthConnected=result.connected&&!result.paused;return result;},[&](auto){++steps;return Json{{"ok",false},{"mutated",false},{"reason","inert-unexpected-recovery"}};},{},
-        [&](const auto& state){std::lock_guard lock(gate);actual::actualRuntimeChanged(state);});
+        [&](const auto& state){std::lock_guard lock(gate);actual::actualRuntimeChanged(state);},actual::scopeFixtureWatch);
     actual::runtime=&h.runtime;need(h.runtime.setEnabled(true),"first-proof-runtime-enabled");
     need(waitFor([&]{return h.runtime.snapshot().phase=="frontend-attached"&&h.burstDone.load();}),"first-proof-retained-binding-accepted");
     need(shared.snapshot(actual::observedSession).value("reason",std::string{})=="shared-mode-pending","retained-attachment-must-retire-pre-binding-mode");
@@ -3429,7 +3459,7 @@ inline Json retainedRefresh(const std::filesystem::path& output){
     std::atomic<bool> preparationEntered{false},preparationReleased{false};
     Json trace=Json::array();auto admission=actual::actualAdmission();
     Harness h(output,context,true,[&]{std::lock_guard lock(gate);++admissionReads;const auto result=admission();trace.push_back({{"stage","admission"},{"allowed",result.allowed},{"reason",result.reason},{"detail",result.detail},{"mode",actual::observedMode}});return result;},[&](Json&,unsigned){std::lock_guard lock(gate);actual::g_deckyMirrorBroker.connected=true;},{},{},{},{},{},[&](const std::function<bool()>& current){preparationEntered=true;const auto end=GetTickCount64()+2500;while(!preparationReleased.load()&&current()&&GetTickCount64()<end)Sleep(1);need(preparationReleased.load()||!current(),"bounded-preparation-control");return std::string{};},
-        [&](const auto& state){std::lock_guard lock(gate);actual::actualRuntimeChanged(state);});
+        [&](const auto& state){std::lock_guard lock(gate);actual::actualRuntimeChanged(state);},actual::scopeFixtureWatch);
     actual::runtime=&h.runtime;need(h.runtime.setEnabled(true),"retained-refresh-enable");
     need(waitFor([&]{return h.runtime.snapshot().phase=="frontend-attached"&&h.burstDone.load();}),"retained-refresh-initial-current-document-attached");
     {std::lock_guard lock(gate);need(actual::g_deckyMirrorBroker.connected,"retained-refresh-initial-broker-live");actual::brokerStops=0;}
@@ -3983,12 +4013,12 @@ inline Json offlineIdentity(const std::filesystem::path& output){
     actual::observedMode.erase("deckyClientChecking");
     auto oldRun=makeRequest(1).at("bootstrap").at("runId").get<std::string>();const auto openRefresh=actual::refreshes;
     actual::deckySidebarOwnedBindingDiagnostic({{"bootstrapStage","connection-check"},{"reason","qam-open"},{"runId",oldRun}});
-    need(actual::refreshes==openRefresh+1,"current-QAM-open-invalidates-shared-mode-before-connection-check");
+    need(actual::refreshes==openRefresh,"matching-QAM-run-without-original-binding-scope-cannot-refresh");
     actual::deckySidebarOwnedBindingDiagnostic({{"bootstrapStage","connection-check"},{"reason","qam-open"},{"runId","old-run"}});
-    need(actual::refreshes==openRefresh+1,"old-QAM-open-cannot-refresh-new-run");
+    need(actual::refreshes==openRefresh,"old-QAM-open-cannot-refresh-new-run");
     actual::g_powerLifecycle=actual::PowerLifecycle::Suspended;
     actual::deckySidebarOwnedBindingDiagnostic({{"bootstrapStage","connection-check"},{"reason","qam-open"},{"runId",oldRun}});
-    need(actual::refreshes==openRefresh+1,"QAM-open-does-not-bypass-shared-sleep-authority");actual::g_powerLifecycle=actual::PowerLifecycle::Ready;
+    need(actual::refreshes==openRefresh,"QAM-open-does-not-bypass-shared-sleep-authority");actual::g_powerLifecycle=actual::PowerLifecycle::Ready;
     actual::g_deckyMirrorBroker.connected=false;actual::observedMode.erase("deckyClientConnected");
     actual::observedMode["mode"]="desktop";
     ymcc::deckysidebar::AdmissionWindow parked;parked.blocked(1,100000,desktopWithAccount.retryable);

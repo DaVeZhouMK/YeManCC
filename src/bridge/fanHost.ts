@@ -224,9 +224,8 @@ async function readFanSessionToken(path: string): Promise<string | undefined> {
 
 /** Publish a new/migrated capability only after the next reader sees exactly it. */
 async function persistFanSessionToken(path: string, token: string, options: BootPreferenceWrite = {}): Promise<string> {
-  // Both callers observed absence. Refuse an intervening original instead of
-  // overwriting it; native provides an observed-source check, not process CAS.
-  await fs.writeTextFileAtomic(path, token, null, options);
+  // The fixed-path native writer never replaces an intervening original.
+  await app.prepareFormalFanSession(token, options);
   const persisted = await readFanSessionToken(path);
   if (persisted !== token) throw new Error('FAN_SESSION_TOKEN_WRITE_UNCONFIRMED');
   return token;
@@ -344,7 +343,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     config.confirmationToken = '';
     try { return await this.startCore(config, assertCurrent, submitted); }
     catch (error) {
-      const timeout = error instanceof Error && /^IPC command timed out: (?:fs\.(?:exists|readTextRange|mkdir|writeTextFileAtomic)|app\.(?:dataDir|fanStateDir|pid)|shell\.hidden|proc\.findExact|process\.identity)$/.test(error.message);
+      const timeout = error instanceof Error && /^IPC command timed out: (?:fs\.(?:exists|readTextRange|mkdir|writeTextFileAtomic)|app\.(?:dataDir|fanStateDir|prepareFormalFanSession|pid)|shell\.hidden|proc\.findExact|process\.identity)$/.test(error.message);
       // Lost metadata/launch acknowledgement cannot strand a reachable,
       // authenticated exact-image owner. Probe/adopt it once; never replay
       // the uncertain file write/launch, enter AI->real fallback, or bypass
@@ -389,13 +388,11 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     // Keep the session capability in the stable native Fan Host directory.
     // app.dataDir() follows the configurable window title and caused an old
     // Host to become unreachable after a title/configuration change.
-    const fanStateDirectory = await app.fanStateDir();
+    await assertCurrent?.();
+    const fanStateDirectory = await app.prepareFormalFanSession(undefined, options);
     this.onStage?.('fan-state-dir-resolved');
     fanDiagnosticLog('lifecycle.start-stage', { stage: 'fan-state-dir-resolved', fanStateDirectory });
     await assertCurrent?.();
-    if (!(await fs.mkdir(fanStateDirectory, options))) {
-      throw new Error(`无法创建 Fan Host 会话目录: ${fanStateDirectory}`);
-    }
     config.sessionTokenPath = joinWindowsPath(fanStateDirectory, 'YeManFanHost.session');
     // [LIFECYCLE:FAN:START] An earlier attempt's cache is not a current disk
     // observation. Explicit retry rereads the stable sidecar once; read faults

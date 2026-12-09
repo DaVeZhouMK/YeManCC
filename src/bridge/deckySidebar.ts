@@ -1,4 +1,5 @@
 import { invoke, on } from './ipc';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 export interface DeckySidebarState {
   recovery?: {phase: 'idle'|'recovering'|'manual-required';attempted:boolean;reason?:string;uncertain?:boolean};
@@ -31,13 +32,71 @@ export interface DeckySidebarEnvironment {
   steamDirectory?:string;resourceDirectory?:string;loaderPath?:string;pluginPath?:string;missingPath?:string;
   powerControlDirectory?:string;directorySource?:string;configuredOverride?:string;logPath?:string;
 }
+interface DeckyRepairReceipt {
+  ok: boolean;
+  reason?: string;
+  mutated?: boolean;
+  requestDispatched?: boolean;
+  uncertain?: boolean;
+}
+const deckyRepairPowerExpired = (): DeckyRepairReceipt => ({
+  ok: false, reason: 'decky-repair-power-expired', mutated: false, requestDispatched: false,
+});
+function captureDeckyReady(errorCode: string) {
+  const origin = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(origin), key = sharedPowerOperationKey(origin);
+  const powerPublicationRevision = origin?.publicationRevision;
+  const expired = () => new Error(errorCode);
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return !!key && live?.known === true && !live.scopeReadbackPending &&
+      key === sharedPowerOperationKey(live) && powerPublicationRevision === live.publicationRevision;
+  };
+  if (!powerScope || powerPublicationRevision === undefined || !Number.isSafeInteger(powerPublicationRevision) ||
+      powerPublicationRevision < 0 || !current()) throw expired();
+  const confirm = async () => {
+    if (!current()) throw expired();
+    const accept = beginSharedPowerLifecycleReadback({ confirmReady: true });
+    const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000 });
+    accept(fact);
+    if (!current() || fact?.known !== true || !isSharedPowerLifecycleAdmitted(fact) ||
+        fact.generation !== powerScope[0] || fact.suspendSerial !== powerScope[1] ||
+        fact.observedNotificationSequence !== powerScope[2] || fact.publicationRevision !== powerPublicationRevision) throw expired();
+  };
+  return { args: { powerScope, powerPublicationRevision }, confirm, check: () => { if (!current()) throw expired(); } };
+}
+
 export const deckySidebar = {
-  environment: () => invoke<DeckySidebarEnvironment>('deckySidebar.environment', {}, { timeoutMs: 5000 }),
+  environment: async () => {
+    const permit = captureDeckyReady('DECKY_ENVIRONMENT_POWER_EXPIRED');
+    const result = await invoke<DeckySidebarEnvironment>('deckySidebar.environment', permit.args, { timeoutMs: 5000 });
+    await permit.confirm();
+    return result;
+  },
   get: () => invoke<DeckySidebarState>('deckySidebar.get', {}, { timeoutMs: 3000 }),
-  repairConnection: (pid:number,birth:string,revision:number) => invoke<{ok:boolean;reason?:string;mutated?:boolean;requestDispatched?:boolean;uncertain?:boolean}>('deckySidebar.repairConnection', {userInitiated:true,pid,birth,revision}, {timeoutMs:20000}),
-  setEnabled: (enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}) => {
+  repairConnection: async (pid: number, birth: string, revision: number): Promise<DeckyRepairReceipt> => {
+    let permit: ReturnType<typeof captureDeckyReady>;
+    try { permit = captureDeckyReady('decky-repair-power-expired'); }
+    catch { return deckyRepairPowerExpired(); }
+    const result = await invoke<DeckyRepairReceipt>('deckySidebar.repairConnection',
+      { userInitiated: true, pid, birth, revision, ...permit.args }, { timeoutMs: 20000 });
+    if (result?.ok === false && result.mutated === false && result.requestDispatched === false &&
+        result.reason === 'decky-repair-power-expired' && result.uncertain !== true) return deckyRepairPowerExpired();
+    try { await permit.confirm(); permit.check(); }
+    catch {
+      if (result?.ok === false && result.mutated === false && result.requestDispatched === false &&
+          (result.uncertain === undefined || result.uncertain === false)) return deckyRepairPowerExpired();
+      return { ok: false, reason: 'decky-repair-result-unconfirmed', mutated: true, uncertain: true };
+    }
+    return result;
+  },
+  setEnabled: async (enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}) => {
     const origin = options.origin, bootContext = options.bootContext === undefined ? undefined : structuredClone(options.bootContext);
-    return invoke<DeckySidebarState>('deckySidebar.setEnabled', { enabled, ...(origin ? { origin } : {}), ...(bootContext === undefined ? {} : { bootContext }) }, { timeoutMs: 5000 });
+    const permit = enabled ? captureDeckyReady('DECKY_ENABLE_POWER_EXPIRED') : undefined;
+    const reply = await invoke<DeckySidebarState>('deckySidebar.setEnabled', { enabled, ...permit?.args, ...(origin ? { origin } : {}), ...(bootContext === undefined ? {} : { bootContext }) }, { timeoutMs: 5000 })
+      .catch(error => { permit?.check(); throw error; });
+    if (permit) await permit.confirm();
+    return reply;
   },
   subscribe: (listener: (state: DeckySidebarState) => void) => on<DeckySidebarState>('deckySidebar.updated', listener),
 };
@@ -184,6 +243,7 @@ export function deckySidebarEnvironmentDescription(environment: DeckySidebarEnvi
 /** Error rendering must preserve the original reason when a read-only follow-up fails. */
 export function deckySidebarSetupFailure(error:unknown,environment?:DeckySidebarEnvironment|null):string {
   const raw=error instanceof Error?error.message:String(error);
+  if(raw==='DECKY_ENABLE_POWER_EXPIRED')return '电源状态已变化，未确认 Decky 开启。请在恢复后查看开关状态。';
   const reason=environment && !environment.ready?environment.reason:raw;
   const message=deckySidebarDescription({enabled:true,steamKnown:false,steamRunning:false,pid:0,revision:0,phase:'unavailable',reason});
   const parts=['YMCC 控制台设置失败：'+message];

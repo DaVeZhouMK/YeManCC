@@ -2,6 +2,13 @@
 static unsigned staticWakeSchedulePolicyTests() {
     using ymcc::staticwake::ScanDelay;unsigned checks=0;
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(name);};
+    using ymcc::staticwake::kernelEntryCancelsDelay;
+    expect(!kernelEntryCancelsDelay(100,0,150,0),"late 506 predating committed original wake cannot cancel scan");
+    expect(!kernelEntryCancelsDelay(150,0,150,0),"equal original times cannot supersede a committed wake");
+    expect(!kernelEntryCancelsDelay(100,150,0,0),"original button wake can cover a late 506 before Ready commit");
+    expect(!kernelEntryCancelsDelay(100,0,0,150),"closed intent still covers a delayed 506");
+    expect(kernelEntryCancelsDelay(151,150,150,150),"a genuine successor 506 cancels scan");
+    expect(kernelEntryCancelsDelay(100,0,0,0),"no original wake proof leaves a new 506 revoking");
     ScanDelay d;
     expect(!d.poll(100,true,true).dispatch,"no event never schedules inventory");
     expect(d.arm(100,true)&&d.due==60100,"startup delays exactly one minute");
@@ -59,6 +66,7 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static constexpr UINT WM_SG_STATIC_SCAN=WM_APP+826;
 static constexpr UINT_PTR SG_STATIC_SCAN_TIMER_ID=0xA213;
 static ULONGLONG tick=1000,testScheduleGeneration=1,timerDue=0;
+static bool refuseTimerSet=false;
 static bool gate=true,queueAvailable=true;
 static bool refuseArmPost=false;
 static bool refuseArmNotify=false,inlineArmNotify=false;
@@ -67,7 +75,7 @@ static unsigned scans=0,scanWrites=0,restores=0,restoreWrites=0;
 static std::deque<std::function<void()>> jobs;
 struct Message{WPARAM cause;LPARAM revision;};
 static std::deque<Message> messages;
-static std::function<void()> duringScan,duringRestore,duringPost,duringGenerationRead,duringClockRead;
+static std::function<void()> duringScan,duringRestore,duringPost,duringGenerationRead,duringClockRead,duringStatus;
 static std::vector<json> receipts;
 using ymcc::sleeppower::SharedPowerV1;
 static std::uint64_t notificationSequence=0,publicationRevision=1,suspendSerial=0;
@@ -98,7 +106,7 @@ static int __cdecl staticWakePowerRead(SharedPowerV1* power,std::uint32_t bytes)
     return fixtureRevocations.observe(&staticWakePowerRead,power);
 }
 static ULONGLONG clockNow(){const auto callback=duringClockRead;duringClockRead={};if(callback)callback();return tick;}
-static UINT_PTR timerSet(HWND,UINT_PTR id,UINT delay,TIMERPROC){timerDue=tick+delay;return id;}
+static UINT_PTR timerSet(HWND,UINT_PTR id,UINT delay,TIMERPROC){if(refuseTimerSet)return 0;timerDue=tick+delay;return id;}
 static BOOL timerKill(HWND,UINT_PTR){timerDue=0;return TRUE;}
 static BOOL post(HWND,UINT,WPARAM cause,LPARAM revision){if(refuseArmPost&&cause==2)return FALSE;messages.push_back({cause,revision});const auto callback=duringPost;duringPost={};if(callback)callback();return TRUE;}
 static void sgStaticScanMessage(WPARAM cause,LPARAM ticket);
@@ -127,6 +135,8 @@ static bool poolSubmit(std::function<void()> job){if(!queueAvailable)return fals
 #endif
 
 static bool fixtureScheduleLogFailure=false,fixtureScheduleScanFailure=false;
+static unsigned fixtureRestorePending=0;
+static bool fixtureRestoreFailure=false;
 static void sgRecordFact(const char* name,const json& data=json::object()){if(fixtureScheduleLogFailure)throw std::bad_alloc();receipts.push_back({{"event",name},{"details",data}});}
 static unsigned statusHints=0;
 static bool fixtureWorkerRunning=false,workerTouchedWebView=false;
@@ -144,10 +154,12 @@ static json swScan(std::function<bool()> canceled){
 static json swRestore(std::function<bool()> canceled={}){
  ++restores;if(canceled&&canceled())return {{"ok",false},{"status",{{"lastError","canceled"}}}};
  ++restoreWrites;if(duringRestore)duringRestore();
+ if(fixtureRestoreFailure)return {{"ok",false},{"status",{{"lastError","fixture-restore-failed"}}}};
  if(!canceled||!canceled())++restoreWrites;
+ if(!canceled||!canceled())fixtureRestorePending=0;
  return {{"ok",!canceled||!canceled()},{"status",{{"lastError",canceled&&canceled()?"canceled":""}}}};
 }
-[[maybe_unused]] static json swGetStatus(){return {{"lastError",""}};}
+[[maybe_unused]] static json swGetStatus(){const auto callback=std::exchange(duringStatus,{});if(callback)callback();return {{"enabled",false},{"restorePending",fixtureRestorePending},{"lastError",""}};}
 #define GetTickCount64 clockNow
 #define SetTimer timerSet
 #define KillTimer timerKill
@@ -159,7 +171,7 @@ static json swRestore(std::function<bool()> canceled={}){
 #undef SetTimer
 #undef KillTimer
 #undef PostMessageW
-static json currentManualRequest(){return {{"expectedPowerGeneration",testScheduleGeneration},{"expectedPowerNotificationSequence",notificationSequence}};}
+static json currentManualRequest(){return {{"expectedPowerGeneration",testScheduleGeneration},{"expectedPowerSuspendSerial",suspendSerial},{"expectedPowerNotificationSequence",notificationSequence}};}
 static json manualWake(bool restore,const json& request){
 #ifdef YMCC_STATIC_WAKE_PRE_IPC_AUTHORITY_CONTROL
     (void)request;
@@ -176,8 +188,10 @@ static void work(){
 }
 static void reset(){g_sgStaticScanDelay={};g_sgStaticScanPreference=-1;g_sgStaticScanRevision=1;g_sgStaticScanArmedRevision=0;g_sgStaticScanRunning=false;
  g_sgStaticScanQueuedArm={};
+ fixtureRestorePending=0;fixtureRestoreFailure=false;
+ refuseTimerSet=false;
  notificationSequence=0;publicationRevision=1;suspendSerial=0;pendingNotification=false;powerKnown=true;statusHints=0;workerTouchedWebView=false;
- tick=1000;testScheduleGeneration=1;timerDue=0;gate=true;queueAvailable=true;scans=scanWrites=restores=restoreWrites=0;jobs.clear();messages.clear();receipts.clear();duringScan={};duringRestore={};duringPost={};duringGenerationRead={};duringClockRead={};g_exitRequested=false;g_powerLifecycle=PowerLifecycle::Ready;}
+ tick=1000;testScheduleGeneration=1;timerDue=0;gate=true;queueAvailable=true;scans=scanWrites=restores=restoreWrites=0;jobs.clear();messages.clear();receipts.clear();duringScan={};duringRestore={};duringPost={};duringGenerationRead={};duringClockRead={};duringStatus={};g_exitRequested=false;g_powerLifecycle=PowerLifecycle::Ready;}
 static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(name);};
  expect(sgStaticScanEnabled(json::object()),"new installs preserve enabled automatic scanning default");
  expect(!sgStaticScanEnabled({{"sleepPowerPlanOptimizationEnabled",false}}),"old saved OFF migrates without activating scans");
@@ -191,6 +205,124 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  tick=61000;sgStaticScanTimer();work();expect(scans==1,"explicit automatic ON actually reaches native inventory once");
  sgStaticScanPreference(true);pump();tick=121000;sgStaticScanTimer();work();
  expect(scans==1&&timerDue==0,"unrelated saved settings cannot reschedule an already enabled scan");
+#ifndef YMCC_STATIC_WAKE_PRE_IPC_AUTHORITY_CONTROL
+ for(unsigned stage:{0u,1u,2u}){
+  reset();fixtureRestorePending=1585;
+  sgStaticScanPreference(true,true);
+  if(stage==0)fixtureRevocations.revoke();
+  pump();
+  if(stage!=0)expect(timerDue==61000,"original startup arms the unchanged delay");
+  if(stage==1)fixtureRevocations.revoke();
+  if(timerDue){tick=timerDue;sgStaticScanTimer();}
+  if(stage==2){expect(jobs.size()==1,"startup scan reached the worker queue");fixtureRevocations.revoke();}
+  work();pump();
+  expect(scans==0&&restores==0&&scanWrites==0&&restoreWrites==0,
+         "same-tuple revocation cancels original startup from arm post through worker queue");
+  expect(timerDue==0&&jobs.empty()&&!g_sgStaticScanRunning&&fixtureRestorePending==1585,
+         "retired startup leaves journal debt intact without rearming");
+  if(stage==2)expect(receipts.back()["event"]=="static-wake-auto-skipped"&&
+      receipts.back()["details"]["reason"]=="worker-admission-retired"&&
+      receipts.back()["details"]["stage"]=="before-status-read","queued retirement has a terminal skip receipt");
+ }
+ for(unsigned pending:{0u,1585u}){
+  reset();fixtureRestorePending=pending;
+  sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();
+  duringStatus=[] {fixtureRevocations.revoke();};
+  work();pump();
+  expect(scans==0&&restores==0&&scanWrites==0&&restoreWrites==0,
+         "same-tuple revocation during status read retires both automatic operations");
+  expect(timerDue==0&&jobs.empty()&&!g_sgStaticScanRunning&&fixtureRestorePending==pending,
+         "revoked status read cannot rearm or take ownership of journal debt");
+  expect(receipts.back()["event"]=="static-wake-auto-skipped"&&
+      receipts.back()["details"]["reason"]=="worker-admission-retired"&&
+      receipts.back()["details"]["stage"]=="after-status-read","status-read retirement has a terminal skip receipt");
+ }
+ std::uint64_t previousPrerequisiteOrdinal=0;
+ for(unsigned outcome=0;outcome<3;++outcome){
+  reset();fixtureRestorePending=1585;fixtureRestoreFailure=outcome==1;
+  if(outcome==2)duringRestore=[] {++testScheduleGeneration;++suspendSerial;sgStaticScanCancel("fixture-suspend-during-restore");};
+  sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();work();pump();
+  expect(restores==1&&scans==0&&scanWrites==0,"automatic scan must restore the disabled journal first");
+  expect(statusHints==1&&!workerTouchedWebView,"automatic restore publishes status through the UI queue");
+  std::uint64_t prerequisiteOrdinal=0,resultOrdinal=0;
+  for(const auto& receipt:receipts){
+   if(receipt["event"]=="static-wake-auto-restore-start")
+    prerequisiteOrdinal=receipt["details"].value("restorePrerequisiteOrdinal",std::uint64_t{0});
+   if(receipt["event"]=="static-wake-restore-result")
+    resultOrdinal=receipt["details"].value("restorePrerequisiteOrdinal",std::uint64_t{0});
+  }
+  expect(prerequisiteOrdinal>previousPrerequisiteOrdinal&&prerequisiteOrdinal==resultOrdinal,
+         "automatic prerequisite start and result share a new nonzero ordinal");
+  previousPrerequisiteOrdinal=prerequisiteOrdinal;
+  if(outcome==0){
+   expect(fixtureRestorePending==0&&timerDue==tick+60000,"successful prerequisite schedules one full delay");
+   const auto due=timerDue;tick=due-1;sgStaticScanTimer();work();
+   expect(scans==0&&timerDue==due,"prerequisite cannot scan before its delay");
+   tick=due;sgStaticScanTimer();work();pump();
+   expect(scans==1&&scanWrites==2&&restores==1&&timerDue==0,"successful restore hands off to exactly one scan");
+  }else{
+   expect(fixtureRestorePending==1585&&restoreWrites==1&&timerDue==0,"failed or retired restore retains debt and schedules no scan");
+   const auto& terminal=receipts.back();
+   expect(terminal["event"]=="static-wake-auto-skipped"&&
+          terminal["details"]["reason"]==(outcome==1?"restore-prerequisite-failed":"restore-prerequisite-retired")&&
+          terminal["details"]["restoreReportedOk"]==false&&
+          terminal["details"]["restorePrerequisiteOrdinal"]==prerequisiteOrdinal,
+          "restore error and retirement have distinct skip receipts with the same ordinal");
+   tick+=120000;sgStaticScanTimer();work();pump();
+   expect(restores==1&&scans==0&&jobs.empty(),"failed or retired restore never repeats itself");
+  }
+ }
+ enum class RevokeStage{BeforeArm,BeforeDue,BeforeWorker};
+ for(const auto stage:{RevokeStage::BeforeArm,RevokeStage::BeforeDue,RevokeStage::BeforeWorker}){
+  reset();fixtureRestorePending=1585;
+  sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();
+  if(stage==RevokeStage::BeforeArm)duringPost=[] {fixtureRevocations.revoke();};
+  work();pump();
+  expect(restores==1&&restoreWrites==2&&fixtureRestorePending==0,"restore completes before revocation without replay");
+  if(stage==RevokeStage::BeforeArm){
+   expect(timerDue==0,"revoked restore cannot arm scan even when Ready tuple is unchanged");
+   const auto& terminal=receipts.back();
+   expect(terminal["event"]=="static-wake-auto-skipped"&&terminal["details"]["reason"]=="restore-prerequisite-retired"&&
+          terminal["details"]["restoreReportedOk"]==true,"successful restore is not a completed scan after retirement");
+  }else{
+   expect(timerDue==tick+60000,"current restore arms the delayed successor");
+   if(stage==RevokeStage::BeforeDue)fixtureRevocations.revoke();
+   tick=timerDue;sgStaticScanTimer();
+   if(stage==RevokeStage::BeforeWorker){
+    expect(jobs.size()==1&&g_sgStaticScanRunning,"restore successor reached the worker queue before revocation");
+    fixtureRevocations.revoke();
+   }
+   work();pump();
+   expect(scans==0&&scanWrites==0&&timerDue==0,"delayed successor retains the restore's sticky revocation");
+   expect(jobs.empty()&&!g_sgStaticScanRunning,"retired successor releases worker ownership without retrying");
+  }
+ }
+#endif
+ reset();refuseTimerSet=true;sgStaticScanPreference(true,true);pump();
+ expect(timerDue==0&&jobs.empty()&&!g_sgStaticScanDelay.pending,"failed startup timer has no work or self retry");
+ refuseTimerSet=false;sgStaticScanSchedule(true);pump();
+ expect(timerDue==61000&&g_sgStaticScanDelay.pending,"valid startup redelivery may arm after registration failure");
+ tick=2000;++testScheduleGeneration;refuseTimerSet=true;sgStaticScanSchedule(false);pump();
+ expect(timerDue==0&&jobs.empty()&&!g_sgStaticScanDelay.pending,"failed replacement cannot leave the superseded timer active");
+ tick=61000;sgStaticScanTimer();work();
+ expect(scans==0&&jobs.empty(),"a queued callback for the superseded timer cannot scan");
+ refuseTimerSet=false;sgStaticScanSchedule(false);pump();
+ expect(timerDue==121000&&g_sgStaticScanDelay.pending,"valid wake redelivery may arm after registration failure");
+ tick=62000;sgStaticScanSchedule(false);pump();
+ expect(timerDue==121000,"successful wake registration still deduplicates further deliveries");
+ tick=timerDue;sgStaticScanTimer();work();pump();
+ expect(scans==1&&timerDue==0&&jobs.empty(),"redelivery uses the existing one-minute one-shot path");
+ reset();sgStaticScanPreference(true,true);pump();
+ tick=60999;refuseTimerSet=true;sgStaticScanTimer();
+ expect(timerDue==0&&jobs.empty()&&!g_sgStaticScanDelay.pending,"failed early timer rearm does not start work or retry itself");
+ refuseTimerSet=false;sgStaticScanSchedule(true);pump();
+ expect(timerDue==120999&&g_sgStaticScanDelay.pending,"startup redelivery can recover after early timer rearm fails");
+ tick=timerDue;sgStaticScanTimer();work();pump();
+ sgStaticScanSchedule(true);pump();
+ expect(scans==1&&timerDue==0,"completed startup still deduplicates after recovery");
+ reset();sgStaticScanPreference(true);refuseTimerSet=true;pump();
+ refuseTimerSet=false;sgStaticScanSchedule(false);sgStaticScanPreference(false);pump();
+ expect(timerDue==0&&jobs.empty()&&!g_sgStaticScanDelay.pending,"OFF still retires a valid redelivery after timer failure");
  reset();sgStaticScanPreference(true,true);pump();expect(timerDue==61000&&scans==0,"actual startup queues a minute without immediate inventory");
  tick=60999;sgStaticScanTimer();expect(timerDue==61000&&jobs.empty(),"actual early timer rearms remaining absolute millisecond");
  tick=61000;sgStaticScanTimer();expect(jobs.size()==1&&scans==0,"actual delay dispatch uses existing worker queue");work();
@@ -235,6 +367,14 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  expect(scans==0&&!g_sgStaticScanRunning,"actual exit invalidates already queued inventory");
  reset();sgStaticScanPreference(true,true);pump();queueAvailable=false;tick=61000;sgStaticScanTimer();
  expect(scans==0&&!g_sgStaticScanRunning&&timerDue==0,"actual unavailable worker does not retain ownership or retry");
+ reset();sgStaticScanPreference(true,true);pump();
+ sgStaticScanSchedule(false);pump();queueAvailable=false;tick=timerDue;sgStaticScanTimer();
+ expect(scans==0&&jobs.empty()&&!g_sgStaticScanRunning&&timerDue==0,"refused wake scan does not self retry");
+ queueAvailable=true;sgStaticScanSchedule(false);pump();
+ expect(timerDue==tick+60000&&g_sgStaticScanDelay.pending,"valid same-wake redelivery can recover after worker refusal");
+ tick=timerDue;sgStaticScanTimer();work();pump();
+ sgStaticScanSchedule(false);pump();sgStaticScanSchedule(true);pump();
+ expect(scans==1&&timerDue==0&&jobs.empty(),"recovered wake deduplicates and preserves the previous startup key");
  reset();sgStaticScanPreference(true,true);pump();sgStaticScanCancel("old-sleep");const auto oldRevision=g_sgStaticScanRevision.load();
  ++testScheduleGeneration;sgStaticScanSchedule(false);const auto newWake=messages.back();sgStaticScanMessage(newWake.cause,newWake.revision);const auto newerDue=timerDue;
  sgStaticScanMessage(0,static_cast<LPARAM>(oldRevision));expect(timerDue==newerDue&&g_sgStaticScanDelay.pending,"actual stale cancel cannot erase newer wake delay");
@@ -264,8 +404,6 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  expect(!g_sgStaticScanDelay.pending&&timerDue==0,"queued ON cannot acquire another generation");
  reset();sgStaticScanPreference(false);auto restored=manualReview(true);
  expect(restored["ok"]==true&&restores==1&&restoreWrites==2,"explicit restore stays allowed with preference OFF");
- reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);pump();
- expect(restored["ok"]==true&&!g_sgStaticScanDelay.pending&&timerDue==0,"restore consumes pending scan without scheduling another inventory");
  reset();g_exitRequested=true;restored=manualReview(true);
  expect(restored["ok"]==false&&restoreWrites==0,"exit before restore denies all writes while hardware Ready may still be stale");
  reset();duringRestore=[](){g_exitRequested=true;};restored=manualReview(true);
@@ -314,6 +452,68 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  ++checks;
  expect(g_sgStaticScanDelay.pending&&g_sgStaticScanRevision.load()==armed,"retired manual restore cannot supersede a newer pending scan");
  restored=manualReview(true);expect(restored["ok"]==true&&restoreWrites==2,"fresh explicit restore can still complete");
+ reset();const auto oldSerial=currentManualRequest();++suspendSerial;
+ sgStaticScanPreference(true,true);pump();const auto serialArmed=g_sgStaticScanRevision.load();
+ restored=manualWake(true,oldSerial);pump();
+ expect(restored["ok"]==false&&restores==0&&restoreWrites==0&&g_sgStaticScanDelay.pending&&
+     g_sgStaticScanRevision.load()==serialArmed,"old manual suspend serial cannot write or supersede the newer scan");
+ auto missingSerial=currentManualRequest();missingSerial.erase("expectedPowerSuspendSerial");
+ result=manualWake(false,missingSerial);
+ expect(result["ok"]==false&&scanWrites==0&&g_sgStaticScanRevision.load()==serialArmed,"missing suspend serial cannot supersede the scan");
+ reset();sgStaticScanPreference(true,true);pump();
+ tick+=5000;restored=manualReview(true);pump();
+ expect(restored["ok"]==true&&timerDue==tick+60000&&scans==0,"successful restore with auto ON starts a fresh one-shot minute");
+ tick+=59999;sgStaticScanTimer();work();expect(scans==0,"restore never starts inventory before the minute");
+ ++tick;sgStaticScanTimer();work();pump();
+ expect(scans==1&&timerDue==0,"successful restore schedules exactly one scan");
+ reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);
+ fixtureScheduleLogFailure=true;bool escaped=false;
+ try {pump();}catch(...){escaped=true;}
+ fixtureScheduleLogFailure=false;
+ expect(!escaped&&restored["ok"]==true&&timerDue==tick+60000,
+        "delay log failure must not escape restore continuation delivery or change its timer");
+ tick=timerDue;sgStaticScanTimer();work();pump();
+ expect(scans==1&&timerDue==0,"restore with lost delay log still scans exactly once");
+ reset();sgStaticScanPreference(true,true);pump();sgStaticScanPreference(false);
+ fixtureScheduleLogFailure=true;escaped=false;
+ try {pump();}catch(...){escaped=true;}
+ fixtureScheduleLogFailure=false;
+ expect(!escaped&&timerDue==0&&!g_sgStaticScanDelay.pending&&scans==0,
+        "cancel log failure must not escape OFF delivery or revive the timer");
+ reset();sgStaticScanPreference(false);restored=manualReview(true);pump();
+ expect(restored["ok"]==true&&timerDue==0,"successful restore with auto OFF schedules nothing");
+ reset();sgStaticScanPreference(true,true);pump();duringRestore=[](){gate=false;};
+ restored=manualReview(true);pump();
+ expect(restored["ok"]==false&&timerDue==0,"interrupted restore must not rearm an automatic scan");
+ reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);
+ sgStaticScanPreference(false);pump();
+ expect(restored["ok"]==true&&timerDue==0,"OFF retires an already queued restore continuation");
+ reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);
+ ++notificationSequence;pump();
+ expect(restored["ok"]==true&&timerDue==0,"new power notification retires an already queued restore continuation");
+ reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);
+ fixtureRevocations.revoke();pump();
+ expect(restored["ok"]==true&&timerDue==0&&scans==0,"sticky revocation retires the queued restore continuation");
+ reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);pump();
+ expect(restored["ok"]==true&&timerDue==tick+60000,"restore continuation reached timer before sticky revocation");
+ tick=timerDue;fixtureRevocations.revoke();sgStaticScanTimer();work();
+ expect(jobs.empty()&&scans==0,"sticky revocation retires the armed restore continuation");
+ reset();sgStaticScanPreference(true,true);pump();restored=manualReview(true);pump();
+ tick=timerDue;sgStaticScanTimer();expect(jobs.size()==1,"restore continuation reached the worker queue before sticky revocation");
+ fixtureRevocations.revoke();work();
+ expect(restored["ok"]==true&&scans==0&&scanWrites==0,"sticky revocation retires the submitted restore continuation");
+ for(const bool revoke:{false,true}){
+  reset();sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();
+  expect(jobs.size()==1&&g_sgStaticScanRunning,"predecessor holds the worker before restore");
+  restored=manualReview(true);pump();
+  expect(restored["ok"]==true&&timerDue==tick+60000,"restore successor arms one minute after restore");
+  tick=timerDue;sgStaticScanTimer();
+  expect(jobs.size()==1&&g_sgStaticScanSuccessor&&scans==0,"due restore successor waits behind the predecessor");
+  if(revoke)fixtureRevocations.revoke();
+  work();pump();
+  expect(scans==(revoke?0u:1u)&&scanWrites==(revoke?0u:2u),"sticky revocation survives restore successor handoff");
+  expect(!g_sgStaticScanRunning&&!g_sgStaticScanSuccessor&&jobs.empty()&&timerDue==0,"restore successor releases worker and timer ownership");
+ }
  reset();sgStaticScanPreference(true);const auto beforeConcurrentArm=currentManualRequest();
  duringGenerationRead=[](){sgStaticScanSchedule(false);pump();};
  restored=manualWake(true,beforeConcurrentArm);pump();
@@ -325,6 +525,20 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  restored=manualWake(true,beforePending);expect(restored["ok"]==false&&restores==0,"pending public notification denies manual dispatch");
  reset();const auto beforePublication=currentManualRequest();++publicationRevision;
  restored=manualWake(true,beforePublication);expect(restored["ok"]==true&&restoreWrites==2,"metadata-only publication does not cancel a manual request");
+#ifndef YMCC_STATIC_WAKE_PRE_IPC_AUTHORITY_CONTROL
+ reset();sgStaticScanPreference(false);pump();fixtureScheduleLogFailure=true;
+ try {restored=sgStaticWakeManualWithFacts(true,currentManualRequest());}catch(...){restored=nullptr;}
+ fixtureScheduleLogFailure=false;
+ expect(restored.is_object()&&restored.value("ok",false)&&restoreWrites==2,"manual restore result log failure preserves a successful receipt");
+ reset();sgStaticScanPreference(true);pump();fixtureScheduleLogFailure=true;
+ try {result=sgStaticWakeManualWithFacts(false,currentManualRequest());}catch(...){result=nullptr;}
+ fixtureScheduleLogFailure=false;
+ expect(result.is_object()&&result.value("ok",false)&&scanWrites==2,"manual scan log failures do not prevent the scan or change its receipt");
+ reset();sgStaticScanPreference(true);pump();auto stale=currentManualRequest();++suspendSerial;fixtureScheduleLogFailure=true;
+ try {restored=sgStaticWakeManualWithFacts(true,stale);}catch(...){restored=nullptr;}
+ fixtureScheduleLogFailure=false;
+ expect(restored.is_object()&&!restored.value("ok",true)&&restoreWrites==0,"manual restore log failure cannot grant stale power admission");
+#endif
  reset();for(const auto& bad:std::vector<json>{json::object(),{{"expectedPowerGeneration",1}},{{"expectedPowerGeneration",0},{"expectedPowerNotificationSequence",0}},
   {{"expectedPowerGeneration",1},{"expectedPowerNotificationSequence",-1}},{{"expectedPowerGeneration",1},{"expectedPowerNotificationSequence",0.0}},
   {{"expectedPowerGeneration",1},{"expectedPowerNotificationSequence",9007199254740992ull}}}) {
@@ -383,8 +597,12 @@ static int admissionCase(const std::string& selected){unsigned checks=0;
    fixtureScheduleLogFailure=selected=="schedule-admission-worker-log-failure";
    fixtureScheduleScanFailure=selected=="schedule-admission-worker-scan-failure";
    bool workerEscaped=false;try{work();}catch(...){workerEscaped=true;}
-   const bool workerFault=selected=="schedule-admission-worker-log-failure"||selected=="schedule-admission-worker-scan-failure";
-   expect(workerEscaped==workerFault,"original worker exceptions retain their actual pool-observable result");
+   const bool workerFault=selected=="schedule-admission-worker-scan-failure";
+   expect(workerEscaped==workerFault,"only operation exceptions escape the worker to the pool");
+   if(selected=="schedule-admission-worker-log-failure") {
+    expect(scans==1&&scanWrites==2,"start log failure cannot suppress a valid scan");
+    pump();expect(statusHints==1,"result log failure cannot suppress the status hint");
+   }
    expect(!g_sgStaticScanRunning&&jobs.empty(),"original worker Release returns ownership on normal cancellation and exceptions");
    if(selected=="schedule-admission-stale-before-worker"||selected=="schedule-admission-off-reenable")expect(scans==0&&scanWrites==0,"new sleep cancels already queued scan before inventory");
   }

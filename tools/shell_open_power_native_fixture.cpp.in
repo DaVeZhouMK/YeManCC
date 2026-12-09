@@ -1,0 +1,328 @@
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include "json.hpp"
+using json=nlohmann::json;
+using INT_PTR=std::intptr_t;
+using HWND=void*;
+using LPCWSTR=const wchar_t*;
+using INT=int;
+constexpr int SW_SHOWNORMAL=1;
+std::atomic_bool g_exitRequested=false,g_poolCancel=false;
+struct {bool isolated=false;} g_aiFanMockSession;
+bool ready=true;
+unsigned dispatches=0,retire=0;
+unsigned revocation=0,fxReads=0,registrations=0;
+using IpcFn=std::function<json(const json&)>;
+namespace ymcc::sleeppower {
+struct SharedPowerV1{unsigned generation=3,suspendSerial=2,observedNotificationSequence=10,publicationRevision=12;};
+struct RevocationMirrors{struct Registration{unsigned original;explicit operator bool()const{return true;}bool cancelled()const{return original!=revocation;}};};
+bool samePowerRevocation(const SharedPowerV1& a,const SharedPowerV1& b){return a.generation==b.generation&&a.suspendSerial==b.suspendSerial&&a.observedNotificationSequence==b.observedNotificationSequence;}
+}
+namespace ymcc::steamcommand {
+enum class Disposition{Busy};enum class Effect{Mutation};
+struct ShellScope{explicit operator bool()const{return true;}Disposition failure()const{return Disposition::Busy;} const ShellScope& ticket()const{return *this;} bool current()const{return true;}};
+struct Dispatch{explicit Dispatch(Effect){}explicit operator bool()const{return true;}void complete(bool){}};
+}
+ymcc::sleeppower::SharedPowerV1 live;
+bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& s){s=live;return ready;}
+bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& s){return ready&&samePowerRevocation(s,live);}
+ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){++registrations;return {revocation};}
+struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
+/* PRODUCTION_PERMIT */
+/* PRODUCTION_EXECUTE_BINDER */
+/* PRODUCTION_TARGET_BINDER */
+unsigned batteryEffects=0,batteryPrefs=0;
+namespace ymcc::batterycharge {
+json failure(const char*){return {{"ok",false},{"reason","invalid"}};}
+json powerRequestExpired(bool read){return {{"ok",false},{"reason",read?"stale-read":"stale-action"}};}
+bool validSetRequest(const json& args){return args.contains("target")&&args.contains("fence");}
+const char* readSourceTag(const json&){return "fixture-read";}
+json request(int,int,const json& req,const std::function<bool()>& owner,const char* source,const std::function<bool()>& current){
+  const bool reading=req.at("op")=="get",writing=req.at("op")=="set"||req.at("op")=="release";
+  assert((source!=nullptr)==reading);
+  if(retire==7)++revocation;
+  if(!current()||(owner&&!owner()))return powerRequestExpired(reading);
+  ++batteryEffects;
+  if(retire==8)++revocation;
+  if(reading&&!current())return powerRequestExpired(true);
+  if(!writing)return {{"ok",true}};
+  const bool managing=req.at("op")=="set";
+  const int limit=managing?req.at("target").get<int>():100;
+  return {{"ok",true},{"managed",managing},{"requestedLimit",limit},{"currentLimit",limit},{"verification",managing?"readback":"unmanaged"}};
+}
+}
+namespace ymcc::bootPreferences {
+enum class WriteOrigin{Runtime,Ordinary};
+WriteOrigin readOrigin(const json&){return WriteOrigin::Ordinary;}
+bool rememberCharge(json& all,bool managed,int limit){all["extensions"]={{"managed",managed},{"limit",limit}};return true;}
+}
+std::function<bool()> monitorHudBootOwnerCheck(const json&){return {};}
+template<class Mutate,class Current> bool ymSettingsWriteSection(const char*,json section,Mutate mutate,Current current){
+  auto all=json::object();if(!current()||!mutate(section,all)||!current())return false;++batteryPrefs;return true;
+}
+/* PRODUCTION_BATTERY_BINDER */
+struct Source { Source sourceRead()const{return {}; } explicit operator bool()const{return true;} bool current()const{return true;} } g_steamSettingsObserver;
+namespace ymcc::processEfficiency {
+void* shellExecute(HWND,LPCWSTR,LPCWSTR,LPCWSTR,LPCWSTR,INT){++dispatches;if(retire==2)++live.publicationRevision;return reinterpret_cast<void*>(33);}
+}
+INT_PTR desktopMouseWithSteamGameLaunch(std::wstring_view,const std::function<INT_PTR()>& dispatch,LPCWSTR){if(retire==1)++live.publicationRevision;return dispatch();}
+enum class DesktopMouseLaunchIntent{GameExecutable,Unspecified};
+INT_PTR desktopMouseWithExecutableLaunch(std::wstring,const std::function<INT_PTR()>& dispatch,DesktopMouseLaunchIntent=DesktopMouseLaunchIntent::Unspecified){if(retire==1)++live.publicationRevision;if(retire==4)++revocation;return dispatch();}
+std::wstring desktopMouseShellOpenLaunchPath(const std::string&){return {};}
+std::string trim_ascii(const std::string& s){return s;}
+std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
+bool is_allowed_shell_target(const std::string& s){return s.starts_with("https:")||s.starts_with("steam:");}
+bool isDirectSteamShellTarget(const std::string& s){return s.starts_with("steam:");}
+/* PRODUCTION_STEAM */
+namespace fspath {using std::filesystem::path;bool is_regular_file(const path&,std::error_code&){return true;}}
+static const std::wstring POWER_CONTROL_DIR=L"fixture",YM_SETTINGS_FILE=L"fixture";
+constexpr int CSIDL_LOCAL_APPDATA=0;
+struct SettingsFileGuard{SettingsFileGuard(){if(retire==1)++live.publicationRevision;}};
+std::string ymSettingsReadRaw(const std::wstring&){return "{}";}
+bool bootSelectedSteamSettingsMatch(const json&,const json&,const std::wstring&){return true;}
+namespace ymcc::settingsBaseline {json parseDocument(const std::string& text){return json::parse(text);}}
+namespace ymcc::steaminfo {
+template<class Current> int bindLaunchFacts(const Source&,const Source&,Current){return 0;}
+}
+namespace ymcc::steamlaunch {
+std::wstring lower(const std::wstring& v){return v;}
+std::wstring userDirectory(int){return L"fixture";}
+using FinalDispatchGate=std::function<bool(const std::function<bool()>&)>;
+struct WindowsPorts {
+  const FinalDispatchGate& gate;
+  template<class Current> WindowsPorts(const std::wstring&,const std::wstring&,const FinalDispatchGate& g,Current,int):gate(g){}
+  json steamLaunchDiagnostics()const{return {};}
+};
+enum class Origin{BootSelected};
+struct Result{bool ok,dispatched,alreadyRunning;const char* reason;};
+template<class Current,class Admit> Result run(WindowsPorts& io,Origin,std::wstring,const std::wstring&,Current current,Admit admit){
+  const bool ok=current()&&!admit()&&io.gate([]{++dispatches;if(retire==2)++live.publicationRevision;return true;});
+  return {ok,ok,false,ok?"":"retired"};
+}
+}
+std::wstring quote_windows_arg(const std::wstring& v){return v;}
+bool ownerCurrent=true;
+std::function<bool()> mouseModeBootOwnerCheck(const json& a){
+  if(!a.contains("bootContext"))return {};
+  return []{return ownerCurrent;};
+}
+/* PRODUCTION_BOOT_STEAM */
+constexpr int COINIT_MULTITHREADED=0;
+using HRESULT=int;
+int CoInitializeEx(void*,int){return 0;}
+void CoUninitialize(){}
+bool SUCCEEDED(int value){return value>=0;}
+unsigned currentPowerGeneration(){return live.generation;}
+std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
+void appendNativeLifecycleLog(const char*,const json&){}
+namespace ymcc::fxsound {
+struct ControlState{bool known=false,installed=false,running=false,enabled=false,selected=false;std::wstring preset,output,reason;};
+ControlState observe(unsigned maxAge,const std::function<bool()>& allowed){assert(maxAge==250&&allowed());++fxReads;ControlState s;s.known=true;if(retire==3)++revocation;return s;}
+struct Result{bool ok=false,copied=false,reused=false,repaired=false;std::wstring reason;ControlState state;};
+Result setEnabled(bool,const std::filesystem::path&,const std::function<bool()>& allowed){
+  if(retire==1)++live.publicationRevision;
+  if(!allowed())return {};
+  ++dispatches;
+  if(retire==2)++live.publicationRevision;
+  Result result;result.ok=true;return result;
+}
+}
+/* PRODUCTION_FXSOUND */
+constexpr int ERROR_BUSY=170,ERROR_CANCELLED=1223;
+unsigned focuses=0,catalogStarts=0,expectedRegistrations=0;
+bool windowExists=false;
+int catalogResult=0;
+std::wstring exe_dir(){return L"G:/fixture";}
+namespace ymcc::optiStartup {constexpr unsigned workerBudgetMs=30000;}
+namespace ymcc::optiClientWindow {
+enum class State{running,absent,cancelled};
+struct Result{State state;bool focused;};
+Result reuse(const std::function<bool()>& current){
+  if(retire==5)++revocation;
+  if(!current())return {State::cancelled,false};
+  if(!windowExists)return {State::absent,false};
+  ++focuses;return {State::running,true};
+}
+}
+struct {
+  struct Limits{unsigned delay,budget;};
+  int prepareForOpen(const fspath::path&,Limits limits,const fspath::path& path,const ymcc::sleeppower::RevocationMirrors::Registration* power,const std::function<bool()>& current){
+    assert(power&&!power->cancelled()&&power->original==revocation&&registrations==expectedRegistrations&&current());
+    assert(limits.delay==0&&limits.budget==(path.empty()?ymcc::optiStartup::workerBudgetMs:15000));
+    if(retire==6)++revocation;
+    if(!current()||power->cancelled())return ERROR_CANCELLED;
+    ++catalogStarts;if(catalogResult==20)windowExists=true;return catalogResult;
+  }
+} g_optiCatalogStartup;
+std::function<json(const json&)> open;
+void ipc_on(const char*,std::function<json(const json&)> f){open=std::move(f);}
+int main(){
+  const int powerRoot=0,stateRoot=0;
+/* PRODUCTION_BATTERY_HANDLER */
+  for(const std::string op:{"get","refresh","set","release"}){
+    json args={{"target",80},{"fence","test"},{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",live.publicationRevision}};
+    const auto expired=ymcc::batterycharge::powerRequestExpired(op=="get");
+    auto old=bindBatteryChargeRequest(op,args);const auto before=registrations;const auto effects=batteryEffects;
+    ++revocation;assert(old(args)==expired&&registrations==before&&batteryEffects==effects);
+    assert(g_batteryChargeRequest(op,args,nullptr)==expired&&batteryEffects==effects);
+    assert(bindBatteryChargeRequest(op,args)(args).at("ok")==true&&registrations==before+1&&batteryEffects==effects+1);
+    auto pending=bindBatteryChargeRequest(op,args);++live.publicationRevision;
+    assert(pending(args)==expired&&batteryEffects==effects+1);
+    args["powerPublicationRevision"]=live.publicationRevision;
+    retire=7;assert(bindBatteryChargeRequest(op,args)(args)==expired&&batteryEffects==effects+1);retire=0;
+    if(op=="set"||op=="release"){
+      const auto saved=batteryPrefs;
+      retire=8;const auto result=bindBatteryChargeRequest(op,args)(args);retire=0;
+      assert(result.at("ok")==true&&result.at("preferenceSaved")==false&&batteryEffects==effects+2&&batteryPrefs==saved);
+    }
+    args.erase("powerScope");args.erase("powerPublicationRevision");
+    args["_nativeBatteryChargePower"]={{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",live.publicationRevision}};
+    const auto unstamped=bindBatteryChargeRequest(op,args)(args);
+    assert(unstamped.at("ok")== (op=="set"||op=="release"));
+  }
+  std::cout<<"26 battery queue/transport-boundary checks passed (inert ports)\n";
+/* PRODUCTION_HANDLER */
+  for(const auto url:{"https:","steam:fixture"}){
+    live.publicationRevision=12;
+    dispatches=0;
+    const auto args=[&](unsigned rev=12,unsigned gen=3){return json{{"url",url},{"powerScope",json::array({gen,2,10})},{"powerPublicationRevision",rev}};};
+    assert(open(json{{"url",url}})==false);
+    assert(open(args(11))==false);
+    assert(open(args(12,2))==false);
+    ready=false;
+    assert(open(args())==false);
+    ready=true;
+    assert(dispatches==0);
+    retire=1;
+    try{assert(open(args())==false);}catch(const std::runtime_error& e){assert(std::string(e.what())=="STEAM_SHELL_REQUEST_REVOKED");}
+    assert(dispatches==0&&live.publicationRevision==13);
+    retire=2;
+    assert(open(args(13))==false);
+    assert(dispatches==1&&live.publicationRevision==14);
+    retire=0;
+    assert(open(args(14))==true);
+    assert(dispatches==2);
+  }
+  std::cout<<"14 shell.open Native cases passed (inert Shell and Steam ports)\n";
+/* PRODUCTION_CATALOG */
+  const auto unboundCatalog=open;
+/* PRODUCTION_EXECUTE */
+  const auto unboundScoped=open;
+  const auto ordinary=[](const json& args){return g_scopedShellExecute(args,nullptr);};
+  open=[&](const json& args){return args.contains("bootContext")?bindScopedShellExecute(args,true)(args):ordinary(args);};
+  for(const auto program:{"owned.exe","G:/fixture/steam.exe"}){
+    live.publicationRevision=12;
+    dispatches=0;
+    json boot={{"program",program},{"bootContext",json::object()}};
+    assert(open(boot)==false);
+    boot["powerScope"]=json::array({3,2,10});
+    boot["powerPublicationRevision"]=11u;
+    assert(open(boot)==false&&dispatches==0);
+    boot["powerPublicationRevision"]=12u;
+    assert(open(boot)==true&&dispatches==1);
+  }
+  json boot={{"program","owned.exe"},{"bootContext",json::object()},{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",12u}};
+  retire=1;
+  try{open(boot);assert(false);}catch(const std::runtime_error& e){assert(std::string(e.what())=="BOOT_STARTUP_REQUEST_EXPIRED");}
+  assert(dispatches==1&&live.publicationRevision==13);
+  retire=2;
+  boot["powerPublicationRevision"]=13u;
+  assert(open(boot)==false&&dispatches==2);
+  retire=0;
+  assert(open(json{{"program","ordinary.exe"}})==true&&dispatches==3);
+  boot["program"]="G:/fixture/steam.exe";
+  boot["powerPublicationRevision"]=14u;
+  retire=1;
+  assert(open(boot)==false&&dispatches==3&&live.publicationRevision==15);
+  retire=2;
+  boot["powerPublicationRevision"]=15u;
+  assert(open(boot)==false&&dispatches==4&&live.publicationRevision==16);
+  std::cout<<"11 shell.execute Native cases passed (production dispatch, inert settings and process ports)\n";
+  retire=0;dispatches=0;
+  const json scoped={{"program","owned.exe"},{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",16u}};
+  auto queued=bindScopedShellExecute(scoped,false);
+  ++revocation;
+  try{queued(scoped);assert(false);}catch(const PowerWriteAdmissionRejected&){}
+  assert(dispatches==0&&live.publicationRevision==16);
+  boot["program"]="owned.exe";boot["powerPublicationRevision"]=16u;
+  queued=bindScopedShellExecute(boot,true);++revocation;
+  assert(queued(boot)==false&&dispatches==0);
+  assert(bindScopedShellExecute(boot,true)(boot)==true&&dispatches==1);
+  assert(bindScopedShellExecute(scoped,false)(scoped)==true&&dispatches==2);
+  queued=bindScopedShellExecute(scoped,false);++live.publicationRevision;
+  try{queued(scoped);assert(false);}catch(const PowerWriteAdmissionRejected&){}
+  assert(dispatches==2);
+  try{unboundScoped(scoped);assert(false);}catch(const std::runtime_error& e){assert(std::string(e.what())=="SHELL_EXECUTE_POWER_PERMIT_REQUIRED");}
+  assert(dispatches==2);
+  std::cout<<"6 scoped Shell queue cases passed\n";
+/* PRODUCTION_RADIAL */
+  const auto unboundRadial=open;
+  live.publicationRevision=18;dispatches=0;
+  for(const auto target:{"windows.thisPc","windows.browser"}){
+    json args={{"target",target},{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",live.publicationRevision}};
+    dispatches=0;
+    auto pending=bindQueuedShellTarget(args,false);++revocation;
+    assert(pending(args)==false&&dispatches==0);
+    assert(bindQueuedShellTarget(args,false)(args)==true&&dispatches==1);
+    pending=bindQueuedShellTarget(args,false);++live.publicationRevision;
+    assert(pending(args)==false&&dispatches==1);
+    args["powerPublicationRevision"]=live.publicationRevision;
+    retire=4;assert(bindQueuedShellTarget(args,false)(args)==false&&dispatches==1);retire=0;
+    assert(unboundRadial(args)==false&&dispatches==1);
+    args["target"]="windows.untrusted";
+    assert(bindQueuedShellTarget(args,false)(args)==false&&dispatches==1);
+  }
+  const json cancelled={{"status","cancelled"}};
+  json catalog={{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",live.publicationRevision}};
+  for(bool selected:{false,true}){
+    if(selected)catalog["executablePath"]="G:/fixture/game.exe";
+    windowExists=true;focuses=catalogStarts=0;
+    auto pending=bindQueuedShellTarget(catalog,true);++revocation;
+    assert(pending(catalog)==cancelled&&focuses==0&&catalogStarts==0);
+    pending=bindQueuedShellTarget(catalog,true);++live.publicationRevision;
+    assert(pending(catalog)==cancelled&&focuses==0&&catalogStarts==0);
+    catalog["powerPublicationRevision"]=live.publicationRevision;
+    assert(unboundCatalog(catalog)==cancelled&&focuses==0&&catalogStarts==0);
+    if(!selected){
+      retire=5;assert(bindQueuedShellTarget(catalog,true)(catalog)==cancelled&&focuses==0);retire=0;
+      assert(bindQueuedShellTarget(catalog,true)(catalog).at("status")=="running"&&focuses==1&&catalogStarts==0);
+    }
+    windowExists=false;catalogResult=selected?0:20;
+    pending=bindQueuedShellTarget(catalog,true);expectedRegistrations=registrations;retire=6;
+    const auto retired=pending(catalog);
+    assert(retired.at("status")=="cancelled"&&retired.at("exitCode")==ERROR_CANCELLED&&catalogStarts==0);retire=0;
+    pending=bindQueuedShellTarget(catalog,true);expectedRegistrations=registrations;
+    assert(pending(catalog).at("status")== (selected?"prepared":"running")&&catalogStarts==1);
+    assert(focuses==(selected?0u:2u));
+  }
+  std::cout<<"Radial 12 and Opti 14 queued target checks passed (inert ports)\n";
+  open=[](const json& args){return bindFxSoundWrite(args)(args);};
+  const auto refused=[&](const json& args){try{open(args);assert(false);}catch(const std::runtime_error&){} };
+  live.publicationRevision=20;dispatches=0;retire=0;
+  refused({{"enabled",true}});
+  json fx={{"enabled",true},{"bootContext",json::object()},{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",19u}};
+  refused(fx);
+  assert(dispatches==0);
+  fx["powerPublicationRevision"]=20u;retire=1;
+  refused(fx);assert(dispatches==0&&live.publicationRevision==21);
+  fx["powerPublicationRevision"]=21u;retire=2;
+  refused(fx);assert(dispatches==1&&live.publicationRevision==22);
+  fx["powerPublicationRevision"]=22u;retire=0;
+  assert(open(fx).at("ok")==true&&dispatches==2);
+  const auto oldWrite=bindFxSoundWrite(fx);
+  const auto oldRead=bindFxSoundRead();
+  ++revocation;
+  try{oldWrite(fx);assert(false);}catch(const std::runtime_error&){}
+  assert(dispatches==2&&!oldRead(json::object()).at("known").get<bool>()&&fxReads==0);
+  assert(open(fx).at("ok")==true&&dispatches==3);
+  const auto freshRead=bindFxSoundRead();++live.publicationRevision;
+  assert(freshRead(json::object()).at("known")==true&&fxReads==1);
+  retire=3;assert(bindFxSoundRead()(json::object()).at("known")==false&&fxReads==2);
+  std::cout<<"5 FxSound publication and 5 queued/revoked/fresh read-write cases passed\n";
+}

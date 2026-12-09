@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([string]$OutputRoot='',[string]$ProductSourceRoot='',[switch]$ConfigStormOnly,[switch]$ManifestSerializationOnly,[switch]$ManifestLoopbackOnly,[switch]$WeakNetworkOnly,
  [ValidatePattern('^[A-Za-z0-9 -]*$')][string]$ConfigStormCase='')
 $ErrorActionPreference='Stop'
@@ -46,28 +46,25 @@ if(([regex]::Matches($versionGate,[regex]::Escape($journalCall))).Count -ne 2){t
 $versionGate=$versionGate.Replace($journalCall,'fixtureRecoveryRead(')
 $fixture=$fixture.Replace('//__PRODUCTION_VERSION_ADMISSION__',$versionGate)
 
-$start='ipc_on("app.downloadUpdate", [](const json& a) -> json {'
-$a=$main.IndexOf($start);$b=$main.IndexOf('    // Install the complete release payload',$a)
-if($a -lt 0 -or $b -le $a){throw 'PRODUCTION_HANDLER_BOUNDARY_MISSING'}
-$handler=$main.Substring($a+$start.Length,$b-$a-$start.Length)
-$handler=[regex]::Replace($handler,'\s*\}\);\s*$','')
-$fixture=$fixture.Replace('//__PRODUCTION_UPDATE_HANDLER__',$handler)
-$installAdmission=Slice '    ipc_on("app.installUpdate", [](const json& a) -> json {' '        wchar_t recoveryExe[32768]'
-$fixture=$fixture.Replace('//__PRODUCTION_INSTALL_ADMISSION__',($installAdmission.Replace('    ipc_on("app.installUpdate", [](const json& a) -> json {','')))
-$installLaunchGate=[regex]::Match($main,'(?m)^        PROCESS_INFORMATION process\{\};\r?\n        if \(!power\.publicationCurrent\(\)\) failPreparedInstall\(powerExpired, powerInterrupted\);(?=\r?\n        if \(!ymcc::processEfficiency::createProcess\(powershell\.c_str\(\), psCommand\.data\(\))')
+$fixture=$fixture.Replace('//__PRODUCTION_UPDATE_HANDLER__',(Slice 'static IpcFn bindUpdateDownload(const json& args) {' '// Install the complete release payload while preserving player-owned files.'))
+$fixture=$fixture.Replace('//__PRODUCTION_INSTALL_ADMISSION__',(Slice 'static IpcFn bindUpdateInstall(const json& args) {' '        wchar_t recoveryExe[32768]'))
+$installLaunchGate=[regex]::Match($main,'(?m)^        PROCESS_INFORMATION process\{\};\r?\n        if \(!installCurrent\(\)\) failPreparedInstall\(powerExpired, powerInterrupted\);(?=\r?\n        if \(!ymcc::processEfficiency::createProcess\(powershell\.c_str\(\), psCommand\.data\(\))')
 if(!$installLaunchGate.Success){throw 'PRODUCTION_INSTALL_LAUNCH_GATE_MISSING'}
 $fixture=$fixture.Replace('//__PRODUCTION_INSTALL_LAUNCH_GATE__',$installLaunchGate.Value)
-$fixture=$fixture.Replace('//__PRODUCTION_PREDOWNLOAD_POLICY__',(Slice '// Dedicated updater policy;' 'static void reg_updater()'))
+$fixture=$fixture.Replace('//__PRODUCTION_PREDOWNLOAD_POLICY__',(Slice '// Dedicated updater policy;' 'static IpcFn bindUpdateManifestCheck() {').Replace('ymcc::updateconfig::read','countPredownloadPolicyRead'))
+$fixture=$fixture.Replace('//__PRODUCTION_MANIFEST_BINDER__',(Slice 'static IpcFn bindUpdateManifestCheck() {' 'static IpcFn bindUpdateDownload(const json& args) {'))
+$fixture=$fixture.Replace('//__PRODUCTION_ISOLATION_GUARD__',(Slice 'static IpcFn ipc_withIsolationGuard(' 'static void ipc_on('))
 # Same production file readers and state projection, independent of the normal
 # downloader's in-memory progress port. Only protected-journal IO is inert.
-$stateFunctions=Slice 'static json updateProgressRead() {' 'static bool queueFileDialogRequest('
+$stateFunctions=Slice 'static json updateProgressRead(const std::function<void()>& check) {' 'static bool queueFileDialogRequest('
+$stateFunctions=$stateFunctions.Replace('updateProgressRead(const std::function<void()>& check)','updateProgressRead(const std::function<void()>& check = {})').Replace('ymcc::updateconfig::read(','countUpdateStateFileRead(')
 $stateFunctions=$stateFunctions.Replace('updateProgressRead','fixtureActualProgressRead').Replace('updateTransactionStateRead','fixtureActualTransactionRead').Replace('updateStateReadWithTransaction','fixtureActualStateRead')
 $boundJournalCall='ymcc::updaterecovery::readBoundJournal('
 if(([regex]::Matches($stateFunctions,[regex]::Escape($boundJournalCall))).Count -ne 1 -or
     $stateFunctions.Contains('ymcc::updaterecovery::read(')){throw 'STATE_PROJECTION_JOURNAL_BOUNDARY_CHANGED'}
 $stateFunctions=$stateFunctions.Replace($boundJournalCall,'fixtureRecoveryRead(')
 $fixture=$fixture.Replace('//__PRODUCTION_CONFIG_READERS__',$stateFunctions)
-$snapshotWriter=Slice 'static void updateProgressPost(const json& data) {' 'static json updateProgressRead() {'
+$snapshotWriter=(Slice 'static void updateProgressPost(const json& data,const std::function<bool()>& current) {' 'static json updateProgressRead(const std::function<void()>& check) {').Replace('current) {','current={}) {').Replace('sgWriteFileAtomicFlags','fixtureDownloadAtomicFlags')
 $fixture=$fixture.Replace('//__PRODUCTION_CONFIG_WRITER__',$snapshotWriter.Replace('updateProgressPost','fixtureActualProgressPost'))
 $atomicWriter=Slice 'bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,' 'static bool sgWriteFileAtomic(const std::wstring& path, const std::string& content) {'
 $fixture=$fixture.Replace('//__PRODUCTION_ATOMIC_WRITER__',$atomicWriter.Replace('sgWriteFileAtomicFlags','fixtureAtomicFlags'))
@@ -80,12 +77,8 @@ if($ManifestLoopbackOnly) {
     $fixture=$fixture.Replace('//__PRODUCTION_MANIFEST_SETUP__',(Slice 'static void setHttpTimeouts(' 'static std::string trim_ascii('))
     $fixture=$fixture.Replace('//__PRODUCTION_MANIFEST_CRACK_URL__',(Slice 'static bool crackHttpUrl(' 'static bool fanHttpNeedsPower('))
 }
-foreach($stamp in @(@('app.checkUpdate','MANIFEST'),@('app.downloadUpdate','DOWNLOAD'))){
-    $line=[regex]::Match($main,'(?m)^        if \(cmd == "'+[regex]::Escape($stamp[0])+'"\) (captureUpdate\w+Admission\(args\);)\r?$')
-    if($line.Success){$fixture=$fixture.Replace('//__PRODUCTION_'+$stamp[1]+'_STAMP__',$line.Groups[1].Value)}
-}
 $fixture=$fixture.Replace('//__PRODUCTION_MANIFEST_REGISTRATION__',(Slice '    ipc_on("app.checkUpdate"' '    ipc_on("app.updateState"'))
-$fixture=$fixture.Replace('//__PRODUCTION_CACHE_REGISTRATION__',(Slice '    ipc_on("app.retireUpdateDownload"' '    ipc_on("app.downloadUpdate"'))
+$fixture=$fixture.Replace('//__PRODUCTION_CACHE_REGISTRATION__',(Slice '    ipc_on("app.updateState"' '    // ── 更新加速器'))
 $source=Join-Path $run 'updater-resume-selftest.cpp'
 [IO.File]::WriteAllText($source,$fixture,[Text.UTF8Encoding]::new($false))
 $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'

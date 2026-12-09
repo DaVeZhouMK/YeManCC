@@ -315,7 +315,6 @@ export async function setFanMotionEnabled(enabled: boolean): Promise<void> {
 export async function setFanDiagnosticLoggingEnabled(enabled: boolean): Promise<void> {
   await configureFanDiagnosticLogging(enabled);
   settings.value = { ...settings.value, diagnosticLoggingEnabled: enabled };
-  if (!FAN_FORCE_PREVIEW) await saveSettingsSection('fan', { diagnosticLoggingEnabled: enabled });
 }
 
 /** Preview compatibility only; production state comes from the lifecycle owner. */

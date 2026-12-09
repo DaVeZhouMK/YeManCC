@@ -1080,7 +1080,11 @@ gen=state.generation;epoch=state.configEpoch;
 }
 static bool sleepSteamWakeOperationAllows(unsigned long long generation,unsigned long long configEpoch){return SleepRecoveryAuto::wakeOperationAllows(generation,configEpoch);}
 static void sleepRecoveryAutoCloseSuspendEpisode(){SleepSteamRecovery::closeSuspendEpisode();}
-static void sleepRecoveryAutoPrepareSuspend(ULONGLONG originalBoundary=0){SleepSteamRecovery::prepareSuspend(originalBoundary);}
+static void sleepRecoveryAutoPrepareSuspend(ULONGLONG originalBoundary=0,
+    ULONGLONG originGeneration=currentPowerGeneration(),
+    PowerLifecycle originLifecycle=g_powerLifecycle.load(std::memory_order_acquire)) {
+    SleepSteamRecovery::prepareSuspend(originalBoundary,originGeneration,originLifecycle);
+}
 static void sleepRecoveryAutoCancelPreparedSuspend(){SleepSteamRecovery::cancelPreparedSuspend();}
 static void sleepRecoveryAutoCaptureSuspend(unsigned long long generation,ULONGLONG originalBoundary=0) noexcept {
     // Steam capture may already have accepted work when it fails. Let the

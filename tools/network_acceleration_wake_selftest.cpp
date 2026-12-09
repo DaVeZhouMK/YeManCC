@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -12,17 +14,19 @@
 
 namespace fspath = std::filesystem;
 using nlohmann::json;
+using IpcFn = std::function<json(const json&)>;
 static unsigned long long fixtureGeneration = 10;
 static std::uint64_t fixtureSerial = 0, fixtureSequence = 0, fixtureRevision = 0;
 static ymcc::sleeppower::RevocationMirrors fixturePowerRevocations;
 static std::atomic<bool> g_exitRequested{false};
 static bool fixtureAdmitted = true, fixtureTaskEnabled = true, closeBeforeSubmit = false;
 static bool fixtureTaskReadable = true, closeDuringTaskRead = false;
-static bool blockInsideSubmit = false, runResult = true;
+static bool blockInsideSubmit = false, runResult = true, legacyNeedsMigration = false;
 static bool fixtureReadable = true, advanceOnProcessRead = false, advanceOnRun = false;
 static bool advanceOnTaskRead = false, advanceBeforeRun = false, notifyOnProcessRead = false;
 static bool revokeOnTaskRead = false, revokeOnProcessRead = false, revokeBeforeRun = false, republishOnProcessRead = false;
-static unsigned calls = 0;
+static bool revokeBeforeRegistration = false;
+static unsigned calls = 0, taskReads = 0, processReads = 0, submitCalls = 0;
 static std::optional<bool> fixtureRunning = false;
 static fspath::path g_updateAccelPath;
 [[maybe_unused]] static auto currentPowerGeneration() { return fixtureGeneration; }
@@ -42,10 +46,12 @@ static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& c
     return ymcc::sleeppower::powerCurrent(&readSharedSystemPower, captured);
 }
 [[maybe_unused]] static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& captured) noexcept {
+    if (revokeBeforeRegistration) { fixturePowerRevocations.revoke(); ++fixtureRevision; }
     return fixturePowerRevocations.observe(&readSharedSystemPower, captured);
 }
 static void appendNativeLifecycleLog(const char*, const json&) {}
 static auto readUpdateAccelRunning(int) {
+    ++processReads;
     if (closeBeforeSubmit) fixtureAdmitted = false;
     if (advanceOnProcessRead) ++fixtureSerial;
     if (notifyOnProcessRead) ++fixtureSequence;
@@ -53,7 +59,13 @@ static auto readUpdateAccelRunning(int) {
     if (republishOnProcessRead) ++fixtureRevision;
     return fixtureRunning;
 }
+#if defined(YMCC_NETWORK_ACCEL_WAKE_OLD) || defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
 static bool networkAccelerationWakeTaskEnabled(bool& result) {
+#else
+static bool networkAccelerationWakeTaskEnabled(bool& result,const std::function<bool()>& current) {
+    if(!current())return false;
+#endif
+    ++taskReads;
     if (closeDuringTaskRead) fixtureAdmitted = false;
     if (advanceOnTaskRead) ++fixtureSerial;
     if (revokeOnTaskRead) { fixturePowerRevocations.revoke(); ++fixtureRevision; }
@@ -75,10 +87,14 @@ static bool networkAccelerationWakeSubmit(unsigned long long, bool& deferred) {
     if (blockInsideSubmit) { deferred = true; return false; }
 #else
 static bool networkAccelerationWakeSubmit(const ymcc::sleeppower::SharedPowerV1& captured,
-    const NetworkAccelerationWakeCancellation& cancellation, bool& deferred, bool& attempted) {
+    const NetworkAccelerationWakeCancellation& cancellation, bool& deferred, bool& attempted,
+    const std::function<bool()>*, ULONGLONG, bool* migrationRequired) {
+    ++submitCalls;
     if (advanceBeforeRun) ++fixtureSerial;
     if (revokeBeforeRun) { fixturePowerRevocations.revoke(); ++fixtureRevision; }
     if (blockInsideSubmit || !networkAccelerationWakeCurrent(captured, cancellation)) { deferred = true; return false; }
+    if (migrationRequired) *migrationRequired = legacyNeedsMigration;
+    if (legacyNeedsMigration) return false;
     attempted = true;
 #endif
     ++calls;
@@ -90,7 +106,8 @@ static auto wake(unsigned long long generation, std::uint64_t serial, [[maybe_un
 #if defined(YMCC_NETWORK_ACCEL_WAKE_OLD) || defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
     return recheckNetworkAccelerationAfterWake(generation);
 #else
-    return dispatchNetworkAccelerationWake({{"generation", generation}, {"suspendSerial", serial}, {"notificationSequence", sequence}});
+    const json args={{"generation", generation}, {"suspendSerial", serial}, {"notificationSequence", sequence}, {"publicationRevision", fixtureRevision}};
+    return bindNetworkAccelerationWake(args)(args);
 #endif
 }
 static auto checkedGeneration() {
@@ -112,7 +129,8 @@ static void reset() {
     fixtureReadable=true; advanceOnProcessRead=false; advanceOnRun=false;
     advanceOnTaskRead=false; advanceBeforeRun=false; notifyOnProcessRead=false;
     revokeOnTaskRead=false; revokeOnProcessRead=false; revokeBeforeRun=false; republishOnProcessRead=false;
-    runResult=true; calls=0; fixtureRunning=false;
+    runResult=true; calls=taskReads=processReads=submitCalls=0;
+    fixtureRunning=false; revokeBeforeRegistration=false; legacyNeedsMigration=false;
 }
 static void expect(const char* reason, unsigned launches, unsigned long long selected=10, std::uint64_t serial=0) {
     const auto result=wake(selected, serial);
@@ -131,6 +149,13 @@ int main(int argc, char** argv) {
     try {
         check(argc==2,"expected an inert existing file path");
         g_updateAccelPath=argv[1];
+#if !defined(YMCC_NETWORK_ACCEL_WAKE_OLD) && !defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
+        reset(); legacyNeedsMigration=true;
+        const auto needsMigration=wake(10,0);
+        check(needsMigration["reason"]=="startup-migration-required"&&needsMigration["win32Error"]==ERROR_NOT_SUPPORTED&&
+              needsMigration["ok"]==false&&needsMigration["submitted"]==false&&calls==0,"no background launch without migration");
+        expect("already-checked",0);
+#endif
         for (int block=0; block<3; ++block) {
             reset();
             if (block==0) fixtureAdmitted=false;
@@ -192,9 +217,43 @@ int main(int argc, char** argv) {
         expect("launch-request-accepted",1); ++fixtureSequence; expect("already-checked",1);
 #if !defined(YMCC_NETWORK_ACCEL_WAKE_OLD) && !defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
         reset();
+        const json queued={{"generation",10},{"suspendSerial",0},{"notificationSequence",0},{"publicationRevision",0}};
+        const auto revokedWhileQueued=bindNetworkAccelerationWake(queued);
+        fixturePowerRevocations.revoke(); // The entire public snapshot stays identical.
+        const auto rejected=revokedWhileQueued(queued);
+        check(rejected["reason"]=="power-deferred-before-launch" && rejected["generation"]==10 &&
+            rejected["suspendSerial"]==0 && rejected["notificationSequence"]==0 &&
+            rejected["publicationRevision"]==0 && rejected["ok"]==false && rejected["submitted"]==false &&
+            taskReads==0 && processReads==0 && submitCalls==0 && calls==0 && checkedGeneration()==9,
+            "same-snapshot revocation must deny queued wake before any task/process read or submission");
+        expect("launch-request-accepted",1);
+        check(taskReads==1 && processReads==1 && submitCalls==1,"fresh request spends the cycle once");
+        fixturePowerRevocations.revoke();
+        check(revokedWhileQueued(queued)["reason"]=="already-checked" &&
+            taskReads==1 && processReads==1 && submitCalls==1 && calls==1,
+            "spent cycle remains terminal and causes no further work");
+        reset();
+        const auto outdatedPublication=bindNetworkAccelerationWake(queued);
+        fixturePowerRevocations.revoke(); ++fixtureRevision; // Denial and Ready both occurred while IPC was queued.
+        const auto stalePublication=outdatedPublication(queued);
+        check(stalePublication["reason"]=="publication-advanced-before-launch" && stalePublication["submitted"]==false &&
+            taskReads==0 && processReads==0 && submitCalls==0 && calls==0 && checkedGeneration()==9,
+            "queued IPC cannot acquire a fresh grant across same-scope Ready");
+        expect("launch-request-accepted",1);
+        reset();
+        revokeBeforeRegistration=true;
+        expect("publication-advanced-before-launch",0);
+        check(checkedGeneration()==9,"revocation between capture and registration does not spend the check");
+        revokeBeforeRegistration=false;
+        expect("launch-request-accepted",1);
+        reset();
+        auto futurePublication=queued;futurePublication["publicationRevision"]=1;
+        check(bindNetworkAccelerationWake(futurePublication)(futurePublication)["reason"]=="stale-power-publication"&&
+            taskReads==0&&submitCalls==0&&checkedGeneration()==9,"a future claimed publication is not a continuation receipt");
+        reset();
         const json args={{"generation",10},{"suspendSerial",0}};
         const auto checkInvalid=[](const json& req){
-            const auto reply=dispatchNetworkAccelerationWake(req);
+            const auto reply=bindNetworkAccelerationWake(req)(req);
             check(reply["reason"]=="invalid-notification-sequence" && calls==0 && checkedGeneration()==9,
                 "malformed receipt cannot enter the wake check");
         };
@@ -203,6 +262,15 @@ int main(int argc, char** argv) {
             auto invalid=args; invalid["notificationSequence"]=sequence; checkInvalid(invalid);
         }
         expect("launch-request-accepted",1);
+        reset();
+        auto missingRevision=args; missingRevision["notificationSequence"]=0;
+        for (const json& revision : {json(), json(-1), json(0.5), json("0"), json(9007199254740992ULL)}) {
+            auto invalid=missingRevision;
+            if (!revision.is_null()) invalid["publicationRevision"]=revision;
+            const auto reply=bindNetworkAccelerationWake(invalid)(invalid);
+            check(reply["reason"]=="invalid-publication-revision" && calls==0 && checkedGeneration()==9,
+                "invalid publication cannot enter the wake check");
+        }
         for (auto revoke : {&revokeOnTaskRead, &revokeOnProcessRead, &revokeBeforeRun}) {
             reset(); *revoke=true;
             expect("power-deferred-before-launch",0);

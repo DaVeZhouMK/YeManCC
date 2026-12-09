@@ -32,7 +32,8 @@ try {
  await h.ready();
  const mouseFrames=()=>frames().filter(e=>e.args.frame.feedback.actionId==='monitor.mouseMode');
  const mode={ok:true,mode:'auto',provider:'ymcc',stateKnown:true,controlAllowed:true,pending:false};
- const observe=async (state,sequence)=>{h.api.acceptMouseModeState({...mode,...state,sequence});await h.clock.flush();};
+ let scope=[1,0,1];
+ const observe=async (state,sequence,noticePowerScope=scope)=>{h.api.acceptMouseModeState({...mode,...state,sequence,noticePowerScope});await h.clock.flush();};
  await observe({on:true,scene:'desktop'},1);
  assert.equal(mouseFrames().length,0,'startup mouse state is silent');
  await observe({on:false,scene:'external'},2);
@@ -51,6 +52,19 @@ try {
  await observe({on:true,scene:'desktop'},7);
  assert.equal(mouseFrames().length,3);assert.equal(mouseFrames().at(-1).args.frame.feedback.title,'鼠标模式');
  await h.clock.advance(2501);
+ h.publishPowerSnapshot({phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:3,publicationRevision:3,
+  hardwareWritesAllowed:true,known:true,inputReady:true,notificationPending:false});await h.clock.flush();
+ const retired=scope;scope=[1,1,3];
+ await observe({on:false,scene:'external'},8,retired);
+ assert.equal(mouseFrames().length,3,'late event in the same generation but from a retired suspend serial must be silent');
+ await observe({on:true,scene:'desktop'},9);
+ assert.equal(mouseFrames().length,3,'first current observation establishes a quiet baseline');
+ await observe({on:false,scene:'external'},10,[1,1,2]);
+ await observe({on:false,scene:'external'},11,null);
+ assert.equal(mouseFrames().length,3,'retired notification sequence or absent scope cannot present');
+ await observe({on:false,scene:'external'},12);
+ assert.equal(mouseFrames().length,4,'late or unscoped events cannot hide the next current transition');
+ await h.clock.advance(2501);
  for(const actionId of actionIds)for(const state of ['applied','pending','failed']){
   const value=h.feedback({actionId,state,value:undefined});await h.clock.flush();
   const posts=frames(value.id);assert.equal(posts.length,1,`${actionId}/${state}`);
@@ -63,7 +77,7 @@ try {
  const before=frames().length;
  h.host.update({...h.preferences,popupEnabled:false});await h.clock.flush();
  h.feedback({actionId:'window.summon'});await h.clock.flush();
- await observe({on:false,scene:'external'},8);
+ await observe({on:true,scene:'desktop'},13);
  assert.equal(frames().length,before,'disabled popup setting must be respected');
 }finally{
  h.stop();await h.lateReplies();await h.clock.advance(12000);

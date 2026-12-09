@@ -1,9 +1,10 @@
-import json,subprocess,sys,tempfile,unittest,zipfile
+import json,os,subprocess,sys,unittest,zipfile
 from pathlib import Path
+from fixtures.sleep_residency.output_scope import bind_output_environment, fixture_temporary_directory
 SCRIPT=Path(__file__).with_name('msi_physical_name_zip_audit.py')
 class RotatedAudit(unittest.TestCase):
  def run_audit(self,extra=''):
-  with tempfile.TemporaryDirectory() as temp:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-msi-physical-') as temp:
    root=Path(temp);p=root/'sample.zip';out=root/'report.json'
    row={'time':'2026-10-12T21:00:04.000','event':'msi-dinput-enumeration','nativePid':17,
         'metadataCaptureId':'run:17:1','candidates':[{'product':'؉','productUtf16':[1545],
@@ -20,9 +21,14 @@ class RotatedAudit(unittest.TestCase):
     z.writestr('virtual-gamepad.log','')
     z.writestr('virtual-gamepad.log.1',json.dumps(row)+'\n'+json.dumps(other)+'\n'+extra)
     z.writestr('steam/logs/controller.txt','[2026-10-12 21:00:04] Local Device Found\n type: 0db0 1902 path: sdl://2\n Product: ؉\n')
-   run=subprocess.run([sys.executable,str(SCRIPT),'--zip',str(p),'--output',str(out)],text=True,encoding='utf8',capture_output=True)
+   env=os.environ.copy();bind_output_environment(root,env)
+   env['PYTHONIOENCODING']='ascii'
+   run=subprocess.run([sys.executable,'-B',str(SCRIPT),'--zip',str(p),'--output',str(out)],text=True,encoding='utf8',capture_output=True,env=env)
    self.assertEqual(run.returncode,0,run.stderr)
-   return json.loads(out.read_text(encoding='utf8'))
+   report=json.loads(out.read_text(encoding='utf8'))
+   self.assertEqual(json.loads(run.stdout)['metadataReceipts'],len(report['metadata']))
+   self.assertTrue(run.stdout.isascii())
+   return report
  def test_rotated_metadata_not_reported_absent(self):
   r=self.run_audit();self.assertEqual(len(r['metadata']),1)
   self.assertEqual(r['metadata'][0]['file'],'virtual-gamepad.log.1')

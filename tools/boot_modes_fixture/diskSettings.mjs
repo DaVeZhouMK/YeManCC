@@ -1,9 +1,9 @@
 /** Supporting backend for settings.boot-modes-file-ui; no new parent or global suite. */
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync,spawn} from 'node:child_process';import {createInterface} from 'node:readline';
-import {repo,fixture,runtimeBundle,hash} from './harness.mjs';
+import {bootFixtureChildEnvironment,displayOwnerDirectory,repo,fixture,runtimeBundle,hash} from './harness.mjs';
 export const nativeInputs=['native/main.cpp','native/gyro_telemetry_record.h','native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','deps/json/json.hpp','tools/boot_modes_fixture/diskSettingsNative.cpp.in'];
 export function prepareDiskSettings(out,options={}){
- fs.mkdirSync(out,{recursive:true});const mainSource=options.mainSource?path.resolve(options.mainSource):repo+'/native/main.cpp',main=fs.readFileSync(mainSource,'utf8');
+ displayOwnerDirectory(out);fs.mkdirSync(out,{recursive:true});const mainSource=options.mainSource?path.resolve(options.mainSource):repo+'/native/main.cpp',main=fs.readFileSync(mainSource,'utf8');
  const slice=(a,b)=>{assert.equal(main.split(a).length,2,'production anchor '+a);const start=main.indexOf(a),end=main.indexOf(b,start+a.length);assert(end>start,'production end '+b);return main.slice(start,end);};
  const groups=[slice('bool sgWriteFileAtomicFlags(','static bool sgWriteFileAtomicTransient('),slice('static void ymSettingsReadRawInto(','static void ymSettingsApplyDelta('),slice('static void ymSettingsApplyDelta(','static json ymSettingsReadUnlocked()'),slice('static json ymSettingsReadUnlocked()','class SettingsFileGuard'),slice('static bool ymSettingsFileExceedsLimit(','static bool ymSettingsWriteDocument('),slice('static json ymSettingsReadSnapshot(','static json ymSettingsResetApplication(')];
  // This disk-only consumer isolates CSS; the full Runtime wake is tested by the original appearance case.
@@ -30,7 +30,8 @@ export function prepareDiskSettings(out,options={}){
  if(options.sourceOnly===true)return {source,includeRoot,extraInputs,sourceOnly:true};
  const cpp=out+'/file-settings.cpp',exe=out+'/file-settings.exe';fs.writeFileSync(cpp,source);
  const msvc=process.env.YMCC_BOOT_FIXTURE_MSVC||'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207',sdk=process.env.YMCC_BOOT_FIXTURE_SDK||'C:/Program Files (x86)/Windows Kits/10',version='10.0.26100.0';
- const compiler=msvc+'/bin/Hostx64/x64/cl.exe',env={...process.env,INCLUDE:[msvc+'/include',...['um','shared','ucrt','winrt','cppwinrt'].map(part=>sdk+'/Include/'+version+'/'+part),includeRoot+'/deps/json',includeRoot+'/native'].join(';'),LIB:[msvc+'/lib/x64',sdk+'/Lib/'+version+'/um/x64',sdk+'/Lib/'+version+'/ucrt/x64'].join(';'),PATH:[msvc+'/bin/Hostx64/x64','C:/Windows/System32',process.env.PATH].join(';')};
+ const childEnv=bootFixtureChildEnvironment(options.tempRoot??out);
+ const compiler=msvc+'/bin/Hostx64/x64/cl.exe',env={...childEnv,INCLUDE:[msvc+'/include',...['um','shared','ucrt','winrt','cppwinrt'].map(part=>sdk+'/Include/'+version+'/'+part),includeRoot+'/deps/json',includeRoot+'/native'].join(';'),LIB:[msvc+'/lib/x64',sdk+'/Lib/'+version+'/um/x64',sdk+'/Lib/'+version+'/ucrt/x64'].join(';'),PATH:[msvc+'/bin/Hostx64/x64','C:/Windows/System32',process.env.PATH].join(';')};
  const compileArgs=['/nologo','/EHsc','/std:c++20','/utf-8',...(options.touchProfiles?['/DUNICODE','/D_UNICODE','/DYMCC_SCREEN_NATIVE_INPUT_CANDIDATE=1']:[]),
   '/sourceDependencies',out+'/source-dependencies.json',cpp,'/Fo'+out+'/file-settings.obj','/Fe'+exe,'/link','/VERBOSE:LIB',...(options.touchProfiles?['user32.lib','gdi32.lib','ole32.lib']:[])];
  const compileBegan=Date.now(),build=spawnSync(compiler,compileArgs,{cwd:out,env,windowsHide:true,encoding:'utf8',timeout:45000});
@@ -38,12 +39,12 @@ export function prepareDiskSettings(out,options={}){
  fs.writeFileSync(out+'/compile-process.json',JSON.stringify({program:compiler,args:compileArgs,elapsedMs:Date.now()-compileBegan,timeoutMs:45000,exitCode:build.status,signal:build.signal,error:build.error?.message??null},null,2));
  assert(!build.error&&!build.signal,'native file compiler did not finish naturally');assert.equal(build.status,0,build.stdout+build.stderr);
  const root=path.resolve(options.storageRoot||out),safe=value=>{const file=path.resolve(value),rel=path.relative(root,file);assert(rel&&!rel.startsWith('..')&&!path.isAbsolute(rel),'outside file evidence '+file);return file;};
- const child=spawn(exe,[],{cwd:out,windowsHide:true,stdio:['pipe','pipe','pipe']}),pending=[];let helperError='',calls=0;
+ const child=spawn(exe,[],{cwd:out,env:childEnv,windowsHide:true,stdio:['pipe','pipe','pipe']}),pending=[];let helperError='',calls=0;
  child.stderr.on('data',data=>helperError=(helperError+data.toString()).slice(-16384));
  const lines=createInterface({input:child.stdout});lines.on('line',line=>{const task=pending.shift();if(!task)return;clearTimeout(task.timer);try{const value=JSON.parse(line);if(value.error)task.reject(Error(value.error));else task.resolve(value);}catch(error){task.reject(error);}});
  child.on('error',error=>{for(const task of pending.splice(0)){clearTimeout(task.timer);task.reject(error);}});child.on('exit',code=>{for(const task of pending.splice(0)){clearTimeout(task.timer);task.reject(Error('native file helper exited '+code+' '+helperError));}});
- const invoke=(file,request)=>{const started=performance.now(),queueDepth=pending.length;const operationPromise=new Promise((resolve,reject)=>{const task={resolve,reject,timer:null};task.timer=setTimeout(()=>{const index=pending.indexOf(task);if(index>=0)pending.splice(index,1);reject(Error('native file request deadline'));child.kill();},6000);pending.push(task);calls++;child.stdin.write(JSON.stringify({...request,file:safe(file),root})+'\n');});
-  const observe=error=>fs.appendFileSync(out+'/request-timings.jsonl',JSON.stringify({operation:request.operation,elapsedMs:performance.now()-started,queueDepth,contentBytes:typeof request.content==='string'?Buffer.byteLength(request.content):0,...(error?{error:String(error.message??error)}:{})})+'\n');
+ const invoke=(file,request)=>{const target=safe(file),started=performance.now(),queueDepth=pending.length;const operationPromise=new Promise((resolve,reject)=>{const task={resolve,reject,timer:null};task.timer=setTimeout(()=>{const index=pending.indexOf(task);if(index>=0)pending.splice(index,1);reject(Error('native file request deadline'));child.kill();},6000);pending.push(task);calls++;child.stdin.write(JSON.stringify({...request,file:target,root})+'\n');});
+  const observe=error=>fs.appendFileSync(out+'/request-timings.jsonl',JSON.stringify({operation:request.operation,file:path.relative(root,target).split(path.sep).join('/'),startedMs:started,elapsedMs:performance.now()-started,queueDepth,contentBytes:typeof request.content==='string'?Buffer.byteLength(request.content):0,...(error?{error:String(error.message??error)}:{})})+'\n');
   void operationPromise.then(()=>observe(),error=>observe(error));return operationPromise;
  };
  const close=async()=>{child.stdin.end();if(child.exitCode===null)await new Promise(resolve=>child.once('exit',resolve));lines.close();fs.writeFileSync(out+'/native-request-count.json',JSON.stringify({helperProcesses:1,helperPid:child.pid,requests:calls,perRequestBudgetMs:6000,pending:pending.length,exitCode:child.exitCode,signalCode:child.signalCode},null,2));};
@@ -64,7 +65,19 @@ export async function createDiskRuntime(dir,native,options={}){
  a.ports.hooks.legacyStartupMutation=refreshMouseFacts;
  return a;};
  const a=await moduleAt('initial');
- return {...store,a,bind,moduleAt,read:()=>JSON.parse(raw(file)),writeRaw:value=>fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value,null,2)),startup:(boot,session)=>native.invoke(file,{operation:'startup',boot,session}),flush:()=>{fs.writeFileSync(dir+'/file-trace.json',JSON.stringify(trace,null,2));const evidence=dir+'/persisted';fs.mkdirSync(evidence,{recursive:true});for(const name of fs.readdirSync(config))if(name.startsWith('yeman-settings.json'))fs.copyFileSync(config+'/'+name,evidence+'/'+name);}};
+ const flush=()=>{
+  fs.writeFileSync(dir+'/file-trace.json',JSON.stringify(trace,null,2));
+  const evidence=dir+'/persisted';fs.mkdirSync(evidence,{recursive:true});
+  const skippedAtomicTemps=[];
+  for(const name of fs.readdirSync(config)){
+   if(!name.startsWith('yeman-settings.json'))continue;
+   // A timed-out request may still own its scratch file. Only copy the published artifacts.
+   if(/\.ymcc\.\d+\.\d+\.tmp$/.test(name)){skippedAtomicTemps.push(name);continue;}
+   fs.copyFileSync(path.join(config,name),path.join(evidence,name));
+  }
+  if(skippedAtomicTemps.length)fs.writeFileSync(dir+'/skipped-atomic-temps.json',JSON.stringify(skippedAtomicTemps,null,2));
+ };
+ return {...store,a,bind,moduleAt,read:()=>JSON.parse(raw(file)),writeRaw:value=>fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value,null,2)),startup:(boot,session)=>native.invoke(file,{operation:'startup',boot,session}),flush};
 }
 
 

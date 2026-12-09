@@ -20,9 +20,22 @@ using namespace ymcc::monitorframe;
 int main(int argc,char** argv){
     if(argc!=2)return 2;
     constexpr std::uint64_t now=1700000000000ULL;
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+    constexpr std::uint64_t threeSecondLifetime=6000;
+#else
+    constexpr std::uint64_t threeSecondLifetime=5000;
+#endif
+    constexpr auto nextExpiry=now+3000+threeSecondLifetime;
     json checks=json::array(),trace=json::array(),workloads=json::array();
     auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<'\n';};
-    auto record=[&](const char* label,Output& o,std::uint64_t at){auto p=o.packet(at);trace.push_back({{"label",label},{"at",at},{"rescue",o.needsRtssRescue(at)},{"packet",p},{"packetBytes",p.dump()}});return p;};
+    auto record=[&](const char* label,Output& o,std::uint64_t at){
+        auto p=o.packet(at);
+        trace.push_back({{"label",label},{"at",at},{"rescue",o.needsRtssRescue(at)},{"packet",p},{"packetBytes",p.dump()}});
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+        trace.back()["wireBytes"]=o.packetTextView(at);
+#endif
+        return p;
+    };
     auto fpsIs=[](const json& p,double fps){return p.is_object()&&p.value("fps",-1.0)==fps;};
     const std::string title="Cyberpunk 2077 / \xe4\xb8\xad\xe6\x96\x87 / \"\\\n / frame-generation fixture";
     Output o;
@@ -33,27 +46,31 @@ int main(int argc,char** argv){
     o.hardware(now/1000,180,101,70,30,title,now,5.5,3000);
     auto p=record("initial",o,now);
     check("initial packet preserves presented FPS and raw title",fpsIs(p,180)&&p["game"]==title&&p["fpsSource"]=="hwinfo-presented");
-    check("initial proof deadlines match the producer period",p["fpsObservedAt"]==now&&p["fpsValidUntil"]==now+5000&&p["fps1ValidUntil"]==now+5000);
+    check("initial proof deadlines match the producer period",p["fpsObservedAt"]==now&&p["fpsValidUntil"]==now+threeSecondLifetime&&p["fps1ValidUntil"]==now+threeSecondLifetime);
     o.hardware(now/1000,180,101,70,30,title,now+1000,5.5,3000);
     auto duplicate=record("same-poll",o,now+1000);
-    check("duplicate poll updates only envelope time, not proof expiry",duplicate["ts"]==now+1000&&duplicate["fpsObservedAt"]==now&&duplicate["fpsValidUntil"]==now+5000&&duplicate["fps1ValidUntil"]==now+5000);
+    check("duplicate poll updates only envelope time, not proof expiry",duplicate["ts"]==now+1000&&duplicate["fpsObservedAt"]==now&&duplicate["fpsValidUntil"]==now+threeSecondLifetime&&duplicate["fps1ValidUntil"]==now+threeSecondLifetime);
     check("duplicate poll does not append a frame-history point",duplicate["frameTimes"].size()==1);
     o.hardware(now/1000,179.24,-1,-1,31.26,"short",now+1500,6.25,1500);
     auto changed=record("same-poll-correction",o,now+1500);
     check("changed values within one producer second remain visible",fpsIs(changed,179.2)&&changed["gpu"].is_null()&&changed["packagePower"]==31.3&&changed["game"]=="short");
-    check("missing LOW correction retains the original LOW proof",changed["fps1"]==101&&changed["fps1ObservedAt"]==now&&changed["fps1ValidUntil"]==now+5000&&changed["fps1PollPeriodMs"]==3000);
+    check("missing LOW correction retains the original LOW proof",changed["fps1"]==101&&changed["fps1ObservedAt"]==now&&changed["fps1ValidUntil"]==now+threeSecondLifetime&&changed["fps1PollPeriodMs"]==3000);
     check("same-poll frame correction replaces rather than appends",changed["frametime"]==6.25&&changed["frameTimes"].size()==1&&changed["frameTimePollPeriodMs"]==3000);
     o.hardware(now/1000,178.25,0,88.6,32.14,title,now+2000,7.25,6000);
     auto lowZero=record("same-poll-low-zero",o,now+2000);
-    check("same-poll true zero LOW is retained without deadline renewal",lowZero["fps1"]==0&&lowZero["fps1ValidUntil"]==now+5000&&lowZero["fps1PollPeriodMs"]==3000);
+    check("same-poll true zero LOW is retained without deadline renewal",lowZero["fps1"]==0&&lowZero["fps1ValidUntil"]==now+threeSecondLifetime&&lowZero["fps1PollPeriodMs"]==3000);
     check("GPU null to integer transition preserves rounding",lowZero["gpu"].is_number_integer()&&lowZero["gpu"]==89);
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+    check("same poll cannot rewrite FPS proof",lowZero["fpsPollPeriodMs"]==3000&&lowZero["fpsValidUntil"]==now+threeSecondLifetime);
+#else
     check("FPS period metadata can change on the same producer poll",lowZero["fpsPollPeriodMs"]==6000&&lowZero["fpsValidUntil"]==now+6000);
+#endif
     // Mutating the returned packet must never alter internal metadata or types.
     lowZero["fpsSource"]="external";lowZero["fps"]=nullptr;lowZero["game"]=false;lowZero["fps1ObservedAt"]=false;
     o.hardware((now+3000)/1000,200,110,0,0,title,now+3000,5,3000);
     auto newer=record("new-producer-poll",o,now+3000);
     check("returned packet mutation cannot corrupt future output",fpsIs(newer,200)&&newer["fpsSource"]=="hwinfo-presented"&&newer["game"]==title&&newer["fps1ObservedAt"]==now+3000);
-    check("new producer poll gives a new genuine proof",newer["fpsObservedAt"]==now+3000&&newer["fps1ValidUntil"]==now+8000);
+    check("new producer poll gives a new genuine proof",newer["fpsObservedAt"]==now+3000&&newer["fps1ValidUntil"]==nextExpiry);
     o.hardware((now+2000)/1000,999,999,99,99,"old",now+4000,1,3000);
     check("older producer poll cannot replace current values",fpsIs(record("older-poll-rejected",o,now+4000),200));
     for(const auto fps:{-1.0,std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::infinity(),1000001.0}){
@@ -62,22 +79,30 @@ int main(int argc,char** argv){
     }
     o.hardware(0,999,999,99,99,"zero-poll",now+4000,1,3000);
     check("zero producer timestamp cannot overwrite a valid packet",fpsIs(record("zero-poll-rejected",o,now+4000),200));
-    check("hardware packet expires at its original deadline",record("expired",o,now+8000).is_null());
-    o.observeRtss({true,8.3,120,now+8000});
-    auto fallback=record("rescue",o,now+8001);
+    check("hardware packet expires at its original deadline",record("expired",o,nextExpiry).is_null());
+    o.observeRtss({true,8.3,120,nextExpiry});
+    auto fallback=record("rescue",o,nextExpiry+1);
     check("expired hardware can still use genuine RTSS rescue",fpsIs(fallback,120)&&fallback["fpsSource"]=="rtss");
-    check("rescue cannot freshen old LOW",fallback["fps1"]==-1&&fallback["fps1ValidUntil"]==now+8000);
+    check("rescue cannot freshen old LOW",fallback["fps1"]==-1&&fallback["fps1ValidUntil"]==nextExpiry);
     o.hardware((now+9000)/1000,240,150,75,33,title,now+9000,4.2,3000);
     auto recover=record("recovery",o,now+9000);
     check("hardware resumes primary ownership after rescue",fpsIs(recover,240)&&recover["fpsSource"]=="hwinfo-presented"&&!o.needsRtssRescue(now+9000));
     o.hardware((now+10000)/1000,0,-1,-1,-1,"",now+10000,0,3000);
     auto zero=record("zero",o,now+10000);
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+    check("transient zero retains old FPS but withdraws independently invalid metrics",fpsIs(zero,240)&&zero["fpsSource"]=="hwinfo-presented"&&zero["fpsValidUntil"]==now+9000+threeSecondLifetime&&zero["game"]==""&&zero["gpu"].is_null());
+#else
     check("real zero hardware FPS still permits genuine RTSS fallback",fpsIs(zero,120)&&zero["fpsSource"]=="rtss"&&zero["game"]==""&&zero["gpu"].is_null());
+#endif
     Output isolatedZero;isolatedZero.bind(2077,99,now-10000);
     isolatedZero.hardware(now/1000,180,101,70,30,title,now,5.5,3000);
     isolatedZero.hardware((now+1000)/1000,0,-1,-1,-1,"",now+1000,0,3000);
     auto noRtssZero=record("zero-without-rtss",isolatedZero,now+1000);
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+    check("zero without RTSS retains one genuine curve point only to original expiry",fpsIs(noRtssZero,180)&&noRtssZero["frameTimes"].size()==1&&isolatedZero.packet(now+threeSecondLifetime).is_null());
+#else
     check("zero without RTSS retains zero and clears the hardware curve",fpsIs(noRtssZero,0)&&!noRtssZero.contains("frameTimes"));
+#endif
     o.bind(2077,100,now+11000);
     check("same PID with new creation identity immediately clears old proof",record("pid-reuse",o,now+11000).is_null());
     o.hardware((now+12000)/1000,180,-1,50,30,title,now+12000,5.5,3000);
@@ -130,7 +155,7 @@ int main(int argc,char** argv){
     expired.hardware(now/1000,180,101,70,30,title,now,5.5,3000);
     allocations=allocatedBytes=0;bool allExpired=true;
     for(std::uint64_t i=0;i<300;++i){
-        const auto at=now+5000+i*1000;
+        const auto at=now+threeSecondLifetime+i*1000;
         tracking=true;auto absent=expired.packet(at);tracking=false;
         allExpired=allExpired&&absent.is_null();
         record("expired-without-source",expired,at);

@@ -2,6 +2,11 @@
 #include <cstdint>
 #include <limits>
 namespace ymcc::staticwake {
+// Only original wake times and the closed-intent fence can cover a 506.
+inline constexpr bool kernelEntryCancelsDelay(std::uint64_t entry,std::uint64_t originalButtonWake,
+                                               std::uint64_t committedOriginalWake,std::uint64_t closedIntent) noexcept {
+    return entry>originalButtonWake && entry>committedOriginalWake && entry>closedIntent;
+}
 // Discovery collection/observation only: admit one read unit every 16 ms.
 // Commit from the actual admission time, never accumulate catch-up credits.
 // One wait covers the remaining gap; recheck cancellation before every read.

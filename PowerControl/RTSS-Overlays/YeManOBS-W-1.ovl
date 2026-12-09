@@ -19,20 +19,20 @@ Layers=74
 Name=FPS
 Units=FPS
 Format=
-Formula=max("Framerate", "FPS2")
-Provider=HwInfo
-SensorInst=0
-ReadingType=8
-ReadingName=Framerate (Presented)
-[Source1]
-Name=FPS2
-Units=FPS
-Format=
 Formula=
 Provider=HwInfo
 SensorInst=0
 ReadingType=8
 ReadingName=Framerate Presented (avg)
+[Source1]
+Name=HWFrameTime
+Units=ms
+Format=
+Formula=
+Provider=HwInfo
+SensorInst=0
+ReadingType=8
+ReadingName=Frame Time Presented (avg)
 [Source2]
 Name=FPS Low
 Units=FPS
@@ -687,7 +687,7 @@ Size=200
 BgndColor=28000000
 [Layer1]
 Name=MS
-Text=<G=Frametime,40,8,0,1,80,0>
+Text=<G=HWFrameTime,40,8,0,1,80,0>
 PositionSticky=1
 ExtentX=-95
 ExtentY=-3

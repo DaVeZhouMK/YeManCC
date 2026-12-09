@@ -3,5 +3,5 @@
   "protocol": 2,
   "component": "YeManBatteryHost",
   "implementation": "in-process-60s-msi-cg3em-ap-v1",
-  "sourceId": "04a222fec85e6eaffad20eceae5c0dfa3a1d9a4ee60112579a1d0b1089fff119"
+  "sourceId": "165fcc112bc7315d034849603f3bce6470c73b36d7badc56527ce7d069a031d4"
 }

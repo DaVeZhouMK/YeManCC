@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -37,16 +38,18 @@ static bool gameOverlayMainPresented(HWND h){return IsWindowVisible(h)&&!IsIconi
 static HWND ownedCarrier=nullptr;
 static struct {bool active()const{return ownedCarrier&&IsWindowVisible(ownedCarrier);}} g_gameOverlay;
 static unsigned carrierStops=0;
-static void focusClearSession(){
+static void gameOverlayStop(const char*){
     if(g_gameOverlay.active()){++carrierStops;ShowWindow(ownedCarrier,SW_HIDE);}
 }
+static void focusClearSession(){gameOverlayStop("focus-session-cleared");}
 static std::string windowReceipt;
 static void appendNativeLifecycleLog(const char*,const json& row){windowReceipt=row.value("gameWindow","");}
 static unsigned focusCalls=0;
 static bool testBoundedRestore=false;
 static bool focusWhileMainMinimized=false;
 static void focusQueueResumedGame(DWORD pid,ULONGLONG birth,const ymcc::sleeppower::SharedPowerV1&,
-    UINT,std::optional<std::uint64_t>,std::uint64_t epoch){
+    UINT,std::optional<std::uint64_t>,std::uint64_t epoch,std::shared_ptr<const std::function<bool()>> admission){
+    if(!admission||!(*admission)()) return;
     ++focusCalls;
     focusWhileMainMinimized=IsIconic(g_hwnd)&&g_quickGamePresentation==epoch;
     GameProcessControl::Handle process;
@@ -76,6 +79,12 @@ static void sgQueueQuickPauseLanding(const QuickGameHandoff&) noexcept {
 #include "quick_game_handoff_extracted.h"
 #undef SetTimer
 #undef PostMessageW
+static void queueQuickFixture(const json& args,const json& result,bool resume){
+    ymcc::sleeppower::SharedPowerV1 power{};
+    if(captureSharedPowerLifecycle(power))
+        sgQueueQuickGameHandoff(args,result,resume,power,
+            std::make_shared<const std::function<bool()>>([power]{return sharedPowerLifecycleCurrent(power);}));
+}
 
 static bool testQuickPauseLandingPolicy() {
     using ymcc::QuickPauseLanding;
@@ -213,7 +222,7 @@ int wmain(int argc,wchar_t** argv) {
         ok=ok&&(!floating||(g_gameOverlay.active()&&IsIconic(g_hwnd)));
         json args{{"pid",ownedPid},{"birth",birthOf(pi.hProcess)},{"_nativeQuickGamePresentation",1},{"_nativeManualResumePower",1}};
         if(g_hwnd&&!forceOnly){
-            sgQueueQuickGameHandoff(args,{{"paused",false}},false);
+            queueQuickFixture(args,{{"paused",false}},false);
             pump();
             const bool failureStayedOpen=!IsIconic(target)&&!g_quickGameMinimizeThread&&!pauseLandingRequests&&
                 (floating?g_gameOverlay.active():gameOverlayMainPresented(g_hwnd));
@@ -230,7 +239,7 @@ int wmain(int argc,wchar_t** argv) {
         if(frozen&&forceOnly)force=std::thread([&]{previousVisible=ShowWindow(target,SW_FORCEMINIMIZE);completed=true;});
         if(frozen&&!forceOnly){
             g_manualPausedPid=ownedPid;
-            sgQueueQuickGameHandoff(args,{{"paused",true}},false);
+            queueQuickFixture(args,{{"paused",true}},false);
             if(retiredCarrier){
                 focusClearSession();
                 ok=ok&&!g_gameOverlay.active()&&IsIconic(g_hwnd)&&!IsIconic(target);
@@ -254,12 +263,12 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<(keptPaused?"PASS ":"FAIL ")<<"owner can reopen in foreground while frozen game stays minimized\n";
             ok=ok&&keptPaused;
             ++g_quickGamePresentation;
-            sgQueueQuickGameHandoff(args,{{"paused",true}},false); // old presentation must not hide the newly reopened owner
+            queueQuickFixture(args,{{"paused",true}},false); // old presentation must not hide the newly reopened owner
             pump();
             ok=ok&&gameOverlayMainPresented(g_hwnd)&&IsIconic(target);
             args["_nativeQuickGamePresentation"]=g_quickGamePresentation.load();
             args["pids"]={{"pid",ownedPid},{"birth",birthOf(pi.hProcess)}};
-            sgQueueQuickGameHandoff(args,{{"resumed",0},{"failedPids",json::array({ownedPid})}},true);
+            queueQuickFixture(args,{{"resumed",0},{"failedPids",json::array({ownedPid})}},true);
             pump();
             const bool failureStayedOpen=gameOverlayMainPresented(g_hwnd)&&IsIconic(target)&&!focusCalls;
             std::cout<<(failureStayedOpen?"PASS ":"FAIL ")<<"failed resume leaves the reopened owner visible and the game minimized\n";
@@ -283,7 +292,7 @@ int wmain(int argc,wchar_t** argv) {
                 ok=ok&&g_gameOverlay.active()&&IsIconic(g_hwnd)&&IsIconic(target);
             }
             g_manualPausedPid=0;
-            sgQueueQuickGameHandoff(args,{{"resumed",1}},true);
+            queueQuickFixture(args,{{"resumed",1}},true);
             if(retiredResumeCarrier){
                 focusClearSession();
                 ok=ok&&!g_gameOverlay.active()&&IsIconic(g_hwnd)&&IsIconic(target)&&!focusCalls;

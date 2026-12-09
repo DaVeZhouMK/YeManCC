@@ -42,7 +42,7 @@ import {
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { fs, shell, dialog, display, registry, type DisplayMode, type DisplayTopology } from '@/bridge/api';
 import { captureTaskBatchPower, executePowerScoped, launchSteamAddon } from '@/bridge/yeman';
-import { readSettingsSection, saveQuickAppList, QuickAppListChanged, getSettingsRecoveryState } from '@/bridge/settingsRepository';
+import { readSettingsSection, saveQuickAppList, captureQuickAppListPower, type QuickAppListPower, QuickAppListChanged, getSettingsRecoveryState } from '@/bridge/settingsRepository';
 import {
   folder,
   baseUrl,
@@ -64,8 +64,12 @@ import {
   muted,
   setVolume,
   persistVolume,
+  captureMusicWritePower,
+  type MusicWritePermit,
   toggleMute,
 } from '@/bridge/music';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { isNativeRuntime } from '@/bridge/ipc';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { getOptiDialogPlacement } from '@/components/optiDialogLayout';
 import Dropdown from '@/components/Dropdown.vue';
@@ -133,10 +137,14 @@ function backendLabel(value: OptiBackend | null | undefined): string {
 
 // 打开前尝试同步暂存登记；不关闭客户端或游戏进程。
 async function onOpenOptiConsole() {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   errMsg.value = '';
   statusMsg.value = '';
   try {
-    if (!(await optiConsoleInstalled())) {
+    const installed = await optiConsoleInstalled();
+    if (!permit.current()) return;
+    if (!installed) {
       const goDownload = await showFsrConfirm(
         '未找到 OPT 客户端',
         `未检测到 ${OPTISCALER_CLIENT_EXE}。\n请前往 GitHub 下载 OptiscalerClient，并把文件复制到 ${OPTISCALER_CLIENT_DIR}\\ 后重试。`,
@@ -145,16 +153,17 @@ async function onOpenOptiConsole() {
         true,
       );
       if (goDownload) {
-        await shell.open(OPTISCALER_CLIENT_URL).catch((e) => {
-          errMsg.value = '打开下载页失败：' + (e as Error).message;
-        });
+        if (await shell.open(OPTISCALER_CLIENT_URL, permit) !== true && permit.current())
+          errMsg.value = '无法打开下载页。';
       }
       return;
     }
     statusMsg.value = '正在低速补齐游戏库，完成后打开 OPT 客户端…';
     const notice = await openOptiConsole();
+    if (!permit.current()) return;
     statusMsg.value = `已打开 OPT 客户端。${notice ? `\n${notice}` : ''}`;
   } catch (e) {
+    if (!permit.current()) return;
     statusMsg.value = '';
     errMsg.value = 'OPT 客户端打开失败：' + (e as Error).message;
   } finally {
@@ -445,71 +454,137 @@ const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; det
   { value: 'extend', label: '扩展', detail: '扩展桌面到两个屏幕' },
 ];
 
-async function readScale() {
+let displayEpoch = 0;
+const displayPowerKey = ref<string>();
+let stopDisplayPower: (() => void) | undefined;
+const displayPageReady = () => quickPageActive && (!isNativeRuntime || displayPowerKey.value !== undefined);
+const displayPageCurrent = (epoch: number) => displayPageReady() && epoch === displayEpoch;
+
+function createPageRefreshLane(busy: { value: boolean }, refresh: () => Promise<void>) {
+  let busyEpoch: number | undefined;
+  let pendingRefreshEpoch: number | undefined;
+  return {
+    begin(epoch: number) {
+      busyEpoch = epoch;
+      busy.value = true;
+    },
+    finish() {
+      const refreshEpoch = pendingRefreshEpoch;
+      pendingRefreshEpoch = undefined;
+      busyEpoch = undefined;
+      busy.value = false;
+      if (refreshEpoch !== undefined && displayPageCurrent(refreshEpoch)) void refresh();
+    },
+    activate() {
+      // Keep one read for the latest entry. Never overlap or replay a write.
+      if (!displayPageReady()) return;
+      if (!busy.value) void refresh();
+      else if (busyEpoch !== displayEpoch) pendingRefreshEpoch = displayEpoch;
+    },
+  };
+}
+const scaleLane = createPageRefreshLane(scaleBusy, refreshScale);
+const displayLane = createPageRefreshLane(displayBusy, refreshDisplayModes);
+
+function startDisplayPower() {
+  if (!isNativeRuntime) { displayLane.activate(); scaleLane.activate(); return; }
+  if (stopDisplayPower) return;
+  stopDisplayPower = onSharedPowerLifecycle(power => {
+    const key = power.known === true && !power.scopeReadbackPending && power.publicationRevision !== undefined
+      ? sharedPowerOperationKey(power) : undefined;
+    const next = key === undefined ? undefined : `${key}:${power.publicationRevision}`;
+    if (next === displayPowerKey.value) return;
+    displayPowerKey.value = next;
+    ++displayEpoch;
+    displayModesRead = undefined;
+    displayTopology.value = null; // The previous request is not current topology readback.
+    displayLane.activate();
+    scaleLane.activate();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
+}
+
+function retireDisplayPower() {
+  ++displayEpoch;
+  displayPowerKey.value = undefined;
+  stopDisplayPower?.();
+  stopDisplayPower = undefined;
+}
+
+async function readScale(epoch: number) {
+  if (!displayPageCurrent(epoch)) return;
   try {
     const v = await registry.read('HKCU', 'Control Panel\\Desktop', 'LogPixels');
+    if (!displayPageCurrent(epoch)) return;
     const raw = Number(v) || 96;
     scalePct.value = scaleOptions.reduce((best, option) =>
       Math.abs(option.value * 96 / 100 - raw) < Math.abs(best * 96 / 100 - raw) ? option.value : best,
     100);
   } catch {
-    scalePct.value = 100;
+    if (displayPageCurrent(epoch)) scalePct.value = 100;
   }
 }
 
 async function refreshScale() {
-  if (scaleBusy.value) return;
-  scaleBusy.value = true;
-  try { await readScale(); }
-  finally { scaleBusy.value = false; }
+  if (scaleBusy.value || !displayPageReady()) return;
+  const epoch = displayEpoch;
+  scaleLane.begin(epoch);
+  try { await readScale(epoch); }
+  finally { scaleLane.finish(); }
 }
 
 async function applyScale(value: string | number, accepted: () => void) {
   const pct = Number(value);
-  if (scaleBusy.value || pct === scalePct.value || !scaleOptions.some((option) => option.value === pct)) return;
-  const epoch = quickPageEpoch;
+  if (!displayPageReady() || scaleBusy.value || pct === scalePct.value || !scaleOptions.some((option) => option.value === pct)) return;
+  const epoch = displayEpoch;
   let saved = false;
-  scaleBusy.value = true;
+  scaleLane.begin(epoch);
   errMsg.value = '';
   statusMsg.value = '';
   try {
     if (!await display.setScale(pct)) throw new Error('注册表写入未确认');
+    if (!displayPageCurrent(epoch)) return;
     scalePct.value = pct;
     saved = true;
     statusMsg.value = `Windows缩放已设置为 ${pct}%，注销或重启后完全生效`;
   } catch (e) {
-    errMsg.value = 'Windows缩放设置失败：' + (e as Error).message;
-    await readScale();
+    if (displayPageCurrent(epoch)) {
+      errMsg.value = 'Windows缩放设置失败：' + (e as Error).message;
+      await readScale(epoch);
+    }
   } finally {
-    scaleBusy.value = false;
+    scaleLane.finish();
   }
   if (saved) {
     await nextTick();
-    if (quickPageActive && epoch === quickPageEpoch && !scaleBusy.value && scalePct.value === pct) accepted();
+    if (displayPageCurrent(epoch) && !scaleBusy.value && scalePct.value === pct) accepted();
   }
 }
 
-async function readDisplayModes() {
+let displayModesRead: { powerCurrent: () => boolean; powerPublicationRevision: number } | undefined;
+async function readDisplayModes(epoch = displayEpoch) {
+  if (!displayPageCurrent(epoch)) return false;
   try {
     const r = await display.getModes();
+    if (!displayPageCurrent(epoch) || !r.powerCurrent()) return false;
+    displayModesRead = r;
     displayModes.value = Array.isArray(r.modes) ? r.modes : [];
     displayCurrent.value = r.current || '';
     return r.known === true && !!currentDisplayMode.value;
   } catch (e) {
-    errMsg.value = '读取当前显示器分辨率失败：' + (e as Error).message;
+    if (displayPageCurrent(epoch)) errMsg.value = '读取当前显示器分辨率失败：' + (e as Error).message;
     return false;
   }
 }
 
 async function refreshDisplayModes(event?: MouseEvent) {
-  if (displayBusy.value) return;
+  if (displayBusy.value || !displayPageReady()) return;
   const confirm = event && captureKeyFeedbackAction(event);
-  const epoch = quickPageEpoch;
-  displayBusy.value = true;
+  const epoch = displayEpoch;
+  displayLane.begin(epoch);
   try {
-    if (await readDisplayModes() && quickPageActive && epoch === quickPageEpoch) confirm?.();
+    if (await readDisplayModes(epoch) && displayPageCurrent(epoch) && displayModesRead?.powerCurrent()) confirm?.();
   } finally {
-    displayBusy.value = false;
+    displayLane.finish();
   }
 }
 
@@ -532,35 +607,41 @@ async function rescanMusic(event: MouseEvent) {
 }
 
 async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[], accepted: () => void) {
-  if (!selected || displayBusy.value) return;
+  if (!selected || displayBusy.value || !displayPageReady()) return;
+  const observed = displayModesRead;
+  if (!observed?.powerCurrent()) { errMsg.value = '显示档位已过期，请刷新后再切换'; return; }
   const current = currentDisplayMode.value;
   if (!current || selected.orientation !== current.orientation) {
     errMsg.value = '当前屏幕方向未确认或已变化';
     return;
   }
   if (selected.id === current.id) return;
-  const epoch = quickPageEpoch;
+  const epoch = displayEpoch;
   let saved = false;
-  displayBusy.value = true;
+  displayLane.begin(epoch);
   errMsg.value = '';
   try {
     statusMsg.value = '';
-    const applied = await display.setMode(selected, { fields, keepResolution: !fields.includes('resolution') });
+    const applied = await display.setMode(selected, { fields, keepResolution: !fields.includes('resolution'),
+      modesPublicationRevision: observed.powerPublicationRevision });
     if (applied.ok !== true || applied.id !== selected.id || applied.width !== selected.width || applied.height !== selected.height || applied.refresh !== selected.refresh || applied.orientation !== selected.orientation)
       throw new Error('当前显示器实际回读尚未确认');
+    if (!displayPageCurrent(epoch) || !observed.powerCurrent()) return;
     displayCurrent.value = applied.id;
     statusMsg.value = `已切换当前显示器：${applied.width} × ${applied.height} · ${applied.refresh}Hz`;
     if (applied.preferenceSaved !== true) errMsg.value = applied.preferenceReason || '显示模式已生效，但开机全局偏好未保存';
     saved = applied.changed === true && applied.preferenceSaved === true;
   } catch (e) {
-    errMsg.value = '分辨率切换失败：' + (e as Error).message;
-    await readDisplayModes();
+    if (displayPageCurrent(epoch) && observed.powerCurrent()) {
+      errMsg.value = '分辨率切换失败：' + (e as Error).message;
+      if (observed.powerCurrent()) await readDisplayModes(epoch);
+    }
   } finally {
-    displayBusy.value = false;
+    displayLane.finish();
   }
   if (saved) {
     await nextTick();
-    if (quickPageActive && epoch === quickPageEpoch && !displayBusy.value && displayCurrent.value === selected.id) accepted();
+    if (displayPageCurrent(epoch) && !displayBusy.value && observed.powerCurrent() && displayCurrent.value === selected.id) accepted();
   }
 }
 
@@ -575,26 +656,27 @@ function applyDisplayRefresh(value: string | number, accepted: () => void) {
 }
 
 async function applyDisplayTopology(topology: DisplayTopology, event: MouseEvent) {
-  if (displayBusy.value) return;
-  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
+  if (displayBusy.value || !displayPageReady()) return;
+  const epoch = displayEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
   const changed = displayTopology.value !== topology;
-  displayBusy.value = true;
+  displayLane.begin(epoch);
   errMsg.value = '';
   statusMsg.value = '';
   try {
     if (await display.setTopology(topology) !== true) throw new Error('系统未确认接收切换请求');
+    if (!displayPageCurrent(epoch)) return;
     displayTopology.value = topology;
     const label = displayTopologyOptions.find((o) => o.value === topology)?.label || topology;
     statusMsg.value = `已请求切换显示器模式：${label}`;
   } catch (e) {
-    errMsg.value = '显示器切换失败：' + (e as Error).message;
+    if (displayPageCurrent(epoch)) errMsg.value = '显示器切换失败：' + (e as Error).message;
     return;
   } finally {
-    displayBusy.value = false;
+    displayLane.finish();
   }
   if (!changed || !origin) return;
   await nextTick();
-  if (!quickPageActive || epoch !== quickPageEpoch || displayBusy.value || displayTopology.value !== topology ||
+  if (!displayPageCurrent(epoch) || displayBusy.value || displayTopology.value !== topology ||
       !target.isConnected || !isControlAvailable(target)) return;
   const modal = topGamepadModal(document);
   if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
@@ -974,16 +1056,17 @@ async function retryLaunchApps(event: MouseEvent) {
   confirmLaunchAction(epoch, origin);
 }
 
-async function saveLaunchApps(next: LaunchApp[], isCurrent?: () => boolean): Promise<boolean | null> {
+async function saveLaunchApps(next: LaunchApp[], power: QuickAppListPower, isCurrent?: () => boolean): Promise<boolean | null> {
   try {
     // Own a JSON snapshot; neither live Vue proxies nor later edits may enter
     // the durable settings cache. Update the page only after native write ACK.
     const snapshot = JSON.parse(JSON.stringify(next)) as LaunchApp[];
-    if (!await saveQuickAppList(launchAppsBaseline, snapshot, isCurrent)) return null;
+    if (!await saveQuickAppList(launchAppsBaseline, snapshot, power, isCurrent) || !power.current() || (isCurrent && !isCurrent())) return null;
     launchAppsBaseline = snapshot;
     launchApps.value = snapshot;
     return true;
   } catch (e) {
+    if (!power.current() || (isCurrent && !isCurrent())) return null;
     if (e instanceof QuickAppListChanged) launchAppsReady.value = false;
     statusMsg.value = '';
     errMsg.value = '保存自定义应用失败，修改未保存：' + (e as Error).message;
@@ -996,6 +1079,8 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
   if (!quickPageActive || launchBusy.value || !launchAppsReady.value || fsrDialogOpen.value || optiPickerOpen.value ||
       !(trigger instanceof HTMLElement) || !isControlAvailable(trigger) || !gamepadTargetInCurrentLayer(trigger)) return;
   const epoch = quickPageEpoch;
+  const power = captureQuickAppListPower();
+  if (!power) return;
   await openFsrDialog({
     kind: 'confirm',
     title: '确认恢复默认应用',
@@ -1007,13 +1092,13 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
     trigger,
     feedbackOrigin: captureKeyFeedbackPopupActivation(event),
     async accept(origin, panel) {
-      if (launchBusy.value || !launchAppsReady.value) return false;
+      if (launchBusy.value || !launchAppsReady.value || !power.current()) return false;
       launchBusy.value = true;
       errMsg.value = '';
       statusMsg.value = '';
       try {
         const defaults = DEFAULT_LAUNCH_APPS.map((app) => ({ ...app }));
-        const saved = await saveLaunchApps(defaults);
+        const saved = await saveLaunchApps(defaults, power, () => quickPageActive && quickPageEpoch === epoch && fsrPanelEl.value === panel && ownsFsrDialog());
         if (saved === false) return false;
         if (saved) {
           statusMsg.value = '已恢复默认应用（5 个）';
@@ -1036,7 +1121,9 @@ async function addLaunchApp(event: MouseEvent) {
   const section = launchSection.value;
   if (launchBusy.value || !(trigger instanceof HTMLElement) || !section) return;
   const epoch = quickPageEpoch;
-  const stillOwnsPicker = () => quickPageActive && epoch === quickPageEpoch && launchAppsReady.value &&
+  const power = captureQuickAppListPower();
+  if (!power) return;
+  const stillOwnsPicker = () => power.current() && quickPageActive && epoch === quickPageEpoch && launchAppsReady.value &&
     launchSection.value === section && section.contains(trigger) && isControlAvailable(section) &&
     !fsrDialogOpen.value && !optiPickerOpen.value && !menuOpen.value && gamepadTargetInCurrentLayer(trigger);
   if (!isControlAvailable(trigger) || !stillOwnsPicker()) return;
@@ -1059,7 +1146,7 @@ async function addLaunchApp(event: MouseEvent) {
       errMsg.value = '该应用已在列表中。';
       return;
     }
-    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], stillOwnsPicker)) {
+    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], power, stillOwnsPicker)) {
       statusMsg.value = `已添加：${name}`;
       if (stillOwnsPicker()) sendKeyFeedback('DefaultOk', trigger, origin);
     }
@@ -1194,11 +1281,13 @@ async function launchApp(index: number, event: MouseEvent) {
 async function renameApp(index: number, event: MouseEvent) {
   if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  const power = captureQuickAppListPower();
+  if (!power) return;
   closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   const input = window.prompt('自定义显示名称（留空则使用原文件名）', app.name);
-  if (input === null) return;
+  if (input === null || !power.current() || !quickPageActive || epoch !== quickPageEpoch) return;
   const name = input.trim() || basename(app.path);
   if (name === app.name) return;
   launchBusy.value = true;
@@ -1206,7 +1295,7 @@ async function renameApp(index: number, event: MouseEvent) {
   statusMsg.value = '';
   try {
     const next = launchApps.value.map((item, i) => i === index ? { ...item, name } : item);
-    if (await saveLaunchApps(next)) {
+    if (await saveLaunchApps(next, power, () => quickPageActive && epoch === quickPageEpoch)) {
       statusMsg.value = `已重命名：${name}`;
       confirmLaunchAction(epoch, origin);
     }
@@ -1218,6 +1307,8 @@ async function renameApp(index: number, event: MouseEvent) {
 async function deleteApp(index: number, event: MouseEvent) {
   if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  const power = captureQuickAppListPower();
+  if (!power) return;
   closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
@@ -1226,7 +1317,7 @@ async function deleteApp(index: number, event: MouseEvent) {
   statusMsg.value = '';
   try {
     const next = launchApps.value.filter((_, i) => i !== index);
-    if (await saveLaunchApps(next)) {
+    if (await saveLaunchApps(next, power, () => quickPageActive && epoch === quickPageEpoch)) {
       statusMsg.value = `已删除：${app.name}`;
       confirmLaunchAction(epoch, origin);
     }
@@ -1264,33 +1355,38 @@ function onMusicMute(event: MouseEvent) {
 }
 
 const musicVolumeSaving = ref(false);
-let musicVolumeStart: number | undefined;
+let musicVolumeDraft: { start: number; power: MusicWritePermit; stop: () => void } | undefined;
 function beginMusicVolume() {
-  if (quickPageActive && !musicVolumeSaving.value && musicVolumeStart === undefined) musicVolumeStart = volume.value;
+  if (!quickPageActive || musicVolumeSaving.value || musicVolumeDraft) return;
+  const power = captureMusicWritePower();
+  if (!power) return;
+  const draft = { start: volume.value, power, stop: () => {} };
+  musicVolumeDraft = draft;
+  draft.stop = onSharedPowerLifecycle(() => {
+    if (musicVolumeDraft === draft && !power.current()) cancelMusicVolume();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  if (musicVolumeDraft !== draft) draft.stop();
 }
 function previewMusicVolume(value: number) {
-  if (musicVolumeStart !== undefined) setVolume(value / 100, false);
+  if (musicVolumeDraft?.power.current()) setVolume(value / 100, false);
 }
 function cancelMusicVolume() {
-  const start = musicVolumeStart;
-  musicVolumeStart = undefined;
-  if (start !== undefined) setVolume(start, false);
+  const draft = musicVolumeDraft;
+  musicVolumeDraft = undefined;
+  if (draft) { draft.stop(); setVolume(draft.start, false); }
 }
 async function commitMusicVolume(value: number) {
-  const start = musicVolumeStart;
-  if (start === undefined) return;
-  musicVolumeStart = undefined;
-  if (!quickPageActive || value === Math.round(start * 100)) {
-    setVolume(start, false);
-    return;
-  }
+  const draft = musicVolumeDraft;
+  if (!draft) return;
+  cancelMusicVolume();
+  if (!quickPageActive || !draft.power.current() || value === Math.round(draft.start * 100)) return;
   const muteRevision = musicMuteRevision;
   const epoch = quickPageEpoch;
   musicVolumeSaving.value = true;
   try {
-    setVolume(value / 100, false);
-    if (!await persistVolume()) setVolume(start, false);
-    else if (quickPageActive && epoch === quickPageEpoch && muteRevision === musicMuteRevision) setVolume(value / 100);
+    if (await persistVolume(value / 100, draft.power) && draft.power.current()) {
+      setVolume(value / 100, quickPageActive && epoch === quickPageEpoch && muteRevision === musicMuteRevision);
+    }
   } finally {
     musicVolumeSaving.value = false;
   }
@@ -1300,16 +1396,14 @@ onMounted(async () => {
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener('resize', resizeOptiDialogs);
   document.addEventListener('pointerdown', onFsrDialogPointer);
+  startDisplayPower();
   await loadLaunchApps();
-  await refreshDisplayModes();
-  await refreshScale();
 });
 
 // KeepAlive：每次进入本页订阅全局游戏状态（立即检测 + 3 秒轮询），退出游戏自动更新
 onActivated(() => {
   quickPageActive = true;
-  void refreshDisplayModes();
-  void refreshScale();
+  startDisplayPower();
   if (!unsubGame) {
     unsubGame = subscribeGameStatus(applyGameStatus);
   }
@@ -1318,6 +1412,7 @@ onActivated(() => {
 onDeactivated(() => {
   quickPageActive = false;
   ++quickPageEpoch;
+  retireDisplayPower();
   cancelMusicVolume();
   // 离开本页退订，停止轮询（避免后台空转 PowerShell）
   if (unsubGame) {
@@ -1332,6 +1427,7 @@ onDeactivated(() => {
 onUnmounted(() => {
   quickPageActive = false;
   ++quickPageEpoch;
+  retireDisplayPower();
   cancelMusicVolume();
   if (unsubGame) {
     unsubGame();
@@ -1433,20 +1529,20 @@ onUnmounted(() => {
       <section class="card display-block">
         <div class="sub-head">
           <span class="sub-title"><InlineIcon name="fullscreen" /> 屏幕分辨率调节</span>
-          <button class="add-app-btn" :disabled="displayBusy" data-key-feedback-own-cue @click="refreshDisplayModes">刷新</button>
+          <button class="add-app-btn" :disabled="displayBusy || !displayPageReady()" data-key-feedback-own-cue @click="refreshDisplayModes">刷新</button>
         </div>
         <div class="display-row">
           <div class="display-control display-control-resolution">
             <span class="display-control-label">分辨率</span>
-            <Dropdown :model-value="displayResolution" :options="displayResolutionOptions" :disabled="displayBusy || displayResolutionOptions.length === 0" color="accent" aria-label="当前显示器分辨率" :commit="applyDisplayResolution" />
+            <Dropdown :model-value="displayResolution" :options="displayResolutionOptions" :disabled="displayBusy || !displayPageReady() || displayResolutionOptions.length === 0" color="accent" aria-label="当前显示器分辨率" :commit="applyDisplayResolution" />
           </div>
           <div class="display-control display-control-refresh">
             <span class="display-control-label">刷新率 (hz)</span>
-            <Dropdown :model-value="displayRefresh" :options="displayRefreshOptions" :disabled="displayBusy || displayRefreshOptions.length === 0" color="accent" aria-label="当前显示器刷新率" :commit="applyDisplayRefresh" />
+            <Dropdown :model-value="displayRefresh" :options="displayRefreshOptions" :disabled="displayBusy || !displayPageReady() || displayRefreshOptions.length === 0" color="accent" aria-label="当前显示器刷新率" :commit="applyDisplayRefresh" />
           </div>
           <div class="display-control display-control-scale">
             <span class="display-control-label">缩放和布局</span>
-            <Dropdown :model-value="scalePct" :options="scaleOptions" :disabled="scaleBusy" color="accent" aria-label="Windows缩放和布局" :commit="applyScale" />
+            <Dropdown :model-value="scalePct" :options="scaleOptions" :disabled="scaleBusy || !displayPageReady()" color="accent" aria-label="Windows缩放和布局" :commit="applyScale" />
           </div>
         </div>
         <span class="quick-sub display-tip">只调整本程序所在显示器，支持横屏/竖屏模式</span>
@@ -1457,7 +1553,7 @@ onUnmounted(() => {
           <span class="sub-title"><InlineIcon name="monitor" /> 多显示器切换</span>
         </div>
         <div class="topology-grid">
-          <button v-for="option in displayTopologyOptions" :key="option.value" class="topology-btn" :class="{ on: displayTopology === option.value }" :disabled="displayBusy" data-key-feedback-own-cue @click="applyDisplayTopology(option.value, $event)">
+          <button v-for="option in displayTopologyOptions" :key="option.value" class="topology-btn" :class="{ on: displayTopology === option.value }" :disabled="displayBusy || !displayPageReady()" data-key-feedback-own-cue @click="applyDisplayTopology(option.value, $event)">
             <strong>{{ option.label }}</strong><small>{{ option.detail }}</small>
           </button>
         </div>

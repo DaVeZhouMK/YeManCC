@@ -192,14 +192,14 @@ static void taskViewActionEvidenceEnd(const json&,const auto&,const char*,DWORD)
 static void fixtureRegisterTaskView(){
  __IPC_WORKER__
 }
-static auto nativeSendTaskView(ULONGLONG deadline=0,std::uint64_t evidence=0,ULONGLONG power=1,std::uint64_t token=0){
- return nativeSendTaskView(deadline,evidence,power,token,0);
+static auto nativeSendTaskView(ULONGLONG deadline=0,std::uint64_t evidence=0,ULONGLONG power=1,std::uint64_t token=0,std::uint64_t suspendSerial=0){
+ return nativeSendTaskView(deadline,evidence,power,token,suspendSerial,0);
 }
 static auto taskViewWaitForPriorFocus(ULONGLONG deadline,ULONGLONG power,std::uint64_t token){
- return taskViewWaitForPriorFocus(deadline,power,token,0);
+ return taskViewWaitForPriorFocus(deadline,power,token,0,0);
 }
-static void taskViewRememberHandover(const json& args,ULONGLONG deadline,ULONGLONG power,std::uint64_t token,std::uint64_t invocation){
- taskViewRememberHandover(args,deadline,power,token,invocation,0);
+static void taskViewRememberHandover(const json& args,ULONGLONG deadline,ULONGLONG power,std::uint64_t token,std::uint64_t invocation,std::uint64_t suspendSerial=0){
+ taskViewRememberHandover(args,deadline,power,token,invocation,suspendSerial,0);
 }
 static bool fixtureOverlayActive=false;
 static unsigned fixtureHideCalls=0,fixtureMinimizeCalls=0;

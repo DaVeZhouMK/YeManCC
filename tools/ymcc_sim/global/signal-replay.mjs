@@ -46,7 +46,7 @@ export async function replaySignals({ repoRoot, plan, domains = ['fan','input'],
     try {
       const fn=loadConsumer ? await loadConsumer(domain, spec) : (await import(pathToFileURL(sourcePath(repoRoot,spec.file)).href))[spec.exportName];
       if (typeof fn !== 'function') { result.diagnostics.push(issue('CONSUMER_EXPORT_MISSING',domain)); continue; }
-      row.result=await fn({repoRoot, events, sourceArchive:plan.sourceArchive, ...(workDir ? {workDir:path.join(workDir,domain)} : {})});
+      row.result=await fn({repoRoot, events, sourceArchive:plan.sourceArchive, ...(workDir&&domain!=='performance' ? {workDir:path.join(workDir,domain)} : {})});
       row.sourceHashAfter=snapshot(repoRoot,spec.file);
       if (row.sourceHashBefore !== row.sourceHashAfter) { row.status='FAIL'; result.diagnostics.push(issue('CONSUMER_SOURCE_CHANGED',domain)); continue; }
       const normalized = {PASS:'PASS',INCOMPLETE:'INCOMPLETE',INCOMPLETE_COVERAGE:'INCOMPLETE',BLOCKED:'BLOCKED',BLOCKED_COMPATIBILITY_DIFFERENCE:'BLOCKED',FAIL:'FAIL'}[row.result?.status];

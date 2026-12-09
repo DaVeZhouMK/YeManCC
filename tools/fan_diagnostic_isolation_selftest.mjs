@@ -6,11 +6,14 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { webcrypto, createHash } from 'node:crypto';
 import { build } from 'esbuild';
+import { bindFanFixtureTemp, checkedFanFixtureOutput } from './fixtures/fan_bridge_clock_runner.mjs';
 
 const project = path.resolve(import.meta.dirname, '..');
-const out = path.resolve(process.argv[2] ?? '../../../_scratch/fan-diagnostic-isolation');
-const diagnosticSource = process.argv[3] ? path.resolve(process.argv[3]) : path.join(project, 'src/bridge/fanDiagnostics.ts');
-fs.mkdirSync(out, { recursive: true });
+const [destination, override, ...extra] = process.argv.slice(2);
+if (extra.length) throw Error('Usage: [fresh output directory [diagnostic source override]]');
+const out = destination === undefined ? null : checkedFanFixtureOutput(destination);
+const diagnosticSource = override ? path.resolve(override) : path.join(project, 'src/bridge/fanDiagnostics.ts');
+bindFanFixtureTemp();
 const sourceFiles = ['src/bridge/fanHost.ts', 'src/bridge/ipc.ts', 'tools/fixtures/fan_no_io_host.ts'].map(p => path.join(project, p)).concat(diagnosticSource);
 const hash = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const bindings = sourceFiles.map(p => ({ path: p, sha256: hash(p) }));
@@ -331,4 +334,11 @@ await check('disabled ordinary and lazy events do no grammar work while responsi
 });
 for (const binding of bindings) assert.equal(hash(binding.path), binding.sha256, 'source changed during checks: ' + binding.path);
 const report = { ok: results.every(r => r.ok), checks: results.length, failed: results.filter(r => !r.ok).length, scope: 'actual Fan diagnostic entry points/shared IPC/public lifecycle; virtual deadlines; inert webview and Host adapters; no hardware or CPU benchmark', sourceBinding: bindings, grammarObservations, results };
-fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify({ ok: report.ok, checks: report.checks, failed: report.failed, scope: report.scope })); process.exitCode = report.ok ? 0 : 1;
+if (out) {
+  fs.mkdirSync(checkedFanFixtureOutput(destination));
+  fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(report, null, 2), { flag: 'wx' });
+} else {
+  for (const result of results) if (!result.ok) console.error(JSON.stringify(result));
+}
+console.log(JSON.stringify({ ok: report.ok, checks: report.checks, failed: report.failed, scope: report.scope }));
+process.exitCode = report.ok ? 0 : 1;

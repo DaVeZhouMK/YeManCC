@@ -4,6 +4,7 @@
 Protocol/visibility/endpoint leaves are explicit memory ports. Only private test
 children/threads/events use Windows. No Host, SDK, devices, deployment or sleep.
 Unmodified unsafe consumers are retained as failing parent gaps, never PASS.
+Omit --out to clean the run directory on exit.
 """
 from __future__ import annotations
 import sys
@@ -13,6 +14,7 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 
@@ -37,14 +39,28 @@ def block(text,pattern,*,masked=None):
     return dict(text=text[start:end],line=text.count('\n',0,start)+1,sha256=sha(text[start:end].encode()))
 def function(text,name):return block(text,r'^static[^\n;{}]*\b'+name+r'\s*\([^;{}]*\)\s*(?:noexcept\s*)?\{')
 def main():
+    sys.path.insert(0,str(ROOT/'tools'))
+    from fixtures.sleep_residency.output_scope import checked_output,fixture_temporary_directory,project_workspace
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out',type=Path,default=Path('G:/YeManCC-Work/Testing/YMCC/Evidence/VC-HostRetire23')/dt.datetime.now().strftime('%H%M%S-%f'))
+    parser.add_argument('--out',help='Retain results in a new workspace directory')
     parser.add_argument('--expected-main-sha256')
     parser.add_argument('--before-quarantine',type=Path)
     parser.add_argument('--expected-before-sha256')
     parser.add_argument('--before-start',type=Path)
     parser.add_argument('--expected-before-start-sha256')
-    args=parser.parse_args();out=args.out.resolve();need(not out.exists(),'Use a fresh evidence directory');out.mkdir(parents=True)
+    args=parser.parse_args()
+    if args.out is None:
+        with fixture_temporary_directory(ROOT,prefix='ymcc-host-retire-') as folder:
+            return run_checks(args,Path(folder),retain=False)
+    out=checked_output(parser,project_workspace(ROOT),args.out)
+    try:
+        out.mkdir(parents=True,exist_ok=False)
+    except OSError as error:
+        parser.error(f'cannot reserve fresh output directory: {error}')
+    return run_checks(args,out,retain=True)
+
+def run_checks(args,out,*,retain):
+    from fixtures.sleep_residency.output_scope import bind_output_environment
     files=[Path(__file__).resolve(),HELPER,*sorted(FIX.glob('*')),*[ROOT/'native'/n for n in ('main.cpp','input_host_process_retirement.h','virtual_controller_stop_runtime.h','virtual_controller_start_runtime.h','virtual_controller_runtime_contract.h','virtual_start_protection.h')],ROOT/'deps/json/json.hpp']
     files=[p for p in files if p.is_file()]
     need(bool(args.before_quarantine)==bool(args.expected_before_sha256),'Baseline path and approved SHA are required together')
@@ -114,7 +130,11 @@ def main():
         unquarantinedProduction=production[:startBegin]+unquarantinedStart+production[startEnd:]
         unquarantinedFixture=out/'missing-quarantine.cpp'
         unquarantinedFixture.write_bytes(template.replace('@@PRODUCTION@@',unquarantinedProduction).encode('utf-8'))
-        compiler,env=helper.compiler_environment(out)
+        scratch=out/'tmp';scratch.mkdir()
+        child_env=os.environ.copy()
+        bind_output_environment(scratch,child_env)
+        child_env['VSCMD_SKIP_SENDTELEMETRY']='1'
+        compiler,env=helper.compiler_environment(out,parent_env=child_env)
         receipt['compiler']={'path':str(compiler),'sha256':sha(compiler.read_bytes()),'vcvarsPath':str(helper.VCVARS),'vcvarsSha256':sha(helper.VCVARS.read_bytes()),'version':env.get('VCToolsVersion'),'windowsSDKVersion':env.get('WindowsSDKVersion')}
         receipt['profiles']=[]
         mutation=out/'unchecked-close-mutation';mutation.mkdir()
@@ -163,7 +183,9 @@ def main():
         receipt['parentGapsRemain']=any(p['result']['unmodifiedConsumerGaps'] for p in receipt['profiles'])
         need(receipt['localFixVerified'],'Local contract assertions failed')
     except Exception as exc:
-        receipt['error']=str(exc);save(out/'result.json',receipt);raise
-    save(out/'result.json',receipt)
-    print(json.dumps({'out':str(out),'localFixVerified':receipt['localFixVerified'],'parentStatus':receipt['parentStatus'],'parentGapsRemain':receipt['parentGapsRemain'],'profiles':[{'name':p['name'],'rows':len(p['result']['rows']),'gaps':p['result']['unmodifiedConsumerGaps']} for p in receipt['profiles']]},ensure_ascii=False))
-if __name__=='__main__':main()
+        receipt['error']=str(exc)
+        if retain:save(out/'result.json',receipt)
+        raise
+    if retain:save(out/'result.json',receipt)
+    print(json.dumps({'out':str(out) if retain else None,'localFixVerified':receipt['localFixVerified'],'parentStatus':receipt['parentStatus'],'parentGapsRemain':receipt['parentGapsRemain'],'profiles':[{'name':p['name'],'rows':len(p['result']['rows']),'gaps':p['result']['unmodifiedConsumerGaps']} for p in receipt['profiles']]},ensure_ascii=False))
+if __name__=='__main__':raise SystemExit(main())

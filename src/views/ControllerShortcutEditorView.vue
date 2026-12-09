@@ -23,6 +23,7 @@ import { useKeyboardPressFeedback } from '@/composables/useKeyboardPressFeedback
 import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vue';
 import { on as onIpc, isNativeRuntime } from '@/bridge/ipc';
 import { windowApi } from '@/bridge/api';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
@@ -167,21 +168,24 @@ watch(() => props.inputFlowVariant, () => { pendingCombination.value = null; can
 const widthOwner = `controller-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const widthSession = ref(false);
 let editorDisposed = false;
+let editorLoadRevision = 0;
 const ownsMainWindow = isNativeRuntime && !/[?&]__ymccChild=\d+/.test(window.location.hash);
 let editorWidthRequest: Promise<void> | null = null;
 function setEditorWindowWidth(): Promise<void> {
   if (!ownsMainWindow || editorDisposed) return Promise.resolve();
   if (editorWidthRequest) return editorWidthRequest;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return Promise.resolve();
   const task = (async () => {
     try {
-      const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2);
-      if (editorDisposed) {
-        if (receipt.ok) await windowApi.controllerEditorWidth(widthOwner, false);
+      const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2, permit);
+      if (editorDisposed || !permit.current()) {
+        if (receipt.ok) await windowApi.controllerEditorWidth(widthOwner, false).catch(() => undefined);
         return;
       }
       widthSession.value = receipt.ok;
       if (!receipt.ok) status.value = '当前窗口未能加宽，请检查窗口状态。';
-    } catch { if (!editorDisposed) status.value = '窗口加宽失败，仍可继续编辑。'; }
+    } catch { if (!editorDisposed && permit.current()) status.value = '窗口加宽失败，仍可继续编辑。'; }
   })();
   editorWidthRequest = task;
   void task.finally(() => { if (editorWidthRequest === task) editorWidthRequest = null; });
@@ -426,6 +430,10 @@ let desktopReleaseTimer: ReturnType<typeof window.setTimeout> | null = null;
 let recordingBlurTimer: ReturnType<typeof window.setTimeout> | null = null;
 let recordingSuppressionTimer: ReturnType<typeof window.setTimeout> | null = null;
 let recordingGeneration = 0;
+let recordingPermit: ReturnType<typeof captureSharedPowerPublicationPermit> = null;
+let recordingSession = '';
+let stopRecordingPower: (() => void) | undefined;
+const recordingAdmitted = () => !isNativeRuntime || recordingPermit?.current() === true;
 let nativeRecordingStop: Promise<void> = Promise.resolve();
 
 let stopGamepadRecording: (() => void) | null = null;
@@ -533,7 +541,7 @@ function managementKeydown(event: KeyboardEvent): void {
 }
 // Keep explicit repairs apart from normalized-value diffs, and carry them through CAS retry.
 const explicitFields = new Map<string, Set<keyof ControllerShortcutRule>>();
-function touch(): void { dirty.value = true; }
+function touch(): void { ++editorLoadRevision; dirty.value = true; }
 function updateRule(patch: Partial<ControllerShortcutRule>): void {
   const current = activeRule.value;
   if (!current) return;
@@ -819,26 +827,31 @@ function restoreNativeDefaults(event: MouseEvent): void {
   confirmFeedback(overlayEl.value, origin);
 }
 async function load(canAdopt = () => !editorDisposed, requireReady = false): Promise<boolean> {
+  const revision = ++editorLoadRevision;
+  const current = () => revision === editorLoadRevision && canAdopt();
   const preset = props.presetDraft;
   if (preset) {
     const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
-    if (!canAdopt() || props.presetDraft !== preset) return false;
+    if (!current() || props.presetDraft !== preset) return false;
     rules.value=cloneRules(preset.rules);quickAppChoices.value=(preset.apps||[]).map(app=>({value:app.path,label:app.name}));
     gamepad.value={...gamepad.value,...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(definition=>[definition.defaultKey,rules.value.some(rule=>rule.origin==='native-default'&&rule.defaultKey===definition.defaultKey&&rule.enabled)]))};
     oemKeys.value=catalog;previewFocus.reset();newDraft.value=null;creationProblem.value='';rulePage.value=0;
     selectRule(visibleRules.value.find(rule=>rule.enabled)?.id||visibleRules.value[0]?.id||'');explicitFields.clear();dirty.value=false;status.value='正在编辑 '+preset.name+' 的手柄预设，应用保存后由外层保存。';return true;
   }
-  const settings = await loadSettings(requireReady ? { requireReady: true } : undefined);
-  if (!canAdopt()) return false;
-  const currentGamepad = await summonGet().catch(() => gamepad.value);
-  if (!canAdopt()) return false;
-  const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
-  if (!canAdopt() || props.presetDraft !== preset) return false;
+  const permit = captureSharedPowerPublicationPermit();
+  const [settings, currentGamepad, catalog] = await Promise.all([
+    loadSettings(requireReady ? { requireReady: true } : undefined),
+    summonGet(permit).catch(() => null),
+    oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT),
+  ]);
+  if (!current() || props.presetDraft !== preset) return false;
+  const live = currentGamepad && (isNativeRuntime !== true || permit?.current());
+  if (!live && !hasStoredGlobalShortcuts(settings)) throw new Error('未能读取原生快捷开关，请重新读取');
   const sharedRules = globalShortcutContainer(settings);
   snapshot.value = { ...settings.input, buttonMapping: { ...settings.input.buttonMapping, rules: sharedRules } };
   const apps = settings.quickApps?.apps;
   quickAppChoices.value = Array.isArray(apps) ? apps.filter(app=>app && typeof app.path === 'string' && app.path && typeof app.name === 'string').map(app=>({value:app.path,label:app.name})) : [];
-  gamepad.value = currentGamepad;
+  if (live) gamepad.value = currentGamepad;
   oemKeys.value = catalog;
   const persisted = readControllerShortcutRules(sharedRules);
   // A current mode may own different native flags. Its applied output must not
@@ -884,6 +897,11 @@ async function apply(): Promise<boolean> {
   }
   if (validation.value.length) { status.value = validation.value[0]; return false; }
   if(props.presetDraft){emit('preset-apply',cloneRules(rules.value));dirty.value=false;status.value='手柄预设草稿已更新，请在开机模式中保存更改。';return true;}
+  const permit = captureSharedPowerPublicationPermit();
+  const powerCurrent = () => permit?.current() ?? (isNativeRuntime !== true);
+  const retired = () => { status.value = '电源状态已变化，草稿已保留；请在唤醒后重新应用。'; return false; };
+  if (!powerCurrent()) return retired();
+  const saveOptions = { globalShortcuts: true, powerPublication: permit ?? undefined };
   busy.value = true;
   try {
     const baseline = snapshot.value!;
@@ -891,13 +909,14 @@ async function apply(): Promise<boolean> {
     let savedRules = draft;
     let storageBase = baseline.buttonMapping?.rules;
     let storageRules = readControllerShortcutRules(storageBase);
-    const targetAllowed = () => !virtualTargetShortcutError(storageRules, savedRules, currentVirtualTargetPolicy());
+    const targetAllowed = () => powerCurrent() && !virtualTargetShortcutError(storageRules, savedRules, currentVirtualTargetPolicy());
     const blocked = virtualTargetShortcutError(storageRules, savedRules, currentVirtualTargetPolicy());
     if (blocked) { status.value = blocked; return false; }
     const patchFor = (entries: ControllerShortcutRule[]) => ({
       buttonMapping: { rules: { schemaVersion: 2, closure: 'UNENCLOSED', shortcutRules: preserveControllerShortcutRecords(storageBase, storageRules, entries, explicitFields) } },
     });
-    let result = await compareAndSwapInputSettings(baseline.revision, patchFor(savedRules), targetAllowed, { globalShortcuts: true });
+    let result = await compareAndSwapInputSettings(baseline.revision, patchFor(savedRules), targetAllowed, saveOptions);
+    if (result.ok === false && !powerCurrent()) return retired();
     if (result.ok === false && result.reason === 'revision-conflict') {
       const merged = mergeControllerShortcutDraft(
         readControllerShortcutRules(baseline.buttonMapping?.rules), draft,
@@ -914,7 +933,8 @@ async function apply(): Promise<boolean> {
       savedRules = merged.rules;
       storageBase = result.globalShortcutRules ?? result.value.buttonMapping?.rules;
       storageRules = readControllerShortcutRules(storageBase);
-      result = await compareAndSwapInputSettings(result.value.revision, patchFor(savedRules), targetAllowed, { globalShortcuts: true }); // one retry only
+      if (!powerCurrent()) return retired();
+      result = await compareAndSwapInputSettings(result.value.revision, patchFor(savedRules), targetAllowed, saveOptions); // one retry only
     }
     if (result.ok === false) {
       dirty.value = true;
@@ -927,21 +947,38 @@ async function apply(): Promise<boolean> {
     snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: committed } };
     rules.value = readControllerShortcutRules(committed);
     explicitFields.clear();
+    const acknowledgeRetiredCommit = () => {
+      dirty.value = false;
+      window.dispatchEvent(new CustomEvent('ipc:controller-shortcuts.updated'));
+      status.value = '规则已保存；电源状态已变化，未确认默认快捷开关同步。';
+      return false;
+    };
+    if (!powerCurrent()) return acknowledgeRetiredCommit();
     let nativeSyncFailed = false;
-    gamepad.value = await syncSummonShortcutRules(committed).catch(() => { nativeSyncFailed = true; return gamepad.value; });
+    try {
+      const applied = await syncSummonShortcutRules(committed, permit);
+      if (permit && !permit.current()) throw new Error('电源状态已变化');
+      gamepad.value = applied;
+    } catch { nativeSyncFailed = true; }
+    if (!powerCurrent()) return acknowledgeRetiredCommit();
     dirty.value = nativeSyncFailed;
     // 单源同步（2026-09-28）：把原生开关推给前端手柄引擎，并通知控制器页卡片
     // 重新读取同一份规则，避免卡片停留在旧值（此前编辑器保存后两处不同步）。
     if (!nativeSyncFailed) window.dispatchEvent(new CustomEvent('ipc:gamepad.settings', { detail: gamepad.value }));
     window.dispatchEvent(new CustomEvent('ipc:controller-shortcuts.updated'));
-    status.value = nativeSyncFailed ? '规则已保存，但默认快捷开关未同步，草稿已保留，请再次应用。'
-      : hasModeShortcutOverride(await loadSettings()) ? '全局快捷已保存；当前模式使用单独设置，跟随全局的模式会使用新快捷键。'
-      : '全局规则已保存。重新打开后保留当前设置，请按键验证动作。';
+    if (nativeSyncFailed) status.value = '规则已保存，但默认快捷开关未同步，草稿已保留，请再次应用。';
+    else {
+      const modeOverride = await loadSettings().then(hasModeShortcutOverride).catch(() => false);
+      if (!powerCurrent()) { status.value = '全局规则已保存。'; return false; }
+      status.value = modeOverride ? '全局快捷已保存；当前模式使用单独设置，跟随全局的模式会使用新快捷键。'
+        : '全局规则已保存。重新打开后保留当前设置，请按键验证动作。';
+    }
     return !nativeSyncFailed;
-  } catch (error) { dirty.value = true; status.value = `保存失败：${(error as Error).message}`; return false; }
+  } catch (error) { if (!powerCurrent()) return retired(); dirty.value = true; status.value = `保存失败：${(error as Error).message}`; return false; }
   finally {
     busy.value = false;
     void nextTick(() => {
+      if (!powerCurrent()) return;
       const active = document.activeElement as HTMLElement | null;
       if (!active || active === document.body || active.hasAttribute('disabled') || !active.isConnected) focusEditorControl(true);
     });
@@ -965,14 +1002,15 @@ function clearDesktopRecording(): void {
   if (recordingBlurTimer !== null) { window.clearTimeout(recordingBlurTimer); recordingBlurTimer = null; }
   if (recordingSuppressionTimer !== null) { window.clearTimeout(recordingSuppressionTimer); recordingSuppressionTimer = null; }
 }
-async function stopNativeRecording(): Promise<void> {
-  if (!isNativeRuntime) return;
-  const stop = nativeRecordingStop.then(() => setShortcutRecording(false)).then(() => undefined).catch(() => undefined);
+async function stopNativeRecording(session = recordingSession): Promise<void> {
+  if (!isNativeRuntime || !session) return;
+  if (recordingSession === session) recordingSession = '';
+  const stop = nativeRecordingStop.then(() => setShortcutRecording(false, session)).then(() => undefined).catch(() => undefined);
   nativeRecordingStop = stop;
   await stop;
 }
 function finishRecording(inputs: ControllerShortcutInput[]): void {
-  if (!recording.value) return;
+  if (!recording.value || !recordingAdmitted()) return;
   const normalized = uniqueInputs(inputs);
   if (hasUnavailableOemInput(normalized)) {
     cancelRecording(oemCaptureUnavailableHint);
@@ -991,6 +1029,7 @@ function finishRecording(inputs: ControllerShortcutInput[]): void {
   }
   stageCombination(normalized);
   recording.value = false;
+  recordingPermit = null;
   recordingStatus.value = `已录入 ${normalized.length}/${CONTROLLER_SHORTCUT_MAX_INPUTS} 个输入项：${formatInputs(normalized)}`;
   void stopNativeRecording();
   clearDesktopRecording();
@@ -1000,6 +1039,7 @@ function cancelRecording(reason = '已取消录制。'): void {
   if (!recording.value && !recordingBusy.value) return;
   recordingGeneration += 1; // A late native arming receipt cannot restart a cancelled/closed editor.
   recording.value = false;
+  recordingPermit = null;
   recordingInputs.value = [];
   recordingStatus.value = reason;
   clearDesktopRecording();
@@ -1014,19 +1054,27 @@ function cancelRecordingFromClick(event: MouseEvent): void {
 }
 async function startRecording(event: MouseEvent): Promise<void> {
   if (!activeRule.value || inputMethod.value !== 'record' || busy.value || recording.value || recordingBusy.value || editorDisposed) return;
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !permit) return;
+  recordingPermit = permit;
   const origin = captureKeyFeedbackPopupActivation(event);
   const target = event.currentTarget as HTMLElement;
   pendingCombination.value = null;
   clearDesktopRecording();
   const generation = ++recordingGeneration;
+  const session = `${widthOwner}:${generation}`;
   recordingBusy.value = true;
+  let submitted = false;
   try {
     await nativeRecordingStop;
-    if (generation !== recordingGeneration || editorDisposed || inputMethod.value !== 'record') return;
+    if (generation !== recordingGeneration || !recordingAdmitted() || editorDisposed || inputMethod.value !== 'record') return;
     if (isNativeRuntime) {
-      const result = await setShortcutRecording(true);
-      if (generation !== recordingGeneration || editorDisposed || inputMethod.value !== 'record') { await stopNativeRecording(); return; }
+      submitted = true;
+      recordingSession = session;
+      const result = await setShortcutRecording(true, session, permit);
+      if (generation !== recordingGeneration || !recordingAdmitted() || editorDisposed || inputMethod.value !== 'record') { await stopNativeRecording(session); return; }
       if (!result.active) { recordingStatus.value = `无法开始录制：${result.reason}`; return; }
+      if (result.session !== session) { await stopNativeRecording(session); return; }
     }
     recording.value = true;
     recordingStatus.value = '按下组合后全部松开；正在尝试屏蔽专用键原动作，屏蔽失败仍可录制，最多 4 键。';
@@ -1034,17 +1082,27 @@ async function startRecording(event: MouseEvent): Promise<void> {
       confirmFeedback(overlayEl.value, origin);
     }
     if (isNativeRuntime) recordingSuppressionTimer = window.setTimeout(() => { void refreshRecordingSuppression(generation); }, 250);
-  } catch (error) { recordingStatus.value = `录制启动失败：${(error as Error).message}`; }
-  finally { recordingBusy.value = false; }
+  } catch (error) {
+    if (submitted) await stopNativeRecording(session);
+    if (generation === recordingGeneration && recordingAdmitted() && !editorDisposed)
+      recordingStatus.value = `录制启动失败：${(error as Error).message}`;
+  } finally {
+    if (!recording.value) {
+      recordingPermit = null;
+      if (recordingSession === session) recordingSession = '';
+    }
+    recordingBusy.value = false;
+  }
 }
 
 async function refreshRecordingSuppression(generation: number): Promise<void> {
   recordingSuppressionTimer = null;
-  if (!recording.value || generation !== recordingGeneration || editorDisposed) return;
+  if (!recording.value || !recordingAdmitted() || generation !== recordingGeneration || editorDisposed) return;
   try {
-    const state = await getShortcutRecordingState();
-    if (!recording.value || generation !== recordingGeneration || editorDisposed) return;
-    if (!state.active) {
+    const session = recordingSession;
+    const state = await getShortcutRecordingState(session);
+    if (!recording.value || !recordingAdmitted() || generation !== recordingGeneration || editorDisposed) return;
+    if (!state.active || state.session !== session) {
       if (!keepCapturedOemInput()) cancelRecording('原生录制已停止，原组合已保留，请重新录制。');
       return;
     }
@@ -1071,7 +1129,7 @@ function armDesktopRelease(): void {
   }, 30);
 }
 function onCaptureKeydown(event: KeyboardEvent): void {
-  if (!recording.value || event.isComposing) return;
+  if (!recording.value || !recordingAdmitted() || event.isComposing) return;
   event.preventDefault();
   event.stopImmediatePropagation();
   if (!keyboardCodePattern.test(event.code)) { recordingStatus.value = `暂未识别键码：${event.code || event.key}，请换一个按键或取消录制。`; return; }
@@ -1084,14 +1142,14 @@ function onCaptureKeydown(event: KeyboardEvent): void {
   recordingInputs.value = uniqueInputs([...nativeRecorded.values(), ...desktopRecorded.values()]);
 }
 function onCaptureKeyup(event: KeyboardEvent): void {
-  if (!recording.value) return;
+  if (!recording.value || !recordingAdmitted()) return;
   event.preventDefault();
   event.stopImmediatePropagation();
   desktopHeld.delete(`keyboard:${event.code}`);
   armDesktopRelease();
 }
 function onCapturePointerdown(event: PointerEvent): void {
-  if(!recording.value)return;
+  if(!recording.value||!recordingAdmitted())return;
   const path=event.composedPath();
   if(!path.includes(dialogEl.value as EventTarget)||path.some(node=>node instanceof Element&&node.matches('[data-record-control]')))return;
   const input=desktopInputFromMouse(event.button);if(!input)return;
@@ -1100,13 +1158,13 @@ function onCapturePointerdown(event: PointerEvent): void {
   recordingInputs.value=uniqueInputs([...nativeRecorded.values(),...desktopRecorded.values()]);
 }
 function onCapturePointerup(event: PointerEvent): void {
-  if(!recording.value)return;
+  if(!recording.value||!recordingAdmitted())return;
   const path=event.composedPath();
   if(!path.includes(dialogEl.value as EventTarget)||path.some(node=>node instanceof Element&&node.matches('[data-record-control]')))return;
   const input=desktopInputFromMouse(event.button);if(!input)return;
   event.preventDefault();event.stopImmediatePropagation();desktopHeld.delete(inputIdentity(input));armDesktopRelease();
 }
-function onCaptureContextMenu(event: Event): void {if(recording.value){event.preventDefault();event.stopImmediatePropagation()}}
+function onCaptureContextMenu(event: Event): void {if(recording.value&&recordingAdmitted()){event.preventDefault();event.stopImmediatePropagation()}}
 function keepCapturedOemInput(): boolean {
   const inputs = uniqueInputs([...nativeRecorded.values(), ...desktopRecorded.values()]);
   if (!inputs.some(input => input.source === 'oem' || isHandheldExtendedKey(input)) ||
@@ -1117,15 +1175,15 @@ function keepCapturedOemInput(): boolean {
   return true;
 }
 function onWindowBlur(): void {
-  if (!recording.value || keepCapturedOemInput()) return;
+  if (!recording.value || !recordingAdmitted() || keepCapturedOemInput()) return;
   // Allow the already queued native OEM receipt to arrive across an overlay focus edge.
   recordingBlurTimer = window.setTimeout(() => {
     recordingBlurTimer = null;
-    if (recording.value && !keepCapturedOemInput()) cancelRecording('窗口失焦，录制已取消，原组合已保留。');
+    if (recording.value && recordingAdmitted() && !keepCapturedOemInput()) cancelRecording('窗口失焦，录制已取消，原组合已保留。');
   }, 120);
 }
-function onNativeGamepadRecording(data: { codes?: unknown; inputs?: unknown; released?: boolean }): void {
-  if (!recording.value || !dialogEl.value?.getClientRects().length) return;
+function onNativeGamepadRecording(data: { session?: unknown; codes?: unknown; inputs?: unknown; released?: boolean }): void {
+  if (!recording.value || !recordingAdmitted() || !recordingSession || data?.session !== recordingSession || !dialogEl.value?.getClientRects().length) return;
   const inputs: ControllerShortcutInput[] = [];
   for (const raw of Array.isArray(data?.inputs) ? data.inputs : []) {
     if (!raw || typeof raw !== 'object' || typeof raw.code !== 'string') continue;
@@ -1142,8 +1200,8 @@ function onNativeGamepadRecording(data: { codes?: unknown; inputs?: unknown; rel
   if (!nativeHeld) armDesktopRelease();
 }
 
-function onNativeRecordingStopped(data: { reason?: unknown }): void {
-  if (!recording.value) return;
+function onNativeRecordingStopped(data: { session?: unknown; reason?: unknown }): void {
+  if (!recording.value || !recordingAdmitted() || !recordingSession || data?.session !== recordingSession) return;
   if (data?.reason === 'focus-lost' && keepCapturedOemInput()) return;
   cancelRecording(`录制已停止：${typeof data?.reason === 'string' ? data.reason : '输入所有权变化'}`);
 }
@@ -1325,6 +1383,9 @@ onMounted(() => {
   window.addEventListener('blur', onWindowBlur);
   stopGamepadRecording = onIpc('shortcut.recording.gamepad', onNativeGamepadRecording);
   stopGamepadRecordingState = onIpc('shortcut.recording.stopped', onNativeRecordingStopped);
+  if (isNativeRuntime) stopRecordingPower = onSharedPowerLifecycle(() => {
+    if (recordingPermit && !recordingAdmitted()) cancelRecording('电源状态已变化，录制已取消，原组合已保留。');
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
   void nextTick(() => {
     const focused = document.activeElement;
     if ((focused === initialFocus || focused === document.body) && !closing.value && !closeConfirm.value && ownsFeedbackLayer(overlayEl.value)) {
@@ -1333,7 +1394,7 @@ onMounted(() => {
   });
 });
 onActivated(() => { holdCoveredBackground(); if (!firstLoadPending && !props.initialActionId && !dirty.value && !recording.value) void load().catch(() => undefined); });
-onDeactivated(releaseCoveredBackground);
+onDeactivated(() => { ++editorLoadRevision; releaseCoveredBackground(); });
 onBeforeUnmount(() => {
   releaseCoveredBackground();
   previewResizeObserver?.disconnect(); previewResizeObserver = null;
@@ -1349,6 +1410,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', onWindowBlur);
   stopGamepadRecording?.();
   stopGamepadRecordingState?.();
+  stopRecordingPower?.();
   clearDesktopRecording();
   void stopNativeRecording();
 });

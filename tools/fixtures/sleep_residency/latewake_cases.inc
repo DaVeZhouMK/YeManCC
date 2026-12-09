@@ -50,6 +50,250 @@ static void replayCase(const json& c){
     for(unsigned i=0;i<8;++i){s0WakeMessage(2,c.at("reason").get<int>());sgEvaluateExternalDeviceWake();}
     requireSend();check(g_sgAutomaticSleepBudget.requests()==1&&!timers.count(retryTimerId),"duplicates share accepted in-flight request without another timer or budget");
 }
+#ifndef YMCC_SLEEP_LATE_WAKE_MONITOR_MUTATION
+static void replayWin5Delayed506(const json& input){
+    const auto& real=input.at("realSleep");
+    const auto eventTime=[](const json& c,const char* key){return epoch+c.at(key).get<ULONGLONG>()*10000;};
+    const auto receive=[](const json& c,const char* key){at(c.at(key).get<ULONGLONG>());};
+    const auto xml=[](const json& c){
+        std::string fields;
+        for(const auto& [name,value]:c.at("fields").items())fields+="<Data Name=\""+name+"\">"+value.dump()+"</Data>";
+        return fields;
+    };
+    const auto factCount=[](const char* event){return std::count_if(facts.begin(),facts.end(),[&](const auto& fact){return fact.first==event;});};
+    const auto original=eventTime(real,"entryEventMs");
+    const auto firstExit=eventTime(real,"exitEventMs");
+    g_sgRetrySleepTimeout=true;
+    receive(real,"entryReceiptMs");
+    sgSleepTimeoutRecordKernel(506,1,original,fixtureGeneration);
+    // Model the producer's published origin and pre-classification state (106-109).
+    g_sgLatestUserSleepEntryFileTime=original;
+    g_sgLastPowerButtonSleepIntentFileTime=eventTime(real,"inferredOriginMs");
+    receive(real,"refineMs");
+    sgRefreshSleepTriggerOrigin();
+    check(g_sgLastPowerButtonSleepIntentFileTime==original&&factCount("sleep-intent-origin-inherited")==1,
+        "Win5 late original 506 must refine the existing cycle, not reset its age");
+    receive(real,"observationMs");
+    sgSleepTimeoutObserveSuspend();
+    check(timers.count(timeoutTimerId)&&timers.at(timeoutTimerId)==fixtureTick+1,"Win5 late observation owns only a one-shot evidence tick");
+    receive(real,"joinMs");
+    const auto writes=timerWrites;
+    sgSleepTimeoutArm(1,original);
+    check(!g_sgSleepTimeoutWindow.active()&&!timers.count(timeoutTimerId)&&timerWrites==writes&&
+        std::any_of(facts.begin(),facts.end(),[](const auto& fact){return fact.first=="sleep-timeout-stopped"&&
+            fact.second.value("reason",std::string{})=="observed-original-dispatch-window-expired";}),
+        "Win5 late 506 cannot reopen the original dispatch window");
+    receive(real,"exitReceiptMs");
+    const auto realFields=xml(real);
+    const auto realEvidence=ymcc::sleep_residency::makeEvidence("<EventData>"+realFields+"</EventData>");
+    check(!ymcc::sleep_residency::confirmedIdleDisplayWithoutSleep(realEvidence).totalUs,"Win5 confirmed S0 exit is not display-only");
+    completed(realFields,firstExit,1,fixtureGeneration);
+    g_sgLastKernel507EventFileTime=firstExit;
+    manualWakeCallback(firstExit,fixtureFileTime);
+    s0WakeMessageNative(1,static_cast<LPARAM>(firstExit));
+    const auto recoveries=uiRecoveryCalls,fan=fanExitCalls;
+    const auto manual=factCount("s0-user-wake-accepted");
+    check(manual==1&&recoveries>0&&!g_sgLastPowerButtonSleepIntentFileTime,"Win5 S0 507 retains its original confirmed manual wake");
+    for(const auto& display:input.at("displayOnly")){
+        const auto entry=eventTime(display,"entryEventMs"),exit=eventTime(display,"exitEventMs");
+        receive(display,"entryReceiptMs");
+        sgSleepTimeoutRecordKernel(506,12,entry,fixtureGeneration);
+        receive(display,"exitReceiptMs");
+        const auto fields=xml(display);
+        const auto evidence=ymcc::sleep_residency::makeEvidence("<EventData>"+fields+"</EventData>");
+        const auto off=ymcc::sleep_residency::confirmedIdleDisplayWithoutSleep(evidence);
+        const auto& raw=display.at("fields");
+        const ymcc::sleeppower::KernelCycleIdentity identity{raw.at("BootId"),raw.at("ScenarioInstanceIdV2")};
+        check(off.totalUs&&g_sgKernelCycles.recognizeIdleDisplayExit({exit,fixtureGeneration,1,off.totalUs,false,true,0,identity},true,original,0),
+            "Win5 exact no-sleep fields pair with their own Reason12 entry");
+        g_sgLastKernel507EventFileTime=exit;
+        manualWakeCallback(exit,fixtureFileTime,true,true,true);
+        s0WakeMessageNative(1,static_cast<LPARAM>(exit));
+        // Synthetic out-of-order redelivery of the first cycle, after this newer 506.
+        s0WakeMessageNative(1,static_cast<LPARAM>(firstExit));
+        sgSleepTimeoutTick();
+        check(factCount("s0-user-wake-accepted")==manual&&uiRecoveryCalls==recoveries&&fanExitCalls==fan&&
+            timerWrites==writes&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&!apiCalls&&
+            !g_sgAutomaticSleepBudget.requests(),"Win5 display exit or old 507 must not replay sleep recovery or spend retry budget");
+    }
+}
+#endif
+
+#ifndef YMCC_SLEEP_LATE_WAKE_MONITOR_MUTATION
+static void replayWin5DelayedS0(const json& row,const json* predecessor=nullptr){
+    const auto ms=[&](const char* key){return row.at(key).get<ULONGLONG>();};
+    const auto original=epoch, exit=epoch+ms("exitEventMs")*10000;
+    const auto inferred=epoch+ms("inferredOriginMs")*10000;
+    const int reason=row.at("reason");
+    const bool confirmed=row.at("confirmedUserWake");
+    fixtureGeneration=g_sgTask.generation=g_sgPauseWorkCompletedGeneration=ms("generation");
+    acLine=row.at("fields").at("PowerStateAc").get<bool>()?1:0;
+    g_sgRetrySleepTimeout=true;
+    g_sgResleepEnabled=row.at("retryOnNonUserWake");
+    check(!g_sgResleepEnabled,"both archived wake messages explicitly disable non-user retry");
+    g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=inferred;
+    const auto observe=[&]{
+        at(ms("observationMs"));
+        sgSleepTimeoutObserveSuspend();
+        check(timers.count(timeoutTimerId)&&timers.at(timeoutTimerId)==fixtureTick+
+            (ms("observationMs")-ms("inferredOriginMs")>=240000?1:240000+ms("inferredOriginMs")-ms("observationMs")),
+            "native observation retains its elapsed age, including the expired one-shot evidence tick");
+    };
+    if(ms("observationMs")<ms("entryReceiptMs"))observe();
+    at(ms("entryReceiptMs"));
+    sgSleepTimeoutRecordKernel(506,1,original,fixtureGeneration);
+    if(ms("observationMs")>=ms("entryReceiptMs"))observe();
+    at(ms("refineMs"));
+    g_sgLatestUserSleepEntryFileTime=original;
+    sgRefreshSleepTriggerOrigin();
+    check(g_sgLastPowerButtonSleepIntentFileTime==original&&g_sgKernelCycles.latest().entry.at==original,
+        "late 506 preserves original event time rather than receipt time");
+    if(predecessor){
+        const auto predecessorExit=predecessor->at("originalEntryFileTime100ns").get<ULONGLONG>()+
+            predecessor->at("exitEventMs").get<ULONGLONG>()*10000;
+        const auto successorEntry=ms("originalEntryFileTime100ns");
+        check(predecessorExit<successorEntry&&predecessor->at("generation").get<ULONGLONG>()+1==fixtureGeneration,
+            "archived predecessor has an original exit before the successor 506");
+        const auto beforeWrites=timerWrites;
+        s0WakeMessageNative(predecessor->at("reason").get<WPARAM>(),static_cast<LPARAM>(original-(successorEntry-predecessorExit)));
+        check(!uiRecoveryCalls&&!fanExitCalls&&!apiCalls&&timerWrites==beforeWrites&&
+            g_sgLastPowerButtonSleepIntentFileTime==original&&g_sgKernelCycles.latest().entry.at==original,
+            "delayed predecessor window delivery must not retire or recover the successor sleep");
+    }
+    at(ms("joinMs"));
+    // Replay the timeout action of joining the pending classification, not its owner.
+    const auto writes=timerWrites;
+    sgSleepTimeoutArm(1,original);
+    check(!g_sgSleepTimeoutWindow.active()&&!timers.count(timeoutTimerId)&&timerWrites==writes&&
+        std::any_of(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-timeout-stopped"&&
+            f.second.value("reason",std::string{})=="observed-original-dispatch-window-expired";}),
+        "late 506 cannot reopen an expired dispatch window");
+    at(ms("exitReceiptMs"));
+    std::string fields;
+    for(const auto& [name,value]:row.at("fields").items())fields+="<Data Name=\""+name+"\">"+value.dump()+"</Data>";
+    sgSleepTimeoutRecordKernel(507,reason,exit,fixtureGeneration,false,true);
+    const bool deliver=::productionCapture(true,"<Event><EventData>"+fields+"</EventData></Event>",exit,fixtureGeneration,reason);
+    check(deliver&&::captured.size()==1&&::captured.front().second.at("windowsEntryOutcome")=="entered"&&
+        sgSleepTimeoutSuccessAfter(original),"real terminal S0 evidence settles its original entry");
+    ::captured.clear();
+    g_sgLastKernel507EventFileTime=exit;
+    if(reason==1)manualWakeCallback(exit,fixtureFileTime);
+    at(ms("wakeMessageMs"));
+    s0WakeMessageNative(static_cast<WPARAM>(reason),static_cast<LPARAM>(exit));
+    const auto accepted=std::count_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="s0-user-wake-accepted";});
+    check(confirmed?(accepted==1&&g_sgOriginalPowerButtonWakeFileTime==exit&&fanExitCalls==1&&uiRecoveryCalls>0):
+        (!accepted&&!g_sgOriginalPowerButtonWakeFileTime&&!g_sgLastPowerButtonWakeEventFileTime),
+        "only the archived reason-1 exit is a confirmed button wake");
+    check(!apiCalls&&!g_sgAutomaticSleepBudget.requests()&&!sgSleepRetryActive()&&!timers.count(retryTimerId),
+        "neither archived exit arms or spends a retry");
+}
+
+static void replayWin5LongDisplay(const json& input){
+    g_powerLifecycle=PowerLifecycle::Ready;
+    g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=0;
+    const auto generation=input.at("generation").get<ULONGLONG>();
+    fixtureGeneration=g_sgTask.generation=g_sgPauseWorkCompletedGeneration=generation;
+    const auto entry=epoch,exit=entry+input.at("exitFileTime100ns").get<ULONGLONG>()-
+        input.at("entryFileTime100ns").get<ULONGLONG>();
+    const auto entryReason=input.at("entryReason").get<int>(),exitReason=input.at("exitReason").get<int>();
+    const auto& raw=input.at("fields");
+    const ymcc::sleeppower::KernelCycleIdentity identity{raw.at("BootId"),raw.at("ScenarioInstanceIdV2")};
+    at(input.at("entryReceiptOffsetMs").get<ULONGLONG>());
+    sgSleepTimeoutRecordKernel(506,entryReason,entry,generation);
+    check(g_sgKernelCycles.latest().entry.at==entry&&!g_sgKernelCycles.latestControlSuspendEntryAt()&&
+        !g_sgKernelCycles.latestCancellationReadyVetoEntryAt(),"Win5 display off must not advance either control boundary");
+    at(input.at("exitReceiptOffsetMs").get<ULONGLONG>());
+    std::string fields;
+    for(const auto& [name,value]:raw.items())fields+="<Data Name=\""+name+"\">"+value.dump()+"</Data>";
+    const auto evidence=ymcc::sleep_residency::makeEvidence("<EventData>"+fields+"</EventData>");
+    const auto off=ymcc::sleep_residency::confirmedIdleDisplayWithoutSleep(evidence);
+    sgSleepTimeoutRecordKernel(507,exitReason,exit,generation,false,true,identity);
+    const bool displayExit=off.totalUs&&g_sgKernelCycles.recognizeIdleDisplayExit(
+        {exit,generation,exitReason,off.totalUs,false,true,0,identity},true,0,0);
+    check(displayExit&&off.totalUs==raw.at("DurationInUs")&&g_sgKernelCycles.knownIdleDisplayExit(exit),
+        "explicit no-sleep accounting must recognize even a long reason-1 display exit");
+    g_sgLastKernel507EventFileTime=exit;
+    for(unsigned i=0;i!=2;++i){
+        manualWakeCallback(exit,fixtureFileTime,true,true,displayExit);
+        s0WakeMessageNative(static_cast<WPARAM>(exitReason),static_cast<LPARAM>(exit));
+    }
+    sgSleepTimeoutTick();
+    check(g_sgLastPowerButtonWakeEventFileTime==exit,
+        "reason-1 display exit retains only the conservative manual re-sleep veto");
+    check(!g_sgOriginalPowerButtonWakeFileTime&&!uiRecoveryCalls&&!fanExitCalls&&
+        !apiCalls&&!timerWrites&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests(),
+        "Win5 long display exit and duplicate must not create an original wake or spend a sleep action");
+}
+
+static void replayWin5Continuing507(const json& input){
+    if(input.contains("generation"))
+        fixtureGeneration=g_sgTask.generation=g_sgPauseWorkCompletedGeneration=input.at("generation").get<ULONGLONG>();
+    const auto eventTime=[](const json& row){return epoch+row.at("eventMs").get<ULONGLONG>()*10000;};
+    const auto capture=[&](const json& row,bool continuing){
+        at(row.at("receiptMs").get<ULONGLONG>());
+        const auto when=eventTime(row);
+        const int reason=row.at("reason");
+        std::string fields;
+        for(const auto& [name,value]:row.at("fields").items())fields+="<Data Name=\""+name+"\">"+value.dump()+"</Data>";
+        sgSleepTimeoutRecordKernel(507,reason,when,fixtureGeneration,continuing,!continuing);
+        const auto deliver=::productionCapture(true,"<Event><EventData>"+fields+"</EventData></Event>",when,fixtureGeneration,reason);
+        check(::captured.size()==1&&::captured.front().second.at("windowsEntryOutcome")=="entered",
+            "Win5 phase must preserve observed sleep accounting");
+        ::captured.clear();
+        return deliver;
+    };
+    const auto& entry=input.at("entry");
+    const auto origin=eventTime(entry);
+    g_sgRetrySleepTimeout=true;
+    const bool late=input.contains("generation");
+    if(late){at(117);sgSleepTimeoutArm(1,origin);}
+    at(entry.at("receiptMs").get<ULONGLONG>());
+    originalEntry(fixtureGeneration);
+    if(!late)sgSleepTimeoutArm(1,origin);
+    check(g_sgSleepTimeoutWindow.active(),"Win5 original intent must own a live timeout before the continuing phase");
+    const auto& segment=input.at("continuing");
+    const auto split=eventTime(segment);
+    check(!capture(segment,true),"Win5 continuing 507 must not be forwarded as a final exit");
+    check(sgSleepTimeoutSuccessAfter(origin)&&!g_sgKernelCycles.latestCompletedAfter(origin,split,
+        segment.at("reason"),fixtureGeneration,SG_S0_ENTRY_FAILURE_WINDOW_MS),
+        "Win5 continuing 507 proves entry without proving a completed wake");
+    const auto& successor=input.at("successor");
+    const auto successorAt=eventTime(successor);
+    if(!late){
+    using Cycle=ymcc::sleeppower::KernelCycleObservations;
+    for(const bool successorFirst:{false,true})for(const int control:{0,1,2,3}){
+        Cycle cycle;
+        cycle.record(506,{origin,fixtureGeneration,1});
+        const auto recordSuccessor=[&]{cycle.record(506,{split,fixtureGeneration+(control==2?1ULL:0ULL),
+            control==1?12:successor.at("reason").get<int>()});};
+        if(successorFirst)recordSuccessor();
+        cycle.observeSleepExit({split,fixtureGeneration,segment.at("reason"),465424,control!=3,false,56233});
+        if(!successorFirst)recordSuccessor();
+        check(cycle.entered(origin,fixtureGeneration,SG_S0_ENTRY_FAILURE_WINDOW_MS)==(control==0)&&
+            !cycle.entered(split,fixtureGeneration,SG_S0_ENTRY_FAILURE_WINDOW_MS),
+            "Win5 equality applies only to the same-generation continuing segment, in either arrival order");
+    }
+    }
+    at(successor.at("receiptMs").get<ULONGLONG>());
+    sgSleepTimeoutRecordKernel(506,successor.at("reason"),eventTime(successor),fixtureGeneration);
+    check(g_sgKernelCycles.latest().entry.at==successorAt&&g_sgKernelCycles.latest().exit.continuing&&
+        sgSleepTimeoutSuccessAfter(origin)&&!sgSleepTimeoutSuccessAfter(successorAt),
+        "Win5 successor cannot steal or inherit the predecessor evidence");
+    at(input.at("timeoutSettlement").at("receiptMs").get<ULONGLONG>());
+    sgSleepTimeoutTick();
+    check(!uiRecoveryCalls&&!fanExitCalls&&!g_sgLastPowerButtonWakeEventFileTime&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&
+        !apiCalls&&!g_sgAutomaticSleepBudget.requests(),"Win5 continuing phase must not run a kernel wake consumer or spend retry budget");
+    const auto& terminal=input.at("terminal");
+    const auto wakeTime=eventTime(terminal);
+    check(capture(terminal,false),"Win5 terminal 507 must reach the ordinary wake route");
+    g_sgLastKernel507EventFileTime=wakeTime;
+    manualWakeCallback(wakeTime,fixtureFileTime);
+    s0WakeMessageNative(1,static_cast<LPARAM>(wakeTime));
+    check(std::count_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="s0-user-wake-accepted";})==1&&
+        uiRecoveryCalls>0&&fanExitCalls==1&&!apiCalls&&!g_sgAutomaticSleepBudget.requests(),
+        "Win5 terminal manual 507 alone reaches the wake ports without a retry");
+}
+#endif
 static unsigned lateWakeNativeTests(const json& payload){
     const auto initial=sleepEvidenceChecks;lateScenarios=json::array();
     check(payload.at("schemaVersion")==1&&payload.at("realPowerApiCallsAllowed")==false,"late-wake payload denies real power calls");
@@ -57,7 +301,61 @@ static unsigned lateWakeNativeTests(const json& payload){
     const auto& c=*findLateCase(payload,"rog-stable-ac-20min-control");
     lateScenario(c.at("id").get<std::string>(),[&]{replayCase(c);},c);
 #else
+    std::ifstream win5Input("win5_delayed_506_display_507.json");json win5;win5Input>>win5;
+    lateScenario("win5-delayed-real-506-then-two-display-only-507",[&]{replayWin5Delayed506(win5);},win5);
+    std::ifstream continuingInput("win5_continuing_507.json");json win5Continuing;continuingInput>>win5Continuing;
+    lateScenario("win5-continuing-507-and-same-time-successor-506",[&]{replayWin5Continuing507(win5Continuing);},win5Continuing);
+    std::ifstream lateContinuingInput("win5_delayed_continuing_20261209.json");json win5LateContinuing;lateContinuingInput>>win5LateContinuing;
+    lateScenario("win5-997s-delayed-continuing-507-before-terminal-manual-wake",[&]{replayWin5Continuing507(win5LateContinuing);},win5LateContinuing);
+    std::ifstream delayedS0Input("win5_delayed_s0_20261209.json");json delayedS0;delayedS0Input>>delayedS0;
+    const auto& cycles=delayedS0.at("cycles");
+    check(cycles.size()==2,"December 9 Win5 replay contains exactly the two reviewed S0 episodes");
+    for(const auto& row:cycles)lateScenario(row.at("id").get<std::string>(),[&]{replayWin5DelayedS0(row);},
+        {{"archiveSha256",delayedS0.at("archiveSha256")},{"memberSha256",delayedS0.at("memberSha256")},{"cycle",row}});
+    lateScenario("win5-delayed-predecessor-507-cannot-consume-successor-506",[&]{replayWin5DelayedS0(cycles.at(1),&cycles.at(0));},
+        {{"archiveSha256",delayedS0.at("archiveSha256")},{"memberSha256",delayedS0.at("memberSha256")},
+            {"order","controlled late window delivery, not observed in archive"},{"cycles",cycles}});
+    std::ifstream longDisplayInput("win5_long_display_20261209.json");json longDisplay;longDisplayInput>>longDisplay;
+    lateScenario("win5-long-screen-off-reason1-is-not-original-wake",[&]{replayWin5LongDisplay(longDisplay);},longDisplay);
+    lateScenario("accepted-s0-wake-cannot-arm-steam-after-successor",[]{
+        for(const auto change:{0,1,2,3}){
+            lateReset();at(120001);
+            const auto originGeneration=fixtureGeneration,exit=fixtureFileTime-10000;
+            g_sgLastKernel507EventFileTime=exit;
+            manualWakeCallback(exit,exit);
+            bool crossed=false;
+            duringModernWake=[&]{
+                crossed=true;
+                if(change==1)sgSleepTimeoutRecordKernel(506,1,fixtureFileTime,fixtureGeneration);
+                if(change==2)sgSleepTimeoutRecordKernel(506,12,fixtureFileTime,fixtureGeneration);
+                if(change==3)++fixtureGeneration;
+            };
+            s0WakeMessageNative(1,static_cast<LPARAM>(exit));
+            duringModernWake=nullptr;
+            const bool retired=change==1||change==3;
+            check(crossed,"manual 507 entered the actual shared window route before the injected boundary");
+            check(steamArmGeneration==(retired?0:originGeneration),
+                "only the still-current original wake may arm Steam after the downstream operation");
+            check(!apiCalls&&!g_sgAutomaticSleepBudget.requests(),"manual wake does not dispatch a sleep retry");
+        }
+    });
     for(const auto& c:payload.at("cases"))lateScenario(c.at("id").get<std::string>(),[&]{replayCase(c);},c);
+    lateScenario("unexpected wake retry honors a manual wake during final sender checks",[]{
+        sgArmNonUserWakeGuard("late-wake-source-original506");
+        observe507(5,1200000);
+        check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::UnexpectedWake&&g_sgRetryDueTick,
+            "fixture must reach the original unexpected-wake retry");
+        unsigned reads=0;
+        const std::function<void()> arrange=[&]{
+            if(++reads==6)afterFileTimeRead=[]{wake();};
+            else afterPowerRead=arrange;
+        };
+        afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")afterPowerRead=arrange;};
+        dispatch();
+        check(reads==6&&!afterFileTimeRead&&g_sgLastPowerButtonWakeEventFileTime==fixtureFileTime,
+            "manual wake must arrive during the final sender clock reads");
+        check(!apiCalls&&!sgSleepRetryActive(),"late manual wake must cancel without issuing or rescheduling a Windows call");
+    });
     lateScenario("S4-ingress-same-generation-vetoes-stale-507",[]{
         at(1200000);g_sgOriginalHibernateIngress={currentPowerGeneration(),fixtureFileTime+10000};
         observe507(5,1200000,3000);dispatch();

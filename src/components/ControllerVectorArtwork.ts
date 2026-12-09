@@ -64,7 +64,7 @@ export default defineComponent({
       return withMemo([active, live, visible, props.model.fillColor, ...children], () => {
         if (node.tag === 'fragment') return h(Fragment, {}, children);
         const attrs: Record<string, unknown> = { ...node.attrs, key: node.id, stroke: 'none' };
-        if (node.fillFor) { attrs.fill = active && !live && visible ? props.model.fillColor : 'none'; attrs['data-blink-for'] = node.fillFor.join(' '); attrs['data-blink-active'] = String(active && !live && visible); }
+        if (node.fillFor) { attrs.fill = active && !live && visible ? node.activeFill ?? props.model.fillColor : 'none'; attrs['data-blink-for'] = node.fillFor.join(' '); attrs['data-blink-active'] = String(active && !live && visible); }
         if (node.stick != null && node.travel) return h(ControllerVectorStick, { key: node.id, node, vectorAttrs: attrs, nodes: children, fillLayer: true });
         return h(node.tag, attrs, children);
       }, cache, 0);
@@ -89,7 +89,7 @@ export default defineComponent({
         if (node.fillFor) {
           attrs['data-fill-for'] = node.fillFor.join(' ');
           if (active) {
-            attrs.fill = live ? props.model.fillColor : 'transparent';
+            attrs.fill = live ? node.activeFill ?? props.model.fillColor : 'transparent';
             attrs['data-fill-live']=String(live);
             attrs['data-fill-active'] = 'true';
           }

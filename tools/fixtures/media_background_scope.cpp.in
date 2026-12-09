@@ -1,0 +1,50 @@
+#include "json.hpp"
+#include <atomic>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+using json=nlohmann::json;
+namespace ymcc::sleeppower {
+struct SharedPowerV1 {std::uint64_t generation=8,suspendSerial=2,observedNotificationSequence=12,flags=5,publicationRevision=40;};
+bool powerPublicationCurrent(void*,const SharedPowerV1&){return true;}
+}
+using ymcc::sleeppower::SharedPowerV1;
+static SharedPowerV1 live;
+static bool captureSharedPowerLifecycle(SharedPowerV1& out){out=live;return true;}
+static bool sharedPowerLifecycleCurrent(SharedPowerV1){return true;}
+static int readSharedSystemPower;
+static std::atomic<std::uint64_t> g_gameMediaPolicyIngress{7};
+static unsigned dispatches=0,checks=0;
+struct Controller {
+    json background(const json&){++dispatches;return "unrestricted";}
+    json background(const json&,const auto& policy,const auto& current){
+        if(!policy()||!current())throw std::runtime_error("fixture gate failed");
+        ++dispatches;return "admitted";
+    }
+};
+static Controller sharedMediaDownloadsController(){return {};}
+static auto background=/* HANDLER */;
+static void check(bool value,const char* why){++checks;if(!value)throw std::runtime_error(why);}
+static bool refused(const json& args){
+    const auto before=dispatches;
+    try{background(args);}catch(const std::runtime_error& e){return std::string_view(e.what())=="media-power-transition"&&dispatches==before;}
+    return false;
+}
+int main(){try{
+    const auto scope=json::array({live.generation,live.suspendSerial,live.observedNotificationSequence});
+    const auto stamp=json::array({live.generation,live.suspendSerial,live.observedNotificationSequence,live.flags,live.publicationRevision});
+    for(json request:{json{{"recheck",true}},json{{"targets",json::array()}}}){
+        request["_nativeMediaRequestPower"]=stamp;
+        check(refused(request),"unscoped request borrowed receive-time stamp");
+        request["powerScope"]=json::array({8u,2u,11u});
+        check(refused(request),"old request borrowed receive-time stamp");
+        request["powerScope"]=scope;
+        check(background(request)=="admitted","current request did not reach controller");
+        ++live.observedNotificationSequence;
+        check(refused(request),"queued request survived notification ingress");
+        --live.observedNotificationSequence;
+    }
+    check(background({{"_nativeMediaRequestPower",stamp},{"_nativeMediaPolicyIngress",7u}})=="admitted","ordered settings still use their own admission");
+    check(background({{"cancelManual",true},{"expectedManualRequestId","fixture"}})=="unrestricted","cancellation must remain available");
+    std::cout<<"PASS "<<checks<<" checks\n";
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

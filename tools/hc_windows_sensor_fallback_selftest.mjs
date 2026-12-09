@@ -88,7 +88,7 @@ function ingressToHost(){
   fs.writeFileSync(path.join(nativeDir,'canonical_frame_fingerprint_memo.h'),read(path.join(repo,'native/canonical_frame_fingerprint_memo.h')));
   const pipeline=fs.readFileSync(path.join(out,'native-pipeline.generated.h'),'utf8');const plane=bindings.entries.find(e=>e.name==='actual-sensor-default-plane');
   const steeringText=fs.readFileSync(path.join(out,'main.cpp.snapshot'),'utf8');const codeAt=(entry)=>Buffer.from(steeringText).subarray(entry.startUtf8Byte,entry.endUtf8ByteExclusive).toString('utf8');
-  const actionPlane=codeAt(plane)+'\n'+codeAt(bindings.entries.find(e=>e.name==='actual-contribution-call'));
+  const actionPlane='const bool reverseMax3LocalPitch=false; // This fixture uses OneXPlayerX2MiniPro.\n'+codeAt(plane)+'\n'+codeAt(bindings.entries.find(e=>e.name==='actual-contribution-call'));
   const complete=(variant)=>{let current=candidate,functions=sourceFn,gm='fixtureRealProcess(handle,gx,gy,gz,ax,ay,az,dt);',actions=action;
    if(variant==='drop-callback'){functions=functions.replace('sink->OnRawGyro(sample.axes[0],sample.axes[1],sample.axes[2],sample.timestamp100ns,sample.receiptTick,generation);','/* omitted gyro ingress callback */').replace('sink->OnRawAccel(sample.axes[0],sample.axes[1],sample.axes[2],sample.timestamp100ns,sample.receiptTick,generation);','/* omitted accel ingress callback */');}
    if(variant==='drop-process')gm='/* omitted actual DLL ProcessMotion */';

@@ -73,7 +73,8 @@ int wmain(int argc,wchar_t** argv) {
     }
     if(argc!=1) return 14;
     bool pass=true;json cases=json::array();
-    for(bool refused:{false,true}) {
+    for(int mode:{0,1,2}) {
+        const bool refused=mode==1,cancel=mode==2;
         refuseTermination=refused; accountCalls=0; exactChild=nullptr; childAtPost=WAIT_FAILED;
         const auto eventName=L"Local\\YmccDiagnosticFixture-"+std::to_wstring(GetCurrentProcessId())+L"-"+
             std::to_wstring(GetTickCount64());
@@ -84,7 +85,14 @@ int wmain(int argc,wchar_t** argv) {
         leafIdentity=static_cast<volatile LONG*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,sizeof(LONG)));
         if(!leafIdentity) return 19;
         ymcc::sleepexport::CaptureLoopTiming timing;
-        const auto r=runCapture(self+L" --root "+eventName,1000,{},nullptr,nullptr,nullptr,&timing);
+        const auto revoke=[&] {
+            if(!cancel) return false;
+            if(exactChild) return true;
+            const auto pid=static_cast<DWORD>(InterlockedCompareExchange(leafIdentity,0,0));
+            if(pid) exactChild=OpenProcess(SYNCHRONIZE,FALSE,pid);
+            return exactChild&&WaitForSingleObject(exactChild,0)==WAIT_TIMEOUT;
+        };
+        const auto r=runCapture(self+L" --root "+eventName,cancel?5000:1000,revoke,nullptr,nullptr,nullptr,&timing);
         UnmapViewOfFile(const_cast<LONG*>(leafIdentity));CloseHandle(mapping);
         CloseHandle(releaseRoot);
         const auto returnedChild=exactChild?WaitForSingleObject(exactChild,2000):WAIT_FAILED;
@@ -93,13 +101,16 @@ int wmain(int argc,wchar_t** argv) {
         const auto& post=timing.postWaitJob;
         const auto& final=r.captureFinalization;
         // Termination acceptance is asynchronous; the clean control does not require post.active == 0.
-        const bool ok=r.ran&&r.exitCode==ERROR_TIMEOUT&&std::string(r.completion)=="deadline"&&
+        const bool timeoutOk=r.ran&&r.exitCode==ERROR_TIMEOUT&&std::string(r.completion)=="deadline"&&
             accountCalls==2&&pre.available&&pre.totalProcesses>=2&&pre.activeProcesses>=2&&
             post.available&&post.totalProcesses>=pre.totalProcesses&&post.activeProcesses<=post.totalProcesses&&
             final.rootWaitResult==WAIT_OBJECT_0&&final.jobTerminationAccepted==!refused&&
             (!refused||(final.jobTerminationError==ERROR_ACCESS_DENIED&&childAtPost==WAIT_TIMEOUT&&post.activeProcesses>0))&&
             returnedChild==WAIT_OBJECT_0;
-        cases.push_back({{"refused",refused},{"pass",ok},{"completion",r.completion},{"exitCode",r.exitCode},
+        const bool cancelOk=r.ran&&r.exitCode==ERROR_CANCELLED&&std::string(r.completion)=="canceled"&&
+            accountCalls==0&&final.jobTerminationAccepted&&final.rootWaitResult==WAIT_OBJECT_0&&returnedChild==WAIT_OBJECT_0;
+        const bool ok=cancel?cancelOk:timeoutOk;
+        cases.push_back({{"refused",refused},{"cancel",cancel},{"pass",ok},{"completion",r.completion},{"exitCode",r.exitCode},
             {"win32Error",r.win32Error},{"calls",accountCalls},{"beforeTotal",pre.totalProcesses},
             {"beforeActive",pre.activeProcesses},{"afterTotal",post.totalProcesses},{"afterActive",post.activeProcesses},
             {"childWaitAtPost",childAtPost},{"childWaitAfterCapture",returnedChild},

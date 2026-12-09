@@ -1,13 +1,18 @@
+import type { SharedPowerWriteScope } from './powerLifecycleState';
+
 export type MousePolicyMode='auto'|'on'|'off';
 export interface MouseModePresentation {
  backend?:'joyxoff'|'ymcc';mode:MousePolicyMode;on:boolean;stateKnown:boolean;provider:'ymcc'|'steam';ymccAvailable?:boolean;
  controlAllowed:boolean;desktopVirtualBlocked?:boolean;mappingVerified:boolean;verification:string;scene:string;
- pending:boolean;ok:boolean;sequence:number;policyReason:string;ymccVisitRevision?:number;error?:string;
+ pending:boolean;ok:boolean;sequence:number;policyReason:string;ymccVisitRevision?:number;error?:string;noticePowerScope?:SharedPowerWriteScope;
 }
 export function admitMouseModePresentation(raw:unknown):MouseModePresentation|null {
  const s=raw as Partial<MouseModePresentation>|null;
  if(!s||!['auto','on','off'].includes(s.mode??'')||typeof s.on!=='boolean'||typeof s.stateKnown!=='boolean'||!['ymcc','steam'].includes(s.provider??''))return null;
- return {...(s.backend==='ymcc'||s.backend==='joyxoff'?{backend:s.backend}:{}),...(typeof s.ymccAvailable==='boolean'?{ymccAvailable:s.ymccAvailable}:{}),...(typeof s.desktopVirtualBlocked==='boolean'?{desktopVirtualBlocked:s.desktopVirtualBlocked}:{}),mode:s.mode!,on:s.on,stateKnown:s.stateKnown,provider:s.provider!,controlAllowed:s.controlAllowed===true,mappingVerified:s.mappingVerified===true,verification:typeof s.verification==='string'?s.verification:'unobserved',scene:typeof s.scene==='string'?s.scene:'unknown',pending:s.pending===true,ok:s.ok===true,sequence:Number.isSafeInteger(s.sequence)?s.sequence!:0,policyReason:typeof s.policyReason==='string'?s.policyReason:'',ymccVisitRevision:Number.isSafeInteger(s.ymccVisitRevision)&&s.ymccVisitRevision!>=0?s.ymccVisitRevision!:0,...(typeof s.error==='string'?{error:s.error}:{})};
+ const scope=s.noticePowerScope;
+ const noticePowerScope=Array.isArray(scope)&&scope.length===3&&scope[0]>0&&
+  [scope[0],scope[1],scope[2]].every(n=>Number.isSafeInteger(n)&&n>=0)?[scope[0],scope[1],scope[2]] as const:undefined;
+ return {...(noticePowerScope?{noticePowerScope}:{}),...(s.backend==='ymcc'||s.backend==='joyxoff'?{backend:s.backend}:{}),...(typeof s.ymccAvailable==='boolean'?{ymccAvailable:s.ymccAvailable}:{}),...(typeof s.desktopVirtualBlocked==='boolean'?{desktopVirtualBlocked:s.desktopVirtualBlocked}:{}),mode:s.mode!,on:s.on,stateKnown:s.stateKnown,provider:s.provider!,controlAllowed:s.controlAllowed===true,mappingVerified:s.mappingVerified===true,verification:typeof s.verification==='string'?s.verification:'unobserved',scene:typeof s.scene==='string'?s.scene:'unknown',pending:s.pending===true,ok:s.ok===true,sequence:Number.isSafeInteger(s.sequence)?s.sequence!:0,policyReason:typeof s.policyReason==='string'?s.policyReason:'',ymccVisitRevision:Number.isSafeInteger(s.ymccVisitRevision)&&s.ymccVisitRevision!>=0?s.ymccVisitRevision!:0,...(typeof s.error==='string'?{error:s.error}:{})};
 }
 export function mouseModeText(s:MouseModePresentation|null):{title:string;detail:string;icon:string} {
  if(!s)return {title:'状态待确认',detail:'模拟鼠标',icon:'mouse'};

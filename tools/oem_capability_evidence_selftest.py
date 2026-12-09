@@ -1,12 +1,13 @@
 """Tests for evidence extraction limits and committed-HC declaration analysis."""
-import importlib.util, json, pathlib, tempfile, unittest, zipfile
+import importlib.util, json, pathlib, unittest, zipfile
+from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 ROOT=pathlib.Path(__file__).resolve().parent
 def load(name):
  s=importlib.util.spec_from_file_location(name,ROOT/(name+'.py'));m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 logs=load('oem_capability_log_audit');matrix=load('oem_capability_evidence_matrix')
 class EvidenceTests(unittest.TestCase):
  def test_zip_receipts_are_not_physical_proof(self):
-  with tempfile.TemporaryDirectory() as t:
+  with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-evidence-') as t:
    p=pathlib.Path(t)/'evidence.zip'
    with zipfile.ZipFile(p,'w') as z:
     z.writestr('YeManCC-export-manifest.txt','nativeSha256=abc\nexportedAtLocal=2026-10-16T18:00:00\n')
@@ -27,13 +28,13 @@ class EvidenceTests(unittest.TestCase):
    self.assertEqual(r['identities'][0]['line'],4)
    self.assertEqual(r['manifest']['nativeSha256'],'abc')
  def test_empty_or_malformed_exports_are_not_green(self):
-  with tempfile.TemporaryDirectory() as t:
+  with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-evidence-') as t:
    p=pathlib.Path(t)/'bad.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('native-detail.log','not-json\n[]\n')
    r=logs.audit_zip(p);self.assertEqual(r['events'],{});self.assertEqual(r['capabilities'],[])
    self.assertEqual(r['files'][0]['unparsedNonemptyRows'],1);self.assertFalse(r['limits']['physicalLeftRightProven'])
  def fixture(self):
-  t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);root=pathlib.Path(t.name)
+  t=fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-evidence-');self.addCleanup(t.cleanup);root=pathlib.Path(t.name)
   (root/'models.cs').write_text('''
 public class IDevice {
  public virtual bool SetLedBrightness(int n) { return true; }
@@ -69,7 +70,7 @@ public class Removed : Parent {
 
 class NamespaceAndAliasTests(unittest.TestCase):
  def test_aliased_asus_base_keeps_real_inherited_callbacks(self):
-  with tempfile.TemporaryDirectory() as tmp:
+  with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-evidence-') as tmp:
    root=pathlib.Path(tmp)
    (root/'IDevice.cs').write_text('namespace HandheldCompanion.Devices; public class IDevice { public virtual bool SetLedStatus(bool value) => true; }',encoding='utf-8')
    (root/'ASUS.cs').write_text('namespace HandheldCompanion.Devices.ASUS { public class ASUS : IDevice {} }',encoding='utf-8')
@@ -79,7 +80,7 @@ class NamespaceAndAliasTests(unittest.TestCase):
    self.assertEqual(result['classChain'],['IDevice','ASUS','ROGAlly'])
    self.assertEqual(result['callbacks']['SetLedStatus']['class'],'IDevice')
  def test_native_identity_alias_does_not_flatten_clr_namespace(self):
-  with tempfile.TemporaryDirectory() as tmp:
+  with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='oem-capability-evidence-') as tmp:
    root=pathlib.Path(tmp)
    (root/'Claw.cs').write_text('namespace HandheldCompanion.Devices.MSI { public class ClawCG3EM : ClawA1M {} }',encoding='utf-8')
    classes=matrix.parse_hc(root)

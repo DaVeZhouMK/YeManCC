@@ -1,4 +1,5 @@
-import { invoke } from './ipc';
+import { invoke, isNativeRuntime } from './ipc';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 export interface DesktopMouseProfile {
   version: 1; preset: number; buttons: number[]; alternate: number[];
@@ -29,10 +30,17 @@ function acceptProfileReply(reply: ProfileReply): ProfileReply {
   return reply;
 }
 export async function desktopMouseProfile(signal?: AbortSignal): Promise<ProfileReply> {
-  return acceptProfileReply(await invoke<ProfileReply>('mouseMode.profile.get', {}, { signal }));
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  const expired = () => Error('电源状态已变化，鼠标配置读取已取消。');
+  if (isNativeRuntime && !permit) throw expired();
+  const reply = await invoke<ProfileReply>('mouseMode.profile.get', permit?.wire ?? {}, { signal });
+  if (permit && !permit.current()) throw expired();
+  return acceptProfileReply(reply);
 }
 export async function writeDesktopMouseProfile(profile: DesktopMouseProfile, base: DesktopMouseProfileState, signal?: AbortSignal): Promise<ProfileReply> {
-  const reply = await invoke<ProfileReply>('mouseMode.profile.set', { profile, expected:base.profile, expectedCustom:base.custom }, { signal });
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('电源状态已变化，请在唤醒后重新保存鼠标配置。');
+  const reply = await invoke<ProfileReply>('mouseMode.profile.set', { ...permit.wire, profile, expected:base.profile, expectedCustom:base.custom }, { signal });
   if (reply?.ok === false && reply.reason === 'desktop-mouse-profile-conflict' && validState(reply))
     throw new DesktopMouseProfileConflict(reply);
   return acceptProfileReply(reply);

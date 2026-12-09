@@ -77,18 +77,18 @@ export function normalizeBootPreparation(raw: unknown, revision: number): BootMo
     if (!object(raw) || raw.schema !== 1 || !isBootModeId(raw.mode) || typeof raw.enabled !== 'boolean' ||
         !Number.isSafeInteger(raw.revision) || Number(raw.revision) < 0 || Number(raw.revision) > revision ||
         !(raw.observedBoot === null || typeof raw.observedBoot === 'string' && raw.observedBoot.length > 0 && raw.observedBoot.length <= 500) ||
-        !['preparing', 'prepared', 'partial'].includes(String(raw.status)) || !object(raw.steps) ||
+        typeof raw.status !== 'string' || !['preparing', 'prepared', 'partial'].includes(raw.status) || !object(raw.steps) ||
         Object.keys(raw.steps).some(key => !(BOOT_PREPARATION_STEPS as readonly string[]).includes(key))) return;
     const steps = {} as BootModePreparation['steps'];
     for (const id of BOOT_PREPARATION_STEPS) {
         const row = raw.steps[id];
-        if (!object(row) || !['waiting', 'requested', 'confirmed', 'failed', 'skipped'].includes(String(row.state)) ||
+        if (!object(row) || typeof row.state !== 'string' || !['waiting', 'requested', 'confirmed', 'failed', 'skipped'].includes(row.state) ||
             row.detail !== undefined && typeof row.detail !== 'string' || row.observed !== undefined && !object(row.observed) ||
             row.state === 'confirmed' && (!object(row.observed) || Object.keys(row.observed).length === 0)) return;
         if (row.state === 'skipped' && !(raw.mode === 'global' && id !== 'steam')) return;
         if (row.state === 'confirmed') {
             const observed = row.observed as Record<string, unknown>;
-            if (id === 'legacyMouse' && !['removed', 'not-present-or-unrelated-preserved'].includes(String(observed.legacyJoyxoff))) return;
+            if (id === 'legacyMouse' && observed.legacyJoyxoff !== 'removed' && observed.legacyJoyxoff !== 'not-present-or-unrelated-preserved') return;
             if (id === 'windows') {
                 const xbox = raw.enabled && (raw.mode === 'xbox' || raw.mode === 'xbox-steam');
                 if (raw.mode === 'global' || observed.startupValue !== (xbox ? 1 : 0) ||

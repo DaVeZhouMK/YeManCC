@@ -1561,8 +1561,8 @@ public:
         entry.value("bindingRevision",uint64_t{0})==revision&&pendingMediaRefresh(entry,"dynamic")&&
         entry.value("selectedVideo",Json::object())==selected;
   }
-  Json claim(const std::string &token) {
-    Lock lock(root_);auto j=load();
+  Json claim(const std::string &token,const std::function<bool()>& current={}) {
+    Lock lock(root_);requireCommitCurrent(current);auto j=load();
     if (!policyAllowed(j,token) || !j.value("resourcePauseReason",std::string{}).empty() ||
         j["active"].size()>=size_t(permittedDownloadLanes(j,token))) return nullptr;
     const auto time=now();
@@ -1591,7 +1591,7 @@ public:
             queued["state"]="unavailable";queued["autoStopped"]=true;queued["retryAt"]=0;
             queued["stopReason"]=exhausted?"automatic-time-budget-exhausted":"automatic-attempt-budget-exhausted";
           }
-          save(j,false);return nullptr;
+          save(j,false,nullptr,nullptr,nullptr,current);return nullptr;
         }
         queued["sharedSleepWindow"]=std::move(window);
       }
@@ -1604,10 +1604,10 @@ public:
     target["heartbeatAt"]=now();target["bytes"]=0;target["totalBytes"]=0;target["phase"]="resolving";
     j["jobs"][key]["state"]="running";j["active"][key]=target;
     j["current"]=target;j["sessionClaimed"]=true;j["phase"]="resolving";
-    j["heartbeatAt"]=now();save(j,false);return target;
+    j["heartbeatAt"]=now();save(j,false,nullptr,nullptr,nullptr,current);return target;
   }
   void result(const std::string &token, const std::string &key, bool ok,
-              const std::string &reason = {}, int64_t retryAt = 0, const std::string& identityStamp = {}, const Json& shortcutObservation = Json{}, const Json& identityObservation = Json{}, TimeoutStage timeoutStage = TimeoutStage::unreported, const Json* expiredClaim = nullptr) {
+              const std::string &reason = {}, int64_t retryAt = 0, const std::string& identityStamp = {}, const Json& shortcutObservation = Json{}, const Json& identityObservation = Json{}, TimeoutStage timeoutStage = TimeoutStage::unreported, const Json* expiredClaim = nullptr, const std::function<bool()>& commitCurrent = {}) {
     update(token, [&](Json &j) {
       if (powerPolicy::blocked()||j.value("wallpaperPowerCancelledSession",std::string{})==token||j.value("sharedSleepCancelledSession",std::string{})==token)return;
       if (!j["jobs"].contains(key))
@@ -1734,12 +1734,12 @@ public:
       j["current"] = Json::object();
       j["heartbeatAt"] = now();
       j["taskStartedAt"] = 0;
-    });
+    },commitCurrent);
   }
-  bool promoteIdentity(const std::string& token,const Json& target) {
+  bool promoteIdentity(const std::string& token,const Json& target,const std::function<bool()>& current={}) {
     // The claimed source, its cache use and retirement form one root-locked
     // handoff. A later account/shortcut epoch cannot borrow an old callback.
-    Lock transaction(root_);auto state=load();const auto key=stringField(target,"key");
+    Lock transaction(root_);requireCommitCurrent(current);auto state=load();const auto key=stringField(target,"key");
     if(!allowed(state,token)||!state["jobs"].contains(key)||!state["active"].contains(key))return false;
     const auto source=state["jobs"][key],active=state["active"][key];const auto revision=target.value("provenanceRevision",uint64_t{0});
     if(!source.value("identityPending",false)||!active.value("identityPending",false)||
@@ -1752,10 +1752,10 @@ public:
     const auto destination=state["jobs"].value(targetKey(resolved),Json::object());
     const auto sourceAdmission=source.value("admissionRevision",uint64_t{0}),destinationAdmission=destination.value("admissionRevision",uint64_t{0});
     const bool retainDestination=!destination.empty()&&(destinationAdmission>sourceAdmission||(!sourceAdmission&&!destinationAdmission));
-    store.registerEntry(resolved);
+    store.registerEntry(resolved,current);
     // A late lookup supplies identity, not a newer play/provenance observation.
     // Retain a newer canonical admission (or an unversioned legacy destination).
-    enqueue(Json::array({retainDestination?destination:resolved}),token,Json::object(),target);
+    enqueue(Json::array({retainDestination?destination:resolved}),token,Json::object(),target,nullptr,current);
     const auto accepted=load();
     if(!accepted["jobs"].contains(targetKey(resolved))){
       const auto media=store.resolve(resolved);
@@ -1764,7 +1764,7 @@ public:
     bool promoted=false;const bool applied=update(token,[&](Json& j){if(!downloadsEnabled(j)||policyBlocked(j)||!j.value("resourcePauseReason",std::string{}).empty())return;
       if(!j["jobs"].contains(key)){promoted=j["jobs"].contains(targetKey(resolved));return;}
       if(j["jobs"][key].value("identityPending",false)&&j["jobs"][key].value("provenanceRevision",uint64_t{0})==revision){j["jobs"].erase(key);j["active"].erase(key);j["current"]=Json::object();j["heartbeatAt"]=now();promoted=true;}
-    });return applied&&promoted;
+    },current);return applied&&promoted;
   }
   void deferUnsupportedQuality(const std::string& token,const std::function<bool()>& current={}){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("qualityUpgradeRevision",uint64_t{0})>0){job["retryAt"]=now()+3600000;job["lastError"]="download-quality-worker-upgrade-required";}},current);}
   void deferUnsupportedIdentities(const std::string& token,const std::function<bool()>& current={}){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("identityPending",false)){job["retryAt"]=now()+3600000;job["lastError"]="download-identity-worker-upgrade-required";}},current);}

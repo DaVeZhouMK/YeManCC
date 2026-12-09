@@ -296,13 +296,21 @@ function Read-YmccOrdinaryUndoRow($File) {
 }
 function Test-YmccUpdaterUserSettingsTarget([string]$Root,[string]$Relative,[switch]$ProtectContainers) {
     if (!$pcDir) { return $false }
-    $base=[IO.Path]::GetFullPath($pcDir).Replace('/','\').TrimEnd('\')
     $target=[IO.Path]::GetFullPath((Join-Path $Root $Relative)).Replace('/','\').TrimEnd('\')
+    $configRoots=@()
+    if ($exeDir) { $configRoots += Join-Path $exeDir 'PowerControl' }
+    $configRoots += $pcDir
     # Ordinary file publication may retire a directory, so protect these
     # exact ancestor names without excluding managed children or old restore rows.
-    if ($ProtectContainers -and $target.Equals($base,[StringComparison]::OrdinalIgnoreCase)) { return $true }
-    if (!$target.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)) { return $false }
-    $path=$target.Substring($base.Length+1)
+    $path=$null
+    foreach ($configRoot in $configRoots) {
+        $base=[IO.Path]::GetFullPath($configRoot).Replace('/','\').TrimEnd('\')
+        if ($ProtectContainers -and $target.Equals($base,[StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if (!$target.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)) { continue }
+        $path=$target.Substring($base.Length+1)
+        break
+    }
+    if ($null -eq $path) { return $false }
     if ($ProtectContainers -and $path -match '\A(?:Sleep|ui-background)\z') { return $true }
     # Mirror PowerControl/settings-baseline.json and the package ownership
     # filter; incoming settings or manifests cannot expand this exclusion.
@@ -351,12 +359,12 @@ function Copy-YmccPendingOrdinaryUndo($Result,[string]$NewRoot) {
     # A killed copy therefore cannot strand the prior journal's evidence.
     for ($i=$Result.pending.Count-1; $i -ge 0; $i--) {
         $record=$Result.pending[$i]; $row=$record.row
-        $key=('{0:D10}-{1}' -f ($Result.pending.Count-$i),[guid]::NewGuid().ToString('N'))
+)YMCCRECOVERY"
+R"YMCCRECOVERY(        $key=('{0:D10}-{1}' -f ($Result.pending.Count-$i),[guid]::NewGuid().ToString('N'))
         if ($row.before) {
             $old=Resolve-YmccDeckyPath $record.file.DirectoryName ($record.file.BaseName+'.bin')
             $next=Join-Path $NewRoot ($key+'.bin')
-)YMCCRECOVERY"
-R"YMCCRECOVERY(            try { Write-YmccOrdinaryPreimage $old $next }
+            try { Write-YmccOrdinaryPreimage $old $next }
             catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { throw [IO.InvalidDataException]::new('UPDATE_ORDINARY_UNDO_PREIMAGE_MISSING', $_.Exception) }
             Assert-YmccOrdinaryPreimage $next $row.before
         }
@@ -474,14 +482,14 @@ function Copy-YmccManagedFile([string]$Source, [string]$Root, [string]$Relative,
             Clear-YmccManagedReadOnly $target
             $replacingTarget=$true
             [IO.File]::Replace($temporary,$target,[NullString]::Value)
-            $replacingTarget=$false
+)YMCCRECOVERY"
+R"YMCCRECOVERY(            $replacingTarget=$false
             $restoreTargetReadOnly=$false
         } else {
             if ($entry.backup -or $entry.lost) { throw 'UPDATE_ORIGINAL_TARGET_DISAPPEARED' }
             [IO.File]::Move($temporary,$target)
         }
-)YMCCRECOVERY"
-R"YMCCRECOVERY(        $publishing=$false
+        $publishing=$false
         $entry.written=$true
         if ($forwardId) { try { Clear-YmccReverseFileIntent $forwardId -ForwardDirectory } catch { Add-YmccInstallIssue 'clear-directory-intent' $_ } }
         if ((Get-YmccDeckyHash $target) -cne $expected) { throw 'UPDATE_INSTALLED_FILE_HASH_MISMATCH' }
@@ -610,12 +618,12 @@ function Recover-YmccPawnioInterruptedSwap([string]$Path,[string]$Root) {
     if (!$targetExists) {
         if (!$backupExists) {
             if ((Read-YmccPawnioSwapIntent $Path) -cne $id) { throw 'UPDATE_TDP_INTENT_CHANGED' }
-            [IO.File]::Move($Path,($Path+'.missing-backup-'+[guid]::NewGuid().ToString('N')))
+)YMCCRECOVERY"
+R"YMCCRECOVERY(            [IO.File]::Move($Path,($Path+'.missing-backup-'+[guid]::NewGuid().ToString('N')))
             try { throw 'UPDATE_TDP_BACKUP_MISSING' } catch { Add-YmccInstallIssue 'recover-tdp-intent' $_ }
             return
         }
-)YMCCRECOVERY"
-R"YMCCRECOVERY(        if ($backupDirectory) { Rename-DirectoryChecked $backup $target 'PawnIO interrupted restore' }
+        if ($backupDirectory) { Rename-DirectoryChecked $backup $target 'PawnIO interrupted restore' }
         else { [IO.File]::Move($backup,$target) }
     }
     Clear-YmccPawnioSwapIntent $Path $id
@@ -752,9 +760,9 @@ function Restore-OrdinaryFiles {
                     if (![IO.Directory]::Exists($retired) -or $retired -ine $entry.retired) { throw 'UPDATE_ROLLBACK_PREIMAGE_UNAVAILABLE' }
                     $savedNew=$null
                     if ($entry.written) {
-                        if (![IO.File]::Exists($target) -or (Get-YmccOrdinaryFileHash $target) -cne $entry.expected) { throw 'UPDATE_ROLLBACK_TARGET_CHANGED' }
 )YMCCRECOVERY"
-R"YMCCRECOVERY(                        # Retain the published bytes until the old directory has its name back.
+R"YMCCRECOVERY(                        if (![IO.File]::Exists($target) -or (Get-YmccOrdinaryFileHash $target) -cne $entry.expected) { throw 'UPDATE_ROLLBACK_TARGET_CHANGED' }
+                        # Retain the published bytes until the old directory has its name back.
                         $reverseId=[guid]::NewGuid().ToString('N')
                         $temporary=Join-Path $parent ('.ymcc-reverse-'+$reverseId)
                         Write-YmccReverseFileIntent $target $reverseId $entry.expected
@@ -880,10 +888,10 @@ function Set-YmccInstallJournal([string]$Phase,[switch]$RepairPending,[switch]$F
         $creation=$self.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()
         if($FinalizeCleanup){
             if($Phase -cne 'committed' -or $j.phase -cne 'committed' -or !$j.repairPending -or $RepairPending -or
-                $j.helperPid -ne $self.Id -or $j.helperCreation -cne $creation){throw 'UPDATE_RECOVERY_CLEANUP_TRANSITION_INVALID'}
-            $j.PSObject.Properties.Remove('repairPending')
 )YMCCRECOVERY"
-R"YMCCRECOVERY(        }elseif(!$allowed.ContainsKey($j.phase) -or $Phase -cnotin $allowed[$j.phase]){throw 'UPDATE_RECOVERY_PHASE_TRANSITION_INVALID'}
+R"YMCCRECOVERY(                $j.helperPid -ne $self.Id -or $j.helperCreation -cne $creation){throw 'UPDATE_RECOVERY_CLEANUP_TRANSITION_INVALID'}
+            $j.PSObject.Properties.Remove('repairPending')
+        }elseif(!$allowed.ContainsKey($j.phase) -or $Phase -cnotin $allowed[$j.phase]){throw 'UPDATE_RECOVERY_PHASE_TRANSITION_INVALID'}
         if($BaselineRestored){
             if($Phase -cne 'repair-required' -or $j.rollbackBaselineUnverified){throw 'UPDATE_RECOVERY_BASELINE_TRANSITION_INVALID'}
             $j|Add-Member -NotePropertyName rollbackBaselineUnverified -NotePropertyValue $false -Force

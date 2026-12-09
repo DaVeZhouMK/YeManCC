@@ -6,6 +6,7 @@ state.gameBarControllerWindows=0;
 export const registry={
  async read(root:string,path:string,name:string){record('common.read.registry',{root,path,name});if(root!=='HKCU'||path!=='Software\\Microsoft\\GameBar'||name!=='UseNexusForGameBarEnabled')throw Error('Unexpected browser registry target');return state.gameBarControllerWindows;},
  async write(root:string,path:string,name:string,value:number){record('common.write.registry',{root,path,name,value});if(root!=='HKCU'||path!=='Software\\Microsoft\\GameBar'||name!=='UseNexusForGameBarEnabled'||![0,1].includes(value))throw Error('Unexpected browser registry write');state.gameBarControllerWindows=value;return true;},
+ async readGameBarController(scope:readonly number[],revision:number){if(!['1:0:0','2:0:0'].includes(scope.join(':'))||revision!==1)throw Error('Missing Game Bar read scope');return registry.read('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled');},
  async writeGameBarController(enabled:boolean,scope:readonly number[],revision:number){if(scope.join(':')!=='1:0:0'||revision!==1)throw Error('Missing Game Bar power scope');return registry.write('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled',Number(enabled));}
 };
 export const isNativeRuntime=true;
@@ -68,9 +69,9 @@ export async function createTask(name:string){
 export async function invoke(command:string,args:any){
  if(command!=='updateAccel.bootTask')return invokeRuntimePort(command,args);
  if('enabled' in args){record('common.write.networkTask',args);networkTaskEnabled=args.enabled?(networkTaskPresent&1||networkTaskPresent&2):0;}
- else if('restore' in args){if(args.expectedPresent!==networkTaskPresent||args.expectedEnabled!==networkTaskEnabled)return {ok:false};record('common.write.networkTask',args);networkTaskEnabled=args.restore;}
+ else if('restore' in args){if(args.expectedPresent!==networkTaskPresent||args.expectedEnabled!==networkTaskEnabled||args.expectedCoordinated!==0)return {ok:false};record('common.write.networkTask',args);networkTaskEnabled=args.restore;}
  else record('common.read.networkTask');
- return {ok:true,present:networkTaskPresent,enabled:networkTaskEnabled};
+ return {ok:true,present:networkTaskPresent,enabled:networkTaskEnabled,coordinated:0};
 }
 export const DESKTOP_MODE_BOOT_TASK='桌面模式-开机设置为桌面模式';
 export async function taskExists(name:string){
@@ -84,7 +85,9 @@ export async function readBootMirrorState(){record('common.read.bootMirror');ret
 export async function readBootRtssState(){record('common.read.rtss');return false;}
 export async function readHardwareGpuSchedule(){record('common.read.gpuSchedule');return false;}
 export async function readSettingsSection(section:string){record('common.read.settings',section);return copy(settings[section]||{});}
+export async function readPersistedDynamicBackgroundEnabled(){return (await readSettingsSection('ui')).dynamicBackgroundEnabled===true;}
 export async function saveWallpaperPosition(){throw Error('Wallpaper position is outside this fixture scope');}
+export async function saveWallpaperTuning(){throw Error('Wallpaper tuning is outside this fixture scope');}
 export async function saveSettingsSection(section:string,value:any){
  record('common.write.settings',{section,value});
  const fixture=(window as any).__bootCommonFixture;

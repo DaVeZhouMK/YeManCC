@@ -1,6 +1,6 @@
 // Independent browser proof: actual status component/IPC/lifecycle, and the two
 // views' exact persona/power control fragments. Does not run the full-page gate.
-// Usage: node tools/usbip_upgrade_status_browser_selftest.mjs --out <fresh-output-directory>
+// Usage: node tools/usbip_upgrade_status_browser_selftest.mjs --stdout-only | --out <fresh-output-directory>
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,28 +9,41 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { build, stop } from 'esbuild';
 import { parse, compileScript, compileStyle } from 'vue/compiler-sfc';
+import { bootFixtureChildEnvironment, createBootFileScratch, displayOwnerDirectory, launchBootBrowser,
+  reserveBootFixtureReport, writeBootFixtureFile } from './boot_modes_fixture/harness.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-assert.equal(process.argv.length, 4, 'Usage: --out <fresh-output-directory>');
-assert.equal(process.argv[2], '--out');
-const out = path.resolve(process.argv[3]);
-assert(!fs.existsSync(out), 'Use a fresh output directory and retain failed evidence');
-assert(!out.startsWith(repo + path.sep), 'Keep evidence outside the shared repository');
-fs.mkdirSync(out, { recursive: true });
+const [mode, output, ...rest] = process.argv.slice(2);
+assert(!rest.length && (mode === '--stdout-only' ? output === undefined : mode === '--out' && output),
+  'Usage: --stdout-only or --out <fresh-output-directory>');
+assert(!process.env.SELENIUM_REMOTE_URL, 'USBIP fixture requires a local browser');
+const out = output === undefined ? undefined : displayOwnerDirectory(output);
+if (out) {
+  const relative = path.relative(repo, out);
+  assert(relative === '..' || relative.startsWith('..' + path.sep), 'Keep evidence outside the shared repository');
+  fs.mkdirSync(out);
+}
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const { chromium } = createRequire(path.join(runtime, '_usbip-browser.cjs'))('playwright');
+const loadBrowser = () => createRequire(path.join(runtime, '_usbip-browser.cjs'))('playwright').chromium;
 const receipt = { schemaVersion: 1, status: 'running', startedAt: new Date().toISOString(),
   scope: 'Actual USBIP component, bridge IPC and visibility lifecycle; exact view control fragments with memory actions',
   realYmcc: false, deviceWrites: false, steamUsed: false, physicalGamepad: false, fullPageNavigationGateRun: false,
-  sources: [], checks: [], errors: [] };
+  sources: [], checks: [], errors: [], screenshots: [] };
+if (out) reserveBootFixtureReport(out, 'result.json', 'USBIP browser fixture', receipt, ['source','fixture.js','index.html']);
 const sources = new Map(), styles = [];
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function source(file) {
-  const bytes = fs.readFileSync(file); sources.set(file, sha(bytes));
-  const target = path.join(out, 'source', path.relative(repo, file));
-  fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, bytes);
+  const bytes = fs.readFileSync(file), digest = sha(bytes);
+  if (sources.has(file)) assert.equal(sources.get(file), digest, `Source changed while building: ${file}`);
+  else if (out) {
+    const target = path.join(out, 'source', path.relative(repo, file));
+    const directory = displayOwnerDirectory(path.dirname(target));
+    fs.mkdirSync(directory, { recursive: true });
+    displayOwnerDirectory(directory);
+    fs.writeFileSync(target, bytes, { flag: 'wx' });
+  }
+  sources.set(file, digest);
   return bytes.toString('utf8');
 }
-source(fileURLToPath(import.meta.url));
 function viewFragment(file, className) {
   const text = source(path.join(repo, file)); const { descriptor, errors } = parse(text, { filename: file });
   assert.deepEqual(errors, []);
@@ -55,24 +68,33 @@ function viewFragment(file, className) {
   if (file.endsWith('SettingsView.vue')) return control.loc.source;
   return [control, status].sort((a, b) => a.loc.start.offset - b.loc.start.offset).map(n => n.loc.source).join('\n');
 }
+
+const imports = `import {ref} from 'vue';import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';import InlineIcon from '@/components/InlineIcon.vue';`;
+let fragments;
+function makeFragments() {
 const controllerFragment = viewFragment('src/views/ButtonMappingView.vue', 'persona-actions');
 const gyroFragment = viewFragment('src/views/GyroMotionView.vue', 'gyro-power-row');
 const settingsFragment = viewFragment('src/views/SettingsView.vue', 'card usbip-settings-card');
-const imports = `import {ref} from 'vue';import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';import InlineIcon from '@/components/InlineIcon.vue';`;
-const fragments = {
+return {
   'settings-fragment.vue': `<script setup>${imports}const active=true;</script><template><div data-view="settings">${settingsFragment}</div></template>`,
   'controller-fragment.vue': `<script setup>${imports}
 const visiblePersonaOptions=[{value:'disabled',label:'本机手柄'},{value:'steamdeck',label:'Steam Deck'},{value:'dualsense-edge',label:'PS5'},{value:'xbox360',label:'Xbox'}];
-const displayPersona=ref('disabled'),gameLocked=false,targetBusy=false,startProtectionLocked=false,externalPriorityBusy=false,profileRemovalBusy=false,snapshot={},virtualTargetPolicy={};
-const virtualTargetSelectionError=()=>'';function onPersona(value){displayPersona.value=value;window.f.actions.push(value)};
+const displayPersona=ref('disabled'),gameLocked=false,targetBusy=false,startProtectionLocked=false,externalPriorityBusy=false,frontendIsolationBusy=false,profileRemovalBusy=false,snapshot={};
+const controllerTargetSelectionError=()=>'';function onPersona(value){displayPersona.value=value;window.f.actions.push(value)};
 </script><template><section class="controller-page controller-paged card" data-view="controller"><h2>控制器 · 内存 IPC</h2><p>未连接物理手柄</p><div class="persona-block">${controllerFragment}</div></section></template>`,
   'gyro-fragment.vue': `<script setup>${imports}
-const gyroPowerState='unknown',gyroPowerText='陀螺仪未识别',gyroPowerClass='',controlsLocked=false,virtualPadLink=ref(true);
+const gyroPowerState='unknown',gyroPowerLabel='未识别',gyroRequested=false,controlsLocked=false,virtualPadLink=ref(true);
 function toggleGyroPower(){window.f.actions.push('gyro')};function toggleVirtualPadLink(){virtualPadLink.value=!virtualPadLink.value;window.f.actions.push('link')};
 </script><template><section class="gyro-integrated-page card" data-view="gyro"><h2>陀螺仪 · 内存 IPC</h2><p>未连接物理手柄</p>${gyroFragment}</section></template>`,
 };
+}
 const entry = `import {createApp,h,KeepAlive,ref,nextTick} from 'vue';
 import Controller from 'controller-fragment.vue';import Gyro from 'gyro-fragment.vue';import Settings from 'settings-fragment.vue';
+import {getUiVisibilityState,startUiPowerReconciliation} from '@/bridge/uiLifecycle';
+import {getSharedPowerLifecycle} from '@/bridge/powerLifecycleState';
+const powerReconciliation=startUiPowerReconciliation();
+window.f.powerState=()=>({visibility:getUiVisibilityState(), power:getSharedPowerLifecycle()});
+window.f.stopPower=powerReconciliation.stop;
 window.f.refreshBaseline=window.f.counts().refreshListeners;
 let app,shown;const Empty={render:()=>h('div',{'data-empty':''},'其他页面')};
 window.mount=async view=>{app?.unmount();shown=ref(true);window.__fixtureView=view;const component={controller:Controller,gyro:Gyro,settings:Settings}[view];
@@ -101,7 +123,7 @@ window.f={shiftWallClock(ms){wallClockOffset+=ms},tickProgress(ms){progressElaps
  event(event,data={}){for(const listener of nativeListeners)listener({data:{event,data}})},
  emit(phase,extra={}){this.event('gamepad.driverSetup',this.snapshot(phase,extra))},
  counts(){return{status:tracked.get('ipc:gamepad.driverSetup')?.size||0,visibility:tracked.get('ui:visibility')?.size||0,timers:activeTimers.size,reads:this.requests.length,abortCallbacks:abortCallbacks.size,refreshListeners:[...tracked].filter(([name])=>name==='focus'||name.startsWith('ipc:window.')).reduce((sum,[,listeners])=>sum+listeners.size,0)-(this.refreshBaseline||0)}}};
-window.chrome={webview:{addEventListener(name,listener){if(name==='message')nativeListeners.push(listener)},postMessage(message){if(message.cmd!=='gamepad.driverSetup.get')throw Error('Unexpected IPC '+JSON.stringify(message));const index=f.requests.push(message)-1;if(f.auto)queueMicrotask(()=>f.reply(index,f.snapshot()))}}};`;
+window.chrome={webview:{addEventListener(name,listener){if(name==='message')nativeListeners.push(listener)},postMessage(message){if(message.cmd==='power.lifecycle'){queueMicrotask(()=>{for(const listener of nativeListeners)listener({data:{id:message.id,result:{known:true,phase:'ready',generation:3,suspendSerial:1,observedNotificationSequence:5,publicationRevision:7,hardwareWritesAllowed:true,notificationPending:false}}})});return}if(message.cmd!=='gamepad.driverSetup.get')throw Error('Unexpected IPC '+JSON.stringify(message));const index=f.requests.push(message)-1;if(f.auto)queueMicrotask(()=>f.reply(index,f.snapshot()))}}};`;
 const plugin = { name: 'usbip-independent-browser', setup(b) {
   b.onResolve({ filter: /^(controller|gyro|settings)-fragment\.vue$/ }, args => ({ path: args.path, namespace: 'fragment' }));
   async function loadVue(file, text) {
@@ -115,29 +137,51 @@ const plugin = { name: 'usbip-independent-browser', setup(b) {
   b.onLoad({ filter: /.*/, namespace: 'fragment' }, args => loadVue(args.path, fragments[args.path]));
   b.onLoad({ filter: /\.vue$/ }, args => loadVue(args.path, source(args.path)));
   b.onLoad({ filter: /\.ts$/ }, args => ({ contents: source(args.path), loader: 'ts', resolveDir: path.dirname(args.path) }));
+  b.onLoad({ filter: /\.svg$/ }, args => ({ contents: source(args.path), loader: 'dataurl' }));
 } };
-let browser;
+let browserRun, buildScratch;
+const tempKeys = ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+const priorTemp = Object.fromEntries(tempKeys.map(key => [key, process.env[key]]));
 const save = () => { receipt.sources = [...sources].map(([file, sha256]) => ({ file: path.relative(repo, file).replaceAll('\\', '/'), sha256 }));
-  fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(receipt, null, 2) + '\n'); };
+  if (out) writeBootFixtureFile(out, 'result.json', JSON.stringify(receipt, null, 2) + '\n'); };
+async function capture(page, name) {
+  const bytes = await page.screenshot({type:'png', fullPage:true});
+  if (out) writeBootFixtureFile(out, name, bytes);
+  receipt.screenshots.push({name, bytes:bytes.length, sha256:sha(bytes)});
+}
 async function check(name, run) {
   try { await run(); receipt.checks.push({ name, status: 'PASS' }); }
   catch (error) { receipt.checks.push({ name, status: 'FAIL', error: error.stack }); throw error; }
   finally { save(); }
 }
 try {
+  buildScratch = createBootFileScratch();
+  const buildEnv = bootFixtureChildEnvironment(buildScratch.root);
+  for (const key of tempKeys) process.env[key] = buildEnv[key];
+  source(fileURLToPath(import.meta.url));
+  fragments = makeFragments();
   const bundle = await build({ stdin: { contents: entry, resolveDir: repo, loader: 'ts' }, bundle: true, write: false,
     platform: 'browser', format: 'iife', loader: { '.png': 'dataurl' }, alias: { '@': path.join(repo, 'src') },
     define: { 'process.env.NODE_ENV': '"production"' }, plugins: [plugin] });
   const tokens = source(path.join(repo, 'src/styles/tokens.css'));
   const html = '<!doctype html><meta charset="utf-8"><style>' + tokens + styles.join('\n') +
     'body{margin:20px;background:#101823;color:#e8edf3;font:14px system-ui}.card{max-width:800px;margin:auto;padding:18px;border-radius:12px;background:#172333;border:1px solid #435163}h2{margin-top:0}.gyro-power-row{display:flex;gap:8px}button{min-height:38px;cursor:pointer}</style><main id="app"></main><script>' + prelude + '</script><script src="/fixture.js"></script>';
-  fs.writeFileSync(path.join(out, 'fixture.js'), bundle.outputFiles[0].contents); fs.writeFileSync(path.join(out, 'index.html'), html);
-  browser = await chromium.launch({ headless: true, executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  if (out) {
+    writeBootFixtureFile(out, 'fixture.js', bundle.outputFiles[0].contents);
+    writeBootFixtureFile(out, 'index.html', html);
+  }
+  browserRun = await launchBootBrowser(loadBrowser, { executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+  const page = await browserRun.browser.newPage({ viewport: { width: 1280, height: 720 } });
+  page.setDefaultTimeout(8000);
   page.on('pageerror', error => receipt.errors.push(error.message));
+  page.on('console', message => { if (message.type() === 'error') receipt.errors.push(message.text()); });
   // Mount the isolated component fixture without navigating a page or product route.
   await page.setContent(html.replace('<script src="/fixture.js"></script>', ''));
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
+  await page.waitForFunction(() => {
+    const {visibility,power}=f.powerState();
+    return visibility.visible && power?.known === true && power.publicationRevision === 7;
+  });
   const phase = () => page.locator('[data-usbip-phase]').getAttribute('data-usbip-phase');
   const waitPhase = async expected => {
     await page.evaluate(async () => { for (let i=0;i<8;++i) await Promise.resolve(); });
@@ -154,9 +198,16 @@ try {
       const before = await page.evaluate(() => f.requests.length);
       await page.evaluate(async view => { f.auto = true; f.session = view + '-' + f.requests.length; f.sequence = 0; await mount(view); }, view);
       await waitPhase('current'); const counts = await page.evaluate(() => f.counts());
-      assert.equal(counts.reads, before + 1); assert.equal(counts.status, 1); assert.equal(counts.visibility, 1); assert.equal(counts.timers, 0);
+      const observed = await page.evaluate(() => ({counts:f.counts(), documentVisibility:document.visibilityState,
+        powerState:f.powerState(), bridgeListeners:nativeListeners.length, args:f.requests.at(-1)?.args, mounted:document.querySelector('[data-view]')?.getAttribute('data-view'),
+        appHtml:document.querySelector('#app')?.innerHTML.slice(0,400), webviewPresent:!!window.chrome?.webview}));
+      const diagnostic = JSON.stringify(observed);
+      assert.equal(counts.reads, before + 1, 'Initial IPC read: ' + diagnostic);
+      assert.equal(counts.status, 1, 'Status subscription: ' + diagnostic);
+      assert.equal(counts.visibility, 1, 'Visibility subscription: ' + diagnostic);
+      assert.equal(counts.timers, 0, 'Idle timers: ' + diagnostic);
       assert.equal(await page.locator('[role="status"]').count(), 0); assert(await page.getByText('未连接物理手柄', { exact: true }).isVisible());
-      await page.screenshot({path:path.join(out,view+'-healthy-'+height+'.png'),fullPage:true});
+      await capture(page, view+'-healthy-'+height+'.png');
     });
     const actionable = view === 'controller' ? page.getByRole('button', { name: 'Steam Deck', exact: true }) : page.getByRole('button', { name: /虚拟手柄联动/ });
     await actionable.focus();
@@ -211,7 +262,7 @@ try {
         assert(await page.locator('[role="status"]').isVisible());assert.equal(await page.locator('.usbip-upgrade-versions').count(),1);
       }
       await page.evaluate(()=>f.emit('current'));await waitPhase('current');
-      await page.screenshot({path:path.join(out,'settings-details-'+height+'.png'),fullPage:true});
+      await capture(page, 'settings-details-'+height+'.png');
       await page.evaluate(async()=>unmount());
     }
     for(const view of ['controller','gyro']) {
@@ -228,7 +279,7 @@ try {
   await check('Settings re-entry and native focus refresh current inventory even when visibility remains true', async () => {
     await page.evaluate(async()=>{f.auto=true;f.session='focus-refresh';f.sequence=0;await mount('settings');});await waitPhase('current');
     await page.evaluate(()=>f.emit('failed',{detail:'USB/IP 升级已停止：Access to the path is denied'}));await waitPhase('failed');const before=await page.evaluate(()=>f.requests.length);
-    await page.evaluate(()=>{for(let i=0;i<100;i++)f.event('window.focus');});await waitPhase('current');assert.equal(await page.evaluate(()=>f.requests.length),before+1);assert.equal(await page.evaluate(()=>f.requests.at(-1).args.refreshUsbip),true);
+    await page.evaluate(()=>{for(let i=0;i<100;i++)f.event('window.focus');});await waitPhase('current');assert.equal(await page.evaluate(()=>f.requests.length),before+1);assert.deepEqual(await page.evaluate(()=>f.requests.at(-1).args),{refreshUsbip:true,powerScope:[3,1,5],powerPublicationRevision:7});
     await page.evaluate(()=>f.emit('failed'));await waitPhase('failed');await page.evaluate(async()=>show(false));assert.equal((await page.evaluate(()=>f.counts())).refreshListeners,0);await page.evaluate(async()=>show(true));await waitPhase('current');
     assert.equal(await page.evaluate(()=>f.requests.length),before+2);await page.evaluate(async()=>unmount());const counts=await page.evaluate(()=>f.counts());assert.equal(counts.refreshListeners,0);assert.equal(counts.timers,0);
     const stopped=counts.reads;await page.evaluate(()=>{f.event('window.focus');window.dispatchEvent(new Event('focus'));});assert.equal(await page.evaluate(()=>f.requests.length),stopped);
@@ -264,7 +315,7 @@ try {
     assert.match(text, /重启 Windows/); assert.doesNotMatch(text, /升级完成|虚拟手柄已经启动/);
     assert.equal(await page.locator('[data-usbip-tone]').getAttribute('data-usbip-tone'), 'warning');
     assert.equal(await page.evaluate(() => f.actions.length), actions);
-    await page.screenshot({ path: path.join(out, 'native-reboot-required-1280x800.png'), fullPage: true });
+    await capture(page, 'native-reboot-required-1280x800.png');
   });
   await check('Representative recovery states fit 1280x720/800 without horizontal overflow', async () => {
     for (const height of [720, 800]) for (const view of ['controller', 'gyro']) {
@@ -273,7 +324,7 @@ try {
       await waitPhase('failed');
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       const rect = await page.locator('[role="status"]').boundingBox(); assert(rect && rect.y >= 0 && rect.y + rect.height <= height);
-      await page.screenshot({ path: path.join(out, view + '-1280x' + height + '.png'), fullPage: true });
+      await capture(page, view + '-1280x' + height + '.png');
     }
   });
   await check('Review counterexample 1: checking/installing watchdog expires without renewing on duplicate events or visibility reads', async () => {
@@ -354,7 +405,18 @@ try {
   });
   await page.evaluate(async () => unmount());
   const final = await page.evaluate(() => f.counts()); assert.equal(final.status, 0); assert.equal(final.visibility, 0); assert.equal(final.timers, 0);
-  receipt.finalResources = final; assert.deepEqual(receipt.errors, []); receipt.status = 'PASS';
+  receipt.finalResources = final; await page.evaluate(() => f.stopPower()); assert.deepEqual(receipt.errors, []); receipt.status = 'PASS';
 } catch (error) { receipt.status = 'FAIL'; receipt.error = error.stack; process.exitCode = 1; }
-finally { if (browser) await browser.close(); stop(); receipt.completedAt = new Date().toISOString(); save(); }
-console.log(`${receipt.status}: ${receipt.checks.length} checks; ${out}`);
+finally {
+  const cleanupErrors = [];
+  try { if (browserRun) await browserRun.close(); } catch (error) { cleanupErrors.push({stage:'browser', error:String(error)}); }
+  try { await stop(); } catch (error) { cleanupErrors.push({stage:'bundle', error:String(error)}); }
+  for (const key of tempKeys) {
+    if (priorTemp[key] === undefined) delete process.env[key]; else process.env[key] = priorTemp[key];
+  }
+  try { if (buildScratch && !cleanupErrors.some(row => row.stage === 'bundle')) buildScratch.remove(); }
+  catch (error) { cleanupErrors.push({stage:'build-scratch', error:String(error)}); }
+  if (cleanupErrors.length) { receipt.cleanupErrors = cleanupErrors; receipt.status = 'FAIL'; process.exitCode = 1; }
+  receipt.completedAt = new Date().toISOString(); save();
+}
+console.log(out ? `${receipt.status}: ${receipt.checks.length} checks; ${out}` : JSON.stringify(receipt));

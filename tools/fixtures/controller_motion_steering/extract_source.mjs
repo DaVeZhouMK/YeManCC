@@ -104,6 +104,7 @@ export function freezeNative(repo,out) {
     `    const float cgx=in.cx,cgy=in.cy,cgz=in.cz,psx=0,psy=0,wsx=0,wsy=0;\n`+
     `    const double motionDeltaSeconds=1.0/60.0;\n`+
     `    const bool gyroSubmitAllowed=true,motionTriggered=true,motionProcessorReady=true;\n`+
+    `    const bool reverseMax3LocalPitch=false; // General HC parity, not the MAX 3 override.\n`+
     `    const XINPUT_GAMEPAD pad{};\n${decision.code}\n`+
     `    const bool gamepadMotionPlaneProven=true; bool motionPlaneSteeringYaw=false;\n`+
     `    float motionPlaneGyroMultiplier=0,motionPlaneAccelMultiplier=0;\n`+

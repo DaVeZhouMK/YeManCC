@@ -1504,15 +1504,27 @@ await test('Decky mode snapshot reads the current offline account without online
  assert.equal(f.stats.edits+f.stats.saves+f.stats.overlayWrites,0);
  for(const value of [0,-1,1.5,0x100000000,'42']){f.settings.m_CMInterface.steamid.GetAccountID=()=>value;const bad=await f.fn({operation:'ui.mode.get'});assert(bad.ok&&!('observedAccount' in bad),'mode stays available but invalid account cannot authorize Decky');}
 });
-await test('Decky current-user proof rejects logged-out/stale identities and reuses one native callback offline-to-online',async()=>{
- const f=fixture();f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};f.steamClient.UI={GetUIMode:async()=>4};
- let callback,loginCallback,registrations=0;f.steamClient.User={RegisterForLoginStateChange:cb=>{loginCallback=cb;return {unregister(){}};},RegisterForCurrentUserChanges:cb=>{registrations++;callback=cb;cb({strSteamID:'76561197960265770',bIsOfflineMode:true});}};
- const first=await f.fn({operation:'ui.mode.get'});assert(first.deckyAccountWatchAvailable);const watch=f.window.__YMCC_DECKY_ACCOUNT_WATCH__;
+const modeDeclaration=fs.readFileSync('native/steam_live_script.h','utf8').match(/^inline constexpr const char kUiModeScript\[\] =\s*((?:R"YMSTEAM\([\s\S]*?\)YMSTEAM"\s*)+);/m);
+assert(modeDeclaration,'embedded mode declaration missing');
+const embeddedMode=[...modeDeclaration[1].matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(m=>m[1]).join('');
+for(const [label,script] of Object.entries({source,'embedded-mode':embeddedMode}))await test(label+': Decky current-user proof revokes immediately and recovers only on current readback',async()=>{
+ const f=fixture({source:script});f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};f.steamClient.UI={GetUIMode:async()=>4};
+ let account=42,callback,loginCallback,currentRegistrations=0,loginRegistrations=0;
+ f.settings.m_CMInterface.steamid.GetAccountID=()=>account;
+ f.steamClient.User={RegisterForLoginStateChange:cb=>{loginRegistrations++;loginCallback=cb;},RegisterForCurrentUserChanges:cb=>{currentRegistrations++;callback=cb;cb({strSteamID:'76561197960265770',bIsOfflineMode:true});}};
+ const readMode=()=>f.fn({operation:'ui.mode.get'});
+ assert.equal((await readMode()).deckyAccountWatchAvailable,true);const watch=f.window.__YMCC_DECKY_ACCOUNT_WATCH__;
  let changes=0;const off=watch.subscribe(()=>changes++);callback({strSteamID:'76561197960265770',bIsOfflineMode:false});assert(watch.read(42));
- await f.fn({operation:'ui.mode.get'});assert.equal(registrations,1);assert.equal(changes,1);
- loginCallback('');assert(!watch.read(42),'logout must revoke even while old UI object exists');callback({strSteamID:'0'});assert(!watch.read(42));const out=await f.fn({operation:'ui.mode.get'});assert.equal(out.deckyAccountWatchAvailable,false);
- for(const id of ['76561197960265771','invalid',42,'18446744073709551616']){callback({strSteamID:id});assert(!watch.read(42));}
- callback({strSteamID:'76561197960265770',bIsOfflineMode:true});assert(watch.read(42));off();const before=changes;callback({strSteamID:'0'});assert.equal(changes,before);
+ await readMode();assert.equal(changes,1);
+ loginCallback('');assert(!watch.read(42),'logout must revoke even while old UI object exists');
+ account=0;
+ for(const id of ['0','76561197960265771','invalid',42,'18446744073709551616','76561197960265770']){callback({strSteamID:id});assert(!watch.read(42));}
+ const out=await readMode();assert(out.ok&&!out.mutated);assert.equal(out.observedAccount,undefined);assert.equal(out.deckyAccountWatchAvailable,false);
+ loginCallback('');account=42;assert(!watch.read(42),'same account must wait for fresh mode readback after logout');
+ const beforeReturn=changes,returned=await readMode();assert.equal(returned.observedAccount,42);assert.equal(returned.deckyAccountWatchAvailable,true);assert(watch.read(42));assert(!watch.read(43));assert.equal(changes,beforeReturn+1);
+ await readMode();assert.equal(changes,beforeReturn+1,'healthy mode reads must not emit another notification');
+ assert.equal(currentRegistrations,1);assert.equal(loginRegistrations,1);
+ off();const before=changes;callback({strSteamID:'0'});assert.equal(changes,before);
  assert.deepEqual(f.stats,{edits:0,saves:0,overlayWrites:0,loads:0});
 });
 await test('revoked bridge permits only exact retained-document provenance without restoring its old credentials',async()=>{
@@ -1522,10 +1534,12 @@ await test('revoked bridge permits only exact retained-document provenance witho
  const good=await f.fn({operation:'ui.mode.get'});assert.equal(good.deckyUpdateResidue?.frontendBuildId,'a'.repeat(64));assert.equal(f.window.__YMCC_DECKY_MIRROR__.token,undefined);
  f.window.__YMCC_DECKY_MIRROR__.frontendBuildId='c'.repeat(64);assert.equal((await f.fn({operation:'ui.mode.get'})).deckyUpdateResidue,undefined);
 });
-await test('failed account-hook installation does not accumulate callback registrations on repeated mode reads',async()=>{
- const f=fixture();f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};f.steamClient.UI={GetUIMode:async()=>4};let count=0;
- f.steamClient.User={RegisterForCurrentUserChanges:cb=>{count++;cb({strSteamID:'76561197960265770'});},RegisterForLoginStateChange:()=>{throw Error('native-hook-unavailable');}};
- for(let i=0;i<100;i++){const r=await f.fn({operation:'ui.mode.get'});assert(r.ok&&!r.deckyAccountWatchAvailable);}assert.equal(count,1);
+await test('failed account-hook installation keeps validating live readback without registering again',async()=>{
+ const f=fixture();f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};f.steamClient.UI={GetUIMode:async()=>4};let currentAttempts=0,loginAttempts=0;
+ f.steamClient.User={RegisterForCurrentUserChanges:cb=>{currentAttempts++;cb({strSteamID:'76561197960265770'});},RegisterForLoginStateChange:()=>{loginAttempts++;throw Error('native-hook-unavailable');}};
+ for(let i=0;i<100;i++){const r=await f.fn({operation:'ui.mode.get'});assert(r.ok&&!r.mutated&&r.deckyAccountWatchAvailable);assert.equal(r.observedAccount,42);}
+ f.settings.m_CMInterface.steamid.GetAccountID=()=>0;const gone=await f.fn({operation:'ui.mode.get'});assert(gone.ok&&!gone.deckyAccountWatchAvailable);assert.equal(gone.observedAccount,undefined);
+ assert.equal(currentAttempts,1);assert.equal(loginAttempts,1);
 });
 }
 if (selectedCaseNames.length) assert.deepEqual([...results].sort(), [...selectedCaseNames].sort(), 'steam live selected case set mismatch');

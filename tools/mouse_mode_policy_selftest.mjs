@@ -10,7 +10,8 @@ for(let i=0;i<args.length;++i){
 assert.equal(positional.length,1,'Expected one evidence directory');
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(positional[0]);fs.mkdirSync(out,{recursive:true});
 const inputs=[mainSource||'native/main.cpp','native/game_application_catalog.h','native/game_library_blacklist_entries.h','native/mouse_mode_application_rules.h','tools/fixtures/legion_motion_consumer/extract_main.mjs','native/mouse_mode_policy.h','native/mouse_mode_foreground.h','native/mouse_mode_foreground_rules.h','native/sleep_power_state.h','tools/mouse_mode_policy_selftest.cpp','deps/json/json.hpp'];const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');const hashes=Object.fromEntries(inputs.map(f=>[f,hash(path.resolve(root,f))]));
-const prefix=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');const results=[];
+const inherited=process.env.YMCC_MOUSE_FIXTURE_INHERIT_TOOLCHAIN==='1';
+const prefix=inherited?'@echo off\r\n':calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');const results=[];
 const variants=selected==='mode-save'?['Checked','Optimized','ignore-mode-save-failure','ignore-mode-save-conflict']:selected?['Checked','Optimized','release-retry-disabled','release-retry-no-backoff','release-retry-no-context-check','stale-off-publication']:['Checked','Optimized','desktop-guard-removed','old-shell-class-filter','stale-off-publication','old-desktop-only','category-guards-removed'];
 for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-still-debounced']:selected==='joy-speed'?['Checked','Optimized','joy-still-debounced']:selected==='isolation-stop'||selected==='shortcut-modes'||selected==='application-copy-boundary'?['Checked','Optimized']:variants){
  // Variant logs are evidence; the compiler tree always has a fresh owner.
@@ -63,9 +64,10 @@ for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-
  const holdEnd=holdTail<0?-1:holdStart+holdTail;
  assert.ok(holdStart>=0&&holdEnd>holdStart,'Missing actual legacy hold branch');
  fs.writeFileSync(path.join(dir,'mouse_legacy_hold_consumer.inc'),main.slice(holdStart,holdEnd));
- fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
+ fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseConfigPowerExpired','mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
  fs.copyFileSync(path.join(root,'native/mouse_mode_application_rules.h'),path.join(dir,'mouse_mode_application_rules.h'));
- const cmd=prefix+'set "CL="\r\nset "_CL_="\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 '+(variant==='Checked'?'/Od /RTC1 /MDd':'/O2 /MD')+' /I"'+dir+'" /I"'+root+'/native" /I"'+root+'/deps/json" "'+root+'/tools/mouse_mode_policy_selftest.cpp" /Fo"'+dir+'/test.obj" /Fe"'+dir+'/test.exe"\r\nexit /b %errorlevel%\r\n';fs.writeFileSync(path.join(dir,'compile.cmd'),cmd);
+ const runtime=inherited?(variant==='Checked'?'/MTd':'/MT'):(variant==='Checked'?'/MDd':'/MD');
+ const cmd=prefix+'set "CL="\r\nset "_CL_="\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 '+(variant==='Checked'?'/Od /RTC1':'/O2')+' '+runtime+' /I"'+dir+'" /I"'+root+'/native" /I"'+root+'/deps/json" "'+root+'/tools/mouse_mode_policy_selftest.cpp" /Fo"'+dir+'/test.obj" /Fe"'+dir+'/test.exe"\r\nexit /b %errorlevel%\r\n';fs.writeFileSync(path.join(dir,'compile.cmd'),cmd);
  const build=spawnSync('cmd.exe',['/d','/c',path.join(dir,'compile.cmd')],{encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(evidence,'build.log'),build.stdout+'\n'+build.stderr);assert.equal(build.status,0,'Policy compilation failed: '+dir);
  const scenario=variant==='stale-off-publication'?'readback-epoch-fence':variant==='release-retry-no-context-check'?'current-context-and-mode':'stable-game-provider-recovers';
  const selection=selected==='mode-save'||selected==='desktop-speed'||selected==='joy-speed'||selected==='application-copy-boundary'?selected:selected?(variant==='Checked'||variant==='Optimized'?selected:'release-retry:'+scenario):null;
@@ -80,6 +82,10 @@ for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-
   assert.equal(resolved,dir,'Build directory identity changed');
   assert.equal(path.dirname(resolved),evidenceRoot,'Build directory escaped evidence root');
   assert.ok(path.basename(resolved).startsWith('.mouse-policy-build-'),'Build directory owner mismatch');
+  const retired=fs.readdirSync(resolved,{withFileTypes:true}).filter(entry=>entry.isFile()).map(entry=>{
+   const file=path.join(resolved,entry.name);return {name:entry.name,bytes:fs.statSync(file).size,sha256:hash(file)};
+  });
+  fs.writeFileSync(path.join(evidence,'retired-build-files.json'),JSON.stringify(retired,null,2));
   fs.rmSync(resolved,{recursive:true,maxRetries:3,retryDelay:100});
  }
 }

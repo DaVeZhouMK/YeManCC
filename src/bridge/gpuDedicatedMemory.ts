@@ -1,7 +1,7 @@
 import { invoke } from './ipc';
 import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 
-export function captureDedicatedMemoryWrite() {
+export function captureDedicatedMemoryPower() {
   const power = getSharedPowerLifecycle();
   const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
   const powerPublicationRevision = power?.publicationRevision;
@@ -13,7 +13,7 @@ export function captureDedicatedMemoryWrite() {
       sharedPowerOperationKey(live) === key;
   } };
 }
-type DedicatedMemoryWrite = NonNullable<ReturnType<typeof captureDedicatedMemoryWrite>>;
+export type DedicatedMemoryPower = NonNullable<ReturnType<typeof captureDedicatedMemoryPower>>;
 export type DedicatedMemoryProvider = 'intel-gmm' | 'rog-apu' | 'rog-vram';
 export type DedicatedMemoryVerification = 'none' | 'pending_restart' | 'verified' | 'default_read' | 'unconfirmed' | 'driver_changed' | 'not_effective';
 export interface DedicatedMemoryOption { id: string; raw: number; capacityMiB: number | null; removeOverride: boolean }
@@ -72,7 +72,11 @@ export function dedicatedMemoryStatus(state: DedicatedMemorySnapshot): string {
   }
 }
 export const gpuDedicatedMemory = {
-  read: () => invoke<unknown>('gpu.dedicatedMemory.get', {}, { timeoutMs: 10000 }),
-  save: (fence: string, option: string, permit: DedicatedMemoryWrite) =>
+  read: async (permit: DedicatedMemoryPower, signal?: AbortSignal) => {
+    if (signal?.aborted || !permit.current()) return null;
+    const result = await invoke<unknown>('gpu.dedicatedMemory.get', permit.wire, { timeoutMs: 10000, signal });
+    return !signal?.aborted && permit.current() ? result : null;
+  },
+  save: (fence: string, option: string, permit: DedicatedMemoryPower) =>
     permit.current() ? invoke<unknown>('gpu.dedicatedMemory.set', { fence, option, confirmed: true, ...permit.wire }, { timeoutMs: 15000 }) : Promise.resolve(null),
 };

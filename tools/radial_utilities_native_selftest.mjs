@@ -4,13 +4,15 @@ const root=path.resolve(import.meta.dirname,'..'),out=process.argv[2]&&path.reso
 const inputs=['src/radial/availability.ts','native/radial_release.h','native/steam_ui_mode.h','native/sleep_power_state.h','native/main.cpp','tools/radial_utilities_native_selftest.mjs','native/steam_session_observer.h','native/steam_source_owner.h','native/steam_command_coordinator.h','native/steam_command_disposition.h'],sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),sourceHashes=Object.fromEntries(inputs.map(file=>[file,sha(path.join(root,file))]));
 const header=fs.readFileSync(path.join(root,'native/steam_ui_mode.h'),'utf8'),main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
 const common=header.slice(header.indexOf('enum class ClientCommand'),header.indexOf('inline Json set('));assert(common.includes('dispatchClientCommand'));
-const stop=header.match(/inline Json stop\([\s\S]*?\n\}/)?.[0],registration=main.match(/    ipc_on\("steam\.ui\.stop",[\s\S]*?\n    \}\);/)?.[0];assert.ok(stop&&registration);assert.match(fs.readFileSync(path.join(root,'native/radial_release.h'),'utf8'),/kUserAvailable\s*=\s*true/);assert.ok(main.includes('cmd == "steam.ui.stop"'));assert.ok(!/taskkill|TerminateProcess/.test(stop));
+const stop=header.match(/inline Json stop\([\s\S]*?\n\}/)?.[0],registration=main.match(/    ipc_on_manual_steam\("steam\.ui\.stop",[\s\S]*?\n    \}\);/)?.[0];assert.ok(stop&&registration);assert.match(fs.readFileSync(path.join(root,'native/radial_release.h'),'utf8'),/kUserAvailable\s*=\s*true/);assert.ok(main.includes('cmd == "steam.ui.stop"'));assert.ok(!/taskkill|TerminateProcess/.test(stop));
 assert.match(fs.readFileSync(path.join(root,'src/radial/availability.ts'),'utf8'),/RADIAL_USER_AVAILABLE\s*=\s*true/);
 const report={pass:false,sourceHashes,realSteamOperations:0,processesLaunched:0,hardwareWrites:0,scope:'Exact production graceful-stop function and actual IPC registrar; process/session and ShellExecute ports are inert C++ functions. No Steam or application process is opened.'};
 const powerDefinitions=['captureSharedPowerLifecycle','sharedPowerLifecycleCurrent'].map(name=>{const value=main.match(new RegExp('\\[\\[maybe_unused\\]\\] static bool '+name+'\\([\\s\\S]*?\\n\\}'))?.[0];assert(value,'actual power helper '+name);return value;}).join('\n');
+const ingressDefinitions=[/struct ManualSteamPowerAdmission \{[\s\S]*?\n\};/,/static json manualSteamPowerScope\([\s\S]*?\n\}/,/static ManualSteamPowerAdmission bindManualSteamPower\([\s\S]*?\n\}/,/using ManualSteamIpcFn=[^\n]+/,/static IpcFn bindManualSteamIpc\([\s\S]*?\n\}/].map(pattern=>{const value=main.match(pattern)?.[0];assert(value,'actual Steam IPC power boundary '+pattern);return value;}).join('\n');
 const observerHeader=fs.readFileSync(path.join(root,'native/steam_session_observer.h'),'utf8');
 const publicTypes=observerHeader.slice(observerHeader.indexOf('struct Session {'),observerHeader.indexOf('using IdentityPublished'));
-const comparator=observerHeader.match(/    bool sameIdentityEpoch\([\s\S]*?\n    \}/)?.[0];assert(publicTypes.includes('struct IdentitySnapshot')&&comparator);
+const epochMatch=observerHeader.match(/    static bool matchesEpoch\([\s\S]*?\n    \}/)?.[0],epochCompare=observerHeader.match(/    bool sameIdentityEpoch\([\s\S]*?\n    \}/)?.[0];assert(publicTypes.includes('struct IdentitySnapshot')&&epochMatch&&epochCompare);
+const comparator=epochMatch+'\n'+epochCompare;
 const cpp=String.raw`#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -85,9 +87,16 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,ui
     out->flags=ymcc::sleeppower::kKnown|(fixturePowerReady?ymcc::sleeppower::kHardwareAllowed:0)|(fixturePowerPending?ymcc::sleeppower::kNotificationPending:0);return 1;
 }
 ${powerDefinitions}
-static struct {void requestRefresh(const ymcc::steamsession::Session&){++fixture::refreshes;}} g_steamModeObserver;
+#include ${JSON.stringify(path.join(root,'native/sleep_power_revocation.h').replaceAll('\\','/'))}
+static ymcc::sleeppower::RevocationMirrors fixtureRevocations;
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& power) noexcept {return fixtureRevocations.observe(&readSharedSystemPower,power);}
+using IpcFn=std::function<json(const json&)>;
+${ingressDefinitions}
+static struct {void requestActionRefresh(const ymcc::steamsession::Session&,const ymcc::sleeppower::SharedPowerV1&){++fixture::refreshes;}} g_steamModeObserver;
 static std::map<std::string,std::function<json(const json&)>> handlers;
-static void ipc_on(const char* command,std::function<json(const json&)> fn){handlers[command]=std::move(fn);}
+static void ipc_on_manual_steam(const char* command,ManualSteamIpcFn worker){
+    handlers[command]=[worker](json args){return bindManualSteamIpc(worker,args)(args);};
+}
 int main(int argc,char** argv){if(argc!=2||std::string(argv[1])!="--steam-only")return 4;ymcc::steamcommand::Coordinator coordinator;ymcc::steamcommand::Provider provider(coordinator);if(!provider)return 3;json checks=json::array();const auto need=[&](bool pass,const std::string& name){checks.push_back({{"name",name},{"pass",pass}});if(!pass)throw std::runtime_error(name);};
 try{
 need(ymcc::radial::kUserAvailable,"actual release policy remains available");
@@ -133,9 +142,10 @@ std::cout<<json{{"pass",true},{"checks",checks},{"count",checks.size()},{"realSt
 if(selection.includes('--prepare-only')){fs.writeFileSync(path.join(out,'native-consumer.cpp'),cpp,{flag:'wx'});fs.writeFileSync(path.join(out,'PREPARED.json'),JSON.stringify({status:'PREPARED_ONLY',sourceHashes,commonExtracted:true,assertionsPreserved:true,observerReplacementMovedAfterAdditionalPurePrecheck:true},null,2),{flag:'wx'});process.exit(0);}
 try{
  fs.writeFileSync(path.join(out,'native-consumer.cpp'),cpp);const q=value=>'"'+value+'"';
- fs.writeFileSync(path.join(out,'compile.rsp'),['/nologo','/std:c++20','/utf-8','/EHsc','/O1','/MT',q(path.join(out,'native-consumer.cpp')),`/Fo${q(path.join(out,'native.obj'))}`,`/Fe${q(path.join(out,'native-consumer.exe'))}`].join('\r\n'));
- fs.writeFileSync(path.join(out,'compile.cmd'),calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+'cl.exe @compile.rsp\r\nexit /b %errorlevel%\r\n');
- try{const result=await run(process.env.ComSpec||'cmd.exe',['/d','/c','compile.cmd'],{cwd:out,windowsHide:true,timeout:70000,maxBuffer:2000000});fs.writeFileSync(path.join(out,'compile.log'),result.stdout+result.stderr);}catch(error){fs.writeFileSync(path.join(out,'compile.log'),String(error.stdout||'')+String(error.stderr||''));throw error;}
+ fs.writeFileSync(path.join(out,'compile.rsp'),['/nologo','/std:c++20','/utf-8','/EHsc','/O1','/MT',q(path.join(out,'native-consumer.cpp')),`/Fo${q(path.join(out,'native.obj'))}`,`/Fe${q(path.join(out,'native-consumer.exe'))}`,'/link','advapi32.lib'].join('\r\n'));
+ const offlineCl=process.env.YMCC_OFFLINE_CL;
+ if(!offlineCl)fs.writeFileSync(path.join(out,'compile.cmd'),calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+'cl.exe @compile.rsp\r\nexit /b %errorlevel%\r\n');
+ try{const result=await run(offlineCl||process.env.ComSpec||'cmd.exe',offlineCl?['@compile.rsp']:['/d','/c','compile.cmd'],{cwd:out,windowsHide:true,timeout:70000,maxBuffer:2000000});fs.writeFileSync(path.join(out,'compile.log'),result.stdout+result.stderr);}catch(error){fs.writeFileSync(path.join(out,'compile.log'),String(error.stdout||'')+String(error.stderr||''));throw error;}
  let executed;try{executed=await run(path.join(out,'native-consumer.exe'),['--steam-only'],{cwd:out,windowsHide:true,timeout:10000,maxBuffer:2000000});}catch(error){fs.writeFileSync(path.join(out,'native-result.json'),String(error.stdout||''));fs.writeFileSync(path.join(out,'native-stderr.log'),String(error.stderr||''));throw error;}fs.writeFileSync(path.join(out,'native-result.json'),executed.stdout);fs.writeFileSync(path.join(out,'native-stderr.log'),executed.stderr);const result=JSON.parse(executed.stdout);assert.ok(result.pass);report.checks=result.count;report.caseNames=result.checks.map(item=>item.name);report.pass=true;
 }catch(error){report.error=error.stack;process.exitCode=2;}
 finally{const receipt=path.join(out,'native-result.json');if(fs.existsSync(receipt)){try{report.nativeResult=JSON.parse(fs.readFileSync(receipt,'utf8'));}catch{}}fs.writeFileSync(path.join(out,'verification.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify({pass:report.pass,checks:report.checks,error:report.error,out}));}

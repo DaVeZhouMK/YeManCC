@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)][string]$FrameworkReferenceDirectory,
     [string]$TraceEventDirectory,
     [switch]$RendererBirthPeaks,
+    [Parameter(ParameterSetName='Schedule')][switch]$RequireCompleteSchedule,
     [switch]$WebViewPeakRoles,
     [switch]$SystemPeakContext,
     [Parameter(ParameterSetName='Schedule')][switch]$WithoutPowerShellProjection,
@@ -60,6 +61,14 @@ function Replace-Exact([string]$text, [string]$match, [string]$replacement) {
     $text.Replace($match, $replacement, [StringComparison]::Ordinal)
 }
 $source = Replace-Exact $source 'readerSchedule.Sum(t=>t.slices.Sum(s=>s.to-s.from))' 'readerSchedule.SelectMany(t=>t.slices).Sum(s=>s.to-s.from)'
+if ($RequireCompleteSchedule) {
+    # The default only rejects gaps that touch an admitted PID. For this gate,
+    # unresolved slices cannot be ruled out of the tree.
+    $switchRun = '                    } else if(old.Pid>0) runs.Add(new(old.Pid,old.Tid,a,b));'
+    $source = Replace-Exact $source $switchRun ($switchRun + "`n" + '                    else Need(old.Pid==0,"Unresolved schedule owner in strict window");')
+    $gapBind = '        foreach(var g in gaps)Bind(g,true);'
+    $source = Replace-Exact $source $gapBind ('        Need(gaps.Count==0,"Discontinuous schedule in strict window");' + "`n" + $gapBind)
+}
 if ($WebViewPeakRoles) {
     $source = Replace-Exact $source 'if(!peakRoles||!b.Name.Equals' 'if(!b.Name.Equals'
     $roleOutput = @'

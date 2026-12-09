@@ -92,8 +92,19 @@ try {
   if ($packageFile.type -cne 'file' -or $packageFile.encoding -cne 'base64') { throw 'Unexpected main package.json content response.' }
   $mainPackage = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($packageFile.content -replace '\s',''))).TrimStart([char]0xFEFF) | ConvertFrom-Json
   $receipt.mainPackageVersion = [string]$mainPackage.version
-  if ($receipt.mainPackageVersion -cne $receipt.version -or $receipt.mainVersion -cne $receipt.version) { Add-Blocker 'MAIN_RELEASE_VERSION_MISMATCH' 'Prepare both version declarations in main before publishing. Do not advertise a release over a different quick-export version.' }
-  if ($incoming -lt (Read-Version $receipt.mainVersion)) { Add-Blocker 'VERSION_DOWNGRADE' 'Candidate version is older than main/version.json.' }
+  $priorVersion = Read-Version $receipt.mainVersion
+  $parents = ((& git -C $root rev-list --parents -n 1 $commit) -split ' ')
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot read candidate parents.' }
+  $prepareBeforeMain = $Mode -eq 'prepare' -and $parents.Count -eq 2 -and
+    $parents[1] -ceq $receipt.mainCommit -and $receipt.mainPackageVersion -ceq $receipt.mainVersion -and
+    $incoming -gt $priorVersion
+  if ($commit -cne $receipt.mainCommit -and !$prepareBeforeMain) {
+    Add-Blocker 'MAIN_RELEASE_COMMIT_MISMATCH' 'Prepare a direct fast-forward of current main or publish only the exact candidate already on main.'
+  }
+  if (!$prepareBeforeMain -and ($receipt.mainPackageVersion -cne $receipt.version -or $receipt.mainVersion -cne $receipt.version)) {
+    Add-Blocker 'MAIN_RELEASE_VERSION_MISMATCH' 'Both version declarations on main must match the formal release.'
+  }
+  if ($incoming -lt $priorVersion) { Add-Blocker 'VERSION_DOWNGRADE' 'Candidate version is older than main/version.json.' }
   $refs = @((Read-GitHub "repos/$Repository/git/matching-refs/tags/$($receipt.tag)").data | Where-Object { $_.ref -ceq "refs/tags/$($receipt.tag)" })
   if ($refs.Count -gt 1) { throw 'Duplicate exact tag references returned.' }
   if ($refs.Count -eq 1) {

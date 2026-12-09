@@ -17,7 +17,7 @@ export async function runtimePowerOnly({arguments_,root,scriptDirectory,calibrat
  }
  const cases=['pending-power-never-discovers','unknown-power-then-ready','revoke-during-discovery','off-on-aba-retires-old-discovery','off-during-throttle','power-cancel-returns-watch-and-fresh-ready','discovery-exception-self-heals','subscriber-exception-self-heals','consecutive-failures-retain-original-delay','native-watch-entry-public-source-and-off','actual-common-projection-resumes-native-monitor','concurrent-stop-waits-for-actual-worker-return','ipc-watch-off-after-queued-on','ipc-watch-latest-detail-after-aba','ipc-watch-off-during-blocked-read'];
  const uiaCases=['runtime-uia-transient-init-self-heals','runtime-uia-cancel-during-client-start','runtime-uia-off-returns-client-subscriptions','runtime-uia-monitor-cancel-between-properties'];
- const readCases=['runtime-read-detect-pending','runtime-read-state-pending','runtime-read-normal-publication-and-schema','runtime-read-cancel-between-properties','runtime-read-inflight-return-and-fresh-ready'];
+ const readCases=['runtime-read-detect-pending','runtime-read-state-pending','runtime-read-normal-publication-and-schema','runtime-read-cancel-between-properties','runtime-read-inflight-return-and-fresh-ready','runtime-read-queued-revoked'];
  const watchOrderCases=cases.slice(-3);cases.push(...uiaCases,...readCases);
  const selected=values['--case'],exact=selected?.startsWith('from:')?selected.slice(5):selected;assert(!selected||cases.includes(exact),'Unknown runtime power case');
  assert(!legacy||[cases[0],cases[3]].includes(selected),'Original header control requires an exact pending or ABA case');
@@ -71,8 +71,11 @@ export async function runtimePowerOnly({arguments_,root,scriptDirectory,calibrat
   if(readOnly){
    const {cppBlock}=await import((await import('node:url')).pathToFileURL(path.join(root,'tools/ymcc_sim/global/decky-update-recovery/native-source-admission.mjs')));
    const main=fs.readFileSync(path.join(candidate,'main.cpp'),'utf8'),runtime=fs.readFileSync(path.join(candidate,'lossless_runtime.h'),'utf8');
-   const entries=['detect','getState'].map(name=>{const a=main.indexOf('    ipc_on("lossless.'+name+'",'),z=main.indexOf('\n    });',a)+8;assert(a>=0&&z>a);return main.slice(a,z);}).join('\n');
-   const original=entries,adapted=entries.replace('ymcc::lossless::inspectRuntime(','fixtureInspectRuntime(');assert.notEqual(adapted,original);
+   const anchor='static IpcFn bindLosslessRuntimeRead(bool detect) {',start=main.indexOf(anchor);
+   const binding=main.indexOf('fn=ipc_withIsolationGuard(cmd,bindLosslessRuntimeRead(cmd=="lossless.detect"));');
+   assert(start>=0&&binding>=0&&binding<main.indexOf('poolSubmit(std::move(work))',binding),'Lossless runtime read must bind at asynchronous ingress');
+   const original=main.slice(start,cppBlock(main,main.indexOf('{',start),'read binder').end);
+   const adapted=original.replace('ymcc::lossless::inspectRuntime(','fixtureInspectRuntime(');assert.notEqual(adapted,original);
    const a=runtime.indexOf('inline RuntimeReceipt inspectRuntime('),z=cppBlock(runtime,runtime.indexOf('){',a)+1,'inspectRuntime').end,inspect=runtime.slice(a,z);
    const projected=inspect.replace('inspectRuntime(','fixtureInspectRuntime(').replace('discoverRuntime()','fixtureDiscoverRuntime()');
    fs.writeFileSync(path.join(out,'read-entry.inc'),adapted);fs.writeFileSync(path.join(out,'read-inspect.inc'),projected);

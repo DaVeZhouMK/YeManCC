@@ -21,6 +21,7 @@ export const PRODUCT_RENDERER_INPUTS=Object.freeze([
 ]);
 export const NATIVE_OWNER_INPUTS=Object.freeze([
  'native/monitor_desktop_hud.h','native/monitor_hud_drag.h','native/monitor_hud_input_policy.h',
+ 'native/monitor_hud_composition.h','native/monitor_hud_display_stack.h','native/monitor_hud_template_gesture.h',
  'native/monitor_hud_panel_input.h','native/monitor_hud_placement.h','native/monitor_hud_recovery.h',
  'native/monitor_hud_serialization.h','native/monitor_hud_visibility.h',
  'native/screen_touchpad_input_surface.h','native/screen_touchpad_input_channel.h','native/touch_haptic_dispatch.h',

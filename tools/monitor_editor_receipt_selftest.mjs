@@ -9,12 +9,14 @@ const [bundle] = (await build({ stdin: {
 }, bundle: true, write: false, platform: 'browser', format: 'cjs', alias: { '@': './src' },
 define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env.DEV': 'false' } })).outputFiles;
 const defaults = JSON.parse(readFileSync('PowerControl/settings-defaults-v1.json', 'utf8'));
+const baseline = JSON.parse(readFileSync('PowerControl/settings-baseline.json', 'utf8'));
 const path = 'Q:\\fixture\\yeman-settings.json';
 const originalImage = 'data:image/webp;base64,AAA=';
 const newImage = 'data:image/webp;base64,BBB=';
 
-function open(desktop = false) {
-  let state = structuredClone(defaults), receiver, writes = 0, reply = 'accept', didWrite;
+function open(desktop = false, scoped = false) {
+  let state = structuredClone(defaults), receiver, writes = 0, reply = 'accept', didWrite, lastWrite;
+  if (scoped) state[baseline.stampKey] = { id: baseline.id, revision: baseline.revision, legacyImported: true };
   const initial = { output: 'ymcc', ...(desktop ? { enabled: true } : {}), ymccCarrier: 'desktop', ymccTemplate: 'B', ymccTemplateRevision: 20,
     ymcc: { underlayPreset: 'custom', underlay: 'custom', underlayImage: originalImage, radius: 7 },
     ymccTemplates: { A: { radius: 13 } } };
@@ -29,13 +31,32 @@ function open(desktop = false) {
           let result;
           if (cmd === 'settings.location') result = { directory: 'Q:\\fixture', file: path, backup: path + '.bak' };
           else if (cmd === 'settings.read') result = { stamp: '1:1:123', unchanged: false, content: JSON.stringify(state) };
-          else if (cmd === 'settings.monitorEditor.write') {
+          else if (scoped && cmd === 'fs.exists' && args.path === path) result = true;
+          else if (scoped && cmd === 'fs.readTextFile' && args.path === path) result = JSON.stringify(state);
+          else if (cmd === 'settings.monitorUnderlay.write') {
+            assert.equal(args.path, path);
+            assert.equal(args.baseline.rtss.monitorOutput.ymcc.underlayImage, originalImage);
+            lastWrite = args;
+            ++writes;
+            if (reply === 'power-retired') result = { ok: false, reason: 'settings-power-superseded', content: '' };
+            else if (reply === 'image-conflict') {
+              state.rtss.monitorOutput.ymcc.underlayImage = 'data:image/webp;base64,CCC=';
+              result = { ok: false, reason: 'monitor-underlay-conflict', content: JSON.stringify(state) };
+            } else {
+              state = JSON.parse(args.content);
+              result = { ok: true, stamp: '1:1:999', content: JSON.stringify(state) };
+              didWrite?.();
+            }
+          } else if (cmd === 'settings.monitorEditor.write') {
             assert.equal(args.path, path);
             assert.equal(args.guardBootMode, true, 'first-boot context must retain its original guard');
             assert.equal(args.expectedInputRevision, 0);
+            lastWrite = args;
             ++writes;
             if (reply === 'legacy') throw Error('unknown command');
-            if (reply === 'conflict') {
+            if (reply === 'power-retired') {
+              result = { ok: false, reason: 'settings-power-superseded', content: '' };
+            } else if (reply === 'conflict') {
               state.rtss.monitorOutput.ymccTemplateRevision++;
               result = { ok: false, reason: 'monitor-editor-conflict', content: JSON.stringify(state) };
             } else {
@@ -60,12 +81,50 @@ function open(desktop = false) {
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   });
   return { ...module.exports, initial, current: () => state.rtss.monitorOutput,
-    writes: () => writes, reply: value => { reply = value; }, afterWrite: fn => { didWrite = fn; } };
+    writes: () => writes, lastWrite: () => lastWrite, reply: value => { reply = value; }, afterWrite: fn => { didWrite = fn; } };
 }
 
 const results = [];
 const contextOf = (f, value = f.initial) => f.model.monitorEditorContext(f.model.selectableMonitorOutput(value));
+for (const edge of ['accept', 'power-retired', 'image-conflict', 'late-receipt']) {
+  const f = open(false, true);
+  let current = true, publications = 0;
+  f.output.onMonitorOutputPreferencesChanged(() => { ++publications; });
+  f.reply(edge);
+  if (edge === 'late-receipt') f.afterWrite(() => { current = false; });
+  const context = f.model.monitorHudChoiceContext(f.model.selectableMonitorOutput(f.initial));
+  const saving = f.output.saveMonitorHudChoice(context, { key: 'underlayImage', from: originalImage, value: newImage },
+    () => current, { powerScope: [8, 3, 4], powerPublicationRevision: 12, check() { if (!current) throw Error('POWER_RETIRED'); } });
+  if (edge === 'accept') assert.equal((await saving).ymcc.underlayImage, newImage);
+  else if (edge === 'image-conflict') await assert.rejects(saving, f.model.MonitorUnderlayChanged);
+  else await assert.rejects(saving);
+  assert.equal(f.writes(), 1);
+  assert.deepEqual([...f.lastWrite().powerScope], [8, 3, 4]);
+  assert.equal(f.lastWrite().powerPublicationRevision, 12);
+  assert.equal(publications, edge === 'accept' ? 1 : 0);
+  assert.equal(f.current().ymcc.underlayImage, edge === 'power-retired' ? originalImage :
+    edge === 'image-conflict' ? 'data:image/webp;base64,CCC=' : newImage);
+  results.push(`underlay ${edge} honors original scope, image CAS and receipt ownership`);
+}
 const edit = (context, key, value) => ({ context, update: p => { p.ymcc[key] = value; }, matches: p => p.ymcc[key] === value });
+for (const edge of ['current', 'native-reject', 'late-receipt']) {
+  const f = open(false, true);
+  let current = true, publications = 0;
+  f.output.onMonitorOutputPreferencesChanged(() => { ++publications; });
+  if (edge === 'native-reject') f.reply('power-retired');
+  if (edge === 'late-receipt') f.afterWrite(() => { current = false; });
+  const saving = f.output.saveMonitorEditorChanges(new Map([['radius', edit(contextOf(f), 'radius', 12)]]), {
+    powerScope: [8, 3, 4], powerPublicationRevision: 12, check() { if (!current) throw Error('POWER_RETIRED'); },
+  });
+  if (edge === 'current') assert.equal((await saving).saved.ymcc.radius, 12);
+  else await assert.rejects(saving, edge === 'late-receipt' ? /POWER_RETIRED/ : /电源状态已变化/);
+  assert.equal(f.writes(), 1);
+  assert.deepEqual(Array.from(f.lastWrite().powerScope), [8, 3, 4]);
+  assert.equal(f.lastWrite().powerPublicationRevision, 12);
+  assert.equal(f.current().ymcc.radius, edge === 'native-reject' ? 7 : 12);
+  assert.equal(publications, edge === 'current' ? 1 : 0);
+  results.push(`queued monitor editor power: ${edge}`);
+}
 {
   const f = open(), context = contextOf(f);
   f.current().ymcc.underlayImage = newImage;
@@ -150,17 +209,32 @@ for (const mode of ['conflict', 'legacy', 'wrong-context']) {
   assert.equal(published, false);
   results.push('discrete dropdown rejects the same late lock conflict');
 }
-function radial() {
-  const f = open();
+function radial(scoped = false) {
+  const f = open(false, scoped);
   let revision = 0, admitted = true, publications = 0;
   f.output.onMonitorOutputPreferencesChanged(() => { ++publications; });
   const actions = f.createRadialUtilityActions({ alive: () => true, now: () => 21, nextRevision: () => String(++revision),
     power: async () => ({ generation: 8, phase: 'ready', inputReady: true }),
     monitor: { read: f.output.readMonitorOutputPreferences, save: f.output.saveMonitorHudTemplate, busy: () => false } });
+  const checkAdmission = () => { if (!admitted) throw Error('POWER_RETIRED'); };
   const choose = async choice => actions.apply('monitor.templates', {
     choice, sourceRevision: (await actions.read('monitor.templates')).sourceRevision,
-  }, { generation: 8, checkpoint() {}, checkAdmission() { if (!admitted) throw Error('POWER_RETIRED'); } });
+  }, { generation: 8, checkpoint() {}, checkAdmission,
+    monitorPower: scoped ? { powerScope: [8, 3, 4], powerPublicationRevision: 12, check: checkAdmission } : undefined });
   return { ...f, choose, publications: () => publications, retire: () => { admitted = false; } };
+}
+for (const retired of [false, true]) {
+  const f = radial(true);
+  if (retired) {
+    f.reply('power-retired');
+    await assert.rejects(f.choose('A'), /电源状态已变化/);
+  } else assert.equal((await f.choose('A')).feedbackProof, 'monitor-template-saved');
+  assert.equal(f.writes(), 1);
+  assert.deepEqual(Array.from(f.lastWrite().powerScope), [8, 3, 4]);
+  assert.equal(f.lastWrite().powerPublicationRevision, 12);
+  assert.equal(f.current().ymccTemplate, retired ? 'B' : 'A');
+  assert.equal(f.publications(), retired ? 0 : 1);
+  results.push(retired ? 'wheel does not publish or fall back when Native refuses the original scope' : 'wheel forwards its original scope through the real settings repository to the editor IPC');
 }
 {
   const f = radial();
@@ -203,9 +277,10 @@ for (const reply of ['conflict', 'legacy', 'wrong-bank', 'missing-edit']) {
   results.push('write queue itself refuses unchanged and obsolete wheel template intents without IPC');
 }
 const flush = async () => { for (let i = 0; i < 100; ++i) await Promise.resolve(); };
-async function desktop() {
-  const f = open(true), frames = [];
+async function desktop(scoped = false) {
+  const f = open(true, scoped), frames = [];
   let now = 10000, listener, allowed = true;
+  let sequence = 4;
   const identity = { id: 7, nonce: 'desktop-template-fixture' };
   const emit = (name, value) => listener(name, { ...identity, ...value });
   const owner = f.createDesktopHudOwner({
@@ -219,20 +294,66 @@ async function desktop() {
       if (cmd === 'desktopHud.close') return true;
       throw Error('Unexpected command ' + cmd);
     },
+    interactionPower: scoped ? event => {
+      if (event.powerPublicationRevision !== 12 || JSON.stringify(event.powerScope) !== JSON.stringify([8, 3, sequence])) return null;
+      const original = sequence;
+      return { powerScope: event.powerScope, powerPublicationRevision: 12, check() { if (sequence !== original) throw Error('POWER_RETIRED'); } };
+    } : undefined,
     templateChanged: f.output.saveMonitorHudTemplate,
     placementChanged: f.output.saveMonitorHudPlacement,
   });
-  f.output.onMonitorOutputPreferencesChanged(value => owner.updateAppearance(value));
+  let published = 0;
+  f.output.onMonitorOutputPreferencesChanged(value => { ++published; owner.updateAppearance(value); });
   assert.equal(await owner.available(), true);
   const preferences = f.model.selectableMonitorOutput(f.initial);
   assert.equal((await owner.setVisible(true, preferences)).confirmed, true);
   await flush();
-  return { ...f, owner, frames, preferences, allow(value) { allowed = value; },
+  return { ...f, owner, frames, preferences, published: () => published, allow(value) { allowed = value; }, retireScope() { sequence++; },
     gesture(patch = {}) { emit('desktopHud.template', { seq: frames.at(-1).seq, sourceTemplate: 'B', sourceRevision: 20, template: 'A', revision: 21, ...patch }); },
     drag(patch = {}) { emit('desktopHud.placement', { seq: frames.at(-1).seq, sourceTemplate: 'B', sourceRevision: 20, sourcePosition: 1,
       sourcePlacement: { dragLocked: false, dragRevision: 0 }, placement: { dragLocked: false, dragRevision: 11000, dragX: .1, dragY: .2 }, ...patch }); },
     async pulse() { now += 1000; owner.advance(); await flush(); return frames.at(-1); },
   };
+}
+for (const boundary of ['old-event', 'current', 'late-receipt']) {
+  const h = await desktop(true);
+  if (boundary === 'late-receipt') h.afterWrite(h.retireScope);
+  h.gesture({ powerScope: [8, 3, boundary === 'old-event' ? 3 : 4], powerPublicationRevision: 12 });
+  await flush();
+  const frame = await h.pulse();
+  assert.equal(h.writes(), boundary === 'old-event' ? 0 : 1);
+  if (boundary !== 'old-event') {
+    assert.deepEqual(Array.from(h.lastWrite().powerScope), [8, 3, 4]);
+    assert.equal(h.lastWrite().powerPublicationRevision, 12);
+    assert.equal(h.current().ymccTemplate, 'A');
+  }
+  assert.equal(frame.templateReceipt, boundary === 'current' ? 21 : undefined);
+  assert.equal(frame.templateRejected, undefined);
+  await h.owner.dispose();
+  results.push(`desktop template scope: ${boundary} preserves commit and cue ownership`);
+}
+for (const boundary of ['missing-event-scope', 'old-event-scope', 'old-publication', 'current', 'native-rejected', 'late-receipt']) {
+  const h = await desktop(true);
+  if (boundary === 'native-rejected') h.reply('power-retired');
+  if (boundary === 'late-receipt') h.afterWrite(h.retireScope);
+  h.drag(boundary === 'missing-event-scope' ? {} : {
+    powerScope: [8, 3, boundary === 'old-event-scope' ? 3 : 4],
+    powerPublicationRevision: boundary === 'old-publication' ? 11 : 12,
+  });
+  await flush();
+  const submitted = ['current', 'native-rejected', 'late-receipt'].includes(boundary);
+  assert.equal(h.writes(), submitted ? 1 : 0);
+  if (submitted) {
+    assert.deepEqual(Array.from(h.lastWrite().powerScope), [8, 3, 4]);
+    assert.equal(h.lastWrite().powerPublicationRevision, 12);
+  }
+  assert.equal(h.current().ymcc.dragX, boundary === 'current' || boundary === 'late-receipt' ? .1 : undefined);
+  assert.equal(h.published(), boundary === 'current' ? 1 : 0);
+  const frame = await h.pulse();
+  assert.equal(frame.preferences.ymcc.dragX, boundary === 'current' ? .1 : undefined);
+  assert.equal(frame.templateReceipt, undefined);
+  await h.owner.dispose();
+  results.push(`desktop placement scope: ${boundary} separates settings commit from presentation`);
 }
 {
   const h = await desktop();

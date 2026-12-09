@@ -15,6 +15,8 @@ import {beginInputIdentity,finishInputIdentity,recordInputSetupFailure,finishInp
 import {compileInputMailbox} from './native-identity.mjs';
 import {compileInputProduct} from './product-identity.mjs';
 import {fileHash,need} from './inputs.mjs';
+import {freshFanEvidenceDir} from '../fan-api-log-consumer/evidence-dir.mjs';
+import {preparePerformanceEvidence} from '../../../fixtures/performance_entry_evidence.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepo = path.resolve(here, '../../../..');
 const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -358,12 +360,21 @@ export async function runInputSignalRegressions(options={}) {
   return finishInputConsumerIdentity(identitySession,result);
 }
 async function main() {
-  const args=process.argv.slice(2);let output,planPath,workDir,compatibilityPath;
-  for(let i=0;i<args.length;i++){const key=args[i],value=args[++i];if(key==='--output')output=value;else if(key==='--events')planPath=value;else if(key==='--work-dir')workDir=value;else if(key==='--compatibility')compatibilityPath=value;else throw Error('UNKNOWN_INPUT_CONSUMER_ARGUMENT');}
+  const args=process.argv.slice(2),options=new Map();
+  for(let i=0;i<args.length;i+=2){const key=args[i],value=args[i+1];if(!['--output','--events','--work-dir','--compatibility'].includes(key)||options.has(key)||!value)throw Error('INVALID_INPUT_CONSUMER_ARGUMENT');options.set(key,value);}
+  const output=options.get('--output'),planPath=options.get('--events'),compatibilityPath=options.get('--compatibility');
+  const workDir=freshFanEvidenceDir(options.get('--work-dir'));
+  let publish;
+  if(output){
+    if(/[\\/]$/.test(output))throw Error('INVALID_INPUT_OUTPUT_PATH');
+    const parent=path.dirname(output);
+    publish=preparePerformanceEvidence(parent,path.basename(output),{allowExisting:true});
+    if(!fs.existsSync(parent))throw Error('INPUT_OUTPUT_PARENT_REQUIRED');
+  }
   const compatibility=compatibilityPath?JSON.parse(fs.readFileSync(compatibilityPath,'utf8')):undefined;
   const plan=planPath?JSON.parse(fs.readFileSync(planPath,'utf8')):null;
   const result=plan?await replayInputSignals({events:plan.events,sourceArchive:plan.sourceArchive,workDir,compatibility}):await runInputSignalRegressions({workDir,compatibility});
-  if(output){fs.mkdirSync(path.dirname(path.resolve(output)),{recursive:true});fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n');}
+  publish?.(result);
   console.log(JSON.stringify({kind:result.kind,status:result.status,summary:result.summary,output:output??null}));
   if(result.status==='FAIL'||result.status==='BLOCKED')process.exitCode=1;
 }

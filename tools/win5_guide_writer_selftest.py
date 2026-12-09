@@ -8,12 +8,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
-import tempfile
+import sys
 import zipfile
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
 from ai_log_reader import restore_win5_guide_slot_defaults
+from fixtures.sleep_residency.output_scope import (bind_output_environment, checked_output,
+                                                   fixture_temporary_directory, project_workspace)
 from log_frequency_selftest import ROOT, extract
 
 
@@ -25,11 +32,14 @@ def capture_writer(work: pathlib.Path, source: pathlib.Path):
     tools = json.loads((ROOT / 'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json')
                        .read_text(encoding='utf-8-sig'))['native']
     exe = work / 'guide.exe'
+    env = os.environ.copy()
+    bind_output_environment(work, env)
     subprocess.run([tools['compiler'], '/nologo', '/std:c++20', '/utf-8', '/EHsc', '/W4', '/WX', '/O2', '/MT',
                     *('/I' + d for d in tools['include']), '/I' + str(work), '/I' + str(ROOT / 'native'),
                     '/I' + str(ROOT / 'deps/json'), str(ROOT / 'tools/fixtures/log_win5_guide_writer.cpp'),
-                    '/Fe' + str(exe), '/link', *('/LIBPATH:' + d for d in tools['lib'])], cwd=work, check=True, timeout=75)
-    return subprocess.check_output([str(exe)], cwd=work, timeout=10)
+                    '/Fe' + str(exe), '/link', *('/LIBPATH:' + d for d in tools['lib'])], cwd=work, env=env,
+                   check=True, timeout=75)
+    return subprocess.check_output([str(exe)], cwd=work, env=env, timeout=10)
 
 
 def run(work: pathlib.Path, baseline: pathlib.Path | None = None):
@@ -68,10 +78,22 @@ def run(work: pathlib.Path, baseline: pathlib.Path | None = None):
         archive.writestr('native-lifecycle.log', b'{}\n')
     # The wrapper's -Zip is an array; pass the fixture paths via a fixed local script.
     driver = work / 'audit.ps1'
-    driver.write_text('param($Wrapper, $Capture, $Control, $Output)\n'
-                      '& $Wrapper -Zip @($Capture, $Control) -OutputDirectory $Output\nexit $LASTEXITCODE\n', encoding='utf-8')
+    driver.write_text(
+        'param($Wrapper, $Capture, $Control, $Output, $FixturePython)\n'
+        "$ErrorActionPreference = 'Stop'\n"
+        '$command = {\n'
+        "    if ($args.Count -lt 2 -or $args[0] -cne '-B') { throw 'Expected no-bytecode invocation' }\n"
+        "    if ($args[1] -ceq '-c') { & $FixturePython -B -X utf8 @($args[1..($args.Count - 1)]); return }\n"
+        "    $bootstrap = 'import os,runpy,sys; path=sys.argv[1]; sys.path.insert(0,os.path.dirname(path)); "
+        'sys.argv=sys.argv[1:]; runpy.run_path(path,run_name="__main__")\'\n'
+        '    & $FixturePython -B -X utf8 -c $bootstrap @($args[1..($args.Count - 1)])\n'
+        '}.GetNewClosure()\n'
+        '& $Wrapper -Zip @($Capture, $Control) -OutputDirectory $Output -PythonCommand $command\n'
+        'exit $LASTEXITCODE\n', encoding='utf-8')
+    env = os.environ.copy()
+    bind_output_environment(work, env)
     subprocess.run(['pwsh', '-NoProfile', '-File', str(driver), str(ROOT / 'tools/Invoke-JointLogAudit.ps1'),
-                    str(capture), str(control), str(out)], check=True, timeout=90)
+                    str(capture), str(control), str(out), sys.executable], cwd=work, env=env, check=True, timeout=90)
     view = json.loads((out / 'ai-handoff.json').read_text(encoding='utf-8-sig'))['lane']
     assert view['checks']['win5GuideSlotEncodingWitnesses'] == 'verified'
     sha = hashlib.sha256(capture.read_bytes()).hexdigest()
@@ -94,9 +116,9 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', type=pathlib.Path, help='Keep generated test evidence in a new directory')
     args = parser.parse_args()
     if args.output_dir is not None:
-        work = args.output_dir.resolve()
+        work = checked_output(parser, project_workspace(ROOT), args.output_dir)
         work.mkdir()
         run(work, args.baseline)
     else:
-        with tempfile.TemporaryDirectory(prefix='ymcc-guide-writer-') as temp:
+        with fixture_temporary_directory(ROOT, prefix='ymcc-guide-writer-') as temp:
             run(pathlib.Path(temp), args.baseline)

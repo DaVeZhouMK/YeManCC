@@ -1,4 +1,5 @@
 import { invoke } from './ipc';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 export const CURRENT_DIAGNOSTIC_LOG_FILES = [
   'gyro-motion.log', 'virtual-gamepad.log', 'focus-trace.log',
@@ -89,6 +90,9 @@ function readReceipt(value: unknown): DiagnosticLogMaintenanceReceipt {
 
 function describeReceipt(receipt: DiagnosticLogMaintenanceReceipt): DiagnosticLogMaintenanceOutcome {
   if (receipt.busy) return { ok: false, status: '', error: '另一项日志删除仍在处理中，请稍后重试', changed: false, receipt };
+  if (!receipt.deleteAttempted && (receipt.pauseError === 'LOG_MAINTENANCE_POWER_EXPIRED' || receipt.deleteError === 'LOG_MAINTENANCE_POWER_EXPIRED') && (!receipt.captured || receipt.restored)) {
+    return { ok: false, status: '未删除日志', error: '电源状态已变化，请在唤醒后重新操作', changed: receipt.captured, receipt };
+  }
   const errors: string[] = [];
   if (!receipt.pauseAcknowledged) errors.push('暂停确认失败，未删除日志：' + (receipt.pauseError || '未取得停止写入确认'));
   else if (!receipt.deleteAttempted || receipt.deleteError || receipt.files.length !== receiptFiles(receipt.protocol).length) {
@@ -117,9 +121,11 @@ export async function deleteCurrentDiagnosticLogs(
   transport: DiagnosticLogMaintenanceTransport = invoke,
 ): Promise<DiagnosticLogMaintenanceOutcome> {
   if (inFlight) return { ok: false, status: '', error: '日志删除正在处理中，请勿重复操作', changed: false };
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return { ok: false, status: '未删除日志', error: '电源状态未确认，请在唤醒后重新操作', changed: false };
   inFlight = true;
   try {
-    return describeReceipt(readReceipt(await transport('logs.deleteCurrent', {}, { timeoutMs: 30000 })));
+    return describeReceipt(readReceipt(await transport('logs.deleteCurrent', permit.wire, { timeoutMs: 30000 })));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { ok: false, status: '删除及原开关恢复结果未能确认，请刷新高频日志状态。',

@@ -6,12 +6,40 @@
 using json=nlohmann::json;
 #include "../native/monitor_frame_output.h"
 int main(int argc,char**argv){assert(argc==2);using namespace ymcc::monitorframe;json checks=json::array();auto check=[&](const char*name,bool ok){checks.push_back({{"name",name},{"ok",ok}});};const uint64_t n=1700000000000ULL;
- Output hw;hw.bind(77,99);hw.hardware(n/1000,120,88,20,30,"game",n+800,8.3,3000);const auto first=hw.packet(n+800);auto wait=hw.packet(n+3100);check("hardware FPS stays valid until next normal 3-second poll",!wait.is_null()&&wait["fps"]==120&&wait["fpsValidUntil"]==n+5000);check("waiting never appends frame samples",wait["frameTimes"]==first["frameTimes"]&&wait["frameTimeTs"]==n);
- hw.hardware(n/1000+3,121,87,20,30,"game",n+3800,8.1,3000);auto next=hw.packet(n+3800);check("normal 3-second producer interval keeps two true observations",next["frameTimes"]==json::array({8.3,8.1})&&next["frameTimeValidUntil"]==n+8000);
+ Output hw;hw.bind(77,99);hw.hardware(n/1000,120,88,20,30,"game",n+800,8.3,3000);const auto first=hw.packet(n+800);auto wait=hw.packet(n+3100);check("hardware FPS stays valid until next normal 3-second poll",!wait.is_null()&&wait["fps"]==120&&wait["fpsValidUntil"]==n+6000);check("waiting never appends frame samples",wait["frameTimes"]==first["frameTimes"]&&wait["frameTimeTs"]==n);
+ hw.hardware(n/1000+3,121,87,20,30,"game",n+3800,8.1,3000);auto next=hw.packet(n+3800);check("normal 3-second producer interval keeps two true observations",next["frameTimes"]==json::array({8.3,8.1})&&next["frameTimeValidUntil"]==n+9000);
  hw.hardware(n/1000+3,121,87,20,30,"game",n+4500,8.1,3000);auto repeated=hw.packet(n+4500);check("same producer poll does not append or renew FPS/frame proofs",repeated["frameTimes"]==next["frameTimes"]&&repeated["fpsValidUntil"]==next["fpsValidUntil"]&&repeated["frameTimeValidUntil"]==next["frameTimeValidUntil"]);
- check("producer cache expires at its own absolute deadline",hw.packet(n+8000).is_null());
+ check("producer cache expires at its own absolute deadline",hw.packet(n+8999)["fps"]==121&&hw.packet(n+9000).is_null());
  Output missing;missing.bind(77,99);missing.hardware(n/1000,120,88,20,30,"game",n+800,8.3,1000);missing.hardware(n/1000+2,120,87,20,30,"game",n+2800,-1,3000);auto mismatch=missing.packet(n+2800);check("missing frame plus period change never extends previous frame proof",mismatch["frameTimeValidUntil"]==n+5000&&mismatch["frameTimePollPeriodMs"]==1000);auto frameExpired=missing.packet(n+5000);check("old frame expires while a newer FPS packet remains valid",!frameExpired.is_null()&&!frameExpired.contains("frameTimes"));
- Output fast;fast.bind(77,99);fast.observeRtss({true,8.3,120,n+100});fast.observeRtss({true,8.2,120,n+200});auto rtss=fast.packet(n+200);check("RTSS carries the configured five-second absence deadline",rtss["fpsValidUntil"]==n+5200&&rtss["frameTimeValidUntil"]==n+5200&&rtss["fpsPollPeriodMs"]==0&&rtss["frameTimePollPeriodMs"]==0);check("RTSS frozen cache expires independently",fast.packet(n+5200).is_null());
- Output switcher;switcher.bind(77,99);switcher.hardware(n/1000,120,88,20,30,"game",n+800,8.3,3000);switcher.hardware(n/1000+3,121,87,20,30,"game",n+3800,8.1,3000);switcher.observeRtss({true,7.0,142,n+3900});switcher.observeRtss({true,7.1,141,n+4000});auto rtssPreferred=switcher.packet(n+4000);switcher.hardware(n/1000+6,122,86,20,30,"game",n+6800,8.0,3000);auto hwFallback=switcher.packet(n+9100);check("expired RTSS can return to independently fresh HW samples",rtssPreferred["fpsSource"]=="rtss"&&hwFallback["fpsSource"]=="hwinfo-presented"&&hwFallback["frameTimes"]==json::array({8.3,8.1,8.0}));
- Output zero;zero.bind(77,99);zero.hardware(n/1000,0,0,0,0,"game",n+800,8.3,3000);auto realZero=zero.packet(n+3100);check("real zero remains an actual measurement and has no curve",realZero["fps"]==0&&realZero["fps1"]==0&&!realZero.contains("frameTimes"));zero.bind(77,100);check("PID reuse cannot inherit any cached proof",zero.packet(n+3100).is_null());
- bool ok=true;for(const auto&c:checks)ok=ok&&c["ok"].get<bool>();std::ofstream(argv[1])<<json{{"ok",ok},{"checks",checks},{"packets",{{"hardwareFirst",first},{"hardwareNext",next},{"hardwareWait",wait},{"rtss",rtss},{"missingFrame",mismatch},{"frameExpired",frameExpired},{"zero",realZero}}},{"scope","Actual Output/History with genuine synthetic observation timestamps; no added real hardware reader"}}.dump(2);return ok?0:1;}
+ Output empty;empty.bind(77,99);empty.hardwareMetrics(n/1000,20,30,"game",n+800,3000);
+ check("a healthy hardware producer without an FPS row never creates an FPS packet",empty.packet(n+800).is_null());
+ Output switcher;switcher.bind(77,99);
+ switcher.hardware(n/1000,120,88,20,30,"game",n+800,8.3,3000);
+ switcher.hardware(n/1000+3,121,87,20,30,"game",n+3800,8.1,3000);
+ switcher.hardwareMetrics(n/1000+6,20,30,"game",n+6800,3000);
+ check("new non-frame metrics do not renew the last hardware frame",switcher.packet(n+8999)["fpsValidUntil"]==n+9000&&switcher.packet(n+9000).is_null());
+ switcher.hardware(n/1000+9,122,86,20,30,"game",n+9800,8.0,3000);
+ const auto restored=switcher.packet(n+9800);
+ check("after a gap only new hardware FPS and frame samples are published",restored["fpsSource"]=="hwinfo-presented"&&restored["fps"]==122&&restored["frameTimeSource"]=="hwinfo-presented-avg"&&restored["frameTimes"]==json::array({8.0}));
+ Output zero;zero.bind(77,99);zero.hardware(n/1000,0,0,0,0,"game",n+800,8.3,3000);auto realZero=zero.packet(n+3100);
+ check("cold zero hardware cannot establish an FPS or curve proof",realZero.is_null());
+ zero.hardware(n/1000+4,120,0,0,0,"game",n+4800,8.3,3000);
+ const auto zeroLow=zero.packet(n+4800);
+ check("a genuine zero LOW remains admitted beside a positive FPS proof",zeroLow["fps"]==120&&zeroLow["fps1"]==0);
+ zero.bind(77,100);check("PID reuse cannot inherit any cached proof",zero.packet(n+4800).is_null());
+ struct Bound {uint64_t input,wire,fpsLifetime,metricLifetime;};
+ constexpr Bound bounds[]={{0,0,5000,5000},{1000,1000,5000,5000},{2000,2000,5000,5000},
+  {2001,2001,5001,5001},{2999,2999,5999,5999},{3000,3000,6000,6000},{60000,60000,6000,63000},
+  {60001,60000,6000,63000},{4294967295ULL,60000,6000,63000}};
+ json periodPackets=json::array();
+ for(const auto& bound:bounds){
+  Output stage;stage.bind(77,99);stage.hardware(n/1000,120,88,20,30,"game",n+800,8.3,bound.input);
+  const auto packet=stage.packet(n+800);
+  check(("canonical wire cadence period "+std::to_string(bound.input)).c_str(),
+   packet["fpsPollPeriodMs"]==bound.wire&&packet["fps1PollPeriodMs"]==bound.wire&&packet["frameTimePollPeriodMs"]==bound.wire&&packet["hardwarePollPeriodMs"]==bound.wire);
+  check(("canonical deadline matching unchanged bounded lifetime "+std::to_string(bound.input)).c_str(),
+   packet["fpsValidUntil"]==n+bound.fpsLifetime&&packet["fps1ValidUntil"]==n+bound.fpsLifetime&&packet["frameTimeValidUntil"]==n+bound.fpsLifetime&&packet["hardwareValidUntil"]==n+bound.metricLifetime&&
+   stage.packet(n+bound.fpsLifetime-1)["fps"]==120&&stage.packet(n+bound.fpsLifetime).is_null());
+  periodPackets.push_back({{"input",bound.input},{"period",bound.wire},{"deadline",n+bound.fpsLifetime},{"hardwareDeadline",n+bound.metricLifetime},{"packet",packet}});
+ }
+ bool ok=true;for(const auto&c:checks)ok=ok&&c["ok"].get<bool>();std::ofstream(argv[1])<<json{{"ok",ok},{"checks",checks},{"packets",{{"hardwareFirst",first},{"hardwareNext",next},{"hardwareWait",wait},{"missingFrame",mismatch},{"frameExpired",frameExpired},{"zero",realZero},{"zeroLow",zeroLow},{"periodBounds",periodPackets}}},{"scope","Actual Output/History with genuine synthetic observation timestamps; no added real hardware reader"}}.dump(2);return ok?0:1;}

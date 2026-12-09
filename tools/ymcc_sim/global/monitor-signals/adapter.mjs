@@ -79,7 +79,10 @@ export function getMonitorAdapters(){return [{
     "tools/fixtures/hc_reviewed_calibration/toolchain.mjs",
     "tools/ymcc_sim/global/monitor-signals/adapter.mjs",
     "tools/monitor_hwinfo_connection_selftest.mjs",
-    "tools/monitor_hwinfo_connection_selftest.cpp"
+    "tools/fixtures/hwinfo_fixture_output.mjs",
+    "tools/monitor_hwinfo_connection_selftest.cpp",
+    "native/monitor_presented_target.h",
+    "native/monitor_hw_text.h"
   ],
   "boundary": "Real product parser/selector or worker/collector fragments. Mapping/queue/clock/lifecycle ports are inert. No installed app, HW process, configuration, sleep or physical Xbox operation."
 },
@@ -123,6 +126,7 @@ export function getMonitorAdapters(){return [{
     "tools/fixtures/hc_reviewed_calibration/toolchain.mjs",
     "tools/ymcc_sim/global/monitor-signals/adapter.mjs",
     "tools/monitor_hwinfo_recovery_epoch_selftest.mjs",
+    "tools/fixtures/hwinfo_fixture_output.mjs",
     "tools/monitor_hwinfo_recovery_epoch_selftest.cpp"
   ],
   "boundary": "Real product parser/selector or worker/collector fragments. Mapping/queue/clock/lifecycle ports are inert. No installed app, HW process, configuration, sleep or physical Xbox operation."

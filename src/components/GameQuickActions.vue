@@ -55,7 +55,7 @@ import { subscribePolicyGameStatus, getPolicyGame } from '@/bridge/gamePolicyTar
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { readActivationEvidence } from '@/gamepad/activationEvidence';
 import { createTaskViewTouchActivation, readTaskViewSystemTouchEvidence } from '@/gamepad/taskViewTouchActivation';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
@@ -130,9 +130,13 @@ const fsrFeedback = createPopupKeyFeedback();
 
 // 打开前尝试同步暂存登记；不关闭客户端或游戏进程。
 async function onOpenOptiConsole(): Promise<void> {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   status('');
   try {
-    if (!(await optiConsoleInstalled())) {
+    const installed = await optiConsoleInstalled();
+    if (!permit.current()) return;
+    if (!installed) {
       const goDownload = await openDialog(
         '未找到 OPT 客户端',
         `未检测到 ${OPTISCALER_CLIENT_EXE}。\n请前往 GitHub 下载 OptiscalerClient，并把文件复制到 ${OPTISCALER_CLIENT_DIR}\\ 后重试。`,
@@ -140,16 +144,17 @@ async function onOpenOptiConsole(): Promise<void> {
         '知道了',
       );
       if (goDownload) {
-        await shell.open(OPTISCALER_CLIENT_URL).catch((error) => {
-          status('', `打开下载页失败：${(error as Error).message}`);
-        });
+        if (await shell.open(OPTISCALER_CLIENT_URL, permit) !== true && permit.current())
+          status('', '无法打开下载页。');
       }
       return;
     }
     status('正在低速补齐游戏库，完成后打开 OPT 客户端…');
     const notice = await openOptiConsole();
+    if (!permit.current()) return;
     status(`已打开 OPT 客户端${notice ? `\n${notice}` : ''}`);
   } catch (error) {
+    if (!permit.current()) return;
     status('', `OPT 客户端打开失败：${(error as Error).message}`);
   }
 }

@@ -8,6 +8,7 @@ import MouseStatusIcon from '@/components/MouseStatusIcon.vue';
 const inputRuntime=useInputShortcutRuntime();
 const controllerGlyph=computed(()=>!inputRuntime.value?'gamepad':!inputRuntime.value.virtualEnabled?'controller-native':({'elite':'controller-xbox','steamdeck':'controller-sd','dualsense-edge':'controller-ps5'}[inputRuntime.value.persona]??'gamepad'));
 import { app, shell, windowApi } from '@/bridge/api';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import AppIcon from '@/components/AppIcon.vue';
@@ -130,8 +131,10 @@ async function go(path: string, event: MouseEvent) {
   }
 }
 async function openHome() {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   try {
-    await shell.open('https://github.com/');
+    await shell.open('https://github.com/', permit);
   } catch {
     /* ignore outside native shell */
   }

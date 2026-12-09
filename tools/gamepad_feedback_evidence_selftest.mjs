@@ -11,10 +11,14 @@ let cpp='#include '+JSON.stringify(path.join(root,'native/oem_lighting_operation
 #include <string>
 #include <vector>
 #include <mutex>
+#include <optional>
 #include <iostream>
 #include <stdexcept>
 #include "json.hpp"
 using json=nlohmann::json;using DWORD=uint32_t;using HANDLE=intptr_t;
+unsigned powerChecks=0, retireAt=100;
+struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
+struct PowerPolicyWriteScope{explicit PowerPolicyWriteScope(const json&){} bool publicationCurrent()const{return ++powerChecks<retireAt;}};
 constexpr HANDLE INVALID_HANDLE_VALUE=-1;constexpr DWORD INVALID_FILE_ATTRIBUTES=0xffffffffu;
 enum class YmccFamily{Unknown,MsiClaw,AsusRogAllyX,Gpd,Ayanero};
 struct{YmccFamily family=YmccFamily::Unknown;std::string deviceClass="fake";}g_machineIdentity;
@@ -95,6 +99,15 @@ try{for(unsigned iteration=0;iteration<512;++iteration){const unsigned bits=(ite
  const auto requestedProbe=caps(json{{"probe",true},{"active",true},{"strength",100}});++cases;
  check(motorWriteAttempts==0&&requestedProbe.at("hardwareWriteIssued")==false,"query arguments cannot request an active probe");
  check(requestedProbe.at("vibrationDetectionMode")=="static"&&requestedProbe.at("vibrationTestRequiresUserAction")==true,"query remains static with active-looking arguments");
+ const auto denied=[](const json& args){try{(void)caps(args);return false;}catch(const PowerWriteAdmissionRejected&){return true;}};
+ const json preview={{"requestSource","gyro-preview"},{"powerScope",{2,1,4}},{"powerPublicationRevision",8}};
+ ++cases;check(denied({{"requestSource","gyro-preview"}}),"preview requires original proof");
+ ++cases;powerChecks=0;retireAt=2;check(denied(preview),"retirement under reader lock denies preview");
+ ++cases;powerChecks=0;retireAt=3;check(denied(preview),"retirement before reply denies preview");
+ ++cases;powerChecks=0;retireAt=100;check(caps(preview).at("hardwareWriteIssued")==false,"current preview remains read only");
+ ++cases;check(denied({{"requestSource","feedback-card"}}),"feedback card requires original proof");
+ ++cases;powerChecks=0;retireAt=3;auto card=preview;card["requestSource"]="feedback-card";check(denied(card),"retired card cannot publish capability reply");
+ ++cases;powerChecks=0;retireAt=100;check(caps(card).at("hardwareWriteIssued")==false,"current card remains read only");
  std::cout<<"FEEDBACK_CAPABILITY_EVIDENCE_OK cases="<<cases<<" checks="<<checks<<" actual_production_lambda=true hardware_io=none motor_write_attempts="<<motorWriteAttempts<<"\n";return 0;
 }catch(const std::exception&e){std::cerr<<"FEEDBACK_CAPABILITY_EVIDENCE_FAIL "<<e.what()<<'\n';return 1;}}
 `;

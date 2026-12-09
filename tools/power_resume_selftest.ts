@@ -132,11 +132,12 @@ await test('App fires FanHost F5 fire-and-forget on resume-ready, never gating t
   const fanReadyStart = appSource.indexOf('function onFanResumeReady(');
   const fanReadyEnd = appSource.indexOf('\nfunction ', fanReadyStart + 1);
   const fanReadyBody = appSource.slice(fanReadyStart, fanReadyEnd > fanReadyStart ? fanReadyEnd : fanReadyStart + 1800);
-  const transactionStart = appSource.indexOf('= runPowerResumeTransaction(targetGeneration, daemonRequired, {');
+  const transactionStart = appSource.indexOf('runPowerResumeTransaction(targetGeneration, daemonRequired, {');
   const nativeCommit = appSource.indexOf('await powerLifecycle.completeResume(resumeGeneration, meta, suspendSerial)', transactionStart);
   assert(resumeReadyStart >= 0 && resumeReadyBody.includes('onFanResumeReady(resumeGeneration)') &&
     resumeReadyBody.includes('scheduleResumeTransaction(resumeGeneration);') &&
-    fanReadyStart > resumeReadyStart && fanReadyBody.includes('void fanHostLifecycle.resumeAfterNativeReady(resumeGeneration, committedWake).then(') &&
+    fanReadyStart > resumeReadyStart && /void fanHostLifecycle\.resumeAfterNativeReady\(resumeGeneration, committedWake\)\.(?:catch|then)\(/.test(fanReadyBody) &&
+    !fanReadyBody.includes('await fanHostLifecycle.resumeAfterNativeReady(') &&
     transactionStart >= 0 && nativeCommit > transactionStart &&
     !appSource.slice(transactionStart, transactionStart + 1200).includes('resumeFanBeforeCommit'),
   'App must start the FanHost F5 fire-and-forget from resume-ready and never gate the native Ready commit on it');
@@ -164,6 +165,8 @@ await test('native commit does not wait for InputHost recovery', async () => {
   const open = commit.indexOf('if(!commitPowerResumeGate(receipt,notification,restartInput,fanOnly,keyFeedbackReturn))return false;');
   const publish = commit.indexOf('publishSharedPowerLifecycle("native-ready-commit")');
   const post = commit.indexOf('sleepPowerPostResumeCommit(g_hwnd,generation)');
+  const classification = commit.indexOf('wakeClassificationGateOpenBeforeCommit=sharedSleepWakeClassified(generation)');
+  const commitFact = commit.indexOf('sgRecordFact("shared-ready-gate-committed"');
   assert(receiver.includes('phase != PowerLifecycle::Ready') && receiver.includes('captureSharedPowerLifecycle(ready)') &&
     receiver.includes('ready.generation!=current') && receiver.includes('ready.suspendSerial != *suspendSerial') &&
     !receiver.includes('commitPowerResume('), 'renderer IPC can acknowledge its own Native Ready but cannot commit it');
@@ -171,6 +174,12 @@ await test('native commit does not wait for InputHost recovery', async () => {
     commit.includes('readPowerResumeReady(generation,ticket)') &&
     nativeSource.slice(inputDispatch, inputRecoverCase).includes('PostMessageW(h, WM_POWER_INPUT_RECOVER'),
     'native source must commit the power gate before posting InputHost recovery');
+  assert(classification >= 0 && classification < open && commitFact > post &&
+    commit.includes('{"sleepBoundarySequence",receipt.boundary.sequence}') &&
+    commit.includes('{"readyTicket",receipt.ticket}') &&
+    commit.includes('{"originalWakeFileTime100ns",receipt.boundary.originalWakeFileTime}') &&
+    commit.indexOf('return true;') < classification,
+    'only a new Ready commit journals its original receipt and the preceding classification gate state');
   assert(!/\b(?:gamepadRecoverAfterResume|inputHostRequestPowerRearm)\s*\(/.test(receiver + commit + gate),
     'power.resumeComplete and the shared commit helper must not synchronously run gamepad/InputHost recovery');
 });
@@ -270,7 +279,8 @@ await test('a failed background FanHost F5 cannot block the native Ready commit'
   const fanEnd = appSource.indexOf('\nfunction ', fanStart + 1);
   const fanBlock = appSource.slice(fanStart, fanEnd > fanStart ? fanEnd : fanStart + 1800);
   assert(fanStart >= 0 &&
-    fanBlock.includes('void fanHostLifecycle.resumeAfterNativeReady(resumeGeneration, committedWake).then(') &&
+    /void fanHostLifecycle\.resumeAfterNativeReady\(resumeGeneration, committedWake\)\.(?:catch|then)\(/.test(fanBlock) &&
+    fanBlock.includes('}).catch(reportFailure);') &&
     fanBlock.includes("fanDiagnosticLog('lifecycle.resume-fire-and-forget-failed'") &&
     !/\bawait\s+fanHostLifecycle\.(?:resume|resumeAfterNativeReady)\(/.test(fanBlock),
   'the fan resume is fire-and-forget with error swallowing; a failure never returns into the commit path');

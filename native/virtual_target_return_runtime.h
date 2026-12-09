@@ -34,6 +34,10 @@ struct State {
     std::uint64_t serial=0;
     std::string lastError;
     bool coldHistoryPending=false;
+    // Runtime-only witness. Durable return obligations remain in Session.
+    std::uint64_t coldOffAbsentRootTicket=0,coldOffForegroundSuccessor=0;
+    std::string coldOffAbsentRoot;
+    std::uint64_t coldStartupOffTicket=0,coldStartupOffPower=0,coldStartupOffIntent=0;
 };
 static State state;
 }
@@ -690,7 +694,9 @@ static bool inputHostTargetReturnBeforeHideLocked(
             state.physicals.push_back({*owner,transactionId});selected=std::prev(state.physicals.end());
         }
         const auto revision=state.session->record()->revision;
-        if(!state.session->reservePath(revision,selected->origin,target,{true,true,true})) {
+        // This is the last durable commit before the exact pipe/CLI hide. It
+        // may be interrupted before the driver call, so it is not hide readback.
+        if(!state.session->reservePath(revision,selected->origin,target,{true,true,true,!nativeOwnedReassertion})) {
             state.lastError=state.session->error().reason;
             note("physical-reservation-rejected",state.lastError.c_str(),&selected->origin,target);return false;
         }

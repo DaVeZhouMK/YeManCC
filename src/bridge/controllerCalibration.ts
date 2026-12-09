@@ -521,7 +521,10 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
     read: async () => {
       evidence.emit('read', 'requested');
       try {
-        const snapshot = parseCalibrationSnapshot(await invoke(CONTROLLER_CALIBRATION_COMMANDS.read, {}, { timeoutMs: 3000 }));
+        const power = capturePower();
+        const snapshot = parseCalibrationSnapshot(await invoke(CONTROLLER_CALIBRATION_COMMANDS.read,
+          { powerScope: power.scope, powerPublicationRevision: power.publication }, { timeoutMs: 3000 }));
+        await confirmPower(power, true);
         evidence.emit('read', 'parsed-validated', () => traceSnapshot(snapshot));
         return snapshot;
       } catch (error) { evidence.emit('read', 'failed', () => ({ error: traceError(error) })); throw error; }

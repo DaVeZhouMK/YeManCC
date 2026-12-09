@@ -63,6 +63,9 @@ namespace YeMan.Setup {
    System.Text.RegularExpressions.RegexOptions.IgnoreCase|System.Text.RegularExpressions.RegexOptions.CultureInvariant);
   internal static bool IsUserSettingsPath(string relative,bool protectContainers) {
    string path=relative.Replace('/','\\');
+   // A deferred first-launch migration can still consume this older layout.
+   const string legacyPrefix=@"YeManCC\";
+   if(path.StartsWith(legacyPrefix,StringComparison.OrdinalIgnoreCase))path=path.Substring(legacyPrefix.Length);
    return OwnedSettings.IsMatch(path)||(protectContainers&&(path.Equals("PowerControl",StringComparison.OrdinalIgnoreCase)||path.Equals(@"PowerControl\Sleep",StringComparison.OrdinalIgnoreCase)||path.Equals(@"PowerControl\ui-background",StringComparison.OrdinalIgnoreCase)));
   }
   internal static bool IsUserSettingsTarget(string root,string target) {

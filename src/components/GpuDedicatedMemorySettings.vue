@@ -3,12 +3,17 @@ import { computed, ref, onMounted, onActivated, onDeactivated, onBeforeUnmount }
 import Dropdown from './Dropdown.vue';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
-import { captureDedicatedMemoryWrite, gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
-  dedicatedMemoryStatus, type DedicatedMemorySnapshot } from '@/bridge/gpuDedicatedMemory';
+import { onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { captureDedicatedMemoryPower, gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
+  dedicatedMemoryStatus, type DedicatedMemoryPower, type DedicatedMemorySnapshot } from '@/bridge/gpuDedicatedMemory';
 const snapshot = ref<DedicatedMemorySnapshot | null>(null);
 const draft = ref(''), busy = ref(false), error = ref(''), clock = ref(Date.now());
 let inPage = true, active = false, generation = 0, receivedAt = 0;
-let pendingRead: object | null = null;
+let pendingRead: AbortController | null = null;
+let snapshotPermit: DedicatedMemoryPower | null = null;
+let powerKey: string | undefined, stopPower: (() => void) | undefined;
+let powerPublication: number | undefined;
+let refreshRequested = false;
 let timer: ReturnType<typeof setInterval> | undefined;
 const visible = computed(() => !!snapshot.value && clock.value - receivedAt >= 0 && clock.value - receivedAt <= 30000);
 const options = computed(() => (snapshot.value?.options ?? []).map(o => ({ value: o.id, label: dedicatedOptionLabel(o) })));
@@ -19,31 +24,52 @@ function sameAdapter(before: DedicatedMemorySnapshot, after: DedicatedMemorySnap
   return !!after && after.pnpId === before.pnpId && after.driverVersion === before.driverVersion &&
     after.provider === before.provider && after.luid === before.luid;
 }
-function accept(raw: unknown, fromWrite = false) {
+function clearSnapshot() {
+  snapshot.value = null; snapshotPermit = null; draft.value = ''; clearTimer();
+}
+function accept(raw: unknown, permit: DedicatedMemoryPower, fromWrite = false) {
   const next = parseDedicatedMemorySnapshot(raw, !fromWrite);
   const previous = snapshot.value;
   const keepDraft = !fromWrite && previous && draft.value !== previous.selected && sameAdapter(previous, next) &&
     next.options.some(o => o.id === draft.value);
   snapshot.value = next;
   receivedAt = Date.now(); clock.value = receivedAt;
-  if (!next) { clearTimer(); draft.value = ''; return null; }
+  if (!next) { clearSnapshot(); return null; }
+  snapshotPermit = permit;
   if (!keepDraft) draft.value = next.selected;
   if (active && timer === undefined) timer = setInterval(() => { clock.value = Date.now(); void refresh(); }, 15000);
   return next;
 }
+function drainRefresh() {
+  if (!active || busy.value || pendingRead || !refreshRequested) return;
+  refreshRequested = false;
+  void refresh();
+}
+function retireRead() {
+  const read = pendingRead;
+  pendingRead = null;
+  read?.abort();
+}
 async function refresh(feedback?: () => void) {
   if (!active || busy.value || pendingRead) return;
-  const current = feedback ? snapshot.value : null;
-  const ticket = {}, epoch = generation; pendingRead = ticket;
+  const permit = captureDedicatedMemoryPower();
+  if (!permit) return;
+  const current = feedback && snapshotPermit?.current() ? snapshot.value : null;
+  const ticket = new AbortController(), epoch = generation; pendingRead = ticket;
   try {
-    const raw = await gpuDedicatedMemory.read();
-    if (active && epoch === generation && pendingRead === ticket) {
-      const next = accept(raw);
+    const raw = await gpuDedicatedMemory.read(permit, ticket.signal);
+    if (active && epoch === generation && pendingRead === ticket && permit.current()) {
+      const next = accept(raw, permit);
       if (feedback && current && sameAdapter(current, next)) feedback();
     }
   } catch {
-    if (active && epoch === generation && pendingRead === ticket) accept(null);
-  } finally { if (pendingRead === ticket) pendingRead = null; }
+    if (active && epoch === generation && pendingRead === ticket && permit.current()) clearSnapshot();
+  } finally {
+    if (pendingRead === ticket) {
+      pendingRead = null;
+      drainRefresh();
+    }
+  }
 }
 function ownsDeviceAction(event: MouseEvent) {
   const trigger = event.currentTarget;
@@ -58,16 +84,18 @@ async function save(event: MouseEvent) {
   const current = snapshot.value;
   if (!active || !visible.value || !current || !dirty.value || busy.value || Date.now() - receivedAt < 0 || Date.now() - receivedAt > 30000 ||
       !ownsDeviceAction(event)) return;
-  const permit = captureDedicatedMemoryWrite();
-  if (!permit) return;
+  const permit = snapshotPermit;
+  if (!permit?.current()) {
+    clearSnapshot(); refreshRequested = true; drainRefresh(); return;
+  }
   const feedback = captureKeyFeedbackAction(event);
   const option = draft.value;
   busy.value = true; error.value = '';
-  const epoch = ++generation; pendingRead = null;
+  const epoch = ++generation;
   try {
     const raw = await gpuDedicatedMemory.save(current.fence, option, permit);
     if (active && epoch === generation && permit.current()) {
-      const next = accept(raw, true);
+      const next = accept(raw, permit, true);
       // The same request must prove configuration readback, not post-reboot capacity adoption.
       if (feedback && sameAdapter(current, next) && next.ok && next.selected === option &&
           next.pendingOption === option && next.writeDiagnostics?.configurationReadback === true) feedback();
@@ -76,20 +104,35 @@ async function save(event: MouseEvent) {
     }
   } catch {
     if (active && epoch === generation && permit.current()) {
-      snapshot.value = null; clearTimer();
+      clearSnapshot();
       error.value = '保存未确认';
     }
   } finally {
     busy.value = false;
-    if (active) void refresh();
+    if (active) { refreshRequested = true; drainRefresh(); }
   }
 }
 function activate() {
   if (!inPage || document.hidden || active) return;
-  active = true; ++generation; void refresh();
+  active = true; ++generation;
+  stopPower = onSharedPowerLifecycle(state => {
+    const next = state.known === true && !state.scopeReadbackPending && state.publicationRevision !== undefined
+      ? sharedPowerOperationKey(state) : undefined;
+    const publication = next === undefined ? undefined : state.publicationRevision;
+    if (next === powerKey && publication === powerPublication) return;
+    const changedScope = next !== powerKey;
+    powerKey = next; powerPublication = publication; ++generation;
+    retireRead();
+    if (changedScope) clearSnapshot();
+    refreshRequested = !!next;
+    drainRefresh();
+  }, {observeSuspendSerial:true, observeNotificationSequence:true, observePublicationRevision:true});
 }
 function suspend() {
-  active = false; ++generation; pendingRead = null; snapshot.value = null; clearTimer();
+  active = false; ++generation;
+  stopPower?.(); stopPower = undefined; powerKey = undefined; powerPublication = undefined; refreshRequested = false;
+  retireRead();
+  clearSnapshot();
 }
 function visibilityChanged() { if (document.hidden) suspend(); else activate(); }
 function focusChanged() { if (active) void refresh(); }

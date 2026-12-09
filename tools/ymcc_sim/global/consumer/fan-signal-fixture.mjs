@@ -1,13 +1,7 @@
 /** Offline HTTP boundary around unmodified product consumers. */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
-import crypto from 'node:crypto';
-import { createRequire } from 'node:module';
-import { createFanLogFixture, createFanFixtureTranspilation, transpileFanFixtureSource } from '../fan-log-regression.mjs';
+import { createFanLogFixture, createFanFixtureTranspilation } from '../fan-log-regression.mjs';
 
-const hash = text => crypto.createHash('sha256').update(text).digest('hex');
 export const SIMULATED_HANDSHAKE = Object.freeze({
   ok: true, supported: true, protocolVersion: 2, hostMode: 'source-derived-fixture',
   hardwareCapable: true, hardwareWritesEnabled: true, hardwareWritesObserved: false,
@@ -23,10 +17,6 @@ export function createFanSignalFixture({ repoRoot, handshake = {}, simulation = 
     ...(typeof runtimeContract.runtimeRoot === 'string' ? { hcRuntimeDirectory: runtimeContract.runtimeRoot } : {}),
     ...(typeof runtimeContract.hostPayloadRoot === 'string' ? { hostDirectory: runtimeContract.hostPayloadRoot } : {}),
   });
-  const root = fs.realpathSync(repoRoot), require = createRequire(path.join(root, 'package.json'));
-  const sourcePath = 'src/bridge/fanApi.ts', source = fs.readFileSync(path.join(root, sourcePath), 'utf8');
-  const ts = require('typescript');
-  const compiled = transpileFanFixtureSource(transpilation, ts, source, path.join(root, sourcePath));
   let currentHandshake = structuredClone(handshake), stateTransportFailure = false;
   let generation = 0, powerPhase = 'ready', writesAllowed = true;
   const routes = new Map([
@@ -42,6 +32,9 @@ export function createFanSignalFixture({ repoRoot, handshake = {}, simulation = 
   const requests = [], receipts = [], delays = new Map(Object.entries(simulation.delays ?? {}));
   const initialMissing = new Set(simulation.missingFeedback ?? []);
   const deny = label => { base.violations.push(label); throw new Error('OFFLINE_BOUNDARY_FORBIDDEN'); };
+  const blockedPower = base.api.powerLifecycle;
+  // This fixture has no renderer document to bind a Native startup OFF to.
+  base.api.powerLifecycle = Object.assign(Object.create(blockedPower), { fanStartupOffDocument: async () => null });
   base.api.http.request = async (url, options) => {
     const endpoint = String(url).replace('http://fan-log.invalid', '');
     if (!String(url).startsWith('http://fan-log.invalid/api/')) return deny('non-memory-http');
@@ -84,37 +77,13 @@ export function createFanSignalFixture({ repoRoot, handshake = {}, simulation = 
       hcDeviceManagerStopCompleted: payload.state?.hcDeviceManagerStopCompleted === true });
     return { status: 200, headers: '', bodyComplete: true, body: JSON.stringify(payload) };
   };
-  // Share the already loaded production module and its actual log gate. A hand-written
-  // diagnostics object can drift from new imports and reject valid fan control.
+  // Use the same product transport, error class and log gate as the lifecycle.
   const diagnostics = base.diagnosticsModule;
   if (simulation.diagnosticLoggingEnabled !== undefined) {
     if (typeof simulation.diagnosticLoggingEnabled !== 'boolean') throw new TypeError('DIAGNOSTIC_LOGGING_FLAG_INVALID');
     diagnostics.adoptFanDiagnosticLoggingState(simulation.diagnosticLoggingEnabled);
   }
-  const module = { exports: {} }, epoch = Date.UTC(2026, 9, 18);
-  class ClockDate extends Date {
-    constructor(...args) { super(...(args.length ? args : [epoch + base.clock.now])); }
-    static now() { return epoch + base.clock.now; }
-  }
-  const context = vm.createContext({ Date: ClockDate, Error, TypeError, RangeError, Promise,
-    setTimeout: base.clock.setTimeout, clearTimeout: base.clock.clearTimeout,
-    setInterval: base.clock.setInterval, clearInterval: base.clock.clearInterval,
-  }, { codeGeneration: { strings: false, wasm: false } });
-  const sourceRequire = specifier => specifier === './api' ? base.api
-    : specifier === './fanDiagnostics' ? diagnostics : deny('unreviewed-http-import');
-  new vm.Script(`(function(require,module,exports){\n${compiled}\n})`, { filename: path.join(root, sourcePath) })
-    .runInContext(context)(sourceRequire, module, module.exports);
-  const wire = new module.exports.HttpFanApiAdapter('http://fan-log.invalid');
-  // Separate VM exports have distinct Error identities. Bridge only this exact
-  // real API error type to the lifecycle's identical product Error definition.
-  for (const name of ['handshake', ...new Set(routes.values())]) base.host[name] = async (...args) => {
-    try { return await wire[name](...args); }
-    catch (error) {
-      if (error instanceof module.exports.FanApiError)
-        throw new base.errorClass(error.message, error.status, error.errorCode, error.requestPath);
-      throw error;
-    }
-  };
+  for (const name of ['handshake', ...new Set(routes.values())]) base.host[name] = base.wire[name].bind(base.wire);
   // Replace the injected native-read port; these are ordinary TypeScript fields,
   // not rewritten production expressions. No native command can be dispatched.
   base.life.readNativePowerState = async () => ({ generation, phase: powerPhase,
@@ -135,9 +104,6 @@ export function createFanSignalFixture({ repoRoot, handshake = {}, simulation = 
       hasControlIntent: base.life.hasControlIntent, controlReady: base.life.controlReady,
       leaseActive: Boolean(base.life.currentLease?.leaseId),
       ...base.stats(), simulatedServerState: base.host.stateName }; },
-    sourceInputs() { return [...base.sourceInputs(), { path: sourcePath, sha256: hash(source) }]
-      .filter((item, i, rows) => rows.findIndex(row => row.path === item.path) === i); },
-    sourcesUnchanged() { return base.sourcesUnchanged() && hash(fs.readFileSync(path.join(root, sourcePath), 'utf8')) === hash(source); },
     dispose() { base.life.cancelRecovery('offline-fixture-disposal'); base.life.stopHeartbeat(); base.clock.tasks.clear(); },
   };
 }

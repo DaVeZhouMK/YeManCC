@@ -1,0 +1,21 @@
+{
+  "archive": "YeManCC-logs-20261208-193738-16036-24036125-1",
+  "archiveSha256": "0f864b85442da0a0e4808254efb87769e7e2fc98eeb3a34ae8a59cec81ebf42c",
+  "members": {
+    "sleep-facts.log.previous": "eb5f6d4f8e01f8b9c18416fea1cd7087523ff5365888c5370b7db1e74194e465",
+    "sleep-facts.log": "880f7e206a644a54bc93a72ad6bbadbcb73d2e6285c1b049c5bc68fd7f1619347"
+  },
+  "writerInstanceId": "native:7132:134411794214639894",
+  "relativeOriginLocal": "2026-12-08 13:24:55.182 +08:00",
+  "entry": {"line": 809, "reason": 1, "eventMs": 0, "receiptMs": 1003},
+  "continuing": {
+    "lines": [813, 814], "reason": 16777220, "eventMs": 465, "receiptMs": 1006,
+    "fields": {"DurationInUs": 465424, "SleepEntered": true, "IsCsSessionInProgressOnExit": true, "SleepDurationInUs": 56233, "ScreenOffDurationInUs": 409075, "DripsResidencyInUs": 0, "HwDripsResidencyInUs": 0, "PowerStateAc": true, "BootId": 1, "ScenarioInstanceId": 3, "ScenarioInstanceIdV2": 1}
+  },
+  "successor": {"lines": [816, 817], "reason": 16777220, "eventMs": 465, "receiptMs": 1008},
+  "timeoutSettlement": {"line": 820, "receiptMs": 2460},
+  "terminal": {
+    "lines": [1, 2, 6, 7], "reason": 1, "eventMs": 156544, "receiptMs": 157265,
+    "fields": {"DurationInUs": 156079852, "SleepEntered": true, "IsCsSessionInProgressOnExit": false, "SleepDurationInUs": 154076699, "ScreenOffDurationInUs": 2002674, "BootId": 1, "ScenarioInstanceId": 5, "ScenarioInstanceIdV2": 3}
+  }
+}

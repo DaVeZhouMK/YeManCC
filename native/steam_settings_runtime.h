@@ -511,8 +511,7 @@ static json steamSettingsSet(const json& args,const std::function<bool()>& curre
     if(args.contains("monitor"))return steamMonitorSet(args["monitor"],awaited&&args["awaitApplied"].get<bool>(),power);
     if(args.contains("mousePercent")){
         json request={{"percent",args["mousePercent"]}};
-        if(args.contains("powerScope"))request["powerScope"]=args.at("powerScope");
-        return steamDeckMouseSet(request);
+        return steamDeckMouseSet(request,power);
     }
     return {{"ok",false},{"reason","invalid-steam-settings"}};
 }

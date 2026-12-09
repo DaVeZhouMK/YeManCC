@@ -19,9 +19,11 @@ async function check(name, test) {
   cases.push(name);
 }
 
-function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true, openFolder, setFolder, getState, readDir } = {}) {
-  const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [], writes: [] };
-  let power = { key: 'ready-1' };
+function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true, openFolder, setFolder, getState, readDir, setMode, setVolume } = {}) {
+  const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [], writes: [], permits: [], reads: [], directories: [] };
+  let sequence = 0;
+  const snapshot = key => ({ key, known: true, publicationRevision: sequence + 10, scope: [1, 0, sequence] });
+  let power = snapshot('ready-1');
   const powerListeners = new Map();
   let randomValue = 0.8;
   let audio;
@@ -59,12 +61,12 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
   const state = { enabled, folder: 'C:/fixture/music', baseUrl: 'https://music-assets.invalid/', mode, volume: 0.35 };
   const api = {
     music: {
-      get: async signal => { calls.get++; return getState ? getState(signal, state) : state; },
-      setFolder: async (picked, signal) => { calls.writes.push(picked); return setFolder ? setFolder(picked, signal) : state; },
-      setMode: async value => { calls.modes.push(value); return { mode: value }; },
-      setVolume: async () => {},
+      get: async (permit, signal) => { calls.get++; calls.reads.push(permit); return getState ? getState(signal, state) : state; },
+      setFolder: async (picked, permit, signal) => { calls.writes.push(picked); calls.permits.push(permit); return setFolder ? setFolder(picked, signal) : state; },
+      setMode: async (value, permit) => { calls.modes.push(value); calls.permits.push(permit); return setMode ? setMode(value) : { mode: value }; },
+      setVolume: async (value, permit) => { calls.permits.push(permit); return setVolume ? setVolume(value) : { volume: value }; },
     },
-    fs: { readDir: async (_path, options) => readDir ? readDir(options?.signal) : names.map(name => ({ isFile: true, name })) },
+    fs: { readDir: async (_path, options) => { calls.directories.push(options?.powerScope); return readDir ? readDir(options?.signal) : names.map(name => ({ isFile: true, name })); } },
     dialog: { openFolder: async signal => { calls.folder++; return openFolder ? openFolder(signal) : enabled ? state.folder : null; } },
   };
   const math = Object.create(Math);
@@ -80,6 +82,7 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
       if (name === './powerLifecycleState') return {
         getSharedPowerLifecycle: () => power,
         sharedPowerOperationKey: state => state?.key,
+        sharedPowerWriteScope: state => state?.key ? state.scope : null,
         onSharedPowerLifecycle(listener, options) { powerListeners.set(listener, options); return () => powerListeners.delete(listener); },
       };
       throw new Error('Unexpected import ' + name);
@@ -87,12 +90,58 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
   });
   return {
     music: module.exports, get audio() { return audio; }, calls,
-    power(key) { power = { key }; for (const listener of [...powerListeners.keys()]) listener(power); },
+    power(key) { if (power.key !== key) ++sequence; power = snapshot(key); for (const listener of [...powerListeners.keys()]) listener(power); },
     recheck() { for (const options of [...powerListeners.values()]) options?.onReadyRecheck?.(power); },
     random(value) { randomValue = value; },
     rejectPlay(value) { rejectPlay = value; },
   };
 }
+
+await check('A delayed mode receipt cannot apply after a new sleep notification', async () => {
+  let resolve;
+  const f = fixture({ setMode: value => new Promise(yes => { resolve = () => yes({ mode: value }); }) });
+  await f.music.initMusic();
+  const saved = f.music.setMode('sequential');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.permits)), [{ powerScope: [1, 0, 0], powerPublicationRevision: 10 }]);
+  f.power('new-notification');
+  resolve();
+  assert.equal(await saved, false);
+  assert.equal(f.music.mode.value, 'random');
+  assert.equal(f.music.error.value, null);
+});
+
+await check('Volume cannot submit a retired gesture or report success from its late write', async () => {
+  let finish;
+  const f = fixture({ setVolume: value => new Promise(resolve => { finish = () => resolve({ volume: value }); }) });
+  const old = f.music.captureMusicWritePower();
+  f.power('new-notification');
+  assert.equal(await f.music.persistVolume(.25, old), false);
+  assert.equal(f.calls.permits.length, 0);
+  const saved = f.music.persistVolume(.25, f.music.captureMusicWritePower());
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.permits)), [{ powerScope: [1, 0, 1], powerPublicationRevision: 11 }]);
+  f.power(undefined);
+  finish();
+  assert.equal(await saved, false);
+  assert.equal(f.music.error.value, null);
+  assert.equal(f.music.captureMusicWritePower(), null);
+  f.power('new-ready');
+  const next = f.music.persistVolume(.3, f.music.captureMusicWritePower());
+  finish();
+  assert.equal(await next, true);
+});
+
+await check('A directory listing that returns after sleep cannot replace the current playlist', async () => {
+  let reads = 0, resolve;
+  const f = fixture({ readDir: () => ++reads === 1 ? [{ isFile: true, name: 'Original.mp3' }] :
+    new Promise(yes => { resolve = yes; }) });
+  await f.music.initMusic();
+  const scan = f.music.scanFolder();
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.directories)), [[1, 0, 0], [1, 0, 0]]);
+  f.power('new-notification');
+  resolve([{ isFile: true, name: 'Stale.mp3' }]);
+  assert.equal(await scan, false);
+  assert.deepEqual(Array.from(f.music.tracks.value), ['Original.mp3']);
+});
 
 for (const stage of ['settings', 'directory']) {
   await check(`Music initialization releases held ${stage} and resumes from current Ready`, async () => {
@@ -119,6 +168,12 @@ for (const stage of ['settings', 'directory']) {
     assert.equal(reads[0].signal?.aborted, true, 'old IPC is canceled without its reply');
     assert.equal(retired, true, 'old initialization waiters are released');
     assert.equal(f.calls.get, 2, 'new Ready resumes initialization without a click');
+    const next = stage === 'directory' ? 2 : 1;
+    assert.deepEqual(JSON.parse(JSON.stringify(f.calls.reads)), [
+      { powerScope: [1, 0, 0], powerPublicationRevision: 10 },
+      { powerScope: [1, 0, next], powerPublicationRevision: 10 + next },
+    ]);
+    assert.deepEqual(JSON.parse(JSON.stringify(f.calls.directories)), stage === 'directory' ? [[1, 0, 0], [1, 0, next]] : [[1, 0, next]]);
     assert.deepEqual(Array.from(f.music.tracks.value), ['Current.mp3']);
     reads[0].resolve(stage === 'settings' ? {enabled: false, mode: 'sequential'} : [{isFile: true, name: 'Stale.mp3'}]);
     await initial;

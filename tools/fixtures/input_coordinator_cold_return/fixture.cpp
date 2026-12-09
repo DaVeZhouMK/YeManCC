@@ -46,6 +46,8 @@ static ymcc::targetReturn::physicalPath::Result coldProof(const std::string&,con
 static ymcc::targetReturn::process::Probe coldProbe(const ymcc::targetReturn::ProcessIdentity&);
 static bool coldCli(const std::wstring&,std::string*,DWORD*);
 // Reuse the existing offline ends and real coordinator TU; never call its old suites.
+static bool fixtureMatrixFse=false;
+static ULONGLONG fixtureMatrixClock=1000;
 #define wmain originalCoordinatorFixtureMain
 #include "base.fixture.cpp"
 #undef wmain
@@ -127,7 +129,19 @@ static ymcc::targetReturn::pnpAbsence::Result coldAbsence(const std::vector<std:
 static bool coldHidden(std::vector<std::string>& hidden){using namespace cold131;++hiddenCalls;port("complete-hidden-list-model");if(!hiddenReadable)return false;if(coldRepairVisibility)return coldRepairVisibility(hidden);hidden=hiddenPresent?std::vector<std::string>{path}:std::vector<std::string>{};return true;}
 static ymcc::targetReturn::physicalPath::Result coldProof(const std::string& r,const std::string& target){using namespace cold131;++proofCalls;port("exact-ancestry-model");if(r!=root||target!=path){++forbiddenIo;throw std::logic_error("foreign-cold-physical-path");}return {proofState,proofReason,1,proofReturn};}
 static bool coldCli(const std::wstring& arguments,std::string* output,DWORD* code){using namespace cold131;if(fixtureHealthInventoryRead&&arguments==L"--dev-all"){fixtureHealthInventoryRead=false;if(output)*output="offline-readonly-health-observation";if(code)*code=0;return true;}if(arguments!=L"--dev-unhide \""+U2W(path)+L"\""){++forbiddenIo;throw std::logic_error("unadmitted-cold-driver-command");}if(coldRepairCliHook)coldRepairCliHook();port("exact-configuration-unhide-model");++unhideCalls;hiddenPresent=false;if(code)*code=0;return true;}
-int originalColdFixtureEntry(int argc,wchar_t**argv){try{if(argc!=3)return 2;g_yemanccDataDir=argv[1];g_appDataDir=argv[1];fspath::create_directories(g_yemanccDataDir);cold131::run();const bool pass=failures.empty()&&forbiddenIo==0;json result={{"status",pass?"PASS":"FAIL"},{"caseCount",cases.size()},{"checks",checks},{"cases",cases},{"assertionTrace",assertionTrace},{"failures",failures},{"forbiddenIo",forbiddenIo},{"actualFullTranslationUnit",true},{"actualColdEnvironmentSessionAlgorithmContinuation",true},{"osDriverLeaves","explicit private file binding; registered PID/birth and complete census/hidden/ancestry/configuration models"},{"normalProductHostCliDevicesSteamRun",false},{"oldAllSuiteRun",false}};std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cout<<json{{"status",result["status"]},{"caseCount",cases.size()},{"checks",checks},{"failures",failures}}.dump()<<"\n";return pass?0:1;}catch(const std::exception& error){json result={{"status","INCOMPLETE"},{"exception",error.what()},{"checks",checks},{"failures",failures},{"events",fixtureEvents},{"ports",cold131::ports},{"state",state()}};if(argc==3)std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cerr<<error.what()<<"\n";return 3;}}
+// Validate the runner's already-created private root before any cold work.
+// Refuse a mismatched root before entering the coordinator.
+static bool preflightOriginalColdRuntime(const wchar_t* root){
+ try{
+  g_yemanccDataDir=root;g_appDataDir=root;
+  (void)fixturePrivateSettingsMutexName();
+  return true;
+ }catch(const std::exception& error){
+  std::cerr<<"original cold runtime refused: "<<error.what()<<"\n";
+  return false;
+ }
+}
+int originalColdFixtureEntry(int argc,wchar_t**argv){if(argc!=3||!preflightOriginalColdRuntime(argv[1]))return 2;try{cold131::run();const bool pass=failures.empty()&&forbiddenIo==0;json result={{"status",pass?"PASS":"FAIL"},{"caseCount",cases.size()},{"checks",checks},{"cases",cases},{"assertionTrace",assertionTrace},{"failures",failures},{"forbiddenIo",forbiddenIo},{"actualFullTranslationUnit",true},{"actualColdEnvironmentSessionAlgorithmContinuation",true},{"osDriverLeaves","explicit private file binding; registered PID/birth and complete census/hidden/ancestry/configuration models"},{"normalProductHostCliDevicesSteamRun",false},{"oldAllSuiteRun",false}};std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cout<<json{{"status",result["status"]},{"caseCount",cases.size()},{"checks",checks},{"failures",failures}}.dump()<<"\n";return pass?0:1;}catch(const std::exception& error){json result={{"status","INCOMPLETE"},{"exception",error.what()},{"checks",checks},{"failures",failures},{"events",fixtureEvents},{"ports",cold131::ports},{"state",state()}};if(argc==3)std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cerr<<error.what()<<"\n";return 3;}}
 
 static void coldRepairWriteResult(const wchar_t*,const json&);
 namespace coldRepair {
@@ -334,6 +348,62 @@ static void cutReader(const std::string& cut){
  (void)actualColdPass(ticket,currentPowerGeneration());need(launches==1&&g_msiNativeForegroundCyclePending,"new process current exact root gets one fresh authorized helper");
  need(resumes(g_msiNativeForegroundLease.coldReturnReceipt)==0,"new process does not borrow old preIO resume");
  terminal=0;const auto r=actualColdPass(ticket,currentPowerGeneration());need(r.clean()&&!cold131::hasOld()&&launches==1,"fresh exact helper success settles original durable duty");cold131::retainFacts();
+}
+static void win5OffRootReturnForeground(){
+ using Census=cold131::duty::pnpAbsence::State;
+ auto& history=cold131::runtime::state;
+ begin("win5-off-root-return-foreground",false);
+ g_machineIdentity.product="G1618-05";
+ g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+ g_msiNativeForegroundTestIo.coldForegroundSources=[](std::vector<HidHidePhysicalIdentity>& out){out={fixtureGpdPostHideSource()};return true;};
+ g_controllerFrontendIsolationEnabled=true;
+ g_msiNativeForegroundDesiredUi=false;
+ g_msiNativeForegroundObserverActive=true;
+ g_hidHidePhysicalIdentity={};
+ cold131::pathCensus=Census::Absent;
+ inputHostTargetReturnQueueColdStartup();cold131::pump();
+ const auto first=g_virtualStartProtection.view(startProtectionClock);
+ need(first.requestId&&first.locked&&history.coldOffAbsentRootTicket==first.requestId&&
+     history.coldOffAbsentRoot==cold131::root,"actual cold pass records absent historical root before any refresh");
+ need(durable()&&cold131::hasOld()&&launches==0&&!g_coldReturnCycleOwned,"absence cannot discard the real record or fabricate a helper");
+ cold131::advance(first.remainingMs);cold131::maintenance();cold131::inspect();
+ need(!cold131::continuation::state.pending&&cold131::finals(first.requestId)==1,
+     "original OFF expires once with debt retained");
+ ++g_powerGeneration; // a later Ready period observes the same physical source
+ cold131::pathCensus=Census::Present;
+ g_hidHidePhysicalIdentity.resolved=true;
+ g_hidHidePhysicalIdentity.baseContainerDeviceInstanceId=cold131::root;
+ inputHostRetryColdOffOnNativeForeground(nullptr);
+ need(g_virtualStartProtection.view(startProtectionClock).requestId==first.requestId&&launches==0,
+     "same source in background may not disrupt a game with cold refresh");
+ g_msiNativeForegroundDesiredUi=true;
+ g_controllerFrontendIsolationEnabled=false;
+ inputHostRetryColdOffOnNativeForeground(nullptr);
+ g_controllerFrontendIsolationEnabled=true;
+ g_hidHidePhysicalIdentity.baseContainerDeviceInstanceId="USB\\VID_045E&PID_028E\\OTHER-ROOT";
+ inputHostRetryColdOffOnNativeForeground(nullptr);
+ g_hidHidePhysicalIdentity.baseContainerDeviceInstanceId=cold131::root;
+ cold131::pathCensus=Census::Unknown;
+ inputHostRetryColdOffOnNativeForeground(nullptr);
+ need(g_virtualStartProtection.view(startProtectionClock).requestId==first.requestId&&launches==0&&durable(),
+     "disabled isolation, foreign root and unknown census keep the old duty and ticket");
+ cold131::pathCensus=Census::Present;
+ cold131::observationAction=[](){++g_powerGeneration;};
+ inputHostRetryColdOffOnNativeForeground(nullptr);
+ need(g_virtualStartProtection.view(startProtectionClock).requestId==first.requestId&&launches==0,
+     "power changes during positive census reject that edge");
+ // Drive the existing input lifecycle dispatcher, not a separate repair job.
+ inputHostQueueLifecycleWork("msi-native-foreground");cold131::pump();
+ const auto next=g_virtualStartProtection.view(startProtectionClock);
+ need(next.requestId!=first.requestId&&next.requestId==history.coldOffForegroundSuccessor&&
+     next.remainingMs==30000&&next.fallbackAttempts==0&&launches==1&&g_coldReturnCycleOwned,
+     "exact returning root gets one distinct OFF-only period on current foreground");
+ inputHostRetryColdOffOnNativeForeground(nullptr);
+ need(launches==1&&cold131::hasOld()&&cold131::finals(first.requestId)==1,
+     "duplicate foreground cannot redispatch or change the original failure");
+ finishSame(1,next.requestId,startProtectionClock+next.remainingMs);
+ need(inputHostTargetReturnHistorySettledLocked()&&cold131::creates()==0,
+     "terminal helper plus record readback opens the existing native-isolation history gate without a Host");
 }
 static void seedSelectedPs(const std::string& name){
  begin(name,false);
@@ -564,18 +634,22 @@ static void coldRepairWriteResult(const wchar_t* file,const json& value){
  if(!ok||!closed)throw std::runtime_error("exclusive result write incomplete");
 }
 
+#include "foreground_matrix.inc"
+
 int wmain(int argc,wchar_t** argv){
  if(argc==3)return originalColdFixtureEntry(argc,argv); // original default group unchanged
  if(argc!=4)return 2;
  const std::wstring selected=argv[3];
  if(selected==L"original-cold-environment")return originalColdFixtureEntry(3,argv);
- const bool known=selected==L"lock-route"||selected==L"typed-preio"||selected==L"baseline-repro"||selected==L"failed-duty-successor"||selected==L"pending-zero-absence"||selected==L"supplement"||selected==L"off-same-root-late-target"||
+ const bool known=selected==L"foreground-matrix"||selected==L"lock-route"||selected==L"typed-preio"||selected==L"baseline-repro"||selected==L"failed-duty-successor"||selected==L"pending-zero-absence"||selected==L"supplement"||selected==L"off-same-root-late-target"||selected==L"win5-off-root-return-foreground"||
   selected==L"durable-write-marker"||selected==L"durable-read-marker"||selected==L"durable-write-unhide"||selected==L"durable-read-unhide"||selected==L"durable-write-helper"||selected==L"durable-read-helper";
  const bool absentFirst=selected==L"win5-ps-cold-reopen-absent-first";
  if(!known&&selected!=L"win5-ps-cold-reopen"&&!absentFirst){std::cerr<<"unknown explicit cold case\n";return 2;}
  try{coldRepair::selectedCase=W2U(selected);g_yemanccDataDir=argv[1];g_appDataDir=argv[1];fspath::create_directories(g_yemanccDataDir);
   if(selected==L"win5-ps-cold-reopen"||absentFirst)coldRepair::selectedPsColdReopen(absentFirst);
   else if(selected==L"off-same-root-late-target")coldRepair::offSameRootLateTarget();
+  else if(selected==L"win5-off-root-return-foreground")coldRepair::win5OffRootReturnForeground();
+  else if(selected==L"foreground-matrix")isolationMatrix::run();
   else if(selected==L"lock-route")coldRepair::locks();else if(selected==L"typed-preio")coldRepair::typed();else if(selected==L"baseline-repro")coldRepair::baselineRepro();else if(selected==L"failed-duty-successor")coldRepair::failedDutySuccessor();else if(selected==L"pending-zero-absence")coldRepair::pendingZeroAbsence();else if(selected==L"supplement")coldRepair::supplemental();else if(selected.rfind(L"durable-write-",0)==0)coldRepair::cutWriter(W2U(selected.substr(14)),argv[2]);else if(selected.rfind(L"durable-read-",0)==0)coldRepair::cutReader(W2U(selected.substr(13)));else throw std::runtime_error("unknown explicit private case");
   const bool ok=failures.empty()&&forbiddenIo==0;json result={{"status",ok?"PASS":"FAIL"},{"cases",cases},{"checks",checks},{"failures",failures},{"forbiddenIo",forbiddenIo},{"scope","actual cold coordinator/record/continuation and real mutexes; controlled synthetic helper endpoint"},{"fullStartHostQualified",false},{"realRun15MappingQualified",false},{"realHelperJobRetirementQualified",false},{"externalInputDeliveryProven",false}};coldRepairWriteResult(argv[2],result);return ok?0:1;
  }catch(const std::exception& e){coldRepairWriteResult(argv[2],json{{"status",failures.empty()?"INCOMPLETE":"FAIL"},{"exception",e.what()},{"cases",cases},{"failures",failures}});return 3;}

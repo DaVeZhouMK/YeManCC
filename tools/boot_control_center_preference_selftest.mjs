@@ -8,19 +8,22 @@ function select(text, ...names) {
   const ast = ts.createSourceFile('fixture.ts', text, ts.ScriptTarget.Latest, true);
   return names.map(name => {
     const n = ast.statements.find(n => n.name?.text === name || n.declarationList?.declarations.some(d => d.name.getText(ast) === name));
-    return n?.getText(ast).replace(/^export /, '') ?? '';
+    assert.ok(n, name);
+    return n.getText(ast).replace(/^export /, '');
   }).join('\n');
 }
 const power = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'onBootToggle', 'retryBootToggle');
-const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror');
-function fixture({ desired = false, task = false, taskFailure = false, lateTaskFailure = false, saveFailure = false } = {}) {
+const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'bindScheduledTaskPower', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror');
+function fixture({ desired = false, task = false, known = true, taskFailure = false, lateTaskFailure = false, saveFailure = false } = {}) {
   const calls = [];
+  let refresh = Promise.resolve();
   const context = vm.createContext({
-    busy: { value: false }, bootOn: { value: task }, errMsg: { value: '' }, bootRetry: { value: null },
+    busy: { value: false }, bootOn: { value: task }, bootMirrorKnown: { value: known }, errMsg: { value: '' }, bootRetry: { value: null },
     canRefresh: () => true, captureKeyFeedbackControlChange: () => cue => calls.push(['cue', cue]),
     startupFeedbackEpoch: 1, ownsStartupFeedback: epoch => epoch === 1,
     BOOT_CONTROL_CENTER_TASK: 'control-center',
-    captureTaskBatchPower() { return { powerScope: [1, 0, 0], check() {}, async confirm() {} }; },
+    getSharedPowerLifecycle: () => ({ publicationRevision: 7 }),
+    captureTaskBatchPower() { return { powerScope: [1, 0, 0], publicationRevision: 7, check() {}, async confirm() {} }; },
     withFirstTaskPower(signal, run) { return run(context.captureTaskBatchPower()); },
     getSettingsGeneration() { return 1; }, assertSettingsGeneration(generation) { assert.equal(generation, 1); },
     async toggleTask(name, on) {
@@ -31,10 +34,19 @@ function fixture({ desired = false, task = false, taskFailure = false, lateTaskF
       if (lateTaskFailure) { lateTaskFailure = false; throw Error('confirmation lost after scheduler write'); }
       return on;
     },
-    async bootMirrorExists() { calls.push(['exists']); return task; },
     async readBootMirrorState() { calls.push(['readback']); return task; },
+    refresh() {
+      assert.equal(context.bootMirrorKnown.value, false);
+      refresh = Promise.resolve().then(async () => {
+        context.bootOn.value = await context.readBootMirrorState();
+        context.bootMirrorKnown.value = true;
+      });
+      return refresh;
+    },
     async readSettingsSection() { calls.push(['read']); return { bootControlCenter: desired }; },
-    async updateSettings(mutator) {
+    async updateSettings(mutator, _options, admission) {
+      assert.equal(admission.powerPublicationRevision, 7);
+      admission.check();
       const settings = { startupDesired: { bootControlCenter: desired } };
       mutator(settings);
       calls.push(['save', settings.startupDesired.bootControlCenter]);
@@ -45,8 +57,14 @@ function fixture({ desired = false, task = false, taskFailure = false, lateTaskF
   vm.runInContext(ts.transpileModule(power + '\n' + bridge + '\n' +
     'globalThis.press = onBootToggle; globalThis.retry = typeof retryBootToggle === "function" ? retryBootToggle : null; globalThis.heal = typeof healBootMirror === "function" ? healBootMirror : null;',
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
-  return { context, calls, state: () => [desired, task], async press(on) { await context.press(on, () => calls.push(['accept'])); } };
+  return { context, calls, state: () => [desired, task], async press(on) { await context.press(on, () => calls.push(['accept'])); await refresh; } };
 }
+
+const unknown = fixture({ known: false });
+await unknown.press(true);
+unknown.context.bootRetry.value = true;
+await unknown.context.retry({});
+assert.deepEqual(unknown.calls, [], 'unknown task state must block both switch and retry');
 
 for (const initial of [false, true]) {
   const failed = fixture({ desired: initial, task: initial, taskFailure: true });
@@ -73,7 +91,7 @@ assert.deepEqual(queued.calls.filter(([call]) => call !== 'accept'), [['task', f
 const repair = fixture({ desired: true });
 await Promise.all([repair.context.heal(), repair.press(false)]);
 assert.deepEqual(repair.state(), [false, false]);
-assert.deepEqual(repair.calls, [['read'], ['exists'], ['task', true], ['task', false], ['save', false], ['accept']]);
+assert.deepEqual(repair.calls, [['read'], ['readback'], ['task', true], ['task', false], ['save', false], ['accept']]);
 const failedDisable = fixture({ desired: true, task: true, saveFailure: true });
 await Promise.all([failedDisable.press(false), failedDisable.context.heal()]);
 assert.deepEqual(failedDisable.state(), [true, false]);

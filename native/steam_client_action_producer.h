@@ -4,6 +4,7 @@
 #include "steam_command_disposition.h"
 #include "steam_client_peer_ownership.h"
 #include "steam_source_owner.h"
+#include "sleep_power_revocation.h"
 #include <functional>
 #include <memory>
 
@@ -49,9 +50,20 @@ using Submit=std::function<bool(std::function<void()>)>;
 using Dispatch=std::function<bool(const Request&,const std::function<bool()>&,const std::function<bool()>&)>;
 using TypedDispatch=std::function<steamcommand::DispatchResult(const Request&,const std::function<bool()>&,const std::function<bool()>&)>;
 using BindHomeRuntime=std::function<std::function<bool()>(std::shared_ptr<const steaminfo::Peer>)>;
+using HomePowerPermit=std::shared_ptr<const sleeppower::RevocationMirrors::Registration>;
+inline bool waitForHomePeerReady(HANDLE ready,const sleeppower::RevocationMirrors::Registration& permit,
+        ULONGLONG deadline) noexcept {
+    const auto now=GetTickCount64();
+    if(!ready||permit.cancelled()||now>=deadline||deadline-now>requestBudgetMs)return false;
+    // Cancellation wins when both events are signaled. Also check the sticky
+    // bit after the wait, including revocation before its event reaches SetEvent.
+    const HANDLE handles[]{permit.event(),ready};
+    return WaitForMultipleObjects(2,handles,FALSE,static_cast<DWORD>(deadline-now))==WAIT_OBJECT_0+1&&
+        !permit.cancelled()&&GetTickCount64()<deadline;
+}
 inline LRESULT serveTyped(HWND window,HWND sender,const COPYDATASTRUCT* data,const Submit& submit,
         const TypedDispatch& dispatch,const std::function<bool()>& nativeCurrent,const AcquireRead& acquireRead,
-        const BindHomeRuntime& bindHome={})noexcept{
+        const BindHomeRuntime& bindHome={},const HomePowerPermit& homePower={})noexcept{
     try{
         if(!submit||!dispatch||!ownerCurrent(nativeCurrent)||!data||data->dwData!=messageTag||
             data->cbData!=sizeof(Request)||!data->lpData||!sender)return FALSE;
@@ -65,7 +77,7 @@ inline LRESULT serveTyped(HWND window,HWND sender,const COPYDATASTRUCT* data,con
         auto pending=std::make_shared<Pending>(request);
         pending->providerWindow=window;pending->senderWindow=sender;
         const bool home=request.version==homeProtocol;
-        if(bindHome&&!home)return FALSE;
+        if(home ? (!bindHome||!homePower||homePower->cancelled()) : (bindHome||homePower))return FALSE;
         if(!pending->provider.load(providerPid)||!pending->caller.load(callerPid)||pending->caller.birth!=request.callerBirth)return FALSE;
         if(home){
             if(!pending->provider.sameUser(pending->caller)||!steaminfo::gamingHomePackagePeer(pending->caller))return FALSE;
@@ -98,15 +110,14 @@ inline LRESULT serveTyped(HWND window,HWND sender,const COPYDATASTRUCT* data,con
         }
         if(InterlockedCompareExchange(&wire->accepted,1,0)!=0)return FALSE;
         if(!pending->envelopeCurrent()||!ownerCurrent(sourceCurrent)){pending->finish(Outcome::Rejected);return protocol;}
-        if(!submit([pending,dispatch,sourceCurrent,acquireRead]{
+        if(!submit([pending,dispatch,sourceCurrent,acquireRead,homePower]{
             if(!ownerCurrent(sourceCurrent)){pending->finish(Outcome::Rejected);return;}
             // A queued request owns only its revocation cell. An actual dispatch
             // acquires one read scope, so final shutdown drains in-flight work
             // without waiting for an unexecuted queue to release a reader.
             if(pending->request.version==homeProtocol){
-                const auto now=GetTickCount64();
-                if(!pending->envelopeCurrent()||!ownerCurrent(sourceCurrent)||now>=pending->request.deadline||
-                    WaitForSingleObject(pending->ready.value,static_cast<DWORD>(pending->request.deadline-now))!=WAIT_OBJECT_0){
+                if(!pending->envelopeCurrent()||!ownerCurrent(sourceCurrent)||
+                    !waitForHomePeerReady(pending->ready.value,*homePower,pending->request.deadline)){
                     pending->finish(Outcome::Rejected);return;
                 }
             }

@@ -27,6 +27,7 @@
 #endif
 #include <iostream>
 #include <map>
+#include <unordered_map>
 #include <functional>
 #include <algorithm>
 #include <atomic>
@@ -318,8 +319,8 @@ static unsigned fixtureDisplayTests=0,fixtureDisplayApplies=0;
 static bool fixtureDisplayReadback=true,fixtureDisplayMismatch=false;
 static std::function<void()> fixtureDisplayBeforeReturn;
 static std::function<void(const char*)> fixtureDisplayBoundary;
-static std::vector<DisplayModeInfo> enumerateCurrentDisplayModes(std::wstring* device=nullptr,DEVMODEW* current=nullptr){
- if(device)*device=L"Owned-Fake-Monitor";if(current)*current=fixtureDisplayCurrent;if(fixtureDisplayBoundary)fixtureDisplayBoundary("enumerate");return fixtureDisplayModes;
+static std::vector<DisplayModeInfo> enumerateCurrentDisplayModes(std::wstring* device=nullptr,DEVMODEW* current=nullptr,const std::function<void()>& requireRead={}){
+ if(requireRead)requireRead();if(device)*device=L"Owned-Fake-Monitor";if(current)*current=fixtureDisplayCurrent;if(fixtureDisplayBoundary)fixtureDisplayBoundary("enumerate");return fixtureDisplayModes;
 }
 static LONG fixtureChangeDisplaySettingsExW(LPCWSTR device,DEVMODEW* value,HWND,DWORD flags,LPVOID){
  if(!device||std::wstring(device)!=L"Owned-Fake-Monitor")throw std::runtime_error("display fixture escaped its owned adapter");
@@ -357,6 +358,7 @@ static DWORD PowerWriteACValueIndex(HKEY,const GUID*,const GUID*,const GUID*,DWO
 static DWORD PowerWriteDCValueIndex(HKEY a,const GUID* b,const GUID* c,const GUID* d,DWORD value){return PowerWriteACValueIndex(a,b,c,d,value);}
 static DWORD PowerSetActiveScheme(HKEY,const GUID*){++fixtureBrightnessApplies;return fixtureBrightnessApplyCode;}
 static void gamepadSerialPostEvent(const char* event,const json& value){fixtureBrightnessEvents.push_back({{"event",event},{"value",value}});}
+static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;
 // SETTINGS_BASELINE_BRIGHTNESS_BODY
 [[maybe_unused]] static void keyFeedbackRequest(std::wstring_view,const ymcc::sleeppower::SharedPowerV1&){}
 static json fixtureShortcutEvents=json::array();
@@ -1326,10 +1328,10 @@ static int run(const json& defaults){
   resetDisplay();write(saved.dump());fixtureDisplayBeforeReturn=[&]{auto peer=ymSettingsReadUnlocked();peer["extensions"]["peerDuringDisplayChange"]=99;write(peer.dump());};
   const auto merged=chargeHandlers.at("display.setMode")(displayArgs);fixtureDisplayBeforeReturn=nullptr;
   need(merged.value("preferenceSaved",false)&&ymSettingsReadUnlocked()["extensions"]["peerDuringDisplayChange"]==99,"ordinary display save erased a peer change made during the OS operation");
-  resetDisplay();fixtureDisplayCurrent.dmDisplayFrequency=1;const auto unknown=chargeHandlers.at("display.getModes")(json::object());
+  resetDisplay();fixtureDisplayCurrent.dmDisplayFrequency=1;auto modesArgs=nlohmann::json::parse(R"({"powerScope":[7,3,19],"powerPublicationRevision":11})");const auto unknown=chargeHandlers.at("display.getModes")(modesArgs);
   need(unknown.contains("known")&&!unknown["known"].get<bool>()&&unknown["current"]=="","unknown active refresh became a fabricated current display mode");
  }
- const auto resetBrightness=[&]{fixtureBrightnessValue=50;fixtureBrightnessReads=fixtureBrightnessWrites=fixtureBrightnessApplies=0;fixtureBrightnessMismatch=false;fixtureBrightnessReadCode=fixtureBrightnessWriteCode=fixtureBrightnessApplyCode=ERROR_SUCCESS;fixtureHardwareAllowed=fixtureLeaseAllowed=fixtureSchemeActive=true;fixtureBrightnessEvents=json::array();ymcc::powerSource::fixtureReadable=true;ymcc::powerSource::fixtureAc=1;};
+ const auto resetBrightness=[&]{inputRuntimePowerFixture::ready();need(captureSharedPowerLifecycle(g_gamepadSerialReady),"brightness queue scope");fixtureBrightnessValue=50;fixtureBrightnessReads=fixtureBrightnessWrites=fixtureBrightnessApplies=0;fixtureBrightnessMismatch=false;fixtureBrightnessReadCode=fixtureBrightnessWriteCode=fixtureBrightnessApplyCode=ERROR_SUCCESS;fixtureHardwareAllowed=fixtureLeaseAllowed=fixtureSchemeActive=true;fixtureBrightnessEvents=json::array();ymcc::powerSource::fixtureReadable=true;ymcc::powerSource::fixtureAc=1;};
  for(const char* mode:{"global","xbox","steam","xbox-steam"})for(const BYTE ac:{BYTE(0),BYTE(1)}){
   auto saved=defaults;saved["extensions"]["bootModes"]={{"schema",1},{"revision",3},{"current",mode},{"global",{{"display",{{"brightness",72},{"resolution","1920x1080"},{"hz","120"}}}}}};
   resetBrightness();ymcc::powerSource::fixtureAc=ac;write(saved.dump());nativeApplyBrightness(1,true,5);
@@ -1917,7 +1919,10 @@ static int runMonitorUnderlayScope(int argc,char** argv) {
   monitor(next)["ymcc"]["radius"]=12;
   monitor(next)["ymccTemplates"]["A"]["radius"]=40;
   next["music"]["volume"]=0.23;
-  const auto request=[&](const json& base,const json& value){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",base},{"content",value.dump()}};};
+  usePublicationFixture=true;
+  inputRuntimePowerFixture::ready();
+  const auto request=[&](const json& base,const json& value){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",base},{"content",value.dump()},
+   {"powerScope",json::array({7,3,19})},{"powerPublicationRevision",11ULL},{"_nativeMonitorEditorOwner",json::array({1,1})}};};
   registerWriteHandler();need(static_cast<bool>(monitorUnderlayWriteHandler),"guarded underlay IPC command absent");
   int cases=0;
   const auto reject=[&](const json& peer,json args,bool conflict=true){
@@ -1956,6 +1961,25 @@ static int runMonitorUnderlayScope(int argc,char** argv) {
    need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,"guard altered siblings or lost scoped selection");
    ++cases;
   }
+  for(const auto* missing:{"powerScope","powerPublicationRevision"}){
+   auto args=request(before,next);args.erase(missing);reject(before,args,false);
+  }
+  const auto rejectPower=[&](json args,bool afterBackup=false){
+   seed(before);effectCalls.clear();const auto original=files;
+   const auto reply=monitorUnderlayWriteHandler(args);
+   auto expected=original;
+   if(afterBackup)expected[YM_SETTINGS_BACKUP_FILE]=original.at(YM_SETTINGS_FILE);
+   if(reply.value("reason","")!="settings-power-superseded"||files!=expected||writes!=(afterBackup?1:0)||!effectCalls.empty())
+    throw std::runtime_error("retired underlay owner changed main document or ran refreshes in case "+std::to_string(cases+1)+": "+reply.value("reason","")+", writes="+std::to_string(writes));
+   ++cases;
+  };
+  {auto args=request(before,next);args["powerPublicationRevision"]=10ULL;rejectPower(args);}
+  {auto args=request(before,next);args.erase("_nativeMonitorEditorOwner");rejectPower(args);}
+  beforeAtomicCommit=[] {g_monitorDocumentRevision.store(2);};
+  rejectPower(request(before,next),true);beforeAtomicCommit={};g_monitorDocumentRevision.store(1);
+  beforeAtomicCommit=inputRuntimePowerFixture::nextPublication;
+  rejectPower(request(before,next),true);beforeAtomicCommit={};
+  usePublicationFixture=false;
   settingsIoFixture::monitorUnderlayConcurrentWriters(before,std::filesystem::absolute(argv[3]));
   std::cout<<json{{"status","PASS"},{"scope","monitor-underlay"},{"handlerCases",cases},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
   return 0;

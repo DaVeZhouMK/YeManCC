@@ -12,7 +12,7 @@ const {outputFiles}=await build({entryPoints:[source],bundle:true,write:false,pl
  plugins:[{name:'identity-ports',setup(build){
   build.onResolve({filter:/^\.\/(ipc|powerLifecycleState)$/},args=>imports(args.importer)===imports(source)?{path:args.path,namespace:'identity-fixture'}:null);
   build.onLoad({filter:/.*/,namespace:'identity-fixture'},args=>({contents:args.path==='./ipc'
-    ?'export const invoke=(...args)=>globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke(...args);export const IpcRemoteError=globalThis.__MEDIA_IDENTITY_FIXTURE__.IpcRemoteError;'
+    ?'export let isNativeRuntime=false;globalThis.__MEDIA_IDENTITY_FIXTURE__.setNative=value=>isNativeRuntime=value;export const invoke=(...args)=>globalThis.__MEDIA_IDENTITY_FIXTURE__.invoke(...args);export const IpcRemoteError=globalThis.__MEDIA_IDENTITY_FIXTURE__.IpcRemoteError;'
     :`export {sharedPowerWriteScope,sharedPowerOperationKey} from ${JSON.stringify(imports(path.join(project,'src/bridge/powerLifecycleState.ts')))};export const getSharedPowerLifecycle=()=>globalThis.__MEDIA_IDENTITY_FIXTURE__.power;`,loader:'js',resolveDir:project}));
  }}]});
 class IpcRemoteError extends Error{}
@@ -42,6 +42,14 @@ state.invoke=async()=>{throw Error('local cache unavailable');};
 same((await api.resolveSteamWallpaperIdentity(game)).appId,0,'ordinary cache error still leaves file unresolved');
 const ready={generation:7,suspendSerial:2,observedNotificationSequence:3,admissionRevision:10,phase:'ready',hardwareWritesAllowed:true};
 const options=[];const pending=[];
+state.setNative(true);
+let unscopedCalls=0;
+state.invoke=async()=>{++unscopedCalls;return verified;};
+await rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});
+same(unscopedCalls,0,'Native startup cannot send an unscoped read');
+state.power={...ready,scopeReadbackPending:true};
+await rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});
+same(unscopedCalls,0,'Native readback pending cannot send a read');
 state.power=ready;
 state.invoke=(command,args,optionsArg)=>{options.push({command,args,optionsArg});const next=held();pending.push(next);return next.promise;};
 const stale=rejects(api.resolveSteamWallpaperIdentity(game),{name:'Error',message:'media-power-transition'});
@@ -54,9 +62,12 @@ const afterStale=api.resolveSteamWallpaperIdentity(game);
 same(pending.length,2,'retired completion cannot erase the current flight');
 pending[1].finish({...verified,appId:571});
 same((await Promise.all([fresh,joined,afterStale])).map(value=>value.appId),[571,571,571],'only fresh identity is published');
+const interrupted=rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});
+state.power={...ready,admissionRevision:11,scopeReadbackPending:true};
+pending[2].finish(verified);await interrupted;
 state.power={...ready,phase:'suspending',hardwareWritesAllowed:false};
 await rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});
-same(pending.length,2,'denied public state submits no IPC');
+same(pending.length,3,'denied public state submits no IPC');
 state.power=ready;
 state.invoke=async()=>{throw new IpcRemoteError('media-power-transition');};
 await rejects(api.resolveSteamWallpaperIdentity(game),{message:'media-power-transition'});

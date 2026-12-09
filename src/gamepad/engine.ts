@@ -3,10 +3,10 @@
 // 这里是实际导航实现；用户行为说明只提醒检查目标，不替代寻路算法。相关现有夹具见 tools/ymcc_sim/global/ui-navigation/。
 import { performancePanelTarget } from './performanceNavigation';
 import { EDIT_REPEAT_BASE_MS, editRepeatInterval, editRepeatRate, heldEditSteps } from './sliderRepeat';
-import { emitNativeEvent } from '@/bridge/ipc';
+import { emitNativeEvent, isNativeRuntime } from '@/bridge/ipc';
 import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
   requestSharedPowerLifecycleReconcile, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 // gamepad/engine.ts — 手柄全量导航引擎（对齐 PLAN §五）
 //
@@ -75,6 +75,7 @@ let sliderEditMode: HTMLInputElement | null = null; // Only the range armed by A
 let testMode = false;       // 手柄测试模式：仅显示/检测输入，不操作程序 UI
 let testBHoldStart = 0;     // 测试模式中 B 按住退出计时
 const TEST_B_HOLD_MS = 3000;
+let gamepadSettingsEventRevision = 0;
 let gpSettings: GamepadSettings = {
   enabled: true,
   bDoubleMinimize: true,
@@ -532,7 +533,10 @@ if (typeof window !== 'undefined') {
   });
   // 设置页实时同步手柄快捷开关
   window.addEventListener('ipc:gamepad.settings', ((e: CustomEvent<GamepadSettings>) => {
-    if (e.detail) gpSettings = { ...gpSettings, ...e.detail };
+    if (e.detail) {
+      ++gamepadSettingsEventRevision;
+      gpSettings = { ...gpSettings, ...e.detail };
+    }
   }) as EventListener);
   // 手柄测试模式：仅检测输入，不操作 UI
   window.addEventListener('ipc:gamepad.testmode', ((e: CustomEvent<boolean>) => {
@@ -1868,6 +1872,29 @@ function gamepadWakeScope(state: SharedPowerLifecycleSnapshot | null): string | 
 }
 
 let gamepadWakeCleanup: (() => void) | null = null;
+let gamepadSettingsCleanup: (() => void) | null = null;
+function watchGamepadSettings(): () => void {
+  let active = true;
+  let requested: string | undefined;
+  const refresh = () => {
+    const native = isNativeRuntime === true;
+    const permit = captureSharedPowerPublicationPermit();
+    const key = native ? (permit && `${sharedPowerOperationKey(getSharedPowerLifecycle())}:${permit.wire.powerPublicationRevision}`) : 'browser';
+    if (!active || !key || key === requested) return;
+    requested = key;
+    const revision = gamepadSettingsEventRevision;
+    void summonGet(permit).then(settings => {
+      if (active && requested === key && revision === gamepadSettingsEventRevision && (!native || permit?.current())) {
+        gpSettings = { ...gpSettings, ...settings };
+      }
+    }).catch(() => undefined);
+  };
+  const stop = isNativeRuntime === true ? onSharedPowerLifecycle(refresh, {
+    observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck: refresh,
+  }) : undefined;
+  refresh();
+  return () => { active = false; stop?.(); };
+}
 function watchGamepadWake(opts: GamepadEngineOptions): () => void {
   let focusTimer: { id: number; admissionRevision: number } | null = null;
   let pendingFocus: string | null = null;
@@ -1946,6 +1973,8 @@ export function startGamepad(opts: GamepadEngineOptions): () => void {
   publishOwnerTrace();
   gamepadWakeCleanup?.();
   gamepadWakeCleanup = watchGamepadWake(opts);
+  gamepadSettingsCleanup?.();
+  gamepadSettingsCleanup = watchGamepadSettings();
   if (rafId) return () => stopGamepad();
   prevButtons = [];
   prevAxes = [];
@@ -1953,7 +1982,6 @@ export function startGamepad(opts: GamepadEngineOptions): () => void {
   mouseModeCleanup = watchMouseModeState((state) => {
     mouseModeSuppress = state?.on === true;
   });
-  summonGet().then((s) => { gpSettings = { ...gpSettings, ...s }; });
   // 仅检测到手柄时才启动 60fps 循环；无手柄保持停止，由连接/可见/唤醒事件拉起（省 CPU）
   if (hasConnectedPad() && browserLoopAllowed()) {
     log(opts, '手柄引擎已启动（检测到手柄）');
@@ -1973,6 +2001,8 @@ export function stopGamepad() {
   if (mouseModeCleanup) { mouseModeCleanup(); mouseModeCleanup = null; }
   gamepadWakeCleanup?.();
   gamepadWakeCleanup = null;
+  gamepadSettingsCleanup?.();
+  gamepadSettingsCleanup = null;
   cancelSummonFocus();
   stopGamepadLoop();
   inputOwnerRuntime.stop('close');

@@ -114,10 +114,31 @@ static void success(int family,const std::string& persona,std::uint64_t ticket){
  require(done.requestId==ticket&&done.phase=="success"&&!done.locked&&done.fallbackAttempts==0&&finalCount(ticket,"success")==1&&finalCount(ticket,"failure")==0,"actual current-source inspection emits exactly one success final for the original persona request");
  cases.back()["periods"].push_back({{"requestId",ticket},{"persona",persona},{"outcome","success"},{"finalCount",finalCount(ticket,"success")},{"elapsedMs",done.elapsedMs},{"remainingMs",done.remainingMs},{"freshReads",reads+1}});
 }
-static void startFirst(int family,const std::string& persona,bool privateMouseInactive=false){
+static void confirmFirstMouseHandoff(){
+ const auto owner=g_desktopMouseTakeover.view();
+ require(owner.pending(),"first Start has a pending desktop-mouse owner after virtual intent reconciliation");
+ const auto power=ymcc::inputHost::sharedPower::Scope::create(
+  &readSharedSystemPower,g_sharedPowerRevocations,sgShouldKeepInputDuringStandby(),ymcc::inputHost::sharedPower::Use::Lifecycle);
+ require(power&&power->current(),"first Start has current shared power independently of the mouse handoff");
+ const auto spawns=fullPipeSpawnCount;
+ const auto epoch=g_inputHostEpoch;
+ const auto noStart=[&](){return fullPipeSpawnCount==spawns&&g_inputHostEpoch==epoch&&!g_inputHostProcess&&!g_inputHostPrepared;};
+ require(!inputHostStart()&&noStart(),"first Start cannot create a Host before the desktop-mouse stopped receipt");
+ // Deliver a mismatched ownership generation through the same real receiver.
+ inputHostDesktopMouseStopped({owner.value+4});
+ require(g_desktopMouseTakeover.view().value==owner.value&&!inputHostStart()&&noStart(),
+  "wrong-generation desktop-mouse receipt cannot unblock first Start");
+ fullPipeConfirmInactiveDesktopMouse();
+ const auto confirmed=g_desktopMouseTakeover.view();
+ require(confirmed.owned()&&!confirmed.pending()&&confirmed.owner()==owner.owner()&&noStart(),
+  "current desktop-mouse receipt opens only its own admission and does not itself create a Host");
+ cases.back()["firstMouseHandoff"]={{"owner",owner.owner()},{"currentPower",true},
+  {"startRefusedWithoutReceipt",true},{"wrongGenerationRefused",true},{"sameOwnerConfirmed",true}};
+}
+static void startFirst(int family,const std::string& persona){
  const auto doc=targetDocument(persona,0);require(sgWriteFileAtomic(YM_SETTINGS_FILE,doc.dump()),"independent case seeds only its explicit private logical persona request");inputCaptureRefreshRealStickSettings(true);
- if(privateMouseInactive)fullPipeConfirmInactiveDesktopMouse();
  observeSource(family,persona);
+ confirmFirstMouseHandoff();
  const auto spawns=fullPipeSpawnCount;require(inputHostStart()&&fullPipeSpawnCount==spawns+1,"first persona Start creates exactly one actual private managed Host");
  // The actual canonical reader emits normal wake/late-hide work, unlike
  // the synthetic legacy sample. Dispatch the original worker; never clear
@@ -804,7 +825,7 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
   cases.back()["terminalSelectedBeforeStart"]={{"consumer","hidHideGetPhysicalIdentities"},{"directGlobalAssignment",false},
     {"key",g_hidHidePhysicalIdentity.physicalIdentity},{"root",g_hidHidePhysicalIdentity.baseContainerDeviceInstanceId}};
  }
- startFirst(family,persona,win5Ps);
+ startFirst(family,persona);
  const auto oldTicket=g_virtualStartProtection.view(startProtectionClock).requestId,oldEpoch=g_inputHostEpoch;
  const auto oldRun=g_inputHostRunId,oldInstance=g_inputHostHostInstanceId;
  const auto oldChild=fullPipeChildObservers.back();const auto oldFile=fullPipeReceipts.back();

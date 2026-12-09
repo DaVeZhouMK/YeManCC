@@ -1,0 +1,66 @@
+#define NOMINMAX
+#include "update_extract_space.h"
+#include "update_stage_cleanup.h"
+#include <cctype>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+namespace fspath=std::filesystem;
+struct RunOut { bool ran=true; int exitCode=0; std::string out; };
+static std::vector<std::wstring> calls;
+static int cancelDuring=0,failDuring=0,pauseForParsing=0,cancellations=0,cleanup=0;
+static bool retired=false;
+static bool installCanceled(){return retired||pauseForParsing==1||(pauseForParsing>1&&--pauseForParsing==1);}
+static std::string trim_ascii(std::string value){return value;}
+static std::wstring quote_windows_arg(const std::wstring& value){return L"\""+value+L"\"";}
+static RunOut runCapture(const std::wstring& command,unsigned timeout,const std::function<bool()>& canceled={}){
+    if(timeout!=120000)throw std::runtime_error("wrong deadline");
+    calls.push_back(command);
+    const auto step=static_cast<int>(calls.size());
+    if(step==cancelDuring)retired=true;
+    if(canceled&&canceled()){++cancellations;return {true,1223,{}};}
+    if(step==failDuring)return {true,2,{}};
+    if(step==1&&pauseForParsing<0){pauseForParsing=4;return {true,0,"probe.txt\n"};}
+    if(step==1)return {true,0,"probe.txt\n"};
+    if(step==2)return {true,0,"-rw-r--r-- 0 0 5 Jan 1 00:00 probe.txt\n"};
+    return {};
+}
+/* HELPERS */
+static std::string stage(const std::wstring& staging){
+    const auto zip=L"package.zip";
+    constexpr auto powerExpired="UPDATE_INSTALL_POWER_EXPIRED",powerInterrupted="interrupted";
+    const auto installCurrent=[] {return !installCanceled();};
+    const auto failInstall=[](const std::string& error,const std::string&){throw std::runtime_error(error);};
+    try {
+/* VALIDATION */
+        ymcc::update_stage::PrelaunchCleanup prelaunch([]() noexcept{++cleanup;});
+/* EXTRACTION */
+        prelaunch.handoff();
+        return {};
+    } catch(const std::runtime_error& e){return e.what();}
+}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc!=2)throw std::runtime_error("expected a private staging path");
+    const auto reset=[](int cancel=0,int fail=0,bool parsing=false){calls.clear();retired=false;cancelDuring=cancel;failDuring=fail;cancellations=cleanup=0;pauseForParsing=parsing?-1:0;};
+    unsigned checks=0;
+    const auto check=[&](bool ok,const char* message){++checks;if(!ok)throw std::runtime_error(message);};
+    const auto run=[&]{return stage(argv[1]);};
+    reset();retired=true;check(run()=="UPDATE_INSTALL_POWER_EXPIRED"&&calls.empty()&&cleanup==0,"retired work launched tar");
+    for(int point:{1,2,3}){
+        reset(point);check(run()=="UPDATE_INSTALL_POWER_EXPIRED","power interruption misclassified");
+        check(calls.size()==point&&cancellations==1,"power interruption did not cancel correct capture");
+        check(cleanup==(point==3?1:0),"wrong stage cleanup ownership");
+    }
+    reset(0,0,true);check(run()=="UPDATE_INSTALL_POWER_EXPIRED"&&calls.size()==1,"retirement between archive passes reached detailed listing");
+    reset(0,2);check(run()=="Update package archive entries are unsafe"&&cleanup==0,"ordinary listing error changed");
+    reset(0,3);check(run()=="Failed to extract update package"&&cleanup==1,"ordinary extraction error changed");
+    reset();check(run().empty()&&calls.size()==3&&cancellations==0&&cleanup==0,"valid install preparation did not reach handoff");
+    check(calls[0].find(L" -tf ")!=std::wstring::npos&&calls[1].find(L" -tvf ")!=std::wstring::npos&&calls[2].find(L" -xf ")!=std::wstring::npos,"wrong capture order");
+    std::cout<<"{\"allPassed\":true,\"checks\":"<<checks<<"}\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

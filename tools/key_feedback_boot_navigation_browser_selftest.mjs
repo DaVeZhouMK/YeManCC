@@ -11,6 +11,7 @@ assert(process.argv[2], 'Supply a fresh evidence path');
 const acceptanceOnly=process.argv.includes('--acceptance-only');
 const categoryOnly=process.argv.includes('--category-only');
 const sharedAppsOnly=process.argv.includes('--shared-apps-only');
+const bootChoiceOnly=process.argv.includes('--boot-choice-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = await runtimeBundle(out);
@@ -60,6 +61,32 @@ try {
       await page.waitForFunction(name=>typeof window.__bootMemory[name]==='function',name);
       await page.evaluate(name=>window.__bootMemory[name](),name);
     };
+    if(bootChoiceOnly){
+      const boot=page.getByRole('button',{name:'设为开机模式',exact:true});
+      await page.locator('.boot-mode-cards button').nth(2).tap();
+      const choose=async(input,incomplete)=>{
+        const before=await saved();
+        await fixture({nextBootNotice:incomplete?'Steam startup not confirmed':''});
+        if(input==='A')await focus(boot);
+        await expects(async()=>{
+          if(input==='A')await page.evaluate(()=>window.__bootFeedback.command('confirm'));
+          else await boot.tap();
+          await page.waitForFunction(revision=>window.__bootMemory.document.revision===revision+1,before.revision);
+          await boot.waitFor();
+        },incomplete?null:'DefaultOk',`${input}: ${incomplete?'partial preparation':'confirmed retry'}`);
+        const after=await saved();
+        assert.equal(after.boot,'steam');
+        assert.equal(after.current,baseline.current);
+        assert.equal(Boolean(after.bootNotice),incomplete);
+        cases.push({height,input,incomplete});
+      };
+      for(const input of ['A','touch']){
+        await choose(input,true);
+        await choose(input,false);
+      }
+      await page.close();
+      continue;
+    }
     if(sharedAppsOnly){
       await focus(open);
       await action('confirm','ShowModal');
@@ -504,7 +531,7 @@ try {
     cases.push({height,path:'production no-notice branch: next-boot choice confirms one successful save'});
 
     // The current product probe returns no rows. Exercise the retained UI branch with a memory-only disconnected response.
-    await page.evaluate(()=>{window.__bootMemory.connections=[{label:'Steam',connected:false}];});
+    await page.evaluate(()=>{window.__bootMemory.connections=[{label:'Steam',connected:false}];window.__bootMemory.connectionFixture.useMockRows=true;});
     await focus(boot);
     await action('confirm','ShowModal');
     const notice=page.getByRole('dialog',{name:'连接状态',exact:true});
@@ -562,7 +589,7 @@ try {
     await page.close();
   }
   assert.deepEqual(errors,[]);
-  if(!acceptanceOnly&&!categoryOnly){
+  if(!acceptanceOnly&&!categoryOnly&&!bootChoiceOnly){
     const settingsBefore=structuredClone(runtime.ports.settings);
     let storedWrites=0;
     runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};

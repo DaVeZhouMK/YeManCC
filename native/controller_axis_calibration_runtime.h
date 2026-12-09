@@ -186,8 +186,9 @@ struct Center {bool active=false;std::string id;Binding source;long long revisio
 static Center center;
 static std::string watchId;
 static std::uint64_t lastWatchAt=0;
-static void refresh(const json& input) {
+static void refresh(const json& input,const PowerPolicyWriteScope* permit=nullptr) {
     std::lock_guard<std::mutex> refreshLock(refreshMx);
+    if(permit&&!permit->publicationCurrent())return;
     const auto previous=std::atomic_load_explicit(&published,std::memory_order_acquire);
     if(previous&&previous->input==input)return;
     const auto rev=input.value("revision",0LL);
@@ -216,6 +217,7 @@ static void refresh(const json& input) {
     auto state=std::make_shared<Published>();state->input=input;state->hash=fingerprint;state->revision=rev;state->profile=std::move(next);
     const Profile* hint=state->profile&&state->profile->config.enabled&&state->profile->config.applyToVirtual
         ? state->profile.get():nullptr;
+    if(permit&&!permit->publicationCurrent())return;
     std::atomic_store_explicit(&published,std::shared_ptr<const Published>(std::move(state)),std::memory_order_release);
     virtualProfileHint.store(hint,std::memory_order_release);
     inputRevision.store(rev,std::memory_order_release);
@@ -407,12 +409,28 @@ static json exportEvidence() {
     return result;
 }
 
-static json read(const json&) {refresh(ymSettingsSection("input"));return snapshot(true);}
+static json read(const PowerPolicyWriteScope* power) {
+    const auto check=[&]{if(!power||!power->publicationCurrent())throw PowerWriteAdmissionRejected("calibration-power-expired");};
+    check();
+    json input;
+    {
+        SettingsFileGuard guard;
+        check();
+        input=ymSettingsSectionReadCachedUnlocked("input");
+    }
+    check();
+    refresh(input,power);
+    check();
+    auto result=snapshot(true);
+    check();
+    return result;
+}
 static json failure(const json& request,const char* reason) {
-    return {{"ok",false},{"saved",false},{"requestId",request.value("requestId",std::string{})},
+    const auto id=request.find("requestId");
+    return {{"ok",false},{"saved",false},{"requestId",id!=request.end()&&id->is_string()?*id:json("")},
         {"reason",reason},{"snapshot",snapshot()}};
 }
-static json apply(const json& request) {
+static json apply(const json& request,const PowerPolicyWriteScope* power) {
     Math config;
     if(!request.is_object()||request.value("protocol",std::string{})!=protocol||!request.contains("config")||
        !parse(request["config"],config)||!request.contains("expectedInputRevision")||
@@ -422,15 +440,15 @@ static json apply(const json& request) {
     if(config.enabled&&config.applyToLocal)return failure(request,"unsupported-route");
     const auto expected=request["expectedInputRevision"].get<long long>();
     if(expected<0||expected>=9007199254740991LL)return failure(request,"invalid-config");
-    if(!request.contains("powerScope")||!request.contains("powerPublicationRevision"))return failure(request,"calibration-power-expired");
-    std::optional<PowerPolicyWriteScope> power;
-    try{power.emplace(request);}catch(const PowerWriteAdmissionRejected&){return failure(request,"calibration-power-expired");}
-    const auto powerCurrent=[&]{return power->publicationCurrent();};
+    const auto powerCurrent=[&]{return power&&power->publicationCurrent();};
+    if(!powerCurrent())return failure(request,"calibration-power-expired");
     json committed;const char* rejected=nullptr;bool written=false;
     {
         SettingsFileGuard settingsLock;
-        const auto current=ymSettingsReadUnlocked();const auto input=current.value("input",json::object());
-        if(!powerCurrent())rejected="calibration-power-expired";
+        const bool admitted=powerCurrent();
+        const auto current=admitted?ymSettingsReadUnlocked():json::object();
+        const auto input=current.value("input",json::object());
+        if(!admitted||!powerCurrent())rejected="calibration-power-expired";
         else if(input.value("revision",0LL)!=expected)rejected="revision-conflict";
         else {
             InputCaptureGamepadSnapshot sample;Binding source;
@@ -474,7 +492,10 @@ static json apply(const json& request) {
             }
         }
     }
-    if(!written){refresh(ymSettingsSection("input"));return failure(request,rejected?rejected:"write-failed");}
+    if(!written){
+        if(powerCurrent())refresh(ymSettingsSection("input"),power);
+        return failure(request,rejected?rejected:"write-failed");
+    }
     refresh(committed.at("input"));
     const auto savedOnly=[&]{return json{{"ok",false},{"saved",true},{"requestId",request["requestId"]},
         {"reason","calibration-power-expired"},{"snapshot",nullptr}};};

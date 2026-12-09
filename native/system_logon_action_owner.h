@@ -4,7 +4,10 @@
 #include "system_logon_memory_action.h"
 
 namespace ymcc::systemlogon {
-enum class Action { DesktopMode, MemoryCleanup };
+enum class Action { DesktopMode, MemoryCleanup, NetworkV15, NetworkLegacy };
+inline constexpr bool isNetworkAction(Action action) noexcept {
+    return action==Action::NetworkV15||action==Action::NetworkLegacy;
+}
 enum class DesktopActionStatus { Denied, RegistryFailure, Committed };
 struct DesktopActionResult {
     DesktopActionStatus status=DesktopActionStatus::Denied;

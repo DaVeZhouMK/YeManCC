@@ -27,10 +27,10 @@ function runNativeCcdFixture(out){
  const source=read('native/main.cpp');
  const blocks=[
   extractNative(source,'static int popcountPtr(ULONG_PTR m) {','static std::vector<ULONG_PTR> ccdProcessorRelationMasks('),
-  extractNative(source,'struct CcdTopology {','static CcdTopology detectCcdTopology() {'),
+  extractNative(source,'struct CcdTopology {','static CcdTopology detectCcdTopology('),
   extractNative(source,'static CcdHardwareLayout ccdReadHardwareLayout() {','static bool ccdTopologySupported(const CcdTopology& t) {'),
   extractNative(source,'static bool ccdTopologySupported(const CcdTopology& t) {','static std::atomic<int>       g_ccdMode{0};'),
-  extractNative(source,'static CcdTopology detectCcdTopology() {','static CcdHardwareLayout ccdReadHardwareLayout() {'),
+  extractNative(source,'static CcdTopology detectCcdTopology(','static CcdHardwareLayout ccdReadHardwareLayout() {'),
   extractNative(source,'struct CcdRestoreRecord {','struct CcdSweepResult {'),
   extractNative(source,'static bool ccdSkipProcessValue(DWORD pid','static bool ccdSkipProcess(DWORD pid'),
   extractNative(source,'static bool ccdGenerationMatches(unsigned long long sweepGeneration,','static bool ccdGenerationCurrent(unsigned long long generation) {'),
@@ -132,11 +132,18 @@ static std::mutex g_ccdMutex;
 static struct {std::string processor="fixture AMD",deviceClass="fixture";} g_machineIdentity;
 static std::vector<json> capabilityRows;
 static std::function<json(const json&)> topologyHandler;
+struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
+static unsigned expireAfterPins=0;
+struct PowerPolicyWriteScope {
+ unsigned revision;
+ explicit PowerPolicyWriteScope(const json& args):revision(args.at("powerPublicationRevision").get<unsigned>()){}
+ bool publicationCurrent() const { return revision==9&&(!expireAfterPins||pinCalls<expireAfterPins); }
+};
 static void ipc_on(const char*,std::function<json(const json&)> fn){topologyHandler=fn;}
 static void appendNativeLifecycleLog(const char* event,const json& row){auto copy=row;copy["event"]=event;capabilityRows.push_back(copy);}
 static void registerFixtureTopology(){
 `.split(String.fromCharCode(10)),
-  extractNative(source,'    ipc_on("cpu.topology", [](const json&) -> json {','    // ── cpu.architecture：'),
+  extractNative(source,'    ipc_on("cpu.topology", [](const json& args) -> json {','    // ── cpu.architecture：'),
   '}',
   ...String.raw`
 namespace fspath=std::filesystem;
@@ -257,12 +264,20 @@ static void rotateOneLogFile(const std::wstring&,unsigned long long){}
  check("single_conflicting_partial_cache_is_not_overridden",!ccdPerformanceSupported(topology)&&ccdPerformanceReason(topology)=="cpuid_l3_identity_mismatch");
  configure(false);osCaches={0xffff};activeLogical=16;topology=detectCcdTopology();
  check("active_processor_count_mismatch_blocks_partial_proof",!ccdPerformanceSupported(topology)&&pinCalls==0&&ccdPerformanceReason(topology)=="active_processor_coverage_mismatch");
- configure(false);cacheGroupCount=0;registerFixtureTopology();auto response=topologyHandler(json::object());
+ configure(false);cacheGroupCount=0;registerFixtureTopology();
+ const json power={{"powerScope",json::array({1,0,0})},{"powerPublicationRevision",9}};
+ const auto denied=[](const json& args){try{topologyHandler(args);}catch(const PowerWriteAdmissionRejected&){return true;}return false;};
+ auto oldPower=power;oldPower["powerPublicationRevision"]=8;
+ check("ccd_missing_or_old_publication_never_pins",denied(json::object())&&denied(oldPower)&&pinCalls==0);
+ expireAfterPins=1;
+ check("ccd_revoke_stops_next_pin_and_restores_original",denied(power)&&pinCalls==2&&fakeAffinity==0xffffffff&&capabilityRows.empty());
+ expireAfterPins=0;
+ auto response=topologyHandler(power);
  check("actual_ipc_reports_legacy_masks_and_reason",response["performanceReason"]=="available"&&response["readerRevision"]=="ccd-independent-hardware-20261111-r3"&&response["readDiagnostics"]["legacySingleMaskRecords"]==2&&response["readDiagnostics"]["hardwareSampleCount"]==32&&response["readDiagnostics"]["activeLogical"]==32&&response["readDiagnostics"]["reportedCacheMasks"]==response["ccdMasks"]);
  check("native_capability_log_preserves_actual_diagnostics",capabilityRows.size()==1&&capabilityRows.back()["event"]=="machine-capability"&&capabilityRows.back()["capability"]=="cpu.ccd"&&capabilityRows.back()["ccdMasks"]==response["ccdMasks"]);
- topologyHandler(json::object());g_ccdLease.active=true;g_ccdLease.generation=1;topologyHandler(json::object());
+ topologyHandler(power);g_ccdLease.active=true;g_ccdLease.generation=1;topologyHandler(power);
  check("unchanged_probe_and_lease_do_not_repeat_capability_logs",capabilityRows.size()==1);
- configure(false);mixedArchitecture=true;response=topologyHandler(json::object());
+ configure(false);mixedArchitecture=true;response=topologyHandler(power);
  check("native_hidden_reason_is_durable_change",capabilityRows.size()==2&&response["performanceReason"]=="heterogeneous_efficiency_classes"&&!response["performanceSupported"].get<bool>());
  json visibility={{"schema",1},{"scope","global"},{"hybrid",false},{"visible",true},{"reason","visible"},{"readerRevision","ccd-real-mask-compat-20261110-r2"},{"multiCcdSource","amd_cpuid_80000026_and_l3"},{"supported",true},{"available",true},{"performanceSupported",true},{"logical",32},{"l3Domains",2},{"masks",{"0xFFFF","0xFFFF0000"}}};
  auto sendVisibility=[&](const json& row){return appendFrontendTrace({{"where","cpu-ccd-visibility"},{"message",row.dump()}});};
@@ -312,10 +327,10 @@ static void rotateOneLogFile(const std::wstring&,unsigned long long){}
   'std::cout<<"failed="<<failed<<"\\n";return failed==0?0:1;}',
  ].join('\n');
  fs.writeFileSync(fixture,body,'utf8');
- const vcvars='C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
+ const vcvars=process.env.YMCC_CCD_FIXTURE_VCVARS||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
  assert(fs.existsSync(vcvars),'MSVC vcvars64 missing');
  const bat=path.join(workDir,'build-ccd-native.cmd');
- const sdk='C:\\Program Files (x86)\\Windows Kits\\10';
+ const sdk=process.env.YMCC_CCD_FIXTURE_SDK||'C:\\Program Files (x86)\\Windows Kits\\10';
  const sdkVersion='10.0.26100.0';
  fs.writeFileSync(bat,[
   '@echo off',
@@ -420,8 +435,8 @@ function runNativeCcdLifecycleFixture(out){
   'std::cout<<"failed="<<failed<<"\\n";return failed==0?0:1;}',
  ].join('\n');
  fs.writeFileSync(fixture,body,'utf8');
- const vcvars='C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
- const sdk='C:\\Program Files (x86)\\Windows Kits\\10';const sdkVersion='10.0.26100.0';
+ const vcvars=process.env.YMCC_CCD_FIXTURE_VCVARS||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
+ const sdk=process.env.YMCC_CCD_FIXTURE_SDK||'C:\\Program Files (x86)\\Windows Kits\\10';const sdkVersion='10.0.26100.0';
  const bat=path.join(workDir,'build-ccd-native-lifecycle.cmd');
  fs.writeFileSync(bat,['@echo off','cd /d "'+workDir+'"','call "'+vcvars+'" >nul','if errorlevel 1 exit /b 1','cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "'+fixture+'" /I"'+sdk+'\\Include\\'+sdkVersion+'\\ucrt" /I"'+sdk+'\\Include\\'+sdkVersion+'\\um" /I"'+sdk+'\\Include\\'+sdkVersion+'\\shared" /Fo"'+obj+'" /Fe"'+exe+'" /link /LIBPATH:"'+sdk+'\\Lib\\'+sdkVersion+'\\um\\x64" /LIBPATH:"'+sdk+'\\Lib\\'+sdkVersion+'\\ucrt\\x64" > "'+compileLog+'" 2>&1','if errorlevel 1 exit /b 2','"'+exe+'" > "'+runLog+'" 2>&1'].join('\r\n')+'\r\n','utf8');
  let failure=null;try{execFileSync('cmd.exe',['/d','/c',bat],{cwd:workDir,timeout:60000,stdio:'pipe'});}catch(error){failure=error;}
@@ -474,12 +489,13 @@ const calls={native:[],shell:[],read:[],write:[]};
 const raw={autostart:{ccd:{enabled:true,mode:2},uv:{enabled:true,preset:'risk',vendor:'intel'}}};
 const rawBefore=JSON.stringify(raw);
 const bridge=evaluate('src/bridge/cpuctl.ts',{
+ './powerLifecycleState':{captureSharedPowerPublicationPermit:()=>null},
  './cpuCapabilityPolicy.generated':{CCD_MANUAL_CONTROL_ACTIVE:false,CPU_VOLTAGE_OFFSET_ACTIVE:false},
  './ipc':{invoke:async(...args)=>{calls.native.push(args);return {l3Domains:2,physicalCores:16,logical:32,ccdMasks:['ffff','ffff0000']};}},
  './api':{shell:{run:async(...args)=>{calls.shell.push(args);return {exitCode:0,stdout:'{"supported":true,"vendor":"intel","current":-75}',stderr:''};}}},
 });
 const settings={readSettingsSection:async key=>{calls.read.push(key);return raw;},saveSettingsSection:async(...args)=>{calls.write.push(args);}};
-const autostart=evaluate('src/bridge/autostart.ts',{'./legacyCpuFeaturePolicy':policy,'./cpuctl':bridge,'./settingsRepository':settings});
+const autostart=evaluate('src/bridge/autostart.ts',{'./legacyCpuFeaturePolicy':policy,'./cpuctl':bridge,'./settingsRepository':settings,'./powerLifecycleState':{}});
 await check('inactive CCD probe makes no topology query',async()=>{assert.equal((await bridge.probeCcd()).supported,false);assert.equal(calls.native.length,0);});
 await check('inactive undervolt probe starts no external helper',async()=>{assert.equal((await bridge.probeUndervolt()).reason,'feature_inactive');assert.equal(calls.shell.length,0);});
 for(const mode of [0,1,2,-1,NaN])await check('CCD command stays inactive for mode '+mode,async()=>{assert.equal((await bridge.setCcdMode(mode)).ok,false);assert.equal(calls.native.length,0);});
@@ -500,7 +516,18 @@ let uvExitCode=0,uvStderr='',uvEchoRequest=true;
 let uvSetReply={vendor:'intel',ok:true,accepted:true,operation:'static_offset',unit:'mv',requested:{value:-75,scope:'intel_fivr_plane',planes:['core','cache']},applicationState:'unknown',applied:null,readback:false,observed:null,reason:'uxtu_direct_write',verification:'no_readback'};
 let runtimeRoot='G:\\YMCC-Test\\PowerControl';
 const shellReply=(program,args)=>{calls.shell.push([program,args]);if(args[0]==='uv'&&args[1]==='probe')return {exitCode:0,stdout:JSON.stringify(probeReply),stderr:''};if(args[0]==='uv'&&args[1]==='set')return {exitCode:uvExitCode,stdout:JSON.stringify(uvEchoRequest?{...uvSetReply,requested:{...uvSetReply.requested,value:Number(args[2])}}:uvSetReply),stderr:uvStderr};return {exitCode:0,stdout:'{}',stderr:''};};
-const retained=evaluate('src/bridge/cpuctl.ts',{'./cpuCapabilityPolicy.generated':{CCD_MANUAL_CONTROL_ACTIVE:true,CPU_VOLTAGE_OFFSET_ACTIVE:true},'./ipc':{invoke:async(...args)=>{calls.native.push(args);if(args[0]==='app.powerControlDir')return runtimeRoot;if(args[0]==='cpu.setCcdMode')return ccdReply;return topology;}},'./api':{shell:{run:async(program,args)=>shellReply(program,args)}}});
+let ccdReadAdmitted=true,ccdReadCurrent=true;
+const ccdReadWire={powerScope:[1,0,0],powerPublicationRevision:9};
+const retained=evaluate('src/bridge/cpuctl.ts',{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>ccdReadAdmitted?{wire:ccdReadWire,current:()=>ccdReadCurrent}:null},'./cpuCapabilityPolicy.generated':{CCD_MANUAL_CONTROL_ACTIVE:true,CPU_VOLTAGE_OFFSET_ACTIVE:true},'./ipc':{invoke:async(...args)=>{calls.native.push(args);if(args[0]==='app.powerControlDir')return runtimeRoot;if(args[0]==='cpu.setCcdMode')return ccdReply;return topology;}},'./api':{shell:{run:async(program,args)=>shellReply(program,args)}}});
+await check('CCD probe carries the original publication and rejects a retired reply',async()=>{
+ const before=calls.native.length;
+ try{
+  ccdReadAdmitted=false;assert.equal((await retained.probeCcd()).reason,'power-transition');assert.equal(calls.native.length,before);
+  ccdReadAdmitted=true;
+  const pending=retained.probeCcd();ccdReadCurrent=false;
+  assert.equal((await pending).reason,'power-transition');assert.deepEqual(normalize(calls.native.at(-1)),['cpu.topology',ccdReadWire]);
+ }finally{ccdReadAdmitted=ccdReadCurrent=true;}
+});
 await check('future gated CCD implementation retains validation and wire command',async()=>{assert.equal((await retained.probeCcd()).supported,true);const n=calls.native.length;assert.equal((await retained.setCcdMode(-1)).ok,false);assert.equal(calls.native.length,n);assert.equal((await retained.setCcdMode(2)).ok,true);assert.deepEqual(normalize(calls.native.at(-1)),['cpu.setCcdMode',{mode:2}]);});
 await check('future gated UV implementation retains probe and set receipt arguments',async()=>{for(const value of [1,20,60]){const shellCount=calls.shell.length,nativeCount=calls.native.length;const r=await retained.setUndervolt(value);assert.equal(r.ok,false);assert.equal(r.accepted,false);assert.match(r.msg,/仅允许降压/);assert.equal(calls.shell.length,shellCount,'positive offsets cannot start a helper');assert.equal(calls.native.length,nativeCount,'positive offsets cannot dispatch native IPC');}assert.equal((await retained.probeUndervolt()).supported,true);assert.equal((await retained.setUndervolt(-75)).ok,true);assert.deepEqual(normalize(calls.shell.at(-1)[1]),['uv','set','-75','--receipt']);});
 await check('CCD accepted pending receipt is not promoted to applied',async()=>{ccdReply=ccdReceipt({applicationState:'pending',applied:false,reason:'no_current_process_targets'});const r=await retained.setCcdMode(2);assert.equal(r.ok,true);assert.equal(r.receipt.applicationState,'pending');assert.equal(r.receipt.applied,false);assert.equal(r.receipt.observed,null);ccdReply=ccdReceipt();});

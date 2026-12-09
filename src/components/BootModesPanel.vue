@@ -175,7 +175,10 @@ async function execute(id: BootModeId, origin: KeyFeedbackScope | null) {
     if (disposed) return;
     documentState.value = saved; documentInitialSource = undefined;
     const target = panel.value;
-    if (saved.bootEnabled && saved.boot === id && target?.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+    const preparation = saved.preparation;
+    if (saved.bootEnabled && saved.boot === id && !saved.bootNotice && preparation?.status === 'prepared' &&
+        preparation.mode === id && preparation.enabled && preparation.revision === saved.revision &&
+        target?.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
       sendKeyFeedback('DefaultOk', target, origin);
     }
   } catch (e) { overviewError('保存开机模式未完成', e); }

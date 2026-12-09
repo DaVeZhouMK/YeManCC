@@ -66,7 +66,7 @@ internal static class InProcessFixture
     }
     sealed class Harness : IDisposable
     {
-        public readonly Rig Battery=new("ayaneo-cec-bypass");
+        public readonly Rig Battery;
         public readonly DisplayPort Display=new();
         public readonly Clock Clock=new();
         public readonly InProcessRuntime Runtime;
@@ -75,8 +75,9 @@ internal static class InProcessFixture
         public Action? Ending;
         public Func<IChargeProvider>? Open;
         public Action? BeforeDomains;
-        public Harness(Func<IDisposable>? acquireOwner=null,TimeSpan? timeout=null)
+        public Harness(Func<IDisposable>? acquireOwner=null,TimeSpan? timeout=null,string route="ayaneo-cec-bypass")
         {
+            Battery=new Rig(route);
             Runtime=new InProcessRuntime((power,state,ready)=>
             {
                 BeforeDomains?.Invoke();Domains++;
@@ -115,6 +116,214 @@ internal static class InProcessFixture
         }
         public void Write(int value,Reading before)=>inner.Write(value,before);
         public void Dispose(){}
+    }
+
+    sealed class AdmissionProvider(Fake inner) : IChargeProvider, IChargeWriteAdmission
+    {
+        public Action? AfterRead,BeforeCommit,AfterCommit;
+        public bool CanReadLimit=>inner.CanReadLimit;
+        public Reading Read(){var value=inner.Read();AfterRead?.Invoke();return value;}
+        public void Write(int value,Reading before)=>Write(value,before,static ()=>{});
+        public void Write(int value,Reading before,Action guard)
+        {BeforeCommit?.Invoke();guard();inner.Write(value,before);AfterCommit?.Invoke();}
+        public void Dispose(){}
+    }
+
+    delegate int OperationAdmission(nuint context);
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+    static int ReadOperationAdmission(nuint context)
+    {
+        try{return ((OperationAdmission)GCHandle.FromIntPtr((nint)context).Target!)(1);}
+        catch{return 0;}
+    }
+    internal static void RunOperationAdmission()
+    {
+        static JsonElement InvokeAdmission(Harness harness,string op,string? fence,OperationAdmission owner)
+        {
+            var ptr=(nuint)typeof(InProcessFixture).GetMethod(nameof(ReadOperationAdmission),BindingFlags.Static|BindingFlags.NonPublic)!.MethodHandle.GetFunctionPointer();
+            var handle=GCHandle.Alloc(owner);
+            try{return CallAdmissionCore(harness.Runtime,op,fence,ptr,(nuint)GCHandle.ToIntPtr(handle));}
+            finally{handle.Free();}
+        }
+        static JsonElement CallAdmissionCore(InProcessRuntime runtime,string op,string? fence,nuint ptr,nuint context)
+        {
+            var request=Request(op,fence,80);
+            var json=JsonSerializer.SerializeToUtf8Bytes(new {request,powerRoot=@"C:\fixture\PowerControl",stateRoot=@"C:\fixture\State",
+                nativeOperationAdmission=new {reader=ptr.ToString(System.Globalization.CultureInfo.InvariantCulture),context=context.ToString(System.Globalization.CultureInfo.InvariantCulture)}},Policy.Json);
+            using var result=JsonDocument.Parse(runtime.Invoke(json));return result.RootElement.Clone();
+        }
+        const string expired="CHARGE_POWER_EXPIRED_BEFORE_DISPATCH";
+        static Harness UncertainFirmware()
+        {
+            var h=new Harness(route:"oxp-x1-amd-ec");
+            Check(Ok(h.Call("set",Fence(h.Call("get")),80)));
+            h.Battery.Device.ThrowAfterWrite=true;
+            Check(!Ok(h.Call("set",Fence(h.Call("get")),90)));
+            h.Battery.Device.ThrowAfterWrite=false;
+            Check(h.Battery.Store.Load<Recovery>(Controller.RecoveryFile) is {Software:false}&&
+                h.Battery.Store.Load<Preference>(Controller.SettingsFile)?.Managed==true,"fixture requires a hardware recovery journal");
+            return h;
+        }
+        foreach(var edge in new[]{"entry","after-read","pref-rename","before-delete","current"})
+        Test("refresh original publication: "+edge,()=>
+        {
+            using var h=UncertainFirmware();
+            var saved=h.Battery.Store.Data[Controller.SettingsFile];var journal=h.Battery.Store.Data[Controller.RecoveryFile];
+            var writes=h.Battery.Device.Writes;var opens=h.Battery.Opens;
+            int generation=4;
+            if(edge=="entry")generation=5;
+            if(edge=="after-read")h.Open=()=>new AdmissionProvider(h.Battery.Device){AfterRead=()=>generation=5};
+            if(edge=="pref-rename")h.Battery.Store.BeforeCommit=name=>{if(name==Controller.SettingsFile)generation=5;};
+            if(edge=="before-delete")h.Battery.Store.BeforeCommit=name=>{if(name==Controller.RecoveryFile)generation=5;};
+            var result=InvokeAdmission(h,"refresh",null,_=>generation==4?1:0);
+            Check(h.Battery.Device.Writes==writes,"refresh issued a hardware write");
+            if(edge=="current"){
+                Check(Ok(result)&&!h.Battery.Store.Data.ContainsKey(Controller.RecoveryFile)&&h.Battery.Store.Load<Preference>(Controller.SettingsFile)?.Managed==false,"fresh refresh did not clear exact debt");
+                return;
+            }
+            if(edge=="entry")Check(h.Battery.Opens==opens&&result.GetProperty("error").GetString()==expired,"retired request opened a provider");
+            else Check(!Ok(result)&&result.GetProperty("reason").GetString()=="CHARGE_POWER_EXPIRED_BEFORE_COMMIT","lost original scope at "+edge+": "+result);
+            Check(generation==5&&h.Battery.Store.Data[Controller.RecoveryFile]==journal,"revocation removed or changed the journal at "+edge);
+            if(edge=="before-delete")Check(h.Battery.Store.Load<Preference>(Controller.SettingsFile)?.Managed==false,"first admitted durable step was incorrectly rolled back");
+            else Check(h.Battery.Store.Data[Controller.SettingsFile]==saved,"expired refresh changed the preference at "+edge);
+            _=h.Call("get");Check(h.Battery.Store.Data[Controller.RecoveryFile]==journal,"ordinary get cleared the debt");
+            h.Battery.Store.BeforeCommit=null;h.Open=null;
+            Check(Ok(InvokeAdmission(h,"refresh",null,_=>1))&&!h.Battery.Store.Data.ContainsKey(Controller.RecoveryFile),"fresh request could not settle retained debt");
+        });
+        Test("real charge store rejects revoked rename and delete, retaining original bytes",()=>
+        {
+            var root=Path.Combine(Path.GetTempPath(),"ymcc-charge-refresh-store-"+Guid.NewGuid().ToString("N"));
+            var store=new Store(root);
+            var pref=new Preference(1,"owner","route",80,true);
+            var journal=new Recovery(1,"owner","route",90,null,false);
+            try{
+                store.Save(Controller.SettingsFile,pref);store.Save(Controller.RecoveryFile,journal);
+                var before=File.ReadAllBytes(Path.Combine(root,Controller.SettingsFile));int checks=0;
+                static void Expire()=>throw new IOException("fixture expired");
+                try{store.Save(Controller.SettingsFile,pref with {Managed=false},()=>{if(++checks==2)Expire();});throw new Exception("expected rename refusal");}
+                catch(IOException e)when(e.Message=="fixture expired"){}
+                Check(checks==2&&before.SequenceEqual(File.ReadAllBytes(Path.Combine(root,Controller.SettingsFile)))&&!Directory.EnumerateFiles(root,"*.tmp").Any(),"old atomic preference image leaked");
+                var saved=File.ReadAllBytes(Path.Combine(root,Controller.RecoveryFile));
+                try{store.Clear(Controller.RecoveryFile,Expire);throw new Exception("expected delete refusal");}
+                catch(IOException e)when(e.Message=="fixture expired"){}
+                Check(saved.SequenceEqual(File.ReadAllBytes(Path.Combine(root,Controller.RecoveryFile))),"old operation deleted the recovery image");
+            }finally{
+                File.Delete(Path.Combine(root,Controller.SettingsFile));File.Delete(Path.Combine(root,Controller.RecoveryFile));
+                if(Directory.Exists(root))Directory.Delete(root);
+            }
+        });
+        foreach(var queued in new[]{"set","get"})
+        Test(queued+" admission is rechecked after actually waiting on the managed operation gate",()=>
+        {
+            using var h=new Harness();
+            var baseline=h.Call("get");Check(Ok(baseline));
+            var blocked=new BlockingProvider(h.Battery.Device){Block=true};h.Open=()=>blocked;
+            using var outside=new ManualResetEventSlim();
+            int ready=1,powerChecks=0;
+            OperationAdmission accept=context=>{Check(context==1);Interlocked.Increment(ref powerChecks);outside.Set();return Volatile.Read(ref ready);};
+            var slow=Task.Run(()=>h.Call("get"));
+            Task<JsonElement>? write=null;
+            try
+            {
+                Check(blocked.Entered.Wait(TimeSpan.FromSeconds(2)),"old read did not take managed lock");
+                var writes=h.Battery.Device.Writes;var opens=h.Battery.Opens;
+                write=Task.Run(()=>InvokeAdmission(h,queued,Fence(baseline),accept));
+                Check(outside.Wait(TimeSpan.FromSeconds(2)),"new request did not pass pre-lock admission");
+                Check(!write.IsCompleted&&Volatile.Read(ref powerChecks)==1,"new request did not wait behind old read");
+                Volatile.Write(ref ready,0);blocked.Block=false;blocked.Continue.Set();
+                Check(Task.WaitAll(new Task[]{slow,write},TimeSpan.FromSeconds(3)),"requests did not join");
+                Check(Ok(slow.Result)&&write.Result.GetProperty("error").GetString()==expired&&powerChecks==2,
+                    "aged manual request crossed managed gate");
+                Check(h.Battery.Device.Writes==writes&&h.Battery.Opens==opens&&!h.Battery.Store.Data.ContainsKey(Controller.SettingsFile),
+                    "expired permit touched provider or preference");
+            }
+            finally{blocked.Block=false;blocked.Continue.Set();if(write is not null)write.Wait(TimeSpan.FromSeconds(3));slow.Wait(TimeSpan.FromSeconds(3));}
+        });
+        Test("manual fence is separate from boot ownership and does not reclassify a dispatched result",()=>
+        {
+            using var h=new Harness();
+            var baseline=h.Call("get");Check(Ok(baseline));
+            Check(h.Call("hello").GetProperty("nativeOperationAdmission").GetInt32()==1,"hello capability missing");
+            var ok=InvokeAdmission(h,"set",Fence(baseline),_=>1);
+            Check(Ok(ok)&&h.Battery.Store.Data.ContainsKey(Controller.SettingsFile),"admitted policy was suppressed");
+            var denied=InvokeAdmission(h,"release",null,_=>0);
+            Check(denied.GetProperty("error").GetString()==expired,"expired release did not fail before dispatch");
+            var bad=InvokeAdmission(h,"secondaryDisplay.get",null,_=>1);
+            Error(bad); // Charge admission cannot authorize the separate display domain.
+            Check(Ok(h.Call("get")),"ordinary fixture read inherited a previous permit");
+        });
+        foreach(var edge in new[]{"entry","after-open","after-read","current"})
+        Test("read binds original Ready: "+edge,()=>
+        {
+            using var h=new Harness();
+            Check(Ok(h.Call("set",Fence(h.Call("get")),80)),"fixture requires a live software policy");
+            var raw=h.Battery.Device.Raw;var reads=h.Battery.Device.Reads;var writes=h.Battery.Device.Writes;var opens=h.Battery.Opens;
+            var original=h.Battery.Store.Data.ToDictionary();
+            int publication=10;
+            if(edge=="entry")publication=11;
+            if(edge=="after-open")h.Open=()=>{publication=11;return h.Battery.Device;};
+            if(edge=="after-read"){
+                h.Battery.Device.Raw=raw==0x55?0xaa:0x55;
+                h.Open=()=>new AdmissionProvider(h.Battery.Device){AfterRead=()=>{publication=11;h.Battery.Device.Raw=raw;}};
+            }
+            var result=InvokeAdmission(h,"get",null,_=>publication==10?1:0);
+            if(edge=="current")Check(Ok(result)&&h.Battery.Device.Reads==reads+1,"matching read not published");
+            else {
+                Check(result.GetProperty("error").GetString()==(edge=="entry"?expired:"CHARGE_POWER_EXPIRED_BEFORE_COMMIT"),"stale get not rejected: "+result);
+                Check(h.Battery.Opens==opens+(edge=="entry"?0:1)&&h.Battery.Device.Reads==reads+(edge=="after-read"?1:0),"stale read went past its boundary");
+            }
+            h.Open=null;
+            var live=InvokeAdmission(h,"get",null,_=>1);
+            Check(Ok(live)&&live.GetProperty("verification").GetString()=="software-active","old device sample poisoned successor state: "+live);
+            Check(h.Battery.Device.Writes==writes&&original.All(pair=>h.Battery.Store.Data.TryGetValue(pair.Key,out var value)&&value==pair.Value)&&original.Count==h.Battery.Store.Data.Count,"get mutated charge ownership files or performed a write");
+        });
+        foreach(var edge in new[]{"controller-read","provider-before-write","provider-after-write"})
+        Test("original manual admission at "+edge,()=>
+        {
+            using var h=new Harness(route:"oxp-x1-amd-ec");
+            var baseline=h.Call("get");Check(Ok(baseline));
+            bool ready=true;Action revoke=()=>ready=false;
+            var port=new AdmissionProvider(h.Battery.Device);h.Open=()=>port;
+            if(edge=="controller-read")port.AfterRead=revoke;
+            else if(edge=="provider-before-write")port.BeforeCommit=revoke;
+            else port.AfterCommit=revoke;
+            var result=InvokeAdmission(h,"set",Fence(baseline),_=>ready?1:0);
+            Check(!ready,"fault injection was not reached");
+            if(edge=="provider-after-write")
+                Check(Ok(result)&&h.Battery.Device.Writes==1&&h.Battery.Device.Raw==80&&h.Battery.Store.Data.ContainsKey(Controller.SettingsFile),"device receipt suppressed: "+result);
+            else
+            {
+                Check(!Ok(result)&&result.GetProperty("reason").GetString()=="CHARGE_POWER_EXPIRED_BEFORE_COMMIT"&&h.Battery.Device.Writes==0&&!h.Battery.Store.Data.ContainsKey(Controller.SettingsFile),"expired permit crossed commit: "+result);
+                Check(h.Battery.Store.Data.ContainsKey(Controller.RecoveryFile)==(edge=="provider-before-write"),"incorrect recovery journal boundary");
+            }
+        });
+        Test("release denied at final admission does not mark the existing policy unconfirmed",()=>
+        {
+            using var h=new Harness();h.Battery.Percent=90;
+            var baseline=h.Call("get");Check(Ok(h.Call("set",Fence(baseline),80)));
+            var previous=h.Call("get");Check(h.Battery.Device.Raw==0x55,"fixture did not own the paused byte");
+            var preference=h.Battery.Store.Load<Preference>(Controller.SettingsFile);
+            var recovery=h.Battery.Store.Load<Recovery>(Controller.RecoveryFile);
+            int writes=h.Battery.Device.Writes,checks=0;
+            // Three runtime entry checks, one domain-entry check, then ReleaseLocked's final check.
+            var denied=InvokeAdmission(h,"release",null,_=>++checks<5?1:0);
+            Check(checks==5&&!Ok(denied)&&denied.GetProperty("reason").GetString()=="CHARGE_POWER_EXPIRED_BEFORE_COMMIT","fixture missed the final permit: "+denied);
+            Check(h.Battery.Device.Writes==writes&&h.Battery.Device.Raw==0x55&&
+                h.Battery.Store.Load<Preference>(Controller.SettingsFile)==preference&&
+                h.Battery.Store.Load<Recovery>(Controller.RecoveryFile)==recovery,"rejection changed device or journal");
+            var after=h.Call("get");
+            Check(Ok(after)&&after.GetProperty("supported").GetBoolean()&&Fence(after)==Fence(previous)&&
+                after.GetProperty("verification").GetString()==previous.GetProperty("verification").GetString(),"denied release contaminated live state: "+after);
+            Check(Ok(h.Call("set",Fence(previous),75)),"denied release blocked a fresh admitted set");
+        });
+        Test("accepted release still returns old bypass ownership after expiry",()=>
+        {
+            using var h=new Harness();h.Battery.Percent=90;
+            var baseline=h.Call("get");Check(Ok(h.Call("set",Fence(baseline),80)));Check(h.Battery.Device.Raw==0x55,"fixture did not own the paused byte");
+            bool ready=true;h.Open=()=>new AdmissionProvider(h.Battery.Device){AfterRead=()=>ready=false};
+            var result=InvokeAdmission(h,"release",null,_=>ready?1:0);
+            Check(Ok(result)&&!ready&&h.Battery.Device.Raw==0xaa&&!h.Battery.Store.Data.ContainsKey(Controller.RecoveryFile),"committed release failed to return owned byte: "+result);
+        });
     }
 
     public static void Run()
@@ -368,8 +577,8 @@ internal static class SoftwarePolicyStarvationFixture
     {
         public Action? Saved;
         public override T? Load<T>(string name) where T:default=>memory.Load<T>(name);
-        public override void Save<T>(string name,T value){memory.Save(name,value);if(name==Controller.RecoveryFile)Saved?.Invoke();}
-        public override void Clear(string name)=>memory.Clear(name);
+        public override void Save<T>(string name,T value,Action? requireCommit=null){memory.Save(name,value,requireCommit);if(name==Controller.RecoveryFile)Saved?.Invoke();}
+        public override void Clear(string name,Action? requireCommit=null)=>memory.Clear(name,requireCommit);
     }
     sealed class Port:IEcAccess
     {

@@ -59,9 +59,16 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Actual Vue UI render test failed' }
   $oldPolishValidation=$env:YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION
   try {
-    $env:YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION=Join-Path $WorkspaceRoot 'Build\Validation\ScreenTouchpads-Polish'
-    & node tools/screen_touchpads_polish_browser_selftest.mjs
-    if ($LASTEXITCODE -ne 0) { throw 'Production gamepad/profile browser test failed' }
+    Remove-Item Env:YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION -ErrorAction SilentlyContinue
+    $browserOutput=@(& node tools/screen_touchpads_polish_browser_selftest.mjs)
+    $browserExit=$LASTEXITCODE
+    $browserOutput | Write-Output
+    if ($browserExit -ne 0) { throw 'Production gamepad/profile browser test failed' }
+    $prefix='SCREEN_TOUCHPADS_BROWSER_RECEIPT '
+    $browserRows=@($browserOutput | Where-Object { $_ -is [string] -and $_.StartsWith($prefix,[StringComparison]::Ordinal) })
+    if($browserRows.Count -ne 1){throw 'Expected exactly one current browser receipt'}
+    $browserReceipt=$browserRows[0].Substring($prefix.Length) | ConvertFrom-Json
+    if($browserReceipt.ok -ne $true -or !$browserReceipt.cases.Count){throw 'Invalid current browser receipt'}
   } finally { $env:YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION=$oldPolishValidation }
 } finally { Pop-Location }
 $files = @('native\main.cpp','native\build_native.bat','native\screen_touchpad_owner.h','native\screen_touchpad_visibility.h','native\screen_touchpad_input_surface.h','native\touch_haptic_dispatch.h','native\screen_touchpads.h','native\screen_touchpad_cursor.h','native\screen_button_overlay.h','native\screen_control_glyphs.h','InputHost\Program.cs','InputHost\ScreenTouchpadReport.cs','InputHost\ScreenButtonReport.cs','InputHost\ScreenButtonFixtureTest.cs',
@@ -93,6 +100,6 @@ $receipt = [ordered]@{ ok=$true;nativeSourceRoot=$NativeSourceRoot;sources=$hash
   visibleIdleWallMs=$pointer.visibleIdleWallMs; visibleIdleCpuMs=$pointer.visibleIdleCpuMs;
   inputHostSha256=(Get-FileHash -LiteralPath (Join-Path (Split-Path $hostExe) 'YeManInputHost.dll') -Algorithm SHA256).Hash;
   systemKeyboardMouseInjected=$false;
-  browserCases=(Get-Content -LiteralPath (Join-Path $WorkspaceRoot 'Build\Validation\ScreenTouchpads-Polish\browser-verification.json') -Raw | ConvertFrom-Json).cases.Count }
+  browserCases=$browserReceipt.cases.Count }
 $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Validation 'verification.json') -Encoding UTF8
 Write-Output "SCREEN_TOUCHPADS_VERIFIED $Validation"

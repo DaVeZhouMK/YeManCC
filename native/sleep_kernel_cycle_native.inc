@@ -6,7 +6,10 @@ static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept {
     return g_sgKernelCycles.knownIdleDisplayExit(at);
 }
 static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG origin,ULONGLONG classifiedAt) noexcept {
-    return g_sgKernelCycles.unclassifiedExitSupersedes(origin,classifiedAt);
+    return g_sgKernelCycles.unclassifiedExitSupersedes(origin,classifiedAt,currentPowerGeneration());
+}
+static bool sgUnclassifiedClassicResumeAfter(ULONGLONG cutoff,ULONGLONG generation) noexcept {
+    return g_sgKernelCycles.unclassifiedClassicResumeAfter(cutoff,generation);
 }
 // Also used by consumers that recover a lost window post from the original
 // entry timestamp. Never infer admission from a subsequent display/507 hint.
@@ -15,6 +18,9 @@ static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG origin,ULONGLONG classi
 }
 [[maybe_unused]] static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
     return g_sgKernelCycles.latestControlSuspendEntryAt();
+}
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept {
+    return g_sgKernelCycles.latestCancellationReadyVetoEntryAt();
 }
 static std::atomic<ULONGLONG> g_sgKernelSystemWake{0};
 static ymcc::sleeppower::KernelCycleIdentity sgKernelEntryIdentity(const std::string& xml) noexcept {
@@ -64,15 +70,20 @@ static DWORD sgVisitOriginalKernelCycle(Current current,Visit visit) {
     const auto start=GetTickCount64();
     EVT_HANDLE query=nullptr,events[kernelCycleReadLimit]{};DWORD count=0;
     DWORD error=ERROR_SUCCESS;
+    const auto lifetimeError=[&]() -> DWORD {
+        if(!current())return ERROR_CANCELLED;
+        return GetTickCount64()-start>1000?ERROR_TIMEOUT:ERROR_SUCCESS;
+    };
     const auto close=[&]{
         for(auto& event:events)if(event){if(!EvtClose(event))error=GetLastError();event=nullptr;}
         if(query){if(!EvtClose(query))error=GetLastError();query=nullptr;}
     };
     try{
-        if(!current())return ERROR_CANCELLED;
+        if(const auto expired=lifetimeError())return expired;
         query=EvtQuery(nullptr,L"System",L"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=506 or EventID=507 or EventID=107)]]",
                        EvtQueryChannelPath|EvtQueryReverseDirection);
         if(!query)return GetLastError();
+        if((error=lifetimeError())!=ERROR_SUCCESS){close();return error;}
         if(!EvtNext(query,kernelCycleReadLimit,events,0,0,&count)){
             error=GetLastError();
             if(error==ERROR_NO_MORE_ITEMS&&!count)error=ERROR_SUCCESS;
@@ -81,7 +92,7 @@ static DWORD sgVisitOriginalKernelCycle(Current current,Visit visit) {
         if(count>kernelCycleReadLimit){close();return ERROR_INVALID_DATA;}
         std::vector<wchar_t> buffer(32768,L'\0');
         for(DWORD index=0;index<count;++index){
-            if(!current()||GetTickCount64()-start>1000){error=ERROR_CANCELLED;break;}
+            if((error=lifetimeError())!=ERROR_SUCCESS)break;
             DWORD used=0,properties=0;
             if(!EvtRender(nullptr,events[index],EvtRenderEventXml,static_cast<DWORD>(buffer.size()*sizeof(wchar_t)),
                           buffer.data(),&used,&properties)){error=GetLastError();break;}
@@ -95,7 +106,8 @@ static DWORD sgVisitOriginalKernelCycle(Current current,Visit visit) {
             if(!visit(xml,at,id,reason))break;
         }
         close();
-        if(!current()||GetTickCount64()-start>1000)error=ERROR_CANCELLED;
+        const auto expired=lifetimeError();
+        if(expired==ERROR_CANCELLED||!error)error=expired;
     }catch(...){error=ERROR_INVALID_DATA;close();}
     return error;
 }
@@ -143,12 +155,14 @@ struct SgOriginalKernelCycleReadback {
     ymcc::sleeppower::OriginalKernelCycle fact;
     DWORD error=ERROR_SUCCESS;
 };
+template<class OwnerCurrent>
 static SgOriginalKernelCycleReadback sgReadOriginalKernelCycle(const ymcc::sleeppower::SharedPowerV1& power,
-                                                               ULONGLONG observed,ULONGLONG closed) {
+                                                               ULONGLONG observed,ULONGLONG closed,
+                                                               OwnerCurrent ownerCurrent) {
     using namespace ymcc::sleeppower;
     SgOriginalKernelCycleReadback out;
-    const auto current=[&]{return !g_exitRequested.load(std::memory_order_acquire)&&
-        powerObservationCurrent(&readSharedSystemPower,power);};
+    const auto current=[&]{return ownerCurrent()&&!g_exitRequested.load(std::memory_order_acquire)&&
+        powerObservationCurrent(&readSharedSystemPower,power)&&ownerCurrent();};
     ReverseKernelCycle evidence;
     KernelCycleSample latestEntry;
     ULONGLONG latestClassicWake=0;

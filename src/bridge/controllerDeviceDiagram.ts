@@ -1,7 +1,8 @@
 import source from './controllerDiagramData.json';
+import legionGoS from '../../native/monitor_gamepad_legion_go_s.json';
 import type { OemSpecialKey, OemKeysSnapshot } from './controllerShortcutRules';
 
-export type DiagramPersona = 'steamdeck' | 'ps5' | 'xbox';
+export type DiagramPersona = 'steamdeck' | 'ps5' | 'xbox' | 'legion-go-s';
 export interface DiagramControl {
   code: string;
   label: string;
@@ -21,6 +22,7 @@ export interface DiagramVectorNode {
   children: DiagramVectorNode[];
   text?: string;
   fillFor?: string[];
+  activeFill?: string;
   visibleFor?: string[];
   availabilityFor?: string;
   stick?: number;
@@ -34,9 +36,22 @@ export interface DiagramModel {
   fillColor?: string;
   nodes?: DiagramVectorNode[];
 }
-export const CONTROLLER_DIAGRAMS = source as Record<DiagramPersona, DiagramModel>;
+// Use the same approved geometry as the native artwork generator. The Xbox
+// catalog supplies the existing standard button indices, not a new mapping.
+const standardControls = new Map(source.xbox.controls.map(control => [control.code, control]));
+const legionGoSDiagram: DiagramModel = {
+  ...legionGoS,
+  image: '',
+  controls: legionGoS.controls.map(control => {
+    const standard = standardControls.get(control.code);
+    return { ...control, label: standard?.label ?? `背部按键 ${control.backIndex}`, buttonIndex: standard?.buttonIndex };
+  }),
+  nodes: (legionGoS.nodes as Omit<DiagramVectorNode, 'id'>[]).map((node, index) => ({ ...node, id: `gos-${index}` })),
+};
+export const CONTROLLER_DIAGRAMS: Record<DiagramPersona, DiagramModel> = { ...source, 'legion-go-s': legionGoSDiagram };
 
 export function controllerDiagramPersona(persona?: string): DiagramPersona {
+  if (persona === 'legion-go-s') return 'legion-go-s';
   if (persona === 'steamdeck') return 'steamdeck';
   if (['ps5', 'dualsense-edge'].includes(persona || '')) return 'ps5';
   return 'xbox';

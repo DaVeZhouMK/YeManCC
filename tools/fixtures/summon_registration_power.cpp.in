@@ -1,0 +1,81 @@
+using ymcc::sleeppower::SharedPowerV1;
+static SharedPowerV1 power;
+static ymcc::sleeppower::RevocationMirrors revocations;
+static std::atomic<unsigned long long> g_summonRegistrationGeneration{12};
+static std::atomic<bool> g_exitRequested{false};
+static constexpr UINT WM_GAMEPAD_SUMMON_REGISTER=WM_APP+2;
+static constexpr ULONGLONG SG_CAPTURE_MIN_WS=50ull*1024*1024;
+static std::vector<std::function<void()>> jobs;
+static std::vector<LPARAM> messages;
+static unsigned queried=0;
+static bool postSucceeds=true;
+static bool poolSubmit(std::function<void()> job){jobs.push_back(std::move(job));return true;}
+static int __cdecl readPower(SharedPowerV1* out,std::uint32_t bytes){if(bytes!=sizeof(power))return 0;*out=power;return 1;}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& captured){return ymcc::sleeppower::powerCurrent(readPower,captured);}
+static auto observeSharedPowerRevocation(const SharedPowerV1& captured){return revocations.observe(readPower,captured);}
+static BOOL isGameWindow(HWND){return TRUE;}
+static DWORD fixtureSummonWindowPid(HWND,DWORD* pid){*pid=7;return 1;}
+static bool focusQueryProcessIdentity(DWORD,std::wstring* path,ULONGLONG* created){++queried;*path=L"C:\\Games\\sample.exe";*created=700;return true;}
+static bool nativeMonitorExcluded(const std::wstring&){return false;}
+static HANDLE openGame(DWORD,BOOL,DWORD){return reinterpret_cast<HANDLE>(7);}
+static ULONGLONG nativeProcessCreatedFromHandle(HANDLE){return 700;}
+static BOOL readGameMemory(HANDLE,PROCESS_MEMORY_COUNTERS* m,DWORD){m->WorkingSetSize=SG_CAPTURE_MIN_WS;return TRUE;}
+static BOOL postSummon(HWND,UINT message,WPARAM,LPARAM payload){
+ if(message!=WM_GAMEPAD_SUMMON_REGISTER||!postSucceeds)return FALSE;
+ messages.push_back(payload);return TRUE;
+}
+#undef PostMessageW
+#define PostMessageW postSummon
+#define IsWindow isGameWindow
+#define GetWindowThreadProcessId fixtureSummonWindowPid
+#define OpenProcess openGame
+#undef GetProcessMemoryInfo
+#define GetProcessMemoryInfo readGameMemory
+// ACTUAL_SUMMON_REGISTRATION
+
+static void drainJobs(){auto pending=std::exchange(jobs,{});for(auto& job:pending)job();}
+static void drainMessages(){for(auto payload:std::exchange(messages,{}))dispatchSummon(payload);}
+static void revoke(){revocations.revoke();++power.suspendSerial;}
+static void requireEvents(std::vector<std::string> expected){
+ std::vector<std::string> names;for(const auto& [name,payload]:summonEvents)names.push_back(name);
+ require(names==expected);
+}
+int main(){
+ json cases=json::array();
+ const FocusTargetSnapshot target=[] {FocusTargetSnapshot t;t.valid=true;t.hwnd=reinterpret_cast<HWND>(1);t.pid=7;t.processCreated=700;t.path=L"C:\\Games\\sample.exe";return t;}();
+ auto check=[&](const char* name,auto body){
+  reset();files[SG_GAME_WHITELIST]="old-white\n";g_summonRegistrationGeneration=12;
+  power={};power.generation=4;power.suspendSerial=1;power.observedNotificationSequence=3;power.publicationRevision=5;
+  power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+  g_hwnd=target.hwnd;queried=0;postSucceeds=true;summonEvents.clear();
+  try{body();require(jobs.empty()&&messages.empty());cases.push_back({{"name",name},{"ok",true}});}
+  catch(const std::exception& e){cases.push_back({{"name",name},{"ok",false},{"error",e.what()},{"journalWrites",journalWrites},{"whitelist",files[SG_GAME_WHITELIST]},{"events",summonEvents}});}
+  jobs.clear();for(auto payload:std::exchange(messages,{}))delete reinterpret_cast<SummonRegistrationReceipt*>(payload);
+ };
+ auto enqueue=[&] {queueSummonGameRegistration(target,12,power);require(jobs.size()==1);};
+ auto oldRules=[] {require(files.at(SG_GAME_WHITELIST)=="old-white\n"&&!files.count(SG_GAME_RULE_JOURNAL)&&!files.count(SG_GAME_RULE_BACKUP));};
+ auto newRules=[] {require(files.at(SG_GAME_WHITELIST).find("sample")!=std::string::npos&&!files.count(SG_GAME_RULE_JOURNAL)&&!files.count(SG_GAME_RULE_BACKUP));};
+ check("revoked queued registration does not inspect process or write rules",[&]{enqueue();revoke();drainJobs();drainMessages();oldRules();require(queried==0&&journalWrites==0);requireEvents({});});
+ check("revoked prepared journal does not replace whitelist",[&]{
+  enqueue();bool reached=false;fixtureRuleReadProbe=[&](const std::wstring& p){if(!reached&&p==SG_GAME_RULE_JOURNAL&&journalWrites==1){reached=true;revoke();}};
+  drainJobs();drainMessages();require(reached);oldRules();requireEvents({});
+ });
+ check("revocation after replacement before commit rolls back whitelist",[&]{
+  enqueue();bool reached=false;fixtureRuleReadProbe=[&](const std::wstring& p){if(!reached&&p==SG_GAME_WHITELIST&&files.at(p).find("sample")!=std::string::npos){reached=true;revoke();}};
+  drainJobs();drainMessages();require(reached);oldRules();requireEvents({});
+ });
+ check("revocation after durable commit retains rule and emits only rule snapshot",[&]{
+  enqueue();bool reached=false;fixtureRuleReadProbe=[&](const std::wstring& p){if(!reached&&p==SG_GAME_RULE_JOURNAL&&journalWrites==2&&files.at(p).find("committed")!=std::string::npos){reached=true;revoke();}};
+  drainJobs();require(messages.size()==1);drainMessages();require(reached);newRules();requireEvents({"game.rules.changed"});
+ });
+ check("late receipt after replacement summon never delivers old result",[&]{
+  enqueue();drainJobs();require(messages.size()==1);g_summonRegistrationGeneration=13;drainMessages();newRules();requireEvents({"game.rules.changed"});
+ });
+ check("metadata publication does not retire current receipt",[&]{
+  enqueue();++power.publicationRevision;drainJobs();++power.publicationRevision;drainMessages();newRules();requireEvents({"game.rules.changed","gamepad.summon.result"});
+  const auto& result=summonEvents.back().second;require(result.at("powerScope")==json::array({4,1,3})&&result.at("processCreated")=="700"&&result.at("summonGeneration")==12);
+ });
+ check("failed result post does not repeat committed transaction",[&]{enqueue();postSucceeds=false;drainJobs();drainMessages();newRules();require(journalWrites==2);requireEvents({});});
+ const bool ok=std::all_of(cases.begin(),cases.end(),[](const json& row){return row.at("ok").get<bool>();});
+ std::cout<<json{{"status",ok?"PASS":"FAIL"},{"cases",cases},{"storage","in-memory filesystem ports"},{"actualRevocation",true}}.dump();return ok?0:1;
+}

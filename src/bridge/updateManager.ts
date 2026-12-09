@@ -59,6 +59,7 @@ let initialization: { task: Promise<boolean>; controller: AbortController } | nu
 let activeOperation = '';
 let downloadTask: Promise<boolean> | null = null;
 let downloadReceipt: { operationId: string; current: () => boolean } | null = null;
+let cacheClearReceipt: { operationId: string; current: () => boolean } | null = null;
 let installRequested = false;
 let backgroundAllowed = false, backgroundGamePaused = false, backgroundGeneration = 0;
 let pendingTarget: UpdateInfo | null = null;
@@ -86,6 +87,7 @@ function makeOperationId(): string {
 function merge(next: UpdateProgressState): void {
   const incomingId = String(next.operationId || '');
   if (incomingId && activeOperation && incomingId !== activeOperation) return;
+  if (cacheClearReceipt && incomingId === cacheClearReceipt.operationId && !cacheClearReceipt.current()) return;
   if (next.phase === 'downloaded' && downloadReceipt && incomingId === downloadReceipt.operationId && !downloadReceipt.current()) return;
   if (next.phase === 'downloaded' && (next.background ?? updateSnapshot.background) &&
       !installRequested && pendingTarget && updateInfo.value && isSuccessor(pendingTarget, updateInfo.value)) return;
@@ -638,6 +640,13 @@ export async function clearUpdateCache(): Promise<boolean> {
     updateCacheState.error = '请等待手动下载或安装结束后再清理';
     updateCacheState.message = updateCacheState.error; return false;
   }
+  const permit = captureUpdatePermit();
+  const expired = '电源状态已变化，已停止清理；如需继续请重新确认';
+  if (!permit) {
+    Object.assign(updateCacheState, {error:expired, message:expired, bytesFreed:0});
+    return false;
+  }
+  const requireCurrent = () => { if (!permit.publicationCurrent()) throw Error(expired); };
   Object.assign(updateCacheState, { busy: true, error: '', bytesFreed: 0, message: '正在停止后台下载并清理更新缓存' });
   maintenanceGeneration++;
   for (const release of maintenanceWaiters) release();
@@ -649,6 +658,7 @@ export async function clearUpdateCache(): Promise<boolean> {
     const deadline = Date.now() + 45000;
     if (updateSnapshot.background && activeOperation) {
       for (;;) {
+        requireCurrent();
         let stopped = false;
         if (retireDownload) stopped = await retireDownload();
         else {
@@ -662,16 +672,25 @@ export async function clearUpdateCache(): Promise<boolean> {
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
     }
+    requireCurrent();
     if (downloadTask) await downloadTask;
+    requireCurrent();
     if (updateSnapshot.background && ['downloading', 'validating'].includes(updateSnapshot.phase))
       Object.assign(updateSnapshot, {phase:'interrupted',stage:'download',downloadActive:false,activeDownloadOperation:''});
-    activeOperation = makeOperationId();
-    const receipt = await invoke<{ok:boolean;busy:boolean;bytesFreed:number;message:string}>(
-      'app.clearUpdateCache', {operationId:activeOperation}, {timeoutMs:45000});
+    const operationId = activeOperation = makeOperationId();
+    cacheClearReceipt = {operationId, current: permit.publicationCurrent};
+    const receipt = await invoke<{ok:boolean;busy:boolean;bytesFreed:number;message:string;powerInterrupted?:boolean}>(
+      'app.clearUpdateCache', {operationId, ...permit.wire}, {timeoutMs:45000});
     if (!receipt || typeof receipt.ok !== 'boolean' || typeof receipt.busy !== 'boolean' || (receipt.ok && receipt.busy) ||
         !Number.isFinite(receipt.bytesFreed) || receipt.bytesFreed < 0)
       throw Error('清理结果未获确认，请稍后重试');
     updateCacheState.bytesFreed = receipt.bytesFreed;
+    // Preserve acknowledged deletion bytes, but never reset a successor view from an old receipt.
+    if (receipt.powerInterrupted || !permit.publicationCurrent() || activeOperation !== operationId) {
+      updateCacheState.message = updateCacheState.error = receipt.ok
+        ? '更新缓存已清理，电源状态已变化，请重新检查更新状态' : expired;
+      return receipt.ok && !receipt.powerInterrupted;
+    }
     if (!receipt.busy) {
       updateInfo.value = null;
       Object.assign(updateSnapshot, initial, {operationId:activeOperation});

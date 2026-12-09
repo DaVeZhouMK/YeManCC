@@ -9,6 +9,7 @@ import {MODULE,SOURCE_INPUTS} from './adapter.mjs';
 import {discoverTools,toolRow,loadedCommonJsTools,verifyToolRows,hashFile} from './toolchain.mjs';
 import {assertCliCompletion,assertScope,assertPositiveReceipt,assertConflictReceipt,assertMissingSchemaReceipt} from './assertions.mjs';
 import {generateFanApiFixture} from '../fan-api-log-consumer/fixture.mjs';
+import {freshFanEvidenceDir} from '../fan-api-log-consumer/evidence-dir.mjs';
 import {runProcess,checkStructuredEvidence,sourcePath} from '../runner.mjs';
 const ownRoot=path.dirname(fileURLToPath(import.meta.url));
 const defaultRepo=path.resolve(ownRoot,'../../../..');
@@ -21,15 +22,17 @@ function filesIn(root) {
  const visit=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name);if(fs.lstatSync(file).isSymbolicLink())throw Error('OWN_EVIDENCE_REPARSE_PATH');if(entry.isDirectory())visit(file);else if(entry.isFile())files.push(file);else throw Error('OWN_EVIDENCE_NOT_FILE');}};
  visit(root);return files.sort();
 }
-function pythonProcess(tools,args,input) {
- const child=spawnSync(tools.python,['-I','-B',...args],{input,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024});
+function pythonProcess(tools,args,env,input) {
+ const child=spawnSync(tools.python,['-I','-B',...args],{env,input,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024});
  return {pid:child.pid??null,exitCode:child.status,signal:child.signal,launchError:child.error?.code??null,timedOut:child.error?.code==='ETIMEDOUT',stdout:child.stdout??'',stderr:child.stderr??''};
 }
 function assertPythonSuccess(row) {assert.equal(row.exitCode,0);assert.equal(row.signal,null);assert.equal(row.launchError,null);assert.equal(row.timedOut,false);}
 export async function runFanApiZipRegression({evidenceDir,repoRoot=defaultRepo,pythonPath}={}) {
- if(typeof evidenceDir!=='string'||!path.isAbsolute(evidenceDir)||/[\0\r\n]/.test(evidenceDir)||fs.existsSync(evidenceDir))throw Error('FRESH_ABSOLUTE_EVIDENCE_DIR_REQUIRED');
+ evidenceDir=freshFanEvidenceDir(evidenceDir);
  if(fs.realpathSync(repoRoot)!==fs.realpathSync(defaultRepo))throw Error('MODULE_REPOSITORY_MUST_MATCH');
- fs.mkdirSync(evidenceDir,{recursive:true});
+ fs.mkdirSync(evidenceDir);
+ const childEnv={...process.env,TEMP:evidenceDir,TMP:evidenceDir,TMPDIR:evidenceDir,NODE_DISABLE_COMPILE_CACHE:'1'};
+ for(const key of ['NODE_OPTIONS','NODE_PATH','NODE_V8_COVERAGE','NODE_COMPILE_CACHE'])delete childEnv[key];
  const cases=[],executions=[],originalFiles=[],start=new Date().toISOString();let tools=null,sourceBefore=[],toolBefore=[],producer=null,blockedReason=null,failure=null;
  const attempt=async(id,fn)=>{try{const details=await fn();cases.push({id,passed:true,...details});return true;}catch(error){cases.push({id,passed:false,assertionCode:error.code??'REGRESSION_ASSERTION_FAILED',assertion:error.message});return false;}};
  try{tools=discoverTools(repoRoot,pythonPath);}catch(error){blockedReason=error.message;}
@@ -41,7 +44,7 @@ export async function runFanApiZipRegression({evidenceDir,repoRoot=defaultRepo,p
   const require=createRequire(path.join(repoRoot,'package.json'));require('typescript');require('vue');
   toolBefore=[...new Map([...tools.rows,...loadedCommonJsTools(repoRoot)].map(row=>[row.path,row])).values()];
   write(path.join(evidenceDir,'input-fence-before.json'),{sourceHashes:sourceBefore,toolInputs:toolBefore});
-  const version=pythonProcess(tools,['-c','import json,sys; print(json.dumps({"executable":sys.executable,"version":sys.version,"isolated":sys.flags.isolated}))']);
+  const version=pythonProcess(tools,['-c','import json,sys; print(json.dumps({"executable":sys.executable,"version":sys.version,"isolated":sys.flags.isolated}))'],childEnv);
   write(path.join(evidenceDir,'python-version-execution.json'),version);assertPythonSuccess(version);tools.pythonRuntime=JSON.parse(version.stdout);assert.equal(tools.pythonRuntime.isolated,1);assert.equal(fs.realpathSync(tools.pythonRuntime.executable),tools.python);
   const sample=await generateFanApiFixture({repoRoot});producer=sample.producer;
   assert.equal(producer.startRejected,false);assert.equal(producer.sourceUnchanged,true);assert.equal(producer.boundaryViolations,0);assert.equal(producer.actualHostStarted,false);assert.equal(producer.hardwareIo,false);
@@ -62,10 +65,10 @@ export async function runFanApiZipRegression({evidenceDir,repoRoot=defaultRepo,p
   for(const variant of variants) await attempt(variant.id,async()=>{
    const dir=path.join(evidenceDir,variant.id);fs.mkdirSync(dir);
    const request={root:dir,name:'source-derived-ordinary-log.zip',entries:variant.entries};write(path.join(dir,'synthetic-zip-request.json'),request);
-   const created=pythonProcess(tools,[path.join(ownRoot,'write-fixture.py')],JSON.stringify(request));write(path.join(dir,'zip-writer-execution.json'),created);assertPythonSuccess(created);assert.equal(JSON.parse(created.stdout).status,'SYNTHETIC_ZIP_WRITTEN');
+   const created=pythonProcess(tools,[path.join(ownRoot,'write-fixture.py')],childEnv,JSON.stringify(request));write(path.join(dir,'zip-writer-execution.json'),created);assertPythonSuccess(created);assert.equal(JSON.parse(created.stdout).status,'SYNTHETIC_ZIP_WRITTEN');
    const archive=path.join(dir,request.name),archiveSha=hashFile(archive),cliOut=path.join(dir,'original-cli'),toolReceipt=path.join(dir,'actual-cli-commonjs-tools.json');
    const args=['--require',path.join(ownRoot,'observe-tools.cjs'),path.join(repoRoot,'tools/ymcc_sim/global/cli.mjs'),'--mode','signal-check','--domain','fan','--archive',archive,'--python',tools.python,'--out-dir',cliOut];
-   const env={...process.env,YMCC_FAN_ZIP_TOOL_RECEIPT:toolReceipt};delete env.NODE_OPTIONS;delete env.NODE_PATH;
+   const env={...childEnv,YMCC_FAN_ZIP_TOOL_RECEIPT:toolReceipt};
    const row=await runProcess(tools.node,args,{cwd:repoRoot,env,timeoutMs:45000});
    const {stdout,stderr,...processResult}=row;fs.writeFileSync(path.join(dir,'stdout.log'),stdout,{flag:'wx'});fs.writeFileSync(path.join(dir,'stderr.log'),stderr,{flag:'wx'});
    const execution={id:variant.id,executable:tools.node,argv:args,...processResult,expectedExitCode:variant.exit,expectedTerminalStatus:variant.status};executions.push(execution);write(path.join(dir,'cli-execution.json'),execution);

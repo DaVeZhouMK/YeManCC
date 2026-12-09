@@ -12,7 +12,7 @@ import type { TdpRuntimeSnapshot } from './tdpRuntimeState';
 // Display-only model shared by the YMCC settings preview and future Decky carrier.
 // No hardware reads, timers, bridge initialization or RTSS sensor formulas here.
 import type { MonitorSnapshotView } from './monitorData';
-import { hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExplicitFpsMetadata, fpsDisplayFresh, fps1DisplayFresh, MONITOR_MISSING_GRACE_MS } from './monitorFrameTime';
+import { hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExplicitFpsMetadata, hudFpsDisplayFresh, fps1DisplayFresh, isHwinfoFpsSource, MONITOR_MISSING_GRACE_MS, type HwinfoFpsSource } from './monitorFrameTime';
 export type MonitorOutput = 'steam' | 'ymcc' | 'rtss';
 export type RtssMonitorTemplate = 'W' | 'L' | 'J';
 export const RTSS_MONITOR_TEMPLATES = [{ value: 'W', label: '横版监控' }, { value: 'L', label: '竖版监控' }, { value: 'J', label: '极端简单' }];
@@ -162,15 +162,14 @@ export type HudMetricToggles = Record<HudMetricId, boolean>;
 // Collection leases follow selected fields, never hideUnavailable/FPS entrance
 // state: temporarily missing data must not switch off its own acquisition.
 export interface HudNativeDemand { top:boolean; fps:boolean; fileSystem?:boolean; }
-const HUD_FRAME_DEMAND = new Set<HudMetricId>(['fps','fps1','frametime','frametimeGraph','fpsLimit']);
+const HUD_FRAME_DEMAND = new Set<HudMetricId>(HUD_FPS_FAMILY);
 export function hudNativeDemand(fields:HudMetricToggles|undefined):HudNativeDemand {
   if(!fields)return {top:true,fps:true}; // Unknown preferences retain legacy demand.
   let top=false,fps=false;
   for(const metric of HUD_METRICS){
     if(!metric.ready||fields[metric.id]!==true)continue;
     if(HUD_FRAME_DEMAND.has(metric.id))fps=true;
-    // Limit value is read in top; its FPS-family visibility also needs FPS.
-    if(metric.id==='fpsLimit'||(!HUD_FRAME_DEMAND.has(metric.id)&&metric.id!=='clock'&&metric.id!=='tdpLimit'))top=true;
+    else if(metric.id!=='clock'&&metric.id!=='tdpLimit')top=true;
   }
   return {top,fps,fileSystem:monitorFileSystemDemand({top,fileSystem:fields.diskRead===true||fields.diskWrite===true})};
 }
@@ -243,6 +242,7 @@ export const GAMEPAD_MAPPING_APPEARANCES = [
   { value: 'xbox', label: 'Xbox' },
   { value: 'steamdeck', label: 'Steam Deck' },
   { value: 'ps5', label: 'PS5' },
+  { value: 'legion-go-s', label: 'Legion Go S' },
 ] as const;
 export type GamepadMappingAppearance = typeof GAMEPAD_MAPPING_APPEARANCES[number]['value'];
 export interface MonitorOutputPreferences {
@@ -316,7 +316,7 @@ export type HudDisplayPreferences = Omit<MonitorOutputPreferences, 'ymcc' | 'ymc
 export interface HudData {
   source: 'fixture' | 'ymcc-uniform'; stale: boolean; hardwareSession?: number; freshUntil?: HudFreshUntil; batteryPowerEstimated?: boolean; batteryTimeEstimated?: boolean;
   // Observation/target proofs are copied from the sole publisher for display entrance.
-  fpsObservedAt?: number; fpsTarget?: string; fpsSource?: 'hwinfo-presented' | 'hwinfo-displayed' | 'rtss';
+  fpsObservedAt?: number; fpsTarget?: string; fpsSource?: HwinfoFpsSource;
   cpuName?: string; gpuName?: string; // Runtime metadata, not editable hardware identities.
   gameLogo?: string; // Runtime-derived image, never a persisted preference.
   values: Partial<Record<HudScalarId, number | string | null>>;
@@ -500,7 +500,7 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   const values: HudData['values'] = {};
   const top = snapshot?.top, fps = snapshot?.fps;
   const topFresh = monitorHardwareFresh(top, now, snapshot?.hwDown);
-  const fpsFresh = fps?.fpsSource !== 'rtss' && fpsDisplayFresh(fps, now, snapshot?.hwDown === true);
+  const fpsFresh = hudFpsDisplayFresh(fps, now, snapshot?.hwDown === true);
   // Windows-backed per-processor data may remain fresh while HWiNFO is down.
   // Only the sole publisher can provide this timestamp; never stamp missing data now.
   const coreFresh = monitorCoreFresh(top, now, topFresh);
@@ -535,9 +535,9 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
     // compatibility path; selected hardware data never needs this lookup.
     if (!selectedGpu) values.gpuUsage = hasExplicitFpsMetadata(fps) ? null : validNumber(fps!.gpu);
   }
-  const frame = gameFpsFresh && fps?.frameTimeSource !== 'rtss-current-frame' ? presentedFrameTime(fps) : null;
+  const frame = gameFpsFresh ? presentedFrameTime(fps) : null;
   const frameFresh = !!frame && now >= frame.frameTimeTs && now < (frame.frameTimeValidUntil ?? frame.frameTimeTs + MONITOR_MISSING_GRACE_MS) &&
-    frame.frameTimeTs <= (frame.frameTimeSource === 'rtss-current-frame' ? snapshot!.collectedAt : fps!.ts);
+    frame.frameTimeTs <= fps!.ts;
   values.frametime = frameFresh ? frame!.frametime : null;
   // New sole-publisher packets bind utilization to the selected sensor group.
   // Never borrow a legacy/latched FPS packet's GPU when the selected card is
@@ -603,7 +603,13 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
   if (boundedOwned.has(data as object) && stale === data.stale) return data;
   const values: HudData['values'] = {};
   const freshUntil = data.freshUntil === undefined ? undefined : boundedHudFreshUntil(data.freshUntil);
+  const hwFpsSource = isHwinfoFpsSource(data.fpsSource);
+  const rejectFrames = !hwFpsSource && (data.source !== 'fixture' || data.fpsSource !== undefined);
+  if (rejectFrames && freshUntil) {
+    delete freshUntil.fps; delete freshUntil.fps1; delete freshUntil.frametime;
+  }
   for (const metric of HUD_METRICS) {
+    if (rejectFrames && (metric.id === 'fps' || metric.id === 'fps1' || metric.id === 'frametime')) { values[metric.id] = null; continue; }
     const value = data.values?.[metric.id];
     const limits = HUD_SCALAR_LIMITS[metric.id];
     if (limits && (typeof value !== 'number' || !Number.isFinite(value) || value < limits[0] || value > limits[1]
@@ -632,10 +638,10 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
   };
   const coreUsage = freezeCoreUsageValues(data.coreUsage);
   const owned: HudData = { source: data.source, stale, ...(typeof data.hardwareSession === 'number' && Number.isSafeInteger(data.hardwareSession) && data.hardwareSession > 0 ? {hardwareSession:data.hardwareSession}:{}), cpuName:hudHardwareName(data.cpuName), gpuName:hudHardwareName(data.gpuName), gameLogo: normalizeHudUnderlayImage(data.gameLogo), ...(freshUntil === undefined ? {} : { freshUntil }),
-    ...(typeof data.fpsObservedAt === 'number' && Number.isSafeInteger(data.fpsObservedAt) && data.fpsObservedAt > 0 ? { fpsObservedAt: data.fpsObservedAt } : {}),
-    ...(data.fpsSource === 'hwinfo-presented' || data.fpsSource === 'hwinfo-displayed' || data.fpsSource === 'rtss' ? { fpsSource: data.fpsSource } : {}),
-    ...(typeof data.fpsTarget === 'string' && data.fpsTarget.length > 0 && data.fpsTarget.length <= 400 ? { fpsTarget: data.fpsTarget } : {}), batteryPowerEstimated: data.batteryPowerEstimated === true, batteryTimeEstimated: data.batteryTimeEstimated === true, values, coreUsage, coreLabels: freezeCoreUsageLabels(data.coreLabels, coreUsage.length),
-    coreClocks: numbers(data.coreClocks, 128), frameTimes: boundedFrameTimeValues(data.frameTimes) };
+    ...(!rejectFrames && typeof data.fpsObservedAt === 'number' && Number.isSafeInteger(data.fpsObservedAt) && data.fpsObservedAt > 0 ? { fpsObservedAt: data.fpsObservedAt } : {}),
+    ...(hwFpsSource ? { fpsSource: data.fpsSource } : {}),
+    ...(!rejectFrames && typeof data.fpsTarget === 'string' && data.fpsTarget.length > 0 && data.fpsTarget.length <= 400 ? { fpsTarget: data.fpsTarget } : {}), batteryPowerEstimated: data.batteryPowerEstimated === true, batteryTimeEstimated: data.batteryTimeEstimated === true, values, coreUsage, coreLabels: freezeCoreUsageLabels(data.coreLabels, coreUsage.length),
+    coreClocks: numbers(data.coreClocks, 128), frameTimes: boundedFrameTimeValues(rejectFrames ? null : data.frameTimes) };
   Object.freeze(values); if(freshUntil)Object.freeze(freshUntil);
   Object.freeze(owned); boundedOwned.add(owned as object);
   return owned;
@@ -702,7 +708,7 @@ export function sameHudRenderData(a: HudData, b: HudData, fields: HudMetricToggl
   if ((fields.batteryPower && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
       (fields.batteryTime && a.batteryTimeEstimated !== b.batteryTimeEstimated)) return false;
   if (!HUD_METRICS.every(metric => !fields[metric.id] || (a.values[metric.id] ?? null) === (b.values[metric.id] ?? null))) return false;
-  if (HUD_FPS_FAMILY.some(id => fields[id]) && (a.values.fps ?? null) !== (b.values.fps ?? null)) return false;
+  if (HUD_FPS_FAMILY.some(id => fields[id]) && ((a.values.fps ?? null) !== (b.values.fps ?? null) || a.fpsSource !== b.fpsSource)) return false;
   if (HUD_PERCENT_GRAPHS.some(graph => fields[graph.id] && (a.values[graph.value] ?? null) !== (b.values[graph.value] ?? null))) return false;
   const equal = <T>(left: readonly T[] | undefined, right: readonly T[] | undefined, max = Infinity) => {
     if (left === right) return true;

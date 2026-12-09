@@ -23,7 +23,7 @@ import {useRoute} from 'vue-router';
 const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
-import { getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { ref, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
@@ -68,14 +68,11 @@ import {
 import { clearFanDiagnosticLogs, exportFanDiagnosticLogs, fanDiagnosticLog } from '@/bridge/fanDiagnostics';
 import {
   clearInputDiagnosticLogs,
-  checkInputCaptureFileExists,
+  observeInputDiagnosticsUi,
   exportInputDiagnosticLogs,
-  initializeInputDiagnosticsUi,
   inputDiagnosticsLogFiles,
   inputDiagnosticsLoggingEnabled,
-  makeUiInputDiagnostic,
   setInputDiagnosticsLoggingEnabled,
-  writeInputDiagnostic,
 } from '@/bridge/inputDiagnosticsUi';
 import {
   ensureUpdateManager,
@@ -688,12 +685,19 @@ watch(() => settingsActive.value && settingsSection.value === 'updates', (visibl
     ++attempts;
     rechecked = false;
     const attempt = read = new AbortController();
+    const publication = getSharedPowerLifecycle()?.publicationRevision;
     uaReading.value = true;
     void updateAccelGet(attempt.signal).then(status => {
-      if (read === attempt && next === sharedPowerOperationKey(getSharedPowerLifecycle())) {
+      const live = getSharedPowerLifecycle();
+      if (read === attempt && next === sharedPowerOperationKey(live)) {
         updateAccel.value = status;
         retire();
-        if (status.known === false && rechecked) refresh();
+        // Metadata-only Ready updates do not fan out. Share the existing one-retry budget.
+        if (status.known === false && attempts === 1) {
+          rechecked ||= publication !== undefined && live?.publicationRevision !== undefined &&
+            live.publicationRevision > publication;
+          if (rechecked) refresh();
+        }
       }
     });
   };
@@ -743,10 +747,15 @@ async function toggleDetailLogging(next: boolean, accepted: () => void): Promise
   detailLogBusy.value = true;
   errMsg.value = '';
   try {
+    const permit = captureSharedPowerPublicationPermit();
+    const expired = '电源状态已变化，请在唤醒后重试';
+    if (!permit?.current()) throw new Error(expired);
     const r = await invoke<{ ok?: boolean; virtual?: boolean; reason?: string }>('logs.domainSetEnabled', {
       domain: 'virtual',
       enabled: next,
+      ...permit.wire,
     });
+    if (r.reason === 'power-transition') throw new Error(expired);
     if (r.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r.reason || '日志设置未能确认保存');
     detailLoggingEnabled.value = r.virtual;
     if (r.virtual === next) accepted();
@@ -765,7 +774,12 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
   detailLogBusy.value = true;
   detailLogStatus.value = '正在打包全部日志…';
   try {
-    const args = { tdpDiagnosticDeliveryFailures: tdpDiagnosticDeliveryFailures(), tdpDiagnosticDeliveryEvidence: tdpDiagnosticDeliveryEvidence(), frontendDiagnosticDeliveryFailures: frontendDiagnosticDeliveryFailures(), frontendDiagnosticDeliveryEvidence: frontendDiagnosticDeliveryEvidence(), sharedPowerLifecycleDiagnostics: getSharedPowerLifecycleDiagnostics(), priorOrdinaryExportReply: takeOrdinaryExportReplyEvidence() };
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) {
+      detailLogStatus.value = '电源状态已变化，请在唤醒后重新导出日志';
+      return;
+    }
+    const args = { ...permit.wire, tdpDiagnosticDeliveryFailures: tdpDiagnosticDeliveryFailures(), tdpDiagnosticDeliveryEvidence: tdpDiagnosticDeliveryEvidence(), frontendDiagnosticDeliveryFailures: frontendDiagnosticDeliveryFailures(), frontendDiagnosticDeliveryEvidence: frontendDiagnosticDeliveryEvidence(), sharedPowerLifecycleDiagnostics: getSharedPowerLifecycleDiagnostics(), priorOrdinaryExportReply: takeOrdinaryExportReplyEvidence() };
     const started = performance.now();
     const r = await invoke<{
       ok?: boolean; path?: string; count?: number; reason?: string;
@@ -818,8 +832,9 @@ function describeLogExportFailure(result: {
   reason?: string; lastError?: string; win32Error?: number; attempts?: number; cleanupOk?: boolean;
 }): string {
   const { reason, lastError, win32Error, attempts, cleanupOk } = result;
-  const details = [reason === 'archive-failed' || reason === 'archive-failed-after-2-attempts' ? '日志打包失败' : reason || '导出失败'];
-  if (lastError) details.push(`失败阶段：${lastError}`);
+  const details = [reason === 'power-transition' ? '电源状态已变化，请在唤醒后重新导出日志'
+    : reason === 'archive-failed' || reason === 'archive-failed-after-2-attempts' ? '日志打包失败' : reason || '导出失败'];
+  if (lastError && lastError !== reason) details.push(`失败阶段：${lastError}`);
   if (typeof win32Error === 'number') details.push(`Win32 代码：${win32Error}`);
   if (typeof attempts === 'number') details.push(`尝试次数：${attempts}`);
   if (cleanupOk === false) details.push('临时文件清理未完成');
@@ -1049,7 +1064,14 @@ async function clearFanLogs(): Promise<void> {
   fanLogBusy.value = true;
   fanLogStatus.value = '';
   try {
-    fanLogStatus.value = (await clearFanDiagnosticLogs()) ? '风扇日志已清空' : '风扇日志清空失败';
+    const result = await clearFanDiagnosticLogs(captureSharedPowerPublicationPermit());
+    if (result.ok) fanLogStatus.value = '风扇日志已清空';
+    else if (result.reason === 'power-transition') {
+      const cleared = result.cleared ?? 0;
+      fanLogStatus.value = cleared > 0
+        ? `电源状态已变化，已清空 ${cleared} 个日志文件；如需清空其余日志，请在唤醒后重试`
+        : '电源状态已变化，请在唤醒后重新清空风扇日志';
+    } else fanLogStatus.value = '风扇日志清空失败';
   } catch (error) {
     fanLogStatus.value = `风扇日志清空失败：${error instanceof Error ? error.message : String(error)}`;
   } finally {
@@ -1062,7 +1084,7 @@ async function exportFanLogs(): Promise<void> {
   fanLogBusy.value = true;
   fanLogStatus.value = '';
   try {
-    const result = await exportFanDiagnosticLogs();
+    const result = await exportFanDiagnosticLogs(captureSharedPowerPublicationPermit());
     if (!result.ok && result.reason === 'promoted-archive-unreadable') {
       fanLogStatus.value = describeUnverifiedLogArchive(result.unverifiedPath, result.cleanupOk);
       return;
@@ -1083,9 +1105,6 @@ async function toggleInputDiagnosticLogging(): Promise<void> {
   inputLogStatus.value = '';
   try {
     await setInputDiagnosticsLoggingEnabled(!inputDiagnosticsLoggingEnabled.value);
-    if (inputDiagnosticsLoggingEnabled.value) {
-      writeInputDiagnostic(makeUiInputDiagnostic('input-diagnostic-logging-changed', 'set-enabled', 'ok'));
-    }
     inputLogStatus.value = inputDiagnosticsLoggingEnabled.value ? '输入日志已开启' : '输入日志已关闭';
   } catch (error) {
     inputLogStatus.value = `输入日志设置失败：${error instanceof Error ? error.message : String(error)}`;
@@ -1096,12 +1115,14 @@ async function clearInputLogs(): Promise<void> {
   inputLogBusy.value = true;
   inputLogStatus.value = '';
   try {
-    await clearInputDiagnosticLogs();
-    await refreshNativeInputLogFiles();
-    inputLogStatus.value = '输入日志已清空';
+    const clearedMemory = await clearInputDiagnosticLogs();
+    inputLogStatus.value = clearedMemory ? '输入日志已清空' : '输入日志文件已清理，内存记录已保留';
   } catch (error) {
     inputLogStatus.value = `输入日志清空失败：${error instanceof Error ? error.message : String(error)}`;
-  } finally { inputLogBusy.value = false; }
+  } finally {
+    await inputCaptureFiles?.refresh();
+    inputLogBusy.value = false;
+  }
 }
 async function exportInputLogs(): Promise<void> {
   if (inputLogBusy.value) return;
@@ -1111,9 +1132,10 @@ async function exportInputLogs(): Promise<void> {
   catch (error) { inputLogStatus.value = `输入日志导出失败：${error instanceof Error ? error.message : String(error)}`; }
   finally { inputLogBusy.value = false; }
 }
-async function refreshNativeInputLogFiles(): Promise<void> {
-  try { inputDiagnosticsLogFiles.value = await checkInputCaptureFileExists(); }
-  catch { inputDiagnosticsLogFiles.value = false; }
+let inputCaptureFiles: ReturnType<typeof observeInputDiagnosticsUi> | undefined;
+function stopInputCaptureFiles(): void {
+  inputCaptureFiles?.stop();
+  inputCaptureFiles = undefined;
 }
 
 // ── 日志域：陀螺仪 / 虚拟手柄（独立文件；单文件 ≤5MB 自动切分）──
@@ -1150,8 +1172,12 @@ async function clearDomainLog(domain: 'gyro' | 'virtual'): Promise<void> {
   domainLogBusy.value = true;
   domainLogStatus.value[domain] = '';
   try {
-    const result = await domainLogs.clear(domain);
-    domainLogStatus.value[domain] = result.ok ? '日志已清空' : `日志清空失败：${result.reason || '未知原因'}`;
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) throw new Error('电源状态已变化，请在唤醒后重新清理');
+    const result = await domainLogs.clear(domain, permit);
+    const reason = result.reason === 'power-transition' ? '电源状态已变化，请在唤醒后重试' : result.reason || '未知原因';
+    domainLogStatus.value[domain] = result.ok ? '日志已清空'
+      : result.deleted ? `已删除 ${result.deleted} 个文件，未全部清空：${reason}` : `日志清空失败：${reason}`;
   } catch (error) {
     domainLogStatus.value[domain] = `日志清空失败：${error instanceof Error ? error.message : String(error)}`;
   } finally { domainLogBusy.value = false; }
@@ -1161,10 +1187,14 @@ async function exportDomainLog(domain: 'gyro' | 'virtual'): Promise<void> {
   domainLogBusy.value = true;
   domainLogStatus.value[domain] = '';
   try {
-    const result = await domainLogs.export(domain);
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) throw new Error('电源状态已变化，请在唤醒后重新导出');
+    const result = await domainLogs.export(domain, permit);
     domainLogStatus.value[domain] = result.ok && result.path
       ? `已导出到桌面：${result.path}`
-      : `暂无日志可导出（${result.reason || '未知原因'}）`;
+      : result.reason === 'empty-or-missing' ? '暂无日志可导出'
+      : result.reason === 'power-transition' ? '电源状态已变化，请在唤醒后重新导出'
+      : `日志导出失败：${result.reason || '未知原因'}`;
   } catch (error) {
     domainLogStatus.value[domain] = `日志导出失败：${error instanceof Error ? error.message : String(error)}`;
   } finally { domainLogBusy.value = false; }
@@ -1234,16 +1264,18 @@ const feedbackLinkError = ref('');
 let feedbackLinkRequest = 0;
 
 async function openFeedbackLink(event: MouseEvent, url: string, failureMessage: string) {
+  const permit = capturePositionPower();
+  if (!permit) return;
   const accepted = updateActionFeedback(event);
   const request = ++feedbackLinkRequest;
   feedbackLinkError.value = '';
   try {
-    if (await shell.open(url) === true) {
-      if (request === feedbackLinkRequest) accepted();
+    if (await shell.open(url, permit) === true) {
+      if (request === feedbackLinkRequest && permit.current()) accepted();
       return;
     }
   } catch { /* Show the failure in place without opening a dialog. */ }
-  if (request === feedbackLinkRequest) feedbackLinkError.value = failureMessage;
+  if (request === feedbackLinkRequest && permit.current()) feedbackLinkError.value = failureMessage;
 }
 
 function openFeedbackGroup(event: MouseEvent, group: (typeof feedbackGroups)[number]) {
@@ -1265,20 +1297,27 @@ const maintenanceOpening = ref(false);
 const maintenanceError = ref('');
 async function openUninstall(event: MouseEvent) {
   if (maintenanceOpening.value) return;
+  const permit = capturePositionPower();
+  const retired = '电源状态已变化，请重新点击卸载。';
+  if (!permit) { maintenanceError.value = retired; return; }
   const accepted = updateActionFeedback(event);
   maintenanceOpening.value = true;
   maintenanceError.value = '';
   try {
-    if (await invoke<boolean>('app.openUninstall') === true) accepted();
+    if (!permit.current()) { maintenanceError.value = retired; return; }
+    const opened = await invoke<boolean>('app.openUninstall', permit.wire);
+    if (!permit.current()) return;
+    if (opened === true) accepted();
     else maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
   } catch {
-    maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
+    if (permit.current()) maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
   } finally {
     maintenanceOpening.value = false;
   }
 }
 onMounted(async () => {
   settingsActive.value = true;
+  inputCaptureFiles ??= observeInputDiagnosticsUi();
   const reconcileBackground = () => {
     reconcileBackgroundTuning();
     void reconcileDynamicSetting();
@@ -1288,8 +1327,6 @@ onMounted(async () => {
     onReadyRecheck: reconcileBackground });
   void invoke<boolean>('app.maintenanceAvailable').then(value => { maintenanceAvailable.value = value === true; }).catch(() => {});
   const fanSettings = await initializeFanFeature();
-  await initializeInputDiagnosticsUi();
-  await refreshNativeInputLogFiles();
   await refreshDomainLogStates();
   fanDiagnosticLoggingEnabled.value = fanSettings.diagnosticLoggingEnabled === true;
   await loadUiSettings();
@@ -1317,15 +1354,16 @@ onActivated(() => {
   syncAppearanceSettings();
   load();
   void refreshSleepFacts();
-  void refreshNativeInputLogFiles();
+  inputCaptureFiles ??= observeInputDiagnosticsUi();
   void loadBackgroundState();
 });
-onDeactivated(() => { settingsActive.value = false; ++backgroundReadRevision; });
+onDeactivated(() => { settingsActive.value = false; ++backgroundReadRevision; stopInputCaptureFiles(); });
 onBeforeUnmount(() => {
   settingsActive.value = false;
   ++settingsFeedbackEpoch;
   ++backgroundReadRevision;
   stopBackgroundPower?.();
+  stopInputCaptureFiles();
   cancelBackgroundTuning();
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
@@ -1443,6 +1481,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
           </button>
         </div>
         <p v-if="updateInfo.notes" class="muted body upd-notes">{{ updateInfo.notes }}</p>
+        <p class="muted body">如需同时更新 RTSS 插件，请先退出游戏，再从托盘退出 RTSS。安装后由 YMCC 启动 RTSS，会自动更新插件；无需更改锁帧或监控设置。</p>
       </div>
       <div v-if="['downloading', 'validating', 'downloaded', 'installing'].includes(updateSnapshot.phase)" class="update-progress-panel">
         <div class="update-progress-track"><span :style="{ width: `${updateProgressPercent}%` }" /></div>
