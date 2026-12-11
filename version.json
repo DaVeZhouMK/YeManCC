@@ -1,12 +1,12 @@
 {
-  "version": "0.0.49",
-  "notes": "更新监控显示与手柄状态、径向菜单交互，以及输入和睡眠恢复相关处理。",
-  "sha256": "",
-  "publishedAt": "",
-  "buildId": "27116f6ed67336ffa2eb1ed98cbdb523ba3e7c7ff92b0f1ce62d326d2cec3e47",
-  "nativeSha256": "d3bad40af2f6dfc7dd6e4da8311ba52acd1260f15bed8ebc6d3437c1f9a75c2d",
-  "pluginSha256": "607c96766b1c3cacd3e38c8dae7bdd77167b15833e462c76c15b613386b49208",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.49",
+    "notes":  "更新监控显示与手柄状态、径向菜单交互，以及输入和睡眠恢复相关处理。",
+    "sha256":  "0246AB3C1B72FB3924F6A87B3A42044FE893B39490EC8E94FDBBC44C76E8AF1E",
+    "publishedAt":  "2026-12-11",
+    "buildId":  "fa7d8848f3892894037b5a1288c5611d70902885c20917890153c33e36ceb393",
+    "nativeSha256":  "fbafb9cf003a63851a99a8517ccffa751b548f0aafb88e549174cc01adca97a7",
+    "pluginSha256":  "d9de76f9f2cd23f830581cce614cd4a2f3047bc7edb3ffec396e2ba74dd46c62",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
